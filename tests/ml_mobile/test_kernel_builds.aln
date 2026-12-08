@@ -374,7 +374,8 @@
           (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot"))
           (starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
                                    "stadd" "stclr" "steor" "stset" "stsmax" "stsmin" "stumax" "stumin" "ldapr" "ldapur"
-                                   "stlur"))
+                                   "stlur" "frint32" "frint64" "fjcvtzs" "fcadd" "fcmla" "sqrdmlah" "sqrdmlsh" "bfcvt" "bfdot"
+                                   "bfmmla" "bfmlal" "ldraa" "ldrab" "retaa" "retab" "cfinv" "axflag" "xaflag"))
           (fp16-insn-p m ops)
           (sve-operand-p ops))
       (or (s/starts-with m "vfmadd") (s/starts-with m "vfmsub") (s/starts-with m "vfnmadd") (s/starts-with m "vfnmsub")))))
@@ -491,7 +492,7 @@
 
 ;; A disassembler that decodes AArch64: $LLVM_OBJDUMP, llvm-objdump on PATH, or the host objdump on an
 ;; AArch64 host; nil otherwise.
-(def- find-a64-objdump ((od str)) -> (? str) (!io !fs-ro !exec)
+(def- find-a64-objdump ((od (? str))) -> (? str) (!io !fs-ro !exec)
   (let ((env (sh/getenv "LLVM_OBJDUMP")))
     (cond
       ((and (stringp env) (sh/exec-p env)) env)
@@ -501,7 +502,7 @@
 
 ;; Decoded-scan canaries: an ldaddal object, an FP16 arithmetic object and a non-object must each fail the scan.
 ;; Returns the failure count (with a skip mark when no AArch64 disassembler is available).
-(def- decoded-canaries ((cl str) (od0 str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- decoded-canaries ((cl str) (od0 (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((od (find-a64-objdump od0)))
     (if (null od)
       (skip "decoded-scan canaries: no AArch64 disassembler (set LLVM_OBJDUMP or put llvm-objdump on PATH)")
@@ -578,7 +579,7 @@
          (s-path (cat src ".s"))
          (c (to-asm cl (list "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc") src s-path))
          (word-n (if (fx= (at c 0) 0) (count-raw-in-text (s/split-lines (read-file s-path)) t) 0))
-         (od (find-a64-objdump (or (sh/sys-which "objdump") "objdump")))
+         (od (find-a64-objdump (sh/sys-which "objdump")))
          (obj (cat src ".o"))
          (b (if (null od) (vec 1 "" "") (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc" "-c" src "-o" obj) "")))
          (dec (if (fx= (at b 0) 0) (scan-objs (or od "") dir (list (sh/basename obj)) t 0) (cons 0 "")))
@@ -785,6 +786,16 @@
       ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
       (t (list "scalar" "neon")))))
 
+;; The guard canary: guard_test --canary reads past a guarded buffer and must die (with core dumps off, so no
+;; core file lands in the checkout); a clean exit means guard pages do not work here. Returns the failure count.
+(def- guard-canary ((label str) (c (vec any)) (pre (list str))) -> i64 (!io !exec)
+  (if (not (fx= (at c 0) 0))
+    (progn (print-err (cat "[FAIL] guard canary " (cat label (cat " compile: " (at c 2))))) 1)
+    (let ((r (sh/exec-cmd (append (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") (append pre (list "--canary"))) "")))
+      (if (or (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]"))
+        (progn (print-err (cat "[FAIL] guard canary " (cat label ": a read past a guarded buffer did not fault"))) 1)
+        (progn (print (cat "[PASS] guard canary " (cat label ": a read past a guarded buffer faults"))) 0)))))
+
 ;; One guard_test run per tier (argv prefix pre, the tier appended).
 (def- guard-tiers ((label str) (c (vec any)) (pre (list str)) (tiers (list str))) -> i64 (!io !exec)
   (if (null tiers)
@@ -816,8 +827,11 @@
 ;; One native fenv_test build and run, or a SKIP line.
 (def- fenv-native-cc ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/sys-which name)))
-    (if (null cc)
-      (skip (cat "FP environment test " (cat name (cat ": " (cat name " not found")))))
+    (cond
+      ((null cc) (skip (cat "FP environment test " (cat name (cat ": " (cat name " not found"))))))
+      ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
+       (skip "native tests with gcc: gcc is clang here (Apple), already covered by the clang runs"))
+      (t
       (let* ((obj (cat dir (cat "/fenv-" (cat name ".o"))))
              (bin (cat dir (cat "/fenv-test-" name)))
              (dp (cat dir (cat "/dotprod-" (cat name ".o"))))
@@ -841,13 +855,14 @@
                    (sh/exec-cmd (cons cc (append base (append (native-units)
                                                  (append (inputs-of "dispatch-hosted") (list dp obj "-o" dbin))))) "")
                    c1)))
-        (fx+ (fx+ (fx+ (fenv-native-tiers name c2 bin (native-tiers)) (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)))
+        (fx+ (fx+ (fx+ (fenv-native-tiers name c2 bin (native-tiers))
+                       (fx+ (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)) (guard-canary name c4 (list gbin))))
                   (if (fx= (host-dotprod) -1)
                     (skip (cat "FP environment and guard tests " (cat name ", dotprod tier: the host DotProd probe is unavailable")))
                     0))
              (if (equal (native-expected-tier) "")
                (skip (cat "dispatch test " (cat name ": the host DotProd probe is unavailable")))
-               (fenv-report (cat "dispatch test " name) c3 (list dbin (native-expected-tier)))))))))
+               (fenv-report (cat "dispatch test " name) c3 (list dbin (native-expected-tier))))))))))
 
 ;; The baseline executor units a native build links (the DotProd unit is compiled on its own).
 (def- native-units () -> (list str)
@@ -904,7 +919,8 @@
                 (dc (build-a64-test cl lld (input-of "dispatch-main") dbin))
                 (gbin (cat dir "/guard-test-a64"))
                 (gc (build-a64-test cl lld (input-of "guard-main") gbin)))
-           (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod"))
+           (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod"))
+                               (guard-canary "aarch64" gc (list qemu "-cpu" "max" gbin)))
                           (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar")))
                      (fx+ (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon"))
                           (fenv-report "FP environment test aarch64 dotprod" fc (list qemu "-cpu" "max" fbin "dotprod"))))
@@ -961,13 +977,13 @@
 ;; multiply-add, estimate, LSE, RCpc, FP16, SVE or I8MM instruction may appear, nor DotProd outside its unit.
 ;; Returns the failure count, or a skip mark without a disassembler.
 (def- cross-decoded-scan ((cl str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((od (find-a64-objdump (or (sh/sys-which "objdump") "objdump"))))
+  (let ((od (find-a64-objdump (sh/sys-which "objdump"))))
     (if (null od)
       (skip "decoded scan of the AArch64 objects: no AArch64 disassembler (set LLVM_OBJDUMP or put llvm-objdump on PATH)")
       (let ((fails (cross-scan-opts cl od opts dir)))
         (if (fx= fails 0)
           (print (cat "[PASS] decoded scan of the AArch64 objects at " (cat (string-join opts " ")
-                      ": only baseline ARMv8-A, plus DotProd in its unit")))
+                      ": no denylisted instruction (fused multiply-add, estimate, LSE, RCpc, FP16, SVE, I8MM, FRINTTS, JSCVT, FCMA, RDM, BF16, PAuth, FlagM, raw encodings), DotProd only in its unit")))
           nil)
         fails))))
 

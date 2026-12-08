@@ -327,8 +327,10 @@
            (plural (s/contains code (cat "(inputs-of \"" k "\")")))
            (single (s/contains code (cat "(input-of \"" k "\")")))
            (n (len (mlm-group-paths table k nil)))
+           (partial (or (s/contains code (cat "(car (inputs-of \"" k "\")")) (s/contains code (cat "(cdr (inputs-of \"" k "\")"))))
            (here (cond
                    ((and (not plural) (not single)) (mlm-fail (cat script ": input group '" k "' is never used")))
+                   (partial (mlm-fail (cat script ": input group '" k "' is only partly passed (car or cdr of inputs-of)")))
                    ((and single (not plural) (not (fx= n 1)))
                     (mlm-fail (cat script ": input group '" k "' is read by input-of but lists " (str n) " files")))
                    (t 0))))
