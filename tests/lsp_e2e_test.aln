@@ -8,7 +8,7 @@
 ;;; header resync and a 17 MiB header line) and the round 39 oversized-header smuggling attacks (Reviewer-4's
 ;;; rejected-block and glued-name variants included) run in their own sessions, and the --oneshot-index, --replay,
 ;;; --self-test and usage paths run through alien-run, and references and documentSymbol stay linear in the document
-;;; (round 169). Every child runs under timeout(1); missing optional tools print [SKIP].
+;;; (rounds 169 and 169b). Every child runs under timeout(1); missing optional tools print [SKIP].
 
 (import lsp :as lsp)
 (import sh :as sh)
@@ -379,13 +379,21 @@
         "\"uri\""))
 
 ;; References to g from n top-level forms and to x from one line of n uses, and the outline of n + 1 definitions on
-;; one line.
+;; one line; then the review shapes, each quadratic before: the outline of n imports on one line (they missed the
+;; position walk), references through a let* of n bindings, a match of n clauses and a definition of n parameters
+;; (each rescanned per token), and n bare "/x" tokens (each resolved from the top level).
 (def- refs-linear-session ((bin str)) -> bool (!io !exec)
-  (and (r169-linear bin "references, many top-level forms" 8000 (lambda ((n i64)) -> str (cat "(def g () 1)\n" (rep-loop n "(def f () (g))\n" "")))
-                    (r169-refs 5))
-       (r169-linear bin "references, one long line" 6000 (lambda ((n i64)) -> str (cat "(def f (x) (list " (rep-loop n "x " "") "))\n")) (r169-refs 8))
-       (r169-linear bin "documentSymbol, one long line" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)" (rep-loop n "(def f () 1)" "")))
-                    (list "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///tmp/r169/big.aln\"}}" "\"selectionRange\""))))
+  (let ((syms (list "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///tmp/r169/big.aln\"}}" "\"selectionRange\"")))
+    (and (r169-linear bin "references, many top-level forms" 8000 (lambda ((n i64)) -> str (cat "(def g () 1)\n" (rep-loop n "(def f () (g))\n" "")))
+                      (r169-refs 5))
+         (r169-linear bin "references, one long line" 6000 (lambda ((n i64)) -> str (cat "(def f (x) (list " (rep-loop n "x " "") "))\n")) (r169-refs 8))
+         (r169-linear bin "documentSymbol, one long line" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)" (rep-loop n "(def f () 1)" ""))) syms)
+         (r169-linear bin "documentSymbol, imports on one long line" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)" (rep-loop n "(import m)" ""))) syms)
+         (r169-linear bin "references, wide let*" 4000 (lambda ((n i64)) -> str (cat "(def f (x) (let* (" (rep-loop n "(v x)" "") ") 0))")) (r169-refs 8))
+         (r169-linear bin "references, wide match" 8000 (lambda ((n i64)) -> str (cat "(def f (x) (match y " (rep-loop n "((A) x)" "") "))")) (r169-refs 8))
+         (r169-linear bin "references, wide parameter list" 4000 (lambda ((n i64)) -> str (cat "(def g () 1)(def f (" (rep-loop n "p " "") ") (list " (rep-loop n "g " "") "))"))
+                      (r169-refs 5))
+         (r169-linear bin "references, bare /x tokens" 8000 (lambda ((n i64)) -> str (cat "(def x () 1)" (rep-loop n "(def f () (x /x))" ""))) (r169-refs 5)))))
 
 ;; Interactive session: a body without a trailing newline must be answered before any further input arrives.
 (def- interactive ((bin str)) -> bool (!io !exec !try)

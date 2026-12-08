@@ -767,12 +767,18 @@
 ;; long list. The walk must agree with the single-token resolution behind definition: over a document of shadowing
 ;; let/let*/par-let/lambda/bind/mv-let/match binders, touching forms, quotes, tokens glued to a closing paren (form
 ;; spans include their end offset) and CRLF/CR/LF line ends, references at each definition list exactly the tokens
-;; whose definition it is.
+;; whose definition it is. Round 169b merges each binding, parameter and clause list with the sorted offsets once
+;; per node, so the last line repeats names inside one let, let*, par-let, match, bind and parameter list, with tokens
+;; glued to the end of a binding, binder, binding list, clause and bind value, non-list bindings and clauses, and bare
+;; "/a" tokens, which never resolve to a.
 (def- r169-src () -> str
   (cat "(def f (x) (let ((x (+ x 1)) (y x)) (list x y)))(def g (x) (let* ((x 1) (y x)) (lambda (x) (+ x y))))\r\n"
        "(def h (v) (list `(a ,v) #(v v) (match v ((Some v) v) (_ v)) (par-let ((v 1) (w v)) (+ v w))))\r"
        "(def k (p) (bind (p q) p (list p q)) (mv-let (p r) p (list p r)) '(p p) '(let ((p 1)) p) (list (let ((b p)) b)b))\n"
-       "(def m () (list f f (f 1) (g 2) (h 3) (k 4) |é😀| (let ((|é😀| 1)) |é😀|) (list (list (let ((d 1)) d)))))(def (n a) ((a a)) a)(def f2 (x) x)x\n"))
+       "(def m () (list f f (f 1) (g 2) (h 3) (k 4) |é😀| (let ((|é😀| 1)) |é😀|) (list (list (let ((d 1)) d)))))(def (n a) ((a a)) a)(def f2 (x) x)x\n"
+       "(def w (x a a) (list (let* ((x x)(x x) (y x) z ((x i64) y) (x 1)x)x) (let ((x x) (y x) (x y) (|x|x 1))x) (par-let ((x 1) (x x)) x)"
+       " (match x foo x ((A x) x)x ((B y) x)x ((C x y x) (list x y)) (x x) ()x (_ x)) (bind (x y) (f)x (list x y)) (lambda (y x y) (list x y a))"
+       " /a /x q/a (w a)))(def q (a) (list a /a (w a 1 2)))\n"))
 
 ;; "line:character" of a decoded LSP Position.
 (def- r169-pos ((p lsp/Json)) -> str
@@ -871,13 +877,14 @@
          (check (cat "r169 distinct targets (" (str (length ts)) ")") (> (length ts) 15))
          (r169-check-refs ts 0 defs rmsgs))))
 
-;; Round 169: documentSymbol (and --oneshot-index) positions come from one sorted walk over the definition offsets
-;; (poss-map) instead of counting every range from its line start, which was quadratic for many definitions on one
-;; long line. Every range and selectionRange must still equal offset-to-pos of its offsets (UTF-16), children and
-;; multi-byte names on CR, CRLF and long lines included.
+;; Round 169: documentSymbol (and --oneshot-index) positions come from one position cursor walked through the
+;; definition tree in source order (start, name, children, end) instead of counting every range from its line start,
+;; which was quadratic for many definitions (or imports) on one long line. Every range and selectionRange must still
+;; equal offset-to-pos of its offsets (UTF-16), children, imports, skipped nameless definitions and multi-byte names on
+;; CR, CRLF and long lines included.
 (def- r169-sym-src () -> str
   (cat "(def a () 1)(def é😀 () \"😀\")(struct S (x i64) (y str))(data D (A (v i64)) (B))(module m (export f) (def f () 3) (def g () 4))\r"
-       "(import result :as r)(def b () |😀|)\r\n(def c () 5)"))
+       "(import result :as r)(def b () |😀|)(import json)(def || () 0)(struct 😀T (é i64) (|| str) (z i64))\r\n(def c () 5)(import path)"))
 
 ;; Range JSON of the byte span [a, b) in UTF-16 units.
 (def- r169-rng ((text str) (ls (vec i64)) (a i64) (b i64)) -> str
@@ -912,11 +919,29 @@
          (r169-all-has (answer msgs 2) exp "documentSymbol")
          (r169-all-has (lsp/oneshot-json "file:///w/s169.aln" text) exp "oneshot-index"))))
 
+;; Round 169b: the candidate scan tests token lengths and the byte before "/name" before comparing text. References at
+;; a module definition (an open document) must still list its export, its use and its qualified alias/name uses in an
+;; importing document, and never a bare "/h" or an unimported bare h there.
+(def- test-audit-opus-r169b-qual () -> bool
+  (let* ((msgs (run-msgs (cat (init "{}") (open-doc "file:///w/qa.aln" "(module ma (export h) (def h () 1) (def k () (h)))")
+                              (open-doc "file:///w/qb.aln" "(import ma :as q)(def u () (list (q/h) /h q/h h))")
+                              (req 2 "textDocument/references" (cat "{\"textDocument\":{\"uri\":\"file:///w/qa.aln\"},\"position\":{\"line\":0,\"character\":27},"
+                                                                    "\"context\":{\"includeDeclaration\":true}}")))))
+         (got (answer msgs 2))
+         (at (lambda ((uri str) (ch i64)) -> str (cat "\"uri\":\"file:///w/" uri "\",\"range\":{\"start\":{\"line\":0,\"character\":" (str ch) "}"))))
+    (and (check (cat "r169b qualified references (5 locations): " got)
+                (= (match (r169-result msgs 2) ((lsp/JArr xs) (length xs)) (_ -1)) 5))
+         (check "r169b export listed" (has-text got (funcall at "qa.aln" 19)))
+         (check "r169b definition listed" (has-text got (funcall at "qa.aln" 27)))
+         (check "r169b local use listed" (has-text got (funcall at "qa.aln" 46)))
+         (check "r169b first q/h listed" (has-text got (funcall at "qb.aln" 34)))
+         (check "r169b second q/h listed" (has-text got (funcall at "qb.aln" 42))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
-           (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms)
+           (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
