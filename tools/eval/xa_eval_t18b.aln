@@ -1249,14 +1249,17 @@
       ((null trec) nil)
       ((has seen tname) nil)
       (t
-       (let* ((tps (xae-t15-trec-tps trec))
-              (ntps (xae-proper-list-len-loop tps 0)))
-         (if (not (fx= ntps 1))
-           (cat "it has " (str ntps) " type parameters (dyn needs exactly one)")
-           (let ((merr (xae-t18b-methods-obj-safe-reason (at trec 2) (car tps) smap)))
-             (if (not (null merr))
-               merr
-               (xae-t18b-supers-obj-safe-reason (at trec 3) smap (put seen tname t))))))))))
+       (let ((own (xae-t18b-own-safe-reason trec smap)))
+         (if (not (null own)) own (xae-t18b-supers-obj-safe-reason (at trec 3) smap (put seen tname t))))))))
+
+;; Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+;; nowhere else), or nil when it passes them.
+(def- xae-t18b-own-safe-reason (trec smap)
+  (let* ((tps (xae-t15-trec-tps trec))
+         (ntps (xae-proper-list-len-loop tps 0)))
+    (if (not (fx= ntps 1))
+      (cat "it has " (str ntps) " type parameters (dyn needs exactly one)")
+      (xae-t18b-methods-obj-safe-reason (at trec 2) (car tps) smap))))
 
 ;; Checks rules O2 and O3 across every method of a 1-parameter trait, returning the first failure reason or nil.
 (def- xae-t18b-methods-obj-safe-reason (ms (tp str) smap)
@@ -1277,14 +1280,18 @@
          (cat "method " mnm " mentions Self outside its receiver"))
         (t (xae-t18b-methods-obj-safe-reason (cdr ms) tp smap))))))
 
-;; Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+;; Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+;; de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 (def- xae-t18b-supers-obj-safe-reason (sups smap seen)
   (if (not (pairp sups))
     nil
-    (let ((s (car sups)))
-      (if (not (null (xae-t18b-obj-safe-reason s smap seen)))
-        (cat "supertrait " s " is not object safe")
-        (xae-t18b-supers-obj-safe-reason (cdr sups) smap seen)))))
+    (let* ((s (car sups))
+           (trec (xae-lookup-trait s smap)))
+      (cond
+        ((has seen s) (xae-t18b-supers-obj-safe-reason (cdr sups) smap seen))
+        ((or (pairp (xae-t18b-trait-eps s smap)) (and trec (not (null (xae-t18b-own-safe-reason trec smap)))))
+         (cat "supertrait " s " is not object safe"))
+        (t (xae-t18b-supers-obj-safe-reason (append (cdr sups) (if (null trec) nil (at trec 3))) smap (put seen s t)))))))
 
 ;; Enforces Section 4.2 object safety (O1-O4) on trait `tname`, raising the exact Trait error on failure.
 (def xae-t18b-chk-object-safe ((tname str) smap) -> bool

@@ -839,7 +839,10 @@ ops, facts, records or flags yet):
    function carrying the internal `h-final` attribute unchanged. (The AIR-L revalidation call at the end of
    `xa-air-opt-l-fn` is added by C, which owns `src/xa_air_opt_airl_b.aln`.)
 10. x86-64 MIR opcode reservation: the twelve names `215..226` of Section 2.1 enter the `src/xa_ir_asm.aln` name
-    table; the encoder, GAS printer and `tools/ir_verify` def/use tables reject them until W13-D.
+    table; the encoder, GAS printer and `tools/ir_verify` def/use tables reject them until W13-D. Every other opcode
+    without an arm (an unassigned id such as `227`, or a negative one) fails closed in the sizer, encoder and GAS
+    printer too (`xa-x64-mir-unknown-err`): their catch-all arms no longer size it as 3 bytes, encode it as `idiv`
+    and print `imul`, so a W13-D opcode that misses an arm stops the build instead of encoding silently.
 11. Reserved clauses and attributes, in **both** AIR parsers: the trailing-clause parser `xa-air-parse-clauses-loop`
     (`src/xa_air_fmt.aln:333`) rejects `(wproof ...)`, `(wproof-body ...)`, `(abi ...)`, `(fma3)`, `(f16c)` and
     `(fpre ...)`, and the function-attribute parser `xa-air-parse-fn-attrs-loop` (`src/xa_air_fmt.aln:1079`), which
