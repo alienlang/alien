@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A constrained generic whose other argument has a type alien-eval cannot infer (a `vec` literal) still binds the
+;; rest from their own arguments: `(Id str)` binds `a` to `str`, which has no `W` impl, so compiled code and alien-eval
+;; reject the call with one message, though the erased `(Id str)` value cannot show its `str` at run time.
+(newtype (Id a) i64)
+(trait (W a) (w ((x a)) -> i64))
+(impl (W i64) (def w ((x i64)) -> i64 7))
+(impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x))))
+(def via ((d (dyn W))) -> i64 (w d))
+(def (f (a W) c) ((x (Id a)) (y c)) -> i64 (+ (w x) (via (pack-dyn W x))))
+(def main ()
+  (let (((i (Id str)) (make-id 4)))
+    (f i (vec 1 2))))
