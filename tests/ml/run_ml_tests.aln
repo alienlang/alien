@@ -1874,6 +1874,8 @@
         nil "xa-cli-main" "M13_CR14_SMEM_SYNCIO_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr14_optim_guard_fused_test" "tests/ml/m13_cr14_optim_guard_fused_test.aln"
         nil "main" "M13_CR14_OPTIM_GUARD_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr14_dlrm_fused_test" "tests/ml/m13_cr14_dlrm_fused_test.aln"
+        nil "main" "M13_CR14_DLRM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
