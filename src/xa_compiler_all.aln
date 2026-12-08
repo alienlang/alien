@@ -44582,13 +44582,13 @@
 (def xa-air-wproof-h-eval (fi op)
   (xa-air-lin-eval-stk (list (list 1 op 0)) 0 nil 0 (vec-ref fi 3) (vec-ref fi 2) (vec-ref fi 1) (vec-ref fi 4)))
 
-;; True for a runtime routine that writes no heap memory a length relation could depend on.
+;; True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
 (def xa-air-wproof-safe-rt-p (cn)
   (or (equal cn "rt_b_len") (xa-air-h2l-vs-tlen-rt-p cn) (equal cn "rt_b_add") (equal cn "rt_b_sub")
       (equal cn "rt_b_mul") (equal cn "rt_b_num_eq") (equal cn "rt_b_lt") (equal cn "rt_b_le") (equal cn "rt_b_gt")
       (equal cn "rt_b_ge") (equal cn "rt_b_at") (xa-air-h2l-vs-tref-rt-p cn) (xa-air-wproof-make-rt-p cn)
       (equal cn "rt_add2") (equal cn "rt_sub2") (equal cn "rt_mul2") (equal cn "rt_b_vec_ref") (equal cn "rt_b_f64_add")
-      (equal cn "rt_b_f64_sub") (equal cn "rt_b_f64_mul") (equal cn "rt_b_f64_div")))
+      (equal cn "rt_b_f64_sub") (equal cn "rt_b_f64_mul") (equal cn "rt_b_f64_div") (equal cn "rt_acr_poll")))
 
 ;; True for a packed or plain vector constructor routine whose result has exactly its first argument's length.
 (def xa-air-wproof-make-rt-p (cn)
@@ -45401,37 +45401,37 @@
 (def xa-air-wproof-vec-with-loop (v k i x acc)
   (if (fx< k 0) acc (xa-air-wproof-vec-with-loop v (fx- k 1) i x (cons (if (fx= k i) x (vec-ref v k)) acc))))
 
-;; True when a call or tailcall of `fn` names a twin or a function the table gave a twin (`tbl`).
-(def xa-air-wproof-refs-cert-p (fn tbl)
+;; True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+(def xa-air-wproof-refs-cert-p (fn tbl bases)
   (let ((blocks (xa-air-fn-blocks fn)))
-    (xa-air-wproof-refs-blks blocks 0 (vec-len blocks) tbl)))
+    (xa-air-wproof-refs-blks blocks 0 (vec-len blocks) tbl bases)))
 
 ;; Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
-(def xa-air-wproof-refs-blks (blocks b nb tbl)
+(def xa-air-wproof-refs-blks (blocks b nb tbl bases)
   (if (fx>= b nb)
     nil
     (let* ((blk (vec-ref blocks b))
            (term (xa-air-blk-term blk))
            (insts (xa-air-blk-insts blk)))
-      (or (and (not (null term)) (xa-air-wproof-cert-callee-p (xa-air-v-callee-name (xa-air-term-args term)) tbl))
-          (xa-air-wproof-refs-insts insts 0 (vec-len insts) tbl)
-          (xa-air-wproof-refs-blks blocks (fx+ b 1) nb tbl)))))
+      (or (and (not (null term)) (xa-air-wproof-cert-callee-p (xa-air-v-callee-name (xa-air-term-args term)) tbl bases))
+          (xa-air-wproof-refs-insts insts 0 (vec-len insts) tbl bases)
+          (xa-air-wproof-refs-blks blocks (fx+ b 1) nb tbl bases)))))
 
 ;; Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
-(def xa-air-wproof-refs-insts (insts i n tbl)
+(def xa-air-wproof-refs-insts (insts i n tbl bases)
   (cond
     ((fx>= i n) nil)
     ((let ((ins (vec-ref insts i)))
        (and (let ((o (str (xa-air-inst-op ins)))) (or (equal o "call") (equal o "call.u")))
-            (xa-air-wproof-cert-callee-p (xa-air-v-callee-name (xa-air-inst-args ins)) tbl)))
+            (xa-air-wproof-cert-callee-p (xa-air-v-callee-name (xa-air-inst-args ins)) tbl bases)))
      t)
-    (t (xa-air-wproof-refs-insts insts (fx+ i 1) n tbl))))
+    (t (xa-air-wproof-refs-insts insts (fx+ i 1) n tbl bases))))
 
-;; True when callee name `cn` is a twin, or has one in `tbl` (an empty `tbl` asks about twins only).
-(def xa-air-wproof-cert-callee-p (cn tbl)
-  (and (stringp cn)
-       (or (xa-air-wproof-worker-sym-p cn)
-           (let ((e (xa-sb-get-val cn tbl))) (and (not (null e)) (stringp (vec-ref e 4)) (eq (vec-ref e 0) 'base))))))
+;; True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
+;; function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+(def xa-air-wproof-cert-callee-p (cn tbl bases)
+  (let ((e (if (stringp cn) (xa-sb-get-val cn tbl) nil)))
+    (and (not (null e)) (or (eq (vec-ref e 0) 'twin) (and bases (eq (vec-ref e 0) 'base) (stringp (vec-ref e 4)))))))
 
 ;; First step of the H2L funnel (xa-air-h2l-fn-with-data): with no certificate table every claim is inert and no site
 ;; is retargeted; with an entry whose pinned text differs from `fn`, or with no entry while `fn` calls a certified
@@ -45445,9 +45445,9 @@
       (let* ((nm (xa-air-fn-name fn))
              (e (xa-sb-get-val nm tbl)))
         (cond
-          ((or (and (null e) (xa-air-wproof-refs-cert-p fn tbl))
+          ((or (and (null e) (xa-air-wproof-refs-cert-p fn tbl t))
                (and (not (null e)) (stringp (vec-ref e 1)) (not (equal (vec-ref e 1) (xa-air-print-fn fn))))
-               (and (not (null e)) (eq (vec-ref e 0) 'seen) (xa-air-wproof-refs-cert-p fn (map))))
+               (and (not (null e)) (eq (vec-ref e 0) 'seen) (xa-air-wproof-refs-cert-p fn tbl nil)))
            (error (cat "wproof: " (cat nm " changed after certification"))))
           ((null e) (xa-air-wproof-reshape fn nil))
           (t
@@ -46613,10 +46613,10 @@
     ((xa-air-wproof-atom-mem-p (car as) acc) (xa-air-wproof-atoms-union acc (cdr as)))
     (t (xa-air-wproof-atoms-union (xa-append-fast acc (list (car as))) (cdr as)))))
 
-;; Atoms the branch condition `c-op` establishes on root `r` when true (AIR-H and AIR-L guard patterns): `h.is (kind
-;; vec|raw-f64-struct)`, the tag test `l.and (l.val.bits X) 7 = 5`, the header subtag and size tests, the vector count
-;; (`h.vec.len`, or the scaled count word on AIR-L) and a slot word compared with a struct symbol; nil otherwise.
-(def xa-air-wproof-cond-atoms (fi c-op r)
+;; Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
+;; and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits
+;; raw structs (subtags 120, 152), so as a witness (`wit`) it gives only `tag5`; to fold or as a need it adds `sub:104`.
+(def xa-air-wproof-cond-atoms (fi c-op r wit)
   (let* ((ins (xa-air-wproof-l-def fi c-op))
          (o (if (null ins) "" (str (xa-air-inst-op ins))))
          (args (if (null ins) nil (xa-air-inst-args ins))))
@@ -46626,7 +46626,7 @@
        (let ((k (if (eq (xa-air-v-op-tag (nth 0 args)) 'imm-kind) (str (xa-air-v-op-arg1 (nth 0 args))) "")))
          (cond
            ((not (equal (xa-air-h2l-vs-root (nth 1 args) (vec-ref fi 3)) r)) nil)
-           ((equal k "vec") (list "tag5" "sub:104"))
+           ((equal k "vec") (if wit (list "tag5") (list "tag5" "sub:104")))
            ((equal k "raw-f64-struct") (list "tag5" "sub:120"))
            (t nil))))
       ((or (equal o "l.eq") (equal o "h.fx.eq") (equal o "h.eq"))
@@ -46695,7 +46695,7 @@
            (targs (if (null term) nil (xa-air-term-args term)))
            (tr (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br"))
                  (xa-air-wproof-edge-truth targs (xa-air-blk-name (vec-ref (vec-ref fi 1) c))) nil))
-           (as (if (eq tr 't) (xa-air-wproof-cond-atoms fi (nth 0 targs) r) nil))
+           (as (if (eq tr 't) (xa-air-wproof-cond-atoms fi (nth 0 targs) r t) nil))
            (ok (and (pairp as) (xa-air-wproof-ops-kf-p fi lvl (list (nth 0 targs)) b i)))
            (d (get (vec-ref fi 7) c)))
       (xa-air-wproof-guard-atoms fi lvl r (if (or (fx= c 0) (null d) (= d c)) -1 d) b i (fx- steps 1)
@@ -46785,7 +46785,7 @@
     acc
     (let* ((term (xa-air-blk-term (vec-ref (vec-ref fi 1) c)))
            (targs (if (null term) nil (xa-air-term-args term)))
-           (as (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")) (xa-air-wproof-cond-atoms fi (nth 0 targs) r) nil)))
+           (as (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")) (xa-air-wproof-cond-atoms fi (nth 0 targs) r nil) nil)))
       (xa-air-wproof-tested-atoms fi r (fx+ c 1) nb
         (if (and (pairp as) (xa-air-wproof-kf-p fi (map) 0 -1 c -1)) (xa-air-wproof-atoms-union acc as) acc)))))
 
@@ -46869,7 +46869,7 @@
   (cond
     ((null efs) nil)
     ((let* ((j (car (car efs)))
-            (as (if (fx< j (xa-list-len ps)) (xa-air-wproof-cond-atoms fi c-op (xa-air-v-param-name (nth j ps))) nil)))
+            (as (if (fx< j (xa-list-len ps)) (xa-air-wproof-cond-atoms fi c-op (xa-air-v-param-name (nth j ps)) nil) nil)))
        (and (pairp as) (xa-air-wproof-atoms-sub-p as (cdr (cdr (cdr (car efs)))))))
      t)
     (t (xa-air-wproof-fold-p fi ps (cdr efs) c-op))))

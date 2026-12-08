@@ -2353,9 +2353,9 @@ pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
 }
 
 /// Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
-/// position and label table, returning `(numeric-insts size . labels)` for pass 2.
-// local
-fn xa_pass1_data(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
+/// position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+/// sizes its data the same way, so a per-module XAO build must link it.
+pub fn xa_pass1_data(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
     let p1 = xa_pass1_loop(insts, pos, vbase, tbl);
     if p1.is_none() {
         let norm = xa_norm_insts_loop(insts, None);
