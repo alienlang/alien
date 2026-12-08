@@ -12,8 +12,9 @@
           jsdomnode-attrs jsdomnode-children
           JsRealm make-jsrealm jsrealm-p jsrealm-vars jsrealm-dom jsrealm-logs jsrealm-effects
           jsrealm-fuel-used jsrealm-heap-bytes jsrealm-dom-mutations jsrealm-listeners
-          JFn JEl JNative js-realm-new js-realm-new-web js-exec-source js-dispatch-event js-add-listener
-          js-listeners-for js-query-selector js-query-selector-all js-val-to-str js-apply-storage-effects js-object-keys)
+          JFn JEl JNative JNativeM js-realm-new js-realm-new-web js-exec-source js-dispatch-event js-add-listener
+          js-listeners-for js-query-selector js-query-selector-all js-val-to-str js-val-bytes-deep
+          js-apply-storage-effects js-object-keys)
 
   (import result :as res)
   (import browser.js_builtins :as bi)
@@ -32,7 +33,8 @@
     (JObj (m (map str JsVal)))
     (JFn (params (list str)) (body str))
     (JEl (id str))
-    (JNative (f (fn ((list JsVal)) (res/Result JsVal str)))))
+    (JNative (f (fn ((list JsVal)) (res/Result JsVal str))))
+    (JNativeM (f (fn ((list JsVal)) (res/Result (tuple JsVal i64 i64) str)))))
 
   ;; Async network/timer effect returned as data from pure JS VM to the tab driver.
   (struct JsEffect
@@ -92,7 +94,8 @@
       ((JObj _) "[object Object]")
       ((JFn _ _) "function")
       ((JEl _) "[object HTMLElement]")
-      ((JNative _) "function")))
+      ((JNative _) "function")
+      ((JNativeM _) "function")))
 
   ;; Truthiness per ES subset.
   (def- js-truthy? ((v JsVal)) -> bool
@@ -338,7 +341,7 @@
            (if (< end 0) (StepFatal "SyntaxError: malformed optional chain")
              (match (charge-fuel r (- end pos) 0 lims)
                ((res/Err e) (StepFatal e)) ((res/Ok r1) (StepOk (JUndef) end r1))))))
-        ((and (equal punc "(") (or optional? (web? r) (match val ((JFn _ _) t) ((JNative _) t) (_ nil))))
+        ((and (equal punc "(") (or optional? (web? r) (match val ((JFn _ _) t) ((JNative _) t) ((JNativeM _) t) (_ nil))))
          (match (eval-args toks (+ p 1) r lims depth nil)
            ((StepOk av p1 r1)
             (match (call-fn val av r1 lims (+ depth 1))
@@ -483,9 +486,11 @@
           ((not web) (StepFatal (cat "SecurityError: disallowed DOM property " (bi/jtok-val (bi/tok-at toks (+ p2 1))))))
           ((and (equal prop "style") (bi/member-dot? toks (+ p2 2)))
            (let* ((sp (bi/tok-name toks (+ p2 3))) (op2 (bi/tok-sym toks (+ p2 4))))
-             (if (or (equal op2 "=") (equal op2 "+="))
-               (dom-assign toks id-s (+ p2 5) op2 nil (cat "style." sp) nil r lims depth)
-               (eval-postfix toks (JStr (get-or (jsdomnode-attrs nd) (cat "style." sp) "")) (+ p2 4) r lims depth))))
+             (cond
+               ((equal sp "") (StepFatal "SyntaxError: expected style property name"))
+               ((or (equal op2 "=") (equal op2 "+="))
+                (dom-assign toks id-s (+ p2 5) op2 nil (cat "style." sp) nil r lims depth))
+               (t (eval-postfix toks (JStr (get-or (jsdomnode-attrs nd) (cat "style." sp) "")) (+ p2 4) r lims depth)))))
           ((and asg (not (equal ak "")) (not (equal ak "href")) (not (equal ak "src"))) (dom-assign toks id-s (+ p2 3) op nil ak nil r lims depth))
           ((not (equal ak "")) (eval-postfix toks (JStr (get-or (jsdomnode-attrs nd) ak "")) (+ p2 2) r lims depth))
           ((equal prop "id") (eval-postfix toks (JStr id-s) (+ p2 2) r lims depth))
@@ -498,7 +503,7 @@
            (match (eval-expr toks (+ p2 3) r lims (+ depth 1))
              ((StepOk v p1 r1)
               (cond
-                ((equal prop "onclick") (StepOk v p1 (add-listener r1 id-s "click" (handler-src v "click") t)))
+                ((equal prop "onclick") (set-onclick r1 id-s v p1 lims))
                 ((equal prop "hidden")
                  (match (dom-write r1 id-s nil "" "style.display" (if (js-truthy? v) "none" "") lims)
                    ((res/Err e) (StepFatal e))
@@ -506,6 +511,19 @@
                 (t (StepOk v p1 r1))))
              (other other)))
           (t (eval-postfix toks (JUndef) (+ p2 2) r lims depth))))))
+
+  ;; Metered `el.onclick = fn` handler assignment enforcing 64 KiB cap, DOM-mutation budget, fuel, and heap limits.
+  (def- set-onclick ((r JsRealm) (id-s str) (v JsVal) (p1 i64) (lims lim/BrowserLimits)) -> JsStep
+    (let* ((hsrc (handler-src v "click")) (m1 (+ (jsrealm-dom-mutations r) 1)))
+      (cond
+        ((> (len hsrc) 65536) (StepFatal "ERR_LIMIT: onclick handler exceeds 64 KiB"))
+        ((> m1 (lim/browserlimits-max-dom-mutations lims)) (StepFatal "ERR_LIMIT: DOM mutation budget exceeded"))
+        (t (match (charge-fuel r 1 (len hsrc) lims)
+             ((res/Err e) (StepFatal e))
+             ((res/Ok r1)
+              (let ((r2 (add-listener r1 id-s "click" hsrc t)))
+                (StepOk v p1 (make-jsrealm (jsrealm-vars r2) (jsrealm-dom r2) (jsrealm-logs r2) (jsrealm-effects r2)
+                               (jsrealm-fuel-used r2) (jsrealm-heap-bytes r2) m1 (jsrealm-listeners r2))))))))))
 
   ;; `el.classList.add|remove|toggle(tok)` (validated token, metered mutation) and, in web realms, `contains(tok)`.
   (def- eval-class-op ((toks (vec bi/JTok)) (id-s str) (op str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
@@ -754,14 +772,18 @@
 
   ;; VM-generated resource errors must not be recoverable through a script catch block.
   (def- limit-error? ((e str)) -> bool
-    (or (string-eq-at e 0 "ERR_LIMIT:") (string-eq-at e 0 "ERR_VM_")))
+    (or (string-eq-at e 0 "ERR_LIMIT") (string-eq-at e 0 "ERR_VM_")))
+
+  ;; vs with the caller's pending `return` value (" ret") restored, so a call inside `finally` keeps it.
+  (def- keep-ret ((old (map str JsVal)) (vs (map str JsVal))) -> (map str JsVal)
+    (if (has old " ret") (put vs " ret" (get old " ret")) vs))
 
   ;; Test callback type even for empty arrays, where there is no call to enforce it.
   (def- callable? ((v JsVal)) -> bool
-    (match v ((JFn _ _) t) ((JNative _) t) (_ nil)))
+    (match v ((JFn _ _) t) ((JNative _) t) ((JNativeM _) t) (_ nil)))
 
   ;; Call a JFn (body re-lexed, parameters bound then restored, `return` yields the result; fuel per body size, depth
-  ;; + 8 per call so recursion stops at the cap) or a JNative (metered by argument and result size).
+  ;; + 8 per call so recursion stops at the cap) or a JNative / JNativeM (exact or pre-charged native call).
   (def- call-fn ((fv JsVal) (av JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match fv
       ((JFn ps body)
@@ -776,13 +798,25 @@
                   (let* ((old (jsrealm-vars r0)) (args (match av ((JArr xs) xs) (_ (vec))))
                          (vars (bi/bind-args ps args (JUndef) 0 (del old " ret"))))
                     (match (exec-body bt 0 (realm-vars r0 vars) lims (+ depth 8))
-                      ((StepOk _ _ r2) (StepOk (JUndef) 0 (realm-vars r2 (bi/restore-bindings ps old (jsrealm-vars r2)))))
+                      ((StepOk _ _ r2) (StepOk (JUndef) 0 (realm-vars r2 (keep-ret old (bi/restore-bindings ps old (jsrealm-vars r2))))))
                       ((StepThrow m r2)
                        (let ((vs2 (bi/restore-bindings ps old (jsrealm-vars r2))))
                          (if (equal m (SIG "ret"))
-                           (StepOk (get-or vs2 " ret" (JUndef)) 0 (realm-vars r2 (del vs2 " ret")))
-                           (StepThrow (if (ctl-sig? m) "SyntaxError: illegal break/continue" m) (realm-vars r2 vs2)))))
+                           (StepOk (get-or vs2 " ret" (JUndef)) 0 (realm-vars r2 (keep-ret old (del vs2 " ret"))))
+                           (StepThrow (if (ctl-sig? m) "SyntaxError: illegal break/continue" m) (realm-vars r2 (keep-ret old vs2))))))
                       (other other)))))))))
+      ((JNativeM f)
+       (match (funcall f (match av ((JArr xs) (bi/jarr-to-list xs 0 (len xs) nil)) (_ nil)))
+         ((res/Err e)
+          (if (limit-error? e)
+            (StepFatal e)
+            (match (charge-fuel r (+ 1 (/ (shallow-args-bytes av) 16)) 0 lims)
+              ((res/Err fe) (StepFatal fe))
+              ((res/Ok r1) (StepThrow e r1)))))
+         ((res/Ok t3)
+          (match (charge-fuel r (at t3 1) (at t3 2) lims)
+            ((res/Err e) (StepFatal e))
+            ((res/Ok r1) (StepOk (at t3 0) 0 r1))))))
       ((JNative f)
        (let ((args (match av ((JArr xs) xs) (_ (vec)))))
          (match (charge-fuel r (native-work args 0 1) 0 lims)
@@ -791,7 +825,7 @@
             (match (funcall f (bi/jarr-to-list args 0 (len args) nil))
               ((res/Err e) (if (limit-error? e) (StepFatal e) (StepThrow e pre)))
               ((res/Ok v)
-               (let ((b (val-bytes v)))
+               (let ((b (js-val-bytes-deep v)))
                  (match (charge-fuel pre (+ 1 (/ b 16)) b lims)
                    ((res/Err e) (StepFatal e)) ((res/Ok r1) (StepOk v 0 r1))))))))))
       (_ (StepThrow "TypeError: value is not a function" r))))
@@ -800,7 +834,7 @@
   (def- js-typeof ((v JsVal)) -> str
     (match v
       ((JNum _) "number") ((JStr _) "string") ((JBool _) "boolean") ((JUndef) "undefined")
-      ((JFn _ _) "function") ((JNative _) "function") (_ "object")))
+      ((JFn _ _) "function") ((JNative _) "function") ((JNativeM _) "function") (_ "object")))
 
   ;; ES ToNumber subset (strings parse as decimal numbers; anything unparsable is NaN).
   (def- js-to-num ((v JsVal)) -> f64
@@ -811,9 +845,40 @@
       ((JStr s) (bi/str-to-num s))
       (_ (f64/ 0.0 0.0))))
 
-  ;; Approximate heap bytes of a fresh value (metered against max_vm_heap_bytes).
+  ;; Approximate shallow heap bytes of a value (metered without walking shared container graphs).
   (def- val-bytes ((v JsVal)) -> i64
     (match v ((JStr s) (+ 8 (len s))) ((JArr xs) (+ 16 (* 16 (len xs)))) ((JObj m) (+ 16 (* 32 (len m)))) (_ 8)))
+
+  ;; Shallow byte size of an argument pack (counts string lengths and top-level container headers without walking DAGs).
+  (def- shallow-args-go ((xs (vec JsVal)) (i i64) (n i64) (acc i64)) -> i64
+    (if (>= i n)
+      acc
+      (shallow-args-go xs (+ i 1) n
+        (+ acc (match (at xs i) ((JStr s) (+ 8 (len s))) ((JArr ys) (+ 16 (* 8 (len ys)))) ((JObj m) (+ 16 (* 16 (len m)))) (_ 8))))))
+
+  (def- shallow-args-bytes ((av JsVal)) -> i64
+    (match av ((JArr xs) (shallow-args-go xs 0 (len xs) 0)) (_ 8)))
+
+  ;; Deep approximate heap bytes of a freshly allocated value (depth <= 16, saturated at 16 MiB).
+  (def- val-bytes-arr ((xs (vec JsVal)) (i i64) (n i64) (d i64) (acc i64)) -> i64
+    (if (or (>= i n) (>= acc 16777216)) acc (val-bytes-arr xs (+ i 1) n d (+ acc (val-bytes-d (at xs i) (+ d 1))))))
+
+  (def- val-bytes-obj ((m (map str JsVal)) (ks (list str)) (d i64) (acc i64)) -> i64
+    (if (or (null ks) (>= acc 16777216))
+      acc
+      (val-bytes-obj m (cdr ks) d (+ acc 16 (len (car ks)) (val-bytes-d (get m (car ks)) (+ d 1))))))
+
+  (def- val-bytes-d ((v JsVal) (d i64)) -> i64
+    (if (> d 16)
+      16
+      (match v
+        ((JStr s) (+ 8 (len s)))
+        ((JArr xs) (val-bytes-arr xs 0 (len xs) d (+ 16 (* 8 (len xs)))))
+        ((JObj m) (val-bytes-obj m (map-keys m) d 16))
+        (_ 8))))
+
+  ;; Deep heap byte estimate for newly allocated container trees (e.g. JSON.parse, String.split).
+  (def js-val-bytes-deep ((v JsVal)) -> i64 (val-bytes-d v 0))
 
   ;; Callback array methods: mode 0 map, 1 filter, 2 forEach, 3 find, 4 findIndex, 5 some, 6 every; each call is
   ;; a metered JFn call with (element, index).
@@ -1187,7 +1252,13 @@
     (or (equal m "repeat") (equal m "padStart") (equal m "padEnd") (equal m "charAt") (equal m "charCodeAt")
         (equal m "slice") (equal m "substring")))
 
-  ;; Normalize the string helper result and distinguish catchable input errors from fatal growth.
+  ;; True for string methods that always scan the full receiver before returning (pre-charged by receiver length).
+  (def- full-scan-method? ((m str)) -> bool
+    (or (equal m "trim") (equal m "trimStart") (equal m "trimEnd") (equal m "toLowerCase") (equal m "toUpperCase")
+        (equal m "split") (equal m "replace") (equal m "replaceAll")))
+
+  ;; Normalize the string helper result (packing scanned byte count into StepOk's pos slot) and distinguish catchable
+  ;; input errors from fatal growth.
   (def- primitive-method ((v JsVal) (m str) (args JsVal) (r JsRealm)) -> JsStep
     (let ((a (arg args 0)) (b (arg args 1)) (unsupported (cat "TypeError: unsupported method " m)))
       (match v
@@ -1197,32 +1268,68 @@
          (let ((x (if (first-index? m) (numeric-arg a) nil)))
            (if (and (equal m "repeat") (not (bi/repeat-count-valid? x)))
              (StepThrow "RangeError: invalid repeat count" r)
-             (match (bi/string-method s m (js-val-to-str a) (js-val-to-str b) x
-                      (if (or (equal m "slice") (equal m "substring") (equal m "split") (equal m "includes")
-                              (equal m "indexOf") (equal m "startsWith") (equal m "endsWith")) (numeric-arg b) nil)
-                      (match a ((JUndef) t) (_ nil)) (match b ((JUndef) t) (_ nil)))
-               ((bi/Text s1) (StepOk (if (eq s s1) v (JStr s1)) 0 r))
-               ((bi/Flag b1) (StepOk (JBool b1) 0 r))
-               ((bi/Count n) (StepOk (JNum (if (and (= n -1) (equal m "charCodeAt")) (f64/ 0.0 0.0) (f64 n))) 0 r))
-               ((bi/Texts xs) (StepOk (JArr (apply vec (bi/list-wrap (lambda ((p str)) (JStr p)) xs nil))) 0 r))
-               ((bi/Oversize) (StepFatal (cat "ERR_LIMIT: JS string method " m " exceeds 64 KiB cap")))
-               (_ (StepThrow unsupported r))))))
+             (let ((a0 (js-val-to-str a))
+                   (x1 (if (or (equal m "slice") (equal m "substring") (equal m "split") (equal m "includes")
+                               (equal m "indexOf") (equal m "startsWith") (equal m "endsWith"))
+                         (numeric-arg b) nil)))
+               (match (bi/string-method s m a0 (js-val-to-str b) x x1
+                        (match a ((JUndef) t) (_ nil)) (match b ((JUndef) t) (_ nil)))
+                 ((bi/Text s1) (StepOk (if (eq s s1) v (JStr s1)) 0 r))
+                 ((bi/Flag b1) (StepOk (JBool b1) (len a0) r))
+                 ((bi/ScanFlag b1 sc) (StepOk (JBool b1) sc r))
+                 ((bi/Count n)
+                  (if (equal m "indexOf")
+                    (let* ((st (bi/bounded-index x1 0 0 (len s)))
+                           (sc (if (>= n 0) (+ (- n st) (len a0)) (- (len s) st))))
+                      (StepOk (JNum (f64 n)) sc r))
+                    (StepOk (JNum (if (and (= n -1) (equal m "charCodeAt")) (f64/ 0.0 0.0) (f64 n)))
+                      (bi/bounded-index x 0 0 (len s)) r)))
+                 ((bi/Texts xs) (StepOk (JArr (apply vec (bi/list-wrap (lambda ((p str)) (JStr p)) xs nil))) 0 r))
+                 ((bi/Oversize)
+                  (StepFatal (if (or (equal m "replace") (equal m "replaceAll"))
+                               "ERR_LIMIT: String.replace growth exceeds 64 KiB"
+                               (cat "ERR_LIMIT: JS string method " m " exceeds 64 KiB cap"))))
+                 (_ (StepThrow unsupported r)))))))
         (_ (StepThrow unsupported r)))))
+
+  ;; Exact `(fuel . heap)` cost of a string or number primitive method, proportional to actual scanned and allocated
+  ;; bytes (so O(1) charAt/slice/startsWith and incremental indexOf loops on long receivers are never overcharged).
+  (def- prim-method-cost ((val JsVal) (meth str) (v JsVal) (scan-sc i64)) -> (pair i64 i64)
+    (match val
+      ((JStr s)
+       (let ((n (len s)) (ol (match v ((JStr o) (len o)) (_ 0))) (same? (eq v val)))
+         (cond
+           ((equal meth "charAt") (cons 1 (+ 8 ol)))
+           ((equal meth "toString") (cons 1 0))
+           ((or (equal meth "startsWith") (equal meth "endsWith") (equal meth "includes")
+                (equal meth "indexOf") (equal meth "charCodeAt"))
+            (cons (+ 1 (/ scan-sc 16)) 8))
+           ((or (equal meth "slice") (equal meth "substring") (equal meth "repeat")
+                (equal meth "padStart") (equal meth "padEnd") (equal meth "concat"))
+            (cons (+ 1 (/ ol 16)) (if same? 0 (+ 8 ol))))
+           ((equal meth "split")
+            (let ((vb (js-val-bytes-deep v))) (cons (+ 1 (/ (+ n vb) 16)) vb)))
+           ((or (equal meth "replace") (equal meth "replaceAll"))
+            (let ((sc (if (> ol n) ol n))) (cons (+ 1 (/ sc 16)) (if same? 0 (+ 8 ol)))))
+           (t (cons (+ 1 (/ n 16)) (if same? 0 (+ 8 ol)))))))
+      (_ (cons 1 (val-bytes v)))))
 
   ;; Evaluate and meter a pure string/number method before continuing the postfix chain.
   (def- eval-prim-method ((toks (vec bi/JTok)) (val JsVal) (meth str) (pos i64) (r JsRealm)
                           (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (match (eval-args toks pos r lims depth nil)
       ((StepOk args p1 r1)
-       (let ((work (+ 1 (/ (+ (if (equal meth "repeat") 0 (val-bytes val))
-                               (val-bytes (arg args 0)) (val-bytes (arg args 1))) 16))))
-         (match (charge-fuel r1 work 0 lims)
+       (let ((pre-work (match val
+                         ((JStr s) (if (full-scan-method? meth) (+ 1 (/ (len s) 16)) 1))
+                         (_ 1))))
+         (match (charge-fuel r1 pre-work 0 lims)
            ((res/Err e) (StepFatal e))
            ((res/Ok pre)
             (match (primitive-method val meth args pre)
-              ((StepOk v _ r2)
-               (let ((bytes (if (eq v val) 0 (val-bytes v))))
-                 (match (charge-fuel r2 (+ 1 (/ bytes 16)) bytes lims)
+              ((StepOk v scan-sc r2)
+               (let* ((cost (prim-method-cost val meth v scan-sc))
+                      (rem-f (if (> (car cost) pre-work) (- (car cost) pre-work) 0)))
+                 (match (charge-fuel r2 rem-f (cdr cost) lims)
                    ((res/Err e) (StepFatal e)) ((res/Ok r3) (eval-postfix toks v p1 r3 lims depth)))))
               (other other))))))
       (other other)))
@@ -1278,13 +1385,15 @@
          (let* ((b0 (+ p1 1))
                 (web (web? r1))
                 (after-then (bi/body-end toks b0))
-                (has-else (tok-id? toks after-then "else"))
+                (has-else (and (>= after-then 0) (tok-id? toks after-then "else")))
                 (e0 (+ after-then 1))
                 (after-all (if has-else (bi/body-end toks e0) after-then)))
            (cond
              ((not (and (tok-punc? toks p1 ")") (or web (tok-punc? toks b0 "{")))) (StepFatal "SyntaxError: if expects ') {'"))
+             ((< after-then 0) (StepFatal "SyntaxError: unterminated '{'"))
              ((and has-else (not (or web (tok-punc? toks e0 "{") (tok-id? toks e0 "if"))))
               (StepFatal "SyntaxError: else expects '{'"))
+             ((< after-all 0) (StepFatal "SyntaxError: unterminated '{'"))
              ((js-truthy? cv)
               (match (exec-stmt toks b0 r1 lims (+ depth 1)) ((StepOk v _ r2) (StepOk v after-all r2)) (other other)))
              (has-else (match (exec-stmt toks e0 r1 lims (+ depth 1)) ((StepOk v _ r2) (StepOk v after-all r2)) (other other)))
@@ -1455,13 +1564,17 @@
     (if (not (tok-punc? toks pos "{"))
       (StepFatal "SyntaxError: try expects '{'")
       (let* ((after-try (bi/skip-block toks (+ pos 1) 1))
-             (has-catch (tok-id? toks after-try "catch"))
+             (has-catch (and (>= after-try 0) (tok-id? toks after-try "catch")))
              (catch-body (if has-catch (+ after-try 5) after-try))
-             (after-catch (if has-catch (bi/skip-block toks catch-body 1) after-try))
-             (has-fin (tok-id? toks after-catch "finally"))
+             (after-catch (if (and has-catch (tok-punc? toks (+ after-try 4) "{")) (bi/skip-block toks catch-body 1) after-try))
+             (has-fin (and (>= after-catch 0) (tok-id? toks after-catch "finally")))
              (fin-body (if has-fin (+ after-catch 2) after-catch))
-             (after-all (if has-fin (bi/skip-block toks fin-body 1) after-catch))
-             (shape-err (bi/try-shape-err toks after-try has-catch after-catch has-fin)))
+             (after-all (if (and has-fin (tok-punc? toks (+ after-catch 1) "{")) (bi/skip-block toks fin-body 1) after-catch))
+             (shape-err (cond ((< after-try 0) "SyntaxError: unterminated '{'")
+                              (t (let ((se (bi/try-shape-err toks after-try has-catch after-catch has-fin)))
+                                   (cond ((not (equal se "")) se)
+                                         ((or (< after-catch 0) (< after-all 0)) "SyntaxError: unterminated '{'")
+                                         (t "")))))))
         (if (not (equal shape-err ""))
           (StepFatal shape-err)
           (match (exec-block toks (+ pos 1) r lims (+ depth 1))
@@ -1469,7 +1582,12 @@
             ((StepFatal err) (StepFatal err))
             ((StepThrow msg r1)
               (cond
-                ((ctl-sig? msg) (StepThrow msg r1))
+                ((ctl-sig? msg)
+                 (if has-fin
+                   (match (exec-block toks fin-body r1 lims (+ depth 1))
+                     ((StepOk _ _ r2) (StepThrow msg r2))
+                     (other other))
+                   (StepThrow msg r1)))
                 (has-catch
                  (let* ((enm (bi/jtok-val (bi/tok-at toks (+ after-try 2))))
                         (r2 (make-jsrealm (put (jsrealm-vars r1) enm (JStr msg)) (jsrealm-dom r1) (jsrealm-logs r1)
@@ -1513,12 +1631,15 @@
               (not (or (web? r) (bi/for-clause-ok? toks (+ s2 1) rp nil)))
               (not (tok-punc? toks (+ rp 1) "{")))
         (StepFatal "SyntaxError: unsupported for-loop header")
-        (match (if (= pos s1) (StepOk (JUndef) (+ s1 1) r) (exec-stmt toks pos r lims (+ depth 1)))
-          ((StepOk _ p1 r1)
-           (if (not (= p1 (+ s1 1)))
-             (StepFatal "SyntaxError: malformed for-loop initializer")
-             (exec-for-loop toks (+ s1 1) s2 (+ s2 1) rp (+ rp 1) (bi/skip-block toks (+ rp 2) 1) r1 lims depth)))
-          (other other)))))
+        (let ((after (bi/skip-block toks (+ rp 2) 1)))
+          (if (< after 0)
+            (StepFatal "SyntaxError: unterminated '{'")
+            (match (if (= pos s1) (StepOk (JUndef) (+ s1 1) r) (exec-stmt toks pos r lims (+ depth 1)))
+              ((StepOk _ p1 r1)
+               (if (not (= p1 (+ s1 1)))
+                 (StepFatal "SyntaxError: malformed for-loop initializer")
+                 (exec-for-loop toks (+ s1 1) s2 (+ s2 1) rp (+ rp 1) after r1 lims depth)))
+              (other other)))))))
 
   ;; One iteration of a for-loop (charged one fuel unit, so `for (;;) {}` always exhausts fuel): evaluate cond in
   ;; [c0, c1), run the body block at b0, run the step in [s0, s1), then loop; `after` is the position past the body.
@@ -1553,11 +1674,12 @@
        (if (not (and (tok-punc? toks p1 ")") (tok-punc? toks (+ p1 1) "{")))
          (StepFatal "SyntaxError: while expects ') {'")
          (let ((after-body (bi/skip-block toks (+ p1 2) 1)))
-           (if (not (js-truthy? cv))
-             (StepOk (JUndef) after-body r1)
-             (match (loop-body (exec-block toks (+ p1 2) r1 lims (+ depth 1)) after-body)
-               ((StepOk _ p2 r2) (if (= p2 after-body) (StepOk (JUndef) after-body r2) (exec-while toks cond-pos r2 lims depth)))
-               (other other))))))
+           (cond
+             ((< after-body 0) (StepFatal "SyntaxError: unterminated '{'"))
+             ((not (js-truthy? cv)) (StepOk (JUndef) after-body r1))
+             (t (match (loop-body (exec-block toks (+ p1 2) r1 lims (+ depth 1)) after-body)
+                  ((StepOk _ p2 r2) (if (= p2 after-body) (StepOk (JUndef) after-body r2) (exec-while toks cond-pos r2 lims depth)))
+                  (other other)))))))
       (other other)))
 
   ;; Loop-body outcome: `break` becomes StepOk at `after` (the loop exit), `continue` and normal completion become

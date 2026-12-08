@@ -266,7 +266,8 @@
                                                (fxor 128 (fxand (fxshr cp 6) 63)))
                             (fxor 128 (fxand cp 63)))))))
 
-  ;; Value of the decimal (base 10) or hex (base 16) digits s[i, e), or -1 when empty, malformed or past U+10FFFF.
+  ;; Value of the decimal (base 10) or hex (base 16) digits s[i, e), saturating at 1114112 (decoded as U+FFFD by
+  ;; `push-cp` per WHATWG HTML5), or -1 when a non-digit byte appears.
   (def- num-ref-val ((s str) (i i64) (e i64) (base i64) (acc i64)) -> i64
     (if (>= i e)
       acc
@@ -275,7 +276,9 @@
                       ((and (= base 16) (>= b 97) (<= b 102)) (- b 87))
                       ((and (= base 16) (>= b 65) (<= b 70)) (- b 55))
                       (t -1))))
-        (if (or (< d 0) (> acc 1114111)) -1 (num-ref-val s (+ i 1) e base (+ (* acc base) d))))))
+        (if (< d 0)
+          -1
+          (num-ref-val s (+ i 1) e base (if (> acc 1114111) 1114112 (+ (* acc base) d)))))))
 
   ;; Decoded code point of the character reference whose body is s[a, e) (between `&` and `;`), or -1.
   (def- ref-cp ((s str) (a i64) (e i64)) -> i64
@@ -287,13 +290,14 @@
       ((> (- e a) 8) -1)
       (t (named-entity-cp (sub s a e)))))
 
-  ;; Index of the `;` ending a character reference that starts at i (the byte after `&`), within 10 bytes, or -1.
-  (def- ref-end ((s str) (i i64) (n i64) (k i64)) -> i64
+  ;; Index of the `;` ending a character reference starting at i (byte after `&`), bounded to 32 bytes for numeric
+  ;; references (leading zeros / large values) and 10 bytes for named entities, or -1.
+  (def- ref-end ((s str) (i i64) (n i64) (k i64) (lim i64)) -> i64
     (cond
-      ((or (>= i n) (> k 10)) -1)
+      ((or (>= i n) (> k lim)) -1)
       ((= (byte s i) 59) i)
       ((or (hws? (byte s i)) (= (byte s i) 38) (= (byte s i) 60)) -1)
-      (t (ref-end s (+ i 1) n (+ k 1)))))
+      (t (ref-end s (+ i 1) n (+ k 1) lim))))
 
   ;; Character-reference decoding loop of `legacy-decode-entities` (bulk-copies literal spans between `&` bytes).
   (def- decode-ents-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -303,7 +307,8 @@
         (if (fx< amp 0)
           (strbuf-to-str (strbuf-push-slice! sb s i n))
           (let* (((sb1 !strbuf) (if (fx> amp i) (strbuf-push-slice! sb s i amp) sb))
-                 (e (ref-end s (fx+ amp 1) n 0))
+                 (num? (and (fx< (fx+ amp 1) n) (fx= (byte s (fx+ amp 1)) 35)))
+                 (e (ref-end s (fx+ amp 1) n 0 (if num? 32 10)))
                  (cp (if (fx< e 0) -1 (ref-cp s (fx+ amp 1) e))))
             (if (fx< cp 0)
               (decode-ents-go s (fx+ amp 1) n (strbuf-push-byte! sb1 38))
@@ -314,8 +319,12 @@
   (def legacy-decode-entities ((s str)) -> str
     (if (fx< (find-char s 0 (len s) 38) 0) s (decode-ents-go s 0 (len s) (strbuf-new (len s)))))
 
+  ;; True when index k in s is at EOF or a tag-name delimiter (`>`, `/` or HTML whitespace).
+  (def- tag-delim? ((s str) (k i64) (n i64)) -> bool
+    (or (fx>= k n) (hws? (byte s k)) (fx= (byte s k) 62) (fx= (byte s k) 47)))
+
   ;; Crude bounded markup stripper for the forgiving fallback: bulk-copies plain text between `<...>` tags and
-  ;; fast-skips comments plus script/style/svg/noscript/template/iframe bodies.
+  ;; fast-skips comments plus script/style/svg/math/noscript/template/iframe bodies (requiring tag-name boundaries).
   (def- strip-tags-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
@@ -330,13 +339,20 @@
                      (e (if (fx< gt 0) n (fx+ gt 1)))
                      (tg (bytes-ascii-downcase (sub s lt (imin (fx+ lt 10) n))))
                      (skip-to (cond
-                                ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<script")) (find-sub-ci s "</script" e n))
-                                ((and (fx>= (len tg) 6) (equal (sub tg 0 6) "<style")) (find-sub-ci s "</style" e n))
-                                ((and (fx>= (len tg) 4) (equal (sub tg 0 4) "<svg")) (find-sub-ci s "</svg" e n))
-                                ((and (fx>= (len tg) 5) (equal (sub tg 0 5) "<math")) (find-sub-ci s "</math" e n))
-                                ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<noscript")) (find-sub-ci s "</noscript" e n))
-                                ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<template")) (find-sub-ci s "</template" e n))
-                                ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<iframe")) (find-sub-ci s "</iframe" e n))
+                                ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<script") (tag-delim? s (fx+ lt 7) n))
+                                 (find-sub-ci s "</script" e n))
+                                ((and (fx>= (len tg) 6) (equal (sub tg 0 6) "<style") (tag-delim? s (fx+ lt 6) n))
+                                 (find-sub-ci s "</style" e n))
+                                ((and (fx>= (len tg) 4) (equal (sub tg 0 4) "<svg") (tag-delim? s (fx+ lt 4) n))
+                                 (find-sub-ci s "</svg" e n))
+                                ((and (fx>= (len tg) 5) (equal (sub tg 0 5) "<math") (tag-delim? s (fx+ lt 5) n))
+                                 (find-sub-ci s "</math" e n))
+                                ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<noscript") (tag-delim? s (fx+ lt 9) n))
+                                 (find-sub-ci s "</noscript" e n))
+                                ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<template") (tag-delim? s (fx+ lt 9) n))
+                                 (find-sub-ci s "</template" e n))
+                                ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<iframe") (tag-delim? s (fx+ lt 7) n))
+                                 (find-sub-ci s "</iframe" e n))
                                 (t e))))
                 (strip-tags-go s (if (fx< skip-to 0) n skip-to) n (strbuf-push-byte! sb1 32)))))))))
 
