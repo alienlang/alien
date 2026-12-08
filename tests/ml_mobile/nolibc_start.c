@@ -143,6 +143,18 @@ void *hx_guarded(size_t bytes) {
     return (unsigned char *)base + data - bytes;
 }
 
+void *hx_guarded_lead(size_t bytes) {
+    size_t pg = (size_t)hx_getauxval(6); /* AT_PAGESZ */
+    if (pg == 0) pg = 4096;
+    size_t data = (bytes + pg - 1) / pg * pg;
+    if (data == 0) data = pg;
+    /* mmap the guard page and the data, then mprotect the first page. */
+    long base = sys6(222, 0, (long)(pg + data), 3, 0x22, -1, 0);
+    if (base < 0 && base > -4096) return 0;
+    if (sys3(226, base, (long)pg, 0) != 0) return 0;
+    return (unsigned char *)base + pg;
+}
+
 unsigned long hx_getauxval(unsigned long type) {
     for (const unsigned long *p = g_auxv; p != 0 && p[0] != 0; p += 2) {
         if (p[0] == type) return p[1];
