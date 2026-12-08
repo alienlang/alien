@@ -1889,3 +1889,22 @@ CUresult cuEventDestroy_v2(CUevent hEvent) {
     free(hEvent);
     return CUDA_SUCCESS;
 }
+
+#ifdef ALIEN_ML_MOCK_WITH_HOST_ALLOC
+/* Opt-in page-locked host allocations (malloc-backed), refused mid-capture like cuMemFree_v2. */
+CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
+    (void)Flags;
+    mock_log_call("cuMemHostAlloc");
+    if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+    if (!pp) return CUDA_ERROR_INVALID_VALUE;
+    *pp = malloc(bytesize ? bytesize : 1);
+    return *pp ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult cuMemFreeHost(void *p) {
+    mock_log_call("cuMemFreeHost");
+    if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+    free(p);
+    return CUDA_SUCCESS;
+}
+#endif

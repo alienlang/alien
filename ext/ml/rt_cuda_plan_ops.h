@@ -5153,7 +5153,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
         }
         hit = oldest;
         if (!hit->tune_done) hit->hot_calls = 1;
-    } else if (!rt_lt_maybe_tune_hot(st, bufs, hit, false, a, b, (RtSlot *)bias, NULL, errcode, errbuf, errsz)) {
+    } else if (!rt_lt_maybe_tune_hot(st, bufs, hit, false, a, b, NULL, (RtSlot *)bias, NULL, errcode, errbuf, errsz)) {
         return -1;
     }
     hit->used = ++lt->clock;
@@ -5338,7 +5338,7 @@ static bool rt_pr_lt_gemm_check(RtState *st, RtLtEpilogue ep, RtDtype odt, const
     bool is_bgrad = ep == RT_LT_BGRADB || ep == RT_LT_DRELU_BGRAD;
     bool need_aux = ep == RT_LT_DRELU_BGRAD;
     if (rt_lt_ep_takes_bias(ep) != (bias != NULL) || (c_in && !rt_lt_ep_forward(ep)) ||
-        (need_aux != (aux != NULL)) || (is_bgrad && (bias == a || bias == b || bias == aux)))
+        (need_aux != (aux != NULL)) || (is_bgrad && (bias == a || bias == b || bias == aux || bias->is_kv_pool)))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LT_GEMM operand mismatch or alias");
     if (M <= 0 || N <= 0 || K <= 0 || M > INT_MAX || N > INT_MAX || K > INT_MAX ||
         __builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(M, N, &mn) ||
