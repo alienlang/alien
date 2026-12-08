@@ -1306,6 +1306,997 @@ theorem am_ev_pinch_scale_clamp_idempotent (s : Int) :
   simp only [pinchScaleClampQ8, clamp]
   split <;> (try split) <;> (try split) <;> (try split) <;> omega
 
+-- =============================================================================
+-- Wave 10 Theorems (Wave 11A-3): AMDP v1 Delta Patcher, Structural State
+-- Auto-Migration (AM_RELOAD_FLAG_AUTO_MIGRATE), AmDevTape Deterministic
+-- Gesture-Tape Replay, and Incremental Per-Def Compiler & Multi-File Stability
+-- =============================================================================
+
+/-! ## Group 1: AMDP v1 Binary Delta Bytecode Patcher -/
+
+/-- Function table slot in AMBC v1: arity, locals, and its contiguous code-word slice. -/
+structure AmbcFnSlot where
+  arity : Nat
+  locals : Nat
+  code : List Nat
+  deriving DecidableEq, Repr
+
+/-- Single function replacement record inside an AMDP v1 binary delta patch. -/
+structure AmdpFnPatch where
+  fnIdx : Nat
+  slot : AmbcFnSlot
+  deriving DecidableEq, Repr
+
+/-- AMDP v1 wire header matching the 84-byte little-endian format in ext/touch/core/am_bc_spec.h. -/
+structure AmdpHeader where
+  magic : Nat
+  version : Nat
+  flags : Nat
+  reserved : Nat
+  newConstCount : Nat
+  newStrCount : Nat
+  patchedFnCount : Nat
+  totalBytes : Nat
+  deriving DecidableEq, Repr
+
+def AM_AMDP_MAGIC : Nat := 0x50444D41
+def AM_AMDP_VERSION : Nat := 1
+def AM_AMDP_HDR_SIZE : Nat := 84
+def AM_BC_MAX_BYTES : Nat := 4 * 1024 * 1024
+def AM_BC_MAX_CONSTS : Nat := 65536
+def AM_BC_MAX_STRS : Nat := 65536
+def AM_BC_CONST_WIRE_SIZE : Nat := 12
+
+/-- Header and bounds guard matching am_bc_apply_delta in ext/touch/core/am_reload.c. -/
+def amdpHeaderValid (h : AmdpHeader) (baseConstCount baseStrCount baseFnCount : Nat) : Prop :=
+  h.magic = AM_AMDP_MAGIC ∧
+  h.version = AM_AMDP_VERSION ∧
+  h.flags = 0 ∧
+  h.reserved = 0 ∧
+  AM_AMDP_HDR_SIZE ≤ h.totalBytes ∧
+  h.totalBytes ≤ AM_BC_MAX_BYTES ∧
+  h.newConstCount ≤ AM_BC_MAX_CONSTS ∧
+  h.newStrCount ≤ AM_BC_MAX_STRS ∧
+  baseConstCount + h.newConstCount ≤ AM_BC_MAX_CONSTS ∧
+  baseStrCount + h.newStrCount ≤ AM_BC_MAX_STRS ∧
+  h.patchedFnCount ≤ baseFnCount ∧
+  AM_AMDP_HDR_SIZE + h.newConstCount * AM_BC_CONST_WIRE_SIZE ≤ h.totalBytes
+
+/-- Replace the function table slot at index `idx` with `newSlot`. -/
+def amdpPatchSlot (fns : List AmbcFnSlot) (idx : Nat) (newSlot : AmbcFnSlot) : List AmbcFnSlot :=
+  fns.set idx newSlot
+
+/-- Apply an ordered list of AMDP function patches sequentially to a function table. -/
+def amdpApplyPatches (fns : List AmbcFnSlot) (patches : List AmdpFnPatch) : List AmbcFnSlot :=
+  patches.foldl (fun acc p => amdpPatchSlot acc p.fnIdx p.slot) fns
+
+/-- Contiguous AMBC code-word stream produced by concatenating every function slot's code. -/
+def ambcCodeStream (fns : List AmbcFnSlot) : List Nat :=
+  fns.flatMap (fun f => f.code)
+
+/-- Start code-word offset (pc_start) of function `i` in `fns`. -/
+def ambcFnCodeStart (fns : List AmbcFnSlot) (i : Nat) : Nat :=
+  (ambcCodeStream (fns.take i)).length
+
+/-- Exclusive end code-word offset (pc_end) of function `i` in `fns`. -/
+def ambcFnCodeEnd (fns : List AmbcFnSlot) (i : Nat) : Nat :=
+  (ambcCodeStream (fns.take (i + 1))).length
+
+private theorem ambcCodeStream_take_mono (fns : List AmbcFnSlot) {m n : Nat} (hmn : m ≤ n) :
+    (ambcCodeStream (fns.take m)).length ≤ (ambcCodeStream (fns.take n)).length := by
+  induction fns generalizing m n with
+  | nil => simp [ambcCodeStream]
+  | cons hd tl ih =>
+    cases m with
+    | zero => simp [ambcCodeStream]
+    | succ m' =>
+      cases n with
+      | zero => omega
+      | succ n' =>
+        simp only [List.take_succ_cons, ambcCodeStream, List.flatMap_cons, List.length_append]
+        have hsub := ih (Nat.le_of_succ_le_succ hmn)
+        simp only [ambcCodeStream] at hsub
+        omega
+
+private theorem ambcCodeStream_take_succ (fns : List AmbcFnSlot) {i : Nat} (hi : i < fns.length) :
+    (ambcCodeStream (fns.take (i + 1))).length =
+      (ambcCodeStream (fns.take i)).length + (fns[i]).code.length := by
+  induction fns generalizing i with
+  | nil => cases hi
+  | cons hd tl ih =>
+    cases i with
+    | zero =>
+      simp [ambcCodeStream]
+    | succ i' =>
+      simp only [List.take_succ_cons, ambcCodeStream, List.flatMap_cons, List.length_append,
+        List.getElem_cons_succ]
+      have hlt : i' < tl.length := Nat.lt_of_succ_lt_succ hi
+      have hsub := ih hlt
+      simp only [ambcCodeStream] at hsub
+      omega
+
+/-- Theorem 66 (AMDP v1 Single-Slot Patch Isolation):
+    Patching a function table at a valid index `idx < fns.length` preserves the
+    function table length, writes `newSlot` at `idx`, and leaves every other
+    function slot `j ≠ idx` bit-for-bit identical. -/
+theorem amdp_patch_slot_updates_target_preserves_others (fns : List AmbcFnSlot) (idx : Nat)
+    (newSlot : AmbcFnSlot) (hIdx : idx < fns.length) :
+    (amdpPatchSlot fns idx newSlot).length = fns.length ∧
+    (amdpPatchSlot fns idx newSlot)[idx]? = some newSlot ∧
+    (∀ j, j ≠ idx → (amdpPatchSlot fns idx newSlot)[j]? = fns[j]?) := by
+  refine ⟨List.length_set, ?_, ?_⟩
+  · simp [amdpPatchSlot, List.getElem?_set_self hIdx]
+  · intro j hne
+    simp [amdpPatchSlot, List.getElem?_set_ne (Ne.symm hne)]
+
+/-- Theorem 67 (AMDP v1 Empty Delta Identity):
+    Applying an empty AMDP delta (0 patched functions) is an exact identity on
+    the function table, the flattened bytecode word stream, and every function's
+    code-word offset. -/
+theorem amdp_empty_delta_exact_identity (fns : List AmbcFnSlot) :
+    amdpApplyPatches fns [] = fns ∧
+    ambcCodeStream (amdpApplyPatches fns []) = ambcCodeStream fns ∧
+    (∀ i, ambcFnCodeStart (amdpApplyPatches fns []) i = ambcFnCodeStart fns i) := by
+  simp [amdpApplyPatches]
+
+/-- Theorem 68 (AMDP v1 Patched Code Offset Monotonicity & Non-Overlap):
+    After applying any sequence of AMDP function patches, every function `i` has
+    exact code-slice span `pc_end - pc_start = slot[i].code.length`, any two
+    ordered functions `i < j` have strictly non-overlapping slices
+    `pc_end(i) ≤ pc_start(j)`, and every slice stays inside the total code stream. -/
+theorem amdp_code_offsets_monotone_and_nonoverlap (fns : List AmbcFnSlot)
+    (patches : List AmdpFnPatch) (i j : Nat)
+    (hij : i < j) (hj : j < (amdpApplyPatches fns patches).length) :
+    let fns' := amdpApplyPatches fns patches
+    have hi : i < fns'.length := Nat.lt_trans hij hj
+    ambcFnCodeStart fns' i ≤ ambcFnCodeEnd fns' i ∧
+    ambcFnCodeEnd fns' i - ambcFnCodeStart fns' i = (fns'[i]).code.length ∧
+    ambcFnCodeEnd fns' i ≤ ambcFnCodeStart fns' j ∧
+    ambcFnCodeEnd fns' j ≤ (ambcCodeStream fns').length := by
+  intro fns' hi
+  have hspan := ambcCodeStream_take_succ fns' hi
+  have hnonov := ambcCodeStream_take_mono fns' (Nat.succ_le_of_lt hij)
+  have hbound : (ambcCodeStream (fns'.take (j + 1))).length ≤ (ambcCodeStream fns').length := by
+    have h1 := ambcCodeStream_take_mono fns' (Nat.succ_le_of_lt hj)
+    have hlen : fns'.take fns'.length = fns' := List.take_length
+    rwa [hlen] at h1
+  refine ⟨?_, ?_, hnonov, hbound⟩
+  · simp only [ambcFnCodeStart, ambcFnCodeEnd]; omega
+  · simp only [ambcFnCodeStart, ambcFnCodeEnd]; omega
+
+/-- Theorem 69 (AMDP v1 Code-Stream Word Conservation on Slot Replacement):
+    Replacing function slot `idx < fns.length` with `newSlot` shifts the total
+    code-stream word count by the exact signed difference between the new and
+    replaced function body lengths: `len(stream') + len(old) = len(stream) + len(new)`. -/
+theorem amdp_code_stream_length_conservation (fns : List AmbcFnSlot) (idx : Nat)
+    (newSlot : AmbcFnSlot) (hIdx : idx < fns.length) :
+    (ambcCodeStream (amdpPatchSlot fns idx newSlot)).length + (fns[idx]).code.length =
+      (ambcCodeStream fns).length + newSlot.code.length := by
+  induction fns generalizing idx with
+  | nil => cases hIdx
+  | cons hd tl ih =>
+    cases idx with
+    | zero =>
+      simp only [amdpPatchSlot, List.set_cons_zero, ambcCodeStream, List.flatMap_cons,
+        List.length_append, List.getElem_cons_zero]
+      omega
+    | succ idx' =>
+      simp only [amdpPatchSlot, List.set_cons_succ, ambcCodeStream, List.flatMap_cons,
+        List.length_append, List.getElem_cons_succ]
+      have hlt : idx' < tl.length := Nat.lt_of_succ_lt_succ hIdx
+      have hsub := ih idx' hlt
+      simp only [amdpPatchSlot, ambcCodeStream] at hsub
+      omega
+
+/-- Theorem 70 (AMDP v1 Header Bounds Safety & Zero Uint32 Wraparound):
+    Any header passing the `amdpHeaderValid` guard keeps the header and
+    constant-pool section strictly inside `[0, totalBytes]` with zero uint32
+    wraparound on total length, pool counts, and constant-section end offset;
+    and invalid magic, version, or truncated header length are always rejected. -/
+theorem amdp_header_bounds_no_oob_no_u32_wrap (h : AmdpHeader) (baseC baseS baseF : Nat) :
+    (amdpHeaderValid h baseC baseS baseF →
+      AM_AMDP_HDR_SIZE + h.newConstCount * AM_BC_CONST_WIRE_SIZE ≤ h.totalBytes ∧
+      h.totalBytes < 2 ^ 32 ∧
+      baseC + h.newConstCount < 2 ^ 32 ∧
+      baseS + h.newStrCount < 2 ^ 32 ∧
+      AM_AMDP_HDR_SIZE + h.newConstCount * AM_BC_CONST_WIRE_SIZE < 2 ^ 32) ∧
+    ((h.magic ≠ AM_AMDP_MAGIC ∨ h.version ≠ AM_AMDP_VERSION ∨ h.totalBytes < AM_AMDP_HDR_SIZE) →
+      ¬ amdpHeaderValid h baseC baseS baseF) := by
+  constructor
+  · intro hv
+    rcases hv with ⟨_, _, _, _, _, hMax, hNC, _, hBC, hBS, _, hConstEnd⟩
+    simp only [AM_AMDP_HDR_SIZE, AM_BC_MAX_BYTES, AM_BC_MAX_CONSTS, AM_BC_MAX_STRS,
+      AM_BC_CONST_WIRE_SIZE] at hMax hNC hBC hBS hConstEnd ⊢
+    omega
+  · intro hBad hv
+    rcases hv with ⟨hMag, hVer, _, _, hMin, _, _, _, _, _, _, _⟩
+    rcases hBad with h1 | h2 | h3
+    · exact h1 hMag
+    · exact h2 hVer
+    · omega
+
+/-- Theorem 71 (AMDP v1 Sequential Delta Composition Equivalence):
+    Applying delta patch list `p1` followed by `p2` produces the exact same
+    function table and code stream as applying the concatenated delta `p1 ++ p2`. -/
+theorem amdp_delta_composition_equiv (fns : List AmbcFnSlot) (p1 p2 : List AmdpFnPatch) :
+    amdpApplyPatches (amdpApplyPatches fns p1) p2 = amdpApplyPatches fns (p1 ++ p2) ∧
+    ambcCodeStream (amdpApplyPatches (amdpApplyPatches fns p1) p2) =
+      ambcCodeStream (amdpApplyPatches fns (p1 ++ p2)) := by
+  have hfold : amdpApplyPatches (amdpApplyPatches fns p1) p2 = amdpApplyPatches fns (p1 ++ p2) := by
+    simp [amdpApplyPatches, List.foldl_append]
+  exact ⟨hfold, congrArg ambcCodeStream hfold⟩
+
+/-- Theorem 72 (AMDP v1 Disjoint Function-Slot Patch Commutativity):
+    Patching two distinct function indices `i ≠ j` produces the exact same
+    function table regardless of patch arrival order. -/
+theorem amdp_disjoint_patches_commute (fns : List AmbcFnSlot) (i j : Nat)
+    (s1 s2 : AmbcFnSlot) (hne : i ≠ j) :
+    amdpPatchSlot (amdpPatchSlot fns i s1) j s2 =
+      amdpPatchSlot (amdpPatchSlot fns j s2) i s1 := by
+  simp only [amdpPatchSlot]
+  exact List.set_comm s1 s2 hne
+
+/-! ## Group 2: Structural State Auto-Migration (AM_RELOAD_FLAG_AUTO_MIGRATE) -/
+
+/-- Runtime dynamic value tag for AMST structural auto-migration. -/
+inductive AmstTypeTag where
+  | tInt
+  | tBool
+  | tStr
+  | tVec
+  | tStruct
+  deriving DecidableEq, Repr
+
+/-- Tagged runtime field value carrying both its dynamic type tag and payload. -/
+structure AmstTaggedVal where
+  tag : AmstTypeTag
+  payload : Int
+  deriving DecidableEq, Repr
+
+/-- Schema field descriptor: field name and expected static type tag. -/
+structure StateFieldSchema where
+  name : String
+  expectedTag : AmstTypeTag
+  deriving DecidableEq, Repr
+
+/-- Runtime State field entry: field name paired with its tagged runtime value. -/
+structure StateFieldEntry where
+  name : String
+  val : AmstTaggedVal
+  deriving DecidableEq, Repr
+
+def AM_MAX_STATE_FIELDS : Nat := 64
+
+/-- Predicate stating that every field name in a runtime State struct is unique. -/
+def uniqueFieldNames : List StateFieldEntry → Prop
+  | [] => True
+  | e :: rest => (∀ r ∈ rest, r.name ≠ e.name) ∧ uniqueFieldNames rest
+
+/-- Field-name lookup matching `mig_struct_find` in ext/touch/core/am_reload.c. -/
+def lookupFieldByName (oldState : List StateFieldEntry) (fname : String) : Option AmstTaggedVal :=
+  match oldState with
+  | [] => none
+  | e :: rest => if e.name = fname then some e.val else lookupFieldByName rest fname
+
+/-- Migrate one State field by name and dynamic type tag, falling back to `defVal`
+    on missing field or type mismatch (also reporting whether preserved). -/
+def migrateSingleField (oldState : List StateFieldEntry) (spec : StateFieldSchema)
+    (defVal : AmstTaggedVal) : StateFieldEntry × Bool :=
+  match lookupFieldByName oldState spec.name with
+  | some oldVal =>
+    if oldVal.tag = spec.expectedTag then
+      ({ name := spec.name, val := oldVal }, true)
+    else
+      ({ name := spec.name, val := defVal }, false)
+  | none =>
+    ({ name := spec.name, val := defVal }, false)
+
+/-- Full structural State auto-migration over a new schema paired with init defaults. -/
+def structuralAutoMigrate (oldState : List StateFieldEntry)
+    (newSpecWithDefaults : List (StateFieldSchema × AmstTaggedVal)) : List StateFieldEntry :=
+  newSpecWithDefaults.map (fun p => (migrateSingleField oldState p.1 p.2).1)
+
+/-- Number of fields synthesized from init defaults during structural migration. -/
+def countDefaultedFields (oldState : List StateFieldEntry)
+    (newSpecWithDefaults : List (StateFieldSchema × AmstTaggedVal)) : Nat :=
+  (newSpecWithDefaults.filter (fun p => !(migrateSingleField oldState p.1 p.2).2)).length
+
+/-- Number of fields preserved from oldState during structural migration. -/
+def countPreservedFields (oldState : List StateFieldEntry)
+    (newSpecWithDefaults : List (StateFieldSchema × AmstTaggedVal)) : Nat :=
+  (newSpecWithDefaults.filter (fun p => (migrateSingleField oldState p.1 p.2).2)).length
+
+/-- Combined reload migration dispatch: identical schema hash takes the zero-copy
+    identity fast path; otherwise runs structural auto-migration. -/
+def autoMigrateWithSchemaHash (oldHash newHash : Nat)
+    (oldState : List StateFieldEntry)
+    (newSpecWithDefaults : List (StateFieldSchema × AmstTaggedVal))
+    : List StateFieldEntry × Nat :=
+  if oldHash = newHash then
+    (oldState, 0)
+  else
+    (structuralAutoMigrate oldState newSpecWithDefaults,
+     countDefaultedFields oldState newSpecWithDefaults)
+
+private theorem lookupFieldByName_eq_some_iff_mem
+    (st : List StateFieldEntry) (hUniq : uniqueFieldNames st) (fname : String) (v : AmstTaggedVal) :
+    lookupFieldByName st fname = some v ↔ { name := fname, val := v } ∈ st := by
+  induction st with
+  | nil => simp [lookupFieldByName]
+  | cons hd tl ih =>
+    rcases hUniq with ⟨hFresh, hTlUniq⟩
+    simp only [lookupFieldByName, List.mem_cons]
+    by_cases hEq : hd.name = fname
+    · constructor
+      · intro hSome
+        simp only [hEq, ↓reduceIte, Option.some.injEq] at hSome
+        left
+        cases hd
+        simp only at hEq hSome
+        subst hEq; subst hSome; rfl
+      · intro hMem
+        rcases hMem with hHead | hInTl
+        · simp only [hEq, ↓reduceIte, Option.some.injEq]
+          cases hd
+          simp only [StateFieldEntry.mk.injEq] at hHead
+          exact hHead.2.symm
+        · exfalso
+          exact hFresh { name := fname, val := v } hInTl hEq.symm
+    · simp only [hEq, ↓reduceIte]
+      constructor
+      · intro hSome
+        right
+        exact (ih hTlUniq).mp hSome
+      · intro hMem
+        rcases hMem with hHead | hInTl
+        · exfalso
+          cases hd
+          simp only [StateFieldEntry.mk.injEq] at hHead
+          exact hEq hHead.1.symm
+        · exact (ih hTlUniq).mpr hInTl
+
+/-- Theorem 73 (Auto-Migration Field-Name Lookup & Permutation Invariance):
+    If two runtime State snapshots `old1` and `old2` have unique field names and
+    contain the same field entries in any arbitrary order (permutation), then
+    field-name lookup agrees on every name and `structuralAutoMigrate` yields
+    the exact same migrated State and default count. -/
+theorem auto_migrate_lookup_permutation_invariant (old1 old2 : List StateFieldEntry)
+    (hUniq1 : uniqueFieldNames old1) (hUniq2 : uniqueFieldNames old2)
+    (hPerm : ∀ e, e ∈ old1 ↔ e ∈ old2)
+    (newSpec : List (StateFieldSchema × AmstTaggedVal)) :
+    (∀ fname, lookupFieldByName old1 fname = lookupFieldByName old2 fname) ∧
+    structuralAutoMigrate old1 newSpec = structuralAutoMigrate old2 newSpec := by
+  have hLookup : ∀ fname, lookupFieldByName old1 fname = lookupFieldByName old2 fname := by
+    intro fname
+    cases h1 : lookupFieldByName old1 fname with
+    | none =>
+      cases h2 : lookupFieldByName old2 fname with
+      | none => rfl
+      | some v =>
+        have hMem2 : { name := fname, val := v } ∈ old2 :=
+          (lookupFieldByName_eq_some_iff_mem old2 hUniq2 fname v).mp h2
+        have hMem1 : { name := fname, val := v } ∈ old1 := (hPerm _).mpr hMem2
+        have hSome1 : lookupFieldByName old1 fname = some v :=
+          (lookupFieldByName_eq_some_iff_mem old1 hUniq1 fname v).mpr hMem1
+        rw [h1] at hSome1
+        cases hSome1
+    | some v =>
+      have hMem1 : { name := fname, val := v } ∈ old1 :=
+        (lookupFieldByName_eq_some_iff_mem old1 hUniq1 fname v).mp h1
+      have hMem2 : { name := fname, val := v } ∈ old2 := (hPerm _).mp hMem1
+      exact ((lookupFieldByName_eq_some_iff_mem old2 hUniq2 fname v).mpr hMem2).symm
+  refine ⟨hLookup, ?_⟩
+  simp only [structuralAutoMigrate]
+  apply List.map_congr_left
+  intro p _
+  simp only [migrateSingleField, hLookup p.1.name]
+
+/-- Theorem 74 (Auto-Migration Surviving Field Preservation Across New-Schema Reordering):
+    Regardless of the slot position `i` where a surviving field `(spec, defVal)`
+    appears in the new schema, if `oldState` has that field with matching tag,
+    migration writes the exact preserved runtime value `oldVal` at slot `i`. -/
+theorem auto_migrate_surviving_field_reordered_preserved (oldState : List StateFieldEntry)
+    (newSpec : List (StateFieldSchema × AmstTaggedVal))
+    (i : Nat) (spec : StateFieldSchema) (defVal oldVal : AmstTaggedVal)
+    (hAt : newSpec[i]? = some (spec, defVal))
+    (hFound : lookupFieldByName oldState spec.name = some oldVal)
+    (hTag : oldVal.tag = spec.expectedTag) :
+    (structuralAutoMigrate oldState newSpec)[i]? =
+      some { name := spec.name, val := oldVal } := by
+  simp only [structuralAutoMigrate, List.getElem?_map, hAt, Option.map_some,
+    migrateSingleField, hFound, hTag, ↓reduceIte]
+
+/-- Theorem 75 (Auto-Migration Newly Added Field Default Synthesis Without Side Effects):
+    Appending a brand-new field `(newField, defVal)` absent from `oldState`
+    synthesizes `defVal` for that field, increments the defaulted count by 1,
+    and leaves all previously migrated surviving fields completely untouched. -/
+theorem auto_migrate_added_field_gets_default_no_side_effect (oldState : List StateFieldEntry)
+    (existing : List (StateFieldSchema × AmstTaggedVal))
+    (newField : StateFieldSchema) (defVal : AmstTaggedVal)
+    (hAbsent : lookupFieldByName oldState newField.name = none) :
+    structuralAutoMigrate oldState (existing ++ [(newField, defVal)]) =
+      structuralAutoMigrate oldState existing ++ [{ name := newField.name, val := defVal }] ∧
+    countDefaultedFields oldState (existing ++ [(newField, defVal)]) =
+      countDefaultedFields oldState existing + 1 := by
+  simp [structuralAutoMigrate, countDefaultedFields, migrateSingleField, hAbsent,
+    List.map_append, List.filter_append, List.length_append]
+
+/-- Theorem 76 (Auto-Migration Removed-Field Drop & 64-Field Schema Cap Preservation):
+    Structural auto-migration always produces a State whose length equals the
+    new schema length (preserving the `≤ 64` field cap), and every emitted field
+    name belongs to the new schema — so removed old fields are cleanly dropped. -/
+theorem auto_migrate_removed_fields_dropped_and_cap_preserved (oldState : List StateFieldEntry)
+    (newSpec : List (StateFieldSchema × AmstTaggedVal))
+    (hCap : newSpec.length ≤ AM_MAX_STATE_FIELDS) :
+    (structuralAutoMigrate oldState newSpec).length = newSpec.length ∧
+    (structuralAutoMigrate oldState newSpec).length ≤ AM_MAX_STATE_FIELDS ∧
+    (∀ e ∈ structuralAutoMigrate oldState newSpec, ∃ p ∈ newSpec, p.1.name = e.name) := by
+  refine ⟨by simp [structuralAutoMigrate], ?_, ?_⟩
+  · simpa [structuralAutoMigrate, List.length_map] using hCap
+  · intro e he
+    simp only [structuralAutoMigrate, List.mem_map] at he
+    rcases he with ⟨p, hp, hEq⟩
+    refine ⟨p, hp, ?_⟩
+    rw [← hEq]
+    unfold migrateSingleField
+    cases lookupFieldByName oldState p.1.name with
+    | none => rfl
+    | some oldVal =>
+      by_cases htag : oldVal.tag = p.1.expectedTag <;> simp [htag]
+
+/-- Theorem 77 (Auto-Migration Preserved + Defaulted Field Partition Exactness):
+    Every field in the new schema is classified as either preserved or defaulted,
+    so `preserved + defaulted = newSpec.length` with zero missing or double-counted
+    fields. -/
+theorem auto_migrate_preserved_plus_defaulted_eq_length (oldState : List StateFieldEntry)
+    (newSpec : List (StateFieldSchema × AmstTaggedVal)) :
+    countPreservedFields oldState newSpec + countDefaultedFields oldState newSpec =
+      newSpec.length := by
+  induction newSpec with
+  | nil => simp [countPreservedFields, countDefaultedFields]
+  | cons hd tl ih =>
+    simp only [countPreservedFields, countDefaultedFields, List.filter_cons, List.length_cons] at ih ⊢
+    cases (migrateSingleField oldState hd.1 hd.2).2 <;> simp <;> omega
+
+/-- Theorem 78 (Auto-Migration Identical Schema Hash Exact Identity):
+    When old and new schema hashes match, reload takes the exact identity fast
+    path (zero field changes, zero defaults synthesized). Moreover, even full
+    structural migration over a unique-named State paired with its own exact
+    schema reproduces `oldState` bit-for-bit with 0 defaults synthesized. -/
+theorem auto_migrate_identical_schema_hash_identity (h : Nat) (oldState : List StateFieldEntry)
+    (hUniq : uniqueFieldNames oldState)
+    (newSpec : List (StateFieldSchema × AmstTaggedVal)) :
+    autoMigrateWithSchemaHash h h oldState newSpec = (oldState, 0) ∧
+    (let selfSpec := oldState.map (fun e => ({ name := e.name, expectedTag := e.val.tag }, e.val))
+     structuralAutoMigrate oldState selfSpec = oldState ∧
+     countDefaultedFields oldState selfSpec = 0) := by
+  refine ⟨by simp [autoMigrateWithSchemaHash], ?_⟩
+  dsimp only
+  have hEach : ∀ e ∈ oldState,
+      migrateSingleField oldState { name := e.name, expectedTag := e.val.tag } e.val = (e, true) := by
+    intro e he
+    have hLook : lookupFieldByName oldState e.name = some e.val :=
+      (lookupFieldByName_eq_some_iff_mem oldState hUniq e.name e.val).mpr he
+    simp [migrateSingleField, hLook]
+  constructor
+  · simp only [structuralAutoMigrate, List.map_map, Function.comp_def]
+    have hId : List.map (fun e => (migrateSingleField oldState
+        { name := e.name, expectedTag := e.val.tag } e.val).1) oldState =
+        List.map id oldState := by
+      apply List.map_congr_left
+      intro e he
+      simp [hEach e he]
+    exact hId.trans (List.map_id oldState)
+  · simp only [countDefaultedFields, List.length_eq_zero_iff, List.filter_eq_nil_iff]
+    intro p hp
+    simp only [List.mem_map] at hp
+    rcases hp with ⟨e, he, rfl⟩
+    simp [hEach e he]
+
+/-- Theorem 79 (Auto-Migration Type-Mismatch Safe Fallback to Default):
+    If a same-named field exists in `oldState` whose dynamic runtime tag differs
+    from the new schema's `expectedTag`, migration refuses to reinterpret the
+    payload and instead emits the well-typed `defVal` (marked defaulted). -/
+theorem auto_migrate_type_mismatch_falls_back_to_default (oldState : List StateFieldEntry)
+    (spec : StateFieldSchema) (oldVal defVal : AmstTaggedVal)
+    (hFound : lookupFieldByName oldState spec.name = some oldVal)
+    (hMismatch : oldVal.tag ≠ spec.expectedTag)
+    (hDefTyped : defVal.tag = spec.expectedTag) :
+    migrateSingleField oldState spec defVal = ({ name := spec.name, val := defVal }, false) ∧
+    (migrateSingleField oldState spec defVal).1.val.tag = spec.expectedTag := by
+  simp [migrateSingleField, hFound, hMismatch, hDefTyped]
+
+/-! ## Group 3: AmDevTape Deterministic Gesture-Tape Replay -/
+
+def AM_DEV_TAPE_MAX_TURNS : Nat := 64
+def AM_DEV_TAPE_BUF_BYTES : Nat := 65536
+
+/-- Single recorded AMEV turn inside AmDevTape. -/
+structure DevTapeTurn where
+  turnIdx : Nat
+  byteOff : Nat
+  byteLen : Nat
+  payload : List Nat
+  deriving DecidableEq, Repr
+
+/-- AmDevTape recording buffer matching ext/touch/core/am_runtime.h. -/
+structure DevTape where
+  turns : List DevTapeTurn
+  evUsed : Nat
+  deriving DecidableEq, Repr
+
+/-- Empty initialized AmDevTape (matches am_dev_tape_init). -/
+def devTapeEmpty : DevTape := { turns := [], evUsed := 0 }
+
+/-- Full AmDevTape structural invariant:
+    - turn count ≤ 64 (`AM_DEV_TAPE_MAX_TURNS`)
+    - byte buffer used ≤ 65536 (`AM_DEV_TAPE_BUF_BYTES`)
+    - sequential turn indices `0, 1, ..., turns.length - 1`
+    - positive, payload-exact, in-bounds, pairwise-disjoint byte slices. -/
+def devTapeWellFormed (tape : DevTape) : Prop :=
+  tape.turns.length ≤ AM_DEV_TAPE_MAX_TURNS ∧
+  tape.evUsed ≤ AM_DEV_TAPE_BUF_BYTES ∧
+  (∀ i (hi : i < tape.turns.length),
+    (tape.turns[i]).turnIdx = i ∧
+    0 < (tape.turns[i]).byteLen ∧
+    (tape.turns[i]).byteLen = (tape.turns[i]).payload.length ∧
+    (tape.turns[i]).byteOff + (tape.turns[i]).byteLen ≤ tape.evUsed) ∧
+  (∀ i j (hi : i < tape.turns.length) (hj : j < tape.turns.length),
+    i < j → (tape.turns[i]).byteOff + (tape.turns[i]).byteLen ≤ (tape.turns[j]).byteOff)
+
+/-- Record one AMEV turn into AmDevTape (matches am_dev_tape_record). -/
+def devTapeRecord (tape : DevTape) (payload : List Nat) : Option DevTape :=
+  if payload.length = 0 then none
+  else if tape.turns.length ≥ AM_DEV_TAPE_MAX_TURNS then none
+  else if tape.evUsed + payload.length > AM_DEV_TAPE_BUF_BYTES then none
+  else
+    some {
+      turns := tape.turns ++ [{
+        turnIdx := tape.turns.length,
+        byteOff := tape.evUsed,
+        byteLen := payload.length,
+        payload := payload
+      }],
+      evUsed := tape.evUsed + payload.length
+    }
+
+/-- Deterministic sequential replay of recorded AMEV turns; returns `none` on trap. -/
+def devTapeReplayTurns {S : Type} (step : S → List Nat → Option S)
+    (st : S) (turns : List DevTapeTurn) : Option S :=
+  match turns with
+  | [] => some st
+  | t :: rest =>
+    match step st t.payload with
+    | none => none
+    | some st' => devTapeReplayTurns step st' rest
+
+/-- Atomic commit/rollback replay matching tape_replay_inner in ext/touch/core/am_reload.c:
+    commits replayed state iff all turns succeed, otherwise restores exact committedState. -/
+def devTapeAtomicReplay {S : Type} (step : S → List Nat → Option S)
+    (committedState ckptState : S) (tape : DevTape) : S × Bool :=
+  match devTapeReplayTurns step ckptState tape.turns with
+  | some finalState => (finalState, true)
+  | none => (committedState, false)
+
+/-- Theorem 80 (AmDevTape Record Preserves Capacity, Buffer & Disjoint-Slice Invariants):
+    An empty tape is well-formed, and every accepted `devTapeRecord` step
+    maintains `devTapeWellFormed` (including `turns.length ≤ 64` and
+    `evUsed ≤ 65536`), advancing turn count by 1 and `evUsed` by `payload.length`. -/
+theorem dev_tape_record_preserves_bounds (tape tape' : DevTape) (payload : List Nat)
+    (hWf : devTapeWellFormed tape)
+    (hRec : devTapeRecord tape payload = some tape') :
+    devTapeWellFormed devTapeEmpty ∧
+    devTapeWellFormed tape' ∧
+    tape'.turns.length = tape.turns.length + 1 ∧
+    tape'.evUsed = tape.evUsed + payload.length := by
+  have hEmptyWf : devTapeWellFormed devTapeEmpty := by
+    refine ⟨by simp [devTapeEmpty, AM_DEV_TAPE_MAX_TURNS],
+            by simp [devTapeEmpty, AM_DEV_TAPE_BUF_BYTES], ?_, ?_⟩
+    · intro i hi; simp [devTapeEmpty] at hi
+    · intro i _ hi _ _; simp [devTapeEmpty] at hi
+  rcases hWf with ⟨_, _, hSlots, hDisj⟩
+  unfold devTapeRecord at hRec
+  by_cases hLen0 : payload.length = 0
+  · simp [hLen0] at hRec
+  · by_cases hTurnsGe : tape.turns.length ≥ AM_DEV_TAPE_MAX_TURNS
+    · simp [hLen0, hTurnsGe] at hRec
+    · by_cases hBufGt : tape.evUsed + payload.length > AM_DEV_TAPE_BUF_BYTES
+      · simp [hLen0, hTurnsGe, hBufGt] at hRec
+      · simp only [hLen0, hTurnsGe, hBufGt, ↓reduceIte, Option.some.injEq] at hRec
+        subst hRec
+        have hLenPos : 0 < payload.length := Nat.pos_of_ne_zero hLen0
+        refine ⟨hEmptyWf, ?_, by simp, rfl⟩
+        refine ⟨?_, ?_, ?_, ?_⟩
+        · simp [AM_DEV_TAPE_MAX_TURNS] at hTurnsGe ⊢; omega
+        · simp [AM_DEV_TAPE_BUF_BYTES] at hBufGt ⊢; omega
+        · intro i hi
+          simp only [List.length_append, List.length_singleton] at hi
+          by_cases hOld : i < tape.turns.length
+          · rw [List.getElem_append_left hOld]
+            rcases hSlots i hOld with ⟨hIdx, hPos, hEqLen, hEnd⟩
+            exact ⟨hIdx, hPos, hEqLen, by dsimp only; omega⟩
+          · have hiEq : i = tape.turns.length := by omega
+            subst hiEq
+            rw [List.getElem_append_right (Nat.le_refl _)]
+            simp [hLenPos]
+        · intro i j hi hj hij
+          simp only [List.length_append, List.length_singleton] at hi hj
+          have hiOld : i < tape.turns.length := by omega
+          rw [List.getElem_append_left hiOld]
+          by_cases hjOld : j < tape.turns.length
+          · rw [List.getElem_append_left hjOld]
+            exact hDisj i j hiOld hjOld hij
+          · have hjEq : j = tape.turns.length := by omega
+            subst hjEq
+            rw [List.getElem_append_right (Nat.le_refl _)]
+            simp only [Nat.sub_self, List.getElem_cons_zero]
+            exact (hSlots i hiOld).2.2.2
+
+/-- Theorem 81 (AmDevTape Record Fail-Closed Overflow & Empty-Payload Rejection):
+    `devTapeRecord` rejects empty payloads (`len = 0`), full turn capacity
+    (`turns.length ≥ 64`), and byte-buffer overflow (`evUsed + len > 65536`),
+    returning `none` so no partial tape mutation can occur. -/
+theorem dev_tape_record_rejects_overflow (tape : DevTape) (payload : List Nat)
+    (hBad : payload.length = 0 ∨
+            tape.turns.length ≥ AM_DEV_TAPE_MAX_TURNS ∨
+            tape.evUsed + payload.length > AM_DEV_TAPE_BUF_BYTES) :
+    devTapeRecord tape payload = none := by
+  unfold devTapeRecord
+  rcases hBad with h0 | hTurns | hBuf
+  · simp [h0]
+  · by_cases h0 : payload.length = 0
+    · simp [h0]
+    · simp [h0, hTurns]
+  · by_cases h0 : payload.length = 0
+    · simp [h0]
+    · by_cases hT : tape.turns.length ≥ AM_DEV_TAPE_MAX_TURNS
+      · simp [h0, hT]
+      · simp [h0, hT, hBuf]
+
+/-- Theorem 82 (AmDevTape Monotonic Turn Indices & Disjoint In-Bounds Byte Slices):
+    For any well-formed AmDevTape and any ordered pair of turns `i < j`, turn
+    indices are strictly monotonic, byte offsets are strictly increasing, the
+    two AMEV byte slices `[off_i, off_i + len_i)` and `[off_j, off_j + len_j)`
+    are disjoint, and both lie inside `[0, 65536]`. -/
+theorem dev_tape_turns_monotone_and_slices_disjoint (tape : DevTape) (i j : Nat)
+    (hWf : devTapeWellFormed tape)
+    (hi : i < tape.turns.length) (hj : j < tape.turns.length) (hij : i < j) :
+    (tape.turns[i]).turnIdx < (tape.turns[j]).turnIdx ∧
+    (tape.turns[i]).byteOff < (tape.turns[j]).byteOff ∧
+    (tape.turns[i]).byteOff + (tape.turns[i]).byteLen ≤ (tape.turns[j]).byteOff ∧
+    (tape.turns[j]).byteOff + (tape.turns[j]).byteLen ≤ AM_DEV_TAPE_BUF_BYTES := by
+  rcases hWf with ⟨_, hBuf, hSlots, hDisj⟩
+  rcases hSlots i hi with ⟨hIdxI, hPosI, _, _⟩
+  rcases hSlots j hj with ⟨hIdxJ, _, _, hEndJ⟩
+  have hSep := hDisj i j hi hj hij
+  refine ⟨?_, ?_, hSep, ?_⟩ <;> omega
+
+/-- Theorem 83 (AmDevTape Replay Determinism):
+    Given identical checkpoints, identical recorded AMEV turn sequences, and any
+    two deterministic step functions agreeing pointwise, gesture-tape replay
+    produces the exact same final state and commit verdict. -/
+theorem dev_tape_replay_deterministic {S : Type}
+    (step1 step2 : S → List Nat → Option S)
+    (hStepEq : ∀ s ev, step1 s ev = step2 s ev)
+    (committed ckpt1 ckpt2 : S) (tape1 tape2 : DevTape)
+    (hCkpt : ckpt1 = ckpt2) (hTurns : tape1.turns = tape2.turns) :
+    devTapeReplayTurns step1 ckpt1 tape1.turns = devTapeReplayTurns step2 ckpt2 tape2.turns ∧
+    devTapeAtomicReplay step1 committed ckpt1 tape1 =
+      devTapeAtomicReplay step2 committed ckpt2 tape2 := by
+  have hReplay : ∀ (ts : List DevTapeTurn) (s : S),
+      devTapeReplayTurns step1 s ts = devTapeReplayTurns step2 s ts := by
+    intro ts
+    induction ts with
+    | nil => intro s; rfl
+    | cons t rest ih =>
+      intro s
+      simp only [devTapeReplayTurns, hStepEq s t.payload]
+      cases step2 s t.payload with
+      | none => rfl
+      | some s' => exact ih s'
+  have hEq : devTapeReplayTurns step1 ckpt1 tape1.turns =
+      devTapeReplayTurns step2 ckpt2 tape2.turns := by
+    rw [hCkpt, hTurns]
+    exact hReplay tape2.turns ckpt2
+  exact ⟨hEq, by simp [devTapeAtomicReplay, hEq]⟩
+
+private theorem devTapeReplayTurns_append {S : Type}
+    (step : S → List Nat → Option S) (st : S) (t1 t2 : List DevTapeTurn) :
+    devTapeReplayTurns step st (t1 ++ t2) =
+      match devTapeReplayTurns step st t1 with
+      | none => none
+      | some mid => devTapeReplayTurns step mid t2 := by
+  induction t1 generalizing st with
+  | nil => simp [devTapeReplayTurns]
+  | cons hd tl ih =>
+    simp only [List.cons_append, devTapeReplayTurns]
+    cases step st hd.payload with
+    | none => rfl
+    | some st' => exact ih st'
+
+/-- Theorem 84 (AmDevTape Mid-Replay Trap Short-Circuits Remaining Suffix):
+    If replaying `prefixTurns` reaches `midState` and the next turn `trapTurn`
+    traps (`step midState trapTurn.payload = none`), then the entire replay of
+    `prefixTurns ++ [trapTurn] ++ suffixTurns` aborts with `none` for every
+    possible trailing suffix. -/
+theorem dev_tape_replay_mid_trap_aborts_suffix {S : Type}
+    (step : S → List Nat → Option S) (ckpt midState : S)
+    (prefixTurns suffixTurns : List DevTapeTurn) (trapTurn : DevTapeTurn)
+    (hPrefix : devTapeReplayTurns step ckpt prefixTurns = some midState)
+    (hTrap : step midState trapTurn.payload = none) :
+    devTapeReplayTurns step ckpt (prefixTurns ++ [trapTurn] ++ suffixTurns) = none := by
+  rw [List.append_assoc, devTapeReplayTurns_append, hPrefix]
+  simp [devTapeReplayTurns, hTrap]
+
+/-- Theorem 85 (AmDevTape Atomic Rollback on Mid-Replay Trap):
+    Whenever a mid-replay trap occurs at any turn inside the tape, atomic replay
+    restores the exact pre-replay `committedState` with `committed = false`
+    (zero partial mutation leaks from the successful prefix). -/
+theorem dev_tape_atomic_rollback_on_trap {S : Type}
+    (step : S → List Nat → Option S) (committedState ckptState midState : S)
+    (prefixTurns suffixTurns : List DevTapeTurn) (trapTurn : DevTapeTurn)
+    (tape : DevTape)
+    (hTape : tape.turns = prefixTurns ++ [trapTurn] ++ suffixTurns)
+    (hPrefix : devTapeReplayTurns step ckptState prefixTurns = some midState)
+    (hTrap : step midState trapTurn.payload = none) :
+    devTapeAtomicReplay step committedState ckptState tape = (committedState, false) := by
+  have hNone : devTapeReplayTurns step ckptState tape.turns = none := by
+    rw [hTape]
+    exact dev_tape_replay_mid_trap_aborts_suffix step ckptState midState
+      prefixTurns suffixTurns trapTurn hPrefix hTrap
+  simp [devTapeAtomicReplay, hNone]
+
+/-! ## Group 4: Incremental Per-Def Compiler & Multi-File Hash Stability -/
+
+/-- Cached top-level definition slot in the Wave 10 incremental compiler (lib/touch/inc_compile.aln). -/
+structure IncDefEntry where
+  defId : Nat
+  fnIdx : Nat
+  poolIdx : Nat
+  contentHash : Nat
+  deps : List Nat
+  deriving DecidableEq, Repr
+
+/-- Multi-file module content-hash summary for workspace-level incremental stability. -/
+structure IncModuleHash where
+  fileId : Nat
+  formHashes : List Nat
+  deriving DecidableEq, Repr
+
+/-- Direct dirty definition ids: forms whose FNV-1a-64 content hash changed. -/
+def incDirectDirtyIds (oldDefs newDefs : List IncDefEntry) : List Nat :=
+  (oldDefs.zip newDefs).filterMap (fun p =>
+    if p.1.contentHash ≠ p.2.contentHash then some p.2.defId else none)
+
+/-- Full dirty set including directly edited forms and single-hop dependents. -/
+def incDirtyWithDeps (oldDefs newDefs : List IncDefEntry) : List Nat :=
+  let direct := incDirectDirtyIds oldDefs newDefs
+  (oldDefs.zip newDefs).filterMap (fun p =>
+    if p.1.contentHash ≠ p.2.contentHash || p.2.deps.any (fun d => direct.contains d) then
+      some p.2.defId
+    else none)
+
+/-- Incremental compile step: recompiles dirty forms while preserving exact cached
+    entries (including poolIdx and fnIdx) for every untouched non-dirty form. -/
+def incCompileStep (oldDefs newDefs : List IncDefEntry) (nextPoolBase : Nat)
+    : List IncDefEntry :=
+  let dirty := incDirtyWithDeps oldDefs newDefs
+  (oldDefs.zip newDefs).map (fun p =>
+    if dirty.contains p.2.defId then
+      { p.2 with fnIdx := p.1.fnIdx, poolIdx := nextPoolBase + p.1.fnIdx }
+    else
+      p.1)
+
+/-- Multi-file dirty module ids: files whose form-hash sequence changed. -/
+def incDirtyModules (oldMods newMods : List IncModuleHash) : List Nat :=
+  (oldMods.zip newMods).filterMap (fun p =>
+    if p.1.formHashes ≠ p.2.formHashes then some p.2.fileId else none)
+
+/-- Theorem 86 (Incremental Compiler No-Op Edit Zero-Recompile Stability):
+    When every paired form preserves its exact content hash, both the direct
+    dirty set and dependency-closed dirty set are empty (0 functions recompiled)
+    and `incCompileStep` returns the exact cached `oldDefs` table unchanged. -/
+theorem inc_unchanged_hashes_empty_dirty_set (oldDefs newDefs : List IncDefEntry)
+    (nextPoolBase : Nat)
+    (hHashes : oldDefs.map (fun d => d.contentHash) = newDefs.map (fun d => d.contentHash)) :
+    incDirectDirtyIds oldDefs newDefs = [] ∧
+    incDirtyWithDeps oldDefs newDefs = [] ∧
+    (incDirtyWithDeps oldDefs newDefs).length = 0 ∧
+    incCompileStep oldDefs newDefs nextPoolBase = oldDefs := by
+  have hDirect : incDirectDirtyIds oldDefs newDefs = [] := by
+    unfold incDirectDirtyIds
+    induction oldDefs generalizing newDefs with
+    | nil => cases newDefs <;> rfl
+    | cons o os ih =>
+      cases newDefs with
+      | nil => cases hHashes
+      | cons n ns =>
+        simp only [List.map_cons, List.cons.injEq] at hHashes
+        simp only [List.zip_cons_cons, List.filterMap_cons, hHashes.1, ne_eq, not_true_eq_false,
+          ↓reduceIte]
+        exact ih ns hHashes.2
+  have hDirty : incDirtyWithDeps oldDefs newDefs = [] := by
+    unfold incDirtyWithDeps
+    rw [hDirect]
+    have hAux : ∀ (os ns : List IncDefEntry),
+        os.map (fun d => d.contentHash) = ns.map (fun d => d.contentHash) →
+        (os.zip ns).filterMap (fun p =>
+          if (decide (p.1.contentHash ≠ p.2.contentHash) ||
+              p.2.deps.any (fun d => ([] : List Nat).contains d)) = true then
+            some p.2.defId
+          else none) = [] := by
+      intro os
+      induction os with
+      | nil => intro ns _; cases ns <;> rfl
+      | cons o os' ih =>
+        intro ns hH
+        cases ns with
+        | nil => cases hH
+        | cons n ns' =>
+          simp only [List.map_cons, List.cons.injEq] at hH
+          have hHead : (if (decide (o.contentHash ≠ n.contentHash) ||
+              n.deps.any (fun d => ([] : List Nat).contains d)) = true then
+              some n.defId else none) = none := by
+            simp [hH.1]
+          rw [List.zip_cons_cons, List.filterMap_cons, hHead]
+          exact ih ns' hH.2
+    exact hAux oldDefs newDefs hHashes
+  have hStep : incCompileStep oldDefs newDefs nextPoolBase = oldDefs := by
+    unfold incCompileStep
+    rw [hDirty]
+    have hMapFst : ∀ (os ns : List IncDefEntry),
+        os.map (fun d => d.contentHash) = ns.map (fun d => d.contentHash) →
+        (os.zip ns).map (fun p =>
+          if (([] : List Nat).contains p.2.defId) = true then
+            { p.2 with fnIdx := p.1.fnIdx, poolIdx := nextPoolBase + p.1.fnIdx }
+          else p.1) = os := by
+      intro os
+      induction os with
+      | nil => intro ns _; cases ns <;> rfl
+      | cons o os' ih =>
+        intro ns hH
+        cases ns with
+        | nil => cases hH
+        | cons n ns' =>
+          simp only [List.map_cons, List.cons.injEq] at hH
+          simp only [List.zip_cons_cons, List.map_cons, List.contains_nil, Bool.false_eq_true,
+            ↓reduceIte]
+          exact congrArg (List.cons o) (ih ns' hH.2)
+    exact hMapFst oldDefs newDefs hHashes
+  exact ⟨hDirect, hDirty, by simp [hDirty], hStep⟩
+
+/-- Theorem 87 (Multi-File Workspace Content-Hash Stability):
+    Across a multi-file project, if every module's form-hash list is unchanged,
+    `incDirtyModules` is empty (zero modules invalidated or recompiled). -/
+theorem inc_multifile_unchanged_hashes_zero_dirty (oldMods newMods : List IncModuleHash)
+    (hHashes : oldMods.map (fun m => m.formHashes) = newMods.map (fun m => m.formHashes)) :
+    incDirtyModules oldMods newMods = [] := by
+  unfold incDirtyModules
+  induction oldMods generalizing newMods with
+  | nil => cases newMods <;> rfl
+  | cons o os ih =>
+    cases newMods with
+    | nil => cases hHashes
+    | cons n ns =>
+      simp only [List.map_cons, List.cons.injEq] at hHashes
+      simp only [List.zip_cons_cons, List.filterMap_cons, hHashes.1, ne_eq, not_true_eq_false,
+        ↓reduceIte]
+      exact ih ns hHashes.2
+
+/-- Theorem 88 (Single-Form Edit Exact Dirty-Set Localization):
+    If `oldDefs` and `newDefs` have equal length and differ in content hash at
+    exactly one index `k < oldDefs.length`, then `incDirectDirtyIds` is the exact
+    singleton `[newDefs[k].defId]`, and every form marked dirty in
+    `incDirtyWithDeps` is either that edited form or directly depends on it. -/
+theorem inc_single_form_edit_dirty_set_exact (oldDefs newDefs : List IncDefEntry) (k : Nat)
+    (hLen : oldDefs.length = newDefs.length)
+    (hk : k < oldDefs.length)
+    (hDiff : (oldDefs[k]).contentHash ≠ (newDefs[k]'(hLen ▸ hk)).contentHash)
+    (hSame : ∀ i (hi : i < oldDefs.length), i ≠ k →
+      (oldDefs[i]).contentHash = (newDefs[i]'(hLen ▸ hi)).contentHash) :
+    let editedId := (newDefs[k]'(hLen ▸ hk)).defId
+    incDirectDirtyIds oldDefs newDefs = [editedId] ∧
+    (∀ id ∈ incDirtyWithDeps oldDefs newDefs,
+      id = editedId ∨ ∃ n ∈ newDefs, n.defId = id ∧ editedId ∈ n.deps) := by
+  have hDirect : incDirectDirtyIds oldDefs newDefs = [(newDefs[k]'(hLen ▸ hk)).defId] := by
+    unfold incDirectDirtyIds
+    induction oldDefs generalizing newDefs k with
+    | nil => cases hk
+    | cons o os ih =>
+      cases newDefs with
+      | nil => simp at hLen
+      | cons n ns =>
+        simp only [List.length_cons, Nat.add_right_cancel_iff] at hLen
+        cases k with
+        | zero =>
+          simp only [List.getElem_cons_zero] at hDiff ⊢
+          simp only [List.zip_cons_cons, List.filterMap_cons, hDiff, ne_eq, not_false_eq_true,
+            ↓reduceIte]
+          have hRestNil : (os.zip ns).filterMap
+              (fun p => if p.1.contentHash ≠ p.2.contentHash then some p.2.defId else none) = [] := by
+            have hSameRest : os.map (fun d => d.contentHash) = ns.map (fun d => d.contentHash) := by
+              apply List.ext_getElem
+              · simp [hLen]
+              · intro i hi1 hi2
+                simp only [List.getElem_map]
+                have hiS : i + 1 < (o :: os).length := by simp at hi1 ⊢; omega
+                have h := hSame (i + 1) hiS (by omega)
+                simpa using h
+            exact (inc_unchanged_hashes_empty_dirty_set os ns 0 hSameRest).1
+          rw [hRestNil]
+        | succ k' =>
+          have h0 : o.contentHash = n.contentHash := by
+            have h := hSame 0 (by simp) (by omega)
+            simpa using h
+          simp only [List.zip_cons_cons, List.filterMap_cons, h0, ne_eq, not_true_eq_false,
+            ↓reduceIte, List.getElem_cons_succ]
+          apply ih ns k' hLen (Nat.lt_of_succ_lt_succ hk)
+          · simpa using hDiff
+          · intro i hi hne
+            have h := hSame (i + 1) (Nat.succ_lt_succ hi) (by omega)
+            simpa using h
+  refine ⟨hDirect, ?_⟩
+  intro id hid
+  unfold incDirtyWithDeps at hid
+  rw [hDirect] at hid
+  simp only [List.mem_filterMap] at hid
+  rcases hid with ⟨⟨o, n⟩, hZipMem, hCond⟩
+  by_cases hHash : o.contentHash ≠ n.contentHash
+  · have hInDirect : n.defId ∈ incDirectDirtyIds oldDefs newDefs := by
+      unfold incDirectDirtyIds
+      simp only [List.mem_filterMap]
+      exact ⟨(o, n), hZipMem, by simp [hHash]⟩
+    rw [hDirect, List.mem_singleton] at hInDirect
+    have hDec : decide (o.contentHash ≠ n.contentHash) = true := decide_eq_true hHash
+    simp only [hDec, Bool.true_or, ↓reduceIte, Option.some.injEq] at hCond
+    left
+    rw [← hCond, hInDirect]
+  · simp only [hHash, decide_false, Bool.false_or] at hCond
+    split at hCond
+    · rename_i hDep
+      simp only [Option.some.injEq] at hCond
+      simp only [List.any_eq_true, List.contains_eq_mem, List.mem_singleton, decide_eq_true_eq] at hDep
+      rcases hDep with ⟨d, hdMem, hdEq⟩
+      right
+      refine ⟨n, (List.of_mem_zip hZipMem).2, hCond, ?_⟩
+      rwa [← hdEq]
+    · cases hCond
+
+/-- Theorem 89 (Incremental Compiler Pool-Index & Function-Index Preservation):
+    For every untouched (non-dirty) definition at index `i`, `incCompileStep`
+    preserves its exact cached `IncDefEntry` (preserving `poolIdx`, `fnIdx`, and
+    `contentHash`); and for every definition (dirty or clean), `fnIdx` is
+    strictly preserved so AMDP slot indices never drift. -/
+theorem inc_untouched_defs_preserve_pool_and_fn_indices (oldDefs newDefs : List IncDefEntry)
+    (nextPoolBase i : Nat) (hLen : oldDefs.length = newDefs.length)
+    (hi : i < oldDefs.length) :
+    let out := incCompileStep oldDefs newDefs nextPoolBase
+    have hiOut : i < out.length := by
+      simp only [out, incCompileStep, List.length_map, List.length_zip, hLen, Nat.min_self]
+      exact hLen ▸ hi
+    (out[i]).fnIdx = (oldDefs[i]).fnIdx ∧
+    ((newDefs[i]'(hLen ▸ hi)).defId ∉ incDirtyWithDeps oldDefs newDefs →
+      out[i] = oldDefs[i] ∧
+      (out[i]).poolIdx = (oldDefs[i]).poolIdx) := by
+  intro out hiOut
+  have hAt : out[i] =
+      if (incDirtyWithDeps oldDefs newDefs).contains (newDefs[i]'(hLen ▸ hi)).defId then
+        { (newDefs[i]'(hLen ▸ hi)) with
+            fnIdx := (oldDefs[i]).fnIdx,
+            poolIdx := nextPoolBase + (oldDefs[i]).fnIdx }
+      else
+        oldDefs[i] := by
+    simp only [out, incCompileStep, List.getElem_map, List.getElem_zip]
+  constructor
+  · rw [hAt]
+    split <;> rfl
+  · intro hClean
+    have hNotContains :
+        (incDirtyWithDeps oldDefs newDefs).contains (newDefs[i]'(hLen ▸ hi)).defId = false := by
+      simp [List.contains_eq_mem, hClean]
+    rw [hAt, hNotContains]
+    exact ⟨rfl, rfl⟩
+
 #print axioms clamp_bounds
 #print axioms max_rows_nonneg
 #print axioms visible_order
@@ -1383,5 +2374,29 @@ theorem am_ev_pinch_scale_clamp_idempotent (s : Int) :
 #print axioms offline_sync_empty_outbox_drain
 #print axioms am_ev_pinch_pan_clamp_idempotent
 #print axioms am_ev_pinch_scale_clamp_idempotent
+#print axioms amdp_patch_slot_updates_target_preserves_others
+#print axioms amdp_empty_delta_exact_identity
+#print axioms amdp_code_offsets_monotone_and_nonoverlap
+#print axioms amdp_code_stream_length_conservation
+#print axioms amdp_header_bounds_no_oob_no_u32_wrap
+#print axioms amdp_delta_composition_equiv
+#print axioms amdp_disjoint_patches_commute
+#print axioms auto_migrate_lookup_permutation_invariant
+#print axioms auto_migrate_surviving_field_reordered_preserved
+#print axioms auto_migrate_added_field_gets_default_no_side_effect
+#print axioms auto_migrate_removed_fields_dropped_and_cap_preserved
+#print axioms auto_migrate_preserved_plus_defaulted_eq_length
+#print axioms auto_migrate_identical_schema_hash_identity
+#print axioms auto_migrate_type_mismatch_falls_back_to_default
+#print axioms dev_tape_record_preserves_bounds
+#print axioms dev_tape_record_rejects_overflow
+#print axioms dev_tape_turns_monotone_and_slices_disjoint
+#print axioms dev_tape_replay_deterministic
+#print axioms dev_tape_replay_mid_trap_aborts_suffix
+#print axioms dev_tape_atomic_rollback_on_trap
+#print axioms inc_unchanged_hashes_empty_dirty_set
+#print axioms inc_multifile_unchanged_hashes_zero_dirty
+#print axioms inc_single_form_edit_dirty_set_exact
+#print axioms inc_untouched_defs_preserve_pool_and_fn_indices
 
 end AlienTouch
