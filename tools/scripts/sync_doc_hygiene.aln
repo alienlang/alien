@@ -9,9 +9,9 @@
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
-          sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-parse-extra-tokens
-          sdh-ci-contains sdh-has-local-home-leak-p sdh-has-local-users-leak-p
-          sdh-step-bench-line)
+          sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
+          sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
+          sdh-has-local-users-leak-p sdh-step-bench-line)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -1201,12 +1201,96 @@
                       (sdh-check-json-lines-loop rel (s/split-lines raw) 1 toks nil))))
         (sdh-check-jsons-loop root (cdr jsons) toks (append (reverse jerrs) errs-rev)))))
 
-  ;; Discovers and audits all bench/**/*.json files under root with optional extra forbidden tokens.
+  ;; Walks directory entries under docs/assets/ collecting regular *.svg files and symlink diagnostics.
+  (def- sdh-walk-svg-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
+                              (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
+    (if (null ents)
+      acc
+      (let ((e (car ents)))
+        (if (s/starts-with e ".")
+          (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) acc)
+          (let* ((rel (cat rel-dir "/" e))
+                 (raw-p (sh/path-join abs-dir e))
+                 (files (car acc))
+                 (errs (cdr acc)))
+            (cond
+              ((fs/symlink-p raw-p)
+               (let ((errs2 (if (s/ends-with e ".svg")
+                              (cons (cat "[SYMLINK] " rel ": refusing symlinked asset SVG file") errs)
+                              errs)))
+                 (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) (cons files errs2))))
+              ((and (s/ends-with e ".svg") (sh/file-p raw-p))
+               (let ((vr (sdh-verify-direct-file root rel)))
+                 (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents)
+                   (if (eq (car vr) 'ok)
+                     (cons (cons rel files) errs)
+                     (cons files (cons (cat "[SYMLINK] " rel ": " (cdr vr)) errs))))))
+              ((and (not (sdh-skip-dir-name-p e)) (sh/dir-p raw-p))
+               (let ((acc2 (sdh-walk-svg-dir root rel raw-p acc)))
+                 (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) acc2)))
+              (t (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) acc))))))))
+
+  ;; Lists and walks one non-symlink directory under docs/assets/ collecting *.svg files.
+  (def- sdh-walk-svg-dir ((root str) (rel-dir str) (abs-dir str)
+                          (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
+    (let ((ents (sys-readdir abs-dir)))
+      (if (null ents)
+        acc
+        (sdh-walk-svg-entries root rel-dir abs-dir ents acc))))
+
+  ;; Discovers all docs/assets/**/*.svg files under root alongside any symlink diagnostics.
+  (def- sdh-discover-asset-svgs-checked ((root str)) -> (pair (list str) (list str)) (!fs-ro !try)
+    (let* ((adir (path/normalize-lexical (sh/path-join root "docs/assets")))
+           (acr (fs/resolve-canonical root "docs/assets")))
+      (cond
+        ((fs/symlink-p adir)
+         (cons nil (list "[SYMLINK] docs/assets: refusing symlinked docs/assets/ directory")))
+        ((not (sh/dir-p adir))
+         (cons nil nil))
+        ((or (null (car acr)) (not (equal (cdr acr) adir)))
+         (cons nil (list "[SYMLINK] docs/assets: refusing docs/assets/ directory traversing symlink")))
+        (t
+         (let ((res (sdh-walk-svg-dir root "docs/assets" adir (cons nil nil))))
+           (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))
+
+  ;; Audits one SVG file's lines for forbidden internal tokens, local home paths, and em dashes.
+  (def- sdh-check-svg-lines-loop ((rel str) (lines (list str)) (ln i64) (toks (list str))
+                                  (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (car lines))
+             (e1 (sdh-check-ip-line rel ln line toks errs-rev))
+             (e2 (if (sdh-line-has-prose-mdash-p line)
+                   (cons (cat "[SVG-EMDASH] " rel ":" (str ln) ": forbidden em dash (U+2014) in SVG asset") e1)
+                   e1)))
+        (sdh-check-svg-lines-loop rel (cdr lines) (fx+ ln 1) toks e2))))
+
+  ;; Audits a list of discovered SVG asset files under root against IP tokens and em dashes.
+  (def- sdh-check-svgs-loop ((root str) (svgs (list str)) (toks (list str))
+                             (errs-rev (list str))) -> (list str) (!fs-ro !try)
+    (if (null svgs)
+      (reverse errs-rev)
+      (let* ((rel (car svgs))
+             (raw (sdh-read-file-fast (path/normalize-lexical (sh/path-join root rel))))
+             (serrs (if (null raw)
+                      (list (cat "[ERROR] " rel ": failed to read SVG asset"))
+                      (sdh-check-svg-lines-loop rel (s/split-lines raw) 1 toks nil))))
+        (sdh-check-svgs-loop root (cdr svgs) toks (append (reverse serrs) errs-rev)))))
+
+  ;; Discovers and audits all docs/assets/**/*.svg files for internal IP tokens, local paths, and em dashes.
+  (def sdh-check-asset-svgs-with ((root str) (extra-toks (list str))) -> (list str) (!fs-ro !try)
+    (let ((res (sdh-discover-asset-svgs-checked root))
+          (toks (append (sdh-md-ip-tokens) extra-toks)))
+      (append (cdr res) (sdh-check-svgs-loop root (car res) toks nil))))
+
+  ;; Discovers and audits all bench/**/*.json and docs/assets/**/*.svg files under root.
   (def sdh-check-bench-jsons-with ((root str) (extra-toks (list str))) -> (list str) (!fs-ro !try)
     (let ((res (sdh-discover-bench-jsons-checked root))
           (toks (append (sdh-md-ip-tokens) extra-toks)))
-      (append (cdr res) (sdh-check-jsons-loop root (car res) toks nil))))
+      (append (cdr res)
+        (append (sdh-check-jsons-loop root (car res) toks nil)
+                (sdh-check-asset-svgs-with root extra-toks)))))
 
-  ;; Discovers and audits all bench/**/*.json files under root using built-in generic tokens.
+  ;; Discovers and audits all bench/**/*.json and docs/assets/**/*.svg files using built-in tokens.
   (def sdh-check-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
     (sdh-check-bench-jsons-with root nil)))

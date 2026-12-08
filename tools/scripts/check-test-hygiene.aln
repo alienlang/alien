@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit
-;;; Enforces: zero orphaned tests/compiler & tests/web suites, zero unwired multi_target tests,
-;;; zero unwired Lean proofs in bench/verify/{db,dw,mvc,web}, and no duplicate crypto Lean in Makefile verify:.
+;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
+;;; Enforces: zero orphaned compiler/web/browser/touch/mvc/multi_target tests, zero unwired Lean proofs
+;;; recursively across all of bench/verify/** and lib/**, and complete non-duplicate Makefile verify: prerequisites.
 
 (import sh :as sh)
 (import str :as s)
@@ -27,13 +27,83 @@
 (def- dir-matching ((dir str) (suffix str)) -> (list str) !fs-ro
   (if (sh/dir-p dir) (pick-matching (sys-readdir dir) suffix nil) (error (cat "check-test-hygiene: missing required dir: " dir))))
 
+;; Filter directory entries matching either prefix+suffix or alt-suffix (deduplicated, sorted).
+(def- pick-either ((xs (list str)) (prefix str) (suffix str) (alt-suffix str) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (let ((x (car xs)))
+      (pick-either (cdr xs) prefix suffix alt-suffix
+        (if (or (and (s/starts-with x prefix) (s/ends-with x suffix))
+                (s/ends-with x alt-suffix))
+          (cons x acc)
+          acc)))))
+
+;; Collect sorted filenames in dir matching either prefix+suffix or alt-suffix.
+(def- dir-either ((dir str) (prefix str) (suffix str) (alt-suffix str)) -> (list str) !fs-ro
+  (if (sh/dir-p dir)
+    (pick-either (sys-readdir dir) prefix suffix alt-suffix nil)
+    (error (cat "check-test-hygiene: missing required dir: " dir))))
+
+;; True iff byte c is an ASCII identifier/filename-stem byte [A-Za-z0-9_].
+(def- word-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)))
+
+;; True iff needle occurs in haystack bounded on both sides by non-word bytes (blocks `Raft` matching `RaftSafety`).
+(def- tok-contains-loop ((hay str) (needle str) (pos i64) (hn i64) (nn i64)) -> bool
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((end (fx+ hit nn))
+             (lo-ok (or (fx= hit 0) (not (word-byte-p (byte hay (fx- hit 1))))))
+             (hi-ok (or (fx>= end hn) (not (word-byte-p (byte hay end))))))
+        (if (and lo-ok hi-ok)
+          t
+          (tok-contains-loop hay needle (fx+ hit 1) hn nn))))))
+
+;; Word-bounded substring check for filenames and stems.
+(def- tok-contains ((hay str) (needle str)) -> bool
+  (let ((nn (len needle)))
+    (if (fx= nn 0) nil (tok-contains-loop hay needle 0 (len hay) nn))))
+
+;; Strip `#` comments from one Makefile line and replace tabs with spaces.
+(def- clean-mk-line ((ln str)) -> str
+  (let* ((hash (string-find ln "#" 0))
+         (no-cmt (if (fx< hash 0) ln (sub ln 0 hash))))
+    (s/replace-all no-cmt "\t" " ")))
+
+;; Recursively collect relative paths of every `.lean` file under `abs-dir`, prefixed with `rel-prefix`.
+(def- walk-lean-entries ((abs-dir str) (rel-prefix str) (entries (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null entries)
+    acc
+    (let* ((e (car entries))
+           (child-abs (sh/path-join abs-dir e))
+           (child-rel (cat rel-prefix "/" e)))
+      (cond
+        ((or (equal e ".") (equal e "..") (s/starts-with e "."))
+         (walk-lean-entries abs-dir rel-prefix (cdr entries) acc))
+        ((sh/dir-p child-abs)
+         (walk-lean-entries abs-dir rel-prefix (cdr entries)
+           (walk-lean-entries child-abs child-rel (sys-readdir child-abs) acc)))
+        ((s/ends-with e ".lean")
+         (walk-lean-entries abs-dir rel-prefix (cdr entries) (cons child-rel acc)))
+        (t
+         (walk-lean-entries abs-dir rel-prefix (cdr entries) acc))))))
+
+;; Return sorted relative paths of every `.lean` file recursively under `root/rel`.
+(def- walk-lean-files ((root str) (rel str)) -> (list str) !fs-ro
+  (let ((abs (sh/path-join root rel)))
+    (if (sh/dir-p abs) (s/sort-strings (walk-lean-entries abs rel (sys-readdir abs) nil)) nil)))
+
 ;; Check that every filename (or its quoted stem without ".aln") appears in haystack; return count of missing files.
 (def- check-wired-list ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
   (if (null files)
     fails
     (let* ((f (car files))
            (stem (if (s/ends-with f ".aln") (sub f 0 (fx- (len f) 4)) f))
-           (ok (or (s/contains haystack f) (s/contains haystack (cat "\"" stem "\"")))))
+           (ok (or (tok-contains haystack f) (s/contains haystack (cat "\"" stem "\"")))))
       (if ok
         (check-wired-list label (cdr files) haystack fails)
         (progn
@@ -46,62 +116,119 @@
     fails
     (let* ((f (car files))
            (full (sh/path-join root (cat "tests/multi_target/" f)))
-           (ok (or (sh/exec-p full) (s/contains runners-txt f))))
+           (ok (or (sh/exec-p full) (tok-contains runners-txt f))))
       (if ok
         (check-mt-list root (cdr files) runners-txt fails)
         (progn
           (print-err (cat "[FAIL] tests/multi_target: non-executable & unwired '" f "'"))
           (check-mt-list root (cdr files) runners-txt (fx+ fails 1)))))))
 
-;; Verify every bench/verify/{db,dw,mvc,web}/*.lean file is explicitly referenced in Makefile verify-* targets.
-(def- check-lean-dir ((root str) (sub str) (mk str) (fails i64)) -> i64 (!io !fs-ro)
-  (let ((files (dir-matching (sh/path-join root (cat "bench/verify/" sub)) ".lean")))
-    (check-wired-list (cat "bench/verify/" sub) files mk fails)))
-
-;; Join backslash-continued Makefile prerequisite lines starting at `ln`.
+;; Join backslash-continued Makefile prerequisite lines starting at `ln`, stripping comments and normalizing tabs.
 (def- join-mk-cont ((ln str) (rest (list str))) -> str
-  (let ((tln (s/trim ln)))
+  (let ((tln (s/trim (clean-mk-line ln))))
     (if (and (s/ends-with tln "\\") (pairp rest))
-      (join-mk-cont (cat (sub tln 0 (fx- (len tln) 1)) (cat " " (car rest))) (cdr rest))
+      (join-mk-cont (cat (sub tln 0 (fx- (len tln) 1)) (cat " " (clean-mk-line (car rest)))) (cdr rest))
       tln)))
 
-;; Verify Makefile verify: does not double-list verify-crypto-lean alongside verify-crypto (handles EOL & line continuations).
-(def- check-verify-no-dup ((lines (list str))) -> i64 !io
-  (cond
-    ((null lines) 0)
-    ((s/starts-with (car lines) "verify:")
-     (let* ((joined (join-mk-cont (car lines) (cdr lines)))
-            (padded (cat " " (cat joined " "))))
-       (if (and (s/contains padded " verify-crypto-lean ") (s/contains padded " verify-crypto "))
-         (progn
-           (print-err "[FAIL] Makefile verify: double-lists verify-crypto-lean alongside verify-crypto")
-           1)
-         0)))
-    (t (check-verify-no-dup (cdr lines)))))
+;; Verify every required domain target appears in the space-padded Makefile verify: prerequisite line.
+(def- check-verify-req-targets ((req (list str)) (padded str) (fails i64)) -> i64 !io
+  (if (null req)
+    fails
+    (let ((tname (car req)))
+      (if (s/contains padded (cat " " (cat tname " ")))
+        (check-verify-req-targets (cdr req) padded fails)
+        (progn
+          (print-err (cat "[FAIL] Makefile verify: missing required target '" tname "'"))
+          (check-verify-req-targets (cdr req) padded (fx+ fails 1)))))))
 
-;; Run all 5 test & verification hygiene gates and exit 0 iff zero violations.
+;; Verify Makefile verify: includes all required domain targets and never double-lists verify-crypto-lean.
+(def- check-verify-prereqs ((lines (list str))) -> i64 !io
+  (cond
+    ((null lines)
+     (progn (print-err "[FAIL] Makefile: missing verify: target") 1))
+    ((s/starts-with (clean-mk-line (car lines)) "verify:")
+     (let* ((joined (join-mk-cont (car lines) (cdr lines)))
+            (padded (cat " " (cat joined " ")))
+            (dup (if (and (s/contains padded " verify-crypto-lean ")
+                          (s/contains padded " verify-crypto "))
+                   (progn
+                     (print-err "[FAIL] Makefile verify: double-lists verify-crypto-lean alongside verify-crypto")
+                     1)
+                   0))
+            (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
+                       "verify-domains" "verify-os" "verify-os-extract")))
+       (check-verify-req-targets req padded dup)))
+    (t (check-verify-prereqs (cdr lines)))))
+
+;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.
+(def- lean-path-wired-p ((rel str) (mk str) (rv str) (crypto-r str) (os-f str) (os-e str)) -> bool
+  (let* ((base (sh/basename rel))
+         (stem (if (s/ends-with base ".lean") (sub base 0 (fx- (len base) 5)) base)))
+    (cond
+      ((s/starts-with rel "bench/verify/acr/") (or (tok-contains mk base) (tok-contains mk stem)))
+      ((s/starts-with rel "bench/verify/ml/") (or (tok-contains mk base) (tok-contains mk stem)))
+      ((s/starts-with rel "bench/verify/crypto/") (or (tok-contains crypto-r base) (tok-contains crypto-r stem)))
+      ((s/starts-with rel "bench/verify/os/extract/") (or (tok-contains os-e base) (tok-contains os-e stem)))
+      ((s/starts-with rel "bench/verify/os/") (or (tok-contains os-f base) (tok-contains os-f stem)))
+      ((s/starts-with rel "bench/verify/db/") (tok-contains mk base))
+      ((s/starts-with rel "bench/verify/dw/") (tok-contains mk base))
+      ((s/starts-with rel "bench/verify/mvc/") (tok-contains mk base))
+      ((s/starts-with rel "bench/verify/web/") (tok-contains mk base))
+      ((s/starts-with rel "bench/verify/privacy/") (or (tok-contains mk base) (tok-contains rv base)))
+      ((s/starts-with rel "bench/verify/")
+       (if (s/contains (sub rel 13 (len rel)) "/")
+         (tok-contains mk rel)
+         (or (tok-contains mk base) (tok-contains rv base) (tok-contains rv stem))))
+      ((s/starts-with rel "lib/") (tok-contains mk rel))
+      (t nil))))
+
+;; Validate every recursively discovered `.lean` file in `paths`, printing `[FAIL]` for any unwired proof.
+(def- check-lean-paths ((paths (list str)) (mk str) (rv str) (crypto-r str) (os-f str) (os-e str) (fails i64)) -> i64 !io
+  (if (null paths)
+    fails
+    (let ((rel (car paths)))
+      (if (lean-path-wired-p rel mk rv crypto-r os-f os-e)
+        (check-lean-paths (cdr paths) mk rv crypto-r os-f os-e fails)
+        (progn
+          (print-err (cat "[FAIL] lean: unwired Lean proof '" rel "'"))
+          (check-lean-paths (cdr paths) mk rv crypto-r os-f os-e (fx+ fails 1)))))))
+
+;; Audit all Lean proof files recursively across bench/verify/** and lib/**.
+(def- check-all-lean-wiring ((root str) (mk str) (fails i64)) -> i64 (!io !fs-ro)
+  (let* ((os-f (read-file (sh/path-join root "tests/run_os_formal_test.aln")))
+         (os-e (read-file (sh/path-join root "tests/run_os_extract_lean_test.aln")))
+         (rv (read-file (sh/path-join root "bench/verify/run_verify.aln")))
+         (crypto-r (read-file (sh/path-join root "tests/crypto/run_verify_crypto.aln")))
+         (all-leans (append (walk-lean-files root "bench/verify") (walk-lean-files root "lib"))))
+    (check-lean-paths all-leans mk rv crypto-r os-f os-e fails)))
+
+;; Run all v2 test & formal-verification hygiene gates and exit 0 iff zero violations.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
     (if (null root)
       (progn (print-err "[FAIL] check-test-hygiene: run from Alien repo root") 1)
       (let* ((mk (read-file (sh/path-join root "Makefile")))
-             (xrt (cat (read-file (sh/path-join root "tools/xa_run_tests.aln"))
-                       (read-file (sh/path-join root "tools/xa_run_tests_lib.aln"))))
+             (xrt (read-file (sh/path-join root "tools/xa_run_tests.aln")))
              (web-r (cat (read-file (sh/path-join root "tests/web/run_web_tests.aln")) mk))
+             (br-r (read-file (sh/path-join root "tests/browser/run_browser_tests.aln")))
+             (touch-r (read-file (sh/path-join root "tests/touch/run_touch_tests.aln")))
+             (mvc-r (read-file (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
              (mt-r (cat (read-file (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
                         (cat (read-file (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
                              (read-file (sh/path-join root "tests/multi_target/embedded_perf_lib_test.aln")))))
              (f1 (check-wired-list "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt 0))
              (f2 (check-wired-list "tests/web" (dir-matching (sh/path-join root "tests/web") "_test.aln") web-r f1))
-             (f3 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f2))
-             (f4 (check-lean-dir root "db" mk (check-lean-dir root "dw" mk
-                   (check-lean-dir root "mvc" mk (check-lean-dir root "web" mk f3)))))
-             (f5 (fx+ f4 (check-verify-no-dup (s/split-lines mk)))))
-        (if (fx= f5 0)
+             (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
+             (f4 (check-wired-list "tests/touch" (dir-either (sh/path-join root "tests/touch") "test_" ".aln" "_test.aln") touch-r f3))
+             (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
+             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5))
+             (f7 (check-all-lean-wiring root mk f6))
+             (f8 (fx+ f7 (check-verify-prereqs (s/split-lines mk)))))
+        (if (fx= f8 0)
           (progn
-            (print "[PASS] check-test-hygiene: 0 unwired compiler/web/multi_target tests, 0 unwired Lean proofs, 0 verify: duplicates")
+            (print "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, complete verify: prerequisites")
             0)
           (progn
-            (print-err (cat "[FAIL] check-test-hygiene: " (str f5) " violation(s)"))
+            (print-err (cat "[FAIL] check-test-hygiene: " (str f8) " violation(s)"))
             1))))))

@@ -559,6 +559,8 @@
            (let* ((x (cdr rx))
                   (y (cdr ry))
                   (fs (cdr rfs))
+                  (mobile-scale (if (f64> vw 358.0) (f64/ 358.0 vw) 1.0))
+                  (eff-px (f64* fs mobile-scale))
                   (anchor (if (has attrs "text-anchor") (get attrs "text-anchor") "start"))
                   (est-w (f64* (f64 (utf8-char-len txt)) (f64* fs 0.56)))
                   (x-max (f64+ vx vw))
@@ -566,6 +568,10 @@
              (cond
                ((f64-le fs 0.0)
                 (cons 'err (cat name ": non-positive text font-size " (f64->str fs) " for " txt)))
+               ((and (f64-le vw 560.0) (f64< eff-px 11.5))
+                (cons 'err (cat name ": mobile SVG effective_px " (fmt1 eff-px)
+                                " < 11.5 (font-size=" (f64->str fs) ", viewBox_width=" (f64->str vw)
+                                ") for " txt)))
                ((or (f64< x vx) (f64> x x-max))
                 (cons 'err (cat name ": text x=" (f64->str x) " out of bounds [0, "
                                 (f64->str vw) "] for " txt)))

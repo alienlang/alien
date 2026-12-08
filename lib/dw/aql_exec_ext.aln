@@ -605,7 +605,7 @@
   (def dw-ext-cond-global-finalize ((cas (pvec DwCondAggSpec)) (st DwCondState)) -> (list (pvec s/DwVal))
     (list (fin-cond-row cas st 0 0 (pvec-len cas) (pvec-empty))))
 
-  ;; Grouped Direct1 conditional CASE agg (100% unique !vec FBIP, ZERO COW copies — Q12!).
+  ;; Grouped Direct1 conditional CASE agg (100% unique !vec FBIP, ZERO COW copies: Q12).
   (def- mark-grp-used ((gcol c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (min0 i64) (null-sl i64)
                        (us !u8-vec)) -> !u8-vec
     (if (fx>= i n) us
