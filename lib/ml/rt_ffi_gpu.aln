@@ -16,9 +16,11 @@
   (import str :as s)
   (import ml.runtime :as rt)
   (import ml.cuda_graph :as cg)
-  (export FfiGpuCtx ffigpuctx-p ffigpuctx-backend ffigpuctx-device-id ffigpuctx-is-cuda
+  (export FfiGpuCtx ffigpuctx-p ffigpuctx-st ffigpuctx-backend ffigpuctx-device-id ffigpuctx-is-cuda
           ffi-gpu-open ffi-gpu-close ffi-gpu-is-cuda ffi-gpu-stats ffi-gpu-active-handles
           ffi-gpu-raw-cmd ffi-gpu-cmd ffi-gpu-sync!
+          ffi-gpu-event-create! ffi-gpu-event-record! ffi-gpu-stream-wait-event!
+          ffi-gpu-event-sync! ffi-gpu-event-free! ffi-gpu-nccl-allreduce-async! ffi-gpu-nccl-comm-sync!
           ffi-gpu-cgraph-begin! ffi-gpu-cgraph-end! ffi-gpu-cgraph-launch!
           ffi-gpu-cgraph-launch-ex! ffi-gpu-cgraph-free!
           ffi-gpu-upload-new! ffi-gpu-upload-raw! ffi-gpu-download-raw! ffi-gpu-free!
@@ -126,7 +128,12 @@
 
   (def- data-cap-bytes () -> i64 4194304)
 
-  (def- hbuf-slots () -> i64 1024)
+  ;; Matches the C plan I/O and batched transfer capacities.
+  (def- hbuf-slots () -> i64 4096)
+
+  ;; Handle count failure uses the same limit as scratch allocation and the C ABI.
+  (def- hbuf-limit-error ((ctx str)) -> (pair sym any)
+    (cons 'err (cat ctx ": handle count exceeds " (str (hbuf-slots)))))
 
   (def- cell-bytes () -> i64 256)
 
@@ -392,6 +399,48 @@
               ((string-eq-at resp 0 "ERR ") (cons 'err resp))
               (t (cons 'err (cat "ffi-gpu-cmd: unexpected response: " resp)))))))))
 
+  ;; Creates a timing-disabled dependency event and returns its session-local ID.
+  (def ffi-gpu-event-create! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (let ((r (ffi-gpu-cmd ctx "EVENT_CREATE 2")))
+      (if (eq (car r) 'err)
+        r
+        (let ((id (s/parse-int-strict (cdr r))))
+          (if (and (fixnump id) (fx> id 0))
+            (cons 'ok id)
+            (cons 'err "ffi-gpu-event-create!: invalid event ID"))))))
+
+  ;; Marks a gradient ready on sid (-2 active compute, 0 default, -1 communication).
+  (def ffi-gpu-event-record! ((ctx FfiGpuCtx) (eid i64) (sid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "EVENT_RECORD " (str eid) " " (str sid))))
+
+  ;; Orders subsequent stream work after a collective without blocking the host.
+  (def ffi-gpu-stream-wait-event! ((ctx FfiGpuCtx) (sid i64) (eid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "STREAM_WAIT_EVENT " (str sid) " " (str eid))))
+
+  ;; Waits on the host for one event rather than synchronizing all streams.
+  (def ffi-gpu-event-sync! ((ctx FfiGpuCtx) (eid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "EVENT_SYNC " (str eid))))
+
+  ;; Releases a session-local event once all needed dependencies have been submitted.
+  (def ffi-gpu-event-free! ((ctx FfiGpuCtx) (eid i64)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx (cat "EVENT_FREE " (str eid))))
+
+  ;; Enqueues an in-place or out-of-place reduction on the dedicated NCCL stream.
+  ;; Start each rank in a separate process and use DIST_INIT via ffi-gpu-cmd first.
+  ;; Submit buckets in the same order on every rank. Record ready before submitting a bucket;
+  ;; wait on done before reading or freeing it. Zero event IDs omit the respective dependency.
+  (def ffi-gpu-nccl-allreduce-async! ((ctx FfiGpuCtx) (pg i64) (src i64) (dst i64)
+                                      (op str) (ready i64) (done i64)) -> (pair sym any) !ffi
+    (if (or (equal op "sum") (equal op "mean") (equal op "avg")
+            (equal op "min") (equal op "max") (equal op "prod"))
+      (ffi-gpu-cmd ctx (string-join (list "NCCL_ALLREDUCE_ASYNC" (str pg) (str src) (str dst)
+                                         op (str ready) (str done)) " "))
+      (cons 'err "ffi-gpu-nccl-allreduce-async!: invalid reduction op")))
+
+  ;; Drains pending communication when an event dependency is not sufficient.
+  (def ffi-gpu-nccl-comm-sync! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
+    (ffi-gpu-cmd ctx "NCCL_COMM_SYNC"))
+
   ;; Synchronizes CUDA streams directly via alien_ml_ffi_cuda_sync (zero string framing).
   (def ffi-gpu-sync! ((ctx FfiGpuCtx)) -> (pair sym any) !ffi
     (if (dead-p ctx)
@@ -547,7 +596,9 @@
              (numel (nth 1 it))
              (raw (nth 2 it))
              (n (len raw)))
-        (if (or (fx< code 0) (fx< numel 0) (not (fx= (fx* numel (dtype-bytes code)) n)))
+        (if (or (fx< code 0) (fx< numel 0)
+                (not (fx= (fxmod n (dtype-bytes code)) 0))
+                (not (fx= (fx/ n (dtype-bytes code)) numel)))
           -1
           (multi-new-total (cdr items) (fx+ acc n))))))
 
@@ -577,7 +628,7 @@
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-upload-multi!"))
         ((fx= cnt 0) (cons 'ok nil))
-        ((fx> cnt 1024) (cons 'err "ffi-gpu-upload-multi!: count exceeds 1024"))
+        ((fx> cnt (hbuf-slots)) (hbuf-limit-error "ffi-gpu-upload-multi!"))
         (t
          (let ((tot (multi-new-total items 0)))
            (if (fx< tot 0)
@@ -623,7 +674,7 @@
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-upload-multi-into!"))
         ((fx= cnt 0) (cons 'ok t))
-        ((fx> cnt 1024) (cons 'err "ffi-gpu-upload-multi-into!: count exceeds 1024"))
+        ((fx> cnt (hbuf-slots)) (hbuf-limit-error "ffi-gpu-upload-multi-into!"))
         (t
          (let* ((tot (multi-into-total items 0))
                 (meta (c-malloc (fx* cnt 24)))
@@ -694,7 +745,7 @@
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-plan-run!"))
         ((or (fx> ni (hbuf-slots)) (fx> nd (hbuf-slots)) (fx> ocap (hbuf-slots)))
-         (cons 'err "ffi-gpu-plan-run!: handle count exceeds 1024"))
+         (hbuf-limit-error "ffi-gpu-plan-run!"))
         (t
          (let* ((oc (open-cell ctx))
                 (own (car oc))
@@ -744,7 +795,7 @@
         ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "ffi-gpu-plan-run-handles!: invalid plan id"))
         ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-run-handles!: invalid flags"))
         ((or (fx> ni (hbuf-slots)) (fx> ocap (hbuf-slots)))
-         (cons 'err "ffi-gpu-plan-run-handles!: handle count exceeds 1024"))
+         (hbuf-limit-error "ffi-gpu-plan-run-handles!"))
         ((and reuse-p (fx< nr max-outs))
          (cons 'err "ffi-gpu-plan-run-handles!: REUSE_OUTS requires at least max-outs reuse handles"))
         (t
@@ -857,7 +908,7 @@
         ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "ffi-gpu-plan-sync-io!: invalid plan id"))
         ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-sync-io!: invalid flags"))
         ((or (fx> ni (hbuf-slots)) (fx> no (hbuf-slots)))
-         (cons 'err "ffi-gpu-plan-sync-io!: handle count exceeds 1024"))
+         (hbuf-limit-error "ffi-gpu-plan-sync-io!"))
         ((and reuse-p (fx< nr max-outs))
          (cons 'err "ffi-gpu-plan-sync-io!: REUSE_OUTS requires at least max-outs reuse handles"))
         ((or (and (not (null in-ptrs)) (not (fx= (length in-ptrs) ni)))

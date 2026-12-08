@@ -1159,6 +1159,7 @@ typedef struct {
      * buffer and delta-checkpoint writer, freed by rt_etbe_shutdown when this context closes. */
     void *etbe_state;
     int ext_multi_depth;
+    void *jba_state; /* Tensor Core jagged attention/BMM state. */
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;
     size_t shm_size;

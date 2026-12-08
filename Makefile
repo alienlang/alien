@@ -848,10 +848,26 @@ endif
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 
 # Optional C ABI gate, built against the same shared library used by callers.
+ALIEN_DW_TEST_COMPILER ?= $(CURDIR)/build/alien
 test-dw-stream:
 	@if ! command -v $(firstword $(CC)) >/dev/null 2>&1; then \
 		printf '[SKIP] test-dw-stream: %s not found\n' '$(firstword $(CC))'; \
 	else $(MAKE) $(ML_RT_BUILD)/test_rt_dw_stream && $(ML_RT_BUILD)/test_rt_dw_stream; fi
+	@set -eu; \
+	if ! command -v $(firstword $(CC)) >/dev/null 2>&1 || ! test -x "$(ALIEN_DW_TEST_COMPILER)"; then \
+		printf '[SKIP] test-dw-stream wrappers: requires CC and a prebuilt Alien compiler\n'; \
+	else \
+		$(MAKE) $(ML_RT_BUILD)/test_rt_dw_ffi_fork; \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$(ALIEN_DW_TEST_COMPILER)" --lib-dir lib --file tests/ml/dw_stream_ffi_test.aln \
+			--link-exe "$$tmp/aldw-ffi" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"; \
+		printf '%s\n' "$$tmp/fixture.aldw" | \
+			LD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" DYLD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" "$$tmp/aldw-ffi"; \
+		$(ML_RT_BUILD)/test_rt_dw_ffi_fork "$$tmp/fixture.aldw"; \
+	fi
+
+$(ML_RT_BUILD)/test_rt_dw_ffi_fork: tests/ml/dw_stream_ffi_fork_test.c $(ML_RT_BUILD)/libalien_ml_rt.so
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_DIR) $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
 
 $(ML_RT_BUILD)/test_rt_dw_stream: $(ML_RT_DIR)/test_rt_dw_stream.c $(ML_RT_BUILD)/libalien_ml_rt.so
 	$(CC) $(ML_RT_FLAGS) -DRT_DW_TEST_LINKED $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
@@ -877,7 +893,7 @@ $(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT
 
 $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path

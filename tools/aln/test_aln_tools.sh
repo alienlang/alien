@@ -106,6 +106,150 @@ printf '\010\000\000\004\000\000\000\000' > "$tmp/huge-header.safetensors"
 truncate -s 67108880 "$tmp/huge-header.safetensors"
 expect_status 2 "$ckpt" inspect "$tmp/huge-header.safetensors" > /dev/null 2> "$tmp/huge-header.err"
 grep -Fq '64 MiB' "$tmp/huge-header.err"
+
+# 256B aligned/padded byte_offset/nbytes manifest with all lowercase dtype aliases,
+# unsorted tensor rows, empty and scalar tensors, optional rank, and metadata.
+padded_manifest='{"alignment":256,"__metadata__":{"suite":"aligned"},"tensors":[{"name":"t_fp8e5m2","dtype":"fp8_e5m2","shape":[2],"byte_offset":1792,"nbytes":2},{"name":"t_bf16","dtype":"bfloat16","shape":[2],"byte_offset":0,"nbytes":4},{"name":"t_f32","dtype":"float32","rank":2,"shape":[1,2],"byte_offset":256,"nbytes":8},{"name":"t_f16","dtype":"float16","shape":[3],"byte_offset":512,"nbytes":6},{"name":"t_empty","dtype":"uint8","shape":[0,4],"byte_offset":768,"nbytes":0},{"name":"t_i32","dtype":"int32","shape":[1],"byte_offset":768,"nbytes":4},{"name":"t_i64","dtype":"int64","shape":[1],"byte_offset":1024,"nbytes":8},{"name":"t_u8","dtype":"uint8","shape":[],"byte_offset":1280,"nbytes":1},{"name":"t_fp8e4m3","dtype":"fp8_e4m3","shape":[3],"byte_offset":1536,"nbytes":3}]}'
+printf '%s\n' "$padded_manifest" > "$tmp/padded.json"
+LC_ALL=C awk 'BEGIN {
+    split("0 256 512 768 1024 1280 1536 1792", offs, " ");
+    split("4 8 6 4 8 1 3 2", lens, " ");
+    for (i = 0; i < 2048; i++) b[i] = 170;
+    v = 1;
+    for (k = 1; k <= 8; k++) {
+        o = offs[k] + 0; n = lens[k] + 0;
+        for (j = 0; j < n; j++) {
+            b[o + j] = (v * 37) % 256;
+            v++;
+        }
+    }
+    b[0] = 0; b[1] = 255;
+    for (i = 0; i < 2048; i++) printf "%c", b[i];
+}' > "$tmp/padded.bin"
+LC_ALL=C awk 'BEGIN {
+    split("4 8 6 4 8 1 3 2", lens, " ");
+    v = 1; idx = 0;
+    for (k = 1; k <= 8; k++) {
+        n = lens[k] + 0;
+        for (j = 0; j < n; j++) {
+            x = (v * 37) % 256;
+            if (idx == 0) x = 0;
+            if (idx == 1) x = 255;
+            printf "%c", x;
+            v++; idx++;
+        }
+    }
+}' > "$tmp/padded-tight.bin"
+timeout 30 "$ckpt" inspect "$tmp/padded.json" > "$tmp/padded-inspect.json"
+grep -Fq '"format":"ALNCKPT"' "$tmp/padded-inspect.json"
+grep -Fq '"payload_bytes":36' "$tmp/padded-inspect.json"
+grep -Fq '"__metadata__":{"suite":"aligned"}' "$tmp/padded-inspect.json"
+for dt in '"BF16"' '"F32"' '"F16"' '"I32"' '"I64"' '"U8"' '"F8_E4M3"' '"F8_E5M2"'; do
+    grep -Fq "\"dtype\":$dt" "$tmp/padded-inspect.json" || fail "missing normalized dtype $dt in inspect"
+done
+timeout 30 "$ckpt" to-safetensors "$tmp/padded.json" "$tmp/padded.bin" "$tmp/padded.safetensors"
+timeout 30 "$ckpt" inspect "$tmp/padded.safetensors" > "$tmp/padded-safe.json"
+grep -Fq '"format":"safetensors"' "$tmp/padded-safe.json"
+grep -Fq '"payload_bytes":36' "$tmp/padded-safe.json"
+grep -Fq '"__metadata__":{"suite":"aligned"}' "$tmp/padded-safe.json"
+timeout 30 "$ckpt" from-safetensors "$tmp/padded.safetensors" "$tmp/padded-out.json" "$tmp/padded-out.bin"
+cmp "$tmp/padded-tight.bin" "$tmp/padded-out.bin"
+timeout 30 "$ckpt" verify "$tmp/padded-tight.bin" "$tmp/padded-out.bin" > "$tmp/padded-verify.json"
+grep -Fq '"status":"PASS"' "$tmp/padded-verify.json"
+grep -Fq '"max_byte_diff":0' "$tmp/padded-verify.json"
+timeout 30 "$ckpt" to-safetensors "$tmp/padded-out.json" "$tmp/padded-out.bin" "$tmp/padded-again.safetensors"
+cmp "$tmp/padded.safetensors" "$tmp/padded-again.safetensors"
+
+# Unpadded tail (exact end of last tensor at byte 1794) produces identical safetensors.
+cat "$tmp/padded.bin" > "$tmp/padded-exact.bin"
+truncate -s 1794 "$tmp/padded-exact.bin"
+timeout 30 "$ckpt" to-safetensors "$tmp/padded.json" "$tmp/padded-exact.bin" "$tmp/padded-exact.safetensors"
+cmp "$tmp/padded.safetensors" "$tmp/padded-exact.safetensors"
+
+# Legacy tight manifest also accepts lowercase dtype aliases and normalizes them.
+printf '%s\n' '[{"name":"w","dtype":"bfloat16","rank":1,"shape":[2],"bytes":4,"offset":0},{"name":"q","dtype":"fp8_e4m3","rank":1,"shape":[1],"bytes":1,"offset":4}]' > "$tmp/legacy-lower.json"
+timeout 30 "$ckpt" to-safetensors "$tmp/legacy-lower.json" "$tmp/in.bin" "$tmp/legacy-lower.safetensors"
+timeout 30 "$ckpt" from-safetensors "$tmp/legacy-lower.safetensors" "$tmp/legacy-lower-out.json" "$tmp/legacy-lower-out.bin"
+cmp "$tmp/in.bin" "$tmp/legacy-lower-out.bin"
+grep -Fq '"dtype":"BF16"' "$tmp/legacy-lower-out.json"
+grep -Fq '"dtype":"F8_E4M3"' "$tmp/legacy-lower-out.json"
+
+# Multi-chunk (> 1 MiB) slice streaming from a 256B-padded payload strips the gap cleanly.
+printf '%s\n' '[{"name":"head","dtype":"uint8","shape":[4],"byte_offset":0,"nbytes":4},{"name":"big","dtype":"uint8","shape":[1048580],"byte_offset":256,"nbytes":1048580}]' > "$tmp/stream.json"
+LC_ALL=C awk 'BEGIN {
+    printf "%c%c%c%c", 11, 22, 33, 44;
+    for (i = 0; i < 252; i++) printf "%c", 170;
+    s = "";
+    for (i = 0; i < 256; i++) s = s sprintf("%c", (i * 7 + 3) % 256);
+    for (k = 0; k < 4096; k++) printf "%s", s;
+    printf "%c%c%c%c", 99, 88, 77, 66;
+    for (i = 0; i < 252; i++) printf "%c", 170;
+}' > "$tmp/stream.bin"
+LC_ALL=C awk 'BEGIN {
+    printf "%c%c%c%c", 11, 22, 33, 44;
+    s = "";
+    for (i = 0; i < 256; i++) s = s sprintf("%c", (i * 7 + 3) % 256);
+    for (k = 0; k < 4096; k++) printf "%s", s;
+    printf "%c%c%c%c", 99, 88, 77, 66;
+}' > "$tmp/stream-expected.bin"
+timeout 30 "$ckpt" to-safetensors "$tmp/stream.json" "$tmp/stream.bin" "$tmp/stream.safetensors"
+timeout 30 "$ckpt" from-safetensors "$tmp/stream.safetensors" "$tmp/stream-out.json" "$tmp/stream-out.bin"
+cmp "$tmp/stream-expected.bin" "$tmp/stream-out.bin"
+
+# Malformed padded/legacy manifests must fail with status 2 and leave no destination file.
+reject_to_safe() {
+    case_name=$1
+    json_body=$2
+    bin_path=$3
+    printf '%s\n' "$json_body" > "$tmp/bad-$case_name.json"
+    expect_status 2 "$ckpt" to-safetensors "$tmp/bad-$case_name.json" "$bin_path" "$tmp/bad-$case_name.safetensors" > /dev/null 2>&1
+    [ ! -e "$tmp/bad-$case_name.safetensors" ] || fail "created output for malformed case: $case_name"
+}
+
+# Overlaps: partial overlap across 256B boundary, duplicate offset, empty inside tensor.
+reject_to_safe overlap-span '[{"name":"a","dtype":"uint8","shape":[300],"byte_offset":0,"nbytes":300},{"name":"b","dtype":"uint8","shape":[4],"byte_offset":256,"nbytes":4}]' "$tmp/padded.bin"
+reject_to_safe overlap-same '[{"name":"a","dtype":"uint8","shape":[4],"byte_offset":256,"nbytes":4},{"name":"b","dtype":"uint8","shape":[4],"byte_offset":256,"nbytes":4}]' "$tmp/padded.bin"
+reject_to_safe overlap-empty '[{"name":"a","dtype":"uint8","shape":[300],"byte_offset":0,"nbytes":300},{"name":"e","dtype":"uint8","shape":[0],"byte_offset":256,"nbytes":0}]' "$tmp/padded.bin"
+
+# Bounds: truncated weights, empty tensor past EOF, negative offset/nbytes, offset+nbytes overflow.
+cat "$tmp/padded.bin" > "$tmp/padded-short.bin"
+truncate -s 1793 "$tmp/padded-short.bin"
+expect_status 2 "$ckpt" to-safetensors "$tmp/padded.json" "$tmp/padded-short.bin" "$tmp/bad-short.safetensors" > /dev/null 2>&1
+[ ! -e "$tmp/bad-short.safetensors" ] || fail 'created output for truncated padded payload'
+cat "$tmp/padded.bin" > "$tmp/padded-long.bin"
+truncate -s 2049 "$tmp/padded-long.bin"
+expect_status 2 "$ckpt" to-safetensors "$tmp/padded.json" "$tmp/padded-long.bin" "$tmp/bad-long.safetensors" > /dev/null 2>&1
+[ ! -e "$tmp/bad-long.safetensors" ] || fail 'created output for oversized padded payload'
+reject_to_safe oob-empty '[{"name":"a","dtype":"uint8","shape":[4],"byte_offset":0,"nbytes":4},{"name":"e","dtype":"uint8","shape":[0],"byte_offset":256,"nbytes":0}]' "$tmp/in.bin"
+reject_to_safe neg-offset '[{"name":"a","dtype":"uint8","shape":[1],"byte_offset":-256,"nbytes":1}]' "$tmp/padded.bin"
+reject_to_safe neg-nbytes '[{"name":"a","dtype":"uint8","shape":[1],"byte_offset":0,"nbytes":-1}]' "$tmp/padded.bin"
+reject_to_safe overflow-sum '[{"name":"a","dtype":"uint8","shape":[4],"byte_offset":1125899906842624,"nbytes":4}]' "$tmp/padded.bin"
+
+# Unaligned byte_offset in padded manifest.
+reject_to_safe unaligned-mid '[{"name":"a","dtype":"uint8","shape":[4],"byte_offset":0,"nbytes":4},{"name":"b","dtype":"uint8","shape":[4],"byte_offset":16,"nbytes":4}]' "$tmp/padded.bin"
+reject_to_safe unaligned-start '[{"name":"a","dtype":"uint8","shape":[1],"byte_offset":1,"nbytes":1}]' "$tmp/padded.bin"
+
+# Shape/size/rank mismatches and shape overflow.
+reject_to_safe bad-size-bf16 '[{"name":"a","dtype":"bfloat16","shape":[2],"byte_offset":0,"nbytes":8}]' "$tmp/padded.bin"
+reject_to_safe bad-size-fp8 '[{"name":"a","dtype":"fp8_e4m3","shape":[3],"byte_offset":0,"nbytes":6}]' "$tmp/padded.bin"
+reject_to_safe bad-rank '[{"name":"a","dtype":"float32","rank":2,"shape":[2],"byte_offset":0,"nbytes":8}]' "$tmp/padded.bin"
+reject_to_safe shape-overflow '[{"name":"a","dtype":"uint8","shape":[1000000000,1000000000],"byte_offset":0,"nbytes":1}]' "$tmp/padded.bin"
+
+# Duplicate names and reserved __metadata__ tensor name.
+reject_to_safe dup-name '[{"name":"dup","dtype":"bfloat16","shape":[2],"byte_offset":0,"nbytes":4},{"name":"dup","dtype":"bfloat16","shape":[2],"byte_offset":256,"nbytes":4}]' "$tmp/padded.bin"
+reject_to_safe reserved-name '[{"name":"__metadata__","dtype":"uint8","shape":[1],"byte_offset":0,"nbytes":1}]' "$tmp/padded.bin"
+
+# Mixed schema keys, mixed rows, unsupported dtype, legacy trailing bytes, and lowercase safetensors dtype.
+reject_to_safe mix-row-keys '[{"name":"a","dtype":"uint8","shape":[1],"offset":0,"nbytes":1}]' "$tmp/padded.bin"
+reject_to_safe dup-offset-keys '[{"name":"a","dtype":"uint8","shape":[1],"offset":0,"byte_offset":0,"nbytes":1}]' "$tmp/padded.bin"
+reject_to_safe mix-manifest-modes '[{"name":"a","dtype":"uint8","rank":1,"shape":[4],"offset":0,"bytes":4},{"name":"b","dtype":"uint8","shape":[4],"byte_offset":256,"nbytes":4}]' "$tmp/padded.bin"
+reject_to_safe bad-dtype '[{"name":"a","dtype":"float128","shape":[1],"byte_offset":0,"nbytes":16}]' "$tmp/padded.bin"
+printf '\000\377\001\015\200\000' > "$tmp/in-extra.bin"
+expect_status 2 "$ckpt" to-safetensors "$tmp/in.json" "$tmp/in-extra.bin" "$tmp/bad-legacy-extra.safetensors" > /dev/null 2>&1
+[ ! -e "$tmp/bad-legacy-extra.safetensors" ] || fail 'created output for legacy payload with extra bytes'
+write_frame '{"x":{"dtype":"uint8","shape":[],"data_offsets":[0,1]}}' > "$tmp/bad-safe-dtype.safetensors"
+expect_status 2 "$ckpt" inspect "$tmp/bad-safe-dtype.safetensors" > /dev/null 2>&1
+
 printf '[PASS] checkpoint round trip, independent frame, and rejection cases\n'
 
 # Read both repeated and positional input paths, normalize units, and apply gates.

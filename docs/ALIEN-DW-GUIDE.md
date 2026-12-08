@@ -260,6 +260,13 @@ not read ALNNMB1 or Parquet files directly.
   test reports a skip for live CUDA if no supported device is available. Set
   `RT_DW_REQUIRE_CUDA=1` to make that skip fail the test on a CUDA test host.
 
+- From Alien, link with `libalien_ml_rt` and use [`ml.data_ffi`](../lib/ml/data_ffi.aln).
+  Open one regular-file shard per session with `aldw-open`; poll `aldw-next-batch` into
+  preallocated tensor handles until it returns `ok`, `again`, `eof`, or an error.
+  CUDA copies are ordered on the session compute stream. `aldw-close` drains the stream
+  without freeing the target tensors. `make test-dw-stream` also runs the Alien binding
+  and session lifetime tests when a prebuilt Alien compiler is available.
+
 ### Zero-ETL AlienDB & Alien-ML Integration
 
 - **From AlienDB (`db`)**:
