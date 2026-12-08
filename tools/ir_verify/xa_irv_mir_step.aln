@@ -1602,6 +1602,25 @@
                   st)))
       (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask fx-slot z-blk z-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
 
+;; Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+(def- xav-amir-clear-nonnil-edges ((edges xai-edge-list) (nn-blk i64) (r i64) (acc xai-edge-list)) -> xai-edge-list
+  (if (null edges)
+    (reverse acc)
+    (let* ((e (car edges))
+           (sb (car e))
+           (st (cdr e))
+           (cd (at st 13))
+           (nfx (at st 9)))
+      (if (and (fx= sb nn-blk) (xav-cd-np60-p cd) (xav-nfx-p nfx r)
+               (fx= (fxand (xav-cd-ptr60 cd) (xav-bitm r)) 0))
+        (let ((st1 (xav-amir-st-cfi-of
+                     (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
+                       (at st 5) (at st 6) (at st 7) (at st 8) (xav-nfx-clr nfx r)
+                       (at st 10) (at st 11) (at st 12) cd)
+                     st)))
+          (xav-amir-clear-nonnil-edges (cdr edges) nn-blk r (cons (cons sb st1) acc)))
+        (xav-amir-clear-nonnil-edges (cdr edges) nn-blk r (cons e acc))))))
+
 ;; Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
 ;; then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
 (def xav-amir-cempty-blk ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) (st xai-amir-st)) -> i64
@@ -1723,15 +1742,16 @@
                           (values zb zm -1 0)))))))
               (bind (ub-blk ub-reg ub-lim ub-copy)
                 (if need-ubnd (xav-ubnd-branch-edge imap s e l2b nb1) (values -1 -1 0 -1))
-                (values t (vec s e succs is-jtbl disp-tlbl jinfo next-tail-k
-                            fx-blk fx-mask z-blk z-mask
-                            (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e))
-                            ub-blk ub-reg ub-lim
-                            (xav-amir-fallthrough-catch-ptr-p imap s e)
-                            (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
-                            (xav-amir-clo-guard-info imap s e l2b nb1
-                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))
-                            ub-copy))))))))))
+                (bind (nn-blk nn-reg) (xav-nonnil-guard-edge imap s e l2b nb1)
+                  (values t (vec s e succs is-jtbl disp-tlbl jinfo next-tail-k
+                              fx-blk fx-mask z-blk z-mask
+                              (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e))
+                              ub-blk ub-reg ub-lim
+                              (xav-amir-fallthrough-catch-ptr-p imap s e)
+                              (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
+                              (xav-amir-clo-guard-info imap s e l2b nb1
+                                (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))
+                              ub-copy nn-blk nn-reg)))))))))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
 ;; fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges with per-block static fact caching.
@@ -1766,8 +1786,10 @@
                (if (null ok-b)
                  (values nil err-b)
                  (let* ((nb1 (fx+ b 1))
-                        (fx-edges (xav-amir-make-edges-fx succs out-st nb1 (at desc 7) (at desc 8) (at desc 11)
-                                    (at desc 9) (at desc 10) (at desc 15) (at desc 16) nil))
+                        (fx-edges0 (xav-amir-make-edges-fx succs out-st nb1 (at desc 7) (at desc 8) (at desc 11)
+                                     (at desc 9) (at desc 10) (at desc 15) (at desc 16) nil))
+                        (fx-edges (if (fx< (at desc 19) 0) fx-edges0
+                                    (xav-amir-clear-nonnil-edges fx-edges0 (at desc 19) (at desc 20) nil)))
                         (ub-blk (at desc 12))
                         (ub-edges1 (if (fx< ub-blk 0) fx-edges
                                      (xav-ubnd-mark-edges fx-edges ub-blk (at desc 13) (at desc 14) nil)))
