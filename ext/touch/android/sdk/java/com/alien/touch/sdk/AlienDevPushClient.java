@@ -19,11 +19,13 @@ import com.alien.touch.AmProtocol;
 import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -39,9 +41,12 @@ import javax.crypto.spec.SecretKeySpec;
  * writes) in an HMAC-SHA256 handshake, verifies the tag after every little-endian
  * 17-byte AMDV frame on a background thread, and dispatches payloads onto the
  * Android main Looper without polling. Any other process listening on the port
- * cannot feed it code or gesture replays: a bad tag drops the connection. On
+ * cannot feed it code or gesture replays: a bad tag drops the connection, and so
+ * does a peer that has not sent a verified frame within 5 s of the connect, so a
+ * listener that stalls the handshake cannot hold the client off the real hub. On
  * reconnect it resumes from the last frame it received, so the hub replays what
- * it missed or sends the newest full image.
+ * it missed or sends the newest full image. The reconnect backoff restarts only
+ * after a verified frame.
  */
 public final class AlienDevPushClient implements Closeable {
     public static final int AMDV_MAGIC = 0x56444D41;
@@ -64,6 +69,9 @@ public final class AlienDevPushClient implements Closeable {
     private static final String LOOPBACK_HOST = "127.0.0.1";
     private static final String HUD_TAG = "alien_dev_error_hud";
     private static final int CONNECT_TIMEOUT_MS = 1500;
+    /* Budget from the connect to the first verified frame (HELLO, AUTH and the first catch-up frame). The hub
+     * itself drops a client that has not authenticated within 2 s or caught up within 3 s. */
+    private static final int HANDSHAKE_TIMEOUT_MS = 5000;
     private static final int INITIAL_BACKOFF_MS = 100;
     private static final int MAX_BACKOFF_MS = 2000;
 
@@ -368,13 +376,19 @@ public final class AlienDevPushClient implements Closeable {
                 }
                 sock.connect(new InetSocketAddress(LOOPBACK_HOST, port), CONNECT_TIMEOUT_MS);
                 sock.setTcpNoDelay(true);
-                backoffMs = INITIAL_BACKOFF_MS;
-                InputStream in = new BufferedInputStream(sock.getInputStream(), 8192);
+                HandshakeDeadline deadline = new HandshakeDeadline(sock, HANDSHAKE_TIMEOUT_MS);
+                InputStream in = new BufferedInputStream(deadline, 8192);
                 Session session = Session.handshake(in, sock.getOutputStream(), key, syncedSessionId, lastSeq, rng);
                 while (!closed) {
                     Frame frame = session.readFrame(in);
                     if (frame == null) {
                         break;
+                    }
+                    if (deadline.armed()) {
+                        // The first verified frame proves the peer holds the key: later frames may be
+                        // minutes apart, and only now does the reconnect backoff start over.
+                        deadline.disarm();
+                        backoffMs = INITIAL_BACKOFF_MS;
                     }
                     if (frame.kind != KIND_PING) {
                         syncedSessionId = session.sessionId;
@@ -408,6 +422,55 @@ public final class AlienDevPushClient implements Closeable {
                 }
             }
             backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+        }
+    }
+
+    /**
+     * Socket input with one deadline for everything read before the first verified frame: each read
+     * may block only for the time left, so a peer that sends nothing, or one byte at a time, gives up
+     * the connection when the budget runs out. disarm() lifts it once the peer has proven the key.
+     */
+    private static final class HandshakeDeadline extends FilterInputStream {
+        private final Socket sock;
+        private final long deadlineNs;
+        private boolean armed = true;
+
+        HandshakeDeadline(Socket sock, int budgetMs) throws IOException {
+            super(sock.getInputStream());
+            this.sock = sock;
+            this.deadlineNs = System.nanoTime() + budgetMs * 1000000L;
+        }
+
+        boolean armed() {
+            return armed;
+        }
+
+        void disarm() throws IOException {
+            armed = false;
+            sock.setSoTimeout(0);
+        }
+
+        private void bound() throws IOException {
+            if (!armed) {
+                return;
+            }
+            long leftMs = (deadlineNs - System.nanoTime()) / 1000000L;
+            if (leftMs <= 0) {
+                throw new SocketTimeoutException("no verified AMDV frame within " + HANDSHAKE_TIMEOUT_MS + " ms");
+            }
+            sock.setSoTimeout((int) leftMs);
+        }
+
+        @Override
+        public int read() throws IOException {
+            bound();
+            return super.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            bound();
+            return super.read(b, off, len);
         }
     }
 

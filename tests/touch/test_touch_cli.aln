@@ -332,9 +332,30 @@
        "  }\n"
        "}\n"))
 
+;; AlienDevPushClient's own connect loop on a plain JVM, with the android.os stubs of
+;; tests/touch/wave3_loader_test ahead of android.jar: listeners that stall the handshake lose the client
+;; within its 5 s budget, refused connections back off, and only a verified frame restarts the backoff.
+(def- android-push-loop-check ((javac str) (java str) (jar str) (cls str) (dir str) (tool str) (timeout str))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ldir (cat dir "/java-push-loop"))
+         (_m (sh/mkdir-p ldir))
+         (cp (cat ldir ":" cls ":" jar))
+         (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-d" ldir
+                                "tests/touch/wave3_loader_test/android/os/Handler.java"
+                                "tests/touch/wave3_loader_test/android/os/Looper.java") ""))
+         (c2 (if (= (at c1 0) 0)
+               (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" cp "-d" ldir
+                                  "tests/touch/AlienDevPushClientLoopCheck.java") "")
+               c1))
+         (r (if (= (at c2 0) 0)
+              (sh/exec-cmd (list timeout "-k" "2" "60" java "-cp" cp "AlienDevPushClientLoopCheck" tool ldir) "")
+              c2)))
+    (result "AlienDevPushClient connect loop: stalled handshakes time out, refusals back off, a verified frame resets it"
+            r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_AMDV_JVM_LOOP")))))
+
 ;; Compile AlienDevPushClient.java under --release 8 -Xlint:all -Werror, verify AMDV framing and, given the
-;; reference peer, run the live AMDV v2 session against its push hub.
-(def- android-push-client-check ((dir str) (tool (? str))) -> i64 (!io !fs !fs-ro !exec)
+;; reference peer, run the live AMDV v2 session and the connect-loop check against its push hub.
+(def- android-push-client-check ((dir str) (tool (? str)) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((sdk (sh/getenv-or "ANDROID_HOME" ""))
          (jdk (sh/getenv-or "JAVA_HOME" ""))
          (jar (cat sdk "/platforms/android-35/android.jar"))
@@ -361,7 +382,8 @@
                          c2)))
               (+ f1 (result (if (null tool) "AlienDevPushClient pure-JVM AMDV frame parser roundtrip"
                               "AlienDevPushClient AMDV v2 live session against the push hub")
-                            r2 (and (= (at c2 0) 0) (= (at r2 0) 0) (s/contains (at r2 1) want)))))))))))
+                            r2 (and (= (at c2 0) 0) (= (at r2 0) 0) (s/contains (at r2 1) want)))
+                 (if (null tool) 0 (android-push-loop-check javac java jar cls dir tool timeout))))))))))
 
 ;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub.
 (def- web-push-check ((dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
@@ -428,7 +450,7 @@
       ((not (= (at hb 0) 0)) (result "AMDV push harness compilation" hb nil))
       (t (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout)
             (push-hub-tests dir tool harness cc timeout) (daemon-tests app dir tool harness timeout)
-            (android-push-client-check dir tool) (web-push-check dir tool timeout))))))
+            (android-push-client-check dir tool timeout) (web-push-check dir tool timeout))))))
 
 ;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
 (def- multitarget-fanout ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
@@ -475,7 +497,7 @@
                                   "examples/touch/touch_cli.aln" "--bin" cli) "")))
     (if (not (= (at built 0) 0)) (result "script compilation" built nil)
       (let* ((b (bytecode cli app product)) (c (native-builds cli app product)) (k (apk cli app product))
-             (j (if (null cc) (android-push-client-check out nil) 0))
+             (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
                   (+ (reload-app cli app out timeout) (failed-host cli app timeout)

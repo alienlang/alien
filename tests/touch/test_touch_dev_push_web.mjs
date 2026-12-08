@@ -1,10 +1,11 @@
 // AMDV v2 end to end for the web dev client, run by tests/touch/test_touch_cli.aln:
 //   node tests/touch/test_touch_dev_push_web.mjs TOOL DIR
 // TOOL is the touch_dev_posix reference peer. The client talks to its real push hub through a relay
-// stand-in that delivers one AMDV frame per WebSocket message, then to a rogue listener on another
-// port that has no key: nothing the rogue sends may reach the host.
+// stand-in that delivers one AMDV frame per WebSocket message, then to rogue listeners on other ports
+// that have no key: nothing a rogue sends may reach the host or change the client's resume state.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomFillSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { connectDevClient } from "../../ext/touch/web/am_web_dev_client.mjs";
@@ -27,11 +28,12 @@ function startHub() {
   return { p, line, cmd };
 }
 
-// One AMDV frame per message: HELLO is untagged, every later hub frame carries a 32-byte tag.
+// One AMDV frame per message: HELLO is untagged, every later hub frame carries a 32-byte tag. `port`
+// may be a function, read at each connect, so one client can be moved between listeners.
 function relayWs(port) {
   return class {
     constructor() {
-      this.sock = net.connect(port, "127.0.0.1");
+      this.sock = net.connect(typeof port === "function" ? port() : port, "127.0.0.1");
       let buf = Buffer.alloc(0);
       this.sock.on("data", (d) => {
         buf = Buffer.concat([buf, d]);
@@ -113,6 +115,53 @@ await until(() => rogueSock?.sock.destroyed, "client drops the rogue socket");
 assert.deepEqual(calls3, [], "rogue frames never reach the host");
 c3.close();
 rogue.close();
+
+// A listener without the key takes the port while a delta waits behind a busy host. Its one 61-byte HELLO
+// (another session id) is answered but changes nothing: the queued delta still applies and the client
+// resumes from the real hub where it left off. A DIAG_ERR is a resume point too: no reconnect replays it.
+let target = port, authBytes = 0;
+const helloSocks = [];
+const helloOnly = net.createServer((s) => {
+  const hello = Buffer.alloc(17 + 44); hello.writeUInt32LE(0x56444D41); hello[4] = 6; hello.writeUInt32LE(44, 13); hello.writeUInt32LE(2, 17);
+  randomFillSync(hello, 21);
+  helloSocks.push(s); s.write(hello); s.on("data", (d) => { authBytes += d.length; }); s.on("error", () => {});
+});
+await new Promise((r) => helloOnly.listen(0, "127.0.0.1", r));
+const { host: host4, calls: calls4 } = devHost();
+const errs4 = [];
+host4.onDevError = (e) => errs4.push(e.seq);
+const socks4 = [];
+const Movable = class extends relayWs(() => target) { constructor() { super(); socks4.push(this); } };
+const c4 = connectDevClient({ host: host4, win, WS: Movable, amdvKey: key.toString("hex") });
+await until(() => calls4.includes("hot_reload:6"), "fourth client gets the newest image");
+host4.busy = true;
+assert.match(await hub.cmd("P 2 3 1 7\n", [7], [1, 2, 3, 9, 9, 8, 7]), /^OK 2 /);
+await until(() => c4.state.highestSeenAmdvSeq === 3n, "delta 3 queued behind the busy host");
+assert.equal(c4.state.queue.length, 1);
+const sid4 = Buffer.from(c4.state.amdvSid).toString("hex"), session4 = c4.state.sessionId;
+target = helloOnly.address().port;
+socks4[0].sock.destroy();
+await until(() => authBytes >= 89, "the client answers the rogue HELLO");
+assert.equal(c4.state.queue.length, 1, "queued delta kept");
+assert.equal(c4.state.highestSeenAmdvSeq, 3n, "resume point kept");
+assert.equal(Buffer.from(c4.state.amdvSid).toString("hex"), sid4, "hub session id kept");
+assert.equal(c4.state.sessionId, session4);
+host4.busy = false;
+await until(() => calls4.includes("hot_reload_live:7"), "the queued delta applies once the host is free");
+assert.deepEqual(Array.from(c4.state.lastBc), [1, 2, 3, 9, 9, 8, 7]);
+target = port;
+for (const s of helloSocks) s.destroy();
+await until(() => socks4.length === 3 && c4.state.conn?.verified, "back on the real hub");
+assert.match(await hub.cmd("P 3 4 4\n", "boom"), /^OK 2 /);
+await until(() => errs4.length === 1, "DIAG_ERR 4 shown");
+assert.equal(c4.state.highestSeenAmdvSeq, 4n);
+socks4[2].sock.destroy();
+await until(() => socks4.length === 4 && c4.state.conn?.verified, "reconnected after the diagnostic");
+await sleep(50);
+assert.deepEqual(errs4, [4], "the reconnect does not replay the DIAG_ERR");
+assert.equal(calls4.filter((x) => x.startsWith("hot_reload")).length, 2, "nothing re-applied");
+c4.close();
+helloOnly.close();
 
 c.close();
 const code = await new Promise((r) => { hub.p.on("exit", r); hub.p.stdin.write("Q\n"); });

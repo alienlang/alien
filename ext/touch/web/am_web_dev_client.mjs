@@ -23,6 +23,9 @@ const AMDV_KIND_AUTH = 7;
 const AMDV_TAG_BYTES = 32;
 const AMDV_HELLO_BYTES = 44;
 const AMDV_AUTH_BYTES = 72;
+// Keyed mode: a peer must prove the key (tag its first frame) this long after the socket opens. The hub
+// itself drops a client that has not authenticated within 2 s or caught up within 3 s.
+const AMDV_HANDSHAKE_MS = 5000;
 // ext/touch/core/am_runtime.h AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE.
 export const RELOAD_FLAG_DIFF = 1;
 export const RELOAD_FLAG_AUTO_MIGRATE = 2;
@@ -245,8 +248,9 @@ export function installDevApi(host) {
  * `bc` (optional) is the AMBC the host booted, the base for the first AMDV
  * DELTA_AMDP frame. `amdvKey` (or `cfg.amdvKey`, 64 hex digits) is the push hub's
  * session key: with it the client answers the hub's HELLO, verifies the tag of
- * every frame, closes the socket on a bad one, and ignores every unauthenticated
- * message; a malformed key returns null. Installs the Dev API on `host` (see
+ * every frame, closes the socket on a bad one or when no frame verifies within
+ * 5 s, and ignores every unauthenticated message (a HELLO changes no resume
+ * state); a malformed key returns null. Installs the Dev API on `host` (see
  * installDevApi). Returns a controller or null when any gate fails.
  */
 export function connectDevClient({ host, win = globalThis.window, WS = win?.WebSocket, cfg, bc, amdvKey } = {}) {
@@ -264,7 +268,7 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
   if (keyHex !== undefined && (!key || typeof rng?.getRandomValues !== "function")) return null;
   installDevApi(host);
   const url = (loc.protocol === "https:" ? "wss://" : "ws://") + loc.host + path;
-  const st = { socketId: 0, sessionId: null, highestSeenRev: 0, lastAppliedRev: 0, highestSeenAmdvSeq: 0n, lastAppliedAmdvSeq: 0n, pending: null, queue: [], closed: false, applied: [], diagError: null, lastBc: bc ? new Uint8Array(bc) : null, amdvSid: null, conn: null };
+  const st = { socketId: 0, sessionId: null, highestSeenRev: 0, lastAppliedRev: 0, highestSeenAmdvSeq: 0n, lastAppliedAmdvSeq: 0n, pending: null, queue: [], closed: false, applied: [], diagError: null, lastBc: bc ? new Uint8Array(bc) : null, amdvSid: null, conn: null, dropped: 0 };
   let ws = null, retry = 250, hudEl = null;
 
   const showHud = (msg) => {
@@ -316,6 +320,9 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
   const onAmdv = (kind, seqBig, payload) => {
     const seqOut = seqBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(seqBig) : seqBig;
     if (kind === AMDV_KIND_DIAG_ERR) {
+      // The hub numbers every non-PING frame, so in keyed mode a diagnostic is a resume point too, as in
+      // AlienDevPushClient: a reconnect never replays it.
+      if (key && seqBig > st.highestSeenAmdvSeq) st.highestSeenAmdvSeq = seqBig;
       st.pending = null;
       enqueue({ sessionId: st.sessionId, amdv: true, seq: seqBig, seqOut, kind, msg: new TextDecoder().decode(payload) });
     } else if (kind === AMDV_KIND_FULL_AMBC || kind === AMDV_KIND_REPLAY_AMBC || kind === AMDV_KIND_DELTA_AMDP) {
@@ -327,42 +334,63 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
         : { sessionId: st.sessionId, amdv: true, seq: seqBig, kind, bc: body });
     }
   };
+  // Schedules the next socket once per socket: when it closes, or at once when keyed mode kills it.
+  const drop = (id) => {
+    if (id !== st.socketId || st.closed || st.dropped === id) return;
+    st.dropped = id;
+    win.setTimeout(open, retry);
+    retry = Math.min(retry * 2, 4000);
+  };
+  // Keyed mode: a socket that failed is dead at once. Nothing it still delivers is read, not even a HELLO
+  // buffered behind a bad frame, and its reconnect does not wait for the close to complete.
+  const kill = (id) => {
+    st.conn = { dead: true };
+    ws.close();
+    drop(id);
+  };
   // Keyed mode, first frame on a socket: answer HELLO with AUTH. The resume point is the newest seq seen in
   // the hub session named by amdvSid; with nothing seen yet the client asks as a fresh one, so it still gets
-  // the epoch-0 image. A new session id resets the watermarks below that image.
-  const onHello = (b) => {
+  // the epoch-0 image. HELLO is unauthenticated, so its session id only waits in st.conn until a frame tag
+  // proves the key (onTagged): a listener without the key cannot reset the resume state or drop queued deltas.
+  const onHello = (id, b) => {
     const dv = new DataView(b.buffer, b.byteOffset, b.length);
     if (b.length !== AMDV_HDR_BYTES + AMDV_HELLO_BYTES || dv.getUint32(0, true) !== AMDV_MAGIC || b[4] !== AMDV_KIND_HELLO ||
-        dv.getUint32(13, true) !== AMDV_HELLO_BYTES || dv.getUint32(AMDV_HDR_BYTES, true) !== 2) { ws.close(); return; }
+        dv.getUint32(13, true) !== AMDV_HELLO_BYTES || dv.getUint32(AMDV_HDR_BYTES, true) !== 2) { kill(id); return; }
     const sid = b.slice(21, 29), nonceH = b.subarray(29, 61), nonceC = rng.getRandomValues(new Uint8Array(32));
     const fresh = !st.amdvSid || st.highestSeenAmdvSeq < 0n;
     const prev = fresh ? new Uint8Array(8) : st.amdvSid, resume = fresh ? 0n : st.highestSeenAmdvSeq;
     const auth = new Uint8Array(AMDV_HDR_BYTES + AMDV_AUTH_BYTES), av = new DataView(auth.buffer);
     av.setUint32(0, AMDV_MAGIC, true); auth[4] = AMDV_KIND_AUTH; av.setBigUint64(5, resume, true); av.setUint32(13, AMDV_AUTH_BYTES, true);
     auth.set(nonceC, AMDV_HDR_BYTES); auth.set(prev, AMDV_HDR_BYTES + 32); auth.set(amdvAuthMac(key, nonceH, nonceC, prev, resume), AMDV_HDR_BYTES + 40);
-    st.conn = { kc: amdvConnKey(key, nonceH, nonceC), ctr: 0n };
-    if (!st.amdvSid || !tagEq(sid, st.amdvSid)) {
-      Object.assign(st, { sessionId: "amdv2:" + Array.from(sid, (x) => x.toString(16).padStart(2, "0")).join(""), amdvSid: sid, highestSeenAmdvSeq: -1n, lastAppliedAmdvSeq: -1n, pending: null, queue: [] });
-    }
+    st.conn = { kc: amdvConnKey(key, nonceH, nonceC), ctr: 0n, sid, verified: false, dead: false };
     ws.send(auth);
   };
-  // Keyed mode, later frames: header + payload + tag under this connection's key and frame counter.
-  const onTagged = (b) => {
-    const dv = new DataView(b.buffer, b.byteOffset, b.length);
+  // Keyed mode, later frames: header + payload + tag under this connection's key and frame counter. The first
+  // valid tag proves the peer holds the key. Only then does a new hub session id replace the old one (resetting
+  // the watermarks below its image, and the queue) and the reconnect backoff start over.
+  const onTagged = (id, b) => {
+    const conn = st.conn, dv = new DataView(b.buffer, b.byteOffset, b.length);
     const plen = b.length >= AMDV_HDR_BYTES ? dv.getUint32(13, true) : -1;
     const ok = plen >= 0 && plen <= AMDV_MAX_PAYLOAD && b.length === AMDV_HDR_BYTES + plen + AMDV_TAG_BYTES &&
       dv.getUint32(0, true) === AMDV_MAGIC && b[4] >= AMDV_KIND_FULL_AMBC && b[4] <= AMDV_KIND_PING &&
-      tagEq(b.subarray(AMDV_HDR_BYTES + plen), amdvFrameTag(st.conn.kc, st.conn.ctr, b.subarray(0, AMDV_HDR_BYTES), b.subarray(AMDV_HDR_BYTES, AMDV_HDR_BYTES + plen)));
-    if (!ok) { st.conn = null; ws.close(); return; }
-    st.conn.ctr++;
+      tagEq(b.subarray(AMDV_HDR_BYTES + plen), amdvFrameTag(conn.kc, conn.ctr, b.subarray(0, AMDV_HDR_BYTES), b.subarray(AMDV_HDR_BYTES, AMDV_HDR_BYTES + plen)));
+    if (!ok) { kill(id); return; }
+    conn.ctr++;
+    if (!conn.verified) {
+      conn.verified = true;
+      retry = 250;
+      if (!st.amdvSid || !tagEq(conn.sid, st.amdvSid)) {
+        Object.assign(st, { sessionId: "amdv2:" + Array.from(conn.sid, (x) => x.toString(16).padStart(2, "0")).join(""), amdvSid: conn.sid, highestSeenAmdvSeq: -1n, lastAppliedAmdvSeq: -1n, pending: null, queue: [] });
+      }
+    }
     if (b[4] !== AMDV_KIND_PING) onAmdv(b[4], dv.getBigUint64(5, true), b.subarray(AMDV_HDR_BYTES, AMDV_HDR_BYTES + plen));
   };
   const onMsg = (id, ev) => {
     if (id !== st.socketId) return; // superseded socket
     if (key) {
-      if (typeof ev.data === "string") return;
+      if (typeof ev.data === "string" || st.conn?.dead) return;
       const b = ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data);
-      if (st.conn) onTagged(b); else onHello(b);
+      if (st.conn) onTagged(id, b); else onHello(id, b);
       return;
     }
     if (typeof ev.data === "string") {
@@ -410,8 +438,13 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
     ws = new WS(url, "alien-dev-v1");
     ws.binaryType = "arraybuffer";
     ws.onmessage = (ev) => onMsg(id, ev);
-    ws.onopen = () => { retry = 250; };
-    ws.onclose = () => { if (id === st.socketId && !st.closed) { win.setTimeout(open, retry); retry = Math.min(retry * 2, 4000); } };
+    // Keyed mode restarts the backoff only once the peer proves the key (onTagged), so auth failures and
+    // rogue listeners back off; the legacy same-origin server has nothing to prove, so its open counts.
+    ws.onopen = () => { if (!key) retry = 250; };
+    ws.onclose = () => drop(id);
+    // Keyed mode: a peer that never sends HELLO or never tags a frame loses the socket after AMDV_HANDSHAKE_MS,
+    // so it cannot hold the client off the real hub.
+    if (key) win.setTimeout(() => { if (id === st.socketId && !st.closed && !st.conn?.verified && !st.conn?.dead) kill(id); }, AMDV_HANDSHAKE_MS);
   };
   open();
   return { state: st, url, close() { st.closed = true; clearHud(); ws?.close(); } };
