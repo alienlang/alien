@@ -793,6 +793,108 @@ try {
     for (let t = 0; t < 240 && !s2; t++) phys.tick(8333);
     assert(s2 && !s1 && c1 > 0 && c2 > c1, 'isolated per-slot callbacks without collision');
     assert.equal(phys._cbs.size, 0, 'all callbacks removed after settle');
+    // R1-P1: A (slot 0, running) + B (slot 1, settles now); A's callback starts C in B's freed slot 1.
+    // B must still get its settled callback and C must NOT steal B's callback or be evicted from _cbs.
+    {
+      const p1 = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+      const got = { A: [], B: [], C: [] };
+      let hC = 0, started = false;
+      const hA1 = p1.startSpring(1, 23, 1, 0.0, 0.0, 100.0, 5.0, 1.0, (v, d) => {
+        got.A.push([v, d]);
+        if (!started) {
+          started = true;
+          hC = p1.startSpring(3, 23, 1, 10.0, 0.0, 20.0, 300.0, 26.0, (v2, d2) => got.C.push([v2, d2]));
+        }
+      });
+      const hB1 = p1.startSpring(2, 23, 1, 7.0, 0.0, 7.0, 300.0, 26.0, (v, d) => got.B.push([v, d]));
+      p1.tick(8333);
+      assert.equal(hC & 0xFFFF, hB1 & 0xFFFF, 'R1-P1 C reuses B settled slot');
+      assert.deepEqual(got.B, [[1792, true]], 'R1-P1 B receives its settled callback');
+      assert.deepEqual(got.C, [], 'R1-P1 C receives no stolen callback on start tick');
+      for (let t = 0; t < 240; t++) p1.tick(8333);
+      assert(got.C.length > 10, 'R1-P1 C receives its own animation frames');
+      assert.deepEqual(got.C.at(-1), [5120, true], 'R1-P1 C settles to target 20.0');
+      assert.equal(p1.cancel(hA1), true, 'R1-P1 cancel slow spring A');
+      assert.equal(p1.activeCount(), 0, 'R1-P1 engine idle after C settles and A canceled');
+      assert.equal(p1._cbs.size, 0, 'R1-P1 callback map clean after settle');
+    }
+    // R1-P2: B (slot 0) and B2 (slot 1) both settle in one tick; B's callback starts C1 and C2 (slots 0 & 1).
+    {
+      const p2 = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+      const got = { B: [], B2: [], C1: [], C2: [] };
+      p2.startSpring(2, 23, 1, 5.0, 0.0, 5.0, 300.0, 26.0, (v, d) => {
+        got.B.push([v, d]);
+        if (d) {
+          p2.startSpring(4, 23, 1, 0.0, 0.0, 30.0, 300.0, 26.0, (x, e) => got.C1.push([x, e]));
+          p2.startSpring(5, 23, 1, 0.0, 0.0, 40.0, 300.0, 26.0, (x, e) => got.C2.push([x, e]));
+        }
+      });
+      p2.startSpring(6, 23, 1, 9.0, 0.0, 9.0, 300.0, 26.0, (v, d) => got.B2.push([v, d]));
+      p2.tick(8333);
+      assert.deepEqual(got.B2, [[2304, true]], 'R1-P2 B2 receives its settled callback');
+      assert.deepEqual(got.C1, [], 'R1-P2 C1 not called on start tick');
+      assert.deepEqual(got.C2, [], 'R1-P2 C2 not called on start tick');
+      for (let t = 0; t < 240 && p2.activeCount() > 0; t++) p2.tick(8333);
+      assert.deepEqual(got.C1.at(-1), [7680, true], 'R1-P2 C1 settles cleanly');
+      assert.deepEqual(got.C2.at(-1), [10240, true], 'R1-P2 C2 settles cleanly');
+      assert.equal(p2._cbs.size, 0, 'R1-P2 callback map clean');
+    }
+    // R1-P4: A cancels B and starts D in B's slot during the same tick; D must not get B's stale value.
+    {
+      const p4 = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+      const got = { B: [], D: [] };
+      let hB4 = 0, done = false;
+      p4.startSpring(1, 23, 1, 0.0, 0.0, 50.0, 300.0, 26.0, () => {
+        if (!done) {
+          done = true;
+          p4.cancel(hB4);
+          p4.startSpring(4, 23, 1, 1000.0, 0.0, 1000.0, 300.0, 26.0, (v, d) => got.D.push([v, d]));
+        }
+      });
+      hB4 = p4.startSpring(2, 23, 1, 0.0, 0.0, 30.0, 300.0, 26.0, (v, d) => got.B.push([v, d]));
+      p4.tick(8333);
+      assert.deepEqual(got.D, [], 'R1-P4 D receives no stale callback from canceled B');
+      for (let t = 0; t < 240 && p4.activeCount() > 0; t++) p4.tick(8333);
+      assert.equal(p4._cbs.size, 0, 'R1-P4 callback map clean');
+    }
+    // R2: chained springs and nested value-callback starts must keep strictly 1 rAF loop (zero k-x speedup).
+    {
+      const q = [];
+      const chain = new AlienWebPhysics(instance.exports, { raf: (f) => { q.push(f); return q.length + 1000; } });
+      let frame = 0, startFrame = 0, maxPer = 0;
+      const links = [];
+      const startLink = (k) => {
+        startFrame = frame;
+        chain.startSpring(100 + k, 23, 1, 0.0, 0.0, 100.0, 300.0, 26.0, (_v, d) => {
+          if (d) { links.push(frame - startFrame); if (k < 4) startLink(k + 1); }
+        });
+      };
+      startLink(0);
+      for (frame = 1; frame <= 2000 && q.length; frame++) {
+        const fs = q.splice(0);
+        maxPer = Math.max(maxPer, fs.length);
+        for (const f of fs) f(1000 + frame * 8.333);
+      }
+      assert.equal(maxPer, 1, 'R2 chained springs never schedule duplicate rAF loops');
+      assert.equal(links.length, 5, 'R2 all 5 chained links completed');
+      assert(links.every((n) => n === links[0]), `R2 equal frames per chained link (got ${JSON.stringify(links)})`);
+      assert.equal(chain._scheduled, false, 'R2 _scheduled cleared after chain finishes');
+      // Also verify nested starts inside a value callback keep maxPer === 1 and match un-nested settle frame.
+      let calls = 0, nestedSettle = -1, maxNested = 0;
+      chain.startSpring(200, 23, 1, 0.0, 0.0, 100.0, 300.0, 26.0, (_v, d) => {
+        calls++;
+        if (calls <= 5) chain.startSpring(210 + calls, 24, 1, 0.0, 0.0, 1.0, 300.0, 26.0, () => {});
+        if (d && nestedSettle < 0) nestedSettle = frame;
+      });
+      for (frame = 1; frame <= 400 && q.length; frame++) {
+        const fs = q.splice(0);
+        maxNested = Math.max(maxNested, fs.length);
+        for (const f of fs) f(5000 + frame * 8.333);
+      }
+      assert.equal(maxNested, 1, 'R2 nested value-callback starts keep single rAF loop');
+      assert.equal(nestedSettle, links[0], `R2 nested start settles at same frame ${links[0]} (got ${nestedSettle})`);
+      assert.equal(chain._scheduled, false, 'R2 _scheduled cleared after nested starts');
+    }
     exerciseProfileEvents(instance.exports, LEGACY);
     if (dev) assert.deepEqual(first, firstRelease);
     else {
