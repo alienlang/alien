@@ -18,8 +18,8 @@
   ;; Normalizer is in log units to accommodate networks far outside ordinary f64 range.
   (struct Partition (x f64) (log-g f64))
 
-  ;; Narrow a runtime-checked fixnum for internal indexing.
-  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+  ;; Zero-allocation narrowing after a runtime fixnum check.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; Compare nonnegative rates or weights only after ruling out IEEE exceptional values.
   (def- nonnegative? ((x f64)) -> bool (and (num/finite? x) (not (f64< x 0.0))))
@@ -157,35 +157,88 @@
       (and (fx> n 0) (fx<= n (q/queue-limit-cells lim)) (fx= n (len s)) (fx= n (len kind))
            (fixnump pop) (fx>= pop 0) (fx<= pop 33554432))))
 
-  ;; Compute the demand multiplier from the arrival theorem at population N-1.
-  (def- factor ((kind i32-vec) (q0 &f64-vec) (i i64)) -> f64
-    (if (fx= (at kind i) 1) 1.0 (f64+ 1.0 (at q0 i))))
+  ;; Builds masked demands dm[i] = (0.0 for delay stations, d[i] for single-server) so MVA updates stay branchless.
+  (def- server-demands ((d f64-vec) (kind i32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (server-demands d kind (fx+ i 1) n (f64-vec-set out i (if (fx= (at kind i) 1) 0.0 (f64-vec-ref d i))))))
 
-  ;; Accumulate residence demand using Kahan summation to preserve conservation of population.
-  (def- cycle ((d f64-vec) (kind i32-vec) (q0 &f64-vec) (i i64) (n i64) (s f64) (err f64)) -> f64
-    (if (fx= i n) s
-      (let* ((y (f64- (f64* (at d i) (factor kind q0 i)) err)) (t0 (f64+ s y)))
-        (cycle d kind q0 (fx+ i 1) n t0 (f64- (f64- t0 s) y)))))
+  ;; Accumulates residence demand in exact lane order 0..n-1 with Kahan compensation (delay lanes hold q0[i]=0).
+  (def- mva-cycle ((d f64-vec) (q0 &f64-vec) (i i64) (n i64) (s f64) (err f64)) -> f64
+    (if (fx>= i n) s
+      (let* ((y (f64- (f64* (f64-vec-ref d i) (f64+ 1.0 (f64-vec-ref q0 i))) err)) (t0 (f64+ s y)))
+        (mva-cycle d q0 (fx+ i 1) n t0 (f64- (f64- t0 s) y)))))
 
-  ;; Overwrite each lane only after consuming that lane's previous population.
-  (def- mva-step ((d f64-vec) (kind i32-vec) (q0 !f64-vec) (x f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx= i n) q0
-      (let ((val (f64* x (f64* (at d i) (factor kind q0 i)))))
-        (mva-step d kind (put q0 i val) x (fx+ i 1) n))))
+  ;; Fallback intermediate update when throughput is nonfinite, avoiding 0 * Inf = NaN on delay lanes.
+  (def- mva-step-safe ((d f64-vec) (kind i32-vec) (q0 !f64-vec) (x f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) q0
+      (let ((val (if (fx= (at kind i) 1) 0.0 (f64* x (f64* (f64-vec-ref d i) (f64+ 1.0 (f64-vec-ref q0 i)))))))
+        (mva-step-safe d kind (f64-vec-set q0 i val) x (fx+ i 1) n))))
 
-  ;; Compute final per-visit response times without storing intermediates at earlier populations.
-  (def- responses ((s f64-vec) (kind i32-vec) (q0 &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i n) out
-      (responses s kind q0 (fx+ i 1) n (put out i (f64* (at s i) (factor kind q0 i))))))
+  ;; Compute final per-visit response times r0[i] = s[i] * (1.0 + q0[i]) branchlessly (q0[i]=0 on delay lanes).
+  (def- responses ((s f64-vec) (q0 &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (responses s q0 (fx+ i 1) n (f64-vec-set out i (f64* (f64-vec-ref s i) (f64+ 1.0 (f64-vec-ref q0 i)))))))
 
-  ;; Propagate mean queue lengths from zero population to the requested size.
-  (def- mva ((d f64-vec) (s f64-vec) (kind i32-vec) (q0 !f64-vec) (cur i64) (pop i64) (n i64) (scale f64)) -> (r/Result Closed str)
-    (let ((x (f64/ (f64 cur) (cycle d kind q0 0 n 0.0 0.0))))
-      (if (fx< cur pop) (mva d s kind (mva-step d kind q0 x 0 n) (fx+ cur 1) pop n scale)
-        (let* ((r0 (responses s kind q0 0 n (f64-vec-make n 0.0))) (rate (f64/ x scale)))
+  ;; Single-pass BCE-eligible inner loop for i = 1..n-1: updates q0[i] for cur and Kahan-sums next total into q0[n].
+  (def- mva-inner ((d f64-vec) (dm f64-vec) (q0 !f64-vec) (x f64) (i i64) (n i64) (s f64) (err f64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set q0 n s)
+      (let* ((qi (f64* x (f64* (f64-vec-ref dm i) (f64+ 1.0 (f64-vec-ref q0 i)))))
+             ((q1 !f64-vec) (f64-vec-set q0 i qi))
+             (wn (f64* (f64-vec-ref d i) (f64+ 1.0 qi)))
+             (y (f64- wn err)) (t0 (f64+ s y)))
+        (mva-inner d dm q1 x (fx+ i 1) n t0 (f64- (f64- t0 s) y)))))
+
+  ;; Finalizes closed MVA into fresh n-lane L and R vectors at cur == pop (or hands off to fallback).
+  (def- mva-finish ((d f64-vec) (s f64-vec) (kind i32-vec) (q0 !f64-vec)
+                    (cur i64) (pop i64) (tot f64) (n i64) (scale f64)) -> (r/Result Closed str)
+    (if (fx= cur pop)
+      (let* ((xf (f64/ (f64 pop) tot)) (r0 (responses s q0 0 n (f64-vec-make n 0.0))) (rate (f64/ xf scale)))
+        (if (and (num/finite? rate) (num/finite-vector? r0))
+          (r/Ok (make-closed rate (mva-step-final-out d q0 (f64-vec-make n 0.0) xf 0 n) r0))
+          (r/Err "closed MVA: numerical overflow")))
+      (mva-fallback d s kind q0 tot cur pop n scale)))
+
+  ;; Writes final queue lengths into a fresh n-lane output vector, vectorizing 4-wide on AVX2.
+  (def- mva-step-final-out ((d f64-vec) (q0 &f64-vec) (out !f64-vec) (x f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((val (f64* x (f64* (f64-vec-ref d i) (f64+ 1.0 (f64-vec-ref q0 i))))))
+        (mva-step-final-out d q0 (f64-vec-set out i val) x (fx+ i 1) n))))
+
+  ;; Outer population loop calling BCE-optimized mva-inner; q0 has length n+1 with q0[n] carrying tot.
+  (def- mva-run ((d f64-vec) (dm f64-vec) (svec f64-vec) (kind i32-vec) (q0 !f64-vec)
+                 (x f64) (cur i64) (pop i64) (n i64) (scale f64)) -> (r/Result Closed str)
+    (let* ((q00 (f64* x (f64* (f64-vec-ref dm 0) (f64+ 1.0 (f64-vec-ref q0 0)))))
+           ((q1 !f64-vec) (f64-vec-set q0 0 q00))
+           (w0 (f64* (f64-vec-ref d 0) (f64+ 1.0 q00)))
+           ((q2 !f64-vec) (if (fx= n 1) (f64-vec-set q1 1 w0) (mva-inner d dm q1 x 1 n w0 0.0)))
+           (tot (f64-vec-ref q2 n))
+           (nxt (fx+ cur 1))
+           (xn (f64/ (f64 nxt) tot)))
+      (if (and (fx< nxt pop) (num/finite? xn))
+        (mva-run d dm svec kind q2 xn nxt pop n scale)
+        (mva-finish d svec kind q2 nxt pop tot n scale))))
+
+  ;; Fallback loop used only if throughput becomes nonfinite (avoids 0 * Inf = NaN on delay lanes).
+  (def- mva-fallback ((d f64-vec) (s f64-vec) (kind i32-vec) (q0 !f64-vec)
+                      (tot f64) (cur i64) (pop i64) (n i64) (scale f64)) -> (r/Result Closed str)
+    (let ((x (f64/ (f64 cur) tot)))
+      (if (fx< cur pop)
+        (let* (((q1 !f64-vec) (mva-step-safe d kind q0 x 0 n))
+               (tn (mva-cycle d q1 0 n 0.0 0.0)))
+          (mva-fallback d s kind q1 tn (fx+ cur 1) pop n scale))
+        (let* ((r0 (responses s q0 0 n (f64-vec-make n 0.0))) (rate (f64/ x scale)))
           (if (and (num/finite? rate) (num/finite-vector? r0))
-            (r/Ok (make-closed rate (mva-step d kind q0 x 0 n) r0))
+            (r/Ok (make-closed rate (mva-step-final-out d q0 (f64-vec-make n 0.0) x 0 n) r0))
             (r/Err "closed MVA: numerical overflow"))))))
+
+  ;; Propagate mean queue lengths from zero population to the requested size via BCE-optimized fused MVA.
+  (def- mva-fused ((d f64-vec) (dm f64-vec) (s f64-vec) (kind i32-vec) (q0 !f64-vec)
+                   (tot f64) (pop i64) (n i64) (scale f64)) -> (r/Result Closed str)
+    (let ((x1 (f64/ 1.0 tot)))
+      (cond
+        ((fx= pop 1) (mva-finish d s kind q0 1 1 tot n scale))
+        ((num/finite? x1) (mva-run d dm s kind q0 x1 1 pop n scale))
+        (t (mva-fallback d s kind q0 tot 1 pop n scale)))))
 
   ;; Exact Reiser-Lavenberg single-class MVA with delay and load-independent single servers.
   (def (queue-mva-closed a) ((lim a) (pop int) (v f64-vec) (s f64-vec) (kind i32-vec)) -> (r/Result Closed str)
@@ -193,7 +246,16 @@
       (let* ((n (len v)) (scale (demand-scale v s kind 0 n 0.0)))
         (cond ((not (positive? scale)) (r/Err "closed MVA: invalid or zero demands"))
           ((fx= pop 0) (r/Ok (make-closed 0.0 (f64-vec-make n 0.0) s)))
-          (t (mva (demand v s 0 n scale (f64-vec-make n 0.0)) s kind (f64-vec-make n 0.0) 1 (narrow pop) n scale))))
+          ((fx= n 33554432)
+           (let* ((d (demand v s 0 n scale (f64-vec-make n 0.0)))
+                  ((q0 !f64-vec) (f64-vec-make n 0.0))
+                  (tot0 (mva-cycle d q0 0 n 0.0 0.0)))
+             (mva-fallback d s kind q0 tot0 1 (narrow pop) n scale)))
+          (t (let* ((d (demand v s 0 n scale (f64-vec-make n 0.0)))
+                    (dm (server-demands d kind 0 n (f64-vec-make n 0.0)))
+                    ((q0 !f64-vec) (f64-vec-make (fx+ n 1) 0.0))
+                    (tot0 (mva-cycle d q0 0 n 0.0 0.0)))
+               (mva-fused d dm s kind q0 tot0 (narrow pop) n scale)))))
       (r/Err "closed MVA: invalid shape or budget")))
 
   ;; Sum delay demands or find the largest load-independent demand for the fixed point.

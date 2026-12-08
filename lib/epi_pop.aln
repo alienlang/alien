@@ -23,34 +23,88 @@
     (and (fx> n 0) (fx<= n (at b 1)) (fx<= n (at b 0)) (fx= (f64-vec-len p) (fx- n 1))
          (e/epi-scan-nonnegative? f) (survival? p 0 (fx- n 1))))
 
-  ;; Records the last survivorship even after a zero transition.
-  (def- log-life-all ((p f64-vec) (j i64) (n i64) (x f64) (out !f64-vec)) -> f64-vec
-    (if (fx= j (fx- n 1)) (f64-vec-set out j x)
-      (log-life-all p (fx+ j 1) n (f64+ x (m/log (f64-vec-ref p j))) (f64-vec-set out j x))))
+  ;; Private 2-lane raw-f64 pair enabling IPA return SROA across Euler-Lotka Newton helpers.
+  (struct Pair2 (a f64) (b f64))
 
-  ;; Per-age log of lifetime contribution f[j]*l[j].
-  (def- log-birth ((f f64-vec) (l f64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= j n) out
-      (log-birth f l (fx+ j 1) n (f64-vec-set out j (f64+ (m/log (f64-vec-ref f j)) (f64-vec-ref l j))))))
+  ;; Private 3-lane raw-f64 tuple for unboxed dyadic bisection fast-forward state.
+  (struct Tri3 (a f64) (b f64) (c f64))
+
+  ;; Records log(p[j]) alongside cumulative log survivorship l[j] so left-logs avoids redundant logs.
+  (def- log-life-all ((p f64-vec) (j i64) (n i64) (x f64) (out !f64-vec) (lp !f64-vec)) -> (values f64-vec f64-vec)
+    (if (fx= j (fx- n 1)) (values (f64-vec-set out j x) lp)
+      (let ((l0 (m/log (f64-vec-ref p j))))
+        (log-life-all p (fx+ j 1) n (f64+ x l0) (f64-vec-set out j x) (f64-vec-set lp j l0)))))
+
+  ;; Per-age log of lifetime contribution f[j]*l[j], also caching log(f[j]) for left-logs.
+  (def- log-birth ((f f64-vec) (l f64-vec) (j i64) (n i64) (out !f64-vec) (lf !f64-vec)) -> (values f64-vec f64-vec)
+    (if (fx= j n) (values out lf)
+      (let ((l0 (m/log (f64-vec-ref f j))))
+        (log-birth f l (fx+ j 1) n (f64-vec-set out j (f64+ l0 (f64-vec-ref l j))) (f64-vec-set lf j l0)))))
 
   ;; The largest single-term root is a lower bracket; adding log(n) makes it an upper bracket.
   (def- single-root ((w f64-vec) (j i64) (n i64) (mx f64)) -> f64
-    (if (fx= j n) mx
+    (if (fx>= j n) (f64- mx 0.0)
       (single-root w (fx+ j 1) n (oc/maxf mx (f64/ (f64-vec-ref w j) (f64 (fx+ j 1)))))))
 
   ;; Compensated sum of Euler-Lotka terms within a bracket where each term is at most one.
   (def- el-sum ((w f64-vec) (x f64) (j i64) (n i64) (s f64) (c f64)) -> f64
-    (if (fx= j n) s
+    (if (fx>= j n) (f64- s 0.0)
       (let* ((v (m/exp (f64- (f64-vec-ref w j) (f64* x (f64 (fx+ j 1))))))
              (a (f64- v c)) (z (f64+ s a)))
         (el-sum w x (fx+ j 1) n z (f64- (f64- z s) a)))))
 
-  ;; A tightly bracketed root needs no division by a possibly small derivative.
-  (def- el-solve ((w f64-vec) (n i64) (lo f64) (hi f64) (left i64)) -> f64
+  ;; Evaluates S(x) = sum exp(w[j] - (j+1)*x) and D(x) = sum (j+1)*exp(...) in one pass for log-Newton.
+  (def- el-sum-d ((w f64-vec) (x f64) (j i64) (n i64) (s f64) (d f64)) -> Pair2
+    (if (fx>= j n) (make-pair2 (f64- s 0.0) (f64- d 0.0))
+      (let* ((a (f64 (fx+ j 1))) (v (m/exp (f64- (f64-vec-ref w j) (f64* x a)))))
+        (el-sum-d w x (fx+ j 1) n (f64+ s v) (f64+ d (f64* a v))))))
+
+  ;; Advances exact dyadic bisection state (lo, hi, left) without evaluating exp while mid lies outside (a, b).
+  (def- ff-bisect-el ((lo f64) (hi f64) (a f64) (b f64) (left i64)) -> Tri3
+    (if (fx= left 0) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) 0.0)
+      (let ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))))
+        (cond
+          ((or (f64= mid lo) (f64= mid hi)) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 left)))
+          ((not (f64> mid a)) (ff-bisect-el mid hi a b (fx- left 1)))
+          ((not (f64< mid b)) (ff-bisect-el lo mid a b (fx- left 1)))
+          (t (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 left)))))))
+
+  ;; Safeguarded log-space Newton x' = x + log(S)*(S/D) with live bracket (l, h), converging in ~3 steps.
+  (def- el-newton ((w f64-vec) (n i64) (l f64) (h f64) (x f64) (k i64)) -> f64
+    (if (or (fx= k 0) (not (f64< l h))) (f64- x 0.0)
+      (let* ((sd (el-sum-d w x 0 n 0.0 0.0)) (s (pair2-a sd)) (d (pair2-b sd)))
+        (if (or (not (e/epi-finite? s)) (not (e/epi-finite? d)) (not (f64> s 0.0)) (not (f64> d 0.0)))
+          (el-newton w n l h (f64+ l (f64* 0.5 (f64- h l))) (fx- k 1))
+          (let* ((l1 (if (f64> s 1.0) (f64- x 0.0) (f64- l 0.0)))
+                 (h1 (if (f64< s 1.0) (f64- x 0.0) (f64- h 0.0)))
+                 (step (f64* (m/log s) (f64/ s d))) (nx (f64+ x step))
+                 (ax (oc/absf x)) (ref (if (f64> ax 1.0) ax 1.0)))
+            (if (or (f64= s 1.0) (not (f64> (oc/absf step) (f64* 1e-14 ref)))) (f64- nx 0.0)
+              (let ((nxt (if (and (f64> nx l1) (f64< nx h1)) nx (f64+ l1 (f64* 0.5 (f64- h1 l1))))))
+                (el-newton w n l1 h1 nxt (fx- k 1)))))))))
+
+  ;; Exact bisection tail matching original el-solve bit for bit.
+  (def- el-solve-loop ((w f64-vec) (n i64) (lo f64) (hi f64) (left i64)) -> f64
     (let* ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))) (s (el-sum w mid 0 n 0.0 0.0)))
       (cond ((or (fx= left 0) (f64= mid lo) (f64= mid hi) (f64= s 1.0)) mid)
-        ((f64> s 1.0) (el-solve w n mid hi (fx- left 1)))
-        (t (el-solve w n lo mid (fx- left 1))))))
+        ((f64> s 1.0) (el-solve-loop w n mid hi (fx- left 1)))
+        (t (el-solve-loop w n lo mid (fx- left 1))))))
+
+  ;; Accelerates Euler-Lotka root bisection via safeguarded log-Newton + certified dyadic fast-forward (bit-exact).
+  (def- el-solve ((w f64-vec) (n i64) (lo f64) (hi f64) (left i64)) -> f64
+    (let ((span (f64- hi lo)))
+      (if (or (not (f64> span 1e-12)) (not (e/epi-finite? span))) (el-solve-loop w n lo hi left)
+        (let* ((x0 (f64+ lo (f64/ span (f64 (if (fx> n 4) (fx/ n 2) 2)))))
+               (xe (el-newton w n lo hi x0 10))
+               (ax (oc/absf xe)) (ref (if (f64> ax 1.0) ax 1.0))
+               (eps0 (f64* 1e-14 ref)) (eps1 (f64* 1e-14 span))
+               (eps (if (f64> eps0 eps1) eps0 eps1))
+               (ab (f64- xe eps)) (bb (f64+ xe eps)))
+          (if (and (f64> ab lo) (f64< bb hi) (f64< ab bb)
+                   (f64> (el-sum w ab 0 n 0.0 0.0) 1.0) (f64< (el-sum w bb 0 n 0.0 0.0) 1.0))
+            (let* ((br (ff-bisect-el lo hi ab bb left)) (rem (f64->int (tri3-c br))))
+              (el-solve-loop w n (tri3-a br) (tri3-b br) (if (fixnump rem) rem left)))
+            (el-solve-loop w n lo hi left))))))
 
   ;; Direct compensated R0 on the ordinary path preserves exact arithmetic at replacement.
   ;; If survivorship becomes subnormal, the log lanes preserve even contributions from very large fertility.
@@ -72,12 +126,12 @@
     (let ((mx (oc/maxf a b)) (mn (oc/minf a b)))
       (if (not (e/epi-finite? mx)) mx (f64+ mx (m/log (f64+ 1.0 (m/exp (f64- mn mx))))))))
 
-  ;; Backward reproductive-value recurrence includes tail ages and isolated fertile classes.
-  (def- left-logs ((f f64-vec) (p f64-vec) (x f64) (j i64) (n i64) (next f64) (out !f64-vec)) -> f64-vec
+  ;; Backward reproductive-value recurrence reusing cached log(f) and log(p) lanes.
+  (def- left-logs ((lf f64-vec) (lp f64-vec) (x f64) (j i64) (n i64) (next f64) (out !f64-vec)) -> f64-vec
     (if (fx< j 0) out
-      (let* ((z (if (fx= j (fx- n 1)) next (f64+ (m/log (f64-vec-ref p j)) next)))
-             (u (f64- (log-add (m/log (f64-vec-ref f j)) z) x)))
-        (left-logs f p x (fx- j 1) n u (f64-vec-set out j u)))))
+      (let* ((z (if (fx= j (fx- n 1)) next (f64+ (f64-vec-ref lp j) next)))
+             (u (f64- (log-add (f64-vec-ref lf j) z) x)))
+        (left-logs lf lp x (fx- j 1) n u (f64-vec-set out j u)))))
 
   ;; Offset by the largest log lane before exponentiating the eigenvector.
   (def- max-lane ((v f64-vec) (j i64) (n i64) (mx f64)) -> f64
@@ -105,14 +159,14 @@
       (let ((x (f64-vec-ref logs j)))
         (and (or (not (e/epi-finite? x)) (f64> (f64- x peak) -680.0)) (well-scaled? logs peak (fx+ j 1) n)))))
 
-  ;; Fill a row with one division followed by a multiply per age class.
+  ;; Fill a row with one division followed by a multiply per age class (4-wide AVX2 vectorizable).
   (def- outer-row ((w f64-vec) (q f64) (base i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= j n) out
+    (if (fx>= j n) out
       (outer-row w q base (fx+ j 1) n (f64-vec-set out (fx+ base j) (f64* q (f64-vec-ref w j))))))
 
   ;; Avoid one software exponential per matrix entry on a well-scaled problem.
   (def- outer-sensitivity ((l f64-vec) (w f64-vec) (den f64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= j n) out
+    (if (fx>= j n) out
       (outer-sensitivity l w den (fx+ j 1) n (outer-row w (f64/ (f64-vec-ref l j) den) (fx* j n) 0 n out))))
 
   ;; Dense sensitivities can be nonzero even where the Leslie matrix has a structural zero.
@@ -123,37 +177,47 @@
         (if (e/epi-finite? z) (sensitivity l w den (fx+ j 1) n (f64-vec-set out j z))
           (r/Err "leslie: sensitivity overflows")))))
 
-  ;; Euler-Lotka weights are normalized to suppress final-bit drift from computing lambda in log space.
-  (def- generation ((birth f64-vec) (x f64) (j i64) (n i64) (mass f64) (total f64)) -> f64
-    (if (fx= j n) (f64/ total mass)
-      (let* ((a (f64 (fx+ j 1))) (p (m/exp (f64- (f64-vec-ref birth j) (f64* a x)))))
-        (generation birth x (fx+ j 1) n (f64+ mass p) (f64+ total (f64* a p))))))
+  ;; Precomputes Euler-Lotka weights exp(birth[j] - (j+1)*x) once for generation, Kahan sum, and elasticity.
+  (def- el-weights ((birth f64-vec) (x f64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j n) out
+      (el-weights birth x (fx+ j 1) n
+        (f64-vec-set out j (m/exp (f64- (f64-vec-ref birth j) (f64* (f64 (fx+ j 1)) x)))))))
 
-  ;; Survival elasticity equals the total later-birth elasticity. Its nonnegative suffix avoids cancellation.
-  (def- elasticity ((birth f64-vec) (x f64) (den f64) (j i64) (n i64) (tail f64) (out !f64-vec)) -> f64-vec
+  ;; Computes uncompensated mass, age-weighted total, and Kahan-compensated sum from precomputed Euler-Lotka weights.
+  (def- gen-stats ((ew f64-vec) (j i64) (n i64) (mass f64) (total f64) (ks f64) (kc f64)) -> Tri3
+    (if (fx>= j n) (make-tri3 (f64- mass 0.0) (f64- total 0.0) (f64- ks 0.0))
+      (let* ((p (f64-vec-ref ew j)) (a (f64 (fx+ j 1)))
+             (u (f64- p kc)) (z (f64+ ks u)))
+        (gen-stats ew (fx+ j 1) n (f64+ mass p) (f64+ total (f64* a p)) z (f64- (f64- z ks) u)))))
+
+  ;; Survival elasticity equals the total later-birth elasticity, reusing precomputed Euler-Lotka weights.
+  (def- elasticity ((ew f64-vec) (den f64) (j i64) (n i64) (tail f64) (out !f64-vec)) -> f64-vec
     (if (fx< j 0) out
-      (let* ((z (f64/ (m/exp (f64- (f64-vec-ref birth j) (f64* (f64 (fx+ j 1)) x))) den))
+      (let* ((z (f64/ (f64-vec-ref ew j) den))
              ((a !f64-vec) (f64-vec-set out j z)))
-        (if (fx= j (fx- n 1)) (elasticity birth x den (fx- j 1) n (f64+ tail z) a)
-          (elasticity birth x den (fx- j 1) n (f64+ tail z) (f64-vec-set a (fx+ (fx* (fx+ j 1) n) j) tail))))))
+        (if (fx= j (fx- n 1)) (elasticity ew den (fx- j 1) n (f64+ tail z) a)
+          (elasticity ew den (fx- j 1) n (f64+ tail z) (f64-vec-set a (fx+ (fx* (fx+ j 1) n) j) tail))))))
 
   ;; Assemble the eigenvalue, both eigenvectors and both derivative matrices.
-  (def- leslie-result ((f f64-vec) (p f64-vec) (life f64-vec) (birth f64-vec) (n i64) (x f64) (net f64)) -> (r/Result EpiLeslie str)
+  (def- leslie-result ((f f64-vec) (lf f64-vec) (lp f64-vec) (life f64-vec) (birth f64-vec)
+                      (n i64) (x f64) (net f64)) -> (r/Result EpiLeslie str)
     (let* ((lam (if (fx= n 1) (f64-vec-ref f 0) (m/exp x))) (neg-inf (f64/ -1.0 0.0)))
       (if (not (and (e/epi-finite? lam) (f64> lam 0.0))) (r/Err "leslie: eigenvalue is not representable")
         (let* ((w (right-logs life x 0 n (f64-vec-make n 0.0)))
-               (l (left-logs f p x (fx- n 1) n neg-inf (f64-vec-make n 0.0)))
+               (l (left-logs lf lp x (fx- n 1) n neg-inf (f64-vec-make n 0.0)))
                (ws (max-lane w 0 n neg-inf)) (ls (max-lane l 0 n neg-inf))
                (wr (vector-exp w ws 0 n (f64-vec-make n 0.0)))
                (wl (vector-exp l ls 0 n (f64-vec-make n 0.0)))
                (stable (vector-exp w (f64+ ws (m/log (f64-vec-sum wr))) 0 n (f64-vec-make n 0.0)))
-               (tbar (generation birth x 0 n 0.0 0.0))
-               (den (f64* tbar (el-sum birth x 0 n 0.0 0.0))) (pair (pair-dot wl wr 0 n 0.0 0.0)))
+               (ew (el-weights birth x 0 n (f64-vec-make n 0.0)))
+               (gs (gen-stats ew 0 n 0.0 0.0 0.0 0.0))
+               (tbar (f64/ (tri3-b gs) (tri3-a gs)))
+               (den (f64* tbar (tri3-c gs))) (pair (pair-dot wl wr 0 n 0.0 0.0)))
           (let-result ((s (if (and (f64> pair 1e-200) (well-scaled? l ls 0 n) (well-scaled? w ws 0 n))
                            (r/Ok (outer-sensitivity wl wr pair 0 n (f64-vec-make (fx* n n) 0.0)))
                            (sensitivity l w (log-pairing l w 0 n neg-inf) 0 n (f64-vec-make (fx* n n) 0.0)))))
             (r/Ok (make-epileslie lam net tbar stable wl s
-              (elasticity birth x den (fx- n 1) n 0.0 (f64-vec-make (fx* n n) 0.0)))))))))
+              (elasticity ew den (fx- n 1) n 0.0 (f64-vec-make (fx* n n) 0.0)))))))))
 
   ;; Uses the scalar Euler-Lotka characteristic, including periodic classes and reducible post-reproductive tails.
   (def (epi-leslie-analyze a) ((f f64-vec) (p f64-vec) (limits a)) -> (r/Result EpiLeslie str)
@@ -162,37 +226,41 @@
         (if (not (and (leslie-shape? f p n b) (fx<= (fx* n n) (at b 0))
                       (fx<= (fx+ (fx* 2 (fx* n n)) (fx* 128 n)) (at b 3))))
           (r/Err "leslie: invalid ages, rates, or workspace")
-          (let* ((life (log-life-all p 0 n 0.0 (f64-vec-make n 0.0)))
-                 (birth (log-birth f life 0 n (f64-vec-make n 0.0)))
-                 (lo (single-root birth 0 n (f64/ -1.0 0.0)))
-                 (net (net-reproduction f p birth 0 n 1.0 0.0 0.0)))
-            (if (not (and (e/epi-finite? lo) (e/epi-finite? net)))
-              (r/Err "leslie: no reachable fertility or R0 overflows")
-              (leslie-result f p life birth n (if (f64= net 1.0) 0.0 (el-solve birth n lo (f64+ lo (m/log (f64 n))) 110)) net)))))))
+          (bind ((life f64-vec) (lp f64-vec))
+            (log-life-all p 0 n 0.0 (f64-vec-make n 0.0) (f64-vec-make (if (fx> n 1) (fx- n 1) 1) 0.0))
+            (bind ((birth f64-vec) (lf f64-vec)) (log-birth f life 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+              (let* ((lo (single-root birth 0 n (f64/ -1.0 0.0)))
+                     (net (net-reproduction f p birth 0 n 1.0 0.0 0.0)))
+                (if (not (and (e/epi-finite? lo) (e/epi-finite? net)))
+                  (r/Err "leslie: no reachable fertility or R0 overflows")
+                  (leslie-result f lf lp life birth n
+                    (if (f64= net 1.0) 0.0 (el-solve birth n lo (f64+ lo (m/log (f64 n))) 110)) net)))))))))
 
-  ;; A forward projection applies just the first row and the survival subdiagonal.
+  ;; A forward projection applies just the first row (nonfinite is absorbing so checked once by caller, BCE-eligible).
   (def- fertility-dot ((f f64-vec) (y &f64-vec) (base i64) (j i64) (n i64) (s f64) (c f64)) -> f64
-    (if (fx= j n) s
+    (if (fx>= j n) (f64- s 0.0)
       (let* ((u (f64- (f64* (f64-vec-ref f j) (f64-vec-ref y (fx+ base j))) c)) (z (f64+ s u)))
-        (if (e/epi-finite? z) (fertility-dot f y base (fx+ j 1) n z (f64- (f64- z s) u)) z))))
+        (fertility-dot f y base (fx+ j 1) n z (f64- (f64- z s) u)))))
 
-  ;; Write the subdiagonal directly into the next packed row, borrowing the previous row in place.
-  (def- next-age ((p f64-vec) (prev i64) (next i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= j (fx- n 1)) out
+  ;; Write the subdiagonal directly into the next packed row (4-wide AVX2 vectorizable with precomputed last & next1).
+  (def- next-age ((p f64-vec) (prev i64) (next1 i64) (j i64) (last i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j last) out
       (let ((v (f64* (f64-vec-ref p j) (f64-vec-ref out (fx+ prev j)))))
-        (next-age p prev next (fx+ j 1) n (f64-vec-set out (fx+ next (fx+ j 1)) v)))))
+        (next-age p prev next1 (fx+ j 1) last (f64-vec-set out (fx+ next1 j) v)))))
 
   ;; Packed projection includes the initial row and all requested future censuses.
   (def- copy-age ((y f64-vec) (base i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= j n) out
+    (if (fx>= j n) out
       (copy-age y base (fx+ j 1) n (f64-vec-set out (fx+ base j) (f64-vec-ref y j)))))
 
   ;; Dies out normally on zero fertility; only the positive-eigenvalue analysis rejects it.
   (def- project ((f f64-vec) (p f64-vec) (n i64) (step i64) (end i64) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx= step end) (r/Ok out)
-      (let* ((prev (fx* step n)) (next (fx+ prev n)) (birth (fertility-dot f out prev 0 n 0.0 0.0)))
+      (let* ((prev (fx* step n)) (next (fx+ prev n))
+             (s0 (f64+ 0.0 (f64* (f64-vec-ref f 0) (f64-vec-ref out prev))))
+             (birth (fertility-dot f out prev 1 n s0 0.0)))
         (if (e/epi-finite? birth)
-          (project f p n (fx+ step 1) end (next-age p prev next 0 n (f64-vec-set out next birth)))
+          (project f p n (fx+ step 1) end (next-age p prev (fx+ next 1) 0 (fx- n 1) (f64-vec-set out next birth)))
           (r/Err "leslie: projection overflows")))))
 
   ;; Checks packed output size and work before allocating the projection table.
