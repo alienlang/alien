@@ -1099,7 +1099,7 @@
              (dm-res (xa-air-v-build-data-map-opts (xa-air-mod-data mod) (map) mod-priv-p ep))
              (data-map (car dm-res))
              (fm-res (xa-air-v-build-fn-map funcs (map) (cdr dm-res)))
-             (fn-map (car fm-res))
+             (fn-map (xa-air-v-attach-eff-caps funcs (car fm-res) mod-priv-p))
              (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) (cdr fm-res)))
              (tasks (xa-acr-mk-verify-tasks (xa-acr-pg-fn-groups funcs (xa-acr-pg-ntasks))
                       mod-attrs fn-map data-map allow-priv-p nil))
