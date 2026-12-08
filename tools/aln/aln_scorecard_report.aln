@@ -17,7 +17,7 @@
 ;;; Native POSIX Exit Codes (via top-level xa-cli-main):
 ;;;   0 -- Valid input(s), outputs written, overall_status == "PASS" (or --help).
 ;;;   1 -- Valid input(s), outputs written, overall_status == "FAIL" (gate failure).
-;;;   2 -- Invalid CLI args, unreadable input, malformed JSON/schema, or write failure.
+;;;   2 -- Invalid CLI args, unreadable input, malformed JSON/schema, write failure, or internal error.
 ;;;
 ;;; Input JSON Schema (schema_version: 1, strictly generic OSS):
 ;;;   Each input file may be one of three top-level shapes:
@@ -269,9 +269,10 @@
             ((and (not allow-zero) (f64= fv 0.0)) (fld-bad (cat "non_positive:" key)))
             (t
              (let ((sv (f64* fv scale)))
-               (if (f64-finite-p sv)
-                 (fld-ok sv)
-                 (fld-bad (cat "overflow_number:" key)))))))))))
+               (cond
+                 ((not (f64-finite-p sv)) (fld-bad (cat "overflow_number:" key)))
+                 ((and (not allow-zero) (f64= sv 0.0)) (fld-bad (cat "non_positive:" key)))
+                 (t (fld-ok sv)))))))))))
 
 ;; Tests whether two normalized f64 alias values agree within relative tolerance 1e-6 (floor 1e-12).
 (def- f64-close-p ((a f64) (b f64)) -> bool
@@ -425,12 +426,14 @@
               (vec cur errs)))
            (t (vec (or cur v) errs))))))))
 
-;; Applies an optional non-negative integer ceiling gate field (max_errors), preventing loosening.
+;; Applies an optional non-negative integer ceiling gate field (max_errors), preventing loosening; values outside the
+;; fixnum range cannot be stored in the i64 gate and fail closed as out of range.
 (def- merge-gate-int ((obj (map str any)) (key str) (cur i64) (mode sym) (errs (list str))) -> (tuple i64 (list str))
   (let ((r (lookup-nonneg-int obj key)))
     (cond
       ((eq (car r) 'none) (vec cur errs))
       ((eq (car r) 'bad) (vec cur (cons (cat "gate_" (str (cdr r))) errs)))
+      ((not (fixnump (cdr r))) (vec cur (cons (cat "gate_out_of_range:" key) errs)))
       (t
        (let ((v (cdr r)))
          (cond
@@ -1102,19 +1105,42 @@
 ;; Section 8: Strictly ASCII Markdown scorecard rendering
 ;; ---------------------------------------------------------------------------
 
-;; Sanitizes a string for safe inclusion in a Markdown table cell (strict ASCII, no pipes/newlines).
-(def- md-cell-loop ((src str) (i i64) (n i64) (out !strbuf)) -> str
+;; True for ASCII bytes that open Markdown links, code spans, raw HTML, or table cells (backslash, backtick, angle
+;; brackets, square brackets, pipe), which untrusted text must escape outside code spans.
+(def- md-active-byte? ((b i64)) -> bool
+  (or (fx= b 92) (fx= b 96) (fx= b 60) (fx= b 62) (fx= b 91) (fx= b 93) (fx= b 124)))
+
+;; Backslash-escapes Markdown-active bytes and turns control or non-ASCII bytes into spaces (plain-text context).
+(def- md-text-loop ((src str) (i i64) (n i64) (out !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str out)
     (let ((b (byte src i)))
       (cond
-        ((fx= b 124) (md-cell-loop src (fx+ i 1) n (strbuf-push-str! out "\\|")))
-        ((or (fx< b 32) (fx>= b 127)) (md-cell-loop src (fx+ i 1) n (strbuf-push-byte! out 32)))
-        (t (md-cell-loop src (fx+ i 1) n (strbuf-push-byte! out b)))))))
+        ((or (fx< b 32) (fx>= b 127)) (md-text-loop src (fx+ i 1) n (strbuf-push-byte! out 32)))
+        ((md-active-byte? b) (md-text-loop src (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! out 92) b)))
+        (t (md-text-loop src (fx+ i 1) n (strbuf-push-byte! out b)))))))
 
-;; Escapes pipes and replaces non-printable or non-ASCII bytes in a Markdown cell string.
-(def- md-cell ((src str)) -> str
-  (md-cell-loop src 0 (len src) (strbuf-new (len src))))
+;; Renders untrusted text as literal strictly ASCII Markdown outside code spans.
+(def- md-text ((src str)) -> str
+  (md-text-loop src 0 (len src) (strbuf-new (fx+ (len src) 8))))
+
+;; Keeps text inside one inline code span: backticks become apostrophes, control or non-ASCII bytes become spaces.
+(def- md-code-loop ((src str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let ((b (byte src i)))
+      (cond
+        ((or (fx< b 32) (fx>= b 127)) (md-code-loop src (fx+ i 1) n (strbuf-push-byte! out 32)))
+        ((fx= b 96) (md-code-loop src (fx+ i 1) n (strbuf-push-byte! out 39)))
+        (t (md-code-loop src (fx+ i 1) n (strbuf-push-byte! out b)))))))
+
+;; Renders untrusted text for a single-backtick code span, where Markdown and HTML stay literal.
+(def- md-code ((src str)) -> str
+  (md-code-loop src 0 (len src) (strbuf-new (len src))))
+
+;; Joins row gate reasons (one may quote an input row status) as literal Markdown text.
+(def- md-reasons ((reasons (list str))) -> str
+  (md-text (string-join reasons ", ")))
 
 ;; Formats an optional millisecond latency value or "n/a".
 (def- fmt-opt-ms ((x (? f64))) -> str
@@ -1172,10 +1198,10 @@
          (base (rowreport-baseline r))
          (grp (rowreport-group r))
          (dt (rowreport-dtype r))
-         (tags (s/join-nonempty (list (if (equal grp "") "" (cat "group=" (md-cell grp)))
-                                      (if (equal dt "") "" (cat "dtype=" (md-cell dt))))
+         (tags (s/join-nonempty (list (if (equal grp "") "" (cat "group=" (md-text grp)))
+                                      (if (equal dt "") "" (cat "dtype=" (md-text dt))))
                                 ", "))
-         (hdr (cat "- **`" (md-cell (rowreport-id r)) "`**"
+         (hdr (cat "- **`" (md-code (rowreport-id r)) "`**"
                    (if (fx> (len tags) 0) (cat " (" tags ")") "")
                    ": **" (if (rowreport-pass r) "PASS" "FAIL") "**"))
          (l1 (cat "  - Latency (ms): p50=" (fmt-opt-ms (latencynorm-p50-ms lat))
@@ -1188,13 +1214,13 @@
                   ", parity=" (fmt-parity (rowreport-parity r)))))
     (if (rowreport-pass r)
       (list hdr l1 l2 l3)
-      (list hdr l1 l2 l3 (cat "  - Gate failures: " (string-join (rowreport-reasons r) ", "))))))
+      (list hdr l1 l2 l3 (cat "  - Gate failures: " (md-reasons (rowreport-reasons r)))))))
 
-;; Collects rendered Markdown bullet lines for all rows in order.
+;; Collects rendered Markdown bullet lines for all rows in order (one reversed accumulation, linear in output size).
 (def- render-md-rows ((rows (list RowReport)) (acc (list str))) -> (list str)
   (if (null rows)
-    acc
-    (render-md-rows (cdr rows) (append acc (render-md-row (car rows))))))
+    (reverse acc)
+    (render-md-rows (cdr rows) (append (reverse (render-md-row (car rows))) acc))))
 
 ;; Collects bullet lines describing failed rows and their deterministic gate reasons.
 (def- render-failure-lines ((rows (list RowReport)) (acc (list str))) -> (list str)
@@ -1204,8 +1230,8 @@
       (if (rowreport-pass r)
         (render-failure-lines (cdr rows) acc)
         (render-failure-lines (cdr rows)
-                              (cons (cat "- `" (md-cell (rowreport-id r)) "`: "
-                                         (string-join (rowreport-reasons r) ", "))
+                              (cons (cat "- `" (md-code (rowreport-id r)) "`: "
+                                         (md-reasons (rowreport-reasons r)))
                                     acc))))))
 
 ;; Renders the complete strictly ASCII bullet-formatted Markdown scorecard report.
@@ -1219,13 +1245,13 @@
          (mp99 (summaryreport-max-p99-ms sm))
          (tq (summaryreport-total-qps sm))
          (mh (summaryreport-median-hbm-pct sm))
-         (hdr (list (cat "# " (md-cell (suitemeta-title m)))
+         (hdr (list (cat "# " (md-text (suitemeta-title m)))
                     ""
-                    (cat "- Suite: `" (md-cell (suitemeta-suite m)) "`")
+                    (cat "- Suite: `" (md-code (suitemeta-suite m)) "`")
                     (cat "- Overall status: **" st "** (" (str (summaryreport-passed-rows sm))
                          "/" (str (summaryreport-total-rows sm)) " rows passed)")
-                    (cat "- Comparison (" (md-cell (suitemeta-candidate-name m)) " vs "
-                         (md-cell (suitemeta-baseline-name m)) "): "
+                    (cat "- Comparison (" (md-text (suitemeta-candidate-name m)) " vs "
+                         (md-text (suitemeta-baseline-name m)) "): "
                          (str (summaryreport-wins sm)) " win, "
                          (str (summaryreport-ties sm)) " tie, "
                          (str (summaryreport-losses sm)) " loss")
@@ -1377,8 +1403,14 @@
            (t nil))
          (if ok 0 1))))))
 
-;; Native CLI entrypoint returning POSIX exit status (0=PASS, 1=gate FAIL, 2=usage/input/write error).
+;; Native CLI entrypoint: any internal error maps to status 2, so status 1 always means reports were written.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((r (xa-try (lambda () (run-cli)))))
+    (if (eq (at r 0) 'ok) (at r 1)
+      (progn (print-err (cat "error: " (str (at r 1)))) 2))))
+
+;; Parses arguments, evaluates every input, and returns POSIX exit status (0=PASS, 1=gate FAIL, 2=usage/input/write error).
+(def- run-cli () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((specs (cli-specs))
          (usage (cli/format-usage "aln_scorecard_report"
                                   "Normalize benchmark JSON files into Markdown and JSON scorecards with fail-closed gates."
