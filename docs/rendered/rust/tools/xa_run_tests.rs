@@ -3006,6 +3006,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             "r16bw",
             xrt_aln_script(repo, "tests/compiler/r16_bce_window_airl_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "u8-vec-blit-2d", "", vec![
+            repo,
+            need_cd,
+            "u8blit2d",
+            xrt_aln_script(repo, "tests/compiler/u8_vec_blit_2d_test.aln", None),
+            env_s
         ])
     ]
 }

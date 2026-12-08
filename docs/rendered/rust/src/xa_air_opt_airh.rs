@@ -430,7 +430,11 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_i32_vec_mask_range") ||
         (rtn == "rt_b_u8_vec_copy_str") ||
         (rtn == "rt_fbip_u8_vec_copy_str") ||
-        (rtn == "rt_b_f64_vec_mask_filter")) {
+        (rtn == "rt_b_f64_vec_mask_filter") ||
+        (rtn == "rt_b_u8_vec_copy_str_2d") ||
+        (rtn == "rt_fbip_u8_vec_copy_str_2d") ||
+        (rtn == "rt_b_u8_vec_blit_2d") ||
+        (rtn == "rt_fbip_u8_vec_blit_2d")) {
         vec!["kind", "u8-vec"]
     } else if ((rtn == "rt_b_make_map") ||
         (rtn == "rt_b_map_put") ||

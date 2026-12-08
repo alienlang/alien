@@ -967,6 +967,8 @@
     ((eq h 'u8-vec-ref) '(u8-vec i64))
     ((or (eq h 'u8-vec-set) (eq h 'u8-vec-find)) '(u8-vec i64 i64))
     ((eq h 'u8-vec-copy-str) '(u8-vec i64 str))
+    ((eq h 'u8-vec-copy-str-2d) '(u8-vec i64 i64 i64 str))
+    ((eq h 'u8-vec-blit-2d) '(u8-vec i64 i64 u8-vec i64 i64 i64 i64))
     (t nil)))
 
 ;; Concrete builtin argument slots mirroring xa-typ-builtin-arg-type across arithmetic, string, and container ops.

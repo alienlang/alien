@@ -1440,7 +1440,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                 true -> 1;
                 false -> case ((Nm =:= "rt_b_uring_batch_pwrite_sync") orelse (Nm =:= "rt_b_uring_ring_pread_u8")) of
                     true -> 4;
-                    false -> case (Nm =:= "rt_b_uring_ring_pwrite_sync") of
+                    false -> case ((Nm =:= "rt_b_uring_ring_pwrite_sync") orelse (Nm =:= "rt_b_u8_vec_copy_str_2d")) of
                         true -> 5;
                         false -> case ((Nm =:= "rt_b_unix_read_line_bounded") orelse
                             (Nm =:= "rt_b_unix_write_bounded") orelse
@@ -1463,7 +1463,9 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                     (Nm =:= "rt_b_u8_vec_len") orelse
                                     (Nm =:= "rt_b_u8_vec_sum")) of
                                     true -> 1;
-                                    false -> case ((Nm =:= "rt_b_u8_vec_adc_rows") orelse (Nm =:= "rt_b_u8_vec_hamming_rows")) of
+                                    false -> case ((Nm =:= "rt_b_u8_vec_adc_rows") orelse
+                                        (Nm =:= "rt_b_u8_vec_hamming_rows") orelse
+                                        (Nm =:= "rt_b_u8_vec_blit_2d")) of
                                         true -> 6;
                                         false -> -1
                                     end
