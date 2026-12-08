@@ -1270,7 +1270,11 @@ fn xa_acr_a64_lower_and_verify_opt(man: Val, opt_data: Val, opt_rforms: Val, mer
     let vdata = if al_truthy(&(xa_air_rt_target_pal_sys_p(td))) {
         xa_append_fast(
             opt_data,
-            head(xa_air_rt_split_mod_items(xa_append_fast(xa_air_rt_pal_data(), xa_air_rt_w1s_data()), None, None))
+            head(xa_air_rt_split_mod_items(
+                xa_append_fast(xa_air_rt_pal_data(), xa_append_fast(xa_air_rt_w1s_data(), xa_air_rt_w2s_data())),
+                None,
+                None
+            ))
         )
     } else {
         opt_data

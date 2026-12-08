@@ -1588,7 +1588,11 @@ func xaAcrA64LowerAndVerifyOpt(man any, optData any, optRforms any, mergedSigs a
 		if alTruthy(xaAirRtTargetPalSysP(td)) {
 			return xaAppendFast(
 				optData,
-				alHead(xaAirRtSplitModItems(xaAppendFast(xaAirRtPalData(), xaAirRtW1sData()), nil, nil)),
+				alHead(xaAirRtSplitModItems(
+					xaAppendFast(xaAirRtPalData(), xaAppendFast(xaAirRtW1sData(), xaAirRtW2sData())),
+					nil,
+					nil,
+				)),
 			)
 		} else {
 			return optData
