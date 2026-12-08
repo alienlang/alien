@@ -4531,12 +4531,15 @@ function xaAirOptHTermFoldedP(old, new_, b, nb) {
   }
 }
 
-/** Applies the per-function AIR-H optimization pipeline across a module's function list. */
-function xaAirOptHFnsLoop(fns, literals, acc) {
+/**
+ * Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+ * forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+ */
+function xaAirOptHFnsLoop(fns, literals, dk, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptHFnsLoop(tail(fns), literals, cons(xaAirOptHFnWithLiterals(xaAirOptSroaFn(head(fns)), literals), acc));
+    return xaAirOptHFnsLoop(tail(fns), literals, dk, cons(xaAirOptHFnDkLit(head(fns), dk, literals), acc));
   }
 }
 
@@ -4552,13 +4555,17 @@ function xaAirOptHModOpts(hmod, noInlineP) {
     const kinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map());
     const literals = (kinds.get(sym("literal-vecs")) ?? null);
     const hmod1 = (al_truthy(noInlineP) ? hmod : xaAirOptHInlineMod(hmod));
-    const fns1 = xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, null);
+    const fns1 = xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map()), null);
     const hmod2 = (
       al_truthy(noInlineP)
         ? hmod1
         : xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1)))
     );
-    const fns2 = (al_truthy(noInlineP) ? fns1 : xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, null));
+    const fns2 = (
+      al_truthy(noInlineP)
+        ? fns1
+        : xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, xaAirH2lBuildDataKinds(xaAirModData(hmod2), new Map()), null)
+    );
     const privP = xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged");
     const fns = xaAirLFixEffectsOpts(fns2, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)));
