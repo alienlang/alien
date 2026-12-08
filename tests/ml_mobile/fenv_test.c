@@ -56,6 +56,7 @@ static volatile float v_big = 1e38f;
 
 typedef struct {
     uint64_t control_in;
+    uint32_t direct;
     int snan_status;
     uint64_t invalid_raised;
     uint32_t tiny, sub, round, tie;
@@ -112,16 +113,29 @@ static int expect(const char *label, const char *what, uint64_t got, uint64_t wa
     return 1;
 }
 
+/* The work the bracket runs: the probes, plus a multiply written right here (operands from volatile storage),
+ * which must also see the contract environment because it runs inside ampk_fenv_call. */
+typedef struct {
+    const ampk_tier *t;
+    probe_out *o;
+} probe_ctx;
+
+static int probe_cb(void *ctx) {
+    probe_ctx *pc = ctx;
+    run_probes(pc->t, pc->o);
+    float a = v_sub[0], b = v_sub[1];
+    pc->o->direct = ampk_f32_bits(a * b);
+    return 0;
+}
+
 /* One caller environment: set it, read back what the hardware kept, run the bracket, compare. */
 static int run_case(const ampk_tier *t, const env_case *c) {
     uint64_t c0, s0, c2, s2;
     probe_out o;
-    ampk_fenv_saved env;
+    probe_ctx pc = {t, &o};
     raw_set(c->control, c->status);
     ampk_fenv_read(&c0, &s0);
-    ampk_fenv_enter(&env);
-    run_probes(t, &o);
-    ampk_fenv_leave(&env);
+    ampk_fenv_call(probe_cb, &pc);
     ampk_fenv_read(&c2, &s2);
     raw_set(CONTRACT_CONTROL, 0); /* sane state before any reporting */
     int bad = 0;
@@ -130,6 +144,7 @@ static int run_case(const ampk_tier *t, const env_case *c) {
     bad += expect(c->label, "invalid flag raised by a signaling NaN input", o.invalid_raised, 0);
     bad += expect(c->label, "2^-126 * 0.5 (no flush)", o.tiny, 0x00400000u);
     bad += expect(c->label, "2^-127 * 2 (no denormals-are-zero)", o.sub, 0x00800000u);
+    bad += expect(c->label, "2^-127 * 2 written in the bracketed work", o.direct, 0x00800000u);
     bad += expect(c->label, "1 + 1.5 * 2^-24 (nearest even)", o.round, 0x3F800001u);
     bad += expect(c->label, "1 + 2^-24, an exact tie (to even, not up)", o.tie, 0x3F800000u);
     bad += expect(c->label, "NaN input status", (uint64_t)o.nonfinite, AMPK_ERR_NONFINITE);
