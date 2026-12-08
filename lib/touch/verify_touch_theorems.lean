@@ -2507,17 +2507,22 @@ theorem varlist_find_offset_bounds (hs : List Nat) (y : Nat) :
     varlistFindOk hs y 0 := by
   simp [varlistFindOk, varlistPrefix]
 
-/-- Clamped visible window `[first, end)` capped at `AM_MAX_LAZY_ROWS = 256`. -/
-def varlistWindowEnd (first rawEnd n : Nat) : Nat :=
-  let e0 := min rawEnd n
-  let e1 := max first e0
-  min e1 (first + 256)
+/-- Window `[first, end)` of `am_varlist_window` / `varlist-window` around the visible rows `[visFirst, visEnd)` of an
+`n`-row list: the overscan `ov` spends only the row budget the visible rows leave under `AM_MAX_LAZY_ROWS = 256`, top
+first, exactly as `am_lazy_compute_window` (more than 256 visible rows fail closed with `AM_ERR_VIEWPORT_ROWS`). -/
+def varlistWindowRange (visFirst visEnd n ov : Nat) : Nat × Nat :=
+  let rem := 256 - (visEnd - visFirst)
+  let ovTop := min ov (min visFirst (rem / 2))
+  let ovBot := min ov (min (n - visEnd) (rem - ovTop))
+  (visFirst - ovTop, visEnd + ovBot)
 
-/-- Theorem 108: Clamped variable-height window satisfies `first <= end <= n` and `end - first <= 256`. -/
-theorem varlist_window_bounds (first rawEnd n : Nat) (hf : first ≤ n) :
-    let wend := varlistWindowEnd first rawEnd n
-    first ≤ wend ∧ wend ≤ n ∧ wend - first ≤ 256 := by
-  simp only [varlistWindowEnd]
+/-- Theorem 108: When the visible rows fit `AM_MAX_LAZY_ROWS`, the variable-height window keeps every visible row and
+satisfies `first <= end <= n` and `end - first <= 256`. -/
+theorem varlist_window_bounds (visFirst visEnd n ov : Nat) (hv : visFirst < visEnd) (hn : visEnd ≤ n)
+    (hfit : visEnd - visFirst ≤ 256) :
+    let w := varlistWindowRange visFirst visEnd n ov
+    w.1 ≤ visFirst ∧ visEnd ≤ w.2 ∧ w.1 < w.2 ∧ w.2 ≤ n ∧ w.2 - w.1 ≤ 256 := by
+  simp only [varlistWindowRange]
   omega
 
 /-- Scroll-anchor scroll offset clamping model (`Int`). -/
@@ -2768,5 +2773,89 @@ theorem aot_line_map_sorted_lookup_bounds (lo n : Nat) (hlo : 0 < lo) (hle : lo 
 #print axioms ambs_abort_sticky
 #print axioms ambs_split_conserves_bytes
 #print axioms aot_line_map_sorted_lookup_bounds
+
+/-! ### Section 14: Layout v2 overscan budget, exact justify-content remainder, and the flex input envelope -/
+
+/-- Theorem 136: The variable-height window never overscans more than `ov` rows on either side of the visible rows. -/
+theorem varlist_window_overscan_bounded (visFirst visEnd n ov : Nat) :
+    let w := varlistWindowRange visFirst visEnd n ov
+    visFirst - w.1 ≤ ov ∧ w.2 - visEnd ≤ ov := by
+  simp only [varlistWindowRange]
+  omega
+
+/-- Extra space `am_flex_positions` (and `line-positions` in `layout_v2.aln`) hands slot `i` of `k` slots when it
+distributes the leftover `left`: `left / k`, plus one unit for each of the first `left % k` slots (space-between uses
+the `k = n - 1` gaps, space-evenly the `k = n + 1` slots). -/
+def justifySlot (left k i : Nat) : Nat := left / k + (if i < left % k then 1 else 0)
+
+/-- Space handed out over the first `m` slots. -/
+def justifySlots (left k : Nat) : Nat → Nat
+  | 0 => 0
+  | m + 1 => justifySlots left k m + justifySlot left k m
+
+private theorem justify_slots_closed (left k m : Nat) :
+    justifySlots left k m = m * (left / k) + min m (left % k) := by
+  induction m with
+  | zero => simp [justifySlots]
+  | succ m ih =>
+    simp only [justifySlots, justifySlot, ih, Nat.add_mul, Nat.one_mul]
+    split <;> omega
+
+/-- Theorem 137: The `k` slots of a space-between or space-evenly line receive exactly the leftover `left` (no dropped
+integer remainder), so the last item of a space-between line ends flush with the line end. -/
+theorem flex_justify_remainder_exact (left k : Nat) (hk : 0 < k) :
+    justifySlots left k k = left := by
+  rw [justify_slots_closed, Nat.min_eq_right (Nat.le_of_lt (Nat.mod_lt left hk))]
+  exact Nat.div_add_mod left k
+
+/-- `lv2_len` / `lv2-len`: the TOUCH 4.1 envelope clamp of a flex length, gap or container size to
+`[0, AM_Q4_COORD_MAX]` with `AM_Q4_COORD_MAX = 2^29 - 1`. -/
+def lv2Len (v : Int) : Int := max 0 (min v 536870911)
+
+/-- Sum of the clamped main sizes of one flex line. -/
+def lv2Sum : List Int → Int
+  | [] => 0
+  | x :: xs => lv2Len x + lv2Sum xs
+
+private theorem lv2_sum_bounds (xs : List Int) :
+    0 ≤ lv2Sum xs ∧ lv2Sum xs ≤ (xs.length : Int) * 536870911 := by
+  induction xs with
+  | nil => simp [lv2Sum]
+  | cons x t ih =>
+    simp only [lv2Sum, lv2Len, List.length_cons]
+    omega
+
+/-- Theorem 138: After the envelope clamp, the sizes plus gaps of any flex line of at most `AM_FLEX_WRAP_MAX_ITEMS = 256`
+items lie in `[0, 2^38)`, far inside `int64`, whatever `int64` values the host passed (no signed overflow). -/
+theorem flex_wrap_clamped_line_fits (xs : List Int) (gap : Int) (hn : xs.length ≤ 256) :
+    0 ≤ lv2Sum xs + (xs.length : Int) * lv2Len gap ∧
+    lv2Sum xs + (xs.length : Int) * lv2Len gap < 274877906944 := by
+  have hs := lv2_sum_bounds xs
+  have hg0 : 0 ≤ lv2Len gap := by unfold lv2Len; omega
+  have hg1 : lv2Len gap ≤ 536870911 := by unfold lv2Len; omega
+  have hl0 : (0 : Int) ≤ (xs.length : Int) := by omega
+  have hl1 : (xs.length : Int) ≤ 256 := by omega
+  have hp0 : 0 ≤ (xs.length : Int) * lv2Len gap := Int.mul_nonneg hl0 hg0
+  have hp1 : (xs.length : Int) * lv2Len gap ≤ 256 * 536870911 := Int.mul_le_mul hl1 hg1 hg0 (by omega)
+  omega
+
+/-- Theorem 139: The closed form `slot + [i < thr]` that `am_flex_wrap_layout` and `flex-wrap-layout` use for each item
+step equals `am_flex_positions`: for space-around, `ceil(si / 2) + floor(sn / 2)` with `si = slot + [i < r]` and
+`sn = slot + [i + 1 < r]` takes `thr = r` for an even slot and `thr = r - 1` for an odd one; for space-evenly,
+`slot + [i + 1 < r]` takes `thr = r - 1` (`r - 1` is `0` in `Nat` when `r = 0`, matching the `-1` of the code). -/
+theorem flex_justify_closed_form (slot r i : Nat) :
+    ((slot + (if i < r then 1 else 0)) - (slot + (if i < r then 1 else 0)) / 2 +
+        (slot + (if i + 1 < r then 1 else 0)) / 2 =
+      slot + (if i < (if slot % 2 = 0 then r else r - 1) then 1 else 0)) ∧
+    (slot + (if i + 1 < r then 1 else 0) = slot + (if i < r - 1 then 1 else 0)) := by
+  constructor
+  · by_cases h1 : i < r <;> by_cases h2 : i + 1 < r <;> by_cases h3 : slot % 2 = 0 <;>
+      by_cases h4 : i < r - 1 <;> simp [h1, h2, h3, h4] <;> omega
+  · by_cases h2 : i + 1 < r <;> by_cases h4 : i < r - 1 <;> simp [h2, h4] <;> omega
+
+#print axioms varlist_window_overscan_bounded
+#print axioms flex_justify_remainder_exact
+#print axioms flex_wrap_clamped_line_fits
+#print axioms flex_justify_closed_form
 
 end AlienTouch
