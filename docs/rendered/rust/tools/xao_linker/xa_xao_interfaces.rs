@@ -402,6 +402,8 @@ pub fn xal_xao6_entry_name(fn_: String) -> Val {
         "xa-compile-rt-xao7-a64"
     } else if (fn_ == "xa-compile-rt-xao-air-x64") {
         "xa-compile-rt-xao7-air-x64"
+    } else if (fn_ == "xa-compile-rt-acr-xao-air-x64") {
+        "xa-compile-rt-acr-xao7-air-x64"
     } else {
         None
     }
@@ -794,17 +796,10 @@ fn xal_build_tc_mode(mode: String) -> String {
     }
 }
 
-/// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+/// Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 // local
 fn xal_build_dd_flags(mode: String) -> XalStrlist {
-    append(
-        (if al_truthy(&(xal_verify_ir_mode_p(mode))) { vec!["--verify-ir"] } else { None }),
-        if (string_find(mode, "+fp-contract=fast", 0) >= 0) {
-            vec!["--fp-contract=fast"]
-        } else {
-            None
-        }
-    )
+    xal_build_dd_flags_ext(mode)
 }
 
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -817,7 +812,9 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let call_fn = al_at(job, 2);
         let label = al_at(job, 3);
         let cdir = al_at(job, 4);
-        xal_compile_one_xao_mode(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, (if al_truthy(&(al_vec_get_or(job, 8, None))) { vec!["--verify-ir"] } else { None }))
+        let bmode = al_vec_get_or(job, 8, None);
+        let dd = (if stringp(bmode) { xal_build_dd_flags_ext(bmode) } else { (if al_truthy(&(bmode)) { vec!["--verify-ir"] } else { None }) });
+        xal_compile_one_xao_mode(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, dd)
     } else {
         let src_path = al_at(job, 2);
         let obj_id = al_at(job, 3);
@@ -911,6 +908,8 @@ pub fn xal_cleanup_job_tmps(job: Vec<Val>, ts: String) -> Val {
         sys_unlink(xal_path_join(cdir, concat(".tmp_mpre_", suffix)));
         sys_unlink(xal_path_join(cdir, concat(".tmp_xme_", suffix)));
         xal_cleanup_atomic_tmps(out, concat("xme", idx.to_string()), ts)
+    } else if al_eq(kind, sym("upre")) {
+        xal_cleanup_upre_tmps(job, ts)
     } else if al_eq(kind, sym("base")) {
         let label = al_at(job, 3);
         let cdir = al_at(job, 4);
@@ -931,13 +930,15 @@ pub fn xal_cleanup_job_tmps(job: Vec<Val>, ts: String) -> Val {
     }
 }
 
-/// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+/// Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 // !caps: (!io !fs !exec)
 pub fn xal_exec_compile_job_nt(job: Vec<Val>, ts: String) -> Val {
     if al_eq(al_at(job, 0), sym("iface")) {
         xal_exec_iface_job_nt(job, ts)
     } else if al_eq(al_at(job, 0), sym("mexp")) {
         xal_exec_mexp_job_nt(job, ts)
+    } else if al_eq(al_at(job, 0), sym("upre")) {
+        xal_exec_upre_job_nt(job, ts)
     } else {
         xal_exec_compile_job_xao_nt(job, ts)
     }
