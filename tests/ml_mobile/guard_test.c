@@ -1,7 +1,8 @@
 /* Guard-page test (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3 and 10.2): every kernel input, and the quantized
  * output, ends exactly where an inaccessible page begins, so a vector tail that reads or writes past its data
  * faults even where sanitizers cannot see it (an over-read inside a larger buffer). Every result must also
- * match the scalar tier. Usage: guard_test [TIER] */
+ * match the scalar tier. With --canary it reads one float past a guarded buffer on purpose and must die, which
+ * proves the guard pages work on this platform. Usage: guard_test [TIER | --canary] */
 #include "harness_io.h"
 
 #include "ampk_kernels.h"
@@ -72,6 +73,13 @@ static void check_blocks(const ampk_tier *t) {
 }
 
 int hx_main(int argc, char **argv) {
+    if (argc > 1 && argv[1][0] == '-') {
+        volatile float *x = hx_guarded(4);
+        if (x == 0) return 3;
+        float past = x[1]; /* faults: x[1] lies on the guard page */
+        hx_puts(1, past == 0.0f ? "guard canary read zero\n" : "guard canary read a value\n");
+        return 0;
+    }
     const ampk_tier *t = ampk_find_tier(argc > 1 ? argv[1] : "scalar");
     if (t == 0) {
         hx_puts(2, "[FAIL] guard: unknown or unavailable tier\n");
