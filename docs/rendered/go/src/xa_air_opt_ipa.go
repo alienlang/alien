@@ -1146,11 +1146,12 @@ func xaAirIpaGetLamTgt(lname any, lfn any, nc int64, callerAttrs any, st any) an
 }
 
 // Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-// Returns `(spec-name . st2)` or nil.
+// Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+// integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 func xaAirIpaGetHofSpec(hof any, idx int64, lname any, lfn any, nc int64, an any, callerAttrs any, st any) any {
 	hname := xaAirFnName(hof)
 	hcache := nth(2, st)
-	hkey := alCat(hname, alCat("x01", alCat(alStr(idx), alCat("x01", alCat(lname, alCat("x01", alStr(nc)))))))
+	hkey := alCat(alStr(idx), alCat(":", alCat(alStr(nc), alCat(":", alCat(alStr(alLen(hname)), alCat(":", alCat(hname, lname)))))))
 	hit := alGet(hcache, hkey)
 	if (!(hit == nil)) {
 		return alCons(hit, st)

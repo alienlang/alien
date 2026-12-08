@@ -1004,12 +1004,13 @@ xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, CallerAttrs, St) ->
     end.
 
 %% Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-%% Returns `(spec-name . st2)` or nil.
+%% Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+%% integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 % -spec xa_air_ipa_get_hof_spec(any(), integer(), any(), any(), integer(), any(), any(), any()) -> any().
 xa_air_ipa_get_hof_spec(Hof, Idx, Lname, Lfn, Nc, An, CallerAttrs, St) ->
     Hname = xa_air_fn_name(Hof),
     Hcache = al_nth(2, St),
-    Hkey = (Hname ++ ("x01" ++ (al_str(Idx) ++ ("x01" ++ (Lname ++ ("x01" ++ al_str(Nc))))))),
+    Hkey = (al_str(Idx) ++ (":" ++ (al_str(Nc) ++ (":" ++ (al_str(al_len(Hname)) ++ (":" ++ (Hname ++ Lname))))))),
     Hit = maps:get(Hkey, Hcache, nil),
     case (not (Hit =:= nil orelse Hit =:= [])) of
         true -> al_cons(Hit, St);
