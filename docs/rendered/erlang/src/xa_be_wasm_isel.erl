@@ -3651,7 +3651,8 @@ xa_be_wasm_op_supported_p(Op) ->
                                                                                                                                         (not al_null(xa_air_op_info(Op))) andalso
                                                                                                                                         (not (Op =:= "l.alloca.dyn")) andalso
                                                                                                                                         (not (Op =:= "l.load.vol")) andalso
-                                                                                                                                        (not (Op =:= "l.store.vol")))
+                                                                                                                                        (not (Op =:= "l.store.vol")) andalso
+                                                                                                                                        (not (Op =:= "l.isa")))
                                                                                                                             end
                                                                                                                     end
                                                                                                             end

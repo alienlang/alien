@@ -2903,7 +2903,8 @@ func xaAirVTypingMiscOpP(opstr any) bool {
 		alEqual(opstr, "l.hl.set") ||
 		alEqual(opstr, "l.sym.addr") ||
 		alEqual(opstr, "l.alloca") ||
-		alEqual(opstr, "l.icache.flush"))
+		alEqual(opstr, "l.icache.flush") ||
+		alEqual(opstr, "l.isa"))
 }
 
 // Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
@@ -3005,6 +3006,8 @@ func xaAirVCheckInstTypingMisc(inst any, valtbl any, blocks any, dataMap any, fn
 		} else {
 			return xaAirVPushErr(e2, fnName, blkName, src, "l.icache.flush arg1 must have type i64")
 		}
+	} else if alEqual(opstr, "l.isa") {
+		return xaAirVCheckIsaInst(inst, valtbl, fnName, blkName, errs)
 	} else {
 		return errs
 	}

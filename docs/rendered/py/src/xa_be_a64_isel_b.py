@@ -3201,6 +3201,8 @@ def xa_be_a64_lower_inst_op_g3(ins, st, opstr, args, dsts, data_map, loc_map, vm
     elif al_equal(__xar_case_k, 105):
         if al_equal(opstr, "l.i64.to.ptr"):
             return xa_be_a64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
+        elif al_equal(opstr, "l.isa"):
+            return xa_be_a64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.icache.flush"):
             ldc_r = xa_be_a64_new_lbl(".La_icdc_", st)
             ldc = head(ldc_r)

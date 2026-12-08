@@ -3913,7 +3913,7 @@ function xavAirNegExpectedGroup06() {
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..226: 182"),
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..237: 182"),
     cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     cons(
       "air-mir-neg-w10-nhr-wrong-slot",
@@ -5327,7 +5327,19 @@ function xavAirNegExpectedGroup18() {
     cons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
     cons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
     cons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
-    cons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11")
+    cons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11"),
+    cons(
+      "air-mir-neg-d4a-in8-raw-root",
+      "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-d4a-rdmsr-raw-root",
+      "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-d4a-rdrand-raw-root",
+      "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    )
   ];
 }
 

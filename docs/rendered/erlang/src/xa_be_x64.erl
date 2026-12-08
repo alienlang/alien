@@ -3735,23 +3735,26 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
             true -> ["rax", "rcx"];
             false -> case (al_truthy(AllocP) orelse al_truthy(WbP) orelse al_truthy(MemsetP)) of
                 true -> AllCallerClobs;
-                false -> case ((C2 =:= 99) andalso
-                    (Opstr =:= "l.cpu.has") andalso
-                    (not al_truthy(xa_be_x64_cpu_has_flag_p(RawArgs)))) of
-                    true -> ["rax", "rcx", "rdx"];
-                    false -> case ((Ukind =:= 1) orelse (Con =:= 16)) of
-                        true -> ["rax", "rdx"];
-                        false -> case ((Ukind =:= 2) andalso
-                            al_pairp(al_cdr(RawArgs)) andalso
-                            (not (xa_air_v_op_tag(al_car(al_cdr(RawArgs))) =:= 'imm-i'))) of
-                            true -> ["rcx"];
-                            false -> case (Ukind =:= 3) of
-                                true -> ["rax"];
-                                false -> case (Ukind =:= 4) of
-                                    true -> ["rdi", "rsi", "rdx", "rcx"];
-                                    false -> case (Ukind =:= 5) of
-                                        true -> ["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"];
-                                        false -> nil
+                false -> case ((C2 =:= 105) andalso (Opstr =:= "l.isa")) of
+                    true -> ["rax", "rcx", "rdx", "flags"];
+                    false -> case ((C2 =:= 99) andalso
+                        (Opstr =:= "l.cpu.has") andalso
+                        (not al_truthy(xa_be_x64_cpu_has_flag_p(RawArgs)))) of
+                        true -> ["rax", "rcx", "rdx"];
+                        false -> case ((Ukind =:= 1) orelse (Con =:= 16)) of
+                            true -> ["rax", "rdx"];
+                            false -> case ((Ukind =:= 2) andalso
+                                al_pairp(al_cdr(RawArgs)) andalso
+                                (not (xa_air_v_op_tag(al_car(al_cdr(RawArgs))) =:= 'imm-i'))) of
+                                true -> ["rcx"];
+                                false -> case (Ukind =:= 3) of
+                                    true -> ["rax"];
+                                    false -> case (Ukind =:= 4) of
+                                        true -> ["rdi", "rsi", "rdx", "rcx"];
+                                        false -> case (Ukind =:= 5) of
+                                            true -> ["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"];
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end

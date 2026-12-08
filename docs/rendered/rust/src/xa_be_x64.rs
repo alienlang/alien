@@ -3852,9 +3852,9 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let flags = (if al_truthy(&(cold_alloc_p)) { 257 } else { (if al_truthy(&(alloc_p)) { 1 } else { 0 }) });
         let con = xa_be_x64_mir_l_constraints(opstr, c2);
         let ukind = (con & 7);
-        let clobbers = (if al_truthy(&(cold_alloc_p)) { vec!["rax", "rcx"] } else { (if (al_truthy(&(alloc_p)) || al_truthy(&(wb_p)) || al_truthy(&(memset_p))) { all_caller_clobs } else { (if ((c2 == 99) && (opstr == "l.cpu.has") && (!al_truthy(&(xa_be_x64_cpu_has_flag_p(raw_args))))) { vec!["rax", "rcx", "rdx"] } else { (if ((ukind == 1) || (con == 16)) { vec!["rax", "rdx"] } else { (if ((ukind == 2) &&
+        let clobbers = (if al_truthy(&(cold_alloc_p)) { vec!["rax", "rcx"] } else { (if (al_truthy(&(alloc_p)) || al_truthy(&(wb_p)) || al_truthy(&(memset_p))) { all_caller_clobs } else { (if ((c2 == 105) && (opstr == "l.isa")) { vec!["rax", "rcx", "rdx", "flags"] } else { (if ((c2 == 99) && (opstr == "l.cpu.has") && (!al_truthy(&(xa_be_x64_cpu_has_flag_p(raw_args))))) { vec!["rax", "rcx", "rdx"] } else { (if ((ukind == 1) || (con == 16)) { vec!["rax", "rdx"] } else { (if ((ukind == 2) &&
             pairp(tail(raw_args)) &&
-            (!(al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i"))))) { vec!["rcx"] } else { (if (ukind == 3) { vec!["rax"] } else { (if (ukind == 4) { vec!["rdi", "rsi", "rdx", "rcx"] } else { (if (ukind == 5) { vec!["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] } else { None }) }) }) }) }) }) }) });
+            (!(al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i"))))) { vec!["rcx"] } else { (if (ukind == 3) { vec!["rax"] } else { (if (ukind == 4) { vec!["rdi", "rsi", "rdx", "rcx"] } else { (if (ukind == 5) { vec!["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] } else { None }) }) }) }) }) }) }) }) });
         let uses = if (ukind == 0) {
             if vrep_m.is_none() {
                 xa_be_x64_mir_add_uses_nofixed_int(raw_args, vmap, None)

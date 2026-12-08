@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 262 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 269 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1795,6 +1795,8 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 1, 1, 0, 1024]
     } else if (op == "l.icache.flush") {
         vec!["l", "op", 2, 2, 128, 1024]
+    } else if (op == "l.isa") {
+        vec!["l", "op", 0, 4, 131, 1552]
     } else if (op == "l.le") {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "l.lt") {
@@ -4167,5 +4169,217 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
             )
         )
     )
+}
+
+/// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+pub fn xa_air_isa_info(kind: Val) -> Val {
+    if ((kind == "x64-in8") || (kind == "x64-in16") || (kind == "x64-in32") || (kind == "x64-rdmsr")) {
+        vec!["x64", 1, 1, None]
+    } else if ((kind == "x64-out8") ||
+        (kind == "x64-out16") ||
+        (kind == "x64-out32") ||
+        (kind == "x64-wrmsr")) {
+        vec!["x64", 2, 0, None]
+    } else if (kind == "x64-cpuid") {
+        vec!["x64", 2, 4, None]
+    } else if (kind == "x64-rdtsc") {
+        vec!["x64", 0, 1, None]
+    } else if ((kind == "x64-rdrand") || (kind == "x64-rdseed")) {
+        vec!["x64", 0, 2, None]
+    } else if (kind == "x64-hlt") {
+        vec!["x64", 0, 0, None]
+    } else if (kind == "a64-mrs") {
+        vec!["a64", 0, 1, "r"]
+    } else if (kind == "a64-msr") {
+        vec!["a64", 1, 0, "w"]
+    } else if ((kind == "a64-rndr") || (kind == "a64-rndrrs")) {
+        vec!["a64", 0, 2, None]
+    } else if ((kind == "a64-hvc0") || (kind == "a64-smc0")) {
+        vec!["a64", 4, 4, None]
+    } else if ((kind == "a64-wfi") ||
+        (kind == "a64-dsb-sy") ||
+        (kind == "a64-dsb-ish") ||
+        (kind == "a64-dsb-ishst") ||
+        (kind == "a64-isb")) {
+        vec!["a64", 0, 0, None]
+    } else if ((kind == "a64-dc-cvac") ||
+        (kind == "a64-dc-civac") ||
+        (kind == "a64-dc-ivac") ||
+        (kind == "a64-ic-ivau")) {
+        vec!["a64", 1, 0, None]
+    } else {
+        None
+    }
+}
+
+/// Tail-recursively compares two strings of equal length ASCII case-insensitively.
+// local
+fn xa_air_ascii_eq_ci_loop(a: Val, b: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ca = al_at(a, i);
+        let cb = al_at(b, i);
+        let ua = (if ((ca >= 97) && (ca <= 122)) { al_wrap((ca - 32)) } else { ca });
+        let ub = (if ((cb >= 97) && (cb <= 122)) { al_wrap((cb - 32)) } else { cb });
+        if (ua == ub) {
+            xa_air_ascii_eq_ci_loop(a, b, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when string `a` equals ASCII uppercase string `b` case-insensitively.
+// local
+fn xa_air_ascii_eq_ci(a: Val, b: Val) -> Val {
+    if stringp(a) {
+        (if (a.len() == b.len()) { xa_air_ascii_eq_ci_loop(a, b, 0, b.len()) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+pub fn xa_air_a64_sysreg_info(name: Val) -> Val {
+    if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTVCT_EL0"))) {
+        vec![24322, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTFRQ_EL0"))) {
+        vec![24320, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTV_CTL_EL0"))) {
+        vec![24345, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTV_CVAL_EL0"))) {
+        vec![24346, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "CNTV_TVAL_EL0"))) {
+        vec![24344, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "MPIDR_EL1"))) {
+        vec![16389, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ID_AA64ISAR0_EL1"))) {
+        vec![16432, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "RNDR"))) {
+        vec![22816, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "RNDRRS"))) {
+        vec![22817, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_PMR_EL1"))) {
+        vec![16944, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IAR0_EL1"))) {
+        vec![17984, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_EOIR0_EL1"))) {
+        vec![17985, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_HPPIR0_EL1"))) {
+        vec![17986, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_BPR0_EL1"))) {
+        vec![17987, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_DIR_EL1"))) {
+        vec![18009, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_RPR_EL1"))) {
+        vec![18011, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_SGI1R_EL1"))) {
+        vec![18013, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_ASGI1R_EL1"))) {
+        vec![18014, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_SGI0R_EL1"))) {
+        vec![18015, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IAR1_EL1"))) {
+        vec![18016, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_EOIR1_EL1"))) {
+        vec![18017, "wo"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_HPPIR1_EL1"))) {
+        vec![18018, "ro"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_BPR1_EL1"))) {
+        vec![18019, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_CTLR_EL1"))) {
+        vec![18020, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_SRE_EL1"))) {
+        vec![18021, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IGRPEN0_EL1"))) {
+        vec![18022, "rw"]
+    } else if al_truthy(&(xa_air_ascii_eq_ci(name, "ICC_IGRPEN1_EL1"))) {
+        vec![18023, "rw"]
+    } else {
+        None
+    }
+}
+
+/// Checks that every operand in `args` has type `i64` for `l.isa`.
+// local
+fn xa_air_v_check_isa_args(args: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
+    if args.is_none() {
+        errs
+    } else {
+        let ty = xa_air_v_op_type(head(args), valtbl);
+        let e1 = if ((!ty.is_none()) && al_truthy(&(xa_air_v_type_is_p(ty, "i64")))) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa operands must have type i64")
+        };
+        xa_air_v_check_isa_args(tail(args), valtbl, fn_name, blk_name, src, e1)
+    }
+}
+
+/// Checks that every destination in `dsts` has type `i64` for `l.isa`.
+// local
+fn xa_air_v_check_isa_dsts(dsts: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
+    if dsts.is_none() {
+        errs
+    } else {
+        let ty = xa_air_v_dst_type(head(dsts));
+        let e1 = if al_truthy(&(xa_air_v_type_is_p(ty, "i64"))) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa destinations must have type i64")
+        };
+        xa_air_v_check_isa_dsts(tail(dsts), fn_name, blk_name, src, e1)
+    }
+}
+
+/// Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+pub fn xa_air_v_check_isa_inst(inst: Val, valtbl: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
+    let attrs = xa_air_inst_attrs(inst);
+    let args = xa_air_inst_args(inst);
+    let dsts = xa_air_inst_dsts(inst);
+    let src = xa_air_inst_src(inst);
+    let ka = xa_air_v_get_attr(attrs, "isa");
+    let kind = (if ((!ka.is_none()) && stringp(tail(ka))) { tail(ka) } else { None });
+    let info = (if kind.is_none() { None } else { xa_air_isa_info(kind) });
+    if info.is_none() {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa requires valid (attr isa ...) kind")
+    } else {
+        let nargs = nth(1, info);
+        let ndsts = nth(2, info);
+        let sdir = nth(3, info);
+        let e1 = if (xa_list_len(args) == nargs) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, concat("l.isa wrong arg count for ", kind))
+        };
+        let e2 = if (xa_list_len(dsts) == ndsts) {
+            e1
+        } else {
+            xa_air_v_push_err(e1, fn_name, blk_name, src, concat("l.isa wrong dst count for ", kind))
+        };
+        let e3 = xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, e2);
+        let e4 = xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, e3);
+        let sa = xa_air_v_get_attr(attrs, "sysreg");
+        if sdir.is_none() {
+            if sa.is_none() {
+                e4
+            } else {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, concat("l.isa unexpected sysreg attr for ", kind))
+            }
+        } else {
+            let sname = (if ((!sa.is_none()) && stringp(tail(sa))) { tail(sa) } else { None });
+            let sinfo = (if sname.is_none() { None } else { xa_air_a64_sysreg_info(sname) });
+            if sinfo.is_none() {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, "l.isa unknown or disallowed AArch64 sysreg")
+            } else if ((sdir == "r") && (nth(1, sinfo) == "wo")) {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, concat("l.isa cannot read write-only sysreg ", sname))
+            } else if ((sdir == "w") && (nth(1, sinfo) == "ro")) {
+                xa_air_v_push_err(e4, fn_name, blk_name, src, concat("l.isa cannot write read-only sysreg ", sname))
+            } else {
+                e4
+            }
+        }
+    }
 }
 

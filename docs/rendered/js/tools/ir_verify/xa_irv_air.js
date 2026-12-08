@@ -1562,6 +1562,7 @@ function xavAirOpRows() {
     ["l.hl.set", 1n, 1n, true],
     ["l.i64.to.ptr", 1n, 1n, true],
     ["l.icache.flush", 2n, 2n, true],
+    ["l.isa", 0n, 4n, true],
     ["l.le", 2n, 2n, null],
     ["l.lt", 2n, 2n, null],
     ["l.load", 3n, 3n, null],

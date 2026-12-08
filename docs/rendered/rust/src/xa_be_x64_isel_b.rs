@@ -2999,6 +2999,8 @@ pub fn xa_be_x64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Vec<Val>, 
                     xa_be_x64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
                 } else if (opstr == "l.icache.flush") {
                     st
+                } else if (opstr == "l.isa") {
+                    xa_be_x64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st)
                 } else {
                     panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
                 }

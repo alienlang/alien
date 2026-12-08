@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1495,35 +1495,61 @@ def xa_air_rt_s_put_w(w, off, mode, ptr, len_2, idx, val, st):
 
 # Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 # Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-# offset only needs to test `base & mask`.
+# offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 def xa_air_rt_s_mmio_checked(w, mode, len_2, base, idx, val, st):
-    mask = (3 if al_num_eq(w, 4) else (7 if al_num_eq(w, 8) else raise_err("xa-air-rt: invalid MMIO width")))
+    mask = (0 if al_num_eq(w, 1) else (1 if al_num_eq(w, 2) else (3 if al_num_eq(w, 4) else (7 if al_num_eq(w, 8) else raise_err("xa-air-rt: invalid MMIO width")))))
     native_p = (
         raise_err("Alien-S: MMIO is not supported on wasm32")
         if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
         else True
     )
-    idx_al = (
-        al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
-        al_bool(al_num_eq((xa_air_v_op_arg1(idx) % w), 0))
+    vmax = (255 if al_num_eq(w, 1) else (65535 if al_num_eq(w, 2) else (4294967295 if al_num_eq(w, 4) else -1)))
+    bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, w)
+    vchecks = (
+        xa_append_fast(bchecks, [["l.ugt", val, [sym("imm-i"), vmax]]])
+        if (al_truthy(val) and (vmax >= 0) and (not al_truthy(xa_air_rt_s_imm_fits_p(val, vmax))))
+        else bchecks
     )
-    low = (
-        xa_air_rt_emit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
-        if al_truthy(idx_al)
-        else (
-            lambda bits:
-                xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
-        )(xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st))
-    )
-    checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], xa_air_rt_s_idx_specs(mode, len_2, idx, w))
-    checks_2 = (
-        xa_append_fast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295]]])
-        if (al_truthy(val) and
-            al_num_eq(w, 4) and
-            (not al_truthy(xa_air_rt_s_imm_fits_p(val, 4294967295))))
-        else checks
-    )
-    return xa_air_rt_s_guarded(checks_2, tail(low))
+    if al_num_eq(mask, 0):
+        if (vchecks is None):
+            return st
+        else:
+            return xa_air_rt_s_guarded(vchecks, st)
+    else:
+        idx_al = (
+            al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
+            al_bool(al_num_eq((xa_air_v_op_arg1(idx) % w), 0))
+        )
+        low = (
+            xa_air_rt_emit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
+            if al_truthy(idx_al)
+            else (
+                lambda bits:
+                    xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
+            )(xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st))
+        )
+        return xa_air_rt_s_guarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], vchecks), tail(low))
+
+# Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+# local
+def xa_air_rt_isa_attrs(kind, sysreg, st):
+    info = xa_air_isa_info(kind)
+    _ok = (raise_err(("xa-air-rt: unknown ISA intrinsic " + kind)) if (info is None) else True)
+    arch = nth(0, info)
+    chain = xa_air_rt_target_chain(xa_air_rt_st_target(st))
+    _tgt = ((
+        True
+        if al_truthy(xa_air_rt_in_list_p("x86-64", chain))
+        else raise_err(("Alien-S: x86-64 ISA intrinsic " + kind + " is not supported on this target"))
+    ) if al_equal(arch, "x64") else ((
+        True
+        if al_truthy(xa_air_rt_in_list_p("aarch64", chain))
+        else raise_err(("Alien-S: AArch64 ISA intrinsic " + kind + " is not supported on this target"))
+    ) if al_equal(arch, "a64") else raise_err(("Alien-S: unsupported ISA arch for " + kind))))
+    if (sysreg is None):
+        return [["isa", kind]]
+    else:
+        return [["isa", kind], ["sysreg", sysreg]]
 
 # Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
 def xa_air_rt_s_mmio_load(extra, vals, st):
@@ -1635,6 +1661,16 @@ def xa_air_rt_s_call_leaf(callee, vals, st):
     ops = xa_air_rt_collect_ops(vals, None)
     return xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), head(callee)], ops), [["nogc", True], ["eff", (227 if al_truthy(tail(callee)) else 99)]], st)
 
+# Emits a volatile load after rejecting wasm32 targets.
+# local
+def xa_air_rt_emit_load_vol(mty, vals, st):
+    _chk = (
+        raise_err("Alien-S: MMIO is not supported on wasm32")
+        if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
+        else True
+    )
+    return xa_air_rt_emit1("lv_", mty, "l.load.vol", [[sym("imm-type"), mty], head(nth(0, vals)), head(nth(1, vals))], st)
+
 # Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 def xa_air_rt_finish_expr_call(kind, extra, vals, st):
     if al_equal(kind, sym("unop")):
@@ -1687,7 +1723,9 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
     elif al_equal(kind, sym("load-acq")):
         return xa_air_rt_emit1_attrs("la_", extra, "l.load.acq", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], [["ord", "acq"]], st)
     elif al_equal(kind, sym("load-vol")):
-        return xa_air_rt_emit1("lv_", extra, "l.load.vol", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
+        return xa_air_rt_emit_load_vol(extra, vals, st)
+    elif al_equal(kind, sym("isa-expr")):
+        return xa_air_rt_emit1_attrs("is_", "i64", "l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     elif al_equal(kind, sym("xadd")):
         return xa_air_rt_emit1_attrs("xa_", extra, "l.xadd", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], [["ord", "sc"]], st)
     elif al_equal(kind, sym("xchg")):
@@ -1823,6 +1861,8 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(vals, None), st)
     elif al_equal(kind, sym("icache-flush")):
         return xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(vals, None), st)
+    elif al_equal(kind, sym("isa-void")):
+        return xa_air_rt_emit0_attrs("l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     elif al_equal(kind, sym("let-mv")):
         bs = nth(0, extra)
         aop = nth(1, extra)
@@ -2498,6 +2538,13 @@ def xa_air_rt_step_expr_mem(hd, form, kstk, st):
     elif al_equal(hd, "load-vol"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         return xa_air_rt_eval_args(sym("load-vol"), mty, [nth(2, form), nth(3, form)], None, kstk, st)
+    elif al_equal(hd, "isa"):
+        kind = nth(1, form)
+        has_sr = al_equal(kind, "a64-mrs")
+        sr = (nth(2, form) if al_truthy(has_sr) else None)
+        aforms = (tail(tail(tail(form))) if al_truthy(has_sr) else tail(tail(form)))
+        attrs = xa_air_rt_isa_attrs(kind, sr, st)
+        return xa_air_rt_eval_args(sym("isa-expr"), attrs, aforms, None, kstk, st)
     elif al_equal(hd, "xadd"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         return xa_air_rt_eval_args(sym("xadd"), mty, [nth(2, form), nth(3, form), nth(4, form)], None, kstk, st)
@@ -2626,6 +2673,10 @@ def xa_air_rt_step_stmt(form, kstk, st):
                 return xa_air_rt_eval_args(sym("let-mv-call"), [bs, xa_air_rt_lbl_str(nth(1, expr))], tail(tail(expr)), True, kstk1, st)
             elif al_equal(ehd, "call-clo"):
                 return xa_air_rt_eval_args(sym("let-mv-clo"), [bs], tail(expr), True, kstk1, st)
+            elif al_equal(ehd, "isa"):
+                kind = nth(1, expr)
+                attrs = xa_air_rt_isa_attrs(kind, None, st)
+                return xa_air_rt_eval_args(sym("let-mv"), [bs, "l.isa", None, attrs], tail(tail(expr)), True, kstk1, st)
             else:
                 raise RuntimeError(("xa-air-rt: unsupported let-mv expr " + (ehd if stringp(ehd) else format_sexp(expr))))
         elif al_equal(hd, "set!"):
@@ -2777,6 +2828,13 @@ def xa_air_rt_step_stmt_mem(hd, form, kstk, st):
         return xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0_attrs("l.fence", None, [["ord", ord]], st))
     elif al_equal(hd, "spin-hint"):
         return xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("l.spin-hint", None, st))
+    elif al_equal(hd, "isa-void"):
+        kind = nth(1, form)
+        has_sr = al_equal(kind, "a64-msr")
+        sr = (nth(2, form) if al_truthy(has_sr) else None)
+        aforms = (tail(tail(tail(form))) if al_truthy(has_sr) else tail(tail(form)))
+        attrs = xa_air_rt_isa_attrs(kind, sr, st)
+        return xa_air_rt_eval_args(sym("isa-void"), attrs, aforms, True, kstk, st)
     elif al_equal(hd, "storex"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         sc = nth(4, form)

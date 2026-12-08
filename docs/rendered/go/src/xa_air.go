@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 262 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 269 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1955,6 +1955,8 @@ func xaAirOpInfoLFl(op any) any {
 		return []any{"l", "op", 1, 1, 0, 1024}
 	} else if alEqual(op, "l.icache.flush") {
 		return []any{"l", "op", 2, 2, 128, 1024}
+	} else if alEqual(op, "l.isa") {
+		return []any{"l", "op", 0, 4, 131, 1552}
 	} else if alEqual(op, "l.le") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "l.lt") {
@@ -4481,5 +4483,205 @@ func xaAirFfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_write_zigzag_array") ||
 		alEqual(nm, "rt_ffi_write_bytes") ||
 		alEqual(nm, "rt_ffi_write_i64_dec"))
+}
+
+// Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+func xaAirIsaInfo(kind any) any {
+	if (alEqual(kind, "x64-in8") ||
+		alEqual(kind, "x64-in16") ||
+		alEqual(kind, "x64-in32") ||
+		alEqual(kind, "x64-rdmsr")) {
+		return []any{"x64", 1, 1, nil}
+	} else if (alEqual(kind, "x64-out8") ||
+		alEqual(kind, "x64-out16") ||
+		alEqual(kind, "x64-out32") ||
+		alEqual(kind, "x64-wrmsr")) {
+		return []any{"x64", 2, 0, nil}
+	} else if alEqual(kind, "x64-cpuid") {
+		return []any{"x64", 2, 4, nil}
+	} else if alEqual(kind, "x64-rdtsc") {
+		return []any{"x64", 0, 1, nil}
+	} else if (alEqual(kind, "x64-rdrand") || alEqual(kind, "x64-rdseed")) {
+		return []any{"x64", 0, 2, nil}
+	} else if alEqual(kind, "x64-hlt") {
+		return []any{"x64", 0, 0, nil}
+	} else if alEqual(kind, "a64-mrs") {
+		return []any{"a64", 0, 1, "r"}
+	} else if alEqual(kind, "a64-msr") {
+		return []any{"a64", 1, 0, "w"}
+	} else if (alEqual(kind, "a64-rndr") || alEqual(kind, "a64-rndrrs")) {
+		return []any{"a64", 0, 2, nil}
+	} else if (alEqual(kind, "a64-hvc0") || alEqual(kind, "a64-smc0")) {
+		return []any{"a64", 4, 4, nil}
+	} else if (alEqual(kind, "a64-wfi") ||
+		alEqual(kind, "a64-dsb-sy") ||
+		alEqual(kind, "a64-dsb-ish") ||
+		alEqual(kind, "a64-dsb-ishst") ||
+		alEqual(kind, "a64-isb")) {
+		return []any{"a64", 0, 0, nil}
+	} else if (alEqual(kind, "a64-dc-cvac") ||
+		alEqual(kind, "a64-dc-civac") ||
+		alEqual(kind, "a64-dc-ivac") ||
+		alEqual(kind, "a64-ic-ivau")) {
+		return []any{"a64", 1, 0, nil}
+	} else {
+		return nil
+	}
+}
+
+// Tail-recursively compares two strings of equal length ASCII case-insensitively.
+// local
+func xaAirAsciiEqCiLoop(a any, b any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ca := alAt(a, i)
+		cb := alAt(b, i)
+		ua := func() any { if ((ca >= 97) && (ca <= 122)) { return alWrap((ca - 32)) }; return ca }()
+		ub := func() any { if ((cb >= 97) && (cb <= 122)) { return alWrap((cb - 32)) }; return cb }()
+		if (ua == ub) {
+			return xaAirAsciiEqCiLoop(a, b, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when string `a` equals ASCII uppercase string `b` case-insensitively.
+// local
+func xaAirAsciiEqCi(a any, b any) any {
+	return alAnd(
+		stringp(a),
+		func() any {
+			return alAnd((alLen(a) == alLen(b)), func() any { return xaAirAsciiEqCiLoop(a, b, 0, alLen(b)) })
+		},
+	)
+}
+
+// Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+func xaAirA64SysregInfo(name any) any {
+	if alTruthy(xaAirAsciiEqCi(name, "CNTVCT_EL0")) {
+		return []any{24322, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTFRQ_EL0")) {
+		return []any{24320, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTV_CTL_EL0")) {
+		return []any{24345, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTV_CVAL_EL0")) {
+		return []any{24346, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "CNTV_TVAL_EL0")) {
+		return []any{24344, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "MPIDR_EL1")) {
+		return []any{16389, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1")) {
+		return []any{16432, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "RNDR")) {
+		return []any{22816, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "RNDRRS")) {
+		return []any{22817, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_PMR_EL1")) {
+		return []any{16944, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IAR0_EL1")) {
+		return []any{17984, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_EOIR0_EL1")) {
+		return []any{17985, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1")) {
+		return []any{17986, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_BPR0_EL1")) {
+		return []any{17987, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_DIR_EL1")) {
+		return []any{18009, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_RPR_EL1")) {
+		return []any{18011, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_SGI1R_EL1")) {
+		return []any{18013, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1")) {
+		return []any{18014, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_SGI0R_EL1")) {
+		return []any{18015, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IAR1_EL1")) {
+		return []any{18016, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_EOIR1_EL1")) {
+		return []any{18017, "wo"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1")) {
+		return []any{18018, "ro"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_BPR1_EL1")) {
+		return []any{18019, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_CTLR_EL1")) {
+		return []any{18020, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_SRE_EL1")) {
+		return []any{18021, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1")) {
+		return []any{18022, "rw"}
+	} else if alTruthy(xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1")) {
+		return []any{18023, "rw"}
+	} else {
+		return nil
+	}
+}
+
+// Checks that every operand in `args` has type `i64` for `l.isa`.
+// local
+func xaAirVCheckIsaArgs(args any, valtbl any, fnName any, blkName any, src any, errs any) any {
+	if (args == nil) {
+		return errs
+	} else {
+		ty := xaAirVOpType(alHead(args), valtbl)
+		e1 := func() any { if ((!(ty == nil)) && alTruthy(xaAirVTypeIsP(ty, "i64"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64") }()
+		return xaAirVCheckIsaArgs(alTail(args), valtbl, fnName, blkName, src, e1)
+	}
+}
+
+// Checks that every destination in `dsts` has type `i64` for `l.isa`.
+// local
+func xaAirVCheckIsaDsts(dsts any, fnName any, blkName any, src any, errs any) any {
+	if (dsts == nil) {
+		return errs
+	} else {
+		ty := xaAirVDstType(alHead(dsts))
+		e1 := func() any { if alTruthy(xaAirVTypeIsP(ty, "i64")) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64") }()
+		return xaAirVCheckIsaDsts(alTail(dsts), fnName, blkName, src, e1)
+	}
+}
+
+// Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+func xaAirVCheckIsaInst(inst any, valtbl any, fnName any, blkName any, errs any) any {
+	attrs := xaAirInstAttrs(inst)
+	args := xaAirInstArgs(inst)
+	dsts := xaAirInstDsts(inst)
+	src := xaAirInstSrc(inst)
+	ka := xaAirVGetAttr(attrs, "isa")
+	kind := func() any { if ((!(ka == nil)) && stringp(alTail(ka))) { return alTail(ka) }; return nil }()
+	info := func() any { if (kind == nil) { return nil }; return xaAirIsaInfo(kind) }()
+	if (info == nil) {
+		return xaAirVPushErr(errs, fnName, blkName, src, "l.isa requires valid (attr isa ...) kind")
+	} else {
+		nargs := nth(1, info)
+		ndsts := nth(2, info)
+		sdir := nth(3, info)
+		e1 := func() any { if (xaListLen(args) == nargs) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat("l.isa wrong arg count for ", kind)) }()
+		e2 := func() any { if (xaListLen(dsts) == ndsts) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, alCat("l.isa wrong dst count for ", kind)) }()
+		e3 := xaAirVCheckIsaArgs(args, valtbl, fnName, blkName, src, e2)
+		e4 := xaAirVCheckIsaDsts(dsts, fnName, blkName, src, e3)
+		sa := xaAirVGetAttr(attrs, "sysreg")
+		if (sdir == nil) {
+			if (sa == nil) {
+				return e4
+			} else {
+				return xaAirVPushErr(e4, fnName, blkName, src, alCat("l.isa unexpected sysreg attr for ", kind))
+			}
+		} else {
+			sname := func() any { if ((!(sa == nil)) && stringp(alTail(sa))) { return alTail(sa) }; return nil }()
+			sinfo := func() any { if (sname == nil) { return nil }; return xaAirA64SysregInfo(sname) }()
+			if (sinfo == nil) {
+				return xaAirVPushErr(e4, fnName, blkName, src, "l.isa unknown or disallowed AArch64 sysreg")
+			} else if (alEqual(sdir, "r") && alEqual(nth(1, sinfo), "wo")) {
+				return xaAirVPushErr(e4, fnName, blkName, src, alCat("l.isa cannot read write-only sysreg ", sname))
+			} else if (alEqual(sdir, "w") && alEqual(nth(1, sinfo), "ro")) {
+				return xaAirVPushErr(e4, fnName, blkName, src, alCat("l.isa cannot write read-only sysreg ", sname))
+			} else {
+				return e4
+			}
+		}
+	}
 }
 

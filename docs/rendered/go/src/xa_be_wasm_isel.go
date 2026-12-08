@@ -3574,7 +3574,8 @@ func xaBeWasmOpSupportedP(op any) any {
 																																		(!(xaAirOpInfo(op) == nil)) &&
 																																		(!(alEqual(op, "l.alloca.dyn"))) &&
 																																		(!(alEqual(op, "l.load.vol"))) &&
-																																		(!(alEqual(op, "l.store.vol"))))
+																																		(!(alEqual(op, "l.store.vol"))) &&
+																																		(!(alEqual(op, "l.isa"))))
 																																},
 																															)
 																														},
