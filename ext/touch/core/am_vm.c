@@ -844,8 +844,9 @@ AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err) {
 }
 
 /* ========================================================================= */
-/* AMBC v1 verifier                                                          */
+/* AMBC v1 verifier & interpreter (omitted under ALIEN_TOUCH_AOT_ONLY)       */
 /* ========================================================================= */
+#if !defined(ALIEN_TOUCH_AOT_ONLY) && !defined(AM_WASM_AOT_ONLY)
 
 typedef struct {
     uint32_t pc_start, pc_end;
@@ -1462,3 +1463,5 @@ int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx,
         fr->pc = next;
     }
 }
+
+#endif /* !ALIEN_TOUCH_AOT_ONLY && !AM_WASM_AOT_ONLY */

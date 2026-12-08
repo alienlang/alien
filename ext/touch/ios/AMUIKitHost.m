@@ -2318,12 +2318,19 @@ AMUIKitOps am_uikit_host_ops(void) {
              ? UIStatusBarStyleLightContent
              : UIStatusBarStyleDarkContent;
 }
+#ifndef ALIEN_TOUCH_AOT_ONLY
 - (int)loadBytecodeData:(NSData *)d {
   return _alienHost && d.length
              ? am_ios_host_load_bytecode(_alienHost, d.bytes, d.length)
              : AM_ERR_INVALID;
 }
-#ifndef ALIEN_TOUCH_RELEASE
+#endif
+- (int)registerAotModule:(const AmAotVTable *)vtable {
+  return _alienHost && vtable
+             ? am_ios_host_register_aot(_alienHost, vtable)
+             : AM_ERR_INVALID;
+}
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 - (int)hotReloadDiffWithBytecodeData:(NSData *)d {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   [CATransaction begin];
