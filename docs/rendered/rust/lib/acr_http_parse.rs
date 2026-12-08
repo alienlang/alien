@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 4 structs | 32 effectful]
+// [Alien pure view (rust) | 126 fns, 4 structs | 35 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -227,38 +227,38 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
-    /// above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+    /// Parses leading ASCII hex digits of a chunk-size line, returning (values size ext-bytes) or (values -1 0) on error.
+    /// Rejects sizes above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
     // local
-    fn parse_hex_loop(s: String, i: i64, n: i64, acc: i64, digits: i64) -> i64 {
+    fn parse_hex_loop(s: String, i: i64, n: i64, acc: i64, digits: i64) -> (i64, i64) {
         if (i >= n) {
             if (digits > 0) {
-                acc
+                (acc, 0)
             } else {
-                -1
+                (-1, 0)
             }
         } else {
             let v = hex_digit_val(al_at(s, i));
             if (v >= 0) {
                 if (acc > 72057594037927935) {
-                    -1
+                    (-1, 0)
                 } else {
                     parse_hex_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 16)) + v)), al_wrap((digits + 1)))
                 }
             } else if ((digits > 0) && al_truthy(&(chunk_ext_ok_p(s, i, n, None)))) {
-                acc
+                (acc, al_wrap((n - i)))
             } else {
-                -1
+                (-1, 0)
             }
         }
     }
 
-    /// Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error.
+    /// Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning (values size ext-bytes).
     // local
-    fn parse_hex_int(s: String) -> i64 {
+    fn parse_hex_int_ext(s: String) -> (i64, i64) {
         let n = s.len();
         if (n == 0) {
-            -1
+            (-1, 0)
         } else {
             parse_hex_loop(s, 0, n, 0, 0)
         }
@@ -1353,20 +1353,28 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
-    /// #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+    /// Packed initial chunked amplification budget: (65536 chunks << 20) | 65536 cumulative extension bytes.
+    // local
+    fn chunk_budget_init() -> i64 {
+        68719542272
+    }
+
+    /// Reads HTTP/1.1 chunked body with packed chunk-count (<= 65536) and cumulative extension-byte (<= 64 KiB) bounds.
     // local
     // !caps: !io
-    fn read_chunked_loop(fd: i64, buf: String, max_body: i64, timeout_ms: i64, total: i64, parts: Vec<String>) -> RdRes {
+    fn read_chunked_bounded(fd: i64, buf: String, max_body: i64, timeout_ms: i64, total: i64, budget: i64, parts: Vec<String>) -> RdRes {
         let lr = read_line_crlf(fd, buf, 1024, timeout_ms, 0);
         if (!(al_eq(al_at(lr, 0), sym("ok")))) {
             lr
         } else {
-            let sz_line = al_at(lr, 1);
             let buf1 = al_at(lr, 2);
-            let sz = parse_hex_int(sz_line);
+            let chunks_left = (budget >> 20);
+            let ext_left = (budget & 1048575);
+            let (sz, elen): (i64, i64) = parse_hex_int_ext(al_at(lr, 1));
             if (sz < 0) {
                 vec![sym("err"), "invalid chunk size", ""]
+            } else if (elen > ext_left) {
+                vec![sym("err"), "chunk extensions too large", ""]
             } else if (sz == 0) {
                 let tr = consume_trailers(fd, buf1, timeout_ms, 64);
                 if (!(al_eq(al_at(tr, 0), sym("ok")))) {
@@ -1374,28 +1382,34 @@ pub mod acr_http_parse {
                 } else {
                     vec![sym("ok"), bytes_concat(reverse(parts)), al_at(tr, 2)]
                 }
-            } else if (sz > al_wrap((1152921504606846975 - total))) {
+            } else if (chunks_left <= 0) {
+                vec![sym("err"), "too many chunks", ""]
+            } else if (sz > al_wrap((1152921504606846973 - total))) {
                 vec![sym("err"), "chunk size overflow", ""]
             } else if (sz > al_wrap((max_body - total))) {
                 vec![sym("body-too-large"), "chunked body too large", ""]
             } else {
-                let br = read_exact_body(fd, buf1, sz, timeout_ms);
+                let br = read_exact_body(fd, buf1, al_wrap((sz + 2)), timeout_ms);
                 if (!(al_eq(al_at(br, 0), sym("ok")))) {
                     br
                 } else {
-                    let chunk_data = al_at(br, 1);
-                    let buf2 = al_at(br, 2);
-                    let cr = read_exact_body(fd, buf2, 2, timeout_ms);
-                    if (!(al_eq(al_at(cr, 0), sym("ok")))) {
-                        cr
-                    } else if (!(al_at(cr, 1) == "\r\n")) {
+                    let chunk_wire = al_at(br, 1);
+                    if (!(al_truthy(&(string_eq_at(chunk_wire, sz, "\r\n"))))) {
                         vec![sym("err"), "missing chunk CRLF", ""]
                     } else {
-                        read_chunked_loop(fd, al_at(cr, 2), max_body, timeout_ms, al_wrap((total + sz)), cons(chunk_data, parts))
+                        read_chunked_bounded(fd, al_at(br, 2), max_body, timeout_ms, al_wrap((total + sz)), al_wrap((al_wrap((budget - 1048576)) - elen)), cons((&chunk_wire[0..sz] /* approximate: byte-string sub, panics off a UTF-8 boundary */), parts))
                     }
                 }
             }
         }
+    }
+
+    /// Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+    /// #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+    // local
+    // !caps: !io
+    fn read_chunked_loop(fd: i64, buf: String, max_body: i64, timeout_ms: i64, total: i64, parts: Vec<String>) -> RdRes {
+        read_chunked_bounded(fd, buf, max_body, timeout_ms, total, chunk_budget_init(), parts)
     }
 
     /// Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively.
@@ -1596,10 +1610,10 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
-    /// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+    /// Reads HTTP/1.1 chunked body over TLS 1.3 with packed chunk-count and cumulative extension-byte bounds.
+    // local
     // !caps: !io
-    pub fn tls_read_chunked_loop(conn: tls::Tlsconnection, buf: String, max_body: i64, timeout_ms: i64, total: i64, parts: Vec<String>) -> TlsBufRes {
+    fn tls_read_chunked_bounded(conn: tls::Tlsconnection, buf: String, max_body: i64, timeout_ms: i64, total: i64, budget: i64, parts: Vec<String>) -> TlsBufRes {
         match tls_read_line_crlf(conn, buf, 1024, timeout_ms, 0) {
             acr_http_parse::TlsBufRes::TlsBufErr(c1, msg) => {
                 acr_http_parse::TlsBufRes::TlsBufErr(c1, msg)
@@ -1608,9 +1622,13 @@ pub mod acr_http_parse {
                 acr_http_parse::TlsBufRes::TlsBufTooLarge(c1, msg)
             }
             acr_http_parse::TlsBufRes::TlsBufOk(c1, sz_line, buf1) => {
-                let sz = parse_hex_int(sz_line);
+                let chunks_left = (budget >> 20);
+                let ext_left = (budget & 1048575);
+                let (sz, elen): (i64, i64) = parse_hex_int_ext(sz_line);
                 if (sz < 0) {
                     acr_http_parse::TlsBufRes::TlsBufErr(c1, "invalid chunk size")
+                } else if (elen > ext_left) {
+                    acr_http_parse::TlsBufRes::TlsBufErr(c1, "chunk extensions too large")
                 } else if (sz == 0) {
                     match tls_consume_trailers(c1, buf1, timeout_ms, 64) {
                         acr_http_parse::TlsBufRes::TlsBufErr(c2, msg) => {
@@ -1623,7 +1641,9 @@ pub mod acr_http_parse {
                             acr_http_parse::TlsBufRes::TlsBufOk(c2, bytes_concat(reverse(parts)), rest)
                         }
                     }
-                } else if (sz > al_wrap((1152921504606846975 - total))) {
+                } else if (chunks_left <= 0) {
+                    acr_http_parse::TlsBufRes::TlsBufErr(c1, "too many chunks")
+                } else if (sz > al_wrap((1152921504606846973 - total))) {
                     acr_http_parse::TlsBufRes::TlsBufErr(c1, "chunk size overflow")
                 } else if (sz > al_wrap((max_body - total))) {
                     acr_http_parse::TlsBufRes::TlsBufTooLarge(c1, "chunked body too large")
@@ -1647,7 +1667,7 @@ pub mod acr_http_parse {
                                     if (!(crlf == "\r\n")) {
                                         acr_http_parse::TlsBufRes::TlsBufErr(c3, "missing chunk CRLF")
                                     } else {
-                                        tls_read_chunked_loop(c3, buf3, max_body, timeout_ms, al_wrap((total + sz)), cons(chunk_data, parts))
+                                        tls_read_chunked_bounded(c3, buf3, max_body, timeout_ms, al_wrap((total + sz)), al_wrap((al_wrap((budget - 1048576)) - elen)), cons(chunk_data, parts))
                                     }
                                 }
                             }
@@ -1656,6 +1676,13 @@ pub mod acr_http_parse {
                 }
             }
         }
+    }
+
+    /// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+    /// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+    // !caps: !io
+    pub fn tls_read_chunked_loop(conn: tls::Tlsconnection, buf: String, max_body: i64, timeout_ms: i64, total: i64, parts: Vec<String>) -> TlsBufRes {
+        tls_read_chunked_bounded(conn, buf, max_body, timeout_ms, total, chunk_budget_init(), parts)
     }
 
     /// Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively.
@@ -1890,17 +1917,22 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+    /// Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
+    // local
     // !caps: !io
-    pub fn read_chunked_loop_dl(s: DlSrc, buf: String, max_body: i64, dl: i64, total: i64, parts: Vec<String>) -> DlRes {
+    fn read_chunked_dl_bounded(s: DlSrc, buf: String, max_body: i64, dl: i64, total: i64, budget: i64, parts: Vec<String>) -> DlRes {
         let lr = read_line_crlf_dl(s, buf, 1024, dl);
         if (!(al_eq(dlres_tag(lr), sym("ok")))) {
             lr
         } else {
-            let sz = parse_hex_int(dlres_data(lr));
             let s1 = dlres_src(lr);
+            let chunks_left = (budget >> 20);
+            let ext_left = (budget & 1048575);
+            let (sz, elen): (i64, i64) = parse_hex_int_ext(dlres_data(lr));
             if (sz < 0) {
                 make_dlres(sym("bad"), "invalid chunk size", "", s1)
+            } else if (elen > ext_left) {
+                make_dlres(sym("bad"), "chunk extensions too large", "", s1)
             } else if (sz == 0) {
                 let tr = trailers_dl(s1, dlres_rest(lr), dl, 64);
                 if al_eq(dlres_tag(tr), sym("ok")) {
@@ -1908,6 +1940,10 @@ pub mod acr_http_parse {
                 } else {
                     tr
                 }
+            } else if (chunks_left <= 0) {
+                make_dlres(sym("bad"), "too many chunks", "", s1)
+            } else if (sz > al_wrap((1152921504606846973 - total))) {
+                make_dlres(sym("bad"), "chunk size overflow", "", s1)
             } else if (sz > al_wrap((max_body - total))) {
                 make_dlres(sym("too-large"), "chunked body too large", "", s1)
             } else {
@@ -1917,13 +1953,19 @@ pub mod acr_http_parse {
                 } else if (!(al_truthy(&(string_eq_at(dlres_data(br), sz, "\r\n"))))) {
                     make_dlres(sym("bad"), "missing chunk CRLF", "", dlres_src(br))
                 } else {
-                    read_chunked_loop_dl(dlres_src(br), dlres_rest(br), max_body, dl, al_wrap((total + sz)), cons(
+                    read_chunked_dl_bounded(dlres_src(br), dlres_rest(br), max_body, dl, al_wrap((total + sz)), al_wrap((al_wrap((budget - 1048576)) - elen)), cons(
                         (&dlres_data(br)[0..sz] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                         parts
                     ))
                 }
             }
         }
+    }
+
+    /// Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+    // !caps: !io
+    pub fn read_chunked_loop_dl(s: DlSrc, buf: String, max_body: i64, dl: i64, total: i64, parts: Vec<String>) -> DlRes {
+        read_chunked_dl_bounded(s, buf, max_body, dl, total, chunk_budget_init(), parts)
     }
 
     /// Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
