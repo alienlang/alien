@@ -744,8 +744,8 @@
   ;; Base path of the console (default "/admin").
   (def- base-of (cfg)
     (let ((b (get cfg ':base)))
-      (cond ((null b) "/admin")
-            ((and (null (cdr b)) (stringp (car b)) (string-eq-at (car b) 0 "/") (> (len (car b)) 1) (not (= (byte (car b) (- (len (car b)) 1)) 47))) (car b))
+      (cond ((not (has cfg ':base)) "/admin")
+            ((and (pairp b) (null (cdr b)) (stringp (car b)) (string-eq-at (car b) 0 "/") (> (len (car b)) 1) (not (= (byte (car b) (- (len (car b)) 1)) 47))) (car b))
             (t (adm-err "(:base p) takes one absolute path without a trailing slash")))))
 
   ;; True iff clause value v is exactly one plain (non-keyword) symbol.
