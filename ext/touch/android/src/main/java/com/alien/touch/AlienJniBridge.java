@@ -309,4 +309,20 @@ public final class AlienJniBridge {
     public static native byte[]  nativeAmbsTakeCompleted(long handle);
     public static native int     nativeAmbsCommitCompleted(long handle, long epoch, long seq);
     public static native void    nativeAmbsAbortInflight(long handle);
+
+    /* Wave 14C: Variable-Height LazyList (AmVarList) & Native Primitives. */
+    public static native int     nativeVarListInit(long handle, int count, int defaultHQ4);
+    public static native int     nativeVarListSetHeightAnchored(long handle, int itemIdx, int newHQ4,
+                                                                int anchorIdx, long oldScrollQ4,
+                                                                long viewportHQ4, long[] outDeltaScroll);
+    public static native int     nativeVarListWindow(long handle, long scrollYQ4, long viewportHQ4,
+                                                     int overscan, long[] outWindow);
+    public static native int     nativeStickyHeader(long[] ids, long[] tops, long[] heights,
+                                                    long scrollYQ4, long[] outPinned);
+    public static native long    nativePullStep(long state, int ev, long dragQ4);
+    public static native long    nativeSheetStep(long state, int ev, long yQ4, long velQ4,
+                                                 long vpHQ4, long kbQ4, long peekQ4, long topQ4,
+                                                 boolean dismiss);
+    public static native long    nativeSwipeStep(long state, int ev, long travelQ4,
+                                                 long rowWQ4, long actionWQ4);
 }
