@@ -582,9 +582,10 @@
 (def xa-mpat-rev-items (stk0 stk)
   (if (null stk0) stk (xa-mpat-rev-items (cdr stk0) (cons (car stk0) stk))))
 
-;; Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. A variant's fields read a
-;; value narrowed by a marker naming the variant and the priors `apri` of a top-level position, so the checker decides
-;; its admissibility as it does a typed match's variant arm.
+;; Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+;; value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+;; checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+;; newtype over the nominal); a struct's fields then read that narrowed value.
 (def xa-mpat-pc-nominal (p v sdx apri rem steps gid ctx)
   (let* ((stbl (nth 3 ctx))
          (hn (xa-mpat-hn p))
@@ -602,7 +603,8 @@
                     (xa-mpat-var-sds nf 1 (car gp)
                       (xa-mpat-mark sdx (list '__xa_mty (string-to-symbol (nth 0 vrec)) nil 'variant (string-to-symbol hn) apri))
                       hn stbl nil)
-                    (xa-mpat-vref-reads nf 1 sdx nil)))
+                    (xa-mpat-vref-reads nf 1
+                      (xa-mpat-mark sdx (list '__xa_mty (string-to-symbol hn) nil 'struct (string-to-symbol hn) apri)) nil)))
              (r (xa-mpat-pc-slots args 1 v sdx rds sds nil steps1 (cdr gp))))
         (list (xa-mpat-rev-items (nth 0 r) rem) (nth 1 r) (nth 2 r))))))
 

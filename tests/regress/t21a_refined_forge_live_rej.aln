@@ -23,10 +23,14 @@
 ;; match over a vector binds them opaque). The header slot is read through an erased newtype too (`Tag0` over `i64`,
 ;; one over `(? i64)`, `(Wrap i64)`, a `sym` newtype), a type parameter or a length-indexed vector may hold a forged
 ;; header, and a claim-free monomorphic nominal is forged too unless the vector's slots fill its declared fields (a
-;; struct, variant or type pattern beside `(tuple i64 UserId)` reading an `OrderId`). Each case compiles one program
-;; with ./build/alien (with `--strict-types` for the `st_` cases and the R157 and R179 strict tags, which passed it
-;; before) and must fail with the diagnostic named beside it (lib/rational's RatLimits included, which forged 10^12
-;; before); the accepted cases must build and print their value.
+;; struct, variant or type pattern beside `(tuple i64 UserId)` reading an `OrderId`). A catch-all binder, and the
+;; binder of `(: p vec)`, `(: p map)` or `(: p any)`, keeps the closed union of residual members a gradual join would
+;; widen to `any` (or to a record with an `any` field), a struct pattern nested in another pattern is decided like a
+;; nested variant pattern, and under `--strict-types` an `any` value never passes a pattern of a nominal with a
+;; declared field. Each case compiles one program with ./build/alien (with `--strict-types` for the `st_` cases, the
+;; R157 and R179 strict tags and every R218 case, which passed it before) and must fail with the diagnostic named
+;; beside it (lib/rational's RatLimits included, which forged 10^12 before); the accepted cases must build and print
+;; their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
 (def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
@@ -1838,6 +1842,316 @@
           "(def main () -> i64 (+ (f \"abc\") (f 41)))\n")
         "45"))))
 
+;; The R218 catch-all binder cases: a final binder arm binds the closed union of the residual members a gradual join
+;; would widen to `any` (or to a record with an `any` field), so a typed match on it still refuses a tuple, a type
+;; parameter, a length-indexed vector or a newtype passing the header test of the nominal it reads, and a type
+;; pattern still refuses an erased newtype or a record field holding one.
+(def- tf-r218-bind-cases () -> (list (list str))
+  (let ((uo (cat "(newtype UserId i64)\n(newtype OrderId i64)\n" "(def- take-ord ((o OrderId)) -> i64 (orderid-val o))\n"))
+        (dod "(data DO (MkO (o OrderId)) (EO))\n")
+        (gd "(data (GData a) (MkD (v a)) (EmptyD))\n")
+        (mk "(def- mk ((tag i64) (x UserId)) -> (tuple i64 UserId) (vec tag x))\n")
+        (omain "(def main () -> i64 (sneak (mk (vec-ref (MkO (make-orderid 1)) 0) (make-userid 42))))\n")
+        (ov "(v (match v ((MkO o) (take-ord o)) ((: w vec) 0)))")
+        (pt " passes the same runtime test"))
+    (list
+      (list "r218_bind_tp_gdata"
+        (cat uo gd "(def (sneak a) ((u (or a (GData OrderId) str))) -> i64 "
+          "(match u ((: s str) 0) (v (match v ((: s2 str) 0) ((MkD o) (take-ord o)) (_ 0)))))\n"
+          "(def main () -> i64 (sneak (MkD (make-userid 42))))\n")
+        (cat "pattern (mkd o) cannot be decided against (or a (gdata orderid)): a" pt))
+      (list "r218_bind_tp_do"
+        (cat uo dod mk "(def (sneak a) ((u (or a DO str))) -> i64 "
+          "(match u ((: s str) 0) (v (match v ((: s2 str) 0) ((MkO o) (take-ord o)) (_ 0)))))\n" omain)
+        (cat "pattern (mko o) cannot be decided against (or a struct:do): a" pt))
+      (list "r218_bind_rec_tp"
+        (cat uo dod mk "(def- get-o ((d DO)) -> i64 (match d ((MkO o) (take-ord o)) ((EO) 0)))\n"
+          "(def (sneak a) ((u (or (record (:d a)) (record (:d DO)) str))) -> i64 (match u ((: s str) 0) "
+          "(v (match v ((: r (record (:d DO))) (get-o (get r (quote :d)))) (_ 0)))))\n"
+          "(def main () -> i64 (sneak (map (quote :d) (mk (vec-ref (MkO (make-orderid 1)) 0) (make-userid 42)))))\n")
+        (cat "type pattern (record (:d do)) cannot be decided against (or (record (:d a)) (record (:d struct:do))): "
+          "(record (:d a))" pt))
+      (list "r218_bind_tag0_gdata"
+        (cat "(newtype Tag0 i64)\n" uo gd "(def- sneak ((u (or (tuple Tag0 UserId) (GData OrderId) str))) -> i64 "
+          "(match u ((: s str) 0) (v (match v ((MkD o) (take-ord o)) ((: w vec) 0)))))\n"
+          "(def- mk-tup ((tag i64)) -> (tuple Tag0 UserId) (vec (make-tag0 tag) (make-userid 42)))\n"
+          "(def main () -> i64 (sneak (mk-tup (vec-ref (MkD 0) 0))))\n")
+        (cat "pattern (mkd o) cannot be decided against (or (tuple tag0 userid) (gdata orderid)): (tuple tag0 userid)" pt))
+      (list "r218_bind_do"
+        (cat uo dod mk "(def- sneak ((u (or (tuple i64 UserId) DO str))) -> i64 (match u ((: s str) 0) " ov "))\n" omain)
+        (cat "pattern (mko o) cannot be decided against (or (tuple i64 userid) struct:do): (tuple i64 userid)" pt))
+      (list "r218_bind_vec_do"
+        (cat uo dod mk "(def- sneak ((u (or (tuple i64 UserId) DO str))) -> i64 "
+          "(match u ((: s str) 0) ((: v vec) (match v ((MkO o) (take-ord o)) ((: w vec) 0)))))\n" omain)
+        (cat "pattern (mko o) cannot be decided against (or (tuple i64 userid) struct:do): (tuple i64 userid)" pt))
+      (list "r218_bind_vecn_do"
+        (cat uo dod "(def- sneak ((u (or (vec i64 2) DO str))) -> i64 (match u ((: s str) 0) " ov "))\n"
+          "(def- mkn ((tag i64)) -> (vec i64 2) (vec tag 42))\n"
+          "(def main () -> i64 (sneak (mkn (vec-ref (MkO (make-orderid 1)) 0))))\n")
+        (cat "pattern (mko o) cannot be decided against (or (vec i64 2) struct:do): (vec i64 2)" pt))
+      (list "r218_bind_fakedo"
+        (cat uo dod "(newtype FakeDO DO)\n(def- sneak ((u (or FakeDO DO str))) -> i64 (match u ((: s str) 0) " ov "))\n"
+          "(def main () -> i64 (sneak (make-fakedo (MkO (make-orderid 42)))))\n")
+        (cat "pattern (mko o) cannot be decided against (or fakedo struct:do): fakedo" pt))
+      (list "r218_bind_userid_strip"
+        (cat "(newtype UserId i64)\n(def- f ((u (or UserId i64 str))) -> i64 "
+          "(match u ((: s str) 0) (v (match v ((: n i64) (+ n 1)) (_ 0)))))\n(def main () -> i64 (f (make-userid 42)))\n")
+        (cat "type pattern i64 cannot be decided against (or userid i64): userid" pt))
+      (list "r218_bind_rec_strip"
+        (cat "(newtype UserId i64)\n(def- f ((u (or (record (:d UserId)) (record (:d i64)) str))) -> i64 (match u ((: s str) 0) "
+          "(v (match v ((: r (record (:d i64))) (+ (get r (quote :d)) 1)) (_ 0)))))\n"
+          "(def main () -> i64 (f (map (quote :d) (make-userid 42))))\n")
+        (cat "type pattern (record (:d i64)) cannot be decided against (or (record (:d userid)) (record (:d i64))): "
+          "(record (:d userid))" pt)))))
+
+;; The R218 catch-all binder cases over other nominals (an ADT reading a `str` or a `(pid str)`, a struct), `or`
+;; pattern binders joining a field of two types, and a record join whose open side would drop a declared key.
+(def- tf-r218-bind2-cases () -> (list (list str))
+  (let ((uo (cat "(newtype UserId i64)\n(newtype OrderId i64)\n" "(def- take-ord ((o OrderId)) -> i64 (orderid-val o))\n"))
+        (pt " passes the same runtime test"))
+    (list
+      (list "r218_bind_dstr"
+        (cat "(data DStr (MkS (s str)) (ES))\n(def- sneak ((u (or (vec i64) DStr str))) -> i64 "
+          "(match u ((: s str) 0) (v (match v ((MkS s) (len s)) ((: w vec) 0)))))\n"
+          "(def- mk ((tag i64)) -> (vec i64) (vec tag 5))\n(def main () -> i64 (sneak (mk (vec-ref (MkS \"x\") 0))))\n")
+        (cat "pattern (mks s) cannot be decided against (or (vec i64) struct:dstr): (vec i64)" pt))
+      (list "r218_bind_dpid"
+        (cat "(data DPid (MkPid (p (pid str))) (EPid))\n"
+          "(def- sneak ((u (or (tuple i64 (pid i64)) DPid str))) -> i64 (!actors) "
+          "(match u ((: s str) 0) (v (match v ((MkPid p) (progn (send p \"bad\") 1)) ((: w vec) 0)))))\n"
+          "(def- mk ((tag i64)) -> (tuple i64 (pid i64)) (!actors) (vec tag (self)))\n"
+          "(def- tagof () -> i64 (!actors) (vec-ref (MkPid (self)) 0))\n" "(def main () -> i64 (!actors) (sneak (mk (tagof))))\n")
+        (cat "pattern (mkpid p) cannot be decided against (or (tuple i64 (pid i64)) struct:dpid): (tuple i64 (pid i64))" pt))
+      (list "r218_bind_so"
+        (cat uo "(struct SO (o OrderId) (n str))\n"
+          "(def- f ((u (or (tuple sym UserId str) SO i64))) -> i64 "
+          "(match u ((: k i64) k) (v (match v ((SO o n) (take-ord o)) ((: w vec) 0)))))\n"
+          "(def- mk ((t sym)) -> (tuple sym UserId str) (vec t (make-userid 42) \"x\"))\n"
+          "(def main () -> i64 (f (mk (quote __struct_so))))\n")
+        (cat "pattern (so o n) cannot be decided against (or (tuple sym userid str) struct:so): (tuple sym userid str)" pt))
+      (list "r218_or_typat_binder"
+        (cat uo "(data AB (MkA (x UserId)) (MkB (x OrderId)) (NoAB))\n"
+          "(def- f ((u (or AB str))) -> i64 (match u ((: s str) 0) ((or (: (MkA x) AB) (: (MkB x) AB)) (take-ord x)) (_ 0)))\n"
+          "(def main () -> i64 (f (MkA (make-userid 41))))\n")
+        "argument to take-ord expected orderid, got (or userid orderid)")
+      (list "r218_or_rec_binder"
+        (cat uo "(def- f ((u (or (record (:a UserId)) (record (:b OrderId)) str))) -> i64 "
+          "(match u ((: s str) 0) ((or (record (:a x)) (record (:b x))) (take-ord x))))\n"
+          "(def main () -> i64 (f (map (quote :a) (make-userid 41))))\n")
+        "argument to take-ord expected orderid, got (or userid orderid)")
+      (list "r218_bind_open_rec_strip"
+        (cat "(newtype UserId i64)\n(def- f ((u (or (record (:a i64) (:b UserId)) (record (:a i64) &open) sym))) -> i64 "
+          "(match u ((: k sym) 0) (v (match v ((: r (record (:a i64) (:b i64))) (+ (get r (quote :b)) 1)) (_ 0)))))\n"
+          "(def main () -> i64 (f (map (quote :a) 1 (quote :b) (make-userid 42))))\n")
+        (cat "type pattern (record (:a i64) (:b i64)) cannot be decided against "
+          "(or (record (:a i64) (:b userid)) (record (:a i64) &open)): (record (:a i64) (:b userid))" pt)))))
+
+;; The R218 type pattern cases: the binder of `(: p vec)`, `(: p map)` or `(: p any)` keeps the closed union of the
+;; residual members it narrows (each clipped to the pattern type), so a variant, struct or type pattern nested in it
+;; is decided against every member, a struct nested in a type pattern or a record field included.
+(def- tf-r218-typat-cases () -> (list (list str))
+  (let ((uo (cat "(newtype UserId i64)\n(newtype OrderId i64)\n" "(def- take-ord ((o OrderId)) -> i64 (orderid-val o))\n"))
+        (dod (cat "(data DO (MkO (o OrderId)) (EO))\n" "(def- get-o ((d DO)) -> i64 (match d ((MkO o) (take-ord o)) ((EO) 0)))\n"))
+        (t0g "(newtype Tag0 i64)\n(data (GData a) (MkD (v a)) (EmptyD))\n")
+        (mk "(def- mk ((tag i64) (x UserId)) -> (tuple i64 UserId) (vec tag x))\n")
+        (omain "(def main () -> i64 (sneak (mk (vec-ref (MkO (make-orderid 1)) 0) (make-userid 42))))\n")
+        (dmain "(def main () -> i64 (sneak (map (quote :d) (mk (vec-ref (MkO (make-orderid 1)) 0) (make-userid 42)))))\n")
+        (tdo "(or (tuple i64 userid) struct:do): (tuple i64 userid)")
+        (pt " passes the same runtime test"))
+    (list
+      (list "r218_typat_map_rec_tp"
+        (cat uo dod mk "(def (sneak a) ((u (or (record (:d a)) (record (:d DO)) str))) -> i64 "
+          "(match u ((: s str) 0) ((: (: r (record (:d DO))) map) (get-o (get r (quote :d)))) (_ 0)))\n" dmain)
+        (cat "type pattern (record (:d do)) cannot be decided against (or (record (:d a)) (record (:d struct:do))): "
+          "(record (:d a))" pt))
+      (list "r218_typat_any_gdata"
+        (cat t0g uo "(def- sneak ((u (or (tuple Tag0 UserId) (GData OrderId) str))) -> i64 "
+          "(match u ((: s str) 0) ((: (MkD o) any) (take-ord o)) (_ 0)))\n"
+          "(def- mk-tup ((tag i64)) -> (tuple Tag0 UserId) (vec (make-tag0 tag) (make-userid 42)))\n"
+          "(def main () -> i64 (sneak (mk-tup (vec-ref (MkD 0) 0))))\n")
+        (cat "pattern mkd cannot be decided against (or (tuple tag0 userid) (gdata orderid)): (tuple tag0 userid)" pt))
+      (list "r218_typat_any_gdata_crash"
+        (cat t0g "(def- sneak ((u (or (tuple Tag0 str) (GData i64) i64))) -> i64 "
+          "(match u ((: k i64) k) ((: (MkD n) any) (+ n 1)) (_ 0)))\n"
+          "(def- mk-tup ((tag i64)) -> (tuple Tag0 str) (vec (make-tag0 tag) \"x\"))\n"
+          "(def main () -> i64 (sneak (mk-tup (vec-ref (MkD 0) 0))))\n")
+        (cat "pattern mkd cannot be decided against (or (tuple tag0 str) (gdata i64)): (tuple tag0 str)" pt))
+      (list "r218_typat_any_gdata_pid"
+        (cat t0g "(def- sneak ((u (or (tuple Tag0 (pid i64)) (GData (pid str)) str))) -> i64 (!actors) "
+          "(match u ((: s str) 0) ((: (MkD p) any) (progn (send p \"bad\") 1)) (_ 0)))\n"
+          "(def- mk ((tag i64)) -> (tuple Tag0 (pid i64)) (!actors) (vec (make-tag0 tag) (self)))\n"
+          "(def main () -> i64 (!actors) (sneak (mk (vec-ref (MkD 0) 0))))\n")
+        (cat "pattern mkd cannot be decided against (or (tuple tag0 (pid i64)) (gdata (pid str))): (tuple tag0 (pid i64))" pt))
+      (list "r218_typat_vec_tag0_do"
+        (cat "(newtype Tag0 i64)\n" uo dod "(def- sneak ((u (or (tuple Tag0 UserId) DO str))) -> i64 "
+          "(match u ((: s str) 0) ((: (MkO o) vec) (take-ord o)) (_ 0)))\n"
+          "(def- mk-tup ((tag i64)) -> (tuple Tag0 UserId) (vec (make-tag0 tag) (make-userid 42)))\n"
+          "(def main () -> i64 (sneak (mk-tup (vec-ref (MkO (make-orderid 1)) 0))))\n")
+        (cat "pattern mko cannot be decided against (or (tuple tag0 userid) struct:do): (tuple tag0 userid)" pt))
+      (list "r218_typat_vec_mko"
+        (cat uo dod mk "(def- sneak ((u (or (tuple i64 UserId) DO str))) -> i64 "
+          "(match u ((: s str) 0) ((: (MkO o) vec) (take-ord o)) (_ 0)))\n" omain)
+        (cat "pattern mko cannot be decided against " tdo pt))
+      (list "r218_typat_vec_typat_do"
+        (cat uo dod mk "(def- sneak ((u (or (tuple i64 UserId) DO str))) -> i64 "
+          "(match u ((: s str) 0) ((: (: d DO) vec) (get-o d)) (_ 0)))\n" omain)
+        (cat "type pattern do cannot be decided against " tdo pt))
+      (list "r218_typat_vec_vecn_do"
+        (cat uo dod "(def- sneak ((u (or (vec i64 2) DO str))) -> i64 (match u ((: s str) 0) ((: (MkO o) vec) (take-ord o)) (_ 0)))\n"
+          "(def- mkn ((tag i64)) -> (vec i64 2) (vec tag 42))\n"
+          "(def main () -> i64 (sneak (mkn (vec-ref (MkO (make-orderid 1)) 0))))\n")
+        (cat "pattern mko cannot be decided against (or (vec i64 2) struct:do): (vec i64 2)" pt))
+      (list "r218_typat_map_rec_do"
+        (cat uo dod mk "(def- sneak ((u (or (record (:d (tuple i64 UserId))) (record (:d DO)) str))) -> i64 "
+          "(match u ((: s str) 0) ((: (: r (record (:d DO))) map) (get-o (get r (quote :d)))) (_ 0)))\n" dmain)
+        (cat "type pattern (record (:d do)) cannot be decided against (or (record (:d (tuple i64 userid))) (record (:d struct:do))): "
+          "(record (:d (tuple i64 userid)))" pt))
+      (list "r218_typat_map_recpat_do"
+        (cat uo dod mk "(def- sneak ((u (or (record (:d (tuple i64 UserId))) (record (:d DO)) str))) -> i64 "
+          "(match u ((: s str) 0) ((: (record (:d (MkO o))) map) (take-ord o)) (_ 0)))\n" dmain)
+        (cat "pattern mko cannot be decided against " tdo pt))
+      (list "r218_typat_map_rec_strip"
+        (cat "(newtype UserId i64)\n(def- f ((u (or (record (:d UserId)) (record (:d i64)) str))) -> i64 "
+          "(match u ((: s str) 0) ((: (: r (record (:d i64))) map) (+ (get r (quote :d)) 1)) (_ 0)))\n"
+          "(def main () -> i64 (f (map (quote :d) (make-userid 42))))\n")
+        (cat "type pattern (record (:d i64)) cannot be decided against (or (record (:d userid)) (record (:d i64))): "
+          "(record (:d userid))" pt)))))
+
+;; The R218 type pattern cases over a `str`-field ADT, a `(pid str)` field and a struct (a struct pattern nested in a
+;; type pattern or a record field is decided like a variant pattern there).
+(def- tf-r218-typat2-cases () -> (list (list str))
+  (let ((uo (cat "(newtype UserId i64)\n(newtype OrderId i64)\n" "(def- take-ord ((o OrderId)) -> i64 (orderid-val o))\n"))
+        (ds "(data DStr (MkS (s str)) (ES))\n")
+        (smk "(def- mk ((tag i64)) -> (vec i64) (vec tag 5))\n(def main () -> i64 (sneak (mk (vec-ref (MkS \"x\") 0))))\n")
+        (so (cat "(struct SO (o OrderId) (n str))\n"
+              "(def- mk ((t sym)) -> (tuple sym UserId str) (vec t (make-userid 42) \"x\"))\n"))
+        (fmain "(def main () -> i64 (f (mk (quote __struct_so))))\n")
+        (tso "(or (tuple sym userid str) struct:so): (tuple sym userid str)")
+        (pt " passes the same runtime test"))
+    (list
+      (list "r218_typat_vec_dstr"
+        (cat ds "(def- sneak ((u (or (vec i64) DStr str))) -> i64 (match u ((: s str) 0) ((: (MkS s) vec) (len s)) (_ 0)))\n" smk)
+        (cat "pattern mks cannot be decided against (or (vec i64) struct:dstr): (vec i64)" pt))
+      (list "r218_typat_vec_typat_dstr"
+        (cat ds "(def- slen ((d DStr)) -> i64 (match d ((MkS s) (len s)) ((ES) 0)))\n"
+          "(def- sneak ((u (or (vec i64) DStr str))) -> i64 (match u ((: s str) 0) ((: (: d DStr) vec) (slen d)) (_ 0)))\n" smk)
+        (cat "type pattern dstr cannot be decided against (or (vec i64) struct:dstr): (vec i64)" pt))
+      (list "r218_typat_map_rec_dstr"
+        (cat ds "(def- slen ((d DStr)) -> i64 (match d ((MkS s) (len s)) ((ES) 0)))\n"
+          "(def- sneak ((u (or (record (:d (vec i64))) (record (:d DStr)) str))) -> i64 "
+          "(match u ((: s str) 0) ((: (: r (record (:d DStr))) map) (slen (get r (quote :d)))) (_ 0)))\n"
+          "(def- mk ((tag i64)) -> (vec i64) (vec tag 5))\n"
+          "(def main () -> i64 (sneak (map (quote :d) (mk (vec-ref (MkS \"x\") 0)))))\n")
+        (cat "type pattern (record (:d dstr)) cannot be decided against (or (record (:d (vec i64))) (record (:d struct:dstr))): "
+          "(record (:d (vec i64)))" pt))
+      (list "r218_typat_vec_dpid"
+        (cat "(data DPid (MkPid (p (pid str))) (EPid))\n"
+          "(def- sneak ((u (or (tuple i64 (pid i64)) DPid str))) -> i64 (!actors) "
+          "(match u ((: s str) 0) ((: (MkPid p) vec) (progn (send p \"bad\") 1)) (_ 0)))\n"
+          "(def- mk ((tag i64)) -> (tuple i64 (pid i64)) (!actors) (vec tag (self)))\n"
+          "(def- tagof () -> i64 (!actors) (vec-ref (MkPid (self)) 0))\n" "(def main () -> i64 (!actors) (sneak (mk (tagof))))\n")
+        (cat "pattern mkpid cannot be decided against (or (tuple i64 (pid i64)) struct:dpid): (tuple i64 (pid i64))" pt))
+      (list "r218_typat_vec_so"
+        (cat uo so "(def- f ((u (or (tuple sym UserId str) SO i64))) -> i64 "
+          "(match u ((: k i64) k) ((: (SO o _) vec) (take-ord o)) (_ 0)))\n" fmain)
+        (cat "pattern so cannot be decided against " tso pt))
+      (list "r218_typat_any_typat_so"
+        (cat uo so "(def- f ((u (or (tuple sym UserId str) SO i64))) -> i64 "
+          "(match u ((: k i64) k) ((: (: s SO) any) (take-ord (so-o s))) (_ 0)))\n" fmain)
+        (cat "type pattern so cannot be decided against " tso pt))
+      (list "r218_typat_vec_typat_so"
+        (cat uo so "(def- f ((u (or (tuple sym UserId str) SO i64))) -> i64 "
+          "(match u ((: k i64) k) ((: (: s SO) vec) (take-ord (so-o s))) (_ 0)))\n" fmain)
+        (cat "type pattern so cannot be decided against " tso pt))
+      (list "r218_nested_struct_union"
+        (cat uo so "(def- f ((u (or (tuple sym UserId str) SO i64))) -> i64 "
+          "(match u ((: k i64) k) ((: (SO o _) (or (tuple sym UserId str) SO)) (take-ord o)) (_ 0)))\n" fmain)
+        (cat "pattern so cannot be decided against " tso pt))
+      (list "r218_nested_struct_rec"
+        (cat uo so "(def- f ((r (record (:d (or (tuple sym UserId str) SO))))) -> i64 "
+          "(match r ((record (:d (SO o n))) (take-ord o)) (_ 0)))\n"
+          "(def main () -> i64 (f (map (quote :d) (mk (quote __struct_so)))))\n")
+        (cat "pattern so cannot be decided against (or (tuple sym userid str) struct:so): (tuple sym userid str)" pt)))))
+
+;; The R218 `--strict-types` cases: an `any` value (here a heterogeneous map read, which no annotation names) never
+;; passes a variant or type pattern of a nominal with a declared field under `--strict-types`, in default mode it still
+;; casts gradually.
+(def- tf-r218-strict-cases () -> (list (list str))
+  (let ((src (cat "(newtype UserId i64)\n(newtype OrderId i64)\n(data DO (MkO (o OrderId)) (EO))\n"
+               "(def- take-ord ((o OrderId)) -> i64 (orderid-val o))\n"
+               "(def- get-o ((d DO)) -> i64 (match d ((MkO o) (take-ord o)) ((EO) 0)))\n(def- mk-k () -> sym (quote :d))\n"))
+        (body "(let ((m (map (mk-k) (vec tag (make-userid 42)) (quote :x) \"hi\"))) (match (get m (quote :d)) ")
+        (main "(def main () -> i64 (f (vec-ref (MkO (make-orderid 1)) 0)))\n")
+        (hint "any passes the same runtime test (an any value may be a vector forging its header"))
+    (list
+      (list "r218_st_any_variant" (cat src "(def- f ((tag i64)) -> i64 " body "((MkO o) (take-ord o)) ((: w vec) 0) (_ 1))))\n" main)
+        (cat "pattern (mko o) cannot be decided against any: " hint))
+      (list "r218_st_any_typat" (cat src "(def- f ((tag i64)) -> i64 " body "((: d DO) (get-o d)) (_ 1))))\n" main)
+        (cat "type pattern do cannot be decided against any: " hint)))))
+
+;; The `(tag source printed)` programs the R218 seal keeps accepting: a catch-all binder over a genuine ADT matched by a
+;; typed match that decides it, a nested struct pattern over a genuine struct or a tuple whose slots fill its fields,
+;; binders typed by a union of vectors, a numeric union or a record join that loses nothing, a field read over records
+;; whose field types differ (now a union), a type parameter alone, a nullary variant against an `any` value, and a
+;; common key read from a union of open records.
+(def- tf-ok-r218-cases () -> (list (list str))
+  (list
+    (list "ok_r218_catchall_adt"
+      (cat "(newtype OrderId i64)\n(data DO (MkO (o OrderId)) (EO))\n"
+        "(def- f ((u (or i64 DO str))) -> i64 "
+        "(match u ((: k i64) k) (v (match v ((MkO o) (orderid-val o)) ((EO) 1) ((: s str) (len s))))))\n"
+        "(def main () -> i64 (+ (f 7) (f (MkO (make-orderid 30))) (f (EO)) (f \"abcd\")))\n")
+      "42")
+    (list "ok_r218_nested_struct"
+      (cat "(newtype OrderId i64)\n(struct SO (o OrderId) (n str))\n"
+        "(def- f ((u (or (tuple sym OrderId str) SO i64))) -> i64 "
+        "(match u ((: k i64) k) ((: (SO o n) vec) (+ (orderid-val o) (len n))) (_ 0)))\n"
+        "(def- mk ((t sym)) -> (tuple sym OrderId str) (vec t (make-orderid 30) \"xy\"))\n"
+        "(def main () -> i64 (+ (f (make-so (make-orderid 5) \"abc\")) (f (mk (quote __struct_so))) (f 1)))\n")
+      "41")
+    (list "ok_r218_nested_struct_rec"
+      (cat "(newtype OrderId i64)\n(struct SO (o OrderId) (n str))\n"
+        "(def- f ((r (record (:d SO)))) -> i64 (match r ((record (:d (SO o n))) (+ (orderid-val o) (len n))) (_ 0)))\n"
+        "(def main () -> i64 (f (map (quote :d) (make-so (make-orderid 40) \"ab\"))))\n")
+      "42")
+    (list "ok_r218_vec_union"
+      (cat "(def- f ((u (or (vec i64) (vec str) sym))) -> i64 (match u ((: k sym) 0) (v (len v))))\n"
+        "(def main () -> i64 (+ (f (vec 1 2 3)) (f (vec \"a\")) (f (quote x))))\n")
+      "4")
+    (list "ok_r218_num_union"
+      (cat "(def- f ((u (or i64 f64 str))) -> i64 (match u ((: s str) (len s)) (v (if (equal v 5) 10 20))))\n"
+        "(def main () -> i64 (+ (f 5) (f 0.5) (f \"abc\")))\n")
+      "33")
+    (list "ok_r218_rec_join"
+      (cat "(def- f ((u (or (record (:a i64)) (record (:a i64) (:b str)) sym))) -> i64 "
+        "(match u ((: k sym) 0) (v (get v (quote :a)))))\n"
+        "(def main () -> i64 (+ (f (map (quote :a) 40)) (f (map (quote :a) 2 (quote :b) \"x\")) (f (quote q))))\n")
+      "42")
+    (list "ok_r218_field_union"
+      (cat "(def- f ((u (or (record (:d i64)) (record (:d str)) sym))) -> i64 "
+        "(match u ((: k sym) 0) ((record (:d d)) (if (equal d 5) 1 2))))\n"
+        "(def main () -> i64 (+ (f (map (quote :d) 5)) (f (map (quote :d) \"x\")) (f (quote q))))\n")
+      "3")
+    (list "ok_r218_tp_catchall"
+      (cat "(def (f a) ((x (or a str))) -> i64 (match x ((: s str) (len s)) (v (match v ((: n i64) (+ n 1)) (_ 0)))))\n"
+        "(def main () -> i64 (+ (f \"abc\") (f 41)))\n")
+      "45")
+    (list "ok_r218_bind_vec"
+      (cat "(struct Pt2 (x i64) (y i64))\n"
+        "(def- f ((u (or (vec i64) Pt2 str))) -> i64 (match u ((: s str) (len s)) ((: v vec) (vec-len v))))\n"
+        "(def main () -> i64 (+ (f (vec 1 2 3 4)) (f (make-pt2 1 2)) (f \"ab\")))\n")
+      "9")
+    (list "ok_r218_nullary_any"
+      (cat "(data DO (MkO (o i64)) (EO))\n(def- mk-k () -> sym (quote :d))\n"
+        "(def- f ((x i64)) -> i64 (let ((m (map (mk-k) (EO) (quote :x) \"hi\"))) "
+        "(match (get m (quote :d)) ((EO) 40) ((: s str) 1) (_ 2))))\n(def main () -> i64 (+ (f 1) 2))\n")
+      "42")
+    (list "ok_r218_open_rec_get"
+      (cat "(def- f ((u (or (record (:a i64) &open) (record (:a i64) (:b str) &open) sym))) -> i64 "
+        "(match u ((: k sym) 0) (v (get v (quote :a)))))\n"
+        "(def main () -> i64 (+ (f (map (quote :a) 40)) (f (map (quote :a) 2 (quote :b) \"x\")) (f (quote q))))\n")
+      "42")))
+
 ;; Runs every case of `cs` with `--strict-types`, prepending one boolean per case onto `acc` (results in reverse case
 ;; order).
 (def- tf-run-all-st ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
@@ -1860,8 +2174,8 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133, the R157 and the R179 cases
-;; (default, `--strict-types`, accepted); every element of the result is t.
+;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133, the R157, the R179 and the R218
+;; cases (default, `--strict-types`, accepted); every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
@@ -1887,6 +2201,10 @@
                 (append (append (tf-r179-tp-cases) (tf-r179-mono-cases)) (tf-r179-rec-cases))))
          (rej5 (tf-run-all dir cs5 ok4))
          (st5 (tf-run-all-st dir (tf-pick cs5 (tf-r179-strict-tags) nil) rej5))
-         (res (reverse (tf-accept-all dir (tf-ok-r179-cases) st5)))
+         (ok5 (tf-accept-all dir (tf-ok-r179-cases) st5))
+         (cs6 (append (append (tf-r218-bind-cases) (tf-r218-bind2-cases)) (append (tf-r218-typat-cases) (tf-r218-typat2-cases))))
+         (rej6 (tf-run-all dir cs6 ok5))
+         (st6 (tf-run-all-st dir (append cs6 (tf-r218-strict-cases)) rej6))
+         (res (reverse (tf-accept-all dir (tf-ok-r218-cases) st6)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))

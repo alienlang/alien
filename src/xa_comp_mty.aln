@@ -737,11 +737,13 @@
 
 ;; Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
 ;; representation, so no runtime test separates them; a type parameter or a length-indexed vector may hold any
-;; representation (`xa-mty-rigid-p`); otherwise an earlier arm or an element test does.
+;; representation (`xa-mty-rigid-p`); an `any` value may be a vector forging the header; otherwise an earlier arm or an
+;; element test does.
 (def xa-mty-adm-hint (m nt cx)
   (cond
     (nt " (a newtype is erased to its base representation, so no runtime test tells them apart)")
     ((xa-mty-rigid-p m) " (its values may have any representation, so no runtime test tells them apart)")
+    ((null m) " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)")
     (t (cat " (match " (cat (xa-mty-fmt m cx) " first or test the elements)")))))
 
 ;; True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
@@ -815,7 +817,8 @@
 ;; newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
 ;; checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
 ;; `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
-;; when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), the rules type patterns and calls follow.
+;; when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
+;; would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
 (def xa-mty-forge-p (nm v m cls cx)
   (let ((nt (xa-mty-open-adt (cat "struct:" nm) cx)))
     (cond
@@ -823,8 +826,29 @@
        (and (xa-mty-vec-sym-p m (xa-mty-hdr-kind nm cx) cx)
             (or (null (xa-mty-exact-p nt nil cx))
                 (and (null (xa-mty-raw-struct-p nm cx)) (xa-mty-vec-forge-bad-p nm v m cx)))))
-      ((equal cls "ANY") (or (xa-mty-rigid-p m) (xa-gtyp-eff-cast-bad-p nt (nth 0 cx))))
+      ((equal cls "ANY")
+       (or (xa-mty-rigid-p m) (xa-gtyp-eff-cast-bad-p nt (nth 0 cx))
+           (and (null m) (xa-gtyp-subst-strict-p (nth 0 cx)) (xa-mty-payload-p nm v cx))))
       (t nil))))
+
+;; True when a pattern of nominal `nm` types a declared field: its variant `v` has one (an unknown variant fails
+;; closed), some variant has one when `v` is nil, the struct has one; an unknown nominal fails closed.
+(def xa-mty-payload-p (nm v cx)
+  (let ((tm (xa-sb-get-val (cat " ?typmeta:" nm) (nth 1 cx))))
+    (cond
+      ((null (pairp tm)) t)
+      ((nth 3 tm) (xa-mty-vars-payload-p (nth 2 tm) v))
+      (t (pairp (nth 2 tm))))))
+
+;; Worker of `xa-mty-payload-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type).
+(def xa-mty-vars-payload-p (vs v)
+  (cond
+    ((null vs) (not (null v)))
+    ((and (not (null v)) (not (equal (string-downcase (str (if (pairp (car vs)) (car (car vs)) (car vs)))) v)))
+     (xa-mty-vars-payload-p (cdr vs) v))
+    ((and (pairp (car vs)) (pairp (cdr (car vs)))) t)
+    ((null v) (xa-mty-vars-payload-p (cdr vs) v))
+    (t nil)))
 
 ;; True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
 ;; six such fields, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`), whose header test no plain vector passes.
@@ -1058,12 +1082,69 @@
     ((equal (car ts) "nil") (xa-mty-drop-nil (cdr ts) acc))
     (t (xa-mty-drop-nil (cdr ts) (cons (car ts) acc)))))
 
-;; Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`.
+;; Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. The gradual join stands only when it
+;; keeps every candidate's precision; a lossy one (`xa-mty-join-lossy-p`) gives way to the closed union of the
+;; candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
+;; parameter, an erased newtype, a field type) instead of an `any` it would admit.
 (def xa-mty-join-raw (ts dflt dyn)
   (cond
     ((null ts) (cons dflt dyn))
     ((null (cdr ts)) (cons (car ts) dyn))
-    (t (let ((r (xa-gtyp-join2 (car ts) (nth 1 ts) dyn))) (xa-mty-join-raw (cons (car r) (cdr (cdr ts))) dflt (cdr r))))))
+    (t (let ((r (xa-mty-join-fold ts dyn)))
+         (if (xa-mty-join-lossy-p (car r) ts (car (cdr r))) (cons (xa-gtyp-mk-or ts) dyn) r)))))
+
+;; Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`.
+(def xa-mty-join-fold (ts dyn)
+  (if (null (cdr ts))
+    (cons (car ts) dyn)
+    (let ((r (xa-gtyp-join2 (car ts) (nth 1 ts) dyn)))
+      (xa-mty-join-fold (cons (car r) (cdr (cdr ts))) (cdr r)))))
+
+;; True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
+;; (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail) while some candidate is not that
+;; same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with `(record (:d i64))` is
+;; `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`).
+(def xa-mty-join-lossy-p (r ts subst)
+  (cond
+    ((xa-mty-any-cand-p ts subst) nil)
+    ((null r) t)
+    ((null (xa-mty-loose-p r subst)) nil)
+    (t (not (xa-mty-all-same-p ts (xa-gtyp-resolve-eval r subst nil) subst)))))
+
+;; True when some candidate of `ts` is `any` (their closed union is `any` too).
+(def xa-mty-any-cand-p (ts subst)
+  (cond
+    ((null ts) nil)
+    ((null (xa-gtyp-deref (car ts) subst)) t)
+    (t (xa-mty-any-cand-p (cdr ts) subst))))
+
+;; True when every candidate of `ts` resolves to the resolved type `rr`.
+(def xa-mty-all-same-p (ts rr subst)
+  (cond
+    ((null ts) t)
+    ((equal (xa-gtyp-resolve-eval (car ts) subst nil) rr) (xa-mty-all-same-p (cdr ts) rr subst))
+    (t nil)))
+
+;; True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`) or an open record at any depth.
+(def xa-mty-loose-p (t0 subst)
+  (or (xa-mty-holes-p (list t0) subst 0) (xa-mty-open-rec-p (list t0) subst 0)))
+
+;; True when a type term holds an open record (an anonymous tail or a row variable): a record join with an open side
+;; drops into the tail every key one side alone declares (`xa-gtrec-join-common`), and a later pattern reads it untyped.
+(def xa-mty-open-rec-p (stk subst n)
+  (if (or (null stk) (> n 4096))
+    nil
+    (let ((d (xa-gtyp-deref (car stk) subst))
+          (rem (cdr stk)))
+      (cond
+        ((and (xa-gtrec-term-p d) (xa-gtrec-f-open (xa-gtrec-flat d subst))) t)
+        ((and (pairp d) (xa-str-in (car d) "g" "h" "m") (pairp (cdr d)) (pairp (cdr (cdr d))) (pairp (nth 2 d)))
+         (xa-mty-open-rec-p (xa-append-fast (nth 2 d) rem) subst (+ n 1)))
+        ((and (pairp d) (equal (car d) "fn") (pairp (cdr d)) (pairp (cdr (cdr d))))
+         (xa-mty-open-rec-p (cons (nth 2 d) (xa-append-fast (nth 1 d) rem)) subst (+ n 1)))
+        ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
+         (xa-mty-open-rec-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
+        (t (xa-mty-open-rec-p rem subst (+ n 1)))))))
 
 ;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
 ;; must keep every obligation the member owes (`xa-mty-chk-widen`).
@@ -1107,12 +1188,16 @@
   (let ((rs (xa-mty-residual st (nth 2 spec) cx)))
     (xa-mty-chk-admissible (list "ty" (nth 1 spec) t) (car rs) (cdr rs) st cx)))
 
-;; Admissibility of a variant pattern inside another pattern, read through the marker `(__xa_mty D nil variant V
-;; priors)` over the static type `st` of the value it matches: a typed match's variant arm rule (`xa-mty-chk-nom-adm`)
-;; against the residual after `priors`, which only a top-level position carries.
+;; Admissibility of a variant or struct pattern inside another pattern, read through the marker `(__xa_mty D nil variant
+;; V priors)` (`(__xa_mty S nil struct S priors)` for a struct) over the static type `st` of the value it matches: a
+;; typed match's variant or struct arm rule (`xa-mty-chk-nom-adm`) against the residual after `priors`, which only a
+;; top-level position carries.
 (def xa-mty-chk-var-at (st spec cx)
-  (let ((rs (xa-mty-residual st (xa-nth-safe 5 spec) cx)))
-    (xa-mty-chk-nom-adm (list "var" (str (nth 1 spec)) (str (nth 4 spec)) t) (nth 4 spec) (car rs) (cdr rs) st cx)))
+  (let ((rs (xa-mty-residual st (xa-nth-safe 5 spec) cx))
+        (s (if (equal (str (nth 3 spec)) "struct")
+             (list "struct" (str (nth 1 spec)) t)
+             (list "var" (str (nth 1 spec)) (str (nth 4 spec)) t))))
+    (xa-mty-chk-nom-adm s (nth 4 spec) (car rs) (cdr rs) st cx)))
 
 ;; Rule 4 binder type under `(: x T)`: the join of the residual members whose atoms may pass `T`, each clipped to
 ;; `T`; returns `(type . dyn)`.
