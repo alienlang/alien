@@ -890,6 +890,72 @@
                (cat (nth 1 r-sp-no) (nth 2 r-sp-no)))))
     t))
 
+
+;; Verify [VERIFY-TARGET-DOC] enforces Makefile verify: prerequisites in cli-and-tooling and verification-and-security.
+(def- test-sync-verify-target-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_verify_targets"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_wmk (write-file (cat repo "/Makefile")
+                 (cat "# comment continuation \\\r\n"
+                      "verify: verify-in-comment\r\n"
+                      "verify: VAR = verify-from-var\r\n"
+                      "verify : all verify-os \\\r\n"
+                      "\tverify-os-extract; @echo verify-from-recipe\r\n"
+                      "\t@echo ok\r\n"
+                      "verify:: verify-interlock # trailing comment verify-ignored\r\n")))
+         ;; Prefix collision + missing verify-os-extract + missing verify-interlock; ignored/comment/var/recipe tokens must NOT fire.
+         (_wc1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 "# CLI\n\nRuns `make verify-os-extract`.\n"))
+         (_wv1 (write-file (cat repo "/docs/verification-and-security.md")
+                 "# Verify\n\nRuns `make verify-os`.\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-os' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-interlock' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/verification-and-security.md: Makefile verify prerequisite 'verify-os-extract' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/verification-and-security.md: Makefile verify prerequisite 'verify-interlock' is not documented")
+                              (not (r13-contains err-bad "verify-in-comment"))
+                              (not (r13-contains err-bad "verify-from-var"))
+                              (not (r13-contains err-bad "verify-from-recipe"))
+                              (not (r13-contains err-bad "verify-ignored")))
+               "sync-doc-hygiene flags missing verify:* targets across CRLF, spaces before colon, verify::, comments, vars, and inline recipes"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Missing required guide fails closed instead of silently skipping.
+         (_delv (sys-unlink (cat repo "/docs/verification-and-security.md")))
+         (_wdr2 (write-file (cat repo "/docs/README.md") "# Docs\n\n- [CLI](cli-and-tooling.md)\n"))
+         (_wc2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 "# CLI\n\nRuns `make verify-os`, `make verify-os-extract`, and `make verify-interlock`.\n"))
+         (r-miss (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-miss) 1)
+                              (r13-contains (nth 2 r-miss) "[VERIFY-TARGET-DOC] docs/verification-and-security.md: required documentation file is missing"))
+               "sync-doc-hygiene fails closed when a required verify doc is missing"
+               (cat (nth 1 r-miss) (nth 2 r-miss))))
+         ;; Once both guides document all three verify-* prerequisites, check passes.
+         (_wdr3 (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_wv2 (write-file (cat repo "/docs/verification-and-security.md")
+                 "# Verify\n\nRuns `make verify-os`, `make verify-os-extract`, and `make verify-interlock`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all Makefile verify:* prerequisites are documented"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Symlinked Makefile fails closed.
+         (_mv (r13-exec (list "mv" (cat repo "/Makefile") (cat repo "/Makefile.real"))))
+         (_ln (r13-exec (list "ln" "-s" (cat repo "/Makefile.real") (cat repo "/Makefile"))))
+         (r-sym (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-sym) 1)
+                              (r13-contains (nth 2 r-sym) "[SYMLINK] Makefile: refusing symlinked Makefile"))
+               "sync-doc-hygiene refuses symlinked Makefile"
+               (cat (nth 1 r-sym) (nth 2 r-sym)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -923,6 +989,7 @@
                  (test-sync-doc-links root work)
                  (test-sync-doc-hygiene root work)
                  (test-sync-doc-hygiene-edges root work)
+                 (test-sync-verify-target-doc root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
