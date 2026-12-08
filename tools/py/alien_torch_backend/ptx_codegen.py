@@ -2755,9 +2755,9 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
 
     Transforms input [B, W, H] (contiguous) -> output [B, H, W_out] (contiguous, zero-padded if W_out > W).
     Modes:
-      - "copy"        : out[b, h, w] = in_tr[b, w, h]  (params: in_tr, out, B, H, W, W_out)
-      - "add_contig"  : out[b, h, w] = in_tr[b, w, h] + in_c[b, h, w]  (params: in_tr, in_c, out, B, H, W, W_out)
-      - "add_rowbias" : out[b, h, w] = in_tr[b, w, h] + bias[h]        (params: in_tr, bias, out, B, H, W, W_out)
+      - "copy"        : out[b, h, w] = in_tr[b, w, h]  (params: in_tr, out, B, H, W, W_out, H_in)
+      - "add_contig"  : out[b, h, w] = in_tr[b, w, h] + in_c[b, h, w]  (params: in_tr, in_c, out, B, H, W, W_out, H_in)
+      - "add_rowbias" : out[b, h, w] = in_tr[b, w, h] + bias[h]        (params: in_tr, bias, out, B, H, W, W_out, H_in)
     """
     if mode not in ("copy", "add_contig", "add_rowbias"):
         raise ValueError(f"Unsupported transpose mode: {mode}")
@@ -2774,7 +2774,7 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
         param_lines.append("  .param .u64 p_aux, .param .s64 p_aux_n,")
     param_lines.extend([
         "  .param .u64 p_out, .param .s64 p_out_n,",
-        "  .param .u64 p_B, .param .u64 p_H, .param .u64 p_W, .param .u64 p_Wout",
+        "  .param .u64 p_B, .param .u64 p_H, .param .u64 p_W, .param .u64 p_Wout, .param .u64 p_Hin",
     ])
 
     lines = [
@@ -2785,8 +2785,8 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
         *param_lines,
         ") {",
         "  .shared .align 16 .b8 smem[8320];",
-        "  .reg .u64 %in, %aux, %out, %B64, %H64, %W64, %Wo64, %hw_in, %hw_out, %base_in, %base_out, %addr, %addr2;",
-        "  .reg .u32 %B, %H, %W, %Wo, %th, %tw, %tpb, %tot, %tidx, %gstr, %sh_base;",
+        "  .reg .u64 %in, %aux, %out, %B64, %H64, %W64, %Wo64, %Hi64, %hw_in, %hw_out, %base_in, %base_out, %addr, %addr2;",
+        "  .reg .u32 %B, %H, %W, %Wo, %Hi, %th, %tw, %tpb, %tot, %tidx, %gstr, %sh_base;",
         "  .reg .u32 %r_tid, %tx, %ty, %b, %rem, %bh, %bw, %r0, %r1, %c0, %c1, %s_off, %r_cta, %r_ncta, %al_in, %al_out, %al_aux;",
         "  .reg .u16 %v0, %v1, %a0, %a1;",
         "  .reg .b32 %vp;",
@@ -2803,6 +2803,7 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
         "  ld.param.u64 %H64, [p_H]; cvt.u32.u64 %H, %H64;",
         "  ld.param.u64 %W64, [p_W]; cvt.u32.u64 %W, %W64;",
         "  ld.param.u64 %Wo64, [p_Wout]; cvt.u32.u64 %Wo, %Wo64;",
+        "  ld.param.u64 %Hi64, [p_Hin]; cvt.u32.u64 %Hi, %Hi64;",
         "  mov.u32 %r_tid, %tid.x;",
         "  and.b32 %tx, %r_tid, 31;",
         "  shr.u32 %ty, %r_tid, 5;",
@@ -2814,11 +2815,11 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
         "  add.u32 %tw, %Wo, 63; shr.u32 %tw, %tw, 6;",
         "  mul.lo.u32 %tpb, %th, %tw;",
         "  mul.lo.u32 %tot, %B, %tpb;",
-        "  mul.lo.u64 %hw_in, %H64, %W64;",
+        "  mul.lo.u64 %hw_in, %Hi64, %W64;",
         "  mul.lo.u64 %hw_out, %H64, %Wo64;",
-        # Runtime base-pointer 4B alignment check + even-dim check for u32 vectorized load/store safety.
+        # Runtime base-pointer 4B alignment check + even-stride check for u32 vectorized load/store safety.
         "  cvt.u32.u64 %al_in, %in; and.b32 %al_in, %al_in, 3;",
-        "  and.b32 %r0, %H, 1; or.b32 %r0, %r0, %al_in; setp.eq.u32 %p_even_h, %r0, 0;",
+        "  and.b32 %r0, %Hi, 1; or.b32 %r0, %r0, %al_in; setp.eq.u32 %p_even_h, %r0, 0;",
         "  cvt.u32.u64 %al_out, %out; and.b32 %al_out, %al_out, 3;",
         "  and.b32 %r0, %Wo, 1; or.b32 %r0, %r0, %al_out;",
     ])
@@ -2849,7 +2850,7 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
         lines.extend([
             f"  add.u32 %r0, %ty, {k * 8};",
             "  add.u32 %r1, %bw, %r0;",
-            "  mad.wide.u32 %addr, %r1, %H, %base_in;",
+            "  mad.wide.u32 %addr, %r1, %Hi, %base_in;",
             "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
             "  shl.b64 %addr, %addr, 1; add.u64 %addr, %in, %addr;",
             f"  ld.global.nc.u32 %ap{k}, [%addr];",
@@ -2878,7 +2879,7 @@ def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
                 "  and.pred %p2, %p1, %p2;",
                 "  mov.u16 %v0, 0;",
                 f"  @!%p2 bra L_TZ_{half}_{k};",
-                "  mad.wide.u32 %addr, %r1, %H, %base_in;",
+                "  mad.wide.u32 %addr, %r1, %Hi, %base_in;",
                 "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
                 "  shl.b64 %addr, %addr, 1; add.u64 %addr, %in, %addr;",
                 "  ld.global.nc.u16 %v0, [%addr];",

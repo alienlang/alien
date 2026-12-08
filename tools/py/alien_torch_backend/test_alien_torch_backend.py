@@ -749,6 +749,15 @@ def test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap() -> None:
         torch._dynamo.reset()
         f_mis_mm = torch.compile(lambda a, w: torch.mm(a, w.t()), backend=atb.alien_backend, options={"debug_fallback_raise": True})
         assert torch.nn.functional.cosine_similarity(f_mis_mm(mis_a2, w_odd).float().flatten(), torch.mm(mis_a2, w_odd.t()).float().flatten(), dim=0).item() > 0.9999
+
+        # 2e. Zero-copy right-padded pad_mm output consumed directly by view -> transpose -> add (p_Hin stride)
+        dy_z = torch.randn(16 * 48, 67, device=dev, dtype=torch.bfloat16) * 0.05
+        y_z = torch.randn(16, 95, 48, device=dev, dtype=torch.bfloat16) * 0.05
+        def dx_tr_add_z(dy, w, y):
+            return y + torch.mm(dy, w).view(16, 48, 95).transpose(1, 2)
+        torch._dynamo.reset()
+        f_z = torch.compile(dx_tr_add_z, backend=atb.alien_backend, options={"debug_fallback_raise": True})
+        assert torch.nn.functional.cosine_similarity(f_z(dy_z, w_odd, y_z).float().flatten(), dx_tr_add_z(dy_z, w_odd, y_z).float().flatten(), dim=0).item() > 0.9999
     finally:
         if old_fma is None:
             os.environ.pop("ALIEN_PAD_MM_MIN_FMA", None)
