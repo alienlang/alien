@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -63,7 +63,7 @@ def xav_fp_base_ea(base: int, rsp: int, framed: bool, fpm: XaiFpMap):
 # 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
 # every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 def xav_fp_mask(fpm: XaiFpMap) -> int:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return 48
     else:
         return xav_fp_mask_loop(fpm, 0, 48)
@@ -77,7 +77,7 @@ def xav_fp_mask_loop(fpm: XaiFpMap, r: int, acc: int) -> int:
 
 # Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 def xav_fpm_del_reg(fpm: XaiFpMap, r: int) -> XaiFpMap:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return fpm
     else:
         f1 = (map_del(fpm, r) if (r in fpm) else fpm)
@@ -101,7 +101,7 @@ def xav_fpm_del_mask_loop(fpm: XaiFpMap, mask: int, r: int) -> XaiFpMap:
 # Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
 # set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 def xav_fpm_del_mask(fpm: XaiFpMap, mask: int) -> XaiFpMap:
-    if (al_num_eq(mask, 0) or al_num_eq(al_len(fpm), 0)):
+    if (al_num_eq(mask, 0) or al_truthy(xav_fpm_bare_p(fpm))):
         return fpm
     else:
         ret_rdi_fp = al_bool((not al_num_eq((mask & 65536), 0)))
@@ -127,7 +127,7 @@ def xav_fpm_taint_mask(fpm: XaiFpMap, mask: int, r: int) -> XaiFpMap:
 # offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 # record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 def xav_fpm_tc_prov(fpm: XaiFpMap, r: int):
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return None
     else:
         return al_map_get_or(fpm, al_wrap((r + 16)), None)
@@ -136,7 +136,7 @@ def xav_fpm_tc_prov(fpm: XaiFpMap, r: int):
 # offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 # exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 def xav_fpm_tc_kind(fpm: XaiFpMap, r: int):
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return None
     else:
         p = al_map_get_or(fpm, al_wrap((r + 16)), None)
@@ -209,7 +209,7 @@ def xav_tc_join(a, b):
 
 # True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 def xav_tc_any_p(fpm: XaiFpMap, mask: int, r: int) -> bool:
-    if ((r >= 16) or al_num_eq((mask >> (r & 63)), 0) or al_num_eq(al_len(fpm), 0)):
+    if ((r >= 16) or al_num_eq((mask >> (r & 63)), 0) or al_truthy(xav_fpm_bare_p(fpm))):
         return None
     elif ((not al_num_eq((mask & xav_bit(r)), 0)) and (al_wrap((r + 16)) in fpm)):
         return True
@@ -551,7 +551,7 @@ def xav_step_fpm(ins: list[Any], rsp: int, framed: bool, fpm: XaiFpMap, rmask: i
 # still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 # unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 def xav_fpm_catch_changed(fpm: XaiFpMap) -> XaiFpMap:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return fpm
     else:
         return xav_fpm_catch_changed_loop(xav_fpm_drop_catch_facts(fpm), 0)
@@ -568,6 +568,119 @@ def xav_fpm_catch_changed_loop(fpm: XaiFpMap, r: int) -> XaiFpMap:
             else fpm
         ), al_wrap((r + 1)))
 
+# Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+# non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+def xav_fpm_us(fpm: XaiFpMap):
+    if al_num_eq(al_len(fpm), 0):
+        return None
+    else:
+        return al_map_get_or(fpm, 40, None)
+
+# `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+def xav_fpm_us_put(fpm: XaiFpMap, u) -> XaiFpMap:
+    if (not (u is None)):
+        return map_put(fpm, 40, u)
+    elif (40 in fpm):
+        return map_del(fpm, 40)
+    else:
+        return fpm
+
+# True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
+# no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+def xav_fpm_bare_p(fpm: XaiFpMap) -> bool:
+    n = al_len(fpm)
+    return (al_bool(al_num_eq(n, 0)) or (al_bool(al_num_eq(n, 1)) and al_bool((40 in fpm))))
+
+# The reversed range list `acc` prepended onto `tail`.
+# local
+def xav_us_revapp(acc, tail_2):
+    if (acc is None):
+        return tail_2
+    else:
+        return xav_us_revapp(tail(acc), cons(head(acc), tail_2))
+
+# Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+# below `a`, reversed.
+def xav_us_add(u, a: int, b: int, acc):
+    if (a >= b):
+        return xav_us_revapp(acc, u)
+    elif (u is None):
+        return xav_us_revapp(acc, [cons(a, b)])
+    elif (tail(head(u)) < a):
+        return xav_us_add(tail(u), a, b, cons(head(u), acc))
+    elif (b < head(head(u))):
+        return xav_us_revapp(acc, cons(cons(a, b), u))
+    else:
+        return xav_us_add(tail(u), (head(head(u)) if (head(head(u)) < a) else a), (tail(head(u)) if (tail(head(u)) > b) else b), acc)
+
+# Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+def xav_us_sub(u, a: int, b: int, acc):
+    if ((u is None) or (a >= b)):
+        return xav_us_revapp(acc, u)
+    elif (tail(head(u)) <= a):
+        return xav_us_sub(tail(u), a, b, cons(head(u), acc))
+    elif (b <= head(head(u))):
+        return xav_us_revapp(acc, u)
+    else:
+        lo = head(head(u))
+        hi = tail(head(u))
+        acc1 = (cons(cons(lo, a), acc) if (lo < a) else acc)
+        if (b < hi):
+            return xav_us_revapp(acc1, cons(cons(b, hi), tail(u)))
+        else:
+            return xav_us_sub(tail(u), a, b, acc1)
+
+# Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+def xav_us_cut(u, a: int, b: int):
+    if al_truthy(xav_us_hit_p(u, a, b)):
+        return xav_us_sub(u, a, b, None)
+    else:
+        return u
+
+# True when byte range set `u` meets the non-empty byte range `[a, b)`.
+def xav_us_hit_p(u, a: int, b: int) -> bool:
+    return al_bool((xav_us_first_hit(u, a, b) >= 0))
+
+# Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+def xav_us_first_hit(u, a: int, b: int) -> int:
+    if ((u is None) or (a >= b) or (b <= head(head(u)))):
+        return -1
+    elif (a < tail(head(u))):
+        if (head(head(u)) > a):
+            return al_wrap((head(head(u)) - a))
+        else:
+            return 0
+    else:
+        return xav_us_first_hit(tail(u), a, b)
+
+# Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+def xav_us_drop_below(u, r: int):
+    if (u is None):
+        return None
+    elif (tail(head(u)) <= r):
+        return xav_us_drop_below(tail(u), r)
+    elif (head(head(u)) < r):
+        return cons(cons(r, tail(head(u))), tail(u))
+    else:
+        return u
+
+# Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+def xav_us_union(u, v):
+    if (v is None):
+        return u
+    elif ((u is None) or al_equal(u, v)):
+        return v
+    else:
+        return xav_us_union_loop(u, v)
+
+# Loop of xav-us-union adding the ranges of `v` one by one.
+# local
+def xav_us_union_loop(u, v):
+    if (v is None):
+        return u
+    else:
+        return xav_us_union_loop(xav_us_add(u, head(head(v)), tail(head(v)), None), tail(v))
+
 # Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 # local
 def xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
@@ -579,7 +692,10 @@ def xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
         a1 = ((
             lambda m:
                 (a if al_num_eq(m, va) else (map_del(a, k) if al_num_eq(m, 0) else map_put(a, k, m)))
-        )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw"))))))
+        )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else ((
+            lambda m:
+                (a if al_equal(m, va) else map_put(a, k, m))
+        )(xav_us_union(va, al_map_get_or(b, k, None))) if al_num_eq(k, 40) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw")))))))
         return xav_fpm_merge_left(tail(ks), a1, b)
 
 # Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
@@ -592,7 +708,7 @@ def xav_fpm_merge_right(ks: XaiIntList, orig_a: XaiFpMap, b: XaiFpMap, acc: XaiF
         if (k in orig_a):
             return xav_fpm_merge_right(tail(ks), orig_a, b, acc)
         else:
-            acc1 = ((lambda vb: (acc if al_num_eq(vb, 0) else map_put(acc, k, vb)))(b.get(k)) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (acc if (k >= 32) else map_put(acc, k, sym("raw"))))
+            acc1 = ((lambda vb: (acc if al_num_eq(vb, 0) else map_put(acc, k, vb)))(b.get(k)) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (map_put(acc, k, b.get(k)) if al_num_eq(k, 40) else (acc if (k >= 32) else map_put(acc, k, sym("raw")))))
             return xav_fpm_merge_right(tail(ks), orig_a, b, acc1)
 
 # Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
