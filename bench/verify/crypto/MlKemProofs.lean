@@ -1,6 +1,6 @@
 /-
   MlKemProofs: Hand-modelled proofs for Alien's pure FIPS 203 ML-KEM-768/1024 implementation
-  (`lib/crypto_mlkem_ntt.aln` and `lib/crypto_mlkem.aln`), per `docs/ALIEN-CRYPTO-DESIGN.md` S4.2.
+  (`lib/crypto_mlkem_ntt.aln` and `lib/crypto_mlkem.aln`), per `docs/CRYPTOGRAPHY.md`.
   This is not an extracted source bridge or a proof of compiled constant-time execution.
   Init-only Lean 4.36.0 (no Mathlib, no Lake, zero sorry, zero axiom, zero opaque, 100% `#print axioms`).
 
