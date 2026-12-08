@@ -954,6 +954,10 @@
        (if (fx= (xcl-ow pf rex) 2) (xcl-bad n1 "16-bit push") (xcl-ins n1 8 nil (list (fxor (fx- b 80) bx)) nil -1 "push")))
       ((and (fx>= b 88) (fx< b 96))
        (if (fx= (xcl-ow pf rex) 2) (xcl-bad n1 "16-bit pop") (xcl-ins n1 9 (list (fxor (fx- b 88) bx)) nil nil -1 "pop")))
+      ;; AMD honors an operand-size prefix on near branches and returns (rel16 displacement, 16-bit target / pop) while
+      ;; Intel ignores it, so the decoded length and target would depend on the CPU vendor.
+      ((and (not (fx= (fxand pf 1) 0)) (or (and (fx>= b 112) (fx< b 128)) (fx= b 195) (fx= b 233) (fx= b 235)))
+       (xcl-bad n1 "operand-size prefixed near branch or return (vendor-dependent width)"))
       ((and (fx>= b 112) (fx< b 128))
        (if (fx>= (fx+ q 1) end) (xcl-bad 0 "truncated")
          (xcl-jcc (fx+ n1 1) (fx+ (fx+ addr (fx+ n1 1)) (xcl-s8 code (fx+ q 1))) (xcl-x86-cls (fx- b 112)) "jcc")))
@@ -994,6 +998,8 @@
         ((fx= b 58) (xcl-x86-0f3a code p0 (fx+ q 1) end pf rex))
         ((fx= b 162) (xcl-pub n1 (list 0 1 2 3) -1 "cpuid"))
         ((and (fx= b 1) (fx< (fx+ q 1) end) (fx= (at code (fx+ q 1)) 208)) (xcl-pub (fx+ n1 1) (list 0 2) -1 "xgetbv"))
+        ((and (fx>= b 128) (fx< b 144) (not (fx= (fxand pf 1) 0)))
+         (xcl-bad n1 "operand-size prefixed near branch or return (vendor-dependent width)"))
         ((and (fx>= b 128) (fx< b 144))
          (if (fx> (fx+ q 5) end) (xcl-bad 0 "truncated")
            (xcl-jcc (fx+ n1 4) (fx+ (fx+ addr (fx+ n1 4)) (xcl-s32 code (fx+ q 1))) (xcl-x86-cls (fx- b 128)) "jcc")))
