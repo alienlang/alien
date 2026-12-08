@@ -116,11 +116,23 @@ static int check_views(const uint8_t *p, const uint8_t *ts, const ampk_prefix_in
     return AMPK_OK;
 }
 
-/* Op record framing: a known opcode, reserved bytes zero, at most six operands, and each operand's view id below
- * the view count (the view slots past the operand count are not read). */
+/* The program kind owning op i (one exists once check_programs passed). */
+static uint32_t op_program(const uint8_t *p, uint32_t i) {
+    uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS);
+    for (uint32_t j = 0; j < np; j++) {
+        const uint8_t *e = p + 16 + 16u * j;
+        uint32_t first = ampk_le32(e + AMPK_PG_FIRST), count = ampk_le32(e + AMPK_PG_COUNT);
+        if (i >= first && i - first < count) return ampk_le32(e + AMPK_PG_KIND);
+    }
+    return 0;
+}
+
+/* Op record framing: a known opcode, reserved bytes zero, at most six operands, each operand's view id below the
+ * view count (the view slots past the operand count are not read), and no row mode n view in an op of a program
+ * other than STEP (Section 6.2). */
 static int check_op_records(const uint8_t *p, ampk_diag *d) {
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), no = ampk_le32(p + AMPK_P_OPS), nv = ampk_le32(p + AMPK_P_VIEWS);
-    const uint8_t *o0 = p + 16 + 16u * np + 32u * (uint64_t)nv;
+    const uint8_t *v0 = p + 16 + 16u * np, *o0 = v0 + 32u * (uint64_t)nv;
     for (uint32_t i = 0; i < no; i++) {
         const uint8_t *o = o0 + 64u * i;
         uint32_t opcode = ampk_le16(o + AMPK_O_OPCODE), n = o[AMPK_O_OPERANDS];
@@ -128,9 +140,11 @@ static int check_op_records(const uint8_t *p, ampk_diag *d) {
             ampk_le16(o + AMPK_O_RESERVED16) != 0) {
             return reject(d, AMPK_CHK_OP_RECORD, i);
         }
-        for (uint32_t s = 0; s < AMPK_OP_SLOTS; s++) {
+        uint32_t kind = op_program(p, i);
+        for (uint32_t s = 0; s < n; s++) {
             uint32_t vid = ampk_le32(o + AMPK_O_VIEWS + 4u * s);
-            if (s < n && vid >= nv) return reject(d, AMPK_CHK_OP_RECORD, i);
+            if (vid >= nv) return reject(d, AMPK_CHK_OP_RECORD, i);
+            if (kind != AMPK_PROG_STEP && ampk_le32(v0 + 32u * vid + AMPK_V_MODE) == AMPK_ROWS_N) return reject(d, AMPK_CHK_VIEW_ROWS, vid);
         }
     }
     return AMPK_OK;
@@ -247,6 +261,7 @@ int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *me
     d->check = AMPK_CHK_OK;
     d->where = 0;
     if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_PLAN] < 0 || pi->idx[AMPK_SEC_MEMPLAN] < 0 || tensors_len < 16 ||
+        meta32(pi, AMPK_M_BUFFER_COUNT) > AMPK_BUFFER_COUNT_MAX ||
         tensors_len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size ||
         tensors_len != 16u + 64u * (uint64_t)ampk_le32(tensors) + 16u * (uint64_t)ampk_le32(tensors + 4)) {
         return AMPK_ERR_ARG; /* not an accepted prefix and TENSORS section */
