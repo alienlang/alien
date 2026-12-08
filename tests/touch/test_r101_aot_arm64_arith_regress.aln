@@ -132,13 +132,49 @@
     (check (>= (count-smulh text 0 (/ (len text) 4) 0) 1)
            "(- (* 2^29 2^29) 1) must emit the overflow-checked multiply, not the folded constant 2^58")))
 
-;; Runs every R101 direct ARM64 AOT parity regression.
+;; True iff instruction word w appears anywhere in the text section.
+(def- has-word? ((text str) (i i64) (n i64) (w i64)) -> bool
+  (cond
+    ((>= i n) nil)
+    ((= (word-at text i) w) t)
+    (t (has-word? text (+ i 1) n w))))
+
+;; Empty `(or)` must emit AM_NIL (1) like bytecode LOAD_NIL/aot_c11/aot_wasm32, never AM_FALSE (9);
+;; empty `(and)` emits AM_TRUE (17); make-effect keeps full 64-bit signed x1 kind without 32-bit truncation.
+(def- test-empty-or-and-effect () -> i64
+  (let* ((or-txt (compile-text (cat "(def init () -> bool (nilp (or)))\n"
+                                    "(def update ((s bool) (ev Event)) (cons s nil))\n"
+                                    "(def view ((s bool)) nil)\n")))
+         (or-n (/ (len or-txt) 4))
+         (and-txt (compile-text (cat "(def init () -> bool (= (and) t))\n"
+                                     "(def update ((s bool) (ev Event)) (cons s nil))\n"
+                                     "(def view ((s bool)) nil)\n")))
+         (and-n (/ (len and-txt) 4))
+         (eff-txt (compile-text (cat "(caps log)\n"
+                                     "(def mk ((k i64)) -> i64 (progn (make-effect k \"x\") 1))\n"
+                                     "(def init () -> i64 (mk 4294967298))\n"
+                                     "(def update ((s i64) (ev Event)) (cons s nil))\n"
+                                     "(def view ((s i64)) nil)\n")))
+         (eff-n (/ (len eff-txt) 4)))
+    (progn
+      (check (not (has-word? or-txt 0 or-n (enc/ins-movz 0 9 0)))
+             "empty (or) must not emit MOVZ X0, #9 (AM_FALSE)")
+      (check (has-word? or-txt 0 or-n (enc/ins-movz 0 1 0))
+             "empty (or) must emit MOVZ X0, #1 (AM_NIL)")
+      (check (has-word? and-txt 0 and-n (enc/ins-movz 0 17 0))
+             "empty (and) must emit MOVZ X0, #17 (AM_TRUE)")
+      (check (has-word? eff-txt 0 eff-n (enc/ins-asr3 1 1))
+             "make-effect must pass full 64-bit signed ASR X1, X1, #3 kind to am_rt_mk_effect")
+      0)))
+
+;; Runs every direct ARM64 AOT parity regression.
 (def main () -> i64 !io
   (progn
     (test-fold-range)
     (test-div-zero-stub)
     (test-emitted-mul)
-    (print (cat "[PASS] R101 direct ARM64 AOT parity: zero divisors trap AM_ERR_DIV_ZERO and out-of-range "
-                "literal products stay overflow-checked"))
+    (test-empty-or-and-effect)
+    (print (cat "[PASS] R101 direct ARM64 AOT parity: zero divisors trap AM_ERR_DIV_ZERO, out-of-range "
+                "literal products stay overflow-checked, and empty (or) emits AM_NIL"))
     (print "ALL_TESTS_PASSED")
     0))

@@ -937,6 +937,59 @@
                    "v8-js-forgiving-for-eof-tpl-unterminated-and-snapshot-safety" p)))
     p))
 
+;; Group 19: net_cache Cache-Control/TTL/eviction, __Host- explicit Path, saturating expiry, and pool-key CTL guards.
+(def test-net-cache-edge-cases ((p0 i64)) -> i64 !io
+  (let* ((orig (u/make-origin (vs/SCHEME-HTTPS) "https" "app.alien.dev" 443 nil))
+         (su (match (u/sec-url-parse "https://app.alien.dev/app" (u/url-default-policy))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; 1. no-store / private supersedes and evicts a pre-existing cached entry (zero stale hit & exact byte accounting).
+         (c1 (nc/http-cache-put (nc/http-cache-new 8 4096) orig "https://app.alien.dev/p" "text/html" 200 "text/html" "\"e1\"" "max-age=60" "OLD-DATA" 1000))
+         (c2 (nc/http-cache-put c1 orig "https://app.alien.dev/p" "text/html" 200 "text/html" "" "no-store" "SECRET" 2000))
+         (p (check (and (null (nc/http-cache-lookup c2 orig "https://app.alien.dev/p" "text/html" 3000))
+                        (null (nc/http-cache-lookup-stale c2 orig "https://app.alien.dev/p" "text/html"))
+                        (fx= (nc/httpcache-bytes c2) 0))
+                   "net-cache-no-store-evicts-existing-entry" p0))
+         ;; 2. Strict max-age parsing: rejects trailing garbage, takes minimum across duplicates, ignores quoted params,
+         ;;    and fails closed on mid-token or unterminated quotes (never hides subsequent no-store).
+         (c-uq (nc/http-cache-put c1 orig "https://app.alien.dev/p" "text/html" 200 "text/html" "" "max-age=600, ext=\"unterminated, no-store" "NEW" 2000))
+         (c-mq (nc/http-cache-put c1 orig "https://app.alien.dev/p" "text/html" 200 "text/html" "" "max-age=600, x=a\"b, no-store" "NEW" 2000))
+         (p (check (and (fx= (nc/http-cache-parse-max-age "max-age=60abc") 0)
+                        (fx= (nc/http-cache-parse-max-age "max-age=60, max-age=0") 0)
+                        (fx= (nc/http-cache-parse-max-age "max-age=60, max-age=15") 15)
+                        (fx= (nc/http-cache-parse-max-age "foo=\"x, max-age=3600\"") 0)
+                        (fx= (nc/http-cache-parse-max-age "foo=\"x, no-store\", max-age=30") 30)
+                        (not (nc/http-cache-has-no-store? "foo=\"x, no-store\", max-age=30"))
+                        (nc/http-cache-has-no-store? "max-age=600, x=a\"b, no-store")
+                        (nc/http-cache-has-no-store? "max-age=600, ext=\"unterminated, no-store")
+                        (fx= (nc/http-cache-parse-max-age "max-age=600, ext=\"unterminated, no-store") 0)
+                        (null (nc/http-cache-lookup c-uq orig "https://app.alien.dev/p" "text/html" 3000))
+                        (null (nc/http-cache-lookup c-mq orig "https://app.alien.dev/p" "text/html" 3000)))
+                   "net-cache-strict-max-age-and-quoted-params" p))
+         ;; 3. no-cache with ETag never serves fresh even on backwards clock skew; saturating expiry avoids 61-bit wrap.
+         (c-nc (nc/http-cache-put (nc/http-cache-new 8 4096) orig "https://app.alien.dev/nc" "text/html" 200 "text/html" "\"v1\"" "no-cache, max-age=60" "BODY" 5000))
+         (i61max 1152921504606846975)
+         (c-sat (nc/http-cache-put (nc/http-cache-new 8 4096) orig "https://app.alien.dev/hi" "text/html" 200 "text/html" "" "max-age=10" "HI" (fx- i61max 100)))
+         (p (check (and (null (nc/http-cache-lookup c-nc orig "https://app.alien.dev/nc" "text/html" 4999))
+                        (not (null (nc/http-cache-lookup-stale c-nc orig "https://app.alien.dev/nc" "text/html")))
+                        (not (null (nc/http-cache-lookup c-sat orig "https://app.alien.dev/hi" "text/html" (fx- i61max 50)))))
+                   "net-cache-no-cache-skew-and-saturating-expiry" p))
+         ;; 4. Cookie TTL saturates at I61_MAX (never wraps negative into immortal session cookie) and __Host- requires explicit Path=/ and no Domain=.
+         (j-sat (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "s=1; Secure; Path=/; Max-Age=10" (fx- i61max 100))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (p (check (and (equal (nc/cookie-jar-build-header-at j-sat orig su (fx- i61max 50)) "s=1")
+                        (equal (nc/cookie-jar-build-header-at j-sat orig su i61max) "")
+                        (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "__Host-x=1; Secure" 1000) ((res/Err _) t) (_ nil))
+                        (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "__Host-x=1; Secure; Path=/; Domain=" 1000) ((res/Err _) t) (_ nil))
+                        (match (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig su "__Host-x=1; Secure; Path =/" 1000) ((res/Ok _) t) (_ nil)))
+                   "net-cache-cookie-ttl-saturation-and-host-prefix-strict" p))
+         ;; 5. pool-partition-key rejects all ASCII control bytes in host and forged origins.
+         (bad-orig (u/make-origin (vs/SCHEME-HTTPS) "https" (cat "a" (bytes-byte 0) "b") 443 nil))
+         (p (check (and (null (nc/pool-partition-key orig "h2" (cat "a" (bytes-byte 9) "b") 443))
+                        (null (nc/pool-partition-key orig "h2" (cat "a" (bytes-byte 127) "b") 443))
+                        (null (nc/pool-partition-key bad-orig "h2" "cdn.example" 443)))
+                   "net-cache-pool-key-rejects-ctl-and-bad-origin" p)))
+    p))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-css 0))
@@ -954,7 +1007,8 @@
          (p13 (test-r75-paint p12))
          (p14 (test-r75-js-f64 p13))
          (p16 (test-r116-pool-keys (test-r116-bipc p14)))
-         (p18 (test-v8-js-hardening (test-v8-bounds-and-layout p16))))
-    (if (< p18 0)
+         (p18 (test-v8-js-hardening (test-v8-bounds-and-layout p16)))
+         (p19 (test-net-cache-edge-cases p18)))
+    (if (< p19 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p18) "/" (str p18) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p19) "/" (str p19) " regression checks PASSED\n")) 0))))
