@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 14 structs | 50 effectful]
+// [Alien pure view (rust) | 96 fns, 17 structs | 62 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18,7 +18,9 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_pool {
-    // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close
+    // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close, httppoolreqopts, make-httppoolreqopts, httppoolreqopts-p, httppoolreqopts-deadline-ns, httppoolreqopts-max-header-bytes, httppoolreqopts-max-response-bytes, httppoolreqopts-no-reuse, http-pool-req-opts-default, httppoolrespex, make-httppoolrespex, httppoolrespex-p, httppoolrespex-status, httppoolrespex-header-list, httppoolrespex-head-bytes, httppoolrespex-body, httppoolerr, poolerrinvalid, poolerrtrust, poolerrconnect, poolerrtlsorconnect, poolerrreset, poolerrtimeout, poolerrheadtoolarge, poolerrbodytoolarge, poolerrprotocol, poolerrclosed, http-pool-request-pinned-ex
+
+    use result as res;
 
     use acr_net as net;
 
@@ -191,6 +193,19 @@ pub mod acr_http_pool {
                     }
                 }
             }
+        }
+    }
+
+    /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
+    /// (no monitor): whether a local pid names a live actor.
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
         }
     }
 
@@ -1109,9 +1124,9 @@ pub mod acr_http_pool {
     // !caps: (!io !actors !try)
     fn release_h2_core(st: PoolSt, origin: String, slot_id: i64, health: Symbol, now: i64) -> PoolSt {
         let o = al_map_get_or(poolst_origins(st), origin, empty_origin());
-        let res = h2_release_slot(originst_h2_slots(o), slot_id, health, poolst_closing(st), now, None);
-        let dead_cli = head(res);
-        let o1 = originst_with_h2_slots(o, tail(res));
+        let res_2 = h2_release_slot(originst_h2_slots(o), slot_id, health, poolst_closing(st), now, None);
+        let dead_cli = head(res_2);
+        let o1 = originst_with_h2_slots(o, tail(res_2));
         if (!dead_cli.is_none()) {
             close_h2_async(dead_cli);
         }
@@ -1496,12 +1511,12 @@ pub mod acr_http_pool {
                         vec![None, None, (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
                     } else {
                         let rem2 = ms_left(deadline_ns);
-                        let res = hc::read_http_response_cap(fd, first, method, (if (rem2 > 0) { rem2 } else { 1 }), 16, cap);
-                        let rm = head(res);
+                        let res_2 = hc::read_http_response_cap(fd, first, method, (if (rem2 > 0) { rem2 } else { 1 }), 16, cap);
+                        let rm = head(res_2);
                         if rm.is_none() {
                             vec![None, None, None]
                         } else {
-                            vec![resp_map_to_struct(rm, reused, None), tail(res), None]
+                            vec![resp_map_to_struct(rm, reused, None), tail(res_2), None]
                         }
                     }
                 }
@@ -1995,8 +2010,8 @@ pub mod acr_http_pool {
     // !caps: (!io !fs-ro !actors !try)
     fn run_h2_on_slot(pool: HttpPool, origin: String, tls_p: bool, host: String, auth: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, topts: HashMap<Symbol, String>, slot_id: i64, cli: h2::H2client, reused: bool, resumed: bool, can_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
         let coord = httppool_coord(pool);
-        let res = h2_request_until(cli, method, path, headers, body, deadline_ns);
-        let __xar_m = res;
+        let res_2 = h2_request_until(cli, method, path, headers, body, deadline_ns);
+        let __xar_m = res_2;
         if false {
             safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("ok"), None, me, tok));
             make_httppoolresp(status, hdrs, rbody, reused, resumed, "h2")
@@ -2285,6 +2300,421 @@ pub mod acr_http_pool {
             };
             send(httppool_tok_gen(pool), acr_http_pool::TokCmd::TokStop);
             ok
+        }
+    }
+
+    /// Options of http-pool-request-pinned-ex: absolute monotonic deadline (net/acr-monotonic-ns), wire head cap
+    /// (1..1 MiB, cumulative over interim heads), body cap (0 keeps 16 MiB) and no-reuse (fresh, closed after use).
+    pub struct HttpPoolReqOpts {
+        pub deadline_ns: i64,
+        pub max_header_bytes: i64,
+        pub max_response_bytes: i64,
+        pub no_reuse: bool,
+    }
+
+    pub fn make_httppoolreqopts(deadline_ns: i64, max_header_bytes: i64, max_response_bytes: i64, no_reuse: bool) -> HttpPoolReqOpts {
+        HttpPoolReqOpts { deadline_ns, max_header_bytes, max_response_bytes, no_reuse }
+    }
+
+    /// Typed pinned response: status, raw header lines in wire order, the final head's raw byte count and the body.
+    pub struct HttpPoolRespEx {
+        pub status: i64,
+        pub header_list: Vec<(String, String)>,
+        pub head_bytes: i64,
+        pub body: String,
+    }
+
+    pub fn make_httppoolrespex(status: i64, header_list: Vec<(String, String)>, head_bytes: i64, body: String) -> HttpPoolRespEx {
+        HttpPoolRespEx { status, header_list, head_bytes, body }
+    }
+
+    /// Typed pinned failure. PoolErrTrust is a pre-I/O TLS policy refusal; PoolErrTlsOrConnect is every nil of the
+    /// crypto-owned TLS connector (never retried); only plaintext dials report the retryable PoolErrConnect.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum HttpPoolErr {
+        PoolErrInvalid(String),
+        PoolErrTrust,
+        PoolErrConnect,
+        PoolErrTlsOrConnect,
+        PoolErrReset,
+        PoolErrTimeout,
+        PoolErrHeadTooLarge,
+        PoolErrBodyTooLarge,
+        PoolErrProtocol(String),
+        PoolErrClosed,
+    }
+
+    /// Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+    // !caps: !io
+    pub fn http_pool_req_opts_default(timeout_ms: i64) -> HttpPoolReqOpts {
+        make_httppoolreqopts(
+            al_wrap((net::acr_monotonic_ns() + al_wrap(((if (timeout_ms > 0) { timeout_ms } else { 10000 }) * 1000000)))),
+            65536,
+            16777216,
+            None
+        )
+    }
+
+    /// HttpPoolErr of a failed -ex read outcome.
+    // local
+    fn read_err(r: hc::Httpreadex) -> HttpPoolErr {
+        let tg = hc::httpreadex_tag(r);
+        if al_eq(tg, sym("timeout")) {
+            acr_http_pool::HttpPoolErr::PoolErrTimeout
+        } else if al_eq(tg, sym("head-too-large")) {
+            acr_http_pool::HttpPoolErr::PoolErrHeadTooLarge
+        } else if al_eq(tg, sym("body-too-large")) {
+            acr_http_pool::HttpPoolErr::PoolErrBodyTooLarge
+        } else if al_eq(tg, sym("closed")) {
+            acr_http_pool::HttpPoolErr::PoolErrClosed
+        } else if (al_eq(tg, sym("reset")) || al_eq(tg, sym("reset0"))) {
+            acr_http_pool::HttpPoolErr::PoolErrReset
+        } else {
+            acr_http_pool::HttpPoolErr::PoolErrProtocol(hc::httpreadex_why(r))
+        }
+    }
+
+    /// Write wire[i..] to fd in slices of at most 16 KiB, the deadline checked before each slice: t iff all were sent.
+    // local
+    // !caps: !io
+    fn write_slices_dl(fd: i64, wire: String, i: i64, dl: i64) -> bool {
+        if (i >= wire.len()) {
+            true
+        } else {
+            let left = ms_left(dl);
+            let j = (if (al_wrap((i + 16384)) < wire.len()) { al_wrap((i + 16384)) } else { wire.len() });
+            let nw = if (left <= 0) {
+                None
+            } else {
+                net::acr_tcp_write_opt(
+                    fd,
+                    (&wire[i..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    left
+                )
+            };
+            if ((!nw.is_none()) && (nw == al_wrap((j - i)))) {
+                write_slices_dl(fd, wire, j, dl)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Outcome of a failed request write on src: 'reset0 (no response byte arrived) or 'timeout.
+    // local
+    // !caps: !io
+    fn write_fail(src: hp::Dlsrc, dl: i64) -> hc::Httpreadex {
+        hc::make_httpreadex(
+            (if (ms_left(dl) <= 0) { sym("timeout") } else { sym("reset0") }),
+            "write failed",
+            None,
+            "",
+            src
+        )
+    }
+
+    /// One request and response on src before dl.
+    // local
+    // !caps: !io
+    fn exchange_ex(src: hp::Dlsrc, wire: String, method: String, dl: i64, mh: i64, mb: i64) -> hc::Httpreadex {
+        let __xar_m = src;
+        if false {
+            if al_truthy(&(write_slices_dl(fd, wire, 0, dl))) {
+                hc::read_http_response_ex(src, "", method, dl, mh, mb)
+            } else {
+                write_fail(src, dl)
+            }
+        } else if false {
+            let c2 = (if (ms_left(dl) <= 0) { None } else { tls::acr_tls_write(c, wire) });
+            if c2.is_none() {
+                write_fail(src, dl)
+            } else {
+                hc::tls_read_http_response_ex(c2, "", method, dl, mh, mb)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Close the connection of src (TLS close_notify best effort).
+    // local
+    // !caps: (!io !try)
+    fn close_src(src: hp::Dlsrc) -> bool {
+        let __xar_m = src;
+        if false {
+            net::acr_tcp_close(fd)
+        } else if false {
+            let _ = xa_try(
+                (|| -> bool {
+                    tls::acr_tls_close(c)
+                })
+            );
+            true
+        } else {
+            None
+        }
+    }
+
+    /// Return src to the idle set when keep, else close it, then release the checkout slot (with any TLS ticket).
+    // local
+    // !caps: (!io !actors !try)
+    fn release_ex(coord: Pid<PoolCmd>, origin: String, src: hp::Dlsrc, keep: bool, connected: bool, resumed: bool, tkt: String, idle_ns: i64, me: Pid<PoolReply>, tok: i64) -> bool {
+        let exp = al_wrap((net::acr_monotonic_ns() + idle_ns));
+        let ic: Option<IdleConn> = if al_truthy(&(keep)) {
+            {
+                let __xar_m = src;
+                if false {
+                    acr_http_pool::IdleConn::IdleTcp(fd, exp)
+                } else if false {
+                    acr_http_pool::IdleConn::IdleTls(c, exp)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if ic.is_none() {
+            close_src(src);
+        }
+        send_release_h1(coord, origin, ic, connected, resumed, None, tkt, me, tok)
+    }
+
+    /// Typed result of a finished exchange, releasing its connection (pooled only when ok, keep-alive and reusable); a
+    /// no-reuse exchange stores no TLS session ticket, so no-reuse callers never share resumption state.
+    // local
+    // !caps: (!io !actors !try)
+    fn finish_ex(coord: Pid<PoolCmd>, origin: String, r: hc::Httpreadex, reuse: bool, connected: bool, resumed: bool, tkt0: String, idle_ns: i64, me: Pid<PoolReply>, tok: i64) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
+        let src = hc::httpreadex_src(r);
+        let rp = hc::httpreadex_resp(r);
+        let tkt = if (!al_truthy(&(reuse))) {
+            ""
+        } else {
+            {
+                let __xar_m = src;
+                if false {
+                    let t1 = tls::acr_tls_take_ticket(c);
+                    if (t1.len() > 0) {
+                        t1
+                    } else {
+                        tkt0
+                    }
+                } else {
+                    tkt0
+                }
+            }
+        };
+        release_ex(coord, origin, src, if al_truthy(&(reuse)) {
+            (if (!rp.is_none()) { hc::httprespex_keep_alive(rp) } else { None })
+        } else {
+            None
+        }, connected, resumed, tkt, idle_ns, me, tok);
+        if rp.is_none() {
+            res::err(read_err(r))
+        } else {
+            res::ok(
+                make_httppoolrespex(
+                    hc::httprespex_status(rp),
+                    hc::httprespex_header_list(rp),
+                    hc::httprespex_head_bytes(rp),
+                    hc::httprespex_body(rp)
+                )
+            )
+        }
+    }
+
+    /// Fresh connection and exchange: http dials under the deadline (nil is PoolErrConnect); https gives the TLS
+    /// connector min(remaining, 15 s) as 'timeout-ms, and every nil it returns is PoolErrTlsOrConnect. A no-reuse
+    /// request never offers a cached PSK ticket.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn fresh_ex(coord: Pid<PoolCmd>, origin: String, https_p: bool, ip: String, port: i64, topts: HashMap<Symbol, String>, tkt: String, wire: String, method: String, o: HttpPoolReqOpts, mb: i64, idle_ns: i64, me: Pid<PoolReply>, tok: i64) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
+        let dl = httppoolreqopts_deadline_ns(o);
+        let ms = ms_left(dl);
+        let mh = httppoolreqopts_max_header_bytes(o);
+        let src: Option<hp::Dlsrc> = (if (ms <= 0) { None } else { (if (!al_truthy(&(https_p))) { {
+            let fd = net::acr_tcp_connect_opt(ip, port, ms);
+            if fd.is_none() {
+                None
+            } else {
+                hp::dlfd(fd)
+            }
+        } } else { {
+            let conn = hc::tls_connect_safe(
+                ip,
+                port,
+                al_map_get_or(topts, sym("sni"), ip),
+                map_put(build_tls_opts(topts, None, (if al_truthy(&(httppoolreqopts_no_reuse(o))) { "" } else { tkt }), "http/1.1"), sym("timeout-ms"), (if (ms < 15000) { ms } else { 15000 }).to_string())
+            );
+            if conn.is_none() {
+                None
+            } else {
+                hp::dltls(conn)
+            }
+        } }) });
+        if src.is_none() {
+            send_release_h1(coord, origin, None, None, None, None, "", me, tok);
+            res::err((if (ms <= 0) { acr_http_pool::HttpPoolErr::PoolErrTimeout } else { (if al_truthy(&(https_p)) { acr_http_pool::HttpPoolErr::PoolErrTlsOrConnect } else { (if (ms_left(dl) <= 0) { acr_http_pool::HttpPoolErr::PoolErrTimeout } else { acr_http_pool::HttpPoolErr::PoolErrConnect }) }) }))
+        } else {
+            finish_ex(coord, origin, exchange_ex(src, wire, method, dl, mh, mb), (!al_truthy(&(httppoolreqopts_no_reuse(o)))), true, {
+                let __xar_m = src;
+                if false {
+                    tls::acr_tls_resumed(c)
+                } else {
+                    None
+                }
+            }, "", idle_ns, me, tok)
+        }
+    }
+
+    /// Exchange on a pooled connection; a 0-byte stale keep-alive EOF or reset of an idempotent request is retried once
+    /// on a fresh connection under the same deadline and checkout slot.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn reused_ex(coord: Pid<PoolCmd>, origin: String, https_p: bool, ip: String, port: i64, topts: HashMap<Symbol, String>, tkt: String, src: hp::Dlsrc, wire: String, method: String, o: HttpPoolReqOpts, mb: i64, idle_ns: i64, me: Pid<PoolReply>, tok: i64) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
+        let dl = httppoolreqopts_deadline_ns(o);
+        let r = exchange_ex(src, wire, method, dl, httppoolreqopts_max_header_bytes(o), mb);
+        let tg = hc::httpreadex_tag(r);
+        if ((al_eq(tg, sym("closed")) || al_eq(tg, sym("reset0"))) &&
+            al_truthy(&(idempotent_method_p(method))) &&
+            (ms_left(dl) > 0)) {
+            close_src(hc::httpreadex_src(r));
+            fresh_ex(coord, origin, https_p, ip, port, topts, tkt, wire, method, o, mb, idle_ns, me, tok)
+        } else {
+            finish_ex(coord, origin, r, true, None, None, tkt, idle_ns, me, tok)
+        }
+    }
+
+    /// Checkout under the absolute deadline (a timed-out wait is withdrawn by token and a late grant fenced) and dispatch.
+    /// A closed pool (token allocator or coordinator gone) answers PoolErrClosed at once, before the deadline check.
+    // local
+    // !caps: (!io !fs-ro !actors !try)
+    fn pinned_ex_run(pool: HttpPool, origin: String, https_p: bool, ip: String, port: i64, topts: HashMap<Symbol, String>, wire: String, method: String, o: HttpPoolReqOpts, mb: i64) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
+        let coord = httppool_coord(pool);
+        let idle_ns = al_wrap((httppoolopts_max_idle_ms(httppool_opts(pool)) * 1000000));
+        let live = if al_truthy(&(__acr_rt_pid_alive(httppool_tok_gen(pool)))) {
+            __acr_rt_pid_alive(coord)
+        } else {
+            None
+        };
+        let tok = (if al_truthy(&(live)) { next_tok(pool) } else { -1 });
+        let w_ms = ms_left(httppoolreqopts_deadline_ns(o));
+        let me: Pid<PoolReply> = self_();
+        if ((tok < 0) ||
+            (w_ms <= 0) ||
+            (!(al_truthy(&(safe_send(coord, acr_http_pool::PoolCmd::PoolCheckout(origin, None, me, tok))))))) {
+            res::err(
+                if ((tok < 0) || (w_ms > 0)) {
+                    acr_http_pool::HttpPoolErr::PoolErrClosed
+                } else {
+                    acr_http_pool::HttpPoolErr::PoolErrTimeout
+                }
+            )
+        } else {
+            match {
+        let __xar_msg = recv_timeout(w_ms); // recv-match
+        match __xar_msg {
+            None => {
+                safe_send(coord, acr_http_pool::PoolCmd::PoolWaitCancel(origin, None, me, tok));
+                drain_cancel_h1(coord, origin, idle_ns, me, tok);
+                acr_http_pool::PoolReply::CheckoutDenied(tok, "checkout timeout")
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_http_pool::PoolReply::CheckoutTcp(t0, fd) if (t0 == tok) => {
+                        acr_http_pool::PoolReply::CheckoutTcp(t0, fd)
+                    }
+                    acr_http_pool::PoolReply::CheckoutTls(t0, c, tkt) if (t0 == tok) => {
+                        acr_http_pool::PoolReply::CheckoutTls(t0, c, tkt)
+                    }
+                    acr_http_pool::PoolReply::CheckoutFresh(t0, tkt) if (t0 == tok) => {
+                        acr_http_pool::PoolReply::CheckoutFresh(t0, tkt)
+                    }
+                    acr_http_pool::PoolReply::CheckoutDenied(t0, r) if (t0 == tok) => {
+                        acr_http_pool::PoolReply::CheckoutDenied(t0, r)
+                    }
+                    _ => None
+                }
+            }
+        }
+    } {
+                acr_http_pool::PoolReply::CheckoutFresh(_, tkt) => {
+                    fresh_ex(coord, origin, https_p, ip, port, topts, tkt, wire, method, o, mb, idle_ns, me, tok)
+                }
+                acr_http_pool::PoolReply::CheckoutTcp(_, fd) => {
+                    reused_ex(coord, origin, https_p, ip, port, topts, "", hp::dlfd(fd), wire, method, o, mb, idle_ns, me, tok)
+                }
+                acr_http_pool::PoolReply::CheckoutTls(_, c, tkt) => {
+                    reused_ex(coord, origin, https_p, ip, port, topts, tkt, hp::dltls(c), wire, method, o, mb, idle_ns, me, tok)
+                }
+                acr_http_pool::PoolReply::CheckoutDenied(_, r) => {
+                    res::err(
+                        if (r == "checkout timeout") {
+                            acr_http_pool::HttpPoolErr::PoolErrTimeout
+                        } else {
+                            acr_http_pool::HttpPoolErr::PoolErrClosed
+                        }
+                    )
+                }
+                _ => {
+                    res::err(acr_http_pool::HttpPoolErr::PoolErrClosed)
+                }
+            }
+        }
+    }
+
+    /// http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
+    /// "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
+    /// writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+    /// With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn http_pool_request_pinned_ex(pool: HttpPool, scheme: String, d: HttpPoolDial, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, o: HttpPoolReqOpts) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
+        let code = http_pool_dial_error(pool, scheme, d, port);
+        let req_path = (if (path.len() > 0) { path } else { "/" });
+        let mh = httppoolreqopts_max_header_bytes(o);
+        let mb0 = httppoolreqopts_max_response_bytes(o);
+        let cap0 = httppooldial_max_response_bytes(d);
+        let mb = {
+            let a = (if (mb0 > 0) { mb0 } else { 16777216 });
+            if ((cap0 > 0) && (cap0 < a)) {
+                cap0
+            } else {
+                a
+            }
+        };
+        if ((code == "ERR_POOL_SNI") ||
+            (code == "ERR_POOL_TLS_INSECURE") ||
+            (code == "ERR_POOL_TLS_TRUST")) {
+            res::err(acr_http_pool::HttpPoolErr::PoolErrTrust)
+        } else if (!(code == "")) {
+            res::err(acr_http_pool::HttpPoolErr::PoolErrInvalid(code))
+        } else if (!((scheme == "http") || (scheme == "https"))) {
+            res::err(acr_http_pool::HttpPoolErr::PoolErrInvalid("ERR_POOL_SCHEME"))
+        } else if (!(al_truthy(&(hp::http_token_range_p(method, 0, method.len()))) &&
+            (!(method == "CONNECT")) &&
+            al_truthy(&(hp::wire_atom_p(req_path))))) {
+            res::err(acr_http_pool::HttpPoolErr::PoolErrInvalid("ERR_POOL_REQUEST"))
+        } else if ((mh < 64) || (mh > 1048576) || (mb0 < 0) || (mb0 > 1073741824) || (mb > 1073741824)) {
+            res::err(acr_http_pool::HttpPoolErr::PoolErrInvalid("ERR_POOL_LIMIT"))
+        } else if (ms_left(httppoolreqopts_deadline_ns(o)) <= 0) {
+            res::err(acr_http_pool::HttpPoolErr::PoolErrTimeout)
+        } else {
+            let auth = httppooldial_authority(d);
+            let ip = httppooldial_dial_ip(d);
+            let to = map_del(build_tls_opts(httppoolopts_tls_opts(httppool_opts(pool)), httppooldial_tls_opts(d), "", ""), sym("session-ticket"));
+            let topts = map_put(to, sym("sni"), head(hc::http_authority_split(auth)));
+            let nr = httppoolreqopts_no_reuse(o);
+            let origin = concat(dial_origin_key(scheme, ip, port, auth, httppooldial_partition_key(d), topts, mb), (if al_truthy(&(nr)) { "#no-reuse" } else { "#ex" }));
+            let wire = hc::format_http_request_wire(
+                ip,
+                port,
+                method,
+                req_path,
+                map_put(strip_host_headers(headers, map_keys(headers), HashMap::new()), "Host", auth),
+                body,
+                (!al_truthy(&(nr)))
+            );
+            pinned_ex_run(pool, origin, (scheme == "https"), ip, port, topts, wire, method, o, mb)
         }
     }
 

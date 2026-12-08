@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 110 fns, 2 structs | 22 effectful]
+// [Alien pure view (rust) | 122 fns, 4 structs | 32 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_parse {
-    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
 
     use acr_net as net;
 
@@ -1677,6 +1677,268 @@ pub mod acr_http_parse {
                 } else {
                     tls_read_until_eof_loop(c1, max_body, timeout_ms, al_wrap((total + d1.len())), cons(d1, chunks))
                 }
+            }
+        }
+    }
+
+    /// A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum DlSrc {
+        DlFd(i64),
+        DlTls(tls::Tlsconnection),
+    }
+
+    /// -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+    /// 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+    pub struct DlRes {
+        pub tag: Symbol,
+        pub data: String,
+        pub rest: String,
+        pub src: DlSrc,
+    }
+
+    pub fn make_dlres(tag: Symbol, data: String, rest: String, src: DlSrc) -> DlRes {
+        DlRes { tag, data, rest, src }
+    }
+
+    /// Milliseconds left before the monotonic deadline dl-ns (0 once it passed).
+    // !caps: !io
+    pub fn dl_left_ms(dl_ns: i64) -> i64 {
+        let rem = al_wrap((dl_ns - net::acr_monotonic_ns()));
+        if (rem <= 0) {
+            0
+        } else {
+            al_wrap(al_div(al_wrap((rem + 999999)), 1000000))
+        }
+    }
+
+    /// One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
+    /// trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
+    /// read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
+    /// at any w, and only a slice that ran out with time still left is retried.
+    // local
+    // !caps: !io
+    fn dl_read(s: DlSrc, want: i64, dl: i64) -> (Symbol, DlSrc, String) {
+        let left = dl_left_ms(dl);
+        let w = (if (left > 1000) { 1000 } else { left });
+        let slack = (if (w < 40) { al_wrap(al_div(al_wrap((w + 1)), 2)) } else { 20 });
+        let t0 = net::acr_monotonic_ns();
+        let r: Option<(DlSrc, String)> = if (left <= 0) {
+            None
+        } else {
+            {
+                match s {
+                    acr_http_parse::DlSrc::DlFd(fd) => {
+                        let c = net::acr_tcp_read_opt(fd, want, w);
+                        if c.is_none() {
+                            None
+                        } else {
+                            cons(s, c)
+                        }
+                    }
+                    acr_http_parse::DlSrc::DlTls(c) => {
+                        let rd = tls_read_chunk(c, w);
+                        if rd.is_none() {
+                            None
+                        } else {
+                            cons(acr_http_parse::DlSrc::DlTls(head(rd)), tail(rd))
+                        }
+                    }
+                }
+            }
+        };
+        if (!r.is_none()) {
+            vec![sym("ok"), head(r), tail(r)]
+        } else if (left <= 0) {
+            vec![sym("timeout"), s, ""]
+        } else if (al_wrap((net::acr_monotonic_ns() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000))) {
+            vec![sym("err"), s, ""]
+        } else if (dl_left_ms(dl) <= 0) {
+            vec![sym("timeout"), s, ""]
+        } else {
+            dl_read(s, want, dl)
+        }
+    }
+
+    /// DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
+    // local
+    fn dl_fail(rd: (Symbol, DlSrc, String), err_tag: Symbol) -> DlRes {
+        make_dlres(
+            (if al_eq(al_at(rd, 0), sym("timeout")) { sym("timeout") } else { err_tag }),
+            "read failed",
+            "",
+            al_at(rd, 1)
+        )
+    }
+
+    /// Joined reversed pieces.
+    // local
+    fn dl_join(parts: Vec<String>) -> String {
+        if tail(parts).is_none() {
+            if parts.is_none() {
+                ""
+            } else {
+                head(parts)
+            }
+        } else {
+            bytes_concat(reverse(parts))
+        }
+    }
+
+    /// Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+    /// 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+    // !caps: !io
+    pub fn read_header_range_dl(s: DlSrc, buf: String, delim: String, cap: i64, dl: i64) -> DlRes {
+        let k = string_find(buf, delim, 0);
+        if (k > cap) {
+            make_dlres(sym("too-large"), "head too large", "", s)
+        } else if (k >= 0) {
+            make_dlres(
+                sym("ok"),
+                (&buf[0..k] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&buf[al_wrap((k + delim.len()))..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                s
+            )
+        } else if (buf.len() >= al_wrap((cap + delim.len()))) {
+            make_dlres(sym("too-large"), "head too large", "", s)
+        } else {
+            delim_dl_loop(s, (if (buf == "") { None } else { vec![buf] }), buf.len(), tls_tail(buf, al_wrap((delim.len() - 1))), delim, cap, dl)
+        }
+    }
+
+    /// Gather loop of read-header-range-dl: searches only each new read and the tail before it.
+    // local
+    // !caps: !io
+    fn delim_dl_loop(s: DlSrc, parts: Vec<String>, total: i64, tail_2: String, delim: String, cap: i64, dl: i64) -> DlRes {
+        let rd = dl_read(s, 4096, dl);
+        if (!(al_eq(al_at(rd, 0), sym("ok")))) {
+            dl_fail(rd, (if (total == 0) { sym("err") } else { sym("err-partial") }))
+        } else if ((al_at(rd, 2)).len() == 0) {
+            make_dlres((if (total == 0) { sym("eof") } else { sym("eof-partial") }), "eof", "", al_at(rd, 1))
+        } else {
+            let d = al_at(rd, 2);
+            let probe = concat(tail_2, d);
+            let k = string_find(probe, delim, 0);
+            let n = al_wrap((total + d.len()));
+            if (k >= 0) {
+                read_header_range_dl(al_at(rd, 1), dl_join(cons(d, parts)), delim, cap, dl)
+            } else if (n >= al_wrap((cap + delim.len()))) {
+                make_dlres(sym("too-large"), "head too large", "", al_at(rd, 1))
+            } else {
+                delim_dl_loop(al_at(rd, 1), cons(d, parts), n, tls_tail(probe, al_wrap((delim.len() - 1))), delim, cap, dl)
+            }
+        }
+    }
+
+    /// Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+    // !caps: !io
+    pub fn read_exact_loop_dl(s: DlSrc, buf: String, want: i64, dl: i64) -> DlRes {
+        if (buf.len() >= want) {
+            make_dlres(
+                sym("ok"),
+                (&buf[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&buf[want..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                s
+            )
+        } else {
+            exact_dl_loop(s, vec![buf], buf.len(), want, dl)
+        }
+    }
+
+    /// Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
+    // local
+    // !caps: !io
+    fn exact_dl_loop(s: DlSrc, parts: Vec<String>, got: i64, want: i64, dl: i64) -> DlRes {
+        if (got >= want) {
+            read_exact_loop_dl(s, dl_join(parts), want, dl)
+        } else {
+            let rd = dl_read(s, (if (al_wrap((want - got)) < 16384) { al_wrap((want - got)) } else { 16384 }), dl);
+            if (!(al_eq(al_at(rd, 0), sym("ok")))) {
+                dl_fail(rd, sym("err-partial"))
+            } else if ((al_at(rd, 2)).len() == 0) {
+                make_dlres(sym("eof-partial"), "eof in body", "", al_at(rd, 1))
+            } else {
+                exact_dl_loop(al_at(rd, 1), cons(al_at(rd, 2), parts), al_wrap((got + (al_at(rd, 2)).len())), want, dl)
+            }
+        }
+    }
+
+    /// One CRLF-terminated line of at most max-line bytes before dl.
+    // !caps: !io
+    pub fn read_line_crlf_dl(s: DlSrc, buf: String, max_line: i64, dl: i64) -> DlRes {
+        let r = read_header_range_dl(s, buf, "\r\n", max_line, dl);
+        if al_eq(dlres_tag(r), sym("too-large")) {
+            make_dlres(sym("bad"), "line too long", "", dlres_src(r))
+        } else {
+            r
+        }
+    }
+
+    /// Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines).
+    // local
+    // !caps: !io
+    fn trailers_dl(s: DlSrc, buf: String, dl: i64, n: i64) -> DlRes {
+        let lr = read_line_crlf_dl(s, buf, 8192, dl);
+        if (!(al_eq(dlres_tag(lr), sym("ok")))) {
+            lr
+        } else if (dlres_data(lr).len() == 0) {
+            make_dlres(sym("ok"), "", dlres_rest(lr), dlres_src(lr))
+        } else if ((n <= 0) || (!al_truthy(&(trailer_line_ok_p(dlres_data(lr)))))) {
+            make_dlres(sym("bad"), "invalid trailer line", "", dlres_src(lr))
+        } else {
+            trailers_dl(dlres_src(lr), dlres_rest(lr), dl, al_wrap((n - 1)))
+        }
+    }
+
+    /// Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+    // !caps: !io
+    pub fn read_chunked_loop_dl(s: DlSrc, buf: String, max_body: i64, dl: i64, total: i64, parts: Vec<String>) -> DlRes {
+        let lr = read_line_crlf_dl(s, buf, 1024, dl);
+        if (!(al_eq(dlres_tag(lr), sym("ok")))) {
+            lr
+        } else {
+            let sz = parse_hex_int(dlres_data(lr));
+            let s1 = dlres_src(lr);
+            if (sz < 0) {
+                make_dlres(sym("bad"), "invalid chunk size", "", s1)
+            } else if (sz == 0) {
+                let tr = trailers_dl(s1, dlres_rest(lr), dl, 64);
+                if al_eq(dlres_tag(tr), sym("ok")) {
+                    make_dlres(sym("ok"), dl_join(parts), dlres_rest(tr), dlres_src(tr))
+                } else {
+                    tr
+                }
+            } else if (sz > al_wrap((max_body - total))) {
+                make_dlres(sym("too-large"), "chunked body too large", "", s1)
+            } else {
+                let br = read_exact_loop_dl(s1, dlres_rest(lr), al_wrap((sz + 2)), dl);
+                if (!(al_eq(dlres_tag(br), sym("ok")))) {
+                    br
+                } else if (!(al_truthy(&(string_eq_at(dlres_data(br), sz, "\r\n"))))) {
+                    make_dlres(sym("bad"), "missing chunk CRLF", "", dlres_src(br))
+                } else {
+                    read_chunked_loop_dl(dlres_src(br), dlres_rest(br), max_body, dl, al_wrap((total + sz)), cons(
+                        (&dlres_data(br)[0..sz] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        parts
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
+    // !caps: !io
+    pub fn read_until_eof_dl(s: DlSrc, parts: Vec<String>, total: i64, max_body: i64, dl: i64) -> DlRes {
+        if (total > max_body) {
+            make_dlres(sym("too-large"), "body too large", "", s)
+        } else {
+            let rd = dl_read(s, 16384, dl);
+            if (!(al_eq(al_at(rd, 0), sym("ok")))) {
+                dl_fail(rd, sym("err-partial"))
+            } else if ((al_at(rd, 2)).len() == 0) {
+                make_dlres(sym("ok"), dl_join(parts), "", al_at(rd, 1))
+            } else {
+                read_until_eof_dl(al_at(rd, 1), cons(al_at(rd, 2), parts), al_wrap((total + (al_at(rd, 2)).len())), max_body, dl)
             }
         }
     }

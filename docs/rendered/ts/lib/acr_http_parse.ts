@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 110 fns, 2 structs | 22 effectful]
+// [Alien pure view (ts) | 122 fns, 4 structs | 32 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -71,7 +71,7 @@ import * as tls from "./acr_tls";
 import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http_parse {
-  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
 
   /** Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list. */
   export type HttpHeaders = ReadonlyMap<string, string | readonly string[]>;
@@ -1812,6 +1812,257 @@ export namespace acr_http_parse {
         } else {
           return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, al_wrap((total + al_len(d1))), cons(d1, chunks));
         }
+      }
+    }
+  }
+
+  /** A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read. */
+  export type DlSrc = { tag: "DlFd"; fd: bigint } | { tag: "DlTls"; conn: tls.Tlsconnection };
+  export function DlFd(fd: bigint): DlSrc { return { tag: "DlFd", fd }; }
+  export function DlTls(conn: tls.Tlsconnection): DlSrc { return { tag: "DlTls", conn }; }
+
+  /**
+   * -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+   * 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+   */
+  export interface DlRes {
+    readonly tag: string;
+    readonly data: string;
+    readonly rest: string;
+    readonly src: DlSrc;
+  }
+
+  /** Milliseconds left before the monotonic deadline dl-ns (0 once it passed). */
+  /** @caps !io */
+  export function dlLeftMs(dlNs: bigint): bigint {
+    const rem = al_wrap((dlNs - net.acrMonotonicNs()));
+    if ((rem <= 0n)) {
+      return 0n;
+    } else {
+      return al_wrap(al_div(al_wrap((rem + 999999n)), 1000000n));
+    }
+  }
+
+  /**
+   * One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
+   * trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
+   * read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
+   * at any w, and only a slice that ran out with time still left is retried.
+   */
+  // local
+  /** @caps !io */
+  function dlRead(s: DlSrc, want: bigint, dl: bigint): [string, DlSrc, string] {
+    const left = dlLeftMs(dl);
+    const w = ((left > 1000n) ? 1000n : left);
+    const slack = ((w < 40n) ? al_wrap(al_div(al_wrap((w + 1n)), 2n)) : 20n);
+    const t0 = net.acrMonotonicNs();
+    const r: [DlSrc, string] | null = (
+      (left <= 0n)
+        ? null
+        : (() => {
+          const __xar_m = s;
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlFd")) {
+            const fd = __xar_m.fd;
+            const c = net.acrTcpReadOpt(fd, want, w);
+            if ((c === null)) {
+              return null;
+            } else {
+              return cons(s, c);
+            }
+          }
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlTls")) {
+            const c = __xar_m.conn;
+            const rd = tlsReadChunk(c, w);
+            if ((rd === null)) {
+              return null;
+            } else {
+              return cons(DlTls(head(rd)), tail(rd));
+            }
+          }
+          return null;
+        })()
+    );
+    if ((!(r === null))) {
+      return [sym("ok"), head(r), tail(r)];
+    } else if ((left <= 0n)) {
+      return [sym("timeout"), s, ""];
+    } else if ((al_wrap((net.acrMonotonicNs() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000n)))) {
+      return [sym("err"), s, ""];
+    } else if ((dlLeftMs(dl) <= 0n)) {
+      return [sym("timeout"), s, ""];
+    } else {
+      return dlRead(s, want, dl);
+    }
+  }
+
+  /** DlRes for a failed dl-read: 'timeout, or err-tag for any other failure. */
+  // local
+  function dlFail(rd: [string, DlSrc, string], errTag: string): DlRes {
+    return makeDlres(
+      (al_eq(al_at(rd, 0n), sym("timeout")) ? sym("timeout") : errTag),
+      "read failed",
+      "",
+      al_at(rd, 1n)
+    );
+  }
+
+  /** Joined reversed pieces. */
+  // local
+  function dlJoin(parts: readonly string[]): string {
+    if ((tail(parts) === null)) {
+      if ((parts === null)) {
+        return "";
+      } else {
+        return head(parts);
+      }
+    } else {
+      return bytesConcat(reverse(parts));
+    }
+  }
+
+  /**
+   * Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+   * 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+   */
+  /** @caps !io */
+  export function readHeaderRangeDl(s: DlSrc, buf: string, delim: string, cap: bigint, dl: bigint): DlRes {
+    const k = stringFind(buf, delim, 0n);
+    if ((k > cap)) {
+      return makeDlres(sym("too-large"), "head too large", "", s);
+    } else if ((k >= 0n)) {
+      return makeDlres(sym("ok"), al_sub(buf, 0n, k), al_sub(buf, al_wrap((k + al_len(delim))), al_len(buf)), s);
+    } else if ((al_len(buf) >= al_wrap((cap + al_len(delim))))) {
+      return makeDlres(sym("too-large"), "head too large", "", s);
+    } else {
+      return delimDlLoop(s, (al_equal(buf, "") ? null : [buf]), al_len(buf), tlsTail(buf, al_wrap((al_len(delim) - 1n))), delim, cap, dl);
+    }
+  }
+
+  /** Gather loop of read-header-range-dl: searches only each new read and the tail before it. */
+  // local
+  /** @caps !io */
+  function delimDlLoop(s: DlSrc, parts: readonly string[], total: bigint, tail_2: string, delim: string, cap: bigint, dl: bigint): DlRes {
+    const rd = dlRead(s, 4096n, dl);
+    if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+      return dlFail(rd, ((total === 0n) ? sym("err") : sym("err-partial")));
+    } else if ((al_len(al_at(rd, 2n)) === 0n)) {
+      return makeDlres(((total === 0n) ? sym("eof") : sym("eof-partial")), "eof", "", al_at(rd, 1n));
+    } else {
+      const d = al_at(rd, 2n);
+      const probe = (tail_2 + d);
+      const k = stringFind(probe, delim, 0n);
+      const n = al_wrap((total + al_len(d)));
+      if ((k >= 0n)) {
+        return readHeaderRangeDl(al_at(rd, 1n), dlJoin(cons(d, parts)), delim, cap, dl);
+      } else if ((n >= al_wrap((cap + al_len(delim))))) {
+        return makeDlres(sym("too-large"), "head too large", "", al_at(rd, 1n));
+      } else {
+        return delimDlLoop(al_at(rd, 1n), cons(d, parts), n, tlsTail(probe, al_wrap((al_len(delim) - 1n))), delim, cap, dl);
+      }
+    }
+  }
+
+  /** Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial. */
+  /** @caps !io */
+  export function readExactLoopDl(s: DlSrc, buf: string, want: bigint, dl: bigint): DlRes {
+    if ((al_len(buf) >= want)) {
+      return makeDlres(sym("ok"), al_sub(buf, 0n, want), al_sub(buf, want, al_len(buf)), s);
+    } else {
+      return exactDlLoop(s, [buf], al_len(buf), want, dl);
+    }
+  }
+
+  /** Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying). */
+  // local
+  /** @caps !io */
+  function exactDlLoop(s: DlSrc, parts: readonly string[], got: bigint, want: bigint, dl: bigint): DlRes {
+    if ((got >= want)) {
+      return readExactLoopDl(s, dlJoin(parts), want, dl);
+    } else {
+      const rd = dlRead(s, ((al_wrap((want - got)) < 16384n) ? al_wrap((want - got)) : 16384n), dl);
+      if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+        return dlFail(rd, sym("err-partial"));
+      } else if ((al_len(al_at(rd, 2n)) === 0n)) {
+        return makeDlres(sym("eof-partial"), "eof in body", "", al_at(rd, 1n));
+      } else {
+        return exactDlLoop(al_at(rd, 1n), cons(al_at(rd, 2n), parts), al_wrap((got + al_len(al_at(rd, 2n)))), want, dl);
+      }
+    }
+  }
+
+  /** One CRLF-terminated line of at most max-line bytes before dl. */
+  /** @caps !io */
+  export function readLineCrlfDl(s: DlSrc, buf: string, maxLine: bigint, dl: bigint): DlRes {
+    const r = readHeaderRangeDl(s, buf, "\r\n", maxLine, dl);
+    if (al_eq(dlresTag(r), sym("too-large"))) {
+      return makeDlres(sym("bad"), "line too long", "", dlresSrc(r));
+    } else {
+      return r;
+    }
+  }
+
+  /** Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines). */
+  // local
+  /** @caps !io */
+  function trailersDl(s: DlSrc, buf: string, dl: bigint, n: bigint): DlRes {
+    const lr = readLineCrlfDl(s, buf, 8192n, dl);
+    if ((!(al_eq(dlresTag(lr), sym("ok"))))) {
+      return lr;
+    } else if ((al_len(dlresData(lr)) === 0n)) {
+      return makeDlres(sym("ok"), "", dlresRest(lr), dlresSrc(lr));
+    } else if (((n <= 0n) || (!al_truthy(trailerLineOkP(dlresData(lr)))))) {
+      return makeDlres(sym("bad"), "invalid trailer line", "", dlresSrc(lr));
+    } else {
+      return trailersDl(dlresSrc(lr), dlresRest(lr), dl, al_wrap((n - 1n)));
+    }
+  }
+
+  /** Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing). */
+  /** @caps !io */
+  export function readChunkedLoopDl(s: DlSrc, buf: string, maxBody: bigint, dl: bigint, total: bigint, parts: readonly string[]): DlRes {
+    const lr = readLineCrlfDl(s, buf, 1024n, dl);
+    if ((!(al_eq(dlresTag(lr), sym("ok"))))) {
+      return lr;
+    } else {
+      const sz = parseHexInt(dlresData(lr));
+      const s1 = dlresSrc(lr);
+      if ((sz < 0n)) {
+        return makeDlres(sym("bad"), "invalid chunk size", "", s1);
+      } else if ((sz === 0n)) {
+        const tr = trailersDl(s1, dlresRest(lr), dl, 64n);
+        if (al_eq(dlresTag(tr), sym("ok"))) {
+          return makeDlres(sym("ok"), dlJoin(parts), dlresRest(tr), dlresSrc(tr));
+        } else {
+          return tr;
+        }
+      } else if ((sz > al_wrap((maxBody - total)))) {
+        return makeDlres(sym("too-large"), "chunked body too large", "", s1);
+      } else {
+        const br = readExactLoopDl(s1, dlresRest(lr), al_wrap((sz + 2n)), dl);
+        if ((!(al_eq(dlresTag(br), sym("ok"))))) {
+          return br;
+        } else if ((!(al_truthy(stringEqAt(dlresData(br), sz, "\r\n"))))) {
+          return makeDlres(sym("bad"), "missing chunk CRLF", "", dlresSrc(br));
+        } else {
+          return readChunkedLoopDl(dlresSrc(br), dlresRest(br), maxBody, dl, al_wrap((total + sz)), cons(al_sub(dlresData(br), 0n, sz), parts));
+        }
+      }
+    }
+  }
+
+  /** Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl. */
+  /** @caps !io */
+  export function readUntilEofDl(s: DlSrc, parts: readonly string[], total: bigint, maxBody: bigint, dl: bigint): DlRes {
+    if ((total > maxBody)) {
+      return makeDlres(sym("too-large"), "body too large", "", s);
+    } else {
+      const rd = dlRead(s, 16384n, dl);
+      if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+        return dlFail(rd, sym("err-partial"));
+      } else if ((al_len(al_at(rd, 2n)) === 0n)) {
+        return makeDlres(sym("ok"), dlJoin(parts), "", al_at(rd, 1n));
+      } else {
+        return readUntilEofDl(al_at(rd, 1n), cons(al_at(rd, 2n), parts), al_wrap((total + al_len(al_at(rd, 2n)))), maxBody, dl);
       }
     }
   }
