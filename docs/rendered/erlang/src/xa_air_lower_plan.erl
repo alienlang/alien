@@ -1569,7 +1569,10 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
     end,
     RtyOk = (CalleeRty =:= xa_air_l_rcc_cur_rty(St0)),
     Tg = xa_air_l_tail_retguard_kind(St0),
-    Bm = xa_bor_utbl_bmask(Fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(St0), 5)),
+    Bm = xa_bor_utbl_bmask(
+        xa_air_l_dual_root(Fname, xa_air_l_st_fnsigs(St0)),
+        xa_air_l_nth_or_nil(xa_air_l_st_fbip(St0), 5)
+    ),
     Battrs = case (Bm > 0) of
         true -> [["bmask", Bm]];
         false -> nil

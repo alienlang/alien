@@ -272,8 +272,10 @@ function xaAirM4bTmplLinkAt(s, i, n) {
   }
 }
 
-/** Read the optional feature-precondition lines between link metadata and machine records. */
-// local
+/**
+ * Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+ * emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+ */
 function xaAirM4bTmplReadFpre(text, i, n, p) {
   if (((i >= n) || (!(al_truthy(stringEqAt(text, i, "(fpre ")))))) {
     return cons(i, p);

@@ -1,8 +1,9 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Wave-10 no-heap-regs functions on the cold-safepoint branch: a hot loop that keeps five values live across nogc calls
 ;; (r12/r13 unlocked) next to the same loop with a cold-block call (the generic u8-vec-ref slow path, a type error
-;; under xa-try). The cold call stays an ordinary call there, so the frame stays uncounted and r12/r13 stay unlocked;
-;; after the caught error the heap registers must be intact for the allocation that follows.
+;; under xa-try). That nogc cold call is a cold safepoint whose saves, and the spilled vals, use raw slots, so the frame
+;; stays uncounted and r12/r13 stay unlocked; after the caught error the heap registers must be intact for the
+;; allocation that follows.
 
 ;; Non-inlined recursive nogc helper called across the hot loops.
 (def w10c-step ((k i64) (x i64) (y i64)) -> i64

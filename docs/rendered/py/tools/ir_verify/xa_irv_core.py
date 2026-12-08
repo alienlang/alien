@@ -2044,7 +2044,8 @@ def xav_check_inst_operands_b(ins, fn_name: str, idx: int, op, alen: int):
         else:
             return (fn_name + "@" + str(idx) + ": invalid imul-rri operand")
     elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131):
-        if (al_num_eq(alen, 4) and
+        if ((al_num_eq(alen, 4) or
+                (al_num_eq(alen, 5) and (al_num_eq(op, 110) or al_num_eq(op, 125)) and al_equal(nth(4, ins), 0))) and
             al_truthy(xav_reg_ok_p(nth(1, ins))) and
             al_truthy(xav_reg_ok_p(nth(2, ins))) and
             al_truthy(xav_reg_ok_p(nth(3, ins)))):
