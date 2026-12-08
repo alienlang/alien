@@ -22,3 +22,4 @@ tests/ml_mobile/wasm_harness.js kernels,format
 lib/ml_mobile/ref_numerics.aln pure,kernels,fmt
 lib/ml_mobile/ampk_format.aln pure,format,fmt
 lib/ml_mobile/ampk_check.aln pure,format,fmt
+lib/ml_mobile/ampk_plan_check.aln pure,format,fmt
