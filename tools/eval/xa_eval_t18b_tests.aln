@@ -296,6 +296,22 @@
        (def f ((d (dyn Sub))) -> i64 0)"
       "Trait error: trait sub is not object safe: supertrait base is not object safe"
       (xae-make-env))
+    ;; O4 as the compiler checks it: an effect-parameterized supertrait is not object safe, and the reason names the
+    ;; transitive supertrait that fails, not the direct one above it.
+    (xae-assert-err-msg "t18b-dyn-o4-effect-super"
+      "(trait (Src s !e) (rd ((x s)) -> i64 !e))
+       (trait (Mid s) :super (Src s) (m1 ((x s)) -> i64))
+       (trait (Top s) :super (Mid s) (m2 ((x s)) -> i64))
+       (def f ((d (dyn Top))) -> i64 0)"
+      "Trait error: trait top is not object safe: supertrait src is not object safe"
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-dyn-o4-transitive-super"
+      "(trait (Bad s) (mk ((x s)) -> s))
+       (trait (Mid s) :super (Bad s) (m1 ((x s)) -> i64))
+       (trait (Top s) :super (Mid s) (m2 ((x s)) -> i64))
+       (def f ((d (dyn Top))) -> i64 0)"
+      "Trait error: trait top is not object safe: supertrait bad is not object safe"
+      (xae-make-env))
     (xae-assert-err-msg "t18b-dyn-unbound-assoc"
       "(trait (Seq s) (:type Elem) (seq-head ((xs s)) -> (? Elem)))
        (def f ((d (dyn Seq))) -> i64 0)"
