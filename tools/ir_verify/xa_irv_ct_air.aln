@@ -602,18 +602,33 @@
 (def xct-tc-val-slot-p ((off i64)) -> bool
   (and (fx= (fxand off 7) 0) (or (and (fx>= off 232) (fx< off 264)) (and (fx>= off 512) (fx< off 8704)))))
 
-;; Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-;; written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-;; join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-;; holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+;; True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+;; belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+(def xct-tc-in-block-p ((off i64) (w i64)) -> bool (and (fx>= off 0) (fx<= (fx+ off w) 131072)))
+
+;; Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+;; secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+;; address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+;; and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+;; A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+;; the plain-data words it may also reach the TCB (xca-tc-p).
+(def xct-tc-init-av ((off i64))
+  (xct-mk nil 0 0 nil nil (if (xav-tc-clean-p off 8) (xct-unk-rs) (put (xct-unk-rs) "tcb" t)) nil))
+
+;; Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+;; wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+;; the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+;; receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+;; the rounds converge, and records a violation: in the final round the map holds every store of the converged
+;; analysis, so such a read is a genuinely unwritten slot (fail closed).
 (def xct-tc-load ((c xai-cfg-map) (off i64) (where str))
   (let ((v (get (get c "gs") off)))
     (cond
-      ((not (null v)) (values c v))
+      ((not (null v)) (values c (xct-join v (xct-tc-init-av off))))
       ((xct-tc-val-slot-p off)
        (values (xct-viol c (cat where ": read of thread-context value slot " (str off) " that no analyzed code writes (fail closed)"))
                (xct-mk nil 7 0 nil t nil nil)))
-      (t (values c (xct-pub))))))
+      (t (values c (xct-tc-init-av off))))))
 
 ;; Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
 ;; unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
@@ -815,13 +830,25 @@
       ((equal kind "sbpush")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "buffer pointer passed to " name) where) a1 name where)))
          (values (xct-rg-write-loop c1 (xct-base-ids a0) 24 (xct-s a1) nil) a0)))
-      (t
-       (let ((c1 (xct-need-pub c a0 (cat "buffer pointer passed to " name) where)))
-         (bind (ms mfx) (xct-rg-read-meta c1 (xct-base-ids a0))
-           (bind (cs cfx) (xct-rg-read-loop c1 (xct-base-ids a0) 24 nil t)
-             (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret buffer length passed to " name " (length-dependent copy)")) c1)
-                                 site ms cs nil "str")
-                     (xct-ptr-av site "str")))))))))
+      (t (xct-rt-sbstr c name a0 site where)))))
+
+;; CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+;; the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+;; consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+;; last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+;; (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+;; consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+(def xct-rt-sbstr ((c xai-cfg-map) (name str) a0 (site str) (where str))
+  (let* ((c1 (xct-need-pub c a0 (cat "buffer pointer passed to " name) where))
+         (ids (xct-base-ids a0))
+         (fb (equal name "rt_fbip_strbuf_to_str")))
+    (bind (ms mfx) (xct-rg-read-meta c1 ids)
+      (bind (cs cfx) (xct-rg-read-loop c1 ids 24 nil t)
+        (let* ((c2 (if ms (xct-viol c1 (cat where ": secret buffer length passed to " name " (length-dependent copy)")) c1))
+               (c3 (if fb (xct-rg-write-loop (xct-rg-write-loop c2 ids 8 ms t) ids 24 cs nil) c2))
+               (sv (xct-ptr-av site "str")))
+          (values (xct-rg-put c3 site ms cs nil "str")
+                  (if fb (xct-with-rs sv (xct-rs-union (xct-rs sv) (xct-mem-rs a0)) nil) sv)))))))
 
 ;; CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
 ;; the substring bounds must be public (they fix every branch, copy length and allocation); the bytes are copied with

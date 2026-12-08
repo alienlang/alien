@@ -220,16 +220,37 @@
     (signed-p (xct-mk (xct-s v) 0 0 nil t (xct-mem-rs v) nil))
     (t (xct-zext (xct-with-rs v (xct-mem-rs v) nil) (fx* w 8)))))
 
-;; Width- and alignment-aware TCB load: an aligned access within one word narrows the path-tracked slot (or its "gs"
-;; fallback, xcb-tc-path-load); any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a
-;; sub-word result. Both join the "tcb" region taint (xca-tc-region-join).
+;; Width- and alignment-aware TCB load: (values c av). A load outside the 128 KiB block fails closed, and so does any
+;; load that overlaps the self-pointer word [0, 8) but the exact word, which reads the TCB address (xcb-tc-self-av).
+;; Otherwise an aligned access within one word narrows the path-tracked slot (or its "gs" fallback, xcb-tc-path-load)
+;; and any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a sub-word result; both
+;; join the "tcb" region taint.
 (def xcb-tc-load-w ((c xai-cfg-map) st (off i64) (w i64) (signed-p bool) (where str))
-  (if (and (fx= (fxand off 7) 0) (fx<= w 8))
-    (bind (c1 v0) (xcb-tc-path-load c st off where)
-      (values c1 (xcb-narrow (xca-tc-region-join c1 v0) w signed-p)))
-    (bind (c1 v0) (xct-tc-load-span c off w where)
-      (let ((v1 (xca-tc-region-join c1 v0)))
-        (values c1 (if (fx< w 8) (xcb-narrow v1 w signed-p) v1))))))
+  (cond
+    ((not (xct-tc-in-block-p off w))
+     (values (xct-viol c (cat where ": thread-context load outside the 128 KiB block (fail closed)")) (xcb-narrow (xct-top) w signed-p)))
+    ((and (fx= off 0) (fx= w 8)) (xcb-tc-self-av c st where))
+    ((xct-tc-self-overlap-p off w)
+     (values (xct-viol c (cat where ": partial or unaligned load of the TCB self-pointer word [0, 8) (fail closed)"))
+             (xcb-narrow (xct-top) w signed-p)))
+    ((and (fx= (fxand off 7) 0) (fx<= w 8))
+     (bind (c1 v0) (xcb-tc-path-load c st off where)
+       (values c1 (xcb-narrow (xca-tc-region-join c1 v0) w signed-p))))
+    (t
+     (bind (c1 v0) (xct-tc-load-span c off w where)
+       (let ((v1 (xca-tc-region-join c1 v0)))
+         (values c1 (if (fx< w 8) (xcb-narrow v1 w signed-p) v1)))))))
+
+;; The TCB address read from the self-pointer word [0, 8) (`mov r, gs:[0]`, or any exact load of the word through a
+;; TCB pointer on either ISA): (values c av), the TCB pointer while this path still holds "tcself" (the entry state
+;; seeds it; a store that may overwrite the word drops it, also in a callee whose exit state comes back), else a
+;; violation and top. A sticky secret unattributed store ("unkst") joins the "tcb" region taint, as for every TCB read.
+(def xcb-tc-self-av ((c xai-cfg-map) st (where str))
+  (let ((sv (get (at st 0) "tcself")))
+    (if (or (null sv) (xct-top-like-p sv))
+      (values (xct-viol c (cat where ": TCB self-pointer word [0, 8) read after a store that may have overwritten it (fail closed)"))
+              (xct-top))
+      (values c (if (get c "unkst") (xca-tc-region-join c (xca-tc-av)) (xca-tc-av))))))
 
 ;; Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). A frame address in either register is a
 ;; stack access (an indexed one is top), and the regions an index register may point into join the base's
@@ -757,15 +778,18 @@
 (def xct-tc-self-overlap-p ((off i64) (w i64)) -> bool
   (and (fx< off 8) (fx> (fx+ off w) 0)))
 
-;; TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown): no store may overlap
-;; the self-pointer word; a stack address may only be the 8-byte multi-value marker at word 224 (the one frame address
-;; compiled code stores in the TCB: anywhere else a reload, or the runtime, would dereference it unseen); and a value
-;; that is secret or reaches secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a
-;; tagged fixnum or of a public value, whose taint the slot keeps for every reader.
+;; TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown): no store may leave the
+;; 128 KiB block or overlap the self-pointer word; a stack address may only be the 8-byte multi-value marker at word
+;; 224 (the one frame address compiled code stores in the TCB: anywhere else a reload, or the runtime, would
+;; dereference it unseen); and a value that is secret or reaches secret data (xct-reach-taint) is a sink unless it is
+;; an exact 8-byte value-slot write of a tagged fixnum or of a public value, whose taint the slot keeps for every reader.
 (def xcb-tc-store-check ((c xai-cfg-map) tco (w i64) v (where str)) -> xai-cfg-map
-  (let* ((c1 (if (and (not (null tco)) (xct-tc-self-overlap-p tco w))
-               (xct-viol c (cat where ": store overlapping the TCB self-pointer word [0, 8) (fail closed)"))
+  (let* ((c0 (if (and (not (null tco)) (not (xct-tc-in-block-p tco w)))
+               (xct-viol c (cat where ": store outside the 128 KiB thread-context block (fail closed)"))
                c))
+         (c1 (if (and (not (null tco)) (xct-tc-self-overlap-p tco w))
+               (xct-viol c0 (cat where ": store overlapping the TCB self-pointer word [0, 8) (fail closed)"))
+               c0))
          (c2 (if (and (not (null (xct-so v))) (not (and (equal tco 224) (fx= w 8))))
                (xct-viol c1 (cat where ": stack address stored into the thread control block outside the multi-value marker word 224"))
                c1))
@@ -826,25 +850,14 @@
         (st2 (xcb-drop-tc st)))
     (if (null sv) st2 (vec (put (at st2 0) "tcself" sv) (at st2 1) (at st2 2) (at st2 3)))))
 
-;; `mov d, gs:[0]` (the self-pointer word): the TCB address while this path still holds "tcself" (the entry state
-;; seeds it; a store that may overwrite the word drops it, also in a callee whose exit state comes back), else fail
-;; closed with top. A sticky secret unattributed store ("unkst") joins the "tcb" region taint, as for every TCB read.
-(def xcb-step-tc-self ((c xai-cfg-map) st (d i64) (idx i64))
-  (let ((sv (get (at st 0) "tcself")))
-    (if (or (null sv) (xct-top-like-p sv))
-      (values (xct-viol c (cat (xcb-where c idx) ": TCB self-pointer gs:[0] read after a store that may have overwritten it (fail closed)"))
-              (xcb-set-vn st d (xct-top) (xcb-fresh idx)) 0 nil)
-      (values c (xcb-set-vn st d (if (get c "unkst") (xca-tc-region-join c (xca-tc-av)) (xca-tc-av)) (xcb-fresh idx)) 0 nil))))
-
-;; GS (thread control block) and RIP-relative global accesses.
+;; GS (thread control block) and RIP-relative global accesses. Every `mov r, gs:[off]` (the self-pointer word
+;; gs:[0] included) is a TCB load at exact offset off (xcb-tc-load-w).
 (def xcb-step-global ((c xai-cfg-map) st ins (idx i64))
   (let ((op (nth 0 ins)))
     (cond
       ((fx= op 70)
-       (if (fx= (nth 2 ins) 0)
-         (xcb-step-tc-self c st (nth 1 ins) idx)
-         (bind (c1 v) (xcb-tc-load-w c st (nth 2 ins) 8 nil (xcb-where c idx))
-           (values c1 (xcb-set-vn st (nth 1 ins) v (xcb-fresh idx)) 0 nil))))
+       (bind (c1 v) (xcb-tc-load-w c st (nth 2 ins) 8 nil (xcb-where c idx))
+         (values c1 (xcb-set-vn st (nth 1 ins) v (xcb-fresh idx)) 0 nil)))
       ((or (fx= op 71) (fx= op 150))
        (let ((off (nth 1 ins))
              (v (if (fx= op 71) (xcb-reg st (nth 2 ins)) (xct-const (nth 2 ins)))))
@@ -923,37 +936,105 @@
 ;; Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 ;; Level B (no blind whitelist), whatever the apparent register taint.
 (def xcb-rt-call ((c xai-cfg-map) st (name str) (idx i64))
-  (bind (c2 r handled) (xct-rt-apply (xcb-rt-self-check c st name idx) name (xcb-arg-avs st) (cat (get c "fn") "@" (str idx)) (xcb-where c idx))
-    (cond
-      ((not handled) (values (xct-viol c2 (cat (xcb-where c idx) ": call to unaudited runtime helper " name " (fail closed)")) nil))
-      ((null r) (values c2 nil))
-      (t
-       (bind (gset gclr xset xclr) (xav-call-clobber-masks name (get c "rt") (map))
-         (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc-words st) gset 0 0) xset 16 0)))
-           (bind (c3 st3) (xcb-rt-unk-write c2 st2 name (xcb-arg-avs st))
-             (values c3 (xcb-set-flags (xcb-set st3 0 r) t nil)))))))))
+  (let ((where (xcb-where c idx))
+        (args (xcb-arg-avs st))
+        (site (cat (get c "fn") "@" (str idx))))
+    (bind (c2 r handled) (xct-rt-apply (xcb-rt-self-check c st name idx) name args site where)
+      (cond
+        ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
+        ((null r) (values c2 nil))
+        (t
+         (bind (gset gclr xset xclr) (xav-call-clobber-masks name (get c "rt") (map))
+           (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc-words st) gset 0 0) xset 16 0)))
+             (bind (c3 st3) (xcb-rt-unk-write c2 st2 name args where)
+               (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
+                 (values c4 (xcb-set-flags (xcb-set st4 0 r4) t nil)))))))))))
 
 ;; x86-64 runtime helpers read the TCB address back from the self-pointer word gs:[0] for every indexed thread-context
 ;; access (GC root scans included), so a helper called after a store that may have overwritten that word ("tcself"
-;; gone, xcb-step-tc-self) fails closed: it would read and write thread state at an address the model never sees.
+;; gone, xcb-tc-self-av) fails closed: it would read and write thread state at an address the model never sees.
 (def xcb-rt-self-check ((c xai-cfg-map) st (name str) (idx i64)) -> xai-cfg-map
   (let ((sv (get (at st 0) "tcself")))
     (if (and (not (null sv)) (not (xct-top-like-p sv)))
       c
       (xct-viol c (cat (xcb-where c idx) ": runtime helper " name " called after a store that may have overwritten the TCB self-pointer gs:[0] (fail closed)")))))
 
-;; A runtime helper that writes through its first argument (an element set, a strbuf push, an in-place vector
-;; transform) writes through an unattributed pointer when that argument may be one, which may alias any stack slot or
-;; TCB word as a store through it would: (values c st) after xcb-unk-store with the value the helper writes.
-(def xcb-rt-unk-write ((c xai-cfg-map) st (name str) (args list))
+;; Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
+;; transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
+(def xcb-rt-write-av ((name str) (args list))
   (let ((kind (xct-rt-kind name)))
     (cond
-      ((not (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) (xct-base-ids (xct-arg args 0)))) (values c st))
-      ((equal kind "vset") (xcb-unk-store c st (xct-arg args 2)))
-      ((equal kind "sbpush") (xcb-unk-store c st (xct-arg args 1)))
-      ((and (xav-str-starts-with-p name "rt_fbip_") (or (equal kind "vntt") (equal kind "vpqmul") (equal kind "vecc")))
-       (xcb-unk-store c st (xct-sec)))
-      (t (values c st)))))
+      ((equal kind "vset") (xct-arg args 2))
+      ((equal kind "sbpush") (xct-arg args 1))
+      ((and (xav-str-starts-with-p name "rt_fbip_")
+            (or (equal kind "vntt") (equal kind "vpqmul") (equal kind "vecc") (equal kind "sbstr")))
+       (xct-sec))
+      (t nil))))
+
+;; A runtime helper that writes through its first argument (xcb-rt-write-av) writes through a TCB pointer or an
+;; unattributed pointer when that argument may be one: (values c st). A TCB pointer makes it a TCB store at an unknown
+;; offset (the sink check, and every path-tracked TCB word forgotten, "tcself" included); an unattributed one may
+;; alias any stack slot or TCB word as a store through it would (xcb-unk-store).
+(def xcb-rt-unk-write ((c xai-cfg-map) st (name str) (args list) (where str))
+  (let ((v (xcb-rt-write-av name args))
+        (a0 (xct-arg args 0)))
+    (if (null v)
+      (values c st)
+      (let ((c1 (if (xca-tc-p a0) (xcb-tc-store-check c nil 8 v where) c))
+            (st1 (if (xca-tc-p a0) (xcb-drop-tc st) st)))
+        (if (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) (xct-base-ids a0))
+          (xcb-unk-store c1 st1 v)
+          (values c1 st1))))))
+
+;; After `rt_fbip_strbuf_to_str` consumed its builder's block in place (xct-rt-sbstr): (values c st r). The block is
+;; now the result string plus a tail the allocator may hand out again (and a collection may move or reuse it), so every
+;; pointer into the builder's regions this frame still holds is retired (xcb-dangle), the regions join "sbfree" so
+;; each caller retires its own frame's pointers too (xcb-user-call), and the result is the fresh string region alone.
+;; A builder that may be unattributed fails closed. Every other helper returns st and r unchanged.
+(def xcb-rt-consume ((c xai-cfg-map) st (name str) (args list) r (site str) (where str))
+  (if (not (equal name "rt_fbip_strbuf_to_str"))
+    (values c st r)
+    (let* ((all (xct-base-ids (xct-arg args 0)))
+           (ids (xav-list-fold (lambda ((acc list) (id str)) -> list (if (or (equal id "unk") (equal id "tcb")) acc (cons id acc))) nil all))
+           (rs (xav-list-fold (lambda (acc (id str)) (if (xav-list-any-p (lambda ((d str)) -> bool (equal d id)) ids) acc (put acc id t)))
+                              (put (map) site t) (map-keys (xct-rs r)))))
+      (values (if (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) all)
+                (xct-viol c (cat where ": " name " consumes a builder of unattributed region (fail closed)"))
+                c)
+              (xcb-sbfree-add (xcb-dangle st ids) ids)
+              (xct-with-rs r rs nil)))))
+
+;; Retire every pointer into regions ids that st holds (registers, path-tracked TCB words and frame slots): it gains
+;; the unattributed region, so a load through it reads secret and a store through it may reach anything.
+(def xcb-dangle (st (ids xai-str-list))
+  (if (null ids) st (vec (xcb-dangle-map (at st 0) ids) (at st 1) (xcb-dangle-map (at st 2) ids) (at st 3))))
+
+;; xcb-dangle over one register or slot map ("sbfree" itself is kept); "unk" among ids matches every pointer.
+(def xcb-dangle-map ((m xct-amap) (ids xai-str-list)) -> xct-amap
+  (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap
+                   (let ((v (get m k)))
+                     (if (and (not (equal k "sbfree")) (not (null (xct-rs v)))
+                              (xav-list-any-p (lambda ((id str)) -> bool (or (equal id "unk") (has (xct-rs v) id))) ids))
+                       (put acc k (xct-with-rs v (xct-rs-add-unk (xct-rs v)) (xct-so v)))
+                       acc)))
+                 m (map-keys m)))
+
+;; Empty "sbfree" set (regions whose blocks this activation consumed): the dummy region "-" keeps it a pointer-like
+;; region set, so a join is the union.
+(def xcb-sbfree0 () (xct-mk nil 0 0 nil nil (put (map) "-" t) nil))
+
+;; The regions of st's "sbfree" set, "-" excluded.
+(def xcb-sbfree-ids (st) -> xai-str-list
+  (let ((v (get (at st 0) "sbfree")))
+    (if (null v) nil (xav-list-fold (lambda ((acc list) (id str)) -> list (if (equal id "-") acc (cons id acc))) nil (map-keys (xct-rs v))))))
+
+;; Add regions ids to st's "sbfree" set.
+(def xcb-sbfree-add (st (ids xai-str-list))
+  (if (null ids)
+    st
+    (let ((v (get-or (at st 0) "sbfree" (xcb-sbfree0))))
+      (vec (put (at st 0) "sbfree" (xct-with-rs v (xav-list-fold (lambda (acc (id str)) (put acc id t)) (xct-rs v) ids) nil))
+           (at st 1) (at st 2) (at st 3)))))
 
 ;; Rebase stack-offset pointers in a register map by -delta (into a callee frame) or +delta (back to the caller,
 ;; where pointers below the caller's rsp are dead frames and become unattributed).
@@ -969,17 +1050,20 @@
 
 ;; Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
 ;; offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
-;; (rsp = 4 on x86-64, sp = 31 on AArch64).
+;; (rsp = 4 on x86-64, sp = 31 on AArch64). The callee starts with an empty "sbfree" set; the builders it consumed
+;; (xcb-rt-consume) retire the pointers to them in this frame's slots (its registers come back retired) and join this
+;; activation's set.
 (def xcb-user-call ((c xai-cfg-map) st (lbl str) (entry-off i64) (tail-p bool) (idx i64))
   (let* ((spk (get-or c "spreg" 4))
          (cregs (xcb-rebase (at st 0) (fx- 0 entry-off) nil))
-         (cst (vec (put cregs spk (xct-mk nil 0 0 nil nil nil 0)) (vec t nil nil) (map) (map))))
+         (cst (vec (put (put cregs spk (xct-mk nil 0 0 nil nil nil 0)) "sbfree" (xcb-sbfree0)) (vec t nil nil) (map) (map))))
     (bind (c2 ex) (xcb-call-fn c lbl cst)
       (if (null ex)
         (values c2 nil)
         (let* ((back (xcb-rebase (at ex 0) entry-off (if tail-p nil (xct-so (xcb-reg st spk)))))
-               (regs (if tail-p back (put back spk (xcb-reg st spk)))))
-          (values c2 (xcb-after-call c2 (vec regs (vec t nil nil) (at st 2) (map)))))))))
+               (regs (put (if tail-p back (put back spk (xcb-reg st spk))) "sbfree" (get-or (at st 0) "sbfree" (xcb-sbfree0))))
+               (fr (xcb-sbfree-ids ex)))
+          (values c2 (xcb-after-call c2 (xcb-sbfree-add (vec regs (vec t nil nil) (xcb-dangle-map (at st 2) fr) (map)) fr))))))))
 
 ;; Caller slots after a module call: once any store went through an unattributed pointer ("unkwr"), a callee may have
 ;; overwritten any caller slot, so each is joined with what xcb-unk-store joins into the storing frame: no known bits,
@@ -1292,15 +1376,16 @@
     (t (xcb-mixed-overflow-p (cdr ps) nreg (fx+ ng 1) nf))))
 
 ;; Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
-;; parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0, and
-;; "tcself" (gs:[0] holds the TCB address, xcb-step-tc-self).
+;; parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0,
+;; "tcself" (gs:[0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
 (def xcb-entry-state ((avs list) ps)
   (let* ((regs (xav-list-fold (lambda ((acc xct-amap) (r i64)) -> xct-amap (put acc r (xct-pub))) (map)
                               (list 0 1 2 3 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)))
          (argr (list 7 6 2 1 8 9))
          (fpr (list 16 17 18 19 20 21 22 23))
          (regs2 (xcb-bind-typed-args regs argr fpr ps avs)))
-    (vec (put (put (put regs2 12 (xct-hp-entry-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av)) (vec nil nil nil) (map) (map))))
+    (vec (put (put (put (put regs2 12 (xct-hp-entry-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av)) "sbfree" (xcb-sbfree0))
+         (vec nil nil nil) (map) (map))))
 
 ;; Place argument values into argument registers.
 (def xcb-bind-arg-regs ((regs xct-amap) (rs list) (avs list)) -> xct-amap
