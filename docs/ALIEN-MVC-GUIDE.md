@@ -10,7 +10,7 @@
 
 **AlienMVC (`lib/mvc/`, 58 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
 
-- **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`, `defadmin`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
+- **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `deflive`, `defcontroller`, `defroutes`, `defapp`, `defadmin`, `defauth-tables`, `defauth`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
 - **Compact application code**: on the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
 
 AlienMVC's pure state-transition invariants are modeled and checked by **143 public Lean 4.36.0 theorems** across 8 abstract models ([`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)) with zero `sorry`, zero `admit`, and zero custom axioms.
@@ -90,10 +90,11 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
   - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/admin_core.aln) (also `--target wasm32`)
   - **Modules (AlienLive)**: [`live_core.aln`](../lib/mvc/live_core.aln), [`live_diff.aln`](../lib/mvc/live_diff.aln) (also `--target wasm32`)
+  - **Modules (Wave 8 SaaS auth core)**: [`auth_cbor.aln`](../lib/mvc/auth_cbor.aln), [`auth_core.aln`](../lib/mvc/auth_core.aln), [`auth_mfa_core.aln`](../lib/mvc/auth_mfa_core.aln), [`auth_oidc.aln`](../lib/mvc/auth_oidc.aln) (also `--target wasm32`)
   - **Effects / Caps**: `!pure` (`--caps none`)
   - **Responsibility**: `defschema`, validation, bounded request decoding, `defview`/`deflayout`, CSRF forms, HKDF/AEAD/CSRF codecs, `defroutes` + `BearerScopeTable`, `defcontroller` + `mvc-dispatch-pure`, socket-free test client
 - **Impure ACR & Storage Shell**
-  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
+  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`auth_session.aln`](../lib/mvc/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 

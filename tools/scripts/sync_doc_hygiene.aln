@@ -4,15 +4,15 @@
 ;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
 ;;; outside empty table cells, enforces zero Markdown tables in README.md,
 ;;; verifies paired <!-- BENCH:<NAME>:START/END --> markers, catches unmatched
-;;; ](target) garbled Markdown link tails, guards against OSS IP leaks, and
-;;; flags stale pre-migration CLI paths.
+;;; ](target) garbled Markdown link tails, guards against OSS IP leaks, flags
+;;; stale pre-migration CLI paths, and enforces Makefile verify: target doc sync.
 
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
-          sdh-has-local-users-leak-p sdh-step-bench-line)
+          sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -1514,4 +1514,199 @@
 
   ;; Discovers and audits all bench/**/*.json and docs/assets/**/*.svg files using built-in tokens.
   (def sdh-check-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
-    (sdh-check-bench-jsons-with root nil)))
+    (sdh-check-bench-jsons-with root nil))
+
+  ;; ===========================================================================
+  ;; Makefile verify: Target Documentation Coverage Guard
+  ;; ===========================================================================
+
+  ;; Returns t when byte b is valid inside a Makefile verify-* target name.
+  (def- sdh-target-char-p ((b i64)) -> bool
+    (or (sdh-ident-byte-p b) (fx= b 45)))
+
+  ;; Returns t when every byte of tok[i..n) is a valid target-name character.
+  (def- sdh-valid-target-loop ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((sdh-target-char-p (byte tok i)) (sdh-valid-target-loop tok (fx+ i 1) n))
+      (t nil)))
+
+  ;; Removes a single trailing ASCII CR byte from line when present.
+  (def- sdh-chomp-cr ((line str)) -> str
+    (let ((n (len line)))
+      (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13)) (sub line 0 (fx- n 1)) line)))
+
+  ;; Counts consecutive trailing backslashes at the end of line[0..i].
+  (def- sdh-trailing-bs-count ((line str) (i i64) (cnt i64)) -> i64
+    (if (and (fx>= i 0) (fx= (byte line i) 92))
+      (sdh-trailing-bs-count line (fx- i 1) (fx+ cnt 1))
+      cnt))
+
+  ;; Returns t when line ends with an odd run of backslashes (an unescaped Make line continuation).
+  (def- sdh-has-odd-backslash-p ((line str)) -> bool
+    (let* ((n (len line))
+           (cnt (sdh-trailing-bs-count line (fx- n 1) 0)))
+      (fx= (fxand cnt 1) 1)))
+
+  ;; Joins one physical line with any subsequent backslash-continued lines into (joined . rest-lines).
+  (def- sdh-read-make-logical-line ((cur str) (rest (list str)) (parts-rev (list str))) -> (pair str (list str))
+    (let ((clean (sdh-chomp-cr cur)))
+      (if (sdh-has-odd-backslash-p clean)
+        (let ((stem (sub clean 0 (fx- (len clean) 1))))
+          (if (null rest)
+            (cons (bytes-concat (reverse (cons stem parts-rev))) nil)
+            (sdh-read-make-logical-line (car rest) (cdr rest) (cons " " (cons stem parts-rev)))))
+        (cons (bytes-concat (reverse (cons clean parts-rev))) rest))))
+
+  ;; Finds the first unescaped '#' comment byte in line[i..n), or -1 if absent.
+  (def- sdh-find-unescaped-hash ((line str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte line i) 92) (sdh-find-unescaped-hash line (fx+ i 2) n))
+      ((fx= (byte line i) 35) i)
+      (t (sdh-find-unescaped-hash line (fx+ i 1) n))))
+
+  ;; Strips an unescaped '#' comment and any inline ';' recipe tail from a logical Makefile rule line.
+  (def- sdh-strip-comment-and-recipe ((line str)) -> str
+    (let* ((n (len line))
+           (hash (sdh-find-unescaped-hash line 0 n))
+           (no-c (if (fx>= hash 0) (sub line 0 hash) line))
+           (semi (string-find no-c ";" 0)))
+      (if (fx>= semi 0) (sub no-c 0 semi) no-c)))
+
+  ;; Advances past non-whitespace bytes in txt[i..n) for Makefile prerequisite tokenization.
+  (def- sdh-scan-non-ws ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (sdh-hws-p (byte txt i))))
+      (sdh-scan-non-ws txt (fx+ i 1) n)
+      i))
+
+  ;; Extracts the prerequisites RHS when logical line is a 'verify:' or 'verify::' rule (not a recipe, comment, or assignment), else nil.
+  (def- sdh-match-verify-rule-rhs ((logical str)) -> (? str)
+    (let ((n (len logical)))
+      (if (or (fx= n 0) (fx= (byte logical 0) 9))
+        nil
+        (let* ((body (sdh-strip-comment-and-recipe logical))
+               (bn (len body))
+               (st (sdh-skip-hws body 0 bn)))
+          (if (or (fx>= st bn) (not (s/starts-with (sub body st bn) "verify")))
+            nil
+            (let ((after-name (fx+ st 6)))
+              (if (and (fx< after-name bn) (sdh-target-char-p (byte body after-name)))
+                nil
+                (let ((col (sdh-skip-hws body after-name bn)))
+                  (if (or (fx>= col bn) (not (fx= (byte body col) 58)))
+                    nil
+                    (let ((after-col (fx+ col 1)))
+                      (if (and (fx< after-col bn) (fx= (byte body after-col) 61))
+                        nil
+                        (let* ((rhs-st (if (and (fx< after-col bn) (fx= (byte body after-col) 58))
+                                         (fx+ after-col 1)
+                                         after-col))
+                               (rhs (sub body rhs-st bn)))
+                          (if (fx>= (string-find rhs "=" 0) 0) nil rhs)))))))))))))
+
+  ;; Splits whitespace-separated tokens from text[i..n) and keeps valid verify-* target names.
+  (def- sdh-extract-verify-toks-loop ((txt str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((st (sdh-skip-hws txt i n)))
+      (if (fx>= st n)
+        (reverse acc)
+        (let* ((en (sdh-scan-non-ws txt st n))
+               (tok (sub txt st en))
+               (keep (and (s/starts-with tok "verify-")
+                          (fx> (len tok) 7)
+                          (sdh-valid-target-loop tok 0 (len tok)))))
+          (sdh-extract-verify-toks-loop txt en n (if keep (cons tok acc) acc))))))
+
+  ;; Scans Makefile logical lines for all verify: rule headers and collects their verify-* prerequisites.
+  (def- sdh-parse-makefile-verify-loop ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      acc
+      (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
+             (logical (car lr))
+             (rest (cdr lr))
+             (rhs (sdh-match-verify-rule-rhs logical)))
+        (if (null rhs)
+          (sdh-parse-makefile-verify-loop rest acc)
+          (let ((toks (sdh-extract-verify-toks-loop rhs 0 (len rhs) nil)))
+            (sdh-parse-makefile-verify-loop rest (append toks acc)))))))
+
+  ;; Deduplicates an already sorted list of strings.
+  (def- sdh-dedup-sorted ((xs (list str)) (prev (? str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (not (null prev)) (equal (car xs) prev))
+       (sdh-dedup-sorted (cdr xs) prev acc))
+      (t (sdh-dedup-sorted (cdr xs) (car xs) (cons (car xs) acc)))))
+
+  ;; Returns t when doc-txt contains tok bounded on both sides by non-target characters.
+  (def- sdh-doc-mentions-target-loop ((doc-txt str) (tok str) (pos i64) (tn i64) (n i64)) -> bool
+    (let ((hit (string-find doc-txt tok pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((end (fx+ hit tn))
+               (lo-ok (or (fx= hit 0) (not (sdh-target-char-p (byte doc-txt (fx- hit 1))))))
+               (hi-ok (or (fx>= end n) (not (sdh-target-char-p (byte doc-txt end))))))
+          (if (and lo-ok hi-ok)
+            t
+            (sdh-doc-mentions-target-loop doc-txt tok (fx+ hit 1) tn n))))))
+
+  ;; Accumulates [VERIFY-TARGET-DOC] errors for verify-* targets missing from one documentation file.
+  (def- sdh-check-doc-verify-toks ((doc-rel str) (doc-txt str) (toks (list str))
+                                   (errs-rev (list str))) -> (list str)
+    (if (null toks)
+      (reverse errs-rev)
+      (let* ((tok (car toks))
+             (ok (sdh-doc-mentions-target-loop doc-txt tok 0 (len tok) (len doc-txt)))
+             (e1 (if ok
+                   errs-rev
+                   (cons (cat "[VERIFY-TARGET-DOC] " doc-rel
+                              ": Makefile verify prerequisite '" tok "' is not documented")
+                         errs-rev))))
+        (sdh-check-doc-verify-toks doc-rel doc-txt (cdr toks) e1))))
+
+  ;; Checks one required documentation path under root for coverage of all Makefile verify-* prerequisites.
+  (def- sdh-check-one-verify-doc ((root str) (doc-rel str) (toks (list str))) -> (list str) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
+           (st (sys-lstat raw-p)))
+      (cond
+        ((null st)
+         (list (cat "[VERIFY-TARGET-DOC] " doc-rel ": required documentation file is missing")))
+        ((fs/symlink-p raw-p)
+         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
+        ((not (sh/file-p raw-p))
+         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
+        (t
+         (let ((vr (sdh-verify-direct-file root doc-rel)))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
+             (let ((txt (sdh-read-file-fast raw-p)))
+               (if (null txt)
+                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
+                 (sdh-check-doc-verify-toks doc-rel txt toks nil)))))))))
+
+  ;; Verifies that every verify-* prerequisite on Makefile verify: is documented in cli-and-tooling and verification-and-security.
+  (def sdh-check-verify-targets ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
+           (st (sys-lstat mk-p)))
+      (cond
+        ((null st)
+         nil)
+        ((fs/symlink-p mk-p)
+         (list "[SYMLINK] Makefile: refusing symlinked Makefile"))
+        ((not (sh/file-p mk-p))
+         (list "[ERROR] Makefile: expected a regular file"))
+        (t
+         (let ((vr (sdh-verify-direct-file root "Makefile")))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] Makefile: " (cdr vr)))
+             (let ((raw (sdh-read-file-fast mk-p)))
+               (if (null raw)
+                 (list "[ERROR] Makefile: failed to read Makefile")
+                 (let ((toks (sdh-dedup-sorted
+                               (s/sort-strings (sdh-parse-makefile-verify-loop (s/split-lines raw) nil))
+                               nil
+                               nil)))
+                   (if (null toks)
+                     nil
+                     (append (sdh-check-one-verify-doc root "docs/cli-and-tooling.md" toks)
+                             (sdh-check-one-verify-doc root "docs/verification-and-security.md" toks)))))))))))))
