@@ -265,6 +265,22 @@
     (check "H3 DATA is still illegal before HEADERS, even if empty" (null (h3/h3-parse-request (cat empty rh))))
     8))
 
+;; Dynamic-QPACK field sections share the request deadline: a peer that answers one interim response's field
+;; section after another (as unblocking inserts would) cannot hold the client past it.
+(def- test-qpack-interim-deadline () -> i64 (!io !actors)
+  (let* ((interim (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (trailers (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trailer" "v"))))))
+         (wire (cat (bytes-concat (repeat-pieces interim 8 nil)) (message-head t) (h3/h3-encode-frame (h3/H3Data "ok")) trailers))
+         (all (h3/h3-qpack-parse-probe wire 0 0))
+         (t0 (sys-time-ns))
+         (slow (h3/h3-qpack-parse-probe wire 100 400))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check "H3 dynamic-QPACK parse decodes 8 interim responses, the final one and trailers"
+      (and (equal (body-of (car all)) "ok") (fx= (cdr all) 10)))
+    (check "H3 dynamic-QPACK decodes stop at the request deadline"
+      (and (null (car slow)) (fx> (cdr slow) 0) (fx< (cdr slow) 10) (fx< ms 2500)))
+    2))
+
 ;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
 (def- repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
   (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
@@ -727,6 +743,7 @@
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
          (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (run-gate-timeout-leak))))))
     (print (cat "PASS h3_server_test: units="
-                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (test-interim-ctl-dyn-trailers)))))
+                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers)
+                                                                                     (test-qpack-interim-deadline))))))
                 " live-requests=" (str reqs)))
     0))
