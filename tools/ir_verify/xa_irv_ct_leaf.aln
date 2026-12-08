@@ -86,8 +86,8 @@
 ;; State with register key k set to v.
 (def xcl-set (st (k i64) (v i64)) (vec (i64-vec-set (at st 0) k v) (at st 1)))
 
-;; Value of frame cell c (never written cells are public).
-(def xcl-cget (st (c i64)) -> i64 (get-or (at st 1) c 1))
+;; Value of frame cell c (never-written cells are secret fail-closed).
+(def xcl-cget (st (c i64)) -> i64 (get-or (at st 1) c 2))
 
 ;; State with frame cell c set to v.
 (def xcl-cput (st (c i64) (v i64)) (vec (at st 0) (put (at st 1) c v)))
@@ -192,7 +192,7 @@
                    v0)
                   (t 1)))
                (t (xcl-norm v)))))))
-      ((fx= k 1) (xcl-norm (xcl-call-join st (map-keys (at st 1)) 1)))
+      ((fx= k 1) 2)
       ((or (fx= k 2) (fx= k 4) pubm) 1)
       (t 2))))
 
@@ -211,13 +211,20 @@
       ((fx= o lo) v)
       (t (xcl-pv 0)))))
 
-;; Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it.
+;; Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+;; already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
 (def xcl-cstore (st (c i64) (ce i64) (lo i64) (end i64) (v i64) (strong bool))
   (if (fx> c ce) st
     (let* ((o (xcl-coff c))
            (full (and strong (fx>= o lo) (fx<= (fx+ o 4) end)))
-           (cv (xcl-cell-v v o lo (fx- end lo))))
-      (xcl-cstore (xcl-cput st c (if full cv (xcl-join (xcl-cget st c) (xcl-norm v)))) (fx+ c 1) ce lo end v strong))))
+           (cv (xcl-cell-v v o lo (fx- end lo)))
+           (nv (xcl-norm v))
+           (st1 (cond
+                  (full (xcl-cput st c cv))
+                  ((has (at st 1) c) (xcl-cput st c (xcl-join (xcl-cget st c) nv)))
+                  ((fx= nv 2) (xcl-cput st c 2))
+                  (t st))))
+      (xcl-cstore st1 (fx+ c 1) ce lo end v strong))))
 
 ;; Join v into every frame cell from the stack pointer value sp up to the entry stack pointer and every recorded cell.
 (def xcl-smear (st (sp i64) (v i64))
@@ -277,12 +284,17 @@
          (r (if (and (not (null mem)) (fx>= (at mem 4) 2)) (xcl-store st2 (xcl-ea st mem) (at mem 3) v (xcl-rv st (at av 0))) (cons st2 nil))))
     (cons (xcl-cmp-slots (car r) ins fk) (if (null (cdr r)) errs (cons (cdr r) errs)))))
 
-;; Value read through the load operand of ins (or `none` when it has none), with a secret-address error.
+;; Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+;; addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
 (def xcl-mload (st ins (pubm bool)) -> (pair i64 any)
   (let ((mem (at ins 4)))
     (if (or (null mem) (fx= (at mem 4) 2)) (cons -1 nil)
       (let ((ea (xcl-ea st mem)))
-        (if (fx= (at ea 0) 5) (cons 2 "secret-indexed memory access") (cons (xcl-load st ea (at mem 3) pubm) nil))))))
+        (cond
+          ((fx= (at ea 0) 5) (cons 2 "secret-indexed memory access"))
+          ((and (not pubm) (fx= (at ea 0) 0) (fx> (fx+ (at ea 2) (at mem 3)) 0))
+           (cons 2 "stack load above the entry stack pointer"))
+          (t (cons (if pubm 1 (xcl-load st ea (at mem 3) pubm)) nil)))))))
 
 ;; Store-address check for stores whose value is computed later: a secret base/index is an error.
 (def xcl-saddr-err (st ins)
@@ -368,7 +380,7 @@
          (pubm (at av 3))
          (ml (xcl-mload st ins pubm))
          (lv (car ml))
-         (err (or (cdr ml) (xcl-saddr-err st ins) (xcl-a64-frame-err st ins av)))
+         (err (or (xcl-a64-frame-err st ins av) (cdr ml) (xcl-saddr-err st ins)))
          (e0 (if (null err) nil (list err)))
          (sv (xcl-jkeys st (at ins 3) (if (fx= lv -1) -1 lv)))
          (gv (if (fx= sv -1) 1 sv)))
@@ -443,14 +455,15 @@
         (string-eq-at (get cx "code") (fx+ (get cx "base") off) sig)))))
 
 ;; Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
-;; AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+;; Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
 (def xcl-cond-chk (cx (i i64) ins st prev)
   (let* ((fk (at (get cx "av") 1)) (key (if (fx= (at ins 1) 3) fk (car (at ins 3)))))
     (cond
       ((not (fx= (xcl-rv st key) 2)) (cons cx nil))
       ((and (not (null prev)) (at prev 7) (member key (at prev 2)) (fx> (at (get cx "pol") 1) 0)
-         (or (not (equal (get cx "arch") "aarch64"))
-           (and (member (at ins 9) '(10 11)) (not (has (get cx "lead") i))))
+         (if (equal (get cx "arch") "aarch64")
+           (and (member (at ins 9) '(10 11)) (not (has (get cx "lead") i)))
+           (and (member (at ins 9) '(5 6)) (not (has (get cx "lead") i))))
          (xcl-cc-verdict cx i ins st key))
        (cons (put cx "vd" (put (get cx "vd") i t)) t))
       (t (cons (xcl-err cx i "conditional branch on secret data") nil)))))
@@ -745,9 +758,9 @@
 ;; Mark ins as a verdict-capable OR fold / vptest.
 (def xcl-vd (ins) (vec-set ins 7 t))
 
-;; Condition class of x86 condition code cc for compare refinement.
+;; Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz).
 (def xcl-x86-cls ((cc i64)) -> i64
-  (cond ((fx= cc 2) 1) ((fx= cc 3) 2) ((fx= cc 6) 3) ((fx= cc 7) 4) (t 0)))
+  (cond ((fx= cc 2) 1) ((fx= cc 3) 2) ((fx= cc 6) 3) ((fx= cc 7) 4) ((fx= cc 4) 5) ((fx= cc 5) 6) (t 0)))
 
 ;; Conditional branch record.
 (def xcl-jcc ((n i64) (tgt i64) (cls i64) (txt str)) (vec-set (xcl-ins n 3 nil (list 80) nil tgt txt) 9 cls))
@@ -805,7 +818,7 @@
                  (if (and r3 (fx= w 8)) (vec-set ins 10 (vec (if edst ek gk) (if edst gk ek) 0)) ins)))
               (t (let ((ins (if edst (xcl-eop n 0 mr (list ek) w t t (list 80) (xcl-alu-ss k (list gk)) nm)
                               (xcl-eop n 0 mr (list ek) w t nil (list gk 80) (xcl-alu-ss k (list gk)) nm))))
-                   (if (and r3 (fx= k 1) (not (fx= gk ek))) (xcl-vd ins) ins))))))))))
+                   (if (and r3 (fx= k 1) (fx= w 8) (not (fx= gk ek))) (xcl-vd ins) ins))))))))))
 
 ;; Group 1 (80, 81, 83): ALU E, imm; add/sub of a register is an add-immediate (tracks stack offsets and bounds).
 (def xcl-x86-grp1 ((code str) (p0 i64) (q i64) (end i64) (pf i64) (rex i64) (b i64))

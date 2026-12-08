@@ -140,9 +140,9 @@ def xcl_rv(st, k: int) -> int:
 def xcl_set(st, k: int, v: int):
     return [i64_vec_set(al_at(st, 0), k, v), al_at(st, 1)]
 
-# Value of frame cell c (never written cells are public).
+# Value of frame cell c (never-written cells are secret fail-closed).
 def xcl_cget(st, c: int) -> int:
-    return al_map_get_or(al_at(st, 1), c, 1)
+    return al_map_get_or(al_at(st, 1), c, 2)
 
 # State with frame cell c set to v.
 def xcl_cput(st, c: int, v: int):
@@ -304,7 +304,7 @@ def xcl_load(st, ea, w: int, pubm: bool) -> int:
             else:
                 return xcl_norm(v)
     elif al_num_eq(k, 1):
-        return xcl_norm(xcl_call_join(st, map_keys(al_at(st, 1)), 1))
+        return 2
     elif (al_num_eq(k, 2) or al_num_eq(k, 4) or al_truthy(pubm)):
         return 1
     else:
@@ -339,7 +339,8 @@ def xcl_cell_v(v: int, o: int, lo: int, w: int) -> int:
     else:
         return xcl_pv(0)
 
-# Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it.
+# Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+# already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
 def xcl_cstore(st, c: int, ce: int, lo: int, end: int, v: int, strong: bool):
     if (c > ce):
         return st
@@ -347,7 +348,9 @@ def xcl_cstore(st, c: int, ce: int, lo: int, end: int, v: int, strong: bool):
         o = xcl_coff(c)
         full = ((al_bool((o >= lo)) and al_bool((al_wrap((o + 4)) <= end))) if al_truthy(strong) else None)
         cv = xcl_cell_v(v, o, lo, al_wrap((end - lo)))
-        return xcl_cstore(xcl_cput(st, c, (cv if al_truthy(full) else xcl_join(xcl_cget(st, c), xcl_norm(v)))), al_wrap((c + 1)), ce, lo, end, v, strong)
+        nv = xcl_norm(v)
+        st1 = (xcl_cput(st, c, cv) if al_truthy(full) else (xcl_cput(st, c, xcl_join(xcl_cget(st, c), nv)) if (c in al_at(st, 1)) else (xcl_cput(st, c, 2) if al_num_eq(nv, 2) else st)))
+        return xcl_cstore(st1, al_wrap((c + 1)), ce, lo, end, v, strong)
 
 # Join v into every frame cell from the stack pointer value sp up to the entry stack pointer and every recorded cell.
 def xcl_smear(st, sp: int, v: int):
@@ -436,7 +439,8 @@ def xcl_finish(st, ins, v: int, av, errs):
     )
     return cons(xcl_cmp_slots(head(r), ins, fk), (errs if (tail(r) is None) else cons(tail(r), errs)))
 
-# Value read through the load operand of ins (or `none` when it has none), with a secret-address error.
+# Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+# addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
 def xcl_mload(st, ins, pubm: bool) -> tuple[int, Any]:
     mem = al_at(ins, 4)
     if ((mem is None) or al_num_eq(al_at(mem, 4), 2)):
@@ -445,8 +449,12 @@ def xcl_mload(st, ins, pubm: bool) -> tuple[int, Any]:
         ea = xcl_ea(st, mem)
         if al_num_eq(al_at(ea, 0), 5):
             return cons(2, "secret-indexed memory access")
+        elif ((not al_truthy(pubm)) and
+            al_num_eq(al_at(ea, 0), 0) and
+            (al_wrap((al_at(ea, 2) + al_at(mem, 3))) > 0)):
+            return cons(2, "stack load above the entry stack pointer")
         else:
-            return cons(xcl_load(st, ea, al_at(mem, 3), pubm), None)
+            return cons((1 if al_truthy(pubm) else xcl_load(st, ea, al_at(mem, 3), pubm)), None)
 
 # Store-address check for stores whose value is computed later: a secret base/index is an error.
 def xcl_saddr_err(st, ins):
@@ -553,7 +561,7 @@ def xcl_step(st, ins, av):
     pubm = al_at(av, 3)
     ml = xcl_mload(st, ins, pubm)
     lv = head(ml)
-    err = al_or(tail(ml), lambda: al_or(xcl_saddr_err(st, ins), lambda: xcl_a64_frame_err(st, ins, av)))
+    err = al_or(xcl_a64_frame_err(st, ins, av), lambda: al_or(tail(ml), lambda: xcl_saddr_err(st, ins)))
     e0 = (None if (err is None) else [err])
     sv = xcl_jkeys(st, al_at(ins, 3), (-1 if al_num_eq(lv, -1) else lv))
     gv = (1 if al_num_eq(sv, -1) else sv)
@@ -683,7 +691,7 @@ def xcl_cc_verdict(cx, i: int, ins, st, key: int):
     )
 
 # Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
-# AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+# Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
 def xcl_cond_chk(cx, i: int, ins, st, prev):
     fk = al_at(cx.get("av"), 1)
     key = (fk if al_num_eq(al_at(ins, 1), 3) else head(al_at(ins, 3)))
@@ -693,8 +701,11 @@ def xcl_cond_chk(cx, i: int, ins, st, prev):
         al_truthy(al_at(prev, 7)) and
         al_truthy(member(key, al_at(prev, 2))) and
         (al_at(cx.get("pol"), 1) > 0) and
-        ((not al_equal(cx.get("arch"), "aarch64")) or
-            (al_truthy(member(al_at(ins, 9), [10, 11])) and (not (i in cx.get("lead"))))) and
+        al_truthy((
+            (al_bool((not (i in cx.get("lead")))) if al_truthy(member(al_at(ins, 9), [10, 11])) else None)
+            if al_equal(cx.get("arch"), "aarch64")
+            else (al_bool((not (i in cx.get("lead")))) if al_truthy(member(al_at(ins, 9), [5, 6])) else None)
+        )) and
         al_truthy(xcl_cc_verdict(cx, i, ins, st, key))):
         return cons(map_put(cx, "vd", map_put(cx.get("vd"), i, True)), True)
     else:
@@ -1238,7 +1249,7 @@ def xcl_mregs(m):
 def xcl_vd(ins):
     return vec_set(ins, 7, True)
 
-# Condition class of x86 condition code cc for compare refinement.
+# Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz).
 def xcl_x86_cls(cc: int) -> int:
     if al_num_eq(cc, 2):
         return 1
@@ -1248,6 +1259,10 @@ def xcl_x86_cls(cc: int) -> int:
         return 3
     elif al_num_eq(cc, 7):
         return 4
+    elif al_num_eq(cc, 4):
+        return 5
+    elif al_num_eq(cc, 5):
+        return 6
     else:
         return 0
 
@@ -1341,7 +1356,7 @@ def xcl_x86_alu(code: str, p0: int, q: int, end: int, pf: int, rex: int, b: int)
                     if al_truthy(edst)
                     else xcl_eop(n, 0, mr, [ek], w, True, None, [gk, 80], xcl_alu_ss(k, [gk]), nm)
                 )
-                if (al_truthy(r3) and al_num_eq(k, 1) and (not al_num_eq(gk, ek))):
+                if (al_truthy(r3) and al_num_eq(k, 1) and al_num_eq(w, 8) and (not al_num_eq(gk, ek))):
                     return xcl_vd(ins)
                 else:
                     return ins

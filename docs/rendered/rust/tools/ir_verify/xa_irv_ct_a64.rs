@@ -359,7 +359,7 @@ pub fn xca_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xca_wz(st, d, r, xcb_fresh(idx))
     };
     if al_eq(op, sym("subs-r")) {
-        let va0 = (if (n == 31) { None } else { xcb_vn(st1, n) });
+        let va0 = (if ((n == 31) || (d == n)) { None } else { xcb_vn(st, n) });
         let need_vn = ((!(n == 31)) && ((!(d == n)) && va0.is_none()));
         let va = (if al_truthy(&(need_vn)) { xcb_fresh(idx) } else { va0 });
         let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, n, a, va) } else { st1 });
@@ -404,7 +404,7 @@ pub fn xca_step_addi(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     ) }) });
     if al_truthy(&(fl)) {
         let rn = nth(2, ins);
-        let va0 = xcb_vn(st1, rn);
+        let va0 = (if ((rn == 31) || (d == rn)) { None } else { xcb_vn(st, rn) });
         let need_vn = (if al_truthy(&(sub_p)) { ((!(rn == 31)) && ((!(d == rn)) && va0.is_none())) } else { None });
         let va = (if al_truthy(&(need_vn)) { xcb_fresh(idx) } else { va0 });
         let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, rn, a, va) } else { st1 });
@@ -1424,12 +1424,17 @@ pub fn xca_simd_op_p(op: Val) -> bool {
     )
 }
 
-/// Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-/// x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-/// and flags public.
-pub fn xca_entry_state(avs: Vec<Val>) -> Val {
+/// Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+/// parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+pub fn xca_entry_state(avs: Vec<Val>, ps: Val) -> Val {
     let regs = xca_entry_pub_loop(0, HashMap::new());
-    let regs2 = xcb_bind_arg_regs(regs, vec![0, 1, 2, 3, 4, 5, 6, 7], avs);
+    let regs2 = xcb_bind_typed_args(
+        regs,
+        vec![0, 1, 2, 3, 4, 5, 6, 7],
+        vec![32, 33, 34, 35, 36, 37, 38, 39],
+        ps,
+        avs
+    );
     vec![
         map_put(map_put(map_put(regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![None, None, None],

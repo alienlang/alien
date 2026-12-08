@@ -633,6 +633,8 @@ def xct_cls(kind: str, objrel) -> int:
             return 1
         else:
             return 2
+    elif (objrel < 0):
+        return 2
     elif (objrel < xct_meta_end(kind)):
         return 0
     else:
@@ -656,6 +658,8 @@ def xct_objrel(base, disp, idx_p: bool, idx_nn: bool):
 def xct_orel_w(objrel, w: int):
     if (not numberp(objrel)):
         return objrel
+    elif (objrel < 0):
+        return None
     elif (((objrel < 16) and (al_wrap((objrel + w)) > 16)) or
         ((objrel < 24) and (al_wrap((objrel + w)) > 24))):
         return [objrel]
@@ -666,14 +670,18 @@ def xct_orel_w(objrel, w: int):
 def xct_meta_load_p(c: XaiCfgMap, base, objrel) -> bool:
     return (
         (
-            xav_list_all_p(
-                (lambda id: (
-                    lambda k:
-                        (al_bool((objrel < xct_meta_end(k))) if al_truthy(xct_meta_kind_p(k)) else None)
-                )(al_at(xct_rg_get(c, id), 3))),
-                map_keys(xct_rs(base))
+            (
+                xav_list_all_p(
+                    (lambda id: (
+                        lambda k:
+                            (al_bool((objrel < xct_meta_end(k))) if al_truthy(xct_meta_kind_p(k)) else None)
+                    )(al_at(xct_rg_get(c, id), 3))),
+                    map_keys(xct_rs(base))
+                )
+                if (not (xct_rs(base) is None))
+                else None
             )
-            if (not (xct_rs(base) is None))
+            if (objrel >= 0)
             else None
         )
         if numberp(objrel)

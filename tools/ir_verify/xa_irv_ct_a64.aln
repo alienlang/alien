@@ -217,7 +217,7 @@
          (st1 (if (and ext (fx= d 31)) (xcb-set st 31 r) (xca-wz st d r (xcb-fresh idx)))))
     (cond
       ((eq op 'subs-r)
-       (let* ((va0 (if (fx= n 31) nil (xcb-vn st1 n)))
+       (let* ((va0 (if (or (fx= n 31) (fx= d n)) nil (xcb-vn st n)))
               (need-vn (and (not (fx= n 31)) (not (fx= d n)) (null va0)))
               (va (if need-vn (xcb-fresh idx) va0))
               (st2 (if need-vn (xcb-set-vn st1 n a va) st1)))
@@ -244,7 +244,7 @@
                     (t (xcb-off-vn (xcb-set-vn st d r (xcb-fresh idx)) (if (fx= (nth 2 ins) 31) nil (xcb-vn st (nth 2 ins))) k idx)))))
     (if fl
       (let* ((rn (nth 2 ins))
-             (va0 (xcb-vn st1 rn))
+             (va0 (if (or (fx= rn 31) (fx= d rn)) nil (xcb-vn st rn)))
              (need-vn (and sub-p (not (fx= rn 31)) (not (fx= d rn)) (null va0)))
              (va (if need-vn (xcb-fresh idx) va0))
              (st2 (if need-vn (xcb-set-vn st1 rn a va) st1)))
@@ -868,12 +868,11 @@
           v-sha256su1) t)
         (else nil))))
 
-;; Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-;; x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-;; and flags public.
-(def xca-entry-state ((avs list))
+;; Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+;; parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+(def xca-entry-state ((avs list) ps)
   (let* ((regs (xca-entry-pub-loop 0 (map)))
-         (regs2 (xcb-bind-arg-regs regs (list 0 1 2 3 4 5 6 7) avs)))
+         (regs2 (xcb-bind-typed-args regs (list 0 1 2 3 4 5 6 7) (list 32 33 34 35 36 37 38 39) ps avs)))
     (vec (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
 
 ;; Public values for register keys k..63.
