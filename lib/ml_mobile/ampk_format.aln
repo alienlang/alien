@@ -1,0 +1,294 @@
+;;; lib/ml_mobile/ampk_format.aln -- the AMPK v1 container writer.
+;;;
+;;; Pure (--caps none). Mirrors the byte layout of ext/ml_mobile/ampk_format.h (docs/ALIEN-ML-MOBILE-DESIGN.md,
+;;; Section 4 and Appendix A) and lays out a package as one byte string: the 128-byte header, 16 section
+;;; descriptors, META at offset 640, every later section at align_up(previous end, 2^align) with zero gaps,
+;;; WEIGHTS last among the known sections, weight spans on 16 KiB boundaries holding 64-byte aligned arrays,
+;;; and the XXH64 of the whole file in the header. The tests check every constant here against the C header.
+
+(module ml_mobile.ampk_format
+  (import compress_xxh :as xx)
+  (export AmpkTensor make-ampktensor ampktensor-dtype ampktensor-layout ampktensor-dims ampktensor-span
+          ampktensor-quant ampktensor-scale
+          AmpkExtra make-ampkextra
+          AmpkSpec make-ampkspec
+          zeros le16 le32 le64 align-up
+          sec-meta sec-tensors sec-weights sec-plan sec-memplan sec-tokenizer
+          meta-offset prefix-bytes header-bytes
+          dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
+          block-elems block-bytes tensor-sizes
+          meta-section pack-ampk)
+
+  ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
+  ;; belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
+  (struct AmpkTensor (dtype i64) (layout i64) (dims (list i64)) (span i64) (quant str) (scale str))
+
+  ;; An unknown optional section for placement tests: kind, alignment exponent, bytes, and whether it follows
+  ;; WEIGHTS.
+  (struct AmpkExtra (kind i64) (align i64) (bytes str) (after-weights bool))
+
+  ;; A whole package: packer id, the META section bytes, tensors, PLAN, MEMPLAN, an optional TOKENIZER ("" for
+  ;; none) and unknown optional sections.
+  (struct AmpkSpec (packer str) (meta str) (tensors (list AmpkTensor)) (plan str) (memplan str) (tokenizer str)
+                   (extras (list AmpkExtra)))
+
+  ;; A section being placed: kind, descriptor flags, alignment exponent, bytes and (once placed) offset.
+  (struct Sec (kind i64) (flags i64) (align i64) (bytes str) (off i64))
+
+  ;; Section kinds (Appendix A.2).
+  (def sec-meta () -> i64 1)
+  ;; TENSORS.
+  (def sec-tensors () -> i64 2)
+  ;; WEIGHTS.
+  (def sec-weights () -> i64 3)
+  ;; PLAN.
+  (def sec-plan () -> i64 4)
+  ;; MEMPLAN.
+  (def sec-memplan () -> i64 5)
+  ;; TOKENIZER.
+  (def sec-tokenizer () -> i64 6)
+
+  ;; The offset of META, right after the header and the section table.
+  (def meta-offset () -> i64 640)
+  ;; The prefix the executor reads before it allocates: header, table and META's 512-byte fixed prefix.
+  (def prefix-bytes () -> i64 1152)
+  ;; The header size.
+  (def header-bytes () -> i64 128)
+
+  ;; GGUF type ids of the supported data types.
+  (def dt-f32 () -> i64 0)
+  ;; F16.
+  (def dt-f16 () -> i64 1)
+  ;; Q4_0.
+  (def dt-q4-0 () -> i64 2)
+  ;; Q8_0.
+  (def dt-q8-0 () -> i64 8)
+  ;; Q4_K.
+  (def dt-q4-k () -> i64 12)
+  ;; Q6_K.
+  (def dt-q6-k () -> i64 14)
+
+  ;; Elements per block of a data type (1 for the plain types).
+  (def block-elems ((dt i64)) -> i64
+    (cond ((or (fx= dt 0) (fx= dt 1)) 1) ((or (fx= dt 2) (fx= dt 8)) 32) (t 256)))
+
+  ;; Bytes per GGUF block of a data type.
+  (def block-bytes ((dt i64)) -> i64
+    (cond ((fx= dt 0) 4) ((fx= dt 1) 2) ((fx= dt 2) 18) ((fx= dt 8) 34) ((fx= dt 12) 144) (t 210)))
+
+  ;; The product of the dimensions after the first: the number of rows.
+  (def- rows-of ((dims (list i64))) -> i64
+    (if (null dims) 1 (rows-loop (cdr dims) 1)))
+
+  ;; Multiply the remaining dimensions into acc.
+  (def- rows-loop ((ds (list i64)) (acc i64)) -> i64
+    (if (null ds) acc (rows-loop (cdr ds) (fx* acc (car ds)))))
+
+  ;; The (quant bytes . scale bytes) of a tensor, as the validator recomputes them (Section 4.3, A.4): layout 0
+  ;; is rows of GGUF blocks; layouts 1 and 2 pad the rows to 4 or 8 and keep binary16 scales apart; layout 3
+  ;; splits K-quant super-blocks into header and quant arrays.
+  (def tensor-sizes ((dt i64) (layout i64) (dims (list i64))) -> (pair i64 i64)
+    (let* ((rows (rows-of dims))
+           (nb (fx/ (car dims) (block-elems dt))))
+      (cond
+        ((fx= layout 0) (cons (fx* rows (fx* nb (block-bytes dt))) 0))
+        ((or (fx= layout 1) (fx= layout 2))
+         (let* ((r (if (fx= layout 1) 4 8))
+                (padded (fx* (fx/ (fx+ rows (fx- r 1)) r) r))
+                (bq (if (fx= dt 2) 16 32)))
+           (cons (fx* (fx* padded nb) bq) (fx* (fx* padded nb) 2))))
+        (t (cons (fx* (fx* rows nb) (if (fx= dt 12) 128 192)) (fx* (fx* rows nb) (if (fx= dt 12) 16 18)))))))
+
+  ;; n zero bytes, built by doubling.
+  (def zeros ((n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx= n 1) (bytes-byte 0))
+      (t (let ((half (zeros (fx/ n 2)))) (cat half (cat half (if (fx= (fxand n 1) 1) (bytes-byte 0) "")))))))
+
+  ;; A little-endian u16.
+  (def le16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; A little-endian u32.
+  (def le32 ((v i64)) -> str (bytes-u32 v))
+
+  ;; A little-endian u64 (below 2^61).
+  (def le64 ((v i64)) -> str (bytes-u64 v))
+
+  ;; v rounded up to a multiple of the power of two a.
+  (def align-up ((v i64) (a i64)) -> i64
+    (fxand (fx+ v (fx- a 1)) (fx- 0 a)))
+
+  ;; The META section: the 512-byte fixed prefix from (offset . u32 value) fields plus the u64 static region
+  ;; size at offset 8, then the variable tail.
+  (def meta-section ((fields (list (pair i64 i64))) (region i64) (tail str)) -> str
+    (cat (put-fields (cat (zeros 8) (cat (le64 region) (zeros 496))) fields) tail))
+
+  ;; Overwrite each (offset . u32) field of a byte string.
+  (def- put-fields ((b str) (fields (list (pair i64 i64)))) -> str
+    (if (null fields) b (put-fields (bytes-patch-u32 b (car (car fields)) (cdr (car fields))) (cdr fields))))
+
+  ;; The spans' (offset . size) pairs and each tensor's (quant offset . scale offset), laid out in WEIGHTS:
+  ;; spans in index order on 16 KiB boundaries, arrays on 64-byte boundaries inside their span.
+  (def- layout-spans ((ts (list AmpkTensor)) (span i64) (nspans i64) (base i64) (spans (list (pair i64 i64)))
+                      (offs (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (fx>= span nspans)
+      (cons (reverse spans) offs)
+      (let* ((r (place-loop ts span base 0 nil))
+             (end (car r))
+             (size (align-up (fx- end base) 16384)))
+        (layout-spans ts (fx+ span 1) nspans (fx+ base size) (cons (cons base size) spans) (merge-offs offs (cdr r))))))
+
+  ;; Place the tensors of one span from cursor, walking every tensor; returns (end . ((index . (qoff . soff)) ...)).
+  (def- place-loop ((ts (list AmpkTensor)) (span i64) (cursor i64) (i i64) (acc (list (pair i64 (pair i64 i64)))))
+    -> (pair i64 (list (pair i64 (pair i64 i64))))
+    (cond
+      ((null ts) (cons cursor acc))
+      ((not (fx= (ampktensor-span (car ts)) span)) (place-loop (cdr ts) span cursor (fx+ i 1) acc))
+      (t (let* ((t0 (car ts))
+                (q (align-up cursor 64))
+                (qend (fx+ q (len (ampktensor-quant t0))))
+                (sc (if (fx= (len (ampktensor-scale t0)) 0) 0 (align-up qend 64)))
+                (end (if (fx= sc 0) qend (fx+ sc (len (ampktensor-scale t0))))))
+           (place-loop (cdr ts) span end (fx+ i 1) (cons (cons i (cons q sc)) acc))))))
+
+  ;; Add one span's placements to the index-ordered list of (qoff . soff).
+  (def- merge-offs ((offs (list (pair i64 i64))) (placed (list (pair i64 (pair i64 i64))))) -> (list (pair i64 i64))
+    (if (null placed) offs (merge-offs (set-nth offs (car (car placed)) (cdr (car placed))) (cdr placed))))
+
+  ;; The list with element i replaced (extending it with (0 . 0) as needed).
+  (def- set-nth ((xs (list (pair i64 i64))) (i i64) (v (pair i64 i64))) -> (list (pair i64 i64))
+    (cond
+      ((fx= i 0) (cons v (if (null xs) nil (cdr xs))))
+      ((null xs) (cons (cons 0 0) (set-nth nil (fx- i 1) v)))
+      (t (cons (car xs) (set-nth (cdr xs) (fx- i 1) v)))))
+
+  ;; The number of spans: one more than the largest span index.
+  (def- span-count ((ts (list AmpkTensor)) (acc i64)) -> i64
+    (if (null ts) acc (span-count (cdr ts) (if (fx>= (ampktensor-span (car ts)) acc) (fx+ (ampktensor-span (car ts)) 1) acc))))
+
+  ;; WEIGHTS: every array at its offset, zeros between, the size rounded up to 64 KiB.
+  (def- weights-bytes ((ts (list AmpkTensor)) (offs (list (pair i64 i64))) (pieces (list (pair i64 str))) (total i64)) -> str
+    (if (null ts)
+      (fill-pieces (sort-pieces pieces) 0 total nil)
+      (let* ((t0 (car ts))
+             (o (car offs))
+             (p1 (cons (cons (car o) (ampktensor-quant t0)) pieces))
+             (p2 (if (fx= (cdr o) 0) p1 (cons (cons (cdr o) (ampktensor-scale t0)) p1))))
+        (weights-bytes (cdr ts) (cdr offs) p2 total))))
+
+  ;; Pieces sorted by offset (insertion sort; tests place few tensors).
+  (def- sort-pieces ((ps (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null ps) nil (insert-piece (car ps) (sort-pieces (cdr ps)))))
+
+  ;; Insert one piece in offset order.
+  (def- insert-piece ((p (pair i64 str)) (ps (list (pair i64 str)))) -> (list (pair i64 str))
+    (cond ((null ps) (list p)) ((fx<= (car p) (car (car ps))) (cons p ps)) (t (cons (car ps) (insert-piece p (cdr ps))))))
+
+  ;; Concatenate the pieces with zero gaps, padded to total bytes.
+  (def- fill-pieces ((ps (list (pair i64 str))) (at i64) (total i64) (acc (list str))) -> str
+    (if (null ps)
+      (bytes-concat (reverse (cons (zeros (fx- total at)) acc)))
+      (fill-pieces (cdr ps) (fx+ (car (car ps)) (len (cdr (car ps)))) total
+                   (cons (cdr (car ps)) (cons (zeros (fx- (car (car ps)) at)) acc)))))
+
+  ;; The TENSORS section: header, one 64-byte entry per tensor, one 16-byte entry per span.
+  (def- tensors-section ((ts (list AmpkTensor)) (offs (list (pair i64 i64))) (spans (list (pair i64 i64)))) -> str
+    (cat (cat (le32 (len ts)) (cat (le32 (len spans)) (le64 0)))
+         (cat (tensor-entries ts offs 0 nil) (span-entries spans nil))))
+
+  ;; The tensor entries in table order (ids equal to the index).
+  (def- tensor-entries ((ts (list AmpkTensor)) (offs (list (pair i64 i64))) (i i64) (acc (list str))) -> str
+    (if (null ts)
+      (bytes-concat (reverse acc))
+      (let* ((t0 (car ts))
+             (dims (ampktensor-dims t0))
+             (o (car offs))
+             (e (bytes-concat (list (le32 i) (le16 (ampktensor-dtype t0)) (le16 (ampktensor-layout t0)) (le32 (len dims))
+                                    (le32 (ampktensor-span t0)) (dims4 dims) (le64 (car o)) (le64 (len (ampktensor-quant t0)))
+                                    (le64 (cdr o)) (le64 (len (ampktensor-scale t0)))))))
+        (tensor-entries (cdr ts) (cdr offs) (fx+ i 1) (cons e acc)))))
+
+  ;; Four u32 dimensions, unused ones 1.
+  (def- dims4 ((ds (list i64))) -> str
+    (dims4-loop ds 4 nil))
+
+  ;; Emit n dimensions.
+  (def- dims4-loop ((ds (list i64)) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (bytes-concat (reverse acc))
+      (dims4-loop (if (null ds) nil (cdr ds)) (fx- n 1) (cons (le32 (if (null ds) 1 (car ds))) acc))))
+
+  ;; The span entries.
+  (def- span-entries ((ss (list (pair i64 i64))) (acc (list str))) -> str
+    (if (null ss) (bytes-concat (reverse acc)) (span-entries (cdr ss) (cons (cat (le64 (car (car ss))) (le64 (cdr (car ss)))) acc))))
+
+  ;; The ordered sections: META, TOKENIZER, TENSORS, PLAN, MEMPLAN, the unknown optional sections before
+  ;; WEIGHTS, WEIGHTS, then those after it (offsets assigned later).
+  (def- section-list ((spec AmpkSpec) (tensors str) (weights str)) -> (list Sec)
+    (append (append (list (make-sec 1 0 6 (ampkspec-meta spec) 0))
+                    (if (fx= (len (ampkspec-tokenizer spec)) 0) nil (list (make-sec 6 0 6 (ampkspec-tokenizer spec) 0))))
+            (append (list (make-sec 2 0 6 tensors 0) (make-sec 4 0 6 (ampkspec-plan spec) 0) (make-sec 5 0 6 (ampkspec-memplan spec) 0))
+                    (append (extras-where (ampkspec-extras spec) nil)
+                            (cons (make-sec 3 0 16 weights 0) (extras-where (ampkspec-extras spec) t))))))
+
+  ;; The unknown optional sections on one side of WEIGHTS.
+  (def- extras-where ((xs (list AmpkExtra)) (after bool)) -> (list Sec)
+    (cond
+      ((null xs) nil)
+      ((equal (ampkextra-after-weights (car xs)) after)
+       (cons (make-sec (ampkextra-kind (car xs)) 1 (ampkextra-align (car xs)) (ampkextra-bytes (car xs)) 0) (extras-where (cdr xs) after)))
+      (t (extras-where (cdr xs) after))))
+
+  ;; Assign offsets: META at 640, each later section at align_up(previous end, 2^align).
+  (def- place-sections ((secs (list Sec)) (prev-end i64) (acc (list Sec))) -> (list Sec)
+    (if (null secs)
+      (reverse acc)
+      (let* ((s0 (car secs))
+             (off (if (null acc) 640 (align-up prev-end (fxshl 1 (sec-align s0))))))
+        (place-sections (cdr secs) (fx+ off (len (sec-bytes s0)))
+                        (cons (make-sec (sec-kind s0) (sec-flags s0) (sec-align s0) (sec-bytes s0) off) acc)))))
+
+  ;; The 16 descriptor slots of the placed sections.
+  (def- table-bytes ((placed (list Sec)) (n i64) (acc (list str))) -> str
+    (cond
+      ((fx>= n 16) (bytes-concat (reverse acc)))
+      ((null placed) (table-bytes nil (fx+ n 1) (cons (zeros 32) acc)))
+      (t (let ((s0 (car placed)))
+           (table-bytes (cdr placed) (fx+ n 1)
+                        (cons (bytes-concat (list (le32 (sec-kind s0)) (le32 (sec-flags s0)) (le64 (sec-off s0))
+                                                  (le64 (len (sec-bytes s0))) (le32 (sec-align s0)) (le32 0)))
+                              acc))))))
+
+  ;; The section bytes with their zero gaps, from offset 640 on.
+  (def- body-bytes ((placed (list Sec)) (at0 i64) (acc (list str))) -> str
+    (if (null placed)
+      (bytes-concat (reverse acc))
+      (let ((s0 (car placed)))
+        (body-bytes (cdr placed) (fx+ (sec-off s0) (len (sec-bytes s0)))
+                    (cons (sec-bytes s0) (cons (zeros (fx- (sec-off s0) at0)) acc))))))
+
+  ;; The packer id as 24 bytes of ASCII, zero padded (truncated beyond 24).
+  (def- packer-bytes ((id str)) -> str
+    (let ((id24 (if (fx> (len id) 24) (sub id 0 24) id))) (cat id24 (zeros (fx- 24 (len id24))))))
+
+  ;; The whole package: header with the file size and the XXH64 of the file (hash field read as zero), the
+  ;; section table, and every section in place.
+  (def pack-ampk ((spec AmpkSpec)) -> str
+    (let* ((ts (ampkspec-tensors spec))
+           (nspans (span-count ts 0))
+           (lay (layout-spans ts 0 nspans 0 nil nil))
+           (spans (car lay))
+           (offs (cdr lay))
+           (wend (if (null spans) 0 (let ((l (car (reverse spans)))) (fx+ (car l) (cdr l)))))
+           (weights (weights-bytes ts offs nil (align-up (if (fx= wend 0) 65536 wend) 65536)))
+           (placed (place-sections (section-list spec (tensors-section ts offs spans) weights) 0 nil))
+           (last (car (reverse placed)))
+           (fsize (fx+ (sec-off last) (len (sec-bytes last))))
+           (header (bytes-concat (list (le32 1263553857) (le16 1) (le16 0) (le32 128) (le32 (len placed)) (le64 fsize)
+                                       (le32 0) (le32 0) (packer-bytes (ampkspec-packer spec)) (le64 0) (zeros 64))))
+           (file (bytes-concat (list header (table-bytes placed 0 nil) (body-bytes placed 640 nil))))
+           (h (xx/xxh64 file))
+           (lo (mod h 4294967296)))
+      (bytes-patch-u32 (bytes-patch-u32 file 56 lo) 60 (/ (- h lo) 4294967296)))))

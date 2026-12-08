@@ -23,6 +23,7 @@
         (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod")
         (cons "ext/ml_mobile/ampk_tiers.c" "")
         (cons "ext/ml_mobile/ampk_cpu.c" "")
+        (cons "ext/ml_mobile/ampk_validate.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
@@ -811,7 +812,8 @@
       (let ((l (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=ampk_quant_a8_32_scalar"
                                                    "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
                                                    "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier"
-                                                   "--export=ampk_find_tier" "-o" (cat dir "/ampk.wasm"))
+                                                   "--export=ampk_find_tier" "--export=ampk_validate_prefix"
+                                                   "--export=ampk_validate_tensors" "-o" (cat dir "/ampk.wasm"))
                                              objs)) "")))
         (if (fx= (at l 0) 0)
           (progn (print "[PASS] wasm32 link of every unit, every kernel exported") 0)
@@ -1002,13 +1004,14 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
 ;; The component budgets of Section 7.11 (bytes, Apple full profile) that are not landed yet, as (name . bytes);
-;; the landed units (the text kernels of every tier and the environment wrapper) are measured instead.
+;; the landed units (the text kernels of every tier, the environment wrapper and the structural validator) are
+;; measured instead. Core is only partly landed, so its whole reservation stays counted as well (conservative).
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "core" 36000) (cons "attention and norms" 14000) (cons "sampler and tokenizer" 14000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000)) nil)))
 
-;; The budget of the landed text-kernel component (Section 7.11).
-(def- kernel-budget () -> i64 64000)
+;; The budget the landed units are held to: the text kernels (64,000) and core (36,000), whose parts they are.
+(def- kernel-budget () -> i64 100000)
 
 ;; The sum of the budgets.
 (def- budget-sum ((cs (list (pair str i64)))) -> i64
