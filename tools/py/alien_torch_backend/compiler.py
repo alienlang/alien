@@ -717,11 +717,21 @@ def _lower_ew_group(
         out_specs.append((opt.rt_dtype, val_map[onode]))
         env[onode] = opt
 
-    sig = repr((in_specs, out_specs, ops_out, out_shape)).encode("utf-8")
+    _c_st = _contig_strides(out_shape)
+    _norm_ins = tuple(
+        (dt, "S" if all(st == 0 for st in sts) else ("C" if (not out_shape or list(sts) == list(_c_st)) else sts))
+        for dt, sts in in_specs
+    )
+    _all_cs = all(tag in ("S", "C") for _, tag in _norm_ins)
+    _u32_flag = total_elems < (1 << 31)
+    _sig_shape = () if _all_cs else ((-1,) + tuple(out_shape[1:]) if out_shape else ())
+    sig = repr((_norm_ins, out_specs, ops_out, _sig_shape, _u32_flag)).encode("utf-8")
     kname = f"alien_ew_{hashlib.sha256(sig).hexdigest()[:12]}"
     kptx = ptx.emit_fused_ew_ptx(kname, in_specs, out_specs, ops_out, out_shape)
+    vw = ptx.ew_vec_width(in_specs, out_specs, ops_out, out_shape)
     kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
-    gx = max(1, min(16384, (total_elems + 255) // 256))
+    eff_work = max(1, (total_elems + vw - 1) // vw)
+    gx = max(1, min(16384, (eff_work + 255) // 256))
     kargs = [f"r:{t.rt_dtype}:{t.ref}" for t in in_tensors]
     kargs.extend(f"w:{t.rt_dtype}:{t.ref}" for t in out_pts)
     kargs.append(f"s:i64:{total_elems}")
@@ -830,6 +840,7 @@ def _lower_gemm_like(
     env: Dict[fx.Node, PlanTensor],
     consumed: Set[fx.Node],
     enable_epilogue: bool,
+    graph_out_set: Optional[Set[fx.Node]] = None,
 ) -> None:
     t = node.target
     if t == aten.bmm.default:
@@ -873,18 +884,37 @@ def _lower_gemm_like(
                     tail_node = u
 
     # Do NOT fuse trailing activation when addmm has a non-1D bias (otherwise act would apply before 2D bias).
+    gouts = graph_out_set or set()
+    mid_view_node: Optional[fx.Node] = None
+    final_shape: Tuple[int, ...] = (M, N)
     can_fuse_act = enable_epilogue and (t != aten.addmm.default or bias_pt is not None)
-    if can_fuse_act and len(tail_node.users) == 1:
+    if can_fuse_act and len(tail_node.users) == 1 and tail_node not in gouts:
         u = next(iter(tail_node.users))
-        if u.op == "call_function" and u.target in (
+        cand_act = u
+        v_node: Optional[fx.Node] = None
+        if (
+            u.op == "call_function"
+            and u.target in (aten.view.default, aten._unsafe_view.default, aten.reshape.default)
+            and u not in gouts
+            and len(u.users) == 1
+        ):
+            v_meta = _meta_val(u)
+            if isinstance(v_meta, torch.Tensor) and v_meta.numel() == M * N:
+                v_node = u
+                cand_act = next(iter(u.users))
+        if cand_act.op == "call_function" and cand_act.target in (
             aten.relu.default, aten.silu.default, aten.sigmoid.default, aten.tanh.default, aten.gelu.default
         ):
-            if u.target == aten.gelu.default:
-                act_name = "gelu_tanh" if u.kwargs.get("approximate", "none") == "tanh" else "gelu"
+            if cand_act.target == aten.gelu.default:
+                act_name = "gelu_tanh" if cand_act.kwargs.get("approximate", "none") == "tanh" else "gelu"
             else:
-                act_name = _UNARY_EW_OPS[u.target]
-            consumed.add(u)
-            tail_node = u
+                act_name = _UNARY_EW_OPS[cand_act.target]
+            if v_node is not None:
+                mid_view_node = v_node
+                final_shape = tuple(int(d) for d in _meta_val(v_node).shape)
+                consumed.add(v_node)
+            consumed.add(cand_act)
+            tail_node = cand_act
 
     # Fast path 1: First-class CR10-W1 POP_LT_GEMM (cuBLASLt + fused sm_80 mma.sync BF16/FP16/FP32 GEMM+bias+act)
     lt_supported_act = act_name in ("none", "relu", "silu", "gelu_tanh")
@@ -905,10 +935,13 @@ def _lower_gemm_like(
         if dt == torch.float32 and bool(torch.backends.cuda.matmul.allow_tf32):
             ep = f"{ep}_tf32"
         reg = pb.add_op(f"LT_GEMM {ep} {a_base.ref} {b_base.ref} {b_ref} {M} {N} {K} {int(ta)} {int(tb)}", numel=M * N)
-        out_pt = PlanTensor(f"r:{reg}", (M, N), _contig_strides((M, N)), 0, dt)
-        env[tail_node] = out_pt
+        out_pt_2d = PlanTensor(f"r:{reg}", (M, N), _contig_strides((M, N)), 0, dt)
+        out_pt_fin = PlanTensor(f"r:{reg}", final_shape, _contig_strides(final_shape), 0, dt)
+        env[tail_node] = out_pt_fin
+        if mid_view_node is not None:
+            env[mid_view_node] = out_pt_fin
         if tail_node is not node:
-            env[node] = out_pt
+            env[node] = out_pt_2d
         _GLOBAL_STATS["gemm_epilogues_fused"] += 1
         return
 
@@ -944,7 +977,10 @@ def _lower_gemm_like(
             kargs.append(f"r:{res_pt.rt_dtype}:{res_pt.ref}")
         kargs.extend([f"w:{out_pt.rt_dtype}:{out_pt.ref}", f"s:i64:{M * N}", f"s:i64:{N}"])
         pb.launch(kid, gx, 256, kargs)
-        env[tail_node] = out_pt
+        out_pt_fin = PlanTensor(out_pt.ref, final_shape, _contig_strides(final_shape), 0, dt)
+        env[tail_node] = out_pt_fin
+        if mid_view_node is not None:
+            env[mid_view_node] = out_pt_fin
         if tail_node is not node:
             env[node] = out_pt
         _GLOBAL_STATS["gemm_epilogues_fused"] += 1
@@ -1124,7 +1160,7 @@ def _lower_special_op(
             f"s:i64:{cols}",
             f"s:f32:{ptx.f32_scalar_tok(eps)}",
         ])
-        pb.launch(kid, rows, 256, kargs)
+        pb.launch(kid, ptx.layernorm_row_grid(x.rt_dtype, rows, cols), 256, kargs)
         tuple_env[node] = (y_pt, m_pt, r_pt)
         return
 
@@ -1154,7 +1190,7 @@ def _lower_special_op(
             if w_pt is not None:
                 kargs.append(f"r:{w_pt.rt_dtype}:{w_pt.ref}")
             kargs.extend([f"w:{dx_pt.rt_dtype}:{dx_pt.ref}", f"s:i64:{rows}", f"s:i64:{cols}"])
-            pb.launch(kid, rows, 256, kargs)
+            pb.launch(kid, ptx.layernorm_row_grid(x.rt_dtype, rows, cols), 256, kargs)
         if mask[1] or mask[2]:
             dw_pt = pb.alloc(x.dtype, (cols,)) if mask[1] else None
             db_pt = pb.alloc(x.dtype, (cols,)) if mask[2] else None
@@ -1305,6 +1341,177 @@ def _lower_special_op(
 # Compiled Plan Wrapper & Shape-Bucketed Subgraph Runner
 # ---------------------------------------------------------------------------
 
+
+
+def _try_lower_rmsnorm(
+    pb: PlanBuilder,
+    start_node: fx.Node,
+    env: Dict[fx.Node, PlanTensor],
+    consumed: Set[fx.Node],
+    graph_out_set: Set[fx.Node],
+) -> bool:
+    """Matches fused RMSNorm subgraph:
+      (opt _to_copy f32) -> pow(2)/mul(x,x) -> mean([-1], keepdim=True) -> add(eps) -> rsqrt
+      -> mul(x_f32, rstd) -> (opt _to_copy orig_dt) -> (opt mul(weight))
+    and lowers to 1-pass vectorized 128-bit alien_rmsnorm_fwd_* PTX!
+    """
+    # Anchor at x_f32 = _to_copy(x, f32) OR sq = pow(x, 2.0) / mul(x, x)
+    n = start_node
+    x_node = None
+    x_cast = None
+    sq_node = None
+    if n.target == aten._to_copy.default and n.kwargs.get("dtype") == torch.float32 and n.kwargs.get("device") is None and isinstance(n.args[0], fx.Node):
+        # Must be used ONLY by (sq, mul(x_f32, inv)) or (sq1, sq2, mul)
+        x_cast = n
+        x_node = n.args[0]
+        if x_node not in env:
+            return False
+        for u in n.users:
+            if u.target == aten.pow.Tensor_Scalar and len(u.args) >= 2 and float(u.args[1]) == 2.0:
+                sq_node = u
+                break
+            if u.target == aten.mul.Tensor and u.args[0] is n and u.args[1] is n:
+                sq_node = u
+                break
+        if sq_node is None:
+            return False
+        x_work = x_cast
+    elif n.target == aten.pow.Tensor_Scalar and len(n.args) >= 2 and isinstance(n.args[0], fx.Node) and float(n.args[1]) == 2.0:
+        sq_node = n
+        x_node = n.args[0]
+        x_work = x_node
+        if x_node not in env:
+            return False
+    elif n.target == aten.mul.Tensor and isinstance(n.args[0], fx.Node) and n.args[0] is n.args[1]:
+        sq_node = n
+        x_node = n.args[0]
+        x_work = x_node
+        if x_node not in env:
+            return False
+    else:
+        return False
+
+    x_pt = env[x_node]
+    if x_pt.dtype not in (torch.bfloat16, torch.float32) or len(x_pt.shape) < 2:
+        return False
+    N = x_pt.shape[-1]
+    M = x_pt.numel // max(1, N)
+    if M <= 0 or N <= 0:
+        return False
+
+    # sq -> mean([-1], keepdim=True)
+    if len(sq_node.users) != 1 or sq_node in graph_out_set:
+        return False
+    mean_node = next(iter(sq_node.users))
+    if mean_node.target != aten.mean.dim or len(mean_node.args) < 3:
+        return False
+    dims = mean_node.args[1]
+    keepdim = bool(mean_node.args[2])
+    if not keepdim or not isinstance(dims, (list, tuple)) or len(dims) != 1:
+        return False
+    dim = int(dims[0])
+    if dim < 0:
+        dim += len(x_pt.shape)
+    if dim != len(x_pt.shape) - 1:
+        return False
+    if len(mean_node.users) != 1 or mean_node in graph_out_set:
+        return False
+
+    # mean -> add(eps)
+    add_node = next(iter(mean_node.users))
+    if add_node.target != aten.add.Tensor or float(add_node.kwargs.get("alpha", 1.0)) != 1.0:
+        return False
+    eps = None
+    if add_node.args[0] is mean_node and isinstance(add_node.args[1], (int, float)):
+        eps = float(add_node.args[1])
+    elif add_node.args[1] is mean_node and isinstance(add_node.args[0], (int, float)):
+        eps = float(add_node.args[0])
+    if eps is None or len(add_node.users) != 1 or add_node in graph_out_set:
+        return False
+
+    # add -> rsqrt
+    rsqrt_node = next(iter(add_node.users))
+    if rsqrt_node.target != aten.rsqrt.default:
+        return False
+
+    # rsqrt -> mul(x_work, rsqrt)
+    mul_norm = None
+    for u in rsqrt_node.users:
+        if u.target == aten.mul.Tensor and ((u.args[0] is x_work and u.args[1] is rsqrt_node) or (u.args[1] is x_work and u.args[0] is rsqrt_node)):
+            mul_norm = u
+            break
+    if mul_norm is None:
+        return False
+
+    # Check x_cast only used by sq_node and mul_norm (if present)
+    if x_cast is not None:
+        if x_cast in graph_out_set or any(u not in (sq_node, mul_norm) for u in x_cast.users):
+            return False
+
+    # Check if rsqrt_node is needed outside mul_norm (e.g. saved for backward!)
+    save_rstd = (rsqrt_node in graph_out_set) or any(u is not mul_norm for u in rsqrt_node.users)
+    if save_rstd and _meta_val(rsqrt_node).dtype != torch.float32:
+        return False
+
+    # Follow optional cast back + optional weight multiply
+    chain = [sq_node, mean_node, add_node, rsqrt_node, mul_norm]
+    if x_cast is not None:
+        chain.append(x_cast)
+
+    tail = mul_norm
+    out_dt = _meta_val(tail).dtype
+    if len(tail.users) == 1 and tail not in graph_out_set:
+        u = next(iter(tail.users))
+        if u.target == aten._to_copy.default and u.kwargs.get("device") is None and u.kwargs.get("dtype") in (torch.bfloat16, torch.float32):
+            tail = u
+            out_dt = u.kwargs["dtype"]
+            chain.append(u)
+
+    w_pt: Optional[PlanTensor] = None
+    if len(tail.users) == 1 and tail not in graph_out_set:
+        u = next(iter(tail.users))
+        if u.target == aten.mul.Tensor:
+            other = u.args[1] if u.args[0] is tail else u.args[0]
+            if isinstance(other, fx.Node) and other in env:
+                cand_w = env[other]
+                if cand_w.shape == (N,) and cand_w.dtype in (torch.bfloat16, torch.float32):
+                    w_pt = pb.ensure_contiguous(cand_w)
+                    tail = u
+                    out_dt = _meta_val(tail).dtype
+                    chain.append(u)
+
+    if out_dt not in (torch.bfloat16, torch.float32):
+        return False
+
+    x_c = pb.ensure_contiguous(x_pt)
+    y_pt = pb.alloc(out_dt, x_pt.shape)
+    rs_pt: Optional[PlanTensor] = None
+    if save_rstd:
+        rs_shape = tuple(int(d) for d in _meta_val(rsqrt_node).shape)
+        rs_pt = pb.alloc(torch.float32, rs_shape)
+
+    kname, kptx = ptx.emit_rmsnorm_fwd_ptx(
+        x_c.rt_dtype, y_pt.rt_dtype, w_pt is not None, (w_pt.rt_dtype if w_pt else ""), save_rstd, N
+    )
+    kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+    kargs = [f"r:{x_c.rt_dtype}:{x_c.ref}"]
+    if w_pt is not None:
+        kargs.append(f"r:{w_pt.rt_dtype}:{w_pt.ref}")
+    kargs.append(f"w:{y_pt.rt_dtype}:{y_pt.ref}")
+    if rs_pt is not None:
+        kargs.append(f"w:f32:{rs_pt.ref}")
+    kargs.extend([f"s:i64:{M}", f"s:i64:{N}", f"s:f32:{eps}"])
+    pb.launch(kid, M, 256, kargs)
+
+    env[tail] = y_pt
+    if rs_pt is not None:
+        env[rsqrt_node] = rs_pt
+    for cn in chain:
+        consumed.add(cn)
+    _GLOBAL_STATS["ew_kernels_fused"] += 1
+    return True
+
+
 class _CompiledBucket:
     def __init__(
         self,
@@ -1368,9 +1575,9 @@ class _CompiledBucket:
                 p_idx += 1
         self._slab_elems = slab_elems
         # Cap contiguous output slabs so giant backward graphs reuse PyTorch caching allocator blocks.
-        max_slab_mb = int(os.environ.get("ALIEN_TORCH_MAX_SLAB_MB", "128"))
+        max_slab_mb = int(os.environ.get("ALIEN_TORCH_MAX_SLAB_MB", "256"))
         self._use_slab = (
-            self.n_plan_out >= 3
+            self.n_plan_out >= 2
             and self._single_dt is not None
             and (max_slab_mb <= 0 or total_out_bytes <= (max_slab_mb << 20))
         )
@@ -1628,7 +1835,10 @@ class AlienSubgraphModule(torch.nn.Module):
                 i += 1
                 continue
             if n.target in (aten.mm.default, aten.addmm.default, aten.bmm.default):
-                _lower_gemm_like(pb, n, env, consumed, self.cfg.enable_gemm_epilogue)
+                _lower_gemm_like(pb, n, env, consumed, self.cfg.enable_gemm_epilogue, graph_out_set)
+                i += 1
+                continue
+            if _try_lower_rmsnorm(pb, n, env, consumed, graph_out_set):
                 i += 1
                 continue
             if _is_ew_node(n):
@@ -1758,8 +1968,13 @@ class AlienSubgraphModule(torch.nn.Module):
                 t_idx = b.tensor_arg_indices
                 dev_i = b.dev_idx
                 in_dts = b.in_torch_dtypes
+                prev_refs = b._prev_refs
+                prev_ptrs = b._prev_ptrs
                 for i in b._static_indices:
                     a = args[t_idx[i]]
+                    ref = prev_refs[i]
+                    if ref is not None and a is ref() and a.data_ptr() == prev_ptrs[i] and a.dtype == in_dts[i] and a.shape == b.in_shapes[i] and a.stride() == b.in_strides[i]:
+                        continue
                     if (
                         not isinstance(a, torch.Tensor)
                         or not a.is_cuda
@@ -1820,6 +2035,7 @@ def _build_decompositions() -> Dict[Any, Callable]:
         aten.smooth_l1_loss.default,
         aten.huber_loss.default,
         aten.dropout.default,
+        aten.linalg_vector_norm.default,
     ])
     decomps.update(extra)
     # Keep native_layer_norm, _softmax, _log_softmax, addmm, mm, bmm, gelu intact for fused kernels!
@@ -1874,6 +2090,24 @@ def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], c
                 wrapped = AlienSubgraphModule(submod, cfg)
                 setattr(fused_gm, node.target, wrapped)
     fused_gm.recompile()
+    non_ph = [n for n in fused_gm.graph.nodes if n.op != "placeholder"]
+    if (
+        len(non_ph) == 2
+        and non_ph[0].op == "call_module"
+        and non_ph[1].op == "output"
+        and isinstance(fused_gm.get_submodule(non_ph[0].target), AlienSubgraphModule)
+    ):
+        phs = [n for n in fused_gm.graph.nodes if n.op == "placeholder"]
+        call_n, out_n = non_ph[0], non_ph[1]
+        out_val = out_n.args[0]
+        if list(call_n.args) == phs and not call_n.kwargs:
+            sub = fused_gm.get_submodule(call_n.target)
+            if out_val is call_n:
+                return sub.forward
+            if isinstance(out_val, tuple) and len(out_val) == 1 and out_val[0] is call_n:
+                return lambda *a, _f=sub.forward: (_f(*a),)
+            if isinstance(out_val, list) and len(out_val) == 1 and out_val[0] is call_n:
+                return lambda *a, _f=sub.forward: [_f(*a)]
     return fused_gm
 
 
@@ -1899,6 +2133,46 @@ def alien_backend(
 
     decomps = _build_decompositions()
 
+    def _has_mutating_op(g: fx.GraphModule) -> bool:
+        for gn in g.graph.nodes:
+            if gn.op == "call_function":
+                schema = getattr(gn.target, "_schema", None)
+                if schema is not None and getattr(schema, "is_mutable", False):
+                    return True
+        return False
+
+    # Fast inference path: bypass AOTAutograd wrapper overhead under torch.no_grad() / inference_mode().
+    # Uses tracing_mode="fake" so caller example_inputs and module buffers are never mutated, and
+    # bails out cleanly to AOTAutograd if any mutating/in-place op is present.
+    def _has_symint(xs: Sequence[Any]) -> bool:
+        for x in xs:
+            if isinstance(x, torch.SymInt):
+                return True
+            if isinstance(x, torch.Tensor) and any(isinstance(s, torch.SymInt) for s in x.shape):
+                return True
+        return False
+
+    if (
+        not torch.is_grad_enabled()
+        and os.environ.get("ALIEN_TORCH_FORCE_AOT", "0") != "1"
+        and not _has_symint(example_inputs)
+    ):
+        try:
+            from torch.fx.experimental.proxy_tensor import make_fx
+            has_cuda = any(isinstance(x, torch.Tensor) and x.is_cuda for x in example_inputs)
+            if has_cuda:
+                from torch._subclasses.fake_tensor import FakeTensor
+                already_fake = any(isinstance(x, FakeTensor) for x in example_inputs)
+                with torch.no_grad():
+                    if already_fake:
+                        decomp_gm = make_fx(gm, decomposition_table=decomps, tracing_mode="real")(*example_inputs)
+                    else:
+                        decomp_gm = make_fx(gm, decomposition_table=decomps, tracing_mode="fake", _allow_non_fake_inputs=True)(*example_inputs)
+                if not _has_mutating_op(decomp_gm):
+                    return _compile_fx_partitioned(decomp_gm, example_inputs, cfg)
+        except Exception:
+            pass
+
     def fw_compiler(fw_gm: fx.GraphModule, fw_inputs: Sequence[Any]) -> Callable:
         return make_boxed_func(_compile_fx_partitioned(fw_gm, fw_inputs, cfg))
 
@@ -1918,3 +2192,34 @@ def alien_backend(
         example_inputs,
         **aot_kwargs,
     )
+
+
+def compile_static(
+    mod: torch.nn.Module,
+    *example_inputs: Any,
+    options: Optional[Dict[str, Any]] = None,
+) -> Callable:
+    """AOT zero-Dynamo inference compiler: traces once via make_fx into a single Alien CUDA Graph."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    opts = options or {}
+    cfg = AlienBackendConfig(
+        enable_cgraph=bool(opts.get("enable_cgraph", os.environ.get("ALIEN_TORCH_CGRAPH", "1") != "0")),
+        min_partition_ops=int(opts.get("min_partition_ops", int(os.environ.get("ALIEN_TORCH_MIN_OPS", "1")))),
+        enable_ew_fusion=bool(opts.get("enable_ew_fusion", True)),
+        enable_gemm_epilogue=bool(opts.get("enable_gemm_epilogue", True)),
+        enable_min_cut_remat=False,
+        verbose=bool(opts.get("verbose", os.environ.get("ALIEN_TORCH_VERBOSE", "0") == "1")),
+        debug_fallback_raise=bool(opts.get("debug_fallback_raise", os.environ.get("ALIEN_TORCH_RAISE", "0") == "1")),
+    )
+    if getattr(mod, "training", False):
+        raise ValueError("compile_static requires an eval-mode module (call mod.eval() first)")
+    decomps = _build_decompositions()
+    with torch.no_grad():
+        gm = make_fx(mod, decomposition_table=decomps, tracing_mode="fake", _allow_non_fake_inputs=True)(*example_inputs)
+        for gn in gm.graph.nodes:
+            if gn.op == "call_function":
+                schema = getattr(gn.target, "_schema", None)
+                if schema is not None and getattr(schema, "is_mutable", False):
+                    raise ValueError(f"compile_static does not support mutating op {gn.target}; use torch.compile(backend='alien')")
+        return _compile_fx_partitioned(gm, example_inputs, cfg)

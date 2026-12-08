@@ -500,6 +500,171 @@ def test_zero_copy_eager_pool_and_slice_scatter() -> None:
     print("[PASS] test_zero_copy_eager_pool_and_slice_scatter")
 
 
+
+def test_v3_vec_ew_rmsnorm_zero_aot_and_static() -> None:
+    """Tests v3 universal zero-spill V=8 EW, 1-pass RMSNorm, view-penetrating LT_GEMM,
+    Zero-AOT no_grad inference, compile_static, linalg_vector_norm, and batch-invariant PTX caching."""
+    torch.manual_seed(123)
+    dev = torch.device("cuda")
+
+    # 1. Universal zero-spill V=8 BF16 EW: non-pow2 D=2558 + bool mask + deep 20-op chain + odd tail
+    x = torch.randn(128, 2558, device=dev, dtype=torch.bfloat16)
+    b = torch.randn(1, 2558, device=dev, dtype=torch.bfloat16)
+    m = torch.randn(128, 2558, device=dev) > 0
+    def deep_ew(a, bias, mask):
+        h = a + bias
+        for _ in range(5):
+            h = torch.where(mask, torch.nn.functional.silu(h) + a * 0.1, h * 0.25)
+        return h
+    torch._dynamo.reset()
+    f_ew = torch.compile(deep_ew, backend=atb.alien_backend)
+    y_ref = deep_ew(x, b, m)
+    y_al = f_ew(x, b, m)
+    cos = torch.nn.functional.cosine_similarity(y_ref.float().flatten(), y_al.float().flatten(), dim=0).item()
+    assert cos > 0.9995, f"universal V=8 EW cos={cos}"
+
+    # 2. Misaligned BF16 view falls back cleanly to exact scalar path
+    xm = x.view(-1)[1:4096]
+    ym = b.view(-1)[1:1001]
+    fn_mis = lambda t: torch.nn.functional.silu(t) + t * 0.5
+    torch._dynamo.reset()
+    out_m = torch.compile(fn_mis, backend=atb.alien_backend)(xm)
+    ref_m = fn_mis(xm)
+    assert (ref_m.float() - out_m.float()).abs().max().item() <= 3.2e-2
+    assert (fn_mis(ym).float() - torch.compile(fn_mis, backend=atb.alien_backend)(ym).float()).abs().max().item() <= 3.2e-2
+
+    # 3. Fused 1-pass 128-bit v4.b32 RMSNorm (fwd + bwd, 0 fallbacks) + view-penetrating LT_GEMM silu
+    class RmsSwiGLU(torch.nn.Module):
+        def __init__(self, d: int = 1024, d_ff: int = 2048) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(d))
+            self.wg = torch.nn.Linear(d, d_ff, bias=False)
+            self.wu = torch.nn.Linear(d, d_ff, bias=False)
+            self.wd = torch.nn.Linear(d_ff, d, bias=False)
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            xf = inp.float()
+            inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            h = (xf * inv).to(inp.dtype) * self.w
+            return inp + self.wd(torch.nn.functional.silu(self.wg(h)) * self.wu(h))
+
+    m1 = RmsSwiGLU().to(dev, dtype=torch.bfloat16)
+    m2 = copy.deepcopy(m1)
+    atb.reset_stats(); torch._dynamo.reset()
+    c2 = torch.compile(m2, backend=atb.alien_backend)
+    xin1 = torch.randn(4, 32, 1024, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    xin2 = xin1.detach().clone().requires_grad_(True)
+    o1 = m1(xin1); o1.float().square().mean().backward()
+    o2 = c2(xin2); o2.float().square().mean().backward()
+    st = atb.get_stats()
+    assert st["fallbacks"] == 0, f"RMSNorm+SwiGLU fallbacks={st}"
+    assert torch.nn.functional.cosine_similarity(o1.float().flatten(), o2.float().flatten(), dim=0).item() > 0.9999
+    assert torch.nn.functional.cosine_similarity(xin1.grad.float().flatten(), xin2.grad.float().flatten(), dim=0).item() > 0.9995
+    # Verify view-penetrating LT_GEMM silu epilogue fusion fires in inference (where pre-act is not saved for bwd)
+    atb.reset_stats(); torch._dynamo.reset()
+    with torch.no_grad():
+        o1e = m1(xin1.detach())
+        o2e = torch.compile(m2.eval(), backend=atb.alien_backend)(xin1.detach())
+    ste = atb.get_stats()
+    assert ste["fallbacks"] == 0 and ste["gemm_epilogues_fused"] >= 1, f"expected view-penetrating LT_GEMM fusion, got {ste}"
+    assert torch.nn.functional.cosine_similarity(o1e.float().flatten(), o2e.float().flatten(), dim=0).item() > 0.9999
+
+    # 4. Zero-AOT torch.no_grad() inference + aten.linalg_vector_norm (F.normalize) + compile_static()
+    class NormTower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = torch.nn.Linear(128, 256)
+            self.ln = torch.nn.LayerNorm(256)
+            self.fc2 = torch.nn.Linear(256, 64)
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            h = torch.nn.functional.gelu(self.ln(self.fc1(inp)), approximate="tanh")
+            return torch.nn.functional.normalize(self.fc2(h).float(), dim=-1).to(inp.dtype)
+
+    nt = NormTower().to(dev, dtype=torch.bfloat16).eval()
+    atb.reset_stats(); torch._dynamo.reset()
+    nt_tc = torch.compile(nt, backend=atb.alien_backend)
+    x_inf = torch.randn(16, 128, device=dev, dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref_i = nt(x_inf)
+        out_tc = nt_tc(x_inf)
+        nt_st = atb.compile_static(nt, x_inf)
+        out_st = nt_st(x_inf)
+    assert atb.get_stats()["fallbacks"] == 0
+    assert torch.nn.functional.cosine_similarity(ref_i.float().flatten(), out_tc.float().flatten(), dim=0).item() > 0.9999
+    assert torch.nn.functional.cosine_similarity(ref_i.float().flatten(), out_st.float().flatten(), dim=0).item() > 0.9999
+
+    # 5. Batch-size-invariant EW PTX caching across 8 distinct batch sizes (constant kernel table usage!)
+    from alien_torch_backend.runtime import get_session
+    sess = get_session(dev)
+    fn_bi = lambda a, c: torch.nn.functional.silu(a) + c * 2.0
+    k_before = len(sess._ptx_cache)
+    for bs in (1, 3, 7, 16, 33, 64, 129, 256):
+        torch._dynamo.reset()
+        a_b = torch.randn(bs, 64, device=dev, dtype=torch.bfloat16)
+        c_b = torch.randn(bs, 64, device=dev, dtype=torch.bfloat16)
+        with torch.no_grad():
+            o_b = torch.compile(fn_bi, backend=atb.alien_backend)(a_b, c_b)
+        assert (fn_bi(a_b, c_b).float() - o_b.float()).abs().max().item() <= 6.25e-2
+    k_added = len(sess._ptx_cache) - k_before
+    assert k_added <= 2, f"expected <=2 PTX kernels across 8 batch sizes, added {k_added}"
+
+    # 6. Edge-case regressions: pure-BF16 RMSNorm bwd (no f32 cast), zero-row eps=0 RMSNorm (no NaN),
+    #    in-place ReLU under torch.no_grad() (no mutation of caller input), 0-elem scalar EW.
+    class PureBf16RMS(torch.nn.Module):
+        def __init__(self, d: int = 64) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(d))
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            inv = torch.rsqrt(inp.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            return inp * inv * self.w
+    pm1 = PureBf16RMS().to(dev, dtype=torch.bfloat16)
+    pm2 = copy.deepcopy(pm1)
+    torch._dynamo.reset()
+    px1 = torch.randn(8, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    px2 = px1.detach().clone().requires_grad_(True)
+    pm1(px1).float().square().mean().backward()
+    torch.compile(pm2, backend=atb.alien_backend)(px2).float().square().mean().backward()
+    assert torch.isfinite(px2.grad).all()
+
+    class ZeroEpsRMS(torch.nn.Module):
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            xf = inp.float()
+            inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 0.0)
+            return (xf * inv).to(inp.dtype)
+    zx = torch.randn(4, 64, device=dev, dtype=torch.bfloat16)
+    zx[0].zero_()
+    torch._dynamo.reset()
+    with torch.no_grad():
+        zr = ZeroEpsRMS()(zx)
+        za = torch.compile(ZeroEpsRMS(), backend=atb.alien_backend)(zx)
+    assert torch.isfinite(za[1:]).all() and (torch.isnan(za[0]) == torch.isnan(zr[0])).all()
+
+    class InplaceMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = torch.nn.Linear(32, 32)
+            self.act = torch.nn.ReLU(inplace=True)
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            return self.act(self.fc(inp))
+    im = InplaceMod().to(dev, dtype=torch.bfloat16).eval()
+    ix = torch.randn(8, 32, device=dev, dtype=torch.bfloat16)
+    ix_orig = ix.clone()
+    torch._dynamo.reset()
+    with torch.no_grad():
+        ic = torch.compile(im, backend=atb.alien_backend)
+        iy = ic(ix)
+        assert torch.equal(ix, ix_orig), "example input mutated during compilation!"
+        assert (im(ix).float() - iy.float()).abs().max().item() <= 2e-2
+
+    z0 = torch.empty(0, device=dev, dtype=torch.bfloat16)
+    sc0 = torch.tensor(1.0, device=dev, dtype=torch.bfloat16)
+    torch._dynamo.reset()
+    with torch.no_grad():
+        zo = torch.compile(lambda a, s: torch.nn.functional.silu(a) + s, backend=atb.alien_backend)(z0, sc0)
+    assert zo.numel() == 0
+
+    print(f"[PASS] test_v3_vec_ew_rmsnorm_zero_aot_and_static (8 batch sizes -> only {k_added} PTX kernel(s)!)")
+
+
 if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
@@ -509,4 +674,5 @@ if __name__ == "__main__":
     test_attention_and_dynamic_buckets_and_fallback()
     test_adversarial_regressions()
     test_zero_copy_eager_pool_and_slice_scatter()
+    test_v3_vec_ew_rmsnorm_zero_aot_and_static()
     print("ALL ALIEN_TORCH_BACKEND OSS TESTS PASSED!")
