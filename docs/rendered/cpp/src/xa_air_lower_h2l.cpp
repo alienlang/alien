@@ -492,7 +492,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_fx_bin_l_op(auto op);
 [[nodiscard]] AlVal xa_air_h2l_mul_untag_p(auto w_op, auto c, auto trusted);
 [[nodiscard]] AlVal xa_air_h2l_b3_sink_term_p(auto tm);
-[[nodiscard]] AlVal xa_air_h2l_b3_box_at_sink_l(auto insts, auto tm, auto f64map);
+[[nodiscard]] AlVal xa_air_h2l_b3_box_at_sink_l(auto insts, auto tm, auto f64map, auto st);
 
 /// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 /// Hot slots:
@@ -1540,9 +1540,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
-  const auto rw = al_if(al_truthy(b3_p), [&]() { return xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m); }, [&]() { return al_cons(insts0, term); });
-  const auto fblk = al_if(al_is_null(hdr), [&]() { return al_list(nullptr, nullptr, al_head(rw), al_tail(rw), nullptr); }, [&]() { return al_list(al_at_c<0>(hdr), al_at_c<1>(hdr), al_head(rw), al_tail(rw), battrs); });
-  return xa_air_h2l_st_add_fblk(st, fblk);
+  const auto rw = al_if(al_truthy(b3_p), [&]() { return xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st); }, [&]() { return al_list(insts0, term, st); });
+  const auto fblk = [&]() -> AlVal {
+    if (al_is_null(hdr)) {
+      return al_list(nullptr, nullptr, al_nth(int64_t{0}, rw), al_nth(int64_t{1}, rw), nullptr);
+    } else {
+      return al_list(
+        al_at_c<0>(hdr),
+        al_at_c<1>(hdr),
+        al_nth(int64_t{0}, rw),
+        al_nth(int64_t{1}, rw),
+        battrs
+      );
+    }
+  }();
+  return xa_air_h2l_st_add_fblk(al_nth(int64_t{2}, rw), fblk);
 }
 
 /// Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -3746,14 +3758,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
-[[nodiscard]] AlVal xa_air_h2l_b3_box_args_l(auto args, auto f64map, auto uid, auto pre, auto acc) {
+[[nodiscard]] AlVal xa_air_h2l_b3_box_args_l(auto args, auto f64map, auto st, auto pre, auto acc) {
   if (al_is_null(args)) {
-    return al_list(pre, al_reverse(acc), uid);
+    return al_list(pre, al_reverse(acc), st);
   } else {
     const auto op = al_head(args);
     if (al_eq(xa_air_v_op_tag(op), al_sym("var")) && al_has(f64map, xa_air_v_op_arg1(op))) {
       const auto rawv = al_get(f64map, xa_air_v_op_arg1(op));
-      const auto bnm = al_cat("__b3_lbox_", al_str(uid));
+      const auto fr = xa_air_h2l_fresh_val(st);
+      const auto bnm = al_head(fr);
       const auto bins = xa_air_mk_inst(
         al_list(al_list(bnm, "val")),
         "call.rt",
@@ -3765,20 +3778,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_h2l_b3_box_args_l(
         al_tail(args),
         f64map,
-        al_fx_add(uid, int64_t{1}),
+        al_tail(fr),
         al_cons(bins, pre),
         al_cons(al_list(al_sym("var"), bnm), acc)
       );
     } else {
-      return xa_air_h2l_b3_box_args_l(al_tail(args), f64map, uid, pre, al_cons(op, acc));
+      return xa_air_h2l_b3_box_args_l(al_tail(args), f64map, st, pre, al_cons(op, acc));
     }
   }
 }
 
 /// Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
-[[nodiscard]] AlVal xa_air_h2l_b3_rw_insts_l(auto insts, auto f64map, auto uid, auto acc) {
+[[nodiscard]] AlVal xa_air_h2l_b3_rw_insts_l(auto insts, auto f64map, auto st, auto acc) {
   if (al_is_null(insts)) {
-    return al_cons(al_reverse(acc), uid);
+    return al_cons(al_reverse(acc), st);
   } else {
     const auto ins = al_head(insts);
     const auto op = al_str(xa_air_inst_op(ins));
@@ -3800,9 +3813,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     );
     if (!al_truthy(is_sink)) {
-      return xa_air_h2l_b3_rw_insts_l(al_tail(insts), f64map, uid, al_cons(ins, acc));
+      return xa_air_h2l_b3_rw_insts_l(al_tail(insts), f64map, st, al_cons(ins, acc));
     } else {
-      const auto br = xa_air_h2l_b3_box_args_l(al_tail(args), f64map, uid, nullptr, nullptr);
+      const auto br = xa_air_h2l_b3_box_args_l(al_tail(args), f64map, st, nullptr, nullptr);
       const auto nins = xa_air_mk_inst(
         xa_air_inst_dsts(ins),
         xa_air_inst_op(ins),
@@ -3823,8 +3836,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
-[[nodiscard]] AlVal xa_air_h2l_b3_box_at_sink_l(auto insts, auto tm, auto f64map) {
-  const auto ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, int64_t{0}, nullptr);
+[[nodiscard]] AlVal xa_air_h2l_b3_box_at_sink_l(auto insts, auto tm, auto f64map, auto st) {
+  const auto ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, st, nullptr);
   const auto top = al_str(xa_air_term_op(tm));
   const auto targs = xa_air_term_args(tm);
   const auto is_tsink = al_or(
@@ -3849,7 +3862,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   );
   if (!al_truthy(is_tsink)) {
-    return al_cons(al_head(ir), tm);
+    return al_list(al_head(ir), tm, al_tail(ir));
   } else {
     const auto br = xa_air_h2l_b3_box_args_l(al_tail(targs), f64map, al_tail(ir), nullptr, nullptr);
     const auto ntm = xa_air_mk_term(
@@ -3859,7 +3872,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_term_attrs(tm)
     );
     const auto ninsts = al_if(al_is_null(al_nth(int64_t{0}, br)), [&]() { return al_head(ir); }, [&]() { return xa_append_fast(al_head(ir), al_reverse(al_nth(int64_t{0}, br))); });
-    return al_cons(ninsts, ntm);
+    return al_list(ninsts, ntm, al_nth(int64_t{2}, br));
   }
 }
 

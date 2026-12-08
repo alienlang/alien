@@ -4332,20 +4332,23 @@ export function xaAirOptHKnownCloLocal(funcs: unknown): unknown {
 }
 
 /**
- * Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
- * M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+ * Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+ * This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
  */
 export function xaAirOptHInlineM4bFns(funcs: unknown, dataKinds: unknown): unknown {
-  return xaAirIpaRetSroa(
-    xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+  return xaAirW13bPromoteMod(
+    xaAirIpaRetSroa(
+      xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+      dataKinds
+    ),
     dataKinds
   );
 }
 
 /**
- * Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
- * Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
- * non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+ * Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+ * sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+ * inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
  */
 export function xaAirOptHInlineMod(hmod: unknown): unknown {
   if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
@@ -4353,8 +4356,11 @@ export function xaAirOptHInlineMod(hmod: unknown): unknown {
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
-    const nfuns = xaAirIpaRetSroa(
-      xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+    const nfuns = xaAirW13bPromoteMod(
+      xaAirIpaRetSroa(
+        xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+        dataKinds
+      ),
       dataKinds
     );
     if (al_eq(nfuns, funcs)) {

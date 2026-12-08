@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 117 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -173,6 +173,22 @@ export function xaAirIpaStripCloneAttrs(attrs: unknown, acc: unknown): unknown {
     return xaAirIpaStripCloneAttrs(tail(attrs), acc);
   } else {
     return xaAirIpaStripCloneAttrs(tail(attrs), cons(head(attrs), acc));
+  }
+}
+
+/**
+ * Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+ * flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+ * sites keep their `(attr abi ...)` clause.
+ */
+export function xaAirIpaTwinAttrs(attrs: unknown): unknown {
+  const a0 = xaAirIpaStripCloneAttrs(attrs, null);
+  const a1 = (al_truthy(xaAirVHasAttrP(attrs, "closed-world")) ? cons("closed-world", a0) : a0);
+  const a2 = (al_truthy(xaAirVHasAttrP(attrs, "raw-mv")) ? cons("raw-mv", a1) : a1);
+  if (al_truthy(xaAirVHasAttrP(attrs, "raw-f64-v2"))) {
+    return cons("raw-f64-v2", a2);
+  } else {
+    return a2;
   }
 }
 
@@ -1247,26 +1263,20 @@ export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc
   }
 }
 
-/**
- * Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
- * then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
- */
+/** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total). */
 export function xaAirIpaSpecHof(funcs: unknown, dataKinds: unknown): unknown {
   const fm = xaAirSroaFnMap(funcs, new Map());
   const st = [fm, new Map(), new Map(), new Map(), 0n, 0n, null];
   const p1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
   const r1 = head(p1);
   const st1 = tail(p1);
-  const r2 = (
-    al_eq(r1, funcs)
-      ? funcs
-      : (() => {
-        const fm2 = xaAirSroaFnMap(r1, new Map());
-        const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
-        return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
-      })()
-  );
-  return xaAirW13bPromoteMod(r2, dataKinds);
+  if (al_eq(r1, funcs)) {
+    return funcs;
+  } else {
+    const fm2 = xaAirSroaFnMap(r1, new Map());
+    const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
+    return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
+  }
 }
 
 /**

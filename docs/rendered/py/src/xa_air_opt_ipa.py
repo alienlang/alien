@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -155,6 +155,18 @@ def xa_air_ipa_strip_clone_attrs(attrs, acc):
         return xa_air_ipa_strip_clone_attrs(tail(attrs), acc)
     else:
         return xa_air_ipa_strip_clone_attrs(tail(attrs), cons(head(attrs), acc))
+
+# Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+# flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+# sites keep their `(attr abi ...)` clause.
+def xa_air_ipa_twin_attrs(attrs):
+    a0 = xa_air_ipa_strip_clone_attrs(attrs, None)
+    a1 = (cons("closed-world", a0) if al_truthy(xa_air_v_has_attr_p(attrs, "closed-world")) else a0)
+    a2 = (cons("raw-mv", a1) if al_truthy(xa_air_v_has_attr_p(attrs, "raw-mv")) else a1)
+    if al_truthy(xa_air_v_has_attr_p(attrs, "raw-f64-v2")):
+        return cons("raw-f64-v2", a2)
+    else:
+        return a2
 
 # Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
 # strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
@@ -1055,26 +1067,19 @@ def xa_air_ipa_spec_hof_loop(fs, orig, st, acc, chg):
         nfn = head(r)
         return xa_air_ipa_spec_hof_loop(tail(fs), orig, tail(r), cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
-# Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
-# then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
+# Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 def xa_air_ipa_spec_hof(funcs, data_kinds):
     fm = xa_air_sroa_fn_map(funcs, {})
     st = [fm, {}, {}, {}, 0, 0, None]
     p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None)
     r1 = head(p1)
     st1 = tail(p1)
-    r2 = (
-        funcs
-        if al_eq(r1, funcs)
-        else (
-            lambda fm2:
-                (
-                    lambda st2:
-                        head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
-                )([fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None])
-        )(xa_air_sroa_fn_map(r1, {}))
-    )
-    return xa_air_w13b_promote_mod(r2, data_kinds)
+    if al_eq(r1, funcs):
+        return funcs
+    else:
+        fm2 = xa_air_sroa_fn_map(r1, {})
+        st2 = [fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None]
+        return head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
 
 # The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 # same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and

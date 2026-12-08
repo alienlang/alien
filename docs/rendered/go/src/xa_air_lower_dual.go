@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -583,7 +583,7 @@ func xaAirW13bMarkWorkerSig(sig any, kind any) any {
 }
 
 // Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
-// `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+// `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
 func xaAirW13bDefAttrs(fname any, fnsigs any, attrs any) any {
 	sig := xaSbGetVal(fname, fnsigs)
 	if (pairp(sig) && (xaListLen(sig) > 7) && alEq(nth(6, sig), alSym("w13b-worker"))) {
@@ -720,8 +720,9 @@ func xaAirLDualFinish(defs any, sqs any, sr any, dset any, fnSigs any, cmod any,
 		nil,
 	)
 	win64P := xaTgtWin64AbiP(xaCmodTargetDesc(cmod))
-	cwm := func() any { if ((!(cands0 == nil)) && alTruthy(xaAirW13bModeOnP(cmod))) { return xaAirW13bCwWorkers(defs, cands0, esc, duals, fs, win64P, map[any]any{}) }; return map[any]any{} }()
-	fs1 := func() any { if (alLen(duals) == 0) { return fs }; return xaAirLDualSigs(mapKeys(duals), fs) }()
+	w13bP := xaAirW13bModeOnP(cmod)
+	cwm := func() any { if ((!(cands0 == nil)) && alTruthy(w13bP)) { return xaAirW13bCwWorkers(defs, cands0, esc, duals, fs, win64P, map[any]any{}) }; return map[any]any{} }()
+	fs1 := func() any { if (alLen(duals) == 0) { return fs }; return xaAirLDualSigsOpts(mapKeys(duals), fs, w13bP) }()
 	defs1 := func() any { if (alLen(duals) == 0) { return rdefs }; return xaAirLDualSplit(defs, rdefs, duals, cmod, nil) }()
 	fs2 := func() any { if (alLen(cwm) == 0) { return fs1 }; return xaAirW13bCwSigs(mapKeys(cwm), cwm, fs1) }()
 	defs2 := func() any { if (alLen(cwm) == 0) { return defs1 }; return xaAirW13bCwRenameDefs(defs1, cwm, nil) }()
@@ -783,21 +784,26 @@ func xaAirLDualChosen(ks any, fs any, acc any) any {
 }
 
 // Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
-// to the worker `W`, which carries `nm`'s representation.
-func xaAirLDualSigs(ks any, fs any) any {
+// to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+func xaAirLDualSigsOpts(ks any, fs any, w13bP any) any {
 	if (ks == nil) {
 		return fs
 	} else {
 		nm := alHead(ks)
 		sig := xaSbGetVal(nm, fs)
 		w := xaAirLDualWname(nm)
-		return xaAirLDualSigs(
+		return xaAirLDualSigsOpts(
 			alTail(ks),
 			xaSbPut(
 				nm,
 				[]any{nth(0, sig), nth(1, sig), nth(2, sig), nth(3, sig), nth(4, sig), nil, alSym("dual"), w},
-				xaSbPut(w, xaAirW13bMarkWorkerSig(sig, alSym("dual")), fs),
+				xaSbPut(
+					w,
+					func() any { if alTruthy(w13bP) { return xaAirW13bMarkWorkerSig(sig, alSym("dual")) }; return sig }(),
+					fs,
+				),
 			),
+			w13bP,
 		)
 	}
 }
@@ -1585,12 +1591,14 @@ func xaAirLDualPushLast(forms any, stk any) any {
 	}
 }
 
-// Raw `f64` parameter budget for dual-entry analysis: 6 on Win64 (unchanged), 32 (Tier 1 + Tier 2) elsewhere.
+// Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
 func xaAirLDualFpCap(cmod any) any {
 	if alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))) {
 		return 6
-	} else {
+	} else if alTruthy(xaAirW13bModeOnP(cmod)) {
 		return 32
+	} else {
+		return 8
 	}
 }
 
@@ -2384,17 +2392,36 @@ func xaAirW13bFnEscAttrP(fn any) any {
 	)
 }
 
-// Record any symbol operands referencing module functions in `ops` into the escape map `esc` (skipping callee pos 0).
+// Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
+func xaAirW13bEscFlatOps(ops any, fm any, esc any) any {
+	if (ops == nil) {
+		return esc
+	} else {
+		op := alHead(ops)
+		return xaAirW13bEscFlatOps(
+			alTail(ops),
+			fm,
+			func() any { if (alEq(xaAirVOpTag(op), alSym("imm-sym")) && alHas(fm, alStr(xaAirVOpArg1(op)))) { return alPut(esc, alStr(xaAirVOpArg1(op)), true) }; return esc }(),
+		)
+	}
+}
+
+// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
 func xaAirW13bEscOps(ops any, fm any, esc any) any {
 	if (ops == nil) {
 		return esc
 	} else {
 		op := alHead(ops)
-		return xaAirW13bEscOps(
-			alTail(ops),
-			fm,
-			func() any { if (alEq(xaAirVOpTag(op), alSym("imm-sym")) && alHas(fm, alStr(xaAirVOpArg1(op)))) { return alPut(esc, alStr(xaAirVOpArg1(op)), true) }; return esc }(),
-		)
+		tag := xaAirVOpTag(op)
+		if (alEq(tag, alSym("imm-sym")) && alHas(fm, alStr(xaAirVOpArg1(op)))) {
+			return xaAirW13bEscOps(alTail(ops), fm, alPut(esc, alStr(xaAirVOpArg1(op)), true))
+		} else if alEq(tag, alSym("blk-ref")) {
+			return xaAirW13bEscOps(alTail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(op), fm, esc))
+		} else if (alEq(tag, alSym("sw-arm")) && alEq(xaAirVOpTag(xaAirVOpArg2(op)), alSym("blk-ref"))) {
+			return xaAirW13bEscOps(alTail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc))
+		} else {
+			return xaAirW13bEscOps(alTail(ops), fm, esc)
+		}
 	}
 }
 
@@ -2508,7 +2535,7 @@ func xaAirW13bScanBlks(blks any, b any, nb any, fname any, fm any, st any) any {
 		hasCatch := alOr(
 			xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
 			func() any {
-				return alEqual(top, "h.catch.enter")
+				return (alEqual(top, "h.catch.enter") || alEqual(top, "h.catch-ret"))
 			},
 		)
 		bad1 := func() any { if alTruthy(hasCatch) { return alPut(badMv, fname, true) }; return badMv }()
@@ -2580,7 +2607,7 @@ func xaAirW13bFlatOpsHasVarP(ops any, vname any) any {
 	}
 }
 
-// True when any operand (or block-ref arg list) in `ops` references SSA variable `vname`.
+// True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
 func xaAirW13bOpsHasVarP(ops any, vname any) any {
 	if (ops == nil) {
 		return nil
@@ -2589,12 +2616,22 @@ func xaAirW13bOpsHasVarP(ops any, vname any) any {
 		tag := xaAirVOpTag(op)
 		if (alEq(tag, alSym("var")) && alEqual(xaAirVOpArg1(op), vname)) {
 			return true
-		} else if (alEq(tag, alSym("bref")) && alTruthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(op), vname))) {
+		} else if (alEq(tag, alSym("blk-ref")) && alTruthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(op), vname))) {
+			return true
+		} else if (alEq(tag, alSym("sw-arm")) &&
+			alEq(xaAirVOpTag(xaAirVOpArg2(op)), alSym("blk-ref")) &&
+			alTruthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(xaAirVOpArg2(op)), vname))) {
 			return true
 		} else {
 			return xaAirW13bOpsHasVarP(alTail(ops), vname)
 		}
 	}
+}
+
+// True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+func xaAirW13bParamF64FactP(p any) any {
+	kf := xaAirVGetFact(xaAirVParamFacts(p), "kind")
+	return (pairp(kf) && alEqual(alStr(alTail(kf)), "f64"))
 }
 
 // Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
@@ -2606,7 +2643,9 @@ func xaAirW13bPickF64Promos(params any, idx any, blks any, nb any, budget any, a
 		p := alHead(params)
 		pnm := xaAirVParamName(p)
 		pty := alStr(xaAirVParamType(p))
-		if (alEqual(pty, "val") && alTruthy(xaAirW13bParamOnlyUnboxP(blks, 0, nb, pnm, nil))) {
+		if (alEqual(pty, "val") &&
+			alTruthy(xaAirW13bParamF64FactP(p)) &&
+			alTruthy(xaAirW13bParamOnlyUnboxP(blks, 0, nb, pnm, nil))) {
 			return xaAirW13bPickF64Promos(
 				alTail(params),
 				alWrap((idx + 1)),
@@ -2653,12 +2692,13 @@ func xaAirW13bEndsWithP(nm any, sfx any) any {
 	)
 }
 
-// Closed-world worker kind of `fn`: requires the internal `"closed-world"` attribute (set ONLY by
-// `xa-air-w13b-cw-sigs` / `xa-air-l-dual-sigs`, never by user function names), then classifies `'rmv6`/`'rmv`/`'cwv2`/`'dual`.
+// Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+// `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
 func xaAirW13bWorkerKind(fn any) any {
-	if (!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world")))) {
-		return nil
-	} else {
+	attrs := xaAirFnAttrs(fn)
+	ioa := xaAirVGetAttr(attrs, "ipa-owner")
+	io := func() any { if (pairp(ioa) && stringp(alTail(ioa))) { return alTail(ioa) }; return nil }()
+	if alTruthy(xaAirVHasAttrP(attrs, "closed-world")) {
 		nm := xaAirFnName(fn)
 		if alTruthy(xaAirW13bEndsWithP(nm, "_rmv6")) {
 			return alSym("rmv6")
@@ -2671,6 +2711,16 @@ func xaAirW13bWorkerKind(fn any) any {
 		} else {
 			return alSym("rmv")
 		}
+	} else if stringp(io) {
+		if alTruthy(xaAirW13bEndsWithP(io, "_rmv6")) {
+			return alSym("rmv6")
+		} else if alTruthy(xaAirW13bEndsWithP(io, "_rmv")) {
+			return alSym("rmv")
+		} else {
+			return alSym("ipa")
+		}
+	} else {
+		return nil
 	}
 }
 
@@ -2823,7 +2873,7 @@ func xaAirW13bClassifyFns(funcs any, esc any, nstail any, badMv any, v2m any, rm
 				return nil
 			} else if (nf64 > 8) {
 				return true
-			} else if (nf64 == 8) {
+			} else if ((nf64 == 8) && (!(alEq(wk, alSym("ipa"))))) {
 				blks := xaAirFnBlocks(fn)
 				cap_2 := func() any { if alHas(nstail, nm) { return 15 }; return 32 }()
 				pr := xaAirW13bPickF64Promos(params, 0, blks, alLen(blks), alWrap((cap_2 - 8)), map[any]any{}, 0)
@@ -2968,7 +3018,7 @@ func xaAirW13bSubstFlatOps(ops any, sub any, acc any) any {
 	}
 }
 
-// Substitute SSA var names in operand list `ops` (including `bref` arg lists) using string map `sub`.
+// Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
 func xaAirW13bSubstOps(ops any, sub any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -2981,11 +3031,22 @@ func xaAirW13bSubstOps(ops any, sub any, acc any) any {
 				sub,
 				alCons([]any{alSym("var"), alGet(sub, xaAirVOpArg1(op))}, acc),
 			)
-		} else if alEq(tag, alSym("bref")) {
+		} else if alEq(tag, alSym("blk-ref")) {
 			return xaAirW13bSubstOps(
 				alTail(ops),
 				sub,
-				alCons([]any{alSym("bref"), xaAirVOpArg1(op), xaAirW13bSubstFlatOps(xaAirVOpArg2(op), sub, nil)}, acc),
+				alCons([]any{alSym("blk-ref"), xaAirVOpArg1(op), xaAirW13bSubstFlatOps(xaAirVOpArg2(op), sub, nil)}, acc),
+			)
+		} else if (alEq(tag, alSym("sw-arm")) && alEq(xaAirVOpTag(xaAirVOpArg2(op)), alSym("blk-ref"))) {
+			br := xaAirVOpArg2(op)
+			return xaAirW13bSubstOps(
+				alTail(ops),
+				sub,
+				alCons([]any{
+					alSym("sw-arm"),
+					xaAirVOpArg1(op),
+					[]any{alSym("blk-ref"), xaAirVOpArg1(br), xaAirW13bSubstFlatOps(xaAirVOpArg2(br), sub, nil)},
+				}, acc),
 			)
 		} else {
 			return xaAirW13bSubstOps(alTail(ops), sub, alCons(op, acc))
@@ -3053,6 +3114,42 @@ func xaAirW13bPutAttr(attrs any, k any, v any, acc any) any {
 		return xaAppendFast(reverse(acc), alCons([]any{k, v}, alTail(attrs)))
 	} else {
 		return xaAirW13bPutAttr(alTail(attrs), k, v, alCons(alHead(attrs), acc))
+	}
+}
+
+// Drop any attribute `(k ...)` from attribute list `attrs`.
+func xaAirW13bDropAttr(attrs any, k any, acc any) any {
+	if (attrs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(attrs)) && alEqual(alStr(alHead(alHead(attrs))), k)) {
+		return xaAirW13bDropAttr(alTail(attrs), k, acc)
+	} else {
+		return xaAirW13bDropAttr(alTail(attrs), k, alCons(alHead(attrs), acc))
+	}
+}
+
+// Drop bare symbol/string flag `flag` from function attributes `attrs`.
+func xaAirW13bDropFlag(attrs any, flag any, acc any) any {
+	if (attrs == nil) {
+		return reverse(acc)
+	} else if ((!pairp(alHead(attrs))) && alEqual(alStr(alHead(attrs)), flag)) {
+		return xaAirW13bDropFlag(alTail(attrs), flag, acc)
+	} else {
+		return xaAirW13bDropFlag(alTail(attrs), flag, alCons(alHead(attrs), acc))
+	}
+}
+
+// True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+func xaAirW13bAnyTaggedP(funcs any) any {
+	if (funcs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		attrs := xaAirFnAttrs(alHead(funcs))
+		return alOr(xaAirVHasAttrP(attrs, "raw-f64-v2"), func() any { return xaAirVHasAttrP(attrs, "raw-mv") })
+	}()) {
+		return true
+	} else {
+		return xaAirW13bAnyTaggedP(alTail(funcs))
 	}
 }
 
@@ -3169,27 +3266,59 @@ func xaAirW13bVerifyAbiSite(site any, args any, dsts any, fm any) any {
 	}
 }
 
+// Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+func xaAirW13bFreshUnbox(vt any, uid any) any {
+	nm := alCat("__w13b_u_", alStr(uid))
+	if ((!(vt == nil)) && alHas(vt, nm)) {
+		return xaAirW13bFreshUnbox(vt, alWrap((uid + 1)))
+	} else {
+		return alCons(nm, alWrap((uid + 1)))
+	}
+}
+
 // Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
-func xaAirW13bUnboxCallArgs(cargs any, idx any, pm any, vt any, uid any, pre any, acc any) any {
+// Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+func xaAirW13bUnboxCallArgs(cargs any, idx any, pm any, pset any, vt any, uid any, pre any, acc any) any {
 	if (cargs == nil) {
 		return []any{pre, reverse(acc), uid}
 	} else {
 		arg := alHead(cargs)
 		if (!(alHas(pm, idx))) {
-			return xaAirW13bUnboxCallArgs(alTail(cargs), alWrap((idx + 1)), pm, vt, uid, pre, alCons(arg, acc))
+			return xaAirW13bUnboxCallArgs(
+				alTail(cargs),
+				alWrap((idx + 1)),
+				pm,
+				pset,
+				vt,
+				uid,
+				pre,
+				alCons(arg, acc),
+			)
 		} else {
-			aty := xaAirVOpType(arg, vt)
-			if alEqual(alStr(aty), "f64") {
-				return xaAirW13bUnboxCallArgs(alTail(cargs), alWrap((idx + 1)), pm, vt, uid, pre, alCons(arg, acc))
+			alreadyF64 := (alEqual(alStr(xaAirVOpType(arg, vt)), "f64") ||
+				(alEq(xaAirVOpTag(arg), alSym("var")) && alHas(pset, xaAirVOpArg1(arg))))
+			if alTruthy(alreadyF64) {
+				return xaAirW13bUnboxCallArgs(
+					alTail(cargs),
+					alWrap((idx + 1)),
+					pm,
+					pset,
+					vt,
+					uid,
+					pre,
+					alCons(arg, acc),
+				)
 			} else {
-				unm := alCat("__w13b_u_", alStr(uid))
+				fr := xaAirW13bFreshUnbox(vt, uid)
+				unm := alHead(fr)
 				uins := xaAirMkInst([]any{[]any{unm, "f64"}}, "h.f64.unbox", []any{arg}, nil, nil, nil)
 				return xaAirW13bUnboxCallArgs(
 					alTail(cargs),
 					alWrap((idx + 1)),
 					pm,
+					pset,
 					vt,
-					alWrap((uid + 1)),
+					alTail(fr),
 					alCons(uins, pre),
 					alCons([]any{alSym("var"), unm}, acc),
 				)
@@ -3199,7 +3328,7 @@ func xaAirW13bUnboxCallArgs(cargs any, idx any, pm any, vt any, uid any, pre any
 }
 
 // Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
-// attach `(attr abi ...)` to direct calls targeting `abi-map` callees.
+// attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
 func xaAirW13bRwInsts(insts any, i any, n any, pset any, sub any, promoM any, abiM any, vt any, uid any, acc any) any {
 	if (i >= n) {
 		return alCons(xaAirListToVec(reverse(acc)), uid)
@@ -3219,9 +3348,18 @@ func xaAirW13bRwInsts(insts any, i any, n any, pset any, sub any, promoM any, ab
 			cname := func() any { if (alTruthy(isCall) && pairp(args1) && alEq(xaAirVOpTag(alHead(args1)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args1))) }; return nil }()
 			pm := func() any { if (cname == nil) { return nil }; return xaAirW13bMget(promoM, cname) }()
 			abiv := func() any { if (cname == nil) { return nil }; return xaAirW13bMget(abiM, cname) }()
-			ur := func() any { if ((!(pm == nil)) && (!(alEq(pm, true)))) { return xaAirW13bUnboxCallArgs(alTail(args1), 0, pm, vt, uid, nil, nil) }; return []any{nil, func() any { if pairp(args1) { return alTail(args1) }; return nil }(), uid} }()
+			ur := func() any { if ((!(pm == nil)) && (!(alEq(pm, true)))) { return xaAirW13bUnboxCallArgs(alTail(args1), 0, pm, pset, vt, uid, nil, nil) }; return []any{nil, func() any { if pairp(args1) { return alTail(args1) }; return nil }(), uid} }()
 			args2 := func() any { if ((!(pm == nil)) && (!(alEq(pm, true)))) { return alCons(alHead(args1), nth(1, ur)) }; return args1 }()
-			attrs1 := func() any { if (abiv == nil) { return xaAirInstAttrs(ins) }; return xaAirW13bPutAttr(xaAirInstAttrs(ins), "abi", abiv, nil) }()
+			attrs0 := xaAirInstAttrs(ins)
+			attrs1 := func() any {
+				if (!(abiv == nil)) {
+					return xaAirW13bPutAttr(attrs0, "abi", abiv, nil)
+				} else if (alTruthy(isCall) && (!(xaAirVGetAttr(attrs0, "abi") == nil))) {
+					return xaAirW13bDropAttr(attrs0, "abi", nil)
+				} else {
+					return attrs0
+				}
+			}()
 			nins := xaAirMkInst(dsts, xaAirInstOp(ins), args2, xaAirInstFacts(ins), xaAirInstSrc(ins), attrs1)
 			acc1 := func() any { if (nth(0, ur) == nil) { return acc }; return xaAppendFast(nth(0, ur), acc) }()
 			return xaAirW13bRwInsts(
@@ -3266,9 +3404,18 @@ func xaAirW13bRwBlks(blks any, b any, nb any, pset any, sub any, pmSelf any, pro
 		cname := func() any { if (alTruthy(isTc) && pairp(targs1) && alEq(xaAirVOpTag(alHead(targs1)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(targs1))) }; return nil }()
 		pm := func() any { if (cname == nil) { return nil }; return xaAirW13bMget(promoM, cname) }()
 		abiv := func() any { if (cname == nil) { return nil }; return xaAirW13bMget(abiM, cname) }()
-		ur := func() any { if ((!(pm == nil)) && (!(alEq(pm, true)))) { return xaAirW13bUnboxCallArgs(alTail(targs1), 0, pm, vt, alTail(ir), nil, nil) }; return []any{nil, func() any { if pairp(targs1) { return alTail(targs1) }; return nil }(), alTail(ir)} }()
+		ur := func() any { if ((!(pm == nil)) && (!(alEq(pm, true)))) { return xaAirW13bUnboxCallArgs(alTail(targs1), 0, pm, pset, vt, alTail(ir), nil, nil) }; return []any{nil, func() any { if pairp(targs1) { return alTail(targs1) }; return nil }(), alTail(ir)} }()
 		targs2 := func() any { if ((!(pm == nil)) && (!(alEq(pm, true)))) { return alCons(alHead(targs1), nth(1, ur)) }; return targs1 }()
-		tattrs1 := func() any { if (abiv == nil) { return xaAirTermAttrs(tm) }; return xaAirW13bPutAttr(xaAirTermAttrs(tm), "abi", abiv, nil) }()
+		tattrs0 := xaAirTermAttrs(tm)
+		tattrs1 := func() any {
+			if (!(abiv == nil)) {
+				return xaAirW13bPutAttr(tattrs0, "abi", abiv, nil)
+			} else if (alTruthy(isTc) && (!(xaAirVGetAttr(tattrs0, "abi") == nil))) {
+				return xaAirW13bDropAttr(tattrs0, "abi", nil)
+			} else {
+				return tattrs0
+			}
+		}()
 		ntm := xaAirMkTerm(xaAirTermOp(tm), targs2, xaAirTermSrc(tm), tattrs1)
 		ninsts := func() any { if (nth(0, ur) == nil) { return alHead(ir) }; return xaAirListToVec(xaAppendFast(xaAirW13bVecToList(alHead(ir), 0, alLen(alHead(ir)), nil), reverse(nth(0, ur)))) }()
 		nblk := xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), bparams, ninsts, ntm, xaAirBlkAttrs(blk))
@@ -3326,8 +3473,24 @@ func xaAirW13bRwFns(funcs any, v2m any, rmvm any, abiM any, acc any) any {
 		nblks := xaAirW13bRwBlks(blks, 0, alLen(blks), pset, sub, v2e, v2m, abiM, xaAirFnValtbl(fn), 0, nil)
 		nparams := func() any { if ((!(v2e == nil)) && (!(alEq(v2e, true)))) { return xaAirW13bRewriteParams(xaAirFnParams(fn), 0, v2e, nil) }; return xaAirFnParams(fn) }()
 		a0 := xaAirFnAttrs(fn)
-		a1 := func() any { if (v2e == nil) { return a0 }; return xaAirW13bAddFlag(a0, "raw-f64-v2") }()
-		a2 := func() any { if (rmve == nil) { return a1 }; return xaAirW13bAddFlag(xaAirW13bAddFlag(a1, "closed-world"), "raw-mv") }()
+		a1 := func() any {
+			if (!(v2e == nil)) {
+				return xaAirW13bAddFlag(a0, "raw-f64-v2")
+			} else if alTruthy(xaAirVHasAttrP(a0, "raw-f64-v2")) {
+				return xaAirW13bDropFlag(a0, "raw-f64-v2", nil)
+			} else {
+				return a0
+			}
+		}()
+		a2 := func() any {
+			if (!(rmve == nil)) {
+				return xaAirW13bAddFlag(xaAirW13bAddFlag(a1, "closed-world"), "raw-mv")
+			} else if alTruthy(xaAirVHasAttrP(a1, "raw-mv")) {
+				return xaAirW13bDropFlag(a1, "raw-mv", nil)
+			} else {
+				return a1
+			}
+		}()
 		fn1 := xaAirMkFn(
 			nm,
 			nparams,
@@ -3356,7 +3519,7 @@ func xaAirW13bPromoteMod(funcs any, dataKinds any) any {
 		cl := xaAirW13bClassifyFns(funcs, nth(0, sc), nth(1, sc), nth(3, sc), map[any]any{}, map[any]any{})
 		v2m := alHead(cl)
 		rmvm := xaAirW13bRmvFix(alTail(cl), nth(2, sc), alWrap((alLen(alTail(cl)) + 2)))
-		if ((alLen(v2m) == 0) && (alLen(rmvm) == 0)) {
+		if ((alLen(v2m) == 0) && (alLen(rmvm) == 0) && (!alTruthy(xaAirW13bAnyTaggedP(funcs)))) {
 			return funcs
 		} else {
 			abiM := xaAirW13bBuildAbiMap(funcs, v2m, rmvm, map[any]any{})

@@ -5450,29 +5450,35 @@ xa_air_opt_h_known_clo_local(Funcs) ->
         false -> xa_air_opt_h_known_clo_fns(Funcs, Targets, nil)
     end.
 
-%% Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-%% M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+%% Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+%% This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
-    xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_local_fns(
-            xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+    xa_air_w13b_promote_mod(
+        xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_local_fns(
+                xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+                DataKinds
+            ),
             DataKinds
         ),
         DataKinds
     ).
 
-%% Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-%% Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-%% non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+%% Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+%% sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+%% inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 xa_air_opt_h_inline_mod(Hmod) ->
     case (not ((is_list(Hmod) andalso Hmod =/= []) andalso (al_car(Hmod) =:= 'air-mod'))) of
         true -> Hmod;
         false ->
             Funcs = xa_air_mod_funcs(Hmod),
             DataKinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}), 'keep-frames', true),
-            Nfuns = xa_air_ipa_ret_sroa(
-                xa_air_opt_h_inline_local_fns(
-                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+            Nfuns = xa_air_w13b_promote_mod(
+                xa_air_ipa_ret_sroa(
+                    xa_air_opt_h_inline_local_fns(
+                        xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds),
+                        DataKinds
+                    ),
                     DataKinds
                 ),
                 DataKinds

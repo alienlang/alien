@@ -1688,7 +1688,7 @@ xa_air_wproof_fit_facts(Fs, Fn, Acc) ->
 %% Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 %% entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
 xa_air_wproof_mk_twin(Fn, Efs) ->
-    Attrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(Fn), nil),
+    Attrs = xa_air_ipa_twin_attrs(xa_air_fn_attrs(Fn)),
     xa_air_mk_fn(
         xa_air_wproof_twin_name(xa_air_fn_name(Fn)),
         xa_air_fn_params(Fn),

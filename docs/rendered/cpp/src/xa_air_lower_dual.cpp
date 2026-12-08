@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 183 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -517,7 +517,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_l_dual_tail_callees(auto defs, auto fn_sigs, auto acc);
 [[nodiscard]] AlVal xa_air_l_dual_tail_reach(auto ks, auto tm, auto seen);
 [[nodiscard]] AlVal xa_air_l_dual_chosen(auto ks, auto fs, auto acc);
-[[nodiscard]] AlVal xa_air_l_dual_sigs(auto ks, auto fs);
+[[nodiscard]] AlVal xa_air_l_dual_sigs_opts(auto ks, auto fs, auto w13b_p);
 [[nodiscard]] AlVal xa_air_l_dual_split(auto defs, auto rdefs, auto duals, auto cmod, auto acc);
 [[nodiscard]] AlVal xa_air_l_dual_wrapper(auto d, auto cmod);
 [[nodiscard]] AlVal xa_air_l_dual_syms(auto names, auto acc);
@@ -1034,7 +1034,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
-/// `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+/// `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
 [[nodiscard]] AlVal xa_air_w13b_def_attrs(auto fname, auto fnsigs, auto attrs) {
   const auto sig = xa_sb_get_val(fname, fnsigs);
   if (al_is_pair(sig) &&
@@ -1195,8 +1195,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     nullptr
   );
   const auto win64_p = xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod));
-  const auto cwm = al_if(((!al_is_null(cands0)) && al_truthy(xa_air_w13b_mode_on_p(cmod))), [&]() { return xa_air_w13b_cw_workers(defs, cands0, esc, duals, fs, win64_p, AlMap{}); }, [&]() { return AlMap{}; });
-  const auto fs1 = al_if((al_len(duals) == int64_t{0}), [&]() { return fs; }, [&]() { return xa_air_l_dual_sigs(al_map_keys(duals), fs); });
+  const auto w13b_p = xa_air_w13b_mode_on_p(cmod);
+  const auto cwm = al_if(((!al_is_null(cands0)) && al_truthy(w13b_p)), [&]() { return xa_air_w13b_cw_workers(defs, cands0, esc, duals, fs, win64_p, AlMap{}); }, [&]() { return AlMap{}; });
+  const auto fs1 = al_if((al_len(duals) == int64_t{0}), [&]() { return fs; }, [&]() { return xa_air_l_dual_sigs_opts(al_map_keys(duals), fs, w13b_p); });
   const auto defs1 = al_if((al_len(duals) == int64_t{0}), [&]() { return rdefs; }, [&]() { return xa_air_l_dual_split(defs, rdefs, duals, cmod, nullptr); });
   const auto fs2 = al_if((al_len(cwm) == int64_t{0}), [&]() { return fs1; }, [&]() { return xa_air_w13b_cw_sigs(al_map_keys(cwm), cwm, fs1); });
   const auto defs2 = al_if((al_len(cwm) == int64_t{0}), [&]() { return defs1; }, [&]() { return xa_air_w13b_cw_rename_defs(defs1, cwm, nullptr); });
@@ -1262,15 +1263,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
-/// to the worker `W`, which carries `nm`'s representation.
-[[nodiscard]] AlVal xa_air_l_dual_sigs(auto ks, auto fs) {
+/// to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+[[nodiscard]] AlVal xa_air_l_dual_sigs_opts(auto ks, auto fs, auto w13b_p) {
   if (al_is_null(ks)) {
     return fs;
   } else {
     const auto nm = al_head(ks);
     const auto sig = xa_sb_get_val(nm, fs);
     const auto w = xa_air_l_dual_wname(nm);
-    return xa_air_l_dual_sigs(
+    return xa_air_l_dual_sigs_opts(
       al_tail(ks),
       xa_sb_put(
         nm,
@@ -1284,8 +1285,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_sym("dual"),
           w
         ),
-        xa_sb_put(w, xa_air_w13b_mark_worker_sig(sig, al_sym("dual")), fs)
-      )
+        xa_sb_put(
+          w,
+          al_if(al_truthy(w13b_p), [&]() { return xa_air_w13b_mark_worker_sig(sig, al_sym("dual")); }, [&]() { return sig; }),
+          fs
+        )
+      ),
+      w13b_p
     );
   }
 }
@@ -2153,12 +2159,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Raw `f64` parameter budget for dual-entry analysis: 6 on Win64 (unchanged), 32 (Tier 1 + Tier 2) elsewhere.
+/// Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
 [[nodiscard]] AlVal xa_air_l_dual_fp_cap(auto cmod) {
   if (al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) {
     return int64_t{6};
-  } else {
+  } else if (al_truthy(xa_air_w13b_mode_on_p(cmod))) {
     return int64_t{32};
+  } else {
+    return int64_t{8};
   }
 }
 
@@ -3030,17 +3038,45 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Record any symbol operands referencing module functions in `ops` into the escape map `esc` (skipping callee pos 0).
+/// Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
+[[nodiscard]] AlVal xa_air_w13b_esc_flat_ops(auto ops, auto fm, auto esc) {
+  if (al_is_null(ops)) {
+    return esc;
+  } else {
+    const auto op = al_head(ops);
+    return xa_air_w13b_esc_flat_ops(
+      al_tail(ops),
+      fm,
+      al_if((al_eq(xa_air_v_op_tag(op), al_sym("imm-sym")) && al_has(fm, al_str(xa_air_v_op_arg1(op)))), [&]() { return al_put(esc, al_str(xa_air_v_op_arg1(op)), true); }, [&]() { return esc; })
+    );
+  }
+}
+
+/// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
 [[nodiscard]] AlVal xa_air_w13b_esc_ops(auto ops, auto fm, auto esc) {
   if (al_is_null(ops)) {
     return esc;
   } else {
     const auto op = al_head(ops);
-    return xa_air_w13b_esc_ops(
-      al_tail(ops),
-      fm,
-      al_if((al_eq(xa_air_v_op_tag(op), al_sym("imm-sym")) && al_has(fm, al_str(xa_air_v_op_arg1(op)))), [&]() { return al_put(esc, al_str(xa_air_v_op_arg1(op)), true); }, [&]() { return esc; })
-    );
+    const auto tag = xa_air_v_op_tag(op);
+    if (al_eq(tag, al_sym("imm-sym")) && al_has(fm, al_str(xa_air_v_op_arg1(op)))) {
+      return xa_air_w13b_esc_ops(al_tail(ops), fm, al_put(esc, al_str(xa_air_v_op_arg1(op)), true));
+    } else if (al_eq(tag, al_sym("blk-ref"))) {
+      return xa_air_w13b_esc_ops(
+        al_tail(ops),
+        fm,
+        xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(op), fm, esc)
+      );
+    } else if (al_eq(tag, al_sym("sw-arm")) &&
+      al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), al_sym("blk-ref"))) {
+      return xa_air_w13b_esc_ops(
+        al_tail(ops),
+        fm,
+        xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc)
+      );
+    } else {
+      return xa_air_w13b_esc_ops(al_tail(ops), fm, esc);
+    }
   }
 }
 
@@ -3191,7 +3227,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto has_catch = al_or(
       xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
       [&]() -> AlVal {
-        return al_equal(top, "h.catch.enter");
+        return (al_equal(top, "h.catch.enter") || al_equal(top, "h.catch-ret"));
       }
     );
     const auto bad1 = al_if(al_truthy(has_catch), [&]() { return al_put(bad_mv, fname, true); }, [&]() { return bad_mv; });
@@ -3278,7 +3314,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when any operand (or block-ref arg list) in `ops` references SSA variable `vname`.
+/// True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
 [[nodiscard]] AlVal xa_air_w13b_ops_has_var_p(auto ops, auto vname) {
   if (al_is_null(ops)) {
     return nullptr;
@@ -3287,13 +3323,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto tag = xa_air_v_op_tag(op);
     if (al_eq(tag, al_sym("var")) && al_equal(xa_air_v_op_arg1(op), vname)) {
       return true;
-    } else if (al_eq(tag, al_sym("bref")) &&
+    } else if (al_eq(tag, al_sym("blk-ref")) &&
       al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(op), vname))) {
+      return true;
+    } else if (al_eq(tag, al_sym("sw-arm")) &&
+      al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), al_sym("blk-ref")) &&
+      al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), vname))) {
       return true;
     } else {
       return xa_air_w13b_ops_has_var_p(al_tail(ops), vname);
     }
   }
+}
+
+/// True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+[[nodiscard]] AlVal xa_air_w13b_param_f64_fact_p(auto p) {
+  const auto kf = xa_air_v_get_fact(xa_air_v_param_facts(p), "kind");
+  return (al_is_pair(kf) && al_equal(al_str(al_tail(kf)), "f64"));
 }
 
 /// Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
@@ -3306,6 +3352,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto pnm = xa_air_v_param_name(p);
     const auto pty = al_str(xa_air_v_param_type(p));
     if (al_equal(pty, "val") &&
+      al_truthy(xa_air_w13b_param_f64_fact_p(p)) &&
       al_truthy(xa_air_w13b_param_only_unbox_p(blks, int64_t{0}, nb, pnm, nullptr))) {
       return xa_air_w13b_pick_f64_promos(
         al_tail(params),
@@ -3353,12 +3400,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_string_eq_at(nm, al_fx_sub(al_len(nm), al_len(sfx)), sfx));
 }
 
-/// Closed-world worker kind of `fn`: requires the internal `"closed-world"` attribute (set ONLY by
-/// `xa-air-w13b-cw-sigs` / `xa-air-l-dual-sigs`, never by user function names), then classifies `'rmv6`/`'rmv`/`'cwv2`/`'dual`.
+/// Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+/// `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
 [[nodiscard]] AlVal xa_air_w13b_worker_kind(auto fn) {
-  if (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "closed-world")))) {
-    return nullptr;
-  } else {
+  const auto attrs = xa_air_fn_attrs(fn);
+  const auto ioa = xa_air_v_get_attr(attrs, "ipa-owner");
+  const auto io = al_if((al_is_pair(ioa) && al_is_str(al_tail(ioa))), [&]() { return al_tail(ioa); }, [&]() { return nullptr; });
+  if (al_truthy(xa_air_v_has_attr_p(attrs, "closed-world"))) {
     const auto nm = xa_air_fn_name(fn);
     if (al_truthy(xa_air_w13b_ends_with_p(nm, "_rmv6"))) {
       return al_sym("rmv6");
@@ -3371,6 +3419,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return al_sym("rmv");
     }
+  } else if (al_is_str(io)) {
+    if (al_truthy(xa_air_w13b_ends_with_p(io, "_rmv6"))) {
+      return al_sym("rmv6");
+    } else if (al_truthy(xa_air_w13b_ends_with_p(io, "_rmv"))) {
+      return al_sym("rmv");
+    } else {
+      return al_sym("ipa");
+    }
+  } else {
+    return nullptr;
   }
 }
 
@@ -3538,7 +3596,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return nullptr;
       } else if (nf64 > int64_t{8}) {
         return true;
-      } else if (nf64 == int64_t{8}) {
+      } else if ((nf64 == int64_t{8}) && (!(al_eq(wk, al_sym("ipa"))))) {
         const auto blks = xa_air_fn_blocks(fn);
         const auto cap = (al_has(nstail, nm) ? int64_t{15} : int64_t{32});
         const auto pr = xa_air_w13b_pick_f64_promos(
@@ -3701,7 +3759,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Substitute SSA var names in operand list `ops` (including `bref` arg lists) using string map `sub`.
+/// Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
 [[nodiscard]] AlVal xa_air_w13b_subst_ops(auto ops, auto sub, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -3714,14 +3772,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         sub,
         al_cons(al_list(al_sym("var"), al_get(sub, xa_air_v_op_arg1(op))), acc)
       );
-    } else if (al_eq(tag, al_sym("bref"))) {
+    } else if (al_eq(tag, al_sym("blk-ref"))) {
       return xa_air_w13b_subst_ops(
         al_tail(ops),
         sub,
         al_cons(al_list(
-          al_sym("bref"),
+          al_sym("blk-ref"),
           xa_air_v_op_arg1(op),
           xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(op), sub, nullptr)
+        ), acc)
+      );
+    } else if (al_eq(tag, al_sym("sw-arm")) &&
+      al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), al_sym("blk-ref"))) {
+      const auto br = xa_air_v_op_arg2(op);
+      return xa_air_w13b_subst_ops(
+        al_tail(ops),
+        sub,
+        al_cons(al_list(
+          al_sym("sw-arm"),
+          xa_air_v_op_arg1(op),
+          al_list(
+            al_sym("blk-ref"),
+            xa_air_v_op_arg1(br),
+            xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(br), sub, nullptr)
+          )
         ), acc)
       );
     } else {
@@ -3790,6 +3864,47 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_append_fast(al_reverse(acc), al_cons(al_list(k, v), al_tail(attrs)));
   } else {
     return xa_air_w13b_put_attr(al_tail(attrs), k, v, al_cons(al_head(attrs), acc));
+  }
+}
+
+/// Drop any attribute `(k ...)` from attribute list `attrs`.
+[[nodiscard]] AlVal xa_air_w13b_drop_attr(auto attrs, auto k, auto acc) {
+  if (al_is_null(attrs)) {
+    return al_reverse(acc);
+  } else if (al_is_pair(al_head(attrs)) && al_equal(al_str(al_head(al_head(attrs))), k)) {
+    return xa_air_w13b_drop_attr(al_tail(attrs), k, acc);
+  } else {
+    return xa_air_w13b_drop_attr(al_tail(attrs), k, al_cons(al_head(attrs), acc));
+  }
+}
+
+/// Drop bare symbol/string flag `flag` from function attributes `attrs`.
+[[nodiscard]] AlVal xa_air_w13b_drop_flag(auto attrs, auto flag, auto acc) {
+  if (al_is_null(attrs)) {
+    return al_reverse(acc);
+  } else if ((!al_is_pair(al_head(attrs))) && al_equal(al_str(al_head(attrs)), flag)) {
+    return xa_air_w13b_drop_flag(al_tail(attrs), flag, acc);
+  } else {
+    return xa_air_w13b_drop_flag(al_tail(attrs), flag, al_cons(al_head(attrs), acc));
+  }
+}
+
+/// True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+[[nodiscard]] AlVal xa_air_w13b_any_tagged_p(auto funcs) {
+  if (al_is_null(funcs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto attrs = xa_air_fn_attrs(al_head(funcs));
+    return al_or(
+      xa_air_v_has_attr_p(attrs, "raw-f64-v2"),
+      [&]() -> AlVal {
+        return xa_air_v_has_attr_p(attrs, "raw-mv");
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_air_w13b_any_tagged_p(al_tail(funcs));
   }
 }
 
@@ -3906,8 +4021,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+[[nodiscard]] AlVal xa_air_w13b_fresh_unbox(auto vt, auto uid) {
+  const auto nm = al_cat("__w13b_u_", al_str(uid));
+  if ((!al_is_null(vt)) && al_has(vt, nm)) {
+    return xa_air_w13b_fresh_unbox(vt, al_fx_add(uid, int64_t{1}));
+  } else {
+    return al_cons(nm, al_fx_add(uid, int64_t{1}));
+  }
+}
+
 /// Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
-[[nodiscard]] AlVal xa_air_w13b_unbox_call_args(auto cargs, auto idx, auto pm, auto vt, auto uid, auto pre, auto acc) {
+/// Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+[[nodiscard]] AlVal xa_air_w13b_unbox_call_args(auto cargs, auto idx, auto pm, auto pset, auto vt, auto uid, auto pre, auto acc) {
   if (al_is_null(cargs)) {
     return al_list(pre, al_reverse(acc), uid);
   } else {
@@ -3917,25 +4043,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_tail(cargs),
         al_fx_add(idx, int64_t{1}),
         pm,
+        pset,
         vt,
         uid,
         pre,
         al_cons(arg, acc)
       );
     } else {
-      const auto aty = xa_air_v_op_type(arg, vt);
-      if (al_equal(al_str(aty), "f64")) {
+      const auto already_f64 = (al_equal(al_str(xa_air_v_op_type(arg, vt)), "f64") ||
+        (al_eq(xa_air_v_op_tag(arg), al_sym("var")) && al_has(pset, xa_air_v_op_arg1(arg))));
+      if (al_truthy(already_f64)) {
         return xa_air_w13b_unbox_call_args(
           al_tail(cargs),
           al_fx_add(idx, int64_t{1}),
           pm,
+          pset,
           vt,
           uid,
           pre,
           al_cons(arg, acc)
         );
       } else {
-        const auto unm = al_cat("__w13b_u_", al_str(uid));
+        const auto fr = xa_air_w13b_fresh_unbox(vt, uid);
+        const auto unm = al_head(fr);
         const auto uins = xa_air_mk_inst(
           al_list(al_list(unm, "f64")),
           "h.f64.unbox",
@@ -3948,8 +4078,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_tail(cargs),
           al_fx_add(idx, int64_t{1}),
           pm,
+          pset,
           vt,
-          al_fx_add(uid, int64_t{1}),
+          al_tail(fr),
           al_cons(uins, pre),
           al_cons(al_list(al_sym("var"), unm), acc)
         );
@@ -3959,7 +4090,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
-/// attach `(attr abi ...)` to direct calls targeting `abi-map` callees.
+/// attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
 [[nodiscard]] AlVal xa_air_w13b_rw_insts(auto insts, auto i, auto n, auto pset, auto sub, auto promo_m, auto abi_m, auto vt, auto uid, auto acc) {
   if (i >= n) {
     return al_cons(xa_air_list_to_vec(al_reverse(acc)), uid);
@@ -4000,7 +4131,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto abiv = al_if(al_is_null(cname), [&]() { return nullptr; }, [&]() { return xa_air_w13b_mget(abi_m, cname); });
       const auto ur = [&]() -> AlVal {
         if ((!al_is_null(pm)) && (!(al_eq(pm, true)))) {
-          return xa_air_w13b_unbox_call_args(al_tail(args1), int64_t{0}, pm, vt, uid, nullptr, nullptr);
+          return xa_air_w13b_unbox_call_args(
+            al_tail(args1),
+            int64_t{0},
+            pm,
+            pset,
+            vt,
+            uid,
+            nullptr,
+            nullptr
+          );
         } else {
           return al_list(
             nullptr,
@@ -4010,7 +4150,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       }();
       const auto args2 = al_if(((!al_is_null(pm)) && (!(al_eq(pm, true)))), [&]() { return al_cons(al_head(args1), al_nth(int64_t{1}, ur)); }, [&]() { return args1; });
-      const auto attrs1 = al_if(al_is_null(abiv), [&]() { return xa_air_inst_attrs(ins); }, [&]() { return xa_air_w13b_put_attr(xa_air_inst_attrs(ins), "abi", abiv, nullptr); });
+      const auto attrs0 = xa_air_inst_attrs(ins);
+      const auto attrs1 = [&]() -> AlVal {
+        if (!al_is_null(abiv)) {
+          return xa_air_w13b_put_attr(attrs0, "abi", abiv, nullptr);
+        } else if (al_truthy(is_call) && (!(al_is_null(xa_air_v_get_attr(attrs0, "abi"))))) {
+          return xa_air_w13b_drop_attr(attrs0, "abi", nullptr);
+        } else {
+          return attrs0;
+        }
+      }();
       const auto nins = xa_air_mk_inst(
         dsts,
         xa_air_inst_op(ins),
@@ -4087,6 +4236,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_tail(targs1),
           int64_t{0},
           pm,
+          pset,
           vt,
           al_tail(ir),
           nullptr,
@@ -4101,7 +4251,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto targs2 = al_if(((!al_is_null(pm)) && (!(al_eq(pm, true)))), [&]() { return al_cons(al_head(targs1), al_nth(int64_t{1}, ur)); }, [&]() { return targs1; });
-    const auto tattrs1 = al_if(al_is_null(abiv), [&]() { return xa_air_term_attrs(tm); }, [&]() { return xa_air_w13b_put_attr(xa_air_term_attrs(tm), "abi", abiv, nullptr); });
+    const auto tattrs0 = xa_air_term_attrs(tm);
+    const auto tattrs1 = [&]() -> AlVal {
+      if (!al_is_null(abiv)) {
+        return xa_air_w13b_put_attr(tattrs0, "abi", abiv, nullptr);
+      } else if (al_truthy(is_tc) && (!(al_is_null(xa_air_v_get_attr(tattrs0, "abi"))))) {
+        return xa_air_w13b_drop_attr(tattrs0, "abi", nullptr);
+      } else {
+        return tattrs0;
+      }
+    }();
     const auto ntm = xa_air_mk_term(xa_air_term_op(tm), targs2, xa_air_term_src(tm), tattrs1);
     const auto ninsts = [&]() -> AlVal {
       if (al_is_null(al_nth(int64_t{0}, ur))) {
@@ -4189,8 +4348,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto nparams = al_if(((!al_is_null(v2e)) && (!(al_eq(v2e, true)))), [&]() { return xa_air_w13b_rewrite_params(xa_air_fn_params(fn), int64_t{0}, v2e, nullptr); }, [&]() { return xa_air_fn_params(fn); });
     const auto a0 = xa_air_fn_attrs(fn);
-    const auto a1 = al_if(al_is_null(v2e), [&]() { return a0; }, [&]() { return xa_air_w13b_add_flag(a0, "raw-f64-v2"); });
-    const auto a2 = al_if(al_is_null(rmve), [&]() { return a1; }, [&]() { return xa_air_w13b_add_flag(xa_air_w13b_add_flag(a1, "closed-world"), "raw-mv"); });
+    const auto a1 = [&]() -> AlVal {
+      if (!al_is_null(v2e)) {
+        return xa_air_w13b_add_flag(a0, "raw-f64-v2");
+      } else if (al_truthy(xa_air_v_has_attr_p(a0, "raw-f64-v2"))) {
+        return xa_air_w13b_drop_flag(a0, "raw-f64-v2", nullptr);
+      } else {
+        return a0;
+      }
+    }();
+    const auto a2 = [&]() -> AlVal {
+      if (!al_is_null(rmve)) {
+        return xa_air_w13b_add_flag(xa_air_w13b_add_flag(a1, "closed-world"), "raw-mv");
+      } else if (al_truthy(xa_air_v_has_attr_p(a1, "raw-mv"))) {
+        return xa_air_w13b_drop_flag(a1, "raw-mv", nullptr);
+      } else {
+        return a1;
+      }
+    }();
     const auto fn1 = xa_air_mk_fn(
       nm,
       nparams,
@@ -4230,7 +4405,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{2}, sc),
       al_fx_add(al_len(al_tail(cl)), int64_t{2})
     );
-    if ((al_len(v2m) == int64_t{0}) && (al_len(rmvm) == int64_t{0})) {
+    if ((al_len(v2m) == int64_t{0}) &&
+      (al_len(rmvm) == int64_t{0}) &&
+      (!al_truthy(xa_air_w13b_any_tagged_p(funcs)))) {
       return funcs;
     } else {
       const auto abi_m = xa_air_w13b_build_abi_map(funcs, v2m, rmvm, AlMap{});

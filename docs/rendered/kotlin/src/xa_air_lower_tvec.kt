@@ -1848,7 +1848,7 @@ fun xaAirWproofFitFacts(fs: Any?, fn: Any?, acc: Any?): Any? {
 // Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 // entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
 fun xaAirWproofMkTwin(fn: Any?, efs: Any?): Any? {
-    val attrs = xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), null)
+    val attrs = xaAirIpaTwinAttrs(xaAirFnAttrs(fn))
     return xaAirMkFn(
         xaAirWproofTwinName(xaAirFnName(fn)),
         xaAirFnParams(fn),

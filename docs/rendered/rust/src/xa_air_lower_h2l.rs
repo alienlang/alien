@@ -879,16 +879,16 @@ pub fn xa_air_h2l_close_blk(term: Val, st: Val) -> Val {
         None
     };
     let rw = if al_truthy(&(b3_p)) {
-        xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m)
+        xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st)
     } else {
-        cons(insts0, term)
+        vec![insts0, term, st]
     };
     let fblk = if hdr.is_none() {
-        vec![None, None, head(rw), tail(rw), None]
+        vec![None, None, nth(0, rw), nth(1, rw), None]
     } else {
-        vec![hdr[0], hdr[1], head(rw), tail(rw), battrs]
+        vec![hdr[0], hdr[1], nth(0, rw), nth(1, rw), battrs]
     };
-    xa_air_h2l_st_add_fblk(st, fblk)
+    xa_air_h2l_st_add_fblk(nth(2, rw), fblk)
 }
 
 /// Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -2331,14 +2331,15 @@ pub fn xa_air_h2l_b3_sink_term_p(tm: Val) -> Val {
 }
 
 /// Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
-pub fn xa_air_h2l_b3_box_args_l(args: Val, f64map: Val, uid: Val, pre: Val, acc: Val) -> Val {
+pub fn xa_air_h2l_b3_box_args_l(args: Val, f64map: Val, st: Val, pre: Val, acc: Val) -> Val {
     if args.is_none() {
-        vec![pre, reverse(acc), uid]
+        vec![pre, reverse(acc), st]
     } else {
         let op = head(args);
         if (al_eq(xa_air_v_op_tag(op), sym("var")) && f64map.contains_key(xa_air_v_op_arg1(op))) {
             let rawv = f64map.get(xa_air_v_op_arg1(op));
-            let bnm = concat("__b3_lbox_", uid.to_string());
+            let fr = xa_air_h2l_fresh_val(st);
+            let bnm = head(fr);
             let bins = xa_air_mk_inst(
                 vec![vec![bnm, "val"]],
                 "call.rt",
@@ -2347,17 +2348,17 @@ pub fn xa_air_h2l_b3_box_args_l(args: Val, f64map: Val, uid: Val, pre: Val, acc:
                 None,
                 None
             );
-            xa_air_h2l_b3_box_args_l(tail(args), f64map, al_wrap((uid + 1)), cons(bins, pre), cons(vec![sym("var"), bnm], acc))
+            xa_air_h2l_b3_box_args_l(tail(args), f64map, tail(fr), cons(bins, pre), cons(vec![sym("var"), bnm], acc))
         } else {
-            xa_air_h2l_b3_box_args_l(tail(args), f64map, uid, pre, cons(op, acc))
+            xa_air_h2l_b3_box_args_l(tail(args), f64map, st, pre, cons(op, acc))
         }
     }
 }
 
 /// Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
-pub fn xa_air_h2l_b3_rw_insts_l(insts: Val, f64map: Val, uid: Val, acc: Val) -> Val {
+pub fn xa_air_h2l_b3_rw_insts_l(insts: Val, f64map: Val, st: Val, acc: Val) -> Val {
     if insts.is_none() {
-        cons(reverse(acc), uid)
+        cons(reverse(acc), st)
     } else {
         let ins = head(insts);
         let op = xa_air_inst_op(ins).to_string();
@@ -2376,9 +2377,9 @@ pub fn xa_air_h2l_b3_rw_insts_l(insts: Val, f64map: Val, uid: Val, acc: Val) -> 
             None
         };
         if (!al_truthy(&(is_sink))) {
-            xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, uid, cons(ins, acc))
+            xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, st, cons(ins, acc))
         } else {
-            let br = xa_air_h2l_b3_box_args_l(tail(args), f64map, uid, None, None);
+            let br = xa_air_h2l_b3_box_args_l(tail(args), f64map, st, None, None);
             let nins = xa_air_mk_inst(
                 xa_air_inst_dsts(ins),
                 xa_air_inst_op(ins),
@@ -2394,8 +2395,8 @@ pub fn xa_air_h2l_b3_rw_insts_l(insts: Val, f64map: Val, uid: Val, acc: Val) -> 
 }
 
 /// Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
-pub fn xa_air_h2l_b3_box_at_sink_l(insts: Val, tm: Val, f64map: Val) -> Val {
-    let ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, 0, None);
+pub fn xa_air_h2l_b3_box_at_sink_l(insts: Val, tm: Val, f64map: Val, st: Val) -> Val {
+    let ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, st, None);
     let top = xa_air_term_op(tm).to_string();
     let targs = xa_air_term_args(tm);
     let is_tsink = al_or(
@@ -2415,7 +2416,7 @@ pub fn xa_air_h2l_b3_box_at_sink_l(insts: Val, tm: Val, f64map: Val) -> Val {
         || ((top == "trap") && (pairp(targs) && pairp(tail(targs))))
     );
     if (!al_truthy(&(is_tsink))) {
-        cons(head(ir), tm)
+        vec![head(ir), tm, tail(ir)]
     } else {
         let br = xa_air_h2l_b3_box_args_l(tail(targs), f64map, tail(ir), None, None);
         let ntm = xa_air_mk_term(
@@ -2425,7 +2426,7 @@ pub fn xa_air_h2l_b3_box_at_sink_l(insts: Val, tm: Val, f64map: Val) -> Val {
             xa_air_term_attrs(tm)
         );
         let ninsts = (if (nth(0, br)).is_none() { head(ir) } else { xa_append_fast(head(ir), reverse(nth(0, br))) });
-        cons(ninsts, ntm)
+        vec![ninsts, ntm, nth(2, br)]
     }
 }
 

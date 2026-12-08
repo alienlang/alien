@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 117 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -566,6 +566,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_air_ipa_strip_clone_attrs(al_tail(attrs), acc);
   } else {
     return xa_air_ipa_strip_clone_attrs(al_tail(attrs), al_cons(al_head(attrs), acc));
+  }
+}
+
+/// Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+/// flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+/// sites keep their `(attr abi ...)` clause.
+[[nodiscard]] AlVal xa_air_ipa_twin_attrs(auto attrs) {
+  const auto a0 = xa_air_ipa_strip_clone_attrs(attrs, nullptr);
+  const auto a1 = al_if(al_truthy(xa_air_v_has_attr_p(attrs, "closed-world")), [&]() { return al_cons("closed-world", a0); }, [&]() { return a0; });
+  const auto a2 = al_if(al_truthy(xa_air_v_has_attr_p(attrs, "raw-mv")), [&]() { return al_cons("raw-mv", a1); }, [&]() { return a1; });
+  if (al_truthy(xa_air_v_has_attr_p(attrs, "raw-f64-v2"))) {
+    return al_cons("raw-f64-v2", a2);
+  } else {
+    return a2;
   }
 }
 
@@ -1952,32 +1966,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
-/// then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
-[[nodiscard]] AlVal xa_air_ipa_spec_hof(auto funcs, auto data_kinds) {
+/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
+[[nodiscard]] AlVal xa_air_ipa_spec_hof(auto funcs, [[maybe_unused]] auto data_kinds) {
   const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
   const auto st = al_list(fm, AlMap{}, AlMap{}, AlMap{}, int64_t{0}, int64_t{0}, nullptr);
   const auto p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, nullptr, nullptr);
   const auto r1 = al_head(p1);
   const auto st1 = al_tail(p1);
-  const auto r2 = [&]() -> AlVal {
-    if (al_eq(r1, funcs)) {
-      return funcs;
-    } else {
-      const auto fm2 = xa_air_sroa_fn_map(r1, AlMap{});
-      const auto st2 = al_list(
-        fm2,
-        al_nth(int64_t{1}, st1),
-        al_nth(int64_t{2}, st1),
-        al_nth(int64_t{3}, st1),
-        al_nth(int64_t{4}, st1),
-        al_nth(int64_t{5}, st1),
-        nullptr
-      );
-      return al_head(xa_air_ipa_spec_hof_loop(r1, r1, st2, nullptr, nullptr));
-    }
-  }();
-  return xa_air_w13b_promote_mod(r2, data_kinds);
+  if (al_eq(r1, funcs)) {
+    return funcs;
+  } else {
+    const auto fm2 = xa_air_sroa_fn_map(r1, AlMap{});
+    const auto st2 = al_list(
+      fm2,
+      al_nth(int64_t{1}, st1),
+      al_nth(int64_t{2}, st1),
+      al_nth(int64_t{3}, st1),
+      al_nth(int64_t{4}, st1),
+      al_nth(int64_t{5}, st1),
+      nullptr
+    );
+    return al_head(xa_air_ipa_spec_hof_loop(r1, r1, st2, nullptr, nullptr));
+  }
 }
 
 /// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,

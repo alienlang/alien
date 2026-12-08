@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -269,6 +269,20 @@ func xaAirIpaStripCloneAttrs(attrs any, acc any) any {
 		return xaAirIpaStripCloneAttrs(alTail(attrs), acc)
 	} else {
 		return xaAirIpaStripCloneAttrs(alTail(attrs), alCons(alHead(attrs), acc))
+	}
+}
+
+// Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+// flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+// sites keep their `(attr abi ...)` clause.
+func xaAirIpaTwinAttrs(attrs any) any {
+	a0 := xaAirIpaStripCloneAttrs(attrs, nil)
+	a1 := func() any { if alTruthy(xaAirVHasAttrP(attrs, "closed-world")) { return alCons("closed-world", a0) }; return a0 }()
+	a2 := func() any { if alTruthy(xaAirVHasAttrP(attrs, "raw-mv")) { return alCons("raw-mv", a1) }; return a1 }()
+	if alTruthy(xaAirVHasAttrP(attrs, "raw-f64-v2")) {
+		return alCons("raw-f64-v2", a2)
+	} else {
+		return a2
 	}
 }
 
@@ -1550,24 +1564,20 @@ func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 	}
 }
 
-// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
-// then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
+// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 func xaAirIpaSpecHof(funcs any, dataKinds any) any {
 	fm := xaAirSroaFnMap(funcs, map[any]any{})
 	st := []any{fm, map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, nil}
 	p1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
 	r1 := alHead(p1)
 	st1 := alTail(p1)
-	r2 := func() any {
-		if alEq(r1, funcs) {
-			return funcs
-		} else {
-			fm2 := xaAirSroaFnMap(r1, map[any]any{})
-			st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
-			return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
-		}
-	}()
-	return xaAirW13bPromoteMod(r2, dataKinds)
+	if alEq(r1, funcs) {
+		return funcs
+	} else {
+		fm2 := xaAirSroaFnMap(r1, map[any]any{})
+		st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
+		return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
+	}
 }
 
 // The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,

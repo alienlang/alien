@@ -1460,7 +1460,7 @@ def xa_air_wproof_fit_facts(fs, fn, acc):
 # Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 # entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
 def xa_air_wproof_mk_twin(fn, efs):
-    attrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), None)
+    attrs = xa_air_ipa_twin_attrs(xa_air_fn_attrs(fn))
     return xa_air_mk_fn(
         xa_air_wproof_twin_name(xa_air_fn_name(fn)),
         xa_air_fn_params(fn),

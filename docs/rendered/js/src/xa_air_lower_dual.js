@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 183 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -459,7 +459,7 @@ function xaAirW13bMarkWorkerSig(sig, kind) {
 
 /**
  * Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
- * `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+ * `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
  */
 function xaAirW13bDefAttrs(fname, fnsigs, attrs) {
   const sig = xaSbGetVal(fname, fnsigs);
@@ -556,12 +556,13 @@ function xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn) {
     null
   );
   const win64P = xaTgtWin64AbiP(xaCmodTargetDesc(cmod));
+  const w13bP = xaAirW13bModeOnP(cmod);
   const cwm = (
-    ((!(cands0 === null)) && al_truthy(xaAirW13bModeOnP(cmod)))
+    ((!(cands0 === null)) && al_truthy(w13bP))
       ? xaAirW13bCwWorkers(defs, cands0, esc, duals, fs, win64P, new Map())
       : new Map()
   );
-  const fs1 = ((al_len(duals) === 0n) ? fs : xaAirLDualSigs(mapKeys(duals), fs));
+  const fs1 = ((al_len(duals) === 0n) ? fs : xaAirLDualSigsOpts(mapKeys(duals), fs, w13bP));
   const defs1 = ((al_len(duals) === 0n) ? rdefs : xaAirLDualSplit(defs, rdefs, duals, cmod, null));
   const fs2 = ((al_len(cwm) === 0n) ? fs1 : xaAirW13bCwSigs(mapKeys(cwm), cwm, fs1));
   const defs2 = ((al_len(cwm) === 0n) ? defs1 : xaAirW13bCwRenameDefs(defs1, cwm, null));
@@ -608,20 +609,20 @@ function xaAirLDualChosen(ks, fs, acc) {
 
 /**
  * Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
- * to the worker `W`, which carries `nm`'s representation.
+ * to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
  */
-function xaAirLDualSigs(ks, fs) {
+function xaAirLDualSigsOpts(ks, fs, w13bP) {
   if ((ks === null)) {
     return fs;
   } else {
     const nm = head(ks);
     const sig = xaSbGetVal(nm, fs);
     const w = xaAirLDualWname(nm);
-    return xaAirLDualSigs(tail(ks), xaSbPut(
+    return xaAirLDualSigsOpts(tail(ks), xaSbPut(
       nm,
       [nth(0n, sig), nth(1n, sig), nth(2n, sig), nth(3n, sig), nth(4n, sig), null, sym("dual"), w],
-      xaSbPut(w, xaAirW13bMarkWorkerSig(sig, sym("dual")), fs)
-    ));
+      xaSbPut(w, (al_truthy(w13bP) ? xaAirW13bMarkWorkerSig(sig, sym("dual")) : sig), fs)
+    ), w13bP);
   }
 }
 
@@ -1350,12 +1351,14 @@ function xaAirLDualPushLast(forms, stk) {
   }
 }
 
-/** Raw `f64` parameter budget for dual-entry analysis: 6 on Win64 (unchanged), 32 (Tier 1 + Tier 2) elsewhere. */
+/** Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8. */
 function xaAirLDualFpCap(cmod) {
   if (al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))) {
     return 6n;
-  } else {
+  } else if (al_truthy(xaAirW13bModeOnP(cmod))) {
     return 32n;
+  } else {
+    return 8n;
   }
 }
 
@@ -2020,17 +2023,36 @@ function xaAirW13bFnEscAttrP(fn) {
   );
 }
 
-/** Record any symbol operands referencing module functions in `ops` into the escape map `esc` (skipping callee pos 0). */
+/** Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`. */
+function xaAirW13bEscFlatOps(ops, fm, esc) {
+  if ((ops === null)) {
+    return esc;
+  } else {
+    const op = head(ops);
+    return xaAirW13bEscFlatOps(tail(ops), fm, (
+      (al_eq(xaAirVOpTag(op), sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))
+        ? mapPut(esc, al_str(xaAirVOpArg1(op)), true)
+        : esc
+    ));
+  }
+}
+
+/** Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`. */
 function xaAirW13bEscOps(ops, fm, esc) {
   if ((ops === null)) {
     return esc;
   } else {
     const op = head(ops);
-    return xaAirW13bEscOps(tail(ops), fm, (
-      (al_eq(xaAirVOpTag(op), sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))
-        ? mapPut(esc, al_str(xaAirVOpArg1(op)), true)
-        : esc
-    ));
+    const tag = xaAirVOpTag(op);
+    if ((al_eq(tag, sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))) {
+      return xaAirW13bEscOps(tail(ops), fm, mapPut(esc, al_str(xaAirVOpArg1(op)), true));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirW13bEscOps(tail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(op), fm, esc));
+    } else if ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")))) {
+      return xaAirW13bEscOps(tail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc));
+    } else {
+      return xaAirW13bEscOps(tail(ops), fm, esc);
+    }
   }
 }
 
@@ -2124,7 +2146,10 @@ function xaAirW13bScanBlks(blks, b, nb, fname, fm, st) {
     const nst1 = (((!(cname === null)) && (!(al_equal(cname, fname)))) ? mapPut(nstail, cname, true) : nstail);
     const prevTe = xaAirW13bMget(tedges, fname);
     const ted1 = (((!(cname === null)) && (!(al_equal(cname, fname)))) ? mapPut(tedges, fname, cons(cname, prevTe)) : ((al_equal(top, "tailcall.clo") || al_equal(top, "tailcall.rt")) ? mapPut(tedges, fname, cons(sym("non-direct"), prevTe)) : tedges));
-    const hasCatch = al_or(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"), () => al_equal(top, "h.catch.enter"));
+    const hasCatch = al_or(
+      xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
+      () => (al_equal(top, "h.catch.enter") || al_equal(top, "h.catch-ret"))
+    );
     const bad1 = (al_truthy(hasCatch) ? mapPut(badMv, fname, true) : badMv);
     return xaAirW13bScanBlks(blks, al_wrap((b + 1n)), nb, fname, fm, [esc2, nst1, ted1, bad1]);
   }
@@ -2194,7 +2219,7 @@ function xaAirW13bFlatOpsHasVarP(ops, vname) {
   }
 }
 
-/** True when any operand (or block-ref arg list) in `ops` references SSA variable `vname`. */
+/** True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`. */
 function xaAirW13bOpsHasVarP(ops, vname) {
   if ((ops === null)) {
     return null;
@@ -2203,12 +2228,22 @@ function xaAirW13bOpsHasVarP(ops, vname) {
     const tag = xaAirVOpTag(op);
     if ((al_eq(tag, sym("var")) && al_equal(xaAirVOpArg1(op), vname))) {
       return true;
-    } else if ((al_eq(tag, sym("bref")) && al_truthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(op), vname)))) {
+    } else if ((al_eq(tag, sym("blk-ref")) && al_truthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(op), vname)))) {
+      return true;
+    } else if ((al_eq(tag, sym("sw-arm")) &&
+      al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")) &&
+      al_truthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(xaAirVOpArg2(op)), vname)))) {
       return true;
     } else {
       return xaAirW13bOpsHasVarP(tail(ops), vname);
     }
   }
+}
+
+/** True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively). */
+function xaAirW13bParamF64FactP(p) {
+  const kf = xaAirVGetFact(xaAirVParamFacts(p), "kind");
+  return (pairp(kf) && al_equal(al_str(tail(kf)), "f64"));
 }
 
 /**
@@ -2222,7 +2257,9 @@ function xaAirW13bPickF64Promos(params, idx, blks, nb, budget, acc, cnt) {
     const p = head(params);
     const pnm = xaAirVParamName(p);
     const pty = al_str(xaAirVParamType(p));
-    if ((al_equal(pty, "val") && al_truthy(xaAirW13bParamOnlyUnboxP(blks, 0n, nb, pnm, null)))) {
+    if ((al_equal(pty, "val") &&
+      al_truthy(xaAirW13bParamF64FactP(p)) &&
+      al_truthy(xaAirW13bParamOnlyUnboxP(blks, 0n, nb, pnm, null)))) {
       return xaAirW13bPickF64Promos(tail(params), al_wrap((idx + 1n)), blks, nb, al_wrap((budget - 1n)), mapPut(acc, idx, pnm), al_wrap((cnt + 1n)));
     } else {
       return xaAirW13bPickF64Promos(tail(params), al_wrap((idx + 1n)), blks, nb, budget, acc, cnt);
@@ -2256,13 +2293,14 @@ function xaAirW13bEndsWithP(nm, sfx) {
 }
 
 /**
- * Closed-world worker kind of `fn`: requires the internal `"closed-world"` attribute (set ONLY by
- * `xa-air-w13b-cw-sigs` / `xa-air-l-dual-sigs`, never by user function names), then classifies `'rmv6`/`'rmv`/`'cwv2`/`'dual`.
+ * Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+ * `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
  */
 function xaAirW13bWorkerKind(fn) {
-  if ((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world"))))) {
-    return null;
-  } else {
+  const attrs = xaAirFnAttrs(fn);
+  const ioa = xaAirVGetAttr(attrs, "ipa-owner");
+  const io = ((pairp(ioa) && stringp(tail(ioa))) ? tail(ioa) : null);
+  if (al_truthy(xaAirVHasAttrP(attrs, "closed-world"))) {
     const nm = xaAirFnName(fn);
     if (al_truthy(xaAirW13bEndsWithP(nm, "_rmv6"))) {
       return sym("rmv6");
@@ -2275,6 +2313,16 @@ function xaAirW13bWorkerKind(fn) {
     } else {
       return sym("rmv");
     }
+  } else if (stringp(io)) {
+    if (al_truthy(xaAirW13bEndsWithP(io, "_rmv6"))) {
+      return sym("rmv6");
+    } else if (al_truthy(xaAirW13bEndsWithP(io, "_rmv"))) {
+      return sym("rmv");
+    } else {
+      return sym("ipa");
+    }
+  } else {
+    return null;
   }
 }
 
@@ -2413,7 +2461,7 @@ function xaAirW13bClassifyFns(funcs, esc, nstail, badMv, v2m, rmvm) {
     const noSimd = al_bool((!al_truthy(xaAirIntHasSimdP(preps))));
     const closed = (al_bool((!(wk === null))) && al_bool((!esc.has(nm))));
     const win64P = al_eq(wk, sym("rmv6"));
-    const v2Entry = (((!al_truthy(closed)) || al_truthy(win64P) || (!al_truthy(noSimd))) ? null : ((nf64 > 8n) ? true : ((nf64 === 8n) ? (() => {
+    const v2Entry = (((!al_truthy(closed)) || al_truthy(win64P) || (!al_truthy(noSimd))) ? null : ((nf64 > 8n) ? true : (((nf64 === 8n) && (!(al_eq(wk, sym("ipa"))))) ? (() => {
       const blks = xaAirFnBlocks(fn);
       const cap = (nstail.has(nm) ? 15n : 32n);
       const pr = xaAirW13bPickF64Promos(params, 0n, blks, al_len(blks), al_wrap((cap - 8n)), new Map(), 0n);
@@ -2540,7 +2588,7 @@ function xaAirW13bSubstFlatOps(ops, sub, acc) {
   }
 }
 
-/** Substitute SSA var names in operand list `ops` (including `bref` arg lists) using string map `sub`. */
+/** Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`. */
 function xaAirW13bSubstOps(ops, sub, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -2549,8 +2597,18 @@ function xaAirW13bSubstOps(ops, sub, acc) {
     const tag = xaAirVOpTag(op);
     if ((al_eq(tag, sym("var")) && sub.has(xaAirVOpArg1(op)))) {
       return xaAirW13bSubstOps(tail(ops), sub, cons([sym("var"), (sub.get(xaAirVOpArg1(op)) ?? null)], acc));
-    } else if (al_eq(tag, sym("bref"))) {
-      return xaAirW13bSubstOps(tail(ops), sub, cons([sym("bref"), xaAirVOpArg1(op), xaAirW13bSubstFlatOps(xaAirVOpArg2(op), sub, null)], acc));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirW13bSubstOps(tail(ops), sub, cons([sym("blk-ref"), xaAirVOpArg1(op), xaAirW13bSubstFlatOps(xaAirVOpArg2(op), sub, null)], acc));
+    } else if ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")))) {
+      const br = xaAirVOpArg2(op);
+      return xaAirW13bSubstOps(tail(ops), sub, cons(
+        [
+          sym("sw-arm"),
+          xaAirVOpArg1(op),
+          [sym("blk-ref"), xaAirVOpArg1(br), xaAirW13bSubstFlatOps(xaAirVOpArg2(br), sub, null)]
+        ],
+        acc
+      ));
     } else {
       return xaAirW13bSubstOps(tail(ops), sub, cons(op, acc));
     }
@@ -2605,6 +2663,42 @@ function xaAirW13bPutAttr(attrs, k, v, acc) {
     return xaAppendFast(reverse(acc), cons([k, v], tail(attrs)));
   } else {
     return xaAirW13bPutAttr(tail(attrs), k, v, cons(head(attrs), acc));
+  }
+}
+
+/** Drop any attribute `(k ...)` from attribute list `attrs`. */
+function xaAirW13bDropAttr(attrs, k, acc) {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), k))) {
+    return xaAirW13bDropAttr(tail(attrs), k, acc);
+  } else {
+    return xaAirW13bDropAttr(tail(attrs), k, cons(head(attrs), acc));
+  }
+}
+
+/** Drop bare symbol/string flag `flag` from function attributes `attrs`. */
+function xaAirW13bDropFlag(attrs, flag, acc) {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if (((!pairp(head(attrs))) && al_equal(al_str(head(attrs)), flag))) {
+    return xaAirW13bDropFlag(tail(attrs), flag, acc);
+  } else {
+    return xaAirW13bDropFlag(tail(attrs), flag, cons(head(attrs), acc));
+  }
+}
+
+/** True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags). */
+function xaAirW13bAnyTaggedP(funcs) {
+  if ((funcs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const attrs = xaAirFnAttrs(head(funcs));
+    return al_or(xaAirVHasAttrP(attrs, "raw-f64-v2"), () => xaAirVHasAttrP(attrs, "raw-mv"));
+  })())) {
+    return true;
+  } else {
+    return xaAirW13bAnyTaggedP(tail(funcs));
   }
 }
 
@@ -2729,22 +2823,39 @@ function xaAirW13bVerifyAbiSite(site, args, dsts, fm) {
   }
 }
 
-/** Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`. */
-function xaAirW13bUnboxCallArgs(cargs, idx, pm, vt, uid, pre, acc) {
+/** Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`. */
+function xaAirW13bFreshUnbox(vt, uid) {
+  const nm = ("__w13b_u_" + al_str(uid));
+  if (((!(vt === null)) && vt.has(nm))) {
+    return xaAirW13bFreshUnbox(vt, al_wrap((uid + 1n)));
+  } else {
+    return cons(nm, al_wrap((uid + 1n)));
+  }
+}
+
+/**
+ * Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
+ * Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+ */
+function xaAirW13bUnboxCallArgs(cargs, idx, pm, pset, vt, uid, pre, acc) {
   if ((cargs === null)) {
     return [pre, reverse(acc), uid];
   } else {
     const arg = head(cargs);
     if ((!pm.has(idx))) {
-      return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, vt, uid, pre, cons(arg, acc));
+      return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, pset, vt, uid, pre, cons(arg, acc));
     } else {
-      const aty = xaAirVOpType(arg, vt);
-      if (al_equal(al_str(aty), "f64")) {
-        return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, vt, uid, pre, cons(arg, acc));
+      const alreadyF64 = (
+        al_equal(al_str(xaAirVOpType(arg, vt)), "f64") ||
+        (al_eq(xaAirVOpTag(arg), sym("var")) && al_bool(pset.has(xaAirVOpArg1(arg))))
+      );
+      if (al_truthy(alreadyF64)) {
+        return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, pset, vt, uid, pre, cons(arg, acc));
       } else {
-        const unm = ("__w13b_u_" + al_str(uid));
+        const fr = xaAirW13bFreshUnbox(vt, uid);
+        const unm = head(fr);
         const uins = xaAirMkInst([[unm, "f64"]], "h.f64.unbox", [arg], null, null, null);
-        return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, vt, al_wrap((uid + 1n)), cons(uins, pre), cons([sym("var"), unm], acc));
+        return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, pset, vt, tail(fr), cons(uins, pre), cons([sym("var"), unm], acc));
       }
     }
   }
@@ -2752,7 +2863,7 @@ function xaAirW13bUnboxCallArgs(cargs, idx, pm, vt, uid, pre, acc) {
 
 /**
  * Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
- * attach `(attr abi ...)` to direct calls targeting `abi-map` callees.
+ * attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
  */
 function xaAirW13bRwInsts(insts, i, n, pset, sub, promoM, abiM, vt, uid, acc) {
   if ((i >= n)) {
@@ -2779,15 +2890,12 @@ function xaAirW13bRwInsts(insts, i, n, pset, sub, promoM, abiM, vt, uid, acc) {
       const abiv = ((cname === null) ? null : xaAirW13bMget(abiM, cname));
       const ur = (
         ((!(pm === null)) && (!(al_eq(pm, true))))
-          ? xaAirW13bUnboxCallArgs(tail(args1), 0n, pm, vt, uid, null, null)
+          ? xaAirW13bUnboxCallArgs(tail(args1), 0n, pm, pset, vt, uid, null, null)
           : [null, (pairp(args1) ? tail(args1) : null), uid]
       );
       const args2 = (((!(pm === null)) && (!(al_eq(pm, true)))) ? cons(head(args1), nth(1n, ur)) : args1);
-      const attrs1 = (
-        (abiv === null)
-          ? xaAirInstAttrs(ins)
-          : xaAirW13bPutAttr(xaAirInstAttrs(ins), "abi", abiv, null)
-      );
+      const attrs0 = xaAirInstAttrs(ins);
+      const attrs1 = ((!(abiv === null)) ? xaAirW13bPutAttr(attrs0, "abi", abiv, null) : ((al_truthy(isCall) && (!(xaAirVGetAttr(attrs0, "abi") === null))) ? xaAirW13bDropAttr(attrs0, "abi", null) : attrs0));
       const nins = xaAirMkInst(dsts, xaAirInstOp(ins), args2, xaAirInstFacts(ins), xaAirInstSrc(ins), attrs1);
       const acc1 = ((nth(0n, ur) === null) ? acc : xaAppendFast(nth(0n, ur), acc));
       return xaAirW13bRwInsts(insts, al_wrap((i + 1n)), n, pset, sub, promoM, abiM, vt, nth(2n, ur), cons(nins, acc1));
@@ -2831,11 +2939,12 @@ function xaAirW13bRwBlks(blks, b, nb, pset, sub, pmSelf, promoM, abiM, vt, uid, 
     const abiv = ((cname === null) ? null : xaAirW13bMget(abiM, cname));
     const ur = (
       ((!(pm === null)) && (!(al_eq(pm, true))))
-        ? xaAirW13bUnboxCallArgs(tail(targs1), 0n, pm, vt, tail(ir), null, null)
+        ? xaAirW13bUnboxCallArgs(tail(targs1), 0n, pm, pset, vt, tail(ir), null, null)
         : [null, (pairp(targs1) ? tail(targs1) : null), tail(ir)]
     );
     const targs2 = (((!(pm === null)) && (!(al_eq(pm, true)))) ? cons(head(targs1), nth(1n, ur)) : targs1);
-    const tattrs1 = ((abiv === null) ? xaAirTermAttrs(tm) : xaAirW13bPutAttr(xaAirTermAttrs(tm), "abi", abiv, null));
+    const tattrs0 = xaAirTermAttrs(tm);
+    const tattrs1 = ((!(abiv === null)) ? xaAirW13bPutAttr(tattrs0, "abi", abiv, null) : ((al_truthy(isTc) && (!(xaAirVGetAttr(tattrs0, "abi") === null))) ? xaAirW13bDropAttr(tattrs0, "abi", null) : tattrs0));
     const ntm = xaAirMkTerm(xaAirTermOp(tm), targs2, xaAirTermSrc(tm), tattrs1);
     const ninsts = (
       (nth(0n, ur) === null)
@@ -2901,8 +3010,8 @@ function xaAirW13bRwFns(funcs, v2m, rmvm, abiM, acc) {
         : xaAirFnParams(fn)
     );
     const a0 = xaAirFnAttrs(fn);
-    const a1 = ((v2e === null) ? a0 : xaAirW13bAddFlag(a0, "raw-f64-v2"));
-    const a2 = ((rmve === null) ? a1 : xaAirW13bAddFlag(xaAirW13bAddFlag(a1, "closed-world"), "raw-mv"));
+    const a1 = ((!(v2e === null)) ? xaAirW13bAddFlag(a0, "raw-f64-v2") : (al_truthy(xaAirVHasAttrP(a0, "raw-f64-v2")) ? xaAirW13bDropFlag(a0, "raw-f64-v2", null) : a0));
+    const a2 = ((!(rmve === null)) ? xaAirW13bAddFlag(xaAirW13bAddFlag(a1, "closed-world"), "raw-mv") : (al_truthy(xaAirVHasAttrP(a1, "raw-mv")) ? xaAirW13bDropFlag(a1, "raw-mv", null) : a1));
     const fn1 = xaAirMkFn(
       nm,
       nparams,
@@ -2933,7 +3042,7 @@ function xaAirW13bPromoteMod(funcs, dataKinds) {
     const cl = xaAirW13bClassifyFns(funcs, nth(0n, sc), nth(1n, sc), nth(3n, sc), new Map(), new Map());
     const v2m = head(cl);
     const rmvm = xaAirW13bRmvFix(tail(cl), nth(2n, sc), al_wrap((al_len(tail(cl)) + 2n)));
-    if (((al_len(v2m) === 0n) && (al_len(rmvm) === 0n))) {
+    if (((al_len(v2m) === 0n) && (al_len(rmvm) === 0n) && (!al_truthy(xaAirW13bAnyTaggedP(funcs))))) {
       return funcs;
     } else {
       const abiM = xaAirW13bBuildAbiMap(funcs, v2m, rmvm, new Map());

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -394,7 +394,7 @@ pub fn xa_air_w13b_mark_worker_sig(sig: Val, kind: Val) -> Val {
 }
 
 /// Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
-/// `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+/// `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
 pub fn xa_air_w13b_def_attrs(fname: Val, fnsigs: Val, attrs: Val) -> Val {
     let sig = xa_sb_get_val(fname, fnsigs);
     if (pairp(sig) && (xa_list_len(sig) > 7) && al_eq(nth(6, sig), sym("w13b-worker"))) {
@@ -494,12 +494,13 @@ pub fn xa_air_l_dual_finish(defs: Val, sqs: Val, sr: Val, dset: Val, fn_sigs: Va
         None
     );
     let win64_p = xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod));
-    let cwm = if ((!cands0.is_none()) && al_truthy(&(xa_air_w13b_mode_on_p(cmod)))) {
+    let w13b_p = xa_air_w13b_mode_on_p(cmod);
+    let cwm = if ((!cands0.is_none()) && al_truthy(&(w13b_p))) {
         xa_air_w13b_cw_workers(defs, cands0, esc, duals, fs, win64_p, HashMap::new())
     } else {
         HashMap::new()
     };
-    let fs1 = (if (duals.len() == 0) { fs } else { xa_air_l_dual_sigs(map_keys(duals), fs) });
+    let fs1 = (if (duals.len() == 0) { fs } else { xa_air_l_dual_sigs_opts(map_keys(duals), fs, w13b_p) });
     let defs1 = (if (duals.len() == 0) { rdefs } else { xa_air_l_dual_split(defs, rdefs, duals, cmod, None) });
     let fs2 = (if (cwm.len() == 0) { fs1 } else { xa_air_w13b_cw_sigs(map_keys(cwm), cwm, fs1) });
     let defs2 = (if (cwm.len() == 0) { defs1 } else { xa_air_w13b_cw_rename_defs(defs1, cwm, None) });
@@ -547,19 +548,23 @@ pub fn xa_air_l_dual_chosen(ks: Val, fs: Val, acc: Val) -> Val {
 }
 
 /// Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
-/// to the worker `W`, which carries `nm`'s representation.
-pub fn xa_air_l_dual_sigs(ks: Val, fs: Val) -> Val {
+/// to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+pub fn xa_air_l_dual_sigs_opts(ks: Val, fs: Val, w13b_p: Val) -> Val {
     if ks.is_none() {
         fs
     } else {
         let nm = head(ks);
         let sig = xa_sb_get_val(nm, fs);
         let w = xa_air_l_dual_wname(nm);
-        xa_air_l_dual_sigs(tail(ks), xa_sb_put(
+        xa_air_l_dual_sigs_opts(tail(ks), xa_sb_put(
             nm,
             vec![nth(0, sig), nth(1, sig), nth(2, sig), nth(3, sig), nth(4, sig), None, sym("dual"), w],
-            xa_sb_put(w, xa_air_w13b_mark_worker_sig(sig, sym("dual")), fs)
-        ))
+            xa_sb_put(
+                w,
+                (if al_truthy(&(w13b_p)) { xa_air_w13b_mark_worker_sig(sig, sym("dual")) } else { sig }),
+                fs
+            )
+        ), w13b_p)
     }
 }
 
@@ -1272,12 +1277,14 @@ pub fn xa_air_l_dual_push_last(forms: Val, stk: Val) -> Val {
     }
 }
 
-/// Raw `f64` parameter budget for dual-entry analysis: 6 on Win64 (unchanged), 32 (Tier 1 + Tier 2) elsewhere.
+/// Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
 pub fn xa_air_l_dual_fp_cap(cmod: Val) -> Val {
     if al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) {
         6
-    } else {
+    } else if al_truthy(&(xa_air_w13b_mode_on_p(cmod))) {
         32
+    } else {
+        8
     }
 }
 
@@ -1947,18 +1954,37 @@ pub fn xa_air_w13b_fn_esc_attr_p(fn_: Val) -> Val {
     )
 }
 
-/// Record any symbol operands referencing module functions in `ops` into the escape map `esc` (skipping callee pos 0).
-pub fn xa_air_w13b_esc_ops(ops: Val, fm: Val, esc: Val) -> Val {
+/// Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
+pub fn xa_air_w13b_esc_flat_ops(ops: Val, fm: Val, esc: Val) -> Val {
     if ops.is_none() {
         esc
     } else {
         let op = head(ops);
-        xa_air_w13b_esc_ops(tail(ops), fm, if (al_eq(xa_air_v_op_tag(op), sym("imm-sym")) &&
+        xa_air_w13b_esc_flat_ops(tail(ops), fm, if (al_eq(xa_air_v_op_tag(op), sym("imm-sym")) &&
                 fm.contains_key(xa_air_v_op_arg1(op).to_string())) {
             map_put(esc, xa_air_v_op_arg1(op).to_string(), true)
         } else {
             esc
         })
+    }
+}
+
+/// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
+pub fn xa_air_w13b_esc_ops(ops: Val, fm: Val, esc: Val) -> Val {
+    if ops.is_none() {
+        esc
+    } else {
+        let op = head(ops);
+        let tag = xa_air_v_op_tag(op);
+        if (al_eq(tag, sym("imm-sym")) && fm.contains_key(xa_air_v_op_arg1(op).to_string())) {
+            xa_air_w13b_esc_ops(tail(ops), fm, map_put(esc, xa_air_v_op_arg1(op).to_string(), true))
+        } else if al_eq(tag, sym("blk-ref")) {
+            xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(op), fm, esc))
+        } else if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref"))) {
+            xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc))
+        } else {
+            xa_air_w13b_esc_ops(tail(ops), fm, esc)
+        }
     }
 }
 
@@ -2054,7 +2080,10 @@ pub fn xa_air_w13b_scan_blks(blks: Val, b: Val, nb: Val, fname: Val, fm: Val, st
         };
         let prev_te = xa_air_w13b_mget(tedges, fname);
         let ted1 = (if ((!cname.is_none()) && (!(cname == fname))) { map_put(tedges, fname, cons(cname, prev_te)) } else { (if ((top == "tailcall.clo") || (top == "tailcall.rt")) { map_put(tedges, fname, cons(sym("non-direct"), prev_te)) } else { tedges }) });
-        let has_catch = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), || (top == "h.catch.enter"));
+        let has_catch = al_or(
+            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
+            || ((top == "h.catch.enter") || (top == "h.catch-ret"))
+        );
         let bad1 = (if al_truthy(&(has_catch)) { map_put(bad_mv, fname, true) } else { bad_mv });
         xa_air_w13b_scan_blks(blks, al_wrap((b + 1)), nb, fname, fm, vec![esc2, nst1, ted1, bad1])
     }
@@ -2128,7 +2157,7 @@ pub fn xa_air_w13b_flat_ops_has_var_p(ops: Val, vname: Val) -> Val {
     }
 }
 
-/// True when any operand (or block-ref arg list) in `ops` references SSA variable `vname`.
+/// True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
 pub fn xa_air_w13b_ops_has_var_p(ops: Val, vname: Val) -> Val {
     if ops.is_none() {
         None
@@ -2137,13 +2166,23 @@ pub fn xa_air_w13b_ops_has_var_p(ops: Val, vname: Val) -> Val {
         let tag = xa_air_v_op_tag(op);
         if (al_eq(tag, sym("var")) && (xa_air_v_op_arg1(op) == vname)) {
             true
-        } else if (al_eq(tag, sym("bref")) &&
+        } else if (al_eq(tag, sym("blk-ref")) &&
             al_truthy(&(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(op), vname)))) {
+            true
+        } else if (al_eq(tag, sym("sw-arm")) &&
+            al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref")) &&
+            al_truthy(&(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), vname)))) {
             true
         } else {
             xa_air_w13b_ops_has_var_p(tail(ops), vname)
         }
     }
+}
+
+/// True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+pub fn xa_air_w13b_param_f64_fact_p(p: Val) -> Val {
+    let kf = xa_air_v_get_fact(xa_air_v_param_facts(p), "kind");
+    (pairp(kf) && (tail(kf).to_string() == "f64"))
 }
 
 /// Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
@@ -2155,7 +2194,9 @@ pub fn xa_air_w13b_pick_f64_promos(params: Val, idx: Val, blks: Val, nb: Val, bu
         let p = head(params);
         let pnm = xa_air_v_param_name(p);
         let pty = xa_air_v_param_type(p).to_string();
-        if ((pty == "val") && al_truthy(&(xa_air_w13b_param_only_unbox_p(blks, 0, nb, pnm, None)))) {
+        if ((pty == "val") &&
+            al_truthy(&(xa_air_w13b_param_f64_fact_p(p))) &&
+            al_truthy(&(xa_air_w13b_param_only_unbox_p(blks, 0, nb, pnm, None)))) {
             xa_air_w13b_pick_f64_promos(tail(params), al_wrap((idx + 1)), blks, nb, al_wrap((budget - 1)), map_put(acc, idx, pnm), al_wrap((cnt + 1)))
         } else {
             xa_air_w13b_pick_f64_promos(tail(params), al_wrap((idx + 1)), blks, nb, budget, acc, cnt)
@@ -2192,12 +2233,13 @@ pub fn xa_air_w13b_ends_with_p(nm: Val, sfx: Val) -> Val {
     }
 }
 
-/// Closed-world worker kind of `fn`: requires the internal `"closed-world"` attribute (set ONLY by
-/// `xa-air-w13b-cw-sigs` / `xa-air-l-dual-sigs`, never by user function names), then classifies `'rmv6`/`'rmv`/`'cwv2`/`'dual`.
+/// Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+/// `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
 pub fn xa_air_w13b_worker_kind(fn_: Val) -> Val {
-    if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "closed-world"))))) {
-        None
-    } else {
+    let attrs = xa_air_fn_attrs(fn_);
+    let ioa = xa_air_v_get_attr(attrs, "ipa-owner");
+    let io = (if (pairp(ioa) && stringp(tail(ioa))) { tail(ioa) } else { None });
+    if al_truthy(&(xa_air_v_has_attr_p(attrs, "closed-world"))) {
         let nm = xa_air_fn_name(fn_);
         if al_truthy(&(xa_air_w13b_ends_with_p(nm, "_rmv6"))) {
             sym("rmv6")
@@ -2210,6 +2252,16 @@ pub fn xa_air_w13b_worker_kind(fn_: Val) -> Val {
         } else {
             sym("rmv")
         }
+    } else if stringp(io) {
+        if al_truthy(&(xa_air_w13b_ends_with_p(io, "_rmv6"))) {
+            sym("rmv6")
+        } else if al_truthy(&(xa_air_w13b_ends_with_p(io, "_rmv"))) {
+            sym("rmv")
+        } else {
+            sym("ipa")
+        }
+    } else {
+        None
     }
 }
 
@@ -2348,7 +2400,7 @@ pub fn xa_air_w13b_classify_fns(funcs: Val, esc: Val, nstail: Val, bad_mv: Val, 
         let no_simd = (!al_truthy(&(xa_air_int_has_simd_p(preps))));
         let closed = ((!wk.is_none()) && (!esc.contains_key(nm)));
         let win64_p = al_eq(wk, sym("rmv6"));
-        let v2_entry = (if ((!al_truthy(&(closed))) || al_truthy(&(win64_p)) || (!al_truthy(&(no_simd)))) { None } else { (if (nf64 > 8) { true } else { (if (nf64 == 8) { {
+        let v2_entry = (if ((!al_truthy(&(closed))) || al_truthy(&(win64_p)) || (!al_truthy(&(no_simd)))) { None } else { (if (nf64 > 8) { true } else { (if ((nf64 == 8) && (!(al_eq(wk, sym("ipa"))))) { {
             let blks = xa_air_fn_blocks(fn_);
             let cap = (if nstail.contains_key(nm) { 15 } else { 32 });
             let pr = xa_air_w13b_pick_f64_promos(params, 0, blks, blks.len(), al_wrap((cap - 8)), HashMap::new(), 0);
@@ -2473,7 +2525,7 @@ pub fn xa_air_w13b_subst_flat_ops(ops: Val, sub: Val, acc: Val) -> Val {
     }
 }
 
-/// Substitute SSA var names in operand list `ops` (including `bref` arg lists) using string map `sub`.
+/// Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
 pub fn xa_air_w13b_subst_ops(ops: Val, sub: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
@@ -2482,9 +2534,27 @@ pub fn xa_air_w13b_subst_ops(ops: Val, sub: Val, acc: Val) -> Val {
         let tag = xa_air_v_op_tag(op);
         if (al_eq(tag, sym("var")) && sub.contains_key(xa_air_v_op_arg1(op))) {
             xa_air_w13b_subst_ops(tail(ops), sub, cons(vec![sym("var"), sub.get(xa_air_v_op_arg1(op))], acc))
-        } else if al_eq(tag, sym("bref")) {
+        } else if al_eq(tag, sym("blk-ref")) {
             xa_air_w13b_subst_ops(tail(ops), sub, cons(
-                vec![sym("bref"), xa_air_v_op_arg1(op), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(op), sub, None)],
+                vec![
+                    sym("blk-ref"),
+                    xa_air_v_op_arg1(op),
+                    xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(op), sub, None)
+                ],
+                acc
+            ))
+        } else if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref"))) {
+            let br = xa_air_v_op_arg2(op);
+            xa_air_w13b_subst_ops(tail(ops), sub, cons(
+                vec![
+                    sym("sw-arm"),
+                    xa_air_v_op_arg1(op),
+                    vec![
+                        sym("blk-ref"),
+                        xa_air_v_op_arg1(br),
+                        xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(br), sub, None)
+                    ]
+                ],
                 acc
             ))
         } else {
@@ -2541,6 +2611,42 @@ pub fn xa_air_w13b_put_attr(attrs: Val, k: Val, v: Val, acc: Val) -> Val {
         xa_append_fast(reverse(acc), cons(vec![k, v], tail(attrs)))
     } else {
         xa_air_w13b_put_attr(tail(attrs), k, v, cons(head(attrs), acc))
+    }
+}
+
+/// Drop any attribute `(k ...)` from attribute list `attrs`.
+pub fn xa_air_w13b_drop_attr(attrs: Val, k: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(attrs)) && (head(head(attrs)).to_string() == k)) {
+        xa_air_w13b_drop_attr(tail(attrs), k, acc)
+    } else {
+        xa_air_w13b_drop_attr(tail(attrs), k, cons(head(attrs), acc))
+    }
+}
+
+/// Drop bare symbol/string flag `flag` from function attributes `attrs`.
+pub fn xa_air_w13b_drop_flag(attrs: Val, flag: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else if ((!pairp(head(attrs))) && (head(attrs).to_string() == flag)) {
+        xa_air_w13b_drop_flag(tail(attrs), flag, acc)
+    } else {
+        xa_air_w13b_drop_flag(tail(attrs), flag, cons(head(attrs), acc))
+    }
+}
+
+/// True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+pub fn xa_air_w13b_any_tagged_p(funcs: Val) -> Val {
+    if funcs.is_none() {
+        None
+    } else if al_truthy(&({
+        let attrs = xa_air_fn_attrs(head(funcs));
+        al_or(xa_air_v_has_attr_p(attrs, "raw-f64-v2"), || xa_air_v_has_attr_p(attrs, "raw-mv"))
+    })) {
+        true
+    } else {
+        xa_air_w13b_any_tagged_p(tail(funcs))
     }
 }
 
@@ -2665,29 +2771,44 @@ pub fn xa_air_w13b_verify_abi_site(site: Val, args: Val, dsts: Val, fm: Val) -> 
     }
 }
 
+/// Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+pub fn xa_air_w13b_fresh_unbox(vt: Val, uid: Val) -> Val {
+    let nm = concat("__w13b_u_", uid.to_string());
+    if ((!vt.is_none()) && vt.contains_key(nm)) {
+        xa_air_w13b_fresh_unbox(vt, al_wrap((uid + 1)))
+    } else {
+        cons(nm, al_wrap((uid + 1)))
+    }
+}
+
 /// Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
-pub fn xa_air_w13b_unbox_call_args(cargs: Val, idx: Val, pm: Val, vt: Val, uid: Val, pre: Val, acc: Val) -> Val {
+/// Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+pub fn xa_air_w13b_unbox_call_args(cargs: Val, idx: Val, pm: Val, pset: Val, vt: Val, uid: Val, pre: Val, acc: Val) -> Val {
     if cargs.is_none() {
         vec![pre, reverse(acc), uid]
     } else {
         let arg = head(cargs);
         if (!pm.contains_key(idx)) {
-            xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, vt, uid, pre, cons(arg, acc))
+            xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, pset, vt, uid, pre, cons(arg, acc))
         } else {
-            let aty = xa_air_v_op_type(arg, vt);
-            if (aty.to_string() == "f64") {
-                xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, vt, uid, pre, cons(arg, acc))
+            let already_f64 = (
+                ((xa_air_v_op_type(arg, vt)).to_string() == "f64") ||
+                (al_eq(xa_air_v_op_tag(arg), sym("var")) && pset.contains_key(xa_air_v_op_arg1(arg)))
+            );
+            if al_truthy(&(already_f64)) {
+                xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, pset, vt, uid, pre, cons(arg, acc))
             } else {
-                let unm = concat("__w13b_u_", uid.to_string());
+                let fr = xa_air_w13b_fresh_unbox(vt, uid);
+                let unm = head(fr);
                 let uins = xa_air_mk_inst(vec![vec![unm, "f64"]], "h.f64.unbox", vec![arg], None, None, None);
-                xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, vt, al_wrap((uid + 1)), cons(uins, pre), cons(vec![sym("var"), unm], acc))
+                xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, pset, vt, tail(fr), cons(uins, pre), cons(vec![sym("var"), unm], acc))
             }
         }
     }
 }
 
 /// Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
-/// attach `(attr abi ...)` to direct calls targeting `abi-map` callees.
+/// attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
 pub fn xa_air_w13b_rw_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val, promo_m: Val, abi_m: Val, vt: Val, uid: Val, acc: Val) -> Val {
     if (i >= n) {
         cons(xa_air_list_to_vec(reverse(acc)), uid)
@@ -2712,16 +2833,13 @@ pub fn xa_air_w13b_rw_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val, pro
             let pm = (if cname.is_none() { None } else { xa_air_w13b_mget(promo_m, cname) });
             let abiv = (if cname.is_none() { None } else { xa_air_w13b_mget(abi_m, cname) });
             let ur = if ((!pm.is_none()) && (!(al_eq(pm, true)))) {
-                xa_air_w13b_unbox_call_args(tail(args1), 0, pm, vt, uid, None, None)
+                xa_air_w13b_unbox_call_args(tail(args1), 0, pm, pset, vt, uid, None, None)
             } else {
                 vec![None, (if pairp(args1) { tail(args1) } else { None }), uid]
             };
             let args2 = (if ((!pm.is_none()) && (!(al_eq(pm, true)))) { cons(head(args1), nth(1, ur)) } else { args1 });
-            let attrs1 = if abiv.is_none() {
-                xa_air_inst_attrs(ins)
-            } else {
-                xa_air_w13b_put_attr(xa_air_inst_attrs(ins), "abi", abiv, None)
-            };
+            let attrs0 = xa_air_inst_attrs(ins);
+            let attrs1 = (if (!abiv.is_none()) { xa_air_w13b_put_attr(attrs0, "abi", abiv, None) } else { (if (al_truthy(&(is_call)) && (!(xa_air_v_get_attr(attrs0, "abi")).is_none())) { xa_air_w13b_drop_attr(attrs0, "abi", None) } else { attrs0 }) });
             let nins = xa_air_mk_inst(
                 dsts,
                 xa_air_inst_op(ins),
@@ -2771,7 +2889,7 @@ pub fn xa_air_w13b_rw_blks(blks: Val, b: Val, nb: Val, pset: Val, sub: Val, pm_s
         let pm = (if cname.is_none() { None } else { xa_air_w13b_mget(promo_m, cname) });
         let abiv = (if cname.is_none() { None } else { xa_air_w13b_mget(abi_m, cname) });
         let ur = if ((!pm.is_none()) && (!(al_eq(pm, true)))) {
-            xa_air_w13b_unbox_call_args(tail(targs1), 0, pm, vt, tail(ir), None, None)
+            xa_air_w13b_unbox_call_args(tail(targs1), 0, pm, pset, vt, tail(ir), None, None)
         } else {
             vec![None, (if pairp(targs1) { tail(targs1) } else { None }), tail(ir)]
         };
@@ -2780,11 +2898,8 @@ pub fn xa_air_w13b_rw_blks(blks: Val, b: Val, nb: Val, pset: Val, sub: Val, pm_s
         } else {
             targs1
         };
-        let tattrs1 = if abiv.is_none() {
-            xa_air_term_attrs(tm)
-        } else {
-            xa_air_w13b_put_attr(xa_air_term_attrs(tm), "abi", abiv, None)
-        };
+        let tattrs0 = xa_air_term_attrs(tm);
+        let tattrs1 = (if (!abiv.is_none()) { xa_air_w13b_put_attr(tattrs0, "abi", abiv, None) } else { (if (al_truthy(&(is_tc)) && (!(xa_air_v_get_attr(tattrs0, "abi")).is_none())) { xa_air_w13b_drop_attr(tattrs0, "abi", None) } else { tattrs0 }) });
         let ntm = xa_air_mk_term(xa_air_term_op(tm), targs2, xa_air_term_src(tm), tattrs1);
         let ninsts = if (nth(0, ur)).is_none() {
             head(ir)
@@ -2850,12 +2965,8 @@ pub fn xa_air_w13b_rw_fns(funcs: Val, v2m: Val, rmvm: Val, abi_m: Val, acc: Val)
             xa_air_fn_params(fn_)
         };
         let a0 = xa_air_fn_attrs(fn_);
-        let a1 = (if v2e.is_none() { a0 } else { xa_air_w13b_add_flag(a0, "raw-f64-v2") });
-        let a2 = if rmve.is_none() {
-            a1
-        } else {
-            xa_air_w13b_add_flag(xa_air_w13b_add_flag(a1, "closed-world"), "raw-mv")
-        };
+        let a1 = (if (!v2e.is_none()) { xa_air_w13b_add_flag(a0, "raw-f64-v2") } else { (if al_truthy(&(xa_air_v_has_attr_p(a0, "raw-f64-v2"))) { xa_air_w13b_drop_flag(a0, "raw-f64-v2", None) } else { a0 }) });
+        let a2 = (if (!rmve.is_none()) { xa_air_w13b_add_flag(xa_air_w13b_add_flag(a1, "closed-world"), "raw-mv") } else { (if al_truthy(&(xa_air_v_has_attr_p(a1, "raw-mv"))) { xa_air_w13b_drop_flag(a1, "raw-mv", None) } else { a1 }) });
         let fn1 = xa_air_mk_fn(
             nm,
             nparams,
@@ -2884,7 +2995,7 @@ pub fn xa_air_w13b_promote_mod(funcs: Val, data_kinds: Val) -> Val {
         let cl = xa_air_w13b_classify_fns(funcs, nth(0, sc), nth(1, sc), nth(3, sc), HashMap::new(), HashMap::new());
         let v2m = head(cl);
         let rmvm = xa_air_w13b_rmv_fix(tail(cl), nth(2, sc), al_wrap((tail(cl).len() + 2)));
-        if ((v2m.len() == 0) && (rmvm.len() == 0)) {
+        if ((v2m.len() == 0) && (rmvm.len() == 0) && (!al_truthy(&(xa_air_w13b_any_tagged_p(funcs))))) {
             funcs
         } else {
             let abi_m = xa_air_w13b_build_abi_map(funcs, v2m, rmvm, HashMap::new());
