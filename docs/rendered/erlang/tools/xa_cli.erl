@@ -48,6 +48,7 @@ xac_compiler_modules() ->
         "xa_air_rt_w1_data_poly.aln",
         "xa_air_rt_w1_data_aead.aln",
         "xa_air_rt_w1_data_blake2b.aln",
+        "xa_air_rt_w1_data_sha1.aln",
         "xa_air_rt_w1_sys.aln",
         "xa_air_rt_w1_sys_gc.aln",
         "xa_air_rt_w1_sys_gc_b.aln",
@@ -935,34 +936,39 @@ end ++ " does not support --caps (other than all), --check-contracts or -g"));
                                                     true -> al_cons("cli", "--acr cannot be combined with --sandbox or --safe-jit");
                                                     false -> case al_truthy(maps:get("fast", Opts, nil)) of
                                                         true -> al_cons("compile", "--acr cannot be combined with --fast");
-                                                        false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
-                                                            true -> al_cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao");
-                                                            false -> case (not al_null(maps:get("eval-fast", Opts, nil))) of
-                                                                true -> al_cons("cli", "--acr cannot be combined with --eval-fast");
-                                                                false -> case (al_truthy(maps:get("compile-daemon", Opts, nil)) orelse
-                                                                    al_truthy(maps:get("daemon-start", Opts, nil)) orelse
-                                                                    al_truthy(maps:get("daemon-stop", Opts, nil)) orelse
-                                                                    al_truthy(maps:get("daemon-status", Opts, nil))) of
-                                                                    true -> al_cons("cli", "--acr cannot be combined with daemon modes");
-                                                                    false -> case (al_truthy(maps:get("verify", Opts, nil)) orelse
-                                                                        al_truthy(maps:get("verify-native", Opts, nil)) orelse
-                                                                        al_truthy(maps:get("lean", Opts, nil)) orelse
-                                                                        (not al_null(maps:get("render", Opts, nil))) orelse
-                                                                        al_truthy(maps:get("fmt", Opts, nil)) orelse
-                                                                        al_truthy(maps:get("expand-macros", Opts, nil)) orelse
-                                                                        al_truthy(maps:get("emit-air", Opts, nil)) orelse
-                                                                        al_truthy(maps:get("emit-air-l", Opts, nil)) orelse
-                                                                        (not al_null(maps:get("setup-git-diff", Opts, nil))) orelse
-                                                                        al_truthy(maps:get("reader-self-test", Opts, nil))) of
-                                                                        true -> al_cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
-                                                                        false -> case (not al_null(maps:get("trace", Opts, nil))) of
-                                                                            true -> al_cons("compile", "--acr does not support --trace");
-                                                                            false -> case al_truthy(maps:get("profile", Opts, nil)) of
-                                                                                true -> al_cons("compile", case al_truthy(maps:get("profile-json", Opts, nil)) of
+                                                        false -> case ((al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                                            al_truthy(xac_a64_target_p(Opts))) of
+                                                            true -> al_cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only");
+                                                            false -> case ((al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                                                al_truthy(maps:get("acr-rt-qos", Opts, nil))) of
+                                                                true -> al_cons("compile", "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao");
+                                                                false -> case (not al_null(maps:get("eval-fast", Opts, nil))) of
+                                                                    true -> al_cons("cli", "--acr cannot be combined with --eval-fast");
+                                                                    false -> case (al_truthy(maps:get("compile-daemon", Opts, nil)) orelse
+                                                                        al_truthy(maps:get("daemon-start", Opts, nil)) orelse
+                                                                        al_truthy(maps:get("daemon-stop", Opts, nil)) orelse
+                                                                        al_truthy(maps:get("daemon-status", Opts, nil))) of
+                                                                        true -> al_cons("cli", "--acr cannot be combined with daemon modes");
+                                                                        false -> case (al_truthy(maps:get("verify", Opts, nil)) orelse
+                                                                            al_truthy(maps:get("verify-native", Opts, nil)) orelse
+                                                                            al_truthy(maps:get("lean", Opts, nil)) orelse
+                                                                            (not al_null(maps:get("render", Opts, nil))) orelse
+                                                                            al_truthy(maps:get("fmt", Opts, nil)) orelse
+                                                                            al_truthy(maps:get("expand-macros", Opts, nil)) orelse
+                                                                            al_truthy(maps:get("emit-air", Opts, nil)) orelse
+                                                                            al_truthy(maps:get("emit-air-l", Opts, nil)) orelse
+                                                                            (not al_null(maps:get("setup-git-diff", Opts, nil))) orelse
+                                                                            al_truthy(maps:get("reader-self-test", Opts, nil))) of
+                                                                            true -> al_cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
+                                                                            false -> case (not al_null(maps:get("trace", Opts, nil))) of
+                                                                                true -> al_cons("compile", "--acr does not support --trace");
+                                                                                false -> case al_truthy(maps:get("profile", Opts, nil)) of
+                                                                                    true -> al_cons("compile", case al_truthy(maps:get("profile-json", Opts, nil)) of
     true -> "--acr does not support --profile-json";
     false -> "--acr does not support --profile"
 end);
-                                                                                false -> nil
+                                                                                    false -> nil
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

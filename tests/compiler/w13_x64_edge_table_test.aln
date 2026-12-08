@@ -5,9 +5,10 @@
 ;;;    row of `xav-x64-lower-edges`, a declared non-edge or a data symbol, so a new runtime emission fails here until
 ;;;    the table gains its row; every row callee is a literal the x86-64 backend really emits or compares.
 ;;; 2. The linked-image layout helper accepts a production executable (RW load with BSS).
-;;; 3. The compiler's W13-0 selftest: reserved AIR ops typed and rejected by the backends, reserved clauses rejected by
-;;;    the parser, x86-64 MIR 215..226 named but never encoded, the ABI layout stub equal to today's conventions.
-;;; 4. A `-v1` MIR dump whose entries carry an `(ev 1 ...)` 7th element verifies on x86-64 and AArch64.
+;;; 3. The compiler's W13 scaffold selftest: AIR typing, fail-closed parsing, x86-64 MIR 215..226 sized, encoded and
+;;;    printed, unassigned MIR ids (an out-of-range id 999, a hole, a negative id) rejected, legacy ABI layouts.
+;;; 4. The compilers' MIR dumps carry an `(ev 1 ...)` evidence element on every function entry and verify as emitted
+;;;    (x86-64 `-v2`, AArch64 `-v1`); x86-64 rejects a `-v2` dump without it, AArch64 still accepts a bare `(ev 1)`.
 ;;; 5. `--fp-contract=fast|off` is accepted (byte-identical output) and any other value is rejected.
 ;;; 6. `--xao-cache` builds accept `--fp-contract=fast|off` with byte-identical output, and `fast` gets its own cache key.
 ;;; Usage: [COMPILER=...] [ALIEN=...] [IRV=...] ./tests/compiler/w13_x64_edge_table_test.aln [work-dir]
@@ -99,28 +100,69 @@
              (ck (and (pairp img) (equal (car img) 'image-layout) (fx> (nth 1 img) 192) (fx>= (nth 4 img) (nth 3 img)))
                "linked-image layout parsed (RX code end, RW file and memory sizes with BSS)" (format-sexp img)))))))
 
-;; Evidence-carrying copy of a `-v1` MIR dump form: every function entry gains the 7th element `(ev 1)`.
-(def- add-ev ((form list)) -> list
-  (list (nth 0 form) (nth 1 form) (nth 2 form) (nth 3 form) (add-ev-fns (nth 4 form) nil)))
+;; Evidence element `(ev 1 ...)` of a MIR dump function entry (the 7th element since W13-B).
+(def- ev-elem-p (x) -> bool
+  (and (pairp x) (equal (car x) 'ev) (pairp (cdr x)) (equal (nth 1 x) 1)))
 
-;; Function entries of `fents` with `(ev 1)` appended, onto `acc`.
-(def- add-ev-fns ((fents list) (acc list)) -> list
-  (if (null fents) (reverse acc) (add-ev-fns (cdr fents) (cons (append (car fents) (list (list 'ev 1))) acc))))
+;; Count of the entries of `fents` that end in their one evidence element (7 elements, the last `(ev 1 ...)`).
+(def- ev-entry-count ((fents list) (n i64)) -> i64
+  (if (null fents)
+    n
+    (ev-entry-count (cdr fents) (if (and (fx= (len (car fents)) 7) (ev-elem-p (nth 6 (car fents)))) (fx+ n 1) n))))
 
-;; Check 4: a dump of `src` with the evidence element verifies under the x86-64 and AArch64 readers.
+;; True when dump form `form` has root `root` and every one of its (at least one) function entries carries evidence.
+(def- all-ev-p (form root) -> bool
+  (and (pairp form) (equal (car form) root) (pairp (nth 4 form)) (fx= (ev-entry-count (nth 4 form) 0) (len (nth 4 form)))))
+
+;; Copy of MIR dump `form` whose entries lose their evidence element (`bare` nil) or carry the minimal W13-0 element
+;; `(ev 1)` instead (`bare` t); root elements after the function list are kept.
+(def- rewrite-ev ((form list) (bare bool)) -> list
+  (append (list (nth 0 form) (nth 1 form) (nth 2 form) (nth 3 form) (rewrite-ev-fns (nth 4 form) bare nil))
+          (cdr (cdr (cdr (cdr (cdr form)))))))
+
+;; Entries of `fents` rewritten as in rewrite-ev, onto `acc`.
+(def- rewrite-ev-fns ((fents list) (bare bool) (acc list)) -> list
+  (if (null fents)
+    (reverse acc)
+    (let* ((fe (car fents))
+           (base (if (and (fx= (len fe) 7) (ev-elem-p (nth 6 fe))) (reverse (cdr (reverse fe))) fe)))
+      (rewrite-ev-fns (cdr fents) bare (cons (if bare (append base (list (list 'ev 1))) base) acc)))))
+
+;; Exit status and output of `irv` on the dump file `path` (status 1 when `ok` is false: no dump was written).
+(def- verify-file ((comp str) (irv str) (path str) (ok bool)) -> list !exec
+  (if ok
+    (let ((r (sh/exec-cmd (list irv "--air-file" path "--compiler" comp) "")))
+      (list (vec-ref r 0) (cat (vec-ref r 1) (vec-ref r 2))))
+    (list 1 "no dump")))
+
+;; verify-file of dump form `form` written to `path` (nil form: status 1).
+(def- verify-form ((comp str) (irv str) (form any) (path str)) -> list (!exec !fs)
+  (if (pairp form)
+    (let ((_w (write-file path (format-sexp form)))) (verify-file comp irv path t))
+    (list 1 "no dump")))
+
+;; Check 4: the compilers' MIR dumps carry the `(ev 1 ...)` evidence element on every function entry (the x86-64
+;; `-v2` root, AArch64 still under its `-v1` root) and verify as emitted; the x86-64 `-v2` reader rejects a dump
+;; without it, and the AArch64 `-v1` reader still accepts the minimal W13-0 element `(ev 1)`.
 (def- check-ev-dumps ((comp str) (irv str) (src str) (work str)) -> i64 (!io !exec !fs)
   (let* ((px (join-path work "w13_x64.dump"))
          (pa (join-path work "w13_a64.dump"))
          (dx (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-mir-o2-to" "--aln-file-arg" src "--arg" px) ""))
          (da (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" pa) ""))
-         (_wx (if (fx= (vec-ref dx 0) 0) (write-file px (format-sexp (add-ev (car (parse-lisp (read-file px)))))) nil))
-         (_wa (if (fx= (vec-ref da 0) 0) (write-file pa (format-sexp (add-ev (car (parse-lisp (read-file pa)))))) nil))
-         (vx (sh/exec-cmd (list irv "--air-file" px "--compiler" comp) ""))
-         (va (sh/exec-cmd (list irv "--air-file" pa "--compiler" comp) "")))
-    (fx+ (ck (and (fx= (vec-ref dx 0) 0) (fx= (vec-ref vx 0) 0)) "x86-64 MIR dump entries with (ev 1) verify"
-           (cat (vec-ref dx 2) (vec-ref vx 1) (vec-ref vx 2)))
-         (ck (and (fx= (vec-ref da 0) 0) (fx= (vec-ref va 0) 0)) "AArch64 MIR dump entries with (ev 1) verify"
-           (cat (vec-ref da 2) (vec-ref va 1) (vec-ref va 2))))))
+         (fx (if (fx= (vec-ref dx 0) 0) (car (parse-lisp (read-file px))) nil))
+         (fa (if (fx= (vec-ref da 0) 0) (car (parse-lisp (read-file pa))) nil))
+         (vx (verify-file comp irv px (pairp fx)))
+         (va (verify-file comp irv pa (pairp fa)))
+         (vxs (verify-form comp irv (if (pairp fx) (rewrite-ev fx nil) nil) (join-path work "w13_x64_noev.dump")))
+         (vab (verify-form comp irv (if (pairp fa) (rewrite-ev fa t) nil) (join-path work "w13_a64_ev1.dump"))))
+    (fx+ (fx+ (ck (and (all-ev-p fx 'xa-air-mir-dump-v2) (all-ev-p fa 'xa-air-a64-mir-dump))
+                "x86-64 -v2 and AArch64 -v1 MIR dump entries carry their (ev 1 ...) evidence element"
+                (cat (vec-ref dx 2) (vec-ref da 2)))
+              (fx+ (ck (fx= (nth 0 vx) 0) "x86-64 MIR dump with evidence verifies" (nth 1 vx))
+                   (ck (fx= (nth 0 va) 0) "AArch64 MIR dump with evidence verifies" (nth 1 va))))
+         (fx+ (ck (and (not (fx= (nth 0 vxs) 0)) (s/contains (nth 1 vxs) "lacks its (ev 1 ...) evidence element"))
+                "x86-64 -v2 MIR dump without evidence rejected" (nth 1 vxs))
+              (ck (fx= (nth 0 vab) 0) "AArch64 -v1 MIR dump entries with the minimal (ev 1) element verify" (nth 1 vab))))))
 
 ;; Check 5: `--fp-contract=fast` and `=off` build the same executable as no flag; another value is rejected.
 (def- check-fp-contract ((alien str) (src str) (work str)) -> i64 (!io !exec !fs)

@@ -2,15 +2,15 @@
 // [Alien pure view (swift) | 57 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 
-/// Options vec (12 slots):
+/// Options vec (14 slots):
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-/// 11:fp-contract ("", "off" or "fast")
+/// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 /// Construct the default CLI options vector expected by xal-parse-cli.
 private func xalDefaultCliOpts() -> [Any] {
-    return ["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, ""]
+    return ["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, ""]
 }
 
-/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
+/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 func xalParseCli(_ args: XalStrlist, _ opts: [Any]) -> Any? {
     if Int64(opts.count) < 11 {
         return (nil, "Internal error: xal-parse-cli requires an 11-slot options vector")
@@ -27,6 +27,28 @@ func xalParseCli(_ args: XalStrlist, _ opts: [Any]) -> Any? {
             return xalParseCli(rem, opts.merging([6: true]) { _, new in new })
         } else if flag == "--verify-ir" {
             return xalParseCli(rem, opts.merging([10: true]) { _, new in new })
+        } else if (flag == "-O2" || flag == "--O2") {
+            if Int64(opts.count) < 14 {
+                return (nil, "Internal error: -O2 requires a 14-slot options vector")
+            } else if opts[13] == "acr-coop" {
+                return (nil, "CLI error: --acr-coop cannot be combined with -O2")
+            } else {
+                return xalParseCli(rem, opts.merging([12: true]) { _, new in new })
+            }
+        } else if flag == "--acr" {
+            if Int64(opts.count) < 14 {
+                return (nil, "Internal error: --acr requires a 14-slot options vector")
+            } else {
+                return xalParseCli(rem, (opts[13] == "acr-coop" ? opts : opts.merging([13: "acr"]) { _, new in new }))
+            }
+        } else if flag == "--acr-coop" {
+            if Int64(opts.count) < 14 {
+                return (nil, "Internal error: --acr-coop requires a 14-slot options vector")
+            } else if opts[12] != nil {
+                return (nil, "CLI error: --acr-coop cannot be combined with -O2")
+            } else {
+                return xalParseCli(rem, opts.merging([13: "acr-coop"]) { _, new in new })
+            }
         } else if (flag == "--fp-contract=fast" || flag == "--fp-contract=off") {
             if Int64(opts.count) < 12 {
                 return (nil, "Internal error: --fp-contract requires a 12-slot options vector")
@@ -2387,6 +2409,28 @@ func xalStXifResolution(_ comp: String) -> Any? {
                 "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
             ],
             "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
+            nil
+        ) != nil ||
+        xalStXifBuild(
+            comp,
+            "private defmacro with cross-unit module import",
+            [
+                "(module m1 (export f) (def f () -> i64 42))",
+                "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+                "(import m2 :as m2) (def main () -> i64 (m2/g))"
+            ],
+            "42",
+            nil
+        ) != nil ||
+        xalStXifBuild(
+            comp,
+            "private defmacro with unqualified cross-unit import",
+            [
+                "(module m1 (export f) (def f () -> i64 40))",
+                "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                "(import m2 :as m2) (def main () -> i64 (m2/g))"
+            ],
+            "42",
             nil
         ) != nil)
 }

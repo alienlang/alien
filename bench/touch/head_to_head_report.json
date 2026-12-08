@@ -73,8 +73,8 @@
       "node_v24_alienpic_aot_us": 65.5,
       "bun_1_3_alienpic_speedup_vs_wasm_vm": 1.45,
       "bun_1_3_w1_speedup_vs_wasm_vm": 1.51,
-      "live_pwa_url": "https://yariv.github.io/alien/alienpic/",
-      "live_touch_demo_url": "https://yariv.github.io/alien/touch/",
+      "live_pwa_url": "https://alienlang.github.io/alien/alienpic/",
+      "live_touch_demo_url": "https://alienlang.github.io/alien/touch/",
       "alienpic_tap_core_imports": "60 (down from 349, 5.8x reduction)",
       "adversarial_vm_aot_cases": 26,
       "node_v24_flex500_speedup_vs_wasm_vm": 1.69,
@@ -817,7 +817,7 @@
         "fast_1fn_amdp_ms": 27.96,
         "fast_amdp_bytes": 176,
         "wasm_apply_delta_exact": true,
-        "gh_pages_url": "https://yariv.github.io/alien/playground/"
+        "gh_pages_url": "https://alienlang.github.io/alien/playground/"
       },
       "consumer_ui_primitives_and_a11y": {
         "module": "lib/touch/primitives.aln + ext/touch/core/am_primitives.{h,c}",
