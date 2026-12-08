@@ -841,9 +841,12 @@ xa_be_x64_rt_fixed_arity_1(RtName) ->
                     true -> 4;
                     false -> case al_truthy(xa_word_rt_arity3_p(RtName)) of
                         true -> 3;
-                        false -> case ((al_at(RtName, 3) =:= 98) andalso (al_at(RtName, 4) =:= 95)) of
-                            true -> xa_be_x64_rt_fixed_arity_b(RtName);
-                            false -> xa_be_x64_rt_fixed_arity_2(RtName)
+                        false -> case al_truthy(xa_word_rt_arity5_p(RtName)) of
+                            true -> 5;
+                            false -> case ((al_at(RtName, 3) =:= 98) andalso (al_at(RtName, 4) =:= 95)) of
+                                true -> xa_be_x64_rt_fixed_arity_b(RtName);
+                                false -> xa_be_x64_rt_fixed_arity_2(RtName)
+                            end
                         end
                     end
                 end

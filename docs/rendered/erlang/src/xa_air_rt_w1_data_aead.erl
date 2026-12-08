@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 63 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_aead_data/0, xa_air_rt_w1d_keccak_data/0, xa_air_rt_w1d_kk_rc_halves/0, xa_air_rt_w1d_kk_u32_rev/2, xa_air_rt_w1d_kk_rc_bytes/2, xa_air_rt_w1d_kk_rho/0, xa_air_rt_w1d_kk_v/2, xa_air_rt_w1d_kk_rotl/2, xa_air_rt_w1d_kk_loads/2, xa_air_rt_w1d_kk_stores/2, xa_air_rt_w1d_kk_theta/3, xa_air_rt_w1d_kk_rhopi/3, xa_air_rt_w1d_kk_chi/2, xa_air_rt_w1d_keccak_f1600_routine/0, xa_air_rt_w1d_keccak_routines/0, xa_air_rt_w1d_pq_mldsa_zetas/0, xa_air_rt_w1d_pq_mlkem_zetas/0, xa_air_rt_w1d_pq_i32_bytes/2, xa_air_rt_w1d_pq_aux4/5, xa_air_rt_w1d_pq_zs/3, xa_air_rt_w1d_pq_aux_tbl/5, xa_air_rt_w1d_pq_aux_vals/0, xa_air_rt_w1d_pq_mul_zetas/3, xa_air_rt_w1d_pq_data/0, xa_air_rt_w1d_pq_ntt_routines/0, xa_air_rt_w1d_sha512_k_halves/0, xa_air_rt_w1d_sha512_iv_halves/0, xa_air_rt_w1d_sha384_iv_halves/0, xa_air_rt_w1d_sha512_data/0, xa_air_rt_w1d_rotr64/2, xa_air_rt_w1d_sha512_w/2, xa_air_rt_w1d_sha512_round_form/3, xa_air_rt_w1d_sha512_rounds/4, xa_air_rt_w1d_sha512_block_routine/0, xa_air_rt_w1d_sha512_routines/0, xa_air_rt_w1d_ecc_data/0, xa_air_rt_w1d_ecc_routines/0, xa_air_rt_w1d_aead_nonx64_stubs/0, xa_air_rt_w1d_aead_a64_stubs/0, xa_air_rt_w1d_aead_routines/0]).
 
@@ -366,9 +366,9 @@ xa_air_rt_w1d_aead_aes_sw() ->
         ]
     ].
 
-%% Portable GHASH + AES-128/256-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes_gcm_sw`).
+%% Portable GHASH helpers and buffer wipe (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_gcm_tag_sw`, `rt_w1d_aead_zero_buf`).
 % local
-xa_air_rt_w1d_aead_gcm_sw() ->
+xa_air_rt_w1d_aead_ghash_sw() ->
     [
         [
             routine,
@@ -489,7 +489,13 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                 ]
             ],
             [fence]
-        ],
+        ]
+    ].
+
+%% Portable AES-128/256-GCM fallback (`rt_w1d_aes_gcm_sw`), supporting 12-byte and SP 800-38D §7.1 arbitrary-length IVs.
+% local
+xa_air_rt_w1d_aead_gcm_sw() ->
+    [
         [
             routine,
             "rt_w1d_aes_gcm_sw",
@@ -509,6 +515,7 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                     [outp, i64, [load, i64, ctx, 48]],
                     [tagp, i64, [load, i64, ctx, 56]],
                     [isdec, i64, [load, i64, ctx, 64]],
+                    [nlen, i64, [load, i64, ctx, 80]],
                     [rk, ptr, [alloca, 240]],
                     [hraw, ptr, [alloca, 16]],
                     [h, ptr, [alloca, 16]],
@@ -528,8 +535,21 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                 ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', hraw], ['ptr->i64', hraw]],
                 [store, i64, h, 0, [bswap64, [load, i64, hraw, 0]]],
                 [store, i64, h, 8, [bswap64, [load, i64, hraw, 8]]],
-                [memcpy, j0, ['i64->ptr', np], 12],
-                [store, i32, j0, 12, [bswap32, [trunc, i32, 1]]],
+                [
+                    'if',
+                    ['==', nlen, 12],
+                    [progn, [memcpy, j0, ['i64->ptr', np], 12], [store, i32, j0, 12, [bswap32, [trunc, i32, 1]]]],
+                    [
+                        progn,
+                        [store, i64, x, 0, 0],
+                        [store, i64, x, 8, 0],
+                        ['call-void', "rt_w1d_ghash_update_sw", x, h, np, nlen],
+                        [store, i64, x, 8, ['xor', [load, i64, x, 8], [shl, nlen, 3]]],
+                        ['call-void', "rt_w1d_ghash_mul_sw", x, h],
+                        [store, i64, j0, 0, [bswap64, [load, i64, x, 0]]],
+                        [store, i64, j0, 8, [bswap64, [load, i64, x, 8]]]
+                    ]
+                ],
                 ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ej0]],
                 [store, i64, x, 0, 0],
                 [store, i64, x, 8, 0],
@@ -556,7 +576,10 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                             progn,
                             [
                                 'let',
-                                [[ctr, i64, 2], [pos, i64, 0]],
+                                [
+                                    [ctr, i64, ['and', ['+', [zext, i64, [bswap32, [load, i32, j0, 12]]], 1], 4294967295]],
+                                    [pos, i64, 0]
+                                ],
                                 [
                                     while,
                                     ['<', pos, ilen],
@@ -619,6 +642,7 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                     ['call-void', "rt_w1d_aead_zero_buf", rk, 240],
                     ['call-void', "rt_w1d_aead_zero_buf", hraw, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", h, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", j0, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", ej0, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", ks, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", x, 16],
@@ -1101,9 +1125,9 @@ xa_air_rt_w1d_aead_poly1305() ->
         ]
     ].
 
-%% Lazy HW capability fetch, CT tag compare, and AES-128 ECB plus AES-128/256 GCM builtin entrypoints.
+%% Lazy HW capability fetch, CT tag compare, GCM dispatch, and AES-128 ECB builtin entrypoint.
 % local
-xa_air_rt_w1d_aead_aes_builtins() ->
+xa_air_rt_w1d_aead_aes_dispatch() ->
     [
         [
             routine,
@@ -1220,11 +1244,17 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                     [ret, out]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% AES-128/256-GCM seal/open shared helpers and strict-12-byte plus SP 800-38D §7.1 arbitrary-IV entrypoints.
+% local
+xa_air_rt_w1d_aead_aes_builtins() ->
+    [
         [
             routine,
             "rt_w1d_aes_gcm_seal_k",
-            [[key, val], [nonce, val], [aad, val], [pt, val], [klen, i64]],
+            [[key, val], [nonce, val], [aad, val], [pt, val], [klen, i64], [anyiv, i64]],
             '->',
             [val],
             [
@@ -1250,47 +1280,61 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                     [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_key"]], [ret, [nil]]]
                 ],
                 [
-                    'if',
-                    ['!=', [load, i64, ['i64->ptr', ['-', wn, 2]], 8], 12],
-                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
-                ],
-                [
                     'let',
-                    [
-                        [alen, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]],
-                        [plen, i64, [load, i64, ['i64->ptr', ['-', wp, 2]], 8]]
-                    ],
+                    [[nlen, i64, [load, i64, ['i64->ptr', ['-', wn, 2]], 8]]],
                     [
                         'if',
-                        ['>', plen, 68719476704],
-                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_too_long"]], [ret, [nil]]]
-                    ],
-                    [
-                        'if',
-                        ['==', ['tc-load', sandbox], 2],
-                        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['+', alen, plen], 4]]]
-                    ],
-                    [
-                        'let*',
-                        [
-                            [out, val, [call, "rt_str_alloc", ['+', plen, 16]]],
-                            [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
-                            [ctx, ptr, [alloca, 80]]
-                        ],
-                        [store, i64, ctx, 0, ['+', ['-', ['val->i64', key], 2], 16]],
-                        [store, i64, ctx, 8, ['+', ['-', ['val->i64', nonce], 2], 16]],
-                        [store, i64, ctx, 16, ['+', ['-', ['val->i64', aad], 2], 16]],
-                        [store, i64, ctx, 24, alen],
-                        [store, i64, ctx, 32, ['+', ['-', ['val->i64', pt], 2], 16]],
-                        [store, i64, ctx, 40, plen],
-                        [store, i64, ctx, 48, op],
-                        [store, i64, ctx, 56, ['+', op, plen]],
-                        [store, i64, ctx, 64, 0],
+                        ['==', anyiv, 0],
                         [
                             'if',
-                            ['==', [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', klen, 32], 14, 10]], 1],
-                            [ret, out],
-                            [ret, [nil]]
+                            ['!=', nlen, 12],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['<', nlen, 1], ['>', nlen, 268435456]],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [
+                            [alen, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]],
+                            [plen, i64, [load, i64, ['i64->ptr', ['-', wp, 2]], 8]]
+                        ],
+                        [
+                            'if',
+                            ['>', plen, 68719476704],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_too_long"]], [ret, [nil]]]
+                        ],
+                        [
+                            'if',
+                            ['==', ['tc-load', sandbox], 2],
+                            ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['+', nlen, ['+', alen, plen]], 4]]]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [out, val, [call, "rt_str_alloc", ['+', plen, 16]]],
+                                [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
+                                [ctx, ptr, [alloca, 88]]
+                            ],
+                            [store, i64, ctx, 0, ['+', ['-', ['val->i64', key], 2], 16]],
+                            [store, i64, ctx, 8, ['+', ['-', ['val->i64', nonce], 2], 16]],
+                            [store, i64, ctx, 16, ['+', ['-', ['val->i64', aad], 2], 16]],
+                            [store, i64, ctx, 24, alen],
+                            [store, i64, ctx, 32, ['+', ['-', ['val->i64', pt], 2], 16]],
+                            [store, i64, ctx, 40, plen],
+                            [store, i64, ctx, 48, op],
+                            [store, i64, ctx, 56, ['+', op, plen]],
+                            [store, i64, ctx, 64, 0],
+                            [store, i64, ctx, 80, nlen],
+                            [
+                                'if',
+                                ['==', [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', klen, 32], 14, 10]], 1],
+                                [ret, out],
+                                [ret, [nil]]
+                            ]
                         ]
                     ]
                 ]
@@ -1299,7 +1343,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
         [
             routine,
             "rt_w1d_aes_gcm_open_k",
-            [[key, val], [nonce, val], [aad, val], [ct, val], [klen, i64]],
+            [[key, val], [nonce, val], [aad, val], [ct, val], [klen, i64], [anyiv, i64]],
             '->',
             [val],
             [
@@ -1325,47 +1369,61 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                     [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_key"]], [ret, [nil]]]
                 ],
                 [
-                    'if',
-                    ['!=', [load, i64, ['i64->ptr', ['-', wn, 2]], 8], 12],
-                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
-                ],
-                [
                     'let',
+                    [[nlen, i64, [load, i64, ['i64->ptr', ['-', wn, 2]], 8]]],
                     [
-                        [alen, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]],
-                        [clen0, i64, [load, i64, ['i64->ptr', ['-', wc, 2]], 8]]
-                    ],
-                    ['if', ['<', clen0, 16], [ret, [nil]]],
-                    ['if', ['>', clen0, 68719476720], [ret, [nil]]],
-                    [
-                        'let',
-                        [[clen, i64, ['-', clen0, 16]]],
+                        'if',
+                        ['==', anyiv, 0],
                         [
                             'if',
-                            ['==', ['tc-load', sandbox], 2],
-                            ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['+', alen, clen], 4]]]
+                            ['!=', nlen, 12],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
                         ],
                         [
-                            'let*',
-                            [
-                                [out, val, [call, "rt_str_alloc", clen]],
-                                [cp, i64, ['+', ['-', ['val->i64', ct], 2], 16]],
-                                [ctx, ptr, [alloca, 80]]
-                            ],
-                            [store, i64, ctx, 0, ['+', ['-', ['val->i64', key], 2], 16]],
-                            [store, i64, ctx, 8, ['+', ['-', ['val->i64', nonce], 2], 16]],
-                            [store, i64, ctx, 16, ['+', ['-', ['val->i64', aad], 2], 16]],
-                            [store, i64, ctx, 24, alen],
-                            [store, i64, ctx, 32, cp],
-                            [store, i64, ctx, 40, clen],
-                            [store, i64, ctx, 48, ['+', ['-', ['val->i64', out], 2], 16]],
-                            [store, i64, ctx, 56, ['+', cp, clen]],
-                            [store, i64, ctx, 64, 1],
+                            'if',
+                            ['or', ['<', nlen, 1], ['>', nlen, 268435456]],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [
+                            [alen, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]],
+                            [clen0, i64, [load, i64, ['i64->ptr', ['-', wc, 2]], 8]]
+                        ],
+                        ['if', ['<', clen0, 16], [ret, [nil]]],
+                        ['if', ['>', clen0, 68719476720], [ret, [nil]]],
+                        [
+                            'let',
+                            [[clen, i64, ['-', clen0, 16]]],
                             [
                                 'if',
-                                ['==', [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', klen, 32], 14, 10]], 1],
-                                [ret, out],
-                                [ret, [nil]]
+                                ['==', ['tc-load', sandbox], 2],
+                                ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['+', nlen, ['+', alen, clen]], 4]]]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [out, val, [call, "rt_str_alloc", clen]],
+                                    [cp, i64, ['+', ['-', ['val->i64', ct], 2], 16]],
+                                    [ctx, ptr, [alloca, 88]]
+                                ],
+                                [store, i64, ctx, 0, ['+', ['-', ['val->i64', key], 2], 16]],
+                                [store, i64, ctx, 8, ['+', ['-', ['val->i64', nonce], 2], 16]],
+                                [store, i64, ctx, 16, ['+', ['-', ['val->i64', aad], 2], 16]],
+                                [store, i64, ctx, 24, alen],
+                                [store, i64, ctx, 32, cp],
+                                [store, i64, ctx, 40, clen],
+                                [store, i64, ctx, 48, ['+', ['-', ['val->i64', out], 2], 16]],
+                                [store, i64, ctx, 56, ['+', cp, clen]],
+                                [store, i64, ctx, 64, 1],
+                                [store, i64, ctx, 80, nlen],
+                                [
+                                    'if',
+                                    ['==', [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', klen, 32], 14, 10]], 1],
+                                    [ret, out],
+                                    [ret, [nil]]
+                                ]
                             ]
                         ]
                     ]
@@ -1378,7 +1436,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
             [[key, val], [nonce, val], [aad, val], [pt, val]],
             '->',
             [val],
-            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 16]
+            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 16, 0]
         ],
         [
             routine,
@@ -1386,7 +1444,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
             [[key, val], [nonce, val], [aad, val], [ct, val]],
             '->',
             [val],
-            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 16]
+            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 16, 0]
         ],
         [
             routine,
@@ -1394,7 +1452,7 @@ xa_air_rt_w1d_aead_aes_builtins() ->
             [[key, val], [nonce, val], [aad, val], [pt, val]],
             '->',
             [val],
-            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 32]
+            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 32, 0]
         ],
         [
             routine,
@@ -1402,7 +1460,39 @@ xa_air_rt_w1d_aead_aes_builtins() ->
             [[key, val], [nonce, val], [aad, val], [ct, val]],
             '->',
             [val],
-            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 32]
+            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 32, 0]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes128_gcm_seal_iv",
+            [[key, val], [nonce, val], [aad, val], [pt, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 16, 1]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes128_gcm_open_iv",
+            [[key, val], [nonce, val], [aad, val], [ct, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 16, 1]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes256_gcm_seal_iv",
+            [[key, val], [nonce, val], [aad, val], [pt, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_seal_k", key, nonce, aad, pt, 32, 1]
+        ],
+        [
+            routine,
+            "rt_b_bytes_aes256_gcm_open_iv",
+            [[key, val], [nonce, val], [aad, val], [ct, val]],
+            '->',
+            [val],
+            [tailcall, "rt_w1d_aes_gcm_open_k", key, nonce, aad, ct, 32, 1]
         ]
     ].
 
@@ -5588,20 +5678,26 @@ xa_air_rt_w1d_aead_routines() ->
     xa_append_fast(
         xa_air_rt_w1d_aead_aes_sw(),
         xa_append_fast(
-            xa_air_rt_w1d_aead_gcm_sw(),
+            xa_air_rt_w1d_aead_ghash_sw(),
             xa_append_fast(
-                xa_air_rt_w1d_aead_chacha_sw(),
+                xa_air_rt_w1d_aead_gcm_sw(),
                 xa_append_fast(
-                    xa_air_rt_w1d_aead_poly1305(),
+                    xa_air_rt_w1d_aead_chacha_sw(),
                     xa_append_fast(
-                        xa_air_rt_w1d_aead_aes_builtins(),
+                        xa_air_rt_w1d_aead_poly1305(),
                         xa_append_fast(
-                            xa_air_rt_w1d_aead_cc_builtins(),
+                            xa_air_rt_w1d_aead_aes_dispatch(),
                             xa_append_fast(
-                                xa_air_rt_w1d_keccak_routines(),
+                                xa_air_rt_w1d_aead_aes_builtins(),
                                 xa_append_fast(
-                                    xa_air_rt_w1d_pq_ntt_routines(),
-                                    xa_append_fast(xa_air_rt_w1d_sha512_routines(), xa_air_rt_w1d_ecc_routines())
+                                    xa_air_rt_w1d_aead_cc_builtins(),
+                                    xa_append_fast(
+                                        xa_air_rt_w1d_keccak_routines(),
+                                        xa_append_fast(
+                                            xa_air_rt_w1d_pq_ntt_routines(),
+                                            xa_append_fast(xa_air_rt_w1d_sha512_routines(), xa_air_rt_w1d_ecc_routines())
+                                        )
+                                    )
                                 )
                             )
                         )

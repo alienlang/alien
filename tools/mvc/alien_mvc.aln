@@ -641,7 +641,8 @@
 (def- mvc-cli-native-builtins () -> args
   (list
     "append" "append-file" "apply" "assoc" "at" "byte" "bytes-aes128-ecb-block" "bytes-aes128-gcm-open"
-    "bytes-aes128-gcm-seal" "bytes-aes256-gcm-open" "bytes-aes256-gcm-seal" "bytes-ascii-downcase" "bytes-ascii-upcase" "bytes-byte" "bytes-chacha20-poly1305-open"
+    "bytes-aes128-gcm-open-iv" "bytes-aes128-gcm-seal" "bytes-aes128-gcm-seal-iv" "bytes-aes256-gcm-open"
+    "bytes-aes256-gcm-open-iv" "bytes-aes256-gcm-seal" "bytes-aes256-gcm-seal-iv" "bytes-ascii-downcase" "bytes-ascii-upcase" "bytes-blake2b" "bytes-blake2b-param" "bytes-byte" "bytes-chacha20-poly1305-open"
     "bytes-chacha20-poly1305-seal" "bytes-concat" "bytes-crc32c" "bytes-f32-at" "bytes-f64-at" "bytes-f64be-at"
     "bytes-find-byte" "bytes-find-byte-in" "bytes-find-html-special" "bytes-find-json-special" "bytes-find-non-ascii"
     "bytes-from-tvec"

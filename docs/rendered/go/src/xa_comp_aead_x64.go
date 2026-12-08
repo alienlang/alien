@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1929,7 +1929,57 @@ func xaAeadGcmTailOnto(acc any, nr any, p any) any {
 	return xaAeadGhashBlock(a6, 0)
 }
 
-// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+// Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+// Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+// local
+func xaAeadGcmJ0Onto(acc any, p any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(6, 8, 8),
+		movRm(1, 8, 80),
+		cmpRi(1, 12),
+		jcc("ne", alCat(p, "_j0_iv")),
+		movRm(0, 6, 0),
+		movMr(4, 256, 0),
+		movRm32(0, 6, 8),
+		movMr32(4, 264, 0),
+		movRi(0, 16777216),
+		movMr32(4, 268, 0),
+		movdquXm(11, 4, 256),
+		jmp(alCat(p, "_j0_done")),
+		label(alCat(p, "_j0_iv")),
+		pxorXx(10, 10),
+		label(alCat(p, "_iv_lp")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_iv_rem")),
+		movdquXm(0, 6, 0),
+	)
+	a1 := xaAeadGhashBlock(a0, 0)
+	a2 := xaAsm(
+		a1,
+		addRi(6, 16),
+		subRi(1, 16),
+		jmp(alCat(p, "_iv_lp")),
+		label(alCat(p, "_iv_rem")),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_iv_len")),
+	)
+	a3 := xaAsm(
+		xaAeadGhashPartial(a2, alCat(p, "_iv")),
+		label(alCat(p, "_iv_len")),
+		movRm(0, 8, 80),
+		shlRi(0, 3),
+		movMr(4, 256, 0),
+		xorRr(0, 0),
+		movMr(4, 264, 0),
+		movdquXm(0, 4, 256),
+		pxorXx(10, 0),
+	)
+	a4 := xaAeadGhashMul(a3)
+	return xaAsm(a4, movdqaXx(11, 10), pshufbXx(11, 6), label(alCat(p, "_j0_done")))
+}
+
+// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
 // Leaves r8 = ctx.
 // local
 func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
@@ -1939,22 +1989,11 @@ func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
 	a1d := xaAeadLoadXmm128(a1c, 7, 0, 256, []any{0, 3254779904, 0, 0})
 	a3 := xaAeadEnc1(xaAsm(a1d, pxorXx(8, 8)), 8, nr)
 	a4 := xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a3, pshufbXx(8, 6))))
-	a5 := xaAsm(
-		a4,
-		movRm(8, 4, 272),
-		movRm(6, 8, 8),
-		movRm(0, 6, 0),
-		movMr(4, 256, 0),
-		movRm32(0, 6, 8),
-		movMr32(4, 264, 0),
-		movRi(0, 16777216),
-		movMr32(4, 268, 0),
-		movdquXm(11, 4, 256),
-		movdqaXx(0, 11),
-	)
+	a4b := xaAeadVaesSetup(xaAsm(a4, movRm(8, 4, 272)), nr, p)
+	a5 := xaAsm(xaAeadGcmJ0Onto(a4b, p), movdqaXx(0, 11))
 	a6 := xaAeadEnc1(a5, 0, nr)
 	a7 := xaAsm(
-		xaAeadVaesSetup(a6, nr, p),
+		a6,
 		movdquMx(4, 240, 0),
 		pshufbXx(11, 6),
 		pxorXx(10, 10),
@@ -4057,6 +4096,10 @@ func xaRtAeadNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_b_bytes_aes128_gcm_open", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal_iv", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_gcm_open_iv", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal_iv", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_open_iv", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_sha512", rtNames) == nil)) ||

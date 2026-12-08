@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 96 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -353,9 +353,46 @@ function xaA64aeGcmPrologue(acc: unknown, nr: unknown): unknown {
   })(), nr);
 }
 
-/** Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9. */
+/**
+ * Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
+ * Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
+ */
 // local
-function xaA64aeGcmSetup(acc: unknown, nr: unknown): unknown {
+function xaA64aeGcmJ0(acc: unknown, p: unknown): unknown {
+  const a0 = (() => {
+    const __th_1 = acc;
+    const __th_2 = cons([sym("ldr-x"), 2n, 15n, 8n], __th_1);
+    const __th_3 = cons([sym("ldr-x"), 3n, 15n, 80n], __th_2);
+    const __th_4 = cons([sym("cmp-i"), 3n, 12n], __th_3);
+    const __th_5 = cons([sym("bcond"), "ne", (p + "_j0_iv")], __th_4);
+    const __th_6 = cons([sym("ldr-x"), 10n, 2n, 0n], __th_5);
+    const __th_7 = cons([sym("ldr-w"), 11n, 2n, 8n], __th_6);
+    const __th_8 = cons([sym("str-x"), 10n, 31n, 240n], __th_7);
+    const __th_9 = cons([sym("str-w"), 11n, 31n, 248n], __th_8);
+    const __th_10 = cons([sym("movz"), 12n, 256n, 1n], __th_9);
+    const __th_11 = cons([sym("str-w"), 12n, 31n, 252n], __th_10);
+    const __th_12 = cons([sym("ldr-q"), 9n, 31n, 240n], __th_11);
+    const __th_13 = cons([sym("b"), (p + "_j0_done")], __th_12);
+    const __th_14 = cons([sym("lbl"), (p + "_j0_iv")], __th_13);
+    return cons([sym("v-movi0"), 8n], __th_14);
+  })();
+  const a1 = (() => {
+    const __th_1 = xaA64aeHashBuf(a0, (p + "_iv"), 2n, 3n);
+    const __th_2 = cons([sym("str-x"), 31n, 31n, 240n], __th_1);
+    const __th_3 = cons([sym("ldr-x"), 14n, 15n, 80n], __th_2);
+    const __th_4 = cons([sym("ubfm"), 14n, 14n, 61n, 60n], __th_3);
+    const __th_5 = cons([sym("rev"), 14n, 14n], __th_4);
+    const __th_6 = cons([sym("str-x"), 14n, 31n, 248n], __th_5);
+    return cons([sym("ldr-q"), 0n, 31n, 240n], __th_6);
+  })();
+  const __th_1 = xaA64aeHash1(a1);
+  const __th_2 = cons([sym("v-rbit"), 9n, 8n], __th_1);
+  return cons([sym("lbl"), (p + "_j0_done")], __th_2);
+}
+
+/** Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9. */
+// local
+function xaA64aeGcmSetup(acc: unknown, nr: unknown, p: unknown): unknown {
   const a0 = (() => {
     const __th_1 = xaA64aeEnc1((() => {
       const __th_1 = acc;
@@ -369,18 +406,7 @@ function xaA64aeGcmSetup(acc: unknown, nr: unknown): unknown {
   const a1 = xaA64aeReduce(xaA64aeMul(a0, 0n, 11n, true), 12n);
   const a2 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 12n], a1), 0n, 11n, true), 13n);
   const a3 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 13n], a2), 0n, 11n, true), 14n);
-  const a4 = (() => {
-    const __th_1 = a3;
-    const __th_2 = cons([sym("ldr-x"), 2n, 15n, 8n], __th_1);
-    const __th_3 = cons([sym("ldr-x"), 10n, 2n, 0n], __th_2);
-    const __th_4 = cons([sym("ldr-w"), 11n, 2n, 8n], __th_3);
-    const __th_5 = cons([sym("str-x"), 10n, 31n, 240n], __th_4);
-    const __th_6 = cons([sym("str-w"), 11n, 31n, 248n], __th_5);
-    const __th_7 = cons([sym("movz"), 12n, 256n, 1n], __th_6);
-    const __th_8 = cons([sym("str-w"), 12n, 31n, 252n], __th_7);
-    const __th_9 = cons([sym("ldr-q"), 9n, 31n, 240n], __th_8);
-    return cons([sym("v-mov"), 0n, 9n], __th_9);
-  })();
+  const a4 = cons([sym("v-mov"), 0n, 9n], xaA64aeGcmJ0(a3, p));
   const __th_1 = xaA64aeEnc1(a4, 0n, nr);
   const __th_2 = cons([sym("str-q"), 0n, 31n, 256n], __th_1);
   const __th_3 = cons([sym("v-rev32"), 9n, 9n], __th_2);
@@ -581,7 +607,7 @@ function xaA64aeGcmFinal(acc: unknown, p: unknown): unknown {
  */
 // local
 function xaA64aeGcmIr(lbl: unknown, nr: unknown, p: unknown): unknown {
-  const a0 = xaA64aeGcmSetup(xaA64aeGcmPrologue([[sym("lbl"), lbl]], nr), nr);
+  const a0 = xaA64aeGcmSetup(xaA64aeGcmPrologue([[sym("lbl"), lbl]], nr), nr, p);
   const a1 = cons([sym("cbz"), 9n, (p + "_ctr")], xaA64aeHashBuf(a0, (p + "_aad"), 3n, 4n));
   const a2 = (() => {
     const __th_1 = a1;
