@@ -930,22 +930,38 @@ test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 
 # Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
-# the host. Every unit builds with contraction and fast math off; the FP-environment unit adds -frounding-math.
+# the host. Every unit builds with contraction and fast math off (mandatory: Clang's -ffp-contract=fast
+# overrides the in-file pragmas); the FP-environment unit adds -frounding-math, which wasm32 rejects. AArch64
+# hosts pin baseline ARMv8-A, and Apple clang also needs -mcpu=generic because its driver keeps the Apple CPU,
+# with DotProd, when only -march is given (Section 7.1).
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
-MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror
+MLM_ISA :=
+ifeq ($(HOST_ARCH),aarch64)
+MLM_ISA := -march=armv8-a
+endif
+ifeq ($(HOST_ARCH),arm64)
+MLM_ISA := -mcpu=generic -march=armv8-a
+endif
+MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror $(MLM_ISA)
+MLM_UNITS := ampk_tier_scalar ampk_tiers
+MLM_TEST_JOBS ?= 4
+MLM_TEST_ARGS ?= --full
 .PHONY: ml-mobile-runtime test-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
-$(MLM_BUILD)/libampk.a: $(MLM_DIR)/ampk_tier_scalar.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
+$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
 	mkdir -p $(MLM_BUILD)
-	$(CC) $(MLM_CFLAGS) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_scalar.c -o $(MLM_BUILD)/ampk_tier_scalar.o
+	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	$(CC) $(MLM_CFLAGS) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
-	$(AR) rcs $@ $(MLM_BUILD)/ampk_tier_scalar.o $(MLM_BUILD)/ampk_fenv.o
+	rm -f $@
+	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_fenv.o
 
-# Run the Alien-ML mobile (ml_mobile) suites: strict pure-module compiles and the bit-exact kernel vectors.
-test-ml-mobile: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln --fast "$$TD"
+# Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
+# (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits). MLM_TEST_ARGS=--fast
+# builds -O2 only. AArch64 runs need qemu-aarch64 and ld.lld (or LLD=path), wasm32 runs wasm-ld (or WASM_LD).
+test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
 
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c & AlienTouch core).
 SAN_STRICT_FLAG ?=
