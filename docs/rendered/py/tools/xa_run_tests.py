@@ -1473,6 +1473,7 @@ def xrt_compiler_modules():
         "src/xa_air_opt_airh.aln",
         "src/xa_air_opt_sroa.aln",
         "src/xa_air_opt_ipa.aln",
+        "src/xa_air_opt_ipa_ret.aln",
         "src/xa_air_opt_airl_a.aln",
         "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_loop.aln",

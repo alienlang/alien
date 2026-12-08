@@ -4526,12 +4526,13 @@ pub fn xa_air_opt_h_term_folded_p(old: Val, new: Val, b: i64, nb: i64) -> Val {
     }
 }
 
-/// Applies the per-function AIR-H optimization pipeline across a module's function list.
-pub fn xa_air_opt_h_fns_loop(fns: Val, literals: Val, acc: Val) -> Val {
+/// Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+/// forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+pub fn xa_air_opt_h_fns_loop(fns: Val, literals: Val, dk: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(head(fns)), literals), acc))
+        xa_air_opt_h_fns_loop(tail(fns), literals, dk, cons(xa_air_opt_h_fn_dk_lit(head(fns), dk, literals), acc))
     }
 }
 
@@ -4545,7 +4546,7 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
         let kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
         let literals = kinds.get(sym("literal-vecs"));
         let hmod1 = (if al_truthy(&(no_inline_p)) { hmod } else { xa_air_opt_h_inline_mod(hmod) });
-        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, None);
+        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), HashMap::new()), None);
         let hmod2 = if al_truthy(&(no_inline_p)) {
             hmod1
         } else {
@@ -4554,7 +4555,7 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
         let fns2 = if al_truthy(&(no_inline_p)) {
             fns1
         } else {
-            xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, None)
+            xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), HashMap::new()), None)
         };
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns2, priv_p);
