@@ -86,9 +86,9 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 ## Interactive Wasm32 Playground & CLI
 
 ### 1. Zero-Server `wasm32-web` Interactive Canvas Browser (3 Stripped Zero-Import Profiles)
-- **Full Playground (`examples/alien_browser/browser_wasm.aln`):** **`4.18 MiB` raw (`1.67 MiB` gz)** exporting **35 C-ABI functions** (16 core audit/render/shell/CORS/SRI exports + 8 stateful HiDPI TrueType exports + 6 V9 external CSS/image/form/Find exports + 5 V10 PDF/WAV PCM/hover/selection exports).
-- **Slim AML+Paint (`examples/alien_browser/browser_wasm_slim.aln`):** **`1.04 MiB` raw (`420 KiB` gz)** shipping strictly pure AML + `.amlb` v2 + `AMLP1` + incremental layout + RGBA paint + A11y + Find + CSP3.
-- **Ultra-Slim Binary AML & Security Core (`examples/alien_browser/browser_wasm_core.aln`):** **`534 KiB` raw (`220 KiB` gz, `7.8x` smaller than Full)** shipping SSRF URL audit + fused `.amlb` v2 + `AMLP1` + CORS/CORP + W3C SRI `sha256` with zero raster/legacy bloat (stripped via `examples/alien_browser/strip_wasm.aln`). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md).
+- **Full Playground (`examples/alien_browser/browser_wasm.aln`):** **`4.82 MiB` raw (`1.91 MiB` gz)** exporting **35 C-ABI functions** (16 core audit/render/shell/CORS/SRI exports + 8 stateful HiDPI TrueType exports + 6 V9 external CSS/image/form/Find exports + 5 V10 PDF/WAV PCM/hover/selection exports).
+- **Slim AML+Paint (`examples/alien_browser/browser_wasm_slim.aln`):** **`1.04 MiB` raw (`418 KiB` gz)** shipping strictly pure AML + `.amlb` v2 + `AMLP1` + incremental layout + RGBA paint + A11y + Find + CSP3.
+- **Ultra-Slim Binary AML & Security Core (`examples/alien_browser/browser_wasm_core.aln`):** **`534 KiB` raw (`220 KiB` gz, `8.9x` gz / `9.3x` raw smaller than Full)** shipping SSRF URL audit + fused `.amlb` v2 + `AMLP1` + CORS/CORP + W3C SRI `sha256` with zero raster/legacy bloat (stripped via `examples/alien_browser/strip_wasm.aln`). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md).
 
 ### 2. Native CLI, Multi-Tab Shell, `AMLP1` Streaming, Pinned TLS 1.3 Pool & AlienTouch Bridge
 - **CLI Renderer (`examples/alien_browser/browser_cli.aln`)**: audit, render `.aml`/`.amlb`/HTML5/PDF to PNG, dump ARIA Accessibility Tree (`--a11y-dump`), run Find-in-Page (`--find QUERY`), extract zero-cap Reader Mode (`--reader`), switch themes (`--theme dark|light`), and verify partitioned caching (`--cache`).
@@ -98,7 +98,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ## Verification & Quality Gates
 
-Run the complete **16-gate** AlienBrowser verification suite (**386** public Lean 4 `0 sorry` proofs: `40` extracted from `verify_sec.aln` + `346` in `verify_sec_theorems.lean`, **603/603** security assertions, **6,000,000**-trial differential fuzzing, **52-page** offline corpus, **3 stripped zero-import Wasm32 profiles** E2E, AlienTouch + AlienOS + Multi-Tab Shell/VFS E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
+Run the complete **16-gate** AlienBrowser verification suite (**386** public Lean 4 `0 sorry` proofs: `40` extracted from `verify_sec.aln` + `346` in `verify_sec_theorems.lean`, **605/605** security assertions, **6,000,000**-trial differential fuzzing, **52-page** offline corpus, **3 stripped zero-import Wasm32 profiles** E2E, AlienTouch + AlienOS + Multi-Tab Shell/VFS E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
 
 ```bash
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
