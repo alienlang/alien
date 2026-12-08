@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'" />
+  <meta name="referrer" content="no-referrer" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AlienOS: Zero-Server WebAssembly Microkernel Demo</title>
   <link rel="stylesheet" href="./os_demo.css" />
@@ -21,7 +23,7 @@
     <button data-tab="caps" data-cmds="grant c1 sandbox 3;; check-cap c8 2;; revoke-obj o1;; check-cap c8 1">Cap Attenuation + O(1) Revoke-All</button>
     <button data-tab="domains" data-cmds="write /etc/motd sandbox pwned;; cat /etc/motd sandbox">Sandbox Write Denied (Cap Check)</button>
     <button data-tab="audit" data-cmds="mir-demo jtbl-ok;; mir-demo jtbl-test-ri;; mir-demo rt-pal-mprotect;; mir-demo staged-overrun">MIR V1 Policy Simulation</button>
-    <button data-tab="caps" data-cmds="apps;; run app-cat;; run app-pipe;; run app-monitor 25">SDK Apps (exp.os: cat, pipe, monitor)</button>
+    <button data-tab="caps" data-cmds="apps;; run app-cat;; run app-pipe;; run app-monitor 25">SDK Apps (os: cat, pipe, monitor)</button>
     <button data-tab="domains" data-cmds="reset">Reboot OS</button>
   </section>
 
