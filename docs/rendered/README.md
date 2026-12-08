@@ -16,7 +16,9 @@ Each language subdirectory mirrors the modular source layout (`src/` excluding a
 | `rust/` | Rust-style | `.rs` | `///` rustdoc comments, `pub enum` / `pub struct` / `match` |
 | `go/` | Go | `.go` | `//` godoc comments, generic structs & sealed interfaces, `gofmt`-validated |
 | `erlang/` | Erlang | `.erl` | `%%` doc comments, `-module`/`-export`/`-record`, tagged-tuple ADTs, native `spawn`/`!`/`receive` |
-| `cpp/` *(opt-in)* | C++20 | `.cpp` | Opt-in via `--langs cpp`; `///` docblocks, `namespace`, `struct`/`std::variant` ADTs, `std::optional`, `g++ -std=c++20`-validated |
+| `cpp/` | C++20 | `.cpp` | `///` docblocks, `namespace`, `struct`/`std::variant` ADTs, `std::optional`, `g++ -std=c++20`-validated |
+| `swift/` | Swift | `.swift` | `///` docblocks, structs/enums/switch |
+| `kotlin/` | Kotlin | `.kt` | `/** ... */` KDoc, data classes/sealed interfaces/when |
 
 ## Incremental Regeneration
 
