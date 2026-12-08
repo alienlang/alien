@@ -205,23 +205,7 @@
                          (res/Err "ERR_CORRUPT: fdt: overlapping mem_rsvmap entries")
                          (parse-rsvmap blob next limit (vec-push acc r))))))))))))))))
 
-  ;; Verify that reservation, structure and strings blocks are pairwise disjoint.
-  (def- check-block-disjointness ((h FdtHeader) (rsv-end i64)) -> (res/Result bool str)
-    (let* ((r-lo (fdtheader-off-mem-rsvmap h))
-           (s-lo (fdtheader-off-dt-struct h)) (s-hi (fx+ s-lo (fdtheader-size-dt-struct h)))
-           (t-lo (fdtheader-off-dt-strings h)) (t-hi (fx+ t-lo (fdtheader-size-dt-strings h))))
-      (cond
-        ((fx> rsv-end s-lo) (res/Err "ERR_CORRUPT: fdt: mem_rsvmap does not end before dt_struct"))
-        ((not (ranges-disjoint-p r-lo rsv-end s-lo s-hi)) (res/Err "ERR_CORRUPT: fdt: rsvmap overlaps struct"))
-        ((not (ranges-disjoint-p r-lo rsv-end t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: rsvmap overlaps strings"))
-        ((not (ranges-disjoint-p s-lo s-hi t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: struct overlaps strings"))
-        (t (res/Ok t)))))
-
   ;; -- 4. Structure block token parser --
-
-  ;; Build a child node path from its parent path and unit name.
-  (def- join-path ((parent-path str) (name str)) -> str
-    (if (equal parent-path "/") (cat "/" name) (cat parent-path "/" name)))
 
   ;; Handle FDT_BEGIN_NODE: validate depth, NUL-terminated name, create node and push onto stack.
   (def- step-begin-node ((blob str) (h FdtHeader) (st ParseState)) -> (res/Result ParseState str)
@@ -245,7 +229,8 @@
                  (t
                   (let* ((nodes (parsestate-nodes st)) (nid (pvec-len nodes))
                          (stk (parsestate-stack st)) (pid (if (null stk) -1 (car stk)))
-                         (path (if (fx< pid 0) "/" (join-path (fdtnode-path (pvec-ref nodes pid)) name)))
+                         (pp (if (fx< pid 0) "" (fdtnode-path (pvec-ref nodes pid))))
+                         (path (cond ((fx< pid 0) "/") ((equal pp "/") (cat "/" name)) (t (cat pp "/" name))))
                          (by-path (parsestate-by-path st)))
                     (if (has by-path path)
                       (res/Err "ERR_CORRUPT: fdt: duplicate node path")
@@ -398,21 +383,26 @@
        (match (parse-rsvmap blob (fdtheader-off-mem-rsvmap h) (fdtheader-off-dt-struct h) (vec))
          ((res/Err e) (res/Err e))
          ((res/Ok rsv-pair)
-          (match (check-block-disjointness h (cdr rsv-pair))
-            ((res/Err e) (res/Err e))
-            ((res/Ok _ok)
-             (let ((init (make-parsestate (fdtheader-off-dt-struct h) 0 nil nil 0 nil nil
-                           (pvec-empty) (map) (map))))
-               (match (walk-struct blob h init)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok st)
-                  (let ((nodes (pvec-to-vec (parsestate-nodes st) 0 (vec))))
-                    (match (validate-phandles nodes (parsestate-by-phandle st) 0)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok _ok2)
-                       (res/Ok (make-fdttree h (car rsv-pair) nodes
-                                 (parsestate-by-path st) (parsestate-by-phandle st)
-                                 (parsestate-prop-count st))))))))))))))))
+          (let* ((r-lo (fdtheader-off-mem-rsvmap h)) (rsv-end (cdr rsv-pair))
+                 (s-lo (fdtheader-off-dt-struct h)) (s-hi (fx+ s-lo (fdtheader-size-dt-struct h)))
+                 (t-lo (fdtheader-off-dt-strings h)) (t-hi (fx+ t-lo (fdtheader-size-dt-strings h))))
+            (cond
+              ((fx> rsv-end s-lo) (res/Err "ERR_CORRUPT: fdt: mem_rsvmap does not end before dt_struct"))
+              ((not (ranges-disjoint-p r-lo rsv-end s-lo s-hi)) (res/Err "ERR_CORRUPT: fdt: rsvmap overlaps struct"))
+              ((not (ranges-disjoint-p r-lo rsv-end t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: rsvmap overlaps strings"))
+              ((not (ranges-disjoint-p s-lo s-hi t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: struct overlaps strings"))
+              (t
+               (let ((init (make-parsestate s-lo 0 nil nil 0 nil nil (pvec-empty) (map) (map))))
+                 (match (walk-struct blob h init)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok st)
+                    (let ((nodes (pvec-to-vec (parsestate-nodes st) 0 (vec))))
+                      (match (validate-phandles nodes (parsestate-by-phandle st) 0)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _ok2)
+                         (res/Ok (make-fdttree h (car rsv-pair) nodes
+                                   (parsestate-by-path st) (parsestate-by-phandle st)
+                                   (parsestate-prop-count st)))))))))))))))))
 
   ;; -- 5. Node & property lookups and decoders --
 
@@ -923,12 +913,6 @@
         ((res/Ok rs) (if (range-in-apertures-p r rs 0) t (in-reserved-node-p tree r kids (fx+ i 1))))
         ((res/Err _e) (in-reserved-node-p tree r kids (fx+ i 1))))))
 
-  ;; True when range r is covered by mem_rsvmap or a /reserved-memory child node.
-  (def- in-reserved-mem-p ((tree FdtTree) (r FdtRange)) -> bool
-    (if (range-in-apertures-p r (fdttree-rsvmap tree) 0) t
-      (match (fdt-node-by-path tree "/reserved-memory")
-        ((res/None) nil) ((res/Some rm) (in-reserved-node-p tree r (fdtnode-children rm) 0)))))
-
   ;; Decode /chosen properties including stdout-path, bootargs, rng-seed, alienos,boot-handoff and boot-secrets.
   (def fdt-chosen ((tree FdtTree)) -> (res/Result FdtChosen str)
     (match (fdt-node-by-path tree "/chosen")
@@ -949,21 +933,20 @@
                     ((res/Some hb) (or (fx= (len hb) 0) (fx> (len hb) (FDT-MAX-HANDOFF-BYTES))))
                     ((res/None) nil))
                   (res/Err "ERR_CORRUPT: fdt: alienos,boot-handoff length out of range 1..262144"))
-                 (t (finish-chosen tree nd stdout-p bootargs seed handoff-opt)))))))))))
-
-  ;; Finish decoding /chosen with optional alienos,boot-secrets reserved-memory validation.
-  (def- finish-chosen ((tree FdtTree) (nd FdtNode) (stdout-p (res/Option str)) (bootargs (res/Option str))
-                       (seed (res/Option str)) (handoff (res/Option str)))
-        -> (res/Result FdtChosen str)
-    (match (fdt-node-prop nd "alienos,boot-secrets")
-      ((res/None) (res/Ok (make-fdtchosen stdout-p bootargs seed handoff (res/None))))
-      ((res/Some raw)
-       (match (decode-boot-secrets raw)
-         ((res/Err e) (res/Err e))
-         ((res/Ok rng)
-          (if (not (in-reserved-mem-p tree rng))
-            (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets not in reserved memory")
-            (res/Ok (make-fdtchosen stdout-p bootargs seed handoff (res/Some rng)))))))))
+                 (t
+                  (match (fdt-node-prop nd "alienos,boot-secrets")
+                    ((res/None) (res/Ok (make-fdtchosen stdout-p bootargs seed handoff-opt (res/None))))
+                    ((res/Some raw)
+                     (match (decode-boot-secrets raw)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok rng)
+                        (let ((in-rsv (if (range-in-apertures-p rng (fdttree-rsvmap tree) 0) t
+                                        (match (fdt-node-by-path tree "/reserved-memory")
+                                          ((res/None) nil)
+                                          ((res/Some rm) (in-reserved-node-p tree rng (fdtnode-children rm) 0))))))
+                          (if (not in-rsv)
+                            (res/Err "ERR_CORRUPT: fdt: alienos,boot-secrets not in reserved memory")
+                            (res/Ok (make-fdtchosen stdout-p bootargs seed handoff-opt (res/Some rng)))))))))))))))))))
 
   ;; Decode an optional u32 property on a node.
   (def- opt-u32-prop ((nd FdtNode) (name str)) -> (res/Result (res/Option i64) str)
@@ -989,19 +972,15 @@
                  ((res/Ok meth)
                   (if (not (or (equal meth "smc") (equal meth "hvc")))
                     (res/Err "ERR_CORRUPT: fdt: /psci method must be smc or hvc")
-                    (finish-psci nd compats meth))))))))))))
-
-  ;; Decode optional PSCI 0.1 function-ID properties on /psci.
-  (def- finish-psci ((nd FdtNode) (compats (vec str)) (meth str)) -> (res/Result FdtPsci str)
-    (match (opt-u32-prop nd "cpu_suspend")
-      ((res/Err e) (res/Err e))
-      ((res/Ok cs)
-       (match (opt-u32-prop nd "cpu_off")
-         ((res/Err e) (res/Err e))
-         ((res/Ok coff)
-          (match (opt-u32-prop nd "cpu_on")
-            ((res/Err e) (res/Err e))
-            ((res/Ok con)
-             (match (opt-u32-prop nd "migrate")
-               ((res/Err e) (res/Err e))
-               ((res/Ok mig) (res/Ok (make-fdtpsci compats meth cs coff con mig))))))))))))
+                    (match (opt-u32-prop nd "cpu_suspend")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok cs)
+                       (match (opt-u32-prop nd "cpu_off")
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok coff)
+                          (match (opt-u32-prop nd "cpu_on")
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok con)
+                             (match (opt-u32-prop nd "migrate")
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok mig) (res/Ok (make-fdtpsci compats meth cs coff con mig))))))))))))))))))))))
