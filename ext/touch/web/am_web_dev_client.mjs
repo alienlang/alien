@@ -58,15 +58,17 @@ export function clearDevErrorHud(win, el = null) {
 }
 
 // Stages `bc` in the BC buffer and runs one Dev-only reload export through the host's full
-// 4-phase transaction. Returns the core status, -1 when unavailable, or AM_ERR_BUSY (-21) mid-turn.
-function devTurn(host, name, bc, ...args) {
+// 4-phase transaction. `wrap` runs around the export call alone, so a caller can read the out record
+// the export wrote before a measure round, commit or queued turn reuses it. Returns the core status,
+// -1 when unavailable, or AM_ERR_BUSY (-21) mid-turn.
+function devTurn(host, name, bc, args, wrap = (call) => call()) {
   if (typeof host.x?.[name] !== "function" || host.state !== "READY") return -1;
   if (host.busy) return -21;
   const rc = host.guard(() => {
     host.busy = true;
     try {
       if (!host.write(0, bc)) return -1;
-      const r = host.pump(host.call(name, bc.length, ...args));
+      const r = host.pump(wrap(() => host.call(name, bc.length, ...args)));
       if (r === 2) host.transact(null);
       return r;
     } finally { host.busy = false; }
@@ -77,20 +79,31 @@ function devTurn(host, name, bc, ...args) {
 
 // Full-reset reload through am_wasm_hot_reload.
 export function hotReload(host, bc) {
-  return devTurn(host, "am_wasm_hot_reload", bc, 0);
+  return devTurn(host, "am_wasm_hot_reload", bc, [0]);
 }
 
 // Differential, State-preserving reload through am_wasm_hot_reload_live (AM_RELOAD_FLAG_*).
 export function hotReloadLive(host, bc, flags = LIVE_FLAGS) {
-  return devTurn(host, "am_wasm_hot_reload_live", bc, 0, flags);
+  return devTurn(host, "am_wasm_hot_reload_live", bc, [0, flags]);
 }
 
 // Replays the recorded gesture tape through `bc`'s update(). On a trap the core rolls back and
-// host.devReplayFailedTurn names the failing recorded turn (-1 when none ran).
+// host.devReplayFailedTurn names the failing recorded turn. It is -1 when the replay succeeded or no
+// recorded turn ran: the export is missing, the host is not READY or is busy, the BC buffer cannot
+// stage `bc`, or the core refused the call, which leaves its out record as the previous call wrote it.
+// The core writes meta1 = failed turn + 1 only for a failed replay, and the measure round, commit and
+// queued turns that follow in the same call rewrite it, so the slot is cleared right before the export
+// and read right after it.
 export function hotReloadReplayTape(host, bc, flags = LIVE_FLAGS) {
-  const rc = devTurn(host, "am_wasm_tape_replay_reload", bc, flags);
-  host.devReplayFailedTurn = rc < 0 && host.mem && host.outPtr !== undefined
-    ? new DataView(host.mem.buffer, host.outPtr, 32).getUint32(28, true) - 1 : -1;
+  const out = () => (host.mem && host.outPtr !== undefined ? new DataView(host.mem.buffer, host.outPtr, 32) : null);
+  let failed = -1;
+  const rc = devTurn(host, "am_wasm_tape_replay_reload", bc, [flags], (call) => {
+    out()?.setUint32(28, 0, true);
+    const r = call();
+    if (r < 0) failed = (out()?.getUint32(28, true) ?? 0) - 1;
+    return r;
+  });
+  host.devReplayFailedTurn = failed;
   return rc;
 }
 
@@ -128,9 +141,10 @@ export function applyDeltaAmdp(host, base, amdp) {
 }
 
 // AMDV_KIND_REPLAY_AMBC: replay the gesture tape when it holds turns, else a live reload
-// (or a full reload on cores without am_wasm_hot_reload_live).
+// (or a full reload on cores without am_wasm_hot_reload_live), which replays nothing.
 export function dispatchReplay(host, bc, flags = LIVE_FLAGS) {
   if (gestureTapeCount(host) > 0) return hotReloadReplayTape(host, bc, flags);
+  host.devReplayFailedTurn = -1;
   return typeof host.x?.am_wasm_hot_reload_live === "function" ? hotReloadLive(host, bc, flags) : hotReload(host, bc);
 }
 
