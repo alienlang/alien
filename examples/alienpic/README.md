@@ -34,7 +34,7 @@ See [`ios/README.md`](./ios/README.md) for the complete personal Apple Developer
 ```sh
 cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/LocalSigning.xcconfig
 # Set your personal DEVELOPMENT_TEAM and PRODUCT_BUNDLE_IDENTIFIER (gitignored)
-./examples/alienpic/ios/install_iphone.sh
+./examples/alienpic/ios/install_iphone.aln
 ```
 
 ## 3. Native Android Host (Views + Compose Bridge)
