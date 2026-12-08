@@ -137,6 +137,30 @@
                       (response 200 "/last" nil t)) "HTTP bypass framing and order")
     (expect-closed fd)))
 
+;; Repeated sequential keep-alive requests exercising the 1-copy ka-cl-tail fast path (lengths 1..127 and 128),
+;; dynamic-URL req-memo miss hysteresis (>= 4 misses), 1-packet zero-Result-box read, and split keep-alive fallback.
+(def- ka-seq-loop ((fd i64) (paths (list str))) -> bool !io
+  (if (null paths)
+    t
+    (let ((p (car paths)))
+      (send-wire fd (cat "GET " p " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+      (expect-wire fd (response 200 p t nil) (cat "HTTP sequential KA " p))
+      (ka-seq-loop fd (cdr paths)))))
+
+;; Exercise sequential non-pipelined keep-alive paths across req-memo hits, dynamic misses (>= 4), ka-cl-tail
+;; boundaries (1, 127, 128), and a split 2-packet keep-alive request after since-ms > 0.
+(def- test-http-ka-fast-paths ((port i64)) -> bool !io
+  (let* ((p127 (cat "/" (sub (doubled "abcdefgh" 4) 0 126)))
+         (p128 (cat "/" (sub (doubled "abcdefgh" 4) 0 127)))
+         (fd (connect port)))
+    ;; Repeated identical request (req-memo hit), then 8 distinct dynamic requests (exceeds 4-miss hysteresis + 1/127/128).
+    (ka-seq-loop fd (list "/" "/" "/a" "/bb" "/ccc" "/dddd" "/eeeee" "/ffffff" p127 p128 "/after"))
+    ;; Split 2-packet request on the same established keep-alive connection (exercises read-head-chunks fallback).
+    (send-wire fd "GET /split-ka HTTP/1.1\r\nHost: ")
+    (send-wire fd "localhost\r\nConnection: close\r\n\r\n")
+    (expect-wire fd (response 200 "/split-ka" nil nil) "HTTP split keep-alive fallback")
+    (expect-closed fd)))
+
 ;; Run persistent and terminal HTTP cases against a real ACR listener.
 (def- test-http () -> bool (!io !fs-ro !actors)
   (match (srv/web-server-start 0 echo-http)
@@ -147,6 +171,7 @@
        (test-http-batch p 8)
        (test-http-batch p 16)
        (test-http-batch p 90)
+       (test-http-ka-fast-paths p)
        (test-http-terminal p "GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" 200 "/last")
        (test-http-terminal p (cat "GET /invalid HTTP/1.1\r\nHost: localhost\r\nX-Test: " (bytes-byte 127) "\r\n\r\n") 400 "Bad Request")
        (test-http-terminal p "GET /bad-response HTTP/1.1\r\nHost: localhost\r\n\r\n" 500 "Internal Server Error")
@@ -321,7 +346,18 @@
     (check "Host without space" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost:x\r\n\r\n") 1))
     (check "Hosts header is not Host" (fx= (funcall parse "GET /a HTTP/1.1\r\nHosts: x\r\n\r\n") -400))
     (check "GETX method" (fx= (funcall parse "GETX /a HTTP/1.1\r\nHost: x\r\n\r\n") 1))
-    (check "TRACE method" (fx= (funcall parse "TRACE /a HTTP/1.1\r\nHost: x\r\n\r\n") -405))))
+    (check "TRACE method" (fx= (funcall parse "TRACE /a HTTP/1.1\r\nHost: x\r\n\r\n") -405))
+    (check "min 14B GET / HTTP/1.1" (fx= (funcall parse "GET / HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+    (check "GET embedded space matches general 505" (fx= (funcall parse "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "POST embedded space matches 505" (fx= (funcall parse "POST /a b HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "GET empty target rejected" (fx= (funcall parse "GET  HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "GET double space before slash rejected" (fx= (funcall parse "GET  / HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+    (check "GET trailing space in target matches 505" (fx= (funcall parse "GET /a  HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "GET duplicate version matches 505" (fx= (funcall parse "GET /a HTTP/1.1 HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "GET non-slash with space matches 505" (fx= (funcall parse "GET x y HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "GET HTTP/1.0 no host ok" (fx= (funcall parse "GET / HTTP/1.0\r\n\r\n") 2))
+    (check "POST / HTTP/1.1 ok" (fx= (funcall parse "POST / HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+    (check "GET trailing space after ver rejected" (fx= (funcall parse "GET /a HTTP/1.1 \r\nHost: x\r\n\r\n") -505))))
 
 ;; Route outcome as a comparable string: hit id and params, 404, or 405 with Allow.
 (def- route-str ((o wr/RouteOutcome)) -> str
@@ -330,15 +366,36 @@
     ((wr/RouteNotFound) "404")
     ((wr/RouteMethodNotAllowed a) (cat "405 " a))))
 
+;; Format captured route params in order ("k=v,...") to verify rev-params-vec-push ordering.
+(def- params-str ((ps (vec (pair str str))) (i i64) (acc str)) -> str
+  (if (fx>= i (len ps))
+    acc
+    (let ((kv (at ps i)))
+      (params-str ps (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (car kv) "=" (cdr kv))))))
+
+;; Match outcome returning "<id>:<k=v,...>" on hit or "404"/"405" otherwise.
+(def- route-detail ((o wr/RouteOutcome)) -> str
+  (match o
+    ((wr/RouteHit m) (cat (str (wr/routematch-id m)) ":" (params-str (wr/routematch-params m) 0 "")))
+    ((wr/RouteNotFound) "404")
+    ((wr/RouteMethodNotAllowed a) (cat "405 " a))))
+
 ;; Hits imply canonical paths now that the trie checks segments on the way down: non-canonical spellings stay 404.
 (def- test-router-canonical () -> bool
   (match (wr/router-build
            (list (wr/make-routespec "GET" "/a//b" 1) (wr/make-routespec "GET" "/u/:id<i64>" 2)
                  (wr/make-routespec "GET" "/files/*rest" 3) (wr/make-routespec "POST" "/p/:x" 4)
-                 (wr/make-routespec "GET" "/s/:name" 5) (wr/make-routespec "GET" "/" 6)))
+                 (wr/make-routespec "GET" "/s/:name" 5) (wr/make-routespec "GET" "/" 6)
+                 (wr/make-routespec "GET" "/p2/:x/q/:y" 7)
+                 (wr/make-routespec "GET" "/p3/:x/q/:y/r/:z" 8)
+                 (wr/make-routespec "GET" "/p4/:x/q/:y/r/:z/s/:w" 9)
+                 (wr/make-routespec "GET" "/deep/:id/leaf" 10)
+                 (wr/make-routespec "GET" "/deep/*rest" 11)
+                 (wr/make-routespec "GET" "/onlydeep/:id/leaf" 12)))
     ((res/Err _) (error "router build"))
     ((res/Ok r)
-     (let ((rt (lambda ((m str) (p str)) -> str (route-str (wr/router-match-with-head r m p)))))
+     (let ((rt (lambda ((m str) (p str)) -> str (route-str (wr/router-match-with-head r m p))))
+           (rd (lambda ((m str) (p str)) -> str (route-detail (wr/router-match-with-head r m p)))))
        (check "static non-canonical pattern" (equal (funcall rt "GET" "/a//b") "404"))
        (check "param hit" (equal (funcall rt "GET" "/u/12") "hit 21"))
        (check "param trailing slash" (equal (funcall rt "GET" "/u/12/") "404"))
@@ -357,7 +414,14 @@
        (check "405 needs canonical" (equal (funcall rt "GET" "/p/1/") "404"))
        (check "405 dot" (equal (funcall rt "GET" "/p/.") "404"))
        (check "HEAD fallback" (equal (funcall rt "HEAD" "/u/7") "hit 21"))
-       (check "HEAD non-canonical" (equal (funcall rt "HEAD" "/u/7/") "404"))))))
+       (check "HEAD non-canonical" (equal (funcall rt "HEAD" "/u/7/") "404"))
+       (check "terminal param 1 capture order" (equal (funcall rd "GET" "/u/42") "2:id=42"))
+       (check "terminal param 2 captures order" (equal (funcall rd "GET" "/p2/aa/q/bb") "7:x=aa,y=bb"))
+       (check "terminal param 3 captures order" (equal (funcall rd "GET" "/p3/1/q/2/r/3") "8:x=1,y=2,z=3"))
+       (check "terminal param 4 captures order" (equal (funcall rd "GET" "/p4/1/q/2/r/3/s/4") "9:x=1,y=2,z=3,w=4"))
+       (check "terminal param no-handler falls back to wildcard" (equal (funcall rd "GET" "/deep/42") "11:rest=42"))
+       (check "terminal static after param" (equal (funcall rd "GET" "/deep/42/leaf") "10:id=42"))
+       (check "terminal param no-handler 404" (equal (funcall rd "GET" "/onlydeep/42") "404"))))))
 
 ;; Encode canonical frames through the public codec as a wire equality oracle.
 (def- frame ((kind i64) (flags i64) (sid i64) (body str)) -> str
