@@ -21,7 +21,7 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 - **[Full-Stack Dev Playground](https://yariv.github.io/alien/playground/)** ([source](examples/alienpic/playground/README.md)): Zero-server Wasm IDE with AlienOS, AlienTouch UI, AlienDB, AlienDW, Alien-ML training, and Mini-GPT.
 - **[AlienPic Photo App](https://yariv.github.io/alien/alienpic/)** ([source](examples/alienpic/README.md)): 10,000-photo editorial app compiled to Wasm from the same pure bytecode as native iOS and Android.
-- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`3.51 MiB`, 24 C-ABI exports) with live URL loading, HiDPI TrueType typography, 256x256 dirty-tile heatmap, CORS/SRI inspector, DevTools, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
+- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`4.07 MiB`, 30 C-ABI exports) with real multi-tab bar, live URL loading, async external CSS & `<img>`/`<svg>` rendering, interactive `<form>`/`<input>` search, `Ctrl+F` Find-in-Page, HiDPI TrueType typography, 256x256 dirty-tile heatmap, CORS/SRI inspector, DevTools, Safe Reader Mode, and zero-cap PDF.
 - **[AlienOS Web Microkernel](https://yariv.github.io/alien/os/)** ([source](examples/alien_os/README.md)): Zero-import Wasm32 capability microkernel (`538 KiB`) with live processes, capabilities, IPC, VFS, and interactive shell running 100% client-side.
 - **[AlienTouch Direct-Wasm32 Showcase](https://yariv.github.io/alien/touch/)** ([source](examples/touch/README.md)): Standalone Direct-Wasm32-AOT interactive apps (`counter`, `pulse_feed`, `studio`) compiled directly to compact `.wasm` binaries in the browser.
 
@@ -214,12 +214,12 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** Chromium/Blink, WebKit, ambient-authority JS runtimes ([Details, code & benchmarks](#8-browser-alienbrowser) · [Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
 - **Highlights:**
   - **104 us** full 720p page render (**9,615 FPS**, **2.13x** C11, **2.68x** Rust, **15.6x** V8)
-  - **210 us** cold page load (**6.42x** faster than HTML5+CSS4)
+  - **206 us** cold page load (**6.20x** faster than HTML5+CSS4)
   - **8 us** hardware-isolated 20-domain multi-tab recycling (**15.5x-63.6x** faster)
   - `AMLV1` (`55 ns`, **5.40x** V8) & Legacy JS `JBC` (`68 ns`, **4.37x** V8) beating Node V8 & Bun JSC
   - **`534 KiB`** zero-import Wasm32 core
-  - **320** public Lean 4 security proofs
-  - **5.0M** fuzz trials
+  - **350** public Lean 4 security proofs
+  - **5.5M** fuzz trials
 
 > **Effortless Bug Prevention Across the Stack:** Pure, immutable defaults let short function contracts machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
@@ -1057,20 +1057,20 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
   - **104 us** full-fidelity 720p page render (**9,615 FPS**: **2.13x** C11 `-O3`, **2.68x** Rust `-O3`, **12.7x** Bun JSC, **15.6x** Node V8)
   - **8 us** dirty-tile repaint (**125,000 FPS**: **1.38x** faster than C11/Rust flat `11 us`, **3.75x-26.6x** faster than full-fidelity C11/Rust/Bun/Node)
-  - **210 us** cold `.amlb` v2 first frame (**6.42x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
-  - **34.9x** faster AML parse+audit (`35 us`) and **33 us** 2D Grid layout
+  - **206 us** cold `.amlb` v2 first frame (**6.20x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
+  - **32.8x** faster AML parse+audit (`35 us`) and **33 us** 2D Grid layout
   - **3.29 ms** live QUIC HTTP/3 fetch-to-pixel
   - **8 us** hardware-isolated 20-domain multi-tab recycling (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
   - Sandboxed `AMLV1` (`55 ns`, **5.40x** V8 & **8.73x** JSC) and Legacy JS `JBC` (`68 ns`, **4.37x** V8 & **7.06x** JSC) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
 - **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
-  - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, `margin: 0 auto`, shadows, gradients, `opacity`) + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) that gracefully ignores unknown tags, CSS, and unsupported syntax while enforcing strict security boundaries.
-  - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
+  - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, external `<link rel="stylesheet">`, `margin: 0 auto`, shadows, gradients, `opacity`) + inline `<svg>` / `<img>` (PNG/GIF/WebP/BMP/SVG) + interactive `<form>`/`<input>` + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) + native zero-WebView AlienTouch iOS/Android app (`examples/alien_browser/mobile/`).
+  - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe RFC 7932 `br` (Brotli) / `zstd` / `gzip` / `deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
-  - **320** public Lean 4.36.0 `0 sorry` theorems (`28` extracted from `verify_sec.aln` + `292` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **550** security assertions
-  - **5.0M** fuzz trials
-  - **42-page** offline corpus
+  - **350** public Lean 4.36.0 `0 sorry` theorems (`34` extracted from `verify_sec.aln` + `316` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **567** security assertions
+  - **5.5M** fuzz trials
+  - **46-page** offline corpus
   - **16** E2E gates
   - [Live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and **`534 KiB`** (`220 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
@@ -1134,7 +1134,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 46 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 320 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 47 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 350 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).

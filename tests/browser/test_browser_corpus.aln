@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 42-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 46-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -12,11 +12,12 @@
 ;;;  18. CSP Level 3 + DownloadLedger Quarantine Page (multi-policy intersection + ELF/exe blocked)
 ;;;  19. Origin-Partitioned Storage + ALST1 Snapshot + AlienOS VFS Confinement Page
 ;;;  20. Multi-Tab BrowserShell Workspace w/ Isolated Crash Recovery & Chrome+Viewport PNG Composite
-;;;  21..42. V8/V8.1 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
+;;;  21..46. V8/V8.1/V9 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
 ;;;          messy modern ES2024/custom-elements, tech docs, RTL+CJK+Latin-1, 50+ link news edition, forms+a11y, dark FX,
 ;;;          HN 40-item table, Wikipedia 32-CSS, GitHub README/code, MDN reference, Substack longform, E-Commerce Grid,
 ;;;          SVG/badge dashboard, 375px mobile responsive article, Wikipedia infobox+footnotes, HN nested comment thread,
-;;;          interactive filterable JS data table, and dark-mode developer docs with <pre><code> & <aside>)
+;;;          interactive filterable JS data table, dark-mode developer docs with <pre><code> & <aside>, rich media SVG+img
+;;;          article, interactive search/filter form, multi-stylesheet tech spec, and 375px mobile multi-tab reader)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -230,7 +231,8 @@
          (p (run-v81-corpus-31-32 p lims))
          (p (run-v81-corpus-33-35 p lims))
          (p (run-v81-corpus-36-38 p lims))
-         (p (run-v81-corpus-39-42 p lims)))
+         (p (run-v81-corpus-39-42 p lims))
+         (p (run-v9-corpus-43-46 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -900,4 +902,110 @@
                     (boxes-have-text? bs42 0 (len bs42) "sec-hidpi-strip-r0")
                     (>= (boxes-link-count bs42 0 (len bs42) 0) 3)))
          (p (check ok42 "42-dark-mode-dev-docs-pre-code-aside" p)))
+    p))
+
+;; Count WebBoxes whose text contains sub-s (for Find-in-Page stress checks).
+(def- boxes-match-count ((bs (vec we/WebBox)) (i i64) (n i64) (sub-s str) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (boxes-match-count bs (+ i 1) n sub-s
+      (if (>= (string-find (we/webbox-text (at bs i)) sub-s 0) 0) (+ acc 1) acc))))
+
+;; V9 real-world corpus pages 43..46 (rich media SVG/img cards, search/filter form, multi-CSS spec, 375px mobile reader).
+(def- run-v9-corpus-43-46 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 43. Rich media article with inline <svg> chart + data:image/svg+xml logo + <img> cards
+         (chart-svg "<svg width=\"240\" height=\"80\" viewBox=\"0 0 240 80\"><rect x=\"8\" y=\"40\" width=\"36\" height=\"32\" fill=\"#238636\"/><rect x=\"60\" y=\"24\" width=\"36\" height=\"48\" fill=\"#58a6ff\"/><rect x=\"112\" y=\"12\" width=\"36\" height=\"60\" fill=\"#a371f7\"/></svg>")
+         (h43 (cat "<!doctype html><html><head><title>V9 Media Dispatch</title><style>"
+                   "body{background:#fff;color:#111;font-family:sans-serif;padding:16px}"
+                   ".hdr{display:flex;gap:12px;margin-bottom:14px}.cards{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}"
+                   ".card{background:#f6f8fa;border:1px solid #d0d7de;border-radius:8px;padding:10px}</style></head><body>"
+                   "<div class=\"hdr\"><img src=\"data:image/svg+xml;utf8,%3Csvg%20width='32'%20height='32'%3E%3Ccircle%20cx='16'%20cy='16'%20r='14'%20fill='%230969da'/%3E%3C/svg%3E\" alt=\"AlienBrand Logo\">"
+                   "<h1>V9 Rich Media Report</h1></div>"
+                   "<p>Inline vector charts and bounded image cards render with zero ambient authority.</p>"
+                   chart-svg
+                   "<div class=\"cards\">"
+                   "<div class=\"card\"><img src=\"/img/card1.png\" alt=\"Brotli Compression Ratio\"><h3>Brotli Decode</h3><p><a href=\"/articles/brotli\">Read benchmark</a></p></div>"
+                   "<div class=\"card\"><img src=\"/img/card2.png\" alt=\"RGBA Pixel Budget\"><h3>Image Subresources</h3><p><a href=\"/articles/img\">Inspect limits</a></p></div>"
+                   "</div></body></html>"))
+         (r43 (v8-corpus-run "https://media.alien.dev/v9" h43 nil lims))
+         (bs43 (we/webpage-boxes (car r43)))
+         (svg43-ok (match (rr/svg-render-to-bitmap chart-svg 240 80 4301 "c43" 1 lims) ((res/Ok _) t) ((res/Err _) nil)))
+         (ok43 (and (cdr r43) svg43-ok
+                    (equal (we/webpage-title (car r43)) "V9 Media Dispatch")
+                    (boxes-have-text? bs43 0 (len bs43) "V9 Rich Media Report")
+                    (>= (boxes-link-count bs43 0 (len bs43) 0) 2)))
+         (p (check ok43 "43-rich-media-svg-chart-data-logo-img-cards" p0))
+
+         ;; 44. Interactive Search & Filter Form page (<form>, text input, checkbox, textarea, submit)
+         (h44 (cat "<!doctype html><html><head><title>Search &amp; Filter</title><style>"
+                   "body{background:#f8fafc;color:#0f172a;font-family:sans-serif;padding:16px}"
+                   "form{background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:14px}"
+                   "button{background:#2563eb;color:#fff;padding:8px 14px;border-radius:6px}</style></head><body>"
+                   "<h1>Catalog Search &amp; Filter</h1>"
+                   "<form action=\"/search\" method=\"GET\">"
+                   "<label>Query</label><input type=\"text\" name=\"q\" placeholder=\"Search verified modules\">"
+                   "<label><input type=\"checkbox\" name=\"verified\" checked> Verified Only</label>"
+                   "<label>Notes</label><textarea name=\"notes\">Filter by Lean 4 proof coverage</textarea>"
+                   "<button id=\"sub44\" type=\"submit\">Search</button></form></body></html>"))
+         (r44 (v8-corpus-run "https://search.alien.dev/browse" h44 nil lims))
+         (bs44 (we/webpage-boxes (car r44)))
+         (su44 (match (u/sec-url-parse "https://search.alien.dev/browse" (u/url-default-policy)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (req44-ok (match (lh/legacy-form-build-request "/search" su44 "GET" (list (cons "q" "lean4") (cons "verified" "on")) (u/url-default-policy))
+                     ((res/Ok rq) (equal (lh/legacyformrequest-url rq) "https://search.alien.dev/search?q=lean4&verified=on"))
+                     ((res/Err _) nil)))
+         (blk44-ok (match (lh/legacy-form-build-request "javascript:alert(1)" su44 "GET" nil (u/url-default-policy))
+                     ((res/Err _) t) ((res/Ok _) nil)))
+         (ok44 (and (cdr r44) req44-ok blk44-ok
+                    (= (vs/sec-form-url-ok (vs/SCHEME-HTTPS) 48) 1)
+                    (= (vs/sec-form-url-ok (vs/SCHEME-UNKNOWN) 19) 0)
+                    (boxes-have-text? bs44 0 (len bs44) "Search")))
+         (p (check ok44 "44-interactive-search-filter-form" p))
+
+         ;; 45. Multi-stylesheet external-CSS-ready technical spec (<link rel="stylesheet">, <table>, <code>)
+         (h45 (cat "<!doctype html><html><head><title>AlienBrowser V9 Security Spec</title>"
+                   "<link rel=\"stylesheet\" href=\"/css/reset.css\">"
+                   "<link rel=\"stylesheet\" href=\"/css/spec-theme.css\">"
+                   "<style>body{background:#fff;color:#1f2328;font-family:sans-serif;padding:16px}"
+                   "table{width:100%;border-collapse:collapse;margin:12px 0}th,td{border:1px solid #d0d7de;padding:6px 8px}"
+                   "pre{background:#f6f8fa;padding:10px;border-radius:6px}code{font-family:monospace}</style></head><body>"
+                   "<h1>V9 Security Kernel Specification</h1>"
+                   "<p>All external stylesheets obey the 8-file, 512 KiB budget enforced by <code>sec-subresource-css-ok</code>.</p>"
+                   "<table><tr><th>Kernel</th><th>Cap</th><th>Proof</th></tr>"
+                   "<tr><td><code>sec-brotli-budget-ok</code></td><td>4 MiB window, 20x ratio</td><td>Lean 4</td></tr>"
+                   "<tr><td><code>sec-img-dim-clamp</code></td><td>4096 max dim, 16 MiB RGBA</td><td>Lean 4</td></tr>"
+                   "<tr><td><code>sec-tab-slot-ok</code></td><td>16 tabs max</td><td>Lean 4</td></tr></table>"
+                   "<pre><code>(sec-subresource-css-ok 2 16384 8192) ;; =&gt; 1</code></pre>"
+                   "<p>References: <a href=\"/spec/brotli\">Brotli RFC 7932</a> and <a href=\"/spec/forms\">Form Security</a>.</p></body></html>"))
+         (r45 (v8-corpus-run "https://spec.alien.dev/v9" h45 nil lims))
+         (bs45 (we/webpage-boxes (car r45)))
+         (ok45 (and (cdr r45)
+                    (= (vs/sec-subresource-css-ok 2 16384 8192) 1)
+                    (equal (we/webpage-title (car r45)) "AlienBrowser V9 Security Spec")
+                    (boxes-have-text? bs45 0 (len bs45) "sec-brotli-budget-ok")
+                    (>= (boxes-link-count bs45 0 (len bs45) 0) 2)))
+         (p (check ok45 "45-multi-stylesheet-tech-spec-link-table-code" p))
+
+         ;; 46. Mobile-first multi-tab reader & Find-in-Page stress document (375px viewport)
+         (h46 (cat "<!doctype html><html><head><title>Mobile Reader &amp; Find Stress</title><style>"
+                   "body{background:#fff;color:#111;font-family:sans-serif;margin:0;padding:10px}"
+                   "@media (max-width: 480px) { h1{font-size:19px} h2{font-size:16px} p{font-size:14px} }"
+                   ".tabbar{background:#f1f5f9;padding:6px;margin-bottom:10px}</style></head><body>"
+                   "<div class=\"tabbar\">Tab 1: Reader | <a href=\"/tab/2\">Tab 2: Spec</a> | <a href=\"/tab/3\">Tab 3: Diff</a></div>"
+                   "<h1>Capability Isolation Reader</h1>"
+                   "<h2>Section 1: Capability Attenuation</h2><p>Every capability token attenuates monotonically without escalation.</p>"
+                   "<h2>Section 2: Capability Boundaries</h2><p>Each tab enforces strict capability boundaries across origins.</p>"
+                   "<h2>Section 3: Capability Proofs</h2><p>Lean 4 verifies 350 capability and memory-safety theorems.</p>"
+                   "<h3>Section 4: Multi-Tab Slot Bounds</h3><p>Active capability tabs stay strictly inside slots 0..15.</p>"
+                   "</body></html>"))
+         (pg46 (we/web-load-page "https://m.alien.dev/reader" h46 375 667 nil nil nil nil nil nil nil lims))
+         (bs46 (we/webpage-boxes pg46))
+         ((mb46 !u8-vec) (r/buf-make 375 667))
+         (mb46p (we/web-paint-page! mb46 375 667 16 0 pg46 nil nil nil nil nil nil))
+         (hits46 (boxes-match-count bs46 0 (len bs46) "capability" 0))
+         (ok46 (and (equal (we/webpage-title pg46) "Mobile Reader & Find Stress")
+                    (= (vs/sec-tab-slot-ok 3 1) 1)
+                    (>= hits46 4)
+                    (>= (boxes-link-count bs46 0 (len bs46) 0) 2)
+                    (buf-nonblank? mb46p 0 (u8-vec-len mb46p) (u8-vec-ref mb46p 0) (u8-vec-ref mb46p 1) (u8-vec-ref mb46p 2))))
+         (p (check ok46 "46-mobile-375px-multitab-reader-find-in-page" p)))
     p))
