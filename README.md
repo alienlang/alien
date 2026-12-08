@@ -15,16 +15,6 @@ Its simple core lets AI agents write succinct, fast-compiling code without sacri
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
-### Try It in Your Browser
-
-Before you dive in, check out our browser-based demos (zero server, running client-side in WebAssembly):
-
-- **[Full-Stack Dev Playground](https://yariv.github.io/alien/playground/)** ([source](examples/alienpic/playground/README.md)): Zero-server Wasm IDE with AlienOS, AlienTouch UI, AlienDB, AlienDW, Alien-ML training, and Mini-GPT.
-- **[AlienPic Photo App](https://yariv.github.io/alien/alienpic/)** ([source](examples/alienpic/README.md)): 10,000-photo editorial app compiled to Wasm from the same pure bytecode as native iOS and Android.
-- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`4.07 MiB`, 30 C-ABI exports) with real multi-tab bar, live URL loading, async external CSS & `<img>`/`<svg>` rendering, interactive `<form>`/`<input>` search, `Ctrl+F` Find-in-Page, HiDPI TrueType typography, 256x256 dirty-tile heatmap, CORS/SRI inspector, DevTools, Safe Reader Mode, and zero-cap PDF.
-- **[AlienOS Web Microkernel](https://yariv.github.io/alien/os/)** ([source](examples/alien_os/README.md)): Zero-import Wasm32 capability microkernel (`538 KiB`) with live processes, capabilities, IPC, VFS, and interactive shell running 100% client-side.
-- **[AlienTouch Direct-Wasm32 Showcase](https://yariv.github.io/alien/touch/)** ([source](examples/touch/README.md)): Standalone Direct-Wasm32-AOT interactive apps (`counter`, `pulse_feed`, `studio`) compiled directly to compact `.wasm` binaries in the browser.
-
 ### The 8 Pillars at a Glance
 
 Explore the Alien Stack at a glance: click any pillar icon or link below to jump straight to its code sample, benchmarks, and docs.
