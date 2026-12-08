@@ -551,11 +551,14 @@
 
   ;; Generate a BREACH-masked CSRF token: base64url(mask32 || (mask32 XOR HMAC-SHA256(secret, session-id))).
   (def csrf-make-token ((secret str) (session-id str) (mask32 str)) -> (res/Result str str)
-    (if (not (fx= (len mask32) 32))
-      (res/Err "csrf: mask must be 32 bytes")
-      (let* ((mac (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id)))
-             (frame (strbuf-to-str (push-xor32! (strbuf-push-str! (strbuf-new 64) mask32) mask32 0 mac 0))))
-        (res/Ok (crypto/base64url-nopad-encode frame)))))
+    (cond
+      ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
+      ((fx= (len session-id) 0) (res/Err "csrf: session-id must be non-empty"))
+      ((not (fx= (len mask32) 32)) (res/Err "csrf: mask must be 32 bytes"))
+      (t
+       (let* ((mac (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id)))
+              (frame (strbuf-to-str (push-xor32! (strbuf-push-str! (strbuf-new 64) mask32) mask32 0 mac 0))))
+         (res/Ok (crypto/base64url-nopad-encode frame))))))
 
   ;; XOR 32 bytes a[ao..ao+32) with b[bo..bo+32) into sb using 4x 7-byte u56 + 1x 4-byte u32 stores (5 ops vs 32).
   (def- push-xor32! ((sb !strbuf) (a str) (ao i64) (b str) (bo i64)) -> !strbuf
@@ -568,7 +571,7 @@
   ;; Constant-time verify a masked CSRF token against (secret, session-id) and return a fresh BREACH-masked token
   ;; using new-mask32 from the single computed HMAC-SHA256, or nil on verification failure.
   (def csrf-verify-and-remask ((secret str) (session-id str) (token str) (new-mask32 str)) -> (? str)
-    (if (not (fx= (len new-mask32) 32))
+    (if (or (fx< (len secret) 32) (fx= (len session-id) 0) (not (fx= (len new-mask32) 32)))
       nil
       (match (crypto/base64url-nopad-decode token)
         ((res/Err _) nil)
@@ -584,16 +587,18 @@
 
   ;; Constant-time verify a masked CSRF token against (secret, session-id).
   (def csrf-verify-token ((secret str) (session-id str) (token str)) -> bool
-    (match (crypto/base64url-nopad-decode token)
-      ((res/Err _) nil)
-      ((res/Ok raw)
-       (if (not (fx= (len raw) 64))
-         nil
-         (let* ((mask32 (sub raw 0 32))
-                (masked (sub raw 32 64))
-                (unmasked (xor-bytes-loop mask32 masked 0 32 (strbuf-new 32)))
-                (expected (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id))))
-           (crypto/ct-eq unmasked expected))))))
+    (if (or (fx< (len secret) 32) (fx= (len session-id) 0))
+      nil
+      (match (crypto/base64url-nopad-decode token)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (if (not (fx= (len raw) 64))
+           nil
+           (let* ((mask32 (sub raw 0 32))
+                  (masked (sub raw 32 64))
+                  (unmasked (xor-bytes-loop mask32 masked 0 32 (strbuf-new 32)))
+                  (expected (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id))))
+             (crypto/ct-eq unmasked expected)))))))
 
   ;; True iff method is in the strict CSRF safe-method allowlist (TRACE is rejected 405 at front door).
   (def csrf-safe-method-p ((method str)) -> bool
@@ -608,6 +613,7 @@
           (let* ((sfs (wt/req-header-get req "sec-fetch-site"))
                  (orig (wt/req-header-get req "origin"))
                  (hdr-ok (cond
+                           ((fx= (len expected-origin) 0) nil)
                            ((and (null sfs) (null orig)) nil)
                            ((and (not (null sfs)) (not (equal sfs "same-origin"))) nil)
                            ((and (not (null orig)) (not (equal orig expected-origin))) nil)
