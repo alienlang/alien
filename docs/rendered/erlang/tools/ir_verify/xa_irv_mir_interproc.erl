@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3]).
 
@@ -3711,8 +3711,8 @@ xav_a64_x9_blk_eff(Imap, I, E, Env, X10e, EntryP) ->
     end.
 
 %% CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
-%% targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
-%% function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+%% targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+%% leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
 % local
 % -spec xav_a64_x9_succs(list(), list(), integer(), integer(), xai_str_int_map(), list(), list()) -> list().
 xav_a64_x9_succs(Imap, Bmap, B, Nb, L2b, Addr, Jt) ->
@@ -3735,32 +3735,56 @@ xav_a64_x9_succs(Imap, Bmap, B, Nb, L2b, Addr, Jt) ->
     (Addr ++ case Op of
     b -> Tb;
     AlCase_3 when AlCase_3 =:= bcond; AlCase_3 =:= cbz; AlCase_3 =:= cbnz; AlCase_3 =:= tbz; AlCase_3 =:= tbnz -> (Tb ++ Fall);
-    br -> Jt;
+    br -> xav_a64_br_arms(Imap, al_car(al_at(Bmap, B)), al_wrap((al_cdr(al_at(Bmap, B)) - 1)), Jt);
     AlCase_4 when AlCase_4 =:= ret; AlCase_4 =:= brk -> nil;
     _ -> Fall
 end).
 
-%% Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+%% Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+%% dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+%% T's own arms, and any other `br` keeps every arm of every table.
 % local
-% -spec xav_a64_jt_blks(any(), xai_str_int_map(), list()) -> list().
-xav_a64_jt_blks(Jtbls, L2b, Acc) ->
-    case (not (is_list(Jtbls) andalso Jtbls =/= [])) of
-        true -> Acc;
+% -spec xav_a64_br_arms(list(), integer(), integer(), list()) -> list().
+xav_a64_br_arms(Imap, S, I0, Jt) ->
+    R = xav_i1(al_at(Imap, I0)),
+    case (not al_truthy(fixnump(R))) of
+        true -> al_at(Jt, 0);
         false ->
+            {values, IsJt, Tlbl, _Ir} = xav_a64_match_jtbl_br(Imap, S, I0, R),
+            case (al_truthy(IsJt) andalso maps:is_key(Tlbl, al_at(Jt, 1))) of
+                true -> maps:get(Tlbl, al_at(Jt, 1), nil);
+                false -> al_at(Jt, 0)
+            end
+    end.
+
+%% Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+%% every table and `by` each table label's own (the union over repeated metadata entries of one label).
+% local
+% -spec xav_a64_jt_blks(any(), xai_str_int_map(), list(), any()) -> list().
+xav_a64_jt_blks(Jtbls, L2b, All, By) ->
+    case (not (is_list(Jtbls) andalso Jtbls =/= [])) of
+        true -> al_vec([All, By]);
+        false ->
+            Tb = al_car(Jtbls),
+            Bs = case (is_list(Tb) andalso Tb =/= []) of
+                true ->
+                    xav_list_fold(
+                        fun(A, L) -> case maps:is_key(xav_lbl_key(L), L2b) of
+                                true -> al_cons(maps:get(xav_lbl_key(L), L2b, nil), A);
+                                false -> A
+                            end end,
+                        nil,
+                        al_cdr(Tb)
+                    );
+                false -> nil
+            end,
             xav_a64_jt_blks(
                 al_cdr(Jtbls),
                 L2b,
-                case al_pairp(al_car(Jtbls)) of
-                    true ->
-                        xav_list_fold(
-                            fun(A, L) -> case maps:is_key(xav_lbl_key(L), L2b) of
-                                    true -> al_cons(maps:get(xav_lbl_key(L), L2b, nil), A);
-                                    false -> A
-                                end end,
-                            Acc,
-                            al_cdr(al_car(Jtbls))
-                        );
-                    false -> Acc
+                (Bs ++ All),
+                case ((is_list(Tb) andalso Tb =/= []) andalso is_list(al_car(Tb))) of
+                    true -> al_put(By, al_car(Tb), (Bs ++ al_map_get_or(By, al_car(Tb), nil)));
+                    false -> By
                 end
             )
     end.
@@ -3858,7 +3882,8 @@ xav_a64_x9_cfg(Fe) ->
                                 false -> nil
                             end,
                             L2b,
-                            nil
+                            nil,
+                            #{}
                         ),
                         Tgts,
                         al_nth(2, Ix),

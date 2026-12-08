@@ -753,8 +753,8 @@ xca_step_mov(C, St, Ins, Idx) ->
     case (D =:= 31) of
         true -> {values, C, xcb_set(St, 31, xcb_reg(St, S)), 0, nil};
         false -> case ((S =:= 27) andalso al_truthy(xct_hp_reg_p(xcb_reg(St, 27)))) of
-            true -> {values, C2, Av} = xct_hp_copy(C, Idx),
-            {values, C2, xcb_set_vn(St, D, Av, xcb_fresh(Idx)), 0, nil};
+            true -> {values, C2, St2} = xcb_hp_copy(C, St, D, 27, Idx),
+            {values, C2, St2, 0, nil};
             false -> {values, C, xcb_set_vn(St, D, xcb_reg(St, S), xcb_vn(St, S)), 0, nil}
         end
     end.
@@ -1821,7 +1821,7 @@ xca_entry_state(Avs) ->
     Regs = xca_entry_pub_loop(0, #{}),
     Regs2 = xcb_bind_arg_regs(Regs, [0, 1, 2, 3, 4, 5, 6, 7], Avs),
     al_vec([
-        al_put(al_put(al_put(Regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
+        al_put(al_put(al_put(Regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
         al_vec([nil, nil, nil]),
         #{},
         #{}

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -712,8 +712,8 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
 def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     if (al_num_eq(op, 1) and al_num_eq(nth(2, ins), 12) and al_truthy(xct_hp_reg_p(xcb_reg(st, 12)))):
-        c2, av = xct_hp_copy(c, idx)
-        return (c2, xcb_set_vn(st, nth(1, ins), av, xcb_fresh(idx)), 0, None)
+        c2, st2 = xcb_hp_copy(c, st, nth(1, ins), 12, idx)
+        return (c2, st2, 0, None)
     elif al_num_eq(op, 1):
         return (c, xcb_set_vn(st, nth(1, ins), xcb_reg(st, nth(2, ins)), xcb_vn(st, nth(2, ins))), 0, None)
     elif al_num_eq(op, 4):
@@ -744,6 +744,62 @@ def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
         return (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(xcb_reg(st, nth(3, ins))), 0, 0, None, al_bool((nth(1, ins) <= 32)), None, None)), 0, None)
     else:
         return (c, xcb_set(st, nth(1, ins), xct_data([xcb_reg(st, nth(2, ins))])), 0, None)
+
+# Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+# starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+# the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+# "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+# value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+def xcb_hp_copy(c: XaiCfgMap, st, d: int, hp: int, idx: int):
+    v = xcb_reg(st, hp)
+    vn = xcb_vn(st, hp)
+    if (not al_truthy(xct_hp_fresh_p(v))):
+        return (c, xcb_set_vn(st, d, xct_with_po(v, None), vn))
+    else:
+        c2, av = xct_hp_copy(c, idx)
+        st1 = xcb_set_vn(xcb_set_vn(st, d, av, xcb_fresh(idx)), hp, xct_with_po(v, None), vn)
+        return (c2, [al_at(st1, 0), al_at(st1, 1), al_at(st1, 2), map_put(al_at(st1, 3), "hpc", vn)])
+
+# Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+# h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+# and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+# field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+# left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+def xcb_hp_fresh_norm(c: XaiCfgMap, st0, st, ins, idx: int):
+    a64_p = al_equal(c.get("arch"), "a64")
+    hp = (27 if al_truthy(a64_p) else 12)
+    v0 = (al_at(st0, 0)).get(hp)
+    v = (None if (st is None) else (al_at(st, 0)).get(hp))
+    if ((v is None) or (not al_truthy(xct_hp_reg_p(v)))):
+        return st
+    elif (al_eq(v, v0) or
+        al_truthy((al_eq(head(ins), sym("bl")) if al_truthy(a64_p) else al_equal(head(ins), 9)))):
+        if (xcb_vn(st, hp) is None):
+            return xcb_set_vn(st, hp, v, ("c" + str(idx)))
+        else:
+            return st
+    else:
+        vn = xcb_vn(st, hp)
+        o = (None if (vn is None) else (al_at(st, 3)).get(("o" + str(vn))))
+        src = (head(o) if (pairp(o) and (tail(o) > 0)) else None)
+        fresh = (
+            (
+                True
+                if al_equal(src, (al_at(st, 3)).get("hpc"))
+                else (
+                    (al_equal(src, xcb_vn(st0, hp)) if al_truthy(xct_hp_fresh_p(v0)) else None)
+                    if (not (v0 is None))
+                    else None
+                )
+            )
+            if (not (src is None))
+            else None
+        )
+        st2 = xcb_set_vn(st, hp, xct_with_po(v, (0 if al_truthy(fresh) else None)), (("c" + str(idx)) if (vn is None) else vn))
+        if al_truthy(fresh):
+            return [al_at(st2, 0), al_at(st2, 1), al_at(st2, 2), map_del(al_at(st2, 3), "hpc")]
+        else:
+            return st2
 
 # movzx r32, r8 of register d: when the low byte is still the setcc result recorded for d's current value number,
 # the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
@@ -1601,11 +1657,12 @@ def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
             xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), {})
         ], i, start)
     else:
-        c2, st2, ctl, tgt = (
+        c2, st1, ctl, tgt = (
     xca_step(c, st, al_at(iv, i), i)
     if al_equal(c.get("arch"), "a64")
     else xcb_step(c, st, al_at(iv, i), i)
 )
+        st2 = xcb_hp_fresh_norm(c, st, st1, al_at(iv, i), i)
         if al_num_eq(ctl, 0):
             return xcb_walk(c2, st2, al_wrap((i + 1)), start)
         elif al_num_eq(ctl, 1):
@@ -1761,7 +1818,7 @@ def xcb_entry_state(avs: list[Any]):
     argr = [7, 6, 2, 1, 8, 9]
     regs2 = xcb_bind_arg_regs(regs, argr, avs)
     return [
-        map_put(map_put(regs2, 12, xct_hp_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
         [None, None, None],
         {},
         {}

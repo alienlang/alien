@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 274 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 281 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3310,6 +3310,57 @@ func xat21ReservedP(b any) bool {
 	return (alTruthy(xat21NameP(b)) && alTruthy(stringEqAt(xat21Lc(b), 0, "__xa_")))
 }
 
+// True for a binder name the compiler refuses with "Forbidden internal compiler op" (a refinement binder, a `let`,
+// `let*` or `par-let` name, a lambda, `mv-let` or `bind` binder, a pattern variable): a reserved name, or `quote`,
+// which it cannot bind, so both tools would otherwise verify a program that never builds.
+func xat21PredBinderBadP(b any) bool {
+	return (alTruthy(xat21ReservedP(b)) || (alTruthy(xat21NameP(b)) && alEqual(xat21Lc(b), "quote")))
+}
+
+// Refusal text for xat21-pred-binder-bad-p.
+func xat21MsgPredBinder(b any) string {
+	if alTruthy(xat21ReservedP(b)) {
+		return xat21MsgReserved(b)
+	} else {
+		return "Invalid binder quote: the compiler cannot bind the name of the quote form"
+	}
+}
+
+// True for a two-element `(quote x)` form, which the compiler's declaration check reads as a quoted type.
+func xat21QuoteFormP(x any) bool {
+	return (pairp(x) &&
+		alTruthy(xat21Is(alHead(x), "quote")) &&
+		pairp(alTail(x)) &&
+		(alTail(alTail(x)) == nil))
+}
+
+// True when the symbol `quote` occurs in a declaration (a parameter spec or a return type) outside a two-element
+// `(quote x)` form: the compiler refuses it there, while a plain `(quote T)` parameter passes as a quoted type.
+func xat21DeclQuoteP(d any) bool {
+	if alTruthy(xat21NameP(d)) {
+		return xat21Is(d, "quote")
+	} else if ((!pairp(d)) || alTruthy(xat21QuoteFormP(d))) {
+		return nil
+	} else {
+		return xat21DeclQuoteListP(d)
+	}
+}
+
+// `xat21-decl-quote-p` over each element of a list (a dotted tail included); a tail such as the `(quote 0)` of
+// `(> quote 0)` is never read as a quoted form.
+func xat21DeclQuoteListP(xs any) bool {
+	if pairp(xs) {
+		return (alTruthy(xat21DeclQuoteP(alHead(xs))) || alTruthy(xat21DeclQuoteListP(alTail(xs))))
+	} else {
+		return xat21DeclQuoteP(xs)
+	}
+}
+
+// Refusal text for a signature that uses `quote` where the compiler's declaration check refuses it.
+func xat21MsgDeclQuote(ctx string) string {
+	return alCat("Invalid quote in the signature of ", ctx, ": the compiler refuses the quote symbol in a parameter or return type")
+}
+
 // Declared parameterized type names (lowercased) of a program, modules included.
 func xat21ParamTypes(forms any, acc any) any {
 	if (!pairp(forms)) {
@@ -3581,8 +3632,8 @@ func xat21RpBinds(bs any, ren0 any, ren any, rs any, ctx string, seq any, seen a
 		}()
 		if (!(pairp(b) && alTruthy(xat21NameP(nm)) && pairp(alTail(b)))) {
 			return alCons(nil, xat21MsgR3(ctx, alSym("let")))
-		} else if alTruthy(xat21ReservedP(nm)) {
-			return alCons(nil, xat21MsgReserved(nm))
+		} else if alTruthy(xat21PredBinderBadP(nm)) {
+			return alCons(nil, xat21MsgPredBinder(nm))
 		} else if ((!alTruthy(seq)) && alHas(seen, xat21Lc(nm))) {
 			return alCons(nil, xat21MsgDup("binding", nm, "let", ctx))
 		} else if (pairp(alHead(b)) &&
@@ -3672,8 +3723,8 @@ func xat21BetaBinds(ps any, args any, bs any, ts any, ctx string, pts any, seen 
 		ty := func() any { if (pairp(p) && (xat21Plen(p) == 2)) { return alHead(alTail(p)) }; return nil }()
 		if ((!alTruthy(xat21NameP(nm))) || alTruthy(xat21Is(nm, "&rest"))) {
 			return alCons(nil, xat21MsgR2(ctx))
-		} else if alTruthy(xat21ReservedP(nm)) {
-			return alCons(nil, xat21MsgReserved(nm))
+		} else if alTruthy(xat21PredBinderBadP(nm)) {
+			return alCons(nil, xat21MsgPredBinder(nm))
 		} else if alHas(seen, xat21Lc(nm)) {
 			return alCons(nil, xat21MsgDup("parameter", nm, "lambda", ctx))
 		} else if (!pairp(p)) {
@@ -3906,7 +3957,8 @@ func xat21RsWith(rs any, nm string, ty any) any {
 }
 
 // Rewrite one parameter spec: inline / nullable inline refinements to the binder form, binder-form predicates
-// renamed and reduced; R1 for a refinement nested below a container. `(cons t (cons spec rs))`.
+// renamed and reduced (a refused binder-form name rejected); R1 for a refinement nested below a container.
+// `(cons t (cons spec rs))`.
 func xat21RfParam(p any, ptys any, bound any, rs any, ctx string) any {
 	nm := alHead(xat21Param(p))
 	if alTruthy(xat21ReservedP(nm)) {
@@ -3944,6 +3996,8 @@ func xat21RfParam(p any, ptys any, bound any, rs any, ctx string) any {
 		)
 	} else if (!(xat21NestedRefine(alHead(alTail(p)), ptys) == nil)) {
 		return alCons(nil, xat21MsgR1(xat21NestedRefine(alHead(alTail(p)), ptys), ctx))
+	} else if (pairp(alTail(alTail(p))) && alTruthy(xat21PredBinderBadP(nm))) {
+		return alCons(nil, xat21MsgPredBinder(nm))
 	} else if pairp(alTail(alTail(p))) {
 		return xat21LetOk(
 			(r(xat21RpList(alTail(alTail(p)), map[any]any{}, rs, ctx, nil)))(),
@@ -3956,8 +4010,8 @@ func xat21RfParam(p any, ptys any, bound any, rs any, ctx string) any {
 
 // Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 func xat21RfChecked(nm any, base any, preds any, binder any, nullable any, ptys any, bound any, rs any, ctx string) any {
-	if alTruthy(xat21ReservedP(binder)) {
-		return alCons(nil, xat21MsgReserved(binder))
+	if alTruthy(xat21PredBinderBadP(binder)) {
+		return alCons(nil, xat21MsgPredBinder(binder))
 	} else {
 		return xat21LetOk(
 			(c(
@@ -4001,8 +4055,8 @@ func xat21RfParams(ps any, ptys any, bound any, rs any, ctx string, acc any) any
 // Rewrite a return type: `(T r p ...)` to `(T q)` with `r := result`; `(T pred)` predicates renamed; R1 nested.
 func xat21RfRet(rt any, ptys any, bound any, rs any, ctx string) any {
 	if alTruthy(xat21RefineShapeP(rt, ptys)) {
-		if alTruthy(xat21ReservedP(alHead(alTail(rt)))) {
-			return alCons(nil, xat21MsgReserved(alHead(alTail(rt))))
+		if alTruthy(xat21PredBinderBadP(alHead(alTail(rt)))) {
+			return alCons(nil, xat21MsgPredBinder(alHead(alTail(rt))))
 		} else {
 			return xat21LetOk(
 				(c(xat21RfConj(alTail(alTail(rt)), alHead(alTail(rt)), alSym("result"), alHead(rt), rs, ctx)))(),
@@ -4102,15 +4156,15 @@ func xat21ClausesBad(cs any, ptys any, ctx string) any {
 	}
 }
 
-// Reserved or refined binders in one `match` pattern.
+// Refused (reserved or `quote`) or refined binders in one `match` pattern.
 func xat21PatBad(pat any, ptys any, ctx string) any {
 	if (pairp(pat) &&
 		alTruthy(xat21Is(alHead(pat), ":")) &&
 		(xat21Plen(pat) == 3) &&
 		alTruthy(xat21NameP(nth(1, pat)))) {
 		ty := nth(2, pat)
-		if alTruthy(xat21ReservedP(nth(1, pat))) {
-			return xat21MsgReserved(nth(1, pat))
+		if alTruthy(xat21PredBinderBadP(nth(1, pat))) {
+			return xat21MsgPredBinder(nth(1, pat))
 		} else if (alTruthy(xat21RefineShapeP(ty, ptys)) || (!(xat21NestedRefine(ty, ptys) == nil))) {
 			return xat21MsgR1(ty, ctx)
 		} else {
@@ -4127,8 +4181,8 @@ func xat21PatBad(pat any, ptys any, ctx string) any {
 		} else {
 			return xat21PatBad(alTail(pat), ptys, ctx)
 		}
-	} else if alTruthy(xat21ReservedP(pat)) {
-		return xat21MsgReserved(pat)
+	} else if alTruthy(xat21PredBinderBadP(pat)) {
+		return xat21MsgPredBinder(pat)
 	} else {
 		return nil
 	}
@@ -4148,7 +4202,8 @@ func xat21PatListBad(ps any, ptys any, ctx string) any {
 	}
 }
 
-// Reserved or refined `let` binders.
+// Refused (reserved or `quote`) or refined `let` / `let*` / `par-let` binders: the compiler refuses such a name
+// plain or typed.
 func xat21BindsBad(bs any, ptys any, ctx string) any {
 	if (!pairp(bs)) {
 		return nil
@@ -4164,8 +4219,8 @@ func xat21BindsBad(bs any, ptys any, ctx string) any {
 			}
 		}()
 		ty := func() any { if (pairp(b) && pairp(alHead(b)) && pairp(alTail(alHead(b)))) { return alHead(alTail(alHead(b))) }; return nil }()
-		if alTruthy(xat21ReservedP(nm)) {
-			return xat21MsgReserved(nm)
+		if alTruthy(xat21PredBinderBadP(nm)) {
+			return xat21MsgPredBinder(nm)
 		} else if ((!(ty == nil)) &&
 			(alTruthy(xat21RefineShapeP(ty, ptys)) || (!(xat21NestedRefine(ty, ptys) == nil)))) {
 			return xat21MsgR1(ty, ctx)
@@ -4175,14 +4230,15 @@ func xat21BindsBad(bs any, ptys any, ctx string) any {
 	}
 }
 
-// Reserved or refined lambda / pattern parameters.
+// Refused or refined lambda / `mv-let` / `bind` binders; a two-element `(quote T)` binder passes, as the compiler
+// reads it as a quoted type.
 func xat21ParamsBad(ps any, ptys any, ctx string) any {
 	if (!pairp(ps)) {
 		return nil
 	} else {
 		p := xat21Param(alHead(ps))
-		if alTruthy(xat21ReservedP(alHead(p))) {
-			return xat21MsgReserved(alHead(p))
+		if (alTruthy(xat21PredBinderBadP(alHead(p))) && (!alTruthy(xat21QuoteFormP(alHead(ps))))) {
+			return xat21MsgPredBinder(alHead(p))
 		} else if ((!(alTail(p) == nil)) &&
 			(alTruthy(xat21RefineShapeP(alTail(p), ptys)) || (!(xat21NestedRefine(alTail(p), ptys) == nil)))) {
 			return xat21MsgR1(alTail(p), ctx)
@@ -4202,7 +4258,7 @@ func xat21ParamSet(ps any, acc any) any {
 }
 
 // Rewrite a def-like form `(head name params [-> R] tail...)` (also trait signatures `(m params -> R ...)`, where
-// `off` is 1 instead of 2): parameters, return type and a body scan.
+// `off` is 1 instead of 2): parameters, return type, the compiler's `quote` declaration check and a body scan.
 func xat21RfDef(f any, off int64, ptys any, rs0 any) any {
 	nm := nth(alWrap((off - 1)), f)
 	ctx := xat21Lc(func() any { if pairp(nm) { return alHead(nm) }; return nm }())
@@ -4237,7 +4293,7 @@ func xat21RfDef(f any, off int64, ptys any, rs0 any) any {
 				),
 			),
 			func() any {
-				bad := xat21RfScan([]any{rest}, ptys, ctx)
+				bad := func() any { if (alTruthy(xat21DeclQuoteListP(ps)) || alTruthy(xat21DeclQuoteP(rt))) { return xat21MsgDeclQuote(ctx) }; return xat21RfScan([]any{rest}, ptys, ctx) }()
 				rest2 := func() any { if (pairp(rest) && alTruthy(xat21Is(alHead(rest), "->")) && pairp(alTail(rest))) { return alCons(alSym("->"), alCons(alHead(rr), alTail(alTail(rest)))) }; return rest }()
 				if (!(bad == nil)) {
 					return alCons(nil, bad)
@@ -4253,8 +4309,8 @@ func xat21RfDef(f any, off int64, ptys any, rs0 any) any {
 func xat21RfDeclTy(ty any, ptys any, rs any, ctx string) any {
 	if (!(alTruthy(xat21RefineShapeP(ty, ptys)))) {
 		return alCons(true, alCons(ty, rs))
-	} else if alTruthy(xat21ReservedP(alHead(alTail(ty)))) {
-		return alCons(nil, xat21MsgReserved(alHead(alTail(ty))))
+	} else if alTruthy(xat21PredBinderBadP(alHead(alTail(ty)))) {
+		return alCons(nil, xat21MsgPredBinder(alHead(alTail(ty))))
 	} else {
 		return xat21LetOk(
 			(r(xat21RpList(alTail(alTail(ty)), map[any]any{}, rs, ctx, nil)))(),
@@ -4525,6 +4581,14 @@ func xat21StGood() any {
 		[]any{
 			"t21_rf_pos_callhead_if",
 			"(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)",
+		},
+		[]any{
+			"t21_rf_pos_quote_param",
+			"(def f ((quote i64)) -> (i64 (> result 0)) (requires (> quote 0)) quote)",
+		},
+		[]any{
+			"t21_rf_pos_quote_param_inline",
+			"(def f ((quote (i64 v (> v 0)))) -> (i64 (> result 0)) quote)",
 		},
 	}
 }
@@ -4818,6 +4882,102 @@ func xat21StBad() any {
 			"(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)",
 			"uses the free name 'z'",
 		},
+		[]any{
+			"t21_rf_quote_binder",
+			"(def f ((x (i64 quote (> quote 0)))) -> (i64 (> result 0)) x)",
+			"Invalid binder quote: the compiler cannot bind the name of the quote form",
+		},
+		[]any{
+			"t21_rf_quote_let",
+			"(def f ((x (i64 p (let ((QUOTE (> p 0))) quote)))) -> (i64 (> result 0)) x)",
+			"Invalid binder quote: the compiler cannot bind the name of the quote form",
+		},
+		[]any{
+			"t21_rf_quote_ret",
+			"(def f ((x i64)) -> (i64 quote (> quote 0)) (if (> x 0) x 1))",
+			"Invalid binder quote: the compiler cannot bind the name of the quote form",
+		},
+		[]any{
+			"t21_rf_quote_lambda",
+			"(def f ((x (i64 p (funcall (lambda (quote) (> quote 0)) p)))) -> (i64 (> result 0)) x)",
+			"Invalid binder quote: the compiler cannot bind the name of the quote form",
+		},
+		xat21StQbind(
+			"t21_rf_quote_requires_let",
+			"(def f ((x i64)) -> (i64 (> result 0)) (requires (let ((quote (> x 0))) quote)) x)",
+		),
+		xat21StQbind(
+			"t21_rf_quote_requires_let_uc",
+			"(def f ((x i64)) -> (i64 (> result 0)) (requires (let ((QUOTE (> x 0))) quote)) x)",
+		),
+		xat21StQbind(
+			"t21_rf_quote_ensures_let",
+			"(def f ((x i64)) -> i64 (ensures (let ((quote (> result 0))) quote)) (if (> x 0) x 1))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_ensures_letstar",
+			"(def f ((x i64)) -> i64 (ensures (let* ((a (> result 0)) (quote a)) quote)) (if (> x 0) x 1))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_decreases_let",
+			"(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (let ((quote n)) quote)) (if (= n 0) 0 (f (- n 1))))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_body_let",
+			"(def f ((x i64)) -> (i64 (> result 0)) (let ((quote 1)) (if (> x 0) x quote)))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_body_letstar",
+			"(def f ((x i64)) -> (i64 (> result 0)) (let* ((quote 1)) (if (> x 0) x quote)))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_body_parlet",
+			"(def f ((x i64)) -> (i64 (> result 0)) (par-let ((quote 1)) (if (> x 0) x quote)))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_body_typed_let",
+			"(def f ((x i64)) -> (i64 (> result 0)) (let (((quote i64) 1)) (if (> x 0) x quote)))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_param_binder",
+			"(def f ((quote i64 (> quote 0))) -> (i64 (> result 0)) quote)",
+		),
+		xat21StQbind(
+			"t21_rf_quote_param_binder_uc",
+			"(def f ((QUOTE i64 (> quote 0))) -> (i64 (> result 0)) quote)",
+		),
+		xat21StQbind(
+			"t21_rf_quote_mv_let",
+			"(def f ((x i64)) -> (i64 (> result 0)) (mv-let (quote b) (values 1 2) (if (> x 0) x quote)))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_bind",
+			"(def f ((x i64)) -> (i64 (> result 0)) (bind (quote b) (values 1 2) (if (> x 0) x quote)))",
+		),
+		xat21StQbind(
+			"t21_rf_quote_match",
+			"(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> (i64 (>= result 0)) (match o ((Som quote) (if (> quote 0) quote 0)) (_ 0)))",
+		),
+		[]any{
+			"t21_rf_quote_sig_param_pred",
+			"(def f ((quote i64) (y i64 (> y quote))) -> (i64 (> result 0)) (requires (> quote 0)) y)",
+			"Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type",
+		},
+		[]any{
+			"t21_rf_quote_sig_inline_pred",
+			"(def f ((quote i64) (y (i64 v (> v quote)))) -> (i64 (> result 0)) (requires (> quote 0)) y)",
+			"Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type",
+		},
+		[]any{
+			"t21_rf_quote_sig_ret_pred",
+			"(def f ((quote i64)) -> (i64 (>= result quote)) quote)",
+			"Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type",
+		},
 	}
+}
+
+// Fail-closed case `(vec name source text)` expecting the exact refused `quote` binder diagnostic.
+func xat21StQbind(name string, src string) any {
+	return []any{name, src, "Invalid binder quote: the compiler cannot bind the name of the quote form"}
 }
 
