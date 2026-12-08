@@ -187,7 +187,10 @@
       (xat-t21a-flags-run cfg td)
       (xat-t21a-helper-run cfg td)
       (xat-t21a-helper-xunit-run cfg td)
-      (xat-t21a-helper-parity-run cfg td)))
+      (xat-t21a-std-xunit-run cfg td)
+      (xat-t21a-helper-parity-run cfg td)
+      (xat-t21a-alias-run cfg td)
+      (xat-t21a-extern-run cfg td)))
 
 ;; Message of the generated-helper collision diagnostic for helper `h` of newtype `n`.
 (def- xat-t21a-clash-msg ((h str) (n str)) -> str
@@ -264,6 +267,54 @@
       ((not (xat-contains out (xat-t21a-clash-msg h "userid"))) (cat lbl ": missing the collision diagnostic in: " (xat-trunc out 200)))
       (t nil))))
 
+;; Nil when building project `p` fails with a diagnostic containing `msg`, else a failure message.
+(def- xat-t21a-link-msg (cfg (p list) (msg str) (lbl str)) !exec
+  (let* ((res (xat-t21a-link cfg p))
+         (out (cat (cadr res) (nth 2 res))))
+    (cond
+      ((fx= (car res) 0) (cat lbl ": expected a build failure, got rc 0"))
+      ((not (xat-contains out msg)) (cat lbl ": missing " msg " in: " (xat-trunc out 200)))
+      (t nil))))
+
+;; Nil when project `p` builds and its `main` prints `want`, else a failure message.
+(def- xat-t21a-link-run (cfg (p list) (want str) (lbl str)) !exec
+  (let ((res (xat-t21a-link cfg p)))
+    (if (fx= (car res) 0)
+      (xat-call-ok (nth 2 p) "main" want (cat lbl " run"))
+      (cat lbl " build: " (xat-trunc (cat (cadr res) (nth 2 res)) 200)))))
+
+;; A generated struct, ADT or newtype helper that shadows a stdlib function overrides it in every unit linked with it,
+;; as a top-level `def` does: a sibling's call at the stdlib arity is the single-unit arity error instead of a runtime
+;; type error in the linked program, and the helper's own arity links (a struct accessor `get-or` was rejected).
+(def- xat-t21a-std-xunit-run (cfg td) (!fs !exec)
+  (let* ((nt "(newtype Get i64 or)\n(def mk ((n i64)) -> Get (make-get n))\n")
+         (st "(struct Get (or i64))\n(def mk ((n i64)) -> Get (make-Get n))\n")
+         (am "Arity mismatch: get-or expects 1 argument, got 3")
+         (p1 (xat-t21a-project td "t21a_xunit_std_shadow_nt_rej"
+               (list (cons "g.aln" nt) (cons "main.aln" "(def main () (get-or (put (map) 1 2) 1 9))\n"))))
+         (p2 (xat-t21a-project td "t21a_xunit_std_shadow_third_rej"
+               (list (cons "g.aln" nt) (cons "u.aln" "(def use-std () (get-or (map) 1 9))\n")
+                     (cons "main.aln" "(def main () (use-std))\n"))))
+         (p3 (xat-t21a-project td "t21a_xunit_std_shadow_struct_rej"
+               (list (cons "g.aln" st) (cons "main.aln" "(def main () (get-or (map) 1 9))\n"))))
+         (p4 (xat-t21a-project td "t21a_xunit_std_shadow_adt_rej"
+               (list (cons "g.aln" "(data Res (Get (or i64)) (Nope))\n") (cons "main.aln" "(def main () (get-or (map) 1 9))\n"))))
+         (p5 (xat-t21a-project td "t21a_xunit_std_shadow_struct_ok"
+               (list (cons "g.aln" st) (cons "main.aln" "(def main () (list (get-or (mk 5)) (get-or (make-Get 6))))\n"))))
+         (p6 (xat-t21a-project td "t21a_xunit_std_shadow_nt_ok"
+               (list (cons "g.aln" nt) (cons "main.aln" "(def main () (list (get-or (mk 5)) (get-or (make-get 6))))\n"))))
+         (p7 (xat-t21a-project td "t21a_xunit_std_private_ok"
+               (list (cons "g.aln" "(def- get-or ((x i64)) -> i64 x)\n(def mk () (get-or 1))\n")
+                     (cons "main.aln" "(def main () (list (mk) (get-or (put (map) 1 2) 1 9)))\n")))))
+    (xat-checks
+      (xat-t21a-link-msg cfg p1 am "Phase21 t21a cross-unit newtype helper over a stdlib name, stdlib arity")
+      (xat-t21a-link-msg cfg p2 am "Phase21 t21a third-unit call at the stdlib arity of a shadowed name")
+      (xat-t21a-link-msg cfg p3 am "Phase21 t21a cross-unit struct accessor over a stdlib name, stdlib arity")
+      (xat-t21a-link-msg cfg p4 am "Phase21 t21a cross-unit ADT accessor over a stdlib name, stdlib arity")
+      (xat-t21a-link-run cfg p5 "(5 6)" "Phase21 t21a cross-unit struct accessor over a stdlib name")
+      (xat-t21a-link-run cfg p6 "(5 6)" "Phase21 t21a cross-unit newtype accessor over a stdlib name")
+      (xat-t21a-link-run cfg p7 "(1 2)" "Phase21 t21a a def- over a stdlib name stays unit-private"))))
+
 ;; Separately compiled units see every sibling newtype's helpers and erase their calls, so a `def-` (unit-private, no
 ;; link-time duplicate) or `def` of an imported helper name is the same collision as in one unit, with or without a
 ;; local newtype; a local newtype keeps the imported names, so an imported accessor still borrows.
@@ -293,7 +344,8 @@
 
 ;; Compiler and evaluator agree on the remaining helper cases: a newtype whose constructor and accessor share a name,
 ;; helpers shadowing stdlib functions, an affine base reached through a type alias (an alias naming a newtype stands for
-;; its carrier struct, as the compiler expands it) and an extern-c binding named like a helper (the `--out-obj` error).
+;; that newtype, so `Buf` over it is affine and leaves `buf-p` free) and an extern-c binding named like a helper (the
+;; `--out-obj` error).
 (def- xat-t21a-helper-parity-run (cfg td) (!fs !exec)
   (let* ((cli (get cfg "cli"))
          (comp (get cfg "compiler"))
@@ -304,7 +356,7 @@
                "(newtype Get i64 or)\n(newtype Try i64 parse-lisp)\n(def main () (list (get-or (make-get 42)) (try-parse-lisp (make-try 7))))\n"))
          (a1 (xat-put-file td "t21a_helper_alias_affine_ok.aln"
                "(type MyVec !i64-vec)\n(newtype Buf MyVec)\n(newtype Buf2 Buf)\n(def buf-p ((x any)) -> str \"ok\")\n(def buf2-p ((x any)) -> str \"ok2\")\n(def- fill ((b !Buf)) -> Buf (make-buf (i64-vec-set (buf-val b) 0 9)))\n(def main () (list (buf-p 1) (buf2-p 2) (i64-vec-ref (buf-val (fill (make-buf (i64-vec-make 3 7)))) 0)))\n"))
-         (a2 (xat-put-file td "t21a_helper_alias_carrier_rej.aln"
+         (a2 (xat-put-file td "t21a_helper_alias_newtype_ok.aln"
                "(newtype Inner !i64-vec)\n(type Al Inner)\n(newtype Buf Al)\n(def buf-p ((x any)) -> str \"ok\")\n(def main () (buf-p 1))\n"))
          (x1 (xat-put-file td "t21a_helper_extern_c_rej.aln" "(newtype UserId i64)\n(extern-c userid-val \"my_c_fn\" ((x i64)) -> i64)\n(def main () 42)\n"))
          (xm "FFI error: extern-c binding userid-val collides with a defined function"))
@@ -321,12 +373,69 @@
       (:ok (ev "--eval-file" g1 "--call" "main") ("(42 7)") "Phase21 t21a helpers shadowing stdlib names (evaluator)")
       (:ok (cli "--compiler" comp "--file" a1 "--run" "main") ("(\"ok\" \"ok2\" 9)") "Phase21 t21a affine newtype through an alias (compiler)")
       (:ok (ev "--eval-file" a1 "--call" "main") ("(\"ok\" \"ok2\" 9)") "Phase21 t21a affine newtype through an alias (evaluator)")
-      (:fail (cli "--compiler" comp "--file" a2 "--run" "main") ((xat-t21a-clash-msg "buf-p" "buf"))
-       "Phase21 t21a alias naming a newtype (compiler)")
-      (:fail (ev "--eval-file" a2 "--call" "main") ((xat-t21a-clash-msg "buf-p" "buf")) "Phase21 t21a alias naming a newtype (evaluator)")
+      (:ok (cli "--compiler" comp "--file" a2 "--run" "main") ("\"ok\"") "Phase21 t21a alias naming an affine newtype (compiler)")
+      (:ok (ev "--eval-file" a2 "--call" "main") ("\"ok\"") "Phase21 t21a alias naming an affine newtype (evaluator)")
       (:fail (cli "--compiler" comp "--file" x1 "--out-obj" (xat-path-join td "t21a_helper_extern_c_rej.o")) (xm)
        "Phase21 t21a extern-c named like a helper (compiler --out-obj)")
       (:fail (ev "--eval-file" x1 "--call" "main") (xm) "Phase21 t21a extern-c named like a helper (evaluator)"))))
+
+;; A `(type U UserId)` alias stands for the newtype itself in every type position: parameters, returns, struct and
+;; ADT fields, nested aliases and module exports keep `U` nominal, and an alias of an affine newtype stays affine (a
+;; double use is the uniqueness error of the newtype, `!Buf` over it updates in place); the compiler used to read it
+;; as the newtype's carrier struct (`expected userid, got struct:userid`).
+(def- xat-t21a-alias-run (cfg td) (!fs !exec)
+  (let* ((cli (get cfg "cli"))
+         (comp (get cfg "compiler"))
+         (ev (get cfg "eval"))
+         (n1 (xat-put-file td "t21a_alias_nominal_ok.aln"
+               (cat "(newtype UserId i64)\n(type U UserId)\n(type (Pr a) (pair U a))\n(struct Box (u U))\n(data Sh (Ci (r U)) (No))\n"
+                    (cat "(module acct (export Id2 Id2b make-id2 id2-val) (newtype Id2 i64) (type Id2b Id2))\n(import acct)\n"
+                         (cat "(def f ((x U) (p (Pr str))) -> U (make-userid (+ (userid-val x) (userid-val (car p)))))\n(def g ((x Id2b)) -> i64 (id2-val x))\n"
+                              "(def main () (list (userid-val (f (make-userid 1) (cons (make-userid 2) \"s\"))) (userid-val (Box-u (make-Box (make-userid 4)))) (match (Ci (make-userid 5)) ((Ci r) (userid-val r)) ((No) 0)) (g (make-id2 6))))\n")))))
+         (n2 (xat-put-file td "t21a_alias_nominal_rej.aln"
+               "(newtype UserId i64)\n(type U UserId)\n(def f ((x U)) -> i64 (userid-val x))\n(def main () (f 5))\n"))
+         (n3 (xat-put-file td "t21a_alias_affine_reuse_rej.aln"
+               "(newtype Inner !i64-vec)\n(type Al Inner)\n(def f ((x Al)) -> (list i64) (let ((y x)) (list (i64-vec-ref (inner-val x) 0) (i64-vec-ref (inner-val y) 0))))\n(def main () (f (make-inner (i64-vec-make 3 7))))\n"))
+         (n4 (xat-put-file td "t21a_alias_affine_chain_ok.aln"
+               "(newtype Inner !i64-vec)\n(type Al Inner)\n(newtype Buf Al)\n(def- fill ((b !Buf)) -> Buf (make-buf (make-inner (i64-vec-set (inner-val (buf-val b)) 0 9))))\n(def main () (i64-vec-ref (inner-val (buf-val (fill (make-buf (make-inner (i64-vec-make 3 7)))))) 0))\n")))
+    (xat-checks
+      (:ok (cli "--compiler" comp "--file" n1 "--run" "main") ("(3 4 5 6)") "Phase21 t21a alias of a newtype (compiler)")
+      (:ok (cli "--compiler" comp "-O2" "--file" n1 "--run" "main") ("(3 4 5 6)") "Phase21 t21a alias of a newtype (compiler -O2)")
+      (:ok (ev "--eval-file" n1 "--call" "main") ("(3 4 5 6)") "Phase21 t21a alias of a newtype (evaluator)")
+      (:fail (cli "--compiler" comp "--file" n2 "--run" "main") ("argument to f expected userid, got i64")
+       "Phase21 t21a alias of a newtype stays nominal")
+      (:fail (cli "--compiler" comp "--file" n3 "--run" "main") ("Uniqueness error: use after consume of x")
+       "Phase21 t21a alias of an affine newtype keeps its uniqueness")
+      (:ok (cli "--compiler" comp "-O2" "--file" n4 "--run" "main") ("9") "Phase21 t21a affine newtype over an alias (compiler)")
+      (:ok (ev "--eval-file" n4 "--call" "main") ("9") "Phase21 t21a affine newtype over an alias (evaluator)"))))
+
+;; FFI validation rejects an extern-c binding named like any function the unit defines, in either order: a `def`, a
+;; struct, ADT or newtype helper, or a public stdlib function; `alien-eval` raises the compiler's `--out-obj` error for
+;; each (it used to accept every case but the newtype helper).
+(def- xat-t21a-extern-run (cfg td) (!fs !exec)
+  (let* ((cli (get cfg "cli"))
+         (comp (get cfg "compiler"))
+         (ev (get cfg "eval"))
+         (cases (list (list "def" "foo" "(def foo ((x i64)) -> i64 x)\n(extern-c foo \"my_c_fn\" ((x i64)) -> i64)\n(def main () 42)\n")
+                      (list "def_after" "foo" "(extern-c foo \"my_c_fn\" ((x i64)) -> i64)\n(def foo ((x i64)) -> i64 x)\n(def main () 42)\n")
+                      (list "struct" "p-x" "(struct P (x i64))\n(extern-c p-x \"my_c_fn\" ((x i64)) -> i64)\n(def main () 42)\n")
+                      (list "adt" "circle" "(data Sh (Circle (r i64)) (Sq (s i64)))\n(extern-c circle \"my_c_fn\" ((x i64)) -> i64)\n(def main () 42)\n")
+                      (list "std" "vec-get-or" "(extern-c vec-get-or \"my_c_fn\" ((x i64)) -> i64)\n(def main () 42)\n"))))
+    (xat-t21a-extern-loop cli comp ev td cases nil)))
+
+;; One compiler `--out-obj` and one evaluator check per `(tag name source)` case of `xat-t21a-extern-run`.
+(def- xat-t21a-extern-loop ((cli str) (comp str) (ev str) (td str) cases (acc list)) (!fs !exec)
+  (if (null cases)
+    (xat-first-err (reverse acc))
+    (let* ((c (car cases))
+           (f (xat-put-file td (cat "t21a_extern_c_" (cat (car c) "_rej.aln")) (nth 2 c)))
+           (msg (cat "FFI error: extern-c binding " (cat (nth 1 c) " collides with a defined function")))
+           (lbl (cat "Phase21 t21a extern-c named like a " (car c))))
+      (xat-t21a-extern-loop cli comp ev td (cdr cases)
+        (cons (xat-checks
+                (:fail (cli "--compiler" comp "--file" f "--out-obj" (cat f ".o")) (msg) (cat lbl " (compiler --out-obj)"))
+                (:fail (ev "--eval-file" f "--call" "main") (msg) (cat lbl " (evaluator)")))
+              acc)))))
 
 ;; Phase 0 Wave-T21 source guard: compiler modules stay Stage-0 compliant, so no top-level form of the assembled
 ;; compiler may be a `newtype` declaration (Stage-0 rejects a reached one); returns nil or a diagnostic.
