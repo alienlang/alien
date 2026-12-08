@@ -18,6 +18,8 @@
 (import json :as json)
 (import db.types :as dbt)
 (import web.ratelimit_core :as rlc)
+(import web.oidc :as oidc)
+(import web.webhook_core :as whc)
 (import mvc.auth_cbor :as cb)
 (import mvc.auth_core :as ac)
 (import mvc.auth_mfa_core :as mf)
@@ -228,6 +230,11 @@
   (chk "wrong code is no match" (fx= (step 59 "000000") -1))
   (chk "malformed code is Err, never a match" (not (okp (mf/totp-match-step (rfc-seed) 59 "11924a"))))
   (chk "short code is Err" (not (okp (mf/totp-match-step (rfc-seed) 59 "11924"))))
+  (chk "totp-code-shape-p accepts 6 ASCII digits only"
+       (and (mf/totp-code-shape-p "000000") (mf/totp-code-shape-p "119246")
+            (not (mf/totp-code-shape-p "")) (not (mf/totp-code-shape-p "11924"))
+            (not (mf/totp-code-shape-p "1192467")) (not (mf/totp-code-shape-p "11924a"))
+            (not (mf/totp-code-shape-p "11924/")) (not (mf/totp-code-shape-p "11924:"))))
   (chk "replay of the last step refused" (and (mf/totp-accept-p 1 0) (not (mf/totp-accept-p 1 1)) (not (mf/totp-accept-p -1 -1)) (mf/totp-accept-p 0 -1)))
   (match (mf/totp-enroll-uri "Acme Corp" "alice@example.com" (fill 3 20))
     ((res/Ok bu) (chk "otpauth URI" (and (fx= (len (car bu)) 32)
@@ -307,6 +314,9 @@
     (chk "binding tag bound to rv" (not (ac/auth-chal-bind-ok-p ks "pk-reg" "sid-1" (fill 1 16) 6 tag)))
     (chk "binding tag bound to the nonce" (not (ac/auth-chal-bind-ok-p ks "pk-reg" "sid-1" (fill 2 16) 5 tag)))
     (chk "length prefixes separate purpose and sid" (not (fx= (ac/auth-chal-pk ks "ab" "c") (ac/auth-chal-pk ks "a" "bc"))))
+    (chk "lp8 clamps oversized inputs cleanly without mod-256 wraparound"
+         (let ((over (fill 65 260)) (p8 (ac/lp8 (fill 65 260))))
+           (and (fx= (len p8) 256) (fx= (byte p8 0) 255) (not (fx= (ac/auth-chal-pk ks over "s") (ac/auth-chal-pk ks "" (cat (sub over 0 4) "s")))))))
     (chk "rv is positive" (and (fx>= (ac/auth-rv-from-bytes (fill 255 7)) 1) (fx= (ac/auth-rv-from-bytes (fill 0 7)) 1) (fx= (ac/auth-rv-from-bytes "") 0)))
     (chk "shards 1..16" (and (fx= (ac/auth-shard 16) 1) (fx= (ac/auth-shard 15) 16)))
     (chk "challenge digest" (ac/auth-chal-hash-ok-p "c" (ac/auth-chal-hash "c")))
@@ -467,7 +477,29 @@
     (chk "authoritative verified email in an allowlisted tenant" (match (ao/oidc-link-decision 'login nil 0 t t t t) ((ao/LnTryEmail) t) (_ nil)))
     (chk "tenant hosts" (and (equal (ao/oidc-host-tenant (list (cons "a.example" "t1")) "a.example") "t1") (null (ao/oidc-host-tenant (list (cons "a.example" "t1")) "b.example"))))
     (chk "JWKS kid lookup" (and (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\"},{\"kid\":\"k2\"}]}" "k2") (not (ao/oidc-jwks-has-kid "{\"keys\":[]}" "k1"))))
-    (chk "token kid" (equal (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}") ".e30.sig")) "k9"))))
+    (chk "token kid" (equal (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}") ".e30.sig")) "k9"))
+    (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
+           (cli (must "oidc client" (oidc/oidc-client-cfg-build "cid" "https://app.example/auth/oidc/idp/callback" nil)))
+           (mk-disc (lambda ((iss str) (auth-ep str) (allow-lo bool)) -> oidc/OidcDiscovery
+                      (must "oidc disc"
+                        (oidc/oidc-parse-discovery-cfg
+                          (cat "{\"issuer\":\"" iss "\",\"authorization_endpoint\":\"" auth-ep
+                               "\",\"token_endpoint\":\"https://idp.example/token\",\"jwks_uri\":\"https://idp.example/jwks\""
+                               ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]"
+                               ",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+                          (oidc/make-oidcprovidercfg iss allow-lo)))))
+           (d-https (funcall mk-disc "https://idp.example" "https://idp.example/auth" nil))
+           (d-http (funcall mk-disc "http://127.0.0.1:9999" "http://127.0.0.1:9999/auth" t))
+           (mk-p (lambda ((d oidc/OidcDiscovery) (algs (list str))) -> ao/OidcProvider
+                   (ao/make-oidcprovider "idp" d cli (ao/ClientPublic) algs nil))))
+      (chk "oidc-provider-error accepts https endpoints + asymmetric algs"
+           (null (ao/oidc-provider-error (funcall mk-p d-https (list "RS256" "ES256" "EdDSA")) "https://app.example" pol)))
+      (chk "oidc-provider-error rejects http authorization_endpoint under prod policy"
+           (not (null (ao/oidc-provider-error (funcall mk-p d-http (list "RS256")) "https://app.example" pol))))
+      (chk "oidc-provider-error rejects alg=none at boot"
+           (not (null (ao/oidc-provider-error (funcall mk-p d-https (list "none")) "https://app.example" pol))))
+      (chk "oidc-provider-error rejects HS256 at boot"
+           (not (null (ao/oidc-provider-error (funcall mk-p d-https (list "RS256" "HS256")) "https://app.example" pol)))))))
 
 ;; Run every section; 42 on success.
 (def main () -> i64
