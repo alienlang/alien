@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 8 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 11 fns, 0 structs | 4 effectful]
+// effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -238,6 +239,92 @@ fn xav_sip_test_mir_err(dump: Val, diagnostic: String) -> String {
     }
 }
 
+/// A checked build must compile the stock code: `-O2 --verify-ir` takes the stock `-O2` inline plan, so a module whose
+/// private helpers that plan inlines yields the stock ELF byte for byte.
+// local
+// !caps: (!fs !exec)
+fn xav_sip_verify_ir_parity(comp: String, td: String) -> String {
+    let src = xav_path_join(td, "vir-parity.aln");
+    let stock = xav_path_join(td, "vir-parity-o2");
+    let checked = xav_path_join(td, "vir-parity-checked");
+    let _w = write_file(
+        src,
+        concat("(def- sq ((x i64)) -> i64 (* x x))\n", "(def- add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n", "(def main () -> i64 (add3 (sq 3) (sq 4) 5))\n")
+    );
+    let r1 = sys_exec(
+        vec![comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", src, "--out-elf", stock],
+        ""
+    );
+    let r2 = sys_exec(
+        vec![
+            comp,
+            "--call",
+            "xa-compile-air-elf-verified",
+            "--aln-file-arg",
+            src,
+            "--args",
+            "(\"all\" t nil t t nil nil nil nil)",
+            "--out-elf",
+            checked,
+            "--",
+            "--verify-ir"
+        ],
+        ""
+    );
+    if (!(head(r1) == 0)) {
+        concat("stock -O2 build: ", nth(2, r1))
+    } else if (!(head(r2) == 0)) {
+        concat("--verify-ir -O2 build: ", nth(2, r2))
+    } else if (!(read_file(stock) == read_file(checked))) {
+        "the --verify-ir -O2 ELF differs from the stock -O2 ELF"
+    } else {
+        ""
+    }
+}
+
+/// Each final x86-64 IR case is `(args-tail expected-output-prefix)`: a guarded function passes, while a lost entry
+/// stack guard, a dangling local label and a compile result without frame facts are rejected.
+// local
+fn xav_sip_final_ir_cases() -> Vec<Val> {
+    let g = "(70 11 504) (22 4 11) (5 \"be\" \"rt_sb_stack_err\")";
+    let facts = " (0 0 0 full (nil 0 nil 0))";
+    let fail = "\"Post-peephole IR check failed in f: ";
+    vec![
+        vec![concat("((0 \"xfn_f\") ", g, " (4 0 7) (21))", facts), "nil"],
+        vec![concat("((0 \"xfn_f\") (4 0 7) (21))", facts), concat(fail, "missing entry stack guard")],
+        vec![
+            concat("((0 \"xfn_f\") ", g, " (7 77) (21))", facts),
+            concat(fail, "undefined local numeric label: 77")
+        ],
+        vec![
+            concat("((0 \"xfn_f\") ", g, " (4 0 7) (21)) (0 0 0 full)"),
+            concat(fail, "no post-emission frame facts")
+        ]
+    ]
+}
+
+/// Run the final (post-peephole) x86-64 IR check that checked builds apply to every user function; "" when each case
+/// prints its expected result.
+// local
+// !caps: !exec
+fn xav_sip_final_ir_loop(comp: String, cases: Vec<Val>) -> String {
+    if cases.is_none() {
+        ""
+    } else {
+        let c = head(cases);
+        let r = sys_exec(
+            vec![comp, "--call", "xa-be-x64-final-ir-err", "--args", concat("(\"f\" ", head(c), ")")],
+            ""
+        );
+        let out = nth(1, r);
+        if ((head(r) == 0) && al_truthy(&(string_eq_at(out, 0, nth(1, c))))) {
+            xav_sip_final_ir_loop(comp, tail(cases))
+        } else {
+            concat("final x86-64 IR check, expected ", nth(1, c), ": ", out, nth(2, r))
+        }
+    }
+}
+
 /// Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
 // !caps: (!fs !exec)
 pub fn xav_sip_selftest(comp: String, td: String) -> String {
@@ -254,10 +341,16 @@ pub fn xav_sip_selftest(comp: String, td: String) -> String {
     let out = xav_path_join(td, "elf-bind-fixture");
     let err_ret = xav_sip_test_mir_err(xav_sip_test_return_dump(), "frame pointer passed in rax to <return>");
     let err_count = xav_sip_test_mir_err(xav_sip_test_count_dump(None), "staged-array count in rdi");
+    let err_final = xav_sip_final_ir_loop(comp, xav_sip_final_ir_cases());
+    let err_parity = xav_sip_verify_ir_parity(comp, td);
     if (!(err_ret == "")) {
         err_ret
     } else if (!(err_count == "")) {
         err_count
+    } else if (!(err_final == "")) {
+        err_final
+    } else if (!(err_parity == "")) {
+        err_parity
     } else {
         let (ok_count, msg_count, _af, _mf, _mi) = xav_verify_air_form_rt(xav_sip_test_count_dump(true), xav_make_rt_tables_opts(true));
         if (!al_truthy(&(ok_count))) {
