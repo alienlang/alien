@@ -37,6 +37,9 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                      policyMask:(uint32_t)mask
                      slabConfig:(const AmSlabConfig *)cfg;
 - (int)loadBytecodeData:(NSData *)data;
+#ifndef ALIEN_TOUCH_RELEASE
+- (int)hotReloadDiffWithBytecodeData:(NSData *)data;
+#endif
 - (UIScrollView *)primaryScrollView;
 /* Per-instance native escape hatches (default-deny; zero SwiftUI link dep). */
 - (void)registerNativeViewKind:(NSString *)kind
