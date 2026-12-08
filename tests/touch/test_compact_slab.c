@@ -332,9 +332,27 @@ static void test_sizes(void) {
     need(widget  > 0 && widget  < 1024U * 1024U,       "WIDGET tier < 1 MiB");
 #if defined(__LP64__)
 #ifdef ALIEN_TOUCH_RELEASE
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+    /* AOT-only builds dead-strip the AMBC verifier, VM interpreter, slot-1 code
+     * buffers and vm_regs 128 KiB register file. The WIDGET tier shrinks from
+     * the 908,096 B -DALIEN_TOUCH_RELEASE baseline to ~629 KiB (~31% smaller),
+     * well under the 640 KiB ceiling this check enforces. */
+    need(widget <= 640U * 1024U,
+         "WIDGET LP64 Release+AOT_ONLY <= 640 KiB (vm_regs/verifier/slot-1 stripped)");
+    need(widget < 908096U,
+         "WIDGET LP64 Release+AOT_ONLY strictly smaller than Release baseline");
+#else
     need(widget == 908096U, "WIDGET LP64 Release == 908,096 B (ALIEN-UI-DESIGN §3.1)");
+#endif
+#else
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+    need(widget <= 680U * 1024U,
+         "WIDGET LP64 Dev+AOT_ONLY <= 680 KiB (vm_regs/verifier/slot-1 stripped)");
+    need(widget < 940864U,
+         "WIDGET LP64 Dev+AOT_ONLY strictly smaller than Dev baseline");
 #else
     need(widget == 940864U, "WIDGET LP64 Dev == 940,864 B (ALIEN-UI-DESIGN §3.1)");
+#endif
 #endif
 #endif
     need(AM_SLAB_WIDGET.frame_arena_bytes == 32U * 1024U &&
@@ -823,10 +841,26 @@ int main(int argc, char **argv) {
     }
     test_sizes();
     test_validation();
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+    /* AMBC loading, text-measurement rounds, and ambc-driven fixture parity
+     * are all unreachable under AOT_ONLY: am_app_load_bytecode / am_vm_* are
+     * dead-stripped and return AM_ERR_INVALID. The slab-size + validation gate
+     * is the AOT-only envelope this test owns. */
+    (void)argv;
+    (void)run_counter_trace;
+    (void)run_pulse_trace;
+    (void)run_alienpic_trace;
+    (void)test_custom_config_bounds;
+    (void)test_counter_parity;
+    (void)test_pulse_parity;
+    (void)test_alienpic_parity;
+    puts("[SKIP] AMBC-driven parity suites: AOT_ONLY build has no VM interpreter");
+#else
     test_custom_config_bounds(argv[1]);
     test_counter_parity(argv[1]);
     test_pulse_parity(argv[2]);
     if (argc == 4) test_alienpic_parity(argv[3]);
+#endif
     test_create_with_config_free();
     puts("\n[PASS] feat-compact-slab verification suite");
     return 0;

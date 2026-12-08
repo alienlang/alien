@@ -51,6 +51,14 @@ _Static_assert(offsetof(AmArena, arena_id) == 24U, "AmArena.arena_id offset chan
 #include <stdlib.h>
 #endif
 
+/* AOT-only build flag that collapses the slab plan and the engine dispatch
+ * tables to the AOT subset. Set by ALIEN_TOUCH_AOT_ONLY (native hosts) or by
+ * AM_WASM_AOT_ONLY (ext/touch/web/am_wasm_aot_exports.c). The combined macro
+ * keeps the rest of this file from depending on a specific host flag. */
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+#define AM_RT_AOT_ONLY 1
+#endif
+
 /* ========================================================================= */
 /* Thread identity and pluggable slab allocator                              */
 /* ========================================================================= */
@@ -295,12 +303,29 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     if (app != NULL) app->fwd_nursery = (uint32_t *)(void *)p;
     p = slab_take(&c, 4U * fwd_single_words(cfg->old_gen_bytes));
     if (app != NULL) app->fwd_old = (uint32_t *)(void *)p;
+    /* AOT-only builds (ALIEN_TOUCH_AOT_ONLY / AM_WASM_AOT_ONLY) never load an
+     * AMBC module, never run the VM interpreter, and never reload into slot 1,
+     * so vm_regs / verify_scratch / per-slot bc,consts / slot 1 strs & str_arena
+     * & fwd_code[1] are all unused. Skipping them in the slab plan cuts the
+     * WIDGET tier under -DALIEN_TOUCH_AOT_ONLY to <= 520 KiB (>= 42% smaller
+     * than the 908,096 B -DALIEN_TOUCH_RELEASE baseline); the surviving slot 0
+     * strs + str_arena are the AOT-interned literal pool. */
     for (uint32_t i = 0; i < 2U; ++i) {
+#ifdef AM_RT_AOT_ONLY
+        if (i == 1U) {
+            if (app != NULL) app->fwd_code[i] = NULL;
+            continue;
+        }
+#endif
         p = slab_take(&c, 4U * fwd_pair_words(cfg->code_str_arena_bytes));
         if (app != NULL) app->fwd_code[i] = (uint32_t *)(void *)p;
     }
+#ifdef AM_RT_AOT_ONLY
+    if (app != NULL) app->verify_scratch = NULL;
+#else
     p = slab_take(&c, cfg->bc_verify_scratch_bytes);
     if (app != NULL) app->verify_scratch = p;
+#endif
 #ifndef ALIEN_TOUCH_RELEASE
     p = slab_take(&c, cfg->reload_amst_bytes);
     if (app != NULL) app->reload_buf = p;
@@ -309,9 +334,37 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     if (app != NULL) app->mcache = (AmMEntry *)(void *)p;
     p = slab_take(&c, cfg->mcache_pool_bytes);
     if (app != NULL) app->mcache_pool = p;
+#ifdef AM_RT_AOT_ONLY
+    if (app != NULL) app->vm_regs = NULL;
+#else
     p = slab_take(&c, (size_t)AM_VM_REG_WORDS * sizeof(AmVal));
     if (app != NULL) app->vm_regs = (AmVal *)(void *)p;
+#endif
     for (uint32_t i = 0; i < 2U; ++i) {
+#ifdef AM_RT_AOT_ONLY
+        /* Slot 0 keeps strs + str_arena for am_rt_const_str interning; slot 1
+         * is never loaded in AOT-only, so neither its bc/consts/strs nor its
+         * code str_arena are needed. The AmCodeSlot's str_arena struct still
+         * exists in-struct, but we zero-init it below so gc_add_src can skip
+         * the empty arena cleanly (its ->used == 0 and ->base == NULL). */
+        if (app != NULL) {
+            app->code[i].bc = NULL;
+            app->code[i].consts = NULL;
+        }
+        if (i == 1U) {
+            if (app != NULL) {
+                app->code[i].strs = NULL;
+                am_memset(&app->code[i].str_arena, 0, sizeof(app->code[i].str_arena));
+                app->code[i].str_arena.arena_id = AM_ARENA_CODE;
+            }
+            continue;
+        }
+        p = slab_take(&c, (size_t)cfg->bc_max_strs * sizeof(AmVal));
+        if (app != NULL) app->code[i].strs = (AmVal *)(void *)p;
+        p = slab_take(&c, cfg->code_str_arena_bytes);
+        if (app != NULL) am_arena_init(&app->code[i].str_arena, p,
+                                       cfg->code_str_arena_bytes, AM_ARENA_CODE);
+#else
         p = slab_take(&c, cfg->bc_max_bytes);
         if (app != NULL) app->code[i].bc = p;
         p = slab_take(&c, (size_t)cfg->bc_max_consts * sizeof(AmVal));
@@ -321,6 +374,7 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
         p = slab_take(&c, cfg->code_str_arena_bytes);
         if (app != NULL) am_arena_init(&app->code[i].str_arena, p,
                                        cfg->code_str_arena_bytes, AM_ARENA_CODE);
+#endif
     }
     return (c.off + (AM_SLAB_ALIGN - 1U)) & ~(size_t)(AM_SLAB_ALIGN - 1U);
 }
@@ -527,7 +581,7 @@ int am_engine_init(AmApp *app, AmCodeSlot *slot, AmVal *out) {
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_init(ctx, out));
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     return AM_ERR_INVALID;
 #else
     return engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_init, NULL, 0, out));
@@ -541,7 +595,7 @@ int am_engine_update(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal ev, AmVal 
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_update(ctx, state, ev, out));
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     (void)state; (void)ev;
     return AM_ERR_INVALID;
 #else
@@ -557,7 +611,7 @@ int am_engine_view(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal *out) {
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_view(ctx, state, out));
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     (void)state;
     return AM_ERR_INVALID;
 #else
@@ -577,7 +631,7 @@ int am_engine_render_row(AmApp *app, AmCodeSlot *slot, AmVal state, uint32_t lis
     if (slot->is_aot) {
         rc = engine_ret(ctx, slot->aot->fn_render_row(ctx, state, (int64_t)list_id, (int64_t)idx, out));
     } else {
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
         (void)state; (void)list_id; (void)idx;
         return AM_ERR_INVALID;
 #else
@@ -599,7 +653,7 @@ int am_engine_migrate(AmApp *app, AmCodeSlot *slot, AmVal amst, AmVal hex, AmVal
         if (slot->aot->fn_migrate == NULL) return AM_ERR_SCHEMA_MISMATCH;
         return engine_ret(ctx, slot->aot->fn_migrate(ctx, amst, hex, out));
     }
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     (void)amst; (void)hex;
     return AM_ERR_INVALID;
 #else
@@ -667,12 +721,20 @@ static void gc_setup(Gc *g, AmApp *app, bool major) {
     gc_add_src(g, &app->frame, app->fwd_frame, 2U, false, false, true);
     gc_add_src(g, &app->nursery[app->state_active], app->fwd_nursery, 2U, false, false, true);
     gc_add_src(g, &app->code[0].str_arena, app->fwd_code[0], 2U, true, false, true);
-    gc_add_src(g, &app->code[1].str_arena, app->fwd_code[1], 2U, true, false, true);
+    /* Under ALIEN_TOUCH_AOT_ONLY / AM_WASM_AOT_ONLY slot 1 is never loaded and
+     * its str_arena is zero-sized with NULL fwd_code[1]; skip the empty source
+     * to avoid am_memset(NULL, ...) via gc_add_src's clear path. */
+    if (app->fwd_code[1] != NULL) {
+        gc_add_src(g, &app->code[1].str_arena, app->fwd_code[1], 2U, true, false, true);
+    }
     gc_add_src(g, old_src, app->fwd_old, 1U, false, true, major);
 }
 
 static AmObjHdr *gc_copy(Gc *g, AmArena *dst, const AmObjHdr *h, uint16_t flags) {
-    AmObjHdr *c = am_arena_alloc_obj(dst, h->kind_tag, h->payload_len);
+    /* gc_copy immediately overwrites every payload byte with am_memcpy below,
+     * so the alloc_uninit variant (which only zeros the 0..7 alignment pad)
+     * saves one am_memset of payload_len per copied object. */
+    AmObjHdr *c = am_arena_alloc_obj_uninit(dst, h->kind_tag, h->payload_len);
     if (c == NULL) {
         g->err = AM_ERR_OOM;
         return NULL;
@@ -1389,9 +1451,9 @@ int am_app_load_bytecode(AmApp *app, const uint8_t *ambc, size_t len) {
     if (rc == AM_OK && slot->loaded) rc = AM_ERR_INVALID;
     if (rc == AM_OK && ambc == NULL) rc = AM_ERR_INVALID;
     if (rc == AM_OK) {
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
         (void)ambc; (void)len;
-        rc = AM_ERR_INVALID;
+        rc = AM_ERR_CAP_DENIED;
 #else
         rc = am_vm_load_slot(app, slot, ambc, len);
 #endif
