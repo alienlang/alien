@@ -5657,6 +5657,22 @@ static void rt_bmm_ex_pool_task(void *ctx, int tid, int nthreads) {
     }
 }
 
+/* Parse BMM_EX geometry and optional paired transposes/alpha for both wire paths. */
+static bool rt_bmm_ex_parse(char **toks, int ntoks, int64_t dims[6], RtDtype *dt, AlienArg *alpha) {
+    if (ntoks != 8 && ntoks != 9 && ntoks != 10 && ntoks != 11) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (!rt_parse_i64(toks[3 + i], &dims[i])) return false;
+    }
+    int dtype_idx = 7;
+    dims[4] = dims[5] = 0;
+    if (ntoks >= 10) {
+        if (!rt_parse_i64(toks[7], &dims[4]) || !rt_parse_i64(toks[8], &dims[5])) return false;
+        dtype_idx = 9;
+    }
+    return rt_parse_dtype(toks[dtype_idx], dt) &&
+           rt_parse_scalar_val(DT_F32, ntoks > dtype_idx + 1 ? toks[dtype_idx + 1] : "1", alpha);
+}
+
 /* Clean numerical CPU fallback for BMM_EX: row-major C[B,M,N] = alpha * op(A) @ op(B)
  * with BF16/F16 inputs, exact IEEE FP32 accumulation, and F32/BF16/F16 output. */
 static bool rt_op_bmm_ex(RtState *st, const RtSlot *a, const RtSlot *b,
