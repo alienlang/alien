@@ -2906,6 +2906,8 @@ static const char RT_CUDA_DIST_BF16_CAST_PTX[] =
     "  cvt.u64.u32 %rd0, %u4;\n"
     "  cvt.u64.u32 %rd1, %u5;\n"
     "  shr.u64 %rd2, %rd_n, 2;\n"
+    "  and.b64 %rd3, %rd_src, 15; and.b64 %rd4, %rd_dst, 7; or.b64 %rd3, %rd3, %rd4;\n"
+    "  setp.ne.u64 %p0, %rd3, 0; @%p0 mov.u64 %rd2, 0;\n"
     "L_V4:\n"
     "  setp.ge.u64 %p0, %rd0, %rd2;\n"
     "  @%p0 bra L_TAIL_INIT;\n"
@@ -2966,6 +2968,8 @@ static const char RT_CUDA_DIST_BF16_CAST_PTX[] =
     "  cvt.u64.u32 %rd0, %u4;\n"
     "  cvt.u64.u32 %rd1, %u5;\n"
     "  shr.u64 %rd2, %rd_n, 2;\n"
+    "  and.b64 %rd3, %rd_src, 7; and.b64 %rd4, %rd_dst, 15; or.b64 %rd3, %rd3, %rd4;\n"
+    "  setp.ne.u64 %p0, %rd3, 0; @%p0 mov.u64 %rd2, 0;\n"
     "L_V4:\n"
     "  setp.ge.u64 %p0, %rd0, %rd2;\n"
     "  @%p0 bra L_TAIL_INIT;\n"
@@ -3316,7 +3320,8 @@ static bool rt_nccl_comm_launch_cast(RtState *st, CUfunction fn, CUdeviceptr src
                                      uint64_t n, CUstream stream,
                                      char *errcode, char *errbuf, size_t errsz) {
     if (n == 0) return true;
-    uint64_t vec_n = (n + 3u) / 4u;
+    bool aligned16 = ((src | dst) & (CUdeviceptr)15) == 0;
+    uint64_t vec_n = aligned16 ? ((n + 3u) / 4u) : n;
     unsigned int threads = 256u;
     unsigned int blocks = (unsigned int)((vec_n + threads - 1u) / threads);
     if (blocks == 0u) blocks = 1u;
