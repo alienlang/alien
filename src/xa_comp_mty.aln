@@ -805,12 +805,27 @@
     ((null (cdr ts)) (cons (car ts) dyn))
     (t (let ((r (xa-gtyp-join2 (car ts) (nth 1 ts) dyn))) (xa-mty-join-raw (cons (car r) (cdr (cdr ts))) dflt (cdr r))))))
 
-;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type.
+;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
+;; must keep every obligation the member owes (`xa-mty-chk-widen`).
 (def xa-mty-clip (idxs ms term cx acc)
   (if (null idxs)
     (reverse acc)
     (let ((m (nth (car idxs) ms)))
-      (xa-mty-clip (cdr idxs) ms term cx (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m term) acc)))))
+      (xa-mty-clip (cdr idxs) ms term cx
+        (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m (xa-mty-chk-widen m term cx)) acc)))))
+
+;; Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
+;; `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
+;; (message 18) and a value owing a negative effect obligation would lose it; both are refused.
+(def xa-mty-chk-widen (m term cx)
+  (if (null m)
+    term
+    (let ((_nt (xa-nt-gchk-refined-in m term (nth 1 cx) (nth 0 cx))))
+      (if (and (xa-gtyp-eff-claim-neg-p m (nth 0 cx)) (null (xa-gtyp-eff-claim-neg-p term (nth 0 cx))))
+        (xa-mty-err cx
+          (cat "type pattern " (cat (xa-mty-fmt term cx) (cat " would widen " (cat (xa-mty-fmt m cx)
+            ", dropping the effect obligation it owes (match it at its own type)")))))
+        term))))
 
 ;; True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
 ;; arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
