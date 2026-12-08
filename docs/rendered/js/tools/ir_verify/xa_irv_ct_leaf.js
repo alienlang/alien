@@ -1971,6 +1971,9 @@ function xclX861b(code, p0, q, end, addr, pf, rex, b) {
     } else {
       return xclIns(n1, 9n, [(al_wrap((b - 88n)) | bx)], null, null, -1n, "pop");
     }
+  } else if (((!((pf & 1n) === 0n)) &&
+    (((b >= 112n) && (b < 128n)) || (b === 195n) || (b === 233n) || (b === 235n)))) {
+    return xclBad(n1, "operand-size prefixed near branch or return (vendor-dependent width)");
   } else if (((b >= 112n) && (b < 128n))) {
     if ((al_wrap((q + 1n)) >= end)) {
       return xclBad(0n, "truncated");
@@ -2061,6 +2064,8 @@ function xclX860f(code, p0, q, end, addr, pf, rex) {
       return xclIns(n1, 0n, [0n, 1n, 2n, 3n], [0n, 1n], null, -1n, "cpuid");
     } else if (((b === 1n) && (al_wrap((q + 1n)) < end) && (al_at(code, al_wrap((q + 1n))) === 208n))) {
       return xclIns(al_wrap((n1 + 1n)), 0n, [0n, 2n], [1n], null, -1n, "xgetbv");
+    } else if (((b >= 128n) && (b < 144n) && (!((pf & 1n) === 0n)))) {
+      return xclBad(n1, "operand-size prefixed near branch or return (vendor-dependent width)");
     } else if (((b >= 128n) && (b < 144n))) {
       if ((al_wrap((q + 5n)) > end)) {
         return xclBad(0n, "truncated");

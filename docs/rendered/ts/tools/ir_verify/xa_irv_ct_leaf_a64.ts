@@ -294,8 +294,8 @@ export function xclA64Dpr(w: bigint): unknown {
 }
 
 /**
- * Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
- * 3-source multiplies.
+ * Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+ * pointer authentication fails closed), 3-source multiplies.
  */
 export function xclA64Dpr2(w: bigint, rd: bigint, rn: bigint, rm: bigint): unknown {
   if (((w & 1608515584n) === 448790528n)) {
@@ -309,7 +309,9 @@ export function xclA64Dpr2(w: bigint, rd: bigint, rn: bigint, rm: bigint): unkno
     }
   } else if (((w & 1608515584n) === 1522532352n)) {
     const o = xclAb(w, 10n, 6n);
-    if ((o <= 3n)) {
+    if (((!(xclAb(w, 16n, 5n) === 0n)) || (xclAb(w, 29n, 1n) === 1n))) {
+      return xclBad(4n, "unmodeled 1-source (pointer authentication)");
+    } else if ((o <= 3n)) {
       return xclA4(xclAz(rd), xclAz(rn), "rbit/rev");
     } else if ((o <= 5n)) {
       return xclIns(4n, 13n, xclAz(rd), xclAz(rn), null, -1n, "clz/cls");
@@ -538,7 +540,7 @@ export function xclA64Simd(w: bigint): unknown {
 
 /**
  * Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
- * saba/uaba and fmla also read the destination.
+ * saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
  */
 export function xclA643same(w: bigint, rd: bigint, rn: bigint, rm: bigint): unknown {
   const o = xclAb(w, 11n, 5n);
@@ -550,7 +552,11 @@ export function xclA643same(w: bigint, rd: bigint, rn: bigint, rm: bigint): unkn
     return xclPub(4n, [rd], 0n, "eor zero");
   } else if (((o === 3n) && (u === 0n) && (sz === 2n) && (rn === rm))) {
     return xclIns(4n, 1n, [rd], [rn], null, -1n, "mov");
-  } else if ((((o === 3n) && (u === 1n) && (sz > 0n)) || (o === 15n) || (o === 18n) || (o === 25n))) {
+  } else if ((((o === 3n) && (u === 1n) && (sz > 0n)) ||
+    (o === 15n) ||
+    (o === 18n) ||
+    (o === 25n) ||
+    ((o === 29n) && (u === 0n)))) {
     return xclA4([rd], [rd, rn, rm], "simd 3-same acc");
   } else {
     return xclA4([rd], [rn, rm], "simd 3-same");
@@ -878,7 +884,28 @@ export function xclUnitCases(): unknown {
       "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
       null,
       "missing zeroization"
-    ]
+    ],
+    ["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", null, "pointer authentication"],
+    ["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", null, "pointer authentication"],
+    ["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", null, "secret left in v0"],
+    ["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""],
+    [
+      "aarch64",
+      "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+      null,
+      "secret left in v0"
+    ],
+    [
+      "aarch64",
+      "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+      null,
+      "secret left in v0"
+    ],
+    ["x86-64", "488b07 31c9 660f8500000000 c3", null, "operand-size prefixed"],
+    ["x86-64", "66eb00 c3", null, "operand-size prefixed"],
+    ["x86-64", "66c3", null, "operand-size prefixed"],
+    ["x86-64", "f3c3", true, ""],
+    ["x86-64", "31c9 480f8500000000 c3", true, ""]
   ];
 }
 

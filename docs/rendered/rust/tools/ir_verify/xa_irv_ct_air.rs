@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -238,6 +238,26 @@ pub fn xct_rs_add_unk(rs: Val) -> Val {
     map_put((if rs.is_none() { HashMap::new() } else { rs }), "unk", true)
 }
 
+/// Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+/// unattributed region for a stack address (the frame offset is lost).
+pub fn xct_mem_rs(v: Val) -> Val {
+    if xct_so(v).is_none() {
+        xct_rs(v)
+    } else {
+        xct_rs_add_unk(xct_rs(v))
+    }
+}
+
+/// Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+/// unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+pub fn xct_span_rs(rs: Val, off: i64) -> Val {
+    if (rs.is_none() || ((off & 7) == 0)) {
+        rs
+    } else {
+        xct_rs_add_unk(rs)
+    }
+}
+
 /// Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 pub fn xct_rs_join(a: Val, b: Val) -> Val {
     if (a.is_none() && b.is_none()) {
@@ -368,7 +388,7 @@ pub fn xct_and(a: Val, b: Val) -> Val {
         hz
     } else {
         (if al_truthy(&(nfx)) { nfx } else { (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }) })
-    }, xct_rs_union(xct_rs(a), xct_rs(b)), None);
+    }, xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None);
     if (al_truthy(&(xct_nn(a))) || al_truthy(&(xct_nn(b)))) {
         xct_with_nn(r)
     } else {
@@ -378,14 +398,14 @@ pub fn xct_and(a: Val, b: Val) -> Val {
 
 /// Bitwise or.
 pub fn xct_or(a: Val, b: Val) -> Val {
-    xct_mk(al_or(xct_s(a), || xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    xct_mk(al_or(xct_s(a), || xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
 }
 
 /// Bitwise xor.
 pub fn xct_xor(a: Val, b: Val) -> Val {
     let kz = ((xct_kz(a) & xct_kz(b)) | (xct_ko(a) & xct_ko(b)));
     let ko = ((xct_kz(a) & xct_ko(b)) | (xct_ko(a) & xct_kz(b)));
-    xct_mk(al_or(xct_s(a), || xct_s(b)), kz, ko, (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    xct_mk(al_or(xct_s(a), || xct_s(b)), kz, ko, (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
 }
 
 /// Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
@@ -463,7 +483,7 @@ pub fn xct_mul(a: Val, b: Val) -> Val {
     let za = xct_tz(a, 0);
     let zb = xct_tz(b, 0);
     let z = (if (al_wrap((za + zb)) > 16) { 16 } else { al_wrap((za + zb)) });
-    let rs = xct_rs_union(xct_rs(a), xct_rs(b));
+    let rs = xct_rs_union(xct_mem_rs(a), xct_mem_rs(b));
     if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) {
         xct_with_rs(xct_const((xct_ko(a) * xct_ko(b))), rs, None)
     } else {
@@ -490,7 +510,7 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
     } else if (al_truthy(&(xct_known_p(a))) && (k < 32) && xct_rs(a).is_none() && xct_so(a).is_none()) {
         xct_const(al_wrap((xct_ko(a) << (k & 63))))
     } else if (k >= 16) {
-        xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
+        xct_mk(xct_s(a), 65535, 0, None, None, xct_mem_rs(a), None)
     } else {
         let hz_nn = (if al_truthy(&(xct_hz(a))) { (xct_rs(a).is_none() && xct_so(a).is_none()) } else { None });
         let fx_nn = if (k <= 3) {
@@ -502,7 +522,7 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
         } else {
             None
         };
-        let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (if al_truthy(&(hz_nn)) { hz_nn } else { (if al_truthy(&(fx_nn)) { xct_sm(a) } else { None }) }), xct_rs(a), None);
+        let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (if al_truthy(&(hz_nn)) { hz_nn } else { (if al_truthy(&(fx_nn)) { xct_sm(a) } else { None }) }), xct_mem_rs(a), None);
         if (al_truthy(&(hz_nn)) || al_truthy(&(fx_nn))) {
             xct_with_nn(r)
         } else {
@@ -522,7 +542,7 @@ pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
             al_or(xct_hz(a), || (if al_truthy(&(arith_p)) { xct_fx(a) } else { None }))
         }
     );
-    let rs = xct_rs(a);
+    let rs = xct_mem_rs(a);
     if (k <= 0) {
         a
     } else if ((k >= 16) && al_truthy(&(xct_hz(a)))) {
@@ -540,14 +560,14 @@ pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
 
 /// Bitwise not.
 pub fn xct_not(a: Val) -> Val {
-    xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_rs(a), None)
+    xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_mem_rs(a), None)
 }
 
 /// A data-dependent scalar result of the given operands with no known bits.
 pub fn xct_data(avs: Vec<Val>) -> Val {
     let rs = xav_list_fold(
         (|acc, v| {
-            xct_rs_union(acc, xct_rs(v))
+            xct_rs_union(acc, xct_mem_rs(v))
         }),
         None,
         avs
@@ -562,7 +582,7 @@ pub fn xct_data(avs: Vec<Val>) -> Val {
 
 /// Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 pub fn xct_zext(a: Val, w: i64) -> Val {
-    let rs = xct_rs(a);
+    let rs = xct_mem_rs(a);
     if (w <= 1) {
         xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), true, true, rs, None)
     } else if (w <= 8) {
@@ -662,9 +682,14 @@ pub fn xct_viol(c: XaiCfgMap, msg: String) -> XaiCfgMap {
 
 /// Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
 /// and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+/// The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+/// while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+/// helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 pub fn xct_rg_get(c: XaiCfgMap, id: String) -> Val {
     let r = c.get("store").get(id);
-    if (!r.is_none()) {
+    if (id == "tcb") {
+        vec![true, true, None, "obj"]
+    } else if (!r.is_none()) {
         r
     } else if (id == "const") {
         vec![None, None, true, "obj"]
@@ -1025,60 +1050,61 @@ pub fn xct_tc_val_slot_p(off: i64) -> bool {
     (((off & 7) == 0) && (((off >= 232) && (off < 264)) || ((off >= 512) && (off < 8704))))
 }
 
-/// Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-/// written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-/// join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-/// holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+/// True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+/// belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+pub fn xct_tc_in_block_p(off: i64, w: i64) -> bool {
+    ((off >= 0) && (al_wrap((off + w)) <= 131072))
+}
+
+/// Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+/// secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+/// address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+/// and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+/// A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+/// the plain-data words it may also reach the TCB (xca-tc-p).
+pub fn xct_tc_init_av(off: i64) -> Val {
+    xct_mk(None, 0, 0, None, None, if al_truthy(&(xav_tc_clean_p(off, 8))) {
+        xct_unk_rs()
+    } else {
+        map_put(xct_unk_rs(), "tcb", true)
+    }, None)
+}
+
+/// Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+/// wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+/// the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+/// receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+/// the rounds converge, and records a violation: in the final round the map holds every store of the converged
+/// analysis, so such a read is a genuinely unwritten slot (fail closed).
 pub fn xct_tc_load(c: XaiCfgMap, off: i64, where_: String) -> Val {
     let v = c.get("gs").get(off);
     if (!v.is_none()) {
-        (c, v)
+        (c, xct_join(v, xct_tc_init_av(off)))
     } else if al_truthy(&(xct_tc_val_slot_p(off))) {
         (xct_viol(c, concat(where_, ": read of thread-context value slot ", off.to_string(), " that no analyzed code writes (fail closed)")), xct_mk(None, 7, 0, None, true, None, None))
     } else {
-        (c, xct_pub())
+        (c, xct_tc_init_av(off))
     }
 }
 
-/// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
-/// Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
-/// and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
-pub fn xct_tc_load_span_loop(c: XaiCfgMap, slots: Vec<Val>, where_: String, acc: Val) -> Val {
+/// Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+/// unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+pub fn xct_tc_load_span_loop(c: XaiCfgMap, slots: Vec<Val>, where_: String, s: Val, rs: Val) -> Val {
     if slots.is_none() {
-        (c, acc)
+        (c, s, rs)
     } else {
         let (c1, v) = xct_tc_load(c, head(slots), where_);
-        xct_tc_load_span_loop(c1, tail(slots), where_, (if acc.is_none() { v } else { xct_join(acc, v) }))
+        xct_tc_load_span_loop(c1, tail(slots), where_, (if al_truthy(&(s)) { s } else { (!xct_s(v).is_none()) }), xct_rs_union(rs, xct_mem_rs(v)))
     }
 }
 
+/// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+/// joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+/// slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+/// (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
 pub fn xct_tc_load_span(c: XaiCfgMap, off: i64, w: i64, where_: String) -> Val {
-    if (((off & 7) == 0) && (w == 8)) {
-        xct_tc_load(c, off, where_)
-    } else {
-        let (c1, v) = xct_tc_load_span_loop(c, xcb_span(off, w), where_, None);
-        (c1, xct_mk(xct_s(v), 0, 0, None, (w <= 4), None, None))
-    }
-}
-
-/// True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
-pub fn xct_tc_any_secret_p(c: XaiCfgMap) -> bool {
-    let r = c.get("store").get("tcb");
-    let gs = c.get("gs");
-    al_or(
-        c.get("unkst"),
-        || if ((!r.is_none()) && (!(al_or(al_at(r, 0), || al_at(r, 1))).is_none())) {
-            true
-        } else {
-            xav_list_any_p(
-                (|k| -> bool {
-                    let v = gs.get(k);
-                    ((!v.is_none()) && (!xct_s(v).is_none()))
-                }),
-                map_keys(gs)
-            )
-        }
-    )
+    let (c1, s, rs) = xct_tc_load_span_loop(c, xcb_span(off, w), where_, None, None);
+    (c1, xct_mk(s, 0, 0, None, (w <= 4), xct_span_rs(rs, off), None))
 }
 
 /// True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
@@ -1367,15 +1393,38 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         let c1 = xct_need_fixnum(xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_), a1, name, where_);
         (xct_rg_write_loop(c1, xct_base_ids(a0), 24, xct_s(a1), None), a0)
     } else {
-        let c1 = xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_);
-        let (ms, mfx) = xct_rg_read_meta(c1, xct_base_ids(a0));
-        let (cs, cfx) = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, true);
-        (xct_rg_put(if al_truthy(&(ms)) {
-            xct_viol(c1, concat(where_, ": secret buffer length passed to ", name, " (length-dependent copy)"))
-        } else {
-            c1
-        }, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        xct_rt_sbstr(c, name, a0, site, where_)
     }
+}
+
+/// CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+/// the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+/// consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+/// last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+/// (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+/// consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+pub fn xct_rt_sbstr(c: XaiCfgMap, name: String, a0: Val, site: String, where_: String) -> Val {
+    let c1 = xct_need_pub(c, a0, concat("buffer pointer passed to ", name), where_);
+    let ids = xct_base_ids(a0);
+    let fb = (name == "rt_fbip_strbuf_to_str");
+    let (ms, mfx) = xct_rg_read_meta(c1, ids);
+    let (cs, cfx) = xct_rg_read_loop(c1, ids, 24, None, true);
+    let c2 = if al_truthy(&(ms)) {
+        xct_viol(c1, concat(where_, ": secret buffer length passed to ", name, " (length-dependent copy)"))
+    } else {
+        c1
+    };
+    let c3 = if al_truthy(&(fb)) {
+        xct_rg_write_loop(xct_rg_write_loop(c2, ids, 8, ms, true), ids, 24, cs, None)
+    } else {
+        c2
+    };
+    let sv = xct_ptr_av(site, "str");
+    (xct_rg_put(c3, site, ms, cs, None, "str"), if al_truthy(&(fb)) {
+        xct_with_rs(sv, xct_rs_union(xct_rs(sv), xct_mem_rs(a0)), None)
+    } else {
+        sv
+    })
 }
 
 /// CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
@@ -1418,7 +1467,7 @@ pub fn xct_rt_strcopy(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, 
     let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
     let rs = xav_list_fold(
         (|acc, v| {
-            xct_rs_union(acc, xct_rs(v))
+            xct_rs_union(acc, xct_mem_rs(v))
         }),
         map_put(map_put(HashMap::new(), site, true), "const", true),
         srcs
@@ -2447,14 +2496,25 @@ pub fn xct_eval_store(c: XaiCfgMap, op: String, args: Vec<Val>) -> Val {
     }
 }
 
-/// Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
-/// secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
-pub fn xct_store_taint(c: XaiCfgMap, v: Val) -> bool {
+/// True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+/// control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+pub fn xct_reach_taint(c: XaiCfgMap, v: Val) -> bool {
     if (!xct_s(v).is_none()) {
         true
     } else {
         (if (!xct_rs(v).is_none()) { xct_reach_secret_p(c, v) } else { None })
     }
+}
+
+/// Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+/// reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+/// drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+/// stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
+pub fn xct_store_taint(c: XaiCfgMap, v: Val) -> bool {
+    al_or(
+        xct_reach_taint(c, v),
+        || ((!xct_so(v).is_none()) || ((!xct_rs(v).is_none()) && xct_rs(v).contains_key("tcb")))
+    )
 }
 
 /// Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while

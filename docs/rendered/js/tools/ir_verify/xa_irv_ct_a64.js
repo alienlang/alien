@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 75 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -295,7 +295,7 @@ function xcaWrap64(u) {
  * lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
  */
 function xcaKeepRs(r, a) {
-  const rs = ((xctSo(a) === null) ? xctRs(a) : xctRsAddUnk(xctRs(a)));
+  const rs = xctMemRs(a);
   if ((rs === null)) {
     return r;
   } else {
@@ -316,15 +316,18 @@ function xcaStepMovw(c, st, ins, idx) {
   return [c, xcaWz(st, d, r, xcbFresh(idx)), 0n, null];
 }
 
-/** Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. */
+/**
+ * Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+ * shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
+ */
 /** @param {string} kind @param {bigint} k */
 function xcaShiftAv(av, kind, k) {
   if ((k === 0n)) {
     return av;
   } else if ((al_truthy(xctKnownP(av)) && al_equal(kind, "lsl") && (al_wrap((k + 16n)) < 60n))) {
-    return xctWithRs(xctConst(al_wrap((xctKo(av) << (k & 63n)))), xctRs(av), null);
+    return xctWithRs(xctConst(al_wrap((xctKo(av) << (k & 63n)))), xctMemRs(av), null);
   } else if ((al_truthy(xctKnownP(av)) && (!(al_equal(kind, "lsl"))))) {
-    return xctWithRs(xctConst((xctKo(av) >> (k & 63n))), xctRs(av), null);
+    return xctWithRs(xctConst((xctKo(av) >> (k & 63n))), xctMemRs(av), null);
   } else if (al_equal(kind, "lsl")) {
     return xctShlK(av, k);
   } else if (al_equal(kind, "lsr")) {
@@ -539,10 +542,13 @@ function xcaStepBfm(c, st, ins, idx) {
   ), 0n, null];
 }
 
-/** Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60. */
+/**
+ * Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+ * loses its offset (xct-mem-rs).
+ */
 /** @param {bigint} w */
 function xcaUbfx(a, w) {
-  const r = ((w <= 16n) ? xctAnd(a, xctConst(al_wrap((al_wrap((1n << (w & 63n))) - 1n)))) : xctMk(xctS(a), xctKz(a), xctKo(a), null, al_bool((w <= 60n)), xctRs(a), null));
+  const r = ((w <= 16n) ? xctAnd(a, xctConst(al_wrap((al_wrap((1n << (w & 63n))) - 1n)))) : xctMk(xctS(a), xctKz(a), xctKo(a), null, al_bool((w <= 60n)), xctMemRs(a), null));
   return xctWithNn(r);
 }
 
@@ -865,8 +871,9 @@ function xcaLd(c, st, idx, dst, b, ix, disp, w, signedP, vn) {
 }
 
 /**
- * An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
- * stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+ * An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+ * (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+ * stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
  */
 /** @param {XaiCfgMap} c */
 function xcaTcRegionJoin(c, v) {
@@ -887,45 +894,22 @@ function xcaTcP(b) {
 }
 
 /**
- * Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
- * block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
- * of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
- * slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+ * Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+ * (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+ * secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+ * value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+ * as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+ * and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
  */
 /** @param {XaiCfgMap} c @param {bigint} idx @param {bigint} b @param {bigint} ix @param {bigint} disp @param {bigint} w */
 function xcaSt(c, st, idx, b, ix, disp, w, v) {
   const base = xcbReg(st, b);
   const tco = ((ix < 0n) ? xcaTcOff(base, disp) : null);
   const tcP = al_or(xcaTcP(base), () => ((ix >= 0n) ? xcaTcP(xcbReg(st, ix)) : null));
-  const fixOk = (
-    (!(tco === null))
-      ? (
-        (w === 8n)
-          ? al_or(
-            xctTcFixSlotP(tco, v),
-            () => (al_truthy(xctTcValSlotP(tco)) ? al_bool((!al_truthy(xctS(v)))) : null)
-          )
-          : null
-      )
-      : null
-  );
-  const c1 = (
-    (al_truthy(tcP) &&
-      (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))) &&
-      (!al_truthy(fixOk)))
-      ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
-      : c
-  );
+  const c1 = (al_truthy(tcP) ? xcbTcStoreCheck(c, tco, w, v, xcbWhere(c, idx)) : c);
   if ((!(tco === null))) {
     const c2 = xcbAddrCheck(c1, st, b, ix, idx);
-    const c3 = xavListFold(
-      ((acc, s) => {
-        return mapPut(acc, "gs", mapPut((acc.get("gs") ?? null), s, xctJoin(((acc.get("gs") ?? null).get(s) ?? null), v)));
-      }),
-      c2,
-      xcbSpan(tco, w)
-    );
-    return [c3, ((((tco & 7n) === 0n) && (w === 8n)) ? xcbTcPathStore(st, tco, v) : xcbDropTc(st)), 0n, null];
+    return [xcbTcGsStore(c2, tco, w, v), xcbTcStorePath(st, tco, w, v), 0n, null];
   } else {
     const [c2, st2] = xcbStore(c1, st, b, ix, disp, w, v, idx);
     return [c2, (al_truthy(tcP) ? xcbDropTc(st2) : st2), 0n, null];
@@ -1304,13 +1288,18 @@ function xcaClobber(st, k) {
 /** Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist). */
 /** @param {XaiCfgMap} c @param {string} name @param {bigint} idx */
 function xcaRtCall(c, st, name, idx) {
-  const [c2, r, handled] = xctRtApply(c, name, xcaArgAvs(st), ((c.get("fn") ?? null) + "@" + al_str(idx)), xcbWhere(c, idx));
+  const where = xcbWhere(c, idx);
+  const args = xcaArgAvs(st);
+  const site = ((c.get("fn") ?? null) + "@" + al_str(idx));
+  const [c2, r, handled] = xctRtApply(c, name, args, site, where);
   if ((!al_truthy(handled))) {
-    return [xctViol(c2, (xcbWhere(c, idx) + ": call to unaudited runtime helper " + name + " (fail closed)")), null];
+    return [xctViol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), null];
   } else if ((r === null)) {
     return [c2, null];
   } else {
-    return [c2, xcbDropTc(xcbSetFlags(xcbSet(xcbSet(xcaClobber(st, 0n), 0n, r), 30n, xctPub()), true, null))];
+    const [c3, st3] = xcbRtUnkWrite(c2, xcaClobber(st, 0n), name, args, where);
+    const [c4, st4, r4] = xcbRtConsume(c3, st3, name, args, r, site, where);
+    return [c4, xcbDropTcWords(xcbSetFlags(xcbSet(xcbSet(st4, 0n, r4), 30n, xctPub()), true, null))];
   }
 }
 
@@ -1526,9 +1515,24 @@ function xcaStepJmp(c, st, ins, idx) {
   }
 }
 
-/** Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed. */
+/**
+ * Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+ * does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+ * writes it), so a helper called after a rewrite would read and write thread state the model never sees.
+ */
 /** @param {XaiCfgMap} c @param {bigint} idx */
 function xcaStep(c, st, ins, idx) {
+  const [c2, st2, ctl, tgt] = xcaStepOp(c, st, ins, idx);
+  if (((st2 === null) || al_truthy(xctSameP(xcbReg(st, 28n), xcbReg(st2, 28n))))) {
+    return [c2, st2, ctl, tgt];
+  } else {
+    return [xctViol(c2, (xcbWhere(c, idx) + ": write to the TCB register x28 (fail closed)")), st2, ctl, tgt];
+  }
+}
+
+/** Per-opcode dispatch of xca-step. */
+/** @param {XaiCfgMap} c @param {bigint} idx */
+function xcaStepOp(c, st, ins, idx) {
   const op = (pairp(ins) ? head(ins) : null);
   if ((!symbolp(op))) {
     return [xctViol(c, (xcbWhere(c, idx) + ": malformed AArch64 MIR instruction")), st, 3n, null];
@@ -1984,7 +1988,8 @@ function xcaSimdOpP(op) {
 
 /**
  * Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
- * parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+ * parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+ * "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
  */
 /** @param {readonly unknown[]} avs */
 function xcaEntryState(avs, ps) {
@@ -1997,7 +2002,7 @@ function xcaEntryState(avs, ps) {
     avs
   );
   return [
-    mapPut(mapPut(mapPut(regs2, 27n, xctHpEntryAv()), 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)),
+    mapPut(mapPut(mapPut(mapPut(mapPut(regs2, 27n, xctHpEntryAv()), 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)), "tcself", xcaTcAv()), "sbfree", xcbSbfree0()),
     [null, null, null],
     new Map(),
     new Map()
