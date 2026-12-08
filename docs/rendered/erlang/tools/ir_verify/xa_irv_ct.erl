@@ -517,10 +517,38 @@ xcb_store(C, St, B, Ix, Disp, W, V, Idx) ->
         end;
         false -> case (not (So =:= nil orelse So =:= [])) of
             true -> {values, xct_viol(C1, (xcb_where(C, Idx) ++ ": indexed stack store (unmodeled, fail closed)")), St};
-            false -> Ids = xct_base_ids(Base),
+            false -> TcP = case xca_tc_p(Base) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Ix >= 0) of true -> xca_tc_p(xcb_reg(St, Ix)); false -> nil end
+            end,
+            Tco = case (al_truthy(TcP) andalso (Ix < 0)) of
+                true -> xca_tc_off(Base, Disp);
+                false -> nil
+            end,
+            FixOk = case (not (Tco =:= nil orelse Tco =:= [])) of
+                true ->
+                    case (W =:= 8) of
+                        true ->
+                            case xct_tc_fix_slot_p(Tco, V) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case al_truthy(xct_tc_val_slot_p(Tco)) of true -> (not al_truthy(xct_s(V))); false -> nil end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            C1b = case (al_truthy(TcP) andalso
+                (al_truthy(xct_s(V)) orelse al_truthy(xct_store_taint(C1, V))) andalso
+                (not al_truthy(FixOk))) of
+                true -> xct_viol(C1, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
+                false -> C1
+            end,
+            Ids = xct_base_ids(Base),
             Unk = xav_list_any_p(fun(Id) -> (Id =:= "unk") end, Ids),
             C2 = xct_heap_store(
-                C1,
+                C1b,
                 Ids,
                 xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
                 case (Ix < 0) of
@@ -528,12 +556,23 @@ xcb_store(C, St, B, Ix, Disp, W, V, Idx) ->
                     false -> 0
                 end,
                 V,
-                xct_store_taint(C1, V),
+                xct_store_taint(C1b, V),
                 case (W =:= 8) of true -> xct_fx(V); false -> nil end
             ),
+            C3 = case (not (Tco =:= nil orelse Tco =:= [])) of
+                true -> al_put(C2, "gs", al_put(maps:get("gs", C2, nil), Tco, xct_join(maps:get(Tco, maps:get("gs", C2, nil), nil), V)));
+                false -> C2
+            end,
+            St1 = case ((not (Tco =:= nil orelse Tco =:= [])) andalso (W =:= 8)) of
+                true -> xcb_tc_path_store(St, Tco, V);
+                false -> case al_truthy(TcP) of
+                    true -> xcb_drop_tc(St);
+                    false -> St
+                end
+            end,
             case al_truthy(Unk) of
-                true -> xcb_unk_store(C2, St, V);
-                false -> {values, C2, St}
+                true -> xcb_unk_store(C3, St1, V);
+                false -> {values, C3, St1}
             end
         end
     end.
@@ -1606,8 +1645,21 @@ xcb_drop_tc(St) ->
 xcb_step_global(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     case (Op =:= 70) of
-        true -> {values, C1, V} = xcb_tc_path_load(C, St, al_nth(2, Ins), xcb_where(C, Idx)),
-        {values, C1, xcb_set_vn(St, al_nth(1, Ins), V, xcb_fresh(Idx)), 0, nil};
+        true -> case (al_nth(2, Ins) =:= 0) of
+            true ->
+                {values, C, xcb_set_vn(
+    St,
+    al_nth(1, Ins),
+    case al_truthy(maps:get("unkst", C, nil)) of
+        true -> xca_tc_region_join(C, xca_tc_av());
+        false -> xca_tc_av()
+    end,
+    xcb_fresh(Idx)
+), 0, nil};
+            false ->
+                {values, C1, V} = xcb_tc_path_load(C, St, al_nth(2, Ins), xcb_where(C, Idx)),
+                {values, C1, xcb_set_vn(St, al_nth(1, Ins), xca_tc_region_join(C1, V), xcb_fresh(Idx)), 0, nil}
+        end;
         false -> case (Op =:= 71) of
             true -> V_1 = xcb_reg(St, al_nth(2, Ins)),
             C1_1 = case (al_truthy(xct_s(V_1)) andalso (not al_truthy(xct_tc_fix_slot_p(al_nth(1, Ins), V_1)))) of

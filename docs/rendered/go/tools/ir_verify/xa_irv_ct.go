@@ -674,6 +674,30 @@ func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any
 	} else if (!(so == nil)) {
 		return alValues(xctViol(c1, alCat(xcbWhere(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
 	} else {
+		tcP := alOr(
+			xcaTcP(base),
+			func() any {
+				return alAnd((ix >= 0), func() any { return xcaTcP(xcbReg(st, ix)) })
+			},
+		)
+		tco := func() any { if (alTruthy(tcP) && (ix < 0)) { return xcaTcOff(base, disp) }; return nil }()
+		fixOk := alAnd(
+			(!(tco == nil)),
+			func() any {
+				return alAnd(
+					(w == 8),
+					func() any {
+						return alOr(
+							xctTcFixSlotP(tco, v),
+							func() any {
+								return alAnd(xctTcValSlotP(tco), func() any { return (!alTruthy(xctS(v))) })
+							},
+						)
+					},
+				)
+			},
+		)
+		c1b := func() any { if (alTruthy(tcP) && (alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c1, v))) && (!alTruthy(fixOk))) { return xctViol(c1, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c1 }()
 		ids := xctBaseIds(base)
 		unk := xavListAnyP(
 			func(id string) bool {
@@ -682,18 +706,28 @@ func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any
 			ids,
 		)
 		c2 := xctHeapStore(
-			c1,
+			c1b,
 			ids,
 			xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w),
 			func() any { if (ix < 0) { return w }; return 0 }(),
 			v,
-			xctStoreTaint(c1, v),
+			xctStoreTaint(c1b, v),
 			alAnd((w == 8), func() any { return xctFx(v) }),
 		)
+		c3 := func() any { if (!(tco == nil)) { return alPut(c2, "gs", alPut(alGet(c2, "gs"), tco, xctJoin(alGet(alGet(c2, "gs"), tco), v))) }; return c2 }()
+		st1 := func() any {
+			if ((!(tco == nil)) && (w == 8)) {
+				return xcbTcPathStore(st, tco, v)
+			} else if alTruthy(tcP) {
+				return xcbDropTc(st)
+			} else {
+				return st
+			}
+		}()
 		if alTruthy(unk) {
-			return xcbUnkStore(c2, st, v)
+			return xcbUnkStore(c3, st1, v)
 		} else {
-			return alValues(c2, st)
+			return alValues(c3, st1)
 		}
 	}
 }
@@ -1565,8 +1599,17 @@ func xcbDropTc(st any) any {
 func xcbStepGlobal(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	if (op == 70) {
-		c1, v := xcbTcPathLoad(c, st, nth(2, ins), xcbWhere(c, idx))
-		return alValues(c1, xcbSetVn(st, nth(1, ins), v, xcbFresh(idx)), 0, nil)
+		if (nth(2, ins) == 0) {
+			return alValues(c, xcbSetVn(
+				st,
+				nth(1, ins),
+				func() any { if alTruthy(alGet(c, "unkst")) { return xcaTcRegionJoin(c, xcaTcAv()) }; return xcaTcAv() }(),
+				xcbFresh(idx),
+			), 0, nil)
+		} else {
+			c1, v := xcbTcPathLoad(c, st, nth(2, ins), xcbWhere(c, idx))
+			return alValues(c1, xcbSetVn(st, nth(1, ins), xcaTcRegionJoin(c1, v), xcbFresh(idx)), 0, nil)
+		}
 	} else if (op == 71) {
 		v := xcbReg(st, nth(2, ins))
 		c1 := func() any { if (alTruthy(xctS(v)) && (!(alTruthy(xctTcFixSlotP(nth(1, ins), v))))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()

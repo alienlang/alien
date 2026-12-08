@@ -492,6 +492,27 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
     } else if (!so.is_none()) {
         (xct_viol(c1, concat(xcb_where(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
     } else {
+        let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
+        let tco = (if (al_truthy(&(tc_p)) && (ix < 0)) { xca_tc_off(base, disp) } else { None });
+        let fix_ok = if (!tco.is_none()) {
+            if (w == 8) {
+                al_or(
+                    xct_tc_fix_slot_p(tco, v),
+                    || (if al_truthy(&(xct_tc_val_slot_p(tco))) { (!al_truthy(&(xct_s(v)))) } else { None })
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let c1b = if (al_truthy(&(tc_p)) &&
+                (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c1, v)))) &&
+                (!al_truthy(&(fix_ok)))) {
+            xct_viol(c1, concat(xcb_where(c, idx), ": secret store into the thread control block"))
+        } else {
+            c1
+        };
         let ids = xct_base_ids(base);
         let unk = xav_list_any_p(
             (|id: String| -> bool {
@@ -500,18 +521,24 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
             ids
         );
         let c2 = xct_heap_store(
-            c1,
+            c1b,
             ids,
             xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w),
             (if (ix < 0) { w } else { 0 }),
             v,
-            xct_store_taint(c1, v),
+            xct_store_taint(c1b, v),
             (if (w == 8) { xct_fx(v) } else { None })
         );
-        if al_truthy(&(unk)) {
-            xcb_unk_store(c2, st, v)
+        let c3 = if (!tco.is_none()) {
+            map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v)))
         } else {
-            (c2, st)
+            c2
+        };
+        let st1 = (if ((!tco.is_none()) && (w == 8)) { xcb_tc_path_store(st, tco, v) } else { (if al_truthy(&(tc_p)) { xcb_drop_tc(st) } else { st }) });
+        if al_truthy(&(unk)) {
+            xcb_unk_store(c3, st1, v)
+        } else {
+            (c3, st1)
         }
     }
 }
@@ -1232,8 +1259,12 @@ pub fn xcb_drop_tc(st: Val) -> Val {
 pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     if (op == 70) {
-        let (c1, v) = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx));
-        (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
+        if (nth(2, ins) == 0) {
+            (c, xcb_set_vn(st, nth(1, ins), (if al_truthy(&(c.get("unkst"))) { xca_tc_region_join(c, xca_tc_av()) } else { xca_tc_av() }), xcb_fresh(idx)), 0, None)
+        } else {
+            let (c1, v) = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx));
+            (c1, xcb_set_vn(st, nth(1, ins), xca_tc_region_join(c1, v), xcb_fresh(idx)), 0, None)
+        }
     } else if (op == 71) {
         let v = xcb_reg(st, nth(2, ins));
         let c1 = if (al_truthy(&(xct_s(v))) && (!(al_truthy(&(xct_tc_fix_slot_p(nth(1, ins), v)))))) {

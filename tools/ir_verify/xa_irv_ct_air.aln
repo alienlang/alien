@@ -376,12 +376,16 @@
     ((has (get c "vseen") msg) c)
     (t (put (put c "vseen" (put (get c "vseen") msg t)) "viol" (cons msg (get c "viol"))))))
 
-;; Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+;; Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+;; and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
 (def xct-rg-get ((c xai-cfg-map) (id str))
   (let ((r (get (get c "store") id)))
     (cond
       ((not (null r)) r)
-      ((or (equal id "const") (xav-str-starts-with-p id "g:")) (vec nil nil t "obj"))
+      ((equal id "const") (vec nil nil t "obj"))
+      ((and (xav-str-starts-with-p id "g:")
+            (or (xct-const-cell-p (sub id 2 (len id))) (not (get c "unkst"))))
+       (vec nil nil t "obj"))
       (t (vec t t nil "obj")))))
 
 ;; Weakly join a region record into the store, flagging a store change.
@@ -496,7 +500,11 @@
                      ((equal id "hp") (xct-hp-join-all c s fx))
                      (t c)))
            (c2 (cond
-                 ((equal id "unk") (xct-rg-write-all c1 (map-keys (get c1 "store")) s fx))
+                 ((equal id "unk")
+                  (let ((cu (xct-rg-write-all c1 (map-keys (get c1 "store")) s fx)))
+                    (if (and s (not (get cu "unkst")))
+                      (put (put cu "unkst" t) "sver" (fx+ (get-or cu "sver" 0) 1))
+                      cu)))
                  ((fx= k 0) (xct-rg-put c1 id s nil t (at r 3)))
                  ((fx= k 1) (xct-rg-put c1 id nil s fx (at r 3)))
                  (t (xct-rg-put c1 id s s fx (at r 3))))))
