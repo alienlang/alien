@@ -428,6 +428,11 @@
   ;; Absolute distance between bounded coordinates, for scalar detent comparisons.
   (def- distance ((a i64) (b i64)) -> i64 (fx- (max2 a b) (min2 a b)))
 
+  ;; Travel of a clamped Q4/s velocity over the 180 ms release projection, truncated toward zero like the C11
+  ;; companion (`fx/` floors), so an upward and a downward fling of the same speed project the same distance.
+  (def- fling ((v i64)) -> i64
+    (let ((p (fx* v 180))) (if (fx< p 0) (fx- 0 (fx/ (fx- 0 p) 1000)) (fx/ p 1000))))
+
   ;; Keep the current detent on ties (including detents merged by a large keyboard inset).
   (def- sheet-nearest ((y i64) (h i64) (kb i64) (peek i64) (top i64) (dismiss bool)
                        (i i64) (best i64) (dist i64)) -> i64
@@ -449,7 +454,7 @@
         ((eq event 'drag) (gesture kind (clamp y low high)))
         ((eq event 'release)
          (let* ((v (clamp velocity -2147483647 2147483647))
-                (projected (clamp (fx+ (clamp y low high) (fx/ (fx* v 180) 1000)) low high))
+                (projected (clamp (fx+ (clamp y low high) (fling v)) low high))
                 (next (sheet-nearest projected h kb peek top (and dismiss (fx= kb 0)) 0 kind (distance projected anchor))))
            (gesture next (sheet-anchor next h kb peek top))))
         ((or (eq event 'cancel) (eq event 'insets)) (gesture kind anchor))
