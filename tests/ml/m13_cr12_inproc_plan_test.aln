@@ -52,11 +52,15 @@
       ((not (null cl)) cl)
       (t ""))))
 
-;; Finds a sanitizer-capable clang (or gcc) compiler on PATH.
+;; Finds a sanitizer-capable compiler (ALIEN_SANITIZER_CC, ALIEN_ML_SAN_CC, then clang / gcc on PATH).
 (def- find-asan-cc ((tmp str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c1 (sh/which "clang"))
+  (let* ((e1 (sh/getenv "ALIEN_SANITIZER_CC"))
+         (e2 (sh/getenv "ALIEN_ML_SAN_CC"))
+         (c1 (sh/which "clang"))
          (c2 (sh/which "gcc"))
-         (cands (append (if (null c1) nil (list c1)) (if (null c2) nil (list c2)))))
+         (cands (append (if (and (stringp e1) (fx> (len e1) 0)) (list e1) nil)
+                        (append (if (and (stringp e2) (fx> (len e2) 0)) (list e2) nil)
+                                (append (if (null c1) nil (list c1)) (if (null c2) nil (list c2)))))))
     (probe-asan-cc cands tmp)))
 
 ;; Returns the first candidate that compiles and runs a trivial ASan+UBSan binary.
@@ -409,6 +413,14 @@
       "         (_cm2a (chk \"m2 short reuse handles rejected\" (eq (car m2-err1) 'err)))"
       "         (m2-err2 (g/ffi-gpu-plan-run-repeat! ctx pid 2 (list ha hb) 2 nil nil 1 (g/ffi-plan-flag-reuse-outs)))"
       "         (_cm2b (chk \"m2 short reuse repeat rejected\" (eq (car m2-err2) 'err)))"
+      "         (tr-err1 (g/ffi-gpu-plan-run-repeat! ctx pid 4294967297 (list ha hb) 2 nil nil 1 0))"
+      "         (_ctr1 (chk \"n-steps > 1000000 rejected (no i32 wrap)\" (eq (car tr-err1) 'err)))"
+      "         (tr-err2 (g/ffi-gpu-plan-run-handles! ctx pid (list ha hb) nil 1 4294967296))"
+      "         (_ctr2 (chk \"handles flags > 7 rejected (no u32 wrap)\" (eq (car tr-err2) 'err)))"
+      "         (tr-err3 (g/ffi-gpu-plan-run-repeat! ctx pid 1 (list ha hb) 2 nil nil 1 4294967296))"
+      "         (_ctr3 (chk \"repeat flags > 7 rejected (no u32 wrap)\" (eq (car tr-err3) 'err)))"
+      "         (tr-err4 (g/ffi-gpu-plan-sync-io! ctx pid (list ha hb) nil nil nil nil nil 1 4294967296))"
+      "         (_ctr4 (chk \"sync-io flags > 7 rejected (no u32 wrap)\" (eq (car tr-err4) 'err)))"
       "         (outs2 (ok \"og-inproc\" (og/optim-guard-run-inproc! (lambda ((p i64) (ns i64) (tab (list i64)) (ni i64) (ps bool) (ru (list i64)) (mo i64) (fl i64)) (g/ffi-gpu-plan-run-repeat! ctx p ns tab ni ps ru mo fl)) pid 3 (list ha hb hb hb ha ha) 2 t (list ho) 1)))"
       "         (_c2 (chk \"og reuse\" (fx= (car outs2) ho)))"
       "         (pin-in (ok \"pin-in\" (g/ffi-gpu-pinned-alloc ctx 16)))"
