@@ -1,0 +1,144 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Wave-T24 Track 3: small constant-length vec-append / vec-sub / vec-take / vec-drop / vec-tail inline fast path
+;; parity across all six families, odd padding lengths, GC64K, arenas, single evaluation, and dynamic error traps.
+
+;; Opaque identity preventing static knowledge for dynamic negative tests.
+(def hide (x) x)
+
+;; Captures a runtime error message under xa-try.
+(def err-msg (f) !try (at (xa-try f) 1))
+
+;; Small constant-length f64-vec append matching robo_spatial/join3.
+(def join3 ((a (f64-vec 3)) (b (f64-vec 3))) -> (f64-vec 6) (vec-append a b))
+
+;; Small constant-length f64-vec slice matching robo_spatial/body-pose.
+(def body-pose ((b (f64-vec 25))) -> (f64-vec 12) (vec-sub b 0 12))
+
+;; Small constant-length f64-vec slice matching robo_spatial/body-inertia.
+(def body-ic ((b (f64-vec 25))) -> (f64-vec 9) (vec-sub b 16 25))
+
+;; Appends two 4-lane i64-vecs including full signed 64-bit extremes.
+(def- app-i64 ((a (i64-vec 4)) (b (i64-vec 4))) -> (i64-vec 8) (vec-append a b))
+
+;; Appends odd-length f32-vecs to check trailing 4-byte zero padding parity.
+(def- app-f32 ((a (f32-vec 3)) (b (f32-vec 2))) -> (f32-vec 5) (vec-append a b))
+
+;; Appends odd-length i32-vecs to check trailing 4-byte zero padding parity.
+(def- app-i32 ((a (i32-vec 1)) (b (i32-vec 2))) -> (i32-vec 3) (vec-append a b))
+
+;; Appends unaligned-length u8-vecs to check trailing byte zero padding parity.
+(def- app-u8 ((a (u8-vec 3)) (b (u8-vec 2))) -> (u8-vec 5) (vec-append a b))
+
+;; Appends boxed vectors holding heap pairs to exercise GC64K rooting across h.vec.new.
+(def- app-box ((a (vec (list i64) 3)) (b (vec (list i64) 3))) -> (vec (list i64) 6) (vec-append a b))
+
+;; Exercises vec-sub, vec-take, vec-drop, vec-tail and empty slices on a 6-lane f64-vec.
+(def- slice-f64 ((v (f64-vec 6))) -> (list any)
+  (list (vec-sub v 1 4) (vec-take v 3) (vec-drop v 3) (vec-tail v) (vec-sub v 3 3) (vec-take v 0) (vec-drop v 6)))
+
+;; Exercises boxed vec-sub, vec-take, vec-drop and vec-tail.
+(def- slice-box ((v (vec (list i64) 6))) -> (list any)
+  (list (vec-sub v 1 4) (vec-take v 2) (vec-drop v 4) (vec-tail v) (vec-sub v 2 2)))
+
+;; Emits a marker byte once and returns a 3-lane f64-vec to verify single evaluation.
+(def- mk-mark ((tag str) (x f64)) -> (f64-vec 3) !io
+  (write-stdout tag)
+  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 x) 1 (f64+ x 1.0)) 2 (f64+ x 2.0)))
+
+;; Verifies single evaluation of operands in vec-append, vec-sub, vec-take, vec-drop and vec-tail.
+(def- single-eval-check () -> (list any) !io
+  (let ((a (vec-append (mk-mark "A" 1.0) (mk-mark "B" 4.0)))
+        (s (vec-sub (mk-mark "S" 10.0) 1 3))
+        (tk (vec-take (mk-mark "T" 20.0) 2))
+        (dr (vec-drop (mk-mark "D" 30.0) 1))
+        (tl (vec-tail (mk-mark "L" 40.0))))
+    (list (f64-vec-ref a 0) (f64-vec-ref a 5) (f64-vec-ref s 1) (f64-vec-ref tk 0) (f64-vec-ref dr 1) (f64-vec-ref tl 1))))
+
+;; Allocates short-lived pairs to force minor collections under GC64K.
+(def- churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (len (list k k k k))))))
+
+;; Ensures an if-guard proof never leaks into the else arm or past the if join.
+(def- scope-guard-check (x y) !try
+  (let* ((a (if (and (f64-vecp x) (fx= (f64-vec-len x) 3))
+              (f64-vec-len (vec-append x (f64-vec-make 3 1.0)))
+              (err-msg (lambda () (vec-append x y)))))
+         (b (err-msg (lambda () (vec-append x y)))))
+    (list a b)))
+
+;; Raw f64 struct used to confirm plain-vec guards never admit subtag-120 structs.
+(struct RawPt (x f64) (y f64) (z f64))
+
+;; Exercises AArch64 >255 byte offset (11 + 800 = 811) via vec-drop on a 110-lane f64-vec.
+(def- drop-far ((v (f64-vec 110))) -> (f64-vec 10) (vec-drop v 100))
+
+;; Exercises unaligned byte-offset 8/4-byte copies on u8-vec and the 16-element packed slice cap.
+(def- slice-u8-unaligned ((v (u8-vec 20))) -> (list any)
+  (list (vec-sub v 3 15) (vec-sub v 1 17)))
+
+;; Exercises the 12-element boxed append cap and out-of-range slice on a proven vector.
+(def- cap12-and-oob ((a (vec i64 6)) (b (vec i64 6)) (f3 (f64-vec 3))) -> (list any) !try
+  (list (len (vec-append a b)) (err-msg (lambda () (vec-sub f3 0 4)))))
+
+;; Runs all parity, GC64K, arena, single-eval and negative error checks.
+(def main () (!io !try)
+  (let* ((a3 (f64-vec-from-list (list 1.0 2.0 3.0)))
+         (b3 (f64-vec-from-list (list 4.0 5.0 6.0)))
+         (j6 (join3 a3 b3))
+         (b25 (f64-vec-from-list
+                (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0
+                      13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)))
+         (bp (body-pose b25))
+         (bi (body-ic b25))
+         (i64r (app-i64 (i64-vec-from-list (list -9223372036854775807 -1 0 1))
+                        (i64-vec-from-list (list 2 3 4 9223372036854775807))))
+         (f32r (app-f32 (f32-vec-from-list (list 1.5 -2.5 3.5)) (f32-vec-from-list (list 4.5 -5.5))))
+         (i32r (app-i32 (i32-vec-from-list (list -2147483648)) (i32-vec-from-list (list 0 2147483647))))
+         (u8r (app-u8 (u8-vec-from-list (list 0 127 255)) (u8-vec-from-list (list 1 254))))
+         (bx0 (vec (list 1 2) (list 3 4) (list 5 6)))
+         (bx1 (vec (list 7 8) (list 9 10) (list 11 12)))
+         (bxr (app-box bx0 bx1))
+         (bxs (slice-box bxr))
+         (_c (churn 20000 0))
+         (sf (slice-f64 j6))
+         (ar (with-arena (f64+ (f64-vec-ref (join3 a3 b3) 5) (f64-vec-ref (body-pose b25) 11))))
+         (se (single-eval-check))
+         (sc (scope-guard-check (hide (i64-vec-make 3 7)) (hide a3)))
+         (sc2 (scope-guard-check (hide a3) (hide (i64-vec-make 3 7))))
+         (df (drop-far (f64-vec-set (f64-vec-make 110 2.0) 109 99.5)))
+         (u20 (u8-vec-from-list (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)))
+         (su (slice-u8-unaligned u20))
+         (c12 (cap12-and-oob (vec 1 2 3 4 5 6) (vec 7 8 9 10 11 12) a3))
+         (e1 (err-msg (lambda () (join3 (hide (i64-vec-make 3 0)) (hide b3)))))
+         (e2 (err-msg (lambda () (join3 (hide (f64-vec-make 2 0.0)) (hide b3)))))
+         (e3 (err-msg (lambda () (body-pose (hide (f64-vec-make 12 0.0))))))
+         (e4 (err-msg (lambda () (vec-append (hide (make-rawpt 1.0 2.0 3.0)) (hide (vec 1 2 3))))))
+         (e5 (err-msg (lambda () (vec-sub (hide a3) 0 4))))
+         (e6 (err-msg (lambda () (vec-take (hide a3) 4))))
+         (e7 (err-msg (lambda () (vec-drop (hide a3) -1))))
+         (e8 (err-msg (lambda () (vec-tail (hide (f64-vec-make 0 0.0)))))))
+    (list
+      (equal j6 (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+      (equal bp (f64-vec-from-list (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0)))
+      (equal bi (f64-vec-from-list (list 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)))
+      (equal i64r (i64-vec-from-list (list -9223372036854775807 -1 0 1 2 3 4 9223372036854775807)))
+      (equal f32r (f32-vec-from-list (list 1.5 -2.5 3.5 4.5 -5.5)))
+      (equal i32r (i32-vec-from-list (list -2147483648 0 2147483647)))
+      (equal u8r (u8-vec-from-list (list 0 127 255 1 254)))
+      (equal bxr (vec (list 1 2) (list 3 4) (list 5 6) (list 7 8) (list 9 10) (list 11 12)))
+      (equal (nth 0 sf) (f64-vec-from-list (list 2.0 3.0 4.0)))
+      (equal (nth 1 sf) a3)
+      (equal (nth 2 sf) b3)
+      (equal (nth 3 sf) (f64-vec-from-list (list 2.0 3.0 4.0 5.0 6.0)))
+      (f64-vec-len (nth 4 sf))
+      (f64-vec-len (nth 5 sf))
+      (f64-vec-len (nth 6 sf))
+      (equal (nth 0 bxs) (vec (list 3 4) (list 5 6) (list 7 8)))
+      (equal (nth 1 bxs) (vec (list 1 2) (list 3 4)))
+      (equal (nth 2 bxs) (vec (list 9 10) (list 11 12)))
+      (len (nth 3 bxs))
+      (len (nth 4 bxs))
+      (f64-vec-len df) (f64-vec-ref df 9)
+      (equal (nth 0 su) (u8-vec-from-list (list 3 4 5 6 7 8 9 10 11 12 13 14)))
+      (equal (nth 1 su) (u8-vec-from-list (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+      c12 ar se sc sc2 e1 e2 e3 e4 e5 e6 e7 e8)))

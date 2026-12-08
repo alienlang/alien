@@ -1758,7 +1758,12 @@ export function xaRecCwBiFrame(bn: unknown, args: unknown, argc: unknown): unkno
   } else if ((al_equal(bn, "map") && (!(al_eq(xaRecCwLitKeys(args, null), sym("bad")))))) {
     return [sym("rlit"), xaRecCwLitKeys(args, null)];
   } else {
-    return [sym("bi"), bn, argc];
+    const vf = xaVlinSvCwFrame(bn, args, argc);
+    if ((vf === null)) {
+      return [sym("bi"), bn, argc];
+    } else {
+      return vf;
+    }
   }
 }
 
@@ -1864,7 +1869,9 @@ export function xaRecCwGetKind(k: unknown, bn: unknown, ks: unknown, ctx: unknow
  * context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
  */
 export function xaRecCwStep(fr: unknown, vs: unknown, ctx: unknown): unknown {
-  if (al_eq(head(fr), sym("rlit"))) {
+  if (al_eq(head(fr), sym("vop"))) {
+    return xaVlinSvCwStep(fr, vs, ctx);
+  } else if (al_eq(head(fr), sym("rlit"))) {
     const pr = xaAirLCwTake(vs, al_wrap((2n * xaListLen(nth(1n, fr)))), null);
     return cons(cons(xaRecCwLitKind(nth(1n, fr), head(pr), null), tail(pr)), ctx);
   } else {

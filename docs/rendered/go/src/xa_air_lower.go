@@ -1122,7 +1122,8 @@ func xaAirLEmitT(st any) any {
 // Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 func xaAirLEmitInt(n any, st any) any {
 	if alTruthy(xaAirLFixnumFits(n)) {
-		return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-i"), n}}, st)
+		r := xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-i"), n}}, st)
+		return alCons(alHead(r), xaVlinSvPutCi(alHead(r), n, alTail(r)))
 	} else {
 		dr := xaAirLInternData("bi_", "bigint", alCat("B:", alStr(n)), n, st)
 		return xaAirLEmit1Facts(
@@ -1285,7 +1286,7 @@ func xaAirLEmitPairDataSrc(src any, p0 any, st any) any {
 func xaAirLEmitVecDataSrc(src any, v0 any, st any) any {
 	v := xaAirLMaterializeVecLits(v0)
 	dr := xaAirLIdentData("vec_", "vec", src, v, st)
-	return xaAirLEmit1Facts(
+	r := xaAirLEmit1Facts(
 		"v",
 		"val",
 		"h.const",
@@ -1293,6 +1294,7 @@ func xaAirLEmitVecDataSrc(src any, v0 any, st any) any {
 		[]any{[]any{"kind", "vec"}},
 		alTail(dr),
 	)
+	return alCons(alHead(r), xaVlinSvPutVs(alHead(r), 104, alLen(v), alTail(r)))
 }
 
 // Emit a constant vector literal keyed by `v0`'s own object identity.
