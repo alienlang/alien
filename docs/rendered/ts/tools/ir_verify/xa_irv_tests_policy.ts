@@ -3482,7 +3482,32 @@ function xavPolPosCloCases(): readonly unknown[] {
       true,
       xavPolCloCross("xfn_clop4", [[10n, 7n, 7n], [5n, "ne", 7101n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]], 7101n)
     ],
-    ["clo-pos-label-fallthrough-only", true, xavPolCloCross("xfn_clop5", null, 7102n)]
+    ["clo-pos-label-fallthrough-only", true, xavPolCloCross("xfn_clop5", null, 7102n)],
+    [
+      "clo-pos-slot-prespill-reg-guard",
+      true,
+      xavPolCloFixtureArgs("xfn_clop6", 1n, [[4n, 7n, 7n], [4n, 6n, 7n]], [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [3n, 5n, -16n, 7n],
+        [14n, 11n, 7n, -4n],
+        [13n, 11n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 11n, 7n, 12n],
+        [10n, 11n, 1n],
+        [5n, "ne", "rt_type_err"],
+        [1n, 7n, 6n],
+        [2n, 10n, 5n, -16n],
+        [2n, 0n, 10n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ]
   ];
 }
 
@@ -3689,6 +3714,59 @@ function xavPolNegCloCases(): readonly unknown[] {
         [21n]
       ]),
       "call-clobbered register passed in rcx to xfn_clon12f"
+    ],
+    [
+      "clo-neg-slot-prespill-reg-clobber",
+      null,
+      xavPolCloFixtureArgs("xfn_clon16", 1n, [[4n, 7n, 7n], [4n, 6n, 7n]], [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [14n, 11n, 7n, -4n],
+        [13n, 11n, 7n],
+        [5n, "ne", "rt_type_err"],
+        [3n, 5n, -16n, 7n],
+        [1n, 7n, 6n],
+        [2n, 11n, 7n, 12n],
+        [10n, 11n, 1n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 10n, 5n, -16n],
+        [2n, 0n, 10n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "call-clobbered register passed in rcx to xfn_clon16f"
+    ],
+    [
+      "clo-neg-slot-prespill-slot-overwrite",
+      null,
+      xavPolCloFixtureArgs("xfn_clon17", 1n, [[4n, 7n, 7n], [4n, 6n, 7n]], [
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [3n, 5n, -16n, 7n],
+        [14n, 11n, 6n, -4n],
+        [13n, 11n, 6n],
+        [5n, "ne", "rt_type_err"],
+        [2n, 11n, 7n, 12n],
+        [10n, 11n, 1n],
+        [5n, "ne", "rt_type_err"],
+        [3n, 5n, -16n, 6n],
+        [1n, 7n, 6n],
+        [2n, 10n, 5n, -16n],
+        [2n, 0n, 10n, 4n],
+        [59n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "call-clobbered register passed in rcx to xfn_clon17f"
     ]
   ];
 }

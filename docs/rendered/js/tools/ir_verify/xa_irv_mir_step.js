@@ -2973,12 +2973,12 @@ function xavAmirBlkDesc(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtbl
     } else {
       const [fxBlk, fxMask, zBlk, zMask] = (() => {
   const pre = ((al_len(eqM) === 0n) ? null : (eqM.get(b) ?? null));
-  const [gb, gm] = xavFxGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? head(pre) : null));
+  const [gb, gm] = xavFxGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0n, pre) : null));
   if ((gb >= 0n)) {
     return [gb, gm, -1n, 0n];
   } else {
-    const [ib, im] = xavImplGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? tail(pre) : null));
-    const [zb, zm] = xavZeroGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? head(pre) : null));
+    const [ib, im] = xavImplGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(1n, pre) : null));
+    const [zb, zm] = xavZeroGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0n, pre) : null));
     if ((ib >= 0n)) {
       return [ib, im, zb, zm];
     } else {
@@ -3006,21 +3006,18 @@ function xavAmirBlkDesc(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtbl
         ubLim,
         xavAmirFallthroughCatchPtrP(imap, s, e),
         xavAmirFallthroughMvMarkerP(imap, s, e, l2b, nb1),
-        xavAmirCloGuardInfo(
-          imap,
-          s,
-          e,
-          l2b,
-          nb1,
-          (() => {
-            const pre = ((al_len(eqM) === 0n) ? null : (eqM.get(b) ?? null));
-            if (pairp(pre)) {
-              return head(pre);
-            } else {
-              return null;
-            }
-          })()
-        ),
+        (() => {
+          const pre = ((al_len(eqM) === 0n) ? null : (eqM.get(b) ?? null));
+          return xavAmirCloGuardInfo(
+            imap,
+            s,
+            e,
+            l2b,
+            nb1,
+            (pairp(pre) ? nth(0n, pre) : null),
+            (pairp(pre) ? nth(2n, pre) : new Map())
+          );
+        })(),
         ubCopy,
         nnBlk,
         nnReg
