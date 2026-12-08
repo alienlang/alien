@@ -2302,8 +2302,16 @@
          (b3 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 217 0 1) 0)) "reserved for W13-D")
                       (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 226 0 1 0) 0 (map) nil)) "reserved for W13-D")
                       (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 215 0 1 2))) "reserved for W13-D"))
-               b2 (cons 'mir-reject b2))))
-    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b3))))
+               b2 (cons 'mir-reject b2)))
+         (b4 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 227 0 1) 0)) "Unknown x86-64 MIR opcode: 227")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 227 0 1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 146 0 1) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list -1 0) 0 (map) nil)) "Unknown x86-64 MIR opcode")
+                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 227 0 1 2))) "Unknown x86-64 MIR opcode")
+                      (fx= (xa-inst-size (list 66 1) 0) 3) (fx= (xa-enc-chunks-len (xa-enc-inst-raw (list 66 1) 0 (map) nil) 0) 3)
+                      (equal (xa-gas-inst (list 37 1 2)) "  imul rcx, rdx\n"))
+               b3 (cons 'mir-unknown b3))))
+    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b4))))
 
 ;; Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
 (def xa-w13-st-layout-checks (bad)
@@ -2367,8 +2375,8 @@
   (if (fx<= n 0) acc (xa-w13-st-nils (fx- n 1) (cons nil acc))))
 
 ;; W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
-;; reproduces today's conventions. Returns t or raises with the failing labels.
+;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+;; closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
 (def xa-w13-scaffold-selftest () (!io !try)
   (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
     (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))
