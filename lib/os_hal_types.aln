@@ -117,12 +117,12 @@
       (_ (dev-token-shape-p (dev-outcome-token o)))))
 
   ;; Build a DevOutcome from payload parts, None when the tag, token or value breaks the ABI of Section 4.2.
-  (def dev-outcome-from-parts ((tag i64) (token str) (value DevValue) (diag i64)) -> (res/Option DevOutcome)
-    (let ((err-ok (and (dev-token-shape-p token) (match value ((DvNone) t) (_ nil)))))
-      (cond ((and (fx= tag 0) (equal token "") (dev-value-ok-p value)) (res/Some (DevOk value diag)))
-            ((and (fx= tag 1) err-ok) (res/Some (DevErrClean token diag)))
-            ((and (fx= tag 2) err-ok) (res/Some (DevErrReset token diag)))
-            ((and (fx= tag 3) err-ok) (res/Some (DevErrIndeterminate token diag)))
+  (def dev-outcome-from-parts ((kind i64) (code str) (value DevValue) (diag i64)) -> (res/Option DevOutcome)
+    (let ((err-ok (and (dev-token-shape-p code) (match value ((DvNone) t) (_ nil)))))
+      (cond ((and (fx= kind 0) (fx= (len code) 0) (dev-value-ok-p value)) (res/Some (DevOk value diag)))
+            ((and (fx= kind 1) err-ok) (res/Some (DevErrClean code diag)))
+            ((and (fx= kind 2) err-ok) (res/Some (DevErrReset code diag)))
+            ((and (fx= kind 3) err-ok) (res/Some (DevErrIndeterminate code diag)))
             (t (res/None)))))
 
   ;; ---------------------------------------------------------------------------
