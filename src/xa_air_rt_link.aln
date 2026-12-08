@@ -617,7 +617,7 @@
       ((equal op "l.store.wb") (cons "rt_rem_slot" acc))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
        (cons "rt_div_zero" acc))
-      ((xa-str-in op "l.fma" "l.fmsub" "v.fma" "l.f16.widen" "l.f16.narrow" "v.f16.widen" "v.f16.narrow")
+      ((or (equal op "l.fma") (equal op "l.fmsub") (equal op "v.fma") (equal op "l.f16.widen") (equal op "l.f16.narrow") (equal op "v.f16.widen") (equal op "v.f16.narrow"))
        (let* ((ty (nth 1 (car (xa-air-inst-dsts ins))))
               (lane (if (pairp ty) (str (nth 1 ty)) ty))
               (lanes (if (pairp ty) (nth 2 ty) 1))
