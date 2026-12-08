@@ -6,16 +6,26 @@
 ;;; - x86-64: no fused multiply-add even where the ISA offers it (-march=x86-64-v3).
 ;;; - wasm32: the freestanding units compile, link with wasm-ld and run one kernel under node or bun.
 ;;; - FP environment: tests/ml_mobile/fenv_test.c natively and on AArch64 under qemu-aarch64.
+;;; - Dispatch: tests/ml_mobile/dispatch_test.c natively and under the qemu-aarch64 CPU models cortex-a53 (no
+;;;   DotProd), cortex-a76 (DotProd, no I8MM) and max.
 ;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--fast|--full] SCRATCH_DIR
 
 (import sh :as sh)
 (import str :as s)
 
-;; The kernel units and the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
+;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
 (def- units () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "")
+        (cons "ext/ml_mobile/ampk_tier_neon.c" "")
+        (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod")
         (cons "ext/ml_mobile/ampk_tiers.c" "")
+        (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
+
+;; The production architecture flag of a unit with these features (Section 7.1): -march=armv8-a for baseline
+;; units and -march=armv8.2-a+dotprod for DotProd.
+(def- unit-march ((feat str)) -> str
+  (if (equal feat "dotprod") "-march=armv8.2-a+dotprod" "-march=armv8-a"))
 
 ;; The warning and floating-point flags every build uses (Section 5.1).
 (def- base-flags () -> (list str)
@@ -28,12 +38,11 @@
         (cons "macos" (list "--target=arm64-apple-macos11" "-mcpu=generic" "-march=armv8-a"))
         (cons "ios" (list "--target=arm64-apple-ios15" "-mcpu=generic" "-march=armv8-a"))))
 
-;; Baseline flags with a unit's extra features appended to -march.
+;; A target's flags with -march=armv8-a replaced by the unit's production architecture flag.
 (def- with-features ((flags (list str)) (feat str)) -> (list str)
   (cond
     ((null flags) nil)
-    ((and (equal (car flags) "-march=armv8-a") (not (equal feat "")))
-     (cons (cat "-march=armv8-a+" feat) (with-features (cdr flags) feat)))
+    ((equal (car flags) "-march=armv8-a") (cons (unit-march feat) (with-features (cdr flags) feat)))
     (t (cons (car flags) (with-features (cdr flags) feat)))))
 
 ;; The text without assembler directives that could re-enable features (.arch, .arch_extension, .cpu).
@@ -197,9 +206,9 @@
   (if (null opts)
     0
     (let* ((s-path (cat dir (cat "/gcc" (cat (car opts) (cat "-" (cat (sh/basename (car u)) ".s"))))))
-           (march (if (equal (cdr u) "") "-march=armv8-a" (cat "-march=armv8-a+" (cdr u))))
-           (c (to-asm gcc (append (base-flags) (list march (car opts) "-ffreestanding")) (car u) s-path))
-           (r (if (fx= (at c 0) 0) (reassemble cl (list "--target=aarch64-linux-gnu" march) s-path dir) c))
+           (c (to-asm gcc (append (base-flags) (list (unit-march (cdr u)) (car opts) "-ffreestanding")) (car u) s-path))
+           (r (if (fx= (at c 0) 0) (reassemble cl (audit-flags (cons "linux" (list "--target=aarch64-linux-gnu")) (cdr u))
+                                               s-path dir) c))
            (banned (if (fx= (at c 0) 0) (count-insns (s/split-lines (read-file s-path)) (a64-banned)) 0))
            (bad (or (not (fx= (at r 0) 0)) (fx> banned 0))))
       (if bad (print-err (cat "[FAIL] AArch64 GCC ISA audit " (cat (car u) (cat (car opts) (cat ": " (at r 2)))))) nil)
@@ -277,12 +286,16 @@
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
       (progn (print "[SKIP] wasm32 build: clang not found") 0)
-      (let* ((objs (list (cat dir "/w-scalar.o") (cat dir "/w-tiers.o") (cat dir "/w-fenv.o")))
+      (let* ((objs (wasm-objs (units) dir))
              (flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
              (c (wasm-compile cl flags (units) objs)))
         (if (not (fx= (at c 0) 0))
           (progn (print-err (cat "[FAIL] wasm32 compile: " (at c 2))) 1)
           (progn (print "[PASS] wasm32 freestanding compile of every unit") (wasm-link-run dir objs)))))))
+
+;; One wasm32 object path per unit.
+(def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str)
+  (if (null us) nil (cons (cat dir (cat "/w-" (cat (sh/basename (car (car us))) ".o"))) (wasm-objs (cdr us) dir))))
 
 ;; Compile each unit to its object; the first failing result, or the last success.
 (def- wasm-compile ((cl str) (flags (list str)) (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !exec)
@@ -322,11 +335,23 @@
              (c1 (sh/exec-cmd (cons cc (append (base-flags) (list "-O2" "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
                                                                   "-o" obj))) ""))
              (c2 (if (fx= (at c1 0) 0)
-                   (sh/exec-cmd (cons cc (append (base-flags) (list "-O2" "ext/ml_mobile/ampk_tier_scalar.c"
-                                                 "ext/ml_mobile/ampk_tiers.c" "tests/ml_mobile/fenv_test.c"
-                                                 "tests/ml_mobile/harness_hosted.c" obj "-o" bin))) "")
+                   (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (native-units)
+                                                 (list "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"
+                                                       obj "-o" bin))))) "")
+                   c1))
+             (dbin (cat dir (cat "/dispatch-test-" name)))
+             (c3 (if (fx= (at c1 0) 0)
+                   (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (native-units)
+                                                 (list "tests/ml_mobile/dispatch_test.c" "tests/ml_mobile/harness_hosted.c"
+                                                       obj "-o" dbin))))) "")
                    c1)))
-        (fenv-report (cat "FP environment test " name) c2 (list bin))))))
+        (fx+ (fenv-report (cat "FP environment test " name) c2 (list bin))
+             (fenv-report (cat "dispatch test " name) c3 (list dbin "scalar")))))))
+
+;; The executor units a native (non-AArch64) build links; the AArch64 tier units compile to nothing there.
+(def- native-units () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
+        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"))
 
 ;; Run a built fenv_test (argv) and report it under label; 0 on success.
 (def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
@@ -342,25 +367,43 @@
   (let ((env (sh/getenv "LLD")))
     (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
 
-;; fenv_test on AArch64: a static freestanding build run under qemu-aarch64, or SKIP lines.
-(def- run-fenv-a64 ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Link one freestanding AArch64 test program (static, no libc) from main-src and the executor units: the
+;; compile result. The FP wrapper adds -frounding-math and the DotProd unit its own -march.
+(def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !exec)
+  (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-O2"))
+         (fenv (cat bin "-fenv.o"))
+         (dp (cat bin "-dotprod.o"))
+         (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
+                                           "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
+         (c2 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (cons cl (append (base-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
+                                             "-ffreestanding" "-O2" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "")
+               c1)))
+    (if (not (fx= (at c2 0) 0))
+      c2
+      (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld)
+                                    "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+                                    "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" main-src
+                                    "tests/ml_mobile/nolibc_start.c" dp fenv "-o" bin))))
+                   ""))))
+
+;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
+(def- run-a64-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
-      ((null cl) (print "[SKIP] FP environment test AArch64: clang not found") 0)
-      ((null lld) (print "[SKIP] FP environment test AArch64: ld.lld not found (set LLD or put ld.lld on PATH)") 0)
-      ((null qemu) (print "[SKIP] FP environment test AArch64: qemu-aarch64 not found") 0)
-      (t (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-O2"))
-                (obj (cat dir "/fenv-a64.o"))
-                (bin (cat dir "/fenv-test-a64"))
-                (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
-                                                  "ext/ml_mobile/ampk_fenv.c" "-o" obj)))) ""))
-                (c2 (if (fx= (at c1 0) 0)
-                      (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld)
-                                         "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
-                                         "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/nolibc_start.c" obj "-o" bin))))
-                                   "")
-                      c1)))
-           (fenv-report "FP environment test aarch64" c2 (list qemu "-cpu" "max" bin)))))))
+      ((null cl) (print "[SKIP] FP environment and dispatch tests AArch64: clang not found") 0)
+      ((null lld) (print "[SKIP] FP environment and dispatch tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)") 0)
+      ((null qemu) (print "[SKIP] FP environment and dispatch tests AArch64: qemu-aarch64 not found") 0)
+      (t (let* ((fbin (cat dir "/fenv-test-a64"))
+                (fc (build-a64-test cl lld "tests/ml_mobile/fenv_test.c" fbin))
+                (dbin (cat dir "/dispatch-test-a64"))
+                (dc (build-a64-test cl lld "tests/ml_mobile/dispatch_test.c" dbin)))
+           (fx+ (fx+ (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar"))
+                     (fx+ (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon"))
+                          (fenv-report "FP environment test aarch64 dotprod" fc (list qemu "-cpu" "max" fbin "dotprod"))))
+                (fx+ (fenv-report "dispatch test aarch64 cortex-a53" dc (list qemu "-cpu" "cortex-a53" dbin "neon"))
+                     (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod"))
+                          (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod"))))))))))
 
 ;; Entry: run every audit; 0 when nothing failed (skips are printed, never counted as passes).
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
@@ -371,7 +414,7 @@
          (_ (sh/mkdir-p dir))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))
          (fails (fx+ (fx+ (run-a64-audit opts dir) (run-x64-audit opts dir))
-                     (fx+ (run-wasm dir) (fx+ (run-fenv-native dir) (run-fenv-a64 dir))))))
+                     (fx+ (run-wasm dir) (fx+ (run-fenv-native dir) (run-a64-tests dir))))))
     (if (fx= fails 0)
-      (progn (print "[PASS] kernel builds: ISA, FMA, wasm32 and FP-environment audits") 0)
+      (progn (print "[PASS] kernel builds: ISA, FMA, wasm32, FP-environment and dispatch audits") 0)
       (progn (print-err (cat "[FAIL] kernel builds: " (cat (str fails) " check(s) failed"))) 1))))
