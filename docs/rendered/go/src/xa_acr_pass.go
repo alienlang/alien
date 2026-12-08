@@ -2147,7 +2147,6 @@ func xaAcrFrFold(rm any, i any, n any, accRev any, nFns any, nRw any, nPolls any
 
 // Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 // xa-acr-front answers by replaying the canonical front half.
-// local
 func xaAcrFrFast(cmod0 any, topFn any, fnLblMap0 any, preemptP any, jitMsg any) any {
 	sr := xaAirLScanCmod(cmod0, topFn, nil)
 	if alTruthy(xaAirErrP(sr)) {
@@ -2227,7 +2226,6 @@ func xaAcrFrFast(cmod0 any, topFn any, fnLblMap0 any, preemptP any, jitMsg any) 
 // Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 // 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 // xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-// local
 func xaAcrFrSeq(cmod0 any, topFn any, fnLblMap0 any, parP any, preemptP any, jitMsg any) any {
 	resPr := func() any {
 		if alTruthy(parP) {

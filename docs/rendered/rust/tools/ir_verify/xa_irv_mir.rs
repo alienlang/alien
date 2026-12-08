@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1771,6 +1771,12 @@ pub fn xav_amir_nhr_reg_dirty_p(fpm: XaiFpMap, r: i64) -> bool {
     ((fpm.len() > 0) && (!((al_map_get_or(fpm, 39, 0) & (if (r == 12) { 4 } else { 8 })) == 0)))
 }
 
+/// True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
+/// may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+pub fn xav_amir_nhr_reg_partial_p(fpm: XaiFpMap, r: i64) -> bool {
+    ((fpm.len() > 0) && (!((al_map_get_or(fpm, 39, 0) & (if (r == 12) { 16 } else { 32 })) == 0)))
+}
+
 /// True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
 pub fn xav_amir_nhr_unsaved_decl_p(fpm: XaiFpMap) -> bool {
     (
@@ -2022,15 +2028,114 @@ pub fn xav_amir_jtbl_meta_local_p(jtbls: Val, tlbl: Val, l2b: Val) -> bool {
 /// position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
 /// frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
 // local
+fn xav_amir_ins2_p(ins: Val, op: i64, a1: Val) -> bool {
+    (
+        pairp(ins) &&
+        ((head(ins) == op) && (pairp(tail(ins)) && ((nth(1, ins) == a1) && tail(tail(ins)).is_none())))
+    )
+}
+
+/// Exact 3-element instruction predicate `(op a1 a2)` for canonical prologue guard matching.
+// local
+fn xav_amir_ins3_p(ins: Val, op: i64, a1: Val, a2: Val) -> bool {
+    (
+        pairp(ins) &&
+        (
+            (head(ins) == op) &&
+            (
+                pairp(tail(ins)) &&
+                (
+                    pairp(tail(tail(ins))) &&
+                    ((nth(1, ins) == a1) && ((nth(2, ins) == a2) && tail(tail(tail(ins))).is_none()))
+                )
+            )
+        )
+    )
+}
+
+/// Drop leading `(0 lbl)` entry labels before inspecting the canonical entry guard and frame header.
+// local
+fn xav_amir_nhr_skip_lbls(insts: Vec<Val>) -> Vec<Val> {
+    if (pairp(insts) && pairp(head(insts)) && (head(head(insts)) == 0)) {
+        xav_amir_nhr_skip_lbls(tail(insts))
+    } else {
+        insts
+    }
+}
+
+/// Skip at most one canonical `xa-be-x64-emit-stack-guard` sequence (fast <=4 KiB, large i32, or huge) at entry.
+// local
+fn xav_amir_nhr_skip_stack_guard(insts: Vec<Val>) -> Vec<Val> {
+    let n = xav_list_len(insts);
+    if ((n >= 3) &&
+        al_truthy(&(xav_amir_ins3_p(nth(0, insts), 70, 11, 504))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(1, insts), 22, 4, 11))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(2, insts), 5, "be", "rt_sb_stack_err")))) {
+        tail(tail(tail(insts)))
+    } else if ((n >= 8) &&
+        al_truthy(&(xav_amir_ins3_p(nth(0, insts), 70, 11, 504))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(1, insts), 28, 11, 11))) &&
+        pairp(nth(2, insts)) &&
+        (head(nth(2, insts)) == 5) &&
+        pairp(tail(nth(2, insts))) &&
+        pairp(tail(tail(nth(2, insts)))) &&
+        (nth(1, nth(2, insts)) == "e") &&
+        stringp(nth(2, nth(2, insts))) &&
+        (tail(tail(tail(nth(2, insts))))).is_none() &&
+        pairp(nth(3, insts)) &&
+        (head(nth(3, insts)) == 11) &&
+        pairp(tail(nth(3, insts))) &&
+        pairp(tail(tail(nth(3, insts)))) &&
+        (nth(1, nth(3, insts)) == 11) &&
+        al_truthy(&(fixnump(nth(2, nth(3, insts))))) &&
+        (nth(2, nth(3, insts)) > 4096) &&
+        (tail(tail(tail(nth(3, insts))))).is_none() &&
+        al_truthy(&(xav_amir_ins3_p(nth(4, insts), 5, "b", "rt_sb_stack_err"))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(5, insts), 22, 4, 11))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(6, insts), 5, "be", "rt_sb_stack_err"))) &&
+        al_truthy(&(xav_amir_ins2_p(nth(7, insts), 0, nth(2, nth(2, insts)))))) {
+        tail(tail(tail(tail(tail(tail(tail(tail(insts))))))))
+    } else if ((n >= 5) &&
+        al_truthy(&(xav_amir_ins3_p(nth(0, insts), 70, 11, 504))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(1, insts), 28, 11, 11))) &&
+        pairp(nth(2, insts)) &&
+        (head(nth(2, insts)) == 5) &&
+        pairp(tail(nth(2, insts))) &&
+        pairp(tail(tail(nth(2, insts)))) &&
+        (nth(1, nth(2, insts)) == "e") &&
+        stringp(nth(2, nth(2, insts))) &&
+        (tail(tail(tail(nth(2, insts))))).is_none() &&
+        al_truthy(&(xav_amir_ins2_p(nth(3, insts), 7, "rt_sb_stack_err"))) &&
+        al_truthy(&(xav_amir_ins2_p(nth(4, insts), 0, nth(2, nth(2, insts)))))) {
+        tail(tail(tail(tail(tail(insts)))))
+    } else {
+        insts
+    }
+}
+
+/// Skip at most one canonical `xa-be-x64-emit-sb-fuel` entry fuel tick sequence before `push rbp`.
+// local
+fn xav_amir_nhr_skip_sb_fuel(insts: Vec<Val>) -> Vec<Val> {
+    if ((xav_list_len(insts) >= 4) &&
+        al_truthy(&(xav_amir_ins3_p(nth(0, insts), 70, 11, 328))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(1, insts), 12, 11, 1))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(2, insts), 71, 328, 11))) &&
+        al_truthy(&(xav_amir_ins3_p(nth(3, insts), 5, "l", "rt_sandbox_fuel_err")))) {
+        tail(tail(tail(tail(insts))))
+    } else {
+        insts
+    }
+}
+
+/// Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
+/// canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+// local
 fn xav_amir_nhr_pro_hdr(insts: Vec<Val>) -> i64 {
-    if (!pairp(insts)) {
-        0
-    } else if (pairp(head(insts)) && (head(head(insts)) == 0)) {
-        xav_amir_nhr_pro_hdr(tail(insts))
-    } else if (pairp(tail(insts)) && pairp(tail(tail(insts)))) {
-        let i0 = head(insts);
-        let i1 = head(tail(insts));
-        let i2 = head(tail(tail(insts)));
+    let body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_lbls(insts)));
+    if (pairp(body) && pairp(tail(body)) && pairp(tail(tail(body)))) {
+        let i0 = head(body);
+        let i1 = head(tail(body));
+        let i2 = head(tail(tail(body)));
         if (pairp(i0) &&
             (head(i0) == 18) &&
             pairp(tail(i0)) &&

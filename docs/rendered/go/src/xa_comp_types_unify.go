@@ -2056,7 +2056,7 @@ func xaGtypUnifyUvT2(t1 any, t2 any, rem any, subst any, n any) any {
 			rem,
 			xaAvlPut(
 				xaGtypUvKey(nth(1, t2)),
-				xaGtrecBindWiden(xaSymWidenElem(xaGtypStripVecTp(t1)), subst),
+				xaGtrecBindWiden(xaSymWidenDeep(xaGtypStripVecTp(t1)), subst),
 				subst,
 			),
 			n,

@@ -1657,57 +1657,55 @@ function xaVlinSvTrySlice(v, sub, n, lo, hi, st) {
 function xaVlinSvTryCallRt(rtName, vnames, st) {
   if ((al_truthy(xaVlinSvNotcP(st)) || (vnames === null))) {
     return null;
-  } else {
-    if ((al_equal(rtName, "rt_b_vecx_append") && (xaListLen(vnames) === 2n))) {
-      const va = nth(0n, vnames);
-      const vb = nth(1n, vnames);
-      const sa = xaVlinSvGetVs(va, st);
-      const sb = xaVlinSvGetVs(vb, st);
-      if ((pairp(sa) && pairp(sb) && (head(sa) === head(sb)) && (al_wrap((tail(sa) + tail(sb))) <= 12n))) {
-        const sub = head(sa);
-        const m = tail(sa);
-        const n = tail(sb);
-        const out = al_wrap((m + n));
-        if ((sub === 104n)) {
-          return xaVlinSvEmitBoxedSegs(out, [[va, 0n, m], [vb, 0n, n]], null, st);
-        } else {
-          const stride = xaVlinSvSubtagStride(sub);
-          return xaVlinSvEmitPackedSegs(sub, out, [[va, 11n, al_wrap((m * stride))], [vb, 11n, al_wrap((n * stride))]], st);
-        }
+  } else if ((al_equal(rtName, "rt_b_vecx_append") && (xaListLen(vnames) === 2n))) {
+    const va = nth(0n, vnames);
+    const vb = nth(1n, vnames);
+    const sa = xaVlinSvGetVs(va, st);
+    const sb = xaVlinSvGetVs(vb, st);
+    if ((pairp(sa) && pairp(sb) && (head(sa) === head(sb)) && (al_wrap((tail(sa) + tail(sb))) <= 12n))) {
+      const sub = head(sa);
+      const m = tail(sa);
+      const n = tail(sb);
+      const out = al_wrap((m + n));
+      if ((sub === 104n)) {
+        return xaVlinSvEmitBoxedSegs(out, [[va, 0n, m], [vb, 0n, n]], null, st);
       } else {
-        return null;
-      }
-    } else if ((al_equal(rtName, "rt_b_vecx_sub") && (xaListLen(vnames) === 3n))) {
-      const sv = xaVlinSvGetVs(nth(0n, vnames), st);
-      if (pairp(sv)) {
-        return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), xaVlinSvGetCi(nth(1n, vnames), st), xaVlinSvGetCi(nth(2n, vnames), st), st);
-      } else {
-        return null;
-      }
-    } else if ((al_equal(rtName, "rt_b_vecx_take") && (xaListLen(vnames) === 2n))) {
-      const sv = xaVlinSvGetVs(nth(0n, vnames), st);
-      if (pairp(sv)) {
-        return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), 0n, xaVlinSvGetCi(nth(1n, vnames), st), st);
-      } else {
-        return null;
-      }
-    } else if ((al_equal(rtName, "rt_b_vecx_drop") && (xaListLen(vnames) === 2n))) {
-      const sv = xaVlinSvGetVs(nth(0n, vnames), st);
-      if (pairp(sv)) {
-        return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), xaVlinSvGetCi(nth(1n, vnames), st), tail(sv), st);
-      } else {
-        return null;
-      }
-    } else if ((al_equal(rtName, "rt_b_vecx_tail") && (xaListLen(vnames) === 1n))) {
-      const sv = xaVlinSvGetVs(nth(0n, vnames), st);
-      if (pairp(sv)) {
-        return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), 1n, tail(sv), st);
-      } else {
-        return null;
+        const stride = xaVlinSvSubtagStride(sub);
+        return xaVlinSvEmitPackedSegs(sub, out, [[va, 11n, al_wrap((m * stride))], [vb, 11n, al_wrap((n * stride))]], st);
       }
     } else {
       return null;
     }
+  } else if ((al_equal(rtName, "rt_b_vecx_sub") && (xaListLen(vnames) === 3n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), xaVlinSvGetCi(nth(1n, vnames), st), xaVlinSvGetCi(nth(2n, vnames), st), st);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_take") && (xaListLen(vnames) === 2n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), 0n, xaVlinSvGetCi(nth(1n, vnames), st), st);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_drop") && (xaListLen(vnames) === 2n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), xaVlinSvGetCi(nth(1n, vnames), st), tail(sv), st);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_tail") && (xaListLen(vnames) === 1n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), 1n, tail(sv), st);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 }
 

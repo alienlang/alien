@@ -1054,7 +1054,6 @@ function xaAirOptLSrOverflow(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, no
  * Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
  * tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
  */
-// local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
 function xaAirOptLSrInsts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext, tmpId, acc, chg) {
   if ((i >= n)) {

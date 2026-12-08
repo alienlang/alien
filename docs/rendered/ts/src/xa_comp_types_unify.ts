@@ -1784,7 +1784,7 @@ function xaGtypUnifyUvT2(t1: unknown, t2: unknown, rem: unknown, subst: unknown,
   } else {
     return xaGtypUnifyLoopN(rem, xaAvlPut(
       xaGtypUvKey(nth(1n, t2)),
-      xaGtrecBindWiden(xaSymWidenElem(xaGtypStripVecTp(t1)), subst),
+      xaGtrecBindWiden(xaSymWidenDeep(xaGtypStripVecTp(t1)), subst),
       subst
     ), n);
   }

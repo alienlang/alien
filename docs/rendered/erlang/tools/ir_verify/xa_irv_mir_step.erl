@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 76 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
@@ -561,8 +561,56 @@ xav_amir_step_regs_err(Ins, PrevIns, St, L2b, Mkind, Base, Disp, Width, Be) ->
 %% in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
 %% written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
 % local
-% -spec xav_amir_nhr_read_err(list(), xai_amir_st(), string(), integer(), any(), list(), integer(), boolean()) -> string().
-xav_amir_nhr_read_err(Ins, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedCsSave) ->
+% -spec xav_amir_nhr_read_ok_p(list(), any(), integer(), integer(), boolean(), boolean(), integer(), integer(), xai_fp_map(), any(), boolean()) -> boolean().
+xav_amir_nhr_read_ok_p(Ins, PrevIns, Op, R, Framed, RbpSaved, MetaNgc, Flags, Fpm, Soffs, IsUncountedCsSave) ->
+    case case al_truthy(IsUncountedCsSave) of true -> (xav_i3(Ins) =:= R); false -> nil end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case case (Op =:= 18) of
+                true ->
+                    case (xav_i1(Ins) =:= R) of
+                        true ->
+                            xav_amir_compact_push_cs_p(R, Framed, RbpSaved, MetaNgc, Flags, Fpm, Soffs, true);
+                        false -> nil
+                    end;
+                false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case case (Op =:= 140) of
+                        true ->
+                            case (xav_i2(Ins) =:= R) of true -> xav_amir_nhr_saved_p(Fpm, R); false -> nil end;
+                        false -> nil
+                    end of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case case al_truthy(xav_amir_setcc_zext_p(Ins, PrevIns)) of
+                                true ->
+                                    case (xav_i1(Ins) =:= R) of true -> xav_amir_nhr_saved_p(Fpm, R); false -> nil end;
+                                false -> nil
+                            end of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case al_truthy(xav_amir_nhr_saved_p(Fpm, R)) of
+                                        true ->
+                                            case al_truthy(xav_amir_nhr_reg_dirty_p(Fpm, R)) of
+                                                true ->
+                                                    (not al_truthy(xav_amir_nhr_reg_partial_p(Fpm, R)));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+%% in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+%% same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+% local
+% -spec xav_amir_nhr_read_err(list(), any(), xai_amir_st(), string(), integer(), any(), list(), integer(), boolean()) -> string().
+xav_amir_nhr_read_err(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedCsSave) ->
     case ((Rmask band 12288) =:= 0) of
         true -> "";
         false ->
@@ -577,17 +625,33 @@ xav_amir_nhr_read_err(Ins, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedC
                     Fpm = al_at(St, 10),
                     Soffs = al_at(St, 7),
                     Bad12 = ((not ((Rmask band 4096) =:= 0)) andalso
-                        (not (al_truthy(IsUncountedCsSave) andalso (xav_i3(Ins) =:= 12))) andalso
-                        (not ((Op =:= 18) andalso
-                            (xav_i1(Ins) =:= 12) andalso
-                            al_truthy(xav_amir_compact_push_cs_p(12, Framed, RbpSaved, MetaNgc, Flags, Fpm, Soffs, true)))) andalso
-                        (not (al_truthy(xav_amir_nhr_saved_p(Fpm, 12)) andalso al_truthy(xav_amir_nhr_reg_dirty_p(Fpm, 12))))),
+                        (not al_truthy(xav_amir_nhr_read_ok_p(
+                            Ins,
+                            PrevIns,
+                            Op,
+                            12,
+                            Framed,
+                            RbpSaved,
+                            MetaNgc,
+                            Flags,
+                            Fpm,
+                            Soffs,
+                            IsUncountedCsSave
+                        )))),
                     Bad13 = ((not ((Rmask band 8192) =:= 0)) andalso
-                        (not (al_truthy(IsUncountedCsSave) andalso (xav_i3(Ins) =:= 13))) andalso
-                        (not ((Op =:= 18) andalso
-                            (xav_i1(Ins) =:= 13) andalso
-                            al_truthy(xav_amir_compact_push_cs_p(13, Framed, RbpSaved, MetaNgc, Flags, Fpm, Soffs, true)))) andalso
-                        (not (al_truthy(xav_amir_nhr_saved_p(Fpm, 13)) andalso al_truthy(xav_amir_nhr_reg_dirty_p(Fpm, 13))))),
+                        (not al_truthy(xav_amir_nhr_read_ok_p(
+                            Ins,
+                            PrevIns,
+                            Op,
+                            13,
+                            Framed,
+                            RbpSaved,
+                            MetaNgc,
+                            Flags,
+                            Fpm,
+                            Soffs,
+                            IsUncountedCsSave
+                        )))),
                     case al_truthy(Bad12) of
                         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function");
                         false -> case al_truthy(Bad13) of
@@ -633,7 +697,7 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
         false -> xav_amir_step_regs_err(Ins, PrevIns, St, L2b, Mkind, Base, Disp, Width, Be)
     end,
     NhrRerr = case (Rerr =:= "") of
-        true -> xav_amir_nhr_read_err(Ins, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedCsSave);
+        true -> xav_amir_nhr_read_err(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedCsSave);
         false -> ""
     end,
     case (not (Rerr =:= "")) of
@@ -807,21 +871,27 @@ xav_amir_nhr_step_cs(NhrCs0, Op, Ins, IsUncountedCsSave, IsCpPush, IsCpPop, RmDs
         false -> nil
     end,
     C2 = case al_truthy(R12Pop) of
-        true -> (C1 band (5 bxor -1));
+        true -> (C1 band (21 bxor -1));
         false -> case al_truthy(R12Rm) of
-            true -> (C1 band (4 bxor -1));
+            true -> (C1 band (20 bxor -1));
             false -> case (al_truthy(W12) andalso (not ((C1 band 1) =:= 0))) of
-                true -> (C1 bor 4);
+                true -> case ((Op =:= 140) andalso (((C1 band 4) =:= 0) orelse (not ((C1 band 16) =:= 0)))) of
+                    true -> (C1 bor 20);
+                    false -> ((C1 bor 4) band (16 bxor -1))
+                end;
                 false -> C1
             end
         end
     end,
     case al_truthy(R13Pop) of
-        true -> (C2 band (10 bxor -1));
+        true -> (C2 band (42 bxor -1));
         false -> case al_truthy(R13Rm) of
-            true -> (C2 band (8 bxor -1));
+            true -> (C2 band (40 bxor -1));
             false -> case (al_truthy(W13) andalso (not ((C2 band 2) =:= 0))) of
-                true -> (C2 bor 8);
+                true -> case ((Op =:= 140) andalso (((C2 band 8) =:= 0) orelse (not ((C2 band 32) =:= 0)))) of
+                    true -> (C2 bor 40);
+                    false -> ((C2 bor 8) band (32 bxor -1))
+                end;
                 false -> C2
             end
         end

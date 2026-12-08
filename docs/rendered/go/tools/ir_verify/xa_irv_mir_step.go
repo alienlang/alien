@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -659,7 +659,25 @@ func xavAmirStepRegsErr(ins []any, prevIns any, st XaiAmirSt, l2b XaiStrIntMap, 
 // in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
 // written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
 // local
-func xavAmirNhrReadErr(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc any, rtTbls []any, rmask int64, isUncountedCsSave bool) string {
+func xavAmirNhrReadOkP(ins []any, prevIns any, op int64, r int64, framed bool, rbpSaved bool, metaNgc int64, flags int64, fpm XaiFpMap, soffs any, isUncountedCsSave bool) bool {
+	return ((alTruthy(isUncountedCsSave) && (xavI3(ins) == r)) ||
+		((op == 18) &&
+			(xavI1(ins) == r) &&
+			alTruthy(xavAmirCompactPushCsP(r, framed, rbpSaved, metaNgc, flags, fpm, soffs, true))) ||
+		((op == 140) && (xavI2(ins) == r) && alTruthy(xavAmirNhrSavedP(fpm, r))) ||
+		(alTruthy(xavAmirSetccZextP(ins, prevIns)) &&
+			(xavI1(ins) == r) &&
+			alTruthy(xavAmirNhrSavedP(fpm, r))) ||
+		(alTruthy(xavAmirNhrSavedP(fpm, r)) &&
+			alTruthy(xavAmirNhrRegDirtyP(fpm, r)) &&
+			(!(alTruthy(xavAmirNhrRegPartialP(fpm, r))))))
+}
+
+// Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+// in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+// same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+// local
+func xavAmirNhrReadErr(ins []any, prevIns any, st XaiAmirSt, fnName string, idx int64, metaNgc any, rtTbls []any, rmask int64, isUncountedCsSave bool) string {
 	if ((rmask & 12288) == 0) {
 		return ""
 	} else {
@@ -674,17 +692,33 @@ func xavAmirNhrReadErr(ins []any, st XaiAmirSt, fnName string, idx int64, metaNg
 			fpm := alAt(st, 10)
 			soffs := alAt(st, 7)
 			bad12 := ((!((rmask & 4096) == 0)) &&
-				(!(alTruthy(isUncountedCsSave) && (xavI3(ins) == 12))) &&
-				(!((op == 18) &&
-					(xavI1(ins) == 12) &&
-					alTruthy(xavAmirCompactPushCsP(12, framed, rbpSaved, metaNgc, flags, fpm, soffs, true)))) &&
-				(!(alTruthy(xavAmirNhrSavedP(fpm, 12)) && alTruthy(xavAmirNhrRegDirtyP(fpm, 12)))))
+				(!alTruthy(xavAmirNhrReadOkP(
+					ins,
+					prevIns,
+					op,
+					12,
+					framed,
+					rbpSaved,
+					metaNgc,
+					flags,
+					fpm,
+					soffs,
+					isUncountedCsSave,
+				))))
 			bad13 := ((!((rmask & 8192) == 0)) &&
-				(!(alTruthy(isUncountedCsSave) && (xavI3(ins) == 13))) &&
-				(!((op == 18) &&
-					(xavI1(ins) == 13) &&
-					alTruthy(xavAmirCompactPushCsP(13, framed, rbpSaved, metaNgc, flags, fpm, soffs, true)))) &&
-				(!(alTruthy(xavAmirNhrSavedP(fpm, 13)) && alTruthy(xavAmirNhrRegDirtyP(fpm, 13)))))
+				(!alTruthy(xavAmirNhrReadOkP(
+					ins,
+					prevIns,
+					op,
+					13,
+					framed,
+					rbpSaved,
+					metaNgc,
+					flags,
+					fpm,
+					soffs,
+					isUncountedCsSave,
+				))))
 			if alTruthy(bad12) {
 				return alCat(fnName, "@", alStr(idx), ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
 			} else if alTruthy(bad13) {
@@ -732,7 +766,7 @@ func xavAmirStepRegs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 			return xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be)
 		}
 	}()
-	nhrRerr := func() any { if alEqual(rerr, "") { return xavAmirNhrReadErr(ins, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave) }; return "" }()
+	nhrRerr := func() any { if alEqual(rerr, "") { return xavAmirNhrReadErr(ins, prevIns, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave) }; return "" }()
 	if (!(alEqual(rerr, ""))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ", rerr))
 	} else if ((!(xavCdDead(alAt(st, 13)) == 0)) &&
@@ -876,21 +910,29 @@ func xavAmirNhrStepCs(nhrCs0 int64, op int64, ins []any, isUncountedCsSave bool,
 	)
 	c2 := func() any {
 		if alTruthy(r12Pop) {
-			return (c1 & (5 ^ -1))
+			return (c1 & (21 ^ -1))
 		} else if alTruthy(r12Rm) {
-			return (c1 & (4 ^ -1))
+			return (c1 & (20 ^ -1))
 		} else if (alTruthy(w12) && (!((c1 & 1) == 0))) {
-			return (c1 | 4)
+			if ((op == 140) && (((c1 & 4) == 0) || (!((c1 & 16) == 0)))) {
+				return (c1 | 20)
+			} else {
+				return ((c1 | 4) & (16 ^ -1))
+			}
 		} else {
 			return c1
 		}
 	}()
 	if alTruthy(r13Pop) {
-		return (c2 & (10 ^ -1))
+		return (c2 & (42 ^ -1))
 	} else if alTruthy(r13Rm) {
-		return (c2 & (8 ^ -1))
+		return (c2 & (40 ^ -1))
 	} else if (alTruthy(w13) && (!((c2 & 2) == 0))) {
-		return (c2 | 8)
+		if ((op == 140) && (((c2 & 8) == 0) || (!((c2 & 32) == 0)))) {
+			return (c2 | 40)
+		} else {
+			return ((c2 | 8) & (32 ^ -1))
+		}
 	} else {
 		return c2
 	}

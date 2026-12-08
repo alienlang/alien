@@ -1869,86 +1869,84 @@ func xaVlinSvTrySlice(v any, sub any, n any, lo any, hi any, st any) any {
 func xaVlinSvTryCallRt(rtName any, vnames any, st any) any {
 	if (alTruthy(xaVlinSvNotcP(st)) || (vnames == nil)) {
 		return nil
-	} else {
-		if (alEqual(rtName, "rt_b_vecx_append") && (xaListLen(vnames) == 2)) {
-			va := nth(0, vnames)
-			vb := nth(1, vnames)
-			sa := xaVlinSvGetVs(va, st)
-			sb := xaVlinSvGetVs(vb, st)
-			if (pairp(sa) &&
-				pairp(sb) &&
-				(alHead(sa) == alHead(sb)) &&
-				(alWrap((alTail(sa) + alTail(sb))) <= 12)) {
-				sub := alHead(sa)
-				m := alTail(sa)
-				n := alTail(sb)
-				out := alWrap((m + n))
-				if (sub == 104) {
-					return xaVlinSvEmitBoxedSegs(out, []any{[]any{va, 0, m}, []any{vb, 0, n}}, nil, st)
-				} else {
-					stride := xaVlinSvSubtagStride(sub)
-					return xaVlinSvEmitPackedSegs(
-						sub,
-						out,
-						[]any{[]any{va, 11, alWrap((m * stride))}, []any{vb, 11, alWrap((n * stride))}},
-						st,
-					)
-				}
+	} else if (alEqual(rtName, "rt_b_vecx_append") && (xaListLen(vnames) == 2)) {
+		va := nth(0, vnames)
+		vb := nth(1, vnames)
+		sa := xaVlinSvGetVs(va, st)
+		sb := xaVlinSvGetVs(vb, st)
+		if (pairp(sa) &&
+			pairp(sb) &&
+			(alHead(sa) == alHead(sb)) &&
+			(alWrap((alTail(sa) + alTail(sb))) <= 12)) {
+			sub := alHead(sa)
+			m := alTail(sa)
+			n := alTail(sb)
+			out := alWrap((m + n))
+			if (sub == 104) {
+				return xaVlinSvEmitBoxedSegs(out, []any{[]any{va, 0, m}, []any{vb, 0, n}}, nil, st)
 			} else {
-				return nil
-			}
-		} else if (alEqual(rtName, "rt_b_vecx_sub") && (xaListLen(vnames) == 3)) {
-			sv := xaVlinSvGetVs(nth(0, vnames), st)
-			if pairp(sv) {
-				return xaVlinSvTrySlice(
-					nth(0, vnames),
-					alHead(sv),
-					alTail(sv),
-					xaVlinSvGetCi(nth(1, vnames), st),
-					xaVlinSvGetCi(nth(2, vnames), st),
+				stride := xaVlinSvSubtagStride(sub)
+				return xaVlinSvEmitPackedSegs(
+					sub,
+					out,
+					[]any{[]any{va, 11, alWrap((m * stride))}, []any{vb, 11, alWrap((n * stride))}},
 					st,
 				)
-			} else {
-				return nil
-			}
-		} else if (alEqual(rtName, "rt_b_vecx_take") && (xaListLen(vnames) == 2)) {
-			sv := xaVlinSvGetVs(nth(0, vnames), st)
-			if pairp(sv) {
-				return xaVlinSvTrySlice(
-					nth(0, vnames),
-					alHead(sv),
-					alTail(sv),
-					0,
-					xaVlinSvGetCi(nth(1, vnames), st),
-					st,
-				)
-			} else {
-				return nil
-			}
-		} else if (alEqual(rtName, "rt_b_vecx_drop") && (xaListLen(vnames) == 2)) {
-			sv := xaVlinSvGetVs(nth(0, vnames), st)
-			if pairp(sv) {
-				return xaVlinSvTrySlice(
-					nth(0, vnames),
-					alHead(sv),
-					alTail(sv),
-					xaVlinSvGetCi(nth(1, vnames), st),
-					alTail(sv),
-					st,
-				)
-			} else {
-				return nil
-			}
-		} else if (alEqual(rtName, "rt_b_vecx_tail") && (xaListLen(vnames) == 1)) {
-			sv := xaVlinSvGetVs(nth(0, vnames), st)
-			if pairp(sv) {
-				return xaVlinSvTrySlice(nth(0, vnames), alHead(sv), alTail(sv), 1, alTail(sv), st)
-			} else {
-				return nil
 			}
 		} else {
 			return nil
 		}
+	} else if (alEqual(rtName, "rt_b_vecx_sub") && (xaListLen(vnames) == 3)) {
+		sv := xaVlinSvGetVs(nth(0, vnames), st)
+		if pairp(sv) {
+			return xaVlinSvTrySlice(
+				nth(0, vnames),
+				alHead(sv),
+				alTail(sv),
+				xaVlinSvGetCi(nth(1, vnames), st),
+				xaVlinSvGetCi(nth(2, vnames), st),
+				st,
+			)
+		} else {
+			return nil
+		}
+	} else if (alEqual(rtName, "rt_b_vecx_take") && (xaListLen(vnames) == 2)) {
+		sv := xaVlinSvGetVs(nth(0, vnames), st)
+		if pairp(sv) {
+			return xaVlinSvTrySlice(
+				nth(0, vnames),
+				alHead(sv),
+				alTail(sv),
+				0,
+				xaVlinSvGetCi(nth(1, vnames), st),
+				st,
+			)
+		} else {
+			return nil
+		}
+	} else if (alEqual(rtName, "rt_b_vecx_drop") && (xaListLen(vnames) == 2)) {
+		sv := xaVlinSvGetVs(nth(0, vnames), st)
+		if pairp(sv) {
+			return xaVlinSvTrySlice(
+				nth(0, vnames),
+				alHead(sv),
+				alTail(sv),
+				xaVlinSvGetCi(nth(1, vnames), st),
+				alTail(sv),
+				st,
+			)
+		} else {
+			return nil
+		}
+	} else if (alEqual(rtName, "rt_b_vecx_tail") && (xaListLen(vnames) == 1)) {
+		sv := xaVlinSvGetVs(nth(0, vnames), st)
+		if pairp(sv) {
+			return xaVlinSvTrySlice(nth(0, vnames), alHead(sv), alTail(sv), 1, alTail(sv), st)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
 	}
 }
 

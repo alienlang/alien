@@ -4518,7 +4518,6 @@ function xaAirOptLDpAllEntryOrBeP(ps, fromB, tid, idom) {
 }
 
 /** True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`. */
-// local
 function xaAirOptLDpLoopEntryP(fromB, tid, predsM, idom) {
   const ps = (predsM.get(tid) ?? null);
   return (

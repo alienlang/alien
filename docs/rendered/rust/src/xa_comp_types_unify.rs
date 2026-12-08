@@ -1718,7 +1718,7 @@ fn xa_gtyp_unify_uv_t2(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     } else {
         xa_gtyp_unify_loop_n(rem, xa_avl_put(
             xa_gtyp_uv_key(nth(1, t2)),
-            xa_gtrec_bind_widen(xa_sym_widen_elem(xa_gtyp_strip_vec_tp(t1)), subst),
+            xa_gtrec_bind_widen(xa_sym_widen_deep(xa_gtyp_strip_vec_tp(t1)), subst),
             subst
         ), n)
     }

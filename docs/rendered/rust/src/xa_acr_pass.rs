@@ -1930,8 +1930,7 @@ fn xa_acr_fr_fold(rm: Val, i: Val, n: Val, acc_rev: Val, n_fns: Val, n_rw: Val, 
 
 /// Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 /// xa-acr-front answers by replaying the canonical front half.
-// local
-fn xa_acr_fr_fast(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, preempt_p: Val, jit_msg: Val) -> Val {
+pub fn xa_acr_fr_fast(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, preempt_p: Val, jit_msg: Val) -> Val {
     let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
     if al_truthy(&(xa_air_err_p(sr))) {
         panic!("{}", tail(sr));
@@ -1999,8 +1998,7 @@ fn xa_acr_fr_fast(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, preempt_p: Val, jit
 /// Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 /// 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 /// xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-// local
-fn xa_acr_fr_seq(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, par_p: Val, preempt_p: Val, jit_msg: Val) -> Val {
+pub fn xa_acr_fr_seq(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, par_p: Val, preempt_p: Val, jit_msg: Val) -> Val {
     let res_pr = if al_truthy(&(par_p)) {
         {
             let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);

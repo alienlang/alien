@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 131 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_acr_p_starts_with_p/2, xa_acr_p_actor_stock_clo_p/1, xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2]).
+-export([xa_acr_p_starts_with_p/2, xa_acr_p_actor_stock_clo_p/1, xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_fr_fast/5, xa_acr_fr_seq/6, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2]).
 
 %% Compare internal label prefixes without allocating slices for every audit or branch.
 xa_acr_p_starts_with_p(S, Pfx) ->
@@ -2132,7 +2132,6 @@ xa_acr_fr_fold(Rm, I, N, AccRev, NFns, NRw, NPolls, JitP, Seen, Bacc) ->
 
 %% Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 %% xa-acr-front answers by replaying the canonical front half.
-% local
 xa_acr_fr_fast(Cmod0, TopFn, FnLblMap0, PreemptP, JitMsg) ->
     Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
     case al_truthy(xa_air_err_p(Sr)) of
@@ -2202,7 +2201,6 @@ xa_acr_fr_fast(Cmod0, TopFn, FnLblMap0, PreemptP, JitMsg) ->
 %% Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 %% 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 %% xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-% local
 xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
     ResPr = case al_truthy(ParP) of
         true ->

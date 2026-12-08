@@ -1440,6 +1440,30 @@
                         (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
                 (list "xfn_s1p4_sub" 0 80 t
                   (list (list 0 "xfn_s1p4_sub") (list 18 12) (list 1 12 7) (list 1 0 12) (list 19 12) (list 21))))))
+      ;; S1-P4b: stack-guarded framed 0x5A5A5A__ NHR caller calling a stack-guarded framed 0x5A5A5A__ NHR callee
+      (list "s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1p4b" 0 112 nil
+                  (list (list 0 "xfn_s1p4b") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                        (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24)
+                        (list 3 5 -16 12) (list 4 12 40)
+                        (list 9 "xfn_s1p4b_sub") (list 23 0 12)
+                        (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_s1p4b_sub" 0 112 nil
+                  (list (list 0 "xfn_s1p4b_sub") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2)
+                        (list 1 0 12) (list 23 0 13)
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
+      ;; S1-P4c: stack-guarded framed 0x5A5A5A__ NHR function initializing saved r13 via setcc (140) + movzx-rb (141)
+      (list "s1-pos-guarded-framed-nhr-setcc-zext" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1p4c" 0 112 nil
+                  (list (list 0 "xfn_s1p4c") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                        (list 140 "e" 13) (list 141 13) (list 1 0 13)
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
       ;; S1-P5 (positive twin for N16/N20): clean IPRA leaf preserves r8 for plain op-2 load
       (list "s1-pos-ipra-clean-preserves-r8-load" t
         (xav-pol-fns-dump
@@ -1583,6 +1607,26 @@
       (xav-pol-dump "xfn_s1n25" 0
         (list (list 0 "xfn_s1n25") (list 18 12) (list 1 0 12) (list 19 12) (list 21)))
       "R4 violation: read of unsaved/uninitialized heap reg r12")
+    ;; S1-N25b: 8-bit setcc on saved r13 without movzx-rb leaves upper 56 bits of caller's raw r13 readable
+    (list "s1-neg-nhr-setcc-leak-upper-r13" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25b" 0 112 nil
+                (list (list 0 "xfn_s1n25b") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 140 "e" 13) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N25c: cross-block join before movzx-rb (141) cannot rely on setcc (140) on only one path
+    (list "s1-neg-nhr-setcc-cross-label-zext" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25c" 0 112 nil
+                (list (list 0 "xfn_s1n25c") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 5 "e" 90) (list 140 "e" 13) (list 0 90) (list 141 13) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
     ;; S1-N26: branch skips compact pop r12 restore before ret
     (list "s1-neg-nhr-branch-skipped-restore" t
       (xav-pol-dump "xfn_s1n26" 0

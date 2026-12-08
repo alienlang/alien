@@ -880,6 +880,11 @@
 (def xav-amir-nhr-reg-dirty-p ((fpm xai-fp-map) (r i64)) -> bool
   (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 39 0) (if (fx= r 12) 4 8)) 0))))
 
+;; True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
+;; may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+(def xav-amir-nhr-reg-partial-p ((fpm xai-fp-map) (r i64)) -> bool
+  (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 39 0) (if (fx= r 12) 16 32)) 0))))
+
 ;; True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
 (def xav-amir-nhr-unsaved-decl-p ((fpm xai-fp-map)) -> bool
   (and (fx> (map-len fpm) 0) (has fpm 38)
@@ -957,20 +962,78 @@
 ;; Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
 ;; position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
 ;; frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
+(def- xav-amir-ins2-p (ins (op i64) a1) -> bool
+  (and (pairp ins) (fx= (car ins) op) (pairp (cdr ins)) (equal (nth 1 ins) a1) (null (cdr (cdr ins)))))
+
+;; Exact 3-element instruction predicate `(op a1 a2)` for canonical prologue guard matching.
+(def- xav-amir-ins3-p (ins (op i64) a1 a2) -> bool
+  (and (pairp ins) (fx= (car ins) op) (pairp (cdr ins)) (pairp (cdr (cdr ins)))
+       (equal (nth 1 ins) a1) (equal (nth 2 ins) a2) (null (cdr (cdr (cdr ins))))))
+
+;; Drop leading `(0 lbl)` entry labels before inspecting the canonical entry guard and frame header.
+(def- xav-amir-nhr-skip-lbls ((insts list)) -> list
+  (if (and (pairp insts) (pairp (car insts)) (fx= (car (car insts)) 0))
+    (xav-amir-nhr-skip-lbls (cdr insts))
+    insts))
+
+;; Skip at most one canonical `xa-be-x64-emit-stack-guard` sequence (fast <=4 KiB, large i32, or huge) at entry.
+(def- xav-amir-nhr-skip-stack-guard ((insts list)) -> list
+  (let ((n (xav-list-len insts)))
+    (cond
+      ((and (fx>= n 3)
+            (xav-amir-ins3-p (nth 0 insts) 70 11 504)
+            (xav-amir-ins3-p (nth 1 insts) 22 4 11)
+            (xav-amir-ins3-p (nth 2 insts) 5 "be" "rt_sb_stack_err"))
+       (cdr (cdr (cdr insts))))
+      ((and (fx>= n 8)
+            (xav-amir-ins3-p (nth 0 insts) 70 11 504)
+            (xav-amir-ins3-p (nth 1 insts) 28 11 11)
+            (pairp (nth 2 insts)) (fx= (car (nth 2 insts)) 5)
+            (pairp (cdr (nth 2 insts))) (pairp (cdr (cdr (nth 2 insts))))
+            (equal (nth 1 (nth 2 insts)) "e") (stringp (nth 2 (nth 2 insts))) (null (cdr (cdr (cdr (nth 2 insts)))))
+            (pairp (nth 3 insts)) (fx= (car (nth 3 insts)) 11)
+            (pairp (cdr (nth 3 insts))) (pairp (cdr (cdr (nth 3 insts))))
+            (equal (nth 1 (nth 3 insts)) 11) (fixnump (nth 2 (nth 3 insts))) (> (nth 2 (nth 3 insts)) 4096)
+            (null (cdr (cdr (cdr (nth 3 insts)))))
+            (xav-amir-ins3-p (nth 4 insts) 5 "b" "rt_sb_stack_err")
+            (xav-amir-ins3-p (nth 5 insts) 22 4 11)
+            (xav-amir-ins3-p (nth 6 insts) 5 "be" "rt_sb_stack_err")
+            (xav-amir-ins2-p (nth 7 insts) 0 (nth 2 (nth 2 insts))))
+       (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr insts)))))))))
+      ((and (fx>= n 5)
+            (xav-amir-ins3-p (nth 0 insts) 70 11 504)
+            (xav-amir-ins3-p (nth 1 insts) 28 11 11)
+            (pairp (nth 2 insts)) (fx= (car (nth 2 insts)) 5)
+            (pairp (cdr (nth 2 insts))) (pairp (cdr (cdr (nth 2 insts))))
+            (equal (nth 1 (nth 2 insts)) "e") (stringp (nth 2 (nth 2 insts))) (null (cdr (cdr (cdr (nth 2 insts)))))
+            (xav-amir-ins2-p (nth 3 insts) 7 "rt_sb_stack_err")
+            (xav-amir-ins2-p (nth 4 insts) 0 (nth 2 (nth 2 insts))))
+       (cdr (cdr (cdr (cdr (cdr insts))))))
+      (t insts))))
+
+;; Skip at most one canonical `xa-be-x64-emit-sb-fuel` entry fuel tick sequence before `push rbp`.
+(def- xav-amir-nhr-skip-sb-fuel ((insts list)) -> list
+  (if (and (fx>= (xav-list-len insts) 4)
+           (xav-amir-ins3-p (nth 0 insts) 70 11 328)
+           (xav-amir-ins3-p (nth 1 insts) 12 11 1)
+           (xav-amir-ins3-p (nth 2 insts) 71 328 11)
+           (xav-amir-ins3-p (nth 3 insts) 5 "l" "rt_sandbox_fuel_err"))
+    (cdr (cdr (cdr (cdr insts))))
+    insts))
+
+;; Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
+;; canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
 (def- xav-amir-nhr-pro-hdr ((insts list)) -> i64
-  (cond
-    ((not (pairp insts)) 0)
-    ((and (pairp (car insts)) (fx= (car (car insts)) 0))
-     (xav-amir-nhr-pro-hdr (cdr insts)))
-    ((and (pairp (cdr insts)) (pairp (cdr (cdr insts))))
-     (let ((i0 (car insts)) (i1 (car (cdr insts))) (i2 (car (cdr (cdr insts)))))
-       (if (and (pairp i0) (fx= (car i0) 18) (pairp (cdr i0)) (equal (nth 1 i0) 5)
-                (pairp i1) (fx= (car i1) 1) (pairp (cdr i1)) (pairp (cdr (cdr i1)))
-                (equal (nth 1 i1) 5) (equal (nth 2 i1) 4)
-                (pairp i2) (fx= (car i2) 20) (pairp (cdr i2)) (numberp (nth 1 i2)))
-         (xav-amir-nhr-hdr-meta (nth 1 i2))
-         0)))
-    (t 0)))
+  (let ((body (xav-amir-nhr-skip-sb-fuel (xav-amir-nhr-skip-stack-guard (xav-amir-nhr-skip-lbls insts)))))
+    (if (and (pairp body) (pairp (cdr body)) (pairp (cdr (cdr body))))
+      (let ((i0 (car body)) (i1 (car (cdr body))) (i2 (car (cdr (cdr body)))))
+        (if (and (pairp i0) (fx= (car i0) 18) (pairp (cdr i0)) (equal (nth 1 i0) 5)
+                 (pairp i1) (fx= (car i1) 1) (pairp (cdr i1)) (pairp (cdr (cdr i1)))
+                 (equal (nth 1 i1) 5) (equal (nth 2 i1) 4)
+                 (pairp i2) (fx= (car i2) 20) (pairp (cdr i2)) (numberp (nth 1 i2)))
+          (xav-amir-nhr-hdr-meta (nth 1 i2))
+          0))
+      0)))
 
 ;; Scan unframed `insts` for ordered compact `push -> pop` pairs of `r12`/`r13` (rejecting any function containing
 ;; `push rbp`). Exact path-sensitive save-before-read/write and restore-before-exit enforcement runs unconditionally
