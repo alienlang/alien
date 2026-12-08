@@ -244,6 +244,12 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
         hx_puts(2, "[FAIL] unknown or unavailable tier\n");
         return 2;
     }
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\0') {
+            hx_puts(2, "[FAIL] vector file holds a NUL byte\n");
+            return 2;
+        }
+    }
     cursor c = {buf, 0, len};
     size_t want_count;
     const char *head = next_token(&c);

@@ -4,7 +4,8 @@
 ;;;   exactly baseline ARMv8-A plus the features its tier's dispatch checks (the assembler rejects anything
 ;;;   else, LSE atomics and FP16 arithmetic included), and must hold no fused multiply-add or estimate.
 ;;; - x86-64: no fused multiply-add even where the ISA offers it (-march=x86-64-v3).
-;;; - wasm32: the freestanding units compile, link with wasm-ld and run one kernel under node or bun.
+;;; - wasm32: the freestanding units compile and link with wasm-ld, every kernel exported (the kernels suite
+;;;   runs the vectors through the wasm32 build under node and bun).
 ;;; - FP environment: tests/ml_mobile/fenv_test.c natively and on AArch64 under qemu-aarch64.
 ;;; - Dispatch: tests/ml_mobile/dispatch_test.c natively and under the qemu-aarch64 CPU models cortex-a53 (no
 ;;;   DotProd), cortex-a76 (DotProd, no I8MM) and max.
@@ -22,28 +23,90 @@
         (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
-;; The production architecture flag of a unit with these features (Section 7.1): -march=armv8-a for baseline
-;; units and -march=armv8.2-a+dotprod for DotProd.
-(def- unit-march ((feat str)) -> str
-  (if (equal feat "dotprod") "-march=armv8.2-a+dotprod" "-march=armv8-a"))
+;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
+;; Makefile: MLM_ISA for baseline units and MLM_ISA_DOTPROD for DotProd (Section 7.1).
+(def- unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
+  (mk-flags cnd (if (equal feat "dotprod") "MLM_ISA_DOTPROD" "MLM_ISA")))
 
-;; The warning and floating-point flags every build uses (Section 5.1).
-(def- base-flags () -> (list str)
-  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math" "-Iext/ml_mobile"))
+;; The ml_mobile assignments of the Makefile as (condition name value): condition is the HOST_ARCH an
+;; enclosing ifeq tests, or "" at top level.
+(def- mk-assigns ((lines (list str)) (cnd str)) -> (list (list str))
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/starts-with ln "ifeq ($(HOST_ARCH),")
+         (mk-assigns (cdr lines) (sub ln (len "ifeq ($(HOST_ARCH),") (fx- (len ln) 1))))
+        ((equal ln "endif") (mk-assigns (cdr lines) ""))
+        ((and (s/starts-with ln "MLM_") (s/contains ln " := "))
+         (let ((at (string-find ln " := " 0)))
+           (cons (list cnd (sub ln 0 at) (sub ln (fx+ at 4) (len ln))) (mk-assigns (cdr lines) cnd))))
+        (t (mk-assigns (cdr lines) cnd))))))
 
-;; The AArch64 targets: (name . target and baseline flags). Apple clang needs -mcpu=generic (Section 7.1).
-(def- a64-targets () -> (list (pair str (list str)))
-  (list (cons "linux" (list "--target=aarch64-linux-gnu" "-march=armv8-a"))
-        (cons "android" (list "--target=aarch64-linux-android29" "-march=armv8-a"))
-        (cons "macos" (list "--target=arm64-apple-macos11" "-mcpu=generic" "-march=armv8-a"))
-        (cons "ios" (list "--target=arm64-apple-ios15" "-mcpu=generic" "-march=armv8-a"))))
+;; The value assigned to name under condition cnd, split into words; nil when the Makefile has none.
+(def- mk-flags ((cnd str) (name str)) -> (list str) !fs-ro
+  (mk-find (mk-assigns (s/split-lines (read-file "Makefile")) "") cnd name))
 
-;; A target's flags with -march=armv8-a replaced by the unit's production architecture flag.
-(def- with-features ((flags (list str)) (feat str)) -> (list str)
+;; The words of the first matching assignment.
+(def- mk-find ((as (list (list str))) (cnd str) (name str)) -> (list str)
   (cond
-    ((null flags) nil)
-    ((equal (car flags) "-march=armv8-a") (cons (unit-march feat) (with-features (cdr flags) feat)))
-    (t (cons (car flags) (with-features (cdr flags) feat)))))
+    ((null as) nil)
+    ((and (equal (car (car as)) cnd) (equal (car (cdr (car as))) name)) (s/split-ws (car (cdr (cdr (car as))))))
+    (t (mk-find (cdr as) cnd name))))
+
+;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include path.
+(def- base-flags () -> (list str) !fs-ro
+  (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile")))
+
+;; The flags Sections 5.1 and 7.1 require of the Makefile, as (condition name required words).
+(def- required-flags () -> (list (list any))
+  (list (list "" "MLM_CFLAGS" (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"))
+        (list "aarch64" "MLM_ISA" (list "-march=armv8-a"))
+        (list "aarch64" "MLM_ISA_DOTPROD" (list "-march=armv8.2-a+dotprod"))
+        (list "arm64" "MLM_ISA" (list "-mcpu=generic" "-march=armv8-a"))
+        (list "arm64" "MLM_ISA_DOTPROD" (list "-mcpu=generic" "-march=armv8.2-a+dotprod"))))
+
+;; True when some word is a machine flag (-march, -mcpu, -mfma and the like).
+(def- any-m-flag ((words (list str))) -> bool
+  (cond ((null words) nil) ((s/starts-with (car words) "-m") t) (t (any-m-flag (cdr words)))))
+
+;; True when w is one of the words.
+(def- has-word ((words (list str)) (w str)) -> bool
+  (cond ((null words) nil) ((equal (car words) w) t) (t (has-word (cdr words) w))))
+
+;; The words of want missing from have.
+(def- missing-words ((want (list str)) (have (list str))) -> (list str)
+  (cond
+    ((null want) nil)
+    ((has-word have (car want)) (missing-words (cdr want) have))
+    (t (cons (car want) (missing-words (cdr want) have)))))
+
+;; Check the Makefile's production flags against required-flags, and that no -march or -mcpu hides in
+;; MLM_CFLAGS (the ISA flags belong to MLM_ISA*). Returns the failure count.
+(def- check-mk-flags ((reqs (list (list any)))) -> i64 (!io !fs-ro)
+  (if (null reqs)
+    0
+    (let* ((r (car reqs))
+           (have (mk-flags (at r 0) (at r 1)))
+           (miss (missing-words (at r 2) have))
+           (stray (and (equal (at r 1) "MLM_CFLAGS") (any-m-flag have))))
+      (if (or (pairp miss) stray)
+        (print-err (cat "[FAIL] Makefile " (cat (at r 1) (cat (if (equal (at r 0) "") "" (cat " (" (cat (at r 0) ")")))
+                        (cat " lacks " (cat (string-join miss " ") (if stray " (or carries an -m ISA flag)" "")))))))
+        nil)
+      (fx+ (if (or (pairp miss) stray) 1 0) (check-mk-flags (cdr reqs))))))
+
+;; The AArch64 targets: (name . triple, then the Makefile's HOST_ARCH condition whose MLM_ISA flags apply:
+;; aarch64 for Linux and Android, arm64 for Apple, where -mcpu=generic is needed, Section 7.1).
+(def- a64-targets () -> (list (pair str (list str)))
+  (list (cons "linux" (list "--target=aarch64-linux-gnu" "aarch64"))
+        (cons "android" (list "--target=aarch64-linux-android29" "aarch64"))
+        (cons "macos" (list "--target=arm64-apple-macos11" "arm64"))
+        (cons "ios" (list "--target=arm64-apple-ios15" "arm64"))))
+
+;; A target's compile flags for a unit: its triple and the unit's production architecture flags.
+(def- with-features ((tgt-flags (list str)) (feat str)) -> (list str) !fs-ro
+  (cons (car tgt-flags) (unit-isa (car (cdr tgt-flags)) feat)))
 
 ;; The text without assembler directives that could re-enable features (.arch, .arch_extension, .cpu).
 (def- strip-arch ((lines (list str))) -> (list str)
@@ -89,11 +152,11 @@
   (cond ((null lines) 0) ((x64-fma-p (car lines)) (fx+ 1 (count-x64-fma (cdr lines)))) (t (count-x64-fma (cdr lines)))))
 
 ;; Compile src to assembly at s-path with cc and flags: the result #(rc out err).
-(def- to-asm ((cc str) (flags (list str)) (src str) (s-path str)) -> (vec any) (!io !exec)
+(def- to-asm ((cc str) (flags (list str)) (src str) (s-path str)) -> (vec any) (!io !fs-ro !exec)
   (sh/exec-cmd (cons cc (append flags (list "-S" src "-o" s-path))) ""))
 
 ;; Reassemble s-path (directives stripped) with the allowed feature flags: the result #(rc out err).
-(def- reassemble ((cl str) (flags (list str)) (s-path str) (dir str)) -> (vec any) (!io !fs !exec)
+(def- reassemble ((cl str) (flags (list str)) (s-path str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let ((clean (cat s-path ".clean.s")))
     (write-file clean (string-join (strip-arch (s/split-lines (read-file s-path))) "\n"))
     (sh/exec-cmd (cons cl (append flags (list "-c" "-x" "assembler" clean "-o" (cat dir "/reasm.o")))) "")))
@@ -103,18 +166,25 @@
 (def- audit-flags ((tgt (pair str (list str))) (feat str)) -> (list str)
   (list (car (cdr tgt)) "-mcpu=generic" (if (equal feat "") "-march=armv8-a" (cat "-march=armv8-a+" feat))))
 
-;; Audit one unit for one AArch64 target at one level: compile, reassemble, scan. Returns the failure count.
-(def- audit-a64 ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opt str) (dir str)) -> i64 (!io !fs !exec)
+;; Audit one unit for one AArch64 target at one level: compile, reassemble, scan. Returns the failure count. The
+;; compile is hosted, like production, with -nostdlibinc so that no host system header leaks into a cross
+;; target (the units include only the compiler's own headers).
+(def- audit-a64 ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opt str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((flags (with-features (cdr tgt) (cdr u)))
          (label (cat (sh/basename (car u)) (cat " " (cat (car tgt) opt))))
          (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (sh/basename (car u)) ".s")))))))
          (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
-         (c (to-asm cl (append (base-flags) (append flags (cons opt (cons "-ffreestanding" extra)))) (car u) s-path)))
+         (c (to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" extra)))) (car u) s-path)))
     (if (not (fx= (at c 0) 0))
       (progn (print-err (cat "[FAIL] ISA audit " (cat label (cat ": compile: " (at c 2))))) 1)
       (let* ((r (reassemble cl (audit-flags tgt (cdr u)) s-path dir))
-             (banned (count-insns (s/split-lines (read-file s-path)) (a64-banned))))
+             (lines (s/split-lines (read-file s-path)))
+             (banned (count-insns lines (a64-banned)))
+             (raw (count-insns lines (list ".inst"))))
         (cond
+          ((fx> raw 0)
+           (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw) " raw .inst encodings the reassembly cannot vet")))))
+           1)
           ((not (fx= (at r 0) 0))
            (print-err (cat "[FAIL] ISA audit " (cat label (cat ": instructions outside the allowed features: " (at r 2)))))
            1)
@@ -124,19 +194,19 @@
           (t 0))))))
 
 ;; Audit every unit for every target at every level; returns the failure count.
-(def- audit-all ((cl str) (tgts (list (pair str (list str)))) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- audit-all ((cl str) (tgts (list (pair str (list str)))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null tgts)
     0
     (fx+ (audit-target cl (car tgts) (units) opts dir) (audit-all cl (cdr tgts) opts dir))))
 
 ;; Audit every unit for one target at every level.
-(def- audit-target ((cl str) (tgt (pair str (list str))) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- audit-target ((cl str) (tgt (pair str (list str))) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null us)
     0
     (fx+ (audit-opts cl tgt (car us) opts dir) (audit-target cl tgt (cdr us) opts dir))))
 
 ;; Audit one unit for one target at every level.
-(def- audit-opts ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- audit-opts ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts) 0 (fx+ (audit-a64 cl tgt u (car opts) dir) (audit-opts cl tgt u (cdr opts) dir))))
 
 ;; A C source that needs DotProd and LSE when its flags allow them, for the reassembly canary.
@@ -148,7 +218,7 @@
 
 ;; Positive canaries: DotProd and LSE code must fail baseline reassembly, and -ffp-contract=fast output must
 ;; show fused instructions to the scan. Returns the failure count.
-(def- a64-canaries ((cl str) (dir str)) -> i64 (!io !fs !exec)
+(def- a64-canaries ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/canary.c"))
          (_ (write-file src (canary-src)))
          (feat-s (cat dir "/canary-feat.s"))
@@ -168,12 +238,93 @@
       (print-err "[FAIL] ISA audit canary: the scan found no fused instruction in -ffp-contract=fast output"))
     (fx+ (if feat-ok 0 1) (if fma-ok 0 1))))
 
+;; The decoded mnemonics that must not appear in a shipped object of this host: fused multiply-adds and
+;; estimates on AArch64 (plus DotProd, I8MM and LSE outside the DotProd unit), FMA3/FMA4 on x86-64.
+(def- shipped-bad-p ((ln str) (dotprod-unit bool) (arm bool)) -> bool
+  (let* ((tabs (s/split-char ln "\t"))
+         (insn (if (fx>= (len tabs) 3) (s/split-ws (s/trim (at tabs 2))) nil))
+         (m (if (pairp insn) (car insn) "")))
+    (if arm
+      (or (has-prefix-in m (a64-banned))
+          (and (not dotprod-unit) (has-prefix-in m (list "sdot" "udot")))
+          (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot" "ldadd" "ldclr" "ldeor" "ldset" "swp" "cas")))
+      (or (s/starts-with m "vfmadd") (s/starts-with m "vfmsub") (s/starts-with m "vfnmadd") (s/starts-with m "vfnmsub")))))
+
+;; Count the forbidden decoded instructions of one object (objdump -d output lines).
+(def- count-shipped ((lines (list str)) (dotprod-unit bool) (arm bool)) -> i64
+  (cond
+    ((null lines) 0)
+    ((shipped-bad-p (car lines) dotprod-unit arm) (fx+ 1 (count-shipped (cdr lines) dotprod-unit arm)))
+    (t (count-shipped (cdr lines) dotprod-unit arm))))
+
+;; Build the host library with make into dir (extra make arguments appended) and count the forbidden decoded
+;; instructions across its objects: (count . error message or "").
+(def- scan-shipped ((mk str) (od str) (dir str) (extra (list str))) -> (pair i64 str) (!io !fs-ro !exec)
+  (let ((b (sh/exec-cmd (append (list mk "-s" (cat "MLM_BUILD=" dir)) (append extra (list "ml-mobile-runtime"))) "")))
+    (if (not (fx= (at b 0) 0))
+      (cons 0 (cat "make ml-mobile-runtime failed: " (cat (at b 1) (at b 2))))
+      (cons (scan-objs od dir (with-o (sys-readdir dir)) (host-arm-p)) ""))))
+
+;; True on an AArch64 host (uname -m reports aarch64 or arm64).
+(def- host-arm-p () -> bool (!io !fs-ro !exec)
+  (let ((m (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+    (or (s/starts-with m "aarch64") (s/starts-with m "arm64"))))
+
+;; The .o entries of a directory listing.
+(def- with-o ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/ends-with (car xs) ".o") (cons (car xs) (with-o (cdr xs)))) (t (with-o (cdr xs)))))
+
+;; Disassemble each object and count its forbidden instructions.
+(def- scan-objs ((od str) (dir str) (objs (list str)) (arm bool)) -> i64 (!io !fs-ro !exec)
+  (if (null objs)
+    0
+    (let ((r (sh/exec-cmd (list od "-d" (sh/path-join dir (car objs))) "")))
+      (fx+ (count-shipped (s/split-lines (at r 1)) (s/contains (car objs) "dotprod") arm)
+           (scan-objs od dir (cdr objs) arm)))))
+
+;; Audit the objects make ml-mobile-runtime ships on this host, then rebuild them with -ffp-contract=fast
+;; (and FMA allowed, under clang) to prove the decoded scan sees fused instructions. Returns the failure count.
+(def- run-shipped-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")))
+    (cond
+      ((null mk) (print "[SKIP] shipped-object audit: make not found") 0)
+      ((null od) (print "[SKIP] shipped-object audit: objdump not found") 0)
+      (t (let* ((arm (host-arm-p))
+                (real (scan-shipped mk od (cat dir "/shipped") nil))
+                (fast (if (null cl)
+                        (cons 0 "clang not found")
+                        (scan-shipped mk od (cat dir "/shipped-canary")
+                                      (list (cat "CC=" cl)
+                                            (cat "MLM_CFLAGS=" (cat (string-join (mk-flags "" "MLM_CFLAGS") " ")
+                                                                    (if arm " -ffp-contract=fast" " -ffp-contract=fast -march=x86-64-v3"))))))))
+           (fx+ (cond
+                  ((not (equal (cdr real) "")) (print-err (cat "[FAIL] shipped-object audit: " (cdr real))) 1)
+                  ((fx> (car real) 0)
+                   (print-err (cat "[FAIL] shipped-object audit: " (cat (str (car real)) " forbidden instructions in libampk.a objects")))
+                   1)
+                  (t (print "[PASS] shipped-object audit: make ml-mobile-runtime objects hold no forbidden instruction") 0))
+                (cond
+                  ((null cl) (print "[SKIP] shipped-object audit canary: clang not found") 0)
+                  ((fx> (car fast) 0)
+                   (print (cat "[PASS] shipped-object audit canary: a -ffp-contract=fast rebuild shows " (cat (str (car fast)) " fused instructions")))
+                   0)
+                  (t (print-err (cat "[FAIL] shipped-object audit canary: no fused instruction found " (cdr fast))) 1))))))))
+
+;; A raw .inst encoding of fmadd must fail the audit even though the assembler accepts it at baseline.
+(def- inst-canary ((dir str)) -> i64 (!io !fs)
+  (let* ((path (cat dir "/canary-inst.s"))
+         (_ (write-file path "    .text\n    .globl f\nf:\n    .inst 0x1f000000\n    ret\n"))
+         (raw (count-insns (s/split-lines (read-file path)) (list ".inst"))))
+    (if (fx> raw 0)
+      (progn (print "[PASS] ISA audit canary: a raw .inst encoding is flagged") 0)
+      (progn (print-err "[FAIL] ISA audit canary: a raw .inst encoding passed") 1))))
+
 ;; The AArch64 ISA audit with clang (every target) and, when available, an AArch64 GCC (Linux).
 (def- run-a64-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
       (progn (print "[SKIP] AArch64 ISA audit: clang not found") 0)
-      (let* ((fails (fx+ (a64-canaries cl dir) (audit-all cl (a64-targets) opts dir)))
+      (let* ((fails (fx+ (fx+ (a64-canaries cl dir) (inst-canary dir)) (audit-all cl (a64-targets) opts dir)))
              (gcc-fails (run-a64-gcc-audit cl opts dir)))
         (if (fx= fails 0)
           (print (cat "[PASS] AArch64 ISA audit: " (cat (str (len (units))) (cat " units x " (cat (str (len (a64-targets)))
@@ -196,17 +347,17 @@
         fails))))
 
 ;; Compile each unit with the AArch64 GCC, then reassemble and scan it as audit-a64 does.
-(def- gcc-units ((gcc str) (cl str) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- gcc-units ((gcc str) (cl str) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null us)
     0
     (fx+ (gcc-unit-opts gcc cl (car us) opts dir) (gcc-units gcc cl (cdr us) opts dir))))
 
 ;; One unit at every level with the AArch64 GCC.
-(def- gcc-unit-opts ((gcc str) (cl str) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- gcc-unit-opts ((gcc str) (cl str) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts)
     0
     (let* ((s-path (cat dir (cat "/gcc" (cat (car opts) (cat "-" (cat (sh/basename (car u)) ".s"))))))
-           (c (to-asm gcc (append (base-flags) (list (unit-march (cdr u)) (car opts) "-ffreestanding")) (car u) s-path))
+           (c (to-asm gcc (append (base-flags) (append (unit-isa "aarch64" (cdr u)) (list (car opts) "-ffreestanding"))) (car u) s-path))
            (r (if (fx= (at c 0) 0) (reassemble cl (audit-flags (cons "linux" (list "--target=aarch64-linux-gnu")) (cdr u))
                                                s-path dir) c))
            (banned (if (fx= (at c 0) 0) (count-insns (s/split-lines (read-file s-path)) (a64-banned)) 0))
@@ -215,11 +366,12 @@
       (fx+ (if bad 1 0) (gcc-unit-opts gcc cl u (cdr opts) dir)))))
 
 ;; Scan one compiler's x86-64-v3 output of every unit for fused multiply-adds; returns the failure count.
-(def- x64-units ((cc str) (us (list (pair str str))) (opt str) (dir str)) -> i64 (!io !fs !exec)
+(def- x64-units ((cc str) (us (list (pair str str))) (opt str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null us)
     0
     (let* ((s-path (cat dir (cat "/x64-" (cat (sh/basename cc) (cat opt (cat "-" (cat (sh/basename (car (car us))) ".s")))))))
-           (c (to-asm cc (append (base-flags) (list "-march=x86-64-v3" opt)) (car (car us)) s-path))
+           (tgt (if (s/contains (sh/basename cc) "clang") (list "--target=x86_64-linux-gnu" "-nostdlibinc") nil))
+           (c (to-asm cc (append (base-flags) (append tgt (list "-march=x86-64-v3" opt))) (car (car us)) s-path))
            (n (if (fx= (at c 0) 0) (count-x64-fma (s/split-lines (read-file s-path))) 0))
            (bad (or (not (fx= (at c 0) 0)) (fx> n 0))))
       (if bad
@@ -230,16 +382,16 @@
 
 ;; The x86-64 FMA audit with every available compiler, plus its positive canary.
 (def- run-x64-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((ccs (compilers (list "clang" "gcc")))
+  (let* ((ccs (x64-compilers))
          (fails (x64-ccs ccs opts dir))
          (cl (sh/sys-which "clang")))
-    (if (null ccs) (print "[SKIP] x86-64 FMA audit: no C compiler (clang, gcc) found") nil)
-    (if (null (sh/sys-which "gcc")) (print "[SKIP] x86-64 FMA audit with gcc: gcc not found") nil)
     (if (null cl) (print "[SKIP] x86-64 FMA audit with clang: clang not found") nil)
+    (if (null (x64-gcc)) (print "[SKIP] x86-64 FMA audit with gcc: no gcc that targets x86-64") nil)
     (let* ((canary (if (null cl)
                      0
                      (let* ((s-path (cat dir "/x64-canary.s"))
-                            (c (to-asm cl (list "-std=c11" "-O2" "-march=x86-64-v3" "-ffp-contract=fast" "-Iext/ml_mobile")
+                            (c (to-asm cl (list "--target=x86_64-linux-gnu" "-nostdlibinc" "-std=c11" "-O2" "-march=x86-64-v3" "-ffp-contract=fast"
+                                                "-Iext/ml_mobile")
                                        "ext/ml_mobile/ampk_tier_scalar.c" s-path))
                             (n (if (fx= (at c 0) 0) (count-x64-fma (s/split-lines (read-file s-path))) 0)))
                        (if (fx> n 0)
@@ -248,19 +400,25 @@
       (if (and (pairp ccs) (fx= fails 0)) (print "[PASS] x86-64 FMA audit: no fused multiply-add at -march=x86-64-v3") nil)
       (fx+ fails canary))))
 
-;; The paths of the named compilers that are installed, in order.
-(def- compilers ((names (list str))) -> (list str) (!fs-ro !exec)
-  (if (null names)
-    nil
-    (let ((p (sh/sys-which (car names))))
-      (if (null p) (compilers (cdr names)) (cons p (compilers (cdr names)))))))
+;; The host gcc when it targets x86-64 (gcc -dumpmachine), else nil; clang takes an explicit target instead.
+(def- x64-gcc () -> (? str) (!io !fs-ro !exec)
+  (let ((gc (sh/sys-which "gcc")))
+    (if (null gc)
+      nil
+      (let ((r (sh/exec-cmd (list gc "-dumpmachine") "")))
+        (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "x86_64")) gc nil)))))
+
+;; The compilers of the x86-64 audit: clang (any host, explicit target) and an x86-64 gcc.
+(def- x64-compilers () -> (list str) (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (gc (x64-gcc)))
+    (append (if (null cl) nil (list cl)) (if (null gc) nil (list gc)))))
 
 ;; Every compiler at every level.
-(def- x64-ccs ((ccs (list str)) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- x64-ccs ((ccs (list str)) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null ccs) 0 (fx+ (x64-opts (car ccs) opts dir) (x64-ccs (cdr ccs) opts dir))))
 
 ;; One compiler at every level.
-(def- x64-opts ((cc str) (opts (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- x64-opts ((cc str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts) 0 (fx+ (x64-units cc (units) (car opts) dir) (x64-opts cc (cdr opts) dir))))
 
 ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
@@ -268,20 +426,8 @@
   (let ((env (sh/getenv "WASM_LD")))
     (if (and (stringp env) (sh/exec-p env)) env (sh/which "wasm-ld"))))
 
-;; The JavaScript smoke: instantiate the module and check one eight-partial dot product bit for bit.
-(def- wasm-js ((wasm str)) -> str
-  (cat "const fs = require('fs');\n"
-       "const m = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('" wasm "')), {});\n"
-       "const e = m.exports, base = e.__heap_base.value;\n"
-       "const f = new Float32Array(e.memory.buffer, base, 4);\n"
-       "f.set([1.5, 2.0, 2.0, 0.25]);\n"
-       "const r = Math.fround(e.ampk_dot_f32_scalar(base, base + 8, 2));\n"
-       "const u = new Uint32Array(new Float32Array([r]).buffer)[0];\n"
-       "if (u !== 0x40600000) { console.log('[FAIL] wasm32 dot: got ' + u.toString(16)); process.exit(1); }\n"
-       "console.log('[PASS] wasm32 scalar tier runs: dot product bit-exact');\n"))
-
-;; The wasm32 smoke: compile the units freestanding (no -frounding-math, which wasm32 rejects), then link
-;; and run them when wasm-ld and node or bun are present. Returns the failure count.
+;; The wasm32 build check: compile the units freestanding (no -frounding-math, which wasm32 rejects), then
+;; link them with every kernel exported when wasm-ld is present. Returns the failure count.
 (def- run-wasm ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
@@ -298,28 +444,25 @@
   (if (null us) nil (cons (cat dir (cat "/w-" (cat (sh/basename (car (car us))) ".o"))) (wasm-objs (cdr us) dir))))
 
 ;; Compile each unit to its object; the first failing result, or the last success.
-(def- wasm-compile ((cl str) (flags (list str)) (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !exec)
+(def- wasm-compile ((cl str) (flags (list str)) (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !fs-ro !exec)
   (if (null us)
     (vec 0 "" "")
     (let ((c (sh/exec-cmd (cons cl (append flags (list (car (car us)) "-o" (car objs)))) "")))
       (if (fx= (at c 0) 0) (wasm-compile cl flags (cdr us) (cdr objs)) c))))
 
-;; Link the wasm32 objects and run the JavaScript smoke, or SKIP lines for missing tools.
+;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
 (def- wasm-link-run ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((ld (find-wasm-ld)) (js (or (sh/which "node") (sh/which "bun"))))
-    (cond
-      ((null ld) (print "[SKIP] wasm32 link and run: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)") 0)
-      (t (let* ((wasm (cat dir "/ampk.wasm"))
-                (l (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=ampk_dot_f32_scalar" "--export=__heap_base"
-                                                       "-o" wasm) objs)) "")))
-           (cond
-             ((not (fx= (at l 0) 0)) (print-err (cat "[FAIL] wasm32 link: " (at l 2))) 1)
-             ((null js) (print "[PASS] wasm32 link") (print "[SKIP] wasm32 run: node or bun not found") 0)
-             (t (let* ((script (cat dir "/smoke.js"))
-                       (_ (write-file script (wasm-js wasm)))
-                       (r (sh/exec-cmd (list js script) "")))
-                  (print (s/trim (at r 1)))
-                  (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] wasm32 run: " (at r 2))) 1))))))))))
+  (let ((ld (find-wasm-ld)))
+    (if (null ld)
+      (progn (print "[SKIP] wasm32 link: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)") 0)
+      (let ((l (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=ampk_quant_a8_32_scalar"
+                                                   "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
+                                                   "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier"
+                                                   "--export=ampk_find_tier" "-o" (cat dir "/ampk.wasm"))
+                                             objs)) "")))
+        (if (fx= (at l 0) 0)
+          (progn (print "[PASS] wasm32 link of every unit, every kernel exported") 0)
+          (progn (print-err (cat "[FAIL] wasm32 link: " (at l 2))) 1))))))
 
 ;; Build and run fenv_test natively with every available compiler at -O2; returns the failure count.
 (def- run-fenv-native ((dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -353,12 +496,14 @@
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
         "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"))
 
-;; Run a built fenv_test (argv) and report it under label; 0 on success.
-(def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
+;; Run a built test program (argv) and report it under label: it passes only with exit 0, its success marker
+;; ("[PASS] fenv" or "[PASS] dispatch") on stdout and no [FAIL] line on either stream. 0 on success.
+(def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !fs-ro !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] " (cat label (cat " compile: " (at c 2))))) 1)
-    (let ((r (sh/exec-cmd argv "")))
-      (if (fx= (at r 0) 0)
+    (let* ((r (sh/exec-cmd argv ""))
+           (want (if (s/contains label "dispatch") "[PASS] dispatch" "[PASS] fenv")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) want) (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))
         (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at r 1)))))) 0)
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) 1)))))
 
@@ -369,15 +514,16 @@
 
 ;; Link one freestanding AArch64 test program (static, no libc) from main-src and the executor units: the
 ;; compile result. The FP wrapper adds -frounding-math and the DotProd unit its own -march.
-(def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !exec)
-  (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-O2"))
+(def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector" "-O2"))
          (fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
                                            "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cl (append (base-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
-                                             "-ffreestanding" "-O2" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "")
+                                             "-ffreestanding" "-fno-stack-protector" "-O2" "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
+                                             "-o" dp))) "")
                c1)))
     (if (not (fx= (at c2 0) 0))
       c2
@@ -405,6 +551,51 @@
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod"))
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod"))))))))))
 
+;; The number of SKIP lines this suite prints, from the same tool checks its audits make.
+(def- build-skips () -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
+    (fx+ (fx+ (if (null cl) 4 (fx+ (if (null (find-a64-gcc)) 1 0) (if (null (find-wasm-ld)) 1 0)))
+              (fx+ (if (null (x64-gcc)) 1 0) (if (null gc) 1 0)))
+         (if (or (null cl) (null (find-lld)) (null (sh/find-qemu-aarch64))) 1 0))))
+
+;; The .c files of ext/ml_mobile/, sorted.
+(def- ext-c-files () -> (list str) !fs-ro
+  (s/sort-strings (c-only (sys-readdir "ext/ml_mobile"))))
+
+;; The entries ending in .c, as ext/ml_mobile/ paths.
+(def- c-only ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((s/ends-with (car xs) ".c") (cons (cat "ext/ml_mobile/" (car xs)) (c-only (cdr xs))))
+    (t (c-only (cdr xs)))))
+
+;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the
+;; DotProd unit or the FP wrapper), so no new unit escapes the audits. Returns the failure count.
+(def- check-unit-lists () -> i64 (!io !fs-ro)
+  (let* ((audited (unit-paths (units)))
+         (built (append (mk-unit-paths (mk-flags "" "MLM_UNITS"))
+                        (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c")))
+         (fails (missing-units (ext-c-files) audited built)))
+    (if (fx= fails 0) (print "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile") nil)
+    fails))
+
+;; The paths of the audited units.
+(def- unit-paths ((us (list (pair str str)))) -> (list str)
+  (if (null us) nil (cons (car (car us)) (unit-paths (cdr us)))))
+
+;; The paths of the Makefile's MLM_UNITS stems.
+(def- mk-unit-paths ((stems (list str))) -> (list str)
+  (if (null stems) nil (cons (cat "ext/ml_mobile/" (cat (car stems) ".c")) (mk-unit-paths (cdr stems)))))
+
+;; Count the files absent from either list, printing each.
+(def- missing-units ((files (list str)) (audited (list str)) (built (list str))) -> i64 !io
+  (if (null files)
+    0
+    (let ((a (has-word audited (car files))) (b (has-word built (car files))))
+      (if (not a) (print-err (cat "[FAIL] unit lists: " (cat (car files) " is not in the audit's units"))) nil)
+      (if (not b) (print-err (cat "[FAIL] unit lists: " (cat (car files) " is not built by make ml-mobile-runtime"))) nil)
+      (fx+ (fx+ (if a 0 1) (if b 0 1)) (missing-units (cdr files) audited built)))))
+
 ;; Entry: run every audit; 0 when nothing failed (skips are printed, never counted as passes).
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
@@ -413,8 +604,13 @@
          (dir (if (null rest) "/tmp/ampk-builds" (car rest)))
          (_ (sh/mkdir-p dir))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))
-         (fails (fx+ (fx+ (run-a64-audit opts dir) (run-x64-audit opts dir))
+         (fails (fx+ (fx+ (fx+ (fx+ (check-mk-flags (required-flags)) (check-unit-lists)) (run-shipped-audit dir))
+                          (fx+ (run-a64-audit opts dir) (run-x64-audit opts dir)))
                      (fx+ (run-wasm dir) (fx+ (run-fenv-native dir) (run-a64-tests dir))))))
-    (if (fx= fails 0)
-      (progn (print "[PASS] kernel builds: ISA, FMA, wasm32, FP-environment and dispatch audits") 0)
-      (progn (print-err (cat "[FAIL] kernel builds: " (cat (str fails) " check(s) failed"))) 1))))
+    (cond
+      ((not (fx= fails 0)) (print-err (cat "[FAIL] kernel builds: " (cat (str fails) " check(s) failed"))) 1)
+      ((fx> (build-skips) 0)
+       (print (cat "[PASS-WITH-SKIPS] kernel builds: every executed ISA, FMA, wasm32, FP-environment and dispatch audit ("
+                   (cat (str (build-skips)) " skipped checks above are NOT verified)")))
+       0)
+      (t (print "[PASS] kernel builds: ISA, FMA, wasm32, FP-environment and dispatch audits, 0 skipped") 0))))

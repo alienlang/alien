@@ -1,7 +1,8 @@
 /* AMPK floating-point environment save, set and restore (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 5.1).
  * This translation unit is compiled with -frounding-math; Clang also sees FENV_ACCESS. The register
  * writes sit behind compiler barriers, and callers reach these functions across a translation-unit
- * boundary that link-time optimization never crosses, so no floating-point work moves across them. */
+ * boundary that link-time optimization never crosses (every ml_mobile unit builds with -fno-lto), so no
+ * floating-point work moves across them. */
 #if defined(__clang__) && !defined(__wasm__)
 #pragma STDC FENV_ACCESS ON
 #endif

@@ -17,9 +17,13 @@
 #if defined(__FAST_MATH__)
 #error "AMPK must not be compiled with -ffast-math"
 #endif
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+#error "AMPK must not be compiled with -ffinite-math-only"
+#endif
 
-/* The kernels build freestanding (the WebAssembly module links no libc), so byte copies use the
- * compiler builtins, which GCC and Clang expand inline for these small fixed sizes. */
+/* Byte copies use the compiler builtins, which GCC and Clang usually expand inline for these small
+ * fixed sizes; at -O0 they may emit calls to memcpy and memset instead, so a freestanding build (the
+ * WebAssembly module links no libc) must provide those two functions. */
 #define AMPK_MEMCPY(d, s, n) __builtin_memcpy((d), (s), (n))
 #define AMPK_MEMSET(d, v, n) __builtin_memset((d), (v), (n))
 

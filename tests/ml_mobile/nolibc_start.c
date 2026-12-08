@@ -36,7 +36,7 @@ void *memcpy(void *d, const void *s, size_t n) {
 void *memmove(void *d, const void *s, size_t n) {
     unsigned char *dp = d;
     const unsigned char *sp = s;
-    if (dp < sp) {
+    if ((uintptr_t)dp < (uintptr_t)sp) {
         while (n--) *dp++ = *sp++;
     } else {
         while (n--) dp[n] = sp[n];

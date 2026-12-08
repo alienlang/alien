@@ -24,10 +24,6 @@
 (def- owned-dirs () -> (list str)
   (list "lib/ml_mobile" "ext/ml_mobile" "tests/ml_mobile" "bench/ml_mobile" "bench/verify/ml_mobile" "examples/ml_mobile"))
 
-;; The directories whose every file the manifest must list.
-(def- manifest-dirs () -> (list str)
-  (list "tests/ml_mobile" "lib/ml_mobile"))
-
 ;; Recursively collect the relative paths of the regular files under abs-dir, skipping dot entries.
 (def- walk-entries ((abs-dir str) (rel str) (entries (list str)) (acc (list str))) -> (list str) !fs-ro
   (if (null entries)
@@ -36,7 +32,7 @@
            (child-abs (sh/path-join abs-dir e))
            (child-rel (cat rel (cat "/" e))))
       (cond
-        ((s/starts-with e ".") (walk-entries abs-dir rel (cdr entries) acc))
+        ((or (equal e ".") (equal e "..")) (walk-entries abs-dir rel (cdr entries) acc))
         ((sh/dir-p child-abs)
          (walk-entries abs-dir rel (cdr entries) (walk-entries child-abs child-rel (sys-readdir child-abs) acc)))
         (t (walk-entries abs-dir rel (cdr entries) (cons child-rel acc)))))))
@@ -56,66 +52,14 @@
     ((s/ends-with (car paths) suffix) (cons (car paths) (with-suffix (cdr paths) suffix)))
     (t (with-suffix (cdr paths) suffix))))
 
-;; The fields of each manifest line that is neither blank nor a # comment.
-(def- manifest-rows ((lines (list str))) -> (list (list str))
-  (if (null lines)
-    nil
-    (let ((ln (s/trim (car lines))))
-      (if (or (equal ln "") (s/starts-with ln "#"))
-        (manifest-rows (cdr lines))
-        (cons (s/split-ws ln) (manifest-rows (cdr lines)))))))
-
-;; Print a failure and return 1.
-(def- fail1 ((msg str)) -> i64 !io
-  (progn (print-err (cat "[FAIL] manifest: " msg)) 1))
-
-;; Count the entries of xs that are not in set (a map), printing each under label.
-(def- count-missing ((xs (list str)) (set (map str bool)) (label str)) -> i64 !io
-  (cond
-    ((null xs) 0)
-    ((has set (car xs)) (count-missing (cdr xs) set label))
-    (t (fx+ (fail1 (cat label (car xs))) (count-missing (cdr xs) set label)))))
-
-;; A set (map to t) of the strings in xs.
-(def- to-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
-  (if (null xs) acc (to-set (cdr xs) (put acc (car xs) t))))
-
-;; Check one file row: two fields, a unique existing path, and known suite ids. Returns the failure count.
-(def- check-row ((row (list str)) (seen (map str bool)) (reg (map str bool))) -> i64 (!io !fs-ro)
-  (if (not (fx= (len row) 2))
-    (fail1 (cat "a file line needs a path and its suites: " (string-join row " ")))
-    (let* ((path (car row))
-           (ids (s/split-char (car (cdr row)) ",")))
-      (fx+ (if (has seen path) (fail1 (cat "duplicate entry " path)) 0)
-           (fx+ (if (sh/file-p path) 0 (fail1 (cat "stale entry (no such file) " path)))
-                (count-missing ids reg (cat path ": unknown suite id ")))))))
-
-;; Check every file row in order, threading the set of paths seen so far.
-(def- check-rows ((rows (list (list str))) (seen (map str bool)) (reg (map str bool))) -> i64 (!io !fs-ro)
-  (if (null rows)
-    0
-    (fx+ (check-row (car rows) seen reg) (check-rows (cdr rows) (put seen (car (car rows)) t) reg))))
-
-;; The manifest suite: the suites: line equals this runner's registry, every row is well formed, and the
-;; rows list exactly the files under tests/ml_mobile/ and lib/ml_mobile/. Returns the failure count.
-(def- run-manifest () -> i64 (!io !fs-ro)
-  (let* ((rows (manifest-rows (s/split-lines (read-file "tests/ml_mobile/manifest.txt"))))
-         (head (if (null rows) nil (car rows)))
-         (reg-ids (if (and (pairp head) (equal (car head) "suites:")) (cdr head) nil))
-         (files (if (null reg-ids) rows (cdr rows)))
-         (reg (to-set reg-ids (map)))
-         (listed (to-set (map-car files) (map)))
-         (fails (fx+ (if (equal reg-ids (suite-ids)) 0
-                       (fail1 (cat "the suites: line must read: suites: " (string-join (suite-ids) " "))))
-                     (fx+ (check-rows files (map) reg)
-                          (count-missing (walk-dirs (manifest-dirs)) listed "file missing from the manifest: ")))))
-    (if (fx= fails 0)
-      (progn (print (cat "[PASS] manifest: " (cat (str (len files)) " files, each mapped to registered suites"))) 0)
-      fails)))
-
-;; The first field of every row.
-(def- map-car ((rows (list (list str)))) -> (list str)
-  (if (null rows) nil (cons (car (car rows)) (map-car (cdr rows)))))
+;; The manifest suite: the structured audit of tools/scripts/check-test-hygiene.aln (--only-ml-mobile), the
+;; single definition of the manifest rules: every file mapped once, the registry equal to suite-ids, and every
+;; suite really using the files mapped to it. Returns the failure count.
+(def- run-manifest () -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/check-test-hygiene.aln" "--only-ml-mobile") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] ml_mobile manifest"))
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
 ;; The pure suite: every lib/ml_mobile module builds with --strict-types --caps none. Returns the failure count.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
@@ -143,38 +87,89 @@
         (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln files"))) 0)
         (progn (print-err (cat "[FAIL] alien-fmt --check: " (cat (at r 1) (at r 2)))) 1)))))
 
-;; True when line ln starts a C function definition: an unindented signature ending in "{".
-(def- c-def-start-p ((ln str)) -> bool
-  (and (fx> (len ln) 0) (not (s/starts-with ln " ")) (not (s/starts-with ln "#")) (not (s/starts-with ln "/"))
-       (not (s/starts-with ln "}")) (s/ends-with ln "{") (s/contains ln "(") (not (s/contains ln "="))))
+;; The index just past the end of line from i (the newline itself is left for the caller to count).
+(def- skip-line ((t0 str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte t0 i) 10)) i (skip-line t0 (fx+ i 1) n)))
 
-;; True when line ln starts an Alien top-level form or its docblock (column 0).
-(def- aln-top-p ((ln str)) -> bool
-  (or (s/starts-with ln "(") (s/starts-with ln ";")))
+;; The index just past the closing quote q of a string or character literal from i, and the newlines inside:
+;; (index . newlines). Backslash escapes are skipped.
+(def- skip-quoted ((t0 str) (i i64) (n i64) (q i64) (nl i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i n) (cons i nl))
+    ((fx= (byte t0 i) 92) (skip-quoted t0 (fx+ i 2) n q (if (and (fx< (fx+ i 1) n) (fx= (byte t0 (fx+ i 1)) 10)) (fx+ nl 1) nl)))
+    ((fx= (byte t0 i) q) (cons (fx+ i 1) nl))
+    (t (skip-quoted t0 (fx+ i 1) n q (if (fx= (byte t0 i) 10) (fx+ nl 1) nl)))))
 
-;; The longest function in lines: C functions run from their signature to the first column-0 "}"; Alien
-;; definitions from a column-0 "(def" to the next column-0 form or comment. Returns (length . first line).
-(def- longest-fn ((lines (list str)) (c bool) (i i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
-  (if (null lines)
-    (if (and (not c) (fx>= start 0) (fx> (fx- i start) (car best))) (cons (fx- i start) (fx+ start 1)) best)
-    (let* ((ln (car lines))
-           (closes (if c (and (fx>= start 0) (equal ln "}")) (and (fx>= start 0) (aln-top-p ln))))
-           (len-here (if c (fx+ (fx- i start) 1) (fx- i start)))
-           (best2 (if (and closes (fx> len-here (car best))) (cons len-here (fx+ start 1)) best))
-           (start2 (cond
-                     ((and c closes) -1)
-                     ((and c (c-def-start-p ln)) i)
-                     ((and (not c) (s/starts-with ln "(def")) i)
-                     ((and (not c) closes) -1)
-                     (t start))))
-      (longest-fn (cdr lines) c (fx+ i 1) start2 best2))))
+;; The index just past the end of a block comment from i, and its newlines: (index . newlines).
+(def- skip-block ((t0 str) (i i64) (n i64) (nl i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= (fx+ i 1) n) (cons n nl))
+    ((and (fx= (byte t0 i) 42) (fx= (byte t0 (fx+ i 1)) 47)) (cons (fx+ i 2) nl))
+    (t (skip-block t0 (fx+ i 1) n (if (fx= (byte t0 i) 10) (fx+ nl 1) nl)))))
+
+;; The longest C function body as (lines . first line): a depth-0 brace block opened right after a ")",
+;; counted from its "{" line to its "}" line, whatever the signature's layout. Strings, character literals
+;; and comments are skipped.
+(def- c-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (prev i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
+  (if (fx>= i n)
+    best
+    (let ((c (byte t0 i)) (c2 (if (fx< (fx+ i 1) n) (byte t0 (fx+ i 1)) 0)))
+      (cond
+        ((fx= c 10) (c-longest t0 (fx+ i 1) n (fx+ line 1) depth prev start best))
+        ((and (fx= c 47) (fx= c2 47)) (c-longest t0 (skip-line t0 i n) n line depth prev start best))
+        ((and (fx= c 47) (fx= c2 42))
+         (let ((r (skip-block t0 (fx+ i 2) n 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth prev start best)))
+        ((or (fx= c 34) (fx= c 39))
+         (let ((r (skip-quoted t0 (fx+ i 1) n c 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth c start best)))
+        ((fx= c 123)
+         (c-longest t0 (fx+ i 1) n line (fx+ depth 1) c (if (and (fx= depth 0) (fx= prev 41)) line start) best))
+        ((fx= c 125)
+         (let* ((d (fx- depth 1))
+                (closes (and (fx= d 0) (fx>= start 0)))
+                (len-here (fx+ (fx- line start) 1)))
+           (c-longest t0 (fx+ i 1) n line d c (if closes -1 start)
+                      (if (and closes (fx> len-here (car best))) (cons len-here start) best))))
+        ((or (fx= c 32) (fx= c 9) (fx= c 13)) (c-longest t0 (fx+ i 1) n line depth prev start best))
+        (t (c-longest t0 (fx+ i 1) n line depth c start best))))))
+
+;; True when the text at i (just past a "(") begins a definition form: def, def-, defun or defmacro.
+(def- def-head-p ((t0 str) (i i64) (n i64)) -> bool
+  (and (fx< (fx+ i 3) n) (fx= (byte t0 i) 100) (fx= (byte t0 (fx+ i 1)) 101) (fx= (byte t0 (fx+ i 2)) 102)))
+
+;; The longest Alien definition as (lines . first line): a (def...) form at paren depth 0, or 1 inside a
+;; (module ...), counted from its first to its last line. Strings, comments, |symbols| and #\ characters are
+;; skipped.
+(def- aln-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (ddepth i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
+  (if (fx>= i n)
+    best
+    (let ((c (byte t0 i)))
+      (cond
+        ((fx= c 10) (aln-longest t0 (fx+ i 1) n (fx+ line 1) depth ddepth start best))
+        ((fx= c 59) (aln-longest t0 (skip-line t0 i n) n line depth ddepth start best))
+        ((fx= c 34) (let ((r (skip-quoted t0 (fx+ i 1) n 34 0))) (aln-longest t0 (car r) n (fx+ line (cdr r)) depth ddepth start best)))
+        ((fx= c 124) (let ((r (skip-quoted t0 (fx+ i 1) n 124 0))) (aln-longest t0 (car r) n (fx+ line (cdr r)) depth ddepth start best)))
+        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (byte t0 (fx+ i 1)) 92)) (aln-longest t0 (fx+ i 3) n line depth ddepth start best))
+        ((fx= c 40)
+         (let ((opens (and (fx< ddepth 0) (fx<= depth 1) (def-head-p t0 (fx+ i 1) n))))
+           (aln-longest t0 (fx+ i 1) n line (fx+ depth 1) (if opens depth ddepth) (if opens line start) best)))
+        ((fx= c 41)
+         (let* ((d (fx- depth 1))
+                (closes (fx= d ddepth))
+                (len-here (fx+ (fx- line start) 1)))
+           (aln-longest t0 (fx+ i 1) n line d (if closes -1 ddepth) (if closes -1 start)
+                        (if (and closes (fx> len-here (car best))) (cons len-here start) best))))
+        (t (aln-longest t0 (fx+ i 1) n line depth ddepth start best))))))
 
 ;; Check one file against the 2,000-line cap and, where it applies, the 150-line function cap.
 (def- check-size ((path str)) -> i64 (!io !fs-ro)
-  (let* ((lines (s/split-lines (read-file path)))
+  (let* ((text (read-file path))
+         (lines (s/split-lines text))
          (c (or (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
          (fn-cap (or c (and (s/ends-with path ".aln") (not (s/starts-with path "lib/")))))
-         (lf (if fn-cap (longest-fn lines c 0 -1 (cons 0 0)) (cons 0 0)))
+         (lf (cond
+               ((not fn-cap) (cons 0 0))
+               (c (c-longest text 0 (len text) 1 0 0 -1 (cons 0 0)))
+               (t (aln-longest text 0 (len text) 1 0 -1 -1 (cons 0 0)))))
          (too-long (fx> (len lines) 2000))
          (fn-long (fx> (car lf) 150)))
     (if too-long (print-err (cat "[FAIL] size: " (cat path (cat " has " (cat (str (len lines)) " lines (cap 2,000)"))))) nil)
@@ -184,12 +179,36 @@
       nil)
     (fx+ (if too-long 1 0) (if fn-long 1 0))))
 
-;; The size suite over every owned source (lib/ function caps are Phase 0's). Returns the failure count.
-(def- run-size () -> i64 (!io !fs-ro)
-  (let* ((files (walk-dirs (owned-dirs)))
+;; n numbered statement lines with the given indent and line template parts.
+(def- filler ((n i64) (pre str) (post str)) -> str
+  (if (fx<= n 0) "" (cat pre (cat (str n) (cat post (filler (fx- n 1) pre post))))))
+
+;; Over-cap fixtures the scanners must flag: a C function whose brace sits on the line after a two-line
+;; signature, and an Alien definition nested in a module. Returns the failure count.
+(def- size-canaries ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let* ((cpath (cat dir "/canary_next_line_brace.c"))
+         (apath (cat dir "/canary_nested.aln"))
+         (_ (write-file cpath (cat "static int f(int x,\n             int y)\n{\n" (cat (filler 150 "    x += " ";\n") "    return x + y;\n}\n"))))
+         (_ (write-file apath (cat "(module m\n  (export f)\n  ;; f\n  (def f ((x i64)) -> i64\n    (fx+ x\n"
+                                    (cat (filler 150 "      " "\n") "      0)))\n"))))
+         (cl (c-longest (read-file cpath) 0 (len (read-file cpath)) 1 0 0 -1 (cons 0 0)))
+         (al (aln-longest (read-file apath) 0 (len (read-file apath)) 1 0 -1 -1 (cons 0 0)))
+         (ok (and (fx> (car cl) 150) (fx> (car al) 150))))
+    (if ok
+      (progn (print (cat "[PASS] size canaries: a next-line-brace C function (" (cat (str (car cl)) (cat " lines) and a module-nested definition ("
+                         (cat (str (car al)) " lines) are measured")))))
+             0)
+      (progn (print-err (cat "[FAIL] size canaries: measured " (cat (str (car cl)) (cat " and " (cat (str (car al)) " lines, want > 150 each")))))
+             1))))
+
+;; The size suite over every owned source (lib/ function caps are Phase 0's), after its canaries. Returns the
+;; failure count.
+(def- run-size ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let* ((canary-fails (size-canaries dir))
+         (files (walk-dirs (owned-dirs)))
          (srcs (append (with-suffix files ".aln") (append (with-suffix files ".c") (append (with-suffix files ".h")
                        (with-suffix files ".m")))))
-         (fails (size-loop srcs 0)))
+         (fails (fx+ canary-fails (size-loop srcs 0))))
     (if (fx= fails 0)
       (print (cat "[PASS] size: " (cat (str (len srcs)) " owned sources within 2,000 lines and 150-line functions")))
       nil)
@@ -205,7 +224,7 @@
                  ((equal id "manifest") (run-manifest))
                  ((equal id "pure") (run-pure dir))
                  ((equal id "fmt") (run-fmt))
-                 ((equal id "size") (run-size))
+                 ((equal id "size") (run-size dir))
                  (t (progn (print-err (cat "[FAIL] no in-process suite " id)) 1)))))
     (if (fx= fails 0) 0 1)))
 
