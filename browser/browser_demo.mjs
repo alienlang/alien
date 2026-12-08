@@ -10,7 +10,7 @@ const MAX_DOC_BYTES = 4 * 1024 * 1024; // matches max-doc-bytes in browser_wasm.
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "8.2";
+const ASSET_VER = "8.3";
 const DIRECT_TIMEOUT_MS = 7000;
 const PROXY_TIMEOUT_MS = 5500;
 const READER_TIMEOUT_MS = 10000;
@@ -466,18 +466,23 @@ async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapP
     const dec = new TextDecoder("utf-8", { fatal: false });
     let acc = "";
     let received = 0;
-    let lastEmit = performance.now();
+    let lastEmit = 0;
     let emitCount = 0;
+    let hasNonWs = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength) {
           received += value.byteLength;
-          acc += dec.decode(value, { stream: true });
+          const piece = dec.decode(value, { stream: true });
+          if (!hasNonWs && /\S/.test(piece)) hasNonWs = true;
+          acc += piece;
           const now = performance.now();
           const minGap = Math.max(120, Math.min(600, acc.length >> 7));
-          if (onChunk && emitCount < 6 && (acc.length >= 1024 || (emitCount === 0 && acc.length >= 320)) && now - lastEmit >= minGap) {
+          if (onChunk && emitCount < 6 && hasNonWs &&
+              (acc.length >= 1024 || (emitCount === 0 && acc.length >= 320)) &&
+              (emitCount === 0 || now - lastEmit >= minGap)) {
             emitCount++;
             lastEmit = now;
             onChunk(fmt(acc), received, total);
@@ -488,11 +493,13 @@ async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapP
           }
         }
       }
-      acc += dec.decode();
+      const tail = dec.decode();
+      if (!hasNonWs && /\S/.test(tail)) hasNonWs = true;
+      acc += tail;
     } finally {
       try { reader.releaseLock(); } catch {}
     }
-    if (!acc.trim()) throw new Error("empty response");
+    if (!hasNonWs) throw new Error("empty response");
     return fmt(acc);
   } finally {
     c.done();
@@ -699,7 +706,8 @@ async function runAttempt(a, u, signal, onPartial) {
         }
       }
     : null;
-  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, a.kind !== "jina");
+  const wrapPlain = a.kind !== "jina" && !/\.aml(?:\?|#|$)/i.test(a.pageUrl || u.href);
+  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, wrapPlain);
   if (a.kind === "jina") {
     if (isJinaErrorEnvelope(raw)) throw new Error("upstream TLS/connection error");
     return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null };
@@ -752,65 +760,68 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
     });
   }
 
+  if (proxyAttempts.length === 0) {
+    throw lastErr || new Error("network error");
+  }
+
+  return raceProxyAttempts(proxyAttempts, (a, sig, emit) => runAttempt(a, u, sig, emit), onPartial, signal, lastErr);
+}
+
+// Race proxy attempts in parallel. `start(attempt, signal, emit)` returns a promise of the page; `emit` forwards
+// a partial render. The first attempt to stream a partial claims the screen, and while it runs only its own
+// result is used: a sibling that finishes first (Jina reader mode against raw HTML, or the reverse) is held
+// back instead of replacing the page the user is already reading, and is used only if the claimed stream
+// then fails. With no partial on screen the first finished attempt wins; the error of the last failure is
+// reported once every attempt has failed.
+export function raceProxyAttempts(attempts, start, onPartial, signal, lastErr = null) {
   let claimed = null;
   let settled = false;
-  const ctls = proxyAttempts.map(() => new AbortController());
+  const ctls = attempts.map(() => new AbortController());
+  const held = new Map();
   let onParentAbort = null;
-  try {
-    return await new Promise((resolve, reject) => {
-      const doneOk = (res) => {
-        if (settled) return;
-        settled = true;
-        ctls.forEach((c) => c.abort());
-        resolve(res);
-      };
-      const doneErr = (err) => {
-        if (settled) return;
-        settled = true;
-        ctls.forEach((c) => c.abort());
-        reject(err || new Error("network error"));
-      };
-      onParentAbort = () => doneErr(new DOMException("aborted", "AbortError"));
-      if (signal) {
-        if (signal.aborted) { onParentAbort(); return; }
-        signal.addEventListener("abort", onParentAbort, { once: true });
-      }
-      let remaining = proxyAttempts.length;
-      let errOut = lastErr;
-      proxyAttempts.forEach((a, idx) => {
-        const emit = onPartial
-          ? (info) => {
-              if (settled) return;
-              if (claimed === null) {
-                claimed = idx;
-                ctls.forEach((c, j) => { if (j !== idx) c.abort(); });
-              }
-              if (claimed === idx) onPartial(info);
-            }
-          : null;
-        runAttempt(a, u, ctls[idx].signal, emit).then(
-          (res) => {
-            if (claimed === null || claimed === idx) {
-              claimed = idx;
-              doneOk(res);
-            }
-          },
-          (err) => {
-            if (claimed === idx) {
-              doneErr(err);
-              return;
-            }
-            if (claimed === null) errOut = err;
-            remaining--;
-            if (remaining === 0) doneErr(errOut);
-          },
-        );
-      });
+  return new Promise((resolve, reject) => {
+    const finish = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      ctls.forEach((c) => c.abort());
+      if (signal) signal.removeEventListener("abort", onParentAbort);
+      fn(v);
+    };
+    onParentAbort = () => finish(reject, new DOMException("aborted", "AbortError"));
+    if (signal) {
+      if (signal.aborted) { onParentAbort(); return; }
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    let remaining = attempts.length;
+    let errOut = lastErr;
+    attempts.forEach((a, idx) => {
+      const emit = onPartial
+        ? (info) => {
+            if (settled) return;
+            if (claimed === null) claimed = idx;
+            if (claimed === idx) onPartial(info);
+          }
+        : null;
+      start(a, ctls[idx].signal, emit).then(
+        (res) => {
+          if (settled) return;
+          if (claimed !== null && claimed !== idx) { held.set(idx, res); return; }
+          finish(resolve, res);
+        },
+        (err) => {
+          if (settled) return;
+          errOut = err;
+          remaining--;
+          if (claimed === idx) {
+            claimed = null;
+            const next = held.values().next();
+            if (!next.done) { finish(resolve, next.value); return; }
+          }
+          if (remaining === 0) finish(reject, errOut || new Error("network error"));
+        },
+      );
     });
-  } finally {
-    if (signal) signal.removeEventListener("abort", onParentAbort);
-    ctls.forEach((c) => c.abort());
-  }
+  });
 }
 
 // Clip a document to the Wasm input cap without splitting a UTF-8 sequence.
@@ -1311,6 +1322,11 @@ async function boot() {
         if (r.title) d.title = r.title;
         S.contentH = Math.max(S.cssH, r.content_h | 0);
         syncScrollHeight();
+        const maxY = Math.max(0, S.contentH - S.cssH);
+        if (S.scrollY > maxY) {
+          S.scrollY = maxY;
+          scroller.scrollTop = maxY;
+        }
         repaint();
       }
     } else {
@@ -1551,8 +1567,11 @@ async function boot() {
   viewport.focus({ preventScroll: true });
 }
 
-boot().catch((e) => {
-  const el = document.getElementById("boot-msg");
-  if (el) el.textContent = `Boot error: ${e && e.message ? e.message : e}`;
-  console.error(e);
-});
+// Boot only in a page, so tests can import the pure helpers above.
+if (typeof document !== "undefined") {
+  boot().catch((e) => {
+    const el = document.getElementById("boot-msg");
+    if (el) el.textContent = `Boot error: ${e && e.message ? e.message : e}`;
+    console.error(e);
+  });
+}
