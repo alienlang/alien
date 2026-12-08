@@ -1741,12 +1741,14 @@
 
 (xae-def-b xae-b-futurep "futurep" xae-futurep any)
 
-;; Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+;; Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+;; is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+;; enclosing definition's pending typed tail return (that is the result vector).
 (def xae-pmap-vec-loop (fn v i n genv acc) (!io !fs !net !exec !actors !jit !try)
   (if (fx>= i n)
     (values (apply vec (reverse acc)) genv)
-    (bind (val ng) (xae-apply-task fn (list (at v i)) genv)
-      (xae-pmap-vec-loop fn v (fx+ i 1) n ng (cons (xae-single val) acc)))))
+    (bind (val ng) (xae-apply-task-nt fn (list (at v i)) genv)
+      (xae-pmap-vec-loop fn v (fx+ i 1) n ng (cons val acc)))))
 
 ;; Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping.
 (def xae-b-pmap-vec (args genv) (!io !fs !net !exec !actors !jit !try)
@@ -1760,11 +1762,12 @@
        (xae-raise "Runtime type error"))
       (t (xae-pmap-vec-loop fn v 0 (len v) genv nil)))))
 
-;; Evaluates one pfold element by applying fn then combine under the task barrier.
+;; Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+;; `-> T` checks its own result rather than joining the caller's pending typed tail return.
 (def xae-pfold-step (fn combine el acc genv) (!io !fs !net !exec !actors !jit !try)
-  (bind (mapped ng1) (xae-apply-task fn (list el) genv)
-    (bind (nacc ng2) (xae-apply-task combine (list acc (xae-single mapped)) ng1)
-      (values (xae-single nacc) ng2))))
+  (bind (mapped ng1) (xae-apply-task-nt fn (list el) genv)
+    (bind (nacc ng2) (xae-apply-task-nt combine (list acc mapped) ng1)
+      (values nacc ng2))))
 
 ;; Folds a proper list left-to-right with xae-pfold-step under the task barrier.
 (def xae-pfold-list-loop (fn combine xs acc genv) (!io !fs !net !exec !actors !jit !try)
@@ -1805,8 +1808,8 @@
       (bind (r g1) (xae-pfold-idx-loop fn combine coll kind lo hi init genv)
         (if (= j 0)
           (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi r g1)
-          (bind (nt g2) (xae-apply-task combine (list total (xae-single r)) g1)
-            (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi (xae-single nt) g2)))))))
+          (bind (nt g2) (xae-apply-task-nt combine (list total (xae-single r)) g1)
+            (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi nt g2)))))))
 
 ;; Dispatches chunked pfold reduction over an indexed collection, returning init directly when empty.
 (def xae-pfold-run (fn combine init coll kind n genv) (!io !fs !net !exec !actors !jit !try)
