@@ -912,12 +912,13 @@ export function xaAirIpaGetLamTgt(lname: unknown, lfn: unknown, nc: bigint, call
 
 /**
  * Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
- * Returns `(spec-name . st2)` or nil.
+ * Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+ * integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
  */
 export function xaAirIpaGetHofSpec(hof: unknown, idx: bigint, lname: unknown, lfn: unknown, nc: bigint, an: unknown, callerAttrs: unknown, st: unknown): unknown {
   const hname = xaAirFnName(hof);
   const hcache = nth(2n, st);
-  const hkey = (hname + ("x01" + (al_str(idx) + ("x01" + (lname + ("x01" + al_str(nc)))))));
+  const hkey = (al_str(idx) + (":" + (al_str(nc) + (":" + (al_str(al_len(hname)) + (":" + (hname + lname)))))));
   const hit = (hcache.get(hkey) ?? null);
   if ((!(hit === null))) {
     return cons(hit, st);
