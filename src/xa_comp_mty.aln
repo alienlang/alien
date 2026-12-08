@@ -150,6 +150,20 @@
     (xa-nte-name-code (if (stringp m) (xa-nt-code-name m) (nth 1 m)) st0)
     m))
 
+;; True when a value of member `m` may carry the runtime identity of struct or ADT `nm`, the member read through its
+;; runtime view (`xa-mty-nt-rt-member`) with every nullable or union member of it spread (`xa-nt-members`), so a
+;; newtype over `(? Pt)` or `(or Pt str)` carries `Pt` exactly as one over `Pt` does; an unknown base (`0`, a
+;; parametric one included) may carry any.
+(def xa-mty-rt-nom-p (m nm st0)
+  (xa-mty-rt-nom-loop (xa-nt-members (xa-mty-nt-rt-member m st0)) nm))
+
+;; True when some member code of `cs` denotes the struct or ADT `nm` or is unknown.
+(def xa-mty-rt-nom-loop (cs nm)
+  (cond
+    ((null cs) nil)
+    ((or (equal (car cs) 0) (equal (xa-mty-nom (car cs)) nm)) t)
+    (t (xa-mty-rt-nom-loop (cdr cs) nm))))
+
 ;; True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
 ;; that base (a type, struct or variant pattern, a predicate) passes its values as it passes the base's own.
 (def xa-mty-nt-member-p (m st0)
@@ -297,7 +311,7 @@
 ;; runtime test sees it), plus symbol-admitting plain vectors (forgeries).
 (def xa-mty-nom-may-p (nm m cls cx)
   (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
-      (and (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) nm) (or (equal cls "S") (xa-mty-pfx-p cls "D:")))))
+      (and (xa-mty-rt-nom-p m nm (nth 1 cx)) (or (equal cls "S") (xa-mty-pfx-p cls "D:")))))
 
 ;; Predicate inclusion for a base-type string member `tm` of a pattern type.
 (def xa-mty-str-may-p (tm m cls cx)
@@ -480,10 +494,10 @@
        (or (equal cls "MAP") (and (equal cls "R") (null (xa-mty-pat-rec-disjoint-p (nth 1 s) (nth 2 s) m cx)))))
       ((equal k "var")
        (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
-           (and (equal cls (cat "D:" (nth 2 s))) (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) (nth 1 s)))))
+           (and (equal cls (cat "D:" (nth 2 s))) (xa-mty-rt-nom-p m (nth 1 s) (nth 1 cx)))))
       ((equal k "struct")
        (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
-           (and (equal cls "S") (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) (nth 1 s)))))
+           (and (equal cls "S") (xa-mty-rt-nom-p m (nth 1 s) (nth 1 cx)))))
       (t t))))
 
 ;; True when some summary of `ss` covers the atom.
@@ -643,49 +657,66 @@
 ;; Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
 ;; `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`), or over a
 ;; map, record or unknown base for a record arm (`(or FakeRec (record (:f Port)))`), passes the arm's test exactly as
-;; the base's own values do, so the arm could neither tell them apart nor keep its identity.
+;; the base's own values do, so the arm could neither tell them apart nor keep its identity; a plain vector or an
+;; unknown value forging the nominal's header is refused as a type pattern of that nominal is (`xa-mty-nom-forge-p`).
 (def xa-mty-chk-nom-adm (s pat res ms st cx)
-  (let ((m (xa-mty-nom-nt-hit (list s) res ms cx)))
-    (if (null m)
+  (let ((a (xa-mty-nom-nt-hit (list s) res ms cx)))
+    (if (null a)
       t
-      (xa-mty-err cx
-        (cat "pattern " (cat (format-sexp pat) (cat " cannot be decided against " (cat (xa-mty-fmt st cx)
-          (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test" (xa-mty-adm-hint m t cx))))))))))))
+      (let ((m (nth (car a) ms)))
+        (xa-mty-err cx
+          (cat "pattern " (cat (format-sexp pat) (cat " cannot be decided against " (cat (xa-mty-fmt st cx)
+            (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test"
+              (xa-mty-adm-hint m (xa-mty-nt-member-p m (nth 1 cx)) cx)))))))))))))
 
-;; First residual newtype member a struct, variant or record summary on the worklist `stk` (an `or` spread) matches
-;; through its erased base, else nil.
+;; First residual atom a struct, variant or record summary on the worklist `stk` (an `or` spread) cannot decide (a
+;; newtype member matching through its erased base, or a forgery), else nil; an atom, so an `any` member is a hit too.
 (def xa-mty-nom-nt-hit (stk res ms cx)
   (cond
     ((null stk) nil)
     ((and (equal (car (car stk)) "or") (pairp (nth 1 (car stk))))
      (xa-mty-nom-nt-hit (xa-append-fast (nth 1 (car stk)) (cdr stk)) res ms cx))
     ((xa-str-in (car (car stk)) "struct" "var" "rec")
-     (let ((m (if (equal (car (car stk)) "rec") (xa-mty-rec-nt-atom (car stk) res ms cx) (xa-mty-nom-nt-atom (car stk) res ms cx))))
-       (if (null m) (xa-mty-nom-nt-hit (cdr stk) res ms cx) m)))
+     (let ((a (if (equal (car (car stk)) "rec") (xa-mty-rec-nt-atom (car stk) res ms cx) (xa-mty-nom-nt-atom (car stk) res ms cx))))
+       (if (null a) (xa-mty-nom-nt-hit (cdr stk) res ms cx) a)))
     (t (xa-mty-nom-nt-hit (cdr stk) res ms cx))))
 
-;; First newtype member of the atoms `res` that record summary `s` may match (its erased base is a map, a record or
+;; First atom of `res` with a newtype member that record summary `s` may match (its erased base is a map, a record or
 ;; unknown, `xa-mty-nt-classes`), else nil.
 (def xa-mty-rec-nt-atom (s res ms cx)
   (if (null res)
     nil
     (let ((m (nth (car (car res)) ms)))
       (if (and (xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-sum-may-p s m (cdr (car res)) cx))
-        m
+        (car res)
         (xa-mty-rec-nt-atom s (cdr res) ms cx)))))
 
-;; First newtype member of the atoms `res` whose erased base is the nominal of struct or variant summary `s` at the
-;; atom class `s` tests (`"S"`, or `"D:<variant>"`), else nil.
+;; First atom of `res` that struct or variant summary `s` cannot decide: a newtype member whose erased base is the
+;; nominal of `s` at the atom class `s` tests (`"S"`, or `"D:<variant>"`) or is unknown (an `"ANY"` atom: a parametric
+;; base, a generic newtype over `(? (D a))` included), or a forgery of the nominal (`xa-mty-nom-forge-p`), else nil.
 (def xa-mty-nom-nt-atom (s res ms cx)
   (if (null res)
     nil
     (let* ((m (nth (car (car res)) ms))
            (cls (cdr (car res))))
-      (if (and (xa-mty-nt-member-p m (nth 1 cx))
-               (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) (nth 1 s))
-               (if (equal (car s) "var") (equal cls (cat "D:" (nth 2 s))) (equal cls "S")))
-        m
+      (if (or (and (xa-mty-nt-member-p m (nth 1 cx))
+                   (or (equal cls "ANY")
+                       (and (xa-mty-rt-nom-p m (nth 1 s) (nth 1 cx))
+                            (if (equal (car s) "var") (equal cls (cat "D:" (nth 2 s))) (equal cls "S")))))
+              (xa-mty-nom-forge-p s m cls cx))
+        (car res)
         (xa-mty-nom-nt-atom s (cdr res) ms cx)))))
+
+;; True when atom `(m . cls)` may forge the nominal of struct or variant summary `s`, whose arm would then type the
+;; forged fields as declared: a plain vector that may hold the nominal's header (`xa-mty-vec-sym-p`) when the nominal is
+;; inexact (parameterized, or holding a refined newtype or an effect claim), or an unknown value when no unknown value
+;; may be cast to the nominal (`xa-gtyp-eff-cast-bad-p`), the rules type patterns and calls follow.
+(def xa-mty-nom-forge-p (s m cls cx)
+  (cond
+    ((equal cls "VEC")
+     (and (xa-mty-vec-sym-p m (nth 0 cx)) (null (xa-mty-exact-p (xa-mty-open-adt (cat "struct:" (nth 1 s)) cx) nil cx))))
+    ((equal cls "ANY") (xa-gtyp-eff-cast-bad-p (xa-mty-open-adt (cat "struct:" (nth 1 s)) cx) (nth 0 cx)))
+    (t nil)))
 
 ;; Record members of `ms`.
 (def xa-mty-rec-members (ms acc)
@@ -788,7 +819,7 @@
 (def xa-mty-nt-over-loop (ms nm cx)
   (cond
     ((null ms) nil)
-    ((and (xa-mty-nt-member-p (car ms) (nth 1 cx)) (equal (xa-mty-nom (xa-mty-nt-rt-member (car ms) (nth 1 cx))) nm))
+    ((and (xa-mty-nt-member-p (car ms) (nth 1 cx)) (xa-mty-rt-nom-p (car ms) nm (nth 1 cx)))
      (car ms))
     (t (xa-mty-nt-over-loop (cdr ms) nm cx))))
 
@@ -885,6 +916,13 @@
   (let ((rs (xa-mty-residual st (nth 2 spec) cx)))
     (xa-mty-chk-admissible (list "ty" (nth 1 spec) t) (car rs) (cdr rs) st cx)))
 
+;; Admissibility of a variant pattern inside another pattern, read through the marker `(__xa_mty D nil variant V
+;; priors)` over the static type `st` of the value it matches: a typed match's variant arm rule (`xa-mty-chk-nom-adm`)
+;; against the residual after `priors`, which only a top-level position carries.
+(def xa-mty-chk-var-at (st spec cx)
+  (let ((rs (xa-mty-residual st (xa-nth-safe 5 spec) cx)))
+    (xa-mty-chk-nom-adm (list "var" (str (nth 1 spec)) (str (nth 4 spec)) t) (nth 4 spec) (car rs) (cdr rs) st cx)))
+
 ;; Rule 4 binder type under `(: x T)`: the join of the residual members whose atoms may pass `T`, each clipped to
 ;; `T`; returns `(type . dyn)`.
 (def xa-mty-binder-type (st rawt pri cx)
@@ -917,7 +955,8 @@
 
 ;; Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when no value of it reaches
 ;; the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
-;; `nil`. A typed or inferred map gives its value type; a member a map may hide in without one is `any` or refused.
+;; `nil`, and an open record lacking the key is refused (`xa-mty-open-field`). A typed or inferred map gives its value
+;; type; a member a map may hide in without one is `any` or refused.
 (def xa-mty-member-field (m k mode cx)
   (cond
     ((null m) nil)
@@ -925,7 +964,7 @@
      (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
             (rf (xa-gtrec-field (xa-gtrec-f-fields fv) k)))
        (cond
-         ((null rf) (cond ((xa-gtrec-f-open fv) nil) ((equal mode "opt") "nil") (t 'none)))
+         ((null rf) (cond ((xa-gtrec-f-open fv) (xa-mty-open-field m k cx)) ((equal mode "opt") "nil") (t 'none)))
          ((and (equal mode "opt") (null (nth 1 rf))) (xa-gtyp-mk-opt (nth 2 rf)))
          (t (nth 2 rf)))))
     ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
@@ -939,6 +978,13 @@
     ((and (pairp m) (equal (car m) "tp")) (xa-mty-tp-field m mode cx))
     ((xa-mty-may-map-p m cx) (xa-mty-unk-field m cx))
     (t 'none)))
+
+;; An open record (an anonymous tail or a row variable) gives no type to a key it does not declare, while its values may
+;; hold that key with any value, so a record pattern reading it is refused, in every mode, as `get` refuses it.
+(def xa-mty-open-field (m k cx)
+  (xa-mty-err cx
+    (cat "record pattern key " (cat k (cat " is not a key of " (cat (xa-mty-fmt m cx)
+      " (an open record leaves its other keys untyped; declare the key, with :opt when it may be absent)"))))))
 
 ;; True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
 ;; or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
@@ -1040,7 +1086,10 @@
       ((equal hd "__xa_mty")
        (let* ((r (xa-mty-sync e env state dyn))
               (cx (xa-mty-cx state (cdr r)))
-              (_adm (if (pairp (cdr (cdr (cdr spec)))) t (xa-mty-chk-adm-at (car r) spec cx)))
+              (_adm (cond
+                      ((null (pairp (cdr (cdr (cdr spec))))) (xa-mty-chk-adm-at (car r) spec cx))
+                      ((pairp (cdr (cdr (cdr (cdr spec))))) (xa-mty-chk-var-at (car r) spec cx))
+                      (t t)))
               (bt (xa-mty-binder-type (car r) (nth 1 spec) (nth 2 spec) cx)))
          (xa-gtyp-cont (car bt) env kstk state (cdr bt))))
       ((equal hd "__xa_msrc")

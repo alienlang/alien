@@ -15,9 +15,15 @@
 ;; `map-keys`, `pmap`, an `apply` spread). A join with `any` never keeps a type that both owes an obligation and makes an
 ;; effect claim; a record pattern types its fields from a type parameter, an inferred map, both sides of a fold union
 ;; and never from a newtype erased to a map (nor does a type, vector or variant pattern, or `vecp`, misread a newtype
-;; over a record, tuple or `bool`). Each case compiles one program with ./build/alien (with `--strict-types` for the
-;; `st_` cases, which passed it before) and must fail with the diagnostic named beside it (lib/rational's RatLimits
-;; included, which forged 10^12 before); the accepted cases must build and print their value.
+;; over a record, tuple or `bool`). A struct, variant or type pattern never misses a newtype over a nullable, union,
+;; nested or parametric base holding its nominal, a record pattern never reads a key an open or row-polymorphic record
+;; does not declare, and `<n>-p` of a newtype whose compiled test is `t` (or a `sym` newtype beside a singleton symbol)
+;; is admitted only against the newtype itself; nor does a variant or struct pattern (a nested one included) type the
+;; fields of a plain vector, a tuple or an `any` value forging its header as declared (under `--strict-types` a legacy
+;; match over a vector binds them opaque). Each case compiles one program with ./build/alien (with
+;; `--strict-types` for the `st_` cases and the R157 strict tags, which passed it before) and must fail with the
+;; diagnostic named beside it (lib/rational's RatLimits included, which forged 10^12 before); the accepted cases must
+;; build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
 (def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
@@ -914,6 +920,552 @@
           "(def main () -> i64 (f (make-ptup (vec (make-port 16) 1))))\n")
         "16"))))
 
+;; The R157 struct, variant and type pattern cases: a newtype over a nullable, union, nested or parametric base
+;; (lib/rational's RatLimits included) passes the pattern's test as its base does.
+(def- tf-r157-nom-cases () -> (list (list str))
+  (list
+    (list "r157_optdr_io"
+      (cat
+        "(data (DR !e) (MkR (f (fn (i64) i64 !e))) (EmptyR))\n"
+        "(newtype OptDR (? (DR !io)))\n"
+        "(def- impure ((n i64)) -> i64 (!io) (progn (print n) n))\n"
+        "(def- sneak ((u (or OptDR (DR !pure)))) -> i64 (match u (nil 0) ((MkR f) (funcall f 777)) (_ 0)))\n"
+        "(def main () -> i64 (!io) (sneak (make-optdr (MkR impure))))\n")
+      "pattern (mkr f) cannot be decided against (or optdr (dr ())): optdr passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_drors_io"
+      (cat
+        "(data (DR !e) (MkR (f (fn (i64) i64 !e))) (EmptyR))\n"
+        "(newtype DROrS (or (DR !io) str))\n"
+        "(def- impure ((n i64)) -> i64 (!io) (progn (print n) n))\n"
+        "(def- sneak ((u (? (or DROrS (DR !pure))))) -> i64 (match u (nil 0) ((MkR f) (funcall f 777)) (_ 0)))\n"
+        "(def main () -> i64 (!io) (sneak (make-drors (MkR impure))))\n")
+      "pattern (mkr f) cannot be decided against (? (or drors (dr ()))): drors passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_optbad_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(def- use ((p Port)) -> i64 (port-val p))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptBad (? (GData i64)))\n"
+        "(def- sneak ((u (or OptBad (GData Port)))) -> i64 (match u (nil 0) ((MkD p) (use p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optbad (MkD -5))))\n")
+      "pattern (mkd p) cannot be decided against (or optbad (gdata port)): optbad passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_optbad_str"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(def- use ((p Port)) -> i64 (port-val p))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptBad (? (GData i64)))\n"
+        "(def- sneak ((u (or OptBad (GData Port) str))) -> i64 (match u (nil 0) ((: s str) 0) ((MkD p) (use p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optbad (MkD -5))))\n")
+      "pattern (mkd p) cannot be decided against (or optbad (gdata port) str): optbad passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_optbad_rat"
+      (cat
+        "(import rational :as q)\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptBad (? (GData i64)))\n"
+        "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"
+        "(def- sneak ((u (or OptBad (GData q/RatLimits)))) -> i64 (match u (nil 0) ((MkD l) (use l)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optbad (MkD 1000000000000))))\n")
+      "pattern (mkd l) cannot be decided against (or optbad (gdata rational/ratlimits)): optbad passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_optu_userid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptU (? (GData UserId)))\n"
+        "(def- sneak ((u (or OptU (GData OrderId)))) -> i64 (match u (nil 0) ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optu (MkD (make-userid 42)))))\n")
+      "pattern (mkd o) cannot be decided against (or optu (gdata orderid)): optu passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_optwrap_userid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype (OptWrap a) (? (GData a)))\n"
+        "(def- sneak ((u (or (OptWrap UserId) (GData OrderId)))) -> i64 (match u (nil 0) ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optwrap (MkD (make-userid 42)))))\n")
+      "pattern (mkd o) cannot be decided against (or (optwrap userid) (gdata orderid)): (optwrap userid) passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_w_param"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype (W a) a)\n"
+        "(def- sneak ((u (or (W (GData UserId)) (GData OrderId)))) -> i64 (match u (nil 0) ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-w (MkD (make-userid 42)))))\n")
+      "pattern (mkd o) cannot be decided against (or (w (gdata userid)) (gdata orderid)): (w (gdata userid)) passes the same runtime test (a newtype is erased to its base representation")))
+
+;; More R157 nominal pattern cases: a type pattern of the base or of another newtype over it, a nested newtype,
+;; several data types in one match, a newtype over a union of two of them, and a variant inside a record pattern.
+(def- tf-r157-nom2-cases () -> (list (list str))
+  (list
+    (list "r157_optp_pid"
+      (cat
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptP (? (GData (pid i64))))\n"
+        "(def- sneak ((u (or OptP (GData (pid str))))) -> i64 (!actors) (match u (nil 0) ((MkD p) (progn (send p \"bad\") 1)) (_ 0)))\n"
+        "(def- mk () -> (pid i64) (!actors) (self))\n"
+        "(def main () -> i64 (!actors) (sneak (make-optp (MkD (mk)))))\n")
+      "pattern (mkd p) cannot be decided against (or optp (gdata (pid str))): optp passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_optpt_typat"
+      (cat
+        "(struct Pt (x i64) (y i64))\n"
+        "(newtype OptPt (? Pt))\n"
+        "(def- sneak ((u (or OptPt Pt))) -> i64 (match u ((: p Pt) (pt-x p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optpt (make-pt 42 0))))\n")
+      "type pattern pt cannot be decided against (or optpt struct:pt): optpt passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_ptors_typat"
+      (cat
+        "(struct Pt (x i64) (y i64))\n"
+        "(newtype PtOrS (or Pt str))\n"
+        "(def- sneak ((u (or PtOrS Pt))) -> i64 (match u ((: p Pt) (pt-x p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-ptors (make-pt 42 0))))\n")
+      "type pattern pt cannot be decided against (or ptors struct:pt): ptors passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_ntpat_optpt"
+      (cat
+        "(struct Pt (x i64) (y i64))\n"
+        "(newtype P2 Pt)\n"
+        "(newtype OptPt (? Pt))\n"
+        "(def- sneak ((u (or OptPt P2))) -> i64 (match u ((: p P2) (pt-x (p2-val p))) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optpt (make-pt 42 0))))\n")
+      "type pattern p2 cannot be decided against (or optpt p2): optpt passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_nested_nt"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(def- use ((p Port)) -> i64 (port-val p))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptBad (? (GData i64)))\n"
+        "(newtype O2 (? OptBad))\n"
+        "(def- sneak ((u (or O2 (GData Port)))) -> i64 (match u (nil 0) ((MkD p) (use p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-o2 (make-optbad (MkD -5)))))\n")
+      "pattern (mkd p) cannot be decided against (or o2 (gdata port)): o2 passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_two_adts"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(def- use ((p Port)) -> i64 (port-val p))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptBad (? (GData i64)))\n"
+        "(data Shape (Circle (r i64)) (Sq (s i64)))\n"
+        "(def- sneak ((u (or OptBad (GData Port) Shape))) -> i64 (match u ((MkD p) (use p)) ((EmptyD) 0) ((Circle r) r) ((Sq s) s) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-optbad (MkD -5))))\n")
+      "pattern (mkd p) cannot be decided against (or optbad (gdata port) struct:shape): optbad passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_nested_userid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(newtype OptU (? (GData UserId)))\n"
+        "(def- sneak ((r (record (:d (or OptU (GData OrderId)))))) -> i64 (match r ((record (:d (MkD o))) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :d) (make-optu (MkD (make-userid 42))))))\n")
+      "pattern mkd cannot be decided against (or optu (gdata orderid)): optu passes the same runtime test (a newtype is erased to its base representation")
+    (list "r157_union_adts"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(def- use ((p Port)) -> i64 (port-val p))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(data Shape (Circle (r i64)) (Sq (s i64)))\n"
+        "(newtype AB (or (GData i64) Shape))\n"
+        "(def- sneak ((u (or AB (GData Port) str))) -> i64 (match u ((: s str) 0) ((MkD p) (use p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (make-ab (MkD -5))))\n")
+      "pattern (mkd p) cannot be decided against (or ab (gdata port) str): ab passes the same runtime test (a newtype is erased to its base representation")))
+
+;; The R157 record pattern cases: a key an open or row-polymorphic record does not declare.
+(def- tf-r157-rec-cases () -> (list (list str))
+  (list
+    (list "r157_open_userid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (match x ((record (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_row_userid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def (sneak r) ((x (record (:a i64) &open r))) -> i64 (match x ((record (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open r)")
+    (list "r157_open_opt"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (match x ((record (:f :opt v) &open) (if (null v) 0 (take-order v)))))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_dflt"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (match x ((record (:f :opt v (make-orderid 0)) &open) (take-order v))))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_row_dflt"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def (sneak r) ((x (record (:a i64) &open r))) -> i64 (match x ((record (:f :opt v (make-orderid 0)) &open) (take-order v))))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open r)")
+    (list "r157_open_pid"
+      (cat
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (!actors) (match x ((record (:f h) &open) (progn (send h \"bad\") 1)) (_ 0)))\n"
+        "(def- mk () -> (pid i64) (!actors) (self))\n"
+        "(def main () -> i64 (!actors) (sneak (map (quote :a) 1 (quote :f) (mk))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_row_pid"
+      (cat
+        "(def (sneak r) ((x (record (:a i64) &open r))) -> i64 (!actors) (match x ((record (:f h) &open) (progn (send h \"bad\") 1)) (_ 0)))\n"
+        "(def- mk () -> (pid i64) (!actors) (self))\n"
+        "(def main () -> i64 (!actors) (sneak (map (quote :a) 1 (quote :f) (mk))))\n")
+      "is not a key of (record (:a i64) &open r)")
+    (list "r157_open_crash"
+      (cat
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (match x ((record (:f n) &open) (+ n 1)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) \"oops\")))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_closed_pat"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (match x ((record (:a _) (:f v)) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_nested"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (list (record (:a i64) &open)))) -> i64 (match x ((cons (record (:f v) &open) _) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (list (map (quote :a) 1 (quote :f) (make-userid 42)))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_in_rec"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record (:in (record (:a i64) &open))))) -> i64 (match x ((record (:in (record (:f v) &open))) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :in) (map (quote :a) 1 (quote :f) (make-userid 42)))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_union"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (or (record (:a i64) &open) str))) -> i64 (match x ((record (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_beside_closed"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (or (record (:a i64) &open) (record (:f OrderId))))) -> i64 (match x ((record (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_ifmatch"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record (:a i64) &open))) -> i64 (if-match (record (:f v) &open) x (take-order v) 0))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_alias"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(type OpenR (record (:a i64) &open))\n"
+        "(def- sneak ((x OpenR)) -> i64 (match x ((record (:a _) (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :a) 1 (quote :f) (make-userid 42))))\n")
+      "is not a key of (record (:a i64) &open)")
+    (list "r157_open_empty"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- sneak ((x (record &open))) -> i64 (match x ((record (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :f) (make-userid 42))))\n")
+      "is not a key of (record &open)")))
+
+;; The R157 vector forgeries: a plain vector, a tuple or an `any` value holding a variant's integer tag passes the
+;; variant arm's test, whose binder then read a refined field or a parameterized ADT's argument as declared.
+(def- tf-r157-forge-cases () -> (list (list str))
+  (list
+    (list "r157_vec_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(data DP (MkP (p Port)) (EP))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a -5))\n"
+        "(def- sneak ((u (or (vec i64) DP str))) -> i64 (match u ((: s str) 0) ((MkP p) (port-val p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv (tag-of (MkP (make-port 5))))))\n")
+      "pattern (mkp p) cannot be decided against (or (vec i64) struct:dp str): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")
+    (list "r157_tup_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(data DP (MkP (p Port)) (EP))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkt ((a i64)) -> (tuple i64 i64) (vec a -5))\n"
+        "(def- sneak ((u (or (tuple i64 i64) DP str))) -> i64 (match u ((: s str) 0) ((MkP p) (port-val p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkt (tag-of (MkP (make-port 5))))))\n")
+      "pattern (mkp p) cannot be decided against (or (tuple i64 i64) struct:dp str): (tuple i64 i64) passes the same runtime test")
+    (list "r157_nil_vec_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(data DP (MkP (p Port)) (EP))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a -5))\n"
+        "(def- sneak ((u (? (or (vec i64) DP)))) -> i64 (match u (nil 0) ((MkP p) (port-val p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv (tag-of (MkP (make-port 5))))))\n")
+      "pattern (mkp p) cannot be decided against (? (or (vec i64) struct:dp)): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")
+    (list "r157_any_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(data DP (MkP (p Port)) (EP))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- sneak ((u any)) -> i64 (match u (nil 0) ((MkP p) (port-val p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (vec (tag-of (MkP (make-port 5))) -5)))\n")
+      "pattern (mkp p) cannot be decided against any: any passes the same runtime test")
+    (list "r157_vec_orderid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 42))\n"
+        "(def- sneak ((u (or (vec i64) (GData OrderId) str))) -> i64 (match u ((: s str) 0) ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv (tag-of (MkD 1)))))\n")
+      "pattern (mkd o) cannot be decided against (or (vec i64) (gdata orderid) str): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")
+    (list "r157_vec_pid"
+      (cat
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 42))\n"
+        "(def- sneak ((u (or (vec i64) (GData (pid str)) str))) -> i64 (!actors) (match u ((: s str) 0) ((MkD p) (progn (send p \"bad\") 1)) (_ 0)))\n"
+        "(def main () -> i64 (!actors) (sneak (mkv (tag-of (MkD 1)))))\n")
+      "pattern (mkd p) cannot be decided against (or (vec i64) (gdata (pid str)) str): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")
+    (list "r157_nested_vec_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(data DP (MkP (p Port)) (EP))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a -5))\n"
+        "(def- sneak ((r (record (:d (or (vec i64) DP))))) -> i64 (match r ((record (:d (MkP p))) (port-val p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :d) (mkv (tag-of (MkP (make-port 5)))))))\n")
+      "pattern mkp cannot be decided against (or (vec i64) struct:dp): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")
+    (list "r157_vec_rat"
+      (cat
+        "(import rational :as q)\n"
+        "(data DQ (MkQ (l q/RatLimits)) (NoQ))\n"
+        "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 1000000000000))\n"
+        "(def- sneak ((u (or (vec i64) DQ str))) -> i64 (match u ((: s str) 0) ((MkQ l) (q/ratlimits-max-digits l)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv (tag-of (MkQ (q/rat-limits-default))))))\n")
+      "pattern (mkq l) cannot be decided against (or (vec i64) struct:dq str): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")))
+
+;; The `--strict-types` vector forgeries (`tf-expect-st`): the variant tags are written out, as `--strict-types`
+;; refuses the `any` that reads them.
+(def- tf-r157-forge-st-cases () -> (list (list str))
+  (list
+    (list "st_r157_vec_port"
+      (cat
+        "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+        "(data DP (MkP (p Port)) (EP))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a -5))\n"
+        "(def- sneak ((u (or (vec i64) DP str))) -> i64 (match u ((: s str) 0) ((MkP p) (port-val p)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv 637096)))\n")
+      "pattern (mkp p) cannot be decided against (or (vec i64) struct:dp str): (vec i64) passes the same runtime test")
+    (list "st_r157_vec_orderid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 42))\n"
+        "(def- sneak ((u (or (vec i64) (GData OrderId) str))) -> i64 (match u ((: s str) 0) ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv 175720)))\n")
+      "pattern (mkd o) cannot be decided against (or (vec i64) (gdata orderid) str): (vec i64) passes the same runtime test")
+    (list "st_r157_vec_pid"
+      (cat
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 42))\n"
+        "(def- sneak ((u (or (vec i64) (GData (pid str)) str))) -> i64 (!actors) (match u ((: s str) 0) ((MkD p) (progn (send p \"bad\") 1)) (_ 0)))\n"
+        "(def main () -> i64 (!actors) (sneak (mkv 175720)))\n")
+      "pattern (mkd p) cannot be decided against (or (vec i64) (gdata (pid str)) str): (vec i64) passes the same runtime test")
+    (list "st_r157_nested_vec_orderid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 42))\n"
+        "(def- sneak ((r (record (:d (or (vec i64) (GData OrderId)))))) -> i64 (match r ((record (:d (MkD o))) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (map (quote :d) (mkv 175720))))\n")
+      "pattern mkd cannot be decided against (or (vec i64) (gdata orderid)): (vec i64) passes the same runtime test")
+    (list "st_r157_legacy_vec_orderid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- mkv ((a i64)) -> (vec i64) (vec a 42))\n"
+        "(def- sneak ((u (vec i64))) -> i64 (match u ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkv 175720)))\n")
+      "argument to take-order expected orderid, got <#mf:")
+    (list "st_r157_legacy_tup_orderid"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(data (GData a) (MkD (v a)) (EmptyD))\n"
+        "(def- mkt ((a i64)) -> (tuple i64 i64) (vec a 42))\n"
+        "(def- sneak ((u (tuple i64 i64))) -> i64 (match u ((MkD o) (take-order o)) (_ 0)))\n"
+        "(def main () -> i64 (sneak (mkt 175720)))\n")
+      "argument to take-order expected orderid, got <#mf:")))
+
+;; The R157 `<n>-p` cases: a predicate that is `t` (a record, nullable, tuple, length-indexed vector or `bool`
+;; base), and a `sym` newtype beside a singleton symbol.
+(def- tf-r157-pred-cases () -> (list (list str))
+  (list
+    (list "r157_p_fakerec"
+      (cat
+        "(newtype FakeRec (record (:f i64)))\n"
+        "(def- f ((x (or FakeRec str))) -> i64 (if (fakerec-p x) 1 0))\n"
+        "(def main () -> i64 (f \"hello\"))\n")
+      "fakerec-p cannot distinguish fakerec from str")
+    (list "r157_p_opti"
+      (cat
+        "(newtype OptI (? i64))\n"
+        "(def- f ((x (or OptI str))) -> i64 (if (opti-p x) 1 0))\n"
+        "(def main () -> i64 (f \"hello\"))\n")
+      "opti-p cannot distinguish opti from str")
+    (list "r157_p_faketup"
+      (cat
+        "(newtype FakeTup (tuple i64 i64))\n"
+        "(def- f ((x (or FakeTup str))) -> i64 (if (faketup-p x) 1 0))\n"
+        "(def main () -> i64 (f \"hello\"))\n")
+      "faketup-p cannot distinguish faketup from str")
+    (list "r157_p_fakev2"
+      (cat
+        "(newtype FakeV2 (vec i64 2))\n"
+        "(def- f ((x (or FakeV2 str))) -> i64 (if (fakev2-p x) 1 0))\n"
+        "(def main () -> i64 (f \"hello\"))\n")
+      "fakev2-p cannot distinguish fakev2 from str")
+    (list "r157_p_flag"
+      (cat
+        "(newtype Flag bool)\n"
+        "(def- f ((x (or Flag i64))) -> i64 (if (flag-p x) 1 0))\n"
+        "(def main () -> i64 (f 42))\n")
+      "flag-p cannot distinguish flag from i64")
+    (list "r157_p_symlit"
+      (cat
+        "(newtype Tag (sym s (not (eq s (quote ok)))))\n"
+        "(def- f ((x (or Tag 'ok))) -> i64 (if (tag-p x) 1 0))\n"
+        "(def main () -> i64 (f (quote ok)))\n")
+      "tag-p cannot distinguish tag from 'ok")))
+
+;; Tags of the R157 cases also compiled with `--strict-types` (`tf-expect-st`), which every witness passed before.
+(def- tf-r157-strict-tags () -> (list str)
+  (list "r157_optdr_io" "r157_optbad_port" "r157_optu_userid" "r157_optwrap_userid" "r157_optp_pid"
+    "r157_optpt_typat" "r157_open_userid" "r157_row_userid" "r157_open_opt" "r157_row_dflt"
+    "r157_open_pid" "r157_open_crash" "r157_p_fakerec" "r157_p_flag" "r157_nested_userid"))
+
+;; True when string `s` is an element of `xs`.
+(def- tf-str-in ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (tf-str-in s (cdr xs)))))
+
+;; The cases of `cs` whose tag is in `tags`, in case order.
+(def- tf-pick ((cs (list (list str))) (tags (list str)) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null cs) (reverse acc))
+    ((tf-str-in (car (car cs)) tags) (tf-pick (cdr cs) tags (cons (car cs) acc)))
+    (t (tf-pick (cdr cs) tags acc))))
+
+;; The `(tag source printed)` programs the R157 seals keep accepting: a declared optional key of an open record,
+;; a wildcard presence test, a row record's declared key, a newtype over a nullable or union base read through its
+;; accessor, and `<n>-p` against the newtype itself or a disjoint member.
+(def- tf-ok-r157-cases () -> (list (list str))
+  (list
+    (list "ok_r157_open_declared"
+      (cat
+        "(newtype OrderId i64)\n"
+        "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+        "(def- f ((x (record (:a i64) (:f :opt OrderId) &open))) -> i64 (match x ((record (:f v) &open) (take-order v)) (_ 0)))\n"
+        "(def main () -> i64 (f (map (quote :a) 1 (quote :f) (make-orderid 31))))\n")
+      "31")
+    (list "ok_r157_open_wild"
+      (cat
+        "(def- f ((x (record (:a i64) &open))) -> i64 (match x ((record (:a a) (:f _) &open) a) (_ 0)))\n"
+        "(def main () -> i64 (f (map (quote :a) 32 (quote :f) \"x\")))\n")
+      "32")
+    (list "ok_r157_row_declared"
+      (cat
+        "(def (f r) ((x (record (:a i64) &open r))) -> i64 (match x ((record (:a a) &open) a)))\n"
+        "(def main () -> i64 (f (map (quote :a) 33 (quote :f) \"x\")))\n")
+      "33")
+    (list "ok_r157_optdr_val"
+      (cat
+        "(data (DR !e) (MkR (f (fn (i64) i64 !e))) (EmptyR))\n"
+        "(newtype OptDR (? (DR !pure)))\n"
+        "(def- dbl ((n i64)) -> i64 (* n 2))\n"
+        "(def- f ((u OptDR)) -> i64 (match (optdr-val u) (nil 0) ((MkR g) (funcall g 17)) (_ 0)))\n"
+        "(def main () -> i64 (f (make-optdr (MkR dbl))))\n")
+      "34")
+    (list "ok_r157_ptors_val"
+      (cat
+        "(struct Pt (x i64) (y i64))\n"
+        "(newtype PtOrS (or Pt str))\n"
+        "(def- f ((u PtOrS)) -> i64 (match (ptors-val u) ((: p Pt) (pt-x p)) (_ 0)))\n"
+        "(def main () -> i64 (f (make-ptors (make-pt 35 0))))\n")
+      "35")
+    (list "ok_r157_p_self"
+      (cat
+        "(newtype FakeRec (record (:f i64)))\n"
+        "(def- f ((x FakeRec)) -> i64 (if (fakerec-p x) (get (fakerec-val x) (quote :f)) 0))\n"
+        "(def main () -> i64 (f (make-fakerec (map (quote :f) 36))))\n")
+      "36")
+    (list "ok_r157_p_disjoint"
+      (cat
+        "(newtype UserId i64)\n"
+        "(newtype FakeRec (record (:f i64)))\n"
+        "(def- f ((x (or UserId FakeRec))) -> i64 (if (userid-p x) 37 0))\n"
+        "(def main () -> i64 (f (make-userid 1)))\n")
+      "37")
+    (list "ok_r157_p_sym"
+      (cat
+        "(newtype Tag sym)\n"
+        "(def- f ((x (or Tag str))) -> i64 (if (tag-p x) 38 0))\n"
+        "(def main () -> i64 (f (make-tag (quote ok))))\n")
+      "38")
+    (list "ok_r157_vec_exact"
+      (cat
+        "(data Hold3 (H3 (p i64)) (Nothing3))\n"
+        "(def- f ((u (or (vec i64) Hold3 str))) -> i64 (match u ((: s str) 0) ((H3 q) q) (_ 0)))\n"
+        "(def main () -> i64 (f (H3 39)))\n")
+      "39")
+    (list "ok_r157_any_param"
+      (cat
+        "(data (Opt2 a) (Some2 (v a)) (None2))\n"
+        "(def- f ((u any)) -> i64 (match u (nil 0) ((Some2 v) v) (_ 0)))\n"
+        "(def main () -> i64 (f (Some2 40)))\n")
+      "40")))
+
 ;; Runs every case of `cs` with `--strict-types`, prepending one boolean per case onto `acc` (results in reverse case
 ;; order).
 (def- tf-run-all-st ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
@@ -936,7 +1488,7 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases, then the accepted ones, then the R127 and the R133 cases (default,
+;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133 and the R157 cases (default,
 ;; `--strict-types`, accepted); every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
@@ -953,6 +1505,11 @@
          (cs3 (append (append (tf-join-cases) (tf-rec-cases)) (append (append (tf-rec-nt-cases) (tf-pat-nt-cases)) (tf-rat-r133-cases))))
          (rej3 (tf-run-all dir cs3 ok2))
          (st3 (tf-run-all-st dir (tf-rec-strict-cases) rej3))
-         (res (reverse (tf-accept-all dir (tf-ok-r133-cases) st3)))
+         (ok3 (tf-accept-all dir (tf-ok-r133-cases) st3))
+         (cs4 (append (append (append (tf-r157-nom-cases) (tf-r157-nom2-cases)) (tf-r157-rec-cases))
+                (append (tf-r157-pred-cases) (tf-r157-forge-cases))))
+         (rej4 (tf-run-all dir cs4 ok3))
+         (st4 (tf-run-all-st dir (append (tf-pick cs4 (tf-r157-strict-tags) nil) (tf-r157-forge-st-cases)) rej4))
+         (res (reverse (tf-accept-all dir (tf-ok-r157-cases) st4)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))
