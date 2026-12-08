@@ -17,7 +17,8 @@
     dev-outcome-tag dev-outcome-token dev-outcome-value dev-outcome-diag dev-value-ok-p
     dev-token-shape-p dev-outcome-shape-p dev-outcome-from-parts
     ;; BusOp, DevEvent and transducers (Section 3.3)
-    BusOp MmioRd MmioWr Fence WaitEvent DelayUs DmaSync bus-op-valid-p bus-ops-valid-p bus-op-kind
+    BusOp MmioRd MmioWr Fence WaitEvent DelayUs DmaSync FwCall bus-op-valid-p bus-ops-valid-p bus-op-kind
+    FW-HVC FW-SMC
     FENCE-WRITE FENCE-READ FENCE-FULL WAIT-IRQ WAIT-COMPLETION WAIT-POLL DMA-TO-DEVICE DMA-FROM-DEVICE DMA-BIDIR
     DELAY-US-MAX WAIT-US-MAX
     DevEvent EvStart EvRead EvIrq EvTimeout EvComplete EvFault dev-event-valid-p
@@ -44,7 +45,8 @@
     platformops-with-psci-conduit platformops-with-psci-version platformops-with-slp-typa
     SensorOps make-sensorops sensorops-p sensorops-sensor-id sensorops-kind sensorops-led-class
     sensorops-flags sensorops-power-on-begin sensorops-power-off-begin sensorops-capture-begin
-    sensorops-led-readback-begin sensorops-step sensorops-with-kind sensorops-with-led-class sensorops-with-flags
+    sensorops-led-set-begin sensorops-led-readback-begin sensorops-step sensorops-with-kind sensorops-with-led-class
+    sensorops-with-flags
     ;; LinkBackend constants and qualification (Sections 7.8, 13.1)
     LINK-RX-PREFIX LINK-RX-SPAN LINK-QUAL-OVERSIZE-DROP LINK-QUAL-COMPLETION-AFTER-EMISSION
     LINK-QUAL-DRAIN-BOUND link-members
@@ -127,17 +129,21 @@
   ;; 2. BusOp and DevEvent (Section 3.3)
   ;; ---------------------------------------------------------------------------
 
-  ;; One control-plane bus operation. Field widths: win 0..5 (mapped register window), off 0..2^52-1
+  ;; One control-plane bus operation. Field widths: win 0..5 (a register window the adapter mapped; on x86-64 a
+  ;; window may be a port-I/O window such as 0xCF9 or PM1 control, run by the PIO leaves), off 0..2^52-1
   ;; aligned to width, width 1, 2, 4 or 8 bytes, tag 0..65535 (echoed by EvRead), lo and hi the 32-bit halves of
   ;; a raw value (hi = 0 unless width = 8; raw 64-bit values never become fixnums), kind per the constants below,
   ;; deadline-us 1..WAIT-US-MAX relative to issue, us 1..DELAY-US-MAX, iova + len <= 2^52 - 1 with len >= 1.
+  ;; FwCall is one SMCCC firmware call (PSCI SYSTEM_RESET, SYSTEM_OFF, CPU_ON) through conduit 1 HVC or 2 SMC
+  ;; with a 32-bit function id and three 52-bit arguments; its x0 result returns as EvRead of tag (lo, hi).
   (data BusOp
     (MmioRd (win i64) (off i64) (width i64) (tag i64))
     (MmioWr (win i64) (off i64) (width i64) (lo i64) (hi i64))
     (Fence (kind i64))
     (WaitEvent (kind i64) (deadline-us i64))
     (DelayUs (us i64))
-    (DmaSync (iova i64) (len i64) (dir i64)))
+    (DmaSync (iova i64) (len i64) (dir i64))
+    (FwCall (conduit i64) (fid i64) (x1 i64) (x2 i64) (x3 i64) (tag i64)))
 
   ;; Fence kinds: store-release (before ownership publication or a doorbell), load-acquire, full.
   (def FENCE-WRITE () -> i64 1)
@@ -157,6 +163,10 @@
   (def DMA-FROM-DEVICE () -> i64 2)
   ;; Clean and invalidate.
   (def DMA-BIDIR () -> i64 3)
+  ;; Firmware conduits: HVC.
+  (def FW-HVC () -> i64 1)
+  ;; SMC.
+  (def FW-SMC () -> i64 2)
   ;; Largest DelayUs: 1 s (a function-level reset needs 100 ms).
   (def DELAY-US-MAX () -> i64 1000000)
   ;; Largest WaitEvent budget: 2^32 - 1 us (covers NVMe CAP.TO = 255, 127.5 s).
@@ -186,17 +196,19 @@
       ((Fence k) (in-r k 1 3))
       ((WaitEvent k d) (and (in-r k 1 3) (in-r d 1 (WAIT-US-MAX))))
       ((DelayUs u) (in-r u 1 (DELAY-US-MAX)))
-      ((DmaSync i l d) (and (in-r i 0 4503599627370494) (in-r l 1 (fx- 4503599627370495 i)) (in-r d 1 3)))))
+      ((DmaSync i l d) (and (in-r i 0 4503599627370494) (in-r l 1 (fx- 4503599627370495 i)) (in-r d 1 3)))
+      ((FwCall c f a b x tg) (and (in-r c 1 2) (in-r f 0 4294967295) (in-r a 0 4503599627370495)
+                                  (in-r b 0 4503599627370495) (in-r x 0 4503599627370495) (in-r tg 0 65535)))))
 
   ;; True iff every op of ops is valid.
   (def bus-ops-valid-p ((ops (list BusOp))) -> bool
     (cond ((null ops) t) ((bus-op-valid-p (car ops)) (bus-ops-valid-p (cdr ops))) (t nil)))
 
-  ;; Variant index of op: 0 MmioRd, 1 MmioWr, 2 Fence, 3 WaitEvent, 4 DelayUs, 5 DmaSync.
+  ;; Variant index of op: 0 MmioRd, 1 MmioWr, 2 Fence, 3 WaitEvent, 4 DelayUs, 5 DmaSync, 6 FwCall.
   (def bus-op-kind ((op BusOp)) -> i64
     (match op
       ((MmioRd _ _ _ _) 0) ((MmioWr _ _ _ _ _) 1) ((Fence _) 2) ((WaitEvent _ _) 3) ((DelayUs _) 4)
-      ((DmaSync _ _ _) 5)))
+      ((DmaSync _ _ _) 5) ((FwCall _ _ _ _ _ _) 6)))
 
   ;; An event delivered to a transducer: the start of an operation, a read result (tag of its MmioRd and the
   ;; raw 32-bit halves), an interrupt on granted vector vec-idx (0..2047), a WaitEvent of kind that expired, a
@@ -280,11 +292,13 @@
   ;; Sensor or speaker endpoint (Section 5.6): kind 1 SENSOR, 2 SPEAKER; led-class 0 NONE, 1 SOFTWARE,
   ;; 2 HARDWIRED; flags bit 0 capture_cut_qualified, bit 1 indicator_takeover_qualified, bit 2
   ;; output_confined_qualified (speakers only); power-on-begin (sess-id, power-epoch), power-off-begin (cause
-  ;; 1..4), capture-begin (cmd-id), led-readback-begin.
+  ;; 1..4), capture-begin (cmd-id), led-set-begin (on 0/1, the independent led-set of a SOFTWARE LED),
+  ;; led-readback-begin.
   (struct SensorOps
     (sensor-id i64) (kind i64) (led-class i64) (flags i64)
     (power-on-begin (fn (i64 i64) DrvState)) (power-off-begin (fn (i64) DrvState))
-    (capture-begin (fn (i64) DrvState)) (led-readback-begin (fn () DrvState)) (step (fn (DrvState DevEvent) DrvStep)))
+    (capture-begin (fn (i64) DrvState)) (led-set-begin (fn (i64) DrvState)) (led-readback-begin (fn () DrvState))
+    (step (fn (DrvState DevEvent) DrvStep)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. LinkBackend (Sections 7.8, 13.1): the networking design's static frame-driver module, not a record;
