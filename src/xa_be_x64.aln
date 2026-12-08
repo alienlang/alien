@@ -2963,8 +2963,9 @@
     (xa-be-x64-sdot-save (cdr xs) (fx+ off 16) store-p
       (xa-be-x64-emit (if store-p (list 98 4 off (car xs)) (list 97 (car xs) 4 off)) st))))
 
-;; Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel.
-(def- xa-be-x64-sdot-temp (avoid)
+;; Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+;; the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
+(def xa-be-x64-sdot-temp (avoid)
   (xa-be-x64-pick-temp-loop '(15 14 0 1 2 3 4 5 6 7 8 9 10 11 12 13) avoid))
 
 ;; Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
