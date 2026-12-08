@@ -628,3 +628,124 @@
                  (xae-make-clo '(v) (list (list '__xae_b_nt_ok_p base-pt 'v)) nil g4 (str predsym))
                  g4))))
     (values sname g5)))
+
+;;; ============================================================================
+;;; T21A.5 Generated helper collisions (twin of the compiler's xa-nt-chk-helper-redefs)
+;;; ============================================================================
+
+;; Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
+;; newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
+(def- xae-t21a-helper-names ((nm str) smap)
+  (let ((rec (get smap (sym (cat "__nt_base:" nm)))))
+    (if (null rec)
+      nil
+      (let* ((fstr (string-downcase (str (at rec 2))))
+             (mp (xae-split-mod-prefix nm))
+             (tl (list (cat nm "-" fstr) (cat nm "-with-" fstr))))
+        (cons (cat (car mp) "make-" (cdr mp))
+              (if (get smap (sym (cat "__nt_affine:" nm))) tl (cons (cat nm "-p") tl)))))))
+
+;; Raises the helper collision diagnostic the compiler raises for generated name `h` of newtype `nm`.
+(def- xae-t21a-helper-clash ((h str) (nm str))
+  (xae-raise (cat "newtype: helper " h " of newtype " nm " collides with another definition of " h " in this unit")))
+
+;; Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype generates raises.
+(def- xae-t21a-helper-put (hs (nm str) hm)
+  (cond
+    ((not (pairp hs)) hm)
+    ((and (has hm (car hs)) (not (equal (get hm (car hs)) nm))) (xae-t21a-helper-clash (car hs) nm))
+    (t (xae-t21a-helper-put (cdr hs) nm (put hm (car hs) nm)))))
+
+;; Helper map of the newtype names `nms` in declaration order (a repeated name is the same newtype).
+(def- xae-t21a-helper-map (nms smap hm)
+  (if (not (pairp nms))
+    hm
+    (xae-t21a-helper-map (cdr nms) smap (xae-t21a-helper-put (xae-t21a-helper-names (car nms) smap) (car nms) hm))))
+
+;; Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none.
+(def- xae-t21a-spec-name (spec) -> str
+  (let ((x (if (pairp spec) (car spec) spec)))
+    (if (and (symbolp x) (not (null x))) (string-downcase (str x)) "")))
+
+;; Accessor `<s>-<f>` and updater `<s>-with-<f>` names of struct fields `fields`, newest first onto `acc`.
+(def- xae-t21a-field-names ((s str) fields acc)
+  (if (not (pairp fields))
+    acc
+    (let ((fnm (xae-t21a-spec-name (car fields))))
+      (xae-t21a-field-names s (cdr fields)
+        (if (equal fnm "") acc (cons (cat s "-with-" fnm) (cons (cat s "-" fnm) acc)))))))
+
+;; Constructor `<v>`, predicate `<v>-p` and accessor `<v>-<field>` names of ADT variants `vars`, newest first onto `acc`.
+(def- xae-t21a-variant-names (vars acc)
+  (if (not (pairp vars))
+    acc
+    (let* ((v (car vars))
+           (vn (xae-t21a-spec-name v)))
+      (xae-t21a-variant-names (cdr vars)
+        (if (equal vn "")
+          acc
+          (xae-t21a-vfield-names vn (if (pairp v) (cdr v) nil) (cons (cat vn "-p") (cons vn acc))))))))
+
+;; Accessor names `<v>-<field>` of one variant's fields, newest first onto `acc`.
+(def- xae-t21a-vfield-names ((v str) fields acc)
+  (if (not (pairp fields))
+    acc
+    (let ((fnm (xae-t21a-spec-name (car fields))))
+      (xae-t21a-vfield-names v (cdr fields) (if (equal fnm "") acc (cons (cat v "-" fnm) acc))))))
+
+;; Helper names a struct or data declaration `f` (head `hn`) binds, in the compiler's emission order (struct: `make-<s>`,
+;; `<s>-p`, then each field's accessor and updater; data: `<t>-p`, then each variant's constructor, predicate and
+;; accessors), its fields read as `xae-eval-defstruct` reads them (`xae-defstruct-raw-fields` under the header's type
+;; parameters); nil for a malformed header or a type named like a newtype, whose redeclaration evaluation reports.
+(def- xae-t21a-decl-names ((hn str) f smap)
+  (let* ((hdr (cadr f))
+         (h (xae-def-hdr-name hdr))
+         (nm (if (null h) "" (string-downcase (str h)))))
+    (cond
+      ((or (equal nm "") (not (null (get smap (sym (cat "__nt_base:" nm)))))) nil)
+      ((equal hn "data") (reverse (xae-t21a-variant-names (cddr f) (list (cat nm "-p")))))
+      (t (let ((mp (xae-split-mod-prefix nm))
+               (tps (if (pairp hdr) (xae-collect-sym-strs (cdr hdr) nil) nil)))
+           (reverse (xae-t21a-field-names nm (xae-defstruct-raw-fields (cddr f) (xae-tparam-set tps (map)) smap)
+                      (list (cat nm "-p") (cat (car mp) "make-" (cdr mp))))))))))
+
+;; Global names top-level form `f` (head `hn`) binds other than newtype helpers: a `def` family name, or the helpers
+;; of a struct or ADT declaration.
+(def- xae-t21a-form-names ((hn str) f smap)
+  (cond
+    ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+     (let ((nm (xae-def-hdr-name (cadr f))))
+       (if (null nm) nil (list (string-downcase (str nm))))))
+    ((xae-t21a-carrier-p f) nil)
+    ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data")) (xae-t21a-decl-names hn f smap))
+    (t nil)))
+
+;; Raises when one of `names` is a generated helper of map `hm`.
+(def- xae-t21a-chk-names (names hm) -> bool
+  (cond
+    ((not (pairp names)) t)
+    ((has hm (car names)) (xae-t21a-helper-clash (car names) (get hm (car names))))
+    (t (xae-t21a-chk-names (cdr names) hm))))
+
+;; Checks every top-level form of `forms` (module wrappers removed, `progn` bodies spliced) against helper map `hm`.
+(def- xae-t21a-chk-defs (forms hm smap) -> bool
+  (if (not (pairp forms))
+    t
+    (let* ((f (car forms))
+           (hn (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f)))
+                 (string-downcase (str (car f)))
+                 "")))
+      (cond
+        ((and (equal hn "__xa_mod_top") (pairp (cddr f))) (xae-t21a-chk-defs (cons (nth 2 f) (cdr forms)) hm smap))
+        ((and (equal hn "progn") (xae-proper-list-p f)) (xae-t21a-chk-defs (append (cdr f) (cdr forms)) hm smap))
+        (t (let ((_c (xae-t21a-chk-names (xae-t21a-form-names hn f smap) hm)))
+             (xae-t21a-chk-defs (cdr forms) hm smap)))))))
+
+;; Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
+;; a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
+;; name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+(def xae-t21a-chk-helper-redefs (forms smap) -> bool
+  (let ((nms (get-or smap '__nt_names nil)))
+    (if (null nms)
+      t
+      (xae-t21a-chk-defs forms (xae-t21a-helper-map (reverse nms) smap (map)) smap))))
