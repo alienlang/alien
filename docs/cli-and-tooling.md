@@ -60,6 +60,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make test-db` / `test-dw` / `test-dw-stream` | Runs the parallel AlienDB suites (`tests/db/run_all_db_tests.aln`), the AlienDW warehouse suite (`tests/run_pkg_test.aln dw`), or the C11 `rt_dw_stream` host test (`test-dw-stream`). |
 | `make test-touch` / `test-browser` / `test-ml-cpu` | Runs the consolidated AlienTouch (`tests/touch/run_touch_tests.aln`), AlienBrowser (`tests/browser/run_browser_tests.aln`), or parallel Alien-ML CPU fast (`tests/ml/run_ml_tests.aln --fast cpu`) regression suites. |
 | `make ml-runtime` | Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`). |
+| `make ml-mobile-runtime` | Builds the [on-device ML runtime](ALIEN-ML-MOBILE-DESIGN.md)'s C11 executor objects for the host (`build/ml_mobile/libampk.a`), with contraction and fast math off. |
 | `make build-aln-tools` | Builds the opt-in native [checkpoint, scorecard, and recommender CLIs](../tools/aln/README.md) under `build/aln/`. |
 | `make test-aln-tools` | Runs the native utilities on synthetic fixtures and runs the recommender engine's CPU self-test. The engine build requires a C11 compiler, but no CUDA SDK or GPU. |
 | `make alien-serve` | Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from `tools/ml/alien_serve.aln`). |
@@ -798,6 +799,7 @@ All major subsystem and formal-verification runners support parallel execution a
 | `make test-touch` | `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) | none |
 | `make test-browser` | `tests/browser/run_browser_tests.aln` (security, corpus, fuzz, wasm32, live loopback) | none |
 | `make test-ml-cpu` | `tests/ml/run_ml_tests.aln --fast cpu` (`m0,m1a,m1b,m2b,m3a,m3b,m4`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode matrix) | `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'` |
+| `make test-ml-mobile` | `tests/ml_mobile/run_ml_mobile_tests.aln --fast` ([on-device ML runtime](ALIEN-ML-MOBILE-DESIGN.md): strict pure-module compiles and the bit-exact kernel vectors of the Alien reference, with GCC and Clang at `-O0`, `-O2`, `-O3` and `-Os`) | none |
 | `make test-sanitizers` | `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c` and AlienTouch C11 core) | `SAN_STRICT_FLAG=--strict` |
 | `make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract}`) | Lean 4 formal proof gates (`verify-acr`, `verify-ml`, `verify-domains`, and `verify-os` run in parallel) | `VERIFY_JOBS=16` |
 
