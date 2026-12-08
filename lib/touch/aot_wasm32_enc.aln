@@ -6,19 +6,20 @@
 
 (module touch.aot_wasm32_enc
   (export VAL-I32 VAL-I64
-          SEC-TYPE SEC-IMPORT SEC-FUNC SEC-EXPORT SEC-CODE SEC-DATA
+          SEC-TYPE SEC-IMPORT SEC-FUNC SEC-GLOBAL SEC-EXPORT SEC-CODE SEC-DATA
           OP-UNREACHABLE OP-NOP OP-BLOCK OP-LOOP OP-IF OP-ELSE OP-END
           OP-BR OP-BR-IF OP-RETURN OP-CALL OP-DROP OP-SELECT
           OP-LOCAL-GET OP-LOCAL-SET OP-LOCAL-TEE OP-GLOBAL-GET OP-GLOBAL-SET
-          OP-I32-LOAD OP-I64-LOAD OP-I32-STORE OP-I64-STORE
+          OP-I32-LOAD OP-I64-LOAD OP-I32-LOAD8-U OP-I32-LOAD16-U
+          OP-I32-STORE OP-I64-STORE OP-I32-STORE8
           OP-I32-CONST OP-I64-CONST
           OP-I32-EQZ OP-I32-EQ OP-I32-NE OP-I32-LT-S OP-I32-LT-U OP-I32-GT-U OP-I32-LE-S OP-I32-LE-U OP-I32-GE-S OP-I32-GE-U
-          OP-I64-EQZ OP-I64-EQ OP-I64-NE OP-I64-LT-S OP-I64-LT-U OP-I64-GT-S OP-I64-LE-S OP-I64-GE-S
+          OP-I64-EQZ OP-I64-EQ OP-I64-NE OP-I64-LT-S OP-I64-LT-U OP-I64-GT-S OP-I64-GT-U OP-I64-LE-S OP-I64-LE-U OP-I64-GE-S OP-I64-GE-U
           OP-I32-ADD OP-I32-SUB OP-I32-MUL OP-I32-AND OP-I32-OR OP-I32-SHL OP-I32-SHR-U
-          OP-I64-ADD OP-I64-SUB OP-I64-MUL OP-I64-DIV-S OP-I64-REM-S
+          OP-I64-ADD OP-I64-SUB OP-I64-MUL OP-I64-DIV-S OP-I64-DIV-U OP-I64-REM-S OP-I64-REM-U
           OP-I64-AND OP-I64-OR OP-I64-XOR OP-I64-SHL OP-I64-SHR-S OP-I64-SHR-U
           OP-I32-WRAP-I64 OP-I64-EXTEND-I32-S OP-I64-EXTEND-I32-U
-          u32-leb s32-leb s64-leb s64-fixnum-leb u64-bytes-leb
+          u16-bytes u32-leb s32-leb s64-leb s64-fixnum-leb u64-bytes-leb
           wasm-str wasm-vec wasm-sec wasm-header
           sb-u32! sb-s32! sb-s64! sb-fixnum! sb-bytes! sb-op! sb-op-u32! sb-op-s32!)
 
@@ -30,6 +31,7 @@
   (def SEC-TYPE () -> i64 1)
   (def SEC-IMPORT () -> i64 2)
   (def SEC-FUNC () -> i64 3)
+  (def SEC-GLOBAL () -> i64 6)
   (def SEC-EXPORT () -> i64 7)
   (def SEC-CODE () -> i64 10)
   (def SEC-DATA () -> i64 11)
@@ -57,8 +59,11 @@
   (def OP-GLOBAL-SET () -> i64 36)
   (def OP-I32-LOAD () -> i64 40)
   (def OP-I64-LOAD () -> i64 41)
+  (def OP-I32-LOAD8-U () -> i64 45)
+  (def OP-I32-LOAD16-U () -> i64 47)
   (def OP-I32-STORE () -> i64 54)
   (def OP-I64-STORE () -> i64 55)
+  (def OP-I32-STORE8 () -> i64 58)
 
   ;; Constants & comparisons.
   (def OP-I32-CONST () -> i64 65)
@@ -79,8 +84,11 @@
   (def OP-I64-LT-S () -> i64 83)
   (def OP-I64-LT-U () -> i64 84)
   (def OP-I64-GT-S () -> i64 85)
+  (def OP-I64-GT-U () -> i64 86)
   (def OP-I64-LE-S () -> i64 87)
+  (def OP-I64-LE-U () -> i64 88)
   (def OP-I64-GE-S () -> i64 89)
+  (def OP-I64-GE-U () -> i64 90)
 
   ;; Integer arithmetic & conversions.
   (def OP-I32-ADD () -> i64 106)
@@ -94,7 +102,9 @@
   (def OP-I64-SUB () -> i64 125)
   (def OP-I64-MUL () -> i64 126)
   (def OP-I64-DIV-S () -> i64 127)
+  (def OP-I64-DIV-U () -> i64 128)
   (def OP-I64-REM-S () -> i64 129)
+  (def OP-I64-REM-U () -> i64 130)
   (def OP-I64-AND () -> i64 131)
   (def OP-I64-OR () -> i64 132)
   (def OP-I64-XOR () -> i64 133)
@@ -154,6 +164,10 @@
   (def u32-leb ((v i64)) -> str (strbuf-to-str (sb-u32! (strbuf-new 8) v)))
   (def s32-leb ((v i64)) -> str (strbuf-to-str (sb-s32! (strbuf-new 8) v)))
   (def s64-leb ((v i64)) -> str (strbuf-to-str (sb-s64! (strbuf-new 12) v)))
+
+  ;; Encode a compact little-endian rodata descriptor field.
+  (def u16-bytes ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
   (def s64-fixnum-leb ((v i64)) -> str (strbuf-to-str (sb-fixnum! (strbuf-new 12) v)))
 
   ;; Exact 64-bit signed LEB128 from an 8-byte little-endian unsigned hash byte string.
