@@ -73,7 +73,7 @@
 (def- f2h-edges () -> (list i64)
   (list 0 2147483648 864026624 864026625 855638016 864026623 939524096 939524095 947912704
         1199562752 1199566848 1199566847 1199570944 2139095040 4286578688 2143289344 2139095041
-        1065353216 1065361408 1065365504 1065369600 1015021568 1023410176 868220928 859832320 874512384))
+        1065353216 1065361408 1065365504 1065369600 1015021568 1023410176 868220928 859832320 874512384 878706688))
 
 ;; One record per edge pattern, in order.
 (def- f2h-edge-lines ((us (list i64))) -> (list str)
@@ -361,7 +361,7 @@
       ;; amax = 127 with lanes 0.5, -0.5, 1.5, -1.5, 2.5, -2.5: ties to even give 0, 0, 2, -2, 2, -2.
       (list (lanes32 (fs->bits (list 127.0 0.5 -0.5 1.5 -1.5 2.5 -2.5))) 0
             (append (list 0 60 127 0 127 0 0 2 254 2 254) (zero-bytes 25)))
-      ;; amax = 1023 * 127 * 2^-24: the largest binary16 subnormal scale 0x03ff.
+      ;; amax = 1015 * 2^-17 (about 1023 * 127 * 2^-24): the largest binary16 subnormal scale 0x03ff.
       (list (lanes32 (list (fb (mkf 0 119 8241280)))) 0 (one-lane-block 1023))
       ;; amax = 127 * 2^-14: the smallest binary16 normal scale 0x0400.
       (list (lanes32 (list (fb (mkf 0 119 8257536)))) 0 (one-lane-block 1024))
@@ -571,12 +571,15 @@
 (def- opt-levels ((full bool)) -> (list str)
   (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
 
-;; The native compile matrix of one compiler, or a SKIP line when it is absent.
+;; The native compile matrix of one compiler, or a SKIP line when it is absent (or, for gcc, when it is really
+;; clang, as on Apple platforms).
 (def- run-matrix ((name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (let ((cc (sh/sys-which name)))
-    (if (null cc)
-      (skip (cat "bit-exact kernels " (cat name (cat ": " (cat name " not found")))))
-      (run-opts cc name opts dir vec-path))))
+    (cond
+      ((null cc) (skip (cat "bit-exact kernels " (cat name (cat ": " (cat name " not found"))))))
+      ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
+       (skip "bit-exact kernels gcc: gcc is clang here (Apple), already covered by the clang matrix"))
+      (t (run-opts cc name opts dir vec-path)))))
 
 ;; One native build per optimization level, run for every tier this host's CPU supports.
 (def- run-opts ((cc str) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
