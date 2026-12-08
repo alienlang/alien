@@ -4111,7 +4111,18 @@ function xaAirRtW1dHmacSha256RawPiece2() {
         28n,
         [sym("bswap32"), [sym("load"), sym("i32"), sym("scratch"), 28n]]
       ]
-    ]
+    ],
+    [
+      sym("let"),
+      [[sym("base"), sym("i64"), [sym("ptr->i64"), sym("scratch")]], [sym("wi"), sym("i64"), 0n]],
+      [
+        sym("while"),
+        [sym("<"), sym("wi"), 288n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("base"), sym("wi")]], 0n, 0n],
+        [sym("set!"), sym("wi"), [sym("+"), sym("wi"), 8n]]
+      ]
+    ],
+    [sym("fence")]
   ];
 }
 

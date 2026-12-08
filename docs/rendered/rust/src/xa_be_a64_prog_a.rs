@@ -3209,6 +3209,7 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("b"), ".La_epv_lp"],
         vec![sym("lbl"), ".La_epv_val"],
         vec![sym("ldr-b"), 2, 0, 0],
+        vec![sym("cbz"), 2, ".La_epv_no"],
         vec![sym("ldr-b"), 3, 0, 1],
         vec![sym("cbnz"), 3, ".La_epv_no"],
         vec![sym("cmp-i"), 2, 48],
