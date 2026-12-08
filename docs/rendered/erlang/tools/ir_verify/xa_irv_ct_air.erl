@@ -846,15 +846,21 @@ xct_viol(C, Msg) ->
         end
     end.
 
-%% Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+%% Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+%% and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
 % -spec xct_rg_get(xai_cfg_map(), string()) -> any().
 xct_rg_get(C, Id) ->
     R = maps:get(Id, maps:get("store", C, nil), nil),
     case (not (R =:= nil orelse R =:= [])) of
         true -> R;
-        false -> case ((Id =:= "const") orelse al_truthy(xav_str_starts_with_p(Id, "g:"))) of
+        false -> case (Id =:= "const") of
             true -> al_vec([nil, nil, true, "obj"]);
-            false -> al_vec([true, true, nil, "obj"])
+            false -> case (al_truthy(xav_str_starts_with_p(Id, "g:")) andalso
+                (al_truthy(xct_const_cell_p(al_sub(Id, 2, al_len(Id)))) orelse
+                    (not al_truthy(maps:get("unkst", C, nil))))) of
+                true -> al_vec([nil, nil, true, "obj"]);
+                false -> al_vec([true, true, nil, "obj"])
+            end
         end
     end.
 
@@ -1089,7 +1095,11 @@ xct_rg_join_loop(C, Ids, Objrel, S, Fx) ->
                 end
             end,
             C2 = case (Id =:= "unk") of
-                true -> xct_rg_write_all(C1, maps:keys(maps:get("store", C1, nil)), S, Fx);
+                true -> Cu = xct_rg_write_all(C1, maps:keys(maps:get("store", C1, nil)), S, Fx),
+                case (al_truthy(S) andalso (not al_truthy(maps:get("unkst", Cu, nil)))) of
+                    true -> al_put(al_put(Cu, "unkst", true), "sver", al_wrap((al_map_get_or(Cu, "sver", 0) + 1)));
+                    false -> Cu
+                end;
                 false -> case (K =:= 0) of
                     true -> xct_rg_put(C1, Id, S, nil, true, al_at(R, 3));
                     false -> case (K =:= 1) of
