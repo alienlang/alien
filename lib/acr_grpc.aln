@@ -838,10 +838,14 @@
           (if (and (not (gsstream-resp-started s1)) (null (gsstream-out s1)))
             (let ((st2 (gs-trailers-only st1 sid status1 message1 md)))
               (gs-drop (if (gsstream-remote-closed s1) st2 (gs-push st2 (h2/acr-h2-frame-rst-stream sid 0))) sid))
-            (gs-drain
-              (gs-put st1 sid
-                (gsstream-with-finished
-                  (gsstream-with-trailers s1 (gc/status-pairs status1 message1 md)) t))))))))
+            (let* ((in1 (gsstream-in s1))
+                   (nbuf (gs/grpc-buf-sub (gsconn-buf-bytes st1) (gsstream-recv-bytes s1)))
+                   (s2 (gsstream-with-recv-bytes
+                         (gsstream-with-in (gsstream-with-finished (gsstream-with-trailers s1 (gc/status-pairs status1 message1 md)) t)
+                           (make-gsinstate (gsinstate-active in1) (gs/grpc-input-empty) (gs/mq-empty) nil nil))
+                         0)))
+              (gs-ack-pull (gsinstate-waiter in1) (gs/GrpcRecvErr 1 "stream closed"))
+              (gs-drain (gs-put (gsconn-with-buf-bytes st1 nbuf) sid s2))))))))
 
   ;; Credit stream receive window based solely on complete unconsumed queued messages (excluding the
   ;; in-progress frame in buf so large single messages up to max-recv never deadlock), charging
@@ -1281,6 +1285,7 @@
                 ((not es) (gs-reset st1 sid 1))
                 ((not (equal (gc/gsreqhdrs-err (gc/gs-parse-hdrs pairs t nil (gc/make-gsreqhdrs "" (map) (map)) (map))) ""))
                  (gs-reset st1 sid 1))
+                ((gsstream-finished s) (gs-put st1 sid (gsstream-with-remote-closed s t)))
                 ((gsinstate-active (gsstream-in s))
                  (gs-on-data-stream st1 sid s "" 0 t at-ns))
                 (t
@@ -1416,6 +1421,9 @@
             ((not (has ss sid)) st0)
             ((gsstream-remote-closed (get ss sid)) (gs-reset st0 sid 5))
             ((fx< (fx- (gsstream-recv-win (get ss sid)) n) 0) (gs-reset st0 sid 3))
+            ((gsstream-finished (get ss sid))
+             (let ((s (get ss sid)))
+               (gs-put st0 sid (gsstream-with-remote-closed (gsstream-with-recv-win s (fx- (gsstream-recv-win s) n)) es))))
             ((gsinstate-active (gsstream-in (get ss sid)))
              (gs-on-data-stream st0 sid (get ss sid) (gc/strip-data flags payload) n es at-ns))
             (t

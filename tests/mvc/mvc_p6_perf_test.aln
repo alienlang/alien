@@ -1064,6 +1064,28 @@
         (and (fx>= (car br) 20) (fx>= (cdr br) 10) (fx= (fx+ (car br) (cdr br)) 45)
              (fx= final-cnt (car br)) (fx<= final-cnt 32))))))
 
+;; Verify emit-ops=nil still appends its sentinel TxnPut when tx.ops already holds a prior op (e.g. a delete),
+;; so single-overwrite-p cannot bypass publish-eng max_mem_rows enforcement.
+(def- test-lanec-emit-ops-off-prior-op-mem-limit () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((tid (p6fastpost-table-id))
+         (ddb0 (match (mig/disk-db-create "" "lanec-memlim-prior" (mig/DurableMemory) 15) ((res/Ok d) d) (_ (error "ddb"))))
+         (ddb1 (car (mig/migrate-up! ddb0 (list (m-p6-init)) 1700000000)))
+         (ddb2 (match (mig/disk-db-exec-txn-checked ddb1
+                        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                          (res/result-map (rf/stage-unindexed-auto-puts-opts tx tid 0 (lanec-mk-fast-rows 5 nil) nil)
+                            (lambda ((pr (pair db/DbTxn i64))) -> (pair db/DbTxn bool) (cons (car pr) t)))))
+                 ((mig/DiskTxnOk d _) d)
+                 ((mig/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+         (over-after-del
+           (mig/disk-db-exec-txn-checked ddb2
+             (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+               (res/result-and-then (db/db-txn-del tx tid 1)
+                 (lambda ((tx1 db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dbt/DbErr)
+                   (res/result-map (rf/stage-unindexed-auto-puts-opts tx1 tid 5 (lanec-mk-fast-rows 15 nil) nil)
+                     (lambda ((pr (pair db/DbTxn i64))) -> (pair db/DbTxn bool) (cons (car pr) t)))))))))
+    (chk "lanec-emit-off-prior-del-still-trips-max-mem-rows"
+      (match over-after-del ((mig/DiskTxnErr _ (dbt/DbErrMemLimit _)) t) (_ nil)))))
+
 ;; Build string containing every C0 control byte [lo..hi).
 (def- lanec-byte-range ((lo i64) (hi i64) (sb !strbuf)) -> str
   (if (fx>= lo hi) (strbuf-to-str sb) (lanec-byte-range (fx+ lo 1) hi (strbuf-push-byte! sb lo))))
@@ -1355,6 +1377,7 @@
     (test-p7-session-form-headers)
     (test-lanec-mono-pk-collisions)
     (test-lanec-emit-ops-off-mem-limit)
+    (test-lanec-emit-ops-off-prior-op-mem-limit)
     (test-lanec-corrupt-rowpack)
     (test-lanec-packed-json-parity)
     (test-p8-lazy-shell-pure)
