@@ -36,8 +36,33 @@ typedef struct {
 } ampk_tier;
 
 extern const ampk_tier ampk_tier_scalar;
+#if defined(__aarch64__)
+extern const ampk_tier ampk_tier_neon;
+extern const ampk_tier ampk_tier_dotprod;
+#endif
 
 /* The compiled-in tier with this name, or a null pointer (ampk_tiers.c). */
 const ampk_tier *ampk_find_tier(const char *name);
+
+/* CPU features that dispatch checks (ampk_cpu.c). */
+typedef struct {
+    unsigned dotprod;
+    unsigned i8mm;
+} ampk_cpu_features;
+
+/* Linux and Android auxiliary-vector keys and bits (AT_HWCAP, AT_HWCAP2, HWCAP_ASIMDDP, HWCAP2_I8MM). */
+#define AMPK_AT_HWCAP 16ul
+#define AMPK_AT_HWCAP2 26ul
+#define AMPK_HWCAP_ASIMDDP (1ul << 20)
+#define AMPK_HWCAP2_I8MM (1ul << 13)
+
+/* The features in a Linux hwcap pair. */
+ampk_cpu_features ampk_cpu_from_hwcap(unsigned long hwcap, unsigned long hwcap2);
+
+/* The running CPU's features: getauxval on Linux and Android, sysctlbyname on Apple, none elsewhere. */
+ampk_cpu_features ampk_cpu_detect(void);
+
+/* The best tier whose every required feature f reports (scalar off AArch64). */
+const ampk_tier *ampk_select_tier(ampk_cpu_features f);
 
 #endif /* AMPK_KERNELS_H */
