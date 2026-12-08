@@ -130,7 +130,8 @@ RT_FFI_API int rt_dw_stream_destroy(rt_dw_stream_t *st);
 /* Scalar references. Dense assumes the default IEEE floating-point mode and
  * uses the same arithmetic and BF16 round-to-nearest-even as PTX. Nonfinite
  * x is imputed to zero; mean and inv_std must be finite.
- * Hash requires rows > 0. UHM copies the last min(len, max_len) IDs first,
+ * Hash maps into [0, rows) and returns 0 for rows == 0 instead of trapping.
+ * UHM copies the last min(len, max_len) IDs first,
  * then zero-pads; input and output must not overlap. */
 RT_FFI_API uint16_t rt_dw_dense_ref(float x, float mean, float inv_std);
 RT_FFI_API uint64_t rt_dw_hash_ref(uint64_t id, uint64_t seed, uint64_t rows);
