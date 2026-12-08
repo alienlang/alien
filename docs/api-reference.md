@@ -1208,9 +1208,9 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes and OIDC PKCE login for A
 | [`mvc.auth_flows`](../lib/mvc/auth_flows.aln): `defauth-tables`, `defauth` | macros | The seven auth tables (`Name-table-metas`, `Name-migration`) and the generated controller over the single dependency struct. |
 | `AuthCfg`, `auth-cfg-default`, `auth-cfg-with-policy`, `auth-cfg-with-oidc`, `auth-cfg-with-caps`, `auth-cfg-with-hooks`, `auth-cfg-add-revoke-hook`, `auth-live-key`, `auth-keys`, `auth-rt` | `pure` | Configuration, key derivation before boot and the per-request `AuthRt`. |
 | `auth-hook-start` | `!actors !try !e` | Spawn an on-revoke hook actor around a call-site lambda (for example AlienLive's `live-revoke-hook`). |
-| `auth-flows-start`, `auth-flows-stop`, `auth-jwks-probe` | `!io !actors !fs-ro !try` | Start or stop the maintenance actor, the OIDC client and the JWKS cache; `AuthSvc` is plain data. |
+| `auth-flows-start`, `auth-flows-stop`, `auth-jwks-probe` | `!io !actors !fs-ro !try` | Start or stop the begin-admission actor, the maintenance actor, the OIDC client and the JWKS cache; `AuthSvc` is plain data. |
 | `auth-compress-routes`, `auth-log-redact` | `pure` | The `CompressNever` Wave 7 route for `/auth` and access-log redaction of `/auth` query strings. |
-| `auth-act-*` (17 actions), `auth-begin-pending`, `auth-stepup-with-password`, `auth-account-created!`, `auth-set-role!`, `auth-revoke-sid!`, `auth-assurance-guard`, `auth-step-up-fresh-p`, `auth-step-up-class`, `auth-step-up-pins-a2`, `passkey-client-js` | `!io !actors !try !fs-ro` | The `/auth` routes and the app helpers of §5.7. |
+| `auth-act-*` (17 actions), `auth-begin-pending`, `auth-stepup-with-password`, `auth-account-created!`, `auth-set-role!`, `auth-revoke-sid!`, `auth-assurance-guard`, `auth-step-up-fresh-p`, `auth-step-up-class`, `auth-step-up-pins-a2`, `passkey-client-js` | `!io !actors !try !fs-ro` | The `/auth` routes and the app helpers of §5.7 (`auth-assurance-guard` is `!io !actors !try`, so it fits a `defadmin` `:guard`; the rotated context of `auth-account-created!` and `auth-set-role!` carries an empty CSRF token, refetched through `GET /auth/session`). |
 
 ### Scripting Extensions
 

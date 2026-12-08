@@ -4,7 +4,8 @@
 ;;; otpauth URI escaping; recovery normalization, digests and generation filtering; the key schedule (labels,
 ;;; all-zero, short and equal-id keys); the AW8E envelope (wrong AAD, header, unknown key id, prev accepted); OIDC
 ;;; blobs, client authentication and linking decisions; auth-transition and pair-ok over every row; rolling-origin
-;;; GCRA at far-future and pre-2026 clocks; rotation and revocation batch planning with exact counter shards.
+;;; GCRA at far-future and pre-2026 clocks; rotation and revocation batch planning with exact counter shards; an empty
+;;; userHandle parsed as absent and fetched-JWKS validation (red-team B-M5, B-M4).
 ;;; Run with:
 ;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_auth_pure_test.aln --run main
 ;;;   build/alien --caps none --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_auth_pure_test.aln --run main
@@ -205,7 +206,25 @@
                (ac/wa-origin-rp-ok-p "https://example.com:123456" "example.com"))))
     (chk "flow encoding round trip" (let ((f (ac/wa-flow-decode (ac/wa-flow-encode (reg-flow t)))))
                                       (and (not (null f)) (ac/waflow-uv-required f) (equal (ac/waflow-algs f) (list -7 -8)) (fx= (ac/waflow-uid f) 7))))
-    (chk "options JSON parses" (car (json/parse-unique (ac/wa-creation-options-json (fill 1 32) (rp) "Example" (fill 2 16) "u" "preferred" (list raw)))))))
+    (chk "options JSON parses" (car (json/parse-unique (ac/wa-creation-options-json (fill 1 32) (rp) "Example" (fill 2 16) "u" "preferred" (list raw)))))
+    (test-user-handle raw)))
+
+;; The userHandle of an assertion body whose response carries the extra member uh-member (B-M5), or "err" when the
+;; body is refused.
+(def- uh-of ((raw str) (uh-member str)) -> (? str)
+  (let ((body (cat "{\"id\":" (json/quote-str (b64 raw)) ",\"rawId\":" (json/quote-str (b64 raw)) ",\"type\":\"public-key\",\"response\":"
+                   "{\"clientDataJSON\":" (json/quote-str (b64 "{}")) ",\"authenticatorData\":" (json/quote-str (b64 "ad"))
+                   ",\"signature\":" (json/quote-str (b64 "sig")) uh-member "}}")))
+    (match (ac/wa-parse-body body t) ((res/Ok m) (ac/wamsg-user-handle m)) ((res/Err _) "err"))))
+
+;; A 0-byte userHandle (a non-discoverable credential's empty ArrayBuffer) parses as absent, so a flow with a known
+;; uid accepts it while a discoverable flow (which needs a handle) still refuses it; a real handle is kept.
+(def- test-user-handle ((raw str)) -> bool
+  (chk "an empty userHandle is absent (nil)" (null (uh-of raw ",\"userHandle\":\"\"")))
+  (chk "a null userHandle is absent (nil)" (null (uh-of raw ",\"userHandle\":null")))
+  (chk "no userHandle is absent (nil)" (null (uh-of raw "")))
+  (chk "a 16-byte userHandle is kept" (equal (uh-of raw (cat ",\"userHandle\":" (json/quote-str (b64 (fill 9 16))))) (fill 9 16)))
+  (chk "a malformed userHandle is refused" (equal (uh-of raw ",\"userHandle\":\"#\"") "err")))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. TOTP, URIs and recovery codes
@@ -507,6 +526,14 @@
          (and (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\"},{\"kid\":\"k2\"}]}" "k2")
               (not (ao/oidc-jwks-has-kid "{\"keys\":[]}" "k1"))
               (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kty\":\"OKP\"}]}" ""))))
+    (chk "a fetched JWKS needs at least one usable key (B-M4)"
+         (and (ao/oidc-jwks-usable-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":"
+                                          (json/quote-str (b64 (must "ed pub" (crypto/ed25519-public-key (ed-seed))))) "}]}"))
+              (not (ao/oidc-jwks-usable-p "<html>502 Bad Gateway</html>"))
+              (not (ao/oidc-jwks-usable-p "{\"keys\":[]}"))
+              (not (ao/oidc-jwks-usable-p "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\""))
+              (not (ao/oidc-jwks-usable-p "{\"error\":\"temporarily_unavailable\"}"))
+              (not (ao/oidc-jwks-usable-p ""))))
     (chk "token kid" (equal (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}") ".e30.sig")) "k9"))
     (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
            (cli (must "oidc client" (oidc/oidc-client-cfg-build "cid" "https://app.example/auth/oidc/idp/callback" nil)))
