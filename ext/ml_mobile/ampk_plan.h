@@ -124,7 +124,8 @@ enum {
 /* TOKENIZER_SCRATCH: the tokenizer's working arrays for the 65,536-byte input cap (Section 7.2): a 16-byte piece
  * record and an 8-byte merge-queue entry per input byte. */
 #define AMPK_TOKENIZER_INPUT_CAP 65536u
-#define AMPK_TOKENIZER_SCRATCH_BYTES (24u * AMPK_TOKENIZER_INPUT_CAP)
+#define AMPK_TOKENIZER_SCRATCH_PER_BYTE 24u
+#define AMPK_TOKENIZER_SCRATCH_BYTES (AMPK_TOKENIZER_SCRATCH_PER_BYTE * AMPK_TOKENIZER_INPUT_CAP)
 
 /* Validation rules of the PLAN and MEMPLAN sections, in the order they are checked (where: a field offset, a
  * record index, a role or a program kind). */
@@ -152,13 +153,16 @@ enum ampk_plan_check {
 };
 
 /* Validate the PLAN and MEMPLAN sections (their slab copies) of a package whose prefix (pi) and TENSORS section
- * (tensors, tensors_len) were accepted: the PLAN header against META's counts, program descriptors that partition
- * the ops in table order with the program set of the model kind, view records (target, row mode, row count and
- * bytes), op record framing, the MEMPLAN header against META, buffer entries placed inside the static region
- * (predicate 1), and the role table: entries, distinct roles on distinct buffers, persistence exactly for role
- * buffers, the exact role sizes over META and the exact role set (predicate 2). Every product is bounded below
- * 2^48 before it is formed. Returns AMPK_OK, AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi is not an
- * accepted prefix. */
+ * (tensors, tensors_len) were accepted: the PLAN header against META's counts and the exact length; program
+ * descriptors whose op ranges are disjoint and cover every op (in any descriptor order) with the program set of the
+ * model kind; view records (target, row mode and count, row mode n only with a STEP program, tensor views in
+ * constant mode with the layout geometry of Section 6.2, buffer view offsets below 2^48); op record framing; the
+ * MEMPLAN header against META; buffer entries inside the static region (predicate 1); and the role table:
+ * entries, distinct roles on distinct buffers, persistence exactly for role buffers, the exact role sizes over
+ * META and the exact role set (predicate 2). Operand signatures, footprints, views inside their buffers, liveness,
+ * initialization, aliasing (including of persistent buffers) and the dataflow rules (predicates 3 to 7) are the
+ * next stage's. Returns AMPK_OK, AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi lacks a TENSORS, PLAN or
+ * MEMPLAN section or the TENSORS bytes are not that section's (wrong length or tables). */
 int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
                        const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *diag);
 

@@ -33,7 +33,7 @@
      (list (list "format expectations") (list "format constants") (list "format golden package") (list "format packer")
            (list "format checkers clang" "agree clang-o2") (list "format checkers gcc" "agree gcc-o2") (list "trapping ubsan")
            (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")
-           (list "guard canar") (list "layout rules") (list "mutation self-check") (list "format:")))
+           (list "guard canar") (list "layout rules") (list "role sizes") (list "packer encoders") (list "mutation self-check") (list "format:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.

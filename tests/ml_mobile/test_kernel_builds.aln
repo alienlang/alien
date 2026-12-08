@@ -106,6 +106,7 @@
 ;; The flags Sections 5.1 and 7.1 require of the Makefile, as (condition name required words).
 (def- required-flags () -> (list (list any))
   (list (list "" "MLM_CFLAGS" (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"))
+        (list "" "MLM_COLD_FLAGS" (list "-Os"))
         (list "aarch64" "MLM_ISA" (list "-march=armv8-a"))
         (list "aarch64" "MLM_ISA_DOTPROD" (list "-march=armv8.2-a+dotprod"))
         (list "arm64" "MLM_ISA" (list "-mcpu=generic" "-march=armv8-a"))
@@ -798,11 +799,12 @@
 (def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str)
   (if (null us) nil (cons (cat dir (cat "/w-" (cat (sh/basename (car (car us))) ".o"))) (wasm-objs (cdr us) dir))))
 
-;; Compile each unit to its object; the first failing result, or the last success.
+;; Compile each unit to its object (the cold units with MLM_COLD_FLAGS too, as the Makefile builds them); the first
+;; failing result, or the last success.
 (def- wasm-compile ((cl str) (flags (list str)) (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !fs-ro !exec)
   (if (null us)
     (vec 0 "" "")
-    (let ((c (sh/exec-cmd (cons cl (append flags (list (car (car us)) "-o" (car objs)))) "")))
+    (let ((c (sh/exec-cmd (cons cl (append flags (append (if (cold-unit-p (car (car us))) (mk-flags "" "MLM_COLD_FLAGS") nil) (list (car (car us)) "-o" (car objs))))) "")))
       (if (fx= (at c 0) 0) (wasm-compile cl flags (cdr us) (cdr objs)) c))))
 
 ;; The wasm-ld exports of the text kernels' entry points: the scalar kernels and dispatch.
@@ -1026,6 +1028,9 @@
 ;; 7.11) are held to.
 (def- core-budget () -> i64 36000)
 
+;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
+(def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))
+
 ;; The landed units that belong to core rather than to the text kernels.
 (def- core-unit-p ((path str)) -> bool (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")))
 
@@ -1202,7 +1207,7 @@
     nil
     (let* ((u (car us))
            (o (cat dir (cat "/fp-" (cat (sh/basename (car u)) ".o"))))
-           (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
+           (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math")) ((cold-unit-p (car u)) (mk-flags "" "MLM_COLD_FLAGS")) (t nil)))
            (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (unit-isa "aarch64" (cdr u)))
                                                                  (append extra (list "-nostdlibinc" "-fPIC" "-c" (car u) "-o" o)))))
                            "")))
@@ -1243,11 +1248,11 @@
     ((s/ends-with (car xs) ".c") (cons (cat "ext/ml_mobile/" (car xs)) (c-only (cdr xs))))
     (t (c-only (cdr xs)))))
 
-;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the
-;; DotProd unit or the FP wrapper), so no new unit escapes the audits. Returns the failure count.
+;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the cold
+;; MLM_COLD_UNITS, the DotProd unit or the FP wrapper), so no new unit escapes the audits. Returns the failure count.
 (def- check-unit-lists () -> i64 (!io !fs-ro)
   (let* ((audited (unit-paths (units)))
-         (built (append (mk-unit-paths (mk-flags "" "MLM_UNITS"))
+         (built (append (append (mk-unit-paths (mk-flags "" "MLM_UNITS")) (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")))
                         (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c")))
          (fails (missing-units (ext-c-files) audited built)))
     (if (fx= fails 0) (print "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile") nil)
