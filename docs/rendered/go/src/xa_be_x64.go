@@ -3836,6 +3836,8 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 				return []any{"rax", "rcx"}
 			} else if (alTruthy(allocP) || alTruthy(wbP) || alTruthy(memsetP)) {
 				return allCallerClobs
+			} else if ((c2 == 105) && alEqual(opstr, "l.isa")) {
+				return []any{"rax", "rcx", "rdx", "flags"}
 			} else if ((c2 == 99) && alEqual(opstr, "l.cpu.has") && (!alTruthy(xaBeX64CpuHasFlagP(rawArgs)))) {
 				return []any{"rax", "rcx", "rdx"}
 			} else if ((ukind == 1) || (con == 16)) {

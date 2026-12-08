@@ -2775,8 +2775,10 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("nop"):
@@ -2873,6 +2875,7 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("mrs-cntvct"):
     case sym("mrs-tpidr"):
     case sym("mrs-ctr-el0"):
+    case sym("mrs-sysreg"):
     case sym("fmov-xd"):
     case sym("fmov-xs"):
     case sym("fcvtzs-xd"):
@@ -3037,8 +3040,12 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("tbz-far"):
     case sym("tbnz-far"):
     case sym("dc-cvau"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
     case sym("ic-ivau"):
     case sym("msr-tpidr"):
+    case sym("msr-sysreg"):
     case sym("br"):
     {
       return xaBeA64PeepGbit(head(tail(ins)));

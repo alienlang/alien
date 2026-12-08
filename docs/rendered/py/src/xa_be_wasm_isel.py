@@ -3237,7 +3237,10 @@ def xa_be_wasm_op_supported_p(op):
                                                                                 al_bool((not (xa_air_op_info(op) is None))) and
                                                                                 (
                                                                                     al_bool((not al_equal(op, "l.alloca.dyn"))) and
-                                                                                    (al_bool((not al_equal(op, "l.load.vol"))) and al_bool((not al_equal(op, "l.store.vol"))))
+                                                                                    (
+                                                                                        al_bool((not al_equal(op, "l.load.vol"))) and
+                                                                                        (al_bool((not al_equal(op, "l.store.vol"))) and al_bool((not al_equal(op, "l.isa"))))
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )

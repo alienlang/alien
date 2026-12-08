@@ -439,6 +439,8 @@
                (n (xa-list-len f))
                (r (cond
                     ((and (xa-air-rt-in-list-p op '(at load-u16 load-u32 load-u64 put! put-u16! put-u32! put-u64!
+                                                    mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64
+                                                    mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!
                                                     atomic-load-acq-u64 atomic-store-rel-u64! atomic-cas-u64! atomic-xadd-u64!))
                           (fx>= n 3))
                      (xa-air-rt-s-rel-add (xa-air-rt-s-syms (list (nth 2 f)) nil) rel changed))
@@ -928,8 +930,11 @@
             (cons 'i64 (if (eq mode 'none)
                          (xa-air-rt-s-emit-elided-load w 0 sl (nth 2 x) idx env fs)
                          (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx)))))
-         ((and (or (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)) (xa-air-rt-s-form-p x 3))
+         ((and (xa-air-rt-in-list-p op '(mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64))
+               (xa-air-rt-s-form-p x 3))
           (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)))
+         ((xa-air-rt-s-isa-expr-p op)
+          (cons 'i64 (xa-air-rt-s-expand-isa-expr x env fs)))
          ((or (and (eq op 'atomic-load-acq-u64) (xa-air-rt-s-form-p x 3))
               (and (eq op 'atomic-xadd-u64!) (xa-air-rt-s-form-p x 4))
               (and (eq op 'atomic-cas-u64!) (xa-air-rt-s-form-p x 5)))
@@ -1170,21 +1175,25 @@
        (list 'xa-s-byte-put 'none ptr slen idx val))
       (t (list 'xa-s-put-w w extra-off 'none ptr slen idx val)))))
 
-;; Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+;; Records proven natural base alignment (`2`, `4`, or `8` bytes) for slice `sl` only when `idx` is an integer literal
 ;; divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
 (def xa-air-rt-s-add-mmio-align (sl idx w fs)
-  (if (and (numberp idx) (not (f64p idx)) (= (mod idx w) 0))
+  (if (and (>= w 2) (numberp idx) (not (f64p idx)) (= (mod idx w) 0))
     (let* ((n (symbol-to-string (nth 1 sl)))
            (z (xa-air-rt-s-zero))
-           (fs1 (xa-air-rt-s-fact-add fs (cat "xa-s-al4-" n) z 0)))
-      (if (= w 8) (xa-air-rt-s-fact-add fs1 (cat "xa-s-al8-" n) z 0) fs1))
+           (fs1 (xa-air-rt-s-fact-add fs (cat "xa-s-al2-" n) z 0))
+           (fs2 (if (>= w 4) (xa-air-rt-s-fact-add fs1 (cat "xa-s-al4-" n) z 0) fs1)))
+      (if (= w 8) (xa-air-rt-s-fact-add fs2 (cat "xa-s-al8-" n) z 0) fs2))
     fs))
 
 ;; True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset.
 (def xa-air-rt-s-mmio-aligned-p (sl idx w fs)
-  (and (numberp idx) (not (f64p idx)) (= (mod idx w) 0)
-       (xa-air-rt-s-direct-p fs (cat (if (= w 8) "xa-s-al8-" "xa-s-al4-") (symbol-to-string (nth 1 sl)))
-         (xa-air-rt-s-zero) 0)))
+  (or (= w 1)
+      (and (numberp idx) (not (f64p idx)) (= (mod idx w) 0)
+           (xa-air-rt-s-direct-p fs
+             (cat (cond ((= w 8) "xa-s-al8-") ((= w 4) "xa-s-al4-") (t "xa-s-al2-"))
+               (symbol-to-string (nth 1 sl)))
+             (xa-air-rt-s-zero) 0))))
 
 ;; Describes a checked read as (slice index span width), or nil for a different expression.
 (def xa-air-rt-s-read-span (e env)
@@ -1196,6 +1205,8 @@
              ((eq op 'load-u16) (list (nth 1 e) (nth 2 e) 2 2))
              ((eq op 'load-u32) (list (nth 1 e) (nth 2 e) 4 4))
              ((eq op 'load-u64) (list (nth 1 e) (nth 2 e) 8 8))
+             ((eq op 'mmio-load-u8) (list (nth 1 e) (nth 2 e) 1 1))
+             ((eq op 'mmio-load-u16) (list (nth 1 e) (nth 2 e) 2 2))
              ((eq op 'mmio-load-u32) (list (nth 1 e) (nth 2 e) 4 4))
              ((eq op 'mmio-load-u64) (list (nth 1 e) (nth 2 e) 8 8))
              ((eq op 'atomic-load-acq-u64) (list (nth 1 e) (nth 2 e) 8 8))
@@ -1233,6 +1244,7 @@
                 (op (car e))
                 (fs1 (xa-air-rt-s-after-access sl (nth 1 span) (nth 2 span) env entry fs))
                 (fs2 (cond
+                       ((eq op 'mmio-load-u16) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 2 fs1))
                        ((eq op 'mmio-load-u32) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 4 fs1))
                        ((or (eq op 'mmio-load-u64) (eq op 'atomic-load-acq-u64)
                             (eq op 'atomic-xadd-u64!) (eq op 'atomic-cas-u64!))
@@ -1363,7 +1375,10 @@
 ;; Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 (def xa-air-rt-s-mmio-form (x env fs write-p)
   (let* ((op (car x))
-         (w (if (or (eq op 'mmio-load-u32) (eq op 'mmio-put-u32!)) 4 8))
+         (w (cond ((or (eq op 'mmio-load-u8) (eq op 'mmio-put-u8!)) 1)
+                  ((or (eq op 'mmio-load-u16) (eq op 'mmio-put-u16!)) 2)
+                  ((or (eq op 'mmio-load-u32) (eq op 'mmio-put-u32!)) 4)
+                  (t 8)))
          (sl (if write-p (xa-air-rt-s-mut-slice (nth 1 x) env)
                (xa-air-rt-s-slice (nth 1 x) env)))
          (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs))
@@ -1372,7 +1387,9 @@
     (cond
       (write-p (cons 'xa-s-mmio-put (append args (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs)))))
       ((and (eq mode 'none) (xa-air-rt-s-mmio-aligned-p sl idx w fs))
-       (if (= w 8) (list 'load-vol 'i64 (car sl) idx) (list 'zext 'i64 (list 'load-vol 'i32 (car sl) idx))))
+       (if (= w 8)
+         (list 'load-vol 'i64 (car sl) idx)
+         (list 'zext 'i64 (list 'load-vol (xa-air-rt-s-mem-sym w) (car sl) idx))))
       (t (cons 'xa-s-mmio-load args)))))
 
 ;; Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
@@ -1414,11 +1431,15 @@
                    (xa-air-rt-s-emit-elided-store w 0 sl (nth 2 x) idx (nth 3 x) val env fs1)
                    (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val))
                  (xa-air-rt-s-after-access sl (nth 2 x) w env fs2 fs2) nil brk)))
-        ((and (or (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)) (fx= n 4))
-         (let* ((w (if (eq op 'mmio-put-u32!) 4 8))
+        ((and (xa-air-rt-in-list-p op '(mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!)) (fx= n 4))
+         (let* ((w (cond ((eq op 'mmio-put-u8!) 1) ((eq op 'mmio-put-u16!) 2) ((eq op 'mmio-put-u32!) 4) (t 8)))
                 (sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
            (list (xa-air-rt-s-mmio-form x env fs t)
                  (xa-air-rt-s-add-mmio-align sl (nth 2 x) w (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs)) nil brk)))
+        ((xa-air-rt-s-isa-stmt-p op)
+         (list (xa-air-rt-s-expand-isa-stmt x env fs) fs nil brk))
+        ((and (eq op 'let-mv) (fx>= n 4) (xa-air-proper-list-p (nth 1 x)))
+         (xa-air-rt-s-expand-let-mv x env fs brk))
         ((or (and (or (eq op 'atomic-store-rel-u64!) (eq op 'atomic-xadd-u64!)) (fx= n 4))
              (and (eq op 'atomic-cas-u64!) (fx= n 5)))
          (let ((sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
@@ -1725,9 +1746,15 @@
           (let ((hd (car f)))
             (cond
               ((eq hd v) nil)
-              ((xa-air-rt-in-list-p hd '(while break continue return call-leaf quote quasiquote
-                                          mmio-load-u32 mmio-load-u64 mmio-put-u32! mmio-put-u64!
-                                          fence-acq fence-rel fence-seq))
+              ((xa-air-rt-in-list-p hd '(while break continue return call-leaf quote quasiquote let-mv
+                                          mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64
+                                          mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!
+                                          fence-acq fence-rel fence-seq
+                                          x64-in8 x64-in16 x64-in32 x64-out8! x64-out16! x64-out32!
+                                          x64-rdmsr x64-wrmsr! x64-cpuid x64-rdtsc x64-rdrand x64-rdseed x64-hlt
+                                          a64-mrs a64-msr! a64-rndr a64-rndrrs a64-hvc0 a64-smc0 a64-wfi
+                                          a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
+                                          a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb))
                nil)
               ((and (eq hd 'set!) (pairp (cdr f)) (eq (nth 1 f) v)) nil)
               ((and (or (eq hd 'let) (eq hd 'let*)) (pairp (cdr f)) (xa-air-rt-s-binds-sym-p (nth 1 f) v)) nil)
@@ -2030,13 +2057,14 @@
              (op (if (eq (xa-sb-get-val cnm syncs) 'sync) 'xa-s-call-leaf-sync 'xa-s-call-leaf)))
         (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) nil)))))))
 
-;; Identifies the Typed Alien-S operations that introduce hardware I/O or atomic synchronization.
+;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
 (def xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq)
-      (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)
-      (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)
+      (eq op 'mmio-load-u8) (eq op 'mmio-load-u16) (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)
+      (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!) (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)
       (eq op 'atomic-load-acq-u64) (eq op 'atomic-store-rel-u64!)
-      (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!)))
+      (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!)
+      (xa-air-rt-s-isa-expr-p op) (xa-air-rt-s-isa-stmt-p op) (xa-air-rt-s-isa-mv-p op)))
 
 ;; Pushes let initializers, not bindings themselves: a variable name is not an operator.
 (def xa-air-rt-s-push-inits (bindings stk)
@@ -2058,6 +2086,8 @@
           (cond
             ((and (or (eq op 'let) (eq op 'let*)) (pairp args))
              (xa-air-rt-s-collect-deps (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees sync))
+            ((and (eq op 'let-mv) (pairp args) (pairp (cdr args)))
+             (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) callees sync))
             ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
              (let* ((nm (symbol-to-string (car args)))
                     (cs (if (xa-air-rt-in-list-p nm callees) callees (cons nm callees))))
@@ -2287,3 +2317,108 @@
     (if (not (null inv))
       inv
       (list 'if (xa-air-rt-s-lens-test lens) slow-h (xa-air-rt-s-hoist-while fast assigned depth)))))
+
+;;; ---- Typed Alien-S privileged & ISA intrinsics (D4a) ----
+
+;; True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
+(def xa-air-rt-s-isa-expr-p (op)
+  (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr x64-rdtsc a64-mrs)))
+
+;; True when `op` is a void Typed Alien-S ISA statement intrinsic.
+(def xa-air-rt-s-isa-stmt-p (op)
+  (xa-air-rt-in-list-p op '(x64-out8! x64-out16! x64-out32! x64-wrmsr! x64-hlt
+                            a64-msr! a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
+                            a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)))
+
+;; True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
+(def xa-air-rt-s-isa-mv-p (op)
+  (xa-air-rt-in-list-p op '(x64-cpuid x64-rdrand x64-rdseed a64-rndr a64-rndrrs a64-hvc0 a64-smc0)))
+
+;; Validates an allowlisted AArch64 system register symbol for read (`"r"`) or write (`"w"`) access.
+(def- xa-air-rt-s-chk-sysreg (sym dir)
+  (let* ((ok-sym (if (and (symbolp sym) (not (null sym))) t
+                   (error "Alien-S: a64-mrs/a64-msr! expects a system register symbol")))
+         (nm (symbol-to-string sym))
+         (info (xa-air-a64-sysreg-info nm)))
+    (cond
+      ((null info) (error (cat "Alien-S: disallowed or unknown AArch64 sysreg " nm)))
+      ((and (equal dir "r") (equal (nth 1 info) "wo"))
+       (error (cat "Alien-S: cannot read write-only AArch64 sysreg " nm)))
+      ((and (equal dir "w") (equal (nth 1 info) "ro"))
+       (error (cat "Alien-S: cannot write read-only AArch64 sysreg " nm)))
+      (t nm))))
+
+;; Expands a list of `i64` ISA arguments left-to-right.
+(def- xa-air-rt-s-isa-args (xs env fs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-rt-s-isa-args (cdr xs) env fs (cons (xa-air-rt-s-expr (car xs) 'i64 env fs) acc))))
+
+;; Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
+(def xa-air-rt-s-expand-isa-expr (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x)))
+    (cond
+      ((and (eq op 'a64-mrs) (fx= n 2))
+       (list 'isa "a64-mrs" (xa-air-rt-s-chk-sysreg (nth 1 x) "r")))
+      ((and (eq op 'x64-rdtsc) (fx= n 1))
+       (list 'isa "x64-rdtsc"))
+      ((and (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr)) (fx= n 2))
+       (list 'isa (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
+      (t (error (cat "Alien-S: wrong operand count for ISA intrinsic " (symbol-to-string op)))))))
+
+;; Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
+(def xa-air-rt-s-expand-isa-stmt (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x)))
+    (cond
+      ((and (eq op 'a64-msr!) (fx= n 3))
+       (list 'isa-void "a64-msr" (xa-air-rt-s-chk-sysreg (nth 1 x) "w")
+         (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+      ((and (xa-air-rt-in-list-p op '(x64-hlt a64-wfi a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)) (fx= n 1))
+       (list 'isa-void (symbol-to-string op)))
+      ((and (xa-air-rt-in-list-p op '(a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau)) (fx= n 2))
+       (list 'isa-void (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
+      ((and (xa-air-rt-in-list-p op '(x64-out8! x64-out16! x64-out32! x64-wrmsr!)) (fx= n 3))
+       (let ((kind (cond ((eq op 'x64-out8!) "x64-out8")
+                         ((eq op 'x64-out16!) "x64-out16")
+                         ((eq op 'x64-out32!) "x64-out32")
+                         (t "x64-wrmsr"))))
+         (list 'isa-void kind (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)
+           (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
+      (t (error (cat "Alien-S: wrong operand count for ISA statement " (symbol-to-string op)))))))
+
+;; Validates `(let-mv ((name i64) ...) ...)` binding slots, returning `(bindings body-env facts names)`.
+(def- xa-air-rt-s-mv-binds (bs env fs seen acc names)
+  (if (null bs)
+    (list (reverse acc) env fs names)
+    (let* ((b (car bs))
+           (_ok (if (and (xa-air-rt-s-form-p b 2) (eq (nth 1 b) 'i64)) t
+                  (error "Alien-S: let-mv binding must be (name i64)")))
+           (nm (xa-air-rt-s-name (car b)))
+           (_dup (if (null (xa-sb-get nm seen)) t
+                   (error (cat "Alien-S: duplicate let-mv binding " nm)))))
+      (xa-air-rt-s-mv-binds (cdr bs) (xa-sb-put nm 'i64 env) (xa-air-rt-s-elim fs nm)
+        (xa-sb-put nm t seen) (cons (list (car b) 'i64) acc) (cons nm names)))))
+
+;; Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
+(def xa-air-rt-s-expand-let-mv (x env fs brk)
+  (let* ((bs-raw (nth 1 x))
+         (mve (nth 2 x))
+         (body (cdr (cdr (cdr x))))
+         (_ok (if (and (pairp mve) (xa-air-proper-list-p mve) (xa-air-rt-s-isa-mv-p (car mve))) t
+                (error "Alien-S: let-mv expects a multi-value ISA intrinsic")))
+         (kind (symbol-to-string (car mve)))
+         (info (xa-air-isa-info kind))
+         (nargs (nth 1 info))
+         (ndsts (nth 2 info))
+         (_aok (if (fx= (xa-list-len (cdr mve)) nargs) t
+                 (error (cat "Alien-S: wrong operand count for " kind))))
+         (_dok (if (fx= (xa-list-len bs-raw) ndsts) t
+                 (error (cat "Alien-S: wrong let-mv binding count for " kind))))
+         (eargs (xa-air-rt-s-isa-args (cdr mve) env fs nil))
+         (b (xa-air-rt-s-mv-binds bs-raw env fs (map) nil nil))
+         (r (xa-air-rt-s-stmts body (nth 1 b) (nth 2 b) brk nil nil))
+         (names (nth 3 b)))
+    (list (cons 'let-mv (cons (nth 0 b) (cons (cons 'isa (cons kind eargs)) (nth 0 r))))
+          (xa-air-rt-s-elim-all (nth 1 r) names)
+          (nth 2 r)
+          (xa-air-rt-s-brk-elim (nth 3 r) brk names nil))))

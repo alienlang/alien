@@ -408,7 +408,10 @@ def xav_gen_fpx_ops(acc: list[Any]) -> list[Any]:
     __th_10 = xav_gen_cross(223, [r, r, [0, 3, 7]], __th_9)
     __th_11 = xav_gen_cross(224, rr, __th_10)
     __th_12 = xav_gen_cross(225, rr, __th_11)
-    return xav_gen_cross(226, [r, r, [0]], __th_12)
+    __th_13 = xav_gen_cross(226, [r, r, [0]], __th_12)
+    __th_14 = xav_gen_cross(235, [[0, 3, 7, 8, 11, 15]], __th_13)
+    __th_15 = xav_gen_cross(236, [[0, 3, 7, 8, 11, 15]], __th_14)
+    return append([[227], [228], [229], [230], [231], [232], [233], [234], [237]], __th_15)
 
 # Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 # reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).

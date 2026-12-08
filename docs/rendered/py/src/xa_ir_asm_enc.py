@@ -129,7 +129,7 @@ def xa_inst_size(ins, pos):
         return xa_movri_size(nth(1, ins), nth(2, ins))
     elif al_equal(__xar_case_k, 5):
         return 6
-    elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75):
+    elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234):
         return 2
     elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93):
         return 5
@@ -143,11 +143,11 @@ def xa_inst_size(ins, pos):
         return al_wrap((1 + xa_reg_hi(nth(1, ins))))
     elif al_equal(__xar_case_k, 20):
         return xa_pushi_size(nth(1, ins))
-    elif al_equal(__xar_case_k, 21):
+    elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 229) or al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 232) or al_equal(__xar_case_k, 237):
         return 1
     elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
         return xa_shiftri_size(nth(2, ins))
-    elif al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
+    elif al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236):
         return 4
     elif al_equal(__xar_case_k, 189):
         return 5
@@ -884,6 +884,30 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_vsib_raw(ins, acc)
     elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
         return xa_enc_fpx_raw(op, ins, acc)
+    elif al_equal(__xar_case_k, 227):
+        return cons(xa_pk1(236), acc)
+    elif al_equal(__xar_case_k, 228):
+        return cons(xa_pk2(102, 237), acc)
+    elif al_equal(__xar_case_k, 229):
+        return cons(xa_pk1(237), acc)
+    elif al_equal(__xar_case_k, 230):
+        return cons(xa_pk1(238), acc)
+    elif al_equal(__xar_case_k, 231):
+        return cons(xa_pk2(102, 239), acc)
+    elif al_equal(__xar_case_k, 232):
+        return cons(xa_pk1(239), acc)
+    elif al_equal(__xar_case_k, 233):
+        return cons(xa_pk2(15, 50), acc)
+    elif al_equal(__xar_case_k, 234):
+        return cons(xa_pk2(15, 48), acc)
+    elif al_equal(__xar_case_k, 235):
+        r = xa_chk_reg16(nth(1, ins), "rdrand")
+        return cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (240 | (r & 7))), acc)
+    elif al_equal(__xar_case_k, 236):
+        r = xa_chk_reg16(nth(1, ins), "rdseed")
+        return cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (248 | (r & 7))), acc)
+    elif al_equal(__xar_case_k, 237):
+        return cons(xa_pk1(244), acc)
     elif al_equal(__xar_case_k, 189):
         return xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 191):

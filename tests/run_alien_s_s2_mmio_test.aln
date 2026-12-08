@@ -78,6 +78,17 @@
     ;; mode 6: loop non-hoisting (0 iters with unaligned base + len=0 must not trap) and 3-iter run
     (vec "6 1 0 0 0\n" "loop 0-iter unaligned base len=0 non-hoist" 42)
     (vec "6 0 64 0 3\n" "loop 3-iter volatile load/store+fences" 42)
+    ;; modes 8..11: D4a 8-bit and 16-bit checked MMIO load/store
+    (vec "8 0 64 0 68\n" "u8 off=0 (0x44)" 42)
+    (vec "8 0 64 8 255\n" "u8 off=8 MSB zero-ext (0xFF)" 42)
+    (vec "8 1 8 0 51\n" "u8 unaligned base+1 off=0 (0x33)" 42)
+    (vec "9 0 64 0 13124\n" "u16 off=0 (0x3344)" 42)
+    (vec "9 0 64 8 65535\n" "u16 off=8 MSB zero-ext (0xFFFF)" 42)
+    (vec "9 2 8 0 4386\n" "u16 2B-aligned base+2 off=0 (0x1122)" 42)
+    (vec "10 0 64 0 0\n" "put-u8 val=0 off=0" 42)
+    (vec "10 0 64 1 255\n" "put-u8 val=255 off=1" 42)
+    (vec "11 0 64 0 0\n" "put-u16 val=0 off=0" 42)
+    (vec "11 0 64 2 65535\n" "put-u16 val=65535 off=2" 42)
     ;; mode 7: runtime execution of fence-acq/fence-rel/fence-seq with volatile round-trips
     (vec "7 0 64 0 305419896\n" "runtime fences acq/rel/seq + mmio round-trip" 42)))
 
@@ -161,7 +172,19 @@
     (vec "4 0 64 0 4294967296\n" "put-u32 val=2^32 trap" 99)
     (vec "4 0 64 0 -1\n" "put-u32 val=-1 trap" 99)
     (vec "4 0 64 0 -9223372036854775808\n" "put-u32 val=INT64_MIN trap" 99)
-    (vec "4 0 64 0 9223372036854775807\n" "put-u32 val=INT64_MAX trap" 99)))
+    (vec "4 0 64 0 9223372036854775807\n" "put-u32 val=INT64_MAX trap" 99)
+    ;; modes 8..11: D4a u8/u16 OOB, alignment, and value-range traps
+    (vec "8 0 64 -1 0\n" "u8 off=-1 trap" 99)
+    (vec "8 0 4 4 0\n" "u8 off=len trap" 99)
+    (vec "9 0 64 1 0\n" "u16 misaligned off=1 trap" 99)
+    (vec "9 1 8 0 0\n" "u16 misaligned base+1 trap" 99)
+    (vec "9 0 4 3 0\n" "u16 OOB/misaligned off=3 len=4 trap" 99)
+    (vec "9 0 1 0 0\n" "u16 len=1 < 2 trap" 99)
+    (vec "10 0 64 0 256\n" "put-u8 val=256 trap" 99)
+    (vec "10 0 64 0 -1\n" "put-u8 val=-1 trap" 99)
+    (vec "11 0 64 1 0\n" "put-u16 misaligned off=1 trap" 99)
+    (vec "11 0 64 0 65536\n" "put-u16 val=65536 trap" 99)
+    (vec "11 0 64 0 -1\n" "put-u16 val=-1 trap" 99)))
 
 ;; Quick parity subset run on o0 and fast variants (opt runs the complete matrix).
 (def- variant-parity-cases () -> list
@@ -208,12 +231,24 @@
   (cat "\n(def xa-s2m-emit-mirs (dir) !fs-rw\n"
        "  (xa-os-s-dump-target-mirs (xa-s2m-codegen-mod-src) (cat dir \"/s2_codegen\"))\n"
        "  (xa-os-s-dump-target-mirs (xa-s2m-layer0-mod-src) (cat dir \"/s2_layer0\"))\n"
+       "  (let* ((rx (xa-air-rt-s-expand-mod (xa-s2m-d4a-x64-mir-src)))\n"
+       "         (lx (xa-os-s-build-labels rx (map)))\n"
+       "         (mx (xa-air-opt-l-mod (xa-os-s-lower-and-verify rx \"x86-64\")))\n"
+       "         (ra (xa-air-rt-s-expand-mod (xa-s2m-d4a-a64-mir-src)))\n"
+       "         (la (xa-os-s-build-labels ra (map)))\n"
+       "         (ma (xa-air-opt-l-mod (xa-os-s-lower-and-verify ra \"aarch64\"))))\n"
+       "    (xa-os-s-dump-x64-mir (cdr mx) lx nil (cat dir \"/d4a_x64.mir\"))\n"
+       "    (xa-os-s-dump-a64-mir (cdr ma) la (cat dir \"/d4a_a64.mir\")))\n"
        "  \"ok\")\n"))
 
 ;; Cover every fence/codegen fixture and every UART and VirtIO leaf, including the Layer-0 caller.
 (def- mir-cases () -> (list (pair str i64))
   (list (cons "s2_codegen_x64" 13) (cons "s2_layer0_x64" 8)
         (cons "s2_codegen_a64" 13) (cons "s2_layer0_a64" 8)))
+
+;; D4a privileged MIR dumps verified non-strictly (PASS) and under `--strict-unpriv` (REJECT).
+(def- d4a-mir-cases () -> (list (pair str i64))
+  (list (cons "d4a_x64" 3) (cons "d4a_a64" 3)))
 
 ;; Unlink even dangling symlinks so leftovers in a reused work directory cannot satisfy the gate.
 (def- clear-mirs ((work str) (xs (list (pair str i64)))) -> bool (!fs-ro !fs !io)
@@ -248,6 +283,47 @@
     (let* ((c (car xs)) (pass (verify-mir verifier (cat work "/" (car c) ".mir") (cdr c))))
       (verify-mirs verifier work (cdr xs) (and ok pass)))))
 
+;; Verify one D4a privileged MIR dump: must PASS non-strict `--air-file` with exact `want` fns and REJECT under `--strict-unpriv`.
+(def- verify-d4a-mir ((verifier str) (p str) (want i64)) -> bool (!fs-ro !io !exec)
+  (if (not (sh/file-p p))
+    (progn (print-err (cat "FAIL: missing D4a MIR dump " p)) nil)
+    (let* ((r-ok (sh/exec-timeout 30 nil (list verifier "--air-file" p) ""))
+           (out (s/rstrip-nl (at r-ok 1)))
+           (fields (reverse (s/split-ws out)))
+           (pos-ok (and (fx= (at r-ok 0) 0) (fx< (string-find out "\n" 0) 0)
+                        (s/starts-with out "IR-VERIFY PASS (")
+                        (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
+                        (s/starts-with (car fields) "mir_insts=")
+                        (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
+                        (s/starts-with (car (cdr (cdr fields))) "air_fns=")))
+           (r-neg (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" p) ""))
+           (neg-txt (cat (at r-neg 1) (at r-neg 2)))
+           (neg-ok (and (not (fx= (at r-neg 0) 0)) (>= (string-find neg-txt "--strict-unpriv" 0) 0))))
+      (cond
+        ((not pos-ok) (progn (print-err (cat "FAIL: D4a non-strict MIR " p ": " out (at r-ok 2))) nil))
+        ((not neg-ok) (progn (print-err (cat "FAIL: D4a --strict-unpriv did not reject " p ": " neg-txt)) nil))
+        (t (progn (print (cat out " (strict-unpriv rejected OK)")) t))))))
+
+;; Verify all D4a privileged MIR dumps (x86-64 and AArch64).
+(def- verify-d4a-mirs ((verifier str) (work str) (xs (list (pair str i64))) (ok bool)) -> bool (!fs-ro !io !exec)
+  (if (null xs) ok
+    (let* ((c (car xs)) (pass (verify-d4a-mir verifier (cat work "/" (car c) ".mir") (cdr c))))
+      (verify-d4a-mirs verifier work (cdr xs) (and ok pass)))))
+
+;; Run the CPUID-gated x86-64 D4a live probe (exit 42=all, 43=rdseed skipped, 44=rdrand skipped, 45=both skipped).
+(def- run-d4a-x64-live ((p str)) -> bool (!fs-ro !io !exec)
+  (let* ((r (sh/exec-timeout 30 nil (list p) ""))
+         (rc (at r 0)))
+    (cond
+      ((fx= rc 42) t)
+      ((fx= rc 43) (progn (print "[SKIP] x86-64 D4a live rdseed: CPUID.(7,0):EBX[18]=0") t))
+      ((fx= rc 44) (progn (print "[SKIP] x86-64 D4a live rdrand: CPUID.1:ECX[30]=0") t))
+      ((fx= rc 45)
+       (progn (print "[SKIP] x86-64 D4a live rdrand: CPUID.1:ECX[30]=0")
+              (print "[SKIP] x86-64 D4a live rdseed: CPUID.(7,0):EBX[18]=0")
+              t))
+      (t (progn (print-err (cat "FAIL: x86-64 D4a live probe exit=" (str rc) " " (at r 1) (at r 2))) nil)))))
+
 ;; Build combined compiler+S1+S2 driver, require strict MIR, and run x86-64 + AArch64 native probes.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -264,7 +340,7 @@
        (progn (print-err (cat "FAIL: src/xa_compiler_all.aln is stale (run make assemble): " (cdr asm-chk))) 1))
       ((or (null work) (not (sh/mkdir-p work)))
        (progn (print-err (cat "FAIL: cannot create " (str work))) 1))
-      ((or (not (clear-mirs work (mir-cases))) (not (sh/exec-p verifier)))
+      ((or (not (clear-mirs work (append (mir-cases) (d4a-mir-cases)))) (not (sh/exec-p verifier)))
        (progn
          (if (not (sh/exec-p verifier)) (print-err (cat "FAIL: S2 strict MIR requires " verifier)))
          (if own-work (sh/rm-rf work))
@@ -287,16 +363,23 @@
              1)
            (let* ((ok-static (run-driver-ok st-bin "xa-s2m-check-static" ""))
                   (ok-mir (and ok-static (run-driver-ok st-bin "xa-s2m-emit-mirs" (cat "(" (format-sexp work) ")"))
-                               (verify-mirs verifier work (mir-cases) t)))
-                  (ok-x64 (and ok-static (run-arch-suite st-bin work "x86-64" nil)))
+                               (verify-mirs verifier work (mir-cases) t)
+                               (verify-d4a-mirs verifier work (d4a-mir-cases) t)))
+                  (ok-x64 (and ok-static (run-arch-suite st-bin work "x86-64" nil)
+                               (let ((p (cat work "/d4a_live_x64.elf")))
+                                 (and (run-driver-ok st-bin "xa-s2m-emit-d4a-live" (cat "(\"x86-64\" " (format-sexp p) ")"))
+                                      (run-d4a-x64-live p)))))
                   (ok-a64 (cond
                             ((not ok-static) nil)
                             ((null qemu)
                              (if (run-a64-emit-only st-bin work)
                                (progn (print "[SKIP] Alien-S S2 aarch64 execution: qemu-aarch64 not found") t)
                                nil))
-                            (t (run-arch-suite st-bin work "aarch64" qemu)))))
-             (if ok-mir (print "[PASS] S2 strict MIR: x86-64 21/21, AArch64 21/21"))
+                            (t (and (run-arch-suite st-bin work "aarch64" qemu)
+                                    (let ((p (cat work "/d4a_live_a64.elf")))
+                                      (and (run-driver-ok st-bin "xa-s2m-emit-d4a-live" (cat "(\"aarch64\" " (format-sexp p) ")"))
+                                           (run-elf-case p qemu "" "aarch64 D4a live mrs/dsb/isb" 42))))))))
+             (if ok-mir (print "[PASS] S2 strict MIR: x86-64 21/21, AArch64 21/21; D4a MIR: x86-64 3/3, AArch64 3/3"))
              (if own-work (sh/rm-rf work))
              (cond
                ((not (and ok-static ok-mir ok-x64 ok-a64)) 1)

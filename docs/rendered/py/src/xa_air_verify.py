@@ -3127,7 +3127,7 @@ def xa_air_v_typing_misc_op_p(opstr) -> bool:
                                             al_equal(opstr, "l.hl.set") or
                                             (
                                                 al_equal(opstr, "l.sym.addr") or
-                                                (al_equal(opstr, "l.alloca") or al_equal(opstr, "l.icache.flush"))
+                                                (al_equal(opstr, "l.alloca") or (al_equal(opstr, "l.icache.flush") or al_equal(opstr, "l.isa")))
                                             )
                                         )
                                     )
@@ -3262,6 +3262,8 @@ def xa_air_v_check_inst_typing_misc(inst, valtbl, blocks, data_map, fn_map, priv
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.icache.flush arg1 must have type i64")
+    elif al_equal(opstr, "l.isa"):
+        return xa_air_v_check_isa_inst(inst, valtbl, fn_name, blk_name, errs)
     else:
         return errs
 

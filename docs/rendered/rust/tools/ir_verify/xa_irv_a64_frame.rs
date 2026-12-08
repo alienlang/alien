@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 17 fns, 0 structs | 0 effectful]
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -216,16 +216,110 @@ fn xav_a64_fp_load_op_p(op: Val) -> bool {
     }
 }
 
-/// Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
-/// is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
-/// (xav-a64-check-inst-policy). "" or why.
+/// Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
+pub fn xav_a64_d4a_priv_op_p(op: Val) -> bool {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("wfi") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") {
+        true
+    } else {
+        None
+    }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+// local
+fn xav_a64_sysreg_readable_p(enc: i64) -> bool {
+    match enc {
+        16389 | 16432 | 16944 | 17984 | 17986 | 17987 | 18011 | 18016 | 18018 | 18019 | 18020 | 18021 | 18022 | 18023 | 22816 | 22817 | 24320 | 24322 | 24344 | 24345 | 24346 => {
+            true
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+// local
+fn xav_a64_sysreg_writable_p(enc: i64) -> bool {
+    match enc {
+        16944 | 17985 | 17987 | 18009 | 18013 | 18014 | 18015 | 18017 | 18019 | 18020 | 18021 | 18022 | 18023 | 24344 | 24345 | 24346 => {
+            true
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
+pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64) -> String {
+    let op = head(ins);
+    let n = xav_list_len(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("mrs-sysreg") {
+        if (!((n == 3) &&
+            al_truthy(&(xav_a64_gpr30_p(xav_i1(ins)))) &&
+            al_truthy(&(xav_a64_fx_p(xav_i2(ins)))) &&
+            (xav_i2(ins) >= 0) &&
+            (xav_i2(ins) <= 65535))) {
+            concat(fn_name, "@", idx.to_string(), ": invalid mrs-sysreg operands")
+        } else if (!al_truthy(&(xav_a64_sysreg_readable_p(xav_i2(ins))))) {
+            concat(fn_name, "@", idx.to_string(), ": disallowed mrs-sysreg encoding: ", xav_i2(ins).to_string())
+        } else {
+            ""
+        }
+    } else if __xar_case_k == sym("msr-sysreg") {
+        if (!((n == 3) &&
+            al_truthy(&(xav_a64_reg31_p(xav_i1(ins)))) &&
+            al_truthy(&(xav_a64_fx_p(xav_i2(ins)))) &&
+            (xav_i2(ins) >= 0) &&
+            (xav_i2(ins) <= 65535))) {
+            concat(fn_name, "@", idx.to_string(), ": invalid msr-sysreg operands")
+        } else if (xav_i1(ins) == 28) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden msr-sysreg from x28")
+        } else if (!al_truthy(&(xav_a64_sysreg_writable_p(xav_i2(ins))))) {
+            concat(fn_name, "@", idx.to_string(), ": disallowed msr-sysreg encoding: ", xav_i2(ins).to_string())
+        } else {
+            ""
+        }
+    } else if __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") {
+        if ((n == 2) &&
+            al_truthy(&(xav_a64_fx_p(xav_i1(ins)))) &&
+            (xav_i1(ins) >= 0) &&
+            (xav_i1(ins) <= 65535)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " immediate")
+        }
+    } else if __xar_case_k == sym("wfi") {
+        if (n == 1) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": unexpected operand on wfi")
+        }
+    } else if __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") {
+        if ((n == 2) && al_truthy(&(xav_a64_gpr30_p(xav_i1(ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " register operand")
+        }
+    } else {
+        concat(fn_name, "@", idx.to_string(), ": unknown D4a privileged opcode: ", op.to_string())
+    }
+}
+
+/// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
+/// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
 pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64, t2_in_b: i64) -> String {
     let k = if al_truthy(&(xav_a64_fp_load_op_p(head(ins)))) {
         xav_a64_link_load_kind(ins, st, t2_in_b)
     } else {
         0
     };
-    if (k == 1) {
+    if (al_truthy(&(strict_p)) && al_truthy(&(xav_a64_d4a_priv_op_p(head(ins))))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction under --strict-unpriv: ", head(ins).to_string())
+    } else if (k == 1) {
         concat(fn_name, "@", idx.to_string(), ": saved frame link escapes into an FP/SIMD register")
     } else if (k == 2) {
         concat(fn_name, "@", idx.to_string(), ": private thread-context word escapes into an FP/SIMD register")
