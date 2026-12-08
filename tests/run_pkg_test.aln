@@ -4388,6 +4388,9 @@
       (list "--strict-types" "--caps" "none") "MILP_R103_OK checks=16 ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "milp_r103" "tests/milp_r103_regress_test.aln"
       "MILP_R103_OK checks=16 ALL_TESTS_PASSED")
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "MILP R103/R155d repair DoS budget (dos3 + nest3)"
+      "tests/milp_r103_regress_test.aln" (list "--strict-types" "--caps" "none") (list "main-dos-budget")
+      "MILP_DOS_BUDGET_OK" (vec 67108864 1073741824 0 10) (list 'o2))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "MILP 51,200 malformed and wide inputs"
       "tests/milp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "MILP_EDGE_OK TRIALS=51200 0_RAISES" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))
