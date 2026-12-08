@@ -1908,7 +1908,7 @@
       (17
         (let ((a1 (xa-lean-push-regreg 17 (nth 2 ins) (nth 2 ins) acc)))
           (xa-lean-push-br 17 (nth 1 ins) (+ va 7) tbl a1)))
-      ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207)
+      ((18 19 57 58 59 60 61 62 63 64 65 66 238 67 138 207)
         (xa-lean-push-regreg op (nth 1 ins) (nth 1 ins) acc))
       (20 (xa-lean-push-aluimm 20 0 (nth 1 ins) acc))
       ((34 35 36 137 183)
