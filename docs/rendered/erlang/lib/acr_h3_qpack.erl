@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 71 fns, 6 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 6 structs | 0 effectful]
 -module(acr_h3_qpack).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_encode_str/5, qpack_decode_str/6, qpack_static_count/0, qpack_static_name/1, qpack_static_val/1, qpack_static_entry/1, qpack_static_find/3, qpack_entry_size/2, qpack_table_new/2, qpack_table_new_encoder/3, qpack_table_set_cap/2, qpack_table_insert/3, qpack_table_get_abs/2, qpack_table_find/4, qpack_encode_ric/2, qpack_decode_ric/3, qpack_enc_set_cap/1, qpack_enc_insert_name_ref/5, qpack_enc_insert_literal/4, qpack_enc_duplicate/1, qpack_enc_section_ack/1, qpack_enc_stream_cancel/1, qpack_enc_ic_inc/1, qpack_apply_encoder_stream/2, qpack_apply_decoder_stream/2, qpack_encode_field_section_static/1, qpack_decode_field_section_static/1, qpack_table_blocked_count/1, qpack_encode_section_stream/4, qpack_encode_section_dyn/3, qpack_decode_section_dyn/2]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_encode_str/5, qpack_decode_str/6, qpack_static_count/0, qpack_static_name/1, qpack_static_val/1, qpack_static_entry/1, qpack_static_find/3, qpack_entry_size/2, qpack_table_new/2, qpack_table_new_encoder/3, qpack_table_set_cap/2, qpack_table_insert/3, qpack_table_get_abs/2, qpack_table_find/4, qpack_encode_ric/2, qpack_decode_ric/3, qpack_enc_set_cap/1, qpack_enc_insert_name_ref/5, qpack_enc_insert_literal/4, qpack_enc_duplicate/1, qpack_enc_section_ack/1, qpack_enc_stream_cancel/1, qpack_enc_ic_inc/1, qpack_enc_stream_need/2, qpack_apply_encoder_stream/2, qpack_apply_decoder_stream/2, qpack_encode_field_section_static/1, qpack_decode_field_section_static/1, qpack_table_blocked_count/1, qpack_encode_section_stream/4, qpack_encode_section_dyn/3, qpack_decode_section_dyn/2]).
 
 %% One entry stored in the QPACK dynamic table with its RFC 9204 Section 3.2.1 byte size.
 -record(qpackentry, {abs_idx, name, value, size}).
@@ -751,50 +751,282 @@ qpack_enc_stream_cancel(Sid) ->
 qpack_enc_ic_inc(Inc) ->
     qpack_encode_int(0, 6, Inc).
 
-%% True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+%% Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
 % local
-% -spec int_truncated_p(string(), integer(), integer()) -> boolean().
-int_truncated_p(S, Off, N) ->
-    Lim = al_len(S),
-    case (Off >= Lim) of
-        true -> true;
-        false ->
-            Maxp = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
-            case ((al_at(S, Off) band Maxp) < Maxp) of
-                true -> nil;
-                false -> int_trunc_loop(S, al_wrap((Off + 1)), 0)
-            end
-    end.
-
-%% Walk continuation bytes to distinguish truncation from shift/value overflow.
-% local
-% -spec int_trunc_loop(string(), integer(), integer()) -> boolean().
-int_trunc_loop(S, Off, Shift) ->
-    case (Shift > 49) of
+% -spec int_trunc_loop(string(), integer(), integer(), integer(), integer()) -> boolean().
+int_trunc_loop(S, Off, Acc, Shift, MaxVal) ->
+    case ((Shift > 49) orelse (Acc > MaxVal)) of
         true -> nil;
         false -> case (Off >= al_len(S)) of
             true -> true;
             false -> case (al_at(S, Off) < 128) of
                 true -> nil;
-                false -> int_trunc_loop(S, al_wrap((Off + 1)), al_wrap((Shift + 7)))
+                false -> NextAcc = al_wrap((Acc + al_wrap(((al_at(S, Off) band 127) bsl (Shift band 63))))),
+                case ((NextAcc < 0) orelse (NextAcc > MaxVal)) of
+                    true -> nil;
+                    false -> int_trunc_loop(S, al_wrap((Off + 1)), NextAcc, al_wrap((Shift + 7)), MaxVal)
+                end
             end
         end
     end.
 
-%% True when a string literal starting at off is merely truncated (header or payload incomplete).
+%% True when a prefix integer starting at off is truncated and can still decode <= max-val.
 % local
-% -spec str_truncated_p(string(), integer(), integer()) -> boolean().
-str_truncated_p(S, Off, N) ->
-    case (Off >= al_len(S)) of
-        true -> true;
-        false ->
-            R = qpack_decode_int(S, Off, N),
+% -spec int_truncated_bounded_p(string(), integer(), integer(), integer()) -> boolean().
+int_truncated_bounded_p(S, Off, N, MaxVal) ->
+    Lim = al_len(S),
+    case (MaxVal < 0) of
+        true -> nil;
+        false -> case (Off >= Lim) of
+            true -> true;
+            false -> Maxp = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
+            case (((al_at(S, Off) band Maxp) < Maxp) orelse (Maxp > MaxVal)) of
+                true -> nil;
+                false -> int_trunc_loop(S, al_wrap((Off + 1)), Maxp, 0, MaxVal)
+            end
+        end
+    end.
+
+%% True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+% local
+% -spec int_truncated_p(string(), integer(), integer()) -> boolean().
+int_truncated_p(S, Off, N) ->
+    int_truncated_bounded_p(S, Off, N, qint_max()).
+
+%% True when a string literal starting at off is truncated and its declared length fits in max-len.
+% local
+% -spec str_truncated_p(string(), integer(), integer(), integer()) -> boolean().
+str_truncated_p(S, Off, N, MaxLen) ->
+    case (MaxLen < 0) of
+        true -> nil;
+        false -> case (Off >= al_len(S)) of
+            true -> true;
+            false -> R = qpack_decode_int(S, Off, N),
             case (R =:= nil orelse R =:= []) of
-                true -> int_truncated_p(S, Off, N);
+                true -> int_truncated_bounded_p(S, Off, N, MaxLen);
                 false ->
                     ((al_car(R) >= 0) andalso
-                        (al_car(R) =< hard_max_table_cap()) andalso
+                        (al_car(R) =< MaxLen) andalso
                         (al_car(R) > al_wrap((al_len(S) - al_cdr(R)))))
+            end
+        end
+    end.
+
+%% Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+% local
+% -spec enc_ref_name(qpacktable(), boolean(), integer()) -> string() | nil.
+enc_ref_name(Tbl, IsSt, Idx) ->
+    case al_truthy(IsSt) of
+        true ->
+            case ((Idx < 0) orelse (Idx >= 99)) of
+                true -> nil;
+                false -> qpack_static_name(Idx)
+            end;
+        false ->
+            E = qpack_table_get_abs(Tbl, al_wrap((al_wrap((qpacktable_insert_count(Tbl) - 1)) - Idx))),
+            case (E =:= nil orelse E =:= []) of
+                true -> nil;
+                false -> qpackentry_name(E)
+            end
+    end.
+
+%% Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+%% 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+% local
+% -spec str_need_bytes(string(), integer(), integer(), integer(), integer()) -> integer().
+str_need_bytes(S, Off, N, MaxLen, Tail) ->
+    Slen = al_len(S),
+    case (MaxLen < 0) of
+        true -> -1;
+        false -> case (Off >= Slen) of
+            true -> al_wrap((Off + al_wrap((1 + Tail))));
+            false -> R = qpack_decode_int(S, Off, N),
+            case (R =:= nil orelse R =:= []) of
+                true ->
+                    case al_truthy(int_truncated_bounded_p(S, Off, N, MaxLen)) of
+                        true -> al_wrap((Slen + 1));
+                        false -> -1
+                    end;
+                false ->
+                    Dlen = al_car(R),
+                    Start = al_cdr(R),
+                    case ((Dlen < 0) orelse (Dlen > MaxLen)) of
+                        true -> -1;
+                        false ->
+                            Need = al_wrap((al_wrap((Start + Dlen)) + Tail)),
+                            case (Need > Slen) of
+                                true -> Need;
+                                false -> 0
+                            end
+                    end
+            end
+        end
+    end.
+
+%% Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+%% can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+% -spec qpack_enc_stream_need(qpacktable(), string()) -> integer().
+qpack_enc_stream_need(Tbl, Buf) ->
+    Slen = al_len(Buf),
+    case (Slen =:= 0) of
+        true -> 0;
+        false ->
+            B = al_at(Buf, 0),
+            Cap = qpacktable_cap(Tbl),
+            case ((B band 128) =:= 128) of
+                true -> case (Cap < 32) of
+                    true -> -1;
+                    false ->
+                        IsSt = ((B band 64) =:= 64),
+                        Ri = qpack_decode_int(Buf, 0, 6),
+                        case (Ri =:= nil orelse Ri =:= []) of
+                            true ->
+                                case al_truthy(int_truncated_bounded_p(
+                                    Buf,
+                                    0,
+                                    6,
+                                    case al_truthy(IsSt) of
+                                        true -> 98;
+                                        false -> al_wrap((qpacktable_insert_count(Tbl) - 1))
+                                    end
+                                )) of
+                                    true -> al_wrap((Slen + 1));
+                                    false -> -1
+                                end;
+                            false ->
+                                Nm = enc_ref_name(Tbl, IsSt, al_car(Ri)),
+                                case (Nm =:= nil orelse Nm =:= []) of
+                                    true -> -1;
+                                    false -> str_need_bytes(Buf, al_cdr(Ri), 7, al_wrap((al_wrap((Cap - 32)) - al_len(Nm))), 0)
+                                end
+                        end
+                end;
+                false -> case ((B band 192) =:= 64) of
+                    true -> NameMax = al_wrap((Cap - 32)),
+                    Nn = str_need_bytes(Buf, 0, 5, NameMax, 1),
+                    case (not (Nn =:= 0)) of
+                        true -> Nn;
+                        false ->
+                            Rn = qpack_decode_str(Buf, 0, 5, true, qpacktable_huff(Tbl), NameMax),
+                            case (Rn =:= nil orelse Rn =:= []) of
+                                true -> -1;
+                                false -> str_need_bytes(Buf, al_cdr(Rn), 7, al_wrap((NameMax - al_len(al_car(Rn)))), 0)
+                            end
+                    end;
+                    false -> case ((B band 224) =:= 32) of
+                        true -> Rc = qpack_decode_int(Buf, 0, 5),
+                        case (Rc =:= nil orelse Rc =:= []) of
+                            true -> case al_truthy(int_truncated_bounded_p(Buf, 0, 5, qpacktable_max_cap(Tbl))) of
+                                true -> al_wrap((Slen + 1));
+                                false -> -1
+                            end;
+                            false -> case ((al_car(Rc) < 0) orelse (al_car(Rc) > qpacktable_max_cap(Tbl))) of
+                                true -> -1;
+                                false -> 0
+                            end
+                        end;
+                        false -> Rd = qpack_decode_int(Buf, 0, 5),
+                        case (Rd =:= nil orelse Rd =:= []) of
+                            true ->
+                                case al_truthy(int_truncated_bounded_p(Buf, 0, 5, al_wrap((qpacktable_insert_count(Tbl) - 1)))) of
+                                    true -> al_wrap((Slen + 1));
+                                    false -> -1
+                                end;
+                            false -> 0
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+% local
+% -spec enc_inst_name_ref(qpacktable(), string(), integer(), boolean()) -> {integer(), {qpacktable(), integer()}}.
+enc_inst_name_ref(Tbl, S, Off, IsSt) ->
+    Cap = qpacktable_cap(Tbl),
+    Ht = qpacktable_huff(Tbl),
+    case (Cap < 32) of
+        true -> [2 | al_cons(Tbl, Off)];
+        false ->
+            Ri = qpack_decode_int(S, Off, 6),
+            case (Ri =:= nil orelse Ri =:= []) of
+                true ->
+                    [case al_truthy(int_truncated_bounded_p(
+    S,
+    Off,
+    6,
+    case al_truthy(IsSt) of
+        true -> 98;
+        false -> al_wrap((qpacktable_insert_count(Tbl) - 1))
+    end
+)) of
+    true -> 1;
+    false -> 2
+end | al_cons(Tbl, Off)];
+                false ->
+                    Nm = enc_ref_name(Tbl, IsSt, al_car(Ri)),
+                    case (Nm =:= nil orelse Nm =:= []) of
+                        true -> [2 | al_cons(Tbl, Off)];
+                        false ->
+                            ValMax = al_wrap((al_wrap((Cap - 32)) - al_len(Nm))),
+                            case (ValMax < 0) of
+                                true -> [2 | al_cons(Tbl, Off)];
+                                false ->
+                                    Rv = qpack_decode_str(S, al_cdr(Ri), 7, true, Ht, ValMax),
+                                    case (Rv =:= nil orelse Rv =:= []) of
+                                        true ->
+                                            [case al_truthy(str_truncated_p(S, al_cdr(Ri), 7, ValMax)) of
+    true -> 1;
+    false -> 2
+end | al_cons(Tbl, Off)];
+                                        false ->
+                                            T2 = qpack_table_insert(Tbl, Nm, al_car(Rv)),
+                                            case (T2 =:= nil orelse T2 =:= []) of
+                                                true -> [2 | al_cons(Tbl, Off)];
+                                                false -> [0 | al_cons(T2, al_cdr(Rv))]
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+% local
+% -spec enc_inst_lit_name(qpacktable(), string(), integer()) -> {integer(), {qpacktable(), integer()}}.
+enc_inst_lit_name(Tbl, S, Off) ->
+    NameMax = al_wrap((qpacktable_cap(Tbl) - 32)),
+    Ht = qpacktable_huff(Tbl),
+    case (NameMax < 0) of
+        true -> [2 | al_cons(Tbl, Off)];
+        false ->
+            Rn = qpack_decode_str(S, Off, 5, true, Ht, NameMax),
+            case (Rn =:= nil orelse Rn =:= []) of
+                true ->
+                    [case al_truthy(str_truncated_p(S, Off, 5, NameMax)) of
+    true -> 1;
+    false -> 2
+end | al_cons(Tbl, Off)];
+                false ->
+                    ValMax = al_wrap((NameMax - al_len(al_car(Rn)))),
+                    case (ValMax < 0) of
+                        true -> [2 | al_cons(Tbl, Off)];
+                        false ->
+                            Rv = qpack_decode_str(S, al_cdr(Rn), 7, true, Ht, ValMax),
+                            case (Rv =:= nil orelse Rv =:= []) of
+                                true ->
+                                    [case al_truthy(str_truncated_p(S, al_cdr(Rn), 7, ValMax)) of
+    true -> 1;
+    false -> 2
+end | al_cons(Tbl, Off)];
+                                false ->
+                                    T2 = qpack_table_insert(Tbl, al_car(Rn), al_car(Rv)),
+                                    case (T2 =:= nil orelse T2 =:= []) of
+                                        true -> [2 | al_cons(Tbl, Off)];
+                                        false -> [0 | al_cons(T2, al_cdr(Rv))]
+                                    end
+                            end
+                    end
             end
     end.
 
@@ -804,105 +1036,41 @@ str_truncated_p(S, Off, N) ->
 % -spec enc_inst_step(qpacktable(), string(), integer()) -> {integer(), {qpacktable(), integer()}}.
 enc_inst_step(Tbl, S, Off) ->
     B = al_at(S, Off),
-    Ht = qpacktable_huff(Tbl),
-    Cap = qpacktable_cap(Tbl),
     case ((B band 128) =:= 128) of
-        true -> IsSt = ((B band 64) =:= 64),
-        Ri = qpack_decode_int(S, Off, 6),
-        case (Ri =:= nil orelse Ri =:= []) of
-            true ->
-                [case al_truthy(int_truncated_p(S, Off, 6)) of
-    true -> 1;
-    false -> 2
-end | al_cons(Tbl, Off)];
-            false ->
-                Rv = qpack_decode_str(S, al_cdr(Ri), 7, true, Ht, Cap),
-                case (Rv =:= nil orelse Rv =:= []) of
-                    true ->
-                        [case al_truthy(str_truncated_p(S, al_cdr(Ri), 7)) of
-    true -> 1;
-    false -> 2
-end | al_cons(Tbl, Off)];
-                    false ->
-                        Nm = case al_truthy(IsSt) of
-                            true ->
-                                case ((al_car(Ri) < 0) orelse (al_car(Ri) >= 99)) of
-                                    true -> nil;
-                                    false -> qpack_static_name(al_car(Ri))
-                                end;
-                            false ->
-                                E = qpack_table_get_abs(Tbl, al_wrap((al_wrap((qpacktable_insert_count(Tbl) - 1)) - al_car(Ri)))),
-                                case (E =:= nil orelse E =:= []) of
-                                    true -> nil;
-                                    false -> qpackentry_name(E)
-                                end
-                        end,
-                        case (Nm =:= nil orelse Nm =:= []) of
-                            true -> [2 | al_cons(Tbl, Off)];
-                            false ->
-                                T2 = qpack_table_insert(Tbl, Nm, al_car(Rv)),
-                                case (T2 =:= nil orelse T2 =:= []) of
-                                    true -> [2 | al_cons(Tbl, Off)];
-                                    false -> [0 | al_cons(T2, al_cdr(Rv))]
-                                end
-                        end
-                end
-        end;
+        true -> enc_inst_name_ref(Tbl, S, Off, ((B band 64) =:= 64));
         false -> case ((B band 192) =:= 64) of
-            true -> Rn = qpack_decode_str(S, Off, 5, true, Ht, Cap),
-            case (Rn =:= nil orelse Rn =:= []) of
-                true ->
-                    [case al_truthy(str_truncated_p(S, Off, 5)) of
-    true -> 1;
-    false -> 2
-end | al_cons(Tbl, Off)];
-                false ->
-                    Rv_1 = qpack_decode_str(S, al_cdr(Rn), 7, true, Ht, Cap),
-                    case (Rv_1 =:= nil orelse Rv_1 =:= []) of
-                        true ->
-                            [case al_truthy(str_truncated_p(S, al_cdr(Rn), 7)) of
-    true -> 1;
-    false -> 2
-end | al_cons(Tbl, Off)];
-                        false ->
-                            T2_1 = qpack_table_insert(Tbl, al_car(Rn), al_car(Rv_1)),
-                            case (T2_1 =:= nil orelse T2_1 =:= []) of
-                                true -> [2 | al_cons(Tbl, Off)];
-                                false -> [0 | al_cons(T2_1, al_cdr(Rv_1))]
-                            end
-                    end
-            end;
+            true -> enc_inst_lit_name(Tbl, S, Off);
             false -> case ((B band 224) =:= 32) of
                 true -> Rc = qpack_decode_int(S, Off, 5),
                 case (Rc =:= nil orelse Rc =:= []) of
                     true ->
-                        [case al_truthy(int_truncated_p(S, Off, 5)) of
+                        [case al_truthy(int_truncated_bounded_p(S, Off, 5, qpacktable_max_cap(Tbl))) of
     true -> 1;
     false -> 2
 end | al_cons(Tbl, Off)];
                     false ->
-                        T2_2 = qpack_table_set_cap(Tbl, al_car(Rc)),
-                        case (T2_2 =:= nil orelse T2_2 =:= []) of
+                        T2 = qpack_table_set_cap(Tbl, al_car(Rc)),
+                        case (T2 =:= nil orelse T2 =:= []) of
                             true -> [2 | al_cons(Tbl, Off)];
-                            false -> [0 | al_cons(T2_2, al_cdr(Rc))]
+                            false -> [0 | al_cons(T2, al_cdr(Rc))]
                         end
                 end;
                 false -> Rd = qpack_decode_int(S, Off, 5),
                 case (Rd =:= nil orelse Rd =:= []) of
                     true ->
-                        [case al_truthy(int_truncated_p(S, Off, 5)) of
+                        [case al_truthy(int_truncated_bounded_p(S, Off, 5, al_wrap((qpacktable_insert_count(Tbl) - 1)))) of
     true -> 1;
     false -> 2
 end | al_cons(Tbl, Off)];
                     false ->
-                        E_1 = qpack_table_get_abs(Tbl, al_wrap((al_wrap((qpacktable_insert_count(Tbl) - 1)) - al_car(Rd)))),
-                        case (E_1 =:= nil orelse E_1 =:= []) of
+                        E = qpack_table_get_abs(Tbl, al_wrap((al_wrap((qpacktable_insert_count(Tbl) - 1)) - al_car(Rd)))),
+                        case (E =:= nil orelse E =:= []) of
                             true -> [2 | al_cons(Tbl, Off)];
                             false ->
-                                T2_3 = qpack_table_insert(Tbl, qpackentry_name(E_1), qpackentry_value(E_1)),
-                                case (T2_3 =:= nil orelse T2_3 =:= []) of
+                                T2_1 = qpack_table_insert(Tbl, qpackentry_name(E), qpackentry_value(E)),
+                                case (T2_1 =:= nil orelse T2_1 =:= []) of
                                     true -> [2 | al_cons(Tbl, Off)];
-                                    false -> [0 | al_cons(T2_3, al_cdr(Rd))]
+                                    false -> [0 | al_cons(T2_1, al_cdr(Rd))]
                                 end
                         end
                 end

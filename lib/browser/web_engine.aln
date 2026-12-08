@@ -14,10 +14,12 @@
           WebControl make-webcontrol webcontrol-p
           webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action
           webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h
+          WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h
           WebPage make-webpage make-webpage-v9 webpage-p
           webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh
           webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags
           webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls
+          webpage-img-cache webpage-stickies
           web-load-page web-load-page-v9 web-click-page web-click-page-v9 web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page!
           web-click-info-json web-find-text-json web-page-img-count web-page-control-count)
 
@@ -46,31 +48,35 @@
   ;; Laid-out decoded bitmap image or inline SVG in CSS px page coordinates.
   (struct WebImgBox (x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset))
 
-  ;; Laid-out interactive form control (`input`, `textarea`, `checkbox`, `submit`, `button`) in CSS px coordinates.
+  ;; Laid-out interactive form control (`input`, `textarea`, `checkbox`, `submit`, `button`, `select`, `summary`).
   (struct WebControl (id str) (kind str) (name str) (form-action str) (placeholder str) (value str)
     (x i64) (y i64) (w i64) (h i64))
 
-  ;; Internal laid-out page record holding V8 display boxes plus V9 decoded images and interactive form controls.
+  ;; Sticky-positioned header box range [b0, b1) pinned at top-px once scroll-y + top-px > orig-y.
+  (struct WebSticky (b0 i64) (b1 i64) (orig-y i64) (top-px i64) (h i64))
+
+  ;; Internal laid-out page record holding V8 display boxes, V9 images/controls, and V10 inline image cache & stickies.
   (struct WebPageData (url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
     (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str)) (js-state (map str str))
-    (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl)))
+    (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl))
+    (img-cache (map str pt/BitmapAsset)) (stickies (vec WebSticky)))
 
-  ;; Public WebPage type alias preserving 100% compatibility with V8 callers while carrying V9 images and controls.
+  ;; Public WebPage type alias preserving 100% compatibility with V8 callers while carrying V9/V10 fields.
   (type WebPage WebPageData)
 
-  ;; V8-compatible 13-arg WebPage constructor (defaults imgs and controls to empty vectors).
+  ;; V8-compatible 13-arg WebPage constructor (defaults imgs, controls, img-cache, and stickies to empty).
   (def make-webpage ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
                      (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
                      (js-state (map str str)) (raw-html str)) -> WebPage
     (make-webpagedata url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
-                      console-logs js-state raw-html (vec) (vec)))
+                      console-logs js-state raw-html (vec) (vec) (map) (vec)))
 
   ;; V9 15-arg WebPage constructor including laid-out images and interactive controls.
   (def make-webpage-v9 ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
                         (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
                         (js-state (map str str)) (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl))) -> WebPage
     (make-webpagedata url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
-                      console-logs js-state raw-html imgs controls))
+                      console-logs js-state raw-html imgs controls (map) (vec)))
 
   ;; WebPage predicate and field accessors.
   (def webpage-p ((x WebPage)) -> bool (webpagedata-p x))
@@ -89,6 +95,8 @@
   (def webpage-raw-html ((pg WebPage)) -> str (webpagedata-raw-html pg))
   (def webpage-imgs ((pg WebPage)) -> (vec WebImgBox) (webpagedata-imgs pg))
   (def webpage-controls ((pg WebPage)) -> (vec WebControl) (webpagedata-controls pg))
+  (def webpage-img-cache ((pg WebPage)) -> (map str pt/BitmapAsset) (webpagedata-img-cache pg))
+  (def webpage-stickies ((pg WebPage)) -> (vec WebSticky) (webpagedata-stickies pg))
 
   ;; Number of laid-out decoded image/SVG boxes on pg.
   (def web-page-img-count ((pg WebPage)) -> i64 (len (webpage-imgs pg)))
@@ -116,11 +124,12 @@
               (env-over e) (env-has-over e) (env-sov e) (env-clickable e) (env-has-clk e) (env-lims e) (env-vw e)
               (env-imgs e) (env-form-vals e) (env-focus-ctl e) act))
 
-  ;; Layout accumulator: boxes (reversed), box count, deepest y, ignored-tag count, images and controls (reversed).
-  (struct Acc (boxes (list WebBox)) (n i64) (maxy i64) (ignored i64) (imgs (list WebImgBox)) (ctls (list WebControl)))
+  ;; Layout accumulator: boxes (reversed), box count, deepest y, ignored-tag count, images, controls, and stickies.
+  (struct Acc (boxes (list WebBox)) (n i64) (maxy i64) (ignored i64) (imgs (list WebImgBox)) (ctls (list WebControl))
+    (stickies (list WebSticky)))
 
   ;; Empty layout accumulator.
-  (def- empty-acc () -> Acc (make-acc nil 0 0 0 nil nil))
+  (def- empty-acc () -> Acc (make-acc nil 0 0 0 nil nil nil))
 
   ;; One inline layout atom: kind 0 word, 1 space, 2 line break, 3 button, 4 input, 6 image; h is its line height.
   (struct Atom (kind i64) (text str) (w i64) (h i64) (slot i64) (px i64) (fg i64) (bg i64) (ul bool) (href str)
@@ -436,7 +445,7 @@
       (cond
         ((not (null bm))
          (let ((dm (img-fit-dims rw rh (pt/bitmapasset-w bm) (pt/bitmapasset-h bm) avail)))
-           (make-atom 6 "" (car dm) (cdr dm) 0 12 0 0 nil href click 0 0 bm nil)))
+           (make-atom 6 "" (car dm) (cdr dm) 0 12 0 0 nil href click 0 (ws/sg st "rad" 0) bm nil)))
         ((equal tg "svg") nil)
         (t
          (let ((alt (ws/trim (get-or attrs "alt" ""))))
@@ -467,7 +476,10 @@
                    (btn? (or (equal tg "button") (and (equal tg "input") (or (equal ty "submit") (equal ty "button") (equal ty "reset")))))
                    (chk? (and (equal tg "input") (or (equal ty "checkbox") (equal ty "radio"))))
                    (pwd? (and (equal tg "input") (equal ty "password")))
+                   (sel? (equal tg "select"))
+                   (opts (if sel? (ws/select-options nd) nil))
                    (ctl-kind (cond ((equal tg "textarea") "textarea")
+                                   (sel? "select")
                                    (chk? "checkbox")
                                    (pwd? "password")
                                    ((and btn? (equal ty "submit")) "submit")
@@ -478,9 +490,14 @@
                    (ctl-id (cond ((> (len id0) 0) id0) ((> (len name) 0) name) (t (cat "ctl_" (str (lh/legacynode-dom-id nd))))))
                    (ph (get-or attrs "placeholder" ""))
                    (fvs (env-form-vals env))
-                   (has-fv (or (has fvs ctl-id) (and (> (len name) 0) (has fvs name))))
-                   (fv (cond ((has fvs ctl-id) (get fvs ctl-id)) ((and (> (len name) 0) (has fvs name)) (get fvs name)) (t "")))
-                   (def-val (cond ((or (equal tg "button") (equal tg "select")) (ws/text-of nd))
+                   (sel-k (cat "sel:" ctl-id))
+                   (has-fv (or (has fvs ctl-id) (and (> (len name) 0) (has fvs name)) (and sel? (has (env-over env) sel-k))))
+                   (fv (cond ((has fvs ctl-id) (get fvs ctl-id))
+                             ((and (> (len name) 0) (has fvs name)) (get fvs name))
+                             ((and sel? (has (env-over env) sel-k)) (get (env-over env) sel-k))
+                             (t "")))
+                   (def-val (cond (sel? (ws/select-default-val nd opts))
+                                  ((equal tg "button") (ws/text-of nd))
                                   (btn? (get-or attrs "value" ty))
                                   (chk? (if (has attrs "checked") "1" ""))
                                   (t (get-or attrs "value" ""))))
@@ -489,16 +506,20 @@
                    (focused? (and (> (len fc) 0) (or (equal ctl-id fc) (and (> (len name) 0) (equal name fc)))))
                    (bdr (if focused? 627297279 (ws/sg st "bc" 0)))
                    (disp-txt (cond (chk? (if (or (equal live-val "1") (equal live-val "true") (equal live-val "on")) "x" ""))
+                                   (sel? (cat (ws/select-label-for opts live-val) " v"))
                                    ((and pwd? (> (len live-val) 0)) (mask-pwd (ws/imin (len live-val) 24) (strbuf-new 24)))
                                    ((> (len live-val) 0) live-val)
                                    (t ph)))
-                   (fg (if (or btn? (> (len live-val) 0)) (ws/sty-fg st) (ws/c-muted (env-dark env))))
+                   (clk-id (if (and sel? (not (null opts)))
+                             (cat sel-k (bytes-byte 1) (ws/select-next-val opts live-val))
+                             (ws/sty-click st)))
+                   (fg (if (or btn? sel? (> (len live-val) 0)) (ws/sty-fg st) (ws/c-muted (env-dark env))))
                    (tw (measure (env-fonts env) (if btn? 0 (ws/slot-of st)) px disp-txt))
                    (w (cond (chk? 16) ((> (ws/sg st "w" -1) 0) (+ (ws/sg st "w" -1) padh))
                             (btn? (+ tw padh)) (t (ws/imax (+ tw padh) 200))))
                    (h (if chk? 16 (+ (/ (* px 13) 10) padv (if (equal tg "textarea") (* px 3) 0))))
                    (ctl (make-webcontrol ctl-id ctl-kind name (env-form-action env) ph live-val 0 0 w h)))
-              (make-atom (if btn? 3 4) disp-txt w h 0 px fg (ws/sg st "bg" 0) nil (ws/sty-href st) (ws/sty-click st)
+              (make-atom (if btn? 3 4) disp-txt w h 0 px fg (ws/sg st "bg" 0) nil (ws/sty-href st) clk-id
                          bdr (if chk? (if (equal ty "radio") 8 4) (ws/sg st "rad" 0)) nil ctl)))))))
 
   ;; True when raw starts with a safe relative or http(s) prefix (avoids downcasing every link on Wikipedia/HN).
@@ -619,12 +640,12 @@
   (def- push-box ((acc Acc) (kind i64) (x i64) (y i64) (w i64) (h i64) (bg i64) (fg i64) (bdr i64) (bpx i64) (rad i64)
                   (slot i64) (px i64) (text str) (href str) (dom str) (ul bool) (shadow bool) (op i64)) -> Acc
     (make-acc (cons (make-webbox (acc-n acc) kind x y w h bg fg bdr bpx rad slot px text href dom ul shadow op) (acc-boxes acc))
-              (+ (acc-n acc) 1) (ws/imax (acc-maxy acc) (+ y h)) (acc-ignored acc) (acc-imgs acc) (acc-ctls acc)))
+              (+ (acc-n acc) 1) (ws/imax (acc-maxy acc) (+ y h)) (acc-ignored acc) (acc-imgs acc) (acc-ctls acc) (acc-stickies acc)))
 
   ;; Push a laid-out decoded image box onto the accumulator.
   (def- push-img ((acc Acc) (x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset)) -> Acc
     (make-acc (acc-boxes acc) (acc-n acc) (ws/imax (acc-maxy acc) (+ y h)) (acc-ignored acc)
-              (cons (make-webimgbox x y w h bm) (acc-imgs acc)) (acc-ctls acc)))
+              (cons (make-webimgbox x y w h bm) (acc-imgs acc)) (acc-ctls acc) (acc-stickies acc)))
 
   ;; Push a laid-out interactive form control onto the accumulator.
   (def- push-ctl ((acc Acc) (c WebControl) (x i64) (y i64)) -> Acc
@@ -632,7 +653,7 @@
               (cons (make-webcontrol (webcontrol-id c) (webcontrol-kind c) (webcontrol-name c)
                                      (webcontrol-form-action c) (webcontrol-placeholder c) (webcontrol-value c)
                                      x y (webcontrol-w c) (webcontrol-h c))
-                    (acc-ctls acc))))
+                    (acc-ctls acc)) (acc-stickies acc)))
 
   ;; Emit one widget/image atom at (x, by).
   (def- emit-widget ((a Atom) (x i64) (by i64) (op i64) (acc Acc)) -> Acc
@@ -641,7 +662,7 @@
       (if (not (null bm))
         (let* ((im-idx (len (acc-imgs acc1)))
                (a2 (push-img acc1 x by (atom-w a) (atom-h a) bm)))
-          (push-box a2 7 x by (atom-w a) (atom-h a) 0 0 0 0 0 im-idx 12 "" (atom-href a) (atom-click a) nil nil op))
+          (push-box a2 7 x by (atom-w a) (atom-h a) 0 0 0 0 (atom-rad a) im-idx 12 "" (atom-href a) (atom-click a) nil nil op))
         (let ((bpx (cond ((= (atom-bdr a) 627297279) 2) ((= (atom-bdr a) 0) 0) (t 1))))
           (push-box acc1 (atom-kind a) x by (atom-w a) (atom-h a) (atom-bg a) (atom-fg a) (atom-bdr a)
                     bpx (atom-rad a) (atom-slot a) (atom-px a) (atom-text a) (atom-href a)
@@ -807,6 +828,17 @@
   (def- split-boxes-rev ((bs (list WebBox)) (k i64) (acc (list WebBox))) -> (pair (list WebBox) (list WebBox))
     (if (or (<= k 0) (null bs)) (cons acc bs) (split-boxes-rev (cdr bs) (- k 1) (cons (car bs) acc))))
 
+  ;; Shift sticky box ranges starting at or after n0 by k when decoration boxes are inserted under children.
+  (def- shift-stickies ((ss (list WebSticky)) (n0 i64) (k i64) (acc (list WebSticky))) -> (list WebSticky)
+    (if (null ss)
+      (reverse acc)
+      (let ((s (car ss)))
+        (shift-stickies (cdr ss) n0 k
+          (cons (if (>= (websticky-b0 s) n0)
+                  (make-websticky (+ (websticky-b0 s) k) (+ (websticky-b1 s) k) (websticky-orig-y s) (websticky-top-px s) (websticky-h s))
+                  s)
+                acc)))))
+
   ;; Insert decoration boxes (painted before) under the boxes added since count n0; O(1) when deco is empty.
   (def- insert-under ((acc Acc) (n0 i64) (deco Acc)) -> Acc
     (let ((k (acc-n deco)))
@@ -815,7 +847,7 @@
         (let* ((sp0 (split-boxes-rev (acc-boxes acc) (- (acc-n acc) n0) nil))
                (with-deco (append (acc-boxes deco) (cdr sp0))))
           (make-acc (rev-prepend-boxes (car sp0) with-deco) (+ (acc-n acc) k) (ws/imax (acc-maxy acc) (acc-maxy deco))
-                    (acc-ignored acc) (acc-imgs acc) (acc-ctls acc))))))
+                    (acc-ignored acc) (acc-imgs acc) (acc-ctls acc) (shift-stickies (acc-stickies acc) n0 k nil))))))
 
   ;; Content width of a block from the available width: O(1) when no box properties are set.
   (def- content-w ((st ws/Sty) (avail i64)) -> i64
@@ -830,6 +862,39 @@
              (cw1 (if (>= mx 0) (ws/imin cw0 mx) cw0))
              (cw2 (if (> mxp 0) (ws/imin cw1 (- (/ (* availb mxp) 100) padh)) cw1)))
         (ws/imax 0 (ws/imin cw2 (- availb padh))))))
+
+  ;; Filter out `<summary>` children of a `<details>` element.
+  (def- non-summary-kids ((cs (list lh/LegacyNode)) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
+    (if (null cs) (reverse acc)
+      (non-summary-kids (cdr cs) (if (equal (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
+
+  ;; Lay out a `<details>` block: clickable `<summary>` toggle (`>`/`v`) plus body children when open.
+  (def- lay-details ((env Env) (nd lh/LegacyNode) (st ws/Sty) (ix i64) (iy i64) (cw i64) (acc Acc)) -> (pair Acc i64)
+    (let* ((attrs (lh/legacynode-attrs nd)) (id0 (ws/trim (get-or attrs "id" "")))
+           (det-id (cat "det:" (if (> (len id0) 0) id0 (cat "_" (str (lh/legacynode-dom-id nd))))))
+           (open? (cond ((has (env-form-vals env) det-id) (equal (get (env-form-vals env) det-id) "1"))
+                        ((has (env-over env) det-id) (equal (get (env-over env) det-id) "1"))
+                        (t (has attrs "open"))))
+           (sum-nd (ws/find-child (lh/legacynode-children nd) "summary"))
+           (sum-t0 (if (null sum-nd) "Details" (ws/trim (ws/text-of-cap sum-nd 200))))
+           (sum-txt (cat (if open? "v " "> ") (if (> (len sum-t0) 0) sum-t0 "Details")))
+           (fs (ws/sty-fs st)) (lh (ws/imax 24 (+ (ws/line-h st) 4)))
+           (clk (cat det-id (bytes-byte 1) (if open? "0" "1")))
+           (ctl (make-webcontrol det-id "summary" det-id "" "" (if open? "1" "0") ix iy cw lh))
+           (a1 (push-ctl (push-box acc 3 ix iy cw lh (ws/c-code (env-dark env)) (ws/sty-fg st) (ws/c-bdr (env-dark env))
+                                   1 4 1 fs sum-txt "" clk nil nil (ws/sty-op st))
+                         ctl ix iy))
+           (y1 (+ iy lh 4)))
+      (if (not open?)
+        (cons a1 y1)
+        (lay-flow env (child-items env (non-summary-kids (lh/legacynode-children nd) nil) st nil 0) st ix y1 cw a1 nil 0))))
+
+  ;; Record a sticky block range on acc when `position: sticky` and bounded height <= 240px (cap 16 stickies).
+  (def- maybe-sticky ((acc Acc) (st ws/Sty) (n0 i64) (y i64) (h i64)) -> Acc
+    (if (and (= (ws/sg st "pos" 0) 1) (> h 0) (<= h 240) (< (len (acc-stickies acc)) 16) (> (acc-n acc) n0))
+      (make-acc (acc-boxes acc) (acc-n acc) (acc-maxy acc) (acc-ignored acc) (acc-imgs acc) (acc-ctls acc)
+                (cons (make-websticky n0 (acc-n acc) y (ws/clampi (ws/sg st "top" 0) 0 240) h) (acc-stickies acc)))
+      acc))
 
   ;; Lay out one block element at (x, y) within avail: fast-path when no box-model properties are set, else
   ;; auto-margin centering, padding, border, background card, content by display type, list markers and rules.
@@ -867,6 +932,7 @@
                env))
            (cr (cond
                  ((equal tg "hr") (cons acc iy))
+                 ((equal tg "details") (lay-details env1 nd st ix iy cw acc))
                  ((or (equal tg "img") (equal tg "svg"))
                   (let ((wa (widget-atom env1 nd st cw)))
                     (if (null wa) (cons acc iy) (cons (emit-widget wa ix iy (ws/sty-op st) acc) (+ iy (atom-h wa))))))
@@ -875,11 +941,11 @@
                  ((= disp 7) (lay-table env1 nd st ix iy cw acc))
                  (t (lay-flow env1 (child-items env1 (lh/legacynode-children nd) st nil 0) st ix iy cw acc nil 0))))
            (h0 (+ (- (cdr cr) y) pb bw))
-           (h (if hb (ws/imax h0 (ws/imax (ws/sg st "h" -1) (ws/sg st "minh" -1))) h0)))
-      (if (and (not hb) (not (equal tg "hr")) (not (= disp 6)) (= (fxand (ws/sty-flags st) 64) 0))
-        (cons (car cr) (+ y h))
-        (let ((deco (block-deco env tg st x0 y boxw h ix iy)))
-          (cons (insert-under (car cr) n0 deco) (+ y (if (equal tg "hr") 1 h)))))))
+           (h (if hb (ws/imax h0 (ws/imax (ws/sg st "h" -1) (ws/sg st "minh" -1))) h0))
+           (acc1 (if (and (not hb) (not (equal tg "hr")) (not (= disp 6)) (= (fxand (ws/sty-flags st) 64) 0))
+                   (car cr)
+                   (insert-under (car cr) n0 (block-deco env tg st x0 y boxw h ix iy)))))
+      (cons (maybe-sticky acc1 st n0 y h) (+ y (if (equal tg "hr") 1 h)))))
 
   ;; Decoration boxes of a block painted under its content: shadowed/rounded background card or border, left
   ;; accent bar, bottom/top rules, horizontal rule and list marker.
@@ -1325,17 +1391,35 @@
                (bs (if (null body) hs (elem-style env body hs (key-of env body)))))
           (and (= (fxand (ws/sg bs "bg" 0) 255) 0) (= (fxand (ws/sg hs "bg" 0) 255) 0) (not (= (ws/sty-fg bs) (ws/c-text t))))))))
 
+  ;; Merge cached inline bitmaps from prev into imgs without overwriting explicit caller entries.
+  (def- merge-imgs ((dst (map str pt/BitmapAsset)) (src (map str pt/BitmapAsset)) (ks (list str))) -> (map str pt/BitmapAsset)
+    (if (null ks) dst (let ((k (car ks))) (merge-imgs (if (has dst k) dst (put dst k (get src k))) src (cdr ks)))))
+
+  ;; Copy persisted UI toggle keys (`det:*`, `sel:*`) from src into dst.
+  (def- merge-ui-keys ((dst (map str str)) (src (map str str)) (ks (list str))) -> (map str str)
+    (if (null ks)
+      dst
+      (let ((k (car ks)))
+        (merge-ui-keys (if (and (> (len k) 4) (or (equal (sub k 0 4) "det:") (equal (sub k 0 4) "sel:")))
+                         (put dst k (get src k)) dst)
+                       src (cdr ks)))))
+
+  ;; True when click-key encodes a `<details>` toggle or `<select>` cycle (`det:k\x01v` or `sel:k\x01v`).
+  (def- ui-toggle-key? ((k str)) -> bool
+    (and (> (len k) 5) (> (bytes-find-byte k 0 1) 4) (or (equal (sub k 0 4) "det:") (equal (sub k 0 4) "sel:"))))
+
   ;; Script phase of a page build: a fresh realm running every inline script (prev nil), or the persisted realm of
   ;; prev dispatching a click on click-key. Returns (realm ran skipped logs).
-  (def- script-phase ((ldoc lh/LegacyDoc) (w Walk) (lims lim/BrowserLimits) (prev (? WebPage)) (click-key str))
+  (def- script-phase ((base-url str) (ldoc lh/LegacyDoc) (w Walk) (lims lim/BrowserLimits) (prev (? WebPage)) (click-key str))
       -> (tuple js/JsRealm i64 i64 (list str))
     (if (null prev)
-      (let* ((r0 (add-clicks (reverse (walk-clicks w)) (jc/js-install-builtins (js/js-realm-new-web (walk-domm w)))))
+      (let* ((r0 (add-clicks (reverse (walk-clicks w))
+                   (js/js-realm-with-origin (jc/js-install-builtins (js/js-realm-new-web (walk-domm w))) base-url)))
              (x (run-scripts (lh/legacydoc-scripts ldoc) r0 lims 0 0)))
         (vec (at x 0) (at x 1) (at x 2) (js/jsrealm-logs (at x 0))))
       (let* ((st (webpage-js-state prev))
-             (r0 (jc/js-realm-restore (apply-state (walk-domm w) st (map-keys st)) st lims))
-             (x (if (equal click-key "") (vec r0 0 0) (jc/js-dispatch-forgiving r0 click-key "click" lims)))
+             (r0 (js/js-realm-with-origin (jc/js-realm-restore (apply-state (walk-domm w) st (map-keys st)) st lims) base-url))
+             (x (if (or (equal click-key "") (ui-toggle-key? click-key)) (vec r0 0 0) (jc/js-dispatch-forgiving r0 click-key "click" lims)))
              (logs (append (webpage-console-logs prev) (js/jsrealm-logs (at x 0)))))
         (vec (at x 0) (+ (webpage-scripts-ran prev) (at x 1)) (+ (webpage-scripts-skipped prev) (at x 2))
              (if (> (len logs) 256) (ws/drop-s logs (- (len logs) 256)) logs)))))
@@ -1352,14 +1436,16 @@
            (root (lh/legacydoc-root ldoc))
            (scripts (lh/legacydoc-scripts ldoc))
            (has-oc (has-onclick-sink? (lh/legacydoc-blocked-sinks ldoc)))
-           (prev-js (and (not (null prev)) (or (not (equal click-key "")) (has-js-state? (map-keys (webpage-js-state prev))))))
+           (ui-clk? (ui-toggle-key? click-key))
+           (prev-js (and (not (null prev)) (or (and (not (equal click-key "")) (not ui-clk?))
+                                               (has-js-state? (map-keys (webpage-js-state prev))))))
            (need-js (if (null prev) (or has-oc (has-nonempty-scripts? scripts)) prev-js))
            (need-cls (and need-js (or prev-js (scripts-need-classes? scripts))))
            (need-txt (and need-js (or prev-js has-oc (scripts-need-text? scripts))))
            (w (if need-js
                 (walk-dom hdoc (lh/legacynode-children root) need-cls need-txt has-oc (make-walk (map) (map) nil 0 0))
                 (make-walk (map) (map) nil (count-ignored (lh/legacynode-children root) 0) 0)))
-           (sx (if need-js (script-phase ldoc w lims prev click-key)
+           (sx (if need-js (script-phase base-url ldoc w lims prev click-key)
                  (vec (js/js-realm-new-web (map)) (if (null prev) 0 (webpage-scripts-ran prev))
                       (if (null prev) 0 (webpage-scripts-skipped prev)) (if (null prev) nil (webpage-console-logs prev)))))
            (r1 (at sx 0))
@@ -1368,8 +1454,13 @@
            (clk (if has-lis (clickables r1 (map-keys dom1) (map)) (map)))
            (has-clk (and has-lis (not (null (map-keys clk)))))
            (has-mut (and need-js (or (not (null prev)) (> (js/jsrealm-dom-mutations r1) 0))))
-           (over (if has-mut (diff-dom (walk-domm w) dom1 (map-keys dom1) (map)) (map)))
-           (has-ov (and has-mut (not (null (map-keys over)))))
+           (over0 (if has-mut (diff-dom (walk-domm w) dom1 (map-keys dom1) (map)) (map)))
+           (over1 (if (null prev) over0 (merge-ui-keys over0 (webpage-js-state prev) (map-keys (webpage-js-state prev)))))
+           (over (if ui-clk?
+                   (let ((sep (bytes-find-byte click-key 0 1)))
+                     (put over1 (sub click-key 0 sep) (sub click-key (+ sep 1) (len click-key))))
+                   over1))
+           (has-ov (not (null (map-keys over))))
            (inl-css (ws/join-css (lh/legacydoc-styles ldoc)))
            (css-all (cond ((= (len ext-css) 0) inl-css) ((= (len inl-css) 0) ext-css) (t (cat ext-css "\n" inl-css))))
            (sheet (if (= (len css-all) 0) (css/make-csssheet nil nil (map)) (css/css-parse-stylesheet-forgiving css-all vw dark lims)))
@@ -1381,8 +1472,9 @@
            (base-orig (if (null base) "" (extract-base-origin base-canon)))
            (base-nofrag (if (null base) "" (extract-base-nofrag base-canon)))
            (sov (if has-ov (ws/style-index over (map-keys over) (map)) (map)))
-           (ic0 (map-img-px imgs (map-keys imgs) 0 0))
-           (imgs1 (preimgacc-imgs (predecode-node root hdoc lims (make-preimgacc imgs (car ic0) (cdr ic0) 0) 0)))
+           (imgs0 (if (null prev) imgs (merge-imgs imgs (webpage-img-cache prev) (map-keys (webpage-img-cache prev)))))
+           (ic0 (map-img-px imgs0 (map-keys imgs0) 0 0))
+           (imgs1 (preimgacc-imgs (predecode-node root hdoc lims (make-preimgacc imgs0 (car ic0) (cdr ic0) 0) 0)))
            (env (make-env fonts dark base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl base-nofrag))
            (light? (and dark (author-light? env root)))
            (env (if light? (make-env fonts nil base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl base-nofrag) env))
@@ -1391,11 +1483,13 @@
            (lf (lay-flow env (child-items env (lh/legacynode-children root) rs nil 0) rs 0 0 vw (empty-acc) nil 0))
            (acc (car lf))
            (title0 (ws/trim (lh/legacydoc-title ldoc)))
-           (pstate (if need-js (page-state r1 over (map-keys clk)) (map))))
-      (make-webpage-v9 base-url (if (equal title0 "") base-url title0) bg (ws/imax vh (+ (ws/imax (acc-maxy acc) (cdr lf)) 8)) vw vh
-                       (apply vec (reverse (acc-boxes acc))) (at sx 1) (at sx 2) (walk-ignored w) (at sx 3)
-                       (put pstate "t:dark" (if dark "1" "0")) raw
-                       (apply vec (reverse (acc-imgs acc))) (apply vec (reverse (acc-ctls acc))))))
+           (pstate0 (if need-js (page-state r1 over (map-keys clk)) (map)))
+           (pstate (merge-ui-keys pstate0 over (map-keys over))))
+      (make-webpagedata base-url (if (equal title0 "") base-url title0) bg (ws/imax vh (+ (ws/imax (acc-maxy acc) (cdr lf)) 8)) vw vh
+                        (apply vec (reverse (acc-boxes acc))) (at sx 1) (at sx 2) (walk-ignored w) (at sx 3)
+                        (put pstate "t:dark" (if dark "1" "0")) raw
+                        (apply vec (reverse (acc-imgs acc))) (apply vec (reverse (acc-ctls acc)))
+                        imgs1 (apply vec (reverse (acc-stickies acc))))))
 
   ;; Load a real web page from raw HTML: forgiving HTML/CSS parsing, inline scripts through the forgiving JS runner
   ;; with a live DOM bridge (unsupported syntax is skipped and counted), and proportional TrueType layout at
@@ -1446,10 +1540,10 @@
         (let* ((b (at bs i)) (did (webbox-dom-id b)))
           (cond
             ((not (equal (webbox-href b) "")) (vec pg (webbox-href b) did nil))
-            ((and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))
+            ((or (ui-toggle-key? did) (and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did))))
              (vec (build (webpage-url pg) (webpage-raw-html pg) "" (map) (map) "" (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
                          (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
-                  "" did t))
+                  "" (if (ui-toggle-key? did) (sub did 0 (bytes-find-byte did 0 1)) did) t))
             (t (vec pg "" did nil)))))))
 
   ;; Re-lay out pg at a new viewport (vw, vh) and theme (resize, DevTools docking): the persisted script state
@@ -1475,10 +1569,10 @@
         (let* ((b (at bs i)) (did (webbox-dom-id b)))
           (cond
             ((not (equal (webbox-href b) "")) (vec pg (webbox-href b) did nil))
-            ((and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))
+            ((or (ui-toggle-key? did) (and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did))))
              (vec (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
                          (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
-                  "" did t))
+                  "" (if (ui-toggle-key? did) (sub did 0 (bytes-find-byte did 0 1)) did) t))
             (t (vec pg "" did nil)))))))
 
   ;; V9 resize/relayout preserving persisted script state AND external CSS, decoded images, form values, and focus control.
@@ -1751,8 +1845,8 @@
          (let* (((b1 !u8-vec) (surface! buf w h x0 y0 x1 y1 rad bg bdr bpx)) (tw (phys-w f slot px txt)))
            (draw-text! b1 w h f slot px txt (+ x0 (ws/imax (* 6 s) (/ (- (- x1 x0) tw) 2))) y0 (- y1 y0) fg (r/make-cliprect x0 y0 x1 y1)))))))
 
-  ;; Paint one kind=7 decoded image marker box in exact document z-order at Q4 DPR q and scroll offset.
-  (def- paint-img-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ims (vec WebImgBox)) (b WebBox)) -> !u8-vec
+  ;; Paint one kind=7 decoded image marker box with opacity, rounded corners, and clip in document z-order.
+  (def- paint-img-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ims (vec WebImgBox)) (b WebBox) (clip r/ClipRect)) -> !u8-vec
     (let ((idx (webbox-font-slot b)))
       (if (or (< idx 0) (>= idx (len ims)))
         buf
@@ -1760,20 +1854,58 @@
                (x0 (/ (* (webimgbox-x im) q) 16))
                (y0 (/ (* (- (webimgbox-y im) scroll) q) 16))
                (x1 (/ (* (+ (webimgbox-x im) (webimgbox-w im)) q) 16))
-               (y1 (/ (* (- (+ (webimgbox-y im) (webimgbox-h im)) scroll) q) 16)))
-          (wm/web-blit-image-clipped! buf w h x0 y0 (ws/imax 1 (- x1 x0)) (ws/imax 1 (- y1 y0)) (webimgbox-bm im))))))
+               (y1 (/ (* (- (+ (webimgbox-y im) (webimgbox-h im)) scroll) q) 16))
+               (rad (/ (* (webbox-rad-px b) q) 16)))
+          (wm/web-blit-image-styled! buf w h x0 y0 (ws/imax 1 (- x1 x0)) (ws/imax 1 (- y1 y0))
+                                     (webimgbox-bm im) (webbox-opacity b) rad clip)))))
 
-  ;; Paint every box (including decoded kind=7 images) overlapping viewport rows [s0, s1) in exact display order.
+  ;; True when box index i belongs to any currently stuck sticky header range.
+  (def- in-stuck? ((ss (vec WebSticky)) (k i64) (ns i64) (i i64) (scroll i64)) -> bool
+    (cond
+      ((>= k ns) nil)
+      (t (let ((s (at ss k)))
+           (if (and (>= i (websticky-b0 s)) (< i (websticky-b1 s)) (> (+ scroll (websticky-top-px s)) (websticky-orig-y s)))
+             t
+             (in-stuck? ss (+ k 1) ns i scroll))))))
+
+  ;; Paint every non-stuck box overlapping viewport rows [s0, s1) in exact display order.
   (def- paint-loop! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f Fonts) (bs (vec WebBox)) (ims (vec WebImgBox))
-                     (i i64) (n i64) (s0 i64) (s1 i64) (clip r/ClipRect)) -> !u8-vec
+                     (ss (vec WebSticky)) (ns i64) (i i64) (n i64) (s0 i64) (s1 i64) (clip r/ClipRect)) -> !u8-vec
     (if (>= i n)
       buf
       (let ((b (at bs i)))
         (paint-loop! (cond
+                       ((and (> ns 0) (in-stuck? ss 0 ns i scroll)) buf)
                        ((or (<= (+ (webbox-y b) (webbox-h b) 8) s0) (>= (- (webbox-y b) 8) s1) (= (webbox-opacity b) 0)) buf)
-                       ((= (webbox-kind b) 7) (paint-img-box! buf w h q scroll ims b))
+                       ((= (webbox-kind b) 7) (paint-img-box! buf w h q scroll ims b clip))
                        (t (paint-box! buf w h q scroll f b clip)))
-                     w h q scroll f bs ims (+ i 1) n s0 s1 clip))))
+                     w h q scroll f bs ims ss ns (+ i 1) n s0 s1 clip))))
+
+  ;; Paint boxes [i, b1) of a stuck sticky header at effective scroll offset scroll-eff.
+  (def- paint-sticky-range! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll-eff i64) (f Fonts) (bs (vec WebBox))
+                             (ims (vec WebImgBox)) (i i64) (b1 i64) (clip r/ClipRect)) -> !u8-vec
+    (if (or (>= i b1) (>= i (len bs)))
+      buf
+      (let ((b (at bs i)))
+        (paint-sticky-range! (cond
+                               ((= (webbox-opacity b) 0) buf)
+                               ((= (webbox-kind b) 7) (paint-img-box! buf w h q scroll-eff ims b clip))
+                               (t (paint-box! buf w h q scroll-eff f b clip)))
+                             w h q scroll-eff f bs ims (+ i 1) b1 clip))))
+
+  ;; Paint all stuck sticky header groups on top of scrolled page content (clamped cleanly to page bounds).
+  (def- paint-stickies! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ch i64) (f Fonts) (bs (vec WebBox))
+                         (ims (vec WebImgBox)) (ss (vec WebSticky)) (k i64) (ns i64) (clip r/ClipRect)) -> !u8-vec
+    (if (>= k ns)
+      buf
+      (let* ((s (at ss k)) (oy (websticky-orig-y s)) (tp (websticky-top-px s)))
+        (if (<= (+ scroll tp) oy)
+          (paint-stickies! buf w h q scroll ch f bs ims ss (+ k 1) ns clip)
+          (let* ((max-y (ws/imax oy (- ch (websticky-h s))))
+                 (clamped-y (ws/imin (+ scroll tp) max-y))
+                 (scroll-eff (- scroll (- clamped-y oy)))
+                 ((b1 !u8-vec) (paint-sticky-range! buf w h q scroll-eff f bs ims (websticky-b0 s) (websticky-b1 s) clip)))
+            (paint-stickies! b1 w h q scroll ch f bs ims ss (+ k 1) ns clip))))))
 
   ;; Paint the page into an RGBA buffer of w x h physical pixels at fixed-point DPR dpr-q4 (16 = 1x, 32 = 2x) and
   ;; vertical scroll scroll-y (CSS px).
@@ -1788,8 +1920,12 @@
              (s0 scroll-y) (s1 (+ scroll-y vh))
              (bs (webpage-boxes pg))
              (ims (webpage-imgs pg))
+             (ss (webpage-stickies pg))
+             (ns (len ss))
              (f0 (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono nil nil nil))
              (has-ttf (or (not (null font-sans)) (not (null font-bold)) (not (null font-mono))))
              (f (if has-ttf (warm-fonts f0 bs 0 (len bs) q s0 s1) f0))
-             ((b1 !u8-vec) (fill-rect! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg)))))
-        (paint-loop! b1 w h q scroll-y f bs ims 0 (len bs) s0 s1 (r/make-cliprect 0 0 w h))))))
+             (clip (r/make-cliprect 0 0 w h))
+             ((b1 !u8-vec) (fill-rect! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg))))
+             ((b2 !u8-vec) (paint-loop! b1 w h q scroll-y f bs ims ss ns 0 (len bs) s0 s1 clip)))
+        (if (= ns 0) b2 (paint-stickies! b2 w h q scroll-y (webpage-content-h pg) f bs ims ss 0 ns clip))))))

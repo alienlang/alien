@@ -9,6 +9,7 @@
 #include "AMUIKitMockRuntime.h"
 #include "ampk_kernels.h"
 #include "ampk_format.h"
+#include "ampk_plan.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,8 +84,75 @@ static int classify_photo_ml_mobile(const ampk_tier *tier, const float photo_fea
     return best_idx;
 }
 
+static uint8_t *read_file_alloc(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    need(f != NULL, "open binary input");
+    need(fseek(f, 0, SEEK_END) == 0, "seek end");
+    long sz = ftell(f);
+    need(sz > 0 && sz <= 16 * 1024 * 1024, "file size bounds");
+    need(fseek(f, 0, SEEK_SET) == 0, "seek set");
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    need(buf != NULL, "malloc file buffer");
+    need(fread(buf, 1, (size_t)sz, f) == (size_t)sz, "read file bytes");
+    need(fclose(f) == 0, "close binary input");
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static bool section_in_bounds(const ampk_section *s, size_t pkg_len) {
+    return s != NULL && s->offset <= (uint64_t)pkg_len && s->size <= (uint64_t)pkg_len - s->offset;
+}
+
+static void verify_ampk_package_plan(const char *ampk_path) {
+    size_t pkg_len = 0;
+    uint8_t *pkg = read_file_alloc(ampk_path, &pkg_len);
+    need(pkg_len >= AMPK_PREFIX_BYTES, "ampk >= prefix bytes");
+
+    ampk_prefix_info pi;
+    ampk_diag diag = {0, 0};
+    int rc = ampk_validate_prefix(pkg, (uint64_t)pkg_len, 0, &pi, &diag);
+    need(rc == AMPK_OK, "ampk_validate_prefix must accept valid vision package");
+
+    int ti = pi.idx[AMPK_SEC_TENSORS];
+    int pli = pi.idx[AMPK_SEC_PLAN];
+    int mpi = pi.idx[AMPK_SEC_MEMPLAN];
+    need(ti >= 0 && pli >= 0 && mpi >= 0, "ampk has TENSORS, PLAN, MEMPLAN sections");
+    need(section_in_bounds(&pi.sec[ti], pkg_len) &&
+         section_in_bounds(&pi.sec[pli], pkg_len) &&
+         section_in_bounds(&pi.sec[mpi], pkg_len),
+         "ampk TENSORS/PLAN/MEMPLAN section bounds within file");
+
+    const uint8_t *ten = pkg + pi.sec[ti].offset;
+    uint64_t ten_len = pi.sec[ti].size;
+    const uint8_t *pl = pkg + pi.sec[pli].offset;
+    uint64_t pl_len = pi.sec[pli].size;
+    const uint8_t *mp = pkg + pi.sec[mpi].offset;
+    uint64_t mp_len = pi.sec[mpi].size;
+
+    rc = ampk_validate_tensors(ten, ten_len, &pi, &diag);
+    need(rc == AMPK_OK, "ampk_validate_tensors must accept valid Q8_0 tensor table");
+    rc = ampk_validate_plan(pl, pl_len, mp, mp_len, ten, ten_len, &pi, &diag);
+    need(rc == AMPK_OK, "ampk_validate_plan must accept valid IMAGE_ENCODE PLAN+MEMPLAN");
+
+    /* Tamper guard: flip reserved byte in PLAN header -> MUST fail closed with AMPK_ERR_FORMAT! */
+    need(AMPK_P_RESERVED < pl_len && pl_len <= (uint64_t)pkg_len, "PLAN header bounds");
+    uint8_t *bad_pl = (uint8_t *)malloc((size_t)pl_len);
+    need(bad_pl != NULL, "alloc tampered PLAN");
+    memcpy(bad_pl, pl, (size_t)pl_len);
+    bad_pl[AMPK_P_RESERVED] ^= 0x01U;
+    rc = ampk_validate_plan(bad_pl, pl_len, mp, mp_len, ten, ten_len, &pi, &diag);
+    need(rc == AMPK_ERR_FORMAT && diag.check == AMPK_CHK_PLAN_HEADER,
+         "tampered PLAN must fail closed at AMPK_CHK_PLAN_HEADER");
+
+    free(bad_pl);
+    free(pkg);
+}
+
 int main(int argc, char **argv) {
-    need(argc == 2, "usage: studio_ml_host STUDIO_APP_AMBC");
+    need(argc == 3, "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK");
+
+    /* 0. Validate real AMPK v1 PLAN + MEMPLAN + TENSORS before executing any ML kernel! */
+    verify_ampk_package_plan(argv[2]);
 
     /* 1. Select best bit-exact ext/ml_mobile CPU tier (DotProd/NEON on ARM64, Scalar on x86-64). */
     const ampk_tier *tier = ampk_select_tier(ampk_cpu_detect());
