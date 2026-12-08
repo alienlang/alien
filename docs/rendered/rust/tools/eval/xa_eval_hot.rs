@@ -1507,7 +1507,7 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     } else if __xar_case_k == sym("module") {
         xae_raise("Module error: module must be at top level")
     } else if __xar_case_k == sym("import") {
-        xae_raise("Module error: import must be at top level")
+        xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
     } else if __xar_case_k == sym("__xa_vec_lit") {
         (apply(vec, args), genv)
     } else if __xar_case_k == sym("__xae_b_vec") || __xar_case_k == sym("__xae_b_vecp") || __xar_case_k == sym("__xae_b_vec-len") || __xar_case_k == sym("__xae_b_vec-ref") || __xar_case_k == sym("__xae_b_vec-set") || __xar_case_k == sym("__xae_b_plain-vec-p") || __xar_case_k == sym("__xae_b_raw-f64-struct-p") || __xar_case_k == sym("__xae_b_raw-i64-struct-p") || __xar_case_k == sym("__xae_b_eq") || __xar_case_k == sym("__xae_b_fx=") || __xar_case_k == sym("__xae_b_fx>=") || __xar_case_k == sym("__xae_b_fx<") || __xar_case_k == sym("__xae_b_fx-") || __xar_case_k == sym("__xae_b_fx+") || __xar_case_k == sym("__xae_b_>=") || __xar_case_k == sym("__xae_b_<") || __xar_case_k == sym("__xae_b_numberp") {

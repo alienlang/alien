@@ -1709,7 +1709,7 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
             } else if (hn == "module") {
                 xae_raise("Module error: module must be at top level")
             } else if (hn == "import") {
-                xae_raise("Module error: import must be at top level")
+                xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
             } else if (((hn == "let") || (hn == "par-let") || (hn == "let*")) &&
                 pairp(args) &&
                 al_truthy(&(xae_mod_bnds_pair_list_p(head(args))))) {

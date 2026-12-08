@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
@@ -1893,12 +1893,72 @@ xav_amir_nhr_skip_sb_fuel(Insts) ->
         false -> Insts
     end.
 
-%% Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
-%% canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+%% Skip at most `fuel` frameless prefix instructions (xav-amir-nhr-pre-ok-p) and labels before the entry guard or
+%% frame push: the argument checks and early-exit branches that -O2 shrink-wrapping places before the frame.
+% local
+% -spec xav_amir_nhr_skip_prefix(list(), integer()) -> list().
+xav_amir_nhr_skip_prefix(Insts, Fuel) ->
+    case (not (is_list(Insts) andalso Insts =/= [])) of
+        true -> Insts;
+        false -> case (al_pairp(al_car(Insts)) andalso (al_car(al_car(Insts)) =:= 0)) of
+            true -> xav_amir_nhr_skip_prefix(al_cdr(Insts), Fuel);
+            false -> case ((Fuel > 0) andalso al_truthy(xav_amir_nhr_pre_ok_p(al_car(Insts)))) of
+                true -> xav_amir_nhr_skip_prefix(al_cdr(Insts), al_wrap((Fuel - 1)));
+                false -> Insts
+            end
+        end
+    end.
+
+%% True when `ins` may precede a no-heap-regs frame setup: a conditional jump, or a non-stack instruction (no call,
+%% jump, return, push, pop, jump table, string, system or `gs:` op) that touches none of rsp, rbp, r12 and r13. It
+%% runs before the header and the borrow, so a trap there unwinds with the caller's heap registers, and the
+%% path-sensitive step checks still reject any heap-register use outside the frame.
+% local
+% -spec xav_amir_nhr_pre_ok_p(any()) -> boolean().
+xav_amir_nhr_pre_ok_p(Ins) ->
+    case (is_list(Ins) andalso Ins =/= []) of
+        true ->
+            case al_truthy(fixnump(al_car(Ins))) of
+                true ->
+                    begin
+                        Op = al_car(Ins),
+                        case (Op =:= 5) of
+                            true -> true;
+                            false -> case ((Op =:= 6) orelse
+                                (Op =:= 7) orelse
+                                (Op =:= 8) orelse
+                                (Op =:= 9) orelse
+                                (Op =:= 18) orelse
+                                (Op =:= 19) orelse
+                                (Op =:= 20) orelse
+                                (Op =:= 21) orelse
+                                (Op =:= 53) orelse
+                                (Op =:= 54) orelse
+                                (Op =:= 55) orelse
+                                (Op =:= 59) orelse
+                                (Op =:= 60) orelse
+                                (Op =:= 70) orelse
+                                (Op =:= 71) orelse
+                                (Op =:= 75) orelse
+                                (Op =:= 150)) of
+                                true -> nil;
+                                false -> {values, Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+                                ((((Rm bor Wm) band 12336) =:= 0) andalso (not ((Rm bor Wm) =:= 0)))
+                            end
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, an optional
+%% shrink-wrapped frameless prefix (xav-amir-nhr-skip-prefix), optional canonical entry stack/fuel guard, then
+%% `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
 % local
 % -spec xav_amir_nhr_pro_hdr(list()) -> integer().
 xav_amir_nhr_pro_hdr(Insts) ->
-    Body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_lbls(Insts))),
+    Body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_prefix(xav_amir_nhr_skip_lbls(Insts), 24))),
     case ((is_list(Body) andalso Body =/= []) andalso
         al_pairp(al_cdr(Body)) andalso
         al_pairp(al_cdr(al_cdr(Body)))) of

@@ -1762,7 +1762,7 @@ function xaeModRwExpr(expr, lex, env) {
       } else if (al_equal(hn, "module")) {
         return xaeRaise("Module error: module must be at top level");
       } else if (al_equal(hn, "import")) {
-        return xaeRaise("Module error: import must be at top level");
+        return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)");
       } else if (((al_equal(hn, "let") || al_equal(hn, "par-let") || al_equal(hn, "let*")) &&
         pairp(args) &&
         al_truthy(xaeModBndsPairListP(head(args))))) {

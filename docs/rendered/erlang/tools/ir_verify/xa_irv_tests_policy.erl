@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 59 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 75 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -5243,8 +5243,8 @@ xav_pol_neg_isr_pop_fp_cases(Regs) ->
 ], xav_pol_neg_isr_pop_fp_cases(al_cdr(Regs)))
     end.
 
-%% Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
-%% pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+%% Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), and pop laundering of r10 and frame
+%% pointers across all 8 exempt GPRs must never bypass liveness checks.
 % local
 % -spec xav_pol_neg_isr_cases() -> list().
 xav_pol_neg_isr_cases() ->
@@ -5398,54 +5398,6 @@ xav_pol_neg_isr_cases() ->
             ]
         ),
         "reads r10"
-    ],
-    [
-        "isr-neg-post-save-sub-rsp",
-        true,
-        xav_pol_fns_dump(
-            [
-                [
-                    "xfn_isrn4a",
-                    0,
-                    80,
-                    true,
-                    [
-                        [0, "xfn_isrn4a"],
-                        [18, 5],
-                        [1, 5, 4],
-                        [20, 0],
-                        [12, 4, 8],
-                        [1, 2, 4],
-                        [9, "xfn_isrn4b"],
-                        [4, 0, 7],
-                        [1, 4, 5],
-                        [19, 5],
-                        [21]
-                    ]
-                ],
-                [
-                    "xfn_isrn4b",
-                    0,
-                    80,
-                    true,
-                    [
-                        [0, "xfn_isrn4b"],
-                        [18, 5],
-                        [1, 5, 4],
-                        [20, 0],
-                        [12, 4, 16],
-                        [3, 5, -16, 2],
-                        [12, 4, 8],
-                        [4, 0, 7],
-                        [2, 2, 5, -16],
-                        [1, 4, 5],
-                        [19, 5],
-                        [21]
-                    ]
-                ]
-            ]
-        ),
-        "frame pointer passed in rdx to xfn_isrn4b"
     ]
 ] ++ xav_pol_neg_isr_pop_fp_cases(
     [
@@ -6319,6 +6271,997 @@ xav_pol_neg_bsx_cases() ->
         ]
     ].
 
+%% Caller passing a dead rcx, clobbered by its call to the TC-reading (so not IPRA-clean) `xfn_tsv_clob`, to callee
+%% `cb`, whose body `insts` runs inside a `push rbp; mov rbp, rsp; push 0; sub rsp, 24` frame after it parks rcx in
+%% [rbp-16]; `xfn_tsv_leaf` reads no argument.
+% local
+% -spec xav_pol_tsv_pair(string(), string(), list()) -> list().
+xav_pol_tsv_pair(Ca, Cb, Insts) ->
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [4, 7, 7],
+                    [9, "xfn_tsv_clob"],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [4, 2, 7],
+                    [9, Cb],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                0,
+                80,
+                true,
+                ([[0, Cb], [18, 5], [1, 5, 4], [20, 0], [12, 4, 24], [3, 5, -16, 1]] ++ (Insts ++ [[4, 0, 7], [1, 4, 5], [19, 5], [21]]))
+            ],
+            ["xfn_tsv_clob", 0, 80, true, [[0, "xfn_tsv_clob"], [70, 6, 0], [4, 0, 7], [21]]],
+            ["xfn_tsv_leaf", 0, 80, true, [[0, "xfn_tsv_leaf"], [4, 0, 7], [21]]]
+        ]
+    ).
+
+%% Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
+%% leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
+% local
+% -spec xav_pol_pos_tsv_cases() -> list().
+xav_pol_pos_tsv_cases() ->
+    [
+        [
+            "tsv-pos-park-around-temp",
+            true,
+            xav_pol_tsv_pair(
+                "xfn_tsvp1a",
+                "xfn_tsvp1b",
+                [[1, 1, 7], [37, 1, 7], [3, 5, -24, 1], [2, 1, 5, -16]]
+            )
+        ],
+        [
+            "tsv-pos-guarded-loop-preheader",
+            true,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_tsvp2a",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_tsvp2a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [4, 7, 7],
+                            [9, "xfn_tsv_clob"],
+                            [4, 7, 7],
+                            [4, 6, 8],
+                            [4, 2, 16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [7, "xfn_tsvp2b"]
+                        ]
+                    ],
+                    ["xfn_tsv_clob", 0, 80, true, [[0, "xfn_tsv_clob"], [70, 6, 0], [4, 0, 7], [21]]],
+                    [
+                        "xfn_tsvp2b",
+                        1,
+                        80,
+                        nil,
+                        [
+                            [0, "xfn_tsvp2b"],
+                            [70, 11, 504],
+                            [22, 4, 11],
+                            [5, "be", "rt_sb_stack_err"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 1],
+                            [12, 4, 40],
+                            [3, 5, -16, 7],
+                            [3, 5, -48, 1],
+                            [1, 1, 6],
+                            [37, 1, 6],
+                            [3, 5, -40, 1],
+                            [2, 1, 5, -48],
+                            [4, 2, 16],
+                            [7, 9201],
+                            [0, 9200],
+                            [2, 1, 5, -40],
+                            [11, 1, 8],
+                            [3, 5, -40, 1],
+                            [11, 2, -8],
+                            [0, 9201],
+                            [10, 2, 8],
+                            [5, "g", 9200],
+                            [4, 7, 7],
+                            [4, 6, 7],
+                            [9, "rt_b_cons"],
+                            [2, 0, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]
+            )
+        ],
+        [
+            "tsv-pos-post-save-sub-rsp",
+            true,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_isrn4a",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_isrn4a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [1, 2, 4],
+                            [9, "xfn_isrn4b"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_isrn4b",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_isrn4b"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 16],
+                            [3, 5, -16, 2],
+                            [12, 4, 8],
+                            [4, 0, 7],
+                            [2, 2, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]
+            )
+        ],
+        ["nhr-pos-calls-guarded-framed-nhr", nil, xav_pol_nhr_guard_pair("xfn_nhrgp", nil, nil)],
+        ["nhr-pos-calls-shrink-wrapped-nhr", nil, xav_pol_nhr_shrink_pair("xfn_nhrsp", [[22, 6, 2]])]
+    ].
+
+%% Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
+%% return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
+% local
+% -spec xav_pol_nhr_shrink_pair(string(), list()) -> list().
+xav_pol_nhr_shrink_pair(Nm, Pre) ->
+    Ca = (Nm ++ "_a"),
+    Cb = (Nm ++ "_b"),
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1515870752],
+                    [12, 4, 24],
+                    [3, 5, -16, 12],
+                    [4, 12, 40],
+                    [4, 7, 8],
+                    [4, 6, 16],
+                    [9, Cb],
+                    [23, 0, 12],
+                    [2, 12, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                0,
+                80,
+                nil,
+                (al_cons([0, Cb], Pre) ++ [
+                    [5, "ge", 9400],
+                    [70, 11, 504],
+                    [22, 4, 11],
+                    [5, "be", "rt_sb_stack_err"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1515870752],
+                    [12, 4, 24],
+                    [3, 5, -16, 12],
+                    [22, 7, 6],
+                    [140, "l", 12],
+                    [141, 12],
+                    [4, 0, 7],
+                    [2, 12, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9400],
+                    [4, 0, 7],
+                    [21]
+                ])
+            ]
+        ]
+    ).
+
+%% Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
+%% [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; `pre` goes between the guard and the frame push,
+%% and `nozx` replaces the zero-extension with a full read of r12.
+% local
+% -spec xav_pol_nhr_guard_pair(string(), boolean(), boolean()) -> list().
+xav_pol_nhr_guard_pair(Nm, Pre, Nozx) ->
+    Ca = (Nm ++ "_a"),
+    Cb = (Nm ++ "_b"),
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1515870752],
+                    [12, 4, 24],
+                    [3, 5, -16, 12],
+                    [4, 12, 40],
+                    [4, 7, 8],
+                    [4, 6, 16],
+                    [9, Cb],
+                    [23, 0, 12],
+                    [2, 12, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                0,
+                80,
+                nil,
+                ([[0, Cb], [70, 11, 504], [22, 4, 11], [5, "be", "rt_sb_stack_err"]] ++ (case al_truthy(Pre) of
+                    true -> [[4, 0, 7]];
+                    false -> nil
+                end ++ [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1515870752],
+                    [12, 4, 24],
+                    [3, 5, -16, 12],
+                    [22, 7, 6],
+                    [140, "l", 12],
+                    case al_truthy(Nozx) of
+                        true -> [1, 0, 12];
+                        false -> [141, 12]
+                    end,
+                    [4, 0, 7],
+                    [2, 12, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]))
+            ]
+        ]
+    ).
+
+%% Negative temporary-save regressions: each lets the parked rcx reach a use or the slot reach another reader, so the
+%% spill reads rcx and the caller's clobbered rcx is rejected; plus guarded no-heap-regs prologue bypasses.
+% local
+% -spec xav_pol_neg_tsv_cases() -> list().
+xav_pol_neg_tsv_cases() ->
+    Want = "call-clobbered register passed in rcx to xfn_tsvn",
+    [
+        [
+            "tsv-neg-reload-read",
+            nil,
+            xav_pol_tsv_pair("xfn_tsvn1a", "xfn_tsvn1b", [[4, 1, 7], [2, 1, 5, -16], [1, 0, 1]]),
+            (Want ++ "1b")
+        ],
+        [
+            "tsv-neg-slot-other-reg",
+            nil,
+            xav_pol_tsv_pair("xfn_tsvn2a", "xfn_tsvn2b", [[4, 1, 7], [2, 1, 5, -16], [2, 0, 5, -16]]),
+            (Want ++ "2b")
+        ],
+        [
+            "tsv-neg-slot-lea-escape",
+            nil,
+            xav_pol_tsv_pair(
+                "xfn_tsvn3a",
+                "xfn_tsvn3b",
+                [[4, 1, 7], [2, 1, 5, -16], [14, 6, 5, -16], [4, 6, 7]]
+            ),
+            (Want ++ "3b")
+        ],
+        [
+            "tsv-neg-pop-in-body",
+            nil,
+            xav_pol_tsv_pair("xfn_tsvn4a", "xfn_tsvn4b", [[4, 1, 7], [18, 2], [19, 2], [2, 1, 5, -16]]),
+            (Want ++ "4b")
+        ],
+        [
+            "tsv-neg-rsp-based-load",
+            nil,
+            xav_pol_tsv_pair(
+                "xfn_tsvn5a",
+                "xfn_tsvn5b",
+                [[4, 1, 7], [3, 4, 0, 7], [2, 6, 4, 0], [2, 1, 5, -16]]
+            ),
+            (Want ++ "5b")
+        ],
+        [
+            "tsv-neg-mv-count-reads-rcx",
+            nil,
+            xav_pol_tsv_pair("xfn_tsvn6a", "xfn_tsvn6b", [[4, 1, 7], [2, 1, 5, -16], [150, 216, 3]]),
+            (Want ++ "6b")
+        ],
+        [
+            "tsv-neg-user-call-after-reload",
+            nil,
+            xav_pol_tsv_pair("xfn_tsvn7a", "xfn_tsvn7b", [[4, 1, 7], [2, 1, 5, -16], [9, "xfn_tsv_leaf"]]),
+            (Want ++ "7b")
+        ],
+        [
+            "tsv-neg-loop-reads-after-reload",
+            nil,
+            xav_pol_tsv_pair(
+                "xfn_tsvn8a",
+                "xfn_tsvn8b",
+                [
+                    [4, 1, 7],
+                    [2, 1, 5, -16],
+                    [4, 2, 0],
+                    [7, 9301],
+                    [0, 9300],
+                    [1, 0, 1],
+                    [11, 2, 8],
+                    [0, 9301],
+                    [10, 2, 24],
+                    [5, "l", 9300]
+                ]
+            ),
+            (Want ++ "8b")
+        ],
+        [
+            "tsv-neg-second-store",
+            nil,
+            xav_pol_tsv_pair("xfn_tsvn9a", "xfn_tsvn9b", [[4, 1, 7], [2, 1, 5, -16], [3, 5, -16, 2]]),
+            (Want ++ "9b")
+        ],
+        [
+            "nhr-neg-guard-not-before-frame",
+            nil,
+            xav_pol_nhr_guard_pair("xfn_nhrgn1", true, nil),
+            "R4 violation: heap-register-clobbering call xfn_nhrgn1_b while r12/r13 borrowed"
+        ],
+        [
+            "nhr-neg-setcc-without-zext",
+            nil,
+            xav_pol_nhr_guard_pair("xfn_nhrgn2", nil, true),
+            "xfn_nhrgn2_b@11: R4 violation: read of unsaved/uninitialized heap reg r12"
+        ],
+        [
+            "nhr-neg-shrink-prefix-reads-r12",
+            nil,
+            xav_pol_nhr_shrink_pair("xfn_nhrsn1", [[22, 6, 12]]),
+            "R4 violation: heap-register-clobbering call xfn_nhrsn1_b while r12/r13 borrowed"
+        ],
+        [
+            "nhr-neg-shrink-prefix-moves-rsp",
+            nil,
+            xav_pol_nhr_shrink_pair("xfn_nhrsn2", [[12, 4, 8], [11, 4, 8], [22, 6, 2]]),
+            "R4 violation: heap-register-clobbering call xfn_nhrsn2_b while r12/r13 borrowed"
+        ]
+    ].
+
+%% Caller passing the thread-context base in rcx to callee `cb`, whose frame (`ngc` declared GC slots, push-i `hdr`,
+%% `sub rsp, 40`) parks rcx in `[rbp + off]` and then runs `insts` and `tail` (nil: return nil).
+% local
+% -spec xav_pol_tsv_tc_pair(string(), integer(), integer(), integer(), list(), list()) -> list().
+xav_pol_tsv_tc_pair(Nm, Ngc, Hdr, Off, Insts, Tail) ->
+    xav_pol_tsv_tc_pro(Nm, Ngc, [[20, Hdr], [12, 4, 40]], Off, Insts, Tail).
+
+%% xav-pol-tsv-tc-pair with the callee prologue after `push rbp; mov rbp, rsp` given as `pro`.
+% local
+% -spec xav_pol_tsv_tc_pro(string(), integer(), list(), integer(), list(), list()) -> list().
+xav_pol_tsv_tc_pro(Nm, Ngc, Pro, Off, Insts, Tail) ->
+    Ca = (Nm ++ "a"),
+    Cb = (Nm ++ "b"),
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [70, 1, 0],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [4, 2, 7],
+                    [9, Cb],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                Ngc,
+                80,
+                true,
+                (([[0, Cb], [18, 5], [1, 5, 4]] ++ Pro) ++ al_cons([3, 5, Off, 1], (Insts ++ case (Tail =:= nil orelse Tail =:= []) of
+                    true -> [[4, 0, 7], [1, 4, 5], [19, 5], [21]];
+                    false -> Tail
+                end)))
+            ]
+        ]
+    ).
+
+%% Caller passing its frame pointer in r10 to callee `cb`, which parks r10 in [rbp-16], reloads it and tail-calls
+%% itself through rt_tail_guard (guard code 1) with the reloaded r10 as the closure environment.
+% local
+% -spec xav_pol_tsv_tg_pair(string()) -> list().
+xav_pol_tsv_tg_pair(Nm) ->
+    Ca = (Nm ++ "a"),
+    Cb = (Nm ++ "b"),
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [1, 10, 4],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [4, 2, 7],
+                    [9, Cb],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                0,
+                80,
+                true,
+                [
+                    [0, Cb],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [3, 5, -16, 10],
+                    [4, 10, 7],
+                    [2, 10, 5, -16],
+                    [15, 11, Cb],
+                    [4, 0, 1],
+                    [1, 4, 5],
+                    [19, 5],
+                    [7, "rt_tail_guard"]
+                ]
+            ]
+        ]
+    ).
+
+%% Positive temporary-save bounds: a park in the first frame word below the GC slots a collection scans, across that
+%% collection, and a multi-value return whose count store follows a rewrite of the parked register.
+% local
+% -spec xav_pol_pos_tsv_r2_cases() -> list().
+xav_pol_pos_tsv_r2_cases() ->
+    [
+        [
+            "tsv-pos-slot-below-gc-window",
+            true,
+            xav_pol_tsv_tc_pair(
+                "xfn_tsvq1",
+                1,
+                1,
+                -24,
+                [[142, 5, -16, 7], [4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [2, 1, 5, -24]],
+                nil
+            )
+        ],
+        [
+            "tsv-pos-mv-count-after-rewrite",
+            true,
+            xav_pol_tsv_tc_pair(
+                "xfn_tsvq2",
+                0,
+                0,
+                -16,
+                [[4, 1, 7], [2, 1, 5, -16], [4, 1, 7], [4, 2, 7], [150, 216, 3]],
+                nil
+            )
+        ],
+        [
+            "tsv-pos-nil-init-push-no-header",
+            true,
+            xav_pol_tsv_tc_pro(
+                "xfn_tsvq3",
+                1,
+                [[20, 1], [20, 7], [12, 4, 24]],
+                -24,
+                [[4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [2, 1, 5, -24]],
+                nil
+            )
+        ]
+    ].
+
+%% Negative temporary-save regressions found by the R131 review, each passing before the fix: a park in a GC root slot
+%% across a collection (reloaded, never reloaded, or covered by a later running-count store), a park with no reload, a
+%% reload a multi-value `ret` or rt_unwind_return delivers to the caller, and an r10 park rt_tail_guard forwards.
+% local
+% -spec xav_pol_neg_tsv_r2_cases() -> list().
+xav_pol_neg_tsv_r2_cases() ->
+    Want = "thread-context pointer passed in rcx to xfn_tsvg",
+    [
+        [
+            "tsv-neg-gc-root-slot",
+            nil,
+            xav_pol_tsv_tc_pair(
+                "xfn_tsvg1",
+                1,
+                1,
+                -16,
+                [[4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [2, 1, 5, -16]],
+                nil
+            ),
+            ("xfn_tsvg1a@9: " ++ Want ++ "1b")
+        ],
+        [
+            "tsv-neg-gc-root-slot-no-reload",
+            nil,
+            xav_pol_tsv_tc_pair("xfn_tsvg2", 1, 1, -16, [[4, 7, 7], [4, 6, 7], [9, "rt_b_cons"]], nil),
+            ("xfn_tsvg2a@9: " ++ Want ++ "2b")
+        ],
+        [
+            "tsv-neg-running-count-window",
+            nil,
+            xav_pol_tsv_tc_pair(
+                "xfn_tsvg3",
+                1,
+                0,
+                -32,
+                [
+                    [142, 5, -16, 7],
+                    [142, 5, -24, 7],
+                    [142, 5, -8, 3],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [2, 1, 5, -32]
+                ],
+                nil
+            ),
+            ("xfn_tsvg3a@9: " ++ Want ++ "3b")
+        ],
+        [
+            "tsv-neg-no-reload",
+            nil,
+            xav_pol_tsv_tc_pair("xfn_tsvg4", 0, 0, -16, [[4, 1, 7]], nil),
+            ("xfn_tsvg4a@9: " ++ Want ++ "4b")
+        ],
+        [
+            "tsv-neg-mv-ret-after-reload",
+            nil,
+            xav_pol_tsv_tc_pair(
+                "xfn_tsvg5",
+                0,
+                0,
+                -16,
+                [[4, 1, 7], [4, 2, 7], [150, 216, 3], [2, 1, 5, -16]],
+                nil
+            ),
+            ("xfn_tsvg5a@9: " ++ Want ++ "5b")
+        ],
+        [
+            "tsv-neg-mv-unwind-return",
+            nil,
+            xav_pol_tsv_tc_pair(
+                "xfn_tsvg6",
+                0,
+                0,
+                -16,
+                [[4, 1, 7], [4, 2, 7], [150, 216, 3], [2, 1, 5, -16], [4, 7, 7]],
+                [[1, 4, 5], [19, 5], [7, "rt_unwind_return"]]
+            ),
+            ("xfn_tsvg6a@9: " ++ Want ++ "6b")
+        ],
+        [
+            "tsv-neg-late-header-window",
+            nil,
+            xav_pol_tsv_tc_pro(
+                "xfn_tsvg8",
+                0,
+                [[4, 0, 0], [20, 3], [12, 4, 40]],
+                -32,
+                [[142, 5, -16, 7], [142, 5, -24, 7], [4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [2, 1, 5, -32]],
+                nil
+            ),
+            ("xfn_tsvg8a@9: " ++ Want ++ "8b")
+        ],
+        [
+            "tsv-neg-tail-guard-r10",
+            nil,
+            xav_pol_tsv_tg_pair("xfn_tsvg7"),
+            "xfn_tsvg7a@9: function xfn_tsvg7b reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+        ]
+    ].
+
+%% Caller passing the thread-context base in `reg` to callee `cb`, whose `push 0; sub rsp, 40` frame parks `reg` in
+%% [rbp-16] and then runs `insts` and `tail` (nil: return nil).
+% local
+% -spec xav_pol_tsv_tcr_pair(string(), integer(), list(), list()) -> list().
+xav_pol_tsv_tcr_pair(Nm, Reg, Insts, Tail) ->
+    Ca = (Nm ++ "a"),
+    Cb = (Nm ++ "b"),
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [70, Reg, 0],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [4, 2, 7],
+                    [9, Cb],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                0,
+                80,
+                true,
+                ([[0, Cb], [18, 5], [1, 5, 4], [20, 0], [12, 4, 40], [3, 5, -16, Reg]] ++ (Insts ++ case (Tail =:= nil orelse Tail =:= []) of
+                    true -> [[4, 0, 7], [1, 4, 5], [19, 5], [21]];
+                    false -> Tail
+                end))
+            ]
+        ]
+    ).
+
+%% The R174 end-to-end launder: caller `a` calls 2-value callee `c` (count 2, marker = a's rsp), passes the TC base in
+%% rcx to `b`, which parks rcx, raises the count to 3 through `[tcb+216]` and reloads rcx, then reads rcx through the
+%% standard multi-value clamp (`cmp r11, 2; cmovle rcx, r9`) and returns it as a value.
+% local
+% -spec xav_pol_tsv_launder(string()) -> list().
+xav_pol_tsv_launder(Nm) ->
+    Ca = (Nm ++ "a"),
+    Cb = (Nm ++ "b"),
+    Cc = (Nm ++ "c"),
+    xav_pol_fns_dump(
+        [
+            [
+                Ca,
+                0,
+                80,
+                true,
+                [
+                    [0, Ca],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [9, Cc],
+                    [70, 1, 0],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [4, 2, 7],
+                    [9, Cb],
+                    [4, 0, 7],
+                    [70, 10, 224],
+                    [22, 10, 4],
+                    [5, "ne", 9600],
+                    [70, 11, 216],
+                    [4, 9, 7],
+                    [10, 11, 2],
+                    [76, "le", 1, 9],
+                    [1, 0, 1],
+                    [0, 9600],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cc,
+                0,
+                80,
+                true,
+                [
+                    [0, Cc],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 8],
+                    [4, 0, 7],
+                    [4, 2, 7],
+                    [4, 11, 2],
+                    [71, 216, 11],
+                    [14, 11, 5, 16],
+                    [71, 224, 11],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [
+                Cb,
+                0,
+                80,
+                true,
+                [
+                    [0, Cb],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 40],
+                    [3, 5, -16, 1],
+                    [70, 9, 0],
+                    [142, 9, 216, 3],
+                    [2, 1, 5, -16],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ]
+        ]
+    ).
+
+%% Negative temporary-save regressions found by the R174 review, each passing before the fix: a multi-value count or
+%% marker store through the TC base gs:[0] (immediate, register, XMM, offset-folded base or a base copy; before or after
+%% the reload; rcx or r8) or at an unaligned direct gs:[220], the end-to-end launder through a stale multi-value
+%% marker, and a reload that reads the caller's frame after the epilogue (directly or through a local jump) or on a path
+%% that skips the frame setup.
+% local
+% -spec xav_pol_neg_tsv_r3_cases() -> list().
+xav_pol_neg_tsv_r3_cases() ->
+    Want = "thread-context pointer passed in rcx to xfn_tsvh",
+    [
+        [
+            "tsv-neg-tcb-count-before-reload",
+            nil,
+            xav_pol_tsv_tcr_pair("xfn_tsvh1", 1, [[70, 9, 0], [142, 9, 216, 3], [2, 1, 5, -16]], nil),
+            (Want ++ "1b")
+        ],
+        [
+            "tsv-neg-tcb-count-after-reload",
+            nil,
+            xav_pol_tsv_tcr_pair("xfn_tsvh2", 1, [[2, 1, 5, -16], [70, 9, 0], [142, 9, 216, 3]], nil),
+            (Want ++ "2b")
+        ],
+        [
+            "tsv-neg-tcb-count-before-rt-tail",
+            nil,
+            xav_pol_tsv_tcr_pair(
+                "xfn_tsvh12",
+                1,
+                [[2, 1, 5, -16], [70, 9, 0], [142, 9, 216, 3], [4, 7, 7], [4, 6, 7]],
+                [[1, 4, 5], [19, 5], [7, "rt_b_cons"]]
+            ),
+            (Want ++ "12b")
+        ],
+        [
+            "tsv-neg-tcb-count-reg-store",
+            nil,
+            xav_pol_tsv_tcr_pair("xfn_tsvh3", 1, [[70, 9, 0], [4, 11, 3], [3, 9, 216, 11], [2, 1, 5, -16]], nil),
+            (Want ++ "3b")
+        ],
+        [
+            "tsv-neg-tcb-count-xmm-store",
+            nil,
+            xav_pol_tsv_tcr_pair("xfn_tsvh4", 1, [[70, 9, 0], [96, 9, 216, 0], [2, 1, 5, -16]], nil),
+            (Want ++ "4b")
+        ],
+        [
+            "tsv-neg-tcb-offset-folded-store",
+            nil,
+            xav_pol_tsv_tcr_pair(
+                "xfn_tsvh5",
+                1,
+                [[70, 9, 0], [11, 9, 216], [142, 9, 0, 3], [2, 1, 5, -16]],
+                nil
+            ),
+            (Want ++ "5b")
+        ],
+        [
+            "tsv-neg-tcb-r8-marker-via-copy",
+            nil,
+            xav_pol_tsv_tcr_pair(
+                "xfn_tsvh6",
+                8,
+                [[2, 8, 5, -16], [70, 9, 0], [1, 10, 9], [142, 10, 224, 0]],
+                nil
+            ),
+            "xfn_tsvh6a@9: thread-context pointer passed in r8 to xfn_tsvh6b"
+        ],
+        [
+            "tsv-neg-tcb-launder-e2e",
+            nil,
+            xav_pol_tsv_launder("xfn_tsvh7"),
+            "xfn_tsvh7a@10: thread-context pointer passed in rcx to xfn_tsvh7b"
+        ],
+        [
+            "tsv-neg-gs-unaligned-count",
+            nil,
+            xav_pol_tsv_tcr_pair("xfn_tsvh8", 1, [[2, 1, 5, -16], [4, 11, 1], [71, 220, 11]], nil),
+            (Want ++ "8b")
+        ],
+        [
+            "tsv-neg-post-epilogue-reload",
+            nil,
+            xav_pol_tsv_tcr_pair(
+                "xfn_tsvh9",
+                1,
+                [[4, 1, 7]],
+                [[1, 4, 5], [19, 5], [2, 1, 5, -16], [4, 0, 7], [21]]
+            ),
+            (Want ++ "9b")
+        ],
+        [
+            "tsv-neg-epilogue-local-jump",
+            nil,
+            xav_pol_tsv_tcr_pair(
+                "xfn_tsvh10",
+                1,
+                [[4, 1, 7]],
+                [[1, 4, 5], [19, 5], [7, 9601], [0, 9601], [2, 1, 5, -16], [4, 0, 7], [21]]
+            ),
+            (Want ++ "10b")
+        ],
+        [
+            "tsv-neg-unframed-path-reload",
+            nil,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_tsvh11a",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_tsvh11a"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
+                            [70, 1, 0],
+                            [4, 7, 7],
+                            [4, 6, 7],
+                            [4, 2, 7],
+                            [9, "xfn_tsvh11b"],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_tsvh11b",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_tsvh11b"],
+                            [28, 7, 7],
+                            [5, "e", 9602],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 40],
+                            [3, 5, -16, 1],
+                            [4, 1, 7],
+                            [4, 0, 7],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21],
+                            [0, 9602],
+                            [2, 1, 5, -16],
+                            [4, 1, 7],
+                            [4, 0, 7],
+                            [21]
+                        ]
+                    ]
+                ]
+            ),
+            (Want ++ "11b")
+        ]
+    ].
+
+%% Positive R174 temporary-save bounds: a function that loads the TC base keeps the exemption when the parked register
+%% is rewritten before every exit, and an epilogue may end in a runtime tail transfer that ignores the register.
+% local
+% -spec xav_pol_pos_tsv_r3_cases() -> list().
+xav_pol_pos_tsv_r3_cases() ->
+    [
+        [
+            "tsv-pos-tcb-load-reg-rewritten",
+            true,
+            xav_pol_tsv_tcr_pair("xfn_tsvq4", 1, [[70, 9, 0], [2, 1, 5, -16], [4, 1, 7]], nil)
+        ],
+        [
+            "tsv-pos-epilogue-rt-tail",
+            true,
+            xav_pol_tsv_tcr_pair(
+                "xfn_tsvq5",
+                1,
+                [[2, 1, 5, -16], [4, 7, 7], [4, 6, 7]],
+                [[1, 4, 5], [19, 5], [7, "rt_b_cons"]]
+            )
+        ]
+    ].
+
+%% Every positive temporary-save fixture group: the R131 shapes, the R154 bounds and the R174 bounds.
+% local
+% -spec xav_pol_pos_tsv_all() -> list().
+xav_pol_pos_tsv_all() ->
+    (xav_pol_pos_tsv_cases() ++ (xav_pol_pos_tsv_r2_cases() ++ xav_pol_pos_tsv_r3_cases())).
+
+%% Every negative temporary-save fixture group: the R131 shapes, the R154 bypasses and the R174 bypasses.
+% local
+% -spec xav_pol_neg_tsv_all() -> list().
+xav_pol_neg_tsv_all() ->
+    (xav_pol_neg_tsv_cases() ++ (xav_pol_neg_tsv_r2_cases() ++ xav_pol_neg_tsv_r3_cases())).
+
 %% Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 %% the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 % -spec xav_run_v1_policy_tests(list()) -> any().
@@ -6326,11 +7269,11 @@ xav_run_v1_policy_tests(RtA) ->
     RtB = xav_make_rt_tables_opts(true),
     Poss = xav_pol_acr_pos(
         xav_pol_acr_public(),
-        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ (xav_pol_pos_clo_cases() ++ (xav_pol_pos_s1_cases() ++ (xav_pol_pos_jtbl_copy_cases() ++ (xav_pol_pos_isr_cases() ++ (xav_pol_pos_fp3_cases() ++ xav_pol_pos_bsx_cases())))))))))
+        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ (xav_pol_pos_clo_cases() ++ (xav_pol_pos_s1_cases() ++ (xav_pol_pos_jtbl_copy_cases() ++ (xav_pol_pos_isr_cases() ++ ((xav_pol_pos_tsv_all() ++ xav_pol_pos_fp3_cases()) ++ xav_pol_pos_bsx_cases())))))))))
     ),
     Negs = xav_pol_acr_neg(
         xav_pol_acr_internal(),
-        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ (xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ (xav_pol_neg_fp3_cases() ++ xav_pol_neg_bsx_cases())))))))))))))
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ (xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ xav_pol_neg_fp3_cases()) ++ xav_pol_neg_bsx_cases())))))))))))))
     ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of

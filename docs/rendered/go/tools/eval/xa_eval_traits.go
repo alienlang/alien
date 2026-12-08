@@ -2268,7 +2268,7 @@ func xaeImplFillDefaults(ms any, tname string, ty string, tysym any, tp string, 
 			return xaeImplFillDefaults(alTail(ms), tname, ty, tysym, tp, btp, genv, tbl)
 		} else {
 			clo := xaeImplBuildMethod(
-				xaeTraitDefaultForm(rec, tp, tysym),
+				xaeT21nDefaultForm(rec, tp, tysym, tname, ty, xaeGenvStructs(genv)),
 				rec,
 				tname,
 				ty,

@@ -4102,6 +4102,9 @@ func xaeT15InferCallRawTy(h string, args any, env any, ctx any) any {
 			return alGet(smap, alSym(alCat("__t15_ctor:", h)))
 		} else if (!(alGet(smap, alSym(alCat("__t15_gctor:", h))) == nil)) {
 			return xaeT18bInferT15Gctor(alGet(smap, alSym(alCat("__t15_gctor:", h))), args, env, ctx)
+		} else if (pairp(alMapGetOr(smap, alSym("__nt_names"), nil)) &&
+			(!(xaeT21nHelperTy(h, args, env, ctx) == nil))) {
+			return xaeT21nHelperTy(h, args, env, ctx)
 		} else if ((alLen(h) > 5) &&
 			alEqual(alSub(h, 0, 5), "make-") &&
 			(!(alGet(smap, alSym(alCat("__stype:", alSub(h, 5, alLen(h))))) == nil)) &&
