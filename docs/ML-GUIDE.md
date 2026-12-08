@@ -1752,6 +1752,8 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
   - *C11 header*: `rt_cuda_vit_fused.h` (30 kernels) · *Test*: [`tests/ml/m14_vit_parity_test.aln`](../tests/ml/m14_vit_parity_test.aln)
   - *Capabilities*: Graph-capturable `VIT_PREPARE`, `VIT_PATCHIFY`, `VIT_LN`/`VIT_LN_BWD`, `VIT_ATTN_FWD`/`VIT_ATTN_BWD`, `VIT_COLSUM`, `VIT_EMBED_BWD`, `VIT_TRANSPOSE`, `VIT_ADAMW`, and shape-tuned `VIT_GEMM` ([wire spec](ML.md#52-complete-frozen-v1-wire-protocol-ascii-line-control--private-blob-data-plane)).
 - **CUDA Fusion, Memory Planning & Checkpointing**:
+  - `ml.cuda_mem_slots/mem-plan-reuse-slots` plans a fixed workspace from tensor byte sizes and inclusive operation lifetimes. It returns slot IDs in input order and byte capacity per slot, or `nil` for invalid intervals or negative sizes. Only lifetimes that do not overlap can share a slot. Import `ml.cuda_mem_slots` under `--caps none`; `ml.cuda_mem_plan` also exposes the planner alongside its existing CUDA planning helpers.
+  - The planner uses an expiry heap to reuse the first available slot. It minimizes the number of slots, not necessarily their combined size. Its peak reserved bytes compare two preallocated workspaces, not live bytes in an allocator that frees buffers after their last use. Callers supply alignment-adjusted sizes and lifetimes that cover all asynchronous uses.
   - *C11 headers*: `rt_cuda_graph.h`, `rt_cuda_streams.h`, `rt_cuda_kernels.h` (S15 HBM2e)
   - *Alien*: [`cuda_fuse_lower.aln`](../lib/ml/cuda_fuse_lower.aln), [`cuda_mem_plan.aln`](../lib/ml/cuda_mem_plan.aln), [`cuda_checkpoint.aln`](../lib/ml/cuda_checkpoint.aln), [`cuda_streams.aln`](../lib/ml/cuda_streams.aln)
   - *Capabilities*: Automatic CUDA pointwise/view fusion, in-place buffer aliasing, activation checkpointing, multi-stream overlap, monotonic/safe CUDA Graph lifecycle, 64-bit grid-stride HBM2e kernels, 32k handle slots, and 4 GiB chunked streaming upload/download.
@@ -1980,7 +1982,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
 - **End-to-End Showcases**:
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
-- **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
+- **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
 - **Library Modules (`lib/ml/`, 216 `.aln` modules total; 141 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.

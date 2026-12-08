@@ -564,6 +564,13 @@ pub fn xa_op_id(op: Val) -> i64 {
                     xa_op_id_bad(op)
                 }
             }
+            104 => {
+                if (op == "hlt") {
+                    237
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
             105 => {
                 if (op == "imul-rr") {
                     37
@@ -573,6 +580,12 @@ pub fn xa_op_id(op: Val) -> i64 {
                     66
                 } else if (op == "imul-rri") {
                     77
+                } else if (op == "in-al-dx") {
+                    227
+                } else if (op == "in-ax-dx") {
+                    228
+                } else if (op == "in-eax-dx") {
+                    229
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -628,6 +641,12 @@ pub fn xa_op_id(op: Val) -> i64 {
                     25
                 } else if (op == "or-ri") {
                     32
+                } else if (op == "out-dx-al") {
+                    230
+                } else if (op == "out-dx-ax") {
+                    231
+                } else if (op == "out-dx-eax") {
+                    232
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -659,6 +678,12 @@ pub fn xa_op_id(op: Val) -> i64 {
                     183
                 } else if (op == "rdgsbase") {
                     177
+                } else if (op == "rdmsr") {
+                    233
+                } else if (op == "rdrand-r") {
+                    235
+                } else if (op == "rdseed-r") {
+                    236
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -692,6 +717,8 @@ pub fn xa_op_id(op: Val) -> i64 {
             119 => {
                 if (op == "wrgsbase") {
                     178
+                } else if (op == "wrmsr") {
+                    234
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -3243,13 +3270,13 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 pub fn xa_gcd_regpos(op: Val) -> Val {
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 => {
             None
         }
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
             vec![1, 2]
         }
-        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 => {
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 | 235 | 236 => {
             vec![1]
         }
         2 | 14 | 38 | 135 | 143 => {
@@ -4525,6 +4552,39 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             xa_gas_fpx(op, ins)
+        }
+        227 => {
+            "  in al, dx\n"
+        }
+        228 => {
+            "  in ax, dx\n"
+        }
+        229 => {
+            "  in eax, dx\n"
+        }
+        230 => {
+            "  out dx, al\n"
+        }
+        231 => {
+            "  out dx, ax\n"
+        }
+        232 => {
+            "  out dx, eax\n"
+        }
+        233 => {
+            "  rdmsr\n"
+        }
+        234 => {
+            "  wrmsr\n"
+        }
+        235 => {
+            xa_cat3("  rdrand ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        236 => {
+            xa_cat3("  rdseed ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        237 => {
+            "  hlt\n"
         }
         191 => {
             if pairp(tail(ins)) {

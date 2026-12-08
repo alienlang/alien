@@ -685,6 +685,10 @@ xa_op_id(Op) ->
                     true -> 186;
                     false -> xa_op_id_bad(Op)
                 end;
+                104 -> case (Op =:= "hlt") of
+                    true -> 237;
+                    false -> xa_op_id_bad(Op)
+                end;
                 105 -> case (Op =:= "imul-rr") of
                     true -> 37;
                     false -> case (Op =:= "imul-r") of
@@ -693,7 +697,16 @@ xa_op_id(Op) ->
                             true -> 66;
                             false -> case (Op =:= "imul-rri") of
                                 true -> 77;
-                                false -> xa_op_id_bad(Op)
+                                false -> case (Op =:= "in-al-dx") of
+                                    true -> 227;
+                                    false -> case (Op =:= "in-ax-dx") of
+                                        true -> 228;
+                                        false -> case (Op =:= "in-eax-dx") of
+                                            true -> 229;
+                                            false -> xa_op_id_bad(Op)
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -748,7 +761,16 @@ xa_op_id(Op) ->
                     true -> 25;
                     false -> case (Op =:= "or-ri") of
                         true -> 32;
-                        false -> xa_op_id_bad(Op)
+                        false -> case (Op =:= "out-dx-al") of
+                            true -> 230;
+                            false -> case (Op =:= "out-dx-ax") of
+                                true -> 231;
+                                false -> case (Op =:= "out-dx-eax") of
+                                    true -> 232;
+                                    false -> xa_op_id_bad(Op)
+                                end
+                            end
+                        end
                     end
                 end;
                 112 -> xa_op_id_p(Op);
@@ -773,7 +795,16 @@ xa_op_id(Op) ->
                                         true -> 183;
                                         false -> case (Op =:= "rdgsbase") of
                                             true -> 177;
-                                            false -> xa_op_id_bad(Op)
+                                            false -> case (Op =:= "rdmsr") of
+                                                true -> 233;
+                                                false -> case (Op =:= "rdrand-r") of
+                                                    true -> 235;
+                                                    false -> case (Op =:= "rdseed-r") of
+                                                        true -> 236;
+                                                        false -> xa_op_id_bad(Op)
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -802,7 +833,10 @@ xa_op_id(Op) ->
                 118 -> xa_op_id_v(Op);
                 119 -> case (Op =:= "wrgsbase") of
                     true -> 178;
-                    false -> xa_op_id_bad(Op)
+                    false -> case (Op =:= "wrmsr") of
+                        true -> 234;
+                        false -> xa_op_id_bad(Op)
+                    end
                 end;
                 120 -> case (Op =:= "xor-rr") of
                     true -> 27;
@@ -2959,9 +2993,9 @@ xa_gcd_memop(Ins) ->
 %% Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 xa_gcd_regpos(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 142; AlCase_1 =:= 150; AlCase_1 =:= 186 -> nil;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 142; AlCase_1 =:= 150; AlCase_1 =:= 186; AlCase_1 =:= 227; AlCase_1 =:= 228; AlCase_1 =:= 229; AlCase_1 =:= 230; AlCase_1 =:= 231; AlCase_1 =:= 232; AlCase_1 =:= 233; AlCase_1 =:= 234; AlCase_1 =:= 237 -> nil;
         AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 189; AlCase_2 =:= 139; AlCase_2 =:= 163 -> [1, 2];
-        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 183; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 141; AlCase_3 =:= 177; AlCase_3 =:= 178 -> [1];
+        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 183; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 141; AlCase_3 =:= 177; AlCase_3 =:= 178; AlCase_3 =:= 235; AlCase_3 =:= 236 -> [1];
         AlCase_4 when AlCase_4 =:= 2; AlCase_4 =:= 14; AlCase_4 =:= 38; AlCase_4 =:= 135; AlCase_4 =:= 143 -> [1];
         AlCase_5 when AlCase_5 =:= 3; AlCase_5 =:= 39; AlCase_5 =:= 136; AlCase_5 =:= 144; AlCase_5 =:= 72; AlCase_5 =:= 73; AlCase_5 =:= 74 -> [3];
         AlCase_6 when AlCase_6 =:= 17; AlCase_6 =:= 71; AlCase_6 =:= 79; AlCase_6 =:= 92; AlCase_6 =:= 140 -> [2];
@@ -4240,6 +4274,17 @@ xa_gas_inst_high(Op, Ins) ->
         197 -> xa_gas_xidx("  movss ", "dword ptr ", Ins);
         AlCase_1 when AlCase_1 =:= 210; AlCase_1 =:= 211 -> xa_gas_vsib(Ins);
         AlCase_2 when AlCase_2 =:= 215; AlCase_2 =:= 216; AlCase_2 =:= 217; AlCase_2 =:= 218; AlCase_2 =:= 219; AlCase_2 =:= 220; AlCase_2 =:= 221; AlCase_2 =:= 222; AlCase_2 =:= 223; AlCase_2 =:= 224; AlCase_2 =:= 225; AlCase_2 =:= 226 -> xa_gas_fpx(Op, Ins);
+        227 -> "  in al, dx\n";
+        228 -> "  in ax, dx\n";
+        229 -> "  in eax, dx\n";
+        230 -> "  out dx, al\n";
+        231 -> "  out dx, ax\n";
+        232 -> "  out dx, eax\n";
+        233 -> "  rdmsr\n";
+        234 -> "  wrmsr\n";
+        235 -> xa_cat3("  rdrand ", xa_reg_name(al_nth(1, Ins)), "\n");
+        236 -> xa_cat3("  rdseed ", xa_reg_name(al_nth(1, Ins)), "\n");
+        237 -> "  hlt\n";
         191 -> case al_pairp(al_cdr(Ins)) of
             true -> ("  .skip " ++ al_str(al_nth(1, Ins)) ++ ", 0x90\n");
             false -> "  .p2align 5\n"

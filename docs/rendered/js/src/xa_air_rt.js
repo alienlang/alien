@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1808,31 +1808,67 @@ function xaAirRtSPutW(w, off, mode, ptr, len_2, idx, val, st) {
 /**
  * Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
  * Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
- * offset only needs to test `base & mask`.
+ * offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
  */
 function xaAirRtSMmioChecked(w, mode, len_2, base, idx, val, st) {
-  const mask = ((w === 4n) ? 3n : ((w === 8n) ? 7n : (() => { throw new Error("xa-air-rt: invalid MMIO width"); })()));
+  const mask = ((w === 1n) ? 0n : ((w === 2n) ? 1n : ((w === 4n) ? 3n : ((w === 8n) ? 7n : (() => { throw new Error("xa-air-rt: invalid MMIO width"); })()))));
   const nativeP = (
     al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
       ? (() => { throw new Error("Alien-S: MMIO is not supported on wasm32"); })()
       : true
   );
-  const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), w) === 0n)));
-  const low = (
-    al_truthy(idxAl)
-      ? xaAirRtEmit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
-      : (() => {
-        const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
-        return xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
-      })()
+  const vmax = ((w === 1n) ? 255n : ((w === 2n) ? 65535n : ((w === 4n) ? 4294967295n : -1n)));
+  const bchecks = xaAirRtSIdxSpecs(mode, len_2, idx, w);
+  const vchecks = (
+    (al_truthy(val) && (vmax >= 0n) && (!(al_truthy(xaAirRtSImmFitsP(val, vmax)))))
+      ? xaAppendFast(bchecks, [["l.ugt", val, [sym("imm-i"), vmax]]])
+      : bchecks
   );
-  const checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], xaAirRtSIdxSpecs(mode, len_2, idx, w));
-  const checks_2 = (
-    (al_truthy(val) && (w === 4n) && (!(al_truthy(xaAirRtSImmFitsP(val, 4294967295n)))))
-      ? xaAppendFast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295n]]])
-      : checks
+  if ((mask === 0n)) {
+    if ((vchecks === null)) {
+      return st;
+    } else {
+      return xaAirRtSGuarded(vchecks, st);
+    }
+  } else {
+    const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), w) === 0n)));
+    const low = (
+      al_truthy(idxAl)
+        ? xaAirRtEmit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
+        : (() => {
+          const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
+          return xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
+        })()
+    );
+    return xaAirRtSGuarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], vchecks), tail(low));
+  }
+}
+
+/** Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list. */
+// local
+function xaAirRtIsaAttrs(kind, sysreg, st) {
+  const info = xaAirIsaInfo(kind);
+  const _ok = (
+    (info === null)
+      ? (() => { throw new Error(("xa-air-rt: unknown ISA intrinsic " + kind)); })()
+      : true
   );
-  return xaAirRtSGuarded(checks_2, tail(low));
+  const arch = nth(0n, info);
+  const chain = xaAirRtTargetChain(xaAirRtStTarget(st));
+  const _tgt = (al_equal(arch, "x64") ? (
+    al_truthy(xaAirRtInListP("x86-64", chain))
+      ? true
+      : (() => { throw new Error(("Alien-S: x86-64 ISA intrinsic " + kind + " is not supported on this target")); })()
+  ) : (al_equal(arch, "a64") ? (
+    al_truthy(xaAirRtInListP("aarch64", chain))
+      ? true
+      : (() => { throw new Error(("Alien-S: AArch64 ISA intrinsic " + kind + " is not supported on this target")); })()
+  ) : (() => { throw new Error(("Alien-S: unsupported ISA arch for " + kind)); })()));
+  if ((sysreg === null)) {
+    return [["isa", kind]];
+  } else {
+    return [["isa", kind], ["sysreg", sysreg]];
+  }
 }
 
 /** Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI. */
@@ -1957,6 +1993,17 @@ function xaAirRtSCallLeaf(callee, vals, st) {
   return xaAirRtEmit1Attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), head(callee)], ops), [["nogc", true], ["eff", (al_truthy(tail(callee)) ? 227n : 99n)]], st);
 }
 
+/** Emits a volatile load after rejecting wasm32 targets. */
+// local
+function xaAirRtEmitLoadVol(mty, vals, st) {
+  const _chk = (
+    al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
+      ? (() => { throw new Error("Alien-S: MMIO is not supported on wasm32"); })()
+      : true
+  );
+  return xaAirRtEmit1("lv_", mty, "l.load.vol", [[sym("imm-type"), mty], head(nth(0n, vals)), head(nth(1n, vals))], st);
+}
+
 /** Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered. */
 function xaAirRtFinishExprCall(kind, extra, vals, st) {
   if (al_equal(kind, sym("unop"))) {
@@ -2009,7 +2056,9 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
   } else if (al_equal(kind, sym("load-acq"))) {
     return xaAirRtEmit1Attrs("la_", extra, "l.load.acq", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], [["ord", "acq"]], st);
   } else if (al_equal(kind, sym("load-vol"))) {
-    return xaAirRtEmit1("lv_", extra, "l.load.vol", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
+    return xaAirRtEmitLoadVol(extra, vals, st);
+  } else if (al_equal(kind, sym("isa-expr"))) {
+    return xaAirRtEmit1Attrs("is_", "i64", "l.isa", xaAirRtCollectOps(vals, null), extra, st);
   } else if (al_equal(kind, sym("xadd"))) {
     return xaAirRtEmit1Attrs("xa_", extra, "l.xadd", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "sc"]], st);
   } else if (al_equal(kind, sym("xchg"))) {
@@ -2156,6 +2205,8 @@ function xaAirRtFinishStmtCall(kind, extra, vals, st) {
     return xaAirRtEmit0("l.memset", xaAirRtCollectOps(vals, null), st);
   } else if (al_equal(kind, sym("icache-flush"))) {
     return xaAirRtEmit0("l.icache.flush", xaAirRtCollectOps(vals, null), st);
+  } else if (al_equal(kind, sym("isa-void"))) {
+    return xaAirRtEmit0Attrs("l.isa", xaAirRtCollectOps(vals, null), extra, st);
   } else if (al_equal(kind, sym("let-mv"))) {
     const bs = nth(0n, extra);
     const aop = nth(1n, extra);
@@ -2874,6 +2925,13 @@ function xaAirRtStepExprMem(hd, form, kstk, st) {
   } else if (al_equal(hd, "load-vol")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     return xaAirRtEvalArgs(sym("load-vol"), mty, [nth(2n, form), nth(3n, form)], null, kstk, st);
+  } else if (al_equal(hd, "isa")) {
+    const kind = nth(1n, form);
+    const hasSr = al_equal(kind, "a64-mrs");
+    const sr = (al_truthy(hasSr) ? nth(2n, form) : null);
+    const aforms = (al_truthy(hasSr) ? tail(tail(tail(form))) : tail(tail(form)));
+    const attrs = xaAirRtIsaAttrs(kind, sr, st);
+    return xaAirRtEvalArgs(sym("isa-expr"), attrs, aforms, null, kstk, st);
   } else if (al_equal(hd, "xadd")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     return xaAirRtEvalArgs(sym("xadd"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], null, kstk, st);
@@ -3009,6 +3067,10 @@ function xaAirRtStepStmt(form, kstk, st) {
         return xaAirRtEvalArgs(sym("let-mv-call"), [bs, xaAirRtLblStr(nth(1n, expr))], tail(tail(expr)), true, kstk1, st);
       } else if (al_equal(ehd, "call-clo")) {
         return xaAirRtEvalArgs(sym("let-mv-clo"), [bs], tail(expr), true, kstk1, st);
+      } else if (al_equal(ehd, "isa")) {
+        const kind = nth(1n, expr);
+        const attrs = xaAirRtIsaAttrs(kind, null, st);
+        return xaAirRtEvalArgs(sym("let-mv"), [bs, "l.isa", null, attrs], tail(tail(expr)), true, kstk1, st);
       } else {
         throw new Error(("xa-air-rt: unsupported let-mv expr " + (stringp(ehd) ? ehd : formatSexp(expr))));
       }
@@ -3172,6 +3234,13 @@ function xaAirRtStepStmtMem(hd, form, kstk, st) {
     return xaAirRtApplyKUnit(kstk, xaAirRtEmit0Attrs("l.fence", null, [["ord", ord]], st));
   } else if (al_equal(hd, "spin-hint")) {
     return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("l.spin-hint", null, st));
+  } else if (al_equal(hd, "isa-void")) {
+    const kind = nth(1n, form);
+    const hasSr = al_equal(kind, "a64-msr");
+    const sr = (al_truthy(hasSr) ? nth(2n, form) : null);
+    const aforms = (al_truthy(hasSr) ? tail(tail(tail(form))) : tail(tail(form)));
+    const attrs = xaAirRtIsaAttrs(kind, sr, st);
+    return xaAirRtEvalArgs(sym("isa-void"), attrs, aforms, true, kstk, st);
   } else if (al_equal(hd, "storex")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     const sc = nth(4n, form);

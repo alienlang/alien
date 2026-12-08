@@ -762,6 +762,25 @@
       (ldursw-x (xa-be-a64-ldst-unscaled-word 3095396352 a1 a2 a3))
       (else (xa-be-a64-inst-word-g2 pc-vaddr lbls op a1 a2 a3 a4)))))
 
+;; Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+(def- xa-be-a64-sys-word (op a1 a2)
+  (case op
+    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
+    (hvc (xa-be-a64-u32 (fxor 3556769794 (fxshl (xa-be-a64-chk-u a1 65535 "hvc") 5))))
+    (smc (xa-be-a64-u32 (fxor 3556769795 (fxshl (xa-be-a64-chk-u a1 65535 "smc") 5))))
+    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
+    (dc-cvac (xa-be-a64-u32 (fxor 3574299168 (xa-be-a64-chk-reg31 a1 "dc-cvac"))))
+    (dc-civac (xa-be-a64-u32 (fxor 3574300192 (xa-be-a64-chk-reg31 a1 "dc-civac"))))
+    (dc-ivac (xa-be-a64-u32 (fxor 3574101536 (xa-be-a64-chk-reg31 a1 "dc-ivac"))))
+    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
+    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
+    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
+    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
+    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
+    (mrs-sysreg (xa-be-a64-u32 (fxor 3576692736 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "mrs-sysreg") 5) (xa-be-a64-chk-reg31 a1 "mrs-sysreg")))))
+    (else (xa-be-a64-u32 (fxor 3574595584 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "msr-sysreg") 5) (xa-be-a64-chk-reg31 a1 "msr-sysreg")))))))
+
 ;; Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
 (def- xa-be-a64-inst-word-g2 (pc-vaddr lbls op a1 a2 a3 a4)
@@ -843,8 +862,10 @@
     (dmb-ishld 3573758399)
     (dmb-ish 3573758911)
     (dsb-ish 3573758879)
+    (dsb-ishst 3573758623)
     (dsb-sy 3573759903)
     (isb 3573759967)
+    (wfi 3573751935)
     (yield 3573751871)
     (clrex 3573759839)
     ;; Branches & Calls
@@ -859,15 +880,9 @@
     (blr (xa-be-a64-dproc2-word 3594452992 0 a1 0))
     (ret 3596551104)
     ;; System & I-cache / breakpoint
-    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
-    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    ((svc hvc smc brk dc-cvau dc-cvac dc-civac dc-ivac ic-ivau mrs-ctr-el0 msr-tpidr mrs-tpidr mrs-cntvct mrs-sysreg msr-sysreg)
+     (xa-be-a64-sys-word op a1 a2))
     (nop 3573751839)
-    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
-    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
-    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
-    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
-    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
-    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
     ;; Scalar FP & NEON popcnt helpers
     (fadd-d (xa-be-a64-dproc2-word 509618176 a1 a2 a3))
     (fsub-d (xa-be-a64-dproc2-word 509622272 a1 a2 a3))

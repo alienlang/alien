@@ -4223,42 +4223,49 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid adr-str-x operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_6 when AlCase_6 =:= br; AlCase_6 =:= blr; AlCase_6 =:= 'msr-tpidr'; AlCase_6 =:= 'mrs-tpidr'; AlCase_6 =:= 'mrs-cntvct'; AlCase_6 =:= 'dc-cvau'; AlCase_6 =:= 'ic-ivau'; AlCase_6 =:= 'mrs-ctr-el0' -> case al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) of
+        AlCase_6 when AlCase_6 =:= br; AlCase_6 =:= blr; AlCase_6 =:= 'msr-tpidr'; AlCase_6 =:= 'mrs-tpidr'; AlCase_6 =:= 'mrs-cntvct'; AlCase_6 =:= 'dc-cvau'; AlCase_6 =:= 'dc-cvac'; AlCase_6 =:= 'dc-civac'; AlCase_6 =:= 'dc-ivac'; AlCase_6 =:= 'ic-ivau'; AlCase_6 =:= 'mrs-ctr-el0' -> case al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) of
             true -> Errs;
             false -> al_cons(("invalid single-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_7 when AlCase_7 =:= ret; AlCase_7 =:= nop; AlCase_7 =:= align8; AlCase_7 =:= align16; AlCase_7 =:= align32; AlCase_7 =:= 'dmb-oshld'; AlCase_7 =:= 'dmb-osh'; AlCase_7 =:= 'dmb-ishld'; AlCase_7 =:= 'dmb-ish'; AlCase_7 =:= 'dsb-ish'; AlCase_7 =:= 'dsb-sy'; AlCase_7 =:= isb; AlCase_7 =:= yield; AlCase_7 =:= clrex -> Errs;
-        AlCase_8 when AlCase_8 =:= svc; AlCase_8 =:= brk -> case (al_truthy(xa_be_a64_chk_fx_p(al_nth(1, Ins))) andalso
+        AlCase_7 when AlCase_7 =:= 'mrs-sysreg'; AlCase_7 =:= 'msr-sysreg' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+            al_truthy(xa_be_a64_chk_fx_p(al_nth(2, Ins))) andalso
+            (al_nth(2, Ins) >= 0) andalso
+            (al_nth(2, Ins) =< 32767)) of
+            true -> Errs;
+            false -> al_cons(("invalid sysreg operand at #" ++ al_str(Idx)), Errs)
+        end;
+        AlCase_8 when AlCase_8 =:= ret; AlCase_8 =:= nop; AlCase_8 =:= align8; AlCase_8 =:= align16; AlCase_8 =:= align32; AlCase_8 =:= 'dmb-oshld'; AlCase_8 =:= 'dmb-osh'; AlCase_8 =:= 'dmb-ishld'; AlCase_8 =:= 'dmb-ish'; AlCase_8 =:= 'dsb-ish'; AlCase_8 =:= 'dsb-ishst'; AlCase_8 =:= 'dsb-sy'; AlCase_8 =:= isb; AlCase_8 =:= wfi; AlCase_8 =:= yield; AlCase_8 =:= clrex -> Errs;
+        AlCase_9 when AlCase_9 =:= svc; AlCase_9 =:= hvc; AlCase_9 =:= smc; AlCase_9 =:= brk -> case (al_truthy(xa_be_a64_chk_fx_p(al_nth(1, Ins))) andalso
             (al_nth(1, Ins) >= 0) andalso
             (al_nth(1, Ins) =< 65535)) of
             true -> Errs;
             false -> al_cons(("invalid svc/brk imm at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_9 when AlCase_9 =:= 'v-add'; AlCase_9 =:= 'v-sub'; AlCase_9 =:= 'v-mul'; AlCase_9 =:= 'v-mla'; AlCase_9 =:= 'v-smin'; AlCase_9 =:= 'v-smax'; AlCase_9 =:= 'v-cmeq'; AlCase_9 =:= 'v-cmgt'; AlCase_9 =:= 'v-fadd'; AlCase_9 =:= 'v-fsub'; AlCase_9 =:= 'v-fmul'; AlCase_9 =:= 'v-fdiv'; AlCase_9 =:= 'v-fmla'; AlCase_9 =:= 'v-fmls'; AlCase_9 =:= 'v-fcmeq'; AlCase_9 =:= 'v-fcmgt'; AlCase_9 =:= 'v-orr'; AlCase_9 =:= 'v-and'; AlCase_9 =:= 'v-eor'; AlCase_9 =:= 'v-bsl' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_10 when AlCase_10 =:= 'v-add'; AlCase_10 =:= 'v-sub'; AlCase_10 =:= 'v-mul'; AlCase_10 =:= 'v-mla'; AlCase_10 =:= 'v-smin'; AlCase_10 =:= 'v-smax'; AlCase_10 =:= 'v-cmeq'; AlCase_10 =:= 'v-cmgt'; AlCase_10 =:= 'v-fadd'; AlCase_10 =:= 'v-fsub'; AlCase_10 =:= 'v-fmul'; AlCase_10 =:= 'v-fdiv'; AlCase_10 =:= 'v-fmla'; AlCase_10 =:= 'v-fmls'; AlCase_10 =:= 'v-fcmeq'; AlCase_10 =:= 'v-fcmgt'; AlCase_10 =:= 'v-orr'; AlCase_10 =:= 'v-and'; AlCase_10 =:= 'v-eor'; AlCase_10 =:= 'v-bsl' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(4, Ins)))) of
             true -> Errs;
             false -> al_cons(("invalid NEON 3-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_10 when AlCase_10 =:= 'v-smull-h8'; AlCase_10 =:= 'v-smull2-h8'; AlCase_10 =:= 'v-smull-s4'; AlCase_10 =:= 'v-smull2-s4'; AlCase_10 =:= 'v-addp-s4' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+        AlCase_11 when AlCase_11 =:= 'v-smull-h8'; AlCase_11 =:= 'v-smull2-h8'; AlCase_11 =:= 'v-smull-s4'; AlCase_11 =:= 'v-smull2-s4'; AlCase_11 =:= 'v-addp-s4' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins)))) of
             true -> Errs;
             false -> al_cons(("invalid signed-dot 3-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_11 when AlCase_11 =:= 'v-mov'; AlCase_11 =:= 'v-fcvtl'; AlCase_11 =:= 'v-fcvtl2'; AlCase_11 =:= 'v-fcvtl-h'; AlCase_11 =:= 'v-fcvtl2-h'; AlCase_11 =:= 'v-fcvtn-h'; AlCase_11 =:= 'v-fcvtn2-h'; AlCase_11 =:= 'v-sxtl'; AlCase_11 =:= 'v-addp-d'; AlCase_11 =:= 'v-faddp-d'; AlCase_11 =:= 'v-rev32'; AlCase_11 =:= 'v-sha256su0'; AlCase_11 =:= 'v-saddlp-s4' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+        AlCase_12 when AlCase_12 =:= 'v-mov'; AlCase_12 =:= 'v-fcvtl'; AlCase_12 =:= 'v-fcvtl2'; AlCase_12 =:= 'v-fcvtl-h'; AlCase_12 =:= 'v-fcvtl2-h'; AlCase_12 =:= 'v-fcvtn-h'; AlCase_12 =:= 'v-fcvtn2-h'; AlCase_12 =:= 'v-sxtl'; AlCase_12 =:= 'v-addp-d'; AlCase_12 =:= 'v-faddp-d'; AlCase_12 =:= 'v-rev32'; AlCase_12 =:= 'v-sha256su0'; AlCase_12 =:= 'v-saddlp-s4' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins)))) of
             true -> Errs;
             false -> al_cons(("invalid NEON 2-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_12 when AlCase_12 =:= 'v-addv'; AlCase_12 =:= 'v-sminv'; AlCase_12 =:= 'v-smaxv'; AlCase_12 =:= 'v-dup-gpr'; AlCase_12 =:= 'v-fsqrt' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_13 when AlCase_13 =:= 'v-addv'; AlCase_13 =:= 'v-sminv'; AlCase_13 =:= 'v-smaxv'; AlCase_13 =:= 'v-dup-gpr'; AlCase_13 =:= 'v-fsqrt' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins)))) of
             true -> Errs;
             false -> al_cons(("invalid NEON arrangement/register operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_13 when AlCase_13 =:= 'v-ushr'; AlCase_13 =:= 'v-usra' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
+        AlCase_14 when AlCase_14 =:= 'v-ushr'; AlCase_14 =:= 'v-usra' -> case (al_truthy(xa_be_a64_chk_v_arr_p(Op, al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
             al_truthy(xa_be_a64_chk_fx_p(al_nth(4, Ins))) andalso
@@ -4274,13 +4281,13 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid NEON dup-element operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_14 when AlCase_14 =:= 'v-dup-s'; AlCase_14 =:= 'v-dup-d'; AlCase_14 =:= 'v-umov-b'; AlCase_14 =:= 'v-umov-h'; AlCase_14 =:= 'v-umov-s'; AlCase_14 =:= 'v-umov-d'; AlCase_14 =:= 'v-smov-b'; AlCase_14 =:= 'v-smov-h'; AlCase_14 =:= 'v-smov-s' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+        AlCase_15 when AlCase_15 =:= 'v-dup-s'; AlCase_15 =:= 'v-dup-d'; AlCase_15 =:= 'v-umov-b'; AlCase_15 =:= 'v-umov-h'; AlCase_15 =:= 'v-umov-s'; AlCase_15 =:= 'v-umov-d'; AlCase_15 =:= 'v-smov-b'; AlCase_15 =:= 'v-smov-h'; AlCase_15 =:= 'v-smov-s' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
             al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
             al_truthy(xa_be_a64_chk_v_lane_p(
                 case Op of
-                    AlCase_15 when AlCase_15 =:= 'v-umov-b'; AlCase_15 =:= 'v-smov-b' -> 8;
-                    AlCase_16 when AlCase_16 =:= 'v-umov-h'; AlCase_16 =:= 'v-smov-h' -> 16;
-                    AlCase_17 when AlCase_17 =:= 'v-dup-s'; AlCase_17 =:= 'v-umov-s'; AlCase_17 =:= 'v-smov-s' -> 32;
+                    AlCase_16 when AlCase_16 =:= 'v-umov-b'; AlCase_16 =:= 'v-smov-b' -> 8;
+                    AlCase_17 when AlCase_17 =:= 'v-umov-h'; AlCase_17 =:= 'v-smov-h' -> 16;
+                    AlCase_18 when AlCase_18 =:= 'v-dup-s'; AlCase_18 =:= 'v-umov-s'; AlCase_18 =:= 'v-smov-s' -> 32;
                     _ -> 64
                 end,
                 al_nth(3, Ins)

@@ -36,8 +36,9 @@
     streamliverecord-inst streamliverecord-uid streamliverecord-tenant-id streamliverecord-auth-epoch
     streamliverecord-active-seq streamliverecord-state streamliverecord-with-state streamliverecord-with-active-seq
     StreamLiveLane stream-broker-live-lane stream-op->sse-bytes-ex stream-live-frame-charge
-    StreamRevoke StreamAttach StreamDetach StreamQuery StreamStop StreamEnableLive StreamLaneCounts LsRegister
-    LsTombstone LsLaneProbe StreamMintLive StreamPublishLive StreamSweepLive StreamLiveCredit StreamLiveRevokedAck
+    StreamRevoke StreamAttach StreamDetach StreamQuery StreamStop StreamPrune StreamMint StreamEnableLive
+    StreamLaneCounts LsRegister LsTombstone LsLaneProbe StreamMintLive StreamPublishLive StreamSweepLive StreamLiveCredit
+    StreamLiveRevokedAck
     StreamLedgerSeed StreamLiveOptsOf RepOpts brokerst-led-ep brokerst-led-sid brokerst-with-led-ep brokerst-with-led-sid
     RepBool RepAttach RepInfo RevokeAck RepAttachLive LsRegisterAck LsTombstoneAck StreamLiveMintAck StreamLivePubAck
     LiveLaneAck
@@ -681,20 +682,21 @@
 
   ;; The broker mailbox loop: every command is one atomic transition of BrokerSt. ln is nil on a default broker
   ;; (every channel, lv: included, behaves exactly as without live-ns); on a live-ns broker lv: attaches and the lv:
-  ;; part of every revocation go to the lane, and generic lv: mints, publishes and sweeps are refused or dropped.
+  ;; part of every revocation go to the lane, a StreamPrune is also forwarded to it, and generic lv: mints,
+  ;; publishes and sweeps are refused or dropped. Every reply is a safe-tell, so a full or dead caller mailbox never stops it.
   (def- brk-loop ((st BrokerSt) (ln (? LaneLink))) -> bool (!actors !try)
     (recv-match
       ((StreamMint ref g now-u reply)
        (if (and (not (null ln)) (lv-p (streamattachgrant-channel g)))
-         (progn (send reply (RepBool ref nil)) (brk-loop st ln))
+         (progn (safe-tell reply (RepBool ref nil)) (brk-loop st ln))
          (let ((r (on-mint st g now-u)))
-           (send reply (RepBool ref (brkres-ok r)))
+           (safe-tell reply (RepBool ref (brkres-ok r)))
            (brk-loop (brkres-st r) ln))))
       ((StreamAttach ref rq spid reply)
        (if (and (not (null ln)) (lv-p (streamattachreq-channel rq)))
          (brk-loop st (fwd-attach ln (StreamAttach ref rq spid reply) ref reply))
          (let ((r (on-attach st rq spid)))
-           (send reply (RepAttach ref (if (brkres-ok r) (res/Ok (brkres-id r)) (res/Err (brkres-msg r)))))
+           (safe-tell reply (RepAttach ref (if (brkres-ok r) (res/Ok (brkres-id r)) (res/Err (brkres-msg r)))))
            (brk-loop (brkres-st r) ln))))
       ((StreamDetach id caller) (brk-loop (on-detach st id caller) ln))
       ((StreamPublish op)
@@ -703,11 +705,13 @@
       ((StreamRevoke ref uid ep rsid abs-exp reply)
        (let ((st1 (on-revoke st uid ep rsid abs-exp)))
          (if (null ln)
-           (progn (send reply (RevokeAck ref)) (brk-loop st1 ln))
+           (progn (safe-tell reply (RevokeAck ref)) (brk-loop st1 ln))
            (brk-loop st1 (fwd-revoke ln (StreamRevoke ref uid ep rsid abs-exp reply))))))
-      ((StreamPrune now-u) (brk-loop (on-prune st now-u) ln))
+      ((StreamPrune now-u)
+       (if (null ln) nil (safe-tell (lanelink-lane ln) (StreamPrune now-u)))
+       (brk-loop (on-prune st now-u) ln))
       ((StreamQuery ref ch id reply)
-       (send reply (RepInfo ref (query-info st ch id)))
+       (safe-tell reply (RepInfo ref (query-info st ch id)))
        (brk-loop st ln))
       ((StreamEnableLive ref lane o reply)
        (if (null ln)
@@ -1082,9 +1086,9 @@
       "R.querySelector('#'+m.t):null;if(a!='remove')f=F(m.h);if(q!=Q+1||!x||!M.hasOwnProperty(a)||!(a=='remove'||f))"
       "return Y(q);a=='remove'?x.remove():x[M[a]](f);Q=q},go=()=>{Z();var g=gn;fetch('/mvc/stream/grant',{method:'POST',"
       "headers:{'Content-Type':'application/json','X-CSRF-Token':T},body:JSON.stringify({channel:H,after_seq:Q})})"
-      ".then(J).then(j=>{if(g!==gn)return;var L=(n,f)=>E.addEventListener(n,f);W=500;E=new EventSource("
+      ".then(J).then(j=>{if(g!==gn)return;var L=(n,f)=>E.addEventListener(n,f);E=new EventSource("
       "'/mvc/stream?grant='+encodeURIComponent(j.grant)+'&channel='+He);L('mvc-op',op);L('mvc-resync',e=>{"
-      "var d=JSON.parse(e.data);if(d.ch===H)Y(+d.min_seq||Q)});L('mvc-revoked',Z);E.onerror=()=>K(go)})"
+      "var d=JSON.parse(e.data);if(d.ch===H)Y(+d.min_seq||Q)});L('mvc-revoked',Z);E.onopen=()=>{W=500};E.onerror=()=>K(go)})"
       ".catch(()=>{if(g===gn)K(go)})};go()})();"))
 
   ;; ---------------------------------------------------------------------------

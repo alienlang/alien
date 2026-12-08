@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-alienfs verify-alienboot verify-alienhal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1237,6 +1237,20 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln
 
+# Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
+# OsNetAccessObligations,AlienOsNetCert}.lean: 0-drift re-extraction from lib/os_net_access.aln, byte-exact
+# certificate freshness, lean -DwarningAsError=true, 100% #print axioms, mutation tests, plus the runtime kernel,
+# URL, AOSN1 codec/validator, and golden-vector checks). FAILS, exit 1, if lean is missing from PATH.
+verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean
+
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1 codec/validator, golden vectors.
+test-aliennet: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln
+
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
 verify-interlock: build/alien-compiler build/alien build/alien-run
@@ -1340,14 +1354,28 @@ ALN_TOOLS_BACKEND ?=
 ALN_TOOL_NAMES := aln_ckpt_tool aln_scorecard_report aln_recsys_runner
 ALN_TOOL_BINS := $(addprefix build/aln/,$(ALN_TOOL_NAMES))
 ALN_TOOL_LIBS := $(wildcard lib/*.aln) lib/ml/math_pure.aln
+# The model server is an ACR HTTP front plus an engine process that links the in-process ML runtime.
+ALN_SERVE_BINS := build/aln/aln_serve_daemon build/aln/aln_serve_engine
+ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/ml/*.aln)
 ALN_TOOLS_RECSYS ?= $(ML_RT_BUILD)/alien-recsys-e2e
 
 .PHONY: build-aln-tools test-aln-tools
-build-aln-tools: $(ALN_TOOL_BINS)
+build-aln-tools: $(ALN_TOOL_BINS) $(ALN_SERVE_BINS)
 
 build/aln/%: tools/aln/%.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_TOOL_LIBS) | build
 	@mkdir -p build/aln
 	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" --bin "$@"
+
+build/aln/aln_serve_daemon: tools/aln/aln_serve_daemon.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_SERVE_LIBS) | build
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") --acr -O2 --lib-dir lib --file "$<" --bin "$@"
+
+# --link-exe links through the host C compiler driver; run the engine with LD_LIBRARY_PATH=$(ML_RT_BUILD).
+build/aln/aln_serve_engine: tools/aln/aln_serve_engine.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_SERVE_LIBS) $(ML_RT_BUILD)/libalien_ml_rt.so | build
+	@command -v cc >/dev/null 2>&1 || { printf '[SKIP] build-aln-tools: cc not found (aln_serve_engine)\n'; exit 1; }
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" \
+		--link-exe "$@" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"
 
 $(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS)
 	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
@@ -1355,7 +1383,7 @@ $(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS
 	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" -lm -ldl -o "$@"
 
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS)
-	sh tools/aln/test_aln_tools.sh build/aln "$(ALN_TOOLS_RECSYS)"
+	sh tools/aln/test_aln_tools.sh build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))"
 
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
@@ -1391,7 +1419,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-alienfs verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

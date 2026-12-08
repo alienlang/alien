@@ -957,36 +957,17 @@
   ;; 5. Client Exchange Helpers (HTTP/1.1, HTTPS + PSK, H2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
-  (def- flatten-resp-headers ((hdrs hp/HttpHeaders) (ks (list str)) (acc (map str str))) -> (map str str)
-    (if (null ks) acc
-      (let* ((k (car ks))
-             (v (get hdrs k))
-             (sv (cond ((stringp v) v)
-                       ((pairp v) (string-join v ", "))
-                       (t ""))))
-        (flatten-resp-headers hdrs (cdr ks) (put acc k sv)))))
+  ;; Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
+  (def- ex-headers-to-map ((hl (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null hl) acc
+      (let* ((k (hp/http-ascii-lower (car (car hl))))
+             (v (cdr (car hl))))
+        (ex-headers-to-map (cdr hl) (put acc k (if (has acc k) (cat (get acc k) ", " v) v))))))
 
-  ;; Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
-  (def- resp-map-to-struct ((m hc/HttpClientResp) (reused bool) (resumed bool)) -> HttpPoolResp
-    (let* ((status (get m ':status))
-           (hdrs0 (get m ':headers))
-           (hdrs (flatten-resp-headers hdrs0 (map-keys hdrs0) (map)))
-           (body (get m ':body)))
-      (make-httppoolresp status hdrs body reused resumed "http/1.1")))
-
-  ;; True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
-  (def- tls-resp-keep-alive-p ((m hc/HttpClientResp) (rest-buf str) (method str)) -> bool
-    (let* ((status (get m ':status))
-           (ver (get m ':version))
-           (hdrs (get m ':headers))
-           (has-cl (has hdrs "content-length"))
-           (has-te (has hdrs "transfer-encoding"))
-           (no-body (or (fx= status 101) (fx= status 204) (fx= status 304)
-                        (equal method "HEAD") (equal method "CONNECT"))))
-      (and (not no-body) (or has-cl has-te) (fx= (len rest-buf) 0)
-           (not (and has-te (equal ver "HTTP/1.0")))
-           (hp/http-should-keep-alive-p ver hdrs))))
+  ;; Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
+  (def- resp-ex-to-struct ((rp hc/HttpRespEx) (reused bool) (resumed bool)) -> HttpPoolResp
+    (make-httppoolresp (hc/httprespex-status rp) (ex-headers-to-map (hc/httprespex-header-list rp) (map))
+      (hc/httprespex-body rp) reused resumed "http/1.1"))
 
   ;; Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
   (def- fresh-ticket-or-empty ((ticket str)) -> str !io
@@ -1061,65 +1042,36 @@
              nil))))))
 
   ;; Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-  ;; Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+  ;; Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
   (def- exchange-http ((fd i64) (host str) (port i64) (method str) (path str)
                        (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (reused bool))
       -> (tuple (? HttpPoolResp) bool bool) !io
-    (let ((w-ms (ms-left deadline-ns)))
-      (if (fx<= w-ms 0)
-        (vec nil nil nil)
-        (let* ((wire (hc/format-http-request-wire host port method path headers body t))
-               (nw (net/acr-tcp-write-opt fd wire w-ms)))
-          (if (or (null nw) (not (fx= nw (len wire))))
-            (vec nil nil (and reused (fx> (ms-left deadline-ns) 5)))
-            (let ((r-ms (ms-left deadline-ns)))
-              (if (fx<= r-ms 0)
-                (vec nil nil nil)
-                (let ((first (net/acr-tcp-read-opt fd 4096 r-ms)))
-                  (cond
-                    ((and (not (null first)) (fx= (len first) 0))
-                     (vec nil nil reused))
-                    ((null first)
-                     (vec nil nil (and reused (fx> (ms-left deadline-ns) 5))))
-                    (t
-                     (let* ((rem2 (ms-left deadline-ns))
-                            (res (hc/read-http-response-cap fd first method (if (fx> rem2 0) rem2 1) 16 cap))
-                            (rm (car res)))
-                       (if (null rm)
-                         (vec nil nil nil)
-                         (vec (resp-map-to-struct rm reused nil) (cdr res) nil)))))))))))))
+    (if (fx<= (ms-left deadline-ns) 0)
+      (vec nil nil nil)
+      (let* ((wire (hc/format-http-request-wire host port method path headers body t))
+             (r (exchange-ex (hp/DlFd fd) wire method deadline-ns 65536 cap))
+             (rp (hc/httpreadex-resp r))
+             (tg (hc/httpreadex-tag r)))
+        (if (not (null rp))
+          (vec (resp-ex-to-struct rp reused nil) (hc/httprespex-keep-alive rp) nil)
+          (vec nil nil (and reused (or (eq tg 'closed) (and (eq tg 'reset0) (fx> (ms-left deadline-ns) 5)))))))))
 
   ;; Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+  ;; Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
   (def- exchange-https ((conn tls/TLSConnection) (host str) (port i64) (method str) (path str)
                         (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (reused bool) (resumed bool))
       -> (tuple (? HttpPoolResp) bool tls/TLSConnection str bool) !io
     (if (fx<= (ms-left deadline-ns) 0)
       (vec nil nil conn "" nil)
       (let* ((wire (hc/format-http-request-wire host port method path headers body t))
-             (c2 (tls/acr-tls-write conn wire)))
-        (if (null c2)
-          (vec nil nil conn "" (and reused (fx> (ms-left deadline-ns) 5)))
-          (let ((r-ms (ms-left deadline-ns)))
-            (if (fx<= r-ms 0)
-              (vec nil nil c2 "" nil)
-              (let ((rd (tls/acr-tls-read c2 r-ms)))
-                (cond
-                  ((null rd)
-                   (vec nil nil c2 "" (and reused (fx> (ms-left deadline-ns) 5))))
-                  ((or (eq (cdr rd) 'eof) (and (stringp (cdr rd)) (fx= (len (cdr rd)) 0)))
-                   (vec nil nil (car rd) (tls/acr-tls-take-ticket (car rd)) reused))
-                  ((not (stringp (cdr rd)))
-                   (vec nil nil (car rd) (tls/acr-tls-take-ticket (car rd)) nil))
-                  (t
-                   (let* ((rem2 (ms-left deadline-ns))
-                          (rr (hc/tls-read-http-response-cap (car rd) (cdr rd) method (if (fx> rem2 0) rem2 1) 16 cap))
-                          (c3 (at rr 3))
-                          (rm (at rr 1))
-                          (tkt (tls/acr-tls-take-ticket c3)))
-                     (if (or (not (eq (at rr 0) 'ok)) (null rm))
-                       (vec nil nil c3 tkt nil)
-                       (let ((ka (and (tls-resp-keep-alive-p rm (at rr 2) method) (fx= (len (tls/acr-tls-read-ahead c3)) 0))))
-                         (vec (resp-map-to-struct rm reused resumed) ka c3 tkt nil)))))))))))))
+             (r (exchange-ex (hp/DlTls conn) wire method deadline-ns 65536 cap))
+             (rp (hc/httpreadex-resp r))
+             (tg (hc/httpreadex-tag r))
+             (c3 (match (hc/httpreadex-src r) ((hp/DlTls c) c) (_ conn)))
+             (tkt (tls/acr-tls-take-ticket c3)))
+        (if (not (null rp))
+          (vec (resp-ex-to-struct rp reused resumed) (hc/httprespex-keep-alive rp) c3 tkt nil)
+          (vec nil nil c3 tkt (and reused (or (eq tg 'closed) (and (eq tg 'reset0) (fx> (ms-left deadline-ns) 5)))))))))
 
   ;; Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
   (def- run-fresh-http ((coord (pid PoolCmd)) (origin str) (host str) (port i64) (method str) (path str)

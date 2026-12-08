@@ -3648,8 +3648,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 226) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..226 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 237) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..237 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -3865,6 +3865,20 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
             errs
         } else {
             cons(concat("invalid reg operand at #", idx.to_string()), errs)
+        }
+    } else if ((op == 235) || (op == 236)) {
+        if (al_truthy(&(xa_proper_list_p(ins))) &&
+            (xa_list_len(ins) == 2) &&
+            al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins))))) {
+            errs
+        } else {
+            cons(concat("invalid rdrand/rdseed operand at #", idx.to_string()), errs)
+        }
+    } else if (((op >= 227) && (op <= 234)) || (op == 237)) {
+        if (al_truthy(&(xa_proper_list_p(ins))) && (xa_list_len(ins) == 1)) {
+            errs
+        } else {
+            cons(concat("unexpected operand on 0-arg ISA op at #", idx.to_string()), errs)
         }
     } else if ((op >= 215) && (op <= 226)) {
         if (al_truthy(&(xa_proper_list_p(ins))) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1015,6 +1015,24 @@ function xavAmirRtDataLblP(lbl: unknown): boolean {
   }
 }
 
+/** Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`). */
+// local
+function xavAmirCheckD4aIsa(ins: unknown, fnName: string, idx: bigint, strictP: boolean, op: bigint, alen: bigint): string | null {
+  if (((op === 235n) || (op === 236n))) {
+    if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
+      return null;
+    } else {
+      return (fnName + "@" + al_str(idx) + ": invalid rdrand/rdseed operand in op " + al_str(op));
+    }
+  } else if (al_truthy(strictP)) {
+    return (fnName + "@" + al_str(idx) + ": forbidden privileged ISA op under --strict-unpriv: " + al_str(op));
+  } else if ((!(alen === 1n))) {
+    return (fnName + "@" + al_str(idx) + ": unexpected operands on 0-arg op " + al_str(op));
+  } else {
+    return null;
+  }
+}
+
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
  * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
@@ -1030,12 +1048,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 226n) ||
+      (op > 237n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..226: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..237: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1376,6 +1394,20 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
           } else {
             return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries);
           }
+        }
+        case 227n:
+        case 228n:
+        case 229n:
+        case 230n:
+        case 231n:
+        case 232n:
+        case 233n:
+        case 234n:
+        case 235n:
+        case 236n:
+        case 237n:
+        {
+          return xavAmirCheckD4aIsa(ins, fnName, idx, strictP, op, alen);
         }
         case 183n:
         {
@@ -2575,7 +2607,7 @@ function xavAmirNhrScanInsts(insts: readonly unknown[], idx: bigint, blkStart: b
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 226n) ||
+      (op > 237n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||

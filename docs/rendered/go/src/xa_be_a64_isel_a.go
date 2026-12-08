@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4178,5 +4178,119 @@ func xaBeA64Tier2DumpEv(afn any, irList any) any {
 	cs := func() any { if (ob > 0) { return xaBeA64T2ScanCalls(irList, 0, nil, nil) }; return nil }()
 	afnSec := alCat("(air-fn ", alCat(xaIrSexpEsc(xaAirFnName(afn)), ") "))
 	return alCat(afnSec, xaBeT2FmtSection(afn, tgt, ob, ec, cs))
+}
+
+// Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+// local
+func xaBeA64IsaDstXloc(dsts any, i any, locMap any, vmap any, fr any) any {
+	return xaBeA64VregLoc(xaAirVDstName(nth(i, dsts)), locMap, vmap, fr)
+}
+
+// Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+// local
+func xaBeA64LowerIsaSmccc(op any, dsts any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	d0 := xaBeA64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+	d1 := xaBeA64IsaDstXloc(dsts, 1, locMap, vmap, fr)
+	d2 := xaBeA64IsaDstXloc(dsts, 2, locMap, vmap, fr)
+	d3 := xaBeA64IsaDstXloc(dsts, 3, locMap, vmap, fr)
+	t0 := xaBeA64FrTmp0(fr)
+	t1 := xaBeA64FrTmp1(fr)
+	t2 := xaBeA64FrTmp2(fr)
+	t3 := xaBeA64FrTmp3(fr)
+	__th_1 := st
+	__th_2 := xaBeA64LoadOpGpr(nth(0, args), 16, locMap, vmap, fr, nil, dataMap, __th_1)
+	__th_3 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, t0, 17, __th_2)
+	__th_4 := xaBeA64LoadOpGpr(nth(1, args), 16, locMap, vmap, fr, nil, dataMap, __th_3)
+	__th_5 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, t1, 17, __th_4)
+	__th_6 := xaBeA64LoadOpGpr(nth(2, args), 16, locMap, vmap, fr, nil, dataMap, __th_5)
+	__th_7 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, t2, 17, __th_6)
+	__th_8 := xaBeA64LoadOpGpr(nth(3, args), 16, locMap, vmap, fr, nil, dataMap, __th_7)
+	__th_9 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, t3, 17, __th_8)
+	__th_10 := xaBeA64EmitLoadOff(alSym("x"), 0, 29, t0, 17, __th_9)
+	__th_11 := xaBeA64EmitLoadOff(alSym("x"), 1, 29, t1, 17, __th_10)
+	__th_12 := xaBeA64EmitLoadOff(alSym("x"), 2, 29, t2, 17, __th_11)
+	__th_13 := xaBeA64EmitLoadOff(alSym("x"), 3, 29, t3, 17, __th_12)
+	__th_14 := xaBeA64Emit([]any{op, 0}, __th_13)
+	__th_15 := xaBeA64EmitStoreOff(alSym("x"), 0, 29, t0, 17, __th_14)
+	__th_16 := xaBeA64EmitStoreOff(alSym("x"), 1, 29, t1, 17, __th_15)
+	__th_17 := xaBeA64EmitStoreOff(alSym("x"), 2, 29, t2, 17, __th_16)
+	__th_18 := xaBeA64EmitStoreOff(alSym("x"), 3, 29, t3, 17, __th_17)
+	__th_19 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, t0, 17, __th_18)
+	__th_20 := xaBeA64StoreGpr(d0, 16, __th_19)
+	__th_21 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, t1, 17, __th_20)
+	__th_22 := xaBeA64StoreGpr(d1, 16, __th_21)
+	__th_23 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, t2, 17, __th_22)
+	__th_24 := xaBeA64StoreGpr(d2, 16, __th_23)
+	__th_25 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, t3, 17, __th_24)
+	return xaBeA64StoreGpr(d3, 16, __th_25)
+}
+
+// Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+// cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+func xaBeA64LowerIsa(ins any, dsts any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	attrs := xaAirInstAttrs(ins)
+	ka := xaAirVGetAttr(attrs, "isa")
+	kind := func() any { if ((!(ka == nil)) && stringp(alTail(ka))) { return alTail(ka) }; return "" }()
+	if alEqual(kind, "a64-mrs") {
+		sa := xaAirVGetAttr(attrs, "sysreg")
+		sname := func() any { if ((!(sa == nil)) && stringp(alTail(sa))) { return alTail(sa) }; return "" }()
+		sinfo := xaAirA64SysregInfo(sname)
+		_ok := func() any { if ((!(sinfo == nil)) && (!(alEqual(nth(1, sinfo), "wo")))) { return true }; return func() any { panic(alCat("xa_be_a64: disallowed mrs sysreg ", sname)) }() }()
+		d0 := xaBeA64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("mrs-sysreg"), 16, nth(0, sinfo)}, __th_1)
+		return xaBeA64StoreGpr(d0, 16, __th_2)
+	} else if alEqual(kind, "a64-msr") {
+		sa := xaAirVGetAttr(attrs, "sysreg")
+		sname := func() any { if ((!(sa == nil)) && stringp(alTail(sa))) { return alTail(sa) }; return "" }()
+		sinfo := xaAirA64SysregInfo(sname)
+		_ok := func() any { if ((!(sinfo == nil)) && (!(alEqual(nth(1, sinfo), "ro")))) { return true }; return func() any { panic(alCat("xa_be_a64: disallowed msr sysreg ", sname)) }() }()
+		__th_1 := st
+		__th_2 := xaBeA64LoadOpGpr(nth(0, args), 16, locMap, vmap, fr, nil, dataMap, __th_1)
+		return xaBeA64Emit([]any{alSym("msr-sysreg"), 16, nth(0, sinfo)}, __th_2)
+	} else if (alEqual(kind, "a64-rndr") || alEqual(kind, "a64-rndrrs")) {
+		d0 := xaBeA64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		d1 := xaBeA64IsaDstXloc(dsts, 1, locMap, vmap, fr)
+		enc := func() any { if alEqual(kind, "a64-rndr") { return 22816 }; return 22817 }()
+		__th_1 := st
+		__th_2 := xaBeA64Emit([]any{alSym("mrs-sysreg"), 16, enc}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("cset"), 17, "ne"}, __th_2)
+		__th_4 := xaBeA64StoreGpr(d0, 16, __th_3)
+		return xaBeA64StoreGpr(d1, 17, __th_4)
+	} else if alEqual(kind, "a64-hvc0") {
+		return xaBeA64LowerIsaSmccc(alSym("hvc"), dsts, args, locMap, vmap, fr, dataMap, st)
+	} else if alEqual(kind, "a64-smc0") {
+		return xaBeA64LowerIsaSmccc(alSym("smc"), dsts, args, locMap, vmap, fr, dataMap, st)
+	} else if alEqual(kind, "a64-wfi") {
+		return xaBeA64Emit([]any{alSym("wfi")}, st)
+	} else if alEqual(kind, "a64-dsb-sy") {
+		return xaBeA64Emit([]any{alSym("dsb-sy")}, st)
+	} else if alEqual(kind, "a64-dsb-ish") {
+		return xaBeA64Emit([]any{alSym("dsb-ish")}, st)
+	} else if alEqual(kind, "a64-dsb-ishst") {
+		return xaBeA64Emit([]any{alSym("dsb-ishst")}, st)
+	} else if alEqual(kind, "a64-isb") {
+		return xaBeA64Emit([]any{alSym("isb")}, st)
+	} else if (alEqual(kind, "a64-dc-cvac") ||
+		alEqual(kind, "a64-dc-civac") ||
+		alEqual(kind, "a64-dc-ivac") ||
+		alEqual(kind, "a64-ic-ivau")) {
+		mop := func() any {
+			if alEqual(kind, "a64-dc-cvac") {
+				return alSym("dc-cvac")
+			} else if alEqual(kind, "a64-dc-civac") {
+				return alSym("dc-civac")
+			} else if alEqual(kind, "a64-dc-ivac") {
+				return alSym("dc-ivac")
+			} else {
+				return alSym("ic-ivau")
+			}
+		}()
+		__th_1 := st
+		__th_2 := xaBeA64LoadOpGpr(nth(0, args), 16, locMap, vmap, fr, nil, dataMap, __th_1)
+		return xaBeA64Emit([]any{mop, 16}, __th_2)
+	} else {
+		panic(alCat("xa_be_a64: unsupported or wrong-arch l.isa kind: ", kind))
+	}
 }
 

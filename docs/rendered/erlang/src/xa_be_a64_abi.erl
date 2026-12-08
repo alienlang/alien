@@ -2861,9 +2861,26 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                                     false -> xa_be_a64_mir_build_defs_loop(DefVids, 0, VrepM, true, nil, 0, nil, nil, 0, 0, nil, nil)
                                 end,
                                 xa_air_ra_mk_minst(Opstr, Uses_3, Defs_2, ["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0);
-                                false -> Uses_4 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
-                                Defs_3 = xa_be_a64_mir_plain_defs(DefVids, VrepM),
-                                xa_air_ra_mk_minst(Opstr, Uses_4, Defs_3, nil, 0)
+                                false -> case ((C2 =:= 105) andalso (Opstr =:= "l.isa")) of
+                                    true -> Ka = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "isa"),
+                                    Kind = case ((not (Ka =:= nil orelse Ka =:= [])) andalso is_list(al_cdr(Ka))) of
+                                        true -> al_cdr(Ka);
+                                        false -> ""
+                                    end,
+                                    Clobbers_2 = case ((Kind =:= "a64-hvc0") orelse (Kind =:= "a64-smc0")) of
+                                        true -> al_cons("flags", AllCallerClobs);
+                                        false -> case ((Kind =:= "a64-rndr") orelse (Kind =:= "a64-rndrrs")) of
+                                            true -> ["flags"];
+                                            false -> nil
+                                        end
+                                    end,
+                                    Uses_4 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
+                                    Defs_3 = xa_be_a64_mir_plain_defs(DefVids, VrepM),
+                                    xa_air_ra_mk_minst(Opstr, Uses_4, Defs_3, Clobbers_2, 0);
+                                    false -> Uses_5 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
+                                    Defs_4 = xa_be_a64_mir_plain_defs(DefVids, VrepM),
+                                    xa_air_ra_mk_minst(Opstr, Uses_5, Defs_4, nil, 0)
+                                end
                             end
                         end
                     end
@@ -2872,32 +2889,32 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
         end;
         false -> case ((C0 =:= 118) orelse
             ((C0 =:= 104) andalso ((Opstr =:= "h.const") orelse (Opstr =:= "h.refine")))) of
-            true -> Uses_5 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
-            Defs_4 = xa_be_a64_mir_plain_defs(DefVids, VrepM),
-            xa_air_ra_mk_minst(Opstr, Uses_5, Defs_4, nil, 0);
+            true -> Uses_6 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
+            Defs_5 = xa_be_a64_mir_plain_defs(DefVids, VrepM),
+            xa_air_ra_mk_minst(Opstr, Uses_6, Defs_5, nil, 0);
             false -> case ((C0 =:= 99) andalso (Opstr =:= "call.ext")) of
                 true -> Cargs = case ((is_list(RawArgs) andalso RawArgs =/= []) andalso al_pairp(al_cdr(RawArgs))) of
                     true -> al_cdr(al_cdr(RawArgs));
                     false -> nil
                 end,
-                Uses_6 = xa_be_a64_mir_add_uses_nofixed(Cargs, Vmap, VrepM, nil),
-                Defs_5 = case (DefVids =:= nil orelse DefVids =:= []) of
+                Uses_7 = xa_be_a64_mir_add_uses_nofixed(Cargs, Vmap, VrepM, nil),
+                Defs_6 = case (DefVids =:= nil orelse DefVids =:= []) of
                     true -> nil;
                     false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, true, nil, 0, 0, nil, nil)
                 end,
                 Clobs = xa_append_fast(AllCallerClobs, xa_air_ra_tgt_root(Target)),
-                xa_air_ra_mk_minst(Opstr, Uses_6, Defs_5, Clobs, 3);
+                xa_air_ra_mk_minst(Opstr, Uses_7, Defs_6, Clobs, 3);
                 false -> case ((C0 =:= 99) andalso (Opstr =:= "call.ext.raw")) of
                     true -> Cargs_1 = case ((is_list(RawArgs) andalso RawArgs =/= []) andalso al_pairp(al_cdr(RawArgs))) of
                         true -> al_cdr(al_cdr(RawArgs));
                         false -> nil
                     end,
-                    Uses_7 = xa_be_a64_mir_add_uses_nofixed(Cargs_1, Vmap, VrepM, nil),
-                    Defs_6 = case (DefVids =:= nil orelse DefVids =:= []) of
+                    Uses_8 = xa_be_a64_mir_add_uses_nofixed(Cargs_1, Vmap, VrepM, nil),
+                    Defs_7 = case (DefVids =:= nil orelse DefVids =:= []) of
                         true -> nil;
                         false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, true, nil, 0, 0, nil, nil)
                     end,
-                    xa_air_ra_mk_minst(Opstr, Uses_7, Defs_6, AllCallerClobs, 2);
+                    xa_air_ra_mk_minst(Opstr, Uses_8, Defs_7, AllCallerClobs, 2);
                     false -> Attrs = xa_air_inst_attrs(Ins),
                     CallP = case (C0 =:= 99) of
                         true ->
@@ -2979,7 +2996,7 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                         true -> (F6 bor 128);
                         false -> F6
                     end,
-                    Clobbers_2 = case (al_truthy(CallP) orelse
+                    Clobbers_3 = case (al_truthy(CallP) orelse
                         al_truthy(ArenaExitP) orelse
                         al_truthy(SafepointP) orelse
                         al_truthy(ArenaEnterP)) of
@@ -3004,17 +3021,17 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                             ((not al_truthy(CloCallP)) andalso (not al_truthy(VarRtP)));
                         false -> nil
                     end,
-                    Uses_8 = case al_truthy(FixedCallP) of
+                    Uses_9 = case al_truthy(FixedCallP) of
                         true ->
                             Ucfg = xa_be_a64_mir_mk_use_cfg(Opstr, Target, true, nil, Lay),
                             xa_be_a64_mir_add_uses_raw(RawArgs, 0, Vmap, VrepM, Ucfg, 0, 0, nil, nil);
                         false -> xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil)
                     end,
-                    Defs_7 = case (DefVids =:= nil orelse DefVids =:= []) of
+                    Defs_8 = case (DefVids =:= nil orelse DefVids =:= []) of
                         true -> nil;
                         false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, CallP, nil, 0, 0, nil, Lay)
                     end,
-                    xa_air_ra_mk_minst(Opstr, Uses_8, Defs_7, Clobbers_2, Flags)
+                    xa_air_ra_mk_minst(Opstr, Uses_9, Defs_8, Clobbers_3, Flags)
                 end
             end
         end

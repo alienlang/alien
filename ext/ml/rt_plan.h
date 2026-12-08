@@ -31,6 +31,7 @@ typedef enum {
     POP_CONCAT2,
     POP_GEMM,
     POP_BMM,
+    POP_BMM_EX,
     POP_REDUCE_AXIS,
     POP_GATHER,
     POP_SCATTER_ADD,
@@ -1657,6 +1658,41 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         op->kind = POP_BMM;
         return true;
     }
+    if (strcmp(v, "BMM_EX") == 0) {
+        AlienArg alpha_arg;
+        if (!rt_bmm_ex_parse(toks, ntoks, op->dims, &op->dtype, &alpha_arg) ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan BMM_EX");
+            return false;
+        }
+        int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
+        size_t out_bytes = 0;
+        if ((op->dtype != DT_F32 && op->dtype != DT_BF16 && op->dtype != DT_F16) ||
+            op->dims[0] < 0 || op->dims[1] < 0 || op->dims[2] < 0 || op->dims[3] < 0 ||
+            op->dims[0] > INT_MAX || op->dims[1] > INT_MAX ||
+            op->dims[2] > INT_MAX || op->dims[3] > INT_MAX ||
+            __builtin_mul_overflow(op->dims[1], op->dims[3], &mk) ||
+            __builtin_mul_overflow(op->dims[0], mk, &bmk) ||
+            __builtin_mul_overflow(op->dims[3], op->dims[2], &kn) ||
+            __builtin_mul_overflow(op->dims[0], kn, &bkn) ||
+            __builtin_mul_overflow(op->dims[1], op->dims[2], &mn) ||
+            __builtin_mul_overflow(op->dims[0], mn, &bmn) ||
+            __builtin_mul_overflow((size_t)bmn, rt_dtype_size(op->dtype), &out_bytes) ||
+            out_bytes > RT_MAX_SLOT_BYTES ||
+            (op->dims[4] != 0 && op->dims[4] != 1) || (op->dims[5] != 0 && op->dims[5] != 1) ||
+            !isfinite(alpha_arg.val.f32)) {
+            snprintf(errbuf, errsz, "bad plan BMM_EX: invalid dims, transpose flags, out_dtype, or alpha");
+            return false;
+        }
+        if (st && st->is_cuda && !(op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch)))) {
+            snprintf(errbuf, errsz, "plan BMM_EX scratch allocation failed");
+            return false;
+        }
+        op->kind = POP_BMM_EX;
+        op->scalar = alpha_arg;
+        return true;
+    }
     if (strcmp(v, "REDUCE_AXIS") == 0) {
         if (ntoks != 6 || strlen(toks[1]) >= sizeof(op->sub_op) ||
             !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
@@ -2937,6 +2973,27 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             return rt_gemm2_bmm_op(st, sa, sb, op->dims[0], op->dims[1], op->dims[2], op->dims[3],
                                    op->dims[4] != 0, op->dims[5] != 0, out_h, errcode, errbuf, errsz);
         }
+        case POP_BMM_EX: {
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            if (!sa || !sb) {
+                strcpy(errcode, "ERR_STALE_HANDLE");
+                snprintf(errbuf, errsz, "stale handle");
+                return false;
+            }
+            if (st->is_cuda) {
+                return rt_cuda_op_bmm_ex(st, sa, sb,
+                                         op->dims[0], op->dims[1], op->dims[2], op->dims[3],
+                                         op->dims[4] != 0, op->dims[5] != 0,
+                                         op->dtype, op->scalar.val.f32, op->dscratch,
+                                         out_h, errcode, errbuf, errsz);
+            }
+            return rt_op_bmm_ex(st, sa, sb,
+                                op->dims[0], op->dims[1], op->dims[2], op->dims[3],
+                                op->dims[4] != 0, op->dims[5] != 0,
+                                op->dtype, op->scalar.val.f32,
+                                out_h, errcode, errbuf, errsz);
+        }
         case POP_REDUCE_AXIS: {
             RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
 
@@ -4169,6 +4226,7 @@ cg_replay_fail:
                 k == POP_GEMM_EPI || k == POP_PADDED_TO_JAGGED || k == POP_LT_GEMM) {
                 need_plan_recsys = true;
             }
+            if (k == POP_BMM_EX) (void)rt_cuda_cast_ensure(st);
         }
         if (need_plan_ops) {
             char ec[64] = {0}, eb[256] = {0};

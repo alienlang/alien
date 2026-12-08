@@ -28,10 +28,14 @@ On x86-64 and AArch64, typed leaves can access a caller-supplied device mapping 
 
 | Operation | Result or value |
 |---|---|
-| `(mmio-load-u32 regs off)` | Zero-extended `i64` |
-| `(mmio-load-u64 regs off)` | Raw `i64` bit pattern |
-| `(mmio-put-u32! regs off val)` | Store unsigned `0..4294967295` |
-| `(mmio-put-u64! regs off val)` | Store any `i64` bit pattern |
+| `(mmio-load-u8 regs off)` | Zero-extended `i64` (`0..255`, 1-byte access) |
+| `(mmio-load-u16 regs off)` | Zero-extended `i64` (`0..65535`, 2-byte aligned) |
+| `(mmio-load-u32 regs off)` | Zero-extended `i64` (`0..4294967295`, 4-byte aligned) |
+| `(mmio-load-u64 regs off)` | Raw `i64` bit pattern (8-byte aligned) |
+| `(mmio-put-u8! regs off val)` | Store unsigned `0..255` (1-byte volatile store) |
+| `(mmio-put-u16! regs off val)` | Store unsigned `0..65535` (2-byte aligned volatile store) |
+| `(mmio-put-u32! regs off val)` | Store unsigned `0..4294967295` (4-byte aligned volatile store) |
+| `(mmio-put-u64! regs off val)` | Store any `i64` bit pattern (8-byte aligned volatile store) |
 
 Loads accept `(slice u8)` or `(slice u8 mut)`; writes require `(slice u8 mut)`. Offsets and lengths are **bytes**. Both the mapping base and `off` must be multiples of the register width, and `len >= width` and `0 <= off <= len - width` must hold. Misalignment, an out-of-range offset, or an out-of-range `u32` value traps with `bounds` before that register is touched. For example, offset 4 is aligned for a 32-bit register but not a 64-bit register. A valid access emits one little-endian, exact-width volatile operation (`l.load.vol` or `l.store.vol`), even if its result is ignored or the same register was just accessed. The compiler cannot merge, eliminate, or hoist the access. Volatility does not itself provide hardware ordering or make an access an atomic read-modify-write.
 
@@ -75,6 +79,46 @@ Interrupt-safe leaves declare `(attrs isr)` directly after `-> i64`:
 - On the normal, non-trapping path on both x86-64 and AArch64, `(attrs isr)` leaves emit zero red-zone dependency, preserve all clobbered general-purpose registers (every GPR except the return register `rax`/`x0`, never touching platform register `x18` on AArch64), and use only integer ALU instructions (zero FP/SIMD on the normal path; bounds or alignment traps still transfer to the non-returning `rt_prim_oob` runtime trap).
 - Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_atomics_test.aln`](../tests/run_alien_s_s2_atomics_test.aln), covering alignment/OOB traps, 4-thread spinlock/xadd contention, GPR preservation, `popcnt-swar` parity, disassembly hygiene, and `alien-ir-verify --strict-unpriv`.
 
+## Privileged and ISA Intrinsics (D4a)
+
+Typed Alien-S provides architecture-gated privileged and hardware ISA intrinsics for freestanding OS kernels and hardware abstraction layers. Every intrinsic lowers to the single privileged AIR-L opcode `l.isa` (`eff = read|write|sync`, `flags = mem-ordered|volatile|privileged`, zero GC safepoints), propagates synchronization effects across `call-leaf`, is excluded from constant loop unrolling, and fails closed on non-privileged AIR modules, wrong-architecture targets, and `wasm32`.
+
+Multi-result intrinsics are bound with `(let-mv ((name1 i64) ...) <mv-intrinsic> body...)`, binding all outputs in parallel as `i64` locals.
+
+### x86-64 Intrinsics
+
+- **Port I/O** (`port` in `dx`, low 16 bits; reads zero-extend to `i64`):
+  - `(x64-in8 port)` -> `i64` (`in al, dx`), `(x64-in16 port)` -> `i64` (`in ax, dx`), `(x64-in32 port)` -> `i64` (`in eax, dx`).
+  - `(x64-out8! port val)` (`out dx, al`), `(x64-out16! port val)` (`out dx, ax`), `(x64-out32! port val)` (`out dx, eax`).
+- **Model-Specific Registers**:
+  - `(x64-rdmsr msr)` -> `i64` (`rdmsr`, returning `(edx << 32) | eax`).
+  - `(x64-wrmsr! msr val)` (`wrmsr`, writing `eax = low32(val)`, `edx = high32(val)`).
+- **Timestamp Counter & Halt**:
+  - `(x64-rdtsc)` -> `i64` (`rdtsc`, returning `(edx << 32) | eax`).
+  - `(x64-hlt)` (`hlt`).
+- **CPUID** (preserves caller `rbx`):
+  - `(let-mv ((eax i64) (ebx i64) (ecx i64) (edx i64)) (x64-cpuid leaf subleaf) ...)` (all four outputs zero-extended 32-bit values).
+- **Hardware RNG with Carry Flag**:
+  - `(let-mv ((val i64) (ok i64)) (x64-rdrand) ...)` and `(let-mv ((val i64) (ok i64)) (x64-rdseed) ...)`: `ok` is `1` when `CF = 1` (valid entropy) and `0` when `CF = 0` (retry required; `val` is guaranteed `0` when `ok = 0`).
+
+### AArch64 Intrinsics
+
+- **Allowlisted System Registers** (`(a64-mrs REG)` -> `i64` and `(a64-msr! REG val)`): compile-time and AIR-verifier fail-closed allowlist (case-insensitive symbol/name matching; any unlisted register or invalid read/write direction is rejected):
+  - **Read-only (`mrs` only)**: `CNTVCT_EL0`, `CNTFRQ_EL0`, `MPIDR_EL1`, `ID_AA64ISAR0_EL1`, `RNDR`, `RNDRRS`, `ICC_IAR0_EL1`, `ICC_IAR1_EL1`, `ICC_HPPIR0_EL1`, `ICC_HPPIR1_EL1`, `ICC_RPR_EL1`.
+  - **Write-only (`msr` only)**: `ICC_EOIR0_EL1`, `ICC_EOIR1_EL1`, `ICC_DIR_EL1`, `ICC_SGI1R_EL1`, `ICC_ASGI1R_EL1`, `ICC_SGI0R_EL1`.
+  - **Read-write (`mrs` and `msr`)**: `CNTV_CTL_EL0`, `CNTV_CVAL_EL0`, `CNTV_TVAL_EL0`, `ICC_PMR_EL1`, `ICC_BPR0_EL1`, `ICC_BPR1_EL1`, `ICC_CTLR_EL1`, `ICC_SRE_EL1`, `ICC_IGRPEN0_EL1`, `ICC_IGRPEN1_EL1`.
+- **Hardware RNG with Validity Flag**:
+  - `(let-mv ((val i64) (ok i64)) (a64-rndr) ...)` and `(let-mv ((val i64) (ok i64)) (a64-rndrrs) ...)`: reads `RNDR`/`RNDRRS` and sets `ok = 1` when `Z = 0` (valid) or `ok = 0` when `Z = 1` (`val = 0`).
+- **Hypervisor and Secure Monitor Calls (SMCCC `x0..x3` -> `x0..x3`)**:
+  - `(let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-hvc0 a0 a1 a2 a3) ...)` (`hvc #0`).
+  - `(let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-smc0 a0 a1 a2 a3) ...)` (`smc #0`).
+- **Wait, Cache Maintenance by VA, and Explicit Barriers**:
+  - `(a64-wfi)` (`wfi`).
+  - `(a64-dc-cvac addr)` (`dc cvac`), `(a64-dc-civac addr)` (`dc civac`), `(a64-dc-ivac addr)` (`dc ivac`), `(a64-ic-ivau addr)` (`ic ivau`).
+  - `(a64-dsb-sy)` (`dsb sy`), `(a64-dsb-ish)` (`dsb ish`), `(a64-dsb-ishst)` (`dsb ishst`), `(a64-isb)` (`isb`).
+
+Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_mmio_test.aln`](../tests/run_alien_s_s2_mmio_test.aln).
+
 ## How Alien builds with it
 
 ```text
@@ -83,7 +127,7 @@ Alien source → AIR-H ─── legalize ──┐
 Typed Alien-S → runtime `routine` ──┘
 ```
 
-[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L2159) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
+[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L2189) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
 
 Typed Alien-S runtime leaves:
 

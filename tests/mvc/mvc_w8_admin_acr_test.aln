@@ -143,6 +143,27 @@
   (:step-up :none)
   (:table Tag (:list slug) (:edit slug) (:tenant-col ws)))
 
+;; Revoke the already-verified session in the guard, before the mutation reaches the Writer.
+(def revoke-in-guard ((svc app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (!io !actors)
+  (if (not (equal (wt/req-header-get (mvc/mvcctx-req ctx) "x-test-guard") "revoke")) (mvc/mvc-continue ctx)
+    (let ((s (mvc/mvcctx-session ctx)))
+      (match (mdl/repo-revoke-sid! (app/mvcservices-repo svc) (mvc/sessiondata-uid s) (mvc/sessiondata-sid s) (mvc/sessiondata-abs-exp s))
+        ((res/Ok _) (mvc/mvc-continue ctx))
+        ((res/Err _) (mvc/mvc-halt (ctrl/render-status 500 "failed to revoke fixture session")))))))
+
+;; A mutable console with no step-up, but with the same mandatory SID fence as the primary console.
+(adm/defadmin NoStepAdmin
+  (:deps (d AppDeps))
+  (:services appdeps-svc)
+  (:base "/admin-none")
+  (:role operator)
+  (:before require-login)
+  (:guard revoke-in-guard)
+  (:tenant app-scope)
+  (:audit-table-id 90)
+  (:step-up :none)
+  (:table Doc (:list title) (:edit title) (:tenant-col ws)))
+
 ;; Home page exposing the CSRF token.
 (def home ((_d AppDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp
   (ctrl/render-page ctx (html/html-sb-finish (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))))
@@ -162,6 +183,7 @@
   (:effects !io !actors)
   (:get "/" home)
   (:post "/login" login)
+  (:put "/admin-none/:table/:id<i64>" (NoStepAdmin update))
   (:scope "/admin"
     (:get "/" (AppAdmin index) :as admin-home)
     (:get "/_audit" (AppAdmin audit))
@@ -572,6 +594,16 @@
     (st-is "caller-keyed PUT without a step-up marker 403 before 405" ro 403)
     (st-is "PUT /admin/doc/0 with a step-up marker 404" (put-form h op "/admin/doc/0" "" nil nil) 404)))
 
+;; A no-step-up write must fail atomically when the guard revokes the acting SID after controller verification.
+(def- test-no-step-sid-pin ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((pk (put-doc repo 1 "before" (sentinel))) (op (login-as h 10)) (before (audit-count repo))
+         (path (cat "/admin-none/doc/" (str pk))) (tag (im 40 pk 1)) (fields (list (cons "u-title" "after")))
+         (r (put-form h op path tag fields (list (cons "X-Test-Guard" "revoke")))))
+    (st-is "no-step-up mutation refuses a SID revoked in its guard" r 403)
+    (chk "revoked request wrote no audit row" (fx= before (audit-count repo)))
+    (chk "revoked request left the target unchanged" (equal (doc-title (doc-of repo pk)) "before"))
+    (st-is "valid no-step-up mutation redirects" (put-form h (login-as h 10) path tag fields nil) 303)))
+
 ;; Caller-keyed tables are listed and shown read-only; edit form, PUT and DELETE answer 405 with a fixed body.
 (def- test-caller-keyed ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((_w (wr repo (list (mdl/OpPutRow (invite-table-id) (invite->dbrow (make-invite 5001 1 "a@example.org" 1700000000 1)) 0))))
@@ -766,6 +798,7 @@
     (test-global h repo)
     (test-caller-keyed h repo)
     (test-stepup-first h repo)
+    (test-no-step-sid-pin h repo)
     (test-pages h repo)
     (test-audit h repo)
     (test-noninterference h repo)

@@ -230,15 +230,15 @@ xav_a64_neg_priv_cases() ->
         ],
         [
             "a64-neg-priv-hvc",
-            nil,
+            true,
             xav_a64_dump("xfn_a64n2", [[lbl, "xfn_a64n2"], [hvc, 0], [ret]]),
-            "forbidden privileged/system instruction: hvc"
+            "forbidden privileged/system instruction under --strict-unpriv: hvc"
         ],
         [
             "a64-neg-priv-smc",
-            nil,
+            true,
             xav_a64_dump("xfn_a64n3", [[lbl, "xfn_a64n3"], [smc, 0], [ret]]),
-            "forbidden privileged/system instruction: smc"
+            "forbidden privileged/system instruction under --strict-unpriv: smc"
         ],
         [
             "a64-neg-priv-msr-tpidr",
@@ -292,6 +292,24 @@ xav_a64_neg_priv_cases() ->
                 ]
             ),
             "unvalidated indirect call blr x0"
+        ],
+        [
+            "a64-neg-d4a-mrs-disallowed-sysreg",
+            nil,
+            xav_a64_dump("xfn_a64n11", [[lbl, "xfn_a64n11"], ['mrs-sysreg', 0, 16512], [ret]]),
+            "disallowed mrs-sysreg encoding: 16512"
+        ],
+        [
+            "a64-neg-d4a-msr-readonly-sysreg",
+            nil,
+            xav_a64_dump("xfn_a64n12", [[lbl, "xfn_a64n12"], ['msr-sysreg', 0, 22816], [ret]]),
+            "disallowed msr-sysreg encoding: 22816"
+        ],
+        [
+            "a64-neg-d4a-msr-from-x28",
+            nil,
+            xav_a64_dump("xfn_a64n13", [[lbl, "xfn_a64n13"], ['msr-sysreg', 28, 24345], [ret]]),
+            "forbidden msr-sysreg from x28"
         ]
     ].
 
@@ -880,9 +898,9 @@ xav_a64_neg_hardening_cases() ->
         ],
         [
             "a64-neg-m3-dc-civac",
-            nil,
+            true,
             xav_a64_dump("xfn_a64m3g", [[lbl, "xfn_a64m3g"], ['dc-civac', 0], [ret]]),
-            "forbidden privileged/system instruction: dc-civac"
+            "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
         ],
         [
             "a64-neg-m3-mrs-cntvct",

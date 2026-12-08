@@ -1951,6 +1951,38 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_gemm2_bmm_op(st, sa, sb, B, M, N, K, ta != 0, tb != 0,
                                out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "BMM_EX") == 0) {
+        int64_t dims[6];
+        RtDtype out_dt;
+        AlienArg alpha_arg;
+        if (!rt_bmm_ex_parse(toks, ntoks, dims, &out_dt, &alpha_arg)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "expected BMM_EX A B batch M N K [ta tb] out_dtype [alpha]");
+            return false;
+        }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        int64_t B = dims[0], M = dims[1], N = dims[2], K = dims[3], ta = dims[4], tb = dims[5];
+        if ((ta != 0 && ta != 1) || (tb != 0 && tb != 1) || !isfinite(alpha_arg.val.f32)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "BMM_EX requires 0/1 transpose flags and finite alpha");
+            return false;
+        }
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sb = rt_lookup_handle(st, hb);
+        if (!sa || !sb) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "stale handle");
+            return false;
+        }
+        if (st->is_cuda || sa->is_cuda || sb->is_cuda) {
+            return rt_cuda_op_bmm_ex(st, sa, sb, B, M, N, K, ta != 0, tb != 0, out_dt, alpha_arg.val.f32,
+                                     NULL, out_h, errcode, errbuf, errsz);
+        }
+        return rt_op_bmm_ex(st, sa, sb, B, M, N, K, ta != 0, tb != 0, out_dt, alpha_arg.val.f32,
+                            out_h, errcode, errbuf, errsz);
+    }
     if (strcmp(verb, "REDUCE_AXIS") == 0) {
         if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "REDUCE_AXIS expects 5 args"); return false; }
         uint64_t h = 0;
@@ -2733,7 +2765,7 @@ static bool is_compute_verb(const char *v) {
             return strcmp(v, "ALLOC") == 0 || strcmp(v, "ARANGE") == 0 ||
                    strcmp(v, "ARGSORT") == 0;
         case 'B':
-            return strcmp(v, "BMM") == 0 || strcmp(v, "BUCKETIZE") == 0;
+            return strcmp(v, "BMM") == 0 || strcmp(v, "BMM_EX") == 0 || strcmp(v, "BUCKETIZE") == 0;
         case 'C':
             return strcmp(v, "COPY_STRIDED") == 0 || strcmp(v, "CAST") == 0 ||
                    strcmp(v, "CONCAT2") == 0 ||

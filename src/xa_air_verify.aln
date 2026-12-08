@@ -1572,7 +1572,8 @@
       (equal opstr "l.hl.set")
       (equal opstr "l.sym.addr")
       (equal opstr "l.alloca")
-      (equal opstr "l.icache.flush")))
+      (equal opstr "l.icache.flush")
+      (equal opstr "l.isa")))
 
 ;; Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 (def xa-air-v-check-inst-typing-misc (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1648,6 +1649,7 @@
                     e1 (xa-air-v-push-err e1 fn-name blk-name src "l.icache.flush arg0 must have type i64"))))
          (if (and (not (null t1)) (xa-air-v-type-is-p t1 "i64"))
            e2 (xa-air-v-push-err e2 fn-name blk-name src "l.icache.flush arg1 must have type i64"))))
+      ((equal opstr "l.isa") (xa-air-v-check-isa-inst inst valtbl fn-name blk-name errs))
       (t errs))))
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-sys.

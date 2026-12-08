@@ -17,7 +17,7 @@
     GrpcInput grpc-input-empty grpc-input-pending-p grpc-feed-frames grpc-msgs-bytes
     MsgQueue make-msgqueue msgqueue-front msgqueue-back msgqueue-count msgqueue-bytes
     mq-empty mq-empty-p mq-push-one mq-push-list mq-pop mq-peek mq-to-list
-    mq-pressure-bytes mq-max-queued-msgs
+    mq-pressure-bytes mq-max-queued-msgs grpc-max-conn-buf grpc-in-buffered grpc-buf-sub
     grpc-tls-link grpc-h2-tls-transport grpc-h2-start-tls grpc-h2-connect-tls grpc-h2-tls-rekey
     grpc-status-name-impl grpc-code-impl gs-decode-frame-impl gs-write-loop-impl tls-opts-ok-impl gs-hs-ms-impl
     GrpcResponse make-grpcresponse grpcresponse-status grpcresponse-message grpcresponse-payload
@@ -219,6 +219,17 @@
 
   ;; Hard per-stream queued complete-message count cap above which WINDOW_UPDATE credit is withheld.
   (def mq-max-queued-msgs () -> i64 4096)
+
+  ;; Per-connection buffered request-body byte cap across all open server streams (16 MiB, matching acr_h2).
+  (def grpc-max-conn-buf () -> i64 16777216)
+
+  ;; Total unread request bytes held in a streaming input buffer and its decoded message queue.
+  (def grpc-in-buffered ((buf GrpcInput) (mq MsgQueue)) -> i64
+    (fx+ (fx+ (len (grpcinput-prefix buf)) (grpcinput-buffered buf)) (msgqueue-bytes mq)))
+
+  ;; Subtract released bytes from a connection buffer counter, clamping at zero.
+  (def grpc-buf-sub ((cur i64) (delta i64)) -> i64
+    (let ((n (fx- cur delta))) (if (fx> n 0) n 0)))
 
   ;; Start at a message boundary with no retained bytes.
   (def grpc-input-empty () -> GrpcInput (make-grpcinput "" -1 0 nil nil 0))
@@ -1082,7 +1093,7 @@
         ((fx= ftype 3)
          (let ((ecode (gc/rd-u32 payload 0)))
            (gc-complete-stream st sid
-             (cond ((fx= ecode 8) 1) ((fx= ecode 7) 14) (t 13))
+             (cond ((fx= ecode 8) 1) ((fx= ecode 7) 14) ((fx= ecode 11) 8) (t 13))
              (cat "stream reset (HTTP/2 error " (str ecode) ")") (map))))
         ((fx= ftype 4)
          (if (not (fx= (fxand flags 1) 0)) st

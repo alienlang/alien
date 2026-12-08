@@ -29,7 +29,7 @@
     AttachErr AttachRaised AttachTimeout AttachGateDead AttachWriterDead
     cache-attach-begin! cache-attach-dirty! cache-attach-writer! cache-attach-writer-start!
     cache-attach-persist! cache-attach-open! cache-attach-abort! cache-attach-failed!
-    cache-detach-shards! cache-warm-load!
+    cache-detach-shards! cache-warm-load! cache-warm-load-until!
     cache-persist-reply-done! cache-persist-reply-failed! cache-writer-reply-started!
     cache-test-kill-shard! cache-test-kill-slot-call! cache-test-kill-slot-ctl!
     cache-test-kill-gate! cache-test-kill-supervisor! cache-test-actor-alive-p
@@ -150,7 +150,7 @@
   ;; Data-only persistence protocol between cache shards/attach-control and mvc.cache_repo writers.
   (data CachePersistMsg
     (PersistWriterStart (tok i64) (reply-to CacheWriterStartReplyTo))
-    (PersistPut (seq i64) (ekey str) (tns str) (val str) (ttl-ms i64) (shard CachePersistShard))
+    (PersistPut (seq i64) (ekey str) (tns str) (val str) (deadline-ns i64) (shard CachePersistShard))
     (PersistDel (seq i64) (ekey str) (shard CachePersistShard))
     (PersistPurge (seq i64) (tns str) (shard CachePersistShard))
     (PersistStop))
@@ -207,7 +207,7 @@
     (ShardPersistFailed (seq i64))
     (ShardAttachPersist (writer (pid CachePersistMsg)) (ptmo-ms i64) (pwin i64) (nonce i64) (reply (pid AttachReply)))
     (ShardDetach (nonce i64) (reply (pid AttachReply)))
-    (ShardWarmLoad (k cc/CacheKey) (v str) (ttl-ms i64) (nonce i64) (reply (pid AttachReply)))
+    (ShardWarmLoad (k cc/CacheKey) (v str) (deadline-ns i64) (nonce i64) (reply (pid AttachReply)))
     (ShardQueryStats (reply (pid ShardStatsReply)))
     (ShardTestStall (ms i64))
     (ShardQueryFloodStats (reply (pid ShardFloodReply)))
@@ -390,7 +390,7 @@
                          (max-ttl (cc/cachecfg-max-ttl-ms (cc/cache-cfg (cdr pr))))
                          (eff-ttl (if (fx> ttl-ms max-ttl) max-ttl ttl-ms))
                          (sent (and (not (null w))
-                                    (safe-send w (PersistPut seq ekey tns v eff-ttl (make-cachepersistshard me))))))
+                                    (safe-send w (PersistPut seq ekey tns v (fx+ now (fx* eff-ttl 1000000)) (make-cachepersistshard me))))))
                     (if (not sent)
                       (let ((stf (shard-fail-writer st 'failed)))
                         (safe-send slot (CtlShardRes b sid (SResPut (CachePutUnavailable)) 'none 0))
@@ -540,11 +540,11 @@
                 (st1 (shard-fail-writer st ns)))
            (safe-send reply (AttRepShardAck (shardstate-gate st1) (shardstate-sid st1) nonce))
            st1))
-        ((ShardWarmLoad k v ttl-ms nonce reply)
-         (let* ((now (net/acr-monotonic-ns))
-                (pr (cc/cache-put (shardstate-core st) k v ttl-ms now)))
+        ((ShardWarmLoad k v deadline-ns nonce reply)
+         (let* ((now (net/acr-monotonic-ns)) (rem-ms (fx/ (fx- deadline-ns now) 1000000))
+                (c (shardstate-core st)) (n (if (fx<= rem-ms 0) c (cdr (cc/cache-put c k v rem-ms now)))))
            (safe-send reply (AttRepShardAck (shardstate-gate st) (shardstate-sid st) nonce))
-           (shard-with-core st (cdr pr))))
+           (shard-with-core st n)))
         ((ShardQueryStats reply)
          (let ((p (shardstate-ps st)))
            (safe-send reply (ShardStatsAns (cc/cache-stats (shardstate-core st))
@@ -1831,8 +1831,12 @@
   (def cache-detach-shards! ((h CacheHandle) (deadline-ns i64)) -> bool (!io !actors !try)
     (detach-shards-loop (cachehandle-gate h) (cachehandle-shard-pids h) 0 (cachehandle-shards h) deadline-ns))
 
-  ;; Load one warmed row directly into shard s during warm start (before GateAttachOpen).
+  ;; Load a warmed row with a relative TTL starting at the caller, not when the shard receives it.
   (def cache-warm-load! ((h CacheHandle) (s i64) (k cc/CacheKey) (v str) (ttl-ms i64)) -> bool (!io !actors !try)
+    (let ((ttl (cond ((fx< ttl-ms 0) 0) ((fx> ttl-ms 2592000000) 2592000000) (t ttl-ms))))
+      (cache-warm-load-until! h s k v (fx+ (net/acr-monotonic-ns) (fx* ttl 1000000)))))
+  ;; Forward the absolute monotonic deadline; an expired row is acknowledged but not installed.
+  (def cache-warm-load-until! ((h CacheHandle) (s i64) (k cc/CacheKey) (v str) (deadline-ns i64)) -> bool (!io !actors !try)
     (if (or (fx< s 0) (fx>= s (cachehandle-shards h)))
       nil
       (let* ((gate (cachehandle-gate h))
@@ -1840,7 +1844,7 @@
              (nonce (fx+ (fxshl (net/acr-monotonic-ns) 5) (fx+ s 1)))
              ((me (pid AttachReply)) (self)))
         (if (or (not (__acr_rt_pid_alive sh))
-                (not (safe-send sh (ShardWarmLoad k v ttl-ms nonce me))))
+                (not (safe-send sh (ShardWarmLoad k v deadline-ns nonce me))))
           nil
           (await-shard-ack gate sh s nonce (fx+ (net/acr-monotonic-ns) 5000000000))))))
 

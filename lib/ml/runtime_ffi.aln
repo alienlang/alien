@@ -27,7 +27,7 @@
           rtf-upload-f64 rtf-download-f64 rtf-upload-i32 rtf-download-i32
           rtf-upload-i64 rtf-download-i64
           rtf-tensor-view rtf-op rtf-fill rtf-arange rtf-ew-unary rtf-ew-binary rtf-cast
-          rtf-gemm rtf-bmm rtf-rmsnorm-fwd rtf-batch-run
+          rtf-gemm rtf-bmm rtf-bmm-ex rtf-rmsnorm-fwd rtf-batch-run
           rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-run-handles rtf-plan-run-repeat
           rtf-pinned-alloc rtf-pinned-free rtf-plan-free rtf-plan-info
           rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step
@@ -841,6 +841,17 @@
                  (cat "BMM " (str a-h) " " (str b-h) " " (str batch) " " (str m) " " (str n) " " (str k) " "
                       (bool-flag trans-a) " " (bool-flag trans-b))
                  "rtf-bmm"))
+
+  ;; Computes extended batched GEMM of shape (batch, m, n, k) for bf16/f16 inputs with explicit output dtype and f32 alpha.
+  (def rtf-bmm-ex ((sess RtFfiSession) (a-h i64) (b-h i64) (batch i64) (m i64) (n i64) (k i64) (trans-a bool)
+                   (trans-b bool) (out-dtype any) (alpha f64)) -> (pair sym any) !ffi
+    (let ((ra (format-scalar-val "f32" alpha)))
+      (if (eq (car ra) 'err)
+        ra
+        (rtf-rpc-i64 sess
+                     (cat "BMM_EX " (str a-h) " " (str b-h) " " (str batch) " " (str m) " " (str n) " " (str k) " "
+                          (bool-flag trans-a) " " (bool-flag trans-b) " " (sym-or-str out-dtype) " " (cdr ra))
+                     "rtf-bmm-ex"))))
 
   ;; Runs the fused CPU RMSNorm forward (CPU_RMSNORM_FWD x w rows cols eps).
   (def rtf-rmsnorm-fwd ((sess RtFfiSession) (x-h i64) (w-h i64) (rows i64) (cols i64) (eps f64)) -> (pair sym any) !ffi
