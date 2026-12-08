@@ -12,12 +12,14 @@
           jsdomnode-attrs jsdomnode-children
           JsRealm make-jsrealm jsrealm-p jsrealm-vars jsrealm-dom jsrealm-logs jsrealm-effects
           jsrealm-fuel-used jsrealm-heap-bytes jsrealm-dom-mutations jsrealm-listeners
-          JFn JEl JNative JBudgetNative js-realm-new js-realm-new-web js-exec-source js-dispatch-event js-add-listener
+          JFn JEl JNative JBudgetNative js-realm-new js-realm-new-web js-realm-with-origin js-realm-url js-realm-origin
+          js-exec-source js-dispatch-event js-add-listener
           js-listeners-for js-query-selector js-query-selector-all js-val-to-str js-val-bytes-deep
           js-apply-storage-effects js-object-keys)
 
   (import result :as res)
   (import browser.js_builtins :as bi)
+  (import browser.js_dom_v10 :as d10)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.storage :as bstor)
@@ -69,6 +71,18 @@
   ;; lives under a var name no JS identifier can spell (leading space), so scripts can neither set nor clear it.
   (def js-realm-new-web ((dom (map str JsDomNode))) -> JsRealm
     (make-jsrealm (map " web" (JBool t)) dom nil nil 0 0 0 (map)))
+
+  ;; Bind canonical page URL and origin onto realm (partitions localStorage and enforces history.pushState SOP).
+  (def js-realm-with-origin ((r JsRealm) (base-url str)) -> JsRealm
+    (realm-vars r (put (put (jsrealm-vars r) " url" (JStr base-url)) " orig" (JStr (d10/ls-origin-from-url base-url)))))
+
+  ;; Current canonical URL bound to realm ("" when unset).
+  (def js-realm-url ((r JsRealm)) -> str
+    (match (get-or (jsrealm-vars r) " url" (JStr "")) ((JStr s) s) (_ "")))
+
+  ;; Current canonical origin string bound to realm ("opaque://null" when unset).
+  (def js-realm-origin ((r JsRealm)) -> str
+    (match (get-or (jsrealm-vars r) " orig" (JStr "opaque://null")) ((JStr s) s) (_ "opaque://null")))
 
   ;; True for a web-page realm (`js-realm-new-web`).
   (def- web? ((r JsRealm)) -> bool (has (jsrealm-vars r) " web"))
@@ -190,10 +204,14 @@
               ;; Object literal `{k: v, ...}` (rejects __proto__/constructor/prototype keys)
               ((and (equal kd "punc") (equal vl "{"))
                (eval-obj-lit toks (+ pos 1) r lims (+ depth 1) (map)))
-              ;; Mediated localStorage.setItem(k, v) / removeItem(k) / getItem(k) -> staged pure JsEffect (CAP_STORAGE enforced by host!)
+              ;; Mediated localStorage.setItem/getItem/removeItem/clear (origin-partitioned + staged JsEffect).
               ((and (equal kd "id") (equal vl "localStorage") (tok-punc? toks (+ pos 1) ".")
                     (kind-is? (bi/tok-at toks (+ pos 2)) "id") (tok-punc? toks (+ pos 3) "("))
                (eval-localstorage-call toks (bi/jtok-val (bi/tok-at toks (+ pos 2))) (+ pos 4) r lims (+ depth 1)))
+              ;; Mediated history.pushState(state, title, url) enforcing same-origin via sec_url.
+              ((and (equal kd "id") (equal vl "history") (tok-punc? toks (+ pos 1) ".")
+                    (kind-is? (bi/tok-at toks (+ pos 2)) "id") (tok-punc? toks (+ pos 3) "("))
+               (eval-history-call toks (bi/jtok-val (bi/tok-at toks (+ pos 2))) (+ pos 4) r lims (+ depth 1)))
               ((and (equal kd "id") (or (equal vl "await") (equal vl "async")))
                (StepFatal (cat "SyntaxError: unsupported JS expression " vl)))
               ;; Named array mutators update the receiver binding in this value-based VM.
@@ -388,12 +406,22 @@
            (other other)))
         (t (StepOk val pos r)))))
 
-  ;; Project nominal nodes into the pure selector helper.
-  (def- query-dom ((r JsRealm) (sel str) (all? bool)) -> (list str)
+  ;; Project JsDomNode map into js_dom_v10 DomEntry map for css_selector matching.
+  (def- dom-to-entries ((dom (map str JsDomNode)) (ks (list str)) (acc (map str d10/DomEntry))) -> (map str d10/DomEntry)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (nd (get dom k)))
+        (dom-to-entries dom (cdr ks)
+          (put acc k (d10/make-domentry (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-attrs nd) (jsdomnode-children nd)))))))
+
+  ;; Project nominal nodes into the metered lib/css_selector-backed query helper `(hits . html-bytes)`.
+  (def- query-dom-metered ((r JsRealm) (sel str) (all? bool)) -> (pair (list str) i64)
     (let ((dom (jsrealm-dom r)))
-      (bi/query-dom-keys (lambda ((nd JsDomNode) (s str))
-                           (bi/dom-node-matches-sel? (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-attrs nd) s))
-                         dom (map-keys dom) sel all? nil)))
+      (d10/dom-query-css-metered (dom-to-entries dom (map-keys dom) (map)) sel all?)))
+
+  ;; Project nominal nodes into the pure lib/css_selector-backed query helper.
+  (def- query-dom ((r JsRealm) (sel str) (all? bool)) -> (list str)
+    (car (query-dom-metered r sel all?)))
 
   ;; Query mediated DOM for first matching node id (or "") / all matching node ids.
   (def js-query-selector ((r JsRealm) (sel str)) -> str
@@ -416,19 +444,21 @@
             (match (charge-fuel r1 (+ 1 dom-n) 0 lims)
               ((res/Err e) (StepFatal e))
               ((res/Ok r1b)
-                (if all?
-                  (let* ((ids (js-query-selector-all r1b sel))
-                         (alloc-b (* (len ids) 24)))
-                    (match (charge-fuel r1b (+ 1 (len ids)) alloc-b lims)
-                      ((res/Err e) (StepFatal e))
-                      ((res/Ok r2)
-                       (eval-postfix toks (JArr (apply vec (bi/list-wrap (lambda ((id str)) (JEl id)) ids nil))) p2 r2 lims depth))))
-                  (let ((hit (js-query-selector r1b sel)))
-                    (cond
-                      ((= (len hit) 0) (eval-postfix toks (JNull) p2 r1b lims depth))
-                      ((or (web? r1b) (equal (bi/tok-sym toks p2) ".") (equal (bi/tok-sym toks p2) "?."))
-                       (eval-postfix toks (JEl hit) p2 r1b lims depth))
-                      (t (StepOk (JStr hit) p2 r1b))))))))))
+                (let* ((qr (query-dom-metered r1b sel all?))
+                       (ids (car qr))
+                       (byte-fuel (+ 1 (/ (cdr qr) 32)))
+                       (alloc-b (if all? (* (len ids) 24) 0)))
+                  (match (charge-fuel r1b (+ byte-fuel (len ids)) alloc-b lims)
+                    ((res/Err e) (StepFatal e))
+                    ((res/Ok r2)
+                     (if all?
+                       (eval-postfix toks (JArr (apply vec (bi/list-wrap (lambda ((id str)) (JEl id)) ids nil))) p2 r2 lims depth)
+                       (let ((hit (if (null ids) "" (car ids))))
+                         (cond
+                           ((= (len hit) 0) (eval-postfix toks (JNull) p2 r2 lims depth))
+                           ((or (web? r2) (equal (bi/tok-sym toks p2) ".") (equal (bi/tok-sym toks p2) "?."))
+                            (eval-postfix toks (JEl hit) p2 r2 lims depth))
+                           (t (StepOk (JStr hit) p2 r2)))))))))))))
       (other other)))
 
   ;; Handle mediated document.getElementById(id)[.textContent | .setAttribute | .classList | .addEventListener].
@@ -561,27 +591,83 @@
     (make-jsrealm (jsrealm-vars r) (jsrealm-dom r) (jsrealm-logs r) (append (jsrealm-effects r) (list e))
                   (jsrealm-fuel-used r) (jsrealm-heap-bytes r) (jsrealm-dom-mutations r) (jsrealm-listeners r)))
 
-  ;; Mediated localStorage.setItem(k, v) / removeItem(k) / getItem(k) staged as pure JsEffects (CAP_STORAGE is
-  ;; enforced by the host when the effects are applied; at most 64 pending effects).
+  ;; Convert a JObj map of JStr values into a plain (map str str) for origin-partitioned localStorage.
+  (def- jobj-to-smap ((m (map str JsVal)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (jobj-to-smap m (cdr ks) (put acc k (js-val-to-str (get m k)))))))
+
+  ;; Convert a plain (map str str) back to a JObj map of JStr values.
+  (def- smap-to-jobj ((m (map str str)) (ks (list str)) (acc (map str JsVal))) -> (map str JsVal)
+    (if (null ks) acc (smap-to-jobj m (cdr ks) (put acc (car ks) (JStr (get m (car ks)))))))
+
+  ;; Load the current origin's localStorage map from realm vars.
+  (def- ls-load ((r JsRealm)) -> (map str str)
+    (let ((lk (cat " ls:" (js-realm-origin r))))
+      (match (get-or (jsrealm-vars r) lk (JNull))
+        ((JObj m) (jobj-to-smap m (map-keys m) (map)))
+        (_ (map)))))
+
+  ;; Save the current origin's localStorage map into realm vars.
+  (def- ls-save ((r JsRealm) (m (map str str))) -> JsRealm
+    (realm-put r (cat " ls:" (js-realm-origin r)) (JObj (smap-to-jobj m (map-keys m) (map)))))
+
+  ;; Mediated origin-partitioned localStorage.setItem/getItem/removeItem/clear with V10 quotas + staged JsEffects.
   (def- eval-localstorage-call ((toks (vec bi/JTok)) (meth str) (pos i64) (r JsRealm)
                                 (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (if (not (or (equal meth "setItem") (equal meth "removeItem") (equal meth "getItem")))
+    (if (not (or (equal meth "setItem") (equal meth "removeItem") (equal meth "getItem") (equal meth "clear")))
       (StepFatal (cat "TypeError: unsupported localStorage method " meth))
       (match (eval-args toks pos r lims depth nil)
         ((StepOk av p1 r1)
-         (let* ((set? (equal meth "setItem"))
-                (ks (js-val-to-str (arg av 0)))
+         (let* ((set? (equal meth "setItem")) (clr? (equal meth "clear")) (get? (equal meth "getItem"))
+                (need (cond (set? 2) (clr? 0) (t 1)))
+                (ks (if clr? "" (js-val-to-str (arg av 0))))
                 (vs (if set? (js-val-to-str (arg av 1)) "")))
            (cond
-             ((not (= (argc av) (if set? 2 1))) (StepFatal (cat "SyntaxError: wrong argument count for localStorage." meth)))
+             ((not (= (argc av) need)) (StepFatal (cat "SyntaxError: wrong argument count for localStorage." meth)))
              ((>= (len (jsrealm-effects r1)) 64) (StepFatal "ERR_LIMIT: pending async effects cap (64) exceeded"))
              (t (match (charge-fuel r1 (if set? 2 1) (+ (len ks) (len vs)) lims)
                   ((res/Err e) (StepFatal e))
                   ((res/Ok r2)
-                   (StepOk (if set? (JUndef) (JNull)) p1
-                     (realm-eff r2 (make-jseffect (cond (set? "storage-set") ((equal meth "removeItem") "storage-del")
-                                                        (t "storage-get"))
-                                                  ks vs)))))))))
+                   (cond
+                     (set?
+                      (match (d10/ls-set (ls-load r2) ks vs)
+                        ((res/Err e) (StepFatal e))
+                        ((res/Ok m2)
+                         (StepOk (JUndef) p1 (realm-eff (ls-save r2 m2) (make-jseffect "storage-set" ks vs))))))
+                     (get?
+                      (let ((hit (d10/ls-get (ls-load r2) ks)))
+                        (StepOk (if (null hit) (JNull) (JStr hit)) p1
+                          (realm-eff r2 (make-jseffect "storage-get" ks "")))))
+                     (clr?
+                      (StepOk (JUndef) p1 (realm-eff (ls-save r2 (d10/ls-clear)) (make-jseffect "storage-clear" "" ""))))
+                     (t
+                      (StepOk (JUndef) p1
+                        (realm-eff (ls-save r2 (d10/ls-remove (ls-load r2) ks)) (make-jseffect "storage-del" ks "")))))))))))
+        (other other))))
+
+  ;; Mediated history.pushState(state, title, url): strictly enforces same-origin via sec_url.
+  (def- eval-history-call ((toks (vec bi/JTok)) (meth str) (pos i64) (r JsRealm)
+                           (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (if (not (equal meth "pushState"))
+      (StepFatal (cat "TypeError: unsupported history method " meth))
+      (match (eval-args toks pos r lims depth nil)
+        ((StepOk av p1 r1)
+         (let* ((ac (argc av))
+                (title (if (>= ac 2) (js-val-to-str (arg av 1)) ""))
+                (turl (if (>= ac 3) (js-val-to-str (arg av 2)) "")))
+           (cond
+             ((or (< ac 2) (> ac 3)) (StepFatal "SyntaxError: history.pushState expects 2 or 3 arguments"))
+             ((>= (len (jsrealm-effects r1)) 64) (StepFatal "ERR_LIMIT: pending async effects cap (64) exceeded"))
+             (t (match (d10/history-validate-pushstate (js-realm-url r1) turl)
+                  ((res/Err e) (StepFatal e))
+                  ((res/Ok new-url)
+                   (match (charge-fuel r1 2 (+ (len new-url) (len title)) lims)
+                     ((res/Err e) (StepFatal e))
+                     ((res/Ok r2)
+                      (StepOk (JUndef) p1
+                        (realm-eff (realm-put r2 " url" (JStr new-url))
+                                   (make-jseffect "history-push" new-url title)))))))))))
         (other other))))
 
   ;; Array.slice index: integer argument (negative counts from the end) clamped into [0, n], dflt otherwise.
@@ -1175,14 +1261,16 @@
   (def- join-args ((av JsVal)) -> str
     (match av ((JArr xs) (bi/join-displays (lambda ((v JsVal)) (js-val-to-str v)) xs 0 (strbuf-new 64))) (_ "")))
 
-  ;; Document/window `addEventListener(ev, fn)`: load and DOMContentLoaded callbacks run immediately (scripts run
-  ;; after the whole document is parsed); other document-level events are ignored.
+  ;; Document/window `addEventListener(ev, fn)`: load/DOMContentLoaded run immediately; click/input/submit/keydown
+  ;; register on `__document` for event dispatch.
   (def- doc-listen ((av JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (let ((ev (js-val-to-str (arg av 0))))
-      (if (or (equal ev "DOMContentLoaded") (equal ev "load"))
-        (let ((event (JObj (map "type" (JStr ev) "preventDefault" (JFn nil "") "stopPropagation" (JFn nil "")))))
-          (match (call-fn (arg av 1) (JArr (vec event)) r lims depth) ((StepOk _ _ r1) (StepOk (JUndef) 0 r1)) (other other)))
-        (StepOk (JUndef) 0 r))))
+      (cond
+        ((or (equal ev "DOMContentLoaded") (equal ev "load"))
+         (let ((event (JObj (map "type" (JStr ev) "preventDefault" (JFn nil "") "stopPropagation" (JFn nil "")))))
+           (match (call-fn (arg av 1) (JArr (vec event)) r lims depth) ((StepOk _ _ r1) (StepOk (JUndef) 0 r1)) (other other))))
+        ((and (>= (argc av) 2) (d10/event-type-supported? ev)) (listen r "__document" av 0 lims))
+        (t (StepOk (JUndef) 0 r)))))
 
   ;; console.* / alert (logged), setTimeout (callback runs now: deterministic single-turn model; a string callback
   ;; is never evaluated), addEventListener (document level), and timers that never fire.
@@ -1764,6 +1852,10 @@
              ((res/Ok st1) (apply-stor-effs-go (cdr es) st1 top-site frame-origin cap-mask quota))))
           ((equal k "storage-del")
            (match (bstor/storage-kv-del st top-site frame-origin cap-mask (jseffect-url e))
+             ((res/Err err) (res/Err err))
+             ((res/Ok st1) (apply-stor-effs-go (cdr es) st1 top-site frame-origin cap-mask quota))))
+          ((equal k "storage-clear")
+           (match (bstor/storage-kv-clear st top-site frame-origin cap-mask)
              ((res/Err err) (res/Err err))
              ((res/Ok st1) (apply-stor-effs-go (cdr es) st1 top-site frame-origin cap-mask quota))))
           (t (apply-stor-effs-go (cdr es) st top-site frame-origin cap-mask quota))))))

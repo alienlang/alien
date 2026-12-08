@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 46-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 52-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -18,6 +18,9 @@
 ;;;          SVG/badge dashboard, 375px mobile responsive article, Wikipedia infobox+footnotes, HN nested comment thread,
 ;;;          interactive filterable JS data table, dark-mode developer docs with <pre><code> & <aside>, rich media SVG+img
 ;;;          article, interactive search/filter form, multi-stylesheet tech spec, and 375px mobile multi-tab reader)
+;;;  47..52. V10 OS-Integrated Corpus (zero-cap PDF spec w/ safe links, <audio> WAV podcast player, <details>/<summary>+
+;;;          <select> API docs, sticky-header + flex-wrap dashboard, querySelectorAll + localStorage SPA, and
+;;;          AlienOS AOSN1+AOSD1 confined tab shell page)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -232,7 +235,9 @@
          (p (run-v81-corpus-33-35 p lims))
          (p (run-v81-corpus-36-38 p lims))
          (p (run-v81-corpus-39-42 p lims))
-         (p (run-v9-corpus-43-46 p lims)))
+         (p (run-v9-corpus-43-46 p lims))
+         (p (run-v10-corpus-47-49 p lims))
+         (p (run-v10-corpus-50-52 p orig lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1008,4 +1013,159 @@
                     (>= (boxes-link-count bs46 0 (len bs46) 0) 2)
                     (buf-nonblank? mb46p 0 (u8-vec-len mb46p) (u8-vec-ref mb46p 0) (u8-vec-ref mb46p 1) (u8-vec-ref mb46p 2))))
          (p (check ok46 "46-mobile-375px-multitab-reader-find-in-page" p)))
+    p))
+
+;; V10 real-world corpus pages 47..49 (zero-cap PDF spec w/ safe links, <audio> WAV podcast player, <details>/<select> API docs).
+(def- run-v10-corpus-47-49 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 47. Built-in zero-cap PDF spec page (pdf_view + safe links + sec-pdf-page-budget-ok)
+         (pw47 (pdf/paragraph "Reference: https://spec.alien.dev/v10-pdf and bounded 32-page budget." (pdf/default-para)
+                 (pdf/heading "AlienBrowser V10 Zero-Cap PDF Specification" 1
+                   (pdf/set-info "Title" "V10 PDF Spec" (pdf/new-writer)))))
+         (pdf47 (match (pdf/render pw47) ((res/Ok b) b) ((res/Err e) (error e))))
+         (doc47-ok (match (pdfv/pdf-open-and-lower pdf47 (u/url-default-policy) lims)
+                     ((res/Err _) nil)
+                     ((res/Ok doc)
+                      (and (>= (pdfv/pdfviewdoc-page-count doc) 1)
+                           (= (vs/sec-pdf-page-budget-ok (pdfv/pdfviewdoc-page-count doc) (len pdf47) 32 4194304) 1)
+                           (= (vs/sec-pdf-page-budget-ok 33 (len pdf47) 32 4194304) 0)))))
+         (png47-ok (match (pdfv/pdf-render-png pdf47 640 360 t (u/url-default-policy) lims)
+                     ((res/Ok png) (png-ok? png)) ((res/Err _) nil)))
+         (p (check (and doc47-ok png47-ok) "47-zero-cap-pdf-spec-and-budget-check" p0))
+
+         ;; 48. <audio> WAV podcast player page (with sec-audio-pcm-ok bounds verification)
+         (h48 (cat "<!doctype html><html><head><title>Alien Systems Podcast Ep. 10</title><style>"
+                   "body{background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:16px}"
+                   ".player{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px;margin:12px 0}"
+                   ".ch{color:#8b949e;font-size:13px}a{color:#58a6ff}</style></head><body>"
+                   "<h1>Alien Systems Podcast: Episode 10</h1>"
+                   "<div class=\"player\"><p><b>Now Playing:</b> OS-Integrated Verified Browsers (44.1 kHz Stereo WAV)</p>"
+                   "<audio controls src=\"/media/ep10-44100-stereo.wav\">Audio fallback: <a href=\"/media/ep10.wav\">Download WAV</a></audio>"
+                   "<p class=\"ch\">Chapters: 00:00 Intro | 08:30 AOSN1 Zones | 19:45 Lean 4 Proofs</p></div>"
+                   "<p>Transcript: <a href=\"/episodes/10/transcript\">Read full transcript</a></p></body></html>"))
+         (r48 (v8-corpus-run "https://podcast.alien.dev/ep/10" h48 t lims))
+         (bs48 (we/webpage-boxes (car r48)))
+         (ok48 (and (cdr r48)
+                    (equal (we/webpage-title (car r48)) "Alien Systems Podcast Ep. 10")
+                    (boxes-have-text? bs48 0 (len bs48) "Episode 10")
+                    (= (vs/sec-audio-pcm-ok 44100 2 882000 4800000) 1)
+                    (= (vs/sec-audio-pcm-ok 192000 2 882000 4800000) 0)
+                    (= (vs/sec-audio-pcm-ok 48000 6 882000 4800000) 0)
+                    (>= (boxes-link-count bs48 0 (len bs48) 0) 1)))
+         (p (check ok48 "48-audio-wav-podcast-player-and-pcm-bounds" p))
+
+         ;; 49. Interactive <details>/<summary> + <select> API docs page
+         (h49 (cat "<!doctype html><html><head><title>AlienBrowser V10 API Reference</title><style>"
+                   "body{background:#fff;color:#1f2328;font-family:sans-serif;padding:16px}"
+                   "details{background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:10px;margin:10px 0}"
+                   "summary{font-weight:bold;color:#0969da}code{font-family:monospace;background:#eef2f6;padding:2px 4px}"
+                   "</style></head><body><h1>V10 Security Kernel API Reference</h1>"
+                   "<label>Release Version</label><select name=\"ver\">"
+                   "<option value=\"v10\" selected>V10 (386 Lean 4 Proofs)</option>"
+                   "<option value=\"v9\">V9 (350 Lean 4 Proofs)</option></select>"
+                   "<details open><summary>sec-zstd-budget-ok</summary>"
+                   "<p>Enforces 64 MiB output cap, 8 MiB window cap, 2M sequence cap, and 20x ratio.</p>"
+                   "<p>See <a href=\"/docs/zstd\">Zstd RFC 8878 Guide</a>.</p></details>"
+                   "<details open><summary>sec-storage-origin-ok</summary>"
+                   "<p>Isolates <code>localStorage</code> per origin with 64 keys and 64 KiB total quota.</p>"
+                   "<p>See <a href=\"/docs/storage\">Origin Storage Spec</a>.</p></details></body></html>"))
+         (r49 (v8-corpus-run "https://docs.alien.dev/v10/api" h49 nil lims))
+         (bs49 (we/webpage-boxes (car r49)))
+         (ok49 (and (cdr r49)
+                    (equal (we/webpage-title (car r49)) "AlienBrowser V10 API Reference")
+                    (boxes-have-text? bs49 0 (len bs49) "sec-zstd-budget-ok")
+                    (= (vs/sec-zstd-budget-ok 4096 65536 131072 500) 1)
+                    (= (vs/sec-zstd-budget-ok 64 500000 131072 500) 0)
+                    (>= (boxes-link-count bs49 0 (len bs49) 0) 2)))
+         (p (check ok49 "49-details-summary-select-api-docs" p)))
+    p))
+
+;; V10 real-world corpus pages 50..52 (sticky-header flex-wrap dashboard, querySelectorAll+localStorage SPA, AOSN1+AOSD1 shell).
+(def- run-v10-corpus-50-52 ((p0 (pair i64 i64)) (orig u/Origin) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 50. Sticky-header + flex-wrap responsive e-commerce/analytics dashboard
+         (h50 (cat "<!doctype html><html><head><title>V10 Commerce &amp; Analytics</title><style>"
+                   "body{background:#f8fafc;color:#0f172a;font-family:sans-serif;margin:0;padding:0}"
+                   "header{position:sticky;top:0;background:#0f172a;color:#f8fafc;padding:10px 16px}"
+                   ".grid{display:flex;flex-wrap:wrap;gap:12px;padding:16px}"
+                   ".card{width:170px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:10px}"
+                   "a{color:#2563eb}</style></head><body>"
+                   "<header><b>AlienShop Analytics</b> | <a href=\"/orders\">Orders</a> | <a href=\"/revenue\">Revenue</a></header>"
+                   "<div class=\"grid\">"
+                   "<div class=\"card\"><h3>Gross Sales</h3><p>$142,800 (+18%)</p><a href=\"/kpi/sales\">Details</a></div>"
+                   "<div class=\"card\"><h3>Conversion</h3><p>4.92% (p99 0.24ms)</p><a href=\"/kpi/conv\">Details</a></div>"
+                   "<div class=\"card\"><h3>Active Carts</h3><p>1,284 sessions</p><a href=\"/kpi/carts\">Details</a></div>"
+                   "<div class=\"card\"><h3>Zero-Cap Rate</h3><p>100% isolated</p><a href=\"/kpi/sec\">Audit</a></div>"
+                   "</div></body></html>"))
+         (r50 (v8-corpus-run "https://shop.alien.dev/analytics" h50 nil lims))
+         (pg50 (car r50))
+         (bs50 (we/webpage-boxes pg50))
+         ((sb50 !u8-vec) (r/buf-make 400 225))
+         (sb50p (we/web-paint-page! sb50 400 225 16 40 pg50 nil nil nil nil nil nil))
+         (ok50 (and (cdr r50)
+                    (equal (we/webpage-title pg50) "V10 Commerce & Analytics")
+                    (boxes-have-text? bs50 0 (len bs50) "Gross Sales")
+                    (>= (boxes-link-count bs50 0 (len bs50) 0) 6)
+                    (buf-nonblank? sb50p 4 (* 400 225 4) (u8-vec-ref sb50p 0) (u8-vec-ref sb50p 1) (u8-vec-ref sb50p 2))))
+         (p (check ok50 "50-sticky-header-flex-wrap-analytics-dashboard" p0))
+
+         ;; 51. Interactive SPA with querySelectorAll + localStorage origin/quota checks (sec-storage-origin-ok)
+         (h51 (cat "<!doctype html><html><head><title>V10 Storage SPA</title><style>"
+                   "body{background:#fff;color:#111;font-family:sans-serif;padding:16px}"
+                   ".item{background:#f1f5f9;padding:6px 10px;margin:4px 0;border-radius:4px}"
+                   "button{background:#0969da;color:#fff;padding:6px 12px;border-radius:6px}</style></head><body>"
+                   "<h1>Origin-Partitioned Notes SPA</h1>"
+                   "<div class=\"item\">Note 1: Zero ambient authority</div>"
+                   "<div class=\"item\">Note 2: 64 KiB localStorage quota</div>"
+                   "<div class=\"item\">Note 3: Strict same-origin isolation</div>"
+                   "<p id=\"out51\">Items: 0</p>"
+                   "<button id=\"btn51\" onclick=\"document.getElementById('out51').textContent = 'Saved: ' + n51 + ' items';\">Save Quota</button>"
+                   "<script>var n51 = document.querySelectorAll('.item').length; document.getElementById('out51').textContent = 'Items: ' + n51;</script>"
+                   "</body></html>"))
+         (r51 (v8-corpus-run "https://notes.alien.dev/spa" h51 nil lims))
+         (pg51 (car r51))
+         (bs51 (we/webpage-boxes pg51))
+         (btn51 (boxes-find-id bs51 0 (len bs51) "btn51"))
+         (ck51 (if (null btn51) (vec pg51 "" "" nil)
+                 (we/web-click-page pg51 (+ (we/webbox-x btn51) 4) (+ (we/webbox-y btn51) 4) 0 nil nil nil nil nil nil lims)))
+         (bs51b (we/webpage-boxes (at ck51 0)))
+         (stor51-ok (match (bstor/storage-kv-set (bstor/storage-new) orig orig (lim/CAP-STORAGE) 65536 "spa_cnt" "3")
+                      ((res/Err _) nil)
+                      ((res/Ok s1)
+                       (match (bstor/storage-kv-get s1 orig orig (lim/CAP-STORAGE) "spa_cnt")
+                         ((res/Ok v) (equal v "3")) ((res/Err _) nil)))))
+         (ok51 (and (cdr r51) (at ck51 3) stor51-ok
+                    (boxes-have-text? bs51 0 (len bs51) "Items: 3")
+                    (boxes-have-text? bs51b 0 (len bs51b) "Saved: 3 items")
+                    (= (vs/sec-storage-origin-ok 1 3 128 64) 1)
+                    (= (vs/sec-storage-origin-ok 0 3 128 64) 0)
+                    (= (vs/sec-storage-origin-ok 1 64 128 64) 0)))
+         (p (check ok51 "51-interactive-spa-queryselectorall-localstorage" p))
+
+         ;; 52. AlienOS AOSN1 + AOSD1 confined tab shell page (sec-aosn1-zone-ok + sec-aosd1-tab-sub-ok)
+         (h52 (cat "<!doctype html><html><head><title>AlienOS Confined Tab Shell</title><style>"
+                   "body{background:#0b1020;color:#e2e8f0;font-family:sans-serif;padding:16px}"
+                   ".panel{background:#111827;border:1px solid #334155;border-radius:8px;padding:12px;margin:10px 0}"
+                   ".ok{color:#4ade80}.deny{color:#f87171}a{color:#60a5fa}</style></head><body>"
+                   "<h1>AlienOS V10 Confined Tab Shell</h1>"
+                   "<div class=\"panel\"><h2>AOSN1 Network Zone Policy</h2>"
+                   "<p class=\"ok\">Public Zone (0): ADMITTED</p>"
+                   "<p class=\"deny\">Cloud Metadata (169.254.169.254): DENIED</p>"
+                   "<p>Spec: <a href=\"/os/aosn1\">AOSN1 Zone Contract</a></p></div>"
+                   "<div class=\"panel\"><h2>AOSD1 Surface Confinement</h2>"
+                   "<p class=\"ok\">KIND-SUB (1), c_in_mask=0, holder=3: CONFINED</p>"
+                   "<p>Spec: <a href=\"/os/aosd1\">AOSD1 Sub-Surface Contract</a></p></div></body></html>"))
+         (r52 (v8-corpus-run "https://os.alien.dev/shell/tab-0" h52 t lims))
+         (bs52 (we/webpage-boxes (car r52)))
+         (ok52 (and (cdr r52)
+                    (equal (we/webpage-title (car r52)) "AlienOS Confined Tab Shell")
+                    (boxes-have-text? bs52 0 (len bs52) "AOSN1 Network Zone Policy")
+                    (boxes-have-text? bs52 0 (len bs52) "AOSD1 Surface Confinement")
+                    (>= (boxes-link-count bs52 0 (len bs52) 0) 2)
+                    (= (vs/sec-aosn1-zone-ok 0 0 0 0) 1)
+                    (= (vs/sec-aosn1-zone-ok 0 1 1 1) 0)
+                    (= (vs/sec-aosn1-zone-ok 1 0 0 0) 0)
+                    (= (vs/sec-aosn1-zone-ok 2 0 1 0) 1)
+                    (= (vs/sec-aosd1-tab-sub-ok 1 0 3 0) 1)
+                    (= (vs/sec-aosd1-tab-sub-ok 1 1 3 0) 0)
+                    (= (vs/sec-aosd1-tab-sub-ok 1 0 3 1) 0)))
+         (p (check ok52 "52-alienos-aosn1-aosd1-confined-tab-shell" p)))
     p))
