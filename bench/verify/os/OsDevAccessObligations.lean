@@ -526,7 +526,7 @@ theorem Obl_H21_flash_discipline :
     (os_dev_access_os_flash_op_ok_typed op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail quarantined read_only = true ->
       prog_unit <= ppage /\ ppage <= erase_blk /\ 0 <= off /\ 1 <= len /\ off + len <= part_size /\
       (wp_lo = wp_hi \/ part_off + off + len <= wp_lo \/ wp_hi <= part_off + off) /\
-      ((op = 2 \/ op = 4) -> aFxAndInt off (ppage - 1) + len <= ppage) /\
+      ((op = 2 \/ op = 4) -> off % ppage + len <= ppage) /\
       (op = 2 -> blank_cert = 1 /\ in_erase = 0) /\
       (op = 4 -> in_erase = 1 /\ reprog_ok = 1 /\ erase_no_rev = 1) /\
       (Not (op = 1) -> power_fail = 0 /\ quarantined = 0 /\ read_only = 0)) :=

@@ -237,13 +237,16 @@
       (cat "def " name " : List " ty " := []\n\n")
       (cat "def " name " : List " ty " := [\n" (join-rows rows) "\n]\n\n")))
 
-  ;; Render each row of one type.
+  ;; Render each grant row as a Lean literal.
   (def- render-grants ((xs (list prof/DevGrantSpec))) -> (list str)
     (if (null xs) nil (cons (lean-grant (car xs)) (render-grants (cdr xs)))))
+  ;; Render each broker row as a Lean literal.
   (def- render-brokers ((xs (list prof/BrokerGrantSpec))) -> (list str)
     (if (null xs) nil (cons (lean-broker (car xs)) (render-brokers (cdr xs)))))
+  ;; Render each partition row as a Lean literal.
   (def- render-parts ((xs (list prof/StorePartSpec))) -> (list str)
     (if (null xs) nil (cons (lean-part (car xs)) (render-parts (cdr xs)))))
+  ;; Render each constant row as a Lean literal.
   (def- render-consts ((xs (list prof/PlatConstSpec))) -> (list str)
     (if (null xs) nil (cons (lean-const (car xs)) (render-consts (cdr xs)))))
 
@@ -270,7 +273,14 @@
          "structure PartRec where\n  dom_id : Nat\n  role : Nat\n  media_pinned : Bool\n\n"
          "structure ConstRec where\n  key : Nat\n  value : Nat\n\n"))
 
-  ;; The certified properties and their decide proofs over both profiles' rows.
+  ;; The Appendix C.1 digest of aosh1_demo_t3hw, pinned independently of the live encoding.
+  (def- t3hw-c1-digest () -> str "763f8c3ec6ea57796c3d411e390c5e76771a85d34e529b4ba90fead7778ddef4")
+
+  ;; The Appendix C.1 digest of aosh1_demo_t1enc, pinned independently of the live encoding.
+  (def- t1enc-c1-digest () -> str "812f116f04ee48e5352a0d4034c87a3b99329526015591064540b8f4b653cf72")
+
+  ;; The certified properties and their decide proofs over both profiles' rows; the digest theorem binds the
+  ;; emitted (live) digests to the pinned Appendix C.1 values.
   (def- lean-theorems () -> str
     (cat "def driverDom (gs : List GrantRec) (d : Nat) : Bool :=\n"
          "  gs.any (fun g => g.dom_id == d && d != 1 && (g.cap_kind == 0 || g.cap_kind == 2 || g.cap_kind == 3))\n\n"
@@ -301,7 +311,8 @@
          "    (!t3Grants.any (fun g => g.cap_kind == 3) || hasConst t3Consts 16 1) = true /\\\n"
          "    (!t1Grants.any (fun g => g.cap_kind == 3) || hasConst t1Consts 16 1) = true := by decide\n\n"
          "theorem manifest_aosh1_digests_pinned :\n"
-         "    aosh1_demo_t3hw.length = 64 /\\ aosh1_demo_t1enc.length = 64 := by decide\n\n"))
+         "    aosh1_demo_t3hw = \"" (t3hw-c1-digest) "\" /\\\n"
+         "    aosh1_demo_t1enc = \"" (t1enc-c1-digest) "\" := by decide\n\n"))
 
   ;; The audit footer: one #print axioms per theorem.
   (def- lean-footer () -> str
