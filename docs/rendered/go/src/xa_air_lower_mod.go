@@ -5355,7 +5355,7 @@ func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 		} else {
 			fns0 := alHead(alTail(lr))
 			data := alTail(alTail(lr))
-			fns := xaAirLFixEffectsOpts(fns0, hasExt)
+			fns := xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
 			mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
 			return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
 		}

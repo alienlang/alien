@@ -525,6 +525,8 @@ func xaOpId(_ op: Any?) -> Int64 {
         case 100:
             if op == "div-r" {
                 return 65
+            } else if op == "div-r32" {
+                return 238
             } else if op == "divsd-xx" {
                 return 89
             } else if op == "divpd-xx" {
@@ -3038,7 +3040,7 @@ func xaGcdRegpos(_ op: Any?) -> Any? {
         return nil
     case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163:
         return [1, 2]
-    case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
+    case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
         return [1]
     case 2, 14, 38, 135, 143:
         return [1]
@@ -3340,7 +3342,7 @@ func xaGcdFwd(_ xs: Any?, _ i: Any?, _ gen: Any?, _ kill: Any?, _ evs: Any?, _ s
         let ins = xs.0
         let op = ins.0
         switch op {
-        case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207:
+        case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 238, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207:
             if (ins.1.0 == 5 || st[5] != nil) {
                 return xaGcdFwdGen(xs, i, gen, kill, evs, st)
             } else {
@@ -4475,6 +4477,8 @@ private func xaGasInstHigh(_ op: Any?, _ ins: Any?) -> Any? {
         return xaGasYyy("  vdivpd ", nth(1, ins), nth(2, ins), nth(3, ins))
     case 214:
         return xaCat5("  vsqrtpd ", xaYmmName(nth(1, ins)), ", ", xaYmmName(nth(2, ins)), "\n")
+    case 238:
+        return xaCat3("  div ", xaReg32Name(nth(1, ins)), "\n")
     case 186:
         switch nth(1, ins) {
         case 0:

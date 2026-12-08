@@ -1647,6 +1647,8 @@ template <typename A = AlVal>
     return xa_be_a64_dproc2_word(int64_t{2596277248LL}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("udiv"))) {
     return xa_be_a64_dproc2_word(int64_t{2596276224LL}, a1, a2, a3);
+  } else if (al_equal(xar_case_k, al_sym("udiv32"))) {
+    return xa_be_a64_dproc2_word(int64_t{448792576}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("lslv"))) {
     return xa_be_a64_dproc2_word(int64_t{2596282368LL}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("lsrv"))) {

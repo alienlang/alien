@@ -3507,27 +3507,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-/// function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-[[nodiscard]] AlVal xa_air_opt_hl_fns_loop(auto fns, auto data_kinds, auto acc) {
+/// Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+[[nodiscard]] AlVal xa_air_opt_hl_fns_loop(auto fns, auto data_kinds, auto kd_ctx, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
   } else {
     return xa_air_opt_hl_fns_loop(
       al_tail(fns),
       data_kinds,
-      al_cons(xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_head(fns), data_kinds), data_kinds)), acc)
+      kd_ctx,
+      al_cons(xa_air_opt_l_fn(
+        xa_air_opt_kd_apply_one(
+          xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_head(fns), data_kinds), data_kinds),
+          kd_ctx
+        )
+      ), acc)
     );
   }
 }
 
-/// Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 [[nodiscard]] AlVal xa_air_opt_hl_par_chunk(auto task) {
-  return xa_air_opt_hl_fns_loop(al_head(task), al_tail(task), nullptr);
+  const auto sh = al_tail(task);
+  return xa_air_opt_hl_fns_loop(al_head(task), al_head(sh), al_tail(sh), nullptr);
 }
 
-/// Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-[[nodiscard]] AlVal xa_air_opt_hl_split_loop(auto fns, auto k, auto nworkers, auto q, auto r, auto data_kinds, auto acc) {
+/// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+[[nodiscard]] AlVal xa_air_opt_hl_split_loop(auto fns, auto k, auto nworkers, auto q, auto r, auto shared, auto acc) {
   if (k >= nworkers) {
     return xa_air_list_to_vec(al_reverse(acc));
   } else {
@@ -3539,8 +3545,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nworkers,
       q,
       r,
-      data_kinds,
-      al_cons(al_cons(al_head(pr), data_kinds), acc)
+      shared,
+      al_cons(al_cons(al_head(pr), shared), acc)
     );
   }
 }
@@ -3560,11 +3566,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-/// module-wide W13-C certifier runs first, before any split.
-[[nodiscard]] AlVal xa_air_opt_hl_fns(auto fns0, auto data_kinds0) {
+/// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+[[nodiscard]] AlVal xa_air_opt_hl_fns(auto fns0, auto data_kinds0, auto mod_data) {
   const auto wcr = xa_air_wproof_certify_fns(fns0, data_kinds0);
   const auto fns = al_head(wcr);
   const auto data_kinds = al_tail(wcr);
+  const auto kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data);
   const auto n = xa_list_len(fns);
   if (n >= int64_t{24}) {
     const auto nw = int64_t{8};
@@ -3574,13 +3581,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nw,
       al_fx_div(n, nw),
       al_mod(n, nw),
-      data_kinds,
+      al_cons(data_kinds, kd_ctx),
       nullptr
     );
     const auto res_vec = al_pmap(xa_air_opt_hl_par_chunk, tasks);
     return xa_air_opt_hl_merge_loop(res_vec, int64_t{0}, al_len(res_vec), nullptr);
   } else {
-    return xa_air_opt_hl_fns_loop(fns, data_kinds, nullptr);
+    return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, nullptr);
   }
 }
 
@@ -3603,7 +3610,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto data_kinds = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), AlMap{});
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod1), "privileged");
     const auto lfns = xa_air_l_fix_effects_opts(
-      xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds),
+      xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds, xa_air_mod_data(hmod1)),
       priv_p
     );
     return xa_air_mk_mod(

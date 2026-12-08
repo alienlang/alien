@@ -1116,11 +1116,24 @@ pub fn xa_be_a64_emit_shift(skind: Val, dty: Val, dst_xloc: Val, op_a: Val, op_b
     }
 }
 
-/// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+/// Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+/// in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, op_b: Val, attrs: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let signed_p = ((opstr == "l.sdiv") || (opstr == "l.srem"));
     let rem_p = ((opstr == "l.srem") || (opstr == "l.urem"));
+    let nz_p = xa_be_a64_attr_flag_p(attrs, "nz");
+    let u32_p = if (!al_truthy(&(signed_p))) {
+        if (!al_truthy(&(rem_p))) {
+            (if (d0_ty.to_string() == "i64") { xa_be_a64_attr_flag_p(attrs, "u32") } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let wty = d0_ty.to_string();
+    let sub64_p = ((wty == "i8") || ((wty == "i16") || (wty == "i32")));
     let dg = xa_be_a64_op_gpr_id(dst_xloc);
     let ag = if al_eq(xa_air_v_op_tag(op_a), sym("var")) {
         xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_a), loc_map, vmap, fr))
@@ -1132,7 +1145,8 @@ pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, o
     } else {
         -1
     };
-    let need_t0 = (if al_truthy(&(rem_p)) { rem_p } else { ((ag < 0) || (bg < 0)) });
+    let a_const_p = al_eq(xa_air_v_op_tag(op_a), sym("imm-i"));
+    let b_const_p = al_eq(xa_air_v_op_tag(op_b), sym("imm-i"));
     let forb = {
         let f0 = (if (dg >= 0) { vec![dg] } else { None });
         let f1 = (if (ag >= 0) { cons(ag, f0) } else { f0 });
@@ -1146,10 +1160,22 @@ pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, o
     let t1 = xa_be_a64_pick_gpr_temp(cons(t0, forb));
     let tmp0 = xa_be_a64_fr_tmp0(fr);
     let tmp1 = xa_be_a64_fr_tmp1(fr);
-    let ra = (if ((ag >= 0) && (!((wty == "i8") || (wty == "i16") || (wty == "i32")))) { ag } else { t0 });
-    let rb = (if ((bg >= 0) && (!((wty == "i8") || (wty == "i16") || (wty == "i32")))) { bg } else { t1 });
-    let save_t0 = (!(ra == ag));
-    let save_t1 = (!(rb == bg));
+    let use_s16_a = if (!al_truthy(&(rem_p))) {
+        (if (!al_truthy(&(sub64_p))) { (if (ag < 0) { a_const_p } else { None }) } else { None })
+    } else {
+        None
+    };
+    let use_s17_b = if (!al_truthy(&(rem_p))) {
+        (if (!al_truthy(&(sub64_p))) { (if (bg < 0) { b_const_p } else { None }) } else { None })
+    } else {
+        None
+    };
+    let ra = (if ((ag >= 0) && (!al_truthy(&(sub64_p)))) { ag } else { (if al_truthy(&(use_s16_a)) { 16 } else { t0 }) });
+    let rb = (if ((bg >= 0) && (!al_truthy(&(sub64_p)))) { bg } else { (if al_truthy(&(use_s17_b)) { 17 } else { t1 }) });
+    let save_t0 = ((!(ra == ag)) && (!al_truthy(&(use_s16_a))));
+    let save_t1 = ((!(rb == bg)) && (!al_truthy(&(use_s17_b))));
+    let load_a = (!(ra == ag));
+    let load_b = (!(rb == bg));
     let r_d = (if (dg >= 0) { dg } else { 16 });
     let s0 = if al_truthy(&(save_t0)) {
         xa_be_a64_emit_store_off(sym("x"), ra, 29, tmp0, 17, st)
@@ -1161,7 +1187,7 @@ pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, o
     } else {
         s0
     };
-    let s2 = if al_truthy(&(save_t0)) {
+    let s2 = if al_truthy(&(load_a)) {
         {
             let __th_1 = s1;
             let __th_2 = xa_be_a64_load_op_gpr(op_a, ra, loc_map, vmap, fr, None, data_map, __th_1);
@@ -1170,7 +1196,7 @@ pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, o
     } else {
         s1
     };
-    let s3 = if al_truthy(&(save_t1)) {
+    let s3 = if al_truthy(&(load_b)) {
         {
             let __th_1 = s2;
             let __th_2 = xa_be_a64_load_op_gpr(op_b, rb, loc_map, vmap, fr, None, data_map, __th_1);
@@ -1179,14 +1205,18 @@ pub fn xa_be_a64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, o
     } else {
         s2
     };
-    let div_op = (if al_truthy(&(signed_p)) { sym("sdiv") } else { sym("udiv") });
-    let lz_r = xa_be_a64_new_lbl(".La_divz_", s3);
-    let ldivz = head(lz_r);
-    let s4 = {
-        let __th_1 = tail(lz_r);
-        let __th_2 = xa_be_a64_emit(vec![sym("cbz"), rb, ldivz], __th_1);
-        let __th_3 = xa_be_a64_emit_cold(vec![sym("lbl"), ldivz], __th_2);
-        xa_be_a64_emit_trap_call_cold("rt_div_zero", fr, __th_3)
+    let div_op = (if al_truthy(&(signed_p)) { sym("sdiv") } else { (if al_truthy(&(u32_p)) { sym("udiv32") } else { sym("udiv") }) });
+    let s4 = if al_truthy(&(nz_p)) {
+        s3
+    } else {
+        {
+            let lz_r = xa_be_a64_new_lbl(".La_divz_", s3);
+            let ldivz = head(lz_r);
+            let __th_1 = tail(lz_r);
+            let __th_2 = xa_be_a64_emit(vec![sym("cbz"), rb, ldivz], __th_1);
+            let __th_3 = xa_be_a64_emit_cold(vec![sym("lbl"), ldivz], __th_2);
+            xa_be_a64_emit_trap_call_cold("rt_div_zero", fr, __th_3)
+        }
     };
     let s5 = if al_truthy(&(rem_p)) {
         {

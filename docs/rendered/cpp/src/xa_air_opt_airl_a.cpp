@@ -3307,6 +3307,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
       true
     );
+  } else if (!(al_is_null(xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)))) {
+    return xa_air_opt_l_sr_mul_k(
+      insts,
+      i,
+      n,
+      valtbl,
+      blocks,
+      tag0_m,
+      ci64_m,
+      cb1_m,
+      not_b1_m,
+      def_m,
+      subst,
+      ext1,
+      tmp_id,
+      acc,
+      chg,
+      d0,
+      dsts,
+      facts,
+      isrc,
+      attrs,
+      xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)
+    );
   } else if (!(al_is_null(xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m)))) {
     const auto br = xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m);
     const auto bk = al_head(br);

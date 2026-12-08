@@ -727,6 +727,7 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("madd"):
     case sym("msub"):
     case sym("lslv"):
@@ -1745,6 +1746,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -2256,6 +2258,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):

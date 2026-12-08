@@ -228,7 +228,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_preamble_stmts(auto acr_pool_p);
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_path_a_form();
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_path_b_form(auto acr_pool_p);
-[[nodiscard]] AlVal xa_air_rt_w1s_acr_grow_young();
+[[nodiscard]] AlVal xa_air_rt_w1s_acr_grow_young(auto surv_expr);
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_path_c_form(auto acr_pool_p);
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_path_c_inner(auto acr_pool_p);
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_w1s_parse_lisp_core_main_form();
@@ -1692,7 +1692,24 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       sexp(al_sym("=="), al_sym("maj_req"), int64_t{0}),
       sexp(al_sym("!="), al_sym("ns"), int64_t{0}),
       sexp(al_sym("!="), al_sym("os"), int64_t{0}),
-      sexp(al_sym("u<="), sexp(al_sym("+"), al_sym("ob"), al_sym("used_n")), al_sym("oe"))
+      sexp(
+        al_sym("u<="),
+        sexp(al_sym("+"), al_sym("ob"), al_sym("used_n")),
+        al_unquote([&]() -> AlVal {
+          if (al_truthy(acr_pool_p)) {
+            return sexp(
+              al_sym("call"),
+              "rt_acr_old_soft_end",
+              al_sym("tc"),
+              al_sym("os"),
+              al_sym("oe"),
+              al_sym("nsz")
+            );
+          } else {
+            return al_sym("oe");
+          }
+        }())
+      )
     ),
     sexp(
       al_sym("let"),
@@ -1825,7 +1842,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             sexp(al_sym("tc-store"), al_sym("old-alt-end"), int64_t{0})
           )
         ),
-        al_unquote_splice(al_if(al_truthy(acr_pool_p), [&]() { return al_list(xa_air_rt_w1s_acr_grow_young()); }, [&]() { return nullptr; })),
+        al_unquote_splice(al_if(al_truthy(acr_pool_p), [&]() { return al_list(xa_air_rt_w1s_acr_grow_young(sexp(al_sym("-"), al_sym("new_ob"), al_sym("scan_s")))); }, [&]() { return nullptr; })),
         sexp(
           al_sym("set!"),
           al_sym("ne"),
@@ -1875,10 +1892,11 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
   ));
 }
 
-/// Move an emptied ACR nursery only after all roots and weak objects have been processed.
+/// Move an emptied ACR nursery only after all roots and weak objects have been processed; surv-expr names the bytes
+/// the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
 // local
-[[nodiscard]] AlVal xa_air_rt_w1s_acr_grow_young() {
-  return sexp(
+[[nodiscard]] AlVal xa_air_rt_w1s_acr_grow_young(auto surv_expr) {
+  return al_quasiquote(sexp(
     al_sym("let"),
     sexp(
       sexp(
@@ -1919,7 +1937,8 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               "rt_acr_nursery_grow",
               al_sym("ns"),
               al_sym("nsz"),
-              al_sym("large")
+              al_sym("large"),
+              al_unquote(surv_expr)
             )
           )
         ),
@@ -1934,10 +1953,10 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         )
       )
     )
-  );
+  ));
 }
 
-/// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
+/// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 2 MiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_path_c_alloc(auto acr_pool_p) {
   if (al_truthy(acr_pool_p)) {
@@ -1961,7 +1980,17 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(
                 al_sym("if"),
                 sexp(al_sym("u<="), al_sym("new_sz"), int64_t{524288}),
-                sexp(al_sym("set!"), al_sym("new_sz"), int64_t{524288})
+                sexp(al_sym("set!"), al_sym("new_sz"), int64_t{524288}),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("u<="), al_sym("new_sz"), int64_t{1048576}),
+                  sexp(al_sym("set!"), al_sym("new_sz"), int64_t{1048576}),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u<="), al_sym("new_sz"), int64_t{2097152}),
+                    sexp(al_sym("set!"), al_sym("new_sz"), int64_t{2097152})
+                  )
+                )
               )
             )
           )
@@ -2435,7 +2464,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
   }
 }
 
-/// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+/// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 2 MiB power-of-2 slabs untrimmed so they recycle intact (rt_acr_old_soft_end then bounds what minor collections promote into one).
 // local
 [[nodiscard]] AlVal xa_air_rt_w1s_rt_gc_run_path_c_trim(auto acr_pool_p) {
   if (al_truthy(acr_pool_p)) {
@@ -2443,7 +2472,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("if"),
       sexp(
         al_sym("or"),
-        sexp(al_sym("u>"), al_sym("new_sz"), int64_t{524288}),
+        sexp(al_sym("u>"), al_sym("new_sz"), int64_t{2097152}),
         sexp(al_sym("u<"), al_sym("new_sz"), int64_t{65536}),
         sexp(
           al_sym("!="),
@@ -2710,7 +2739,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       ),
       sexp(al_sym("tc-store"), al_sym("old-alt-start"), int64_t{0}),
       sexp(al_sym("tc-store"), al_sym("old-alt-end"), int64_t{0}),
-      al_unquote_splice(al_if(al_truthy(acr_pool_p), [&]() { return al_list(xa_air_rt_w1s_acr_grow_young()); }, [&]() { return nullptr; })),
+      al_unquote_splice(al_if(al_truthy(acr_pool_p), [&]() { return al_list(xa_air_rt_w1s_acr_grow_young(int64_t{0})); }, [&]() { return nullptr; })),
       sexp(
         al_sym("if"),
         sexp(al_sym("!="), al_sym("ns"), int64_t{0}),

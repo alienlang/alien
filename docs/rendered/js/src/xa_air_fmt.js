@@ -535,7 +535,10 @@ function xaAirReservedClauseP(hd) {
         al_equal(hd, "wproof-calls") ||
         (
           al_equal(hd, "abi") ||
-          (al_equal(hd, "fma3") || (al_equal(hd, "f16c") || al_equal(hd, "fpre")))
+          (
+            al_equal(hd, "fma3") ||
+            (al_equal(hd, "f16c") || (al_equal(hd, "fpre") || (al_equal(hd, "nz") || al_equal(hd, "u32"))))
+          )
         )
       )
     )
@@ -543,7 +546,7 @@ function xaAirReservedClauseP(hd) {
 }
 
 /**
- * Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`), rejected in parsed input
+ * Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
  * as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
  */
 /** @returns {boolean} */
@@ -551,7 +554,10 @@ function xaAirReservedFnAttrP(x) {
   const k = ((pairp(x) && al_truthy(xaAirProperListP(x))) ? xaAirIdentStr(head(x)) : ((symbolp(x) || stringp(x)) ? xaAirIdentStr(x) : null));
   return (
     al_equal(k, "h-final") ||
-    (al_equal(k, "wproof-body") || (al_equal(k, "wproof-calls") || al_equal(k, "fpre")))
+    (
+      al_equal(k, "wproof-body") ||
+      (al_equal(k, "wproof-calls") || (al_equal(k, "fpre") || al_equal(k, "mod-local")))
+    )
   );
 }
 

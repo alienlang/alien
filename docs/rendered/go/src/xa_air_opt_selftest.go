@@ -3048,7 +3048,7 @@ func xaAirOptStScanIvSelftest() any {
 				},
 				xaAirOptStSrngBinopChecks(),
 			),
-			xaAirOptSuSelftest(),
+			append(xaAirOptSuSelftest(), xaAirOptKdSelftest()),
 		)
 	}
 }

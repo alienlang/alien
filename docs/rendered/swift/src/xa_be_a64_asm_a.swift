@@ -972,7 +972,7 @@ func xaBeA64PeepKillsGprP(_ ins: Any?, _ d: Any?) -> Any? {
         return nth(1, ins) == d
     case "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "ldur-x", "ldr-x", "ldur-w", "ldr-w", "ldursw-x", "ldrsw-x", "ldur-h", "ldr-h", "ldursh-x", "ldrsh-x", "ldur-b", "ldr-b", "ldursb-x", "ldrsb-x":
         return (nth(1, ins) == d && !(nth(2, ins) == d))
-    case "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx":
+    case "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx":
         return (nth(1, ins) == d && !(nth(2, ins) == d) && !(nth(3, ins) == d))
     case "madd", "msub":
         return (nth(1, ins) == d && !(nth(2, ins) == d) && !(nth(3, ins) == d) && !(nth(4, ins) == d))
@@ -1007,7 +1007,7 @@ func xaBeA64PeepFoldMovOp(_ d: Any?, _ s: Any?, _ ins1: Any?) -> Any? {
         } else {
             return nil
         }
-    case "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32":
+    case "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32":
         if (nth(1, ins1) == d && (nth(2, ins1) == d || nth(3, ins1) == d)) {
             return [op1, d, (nth(2, ins1) == d ? s : nth(2, ins1)), (nth(3, ins1) == d ? s : nth(3, ins1))]
         } else {
@@ -1050,7 +1050,7 @@ func xaBeA64PeepNotReadsGprP(_ ins: Any?, _ d: Any?) -> Any? {
         return true
     case "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "ldur-x", "ldr-x", "ldur-w", "ldr-w", "ldursw-x", "ldrsw-x", "ldur-h", "ldr-h", "ldursh-x", "ldrsh-x", "ldur-b", "ldr-b", "ldursb-x", "ldrsb-x":
         return !(nth(2, ins) == d)
-    case "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx":
+    case "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "csel", "csinc", "csinv", "csneg", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx":
         return (!(nth(2, ins) == d) && !(nth(3, ins) == d))
     case "madd", "msub":
         return (!(nth(2, ins) == d) && !(nth(3, ins) == d) && !(nth(4, ins) == d))
@@ -1518,7 +1518,7 @@ func xaBeA64PeepCopyProp(_ ins: Any?, _ copyM: Any?) -> Any? {
             } else {
                 return [op, nth(1, ins), na, nth(3, ins), nth(4, ins)]
             }
-        case "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32":
+        case "add-r", "sub-r", "adds-r", "subs-r", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32":
             let a = nth(2, ins)
             let b = nth(3, ins)
             let na = xaBeA64PeepCpReg(a, copyM)
@@ -1909,7 +1909,7 @@ private func xaBeA64PeepPairLdstLoop(_ xs: Any?, _ acc: Any?, _ fpOnly: Any?) ->
 /// Return true when opcode `op` defines a single GPR in operand slot 1.
 func xaBeA64PeepSingleGprDefP(_ op: Any?) -> Any? {
     switch op {
-    case "mov-rr", "movz", "movn", "movk", "add-i", "add-i12", "sub-i", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "madd", "msub", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "lslv", "lsrv", "asrv", "rorv", "rorv32", "ror-i32", "ror-i64", "ubfm", "sbfm", "rbit", "clz", "rev", "rev32", "neg-r", "mvn-r", "cset", "csel", "csinc", "csinv", "csneg", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx":
+    case "mov-rr", "movz", "movn", "movk", "add-i", "add-i12", "sub-i", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-r", "sub-r", "adds-r", "subs-r", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "madd", "msub", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "lslv", "lsrv", "asrv", "rorv", "rorv32", "ror-i32", "ror-i64", "ubfm", "sbfm", "rbit", "clz", "rev", "rev32", "neg-r", "mvn-r", "cset", "csel", "csinc", "csinv", "csneg", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx":
         return true
     default:
         return nil
@@ -2170,7 +2170,7 @@ func xaBeA64PeepFpdStep(_ ins: Any?, _ fpd: Any?, _ env: Any?, _ ssm: Any?) -> A
         return xaBeA64PeepFpdSet(nth(1, ins), xaBeA64PeepFpdAlu1P(ins, op, fpd, ssm), fpd)
     case "movk":
         return xaBeA64PeepFpdSet(nth(1, ins), xaBeA64PeepFpdSrcP(nth(1, ins), fpd), fpd)
-    case "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg":
+    case "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg":
         return xaBeA64PeepFpdSet(
             nth(1, ins),
             (xaBeA64PeepFpdSrcP(nth(2, ins), fpd) != nil || xaBeA64PeepFpdSrcP(nth(3, ins), fpd) != nil),
@@ -2372,7 +2372,7 @@ private func xaBeA64PeepFpdMayDeriveP(_ xs: Any?, _ ssm: Any?) -> Any? {
             } else {
                 return xaBeA64PeepFpdMayDeriveP(xs.1, ssm)
             }
-        case "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg":
+        case "add-r", "sub-r", "adds-r", "subs-r", "add-ext", "sub-ext", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r", "bic-r", "orr-r", "eor-r", "orn-r", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "mul", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "csel", "csinc", "csinv", "csneg":
             if (cadr(ins) < 29 && (nth(2, ins) == 29 || nth(3, ins) == 29)) {
                 return true
             } else {

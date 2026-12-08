@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 257 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4908,5 +4908,573 @@ func xaAirOptLDpLoopSrngRec(fromB any, tid any, cfg any, srng any, cmpM any, dep
 // Entry point called by `xa-air-opt-l-dp-push-edge` to seed proven inductive `i64` IV intervals at natural loop `tid`.
 func xaAirOptLDpLoopSrng(fromB any, tid any, cfg any, srng any, cmpM any) any {
 	return xaAirOptLDpLoopSrngRec(fromB, tid, cfg, srng, cmpM, 2)
+}
+
+// Collect Alien function names targeted by `(export-c ...)` declarations into `acc` set.
+// local
+func xaAirLExpcFnSet(exps any, acc any) any {
+	if (exps == nil) {
+		return acc
+	} else {
+		afn := stringDowncase(alStr(xaFfiExpAlienFn(alHead(exps))))
+		return xaAirLExpcFnSet(alTail(exps), alPut(acc, afn, true))
+	}
+}
+
+// Build lowercased set of Alien function names targeted by static `ffi-callback` declarations.
+// local
+func xaAirLCbFnSet(names any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		return xaAirLCbFnSet(alTail(names), alPut(acc, stringDowncase(alStr(alHead(names))), true))
+	}
+}
+
+// Attach `"mod-local"` to strictly private `def-` AIR functions (not entry, not hook, not `(export ...)`,
+// not `(export-c ...)`, not an `ffi-callback` target) so AIR-L may propagate closed-world call-site ranges.
+// local
+func xaAirLTagModLocalsLoop(fns any, locals any, exports any, expcM any, cbSet any, tfn any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		nm := alStr(xaAirFnName(fn))
+		dnm := stringDowncase(nm)
+		attrs := xaAirFnAttrs(fn)
+		ok := alAnd(
+			xaSbGetVal(nm, locals),
+			func() any {
+				return ((!(alEqual(nm, tfn))) &&
+					(!alTruthy(xaAirLCwHookNameP(nm))) &&
+					(!(alTruthy(xaSbHasP(nm, exports)))) &&
+					(!(alHas(expcM, dnm))) &&
+					(!(alHas(cbSet, dnm))) &&
+					(!(alTruthy(xaAirVHasAttrP(attrs, "entry")))) &&
+					(!(alTruthy(xaAirVHasAttrP(attrs, "ffi-export")))) &&
+					(!(alTruthy(xaAirVHasAttrP(attrs, "mod-local")))))
+			},
+		)
+		nfn := func() any {
+			if alTruthy(ok) {
+				return xaAirMkFn(
+					xaAirFnName(fn),
+					xaAirFnParams(fn),
+					xaAirFnRets(fn),
+					xaAirFnEffects(fn),
+					xaAirFnCaps(fn),
+					xaAirFnBlocks(fn),
+					xaAirFnValtbl(fn),
+					xaAirFnValord(fn),
+					xaAirFnBlkidx(fn),
+					alCons("mod-local", attrs),
+				)
+			} else {
+				return fn
+			}
+		}()
+		return xaAirLTagModLocalsLoop(alTail(fns), locals, exports, expcM, cbSet, tfn, alCons(nfn, acc))
+	}
+}
+
+func xaAirLTagModLocals(fns any, cmod any, tfn any, cbMap any) any {
+	locals := xaCmodXcmlocals(cmod)
+	exports := xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{})
+	exps := alTail(xaFfiCollectDecls(xaCmodXcmtops(cmod)))
+	expcM := xaAirLExpcFnSet(exps, map[any]any{})
+	cbSet := xaAirLCbFnSet(xaObjCbFnNames(xaFfiCollectCallbacks(cmod), nil), map[any]any{})
+	return xaAirLTagModLocalsLoop(fns, locals, exports, expcM, cbSet, tfn, nil)
+}
+
+// Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+// local
+func xaAirOptKdMarkEscOps(stk any, escM any) any {
+	if (stk == nil) {
+		return escM
+	} else {
+		a := alHead(stk)
+		r := alTail(stk)
+		tg := xaAirVOpTag(a)
+		if alEq(tg, alSym("imm-sym")) {
+			return xaAirOptKdMarkEscOps(r, alPut(escM, alStr(xaAirVOpArg1(a)), true))
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirOptKdMarkEscOps(xaAppendFast(xaAirVOpArg2(a), r), escM)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirOptKdMarkEscOps(alCons(nth(2, a), r), escM)
+		} else {
+			return xaAirOptKdMarkEscOps(r, escM)
+		}
+	}
+}
+
+// Collect constant integer values defined locally in a caller block (respecting destination width and l.fix.word tag masking).
+// local
+func xaAirOptKdCallerConsts(insts []any, i int64, n int64, cm any) any {
+	if (i >= n) {
+		return cm
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		dn := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		dty := func() any { if (dn == nil) { return "" }; return alStr(xaAirVDstType(alHead(dsts))) }()
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		tag0P := xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0")
+		ncm := func() any {
+			if (dn == nil) {
+				return cm
+			} else if (alEqual(op, "h.const") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")) &&
+				alTruthy(xaAirLFixnumFits(xaAirVOpArg1(alHead(args))))) {
+				w := (8 * xaAirVOpArg1(alHead(args)))
+				return alPut(cm, dn, alCons(w, w))
+			} else if (alEqual(op, "l.add") &&
+				alEqual(dty, "i64") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alEq(xaAirVOpTag(nth(0, args)), alSym("imm-i")) &&
+				alEqual(nth(1, args), []any{alSym("imm-i"), 0})) {
+				w := xaAirOptKbWrap(xaAirVOpArg1(nth(0, args)))
+				return alPut(cm, dn, alCons(w, w))
+			} else if (alEqual(op, "l.fix.word") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-i"))) {
+				w0 := xaAirOptKbWrap(xaAirVOpArg1(alHead(args)))
+				w := func() any { if alTruthy(tag0P) { return w0 }; return xaAirOptKbAnd(w0, -8) }()
+				return alPut(cm, dn, alCons(w, w))
+			} else if (alEqual(op, "l.fix.word") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+				alHas(cm, xaAirVOpArg1(alHead(args)))) {
+				r := alGet(cm, xaAirVOpArg1(alHead(args)))
+				if alTruthy(tag0P) {
+					return alPut(cm, dn, r)
+				} else if (pairp(r) && (alHead(r) == alTail(r))) {
+					w := xaAirOptKbAnd(alHead(r), -8)
+					return alPut(cm, dn, alCons(w, w))
+				} else {
+					return cm
+				}
+			} else if ((alEqual(op, "l.val.bits") || alEqual(op, "h.refine")) &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+				alHas(cm, xaAirVOpArg1(alHead(args)))) {
+				return alPut(cm, dn, alGet(cm, xaAirVOpArg1(alHead(args))))
+			} else {
+				return cm
+			}
+		}()
+		return xaAirOptKdCallerConsts(insts, alWrap((i + 1)), n, ncm)
+	}
+}
+
+// Resolve call argument operands under `cm` into a list of intervals (nil per unknown slot).
+// local
+func xaAirOptKdEvalCargs(args any, cm any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(args)
+		tg := xaAirVOpTag(a)
+		r := func() any {
+			if alEq(tg, alSym("var")) {
+				return alGet(cm, xaAirVOpArg1(a))
+			} else if alEq(tg, alSym("imm-i")) {
+				w := xaAirOptKbWrap(xaAirVOpArg1(a))
+				return alCons(w, w)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirOptKdEvalCargs(alTail(args), cm, alCons(r, acc))
+	}
+}
+
+// Join two equal-length interval lists elementwise.
+// local
+func xaAirOptKdJoinTuples(a any, b any, acc any) any {
+	if ((a == nil) || (b == nil)) {
+		return reverse(acc)
+	} else {
+		x := alHead(a)
+		y := alHead(b)
+		j := func() any { if ((x == nil) || (y == nil)) { return nil }; return alCons(func() any { if (alHead(x) < alHead(y)) { return alHead(x) }; return alHead(y) }(), func() any { if (alTail(x) > alTail(y)) { return alTail(x) }; return alTail(y) }()) }()
+		return xaAirOptKdJoinTuples(alTail(a), alTail(b), alCons(j, acc))
+	}
+}
+
+// Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
+// local
+func xaAirOptKdAddSeed(tgt any, tup any, seedM any) any {
+	if (!(alHas(seedM, tgt))) {
+		return alPut(seedM, tgt, tup)
+	} else {
+		old := alGet(seedM, tgt)
+		if (xaListLen(old) == xaListLen(tup)) {
+			return alPut(seedM, tgt, xaAirOptKdJoinTuples(old, tup, nil))
+		} else {
+			return alPut(seedM, tgt, alSym("bad"))
+		}
+	}
+}
+
+// Scan instructions of caller `self` for escapes and ALL direct calls (including self-calls, which are fresh activations).
+// local
+func xaAirOptKdScanCallInsts(insts []any, i int64, n int64, self any, cm any, escM any, seedM any) any {
+	if (i >= n) {
+		return alCons(escM, seedM)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		if (alEqual(op, "call") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+			tgt := alStr(xaAirVOpArg1(alHead(args)))
+			nesc := xaAirOptKdMarkEscOps(alTail(args), escM)
+			nseed := xaAirOptKdAddSeed(tgt, xaAirOptKdEvalCargs(alTail(args), cm, nil), seedM)
+			return xaAirOptKdScanCallInsts(insts, alWrap((i + 1)), n, self, cm, nesc, nseed)
+		} else {
+			return xaAirOptKdScanCallInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				self,
+				cm,
+				xaAirOptKdMarkEscOps(args, escM),
+				seedM,
+			)
+		}
+	}
+}
+
+// local
+func xaAirOptKdScanCallBlks(blocks []any, b int64, nb int64, self any, cm any, escM any, seedM any) any {
+	if (b >= nb) {
+		return alCons(escM, seedM)
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		cm1 := xaAirOptKdCallerConsts(insts, 0, alLen(insts), cm)
+		ir := xaAirOptKdScanCallInsts(insts, 0, alLen(insts), self, cm1, escM, seedM)
+		term := xaAirBlkTerm(blk)
+		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+		if (alEqual(top, "tailcall") && pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) {
+			tgt := alStr(xaAirVOpArg1(alHead(targs)))
+			nesc := xaAirOptKdMarkEscOps(alTail(targs), alHead(ir))
+			nseed := xaAirOptKdAddSeed(tgt, xaAirOptKdEvalCargs(alTail(targs), cm1, nil), alTail(ir))
+			return xaAirOptKdScanCallBlks(blocks, alWrap((b + 1)), nb, self, cm1, nesc, nseed)
+		} else {
+			return xaAirOptKdScanCallBlks(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				self,
+				cm1,
+				xaAirOptKdMarkEscOps(targs, alHead(ir)),
+				alTail(ir),
+			)
+		}
+	}
+}
+
+// local
+func xaAirOptKdScanFns(fns any, escM any, seedM any) any {
+	if (fns == nil) {
+		return alCons(escM, seedM)
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		r := xaAirOptKdScanCallBlks(blks, 0, alLen(blks), alStr(xaAirFnName(fn)), map[any]any{}, escM, seedM)
+		return xaAirOptKdScanFns(alTail(fns), alHead(r), alTail(r))
+	}
+}
+
+// Tail-recursively mark any `(sym name)` or `(imm-sym name)` inside module `data` records as escaped.
+// local
+func xaAirOptKdScanDataStk(stk any, escM any) any {
+	if (stk == nil) {
+		return escM
+	} else {
+		x := alHead(stk)
+		r := alTail(stk)
+		if (!pairp(x)) {
+			return xaAirOptKdScanDataStk(r, escM)
+		} else if ((alEq(alHead(x), alSym("sym")) || alEq(alHead(x), alSym("imm-sym"))) && pairp(alTail(x))) {
+			return xaAirOptKdScanDataStk(r, alPut(escM, alStr(alHead(alTail(x))), true))
+		} else {
+			return xaAirOptKdScanDataStk(alCons(alHead(x), alCons(alTail(x), r)), escM)
+		}
+	}
+}
+
+// local
+func xaAirOptKdScanData(ds any, escM any) any {
+	return xaAirOptKdScanDataStk(ds, escM)
+}
+
+// local
+func xaAirOptKdHasNonnilP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (!(alHead(xs) == nil)) {
+		return true
+	} else {
+		return xaAirOptKdHasNonnilP(alTail(xs))
+	}
+}
+
+// local
+func xaAirOptKdModLocalOkP(fn any) any {
+	attrs := xaAirFnAttrs(fn)
+	return alAnd(
+		xaAirVHasAttrP(attrs, "mod-local"),
+		func() any {
+			return ((!(alTruthy(xaAirVHasAttrP(attrs, "entry")))) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "ffi-export")))))
+		},
+	)
+}
+
+// local
+func xaAirOptKdApplyModFns(fns any, escM any, seedM any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		nm := alStr(xaAirFnName(fn))
+		tup := func() any { if (alTruthy(xaAirOptKdModLocalOkP(fn)) && (!(alHas(escM, nm))) && alHas(seedM, nm)) { return alGet(seedM, nm) }; return nil }()
+		ok := alAnd(
+			pairp(tup),
+			func() any {
+				return alAnd(
+					(xaListLen(tup) == xaListLen(xaAirFnParams(fn))),
+					func() any {
+						return xaAirOptKdHasNonnilP(tup)
+					},
+				)
+			},
+		)
+		fn1 := func() any { if alTruthy(ok) { return xaAirOptKdFnSeeded(fn, tup) }; return fn }()
+		return xaAirOptKdApplyModFns(alTail(fns), escM, seedM, alCons(fn1, acc))
+	}
+}
+
+// Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
+func xaAirOptKdCollectSeeds(fns any, data any) any {
+	esc0 := xaAirOptKdScanData(data, map[any]any{})
+	return xaAirOptKdScanFns(fns, esc0, map[any]any{})
+}
+
+// Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
+func xaAirOptKdApplyOne(fn any, kdCtx any) any {
+	if ((kdCtx == nil) || (alLen(alTail(kdCtx)) == 0)) {
+		return fn
+	} else {
+		nm := alStr(xaAirFnName(fn))
+		escM := alHead(kdCtx)
+		seedM := alTail(kdCtx)
+		tup := func() any { if (alTruthy(xaAirOptKdModLocalOkP(fn)) && (!(alHas(escM, nm))) && alHas(seedM, nm)) { return alGet(seedM, nm) }; return nil }()
+		ok := alAnd(
+			pairp(tup),
+			func() any {
+				return alAnd(
+					(xaListLen(tup) == xaListLen(xaAirFnParams(fn))),
+					func() any {
+						return xaAirOptKdHasNonnilP(tup)
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return xaAirOptKdFnSeeded(fn, tup)
+		} else {
+			return fn
+		}
+	}
+}
+
+// Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
+func xaAirOptKdModPass(fns any, data any) any {
+	sr := xaAirOptKdCollectSeeds(fns, data)
+	if (alLen(alTail(sr)) == 0) {
+		return fns
+	} else {
+		return xaAirOptKdApplyModFns(fns, alHead(sr), alTail(sr), nil)
+	}
+}
+
+// Helper attaching `"mod-local"` in-memory on selected fixture functions (cannot be parsed from text).
+// local
+func xaAirOptKdStTagLocal(fns any, names any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		nm := alStr(xaAirFnName(fn))
+		nfn := func() any {
+			if (!(member(nm, names) == nil)) {
+				return xaAirMkFn(
+					xaAirFnName(fn),
+					xaAirFnParams(fn),
+					xaAirFnRets(fn),
+					xaAirFnEffects(fn),
+					xaAirFnCaps(fn),
+					xaAirFnBlocks(fn),
+					xaAirFnValtbl(fn),
+					xaAirFnValord(fn),
+					xaAirFnBlkidx(fn),
+					alCons("mod-local", xaAirFnAttrs(fn)),
+				)
+			} else {
+				return fn
+			}
+		}()
+		return xaAirOptKdStTagLocal(alTail(fns), names, alCons(nfn, acc))
+	}
+}
+
+// Unit & IR selftest for range-aware division narrowing (`xa-air-opt-kd-fn`), floor-div sign-adjust elision,
+// `mod-local` closed-world seeding, soundness guards (seq-loop forward widening, both-point cmp orientation,
+// self-call arg joining, un-tagged l.fix.word masking, reserved parser rejection of nz/u32/mod-local),
+// and `l.mul` `2^k +/- 1` / tagged `(y >> 3) * (8 * C)`.
+func xaAirOptKdStSrc() any {
+	return alCat("(air-module kd_st\n", "  (func kd_pos_u32 ((x i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((x i64))\n", "      (= (m i64) (l.and x (i 4095)))\n", "      (= (d i64) (l.add m (i 1)))\n", "      (= (q i64) (l.sdiv (i 2000000) d))\n", "      (= (p i64) (l.mul q d))\n", "      (= (r i64) (l.sub (i 2000000) p))\n", "      (= (adj i64) (l.sar r (i 63)))\n", "      (= (out i64) (l.add q adj))\n", "      (ret out)))\n", "  (func kd_signed_keep ((a i64) (b i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((a i64) (b i64))\n", "      (= (q i64) (l.sdiv a b))\n", "      (ret q)))\n", "  (func kd_mul_k ((x val (fix))) -> (i64)\n", "    (attrs (effects) loop-opt)\n", "    (block entry ((x val (fix)))\n", "      (= (w i64) (l.val.bits x))\n", "      (= (u i64) (l.sar w (i 3)))\n", "      (= (m1 i64) (l.mul u (i 248)))\n", "      (= (m2 i64) (l.mul u (i 8828121960)))\n", "      (= (r i64) (l.add m1 m2))\n", "      (ret r)))\n", "  (func kd_seq_loops ((k i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((k i64)) (jump la (i 1)))\n", "    (block la ((i i64)) (attrs loop-header) (= (ca b1) (l.eq k (i 0))) (br ca (la (i 0)) (lb i (i 0))))\n", "    (block lb ((d i64) (z i64)) (attrs loop-header) (= (cb b1) (l.eq z (i 0))) (br cb (lb d (i 1)) done))\n", "    (block done () (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n", "  (func kd_both_pt_cmp ((x i64) (y i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((x i64) (y i64)) (= (c b1) (l.lt x y)) (= (cx b1) (l.eq x (i 0))) (br cx bx done))\n", "    (block bx () (= (cy b1) (l.eq y (i 1))) (br cy by done))\n", "    (block by () (br c bt done))\n", "    (block bt () (= (q i64) (l.sdiv (i 10) x)) (ret q))\n", "    (block done () (ret (i 0))))\n", "  (func kd_self_rec ((a i64)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((a i64)) (= (c b1) (l.eq a (i 1))) (br c r0 d0))\n", "    (block r0 () (= (rv i64) (call (sym kd_self_rec) (i 0))) (ret rv))\n", "    (block d0 () (= (q i64) (l.sdiv (i 10) a)) (ret q)))\n", "  (func kd_self_caller () -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry () (tailcall (sym kd_self_rec) (i 1))))\n", "  (func kd_fix_mask_callee ((v val)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n", "  (func kd_fix_mask_caller () -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry () (= (v val) (l.fix.word (i 9))) (tailcall (sym kd_fix_mask_callee) v)))\n", "  (func kd_fix_nil_callee ((v val)) -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n", "  (func kd_fix_nil_caller () -> (i64)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry () (= (v val) (l.fix.word (i 9)) (attr tag0 nil) (attr tag0 t)) (tailcall (sym kd_fix_nil_callee) v)))\n", "  (func kd_mod_loop ((i val (fix)) (n val (fix)) (b val (fix))) -> (val)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((i val (fix)) (n val (fix)) (b val (fix)))\n", "      (attrs loop-header)\n", "      (= (iw i64) (l.val.bits i))\n", "      (= (nw i64) (l.val.bits n))\n", "      (= (c b1) (l.ge iw nw))\n", "      (br c done body))\n", "    (block done () (ret b))\n", "    (block body ()\n", "      (= (bw i64) (l.val.bits b))\n", "      (= (bu i64) (l.sar bw (i 3)))\n", "      (= (q i64) (l.sdiv bu (i 10)))\n", "      (= (q8 i64) (l.shl q (i 3)))\n", "      (= (bv val) (l.fix.word q8) (attr tag0 t))\n", "      (= (i2 i64) (l.add iw (i 8)))\n", "      (= (iv val) (l.fix.word i2) (attr tag0 t))\n", "      (jump entry iv n bv)))\n", "  (func kd_caller ((n val (fix))) -> (val)\n", "    (attrs (effects div trap) loop-opt)\n", "    (block entry ((n val (fix)))\n", "      (= (z val) (h.const (i 0)))\n", "      (= (b0 val) (h.const (i 1000)))\n", "      (tailcall (sym kd_mod_loop) z n b0))))\n")
+}
+
+func xaAirOptKdSelftest() any {
+	pr := xaAirParseStr(xaAirOptKdStSrc())
+	pNz := xaAirParseStr("(air-module bad (func f ((a i64) (b i64)) -> (i64) (block e ((a i64) (b i64)) (= (q i64) (l.udiv a b) (attr nz t)) (ret q))))")
+	pU32 := xaAirParseStr("(air-module bad (func f ((a i64) (b i64)) -> (i64) (block e ((a i64) (b i64)) (= (q i64) (l.udiv a b) (attr u32 t)) (ret q))))")
+	pMl := xaAirParseStr("(air-module bad (func f ((a i64)) -> (i64) (attrs mod-local) (block e ((a i64)) (ret a))))")
+	if alTruthy(xaAirErrP(pr)) {
+		return []any{alCat("kd-parse: ", alStr(alTail(pr)))}
+	} else {
+		m00 := alTail(pr)
+		m0 := xaAirMkMod(
+			xaAirModName(m00),
+			xaAirModData(m00),
+			xaAirOptKdStTagLocal(
+				xaAirModFuncs(m00),
+				[]any{"kd_mod_loop", "kd_self_rec", "kd_fix_mask_callee", "kd_fix_nil_callee"},
+				nil,
+			),
+			xaAirModAttrs(m00),
+		)
+		v0 := xaAirVerifyModOpts(m0, true)
+		lo := xaAirOptLMod(m0)
+		m := func() any { if alTruthy(xaAirErrP(lo)) { return nil }; return alTail(lo) }()
+		v1 := func() any { if (m == nil) { return []any{nil, nil} }; return xaAirVerifyModOpts(m, true) }()
+		fPos := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_pos_u32") }()
+		fSgn := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_signed_keep") }()
+		fMk := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_mul_k") }()
+		fSeq := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_seq_loops") }()
+		fPt := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_both_pt_cmp") }()
+		fSr := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_self_rec") }()
+		fFm := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_fix_mask_callee") }()
+		fFn := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_fix_nil_callee") }()
+		fMl := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "kd_mod_loop") }()
+		return xaAirOptLicmStFails(
+			[]any{
+				xaAirOptLicmStCheck(xaAirErrP(pNz), "kd-parse-reject-nz"),
+				xaAirOptLicmStCheck(xaAirErrP(pU32), "kd-parse-reject-u32"),
+				xaAirOptLicmStCheck(xaAirErrP(pMl), "kd-parse-reject-mod-local"),
+				xaAirOptLicmStCheck((!(alHead(v0) == nil)), "kd-in-verify"),
+				xaAirOptLicmStCheck((!(alHead(v1) == nil)), "kd-out-verify"),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fPos,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_pos_u32", "l.udiv") == 1) &&
+								(xaAirOptLoopStN(m, "kd_pos_u32", "l.sdiv") == 0) &&
+								(xaAirOptLoopStN(m, "kd_pos_u32", "l.mul") == 0))
+						},
+					),
+					"kd-pos-u32-div-and-rem-elided",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fSgn,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_signed_keep", "l.sdiv") == 1) &&
+								(xaAirOptLoopStN(m, "kd_signed_keep", "l.udiv") == 0))
+						},
+					),
+					"kd-signed-div-preserved",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fMk,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_mul_k", "l.sar") == 0) &&
+								(xaAirOptLoopStN(m, "kd_mul_k", "l.shl") == 1) &&
+								(xaAirOptLoopStN(m, "kd_mul_k", "l.mul") == 1))
+						},
+					),
+					"kd-mul-k-and-tag0-sar-elided",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fSeq,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_seq_loops", "l.udiv") == 0) &&
+								(xaAirOptLoopStN(m, "kd_seq_loops", "l.sdiv") == 1))
+						},
+					),
+					"kd-seq-loop-fwd-edge-sound",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fPt,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_both_pt_cmp", "l.udiv") == 0) &&
+								(xaAirOptLoopStN(m, "kd_both_pt_cmp", "l.sdiv") == 1))
+						},
+					),
+					"kd-both-pt-cmp-orient-sound",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fSr,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_self_rec", "l.udiv") == 0) &&
+								(xaAirOptLoopStN(m, "kd_self_rec", "l.sdiv") == 1))
+						},
+					),
+					"kd-self-rec-call-sound",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fFm,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_fix_mask_callee", "l.udiv") == 0) &&
+								(xaAirOptLoopStN(m, "kd_fix_mask_callee", "l.sdiv") == 1))
+						},
+					),
+					"kd-fix-word-untagged-mask-sound",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fFn,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_fix_nil_callee", "l.udiv") == 0) &&
+								(xaAirOptLoopStN(m, "kd_fix_nil_callee", "l.sdiv") == 1))
+						},
+					),
+					"kd-fix-word-tag0-nil-sound",
+				),
+				xaAirOptLicmStCheck(
+					alAnd(
+						fMl,
+						func() any {
+							return ((xaAirOptLoopStN(m, "kd_mod_loop", "l.umulh") >= 1) &&
+								(xaAirOptLoopStN(m, "kd_mod_loop", "l.mulh") == 0) &&
+								(xaAirOptLoopStN(m, "kd_mod_loop", "l.sdiv") == 0))
+						},
+					),
+					"kd-mod-local-seed-umulh",
+				),
+			},
+			nil,
+		)
+	}
 }
 

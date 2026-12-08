@@ -2848,7 +2848,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         sexp(sexp(al_sym("b"), al_sym("i64"), int64_t{0})),
         sexp(
           al_sym("while"),
-          sexp(al_sym("<"), al_sym("b"), int64_t{4}),
+          sexp(al_sym("<"), al_sym("b"), int64_t{6}),
           sexp(
             al_sym("let*"),
             sexp(
@@ -2858,7 +2858,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 sexp(
                   al_sym("+"),
                   al_sym("tc"),
-                  sexp(al_sym("+"), int64_t{127536}, sexp(al_sym("shl"), al_sym("b"), int64_t{4}))
+                  sexp(al_sym("+"), int64_t{127792}, sexp(al_sym("shl"), al_sym("b"), int64_t{4}))
                 )
               ),
               sexp(
@@ -3375,6 +3375,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_sym("store-rel"),
         al_sym("i64"),
         sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tc_attached")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_nur_grown")),
         int64_t{0},
         int64_t{0}
       ),
