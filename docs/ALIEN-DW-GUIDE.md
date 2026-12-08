@@ -55,7 +55,7 @@ build/alien -O2 --strict-types --lib-dir lib --file tools/dw/alien_dw.aln --out-
 build/alien --strict-types --caps none --file lib/dw/verify_dw.aln --verify-native --json
 
 # 5. Mechanized Lean 4.36.0 proofs (requires lean)
-build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
+make verify-dw
 ```
 
 ---
