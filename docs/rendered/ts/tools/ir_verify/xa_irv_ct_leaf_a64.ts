@@ -491,7 +491,9 @@ export function xclA64Simd(w: bigint): unknown {
   } else if (((w & 2671643648n) === 236980224n)) {
     const o = xclAb(w, 12n, 5n);
     return xclA4([rd], (
-      ((o === 3n) || (al_truthy(member(o, [18n, 20n, 22n])) && (xclAb(w, 30n, 1n) === 1n)))
+      ((o === 3n) ||
+        (o === 6n) ||
+        (al_truthy(member(o, [18n, 20n, 22n])) && (xclAb(w, 30n, 1n) === 1n)))
         ? [rd, rn]
         : [rn]
     ), "simd 2-misc");

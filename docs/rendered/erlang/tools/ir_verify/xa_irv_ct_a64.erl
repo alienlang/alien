@@ -1080,8 +1080,7 @@ xca_ld(C, St, Idx, Dst, B, Ix, Disp, W, SignedP, Vn) ->
         false -> nil
     end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
-        true -> {values, C1, V0} = xcb_tc_path_load(C, St, Tco, xcb_where(C, Idx)),
-        V = xca_tc_region_join(C1, V0),
+        true -> {values, C1, V} = xcb_tc_load_w(C, St, Tco, W, SignedP, xcb_where(C, Idx)),
         {values, xcb_addr_check(C1, St, B, Ix, Idx), case (Dst =:= 31) of
     true -> St;
     false -> xcb_set_vn(St, Dst, V, Vn)
@@ -1148,7 +1147,12 @@ xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
     end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
         true -> C2 = xcb_addr_check(C1, St, B, Ix, Idx),
-        {values, al_put(C2, "gs", al_put(maps:get("gs", C2, nil), Tco, xct_join(maps:get(Tco, maps:get("gs", C2, nil), nil), V))), case (W =:= 8) of
+        C3 = xav_list_fold(
+            fun(Acc, S) -> al_put(Acc, "gs", al_put(maps:get("gs", Acc, nil), S, xct_join(maps:get(S, maps:get("gs", Acc, nil), nil), V))) end,
+            C2,
+            xcb_span(Tco, W)
+        ),
+        {values, C3, case (((Tco band 7) =:= 0) andalso (W =:= 8)) of
     true -> xcb_tc_path_store(St, Tco, V);
     false -> xcb_drop_tc(St)
 end, 0, nil};

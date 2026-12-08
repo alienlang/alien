@@ -764,8 +764,7 @@ pub fn xca_st_val(st: Val, rt: i64, vec_p: bool) -> Val {
 pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: i64, w: i64, signed_p: bool, vn: String) -> Val {
     let tco = (if (ix < 0) { xca_tc_off(xcb_reg(st, b), disp) } else { None });
     if (!tco.is_none()) {
-        let (c1, v0) = xcb_tc_path_load(c, st, tco, xcb_where(c, idx));
-        let v = xca_tc_region_join(c1, v0);
+        let (c1, v) = xcb_tc_load_w(c, st, tco, w, signed_p, xcb_where(c, idx));
         (xcb_addr_check(c1, st, b, ix, idx), (if (dst == 31) { st } else { xcb_set_vn(st, dst, v, vn) }), 0, None)
     } else {
         let (c2, av) = xcb_load(c, st, b, ix, disp, w, signed_p, idx);
@@ -820,7 +819,14 @@ pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, disp: i64, w: i6
     };
     if (!tco.is_none()) {
         let c2 = xcb_addr_check(c1, st, b, ix, idx);
-        (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), (if (w == 8) { xcb_tc_path_store(st, tco, v) } else { xcb_drop_tc(st) }), 0, None)
+        let c3 = xav_list_fold(
+            (|acc: XaiCfgMap, s: i64| -> XaiCfgMap {
+                map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))
+            }),
+            c2,
+            xcb_span(tco, w)
+        );
+        (c3, (if (((tco & 7) == 0) && (w == 8)) { xcb_tc_path_store(st, tco, v) } else { xcb_drop_tc(st) }), 0, None)
     } else {
         let (c2, st2) = xcb_store(c1, st, b, ix, disp, w, v, idx);
         (c2, (if al_truthy(&(tc_p)) { xcb_drop_tc(st2) } else { st2 }), 0, None)

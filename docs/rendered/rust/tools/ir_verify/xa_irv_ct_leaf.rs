@@ -286,7 +286,7 @@ pub fn xcl_ea(st: Val, mem: Val) -> Val {
         }
     } else if (bv == 4) {
         vec![1, 0, 0]
-    } else if ((bv == 3) && (x < 0)) {
+    } else if ((bv == 3) || (xv == 3)) {
         vec![2, d, d]
     } else {
         vec![3, 0, 0]
@@ -560,6 +560,8 @@ pub fn xcl_addi_v(v: i64, imm: i64) -> i64 {
 pub fn xcl_add2_v(a: i64, b: i64) -> i64 {
     if ((a == 2) || (b == 2)) {
         2
+    } else if ((a == 3) || (b == 3)) {
+        3
     } else if ((xcl_k(a) == 5) && (xcl_ub(b) >= 0)) {
         xcl_spv(xcl_splo(a), al_wrap((xcl_sphi(a) + xcl_ub(b))))
     } else if ((xcl_k(b) == 5) && (xcl_ub(a) >= 0)) {
@@ -571,7 +573,7 @@ pub fn xcl_add2_v(a: i64, b: i64) -> i64 {
     }
 }
 
-/// Value of `lea` of mem.
+/// Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
 pub fn xcl_lea_v(st: Val, mem: Val) -> i64 {
     let b = al_at(mem, 0);
     let x = al_at(mem, 1);
@@ -580,8 +582,8 @@ pub fn xcl_lea_v(st: Val, mem: Val) -> i64 {
     let xv = (if (x >= 0) { xcl_rv(st, x) } else { xcl_pv(0) });
     if ((bv == 2) || (xv == 2)) {
         2
-    } else if (b == -2) {
-        1
+    } else if ((b == -2) || (bv == 3) || (xv == 3)) {
+        3
     } else if ((xcl_k(bv) == 5) && (xcl_ub(xv) >= 0)) {
         xcl_spv(al_wrap((xcl_splo(bv) + d)), al_wrap((al_wrap((xcl_sphi(bv) + d)) + al_wrap((xcl_ub(xv) * al_at(mem, 5))))))
     } else {
@@ -2468,7 +2470,8 @@ pub fn xcl_find_symtab(s: String, shoff: i64, i: i64, n: i64) -> i64 {
     }
 }
 
-/// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+/// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+/// with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
 pub fn xcl_ptload_ok(s: String, phoff: i64, phent: i64, phnum: i64, i: i64, va: i64, sz: i64, foff: i64, hits: i64) -> bool {
     if (i >= phnum) {
         (hits == 1)
@@ -2486,6 +2489,10 @@ pub fn xcl_ptload_ok(s: String, phoff: i64, phent: i64, phnum: i64, i: i64, va: 
             let end = al_wrap((va + sz));
             let pve = al_wrap((pv + pmsz));
             let pfe = al_wrap((po + pfsz));
+            let va_pg = (va & -4096);
+            let end_pg = (al_wrap((end + 4095)) & -4096);
+            let pv_pg = (pv & -4096);
+            let pve_pg = (al_wrap((pve + 4095)) & -4096);
             if ((po < 0) ||
                 (pv < 0) ||
                 (pfsz < 0) ||
@@ -2493,9 +2500,13 @@ pub fn xcl_ptload_ok(s: String, phoff: i64, phent: i64, phnum: i64, i: i64, va: 
                 (pfsz > pmsz) ||
                 (pve < pv) ||
                 (pfe < po) ||
-                (pfe > s.len())) {
+                (pfe > s.len()) ||
+                (va < 0) ||
+                (end < va) ||
+                (end_pg < va_pg) ||
+                (pve_pg < pv_pg)) {
                 None
-            } else if ((end <= pv) || (va >= pve)) {
+            } else if ((end_pg <= pv_pg) || (va_pg >= pve_pg)) {
                 xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
             } else if ((!((pf & 1) == 0)) &&
                 (va >= 0) &&
@@ -2511,7 +2522,7 @@ pub fn xcl_ptload_ok(s: String, phoff: i64, phent: i64, phnum: i64, i: i64, va: 
     }
 }
 
-/// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
+/// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
 pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, phoff: i64, phent: i64, phnum: i64, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
@@ -2548,11 +2559,11 @@ pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, phoff: i6
         } else {
             None
         };
-        xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, if al_truthy(&(good)) {
-            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), vec![foff, val, sz])
-        } else {
-            acc
-        })
+        let nm = (if al_truthy(&(good)) { xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) } else { "" });
+        let rec = (if al_truthy(&(good)) { vec![foff, val, sz] } else { None });
+        let prev = (if al_truthy(&(good)) { acc.get(nm) } else { None });
+        let next_v = (if (prev.is_none() || (prev == rec)) { rec } else { sym("dup") });
+        xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (if al_truthy(&(good)) { map_put(acc, nm, next_v) } else { acc }))
     }
 }
 
@@ -2631,6 +2642,9 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, names: Val, req: bool, o
             } else {
                 xcl_run_syms(s, arch, syms, tail(names), req, ok, cnt)
             }
+        } else if al_eq(e, sym("dup")) {
+            print(concat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"));
+            xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
         } else {
             let pol = {
                 let p = xcl_policy(arch, nm);

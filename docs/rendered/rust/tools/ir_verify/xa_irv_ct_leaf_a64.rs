@@ -471,7 +471,7 @@ pub fn xcl_a64_simd(w: i64) -> Val {
         xcl_bad(4, "fsqrt (variable latency)")
     } else if ((w & 2671643648) == 236980224) {
         let o = xcl_ab(w, 12, 5);
-        xcl_a4(vec![rd], if ((o == 3) || (al_truthy(&(member(o, vec![18, 20, 22]))) && (xcl_ab(w, 30, 1) == 1))) {
+        xcl_a4(vec![rd], if ((o == 3) || (o == 6) || (al_truthy(&(member(o, vec![18, 20, 22]))) && (xcl_ab(w, 30, 1) == 1))) {
             vec![rd, rn]
         } else {
             vec![rn]

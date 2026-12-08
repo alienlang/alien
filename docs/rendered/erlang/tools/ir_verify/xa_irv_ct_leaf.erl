@@ -307,7 +307,7 @@ xcl_ea(St, Mem) ->
                     end;
                     false -> case (Bv =:= 4) of
                         true -> al_vec([1, 0, 0]);
-                        false -> case ((Bv =:= 3) andalso (X < 0)) of
+                        false -> case ((Bv =:= 3) orelse (Xv =:= 3)) of
                             true -> al_vec([2, D, D]);
                             false -> al_vec([3, 0, 0])
                         end
@@ -636,19 +636,22 @@ xcl_addi_v(V, Imm) ->
 xcl_add2_v(A, B) ->
     case ((A =:= 2) orelse (B =:= 2)) of
         true -> 2;
-        false -> case ((xcl_k(A) =:= 5) andalso (xcl_ub(B) >= 0)) of
-            true -> xcl_spv(xcl_splo(A), al_wrap((xcl_sphi(A) + xcl_ub(B))));
-            false -> case ((xcl_k(B) =:= 5) andalso (xcl_ub(A) >= 0)) of
-                true -> xcl_spv(xcl_splo(B), al_wrap((xcl_sphi(B) + xcl_ub(A))));
-                false -> case ((xcl_ub(A) >= 0) andalso (xcl_ub(B) >= 0)) of
-                    true -> xcl_pv(al_wrap((xcl_ub(A) + xcl_ub(B))));
-                    false -> xcl_norm(xcl_join(A, B))
+        false -> case ((A =:= 3) orelse (B =:= 3)) of
+            true -> 3;
+            false -> case ((xcl_k(A) =:= 5) andalso (xcl_ub(B) >= 0)) of
+                true -> xcl_spv(xcl_splo(A), al_wrap((xcl_sphi(A) + xcl_ub(B))));
+                false -> case ((xcl_k(B) =:= 5) andalso (xcl_ub(A) >= 0)) of
+                    true -> xcl_spv(xcl_splo(B), al_wrap((xcl_sphi(B) + xcl_ub(A))));
+                    false -> case ((xcl_ub(A) >= 0) andalso (xcl_ub(B) >= 0)) of
+                        true -> xcl_pv(al_wrap((xcl_ub(A) + xcl_ub(B))));
+                        false -> xcl_norm(xcl_join(A, B))
+                    end
                 end
             end
         end
     end.
 
-%% Value of `lea` of mem.
+%% Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
 % -spec xcl_lea_v(any(), any()) -> integer().
 xcl_lea_v(St, Mem) ->
     B = al_at(Mem, 0),
@@ -664,8 +667,8 @@ xcl_lea_v(St, Mem) ->
     end,
     case ((Bv =:= 2) orelse (Xv =:= 2)) of
         true -> 2;
-        false -> case (B =:= -2) of
-            true -> 1;
+        false -> case ((B =:= -2) orelse (Bv =:= 3) orelse (Xv =:= 3)) of
+            true -> 3;
             false -> case ((xcl_k(Bv) =:= 5) andalso (xcl_ub(Xv) >= 0)) of
                 true -> xcl_spv(
                     al_wrap((xcl_splo(Bv) + D)),
@@ -3294,7 +3297,8 @@ xcl_find_symtab(S, Shoff, I, N) ->
         end
     end.
 
-%% Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+%% Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+%% with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
 % -spec xcl_ptload_ok(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> boolean().
 xcl_ptload_ok(S, Phoff, Phent, Phnum, I, Va, Sz, Foff, Hits) ->
     case (I >= Phnum) of
@@ -3313,6 +3317,10 @@ xcl_ptload_ok(S, Phoff, Phent, Phnum, I, Va, Sz, Foff, Hits) ->
                     End = al_wrap((Va + Sz)),
                     Pve = al_wrap((Pv + Pmsz)),
                     Pfe = al_wrap((Po + Pfsz)),
+                    VaPg = (Va band -4096),
+                    EndPg = (al_wrap((End + 4095)) band -4096),
+                    PvPg = (Pv band -4096),
+                    PvePg = (al_wrap((Pve + 4095)) band -4096),
                     case ((Po < 0) orelse
                         (Pv < 0) orelse
                         (Pfsz < 0) orelse
@@ -3320,9 +3328,13 @@ xcl_ptload_ok(S, Phoff, Phent, Phnum, I, Va, Sz, Foff, Hits) ->
                         (Pfsz > Pmsz) orelse
                         (Pve < Pv) orelse
                         (Pfe < Po) orelse
-                        (Pfe > al_len(S))) of
+                        (Pfe > al_len(S)) orelse
+                        (Va < 0) orelse
+                        (End < Va) orelse
+                        (EndPg < VaPg) orelse
+                        (PvePg < PvPg)) of
                         true -> nil;
-                        false -> case ((End =< Pv) orelse (Va >= Pve)) of
+                        false -> case ((EndPg =< PvPg) orelse (VaPg >= PvePg)) of
                             true -> xcl_ptload_ok(S, Phoff, Phent, Phnum, al_wrap((I + 1)), Va, Sz, Foff, Hits);
                             false -> case ((not ((Pf band 1) =:= 0)) andalso
                                 (Va >= 0) andalso
@@ -3338,7 +3350,7 @@ xcl_ptload_ok(S, Phoff, Phent, Phnum, I, Va, Sz, Foff, Hits) ->
             end
     end.
 
-%% Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
+%% Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
 % -spec xcl_syms(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xcl_syms(S, Shoff, Shnum, So, Stro, Phoff, Phent, Phnum, I, N, Acc) ->
     case (I >= N) of
@@ -3386,6 +3398,22 @@ xcl_syms(S, Shoff, Shnum, So, Stro, Phoff, Phent, Phnum, I, N, Acc) ->
                     end;
                 false -> nil
             end,
+            Nm = case al_truthy(Good) of
+                true -> xcl_cstr(S, al_wrap((Stro + bytes_u32_at(S, E))));
+                false -> ""
+            end,
+            Rec = case al_truthy(Good) of
+                true -> al_vec([Foff, Val, Sz]);
+                false -> nil
+            end,
+            Prev = case al_truthy(Good) of
+                true -> maps:get(Nm, Acc, nil);
+                false -> nil
+            end,
+            NextV = case ((Prev =:= nil orelse Prev =:= []) orelse (Prev =:= Rec)) of
+                true -> Rec;
+                false -> dup
+            end,
             xcl_syms(
                 S,
                 Shoff,
@@ -3398,7 +3426,7 @@ xcl_syms(S, Shoff, Shnum, So, Stro, Phoff, Phent, Phnum, I, N, Acc) ->
                 al_wrap((I + 1)),
                 N,
                 case al_truthy(Good) of
-                    true -> al_put(Acc, xcl_cstr(S, al_wrap((Stro + bytes_u32_at(S, E)))), al_vec([Foff, Val, Sz]));
+                    true -> al_put(Acc, Nm, NextV);
                     false -> Acc
                 end
             )
@@ -3503,23 +3531,27 @@ xcl_run_syms(S, Arch, Syms, Names, Req, Ok, Cnt) ->
                         xcl_run_syms(S, Arch, Syms, al_cdr(Names), Req, nil, Cnt);
                     false -> xcl_run_syms(S, Arch, Syms, al_cdr(Names), Req, Ok, Cnt)
                 end;
-                false -> Pol = begin
-                    P = xcl_policy(Arch, Nm),
-                    case (P =:= nil orelse P =:= []) of
-                        true -> al_vec([2, 0]);
-                        false -> P
-                    end
-                end,
-                R = xcl_audit(S, al_at(E, 0), al_at(E, 2), al_at(E, 1), Arch, Nm, Pol),
-                xcl_run_syms(
-                    S,
-                    Arch,
-                    Syms,
-                    al_cdr(Names),
-                    Req,
-                    case al_truthy(xcl_report(Arch, Nm, R, al_at(E, 2))) of true -> Ok; false -> nil end,
-                    al_wrap((Cnt + 1))
-                )
+                false -> case (E =:= dup) of
+                    true -> print(("CT-LEAF FAIL " ++ Arch ++ " " ++ Nm ++ ": duplicate executable symbol definitions")),
+                    xcl_run_syms(S, Arch, Syms, al_cdr(Names), Req, nil, al_wrap((Cnt + 1)));
+                    false -> Pol = begin
+                        P = xcl_policy(Arch, Nm),
+                        case (P =:= nil orelse P =:= []) of
+                            true -> al_vec([2, 0]);
+                            false -> P
+                        end
+                    end,
+                    R = xcl_audit(S, al_at(E, 0), al_at(E, 2), al_at(E, 1), Arch, Nm, Pol),
+                    xcl_run_syms(
+                        S,
+                        Arch,
+                        Syms,
+                        al_cdr(Names),
+                        Req,
+                        case al_truthy(xcl_report(Arch, Nm, R, al_at(E, 2))) of true -> Ok; false -> nil end,
+                        al_wrap((Cnt + 1))
+                    )
+                end
             end
     end.
 

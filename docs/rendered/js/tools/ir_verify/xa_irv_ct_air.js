@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 221 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1146,6 +1146,52 @@ function xctTcLoad(c, off, where) {
   } else {
     return [c, xctPub()];
   }
+}
+
+/**
+ * Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
+ * Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
+ * and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
+ */
+/** @param {XaiCfgMap} c @param {readonly unknown[]} slots @param {string} where */
+function xctTcLoadSpanLoop(c, slots, where, acc) {
+  if ((slots === null)) {
+    return [c, acc];
+  } else {
+    const [c1, v] = xctTcLoad(c, head(slots), where);
+    return xctTcLoadSpanLoop(c1, tail(slots), where, ((acc === null) ? v : xctJoin(acc, v)));
+  }
+}
+
+/** @param {XaiCfgMap} c @param {bigint} off @param {bigint} w @param {string} where */
+function xctTcLoadSpan(c, off, w, where) {
+  if ((((off & 7n) === 0n) && (w === 8n))) {
+    return xctTcLoad(c, off, where);
+  } else {
+    const [c1, v] = xctTcLoadSpanLoop(c, xcbSpan(off, w), where, null);
+    return [c1, xctMk(xctS(v), 0n, 0n, null, al_bool((w <= 4n)), null, null)];
+  }
+}
+
+/** True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint. */
+/** @param {XaiCfgMap} c @returns {boolean} */
+function xctTcAnySecretP(c) {
+  const r = ((c.get("store") ?? null).get("tcb") ?? null);
+  const gs = (c.get("gs") ?? null);
+  return al_or(
+    (c.get("unkst") ?? null),
+    () => (
+      ((!(r === null)) && (!(al_or(al_at(r, 0n), () => al_at(r, 1n)) === null)))
+        ? true
+        : xavListAnyP(
+          ((k) => {
+            const v = (gs.get(k) ?? null);
+            return (al_bool((!(v === null))) && al_bool((!(xctS(v) === null))));
+          }),
+          mapKeys(gs)
+        )
+    )
+  );
 }
 
 /**
@@ -3124,7 +3170,9 @@ function xctEvalInst(c, ins) {
     return xctEvalAlloc(c_2, op, dst, args);
   } else if (al_truthy(xctFloatOpP(op))) {
     return xctEvalFloat(c_2, op, dsts, args);
-  } else if ((al_equal(op, "l.tc.load") || al_equal(op, "l.cycles") || al_equal(op, "l.cpu.has"))) {
+  } else if (al_equal(op, "l.tc.load")) {
+    return xctDefDsts(c_2, dsts, (al_truthy((c_2.get("unkst") ?? null)) ? xctTop() : xctPub()));
+  } else if ((al_equal(op, "l.cycles") || al_equal(op, "l.cpu.has"))) {
     return xctDefDsts(c_2, dsts, xctPub());
   } else if ((al_equal(op, "l.fence") || al_equal(op, "l.spin-hint"))) {
     return c_2;
@@ -3175,11 +3223,11 @@ function xctEvalMulti(c, op, dsts, args) {
   }
 }
 
-/** A secret store into the thread control block would make later runtime decisions secret: fail closed. */
+/** A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed. */
 /** @param {XaiCfgMap} c @param {readonly unknown[]} args */
 function xctEvalTcstore(c, args) {
   const v = xctOpnd(c, xctLast(args));
-  if (((!(v === null)) && al_truthy(xctS(v)))) {
+  if (((!(v === null)) && al_truthy(xctStoreTaint(c, v)))) {
     return xctViol(c, (xctWhere(c) + ": secret store into the thread control block"));
   } else {
     return c;

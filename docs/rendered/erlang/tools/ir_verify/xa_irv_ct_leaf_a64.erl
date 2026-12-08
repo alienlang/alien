@@ -672,7 +672,9 @@ xcl_a64_simd(W) ->
                                                     true -> O_1 = xcl_ab(W, 12, 5),
                                                     xcl_a4(
                                                         [Rd],
-                                                        case ((O_1 =:= 3) orelse (al_truthy(member(O_1, [18, 20, 22])) andalso (xcl_ab(W, 30, 1) =:= 1))) of
+                                                        case ((O_1 =:= 3) orelse
+                                                            (O_1 =:= 6) orelse
+                                                            (al_truthy(member(O_1, [18, 20, 22])) andalso (xcl_ab(W, 30, 1) =:= 1))) of
                                                             true -> [Rd, Rn];
                                                             false -> [Rn]
                                                         end,

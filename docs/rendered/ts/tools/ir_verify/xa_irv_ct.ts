@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 138 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 139 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -418,15 +418,36 @@ export function xcbNarrow(v: unknown, w: bigint, signedP: boolean): unknown {
   }
 }
 
+/**
+ * Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
+ * unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+ */
+export function xcbTcLoadW(c: XaiCfgMap, st: unknown, off: bigint, w: bigint, signedP: boolean, where: string): unknown {
+  if ((((off & 7n) === 0n) && (w === 8n))) {
+    const [c1, v0] = xcbTcPathLoad(c, st, off, where);
+    return [c1, xcaTcRegionJoin(c1, v0)];
+  } else {
+    const [c1, v0] = xctTcLoadSpan(c, off, w, where);
+    const v1 = xcaTcRegionJoin(c1, v0);
+    return [c1, ((w < 8n) ? xcbNarrow(v1, w, signedP) : v1)];
+  }
+}
+
 /** Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). */
 export function xcbLoad(c: XaiCfgMap, st: unknown, b: bigint, ix: bigint, disp: bigint, w: bigint, signedP: boolean, idx: bigint): unknown {
   const c1 = xcbAddrCheck(c, st, b, ix, idx);
   const base = xcbReg(st, b);
   const so = xctSo(base);
+  const tcP = al_or(xcaTcP(base), () => ((ix >= 0n) ? xcaTcP(xcbReg(st, ix)) : null));
+  const tco = ((al_truthy(tcP) && (ix < 0n)) ? xcaTcOff(base, disp) : null);
   if (((!(so === null)) && (ix < 0n))) {
     return [c1, xcbStackLoad(st, al_wrap((so + disp)), w, signedP)];
   } else if ((!(so === null))) {
     return [c1, xctTop()];
+  } else if ((!(tco === null))) {
+    return xcbTcLoadW(c1, st, tco, w, signedP, xcbWhere(c, idx));
+  } else if ((al_truthy(tcP) && al_truthy(xctTcAnySecretP(c1)))) {
+    return [c1, ((w < 8n) ? xcbNarrow(xctTop(), w, signedP) : xctTop())];
   } else {
     const orel = xctOrelW(xctObjrel(base, disp, al_bool((ix >= 0n)), xcbIdxNnP(st, ix)), w);
     const [s, fx_2] = xctRgReadWord(c1, xctBaseIds(base), orel, ((ix < 0n) ? w : 0n));
@@ -559,10 +580,16 @@ export function xcbStore(c: XaiCfgMap, st: unknown, b: bigint, ix: bigint, disp:
     );
     const c3 = (
       (!(tco === null))
-        ? mapPut(c2, "gs", mapPut((c2.get("gs") ?? null), tco, xctJoin(((c2.get("gs") ?? null).get(tco) ?? null), v)))
+        ? xavListFold(
+          ((acc: XaiCfgMap, s: bigint): XaiCfgMap => {
+            return mapPut(acc, "gs", mapPut((acc.get("gs") ?? null), s, xctJoin(((acc.get("gs") ?? null).get(s) ?? null), v)));
+          }),
+          c2,
+          xcbSpan(tco, w)
+        )
         : c2
     );
-    const st1 = (((!(tco === null)) && (w === 8n)) ? xcbTcPathStore(st, tco, v) : (al_truthy(tcP) ? xcbDropTc(st) : st));
+    const st1 = (((!(tco === null)) && ((tco & 7n) === 0n) && (w === 8n)) ? xcbTcPathStore(st, tco, v) : (al_truthy(tcP) ? xcbDropTc(st) : st));
     if (al_truthy(unk)) {
       return xcbUnkStore(c3, st1, v);
     } else {
@@ -1324,17 +1351,29 @@ export function xcbStepGlobal(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigi
     if ((nth(2n, ins) === 0n)) {
       return [c, xcbSetVn(st, nth(1n, ins), (al_truthy((c.get("unkst") ?? null)) ? xcaTcRegionJoin(c, xcaTcAv()) : xcaTcAv()), xcbFresh(idx)), 0n, null];
     } else {
-      const [c1, v] = xcbTcPathLoad(c, st, nth(2n, ins), xcbWhere(c, idx));
-      return [c1, xcbSetVn(st, nth(1n, ins), xcaTcRegionJoin(c1, v), xcbFresh(idx)), 0n, null];
+      const [c1, v] = xcbTcLoadW(c, st, nth(2n, ins), 8n, null, xcbWhere(c, idx));
+      return [c1, xcbSetVn(st, nth(1n, ins), v, xcbFresh(idx)), 0n, null];
     }
   } else if ((op === 71n)) {
+    const off = nth(1n, ins);
     const v = xcbReg(st, nth(2n, ins));
+    const fixOk = al_or(
+      xctTcFixSlotP(off, v),
+      () => (al_truthy(xctTcValSlotP(off)) ? al_bool((!al_truthy(xctS(v)))) : null)
+    );
     const c1 = (
-      (al_truthy(xctS(v)) && (!(al_truthy(xctTcFixSlotP(nth(1n, ins), v)))))
+      ((al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))) && (!al_truthy(fixOk)))
         ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
         : c
     );
-    return [mapPut(c1, "gs", mapPut((c1.get("gs") ?? null), nth(1n, ins), xctJoin(((c1.get("gs") ?? null).get(nth(1n, ins)) ?? null), v))), xcbTcPathStore(st, nth(1n, ins), v), 0n, null];
+    const c2 = xavListFold(
+      ((acc: XaiCfgMap, s: bigint): XaiCfgMap => {
+        return mapPut(acc, "gs", mapPut((acc.get("gs") ?? null), s, xctJoin(((acc.get("gs") ?? null).get(s) ?? null), v)));
+      }),
+      c1,
+      xcbSpan(off, 8n)
+    );
+    return [c2, (((off & 7n) === 0n) ? xcbTcPathStore(st, off, v) : xcbDropTc(st)), 0n, null];
   } else if ((op === 150n)) {
     return [mapPut(c, "gs", mapPut((c.get("gs") ?? null), nth(1n, ins), xctJoin(((c.get("gs") ?? null).get(nth(1n, ins)) ?? null), xctConst(nth(2n, ins))))), xcbTcPathStore(st, nth(1n, ins), xctConst(nth(2n, ins))), 0n, null];
   } else if ((op === 15n)) {

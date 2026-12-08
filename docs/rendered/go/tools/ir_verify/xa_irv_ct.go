@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -576,15 +576,39 @@ func xcbNarrow(v any, w int64, signedP bool) any {
 	}
 }
 
+// Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
+// unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+func xcbTcLoadW(c XaiCfgMap, st any, off int64, w int64, signedP bool, where string) (any, any) {
+	if (((off & 7) == 0) && (w == 8)) {
+		c1, v0 := xcbTcPathLoad(c, st, off, where)
+		return c1, xcaTcRegionJoin(c1, v0)
+	} else {
+		c1, v0 := xctTcLoadSpan(c, off, w, where)
+		v1 := xcaTcRegionJoin(c1, v0)
+		return c1, func() any { if (w < 8) { return xcbNarrow(v1, w, signedP) }; return v1 }()
+	}
+}
+
 // Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
 func xcbLoad(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, signedP bool, idx int64) any {
 	c1 := xcbAddrCheck(c, st, b, ix, idx)
 	base := xcbReg(st, b)
 	so := xctSo(base)
+	tcP := alOr(
+		xcaTcP(base),
+		func() any {
+			return alAnd((ix >= 0), func() any { return xcaTcP(xcbReg(st, ix)) })
+		},
+	)
+	tco := func() any { if (alTruthy(tcP) && (ix < 0)) { return xcaTcOff(base, disp) }; return nil }()
 	if ((!(so == nil)) && (ix < 0)) {
 		return alValues(c1, xcbStackLoad(st, alWrap((so + disp)), w, signedP))
 	} else if (!(so == nil)) {
 		return alValues(c1, xctTop())
+	} else if (!(tco == nil)) {
+		return xcbTcLoadW(c1, st, tco, w, signedP, xcbWhere(c, idx))
+	} else if (alTruthy(tcP) && alTruthy(xctTcAnySecretP(c1))) {
+		return alValues(c1, func() any { if (w < 8) { return xcbNarrow(xctTop(), w, signedP) }; return xctTop() }())
 	} else {
 		orel := xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w)
 		s, fx_2 := xctRgReadWord(c1, xctBaseIds(base), orel, func() any { if (ix < 0) { return w }; return 0 }())
@@ -714,9 +738,21 @@ func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any
 			xctStoreTaint(c1b, v),
 			alAnd((w == 8), func() any { return xctFx(v) }),
 		)
-		c3 := func() any { if (!(tco == nil)) { return alPut(c2, "gs", alPut(alGet(c2, "gs"), tco, xctJoin(alGet(alGet(c2, "gs"), tco), v))) }; return c2 }()
+		c3 := func() any {
+			if (!(tco == nil)) {
+				return xavListFold(
+					func(acc XaiCfgMap, s int64) XaiCfgMap {
+						return alNarrow[XaiCfgMap](alPut(acc, "gs", alPut(alGet(acc, "gs"), s, xctJoin(alGet(alGet(acc, "gs"), s), v))))
+					},
+					c2,
+					xcbSpan(tco, w),
+				)
+			} else {
+				return c2
+			}
+		}()
 		st1 := func() any {
-			if ((!(tco == nil)) && (w == 8)) {
+			if ((!(tco == nil)) && ((tco & 7) == 0) && (w == 8)) {
 				return xcbTcPathStore(st, tco, v)
 			} else if alTruthy(tcP) {
 				return xcbDropTc(st)
@@ -1607,13 +1643,27 @@ func xcbStepGlobal(c XaiCfgMap, st any, ins any, idx int64) any {
 				xcbFresh(idx),
 			), 0, nil)
 		} else {
-			c1, v := xcbTcPathLoad(c, st, nth(2, ins), xcbWhere(c, idx))
-			return alValues(c1, xcbSetVn(st, nth(1, ins), xcaTcRegionJoin(c1, v), xcbFresh(idx)), 0, nil)
+			c1, v := xcbTcLoadW(c, st, nth(2, ins), 8, nil, xcbWhere(c, idx))
+			return alValues(c1, xcbSetVn(st, nth(1, ins), v, xcbFresh(idx)), 0, nil)
 		}
 	} else if (op == 71) {
+		off := nth(1, ins)
 		v := xcbReg(st, nth(2, ins))
-		c1 := func() any { if (alTruthy(xctS(v)) && (!(alTruthy(xctTcFixSlotP(nth(1, ins), v))))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
-		return alValues(alPut(c1, "gs", alPut(alGet(c1, "gs"), nth(1, ins), xctJoin(alGet(alGet(c1, "gs"), nth(1, ins)), v))), xcbTcPathStore(st, nth(1, ins), v), 0, nil)
+		fixOk := alOr(
+			xctTcFixSlotP(off, v),
+			func() any {
+				return alAnd(xctTcValSlotP(off), func() any { return (!alTruthy(xctS(v))) })
+			},
+		)
+		c1 := func() any { if ((alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c, v))) && (!alTruthy(fixOk))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
+		c2 := xavListFold(
+			func(acc XaiCfgMap, s int64) XaiCfgMap {
+				return alNarrow[XaiCfgMap](alPut(acc, "gs", alPut(alGet(acc, "gs"), s, xctJoin(alGet(alGet(acc, "gs"), s), v))))
+			},
+			c1,
+			xcbSpan(off, 8),
+		)
+		return alValues(c2, func() any { if ((off & 7) == 0) { return xcbTcPathStore(st, off, v) }; return xcbDropTc(st) }(), 0, nil)
 	} else if (op == 150) {
 		return alValues(alPut(c, "gs", alPut(alGet(c, "gs"), nth(1, ins), xctJoin(alGet(alGet(c, "gs"), nth(1, ins)), xctConst(nth(2, ins))))), xcbTcPathStore(st, nth(1, ins), xctConst(nth(2, ins))), 0, nil)
 	} else if (op == 15) {

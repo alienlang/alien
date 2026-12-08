@@ -723,8 +723,7 @@ def xca_st_val(st, rt: int, vec_p: bool):
 def xca_ld(c: XaiCfgMap, st, idx: int, dst: int, b: int, ix: int, disp: int, w: int, signed_p: bool, vn: str):
     tco = (xca_tc_off(xcb_reg(st, b), disp) if (ix < 0) else None)
     if (not (tco is None)):
-        c1, v0 = xcb_tc_path_load(c, st, tco, xcb_where(c, idx))
-        v = xca_tc_region_join(c1, v0)
+        c1, v = xcb_tc_load_w(c, st, tco, w, signed_p, xcb_where(c, idx))
         return (xcb_addr_check(c1, st, b, ix, idx), (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, v, vn)), 0, None)
     else:
         c2, av = xcb_load(c, st, b, ix, disp, w, signed_p, idx)
@@ -774,7 +773,16 @@ def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, disp: int, w: int, v):
     )
     if (not (tco is None)):
         c2 = xcb_addr_check(c1, st, b, ix, idx)
-        return (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), (xcb_tc_path_store(st, tco, v) if al_num_eq(w, 8) else xcb_drop_tc(st)), 0, None)
+        c3 = xav_list_fold(
+            (lambda acc, s: map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))),
+            c2,
+            xcb_span(tco, w)
+        )
+        return (c3, (
+            xcb_tc_path_store(st, tco, v)
+            if (al_num_eq((tco & 7), 0) and al_num_eq(w, 8))
+            else xcb_drop_tc(st)
+        ), 0, None)
     else:
         c2, st2 = xcb_store(c1, st, b, ix, disp, w, v, idx)
         return (c2, (xcb_drop_tc(st2) if al_truthy(tc_p) else st2), 0, None)

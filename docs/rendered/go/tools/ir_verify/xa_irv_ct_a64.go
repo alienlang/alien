@@ -149,6 +149,28 @@ func alPut(m any, k, v any) any {
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Value of operand register r where 31 encodes xzr.
 func xcaRz(st any, r int64) any {
@@ -1031,8 +1053,7 @@ func xcaStVal(st any, rt int64, vecP bool) any {
 func xcaLd(c XaiCfgMap, st any, idx int64, dst int64, b int64, ix int64, disp int64, w int64, signedP bool, vn string) any {
 	tco := func() any { if (ix < 0) { return xcaTcOff(xcbReg(st, b), disp) }; return nil }()
 	if (!(tco == nil)) {
-		c1, v0 := xcbTcPathLoad(c, st, tco, xcbWhere(c, idx))
-		v := xcaTcRegionJoin(c1, v0)
+		c1, v := xcbTcLoadW(c, st, tco, w, signedP, xcbWhere(c, idx))
 		return alValues(xcbAddrCheck(c1, st, b, ix, idx), func() any { if (dst == 31) { return st }; return xcbSetVn(st, dst, v, vn) }(), 0, nil)
 	} else {
 		c2, av := xcbLoad(c, st, b, ix, disp, w, signedP, idx)
@@ -1090,7 +1111,14 @@ func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, disp int64, w int6
 	c1 := func() any { if (alTruthy(tcP) && (alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c, v))) && (!alTruthy(fixOk))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
 	if (!(tco == nil)) {
 		c2 := xcbAddrCheck(c1, st, b, ix, idx)
-		return alValues(alPut(c2, "gs", alPut(alGet(c2, "gs"), tco, xctJoin(alGet(alGet(c2, "gs"), tco), v))), func() any { if (w == 8) { return xcbTcPathStore(st, tco, v) }; return xcbDropTc(st) }(), 0, nil)
+		c3 := xavListFold(
+			func(acc XaiCfgMap, s int64) XaiCfgMap {
+				return alNarrow[XaiCfgMap](alPut(acc, "gs", alPut(alGet(acc, "gs"), s, xctJoin(alGet(alGet(acc, "gs"), s), v))))
+			},
+			c2,
+			xcbSpan(tco, w),
+		)
+		return alValues(c3, func() any { if (((tco & 7) == 0) && (w == 8)) { return xcbTcPathStore(st, tco, v) }; return xcbDropTc(st) }(), 0, nil)
 	} else {
 		c2, st2 := xcbStore(c1, st, b, ix, disp, w, v, idx)
 		return alValues(c2, func() any { if alTruthy(tcP) { return xcbDropTc(st2) }; return st2 }(), 0, nil)

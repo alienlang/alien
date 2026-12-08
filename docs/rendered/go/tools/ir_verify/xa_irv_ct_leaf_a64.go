@@ -632,7 +632,7 @@ func xclA64Simd(w int64) any {
 		o := xclAb(w, 12, 5)
 		return xclA4(
 			[]any{rd},
-			func() any { if ((o == 3) || (alTruthy(member(o, []any{18, 20, 22})) && (xclAb(w, 30, 1) == 1))) { return []any{rd, rn} }; return []any{rn} }(),
+			func() any { if ((o == 3) || (o == 6) || (alTruthy(member(o, []any{18, 20, 22})) && (xclAb(w, 30, 1) == 1))) { return []any{rd, rn} }; return []any{rn} }(),
 			"simd 2-misc",
 		)
 	} else if ((w & 2671643648) == 238028800) {

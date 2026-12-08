@@ -818,8 +818,7 @@ export function xcaStVal(st: unknown, rt: bigint, vecP: boolean): unknown {
 export function xcaLd(c: XaiCfgMap, st: unknown, idx: bigint, dst: bigint, b: bigint, ix: bigint, disp: bigint, w: bigint, signedP: boolean, vn: string): unknown {
   const tco = ((ix < 0n) ? xcaTcOff(xcbReg(st, b), disp) : null);
   if ((!(tco === null))) {
-    const [c1, v0] = xcbTcPathLoad(c, st, tco, xcbWhere(c, idx));
-    const v = xcaTcRegionJoin(c1, v0);
+    const [c1, v] = xcbTcLoadW(c, st, tco, w, signedP, xcbWhere(c, idx));
     return [xcbAddrCheck(c1, st, b, ix, idx), ((dst === 31n) ? st : xcbSetVn(st, dst, v, vn)), 0n, null];
   } else {
     const [c2, av] = xcbLoad(c, st, b, ix, disp, w, signedP, idx);
@@ -878,7 +877,14 @@ export function xcaSt(c: XaiCfgMap, st: unknown, idx: bigint, b: bigint, ix: big
   );
   if ((!(tco === null))) {
     const c2 = xcbAddrCheck(c1, st, b, ix, idx);
-    return [mapPut(c2, "gs", mapPut((c2.get("gs") ?? null), tco, xctJoin(((c2.get("gs") ?? null).get(tco) ?? null), v))), ((w === 8n) ? xcbTcPathStore(st, tco, v) : xcbDropTc(st)), 0n, null];
+    const c3 = xavListFold(
+      ((acc: XaiCfgMap, s: bigint): XaiCfgMap => {
+        return mapPut(acc, "gs", mapPut((acc.get("gs") ?? null), s, xctJoin(((acc.get("gs") ?? null).get(s) ?? null), v)));
+      }),
+      c2,
+      xcbSpan(tco, w)
+    );
+    return [c3, ((((tco & 7n) === 0n) && (w === 8n)) ? xcbTcPathStore(st, tco, v) : xcbDropTc(st)), 0n, null];
   } else {
     const [c2, st2] = xcbStore(c1, st, b, ix, disp, w, v, idx);
     return [c2, (al_truthy(tcP) ? xcbDropTc(st2) : st2), 0n, null];
