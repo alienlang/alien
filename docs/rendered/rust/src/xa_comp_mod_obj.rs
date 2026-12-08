@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 141 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 14 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1716,9 +1716,23 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
     }
 }
 
-/// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
-/// --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
-/// five, minimal pages unless set).
+/// Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
+pub fn xa_obj_cli_wasm_pages(raw: Val, flag: Val) -> Val {
+    let n = if ((raw.len() == 0) || (raw.len() > 5) || (!(string_find(raw, ":", 0) == -1))) {
+        None
+    } else {
+        xa_parse_uint_until(concat(raw, ":"), 0, al_wrap((raw.len() + 1)), 58, 0, None)
+    };
+    if (n.is_none() || (n < 1) || (n > 65536)) {
+        panic!("{}", concat(flag, " expects a page count from 1 to 65536, got: ", raw));
+    } else {
+        n
+    }
+}
+
+/// Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+/// --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+/// and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
     let wo = {
         let m = opts.get("wasm");
@@ -1729,18 +1743,10 @@ pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
         }
     };
     let k = (&a[7..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-    if (k == "min-pages") {
+    if ((k == "min-pages") || (k == "max-pages")) {
         let raw = (if rest.is_none() { "" } else { head(rest) });
-        let n = if ((raw.len() == 0) || (raw.len() > 4) || (!(string_find(raw, ":", 0) == -1))) {
-            None
-        } else {
-            xa_parse_uint_until(concat(raw, ":"), 0, al_wrap((raw.len() + 1)), 58, 0, None)
-        };
-        if (n.is_none() || (n < 1) || (n > 4095)) {
-            panic!("{}", concat("--wasm-min-pages expects a page count from 1 to 4095, got: ", raw));
-        } else {
-            xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "min-pages", n)))
-        }
+        let n = xa_obj_cli_wasm_pages(raw, a);
+        xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, k, n)))
     } else if (k == "embedded") {
         xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", {
             let n = wo.get("min-pages");
@@ -1754,7 +1760,8 @@ pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
         (k == "no-simd") ||
         (k == "no-tail-call") ||
         (k == "compact") ||
-        (k == "strip")) {
+        (k == "strip") ||
+        (k == "import-memory")) {
         xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(wo, k, true)))
     } else {
         panic!("{}", concat("xa-compile-air-obj-cli: unknown option: ", a));
@@ -1811,6 +1818,31 @@ pub fn xa_compile_air_obj_cli() -> Val {
         true
     } else {
         panic!("{}", concat("Target error: --wasm-* flags require a wasm32 target, got ", opts.get("target").to_string()))
+    };
+    let _ichk = if ((!wo.is_none()) && al_truthy(&(wo.get("import-memory"))) && al_truthy(&(xa_tgt_wasi_p(td0)))) {
+        panic!("{}", "Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi")
+    } else {
+        true
+    };
+    let _mchk = if ((!wo.is_none()) && numberp(wo.get("min-pages"))) {
+        {
+            let mn = wo.get("min-pages");
+            let mx = {
+                let m = wo.get("max-pages");
+                if numberp(m) {
+                    m
+                } else {
+                    xa_be_wasm_max_pages()
+                }
+            };
+            if (mn > mx) {
+                panic!("{}", concat("--wasm-min-pages (", mn.to_string(), ") exceeds --wasm-max-pages (", mx.to_string(), ")"));
+            } else {
+                true
+            }
+        }
+    } else {
+        true
     };
     let td = (if wo.is_none() { td0 } else { xa_append_fast(td0, vec![wo]) });
     let lib_p = (!opts.get("lib").is_none());
