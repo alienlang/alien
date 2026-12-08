@@ -4593,7 +4593,7 @@ func xaAirLLowerModCmodOpts(_ cmod: Any?, _ topFn: Any?, _ opts: Any?) -> Any? {
         } else {
             let fns0 = lr.1.0
             let data = lr.1.1
-            let fns = xaAirLFixEffectsOpts(fns0, hasExt)
+            let fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
             let mattrs = (hasExt != nil ? ["target-independent", "privileged"] : ["target-independent"])
             return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
         }

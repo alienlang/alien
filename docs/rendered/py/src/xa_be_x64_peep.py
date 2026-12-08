@@ -2982,7 +2982,7 @@ def xa_be_x64_ext_def_mask(ins):
         return al_wrap((1 << (nth(2, ins) & 63)))
     elif al_equal(__xar_case_k, 52):
         return 4
-    elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66):
+    elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 238):
         return 5
     else:
         return 65535

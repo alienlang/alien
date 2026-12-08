@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3799,6 +3799,7 @@ pub fn xa_be_x64_lower_inst_op_lu(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
             d0_xloc,
             nth(0, args),
             nth(1, args),
+            xa_air_inst_attrs(ins),
             loc_map,
             vmap,
             fr,
@@ -3821,6 +3822,53 @@ pub fn xa_be_x64_lower_inst_op_lu(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
     }
+}
+
+/// Signed x86-64 idiv body with INT64_MIN/-1 guard (skipped only for i64 with a non-INT64_MIN normalized immediate).
+pub fn xa_be_x64_emit_divrem_signed(rem_p: Val, wty: Val, dst_xloc: Val, op_a: Val, st1: Val) -> Val {
+    let res_r = (if al_truthy(&(rem_p)) { 2 } else { 0 });
+    let no_min_ovf = (
+        (wty == "i64") &&
+        (
+            al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) &&
+            (
+                numberp(xa_air_v_op_arg1(op_a)) &&
+                (
+                    (!f64p(xa_air_v_op_arg1(op_a))) &&
+                    (!(xa_air_opt_kb_wrap(xa_air_v_op_arg1(op_a)) == -9223372036854775808))
+                )
+            )
+        )
+    );
+    let st2 = if al_truthy(&(no_min_ovf)) {
+        {
+            let __th_1 = st1;
+            let __th_2 = xa_be_x64_emit(vec![52], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![66, 11], __th_2);
+            xa_be_x64_wrap_reg_width(res_r, wty, true, __th_3)
+        }
+    } else {
+        {
+            let l1 = xa_be_x64_new_lbl(".Ldivok_", st1);
+            let lok = head(l1);
+            let l2 = xa_be_x64_new_lbl(".Ldivdn_", tail(l1));
+            let ldn = head(l2);
+            let __th_1 = tail(l2);
+            let __th_2 = xa_be_x64_emit(vec![10, 11, -1], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![5, "ne", lok], __th_2);
+            let __th_4 = xa_be_x64_emit(vec![4, 2, -9223372036854775808], __th_3);
+            let __th_5 = xa_be_x64_emit(vec![22, 0, 2], __th_4);
+            let __th_6 = xa_be_x64_emit(vec![5, "ne", lok], __th_5);
+            let __th_7 = xa_be_x64_emit(vec![4, res_r, (if al_truthy(&(rem_p)) { 0 } else { -9223372036854775808 })], __th_6);
+            let __th_8 = xa_be_x64_emit(vec![7, ldn], __th_7);
+            let __th_9 = xa_be_x64_emit(vec![0, lok], __th_8);
+            let __th_10 = xa_be_x64_emit(vec![52], __th_9);
+            let __th_11 = xa_be_x64_emit(vec![66, 11], __th_10);
+            let __th_12 = xa_be_x64_emit(vec![0, ldn], __th_11);
+            xa_be_x64_wrap_reg_width(res_r, wty, true, __th_12)
+        }
+    };
+    xa_be_x64_store_gpr(dst_xloc, res_r, st2)
 }
 
 /// `l.p*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
@@ -4063,6 +4111,7 @@ pub fn xa_be_x64_lower_inst_op_ls(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
             d0_xloc,
             nth(0, args),
             nth(1, args),
+            xa_air_inst_attrs(ins),
             loc_map,
             vmap,
             fr,

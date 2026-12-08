@@ -903,7 +903,11 @@ private fun xaAirRtW1sRtGcRunPathBForm(acrPoolP: Any?): Any? {
             listOf("==", "maj_req", 0L),
             listOf("!=", "ns", 0L),
             listOf("!=", "os", 0L),
-            listOf("u<=", listOf("+", "ob", "used_n"), "oe")
+            listOf(
+                "u<=",
+                listOf("+", "ob", "used_n"),
+                if (acrPoolP != null) listOf("call", "rt_acr_old_soft_end", "tc", "os", "oe", "nsz") else "oe"
+            )
         ),
         listOf(
             "let",
@@ -969,7 +973,7 @@ private fun xaAirRtW1sRtGcRunPathBForm(acrPoolP: Any?): Any? {
                         listOf("tc-store", "old-alt-end", 0L)
                     )
                 ),
-                alUnquoteSplice(if (acrPoolP != null) listOf(xaAirRtW1sAcrGrowYoung()) else null),
+                alUnquoteSplice(if (acrPoolP != null) listOf(xaAirRtW1sAcrGrowYoung(listOf("-", "new_ob", "scan_s"))) else null),
                 listOf(
                     "set!",
                     "ne",
@@ -995,8 +999,9 @@ private fun xaAirRtW1sRtGcRunPathBForm(acrPoolP: Any?): Any? {
     )
 }
 
-// Move an emptied ACR nursery only after all roots and weak objects have been processed.
-private fun xaAirRtW1sAcrGrowYoung(): Any? {
+// Move an emptied ACR nursery only after all roots and weak objects have been processed; surv-expr names the bytes
+// the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
+private fun xaAirRtW1sAcrGrowYoung(survExpr: Any?): Any? {
     return listOf(
         "let",
         listOf(
@@ -1025,7 +1030,7 @@ private fun xaAirRtW1sAcrGrowYoung(): Any? {
             ),
             listOf(
                 "let",
-                listOf(listOf("next", "i64", listOf("call", "rt_acr_nursery_grow", "ns", "nsz", "large"))),
+                listOf(listOf("next", "i64", listOf("call", "rt_acr_nursery_grow", "ns", "nsz", "large", survExpr))),
                 listOf(
                     "if",
                     listOf("!=", "next", 0L),
@@ -1040,7 +1045,7 @@ private fun xaAirRtW1sAcrGrowYoung(): Any? {
     )
 }
 
-// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
+// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 2 MiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 private fun xaAirRtW1sRtGcRunPathCAlloc(acrPoolP: Any?): Any? {
     if (acrPoolP != null) {
         return listOf(
@@ -1060,7 +1065,17 @@ private fun xaAirRtW1sRtGcRunPathCAlloc(acrPoolP: Any?): Any? {
                             "if",
                             listOf("u<=", "new_sz", 262144L),
                             listOf("set!", "new_sz", 262144L),
-                            listOf("if", listOf("u<=", "new_sz", 524288L), listOf("set!", "new_sz", 524288L))
+                            listOf(
+                                "if",
+                                listOf("u<=", "new_sz", 524288L),
+                                listOf("set!", "new_sz", 524288L),
+                                listOf(
+                                    "if",
+                                    listOf("u<=", "new_sz", 1048576L),
+                                    listOf("set!", "new_sz", 1048576L),
+                                    listOf("if", listOf("u<=", "new_sz", 2097152L), listOf("set!", "new_sz", 2097152L))
+                                )
+                            )
                         )
                     )
                 ),
@@ -1342,14 +1357,14 @@ private fun xaAirRtW1sRtGcRunPathCFreeOs(acrPoolP: Any?): Any? {
     }
 }
 
-// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 2 MiB power-of-2 slabs untrimmed so they recycle intact (rt_acr_old_soft_end then bounds what minor collections promote into one).
 private fun xaAirRtW1sRtGcRunPathCTrim(acrPoolP: Any?): Any? {
     if (acrPoolP != null) {
         return listOf(
             "if",
             listOf(
                 "or",
-                listOf("u>", "new_sz", 524288L),
+                listOf("u>", "new_sz", 2097152L),
                 listOf("u<", "new_sz", 65536L),
                 listOf("!=", listOf("and", "new_sz", listOf("-", "new_sz", 1L)), 0L)
             ),
@@ -1498,7 +1513,7 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
             ),
             listOf("tc-store", "old-alt-start", 0L),
             listOf("tc-store", "old-alt-end", 0L),
-            alUnquoteSplice(if (acrPoolP != null) listOf(xaAirRtW1sAcrGrowYoung()) else null),
+            alUnquoteSplice(if (acrPoolP != null) listOf(xaAirRtW1sAcrGrowYoung(0L)) else null),
             listOf(
                 "if",
                 listOf("!=", "ns", 0L),

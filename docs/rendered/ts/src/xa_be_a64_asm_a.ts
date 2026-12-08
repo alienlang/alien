@@ -1350,6 +1350,7 @@ export function xaBeA64PeepKillsGprP(ins: unknown, d: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1478,6 +1479,7 @@ export function xaBeA64PeepFoldMovOp(d: unknown, s: unknown, ins1: unknown): unk
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1622,6 +1624,7 @@ export function xaBeA64PeepNotReadsGprP(ins: unknown, d: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -2383,6 +2386,7 @@ export function xaBeA64PeepCopyProp(ins: unknown, copyM: unknown): unknown {
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):
@@ -3069,6 +3073,7 @@ export function xaBeA64PeepSingleGprDefP(op: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("madd"):
     case sym("msub"):
     case sym("and-bm"):
@@ -3621,6 +3626,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -4518,6 +4524,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):

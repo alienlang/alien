@@ -777,7 +777,7 @@ fun xaBeX64RcsDefMask(ins: Any?, lblToBid: Any?): Any? {
         57L, 58L, 67L -> {
             return 2L or (1L shl nth(1L, ins))
         }
-        63L, 64L, 65L, 66L, 68L -> {
+        63L, 64L, 65L, 66L, 238L, 68L -> {
             return 5L
         }
         else -> {
@@ -901,7 +901,7 @@ fun xaBeX64RcsSubstIns(ins: Any?, remapM: Any?): Any? {
                 return listOf(1L, d, s)
             }
         }
-        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 138L, 207L, 141L -> {
+        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 138L, 207L, 141L -> {
             return listOf(op, xaBeX64RcsR(nth(1L, ins), remapM))
         }
         4L, 10L, 11L, 12L, 13L, 15L, 16L, 31L, 32L, 33L, 34L, 35L, 36L, 70L, 80L, 84L, 93L, 132L, 137L, 183L -> {
@@ -4012,7 +4012,7 @@ private fun xaBeX64CrfAnySpbpP(args: Any?, op: Any?, p: Any?): Any? {
                     3L, 39L, 136L, 144L, 72L, 73L, 74L -> {
                         (p == 1L || p == 3L)
                     }
-                    4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 137L, 138L, 207L, 141L, 142L, 183L -> {
+                    4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 137L, 138L, 207L, 141L, 142L, 183L -> {
                         p == 1L
                     }
                     15L, 16L, 17L -> {
@@ -4123,7 +4123,7 @@ private fun xaBeX64CrfArgsCsMask(args: Any?, op: Any?, p: Any?, mask: Any?): Any
                         0L
                     }
                 }
-                4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 137L, 138L, 207L, 141L, 142L, 183L -> {
+                4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 137L, 138L, 207L, 141L, 142L, 183L -> {
                     if (p == 1L) {
                         1L
                     } else {

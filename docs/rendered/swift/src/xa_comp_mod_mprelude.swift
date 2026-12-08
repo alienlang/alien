@@ -2228,33 +2228,34 @@ func xaAirPrepCmod(_ forms: Any?, _ capsStr: Any?, _ shk: Any?, _ prof: Any?, _ 
     return xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, nil)
 }
 
-/// Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-/// function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-func xaAirOptHlFnsLoop(_ fns: Any?, _ dataKinds: Any?, _ acc: Any?) -> Any? {
+/// Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+func xaAirOptHlFnsLoop(_ fns: Any?, _ dataKinds: Any?, _ kdCtx: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else {
         return xaAirOptHlFnsLoop(
             fns.1,
             dataKinds,
-            (xaAirOptLFn(xaAirH2lFnWithData(xaAirOptHFnDk(fns.0, dataKinds), dataKinds)), acc)
+            kdCtx,
+            (xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(fns.0, dataKinds), dataKinds), kdCtx)), acc)
         )
     }
 }
 
-/// Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 func xaAirOptHlParChunk(_ task: Any?) -> Any? {
-    return xaAirOptHlFnsLoop(task.0, task.1, nil)
+    let sh = task.1
+    return xaAirOptHlFnsLoop(task.0, sh.0, sh.1, nil)
 }
 
-/// Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-func xaAirOptHlSplitLoop(_ fns: Any?, _ k: Any?, _ nworkers: Any?, _ q: Any?, _ r: Any?, _ dataKinds: Any?, _ acc: Any?) -> Any? {
+/// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+func xaAirOptHlSplitLoop(_ fns: Any?, _ k: Any?, _ nworkers: Any?, _ q: Any?, _ r: Any?, _ shared: Any?, _ acc: Any?) -> Any? {
     if k >= nworkers {
         return xaAirListToVec(reverse(acc))
     } else {
         let ck = q + ((k < r ? 1 : 0))
         let pr = xaTakeDrop(fns, ck, nil)
-        return xaAirOptHlSplitLoop(pr.1, k + 1, nworkers, q, r, dataKinds, ((pr.0, dataKinds), acc))
+        return xaAirOptHlSplitLoop(pr.1, k + 1, nworkers, q, r, shared, ((pr.0, shared), acc))
     }
 }
 
@@ -2268,19 +2269,20 @@ func xaAirOptHlMergeLoop(_ resVec: Any?, _ idx: Any?, _ n: Any?, _ accRev: Any?)
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-/// module-wide W13-C certifier runs first, before any split.
-func xaAirOptHlFns(_ fns0: Any?, _ dataKinds0: Any?) -> Any? {
+/// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+func xaAirOptHlFns(_ fns0: Any?, _ dataKinds0: Any?, _ modData: Any?) -> Any? {
     let wcr = xaAirWproofCertifyFns(fns0, dataKinds0)
     let fns = wcr.0
     let dataKinds = wcr.1
+    let kdCtx = xaAirOptKdCollectSeeds(fns, modData)
     let n = xaListLen(fns)
     if n >= 24 {
         let nw = 8
-        let tasks = xaAirOptHlSplitLoop(fns, 0, nw, n / nw, n % nw, dataKinds, nil)
+        let tasks = xaAirOptHlSplitLoop(fns, 0, nw, n / nw, n % nw, (dataKinds, kdCtx), nil)
         let resVec = pmapVec(xaAirOptHlParChunk, tasks)
         return xaAirOptHlMergeLoop(resVec, 0, Int64(resVec.count), nil)
     } else {
-        return xaAirOptHlFnsLoop(fns, dataKinds, nil)
+        return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, nil)
     }
 }
 
@@ -2302,7 +2304,7 @@ func xaAirOptCompileHmodOpts(_ fastP: Any?, _ hmod: Any?, _ noInlineP: Any?) -> 
         let hmod1 = (noInlineP != nil ? hmod : xaAirOptHInlineMod(hmod))
         let dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), [:])
         let privP = xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
-        let lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds), privP)
+        let lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP)
         return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1))
     }
 }

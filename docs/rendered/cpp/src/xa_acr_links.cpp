@@ -1684,6 +1684,29 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
             al_sym("let"),
             sexp(
               sexp(
+                al_sym("lf"),
+                al_sym("i64"),
+                sexp(al_sym("call"), "rt_acr_tbl_alive_lf", al_sym("dst_local"))
+              )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym(">="), al_sym("lf"), int64_t{0}),
+              sexp(
+                al_sym("ret"),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("!="), al_sym("lf"), int64_t{0}),
+                  sexp(al_sym("true")),
+                  sexp(nullptr)
+                )
+              )
+            )
+          ),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
                 al_sym("target"),
                 al_sym("i64"),
                 sexp(al_sym("call"), "rt_acr_tbl_lookup", al_sym("dst_local"))

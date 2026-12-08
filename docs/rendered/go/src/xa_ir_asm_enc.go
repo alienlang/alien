@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -470,6 +470,12 @@ func xaInstSize(ins any, pos any) any {
 		}
 	case 163:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 3
+		} else {
+			return 2
+		}
+	case 238:
+		if (nth(1, ins) >= 8) {
 			return 3
 		} else {
 			return 2
@@ -1141,6 +1147,8 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return alCons(xaPk4((72 | xaRegHi(r)), 15, 199, (248 | (r & 7))), acc)
 	case 237:
 		return alCons(xaPk1(244), acc)
+	case 238:
+		return xaEncDiv32Raw(nth(1, ins), acc)
 	case 189:
 		return xaEncTzcntRaw(nth(1, ins), nth(2, ins), acc)
 	case 191:
@@ -2215,6 +2223,16 @@ func xaEncUnaryRaw(op any, dst any, acc any) any {
 	rex := xaRex(1, 0, 0, xaRegHi(dst))
 	mrm := xaModrm(3, xaUnaryExt(op), xaRegLo(dst))
 	return alCons(xaPk3(rex, 247, mrm), acc)
+}
+
+// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+func xaEncDiv32Raw(dst any, acc any) any {
+	mrm := xaModrm(3, 6, xaRegLo(dst))
+	if (dst >= 8) {
+		return alCons(xaPk3(65, 247, mrm), acc)
+	} else {
+		return alCons(xaPk2(247, mrm), acc)
+	}
 }
 
 // Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
@@ -5108,7 +5126,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

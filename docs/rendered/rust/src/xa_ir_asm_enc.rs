@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -387,6 +387,13 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         }
         163 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                3
+            } else {
+                2
+            }
+        }
+        238 => {
+            if (nth(1, ins) >= 8) {
                 3
             } else {
                 2
@@ -1260,6 +1267,9 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         237 => {
             cons(xa_pk1(244), acc)
+        }
+        238 => {
+            xa_enc_div32_raw(nth(1, ins), acc)
         }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
@@ -2311,6 +2321,16 @@ pub fn xa_enc_unary_raw(op: Val, dst: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
     let mrm = xa_modrm(3, xa_unary_ext(op), xa_reg_lo(dst));
     cons(xa_pk3(rex, 247, mrm), acc)
+}
+
+/// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+pub fn xa_enc_div32_raw(dst: Val, acc: Val) -> Val {
+    let mrm = xa_modrm(3, 6, xa_reg_lo(dst));
+    if (dst >= 8) {
+        cons(xa_pk3(65, 247, mrm), acc)
+    } else {
+        cons(xa_pk2(247, mrm), acc)
+    }
 }
 
 /// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
@@ -4510,7 +4530,7 @@ pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
         19 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
             let d = nth(1, ins);
             (!((d == 4) || (d == 5)))
         }
