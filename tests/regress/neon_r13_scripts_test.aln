@@ -956,6 +956,49 @@
                (cat (nth 1 r-sym) (nth 2 r-sym)))))
     t))
 
+;; Verify [VERIFY-TARGET-DOC] closes HTML-comment, multi-target LHS, order-only '|', and define/endef edge cases.
+(def- test-sync-verify-target-doc-edges ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_verify_edges"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_wmk (write-file (cat repo "/Makefile")
+                 (cat "define HELP_DOC\n"
+                      "verify: verify-in-define\n"
+                      "endef\n"
+                      "FOO = verify: verify-in-assign\n"
+                      "verify: verify-html-only\n"
+                      "all verify: verify-multi-lhs\n"
+                      "verify check: all|verify-order-only |verify-pipe-lead\n")))
+         ;; HTML comment mentions MUST NOT satisfy [VERIFY-TARGET-DOC], while fenced code mentions MUST count.
+         (_wc1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 (cat "# CLI\n\n<!-- verify-html-only verify-multi-lhs -->\n<!--\nverify-order-only\n-->\n"
+                      "```bash\nmake verify-pipe-lead\n```\n")))
+         (_wv1 (write-file (cat repo "/docs/verification-and-security.md")
+                 "# Verify\n\nRuns `make verify-html-only`, `make verify-multi-lhs`, `make verify-order-only`, and `make verify-pipe-lead`.\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-html-only' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-multi-lhs' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-order-only' is not documented")
+                              (not (r13-contains err-bad "verify-pipe-lead"))
+                              (not (r13-contains err-bad "verify-in-define"))
+                              (not (r13-contains err-bad "verify-in-assign")))
+               "sync-doc-hygiene rejects HTML-comment bypasses, parses multi-target LHS and '|'-joined order-only prereqs, and ignores define/assign"
+               (cat (nth 1 r-bad) err-bad)))
+         (_wc2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 "# CLI\n\nRuns `make verify-html-only`, `make verify-multi-lhs`, `make verify-order-only`, and `make verify-pipe-lead`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all visible targets from multi-target and order-only rules are documented"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -990,6 +1033,7 @@
                  (test-sync-doc-hygiene root work)
                  (test-sync-doc-hygiene-edges root work)
                  (test-sync-verify-target-doc root work)
+                 (test-sync-verify-target-doc-edges root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
