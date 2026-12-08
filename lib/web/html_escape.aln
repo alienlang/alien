@@ -213,27 +213,38 @@
          (find-ctl-bytes s i (fx+ i 7))))
       (t (find-ctl-bytes s i end))))
 
-  ;; First C0 (<= 31) or DEL (127) byte in s[i..end), or -1 if none (SWAR for < 32 B, SIMD for >= 32 B).
-  (def- find-ctl-in ((s str) (i i64) (end i64)) -> i64
-    (if (fx< (fx- end i) 32)
-      (find-ctl-swar s i end)
-      (let ((c0 (find-c0-simd s i end 0)))
-        (if (fx= c0 i)
-          i
-          (let ((del (bytes-find-byte-in s i c0 127)))
-            (cond
-              ((fx>= del 0) del)
-              ((fx< c0 end) c0)
-              (t -1)))))))
+  ;; Byte index of the first DEL (127) byte in s[i..end), or end if none.
+  (def- find-del ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      end
+      (let ((p (bytes-find-byte-in s i end 127)))
+        (if (fx< p 0) end p))))
+
+  ;; Copy short span s[i..end) (< 32 B, no HTML specials) into sb while stripping C0/DEL via 7-byte SWAR.
+  (def- push-attr-span-swar! ((s str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (let ((c (find-ctl-swar s i end)))
+        (if (fx< c 0)
+          (flush-run! s i end sb)
+          (push-attr-span-swar! s (fx+ c 1) end (flush-run! s i c sb))))))
+
+  ;; Copy s[i..end) (no HTML specials) into sb, stripping C0/DEL in strict O(n) via cached next-c0 and next-del.
+  (def- push-attr-span-loop! ((s str) (i i64) (end i64) (next-c0 i64) (next-del i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= next-c0 next-del)
+      (if (fx>= next-c0 end)
+        (flush-run! s i end sb)
+        (let ((ni (fx+ next-c0 1)))
+          (push-attr-span-loop! s ni end (find-c0-simd s ni end 0) next-del (flush-run! s i next-c0 sb))))
+      (let ((ni (fx+ next-del 1)))
+        (push-attr-span-loop! s ni end next-c0 (find-del s ni end) (flush-run! s i next-del sb)))))
 
   ;; Copy s[i..end) (known to hold zero HTML specials) into sb while stripping C0 (<= 31) and DEL (127) bytes.
   (def- push-attr-span! ((s str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i end)
-      sb
-      (let ((c (find-ctl-in s i end)))
-        (if (fx< c 0)
-          (flush-run! s i end sb)
-          (push-attr-span! s (fx+ c 1) end (flush-run! s i c sb))))))
+    (cond
+      ((fx>= i end) sb)
+      ((fx< (fx- end i) 32) (push-attr-span-swar! s i end sb))
+      (t (push-attr-span-loop! s i end (find-c0-simd s i end 0) (find-del s i end) sb))))
 
   ;; Inline byte-by-byte HTML attribute escaper for short spans (< 16 B): strips C0/DEL and escapes the 5 specials.
   (def- push-attr-tail! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -289,10 +300,16 @@
         (t
          (let ((p (bytes-find-html-special s 0)))
            (if (fx< p 0)
-             (let ((c (find-ctl-in s 0 n)))
-               (if (fx< c 0)
-                 (strbuf-push-str! sb s)
-                 (push-attr-span! s (fx+ c 1) n (flush-run! s 0 c sb))))
+             (if (fx< n 32)
+               (let ((c (find-ctl-swar s 0 n)))
+                 (if (fx< c 0)
+                   (strbuf-push-str! sb s)
+                   (push-attr-span-swar! s (fx+ c 1) n (flush-run! s 0 c sb))))
+               (let ((c0 (find-c0-simd s 0 n 0))
+                     (del (find-del s 0 n)))
+                 (if (and (fx>= c0 n) (fx>= del n))
+                   (strbuf-push-str! sb s)
+                   (push-attr-span-loop! s 0 n c0 del sb))))
              (push-attr-loop s (fx+ p 1) n (push-entity! (push-attr-span! s 0 p sb) (byte s p)))))))))
 
   ;; Stream a "u-" namespaced, control-stripped, attribute-escaped user ID directly into !strbuf (zero allocations).
@@ -391,10 +408,16 @@
             (strbuf-to-str (push-attr-tail! s k n (flush-run! s 0 k (strbuf-new (fx+ n 16)))))))
         (let ((p (bytes-find-html-special s 0)))
           (if (fx< p 0)
-            (let ((c (find-ctl-in s 0 n)))
-              (if (fx< c 0)
-                s
-                (strbuf-to-str (push-attr-span! s (fx+ c 1) n (flush-run! s 0 c (strbuf-new n))))))
+            (if (fx< n 32)
+              (let ((c (find-ctl-swar s 0 n)))
+                (if (fx< c 0)
+                  s
+                  (strbuf-to-str (push-attr-span-swar! s (fx+ c 1) n (flush-run! s 0 c (strbuf-new n))))))
+              (let ((c0 (find-c0-simd s 0 n 0))
+                    (del (find-del s 0 n)))
+                (if (and (fx>= c0 n) (fx>= del n))
+                  s
+                  (strbuf-to-str (push-attr-span-loop! s 0 n c0 del (strbuf-new n))))))
             (strbuf-to-str (push-attr-loop s (fx+ p 1) n
               (push-entity! (push-attr-span! s 0 p (strbuf-new (fx+ n 16))) (byte s p)))))))))
   ;; Render escaped <form action=... method="POST"> plus hidden _method (when override) and _csrf inputs into one string.
