@@ -3846,7 +3846,27 @@ fn xa_air_rt_w1d_crypto_part_02() -> Val {
                         28,
                         vec![sym("bswap32"), vec![sym("load"), sym("i32"), sym("st"), 28]]
                     ]
-                ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("base"), sym("i64"), vec![sym("ptr->i64"), sym("scratch")]],
+                        vec![sym("wi"), sym("i64"), 0]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("wi"), 96],
+                        vec![
+                            sym("store-rel"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("base"), sym("wi")]],
+                            0,
+                            0
+                        ],
+                        vec![sym("set!"), sym("wi"), vec![sym("+"), sym("wi"), 8]]
+                    ]
+                ],
+                vec![sym("fence")]
             ]
         ],
         vec![

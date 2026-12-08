@@ -1129,6 +1129,7 @@ fn xa_air_rt_w1d_aead_gcm_sw() -> Val {
                     vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("h"), 16],
                     vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("ej0"), 16],
                     vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("ks"), 16],
+                    vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("x"), 16],
                     vec![sym("ret"), sym("ok")]
                 ]
             ]

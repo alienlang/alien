@@ -999,6 +999,7 @@ function xaAirRtW1dAeadGcmSw() {
           [sym("call-void"), "rt_w1d_aead_zero_buf", sym("h"), 16n],
           [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ej0"), 16n],
           [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ks"), 16n],
+          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("x"), 16n],
           [sym("ret"), sym("ok")]
         ]
       ]

@@ -3288,7 +3288,18 @@ def xa_air_rt_w1d_crypto_part_02():
                         28,
                         [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 28]]
                     ]
-                ]
+                ],
+                [
+                    sym("let"),
+                    [[sym("base"), sym("i64"), [sym("ptr->i64"), sym("scratch")]], [sym("wi"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("wi"), 96],
+                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("base"), sym("wi")]], 0, 0],
+                        [sym("set!"), sym("wi"), [sym("+"), sym("wi"), 8]]
+                    ]
+                ],
+                [sym("fence")]
             ]
         ],
         [

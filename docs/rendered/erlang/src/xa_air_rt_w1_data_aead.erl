@@ -621,6 +621,7 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                     ['call-void', "rt_w1d_aead_zero_buf", h, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", ej0, 16],
                     ['call-void', "rt_w1d_aead_zero_buf", ks, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", x, 16],
                     [ret, ok]
                 ]
             ]
