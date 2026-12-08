@@ -1183,7 +1183,8 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
 
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
