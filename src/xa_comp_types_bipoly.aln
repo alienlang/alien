@@ -2232,7 +2232,7 @@
               (fneff (xa-sb-get-val (cat " ?gfneff:" nm) st0))
               (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
               (alltp (xa-sb-get-val " ?all_tparams" st0))
-              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
               (tmap1 (car fr))
               (gid1 (cdr fr))
               (subst1 (xa-vlu-note-tmap-names tmap1

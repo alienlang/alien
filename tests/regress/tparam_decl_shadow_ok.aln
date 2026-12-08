@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A generic struct or ADT header parameter is in scope implicitly in every signature, but a nullary struct, ADT or
+;; newtype declared under the same name keeps its declared meaning outside that header: its constructor, accessors,
+;; annotations and match domain are the declared type, while the header's own helpers and an explicit
+;; (def (f foo) ...) parameter still bind the name generically.
+(struct Foo ((a i64)))
+(struct (Bx foo) ((v foo)))
+(data Color (Red) (Green))
+(data (Opt color) (None) (Some (v color)))
+(newtype Tag i64)
+(struct (Tagged tag) ((t tag)))
+
+;; A Foo-typed parameter is the struct, not a type variable.
+(def get-a ((f Foo)) -> i64 (Foo-a f))
+
+;; An explicit header parameter named like the struct stays generic inside its definition.
+(def (ident foo) ((x foo)) -> foo x)
+
+;; (Opt Color) fixes the payload domain to the declared ADT, so the arms are exhaustive.
+(def color-code ((o (Opt Color))) -> i64 (match o ((None) 0) ((Some (Red)) 1) ((Some (Green)) 2)))
+
+;; A Tag-typed parameter is the newtype.
+(def tag-num ((x Tag)) -> i64 (Tag-val x))
+
+;; Exercises every declared type next to the same-named header parameters of Bx, Opt and Tagged.
+(def main () -> (list i64)
+  (list (get-a (make-Foo 7))
+        (len (Bx-v (make-Bx "abc")))
+        (Foo-a (Bx-v (make-Bx (make-Foo 9))))
+        (ident 5)
+        (len (ident "xy"))
+        (color-code (Some (Green)))
+        (tag-num (make-Tag 4))
+        (len (Tagged-t (make-Tagged "four")))))
