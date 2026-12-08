@@ -20,6 +20,11 @@
 #if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
 #error "AMPK must not be compiled with -ffinite-math-only"
 #endif
+/* GCC reports any value-changing float option (-funsafe-math-optimizations, -freciprocal-math,
+ * -fno-signed-zeros and the like) by clearing __GCC_IEC_559. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__GCC_IEC_559) && __GCC_IEC_559 == 0
+#error "AMPK needs IEC 60559 semantics: remove the value-changing floating-point options"
+#endif
 
 /* Byte copies use the compiler builtins, which GCC and Clang usually expand inline for these small
  * fixed sizes; at -O0 they may emit calls to memcpy and memset instead, so a freestanding build (the
@@ -33,6 +38,12 @@
  * tests/ml_mobile/test_kernel_builds.aln audits every kernel object for fused instructions. Each
  * compiler sees only the pragmas it knows, which keeps the -Werror gate. */
 #if defined(__clang__)
+/* Clang defines no macro for those options, so precise semantics are restored here instead; this pragma
+ * must come before the contraction pragmas, which it would otherwise turn back on. Clang rejects it for
+ * WebAssembly, whose builds rely on the production flags alone. */
+#if !defined(__wasm__)
+#pragma float_control(precise, on)
+#endif
 #pragma STDC FP_CONTRACT OFF
 #pragma clang fp contract(off)
 #elif defined(__GNUC__)
