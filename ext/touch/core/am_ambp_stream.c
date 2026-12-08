@@ -133,11 +133,6 @@ int am_ambs_reader_feed(AmAmbpStreamReader *r, const uint8_t *chunk, uint32_t ch
 
     if (!r->started) {
         if (h.chunk_idx != 0U) return ambs_abort(r, AM_ERR_INVALID);
-        r->started = 1U;
-        r->view_epoch = h.view_epoch;
-        r->frame_seq = h.frame_seq;
-        r->total_chunks = h.total_chunks;
-        r->full_reset = (h.flags & AMBS_FLAG_FULL_RESET) != 0U ? 1U : 0U;
     } else {
         if (h.chunk_idx != r->expected_idx ||
             h.total_chunks != r->total_chunks ||
@@ -151,6 +146,16 @@ int am_ambs_reader_feed(AmAmbpStreamReader *r, const uint8_t *chunk, uint32_t ch
     }
     if (h.payload_bytes > r->dst_cap - r->dst_used) {
         return ambs_abort(r, AM_ERR_OOM);
+    }
+    /* Chunk 0 binds the frame only once every check has passed, so a rejected first
+     * chunk aborts atomically with the reader's frame fields untouched (as in
+     * lib/touch/ambp_stream.aln). */
+    if (!r->started) {
+        r->started = 1U;
+        r->view_epoch = h.view_epoch;
+        r->frame_seq = h.frame_seq;
+        r->total_chunks = h.total_chunks;
+        r->full_reset = (h.flags & AMBS_FLAG_FULL_RESET) != 0U ? 1U : 0U;
     }
     const uint8_t *src = chunk + AM_AMBS_HDR_SIZE;
     for (uint32_t i = 0U; i < h.payload_bytes; ++i) {
