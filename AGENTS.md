@@ -72,6 +72,12 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
   - Formal-proof soundness (semantic gap between Alien runtime and Lean 4 model, silent contract skipping, `sorry`/`sorryAx`, false-pass `--verify`).
 - **Resolution Gate**: Every valid CRITICAL/HIGH/MEDIUM finding must be fixed, covered by a regression test, and re-verified (`make test` + fixed point + Lean 4) before committing and pushing. Fixes made strictly in response to adversarial review findings do not require a follow-up adversarial review.
 
+## Design Review Gate (2026-12-08)
+
+- **Design Doc First**: A new workstream or subsystem, and any redesign of an existing one, starts with a design doc (new ones are named `docs/ALIEN-*-DESIGN.md`) that passes the 3-way adversarial design review and lands on `main` before any product implementation starts. Unanimous approval is required on the core (architecture and semantics, the safety argument and proof plan, public contracts, benchmark claims), or a maintainer decision after escalation. Integration details close with stated invariants and named wave tests, a stopping rule moves the remaining non-core MEDIUM findings into the wave plan, and a review that has not closed after 15 rounds escalates to the maintainer.
+- **Open the Guide Only for Design Work**: Read [`docs/DESIGN-REVIEW.md`](docs/DESIGN-REVIEW.md) when you write, revise, or review a design doc. Other work does not need it.
+- **Design Reviews Are Not Code Reviews**: Design docs follow `docs/DESIGN-REVIEW.md`; the no-recursive-review exception and the Resolution Gate of the Mandatory Adversarial Review Rule do not apply to them. Implementation waves stay under the Mandatory Adversarial Review Rule.
+
 ## Runtime Authoring (Alien-S v2 & Typed Alien-S)
 
 - **The runtime is AIR code**: runtime routines are written in Alien-S v2 (`src/xa_air_rt*.aln`, compiled by `src/xa_air_rt.aln`) or Typed Alien-S (`docs/ALIEN-S.md`, expanded by `xa-air-rt-s-expand`); both lower to AIR-L and never name machine registers. GC rooting is computed by the shared register allocator (rules R1–R4, P1 in `docs/AIR.md`), so review raw `ptr` lifetimes and `l.store.wb` barriers by hand rather than adding register annotations.
