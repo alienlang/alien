@@ -92,8 +92,7 @@
   ;; Diagnostic over byte offsets with LSP severity, source, code and message.
   (struct Diag (s i64) (e i64) (sev i64) (src str) (code str) (msg str))
 
-  ;; Open document: URI, decoded path ("" for non-file URIs), version, text, line starts, index, syntax and
-  ;; compiler diagnostics.
+  ;; Open document: URI, decoded path ("" for non-file URIs), version, text, line starts, index, syntax/compiler diags.
   (struct Doc (uri str) (path str) (ver i64) (text str) (ls (vec i64)) (idx Index) (syn (list Diag))
     (ext (list Diag)))
 
@@ -1578,21 +1577,32 @@
            (_ (st-resp srv id (JNull)))))
         (_ (st-resp srv id (JNull))))))
 
-  ;; Locations of tokens in d (from index i) that resolve to key; locals only scan the binder's scope.
+  ;; Locations of tokens of d (from i, within [lo, hi]) resolving to key, bound by one scope walk: linear time.
   (def- refs-in ((srv Server) (d Doc) (key str) (name str) (qual str) (lo i64) (hi i64) (i i64) (acc (list Json))) -> (list Json)
-    (let ((toks (index-toks (doc-idx d))))
-      (if (fx>= i (len toks))
-        acc
-        (let ((tk (at toks i)))
-          (cond
-            ((fx> (tok-s tk) hi) acc)
-            ((and (fx>= (tok-s tk) lo)
-                  (or (equal (tok-text tk) name) (ends-with (tok-text tk) qual))
-                  (equal (res-key (resolve srv d (tok-text tk) (tok-s tk))) key))
-             (refs-in srv d key name qual lo hi (fx+ i 1)
-               (cons (json-obj "uri" (JStr (doc-uri d)) "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))
-                     acc)))
-            (t (refs-in srv d key name qual lo hi (fx+ i 1) acc)))))))
+    (let* ((idx (doc-idx d))
+           (cs (ref-cands (index-toks idx) name qual lo hi i nil))
+           (q (let ((k (string-find name "/" 0))) (and (fx> k 0) (fx< k (fx- (len name) 1))))))
+      (refs-keep srv d key name (res-key (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
+        (if q nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) acc)))
+
+  ;; Tokens from index i within [lo, hi] spelled name or ending in qual (alias/name), in order.
+  (def- ref-cands ((toks (vec Tok)) (name str) (qual str) (lo i64) (hi i64) (i i64) (acc (list Tok))) -> (list Tok)
+    (if (or (fx>= i (len toks)) (fx> (tok-s (at toks i)) hi))
+      (reverse acc)
+      (ref-cands toks name qual lo hi (fx+ i 1)
+        (let ((tk (at toks i))) (if (and (fx>= (tok-s tk) lo) (or (equal (tok-text tk) name) (ends-with (tok-text tk) qual))) (cons tk acc) acc)))))
+
+  ;; Prepends the candidates resolving to key: a name takes its walked binder or else gk, others go through resolve.
+  (def- refs-keep ((srv Server) (d Doc) (key str) (name str) (gk str) (cs (list Tok)) (ps (list (pair (pair i64 i64) (pair i64 i64))))
+                    (bs (list LB)) (acc (list Json))) -> (list Json)
+    (if (null cs)
+      acc
+      (let* ((tk (car cs))
+             (k (cond ((or (null bs) (not (equal (tok-text tk) name))) (res-key (resolve srv d (tok-text tk) (tok-s tk))))
+                      ((lb-found (car bs)) (res-key (RLocal (car bs) name)))
+                      (t gk))))
+        (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs))
+          (if (equal k key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
 
   ;; References across every open document and loaded module (modules shadowed by an open document are skipped).
   (def- refs-all ((srv Server) (docs (list Doc)) (key str) (name str) (acc (list Json))) -> (list Json)
