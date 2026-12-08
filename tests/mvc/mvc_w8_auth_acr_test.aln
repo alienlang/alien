@@ -371,20 +371,25 @@
 (def- count-of ((xs (list i64)) (x i64) (n i64)) -> i64
   (if (null xs) n (count-of (cdr xs) x (if (fx= (car xs) x) (fx+ n 1) n))))
 
-;; N = 32 parallel wrong TOTP guesses evaluate at most the GCRA burst (5); the rest are 429 or find pending gone.
+;; N = 32 parallel wrong TOTP guesses evaluate at most the GCRA burst (5); malformed TOTP codes return 401 with the charge standing.
 (def- test-lockout ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((l (post e (browser e) "/login" "{\"uid\":\"9\"}"))
-         (tb (post e (car l) "/auth/totp/enroll/begin" "{}"))
+         (tb0 (post e (car l) "/auth/totp/enroll/begin" "{}"))
+         (bad-tc (post e (car tb0) "/auth/totp/enroll/confirm" "{\"code\":\"not6\"}"))
+         (tb (post e (car bad-tc) "/auth/totp/enroll/begin" "{}"))
          (secret (must "b32" (wa/base32-decode (jget (bd tb) "secret"))))
          (tc (post e (car tb) "/auth/totp/enroll/confirm" (cat "{\"code\":\"" (totp-now e secret) "\"}")))
          (p (post e (browser e) "/login" "{\"uid\":\"9\"}"))
+         (mal (post e (car p) "/auth/mfa/verify" "{\"kind\":\"totp\",\"code\":\"12345\"}"))
          ((me (pid Par)) (self))
-         (_f (flood e (car p) "/auth/mfa/verify" "{\"kind\":\"totp\",\"code\":\"000000\"}" 32 me))
+         (_f (flood e (car mal) "/auth/mfa/verify" "{\"kind\":\"totp\",\"code\":\"000000\"}" 32 me))
          (sts (collect 32 nil)))
+    (chk "malformed TOTP enroll confirm code returns 401 (never 500)" (fx= (st bad-tc) 401))
     (chk (cat "uid 9 enrolled TOTP: " (bd tc)) (fx= (st tc) 200))
     (chk "uid 9 pending" (has-p (bd p) "\"pending\":true"))
+    (chk "malformed TOTP verify code returns 401 (never 500)" (fx= (st mal) 401))
     (chk "32 parallel attempts all answered" (fx= (len sts) 32))
-    (chk (cat "at most the burst of 5 evaluated (401): " (str (count-of sts 401 0))) (fx<= (count-of sts 401 0) 5))
+    (chk (cat "total evaluated including malformed charges <= burst 5: " (str (count-of sts 401 0))) (fx<= (fx+ 2 (count-of sts 401 0)) 5))
     (chk "the lockout denied at least once (429)" (fx>= (count-of sts 429 0) 1))
     (chk "no attempt succeeded" (fx= (count-of sts 200 0) 0))))
 
