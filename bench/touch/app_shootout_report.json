@@ -1,0 +1,138 @@
+{
+  "schema": "alien.touch.app_shootout.v1",
+  "note": "Live app-level production shootout comparing AlienPic (AlienTouch Release) head-to-head against Apple SwiftUI on Apple Silicon M1 iOS 26 Simulator and Native Android SDK on Android 15 Emulator (SDK 35), plus Wave 11B 120 Hz physics, Wave 11D consumer primitives, Wave 11A-3 Lean 4 101/101 formal proofs, and Wave 11A-4 browser Wasm32 incremental Playground.",
+  "ios_26_m1_live_shootout": {
+    "hardware": "Apple Silicon M1 iOS 26 Simulator (iPhone 11 / iOS 26.0 & iPhone 17 Pro / iOS 26.2)",
+    "workload": "AlienPic editorial 10,000-photo journal: 5 cold launches (TTFF) + 240 live CADisplayLink frames (120 heavy scroll + 120 pinch-zoom/pan/heart)",
+    "alien_touch_release": {
+      "build_flags": "-O2 -DALIEN_TOUCH_RELEASE (stripped arm64)",
+      "stripped_binary_bytes": 340344,
+      "aot_dylib_bytes": 224336,
+      "cold_start_ttff_ms_runs": [223.686, 155.488, 153.379, 159.636, 156.021],
+      "cold_start_ttff_median_ms": 156.0,
+      "full_run_ttff_ms": 151.775,
+      "boot_phys_footprint_median_mib": 30.48,
+      "peak_phys_footprint_mib": 38.07,
+      "frames_measured": 240,
+      "frame_p50_us": 225.0,
+      "frame_p95_us": 2577.0,
+      "frame_p99_us": 3305.0,
+      "frame_max_us": 7337.0,
+      "jank_120hz_pct": 0.0,
+      "amdp_reload_cold_l2d_ms": 2.12,
+      "amdp_reload_warm_d2l_ms": 0.76,
+      "amdp_reload_same_theme_ms": 0.12
+    },
+    "apple_swiftui_release": {
+      "build_flags": "swiftc -O -parse-as-library (stripped arm64; links system SwiftUI.framework)",
+      "stripped_binary_bytes": 169056,
+      "cold_start_ttff_ms_runs": [203.730, 166.183, 172.663, 178.096, 181.227],
+      "cold_start_ttff_median_ms": 178.1,
+      "full_run_ttff_ms": 178.201,
+      "boot_phys_footprint_median_mib": 34.74,
+      "peak_phys_footprint_mib": 49.23,
+      "frames_measured": 240,
+      "frame_p50_us": 751.0,
+      "frame_p95_us": 1476.0,
+      "frame_p99_us": 4419.0,
+      "frame_max_us": 10537.0,
+      "jank_120hz_pct": 0.83,
+      "warm_rebuild_install_launch_ms": 2984.0
+    },
+    "alien_vs_swiftui_deltas": {
+      "ttff_speedup": 1.14,
+      "peak_memory_reduction_pct": 22.7,
+      "frame_p50_speedup": 3.34,
+      "frame_p99_speedup": 1.34,
+      "frame_max_speedup": 1.44,
+      "jank_120hz_pct_alien_vs_swiftui": "0.00% vs 0.83%",
+      "reload_speedup_cold_vs_swiftui": 1407.5,
+      "reload_speedup_warm_vs_swiftui": 3926.3
+    }
+  },
+  "android_15_sdk35_live_shootout": {
+    "hardware": "Android 15 Emulator (API 35, Material 3)",
+    "workload": "AlienPic editorial 10,000-photo journal: 5 cold force-stop launches (am start -W) + heavy 10K scroll + 2.4x pinch-zoom + heart tap",
+    "alien_touch_release": {
+      "ndk_release_arm64_so_bytes": 210840,
+      "classes_dex_bytes": 222228,
+      "cold_start_ttff_ms_runs": [707, 170, 212, 203, 193],
+      "cold_start_ttff_median_ms": 203.0,
+      "boot_pss_median_kb": 22617,
+      "peak_pss_kb": 57429,
+      "peak_pss_mib": 56.08,
+      "ui_thread_frames_measured": 127,
+      "ui_thread_p50_us": 432.0,
+      "ui_thread_p95_us": 6992.0,
+      "ui_thread_p99_us": 7831.0,
+      "gfxinfo_p99_ms_swiftshader": 150.0,
+      "amdp_tcp_push_edit_ms": 1.28,
+      "amdp_wire_bytes": 104
+    },
+    "native_android_sdk": {
+      "classes_dex_bytes": 19292,
+      "cold_start_ttff_ms_runs": [847, 675, 738, 776, 482],
+      "cold_start_ttff_median_ms": 738.0,
+      "boot_pss_median_kb": 18715,
+      "peak_pss_kb": 92424,
+      "peak_pss_mib": 90.26,
+      "gfxinfo_p99_ms_swiftshader": 200.0,
+      "rebuild_install_launch_ms": 5905.2
+    },
+    "alien_vs_native_android_deltas": {
+      "ttff_speedup": 3.64,
+      "peak_pss_reduction_pct": 37.9,
+      "amdp_reload_speedup": 4613.4
+    }
+  },
+  "cross_platform_engine_footprint_reference": {
+    "note": "Published release runtime engine size ranges for Flutter and React Native compared against AlienTouch's measured stripped release artifacts.",
+    "alientouch_ios_aot_dylib_kb": 224.3,
+    "alientouch_android_arm64_so_kb": 210.8,
+    "alientouch_wasm32_aot_gz9_kib": 12.4,
+    "flutter_release_engine_mb_typical": "8.4-15.0 (libflutter.so / Flutter.framework)",
+    "react_native_hermes_release_mb_typical": "11.5-20.0 (Hermes + React Native Fabric)"
+  },
+  "wave11_subsystems": {
+    "anim_120hz_physics": {
+      "module": "ext/touch/core/am_anim.{h,c} + lib/touch/anim.aln",
+      "engine_struct_bytes": 7192,
+      "libc_symbols": 0,
+      "slot_1_p50_us": 0.194,
+      "slot_16_p50_us": 2.424,
+      "slot_64_p50_us": 9.995,
+      "slot_64_budget_120hz_pct": 0.1538
+    },
+    "multi_file_incremental": {
+      "module": "lib/touch/inc_compile.aln",
+      "ten_module_30fn_median_edit_us": 14.6,
+      "scaling_25k_loc_1fn_edit_ms": 0.462
+    },
+    "browser_playground_wasm32": {
+      "module": "examples/alienpic/playground/touch_compiler_wasm.aln + alien_touch_vm_dev.wasm",
+      "cold_compile_ms": 262.5,
+      "noop_hash_skip_ms": 3.3,
+      "fast_1fn_amdp_ms": 27.96,
+      "fast_amdp_bytes": 176,
+      "wasm_apply_delta_exact": true,
+      "gh_pages_url": "https://yariv.github.io/alien/playground/"
+    },
+    "consumer_ui_primitives_and_a11y": {
+      "module": "lib/touch/primitives.aln + ext/touch/core/am_primitives.{h,c}",
+      "grid_and_masonry_items_verified": 10000,
+      "alien_vs_c11_parity_rows": 33,
+      "gesture_reducer_air_allocs": 0
+    },
+    "lean4_formal_verification": {
+      "module": "lib/touch/verify_touch_theorems.lean",
+      "theorems_verified": 101,
+      "sorry_count": 0,
+      "init_only": true
+    },
+    "companion_pillar_bridges": {
+      "module": "lib/touch/bridges.aln",
+      "kinds": ["touch.bridge.ml.v1", "touch.bridge.audio.v1", "touch.bridge.media.v1", "touch.bridge.db.v1"],
+      "core_slab_bloat_bytes": 0
+    }
+  }
+}
