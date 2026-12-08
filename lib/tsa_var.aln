@@ -118,10 +118,23 @@
   (def- residual-lanes ((fit !f64-vec) (y f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) fit (residual-lanes (f64-vec-set fit i (f64- (f64-vec-ref y i) (f64-vec-ref fit i))) y (fx+ i 1) n)))
 
-  ;; Residuals of a fitted coefficient matrix and the df-corrected residual covariance.
+  ;; Divides every lane by peak without materializing 1/peak for large residual scaling.
+  (def- divide-lanes ((src f64-vec) (peak f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (divide-lanes src peak (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref src i) peak)))))
+
+  ;; Residuals of a fitted coefficient matrix and the df-corrected residual covariance (rescaled on Gram overflow).
   (def- residual-cov ((x f64-vec) (y f64-vec) (coef f64-vec) (n i64) (w i64) (k i64)) -> (pair f64-vec f64-vec)
-    (let ((err (residual-lanes (prod x coef n w k nil) y 0 (fx* n k))))
-      (cons err (f64-vec-scale (prod err err k n k t) (f64/ 1.0 (f64 (fx- n w)))))))
+    (let* ((err (residual-lanes (prod x coef n w k nil) y 0 (fx* n k)))
+           (inv-df (f64/ 1.0 (f64 (fx- n w))))
+           (raw (f64-vec-scale (prod err err k n k t) inv-df)))
+      (if (c/ctrl-vec-finite? raw)
+        (cons err raw)
+        (let ((peak (if (c/ctrl-vec-finite? err) (c/mat-max-abs err) 0.0)))
+          (if (and (f64> peak 0.0) (c/ctrl-finite? peak))
+            (let* ((es (divide-lanes err peak 0 (len err) (f64-vec-make (len err) 0.0)))
+                   (cs (f64-vec-scale (prod es es k n k t) inv-df)))
+              (cons err (f64-vec-scale (f64-vec-scale cs peak) peak)))
+            (cons err raw))))))
 
   ;; Construct the standard companion whose first block row holds the lag coefficient matrices.
   (def- companion ((coef f64-vec) (k i64) (s i64)) -> f64-vec
