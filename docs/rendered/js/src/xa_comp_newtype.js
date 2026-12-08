@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -840,19 +840,161 @@ function xaNtSeedTypmeta(ms, st) {
   }
 }
 
-/** Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one). */
+/**
+ * Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without a record or an imported
+ * newtype). A definition sharing its name with a generated helper of a local or imported newtype is rejected first,
+ * and the imported names stay in ` ?nt_names`, so erasure rewrites their helper calls in a unit with local newtypes too.
+ */
 function xaNtScanSeed(forms, mod) {
   const ms = xaNtMetaForms(forms, null);
-  if ((ms === null)) {
+  const tt = xaCmodTyptbl(mod);
+  const st = ((tt === null) ? null : head(tail(tt)));
+  const imp = xaNtImportedNames(st, ms);
+  if (((ms === null) && (imp === null))) {
+    return mod;
+  } else if ((ms === null)) {
+    const _hr = xaNtChkHelperRedefs(forms, st, null, null, xaNtHelperSeed(imp, st, null), null, null);
     return mod;
   } else {
-    const tt = xaCmodTyptbl(mod);
     const ft = ((tt === null) ? null : head(tt));
-    const st = ((tt === null) ? null : head(tail(tt)));
     const st1 = xaNtCollectBases(ms, st);
-    const st2 = xaSbPut(" ?nt_names", xaNtNames(ms, null), xaNtSeedTypmeta(ms, st1));
+    const _hr = xaNtChkHelperRedefs(forms, st1, null, null, xaNtHelperSeed(imp, st1, null), null, null);
+    const st2 = xaSbPut(" ?nt_names", xaAppendFast(xaNtNames(ms, null), imp), xaNtSeedTypmeta(ms, st1));
     return xaCmodSetTyptbl(mod, [ft, st2]);
   }
+}
+
+/**
+ * Newtype names stypes `st` already records (the sibling and imported newtypes the interface pass of a separately
+ * compiled unit seeds) that no record of `ms` declares again, so a re-scan never reserves a local newtype's own helpers.
+ */
+function xaNtImportedNames(st, ms) {
+  const ns = ((st === null) ? null : xaSbGetVal(" ?nt_names", st));
+  if ((pairp(ns) === null)) {
+    return null;
+  } else {
+    return xaNtDropNames(ns, xaNtNames(ms, null), null);
+  }
+}
+
+/** Names of `ns` that are not members of `local`, in order. */
+function xaNtDropNames(ns, local, acc) {
+  if ((pairp(ns) === null)) {
+    return reverse(acc);
+  } else if (al_truthy(member(head(ns), local))) {
+    return xaNtDropNames(tail(ns), local, acc);
+  } else {
+    return xaNtDropNames(tail(ns), local, cons(head(ns), acc));
+  }
+}
+
+/** Helper map `name -> newtype` of the imported newtypes `ns`: their helpers are as reserved in the unit as local ones. */
+function xaNtHelperSeed(ns, st, hm) {
+  if ((ns === null)) {
+    return hm;
+  } else {
+    return xaNtHelperSeed(tail(ns), st, xaNtHelperPut(xaNtHelperNames(head(ns), st), head(ns), hm));
+  }
+}
+
+/** Adds helper names `hs` of newtype `n` to helper map `hm`. */
+function xaNtHelperPut(hs, n, hm) {
+  if ((hs === null)) {
+    return hm;
+  } else {
+    return xaNtHelperPut(tail(hs), n, xaSbPut(head(hs), n, hm));
+  }
+}
+
+/**
+ * Generated helper names of newtype `n` in emission order: `make-<n>`, `<n>-p` (not for an affine newtype),
+ * `<n>-<field>` and `<n>-with-<field>`, the names `xa-nt-expand-decl` defines and `xa-nte-add-helpers` erases.
+ */
+function xaNtHelperNames(n, st) {
+  const m = xaSbGetVal((" ?ntmeta:" + n), st);
+  const rep = xaNtRep(n, st);
+  const fld = nth(4n, m);
+  const mp = xaSplitModPrefix(n);
+  const tl = [(n + ("-" + fld)), (n + ("-with-" + fld))];
+  const mk = (head(mp) + ("make-" + tail(mp)));
+  if ((pairp(rep) && al_truthy(nth(2n, rep)))) {
+    return cons(mk, tl);
+  } else {
+    return cons(mk, cons((n + "-p"), tl));
+  }
+}
+
+/** Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil. */
+function xaNtDefunName(f) {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    al_truthy(xaStrIn(al_str(head(f)), "defun", "defun-local")) &&
+    pairp(tail(f)))) {
+    const h = xaDefHdrName(nth(1n, f));
+    if ((symbolp(h) && (!(h === null)))) {
+      return stringDowncase(al_str(h));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Rejects a unit in which a generated newtype helper shares its name with any other definition (a user `def`, or a
+ * struct, ADT or other newtype helper): the checkers would type its calls with that definition while erasure rewrites
+ * them to the helper's guard identity. The helpers of a local record directly follow it (`pend`: the names still
+ * expected, of newtype `own`); `hm` maps each generated name to its newtype (seeded with the imported newtypes') and
+ * `defs` lists every other name, newest first, so the first clashing definition in source order is the one reported
+ * (as `alien-eval` reports it). The embedded stdlib block (`instd`) is skipped: a helper may shadow a stdlib name.
+ */
+function xaNtChkHelperRedefs(forms, st, pend, own, hm, defs, instd) {
+  if ((pairp(forms) === null)) {
+    if ((hm === null)) {
+      return true;
+    } else {
+      return xaNtChkHelperHits(reverse(defs), hm);
+    }
+  } else {
+    const f = xaNtUnwrapTop(head(forms));
+    const dn = (al_truthy(instd) ? null : xaNtDefunName(f));
+    if ((pairp(f) && al_equal(head(f), sym("__xa_std_begin")))) {
+      return xaNtChkHelperRedefs(tail(forms), st, null, null, hm, defs, true);
+    } else if ((pairp(f) && al_equal(head(f), sym("__xa_std_end")))) {
+      return xaNtChkHelperRedefs(tail(forms), st, null, null, hm, defs, null);
+    } else if (al_truthy(instd)) {
+      return xaNtChkHelperRedefs(tail(forms), st, null, null, hm, defs, true);
+    } else if (al_truthy(xaNtMetaFormP(f))) {
+      return xaNtChkHelperRedefs(tail(forms), st, xaNtHelperNames(nth(1n, f), st), nth(1n, f), hm, defs, null);
+    } else if ((stringp(dn) && pairp(pend) && al_equal(dn, head(pend)))) {
+      if (al_truthy(xaSbHasP(dn, hm))) {
+        return xaNtHelperClash(dn, own);
+      } else {
+        return xaNtChkHelperRedefs(tail(forms), st, tail(pend), own, xaSbPut(dn, own, hm), defs, null);
+      }
+    } else if (stringp(dn)) {
+      return xaNtChkHelperRedefs(tail(forms), st, null, null, hm, cons(dn, defs), null);
+    } else {
+      return xaNtChkHelperRedefs(tail(forms), st, null, null, hm, defs, null);
+    }
+  }
+}
+
+/** Final step of `xa-nt-chk-helper-redefs`: the first name of `ds` (source order) that is a generated helper raises. */
+function xaNtChkHelperHits(ds, hm) {
+  if ((ds === null)) {
+    return true;
+  } else if (al_truthy(xaSbHasP(head(ds), hm))) {
+    return xaNtHelperClash(head(ds), xaSbGetVal(head(ds), hm));
+  } else {
+    return xaNtChkHelperHits(tail(ds), hm);
+  }
+}
+
+/** Raises the helper collision diagnostic for generated name `h` of newtype `n`. */
+function xaNtHelperClash(h, n) {
+  return xaNtErr(("helper " + (h + (" of newtype " + (n + (" collides with another definition of " + (h + " in this unit")))))));
 }
 
 /** Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`). */

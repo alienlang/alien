@@ -319,7 +319,11 @@ format_status_line(Code) ->
         431 -> "HTTP/1.1 431 Request Header Fields Too Large\r\n";
         500 -> "HTTP/1.1 500 Internal Server Error\r\n";
         503 -> "HTTP/1.1 503 Service Unavailable\r\n";
-        _ -> ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ status_reason(Code) ++ "\r\n")
+        _ -> C = case ((Code >= 100) andalso (Code =< 999)) of
+            true -> Code;
+            false -> 200
+        end,
+        ("HTTP/1.1 " ++ al_str(C) ++ " " ++ status_reason(C) ++ "\r\n")
     end.
 
 %% Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a

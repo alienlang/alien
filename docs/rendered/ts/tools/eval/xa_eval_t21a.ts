@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 51 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 69 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -722,43 +722,83 @@ function xaeT21aCheckOneCycle(nm: string, path: XaeStrList, smap: unknown): bool
   }
 }
 
-/** True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype). */
+/**
+ * True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype), following newtype chains with the
+ * type aliases of each base expanded as the compiler expands them before it collects newtype bases.
+ */
 // local
 function xaeT21aBaseAffineP(ty: unknown, tpset: unknown, smap: unknown, depth: bigint): boolean {
   if ((depth > 32n)) {
     return null;
-  } else if ((symbolp(ty) && (!(ty === null)))) {
-    return al_or(
-      xaeSymBangP(ty),
-      () => (() => {
-        const s = stringDowncase(al_str(ty));
-        if (tpset.has(s)) {
-          return null;
-        } else {
-          const rec = (smap.get(stringToSymbol(("__nt_base:" + s))) ?? null);
-          if ((rec === null)) {
-            return null;
-          } else {
-            return xaeT21aBaseAffineP(al_at(rec, 1n), xaeTparamSet(al_at(rec, 0n), new Map()), smap, al_wrap((depth + 1n)));
-          }
-        }
-      })()
-    );
-  } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
-    return al_or(
-      xaeSymBangP(head(ty)),
-      () => (() => {
-        const hs = stringDowncase(al_str(head(ty)));
-        const rec = (smap.get(stringToSymbol(("__nt_base:" + hs))) ?? null);
-        if ((rec === null)) {
-          return null;
-        } else {
-          return xaeT21aBaseAffineP(al_at(rec, 1n), xaeTparamSet(al_at(rec, 0n), new Map()), smap, al_wrap((depth + 1n)));
-        }
-      })()
-    );
   } else {
-    return null;
+    const ex = xaeT21aTaExp(ty, tpset, new Map(), null, smap, 0n);
+    const hd = ((symbolp(ex) && (!(ex === null))) ? ex : ((pairp(ex) && symbolp(head(ex)) && (!(head(ex) === null))) ? head(ex) : null));
+    const s = ((hd === null) ? "" : stringDowncase(al_str(hd)));
+    if ((hd === null)) {
+      return null;
+    } else if (al_truthy(xaeSymBangP(hd))) {
+      return true;
+    } else if ((symbolp(ex) && tpset.has(s))) {
+      return null;
+    } else if (smap.has(stringToSymbol(("__nt_base:" + s)))) {
+      const rec = (smap.get(stringToSymbol(("__nt_base:" + s))) ?? null);
+      return xaeT21aBaseAffineP(al_at(rec, 1n), xaeTparamSet(al_at(rec, 0n), new Map()), smap, al_wrap((depth + 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
+ * (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
+ * body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
+ * newtype directly stands for its carrier struct, not for the newtype's chain.
+ */
+// local
+function xaeT21aTaExp(ty: unknown, tpset: unknown, sub: unknown, inbody: boolean, smap: unknown, depth: bigint): unknown {
+  if ((depth > 32n)) {
+    return ty;
+  } else if ((symbolp(ty) && (!(ty === null)))) {
+    const s = stringDowncase(al_str(ty));
+    const ar = ((sub.has(s) || tpset.has(s)) ? null : xaeLookupAlias(s, smap));
+    if (sub.has(s)) {
+      return (sub.get(s) ?? null);
+    } else if (tpset.has(s)) {
+      return ty;
+    } else if (((!(ar === null)) && (al_at(ar, 0n) === null))) {
+      return xaeT21aTaExp(al_at(ar, 1n), new Map(), new Map(), true, smap, al_wrap((depth + 1n)));
+    } else if ((al_truthy(inbody) && (ar === null) && al_equal(xaeLookupTdeclArity(s, smap), 0n))) {
+      return [sym("struct"), ty];
+    } else {
+      return ty;
+    }
+  } else if ((pairp(ty) && al_truthy(xaeProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    const hs = stringDowncase(al_str(head(ty)));
+    if ((al_equal(hs, "struct") || al_equal(hs, "quote"))) {
+      return ty;
+    } else {
+      const ar = xaeLookupAlias(hs, smap);
+      const args = xaeT21aTaExpList(tail(ty), tpset, sub, inbody, smap, depth, null);
+      if (((!(ar === null)) &&
+        (xaeProperListLenLoop(al_at(ar, 0n), 0n) === xaeProperListLenLoop(args, 0n)))) {
+        return xaeT21aTaExp(al_at(ar, 1n), new Map(), xaeT15rZipMap(al_at(ar, 0n), args, new Map()), true, smap, al_wrap((depth + 1n)));
+      } else {
+        return cons(head(ty), args);
+      }
+    }
+  } else {
+    return ty;
+  }
+}
+
+/** Each element of type list `ts` expanded by `xae-t21a-ta-exp`, in order. */
+// local
+function xaeT21aTaExpList(ts: unknown, tpset: unknown, sub: unknown, inbody: boolean, smap: unknown, depth: bigint, acc: unknown): unknown {
+  if ((!pairp(ts))) {
+    return reverse(acc);
+  } else {
+    return xaeT21aTaExpList(tail(ts), tpset, sub, inbody, smap, depth, cons(xaeT21aTaExp(head(ts), tpset, sub, inbody, smap, al_wrap((depth + 1n))), acc));
   }
 }
 
@@ -1152,5 +1192,241 @@ export function xaeT21aEvalNewtype(args: unknown, genv: unknown): unknown {
       )
   );
   return [sname, g5];
+}
+
+/**
+ * Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
+ * newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
+ */
+// local
+function xaeT21aHelperNames(nm: string, smap: unknown): unknown {
+  const rec = (smap.get(stringToSymbol(("__nt_base:" + nm))) ?? null);
+  if ((rec === null)) {
+    return null;
+  } else {
+    const fstr = stringDowncase(al_str(al_at(rec, 2n)));
+    const mp = xaeSplitModPrefix(nm);
+    const tl = [(nm + "-" + fstr), (nm + "-with-" + fstr)];
+    return cons(
+      (head(mp) + "make-" + tail(mp)),
+      (
+        al_truthy((smap.get(stringToSymbol(("__nt_affine:" + nm))) ?? null))
+          ? tl
+          : cons((nm + "-p"), tl)
+      )
+    );
+  }
+}
+
+/** Raises the helper collision diagnostic the compiler raises for generated name `h` of newtype `nm`. */
+// local
+function xaeT21aHelperClash(h: string, nm: string): unknown {
+  return xaeRaise(("newtype: helper " + h + " of newtype " + nm + " collides with another definition of " + h + " in this unit"));
+}
+
+/**
+ * Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype or an earlier helper
+ * of `nm` itself generates raises (`(newtype Make i64 make)` names its constructor and accessor `make-make`).
+ */
+// local
+function xaeT21aHelperPut(hs: unknown, nm: string, hm: unknown): unknown {
+  if ((!pairp(hs))) {
+    return hm;
+  } else if (hm.has(head(hs))) {
+    return xaeT21aHelperClash(head(hs), nm);
+  } else {
+    return xaeT21aHelperPut(tail(hs), nm, mapPut(hm, head(hs), nm));
+  }
+}
+
+/**
+ * Helper map of the newtype names `nms` in declaration order; a repeated name (`seen`) is skipped, so a redeclared
+ * newtype is the duplicate type evaluation reports.
+ */
+// local
+function xaeT21aHelperMap(nms: unknown, smap: unknown, hm: unknown, seen: unknown): unknown {
+  if ((!pairp(nms))) {
+    return hm;
+  } else if (seen.has(head(nms))) {
+    return xaeT21aHelperMap(tail(nms), smap, hm, seen);
+  } else {
+    return xaeT21aHelperMap(tail(nms), smap, xaeT21aHelperPut(xaeT21aHelperNames(head(nms), smap), head(nms), hm), mapPut(seen, head(nms), true));
+  }
+}
+
+/** Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none. */
+// local
+function xaeT21aSpecName(spec: unknown): string {
+  const x = (pairp(spec) ? head(spec) : spec);
+  if ((symbolp(x) && (!(x === null)))) {
+    return stringDowncase(al_str(x));
+  } else {
+    return "";
+  }
+}
+
+/** Accessor `<s>-<f>` and updater `<s>-with-<f>` names of struct fields `fields`, newest first onto `acc`. */
+// local
+function xaeT21aFieldNames(s: string, fields: unknown, acc: unknown): unknown {
+  if ((!pairp(fields))) {
+    return acc;
+  } else {
+    const fnm = xaeT21aSpecName(head(fields));
+    return xaeT21aFieldNames(s, tail(fields), (al_equal(fnm, "") ? acc : cons((s + "-with-" + fnm), cons((s + "-" + fnm), acc))));
+  }
+}
+
+/** Constructor `<v>`, predicate `<v>-p` and accessor `<v>-<field>` names of ADT variants `vars`, newest first onto `acc`. */
+// local
+function xaeT21aVariantNames(vars: unknown, acc: unknown): unknown {
+  if ((!pairp(vars))) {
+    return acc;
+  } else {
+    const v = head(vars);
+    const vn = xaeT21aSpecName(v);
+    return xaeT21aVariantNames(tail(vars), (
+      al_equal(vn, "")
+        ? acc
+        : xaeT21aVfieldNames(vn, (pairp(v) ? tail(v) : null), cons((vn + "-p"), cons(vn, acc)))
+    ));
+  }
+}
+
+/** Accessor names `<v>-<field>` of one variant's fields, newest first onto `acc`. */
+// local
+function xaeT21aVfieldNames(v: string, fields: unknown, acc: unknown): unknown {
+  if ((!pairp(fields))) {
+    return acc;
+  } else {
+    const fnm = xaeT21aSpecName(head(fields));
+    return xaeT21aVfieldNames(v, tail(fields), (al_equal(fnm, "") ? acc : cons((v + "-" + fnm), acc)));
+  }
+}
+
+/**
+ * Helper names a struct or data declaration `f` (head `hn`) binds, in the compiler's emission order (struct: `make-<s>`,
+ * `<s>-p`, then each field's accessor and updater; data: `<t>-p`, then each variant's constructor, predicate and
+ * accessors), its fields read as `xae-eval-defstruct` reads them (`xae-defstruct-raw-fields` under the header's type
+ * parameters); nil for a malformed header or a type named like a newtype, whose redeclaration evaluation reports.
+ */
+// local
+function xaeT21aDeclNames(hn: string, f: unknown, smap: unknown): unknown {
+  const hdr = head(tail(f));
+  const h = xaeDefHdrName(hdr);
+  const nm = ((h === null) ? "" : stringDowncase(al_str(h)));
+  if ((al_equal(nm, "") || (!((smap.get(stringToSymbol(("__nt_base:" + nm))) ?? null) === null)))) {
+    return null;
+  } else if (al_equal(hn, "data")) {
+    return reverse(xaeT21aVariantNames(tail(tail(f)), [(nm + "-p")]));
+  } else {
+    const mp = xaeSplitModPrefix(nm);
+    const tps = (pairp(hdr) ? xaeCollectSymStrs(tail(hdr), null) : null);
+    return reverse(xaeT21aFieldNames(nm, xaeDefstructRawFields(tail(tail(f)), xaeTparamSet(tps, new Map()), smap), [(nm + "-p"), (head(mp) + "make-" + tail(mp))]));
+  }
+}
+
+/**
+ * Global names top-level form `f` (head `hn`) binds other than newtype helpers: a `def` family name, or the helpers
+ * of a struct or ADT declaration.
+ */
+// local
+function xaeT21aFormNames(hn: string, f: unknown, smap: unknown): unknown {
+  if ((al_equal(hn, "def") ||
+    al_equal(hn, "def-") ||
+    al_equal(hn, "defun") ||
+    al_equal(hn, "defun-local"))) {
+    const nm = xaeDefHdrName(head(tail(f)));
+    if ((nm === null)) {
+      return null;
+    } else {
+      return [stringDowncase(al_str(nm))];
+    }
+  } else if (al_truthy(xaeT21aCarrierP(f))) {
+    return null;
+  } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
+    return xaeT21aDeclNames(hn, f, smap);
+  } else {
+    return null;
+  }
+}
+
+/** Raises when one of `names` is a generated helper of map `hm`. */
+// local
+function xaeT21aChkNames(names: unknown, hm: unknown): boolean {
+  if ((!pairp(names))) {
+    return true;
+  } else if (hm.has(head(names))) {
+    return xaeT21aHelperClash(head(names), (hm.get(head(names)) ?? null));
+  } else {
+    return xaeT21aChkNames(tail(names), hm);
+  }
+}
+
+/** Checks every top-level form of `forms` (module wrappers removed, `progn` bodies spliced) against helper map `hm`. */
+// local
+function xaeT21aChkDefs(forms: unknown, hm: unknown, smap: unknown): boolean {
+  if ((!pairp(forms))) {
+    return true;
+  } else {
+    const f = head(forms);
+    const hn = (
+      (pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f)))
+        ? stringDowncase(al_str(head(f)))
+        : ""
+    );
+    if ((al_equal(hn, "__xa_mod_top") && pairp(tail(tail(f))))) {
+      return xaeT21aChkDefs(cons(nth(2n, f), tail(forms)), hm, smap);
+    } else if ((al_equal(hn, "progn") && al_truthy(xaeProperListP(f)))) {
+      return xaeT21aChkDefs(append(tail(f), tail(forms)), hm, smap);
+    } else {
+      const _c = xaeT21aChkNames(xaeT21aFormNames(hn, f, smap), hm);
+      return xaeT21aChkDefs(tail(forms), hm, smap);
+    }
+  }
+}
+
+/**
+ * Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
+ * a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
+ * name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+ */
+export function xaeT21aChkHelperRedefs(forms: unknown, smap: unknown): boolean {
+  const nms = al_map_get_or(smap, sym("__nt_names"), null);
+  if ((nms === null)) {
+    return true;
+  } else {
+    return xaeT21aChkDefs(forms, xaeT21aHelperMap(reverse(nms), smap, new Map(), new Map()), smap);
+  }
+}
+
+/**
+ * Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
+ * helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
+ */
+export function xaeT21aChkExternName(aname: unknown, smap: unknown): boolean {
+  if (al_truthy(xaeT21aHelperOfP(stringDowncase(al_str(aname)), al_map_get_or(smap, sym("__nt_names"), null), smap))) {
+    return xaeRaise(("FFI error: extern-c binding " + al_str(aname) + " collides with a defined function"));
+  } else {
+    return true;
+  }
+}
+
+/** True when lowercase name `h` is a generated helper of one of the newtype names `nms`. */
+// local
+function xaeT21aHelperOfP(h: string, nms: unknown, smap: unknown): boolean {
+  return (
+    pairp(nms)
+      ? al_or(
+        xaeT21aStrInP(h, xaeT21aHelperNames(head(nms), smap)),
+        () => xaeT21aHelperOfP(h, tail(nms), smap)
+      )
+      : null
+  );
+}
+
+/** True when string `s` is an element of list `xs`. */
+// local
+function xaeT21aStrInP(s: string, xs: unknown): boolean {
+  return (pairp(xs) ? (al_equal(head(xs), s) ? true : xaeT21aStrInP(s, tail(xs))) : null);
 }
 

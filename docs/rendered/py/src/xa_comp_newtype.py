@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -705,18 +705,131 @@ def xa_nt_seed_typmeta(ms, st):
         )
         return xa_nt_seed_typmeta(tail(ms), st3)
 
-# Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one).
+# Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without a record or an imported
+# newtype). A definition sharing its name with a generated helper of a local or imported newtype is rejected first,
+# and the imported names stay in ` ?nt_names`, so erasure rewrites their helper calls in a unit with local newtypes too.
 def xa_nt_scan_seed(forms, mod):
     ms = xa_nt_meta_forms(forms, None)
-    if (ms is None):
+    tt = xa_cmod_typtbl(mod)
+    st = (None if (tt is None) else head(tail(tt)))
+    imp = xa_nt_imported_names(st, ms)
+    if ((ms is None) and (imp is None)):
+        return mod
+    elif (ms is None):
+        _hr = xa_nt_chk_helper_redefs(forms, st, None, None, xa_nt_helper_seed(imp, st, None), None, None)
         return mod
     else:
-        tt = xa_cmod_typtbl(mod)
         ft = (None if (tt is None) else head(tt))
-        st = (None if (tt is None) else head(tail(tt)))
         st1 = xa_nt_collect_bases(ms, st)
-        st2 = xa_sb_put(" ?nt_names", xa_nt_names(ms, None), xa_nt_seed_typmeta(ms, st1))
+        _hr = xa_nt_chk_helper_redefs(forms, st1, None, None, xa_nt_helper_seed(imp, st1, None), None, None)
+        st2 = xa_sb_put(" ?nt_names", xa_append_fast(xa_nt_names(ms, None), imp), xa_nt_seed_typmeta(ms, st1))
         return xa_cmod_set_typtbl(mod, [ft, st2])
+
+# Newtype names stypes `st` already records (the sibling and imported newtypes the interface pass of a separately
+# compiled unit seeds) that no record of `ms` declares again, so a re-scan never reserves a local newtype's own helpers.
+def xa_nt_imported_names(st, ms):
+    ns = (None if (st is None) else xa_sb_get_val(" ?nt_names", st))
+    if (pairp(ns) is None):
+        return None
+    else:
+        return xa_nt_drop_names(ns, xa_nt_names(ms, None), None)
+
+# Names of `ns` that are not members of `local`, in order.
+def xa_nt_drop_names(ns, local, acc):
+    if (pairp(ns) is None):
+        return reverse(acc)
+    elif al_truthy(member(head(ns), local)):
+        return xa_nt_drop_names(tail(ns), local, acc)
+    else:
+        return xa_nt_drop_names(tail(ns), local, cons(head(ns), acc))
+
+# Helper map `name -> newtype` of the imported newtypes `ns`: their helpers are as reserved in the unit as local ones.
+def xa_nt_helper_seed(ns, st, hm):
+    if (ns is None):
+        return hm
+    else:
+        return xa_nt_helper_seed(tail(ns), st, xa_nt_helper_put(xa_nt_helper_names(head(ns), st), head(ns), hm))
+
+# Adds helper names `hs` of newtype `n` to helper map `hm`.
+def xa_nt_helper_put(hs, n, hm):
+    if (hs is None):
+        return hm
+    else:
+        return xa_nt_helper_put(tail(hs), n, xa_sb_put(head(hs), n, hm))
+
+# Generated helper names of newtype `n` in emission order: `make-<n>`, `<n>-p` (not for an affine newtype),
+# `<n>-<field>` and `<n>-with-<field>`, the names `xa-nt-expand-decl` defines and `xa-nte-add-helpers` erases.
+def xa_nt_helper_names(n, st):
+    m = xa_sb_get_val((" ?ntmeta:" + n), st)
+    rep = xa_nt_rep(n, st)
+    fld = nth(4, m)
+    mp = xa_split_mod_prefix(n)
+    tl = [(n + ("-" + fld)), (n + ("-with-" + fld))]
+    mk = (head(mp) + ("make-" + tail(mp)))
+    if (pairp(rep) and al_truthy(nth(2, rep))):
+        return cons(mk, tl)
+    else:
+        return cons(mk, cons((n + "-p"), tl))
+
+# Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil.
+def xa_nt_defun_name(f):
+    if (pairp(f) and
+        symbolp(head(f)) and
+        al_truthy(xa_str_in(str(head(f)), "defun", "defun-local")) and
+        pairp(tail(f))):
+        h = xa_def_hdr_name(nth(1, f))
+        if (symbolp(h) and (not (h is None))):
+            return string_downcase(str(h))
+        else:
+            return None
+    else:
+        return None
+
+# Rejects a unit in which a generated newtype helper shares its name with any other definition (a user `def`, or a
+# struct, ADT or other newtype helper): the checkers would type its calls with that definition while erasure rewrites
+# them to the helper's guard identity. The helpers of a local record directly follow it (`pend`: the names still
+# expected, of newtype `own`); `hm` maps each generated name to its newtype (seeded with the imported newtypes') and
+# `defs` lists every other name, newest first, so the first clashing definition in source order is the one reported
+# (as `alien-eval` reports it). The embedded stdlib block (`instd`) is skipped: a helper may shadow a stdlib name.
+def xa_nt_chk_helper_redefs(forms, st, pend, own, hm, defs, instd):
+    if (pairp(forms) is None):
+        if (hm is None):
+            return True
+        else:
+            return xa_nt_chk_helper_hits(reverse(defs), hm)
+    else:
+        f = xa_nt_unwrap_top(head(forms))
+        dn = (None if al_truthy(instd) else xa_nt_defun_name(f))
+        if (pairp(f) and al_equal(head(f), sym("__xa_std_begin"))):
+            return xa_nt_chk_helper_redefs(tail(forms), st, None, None, hm, defs, True)
+        elif (pairp(f) and al_equal(head(f), sym("__xa_std_end"))):
+            return xa_nt_chk_helper_redefs(tail(forms), st, None, None, hm, defs, None)
+        elif al_truthy(instd):
+            return xa_nt_chk_helper_redefs(tail(forms), st, None, None, hm, defs, True)
+        elif al_truthy(xa_nt_meta_form_p(f)):
+            return xa_nt_chk_helper_redefs(tail(forms), st, xa_nt_helper_names(nth(1, f), st), nth(1, f), hm, defs, None)
+        elif (stringp(dn) and pairp(pend) and al_equal(dn, head(pend))):
+            if al_truthy(xa_sb_has_p(dn, hm)):
+                return xa_nt_helper_clash(dn, own)
+            else:
+                return xa_nt_chk_helper_redefs(tail(forms), st, tail(pend), own, xa_sb_put(dn, own, hm), defs, None)
+        elif stringp(dn):
+            return xa_nt_chk_helper_redefs(tail(forms), st, None, None, hm, cons(dn, defs), None)
+        else:
+            return xa_nt_chk_helper_redefs(tail(forms), st, None, None, hm, defs, None)
+
+# Final step of `xa-nt-chk-helper-redefs`: the first name of `ds` (source order) that is a generated helper raises.
+def xa_nt_chk_helper_hits(ds, hm):
+    if (ds is None):
+        return True
+    elif al_truthy(xa_sb_has_p(head(ds), hm)):
+        return xa_nt_helper_clash(head(ds), xa_sb_get_val(head(ds), hm))
+    else:
+        return xa_nt_chk_helper_hits(tail(ds), hm)
+
+# Raises the helper collision diagnostic for generated name `h` of newtype `n`.
+def xa_nt_helper_clash(h, n):
+    return xa_nt_err(("helper " + (h + (" of newtype " + (n + (" collides with another definition of " + (h + " in this unit")))))))
 
 # Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`).
 def xa_nt_genfn_count(f, mod):

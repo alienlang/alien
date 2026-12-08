@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 119 fns, 7 structs | 87 effectful]
+// [Alien pure view (ts) | 120 fns, 7 structs | 87 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -225,6 +225,16 @@ export namespace acr_http {
     return (al_bool((status >= 100n)) && al_bool((status < 200n)));
   }
 
+  /** Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200. */
+  // local
+  function validHttpStatus(status: bigint): bigint {
+    if (((status >= 100n) && (status <= 999n))) {
+      return status;
+    } else {
+      return 200n;
+    }
+  }
+
   /** Returns t if any header entry in hdrs specifies Connection containing exact token "close". */
   // local
   function headersCloseLoop<K, U>(hdrs: ReadonlyMap<K, U>, keys: readonly K[]): boolean {
@@ -298,7 +308,8 @@ export namespace acr_http {
    * response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
    */
   // local
-  function formatHttpResponseParts(status: bigint, hdrs: HttpRespHeaders, body0: string, keepAlive: boolean, headP: boolean): string {
+  function formatHttpResponseParts(status0: bigint, hdrs: HttpRespHeaders, body0: string, keepAlive: boolean, headP: boolean): string {
+    const status = validHttpStatus(status0);
     const noBody = statusNoBodyP(status);
     const body = ((al_truthy(headP) || al_truthy(noBody)) ? "" : body0);
     const statusLine = formatStatusLine(status);
@@ -309,11 +320,11 @@ export namespace acr_http {
     } else if (((hlen === 1n) && hdrs.has("content-type"))) {
       const ct = (hdrs.get("content-type") ?? null);
       return formatSimpleResponse(statusLine, (() => {
-        const __xar_t18_tmp655 = canonicalContentTypeLine(ct);
-        if ((__xar_t18_tmp655 === null)) {
+        const __xar_t18_tmp657 = canonicalContentTypeLine(ct);
+        if ((__xar_t18_tmp657 === null)) {
           return ("content-type: " + sanitizeHdrStr(al_str(ct)) + "\r\n");
         } else {
-          const line = __xar_t18_tmp655;
+          const line = __xar_t18_tmp657;
           return line;
         }
       })(), connHdr, body, al_len(body0), noBody);
@@ -356,11 +367,11 @@ export namespace acr_http {
   // local
   /** @caps !io */
   function writeHttpWire(fd: bigint, wire: string, timeoutMs: bigint): boolean {
-    const __xar_t18_tmp655 = net.acrTcpWriteOpt(fd, wire, timeoutMs);
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = net.acrTcpWriteOpt(fd, wire, timeoutMs);
+    if ((__xar_t18_tmp657 === null)) {
       return null;
     } else {
-      const nw = __xar_t18_tmp655;
+      const nw = __xar_t18_tmp657;
       return al_bool((nw === al_len(wire)));
     }
   }
@@ -376,32 +387,32 @@ export namespace acr_http {
   // local
   /** @caps !io */
   function writeHttpResponse(fd: bigint, resp: HttpResp, keepAlive: boolean, timeoutMs: bigint, headP: boolean): boolean {
-    const __xar_t18_tmp655 = resp;
-    const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-    const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":status")) ?? null) : null);
-    const __xar_t18_tmp658 = (
-      al_truthy(__xar_t18_tmp656)
-        ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":status")) : true)
+    const __xar_t18_tmp657 = resp;
+    const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":status")) ?? null) : null);
+    const __xar_t18_tmp660 = (
+      al_truthy(__xar_t18_tmp658)
+        ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":status")) : true)
         : null
     );
-    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-    const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp661 = (
-      al_truthy(__xar_t18_tmp659)
-        ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":headers")) : true)
+    const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp663 = (
+      al_truthy(__xar_t18_tmp661)
+        ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":headers")) : true)
         : null
     );
-    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-    const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":body")) ?? null) : null);
-    const __xar_t18_tmp664 = (
-      al_truthy(__xar_t18_tmp662)
-        ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":body")) : true)
+    const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":body")) ?? null) : null);
+    const __xar_t18_tmp666 = (
+      al_truthy(__xar_t18_tmp664)
+        ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":body")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp662) && al_truthy(__xar_t18_tmp664))) {
-      const status = __xar_t18_tmp657;
-      const hdrs = __xar_t18_tmp660;
-      const body = __xar_t18_tmp663;
+    if ((al_truthy(__xar_t18_tmp664) && al_truthy(__xar_t18_tmp666))) {
+      const status = __xar_t18_tmp659;
+      const hdrs = __xar_t18_tmp662;
+      const body = __xar_t18_tmp665;
       return writeHttpResponseParts(fd, status, hdrs, body, keepAlive, timeoutMs, headP);
     } else {
       throw new Error("Match failure");
@@ -420,32 +431,32 @@ export namespace acr_http {
   // local
   /** @caps !io */
   function tlsWriteHttpResponse(conn: tls.Tlsconnection, resp: HttpResp, keepAlive: boolean, headP: boolean): tls.Tlsconnection | null {
-    const __xar_t18_tmp655 = resp;
-    const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-    const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":status")) ?? null) : null);
-    const __xar_t18_tmp658 = (
-      al_truthy(__xar_t18_tmp656)
-        ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":status")) : true)
+    const __xar_t18_tmp657 = resp;
+    const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":status")) ?? null) : null);
+    const __xar_t18_tmp660 = (
+      al_truthy(__xar_t18_tmp658)
+        ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":status")) : true)
         : null
     );
-    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-    const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":headers")) ?? null) : null);
-    const __xar_t18_tmp661 = (
-      al_truthy(__xar_t18_tmp659)
-        ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":headers")) : true)
+    const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":headers")) ?? null) : null);
+    const __xar_t18_tmp663 = (
+      al_truthy(__xar_t18_tmp661)
+        ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":headers")) : true)
         : null
     );
-    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-    const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":body")) ?? null) : null);
-    const __xar_t18_tmp664 = (
-      al_truthy(__xar_t18_tmp662)
-        ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":body")) : true)
+    const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":body")) ?? null) : null);
+    const __xar_t18_tmp666 = (
+      al_truthy(__xar_t18_tmp664)
+        ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":body")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp662) && al_truthy(__xar_t18_tmp664))) {
-      const status = __xar_t18_tmp657;
-      const hdrs = __xar_t18_tmp660;
-      const body = __xar_t18_tmp663;
+    if ((al_truthy(__xar_t18_tmp664) && al_truthy(__xar_t18_tmp666))) {
+      const status = __xar_t18_tmp659;
+      const hdrs = __xar_t18_tmp662;
+      const body = __xar_t18_tmp665;
       return tlsWriteHttpResponseParts(conn, status, hdrs, body, keepAlive, headP);
     } else {
       throw new Error("Match failure");
@@ -709,40 +720,40 @@ export namespace acr_http {
   // local
   /** @caps (!io !actors) */
   function tlsGateCall(st: HttpStreamHandle, wire: string, finish: boolean): boolean {
-    const __xar_t18_tmp655 = st;
-    const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-    const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":tls-gate")) ?? null) : null);
-    const __xar_t18_tmp658 = (
-      al_truthy(__xar_t18_tmp656)
-        ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":tls-gate")) : true)
+    const __xar_t18_tmp657 = st;
+    const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":tls-gate")) ?? null) : null);
+    const __xar_t18_tmp660 = (
+      al_truthy(__xar_t18_tmp658)
+        ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":tls-gate")) : true)
         : null
     );
-    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-    const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":tls-sid")) ?? null) : null);
-    const __xar_t18_tmp661 = (
-      al_truthy(__xar_t18_tmp659)
-        ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":tls-sid")) : true)
+    const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":tls-sid")) ?? null) : null);
+    const __xar_t18_tmp663 = (
+      al_truthy(__xar_t18_tmp661)
+        ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":tls-sid")) : true)
         : null
     );
-    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-    const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":tls-fd")) ?? null) : null);
-    const __xar_t18_tmp664 = (
-      al_truthy(__xar_t18_tmp662)
-        ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":tls-fd")) : true)
+    const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":tls-fd")) ?? null) : null);
+    const __xar_t18_tmp666 = (
+      al_truthy(__xar_t18_tmp664)
+        ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":tls-fd")) : true)
         : null
     );
-    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp664 : null);
-    const __xar_t18_tmp666 = (al_truthy(__xar_t18_tmp665) ? ((__xar_t18_tmp655).get(sym(":timeout-ms")) ?? null) : null);
-    const __xar_t18_tmp667 = (
-      al_truthy(__xar_t18_tmp665)
-        ? ((__xar_t18_tmp666 === null) ? (__xar_t18_tmp655).has(sym(":timeout-ms")) : true)
+    const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp666 : null);
+    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? ((__xar_t18_tmp657).get(sym(":timeout-ms")) ?? null) : null);
+    const __xar_t18_tmp669 = (
+      al_truthy(__xar_t18_tmp667)
+        ? ((__xar_t18_tmp668 === null) ? (__xar_t18_tmp657).has(sym(":timeout-ms")) : true)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp665) && al_truthy(__xar_t18_tmp667))) {
-      const gate = __xar_t18_tmp657;
-      const sid = __xar_t18_tmp660;
-      const rawFd = __xar_t18_tmp663;
-      const tmo = __xar_t18_tmp666;
+    if ((al_truthy(__xar_t18_tmp667) && al_truthy(__xar_t18_tmp669))) {
+      const gate = __xar_t18_tmp659;
+      const sid = __xar_t18_tmp662;
+      const rawFd = __xar_t18_tmp665;
+      const tmo = __xar_t18_tmp668;
       const me: Pid<TlsGateAns> = self();
       const nonce = sysTimeNs();
       const res = tlsGateRequest(gate, TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, ((tmo > 0n) ? tmo : 15000n), rawFd);
@@ -778,53 +789,54 @@ export namespace acr_http {
    * connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
    */
   /** @caps (!io !actors) */
-  export function acrHttpStreamStart<K, U>(rq: HttpStreamReq, status: bigint, headers: ReadonlyMap<K, U> | null): HttpStreamHandle {
-    const __xar_t18_tmp655 = rq;
-    const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-    const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":fd")) ?? null) : null);
-    const __xar_t18_tmp658 = (
-      al_truthy(__xar_t18_tmp656)
-        ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":fd")) : true)
+  export function acrHttpStreamStart<K, U>(rq: HttpStreamReq, status0: bigint, headers: ReadonlyMap<K, U> | null): HttpStreamHandle {
+    const __xar_t18_tmp657 = rq;
+    const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":fd")) ?? null) : null);
+    const __xar_t18_tmp660 = (
+      al_truthy(__xar_t18_tmp658)
+        ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":fd")) : true)
         : null
     );
-    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-    const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":method")) ?? null) : null);
-    const __xar_t18_tmp661 = (
-      al_truthy(__xar_t18_tmp659)
-        ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":method")) : true)
+    const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":method")) ?? null) : null);
+    const __xar_t18_tmp663 = (
+      al_truthy(__xar_t18_tmp661)
+        ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":method")) : true)
         : null
     );
-    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-    const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":version")) ?? null) : null);
-    const __xar_t18_tmp664 = (
-      al_truthy(__xar_t18_tmp662)
-        ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":version")) : true)
+    const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":version")) ?? null) : null);
+    const __xar_t18_tmp666 = (
+      al_truthy(__xar_t18_tmp664)
+        ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":version")) : true)
         : null
     );
-    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp664 : null);
-    const __xar_t18_tmp666 = (al_truthy(__xar_t18_tmp665) ? ((__xar_t18_tmp655).get(sym(":keep-alive")) ?? null) : null);
-    const __xar_t18_tmp667 = (
-      al_truthy(__xar_t18_tmp665)
-        ? ((__xar_t18_tmp666 === null) ? (__xar_t18_tmp655).has(sym(":keep-alive")) : true)
-        : null
-    );
-    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp665) ? __xar_t18_tmp667 : null);
+    const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp666 : null);
+    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? ((__xar_t18_tmp657).get(sym(":keep-alive")) ?? null) : null);
     const __xar_t18_tmp669 = (
-      al_truthy(__xar_t18_tmp668)
-        ? ((__xar_t18_tmp655).get(sym(":write-timeout-ms")) ?? null)
+      al_truthy(__xar_t18_tmp667)
+        ? ((__xar_t18_tmp668 === null) ? (__xar_t18_tmp657).has(sym(":keep-alive")) : true)
         : null
     );
-    const __xar_t18_tmp670 = (
-      al_truthy(__xar_t18_tmp668)
-        ? ((__xar_t18_tmp669 === null) ? (__xar_t18_tmp655).has(sym(":write-timeout-ms")) : true)
+    const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp667) ? __xar_t18_tmp669 : null);
+    const __xar_t18_tmp671 = (
+      al_truthy(__xar_t18_tmp670)
+        ? ((__xar_t18_tmp657).get(sym(":write-timeout-ms")) ?? null)
         : null
     );
-    if ((al_truthy(__xar_t18_tmp668) && al_truthy(__xar_t18_tmp670))) {
-      const fd = __xar_t18_tmp657;
-      const method = __xar_t18_tmp660;
-      const version = __xar_t18_tmp663;
-      const reqKa = __xar_t18_tmp666;
-      const tmo = __xar_t18_tmp669;
+    const __xar_t18_tmp672 = (
+      al_truthy(__xar_t18_tmp670)
+        ? ((__xar_t18_tmp671 === null) ? (__xar_t18_tmp657).has(sym(":write-timeout-ms")) : true)
+        : null
+    );
+    if ((al_truthy(__xar_t18_tmp670) && al_truthy(__xar_t18_tmp672))) {
+      const fd = __xar_t18_tmp659;
+      const method = __xar_t18_tmp662;
+      const version = __xar_t18_tmp665;
+      const reqKa = __xar_t18_tmp668;
+      const tmo = __xar_t18_tmp671;
+      const status = validHttpStatus(status0);
       const noBody = al_or(statusNoBodyP(status), () => al_equal(method, "HEAD"));
       const raw = (al_bool((!al_truthy(noBody))) && al_equal(version, "HTTP/1.0"));
       const ka = (al_truthy(statusInterimP(status)) ? null : reqKa);
@@ -835,40 +847,40 @@ export namespace acr_http {
           : null
       );
       const wire = streamHeadWire(status, hdrs, noBody, raw, kaEff);
-      const __xar_t18_tmp655_2 = rq;
-      const __xar_t18_tmp656_2 = (__xar_t18_tmp655_2 instanceof Map);
-      const __xar_t18_tmp657_2 = (al_truthy(__xar_t18_tmp656_2) ? ((__xar_t18_tmp655_2).get(sym(":tls-conn")) ?? null) : null);
-      const __xar_t18_tmp658_2 = (
-        al_truthy(__xar_t18_tmp656_2)
-          ? ((__xar_t18_tmp657_2 === null) ? (__xar_t18_tmp655_2).has(sym(":tls-conn")) : true)
+      const __xar_t18_tmp657_2 = rq;
+      const __xar_t18_tmp658_2 = (__xar_t18_tmp657_2 instanceof Map);
+      const __xar_t18_tmp659_2 = (al_truthy(__xar_t18_tmp658_2) ? ((__xar_t18_tmp657_2).get(sym(":tls-conn")) ?? null) : null);
+      const __xar_t18_tmp660_2 = (
+        al_truthy(__xar_t18_tmp658_2)
+          ? ((__xar_t18_tmp659_2 === null) ? (__xar_t18_tmp657_2).has(sym(":tls-conn")) : true)
           : null
       );
-      const __xar_t18_tmp659_2 = (al_truthy(__xar_t18_tmp656_2) ? __xar_t18_tmp658_2 : null);
-      const __xar_t18_tmp660_2 = (al_truthy(__xar_t18_tmp659_2) ? ((__xar_t18_tmp655_2).get(sym(":tls-owner")) ?? null) : null);
-      const __xar_t18_tmp661_2 = (
-        al_truthy(__xar_t18_tmp659_2)
-          ? ((__xar_t18_tmp660_2 === null) ? (__xar_t18_tmp655_2).has(sym(":tls-owner")) : true)
+      const __xar_t18_tmp661_2 = (al_truthy(__xar_t18_tmp658_2) ? __xar_t18_tmp660_2 : null);
+      const __xar_t18_tmp662_2 = (al_truthy(__xar_t18_tmp661_2) ? ((__xar_t18_tmp657_2).get(sym(":tls-owner")) ?? null) : null);
+      const __xar_t18_tmp663_2 = (
+        al_truthy(__xar_t18_tmp661_2)
+          ? ((__xar_t18_tmp662_2 === null) ? (__xar_t18_tmp657_2).has(sym(":tls-owner")) : true)
           : null
       );
-      const __xar_t18_tmp662_2 = (al_truthy(__xar_t18_tmp659_2) ? __xar_t18_tmp661_2 : null);
-      const __xar_t18_tmp663_2 = (al_truthy(__xar_t18_tmp662_2) ? ((__xar_t18_tmp655_2).get(sym(":tls-gate")) ?? null) : null);
-      const __xar_t18_tmp664_2 = (
-        al_truthy(__xar_t18_tmp662_2)
-          ? ((__xar_t18_tmp663_2 === null) ? (__xar_t18_tmp655_2).has(sym(":tls-gate")) : true)
+      const __xar_t18_tmp664_2 = (al_truthy(__xar_t18_tmp661_2) ? __xar_t18_tmp663_2 : null);
+      const __xar_t18_tmp665_2 = (al_truthy(__xar_t18_tmp664_2) ? ((__xar_t18_tmp657_2).get(sym(":tls-gate")) ?? null) : null);
+      const __xar_t18_tmp666_2 = (
+        al_truthy(__xar_t18_tmp664_2)
+          ? ((__xar_t18_tmp665_2 === null) ? (__xar_t18_tmp657_2).has(sym(":tls-gate")) : true)
           : null
       );
-      const __xar_t18_tmp665_2 = (al_truthy(__xar_t18_tmp662_2) ? __xar_t18_tmp664_2 : null);
-      const __xar_t18_tmp666_2 = (al_truthy(__xar_t18_tmp665_2) ? ((__xar_t18_tmp655_2).get(sym(":tls-epoch")) ?? null) : null);
-      const __xar_t18_tmp667_2 = (
-        al_truthy(__xar_t18_tmp665_2)
-          ? ((__xar_t18_tmp666_2 === null) ? (__xar_t18_tmp655_2).has(sym(":tls-epoch")) : true)
+      const __xar_t18_tmp667_2 = (al_truthy(__xar_t18_tmp664_2) ? __xar_t18_tmp666_2 : null);
+      const __xar_t18_tmp668_2 = (al_truthy(__xar_t18_tmp667_2) ? ((__xar_t18_tmp657_2).get(sym(":tls-epoch")) ?? null) : null);
+      const __xar_t18_tmp669_2 = (
+        al_truthy(__xar_t18_tmp667_2)
+          ? ((__xar_t18_tmp668_2 === null) ? (__xar_t18_tmp657_2).has(sym(":tls-epoch")) : true)
           : null
       );
-      if ((al_truthy(__xar_t18_tmp665_2) && al_truthy(__xar_t18_tmp667_2))) {
-        const tlsConn = __xar_t18_tmp657_2;
-        const owner = __xar_t18_tmp660_2;
-        const gate = __xar_t18_tmp663_2;
-        const epoch = __xar_t18_tmp666_2;
+      if ((al_truthy(__xar_t18_tmp667_2) && al_truthy(__xar_t18_tmp669_2))) {
+        const tlsConn = __xar_t18_tmp659_2;
+        const owner = __xar_t18_tmp662_2;
+        const gate = __xar_t18_tmp665_2;
+        const epoch = __xar_t18_tmp668_2;
         const me: Pid<TlsGateAns> = self();
         if (al_equal(me, owner)) {
           const rawFd = tlsConnFd(tlsConn);
@@ -897,14 +909,14 @@ export namespace acr_http {
           ]);
         }
       } else {
-        const __xar_t18_tmp656_3 = (__xar_t18_tmp655_2 instanceof Map);
-        const __xar_t18_tmp657_3 = (al_truthy(__xar_t18_tmp656_3) ? ((__xar_t18_tmp655_2).get(sym(":tls-conn")) ?? null) : null);
-        const __xar_t18_tmp658_3 = (
-          al_truthy(__xar_t18_tmp656_3)
-            ? ((__xar_t18_tmp657_3 === null) ? (__xar_t18_tmp655_2).has(sym(":tls-conn")) : true)
+        const __xar_t18_tmp658_3 = (__xar_t18_tmp657_2 instanceof Map);
+        const __xar_t18_tmp659_3 = (al_truthy(__xar_t18_tmp658_3) ? ((__xar_t18_tmp657_2).get(sym(":tls-conn")) ?? null) : null);
+        const __xar_t18_tmp660_3 = (
+          al_truthy(__xar_t18_tmp658_3)
+            ? ((__xar_t18_tmp659_3 === null) ? (__xar_t18_tmp657_2).has(sym(":tls-conn")) : true)
             : null
         );
-        if ((al_truthy(__xar_t18_tmp656_3) && al_truthy(__xar_t18_tmp658_3))) {
+        if ((al_truthy(__xar_t18_tmp658_3) && al_truthy(__xar_t18_tmp660_3))) {
           return new Map<any, any>([
             [sym(":fd"), fd],
             [sym(":keep-alive"), null],
@@ -915,11 +927,11 @@ export namespace acr_http {
           ]);
         } else {
           const ok = (() => {
-            const __xar_t18_tmp655_3 = net.acrTcpWriteOpt(fd, wire, tmo);
-            if ((__xar_t18_tmp655_3 === null)) {
+            const __xar_t18_tmp657_3 = net.acrTcpWriteOpt(fd, wire, tmo);
+            if ((__xar_t18_tmp657_3 === null)) {
               return null;
             } else {
-              const nw = __xar_t18_tmp655_3;
+              const nw = __xar_t18_tmp657_3;
               return al_bool((nw === al_len(wire)));
             }
           })();
@@ -944,69 +956,69 @@ export namespace acr_http {
    */
   /** @caps (!io !actors) */
   export function acrHttpStreamChunk(st: HttpStreamHandle, data: string): boolean {
-    const __xar_t18_tmp655 = st;
-    const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-    const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":ok")) ?? null) : null);
-    const __xar_t18_tmp658 = (
-      al_truthy(__xar_t18_tmp656)
-        ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":ok")) : true)
+    const __xar_t18_tmp657 = st;
+    const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":ok")) ?? null) : null);
+    const __xar_t18_tmp660 = (
+      al_truthy(__xar_t18_tmp658)
+        ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":ok")) : true)
         : null
     );
-    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-    const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":no-body")) ?? null) : null);
-    const __xar_t18_tmp661 = (
-      al_truthy(__xar_t18_tmp659)
-        ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":no-body")) : true)
+    const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":no-body")) ?? null) : null);
+    const __xar_t18_tmp663 = (
+      al_truthy(__xar_t18_tmp661)
+        ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":no-body")) : true)
         : null
     );
-    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-    const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":fd")) ?? null) : null);
-    const __xar_t18_tmp664 = (
-      al_truthy(__xar_t18_tmp662)
-        ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":fd")) : true)
+    const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":fd")) ?? null) : null);
+    const __xar_t18_tmp666 = (
+      al_truthy(__xar_t18_tmp664)
+        ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":fd")) : true)
         : null
     );
-    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp664 : null);
-    const __xar_t18_tmp666 = (al_truthy(__xar_t18_tmp665) ? ((__xar_t18_tmp655).get(sym(":timeout-ms")) ?? null) : null);
-    const __xar_t18_tmp667 = (
-      al_truthy(__xar_t18_tmp665)
-        ? ((__xar_t18_tmp666 === null) ? (__xar_t18_tmp655).has(sym(":timeout-ms")) : true)
+    const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp666 : null);
+    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? ((__xar_t18_tmp657).get(sym(":timeout-ms")) ?? null) : null);
+    const __xar_t18_tmp669 = (
+      al_truthy(__xar_t18_tmp667)
+        ? ((__xar_t18_tmp668 === null) ? (__xar_t18_tmp657).has(sym(":timeout-ms")) : true)
         : null
     );
-    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp665) ? __xar_t18_tmp667 : null);
-    const __xar_t18_tmp669 = (al_truthy(__xar_t18_tmp668) ? ((__xar_t18_tmp655).get(sym(":raw")) ?? null) : null);
-    const __xar_t18_tmp670 = (
-      al_truthy(__xar_t18_tmp668)
-        ? ((__xar_t18_tmp669 === null) ? (__xar_t18_tmp655).has(sym(":raw")) : true)
+    const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp667) ? __xar_t18_tmp669 : null);
+    const __xar_t18_tmp671 = (al_truthy(__xar_t18_tmp670) ? ((__xar_t18_tmp657).get(sym(":raw")) ?? null) : null);
+    const __xar_t18_tmp672 = (
+      al_truthy(__xar_t18_tmp670)
+        ? ((__xar_t18_tmp671 === null) ? (__xar_t18_tmp657).has(sym(":raw")) : true)
         : null
     );
-    const __xar_t18_tmp671 = (al_truthy(__xar_t18_tmp668) ? __xar_t18_tmp670 : null);
-    const __xar_t18_tmp672 = (al_truthy(__xar_t18_tmp671) ? ((__xar_t18_tmp655).get(sym(":tls-gate")) ?? null) : null);
-    const __xar_t18_tmp673 = (
-      al_truthy(__xar_t18_tmp671)
-        ? ((__xar_t18_tmp672 === null) ? (__xar_t18_tmp655).has(sym(":tls-gate")) : true)
+    const __xar_t18_tmp673 = (al_truthy(__xar_t18_tmp670) ? __xar_t18_tmp672 : null);
+    const __xar_t18_tmp674 = (al_truthy(__xar_t18_tmp673) ? ((__xar_t18_tmp657).get(sym(":tls-gate")) ?? null) : null);
+    const __xar_t18_tmp675 = (
+      al_truthy(__xar_t18_tmp673)
+        ? ((__xar_t18_tmp674 === null) ? (__xar_t18_tmp657).has(sym(":tls-gate")) : true)
         : null
     );
-    if (al_truthy(__xar_t18_tmp671)) {
-      const ok = __xar_t18_tmp657;
-      const noBody = __xar_t18_tmp660;
-      const fd = __xar_t18_tmp663;
-      const tmo = __xar_t18_tmp666;
-      const raw = __xar_t18_tmp669;
-      const gate = __xar_t18_tmp672;
+    if (al_truthy(__xar_t18_tmp673)) {
+      const ok = __xar_t18_tmp659;
+      const noBody = __xar_t18_tmp662;
+      const fd = __xar_t18_tmp665;
+      const tmo = __xar_t18_tmp668;
+      const raw = __xar_t18_tmp671;
+      const gate = __xar_t18_tmp674;
       if ((!al_truthy(ok))) {
         return null;
       } else if ((al_truthy(noBody) || (al_len(data) === 0n))) {
         return true;
       } else {
         const frame = (al_truthy(raw) ? data : (intToHex(al_len(data)) + "\r\n" + data + "\r\n"));
-        const __xar_t18_tmp655_2 = gate;
-        if ((__xar_t18_tmp655_2 === null)) {
-          const __xar_t18_tmp655_3 = net.acrTcpWriteOpt(fd, frame, tmo);
-          if ((__xar_t18_tmp655_3 === null)) {
+        const __xar_t18_tmp657_2 = gate;
+        if ((__xar_t18_tmp657_2 === null)) {
+          const __xar_t18_tmp657_3 = net.acrTcpWriteOpt(fd, frame, tmo);
+          if ((__xar_t18_tmp657_3 === null)) {
             return null;
           } else {
-            const nw = __xar_t18_tmp655_3;
+            const nw = __xar_t18_tmp657_3;
             return al_bool((nw === al_len(frame)));
           }
         } else {
@@ -1024,64 +1036,64 @@ export namespace acr_http {
    */
   /** @caps (!io !actors) */
   export function acrHttpStreamEnd(st: HttpStreamHandle): HttpStreamDone {
-    const __xar_t18_tmp655 = st;
-    const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-    const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":ok")) ?? null) : null);
-    const __xar_t18_tmp658 = (
-      al_truthy(__xar_t18_tmp656)
-        ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":ok")) : true)
+    const __xar_t18_tmp657 = st;
+    const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":ok")) ?? null) : null);
+    const __xar_t18_tmp660 = (
+      al_truthy(__xar_t18_tmp658)
+        ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":ok")) : true)
         : null
     );
-    const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-    const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":keep-alive")) ?? null) : null);
-    const __xar_t18_tmp661 = (
-      al_truthy(__xar_t18_tmp659)
-        ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":keep-alive")) : true)
+    const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":keep-alive")) ?? null) : null);
+    const __xar_t18_tmp663 = (
+      al_truthy(__xar_t18_tmp661)
+        ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":keep-alive")) : true)
         : null
     );
-    const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-    const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":no-body")) ?? null) : null);
-    const __xar_t18_tmp664 = (
-      al_truthy(__xar_t18_tmp662)
-        ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":no-body")) : true)
+    const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":no-body")) ?? null) : null);
+    const __xar_t18_tmp666 = (
+      al_truthy(__xar_t18_tmp664)
+        ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":no-body")) : true)
         : null
     );
-    const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp664 : null);
-    const __xar_t18_tmp666 = (al_truthy(__xar_t18_tmp665) ? ((__xar_t18_tmp655).get(sym(":raw")) ?? null) : null);
-    const __xar_t18_tmp667 = (
-      al_truthy(__xar_t18_tmp665)
-        ? ((__xar_t18_tmp666 === null) ? (__xar_t18_tmp655).has(sym(":raw")) : true)
+    const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp666 : null);
+    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? ((__xar_t18_tmp657).get(sym(":raw")) ?? null) : null);
+    const __xar_t18_tmp669 = (
+      al_truthy(__xar_t18_tmp667)
+        ? ((__xar_t18_tmp668 === null) ? (__xar_t18_tmp657).has(sym(":raw")) : true)
         : null
     );
-    const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp665) ? __xar_t18_tmp667 : null);
-    const __xar_t18_tmp669 = (al_truthy(__xar_t18_tmp668) ? ((__xar_t18_tmp655).get(sym(":fd")) ?? null) : null);
-    const __xar_t18_tmp670 = (
-      al_truthy(__xar_t18_tmp668)
-        ? ((__xar_t18_tmp669 === null) ? (__xar_t18_tmp655).has(sym(":fd")) : true)
+    const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp667) ? __xar_t18_tmp669 : null);
+    const __xar_t18_tmp671 = (al_truthy(__xar_t18_tmp670) ? ((__xar_t18_tmp657).get(sym(":fd")) ?? null) : null);
+    const __xar_t18_tmp672 = (
+      al_truthy(__xar_t18_tmp670)
+        ? ((__xar_t18_tmp671 === null) ? (__xar_t18_tmp657).has(sym(":fd")) : true)
         : null
     );
-    const __xar_t18_tmp671 = (al_truthy(__xar_t18_tmp668) ? __xar_t18_tmp670 : null);
-    const __xar_t18_tmp672 = (al_truthy(__xar_t18_tmp671) ? ((__xar_t18_tmp655).get(sym(":timeout-ms")) ?? null) : null);
-    const __xar_t18_tmp673 = (
-      al_truthy(__xar_t18_tmp671)
-        ? ((__xar_t18_tmp672 === null) ? (__xar_t18_tmp655).has(sym(":timeout-ms")) : true)
+    const __xar_t18_tmp673 = (al_truthy(__xar_t18_tmp670) ? __xar_t18_tmp672 : null);
+    const __xar_t18_tmp674 = (al_truthy(__xar_t18_tmp673) ? ((__xar_t18_tmp657).get(sym(":timeout-ms")) ?? null) : null);
+    const __xar_t18_tmp675 = (
+      al_truthy(__xar_t18_tmp673)
+        ? ((__xar_t18_tmp674 === null) ? (__xar_t18_tmp657).has(sym(":timeout-ms")) : true)
         : null
     );
-    const __xar_t18_tmp674 = (al_truthy(__xar_t18_tmp671) ? __xar_t18_tmp673 : null);
-    const __xar_t18_tmp675 = (al_truthy(__xar_t18_tmp674) ? ((__xar_t18_tmp655).get(sym(":tls-gate")) ?? null) : null);
-    const __xar_t18_tmp676 = (
-      al_truthy(__xar_t18_tmp674)
-        ? ((__xar_t18_tmp675 === null) ? (__xar_t18_tmp655).has(sym(":tls-gate")) : true)
+    const __xar_t18_tmp676 = (al_truthy(__xar_t18_tmp673) ? __xar_t18_tmp675 : null);
+    const __xar_t18_tmp677 = (al_truthy(__xar_t18_tmp676) ? ((__xar_t18_tmp657).get(sym(":tls-gate")) ?? null) : null);
+    const __xar_t18_tmp678 = (
+      al_truthy(__xar_t18_tmp676)
+        ? ((__xar_t18_tmp677 === null) ? (__xar_t18_tmp657).has(sym(":tls-gate")) : true)
         : null
     );
-    if (al_truthy(__xar_t18_tmp674)) {
-      const ok = __xar_t18_tmp657;
-      const ka = __xar_t18_tmp660;
-      const noBody = __xar_t18_tmp663;
-      const raw = __xar_t18_tmp666;
-      const fd = __xar_t18_tmp669;
-      const tmo = __xar_t18_tmp672;
-      const gate = __xar_t18_tmp675;
+    if (al_truthy(__xar_t18_tmp676)) {
+      const ok = __xar_t18_tmp659;
+      const ka = __xar_t18_tmp662;
+      const noBody = __xar_t18_tmp665;
+      const raw = __xar_t18_tmp668;
+      const fd = __xar_t18_tmp671;
+      const tmo = __xar_t18_tmp674;
+      const gate = __xar_t18_tmp677;
       if ((!al_truthy(ok))) {
         return new Map<any, any>([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]);
       } else if ((!(gate === null))) {
@@ -1095,11 +1107,11 @@ export namespace acr_http {
         return new Map<any, any>([[sym(":streamed"), true], [sym(":keep-alive"), ka], [sym(":ok"), true]]);
       } else {
         const wroteOk = (() => {
-          const __xar_t18_tmp655_2 = net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo);
-          if ((__xar_t18_tmp655_2 === null)) {
+          const __xar_t18_tmp657_2 = net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo);
+          if ((__xar_t18_tmp657_2 === null)) {
             return null;
           } else {
-            const nw = __xar_t18_tmp655_2;
+            const nw = __xar_t18_tmp657_2;
             return al_bool((nw === 5n));
           }
         })();
@@ -1191,11 +1203,11 @@ export namespace acr_http {
     if (((bodyCnt + al_len(wire)) > 1152921504606846975n)) {
       return acrHttpText(500n, "Internal Server Error");
     } else {
-      const __xar_t18_tmp655 = net.acrNetSendfileStatus(fd, wire, path, 0n, bodyCnt, tmo);
-      if ((__xar_t18_tmp655 === null)) {
+      const __xar_t18_tmp657 = net.acrNetSendfileStatus(fd, wire, path, 0n, bodyCnt, tmo);
+      if ((__xar_t18_tmp657 === null)) {
         return new Map<any, any>([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]);
       } else {
-        const nw = __xar_t18_tmp655;
+        const nw = __xar_t18_tmp657;
         if ((nw < 0n)) {
           return acrHttpText(404n, "Not Found");
         } else {
@@ -1219,7 +1231,8 @@ export namespace acr_http {
    * path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
    */
   /** @caps (!io !actors !fs-ro !try) */
-  export function acrHttpSendFile<K, U>(rq: HttpSendFileReq, status: bigint, headers: ReadonlyMap<K, U> | null, path: string): HttpHandlerOut {
+  export function acrHttpSendFile<K, U>(rq: HttpSendFileReq, status0: bigint, headers: ReadonlyMap<K, U> | null, path: string): HttpHandlerOut {
+    const status = validHttpStatus(status0);
     const st = sysStat(path);
     const hdrs0 = ((headers === null) ? new Map() : headers);
     const closes = headersClosesConnP(hdrs0);
@@ -1229,55 +1242,55 @@ export namespace acr_http {
     } else if ((head(st) > 1152921504606846975n)) {
       return acrHttpText(500n, "Internal Server Error");
     } else {
-      const __xar_t18_tmp655 = rq;
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":tls-conn")) ?? null) : null);
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":tls-conn")) : true)
+      const __xar_t18_tmp657 = rq;
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":tls-conn")) ?? null) : null);
+      const __xar_t18_tmp660 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":tls-conn")) : true)
           : null
       );
-      if ((al_truthy(__xar_t18_tmp656) && al_truthy(__xar_t18_tmp658))) {
+      if ((al_truthy(__xar_t18_tmp658) && al_truthy(__xar_t18_tmp660))) {
         return sendFileReadFallback(status, hdrs, closes, path);
       } else {
-        const __xar_t18_tmp656_2 = (__xar_t18_tmp655 instanceof Map);
-        const __xar_t18_tmp657_2 = (al_truthy(__xar_t18_tmp656_2) ? ((__xar_t18_tmp655).get(sym(":fd")) ?? null) : null);
-        const __xar_t18_tmp658_2 = (
-          al_truthy(__xar_t18_tmp656_2)
-            ? ((__xar_t18_tmp657_2 === null) ? (__xar_t18_tmp655).has(sym(":fd")) : true)
+        const __xar_t18_tmp658_2 = (__xar_t18_tmp657 instanceof Map);
+        const __xar_t18_tmp659_2 = (al_truthy(__xar_t18_tmp658_2) ? ((__xar_t18_tmp657).get(sym(":fd")) ?? null) : null);
+        const __xar_t18_tmp660_2 = (
+          al_truthy(__xar_t18_tmp658_2)
+            ? ((__xar_t18_tmp659_2 === null) ? (__xar_t18_tmp657).has(sym(":fd")) : true)
             : null
         );
-        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656_2) ? __xar_t18_tmp658_2 : null);
-        const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":method")) ?? null) : null);
-        const __xar_t18_tmp661 = (
-          al_truthy(__xar_t18_tmp659)
-            ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":method")) : true)
+        const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658_2) ? __xar_t18_tmp660_2 : null);
+        const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":method")) ?? null) : null);
+        const __xar_t18_tmp663 = (
+          al_truthy(__xar_t18_tmp661)
+            ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":method")) : true)
             : null
         );
-        const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-        const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":keep-alive")) ?? null) : null);
-        const __xar_t18_tmp664 = (
-          al_truthy(__xar_t18_tmp662)
-            ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":keep-alive")) : true)
-            : null
-        );
-        const __xar_t18_tmp665 = (
-          al_truthy(__xar_t18_tmp662)
-            ? ((__xar_t18_tmp655).get(sym(":write-timeout-ms")) ?? null)
-            : null
-        );
+        const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+        const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":keep-alive")) ?? null) : null);
         const __xar_t18_tmp666 = (
-          al_truthy(__xar_t18_tmp662)
-            ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp655).has(sym(":write-timeout-ms")) : true)
+          al_truthy(__xar_t18_tmp664)
+            ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":keep-alive")) : true)
             : null
         );
-        if (al_truthy(__xar_t18_tmp662)) {
-          const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp663 : null);
-          const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp666) ? __xar_t18_tmp665 : 15000n);
-          const fd = __xar_t18_tmp657_2;
-          const method = __xar_t18_tmp660;
-          const reqKa = __xar_t18_tmp667;
-          const tmo = __xar_t18_tmp668;
+        const __xar_t18_tmp667 = (
+          al_truthy(__xar_t18_tmp664)
+            ? ((__xar_t18_tmp657).get(sym(":write-timeout-ms")) ?? null)
+            : null
+        );
+        const __xar_t18_tmp668 = (
+          al_truthy(__xar_t18_tmp664)
+            ? ((__xar_t18_tmp667 === null) ? (__xar_t18_tmp657).has(sym(":write-timeout-ms")) : true)
+            : null
+        );
+        if (al_truthy(__xar_t18_tmp664)) {
+          const __xar_t18_tmp669 = (al_truthy(__xar_t18_tmp666) ? __xar_t18_tmp665 : null);
+          const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp668) ? __xar_t18_tmp667 : 15000n);
+          const fd = __xar_t18_tmp659_2;
+          const method = __xar_t18_tmp662;
+          const reqKa = __xar_t18_tmp669;
+          const tmo = __xar_t18_tmp670;
           return sendFileZeroCopy(fd, method, reqKa, tmo, status, hdrs, closes, path, head(st));
         } else {
           return sendFileReadFallback(status, hdrs, closes, path);
@@ -1335,11 +1348,11 @@ export namespace acr_http {
         return indexRoutes(tail(routes), al_wrap((rank + 1n)), exact, cons(rank, dynamic));
       } else {
         const paths = (() => {
-          const __xar_t18_tmp655 = (exact.get(method) ?? null);
-          if ((__xar_t18_tmp655 === null)) {
+          const __xar_t18_tmp657 = (exact.get(method) ?? null);
+          if ((__xar_t18_tmp657 === null)) {
             return new Map();
           } else {
-            const old = __xar_t18_tmp655;
+            const old = __xar_t18_tmp657;
             return old;
           }
         })();
@@ -1392,24 +1405,24 @@ export namespace acr_http {
       const action = routeHandler(r);
       const anyMethod = al_equal(method, "*");
       return ((req: RouteReq) => {
-        const __xar_t18_tmp655 = req;
-        const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-        const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":method")) ?? null) : null);
-        const __xar_t18_tmp658 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":method")) : true)
+        const __xar_t18_tmp657 = req;
+        const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":method")) ?? null) : null);
+        const __xar_t18_tmp660 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":method")) : true)
             : null
         );
-        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-        const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":path")) ?? null) : null);
-        const __xar_t18_tmp661 = (
-          al_truthy(__xar_t18_tmp659)
-            ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":path")) : true)
+        const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+        const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":path")) ?? null) : null);
+        const __xar_t18_tmp663 = (
+          al_truthy(__xar_t18_tmp661)
+            ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":path")) : true)
             : null
         );
-        if ((al_truthy(__xar_t18_tmp659) && al_truthy(__xar_t18_tmp661))) {
-          const m = __xar_t18_tmp657;
-          const p = __xar_t18_tmp660;
+        if ((al_truthy(__xar_t18_tmp661) && al_truthy(__xar_t18_tmp663))) {
+          const m = __xar_t18_tmp659;
+          const p = __xar_t18_tmp662;
           if (((al_truthy(anyMethod) || al_equal(method, m)) && al_equal(path, p))) {
             return action(((0n === 1n) ? sym("req") : req));
           } else {
@@ -1425,30 +1438,30 @@ export namespace acr_http {
       const dynamic = table[1];
       const entries: readonly Route[] = vec(...routes);
       return ((req: RouteReq) => {
-        const __xar_t18_tmp655 = req;
-        const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-        const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":method")) ?? null) : null);
-        const __xar_t18_tmp658 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":method")) : true)
+        const __xar_t18_tmp657 = req;
+        const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":method")) ?? null) : null);
+        const __xar_t18_tmp660 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":method")) : true)
             : null
         );
-        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-        const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":path")) ?? null) : null);
-        const __xar_t18_tmp661 = (
-          al_truthy(__xar_t18_tmp659)
-            ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":path")) : true)
+        const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+        const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":path")) ?? null) : null);
+        const __xar_t18_tmp663 = (
+          al_truthy(__xar_t18_tmp661)
+            ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":path")) : true)
             : null
         );
-        if ((al_truthy(__xar_t18_tmp659) && al_truthy(__xar_t18_tmp661))) {
-          const method = __xar_t18_tmp657;
-          const path = __xar_t18_tmp660;
+        if ((al_truthy(__xar_t18_tmp661) && al_truthy(__xar_t18_tmp663))) {
+          const method = __xar_t18_tmp659;
+          const path = __xar_t18_tmp662;
           const hit = (() => {
-            const __xar_t18_tmp655_2 = (exact.get(method) ?? null);
-            if ((__xar_t18_tmp655_2 === null)) {
+            const __xar_t18_tmp657_2 = (exact.get(method) ?? null);
+            if ((__xar_t18_tmp657_2 === null)) {
               return null;
             } else {
-              const byPath = __xar_t18_tmp655_2;
+              const byPath = __xar_t18_tmp657_2;
               return (byPath.get(path) ?? null);
             }
           })();
@@ -1499,7 +1512,7 @@ export namespace acr_http {
       ]);
     } else {
       const s0 = (res.has(sym(":status")) ? (res.get(sym(":status")) ?? null) : 200n);
-      const status = (al_truthy(fixnump(s0)) ? s0 : 200n);
+      const status = ((al_truthy(fixnump(s0)) && (s0 >= 100n) && (s0 <= 999n)) ? s0 : 200n);
       const h0 = (res.has(sym(":headers")) ? (res.get(sym(":headers")) ?? null) : null);
       const hdrs = (mapp(h0) ? coerceRespHdrs(h0) : new Map());
       const b0 = (res.has(sym(":body")) ? (res.get(sym(":body")) ?? null) : "");
@@ -1510,15 +1523,22 @@ export namespace acr_http {
 
   /**
    * True when a legacy handler's map already is a normalized buffered response: exactly the three fields
-   * :status (a fixnum), :headers (a map) and :body (a string), which normalize-handler-map would copy unchanged.
+   * :status (a valid 3-digit fixnum), :headers (a map) and :body (a string), which normalize-handler-map copies unchanged.
    */
   // local
   function normalizedRespP<V>(res: ReadonlyMap<string, V>): boolean {
+    const st = (res.get(sym(":status")) ?? null);
     return (
       (al_len(res) === 3n)
         ? (
-          al_truthy(fixnump((res.get(sym(":status")) ?? null)))
-            ? (mapp((res.get(sym(":headers")) ?? null)) && stringp((res.get(sym(":body")) ?? null)))
+          al_truthy(fixnump(st))
+            ? (
+              al_bool((st >= 100n)) &&
+              (
+                al_bool((st <= 999n)) &&
+                (mapp((res.get(sym(":headers")) ?? null)) && stringp((res.get(sym(":body")) ?? null)))
+              )
+            )
             : null
         )
         : null
@@ -1674,7 +1694,7 @@ export namespace acr_http {
       );
     } else {
       const s0 = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
-      const status = (al_truthy(fixnump(s0)) ? s0 : 200n);
+      const status = ((al_truthy(fixnump(s0)) && (s0 >= 100n) && (s0 <= 999n)) ? s0 : 200n);
       const line = ((status === 200n) ? "HTTP/1.1 200 OK\r\n" : ((status === 404n) ? "HTTP/1.1 404 Not Found\r\n" : null));
       const h0 = (resp.has(sym(":headers")) ? (resp.get(sym(":headers")) ?? null) : null);
       const hdrs = (mapp(h0) ? coerceRespHdrs(h0) : new Map());
@@ -1763,7 +1783,7 @@ export namespace acr_http {
   /** @caps !io */
   function serveFreshKeepAlive<V>(fd: bigint, resp: ReadonlyMap<string, V>, headP: boolean, wrTmo: bigint, cache: WireCache): WireCache | null {
     const s0 = (resp.get(sym(":status")) ?? null);
-    const status = (al_truthy(fixnump(s0)) ? s0 : 200n);
+    const status = ((al_truthy(fixnump(s0)) && (s0 >= 100n) && (s0 <= 999n)) ? s0 : 200n);
     const hdrs0 = (resp.get(sym(":headers")) ?? null);
     const b0 = (resp.get(sym(":body")) ?? null);
     const body0 = (stringp(b0) ? b0 : "");
@@ -1827,11 +1847,11 @@ export namespace acr_http {
       if (((nrr === null) || (nreq === null))) {
         return connServeLoop(fd, chunk, 0n, handler, cfg, remReqs, cache, rr);
       } else {
-        const __xar_t18_tmp655 = serveKeepAlive(fd, handler, nreq, headP, wrTmo, cache);
-        if ((__xar_t18_tmp655 === null)) {
+        const __xar_t18_tmp657 = serveKeepAlive(fd, handler, nreq, headP, wrTmo, cache);
+        if ((__xar_t18_tmp657 === null)) {
           return sym("done");
         } else {
-          const next = __xar_t18_tmp655;
+          const next = __xar_t18_tmp657;
           return connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), (al_eq(nrr, rr) ? wire : chunk), nrr, headP, want, rdTmo, wrTmo, next);
         }
       }
@@ -1848,48 +1868,48 @@ export namespace acr_http {
     if ((remReqs <= 0n)) {
       return sym("max-requests");
     } else {
-      const __xar_t18_tmp655 = cfg;
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":read-timeout-ms")) ?? null) : null);
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":read-timeout-ms")) : true)
-          : null
-      );
-      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
+      const __xar_t18_tmp657 = cfg;
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":read-timeout-ms")) ?? null) : null);
       const __xar_t18_tmp660 = (
-        al_truthy(__xar_t18_tmp659)
-          ? ((__xar_t18_tmp655).get(sym(":write-timeout-ms")) ?? null)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":read-timeout-ms")) : true)
           : null
       );
-      const __xar_t18_tmp661 = (
-        al_truthy(__xar_t18_tmp659)
-          ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":write-timeout-ms")) : true)
+      const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+      const __xar_t18_tmp662 = (
+        al_truthy(__xar_t18_tmp661)
+          ? ((__xar_t18_tmp657).get(sym(":write-timeout-ms")) ?? null)
           : null
       );
-      const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
       const __xar_t18_tmp663 = (
-        al_truthy(__xar_t18_tmp662)
-          ? ((__xar_t18_tmp655).get(sym(":max-header-bytes")) ?? null)
+        al_truthy(__xar_t18_tmp661)
+          ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":write-timeout-ms")) : true)
           : null
       );
-      const __xar_t18_tmp664 = (
-        al_truthy(__xar_t18_tmp662)
-          ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":max-header-bytes")) : true)
+      const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+      const __xar_t18_tmp665 = (
+        al_truthy(__xar_t18_tmp664)
+          ? ((__xar_t18_tmp657).get(sym(":max-header-bytes")) ?? null)
           : null
       );
-      const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp664 : null);
-      const __xar_t18_tmp666 = (al_truthy(__xar_t18_tmp665) ? ((__xar_t18_tmp655).get(sym(":max-body-bytes")) ?? null) : null);
-      const __xar_t18_tmp667 = (
-        al_truthy(__xar_t18_tmp665)
-          ? ((__xar_t18_tmp666 === null) ? (__xar_t18_tmp655).has(sym(":max-body-bytes")) : true)
+      const __xar_t18_tmp666 = (
+        al_truthy(__xar_t18_tmp664)
+          ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":max-header-bytes")) : true)
           : null
       );
-      if ((al_truthy(__xar_t18_tmp665) && al_truthy(__xar_t18_tmp667))) {
-        const rdTmo = __xar_t18_tmp657;
-        const wrTmo = __xar_t18_tmp660;
-        const maxHdr = __xar_t18_tmp663;
-        const maxBody = __xar_t18_tmp666;
+      const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp666 : null);
+      const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? ((__xar_t18_tmp657).get(sym(":max-body-bytes")) ?? null) : null);
+      const __xar_t18_tmp669 = (
+        al_truthy(__xar_t18_tmp667)
+          ? ((__xar_t18_tmp668 === null) ? (__xar_t18_tmp657).has(sym(":max-body-bytes")) : true)
+          : null
+      );
+      if ((al_truthy(__xar_t18_tmp667) && al_truthy(__xar_t18_tmp669))) {
+        const rdTmo = __xar_t18_tmp659;
+        const wrTmo = __xar_t18_tmp662;
+        const maxHdr = __xar_t18_tmp665;
+        const maxBody = __xar_t18_tmp668;
         const rr = readHttpRequestFrom(fd, buf, start, rdTmo, maxHdr, maxBody, wrTmo, prev);
         const req0 = al_at(rr, 2n);
         if (((!(al_eq(al_at(rr, 0n), sym("ok")))) || (req0 === null))) {
@@ -1905,24 +1925,24 @@ export namespace acr_http {
           }
           return tag;
         } else {
-          const __xar_t18_tmp655_2 = req0;
-          const __xar_t18_tmp656_2 = (__xar_t18_tmp655_2 instanceof Map);
-          const __xar_t18_tmp657_2 = (al_truthy(__xar_t18_tmp656_2) ? ((__xar_t18_tmp655_2).get(sym(":keep-alive")) ?? null) : null);
-          const __xar_t18_tmp658_2 = (
-            al_truthy(__xar_t18_tmp656_2)
-              ? ((__xar_t18_tmp657_2 === null) ? (__xar_t18_tmp655_2).has(sym(":keep-alive")) : true)
+          const __xar_t18_tmp657_2 = req0;
+          const __xar_t18_tmp658_2 = (__xar_t18_tmp657_2 instanceof Map);
+          const __xar_t18_tmp659_2 = (al_truthy(__xar_t18_tmp658_2) ? ((__xar_t18_tmp657_2).get(sym(":keep-alive")) ?? null) : null);
+          const __xar_t18_tmp660_2 = (
+            al_truthy(__xar_t18_tmp658_2)
+              ? ((__xar_t18_tmp659_2 === null) ? (__xar_t18_tmp657_2).has(sym(":keep-alive")) : true)
               : null
           );
-          const __xar_t18_tmp659_2 = (al_truthy(__xar_t18_tmp656_2) ? __xar_t18_tmp658_2 : null);
-          const __xar_t18_tmp660_2 = (al_truthy(__xar_t18_tmp659_2) ? ((__xar_t18_tmp655_2).get(sym(":method")) ?? null) : null);
-          const __xar_t18_tmp661_2 = (
-            al_truthy(__xar_t18_tmp659_2)
-              ? ((__xar_t18_tmp660_2 === null) ? (__xar_t18_tmp655_2).has(sym(":method")) : true)
+          const __xar_t18_tmp661_2 = (al_truthy(__xar_t18_tmp658_2) ? __xar_t18_tmp660_2 : null);
+          const __xar_t18_tmp662_2 = (al_truthy(__xar_t18_tmp661_2) ? ((__xar_t18_tmp657_2).get(sym(":method")) ?? null) : null);
+          const __xar_t18_tmp663_2 = (
+            al_truthy(__xar_t18_tmp661_2)
+              ? ((__xar_t18_tmp662_2 === null) ? (__xar_t18_tmp657_2).has(sym(":method")) : true)
               : null
           );
-          if ((al_truthy(__xar_t18_tmp659_2) && al_truthy(__xar_t18_tmp661_2))) {
-            const reqKa = __xar_t18_tmp657_2;
-            const method = __xar_t18_tmp660_2;
+          if ((al_truthy(__xar_t18_tmp661_2) && al_truthy(__xar_t18_tmp663_2))) {
+            const reqKa = __xar_t18_tmp659_2;
+            const method = __xar_t18_tmp662_2;
             const nextBuf = al_at(rr, 3n);
             const nextStart = al_at(rr, 4n);
             const ka = (al_truthy(reqKa) ? al_bool((remReqs > 1n)) : null);
@@ -1932,11 +1952,11 @@ export namespace acr_http {
               serveTcpRequest(fd, handler, req, null, headP, wrTmo);
               return sym("done");
             } else {
-              const __xar_t18_tmp655_3 = serveKeepAlive(fd, handler, req, headP, wrTmo, cache);
-              if ((__xar_t18_tmp655_3 === null)) {
+              const __xar_t18_tmp657_3 = serveKeepAlive(fd, handler, req, headP, wrTmo, cache);
+              if ((__xar_t18_tmp657_3 === null)) {
                 return sym("done");
               } else {
-                const next = __xar_t18_tmp655_3;
+                const next = __xar_t18_tmp657_3;
                 if (al_truthy(al_at(rr, 5n))) {
                   const lim = al_wrap((maxHdr + 4n));
                   return connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), nextBuf, rr, headP, ((lim < 4096n) ? lim : 4096n), rdTmo, wrTmo, next);
@@ -2037,11 +2057,11 @@ export namespace acr_http {
       if ((remMs <= 0n)) {
         return null;
       } else {
-        const __xar_t18_tmp655 = recvTimeout(remMs);
-        if ((__xar_t18_tmp655 === null)) {
+        const __xar_t18_tmp657 = recvTimeout(remMs);
+        if ((__xar_t18_tmp657 === null)) {
           return null;
         } else {
-          const got = __xar_t18_tmp655;
+          const got = __xar_t18_tmp657;
           const msg = tail(got);
           if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
             const cpid = nth(1n, msg);
@@ -2221,8 +2241,8 @@ export namespace acr_http {
   // local
   /** @caps (!io !actors) */
   function acceptLoopActor(lfd: bigint, reaper: Pid<HttpReaperMsg>, pollMs: bigint): string {
-    const __xar_t18_tmp655 = net.acrTcpAcceptOpt(lfd, pollMs);
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = net.acrTcpAcceptOpt(lfd, pollMs);
+    if ((__xar_t18_tmp657 === null)) {
       if (al_truthy(listenerClosedP(lfd))) {
         send(reaper, cons(sym("drained"), cons(self(), null)));
         return acceptorPark();
@@ -2230,7 +2250,7 @@ export namespace acr_http {
         return acceptLoopActor(lfd, reaper, pollMs);
       }
     } else {
-      const cfd = __xar_t18_tmp655;
+      const cfd = __xar_t18_tmp657;
       send(reaper, cfd);
       return acceptLoopActor(lfd, reaper, pollMs);
     }
@@ -2255,12 +2275,12 @@ export namespace acr_http {
     if ((remaining <= 0n)) {
       return reverse(listeners);
     } else {
-      const __xar_t18_tmp655 = net.acrTcpListenReuseportOpt(port);
-      if ((__xar_t18_tmp655 === null)) {
+      const __xar_t18_tmp657 = net.acrTcpListenReuseportOpt(port);
+      if ((__xar_t18_tmp657 === null)) {
         closeHttpListeners(listeners);
         return null;
       } else {
-        const lp = __xar_t18_tmp655;
+        const lp = __xar_t18_tmp657;
         return bindHttpListeners(port, al_wrap((remaining - 1n)), cons(head(lp), listeners));
       }
     }
@@ -2302,8 +2322,8 @@ export namespace acr_http {
   /** Build an HttpCfg record from optional startup options. */
   // local
   function buildHttpCfg(opts: HttpStartOpts | null): Httpcfg {
-    const __xar_t18_tmp655 = opts;
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = opts;
+    if ((__xar_t18_tmp657 === null)) {
       return new Map<any, any>([
         [sym(":read-timeout-ms"), 15000n],
         [sym(":write-timeout-ms"), 15000n],
@@ -2312,60 +2332,60 @@ export namespace acr_http {
         [sym(":max-keep-alive-requests"), 1000n]
       ]);
     } else {
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":read-timeout-ms")) ?? null) : null);
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":read-timeout-ms")) : true)
-          : null
-      );
-      const __xar_t18_tmp659 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp655).get(sym(":write-timeout-ms")) ?? null)
-          : null
-      );
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":read-timeout-ms")) ?? null) : null);
       const __xar_t18_tmp660 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp655).has(sym(":write-timeout-ms")) : true)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":read-timeout-ms")) : true)
           : null
       );
       const __xar_t18_tmp661 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp655).get(sym(":max-header-bytes")) ?? null)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp657).get(sym(":write-timeout-ms")) ?? null)
           : null
       );
       const __xar_t18_tmp662 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp661 === null) ? (__xar_t18_tmp655).has(sym(":max-header-bytes")) : true)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp661 === null) ? (__xar_t18_tmp657).has(sym(":write-timeout-ms")) : true)
           : null
       );
-      const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":max-body-bytes")) ?? null) : null);
+      const __xar_t18_tmp663 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp657).get(sym(":max-header-bytes")) ?? null)
+          : null
+      );
       const __xar_t18_tmp664 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":max-body-bytes")) : true)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp657).has(sym(":max-header-bytes")) : true)
           : null
       );
-      const __xar_t18_tmp665 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp655).get(sym(":max-keep-alive-requests")) ?? null)
-          : null
-      );
+      const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":max-body-bytes")) ?? null) : null);
       const __xar_t18_tmp666 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp655).has(sym(":max-keep-alive-requests")) : true)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":max-body-bytes")) : true)
           : null
       );
-      if (al_truthy(__xar_t18_tmp656)) {
-        const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp657 : 15000n);
-        const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : 15000n);
-        const __xar_t18_tmp669 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp661 : 65536n);
-        const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp663 : 16777216n);
-        const __xar_t18_tmp671 = (al_truthy(__xar_t18_tmp666) ? __xar_t18_tmp665 : 1000n);
-        const rd = __xar_t18_tmp667;
-        const wr = __xar_t18_tmp668;
-        const mh = __xar_t18_tmp669;
-        const mb = __xar_t18_tmp670;
-        const mk = __xar_t18_tmp671;
+      const __xar_t18_tmp667 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp657).get(sym(":max-keep-alive-requests")) ?? null)
+          : null
+      );
+      const __xar_t18_tmp668 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp667 === null) ? (__xar_t18_tmp657).has(sym(":max-keep-alive-requests")) : true)
+          : null
+      );
+      if (al_truthy(__xar_t18_tmp658)) {
+        const __xar_t18_tmp669 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : 15000n);
+        const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp661 : 15000n);
+        const __xar_t18_tmp671 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp663 : 65536n);
+        const __xar_t18_tmp672 = (al_truthy(__xar_t18_tmp666) ? __xar_t18_tmp665 : 16777216n);
+        const __xar_t18_tmp673 = (al_truthy(__xar_t18_tmp668) ? __xar_t18_tmp667 : 1000n);
+        const rd = __xar_t18_tmp669;
+        const wr = __xar_t18_tmp670;
+        const mh = __xar_t18_tmp671;
+        const mb = __xar_t18_tmp672;
+        const mk = __xar_t18_tmp673;
         return new Map<any, any>([
           [sym(":read-timeout-ms"), rd],
           [sym(":write-timeout-ms"), wr],
@@ -2383,11 +2403,11 @@ export namespace acr_http {
   // local
   /** @caps (!io !actors !e) */
   function httpStartImpl<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), opts: HttpStartOpts | null, n: bigint, reuseport: boolean): HttpServerHandle | null {
-    const __xar_t18_tmp655 = (al_truthy(reuseport) ? net.acrTcpListenReuseportOpt(port) : net.acrTcpListenOpt(port));
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = (al_truthy(reuseport) ? net.acrTcpListenReuseportOpt(port) : net.acrTcpListenOpt(port));
+    if ((__xar_t18_tmp657 === null)) {
       return null;
     } else {
-      const lp = __xar_t18_tmp655;
+      const lp = __xar_t18_tmp657;
       const lfd = head(lp);
       const boundPort = tail(lp);
       const listeners = (
@@ -2401,21 +2421,21 @@ export namespace acr_http {
       } else {
         const cfg = buildHttpCfg(opts);
         const pollMs = (() => {
-          const __xar_t18_tmp655_2 = opts;
-          const __xar_t18_tmp656 = (__xar_t18_tmp655_2 instanceof Map);
-          const __xar_t18_tmp657 = (
-            al_truthy(__xar_t18_tmp656)
-              ? ((__xar_t18_tmp655_2).get(sym(":accept-poll-ms")) ?? null)
+          const __xar_t18_tmp657_2 = opts;
+          const __xar_t18_tmp658 = (__xar_t18_tmp657_2 instanceof Map);
+          const __xar_t18_tmp659 = (
+            al_truthy(__xar_t18_tmp658)
+              ? ((__xar_t18_tmp657_2).get(sym(":accept-poll-ms")) ?? null)
               : null
           );
-          const __xar_t18_tmp658 = (
-            al_truthy(__xar_t18_tmp656)
-              ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655_2).has(sym(":accept-poll-ms")) : true)
+          const __xar_t18_tmp660 = (
+            al_truthy(__xar_t18_tmp658)
+              ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657_2).has(sym(":accept-poll-ms")) : true)
               : null
           );
-          if (al_truthy(__xar_t18_tmp656)) {
-            const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp657 : 200n);
-            const p = __xar_t18_tmp659;
+          if (al_truthy(__xar_t18_tmp658)) {
+            const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : 200n);
+            const p = __xar_t18_tmp661;
             return p;
           } else {
             return 200n;
@@ -2462,28 +2482,28 @@ export namespace acr_http {
   /** @caps (!io !actors !e) */
   export function acrHttpStart<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), opts: HttpStartOpts | null): HttpServerHandle | null {
     const defN = ((port < 0n) ? 1n : 4n);
-    const __xar_t18_tmp655 = opts;
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = opts;
+    if ((__xar_t18_tmp657 === null)) {
       return httpStartImpl(port, handler, opts, defN, null);
     } else {
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":acceptors")) ?? null) : null);
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":acceptors")) : true)
-          : null
-      );
-      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":reuseport")) ?? null) : null);
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":acceptors")) ?? null) : null);
       const __xar_t18_tmp660 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp655).has(sym(":reuseport")) : true)
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":acceptors")) : true)
           : null
       );
-      if (al_truthy(__xar_t18_tmp656)) {
-        const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp657 : defN);
-        const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : null);
-        const n = __xar_t18_tmp661;
-        const reuseport = __xar_t18_tmp662;
+      const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":reuseport")) ?? null) : null);
+      const __xar_t18_tmp662 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp661 === null) ? (__xar_t18_tmp657).has(sym(":reuseport")) : true)
+          : null
+      );
+      if (al_truthy(__xar_t18_tmp658)) {
+        const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : defN);
+        const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp661 : null);
+        const n = __xar_t18_tmp663;
+        const reuseport = __xar_t18_tmp664;
         return httpStartImpl(port, handler, opts, ((n < 1n) ? 1n : ((n > 16n) ? 16n : n)), reuseport);
       } else {
         throw new Error("Match failure");
@@ -2505,19 +2525,19 @@ export namespace acr_http {
 
   /** Returns the bound TCP port number of a running HTTP server handle. */
   export function acrHttpPort(handle: HttpServerHandle | null): bigint {
-    const __xar_t18_tmp655 = handle;
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = handle;
+    if ((__xar_t18_tmp657 === null)) {
       throw new Error("acr-http-port: nil server handle");
     } else {
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":port")) ?? null) : null);
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":port")) : true)
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":port")) ?? null) : null);
+      const __xar_t18_tmp660 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":port")) : true)
           : null
       );
-      if ((al_truthy(__xar_t18_tmp656) && al_truthy(__xar_t18_tmp658))) {
-        const port = __xar_t18_tmp657;
+      if ((al_truthy(__xar_t18_tmp658) && al_truthy(__xar_t18_tmp660))) {
+        const port = __xar_t18_tmp659;
         return port;
       } else {
         throw new Error("Match failure");
@@ -2567,58 +2587,58 @@ export namespace acr_http {
   /** Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts. */
   /** @caps (!io !actors) */
   export function acrHttpStop(handle: HttpServerHandle | null): boolean {
-    const __xar_t18_tmp655 = handle;
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = handle;
+    if ((__xar_t18_tmp657 === null)) {
       return null;
     } else {
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":sup")) ?? null) : null);
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":sup")) : true)
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":sup")) ?? null) : null);
+      const __xar_t18_tmp660 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":sup")) : true)
           : null
       );
-      const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-      const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":lfd")) ?? null) : null);
-      const __xar_t18_tmp661 = (
-        al_truthy(__xar_t18_tmp659)
-          ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":lfd")) : true)
+      const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+      const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":lfd")) ?? null) : null);
+      const __xar_t18_tmp663 = (
+        al_truthy(__xar_t18_tmp661)
+          ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":lfd")) : true)
           : null
       );
-      const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp659) ? __xar_t18_tmp661 : null);
-      const __xar_t18_tmp663 = (al_truthy(__xar_t18_tmp662) ? ((__xar_t18_tmp655).get(sym(":reaper")) ?? null) : null);
-      const __xar_t18_tmp664 = (
-        al_truthy(__xar_t18_tmp662)
-          ? ((__xar_t18_tmp663 === null) ? (__xar_t18_tmp655).has(sym(":reaper")) : true)
+      const __xar_t18_tmp664 = (al_truthy(__xar_t18_tmp661) ? __xar_t18_tmp663 : null);
+      const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp664) ? ((__xar_t18_tmp657).get(sym(":reaper")) ?? null) : null);
+      const __xar_t18_tmp666 = (
+        al_truthy(__xar_t18_tmp664)
+          ? ((__xar_t18_tmp665 === null) ? (__xar_t18_tmp657).has(sym(":reaper")) : true)
           : null
       );
-      const __xar_t18_tmp665 = (al_truthy(__xar_t18_tmp662) ? __xar_t18_tmp664 : null);
-      const __xar_t18_tmp666 = (al_truthy(__xar_t18_tmp665) ? ((__xar_t18_tmp655).get(sym(":acceptors")) ?? null) : null);
-      const __xar_t18_tmp667 = (
-        al_truthy(__xar_t18_tmp665)
-          ? ((__xar_t18_tmp666 === null) ? (__xar_t18_tmp655).has(sym(":acceptors")) : true)
+      const __xar_t18_tmp667 = (al_truthy(__xar_t18_tmp664) ? __xar_t18_tmp666 : null);
+      const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? ((__xar_t18_tmp657).get(sym(":acceptors")) ?? null) : null);
+      const __xar_t18_tmp669 = (
+        al_truthy(__xar_t18_tmp667)
+          ? ((__xar_t18_tmp668 === null) ? (__xar_t18_tmp657).has(sym(":acceptors")) : true)
           : null
       );
-      if (al_truthy(__xar_t18_tmp665)) {
-        const __xar_t18_tmp668 = (al_truthy(__xar_t18_tmp667) ? __xar_t18_tmp666 : 1n);
-        const supPid = __xar_t18_tmp657;
-        const lfd = __xar_t18_tmp660;
-        const reaper = __xar_t18_tmp663;
-        const acceptors = __xar_t18_tmp668;
+      if (al_truthy(__xar_t18_tmp667)) {
+        const __xar_t18_tmp670 = (al_truthy(__xar_t18_tmp669) ? __xar_t18_tmp668 : 1n);
+        const supPid = __xar_t18_tmp659;
+        const lfd = __xar_t18_tmp662;
+        const reaper = __xar_t18_tmp665;
+        const acceptors = __xar_t18_tmp670;
         const me: Pid<sup.Supnotice> = self();
         monitor(reaper);
         send(reaper, cons(sym("drain"), cons(acceptors, cons(me, null))));
         {
-          const __xar_t18_tmp655_2 = handle;
-          const __xar_t18_tmp656_2 = (__xar_t18_tmp655_2 instanceof Map);
-          const __xar_t18_tmp657_2 = (al_truthy(__xar_t18_tmp656_2) ? ((__xar_t18_tmp655_2).get(sym(":listeners")) ?? null) : null);
-          const __xar_t18_tmp658_2 = (
-            al_truthy(__xar_t18_tmp656_2)
-              ? ((__xar_t18_tmp657_2 === null) ? (__xar_t18_tmp655_2).has(sym(":listeners")) : true)
+          const __xar_t18_tmp657_2 = handle;
+          const __xar_t18_tmp658_2 = (__xar_t18_tmp657_2 instanceof Map);
+          const __xar_t18_tmp659_2 = (al_truthy(__xar_t18_tmp658_2) ? ((__xar_t18_tmp657_2).get(sym(":listeners")) ?? null) : null);
+          const __xar_t18_tmp660_2 = (
+            al_truthy(__xar_t18_tmp658_2)
+              ? ((__xar_t18_tmp659_2 === null) ? (__xar_t18_tmp657_2).has(sym(":listeners")) : true)
               : null
           );
-          if ((al_truthy(__xar_t18_tmp656_2) && al_truthy(__xar_t18_tmp658_2))) {
-            const ls = __xar_t18_tmp657_2;
+          if ((al_truthy(__xar_t18_tmp658_2) && al_truthy(__xar_t18_tmp660_2))) {
+            const ls = __xar_t18_tmp659_2;
             closeHttpListeners(ls);
           } else {
             net.acrTcpClose(lfd);
@@ -2697,31 +2717,31 @@ export namespace acr_http {
           return c1;
         }
       } else {
-        const __xar_t18_tmp655 = req0;
-        const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-        const __xar_t18_tmp657 = (al_truthy(__xar_t18_tmp656) ? ((__xar_t18_tmp655).get(sym(":keep-alive")) ?? null) : null);
-        const __xar_t18_tmp658 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":keep-alive")) : true)
+        const __xar_t18_tmp657 = req0;
+        const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? ((__xar_t18_tmp657).get(sym(":keep-alive")) ?? null) : null);
+        const __xar_t18_tmp660 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":keep-alive")) : true)
             : null
         );
-        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp656) ? __xar_t18_tmp658 : null);
-        const __xar_t18_tmp660 = (al_truthy(__xar_t18_tmp659) ? ((__xar_t18_tmp655).get(sym(":method")) ?? null) : null);
-        const __xar_t18_tmp661 = (
-          al_truthy(__xar_t18_tmp659)
-            ? ((__xar_t18_tmp660 === null) ? (__xar_t18_tmp655).has(sym(":method")) : true)
+        const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp660 : null);
+        const __xar_t18_tmp662 = (al_truthy(__xar_t18_tmp661) ? ((__xar_t18_tmp657).get(sym(":method")) ?? null) : null);
+        const __xar_t18_tmp663 = (
+          al_truthy(__xar_t18_tmp661)
+            ? ((__xar_t18_tmp662 === null) ? (__xar_t18_tmp657).has(sym(":method")) : true)
             : null
         );
-        if ((al_truthy(__xar_t18_tmp659) && al_truthy(__xar_t18_tmp661))) {
-          const reqKa = __xar_t18_tmp657;
-          const method = __xar_t18_tmp660;
+        if ((al_truthy(__xar_t18_tmp661) && al_truthy(__xar_t18_tmp663))) {
+          const reqKa = __xar_t18_tmp659;
+          const method = __xar_t18_tmp662;
           const me: Pid<TlsGateAns> = self();
           const gate = (() => {
-            const __xar_t18_tmp655_2 = gate0;
-            if ((__xar_t18_tmp655_2 === null)) {
+            const __xar_t18_tmp657_2 = gate0;
+            if ((__xar_t18_tmp657_2 === null)) {
               return tlsGateSpawn(me);
             } else {
-              const g = __xar_t18_tmp655_2;
+              const g = __xar_t18_tmp657_2;
               return g;
             }
           })();
@@ -2735,11 +2755,11 @@ export namespace acr_http {
           const closed = tlsGateRequest(gate, TlsGateClose(me, epoch, nonce), epoch, nonce, ((tmo > 0n) ? tmo : 15000n), tlsConnFd(c1));
           const outcome = al_at(closed, 0n);
           if (al_eq(outcome, sym("done"))) {
-            const __xar_t18_tmp655_2 = al_at(closed, 1n);
-            if ((__xar_t18_tmp655_2 === null)) {
+            const __xar_t18_tmp657_2 = al_at(closed, 1n);
+            if ((__xar_t18_tmp657_2 === null)) {
               return null;
             } else {
-              const cf = __xar_t18_tmp655_2;
+              const cf = __xar_t18_tmp657_2;
               if ((al_truthy(ka) &&
                 al_truthy(al_at(closed, 2n)) &&
                 mapp(resp) &&
@@ -2760,7 +2780,7 @@ export namespace acr_http {
             return null;
           } else {
             const s0 = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
-            const status = (al_truthy(fixnump(s0)) ? s0 : 200n);
+            const status = ((al_truthy(fixnump(s0)) && (s0 >= 100n) && (s0 <= 999n)) ? s0 : 200n);
             const h0 = (resp.has(sym(":headers")) ? (resp.get(sym(":headers")) ?? null) : null);
             const hdrs = (mapp(h0) ? coerceRespHdrs(h0) : new Map());
             const b0 = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
@@ -2770,11 +2790,11 @@ export namespace acr_http {
                 ? (al_bool((!al_truthy(statusInterimP(status)))) && al_bool((!al_truthy(hdrsClosesConnP(hdrs)))))
                 : null
             );
-            const __xar_t18_tmp655_2 = tlsWriteHttpResponseParts(c1, status, hdrs, body, ka2, headP);
-            if ((__xar_t18_tmp655_2 === null)) {
+            const __xar_t18_tmp657_2 = tlsWriteHttpResponseParts(c1, status, hdrs, body, ka2, headP);
+            if ((__xar_t18_tmp657_2 === null)) {
               return null;
             } else {
-              const c2 = __xar_t18_tmp655_2;
+              const c2 = __xar_t18_tmp657_2;
               if (al_truthy(ka2)) {
                 return httpsConnServeLoop(c2, nextBuf, handler, cfg, al_wrap((remReqs - 1n)), gate, al_wrap((epoch + 1n)));
               } else {
@@ -2797,27 +2817,27 @@ export namespace acr_http {
   // local
   /** @caps (!io !fs-ro !actors !e) */
   function httpsConnActor<V>(cfd: bigint, tcfg: tls.Tlsservercfg | null, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), cfg: Httpcfg, hsTmo: bigint, reaper: Pid<HttpsReaperMsg>): string {
-    const __xar_t18_tmp655 = (() => {
-      const __xar_t18_tmp655 = tcfg;
-      if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = (() => {
+      const __xar_t18_tmp657 = tcfg;
+      if ((__xar_t18_tmp657 === null)) {
         return null;
       } else {
-        const tc = __xar_t18_tmp655;
+        const tc = __xar_t18_tmp657;
         return tls.acrTlsAcceptFdOpts(cfd, tc, hsTmo);
       }
     })();
-    if ((__xar_t18_tmp655 === null)) {
+    if ((__xar_t18_tmp657 === null)) {
       net.acrTcpClose(cfd);
       send(reaper, cons(sym("closed"), cons(self(), null)));
       return sym("bad-handshake");
     } else {
-      const conn = __xar_t18_tmp655;
+      const conn = __xar_t18_tmp657;
       {
-        const __xar_t18_tmp655_2 = httpsConnServeLoop(conn, "", handler, cfg, (cfg.get(sym(":max-keep-alive-requests")) ?? null), null, 1n);
-        if ((__xar_t18_tmp655_2 === null)) {
+        const __xar_t18_tmp657_2 = httpsConnServeLoop(conn, "", handler, cfg, (cfg.get(sym(":max-keep-alive-requests")) ?? null), null, 1n);
+        if ((__xar_t18_tmp657_2 === null)) {
           null;
         } else {
-          const finalConn = __xar_t18_tmp655_2;
+          const finalConn = __xar_t18_tmp657_2;
           tls.acrTlsCloseNotify(finalConn);
           lingerDrain(cfd, 20n);
         }
@@ -2839,11 +2859,11 @@ export namespace acr_http {
       if ((remMs <= 0n)) {
         return null;
       } else {
-        const __xar_t18_tmp655 = recvTimeout(remMs);
-        if ((__xar_t18_tmp655 === null)) {
+        const __xar_t18_tmp657 = recvTimeout(remMs);
+        if ((__xar_t18_tmp657 === null)) {
           return null;
         } else {
-          const got = __xar_t18_tmp655;
+          const got = __xar_t18_tmp657;
           const msg = tail(got);
           if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
             const cpid = nth(1n, msg);
@@ -2919,8 +2939,8 @@ export namespace acr_http {
   // local
   /** @caps (!io !actors) */
   function httpsAcceptLoopActor(lfd: bigint, reaper: Pid<HttpsReaperMsg>, pollMs: bigint): string {
-    const __xar_t18_tmp655 = net.acrTcpAcceptOpt(lfd, pollMs);
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = net.acrTcpAcceptOpt(lfd, pollMs);
+    if ((__xar_t18_tmp657 === null)) {
       if (al_truthy(listenerClosedP(lfd))) {
         send(reaper, cons(sym("drained"), cons(self(), null)));
         return acceptorPark();
@@ -2928,7 +2948,7 @@ export namespace acr_http {
         return httpsAcceptLoopActor(lfd, reaper, pollMs);
       }
     } else {
-      const cfd = __xar_t18_tmp655;
+      const cfd = __xar_t18_tmp657;
       send(reaper, cons(sym("accept-fd"), cons(cfd, null)));
       return httpsAcceptLoopActor(lfd, reaper, pollMs);
     }
@@ -2938,52 +2958,52 @@ export namespace acr_http {
   // local
   /** @caps (!io !fs-ro !actors !e) */
   function httpsStartImpl<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), tcfg: tls.Tlsservercfg, opts: HttpStartOpts | null): HttpServerHandle | null {
-    const __xar_t18_tmp655 = net.acrTcpListenOpt(port);
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = net.acrTcpListenOpt(port);
+    if ((__xar_t18_tmp657 === null)) {
       return null;
     } else {
-      const lp = __xar_t18_tmp655;
+      const lp = __xar_t18_tmp657;
       const lfd = head(lp);
       const boundPort = tail(lp);
       const cfg = buildHttpCfg(opts);
       const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
       const hsTmo = (() => {
-        const __xar_t18_tmp655_2 = opts;
-        const __xar_t18_tmp656 = (__xar_t18_tmp655_2 instanceof Map);
-        const __xar_t18_tmp657 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp655_2).get(sym(":handshake-timeout-ms")) ?? null)
+        const __xar_t18_tmp657_2 = opts;
+        const __xar_t18_tmp658 = (__xar_t18_tmp657_2 instanceof Map);
+        const __xar_t18_tmp659 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp657_2).get(sym(":handshake-timeout-ms")) ?? null)
             : null
         );
-        const __xar_t18_tmp658 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655_2).has(sym(":handshake-timeout-ms")) : true)
+        const __xar_t18_tmp660 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657_2).has(sym(":handshake-timeout-ms")) : true)
             : null
         );
-        if (al_truthy(__xar_t18_tmp656)) {
-          const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp657 : rdTmo);
-          const h = __xar_t18_tmp659;
+        if (al_truthy(__xar_t18_tmp658)) {
+          const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : rdTmo);
+          const h = __xar_t18_tmp661;
           return h;
         } else {
           return rdTmo;
         }
       })();
       const pollMs = (() => {
-        const __xar_t18_tmp655_2 = opts;
-        const __xar_t18_tmp656 = (__xar_t18_tmp655_2 instanceof Map);
-        const __xar_t18_tmp657 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp655_2).get(sym(":accept-poll-ms")) ?? null)
+        const __xar_t18_tmp657_2 = opts;
+        const __xar_t18_tmp658 = (__xar_t18_tmp657_2 instanceof Map);
+        const __xar_t18_tmp659 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp657_2).get(sym(":accept-poll-ms")) ?? null)
             : null
         );
-        const __xar_t18_tmp658 = (
-          al_truthy(__xar_t18_tmp656)
-            ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655_2).has(sym(":accept-poll-ms")) : true)
+        const __xar_t18_tmp660 = (
+          al_truthy(__xar_t18_tmp658)
+            ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657_2).has(sym(":accept-poll-ms")) : true)
             : null
         );
-        if (al_truthy(__xar_t18_tmp656)) {
-          const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp657 : 200n);
-          const p = __xar_t18_tmp659;
+        if (al_truthy(__xar_t18_tmp658)) {
+          const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : 200n);
+          const p = __xar_t18_tmp661;
           return p;
         } else {
           return 200n;
@@ -3036,32 +3056,32 @@ export namespace acr_http {
   /** @caps (!io !fs-ro !actors !e) */
   export function acrHttpsServeOpts<V>(port: bigint, handler: ((a0: HttpReq) => ReadonlyMap<string, V>), certDer: string, privSeed: string, opts: HttpStartOpts | null): HttpServerHandle | null {
     const tickets = (() => {
-      const __xar_t18_tmp655 = opts;
-      const __xar_t18_tmp656 = (__xar_t18_tmp655 instanceof Map);
-      const __xar_t18_tmp657 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp655).get(sym(":tls-session-tickets")) ?? null)
+      const __xar_t18_tmp657 = opts;
+      const __xar_t18_tmp658 = (__xar_t18_tmp657 instanceof Map);
+      const __xar_t18_tmp659 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp657).get(sym(":tls-session-tickets")) ?? null)
           : null
       );
-      const __xar_t18_tmp658 = (
-        al_truthy(__xar_t18_tmp656)
-          ? ((__xar_t18_tmp657 === null) ? (__xar_t18_tmp655).has(sym(":tls-session-tickets")) : true)
+      const __xar_t18_tmp660 = (
+        al_truthy(__xar_t18_tmp658)
+          ? ((__xar_t18_tmp659 === null) ? (__xar_t18_tmp657).has(sym(":tls-session-tickets")) : true)
           : null
       );
-      if (al_truthy(__xar_t18_tmp656)) {
-        const __xar_t18_tmp659 = (al_truthy(__xar_t18_tmp658) ? __xar_t18_tmp657 : null);
-        const enabled = __xar_t18_tmp659;
+      if (al_truthy(__xar_t18_tmp658)) {
+        const __xar_t18_tmp661 = (al_truthy(__xar_t18_tmp660) ? __xar_t18_tmp659 : null);
+        const enabled = __xar_t18_tmp661;
         return enabled;
       } else {
         return null;
       }
     })();
     const topts = (al_truthy(tickets) ? new Map<any, any>([[sym("session-tickets"), "true"]]) : new Map());
-    const __xar_t18_tmp655 = tls.acrTlsServerCfgOpts(certDer, privSeed, topts);
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = tls.acrTlsServerCfgOpts(certDer, privSeed, topts);
+    if ((__xar_t18_tmp657 === null)) {
       return null;
     } else {
-      const tcfg = __xar_t18_tmp655;
+      const tcfg = __xar_t18_tmp657;
       return httpsStartImpl(port, handler, tcfg, opts);
     }
   }
@@ -3122,11 +3142,11 @@ export namespace acr_http {
     if ((!(al_truthy(wireAtomP(host)) && (al_len(expectedPub) === 32n)))) {
       return null;
     } else {
-      const __xar_t18_tmp655 = tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs);
-      if ((__xar_t18_tmp655 === null)) {
+      const __xar_t18_tmp657 = tls.acrTlsConnectPinned(host, port, expectedPub, timeoutMs);
+      if ((__xar_t18_tmp657 === null)) {
         return null;
       } else {
-        const conn = __xar_t18_tmp655;
+        const conn = __xar_t18_tmp657;
         return makeHttpssession(conn, host, port, "");
       }
     }
@@ -3151,11 +3171,11 @@ export namespace acr_http {
       const port = httpssessionPort(sess);
       const buf = httpssessionBuf(sess);
       const wire = hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
-      const __xar_t18_tmp655 = tls.acrTlsWrite(conn, wire);
-      if ((__xar_t18_tmp655 === null)) {
+      const __xar_t18_tmp657 = tls.acrTlsWrite(conn, wire);
+      if ((__xar_t18_tmp657 === null)) {
         return null;
       } else {
-        const c2 = __xar_t18_tmp655;
+        const c2 = __xar_t18_tmp657;
         const rr = hc.tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16n);
         const resp = al_at(rr, 1n);
         if ((al_eq(al_at(rr, 0n), sym("ok")) && (!(resp === null)))) {
@@ -3259,11 +3279,11 @@ export namespace acr_http {
   // local
   /** @caps !io */
   function poolExchange(fd: bigint, wire: string, method: string, timeoutMs: bigint): [HttpClientResp | null, boolean, boolean] {
-    const __xar_t18_tmp655 = net.acrTcpWriteOpt(fd, wire, timeoutMs);
-    if ((__xar_t18_tmp655 === null)) {
+    const __xar_t18_tmp657 = net.acrTcpWriteOpt(fd, wire, timeoutMs);
+    if ((__xar_t18_tmp657 === null)) {
       return [null, null, null];
     } else {
-      const nw = __xar_t18_tmp655;
+      const nw = __xar_t18_tmp657;
       if ((nw === al_len(wire))) {
         const result = hc.readHttpResponseLoop(fd, "", method, timeoutMs, 16n);
         return [head(result), tail(result), true];

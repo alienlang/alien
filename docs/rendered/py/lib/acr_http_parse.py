@@ -413,7 +413,8 @@ def acr_http_parse__format_status_line(code: int) -> str:
     elif al_equal(__xar_case_k, 503):
         return "HTTP/1.1 503 Service Unavailable\r\n"
     else:
-        return ("HTTP/1.1 " + str(code) + " " + acr_http_parse__status_reason(code) + "\r\n")
+        c = (code if ((code >= 100) and (code <= 999)) else 200)
+        return ("HTTP/1.1 " + str(c) + " " + acr_http_parse__status_reason(c) + "\r\n")
 
 # Folds A-Z onto a-z in every lane of w, a 7-byte word of ASCII bytes (high bits clear): adding 0x3F sets a
 # lane's high bit exactly when it is at least 0x41 and adding 0x25 exactly when it is above 0x5A, and no lane
