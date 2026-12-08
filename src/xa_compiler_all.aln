@@ -4082,8 +4082,9 @@
         (else (if (numberp op) (xa-pass1-loop rest (fx+ pos (xa-inst-size ins pos)) vbase tbl) nil))))))
 
 ;; Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
-;; position and label table, returning `(numeric-insts size . labels)` for pass 2.
-(def- xa-pass1-data (insts pos vbase tbl)
+;; position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+;; sizes its data the same way, so a per-module XAO build must link it.
+(def xa-pass1-data (insts pos vbase tbl)
   (let ((p1 (xa-pass1-loop insts pos vbase tbl)))
     (if (null p1)
       (let ((norm (xa-norm-insts-loop insts nil)))
@@ -115019,8 +115020,9 @@
 (def xa-air-m4b-tmpl-link-at (s i n)
   (if (and (fx< i n) (fx= (char-code-at s i) 61)) i -1))
 
-;; Read the optional feature-precondition lines between link metadata and machine records.
-(def- xa-air-m4b-tmpl-read-fpre (text i n p)
+;; Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+;; emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+(def xa-air-m4b-tmpl-read-fpre (text i n p)
   (if (or (fx>= i n) (not (string-eq-at text i "(fpre ")))
     (cons i p)
     (let* ((start (fx+ i 6)) (e (string-find text " " start)) (eol (string-find text "\n" start))
@@ -170885,8 +170887,9 @@ PG U2 ^ !PG0 xA8w
     (xa-be-x64-sdot-save (cdr xs) (fx+ off 16) store-p
       (xa-be-x64-emit (if store-p (list 98 4 off (car xs)) (list 97 (car xs) 4 off)) st))))
 
-;; Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel.
-(def- xa-be-x64-sdot-temp (avoid)
+;; Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+;; the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
+(def xa-be-x64-sdot-temp (avoid)
   (xa-be-x64-pick-temp-loop '(15 14 0 1 2 3 4 5 6 7 8 9 10 11 12 13) avoid))
 
 ;; Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
