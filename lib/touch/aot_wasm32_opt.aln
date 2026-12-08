@@ -1,0 +1,95 @@
+;;; Pure constant folding for Wasm32. Do not erase comparisons that charge work
+;;; (= or str-eq), or string literals whose materialization can fail.
+(module touch.aot_wasm32_opt
+  (import touch.fe :as fe)
+  (import touch.proto_ids :as p)
+  (export fold-expr immediate-expr?)
+
+  ;; An unboxed literal cannot enter the structural equality slow path.
+  (def immediate-expr? ((e fe/MirExpr)) -> bool
+    (match e ((fe/MEInt _) t) ((fe/MEBool _) t) ((fe/MENil) t) (_ nil)))
+
+  ;; Fold only non-metered, total arithmetic on checked constant operands.
+  (def- fold-int ((op str) (a i64) (b i64) (orig fe/MirExpr)) -> fe/MirExpr
+    (cond
+      ((equal op "<") (fe/MEBool (< a b)))
+      ((equal op "<=") (fe/MEBool (<= a b)))
+      ((equal op ">") (fe/MEBool (> a b)))
+      ((equal op ">=") (fe/MEBool (>= a b)))
+      ((equal op "+") (in-range (+ a b) orig))
+      ((equal op "-") (in-range (- a b) orig))
+      ((and (equal op "*") (small? a) (small? b)) (in-range (* a b) orig))
+      ((equal op "bit-and") (fe/MEInt (fxand a b)))
+      ((equal op "bit-or") (fe/MEInt (fxor a b)))
+      ((equal op "bit-xor") (fe/MEInt (fxxor a b)))
+      (t orig)))
+
+  ;; Bound operands before multiplying in the host's fixnum representation.
+  (def- small? ((v i64)) -> bool (and (>= v -536870912) (<= v 536870912)))
+
+  ;; Leave checked overflow in the runtime path, including in constant contexts.
+  (def- in-range ((v i64) (orig fe/MirExpr)) -> fe/MirExpr
+    (if (p/am-i-mob-in-range v) (fe/MEInt v) orig))
+
+  ;; Fold numeric operands without changing traps or metering for other values.
+  (def- fold-bin ((op str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr
+    (let ((orig (fe/MEBinOp op l r)))
+      (match l
+        ((fe/MEInt a) (match r ((fe/MEInt b) (fold-int op a b orig)) (_ orig)))
+        (_ orig))))
+
+  ;; Rebuild argument lists after recursively simplifying each expression.
+  (def- fold-list ((xs (list fe/MirExpr)) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null xs) (reverse acc) (fold-list (cdr xs) (cons (fold-expr (car xs)) acc))))
+
+  ;; Rebuild sequential binding initializers without changing evaluation order.
+  (def- fold-binds ((xs (list fe/MirBind)) (acc (list fe/MirBind))) -> (list fe/MirBind)
+    (if (null xs) (reverse acc)
+      (let* ((b (car xs)) (next (fe/make-mirbind (fe/mirbind-name b) (fold-expr (fe/mirbind-val b)))))
+        (fold-binds (cdr xs) (cons next acc)))))
+
+  ;; Fold case arm bodies while leaving keys and dispatch unchanged.
+  (def- fold-cases ((xs (list fe/MirCaseArm)) (acc (list fe/MirCaseArm))) -> (list fe/MirCaseArm)
+    (if (null xs) (reverse acc)
+      (let* ((a (car xs)) (next (fe/make-mircasearm (fe/mircasearm-keys a) (fold-expr (fe/mircasearm-body a)))))
+        (fold-cases (cdr xs) (cons next acc)))))
+
+  ;; Preserve constructor and binder metadata while simplifying match bodies.
+  (def- fold-matches ((xs (list fe/MirMatchArm)) (acc (list fe/MirMatchArm))) -> (list fe/MirMatchArm)
+    (if (null xs) (reverse acc)
+      (let* ((a (car xs)) (next (fe/make-mirmatcharm (fe/mirmatcharm-ctor-name a) (fe/mirmatcharm-type-idx a)
+                                                   (fe/mirmatcharm-ctor-id a) (fe/mirmatcharm-bind-vars a)
+                                                   (fold-expr (fe/mirmatcharm-body a)))))
+        (fold-matches (cdr xs) (cons next acc)))))
+
+  ;; Drop an unreachable branch only after evaluating the condition at compile time.
+  (def- fold-if ((c fe/MirExpr) (yes fe/MirExpr) (no fe/MirExpr)) -> fe/MirExpr
+    (match c
+      ((fe/MENil) (fold-expr no))
+      ((fe/MEBool b) (fold-expr (if b yes no)))
+      ((fe/MEInt _) (fold-expr yes))
+      (_ (fe/MEIf c (fold-expr yes) (fold-expr no)))))
+
+  ;; Simplify a checked expression before selecting Wasm instructions.
+  (def fold-expr ((e fe/MirExpr)) -> fe/MirExpr
+    (match e
+      ((fe/MELet bs body) (fe/MELet (fold-binds bs nil) (fold-expr body)))
+      ((fe/MEIf c yes no) (fold-if (fold-expr c) yes no))
+      ((fe/MECase sc arms def-e) (fe/MECase (fold-expr sc) (fold-cases arms nil) (fold-expr def-e)))
+      ((fe/MEMatch sc arms) (fe/MEMatch (fold-expr sc) (fold-matches arms nil)))
+      ((fe/MEAnd es) (fe/MEAnd (fold-list es nil)))
+      ((fe/MEOr es) (fe/MEOr (fold-list es nil)))
+      ((fe/MENot a) (match (fold-expr a)
+                      ((fe/MENil) (fe/MEBool t)) ((fe/MEInt _) (fe/MEBool nil))
+                      ((fe/MEBool b) (fe/MEBool (not b))) (x (fe/MENot x))))
+      ((fe/MEProgn es) (fe/MEProgn (fold-list es nil)))
+      ((fe/MEBinOp op l r) (fold-bin op (fold-expr l) (fold-expr r)))
+      ((fe/MEStrOp op es) (fe/MEStrOp op (fold-list es nil)))
+      ((fe/MEPrim op es) (fe/MEPrim op (fold-list es nil)))
+      ((fe/MEMkStruct tid cid es) (fe/MEMkStruct tid cid (fold-list es nil)))
+      ((fe/MEStructGet o fi ti) (fe/MEStructGet (fold-expr o) fi ti))
+      ((fe/MEStructPred o tid cid) (fe/MEStructPred (fold-expr o) tid cid))
+      ((fe/MEMkVNode k key pr bd ch sy ex)
+       (fe/MEMkVNode k (fold-expr key) (fold-expr pr) (fold-expr bd) (fold-expr ch) (fold-expr sy) (fold-expr ex)))
+      ((fe/MECall nm fi es tail self) (fe/MECall nm fi (fold-list es nil) tail self))
+      (_ e))))
