@@ -903,11 +903,10 @@
   (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
     (and (stringp cvd) (equal cvd ""))))
 
-;; Resolves ALIEN_ML_RT_BIN, prebuilt ext/ml/build/alien-ml-rt, or builds the daemon.
+;; Resolves ALIEN_ML_RT_BIN or builds a source-fresh daemon via rt-build-daemon.
 (def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
   (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (cond ((not (equal bin "")) bin)
-          ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
           (t (ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
 
 ;; Writes a launcher wrapper enabling CUDA Graph plan replay.
