@@ -63,14 +63,14 @@
     (let ((nx (tpq/tls-next-traffic (grpctlsdir-secret d) (grpctlsdir-key d))))
       (make-grpctlsdir (at nx 0) (at nx 1) (at nx 2) 0 0)))
 
-  ;; XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-  (def- tls-nonce-xor ((iv str) (seq str) (i i64) (acc (list str))) -> str
-    (if (fx< i 0) (bytes-concat acc)
-      (tls-nonce-xor iv seq (fx- i 1) (cons (bytes-byte (fxxor (byte iv i) (byte seq i))) acc))))
+  ;; XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
+  (def- tls-nonce-xor ((iv str) (seq str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 12) (strbuf-to-str sb)
+      (tls-nonce-xor iv seq (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte iv i) (byte seq i))))))
 
   ;; Derive the nonce from the current direction's record sequence.
   (def- tls-dir-nonce ((d GrpcTlsDir)) -> str
-    (tls-nonce-xor (grpctlsdir-iv d) (cat (gc/u32-be 0) (gc/u32-be (grpctlsdir-seq-hi d)) (gc/u32-be (grpctlsdir-seq-lo d))) 11 nil))
+    (tls-nonce-xor (grpctlsdir-iv d) (cat (gc/u32-be 0) (gc/u32-be (grpctlsdir-seq-hi d)) (gc/u32-be (grpctlsdir-seq-lo d))) 0 (strbuf-new 12)))
 
   ;; Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
   (def tls-record-write ((fd i64) (d GrpcTlsDir) (typ i64) (body str) (until i64)) -> bool !io

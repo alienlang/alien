@@ -1875,9 +1875,9 @@ pub mod acr_tls {
             (al_truthy(&(tk_on)) && ((tlife <= 0) || (tlife > 604800)))) {
             None
         } else {
-            let tkey = (if (!al_truthy(&(tk_on))) { "" } else { (if (!(tk_raw == "")) { hmac_sha256(
+            let tkey = (if ((!al_truthy(&(tk_on))) || (!roots.is_none())) { "" } else { (if (!(tk_raw == "")) { hmac_sha256(
                 tls_psk_ticket_key_32(tk_raw),
-                concat("alien-tls13-server-scope-v1", bytes_u32_be(tlife), cert_der)
+                concat("alien-tls13-server-scope-v2", bytes_u32_be(tlife), cert_der)
             ) } else { sys_random_bytes(32) }) });
             let alpn_list = tls_alpn_csv(alpn_s, 0, None);
             make_tlsservercfg(

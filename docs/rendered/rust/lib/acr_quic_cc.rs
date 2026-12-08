@@ -479,11 +479,15 @@ pub mod acr_quic_cc {
     }
 
     /// Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+    /// Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
     /// Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
     pub fn cids_on_peer_new(cs: QCids, cur_dcid: String, seq: i64, ret: i64, cid: String, tok: String) -> (QCids, (String, Vec<i64>)) {
-        let rhi = w::imax(qcids_retire_hi(cs), ret);
+        let old_rhi = qcids_retire_hi(cs);
+        let rhi = w::imax(old_rhi, ret);
         let aseq = qcids_active_seq(cs);
-        if (seq < rhi) {
+        if (seq < old_rhi) {
+            cons(cs, cons(cur_dcid, None))
+        } else if (seq < rhi) {
             cons(cs, cons(cur_dcid, (if (seq == aseq) { None } else { vec![seq] })))
         } else {
             let pr = peer_retire_below(qcids_peer(cs), rhi, None, None);

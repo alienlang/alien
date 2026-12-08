@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 8 structs | 9 effectful]
+// [Alien pure view (rust) | 57 fns, 8 structs | 9 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,7 +19,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_tx {
-    // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+    // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
     use acr_net as net;
 
@@ -210,6 +210,15 @@ pub mod acr_quic_tx {
             )
         } else {
             None
+        }
+    }
+
+    /// Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+    pub fn ku_clear_prev(ku: QKeyUp) -> QKeyUp {
+        if (qkeyup_prev_rx_key(ku).len() == 0) {
+            ku
+        } else {
+            qkeyup_with_prev_rx_iv(qkeyup_with_prev_rx_key(ku, ""), "")
         }
     }
 
@@ -568,15 +577,15 @@ pub mod acr_quic_tx {
         StreamPartRes { err, msg, streams, new, flow }
     }
 
-    /// Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+    /// Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
     // local
-    fn open_peer_loop(cl: bool, uni: bool, from: i64, to: i64, msd: i64, sm: HashMap<i64, w::Qstream>, ns: Vec<i64>, fl: w::Qflow) -> StreamPartRes {
+    fn open_peer_acc(cl: bool, uni: bool, from: i64, to: i64, msd: i64, sm: HashMap<i64, w::Qstream>, acc: Vec<i64>, ns: Vec<i64>, fl: w::Qflow) -> StreamPartRes {
         if (from > to) {
             make_streampartres(
                 -1,
                 "",
                 sm,
-                ns,
+                append(ns, reverse(acc)),
                 if al_truthy(&(uni)) {
                     w::qflow_with_peer_uni_count(fl, al_wrap((to + 1)))
                 } else {
@@ -586,8 +595,14 @@ pub mod acr_quic_tx {
         } else {
             let sid = al_wrap((al_wrap((from * 4)) + al_wrap(((if al_truthy(&(cl)) { 1 } else { 0 }) + (if al_truthy(&(uni)) { 2 } else { 0 })))));
             let st = w::new_stream(sid, (if al_truthy(&(uni)) { 0 } else { w::qflow_peer_sd_bl(fl) }), msd);
-            open_peer_loop(cl, uni, al_wrap((from + 1)), to, msd, map_put(sm, sid, st), append(ns, vec![sid]), fl)
+            open_peer_acc(cl, uni, al_wrap((from + 1)), to, msd, map_put(sm, sid, st), cons(sid, acc), ns, fl)
         }
+    }
+
+    /// Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+    // local
+    fn open_peer_loop(cl: bool, uni: bool, from: i64, to: i64, msd: i64, sm: HashMap<i64, w::Qstream>, ns: Vec<i64>, fl: w::Qflow) -> StreamPartRes {
+        open_peer_acc(cl, uni, from, to, msd, sm, None, ns, fl)
     }
 
     /// Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,

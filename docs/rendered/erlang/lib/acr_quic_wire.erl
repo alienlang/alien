@@ -704,7 +704,7 @@ take_ranges(Rs, N, Acc) ->
         false -> take_ranges(al_cdr(Rs), al_wrap((N - 1)), al_cons(al_car(Rs), Acc))
     end.
 
-%% Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+%% Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 % -spec ranges_add_loop(list({integer(), integer()}), integer(), list({integer(), integer()})) -> list({integer(), integer()}).
 ranges_add_loop(Rs, Pn, Prefix) ->
     case (Rs =:= nil orelse Rs =:= []) of
@@ -712,15 +712,17 @@ ranges_add_loop(Rs, Pn, Prefix) ->
         false ->
             Hi = al_car(al_car(Rs)),
             Lo = al_cdr(al_car(Rs)),
-            case (Pn > al_wrap((Hi + 1))) of
+            case ((Pn > Hi) andalso (al_wrap((Pn - Hi)) > 1)) of
                 true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Pn), Rs));
-                false -> case (Pn =:= al_wrap((Hi + 1))) of
+                false -> case ((Pn > Hi) andalso (al_wrap((Pn - Hi)) =:= 1)) of
                     true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Lo), al_cdr(Rs)));
                     false -> case (Pn >= Lo) of
                         true -> (lists:reverse(Prefix) ++ Rs);
-                        false -> case (Pn =:= al_wrap((Lo - 1))) of
+                        false -> case (al_wrap((Lo - Pn)) =:= 1) of
                             true -> Rest = al_cdr(Rs),
-                            case ((not (Rest =:= nil orelse Rest =:= [])) andalso (al_car(al_car(Rest)) =:= al_wrap((Pn - 1)))) of
+                            case ((not (Rest =:= nil orelse Rest =:= [])) andalso
+                                (Pn > al_car(al_car(Rest))) andalso
+                                (al_wrap((Pn - al_car(al_car(Rest)))) =:= 1)) of
                                 true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, al_cdr(al_car(Rest))), al_cdr(Rest)));
                                 false -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, Pn), Rest))
                             end;

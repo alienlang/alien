@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 8 structs | 9 effectful]
+% [Alien pure view (erlang) | 57 fns, 8 structs | 9 effectful]
 -module(acr_quic_tx).
--export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
+-export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_clear_prev/1, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
 
 %% Per-connection UDP GSO/GRO runtime state and transmit telemetry.
 -record(qgso, {ok, gro, bursts, pkts}).
@@ -224,6 +224,14 @@ ku_can_initiate(Ku, LargestAcked) ->
                 (qkeyup_first_tx_pn(Ku) >= 0) andalso
                 (LargestAcked >= qkeyup_first_tx_pn(Ku)));
         false -> nil
+    end.
+
+%% Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+% -spec ku_clear_prev(qkeyup()) -> qkeyup().
+ku_clear_prev(Ku) ->
+    case (al_len(qkeyup_prev_rx_key(Ku)) =:= 0) of
+        true -> Ku;
+        false -> qkeyup_with_prev_rx_iv(qkeyup_with_prev_rx_key(Ku, ""), "")
     end.
 
 %% Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
@@ -641,17 +649,17 @@ streampartres_with_new(Rec, Val) -> Rec#streampartres{new = Val}.
 streampartres_flow(#streampartres{flow = Val}) -> Val.
 streampartres_with_flow(Rec, Val) -> Rec#streampartres{flow = Val}.
 
-%% Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+%% Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
 % local
-% -spec open_peer_loop(boolean(), boolean(), integer(), integer(), integer(), #{integer() => acr_quic_wire:qstream()}, list(integer()), acr_quic_wire:qflow()) -> streampartres().
-open_peer_loop(Cl, Uni, From, To, Msd, Sm, Ns, Fl) ->
+% -spec open_peer_acc(boolean(), boolean(), integer(), integer(), integer(), #{integer() => acr_quic_wire:qstream()}, list(integer()), list(integer()), acr_quic_wire:qflow()) -> streampartres().
+open_peer_acc(Cl, Uni, From, To, Msd, Sm, Acc, Ns, Fl) ->
     case (From > To) of
         true ->
             make_streampartres(
                 -1,
                 "",
                 Sm,
-                Ns,
+                (Ns ++ lists:reverse(Acc)),
                 case al_truthy(Uni) of
                     true -> acr_quic_wire:qflow_with_peer_uni_count(Fl, al_wrap((To + 1)));
                     false -> acr_quic_wire:qflow_with_peer_bidi_count(Fl, al_wrap((To + 1)))
@@ -673,8 +681,14 @@ end)))),
                 end,
                 Msd
             ),
-            open_peer_loop(Cl, Uni, al_wrap((From + 1)), To, Msd, al_put(Sm, Sid, St), (Ns ++ [Sid]), Fl)
+            open_peer_acc(Cl, Uni, al_wrap((From + 1)), To, Msd, al_put(Sm, Sid, St), al_cons(Sid, Acc), Ns, Fl)
     end.
+
+%% Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+% local
+% -spec open_peer_loop(boolean(), boolean(), integer(), integer(), integer(), #{integer() => acr_quic_wire:qstream()}, list(integer()), acr_quic_wire:qflow()) -> streampartres().
+open_peer_loop(Cl, Uni, From, To, Msd, Sm, Ns, Fl) ->
+    open_peer_acc(Cl, Uni, From, To, Msd, Sm, nil, Ns, Fl).
 
 %% Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,
 %% enforcing direction/limits and opening implicit peer streams as required by RFC 9000 Section 3.2.

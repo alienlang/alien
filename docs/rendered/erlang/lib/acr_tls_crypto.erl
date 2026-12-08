@@ -41,19 +41,21 @@ ascii_lower_byte(C) ->
         false -> C
     end.
 
-%% XOR equal-length byte strings from end to front to produce a forward byte list.
+%% XOR equal-length byte strings into sb without secret-indexed table lookups.
 % local
-% -spec bytes_xor_loop(string(), string(), integer(), list(string())) -> string().
-bytes_xor_loop(A, B, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> bytes_xor_loop(A, B, al_wrap((I - 1)), al_cons(bytes_byte((al_at(A, I) bxor al_at(B, I))), Acc))
+% !unique: Sb: !strbuf
+% -spec bytes_xor_loop(string(), string(), integer(), integer(), strbuf()) -> string().
+bytes_xor_loop(A, B, I, N, Sb) ->
+    case (I >= N) of
+        true -> strbuf_to_str(Sb);
+        false -> bytes_xor_loop(A, B, al_wrap((I + 1)), N, strbuf_push_byte_bang(Sb, (al_at(A, I) bxor al_at(B, I))))
     end.
 
 %% XOR equal-length byte strings for the per-record nonce.
 % -spec bytes_xor(string(), string()) -> string().
 bytes_xor(A, B) ->
-    bytes_xor_loop(A, B, al_wrap((al_len(A) - 1)), nil).
+    N = al_len(A),
+    bytes_xor_loop(A, B, 0, N, strbuf_new(N)).
 
 %% Encode 16-bit big-endian.
 % -spec bytes_u16_be(integer()) -> string().
@@ -316,13 +318,14 @@ sha512_impl(Msg) ->
 sha384_impl(Msg) ->
     bytes_sha384(Msg).
 
-%% XOR every byte of s with the constant c.
+%% XOR every byte of s[0..n) with the constant c without secret-indexed table lookups.
 % local
-% -spec xor_const_bytes(string(), integer(), integer(), list(string())) -> string().
-xor_const_bytes(S, C, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> xor_const_bytes(S, C, al_wrap((I - 1)), al_cons(bytes_byte((al_at(S, I) bxor C)), Acc))
+% !unique: Sb: !strbuf
+% -spec xor_const_bytes(string(), integer(), integer(), integer(), strbuf()) -> string().
+xor_const_bytes(S, C, I, N, Sb) ->
+    case (I >= N) of
+        true -> strbuf_to_str(Sb);
+        false -> xor_const_bytes(S, C, al_wrap((I + 1)), N, strbuf_push_byte_bang(Sb, (al_at(S, I) bxor C)))
     end.
 
 %% RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
@@ -333,7 +336,7 @@ hmac_sha384_impl(Key, Msg) ->
         false -> Key
     end,
     Kb = (K ++ zero_bytes(al_wrap((128 - al_len(K))))),
-    sha384_impl((xor_const_bytes(Kb, 92, 127, nil) ++ sha384_impl((xor_const_bytes(Kb, 54, 127, nil) ++ Msg)))).
+    sha384_impl((xor_const_bytes(Kb, 92, 0, 128, strbuf_new(128)) ++ sha384_impl((xor_const_bytes(Kb, 54, 0, 128, strbuf_new(128)) ++ Msg)))).
 
 %% Expand Ed25519 secret: returns (cons scalar prefix).
 % -spec ed_expand_secret(string()) -> {string(), string()}.

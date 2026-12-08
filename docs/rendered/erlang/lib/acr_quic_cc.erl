@@ -510,19 +510,21 @@ peer_retire_below(Xs, Rhi, Kept, Rseqs) ->
     end.
 
 %% Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+%% Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
 %% Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
 % -spec cids_on_peer_new(qcids(), string(), integer(), integer(), string(), string()) -> {qcids(), {string(), list(integer())}}.
 cids_on_peer_new(Cs, CurDcid, Seq, Ret, Cid, Tok) ->
-    Rhi = acr_quic_wire:imax(qcids_retire_hi(Cs), Ret),
+    OldRhi = qcids_retire_hi(Cs),
+    Rhi = acr_quic_wire:imax(OldRhi, Ret),
     Aseq = qcids_active_seq(Cs),
-    case (Seq < Rhi) of
-        true ->
-            [Cs | al_cons(CurDcid, case (Seq =:= Aseq) of
+    case (Seq < OldRhi) of
+        true -> [Cs | [CurDcid]];
+        false -> case (Seq < Rhi) of
+            true -> [Cs | al_cons(CurDcid, case (Seq =:= Aseq) of
     true -> nil;
     false -> [Seq]
 end)];
-        false ->
-            Pr = peer_retire_below(qcids_peer(Cs), Rhi, nil, nil),
+            false -> Pr = peer_retire_below(qcids_peer(Cs), Rhi, nil, nil),
             Kept = al_car(Pr),
             Rseqs = al_cdr(Pr),
             Add = ((not (Seq =:= Aseq)) andalso
@@ -555,6 +557,7 @@ end)];
     qcids_ep_unreg(Cs)
 ) | al_cons(CurDcid, Rseqs)]
             end
+        end
     end.
 
 %% Pop the next unused spare peer CID for active migration (RFC 9000 Section 9.5), returning

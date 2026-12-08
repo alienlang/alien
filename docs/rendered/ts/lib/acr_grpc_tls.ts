@@ -143,20 +143,21 @@ export namespace acr_grpc_tls {
     return makeGrpctlsdir(al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), 0n, 0n);
   }
 
-  /** XOR the TLS static IV and padded sequence number, both exactly twelve bytes. */
+  /** XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups. */
   // local
-  function tlsNonceXor(iv: string, seq: string, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
+  /** @unique sb: !strbuf */
+  function tlsNonceXor(iv: string, seq: string, i: bigint, sb: Strbuf): string {
+    if ((i >= 12n)) {
+      return strbufToStr(sb);
     } else {
-      return tlsNonceXor(iv, seq, al_wrap((i - 1n)), cons(bytesByte((al_at(iv, i) ^ al_at(seq, i))), acc));
+      return tlsNonceXor(iv, seq, al_wrap((i + 1n)), strbufPushByteBang(sb, (al_at(iv, i) ^ al_at(seq, i))));
     }
   }
 
   /** Derive the nonce from the current direction's record sequence. */
   // local
   function tlsDirNonce(d: GrpcTlsDir): string {
-    return tlsNonceXor(grpctlsdirIv(d), (gc.u32Be(0n) + gc.u32Be(grpctlsdirSeqHi(d)) + gc.u32Be(grpctlsdirSeqLo(d))), 11n, null);
+    return tlsNonceXor(grpctlsdirIv(d), (gc.u32Be(0n) + gc.u32Be(grpctlsdirSeqHi(d)) + gc.u32Be(grpctlsdirSeqLo(d))), 0n, strbufNew(12n));
   }
 
   /** Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD. */

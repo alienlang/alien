@@ -92,17 +92,19 @@ def acr_tls_crypto__ascii_lower_byte(c: int) -> int:
     else:
         return c
 
-# XOR equal-length byte strings from end to front to produce a forward byte list.
+# XOR equal-length byte strings into sb without secret-indexed table lookups.
 # local
-def acr_tls_crypto__bytes_xor_loop(a: str, b: str, i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
+# !unique: sb: !strbuf
+def acr_tls_crypto__bytes_xor_loop(a: str, b: str, i: int, n: int, sb: Strbuf) -> str:
+    if (i >= n):
+        return strbuf_to_str(sb)
     else:
-        return acr_tls_crypto__bytes_xor_loop(a, b, al_wrap((i - 1)), cons(bytes_byte((al_at(a, i) ^ al_at(b, i))), acc))
+        return acr_tls_crypto__bytes_xor_loop(a, b, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(a, i) ^ al_at(b, i))))
 
 # XOR equal-length byte strings for the per-record nonce.
 def acr_tls_crypto__bytes_xor(a: str, b: str) -> str:
-    return acr_tls_crypto__bytes_xor_loop(a, b, al_wrap((al_len(a) - 1)), None)
+    n = al_len(a)
+    return acr_tls_crypto__bytes_xor_loop(a, b, 0, n, strbuf_new(n))
 
 # Encode 16-bit big-endian.
 def acr_tls_crypto__bytes_u16_be(v: int) -> str:
@@ -336,19 +338,20 @@ def acr_tls_crypto__sha512_impl(msg: str) -> str:
 def acr_tls_crypto__sha384_impl(msg: str) -> str:
     return bytes_sha384(msg)
 
-# XOR every byte of s with the constant c.
+# XOR every byte of s[0..n) with the constant c without secret-indexed table lookups.
 # local
-def acr_tls_crypto__xor_const_bytes(s: str, c: int, i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
+# !unique: sb: !strbuf
+def acr_tls_crypto__xor_const_bytes(s: str, c: int, i: int, n: int, sb: Strbuf) -> str:
+    if (i >= n):
+        return strbuf_to_str(sb)
     else:
-        return acr_tls_crypto__xor_const_bytes(s, c, al_wrap((i - 1)), cons(bytes_byte((al_at(s, i) ^ c)), acc))
+        return acr_tls_crypto__xor_const_bytes(s, c, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(s, i) ^ c)))
 
 # RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
 def acr_tls_crypto__hmac_sha384_impl(key: str, msg: str) -> str:
     k = (acr_tls_crypto__sha384_impl(key) if (al_len(key) > 128) else key)
     kb = (k + acr_tls_crypto__zero_bytes(al_wrap((128 - al_len(k)))))
-    return acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 92, 127, None) + acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 54, 127, None) + msg))))
+    return acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 92, 0, 128, strbuf_new(128)) + acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 54, 0, 128, strbuf_new(128)) + msg))))
 
 # Expand Ed25519 secret: returns (cons scalar prefix).
 def acr_tls_crypto__ed_expand_secret(seed: str) -> tuple[str, str]:

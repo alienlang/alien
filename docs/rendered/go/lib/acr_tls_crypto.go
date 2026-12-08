@@ -209,19 +209,21 @@ func asciiLowerByte(c int64) int64 {
 	}
 }
 
-// XOR equal-length byte strings from end to front to produce a forward byte list.
+// XOR equal-length byte strings into sb without secret-indexed table lookups.
 // local
-func bytesXorLoop(a string, b string, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
+// !unique: sb: !strbuf
+func bytesXorLoop(a string, b string, i int64, n int64, sb Strbuf) string {
+	if (i >= n) {
+		return strbufToStr(sb)
 	} else {
-		return bytesXorLoop(a, b, alWrap((i - 1)), alCons(bytesByte((alAt(a, i) ^ alAt(b, i))), acc))
+		return bytesXorLoop(a, b, alWrap((i + 1)), n, strbufPushByteBang(sb, (alAt(a, i) ^ alAt(b, i))))
 	}
 }
 
 // XOR equal-length byte strings for the per-record nonce.
 func bytesXor(a string, b string) string {
-	return bytesXorLoop(a, b, alWrap((alLen(a) - 1)), nil)
+	n := alLen(a)
+	return bytesXorLoop(a, b, 0, n, strbufNew(n))
 }
 
 // Encode 16-bit big-endian.
@@ -507,13 +509,14 @@ func sha384Impl(msg string) string {
 	return bytesSha384(msg)
 }
 
-// XOR every byte of s with the constant c.
+// XOR every byte of s[0..n) with the constant c without secret-indexed table lookups.
 // local
-func xorConstBytes(s string, c int64, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
+// !unique: sb: !strbuf
+func xorConstBytes(s string, c int64, i int64, n int64, sb Strbuf) string {
+	if (i >= n) {
+		return strbufToStr(sb)
 	} else {
-		return xorConstBytes(s, c, alWrap((i - 1)), alCons(bytesByte((alAt(s, i) ^ c)), acc))
+		return xorConstBytes(s, c, alWrap((i + 1)), n, strbufPushByteBang(sb, (alAt(s, i) ^ c)))
 	}
 }
 
@@ -521,7 +524,7 @@ func xorConstBytes(s string, c int64, i int64, acc []string) string {
 func hmacSha384Impl(key string, msg string) string {
 	k := func() any { if (alLen(key) > 128) { return sha384Impl(key) }; return key }()
 	kb := alCat(k, zeroBytes(alWrap((128 - alLen(k)))))
-	return sha384Impl(alCat(xorConstBytes(kb, 92, 127, nil), sha384Impl(alCat(xorConstBytes(kb, 54, 127, nil), msg))))
+	return sha384Impl(alCat(xorConstBytes(kb, 92, 0, 128, strbufNew(128)), sha384Impl(alCat(xorConstBytes(kb, 54, 0, 128, strbufNew(128)), msg))))
 }
 
 // Expand Ed25519 secret: returns (cons scalar prefix).

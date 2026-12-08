@@ -795,22 +795,22 @@ func takeRanges(rs []struct{ Head int64; Tail int64 }, n int64, acc []struct{ He
 	}
 }
 
-// Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+// Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 func rangesAddLoop(rs []struct{ Head int64; Tail int64 }, pn int64, prefix []struct{ Head int64; Tail int64 }) []struct{ Head int64; Tail int64 } {
 	if (rs == nil) {
 		return append(reverse(prefix), []any{alCons(pn, pn)})
 	} else {
 		hi := alHead(alHead(rs))
 		lo := alTail(alHead(rs))
-		if (pn > alWrap((hi + 1))) {
+		if ((pn > hi) && (alWrap((pn - hi)) > 1)) {
 			return append(reverse(prefix), alCons(alCons(pn, pn), rs))
-		} else if (pn == alWrap((hi + 1))) {
+		} else if ((pn > hi) && (alWrap((pn - hi)) == 1)) {
 			return append(reverse(prefix), alCons(alCons(pn, lo), alTail(rs)))
 		} else if (pn >= lo) {
 			return append(reverse(prefix), rs)
-		} else if (pn == alWrap((lo - 1))) {
+		} else if (alWrap((lo - pn)) == 1) {
 			rest := alTail(rs)
-			if ((!(rest == nil)) && (alHead(alHead(rest)) == alWrap((pn - 1)))) {
+			if ((!(rest == nil)) && (pn > alHead(alHead(rest))) && (alWrap((pn - alHead(alHead(rest)))) == 1)) {
 				return append(reverse(prefix), alCons(alCons(hi, alTail(alHead(rest))), alTail(rest)))
 			} else {
 				return append(reverse(prefix), alCons(alCons(hi, pn), rest))

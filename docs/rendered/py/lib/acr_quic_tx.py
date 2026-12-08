@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 8 structs | 9 effectful]
+# [Alien pure view (python) | 57 fns, 8 structs | 9 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -39,7 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_tx
 
-# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 import acr_net as net
 
@@ -218,6 +218,13 @@ def acr_quic_tx__ku_can_initiate(ku: AcrQuicTx__QKeyUp, largest_acked: int) -> b
         if al_truthy(qc.quic_secret_len_ok(acr_quic_tx__qkeyup_tx_sec(ku)))
         else None
     )
+
+# Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+def acr_quic_tx__ku_clear_prev(ku: AcrQuicTx__QKeyUp) -> AcrQuicTx__QKeyUp:
+    if al_num_eq(al_len(acr_quic_tx__qkeyup_prev_rx_key(ku)), 0):
+        return ku
+    else:
+        return acr_quic_tx__qkeyup_with_prev_rx_iv(acr_quic_tx__qkeyup_with_prev_rx_key(ku, ""), "")
 
 # Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
 # TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
@@ -542,15 +549,15 @@ class AcrQuicTx__StreamPartRes:
     new: list[int]
     flow: w.Qflow
 
-# Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+# Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
 # local
-def acr_quic_tx__open_peer_loop(cl: bool, uni: bool, from_: int, to: int, msd: int, sm: dict[int, w.Qstream], ns: list[int], fl: w.Qflow) -> AcrQuicTx__StreamPartRes:
+def acr_quic_tx__open_peer_acc(cl: bool, uni: bool, from_: int, to: int, msd: int, sm: dict[int, w.Qstream], acc: list[int], ns: list[int], fl: w.Qflow) -> AcrQuicTx__StreamPartRes:
     if (from_ > to):
         return acr_quic_tx__make_streampartres(
             -1,
             "",
             sm,
-            ns,
+            append(ns, reverse(acc)),
             (
                 w.qflow_with_peer_uni_count(fl, al_wrap((to + 1)))
                 if al_truthy(uni)
@@ -560,7 +567,12 @@ def acr_quic_tx__open_peer_loop(cl: bool, uni: bool, from_: int, to: int, msd: i
     else:
         sid = al_wrap((al_wrap((from_ * 4)) + al_wrap(((1 if al_truthy(cl) else 0) + (2 if al_truthy(uni) else 0)))))
         st = w.new_stream(sid, (0 if al_truthy(uni) else w.qflow_peer_sd_bl(fl)), msd)
-        return acr_quic_tx__open_peer_loop(cl, uni, al_wrap((from_ + 1)), to, msd, map_put(sm, sid, st), append(ns, [sid]), fl)
+        return acr_quic_tx__open_peer_acc(cl, uni, al_wrap((from_ + 1)), to, msd, map_put(sm, sid, st), cons(sid, acc), ns, fl)
+
+# Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+# local
+def acr_quic_tx__open_peer_loop(cl: bool, uni: bool, from_: int, to: int, msd: int, sm: dict[int, w.Qstream], ns: list[int], fl: w.Qflow) -> AcrQuicTx__StreamPartRes:
+    return acr_quic_tx__open_peer_acc(cl, uni, from_, to, msd, sm, None, ns, fl)
 
 # Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,
 # enforcing direction/limits and opening implicit peer streams as required by RFC 9000 Section 3.2.

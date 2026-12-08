@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 212 fns, 16 structs | 72 effectful]
+// [Alien pure view (js) | 216 fns, 16 structs | 72 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -980,7 +980,7 @@ class AcrQuic__QPend {
  * queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
  */
 class AcrQuic__QConn {
-  constructor(client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, newStreams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, lastRx, errCode, errReason, peerCode, localCode, closeReq, closeCode, closeReason, closeDgram, closeResends, closeDue, linger, discard, announced, born, rxBytes, txBytes, validated, pathResps, path, cids, rd, ku, gso, appGoaway) {
+  constructor(client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, newStreams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, lastRx, errCode, errReason, peerCode, localCode, closeReq, closeCode, closeReason, closeDgram, closeResends, closeDue, linger, discard, announced, born, rxBytes, txBytes, validated, pathResps, path, cids, rd, ku, kuPrevExp, gso, appGoaway) {
     this.client = client;
     this.fd = fd;
     this.ip = ip;
@@ -1028,6 +1028,7 @@ class AcrQuic__QConn {
     this.cids = cids;
     this.rd = rd;
     this.ku = ku;
+    this.kuPrevExp = kuPrevExp;
     this.gso = gso;
     this.appGoaway = appGoaway;
     Object.freeze(this);
@@ -1135,6 +1136,7 @@ function acr_quic__newConn(client, fd, ip, port, dcid, scid, odcid, cfg, seed, n
     qcc.cidsInit(scid),
     rd,
     qtx.kuEmpty(),
+    -1n,
     qtx.makeQgso(true, null, 0n, 0n),
     -1n
   );
@@ -1895,6 +1897,23 @@ function acr_quic__countPathResps(fs, acc) {
   }
 }
 
+/** Count queued RETIRE_CONNECTION_ID frames in pending space 2. */
+// local
+/** @param {readonly AcrQuic__QFrame[]} fs @param {bigint} acc @returns {bigint} */
+function acr_quic__countRetires(fs, acc) {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    return acr_quic__countRetires(tail(fs), (() => {
+      const __xar_m = head(fs);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuic__FRetireConnId")) {
+        return al_wrap((acc + 1n));
+      }
+      return acc;
+    })());
+  }
+}
+
 /** Queue RETIRE_CONNECTION_ID frames for sequence numbers retired by retire_prior_to. */
 // local
 /** @param {AcrQuic__QConn} c @param {readonly bigint[]} seqs @returns {AcrQuic__QConn} */
@@ -1906,7 +1925,7 @@ function acr_quic__queueRetires(c, seqs) {
   }
 }
 
-/** Validate and apply a peer NEW_CONNECTION_ID frame (RFC 9000 Section 19.15). */
+/** Validate and apply a peer NEW_CONNECTION_ID frame (RFC 9000 Section 19.15), capping queued retires at 8. */
 // local
 /** @param {AcrQuic__QConn} c @param {bigint} seq @param {bigint} ret @param {string} cid @param {string} tok @returns {AcrQuic__QConn} */
 function acr_quic__onNewConnId(c, seq, ret, cid, tok) {
@@ -1919,8 +1938,13 @@ function acr_quic__onNewConnId(c, seq, ret, cid, tok) {
     return acr_quic__fail(c, 7n, "invalid NEW_CONNECTION_ID");
   } else {
     const r = qcc.cidsOnPeerNew(acr_quic__qconnCids(c), acr_quic__qconnDcid(c), seq, ret, cid, tok);
+    const rseqs = tail(tail(r));
     const c1 = acr_quic__qconnWithDcid(acr_quic__qconnWithCids(c, head(r)), head(tail(r)));
-    return acr_quic__queueRetires(c1, tail(tail(r)));
+    if ((al_wrap((acr_quic__countRetires(acr_quic__qspacePending(acr_quic__qconnSp2(c1)), 0n) + al_len(rseqs))) > 8n)) {
+      return acr_quic__fail(c1, 9n, "CONNECTION_ID_LIMIT_ERROR");
+    } else {
+      return acr_quic__queueRetires(c1, rseqs);
+    }
   }
 }
 
@@ -2160,10 +2184,22 @@ function acr_quic__rotateTxKeys(c) {
   return acr_quic__qconnWithKu(acr_quic__cset(c, 2n, acr_quic__qspaceWithTx(sp, ntx)), head(r));
 }
 
+/** Clear expired previous-phase 1-RTT receive keys once the 3-PTO window elapses (RFC 9001 Section 6.5). */
+// local
+/** @param {AcrQuic__QConn} c @param {bigint} now @returns {AcrQuic__QConn} */
+function acr_quic__expirePrevKu(c, now) {
+  const exp = acr_quic__qconnKuPrevExp(c);
+  if (((exp >= 0n) && (now >= exp))) {
+    return acr_quic__qconnWithKuPrevExp(acr_quic__qconnWithKu(c, qtx.kuClearPrev(acr_quic__qconnKu(c))), -1n);
+  } else {
+    return c;
+  }
+}
+
 /** Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks. */
 // local
-/** @param {AcrQuic__QConn} c @param {AcrQuic__QSpace} sp @param {AcrQuic__QKeys} rx @param {qtx.Kuopenres} res @param {bigint} st @param {qtx.Qkeyup} ku2 @returns {AcrQuic__QConn} */
-function acr_quic__commit1rttKu(c, sp, rx, res, st, ku2) {
+/** @param {AcrQuic__QConn} c @param {AcrQuic__QSpace} sp @param {AcrQuic__QKeys} rx @param {qtx.Kuopenres} res @param {bigint} st @param {qtx.Qkeyup} ku2 @param {bigint} now @returns {AcrQuic__QConn} */
+function acr_quic__commit1rttKu(c, sp, rx, res, st, ku2, now) {
   if ((st === 1n)) {
     if ((qtx.qkeyupFirstRxPn(ku2) === qtx.qkeyupFirstRxPn(acr_quic__qconnKu(c)))) {
       return c;
@@ -2172,7 +2208,11 @@ function acr_quic__commit1rttKu(c, sp, rx, res, st, ku2) {
     }
   } else {
     const nrx = acr_quic__makeQkeys(qtx.kuopenresRxKey(res), qtx.kuopenresRxIv(res), acr_quic__qkeysHp(rx));
-    const c1 = acr_quic__qconnWithKu(acr_quic__cset(c, 2n, acr_quic__qspaceWithRx(sp, nrx)), ku2);
+    const exp = al_wrap((now + al_wrap((3n * qtx.ptoDeadlineVal(0n, true, acr_quic__qconnCc(c), 2n)))));
+    const c1 = acr_quic__qconnWithKuPrevExp(
+      acr_quic__qconnWithKu(acr_quic__cset(c, 2n, acr_quic__qspaceWithRx(sp, nrx)), ku2),
+      exp
+    );
     if (al_truthy(qtx.kuopenresRotateTx(res))) {
       return acr_quic__rotateTxKeys(c1);
     } else {
@@ -2194,12 +2234,13 @@ function acr_quic__openFailed(c, ku2) {
 }
 
 /**
- * Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4 delayed prev-phase keys,
+ * Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
  * and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
  */
 // local
-/** @param {AcrQuic__QConn} c @param {string} pkt @param {AcrQuic__QHdr} h @param {bigint} now @returns {AcrQuic__QConn} */
-function acr_quic__on1rttPacket(c, pkt, h, now) {
+/** @param {AcrQuic__QConn} c0 @param {string} pkt @param {AcrQuic__QHdr} h @param {bigint} now @returns {AcrQuic__QConn} */
+function acr_quic__on1rttPacket(c0, pkt, h, now) {
+  const c = acr_quic__expirePrevKu(c0, now);
   const sp = acr_quic__qconnSp2(c);
   const rx = acr_quic__qspaceRx(sp);
   const res = qtx.kuUnprotect1rtt(
@@ -2225,7 +2266,18 @@ function acr_quic__on1rttPacket(c, pkt, h, now) {
     al_truthy(acr_quic__quicPnWindowDup(acr_quic__qspaceRxRanges(sp), acr_quic__qspaceRxFloor(sp), qtx.kuopenresPn(res))))) {
     return c;
   } else {
-    return acr_quic__acceptPacket(acr_quic__commit1rttKu(c, sp, rx, res, st, ku2), 2n, h, acr_quic__makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res)), now);
+    return acr_quic__acceptPacket(acr_quic__commit1rttKu(c, sp, rx, res, st, ku2, now), 2n, h, acr_quic__makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res)), now);
+  }
+}
+
+/** Total bytes currently held in pre-authentication early 1-RTT packet buffer. */
+// local
+/** @param {readonly string[]} xs @param {bigint} acc @returns {bigint} */
+function acr_quic__listByteSum(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return acr_quic__listByteSum(tail(xs), al_wrap((acc + al_len(head(xs)))));
   }
 }
 
@@ -2252,7 +2304,9 @@ function acr_quic__onPacket(c, pkt, h, now) {
   } else {
     const sp = acr_quic__cspace(c, i);
     if (((i === 2n) && (!al_truthy(acr_quic__qconnClient(c))) && (acr_quic__qconnState(c) === 0n))) {
-      if ((al_len(acr_quic__qconnEarly(c)) < 16n)) {
+      if (((al_len(acr_quic__qconnEarly(c)) < 16n) &&
+        (al_len(pkt) <= 1500n) &&
+        (al_wrap((acr_quic__listByteSum(acr_quic__qconnEarly(c), 0n) + al_len(pkt))) <= 16384n))) {
         return acr_quic__qconnWithEarly(c, append(acr_quic__qconnEarly(c), [pkt]));
       } else {
         return c;
@@ -2364,11 +2418,12 @@ function acr_quic__onMigDgram(c, d, ip, port, now) {
       (!al_truthy(acr_quic__keysOk(acr_quic__qspaceRx(acr_quic__qconnSp2(c))))))) {
       return c;
     } else {
-      const sp2 = acr_quic__qconnSp2(c);
+      const cEx = acr_quic__expirePrevKu(c, now);
+      const sp2 = acr_quic__qconnSp2(cEx);
       const rx = acr_quic__qspaceRx(sp2);
       const res = qtx.kuUnprotect1rtt(
-        acr_quic__qconnKu(c),
-        qhsCipher(acr_quic__qconnHs(c)),
+        acr_quic__qconnKu(cEx),
+        qhsCipher(acr_quic__qconnHs(cEx)),
         d,
         acr_quic__qhdrPnoff(h),
         acr_quic__qhdrEnd(h),
@@ -2380,22 +2435,22 @@ function acr_quic__onMigDgram(c, d, ip, port, now) {
       const st = qtx.kuopenresStatus(res);
       const ku2 = qtx.kuopenresKu(res);
       if ((st === 0n)) {
-        return acr_quic__openFailed(c, ku2);
+        return acr_quic__openFailed(cEx, ku2);
       } else if (al_truthy(reservedSet(null, qtx.kuopenresB0(res)))) {
         if ((st === 2n)) {
-          return acr_quic__fail(c, 10n, "reserved header bits set");
+          return acr_quic__fail(cEx, 10n, "reserved header bits set");
         } else {
-          return c;
+          return cEx;
         }
       } else if (al_truthy(acr_quic__quicPnWindowDup(acr_quic__qspaceRxRanges(sp2), acr_quic__qspaceRxFloor(sp2), qtx.kuopenresPn(res)))) {
-        return c;
+        return cEx;
       } else {
         const up = acr_quic__makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res));
         const fs = acr_quic__quicDecodeFrames(acr_quic__qpacketPayload(up));
         if ((fs === null)) {
-          return c;
+          return cEx;
         } else {
-          const c0 = acr_quic__commit1rttKu(c, sp2, rx, res, st, ku2);
+          const c0 = acr_quic__commit1rttKu(cEx, sp2, rx, res, st, ku2, now);
           const sp2b = acr_quic__qconnSp2(c0);
           const p0 = acr_quic__qconnPath(c0);
           if ((al_equal(ip, qcc.qpathIp(p0)) &&
@@ -2415,23 +2470,32 @@ function acr_quic__onMigDgram(c, d, ip, port, now) {
                 ? [AcrQuic__FPathResponse(rchal), AcrQuic__FPathChallenge(qcc.qpathChallenge(p1))]
                 : [AcrQuic__FPathChallenge(qcc.qpathChallenge(p1))]
             );
+            const kuM = acr_quic__qconnKu(c0);
+            const canSeal = al_bool((qtx.qkeyupTxPkts(kuM) < al_wrap((qtx.qkeyupConfLimit(kuM) - 1n))));
             const pn = acr_quic__qspaceNextPn(sp2b);
             const tx = acr_quic__qspaceTx(sp2b);
-            const pr = qtx.migFinishProbe(
-              p1,
-              qhsCipher(acr_quic__qconnHs(c0)),
-              qtx.qkeyupTxPhase(acr_quic__qconnKu(c0)),
-              acr_quic__qconnDcid(c0),
-              pn,
-              acr_quic__qspaceLargestAcked(sp2b),
-              acr_quic__quicEncodeFrames(pfs),
-              acr_quic__qkeysKey(tx),
-              acr_quic__qkeysIv(tx),
-              acr_quic__qkeysHp(tx)
+            const pr = (
+              al_truthy(canSeal)
+                ? qtx.migFinishProbe(
+                  p1,
+                  qhsCipher(acr_quic__qconnHs(c0)),
+                  qtx.qkeyupTxPhase(kuM),
+                  acr_quic__qconnDcid(c0),
+                  pn,
+                  acr_quic__qspaceLargestAcked(sp2b),
+                  acr_quic__quicEncodeFrames(pfs),
+                  acr_quic__qkeysKey(tx),
+                  acr_quic__qkeysIv(tx),
+                  acr_quic__qkeysHp(tx)
+                )
+                : cons(p1, null)
             );
             const c1 = (
               al_truthy(tail(pr))
-                ? acr_quic__cset(c0, 2n, acr_quic__qspaceWithNextPn(sp2b, al_wrap((pn + 1n))))
+                ? acr_quic__qconnWithKu(
+                  acr_quic__cset(c0, 2n, acr_quic__qspaceWithNextPn(sp2b, al_wrap((pn + 1n)))),
+                  qtx.kuIncTxPkts(kuM)
+                )
                 : c0
             );
             return acr_quic__acceptPacket(acr_quic__qconnWithPath(c1, head(pr)), 2n, h, up, now);
@@ -2852,13 +2916,16 @@ function acr_quic__hasPathFrame(fs) {
   }
 }
 
-/** Protect frames as the next packet of space i and return (updated-conn . wire-packet-or-empty-if-dropped). */
+/**
+ * Protect frames as the next packet of space i (reserving 1 packet for terminal close at conf-limit - 1)
+ * and flag client Initial discard upon sending the first Handshake packet (RFC 9001 Section 4.9.1).
+ */
 // local
 /** @param {AcrQuic__QConn} c0 @param {bigint} i @param {readonly AcrQuic__QFrame[]} fs @param {bigint} now @returns {[AcrQuic__QConn, string]} */
 function acr_quic__buildPacket(c0, i, fs, now) {
   const ku0 = acr_quic__qconnKu(c0);
   const c = (
-    ((i === 2n) && (qtx.qkeyupTxPkts(ku0) >= qtx.qkeyupConfLimit(ku0)))
+    ((i === 2n) && (qtx.qkeyupTxPkts(ku0) >= al_wrap((qtx.qkeyupConfLimit(ku0) - 1n))))
       ? (
         al_truthy(qtx.kuCanInitiate(ku0, acr_quic__qspaceLargestAcked(acr_quic__qconnSp2(c0))))
           ? acr_quic__rotateTxKeys(c0)
@@ -2920,8 +2987,15 @@ function acr_quic__buildPacket(c0, i, fs, now) {
       al_wrap((qcntDropped(cnt) + (al_truthy(drop) ? 1n : 0n)))
     );
     const c1 = ((i === 2n) ? acr_quic__qconnWithKu(c, qtx.kuIncTxPkts(acr_quic__qconnKu(c))) : c);
+    const c2 = (
+      (al_truthy(acr_quic__qconnClient(c1)) &&
+        (i === 1n) &&
+        al_truthy(acr_quic__keysOk(acr_quic__qspaceTx(acr_quic__qconnSp0(c1)))))
+        ? acr_quic__qconnWithDiscard(c1, (acr_quic__qconnDiscard(c1) | 1n))
+        : c1
+    );
     return cons(
-      acr_quic__addTx(acr_quic__qconnWithCnt(acr_quic__qconnWithCc(acr_quic__cset(c1, i, sp2), cc2), cnt2), al_len(pkt)),
+      acr_quic__addTx(acr_quic__qconnWithCnt(acr_quic__qconnWithCc(acr_quic__cset(c2, i, sp2), cc2), cnt2), al_len(pkt)),
       (al_truthy(drop) ? "" : pkt)
     );
   }
@@ -3045,10 +3119,7 @@ function acr_quic__closeSpace(c) {
   );
 }
 
-/**
- * Send CONNECTION_CLOSE immediately and enter the closing state; application errors are sent as
- * APPLICATION_ERROR (0x0c) outside 1-RTT (RFC 9000 Section 10.2.3).
- */
+/** Send CONNECTION_CLOSE immediately and enter the closing state, enforcing the 1-RTT AEAD send budget. */
 // local
 /** @param {AcrQuic__QConn} c @param {boolean} app @param {bigint} code @param {string} reason @param {bigint} now @caps !io @returns {AcrQuic__QConn} */
 function acr_quic__localClose(c, app, code, reason, now) {
@@ -3060,19 +3131,25 @@ function acr_quic__localClose(c, app, code, reason, now) {
   );
   const sp = ((i < 0n) ? acr_quic__cspace(c, 0n) : acr_quic__cspace(c, i));
   const tx = acr_quic__qspaceTx(sp);
-  const pkt = qtx.protectSpacePkt(
-    i,
-    qhsCipher(acr_quic__qconnHs(c)),
-    qtx.qkeyupTxPhase(acr_quic__qconnKu(c)),
-    acr_quic__qconnDcid(c),
-    acr_quic__qconnScid(c),
-    acr_quic__qspaceNextPn(sp),
-    acr_quic__qspaceLargestAcked(sp),
-    acr_quic__quicEncodeFrame(f),
-    acr_quic__qkeysKey(tx),
-    acr_quic__qkeysIv(tx),
-    acr_quic__qkeysHp(tx),
-    null
+  const ku = acr_quic__qconnKu(c);
+  const inBudget = (al_bool((!(i === 2n))) || al_bool((qtx.qkeyupTxPkts(ku) < qtx.qkeyupConfLimit(ku))));
+  const pkt = (
+    al_truthy(inBudget)
+      ? qtx.protectSpacePkt(
+        i,
+        qhsCipher(acr_quic__qconnHs(c)),
+        qtx.qkeyupTxPhase(ku),
+        acr_quic__qconnDcid(c),
+        acr_quic__qconnScid(c),
+        acr_quic__qspaceNextPn(sp),
+        acr_quic__qspaceLargestAcked(sp),
+        acr_quic__quicEncodeFrame(f),
+        acr_quic__qkeysKey(tx),
+        acr_quic__qkeysIv(tx),
+        acr_quic__qkeysHp(tx),
+        null
+      )
+      : ""
   );
   const sendable = ((al_len(pkt) > 0n) ? acr_quic__ampOk(c, al_len(pkt)) : null);
   const _s = (
@@ -3080,8 +3157,9 @@ function acr_quic__localClose(c, app, code, reason, now) {
       ? acr_net.acrUdpSendToOpt(acr_quic__qconnFd(c), acr_quic__qconnIp(c), acr_quic__qconnPort(c), pkt, 0n)
       : null
   );
+  const c1 = (((i === 2n) && (al_len(pkt) > 0n)) ? acr_quic__qconnWithKu(c, qtx.kuIncTxPkts(ku)) : c);
   return acr_quic__addTx(acr_quic__qconnWithLocalCode(
-    acr_quic__qconnWithCloseDgram(acr_quic__qconnWithState(c, 2n), pkt),
+    acr_quic__qconnWithCloseDgram(acr_quic__qconnWithState(c1, 2n), pkt),
     code
   ), (al_truthy(sendable) ? al_len(pkt) : 0n));
 }
@@ -3393,14 +3471,15 @@ function acr_quic__nextDeadline(c) {
   );
 }
 
-/** Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout. */
+/** Timer expiry: time-threshold losses, PTO probes, prev-phase key expiry, idle and server handshake timeouts. */
 // local
 /** @param {AcrQuic__QConn} c @param {bigint} now @returns {AcrQuic__QConn} */
 function acr_quic__onTimer(c, now) {
   if ((acr_quic__qconnState(c) >= 2n)) {
     return c;
   } else {
-    const c1 = acr_quic__detectLoss(acr_quic__detectLoss(acr_quic__detectLoss(c, 0n, now), 1n, now), 2n, now);
+    const c0 = acr_quic__expirePrevKu(c, now);
+    const c1 = acr_quic__detectLoss(acr_quic__detectLoss(acr_quic__detectLoss(c0, 0n, now), 1n, now), 2n, now);
     const pto = acr_quic__ptoAny(c1);
     const c2 = (((pto >= 0n) && (pto <= now)) ? acr_quic__onPto(c1) : c1);
     if (al_truthy(qtx.connIdleExpired(
@@ -3800,6 +3879,27 @@ function acr_quic__connLoop(c) {
   }
 }
 
+/** Enforce absolute handshake deadline even during continuous datagram traffic. */
+// local
+/** @param {AcrQuic__QConn} c @param {bigint} now @returns {AcrQuic__QConn} */
+function acr_quic__checkHsDeadline(c, now) {
+  if (((!al_truthy(acr_quic__qconnClient(c))) &&
+    (acr_quic__qconnState(c) === 0n) &&
+    al_truthy(qtx.connIdleExpired(
+      now,
+      acr_quic__qconnLastRx(c),
+      acr_quic__quicconfigIdleMs(acr_quic__qconnCfg(c)),
+      null,
+      0n,
+      acr_quic__qconnBorn(c),
+      acr_quic__hsTimeoutNs(c)
+    )))) {
+    return acr_quic__qconnWithState(c, 3n);
+  } else {
+    return c;
+  }
+}
+
 /** Dispatch one connection command or network datagram, preserving the per-stream send order. */
 // local
 /** @param {AcrQuic__QConn} c @param {AcrQuic__QMsg} msg @caps (!io !actors) @returns {string} */
@@ -3809,11 +3909,13 @@ function acr_quic__connOnMsg(c, msg) {
     const d = __xar_m.data;
     const ip = __xar_m.ip;
     const port = __xar_m.port;
-    return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgram(c, d, ip, port, sysTimeNs()), 0n));
+    const now = sysTimeNs();
+    return acr_quic__connStep(acr_quic__checkHsDeadline(acr_quic__drainDgrams(acr_quic__onDgram(c, d, ip, port, now), 0n), now));
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgrams")) {
     const ds = __xar_m.items;
-    return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgrams(c, ds, sysTimeNs()), 0n));
+    const now = sysTimeNs();
+    return acr_quic__connStep(acr_quic__checkHsDeadline(acr_quic__drainDgrams(acr_quic__onDgrams(c, ds, now), 0n), now));
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpen")) {
     const reply = __xar_m.reply;
@@ -4078,7 +4180,7 @@ class AcrQuic__QEp {
   }
 }
 
-/** True when any frame is a CRYPTO frame. */
+/** True when any frame is a non-empty CRYPTO frame. */
 // local
 /** @param {readonly AcrQuic__QFrame[]} fs @returns {boolean} */
 function acr_quic__hasCrypto(fs) {
@@ -4087,7 +4189,12 @@ function acr_quic__hasCrypto(fs) {
   } else {
     const __xar_m = head(fs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuic__FCrypto")) {
-      return true;
+      const d = __xar_m.data;
+      if ((al_len(d) > 0n)) {
+        return true;
+      } else {
+        return acr_quic__hasCrypto(tail(fs));
+      }
     }
     return acr_quic__hasCrypto(tail(fs));
   }
