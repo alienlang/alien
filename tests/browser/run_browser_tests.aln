@@ -3,7 +3,7 @@
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, 28 contracts)
 ;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 28 theorems, 0 sorry)
 ;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 292 theorems, 0 sorry -> 320 total theorems, 0 sorry)
-;;;   4. 527 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
+;;;   4. 543 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
 ;;;   5. 5,000,000-trial (5.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
@@ -23,6 +23,11 @@
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln [--require-lean]
 
 (import sh :as sh)
+
+;; Assertion total test_browser_security.aln prints on success. Gate 4 fails when the suite's total moves
+;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
+;; are updated with it instead of drifting.
+(def- TSEC-ASSERTIONS () -> i64 543)
 
 ;; Run one shell gate and print its verdict; returns 1 on failure, 0 on success.
 (def- run-cmd ((label str) (cmd str)) -> i64 (!io !exec)
@@ -53,9 +58,11 @@
          (f2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 292 theorems, 0 sorry -> 320 total >= 315, 0 sorry)"
                "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 292"
                require-lean))
-         (f3 (run-cmd "4. Adversarial security & V8.1 suite (527 assertions) + regression guards (test_browser_security/regress/r106/net_live.aln)"
+         (f3 (run-cmd (cat "4. Adversarial security & V8.1 suite (" (str (TSEC-ASSERTIONS))
+                           " assertions) + regression guards (test_browser_security/regress/r106/net_live.aln)")
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
-                    tmp "/tsec --call main && "
+                    "out=$(" tmp "/tsec --call main) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF '"
+                    (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     tmp "/treg --call main && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
