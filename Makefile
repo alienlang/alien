@@ -932,30 +932,34 @@ test-ml-cpu: build/alien-compiler build/alien build/alien-run
 # Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
 # the host. Every unit builds with contraction and fast math off (mandatory: Clang's -ffp-contract=fast
 # overrides the in-file pragmas); the FP-environment unit adds -frounding-math, which wasm32 rejects. AArch64
-# hosts pin baseline ARMv8-A, and Apple clang also needs -mcpu=generic because its driver keeps the Apple CPU,
-# with DotProd, when only -march is given (Section 7.1).
+# hosts pin baseline ARMv8-A, and ARMv8.2-A plus DotProd for the DotProd tier unit only; Apple clang also needs
+# -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
 MLM_ISA :=
+MLM_ISA_DOTPROD :=
 ifeq ($(HOST_ARCH),aarch64)
 MLM_ISA := -march=armv8-a
+MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod
 endif
 ifeq ($(HOST_ARCH),arm64)
 MLM_ISA := -mcpu=generic -march=armv8-a
+MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 endif
-MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror $(MLM_ISA)
-MLM_UNITS := ampk_tier_scalar ampk_tiers
+MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror
+MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
 .PHONY: ml-mobile-runtime test-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
-$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
+$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
 	mkdir -p $(MLM_BUILD)
-	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
-	$(CC) $(MLM_CFLAGS) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
+	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
 	rm -f $@
-	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_fenv.o
+	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_fenv.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits). MLM_TEST_ARGS=--fast
