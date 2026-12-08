@@ -93,6 +93,8 @@
 (def- acr-jobs ((root str)) -> (list web-job)
   (list (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 180)
         (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 180)
+        (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job-opt root "w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
         (acr-job root "acr_web_test" "main" "42")
         (acr-job root "proxy_unified_test" "main" "PASS proxy_unified_test")
         (acr-job root "w7_compress_acr_test" "main" "PASS w7_compress_acr_test")

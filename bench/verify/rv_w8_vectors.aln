@@ -1,0 +1,458 @@
+;;; bench/verify/rv_w8_vectors.aln -- Pure Wave 8 Lean 4 vector renderer, region checker & structural scanner
+;;; Single source of truth translating `tests/web/w8_vectors.sexp` into the marked generated
+;;; section of `bench/verify/web/AlienWebWave8Safety.lean`, plus pure comment-stripping and
+;;; declaration/axiom-audit scanning helpers for `bench/verify/rv_pins.aln`. Pure (--caps none).
+
+(module rv_w8_vectors
+  (import str :as s)
+  (export FILE-MARKER BEGIN-MARKER END-MARKER
+          normalize-lf
+          extract-w8-region
+          render-w8-vectors
+          splice-w8-vectors
+          check-w8-vectors-region
+          scan-w8-structure)
+
+  ;; Canonical first-line file marker for AlienWebWave8Safety.lean (§8.1).
+  (def FILE-MARKER () -> str "-- ALIEN-WAVE8-SAFETY-FILE v1")
+
+  ;; Canonical start marker delimiting the generated vector region in AlienWebWave8Safety.lean.
+  (def BEGIN-MARKER () -> str "-- BEGIN GENERATED W8 VECTORS")
+
+  ;; Canonical end marker delimiting the generated vector region in AlienWebWave8Safety.lean.
+  (def END-MARKER () -> str "-- END GENERATED W8 VECTORS")
+
+  ;; Scan txt[pos..n) for "\r\n" pairs and collect chunks with CRLF normalized to LF.
+  (def- normalize-lf-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+    (let ((hit (string-find txt "\r\n" pos)))
+      (if (fx< hit 0)
+        (bytes-concat (reverse (cons (sub txt pos n) acc)))
+        (normalize-lf-loop txt (fx+ hit 2) n (cons "\n" (cons (sub txt pos hit) acc))))))
+
+  ;; Normalize CRLF ("\r\n") line endings to LF ("\n") without altering other bytes.
+  (def normalize-lf ((txt str)) -> str
+    (normalize-lf-loop txt 0 (len txt) nil))
+
+  ;; Return the list of 0-based line indices where a line equals target exactly.
+  (def- find-exact-lines-loop (lines target idx acc)
+    (if (null lines)
+      (reverse acc)
+      (find-exact-lines-loop (cdr lines) target (fx+ idx 1)
+                             (if (equal (car lines) target) (cons idx acc) acc))))
+
+  ;; Collect lines[lo..hi) in order.
+  (def- slice-lines-loop (lines idx lo hi acc)
+    (cond
+      ((or (null lines) (fx>= idx hi)) (reverse acc))
+      ((fx>= idx lo) (slice-lines-loop (cdr lines) (fx+ idx 1) lo hi (cons (car lines) acc)))
+      (t (slice-lines-loop (cdr lines) (fx+ idx 1) lo hi acc))))
+
+  ;; Return t iff every trailing element of lines is an empty string.
+  (def- only-empty-lines-p (lines)
+    (cond
+      ((null lines) t)
+      ((fx= (len (car lines)) 0) (only-empty-lines-p (cdr lines)))
+      (t nil)))
+
+  ;; Split a normalized Lean file into #(prefix-with-lf body-with-lf) around the W8 vector markers.
+  (def extract-w8-region ((raw str))
+    (let* ((norm (normalize-lf raw))
+           (lines (s/split-lines norm))
+           (b-idxs (find-exact-lines-loop lines (BEGIN-MARKER) 0 nil))
+           (e-idxs (find-exact-lines-loop lines (END-MARKER) 0 nil)))
+      (cond
+        ((not (fx= (length b-idxs) 1))
+         (cons 'err (cat "generated-region marker error: expected 1 '" (BEGIN-MARKER) "', found " (str (length b-idxs)))))
+        ((not (fx= (length e-idxs) 1))
+         (cons 'err (cat "generated-region marker error: expected 1 '" (END-MARKER) "', found " (str (length e-idxs)))))
+        (t
+         (let* ((bi (car b-idxs))
+                (ei (car e-idxs))
+                (after (slice-lines-loop lines 0 (fx+ ei 1) (length lines) nil)))
+           (cond
+             ((fx>= bi ei)
+              (cons 'err "generated-region marker error: BEGIN must precede END"))
+             ((not (only-empty-lines-p after))
+              (cons 'err "generated-region marker error: unexpected content after END marker"))
+             ((fx> (length after) 1)
+              (cons 'err "generated-region marker error: extra trailing blank line(s) after END marker"))
+             (t
+              (let* ((pre-lines (slice-lines-loop lines 0 0 bi nil))
+                     (body-lines (slice-lines-loop lines 0 (fx+ bi 1) ei nil))
+                     (prefix (if (null pre-lines) "" (cat (string-join pre-lines "\n") "\n")))
+                     (body (if (null body-lines) "" (cat (string-join body-lines "\n") "\n"))))
+                (cons 'ok (vec prefix body))))))))))
+
+  ;; ---- Lean 4 literal printers ----
+
+  ;; Render byte at s[i] as a Lean 4 Char literal for explicit `List Char` emission.
+  (def- lean-char-lit ((s str) (i i64)) -> str
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 39) "'\\''")
+        ((fx= c 92) "'\\\\'")
+        ((fx= c 10) "'\\n'")
+        ((fx= c 13) "'\\r'")
+        ((fx= c 9) "'\\t'")
+        ((and (fx>= c 32) (fx<= c 126)) (cat "'" (sub s i (fx+ i 1)) "'"))
+        (t (cat "(Char.ofNat " (str c) ")")))))
+
+  ;; Collect Lean Char literals for s[i..n).
+  (def- tok-chars-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (tok-chars-loop s (fx+ i 1) n (cons (lean-char-lit s i) acc))))
+
+  ;; Emit an explicit Lean `List Char` token literal (`['a', 'b']`).
+  (def- emit-tok ((s str)) -> str
+    (cat "[" (string-join (tok-chars-loop s 0 (len s) nil) ", ") "]"))
+
+  ;; Emit a Lean String literal with backslash and double-quote escaping.
+  (def- emit-str-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (cat "\"" (bytes-concat (reverse acc)) "\"")
+      (let ((c (byte s i)))
+        (emit-str-loop s (fx+ i 1) n
+          (cons (cond
+                  ((fx= c 34) "\\\"")
+                  ((fx= c 92) "\\\\")
+                  (t (sub s i (fx+ i 1))))
+                acc)))))
+
+  ;; Emit a Lean Bool literal.
+  (def- emit-bool (v) -> str (if v "true" "false"))
+
+  ;; Emit a list of string tokens as a Lean `List (List Char)`.
+  (def- emit-tok-list (xs acc)
+    (cond
+      ((null xs) (cons 'ok (cat "[" (string-join (reverse acc) ", ") "]")))
+      ((stringp (car xs))
+       (emit-tok-list (cdr xs) (cons (emit-tok (car xs)) acc)))
+      (t (cons 'err "expected string in token list"))))
+
+  ;; Namespace prefix shortcut for VectorHelpers.
+  (def- ns-vh () -> str "AlienWebWave8Safety.VectorHelpers.")
+
+  ;; Render a W8-M1 Tag symbol.
+  (def- emit-tag (sym)
+    (let ((p "AlienWebWave8Safety.LivePatchSafety.Tag."))
+      (cond
+        ((member sym (list 'div 'span 'p 'a 'img 'ul 'ol 'li 'table 'thead 'tbody 'tfoot
+                           'tr 'td 'th 'select 'option 'optgroup 'form 'input 'textarea 'button
+                           'label 'h1 'h2 'em 'strong 'figure 'figcaption 'sec 'article
+                           'script 'style 'template 'iframe 'svg 'math 'html 'head 'body 'title 'metaTag 'link))
+         (cons 'ok (cat p (str sym))))
+        (t (cons 'err (cat "unknown Tag: " (str sym)))))))
+
+  ;; Render a W8-M2 FactorCls symbol.
+  (def- emit-fcls (sym)
+    (let ((p "AlienWebWave8Safety.AuthReplaySafety.FactorCls."))
+      (cond
+        ((member sym (list 'password 'passkey 'totp 'recovery 'oidc))
+         (cons 'ok (cat p (str sym))))
+        (t (cons 'err (cat "unknown FactorCls: " (str sym)))))))
+
+  ;; Render a W8-M4 Scheme symbol.
+  (def- emit-scheme (sym)
+    (cond
+      ((eq sym 'http) (cons 'ok "AlienWebWave8Safety.ClientRedirectSafety.Scheme.http"))
+      ((eq sym 'https) (cons 'ok "AlienWebWave8Safety.ClientRedirectSafety.Scheme.https"))
+      (t (cons 'err (cat "unknown Scheme: " (str sym))))))
+
+  ;; Render a W8-M4 Method symbol.
+  (def- emit-method (sym)
+    (let ((p "AlienWebWave8Safety.ClientRedirectSafety.Method."))
+      (cond
+        ((eq sym 'get) (cons 'ok (cat p "mGet")))
+        ((member sym (list 'head 'options 'post 'put 'patch 'delete))
+         (cons 'ok (cat p (str sym))))
+        (t (cons 'err (cat "unknown Method: " (str sym)))))))
+
+  ;; Render W8-M1..W8-M5 vector equations.
+  (def- render-w8-eq (kind args exp)
+    (cond
+      ((eq kind 'w1-attr-ok)
+       (let ((fw (emit-tok-list (nth 0 args) nil))
+             (tg (emit-tag (nth 1 args))))
+         (cond
+           ((not (eq (car fw) 'ok)) fw)
+           ((not (eq (car tg) 'ok)) tg)
+           (t (cons 'ok (cat (ns-vh) "vAttrOk " (cdr fw) " " (cdr tg) " " (str (nth 2 args)) " "
+                             (emit-tok (nth 3 args)) " " (emit-tok (nth 4 args)) " = " (emit-bool exp)))))))
+      ((eq kind 'w1-child-ok)
+       (let ((t1 (emit-tag (nth 0 args)))
+             (t2 (emit-tag (nth 1 args))))
+         (cond
+           ((not (eq (car t1) 'ok)) t1)
+           ((not (eq (car t2) 'ok)) t2)
+           (t (cons 'ok (cat (ns-vh) "vChildOk " (cdr t1) " " (cdr t2) " = " (emit-bool exp)))))))
+      ((eq kind 'w2-a1)
+       (let ((c1 (emit-fcls (nth 1 args))))
+         (if (not (eq (car c1) 'ok)) c1
+           (cons 'ok (cat (ns-vh) "vA1 " (emit-bool (nth 0 args)) " " (cdr c1) " " (str (nth 2 args)) " "
+                          (emit-bool (nth 3 args)) " " (emit-bool (nth 4 args)) " = " (str exp))))))
+      ((eq kind 'w2-pair-ok)
+       (let ((c1 (emit-fcls (nth 0 args)))
+             (c2 (emit-fcls (nth 4 args))))
+         (cond
+           ((not (eq (car c1) 'ok)) c1)
+           ((not (eq (car c2) 'ok)) c2)
+           (t (cons 'ok (cat (ns-vh) "vPairOk " (cdr c1) " " (str (nth 1 args)) " " (emit-bool (nth 2 args)) " "
+                             (emit-bool (nth 3 args)) " " (cdr c2) " " (str (nth 5 args)) " "
+                             (emit-bool (nth 6 args)) " " (emit-bool (nth 7 args)) " = " (emit-bool exp)))))))
+      ((eq kind 'w2-totp-accept)
+       (cons 'ok (cat (ns-vh) "vTotpAccept " (emit-bool (nth 0 args)) " " (str (nth 1 args)) " "
+                      (str (nth 2 args)) " " (str (nth 3 args)) " = " (emit-bool exp))))
+      ((eq kind 'w3-admin-status)
+       (cons 'ok (cat (ns-vh) "vAdminStatus " (str (nth 0 args)) " "
+                      (emit-tok (nth 1 args)) " = " (str exp))))
+      ((eq kind 'w3-gate)
+       (cons 'ok (cat (ns-vh) "vAdminGate " (str (nth 0 args)) " " (str (nth 1 args)) " "
+                      (emit-bool (nth 2 args)) " " (str (nth 3 args)) " = " (emit-bool exp))))
+      ((eq kind 'w4-redirect)
+       (let ((s1 (emit-scheme (nth 0 args)))
+             (m (emit-method (nth 2 args)))
+             (s2 (emit-scheme (nth 6 args))))
+         (cond
+           ((not (eq (car s1) 'ok)) s1)
+           ((not (eq (car m) 'ok)) m)
+           ((not (eq (car s2) 'ok)) s2)
+           (t (cons 'ok (cat (ns-vh) "vRedirectResult " (cdr s1) " " (str (nth 1 args)) " " (cdr m) " "
+                             (str (nth 3 args)) " " (str (nth 4 args)) " " (str (nth 5 args)) " "
+                             (cdr s2) " " (str (nth 7 args)) " " (emit-bool (nth 8 args)) " = " (str exp)))))))
+      ((eq kind 'w4-breaker-admit)
+       (cons 'ok (cat (ns-vh) "vBreakerAdmit " (str (nth 0 args)) " " (str (nth 1 args)) " "
+                      (str (nth 2 args)) " = " (emit-bool exp))))
+      ((eq kind 'w5-limits-valid)
+       (cons 'ok (cat (ns-vh) "vLimitsValid " (str (nth 0 args)) " " (str (nth 1 args)) " "
+                      (str (nth 2 args)) " " (str (nth 3 args)) " " (str (nth 4 args)) " = " (emit-bool exp))))
+      ((eq kind 'w5-stream-decide)
+       (cons 'ok (cat (ns-vh) "vStreamDecide " (emit-bool (nth 0 args)) " " (emit-bool (nth 1 args)) " "
+                      (emit-bool (nth 2 args)) " " (emit-bool (nth 3 args)) " " (emit-bool (nth 4 args)) " "
+                      (emit-bool (nth 5 args)) " = " (emit-bool exp))))
+      ((eq kind 'w5-cpush-empty)
+       (cons 'ok (cat (ns-vh) "vCpushEmpty " (emit-bool (nth 0 args)) " = " (emit-bool exp))))
+      ((eq kind 'w5-cfinish-twice)
+       (cons 'ok (cat (ns-vh) "vCfinishTwice = " (emit-bool exp))))
+      (t (cons 'err (cat "unknown W8 vector kind: " (str kind))))))
+
+  ;; Render one `(vec n kind args expected)` form to `theorem vec_<n> ... := by decide\n#print axioms vec_<n>`.
+  (def- render-one-vec (form expected-idx)
+    (cond
+      ((not (and (pairp form) (fx= (length form) 5) (eq (nth 0 form) 'vec)))
+       (cons 'err "expected (vec <n> <kind> <args> <expected>)"))
+      ((not (and (numberp (nth 1 form)) (fx= (nth 1 form) expected-idx)))
+       (cons 'err (cat "expected sequential vector id " (str expected-idx))))
+      (t
+       (let* ((n (nth 1 form))
+              (r (render-w8-eq (nth 2 form) (nth 3 form) (nth 4 form))))
+         (if (not (eq (car r) 'ok))
+           (cons 'err (cat "vec_" (str n) ": " (cdr r)))
+           (cons 'ok (cat "theorem vec_" (str n) " : " (cdr r) " := by decide\n#print axioms vec_" (str n))))))))
+
+  ;; Render all vector forms in sequence.
+  (def- render-vecs-loop (forms idx acc)
+    (if (null forms)
+      (cons 'ok (cons (fx- idx 1) (if (null acc) "" (cat (string-join (reverse acc) "\n") "\n"))))
+      (let ((r (render-one-vec (car forms) idx)))
+        (if (eq (car r) 'ok)
+          (render-vecs-loop (cdr forms) (fx+ idx 1) (cons (cdr r) acc))
+          r))))
+
+  ;; Parse `w8_vectors.sexp` and render the exact Lean vector region bytes.
+  (def render-w8-vectors ((sexp-text str))
+    (let ((pr (try-parse-lisp sexp-text)))
+      (if (not (eq (at pr 0) 'ok))
+        (cons 'err (cat "failed to parse w8_vectors.sexp: " (at pr 1)))
+        (let ((forms (at pr 1)))
+          (cond
+            ((not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'w8-vectors)))
+             (cons 'err "w8_vectors.sexp must contain a single (w8-vectors ...) top-level form"))
+            ((null (cdr (car forms)))
+             (cons 'err "w8_vectors.sexp must declare at least one vector"))
+            (t (render-vecs-loop (cdr (car forms)) 1 nil)))))))
+
+  ;; Replace the generated vector region in lean-text using sexp-text, preserving the pinned prefix.
+  (def splice-w8-vectors ((lean-text str) (sexp-text str))
+    (let ((ex (extract-w8-region lean-text)))
+      (if (not (eq (car ex) 'ok))
+        ex
+        (let ((rd (render-w8-vectors sexp-text)))
+          (if (not (eq (car rd) 'ok))
+            rd
+            (let* ((prefix (at (cdr ex) 0))
+                   (cnt (car (cdr rd)))
+                   (body (cdr (cdr rd)))
+                   (out (cat prefix (BEGIN-MARKER) "\n" body (END-MARKER) "\n")))
+              (cons 'ok (cons cnt out))))))))
+
+  ;; Verify that the generated vector region in lean-text is byte-identical to rendering sexp-text.
+  (def check-w8-vectors-region ((lean-text str) (sexp-text str))
+    (let ((ex (extract-w8-region lean-text)))
+      (if (not (eq (car ex) 'ok))
+        ex
+        (let ((rd (render-w8-vectors sexp-text)))
+          (if (not (eq (car rd) 'ok))
+            rd
+            (let ((got (at (cdr ex) 1))
+                  (want (cdr (cdr rd)))
+                  (cnt (car (cdr rd))))
+              (if (equal got want)
+                (cons 'ok cnt)
+                (cons 'err "generated vector region differs from tests/web/w8_vectors.sexp (run tools/scripts/gen-w8-vectors.aln)"))))))))
+
+  ;; ---- Pure Lean 4 structural scanner for Wave 8 integrity checks (§8.1) ----
+
+  ;; True iff byte c is an identifier character [A-Za-z0-9_'.].
+  (def- id-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 95) (fx= c 39)))
+
+  ;; Scan for the closing single-quote of a Lean 4 character literal within [j..lim), returning end index or -1.
+  (def- find-char-close ((src str) (j i64) (lim i64)) -> i64
+    (cond
+      ((fx>= j lim) -1)
+      ((fx= (byte src j) 10) -1)
+      ((fx= (byte src j) 39) (fx+ j 1))
+      (t (find-char-close src (fx+ j 1) lim))))
+
+  ;; Return the index just past a Lean 4 char literal starting at src[i] == '\'', or -1 if not a char literal.
+  (def- char-lit-end ((src str) (i i64) (n i64)) -> i64
+    (if (or (fx>= (fx+ i 2) n)
+            (and (fx> i 0) (id-byte-p (byte src (fx- i 1)))))
+      -1
+      (let ((c1 (byte src (fx+ i 1))))
+        (cond
+          ((fx= c1 92)
+           (let ((lim (if (fx< (fx+ i 12) n) (fx+ i 12) n)))
+             (find-char-close src (fx+ i 3) lim)))
+          ((or (fx= c1 10) (fx= c1 39)) -1)
+          ((fx= (byte src (fx+ i 2)) 39) (fx+ i 3))
+          ((fx>= c1 128)
+           (let ((lim (if (fx< (fx+ i 6) n) (fx+ i 6) n)))
+             (find-char-close src (fx+ i 2) lim)))
+          (t -1)))))
+
+  ;; Strip Lean 4 line comments (`--`), nested block comments (`/- ... -/`), char literals, and string literal contents.
+  (def- strip-lean-loop ((src str) (i i64) (n i64) (depth i64) (in-line bool) (in-str bool) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte src i))
+            (c1 (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) -1)))
+        (cond
+          (in-line
+           (if (fx= c 10)
+             (strip-lean-loop src (fx+ i 1) n 0 nil nil (cons "\n" acc))
+             (strip-lean-loop src (fx+ i 1) n 0 t nil acc)))
+          ((fx> depth 0)
+           (cond
+             ((and (fx= c 47) (fx= c1 45))
+              (strip-lean-loop src (fx+ i 2) n (fx+ depth 1) nil nil acc))
+             ((and (fx= c 45) (fx= c1 47))
+              (strip-lean-loop src (fx+ i 2) n (fx- depth 1) nil nil (cons " " acc)))
+             ((fx= c 10)
+              (strip-lean-loop src (fx+ i 1) n depth nil nil (cons "\n" acc)))
+             (t (strip-lean-loop src (fx+ i 1) n depth nil nil acc))))
+          (in-str
+           (cond
+             ((and (fx= c 92) (fx< (fx+ i 1) n))
+              (strip-lean-loop src (fx+ i 2) n 0 nil t acc))
+             ((fx= c 34)
+              (strip-lean-loop src (fx+ i 1) n 0 nil nil (cons "\"" acc)))
+             ((fx= c 10)
+              (strip-lean-loop src (fx+ i 1) n 0 nil t (cons "\n" acc)))
+             (t (strip-lean-loop src (fx+ i 1) n 0 nil t acc))))
+          ((and (fx= c 45) (fx= c1 45))
+           (strip-lean-loop src (fx+ i 2) n 0 t nil acc))
+          ((and (fx= c 47) (fx= c1 45))
+           (strip-lean-loop src (fx+ i 2) n 1 nil nil (cons " " acc)))
+          ((fx= c 34)
+           (strip-lean-loop src (fx+ i 1) n 0 nil t (cons "\"" acc)))
+          ((fx= c 39)
+           (let ((ce (char-lit-end src i n)))
+             (if (fx> ce 0)
+               (strip-lean-loop src ce n 0 nil nil (cons "''" acc))
+               (strip-lean-loop src (fx+ i 1) n 0 nil nil (cons "'" acc)))))
+          (t
+           (strip-lean-loop src (fx+ i 1) n 0 nil nil (cons (sub src i (fx+ i 1)) acc)))))))
+
+  ;; Return the first token starting at offset pos in line (stopping at whitespace or delimiters).
+  (def- read-word-end ((ln str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (id-byte-p (byte ln i)) (fx= (byte ln i) 46)))
+      (read-word-end ln (fx+ i 1) n)
+      i))
+
+  ;; Skip ASCII spaces and tabs from pos.
+  (def- skip-sp ((ln str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte ln i) 32) (fx= (byte ln i) 9)))
+      (skip-sp ln (fx+ i 1) n)
+      i))
+
+  ;; Extract the token after prefix-len bytes in trimmed line ln.
+  (def- token-after ((ln str) (pos i64)) -> str
+    (let* ((n (len ln))
+           (st (skip-sp ln pos n))
+           (ed (read-word-end ln st n)))
+      (sub ln st ed)))
+
+  ;; True iff whole-word `tok` appears in `ln` bounded by non-identifier bytes.
+  (def- has-word-loop ((ln str) (tok str) (pos i64) (hn i64) (tn i64)) -> bool
+    (let ((hit (string-find ln tok pos)))
+      (if (fx< hit 0)
+        nil
+        (let* ((ed (fx+ hit tn))
+               (lo-ok (or (fx= hit 0) (not (id-byte-p (byte ln (fx- hit 1))))))
+               (hi-ok (or (fx>= ed hn) (not (id-byte-p (byte ln ed))))))
+          (if (and lo-ok hi-ok) t (has-word-loop ln tok (fx+ hit 1) hn tn))))))
+
+  ;; First forbidden token found in line ln (sorry, admit, axiom, #eval), or nil.
+  (def- first-bad-in-line ((ln str)) -> (? str)
+    (let ((n (len ln)))
+      (cond
+        ((has-word-loop ln "sorry" 0 n 5) "sorry")
+        ((has-word-loop ln "admit" 0 n 5) "admit")
+        ((has-word-loop ln "axiom" 0 n 5) "axiom")
+        ((fx>= (string-find ln "#eval" 0) 0) "#eval")
+        (t nil))))
+
+  ;; Qualify name with reversed namespace stack ns-rev.
+  (def- qualify-name ((ns-rev (list str)) (nm str)) -> str
+    (if (null ns-rev) nm (cat (string-join (reverse ns-rev) ".") "." nm)))
+
+  ;; Scan stripped lines tracking namespace stack, collecting imports, forbidden tokens, public theorems & audits.
+  (def- scan-lines-loop (lines ns-rev imports bads pubs auds)
+    (if (null lines)
+      (vec (reverse imports) (reverse bads) (reverse pubs) (reverse auds))
+      (let* ((tr (s/trim (car lines)))
+             (bhit (first-bad-in-line tr))
+             (bads2 (if (null bhit) bads (cons bhit bads))))
+        (cond
+          ((s/starts-with tr "import ")
+           (scan-lines-loop (cdr lines) ns-rev (cons (token-after tr 7) imports) bads2 pubs auds))
+          ((s/starts-with tr "namespace ")
+           (scan-lines-loop (cdr lines) (cons (token-after tr 10) ns-rev) imports bads2 pubs auds))
+          ((s/starts-with tr "end ")
+           (let ((nm (token-after tr 4)))
+             (scan-lines-loop (cdr lines)
+               (if (and (pairp ns-rev) (equal (car ns-rev) nm)) (cdr ns-rev) ns-rev)
+               imports bads2 pubs auds)))
+          ((s/starts-with tr "theorem ")
+           (let ((nm (token-after tr 8)))
+             (scan-lines-loop (cdr lines) ns-rev imports bads2
+               (if (fx> (len nm) 0) (cons (qualify-name ns-rev nm) pubs) pubs)
+               auds)))
+          ((s/starts-with tr "#print axioms ")
+           (let* ((raw-nm (token-after tr 14))
+                  (nm (if (s/starts-with raw-nm "_root_.") (sub raw-nm 7 (len raw-nm)) raw-nm))
+                  (qnm (if (or (fx>= (string-find nm "." 0) 0) (null ns-rev)) nm (qualify-name ns-rev nm))))
+             (scan-lines-loop (cdr lines) ns-rev imports bads2 pubs
+               (if (fx> (len qnm) 0) (cons qnm auds) auds))))
+          (t (scan-lines-loop (cdr lines) ns-rev imports bads2 pubs auds))))))
+
+  ;; Scan raw Wave 8 Lean source and return `#(imports forbidden-toks public-theorems audited-theorems)`.
+  (def scan-w8-structure ((raw str))
+    (let* ((norm (normalize-lf raw))
+           (stripped (strip-lean-loop norm 0 (len norm) 0 nil nil nil)))
+      (scan-lines-loop (s/split-lines stripped) nil nil nil nil nil))))
