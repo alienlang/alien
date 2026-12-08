@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1236,7 +1236,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
 # Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
@@ -1263,6 +1264,17 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 test-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln
+
+# Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
+# lib/os_hal_types.aln, the os_hal_types/os_hal_core unit and adversarial suite, and the modularity suite
+# (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas, zero-crypto-edit).
+test-os-hal: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
 
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).

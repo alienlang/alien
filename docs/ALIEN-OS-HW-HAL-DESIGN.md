@@ -1,6 +1,6 @@
 # AlienOS Hardware HAL & Universal Device Brokers: Proven Device Access, Embedded `T0`/`T1` HAL & Real-Metal Ring-3 IOMMU Drivers
 
-- **Status**: approved (v1.19, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`). Track `ahal-1` (the proven device-access core of Section 13: the 28 roots, `H1..H27` in Lean 4, the row-level validator, `AOSH1` and the `DevOutcome` ABI) is implemented and checked by `make verify-alienhal`; the other tracks are not yet implemented. Raw flash hosts no AlienFS store in v1: by coordination decision, the writable raw-flash journal (`AOSEJ2`) is a separate companion design, the AlienOS HW-HAL Flash Journal design, with its own model-checked proof gate (track `ahal-2b`) and the AlienFS `D2` ratifications it needs (Sections 6.2, 12).
+- **Status**: approved (v1.19, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`). Track `ahal-1` (the proven device-access core of Section 13: the 28 roots, `H1..H27` in Lean 4, the row-level validator, `AOSH1` and the `DevOutcome` ABI) is implemented and checked by `make verify-alienhal`. Track `ahal-2a` (the core API freeze: `lib/os_hal_types.aln`, `lib/os_hal_core.aln`, the shared `examples/alien_os/hal/build_hal.aln` and `tests/run_os_hal_modularity_test.aln`) is implemented and checked by `make test-os-hal`, except `lib/os_hal_leaf.aln`, which is next now that the `D4a` intrinsics have landed; its frozen type and record field lists are in Appendix A.1. Track `ahal-5` has its pure firmware-table parsers (`lib/os_hal_fdt.aln`, `lib/os_hal_acpi.aln`, `tests/run_alienhal_platform_test.aln`). The other tracks are not yet implemented. Raw flash hosts no AlienFS store in v1: by coordination decision, the writable raw-flash journal (`AOSEJ2`) is a separate companion design, the AlienOS HW-HAL Flash Journal design, with its own model-checked proof gate (track `ahal-2b`) and the AlienFS `D2` ratifications it needs (Sections 6.2, 12).
 - **Scope**: One capability-native hardware layer for AlienOS across all tiers (`T0`/`T1` embedded, `T2` server, `T3-Wasm` browser, `T3-HW` desktop, plus the pre-kernel `BOOT-STAGE1` profile): (1) **Universal Device Brokers** for trusted time, hardware entropy feeding the crypto-owned CSPRNG, watchdog/power, root-of-trust devices and sensors; (2) a bare-metal **embedded HAL** (UART, SPI, I2C, GPIO, DMA) whose raw SPI-NOR/SPI-NAND drivers serve boot-slot and signed-image reads in v1, the writable journaled AlienFS backend being a companion design with its own proof gate (Section 6.2); (3) **real-metal Ring-3 drivers** confined by an IOMMU (NVMe, USB xHCI + HID boot protocol) over ACPI static tables, PCIe, Intel VT-d and Arm SMMUv3, plus the Arm64 platform core (DTB, GICv3, generic timer, PSCI); and (4) **Proven Device Access** (`lib/os_dev_access.aln`, normative source in Appendix D), 28 pure scalar `fx*` roots mechanically extracted by `build/alien-lean` into `OsDevAccessExtracted.lean`, with the theorems of Section 4.5 proved in `OsDevAccessSafety.lean` + `OsDevAccessObligations.lean` + `AlienOsDevCert.lean` (`make verify-alienhal`; Section 1.3).
 - **Builds On**:
   - [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](ALIEN-FS-PROVEN-ACCESS-DESIGN.md) (v42.0): `FsBackend` (Section 6.1), the erase-evidence invariant (Section 1.2), `AOSB`/`AOSK` mount tables and rollover (Section 5.1), the NOR dirty-tail rule (Section 5.2), `DomainState` and the DMA rule (Section 3.1), quarantine (Section 3.2).
@@ -126,12 +126,12 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 | Module | Allowed Imports | Cap |
 | :--- | :--- | :---: |
 | `lib/os_dev_access.aln` (28 roots, Appendix D) | none | `1,300` |
-| `lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln` (policy rows, validator, `AOSH1`, Lean cert emitter) | `result`, `str`, `os_dev_access` (cert also `os_dev_profiles`) | `900` / `700` |
+| `lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln` (policy rows, validator, `AOSH1`, Lean cert emitter) | `result`, `str`, `os_dev_access` (cert also `os_dev_profiles`) | `1,100` / `700` (profiles raised from 900 for the validator rules of the `ahal-1` review) |
 | `lib/os_dev.aln` (Tier-1 typed broker wrappers) | `result`, `os_sys` | `800` |
 | `lib/os_hal_types.aln` (pure: `DevOutcome`, `BusOp`, interface record types) | `result` | `400` |
 | `lib/os_hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves) | `result`, `os_hal_types` | `700` |
 | `lib/os_hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`) | `result`, `os_hal_leaf`, `os_hal_tpm` | `500` |
-| `lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry) | `result`, `os_sys`, `os_dev_access`, `os_hal_types` | `1,300` |
+| `lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry) | `result`, `os_sys`, `os_dev_access`, `os_hal_types` | `1,400` |
 | `lib/os_hal_{uart,gpio}.aln` | `result`, `os_hal_core` | `600` each |
 | `lib/os_hal_{spi,i2c,dma}.aln` | `result`, `os_hal_core` | `800` each |
 | `lib/os_hal_flash.aln` (raw-flash reads and the boot-slot reader in v1; the companion design adds the `AOSEJ2` journal and the raw-flash `FsBackend`) | `result`, `os_sys`, `os_dev_access`, `os_hal_core` | `1,900` |
@@ -144,12 +144,12 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 | `lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel) | `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp` | `600` |
 | `lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models) | `result`, `os_hal_core` | `1,600` / `1,400` / `1,800` / `1,900` |
 
-Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile.
+Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile. The `lib/os_hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
 
 ### 3.3 Three-Layer Driver Architecture
 
 1. **Data plane (Typed Alien-S leaves)**: register access with the checked MMIO accessors and fences, ring updates and doorbells; `noguard` and allocation-free; unprivileged leaves are gated by `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, kernel leaves by the privileged AIR verifier (`xa-air-verify-mod-opts`); emitted per track by `examples/alien_os/hal/hal_emit_{bus,plat,drv}.aln`.
-2. **Control plane (pure `--caps none` transducers)**: each driver is a total function `(DrvState, DevEvent) -> (DrvState', (list BusOp))` with `BusOp` one of `MmioRd`, `MmioWr`, `Fence`, `WaitEvent(kind, deadline_us)`, `DelayUs`, `DmaSync(iova, len, dir)`; read results arrive as events. The identical code runs against the deterministic models of Section 11 and against hardware.
+2. **Control plane (pure `--caps none` transducers)**: each driver is a total function `(DrvState, DevEvent) -> (DrvState', (list BusOp))` with `BusOp` one of `MmioRd`, `MmioWr`, `Fence`, `WaitEvent(kind, deadline_us)`, `DelayUs`, `DmaSync(iova, len, dir)`, `FwCall(conduit, fid, x1, x2, x3, tag)` (Appendix A.1); read results arrive as events. The identical code runs against the deterministic models of Section 11 and against hardware.
 3. **Effect adapter (thin)**: executes `BusOp` lists through layer-1 leaves in a domain holding the matching `DevCap`s, using the PAL mapping handles of `D4e` on `T2`/`T3-HW`.
 
 Hot paths (NVMe submission/completion, xHCI transfer events) run entirely in layer 1 over pre-validated ring memory; layer 2 handles setup and exceptions.
@@ -906,6 +906,7 @@ Round-18 LOW findings stay in the review record.
   (kind i64)                       ;; 0 MMIO mapping, 1 bound vector, 2 IOVA mapping,
                                    ;; 3 CPU alias of a kernel NIC ring in a driver domain
   (target-dom i64)                 ;; kind 3: the driver domain (46); otherwise the slot holder
+  (target-gen i64)                 ;; generation of target-dom when the entry was installed (Section 13.1)
   (base i64) (len i64))
 
 ;; Boot policy rows (os_dev_profiles), encoded into AOSH1 (Appendix B.1).
@@ -967,6 +968,80 @@ Round-18 LOW findings stay in the review record.
 
 - **Ranges**: IDs and epochs `1..ACC_MAX_ID`, with exactly three sentinels: `dom-id 0` only in template broker rows, `grant-id 0` only on kernel partitions (`dom-id 1`, `V7`), and `operator 0` only on non-`AUTH` time rows; offsets, lengths, quotas and windows `0..ACC_MAX_ID` and within their wire width (Appendix B.1); `op-mask 0..63`; device-grant `flags 0..31`, broker-grant `flags 0..63`; `irq-count 0..2048`; `credit-milli 0..65,535`; `indep-class 1..255`; `period-ms 1..86,400,000`, `grace-ms 0..86,400,000`; `max-drift-ppm 0..999` (so the upper-side rate of Section 5.2 stays within Root 13's `0..1000`); `dialect 0..2^32 - 1`; `operator 0..2^32 - 1`; `pubkey` exactly 32 bytes (zero when unused); `media-id` exactly 16 bytes (zero means unpinned, allowed only for partitions that are never writable); `host` at most 253 bytes; `match-str` at most 128 bytes; raw-flash partitions at most 16,384 erase blocks.
 - **Platform constants** (`PlatConstSpec.key`): `1 BUILD_FLOOR_MS`, `2 FLOOR_JUMP_MAX_MS` (`<= 31,536,000,000`), `3 WDT_TIMEOUT_MS` (`1,000..600,000`, at most the hardware maximum), `4 WDT_PET_MS` (`< WDT_TIMEOUT_MS / 2`), `5 INPUT_ROUTER_DOM`, `6 SHELL_DOM`, `7 DYN_DOM_BASE` (`2^20`), `8 DESKTOP` (`0`/`1`), `9 ACPI_S5_SLP_TYPA` and `10 ACPI_S5_SLP_TYPB` (`0..7`), `11 TIME_HOLDOVER_MS`, `12 IRQ_STORM_PER_MS` (`1..65,535`), `13 RNG_RESEED_MS`, `14 HID_BOOT_AUTHORIZE` (`0`/`1`), `15 RNG_APT_STANDARD` (`0`/`1`), `16 DMA_RESET_QUALIFIED` (`0`/`1`: every reset source of the platform is qualified to stop and drain all DMA, and no device restarts DMA before the kernel's IOMMU setup, Section 5.4; absent means `0`).
+
+### A.1 Frozen HAL Core Types (`ahal-2a`)
+
+`lib/os_hal_types.aln` (pure, `--caps none --strict-types`, imports `result` only) and `lib/os_hal_core.aln` freeze these types; later tracks extend them only by appending variants or records through a design amendment. `DevInstalled` above gained `target-gen` so a CPU-alias shootdown acknowledgment names the exact driver generation it retired.
+
+```lisp
+;; DevOutcome (Section 4.2): payload (tag error_token value diag), tags 0..3 as lib/os_dev.aln.
+(data DevValue (DvNone) (DvInt (v i64)) (DvBytes (v str)) (DvInterval (lo i64) (hi i64)))
+(data DevOutcome
+  (DevOk (value DevValue) (diag i64)) (DevErrClean (token str) (diag i64))
+  (DevErrReset (token str) (diag i64)) (DevErrIndeterminate (token str) (diag i64)))
+
+;; BusOp (Section 3.3): win 0..5 (a register window the adapter mapped; on x86-64 a window may be a port-I/O
+;; window, such as 0xCF9 or PM1 control, run by the PIO leaves); off 0..2^52 - 1 aligned to width; width 1, 2, 4,
+;; 8 bytes; tag 0..65535; lo, hi the 32-bit halves of a raw value (hi = 0 below width 8); Fence kind 1
+;; store-release, 2 load-acquire, 3 full; WaitEvent kind 1 IRQ, 2 COMPLETION, 3 POLL with a relative budget of
+;; 1..2^32 - 1 us; DelayUs 1..1,000,000 us; DmaSync iova + len <= 2^52 - 1, len >= 1, dir 1 TO-DEVICE,
+;; 2 FROM-DEVICE, 3 BIDIR; FwCall one SMCCC call (PSCI SYSTEM_RESET, SYSTEM_OFF, CPU_ON) through conduit 1 HVC
+;; or 2 SMC, fid 0..2^32 - 1, arguments 0..2^52 - 1, its x0 result returned as EvRead of tag.
+(data BusOp
+  (MmioRd (win i64) (off i64) (width i64) (tag i64))
+  (MmioWr (win i64) (off i64) (width i64) (lo i64) (hi i64))
+  (Fence (kind i64)) (WaitEvent (kind i64) (deadline-us i64)) (DelayUs (us i64))
+  (DmaSync (iova i64) (len i64) (dir i64))
+  (FwCall (conduit i64) (fid i64) (x1 i64) (x2 i64) (x3 i64) (tag i64)))
+
+;; DevEvent: start, read result (tag, lo, hi), interrupt (vector 0..2047), expired wait of kind 1..3,
+;; completion (id 0..2^52 - 1, status 0..2^32 - 1), fault seen by the adapter (cause 1 quarantine latch,
+;; 2 bus or IOMMU fault, 3 power-fail warning, 4 deadline, 5 reset; 1..255).
+(data DevEvent (EvStart) (EvRead (tag i64) (lo i64) (hi i64)) (EvIrq (vec-idx i64)) (EvTimeout (kind i64))
+  (EvComplete (id i64) (status i64)) (EvFault (cause i64)))
+
+;; Transducers: (DrvState, DevEvent) -> DrvStep; out is meaningful once done.
+(struct DrvState (phase i64) (words (vec i64)) (bytes str))
+(struct DrvStep (state DrvState) (ops (list BusOp)) (done bool) (out DevOutcome))
+
+;; Interface records (Section 3.2): data plus pure transducer functions, no stored effects.
+(struct FlashChip                  ;; Sections 6.2-6.4; read-only in v1
+  (media i64) (jedec-id i64) (density i64) (erase-blk i64) (prog-unit i64) (ppage i64) (addr-bytes i64)
+  (has-4b-ops bool) (part-flags i64) (ecc i64) (max-read-us i64) (unique-id str) (read-only bool)
+  (id-begin (fn () DrvState)) (read-begin (fn (i64 i64) DrvState)) (step (fn (DrvState DevEvent) DrvStep)))
+(struct ClockSource                ;; Section 5.2
+  (kind i64) (freq-hz i64) (counter-bits i64) (err-us i64) (qualified bool) (wall bool) (quality-cap i64)
+  (max-drift-ppm i64) (read-begin (fn () DrvState)) (step (fn (DrvState DevEvent) DrvStep)))
+(struct WatchdogOps                ;; Section 5.4
+  (kind i64) (min-timeout-ms i64) (max-timeout-ms i64) (readback bool)
+  (arm-begin (fn (i64) DrvState)) (pet-begin (fn () DrvState)) (readback-begin (fn () DrvState))
+  (step (fn (DrvState DevEvent) DrvStep)))
+(struct PlatformOps                ;; Sections 5.4 step 7, 7.1, 7.6
+  (arch i64) (reset-methods i64) (off-methods i64) (psci-conduit i64) (psci-version i64) (slp-typa i64)
+  (slp-typb i64) (dma-reset-qualified bool) (cpu-count i64)
+  (reset-begin (fn (i64) DrvState)) (off-begin (fn (i64) DrvState)) (cpu-on-begin (fn (i64 i64) DrvState))
+  (step (fn (DrvState DevEvent) DrvStep)))
+(struct SensorOps                  ;; Section 5.6
+  (sensor-id i64) (kind i64) (led-class i64) (flags i64)
+  (power-on-begin (fn (i64 i64) DrvState)) (power-off-begin (fn (i64) DrvState))
+  (capture-begin (fn (i64) DrvState)) (led-set-begin (fn (i64) DrvState)) (led-readback-begin (fn () DrvState))
+  (step (fn (DrvState DevEvent) DrvStep)))
+
+;; LinkBackend (Sections 7.8, 13.1): the networking design's static frame-driver module, not a record.
+;; rx-prefix 0, rx-span 1,514; quals bit 1 pre-DMA oversize drop, 2 completion after emission, 4 certified
+;; drain bound (with drain-bound-us >= 1); qualified iff layout, bit 1 and (bit 2 or bit 4); unqualified: down.
+(struct LinkQual (rx-prefix i64) (rx-span i64) (quals i64) (drain-bound-us i64))
+```
+
+- **Record encodings**: `FlashChip.media` `1` SPI-NOR, `2` SPI-NAND; `part-flags` bits `1` `reprog_ok`, `2` `erase_no_rev`, `4` `erase_monotone`, `8` `unlimited_partial_program`; a NOR part above 16 MiB needs `addr-bytes = 4` and declared 4-byte opcodes. `ClockSource.kind` `1` TSC, `2` ARM-GENERIC, `3` HPET, `4` ACPI-PM, `5` HOST-MONO, `6` RTC, `7` HOST-WALL, with `quality-cap` `0` for monotonic sources and `1` (`2` only for `HOST-WALL`) for wall sources. `WatchdogOps.kind` `1` SBSA, `2` SP805, `3` BCM2835-PM, `4` I6300ESB, `5` HOST-WORKER, timeouts inside `1,000..600,000` ms. `PlatformOps.arch` `1` x86-64, `2` aarch64, `3` wasm32; `reset-methods` bits `1` PSCI, `2` FADT `RESET_REG`, `4` `0xCF9`, `8` triple fault, `16` VMM port; `off-methods` bits `1` PSCI, `2` `SLEEP_CONTROL_REG`, `4` PM1 control, `8` VMM port (ACPI power-off needs `slp-typa`). `SensorOps` follows `SensorSpec` (`kind`, `led-class`, `flags`).
+- **Core registry** (`lib/os_hal_core.aln`):
+  - Isolation-group states `0 DETACHED`, `1 RUNNING`, `2 DRAINING`, `3 QUARANTINING`, `4 FENCED` (teardown complete behind a qualified barrier; only respawn leaves it), `5 DEAD` (no barrier or a timeout: frames stay pinned until platform reset); one fence owner per group; quarantine causes `1` IOMMU fault, `2` device fatal, `3` watchdog miss, `4` interrupt storm, `5` ring invariant, `6` planned (only through the planned fence), `7` BAR moved, `8` unmatched completion.
+  - Teardown runs in acknowledged phases (Sections 5.4, 7.7): a fault fence stops the driver and requests the interrupt clear (`PH-IRQ`); a planned fence first unmaps the driver's MMIO with a TLB shootdown, stops it and issues the configuration readback (`PH-READBACK`), runs the normal class shutdown only after a qualified readback (`PH-SHUTDOWN`), and takes the forced path otherwise. `cleared` and the single deferred EOI are published only when the worker acknowledges the completed remapping clear and handler drain, which then sweeps, clears bus mastering and aborts the context (`PH-SWEPT`). Respawn keeps the group `FENCED` and non-admitting (`PH-ENABLING`) until the fresh context of the new attachment generation is acknowledged.
+  - Reservations are registry tickets bound to the attachment generation: the transducer driver and the completion both name the ticket, so draining runs only admitted work and an old attachment's completion is `ERR_STALE`. The power latch holds the live request ticket for the rest of the boot; drain and the planned fence name it.
+  - `V4c`: a non-kernel slot is held by the live generation of the domain driving its device's attached group, and the kernel NIC DMA authority is never derived. Deriving a child slot is admitted by Root 6 against the live parent. Installation authorizes with Roots 1 and 2 plus Root 3 (MMIO), Root 4 (vector) or Root 5 (IOVA, with `dev-dma-freeze(dom, gen)` marking that generation's caller-private frames frozen); a kind 3 alias needs the kernel's durable NIC DMA slot with `MAP`, the live driver generation and an installed ring mapping of the same slot epoch and length. Each bound vector gets a fresh physical vector of the designated CPU's 16 lowest-class vectors; a device vector is bound at most once, and a retired physical vector is never reassigned before platform reset (`ERR_LIMIT` once the budget is spent). Refusals use `ERR_ARG`, `ERR_STATE`, `ERR_DEV_FAULT`, `ERR_REVOKED`, `ERR_STALE`, `ERR_PRINCIPAL`, `ERR_RIGHTS`, `ERR_KIND`, `ERR_RO` and `ERR_LIMIT`.
+  - Every sweep that clears IOVAs issues one IOTLB invalidation ticket; a completion releases only retirements of its group whose ticket it covers, and their IOVA ranges stay reserved until then (forever when unqualified). Frames of a swept slot are released only after every CPU-alias shootdown of the slot, the covering qualified barrier and, for frames a teardown swept, the successful teardown, in any order.
+  - `hal-trap-reply` builds the successful `os-trap` reply of a transition, so burns, latches and a losing detector's cause survive a `DevErrIndeterminate`.
+- **Manifests** (`tests/run_os_hal_modularity_test.aln`): each row carries its roots, system modules, deny list, artifacts (the `T3-Wasm` host bridge), linked-symbol rules (`-` forbids a symbol pattern inside allowed modules too, such as raw-flash program and erase or the Stage-1-only operations; `+` requires one) and targets. Exact board rows select within `T0` and `T1` (x86-64 or AArch64 with PSCI, SPI-NOR or SPI-NAND, DTB and GICv3) and deny the alternatives; implementation status lives in a separate pending table, so a missing module that is not pending, or a pending one that exists, fails. `build_hal.aln` audits both the native and the `wasm32-web` probe artifacts and reports their sizes as synthetic import probes.
 
 ## Appendix B: Canonical Wire Layouts
 
