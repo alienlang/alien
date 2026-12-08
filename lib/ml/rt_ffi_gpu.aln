@@ -742,6 +742,7 @@
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-plan-run-handles!"))
         ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "ffi-gpu-plan-run-handles!: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-run-handles!: invalid flags"))
         ((or (fx> ni (hbuf-slots)) (fx> ocap (hbuf-slots)))
          (cons 'err "ffi-gpu-plan-run-handles!: handle count exceeds 1024"))
         ((and reuse-p (fx< nr max-outs))
@@ -778,8 +779,9 @@
            (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-plan-run-repeat!"))
-        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0) (fx> n-steps 1000000))
          (cons 'err "ffi-gpu-plan-run-repeat!: invalid plan id or n-steps"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-run-repeat!: invalid flags"))
         ((or (fx< n-in 0) (fx> n-in (hbuf-slots)) (fx> ocap (hbuf-slots)))
          (cons 'err "ffi-gpu-plan-run-repeat!: handle count out of range"))
         ((not (fx= ntab (if per-step (fx* n-steps n-in) n-in)))
@@ -853,6 +855,7 @@
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-plan-sync-io!"))
         ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "ffi-gpu-plan-sync-io!: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "ffi-gpu-plan-sync-io!: invalid flags"))
         ((or (fx> ni (hbuf-slots)) (fx> no (hbuf-slots)))
          (cons 'err "ffi-gpu-plan-sync-io!: handle count exceeds 1024"))
         ((and reuse-p (fx< nr max-outs))
