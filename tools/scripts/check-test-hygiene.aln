@@ -515,13 +515,25 @@
     (recipe-lines (cdr lines) (cat acc " " (car lines)))
     acc))
 
-;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed, not just names its files.
+;; The commands of a recipe: its text with line continuations and tabs blanked, split at `;`, `&&`, and `||`,
+;; each trimmed.
+(def- recipe-commands ((r str)) -> (list str)
+  (trim-all (s/split-str (s/replace-all (s/replace-all (s/replace-all (s/replace-all r "\\" " ") "\t" " ") "&&" ";") "||" ";")
+                         ";")
+            nil))
+
+;; Trim every string in xs.
+(def- trim-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (trim-all (cdr xs) (cons (s/trim (car xs)) acc))))
+
+;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: one of its recipe commands
+;; must be exactly the runner invocation with --lean-only --require-lean.
 (def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
-  (let ((r (recipe-of lines "verify-audio-rt")))
-    (if (and (s/contains r "tests/audio_rt/run_audio_rt_tests.aln") (s/contains r "--require-lean"))
+  (let ((want "build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean"))
+    (if (not (null (member want (recipe-commands (recipe-of lines "verify-audio-rt")))))
       0
       (progn
-        (print-err "[FAIL] Makefile verify-audio-rt: recipe must run tests/audio_rt/run_audio_rt_tests.aln --require-lean")
+        (print-err (cat "[FAIL] Makefile verify-audio-rt: a recipe command must be exactly '" want "'"))
         1))))
 
 ;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.

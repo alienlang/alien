@@ -7,10 +7,10 @@
 ;;; temporary directory, in parallel. Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
 ;;; Lean gate (section 6.4): the model must follow the source rules, declare every required theorem, and match the
 ;;; frozen statement contract AdspContract.txt, and AdspCertificates.lean must equal its audio_rt.cert rendering byte
-;;; for byte (weakened, deleted, and redefined model copies must be rejected); with `lean` (exact 4.36.0;
+;;; for byte (weakened, deleted, redefined, and comment-hidden model copies must be rejected); with `lean` (exact 4.36.0;
 ;;; --require-lean fails closed without it) `run_verify.aln --verify-acr-file` must accept a private snapshot of the
 ;;; compared bytes with every theorem audited, and reject an injected `sorry`, a dropped axiom report, and a broken
-;;; proof for exactly those reasons.
+;;; proof (a Lean error, exit 1) for exactly those reasons.
 
 (import cli :as cli)
 (import sh :as sh)
@@ -195,24 +195,32 @@
 (def- sections-violations ((secs (list str)) (acc (list str))) -> (list str)
   (if (null secs) acc (sections-violations (cdr secs) (append acc (cert/cert-source-violations (car secs))))))
 
-;; Model-level negatives: a weakened statement, a deleted required theorem, a redefined definition, an Init-only
-;; breach with a tab, and a one-byte edit must each be rejected or seen as stale.
+;; Model-level negatives: a weakened statement (one also inside a record update), a deleted required theorem, a
+;; redefined definition, a theorem hidden behind a comment, Init-only breaches with a tab and behind a comment, and
+;; a one-byte edit must each be rejected or seen as stale.
 (def- gate-negatives ((model str) (contract str)) -> bool !io
   (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
+         (recupd (replace-once model "contents { r with mem := writes r.N r.mem r.P xs } = contents r"
+                               "contents { r with mem := r.mem } = contents r"))
          (gone (replace-once model "theorem drain_exact " "theorem drain_exact_gone "))
          (redef (replace-once model "  | p, F, [] => p = F\n" "  | _, _, [] => True\n"))
-         (tabimp (cat "import\tStd\n" model)))
+         (hidden (replace-once model "theorem split_invariant " "/- the original -/ theorem split_invariant "))
+         (tabimp (cat "import\tStd\n" model))
+         (cmtimp (cat "/- a note -/ import Std\n" model)))
     (cond
-      ((or (equal weak "") (equal gone "") (equal redef ""))
+      ((or (equal weak "") (equal recupd "") (equal gone "") (equal redef "") (equal hidden ""))
        (gate-fail "negative test setup: a mutation target is missing from the model"))
       ((not (model-rejected-p weak contract)) (gate-fail "a weakened group_atomic statement was accepted"))
+      ((not (model-rejected-p recupd contract)) (gate-fail "a weakened writes_invisible statement was accepted"))
       ((not (model-rejected-p gone contract)) (gate-fail "a deleted drain_exact theorem was accepted"))
       ((not (model-rejected-p redef contract)) (gate-fail "a redefined Covers was accepted"))
+      ((not (model-rejected-p hidden contract)) (gate-fail "a theorem behind a comment was accepted"))
       ((not (model-rejected-p tabimp contract)) (gate-fail "a tab-separated import was accepted"))
+      ((not (model-rejected-p cmtimp contract)) (gate-fail "an import behind a comment was accepted"))
       ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
        (gate-fail "the freshness check cannot see a one-byte model edit"))
       (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
-                            " required theorems present, statement contract unchanged; 5 model negatives rejected"))
+                            " required theorems present, statement contract unchanged; 8 model negatives rejected"))
                 t)))))
 
 ;; True when run_verify rejected a copy for the expected reason.
@@ -244,7 +252,7 @@
           ((not (rejected-for r1 "forbidden token(s) [sorry]")) (gate-fail "an injected sorry was not rejected as such"))
           ((not (rejected-for r2 "without a '#print axioms' command: AdspCertificates.ring_fifo"))
            (gate-fail "a dropped axiom report was not rejected as such"))
-          ((not (rejected-for r3 "lean exited")) (gate-fail "a broken proof was not rejected by Lean"))
+          ((not (rejected-for r3 "lean exited 1")) (gate-fail "a broken proof was not rejected by a Lean error"))
           (t (progn (print (cat "[OK] verify-audio-rt: " (str n) " theorems verified on a private snapshot; an injected "
                                 "sorry, a dropped axiom report and a broken proof are rejected for those reasons"))
                     t)))))))

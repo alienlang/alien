@@ -28,27 +28,38 @@
 (def- violations-n ((text str) (n i64)) -> bool
   (fx= (len (cert/cert-source-violations text)) n))
 
-;; Group 2: the source rules accept a clean model and section and reject each forbidden construct once.
+;; True when text breaks at least one source rule.
+(def- rejects ((text str)) -> bool
+  (not (null (cert/cert-source-violations text))))
+
+;; Group 2: the source rules accept a clean model and section and reject each forbidden construct; comments are
+;; not code.
 (def- t-violations () -> bool
   (let ((m (clean-model)))
     (and (violations-n m 0)
          (violations-n (clean-section) 0)
-         (violations-n (cat "import Std\n" m) 1)
-         (violations-n (cat "  import Init\n" m) 1)
-         (violations-n (cat "import\tStd\n" m) 1)
-         (violations-n (cat "import\n" m) 1)
-         (violations-n (cat "axiom\tbad : False\n" m) 1)
-         (violations-n (cat m "namespace\tOther\nend Other\n") 1)
+         (rejects (cat "import Std\n" m))
+         (rejects (cat "  import Init\n" m))
+         (rejects (cat "import\tStd\n" m))
+         (rejects (cat "import\n" m))
+         (rejects (cat "/- a note -/ import Std\n" m))
+         (rejects (cat "axiom\tbad : False\n" m))
+         (rejects (cat m "namespace\tOther\nend Other\n"))
+         (rejects (cat m "axiom bad : False\n"))
+         (rejects (cat m "theorem s : 1 = 2 := by sorry\n"))
+         (rejects (cat m "example : True := by native_decide\n"))
+         (rejects (cat m "set_option maxHeartbeats 0\n"))
+         (rejects (cat m "namespace Other\nend Other\n"))
+         (rejects (cat m "section\nend\n"))
+         (rejects "theorem t : True := trivial\n")
+         (rejects (cat m "namespace AdspCertificates\nend AdspCertificates\n"))
+         (rejects (cat m "abbrev z : Nat := 1\n"))
+         (rejects (cat m "@[simp] theorem h : True := trivial\n"))
+         (rejects (cat m "#eval 1\n"))
+         (violations-n (cat m "  theorem hidden : True := trivial\n") 1)
          (violations-n (cat m "-- importance and axiomatic words are fine\n") 0)
-         (violations-n (cat m "axiom bad : False\n") 1)
-         (violations-n (cat m "theorem s : 1 = 2 := by sorry\n") 1)
-         (violations-n (cat m "-- admit\n") 1)
-         (violations-n (cat m "example : True := by native_decide\n") 1)
-         (violations-n (cat m "set_option maxHeartbeats 0\n") 1)
-         (violations-n (cat m "namespace Other\nend Other\n") 1)
-         (violations-n (cat m "section\nend\n") 1)
-         (violations-n "theorem t : True := trivial\n" 1)
-         (violations-n (cat m "namespace AdspCertificates\nend AdspCertificates\n") 1)
+         (violations-n (cat m "-- admit, sorry, import, and axiom in a comment\n") 0)
+         (violations-n (cat m "/- import Std\n   axiom x : False -/\n") 0)
          (violations-n (cat m "-- sorryless and admitted words are fine\n") 0))))
 
 ;; Group 3: the axiom audit block has a comment line and one report per name, in order.
@@ -93,15 +104,24 @@
 ;; Group 6: the statement contract holds every definition and theorem statement, and only those.
 (def- t-spec () -> bool
   (let* ((m (spec-model))
-         (sp (cert/cert-spec m)))
+         (sp (cert/cert-spec m))
+         (rec (cat m "structure Rg where\n  a : Nat\n  b : Nat\n\n"
+                   "theorem upd (r : Rg) : { r with a := r.a + 1 }.b = r.b := rfl\n"))
+         (rsp (cert/cert-spec rec)))
     (and (equal sp (cat "def Covers : Nat → Prop | 0 => True | _ => False\n"
                         "theorem a (n : Nat) : n ≤ n + 1\ntheorem b : True\n"))
-         (equal (cert/cert-spec (cert/cert-spec m)) (cert/cert-spec (cert/cert-spec m)))
          (equal (cert/cert-spec (cat m "\n")) sp)
+         (equal (cert/cert-spec (cat m "-- a closing remark\n")) sp)
          (equal (cert/cert-spec (s-replace m "  omega\n" "  simp\n")) sp)
          (not (equal (cert/cert-spec (s-replace m "n ≤ n + 1" "n ≤ n + 2")) sp))
          (not (equal (cert/cert-spec (s-replace m "| _ => False" "| _ => True")) sp))
-         (not (equal (cert/cert-spec (s-replace m "theorem b : True := trivial\n\n" "")) sp)))))
+         (not (equal (cert/cert-spec (s-replace m "theorem b : True := trivial\n\n" "")) sp))
+         (equal rsp (cat sp "structure Rg where a : Nat b : Nat\n"
+                         "theorem upd (r : Rg) : { r with a := r.a + 1 }.b = r.b\n"))
+         (not (equal (cert/cert-spec (s-replace rec "{ r with a := r.a + 1 }.b = r.b" "{ r with a := r.a }.b = r.b"))
+                     rsp))
+         (equal (cert/cert-theorem-names (s-replace m "theorem b : True := trivial" "/- theorem b : True := trivial -/"))
+                (list "a")))))
 
 ;; Replace the first occurrence of old in text with new, or return text unchanged.
 (def- s-replace ((text str) (old str) (new str)) -> str

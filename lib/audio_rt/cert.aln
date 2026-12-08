@@ -80,7 +80,8 @@
     (list "exact_eval_eq_word_eval" "mask_range" "clamp_range" "modular_range" "cost_le_bound"
           "segments_partition" "blocks_partition" "spaced_count_le" "segments_count_le" "cost_segments_le"
           "cost_blocks_le" "runSeg_eq_runCall" "segLen_props" "split_invariant" "split_invariant_seq"
-          "block_step_frames" "bufOk_frame" "ring_wrap_ok" "ring_no_overflow" "when_delta_ok" "ring_fifo"
+          "block_step_frames" "block_inputs" "block_step_run" "segLen_end" "schedOk_runCall" "completions_count"
+          "cost_blocks_run" "schedule_when" "ring_wrap_ok" "ring_no_overflow" "when_delta_ok" "ring_fifo"
           "contents_pushN" "writes_invisible" "contents_release" "ring_protocol" "occ_refines" "slot_refines"
           "drain_facts" "drain_within_prefix" "malformed_skipped" "drain_budget_stop" "drain_skipped"
           "group_atomic" "applied_frames_monotone" "drain_exact" "schedule_on_time"))
@@ -95,12 +96,39 @@
          "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
          "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
 
+  ;; The code of one line outside comments, given the block-comment depth it starts at: the code and the depth at
+  ;; the line's end. `--` starts a line comment; `/-` (docstrings included) opens a block comment and `-/` closes
+  ;; one, nested as in Lean.
+  (def- code-scan ((line str) (i i64) (depth i64) (acc str)) -> (pair str i64)
+    (if (fx> depth 0)
+      (let* ((o (string-find line "/-" i))
+             (c (string-find line "-/" i)))
+        (cond ((and (fx< o 0) (fx< c 0)) (cons acc depth))
+              ((and (fx>= o 0) (or (fx< c 0) (fx< o c))) (code-scan line (fx+ o 2) (fx+ depth 1) acc))
+              (t (code-scan line (fx+ c 2) (fx- depth 1) acc))))
+      (let* ((d (string-find line "--" i))
+             (o (string-find line "/-" i)))
+        (cond ((and (fx< d 0) (fx< o 0)) (cons (cat acc (sub line i (len line))) 0))
+              ((and (fx>= d 0) (or (fx< o 0) (fx< d o))) (cons (cat acc (sub line i d)) 0))
+              (t (code-scan line (fx+ o 2) 1 (cat acc (sub line i o))))))))
+
+  ;; The code lines of text, comments removed and line structure kept, from block-comment depth depth.
+  (def- code-lines-from ((lines (list str)) (depth i64) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((r (code-scan (car lines) 0 depth "")))
+        (code-lines-from (cdr lines) (cdr r) (cons (car r) acc)))))
+
+  ;; The code lines of a certificate source: every line, with its comments removed.
+  (def- code-lines ((text str)) -> (list str)
+    (code-lines-from (split-lines text) 0 nil))
+
   ;; The name after a line-initial `theorem `, or "" when the line declares no theorem.
   (def- theorem-name ((line str)) -> str
     (if (starts-with line "theorem ")
       (let* ((rest (sub line 8 (len line)))
              (sp (string-find rest " " 0)))
-        (if (fx< sp 0) rest (sub rest 0 sp)))
+        (if (fx< sp 0) (trim-right rest) (sub rest 0 sp)))
       ""))
 
   ;; Collect the names of line-initial theorem declarations in order.
@@ -110,11 +138,11 @@
       (let ((nm (theorem-name (car lines))))
         (collect-names (cdr lines) (if (equal nm "") acc (cons nm acc))))))
 
-  ;; The theorems a certificate source declares, in order: every line that starts with `theorem `.
+  ;; The theorems a certificate source declares, in order: every code line that starts with `theorem `.
   (def cert-theorem-names ((text str)) -> (list str)
-    (collect-names (split-lines text) nil))
+    (collect-names (code-lines text) nil))
 
-  ;; Count the lines of text that are exactly line.
+  ;; Count the code lines that are exactly line.
   (def- count-lines-eq ((lines (list str)) (line str) (n i64)) -> i64
     (cond ((null lines) n)
           ((equal (trim-right (car lines)) line) (count-lines-eq (cdr lines) line (fx+ n 1)))
@@ -125,37 +153,64 @@
     (let ((tl (trim-left line)))
       (and (starts-with tl keyword) (or (fx= (len tl) (len keyword)) (blank-byte-p (byte tl (len keyword)))))))
 
-  ;; Count the lines that start with keyword as a whole word.
+  ;; Count the code lines that start with keyword as a whole word.
   (def- count-lines-prefix ((lines (list str)) (keyword str) (n i64)) -> i64
     (cond ((null lines) n)
           ((keyword-line-p (car lines) keyword) (count-lines-prefix (cdr lines) keyword (fx+ n 1)))
           (t (count-lines-prefix (cdr lines) keyword n))))
 
-  ;; Words no certificate source may contain anywhere, comments included.
+  ;; Words no certificate source may contain in its code (comments are not code).
   (def- forbidden-tokens () -> (list str)
-    (list "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque" "set_option"))
+    (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
+          "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
+          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "section" "open" "export" "universe"))
 
-  ;; The forbidden tokens that occur in text, as violation messages.
-  (def- token-violations ((text str) (toks (list str)) (acc (list str))) -> (list str)
+  ;; The forbidden words that occur in code, as violation messages.
+  (def- token-violations ((code str) (toks (list str)) (acc (list str))) -> (list str)
     (cond ((null toks) (reverse acc))
-          ((contains-word-from text (car toks) 0)
-           (token-violations text (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
-          (t (token-violations text (cdr toks) acc))))
+          ((contains-word-from code (car toks) 0)
+           (token-violations code (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
+          (t (token-violations code (cdr toks) acc))))
 
-  ;; Violations of the certificate source rules for one model or kernel section, or nil: Init-only (no `import`),
-  ;; no `axiom` declaration, none of the forbidden tokens, exactly one `namespace AdspCertificates` closed by one
-  ;; `end AdspCertificates`, and no other namespace or section, so every theorem is `AdspCertificates.<name>`.
+  ;; True when a code line is at column 0 and does not start a declaration or the namespace block.
+  (def- stray-top-p ((line str)) -> bool
+    (and (fx> (len line) 0) (not (blank-byte-p (byte line 0)))
+         (not (or (starts-with line "def ") (starts-with line "structure ") (starts-with line "inductive ")
+                  (starts-with line "theorem ") (starts-with line "namespace ") (starts-with line "end ")))))
+
+  ;; True when an indented code line starts a declaration, which would hide it from the theorem and contract scans.
+  (def- hidden-decl-p ((line str)) -> bool
+    (and (fx> (len line) 0) (blank-byte-p (byte line 0))
+         (or (keyword-line-p line "theorem") (keyword-line-p line "def") (keyword-line-p line "structure")
+             (keyword-line-p line "inductive"))))
+
+  ;; The code lines that break the layout rules.
+  (def- layout-violations ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((stray-top-p (car lines))
+           (layout-violations (cdr lines) (cons (cat "an unexpected top-level line: " (car lines)) acc)))
+          ((hidden-decl-p (car lines))
+           (layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
+          (t (layout-violations (cdr lines) acc))))
+
+  ;; Join code lines with newlines.
+  (def- join-code ((lines (list str)) (acc str)) -> str
+    (if (null lines) acc (join-code (cdr lines) (cat acc (car lines) "\n"))))
+
+  ;; Violations of the certificate source rules for one model or kernel section, or nil. The rules look only at
+  ;; code (comments removed): Init-only (no `import`), no `axiom`, none of the other forbidden words, every
+  ;; top-level line a `def`, `structure`, `inductive`, or `theorem` declaration or one of exactly one
+  ;; `namespace AdspCertificates` and one `end AdspCertificates` line, and no indented declaration, so every
+  ;; theorem is `AdspCertificates.<name>` and every declaration is seen by the theorem and contract scans.
   (def cert-source-violations ((text str)) -> (list str)
-    (let* ((lines (split-lines text))
+    (let* ((lines (code-lines text))
            (ns (cat "namespace " (cert-namespace)))
            (en (cat "end " (cert-namespace)))
-           (v-import (if (fx> (count-lines-prefix lines "import" 0) 0) (list "an import (the certificate is Init-only)") nil))
-           (v-axiom (if (fx> (count-lines-prefix lines "axiom" 0) 0) (list "an axiom declaration") nil))
            (v-ns (if (and (fx= (count-lines-eq lines ns 0) 1) (fx= (count-lines-eq lines en 0) 1)
-                          (fx= (count-lines-prefix lines "namespace" 0) 1) (fx= (count-lines-prefix lines "section" 0) 0))
+                          (fx= (count-lines-prefix lines "namespace" 0) 1) (fx= (count-lines-prefix lines "end" 0) 1))
                    nil
                    (list (cat "not exactly one '" ns "' ... '" en "' block")))))
-      (append v-import (append v-axiom (append v-ns (token-violations text (forbidden-tokens) nil))))))
+      (append v-ns (append (layout-violations lines nil) (token-violations (join-code lines "") (forbidden-tokens) nil)))))
 
   ;; The required theorems that names lacks, in order.
   (def- missing-from ((req (list str)) (names (list str)) (acc (list str))) -> (list str)
@@ -179,41 +234,52 @@
           (t (squash-from text (fx+ i 1) nil
                           (cat acc (if (and gap (fx> (len acc) 0)) " " "") (sub text i (fx+ i 1)))))))
 
-  ;; One contract entry: a theorem's text up to its `:=`, or a definition's whole text, whitespace collapsed.
-  (def- spec-entry ((text str) (thm bool)) -> str
-    (let ((i (if thm (string-find text ":=" 0) -1)))
-      (squash-from (if (fx< i 0) text (sub text 0 i)) 0 nil "")))
+  ;; The index of the first `:=` at bracket depth 0 in text from i (`(`, `[`, `{`, and `⟨` nest), or -1.
+  (def- assign-at-depth0 ((text str) (i i64) (depth i64)) -> i64
+    (cond ((fx>= (fx+ i 1) (len text)) -1)
+          ((and (fx= depth 0) (fx= (byte text i) 58) (fx= (byte text (fx+ i 1)) 61)) i)
+          ((or (fx= (byte text i) 40) (fx= (byte text i) 91) (fx= (byte text i) 123))
+           (assign-at-depth0 text (fx+ i 1) (fx+ depth 1)))
+          ((or (fx= (byte text i) 41) (fx= (byte text i) 93) (fx= (byte text i) 125))
+           (assign-at-depth0 text (fx+ i 1) (fx- depth 1)))
+          ((starts-with (sub text i (len text)) "⟨") (assign-at-depth0 text (fx+ i 3) (fx+ depth 1)))
+          ((starts-with (sub text i (len text)) "⟩") (assign-at-depth0 text (fx+ i 3) (fx- depth 1)))
+          (t (assign-at-depth0 text (fx+ i 1) depth))))
 
-  ;; Scan lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside a
-  ;; definition, and 3 inside a proof.
+  ;; Scan code lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside
+  ;; a definition, and 3 inside a proof. A theorem statement ends at its first `:=` at bracket depth 0; a definition
+  ;; runs to the next top-level code line.
   (def- spec-scan ((lines (list str)) (mode i64) (cur str) (acc (list str))) -> (list str)
     (cond
-      ((null lines) (reverse (if (fx= mode 2) (cons (spec-entry cur nil) acc) acc)))
+      ((null lines) (reverse (if (fx= mode 2) (cons (squash-from cur 0 nil "") acc) acc)))
       ((fx= mode 1)
-       (let ((c (cat cur "\n" (car lines))))
-         (if (contains-word-from (car lines) ":=" 0)
-           (spec-scan (cdr lines) 3 "" (cons (spec-entry c t) acc))
+       (let* ((c (cat cur "\n" (car lines)))
+              (k (assign-at-depth0 c 0 0)))
+         (if (fx>= k 0)
+           (spec-scan (cdr lines) 3 "" (cons (squash-from (sub c 0 k) 0 nil "") acc))
            (spec-scan (cdr lines) 1 c acc))))
       ((fx= mode 2)
-       (if (equal (trim-right (car lines)) "")
-         (spec-scan (cdr lines) 0 "" (cons (spec-entry cur nil) acc))
+       (if (and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))))
+         (spec-scan lines 0 "" (cons (squash-from cur 0 nil "") acc))
          (spec-scan (cdr lines) 2 (cat cur "\n" (car lines)) acc)))
       ((spec-start-p (car lines))
-       (let ((thm (starts-with (car lines) "theorem ")))
-         (if (and thm (contains-word-from (car lines) ":=" 0))
-           (spec-scan (cdr lines) 3 "" (cons (spec-entry (car lines) t) acc))
-           (spec-scan (cdr lines) (if thm 1 2) (car lines) acc))))
+       (if (starts-with (car lines) "theorem ")
+         (let ((k (assign-at-depth0 (car lines) 0 0)))
+           (if (fx>= k 0)
+             (spec-scan (cdr lines) 3 "" (cons (squash-from (sub (car lines) 0 k) 0 nil "") acc))
+             (spec-scan (cdr lines) 1 (car lines) acc)))
+         (spec-scan (cdr lines) 2 (car lines) acc)))
       (t (spec-scan (cdr lines) mode cur acc))))
 
   ;; Join entries, one per line.
   (def- join-lines ((xs (list str)) (acc str)) -> str
     (if (null xs) acc (join-lines (cdr xs) (cat acc (car xs) "\n"))))
 
-  ;; The statement contract of a certificate source: every definition's text and every theorem statement, in order,
-  ;; one per line with whitespace collapsed. Proofs are not part of it, so any change to what the model claims or
-  ;; to the definitions its claims use changes the contract.
+  ;; The statement contract of a certificate source: every definition's code and every theorem statement, in
+  ;; order, one per line with whitespace collapsed and comments removed. Proofs are not part of it, so any change
+  ;; to what the model claims, or to the definitions its claims use, changes the contract.
   (def cert-spec ((text str)) -> str
-    (join-lines (spec-scan (split-lines text) 0 "" nil) ""))
+    (join-lines (spec-scan (code-lines text) 0 "" nil) ""))
 
   ;; Render one `#print axioms` line per name.
   (def- axioms-lines ((names (list str)) (acc str)) -> str

@@ -11,9 +11,12 @@
   Limits, as section 6.4 states them: these theorems cover the shared templates over abstract steps. That a
   concrete kernel instantiates the templates with its own steps, that its packed execution equals frame-by-frame
   execution, and that its emitted code matches the IR are checker facts and audits, not theorems here. The
-  segment-count theorem bounds the segments of a call's cut list; that the dynamic template's segment ends form
-  that cut list is shown one segment at a time (`segLen_props`), not yet over a whole call. The grammar enters
-  only as a predicate the classifier must be sound for, and the ring model is sequential.
+  segment-count theorem bounds the segments of a call's cut list, and `segLen_end` shows that every segment of
+  the dynamic template ends at a cut of those kinds; that a whole call has at most that many segments is not yet
+  proved here, so the segment-loop bound (`cost_segments_le`) is over the cut list's segment program, while the
+  block and control step counts are proved over actual runs (`completions_count`, `cost_blocks_run`). The
+  grammar enters only as a predicate the classifier must be sound for (and the deltas as `DeltaSound`), and the
+  ring model interleaves whole protocol steps over sequentially consistent memory (no weak-memory model).
 -/
 
 namespace AdspCertificates
@@ -699,11 +702,12 @@ theorem cost_blocks_le (B f F : Nat) (hB : 0 < B) (hf : f < B) (step : Prog) (cs
 /-! ## The scheduler template (design section 5.4)
 
 The template over abstract steps, one frame at a time. A frame at absolute position `p` applies the admitted
-events stamped `p` in order (an event step may start crossfades: an idle fade starts, a running one gets a
-pending bank), runs the fused frame steps (which see every running fade's progress, the crossfade mix), then
-advances the scheduler counters (phase 1) and runs what is due at the boundary after the frame (phase 2): every
-fade that reaches its length retires its old instance and promotes a pending bank, then every block or control
-source that completes runs its step over the frames the scheduler buffered for it. Steps are arbitrary functions
+events stamped `p` in order (an event step may start crossfades: an idle fade starts a new instance, a running
+one gets a pending bank), runs the fused frame steps (which see every running fade's progress, the crossfade mix),
+then advances the scheduler counters and buffers the record the frame steps deliver to the block and control
+sources (phase 1), and runs what is due at the boundary after the frame (phase 2): every fade that reaches its
+length retires its old instance and promotes a pending bank, whose new instance starts at once, then every block
+or control source that completes runs its step over the records the scheduler buffered for it. Steps are arbitrary functions
 of their inputs and never see positions, segments, or calls. Positions are absolute stream frames; the emitted
 code keeps them modulo `2^32` and compares them only through `when_delta_ok`. -/
 
@@ -712,14 +716,18 @@ structure Periodic (σ In : Type) where
   period : Nat
   step : σ → List In → σ
 
-/-- A crossfaded filter: its fade length, and the retirement step that runs when a fade ends. -/
+/-- A crossfaded filter: its fade length, the step that starts a new instance (reset from the filter's reset
+image and warmed up from the history window), and the step that retires the old instance when a fade ends. -/
 structure Fade (σ : Type) where
   len : Nat
+  start : σ → σ
   retire : σ → σ
 
-/-- The abstract kernel. -/
+/-- The abstract kernel. `tap` is the record the fused frame steps deliver to the block and control sources at a
+frame (their graph inputs), a function of the same state, input, and fade progress as the frame step. -/
 structure Kernel (σ In Out Ev : Type) where
   frame : σ → In → List (Option Nat) → σ × Out
+  tap : σ → In → List (Option Nat) → In
   event : σ → Ev → σ × List Bool
   periodic : List (Periodic σ In)
   fades : List (Fade σ)
@@ -742,18 +750,23 @@ structure Sched (σ In : Type) where
   ps : List (PState In)
   fs : List FState
 
-/-- Start the fades an event requests: an idle fade starts at progress 0, a running one gets a pending bank. -/
-def startFades : List Bool → List FState → List FState
-  | b :: bs, f :: fs =>
-    (if b then (if f.active then { f with pending := true } else { active := true, prog := 0, pending := false })
-     else f) :: startFades bs fs
-  | _, fs => fs
+/-- Start the fades an event requests: an idle fade starts a new instance at progress 0, a running one gets a
+pending bank (its new instance starts when the running fade ends). -/
+def startFades {σ : Type} : List (Fade σ) → List Bool → List FState → σ → σ × List FState
+  | fd :: fds, b :: bs, f :: fs, s =>
+    let go := b && !f.active
+    let f1 : FState :=
+      if b then (if f.active then { f with pending := true } else { active := true, prog := 0, pending := false })
+      else f
+    let r := startFades fds bs fs (if go then fd.start s else s)
+    (r.1, f1 :: r.2)
+  | _, _, fs, s => (s, fs)
 
 /-- Apply the admitted events stamped exactly at the scheduler's position, in admission order. -/
-def applyAt {σ In Ev : Type} (ev : σ → Ev → σ × List Bool) (evs : List (Nat × Ev)) (st : Sched σ In) :
+def applyAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (st : Sched σ In) :
     Sched σ In :=
   let r := (evs.filter (fun e => decide (e.1 = st.pos))).foldl
-    (fun acc e => let x := ev acc.1 e.2; (x.1, startFades x.2 acc.2)) (st.dsp, st.fs)
+    (fun acc e => let x := k.event acc.1 e.2; startFades k.fades x.2 acc.2 x.1) (st.dsp, st.fs)
   { st with dsp := r.1, fs := r.2 }
 
 /-- The progress of every fade, as the crossfade mix sees it. -/
@@ -763,15 +776,16 @@ def progs (fs : List FState) : List (Option Nat) := fs.map (fun f => if f.active
 def advFades (fs : List FState) : List FState :=
   fs.map (fun f => if f.active then { f with prog := f.prog + 1 } else f)
 
-/-- Phase 1 for periodic sources: every counter advances and every buffer takes the frame's input. -/
+/-- Phase 1 for periodic sources: every counter advances and every buffer takes the frame's delivered record. -/
 def advPeriodic {In : Type} (x : In) (ps : List (PState In)) : List (PState In) :=
   ps.map (fun p => { ctr := p.ctr + 1, buf := p.buf ++ [x] })
 
-/-- Phase 2 for fades: a running fade at its length retires and promotes a pending bank. -/
+/-- Phase 2 for fades: a running fade at its length retires its old instance and promotes a pending bank, whose
+new instance starts at once. -/
 def dueFades {σ : Type} : List (Fade σ) → List FState → σ → σ × List FState
   | fd :: fds, f :: fs, s =>
     let hit := f.active && decide (f.prog = fd.len)
-    let s1 := if hit then fd.retire s else s
+    let s1 := if hit then (if f.pending then fd.start (fd.retire s) else fd.retire s) else s
     let f1 : FState := if hit then { active := f.pending, prog := 0, pending := false } else f
     let r := dueFades fds fs s1
     (r.1, f1 :: r.2)
@@ -797,12 +811,13 @@ def phase2 {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (st : Sched σ In) : 
 def quiet1 {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (inp : Nat → In) (st : Sched σ In) :
     Sched σ In × Out :=
   let r := k.frame st.dsp (inp st.pos) (progs st.fs)
-  ({ dsp := r.1, pos := st.pos + 1, ps := advPeriodic (inp st.pos) st.ps, fs := advFades st.fs }, r.2)
+  ({ dsp := r.1, pos := st.pos + 1, ps := advPeriodic (k.tap st.dsp (inp st.pos) (progs st.fs)) st.ps,
+     fs := advFades st.fs }, r.2)
 
 /-- One frame of the template. -/
 def frameAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
     (st : Sched σ In) : Sched σ In × Out :=
-  let r := quiet1 k inp (applyAt k.event evs st)
+  let r := quiet1 k inp (applyAt k evs st)
   (phase2 k r.1, r.2)
 
 /-- A call over `n` frames with its admitted events; inputs are indexed by absolute position. -/
@@ -1011,7 +1026,7 @@ def runSeg {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × E
   | 0, st => (st, [])
   | fuel + 1, st =>
     if st.pos < stop then
-      let st1 := applyAt k.event evs st
+      let st1 := applyAt k evs st
       let r := quietRun k inp (segLen k evs stop st1) st1
       let q := runSeg k evs inp stop fuel (phase2 k r.1)
       (q.1, r.2 ++ q.2)
@@ -1031,8 +1046,8 @@ def RoomF {σ : Type} : List (Fade σ) → List FState → Nat → Prop
 def NoStamp {Ev : Type} (evs : List (Nat × Ev)) (a b : Nat) : Prop := ∀ e ∈ evs, ¬ (a ≤ e.1 ∧ e.1 < b)
 
 /-- With no event stamped at the current position, applying events changes nothing. -/
-theorem applyAt_none {σ In Ev : Type} (ev : σ → Ev → σ × List Bool) (evs : List (Nat × Ev))
-    (st : Sched σ In) (h : ∀ e ∈ evs, e.1 ≠ st.pos) : applyAt ev evs st = st := by
+theorem applyAt_none {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev))
+    (st : Sched σ In) (h : ∀ e ∈ evs, e.1 ≠ st.pos) : applyAt k evs st = st := by
   have hf : evs.filter (fun e => decide (e.1 = st.pos)) = [] := by
     rw [List.filter_eq_nil_iff]
     intro e he
@@ -1147,8 +1162,8 @@ theorem roomF_mono {σ : Type} :
       exact ⟨fun ha => by have := h1 ha; omega, ih ff a b hab h2⟩
 
 /-- Applying events keeps the position and the periodic sources. -/
-theorem applyAt_pos_ps {σ In Ev : Type} (ev : σ → Ev → σ × List Bool) (evs : List (Nat × Ev))
-    (st : Sched σ In) : (applyAt ev evs st).pos = st.pos ∧ (applyAt ev evs st).ps = st.ps := by
+theorem applyAt_pos_ps {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev))
+    (st : Sched σ In) : (applyAt k evs st).pos = st.pos ∧ (applyAt k evs st).ps = st.ps := by
   simp [applyAt]
 
 /-- One more frame of a call. -/
@@ -1170,10 +1185,10 @@ after the segment start, and no source or fade comes due before the segment's la
 theorem runCall_quiet {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev))
     (inp : Nat → In) :
     ∀ m (st : Sched σ In), 1 ≤ m → NoStamp evs (st.pos + 1) (st.pos + m) →
-      RoomP k.periodic (applyAt k.event evs st).ps m → RoomF k.fades (applyAt k.event evs st).fs m →
+      RoomP k.periodic (applyAt k evs st).ps m → RoomF k.fades (applyAt k evs st).fs m →
       runCall k evs inp m st =
-        (phase2 k (quietRun k inp m (applyAt k.event evs st)).1,
-         (quietRun k inp m (applyAt k.event evs st)).2) := by
+        (phase2 k (quietRun k inp m (applyAt k evs st)).1,
+         (quietRun k inp m (applyAt k evs st)).2) := by
   intro m
   induction m with
   | zero => intro st h; omega
@@ -1182,30 +1197,31 @@ theorem runCall_quiet {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : Lis
     cases m with
     | zero => simp [runCall, frameAt, quietRun]
     | succ m =>
-      have hp' := roomP_adv (inp (applyAt k.event evs st).pos) k.periodic _ _ hp
+      have hp' := roomP_adv (k.tap (applyAt k evs st).dsp (inp (applyAt k evs st).pos) (progs (applyAt k evs st).fs))
+        k.periodic _ _ hp
       have hf' := roomF_adv k.fades _ _ hf
-      have hph : phase2 k (quiet1 k inp (applyAt k.event evs st)).1 =
-          (quiet1 k inp (applyAt k.event evs st)).1 := by
+      have hph : phase2 k (quiet1 k inp (applyAt k evs st)).1 =
+          (quiet1 k inp (applyAt k evs st)).1 := by
         apply phase2_id
         · exact roomP_mono _ _ 1 (m + 1) (by omega) hp'
         · exact roomF_mono _ _ 1 (m + 1) (by omega) hf'
-      have hpos := (applyAt_pos_ps k.event evs st).1
-      have hq1pos : (quiet1 k inp (applyAt k.event evs st)).1.pos = st.pos + 1 := by
+      have hpos := (applyAt_pos_ps k evs st).1
+      have hq1pos : (quiet1 k inp (applyAt k evs st)).1.pos = st.pos + 1 := by
         simp [quiet1, hpos]
-      have hnone : applyAt k.event evs (quiet1 k inp (applyAt k.event evs st)).1 =
-          (quiet1 k inp (applyAt k.event evs st)).1 := by
+      have hnone : applyAt k evs (quiet1 k inp (applyAt k evs st)).1 =
+          (quiet1 k inp (applyAt k evs st)).1 := by
         apply applyAt_none
         intro e he heq
         have := hns e he
         omega
-      have hih := ih (quiet1 k inp (applyAt k.event evs st)).1 (by omega)
+      have hih := ih (quiet1 k inp (applyAt k evs st)).1 (by omega)
         (by intro e he hr; rw [hq1pos] at hr; exact hns e he ⟨by omega, by omega⟩)
         (by rw [hnone]; exact hp') (by rw [hnone]; exact hf')
       rw [hnone] at hih
       rw [runCall_succ]
       have hfr : frameAt k evs inp st =
-          (phase2 k (quiet1 k inp (applyAt k.event evs st)).1, (quiet1 k inp (applyAt k.event evs st)).2) := rfl
-      rw [hfr, hph, hih, quietRun_succ k inp (m + 1) (applyAt k.event evs st)]
+          (phase2 k (quiet1 k inp (applyAt k evs st)).1, (quiet1 k inp (applyAt k evs st)).2) := rfl
+      rw [hfr, hph, hih, quietRun_succ k inp (m + 1) (applyAt k evs st)]
 
 /-- Every source is below its period (the scheduler state at a segment start). -/
 def CtrLt {σ In : Type} : List (Periodic σ In) → List (PState In) → Prop
@@ -1217,10 +1233,11 @@ def ProgLt {σ : Type} : List (Fade σ) → List FState → Prop
   | fd :: fds, f :: fs => (f.active = true → f.prog < fd.len) ∧ ProgLt fds fs
   | _, _ => True
 
-/-- A well-formed scheduler state at a segment start: positive periods and fade lengths, counters below them. -/
+/-- A well-formed scheduler state at a segment start: positive periods and fade lengths, counters below them, and
+one scheduler entry for every configured source and every crossfaded filter. -/
 def SchedOk {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (st : Sched σ In) : Prop :=
   (∀ src ∈ k.periodic, 0 < src.period) ∧ (∀ fd ∈ k.fades, 0 < fd.len) ∧
-  CtrLt k.periodic st.ps ∧ ProgLt k.fades st.fs
+  CtrLt k.periodic st.ps ∧ ProgLt k.fades st.fs ∧ st.ps.length = k.periodic.length ∧ st.fs.length = k.fades.length
 
 /-- The nearest stamp is at most the cap, and no stamp after `q` comes before it. -/
 theorem nextStamp_bounds {Ev : Type} (q : Nat) :
@@ -1311,7 +1328,7 @@ theorem segLen_props {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List
     1 ≤ segLen k evs stop st ∧ segLen k evs stop st ≤ stop - st.pos ∧
     RoomP k.periodic st.ps (segLen k evs stop st) ∧ RoomF k.fades st.fs (segLen k evs stop st) ∧
     NoStamp evs (st.pos + 1) (st.pos + segLen k evs stop st) := by
-  obtain ⟨_, _, hc, hp⟩ := hok
+  obtain ⟨_, _, hc, hp, _, _⟩ := hok
   obtain ⟨n1, n2, n3⟩ := nextStamp_bounds st.pos evs (stop - st.pos)
   obtain ⟨d1, d2, d3⟩ := minDue_bounds k.periodic st.ps (stop - st.pos)
   obtain ⟨f1, f2, f3⟩ := minFade_bounds k.fades st.fs (stop - st.pos)
@@ -1352,26 +1369,26 @@ theorem quietRun_effects {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (inp : 
       rw [this] at h
       exact roomF_adv _ _ _ h
 
-/-- Starting fades keeps every running fade below its length. -/
+/-- Starting fades keeps every running fade below its length and keeps one entry per fade. -/
 theorem progLt_start {σ : Type} :
-    ∀ (fds : List (Fade σ)) (bs : List Bool) (fs : List FState), (∀ fd ∈ fds, 0 < fd.len) → ProgLt fds fs →
-      ProgLt fds (startFades bs fs) := by
+    ∀ (fds : List (Fade σ)) (bs : List Bool) (fs : List FState) (s : σ), (∀ fd ∈ fds, 0 < fd.len) →
+      ProgLt fds fs → ProgLt fds (startFades fds bs fs s).2 ∧ (startFades fds bs fs s).2.length = fs.length := by
   intro fds
   induction fds with
-  | nil => intro bs fs _ _; cases bs <;> cases fs <;> trivial
+  | nil => intro bs fs s _ h; exact ⟨by cases fs <;> exact h, by simp [startFades]⟩
   | cons fd fds ih =>
-    intro bs fs hpos h
+    intro bs fs s hpos h
     cases bs with
-    | nil => cases fs <;> exact h
+    | nil => exact ⟨by cases fs <;> exact h, by cases fs <;> simp [startFades]⟩
     | cons b bs =>
       cases fs with
-      | nil => trivial
+      | nil => exact ⟨trivial, rfl⟩
       | cons f ff =>
         obtain ⟨h1, h2⟩ := h
         have hfd := hpos fd List.mem_cons_self
-        have hrest := ih bs ff (fun x hx => hpos x (List.mem_cons_of_mem fd hx)) h2
-        simp only [startFades, ProgLt]
-        refine ⟨?_, hrest⟩
+        have hrest := fun s' => ih bs ff s' (fun x hx => hpos x (List.mem_cons_of_mem fd hx)) h2
+        simp only [startFades, ProgLt, List.length_cons]
+        refine ⟨⟨?_, (hrest _).1⟩, by rw [(hrest _).2]⟩
         cases b with
         | false => simpa using h1
         | true =>
@@ -1381,22 +1398,22 @@ theorem progLt_start {σ : Type} :
 
 /-- Applying events keeps a scheduler state well formed. -/
 theorem ok_applyAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (st : Sched σ In)
-    (h : SchedOk k st) : SchedOk k (applyAt k.event evs st) := by
-  obtain ⟨hp, hf, hc, hpl⟩ := h
-  refine ⟨hp, hf, by simp [applyAt]; exact hc, ?_⟩
-  unfold applyAt
-  simp only
-  generalize evs.filter (fun e => decide (e.1 = st.pos)) = l
-  suffices ∀ (l : List (Nat × Ev)) (acc : σ × List FState), ProgLt k.fades acc.2 →
-      ProgLt k.fades (l.foldl (fun acc e => let x := k.event acc.1 e.2; (x.1, startFades x.2 acc.2)) acc).2 by
-    exact this l (st.dsp, st.fs) hpl
+    (h : SchedOk k st) : SchedOk k (applyAt k evs st) := by
+  obtain ⟨hp, hf, hc, hpl, hlp, hlf⟩ := h
+  suffices ∀ (l : List (Nat × Ev)) (acc : σ × List FState), ProgLt k.fades acc.2 → acc.2.length = k.fades.length →
+      ProgLt k.fades (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades x.2 acc.2 x.1) acc).2 ∧
+      (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades x.2 acc.2 x.1) acc).2.length =
+        k.fades.length by
+    obtain ⟨r1, r2⟩ := this (evs.filter (fun e => decide (e.1 = st.pos))) (st.dsp, st.fs) hpl hlf
+    exact ⟨hp, hf, by simp [applyAt]; exact hc, r1, by simp [applyAt]; exact hlp, r2⟩
   intro l
   induction l with
-  | nil => intro acc h; exact h
+  | nil => intro acc h1 h2; exact ⟨h1, h2⟩
   | cons e es ih =>
-    intro acc h
+    intro acc h1 h2
     simp only [List.foldl_cons]
-    exact ih _ (progLt_start k.fades _ _ hf h)
+    obtain ⟨q1, q2⟩ := progLt_start k.fades (k.event acc.1 e.2).2 acc.2 (k.event acc.1 e.2).1 hf h1
+    exact ih _ q1 (by rw [q2]; exact h2)
 
 /-- Phase 2 leaves every source below its period. -/
 theorem ctrLt_due {σ In : Type} :
@@ -1446,6 +1463,45 @@ theorem progLt_due {σ : Type} :
         simp only [ha, Bool.true_and, decide_eq_false_iff_not] at hhit
         omega
 
+/-- Phase 2 for fades keeps one entry per fade. -/
+theorem dueFades_length {σ : Type} :
+    ∀ (fds : List (Fade σ)) (fs : List FState) (s : σ), (dueFades fds fs s).2.length = fs.length := by
+  intro fds
+  induction fds with
+  | nil => intro fs s; cases fs <;> rfl
+  | cons fd fds ih =>
+    intro fs s
+    cases fs with
+    | nil => rfl
+    | cons f ff => simp only [dueFades, List.length_cons]; rw [ih]
+
+/-- Phase 2 for sources keeps one entry per source. -/
+theorem duePeriodic_length {σ In : Type} :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)) (s : σ), (duePeriodic srcs ps s).2.length = ps.length := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps s; cases ps <;> rfl
+  | cons src srcs ih =>
+    intro ps s
+    cases ps with
+    | nil => rfl
+    | cons p pp => simp only [duePeriodic, List.length_cons]; rw [ih]
+
+/-- Quiet frames keep one entry per source and per fade. -/
+theorem quietRun_length {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (inp : Nat → In) :
+    ∀ m (st : Sched σ In), (quietRun k inp m st).1.ps.length = st.ps.length ∧
+      (quietRun k inp m st).1.fs.length = st.fs.length := by
+  intro m
+  induction m with
+  | zero => intro st; exact ⟨rfl, rfl⟩
+  | succ m ih =>
+    intro st
+    rw [quietRun_succ]
+    obtain ⟨h1, h2⟩ := ih (quiet1 k inp st).1
+    refine ⟨?_, ?_⟩
+    · rw [h1]; simp [quiet1, advPeriodic]
+    · rw [h2]; simp [quiet1, advFades]
+
 /-- `runSeg_eq_runCall`: the segmented template equals frame-at-a-time execution, from any well-formed state, for
 any events, inputs, and stop position. -/
 theorem runSeg_eq_runCall {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev))
@@ -1463,26 +1519,31 @@ theorem runSeg_eq_runCall {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs :
     intro st hok hle hf
     by_cases hlt : st.pos < stop
     · have hok1 := ok_applyAt k evs st hok
-      have hpos1 := (applyAt_pos_ps k.event evs st).1
-      have hlt1 : (applyAt k.event evs st).pos < stop := by rw [hpos1]; exact hlt
-      obtain ⟨l1, l2, l3, l4, l5⟩ := segLen_props k evs stop (applyAt k.event evs st) hok1 hlt1
+      have hpos1 := (applyAt_pos_ps k evs st).1
+      have hlt1 : (applyAt k evs st).pos < stop := by rw [hpos1]; exact hlt
+      obtain ⟨l1, l2, l3, l4, l5⟩ := segLen_props k evs stop (applyAt k evs st) hok1 hlt1
       rw [hpos1] at l2 l5
-      generalize hl : segLen k evs stop (applyAt k.event evs st) = l at l1 l2 l3 l4 l5
+      generalize hl : segLen k evs stop (applyAt k evs st) = l at l1 l2 l3 l4 l5
       have hq := runCall_quiet k evs inp l st l1 l5 l3 l4
-      obtain ⟨e1, e2, e3⟩ := quietRun_effects k inp l (applyAt k.event evs st) 0
+      obtain ⟨e1, e2, e3⟩ := quietRun_effects k inp l (applyAt k evs st) 0
       have hp0 := e2 (by simpa using l3)
       have hf0 := e3 (by simpa using l4)
-      have hok2 : SchedOk k (phase2 k (quietRun k inp l (applyAt k.event evs st)).1) := by
-        obtain ⟨hp, hfl, _, _⟩ := hok
-        refine ⟨hp, hfl, ?_, ?_⟩
+      have hok2 : SchedOk k (phase2 k (quietRun k inp l (applyAt k evs st)).1) := by
+        obtain ⟨hp, hfl, _, _, hlp, hlf⟩ := hok1
+        obtain ⟨ql1, ql2⟩ := quietRun_length k inp l (applyAt k evs st)
+        refine ⟨hp, hfl, ?_, ?_, ?_, ?_⟩
         · simp only [phase2]
           exact ctrLt_due k.periodic _ _ hp hp0
         · simp only [phase2]
           exact progLt_due k.fades _ _ hfl hf0
-      have hpos2 : (phase2 k (quietRun k inp l (applyAt k.event evs st)).1).pos = st.pos + l := by
+        · simp only [phase2]
+          rw [duePeriodic_length, ql1, hlp]
+        · simp only [phase2]
+          rw [dueFades_length, ql2, hlf]
+      have hpos2 : (phase2 k (quietRun k inp l (applyAt k evs st)).1).pos = st.pos + l := by
         simp only [phase2]; rw [e1, hpos1]
       have hsplit : stop - st.pos = l + (stop - (st.pos + l)) := by omega
-      have hih := ih (phase2 k (quietRun k inp l (applyAt k.event evs st)).1) hok2 (by rw [hpos2]; omega)
+      have hih := ih (phase2 k (quietRun k inp l (applyAt k evs st)).1) hok2 (by rw [hpos2]; omega)
         (by rw [hpos2]; omega)
       rw [hpos2] at hih
       rw [hsplit, runCall_add, hq]
@@ -1492,12 +1553,324 @@ theorem runSeg_eq_runCall {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs :
       rw [this]
       simp [runSeg, hlt, runCall]
 
-/-! ### Block buffers -/
+/-- A source below its period has room for one more frame. -/
+theorem ctrLt_room1 {σ In : Type} :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), CtrLt srcs ps → RoomP srcs ps 1 := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps _; cases ps <;> trivial
+  | cons src srcs ih =>
+    intro ps h
+    cases ps with
+    | nil => trivial
+    | cons p pp => obtain ⟨h1, h2⟩ := h; exact ⟨by omega, ih pp h2⟩
 
-/-- Each source's buffer holds, in order, the inputs of the frames since its last completion. -/
-def BufOk {σ In : Type} (inp : Nat → In) (pos : Nat) : List (Periodic σ In) → List (PState In) → Prop
+/-- A running fade below its length has room for one more frame. -/
+theorem progLt_room1 {σ : Type} :
+    ∀ (fds : List (Fade σ)) (fs : List FState), ProgLt fds fs → RoomF fds fs 1 := by
+  intro fds
+  induction fds with
+  | nil => intro fs _; cases fs <;> trivial
+  | cons fd fds ih =>
+    intro fs h
+    cases fs with
+    | nil => trivial
+    | cons f ff => obtain ⟨h1, h2⟩ := h; exact ⟨fun ha => by have := h1 ha; omega, ih ff h2⟩
+
+/-- `schedOk_frameAt`: every frame keeps the scheduler state well formed. -/
+theorem schedOk_frameAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st : Sched σ In) (h : SchedOk k st) : SchedOk k (frameAt k evs inp st).1 := by
+  obtain ⟨hp, hf, hc, hpl, hlp, hlf⟩ := ok_applyAt k evs st h
+  have hr := roomP_adv (k.tap (applyAt k evs st).dsp (inp (applyAt k evs st).pos) (progs (applyAt k evs st).fs))
+    k.periodic _ 0 (ctrLt_room1 _ _ hc)
+  have hrf := roomF_adv k.fades _ 0 (progLt_room1 _ _ hpl)
+  refine ⟨hp, hf, ?_, ?_, ?_, ?_⟩
+  · simp only [frameAt, phase2, quiet1]; exact ctrLt_due k.periodic _ _ hp hr
+  · simp only [frameAt, phase2, quiet1]; exact progLt_due k.fades _ _ hf hrf
+  · simp only [frameAt, phase2, quiet1]; rw [duePeriodic_length]; simp [advPeriodic, hlp]
+  · simp only [frameAt, phase2, quiet1]; rw [dueFades_length]; simp [advFades, hlf]
+
+/-- `schedOk_runCall`: a call keeps the scheduler state well formed, so `runSeg_eq_runCall` applies to every call
+of a sequence (`split_invariant_seq`). -/
+theorem schedOk_runCall {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In) :
+    ∀ n (st : Sched σ In), SchedOk k st → SchedOk k (runCall k evs inp n st).1 := by
+  intro n
+  induction n with
+  | zero => intro st h; exact h
+  | succ n ih => intro st h; rw [runCall_succ]; exact ih _ (schedOk_frameAt k evs inp st h)
+
+/-- The nearest stamp is the cap or the distance to a stamp after `q`. -/
+theorem nextStamp_cases {Ev : Type} (q : Nat) :
+    ∀ (evs : List (Nat × Ev)) (m : Nat),
+      evs.foldl (fun m e => if q < e.1 ∧ e.1 - q < m then e.1 - q else m) m = m ∨
+      ∃ e ∈ evs, q < e.1 ∧ evs.foldl (fun m e => if q < e.1 ∧ e.1 - q < m then e.1 - q else m) m = e.1 - q := by
+  intro evs
+  induction evs with
+  | nil => intro m; left; rfl
+  | cons e es ih =>
+    intro m
+    simp only [List.foldl_cons, List.mem_cons]
+    by_cases hc : q < e.1 ∧ e.1 - q < m
+    · simp only [hc, and_self, ite_true]
+      rcases ih (e.1 - q) with h | ⟨x, hx, hqx, h⟩
+      · right; exact ⟨e, Or.inl rfl, hc.1, h⟩
+      · right; exact ⟨x, Or.inr hx, hqx, h⟩
+    · simp only [hc, ite_false]
+      rcases ih m with h | ⟨x, hx, hqx, h⟩
+      · left; exact h
+      · right; exact ⟨x, Or.inr hx, hqx, h⟩
+
+/-- The nearest completion is the cap or some source's remaining room. -/
+theorem minDue_cases {σ In : Type} :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)) (cap : Nat),
+      minDue srcs ps cap = cap ∨ ∃ sp ∈ srcs.zip ps, minDue srcs ps cap = sp.1.period - sp.2.ctr := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps cap; left; cases ps <;> rfl
+  | cons src srcs ih =>
+    intro ps cap
+    cases ps with
+    | nil => left; rfl
+    | cons p pp =>
+      simp only [minDue, List.zip_cons_cons, List.mem_cons]
+      rcases ih pp cap with h | ⟨sp, hsp, h⟩
+      · rw [h]
+        by_cases hm : src.period - p.ctr ≤ cap
+        · right; exact ⟨(src, p), Or.inl rfl, by simp only; omega⟩
+        · left; omega
+      · rw [h]
+        by_cases hm : src.period - p.ctr ≤ sp.1.period - sp.2.ctr
+        · right; exact ⟨(src, p), Or.inl rfl, by simp only; omega⟩
+        · right; exact ⟨sp, Or.inr hsp, by omega⟩
+
+/-- The nearest fade end is the cap or some running fade's remaining room. -/
+theorem minFade_cases {σ : Type} :
+    ∀ (fds : List (Fade σ)) (fs : List FState) (cap : Nat),
+      minFade fds fs cap = cap ∨
+        ∃ ff ∈ fds.zip fs, ff.2.active = true ∧ minFade fds fs cap = ff.1.len - ff.2.prog := by
+  intro fds
+  induction fds with
+  | nil => intro fs cap; left; cases fs <;> rfl
+  | cons fd fds ih =>
+    intro fs cap
+    cases fs with
+    | nil => left; rfl
+    | cons f ff =>
+      simp only [List.zip_cons_cons, List.mem_cons]
+      by_cases ha : f.active = true
+      · simp only [minFade, ha, ite_true]
+        rcases ih ff cap with h | ⟨x, hx, hxa, h⟩
+        · rw [h]
+          by_cases hm : fd.len - f.prog ≤ cap
+          · right; exact ⟨(fd, f), Or.inl rfl, ha, by simp only; omega⟩
+          · left; omega
+        · rw [h]
+          by_cases hm : fd.len - f.prog ≤ x.1.len - x.2.prog
+          · right; exact ⟨(fd, f), Or.inl rfl, ha, by simp only; omega⟩
+          · right; exact ⟨x, Or.inr hx, hxa, by omega⟩
+      · simp only [minFade, ha]
+        rcases ih ff cap with h | ⟨x, hx, hxa, h⟩
+        · left; exact h
+        · right; exact ⟨x, Or.inr hx, hxa, h⟩
+
+/-- Every source paired with its entry is below its period. -/
+theorem ctrLt_zip {σ In : Type} :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), CtrLt srcs ps →
+      ∀ sp ∈ srcs.zip ps, sp.2.ctr < sp.1.period := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps _ sp hsp; simp at hsp
+  | cons src srcs ih =>
+    intro ps h sp hsp
+    cases ps with
+    | nil => simp at hsp
+    | cons p pp =>
+      obtain ⟨h1, h2⟩ := h
+      simp only [List.zip_cons_cons, List.mem_cons] at hsp
+      rcases hsp with hsp | hsp
+      · subst hsp; exact h1
+      · exact ih pp h2 sp hsp
+
+/-- Every running fade paired with its entry is below its length. -/
+theorem progLt_zip {σ : Type} :
+    ∀ (fds : List (Fade σ)) (fs : List FState), ProgLt fds fs →
+      ∀ ff ∈ fds.zip fs, ff.2.active = true → ff.2.prog < ff.1.len := by
+  intro fds
+  induction fds with
+  | nil => intro fs _ ff hff; simp at hff
+  | cons fd fds ih =>
+    intro fs h ff hff
+    cases fs with
+    | nil => simp at hff
+    | cons f fs' =>
+      obtain ⟨h1, h2⟩ := h
+      simp only [List.zip_cons_cons, List.mem_cons] at hff
+      rcases hff with hff | hff
+      · subst hff; exact h1
+      · exact ih fs' h2 ff hff
+
+/-- `segLen_end`: a segment ends at the call's stop position, at a stamped event, at the completion of a source,
+or at the end of a running fade: every segment end is a cut of the kinds `segments_count_le` counts. -/
+theorem segLen_end {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (stop : Nat)
+    (st : Sched σ In) (hok : SchedOk k st) :
+    segLen k evs stop st = stop - st.pos ∨
+    (∃ e ∈ evs, st.pos < e.1 ∧ e.1 = st.pos + segLen k evs stop st) ∨
+    (∃ sp ∈ k.periodic.zip st.ps, sp.2.ctr + segLen k evs stop st = sp.1.period) ∨
+    (∃ ff ∈ k.fades.zip st.fs, ff.2.active = true ∧ ff.2.prog + segLen k evs stop st = ff.1.len) := by
+  obtain ⟨_, _, hc, hp, _, _⟩ := hok
+  have hcz := ctrLt_zip k.periodic st.ps hc
+  have hpz := progLt_zip k.fades st.fs hp
+  have cN := nextStamp_cases st.pos evs (stop - st.pos)
+  have cD := minDue_cases k.periodic st.ps (stop - st.pos)
+  have cF := minFade_cases k.fades st.fs (stop - st.pos)
+  unfold segLen nextStamp
+  generalize evs.foldl (fun m e => if st.pos < e.1 ∧ e.1 - st.pos < m then e.1 - st.pos else m)
+    (stop - st.pos) = N at cN ⊢
+  generalize minDue k.periodic st.ps (stop - st.pos) = D at cD ⊢
+  generalize minFade k.fades st.fs (stop - st.pos) = Fm at cF ⊢
+  by_cases h1 : N ≤ min D Fm
+  · have hm : min N (min D Fm) = N := by omega
+    rw [hm]
+    rcases cN with h | ⟨e, he, hq, h⟩
+    · left; exact h
+    · right; left; exact ⟨e, he, hq, by omega⟩
+  · by_cases h2 : D ≤ Fm
+    · have hm : min N (min D Fm) = D := by omega
+      rw [hm]
+      rcases cD with h | ⟨sp, hsp, h⟩
+      · left; exact h
+      · right; right; left; exact ⟨sp, hsp, by have := hcz sp hsp; omega⟩
+    · have hm : min N (min D Fm) = Fm := by omega
+      rw [hm]
+      rcases cF with h | ⟨ff, hff, ha, h⟩
+      · left; exact h
+      · right; right; right; exact ⟨ff, hff, ha, by have := hpz ff hff ha; omega⟩
+
+/-! ### Completions over a call -/
+
+/-- Phase 2 for sources, entry by entry: a source at its period is reset, every other entry is kept. -/
+theorem duePeriodic_get {σ In : Type} :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)) (s : σ) (i : Nat),
+      (duePeriodic srcs ps s).2[i]? =
+        match srcs[i]?, ps[i]? with
+        | some src, some p => some (if p.ctr = src.period then { ctr := 0, buf := [] } else p)
+        | _, _ => ps[i]? := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps s i; cases ps <;> simp [duePeriodic]
+  | cons src srcs ih =>
+    intro ps s i
+    cases ps with
+    | nil => simp [duePeriodic]
+    | cons p pp =>
+      cases i with
+      | zero => simp [duePeriodic]
+      | succ j => simp only [duePeriodic, List.getElem?_cons_succ]; exact ih pp _ j
+
+/-- A source's entry is below its period. -/
+theorem ctrLt_get {σ In : Type} :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)) (i : Nat) (src : Periodic σ In) (p : PState In),
+      CtrLt srcs ps → srcs[i]? = some src → ps[i]? = some p → p.ctr < src.period := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps i src p _ hs; simp at hs
+  | cons s0 srcs ih =>
+    intro ps i src p h hs hp
+    cases ps with
+    | nil => simp at hp
+    | cons p0 pp =>
+      obtain ⟨h1, h2⟩ := h
+      cases i with
+      | zero => simp at hs hp; subst hs; subst hp; exact h1
+      | succ j => simp only [List.getElem?_cons_succ] at hs hp; exact ih pp j src p h2 hs hp
+
+/-- The counter of source `i` after a frame: phase 1 counts the frame, and phase 2 resets it at the period. -/
+theorem frameAt_ctr {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st : Sched σ In) (i : Nat) (src : Periodic σ In) (p : PState In)
+    (hs : k.periodic[i]? = some src) (hp : st.ps[i]? = some p) :
+    ((frameAt k evs inp st).1.ps[i]?).map (·.ctr) = some (if p.ctr + 1 = src.period then 0 else p.ctr + 1) := by
+  have hpp := applyAt_pos_ps k evs st
+  simp only [frameAt, phase2, quiet1]
+  rw [hpp.2, duePeriodic_get, hs]
+  simp only [advPeriodic, List.getElem?_map, hp, Option.map_some]
+  by_cases h : p.ctr + 1 = src.period <;> simp [h]
+
+/-- The number of times source `i` runs its step in a call of `n` frames: once after every frame at which its
+counter reaches its period (phase 2 of `frameAt`). -/
+def srcRuns {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In) (i : Nat) :
+    Nat → Sched σ In → Nat
+  | 0, _ => 0
+  | n + 1, st =>
+    (match k.periodic[i]?, st.ps[i]? with
+     | some src, some p => if p.ctr + 1 = src.period then 1 else 0
+     | _, _ => 0) + srcRuns k evs inp i n (frameAt k evs inp st).1
+
+/-- `completions_count`: from a well-formed state, source `i` with period `B` and counter `c` runs its step
+exactly `(c + n) / B` times in a call of `n` frames (the number of its periodic cuts, `blocks_partition`), and
+ends the call with counter `(c + n) % B`. -/
+theorem completions_count {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (i : Nat) (src : Periodic σ In) (hs : k.periodic[i]? = some src) :
+    ∀ n (st : Sched σ In) (p : PState In), SchedOk k st → st.ps[i]? = some p →
+      srcRuns k evs inp i n st = (periodicCuts src.period p.ctr n).length ∧
+      ((runCall k evs inp n st).1.ps[i]?).map (·.ctr) = some ((p.ctr + n) % src.period) := by
+  intro n
+  induction n with
+  | zero =>
+    intro st p hok hp
+    have hlt := ctrLt_get k.periodic st.ps i src p hok.2.2.1 hs hp
+    rw [periodicCuts_length src.period p.ctr hlt 0]
+    simp only [srcRuns, runCall, hp, Option.map_some, Nat.add_zero]
+    rw [Nat.div_eq_of_lt hlt, Nat.mod_eq_of_lt hlt]
+    exact ⟨rfl, rfl⟩
+  | succ n ih =>
+    intro st p hok hp
+    have hlt := ctrLt_get k.periodic st.ps i src p hok.2.2.1 hs hp
+    have hB : 0 < src.period := by omega
+    have hc := frameAt_ctr k evs inp st i src p hs hp
+    obtain ⟨p', hp', hc'⟩ : ∃ p', (frameAt k evs inp st).1.ps[i]? = some p' ∧
+        p'.ctr = (if p.ctr + 1 = src.period then 0 else p.ctr + 1) := by
+      cases h : (frameAt k evs inp st).1.ps[i]? with
+      | none => rw [h] at hc; simp at hc
+      | some q => rw [h] at hc; simp only [Option.map_some, Option.some.injEq] at hc; exact ⟨q, rfl, hc⟩
+    obtain ⟨r1, r2⟩ := ih (frameAt k evs inp st).1 p' (schedOk_frameAt k evs inp st hok) hp'
+    have hlt' := ctrLt_get k.periodic _ i src p' (schedOk_frameAt k evs inp st hok).2.2.1 hs hp'
+    rw [periodicCuts_length src.period p'.ctr hlt' n] at r1
+    rw [periodicCuts_length src.period p.ctr hlt (n + 1)]
+    simp only [srcRuns, hs, hp]
+    rw [runCall_succ, r1, r2, hc']
+    by_cases h : p.ctr + 1 = src.period
+    · simp only [h, ite_true]
+      have e1 : p.ctr + (n + 1) = n + src.period := by omega
+      rw [e1, Nat.add_div_right n hB, Nat.add_mod_right, Nat.zero_add]
+      exact ⟨by omega, rfl⟩
+    · simp only [h, ite_false]
+      have e1 : p.ctr + (n + 1) = p.ctr + 1 + n := by omega
+      rw [e1]
+      exact ⟨by omega, rfl⟩
+
+/-- `cost_blocks_run`: the step executions of source `i` in a call of `n` frames from a well-formed state, each an
+execution of its step program, cost at most `((n + B - 1) / B + 1) * bound step` together. -/
+theorem cost_blocks_run {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (i : Nat) (src : Periodic σ In) (hs : k.periodic[i]? = some src) (n : Nat) (st : Sched σ In) (p : PState In)
+    (hok : SchedOk k st) (hp : st.ps[i]? = some p) (step : Prog) (cs : List Nat)
+    (hlen : cs.length = srcRuns k evs inp i n st) (hrun : ∀ c ∈ cs, Runs step c) :
+    cs.sum ≤ ((n + src.period - 1) / src.period + 1) * staticBound step := by
+  have hlt := ctrLt_get k.periodic st.ps i src p hok.2.2.1 hs hp
+  rw [(completions_count k evs inp i src hs n st p hok hp).1] at hlen
+  exact cost_blocks_le src.period p.ctr n (by omega) hlt step cs hlen hrun
+
+/-! ### Block buffers
+
+The scheduler fills every source's buffer, frame by frame, with the record the fused frame steps deliver to the
+block and control sources (`Kernel.tap`), so a block step sees the values its graph input had at the frames it
+covers. Frames are absolute positions of a run from a fresh state (every counter 0 and every buffer empty, as at
+the start of a stream); `split_invariant` carries the result across calls. -/
+
+/-- Each source's buffer holds, in order, the records `f q` of the frames `q` since its last completion, all of
+them at or after `lo`. -/
+def BufOk {σ In : Type} (f : Nat → In) (lo pos : Nat) : List (Periodic σ In) → List (PState In) → Prop
   | _ :: ss, p :: pp =>
-    p.ctr ≤ pos ∧ p.buf = (List.range p.ctr).map (fun j => inp (pos - p.ctr + j)) ∧ BufOk inp pos ss pp
+    lo + p.ctr ≤ pos ∧ p.buf = (List.range p.ctr).map (fun j => f (pos - p.ctr + j)) ∧ BufOk f lo pos ss pp
   | _, _ => True
 
 /-- The periods and buffers that phase 2 hands to the steps of the sources at their period. -/
@@ -1505,21 +1878,22 @@ def dueBufs {σ In : Type} : List (Periodic σ In) → List (PState In) → List
   | s :: ss, p :: pp => (if p.ctr = s.period then [(s.period, p.buf)] else []) ++ dueBufs ss pp
   | _, _ => []
 
-/-- Appending the current frame's input keeps a buffer equal to the frames since the last completion. -/
-theorem buf_step {In : Type} (inp : Nat → In) (pos c : Nat) (hc : c ≤ pos) :
-    (List.range c).map (fun j => inp (pos - c + j)) ++ [inp pos] =
-      (List.range (c + 1)).map (fun j => inp (pos + 1 - (c + 1) + j)) := by
+/-- Appending the current frame's record keeps a buffer equal to the frames since the last completion. -/
+theorem buf_step {In : Type} (f : Nat → In) (pos c : Nat) (hc : c ≤ pos) :
+    (List.range c).map (fun j => f (pos - c + j)) ++ [f pos] =
+      (List.range (c + 1)).map (fun j => f (pos + 1 - (c + 1) + j)) := by
   rw [List.range_succ, List.map_append]
   have h1 : pos + 1 - (c + 1) = pos - c := by omega
   have h2 : pos - c + c = pos := by omega
   simp [h1, h2]
 
-/-- `block_step_frames`: every block or control step that runs after the frame at `pos` receives exactly the
-inputs of the frames `pos + 1 - B .. pos`, in order, where `B` is its period. -/
-theorem block_step_frames {σ In : Type} (inp : Nat → In) (pos : Nat) :
-    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), BufOk inp pos srcs ps →
-      ∀ pb ∈ dueBufs srcs (advPeriodic (inp pos) ps),
-        pb.2 = (List.range pb.1).map (fun j => inp (pos + 1 - pb.1 + j)) := by
+/-- `block_step_frames`: when every buffer holds the records of the frames since its last completion, every block
+or control step that runs after the frame at `pos` receives exactly the records of the frames `pos + 1 - B ..
+pos`, in order, where `B` is its period. -/
+theorem block_step_frames {σ In : Type} (f : Nat → In) (lo pos : Nat) :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), BufOk f lo pos srcs ps →
+      ∀ pb ∈ dueBufs srcs (advPeriodic (f pos) ps),
+        pb.2 = (List.range pb.1).map (fun j => f (pos + 1 - pb.1 + j)) := by
   intro srcs
   induction srcs with
   | nil => intro ps _ pb hpb; cases ps <;> simp [dueBufs] at hpb
@@ -1536,14 +1910,14 @@ theorem block_step_frames {σ In : Type} (inp : Nat → In) (pos : Nat) :
           subst hpb
           simp only
           rw [h2, ← hd]
-          exact buf_step inp pos p.ctr h1
+          exact buf_step f pos p.ctr (by omega)
         · simp [hd] at hpb
       · exact ih pp h3 pb (by simpa [advPeriodic] using hpb)
 
 /-- Phase 2 for sources keeps every buffer equal to the frames since its last completion. -/
-theorem bufOk_due {σ In : Type} (inp : Nat → In) (pos : Nat) :
-    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)) (s : σ), BufOk inp pos srcs ps →
-      BufOk inp pos srcs (duePeriodic srcs ps s).2 := by
+theorem bufOk_due {σ In : Type} (f : Nat → In) (lo pos : Nat) :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)) (s : σ), BufOk f lo pos srcs ps →
+      BufOk f lo pos srcs (duePeriodic srcs ps s).2 := by
   intro srcs
   induction srcs with
   | nil => intro ps s _; cases ps <;> trivial
@@ -1555,14 +1929,14 @@ theorem bufOk_due {σ In : Type} (inp : Nat → In) (pos : Nat) :
       obtain ⟨h1, h2, h3⟩ := h
       by_cases hd : p.ctr = src.period
       · simp only [duePeriodic, hd, decide_true, ite_true, BufOk]
-        exact ⟨Nat.zero_le _, by simp, ih pp _ h3⟩
+        exact ⟨by omega, by simp, ih pp _ h3⟩
       · simp only [duePeriodic, hd, decide_false, Bool.false_eq_true, ite_false, BufOk]
         exact ⟨h1, h2, ih pp _ h3⟩
 
 /-- Phase 1 for sources keeps every buffer equal to the frames since its last completion, one frame later. -/
-theorem bufOk_adv {σ In : Type} (inp : Nat → In) (pos : Nat) :
-    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), BufOk inp pos srcs ps →
-      BufOk inp (pos + 1) srcs (advPeriodic (inp pos) ps) := by
+theorem bufOk_adv {σ In : Type} (f : Nat → In) (lo pos : Nat) :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), BufOk f lo pos srcs ps →
+      BufOk f lo (pos + 1) srcs (advPeriodic (f pos) ps) := by
   intro srcs
   induction srcs with
   | nil => intro ps _; cases ps <;> trivial
@@ -1575,16 +1949,68 @@ theorem bufOk_adv {σ In : Type} (inp : Nat → In) (pos : Nat) :
       simp only [advPeriodic, List.map_cons, BufOk]
       refine ⟨by omega, ?_, ih pp h3⟩
       rw [h2]
-      exact buf_step inp pos p.ctr h1
+      exact buf_step f pos p.ctr (by omega)
 
-/-- `bufOk_frame`: every frame keeps every block buffer equal to the inputs since its source's last completion. -/
-theorem bufOk_frame {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
-    (st : Sched σ In) (h : BufOk inp st.pos k.periodic st.ps) :
-    BufOk inp (st.pos + 1) k.periodic (frameAt k evs inp st).1.ps := by
-  have hpp := applyAt_pos_ps k.event evs st
-  simp only [frameAt, phase2, quiet1]
-  rw [hpp.1, hpp.2]
-  exact bufOk_due inp (st.pos + 1) k.periodic _ _ (bufOk_adv inp st.pos k.periodic st.ps h)
+/-- The record the frame steps deliver at absolute frame `q` of the run from `st0`, after the events at `q`. -/
+def tapAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st0 : Sched σ In) (q : Nat) : In :=
+  k.tap (applyAt k evs (runCall k evs inp (q - st0.pos) st0).1).dsp (inp q)
+    (progs (applyAt k evs (runCall k evs inp (q - st0.pos) st0).1).fs)
+
+/-- Fresh scheduler entries: every counter 0 and every buffer empty. -/
+def Fresh {In : Type} (ps : List (PState In)) : Prop := ∀ p ∈ ps, p.ctr = 0 ∧ p.buf = []
+
+/-- Fresh entries hold no frames. -/
+theorem bufOk_fresh {σ In : Type} (f : Nat → In) (pos : Nat) :
+    ∀ (srcs : List (Periodic σ In)) (ps : List (PState In)), Fresh ps → BufOk f pos pos srcs ps := by
+  intro srcs
+  induction srcs with
+  | nil => intro ps _; cases ps <;> trivial
+  | cons src srcs ih =>
+    intro ps h
+    cases ps with
+    | nil => trivial
+    | cons p pp =>
+      obtain ⟨h1, h2⟩ := h p List.mem_cons_self
+      simp only [BufOk, h1, h2]
+      exact ⟨by omega, by simp, ih pp (fun x hx => h x (List.mem_cons_of_mem p hx))⟩
+
+/-- The last frame of a call of `n + 1` frames. -/
+theorem runCall_snoc {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (n : Nat) (st : Sched σ In) :
+    (runCall k evs inp (n + 1) st).1 = (frameAt k evs inp (runCall k evs inp n st).1).1 := by
+  rw [runCall_add]
+  simp [runCall]
+
+/-- `block_inputs`: in a run from a fresh state, after every frame each buffer holds the records the frame steps
+delivered at the frames since its source's last completion, all of them frames of the run. -/
+theorem block_inputs {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st0 : Sched σ In) (hf : Fresh st0.ps) :
+    ∀ n, BufOk (tapAt k evs inp st0) st0.pos (st0.pos + n) k.periodic (runCall k evs inp n st0).1.ps := by
+  intro n
+  induction n with
+  | zero => simpa [runCall] using bufOk_fresh (tapAt k evs inp st0) st0.pos k.periodic st0.ps hf
+  | succ n ih =>
+    have hpos := runCall_pos k evs inp n st0
+    have hpp := applyAt_pos_ps k evs (runCall k evs inp n st0).1
+    have htap : k.tap (applyAt k evs (runCall k evs inp n st0).1).dsp
+        (inp (applyAt k evs (runCall k evs inp n st0).1).pos) (progs (applyAt k evs (runCall k evs inp n st0).1).fs) =
+        tapAt k evs inp st0 (st0.pos + n) := by
+      unfold tapAt
+      rw [hpp.1, hpos, show st0.pos + n - st0.pos = n by omega]
+    rw [runCall_snoc]
+    simp only [frameAt, phase2, quiet1]
+    rw [htap, hpp.2, show st0.pos + (n + 1) = st0.pos + n + 1 by omega]
+    exact bufOk_due _ _ _ _ _ _ (bufOk_adv _ _ _ _ _ ih)
+
+/-- `block_step_run`: in a run from a fresh state, every block or control step that runs after frame
+`st0.pos + n` receives exactly the records the frame steps delivered at the last `B` frames, in order, where `B`
+is its period. -/
+theorem block_step_run {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st0 : Sched σ In) (hf : Fresh st0.ps) (n : Nat) :
+    ∀ pb ∈ dueBufs k.periodic (advPeriodic (tapAt k evs inp st0 (st0.pos + n)) (runCall k evs inp n st0).1.ps),
+      pb.2 = (List.range pb.1).map (fun j => tapAt k evs inp st0 (st0.pos + n + 1 - pb.1 + j)) :=
+  block_step_frames (tapAt k evs inp st0) st0.pos (st0.pos + n) k.periodic _ (block_inputs k evs inp st0 hf n)
 
 /-! ## Ring arithmetic (design section 5.5)
 
@@ -1890,60 +2316,102 @@ theorem contents_release {α : Type} (r : Ring α) (k : Nat) (hk : k ≤ r.P - r
   congr 2
   omega
 
-/-- One step of the ring protocol: a producer batch, or a drain that copies and then releases `k` slots. -/
+/-- The protocol state: the ring, the consumer's snapshot of `P`, and the number of slots it copied and has not
+released yet. -/
+structure Proto (α : Type) where
+  ring : Ring α
+  S : Nat
+  K : Nat
+
+/-- One step of the ring protocol, in any interleaving of the two roles: a producer batch (write every record, then
+publish them with one store of `P + n`); the consumer's snapshot (a load of `P`); a copy of the `k` oldest records
+of the snapshot prefix; and a release of the copied slots with one store of `C + K`. -/
 inductive ProtoOp (α : Type) where
   | publish (xs : List α)
-  | consume (k : Nat)
+  | snapshot
+  | copy (k : Nat)
+  | release
 
 /-- Run protocol steps, collecting the records the consumer copied. -/
-def runProto {α : Type} : Ring α → List (ProtoOp α) → Ring α × List α
-  | r, [] => (r, [])
-  | r, .publish xs :: ops => runProto (pushN r xs) ops
-  | r, .consume k :: ops =>
-    let q := runProto { r with C := r.C + k } ops
-    (q.1, (contents r).take k ++ q.2)
+def runProto {α : Type} : Proto α → List (ProtoOp α) → Proto α × List α
+  | s, [] => (s, [])
+  | s, .publish xs :: ops => runProto { s with ring := pushN s.ring xs } ops
+  | s, .snapshot :: ops => runProto { s with S := s.ring.P } ops
+  | s, .copy k :: ops =>
+    let q := runProto { s with K := k } ops
+    (q.1, (contents s.ring).take k ++ q.2)
+  | s, .release :: ops => runProto { ring := { s.ring with C := s.ring.C + s.K }, S := s.S, K := 0 } ops
 
-/-- Every step is permitted: a batch needs room for all of its records, a drain releases only published slots. -/
-def ProtoOk {α : Type} : Ring α → List (ProtoOp α) → Prop
+/-- Every step is permitted: a batch needs room for all of its records (the slots copied but not released still
+count), and a copy needs the previous copy released and takes only records of its snapshot prefix. -/
+def ProtoOk {α : Type} : Proto α → List (ProtoOp α) → Prop
   | _, [] => True
-  | r, .publish xs :: ops => r.P - r.C + xs.length ≤ r.N ∧ ProtoOk (pushN r xs) ops
-  | r, .consume k :: ops => k ≤ r.P - r.C ∧ ProtoOk { r with C := r.C + k } ops
+  | s, .publish xs :: ops => s.ring.P - s.ring.C + xs.length ≤ s.ring.N ∧ ProtoOk { s with ring := pushN s.ring xs } ops
+  | s, .snapshot :: ops => ProtoOk { s with S := s.ring.P } ops
+  | s, .copy k :: ops => s.K = 0 ∧ s.ring.C + k ≤ s.S ∧ ProtoOk { s with K := k } ops
+  | s, .release :: ops => ProtoOk { ring := { s.ring with C := s.ring.C + s.K }, S := s.S, K := 0 } ops
+
+/-- The protocol invariant: the copied slots lie inside the snapshot prefix, the snapshot inside the published
+prefix, and occupancy within the capacity. -/
+def ProtoInv {α : Type} (s : Proto α) : Prop :=
+  s.ring.C + s.K ≤ s.S ∧ s.S ≤ s.ring.P ∧ s.ring.P - s.ring.C ≤ s.ring.N
 
 /-- The records a protocol trace publishes, in order. -/
 def published {α : Type} : List (ProtoOp α) → List α
   | [] => []
   | .publish xs :: ops => xs ++ published ops
-  | .consume _ :: ops => published ops
+  | .snapshot :: ops => published ops
+  | .copy _ :: ops => published ops
+  | .release :: ops => published ops
 
-/-- `ring_protocol`: over any permitted trace of producer batches and drains, the records the consumer copied,
-followed by the records still published, are the records that were published before, followed by every batch in
-order (FIFO); occupancy never exceeds the capacity; and the 32-bit counters of the code refine the absolute
-counts throughout (`occ_refines`, `slot_refines`). -/
+/-- `ring_protocol`: over any permitted interleaving of producer batches, snapshots, copies, and releases, the
+records the consumer copied, followed by the records it has not copied yet, are the records it had not copied
+before, followed by every batch in order (FIFO). A copy takes only records published before its snapshot, even
+when batches are published between the snapshot and the copy or between the copy and the release; the invariant
+holds throughout, so occupancy never exceeds the capacity; and the 32-bit counters of the code refine the
+absolute counts (`occ_refines`, `slot_refines`). -/
 theorem ring_protocol {α : Type} :
-    ∀ (ops : List (ProtoOp α)) (r : Ring α), r.C ≤ r.P → r.P - r.C ≤ r.N → ProtoOk r ops →
-      contents r ++ published ops = (runProto r ops).2 ++ contents (runProto r ops).1 ∧
-      (runProto r ops).1.C ≤ (runProto r ops).1.P ∧ (runProto r ops).1.P - (runProto r ops).1.C ≤ r.N := by
+    ∀ (ops : List (ProtoOp α)) (s : Proto α), ProtoInv s → ProtoOk s ops →
+      (contents s.ring).drop s.K ++ published ops =
+        (runProto s ops).2 ++ (contents (runProto s ops).1.ring).drop (runProto s ops).1.K ∧
+      ProtoInv (runProto s ops).1 ∧ (runProto s ops).1.ring.N = s.ring.N := by
   intro ops
   induction ops with
-  | nil => intro r h1 h2 _; simp [runProto, published]; omega
+  | nil => intro s h _; simp [runProto, published]; exact h
   | cons op ops ih =>
-    intro r h1 h2 hok
+    intro s hinv hok
+    obtain ⟨i1, i2, i3⟩ := hinv
     cases op with
     | publish xs =>
       obtain ⟨hfree, hrest⟩ := hok
-      have hN : (pushN r xs).N = r.N := rfl
-      obtain ⟨i1, i2, i3⟩ := ih (pushN r xs) (by simp only [pushN]; omega)
-        (by simp only [pushN]; omega) hrest
+      obtain ⟨r1, r2, r3⟩ := ih { s with ring := pushN s.ring xs }
+        ⟨by simp only [pushN]; omega, by simp only [pushN]; omega, by simp only [pushN]; omega⟩ hrest
       simp only [published, runProto]
-      refine ⟨?_, i2, by rw [← hN]; exact i3⟩
-      rw [← List.append_assoc, ← contents_pushN xs r h1 hfree]
-      exact i1
-    | consume k =>
-      obtain ⟨hk, hrest⟩ := hok
-      obtain ⟨i1, i2, i3⟩ := ih { r with C := r.C + k } (by simp only; omega) (by simp only; omega) hrest
+      refine ⟨?_, r2, by rw [r3]; rfl⟩
+      rw [← r1]
+      simp only
+      rw [contents_pushN xs s.ring (by omega) hfree, List.drop_append_of_le_length (by simp [contents]; omega),
+        List.append_assoc]
+    | snapshot =>
+      obtain ⟨r1, r2, r3⟩ := ih { s with S := s.ring.P } ⟨by simp only; omega, by simp only; omega, i3⟩ hok
       simp only [published, runProto]
-      refine ⟨?_, i2, i3⟩
-      rw [List.append_assoc, ← i1, contents_release r k hk, ← List.append_assoc, List.take_append_drop]
+      exact ⟨r1, r2, r3⟩
+    | copy k =>
+      obtain ⟨hK, hk, hrest⟩ := hok
+      obtain ⟨r1, r2, r3⟩ := ih { s with K := k } ⟨by simp only; omega, i2, i3⟩ hrest
+      simp only [published, runProto]
+      refine ⟨?_, r2, r3⟩
+      rw [List.append_assoc, ← r1, hK, List.drop_zero]
+      simp only
+      rw [← List.append_assoc, List.take_append_drop]
+    | release =>
+      obtain ⟨r1, r2, r3⟩ := ih { ring := { s.ring with C := s.ring.C + s.K }, S := s.S, K := 0 }
+        ⟨by simp only; omega, by simp only; omega, by simp only; omega⟩ hok
+      simp only [published, runProto]
+      refine ⟨?_, r2, r3⟩
+      rw [← r1]
+      simp only [List.drop_zero]
+      rw [contents_release s.ring s.K (by omega)]
 
 /-- `occ_refines`: the 32-bit counters of the code give the absolute occupancy. -/
 theorem occ_refines (P C : Nat) (hle : C ≤ P) (hlt : P - C < 2 ^ 32) :
@@ -2371,15 +2839,16 @@ theorem malformed_skipped {R : Type} (cls : List R → Cls) (rec : Nat → R) (G
   ⟨drain_budget_stop cls rec G P F fuel C b last hfuel, drain_skipped cls rec G P F fuel C b last hC,
     (drain_facts cls rec G P F fuel C b last hC).2.2.2.2.2.2⟩
 
-/-- The stamped events of a call from its drain: every applied unit at absolute frame `pos + frame`. -/
-def schedule (pos : Nat) (o : DrainOut) : List (Nat × Applied) := o.applied.map (fun a => (pos + a.frame.toNat, a))
+/-- The stamped events of a call from its drain: every applied unit, with all of its records, at absolute frame
+`pos + frame`. The event template applies a unit's records together, in one event step. -/
+def schedule {R : Type} (rec : Nat → R) (pos : Nat) (o : DrainOut) : List (Nat × List R) :=
+  o.applied.map (fun a => (pos + a.frame.toNat, unitRecords rec a))
 
 /-- `schedule_on_time`: a call of `n` frames whose previous applied frame lies in `[0, n - 1]` stamps every
-applied unit inside its own frames, which is the on-time hypothesis of `split_invariant`; with `drain_exact` each
-stamp is the unit's own `when`. -/
+applied unit inside its own frames, which is the on-time hypothesis of `split_invariant`. -/
 theorem schedule_on_time {R : Type} (cls : List R → Cls) (rec : Nat → R) (G P : Nat) (n : Nat)
     (fuel C b : Nat) (last : Int) (pos : Nat) (h0 : 0 ≤ last) (hl : last ≤ (n : Int) - 1) :
-    OnTime (schedule pos (drainLoop cls rec G P (n : Int) fuel C b last)) pos n := by
+    OnTime (schedule rec pos (drainLoop cls rec G P (n : Int) fuel C b last)) pos n := by
   intro e he
   unfold schedule at he
   rw [List.mem_map] at he
@@ -2387,6 +2856,45 @@ theorem schedule_on_time {R : Type} (cls : List R → Cls) (rec : Nat → R) (G 
   have := (applied_frames_monotone cls rec G P (n : Int) fuel C b last).2.2 h0 hl a ha
   subst hae
   simp only
+  omega
+
+/-- The delta soundness the classifier must have: a well-formed unit's delta is the 32-bit distance from the
+call's position word to the `when` of the unit's head record. -/
+def DeltaSound {R : Type} (whenOf : R → BitVec 32) (posW : BitVec 32) (cls : List R → Cls) : Prop :=
+  ∀ w n d, cls w = .good n d → ∀ r, w.head? = some r → d = (whenOf r - posW).toInt
+
+/-- `schedule_when`: when the classifier computes deltas from the records' `when` words, every record's absolute
+time `W` is within `2^30` frames of the call position, producers stamp nondecreasing times, and no unit is late,
+the call's schedule is every applied unit with all of its records at its head record's absolute time. Neither
+the stamps nor the payloads depend on the call position, so the schedules of split and unsplit calls agree unit
+by unit. -/
+theorem schedule_when {R : Type} (cls : List R → Cls) (rec : Nat → R) (whenOf : R → BitVec 32) (W : Nat → Nat)
+    (G P : Nat) (F : Int) (pos : Nat) (hds : DeltaSound whenOf (BitVec.ofNat 32 pos) cls)
+    (hW : ∀ i, whenOf (rec i) = BitVec.ofNat 32 (W i)) (hwin : ∀ i, W i ≤ pos + 2 ^ 30 ∧ pos ≤ W i + 2 ^ 30)
+    (hmono : ∀ i j d d', i < j → deltaAt cls rec G P i = some d → deltaAt cls rec G P j = some d' → d ≤ d')
+    (hlate : ∀ i d, deltaAt cls rec G P i = some d → 0 ≤ d)
+    (fuel C b : Nat) (last : Int) (hC : C ≤ P)
+    (hlast : ∀ j d, C ≤ j → deltaAt cls rec G P j = some d → last ≤ d) :
+    schedule rec pos (drainLoop cls rec G P F fuel C b last) =
+      (drainLoop cls rec G P F fuel C b last).applied.map (fun a => (W a.start, unitRecords rec a)) := by
+  unfold schedule
+  apply List.map_congr_left
+  intro a ha
+  have hex := drain_exact cls rec G P F hmono hlate fuel C b last hlast a ha
+  have hP := (drain_facts cls rec G P F fuel C b last hC).2.2.1
+  obtain ⟨d, h1, h2, h3, _, h5⟩ := (drain_facts cls rec G P F fuel C b last hC).2.2.2.2.1 a ha
+  have hhead : ((window G P a.start).map rec).head? = some (rec a.start) := by
+    unfold window
+    obtain ⟨m, hm⟩ : ∃ m, min G (P - a.start) = m + 1 := ⟨min G (P - a.start) - 1, by omega⟩
+    rw [hm, List.range_succ_eq_map]
+    simp
+  have hd := hds _ _ _ h1 (rec a.start) hhead
+  rw [hW, when_delta_ok (W a.start) pos (hwin a.start).1 (hwin a.start).2] at hd
+  have hdA : deltaAt cls rec G P a.start = some d := by simp [deltaAt, h1]
+  rw [hdA] at hex
+  injection hex with hfr
+  have h0 := hlate a.start d hdA
+  simp only [Prod.mk.injEq, and_true]
   omega
 
 end AdspCertificates
@@ -2455,12 +2963,33 @@ end AdspCertificates
 #print axioms AdspCertificates.ok_applyAt
 #print axioms AdspCertificates.ctrLt_due
 #print axioms AdspCertificates.progLt_due
+#print axioms AdspCertificates.dueFades_length
+#print axioms AdspCertificates.duePeriodic_length
+#print axioms AdspCertificates.quietRun_length
 #print axioms AdspCertificates.runSeg_eq_runCall
+#print axioms AdspCertificates.ctrLt_room1
+#print axioms AdspCertificates.progLt_room1
+#print axioms AdspCertificates.schedOk_frameAt
+#print axioms AdspCertificates.schedOk_runCall
+#print axioms AdspCertificates.nextStamp_cases
+#print axioms AdspCertificates.minDue_cases
+#print axioms AdspCertificates.minFade_cases
+#print axioms AdspCertificates.ctrLt_zip
+#print axioms AdspCertificates.progLt_zip
+#print axioms AdspCertificates.segLen_end
+#print axioms AdspCertificates.duePeriodic_get
+#print axioms AdspCertificates.ctrLt_get
+#print axioms AdspCertificates.frameAt_ctr
+#print axioms AdspCertificates.completions_count
+#print axioms AdspCertificates.cost_blocks_run
 #print axioms AdspCertificates.buf_step
 #print axioms AdspCertificates.block_step_frames
 #print axioms AdspCertificates.bufOk_due
 #print axioms AdspCertificates.bufOk_adv
-#print axioms AdspCertificates.bufOk_frame
+#print axioms AdspCertificates.bufOk_fresh
+#print axioms AdspCertificates.runCall_snoc
+#print axioms AdspCertificates.block_inputs
+#print axioms AdspCertificates.block_step_run
 #print axioms AdspCertificates.ring_wrap_ok
 #print axioms AdspCertificates.occ_push
 #print axioms AdspCertificates.occ_pop
@@ -2489,3 +3018,4 @@ end AdspCertificates
 #print axioms AdspCertificates.drain_within_prefix
 #print axioms AdspCertificates.malformed_skipped
 #print axioms AdspCertificates.schedule_on_time
+#print axioms AdspCertificates.schedule_when
