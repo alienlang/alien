@@ -38,7 +38,7 @@
     StreamLiveLane stream-broker-live-lane stream-op->sse-bytes-ex stream-live-frame-charge
     StreamRevoke StreamAttach StreamDetach StreamQuery StreamStop StreamEnableLive StreamLaneCounts LsRegister
     LsTombstone LsLaneProbe StreamMintLive StreamPublishLive StreamSweepLive StreamLiveCredit StreamLiveRevokedAck
-    StreamLedgerSeed brokerst-led-ep brokerst-led-sid brokerst-with-led-ep brokerst-with-led-sid
+    StreamLedgerSeed StreamLiveOptsOf RepOpts brokerst-led-ep brokerst-led-sid brokerst-with-led-ep brokerst-with-led-sid
     RepBool RepAttach RepInfo RevokeAck RepAttachLive LsRegisterAck LsTombstoneAck StreamLiveMintAck StreamLivePubAck
     LiveLaneAck
     BrokerSt make-brokerst brokerst-chans brokerst-sub-chan brokerst-pid-subs brokerst-grants brokerst-next-id
@@ -241,7 +241,8 @@
     (StreamSweepLive (cs i64) (ch str) (w i64) (reply (pid StreamReply)))
     (StreamLiveCredit (sub-id i64) (frames i64) (bytes i64))
     (StreamLiveRevokedAck (sub-id i64))
-    (StreamLedgerSeed (led-ep (map i64 i64)) (led-sid (map str i64))))
+    (StreamLedgerSeed (led-ep (map i64 i64)) (led-sid (map str i64)))
+    (StreamLiveOptsOf (ref i64) (reply (pid StreamReply))))
 
   ;; Request-id tagged replies so a late reply never satisfies a later call.
   (data StreamReply
@@ -255,7 +256,8 @@
     (LsTombstoneAck (cs i64) (ch str) (inst str) (status sym))
     (StreamLiveMintAck (cs i64) (ok bool))
     (StreamLivePubAck (cs i64) (applied bool))
-    (LiveLaneAck (ch str) (cs i64) (status sym)))
+    (LiveLaneAck (ch str) (cs i64) (status sym))
+    (RepOpts (ref i64) (o StreamBrokerOpts)))
 
   ;; Handle of a running StreamBroker actor.
   (type StreamBroker (pid StreamCmd))
