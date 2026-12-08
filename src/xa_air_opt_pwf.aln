@@ -2938,5 +2938,23 @@
             (xa-air-opt-licm-st-check (and f-ml (fx>= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.umulh") 1)
                                            (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.mulh") 0)
                                            (fx= (xa-air-opt-loop-st-n m "kd_mod_loop" "l.sdiv") 0))
-              "kd-mod-local-seed-umulh"))
+              "kd-mod-local-seed-umulh")
+            (xa-air-opt-licm-st-check (xa-air-opt-kd-st-hoist-sub64-ok)
+              "kd-hoist-sub64-width-sound"))
           nil)))))
+
+;; Verifies loop-constant hoisting never substitutes an `i64` constant SSA var into `i32` `l.mul` or `i32` `l.lt`.
+(def- xa-air-opt-kd-st-hoist-sub64-ok ()
+  (let* ((s1 (cat "(air-module lh_sub64 (func f ((n i64) (x i32)) -> (i32) (attrs (effects div) loop-opt)"
+                  " (block e ((n i64) (x i32)) (jump lp (i 0) x))"
+                  " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))"
+                  " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))"
+                  "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2))"
+                  " (block done () (ret a))))"))
+         (p1 (xa-air-parse-str s1)))
+    (if (xa-air-err-p p1)
+      nil
+      (let* ((fn0 (car (xa-air-mod-funcs (cdr p1))))
+             (fn1 (xa-air-opt-l-hoist-imm64-fn fn0))
+             (fn2 (xa-be-a64-hoist-loop-consts fn0)))
+        (and (eq fn1 fn0) (eq fn2 fn0))))))
