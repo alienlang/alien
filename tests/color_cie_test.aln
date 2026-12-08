@@ -344,11 +344,29 @@
         (check "DE00_LIGHTNESS308_OPP" (diff (f64/ opp 1.1448079735996947e308) 1.0) 1.0e-13))
       (error "large-lightness CIEDE2000 lost identity"))))
 
+;; Propagates NaN in color-atan2/color-hue when the other coordinate is zero, and scales huge XYZ in Lab/xyY/u'v'/Luv.
+(def boundary-atan2-huge-xyz () -> str
+  (let* ((nan (f64/ 0.0 0.0))
+         (a0 (c/color-atan2 nan 0.0)) (h0 (c/color-hue 0.0 nan))
+         (l1 (ok (c/color-xyz-to-lab 'd65 1.75e308 1.0 1.0)))
+         (l2 (ok (c/color-xyz-to-lab 'a 1.0 1.0 1.0e308)))
+         (xy (ok (c/color-xyz-to-xyy 1.0e308 1.0e308 1.0e308)))
+         (uv (ok (c/color-xyz-to-uv 1.0e308 1.0e308 1.0e308)))
+         (lu (ok (c/color-xyz-to-luv 'd65 1.0e308 1.0e308 1.0e308))))
+    (if (and (not (f64= a0 a0)) (not (f64= h0 h0)) (f64= (lane l1 0) 100.0) (f64= (lane l2 0) 100.0)
+             (f64= (lane xy 2) 1.0e308) (f64= (lane uv 2) 1.0e308)
+             (f64> (lane lu 0) 5.0e104))
+      (cat (check "LAB_HUGE_D65" (diff (f64/ (lane l1 1) 2.844496210104087e105) 1.0) 1.0e-14)
+        (check "LAB_HUGE_A" (diff (f64/ (lane l2 2) -1.3100425586351437e105) 1.0) 1.0e-14)
+        (check "XYY_HUGE" (diff (lane xy 0) 0.3333333333333333) 1.0e-15)
+        (check "UV_HUGE" (diff (lane uv 0) 0.21052631578947367) 1.0e-15))
+      (error "atan2 NaN propagation or huge-XYZ colorimetric scaling failed"))))
+
 ;; Returns the numerical transcript after every independent oracle passed.
 (def main () -> str
   (cat (sharma-loop 0 0.0 0.0) (cie-roundtrips) (gamut) (cam-oracle) (cam-roundtrips)
     (boundary-near-white) (boundary-large-chroma) (boundary-xyy) (boundary-luv)
-    (boundary-de-chroma) (boundary-de-lightness)
+    (boundary-de-chroma) (boundary-de-lightness) (boundary-atan2-huge-xyz)
     (planck-loop 0 0.0 0.0 0.0) (cct-offsets 0 0.0 0.0) (illuminants) (batches)
     (check "DE00_WEIGHTED" (diff (ok (c/color-delta-e2000 62.0 3.0 -49.0 53.0 12.0 -30.0 2.0 0.5 1.25))
                               19.425129819366898) 1.0e-13)
