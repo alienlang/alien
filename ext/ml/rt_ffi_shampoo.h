@@ -206,9 +206,7 @@ static int32_t ffi_shampoo_cu_ensure(RtState *st, uint64_t sid, rt_cuda_shampoo_
         free(cu);
         return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA failed to load shampoo PTX module");
     }
-    static const char *const k_names[RT_SH_NKERNELS] = {
-        "sh_adam", "sh_norm", "sh_sparse", "sh_matrix", "sh_graft", "sh_tile"
-    };
+    static const char *const k_names[RT_SH_NKERNELS] = { RT_SH_KERNEL_NAMES };
     for (unsigned i = 0; i < RT_SH_NKERNELS; ++i) {
         if (cu->cuModuleGetFunction(&cu->fn[i], cu->module, k_names[i]) != CUDA_SUCCESS) {
             cu->cuModuleUnload(cu->module);
@@ -451,17 +449,26 @@ static int32_t ffi_shampoo_finish_cuda(RtState *st, const char *op) {
  * 1. AdamClippy V3
  * ------------------------------------------------------------------------- */
 
-RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *handle, uint64_t weights_h, uint64_t shadow_h,
-                                                 uint64_t grad_h, uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
-                                                 const RtFfiAdamClippyOpts *opts) {
-    if (opts == NULL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG adam_clippy_step: NULL opts");
-    }
+_Static_assert(sizeof(RtFfiAdamClippyOpts) == 40 && offsetof(RtFfiAdamClippyOpts, step) == 32,
+               "RtFfiAdamClippyOpts ABI must stay 40 bytes");
+_Static_assert(sizeof(RtFfiAdamClippyV3Opts) == 48 && offsetof(RtFfiAdamClippyV3Opts, flags) == 40 &&
+                   offsetof(RtFfiAdamClippyV3Opts, reserved) == 44,
+               "RtFfiAdamClippyV3Opts ABI must stay 48 bytes");
+_Static_assert(RT_FFI_ADAM_CLIPPY_FLAG_NONE == RT_ADAM_CLIPPY_FLAG_NONE &&
+                   RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE == RT_ADAM_CLIPPY_FLAG_TENSORWISE,
+               "AdamClippy V3 flag bits must match rt_cuda_shampoo.h");
+
+static int32_t ffi_adam_clippy_step_impl(RtFfiState *handle, uint64_t weights_h, uint64_t shadow_h, uint64_t grad_h,
+                                         uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
+                                         const rt_adam_clippy_v3_options_t *v3, const char *op) {
     RtState *st = NULL;
     int32_t rc = ffi_enter(handle, false, &st);
     if (rc != RT_FFI_OK) return rc;
-    rc = ffi_shampoo_check_session(st, "adam_clippy_step");
+    rc = ffi_shampoo_check_session(st, op);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (v3 == NULL) {
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: NULL opts", op));
+    }
 
     RtSlot *sw = NULL, *ss = NULL, *sg = NULL, *sm = NULL, *sv = NULL, *svm = NULL;
     if ((rc = ffi_shampoo_lookup_tensor(st, weights_h, "weights", true, &sw)) != RT_FFI_OK) return ffi_leave(rc);
@@ -477,28 +484,28 @@ RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *handle, uint64_t we
 
     rt_shampoo_dtype_t gdt = RT_SHAMPOO_F32;
     if (sw->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE adam_clippy_step: weights must be f32"));
+        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: weights must be f32", op));
     }
     if (!ffi_shampoo_dtype(sg->dtype, false, &gdt)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE adam_clippy_step: grad must be f32 or bf16"));
+        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: grad must be f32 or bf16", op));
     }
     if (sm->dtype != DT_F32 || sv->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE adam_clippy_step: m and v must be f32"));
+        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: m and v must be f32", op));
     }
     if (ss != NULL && ss->dtype != DT_BF16) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE adam_clippy_step: shadow must be bf16"));
+        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: shadow must be bf16", op));
     }
     if (svm != NULL && svm->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE adam_clippy_step: v_max must be f32"));
+        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE %s: v_max must be f32", op));
     }
 
     if (sw->numel < 0 || sw->numel > (int64_t)UINT32_MAX) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG adam_clippy_step: element count out of uint32 range"));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: element count out of uint32 range", op));
     }
     int64_t count64 = sw->numel;
     if (sg->numel != count64 || sm->numel != count64 || sv->numel != count64 ||
         (ss != NULL && ss->numel != count64) || (svm != NULL && svm->numel != count64)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG adam_clippy_step: tensor numel mismatch"));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s: tensor numel mismatch", op));
     }
 
     uint64_t active_hs[6] = {weights_h, grad_h, m_h, v_h, 0, 0};
@@ -517,23 +524,14 @@ RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *handle, uint64_t we
         active_roles[n_active] = "v_max";
         n_active++;
     }
-    rc = ffi_shampoo_check_no_alias(active_hs, active_slots, active_roles, n_active, "adam_clippy_step");
+    rc = ffi_shampoo_check_no_alias(active_hs, active_slots, active_roles, n_active, op);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
 
-    rt_adam_clippy_options_t ao;
-    ao.lr = opts->lr;
-    ao.beta1 = opts->beta1;
-    ao.beta2 = opts->beta2;
-    ao.eps = opts->eps;
-    ao.weight_decay = opts->weight_decay;
-    ao.grad_scale = opts->grad_scale;
-    ao.gamma1 = opts->gamma1;
-    ao.gamma2 = opts->gamma2;
-    ao.step = opts->step;
-    if (!rt_shampoo_adam_valid(gdt, &ao)) {
+    if (!rt_shampoo_adam_v3_valid(gdt, v3)) {
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
-                                  "ERR_INVALID_ARG adam_clippy_step: invalid hyperparameters (check step>=1, "
-                                  "lr/wd/grad_scale/gamma>=0, 0<=beta<1, eps>0, finite)"));
+                                  "ERR_INVALID_ARG %s: invalid hyperparameters or flags (check step>=1, "
+                                  "lr/wd/grad_scale/gamma>=0, 0<=beta1<1, 0<=beta2<=1, eps>0, finite, reserved==0)",
+                                  op));
     }
 
     uint64_t mut_hs[5] = {weights_h, m_h, v_h, shadow_h, v_max_h};
@@ -548,20 +546,75 @@ RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *handle, uint64_t we
         rt_cuda_shampoo_t *cu = NULL;
         rc = ffi_shampoo_cu_ensure(st, g_ffi_active_slot->session_id, &cu);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
-        rt_shampoo_status_t sr = rt_cuda_adam_clippy_step(
+        rt_shampoo_status_t sr = rt_cuda_adam_clippy_v3_step(
             cu, sw->dev_ptr, ss != NULL ? ss->dev_ptr : 0, sg->dev_ptr, sm->dev_ptr, sv->dev_ptr,
-            svm != NULL ? svm->dev_ptr : 0, count, gdt, &ao);
+            svm != NULL ? svm->dev_ptr : 0, count, gdt, v3);
         if (count > 0) {
-            if (sr == RT_SHAMPOO_OK) st->cuda_launches++;
-            rc = ffi_shampoo_finish_cuda(st, "adam_clippy_step");
+            if (sr == RT_SHAMPOO_OK) {
+                if ((v3->flags & RT_ADAM_CLIPPY_FLAG_TENSORWISE) != 0u) {
+                    uint32_t grid = rt_shampoo_grid(count);
+                    if (grid > RT_SHAMPOO_REDUCTION_BLOCKS) grid = RT_SHAMPOO_REDUCTION_BLOCKS;
+                    st->cuda_launches += (grid > 1u) ? 3u : 2u;
+                } else {
+                    st->cuda_launches++;
+                }
+            }
+            rc = ffi_shampoo_finish_cuda(st, op);
             if (rc != RT_FFI_OK) return ffi_leave(rc);
         }
-        return ffi_leave(ffi_shampoo_map_status(sr, "adam_clippy_step"));
+        return ffi_leave(ffi_shampoo_map_status(sr, op));
     }
-    rt_shampoo_status_t sr = rt_cpu_adam_clippy_step(
+    rt_shampoo_status_t sr = rt_cpu_adam_clippy_v3_step(
         (float *)sw->host_ptr, ss != NULL ? (uint16_t *)ss->host_ptr : NULL, sg->host_ptr, (float *)sm->host_ptr,
-        (float *)sv->host_ptr, svm != NULL ? (float *)svm->host_ptr : NULL, count, gdt, &ao);
-    return ffi_leave(ffi_shampoo_map_status(sr, "adam_clippy_step"));
+        (float *)sv->host_ptr, svm != NULL ? (float *)svm->host_ptr : NULL, count, gdt, v3);
+    return ffi_leave(ffi_shampoo_map_status(sr, op));
+}
+
+RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *handle, uint64_t weights_h, uint64_t shadow_h,
+                                                 uint64_t grad_h, uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
+                                                 const RtFfiAdamClippyOpts *opts) {
+    if (opts == NULL) {
+        return ffi_adam_clippy_step_impl(handle, weights_h, shadow_h, grad_h, m_h, v_h, v_max_h, NULL,
+                                         "adam_clippy_step");
+    }
+    rt_adam_clippy_v3_options_t v3;
+    memset(&v3, 0, sizeof(v3));
+    v3.base.lr = opts->lr;
+    v3.base.beta1 = opts->beta1;
+    v3.base.beta2 = opts->beta2;
+    v3.base.eps = opts->eps;
+    v3.base.weight_decay = opts->weight_decay;
+    v3.base.grad_scale = opts->grad_scale;
+    v3.base.gamma1 = opts->gamma1;
+    v3.base.gamma2 = opts->gamma2;
+    v3.base.step = opts->step;
+    v3.flags = RT_ADAM_CLIPPY_FLAG_NONE;
+    v3.reserved = 0u;
+    return ffi_adam_clippy_step_impl(handle, weights_h, shadow_h, grad_h, m_h, v_h, v_max_h, &v3, "adam_clippy_step");
+}
+
+RT_FFI_API int32_t alien_ml_ffi_adam_clippy_v3_step(RtFfiState *handle, uint64_t weights_h, uint64_t shadow_h,
+                                                    uint64_t grad_h, uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
+                                                    const RtFfiAdamClippyV3Opts *opts) {
+    if (opts == NULL) {
+        return ffi_adam_clippy_step_impl(handle, weights_h, shadow_h, grad_h, m_h, v_h, v_max_h, NULL,
+                                         "adam_clippy_v3_step");
+    }
+    rt_adam_clippy_v3_options_t v3;
+    memset(&v3, 0, sizeof(v3));
+    v3.base.lr = opts->lr;
+    v3.base.beta1 = opts->beta1;
+    v3.base.beta2 = opts->beta2;
+    v3.base.eps = opts->eps;
+    v3.base.weight_decay = opts->weight_decay;
+    v3.base.grad_scale = opts->grad_scale;
+    v3.base.gamma1 = opts->gamma1;
+    v3.base.gamma2 = opts->gamma2;
+    v3.base.step = opts->step;
+    v3.flags = opts->flags;
+    v3.reserved = opts->reserved;
+    return ffi_adam_clippy_step_impl(handle, weights_h, shadow_h, grad_h, m_h, v_h, v_max_h, &v3,
+                                     "adam_clippy_v3_step");
 }
 
 /* -------------------------------------------------------------------------
@@ -848,6 +901,14 @@ static uint64_t sh_st_syncs(RtFfiState *handle) {
     return n;
 }
 
+static uint64_t sh_st_launches(RtFfiState *handle) {
+    RtState *st = NULL;
+    if (ffi_enter(handle, false, &st) != RT_FFI_OK) return 0;
+    uint64_t n = st->cuda_launches;
+    (void)ffi_leave(RT_FFI_OK);
+    return n;
+}
+
 typedef struct {
     RtFfiState *st;
     int tid;
@@ -987,11 +1048,104 @@ static int rt_ffi_shampoo_selftest(void) {
         sh_st_chk(alien_ml_ffi_adam_clippy_step(s1, hw, 0, hgf, hm, hv, 0, &bad) == RT_FFI_E_INVAL,
                   "adam beta1==1 rejected");
         bad = opts;
+        bad.beta2 = 1.0001f;
+        sh_st_chk(alien_ml_ffi_adam_clippy_step(s1, hw, 0, hgf, hm, hv, 0, &bad) == RT_FFI_E_INVAL,
+                  "adam beta2>1 rejected");
+        bad = opts;
         bad.lr = NAN;
         sh_st_chk(alien_ml_ffi_adam_clippy_step(s1, hw, 0, hgf, hm, hv, 0, &bad) == RT_FFI_E_INVAL,
                   "adam NaN lr rejected");
         sh_st_chk(alien_ml_ffi_adam_clippy_step(s1, 0, 0, hgf, hm, hv, 0, &opts) == RT_FFI_E_STALE,
                   "adam zero weights handle rejected");
+        /* AdamClippy V3: beta2 == 1.0 (Adagrad-hybrid cumulative v) + opt-in tensorwise clipping. */
+        {
+            enum { NV3 = 513 };
+            float wv3[NV3], mv3[NV3], vv3[NV3], vmv3[NV3], gv3[NV3];
+            float rwv3[NV3], rmv3[NV3], rvv3[NV3], rvmv3[NV3];
+            uint16_t gbv3[NV3], shv3[NV3], rshv3[NV3];
+            for (unsigned i = 0; i < NV3; ++i) {
+                rwv3[i] = wv3[i] = ((int)(i % 19) - 9) * 0.125f;
+                rmv3[i] = mv3[i] = 0.0f;
+                rvv3[i] = vv3[i] = 0.0f;
+                rvmv3[i] = vmv3[i] = 0.0f;
+                shv3[i] = rshv3[i] = 0u;
+            }
+            uint64_t hvw = 0, hvs = 0, hvgf = 0, hvgb = 0, hvm1 = 0, hvv = 0, hvvmax = 0;
+            sh_st_chk(alien_ml_ffi_upload_f32(s1, wv3, NV3, &hvw) == RT_FFI_OK &&
+                          alien_ml_ffi_upload(s1, RT_FFI_BF16, shv3, NV3, &hvs) == RT_FFI_OK &&
+                          alien_ml_ffi_upload_f32(s1, wv3, NV3, &hvgf) == RT_FFI_OK &&
+                          alien_ml_ffi_upload(s1, RT_FFI_BF16, shv3, NV3, &hvgb) == RT_FFI_OK &&
+                          alien_ml_ffi_upload_f32(s1, mv3, NV3, &hvm1) == RT_FFI_OK &&
+                          alien_ml_ffi_upload_f32(s1, vv3, NV3, &hvv) == RT_FFI_OK &&
+                          alien_ml_ffi_upload_f32(s1, vmv3, NV3, &hvvmax) == RT_FFI_OK,
+                      "adam v3 upload tensors");
+            RtFfiAdamClippyV3Opts v3o = {0.0625f, 0.75f, 1.0f, 1e-4f, 0.125f, 0.5f,
+                                         0.03125f, 0.00390625f, 1, RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE, 0};
+            rt_adam_clippy_v3_options_t rv3 = {{v3o.lr, v3o.beta1, v3o.beta2, v3o.eps, v3o.weight_decay,
+                                                v3o.grad_scale, v3o.gamma1, v3o.gamma2, 1},
+                                               RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0};
+            for (uint64_t step = 1; step <= 4; ++step) {
+                v3o.step = rv3.base.step = step;
+                bool mixed = (step % 2) == 1;
+                bool ams = step <= 2;
+                v3o.flags = rv3.flags = (step == 3) ? RT_FFI_ADAM_CLIPPY_FLAG_NONE : RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE;
+                for (unsigned i = 0; i < NV3; ++i) {
+                    gv3[i] = ((int)(i % 37) - 18) * (step == 1 ? 0.5f : 0.015625f);
+                    gbv3[i] = rt_shampoo_narrow(gv3[i], RT_SHAMPOO_BF16);
+                }
+                sh_st_chk(alien_ml_ffi_write(s1, mixed ? hvgb : hvgf,
+                                             mixed ? (const void *)gbv3 : (const void *)gv3,
+                                             mixed ? sizeof(gbv3) : sizeof(gv3)) == RT_FFI_OK,
+                          "adam v3 write grad");
+                sh_st_chk(rt_cpu_adam_clippy_v3_step(rwv3, mixed ? rshv3 : NULL,
+                                                     mixed ? (const void *)gbv3 : (const void *)gv3, rmv3, rvv3,
+                                                     ams ? rvmv3 : NULL, NV3,
+                                                     mixed ? RT_SHAMPOO_BF16 : RT_SHAMPOO_F32, &rv3) == RT_SHAMPOO_OK,
+                          "adam v3 cpu ref");
+                sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(s1, hvw, mixed ? hvs : 0, mixed ? hvgb : hvgf,
+                                                           hvm1, hvv, ams ? hvvmax : 0, &v3o) == RT_FFI_OK,
+                          "adam v3 ffi step");
+                int64_t got = 0;
+                uint64_t got_b = 0;
+                sh_st_chk(alien_ml_ffi_download_f32(s1, hvw, wv3, NV3, &got) == RT_FFI_OK && got == NV3 &&
+                              memcmp(wv3, rwv3, sizeof(wv3)) == 0,
+                          "adam v3 weights bit-exact");
+                sh_st_chk(alien_ml_ffi_download_f32(s1, hvm1, mv3, NV3, &got) == RT_FFI_OK &&
+                              memcmp(mv3, rmv3, sizeof(mv3)) == 0 &&
+                              alien_ml_ffi_download_f32(s1, hvv, vv3, NV3, &got) == RT_FFI_OK &&
+                              memcmp(vv3, rvv3, sizeof(vv3)) == 0,
+                          "adam v3 moments bit-exact (cumulative v)");
+                if (mixed) {
+                    sh_st_chk(alien_ml_ffi_download(s1, hvs, shv3, sizeof(shv3), &got_b) == RT_FFI_OK &&
+                                  got_b == sizeof(shv3) && memcmp(shv3, rshv3, sizeof(shv3)) == 0,
+                              "adam v3 bf16 shadow bit-exact");
+                }
+            }
+            /* Base entrypoint also accepts beta2 == 1.0 seamlessly (backward-compatible 40B ABI). */
+            RtFfiAdamClippyOpts b2one = opts;
+            b2one.beta2 = 1.0f;
+            b2one.step = 5;
+            sh_st_chk(alien_ml_ffi_adam_clippy_step(s1, hvw, 0, hvgf, hvm1, hvv, 0, &b2one) == RT_FFI_OK,
+                      "adam base entrypoint accepts beta2==1.0");
+            /* Negative checks for V3 entrypoint: NULL opts, unknown flags, non-zero reserved, beta2>1. */
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(s1, hvw, 0, hvgf, hvm1, hvv, 0, NULL) == RT_FFI_E_INVAL,
+                      "adam v3 NULL opts rejected");
+            RtFfiAdamClippyV3Opts badv3 = v3o;
+            badv3.flags = 2u;
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(s1, hvw, 0, hvgf, hvm1, hvv, 0, &badv3) == RT_FFI_E_INVAL,
+                      "adam v3 unknown flags rejected");
+            badv3 = v3o;
+            badv3.reserved = 1u;
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(s1, hvw, 0, hvgf, hvm1, hvv, 0, &badv3) == RT_FFI_E_INVAL,
+                      "adam v3 non-zero reserved rejected");
+            badv3 = v3o;
+            badv3.beta2 = 1.0001f;
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(s1, hvw, 0, hvgf, hvm1, hvv, 0, &badv3) == RT_FFI_E_INVAL,
+                      "adam v3 beta2>1 rejected");
+            alien_ml_ffi_free(s1, hvw); alien_ml_ffi_free(s1, hvs); alien_ml_ffi_free(s1, hvgf);
+            alien_ml_ffi_free(s1, hvgb); alien_ml_ffi_free(s1, hvm1); alien_ml_ffi_free(s1, hvv);
+            alien_ml_ffi_free(s1, hvvmax);
+        }
         /* Zero-element AdamClippy succeeds. */
         uint64_t ez1 = 0, ez2 = 0, ez3 = 0, ez4 = 0;
         sh_st_chk(alien_ml_ffi_upload_f32(s1, NULL, 0, &ez1) == RT_FFI_OK &&
@@ -1289,14 +1443,17 @@ static int rt_ffi_shampoo_selftest(void) {
         s2 = NULL;
         RtFfiAdamClippyOpts ao = {0.01f, 0.9f, 0.999f, 1e-6f, 0.0f, 1.0f, 0.1f, 0.01f, 1};
         RtFfiShampooOpts so = {0.01f, 0.9f, 0.99f, 1e-4f, 0.0f, RT_FFI_SHAMPOO_GRAFT_ADAM, 0};
+        RtFfiAdamClippyV3Opts av3 = {0.01f, 0.9f, 1.0f, 1e-4f, 0.0f, 1.0f, 0.1f, 0.01f, 1,
+                                     RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE, 0};
         uint64_t out_h = 0;
         sh_st_chk(alien_ml_ffi_adam_clippy_step(closed_s, 1, 0, 2, 3, 4, 0, &ao) == RT_FFI_E_CLOSED &&
+                      alien_ml_ffi_adam_clippy_v3_step(closed_s, 1, 0, 2, 3, 4, 0, &av3) == RT_FFI_E_CLOSED &&
                       alien_ml_ffi_shampoo_create(closed_s, 4, 4, 4, 0, 1, &out_h) == RT_FFI_E_CLOSED &&
                       alien_ml_ffi_shampoo_step(closed_s, leaked, 1, 2, &so) == RT_FFI_E_CLOSED &&
                       alien_ml_ffi_shampoo_destroy(closed_s, leaked) == RT_FFI_E_CLOSED &&
                       alien_ml_ffi_rowwise_adagrad_step(closed_s, 1, 2, 3, 4, 4, 4, 1, 0.01f, 1e-6f, 0.0f) ==
                           RT_FFI_E_CLOSED,
-                  "all 5 functions return RT_FFI_E_CLOSED on destroyed session");
+                  "all 6 functions return RT_FFI_E_CLOSED on destroyed session");
     }
 
     int64_t active_h = -1;
@@ -1324,17 +1481,52 @@ static int rt_ffi_shampoo_selftest(void) {
             uint64_t syncs = sh_st_syncs(cs);
             sh_st_chk(alien_ml_ffi_adam_clippy_step(cs, hw, 0, hg, hm, hv, 0, &ao) == RT_FFI_OK &&
                           sh_st_syncs(cs) > syncs, "mock AdamClippy completes before a stream switch");
+            /* Tensorwise V3 CUDA mock: single-block (N=16 -> 2 launches) and multi-block (N=513 -> 3 launches). */
+            RtFfiAdamClippyV3Opts av3 = {0.01f, 0.9f, 1.0f, 1e-6f, 0.01f, 1.0f, 0.1f, 0.01f, 1,
+                                         RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE, 0};
+            syncs = sh_st_syncs(cs);
+            uint64_t launches = sh_st_launches(cs);
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(cs, hw, 0, hg, hm, hv, 0, &av3) == RT_FFI_OK &&
+                          sh_st_syncs(cs) > syncs && sh_st_launches(cs) == launches + 2u,
+                      "mock AdamClippy V3 tensorwise (1 block, 2 launches) completes");
+            {
+                float z513[513] = {0};
+                uint64_t bw = 0, bg = 0, bm = 0, bv = 0;
+                sh_st_chk(alien_ml_ffi_upload_f32(cs, z513, 513, &bw) == RT_FFI_OK &&
+                              alien_ml_ffi_upload_f32(cs, z513, 513, &bg) == RT_FFI_OK &&
+                              alien_ml_ffi_upload_f32(cs, z513, 513, &bm) == RT_FFI_OK &&
+                              alien_ml_ffi_upload_f32(cs, z513, 513, &bv) == RT_FFI_OK,
+                          "cuda mock multi-block uploads");
+                syncs = sh_st_syncs(cs);
+                launches = sh_st_launches(cs);
+                sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(cs, bw, 0, bg, bm, bv, 0, &av3) == RT_FFI_OK &&
+                              sh_st_syncs(cs) > syncs && sh_st_launches(cs) == launches + 3u,
+                          "mock AdamClippy V3 tensorwise (multi-block, 3 launches) completes");
+                alien_ml_ffi_free(cs, bw); alien_ml_ffi_free(cs, bg);
+                alien_ml_ffi_free(cs, bm); alien_ml_ffi_free(cs, bv);
+            }
             syncs = sh_st_syncs(cs);
             sh_st_chk(alien_ml_ffi_rowwise_adagrad_step(cs, hw, ha, hi, hg, 4, 4, 4, 0.01f, 1e-6f, 0.0f) ==
                           RT_FFI_OK && sh_st_syncs(cs) > syncs, "mock RowwiseAdagrad completes before a stream switch");
             syncs = sh_st_syncs(cs);
             sh_st_chk(alien_ml_ffi_shampoo_create(cs, 4, 4, 4, 0, 1, &hsh) == RT_FFI_OK && hsh != 0 &&
                           sh_st_syncs(cs) > syncs, "mock Shampoo initializes before publishing the state handle");
-            /* Capture mode must fail closed with RT_FFI_E_UNSUPPORTED (ERR_CAPTURE). */
+            /* Capture mode must fail closed with RT_FFI_E_UNSUPPORTED (ERR_CAPTURE), even when opts == NULL. */
             sh_st_chk(alien_ml_ffi_cgraph_begin(cs) == RT_FFI_OK, "cuda mock cgraph begin");
             sh_st_chk(alien_ml_ffi_adam_clippy_step(cs, hw, 0, hg, hm, hv, 0, &ao) == RT_FFI_E_UNSUPPORTED &&
                           strstr(alien_ml_ffi_last_error(), "ERR_CAPTURE") != NULL,
                       "cuda mock adam refuses cgraph capture");
+            sh_st_chk(alien_ml_ffi_cgraph_begin(cs) == RT_FFI_OK, "cuda mock cgraph begin 2");
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(cs, hw, 0, hg, hm, hv, 0, &av3) == RT_FFI_E_UNSUPPORTED &&
+                          strstr(alien_ml_ffi_last_error(), "ERR_CAPTURE") != NULL,
+                      "cuda mock adam v3 refuses cgraph capture");
+            sh_st_chk(alien_ml_ffi_cgraph_begin(cs) == RT_FFI_OK, "cuda mock cgraph begin 3 (NULL opts)");
+            sh_st_chk(alien_ml_ffi_adam_clippy_v3_step(cs, hw, 0, hg, hm, hv, 0, NULL) == RT_FFI_E_UNSUPPORTED &&
+                          strstr(alien_ml_ffi_last_error(), "ERR_CAPTURE") != NULL,
+                      "cuda mock adam v3 NULL opts refuses and aborts cgraph capture");
+            int32_t cg_gid = -1;
+            sh_st_chk(alien_ml_ffi_cgraph_end(cs, &cg_gid) != RT_FFI_OK,
+                      "cuda mock cgraph_end fails after NULL opts capture abort");
             sh_st_chk(alien_ml_ffi_shampoo_destroy(cs, hsh) == RT_FFI_OK, "cuda mock shampoo_destroy");
             alien_ml_ffi_free(cs, hw); alien_ml_ffi_free(cs, hg); alien_ml_ffi_free(cs, hm);
             alien_ml_ffi_free(cs, hv); alien_ml_ffi_free(cs, ha); alien_ml_ffi_free(cs, hi);

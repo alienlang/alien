@@ -1757,6 +1757,10 @@
       (run-marker-check repo-dir "optimizer FFI (CPU and CUDA mock)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_shampoo_ffi_test.aln") nil
         "M14_SHAMPOO_FFI_ALL_TESTS_PASSED")
+      (run-marker-check repo-dir "recsys_layers pure --caps none unit + autograd tests"
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m14_recsys_layers_test.aln"
+              "--run" "main")
+        nil "M14_RECSYS_LAYERS_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
