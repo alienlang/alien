@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 15 structs | 57 effectful]
+// [Alien pure view (rust) | 158 fns, 16 structs | 57 effectful]
 // effects: spawn=8
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -22,7 +22,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h3 {
-    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
     use acr_net as net;
 
@@ -1609,6 +1609,20 @@ pub mod acr_h3 {
         H3QpackBlk { reply, tag, sid, blk, ric }
     }
 
+    /// Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+    /// per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+    pub struct H3QpackEncState {
+        pub tbl: qp::Qpacktable,
+        pub chunks: Vec<String>,
+        pub bytes: i64,
+        pub need: i64,
+        pub err: i64,
+    }
+
+    pub fn make_h3qpackencstate(tbl: qp::Qpacktable, chunks: Vec<String>, bytes: i64, need: i64, err: i64) -> H3QpackEncState {
+        H3QpackEncState { tbl, chunks, bytes, need, err }
+    }
+
     /// Per-connection QPACK state owned by server-conn or client-ctl.
     pub struct H3QpackCtx {
         pub local_cap: i64,
@@ -1618,13 +1632,15 @@ pub mod acr_h3 {
         pub dec_acked: i64,
         pub enc_tbl: qp::Qpacktable,
         pub dec_tbl: qp::Qpacktable,
-        pub enc_buf: String,
+        pub enc_chunks: Vec<String>,
+        pub enc_bytes: i64,
+        pub enc_need: i64,
         pub dec_buf: String,
         pub blocked: Vec<H3QpackBlk>,
     }
 
-    pub fn make_h3qpackctx(local_cap: i64, local_blk: i64, enc_sid: i64, dec_sid: i64, dec_acked: i64, enc_tbl: qp::Qpacktable, dec_tbl: qp::Qpacktable, enc_buf: String, dec_buf: String, blocked: Vec<H3QpackBlk>) -> H3QpackCtx {
-        H3QpackCtx { local_cap, local_blk, enc_sid, dec_sid, dec_acked, enc_tbl, dec_tbl, enc_buf, dec_buf, blocked }
+    pub fn make_h3qpackctx(local_cap: i64, local_blk: i64, enc_sid: i64, dec_sid: i64, dec_acked: i64, enc_tbl: qp::Qpacktable, dec_tbl: qp::Qpacktable, enc_chunks: Vec<String>, enc_bytes: i64, enc_need: i64, dec_buf: String, blocked: Vec<H3QpackBlk>) -> H3QpackCtx {
+        H3QpackCtx { local_cap, local_blk, enc_sid, dec_sid, dec_acked, enc_tbl, dec_tbl, enc_chunks, enc_bytes, enc_need, dec_buf, blocked }
     }
 
     /// Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
@@ -1638,7 +1654,9 @@ pub mod acr_h3 {
             0,
             qp::qpack_table_new(0, 0),
             qp::qpack_table_new(local_cap, local_blk),
-            "",
+            None,
+            0,
+            0,
             "",
             None
         )
@@ -1724,32 +1742,107 @@ pub mod acr_h3 {
         }
     }
 
-    /// Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-    /// Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+    /// Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+    // local
+    fn h3_qpack_enc_cap(dt: qp::Qpacktable) -> i64 {
+        al_wrap((qp::qpacktable_cap(dt) + 32))
+    }
+
+    /// Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+    // local
+    fn h3_qpack_enc_store(dt: qp::Qpacktable, rest: String) -> H3QpackEncState {
+        let rlen = rest.len();
+        if (rlen == 0) {
+            make_h3qpackencstate(dt, None, 0, 0, 0)
+        } else {
+            let need = qp::qpack_enc_stream_need(dt, rest);
+            if ((need < 0) || (rlen > h3_qpack_enc_cap(dt))) {
+                make_h3qpackencstate(dt, None, 0, 0, 513)
+            } else {
+                make_h3qpackencstate(dt, vec![rest], rlen, need, 0)
+            }
+        }
+    }
+
+    /// Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+    // local
+    fn h3_qpack_enc_step(st: H3QpackEncState, chunk: String) -> H3QpackEncState {
+        let clen = chunk.len();
+        if (h3qpackencstate_err(st) > 0) {
+            st
+        } else if (clen == 0) {
+            st
+        } else {
+            let dt0 = h3qpackencstate_tbl(st);
+            let prev = h3qpackencstate_chunks(st);
+            let chunks1 = cons(chunk, prev);
+            let nbytes = al_wrap((h3qpackencstate_bytes(st) + clen));
+            let need = h3qpackencstate_need(st);
+            if ((need > 0) && (nbytes < need)) {
+                if (nbytes > h3_qpack_enc_cap(dt0)) {
+                    make_h3qpackencstate(dt0, None, 0, 0, 513)
+                } else {
+                    make_h3qpackencstate(dt0, chunks1, nbytes, need, 0)
+                }
+            } else {
+                let buf = (if prev.is_none() { chunk } else { bytes_concat(reverse(chunks1)) });
+                let r = qp::qpack_apply_encoder_stream(dt0, buf);
+                if (qp::qpackstreamres_err(r) > 0) {
+                    make_h3qpackencstate(dt0, None, 0, 0, qp::qpackstreamres_err(r))
+                } else {
+                    h3_qpack_enc_store(qp::qpackstreamres_tbl(r), qp::qpackstreamres_rest(r))
+                }
+            }
+        }
+    }
+
+    /// Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+    // local
+    fn h3_qpack_enc_check_loop(st: H3QpackEncState, chunks: Vec<String>, n: i64) -> (i64, (i64, i64)) {
+        if (h3qpackencstate_err(st) > 0) {
+            cons(h3qpackencstate_err(st), cons(qp::qpacktable_insert_count(h3qpackencstate_tbl(st)), n))
+        } else if chunks.is_none() {
+            cons(0, cons(qp::qpacktable_insert_count(h3qpackencstate_tbl(st)), n))
+        } else {
+            h3_qpack_enc_check_loop(h3_qpack_enc_step(st, head(chunks)), tail(chunks), al_wrap((n + 1)))
+        }
+    }
+
+    /// Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+    /// returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+    pub fn h3_qpack_enc_check(max_cap: i64, chunks: Vec<String>) -> (i64, (i64, i64)) {
+        h3_qpack_enc_check_loop(make_h3qpackencstate(qp::qpack_table_new(max_cap, 16), None, 0, 0, 0), chunks, 0)
+    }
+
+    /// Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+    /// waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
     // local
     // !caps: (!io !actors)
     fn h3_qpack_on_enc(c: q::Quicconn, qctx: H3QpackCtx, chunk: String) -> H3QpackCtx {
-        let buf = if (h3qpackctx_enc_buf(qctx).len() == 0) {
-            chunk
+        let dt0 = h3qpackctx_dec_tbl(qctx);
+        let st0 = make_h3qpackencstate(
+            dt0,
+            h3qpackctx_enc_chunks(qctx),
+            h3qpackctx_enc_bytes(qctx),
+            h3qpackctx_enc_need(qctx),
+            0
+        );
+        let st1 = h3_qpack_enc_step(st0, chunk);
+        if (h3qpackencstate_err(st1) > 0) {
+            q::quic_close(c, h3qpackencstate_err(st1), "QPACK encoder stream error");
+            h3qpackctx_with_enc_need(h3qpackctx_with_enc_bytes(h3qpackctx_with_enc_chunks(qctx, None), 0), 0)
         } else {
-            concat(h3qpackctx_enc_buf(qctx), chunk)
-        };
-        let r = qp::qpack_apply_encoder_stream(h3qpackctx_dec_tbl(qctx), buf);
-        if (qp::qpackstreamres_err(r) > 0) {
-            q::quic_close(c, qp::qpackstreamres_err(r), "QPACK encoder stream error");
-            qctx
-        } else {
-            let dt2 = qp::qpackstreamres_tbl(r);
+            let dt2 = h3qpackencstate_tbl(st1);
             let ds = h3qpackctx_dec_sid(qctx);
             let dack0 = h3qpackctx_dec_acked(qctx);
-            let ub = if h3qpackctx_blocked(qctx).is_none() {
-                cons(None, dack0)
+            let nic = qp::qpacktable_insert_count(dt2);
+            let ub = if (h3qpackctx_blocked(qctx).is_none() || (nic == qp::qpacktable_insert_count(dt0))) {
+                cons(h3qpackctx_blocked(qctx), dack0)
             } else {
                 h3_qpack_unblock(c, ds, dt2, h3qpackctx_blocked(qctx), None, dack0)
             };
             let rem = head(ub);
             let dack1 = tail(ub);
-            let nic = qp::qpacktable_insert_count(dt2);
             let dack2 = if ((nic > dack1) && (ds >= 0)) {
                 {
                     q::quic_stream_send(c, ds, qp::qpack_enc_ic_inc(al_wrap((nic - dack1))), None);
@@ -1760,7 +1853,13 @@ pub mod acr_h3 {
             };
             h3qpackctx_with_dec_acked(
                 h3qpackctx_with_blocked(
-                    h3qpackctx_with_enc_buf(h3qpackctx_with_dec_tbl(qctx, dt2), qp::qpackstreamres_rest(r)),
+                    h3qpackctx_with_enc_need(
+                        h3qpackctx_with_enc_bytes(
+                            h3qpackctx_with_enc_chunks(h3qpackctx_with_dec_tbl(qctx, dt2), h3qpackencstate_chunks(st1)),
+                            h3qpackencstate_bytes(st1)
+                        ),
+                        h3qpackencstate_need(st1)
+                    ),
                     rem
                 ),
                 dack2
