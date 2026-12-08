@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -44,6 +44,13 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -2725,61 +2732,343 @@ function xavImplIdiomW(imap, lo, idx, f) {
   }
 }
 
+/** True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality). */
+// local
+/** @param {bigint} op @returns {boolean} */
+function xavSlotEqPureOpP(op) {
+  switch (op) {
+    case 0n:
+    case 1n:
+    case 2n:
+    case 4n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 10n:
+    case 11n:
+    case 12n:
+    case 13n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 21n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 31n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    case 52n:
+    case 56n:
+    case 60n:
+    case 63n:
+    case 69n:
+    case 70n:
+    case 75n:
+    case 76n:
+    case 78n:
+    case 79n:
+    case 80n:
+    case 81n:
+    case 82n:
+    case 83n:
+    case 84n:
+    case 85n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 92n:
+    case 93n:
+    case 94n:
+    case 95n:
+    case 97n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 114n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 120n:
+    case 135n:
+    case 139n:
+    case 140n:
+    case 141n:
+    case 143n:
+    case 145n:
+    case 148n:
+    case 152n:
+    case 153n:
+    case 154n:
+    case 155n:
+    case 156n:
+    case 157n:
+    case 163n:
+    case 168n:
+    case 169n:
+    case 170n:
+    case 179n:
+    case 180n:
+    case 181n:
+    case 184n:
+    case 185n:
+    case 187n:
+    case 192n:
+    case 193n:
+    case 195n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written. */
+// local
+/** @param {XaiIntIntMap} slots @param {bigint} wm @returns {XaiIntIntMap} */
+function xavSlotEqKillMask(slots, wm) {
+  if ((al_len(slots) === 0n)) {
+    return slots;
+  } else if ((!((wm & 32n) === 0n))) {
+    return new Map();
+  } else {
+    const keep = ((wm ^ 65535n) & 65535n);
+    return al_map_fold(((acc, k, rm) => {
+      const nrm = (rm & keep);
+      if ((nrm === rm)) {
+        return acc;
+      } else if ((nrm === 0n)) {
+        return mapDel(acc, k);
+      } else {
+        return mapPut(acc, k, nrm);
+      }
+    }), slots, slots);
+  }
+}
+
+/** Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp). */
+// local
+/** @param {XaiIntIntMap} slots @param {bigint} d @param {bigint} s @returns {XaiIntIntMap} */
+function xavSlotEqCopy(slots, d, s) {
+  if ((d === 5n)) {
+    return new Map();
+  } else if (((d === s) || (al_len(slots) === 0n))) {
+    return slots;
+  } else {
+    const db = xavBitm(d);
+    const sb = xavBitm(s);
+    const ndb = ((xavBitm(d) ^ 65535n) & 65535n);
+    return al_map_fold(((acc, k, rm) => {
+      const nrm = ((!((rm & sb) === 0n)) ? (rm | db) : (rm & ndb));
+      if ((nrm === rm)) {
+        return acc;
+      } else if ((nrm === 0n)) {
+        return mapDel(acc, k);
+      } else {
+        return mapPut(acc, k, nrm);
+      }
+    }), slots, slots);
+  }
+}
+
 /**
- * Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
- * (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
- * touches before a completed fixnum test adds one), returning `(values vids impl)`.
+ * Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+ * other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
  */
-/** @param {XaiInstVec} imap @param {bigint} lo @param {bigint} idx @param {bigint} limit @param {XaiIntIntMap} vids @param {bigint} nid @param {readonly unknown[]} impl */
-function xavEqiSimLoop(imap, lo, idx, limit, vids, nid, impl) {
+// local
+/** @param {readonly unknown[]} ins @param {XaiIntIntMap} vids @param {XaiIntIntMap} slots @returns {XaiIntIntMap} */
+function xavSlotEqStep(ins, vids, slots) {
+  const op = head(ins);
+  if ((op === 1n)) {
+    return xavSlotEqCopy(slots, xavI1(ins), xavI2(ins));
+  } else if ((op === 3n)) {
+    const b = xavI1(ins);
+    const disp = xavI2(ins);
+    const r = xavI3(ins);
+    if ((al_equal(b, 5n) &&
+      numberp(disp) &&
+      (disp <= -16n) &&
+      ((disp & 7n) === 0n) &&
+      al_truthy(fixnump(r)) &&
+      (r >= 0n) &&
+      (r < 16n) &&
+      (!(r === 4n)) &&
+      (!(r === 5n)))) {
+      const vr = al_map_get_or(vids, r, r);
+      const rm = (xavVidMatchMaskLoop(vids, vr, vr, 0n, 0n) & 65487n);
+      if ((rm === 0n)) {
+        return mapDel(slots, disp);
+      } else {
+        return mapPut(slots, disp, rm);
+      }
+    } else {
+      return new Map();
+    }
+  } else if ((op === 2n)) {
+    const d = xavI1(ins);
+    const b = xavI2(ins);
+    const disp = xavI3(ins);
+    if (al_equal(d, 5n)) {
+      return new Map();
+    } else {
+      const s1 = xavSlotEqKillMask(slots, xavBitm(d));
+      if ((al_equal(b, 5n) &&
+        numberp(disp) &&
+        (disp <= -16n) &&
+        ((disp & 7n) === 0n) &&
+        al_truthy(fixnump(d)) &&
+        (d >= 0n) &&
+        (d < 16n) &&
+        (!(d === 4n)))) {
+        return mapPut(s1, disp, (al_map_get_or(s1, disp, 0n) | xavBitm(d)));
+      } else {
+        return s1;
+      }
+    }
+  } else if (al_truthy(xavSlotEqPureOpP(op))) {
+    const wm = xavGprWriteSuperset(ins);
+    if ((wm === 0n)) {
+      return slots;
+    } else if ((wm === 65535n)) {
+      return new Map();
+    } else {
+      return xavSlotEqKillMask(slots, wm);
+    }
+  } else {
+    return new Map();
+  }
+}
+
+/** Meet (intersection) of two rbp-slot equality maps at a CFG join. */
+// local
+/** @param {XaiIntIntMap} a @param {XaiIntIntMap} b @returns {XaiIntIntMap} */
+function xavSlotEqMeet(a, b) {
+  if (((al_len(a) === 0n) || (al_len(b) === 0n))) {
+    return new Map();
+  } else if (al_eq(a, b)) {
+    return a;
+  } else {
+    return al_map_fold(((acc, k, rm) => {
+      const nrm = (rm & al_map_get_or(b, k, 0n));
+      if ((nrm === 0n)) {
+        return acc;
+      } else {
+        return mapPut(acc, k, nrm);
+      }
+    }), new Map(), a);
+  }
+}
+
+/** Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`. */
+/** @param {XaiIntIntMap} slots @param {bigint} mask @returns {XaiIntList} */
+function xavSlotEqMatchList(slots, mask) {
+  if (((mask === 0n) || (al_len(slots) === 0n))) {
+    return null;
+  } else {
+    return al_map_fold(((acc, k, rm) => {
+      if (((rm & mask) === 0n)) {
+        return acc;
+      } else {
+        return cons(k, acc);
+      }
+    }), null, slots);
+  }
+}
+
+/**
+ * Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+ * starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+ * implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+ */
+/** @param {XaiInstVec} imap @param {bigint} lo @param {bigint} idx @param {bigint} limit @param {XaiIntIntMap} vids @param {bigint} nid @param {readonly unknown[]} impl @param {XaiIntIntMap} slots */
+function xavEqiSimLoop(imap, lo, idx, limit, vids, nid, impl, slots) {
   if ((idx >= limit)) {
-    return [vids, impl];
+    return [vids, impl, slots];
   } else {
     const ins = al_at(imap, idx);
     const op = head(ins);
+    const slots2 = xavSlotEqStep(ins, vids, slots);
     if ((op === 1n)) {
       const d = xavI1(ins);
       const s = xavI2(ins);
-      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, ((d === s) ? vids : mapPut(vids, d, al_map_get_or(vids, s, s))), nid, ((impl === null) ? impl : xavImplKill(impl, xavBitm(d), null)));
+      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, ((d === s) ? vids : mapPut(vids, d, al_map_get_or(vids, s, s))), nid, ((impl === null) ? impl : xavImplKill(impl, xavBitm(d), null)), slots2);
     } else if (((al_len(vids) === 0n) && (impl === null) && (!(op === 141n)))) {
-      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, vids, nid, null);
+      return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, vids, nid, null, slots2);
     } else {
       const wm = xavGprWriteSuperset(ins);
       if ((wm === 0n)) {
-        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, vids, nid, impl);
+        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, vids, nid, impl, slots2);
       } else if ((wm === 65535n)) {
-        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, new Map(), 16n, null);
+        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, new Map(), 16n, null, slots2);
       } else {
         const [v2, nid2] = ((al_len(vids) === 0n) ? [vids, nid] : xavVidKillMask(vids, wm, 0n, nid));
         const k = ((impl === null) ? impl : xavImplKill(impl, wm, null));
         const w = (((op === 141n) && numberp(xavI1(ins))) ? xavImplIdiomW(imap, lo, idx, xavI1(ins)) : -1n);
-        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, v2, nid2, ((w < 0n) ? k : xavImplAdd(k, xavI1(ins), w, null)));
+        return xavEqiSimLoop(imap, lo, al_wrap((idx + 1n)), limit, v2, nid2, ((w < 0n) ? k : xavImplAdd(k, xavI1(ins), w, null)), slots2);
       }
     }
   }
 }
 
-/** Entry facts of the must pre-pass: the identity copy partition paired with no implications. */
-/** @returns {readonly unknown[]} */
-function xavEqiIdentity() {
-  return cons(xavEqIdentity(), null);
+/** Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching. */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} limit @param {XaiIntIntMap} slots0 */
+function xavSlotEqSim(imap, s, limit, eq0, slots0) {
+  const [vids, _impl, slots] = xavEqiSimLoop(imap, s, s, limit, xavEqToVids(eq0, 0n, new Map()), 16n, null, slots0);
+  return [vids, slots];
 }
 
-/** Meet of pre-pass facts `(partition . implications)` at a CFG join. */
+/** Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities. */
+/** @returns {readonly unknown[]} */
+function xavEqiIdentity() {
+  return [xavEqIdentity(), null, new Map()];
+}
+
+/** Meet of pre-pass facts `(partition impl slots)` at a CFG join. */
 /** @param {readonly unknown[]} a @param {readonly unknown[]} b @returns {readonly unknown[]} */
 function xavEqiMeet(a, b) {
   if (al_equal(a, b)) {
     return a;
   } else {
-    return cons(xavEqMeet(head(a), head(b)), xavImplMeet(tail(a), tail(b), null));
+    return [
+      xavEqMeet(nth(0n, a), nth(0n, b)),
+      xavImplMeet(nth(1n, a), nth(1n, b), null),
+      xavSlotEqMeet(nth(2n, a), nth(2n, b))
+    ];
   }
 }
 
 /** Exit facts of block `[s, e)` entered with pre-pass facts `st`. */
 /** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {readonly unknown[]} st @returns {readonly unknown[]} */
 function xavEqiTransfer(imap, s, e, st) {
-  const [vids, impl] = xavEqiSimLoop(imap, s, s, e, xavEqToVids(head(st), 0n, new Map()), 16n, tail(st));
-  return cons(((al_len(vids) === 0n) ? xavEqIdentity() : xavEqCanon(vids, 0n, new Map(), null)), impl);
+  const [vids, impl, slots] = xavEqiSimLoop(imap, s, s, e, xavEqToVids(nth(0n, st), 0n, new Map()), 16n, nth(1n, st), nth(2n, st));
+  return [((al_len(vids) === 0n) ? xavEqIdentity() : xavEqCanon(vids, 0n, new Map(), null)), impl, slots];
 }
 
 /**
@@ -2813,7 +3102,7 @@ function xavImplGuardEdge(imap, s, e, l2b, fallBlk, impl0) {
       if ((blk < 0n)) {
         return [-1n, 0n];
       } else {
-        const [_vids, impl] = xavEqiSimLoop(imap, s, s, al_wrap((i0 - 1n)), new Map(), 16n, impl0);
+        const [_vids, impl, _slots] = xavEqiSimLoop(imap, s, s, al_wrap((i0 - 1n)), new Map(), 16n, impl0, new Map());
         const w = xavImplGet(impl, f);
         if ((w < 0n)) {
           return [-1n, 0n];

@@ -3865,7 +3865,7 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                             L2b,
                             Nb1,
                             case (is_list(Pre) andalso Pre =/= []) of
-                                true -> al_car(Pre);
+                                true -> al_nth(0, Pre);
                                 false -> nil
                             end
                         ),
@@ -3879,7 +3879,7 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                                     L2b,
                                     Nb1,
                                     case (is_list(Pre) andalso Pre =/= []) of
-                                        true -> al_cdr(Pre);
+                                        true -> al_nth(1, Pre);
                                         false -> nil
                                     end
                                 ),
@@ -3890,7 +3890,7 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                                     L2b,
                                     Nb1,
                                     case (is_list(Pre) andalso Pre =/= []) of
-                                        true -> al_car(Pre);
+                                        true -> al_nth(0, Pre);
                                         false -> nil
                                     end
                                 ),
@@ -3926,23 +3926,27 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
     UbLim,
     xav_amir_fallthrough_catch_ptr_p(Imap, S, E),
     xav_amir_fallthrough_mv_marker_p(Imap, S, E, L2b, Nb1),
-    xav_amir_clo_guard_info(
-        Imap,
-        S,
-        E,
-        L2b,
-        Nb1,
-        begin
-            Pre_1 = case (al_len(EqM) =:= 0) of
-                true -> nil;
-                false -> maps:get(B, EqM, nil)
+    begin
+        Pre_1 = case (al_len(EqM) =:= 0) of
+            true -> nil;
+            false -> maps:get(B, EqM, nil)
+        end,
+        xav_amir_clo_guard_info(
+            Imap,
+            S,
+            E,
+            L2b,
+            Nb1,
+            case (is_list(Pre_1) andalso Pre_1 =/= []) of
+                true -> al_nth(0, Pre_1);
+                false -> nil
             end,
             case (is_list(Pre_1) andalso Pre_1 =/= []) of
-                true -> al_car(Pre_1);
-                false -> nil
+                true -> al_nth(2, Pre_1);
+                false -> #{}
             end
-        end
-    ),
+        )
+    end,
     UbCopy,
     NnBlk,
     NnReg

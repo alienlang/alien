@@ -2726,10 +2726,10 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
                             (
                                 lambda zb, zm:
                                     ((ib, im, zb, zm) if (ib >= 0) else (zb, zm, -1, 0))
-                            )(*(xav_zero_guard_edge(imap, s, e, l2b, nb1, (head(pre) if pairp(pre) else None))))
-                    )(*(xav_impl_guard_edge(imap, s, e, l2b, nb1, (tail(pre) if pairp(pre) else None))))
+                            )(*(xav_zero_guard_edge(imap, s, e, l2b, nb1, (nth(0, pre) if pairp(pre) else None))))
+                    )(*(xav_impl_guard_edge(imap, s, e, l2b, nb1, (nth(1, pre) if pairp(pre) else None))))
                 )
-        )(*(xav_fx_guard_edge(imap, s, e, l2b, nb1, (head(pre) if pairp(pre) else None))))
+        )(*(xav_fx_guard_edge(imap, s, e, l2b, nb1, (nth(0, pre) if pairp(pre) else None))))
 )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
             ub_blk, ub_reg, ub_lim, ub_copy = (xav_ubnd_branch_edge(imap, s, e, l2b, nb1) if al_truthy(need_ubnd) else (-1, -1, 0, -1))
             nn_blk, nn_reg = xav_nonnil_guard_edge(imap, s, e, l2b, nb1)
@@ -2751,17 +2751,18 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
                 ub_lim,
                 xav_amir_fallthrough_catch_ptr_p(imap, s, e),
                 xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, nb1),
-                xav_amir_clo_guard_info(
-                    imap,
-                    s,
-                    e,
-                    l2b,
-                    nb1,
-                    (
-                        lambda pre:
-                            (head(pre) if pairp(pre) else None)
-                    )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
-                ),
+                (
+                    lambda pre:
+                        xav_amir_clo_guard_info(
+                            imap,
+                            s,
+                            e,
+                            l2b,
+                            nb1,
+                            (nth(0, pre) if pairp(pre) else None),
+                            (nth(2, pre) if pairp(pre) else {})
+                        )
+                )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b))),
                 ub_copy,
                 nn_blk,
                 nn_reg

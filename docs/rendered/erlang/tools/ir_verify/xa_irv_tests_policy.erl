@@ -3589,7 +3589,37 @@ xav_pol_pos_clo_cases() ->
                 7101
             )
         ],
-        ["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", nil, 7102)]
+        ["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", nil, 7102)],
+        [
+            "clo-pos-slot-prespill-reg-guard",
+            true,
+            xav_pol_clo_fixture_args(
+                "xfn_clop6",
+                1,
+                [[4, 7, 7], [4, 6, 7]],
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [12, 4, 8],
+                    [3, 5, -16, 7],
+                    [14, 11, 7, -4],
+                    [13, 11, 7],
+                    [5, "ne", "rt_type_err"],
+                    [2, 11, 7, 12],
+                    [10, 11, 1],
+                    [5, "ne", "rt_type_err"],
+                    [1, 7, 6],
+                    [2, 10, 5, -16],
+                    [2, 0, 10, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ]
     ].
 
 %% Negative closure-arity regressions (Opus-2 R82): a guard that may test another object proves nothing, so the
@@ -3813,6 +3843,69 @@ xav_pol_neg_clo_cases() ->
                 ]
             ),
             "call-clobbered register passed in rcx to xfn_clon12f"
+        ],
+        [
+            "clo-neg-slot-prespill-reg-clobber",
+            nil,
+            xav_pol_clo_fixture_args(
+                "xfn_clon16",
+                1,
+                [[4, 7, 7], [4, 6, 7]],
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [12, 4, 8],
+                    [14, 11, 7, -4],
+                    [13, 11, 7],
+                    [5, "ne", "rt_type_err"],
+                    [3, 5, -16, 7],
+                    [1, 7, 6],
+                    [2, 11, 7, 12],
+                    [10, 11, 1],
+                    [5, "ne", "rt_type_err"],
+                    [2, 10, 5, -16],
+                    [2, 0, 10, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "call-clobbered register passed in rcx to xfn_clon16f"
+        ],
+        [
+            "clo-neg-slot-prespill-slot-overwrite",
+            nil,
+            xav_pol_clo_fixture_args(
+                "xfn_clon17",
+                1,
+                [[4, 7, 7], [4, 6, 7]],
+                [
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [12, 4, 8],
+                    [3, 5, -16, 7],
+                    [14, 11, 6, -4],
+                    [13, 11, 6],
+                    [5, "ne", "rt_type_err"],
+                    [2, 11, 7, 12],
+                    [10, 11, 1],
+                    [5, "ne", "rt_type_err"],
+                    [3, 5, -16, 6],
+                    [1, 7, 6],
+                    [2, 10, 5, -16],
+                    [2, 0, 10, 4],
+                    [59, 0],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "call-clobbered register passed in rcx to xfn_clon17f"
         ]
     ].
 
