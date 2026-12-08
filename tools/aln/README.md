@@ -143,7 +143,7 @@ Model files use the `aln-mlp-v1` JSON format: `input_dim` and an array of
 `description` string is ignored; other keys are rejected. Files are limited
 to 64 MiB and 16,777,216 parameters. See `tools/aln/fixtures/` for examples.
 
-`--device cpu` (default) or `--device cuda` selects the runtime device. A
+`--backend=cpu` (default) or `--backend=cuda` selects the runtime backend. A
 device that cannot start fails at startup with status 2. Each layer runs as
 one fused `GEMM_EPI` (matrix multiply, bias and activation) through
 `lib/ml/runtime_ffi.aln`.
