@@ -41,7 +41,8 @@ class SkipError extends Error {}
 const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
 const measurer = () => new M.TextMeasurer({ ctx: new FakeDoc().createElement("canvas").getContext("2d"), segmenter: fakeSeg });
 const ok = (c, m = "assertion failed") => { if (!c) throw new AssertError(m); };
-const eq = (a, b, m = "") => { if (!Object.is(a, b)) throw new AssertError(`${m} expected ${JSON.stringify(b)} got ${JSON.stringify(a)}`); };
+const show = (v) => (typeof v === "bigint" ? `${v}n` : JSON.stringify(v));
+const eq = (a, b, m = "") => { if (!Object.is(a, b)) throw new AssertError(`${m} expected ${show(b)} got ${show(a)}`); };
 const deq = (a, b, m = "") => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) throw new AssertError(`${m} expected ${y} got ${x}`); };
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -1267,8 +1268,7 @@ test("dev client: keyed AMDV v2 answers HELLO, applies only tagged frames, close
   eq(keyedRig({ amdvKey: "zz" }).c, null, "malformed key fails closed");
   const r = keyedRig(), s = r.socks[0], { hub } = r;
   s.onmessage({ data: JSON.stringify({ type: "hello", protocol: "alien-dev-v1", sessionId: "x" }) });
-  s.onmessage(frame(1, 4));
-  eq(s.sent.length, 0); deq(r.calls, [], "keyed mode ignores legacy hello and rev frames");
+  eq(s.sent.length, 0); deq(r.calls, [], "keyed mode ignores a legacy hello");
   hub.hello(s);
   const a = hub.auth(s); ok(a, "AUTH verifies under node:crypto"); eq(a.resume, 0n); deq([...a.prevSid], [0, 0, 0, 0, 0, 0, 0, 0], "fresh client");
   hub.frame(s, 1, 0, Buffer.from([1, 2, 3]));
@@ -1290,6 +1290,9 @@ test("dev client: keyed AMDV v2 answers HELLO, applies only tagged frames, close
   const r4 = keyedRig(), s4 = r4.socks[0];
   r4.hub.hello(s4, randomBytes(32), 1);
   ok(s4.closed); eq(s4.sent.length, 0, "a v1 HELLO is refused");
+  const r5 = keyedRig(), s5 = r5.socks[0];
+  s5.onmessage(frame(1, 4)); r5.hub.hello(s5);
+  ok(s5.closed); eq(s5.sent.length, 0, "a legacy rev frame kills the socket; a HELLO behind it is never answered"); deq(r5.calls, []);
 });
 test("dev client: keyed reconnect resumes from the newest seq, a new hub session starts fresh", () => {
   const r = keyedRig(), { hub } = r;
@@ -1317,6 +1320,83 @@ test("dev client: AMDV deltas queued behind a busy host apply in order; DIAG_ERR
   r.host.busy = false; r.timers.advance(1);
   deq(r.calls.slice(1), ["delta:1", "hot_reload_live:2", "delta:1.1", "hot_reload_live:3"], "both deltas, chained, in order");
   eq(r.c.state.diagError, "boom", "the newer compile error stays on the HUD after the older deltas apply");
+});
+// Runs the one scheduled reconnect alone and returns its delay: advance() would spin on the zero-delay apply
+// retry a busy host keeps re-arming.
+const reconnect = (r) => {
+  const ts = r.timers.list.filter((x) => x.f.name === "open");
+  eq(ts.length, 1, "one reconnect is scheduled");
+  r.timers.clearTimeout(ts[0].id); ts[0].f();
+  return ts[0].at - r.timers.now();
+};
+// A frame tagged under a key the client does not hold, after a HELLO from `rogue`.
+const rogueFrame = (rogue, s, kind, seq, body) => { s.conn.kc = randomBytes(32); return rogue.frame(s, kind, seq, Buffer.from(body)); };
+test("dev client: an unauthenticated HELLO keeps the resume state and queued deltas; a failed socket reads nothing more", () => {
+  const r = keyedRig(), { hub } = r, st = r.c.state;
+  let s = r.socks[0];
+  hub.hello(s); hub.auth(s); hub.frame(s, 1, 0, Buffer.from([1]));
+  r.host.busy = true; r.host.dlen = 1;
+  hub.frame(s, 2, 1, Buffer.from([2]));
+  eq(st.queue.length, 1); eq(st.highestSeenAmdvSeq, 1n);
+  const sid = Buffer.from(st.amdvSid), session = st.sessionId;
+  s.onclose(); reconnect(r);
+  // A listener without the key takes the port: one 61-byte HELLO for another session, then a frame it cannot tag.
+  s = r.socks[1];
+  const rogue = amdvHub(randomBytes(32));
+  rogue.hello(s);
+  eq(s.sent.length, 1, "the HELLO is answered");
+  eq(st.queue.length, 1, "queued delta kept"); eq(st.highestSeenAmdvSeq, 1n, "resume point kept"); eq(st.lastAppliedAmdvSeq, 0n);
+  ok(sid.equals(Buffer.from(st.amdvSid)), "hub session id kept"); eq(st.sessionId, session);
+  rogueFrame(rogue, s, 1, 9, [6]);
+  ok(s.closed, "an untagged frame kills the socket");
+  rogue.hello(s);
+  eq(s.sent.length, 1, "a HELLO buffered behind the bad frame is never answered");
+  eq(st.queue.length, 1); eq(st.highestSeenAmdvSeq, 1n); ok(sid.equals(Buffer.from(st.amdvSid)));
+  eq(reconnect(r), 500, "the failed socket backs off");
+  r.host.busy = false; r.timers.advance(1);
+  deq(r.calls.slice(1), ["delta:1", "hot_reload_live:2"], "the queued delta applies once the host is free");
+  s = r.socks[2]; hub.hello(s);
+  const a = hub.auth(s); eq(a.resume, 1n); ok(a.prevSid.equals(hub.sid), "the real hub resumes the client where it left off");
+  hub.frame(s, 2, 2, Buffer.from([3]));
+  deq(r.calls.slice(-2), ["delta:1.1", "hot_reload_live:3"]);
+  eq(st.lastAppliedAmdvSeq, 2n);
+});
+test("dev client: a keyed DIAG_ERR is a resume point, so a reconnect never replays it", () => {
+  const r = keyedRig(), { hub } = r, errs = [];
+  r.host.onDevError = (e) => errs.push(e.seq);
+  let s = r.socks[0];
+  hub.hello(s); hub.auth(s); hub.frame(s, 1, 0, Buffer.from([1])); hub.frame(s, 3, 1, Buffer.from("boom"));
+  deq(errs, [1]); eq(r.c.state.highestSeenAmdvSeq, 1n, "DIAG_ERR 1 advances the resume point");
+  s.onclose(); r.timers.advance(250);
+  s = r.socks[1]; hub.hello(s);
+  eq(hub.auth(s).resume, 1n, "the hub replays only what follows the diagnostic");
+  hub.frame(s, 5, 1);
+  deq(errs, [1]); eq(r.c.state.diagError, "boom");
+});
+test("dev client: keyed reconnects back off until a frame verifies; a peer that proves nothing in 5 s loses the socket", () => {
+  const r = keyedRig(), { hub } = r, delays = [];
+  for (let i = 0; i < 6; i++) {
+    const s = r.socks.at(-1), rogue = amdvHub(randomBytes(32));
+    s.onopen(); rogue.hello(s); rogueFrame(rogue, s, 1, 0, [1]);
+    ok(s.closed); s.onclose();
+    delays.push(reconnect(r));
+  }
+  deq(delays, [250, 500, 1000, 2000, 4000, 4000], "auth failures back off although every socket opened");
+  let s = r.socks.at(-1);
+  s.onopen(); hub.hello(s); hub.auth(s); hub.frame(s, 5, 0);
+  s.onclose();
+  eq(reconnect(r), 250, "a verified frame restarts the backoff");
+  s = r.socks.at(-1); s.onopen();
+  r.timers.advance(4999); ok(!s.closed);
+  r.timers.advance(1); ok(s.closed, "no HELLO within 5 s: the socket is dropped");
+  eq(reconnect(r), 500);
+  s = r.socks.at(-1); amdvHub(randomBytes(32)).hello(s); eq(s.sent.length, 1);
+  r.timers.advance(5000); ok(s.closed, "a HELLO but no verified frame within 5 s: the socket is dropped");
+  eq(reconnect(r), 1000);
+  s = r.socks.at(-1); hub.hello(s); hub.auth(s); hub.frame(s, 5, 0);
+  r.timers.advance(60000); ok(!s.closed, "a verified connection may stay idle");
+  eq(r.timers.list.length, 0, "no reconnect is pending");
+  r.c.close();
 });
 
 test("dev client: AMDV REPLAY_AMBC replays the gesture tape, else live-reloads; DELTA_AMDP rebuilds from the base", () => {
