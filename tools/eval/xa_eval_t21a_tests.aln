@@ -623,6 +623,85 @@
       (xae-assert-err-msg "t21a-opt-pack" (cat hdr "(let (((o (? str)) nil)) (via (pack-dyn W o)))")
         "Type error: type (? str) does not implement trait w" env))))
 
+;; Part 9 program header: a `(? a)` impl that never reads its element, a generic newtype, and blanket impls over
+;; `pair` and a generic struct whose method dispatches on both fields.
+(def- xae-t21a-mx-hdr () -> str
+  "(newtype (Id a) i64) (struct (P2 a b) (l a) (r b))
+   (trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))
+   (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 42))
+   (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x))))
+   (impl ((a W) (b W)) (W (pair a b)) (def w ((p (pair a b))) -> i64 555))
+   (impl ((a W) (b W)) (W (P2 a b)) (def w ((p (P2 a b))) -> i64 (+ (w (P2-l p)) (w (P2-r p)))))
+   (def via ((d (dyn W))) -> i64 (w d))
+   (def (fp (a W) (b W)) ((x (pair (Id a) b))) -> i64 (via (pack-dyn W x)))
+   (def (fq (a W) (b W) c) ((x (pair (Id a) b)) (y c)) -> i64 (via (pack-dyn W x)))
+   (def (fm (a W) (b W)) ((x (P2 (Id a) b))) -> i64 (via (pack-dyn W x)))
+   (def (fo (a W) (b W)) ((x (P2 (? a) b))) -> i64 (via (pack-dyn W x)))
+   (def (fx (a W) c) ((x (? a)) (y c)) -> i64 (+ (w x) (via (pack-dyn W x))))
+   (def (fi (a W) c) ((x (Id a)) (y c)) -> i64 (+ (w x) (via (pack-dyn W x))))
+   (def (fv (b W)) ((x (? b))) -> i64 (w x)) (def (fvp (b W)) ((x (? b))) -> i64 (via (pack-dyn W x)))
+   (def (fd (b W)) ((x (Id b))) -> i64 (w x)) (def (fdp (b W)) ((x (Id b))) -> i64 (via (pack-dyn W x)))
+   (def (fy (b W)) ((x (? b)) (y b)) -> i64 (w y)) ")
+
+;; Part 9: a constrained generic's binding is matched argument by argument, so an argument of unknown type (a `vec`
+;; literal) leaves the others checked; an `any` argument binds `any`, so `(? any)`, `(Id any)` and `(pair (Id i64) any)`
+;; are rejected as compiled code rejects them; a `pack-dyn` at `(pair (Id a) b)` inside a template keeps the run-time
+;; element check of `b` while its erased element still dispatches at `(Id a)`; and a specialization at one erased and
+;; one plain type keeps the plain parameter's constraint.
+(def- xae-test-t21a-traits-bind () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env))
+        (mx (xae-t21a-mx-hdr))
+        (ns "Type error: type str does not implement trait w")
+        (na "Type error: type any does not implement trait w"))
+    (and
+      (xae-assert-run "t21a-bind-hold"
+        (cat mx "(let (((p (pair (Id i64) i64)) (cons (make-id 1) 2)) ((q (P2 (Id i64) i64)) (make-p2 (make-id 1) 2))
+                       ((r (P2 (? i64) i64)) (make-p2 nil 2)) ((o (? i64)) 5) ((n (? i64)) nil) ((z any) 5))
+                   (list (fp p) (fp (cons (make-id 3) 4)) (fq p (vec 1 2)) (fm q) (fo r) (fx o (vec 1 2)) (fx n (vec 3))
+                         (fi (make-id 2) (vec 1)) (fy n z)))")
+        (list 555 555 555 308 49 84 84 604 7)
+        env)
+      (xae-assert-err-msg "t21a-part-opt-call"
+        (cat mx "(def (g (a W) c) ((x (? a)) (y c)) -> i64 (w x)) (let (((o (? str)) nil)) (g o (vec 1 2)))") ns env)
+      (xae-assert-err-msg "t21a-part-opt-pack"
+        (cat mx "(def (g (a W) c) ((x (? a)) (y c)) -> i64 (via (pack-dyn W x))) (let (((o (? str)) nil)) (g o (vec 1 2)))")
+        ns env)
+      (xae-assert-err-msg "t21a-part-id-call"
+        (cat mx "(def (g (a W) c) ((x (Id a)) (y c)) -> i64 (w x)) (let (((i (Id str)) (make-id 4))) (g i (vec 1 2)))") ns env)
+      (xae-assert-err-msg "t21a-part-id-pack" (cat mx "(let (((i (Id str)) (make-id 4))) (fi i (vec 1 2)))") ns env)
+      (xae-assert-err-msg "t21a-part-pair-str"
+        (cat mx "(let (((p (pair (Id i64) str)) (cons (make-id 1) \"s\"))) (fq p (vec 1 2)))") ns env)
+      (xae-assert-err-msg "t21a-any-opt-val" (cat mx "(let (((o (? any)) \"s\")) (fv o))") na env)
+      (xae-assert-err-msg "t21a-any-opt-nil" (cat mx "(let (((o (? any)) nil)) (fv o))") na env)
+      (xae-assert-err-msg "t21a-any-opt-pack" (cat mx "(let (((o (? any)) nil)) (fvp o))") na env)
+      (xae-assert-err-msg "t21a-any-id-call" (cat mx "(let (((i (Id any)) (make-id 4))) (fd i))") na env)
+      (xae-assert-err-msg "t21a-any-id-pack" (cat mx "(let (((i (Id any)) (make-id 4))) (fdp i))") na env)
+      (xae-assert-err-msg "t21a-any-pair" (cat mx "(let (((p (pair (Id i64) any)) (cons (make-id 1) \"s\"))) (fp p))") na env)
+      (xae-assert-err-msg "t21a-any-then-i64" (cat mx "(let (((o (? any)) nil)) (fy o 5))") na env)
+      (xae-assert-err-msg "t21a-mixed-pack-rt" (cat mx "(fp (cons (make-id 1) \"s\"))")
+        (cat ns " (required by type parameter b of impl w for pair)") env)
+      (xae-assert-err-msg "t21a-mixed-struct-rt" (cat mx "(fm (make-p2 (make-id 1) \"s\"))")
+        (cat ns " (required by type parameter b of impl w for p2)") env)
+      (xae-assert-run "t21a-bind-capture"
+        "(trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))
+         (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 (if (null x) 0 (let (((y a) x)) (+ 100 (w y))))))
+         (struct (P2 a b) (l a) (r b))
+         (impl ((a W) (b W)) (W (P2 a b)) (def w ((p (P2 a b))) -> i64 (+ (w (P2-l p)) (w (P2-r p)))))
+         (def via ((d (dyn W))) -> i64 (w d)) (def (co (a W) (b W)) ((x (P2 (? a) b))) -> i64 (via (pack-dyn W x)))
+         (let (((qn (P2 (? i64) i64)) (make-p2 nil 2)) ((q5 (P2 (? i64) i64)) (make-p2 5 2))) (list (co qn) (co q5)))"
+        (list 7 114)
+        env)
+      (xae-assert-run "t21a-bind-two-param"
+        "(newtype UserId i64) (newtype (Id a) i64) (trait (W a) (w ((x a)) -> i64))
+         (impl (W i64) (def w ((x i64)) -> i64 17)) (impl (W UserId) (def w ((x UserId)) -> i64 100))
+         (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 900 (w (make-userid 0)))))
+         (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 (if (null x) 0 (let (((y a) x)) (+ 1000 (w y))))))
+         (def (f (a W) (b W)) ((x a) (y b)) -> i64 (+ (w x) (w y))) (def (g (a W) c) ((x a) (z c)) -> i64 (w x))
+         (let (((u UserId) (make-userid 1)) ((iu (Id UserId)) (make-id 2)) ((ou (? UserId)) (make-userid 3)) ((z any) 5))
+           (list (f u 5) (f iu 5) (f ou 5) (f 5 u) (f ou iu) (g u z)))"
+        (list 117 1017 1117 117 2100 100)
+        env))))
+
 ;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 (def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
   (and
@@ -633,4 +712,5 @@
     (xae-test-t21a-traits-par)
     (xae-test-t21a-traits-cs)
     (xae-test-t21a-traits-closed)
-    (xae-test-t21a-traits-entail)))
+    (xae-test-t21a-traits-entail)
+    (xae-test-t21a-traits-bind)))
