@@ -268,7 +268,7 @@ def xcl_ea(st, mem):
             ]
     elif al_num_eq(bv, 4):
         return [1, 0, 0]
-    elif (al_num_eq(bv, 3) and (x < 0)):
+    elif (al_num_eq(bv, 3) or al_num_eq(xv, 3)):
         return [2, d, d]
     else:
         return [3, 0, 0]
@@ -501,6 +501,8 @@ def xcl_addi_v(v: int, imm: int) -> int:
 def xcl_add2_v(a: int, b: int) -> int:
     if (al_num_eq(a, 2) or al_num_eq(b, 2)):
         return 2
+    elif (al_num_eq(a, 3) or al_num_eq(b, 3)):
+        return 3
     elif (al_num_eq(xcl_k(a), 5) and (xcl_ub(b) >= 0)):
         return xcl_spv(xcl_splo(a), al_wrap((xcl_sphi(a) + xcl_ub(b))))
     elif (al_num_eq(xcl_k(b), 5) and (xcl_ub(a) >= 0)):
@@ -510,7 +512,7 @@ def xcl_add2_v(a: int, b: int) -> int:
     else:
         return xcl_norm(xcl_join(a, b))
 
-# Value of `lea` of mem.
+# Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
 def xcl_lea_v(st, mem) -> int:
     b = al_at(mem, 0)
     x = al_at(mem, 1)
@@ -519,8 +521,8 @@ def xcl_lea_v(st, mem) -> int:
     xv = (xcl_rv(st, x) if (x >= 0) else xcl_pv(0))
     if (al_num_eq(bv, 2) or al_num_eq(xv, 2)):
         return 2
-    elif al_num_eq(b, -2):
-        return 1
+    elif (al_num_eq(b, -2) or al_num_eq(bv, 3) or al_num_eq(xv, 3)):
+        return 3
     elif (al_num_eq(xcl_k(bv), 5) and (xcl_ub(xv) >= 0)):
         return xcl_spv(al_wrap((xcl_splo(bv) + d)), al_wrap((al_wrap((xcl_sphi(bv) + d)) + al_wrap((xcl_ub(xv) * al_at(mem, 5))))))
     else:
@@ -2126,7 +2128,8 @@ def xcl_find_symtab(s: str, shoff: int, i: int, n: int) -> int:
     else:
         return xcl_find_symtab(s, shoff, al_wrap((i + 1)), n)
 
-# Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+# Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+# with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
 def xcl_ptload_ok(s: str, phoff: int, phent: int, phnum: int, i: int, va: int, sz: int, foff: int, hits: int) -> bool:
     if (i >= phnum):
         return al_bool(al_num_eq(hits, 1))
@@ -2144,6 +2147,10 @@ def xcl_ptload_ok(s: str, phoff: int, phent: int, phnum: int, i: int, va: int, s
             end = al_wrap((va + sz))
             pve = al_wrap((pv + pmsz))
             pfe = al_wrap((po + pfsz))
+            va_pg = (va & -4096)
+            end_pg = (al_wrap((end + 4095)) & -4096)
+            pv_pg = (pv & -4096)
+            pve_pg = (al_wrap((pve + 4095)) & -4096)
             if ((po < 0) or
                 (pv < 0) or
                 (pfsz < 0) or
@@ -2151,9 +2158,13 @@ def xcl_ptload_ok(s: str, phoff: int, phent: int, phnum: int, i: int, va: int, s
                 (pfsz > pmsz) or
                 (pve < pv) or
                 (pfe < po) or
-                (pfe > al_len(s))):
+                (pfe > al_len(s)) or
+                (va < 0) or
+                (end < va) or
+                (end_pg < va_pg) or
+                (pve_pg < pv_pg)):
                 return None
-            elif ((end <= pv) or (va >= pve)):
+            elif ((end_pg <= pv_pg) or (va_pg >= pve_pg)):
                 return xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
             elif ((not al_num_eq((pf & 1), 0)) and
                 (va >= 0) and
@@ -2165,7 +2176,7 @@ def xcl_ptload_ok(s: str, phoff: int, phent: int, phnum: int, i: int, va: int, s
             else:
                 return None
 
-# Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
+# Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
 def xcl_syms(s: str, shoff: int, shnum: int, so: int, stro: int, phoff: int, phent: int, phnum: int, i: int, n: int, acc):
     if (i >= n):
         return acc
@@ -2205,11 +2216,11 @@ def xcl_syms(s: str, shoff: int, shnum: int, so: int, stro: int, phoff: int, phe
             if al_truthy(ok)
             else None
         )
-        return xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (
-            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), [foff, val, sz])
-            if al_truthy(good)
-            else acc
-        ))
+        nm = (xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) if al_truthy(good) else "")
+        rec = ([foff, val, sz] if al_truthy(good) else None)
+        prev = (acc.get(nm) if al_truthy(good) else None)
+        next_v = (rec if ((prev is None) or al_equal(prev, rec)) else sym("dup"))
+        return xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (map_put(acc, nm, next_v) if al_truthy(good) else acc))
 
 # Parse an ELF64 little-endian image: (vec arch syms) or an error string.
 def xcl_elf(s: str):
@@ -2278,6 +2289,9 @@ def xcl_run_syms(s: str, arch: str, syms, names, req: bool, ok: bool, cnt: int) 
                 return xcl_run_syms(s, arch, syms, tail(names), req, None, cnt)
             else:
                 return xcl_run_syms(s, arch, syms, tail(names), req, ok, cnt)
+        elif al_eq(e, sym("dup")):
+            print(("CT-LEAF FAIL " + arch + " " + nm + ": duplicate executable symbol definitions"))
+            return xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
         else:
             pol = (lambda p: ([2, 0] if (p is None) else p))(xcl_policy(arch, nm))
             r = xcl_audit(s, al_at(e, 0), al_at(e, 2), al_at(e, 1), arch, nm, pol)

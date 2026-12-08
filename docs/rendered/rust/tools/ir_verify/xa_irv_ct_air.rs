@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1038,6 +1038,47 @@ pub fn xct_tc_load(c: XaiCfgMap, off: i64, where_: String) -> Val {
     } else {
         (c, xct_pub())
     }
+}
+
+/// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
+/// Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
+/// and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
+pub fn xct_tc_load_span_loop(c: XaiCfgMap, slots: Vec<Val>, where_: String, acc: Val) -> Val {
+    if slots.is_none() {
+        (c, acc)
+    } else {
+        let (c1, v) = xct_tc_load(c, head(slots), where_);
+        xct_tc_load_span_loop(c1, tail(slots), where_, (if acc.is_none() { v } else { xct_join(acc, v) }))
+    }
+}
+
+pub fn xct_tc_load_span(c: XaiCfgMap, off: i64, w: i64, where_: String) -> Val {
+    if (((off & 7) == 0) && (w == 8)) {
+        xct_tc_load(c, off, where_)
+    } else {
+        let (c1, v) = xct_tc_load_span_loop(c, xcb_span(off, w), where_, None);
+        (c1, xct_mk(xct_s(v), 0, 0, None, (w <= 4), None, None))
+    }
+}
+
+/// True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
+pub fn xct_tc_any_secret_p(c: XaiCfgMap) -> bool {
+    let r = c.get("store").get("tcb");
+    let gs = c.get("gs");
+    al_or(
+        c.get("unkst"),
+        || if ((!r.is_none()) && (!(al_or(al_at(r, 0), || al_at(r, 1))).is_none())) {
+            true
+        } else {
+            xav_list_any_p(
+                (|k| -> bool {
+                    let v = gs.get(k);
+                    ((!v.is_none()) && (!xct_s(v).is_none()))
+                }),
+                map_keys(gs)
+            )
+        }
+    )
 }
 
 /// True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
@@ -2921,7 +2962,9 @@ pub fn xct_eval_inst(c: XaiCfgMap, ins: Val) -> XaiCfgMap {
         xct_eval_alloc(c_2, op, dst, args)
     } else if al_truthy(&(xct_float_op_p(op))) {
         xct_eval_float(c_2, op, dsts, args)
-    } else if ((op == "l.tc.load") || (op == "l.cycles") || (op == "l.cpu.has")) {
+    } else if (op == "l.tc.load") {
+        xct_def_dsts(c_2, dsts, (if al_truthy(&(c_2.get("unkst"))) { xct_top() } else { xct_pub() }))
+    } else if ((op == "l.cycles") || (op == "l.cpu.has")) {
         xct_def_dsts(c_2, dsts, xct_pub())
     } else if ((op == "l.fence") || (op == "l.spin-hint")) {
         c_2
@@ -2968,10 +3011,10 @@ pub fn xct_eval_multi(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) 
     }
 }
 
-/// A secret store into the thread control block would make later runtime decisions secret: fail closed.
+/// A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed.
 pub fn xct_eval_tcstore(c: XaiCfgMap, args: Vec<Val>) -> Val {
     let v = xct_opnd(c, xct_last(args));
-    if ((!v.is_none()) && al_truthy(&(xct_s(v)))) {
+    if ((!v.is_none()) && al_truthy(&(xct_store_taint(c, v)))) {
         xct_viol(c, concat(xct_where(c), ": secret store into the thread control block"))
     } else {
         c

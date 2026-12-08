@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -414,38 +414,73 @@ xcb_narrow(V, W, SignedP) ->
         end
     end.
 
+%% Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
+%% unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+% -spec xcb_tc_load_w(xai_cfg_map(), any(), integer(), integer(), boolean(), string()) -> any().
+xcb_tc_load_w(C, St, Off, W, SignedP, Where) ->
+    case (((Off band 7) =:= 0) andalso (W =:= 8)) of
+        true ->
+            {values, C1, V0} = xcb_tc_path_load(C, St, Off, Where),
+            {values, C1, xca_tc_region_join(C1, V0)};
+        false ->
+            {values, C1_1, V0_1} = xct_tc_load_span(C, Off, W, Where),
+            V1 = xca_tc_region_join(C1_1, V0_1),
+            {values, C1_1, case (W < 8) of
+    true -> xcb_narrow(V1, W, SignedP);
+    false -> V1
+end}
+    end.
+
 %% Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
 % -spec xcb_load(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), boolean(), integer()) -> any().
 xcb_load(C, St, B, Ix, Disp, W, SignedP, Idx) ->
     C1 = xcb_addr_check(C, St, B, Ix, Idx),
     Base = xcb_reg(St, B),
     So = xct_so(Base),
+    TcP = case xca_tc_p(Base) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Ix >= 0) of true -> xca_tc_p(xcb_reg(St, Ix)); false -> nil end
+    end,
+    Tco = case (al_truthy(TcP) andalso (Ix < 0)) of
+        true -> xca_tc_off(Base, Disp);
+        false -> nil
+    end,
     case ((not (So =:= nil orelse So =:= [])) andalso (Ix < 0)) of
         true -> {values, C1, xcb_stack_load(St, al_wrap((So + Disp)), W, SignedP)};
         false -> case (not (So =:= nil orelse So =:= [])) of
             true -> {values, C1, xct_top()};
-            false -> Orel = xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
-            {values, S, Fx} = xct_rg_read_word(
-                C1,
-                xct_base_ids(Base),
-                Orel,
-                case (Ix < 0) of
-                    true -> W;
-                    false -> 0
-                end
-            ),
-            V = xcb_loaded_av(S, Fx, W, SignedP, xcb_raw_regions_p(C1, Base)),
-            Fv = case (Ix < 0) of
-                true -> xct_fld_load(C1, xct_base_ids(Base), Orel, W);
-                false -> nil
-            end,
-            {values, C1, case (not (Fv =:= nil orelse Fv =:= [])) of
+            false -> case (not (Tco =:= nil orelse Tco =:= [])) of
+                true -> xcb_tc_load_w(C1, St, Tco, W, SignedP, xcb_where(C, Idx));
+                false -> case (al_truthy(TcP) andalso al_truthy(xct_tc_any_secret_p(C1))) of
+                    true -> {values, C1, case (W < 8) of
+    true -> xcb_narrow(xct_top(), W, SignedP);
+    false -> xct_top()
+end};
+                    false -> Orel = xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
+                    {values, S, Fx} = xct_rg_read_word(
+                        C1,
+                        xct_base_ids(Base),
+                        Orel,
+                        case (Ix < 0) of
+                            true -> W;
+                            false -> 0
+                        end
+                    ),
+                    V = xcb_loaded_av(S, Fx, W, SignedP, xcb_raw_regions_p(C1, Base)),
+                    Fv = case (Ix < 0) of
+                        true -> xct_fld_load(C1, xct_base_ids(Base), Orel, W);
+                        false -> nil
+                    end,
+                    {values, C1, case (not (Fv =:= nil orelse Fv =:= [])) of
     true -> Fv;
     false -> case ((Ix < 0) andalso al_truthy(xct_meta_load_p(C1, Base, Orel))) of
         true -> xct_meta_av(V, Orel);
         false -> V
     end
 end}
+                end
+            end
         end
     end.
 
@@ -560,10 +595,15 @@ xcb_store(C, St, B, Ix, Disp, W, V, Idx) ->
                 case (W =:= 8) of true -> xct_fx(V); false -> nil end
             ),
             C3 = case (not (Tco =:= nil orelse Tco =:= [])) of
-                true -> al_put(C2, "gs", al_put(maps:get("gs", C2, nil), Tco, xct_join(maps:get(Tco, maps:get("gs", C2, nil), nil), V)));
+                true ->
+                    xav_list_fold(
+                        fun(Acc, S) -> al_put(Acc, "gs", al_put(maps:get("gs", Acc, nil), S, xct_join(maps:get(S, maps:get("gs", Acc, nil), nil), V))) end,
+                        C2,
+                        xcb_span(Tco, W)
+                    );
                 false -> C2
             end,
-            St1 = case ((not (Tco =:= nil orelse Tco =:= [])) andalso (W =:= 8)) of
+            St1 = case ((not (Tco =:= nil orelse Tco =:= [])) andalso ((Tco band 7) =:= 0) andalso (W =:= 8)) of
                 true -> xcb_tc_path_store(St, Tco, V);
                 false -> case al_truthy(TcP) of
                     true -> xcb_drop_tc(St);
@@ -1657,16 +1697,31 @@ xcb_step_global(C, St, Ins, Idx) ->
     xcb_fresh(Idx)
 ), 0, nil};
             false ->
-                {values, C1, V} = xcb_tc_path_load(C, St, al_nth(2, Ins), xcb_where(C, Idx)),
-                {values, C1, xcb_set_vn(St, al_nth(1, Ins), xca_tc_region_join(C1, V), xcb_fresh(Idx)), 0, nil}
+                {values, C1, V} = xcb_tc_load_w(C, St, al_nth(2, Ins), 8, nil, xcb_where(C, Idx)),
+                {values, C1, xcb_set_vn(St, al_nth(1, Ins), V, xcb_fresh(Idx)), 0, nil}
         end;
         false -> case (Op =:= 71) of
-            true -> V_1 = xcb_reg(St, al_nth(2, Ins)),
-            C1_1 = case (al_truthy(xct_s(V_1)) andalso (not al_truthy(xct_tc_fix_slot_p(al_nth(1, Ins), V_1)))) of
+            true -> Off = al_nth(1, Ins),
+            V_1 = xcb_reg(St, al_nth(2, Ins)),
+            FixOk = case xct_tc_fix_slot_p(Off, V_1) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(xct_tc_val_slot_p(Off)) of true -> (not al_truthy(xct_s(V_1))); false -> nil end
+            end,
+            C1_1 = case ((al_truthy(xct_s(V_1)) orelse al_truthy(xct_store_taint(C, V_1))) andalso
+                (not al_truthy(FixOk))) of
                 true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
                 false -> C
             end,
-            {values, al_put(C1_1, "gs", al_put(maps:get("gs", C1_1, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C1_1, nil), nil), V_1))), xcb_tc_path_store(St, al_nth(1, Ins), V_1), 0, nil};
+            C2 = xav_list_fold(
+                fun(Acc, S) -> al_put(Acc, "gs", al_put(maps:get("gs", Acc, nil), S, xct_join(maps:get(S, maps:get("gs", Acc, nil), nil), V_1))) end,
+                C1_1,
+                xcb_span(Off, 8)
+            ),
+            {values, C2, case ((Off band 7) =:= 0) of
+    true -> xcb_tc_path_store(St, Off, V_1);
+    false -> xcb_drop_tc(St)
+end, 0, nil};
             false -> case (Op =:= 150) of
                 true -> {values, al_put(C, "gs", al_put(maps:get("gs", C, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C, nil), nil), xct_const(al_nth(2, Ins))))), xcb_tc_path_store(St, al_nth(1, Ins), xct_const(al_nth(2, Ins))), 0, nil};
                 false -> case (Op =:= 15) of
@@ -1674,11 +1729,11 @@ xcb_step_global(C, St, Ins, Idx) ->
                     false -> case (Op =:= 16) of
                         true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xct_cell_load_av(C, al_nth(2, Ins)), xcb_fresh(Idx)), 0, nil};
                         false -> case (Op =:= 180) of
-                            true -> {values, S, Fx} = xct_rg_read_loop(C, [("g:" ++ al_str(al_nth(2, Ins)))], nil, nil, true),
+                            true -> {values, S_1, Fx} = xct_rg_read_loop(C, [("g:" ++ al_str(al_nth(2, Ins)))], nil, nil, true),
                             {values, C, xcb_set_vn(
     St,
     al_wrap((al_nth(1, Ins) + 16)),
-    xct_mk(S, 0, 0, nil, Fx, xct_unk_rs(), nil),
+    xct_mk(S_1, 0, 0, nil, Fx, xct_unk_rs(), nil),
     xcb_fresh(Idx)
 ), 0, nil};
                             false -> {values, xct_rg_write_loop(

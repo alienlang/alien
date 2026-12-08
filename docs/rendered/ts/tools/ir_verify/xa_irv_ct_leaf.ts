@@ -340,7 +340,7 @@ export function xclEa(st: unknown, mem: unknown): unknown {
     }
   } else if ((bv === 4n)) {
     return [1n, 0n, 0n];
-  } else if (((bv === 3n) && (x < 0n))) {
+  } else if (((bv === 3n) || (xv === 3n))) {
     return [2n, d, d];
   } else {
     return [3n, 0n, 0n];
@@ -623,6 +623,8 @@ export function xclAddiV(v: bigint, imm: bigint): bigint {
 export function xclAdd2V(a: bigint, b: bigint): bigint {
   if (((a === 2n) || (b === 2n))) {
     return 2n;
+  } else if (((a === 3n) || (b === 3n))) {
+    return 3n;
   } else if (((xclK(a) === 5n) && (xclUb(b) >= 0n))) {
     return xclSpv(xclSplo(a), al_wrap((xclSphi(a) + xclUb(b))));
   } else if (((xclK(b) === 5n) && (xclUb(a) >= 0n))) {
@@ -634,7 +636,7 @@ export function xclAdd2V(a: bigint, b: bigint): bigint {
   }
 }
 
-/** Value of `lea` of mem. */
+/** Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it). */
 export function xclLeaV(st: unknown, mem: unknown): bigint {
   const b = al_at(mem, 0n);
   const x = al_at(mem, 1n);
@@ -643,8 +645,8 @@ export function xclLeaV(st: unknown, mem: unknown): bigint {
   const xv = ((x >= 0n) ? xclRv(st, x) : xclPv(0n));
   if (((bv === 2n) || (xv === 2n))) {
     return 2n;
-  } else if ((b === -2n)) {
-    return 1n;
+  } else if (((b === -2n) || (bv === 3n) || (xv === 3n))) {
+    return 3n;
   } else if (((xclK(bv) === 5n) && (xclUb(xv) >= 0n))) {
     return xclSpv(al_wrap((xclSplo(bv) + d)), al_wrap((al_wrap((xclSphi(bv) + d)) + al_wrap((xclUb(xv) * al_at(mem, 5n))))));
   } else {
@@ -2570,7 +2572,10 @@ export function xclFindSymtab(s: string, shoff: bigint, i: bigint, n: bigint): b
   }
 }
 
-/** Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff. */
+/**
+ * Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+ * with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
+ */
 export function xclPtloadOk(s: string, phoff: bigint, phent: bigint, phnum: bigint, i: bigint, va: bigint, sz: bigint, foff: bigint, hits: bigint): boolean {
   if ((i >= phnum)) {
     return al_bool((hits === 1n));
@@ -2588,6 +2593,10 @@ export function xclPtloadOk(s: string, phoff: bigint, phent: bigint, phnum: bigi
       const end = al_wrap((va + sz));
       const pve = al_wrap((pv + pmsz));
       const pfe = al_wrap((po + pfsz));
+      const vaPg = (va & -4096n);
+      const endPg = (al_wrap((end + 4095n)) & -4096n);
+      const pvPg = (pv & -4096n);
+      const pvePg = (al_wrap((pve + 4095n)) & -4096n);
       if (((po < 0n) ||
         (pv < 0n) ||
         (pfsz < 0n) ||
@@ -2595,9 +2604,13 @@ export function xclPtloadOk(s: string, phoff: bigint, phent: bigint, phnum: bigi
         (pfsz > pmsz) ||
         (pve < pv) ||
         (pfe < po) ||
-        (pfe > al_len(s)))) {
+        (pfe > al_len(s)) ||
+        (va < 0n) ||
+        (end < va) ||
+        (endPg < vaPg) ||
+        (pvePg < pvPg))) {
         return null;
-      } else if (((end <= pv) || (va >= pve))) {
+      } else if (((endPg <= pvPg) || (vaPg >= pvePg))) {
         return xclPtloadOk(s, phoff, phent, phnum, al_wrap((i + 1n)), va, sz, foff, hits);
       } else if (((!((pf & 1n) === 0n)) &&
         (va >= 0n) &&
@@ -2613,7 +2626,7 @@ export function xclPtloadOk(s: string, phoff: bigint, phent: bigint, phnum: bigi
   }
 }
 
-/** Collect executable STT_FUNC symbols: map name -> (vec file-offset address size). */
+/** Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name. */
 export function xclSyms(s: string, shoff: bigint, shnum: bigint, so: bigint, stro: bigint, phoff: bigint, phent: bigint, phnum: bigint, i: bigint, n: bigint, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
@@ -2653,11 +2666,11 @@ export function xclSyms(s: string, shoff: bigint, shnum: bigint, so: bigint, str
         )
         : null
     );
-    return xclSyms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1n)), n, (
-      al_truthy(good)
-        ? mapPut(acc, xclCstr(s, al_wrap((stro + bytesU32At(s, e)))), [foff, val, sz])
-        : acc
-    ));
+    const nm = (al_truthy(good) ? xclCstr(s, al_wrap((stro + bytesU32At(s, e)))) : "");
+    const rec = (al_truthy(good) ? [foff, val, sz] : null);
+    const prev = (al_truthy(good) ? (acc.get(nm) ?? null) : null);
+    const nextV = (((prev === null) || al_equal(prev, rec)) ? rec : sym("dup"));
+    return xclSyms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1n)), n, (al_truthy(good) ? mapPut(acc, nm, nextV) : acc));
   }
 }
 
@@ -2736,6 +2749,9 @@ export function xclRunSyms(s: string, arch: string, syms: unknown, names: unknow
       } else {
         return xclRunSyms(s, arch, syms, tail(names), req, ok, cnt);
       }
+    } else if (al_eq(e, sym("dup"))) {
+      print(("CT-LEAF FAIL " + arch + " " + nm + ": duplicate executable symbol definitions"));
+      return xclRunSyms(s, arch, syms, tail(names), req, null, al_wrap((cnt + 1n)));
     } else {
       const pol = (() => {
         const p = xclPolicy(arch, nm);

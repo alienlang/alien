@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1333,6 +1333,47 @@ func xctTcLoad(c XaiCfgMap, off int64, where string) any {
 	} else {
 		return alValues(c, xctPub())
 	}
+}
+
+// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
+// Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
+// and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
+func xctTcLoadSpanLoop(c XaiCfgMap, slots []any, where string, acc any) (any, any) {
+	if (slots == nil) {
+		return c, acc
+	} else {
+		c1, v := xctTcLoad(c, alHead(slots), where)
+		return xctTcLoadSpanLoop(
+			c1,
+			alTail(slots),
+			where,
+			func() any { if (acc == nil) { return v }; return xctJoin(acc, v) }(),
+		)
+	}
+}
+
+func xctTcLoadSpan(c XaiCfgMap, off int64, w int64, where string) (any, any) {
+	if (((off & 7) == 0) && (w == 8)) {
+		return xctTcLoad(c, off, where)
+	} else {
+		c1, v := xctTcLoadSpanLoop(c, xcbSpan(off, w), where, nil)
+		return c1, xctMk(xctS(v), 0, 0, nil, (w <= 4), nil, nil)
+	}
+}
+
+// True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
+func xctTcAnySecretP(c XaiCfgMap) bool {
+	r := alGet(alGet(c, "store"), "tcb")
+	gs := alGet(c, "gs")
+	return (alTruthy(alGet(c, "unkst")) ||
+		((!(r == nil)) && (!(alOr(alAt(r, 0), func() any { return alAt(r, 1) }) == nil))) ||
+		alTruthy(xavListAnyP(
+			func(k any) bool {
+				v := alGet(gs, k)
+				return ((!(v == nil)) && (!(xctS(v) == nil)))
+			},
+			mapKeys(gs),
+		)))
 }
 
 // True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
@@ -3240,7 +3281,13 @@ func xctEvalInst(c XaiCfgMap, ins any) XaiCfgMap {
 		return xctEvalAlloc(c_2, op, dst, args)
 	} else if alTruthy(xctFloatOpP(op)) {
 		return xctEvalFloat(c_2, op, dsts, args)
-	} else if (alEqual(op, "l.tc.load") || alEqual(op, "l.cycles") || alEqual(op, "l.cpu.has")) {
+	} else if alEqual(op, "l.tc.load") {
+		return xctDefDsts(
+			c_2,
+			dsts,
+			func() any { if alTruthy(alGet(c_2, "unkst")) { return xctTop() }; return xctPub() }(),
+		)
+	} else if (alEqual(op, "l.cycles") || alEqual(op, "l.cpu.has")) {
 		return xctDefDsts(c_2, dsts, xctPub())
 	} else if (alEqual(op, "l.fence") || alEqual(op, "l.spin-hint")) {
 		return c_2
@@ -3291,10 +3338,10 @@ func xctEvalMulti(c XaiCfgMap, op string, dsts []any, args []any) any {
 	}
 }
 
-// A secret store into the thread control block would make later runtime decisions secret: fail closed.
+// A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed.
 func xctEvalTcstore(c XaiCfgMap, args []any) any {
 	v := xctOpnd(c, xctLast(args))
-	if ((!(v == nil)) && alTruthy(xctS(v))) {
+	if ((!(v == nil)) && alTruthy(xctStoreTaint(c, v))) {
 		return xctViol(c, alCat(xctWhere(c), ": secret store into the thread control block"))
 	} else {
 		return c
