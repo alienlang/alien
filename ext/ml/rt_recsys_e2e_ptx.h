@@ -152,8 +152,8 @@ static const char rs_ptx[] =
     " add.u32 k,k,1; setp.lt.u32 b,k,9; @b bra WRITE; mov.f32 v,0f00000000;\n"
     "PAD: setp.ge.u32 b,k,K; @b ret; add.u32 l,base,k; " RS_PTX_STB("v", "Y", "l")
     " add.u32 k,k,1; bra PAD; }\n"
-    /* Moments, AMSGrad maximum and binary32 training weights. The gradient
-     * is clipped elementwise before the moment update. */
+    /* Moments, AMSGrad maximum and binary32 training weights. Clip the
+     * gradient and keep weights representable by the BF16 forward pass. */
     ".visible .entry rs_adam(.param .u64 w,.param .u64 g,.param .u64 m,.param .u64 v,\n"
     " .param .u64 vmax,.param .u64 power,.param .u64 error,.param .u32 n,.param .f32 lr) {\n"
     " .reg .u32 i,r0,r1,N; .reg .u64 W,G,M,V,X,P,p; .reg .f32 d,a,b,c,x,y,z,b1,b2,R; .reg .pred end;\n"
@@ -168,7 +168,8 @@ static const char rs_ptx[] =
     " mul.f32 d,d,d; mul.f32 b,b,0f3f7fbe77; fma.rn.f32 b,d,0f3a83126f,b; max.f32 c,c,b;\n"
     " ld.global.f32 b1,[P]; ld.global.f32 b2,[P+4]; sub.f32 b1,0f3f800000,b1; sub.f32 b2,0f3f800000,b2;\n"
     " div.rn.f32 y,a,b1; div.rn.f32 z,c,b2; sqrt.rn.f32 z,z; add.f32 z,z,0f322bcc77;\n"
-    " neg.f32 y,y; div.rn.f32 y,y,z; fma.rn.f32 x,R,y,x; testp.finite.f32 end,x; @!end bra ERROR;\n"
+    " neg.f32 y,y; div.rn.f32 y,y,z; fma.rn.f32 x,R,y,x; abs.f32 y,x;\n"
+    " setp.lt.f32 end,y,0f7f7f8000; @!end bra ERROR;\n"
     RS_PTX_STF("a", "M", "i") RS_PTX_STF("b", "V", "i") RS_PTX_STF("c", "X", "i")
     RS_PTX_STF("x", "W", "i") "ret;\n"
     "ERROR: ld.param.u64 p,[error]; red.global.or.b32 [p],1; ret; }\n"
