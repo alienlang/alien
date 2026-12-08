@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -154,6 +154,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -242,8 +249,15 @@ func xarT18Variants(vs any, owner any, index map[any]any, acc any) map[any]any {
 	}
 }
 
-// Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
-// header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
+// Drop prior declaration keys for a type name when an inner module or generic header shadows it.
+// local
+func xarT18ClearTypeKeys(acc map[any]any, name AlSym) map[any]any {
+	ns := alStr(name)
+	return alNarrow[map[any]any](alDel(alDel(alDel(alDel(acc, name), alCat("newtype:", ns)), alCat("struct:", ns)), alCat("data:", ns)))
+}
+
+// Keep raw aliases, newtypes, and nominal declarations available before target erasure; a parameterized `data`,
+// `struct`, or `newtype` header `(Box a)` is indexed under its constructor name so typed matches stay accurate.
 // local
 func xarT18Aliases(forms any, acc map[any]any) map[any]any {
 	if (!pairp(forms)) {
@@ -256,12 +270,16 @@ func xarT18Aliases(forms any, acc map[any]any) map[any]any {
 		return xarT18Aliases(
 			alTail(forms),
 			func() any {
-				if (alEq(h, alSym("type")) && symbolp(name)) {
-					return alPut(acc, name, nth(2, f))
-				} else if (alEq(h, alSym("data")) && symbolp(name)) {
-					return xarT18Variants(alTail(alTail(f)), name, acc, nil)
+				if (alEq(h, alSym("type")) && symbolp(name) && pairp(alTail(alTail(f)))) {
+					return alPut(xarT18ClearTypeKeys(acc, name), name, nth(2, f))
+				} else if (alEq(h, alSym("type")) && pairp(raw) && symbolp(alHead(raw))) {
+					return xarT18ClearTypeKeys(acc, alHead(raw))
+				} else if (alEq(h, alSym("newtype")) && symbolp(name) && pairp(alTail(alTail(f)))) {
+					return alPut(xarT18ClearTypeKeys(acc, name), alCat("newtype:", alStr(name)), nth(2, f))
+				} else if ((alEq(h, alSym("data")) || alEq(h, alSym("deftype"))) && symbolp(name)) {
+					return xarT18Variants(alTail(alTail(f)), name, xarT18ClearTypeKeys(acc, name), nil)
 				} else if ((alEq(h, alSym("struct")) || alEq(h, alSym("defstruct"))) && symbolp(name)) {
-					return alPut(acc, alCat("struct:", alStr(name)), true)
+					return alPut(xarT18ClearTypeKeys(acc, name), alCat("struct:", alStr(name)), true)
 				} else {
 					return acc
 				}
@@ -474,6 +492,127 @@ func xarT18RecordType(fs any, v any, aliases any, seen any, lang string, checks 
 	}
 }
 
+// True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice`.
+// local
+func xarT18StrDisjointPrimP(nm string) bool {
+	return (alEqual(nm, "nil") ||
+		alEqual(nm, "i64") ||
+		alEqual(nm, "fixnum") ||
+		alEqual(nm, "int") ||
+		alEqual(nm, "f64") ||
+		alEqual(nm, "float") ||
+		alEqual(nm, "f32") ||
+		alEqual(nm, "num") ||
+		alEqual(nm, "number") ||
+		alEqual(nm, "bool") ||
+		alEqual(nm, "boolean") ||
+		alEqual(nm, "sym") ||
+		alEqual(nm, "symbol") ||
+		alEqual(nm, "i64-vec") ||
+		alEqual(nm, "f64-vec") ||
+		alEqual(nm, "f32-vec") ||
+		alEqual(nm, "i32-vec") ||
+		alEqual(nm, "u8-vec") ||
+		alEqual(nm, "map") ||
+		alEqual(nm, "vec") ||
+		alEqual(nm, "vector") ||
+		alEqual(nm, "pvec") ||
+		alEqual(nm, "list") ||
+		alEqual(nm, "pair") ||
+		alEqual(nm, "tuple") ||
+		alEqual(nm, "fn") ||
+		alEqual(nm, "pid") ||
+		alEqual(nm, "future"))
+}
+
+// True when a compound type head always builds a non-string runtime representation.
+// local
+func xarT18StrDisjointHeadP(hn string) bool {
+	return (alEqual(hn, "record") ||
+		alEqual(hn, "map") ||
+		alEqual(hn, "vec") ||
+		alEqual(hn, "vector") ||
+		alEqual(hn, "pvec") ||
+		alEqual(hn, "list") ||
+		alEqual(hn, "pair") ||
+		alEqual(hn, "tuple") ||
+		alEqual(hn, "fn") ||
+		alEqual(hn, "pid") ||
+		alEqual(hn, "future"))
+}
+
+// Verify every alternative in a union type is provably disjoint from `str`.
+// local
+func xarT18StrDisjointAllP(ts any, aliases map[any]any, fuel int64) bool {
+	if (ts == nil) {
+		return true
+	} else if (!pairp(ts)) {
+		return nil
+	} else if alTruthy(xarT18StrDisjointP(alHead(ts), aliases, fuel)) {
+		return xarT18StrDisjointAllP(alTail(ts), aliases, fuel)
+	} else {
+		return nil
+	}
+}
+
+// Return `t` only when every runtime value in `raw-ty` provably cannot be a `str`/`string`/`slice`;
+// fails closed (`nil`) on `str`, `any`, unknown type variables, fuel exhaustion, or unrecognized forms.
+// local
+func xarT18StrDisjointP(rawTy any, aliases map[any]any, fuel int64) bool {
+	if (fuel <= 0) {
+		return nil
+	} else if (rawTy == nil) {
+		return true
+	} else if symbolp(rawTy) {
+		ns := alStr(rawTy)
+		if alHas(aliases, rawTy) {
+			return xarT18StrDisjointP(alGet(aliases, rawTy), aliases, alWrap((fuel - 1)))
+		} else if alHas(aliases, alCat("newtype:", ns)) {
+			return xarT18StrDisjointP(alGet(aliases, alCat("newtype:", ns)), aliases, alWrap((fuel - 1)))
+		} else if (alHas(aliases, alCat("struct:", ns)) || alHas(aliases, alCat("data:", ns))) {
+			return true
+		} else {
+			return xarT18StrDisjointPrimP(xarT18StTyName(rawTy))
+		}
+	} else if pairp(rawTy) {
+		hd := alHead(rawTy)
+		if alEq(hd, alSym("quote")) {
+			return (pairp(alTail(rawTy)) && (alTail(alTail(rawTy)) == nil) && (!stringp(alHead(alTail(rawTy)))))
+		} else if alEq(hd, alSym("?")) {
+			return (pairp(alTail(rawTy)) &&
+				(alTail(alTail(rawTy)) == nil) &&
+				alTruthy(xarT18StrDisjointP(alHead(alTail(rawTy)), aliases, alWrap((fuel - 1)))))
+		} else if alEq(hd, alSym("or")) {
+			return (pairp(alTail(rawTy)) &&
+				alTruthy(xarT18StrDisjointAllP(alTail(rawTy), aliases, alWrap((fuel - 1)))))
+		} else if (symbolp(hd) &&
+			(alHas(aliases, alCat("struct:", alStr(hd))) || alHas(aliases, alCat("data:", alStr(hd))))) {
+			return true
+		} else if (symbolp(hd) && alTruthy(xarT18StrDisjointHeadP(xarT18StTyName(hd)))) {
+			return true
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when expression `v` has a known static type in `aliases` that is provably disjoint from `str`.
+// local
+func xarT18ValueStrDisjointP(v any, aliases map[any]any) bool {
+	rawTy := xarT18ValueType(v, aliases)
+	return ((!(rawTy == nil)) && alTruthy(xarT18StrDisjointP(rawTy, aliases, 24)))
+}
+
+// True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
+// local
+func xarT18SkSymDisjointP(ty any, v any, aliases map[any]any, lang string) bool {
+	return ((alEqual(lang, "swift") || alEqual(lang, "kotlin")) &&
+		alTruthy(xarStrEq2(xarT18StTyName(ty), "sym", "symbol")) &&
+		alTruthy(xarT18ValueStrDisjointP(v, aliases)))
+}
+
 // Expand aliases and composite predicates before sending runtime kinds to target emitters.
 // local
 func xarT18TypeTest(ty any, v any, aliases map[any]any, seen map[any]any, lang string) any {
@@ -490,7 +629,11 @@ func xarT18TypeTest(ty any, v any, aliases map[any]any, seen map[any]any, lang s
 	} else if (symbolp(ty) && alHas(aliases, alCat("struct:", alStr(ty)))) {
 		return xarT18Op(alSym("__xar_t18_nominal"), ty, v)
 	} else if (!pairp(ty)) {
-		return xarT18Kind(ty, v)
+		if alTruthy(xarT18SkSymDisjointP(ty, v, aliases, lang)) {
+			return xarT18Op(alSym("__xar_t18_sym_kind"), v)
+		} else {
+			return xarT18Kind(ty, v)
+		}
 	} else if alEq(alHead(ty), alSym("quote")) {
 		return xarT18Equal(v, ty)
 	} else if (symbolp(alHead(ty)) && alHas(aliases, alCat("data:", alStr(alHead(ty))))) {
@@ -535,6 +678,17 @@ func xarT18Narrow(ty any, v any) any {
 	}
 }
 
+// Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin when sound.
+// local
+func xarT18NarrowFor(pat any, ty any, v any, aliases map[any]any, lang string) any {
+	base := xarT18BaseType(ty, aliases, 24)
+	if ((!(alEq(pat, true))) && alTruthy(xarT18SkSymDisjointP(base, v, aliases, lang))) {
+		return xarT18Op(alSym("__xar_t18_sym_as"), v)
+	} else {
+		return xarT18Narrow(ty, v)
+	}
+}
+
 // Match records and types recursively; each plan carries a pure test and ordered bindings.
 // local
 func xarT18Plan(p any, v any, aliases any, lang string) any {
@@ -555,7 +709,12 @@ func xarT18Plan(p any, v any, aliases any, lang string) any {
 			panic(alCat("Match error: type pattern expects (: pattern type), got ", formatSexp(p)))
 		} else {
 			ty := nth(2, p)
-			sub := xarT18Plan(alHead(alTail(p)), xarT18Narrow(ty, v), aliases, lang)
+			sub := xarT18Plan(
+				alHead(alTail(p)),
+				xarT18NarrowFor(alHead(alTail(p)), ty, v, aliases, lang),
+				aliases,
+				lang,
+			)
 			return []any{
 				xarT18All([]any{xarT18TypeTest(ty, v, aliases, map[any]any{}, lang), alAt(sub, 0)}),
 				alAt(sub, 1),
@@ -730,13 +889,24 @@ func xarT18FieldTypeUnion(ts any, key any, index map[any]any, hit any) any {
 	}
 }
 
-// Recover the raw type of the scrutinee or a nested record projection.
+// Recover the raw type of the scrutinee, a narrowed/nonnil wrapper, or a nested record projection.
 // local
 func xarT18ValueType(v any, index map[any]any) any {
 	if symbolp(v) {
 		return alGet(index, alCat("value:", alStr(v)))
 	} else if (pairp(v) && alEq(alHead(v), alSym("__xar_t18_map_get"))) {
 		return xarT18FieldType(xarT18ValueType(alHead(alTail(v)), index), alHead(alTail(nth(2, v))), index)
+	} else if (pairp(v) && alEq(alHead(v), alSym("__xar_t18_nonnil"))) {
+		inner := xarT18ValueType(alHead(alTail(v)), index)
+		if (inner == nil) {
+			return nil
+		} else {
+			return xarT18NonnilType(inner, index)
+		}
+	} else if (pairp(v) && alEq(alHead(v), alSym("__xar_t18_as"))) {
+		return alHead(alTail(v))
+	} else if (pairp(v) && alEq(alHead(v), alSym("__xar_t18_sym_as"))) {
+		return alSym("sym")
 	} else {
 		return nil
 	}
@@ -1410,13 +1580,31 @@ func xarT18WalkList(xs any, index map[any]any, used map[any]any, lang string) an
 	}
 }
 
-// Only the expression side of a let binder may contain a Wave-T18 call.
+// Only the expression side of a let binder may contain a Wave-T18 call; thread sequential types for let*.
 // local
-func xarT18WalkBindings(bs any, index map[any]any, used map[any]any, lang string) any {
+func xarT18WalkBindings(bs any, index map[any]any, used map[any]any, lang string, sequential any) any {
 	if (!pairp(bs)) {
 		return bs
 	} else {
-		return alCons(func() any { if pairp(alHead(bs)) { return alCons(caar(bs), xarT18WalkList(alTail(alHead(bs)), index, used, lang)) }; return alHead(bs) }(), xarT18WalkBindings(alTail(bs), index, used, lang))
+		b := alHead(bs)
+		wb := func() any { if pairp(b) { return alCons(alHead(b), xarT18WalkList(alTail(b), index, used, lang)) }; return b }()
+		next := func() any { if alTruthy(sequential) { return xarT18LetTypes([]any{b}, index, index, true) }; return index }()
+		return alCons(wb, xarT18WalkBindings(alTail(bs), next, used, lang, sequential))
+	}
+}
+
+// Clear outer type declarations shadowed by a generic function's type parameters.
+// local
+func xarT18ClearTparams(tps any, index map[any]any) map[any]any {
+	if (!pairp(tps)) {
+		return index
+	} else {
+		tp := alHead(tps)
+		tn := func() any { if pairp(tp) { return alHead(tp) }; return tp }()
+		return xarT18ClearTparams(
+			alTail(tps),
+			func() any { if (symbolp(tn) && (!(tn == nil)) && (!(alTruthy(stringEqAt(alStr(tn), 0, "!"))))) { return xarT18ClearTypeKeys(index, tn) }; return index }(),
+		)
 	}
 }
 
@@ -1498,12 +1686,14 @@ func xarT18Walk(e any, index map[any]any, used map[any]any, lang string) any {
 			alEq(h, alSym("defun")) ||
 			alEq(h, alSym("defun-local")) ||
 			alEq(h, alSym("defmacro"))) {
+			hdr := alHead(alTail(e))
 			params := nth(2, e)
+			scoped := func() any { if pairp(hdr) { return xarT18ClearTparams(alTail(hdr), index) }; return index }()
 			return xarT18List3(
 				h,
-				alHead(alTail(e)),
+				hdr,
 				params,
-				xarT18WalkList(alTail(alTail(alTail(e))), xarT18Parameters(params, index), used, lang),
+				xarT18WalkList(alTail(alTail(alTail(e))), xarT18Parameters(params, scoped), used, lang),
 			)
 		} else if alEq(h, alSym("lambda")) {
 			return xarT18List2(
@@ -1517,7 +1707,7 @@ func xarT18Walk(e any, index map[any]any, used map[any]any, lang string) any {
 			inner := xarT18LetTypes(bs, index, index, star)
 			return xarT18List2(
 				h,
-				xarT18WalkBindings(bs, index, used, lang),
+				xarT18WalkBindings(bs, index, used, lang, star),
 				xarT18WalkList(alTail(alTail(e)), inner, used, lang),
 			)
 		} else if (alEq(h, alSym("mv-let")) || alEq(h, alSym("bind"))) {
@@ -1560,6 +1750,8 @@ func xarT18MarkerP(e any) bool {
 			return alAnd(
 				(alEq(h, alSym("__xar_t18_kind")) ||
 					alEq(h, alSym("__xar_t18_as")) ||
+					alEq(h, alSym("__xar_t18_sym_kind")) ||
+					alEq(h, alSym("__xar_t18_sym_as")) ||
 					alEq(h, alSym("__xar_t18_map_has")) ||
 					alEq(h, alSym("__xar_t18_map_get")) ||
 					alEq(h, alSym("__xar_t18_map_get_req")) ||
@@ -1582,6 +1774,7 @@ func xarT18MarkerP(e any) bool {
 func xarT18PredicateP(e any) bool {
 	return (alTruthy(xarT18MarkerP(e)) &&
 		(alEq(alHead(e), alSym("__xar_t18_kind")) ||
+			alEq(alHead(e), alSym("__xar_t18_sym_kind")) ||
 			alEq(alHead(e), alSym("__xar_t18_map_has")) ||
 			alEq(alHead(e), alSym("__xar_t18_nominal")) ||
 			alEq(alHead(e), alSym("__xar_t18_equal")) ||
@@ -2494,6 +2687,12 @@ func xarT18StSwExpr(expr any, env any, stbl any) string {
 			env,
 			stbl,
 		)
+	} else if alEq(h, alSym("__xar_t18_sym_kind")) {
+		v := xarT18RenderOperand(alHead(alTail(expr)), env, stbl, "swift")
+		return alCat("({ (_ x: Any?) -> Bool in guard let v = x else { return false }; ", "if v is String { return true }; if let b = v as? Bool { return b }; return false }(", v, "))")
+	} else if alEq(h, alSym("__xar_t18_sym_as")) {
+		v := xarT18RenderOperand(alHead(alTail(expr)), env, stbl, "swift")
+		return alCat("({ (_ x: Any?) -> String in if let s = x as? String { return s }; ", "if let b = x as? Bool, b { return \"t\" }; fatalError(\"Match narrow failed\") }(", v, "))")
 	} else if alEq(h, alSym("__xar_t18_map_has")) {
 		m := xarT18RenderOperand(alHead(alTail(expr)), env, stbl, "swift")
 		k := xarT18RenderOperand(nth(2, expr), env, stbl, "swift")
@@ -2598,6 +2797,12 @@ func xarT18StKtExpr(expr any, env any, stbl any) string {
 			env,
 			stbl,
 		)
+	} else if alEq(h, alSym("__xar_t18_sym_kind")) {
+		v := xarT18RenderOperand(alHead(alTail(expr)), env, stbl, "kotlin")
+		return alCat("((", v, " as Any?).let { _x -> _x is String || _x == true })")
+	} else if alEq(h, alSym("__xar_t18_sym_as")) {
+		v := xarT18RenderOperand(alHead(alTail(expr)), env, stbl, "kotlin")
+		return alCat("((", v, " as Any?).let { _x -> when (_x) { is String -> _x; true -> \"t\"; else -> _x as String } })")
 	} else if alEq(h, alSym("__xar_t18_map_has")) {
 		m := xarT18RenderOperand(alHead(alTail(expr)), env, stbl, "kotlin")
 		k := xarT18RenderOperand(nth(2, expr), env, stbl, "kotlin")

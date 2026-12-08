@@ -1,0 +1,2250 @@
+// [Alien pure view (cpp) | 98 fns, 0 structs | 0 effectful]
+
+#include <any>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+// Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
+struct AlVal {
+  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
+  int64_t iv = 0;
+  double fv = 0.0;
+  std::string sv{};
+  std::any ov{};
+  AlVal() = default;
+  AlVal(std::nullptr_t) : kind(Kind::Nil) {}
+  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}
+  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>
+  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}
+  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>
+  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}
+  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}
+  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : "") {}
+  AlVal(const AlVal&) = default;
+  AlVal(AlVal&&) = default;
+  AlVal& operator=(const AlVal&) = default;
+  AlVal& operator=(AlVal&&) = default;
+  template <typename T, std::enable_if_t<
+    !std::is_same_v<std::decay_t<T>, AlVal> &&
+    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&
+    !std::is_same_v<std::decay_t<T>, bool> &&
+    !std::is_integral_v<std::decay_t<T>> &&
+    !std::is_floating_point_v<std::decay_t<T>> &&
+    !std::is_same_v<std::decay_t<T>, std::string> &&
+    !std::is_same_v<std::decay_t<T>, const char*> &&
+    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>
+  AlVal(T&& x) : kind(Kind::Other) {
+    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {
+      kind = Kind::Sym; sv = x.name;
+    } else if constexpr (requires { x.has_value(); *x; }) {
+      if (x.has_value()) *this = AlVal(*x);
+      else kind = Kind::Nil;
+    } else if constexpr (std::is_copy_constructible_v<std::decay_t<T>>) { ov = std::forward<T>(x); }
+    else { (void)x; }
+  }
+  bool is_null() const { return kind == Kind::Nil; }
+  bool is_int() const { return kind == Kind::Int; }
+  bool is_f64() const { return kind == Kind::F64; }
+  bool is_str() const { return kind == Kind::Str; }
+  bool is_sym() const { return kind == Kind::Sym; }
+  explicit operator bool() const { return !is_null(); }
+  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
+  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
+  operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
+  template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
+  template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
+  template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
+  template <typename... Ts> operator std::tuple<Ts...>() const { if (const auto* p = std::any_cast<std::tuple<Ts...>>(&ov)) return *p; return {}; }
+  template <typename T> const T* try_as() const { return std::any_cast<T>(&ov); }
+  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }
+  AlVal operator-() const {
+    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));
+    if (kind == Kind::F64) return AlVal(-fv);
+    return {};
+  }
+  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }
+  bool operator!() const { return is_null(); }
+  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;
+  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);
+  friend AlVal operator+(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);
+    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error("Alien arithmetic: cannot mix int and f64 (Alien raises a type error)");
+    return {};
+  }
+  friend AlVal operator-(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);
+    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error("Alien arithmetic: cannot mix int and f64 (Alien raises a type error)");
+    return {};
+  }
+  friend AlVal operator*(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);
+    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error("Alien arithmetic: cannot mix int and f64 (Alien raises a type error)");
+    return {};
+  }
+  friend AlVal operator/(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);
+    return {};
+  }
+  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }
+  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }
+  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }
+  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }
+  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }
+  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }
+  friend bool operator==(const AlVal& a, const AlVal& b) {
+    if (a.kind != b.kind) return false;
+    switch (a.kind) {
+      case Kind::Nil: return true;
+      case Kind::Bool:
+      case Kind::Int: return a.iv == b.iv;
+      case Kind::F64: return a.fv == b.fv;
+      case Kind::Str:
+      case Kind::Sym: return a.sv == b.sv;
+      default: return false;
+    }
+  }
+  friend bool operator<(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;
+    return false;
+  }
+  friend bool operator<=(const AlVal& a, const AlVal& b) {
+    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;
+    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;
+    return false;
+  }
+  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }
+  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }
+  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }
+};
+template <> struct std::hash<AlVal> {
+  std::size_t operator()(const AlVal& v) const noexcept {
+    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);
+  }
+};
+
+struct AlPair {
+  AlVal head;
+  AlVal tail;
+  template <typename A, typename B>
+  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
+};
+
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
+template <typename... Args> struct al_list_elem { using type = void; };
+template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
+template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector
+  using E = typename al_list_elem<Args...>::type;
+  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
+  else return std::vector<E>{E(std::forward<Args>(xs))...};
+}
+template <typename T> inline bool al_is_null(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
+  else if constexpr (std::is_same_v<D, bool>) return !x;
+  else if constexpr (requires { x.is_null(); }) return x.is_null();
+  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);
+  else if constexpr (requires { x.has_value(); }) return !x.has_value();
+  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
+template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    const double x = static_cast<double>(a), y = static_cast<double>(b);
+    return ((x != x) && (y != y)) || x == y;
+  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
+    return std::string_view(a) == std::string_view(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
+template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
+  using DT = std::decay_t<T>;
+  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {
+    using E = typename DT::value_type;
+    if constexpr (std::is_constructible_v<E, H>) {
+      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {
+      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+}
+template <typename C> inline auto al_head(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.first;
+  else if constexpr (requires { xs.head; }) return xs.head;
+  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());
+  else { (void)xs; return AlVal{}; }
+}
+template <typename C> inline auto al_tail(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.second;
+  else if constexpr (requires { xs.tail; }) return xs.tail;
+  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {
+    if (xs.empty()) return D{};
+    auto it = xs.begin(); ++it;
+    return D(it, xs.end());
+  } else { (void)xs; return AlVal{}; }
+}
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline int64_t al_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
+  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);
+  else if constexpr (std::is_same_v<D, std::string>) return x.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x));
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
+  else { (void)x; return 0; }
+}
+template <typename T> inline std::string al_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string>) return x;
+  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};
+  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);
+  else if constexpr (std::is_same_v<D, bool>) return x ? "t" : "nil";
+  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));
+  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_int() ? std::to_string(x.iv) : (x.is_f64() ? std::to_string(x.fv) : (x.kind == AlVal::Kind::Bool ? std::string("t") : (x.is_null() ? std::string("nil") : x.sv)));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string("nil");
+  else { (void)x; return {}; }
+}
+template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
+  using D = std::decay_t<C>;
+  const int64_t raw = al_int(idx);
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));
+  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return c[static_cast<std::size_t>(k)];
+  } else { (void)c; (void)raw; return AlVal{}; }
+}
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
+template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
+template <typename... Args> inline std::string al_cat(const Args&... args) {
+  std::string out;
+  (out.append(al_str(args)), ...);
+  return out;
+}
+template <typename C> inline auto al_reverse(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
+  else return AlVal(xs);
+}
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
+
+[[nodiscard]] AlVal xa_gtrec_req_tag(auto rq);
+[[nodiscard]] AlVal xa_gtrec_zip_types(auto fields, auto ts, auto acc);
+[[nodiscard]] AlVal xa_gtrec_neg_claim_p(auto fields, auto subst);
+[[nodiscard]] AlVal xa_gtrec_req_eq_p(auto as, auto bs);
+[[nodiscard]] AlVal xa_gtrec_row_var_p(auto row);
+[[nodiscard]] AlVal xa_gtrec_push_inside(auto xs, auto inside, auto rem);
+[[nodiscard]] AlVal xa_gtrec_top_any_p(auto stk, auto subst, auto what, auto n);
+[[nodiscard]] AlVal xa_gtrec_lit_names(auto ms, auto acc);
+[[nodiscard]] AlVal xa_gtrec_merge_widen(auto d1, auto d2, auto dyn);
+[[nodiscard]] AlVal xa_gtrec_why_neg_extra(auto extra, auto subst);
+[[nodiscard]] AlVal xa_gtrec_why(auto ta, auto te, auto subst);
+
+/// True for a reserved record term name (`" rec:<shape>"`).
+[[nodiscard]] AlVal xa_gtrec_name_p(auto nm) {
+  return (al_is_str(nm) && (al_len(nm) >= int64_t{6}) && al_string_eq_at(nm, int64_t{0}, " rec:"));
+}
+
+/// True for a record term `("g" " rec:<shape>" args)`.
+[[nodiscard]] AlVal xa_gtrec_term_p(auto t0) {
+  return al_and(
+    al_is_pair(t0),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_head(t0), "g"),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_pair(al_tail(t0)),
+            [&]() -> AlVal {
+              return xa_gtrec_name_p(al_nth(int64_t{1}, t0));
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Mode leaf of a record built from an annotation (rigid: unknown keys are errors).
+[[nodiscard]] AlVal xa_gtrec_rigid() {
+  return " rec-rigid";
+}
+
+/// Mode leaf of a record inferred from a literal (growable by `put`).
+[[nodiscard]] AlVal xa_gtrec_lit() {
+  return " rec-lit";
+}
+
+/// Appends the `:<len>:<key>:<r|o>` segment of every sorted field to the shape string `acc`.
+[[nodiscard]] AlVal xa_gtrec_shape_loop(auto fields, auto acc) {
+  if (al_is_null(fields)) {
+    return acc;
+  } else {
+    const auto k = al_head(al_head(fields));
+    return xa_gtrec_shape_loop(
+      al_tail(fields),
+      al_cat(acc, al_cat(":", al_cat(al_str(al_len(k)), al_cat(":", al_cat(k, xa_gtrec_req_tag(al_nth(int64_t{1}, al_head(fields))))))))
+    );
+  }
+}
+
+/// Shape tag of a field's requiredness: `:r` required, `:h` required only by `has` narrowing (still deletable),
+/// `:o` optional.
+[[nodiscard]] AlVal xa_gtrec_req_tag(auto rq) {
+  if (al_eq(rq, al_sym("has"))) {
+    return ":h";
+  } else if (al_truthy(rq)) {
+    return ":r";
+  } else {
+    return ":o";
+  }
+}
+
+/// Injective shape name of a record: open flag, then each sorted key length-prefixed with its requiredness.
+[[nodiscard]] AlVal xa_gtrec_shape(auto fields, auto open_p) {
+  return xa_gtrec_shape_loop(fields, al_cat(" rec:", (al_truthy(open_p) ? "o" : "c")));
+}
+
+/// Field types of a field list, in order.
+[[nodiscard]] AlVal xa_gtrec_field_types(auto fields, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else {
+    return xa_gtrec_field_types(al_tail(fields), al_cons(al_nth(int64_t{2}, al_head(fields)), acc));
+  }
+}
+
+/// Builds a record term from sorted fields `((key req type) ...)`, the open flag, the row (nil when none) and
+/// the mode leaf. A row variable makes the record open.
+[[nodiscard]] AlVal xa_gtrec_mk(auto fields, auto open_p, auto row, auto mode) {
+  return al_list(
+    "g",
+    xa_gtrec_shape(fields, al_or(open_p, [&]() -> AlVal { return (!al_is_null(row)); })),
+    xa_append_fast(
+      xa_gtrec_field_types(fields, nullptr),
+      al_list(
+        al_if(al_is_null(row), [&]() { return " rec-nil"; }, [&]() { return row; }),
+        mode
+      )
+    )
+  );
+}
+
+/// Parses the `:<len>:<key>:<r|o>` segments of a shape name from index `i` into `((key req) ...)`.
+[[nodiscard]] AlVal xa_gtrec_shape_fields(auto nm, auto i, auto acc) {
+  if (i >= al_len(nm)) {
+    return al_reverse(acc);
+  } else {
+    const auto j = al_string_find(nm, ":", (i + int64_t{1}));
+    const auto kl = xa_parse_uint_str(al_sub(nm, (i + int64_t{1}), j), int64_t{0}, int64_t{0});
+    const auto k = al_sub(nm, (j + int64_t{1}), (j + (int64_t{1} + kl)));
+    const auto rq = al_at(nm, (j + (int64_t{2} + kl)));
+    return xa_gtrec_shape_fields(
+      nm,
+      (j + (int64_t{3} + kl)),
+      al_cons(al_list(
+        k,
+        [&]() -> AlVal {
+          if (al_equal(rq, int64_t{114})) {
+            return true;
+          } else if (al_equal(rq, int64_t{104})) {
+            return al_sym("has");
+          } else {
+            return nullptr;
+          }
+        }()
+      ), acc)
+    );
+  }
+}
+
+/// Zips parsed `(key req)` pairs with their argument types into fields; returns `(fields . rest-args)`.
+[[nodiscard]] AlVal xa_gtrec_zip(auto krs, auto args, auto acc) {
+  if (al_is_null(krs)) {
+    return al_cons(al_reverse(acc), args);
+  } else {
+    return xa_gtrec_zip(
+      al_tail(krs),
+      al_tail(args),
+      al_cons(al_list(al_head(al_head(krs)), al_nth(int64_t{1}, al_head(krs)), al_head(args)), acc)
+    );
+  }
+}
+
+/// Unflattened view `(fields open-p row mode)` of a record term (`row` nil when the slot holds `" rec-nil"`).
+[[nodiscard]] AlVal xa_gtrec_view(auto t0) {
+  const auto nm = al_nth(int64_t{1}, t0);
+  const auto z = xa_gtrec_zip(
+    xa_gtrec_shape_fields(nm, int64_t{6}, nullptr),
+    al_nth(int64_t{2}, t0),
+    nullptr
+  );
+  const auto rest = al_tail(z);
+  const auto row = al_if(al_is_pair(rest), [&]() { return al_head(rest); }, [&]() { return nullptr; });
+  const auto mode = al_if((al_is_pair(rest) && al_is_pair(al_tail(rest))), [&]() { return al_nth(int64_t{1}, rest); }, [&]() { return xa_gtrec_rigid(); });
+  return al_list(
+    al_head(z),
+    al_equal(al_at_c<5>(nm), int64_t{111}),
+    al_if(al_equal(row, " rec-nil"), [&]() { return nullptr; }, [&]() { return row; }),
+    mode
+  );
+}
+
+/// Display name of a row variable term for diagnostics.
+[[nodiscard]] AlVal xa_gtrec_row_name(auto row) {
+  if (al_is_pair(row) && al_equal(al_head(row), "tp")) {
+    return al_str(al_nth(int64_t{1}, row));
+  } else {
+    return "r";
+  }
+}
+
+/// Inserts field `f` into sorted fields `xs`, raising the row-label clash when the key is already present.
+[[nodiscard]] AlVal xa_gtrec_merge_one(auto f, auto xs, auto pre, auto row) {
+  if (al_is_null(xs)) {
+    return xa_rev_prepend(pre, al_list(f));
+  } else if (al_equal(al_head(f), al_head(al_head(xs)))) {
+    throw std::runtime_error(al_str(al_cat("Type error: row ", al_cat(xa_gtrec_row_name(row), al_cat(" already lacks key ", al_head(f))))));
+  } else if (al_truthy(xa_rec_str_lt(al_head(f), al_head(al_head(xs))))) {
+    return xa_rev_prepend(pre, al_cons(f, xs));
+  } else {
+    return xa_gtrec_merge_one(f, al_tail(xs), al_cons(al_head(xs), pre), row);
+  }
+}
+
+/// Merges the fields a bound row contributes into the outer fields (duplicate labels rejected).
+[[nodiscard]] AlVal xa_gtrec_merge_fields(auto fields, auto extra, auto row) {
+  if (al_is_null(extra)) {
+    return fields;
+  } else {
+    return xa_gtrec_merge_fields(
+      xa_gtrec_merge_one(al_head(extra), fields, nullptr, row),
+      al_tail(extra),
+      row
+    );
+  }
+}
+
+/// Flattening worker: follows bound rows, merging their fields, until an unbound row variable, a rigid row, an
+/// anonymous open tail (`any`), or the end of a closed record.
+[[nodiscard]] AlVal xa_gtrec_flat_loop(auto fields, auto open_p, auto row, auto mode, auto subst, auto n) {
+  if (al_is_null(row)) {
+    return al_list(fields, open_p, nullptr, mode);
+  } else {
+    const auto d = xa_gtyp_deref(row, subst);
+    if (n > int64_t{64}) {
+      throw std::runtime_error(al_str("Type error: record row chain exceeds the type size budget"));
+    } else if (al_truthy(xa_gtrec_term_p(d))) {
+      const auto v = xa_gtrec_view(d);
+      return xa_gtrec_flat_loop(
+        xa_gtrec_merge_fields(fields, al_nth(int64_t{0}, v), row),
+        al_nth(int64_t{1}, v),
+        al_nth(int64_t{2}, v),
+        mode,
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_null(d) || al_is_str(d)) {
+      return al_list(fields, true, nullptr, mode);
+    } else {
+      return al_list(fields, true, d, mode);
+    }
+  }
+}
+
+/// Flattened view `(fields open-p row mode)` of a record term under `subst`: bound rows are merged in, so `row` is
+/// nil (closed or anonymous open) or an unbound / rigid row variable.
+[[nodiscard]] AlVal xa_gtrec_flat(auto t0, auto subst) {
+  const auto v = xa_gtrec_view(t0);
+  return xa_gtrec_flat_loop(
+    al_nth(int64_t{0}, v),
+    al_nth(int64_t{1}, v),
+    al_nth(int64_t{2}, v),
+    al_nth(int64_t{3}, v),
+    subst,
+    int64_t{0}
+  );
+}
+
+/// Fields of a flattened view.
+[[nodiscard]] AlVal xa_gtrec_f_fields(auto fv) {
+  return al_nth(int64_t{0}, fv);
+}
+
+/// True when a flattened view is open (an anonymous tail or a row variable).
+[[nodiscard]] AlVal xa_gtrec_f_open(auto fv) {
+  return al_or(
+    al_nth(int64_t{1}, fv),
+    [&]() -> AlVal {
+      return (!(al_is_null(al_nth(int64_t{2}, fv))));
+    }
+  );
+}
+
+/// Row variable of a flattened view, or nil.
+[[nodiscard]] AlVal xa_gtrec_f_row(auto fv) {
+  return al_nth(int64_t{2}, fv);
+}
+
+/// True when a flattened view comes from an annotation (rigid mode).
+[[nodiscard]] AlVal xa_gtrec_f_rigid_p(auto fv) {
+  return (!(al_equal(al_nth(int64_t{3}, fv), " rec-lit")));
+}
+
+/// Rebuilds a term from a flattened view.
+[[nodiscard]] AlVal xa_gtrec_of_flat(auto fv) {
+  return xa_gtrec_mk(
+    al_nth(int64_t{0}, fv),
+    al_nth(int64_t{1}, fv),
+    al_nth(int64_t{2}, fv),
+    al_nth(int64_t{3}, fv)
+  );
+}
+
+/// Normalizes a resolved record term (every row already substituted) into one flat term, so `xa-gtyp-resolve-eval`
+/// never leaves a record nested in another's row slot; any other term is returned unchanged.
+[[nodiscard]] AlVal xa_gtrec_resolved_fix(auto t0) {
+  if (al_truthy(xa_gtrec_term_p(t0)) &&
+    al_truthy(xa_gtrec_term_p(al_nth(int64_t{2}, xa_gtrec_view(t0))))) {
+    return xa_gtrec_of_flat(xa_gtrec_flat(t0, nullptr));
+  } else {
+    return t0;
+  }
+}
+
+/// Field of key `k` in sorted fields, or nil.
+[[nodiscard]] AlVal xa_gtrec_field(auto fields, auto k) {
+  if (al_is_null(fields)) {
+    return nullptr;
+  } else if (al_equal(al_head(al_head(fields)), k)) {
+    return al_head(fields);
+  } else {
+    return xa_gtrec_field(al_tail(fields), k);
+  }
+}
+
+/// Fields with the entry of key `k` replaced (or inserted) by `(k req tp)`.
+[[nodiscard]] AlVal xa_gtrec_field_put(auto fields, auto k, auto req, auto tp, auto pre) {
+  if (al_is_null(fields)) {
+    return xa_rev_prepend(pre, al_list(al_list(k, req, tp)));
+  } else if (al_equal(al_head(al_head(fields)), k)) {
+    return xa_rev_prepend(pre, al_cons(al_list(k, req, tp), al_tail(fields)));
+  } else if (al_truthy(xa_rec_str_lt(k, al_head(al_head(fields))))) {
+    return xa_rev_prepend(pre, al_cons(al_list(k, req, tp), fields));
+  } else {
+    return xa_gtrec_field_put(al_tail(fields), k, req, tp, al_cons(al_head(fields), pre));
+  }
+}
+
+/// Fields without key `k`.
+[[nodiscard]] AlVal xa_gtrec_field_del(auto fields, auto k, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else if (al_equal(al_head(al_head(fields)), k)) {
+    return xa_rev_prepend(acc, al_tail(fields));
+  } else {
+    return xa_gtrec_field_del(al_tail(fields), k, al_cons(al_head(fields), acc));
+  }
+}
+
+/// Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
+/// its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+[[nodiscard]] AlVal xa_gtrec_raw_row(auto rv, auto tmap, auto st0) {
+  if (al_is_null(rv)) {
+    return nullptr;
+  } else {
+    const auto hit = xa_gtyp_lr_get(rv, tmap);
+    if (!al_is_null(hit)) {
+      return al_tail(hit);
+    } else if (al_truthy(xa_sb_has_p(rv, xa_sb_get_val(" ?all_tparams", st0)))) {
+      return al_list("tp", rv);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Starts evaluating a raw record annotation: parses it, then evaluates each field type through the raw
+/// evaluator's frame kind 11 (`xa-gtrec-raw-cont`), building `("g" " rec:<shape>" ...)` in rigid mode.
+[[nodiscard]] AlVal xa_gtrec_raw_start(auto rawt, auto tmap, auto st0, auto kstk) {
+  const auto pr = xa_rec_parse(rawt);
+  const auto fields = xa_rec_p_fields(pr);
+  const auto row = xa_gtrec_raw_row(xa_rec_p_row(pr), tmap, st0);
+  const auto open_p = xa_rec_p_open(pr);
+  if (al_is_null(fields)) {
+    return xa_gtyp_raw_cont(xa_gtrec_mk(nullptr, open_p, row, xa_gtrec_rigid()), tmap, st0, kstk);
+  } else {
+    return xa_gtyp_raw_eval(
+      al_nth(int64_t{2}, al_head(fields)),
+      tmap,
+      st0,
+      al_cons(al_list(int64_t{11}, fields, nullptr, al_tail(fields), open_p, row), kstk)
+    );
+  }
+}
+
+/// Frame kind 11 of `xa-gtyp-raw-cont`: records the evaluated type of the current field and either evaluates the
+/// next field type or assembles the record term.
+[[nodiscard]] AlVal xa_gtrec_raw_cont(auto val, auto tmap, auto st0, auto fr, auto rem) {
+  const auto done = al_cons(val, al_nth(int64_t{2}, fr));
+  const auto todo = al_nth(int64_t{3}, fr);
+  if (al_is_null(todo)) {
+    return xa_gtyp_raw_cont(
+      xa_gtrec_mk(
+        xa_gtrec_zip_types(al_nth(int64_t{1}, fr), al_reverse(done), nullptr),
+        al_nth(int64_t{4}, fr),
+        al_nth(int64_t{5}, fr),
+        xa_gtrec_rigid()
+      ),
+      tmap,
+      st0,
+      rem
+    );
+  } else {
+    return xa_gtyp_raw_eval(
+      al_nth(int64_t{2}, al_head(todo)),
+      tmap,
+      st0,
+      al_cons(al_list(
+        int64_t{11},
+        al_nth(int64_t{1}, fr),
+        done,
+        al_tail(todo),
+        al_nth(int64_t{4}, fr),
+        al_nth(int64_t{5}, fr)
+      ), rem)
+    );
+  }
+}
+
+/// Pairs parsed raw fields `(key req rawT)` with their evaluated types.
+[[nodiscard]] AlVal xa_gtrec_zip_types(auto fields, auto ts, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else {
+    return xa_gtrec_zip_types(
+      al_tail(fields),
+      al_tail(ts),
+      al_cons(al_list(al_head(al_head(fields)), al_nth(int64_t{1}, al_head(fields)), al_head(ts)), acc)
+    );
+  }
+}
+
+/// Generic term of a record mono code (`"rec:<canon>"`), for signatures the checker reads from the mono table.
+[[nodiscard]] AlVal xa_gtrec_from_code(auto c) {
+  return xa_gtyp_raw_eval(xa_rec_code_tree(c), nullptr, nullptr, nullptr);
+}
+
+/// Walks two sorted field lists (actual `as`, expected `es`) into `(ok pairs extra-actual missing-expected)`;
+/// `ok` turns nil when an expected required key is only optional in the actual.
+[[nodiscard]] AlVal xa_gtrec_cmp(auto as, auto es, auto ok, auto pairs, auto extra, auto missing) {
+  if (al_is_null(as) && al_is_null(es)) {
+    return al_list(ok, pairs, al_reverse(extra), al_reverse(missing));
+  } else if (al_is_null(es) ||
+    ((!al_is_null(as)) && al_truthy(xa_rec_str_lt(al_head(al_head(as)), al_head(al_head(es)))))) {
+    return xa_gtrec_cmp(al_tail(as), es, ok, pairs, al_cons(al_head(as), extra), missing);
+  } else if (al_is_null(as) || al_truthy(xa_rec_str_lt(al_head(al_head(es)), al_head(al_head(as))))) {
+    return xa_gtrec_cmp(as, al_tail(es), ok, pairs, extra, al_cons(al_head(es), missing));
+  } else {
+    const auto a = al_head(as);
+    const auto e = al_head(es);
+    return xa_gtrec_cmp(
+      al_tail(as),
+      al_tail(es),
+      al_and(
+        ok,
+        [&]() -> AlVal {
+          return al_or(al_is_null(al_nth(int64_t{1}, e)), [&]() -> AlVal { return al_nth(int64_t{1}, a); });
+        }
+      ),
+      al_cons(al_cons(al_nth(int64_t{2}, a), al_nth(int64_t{2}, e)), pairs),
+      extra,
+      missing
+    );
+  }
+}
+
+/// True when every field of `fs` is optional.
+[[nodiscard]] AlVal xa_gtrec_all_opt_p(auto fs) {
+  if (al_is_null(fs)) {
+    return true;
+  } else if (al_truthy(al_nth(int64_t{1}, al_head(fs)))) {
+    return nullptr;
+  } else {
+    return xa_gtrec_all_opt_p(al_tail(fs));
+  }
+}
+
+/// Pushes every `(actual . expected)` pair onto the unifier worklist.
+[[nodiscard]] AlVal xa_gtrec_push_pairs(auto ps, auto rem) {
+  if (al_is_null(ps)) {
+    return rem;
+  } else {
+    return xa_gtrec_push_pairs(al_tail(ps), al_cons(al_head(ps), rem));
+  }
+}
+
+/// True when unbound row variable `rv` occurs in the actual's field types or row.
+[[nodiscard]] AlVal xa_gtrec_row_occurs_p(auto rv, auto fa, auto subst) {
+  return al_and(
+    al_is_pair(rv),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_head(rv), "uv"),
+        [&]() -> AlVal {
+          return xa_gtyp_occurs_p(
+            al_nth(int64_t{1}, rv),
+            al_cons(al_if(al_is_null(xa_gtrec_f_row(fa)), [&]() { return " rec-nil"; }, [&]() { return xa_gtrec_f_row(fa); }), xa_gtrec_field_types(xa_gtrec_f_fields(fa), nullptr)),
+            subst
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Record-against-record subtyping (Section 4.3): width rules for closed / open / row-polymorphic expected
+/// records, optional-key rules, row binding (a rigid row absorbs no label), then covariant field pairs. An extra
+/// actual field owing a negative effect claim is never forgotten: neither an anonymous `&open` tail nor a row
+/// variable (whose generic body may widen it to a map) may absorb it, so the tail of every open record owes none.
+[[nodiscard]] AlVal xa_gtrec_unify_rr(auto fa, auto fe, auto rem, auto subst, auto n) {
+  const auto c = xa_gtrec_cmp(
+    xa_gtrec_f_fields(fa),
+    xa_gtrec_f_fields(fe),
+    true,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto extra = al_nth(int64_t{2}, c);
+  const auto missing = al_nth(int64_t{3}, c);
+  const auto a_open = xa_gtrec_f_open(fa);
+  const auto erow = xa_gtrec_f_row(fe);
+  const auto arow = xa_gtrec_f_row(fa);
+  if (al_is_null(al_nth(int64_t{0}, c))) {
+    return al_cons(nullptr, subst);
+  } else if (al_is_null(xa_gtrec_all_opt_p(missing))) {
+    return al_cons(nullptr, subst);
+  } else if ((!al_is_null(missing)) && al_truthy(a_open)) {
+    return al_cons(nullptr, subst);
+  } else if (al_is_null(xa_gtrec_f_open(fe)) && (al_truthy(a_open) || (!al_is_null(extra)))) {
+    return al_cons(nullptr, subst);
+  } else if (al_truthy(xa_gtrec_neg_claim_p(extra, subst))) {
+    return al_cons(nullptr, subst);
+  } else if (al_is_null(erow)) {
+    return xa_gtyp_unify_loop_n(xa_gtrec_push_pairs(al_nth(int64_t{1}, c), rem), subst, n);
+  } else if (al_equal(al_head(erow), "uv")) {
+    if (al_truthy(xa_gtrec_row_occurs_p(erow, fa, subst))) {
+      return al_cons(nullptr, subst);
+    } else {
+      return xa_gtyp_unify_loop_n(
+        xa_gtrec_push_pairs(al_nth(int64_t{1}, c), rem),
+        xa_avl_put(
+          xa_gtyp_uv_key(al_nth(int64_t{1}, erow)),
+          xa_gtrec_mk(extra, al_nth(int64_t{1}, fa), arow, al_nth(int64_t{3}, fa)),
+          subst
+        ),
+        n
+      );
+    }
+  } else if (al_is_null(extra) && (!al_is_null(arow)) && al_equal(xa_gtyp_deref(arow, subst), erow)) {
+    return xa_gtyp_unify_loop_n(xa_gtrec_push_pairs(al_nth(int64_t{1}, c), rem), subst, n);
+  } else {
+    return al_cons(nullptr, subst);
+  }
+}
+
+/// True when some field type of a record makes a NEGATIVE effect claim, which widening to a map would erase.
+[[nodiscard]] AlVal xa_gtrec_neg_claim_p(auto fields, auto subst) {
+  if (al_is_null(fields)) {
+    return nullptr;
+  } else if (al_truthy(xa_gtyp_eff_claim_neg_p(al_nth(int64_t{2}, al_head(fields)), subst))) {
+    return true;
+  } else {
+    return xa_gtrec_neg_claim_p(al_tail(fields), subst);
+  }
+}
+
+/// Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
+/// binds an open `(map K V)` value variable to.
+[[nodiscard]] AlVal xa_gtrec_common_type(auto fields, auto subst, auto acc) {
+  if (al_is_null(fields)) {
+    return acc;
+  } else if (al_eq(acc, al_sym("none"))) {
+    return xa_gtrec_common_type(
+      al_tail(fields),
+      subst,
+      xa_gtyp_resolve_eval(al_nth(int64_t{2}, al_head(fields)), subst, nullptr)
+    );
+  } else if (al_equal(xa_gtyp_resolve_eval(al_nth(int64_t{2}, al_head(fields)), subst, nullptr), acc)) {
+    return xa_gtrec_common_type(al_tail(fields), subst, acc);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Pushes `(field-type . v)` for every field.
+[[nodiscard]] AlVal xa_gtrec_push_to_one(auto fields, auto v, auto rem) {
+  if (al_is_null(fields)) {
+    return rem;
+  } else {
+    return xa_gtrec_push_to_one(
+      al_tail(fields),
+      v,
+      al_cons(al_cons(al_nth(int64_t{2}, al_head(fields)), v), rem)
+    );
+  }
+}
+
+/// True when a type is unknown or an unbound unification variable.
+[[nodiscard]] AlVal xa_gtrec_open_or_any_p(auto d) {
+  return (al_is_null(d) || (al_is_pair(d) && al_equal(al_head(d), "uv")));
+}
+
+/// Record actual against a non-record expected type: widening to bare `map` (and `any`), to `(map K V)` for closed
+/// records (`sym <: K`, fields `<: V`), to `(map any any)` only for open ones, never when a field makes a negative
+/// effect claim.
+[[nodiscard]] AlVal xa_gtrec_unify_rm(auto t1, auto t2, auto rem, auto subst, auto n) {
+  const auto fa = xa_gtrec_flat(t1, subst);
+  const auto fs = xa_gtrec_f_fields(fa);
+  if (al_truthy(xa_gtrec_neg_claim_p(fs, subst))) {
+    return al_cons(nullptr, subst);
+  } else if (al_equal(t2, "map")) {
+    return xa_gtyp_unify_loop_n(rem, subst, n);
+  } else if (al_is_pair(t2) &&
+    (al_equal(al_head(t2), "g") || al_equal(al_head(t2), "m")) &&
+    al_equal(al_nth(int64_t{1}, t2), "map") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, t2)), int64_t{2})) {
+    const auto dk = xa_gtyp_deref(al_nth(int64_t{0}, al_nth(int64_t{2}, t2)), subst);
+    const auto dv = xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, t2)), subst);
+    if (al_truthy(xa_gtrec_f_open(fa))) {
+      if (al_truthy(xa_gtrec_open_or_any_p(dk)) && al_truthy(xa_gtrec_open_or_any_p(dv))) {
+        return xa_gtyp_unify_loop_n(
+          al_cons(al_cons(nullptr, dk), al_cons(al_cons(nullptr, dv), rem)),
+          subst,
+          n
+        );
+      } else {
+        return al_cons(nullptr, subst);
+      }
+    } else if (al_is_pair(dv) && al_equal(al_head(dv), "uv")) {
+      const auto ct = xa_gtrec_common_type(fs, subst, al_sym("none"));
+      return xa_gtyp_unify_loop_n(
+        al_cons(al_cons("sym", dk), rem),
+        xa_avl_put(
+          xa_gtyp_uv_key(al_nth(int64_t{1}, dv)),
+          al_if(al_eq(ct, al_sym("none")), [&]() { return nullptr; }, [&]() { return ct; }),
+          subst
+        ),
+        n
+      );
+    } else {
+      return xa_gtyp_unify_loop_n(
+        al_cons(al_cons("sym", dk), xa_gtrec_push_to_one(fs, dv, rem)),
+        subst,
+        n
+      );
+    }
+  } else {
+    return al_cons(nullptr, subst);
+  }
+}
+
+/// True for an empty inferred map builder `("m" "map" (uv uv))` (a fresh `(make-map)`), which is exactly the
+/// closed empty record.
+[[nodiscard]] AlVal xa_gtrec_empty_builder_p(auto t1, auto subst) {
+  return al_and(
+    al_is_pair(t1),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_head(t1), "m"),
+        [&]() -> AlVal {
+          return al_and(
+            al_equal(al_nth(int64_t{1}, t1), "map"),
+            [&]() -> AlVal {
+              return al_and(
+                al_equal(xa_list_len(al_nth(int64_t{2}, t1)), int64_t{2}),
+                [&]() -> AlVal {
+                  return al_and(
+                    xa_gtrec_open_or_any_p(xa_gtyp_deref(al_nth(int64_t{0}, al_nth(int64_t{2}, t1)), subst)),
+                    [&]() -> AlVal {
+                      return xa_gtrec_open_or_any_p(xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, t1)), subst));
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Non-record actual against an expected record nested inside a type: an empty builder is the closed empty record;
+/// anything else (a bare or typed map) proves no key and is rejected. A bare `map` is accepted only at a top-level
+/// guarded boundary (`xa-gtrec-map-boundary-p`, from `xa-gtyp-unify-one`).
+[[nodiscard]] AlVal xa_gtrec_unify_mr(auto t1, auto t2, auto rem, auto subst, auto n) {
+  if (al_truthy(xa_gtrec_empty_builder_p(t1, subst))) {
+    return xa_gtrec_unify_rr(
+      al_list(nullptr, nullptr, nullptr, " rec-lit"),
+      xa_gtrec_flat(t2, subst),
+      rem,
+      subst,
+      n
+    );
+  } else {
+    return al_cons(nullptr, subst);
+  }
+}
+
+/// Entry of `xa-gtyp-unify-loop-n` when either side is a record (`t1` actual, `t2` expected, both dereferenced).
+[[nodiscard]] AlVal xa_gtrec_unify(auto t1, auto t2, auto rem, auto subst, auto n) {
+  if (al_truthy(xa_gtrec_term_p(t1)) && al_truthy(xa_gtrec_term_p(t2))) {
+    return xa_gtrec_unify_rr(xa_gtrec_flat(t1, subst), xa_gtrec_flat(t2, subst), rem, subst, n);
+  } else if (al_truthy(xa_gtrec_term_p(t1))) {
+    return xa_gtrec_unify_rm(t1, t2, rem, subst, n);
+  } else {
+    return xa_gtrec_unify_mr(t1, t2, rem, subst, n);
+  }
+}
+
+/// Key-paired children of two record terms for the any-against-claim walk (`xa-gtyp-any-claim-push`): records of
+/// different shapes pair field types by key, never by position, and share their row slots.
+[[nodiscard]] AlVal xa_gtrec_claim_pairs(auto a, auto b, auto rem) {
+  const auto va = xa_gtrec_view(a);
+  const auto vb = xa_gtrec_view(b);
+  const auto c = xa_gtrec_cmp(
+    al_nth(int64_t{0}, va),
+    al_nth(int64_t{0}, vb),
+    true,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto rows = al_if(((!(al_is_null(al_nth(int64_t{2}, va)))) && (!(al_is_null(al_nth(int64_t{2}, vb))))), [&]() { return al_cons(al_cons(al_nth(int64_t{2}, va), al_nth(int64_t{2}, vb)), rem); }, [&]() { return rem; });
+  return xa_gtrec_push_pairs(al_nth(int64_t{1}, c), rows);
+}
+
+/// Invariant (`(pid ...)`) equality of two records: same keys, requiredness and openness, identical row, field
+/// types compared pairwise; returns the extended worklist or `'fail`. The mode leaf is ignored, so a literal record
+/// meets the same declared record.
+[[nodiscard]] AlVal xa_gtrec_inv_eq_push(auto a, auto b, auto subst, auto rem) {
+  const auto fa = xa_gtrec_flat(a, subst);
+  const auto fb = xa_gtrec_flat(b, subst);
+  const auto c = xa_gtrec_cmp(
+    xa_gtrec_f_fields(fa),
+    xa_gtrec_f_fields(fb),
+    true,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto ra = xa_gtrec_f_row(fa);
+  const auto rb = xa_gtrec_f_row(fb);
+  if (al_truthy(al_nth(int64_t{0}, c)) &&
+    al_is_null(al_nth(int64_t{2}, c)) &&
+    al_is_null(al_nth(int64_t{3}, c)) &&
+    al_equal(xa_gtrec_f_open(fa), xa_gtrec_f_open(fb)) &&
+    al_truthy(xa_gtrec_req_eq_p(xa_gtrec_f_fields(fa), xa_gtrec_f_fields(fb))) &&
+    (al_equal(ra, rb) ||
+      (al_is_pair(ra) && al_equal(al_head(ra), "uv")) ||
+      (al_is_pair(rb) && al_equal(al_head(rb), "uv")))) {
+    return xa_gtrec_push_pairs(al_nth(int64_t{1}, c), rem);
+  } else {
+    return al_sym("fail");
+  }
+}
+
+/// True when two key-equal sorted field lists agree on requiredness.
+[[nodiscard]] AlVal xa_gtrec_req_eq_p(auto as, auto bs) {
+  if (al_is_null(as) || al_is_null(bs)) {
+    return true;
+  } else if (!(al_equal(al_is_null(al_nth(int64_t{1}, al_head(as))), al_is_null(al_nth(int64_t{1}, al_head(bs)))))) {
+    return nullptr;
+  } else {
+    return xa_gtrec_req_eq_p(al_tail(as), al_tail(bs));
+  }
+}
+
+/// Explicit-stack test that a type holds a record somewhere an unchecked value would forge it: a record with a
+/// named row (at any depth, even directly at a guarded boundary), or any record nested inside a container (whose
+/// shallow guard never checks elements, length-indexed vectors included) or returned by a function type (a `functionp`
+/// guard never checks results). `(? record)` at the top keeps the boundary guard and is allowed, and a `(pid M)` holds
+/// no message value (its senders are checked), so it is not a container here.
+[[nodiscard]] AlVal xa_gtrec_cast_bad_loop(auto stk, auto subst, auto n) {
+  if (al_is_null(stk) || (n > int64_t{4096})) {
+    return nullptr;
+  } else {
+    const auto t0 = xa_gtyp_deref(al_head(al_head(stk)), subst);
+    const auto inside = al_tail(al_head(stk));
+    const auto rem = al_tail(stk);
+    if (al_truthy(xa_gtrec_term_p(t0))) {
+      const auto fv = xa_gtrec_flat(t0, subst);
+      if (al_truthy(inside) ||
+        al_truthy(xa_gtrec_row_var_p(al_nth(int64_t{2}, xa_gtrec_view(t0)))) ||
+        (!al_is_null(xa_gtrec_f_row(fv)))) {
+        return true;
+      } else {
+        return xa_gtrec_cast_bad_loop(
+          xa_gtrec_push_inside(xa_gtrec_field_types(xa_gtrec_f_fields(fv), nullptr), nullptr, rem),
+          subst,
+          (n + int64_t{1})
+        );
+      }
+    } else if (al_is_pair(t0) && al_equal(al_head(t0), "?")) {
+      return xa_gtrec_cast_bad_loop(
+        al_cons(al_cons(al_nth(int64_t{1}, t0), inside), rem),
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_pair(t0) && al_equal(al_head(t0), "g") && al_equal(al_nth(int64_t{1}, t0), "pid")) {
+      return xa_gtrec_cast_bad_loop(rem, subst, (n + int64_t{1}));
+    } else if (al_is_pair(t0) && al_equal(al_head(t0), "vn")) {
+      return xa_gtrec_cast_bad_loop(
+        al_cons(al_cons(al_nth(int64_t{2}, t0), true), rem),
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_pair(t0) && al_equal(al_head(t0), "fn")) {
+      return xa_gtrec_cast_bad_loop(
+        al_cons(al_cons(al_nth(int64_t{2}, t0), true), rem),
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_pair(t0) &&
+      (al_equal(al_head(t0), "g") || al_equal(al_head(t0), "m") || al_equal(al_head(t0), "h"))) {
+      return xa_gtrec_cast_bad_loop(
+        xa_gtrec_push_inside(
+          al_if(al_equal(al_head(t0), "h"), [&]() { return xa_gtyp_het_elems(t0); }, [&]() { return al_nth(int64_t{2}, t0); }),
+          true,
+          rem
+        ),
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_pair(t0) && (al_equal(al_head(t0), "or") || al_equal(al_head(t0), "values"))) {
+      return xa_gtrec_cast_bad_loop(
+        xa_gtrec_push_inside(al_nth(int64_t{1}, t0), inside, rem),
+        subst,
+        (n + int64_t{1})
+      );
+    } else {
+      return xa_gtrec_cast_bad_loop(rem, subst, (n + int64_t{1}));
+    }
+  }
+}
+
+/// True when a record's row slot holds a row variable term (instantiated or rigid), whatever it is bound to: the
+/// cast checks run after an unknown actual already bound open variables to `any`.
+[[nodiscard]] AlVal xa_gtrec_row_var_p(auto row) {
+  return (al_is_pair(row) && (al_equal(al_head(row), "uv") || al_equal(al_head(row), "tp")));
+}
+
+/// Pushes each type of `xs` with the inside-container flag.
+[[nodiscard]] AlVal xa_gtrec_push_inside(auto xs, auto inside, auto rem) {
+  if (al_is_null(al_is_pair(xs))) {
+    return rem;
+  } else {
+    return xa_gtrec_push_inside(al_tail(xs), inside, al_cons(al_cons(al_head(xs), inside), rem));
+  }
+}
+
+/// True when no unknown value may be cast to `t2` even at a guarded boundary (a named row, or a record nested in
+/// a container); joined into `xa-gtyp-eff-cast-bad-p`.
+[[nodiscard]] AlVal xa_gtrec_cast_bad_p(auto t2, auto subst) {
+  return xa_gtrec_cast_bad_loop(al_list(al_cons(t2, nullptr)), subst, int64_t{0});
+}
+
+/// True when a declared type holds a record at the top (directly, nullable, or as a union member), the binder
+/// positions that reject an implicit cast.
+[[nodiscard]] AlVal xa_gtrec_top_rec_p(auto declt, auto subst) {
+  return xa_gtrec_top_any_p(al_list(declt), subst, al_sym("rec"), int64_t{0});
+}
+
+/// Explicit-stack test that some member of the types in `stk`, looking through `?` and `or`, is a record (`what`
+/// `'rec`) or an unchecked map-like actual (`'unchecked`: unknown, bare `map`, or a typed/inferred map).
+[[nodiscard]] AlVal xa_gtrec_top_any_p(auto stk, auto subst, auto what, auto n) {
+  if (al_is_null(stk) || (n > int64_t{256})) {
+    return nullptr;
+  } else {
+    const auto d = xa_gtyp_deref(al_head(stk), subst);
+    if (al_eq(what, al_sym("rec")) && al_truthy(xa_gtrec_term_p(d))) {
+      return true;
+    } else if (al_eq(what, al_sym("unchecked")) &&
+      (al_is_null(d) ||
+        al_equal(d, "map") ||
+        (al_is_pair(d) &&
+          (al_equal(al_head(d), "g") || al_equal(al_head(d), "m")) &&
+          al_equal(al_nth(int64_t{1}, d), "map")))) {
+      return true;
+    } else if (al_is_pair(d) && al_equal(al_head(d), "?")) {
+      return xa_gtrec_top_any_p(
+        al_cons(al_nth(int64_t{1}, d), al_tail(stk)),
+        subst,
+        what,
+        (n + int64_t{1})
+      );
+    } else if (al_truthy(xa_gtyp_or_p(d))) {
+      return xa_gtrec_top_any_p(
+        xa_append_fast(al_nth(int64_t{1}, d), al_tail(stk)),
+        subst,
+        what,
+        (n + int64_t{1})
+      );
+    } else {
+      return xa_gtrec_top_any_p(al_tail(stk), subst, what, (n + int64_t{1}));
+    }
+  }
+}
+
+/// True when a bare `map` (or `(? map)`) actual meets a record (or `(? record)`) at a top-level guarded boundary
+/// (parameter, return or struct field): the runtime predicate checks it, so the gradual cast is allowed there.
+[[nodiscard]] AlVal xa_gtrec_map_boundary_p(auto t1, auto t2, auto subst) {
+  const auto d1 = xa_gtyp_deref(t1, subst);
+  const auto d2 = xa_gtyp_deref(t2, subst);
+  return al_and(
+    (al_equal(d1, "map") ||
+      (al_is_pair(d1) &&
+        al_equal(al_head(d1), "?") &&
+        al_equal(xa_gtyp_deref(al_nth(int64_t{1}, d1), subst), "map"))),
+    [&]() -> AlVal {
+      return al_and(
+        al_or(
+          xa_gtrec_term_p(d2),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_pair(d2),
+              [&]() -> AlVal {
+                return al_and(
+                  al_equal(al_head(d2), "?"),
+                  [&]() -> AlVal {
+                    return xa_gtrec_term_p(xa_gtyp_deref(al_nth(int64_t{1}, d2), subst));
+                  }
+                );
+              }
+            );
+          }
+        ),
+        [&]() -> AlVal {
+          return al_is_null(xa_gtyp_eff_cast_bad_p(d2, subst));
+        }
+      );
+    }
+  );
+}
+
+/// True for an actual a record binder cannot accept without a runtime guard: unknown, a bare `map`, or a typed or
+/// inferred non-record map, also as a nullable or union member.
+[[nodiscard]] AlVal xa_gtrec_uncheck_actual_p(auto cval, auto subst) {
+  return al_or(
+    al_is_null(xa_gtyp_deref(cval, subst)),
+    [&]() -> AlVal {
+      return xa_gtrec_top_any_p(al_list(cval), subst, al_sym("unchecked"), int64_t{0});
+    }
+  );
+}
+
+/// Rejects an implicit cast of an unchecked value into a record at an unguarded binder (`let`, `bind`, `setq`):
+/// only parameters, returns and struct fields carry the runtime guard a cast needs.
+[[nodiscard]] AlVal xa_gtrec_chk_binder_cast(auto cval, auto declt, auto subst, auto what) {
+  if (al_truthy(xa_gtrec_top_rec_p(declt, subst)) &&
+    al_truthy(xa_gtrec_uncheck_actual_p(cval, subst))) {
+    throw std::runtime_error(al_str(al_cat("Type error: cannot cast an untyped value into (record ...) at a ", al_cat(what, "; pass it through a typed function parameter"))));
+  } else {
+    return true;
+  }
+}
+
+/// Joins the fields of two closed records: union of keys, a key on one side only (or optional on either) optional,
+/// field types joined. Returns `(fields . dyn)`.
+[[nodiscard]] AlVal xa_gtrec_join_closed(auto as, auto bs, auto dyn, auto strict_p, auto acc) {
+  if (al_is_null(as) && al_is_null(bs)) {
+    return al_cons(al_reverse(acc), dyn);
+  } else if (al_is_null(bs) ||
+    ((!al_is_null(as)) && al_truthy(xa_rec_str_lt(al_head(al_head(as)), al_head(al_head(bs)))))) {
+    return xa_gtrec_join_closed(
+      al_tail(as),
+      bs,
+      dyn,
+      strict_p,
+      al_cons(al_list(al_head(al_head(as)), nullptr, al_nth(int64_t{2}, al_head(as))), acc)
+    );
+  } else if (al_is_null(as) || al_truthy(xa_rec_str_lt(al_head(al_head(bs)), al_head(al_head(as))))) {
+    return xa_gtrec_join_closed(
+      as,
+      al_tail(bs),
+      dyn,
+      strict_p,
+      al_cons(al_list(al_head(al_head(bs)), nullptr, al_nth(int64_t{2}, al_head(bs))), acc)
+    );
+  } else {
+    const auto jr = xa_gtyp_join2_strict(
+      al_nth(int64_t{2}, al_head(as)),
+      al_nth(int64_t{2}, al_head(bs)),
+      dyn,
+      strict_p
+    );
+    return xa_gtrec_join_closed(
+      al_tail(as),
+      al_tail(bs),
+      al_tail(jr),
+      strict_p,
+      al_cons(al_list(
+        al_head(al_head(as)),
+        al_if((al_truthy(al_nth(int64_t{1}, al_head(as))) && al_truthy(al_nth(int64_t{1}, al_head(bs)))), [&]() { return true; }, [&]() { return nullptr; }),
+        al_head(jr)
+      ), acc)
+    );
+  }
+}
+
+/// Joins the common explicit keys of two records with an open side (keys on one side only drop into the open tail).
+[[nodiscard]] AlVal xa_gtrec_join_common(auto as, auto bs, auto dyn, auto strict_p, auto acc) {
+  if (al_is_null(as) || al_is_null(bs)) {
+    return al_cons(al_reverse(acc), dyn);
+  } else if (al_truthy(xa_rec_str_lt(al_head(al_head(as)), al_head(al_head(bs))))) {
+    return xa_gtrec_join_common(al_tail(as), bs, dyn, strict_p, acc);
+  } else if (al_truthy(xa_rec_str_lt(al_head(al_head(bs)), al_head(al_head(as))))) {
+    return xa_gtrec_join_common(as, al_tail(bs), dyn, strict_p, acc);
+  } else {
+    const auto jr = xa_gtyp_join2_strict(
+      al_nth(int64_t{2}, al_head(as)),
+      al_nth(int64_t{2}, al_head(bs)),
+      dyn,
+      strict_p
+    );
+    return xa_gtrec_join_common(
+      al_tail(as),
+      al_tail(bs),
+      al_tail(jr),
+      strict_p,
+      al_cons(al_list(
+        al_head(al_head(as)),
+        al_if((al_truthy(al_nth(int64_t{1}, al_head(as))) && al_truthy(al_nth(int64_t{1}, al_head(bs)))), [&]() { return true; }, [&]() { return nullptr; }),
+        al_head(jr)
+      ), acc)
+    );
+  }
+}
+
+/// Join of two records (Section 4.3): closed with closed over the union of keys; with an open side over the common
+/// keys, keeping a row only when both rows are the same variable and no key was dropped (a dropped key would let the
+/// shared row later claim it at another type). Mode is rigid iff both are rigid. Never fails.
+[[nodiscard]] AlVal xa_gtrec_join_rr(auto d1, auto d2, auto dyn, auto strict_p) {
+  const auto f1 = xa_gtrec_flat(d1, al_head(dyn));
+  const auto f2 = xa_gtrec_flat(d2, al_head(dyn));
+  const auto mode = al_if((al_truthy(xa_gtrec_f_rigid_p(f1)) && al_truthy(xa_gtrec_f_rigid_p(f2))), [&]() { return xa_gtrec_rigid(); }, [&]() { return xa_gtrec_lit(); });
+  if (al_is_null(xa_gtrec_f_open(f1)) && al_is_null(xa_gtrec_f_open(f2))) {
+    const auto jr = xa_gtrec_join_closed(
+      xa_gtrec_f_fields(f1),
+      xa_gtrec_f_fields(f2),
+      dyn,
+      strict_p,
+      nullptr
+    );
+    return al_cons(xa_gtrec_mk(al_head(jr), nullptr, nullptr, mode), al_tail(jr));
+  } else {
+    const auto jr = xa_gtrec_join_common(
+      xa_gtrec_f_fields(f1),
+      xa_gtrec_f_fields(f2),
+      dyn,
+      strict_p,
+      nullptr
+    );
+    const auto r1 = xa_gtrec_f_row(f1);
+    const auto nj = xa_list_len(al_head(jr));
+    const auto row = [&]() -> AlVal {
+      if ((!al_is_null(r1)) &&
+        al_equal(r1, xa_gtrec_f_row(f2)) &&
+        al_equal(nj, xa_list_len(xa_gtrec_f_fields(f1))) &&
+        al_equal(nj, xa_list_len(xa_gtrec_f_fields(f2)))) {
+        return r1;
+      } else {
+        return nullptr;
+      }
+    }();
+    return al_cons(xa_gtrec_mk(al_head(jr), true, row, mode), al_tail(jr));
+  }
+}
+
+/// Join of a record with any other type: two records join structurally; a record with a map widens to bare `map`;
+/// with a closed union it joins into the union (as does a record whose fields make a negative effect claim, which
+/// widening would erase); anything else is gradual `any`, exactly as the map literal a record
+/// literal replaces joined before Wave-T15 (so `(if c 'streamed (map ':streamed t))` keeps compiling).
+[[nodiscard]] AlVal xa_gtrec_join(auto d1, auto d2, auto dyn, auto strict_p) {
+  if (al_truthy(xa_gtrec_term_p(d1)) && al_truthy(xa_gtrec_term_p(d2))) {
+    return xa_gtrec_join_rr(d1, d2, dyn, strict_p);
+  } else if (al_truthy(xa_gtrec_neg_claim_p(
+    xa_gtrec_f_fields(
+      xa_gtrec_flat(
+        al_if(al_truthy(xa_gtrec_term_p(d1)), [&]() { return d1; }, [&]() { return d2; }),
+        al_head(dyn)
+      )
+    ),
+    al_head(dyn)
+  ))) {
+    return al_cons(xa_gtyp_mk_or(al_list(d1, d2)), dyn);
+  } else if (al_equal(d1, "map") || al_equal(d2, "map")) {
+    return al_cons("map", dyn);
+  } else if ((al_is_pair(d1) &&
+      (al_equal(al_head(d1), "g") || al_equal(al_head(d1), "m")) &&
+      al_equal(al_nth(int64_t{1}, d1), "map")) ||
+    (al_is_pair(d2) &&
+      (al_equal(al_head(d2), "g") || al_equal(al_head(d2), "m")) &&
+      al_equal(al_nth(int64_t{1}, d2), "map"))) {
+    return al_cons("map", dyn);
+  } else if (al_truthy(xa_gtyp_or_p(d1)) || al_truthy(xa_gtyp_or_p(d2))) {
+    return al_cons(xa_gtyp_mk_or(al_list(d1, d2)), dyn);
+  } else {
+    return al_cons(nullptr, dyn);
+  }
+}
+
+/// Record operation a (builtin-resolved) call name denotes, or nil.
+[[nodiscard]] AlVal xa_gtrec_op_name(auto hn) {
+  if (al_truthy(xa_str_in(hn, "get", "map-get"))) {
+    return "get";
+  } else if (al_truthy(xa_str_in(hn, "get-or", "map-get-or"))) {
+    return "get-or";
+  } else if (al_truthy(xa_str_in(hn, "has", "map-has"))) {
+    return "has";
+  } else if (al_truthy(xa_str_in(hn, "put", "map-put"))) {
+    return "put";
+  } else if (al_truthy(xa_str_in(hn, "del", "map-del"))) {
+    return "del";
+  } else if (al_truthy(xa_str_in(hn, "len", "map-len"))) {
+    return "len";
+  } else if (al_equal(hn, "map-keys")) {
+    return "keys";
+  } else if (al_equal(hn, "map-merge")) {
+    return "merge";
+  } else {
+    return nullptr;
+  }
+}
+
+/// Arity each record operation takes.
+[[nodiscard]] AlVal xa_gtrec_op_arity(auto op) {
+  if (al_truthy(xa_str_in(op, "get", "has", "del", "merge"))) {
+    return int64_t{2};
+  } else if (al_truthy(xa_str_in(op, "get-or", "put"))) {
+    return int64_t{3};
+  } else {
+    return int64_t{1};
+  }
+}
+
+/// Keyword name a key's type pins (`"sym::host"` -> `":host"`), else nil.
+[[nodiscard]] AlVal xa_gtrec_key_lit(auto kt, auto subst) {
+  const auto d = xa_gtyp_deref(kt, subst);
+  if (al_truthy(xa_sym_lit_p(d)) &&
+    (al_len(xa_sym_lit_name(d)) > int64_t{1}) &&
+    al_equal(al_at_c<0>(xa_sym_lit_name(d)), int64_t{58})) {
+    return xa_sym_lit_name(d);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True for an empty map literal `(make-map)` / `(map)` (unshadowed spelling), the start of a literal chain.
+[[nodiscard]] AlVal xa_gtrec_empty_map_expr_p(auto e) {
+  return al_and(
+    al_is_pair(e),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_null(al_tail(e)),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_sym(al_head(e)),
+            [&]() -> AlVal {
+              return xa_str_in(xa_bi_name(al_str(al_head(e))), "make-map", "map");
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when a call is a record operation site: a record operation of the right arity whose map argument is a
+/// record, or the first `put` of a keyword-key literal chain. `user-p` marks a user definition of the name.
+[[nodiscard]] AlVal xa_gtrec_op_site_p(auto hn, auto argc, auto args_orig, auto arg_vals, auto user_p, auto subst) {
+  const auto op = xa_gtrec_op_name(xa_bi_name(hn));
+  return al_and(
+    (!al_is_null(op)),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_null(user_p),
+        [&]() -> AlVal {
+          return al_and(
+            al_equal(argc, xa_gtrec_op_arity(op)),
+            [&]() -> AlVal {
+              return al_or(
+                xa_gtrec_term_p(xa_gtyp_deref(al_head(arg_vals), subst)),
+                [&]() -> AlVal {
+                  return al_or(
+                    al_and(
+                      al_equal(op, "merge"),
+                      [&]() -> AlVal {
+                        return xa_gtrec_term_p(xa_gtyp_deref(al_nth(int64_t{1}, arg_vals), subst));
+                      }
+                    ),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_equal(op, "put"),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_is_pair(args_orig),
+                            [&]() -> AlVal {
+                              return al_and(
+                                xa_gtrec_empty_map_expr_p(al_head(args_orig)),
+                                [&]() -> AlVal {
+                                  return (!(al_is_null(xa_gtrec_key_lit(al_nth(int64_t{1}, arg_vals), subst))));
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Raises a record diagnostic inside function `fn`.
+[[nodiscard]] AlVal xa_gtrec_err(auto state, auto msg) {
+  throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": ", msg)))));
+}
+
+/// `record has no key :k (declared keys: ...)`.
+[[nodiscard]] AlVal xa_gtrec_no_key(auto state, auto k, auto fields) {
+  return xa_gtrec_err(
+    state,
+    al_cat("record has no key ", al_cat(k, al_cat(" (declared keys: ", al_cat(xa_rec_join_keys(xa_rec_field_keys(fields, nullptr), ""), ")"))))
+  );
+}
+
+/// Value type of a field read: the field type, nullable when the key is optional.
+[[nodiscard]] AlVal xa_gtrec_read_type(auto f) {
+  if (al_truthy(al_nth(int64_t{1}, f))) {
+    return al_nth(int64_t{2}, f);
+  } else {
+    return xa_gtyp_mk_opt(al_nth(int64_t{2}, f));
+  }
+}
+
+/// Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
+[[nodiscard]] AlVal xa_gtrec_join_all(auto fields, auto acc, auto dyn) {
+  if (al_is_null(fields)) {
+    return al_cons(al_if(al_eq(acc, al_sym("none")), [&]() { return "nil"; }, [&]() { return acc; }), dyn);
+  } else if (al_eq(acc, al_sym("none"))) {
+    return xa_gtrec_join_all(al_tail(fields), al_nth(int64_t{2}, al_head(fields)), dyn);
+  } else {
+    const auto jr = xa_gtyp_join2_strict(acc, al_nth(int64_t{2}, al_head(fields)), dyn, nullptr);
+    return xa_gtrec_join_all(al_tail(fields), al_head(jr), al_tail(jr));
+  }
+}
+
+/// Keyword names of a closed union of keyword singletons (`(or ':a ':b)`), else nil.
+[[nodiscard]] AlVal xa_gtrec_key_union(auto kt, auto subst) {
+  const auto d = xa_gtyp_deref(kt, subst);
+  const auto ms = xa_sym_members_gen(d);
+  if (al_truthy(xa_gtyp_or_p(d)) && al_is_pair(ms)) {
+    return xa_gtrec_lit_names(ms, nullptr);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Names of singleton members.
+[[nodiscard]] AlVal xa_gtrec_lit_names(auto ms, auto acc) {
+  if (al_is_null(ms)) {
+    return al_reverse(acc);
+  } else {
+    return xa_gtrec_lit_names(al_tail(ms), al_cons(xa_sym_lit_name(al_head(ms)), acc));
+  }
+}
+
+/// `get` over a union of keys: the join of the named fields' read types; an undeclared member is an error on a
+/// rigid record and contributes `nil` on a literal one.
+[[nodiscard]] AlVal xa_gtrec_get_union(auto ks, auto fv, auto acc, auto state, auto dyn) {
+  if (al_is_null(ks)) {
+    return al_cons(al_if(al_eq(acc, al_sym("none")), [&]() { return "nil"; }, [&]() { return acc; }), dyn);
+  } else {
+    const auto f = xa_gtrec_field(xa_gtrec_f_fields(fv), al_head(ks));
+    const auto tp = [&]() -> AlVal {
+      if (!al_is_null(f)) {
+        return xa_gtrec_read_type(f);
+      } else if (al_truthy(xa_gtrec_f_rigid_p(fv))) {
+        return xa_gtrec_no_key(state, al_head(ks), xa_gtrec_f_fields(fv));
+      } else {
+        return "nil";
+      }
+    }();
+    const auto jr = al_if(al_eq(acc, al_sym("none")), [&]() { return al_cons(tp, dyn); }, [&]() { return xa_gtyp_join2_strict(acc, tp, dyn, true); });
+    return xa_gtrec_get_union(al_tail(ks), fv, al_head(jr), state, al_tail(jr));
+  }
+}
+
+/// Types `(get r k)` (Section 4.4).
+[[nodiscard]] AlVal xa_gtrec_op_get(auto fv, auto kt, auto state, auto dyn) {
+  const auto k = xa_gtrec_key_lit(kt, al_head(dyn));
+  const auto ks = al_if(al_is_null(k), [&]() { return xa_gtrec_key_union(kt, al_head(dyn)); }, [&]() { return nullptr; });
+  const auto fs = xa_gtrec_f_fields(fv);
+  if (!al_is_null(k)) {
+    const auto f = xa_gtrec_field(fs, k);
+    if (!al_is_null(f)) {
+      return al_cons(xa_gtrec_read_type(f), dyn);
+    } else if (al_truthy(xa_gtrec_f_rigid_p(fv))) {
+      return xa_gtrec_no_key(state, k, fs);
+    } else {
+      return al_cons("nil", dyn);
+    }
+  } else if (!al_is_null(ks)) {
+    return xa_gtrec_get_union(ks, fv, al_sym("none"), state, dyn);
+  } else if (al_truthy(xa_gtrec_f_open(fv)) && al_truthy(al_at_c<10>(state))) {
+    return xa_gtrec_err(
+      state,
+      "dynamic-key read of an open record is any, rejected under --strict-types"
+    );
+  } else if (al_truthy(xa_gtrec_f_open(fv))) {
+    return al_cons(nullptr, dyn);
+  } else {
+    const auto jr = xa_gtrec_join_all(fs, al_sym("none"), dyn);
+    return al_cons(xa_gtyp_mk_opt(al_head(jr)), al_tail(jr));
+  }
+}
+
+/// Checks that a value of type `vt` fits field type `ft`, returning the updated dyn or nil. `put` and `get-or` carry
+/// no runtime guard, so an unchecked value never fits a record-typed field, and an unknown one never fits a type
+/// making an effect claim, a named row or a record inside a container (`xa-gtyp-eff-cast-bad-p`).
+[[nodiscard]] AlVal xa_gtrec_fits(auto vt, auto ft, auto dyn) {
+  const auto d = xa_gtyp_deref(vt, al_head(dyn));
+  if (al_equal(d, "__err__")) {
+    return dyn;
+  } else if (al_truthy(xa_gtrec_top_rec_p(ft, al_head(dyn))) &&
+    al_truthy(xa_gtrec_uncheck_actual_p(vt, al_head(dyn)))) {
+    return nullptr;
+  } else if (al_is_null(d)) {
+    if (al_truthy(xa_gtyp_eff_cast_bad_p(ft, al_head(dyn)))) {
+      return nullptr;
+    } else {
+      return dyn;
+    }
+  } else {
+    const auto ur = xa_gtyp_compat_one(vt, ft, dyn);
+    if (al_truthy(al_head(ur))) {
+      return al_tail(ur);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Types `(get-or r k d)` (Section 4.4): presence-based, the default must fit the field's type on a declared record;
+/// on an inferred literal record (pre-Wave-T15 map code such as a `'not-found` sentinel) the two types join.
+[[nodiscard]] AlVal xa_gtrec_op_get_or(auto fv, auto kt, auto dt, auto state, auto dyn) {
+  const auto k = xa_gtrec_key_lit(kt, al_head(dyn));
+  const auto fs = xa_gtrec_f_fields(fv);
+  const auto dd = xa_gtyp_deref(dt, al_head(dyn));
+  if (al_is_null(k) && al_truthy(xa_gtrec_f_open(fv)) && al_truthy(al_at_c<10>(state))) {
+    return xa_gtrec_err(
+      state,
+      "dynamic-key read of an open record is any, rejected under --strict-types"
+    );
+  } else if (al_is_null(k)) {
+    if (al_truthy(xa_gtrec_f_open(fv))) {
+      return al_cons(nullptr, dyn);
+    } else {
+      return xa_gtrec_join_all(fs, dt, dyn);
+    }
+  } else if (al_is_null(xa_gtrec_field(fs, k))) {
+    if (al_truthy(xa_gtrec_f_rigid_p(fv))) {
+      return xa_gtrec_no_key(state, k, fs);
+    } else {
+      return al_cons(dt, dyn);
+    }
+  } else {
+    const auto f = xa_gtrec_field(fs, k);
+    const auto ft = al_nth(int64_t{2}, f);
+    const auto fit = al_if(al_equal(dd, "nil"), [&]() { return dyn; }, [&]() { return xa_gtrec_fits(dt, ft, dyn); });
+    if (al_is_null(fit) &&
+      al_is_null(xa_gtrec_f_rigid_p(fv)) &&
+      al_is_null(xa_gtyp_eff_cast_bad_p(ft, al_head(dyn)))) {
+      return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, nullptr);
+    } else if (al_is_null(fit)) {
+      return xa_gtrec_err(
+        state,
+        al_cat("default for record key ", al_cat(k, al_cat(" expects ", al_cat(xa_gtyp_fmt_eval(ft, al_head(dyn), nullptr), al_cat(", got ", xa_gtyp_fmt_eval(dt, al_head(dyn), nullptr))))))
+      );
+    } else if (al_equal(dd, "nil") && al_is_null(al_nth(int64_t{1}, f))) {
+      return al_cons(xa_gtyp_mk_opt(ft), fit);
+    } else {
+      return al_cons(ft, fit);
+    }
+  }
+}
+
+/// `record key :k expects T, got V`.
+[[nodiscard]] AlVal xa_gtrec_bad_val(auto state, auto k, auto ft, auto vt, auto subst) {
+  return xa_gtrec_err(
+    state,
+    al_cat("record key ", al_cat(k, al_cat(" expects ", al_cat(xa_gtyp_fmt_eval(ft, subst, nullptr), al_cat(", got ", xa_gtyp_fmt_eval(vt, subst, nullptr))))))
+  );
+}
+
+/// Checks `put` of value type `vt` into every named key of a rigid record (a literal or a union key).
+[[nodiscard]] AlVal xa_gtrec_put_rigid_keys(auto ks, auto fv, auto vt, auto state, auto dyn) {
+  if (al_is_null(ks)) {
+    return dyn;
+  } else {
+    const auto f = xa_gtrec_field(xa_gtrec_f_fields(fv), al_head(ks));
+    if (al_is_null(f)) {
+      return xa_gtrec_no_key(state, al_head(ks), xa_gtrec_f_fields(fv));
+    } else {
+      const auto d1 = xa_gtrec_fits(vt, al_nth(int64_t{2}, f), dyn);
+      if (al_is_null(d1)) {
+        return xa_gtrec_bad_val(state, al_head(ks), al_nth(int64_t{2}, f), vt, al_head(dyn));
+      } else {
+        return xa_gtrec_put_rigid_keys(al_tail(ks), fv, vt, state, d1);
+      }
+    }
+  }
+}
+
+/// Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
+[[nodiscard]] AlVal xa_gtrec_widen_map(auto fs, auto kt, auto vt, auto dyn) {
+  if (al_truthy(xa_gtrec_neg_claim_p(fs, al_head(dyn)))) {
+    throw std::runtime_error(al_str("Type error: a record whose fields make a negative effect claim cannot widen to a map"));
+  } else {
+    const auto jk = xa_gtyp_join2_strict(kt, "sym", dyn, nullptr);
+    const auto jv = al_if(al_eq(vt, al_sym("none")), [&]() { return xa_gtrec_join_all(fs, al_sym("none"), al_tail(jk)); }, [&]() { return xa_gtrec_join_all(fs, vt, al_tail(jk)); });
+    return al_cons(al_list("g", "map", al_list(al_head(jk), al_head(jv))), al_tail(jv));
+  }
+}
+
+/// Types `(put r k v)` (Section 4.4): rigid records keep their type and check the value; literal records grow or
+/// replace the field; a non-literal key widens a literal record to a map.
+[[nodiscard]] AlVal xa_gtrec_op_put(auto t0, auto fv, auto kt, auto vt, auto state, auto dyn) {
+  const auto k = xa_gtrec_key_lit(kt, al_head(dyn));
+  const auto ks = al_if(al_is_null(k), [&]() { return xa_gtrec_key_union(kt, al_head(dyn)); }, [&]() { return al_list(k); });
+  const auto pv = xa_gtyp_primary_type(vt, al_head(dyn));
+  if (al_truthy(xa_gtrec_f_rigid_p(fv))) {
+    if (al_is_null(ks)) {
+      return xa_gtrec_err(
+        state,
+        al_cat("put on a record needs a declared key, got ", xa_gtyp_fmt_eval(kt, al_head(dyn), nullptr))
+      );
+    } else {
+      return al_cons(xa_gtyp_resolve_eval(t0, al_head(dyn), nullptr), xa_gtrec_put_rigid_keys(ks, fv, pv, state, dyn));
+    }
+  } else if (!al_is_null(k)) {
+    return al_cons(xa_gtrec_mk(
+      xa_gtrec_field_put(xa_gtrec_f_fields(fv), k, true, pv, nullptr),
+      al_nth(int64_t{1}, fv),
+      al_nth(int64_t{2}, fv),
+      al_nth(int64_t{3}, fv)
+    ), dyn);
+  } else {
+    return xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn);
+  }
+}
+
+/// Types `(del r k)` (Section 4.4): a rigid record may drop only an optional declared key; a literal record removes
+/// the field functionally.
+[[nodiscard]] AlVal xa_gtrec_op_del(auto t0, auto fv, auto kt, auto state, auto dyn) {
+  const auto k = xa_gtrec_key_lit(kt, al_head(dyn));
+  const auto fs = xa_gtrec_f_fields(fv);
+  const auto f = al_if(al_is_null(k), [&]() { return nullptr; }, [&]() { return xa_gtrec_field(fs, k); });
+  if (al_is_null(k) && al_truthy(xa_gtrec_f_rigid_p(fv))) {
+    return xa_gtrec_err(
+      state,
+      al_cat("del on a record needs a declared key, got ", xa_gtyp_fmt_eval(kt, al_head(dyn), nullptr))
+    );
+  } else if (al_is_null(k)) {
+    return xa_gtrec_widen_map(fs, kt, al_sym("none"), dyn);
+  } else if (al_is_null(f) && al_truthy(xa_gtrec_f_rigid_p(fv))) {
+    return xa_gtrec_no_key(state, k, fs);
+  } else if (al_is_null(f)) {
+    return al_cons(t0, dyn);
+  } else if (al_truthy(xa_gtrec_f_rigid_p(fv)) && al_eq(al_nth(int64_t{1}, f), al_sym("has"))) {
+    return al_cons(xa_gtrec_mk(
+      xa_gtrec_field_put(fs, k, nullptr, al_nth(int64_t{2}, f), nullptr),
+      al_nth(int64_t{1}, fv),
+      al_nth(int64_t{2}, fv),
+      al_nth(int64_t{3}, fv)
+    ), dyn);
+  } else if (al_truthy(xa_gtrec_f_rigid_p(fv))) {
+    if (al_truthy(al_nth(int64_t{1}, f))) {
+      return xa_gtrec_err(state, al_cat("cannot delete required record key ", k));
+    } else {
+      return al_cons(xa_gtyp_resolve_eval(t0, al_head(dyn), nullptr), dyn);
+    }
+  } else {
+    return al_cons(xa_gtrec_mk(
+      xa_gtrec_field_del(fs, k, nullptr),
+      al_nth(int64_t{1}, fv),
+      al_nth(int64_t{2}, fv),
+      al_nth(int64_t{3}, fv)
+    ), dyn);
+  }
+}
+
+/// Singleton key types of a field list.
+[[nodiscard]] AlVal xa_gtrec_key_types(auto fields, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else {
+    return xa_gtrec_key_types(al_tail(fields), al_cons(xa_sym_mk(al_head(al_head(fields))), acc));
+  }
+}
+
+/// Types `(map-keys r)`: a closed record lists the closed union of its keys (marked inferred for a literal record,
+/// so the Wave-T12 open-dispatch rule applies under a catch-all); an open record lists `any`.
+[[nodiscard]] AlVal xa_gtrec_op_keys(auto fv, auto dyn) {
+  if (al_truthy(xa_gtrec_f_open(fv))) {
+    return al_cons(al_list("g", "list", al_list(nullptr)), dyn);
+  } else if (al_is_null(xa_gtrec_f_fields(fv))) {
+    return al_cons("nil", dyn);
+  } else {
+    return al_cons(al_list(
+      "g",
+      "list",
+      al_list(
+        xa_gtyp_mk_or_k(
+          xa_gtrec_key_types(xa_gtrec_f_fields(fv), nullptr),
+          al_if(al_truthy(xa_gtrec_f_rigid_p(fv)), [&]() { return nullptr; }, [&]() { return al_sym("inf"); })
+        )
+      )
+    ), dyn);
+  }
+}
+
+/// Merges two closed records' fields (Section 4.4): a key in one side keeps that side's field; in both with a
+/// required right field takes the right field; with an optional right field joins both value types and is
+/// required iff it is required in either input.
+[[nodiscard]] AlVal xa_gtrec_merge_closed(auto as, auto bs, auto dyn, auto acc) {
+  if (al_is_null(as) && al_is_null(bs)) {
+    return al_cons(al_reverse(acc), dyn);
+  } else if (al_is_null(bs) ||
+    ((!al_is_null(as)) && al_truthy(xa_rec_str_lt(al_head(al_head(as)), al_head(al_head(bs)))))) {
+    return xa_gtrec_merge_closed(al_tail(as), bs, dyn, al_cons(al_head(as), acc));
+  } else if (al_is_null(as) || al_truthy(xa_rec_str_lt(al_head(al_head(bs)), al_head(al_head(as))))) {
+    return xa_gtrec_merge_closed(as, al_tail(bs), dyn, al_cons(al_head(bs), acc));
+  } else if (al_truthy(al_nth(int64_t{1}, al_head(bs)))) {
+    return xa_gtrec_merge_closed(al_tail(as), al_tail(bs), dyn, al_cons(al_head(bs), acc));
+  } else {
+    const auto jr = xa_gtyp_join2_strict(
+      al_nth(int64_t{2}, al_head(as)),
+      al_nth(int64_t{2}, al_head(bs)),
+      dyn,
+      true
+    );
+    return xa_gtrec_merge_closed(
+      al_tail(as),
+      al_tail(bs),
+      al_tail(jr),
+      al_cons(al_list(al_head(al_head(as)), al_nth(int64_t{1}, al_head(as)), al_head(jr)), acc)
+    );
+  }
+}
+
+/// Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
+[[nodiscard]] AlVal xa_gtrec_op_merge(auto t1, auto t2, auto dyn) {
+  const auto d1 = xa_gtyp_deref(t1, al_head(dyn));
+  const auto d2 = xa_gtyp_deref(t2, al_head(dyn));
+  if (al_truthy(xa_gtrec_term_p(d1)) &&
+    al_truthy(xa_gtrec_term_p(d2)) &&
+    al_is_null(xa_gtrec_f_open(xa_gtrec_flat(d1, al_head(dyn)))) &&
+    al_is_null(xa_gtrec_f_open(xa_gtrec_flat(d2, al_head(dyn))))) {
+    const auto f1 = xa_gtrec_flat(d1, al_head(dyn));
+    const auto f2 = xa_gtrec_flat(d2, al_head(dyn));
+    const auto mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, nullptr);
+    return al_cons(xa_gtrec_mk(
+      al_head(mr),
+      nullptr,
+      nullptr,
+      al_if((al_truthy(xa_gtrec_f_rigid_p(f1)) && al_truthy(xa_gtrec_f_rigid_p(f2))), [&]() { return xa_gtrec_rigid(); }, [&]() { return xa_gtrec_lit(); })
+    ), al_tail(mr));
+  } else {
+    return xa_gtrec_merge_widen(d1, d2, dyn);
+  }
+}
+
+/// `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
+[[nodiscard]] AlVal xa_gtrec_merge_widen(auto d1, auto d2, auto dyn) {
+  if ((al_truthy(xa_gtrec_term_p(d1)) &&
+      al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d1, al_head(dyn))), al_head(dyn)))) ||
+    (al_truthy(xa_gtrec_term_p(d2)) &&
+      al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d2, al_head(dyn))), al_head(dyn))))) {
+    throw std::runtime_error(al_str("Type error: a record whose fields make a negative effect claim cannot widen to a map"));
+  } else {
+    return al_cons("map", dyn);
+  }
+}
+
+/// Type a unification variable binds to for actual `t1`: a closed literal record (inferred from `(map ':k v ...)`)
+/// widens to `(map sym V)` like the map literal it replaces, so generic code over keyword maps (`(pick (map ':a 1)
+/// (map ':b 2))`, a fold accumulator) keeps typing as before Wave-T15; declared records and negative claims stay.
+[[nodiscard]] AlVal xa_gtrec_bind_widen(auto t1, auto subst) {
+  if (al_is_null(xa_gtrec_term_p(t1))) {
+    return t1;
+  } else {
+    const auto fv = xa_gtrec_flat(t1, subst);
+    if (al_truthy(xa_gtrec_f_rigid_p(fv)) ||
+      al_truthy(xa_gtrec_f_open(fv)) ||
+      al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(fv), subst))) {
+      return t1;
+    } else {
+      const auto ct = xa_gtrec_common_type(xa_gtrec_f_fields(fv), subst, al_sym("none"));
+      return al_list(
+        "g",
+        "map",
+        al_list(
+          "sym",
+          al_if(al_eq(ct, al_sym("none")), [&]() { return nullptr; }, [&]() { return ct; })
+        )
+      );
+    }
+  }
+}
+
+/// Types a record operation site (`xa-gtrec-op-site-p`); returns `(type . dyn)`. The first `put` of a literal
+/// chain `(map ':k v ...)` starts a closed literal record.
+[[nodiscard]] AlVal xa_gtrec_op(auto hn, [[maybe_unused]] auto args_orig, auto arg_vals, auto state, auto dyn) {
+  const auto op = xa_gtrec_op_name(xa_bi_name(hn));
+  const auto t0 = xa_gtyp_deref(al_head(arg_vals), al_head(dyn));
+  if (al_equal(op, "merge")) {
+    return xa_gtrec_op_merge(al_nth(int64_t{0}, arg_vals), al_nth(int64_t{1}, arg_vals), dyn);
+  } else if (al_equal(op, "put") && al_is_null(xa_gtrec_term_p(t0))) {
+    return al_cons(xa_gtrec_mk(
+      al_list(
+        al_list(
+          xa_gtrec_key_lit(al_nth(int64_t{1}, arg_vals), al_head(dyn)),
+          true,
+          xa_gtyp_primary_type(al_nth(int64_t{2}, arg_vals), al_head(dyn))
+        )
+      ),
+      nullptr,
+      nullptr,
+      xa_gtrec_lit()
+    ), dyn);
+  } else {
+    const auto fv = xa_gtrec_flat(t0, al_head(dyn));
+    if (al_equal(op, "get")) {
+      return xa_gtrec_op_get(fv, al_nth(int64_t{1}, arg_vals), state, dyn);
+    } else if (al_equal(op, "get-or")) {
+      return xa_gtrec_op_get_or(
+        fv,
+        al_nth(int64_t{1}, arg_vals),
+        al_nth(int64_t{2}, arg_vals),
+        state,
+        dyn
+      );
+    } else if (al_equal(op, "has")) {
+      return al_cons("bool", dyn);
+    } else if (al_equal(op, "put")) {
+      return xa_gtrec_op_put(
+        t0,
+        fv,
+        al_nth(int64_t{1}, arg_vals),
+        al_nth(int64_t{2}, arg_vals),
+        state,
+        dyn
+      );
+    } else if (al_equal(op, "del")) {
+      return xa_gtrec_op_del(t0, fv, al_nth(int64_t{1}, arg_vals), state, dyn);
+    } else if (al_equal(op, "len")) {
+      return al_cons("i64", dyn);
+    } else {
+      return xa_gtrec_op_keys(fv, dyn);
+    }
+  }
+}
+
+/// `has` narrowing (Section 4.4.1): in the true branch of `(has r ':k)` on a local record `r`, an optional `:k`
+/// becomes required (tagged `'has`, so `del` may still drop it). Returns the narrowed type, or nil when nothing narrows.
+[[nodiscard]] AlVal xa_gtrec_narrow_has(auto cur, auto k, auto subst) {
+  const auto d = xa_gtyp_deref(cur, subst);
+  if (al_is_null(xa_gtrec_term_p(d))) {
+    return nullptr;
+  } else {
+    const auto fv = xa_gtrec_flat(d, subst);
+    const auto f = xa_gtrec_field(xa_gtrec_f_fields(fv), k);
+    if (al_is_null(f) || al_truthy(al_nth(int64_t{1}, f))) {
+      return nullptr;
+    } else {
+      return xa_gtrec_mk(
+        xa_gtrec_field_put(
+          xa_gtrec_f_fields(fv),
+          k,
+          al_sym("has"),
+          al_nth(int64_t{2}, f),
+          nullptr
+        ),
+        al_nth(int64_t{1}, fv),
+        al_nth(int64_t{2}, fv),
+        al_nth(int64_t{3}, fv)
+      );
+    }
+  }
+}
+
+/// Formats the fields of a record for diagnostics (`(:host str) (:timeout :opt i64)`).
+[[nodiscard]] AlVal xa_gtrec_fmt_fields(auto fields, auto subst, auto acc) {
+  if (al_is_null(fields)) {
+    return acc;
+  } else {
+    const auto f = al_head(fields);
+    const auto s = al_cat("(", al_cat(al_head(f), al_cat((al_truthy(al_nth(int64_t{1}, f)) ? " " : " :opt "), al_cat(xa_gtyp_fmt_eval(al_nth(int64_t{2}, f), subst, nullptr), ")"))));
+    return xa_gtrec_fmt_fields(
+      al_tail(fields),
+      subst,
+      al_if(al_equal(acc, ""), [&]() { return s; }, [&]() { return al_cat(acc, al_cat(" ", s)); })
+    );
+  }
+}
+
+/// Surface spelling of a record term (`(record (:host str) (:port i64) &open)`).
+[[nodiscard]] AlVal xa_gtrec_fmt(auto t0, auto subst) {
+  const auto fv = xa_gtrec_flat(t0, subst);
+  const auto body = xa_gtrec_fmt_fields(xa_gtrec_f_fields(fv), subst, "");
+  const auto tail = [&]() -> AlVal {
+    if (!al_is_null(xa_gtrec_f_row(fv))) {
+      return al_cat("&open ", xa_gtrec_row_name(xa_gtrec_f_row(fv)));
+    } else if (al_truthy(xa_gtrec_f_open(fv))) {
+      return "&open";
+    } else {
+      return "";
+    }
+  }();
+  return al_cat("(record", al_cat(al_if(al_equal(body, ""), [&]() { return ""; }, [&]() { return al_cat(" ", body); }), al_cat(al_if(al_equal(tail, ""), [&]() { return ""; }, [&]() { return al_cat(" ", tail); }), ")")));
+}
+
+/// First field type mismatch between paired actual/expected field types, as a `record key :k expects ...` message.
+[[nodiscard]] AlVal xa_gtrec_why_pairs(auto as, auto es, auto subst) {
+  if (al_is_null(as) || al_is_null(es)) {
+    return nullptr;
+  } else if (al_truthy(xa_rec_str_lt(al_head(al_head(as)), al_head(al_head(es))))) {
+    return xa_gtrec_why_pairs(al_tail(as), es, subst);
+  } else if (al_truthy(xa_rec_str_lt(al_head(al_head(es)), al_head(al_head(as))))) {
+    return xa_gtrec_why_pairs(as, al_tail(es), subst);
+  } else if (al_is_null(al_head(xa_gtyp_unify_loop(
+    al_list(al_cons(al_nth(int64_t{2}, al_head(as)), al_nth(int64_t{2}, al_head(es)))),
+    subst
+  )))) {
+    return al_or(
+      xa_gtrec_why(al_nth(int64_t{2}, al_head(as)), al_nth(int64_t{2}, al_head(es)), subst),
+      [&]() -> AlVal {
+        return al_cat("record key ", al_cat(al_head(al_head(es)), al_cat(" expects ", al_cat(xa_gtyp_fmt_eval(al_nth(int64_t{2}, al_head(es)), subst, nullptr), al_cat(", got ", xa_gtyp_fmt_eval(al_nth(int64_t{2}, al_head(as)), subst, nullptr))))));
+      }
+    );
+  } else {
+    return xa_gtrec_why_pairs(al_tail(as), al_tail(es), subst);
+  }
+}
+
+/// First required expected field missing from the actual, or an optional one an open actual cannot rule out.
+[[nodiscard]] AlVal xa_gtrec_why_missing(auto missing, auto a_open) {
+  if (al_is_null(missing)) {
+    return nullptr;
+  } else if (al_truthy(al_nth(int64_t{1}, al_head(missing)))) {
+    return al_cat("record is missing required key ", al_head(al_head(missing)));
+  } else if (al_truthy(a_open)) {
+    return al_cat("open record may hold key ", al_cat(al_head(al_head(missing)), " at another type"));
+  } else {
+    return xa_gtrec_why_missing(al_tail(missing), a_open);
+  }
+}
+
+/// First expected required key that is only optional in the actual.
+[[nodiscard]] AlVal xa_gtrec_why_optreq(auto as, auto es) {
+  if (al_is_null(as) || al_is_null(es)) {
+    return nullptr;
+  } else if (al_truthy(xa_rec_str_lt(al_head(al_head(as)), al_head(al_head(es))))) {
+    return xa_gtrec_why_optreq(al_tail(as), es);
+  } else if (al_truthy(xa_rec_str_lt(al_head(al_head(es)), al_head(al_head(as))))) {
+    return xa_gtrec_why_optreq(as, al_tail(es));
+  } else if (al_truthy(al_nth(int64_t{1}, al_head(es))) && al_is_null(al_nth(int64_t{1}, al_head(as)))) {
+    return al_cat("optional record key ", al_cat(al_head(al_head(as)), al_cat(" cannot satisfy required key ", al_head(al_head(es)))));
+  } else {
+    return xa_gtrec_why_optreq(al_tail(as), al_tail(es));
+  }
+}
+
+/// Explanation of why actual record `fa` does not fit expected record `fe`, or nil.
+[[nodiscard]] AlVal xa_gtrec_why_rr(auto fa, auto fe, auto subst) {
+  const auto c = xa_gtrec_cmp(
+    xa_gtrec_f_fields(fa),
+    xa_gtrec_f_fields(fe),
+    true,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto a_open = xa_gtrec_f_open(fa);
+  return al_or(
+    xa_gtrec_why_optreq(xa_gtrec_f_fields(fa), xa_gtrec_f_fields(fe)),
+    [&]() -> AlVal {
+      return al_or(
+        xa_gtrec_why_missing(al_nth(int64_t{3}, c), a_open),
+        [&]() -> AlVal {
+          return al_or(
+            al_if((al_is_null(xa_gtrec_f_open(fe)) && al_is_pair(al_nth(int64_t{2}, c))), [&]() { return al_cat("closed record does not accept key ", al_head(al_head(al_nth(int64_t{2}, c)))); }, [&]() { return nullptr; }),
+            [&]() -> AlVal {
+              return al_or(
+                al_if((al_is_null(xa_gtrec_f_open(fe)) && al_truthy(a_open)), [&]() { return al_cat("open record ", al_cat(xa_gtrec_fmt(xa_gtrec_of_flat(fa), subst), " does not fit a closed record")); }, [&]() { return nullptr; }),
+                [&]() -> AlVal {
+                  return al_or(
+                    [&]() -> AlVal {
+                      if (al_is_pair(xa_gtrec_f_row(fe)) &&
+                        al_equal(al_head(xa_gtrec_f_row(fe)), "tp") &&
+                        al_is_pair(al_nth(int64_t{2}, c))) {
+                        return al_cat("row ", al_cat(xa_gtrec_row_name(xa_gtrec_f_row(fe)), al_cat(" is rigid and absorbs no key; got ", al_head(al_head(al_nth(int64_t{2}, c))))));
+                      } else {
+                        return nullptr;
+                      }
+                    }(),
+                    [&]() -> AlVal {
+                      return al_or(
+                        xa_gtrec_why_neg_extra(al_nth(int64_t{2}, c), subst),
+                        [&]() -> AlVal {
+                          return xa_gtrec_why_pairs(xa_gtrec_f_fields(fa), xa_gtrec_f_fields(fe), subst);
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// First extra actual field owing a negative effect claim, which an open expected record or row would forget.
+[[nodiscard]] AlVal xa_gtrec_why_neg_extra(auto extra, auto subst) {
+  if (al_is_null(extra)) {
+    return nullptr;
+  } else if (al_truthy(xa_gtyp_eff_claim_neg_p(al_nth(int64_t{2}, al_head(extra)), subst))) {
+    return al_cat("record key ", al_cat(al_head(al_head(extra)), " carries a negative effect claim and cannot be forgotten by an open record or row"));
+  } else {
+    return xa_gtrec_why_neg_extra(al_tail(extra), subst);
+  }
+}
+
+/// Explanation of a record-related mismatch between an actual and an expected type (or nil when neither side is a
+/// record): missing / extra / optional keys, wrong field types, and maps that prove no record key.
+[[nodiscard]] AlVal xa_gtrec_why(auto ta, auto te, auto subst) {
+  const auto a = xa_gtyp_deref(ta, subst);
+  const auto e = xa_gtyp_deref(te, subst);
+  if (al_is_pair(e) &&
+    al_equal(al_head(e), "?") &&
+    al_truthy(xa_gtrec_term_p(xa_gtyp_deref(al_nth(int64_t{1}, e), subst)))) {
+    return xa_gtrec_why(a, al_nth(int64_t{1}, e), subst);
+  } else if (al_truthy(xa_gtrec_term_p(a)) && al_truthy(xa_gtrec_term_p(e))) {
+    return xa_gtrec_why_rr(xa_gtrec_flat(a, subst), xa_gtrec_flat(e, subst), subst);
+  } else if (al_truthy(xa_gtrec_term_p(e)) &&
+    al_is_pair(a) &&
+    (al_equal(al_head(a), "g") || al_equal(al_head(a), "m")) &&
+    al_equal(al_nth(int64_t{1}, a), "map")) {
+    return al_cat(xa_gtyp_fmt_eval(a, subst, nullptr), al_cat(" does not prove the keys of ", xa_gtrec_fmt(e, subst)));
+  } else if (al_truthy(xa_gtrec_term_p(a)) &&
+    al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(a, subst)), subst))) {
+    return al_cat("record ", al_cat(xa_gtrec_fmt(a, subst), " carries a negative effect claim and cannot widen to a map"));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Raises the precise record mismatch message for an actual/expected pair when one applies (prefixed by the
+/// checker's usual `Type error in <fn>:`), else returns nil so the caller raises its generic mismatch.
+[[nodiscard]] AlVal xa_gtrec_raise_why(auto state, auto ta, auto te, auto subst) {
+  const auto w = xa_gtrec_why(ta, te, subst);
+  if (al_is_null(w)) {
+    return nullptr;
+  } else {
+    return xa_gtrec_err(state, w);
+  }
+}
+
+/// Rebinds local `vnm` to its `has`-narrowed record type in `env` (unchanged when nothing narrows).
+[[nodiscard]] AlVal xa_gtrec_narrow_has_env(auto vnm, auto k, auto env, auto dyn) {
+  const auto hit = xa_avl_get(vnm, al_head(env));
+  if (al_is_null(hit)) {
+    return env;
+  } else {
+    const auto nt = xa_gtrec_narrow_has(al_tail(hit), k, al_head(dyn));
+    if (al_is_null(nt)) {
+      return env;
+    } else {
+      return xa_gtyp_env_put(vnm, nt, env);
+    }
+  }
+}
+
