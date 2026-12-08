@@ -399,6 +399,9 @@
            (or kern (not (broker-class-p (devgrantspec-dev-class g))))
            (or (not u) (and (fx= (fxand fl 12) 12) (fx= (fxand ops 48) 0)))
            (or (not u) (not (fx= k 2)) (fx= (fxand fl 16) 16))
+           (or (not (fx= (devgrantspec-match-kind g) 4))
+               (and (fx>= (devgrantspec-match-b g) 1)
+                    (fx<= (devgrantspec-match-a g) (fx- (MAXV) (devgrantspec-match-b g)))))
            (or (not (fx= k 0)) (and (page-p (devgrantspec-win-off g)) (page-p (devgrantspec-win-len g))
                                     (fx>= (devgrantspec-win-len g) 4096)
                                     (fx<= (devgrantspec-win-off g) (fx- (MAXV) (devgrantspec-win-len g)))))
@@ -406,6 +409,12 @@
            (or (not (fx= k 3)) (and (fx= dma-qual 1) (dma-window-ok g)
                                     (not (fx= (devgrantspec-dom-id g) (DOM-NIC-DRV)))))
            (or (not kern) (fx= (fxand fl 12) 12)))))
+
+  ;; Count kernel (dom_id = 1) device grant rows; v1 admits at most one NIC DMA mapping-authority row.
+  (def- kernel-grant-count ((gs (list DevGrantSpec)) (acc i64)) -> i64
+    (if (null gs)
+      acc
+      (kernel-grant-count (cdr gs) (if (fx= (devgrantspec-dom-id (car gs)) 1) (fx+ acc 1) acc))))
 
   ;; V9: PCI selectors pin a BDF with the present bit, a 24-bit class code (PCI-CLASS) or a 32-bit
   ;; vendor << 16 | device ID (PCI-ID).
@@ -440,7 +449,8 @@
                         (and (fx= (wdtclientspec-period-ms w) 500) (fx= (wdtclientspec-grace-ms w) 500))))
                (driver-wdt-ok (cdr ws) d)))))
 
-  ;; V5 rules of one broker row; the holder is the router (desktop) or os_init / the shell (other profiles).
+  ;; V5 rules of one broker row: consent-bound holders (TIME SET, INPUT, POWER) must be trusted and be the
+  ;; input router (desktop) or os_init / the shell (other profiles); untrusted TIME/RNG rows carry COARSE/UNTRUSTED.
   (def- broker-v5-ok ((b BrokerGrantSpec) (c VCtx)) -> bool
     (let ((d (brokergrantspec-dom-id b)) (k (brokergrantspec-broker b)) (ops (brokergrantspec-op-mask b))
           (fl (brokergrantspec-flags b)) (one (fx= (fxand (brokergrantspec-flags b) 1) 1))
@@ -450,12 +460,12 @@
          (or (and (fx= k 1) (in-p ops 1 3) (fx= fl 36))
              (and (fx= k 2) (fx= ops 1) (fx= fl 4) (in-p (brokergrantspec-quota b) 1 1048576))))
         ((fx= k 1) (and (within-p ops 7) (within-p fl 37)
-                        (or (fx= (fxand ops 4) 0) (and one (fx= d (if desk 14 2))))
+                        (or (fx= (fxand ops 4) 0) (and (not untr) one (fx= d (if desk 14 2))))
                         (or (not untr) (fx= (fxand fl 36) 36))))
         ((fx= k 2) (and (fx= ops 1) (within-p fl 4) (or (not untr) (fx= fl 4))))
-        ((fx= k 3) (and (within-p ops 3) (within-p fl 1) (fx= d (if desk 14 (vctx-shell c)))
+        ((fx= k 3) (and (not untr) (within-p ops 3) (within-p fl 1) (fx= d (if desk 14 (vctx-shell c)))
                         (or (fx= (fxand ops 2) 0) one)))
-        ((fx= k 4) (and (within-p ops 3) (fx= fl 1) (fx= d (if desk 14 2))))
+        ((fx= k 4) (and (not untr) (within-p ops 3) (fx= fl 1) (fx= d (if desk 14 2))))
         (t nil))))
 
   ;; Broker rule codes: 1 V1 ranges, 2 V2 domain, 3 V4 driver exclusivity, 4 V5 rules, 5 os_init only (no AOSP1).
@@ -472,27 +482,103 @@
   (def- brokers-ok ((bs (list BrokerGrantSpec)) (rule i64) (c VCtx)) -> bool
     (or (null bs) (and (broker-rule-ok (car bs) rule c) (brokers-ok (cdr bs) rule c))))
 
-  ;; V6: one time row alone: AUTH rows carry an operator, a host, a dialect (Roughtime) and a non-zero key.
+  ;; Lowercase ASCII byte (A..Z -> a..z).
+  (def- ascii-lower ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; True iff byte b is an ASCII letter (A..Z, a..z).
+  (def- ascii-alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True iff byte b is an ASCII decimal digit (0..9).
+  (def- ascii-digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True iff s is a canonical dotted-quad IPv4 literal (four 0..255 octets, no leading zeros).
+  (def- ipv4-lit-p ((s str)) -> bool (ipv4-lit-loop s 0 (len s) 0 0 0))
+
+  ;; Scan loop of ipv4-lit-p over bytes 0..n tracking completed octets, current octet value and digit count.
+  (def- ipv4-lit-loop ((s str) (i i64) (n i64) (oct i64) (acc i64) (nd i64)) -> bool
+    (if (fx>= i n)
+      (and (fx= oct 3) (fx> nd 0))
+      (let ((c (byte s i)))
+        (cond ((ascii-digit-p c)
+               (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+                 (and (not (and (fx> nd 0) (fx= acc 0))) (fx<= nv 255)
+                      (ipv4-lit-loop s (fx+ i 1) n oct nv (fx+ nd 1)))))
+              ((and (fx= c 46) (fx> nd 0) (fx< oct 3))
+               (ipv4-lit-loop s (fx+ i 1) n (fx+ oct 1) 0 0))
+              (t nil)))))
+
+  ;; True iff final DNS label s[lo..hi) is neither all digits nor 0x-prefixed (Section 5.1 host grammar).
+  (def- dns-final-label-ok ((s str) (lo i64) (hi i64) (all-dig bool)) -> bool
+    (and (not all-dig)
+         (not (and (fx>= (fx- hi lo) 2) (fx= (byte s lo) 48) (fx= (ascii-lower (byte s (fx+ lo 1))) 120)))))
+
+  ;; Scan loop of auth-host-ok over LDH DNS labels in s[0..n): 1..63 B labels, no leading/trailing hyphens.
+  (def- dns-host-loop ((s str) (i i64) (n i64) (lstart i64) (all-dig bool)) -> bool
+    (if (fx>= i n)
+      (let ((ll (fx- n lstart)))
+        (and (in-p ll 1 63) (not (fx= (byte s (fx- n 1)) 45)) (dns-final-label-ok s lstart n all-dig)))
+      (let ((c (byte s i)))
+        (cond ((fx= c 46)
+               (let ((ll (fx- i lstart)))
+                 (and (in-p ll 1 63) (not (fx= (byte s (fx- i 1)) 45))
+                      (dns-host-loop s (fx+ i 1) n (fx+ i 1) t))))
+              ((or (ascii-alpha-p c) (ascii-digit-p c) (fx= c 45))
+               (and (not (and (fx= i lstart) (fx= c 45)))
+                    (dns-host-loop s (fx+ i 1) n lstart (and all-dig (ascii-digit-p c)))))
+              (t nil)))))
+
+  ;; True iff h is a valid AUTH time-source host: canonical IPv4 literal or LDH DNS name with at most one trailing dot.
+  (def- auth-host-ok ((h str)) -> bool
+    (let ((l (len h)))
+      (and (fx> l 0)
+           (or (ipv4-lit-p h)
+               (let ((n (if (fx= (byte h (fx- l 1)) 46) (fx- l 1) l)))
+                 (and (in-p n 1 253) (dns-host-loop h 0 n 0 t)))))))
+
+  ;; Copy loop of norm-host over bytes 0..n.
+  (def- norm-host-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (norm-host-loop h (fx+ i 1) n (strbuf-push-byte! sb (ascii-lower (byte h i))))))
+
+  ;; Canonical DNS hostname for V6 operator independence: ASCII lowercase without a trailing root dot.
+  (def- norm-host ((h str)) -> str
+    (let* ((l (len h)) (n (if (and (fx> l 0) (fx= (byte h (fx- l 1)) 46)) (fx- l 1) l)))
+      (norm-host-loop h 0 n (strbuf-new (fx+ n 1)))))
+
+  ;; Section 5.2 source classes: RTC is UNAUTH (<= 1), network sources (NTS, Roughtime) are AUTH only (3),
+  ;; HOST-CLOCK is at most HOST-TRUSTED (2) and BUILD-FLOOR is quality 0.
+  (def- time-kind-quality-ok ((k i64) (q i64)) -> bool
+    (cond ((fx= k 1) (fx<= q 1))
+          ((or (fx= k 2) (fx= k 3)) (fx= q 3))
+          ((fx= k 4) (fx<= q 2))
+          (t (fx= q 0))))
+
+  ;; V6: one time row alone: AUTH rows (NTS/Roughtime, quality 3 only) carry an operator, valid host, port >= 1,
+  ;; dialect (Roughtime) and non-zero key; RTC is quality <= 1, HOST-CLOCK <= 2, and BUILD-FLOOR 0.
   (def- time-v6-ok ((x TimeSourceSpec)) -> bool
     (let ((k (timesourcespec-kind x)) (auth (fx= (timesourcespec-quality-cap x) 3)))
       (and (if auth
              (and (or (fx= k 2) (fx= k 3)) (fx>= (timesourcespec-operator x) 1)
-                  (not (zero-bytes-p (timesourcespec-pubkey x))) (fx> (len (timesourcespec-host x)) 0))
+                  (not (zero-bytes-p (timesourcespec-pubkey x))) (auth-host-ok (timesourcespec-host x))
+                  (fx>= (timesourcespec-port x) 1))
              (and (fx= (timesourcespec-operator x) 0) (zero-bytes-p (timesourcespec-pubkey x))))
            (if (fx= k 3) (fx> (timesourcespec-dialect x) 0) (fx= (timesourcespec-dialect x) 0))
            (or (fx= k 2) (fx= k 3)
                (and (fx= (len (timesourcespec-host x)) 0) (fx= (timesourcespec-port x) 0)
                     (fx= (timesourcespec-dialect x) 0)))
-           (or (not (fx= k 5)) (fx= (timesourcespec-quality-cap x) 0)))))
+           (time-kind-quality-ok k (timesourcespec-quality-cap x)))))
 
-  ;; V6: x and every later AUTH row of another operator have distinct keys and hosts.
+  ;; V6: x and every later AUTH row of another operator have distinct keys and canonical hosts.
   (def- operator-pair-loop ((x TimeSourceSpec) (ys (list TimeSourceSpec))) -> bool
     (or (null ys)
         (let ((y (car ys)))
           (and (or (not (fx= (timesourcespec-quality-cap x) 3)) (not (fx= (timesourcespec-quality-cap y) 3))
                    (fx= (timesourcespec-operator x) (timesourcespec-operator y))
                    (and (not (equal (timesourcespec-pubkey x) (timesourcespec-pubkey y)))
-                        (not (equal (timesourcespec-host x) (timesourcespec-host y)))))
+                        (not (equal (norm-host (timesourcespec-host x)) (norm-host (timesourcespec-host y))))))
                (operator-pair-loop x (cdr ys))))))
 
   ;; Time rule codes: 1 V1 ranges, 2 V6 row rules, 3 V6 operator pairs.
@@ -559,6 +645,7 @@
            (or (fx= (storepartspec-wp-lo x) (storepartspec-wp-hi x)) (fx<= (fx+ off sz) (storepartspec-wp-lo x))
                (fx>= off (storepartspec-wp-hi x)))
            (eq raw (fx= (storepartspec-grant-id x) 0))
+           (if raw (fx= (storepartspec-nsid x) 0) (fx>= (storepartspec-nsid x) 1))
            (or (not raw) (and (fx>= eb 4096) (fx<= (fx/ sz eb) 16384)))
            (evidence-ok x)
            (or (not (fx= role 1)) (not (zero-bytes-p (storepartspec-media-id x))))
@@ -572,12 +659,24 @@
             ((fx= role 3) (and raw (in-p a 1 16384) (in-p b 1 16384) (fx<= (fx* a b) blocks)))
             (t (and (fx= a 0) (fx= b 0))))))
 
-  ;; The identity of a partition's medium as the rows name it: an NVMe namespace by its controller grant and
-  ;; nsid (whatever media id the row claims), a raw-flash chip by its media id.
-  (def- medium-key ((x StorePartSpec)) -> str
+  ;; The identity of a partition's medium as the rows name it: an NVMe namespace by its physical controller and
+  ;; nsid (whatever media id or grant row it names), a raw-flash chip by its media id.
+  (def- medium-key ((gs (list DevGrantSpec)) (x StorePartSpec)) -> str
     (if (fx= (storepartspec-dom-id x) 1)
       (cat "raw:" (storepartspec-media-id x))
-      (cat (str (storepartspec-dom-id x)) ":" (str (storepartspec-grant-id x)) ":" (str (storepartspec-nsid x)))))
+      (cat (ctl-key gs (storepartspec-dom-id x) (storepartspec-grant-id x)) ":" (str (storepartspec-nsid x)))))
+
+  ;; Physical controller identity named by a non-kernel partition's grant row: PCI BDF across all grant rows
+  ;; (MMIO/IRQ/DMA) for PCI selectors, or selector kind/string/bounds otherwise (missing grants fall back to IDs).
+  (def- ctl-key ((gs (list DevGrantSpec)) (d i64) (gid i64)) -> str
+    (cond ((null gs) (cat "grant:" (str d) ":" (str gid)))
+          ((and (fx= (devgrantspec-dom-id (car gs)) d) (fx= (devgrantspec-grant-id (car gs)) gid))
+           (let* ((g (car gs)) (mk (devgrantspec-match-kind g)))
+             (if (fx<= mk 1)
+               (cat "pci:" (str (devgrantspec-match-b g)))
+               (cat "sel:" (str mk) ":" (str (len (devgrantspec-match-str g))) ":" (devgrantspec-match-str g) ":"
+                    (str (devgrantspec-match-a g)) ":" (str (devgrantspec-match-b g))))))
+          (t (ctl-key (cdr gs) d gid))))
 
   ;; True iff the extent of x avoids the (possibly empty) write-protected range of y.
   (def- outside-wp-p ((x StorePartSpec) (y StorePartSpec)) -> bool
@@ -585,24 +684,29 @@
         (fx<= (fx+ (storepartspec-offset x) (storepartspec-size x)) (storepartspec-wp-lo y))
         (fx>= (storepartspec-offset x) (storepartspec-wp-hi y))))
 
-  ;; x and every later partition on one medium: disjoint extents, each outside the other's write-protected
-  ;; range, at most one store and one HAL-RESERVED.
-  (def- part-pair-loop ((x StorePartSpec) (ys (list StorePartSpec))) -> bool
+  ;; x and every later partition: at most one store per physical NVMe controller across all grant rows, and on
+  ;; one medium disjoint extents, each outside the other's write-protected range, at most one store and one HAL-RESERVED.
+  (def- part-pair-loop ((gs (list DevGrantSpec)) (x StorePartSpec) (ys (list StorePartSpec))) -> bool
     (or (null ys)
         (let ((y (car ys)))
-          (and (or (not (equal (medium-key x) (medium-key y)))
+          (and (not (and (not (fx= (storepartspec-dom-id x) 1)) (not (fx= (storepartspec-dom-id y) 1))
+                         (equal (ctl-key gs (storepartspec-dom-id x) (storepartspec-grant-id x))
+                                (ctl-key gs (storepartspec-dom-id y) (storepartspec-grant-id y)))
+                         (fx= (storepartspec-role x) 1) (fx= (storepartspec-role y) 1)))
+               (or (not (equal (medium-key gs x) (medium-key gs y)))
                    (and (equal (storepartspec-media-id x) (storepartspec-media-id y))
                         (or (fx<= (fx+ (storepartspec-offset x) (storepartspec-size x)) (storepartspec-offset y))
                             (fx<= (fx+ (storepartspec-offset y) (storepartspec-size y)) (storepartspec-offset x)))
                         (outside-wp-p x y) (outside-wp-p y x)
                         (not (and (fx= (storepartspec-role x) 1) (fx= (storepartspec-role y) 1)))
                         (not (and (fx= (storepartspec-role x) 3) (fx= (storepartspec-role y) 3)))))
-               (part-pair-loop x (cdr ys))))))
+               (part-pair-loop gs x (cdr ys))))))
 
   ;; True iff some partition of medium key is a store row.
-  (def- store-on-p ((ys (list StorePartSpec)) (key str)) -> bool
+  (def- store-on-p ((gs (list DevGrantSpec)) (ys (list StorePartSpec)) (key str)) -> bool
     (and (not (null ys))
-         (or (and (fx= (storepartspec-role (car ys)) 1) (equal (medium-key (car ys)) key)) (store-on-p (cdr ys) key))))
+         (or (and (fx= (storepartspec-role (car ys)) 1) (equal (medium-key gs (car ys)) key))
+             (store-on-p gs (cdr ys) key))))
 
   ;; Partition rule codes: 1 V1 ranges, 2 V2 domain, 3 V7 row rules and a controller grant for non-kernel
   ;; partitions, 4 V7 pairs, 5 kernel only (no AOSP1).
@@ -615,9 +719,10 @@
                                         (or (fx= (storepartspec-dom-id x) 1)
                                             (grant-exists-p (halprofile-grants (vctx-p c)) (storepartspec-dom-id x)
                                                             (storepartspec-grant-id x) 1))))
-                     ((fx= rule 4) (and (part-pair-loop x (cdr xs))
-                                        (or (not (fx= (storepartspec-role x) 3))
-                                            (store-on-p (halprofile-parts (vctx-p c)) (medium-key x)))))
+                     ((fx= rule 4) (let ((gs (halprofile-grants (vctx-p c))))
+                                     (and (part-pair-loop gs x (cdr xs))
+                                          (or (not (fx= (storepartspec-role x) 3))
+                                              (store-on-p gs (halprofile-parts (vctx-p c)) (medium-key gs x))))))
                      (t (fx= (storepartspec-dom-id x) 1)))
                (parts-ok (cdr xs) rule c)))))
 
@@ -744,6 +849,7 @@
   (def- validate-v3 ((c VCtx)) -> (res/Result bool str)
     (let ((gs (halprofile-grants (vctx-p c))))
       (cond ((not (grants-ok gs 3 c)) (bad "V3 device grant violates its kind, class, trust or window rules"))
+            ((fx> (kernel-grant-count gs 0) 1) (bad "V3 at most one kernel NIC DMA mapping-authority row is admitted in v1"))
             ((not (grants-ok gs 4 c)) (bad "V9 PCI grant lacks a present-bit BDF selector"))
             ((not (bind-loop gs (map))) (bad "V9 grants of one dom_id and selector name different instances"))
             ((not (grants-ok gs 5 c)) (bad "V10 ONESHOT set on a boot device grant"))
