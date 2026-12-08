@@ -307,7 +307,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **74** Lean 4 proof files prove **6,295 public / 7,552 total theorems** with **`0 sorry`** and **`0 axiom`**. Totals include private helpers. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto-lean`, `make verify-crypto`, `make verify-mvc`, `make verify-wave6`, and `make verify-wave7`:
+Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **76** Lean 4 proof files prove **6,426 public / 7,710 total theorems** with **`0 sorry`** and **`0 axiom`**. Totals include private helpers. `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto-lean`, `make verify-crypto`, `make verify-mvc`, `make verify-wave6`, and `make verify-wave7`:
 
 | Subsystem | Directory / Files | Files | Public Theorems | Total Theorems | Make Target / Notes |
 |---|---|---:|---:|---:|---|
@@ -318,12 +318,12 @@ Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures
 | **AlienWeb Safety** | [`bench/verify/web/`](../bench/verify/web/) (`AlienWebSafety.lean`, `AlienWebWave6Safety.lean`, `AlienWebWave7Safety.lean`) | 3 | 582 | 738 | `make test-web`, `make verify-wave6`, `make verify-wave7` |
 | **Alien-ML** | [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`) | 3 | 143 | 143 | `make verify-ml` (also run by `make verify`) |
 | **AlienMVC Safety** | [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) | 1 | 143 | 143 | `make verify-mvc` (also run by `make verify`) |
-| **AlienDB Safety** | [`bench/verify/db/AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean) | 1 | 356 | 510 | `run_verify.aln --verify-acr-file` (+ 10 extracted contracts via `--verify`) |
+| **AlienDB Safety & Extracted Code** | [`bench/verify/db/`](../bench/verify/db/) (`AlienDbSafety.lean`, `AlienDbExtracted.lean`, `AlienDbExtractedProof.lean`) | 3 | 487 | 668 | `make verify-db` (`AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 30 public / 57 total + `AlienDbExtracted.lean` 101 prelude + `check-db-extraction.aln` 0-drift gate) |
 | **AlienDW Optimizer & GPU Layout** | [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) | 1 | 143 | 149 | `run_verify.aln --verify-acr-file` (143 `#print axioms`-audited) |
 | **AlienOS Layer-0 Microkernel** | [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`) | 6 | 215 | 389 | `make verify-os` (see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md)) |
 | **AlienOS Extracted Code & SMP** | [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`) | 3 | 178 | 178 | `make verify-os-extract` (see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md)) |
 | **AlienPrivacy** | [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`) | 3 | 170 | 196 | `run_verify.aln --verify-acr-file` (see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)) |
-| **Total** | `bench/verify/**/*.lean` | **74** | **6,295** | **7,552** | **`0 sorry`, `0 axiom`** |
+| **Total** | `bench/verify/**/*.lean` | **76** | **6,426** | **7,710** | **`0 sorry`, `0 axiom`** |
 
 **Wave 7 web proofs.** [`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) covers BREACH-aware compression and conditional responses, GCRA rate limits, bounded S3-FIFO cache eviction and canonical cache keys, and OpenAPI secret exclusion. The cache invariant is proved by induction over get, put and namespace purge, including the states left by a busy put. These are proofs about the logical models, not runtime allocation or actor mailboxes. `make verify-wave7` checks the pinned model prefix, required theorem names, the generated vectors (included in the public count), and every public theorem's axiom report.
 
