@@ -49,14 +49,16 @@ Every documentation agent must follow these rules and **update this guide whenev
 
 ## 3. Formatting, Scannability & Mobile-First Markdown
 
-- **One metric or fact per bullet line:**
-  - Break multi-metric sentences packed with commas, semicolons, or parentheticals onto separate bullets or sub-bullets (target `<= 150` visible characters per bullet line).
+- **Never combine multiple results in one sentence (strict 1 result per line):**
+  - Whenever a sentence contains 2 or more distinct benchmark results, speedups, binary/memory footprints, or verification/test counts (even within the same category, such as BF16 vs FP32 vs W8A16 vs W4A16, iOS vs Android, or proofs vs fuzz trials), break each result onto its own bullet or sub-bullet (one result per line; target `<= 150` visible characters per bullet line).
+  - Applies equally to hand-written bullets AND auto-generated `<!-- BENCH:HIGHLIGHTS_* -->` blocks.
   - *Avoid:* `474.6k req/s JSON API (2.21x Go, 3.66x Node), 574.8k RPC/s (4.1% faster than C, 1.17x Go), and 110.4k pages/s escaped SSR (1.23x C, 18.0x Go).`
+  - *Avoid:* `0.18 ms iOS / 0.30 ms Android touch-to-frame (45x / 28x under 8.33 ms).`
   - *Prefer:*
     - `**474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)`
     - `**574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)`
     - `**110.4k pages/s** escaped SSR (**1.23x** C, **18.0x** Go)`
-- **Keep unrelated topics in separate bullets:** Never combine orthogonal claims (such as HTTP/1.1 throughput and static binary size) into one bullet.
+- **Keep unrelated topics in separate bullets:** Never combine orthogonal claims (such as HTTP/1.1 throughput and static binary size, or a Wasm footprint and a Lean theorem count) into one bullet.
 - **Zero Markdown tables in `README.md`:**
   - GitHub strips custom CSS, so wide tables force horizontal scrolling on phones. Use nested bullets even inside `<details>` in `README.md` (enforced mechanically by `[README-TABLE]`).
   - In `docs/*.md`, keep visible tables to at most 3 narrow columns; wrap dense 5+ column numeric matrices inside `<details>` directly beneath responsive `width="390"` Light/Dark SVG charts.
