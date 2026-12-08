@@ -19,6 +19,9 @@
 (import browser.aml_ast :as ast)
 (import browser.layout :as lay)
 (import browser.paint :as pt)
+(import browser.paint_fx :as fx)
+(import browser.glyph_atlas :as ga)
+(import browser.web_engine :as we)
 (import browser.session :as sess)
 (import browser.css_parse :as css)
 (import browser.js_vm :as js)
@@ -764,6 +767,95 @@
                    "r116-site-pool-key-distinct-partitions-never-share-an-http-pool" p)))
     p))
 
+;; Group 17: paint_fx / glyph_atlas buffer & radius bounds + layout.aln grid gap/cols safety + web_engine grid/table/css.
+(def test-v8-bounds-and-layout ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. paint_fx fill-rrect-buf! with rad=6 and height=2 must clamp rad instead of trapping OOB.
+         ((rb0 !u8-vec) (r/buf-make 40 20))
+         (rrv (fx/build-rrect-spans 20 6 4278190335))
+         ((rb1 !u8-vec) (fx/fill-rrect-buf! rb0 40 20 (r/clip-rect 0 0 40 20) rrv 0 0 20 2 6 4278190335))
+         (p (check (= (u8-vec-len rb1) 3200) "v8-paint-fx-rrect-clamps-oversized-rad-no-oob" p0))
+         ;; 2. paint_fx & glyph_atlas reject undersized buffers cleanly without OOB.
+         ((sb0 !u8-vec) (u8-vec-make 16 0))
+         ((sb1 !u8-vec) (fx/fill-rect-buf! sb0 100 100 (r/clip-rect 0 0 100 100) 0 0 50 50 4294967295))
+         ((sb2 !u8-vec) (ga/draw-text-fast-buf! sb1 100 100 (r/clip-rect 0 0 100 100) (ga/make-glyph3x5-lut) "HI" 4 4 2 4294967295))
+         (p (check (= (u8-vec-len sb2) 16) "v8-paint-fx-and-glyph-atlas-guard-undersized-buf" p))
+         ;; 3. layout.aln NK-GRID with negative gap=-3840 and huge PK-COLS-SPEC must not divide by zero or overflow.
+         (gst (ast/make-computedstyle -1 -1 -1 -1 -1 -1 0 0 0 0 0 0 0 0 0 255 0 -3840 0 0 256 255 0 0 0))
+         (gnd (ast/make-amlnode (ast/NK-GRID) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil nil))
+         (gdoc (ast/make-amldoc 1 (ast/make-amlmeta "" "en" "") (ast/empty-cap-manifest) (vec gst) gnd nil 0))
+         (glb (lay/layout-aml-doc gdoc (lay/default-layout-env 640 360)))
+         (p (check (>= (lay/rectq4-h (lay/layoutbox-rect glb)) 0) "v8-layout-grid-negative-gap-no-div0" p))
+         ;; 4. web_engine grid auto-fill minmax(1px, 1fr) caps columns to 24 (second item x > 50 at vw=2000).
+         (ghtml "<div style=\"display:grid;grid-template-columns:repeat(auto-fill,minmax(1px,1fr))\"><div>a</div><div>b</div></div>")
+         (gpg (we/web-load-page "https://example.com/" ghtml 2000 600 nil nil nil nil nil nil nil lims))
+         (gbs (we/webpage-boxes gpg))
+         (p (check (and (>= (len gbs) 2) (> (we/webbox-x (at gbs 1)) 50)) "v8-web-engine-grid-autofill-cols-capped-24" p))
+         ;; 5. CSS hsl() rejects non-numeric args, normalizes extreme negative hue, clamps S/L; repeat(-5) clamps to 1.
+         (p (check (and (= (css/css-color-rgba "hsl(foo, bar, baz)") -1)
+                        (= (css/css-color-rgba "hsl(-10000, 50%, 50%)") (css/css-color-rgba "hsl(80, 50%, 50%)"))
+                        (= (css/css-color-rgba "hsl(0, -100%, 50%)") (css/css-color-rgba "hsl(0, 0%, 50%)"))
+                        (= (car (css/css-grid-template "repeat(-5, 1fr)")) 1))
+                   "v8-css-hsl-validation-and-repeat-negative-guard" p))
+         ;; 6. CSS var() resolves multiple var() occurrences and inline var() without breaking cycles/length caps.
+         (vmap (map "--a" "10px" "--b" "20px" "--cyc" "var(--cyc) var(--cyc)"))
+         (p (check (and (equal (css/css-resolve-var "var(--a) var(--b)" vmap) "10px 20px")
+                        (equal (css/css-resolve-var "1px solid var(--a)" vmap) "1px solid 10px")
+                        (<= (len (css/css-resolve-var "var(--cyc)" vmap)) 4096))
+                   "v8-css-resolve-var-multi-and-cycle-bounded" p))
+         ;; 7. legacy-decode-entities handles > U+10FFFF and leading-zero numeric entities per WHATWG HTML5.
+         (fffd (lh/legacy-decode-entities "&#xFFFFFF;"))
+         (p (check (and (equal (lh/legacy-decode-entities "&#xFFFFFFFF;") fffd)
+                        (equal (lh/legacy-decode-entities "&#000000000065;") "A")
+                        (equal (lh/legacy-decode-entities "&#x12ZZ;") "&#x12ZZ;"))
+                   "v8-legacy-entities-overflow-and-leading-zeros" p)))
+    p))
+
+;; Group 18: JS-VM & forgiving runner heap/limit enforcement, unclosed blocks, setAttribute case, try/return/finally,
+;; dot-only ToNumber, and snapshot restore hardening.
+(def test-v8-js-hardening ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (dom0 (map "b" (js/make-jsdomnode "b" "button" "ok" (map) nil)))
+         (wr (jc/js-install-builtins (js/js-realm-new-web dom0)))
+         ;; 1. replaceAll > 64 KiB returns uncatchable ERR_LIMIT bypassing try/catch.
+         (r-rep (js/js-exec-source "var s = 'a'.repeat(4000); var r = 'b'.repeat(4000); try { s.replaceAll('a', r); } catch (e) { 1; }" wr lims))
+         (p (check (err-with? r-rep "ERR_LIMIT:") "v8-js-replaceall-cap-uncatchable-err-limit" p0))
+         ;; 2. JSON.parse charges deep nested string heap bytes (4 x 20KB > 100KB heap).
+         (r-jp (js/js-exec-source "var j = '{\"a\":\"' + 'x'.repeat(20000) + '\"}'; var o1 = JSON.parse(j); var o2 = JSON.parse(j); var o3 = JSON.parse(j); var o4 = JSON.parse(j); o4.a.length;" wr lims))
+         (p (check (match r-jp ((res/Ok pr) (> (js/jsrealm-heap-bytes (cdr pr)) 120000)) (_ nil))
+                   "v8-js-json-parse-deep-heap-accounting" p))
+         ;; 3. el.onclick assignment meters DOM mutations, heap bytes, and enforces 64 KiB cap.
+         (r-oc (js/js-exec-source "var e = document.getElementById('b'); var big = 'x'.repeat(50000); e.onclick = big; e.onclick = big;" wr lims))
+         (p (check (match r-oc ((res/Ok pr) (and (= (js/jsrealm-dom-mutations (cdr pr)) 2) (> (js/jsrealm-heap-bytes (cdr pr)) 140000))) (_ nil))
+                   "v8-js-onclick-metered-heap-and-mutations" p))
+         ;; 4. Unclosed '{' in function, arrow, if, and while fails closed with SyntaxError.
+         (p (check (and (err-with? (js/js-exec-source "function f() { return 1" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "var g = () => { return 1" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "while (0) {" wr lims) "SyntaxError: unterminated '{'")
+                        (err-with? (js/js-exec-source "if (0) {" wr lims) "SyntaxError: unterminated '{'"))
+                   "v8-js-unclosed-braces-rejected" p))
+         ;; 5. setAttribute lowercases allowed attribute names; empty style property rejected; '.' ToNumber is NaN.
+         (r-sa (js/js-exec-source "var e = document.getElementById('b'); e.setAttribute('CLASS', 'hi'); e.getAttribute('class');" wr lims))
+         (r-dot (js/js-exec-source "var y = 0; y -= '.'; y;" wr lims))
+         (r-st (js/js-exec-source "var e = document.getElementById('b'); e.style.123 = 'red';" wr lims))
+         (p (check (and (match r-sa ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "hi")) (_ nil))
+                        (match r-dot ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "NaN")) (_ nil))
+                        (err-with? r-st "SyntaxError: expected style property name"))
+                   "v8-js-setattr-case-style-guard-and-dot-nan" p))
+         ;; 6. try { return 1; } finally { x = 2; } executes finally before returning.
+         (r-fin (js/js-exec-source "var x = 0; function f() { try { return 1; } finally { x = 2; } } var r = f(); r * 10 + x;" wr lims))
+         (p (check (match r-fin ((res/Ok pr) (equal (js/js-val-to-str (car pr)) "12")) (_ nil))
+                   "v8-js-try-return-runs-finally" p))
+         ;; 7. Forgiving runner handles trailing `for`, template trailing backslash, and malformed snapshot keys safely.
+         (rf1 (jc/js-exec-forgiving "for" wr lims))
+         (rf2 (jc/js-exec-forgiving "var x = `abc\\`; var y = 1;" wr lims))
+         (rsn (jc/js-realm-restore dom0 (map "l:abc:b:click" "1" "v: web" "false" "v:ok" "7") lims))
+         (p (check (and (= (at rf1 1) 0) (= (at rf2 1) 1)
+                        (equal (js/js-val-to-str (get-or (js/jsrealm-vars rsn) "ok" (js/JUndef))) "7")
+                        (equal (js/js-val-to-str (get-or (js/jsrealm-vars rsn) " web" (js/JUndef))) "true"))
+                   "v8-js-forgiving-for-eof-tpl-escape-and-snapshot-safety" p)))
+    p))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-css 0))
@@ -780,7 +872,8 @@
          (p12 (test-r73-css-ff p11))
          (p13 (test-r75-paint p12))
          (p14 (test-r75-js-f64 p13))
-         (p16 (test-r116-pool-keys (test-r116-bipc p14))))
-    (if (< p16 0)
+         (p16 (test-r116-pool-keys (test-r116-bipc p14)))
+         (p18 (test-v8-js-hardening (test-v8-bounds-and-layout p16))))
+    (if (< p18 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p16) "/" (str p16) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p18) "/" (str p18) " regression checks PASSED\n")) 0))))

@@ -460,16 +460,22 @@
           (apply-decls (make-sty (sty-s st) (put (sty-vars st) p (css/cssdecl-val d)) (sty-href st) (sty-click st)) (cdr ds) vw)
           (apply-decls (apply-decl st p (css/css-resolve-var (css/cssdecl-val d) (sty-vars st)) vw) (cdr ds) vw)))))
 
-  ;; Candidate rules for an element from the selector bucket index (universal, tag, id and class buckets).
+  ;; Candidate rules for an element from the selector bucket index (universal, tag, id and deduplicated class buckets).
   (def- candidates ((env Env) (tg str) (idv str) (cls (list str))) -> (list css/CompiledRule)
     (let* ((b (env-buckets env))
            (c0 (append (get-or b "*" nil) (get-or b (cat "t:" tg) nil)))
            (c1 (if (equal idv "") c0 (append c0 (get-or b (cat "#" idv) nil)))))
-      (cls-cands b cls c1)))
+      (cls-cands b cls (map) c1)))
 
-  ;; Append the class buckets of each class.
-  (def- cls-cands ((b (map str (list css/CompiledRule))) (cls (list str)) (acc (list css/CompiledRule))) -> (list css/CompiledRule)
-    (if (null cls) acc (cls-cands b (cdr cls) (append acc (get-or b (cat "." (car cls)) nil)))))
+  ;; Append the class buckets of each distinct class (deduplicated to prevent repeated-class rule blowup).
+  (def- cls-cands ((b (map str (list css/CompiledRule))) (cls (list str)) (seen (map str bool))
+                   (acc (list css/CompiledRule))) -> (list css/CompiledRule)
+    (if (null cls)
+      acc
+      (let ((c (car cls)))
+        (if (has seen c)
+          (cls-cands b (cdr cls) seen acc)
+          (cls-cands b (cdr cls) (put seen c t) (append acc (get-or b (cat "." c) nil)))))))
 
   ;; Script style overrides of a DOM key as declarations (indexed once per build by `style-index`).
   (def- override-decls ((env Env) (key str)) -> (list css/CssDecl)
@@ -1021,11 +1027,11 @@
         (t (flex-line env its prefs st ix iy cw acc)))))
 
   ;; Grid container: N equal columns from `grid-template-columns` (repeat(N, 1fr), track lists, auto-fill
-  ;; minmax), items placed row-major with `grid-column: span N`, column and row gaps.
+  ;; minmax), items placed row-major with `grid-column: span N`, column and row gaps (capped to 1..24 columns).
   (def- lay-grid ((env Env) (nd lh/LegacyNode) (st Sty) (ix i64) (iy i64) (cw i64) (acc Acc)) -> (pair Acc i64)
     (let* ((its (box-items env nd st)) (gap (sg st "gap" 0)) (rgap (sg st "rgap" gap))
            (cmin (sg st "cmin" 0)) (c0 (sg st "cols" 0))
-           (cols (cond ((> c0 0) c0) ((> cmin 0) (imax 1 (/ (+ cw gap) (+ cmin gap)))) (t 1)))
+           (cols (clampi (cond ((> c0 0) c0) ((> cmin 0) (/ (+ cw gap) (+ cmin gap))) (t 1)) 1 24))
            (colw (imax 1 (/ (- cw (* gap (- cols 1))) cols))))
       (grid-place env its cols colw gap rgap ix iy 0 iy acc)))
 
@@ -1042,16 +1048,20 @@
              (b (+ (cdr r1) (imax 0 (sg st "mb" 0)))))
         (grid-place env (cdr its) cols colw gap rgap ix ry (+ c1 span) (if wrap? b (imax bot b)) (car r1)))))
 
-  ;; Table rows (tr items), descending through thead / tbody / tfoot.
-  (def- table-rows ((env Env) (its (list (pair lh/LegacyNode Sty))) (acc (list (pair lh/LegacyNode Sty)))) -> (list (pair lh/LegacyNode Sty))
+  ;; Table rows (tr items) accumulated in reverse order, descending through thead / tbody / tfoot in O(N).
+  (def- table-rows-rev ((env Env) (its (list (pair lh/LegacyNode Sty))) (acc (list (pair lh/LegacyNode Sty)))) -> (list (pair lh/LegacyNode Sty))
     (if (null its)
       acc
       (let ((tg (lh/legacynode-tag (car (car its)))))
-        (table-rows env (cdr its)
-          (cond ((equal tg "tr") (append acc (list (car its))))
+        (table-rows-rev env (cdr its)
+          (cond ((equal tg "tr") (cons (car its) acc))
                 ((or (equal tg "thead") (equal tg "tbody") (equal tg "tfoot"))
-                 (table-rows env (child-items env (lh/legacynode-children (car (car its))) (cdr (car its)) nil 0) acc))
+                 (table-rows-rev env (child-items env (lh/legacynode-children (car (car its))) (cdr (car its)) nil 0) acc))
                 (t acc))))))
+
+  ;; Table rows (tr items) in document order.
+  (def- table-rows ((env Env) (its (list (pair lh/LegacyNode Sty)))) -> (list (pair lh/LegacyNode Sty))
+    (reverse (table-rows-rev env its nil)))
 
   ;; Cells (td / th items) of a row.
   (def- row-cells ((env Env) (row (pair lh/LegacyNode Sty))) -> (list (pair lh/LegacyNode Sty))
@@ -1087,7 +1097,7 @@
   ;; Table container: natural column widths (scaled down to fit, or stretched when the table has a width), rows
   ;; stacked with a hairline separator under each row.
   (def- lay-table ((env Env) (nd lh/LegacyNode) (st Sty) (ix i64) (iy i64) (cw i64) (acc Acc)) -> (pair Acc i64)
-    (let* ((rows (cells-of env (table-rows env (child-items env (lh/legacynode-children nd) st nil 0) nil) nil))
+    (let* ((rows (cells-of env (table-rows env (child-items env (lh/legacynode-children nd) st nil 0)) nil))
            (nc (max-cells rows 0))
            (nat (widths-list (col-widths env rows (map) cw) 0 nc nil))
            (tot (imax 1 (sum-i nat 0)))
@@ -1314,9 +1324,16 @@
                     (apply vec (reverse (acc-boxes acc))) (at sx 1) (at sx 2) (walk-ignored w) (at sx 3)
                     (put (page-state r1 over (keys-true clk)) "t:dark" (if dark "1" "0")) raw)))
 
+  ;; Concatenate style sheets with newlines in O(total bytes).
+  (def- join-css-go ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10))))
+        (join-css-go (cdr xs) nil (strbuf-push-str! s1 (car xs))))))
+
   ;; Concatenate style sheets with newlines.
   (def- join-css ((xs (list str)) (acc str)) -> str
-    (if (null xs) acc (join-css (cdr xs) (if (equal acc "") (car xs) (cat acc "\n" (car xs))))))
+    (if (null xs) acc (join-css-go xs t (strbuf-new 256))))
 
   ;; Load a real web page from raw HTML: forgiving HTML/CSS parsing, inline scripts through the forgiving JS runner
   ;; with a live DOM bridge (unsupported syntax is skipped and counted), and proportional TrueType layout at

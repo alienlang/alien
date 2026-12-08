@@ -456,7 +456,7 @@
   (def- layout-grid-node ((nd ast/AmlNode) (st ast/ComputedStyle) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
                           (actn (? ast/AmlActn)) (env LayoutEnv) (bx i64) (by i64) (box-w i64)
                           (cx i64) (cy i64) (cw i64) (pb i64) (mb i64) (nid i64)) -> BoxStep
-    (let* ((gap (ast/computedstyle-gap-q4 st))
+    (let* ((gap (qmax 0 (ast/computedstyle-gap-q4 st)))
            (ps (ast/amlnode-props nd))
            (spec-s (if (null ps) "" (find-prop-s ps (ast/PK-COLS-SPEC))))
            (spec-i (if (null ps) 0 (find-prop-i ps (ast/PK-COLS-SPEC) 0)))
@@ -471,9 +471,11 @@
                  (layout-grid-tracks (ast/amlnode-children nd) styles def-st pmask actn env cxs cws cy 0 ncols
                    gap 0 nil (fx+ nid 1) nil nil))
                (let* ((gc0 (ast/computedstyle-grid-cols st))
-                      (gc (if (fx> spec-i 0) spec-i gc0))
+                      (gc1 (if (fx> spec-i 0) spec-i gc0))
+                      (gc (if (fx> gc1 64) 64 gc1))
                       (min-c (qmax 1280 (if (fx> (ast/computedstyle-min-w-q4 st) 0) (ast/computedstyle-min-w-q4 st) 3840)))
-                      (ncols (if (fx> gc 0) gc (qmax 1 (fx/ (qadd cw gap) (qadd min-c gap)))))
+                      (ncols (if (fx> gc 0) gc (let ((n0 (fx/ (qadd cw gap) (qadd min-c gap))))
+                                                 (cond ((fx< n0 1) 1) ((fx> n0 64) 64) (t n0)))))
                       (col-w (qmax 64 (fx/ (qmax 0 (qsub cw (qmul-pos (fx- ncols 1) gap))) ncols))))
                  (layout-grid-uniform (ast/amlnode-children nd) styles def-st pmask actn env cx cy 0 ncols
                    col-w (qadd col-w gap) gap 0 nil (fx+ nid 1) nil nil))))

@@ -613,19 +613,53 @@
         ((and (>= n 3) (equal (sub s (- n 2) n) "em")) (* (extract-first-px s 0 (- n 2)) 256))
         (t -1))))
 
-  ;; Resolve var(--name[, fallback]) with cycle/depth cap <= 8.
+  ;; First index >= i of an unprefixed ASCII case-insensitive `var(` call in s, or -1.
+  (def- find-var-call ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((> (+ i 4) n) -1)
+      ((and (or (= (byte s i) 118) (= (byte s i) 86))
+            (or (= (byte s (+ i 1)) 97) (= (byte s (+ i 1)) 65))
+            (or (= (byte s (+ i 2)) 114) (= (byte s (+ i 2)) 82))
+            (= (byte s (+ i 3)) 40)
+            (or (= i 0) (not (ident-byte? (byte s (- i 1))))))
+       i)
+      (t (find-var-call s (+ i 1) n))))
+
+  ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and strings, or -1 when unclosed.
+  (def- match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
+    (if (>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((or (= b 34) (= b 39)) (match-var-rparen s (skip-css-string s (+ i 1) n b) n d))
+          ((= b 40) (match-var-rparen s (+ i 1) n (+ d 1)))
+          ((= b 41) (if (= d 0) i (match-var-rparen s (+ i 1) n (- d 1))))
+          (t (match-var-rparen s (+ i 1) n d))))))
+
+  ;; Substitute all var(--name[, fallback]) calls in s[i, n) (depth <= 8, output capped at 4096 bytes).
+  (def- resolve-vars-scan ((s str) (i i64) (n i64) (vars (map str str)) (depth i64) (sb !strbuf)) -> str
+    (let ((vp (if (> (strbuf-len sb) 4096) -1 (find-var-call s i n))))
+      (if (< vp 0)
+        (strbuf-to-str (strbuf-push-slice! sb s i n))
+        (let ((rp (match-var-rparen s (+ vp 4) n 0)))
+          (if (< rp 0)
+            (strbuf-to-str (strbuf-push-slice! sb s i n))
+            (let* ((inner (trim (sub s (+ vp 4) rp)))
+                   (comma (find-b inner 0 (len inner) 44))
+                   (vname (if (< comma 0) inner (trim (sub inner 0 comma))))
+                   (fb (if (< comma 0) "" (trim (sub inner (+ comma 1) (len inner)))))
+                   (rep (resolve-css-var (if (has vars vname) (get vars vname) fb) vars (+ depth 1)))
+                   ((s1 !strbuf) (strbuf-push-slice! sb s i vp))
+                   ((s2 !strbuf) (strbuf-push-str! s1 rep)))
+              (resolve-vars-scan s (+ rp 1) n vars depth s2)))))))
+
+  ;; Resolve all var(--name[, fallback]) calls in val with cycle/depth cap <= 8 and 4 KiB expansion cap.
   (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
     (let* ((s (trim val)) (n (len s)))
-      (if (or (>= depth 8) (< n 6) (not (equal (bytes-ascii-downcase (sub s 0 4)) "var("))
-              (not (= (byte s (- n 1)) 41)))
+      (if (or (>= depth 8) (< n 6) (> n 4096) (< (find-var-call s 0 n) 0))
         s
-        (let* ((inner (trim (sub s 4 (- n 1))))
-               (comma (find-b inner 0 (len inner) 44))
-               (vname (if (< comma 0) inner (trim (sub inner 0 comma))))
-               (fb (if (< comma 0) "" (trim (sub inner (+ comma 1) (len inner))))))
-          (if (has vars vname)
-            (resolve-css-var (get vars vname) vars (+ depth 1))
-            (resolve-css-var fb vars (+ depth 1)))))))
+        (let ((out (resolve-vars-scan s 0 n vars depth (strbuf-new (+ n 16)))))
+          (if (> (len out) 4096) (sub out 0 4096) (trim out))))))
 
   ;; Set only top or left margin/offset without clobbering all 4 margins (fixes top/left CSS override!).
   (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
@@ -911,7 +945,9 @@
         (let* ((inner (sub s 7 n)) (cm (find-b inner 0 (len inner) 44)) (cnt-s (trim (sub inner 0 (if (< cm 0) 0 cm)))))
           (if (or (equal cnt-s "auto-fill") (equal cnt-s "auto-fit"))
             (let ((px (extract-first-px inner 0 (len inner)))) (cons 0 (if (< px 1) 200 px)))
-            (let ((k (extract-first-px cnt-s 0 (len cnt-s)))) (cons (cond ((< k 1) 1) ((> k 24) 24) (t k)) 0))))
+            (let* ((nv (num-milli cnt-s 0 (len cnt-s)))
+                   (k (if (= (cdr nv) 0) 1 (/ (car nv) 1000))))
+              (cons (cond ((< k 1) 1) ((> k 24) 24) (t k)) 0))))
         (let ((k (len (value-tokens s 0 n 0 0 nil)))) (cons (if (> k 24) 24 k) 0)))))
 
   ;; Resolve every var(--name[, fallback]) in a value against inherited custom properties (depth <= 8).
@@ -998,11 +1034,19 @@
          (let* ((lp (find-b s 0 n 40)) (as (color-args s (+ lp 1) (- n 1) (+ lp 1) nil)))
            (if (< (len as) 3)
              -1
-             (let* ((h (mod (+ (/ (car (num-milli (at as 0) 0 (len (at as 0)))) 1000) 3600) 360))
-                    (sa (/ (car (num-milli (at as 1) 0 (len (at as 1)))) 100))
-                    (li (/ (car (num-milli (at as 2) 0 (len (at as 2)))) 100))
-                    (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
-               (+ (* (hsl-chan 0 h sa li) 16777216) (* (hsl-chan 8 h sa li) 65536) (* (hsl-chan 4 h sa li) 256) a)))))
+             (let* ((hnv (num-milli (at as 0) 0 (len (at as 0))))
+                    (snv (num-milli (at as 1) 0 (len (at as 1))))
+                    (lnv (num-milli (at as 2) 0 (len (at as 2)))))
+               (if (or (= (cdr hnv) 0) (= (cdr snv) 0) (= (cdr lnv) 0))
+                 -1
+                 (let* ((hm (mod (/ (car hnv) 1000) 360))
+                        (h (if (< hm 0) (+ hm 360) hm))
+                        (sa0 (/ (car snv) 100))
+                        (li0 (/ (car lnv) 100))
+                        (sa (cond ((< sa0 0) 0) ((> sa0 1000) 1000) (t sa0)))
+                        (li (cond ((< li0 0) 0) ((> li0 1000) 1000) (t li0)))
+                        (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
+                   (+ (* (hsl-chan 0 h sa li) 16777216) (* (hsl-chan 8 h sa li) 65536) (* (hsl-chan 4 h sa li) 256) a)))))))
         (t (named-color s)))))
 
   ;; Index of the last top-level descendant/child/sibling combinator in a selector, or -1.

@@ -196,7 +196,8 @@
                                                (fxor 128 (fxand (fxshr cp 6) 63)))
                             (fxor 128 (fxand cp 63)))))))
 
-  ;; Value of the decimal (base 10) or hex (base 16) digits s[i, e), or -1 when empty, malformed or past U+10FFFF.
+  ;; Value of the decimal (base 10) or hex (base 16) digits s[i, e), saturating at 1114112 (decoded as U+FFFD by
+  ;; `push-cp` per WHATWG HTML5), or -1 when a non-digit byte appears.
   (def- num-ref-val ((s str) (i i64) (e i64) (base i64) (acc i64)) -> i64
     (if (>= i e)
       acc
@@ -205,7 +206,9 @@
                       ((and (= base 16) (>= b 97) (<= b 102)) (- b 87))
                       ((and (= base 16) (>= b 65) (<= b 70)) (- b 55))
                       (t -1))))
-        (if (or (< d 0) (> acc 1114111)) -1 (num-ref-val s (+ i 1) e base (+ (* acc base) d))))))
+        (if (< d 0)
+          -1
+          (num-ref-val s (+ i 1) e base (if (> acc 1114111) 1114112 (+ (* acc base) d)))))))
 
   ;; Decoded code point of the character reference whose body is s[a, e) (between `&` and `;`), or -1.
   (def- ref-cp ((s str) (a i64) (e i64)) -> i64
@@ -217,13 +220,14 @@
       ((> (- e a) 8) -1)
       (t (named-entity-cp (sub s a e)))))
 
-  ;; Index of the `;` ending a character reference that starts at i (the byte after `&`), within 10 bytes, or -1.
-  (def- ref-end ((s str) (i i64) (n i64) (k i64)) -> i64
+  ;; Index of the `;` ending a character reference starting at i (byte after `&`), bounded to 32 bytes for numeric
+  ;; references (leading zeros / large values) and 10 bytes for named entities, or -1.
+  (def- ref-end ((s str) (i i64) (n i64) (k i64) (lim i64)) -> i64
     (cond
-      ((or (>= i n) (> k 10)) -1)
+      ((or (>= i n) (> k lim)) -1)
       ((= (byte s i) 59) i)
       ((or (hws? (byte s i)) (= (byte s i) 38) (= (byte s i) 60)) -1)
-      (t (ref-end s (+ i 1) n (+ k 1)))))
+      (t (ref-end s (+ i 1) n (+ k 1) lim))))
 
   ;; Character-reference decoding loop of `legacy-decode-entities`.
   (def- decode-ents-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -232,7 +236,8 @@
       (let ((b (byte s i)))
         (if (not (= b 38))
           (decode-ents-go s (+ i 1) n (strbuf-push-byte! sb b))
-          (let* ((e (ref-end s (+ i 1) n 0))
+          (let* ((num? (and (< (+ i 1) n) (= (byte s (+ i 1)) 35)))
+                 (e (ref-end s (+ i 1) n 0 (if num? 32 10)))
                  (cp (if (< e 0) -1 (ref-cp s (+ i 1) e))))
             (if (< cp 0)
               (decode-ents-go s (+ i 1) n (strbuf-push-byte! sb b))
@@ -242,6 +247,10 @@
   ;; character references in raw text; unknown or malformed references are kept verbatim (never fails).
   (def legacy-decode-entities ((s str)) -> str
     (if (< (find-char s 0 (len s) 38) 0) s (decode-ents-go s 0 (len s) (strbuf-new (len s)))))
+
+  ;; True when index k in s is at EOF or a tag-name delimiter (`>`, `/` or HTML whitespace).
+  (def- tag-delim? ((s str) (k i64) (n i64)) -> bool
+    (or (>= k n) (hws? (byte s k)) (= (byte s k) 62) (= (byte s k) 47)))
 
   ;; Crude bounded markup stripper for the forgiving fallback: drops `<...>` tags and the bodies of
   ;; script/style blocks so a document the html5 parser rejects still yields readable text.
@@ -253,8 +262,9 @@
               (e (if (< gt 0) n (+ gt 1)))
               (tg (bytes-ascii-downcase (sub s i (if (< (+ i 7) n) (+ i 7) n))))
               (skip-to (cond
-                         ((equal tg "<script") (find-sub-ci s "</script" e n))
-                         ((and (>= (len tg) 6) (equal (sub tg 0 6) "<style")) (find-sub-ci s "</style" e n))
+                         ((and (equal tg "<script") (tag-delim? s (+ i 7) n)) (find-sub-ci s "</script" e n))
+                         ((and (>= (len tg) 6) (equal (sub tg 0 6) "<style") (tag-delim? s (+ i 6) n))
+                          (find-sub-ci s "</style" e n))
                          (t e))))
          (strip-tags-go s (if (< skip-to 0) n skip-to) n (strbuf-push-byte! sb 32))))
       (t (strip-tags-go s (+ i 1) n (strbuf-push-byte! sb (byte s i))))))

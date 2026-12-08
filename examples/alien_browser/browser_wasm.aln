@@ -221,7 +221,8 @@
            ((res/Ok s1)
             (let* ((s2 (if (fx= state-n 0) s1
                          (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1))))
-                   (s3 (if (fx= scroll-y 0) s2 (sess/session-scroll s2 (fxshl scroll-y 4)))))
+                   (s3 (if (fx= scroll-y 0) s2
+                         (match (sess/session-scroll s2 scroll-y) ((res/Ok x) x) ((res/Err _) s2)))))
               (match (sess/session-click s3 click-x click-y)
                 ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
                 ((res/Ok s4)
@@ -254,7 +255,8 @@
            ((res/Ok s1)
             (let* ((s2 (if (fx= state-n 0) s1
                          (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1))))
-                   (s3 (if (fx= scroll-y 0) s2 (sess/session-scroll s2 (fxshl scroll-y 4))))
+                   (s3 (if (fx= scroll-y 0) s2
+                         (match (sess/session-scroll s2 scroll-y) ((res/Ok x) x) ((res/Err _) s2))))
                    (fr (sess/browsersession-frame s3)))
               (if (null fr)
                 -1
