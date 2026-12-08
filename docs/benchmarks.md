@@ -598,14 +598,14 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 | Benchmark | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) | Result |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Full-Fidelity 720p Paint** (200 cards, rounded + glyphs) | **147 us** (`6,803 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **#1** (**1.51x** C11, **1.90x** Rust, **8.99x** Bun, **11.0x** Node) |
-| **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **12 us** (`83,333 FPS`) | 30 us (`11 us` flat) | 35 us (`11 us` flat) | 106 us | 213 us | **#1 full fidelity** (**2.50x** C11, **2.92x** Rust, **8.83x** Bun, **17.8x** Node) |
+| **Full-Fidelity 720p Paint** (200 cards, rounded + glyphs) | **124 us** (`8,065 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **#1** (**1.79x** C11, **2.25x** Rust, **10.7x** Bun, **13.1x** Node) |
+| **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **11 us** (`90,909 FPS`) | 30 us (`11 us` flat) | 35 us (`11 us` flat) | 106 us | 213 us | **#1** (**2.73x** C11, **3.18x** Rust, **9.64x** Bun, **19.4x** Node; ties flat `11 us`) |
 | **20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx) | **32 us** | 125 us | 378 us | 124 us | 509 us | **#1** (**3.88x** Bun, **3.91x** C11, **11.8x** Rust, **15.9x** Node) |
-| **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **155 ns** / **250 ns** | 42 ns (unsandboxed) | 33 ns (unsandboxed) | 480 ns | 297 ns | **#1 vs VMs** (both `AMLV1` & `JBC` beat V8 & JSC) |
-| **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4) | **278 us** (`51 us` parse, `46 us` layout) | - | - | - | - | **5.92x faster** cold frame & **28.0x faster** parse vs Legacy (`1,645 us`) |
-| **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB) | **3.36 ms** (`3.08 ms` H3 + `278 us` frame) | - | - | - | - | Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame |
+| **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **147 ns** / **155 ns** | 42 ns (unsandboxed) | 33 ns (unsandboxed) | 480 ns | 297 ns | **#1 vs VMs** (both `AMLV1` & `JBC` ~2x V8 & ~3x JSC) |
+| **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4) | **207 us** (`39 us` parse, `37 us` layout) | - | - | - | - | **6.96x faster** cold frame & **33.5x faster** parse vs Legacy (`1,441 us`) |
+| **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB) | **3.29 ms** (`3.08 ms` H3 + `207 us` frame) | - | - | - | - | Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame |
 | **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile) | **11 us** layout / **22 us** E2E | - | - | - | - | **45,455 live DOM+pixel updates/sec** |
-| **Stripped Zero-Import Wasm32 Profiles** | **3.22 MB** Full / **1.05 MB** Slim / **566 KiB** Core | - | - | - | - | `0` Wasm imports (`228 KiB` gz Core; `+51 KiB` gz SIL OFL 1.1 TTFs) |
+| **Stripped Zero-Import Wasm32 Profiles** | **3.31 MB** Full / **1.06 MB** Slim / **568 KiB** Core | - | - | - | - | `0` Wasm imports (`229 KiB` gz Core; `39.7 ms` 3-TTF boot; `0.00 MB` 100-nav soak drift) |
 
 
 ## 9. Additional A/B Harnesses
