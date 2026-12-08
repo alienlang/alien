@@ -532,8 +532,10 @@
                  (t (let* ((mu (if (f64> gap (f64* 1e-13 hi1)) hi1 (f64* hi1 (f64+ 1.0 1e-13))))
                            (x1 (try-inv-step a v mu n))
                            (x2 (if (fx= (f64-vec-len x1) n) x1
-                                 (try-inv-step a v (f64+ hi1 (oc/maxf (f64* 1e-11 hi1) (f64* 0.5 gap))) n)))
-                           (vn (if (fx= (f64-vec-len x2) n) x2
+                                 (try-inv-step a v (f64* hi1 (f64+ 1.0 1e-11)) n)))
+                           (x3 (if (fx= (f64-vec-len x2) n) x2
+                                 (try-inv-step a v (f64+ hi1 (oc/maxf (f64* 1e-9 hi1) (f64* 0.5 gap))) n)))
+                           (vn (if (fx= (f64-vec-len x3) n) x3
                                  (adaptive-shift v w rho (f64+ sum sum) 0 n (f64-vec-make n 0.0)))))
                       (inverse-perron a vn n lo1 hi1 (fx- left 1)))))))))))
 
@@ -572,9 +574,10 @@
            (d (car balanced)) (s (qm/trunc-int (scaled-maximum logs d n 0 (f64/ -1.0 0.0)) -10000000 10000000 0))
            (scaled (scaled-matrix a d n s 0 (f64-vec-make nn 0.0)))
            (rem (cdr balanced))
-           (inv-cap (if (fx<= (fx* n (fx+ n 1)) lanes)
+           (raw-inv (if (fx<= (fx* n (fx+ n 1)) lanes)
                       (let ((c (fx/ (if (fx> rem 256) (fx- rem 256) 0) n))) (if (fx< c 32) c 32))
                       0))
+           (inv-cap (if (fx>= raw-inv 2) raw-inv 0))
            (left (fx- rem (fx* inv-cap n))))
       (let-result ((e (balanced-iteration scaled (f64-vec-make n (f64/ 1.0 (f64 n))) n left
                         (if (fx> inv-cap 0) (let ((at (fx- left 255))) (if (fx< at 1) 1 at)) -1) inv-cap lanes)))
@@ -873,8 +876,9 @@
         (if (not (and (matrix-shape? k n b) (fx= (f64-vec-len i0) n) (initial-groups? s i0 0 n)
                       (epi-scan-nonnegative? k))) (r/Err "ngm: invalid matrix or initial fractions")
           (let* ((iters (fx/ (at b 3) (fx* n n))) (lim (if (fx< iters (at b 2)) iters (at b 2)))
-                 (ncap (if (fx<= (fx* n (fx+ n 1)) (at b 0))
-                         (let ((c (fx/ (if (fx> lim 64) (fx- lim 64) 0) n))) (if (fx< c 600) c 600))
-                         0))
+                 (raw-ncap (if (fx<= (fx* n (fx+ n 1)) (at b 0))
+                             (let ((c (fx/ (if (fx> lim 64) (fx- lim 64) 0) n))) (if (fx< c 600) c 600))
+                             0))
+                 (ncap (if (fx>= raw-ncap 6) raw-ncap 0))
                  (left (fx- lim (fx* ncap n))))
             (final-groups k s i0 (f64-vec-make n 0.0) n left (if (fx> ncap 0) (let ((at (fx- left 63))) (if (fx< at 1) 1 at)) -1) ncap (at b 0))))))))
