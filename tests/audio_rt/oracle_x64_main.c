@@ -11,6 +11,11 @@
 #include "adsp_gm_f.h"
 #include "adsp_gm_u.h"
 #include "adsp_ops.h"
+#include "adsp_w1_gain_mix.h"
+#include "adsp_w1_biquad8.h"
+#include "adsp_w2_svf16.h"
+#include "adsp_w1_delay.h"
+#include "adsp_core_chain.h"
 #include "ops_offsets.h"
 
 static uint32_t f32_bits(float f) { uint32_t u = 0u; memcpy(&u, &f, 4u); return u; }
@@ -368,10 +373,128 @@ static int test_full_ops(void) {
   return 0;
 }
 
+static int test_w1_certified(void) {
+  int32_t rc = 0;
+  float s0[16] = {1.0f, bits_f32(0x7F800000u), bits_f32(0x7FA00001u), bits_f32(0x80000000u),
+                  bits_f32(0x00000001u), 0.5f, -0.75f, 0.25f, 0.125f, -0.5f, 0.875f, -0.25f,
+                  0.375f, -0.125f, 0.625f, -0.375f};
+  float s1[16] = {-0.5f, 0.25f, 1.0f, -0.25f, 0.75f, -0.125f, 0.5f, -0.75f,
+                  -0.25f, 0.625f, -0.375f, 0.125f, -0.5f, 0.25f, -0.125f, 0.5f};
+
+  /* 1. adsp_w1_gain_mix (4 in -> 2 out) under hostile MXCSR */
+  uint8_t *sgm = (uint8_t *)alloc_slab(adsp_w1_gain_mix_slab_align(), adsp_w1_gain_mix_slab_bytes());
+  CHECK(sgm && adsp_w1_gain_mix_init(sgm, 48000u) == ADSP_OK, "w1_gm init");
+  CHECK(adsp_w1_gain_mix_param_set(sgm, 0u, 1.25) == ADSP_OK && adsp_w1_gain_mix_param_set(sgm, 1u, 0.75) == ADSP_OK, "w1_gm p");
+  const float *gm_in[4] = {s0, s1, s1, s0};
+  float gm_o0[16] = {0}, gm_o1[16] = {0};
+  float *gm_out[2] = {gm_o0, gm_o1};
+  HOSTILE_X64_CALL(rc, adsp_w1_gain_mix_process(sgm, gm_in, gm_out, 16u), "w1_gm hostile");
+  CHECK(rc == ADSP_OK, "w1_gm proc");
+  printf("W1_GM");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(gm_o0[i]), f32_bits(gm_o1[i]));
+  printf("\n");
+
+  /* 2. adsp_w1_biquad8 (W1): live partial 5-coef bank group + FLT_MAX rejection + split (7+9) vs whole (16) */
+  uint8_t *sbq = (uint8_t *)alloc_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());
+  uint8_t *sbq_sp = (uint8_t *)alloc_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());
+  CHECK(sbq && sbq_sp && adsp_w1_biquad8_init(sbq, 48000u) == ADSP_OK && adsp_w1_biquad8_init(sbq_sp, 48000u) == ADSP_OK, "w1_bq init");
+  double bq_bad[40];
+  for (uint32_t i = 0; i < 40u; i++) bq_bad[i] = 0.0;
+  bq_bad[0] = (double)FLT_MAX;
+  CHECK(adsp_w1_biquad8_bank_set(sbq, 0u, bq_bad, 40u) == ADSP_ERR_UNSTABLE, "w1_bq FLT_MAX");
+  struct adsp_event bq_ev[6] = {
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 8u, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 8u, 0u, 0.25},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 8u, 0u, 0.5},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 8u, 0u, 0.25},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 8u, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 8u, 0u, 0.0},
+  };
+  CHECK(adsp_w1_biquad8_ring_push_n(sbq, bq_ev, 6u) == ADSP_OK && adsp_w1_biquad8_ring_push_n(sbq_sp, bq_ev, 6u) == ADSP_OK, "w1_bq push");
+  const float *bq_in[2] = {s0, s1};
+  float bq_o0[16] = {0}, bq_o1[16] = {0}, bqs_o0[16] = {0}, bqs_o1[16] = {0};
+  float *bq_out[2] = {bq_o0, bq_o1};
+  HOSTILE_X64_CALL(rc, adsp_w1_biquad8_process(sbq, bq_in, bq_out, 16u), "w1_bq hostile");
+  CHECK(rc == ADSP_OK, "w1_bq proc");
+  const float *bq_i1[2] = {s0, s1}, *bq_i2[2] = {s0 + 7, s1 + 7};
+  float *bqs_1[2] = {bqs_o0, bqs_o1}, *bqs_2[2] = {bqs_o0 + 7, bqs_o1 + 7};
+  CHECK(adsp_w1_biquad8_process(sbq_sp, bq_i1, bqs_1, 7u) == ADSP_OK && adsp_w1_biquad8_process(sbq_sp, bq_i2, bqs_2, 9u) == ADSP_OK, "w1_bq split");
+  for (uint32_t i = 0; i < 16u; i++) {
+    CHECK(f32_bits(bq_o0[i]) == f32_bits(bqs_o0[i]) && f32_bits(bq_o1[i]) == f32_bits(bqs_o1[i]), "w1_bq split == whole");
+  }
+  for (uint32_t i = 0; i < 32u; i++) CHECK(canon32_bits(rd_f32(sbq, W1_BQ_OFF_ST + i * 4u)) == canon32_bits(rd_f32(sbq_sp, W1_BQ_OFF_ST + i * 4u)), "w1_bq split state");
+  printf("W1_BQ8");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(bq_o0[i]), f32_bits(bq_o1[i]));
+  printf("\n");
+
+  /* 3. adsp_w2_svf16 (W2): split (7+9) vs whole (16) + persistent state match under hostile MXCSR */
+  uint8_t *ssv = (uint8_t *)alloc_slab(adsp_w2_svf16_slab_align(), adsp_w2_svf16_slab_bytes());
+  uint8_t *ssv_sp = (uint8_t *)alloc_slab(adsp_w2_svf16_slab_align(), adsp_w2_svf16_slab_bytes());
+  CHECK(ssv && ssv_sp && adsp_w2_svf16_init(ssv, 48000u) == ADSP_OK && adsp_w2_svf16_prefault(ssv) == ADSP_OK && adsp_w2_svf16_init(ssv_sp, 48000u) == ADSP_OK, "w2_svf init");
+  const float *sv_in[1] = {s0}, *sv_i2[1] = {s0 + 7};
+  float sv_o0[16] = {0}, svs_o0[16] = {0};
+  float *sv_out[1] = {sv_o0}, *svs_1[1] = {svs_o0}, *svs_2[1] = {svs_o0 + 7};
+  HOSTILE_X64_CALL(rc, adsp_w2_svf16_process(ssv, sv_in, sv_out, 16u), "w2_svf hostile");
+  CHECK(rc == ADSP_OK, "w2_svf proc");
+  CHECK(adsp_w2_svf16_process(ssv_sp, sv_in, svs_1, 7u) == ADSP_OK && adsp_w2_svf16_process(ssv_sp, sv_i2, svs_2, 9u) == ADSP_OK, "w2_svf split");
+  for (uint32_t i = 0; i < 16u; i++) CHECK(f32_bits(sv_o0[i]) == f32_bits(svs_o0[i]), "w2_svf split == whole");
+  for (uint32_t i = 0; i < 32u; i++) CHECK(canon32_bits(rd_f32(ssv, W2_SVF_OFF_ST + i * 4u)) == canon32_bits(rd_f32(ssv_sp, W2_SVF_OFF_ST + i * 4u)), "w2_svf split state");
+  printf("W2_SVF16");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x", f32_bits(sv_o0[i]));
+  printf("\n");
+
+  /* 4. adsp_w1_delay: live param event, split (7+9) vs whole (16), AND 4224-frame (>4096) cursor wrap! */
+  uint8_t *sdl = (uint8_t *)alloc_slab(adsp_w1_delay_slab_align(), adsp_w1_delay_slab_bytes());
+  uint8_t *sdl_sp = (uint8_t *)alloc_slab(adsp_w1_delay_slab_align(), adsp_w1_delay_slab_bytes());
+  CHECK(sdl && sdl_sp && adsp_w1_delay_init(sdl, 48000u) == ADSP_OK && adsp_w1_delay_init(sdl_sp, 48000u) == ADSP_OK, "w1_dly init");
+  CHECK(adsp_w1_delay_param_set(sdl, 0u, 3.5) == ADSP_OK && adsp_w1_delay_param_set(sdl_sp, 0u, 3.5) == ADSP_OK, "w1_dly p0");
+  struct adsp_event dl_ev = {ADSP_EV_PARAM, ADSP_EV_FLAG_SINGLE, 0u, 6u, 0u, 4.5};
+  CHECK(adsp_w1_delay_ring_push_n(sdl, &dl_ev, 1u) == ADSP_OK && adsp_w1_delay_ring_push_n(sdl_sp, &dl_ev, 1u) == ADSP_OK, "w1_dly ev");
+  const float *dl_in[2] = {s0, s1}, *dl_i2[2] = {s0 + 7, s1 + 7};
+  float dl_o0[16] = {0}, dl_o1[16] = {0}, dls_o0[16] = {0}, dls_o1[16] = {0};
+  float *dl_out[2] = {dl_o0, dl_o1}, *dls_1[2] = {dls_o0, dls_o1}, *dls_2[2] = {dls_o0 + 7, dls_o1 + 7};
+  HOSTILE_X64_CALL(rc, adsp_w1_delay_process(sdl, dl_in, dl_out, 16u), "w1_dly hostile");
+  CHECK(rc == ADSP_OK, "w1_dly proc");
+  CHECK(adsp_w1_delay_process(sdl_sp, dl_in, dls_1, 7u) == ADSP_OK && adsp_w1_delay_process(sdl_sp, dl_i2, dls_2, 9u) == ADSP_OK, "w1_dly split");
+  for (uint32_t i = 0; i < 16u; i++) CHECK(f32_bits(dl_o0[i]) == f32_bits(dls_o0[i]) && f32_bits(dl_o1[i]) == f32_bits(dls_o1[i]), "w1_dly split == whole");
+  /* Run 33 x 128 = 4224 more frames across 4096-sample ring wrap on both sdl (128-frame chunks) and sdl_sp (64-frame chunks). */
+  float z128[128]; float o128a[128], o128b[128], o64a[64], o64b[64];
+  for (uint32_t i = 0; i < 128u; i++) z128[i] = 0.0f;
+  const float *zi[2] = {z128, z128}; float *zo[2] = {o128a, o128b}; float *zo64[2] = {o64a, o64b};
+  for (uint32_t b = 0; b < 33u; b++) {
+    CHECK(adsp_w1_delay_process(sdl, zi, zo, 128u) == ADSP_OK, "w1_dly wrap 128");
+    CHECK(adsp_w1_delay_process(sdl_sp, zi, zo64, 64u) == ADSP_OK && adsp_w1_delay_process(sdl_sp, zi, zo64, 64u) == ADSP_OK, "w1_dly wrap 64+64");
+  }
+  uint32_t dpos = 0u, dpos_sp = 0u;
+  CHECK(adsp_w1_delay_position(sdl, &dpos) == ADSP_OK && dpos == 4240u, "w1_dly wrapped pos == 4240");
+  CHECK(adsp_w1_delay_position(sdl_sp, &dpos_sp) == ADSP_OK && dpos_sp == 4240u, "w1_dly split wrapped pos == 4240");
+  CHECK(f32_bits(o128a[127]) == f32_bits(o64a[63]) && f32_bits(o128b[127]) == f32_bits(o64b[63]), "w1_dly wrap split == whole");
+  CHECK(((f32_bits(o128a[127]) >> 23) & 0xFFu) < 0xFFu && ((f32_bits(o128b[127]) >> 23) & 0xFFu) < 0xFFu, "w1_dly finite after wrap");
+  printf("W1_DLY");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(dl_o0[i]), f32_bits(dl_o1[i]));
+  printf("\n");
+
+  /* 5. adsp_core_chain: NPan -> NDcBlock -> scalar NSvf (BP/HP) -> NDelayInt + NSmooth */
+  uint8_t *scc = (uint8_t *)alloc_slab(adsp_core_chain_slab_align(), adsp_core_chain_slab_bytes());
+  CHECK(scc && adsp_core_chain_init(scc, 48000u) == ADSP_OK && adsp_core_chain_prefault(scc) == ADSP_OK, "core_chain init");
+  const float *cc_in[1] = {s0};
+  float cc_o0[16] = {0}, cc_o1[16] = {0};
+  float *cc_out[2] = {cc_o0, cc_o1};
+  HOSTILE_X64_CALL(rc, adsp_core_chain_process(scc, cc_in, cc_out, 16u), "core_chain hostile");
+  CHECK(rc == ADSP_OK, "core_chain proc");
+  printf("CORE_CH");
+  for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(cc_o0[i]), f32_bits(cc_o1[i]));
+  printf("\n");
+
+  free(sgm); free(sbq); free(sbq_sp); free(ssv); free(ssv_sp); free(sdl); free(sdl_sp); free(scc);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--valgrind") == 0) g_valgrind_mode = 1;
   printf("FMA_PROBE %d\n", adsp_x64_has_usable_fma());
   if (test_gain_mix() != 0) return 1;
   if (test_full_ops() != 0) return 1;
+  if (test_w1_certified() != 0) return 1;
   return 0;
 }

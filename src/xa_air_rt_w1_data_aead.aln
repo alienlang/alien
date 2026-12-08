@@ -178,8 +178,8 @@
         (call-void "rt_w1d_aead_zero_buf" st 32)))
   ))
 
-;; Portable GHASH + AES-128/256-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes_gcm_sw`).
-(def- xa-air-rt-w1d-aead-gcm-sw ()
+;; Portable GHASH helpers and buffer wipe (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_gcm_tag_sw`, `rt_w1d_aead_zero_buf`).
+(def- xa-air-rt-w1d-aead-ghash-sw ()
   '(
     ;; Portable constant-time GF(2^128) multiply in NIST SP 800-38D big-endian order:
     ;; `x` (16 B: [hi64, lo64]) *= `h` (16 B: [hi64, lo64]).
@@ -247,7 +247,11 @@
           (store-rel i64 (i64->ptr (+ base i)) 0 0)
           (set! i (+ i 8))))
       (fence))
+  ))
 
+;; Portable AES-128/256-GCM fallback (`rt_w1d_aes_gcm_sw`), supporting 12-byte and SP 800-38D §7.1 arbitrary-length IVs.
+(def- xa-air-rt-w1d-aead-gcm-sw ()
+  '(
     ;; Match the HW leaves for `nr` = 10 (AES-128) or 14 (AES-256): seal writes a tag; open verifies the supplied
     ;; tag before CTR and returns 0 on failure. Wipes stack key buffers before every return.
     (routine "rt_w1d_aes_gcm_sw" ((ctx ptr) (nr i64)) -> (i64)
@@ -261,6 +265,7 @@
              (outp i64 (load i64 ctx 48))
              (tagp i64 (load i64 ctx 56))
              (isdec i64 (load i64 ctx 64))
+             (nlen i64 (load i64 ctx 80))
              (rk ptr (alloca 240))
              (hraw ptr (alloca 16))
              (h ptr (alloca 16))
@@ -275,9 +280,19 @@
         (call-void "rt_w1d_aes_enc_sw" rk nr (ptr->i64 hraw) (ptr->i64 hraw))
         (store i64 h 0 (bswap64 (load i64 hraw 0)))
         (store i64 h 8 (bswap64 (load i64 hraw 8)))
-        ;; J0 = nonce(12) || 0x00000001, E(K, J0)
-        (memcpy j0 (i64->ptr np) 12)
-        (store i32 j0 12 (bswap32 (trunc i32 1)))
+        ;; J0 = nonce(12) || 0x00000001 when len(iv) == 12, else GHASH(H, iv || 0^s || 0^64 || [8*len(iv)]_64).
+        (if (== nlen 12)
+          (progn
+            (memcpy j0 (i64->ptr np) 12)
+            (store i32 j0 12 (bswap32 (trunc i32 1))))
+          (progn
+            (store i64 x 0 0)
+            (store i64 x 8 0)
+            (call-void "rt_w1d_ghash_update_sw" x h np nlen)
+            (store i64 x 8 (xor (load i64 x 8) (shl nlen 3)))
+            (call-void "rt_w1d_ghash_mul_sw" x h)
+            (store i64 j0 0 (bswap64 (load i64 x 0)))
+            (store i64 j0 8 (bswap64 (load i64 x 8)))))
         (call-void "rt_w1d_aes_enc_sw" rk nr (ptr->i64 j0) (ptr->i64 ej0))
         ;; GHASH(AAD)
         (store i64 x 0 0)
@@ -292,8 +307,8 @@
               (call-void "rt_w1d_aead_zero_buf" tag 16)))
           (if (== ok 1)
             (progn
-              ;; AES-CTR starting at counter = 2.
-              (let ((ctr i64 2)
+              ;; AES-CTR starting at inc_32(J0).
+              (let ((ctr i64 (and (+ (zext i64 (bswap32 (load i32 j0 12))) 1) 4294967295))
                     (pos i64 0))
                 (while (< pos ilen)
                   (store i32 j0 12 (bswap32 (trunc i32 ctr)))
@@ -320,6 +335,7 @@
           (call-void "rt_w1d_aead_zero_buf" rk 240)
           (call-void "rt_w1d_aead_zero_buf" hraw 16)
           (call-void "rt_w1d_aead_zero_buf" h 16)
+          (call-void "rt_w1d_aead_zero_buf" j0 16)
           (call-void "rt_w1d_aead_zero_buf" ej0 16)
           (call-void "rt_w1d_aead_zero_buf" ks 16)
           (call-void "rt_w1d_aead_zero_buf" x 16)
@@ -543,8 +559,8 @@
 ;;; 4. Builtin entrypoints (GC-safe allocation, lazy HW dispatch, CT verify)
 ;;; ----------------------------------------------------------------------------
 
-;; Lazy HW capability fetch, CT tag compare, and AES-128 ECB plus AES-128/256 GCM builtin entrypoints.
-(def- xa-air-rt-w1d-aead-aes-builtins ()
+;; Lazy HW capability fetch, CT tag compare, GCM dispatch, and AES-128 ECB builtin entrypoint.
+(def- xa-air-rt-w1d-aead-aes-dispatch ()
   '(
     ;; Return cached AEAD HW capability flags (calling `rt_aead_hw_probe` once on first use).
     (routine "rt_w1d_aead_hw_flags" () -> (i64)
@@ -566,7 +582,8 @@
         (ret (if (== d 0) 1 0))))
 
     ;; Use the same authenticated-open contract for hardware and portable GCM (`nr` = 10 or 14 rounds); the HW leaf
-    ;; reads the capability flags from ctx word 9 (bit 3 selects its VAES + VPCLMULQDQ 8-block loop).
+    ;; reads the capability flags from ctx word 9 (bit 3 selects its VAES + VPCLMULQDQ 8-block loop) and `nonce_len`
+    ;; from ctx word 10.
     (routine "rt_w1d_aes_gcm_dispatch" ((ctx ptr) (nr i64)) -> (i64)
       (attrs noguard)
       (store i64 ctx 72 (call "rt_w1d_aead_hw_flags"))
@@ -604,81 +621,111 @@
               (call-void "rt_w1d_aes_enc_sw" rk 10 bp op)
               (call-void "rt_w1d_aead_zero_buf" rk 176)))
           (ret out))))
+  ))
 
-    ;; Shared AES-GCM seal for `klen` = 16 (AES-128) or 32 (AES-256): validate, allocate `len(pt) + 16`, dispatch.
-    (routine "rt_w1d_aes_gcm_seal_k" ((key val) (nonce val) (aad val) (pt val) (klen i64)) -> (val)
+;; AES-128/256-GCM seal/open shared helpers and strict-12-byte plus SP 800-38D §7.1 arbitrary-IV entrypoints.
+(def- xa-air-rt-w1d-aead-aes-builtins ()
+  '(
+    ;; Shared AES-GCM seal for `klen` = 16 or 32 (`anyiv` = 0 requires 12-byte nonce; 1 accepts 1..2^28 bytes).
+    (routine "rt_w1d_aes_gcm_seal_k" ((key val) (nonce val) (aad val) (pt val) (klen i64) (anyiv i64)) -> (val)
       (let ((wk i64 (val->i64 key)) (wn i64 (val->i64 nonce))
             (wa i64 (val->i64 aad)) (wp i64 (val->i64 pt)))
         (if (or (!= (and wk 7) 2) (or (!= (and wn 7) 2) (or (!= (and wa 7) 2) (!= (and wp 7) 2))))
           (progn (call-void "rt_err_not_str") (ret (nil))))
         (if (!= (load i64 (i64->ptr (- wk 2)) 8) klen)
           (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_key")) (ret (nil))))
-        (if (!= (load i64 (i64->ptr (- wn 2)) 8) 12)
-          (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil))))
-        (let ((alen i64 (load i64 (i64->ptr (- wa 2)) 8))
-              (plen i64 (load i64 (i64->ptr (- wp 2)) 8)))
-          (if (> plen 68719476704)
-            (progn (call-void "rt_fatal_str" (data "rt_d_aead_too_long")) (ret (nil))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ alen plen) 4))))
-          (let* ((out val (call "rt_str_alloc" (+ plen 16)))
-                 (op i64 (+ (- (val->i64 out) 2) 16))
-                 (ctx ptr (alloca 80)))
-            (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
-            (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
-            (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
-            (store i64 ctx 24 alen)
-            (store i64 ctx 32 (+ (- (val->i64 pt) 2) 16))
-            (store i64 ctx 40 plen)
-            (store i64 ctx 48 op)
-            (store i64 ctx 56 (+ op plen))
-            (store i64 ctx 64 0)
-            (if (== (call "rt_w1d_aes_gcm_dispatch" ctx (if (== klen 32) 14 10)) 1) (ret out) (ret (nil)))))))
+        (let ((nlen i64 (load i64 (i64->ptr (- wn 2)) 8)))
+          (if (== anyiv 0)
+            (if (!= nlen 12)
+              (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil))))
+            (if (or (< nlen 1) (> nlen 268435456))
+              (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil)))))
+          (let ((alen i64 (load i64 (i64->ptr (- wa 2)) 8))
+                (plen i64 (load i64 (i64->ptr (- wp 2)) 8)))
+            (if (> plen 68719476704)
+              (progn (call-void "rt_fatal_str" (data "rt_d_aead_too_long")) (ret (nil))))
+            (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ nlen (+ alen plen)) 4))))
+            (let* ((out val (call "rt_str_alloc" (+ plen 16)))
+                   (op i64 (+ (- (val->i64 out) 2) 16))
+                   (ctx ptr (alloca 88)))
+              (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
+              (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
+              (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
+              (store i64 ctx 24 alen)
+              (store i64 ctx 32 (+ (- (val->i64 pt) 2) 16))
+              (store i64 ctx 40 plen)
+              (store i64 ctx 48 op)
+              (store i64 ctx 56 (+ op plen))
+              (store i64 ctx 64 0)
+              (store i64 ctx 80 nlen)
+              (if (== (call "rt_w1d_aes_gcm_dispatch" ctx (if (== klen 32) 14 10)) 1) (ret out) (ret (nil))))))))
 
-    ;; Shared AES-GCM open for `klen` = 16 or 32: verify the tag before decrypting; return nil on any mismatch.
-    (routine "rt_w1d_aes_gcm_open_k" ((key val) (nonce val) (aad val) (ct val) (klen i64)) -> (val)
+    ;; Shared AES-GCM open for `klen` = 16 or 32 (`anyiv` = 0 requires 12-byte nonce; 1 accepts 1..2^28 bytes).
+    (routine "rt_w1d_aes_gcm_open_k" ((key val) (nonce val) (aad val) (ct val) (klen i64) (anyiv i64)) -> (val)
       (let ((wk i64 (val->i64 key)) (wn i64 (val->i64 nonce))
             (wa i64 (val->i64 aad)) (wc i64 (val->i64 ct)))
         (if (or (!= (and wk 7) 2) (or (!= (and wn 7) 2) (or (!= (and wa 7) 2) (!= (and wc 7) 2))))
           (progn (call-void "rt_err_not_str") (ret (nil))))
         (if (!= (load i64 (i64->ptr (- wk 2)) 8) klen)
           (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_key")) (ret (nil))))
-        (if (!= (load i64 (i64->ptr (- wn 2)) 8) 12)
-          (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil))))
-        (let ((alen i64 (load i64 (i64->ptr (- wa 2)) 8))
-              (clen0 i64 (load i64 (i64->ptr (- wc 2)) 8)))
-          (if (< clen0 16) (ret (nil)))
-          (if (> clen0 68719476720) (ret (nil)))
-          (let ((clen i64 (- clen0 16)))
-            (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ alen clen) 4))))
-            (let* ((out val (call "rt_str_alloc" clen))
-                   (cp i64 (+ (- (val->i64 ct) 2) 16))
-                   (ctx ptr (alloca 80)))
-              (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
-              (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
-              (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
-              (store i64 ctx 24 alen)
-              (store i64 ctx 32 cp)
-              (store i64 ctx 40 clen)
-              (store i64 ctx 48 (+ (- (val->i64 out) 2) 16))
-              (store i64 ctx 56 (+ cp clen))
-              (store i64 ctx 64 1)
-              (if (== (call "rt_w1d_aes_gcm_dispatch" ctx (if (== klen 32) 14 10)) 1) (ret out) (ret (nil))))))))
+        (let ((nlen i64 (load i64 (i64->ptr (- wn 2)) 8)))
+          (if (== anyiv 0)
+            (if (!= nlen 12)
+              (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil))))
+            (if (or (< nlen 1) (> nlen 268435456))
+              (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil)))))
+          (let ((alen i64 (load i64 (i64->ptr (- wa 2)) 8))
+                (clen0 i64 (load i64 (i64->ptr (- wc 2)) 8)))
+            (if (< clen0 16) (ret (nil)))
+            (if (> clen0 68719476720) (ret (nil)))
+            (let ((clen i64 (- clen0 16)))
+              (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ nlen (+ alen clen)) 4))))
+              (let* ((out val (call "rt_str_alloc" clen))
+                     (cp i64 (+ (- (val->i64 ct) 2) 16))
+                     (ctx ptr (alloca 88)))
+                (store i64 ctx 0 (+ (- (val->i64 key) 2) 16))
+                (store i64 ctx 8 (+ (- (val->i64 nonce) 2) 16))
+                (store i64 ctx 16 (+ (- (val->i64 aad) 2) 16))
+                (store i64 ctx 24 alen)
+                (store i64 ctx 32 cp)
+                (store i64 ctx 40 clen)
+                (store i64 ctx 48 (+ (- (val->i64 out) 2) 16))
+                (store i64 ctx 56 (+ cp clen))
+                (store i64 ctx 64 1)
+                (store i64 ctx 80 nlen)
+                (if (== (call "rt_w1d_aes_gcm_dispatch" ctx (if (== klen 32) 14 10)) 1) (ret out) (ret (nil)))))))))
 
     ;; `bytes-aes128-gcm-seal(key, nonce, aad, plaintext) -> str(len(pt) + 16)`.
     (routine "rt_b_bytes_aes128_gcm_seal" ((key val) (nonce val) (aad val) (pt val)) -> (val)
-      (tailcall "rt_w1d_aes_gcm_seal_k" key nonce aad pt 16))
+      (tailcall "rt_w1d_aes_gcm_seal_k" key nonce aad pt 16 0))
 
     ;; `bytes-aes128-gcm-open(key, nonce, aad, ct_tag) -> str | nil`.
     (routine "rt_b_bytes_aes128_gcm_open" ((key val) (nonce val) (aad val) (ct val)) -> (val)
-      (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 16))
+      (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 16 0))
 
     ;; `bytes-aes256-gcm-seal(key, nonce, aad, plaintext) -> str(len(pt) + 16)` with a 32-byte key (14 rounds).
     (routine "rt_b_bytes_aes256_gcm_seal" ((key val) (nonce val) (aad val) (pt val)) -> (val)
-      (tailcall "rt_w1d_aes_gcm_seal_k" key nonce aad pt 32))
+      (tailcall "rt_w1d_aes_gcm_seal_k" key nonce aad pt 32 0))
 
     ;; `bytes-aes256-gcm-open(key, nonce, aad, ct_tag) -> str | nil` with a 32-byte key (14 rounds).
     (routine "rt_b_bytes_aes256_gcm_open" ((key val) (nonce val) (aad val) (ct val)) -> (val)
-      (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 32))
+      (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 32 0))
+
+    ;; `bytes-aes128-gcm-seal-iv(key, iv, aad, plaintext) -> str(len(pt) + 16)` (SP 800-38D §7.1 arbitrary IV).
+    (routine "rt_b_bytes_aes128_gcm_seal_iv" ((key val) (nonce val) (aad val) (pt val)) -> (val)
+      (tailcall "rt_w1d_aes_gcm_seal_k" key nonce aad pt 16 1))
+
+    ;; `bytes-aes128-gcm-open-iv(key, iv, aad, ct_tag) -> str | nil` (SP 800-38D §7.1 arbitrary IV).
+    (routine "rt_b_bytes_aes128_gcm_open_iv" ((key val) (nonce val) (aad val) (ct val)) -> (val)
+      (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 16 1))
+
+    ;; `bytes-aes256-gcm-seal-iv(key, iv, aad, plaintext) -> str(len(pt) + 16)` (SP 800-38D §7.1 arbitrary IV).
+    (routine "rt_b_bytes_aes256_gcm_seal_iv" ((key val) (nonce val) (aad val) (pt val)) -> (val)
+      (tailcall "rt_w1d_aes_gcm_seal_k" key nonce aad pt 32 1))
+
+    ;; `bytes-aes256-gcm-open-iv(key, iv, aad, ct_tag) -> str | nil` (SP 800-38D §7.1 arbitrary IV).
+    (routine "rt_b_bytes_aes256_gcm_open_iv" ((key val) (nonce val) (aad val) (ct val)) -> (val)
+      (tailcall "rt_w1d_aes_gcm_open_k" key nonce aad ct 32 1))
   ))
 
 ;; ChaCha20-Poly1305 hardware-leaf adapter and seal/open builtin entrypoints.
@@ -2460,11 +2507,13 @@
 ;; Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.
 (def xa-air-rt-w1d-aead-routines ()
   (xa-append-fast (xa-air-rt-w1d-aead-aes-sw)
-    (xa-append-fast (xa-air-rt-w1d-aead-gcm-sw)
-      (xa-append-fast (xa-air-rt-w1d-aead-chacha-sw)
-        (xa-append-fast (xa-air-rt-w1d-aead-poly1305)
-          (xa-append-fast (xa-air-rt-w1d-aead-aes-builtins)
-            (xa-append-fast (xa-air-rt-w1d-aead-cc-builtins)
-              (xa-append-fast (xa-air-rt-w1d-keccak-routines)
-                (xa-append-fast (xa-air-rt-w1d-pq-ntt-routines)
-                  (xa-append-fast (xa-air-rt-w1d-sha512-routines) (xa-air-rt-w1d-ecc-routines)))))))))))
+    (xa-append-fast (xa-air-rt-w1d-aead-ghash-sw)
+      (xa-append-fast (xa-air-rt-w1d-aead-gcm-sw)
+        (xa-append-fast (xa-air-rt-w1d-aead-chacha-sw)
+          (xa-append-fast (xa-air-rt-w1d-aead-poly1305)
+            (xa-append-fast (xa-air-rt-w1d-aead-aes-dispatch)
+              (xa-append-fast (xa-air-rt-w1d-aead-aes-builtins)
+                (xa-append-fast (xa-air-rt-w1d-aead-cc-builtins)
+                  (xa-append-fast (xa-air-rt-w1d-keccak-routines)
+                    (xa-append-fast (xa-air-rt-w1d-pq-ntt-routines)
+                      (xa-append-fast (xa-air-rt-w1d-sha512-routines) (xa-air-rt-w1d-ecc-routines)))))))))))))
