@@ -895,11 +895,12 @@ pub fn xa_air_ipa_get_lam_tgt(lname: Val, lfn: Val, nc: i64, caller_attrs: Val, 
 }
 
 /// Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-/// Returns `(spec-name . st2)` or nil.
+/// Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+/// integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 pub fn xa_air_ipa_get_hof_spec(hof: Val, idx: i64, lname: Val, lfn: Val, nc: i64, an: Val, caller_attrs: Val, st: Val) -> Val {
     let hname = xa_air_fn_name(hof);
     let hcache = nth(2, st);
-    let hkey = concat(hname, concat("x01", concat(idx.to_string(), concat("x01", concat(lname, concat("x01", nc.to_string()))))));
+    let hkey = concat(idx.to_string(), concat(":", concat(nc.to_string(), concat(":", concat(hname.len().to_string(), concat(":", concat(hname, lname)))))));
     let hit = hcache.get(hkey);
     if (!hit.is_none()) {
         cons(hit, st)
