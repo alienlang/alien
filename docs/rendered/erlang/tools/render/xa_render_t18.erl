@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_t18_unsupported/2, xar_t18_binding_p/1, xar_t18_forms/2, xar_t18_marker_p/1, xar_t18_predicate_p/1, xar_t18_render_operand/4, xar_t18_erl_symbol_spelling/1, xar_t18_go_let_type/4, xar_t18_swift_prelude/1, xar_t18_rust_fn_types/5, xar_t18_expr/4, xar_t18_static_expr/4]).
 
@@ -100,8 +100,15 @@ xar_t18_variants(Vs, Owner, Index, Acc) ->
             )
     end.
 
-%% Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
-%% header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
+%% Drop prior declaration keys for a type name when an inner module or generic header shadows it.
+% local
+% -spec xar_t18_clear_type_keys(map(), atom()) -> map().
+xar_t18_clear_type_keys(Acc, Name) ->
+    Ns = al_str(Name),
+    maps:remove(("data:" ++ Ns), maps:remove(("struct:" ++ Ns), maps:remove(("newtype:" ++ Ns), maps:remove(Name, Acc)))).
+
+%% Keep raw aliases, newtypes, and nominal declarations available before target erasure; a parameterized `data`,
+%% `struct`, or `newtype` header `(Box a)` is indexed under its constructor name so typed matches stay accurate.
 % local
 % -spec xar_t18_aliases(any(), map()) -> map().
 xar_t18_aliases(Forms, Acc) ->
@@ -123,13 +130,19 @@ xar_t18_aliases(Forms, Acc) ->
             end,
             xar_t18_aliases(
                 al_cdr(Forms),
-                case ((H =:= type) andalso is_atom(Name)) of
-                    true -> al_put(Acc, Name, al_nth(2, F));
-                    false -> case ((H =:= data) andalso is_atom(Name)) of
-                        true -> xar_t18_variants(al_cdr(al_cdr(F)), Name, Acc, nil);
-                        false -> case (((H =:= struct) orelse (H =:= defstruct)) andalso is_atom(Name)) of
-                            true -> al_put(Acc, ("struct:" ++ al_str(Name)), true);
-                            false -> Acc
+                case ((H =:= type) andalso is_atom(Name) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                    true -> al_put(xar_t18_clear_type_keys(Acc, Name), Name, al_nth(2, F));
+                    false -> case ((H =:= type) andalso (is_list(Raw) andalso Raw =/= []) andalso is_atom(al_car(Raw))) of
+                        true -> xar_t18_clear_type_keys(Acc, al_car(Raw));
+                        false -> case ((H =:= newtype) andalso is_atom(Name) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                            true -> al_put(xar_t18_clear_type_keys(Acc, Name), ("newtype:" ++ al_str(Name)), al_nth(2, F));
+                            false -> case (((H =:= data) orelse (H =:= deftype)) andalso is_atom(Name)) of
+                                true -> xar_t18_variants(al_cdr(al_cdr(F)), Name, xar_t18_clear_type_keys(Acc, Name), nil);
+                                false -> case (((H =:= struct) orelse (H =:= defstruct)) andalso is_atom(Name)) of
+                                    true -> al_put(xar_t18_clear_type_keys(Acc, Name), ("struct:" ++ al_str(Name)), true);
+                                    false -> Acc
+                                end
+                            end
                         end
                     end
                 end
@@ -375,6 +388,156 @@ xar_t18_record_type(Fs, V, Aliases, Seen, Lang, Checks, Counts) ->
         end
     end.
 
+%% True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice`.
+% local
+% -spec xar_t18_str_disjoint_prim_p(string()) -> boolean().
+xar_t18_str_disjoint_prim_p(Nm) ->
+    ((Nm =:= "nil") orelse
+        (Nm =:= "i64") orelse
+        (Nm =:= "fixnum") orelse
+        (Nm =:= "int") orelse
+        (Nm =:= "f64") orelse
+        (Nm =:= "float") orelse
+        (Nm =:= "f32") orelse
+        (Nm =:= "num") orelse
+        (Nm =:= "number") orelse
+        (Nm =:= "bool") orelse
+        (Nm =:= "boolean") orelse
+        (Nm =:= "sym") orelse
+        (Nm =:= "symbol") orelse
+        (Nm =:= "i64-vec") orelse
+        (Nm =:= "f64-vec") orelse
+        (Nm =:= "f32-vec") orelse
+        (Nm =:= "i32-vec") orelse
+        (Nm =:= "u8-vec") orelse
+        (Nm =:= "map") orelse
+        (Nm =:= "vec") orelse
+        (Nm =:= "vector") orelse
+        (Nm =:= "pvec") orelse
+        (Nm =:= "list") orelse
+        (Nm =:= "pair") orelse
+        (Nm =:= "tuple") orelse
+        (Nm =:= "fn") orelse
+        (Nm =:= "pid") orelse
+        (Nm =:= "future")).
+
+%% True when a compound type head always builds a non-string runtime representation.
+% local
+% -spec xar_t18_str_disjoint_head_p(string()) -> boolean().
+xar_t18_str_disjoint_head_p(Hn) ->
+    ((Hn =:= "record") orelse
+        (Hn =:= "map") orelse
+        (Hn =:= "vec") orelse
+        (Hn =:= "vector") orelse
+        (Hn =:= "pvec") orelse
+        (Hn =:= "list") orelse
+        (Hn =:= "pair") orelse
+        (Hn =:= "tuple") orelse
+        (Hn =:= "fn") orelse
+        (Hn =:= "pid") orelse
+        (Hn =:= "future")).
+
+%% Verify every alternative in a union type is provably disjoint from `str`.
+% local
+% -spec xar_t18_str_disjoint_all_p(any(), map(), integer()) -> boolean().
+xar_t18_str_disjoint_all_p(Ts, Aliases, Fuel) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> true;
+        false -> case (not (is_list(Ts) andalso Ts =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xar_t18_str_disjoint_p(al_car(Ts), Aliases, Fuel)) of
+                true -> xar_t18_str_disjoint_all_p(al_cdr(Ts), Aliases, Fuel);
+                false -> nil
+            end
+        end
+    end.
+
+%% Return `t` only when every runtime value in `raw-ty` provably cannot be a `str`/`string`/`slice`;
+%% fails closed (`nil`) on `str`, `any`, unknown type variables, fuel exhaustion, or unrecognized forms.
+% local
+% -spec xar_t18_str_disjoint_p(any(), map(), integer()) -> boolean().
+xar_t18_str_disjoint_p(RawTy, Aliases, Fuel) ->
+    case (Fuel =< 0) of
+        true -> nil;
+        false -> case (RawTy =:= nil orelse RawTy =:= []) of
+            true -> true;
+            false -> case is_atom(RawTy) of
+                true -> Ns = al_str(RawTy),
+                case maps:is_key(RawTy, Aliases) of
+                    true -> xar_t18_str_disjoint_p(maps:get(RawTy, Aliases, nil), Aliases, al_wrap((Fuel - 1)));
+                    false -> case maps:is_key(("newtype:" ++ Ns), Aliases) of
+                        true -> xar_t18_str_disjoint_p(maps:get(("newtype:" ++ Ns), Aliases, nil), Aliases, al_wrap((Fuel - 1)));
+                        false -> case (maps:is_key(("struct:" ++ Ns), Aliases) orelse maps:is_key(("data:" ++ Ns), Aliases)) of
+                            true -> true;
+                            false -> xar_t18_str_disjoint_prim_p(xar_t18_st_ty_name(RawTy))
+                        end
+                    end
+                end;
+                false -> case (is_list(RawTy) andalso RawTy =/= []) of
+                    true -> Hd = al_car(RawTy),
+                    case (Hd =:= quote) of
+                        true -> (al_pairp(al_cdr(RawTy)) andalso
+                            al_null(al_cdr(al_cdr(RawTy))) andalso
+                            (not is_list(al_car(al_cdr(RawTy)))));
+                        false -> case (Hd =:= '?') of
+                            true -> case al_pairp(al_cdr(RawTy)) of
+                                true ->
+                                    case al_null(al_cdr(al_cdr(RawTy))) of
+                                        true ->
+                                            xar_t18_str_disjoint_p(al_car(al_cdr(RawTy)), Aliases, al_wrap((Fuel - 1)));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                            false -> case (Hd =:= 'or') of
+                                true -> case al_pairp(al_cdr(RawTy)) of
+                                    true ->
+                                        xar_t18_str_disjoint_all_p(al_cdr(RawTy), Aliases, al_wrap((Fuel - 1)));
+                                    false -> nil
+                                end;
+                                false -> case (is_atom(Hd) andalso
+                                    (maps:is_key(("struct:" ++ al_str(Hd)), Aliases) orelse
+                                        maps:is_key(("data:" ++ al_str(Hd)), Aliases))) of
+                                    true -> true;
+                                    false -> case (is_atom(Hd) andalso al_truthy(xar_t18_str_disjoint_head_p(xar_t18_st_ty_name(Hd)))) of
+                                        true -> true;
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when expression `v` has a known static type in `aliases` that is provably disjoint from `str`.
+% local
+% -spec xar_t18_value_str_disjoint_p(any(), map()) -> boolean().
+xar_t18_value_str_disjoint_p(V, Aliases) ->
+    RawTy = xar_t18_value_type(V, Aliases),
+    case (not (RawTy =:= nil orelse RawTy =:= [])) of
+        true ->
+            xar_t18_str_disjoint_p(RawTy, Aliases, 24);
+        false -> nil
+    end.
+
+%% True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
+% local
+% -spec xar_t18_sk_sym_disjoint_p(any(), any(), map(), string()) -> boolean().
+xar_t18_sk_sym_disjoint_p(Ty, V, Aliases, Lang) ->
+    case ((Lang =:= "swift") orelse (Lang =:= "kotlin")) of
+        true ->
+            case al_truthy(xar_str_eq2(xar_t18_st_ty_name(Ty), "sym", "symbol")) of
+                true ->
+                    xar_t18_value_str_disjoint_p(V, Aliases);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Expand aliases and composite predicates before sending runtime kinds to target emitters.
 % local
 % -spec xar_t18_type_test(any(), any(), map(), map(), string()) -> any().
@@ -391,7 +554,10 @@ xar_t18_type_test(Ty, V, Aliases, Seen, Lang) ->
                 false -> case (is_atom(Ty) andalso maps:is_key(("struct:" ++ al_str(Ty)), Aliases)) of
                     true -> xar_t18_op('__xar_t18_nominal', [Ty, V]);
                     false -> case (not (is_list(Ty) andalso Ty =/= [])) of
-                        true -> xar_t18_kind(Ty, V);
+                        true -> case al_truthy(xar_t18_sk_sym_disjoint_p(Ty, V, Aliases, Lang)) of
+                            true -> xar_t18_op('__xar_t18_sym_kind', [V]);
+                            false -> xar_t18_kind(Ty, V)
+                        end;
                         false -> case (al_car(Ty) =:= quote) of
                             true -> xar_t18_equal(V, Ty);
                             false -> case (is_atom(al_car(Ty)) andalso maps:is_key(("data:" ++ al_str(al_car(Ty))), Aliases)) of
@@ -440,6 +606,16 @@ xar_t18_narrow(Ty, V) ->
         false -> V
     end.
 
+%% Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin when sound.
+% local
+% -spec xar_t18_narrow_for(any(), any(), any(), map(), string()) -> any().
+xar_t18_narrow_for(Pat, Ty, V, Aliases, Lang) ->
+    Base = xar_t18_base_type(Ty, Aliases, 24),
+    case ((not (Pat =:= true)) andalso al_truthy(xar_t18_sk_sym_disjoint_p(Base, V, Aliases, Lang))) of
+        true -> xar_t18_op('__xar_t18_sym_as', [V]);
+        false -> xar_t18_narrow(Ty, V)
+    end.
+
 %% Match records and types recursively; each plan carries a pure test and ordered bindings.
 % local
 % -spec xar_t18_plan(any(), any(), any(), string()) -> any().
@@ -461,7 +637,12 @@ xar_t18_plan(P, V, Aliases, Lang) ->
                                     true -> error(("Match error: type pattern expects (: pattern type), got " ++ format_sexp(P)));
                                     false ->
                                         Ty = al_nth(2, P),
-                                        Sub = xar_t18_plan(al_car(al_cdr(P)), xar_t18_narrow(Ty, V), Aliases, Lang),
+                                        Sub = xar_t18_plan(
+                                            al_car(al_cdr(P)),
+                                            xar_t18_narrow_for(al_car(al_cdr(P)), Ty, V, Aliases, Lang),
+                                            Aliases,
+                                            Lang
+                                        ),
                                         al_vec([xar_t18_all([xar_t18_type_test(Ty, V, Aliases, #{}, Lang), al_at(Sub, 0)]), al_at(Sub, 1)])
                                 end;
                                 false -> case (al_car(P) =:= record) of
@@ -654,7 +835,7 @@ xar_t18_field_type_union(Ts, Key, Index, Hit) ->
             end
     end.
 
-%% Recover the raw type of the scrutinee or a nested record projection.
+%% Recover the raw type of the scrutinee, a narrowed/nonnil wrapper, or a nested record projection.
 % local
 % -spec xar_t18_value_type(any(), map()) -> any().
 xar_t18_value_type(V, Index) ->
@@ -666,7 +847,20 @@ xar_t18_value_type(V, Index) ->
                 al_car(al_cdr(al_nth(2, V))),
                 Index
             );
-            false -> nil
+            false -> case ((is_list(V) andalso V =/= []) andalso (al_car(V) =:= '__xar_t18_nonnil')) of
+                true -> Inner = xar_t18_value_type(al_car(al_cdr(V)), Index),
+                case (Inner =:= nil orelse Inner =:= []) of
+                    true -> nil;
+                    false -> xar_t18_nonnil_type(Inner, Index)
+                end;
+                false -> case ((is_list(V) andalso V =/= []) andalso (al_car(V) =:= '__xar_t18_as')) of
+                    true -> al_car(al_cdr(V));
+                    false -> case ((is_list(V) andalso V =/= []) andalso (al_car(V) =:= '__xar_t18_sym_as')) of
+                        true -> sym;
+                        false -> nil
+                    end
+                end
+            end
         end
     end.
 
@@ -1461,17 +1655,46 @@ xar_t18_walk_list(Xs, Index, Used, Lang) ->
             end
     end.
 
-%% Only the expression side of a let binder may contain a Wave-T18 call.
+%% Only the expression side of a let binder may contain a Wave-T18 call; thread sequential types for let*.
 % local
-% -spec xar_t18_walk_bindings(any(), map(), map(), string()) -> any().
-xar_t18_walk_bindings(Bs, Index, Used, Lang) ->
+% -spec xar_t18_walk_bindings(any(), map(), map(), string(), any()) -> any().
+xar_t18_walk_bindings(Bs, Index, Used, Lang, Sequential) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> Bs;
         false ->
-            al_cons(case al_pairp(al_car(Bs)) of
-    true -> al_cons(caar(Bs), xar_t18_walk_list(al_cdr(al_car(Bs)), Index, Used, Lang));
-    false -> al_car(Bs)
-end, xar_t18_walk_bindings(al_cdr(Bs), Index, Used, Lang))
+            B = al_car(Bs),
+            Wb = case (is_list(B) andalso B =/= []) of
+                true -> al_cons(al_car(B), xar_t18_walk_list(al_cdr(B), Index, Used, Lang));
+                false -> B
+            end,
+            Next = case al_truthy(Sequential) of
+                true -> xar_t18_let_types([B], Index, Index, true);
+                false -> Index
+            end,
+            al_cons(Wb, xar_t18_walk_bindings(al_cdr(Bs), Next, Used, Lang, Sequential))
+    end.
+
+%% Clear outer type declarations shadowed by a generic function's type parameters.
+% local
+% -spec xar_t18_clear_tparams(any(), map()) -> map().
+xar_t18_clear_tparams(Tps, Index) ->
+    case (not (is_list(Tps) andalso Tps =/= [])) of
+        true -> Index;
+        false ->
+            Tp = al_car(Tps),
+            Tn = case (is_list(Tp) andalso Tp =/= []) of
+                true -> al_car(Tp);
+                false -> Tp
+            end,
+            xar_t18_clear_tparams(
+                al_cdr(Tps),
+                case (is_atom(Tn) andalso
+                    (not (Tn =:= nil orelse Tn =:= [])) andalso
+                    (not al_truthy(string_eq_at(al_str(Tn), 0, "!")))) of
+                    true -> xar_t18_clear_type_keys(Index, Tn);
+                    false -> Index
+                end
+            )
     end.
 
 %% The clause head is a pattern, not an expression; only guard and body are walked here.
@@ -1555,12 +1778,17 @@ xar_t18_walk(E, Index, Used, Lang) ->
                                                 (H =:= defun) orelse
                                                 (H =:= 'defun-local') orelse
                                                 (H =:= defmacro)) of
-                                                true -> Params = al_nth(2, E),
+                                                true -> Hdr = al_car(al_cdr(E)),
+                                                Params = al_nth(2, E),
+                                                Scoped = case (is_list(Hdr) andalso Hdr =/= []) of
+                                                    true -> xar_t18_clear_tparams(al_cdr(Hdr), Index);
+                                                    false -> Index
+                                                end,
                                                 xar_t18_list3(
                                                     H,
-                                                    al_car(al_cdr(E)),
+                                                    Hdr,
                                                     Params,
-                                                    xar_t18_walk_list(al_cdr(al_cdr(al_cdr(E))), xar_t18_parameters(Params, Index), Used, Lang)
+                                                    xar_t18_walk_list(al_cdr(al_cdr(al_cdr(E))), xar_t18_parameters(Params, Scoped), Used, Lang)
                                                 );
                                                 false -> case (H =:= lambda) of
                                                     true -> xar_t18_list2(
@@ -1574,7 +1802,7 @@ xar_t18_walk(E, Index, Used, Lang) ->
                                                         Inner = xar_t18_let_types(Bs, Index, Index, Star),
                                                         xar_t18_list2(
                                                             H,
-                                                            xar_t18_walk_bindings(Bs, Index, Used, Lang),
+                                                            xar_t18_walk_bindings(Bs, Index, Used, Lang, Star),
                                                             xar_t18_walk_list(al_cdr(al_cdr(E)), Inner, Used, Lang)
                                                         );
                                                         false -> case ((H =:= 'mv-let') orelse (H =:= bind)) of
@@ -1626,6 +1854,8 @@ xar_t18_marker_p(E) ->
                 H = al_car(E),
                 case ((H =:= '__xar_t18_kind') orelse
                     (H =:= '__xar_t18_as') orelse
+                    (H =:= '__xar_t18_sym_kind') orelse
+                    (H =:= '__xar_t18_sym_as') orelse
                     (H =:= '__xar_t18_map_has') orelse
                     (H =:= '__xar_t18_map_get') orelse
                     (H =:= '__xar_t18_map_get_req') orelse
@@ -1651,6 +1881,7 @@ xar_t18_predicate_p(E) ->
     case al_truthy(xar_t18_marker_p(E)) of
         true ->
             ((al_car(E) =:= '__xar_t18_kind') orelse
+                (al_car(E) =:= '__xar_t18_sym_kind') orelse
                 (al_car(E) =:= '__xar_t18_map_has') orelse
                 (al_car(E) =:= '__xar_t18_nominal') orelse
                 (al_car(E) =:= '__xar_t18_equal') orelse
@@ -2699,18 +2930,26 @@ xar_t18_st_sw_expr(Expr, Env, Stbl) ->
                     Env,
                     Stbl
                 );
-                false -> case (H =:= '__xar_t18_map_has') of
-                    true -> M = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
-                    K = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "swift"),
-                    ("({ (_ m: Any?, _ k: AnyHashable) -> Bool in " ++ "guard let d = m as? [AnyHashable: Any] else { return false }; " ++ "return d.index(forKey: k) != nil }(" ++ M ++ ", " ++ K ++ "))");
-                    false -> case (H =:= '__xar_t18_map_get') of
-                        true -> M_1 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
-                        K_1 = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "swift"),
-                        ("({ (_ m: Any?, _ k: AnyHashable) -> Any? in " ++ "guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; " ++ "if case Optional<Any>.none = v { return nil }; return v }(" ++ M_1 ++ ", " ++ K_1 ++ "))");
-                        false -> case (H =:= '__xar_t18_map_size') of
-                            true -> M_2 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
-                            ("({ (_ m: Any?) -> Int64 in " ++ "guard let d = m as? [AnyHashable: Any] else { return -1 }; " ++ "return Int64(d.count) }(" ++ M_2 ++ "))");
-                            false -> xar_t18_unsupported(("marker " ++ format_sexp(H)), "swift")
+                false -> case (H =:= '__xar_t18_sym_kind') of
+                    true -> V = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
+                    ("({ (_ x: Any?) -> Bool in guard let v = x else { return false }; " ++ "if v is String { return true }; if let b = v as? Bool { return b }; return false }(" ++ V ++ "))");
+                    false -> case (H =:= '__xar_t18_sym_as') of
+                        true -> V_1 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
+                        ("({ (_ x: Any?) -> String in if let s = x as? String { return s }; " ++ "if let b = x as? Bool, b { return \"t\" }; fatalError(\"Match narrow failed\") }(" ++ V_1 ++ "))");
+                        false -> case (H =:= '__xar_t18_map_has') of
+                            true -> M = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
+                            K = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "swift"),
+                            ("({ (_ m: Any?, _ k: AnyHashable) -> Bool in " ++ "guard let d = m as? [AnyHashable: Any] else { return false }; " ++ "return d.index(forKey: k) != nil }(" ++ M ++ ", " ++ K ++ "))");
+                            false -> case (H =:= '__xar_t18_map_get') of
+                                true -> M_1 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
+                                K_1 = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "swift"),
+                                ("({ (_ m: Any?, _ k: AnyHashable) -> Any? in " ++ "guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; " ++ "if case Optional<Any>.none = v { return nil }; return v }(" ++ M_1 ++ ", " ++ K_1 ++ "))");
+                                false -> case (H =:= '__xar_t18_map_size') of
+                                    true -> M_2 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "swift"),
+                                    ("({ (_ m: Any?) -> Int64 in " ++ "guard let d = m as? [AnyHashable: Any] else { return -1 }; " ++ "return Int64(d.count) }(" ++ M_2 ++ "))");
+                                    false -> xar_t18_unsupported(("marker " ++ format_sexp(H)), "swift")
+                                end
+                            end
                         end
                     end
                 end
@@ -2825,18 +3064,26 @@ xar_t18_st_kt_expr(Expr, Env, Stbl) ->
                     Env,
                     Stbl
                 );
-                false -> case (H =:= '__xar_t18_map_has') of
-                    true -> M = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
-                    K = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "kotlin"),
-                    ("((" ++ M ++ " as Any?).let { _m -> _m is Map<*, *> && _m.containsKey(" ++ K ++ ") })");
-                    false -> case (H =:= '__xar_t18_map_get') of
-                        true -> M_1 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
-                        K_1 = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "kotlin"),
-                        ("((" ++ M_1 ++ " as Any?).let { _m -> if (_m is Map<*, *>) _m[" ++ K_1 ++ "] else null })");
-                        false -> case (H =:= '__xar_t18_map_size') of
-                            true -> M_2 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
-                            ("((" ++ M_2 ++ " as Any?).let { _m -> if (_m is Map<*, *>) _m.size.toLong() else -1L })");
-                            false -> xar_t18_unsupported(("marker " ++ format_sexp(H)), "kotlin")
+                false -> case (H =:= '__xar_t18_sym_kind') of
+                    true -> V = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
+                    ("((" ++ V ++ " as Any?).let { _x -> _x is String || _x == true })");
+                    false -> case (H =:= '__xar_t18_sym_as') of
+                        true -> V_1 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
+                        ("((" ++ V_1 ++ " as Any?).let { _x -> when (_x) { is String -> _x; true -> \"t\"; else -> _x as String } })");
+                        false -> case (H =:= '__xar_t18_map_has') of
+                            true -> M = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
+                            K = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "kotlin"),
+                            ("((" ++ M ++ " as Any?).let { _m -> _m is Map<*, *> && _m.containsKey(" ++ K ++ ") })");
+                            false -> case (H =:= '__xar_t18_map_get') of
+                                true -> M_1 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
+                                K_1 = xar_t18_render_operand(al_nth(2, Expr), Env, Stbl, "kotlin"),
+                                ("((" ++ M_1 ++ " as Any?).let { _m -> if (_m is Map<*, *>) _m[" ++ K_1 ++ "] else null })");
+                                false -> case (H =:= '__xar_t18_map_size') of
+                                    true -> M_2 = xar_t18_render_operand(al_car(al_cdr(Expr)), Env, Stbl, "kotlin"),
+                                    ("((" ++ M_2 ++ " as Any?).let { _m -> if (_m is Map<*, *>) _m.size.toLong() else -1L })");
+                                    false -> xar_t18_unsupported(("marker " ++ format_sexp(H)), "kotlin")
+                                end
+                            end
                         end
                     end
                 end
