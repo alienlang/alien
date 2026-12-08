@@ -23,7 +23,7 @@
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-elems block-bytes tensor-sizes
           AmpkProgram make-ampkprogram AmpkView make-ampkview AmpkOp make-ampkop AmpkBuffer make-ampkbuffer ampkbuffer-offset ampkbuffer-size AmpkRole make-ampkrole
-          plan-section memplan-section
+          plan-section plan-error memplan-section memplan-error
           meta-section meta-error layout-file-size pack-error pack-ampk)
 
   ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
@@ -310,11 +310,50 @@
         (body-bytes (cdr placed) (fx+ (sec-off s0) (len (sec-bytes s0)))
                     (cons (sec-bytes s0) (cons (zeros (fx- (sec-off s0) at0)) acc))))))
 
-  ;; The PLAN section (Appendix A.5): header, program descriptors, view records and op records; fields are
-  ;; narrowed to their widths, and pack-ampk's structural check refuses a plan whose values do not fit.
+  ;; The PLAN section (Appendix A.5): header, program descriptors, view records and op records; "" when plan-error
+  ;; refuses them (a PLAN unlike its META counts, which pack-ampk refuses).
   (def plan-section ((programs (list AmpkProgram)) (views (list AmpkView)) (ops (list AmpkOp))) -> str
-    (bytes-concat (list (le32 (len programs)) (le32 (len ops)) (le32 (len views)) (le32 0)
-                        (program-records programs nil) (view-records views nil) (op-records ops nil))))
+    (if (null (plan-error programs views ops))
+      (bytes-concat (list (le32 (len programs)) (le32 (len ops)) (le32 (len views)) (le32 0)
+                          (program-records programs nil) (view-records views nil) (op-records ops nil)))
+      ""))
+
+  ;; Whether v fits an unsigned field of the given number of bits.
+  (def- fits-p ((v i64) (bits i64)) -> bool (and (fx>= v 0) (fx< v (fxshl 1 bits))))
+
+  ;; Whether every element fits a u32.
+  (def- all-u32-p ((xs (list i64))) -> bool (cond ((null xs) t) ((fits-p (car xs) 32) (all-u32-p (cdr xs))) (t nil)))
+
+  ;; Why the PLAN records cannot be written, or nil: every field within its width (offsets below 2^48), at most six
+  ;; operands and six integer immediates per op.
+  (def plan-error ((programs (list AmpkProgram)) (views (list AmpkView)) (ops (list AmpkOp))) -> (? str)
+    (cond
+      ((not (programs-fit-p programs)) "a program field does not fit its u32")
+      ((not (views-fit-p views)) "a view field does not fit its width")
+      ((not (ops-fit-p ops)) "an op field does not fit its width, or an op has more than six operands or immediates")
+      (t nil)))
+
+  ;; Whether every program descriptor fits.
+  (def- programs-fit-p ((ps (list AmpkProgram))) -> bool
+    (cond ((null ps) t)
+          ((all-u32-p (list (ampkprogram-kind (car ps)) (ampkprogram-first (car ps)) (ampkprogram-count (car ps)))) (programs-fit-p (cdr ps)))
+          (t nil)))
+
+  ;; Whether every view record fits.
+  (def- views-fit-p ((vs (list AmpkView))) -> bool
+    (cond ((null vs) t)
+          ((let ((v (car vs))) (and (all-u32-p (list (ampkview-target v) (ampkview-mode v) (ampkview-stride v) (ampkview-row-bytes v) (ampkview-rows v)))
+                                    (fits-p (ampkview-offset v) 48)))
+           (views-fit-p (cdr vs)))
+          (t nil)))
+
+  ;; Whether every op record fits.
+  (def- ops-fit-p ((os (list AmpkOp))) -> bool
+    (cond ((null os) t)
+          ((let ((o (car os))) (and (fits-p (ampkop-opcode o) 16) (fits-p (ampkop-flags o) 16) (fx<= (len (ampkop-views o)) 6) (fx<= (len (ampkop-ints o)) 6)
+                                    (all-u32-p (ampkop-views o)) (all-u32-p (ampkop-ints o)) (fits-p (ampkop-f0 o) 32) (fits-p (ampkop-f1 o) 32)))
+           (ops-fit-p (cdr os)))
+          (t nil)))
 
   ;; The program descriptors.
   (def- program-records ((ps (list AmpkProgram)) (acc (list str))) -> str
@@ -352,9 +391,31 @@
     (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (nth-or (cdr xs) (fx- i 1)))))
 
   ;; The MEMPLAN section (Appendix A.6): header with the static region size, buffer entries (ids are the table
-  ;; index) and role entries.
+  ;; index) and role entries; "" when memplan-error refuses them.
   (def memplan-section ((region i64) (buffers (list AmpkBuffer)) (roles (list AmpkRole))) -> str
-    (bytes-concat (list (le64 region) (le16 (len buffers)) (le16 (len roles)) (le32 0) (buffer-records buffers 0 nil) (role-records roles nil))))
+    (if (null (memplan-error region buffers roles))
+      (bytes-concat (list (le64 region) (le16 (len buffers)) (le16 (len roles)) (le32 0) (buffer-records buffers 0 nil) (role-records roles nil)))
+      ""))
+
+  ;; Why the MEMPLAN records cannot be written, or nil: the region, offsets and sizes below 2^48, at most 65,535
+  ;; buffers and roles, alignment exponents and buffer ids within u32, roles within u16.
+  (def memplan-error ((region i64) (buffers (list AmpkBuffer)) (roles (list AmpkRole))) -> (? str)
+    (cond
+      ((not (fits-p region 48)) "the static region size does not fit")
+      ((or (not (fits-p (len buffers) 16)) (not (fits-p (len roles) 16))) "too many buffers or roles for their u16 counts")
+      ((not (buffers-fit-p buffers)) "a buffer field does not fit its width")
+      ((not (roles-fit-p roles)) "a role field does not fit its width")
+      (t nil)))
+
+  ;; Whether every buffer entry fits.
+  (def- buffers-fit-p ((bs (list AmpkBuffer))) -> bool
+    (cond ((null bs) t)
+          ((let ((b (car bs))) (and (fits-p (ampkbuffer-offset b) 48) (fits-p (ampkbuffer-size b) 48) (fits-p (ampkbuffer-align b) 32))) (buffers-fit-p (cdr bs)))
+          (t nil)))
+
+  ;; Whether every role entry fits.
+  (def- roles-fit-p ((rs (list AmpkRole))) -> bool
+    (cond ((null rs) t) ((and (fits-p (ampkrole-role (car rs)) 16) (fits-p (ampkrole-buffer (car rs)) 32)) (roles-fit-p (cdr rs))) (t nil)))
 
   ;; The buffer entries from id i.
   (def- buffer-records ((bs (list AmpkBuffer)) (i i64) (acc (list str))) -> str
