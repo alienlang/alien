@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_sanitizers_test.aln -- Sanitizer gate for the shipped C sources: the Stage-0 bootstrap VM, the
 ;;; standalone AlienTouch C11 core harnesses and the ml_mobile executor units (driven by their FP-environment
-;;; test), built with -Wall -Wextra -Werror and run under ASan+UBSan and under
+;;; test, and the structural validator by the container fixtures), built with -Wall -Wextra -Werror and run under
+;;; ASan+UBSan and under
 ;;; runtime-free trapping UBSan (plus a Valgrind leak check of a Stage-0 evaluation when valgrind is installed).
 ;;; Usage (from the repo root): ./tests/run_sanitizers_test.aln [--strict]
 ;;;   A tier whose sanitizer runtime is unavailable prints [SKIP] and the run still exits 0; --strict makes a missing
@@ -315,9 +316,17 @@
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
         (if (fx> lbad 0)
           lbad
-          (let ((fbad (mlm-format-emit wd))
-                (checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg))))
+          (let* ((fbad (mlm-format-emit wd))
+                 (checks (drop-format-checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg)) (fx> fbad 0))))
             (fx+ fbad (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0))))))))
+
+;; The checks without the container fixture replays when their fixtures could not be written (that failure is
+;; already counted).
+(def- drop-format-checks ((cs (list Check)) (drop bool)) -> (list Check)
+  (cond
+    ((or (not drop) (null cs)) cs)
+    ((s/contains (at (check-spec (car cs)) 0) "ml_mobile format_harness") (drop-format-checks (cdr cs) drop))
+    (t (cons (car cs) (drop-format-checks (cdr cs) drop)))))
 
 ;; Keep the string entries of xs (resolved tool paths), in order.
 (def- strings-of ((xs (list any)) (acc (list str))) -> (list str)
