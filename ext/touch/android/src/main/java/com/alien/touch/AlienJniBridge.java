@@ -290,4 +290,15 @@ public final class AlienJniBridge {
     public static native int     nativeCommittedProfile(long handle);
     public static native boolean nativeIsReleaseBuild();
     public static native boolean nativeHasEmbeddedAot();
+
+    /* Wave 12A: 120 Hz interruptible physics (am_anim) + consumer primitives (am_primitives). */
+    public static native long    nativeAnimStartSpring(long handle, int nodeId, int propKind,
+                                                       int valueFormat, double pos, double vel,
+                                                       double target, double stiffness, double damping);
+    public static native boolean nativeAnimRetargetSpring(long handle, long animHandle, double newTarget);
+    public static native boolean nativeAnimCancel(long handle, long animHandle);
+    public static native int     nativeAnimActiveCount(long handle);
+    public static native int     nativeAnimTick(long handle, int dtUs, int[] outRecords);
+    public static native int     nativeSheetAnchor(int detent, int viewport, int keyboard,
+                                                   int peek, int top);
 }
