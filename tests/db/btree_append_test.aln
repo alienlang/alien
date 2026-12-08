@@ -4,9 +4,12 @@
 ;;;    exactly the keys repeated ord-insert would hold, for base trees of 0..300 keys and runs of 1..70 keys.
 ;;; 2. Runs that are unsorted, hold duplicates, overlap the tree or reuse a tree key fall back to ord-insert per key.
 ;;; 3. Range scans over appended trees match scans over the inserted reference trees.
+;;; 4. db.store/db-ordered-index-from-ints (pack + single-loop shellsort + balanced build) holds exactly the keys
+;;;    repeated ord-insert holds, as a valid AVL tree, for pseudo-random unsorted lanes of 0..257 rows.
 
 (import db.btree :as bt)
 (import db.types :as dt)
+(import db.store :as st)
 
 ;; Print a PASS or FAIL line and return ok.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -94,9 +97,29 @@
               (and (bt/ord-contains a (dt/DbInt 100) 100) (bt/ord-contains a (dt/DbInt 399) 399)
                    (not (bt/ord-contains a (dt/DbInt 400) 400)))))))
 
+;; Fill vals[i..n) and pks[i..n) with pseudo-random values in [-50, 50) and a pseudo-random permutation of distinct
+;; pks (pk = (i * 7919) mod n2 + bias, n2 a prime above n), returning the reference tree of the same keys.
+(def- rand-lanes ((vals !i64-vec) (pks !i64-vec) (i i64) (n i64) (seed i64) (tr bt/OrdTree))
+    -> (tuple i64-vec i64-vec bt/OrdTree)
+  (if (fx>= i n) (vec vals pks tr)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
+           (v (fx- (fxmod (fxshr s1 4) 100) 50))
+           (pk (fx- (fxmod (fx* i 7919) 263) 100)))
+      (rand-lanes (i64-vec-set vals i v) (i64-vec-set pks i pk) (fx+ i 1) n s1 (bt/ord-insert tr (dt/DbInt v) pk)))))
+
+;; Sizes 0..257 (step 3) of shuffled integer lanes build the same balanced index as repeated ord-insert.
+(def- ints-ok ((n i64)) -> bool
+  (if (fx> n 257) t
+    (let ((lanes (rand-lanes (i64-vec-make n 0) (i64-vec-make n 0) 0 n (fx+ n 17) (bt/ord-empty))))
+      (and (same-tree (st/db-ordered-index-from-ints (at lanes 0) (at lanes 1)) (at lanes 2)) (ints-ok (fx+ n 3))))))
+
+;; The bulk integer index sort agrees with per-key inserts on unsorted input and keeps (value, pk) tie order.
+(def- test-from-ints () -> bool !io
+  (chk "db-ordered-index-from-ints equals repeated ord-insert on shuffled lanes 0..257" (ints-ok 0)))
+
 ;; Run every group and print one summary line.
 (def main () -> i64 !io
-  (let ((ok (and (test-append) (test-fallback) (test-ranges))))
+  (let ((ok (and (test-append) (test-fallback) (test-ranges) (test-from-ints))))
     (print (if ok "[PASS] btree_append_test: balanced bulk append, per-key fallback, range parity"
              "[FAIL] btree_append_test"))
     (if ok 0 1)))

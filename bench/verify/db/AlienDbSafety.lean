@@ -10014,7 +10014,7 @@ theorem w14_mins_replay_bounds_guard_rejects_malformed (cnt sz : Nat) (allFixnum
 
 /-!
 ================================================================================
-Section 40: Wasm Release Stripping (`lib/db/wasm_release.aln`) & Zero-Alloc
+Section 40: Wasm Release Stripping (native `--wasm-strip`, formerly `lib/db/wasm_release.aln`) & Zero-Alloc
 Fast Paths (`lib/db/embed_wasm_accounts.aln`, `lib/db/store.aln`)
 ================================================================================
 -/
@@ -10032,12 +10032,12 @@ structure W14WasmMod where
   ver   : Nat
   secs  : List W14WasmSec
 
-/-- Exact debug-section predicate of `wasm_release.aln:debug-section?`. -/
+/-- Debug-section predicate of the release strip (the compiler emits only `name`, which `--wasm-strip` omits). -/
 def w14IsDebugSec (s : W14WasmSec) : Bool :=
   (s.secId == 0) &&
   (s.customName == "name" || s.customName == "producers" || s.customName == "sourceMappingURL")
 
-/-- Exact model of `wasm_release.aln:strip-debug-sections`. -/
+/-- Release strip model: drop debug sections, keep every other section verbatim and in order. -/
 def w14StripDebug (m : W14WasmMod) : Option W14WasmMod :=
   if m.magic == 1836278016 && m.ver == 1 then
     some { magic := m.magic, ver := m.ver, secs := m.secs.filter (fun s => !w14IsDebugSec s) }
