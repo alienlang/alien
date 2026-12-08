@@ -380,8 +380,8 @@ xcl_a64_dpr(W) ->
         end
     end.
 
-%% Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-%% 3-source multiplies.
+%% Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+%% pointer authentication fails closed), 3-source multiplies.
 % -spec xcl_a64_dpr2(integer(), integer(), integer(), integer()) -> any().
 xcl_a64_dpr2(W, Rd, Rn, Rm) ->
     case ((W band 1608515584) =:= 448790528) of
@@ -401,11 +401,14 @@ xcl_a64_dpr2(W, Rd, Rn, Rm) ->
         end;
         false -> case ((W band 1608515584) =:= 1522532352) of
             true -> O_1 = xcl_ab(W, 10, 6),
-            case (O_1 =< 3) of
-                true -> xcl_a4(xcl_az(Rd), xcl_az(Rn), "rbit/rev");
-                false -> case (O_1 =< 5) of
-                    true -> xcl_ins(4, 13, xcl_az(Rd), xcl_az(Rn), nil, -1, "clz/cls");
-                    false -> xcl_bad(4, "unmodeled 1-source")
+            case ((not (xcl_ab(W, 16, 5) =:= 0)) orelse (xcl_ab(W, 29, 1) =:= 1)) of
+                true -> xcl_bad(4, "unmodeled 1-source (pointer authentication)");
+                false -> case (O_1 =< 3) of
+                    true -> xcl_a4(xcl_az(Rd), xcl_az(Rn), "rbit/rev");
+                    false -> case (O_1 =< 5) of
+                        true -> xcl_ins(4, 13, xcl_az(Rd), xcl_az(Rn), nil, -1, "clz/cls");
+                        false -> xcl_bad(4, "unmodeled 1-source")
+                    end
                 end
             end;
             false -> case ((W band 4292934656) =:= 2613083136) of
@@ -741,7 +744,7 @@ xcl_a64_simd(W) ->
     end.
 
 %% Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-%% saba/uaba and fmla also read the destination.
+%% saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 % -spec xcl_a64_3same(integer(), integer(), integer(), integer()) -> any().
 xcl_a64_3same(W, Rd, Rn, Rm) ->
     O = xcl_ab(W, 11, 5),
@@ -756,7 +759,8 @@ xcl_a64_3same(W, Rd, Rn, Rm) ->
                 false -> case (((O =:= 3) andalso (U =:= 1) andalso (Sz > 0)) orelse
                     (O =:= 15) orelse
                     (O =:= 18) orelse
-                    (O =:= 25)) of
+                    (O =:= 25) orelse
+                    ((O =:= 29) andalso (U =:= 0))) of
                     true -> xcl_a4([Rd], [Rd, Rn, Rm], "simd 3-same acc");
                     false -> xcl_a4([Rd], [Rn, Rm], "simd 3-same")
                 end
@@ -1086,7 +1090,28 @@ xcl_unit_cases() ->
             "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
             nil,
             "missing zeroization"
-        ]
+        ],
+        ["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", nil, "pointer authentication"],
+        ["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", nil, "pointer authentication"],
+        ["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", nil, "secret left in v0"],
+        ["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""],
+        [
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+            nil,
+            "secret left in v0"
+        ],
+        [
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+            nil,
+            "secret left in v0"
+        ],
+        ["x86-64", "488b07 31c9 660f8500000000 c3", nil, "operand-size prefixed"],
+        ["x86-64", "66eb00 c3", nil, "operand-size prefixed"],
+        ["x86-64", "66c3", nil, "operand-size prefixed"],
+        ["x86-64", "f3c3", true, ""],
+        ["x86-64", "31c9 480f8500000000 c3", true, ""]
     ].
 
 %% True when some message of errs contains needle.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 221 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 226 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_word/4, xct_rg_write_loop/5, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_load/3, xct_tc_load_span_loop/4, xct_tc_load_span/4, xct_tc_any_secret_p/1, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_word/4, xct_rg_write_loop/5, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_noret_check/3, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -204,6 +204,23 @@ xct_rs_add_unk(Rs) ->
     true -> #{};
     false -> Rs
 end, "unk", true).
+
+%% Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+%% unattributed region for a stack address (the frame offset is lost).
+xct_mem_rs(V) ->
+    case al_null(xct_so(V)) of
+        true -> xct_rs(V);
+        false -> xct_rs_add_unk(xct_rs(V))
+    end.
+
+%% Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+%% unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+% -spec xct_span_rs(any(), integer()) -> any().
+xct_span_rs(Rs, Off) ->
+    case ((Rs =:= nil orelse Rs =:= []) orelse ((Off band 7) =:= 0)) of
+        true -> Rs;
+        false -> xct_rs_add_unk(Rs)
+    end.
 
 %% Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 xct_rs_join(A, B) ->
@@ -411,7 +428,7 @@ xct_and(A, B) ->
                         case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end
                 end
         end,
-        xct_rs_union(xct_rs(A), xct_rs(B)),
+        xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
         nil
     ),
     case (al_truthy(xct_nn(A)) orelse al_truthy(xct_nn(B))) of
@@ -427,7 +444,7 @@ xct_or(A, B) ->
         (xct_ko(A) bor xct_ko(B)),
         case al_truthy(xct_hz(A)) of true -> xct_hz(B); false -> nil end,
         case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end,
-        xct_rs_union(xct_rs(A), xct_rs(B)),
+        xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
         nil
     ).
 
@@ -441,7 +458,7 @@ xct_xor(A, B) ->
         Ko,
         case al_truthy(xct_hz(A)) of true -> xct_hz(B); false -> nil end,
         case al_truthy(xct_fx(A)) of true -> xct_fx(B); false -> nil end,
-        xct_rs_union(xct_rs(A), xct_rs(B)),
+        xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
         nil
     ).
 
@@ -580,7 +597,7 @@ xct_mul(A, B) ->
         true -> 16;
         false -> al_wrap((Za + Zb))
     end,
-    Rs = xct_rs_union(xct_rs(A), xct_rs(B)),
+    Rs = xct_rs_union(xct_mem_rs(A), xct_mem_rs(B)),
     case (al_truthy(xct_known_p(A)) andalso al_truthy(xct_known_p(B))) of
         true -> xct_with_rs(xct_const((xct_ko(A) * xct_ko(B))), Rs, nil);
         false ->
@@ -618,7 +635,7 @@ xct_shl_k(A, K) ->
             al_null(xct_so(A))) of
             true -> xct_const(al_wrap((xct_ko(A) bsl (K band 63))));
             false -> case (K >= 16) of
-                true -> xct_mk(xct_s(A), 65535, 0, nil, nil, xct_rs(A), nil);
+                true -> xct_mk(xct_s(A), 65535, 0, nil, nil, xct_mem_rs(A), nil);
                 false -> HzNn = case al_truthy(xct_hz(A)) of
                     true ->
                         (al_null(xct_rs(A)) andalso al_null(xct_so(A)));
@@ -647,7 +664,7 @@ xct_shl_k(A, K) ->
                         _ ->
                             case al_truthy(FxNn) of true -> xct_sm(A); false -> nil end
                     end,
-                    xct_rs(A),
+                    xct_mem_rs(A),
                     nil
                 ),
                 case (al_truthy(HzNn) orelse al_truthy(FxNn)) of
@@ -675,7 +692,7 @@ xct_shr_k(A, K, ArithP) ->
                     end
             end
     end,
-    Rs = xct_rs(A),
+    Rs = xct_mem_rs(A),
     case (K =< 0) of
         true -> A;
         false -> case ((K >= 16) andalso al_truthy(xct_hz(A))) of
@@ -703,18 +720,18 @@ xct_shr_k(A, K, ArithP) ->
 
 %% Bitwise not.
 xct_not(A) ->
-    xct_mk(xct_s(A), xct_ko(A), xct_kz(A), nil, xct_fx(A), xct_rs(A), nil).
+    xct_mk(xct_s(A), xct_ko(A), xct_kz(A), nil, xct_fx(A), xct_mem_rs(A), nil).
 
 %% A data-dependent scalar result of the given operands with no known bits.
 % -spec xct_data(list()) -> any().
 xct_data(Avs) ->
-    Rs = xav_list_fold(fun(Acc, V) -> xct_rs_union(Acc, xct_rs(V)) end, nil, Avs),
+    Rs = xav_list_fold(fun(Acc, V) -> xct_rs_union(Acc, xct_mem_rs(V)) end, nil, Avs),
     xct_mk(xav_list_any_p(fun(V_1) -> (not al_null(xct_s(V_1))) end, Avs), 0, 0, nil, nil, Rs, nil).
 
 %% Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 % -spec xct_zext(any(), integer()) -> any().
 xct_zext(A, W) ->
-    Rs = xct_rs(A),
+    Rs = xct_mem_rs(A),
     case (W =< 1) of
         true -> xct_mk(xct_s(A), (xct_kz(A) bor 65534), (xct_ko(A) band 1), true, true, Rs, nil);
         false -> case (W =< 8) of
@@ -848,18 +865,24 @@ xct_viol(C, Msg) ->
 
 %% Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
 %% and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+%% The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+%% while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+%% helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 % -spec xct_rg_get(xai_cfg_map(), string()) -> any().
 xct_rg_get(C, Id) ->
     R = maps:get(Id, maps:get("store", C, nil), nil),
-    case (not (R =:= nil orelse R =:= [])) of
-        true -> R;
-        false -> case (Id =:= "const") of
-            true -> al_vec([nil, nil, true, "obj"]);
-            false -> case (al_truthy(xav_str_starts_with_p(Id, "g:")) andalso
-                (al_truthy(xct_const_cell_p(al_sub(Id, 2, al_len(Id)))) orelse
-                    (not al_truthy(maps:get("unkst", C, nil))))) of
+    case (Id =:= "tcb") of
+        true -> al_vec([true, true, nil, "obj"]);
+        false -> case (not (R =:= nil orelse R =:= [])) of
+            true -> R;
+            false -> case (Id =:= "const") of
                 true -> al_vec([nil, nil, true, "obj"]);
-                false -> al_vec([true, true, nil, "obj"])
+                false -> case (al_truthy(xav_str_starts_with_p(Id, "g:")) andalso
+                    (al_truthy(xct_const_cell_p(al_sub(Id, 2, al_len(Id)))) orelse
+                        (not al_truthy(maps:get("unkst", C, nil))))) of
+                    true -> al_vec([nil, nil, true, "obj"]);
+                    false -> al_vec([true, true, nil, "obj"])
+                end
             end
         end
     end.
@@ -1237,72 +1260,82 @@ xct_tc_val_slot_p(Off) ->
     (((Off band 7) =:= 0) andalso
         (((Off >= 232) andalso (Off < 264)) orelse ((Off >= 512) andalso (Off < 8704)))).
 
-%% Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-%% written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-%% join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-%% holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+%% True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+%% belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+% -spec xct_tc_in_block_p(integer(), integer()) -> boolean().
+xct_tc_in_block_p(Off, W) ->
+    ((Off >= 0) andalso (al_wrap((Off + W)) =< 131072)).
+
+%% Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+%% secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+%% address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+%% and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+%% A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+%% the plain-data words it may also reach the TCB (xca-tc-p).
+% -spec xct_tc_init_av(integer()) -> any().
+xct_tc_init_av(Off) ->
+    xct_mk(
+        nil,
+        0,
+        0,
+        nil,
+        nil,
+        case al_truthy(xav_tc_clean_p(Off, 8)) of
+            true -> xct_unk_rs();
+            false -> al_put(xct_unk_rs(), "tcb", true)
+        end,
+        nil
+    ).
+
+%% Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+%% wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+%% the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+%% receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+%% the rounds converge, and records a violation: in the final round the map holds every store of the converged
+%% analysis, so such a read is a genuinely unwritten slot (fail closed).
 % -spec xct_tc_load(xai_cfg_map(), integer(), string()) -> any().
 xct_tc_load(C, Off, Where) ->
     V = maps:get(Off, maps:get("gs", C, nil), nil),
     case (not (V =:= nil orelse V =:= [])) of
-        true -> {values, C, V};
+        true -> {values, C, xct_join(V, xct_tc_init_av(Off))};
         false -> case al_truthy(xct_tc_val_slot_p(Off)) of
             true -> {values, xct_viol(
     C,
     (Where ++ ": read of thread-context value slot " ++ al_str(Off) ++ " that no analyzed code writes (fail closed)")
 ), xct_mk(nil, 7, 0, nil, true, nil, nil)};
-            false -> {values, C, xct_pub()}
+            false -> {values, C, xct_tc_init_av(Off)}
         end
     end.
 
-%% Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
-%% Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
-%% and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
-% -spec xct_tc_load_span_loop(xai_cfg_map(), list(), string(), any()) -> any().
-xct_tc_load_span_loop(C, Slots, Where, Acc) ->
+%% Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+%% unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+% -spec xct_tc_load_span_loop(xai_cfg_map(), list(), string(), any(), any()) -> any().
+xct_tc_load_span_loop(C, Slots, Where, S, Rs) ->
     case (Slots =:= nil orelse Slots =:= []) of
-        true -> {values, C, Acc};
+        true -> {values, C, S, Rs};
         false ->
             {values, C1, V} = xct_tc_load(C, al_car(Slots), Where),
             xct_tc_load_span_loop(
                 C1,
                 al_cdr(Slots),
                 Where,
-                case (Acc =:= nil orelse Acc =:= []) of
-                    true -> V;
-                    false -> xct_join(Acc, V)
-                end
+                case S of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not al_null(xct_s(V)))
+                end,
+                xct_rs_union(Rs, xct_mem_rs(V))
             )
     end.
 
+%% Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+%% joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+%% slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+%% (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
 % -spec xct_tc_load_span(xai_cfg_map(), integer(), integer(), string()) -> any().
 xct_tc_load_span(C, Off, W, Where) ->
-    case (((Off band 7) =:= 0) andalso (W =:= 8)) of
-        true -> xct_tc_load(C, Off, Where);
-        false ->
-            {values, C1, V} = xct_tc_load_span_loop(C, xcb_span(Off, W), Where, nil),
-            {values, C1, xct_mk(xct_s(V), 0, 0, nil, (W =< 4), nil, nil)}
-    end.
-
-%% True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
-% -spec xct_tc_any_secret_p(xai_cfg_map()) -> boolean().
-xct_tc_any_secret_p(C) ->
-    R = maps:get("tcb", maps:get("store", C, nil), nil),
-    Gs = maps:get("gs", C, nil),
-    case maps:get("unkst", C, nil) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case ((not (R =:= nil orelse R =:= [])) andalso
-                (not al_null(case al_at(R, 0) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_at(R, 1) end))) of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                _ ->
-                    xav_list_any_p(
-                        fun(K) -> V = maps:get(K, Gs, nil),
-                            ((not (V =:= nil orelse V =:= [])) andalso (not al_null(xct_s(V)))) end,
-                        maps:keys(Gs)
-                    )
-            end
-    end.
+    {values, C1, S, Rs} = xct_tc_load_span_loop(C, xcb_span(Off, W), Where, nil, nil),
+    {values, C1, xct_mk(S, 0, 0, nil, (W =< 4), xct_span_rs(Rs, Off), nil)}.
 
 %% True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
 %% interned symbol (xsym_*), a BigInt literal (xbig_*) or the runtime's frozen empty-string root (rt_val_empty_str).
@@ -1642,20 +1675,7 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
                                                 false -> case (Kind =:= "sbpush") of
                                                     true -> C1_3 = xct_need_fixnum(xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where), A1, Name, Where),
                                                     {values, xct_rg_write_loop(C1_3, xct_base_ids(A0), 24, xct_s(A1), nil), A0};
-                                                    false -> C1_4 = xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where),
-                                                    {values, Ms, Mfx} = xct_rg_read_meta(C1_4, xct_base_ids(A0)),
-                                                    {values, Cs, Cfx} = xct_rg_read_loop(C1_4, xct_base_ids(A0), 24, nil, true),
-                                                    {values, xct_rg_put(
-    case al_truthy(Ms) of
-        true -> xct_viol(C1_4, (Where ++ ": secret buffer length passed to " ++ Name ++ " (length-dependent copy)"));
-        false -> C1_4
-    end,
-    Site,
-    Ms,
-    Cs,
-    nil,
-    "str"
-), xct_ptr_av(Site, "str")}
+                                                    false -> xct_rt_sbstr(C, Name, A0, Site, Where)
                                                 end
                                             end
                                         end
@@ -1668,6 +1688,33 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
             end
         end
     end.
+
+%% CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+%% the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+%% consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+%% last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+%% (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+%% consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+% -spec xct_rt_sbstr(xai_cfg_map(), string(), any(), string(), string()) -> any().
+xct_rt_sbstr(C, Name, A0, Site, Where) ->
+    C1 = xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where),
+    Ids = xct_base_ids(A0),
+    Fb = (Name =:= "rt_fbip_strbuf_to_str"),
+    {values, Ms, Mfx} = xct_rg_read_meta(C1, Ids),
+    {values, Cs, Cfx} = xct_rg_read_loop(C1, Ids, 24, nil, true),
+    C2 = case al_truthy(Ms) of
+        true -> xct_viol(C1, (Where ++ ": secret buffer length passed to " ++ Name ++ " (length-dependent copy)"));
+        false -> C1
+    end,
+    C3 = case al_truthy(Fb) of
+        true -> xct_rg_write_loop(xct_rg_write_loop(C2, Ids, 8, Ms, true), Ids, 24, Cs, nil);
+        false -> C2
+    end,
+    Sv = xct_ptr_av(Site, "str"),
+    {values, xct_rg_put(C3, Site, Ms, Cs, nil, "str"), case al_truthy(Fb) of
+    true -> xct_with_rs(Sv, xct_rs_union(xct_rs(Sv), xct_mem_rs(A0)), nil);
+    false -> Sv
+end}.
 
 %% CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
 %% the substring bounds must be public (they fix every branch, copy length and allocation); the bytes are copied with
@@ -1704,7 +1751,7 @@ xct_rt_strcopy(C, Name, Args, Site, Where) ->
     {values, Ms, Mfx} = xct_rg_read_meta(C2, Ids),
     {values, Cs, Cfx} = xct_rg_read_loop(C2, Ids, 16, nil, true),
     Rs = xav_list_fold(
-        fun(Acc_2, V_2) -> xct_rs_union(Acc_2, xct_rs(V_2)) end,
+        fun(Acc_2, V_2) -> xct_rs_union(Acc_2, xct_mem_rs(V_2)) end,
         al_put(al_put(#{}, Site, true), "const", true),
         Srcs
     ),
@@ -2901,14 +2948,27 @@ xct_eval_store(C, Op, Args) ->
         end
     end.
 
-%% Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
-%% secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
-% -spec xct_store_taint(xai_cfg_map(), any()) -> boolean().
-xct_store_taint(C, V) ->
+%% True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+%% control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+% -spec xct_reach_taint(xai_cfg_map(), any()) -> boolean().
+xct_reach_taint(C, V) ->
     case (not al_null(xct_s(V))) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             case (not al_null(xct_rs(V))) of true -> xct_reach_secret_p(C, V); false -> nil end
+    end.
+
+%% Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+%% reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+%% drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+%% stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
+% -spec xct_store_taint(xai_cfg_map(), any()) -> boolean().
+xct_store_taint(C, V) ->
+    case xct_reach_taint(C, V) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((not al_null(xct_so(V))) orelse
+                ((not al_null(xct_rs(V))) andalso maps:is_key("tcb", xct_rs(V))))
     end.
 
 %% Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
