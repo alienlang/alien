@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
+-export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
 %% `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
 %% `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
@@ -1608,6 +1608,16 @@ xav_amir_nhr_reg_dirty_p(Fpm, R) ->
             false -> 8
         end) =:= 0))).
 
+%% True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
+%% may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+% -spec xav_amir_nhr_reg_partial_p(xai_fp_map(), integer()) -> boolean().
+xav_amir_nhr_reg_partial_p(Fpm, R) ->
+    ((al_len(Fpm) > 0) andalso
+        (not ((al_map_get_or(Fpm, 39, 0) band case (R =:= 12) of
+            true -> 16;
+            false -> 32
+        end) =:= 0))).
+
 %% True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
 % -spec xav_amir_nhr_unsaved_decl_p(xai_fp_map()) -> boolean().
 xav_amir_nhr_unsaved_decl_p(Fpm) ->
@@ -1763,36 +1773,132 @@ xav_amir_jtbl_meta_local_p(Jtbls, Tlbl, L2b) ->
 %% position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
 %% frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
 % local
-% -spec xav_amir_nhr_pro_hdr(list()) -> integer().
-xav_amir_nhr_pro_hdr(Insts) ->
-    case (not (is_list(Insts) andalso Insts =/= [])) of
-        true -> 0;
-        false -> case (al_pairp(al_car(Insts)) andalso (al_car(al_car(Insts)) =:= 0)) of
-            true -> xav_amir_nhr_pro_hdr(al_cdr(Insts));
-            false -> case (al_pairp(al_cdr(Insts)) andalso al_pairp(al_cdr(al_cdr(Insts)))) of
-                true -> I0 = al_car(Insts),
-                I1 = al_car(al_cdr(Insts)),
-                I2 = al_car(al_cdr(al_cdr(Insts))),
-                case ((is_list(I0) andalso I0 =/= []) andalso
-                    (al_car(I0) =:= 18) andalso
-                    al_pairp(al_cdr(I0)) andalso
-                    (al_nth(1, I0) =:= 5) andalso
-                    (is_list(I1) andalso I1 =/= []) andalso
-                    (al_car(I1) =:= 1) andalso
-                    al_pairp(al_cdr(I1)) andalso
-                    al_pairp(al_cdr(al_cdr(I1))) andalso
-                    (al_nth(1, I1) =:= 5) andalso
-                    (al_nth(2, I1) =:= 4) andalso
-                    (is_list(I2) andalso I2 =/= []) andalso
-                    (al_car(I2) =:= 20) andalso
-                    al_pairp(al_cdr(I2)) andalso
-                    is_number(al_nth(1, I2))) of
-                    true -> xav_amir_nhr_hdr_meta(al_nth(1, I2));
-                    false -> 0
-                end;
-                false -> 0
+% -spec xav_amir_ins2_p(any(), integer(), any()) -> boolean().
+xav_amir_ins2_p(Ins, Op, A1) ->
+    ((is_list(Ins) andalso Ins =/= []) andalso
+        (al_car(Ins) =:= Op) andalso
+        al_pairp(al_cdr(Ins)) andalso
+        (al_nth(1, Ins) =:= A1) andalso
+        al_null(al_cdr(al_cdr(Ins)))).
+
+%% Exact 3-element instruction predicate `(op a1 a2)` for canonical prologue guard matching.
+% local
+% -spec xav_amir_ins3_p(any(), integer(), any(), any()) -> boolean().
+xav_amir_ins3_p(Ins, Op, A1, A2) ->
+    ((is_list(Ins) andalso Ins =/= []) andalso
+        (al_car(Ins) =:= Op) andalso
+        al_pairp(al_cdr(Ins)) andalso
+        al_pairp(al_cdr(al_cdr(Ins))) andalso
+        (al_nth(1, Ins) =:= A1) andalso
+        (al_nth(2, Ins) =:= A2) andalso
+        al_null(al_cdr(al_cdr(al_cdr(Ins))))).
+
+%% Drop leading `(0 lbl)` entry labels before inspecting the canonical entry guard and frame header.
+% local
+% -spec xav_amir_nhr_skip_lbls(list()) -> list().
+xav_amir_nhr_skip_lbls(Insts) ->
+    case ((is_list(Insts) andalso Insts =/= []) andalso
+        al_pairp(al_car(Insts)) andalso
+        (al_car(al_car(Insts)) =:= 0)) of
+        true -> xav_amir_nhr_skip_lbls(al_cdr(Insts));
+        false -> Insts
+    end.
+
+%% Skip at most one canonical `xa-be-x64-emit-stack-guard` sequence (fast <=4 KiB, large i32, or huge) at entry.
+% local
+% -spec xav_amir_nhr_skip_stack_guard(list()) -> list().
+xav_amir_nhr_skip_stack_guard(Insts) ->
+    N = xav_list_len(Insts),
+    case ((N >= 3) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(0, Insts), 70, 11, 504)) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(1, Insts), 22, 4, 11)) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(2, Insts), 5, "be", "rt_sb_stack_err"))) of
+        true -> al_cdr(al_cdr(al_cdr(Insts)));
+        false -> case ((N >= 8) andalso
+            al_truthy(xav_amir_ins3_p(al_nth(0, Insts), 70, 11, 504)) andalso
+            al_truthy(xav_amir_ins3_p(al_nth(1, Insts), 28, 11, 11)) andalso
+            al_pairp(al_nth(2, Insts)) andalso
+            (al_car(al_nth(2, Insts)) =:= 5) andalso
+            al_pairp(al_cdr(al_nth(2, Insts))) andalso
+            al_pairp(al_cdr(al_cdr(al_nth(2, Insts)))) andalso
+            (al_nth(1, al_nth(2, Insts)) =:= "e") andalso
+            is_list(al_nth(2, al_nth(2, Insts))) andalso
+            al_null(al_cdr(al_cdr(al_cdr(al_nth(2, Insts))))) andalso
+            al_pairp(al_nth(3, Insts)) andalso
+            (al_car(al_nth(3, Insts)) =:= 11) andalso
+            al_pairp(al_cdr(al_nth(3, Insts))) andalso
+            al_pairp(al_cdr(al_cdr(al_nth(3, Insts)))) andalso
+            (al_nth(1, al_nth(3, Insts)) =:= 11) andalso
+            al_truthy(fixnump(al_nth(2, al_nth(3, Insts)))) andalso
+            (al_nth(2, al_nth(3, Insts)) > 4096) andalso
+            al_null(al_cdr(al_cdr(al_cdr(al_nth(3, Insts))))) andalso
+            al_truthy(xav_amir_ins3_p(al_nth(4, Insts), 5, "b", "rt_sb_stack_err")) andalso
+            al_truthy(xav_amir_ins3_p(al_nth(5, Insts), 22, 4, 11)) andalso
+            al_truthy(xav_amir_ins3_p(al_nth(6, Insts), 5, "be", "rt_sb_stack_err")) andalso
+            al_truthy(xav_amir_ins2_p(al_nth(7, Insts), 0, al_nth(2, al_nth(2, Insts))))) of
+            true -> al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Insts))))))));
+            false -> case ((N >= 5) andalso
+                al_truthy(xav_amir_ins3_p(al_nth(0, Insts), 70, 11, 504)) andalso
+                al_truthy(xav_amir_ins3_p(al_nth(1, Insts), 28, 11, 11)) andalso
+                al_pairp(al_nth(2, Insts)) andalso
+                (al_car(al_nth(2, Insts)) =:= 5) andalso
+                al_pairp(al_cdr(al_nth(2, Insts))) andalso
+                al_pairp(al_cdr(al_cdr(al_nth(2, Insts)))) andalso
+                (al_nth(1, al_nth(2, Insts)) =:= "e") andalso
+                is_list(al_nth(2, al_nth(2, Insts))) andalso
+                al_null(al_cdr(al_cdr(al_cdr(al_nth(2, Insts))))) andalso
+                al_truthy(xav_amir_ins2_p(al_nth(3, Insts), 7, "rt_sb_stack_err")) andalso
+                al_truthy(xav_amir_ins2_p(al_nth(4, Insts), 0, al_nth(2, al_nth(2, Insts))))) of
+                true -> al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Insts)))));
+                false -> Insts
             end
         end
+    end.
+
+%% Skip at most one canonical `xa-be-x64-emit-sb-fuel` entry fuel tick sequence before `push rbp`.
+% local
+% -spec xav_amir_nhr_skip_sb_fuel(list()) -> list().
+xav_amir_nhr_skip_sb_fuel(Insts) ->
+    case ((xav_list_len(Insts) >= 4) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(0, Insts), 70, 11, 328)) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(1, Insts), 12, 11, 1)) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(2, Insts), 71, 328, 11)) andalso
+        al_truthy(xav_amir_ins3_p(al_nth(3, Insts), 5, "l", "rt_sandbox_fuel_err"))) of
+        true -> al_cdr(al_cdr(al_cdr(al_cdr(Insts))));
+        false -> Insts
+    end.
+
+%% Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
+%% canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+% local
+% -spec xav_amir_nhr_pro_hdr(list()) -> integer().
+xav_amir_nhr_pro_hdr(Insts) ->
+    Body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_lbls(Insts))),
+    case ((is_list(Body) andalso Body =/= []) andalso
+        al_pairp(al_cdr(Body)) andalso
+        al_pairp(al_cdr(al_cdr(Body)))) of
+        true ->
+            I0 = al_car(Body),
+            I1 = al_car(al_cdr(Body)),
+            I2 = al_car(al_cdr(al_cdr(Body))),
+            case ((is_list(I0) andalso I0 =/= []) andalso
+                (al_car(I0) =:= 18) andalso
+                al_pairp(al_cdr(I0)) andalso
+                (al_nth(1, I0) =:= 5) andalso
+                (is_list(I1) andalso I1 =/= []) andalso
+                (al_car(I1) =:= 1) andalso
+                al_pairp(al_cdr(I1)) andalso
+                al_pairp(al_cdr(al_cdr(I1))) andalso
+                (al_nth(1, I1) =:= 5) andalso
+                (al_nth(2, I1) =:= 4) andalso
+                (is_list(I2) andalso I2 =/= []) andalso
+                (al_car(I2) =:= 20) andalso
+                al_pairp(al_cdr(I2)) andalso
+                is_number(al_nth(1, I2))) of
+                true -> xav_amir_nhr_hdr_meta(al_nth(1, I2));
+                false -> 0
+            end;
+        false -> 0
     end.
 
 %% Scan unframed `insts` for ordered compact `push -> pop` pairs of `r12`/`r13` (rejecting any function containing

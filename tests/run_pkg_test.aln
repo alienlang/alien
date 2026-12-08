@@ -4961,7 +4961,7 @@
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "peg_syntax" "peg_vm" "peg"))
     (run-modes repo-dir alien "peg --strict-types --caps none" "tests/peg_test.aln"
-      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED digest=1522820164778861" (all-modes))
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED digest=1573908768876304" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "peg" "tests/peg_test.aln")
     (run-modes repo-dir alien "peg_hostile crafted + 80,000 mutants (0 raises) --strict-types --caps io,fs-ro,try"
       "tests/peg_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))

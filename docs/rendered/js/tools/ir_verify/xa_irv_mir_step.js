@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 76 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 77 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -513,8 +513,51 @@ function xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be)
  * written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
  */
 // local
+/** @param {readonly unknown[]} ins @param {bigint} op @param {bigint} r @param {boolean} framed @param {boolean} rbpSaved @param {bigint} metaNgc @param {bigint} flags @param {XaiFpMap} fpm @param {boolean} isUncountedCsSave @returns {boolean} */
+function xavAmirNhrReadOkP(ins, prevIns, op, r, framed, rbpSaved, metaNgc, flags, fpm, soffs, isUncountedCsSave) {
+  return al_or(
+    (al_truthy(isUncountedCsSave) ? al_bool((xavI3(ins) === r)) : null),
+    () => al_or(
+      (
+        (op === 18n)
+          ? (
+            (xavI1(ins) === r)
+              ? xavAmirCompactPushCsP(r, framed, rbpSaved, metaNgc, flags, fpm, soffs, true)
+              : null
+          )
+          : null
+      ),
+      () => al_or(
+        ((op === 140n) ? ((xavI2(ins) === r) ? xavAmirNhrSavedP(fpm, r) : null) : null),
+        () => al_or(
+          (
+            al_truthy(xavAmirSetccZextP(ins, prevIns))
+              ? ((xavI1(ins) === r) ? xavAmirNhrSavedP(fpm, r) : null)
+              : null
+          ),
+          () => (
+            al_truthy(xavAmirNhrSavedP(fpm, r))
+              ? (
+                al_truthy(xavAmirNhrRegDirtyP(fpm, r))
+                  ? al_bool((!(al_truthy(xavAmirNhrRegPartialP(fpm, r)))))
+                  : null
+              )
+              : null
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+ * in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+ * same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+ */
+// local
 /** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {string} fnName @param {bigint} idx @param {readonly unknown[]} rtTbls @param {bigint} rmask @param {boolean} isUncountedCsSave @returns {string} */
-function xavAmirNhrReadErr(ins, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave) {
+function xavAmirNhrReadErr(ins, prevIns, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave) {
   if (((rmask & 12288n) === 0n)) {
     return "";
   } else {
@@ -530,27 +573,11 @@ function xavAmirNhrReadErr(ins, st, fnName, idx, metaNgc, rtTbls, rmask, isUncou
       const soffs = al_at(st, 7n);
       const bad12 = (
         al_bool((!((rmask & 4096n) === 0n))) &&
-        (
-          al_bool((!(al_truthy(isUncountedCsSave) && (xavI3(ins) === 12n)))) &&
-          (
-            al_bool((!((op === 18n) &&
-              (xavI1(ins) === 12n) &&
-              al_truthy(xavAmirCompactPushCsP(12n, framed, rbpSaved, metaNgc, flags, fpm, soffs, true))))) &&
-            al_bool((!(al_truthy(xavAmirNhrSavedP(fpm, 12n)) && al_truthy(xavAmirNhrRegDirtyP(fpm, 12n)))))
-          )
-        )
+        al_bool((!(al_truthy(xavAmirNhrReadOkP(ins, prevIns, op, 12n, framed, rbpSaved, metaNgc, flags, fpm, soffs, isUncountedCsSave)))))
       );
       const bad13 = (
         al_bool((!((rmask & 8192n) === 0n))) &&
-        (
-          al_bool((!(al_truthy(isUncountedCsSave) && (xavI3(ins) === 13n)))) &&
-          (
-            al_bool((!((op === 18n) &&
-              (xavI1(ins) === 13n) &&
-              al_truthy(xavAmirCompactPushCsP(13n, framed, rbpSaved, metaNgc, flags, fpm, soffs, true))))) &&
-            al_bool((!(al_truthy(xavAmirNhrSavedP(fpm, 13n)) && al_truthy(xavAmirNhrRegDirtyP(fpm, 13n)))))
-          )
-        )
+        al_bool((!(al_truthy(xavAmirNhrReadOkP(ins, prevIns, op, 13n, framed, rbpSaved, metaNgc, flags, fpm, soffs, isUncountedCsSave)))))
       );
       if (al_truthy(bad12)) {
         return (fnName + "@" + al_str(idx) + ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function");
@@ -602,7 +629,7 @@ function xavAmirStepRegs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
   );
   const nhrRerr = (
     al_equal(rerr, "")
-      ? xavAmirNhrReadErr(ins, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave)
+      ? xavAmirNhrReadErr(ins, prevIns, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave)
       : ""
   );
   if ((!(al_equal(rerr, "")))) {
@@ -747,13 +774,21 @@ function xavAmirNhrStepCs(nhrCs0, op, ins, isUncountedCsSave, isCpPush, isCpPop,
       })()
       : null
   );
-  const c2 = (al_truthy(r12Pop) ? (c1 & (5n ^ -1n)) : (al_truthy(r12Rm) ? (c1 & (4n ^ -1n)) : ((al_truthy(w12) && (!((c1 & 1n) === 0n))) ? (c1 | 4n) : c1)));
+  const c2 = (al_truthy(r12Pop) ? (c1 & (21n ^ -1n)) : (al_truthy(r12Rm) ? (c1 & (20n ^ -1n)) : ((al_truthy(w12) && (!((c1 & 1n) === 0n))) ? (
+    ((op === 140n) && (((c1 & 4n) === 0n) || (!((c1 & 16n) === 0n))))
+      ? (c1 | 20n)
+      : ((c1 | 4n) & (16n ^ -1n))
+  ) : c1)));
   if (al_truthy(r13Pop)) {
-    return (c2 & (10n ^ -1n));
+    return (c2 & (42n ^ -1n));
   } else if (al_truthy(r13Rm)) {
-    return (c2 & (8n ^ -1n));
+    return (c2 & (40n ^ -1n));
   } else if ((al_truthy(w13) && (!((c2 & 2n) === 0n)))) {
-    return (c2 | 8n);
+    if (((op === 140n) && (((c2 & 8n) === 0n) || (!((c2 & 32n) === 0n))))) {
+      return (c2 | 40n);
+    } else {
+      return ((c2 | 8n) & (32n ^ -1n));
+    }
   } else {
     return c2;
   }

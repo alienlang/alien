@@ -4328,8 +4328,7 @@ fn xa_air_opt_l_dp_all_entry_or_be_p(ps: Val, from_b: Val, tid: Val, idom: Val) 
 }
 
 /// True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
-// local
-fn xa_air_opt_l_dp_loop_entry_p(from_b: Val, tid: Val, preds_m: Val, idom: Val) -> Val {
+pub fn xa_air_opt_l_dp_loop_entry_p(from_b: Val, tid: Val, preds_m: Val, idom: Val) -> Val {
     let ps = preds_m.get(tid);
     if pairp(ps) {
         if (!(al_truthy(&(xa_air_v_dom_p(tid, from_b, idom))))) {
