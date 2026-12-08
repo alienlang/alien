@@ -2608,7 +2608,7 @@ fn xa_air_rt_w2p_actor_part_02() -> Val {
                                                 vec![sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), vec![sym("-"), sym("obj"), 16]],
                                                 0
                                             ],
-                                            vec![sym("ret"), -1]
+                                            vec![sym("ret"), -3]
                                         ]
                                     ]
                                 ]
@@ -2737,7 +2737,7 @@ fn xa_air_rt_w2p_actor_part_02() -> Val {
                                                     vec![sym("call"), "rt_w1s_fut_weak_reg_tc", sym("dst_tc"), sym("dst"), sym("pend2"), 0],
                                                     0
                                                 ],
-                                                vec![sym("ret"), -1],
+                                                vec![sym("ret"), -3],
                                                 vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("pend2"), 56]], 0, 1]
                                             ]
                                         ]
@@ -2844,7 +2844,7 @@ fn xa_air_rt_w2p_actor_part_03() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
-                        vec![sym("ret"), vec![None], -1, 0, 0]
+                        vec![sym("ret"), vec![None], -3, 0, 0]
                     ],
                     vec![
                         sym("let*"),
@@ -2876,11 +2876,11 @@ fn xa_air_rt_w2p_actor_part_03() -> Val {
                             ],
                             vec![
                                 sym("if"),
-                                vec![sym("=="), sym("ncw"), -1],
+                                vec![sym("or"), vec![sym("=="), sym("ncw"), -1], vec![sym("=="), sym("ncw"), -3]],
                                 vec![
                                     sym("progn"),
                                     vec![sym("sys-void"), sym("munmap"), sym("m"), sym("tot_map")],
-                                    vec![sym("ret"), vec![None], -1, 0, 0]
+                                    vec![sym("ret"), vec![None], sym("ncw"), 0, 0]
                                 ]
                             ],
                             vec![
@@ -2984,11 +2984,11 @@ fn xa_air_rt_w2p_actor_part_03() -> Val {
                                                     ],
                                                     vec![
                                                         sym("if"),
-                                                        vec![sym("=="), sym("nv"), -1],
+                                                        vec![sym("or"), vec![sym("=="), sym("nv"), -1], vec![sym("=="), sym("nv"), -3]],
                                                         vec![
                                                             sym("progn"),
                                                             vec![sym("sys-void"), sym("munmap"), sym("m"), sym("tot_map")],
-                                                            vec![sym("ret"), vec![None], -1, 0, 0]
+                                                            vec![sym("ret"), vec![None], sym("nv"), 0, 0]
                                                         ]
                                                     ],
                                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0, sym("nv")]
@@ -3574,7 +3574,12 @@ fn xa_air_rt_w2p_spawn_apple_piece() -> Val {
                             ],
                             vec![sym("sys-void"), sym("munmap"), sym("tc"), 131072],
                             vec![sym("call-void"), "rt_w2p_msg_free", sym("amsg")],
-                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_msg_err"]],
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("cap_b"), -3],
+                                vec![sym("call-void"), "rt_gc_oom"],
+                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_msg_err"]]
+                            ],
                             vec![sym("ret"), vec![None]]
                         ]
                     ],
@@ -3838,7 +3843,12 @@ fn xa_air_rt_w2p_spawn_portable_piece() -> Val {
                                 vec![sym("sys-void"), sym("munmap"), sym("tc"), 131072],
                                 vec![sym("sys-void"), sym("munmap"), sym("stk"), 2097152],
                                 vec![sym("call-void"), "rt_w2p_msg_free", sym("amsg")],
-                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_msg_err"]],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("cap_b"), -3],
+                                    vec![sym("call-void"), "rt_gc_oom"],
+                                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_msg_err"]]
+                                ],
                                 vec![sym("ret"), vec![None]]
                             ]
                         ],

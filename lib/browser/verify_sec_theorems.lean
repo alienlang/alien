@@ -3363,4 +3363,710 @@ theorem corp_ipv4_literals_never_collapse (h1 h2 s1 s2 : String) (hne : h1 ≠ h
     corpHostSite true h1 s1 ≠ corpHostSite true h2 s2 := by
   simp [corpHostSite, hne]
 
+
+/-! ## AlienBrowser V8: Wave 245 BIPC framing, Wasm byte-slice sandbox, 2D CSS Grid, `paint_fx`,
+    `web_engine` HiDPI/forgiving engine, DevTools, AlienTouch v2 bridge, and browser shell slots. -/
+
+/-- BIPC v1 header guard mirroring `verify_sec.aln/sec-bipc-hdr-ok` (flags 0=DATA, 1=END,
+    2=ABORT, 4=CREDIT_ACK; control frames carry zero payload bytes). -/
+def bipcHdrOk (frameLen magicOk version chunkLen flags : Nat) : Bool :=
+  decide (40 ≤ frameLen) && decide (frameLen ≤ 4096) && magicOk == 1 && version == 1 &&
+    frameLen == 40 + chunkLen && (flags == 0 || flags == 1 || flags == 2 || flags == 4) &&
+    (!(flags == 2 || flags == 4) || chunkLen == 0)
+
+/-- Theorem 192 (BIPC Header Framing Soundness): an accepted frame is 40..4096 bytes, its length
+    is exactly the 40-byte header plus `chunk_len`, and `chunk_len ≤ 4056`. -/
+theorem bipc_hdr_ok_framing (n m v c f : Nat) (h : bipcHdrOk n m v c f = true) :
+    40 ≤ n ∧ n ≤ 4096 ∧ n = 40 + c ∧ c ≤ 4056 := by
+  simp [bipcHdrOk] at h
+  omega
+
+/-- Theorem 193 (BIPC Control Frames Are Exactly 40 Bytes): accepted ABORT and CREDIT_ACK frames
+    carry no payload, so the whole frame is the 40-byte header. -/
+theorem bipc_hdr_control_frame_exact_40 (n m v c f : Nat) (hf : f = 2 ∨ f = 4)
+    (h : bipcHdrOk n m v c f = true) : n = 40 ∧ c = 0 := by
+  simp [bipcHdrOk] at h
+  omega
+
+/-- Theorem 194 (BIPC Magic and Version Gate): a bad `BIPC` magic or any version other than 1 is
+    always rejected. -/
+theorem bipc_hdr_rejects_bad_magic_or_version (n m v c f : Nat) (hbad : m ≠ 1 ∨ v ≠ 1) :
+    bipcHdrOk n m v c f = false := by
+  cases hbad with
+  | inl hm => simp [bipcHdrOk, hm]
+  | inr hv => simp [bipcHdrOk, hv]
+
+/-- Theorem 195 (BIPC Flag Allowlist): accepted frames carry exactly one of the four defined flag
+    values, never a combined or unknown flag word. -/
+theorem bipc_hdr_ok_flags_valid (n m v c f : Nat) (h : bipcHdrOk n m v c f = true) :
+    f = 0 ∨ f = 1 ∨ f = 2 ∨ f = 4 := by
+  simp [bipcHdrOk] at h
+  omega
+
+/-- Theorem 196 (BIPC Canonical Control Frames Accepted, Padded Ones Rejected): the canonical
+    40-byte ABORT and CREDIT_ACK headers pass, while a CREDIT_ACK with a 1-byte payload fails. -/
+theorem bipc_hdr_canonical_control_frames :
+    bipcHdrOk 40 1 1 0 2 = true ∧ bipcHdrOk 40 1 1 0 4 = true ∧ bipcHdrOk 41 1 1 1 4 = false := by
+  decide
+
+/-- Theorem 197 (BIPC Size Window): frames shorter than the header or longer than one 4096-byte
+    frame are rejected whatever their other fields. -/
+theorem bipc_hdr_rejects_out_of_window (n m v c f : Nat) (hn : n < 40 ∨ 4096 < n) :
+    bipcHdrOk n m v c f = false := by
+  cases hn with
+  | inl h =>
+    have : ¬ (40 ≤ n) := by omega
+    simp [bipcHdrOk, this]
+  | inr h =>
+    have : ¬ (n ≤ 4096) := by omega
+    simp [bipcHdrOk, this]
+
+/-- NUL-delimited site-pool key tuple (`site ++ [0] ++ partition`) used to key per-site pools. -/
+def sitePoolKey (a b : List Nat) : List Nat := a ++ [0] ++ b
+
+/-- Theorem 198 (Site-Pool Key Tuple Injectivity): when neither site component contains a NUL
+    byte, equal keys imply equal sites and equal partitions. -/
+theorem site_pool_key_injective (a b c d : List Nat) (ha : 0 ∉ a) (hc : 0 ∉ c)
+    (h : sitePoolKey a b = sitePoolKey c d) : a = c ∧ b = d := by
+  unfold sitePoolKey at h
+  simp only [List.append_assoc, List.singleton_append] at h
+  exact delim_append_inj 0 a c b d ha hc h
+
+/-- Theorem 199 (Site-Pool Distinct Sites Never Collide): NUL-free distinct sites always yield
+    distinct pool keys, whatever partitions they carry. -/
+theorem site_pool_key_distinct_sites (a b c d : List Nat) (ha : 0 ∉ a) (hc : 0 ∉ c) (hne : a ≠ c) :
+    sitePoolKey a b ≠ sitePoolKey c d := by
+  intro h
+  exact hne (site_pool_key_injective a b c d ha hc h).1
+
+/-- Theorem 200 (Site-Pool Key Length and Prefix): the key spends exactly one delimiter byte and
+    its first `a.length` bytes are the site itself. -/
+theorem site_pool_key_length_prefix (a b : List Nat) :
+    (sitePoolKey a b).length = a.length + b.length + 1 ∧ (sitePoolKey a b).take a.length = a := by
+  unfold sitePoolKey
+  constructor
+  · simp only [List.length_append, List.length_singleton]
+    omega
+  · simp [List.append_assoc]
+
+/-- Wasm32 byte-slice guard mirroring `wasm_plugin.aln/slice-bounds-ok?` and
+    `verify_sec.aln/sec-wasm-slice-bounds-ok` (subtractive, never forms a wrapping sum). -/
+def wasmSliceOk (inOff inLen outOff outCap mem : Int) : Bool :=
+  decide (0 ≤ inOff) && decide (0 ≤ inLen) && decide (inLen ≤ 65536) &&
+    decide (0 ≤ outOff) && decide (0 ≤ outCap) && decide (outCap ≤ 262144) &&
+    decide (inOff ≤ mem) && decide (inLen ≤ mem - inOff) &&
+    decide (outOff ≤ mem) && decide (outCap ≤ mem - outOff)
+
+/-- Theorem 201 (Wasm Input Slice In Bounds): an accepted input slice lies inside linear memory. -/
+theorem wasm_slice_in_bounds (io il oo oc mem : Int) (h : wasmSliceOk io il oo oc mem = true) :
+    0 ≤ io ∧ io + il ≤ mem := by
+  simp [wasmSliceOk] at h
+  omega
+
+/-- Theorem 202 (Wasm Output Slice In Bounds): an accepted output window lies inside memory. -/
+theorem wasm_slice_out_bounds (io il oo oc mem : Int) (h : wasmSliceOk io il oo oc mem = true) :
+    0 ≤ oo ∧ oo + oc ≤ mem := by
+  simp [wasmSliceOk] at h
+  omega
+
+/-- Theorem 203 (Wasm Slice Size Caps): `in_len ≤ 65536` and `out_cap ≤ 262144`, so one plugin call
+    moves at most 320 KiB across the sandbox boundary. -/
+theorem wasm_slice_caps (io il oo oc mem : Int) (h : wasmSliceOk io il oo oc mem = true) :
+    0 ≤ il ∧ il ≤ 65536 ∧ 0 ≤ oc ∧ oc ≤ 262144 ∧ il + oc ≤ 327680 := by
+  simp [wasmSliceOk] at h
+  omega
+
+/-- Theorem 204 (Wasm Per-Byte Memory Safety): every byte index touched by the input copy-in or
+    output copy-out of an accepted call is a valid linear-memory address. -/
+theorem wasm_slice_every_byte_in_mem (io il oo oc mem : Int) (h : wasmSliceOk io il oo oc mem = true) :
+    (∀ i, 0 ≤ i → i < il → 0 ≤ io + i ∧ io + i < mem) ∧
+    (∀ j, 0 ≤ j → j < oc → 0 ≤ oo + j ∧ oo + j < mem) := by
+  simp [wasmSliceOk] at h
+  constructor <;> intro i hi hlt <;> omega
+
+/-- Theorem 205 (Wasm Slice Guard Exactness): the subtractive guard accepts exactly the slices whose
+    mathematical end points fit in memory, so it is neither over- nor under-restrictive. -/
+theorem wasm_slice_ok_iff (io il oo oc mem : Int) :
+    wasmSliceOk io il oo oc mem = true ↔
+      (0 ≤ io ∧ 0 ≤ il ∧ il ≤ 65536 ∧ 0 ≤ oo ∧ 0 ≤ oc ∧ oc ≤ 262144 ∧
+        io + il ≤ mem ∧ oo + oc ≤ mem) := by
+  simp only [wasmSliceOk, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- Theorem 206 (Wasm Negative Offsets Rejected): any negative offset, length, or capacity fails. -/
+theorem wasm_slice_rejects_negative (io il oo oc mem : Int) (h : io < 0 ∨ il < 0 ∨ oo < 0 ∨ oc < 0) :
+    wasmSliceOk io il oo oc mem = false := by
+  cases hb : wasmSliceOk io il oo oc mem with
+  | false => rfl
+  | true =>
+    simp [wasmSliceOk] at hb
+    omega
+
+/-- Theorem 207 (Wasm Slice Safety Survives Memory Growth): `memory.grow` never invalidates an
+    already accepted slice. -/
+theorem wasm_slice_mem_monotone (io il oo oc mem mem' : Int) (hle : mem ≤ mem')
+    (h : wasmSliceOk io il oo oc mem = true) : wasmSliceOk io il oo oc mem' = true := by
+  rw [wasm_slice_ok_iff] at h ⊢
+  omega
+
+/-- Post-call `out_len` acceptance in `wasm-plugin-run-bytes`: only `0 ≤ out_len ≤ out_cap` passes. -/
+def wasmOutAccept (outLen outCap : Int) : Option Int :=
+  if 0 ≤ outLen ∧ outLen ≤ outCap then some outLen else none
+
+/-- Theorem 208 (Wasm Post-Call Output Extraction Safety): an accepted `out_len` never exceeds
+    `out_cap`, and the extracted bytes `[out_off, out_off + out_len)` never overflow memory. -/
+theorem wasm_post_call_out_len_safe (io il oo oc mem outLen n : Int)
+    (h : wasmSliceOk io il oo oc mem = true) (hacc : wasmOutAccept outLen oc = some n) :
+    0 ≤ n ∧ n ≤ oc ∧ oo + n ≤ mem := by
+  unfold wasmOutAccept at hacc
+  split at hacc
+  · cases hacc
+    have := wasm_slice_out_bounds io il oo oc mem h
+    omega
+  · cases hacc
+
+/-- Zero-import admission gate: untrusted in-tab modules may not request any host import. -/
+def wasmImportGate (imports : List String) : Bool := imports.isEmpty
+
+/-- Theorem 209 (Wasm Zero-Import Enforcement): the gate passes exactly the import-free modules,
+    so any module naming even one host import is refused before instantiation. -/
+theorem wasm_zero_import_enforced (imports : List String) (x : String) (xs : List String) :
+    (wasmImportGate imports = true ↔ imports = []) ∧ wasmImportGate (x :: xs) = false := by
+  constructor
+  · cases imports <;> simp [wasmImportGate]
+  · rfl
+
+/-- 2D CSS Grid span clamp mirroring `verify_sec.aln/sec-grid-span-clamp`. -/
+def gridSpanClamp (span cols : Int) : Int :=
+  if span < 1 then 1 else if span > cols then cols else span
+
+/-- Theorem 210 (Grid Span Clamp Bounds): every authored span lands in `[1, cols]`. -/
+theorem grid_span_clamp_bounds (span cols : Int) (hc : 1 ≤ cols) :
+    1 ≤ gridSpanClamp span cols ∧ gridSpanClamp span cols ≤ cols := by
+  unfold gridSpanClamp
+  split <;> (try split) <;> omega
+
+/-- Theorem 211 (Grid Span Clamp Fixes Valid Spans and Is Idempotent). -/
+theorem grid_span_clamp_idempotent (span cols : Int) (hc : 1 ≤ cols) :
+    (1 ≤ span → span ≤ cols → gridSpanClamp span cols = span) ∧
+    gridSpanClamp (gridSpanClamp span cols) cols = gridSpanClamp span cols := by
+  unfold gridSpanClamp
+  constructor
+  · intro h1 h2
+    split <;> (try split) <;> omega
+  · split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+/-- Theorem 212 (Grid Span Clamp Monotonicity): larger authored spans never produce narrower
+    placed spans. -/
+theorem grid_span_clamp_monotone (s1 s2 cols : Int) (hc : 1 ≤ cols) (hle : s1 ≤ s2) :
+    gridSpanClamp s1 cols ≤ gridSpanClamp s2 cols := by
+  unfold gridSpanClamp
+  split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+/-- Equal-width grid track: the viewport left after gaps, split evenly over `cols` tracks. -/
+def gridTrackW (vw cols gap : Nat) : Nat := (vw - gap * (cols - 1)) / cols
+
+/-- Theorem 213 (Grid Tracks Plus Gaps Fit the Viewport): `cols` equal tracks plus the
+    `cols - 1` gaps never exceed the viewport width. -/
+theorem grid_tracks_fit_viewport (vw cols gap : Nat) (hfit : gap * (cols - 1) ≤ vw) :
+    cols * gridTrackW vw cols gap + gap * (cols - 1) ≤ vw := by
+  unfold gridTrackW
+  have := Nat.mul_div_le (vw - gap * (cols - 1)) cols
+  omega
+
+/-- Left edge of grid column `c` from origin `x0`. -/
+def gridColX (x0 tw gap c : Nat) : Nat := x0 + c * (tw + gap)
+
+/-- Theorem 214 (Grid Column Index Bounds): every column index `c < cols` ends inside the grid
+    box `x0 + cols * tw + gap * (cols - 1)`. -/
+theorem grid_col_right_edge_within (x0 tw gap c cols : Nat) (hc : c < cols) :
+    gridColX x0 tw gap c + tw ≤ x0 + cols * tw + gap * (cols - 1) := by
+  unfold gridColX
+  obtain ⟨m, rfl⟩ : ∃ m, cols = m + 1 := ⟨cols - 1, by omega⟩
+  have h1 : c * (tw + gap) ≤ m * (tw + gap) := Nat.mul_le_mul_right _ (by omega)
+  simp only [Nat.mul_add] at h1 ⊢
+  rw [Nat.add_sub_cancel, Nat.succ_mul, Nat.mul_comm gap m]
+  omega
+
+/-- Theorem 215 (Grid Columns Are Disjoint): column `c1 < c2` ends at or before column `c2` starts. -/
+theorem grid_cols_disjoint (x0 tw gap c1 c2 : Nat) (hlt : c1 < c2) :
+    gridColX x0 tw gap c1 + tw ≤ gridColX x0 tw gap c2 := by
+  unfold gridColX
+  have h1 : (c1 + 1) * (tw + gap) ≤ c2 * (tw + gap) := Nat.mul_le_mul_right _ hlt
+  rw [Nat.succ_mul] at h1
+  omega
+
+/-- Grid item placement: start column clamped to the last column, span clamped to the columns left. -/
+def gridPlace (c span cols : Nat) : Nat × Nat :=
+  let col := min c (cols - 1)
+  (col, if span < 1 then 1 else if span > cols - col then cols - col else span)
+
+/-- Theorem 216 (Grid Item Stays Inside Its Row): a placed item spans at least one column and never
+    extends past the last column. -/
+theorem grid_place_within_row (c span cols : Nat) (hc : 1 ≤ cols) :
+    1 ≤ (gridPlace c span cols).2 ∧ (gridPlace c span cols).1 + (gridPlace c span cols).2 ≤ cols := by
+  simp only [gridPlace]
+  split <;> (try split) <;> omega
+
+/-- Grid row height: tallest item in the row (equal row height for every item of the row). -/
+def gridRowHeight (hs : List Nat) : Nat := hs.foldr max 0
+
+/-- Theorem 217 (Grid Equal Row Height Covers Every Item): every item fits inside its row height. -/
+theorem grid_row_height_ge_items (hs : List Nat) : ∀ h ∈ hs, h ≤ gridRowHeight hs := by
+  induction hs with
+  | nil => intro h hm; cases hm
+  | cons x xs ih =>
+    intro h hm
+    simp only [gridRowHeight, List.foldr_cons] at ih ⊢
+    cases hm with
+    | head => exact Nat.le_max_left _ _
+    | tail _ hm' => exact Nat.le_trans (ih h hm') (Nat.le_max_right _ _)
+
+/-- Theorem 218 (Grid Row Height Monotonicity): appending items to a row never shrinks it. -/
+theorem grid_row_height_append_monotone (hs ks : List Nat) :
+    gridRowHeight hs ≤ gridRowHeight (hs ++ ks) := by
+  induction hs with
+  | nil => exact Nat.zero_le _
+  | cons x xs ih =>
+    simp only [gridRowHeight, List.cons_append, List.foldr_cons] at ih ⊢
+    omega
+
+/-- Theorem 219 (Grid Rows Cover All Items): `ceil(n / cols)` rows of `cols` cells hold all `n` items. -/
+theorem grid_rows_cover_items (n cols : Nat) (hc : 0 < cols) :
+    n ≤ cols * ((n + cols - 1) / cols) := by
+  have h1 := Nat.div_add_mod (n + cols - 1) cols
+  have h2 := Nat.mod_lt (n + cols - 1) hc
+  omega
+
+/-- One-channel rounded shift-blend mirroring `paint_fx.aln/blend-px-fast!`. -/
+def blendCh (src dst a : Nat) : Nat :=
+  if a = 0 then dst else if 255 ≤ a then src else (src * a + dst * (255 - a) + 128) / 256
+
+/-- Helper: the weighted channel mix is bounded by `m * 255` whenever both inputs are `≤ m`. -/
+private theorem blend_mix_le (src dst a m : Nat) (hs : src ≤ m) (hd : dst ≤ m) (ha : a ≤ 255) :
+    src * a + dst * (255 - a) ≤ m * 255 := by
+  have h1 : src * a ≤ m * a := Nat.mul_le_mul_right a hs
+  have h2 : dst * (255 - a) ≤ m * (255 - a) := Nat.mul_le_mul_right _ hd
+  have h3 : m * a + m * (255 - a) = m * 255 := by rw [← Nat.mul_add]; congr 1; omega
+  omega
+
+/-- Theorem 220 (Alpha Blend Channel Bounds): the raw rounded formula
+    `(src * a + dst * (255 - a) + 128) >> 8` is already inside `[0, 255]`, so the defensive clamp in
+    `verify_sec.aln/sec-alpha-channel-ok` is a no-op, and `blendCh` is a valid byte. -/
+theorem alpha_blend_channel_bounds (src dst a : Nat) (hs : src ≤ 255) (hd : dst ≤ 255) (ha : a ≤ 255) :
+    (src * a + dst * (255 - a) + 128) / 256 ≤ 255 ∧ blendCh src dst a ≤ 255 := by
+  have hm := blend_mix_le src dst a 255 hs hd ha
+  have hraw : (src * a + dst * (255 - a) + 128) / 256 ≤ 255 := by omega
+  refine ⟨hraw, ?_⟩
+  unfold blendCh
+  split
+  · exact hd
+  · split
+    · exact hs
+    · exact hraw
+
+/-- Theorem 221 (Alpha Blend Transparent Identity and Opaque Overwrite): `a = 0` keeps `dst`
+    exactly and `a = 255` writes `src` exactly. -/
+theorem alpha_blend_endpoints (src dst : Nat) :
+    blendCh src dst 0 = dst ∧ blendCh src dst 255 = src := by
+  constructor <;> simp [blendCh]
+
+/-- Theorem 222 (Alpha Blend Never Overshoots): the blended channel never exceeds the brighter of
+    its two inputs, so blending cannot invent intensity. -/
+theorem alpha_blend_le_max (src dst a : Nat) (ha : a ≤ 255) :
+    blendCh src dst a ≤ max src dst := by
+  unfold blendCh
+  split
+  · exact Nat.le_max_right _ _
+  · split
+    · exact Nat.le_max_left _ _
+    · have hm := blend_mix_le src dst a (max src dst) (Nat.le_max_left _ _) (Nat.le_max_right _ _) ha
+      omega
+
+/-- Theorem 223 (Alpha Blend Uniform Color Within One Step): blending a color over itself drifts by
+    at most one intensity unit from rounding. -/
+theorem alpha_blend_uniform_within_one (c a : Nat) (hc : c ≤ 255) (ha : a ≤ 255) :
+    blendCh c c a ≤ c ∧ c ≤ blendCh c c a + 1 := by
+  unfold blendCh
+  split
+  · omega
+  · split
+    · omega
+    · have h3 : c * a + c * (255 - a) = c * 255 := by rw [← Nat.mul_add]; congr 1; omega
+      omega
+
+/-- Linear gradient channel interpolation at step `t` of `n`. -/
+def gradLerp (c0 c1 t n : Nat) : Nat := (c0 * (n - t) + c1 * t) / n
+
+/-- Theorem 224 (Linear Gradient Endpoints): the gradient starts at `c0` and ends at `c1` exactly. -/
+theorem grad_lerp_endpoints (c0 c1 n : Nat) (hn : 0 < n) :
+    gradLerp c0 c1 0 n = c0 ∧ gradLerp c0 c1 n n = c1 := by
+  unfold gradLerp
+  constructor
+  · simp [Nat.mul_div_cancel _ hn]
+  · simp [Nat.mul_div_cancel _ hn]
+
+/-- Theorem 225 (Linear Gradient Interpolation Bounds): every interpolated channel is at most the
+    brighter endpoint, so byte endpoints always yield byte channels. -/
+theorem grad_lerp_bounds (c0 c1 t n : Nat) (ht : t ≤ n) (hn : 0 < n) :
+    gradLerp c0 c1 t n ≤ max c0 c1 ∧ (c0 ≤ 255 → c1 ≤ 255 → gradLerp c0 c1 t n ≤ 255) := by
+  have hle : gradLerp c0 c1 t n ≤ max c0 c1 := by
+    unfold gradLerp
+    have h1 : c0 * (n - t) ≤ max c0 c1 * (n - t) := Nat.mul_le_mul_right _ (Nat.le_max_left _ _)
+    have h2 : c1 * t ≤ max c0 c1 * t := Nat.mul_le_mul_right _ (Nat.le_max_right _ _)
+    have h3 : max c0 c1 * (n - t) + max c0 c1 * t = max c0 c1 * n := by
+      rw [← Nat.mul_add]; congr 1; omega
+    calc (c0 * (n - t) + c1 * t) / n ≤ (max c0 c1 * n) / n := Nat.div_le_div_right (by omega)
+      _ = max c0 c1 := Nat.mul_div_cancel _ hn
+  refine ⟨hle, fun h0 h1 => ?_⟩
+  have : max c0 c1 ≤ 255 := by omega
+  omega
+
+/-- Per-axis distance from a pixel coordinate to the card span `[lo, hi)`. -/
+def shadowAxisDist (x lo hi : Int) : Int :=
+  if x < lo then lo - x else if hi ≤ x then x - hi + 1 else 0
+
+/-- Shadow halo ring: outside the card on some axis, within blur radius `b` on both axes. -/
+def inShadowRing (x y x0 y0 x1 y1 b : Int) : Prop :=
+  (0 < shadowAxisDist x x0 x1 ∨ 0 < shadowAxisDist y y0 y1) ∧
+    shadowAxisDist x x0 x1 ≤ b ∧ shadowAxisDist y y0 y1 ≤ b
+
+/-- Theorem 226 (Shadow Halo Ring Disjoint from Opaque Card Interior): no halo pixel ever lands
+    inside the opaque card, so the shadow never darkens card content. -/
+theorem shadow_ring_disjoint_interior (x y x0 y0 x1 y1 b : Int) (hr : inShadowRing x y x0 y0 x1 y1 b) :
+    ¬ (x0 ≤ x ∧ x < x1 ∧ y0 ≤ y ∧ y < y1) := by
+  intro hin
+  unfold inShadowRing shadowAxisDist at hr
+  have hx1 : ¬ x < x0 := by omega
+  have hx2 : ¬ x1 ≤ x := by omega
+  have hy1 : ¬ y < y0 := by omega
+  have hy2 : ¬ y1 ≤ y := by omega
+  simp [hx1, hx2, hy1, hy2] at hr
+
+/-- Helper: case characterization of the per-axis shadow distance for a well-formed span. -/
+private theorem shadow_axis_dist_spec (x lo hi : Int) :
+    (x < lo → shadowAxisDist x lo hi = lo - x) ∧
+    (lo ≤ x → hi ≤ x → shadowAxisDist x lo hi = x - hi + 1) := by
+  unfold shadowAxisDist
+  constructor
+  · intro h; simp [h]
+  · intro h1 h2
+    have : ¬ x < lo := by omega
+    simp [this, h2]
+
+/-- Theorem 227 (Shadow Halo Ring Stays Within the Blur Box): for a well-formed card, every halo
+    pixel lies inside the card expanded by `b` on each side, bounding the shadow paint region. -/
+theorem shadow_ring_within_halo_box (x y x0 y0 x1 y1 b : Int) (hcx : x0 ≤ x1) (hcy : y0 ≤ y1)
+    (hr : inShadowRing x y x0 y0 x1 y1 b) :
+    x0 - b ≤ x ∧ x < x1 + b ∧ y0 - b ≤ y ∧ y < y1 + b := by
+  obtain ⟨_, hx, hy⟩ := hr
+  have sx := shadow_axis_dist_spec x x0 x1
+  have sy := shadow_axis_dist_spec y y0 y1
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · by_cases h : x < x0
+    · have := sx.1 h; omega
+    · omega
+  · by_cases h : x1 ≤ x
+    · have := sx.2 (by omega) h; omega
+    · omega
+  · by_cases h : y < y0
+    · have := sy.1 h; omega
+    · omega
+  · by_cases h : y1 ≤ y
+    · have := sy.2 (by omega) h; omega
+    · omega
+
+/-- Fixed-point DPR clamp (`q4`, 16 = 1x) mirroring `web_engine.aln/web-paint-page!`. -/
+def clampDprQ4 (q : Int) : Int := if q < 8 then 8 else if q > 64 then 64 else q
+
+/-- Theorem 228 (HiDPI DPR Clamp): the effective DPR always lies in `[8, 64]` (0.5x..4x), valid
+    inputs are untouched, and clamping is idempotent. -/
+theorem dpr_clamp_bounds (q : Int) :
+    8 ≤ clampDprQ4 q ∧ clampDprQ4 q ≤ 64 ∧ (8 ≤ q → q ≤ 64 → clampDprQ4 q = q) ∧
+    clampDprQ4 (clampDprQ4 q) = clampDprQ4 q := by
+  unfold clampDprQ4
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (try intro _ _) <;> (repeat' split) <;> omega
+
+/-- Physical viewport clamp to the `2560 x 1600` HiDPI surface ceiling. -/
+def physViewport (w h : Nat) : Nat × Nat := (min (max w 1) 2560, min (max h 1) 1600)
+
+/-- Theorem 229 (Physical Viewport Ceiling): the physical surface is at most `2560 x 1600` and its
+    RGBA buffer at most `16,384,000` bytes. -/
+theorem phys_viewport_bounded (w h : Nat) :
+    (physViewport w h).1 ≤ 2560 ∧ (physViewport w h).2 ≤ 1600 ∧
+    (physViewport w h).1 * (physViewport w h).2 * 4 ≤ 16384000 := by
+  have hw : (physViewport w h).1 ≤ 2560 := by simp only [physViewport]; omega
+  have hh : (physViewport w h).2 ≤ 1600 := by simp only [physViewport]; omega
+  refine ⟨hw, hh, ?_⟩
+  have := Nat.mul_le_mul hw hh
+  omega
+
+/-- Physical font pixel size mirroring `web_engine.aln/phys-px` (rounded `font_px * q / 16`, `[10, 72]`). -/
+def physPx (fontPx q : Nat) : Nat := min 72 (max 10 ((fontPx * q + 8) / 16))
+
+/-- Theorem 230 (Physical Font Size Bounds and Monotonicity): glyph size stays in `[10, 72]` and
+    larger CSS font sizes never rasterize smaller. -/
+theorem phys_px_bounds_monotone (f1 f2 q : Nat) (hle : f1 ≤ f2) :
+    10 ≤ physPx f1 q ∧ physPx f1 q ≤ 72 ∧ physPx f1 q ≤ physPx f2 q := by
+  unfold physPx
+  have h1 : f1 * q ≤ f2 * q := Nat.mul_le_mul_right q hle
+  have h2 : (f1 * q + 8) / 16 ≤ (f2 * q + 8) / 16 := Nat.div_le_div_right (by omega)
+  omega
+
+/-- O(1) vertical viewport culling test for a box `[y, y + h)` against `[s0, s1)`. -/
+def boxVisible (y h s0 s1 : Int) : Bool := decide (y < s1) && decide (s0 < y + h)
+
+/-- Theorem 231 (Viewport Culling Soundness): a culled box has no pixel row inside the viewport,
+    so skipping it never drops visible content. -/
+theorem cull_sound (y h s0 s1 : Int) (hc : boxVisible y h s0 s1 = false) :
+    ∀ py, y ≤ py → py < y + h → ¬ (s0 ≤ py ∧ py < s1) := by
+  intro py h1 h2 hin
+  simp [boxVisible] at hc
+  omega
+
+/-- Theorem 232 (Viewport Culling Exactness): for a non-empty box and viewport, a box is kept
+    exactly when some pixel row of it falls inside the viewport. -/
+theorem cull_exact (y h s0 s1 : Int) (hh : 0 < h) (hs : s0 < s1) :
+    boxVisible y h s0 s1 = true ↔ ∃ py, y ≤ py ∧ py < y + h ∧ s0 ≤ py ∧ py < s1 := by
+  simp only [boxVisible, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · intro ⟨h1, h2⟩
+    by_cases hys : y ≤ s0
+    · exact ⟨s0, hys, h2, Int.le_refl _, hs⟩
+    · exact ⟨y, Int.le_refl _, by omega, by omega, h1⟩
+  · intro ⟨py, h1, h2, h3, h4⟩
+    omega
+
+/-- Theorem 233 (Forgiving HTML Truncation Monotonicity): truncation at `max_doc_bytes` yields a
+    bounded prefix, and a smaller cap always yields a prefix of a larger cap's result. -/
+theorem forgiving_truncate_monotone (doc : List Nat) (m n : Nat) (hle : m ≤ n) :
+    (doc.take n).length ≤ n ∧ (doc.take n).take m = doc.take m ∧ doc.take m <+: doc.take n := by
+  have heq : (doc.take n).take m = doc.take m := by
+    rw [List.take_take, Nat.min_eq_left hle]
+  refine ⟨List.length_take_le _ _, heq, ?_⟩
+  rw [← heq]
+  exact List.take_prefix _ _
+
+/-- Forgiving entity decoder model: `&lt;`, `&gt;`, `&amp;` collapse to one byte, all else copies. -/
+def entDecode : List Nat → List Nat
+  | 38 :: 108 :: 116 :: 59 :: rest => 60 :: entDecode rest
+  | 38 :: 103 :: 116 :: 59 :: rest => 62 :: entDecode rest
+  | 38 :: 97 :: 109 :: 112 :: 59 :: rest => 38 :: entDecode rest
+  | x :: rest => x :: entDecode rest
+  | [] => []
+
+/-- Theorem 234 (Entity Decode Boundedness): decoding never grows the text, so entity expansion
+    cannot amplify a page past its byte budget. -/
+theorem ent_decode_length_le (s : List Nat) : (entDecode s).length ≤ s.length := by
+  induction s using entDecode.induct <;> simp_all [entDecode] <;> omega
+
+/-- Abstract specification model of the `innerHTML` assignment sanitizer over a tag-name list: drops
+    every `script` element tag. It is not extracted from the runtime; the extracted code-level contracts
+    live in `verify_sec.aln`, and none of them covers this sanitizer. -/
+def stripScripts (tags : List String) : List String := tags.filter (· != "script")
+
+/-- Theorem 235 (`innerHTML` Script Strip Safety, specification model): in the abstract `stripScripts`
+    model no `script` tag survives, every other tag is preserved, and the tag count never grows.
+    It states the intended invariant only; it does not by itself prove the HTML parser or DOM code. -/
+theorem inner_html_strip_safe (tags : List String) :
+    "script" ∉ stripScripts tags ∧ (∀ t ∈ tags, t ≠ "script" → t ∈ stripScripts tags) ∧
+    (stripScripts tags).length ≤ tags.length := by
+  unfold stripScripts
+  refine ⟨?_, ?_, List.length_filter_le _ _⟩
+  · simp [List.mem_filter]
+  · intro t ht hne
+    simp [List.mem_filter, ht, hne]
+
+/-- Page-visible security state touched by JS attribute writes. -/
+structure JsDomState where
+  navUrl : String
+  capMask : Nat
+  attrs : List (String × String)
+
+/-- Abstract specification model of one JS attribute write: `href`/`src` writes are blocked, all others
+    update the attribute list. Not extracted from code; no contract in `verify_sec.aln` covers the DOM bridge. -/
+def jsAttrWrite (s : JsDomState) (w : String × String) : JsDomState :=
+  if w.1 = "href" ∨ w.1 = "src" then s else { s with attrs := w :: s.attrs }
+
+/-- Theorem 236 (JS `href`/`src` Write-Block Non-Escalation, specification model): in the abstract
+    `jsAttrWrite` model any sequence of writes leaves the navigation target and capability mask unchanged
+    and never adds an `href`/`src`. It states the intended invariant, not a proof of the JS engine. -/
+theorem js_href_src_write_block (ws : List (String × String)) :
+    ∀ s : JsDomState, (∀ p ∈ s.attrs, p.1 ≠ "href" ∧ p.1 ≠ "src") →
+      (ws.foldl jsAttrWrite s).navUrl = s.navUrl ∧ (ws.foldl jsAttrWrite s).capMask = s.capMask ∧
+      (∀ p ∈ (ws.foldl jsAttrWrite s).attrs, p.1 ≠ "href" ∧ p.1 ≠ "src") := by
+  induction ws with
+  | nil => intro s h; exact ⟨rfl, rfl, h⟩
+  | cons w ws ih =>
+    intro s h
+    simp only [List.foldl_cons]
+    unfold jsAttrWrite
+    split
+    · exact ih s h
+    · rename_i hw
+      have hinv : ∀ p ∈ ({ s with attrs := w :: s.attrs } : JsDomState).attrs,
+          p.1 ≠ "href" ∧ p.1 ≠ "src" := by
+        intro p hp
+        cases hp with
+        | head => exact ⟨fun e => hw (Or.inl e), fun e => hw (Or.inr e)⟩
+        | tail _ hp' => exact h p hp'
+      exact ih _ hinv
+
+/-- Abstract specification model of the forgiving JS statement runner: each `true` statement fails and
+    runs stop once 64 failures accrue. The extracted code-level budget check is `sec-js-fail-budget-ok`
+    in `verify_sec.aln`. -/
+def jsRunFails : List Bool → Nat → Nat
+  | [], f => f
+  | b :: rest, f => if f < 64 then jsRunFails rest (if b then f + 1 else f) else f
+
+/-- Theorem 237 (JS Forgiving Failure Cap Termination, specification model): in the abstract
+    `jsRunFails` model, starting within budget, the failure count never exceeds 64 and never decreases,
+    so `(64 - fails)` is a sound termination measure for that model. -/
+theorem js_fail_cap (stmts : List Bool) : ∀ f, f ≤ 64 → f ≤ jsRunFails stmts f ∧ jsRunFails stmts f ≤ 64 := by
+  induction stmts with
+  | nil => intro f hf; exact ⟨Nat.le_refl _, hf⟩
+  | cons b rest ih =>
+    intro f hf
+    simp only [jsRunFails]
+    split
+    · cases b
+      · exact ih f hf
+      · have := ih (f + 1) (by omega)
+        simp only [↓reduceIte]
+        omega
+    · omega
+
+/-- Inspectable tab state observed by DevTools. -/
+structure TabObs where
+  capMask : Nat
+  storageCount : Nat
+  navToken : Nat
+
+/-- Abstract specification model of a read-only DevTools inspection: reports the masked capability view
+    and returns the tab unchanged by construction. Not extracted from code; no contract in `verify_sec.aln`
+    covers the DevTools panel. -/
+def devtoolsInspect (t : TabObs) (viewMask : Nat) : TabObs × Nat := (t, t.capMask &&& viewMask)
+
+/-- Theorem 238 (DevTools Read-Only Non-Interference, specification model): in the abstract
+    `devtoolsInspect` model any sequence of inspections leaves the capability mask, storage count, and
+    navigation token unchanged, and every report reveals no capability bit the tab lacks. It states the
+    intended invariant, not a proof of the DevTools panel code. -/
+theorem devtools_read_only (qs : List Nat) (t : TabObs) :
+    (qs.foldl (fun s q => (devtoolsInspect s q).1) t) = t ∧
+    (∀ q, (devtoolsInspect t q).2 ≤ t.capMask) := by
+  constructor
+  · induction qs with
+    | nil => rfl
+    | cons q qs ih => simpa [devtoolsInspect] using ih
+  · intro q
+    exact Nat.and_le_left
+
+/-- AlienTouch v2 bridge state: next VNode key, ambient capability mask, issued keys. -/
+structure TouchBridge where
+  nextKey : Nat
+  capMask : Nat
+  keys : List Nat
+
+/-- Abstract specification model of one touch dispatch: `true` mounts a fresh VNode with the next
+    monotonic key. Not extracted from code; no contract in `verify_sec.aln` covers the AlienTouch bridge. -/
+def touchDispatch (s : TouchBridge) (mounts : Bool) : TouchBridge :=
+  if mounts then { s with nextKey := s.nextKey + 1, keys := s.nextKey :: s.keys } else s
+
+/-- Theorem 239 (AlienTouch v2 VNode Key Uniqueness and Zero-Ambient Preservation, specification
+    model): in the abstract `touchDispatch` model, across any event sequence, issued keys stay pairwise
+    distinct and below `nextKey`, `nextKey` never decreases, and the capability mask is never widened.
+    It states the intended invariant, not a proof of the AlienTouch runtime. -/
+theorem touch_bridge_keys_unique (evs : List Bool) :
+    ∀ s : TouchBridge, s.keys.Nodup → (∀ k ∈ s.keys, k < s.nextKey) →
+      let s' := evs.foldl touchDispatch s
+      s'.keys.Nodup ∧ (∀ k ∈ s'.keys, k < s'.nextKey) ∧ s.nextKey ≤ s'.nextKey ∧
+        s'.capMask = s.capMask := by
+  induction evs with
+  | nil => intro s hn hk; exact ⟨hn, hk, Nat.le_refl _, rfl⟩
+  | cons e evs ih =>
+    intro s hn hk
+    simp only [List.foldl_cons]
+    cases e with
+    | true =>
+      have hstep : touchDispatch s true =
+          { s with nextKey := s.nextKey + 1, keys := s.nextKey :: s.keys } := rfl
+      rw [hstep]
+      have hn' : (s.nextKey :: s.keys).Nodup := by
+        refine List.nodup_cons.mpr ⟨fun hm => ?_, hn⟩
+        exact Nat.lt_irrefl _ (hk _ hm)
+      have hk' : ∀ k ∈ s.nextKey :: s.keys, k < s.nextKey + 1 := by
+        intro k hm
+        cases hm with
+        | head => exact Nat.lt_succ_self _
+        | tail _ hm' => exact Nat.lt_succ_of_lt (hk k hm')
+      obtain ⟨a, b, c, d⟩ := ih { s with nextKey := s.nextKey + 1, keys := s.nextKey :: s.keys } hn' hk'
+      exact ⟨a, b, Nat.le_trans (Nat.le_succ _) c, d⟩
+    | false => exact ih s hn hk
+
+/-- Browser shell 8-slot bitmask: allocate (set bit) and free (clear bit) slot `i`. -/
+def slotAlloc (mask i : Nat) : Nat := mask ||| (1 <<< i)
+
+/-- Clear slot bit `i` within the 8-bit slot mask. -/
+def slotFree (mask i : Nat) : Nat := mask &&& (255 ^^^ (1 <<< i))
+
+/-- Lowest free slot of an 8-bit mask, if any. -/
+def firstFreeSlot (mask : Nat) : Option Nat :=
+  (List.range 8).find? (fun i => mask &&& (1 <<< i) == 0)
+
+set_option maxRecDepth 100000 in
+/-- Theorem 240 (Shell Slot Alloc/Free Bijection): freeing a freshly allocated slot restores the
+    exact previous mask, and allocation marks exactly that slot busy. -/
+theorem shell_slot_alloc_free_roundtrip :
+    ∀ m : Fin 256, ∀ i : Fin 8, (m.val &&& (1 <<< i.val)) = 0 →
+      slotFree (slotAlloc m.val i.val) i.val = m.val ∧
+      (slotAlloc m.val i.val &&& (1 <<< i.val)) ≠ 0 := by
+  decide
+
+set_option maxRecDepth 100000 in
+/-- Theorem 241 (Shell First-Free Slot Soundness and Completeness): the chosen slot is in range and
+    genuinely free, and a slot is found whenever the mask is not full. -/
+theorem shell_first_free_slot :
+    ∀ m : Fin 256, (∀ i, firstFreeSlot m.val = some i → i < 8 ∧ (m.val &&& (1 <<< i)) = 0) ∧
+      (m.val ≠ 255 → (firstFreeSlot m.val).isSome = true) := by
+  decide
+
+/-- Browser shell slot table with per-slot generations (anti-ABA tokens). -/
+structure ShellSlots where
+  mask : Nat
+  gens : Nat → Nat
+
+/-- Shell slot operations: allocate (gen unchanged) or free (gen bumped) slot `i`. -/
+inductive ShellOp where
+  | alloc (i : Nat)
+  | free (i : Nat)
+
+/-- Apply one shell slot operation. -/
+def shellStep (s : ShellSlots) : ShellOp → ShellSlots
+  | .alloc i => { s with mask := slotAlloc s.mask i }
+  | .free i => { mask := slotFree s.mask i, gens := fun j => if j = i then s.gens j + 1 else s.gens j }
+
+/-- Theorem 242 (Shell Generation Monotonicity): no operation sequence ever lowers any slot's
+    generation counter. -/
+theorem shell_gens_monotone (ops : List ShellOp) :
+    ∀ (s : ShellSlots) (j : Nat), s.gens j ≤ (ops.foldl shellStep s).gens j := by
+  induction ops with
+  | nil => intro s j; exact Nat.le_refl _
+  | cons op ops ih =>
+    intro s j
+    simp only [List.foldl_cons]
+    refine Nat.le_trans ?_ (ih _ j)
+    cases op with
+    | alloc i => exact Nat.le_refl _
+    | free i =>
+      simp only [shellStep]
+      split <;> omega
+
+/-- Theorem 243 (Shell Anti-ABA Stale Handle Rejection): once slot `i` is freed, a handle carrying
+    the pre-free generation never validates again, whatever operations follow. -/
+theorem shell_anti_aba (s : ShellSlots) (i : Nat) (ops : List ShellOp) :
+    s.gens i < (ops.foldl shellStep (shellStep s (.free i))).gens i := by
+  have h := shell_gens_monotone ops (shellStep s (.free i)) i
+  have h0 : (shellStep s (.free i)).gens i = s.gens i + 1 := by simp [shellStep]
+  omega
+
 end AlienBrowserSec

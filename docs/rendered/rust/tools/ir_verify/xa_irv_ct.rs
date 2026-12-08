@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -817,8 +817,8 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     if ((op == 1) && (nth(2, ins) == 12) && al_truthy(&(xct_hp_reg_p(xcb_reg(st, 12))))) {
-        let (c2, av) = xct_hp_copy(c, idx);
-        (c2, xcb_set_vn(st, nth(1, ins), av, xcb_fresh(idx)), 0, None)
+        let (c2, st2) = xcb_hp_copy(c, st, nth(1, ins), 12, idx);
+        (c2, st2, 0, None)
     } else if (op == 1) {
         (c, xcb_set_vn(st, nth(1, ins), xcb_reg(st, nth(2, ins)), xcb_vn(st, nth(2, ins))), 0, None)
     } else if (op == 4) {
@@ -849,6 +849,68 @@ pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(xcb_reg(st, nth(3, ins))), 0, 0, None, (nth(1, ins) <= 32), None, None)), 0, None)
     } else {
         (c, xcb_set(st, nth(1, ins), xct_data(vec![xcb_reg(st, nth(2, ins))])), 0, None)
+    }
+}
+
+/// Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+/// starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+/// the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+/// "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+/// value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+pub fn xcb_hp_copy(c: XaiCfgMap, st: Val, d: i64, hp: i64, idx: i64) -> Val {
+    let v = xcb_reg(st, hp);
+    let vn = xcb_vn(st, hp);
+    if (!al_truthy(&(xct_hp_fresh_p(v)))) {
+        (c, xcb_set_vn(st, d, xct_with_po(v, None), vn))
+    } else {
+        let (c2, av) = xct_hp_copy(c, idx);
+        let st1 = xcb_set_vn(xcb_set_vn(st, d, av, xcb_fresh(idx)), hp, xct_with_po(v, None), vn);
+        (c2, vec![al_at(st1, 0), al_at(st1, 1), al_at(st1, 2), map_put(al_at(st1, 3), "hpc", vn)])
+    }
+}
+
+/// Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+/// h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+/// and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+/// field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+/// left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+pub fn xcb_hp_fresh_norm(c: XaiCfgMap, st0: Val, st: Val, ins: Val, idx: i64) -> Val {
+    let a64_p = (c.get("arch") == "a64");
+    let hp = (if al_truthy(&(a64_p)) { 27 } else { 12 });
+    let v0 = (al_at(st0, 0)).get(hp);
+    let v = (if st.is_none() { None } else { (al_at(st, 0)).get(hp) });
+    if (v.is_none() || (!al_truthy(&(xct_hp_reg_p(v))))) {
+        st
+    } else if (al_eq(v, v0) ||
+        al_truthy(&((if al_truthy(&(a64_p)) { al_eq(head(ins), sym("bl")) } else { (head(ins) == 9) })))) {
+        if (xcb_vn(st, hp)).is_none() {
+            xcb_set_vn(st, hp, v, concat("c", idx.to_string()))
+        } else {
+            st
+        }
+    } else {
+        let vn = xcb_vn(st, hp);
+        let o = (if vn.is_none() { None } else { (al_at(st, 3)).get(concat("o", vn.to_string())) });
+        let src = (if (pairp(o) && (tail(o) > 0)) { head(o) } else { None });
+        let fresh = if (!src.is_none()) {
+            if (src == (al_at(st, 3)).get("hpc")) {
+                true
+            } else {
+                if (!v0.is_none()) {
+                    (if al_truthy(&(xct_hp_fresh_p(v0))) { (src == xcb_vn(st0, hp)) } else { None })
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let st2 = xcb_set_vn(st, hp, xct_with_po(v, (if al_truthy(&(fresh)) { 0 } else { None })), (if vn.is_none() { concat("c", idx.to_string()) } else { vn }));
+        if al_truthy(&(fresh)) {
+            vec![al_at(st2, 0), al_at(st2, 1), al_at(st2, 2), map_del(al_at(st2, 3), "hpc")]
+        } else {
+            st2
+        }
     }
 }
 
@@ -1859,11 +1921,12 @@ pub fn xcb_walk(c: XaiCfgMap, st: Val, i: i64, start: i64) -> XaiCfgMap {
             xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), HashMap::new())
         ], i, start)
     } else {
-        let (c2, st2, ctl, tgt) = if (c.get("arch") == "a64") {
+        let (c2, st1, ctl, tgt) = if (c.get("arch") == "a64") {
     xca_step(c, st, al_at(iv, i), i)
 } else {
     xcb_step(c, st, al_at(iv, i), i)
 };
+        let st2 = xcb_hp_fresh_norm(c, st, st1, al_at(iv, i), i);
         if (ctl == 0) {
             xcb_walk(c2, st2, al_wrap((i + 1)), start)
         } else if (ctl == 1) {
@@ -2048,7 +2111,7 @@ pub fn xcb_entry_state(avs: Vec<Val>) -> Val {
     let argr = vec![7, 6, 2, 1, 8, 9];
     let regs2 = xcb_bind_arg_regs(regs, argr, avs);
     vec![
-        map_put(map_put(regs2, 12, xct_hp_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![None, None, None],
         HashMap::new(),
         HashMap::new()

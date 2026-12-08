@@ -542,8 +542,8 @@ def xca_step_mov(c: XaiCfgMap, st, ins, idx: int):
     if al_num_eq(d, 31):
         return (c, xcb_set(st, 31, xcb_reg(st, s)), 0, None)
     elif (al_num_eq(s, 27) and al_truthy(xct_hp_reg_p(xcb_reg(st, 27)))):
-        c2, av = xct_hp_copy(c, idx)
-        return (c2, xcb_set_vn(st, d, av, xcb_fresh(idx)), 0, None)
+        c2, st2 = xcb_hp_copy(c, st, d, 27, idx)
+        return (c2, st2, 0, None)
     else:
         return (c, xcb_set_vn(st, d, xcb_reg(st, s), xcb_vn(st, s)), 0, None)
 
@@ -1227,7 +1227,7 @@ def xca_entry_state(avs: list[Any]):
     regs = xca_entry_pub_loop(0, {})
     regs2 = xcb_bind_arg_regs(regs, [0, 1, 2, 3, 4, 5, 6, 7], avs)
     return [
-        map_put(map_put(map_put(regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
         [None, None, None],
         {},
         {}

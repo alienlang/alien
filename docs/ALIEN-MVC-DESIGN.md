@@ -471,7 +471,7 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
    - **Incremental `O(|ops|)` Delta Replication to Reader Actors (NO full `DbSnap` copies!)**:
      - `MvcRepo` runs 1 serialized **Writer Actor** owning `DiskDb` + `R` configurable **Reader Actors** (`R = 0..4`; `R = 0` routes reads to Writer matching `bench_w6_db.aln`, `R = 2` default for read-heavy / `DurableTier2Sync` workloads to avoid `fdatasync` head-of-line blocking, explicitly noting `R+1` RAM footprint).
      - Each Reader Actor owns its own **`web.data/AmortizedLease`** (promoted to **Phase 2**!) saving the per-request `LeaseAuthority` hop.
-     - Following `lib/db/acr_shard.aln`'s `apply-delta-to-snap` pattern: on commit, Writer broadcasts ONLY the compact committed **`(tx-id, lsn, ops: (list st/TxnOp))` delta** (`O(|ops|)` per commit!) to Readers; a full `DbSnap` is sent ONLY once at Reader startup or on sequence-gap resync!
+     - Following the `apply-delta-to-snap` pattern of the former AlienDB `acr_shard` module (removed in the Tier-1 pruning): on commit, Writer broadcasts ONLY the compact committed **`(tx-id, lsn, ops: (list st/TxnOp))` delta** (`O(|ops|)` per commit!) to Readers; a full `DbSnap` is sent ONLY once at Reader startup or on sequence-gap resync!
      - **Read-your-writes**: write replies return committed `tx-id`; callers can pass `min-tx-id` so Reader waits/syncs until `snap.tx-id >= min-tx-id`.
    - **Writer-owned uniqueness & row-version CAS**:
      - Writer maintains registered `TableSchema` + unique-column definitions at boot and **derives all uniqueness checks inside the Writer Actor** against the staged transaction batch (never trusting a caller-supplied check list!).

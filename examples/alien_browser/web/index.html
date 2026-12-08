@@ -2,63 +2,98 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AlienBrowser Playground (WebAssembly)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
+  <title>AlienBrowser (WebAssembly)</title>
+  <link rel="preload" href="./alien_browser.wasm" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf" as="fetch" crossorigin />
   <link rel="stylesheet" href="browser_demo.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">AlienBrowser <span class="badge">V7 Wasm · 203 Lean Proofs</span></div>
-    <button id="btn-back" type="button" title="Back">&lt;</button>
-    <button id="btn-fwd" type="button" title="Forward">&gt;</button>
-    <input id="url-input" type="text" value="https://playground.alien.dev/" aria-label="URL bar" />
-    <input id="find-input" type="text" placeholder="Find in page..." aria-label="Find in page" style="max-width:130px" />
-    <button id="btn-audit-url" type="button">Audit URL</button>
-    <select id="mode-select" aria-label="Mode">
-      <option value="aml">Tier-1 AML (Interactive)</option>
-      <option value="reader">Safe Reader (HTML -> Tier 0)</option>
-      <option value="html">Tier-2 Legacy HTML5+CSS4</option>
-    </select>
-    <label style="font-size:12px;display:flex;align-items:center;gap:4px">
-      <input id="chk-heatmap" type="checkbox" checked /> Dirty Tiles
-    </label>
-    <label style="font-size:12px;display:flex;align-items:center;gap:4px">
-      <input id="chk-dark" type="checkbox" checked /> Dark
-    </label>
-    <button id="btn-render" class="primary" type="button">Audit &amp; Render</button>
+  <header class="chrome" role="toolbar" aria-label="Browser toolbar">
+    <div class="nav">
+      <button id="btn-back" class="icon-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" /></svg>
+      </button>
+      <button id="btn-fwd" class="icon-btn" type="button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7" /></svg>
+      </button>
+      <button id="btn-reload" class="icon-btn" type="button" title="Reload (Ctrl+R)" aria-label="Reload">
+        <svg class="ico-reload" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2.05-4.95M19 4v4h-4" /></svg>
+        <svg class="ico-stop" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
+    </div>
+
+    <form id="url-form" class="omnibox" autocomplete="off" role="search">
+      <span id="url-lock" class="lock" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
+      </span>
+      <input id="url-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off"
+             enterkeyhint="go" aria-label="Address" placeholder="Search or type a URL (example.com, aml://home)"
+             list="url-suggest" />
+      <datalist id="url-suggest">
+        <option value="aml://home"></option>
+        <option value="aml://html-js-demo"></option>
+        <option value="aml://aml-demo"></option>
+        <option value="example.com"></option>
+        <option value="info.cern.ch"></option>
+        <option value="lite.cnn.com"></option>
+        <option value="text.npr.org"></option>
+        <option value="motherfuckingwebsite.com"></option>
+        <option value="news.ycombinator.com"></option>
+        <option value="en.wikipedia.org/wiki/WebAssembly"></option>
+      </datalist>
+      <span id="url-spinner" class="spinner" aria-hidden="true"></span>
+    </form>
+
+    <span id="speed-badge" class="speed" title="Last frame time inside alien_browser.wasm">Wasm32</span>
+
+    <div class="tools">
+      <button id="btn-markup" class="icon-btn toggle" type="button" title="Live markup (HTML / AML)"
+              aria-label="Toggle live markup editor" aria-pressed="false" aria-controls="drawer-markup">
+        <span class="glyph">&lt;/&gt;</span>
+      </button>
+      <button id="btn-devtools" class="icon-btn toggle" type="button" title="Inspector"
+              aria-label="Toggle inspector" aria-pressed="false" aria-controls="drawer-devtools">
+        <span class="glyph">&#9881;</span>
+      </button>
+    </div>
+    <div id="progress" class="progress" aria-hidden="true"><div class="bar"></div></div>
   </header>
 
-  <main class="workspace">
-    <section class="pane editor-pane">
-      <div class="pane-head">
-        <span>Document Source</span>
-        <div class="presets">
-          <button type="button" data-preset="dashboard">AML Dashboard</button>
-          <button type="button" data-preset="ssrf">Attack: IPv6 SSRF</button>
-          <button type="button" data-preset="svgxss">Attack: SVG XSS</button>
-          <button type="button" data-preset="autofetch">Attack: Tier-0 Leak</button>
-          <button type="button" data-preset="legacy">Legacy HTML + Eval</button>
-        </div>
-      </div>
-      <textarea id="source-editor" spellcheck="false"></textarea>
+  <main class="stage">
+    <section id="viewport" class="viewport" tabindex="0" aria-label="Page viewport">
+      <canvas id="view" aria-label="Rendered page"></canvas>
+      <div id="scroll-thumb" class="scroll-thumb" aria-hidden="true"></div>
+      <div id="hover-pill" class="hover-pill" aria-live="off"></div>
+      <div id="boot-msg" class="boot-msg">Loading alien_browser.wasm&hellip;</div>
     </section>
 
-    <section class="pane viewport-pane">
-      <div class="pane-head">
-        <span>Compositor Viewport (640x360 RGBA from alien_browser.wasm)</span>
-        <span id="render-time">Ready</span>
+    <aside id="drawer-markup" class="drawer" aria-label="Live markup" hidden>
+      <div class="drawer-head">
+        <span>Live markup</span>
+        <span id="markup-kind" class="pill">HTML</span>
       </div>
-      <div class="canvas-wrap">
-        <canvas id="viewport-canvas" width="640" height="360"></canvas>
+      <textarea id="markup" spellcheck="false" autocapitalize="off"
+                aria-label="Page source (HTML+CSS+JS or AML)"></textarea>
+      <div class="drawer-foot">Edits re-render live. Start with <code>(aml</code> for AML, or <code>&lt;</code> for HTML.</div>
+    </aside>
+
+    <aside id="drawer-devtools" class="drawer" aria-label="Inspector" hidden>
+      <div class="drawer-head">
+        <span>Inspector</span>
+        <span id="tier-pill" class="pill">Tier -</span>
       </div>
-      <div class="inspector">
-        <div class="inspector-head">
-          <span>Security Inspector &amp; AlienOS Topology</span>
-          <span id="tier-pill" class="pill">Tier -</span>
-        </div>
-        <pre id="inspector-log">Loading alien_browser.wasm...</pre>
-      </div>
-    </section>
+      <div id="dt-cards" class="dt-cards"></div>
+      <div class="dt-section">Console</div>
+      <pre id="dt-console" class="dt-pre"></pre>
+      <div class="dt-section">Security &amp; frames</div>
+      <pre id="dt-json" class="dt-pre"></pre>
+    </aside>
   </main>
 
   <script type="module" src="browser_demo.mjs"></script>

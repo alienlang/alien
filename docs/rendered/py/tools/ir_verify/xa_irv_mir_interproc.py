@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2702,8 +2702,8 @@ def xav_a64_x9_blk_eff(imap: list[Any], i: int, e: int, env: XaiStrSet, x10e: bo
             return xav_a64_x9_blk_eff(imap, al_wrap((i + 1)), e, env, (xav_a64_env_fn_p(xav_i2(ins), env) if (al_eq(op, sym("adr-lbl")) and al_equal(xav_i1(ins), 10)) else (None if (not al_num_eq((wm & 1024), 0)) else x10e)), entry_p)
 
 # CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
-# targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
-# function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+# targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+# leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
 # local
 def xav_a64_x9_succs(imap: list[Any], bmap: list[Any], b: int, nb: int, l2b: XaiStrIntMap, addr: list[Any], jt: list[Any]) -> list[Any]:
     ins = al_at(imap, al_wrap((tail(al_at(bmap, b)) - 1)))
@@ -2713,23 +2713,45 @@ def xav_a64_x9_succs(imap: list[Any], bmap: list[Any], b: int, nb: int, l2b: Xai
     fall = ([al_wrap((b + 1))] if (al_wrap((b + 1)) < nb) else None)
     return append(
         addr,
-        (lambda __xar_k: (tb if al_equal(__xar_k, sym("b")) else (append(tb, fall) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else (jt if al_equal(__xar_k, sym("br")) else (None if al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("brk")) else fall)))))(op)
+        (lambda __xar_k: (tb if al_equal(__xar_k, sym("b")) else (append(tb, fall) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else (xav_a64_br_arms(imap, head(al_at(bmap, b)), al_wrap((tail(al_at(bmap, b)) - 1)), jt) if al_equal(__xar_k, sym("br")) else (None if al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("brk")) else fall)))))(op)
     )
 
-# Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+# Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+# dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+# T's own arms, and any other `br` keeps every arm of every table.
 # local
-def xav_a64_jt_blks(jtbls, l2b: XaiStrIntMap, acc: list[Any]) -> list[Any]:
-    if (not pairp(jtbls)):
-        return acc
+def xav_a64_br_arms(imap: list[Any], s: int, i0: int, jt: list[Any]) -> list[Any]:
+    r = xav_i1(al_at(imap, i0))
+    if (not al_truthy(fixnump(r))):
+        return al_at(jt, 0)
     else:
-        return xav_a64_jt_blks(tail(jtbls), l2b, (
+        is_jt, tlbl, _ir = xav_a64_match_jtbl_br(imap, s, i0, r)
+        if (al_truthy(is_jt) and (tlbl in al_at(jt, 1))):
+            return (al_at(jt, 1)).get(tlbl)
+        else:
+            return al_at(jt, 0)
+
+# Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+# every table and `by` each table label's own (the union over repeated metadata entries of one label).
+# local
+def xav_a64_jt_blks(jtbls, l2b: XaiStrIntMap, all: list[Any], by) -> list[Any]:
+    if (not pairp(jtbls)):
+        return [all, by]
+    else:
+        tb = head(jtbls)
+        bs = (
             xav_list_fold(
                 (lambda a, l: (cons(l2b.get(xav_lbl_key(l)), a) if (xav_lbl_key(l) in l2b) else a)),
-                acc,
-                tail(head(jtbls))
+                None,
+                tail(tb)
             )
-            if pairp(head(jtbls))
-            else acc
+            if pairp(tb)
+            else None
+        )
+        return xav_a64_jt_blks(tail(jtbls), l2b, append(bs, all), (
+            map_put(by, head(tb), append(bs, al_map_get_or(by, head(tb), None)))
+            if (pairp(tb) and stringp(head(tb)))
+            else by
         ))
 
 # One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
@@ -2807,7 +2829,7 @@ def xav_a64_x9_cfg(fe) -> list[Any]:
                 al_len(bmap),
                 l2b,
                 addr,
-                xav_a64_jt_blks((nth(5, fe) if (xav_list_len(fe) >= 6) else None), l2b, None),
+                xav_a64_jt_blks((nth(5, fe) if (xav_list_len(fe) >= 6) else None), l2b, None, {}),
                 tgts,
                 nth(2, ix),
                 reverse(scl)

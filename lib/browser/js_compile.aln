@@ -9,7 +9,9 @@
 (module browser.js_compile
   (export JbcProg make-jbcprog jbcprog-p
           jbcprog-code jbcprog-n-ins jbcprog-n-regs jbcprog-var-names jbcprog-var-regs jbcprog-strs
-          js-compile js-verify-jbc js-exec-compiled js-exec-fast)
+          js-compile js-verify-jbc js-exec-compiled js-exec-fast
+          js-install-builtins js-json-parse js-json-stringify js-val-to-source
+          js-exec-forgiving js-dispatch-forgiving js-realm-snapshot js-realm-restore)
 
   (import result :as res)
   (import browser.limits :as lim)
@@ -856,4 +858,859 @@
           ((res/Err e)
            (if (equal e "BAIL")
              (js/js-exec-source src realm limits)
-             (res/Err e))))))))
+             (res/Err e)))))))
+  ;; --- Forgiving web runtime: pure JNative builtins, bounded JSON, source-level statement runner, state snapshot ---
+
+  ;; Value of a JsVal as a number (ES ToNumber subset: strings parse as decimal numbers, otherwise NaN).
+  (def- nat-num ((v js/JsVal)) -> f64
+    (match v
+      ((js/JNum x) x)
+      ((js/JBool b) (if b 1.0 0.0))
+      ((js/JNull) 0.0)
+      ((js/JStr s) (let ((r (num-prefix s 0 (len s)))) (if (and (< (cdr r) 0) (= (len (fg-trim s)) 0)) 0.0 (car r))))
+      (_ (f64/ 0.0 0.0))))
+
+  ;; True for an ASCII digit.
+  (def- fg-dig? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+
+  ;; End of the digit run of s from i.
+  (def- dig-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (fg-dig? (byte s i))) (dig-end s (+ i 1) n) i))
+
+  ;; True for JS/HTML whitespace (space, tab, LF, CR, FF).
+  (def- fg-ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13) (= b 12)))
+
+  ;; Index after whitespace from i.
+  (def- fg-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (fg-ws? (byte s i))) (fg-skip-ws s (+ i 1) n) i))
+
+  ;; Index before trailing whitespace down to lo.
+  (def- fg-trim-r ((s str) (i i64) (lo i64)) -> i64
+    (if (and (> i lo) (fg-ws? (byte s (- i 1)))) (fg-trim-r s (- i 1) lo) i))
+
+  ;; s trimmed of whitespace.
+  (def- fg-trim ((s str)) -> str
+    (let* ((n (len s)) (a (fg-skip-ws s 0 n))) (sub s a (fg-trim-r s n a))))
+
+  ;; Leading decimal number of s after whitespace (`parseFloat` grammar): (value . end), end -1 when none.
+  (def- num-prefix ((s str) (i0 i64) (n i64)) -> (pair f64 i64)
+    (let* ((i (fg-skip-ws s i0 n))
+           (a (if (and (< i n) (or (= (byte s i) 45) (= (byte s i) 43))) (+ i 1) i))
+           (ie (dig-end s a n))
+           (fe (if (and (< ie n) (= (byte s ie) 46) (< (+ ie 1) n) (fg-dig? (byte s (+ ie 1)))) (dig-end s (+ ie 1) n) ie))
+           (es (if (and (< fe n) (or (= (byte s fe) 101) (= (byte s fe) 69)))
+                 (if (and (< (+ fe 1) n) (or (= (byte s (+ fe 1)) 43) (= (byte s (+ fe 1)) 45))) (+ fe 2) (+ fe 1))
+                 fe))
+           (ee (if (> es fe) (dig-end s es n) fe))
+           (e (if (and (> es fe) (> ee es) (<= (- ee es) 3)) ee fe)))
+      (if (= ie a)
+        (cons (f64/ 0.0 0.0) -1)
+        (let ((x (f64 (sub s a e)))) (cons (if (and (> a i) (= (byte s i) 45)) (f64- 0.0 x) x) e)))))
+
+  ;; floor / ceil of x (identity outside the exact-integer range).
+  (def- nat-floor ((x f64)) -> f64
+    (if (not (and (f64< x 9.0e15) (f64> x -9.0e15))) x (let ((t0 (f64 (int x)))) (if (f64> t0 x) (f64- t0 1.0) t0))))
+
+  ;; Ceiling of x.
+  (def- nat-ceil ((x f64)) -> f64
+    (f64- 0.0 (nat-floor (f64- 0.0 x))))
+
+  ;; Math.min / Math.max fold (NaN propagates).
+  (def- num-fold ((xs (list js/JsVal)) (acc f64) (mx bool)) -> f64
+    (if (null xs)
+      acc
+      (let ((x (nat-num (car xs))))
+        (cond ((not (f64= x x)) x)
+              ((if mx (f64> x acc) (f64< x acc)) (num-fold (cdr xs) x mx))
+              (t (num-fold (cdr xs) acc mx))))))
+
+  ;; x ** k for an integer |k| <= 64 (NaN for other exponents in this subset).
+  (def- nat-pow ((x f64) (y f64)) -> f64
+    (if (and (f64= y (nat-floor y)) (f64< y 65.0) (f64> y -65.0))
+      (let ((p (pow-go x (int (if (f64< y 0.0) (f64- 0.0 y) y)) 1.0))) (if (f64< y 0.0) (f64/ 1.0 p) p))
+      (f64/ 0.0 0.0)))
+
+  ;; x multiplied k times into acc.
+  (def- pow-go ((x f64) (k i64) (acc f64)) -> f64
+    (if (<= k 0) acc (pow-go x (- k 1) (f64* acc x))))
+
+  ;; Math.* natives (`random` is a fixed-sequence value derived from the argument count: no entropy source).
+  (def- math-call ((m str) (xs (list js/JsVal))) -> (? js/JsVal)
+    (let ((x (if (null xs) (f64/ 0.0 0.0) (nat-num (car xs)))))
+      (cond
+        ((equal m "floor") (js/JNum (nat-floor x)))
+        ((equal m "ceil") (js/JNum (nat-ceil x)))
+        ((equal m "round") (js/JNum (nat-floor (f64+ x 0.5))))
+        ((equal m "trunc") (js/JNum (if (f64< x 0.0) (nat-ceil x) (nat-floor x))))
+        ((equal m "abs") (js/JNum (if (f64< x 0.0) (f64- 0.0 x) x)))
+        ((equal m "sign") (js/JNum (cond ((f64> x 0.0) 1.0) ((f64< x 0.0) -1.0) (t x))))
+        ((equal m "sqrt") (js/JNum (if (f64< x 0.0) (f64/ 0.0 0.0) (f64sqrt x))))
+        ((equal m "min") (js/JNum (num-fold xs (f64/ 1.0 0.0) nil)))
+        ((equal m "max") (js/JNum (num-fold xs (f64/ -1.0 0.0) t)))
+        ((equal m "pow") (js/JNum (nat-pow x (if (< (len xs) 2) (f64/ 0.0 0.0) (nat-num (at xs 1))))))
+        ((equal m "random") (js/JNum 0.5))
+        (t nil))))
+
+  ;; Index argument clamped into [0, n] (dflt when absent or not a number).
+  (def- clamp-idx ((xs (list js/JsVal)) (i i64) (dflt i64) (n i64)) -> i64
+    (if (>= i (len xs))
+      dflt
+      (match (at xs i)
+        ((js/JNum x) (cond ((not (f64= x x)) 0) ((f64< x 0.0) 0) ((f64> x (f64 n)) n) (t (int x))))
+        (_ dflt))))
+
+  ;; Relative index argument (negative counts from the end) clamped into [0, n].
+  (def- rel-idx ((xs (list js/JsVal)) (i i64) (dflt i64) (n i64)) -> i64
+    (if (>= i (len xs))
+      dflt
+      (match (at xs i)
+        ((js/JNum x)
+          (let ((k
+                  (cond
+                    ((and (f64< x 9.0e15) (f64> x -9.0e15)) (int x))
+                    ((f64< x 0.0) (- 0 n))
+                    (t n))))
+            (cond ((< k 0) (if (< (+ n k) 0) 0 (+ n k))) ((> k n) n) (t k))))
+        (_ dflt))))
+
+  ;; Display string of argument i ("undefined" when absent).
+  (def- arg-s ((xs (list js/JsVal)) (i i64)) -> str
+    (if (>= i (len xs)) "undefined" (js/js-val-to-str (at xs i))))
+
+  ;; Split s on sep (bytes when sep is empty), at most 4096 pieces.
+  (def- js-split ((s str) (sep str) (i i64) (acc (list js/JsVal)) (cnt i64)) -> (list js/JsVal)
+    (cond
+      ((>= cnt 4096) (reverse acc))
+      ((= (len sep) 0) (if (>= i (len s)) (reverse acc) (js-split s sep (+ i 1) (cons (js/JStr (sub s i (+ i 1))) acc) (+ cnt 1))))
+      (t (let ((j (string-find s sep i)))
+           (if (< j 0)
+             (reverse (cons (js/JStr (sub s i (len s))) acc))
+             (js-split s sep (+ j (len sep)) (cons (js/JStr (sub s i j)) acc) (+ cnt 1)))))))
+
+  ;; Replace the first (all? nil) or every occurrence of a non-empty pattern (output beyond 1 MiB stops replacing;
+  ;; the caller rejects oversized results).
+  (def- str-replace-go ((s str) (pat str) (rep str) (all? bool) (i i64) (sb !strbuf)) -> !strbuf
+    (let ((j (if (= (len pat) 0) -1 (string-find s pat i))))
+      (cond
+        ((or (< j 0) (> (strbuf-len sb) 1048576)) (strbuf-push-slice! sb s i (len s)))
+        (all? (str-replace-go s pat rep t (+ j (len pat)) (strbuf-push-str! (strbuf-push-slice! sb s i j) rep)))
+        (t (strbuf-push-slice! (strbuf-push-str! (strbuf-push-slice! sb s i j) rep) s (+ j (len pat)) (len s))))))
+
+  ;; Replacement result, nil past 1 MiB.
+  (def- str-replace ((s str) (pat str) (rep str) (all? bool)) -> (? js/JsVal)
+    (let ((o (strbuf-to-str (str-replace-go s pat rep all? 0 (strbuf-new (+ (len s) 16))))))
+      (if (> (len o) 1048576) nil (js/JStr o))))
+
+
+  ;; s repeated k times (linear strbuf build).
+  (def- rep-go ((s str) (k i64) (sb !strbuf)) -> !strbuf
+    (if (<= k 0) sb (rep-go s (- k 1) (strbuf-push-str! sb s))))
+
+  ;; s repeated k times.
+  (def- rep-str ((s str) (k i64)) -> str
+    (strbuf-to-str (rep-go s k (strbuf-new (+ 1 (* (len s) (if (> k 0) k 0)))))))
+
+
+  ;; s padded to width w (<= 64 KiB) with pad string p on the left (start? t) or right.
+  (def- js-pad ((s str) (w i64) (p str) (start? bool)) -> str
+    (if (or (<= w (len s)) (= (len p) 0))
+      s
+      (let ((fill (sub (rep-str p (+ (/ (- w (len s)) (len p)) 1)) 0 (- w (len s)))))
+        (if start? (cat fill s) (cat s fill)))))
+
+  ;; String.prototype subset on receiver s with arguments xs; nil when unsupported.
+  (def- str-method ((s str) (m str) (xs (list js/JsVal))) -> (? js/JsVal)
+    (let* ((n (len s)) (a0 (arg-s xs 0)))
+      (cond
+        ((equal m "trim") (js/JStr (fg-trim s)))
+        ((equal m "trimStart") (js/JStr (sub s (fg-skip-ws s 0 n) n)))
+        ((equal m "trimEnd") (js/JStr (sub s 0 (fg-trim-r s n 0))))
+        ((equal m "toLowerCase") (js/JStr (bytes-ascii-downcase s)))
+        ((equal m "toUpperCase") (js/JStr (bytes-ascii-upcase s)))
+        ((equal m "includes") (js/JBool (>= (string-find s a0 0) 0)))
+        ((equal m "indexOf") (js/JNum (f64 (string-find s a0 (clamp-idx xs 1 0 n)))))
+        ((equal m "startsWith") (js/JBool (and (<= (len a0) n) (equal (sub s 0 (len a0)) a0))))
+        ((equal m "endsWith") (js/JBool (and (<= (len a0) n) (equal (sub s (- n (len a0)) n) a0))))
+        ((equal m "slice") (let ((a (rel-idx xs 0 0 n)) (b (rel-idx xs 1 n n))) (js/JStr (if (< a b) (sub s a b) ""))))
+        ((equal m "substring")
+         (let ((a (clamp-idx xs 0 0 n)) (b (clamp-idx xs 1 n n))) (js/JStr (if (< a b) (sub s a b) (sub s b a)))))
+        ((equal m "charAt") (let ((i (clamp-idx xs 0 0 n))) (js/JStr (if (< i n) (sub s i (+ i 1)) ""))))
+        ((equal m "split") (js/JArr (apply vec (if (null xs) (list (js/JStr s)) (js-split s a0 0 nil 0)))))
+        ((equal m "replace") (str-replace s a0 (arg-s xs 1) nil))
+        ((equal m "replaceAll") (str-replace s a0 (arg-s xs 1) t))
+        ((equal m "repeat") (let ((k (clamp-idx xs 0 0 65536))) (if (> (* k n) 65536) nil (js/JStr (rep-str s k)))))
+        ((or (equal m "padStart") (equal m "padEnd"))
+         (js/JStr (js-pad s (clamp-idx xs 0 0 65536) (if (< (len xs) 2) " " (arg-s xs 1)) (equal m "padStart"))))
+        ((equal m "concat") (js/JStr (cat s (if (null xs) "" a0))))
+        ((equal m "toString") (js/JStr s))
+        (t nil))))
+
+  ;; Number.prototype.toFixed / toString subset; nil when unsupported.
+  (def- num-method ((x f64) (m str) (xs (list js/JsVal))) -> (? js/JsVal)
+    (cond
+      ((equal m "toString") (js/JStr (js/js-val-to-str (js/JNum x))))
+      ((equal m "toFixed")
+       (let* ((d (clamp-idx xs 0 0 20)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (sc (f64* ax (pow-go 10.0 d 1.0))))
+         (if (not (f64< sc 9.0e15))
+           (js/JStr (js/js-val-to-str (js/JNum x)))
+           (let* ((k (int (nat-floor (f64+ sc 0.5))))
+                  (ds (str k))
+                  (ds2 (if (<= (len ds) d) (cat (rep-str "0" (- (+ d 1) (len ds))) ds) ds))
+                  (ip (sub ds2 0 (- (len ds2) d)))
+                  (body (if (= d 0) ip (cat ip "." (sub ds2 (- (len ds2) d) (len ds2))))))
+             (js/JStr (if (and (f64< x 0.0) (> k 0)) (cat "-" body) body))))))
+      (t nil)))
+
+  ;; Values of an object's keys, in key order.
+  (def- obj-vals ((m (map str js/JsVal)) (ks (list str)) (acc (list js/JsVal))) -> (list js/JsVal)
+    (if (null ks) (reverse acc) (obj-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Strings as JStr values.
+  (def- strs-jv ((ks (list str)) (acc (list js/JsVal))) -> (list js/JsVal)
+    (if (null ks) (reverse acc) (strs-jv (cdr ks) (cons (js/JStr (car ks)) acc))))
+
+  ;; Index strings "0".."n-1" (n <= 4096).
+  (def- idx-strs ((i i64) (n i64) (acc (list js/JsVal))) -> (list js/JsVal)
+    (if (or (>= i n) (>= i 4096)) (reverse acc) (idx-strs (+ i 1) n (cons (js/JStr (str i)) acc))))
+
+  ;; Global natives: Number, String, Boolean, parseInt, parseFloat, isNaN, Array.isArray, Object.keys/values,
+  ;; Date.now (a fixed epoch: the VM has no clock); nil when unsupported.
+  (def- global-call ((key str) (xs (list js/JsVal))) -> (? js/JsVal)
+    (let ((a0 (if (null xs) (js/JUndef) (car xs))))
+      (cond
+        ((equal key "Number") (js/JNum (nat-num a0)))
+        ((equal key "String") (js/JStr (if (null xs) "" (js/js-val-to-str a0))))
+        ((equal key "Boolean") (js/JBool (match a0 ((js/JBool b) b) ((js/JNum x) (and (f64= x x) (not (f64= x 0.0))))
+                                           ((js/JStr s) (> (len s) 0)) ((js/JNull) nil) ((js/JUndef) nil) (_ t))))
+        ((equal key "parseFloat") (js/JNum (car (num-prefix (arg-s xs 0) 0 (len (arg-s xs 0))))))
+        ((equal key "parseInt")
+         (let ((x (car (num-prefix (arg-s xs 0) 0 (len (arg-s xs 0)))))) (js/JNum (if (f64< x 0.0) (nat-ceil x) (nat-floor x)))))
+        ((equal key "isNaN") (js/JBool (let ((x (nat-num a0))) (not (f64= x x)))))
+        ((equal key "Array.isArray") (js/JBool (match a0 ((js/JArr _) t) (_ nil))))
+        ((equal key "Object.keys")
+         (js/JArr (apply vec (match a0 ((js/JObj m) (strs-jv (map-keys m) nil)) ((js/JArr ys) (idx-strs 0 (len ys) nil)) (_ nil)))))
+        ((equal key "Object.values") (js/JArr (apply vec (match a0 ((js/JObj m) (obj-vals m (map-keys m) nil)) (_ nil)))))
+        ((equal key "Date.now") (js/JNum 1700000000000.0))
+        (t nil))))
+
+  ;; Appends code point cp to sb as UTF-8 (surrogates and out-of-range values become U+FFFD).
+  (def- push-cp ((sb !strbuf) (cp0 i64)) -> !strbuf
+    (let ((cp (if (or (< cp0 0) (> cp0 1114111) (and (>= cp0 55296) (<= cp0 57343))) 65533 cp0)))
+      (cond
+        ((< cp 128) (strbuf-push-byte! sb cp))
+        ((< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+        ((< cp 65536)
+         (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
+                                               (fxor 128 (fxand (fxshr cp 6) 63)))
+                            (fxor 128 (fxand cp 63))))
+        (t
+         (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                                                                  (fxor 128 (fxand (fxshr cp 12) 63)))
+                                               (fxor 128 (fxand (fxshr cp 6) 63)))
+                            (fxor 128 (fxand cp 63)))))))
+
+  ;; Value of the 4 hex digits at i, or -1.
+  (def- hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((= k 4) acc)
+      ((>= i n) -1)
+      (t (let* ((b (byte s i))
+                (d (cond ((fg-dig? b) (- b 48)) ((and (>= b 97) (<= b 102)) (- b 87)) ((and (>= b 65) (<= b 70)) (- b 55))
+                         (t -1))))
+           (if (< d 0) -1 (hex4 s (+ i 1) n (+ k 1) (+ (* acc 16) d)))))))
+
+  ;; JSON string body from i (past the opening quote): (text . index past the closing quote), index -1 when bad.
+  (def- jp-str ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
+    (if (>= i n)
+      (cons "" -1)
+      (let ((b (byte s i)))
+        (cond
+          ((= b 34) (cons (strbuf-to-str sb) (+ i 1)))
+          ((< b 32) (cons "" -1))
+          ((and (= b 92) (< (+ i 1) n))
+           (let ((c (byte s (+ i 1))))
+             (if (= c 117)
+               (let* ((u (hex4 s (+ i 2) n 0 0))
+                      (lo (if (and (>= u 55296) (<= u 56319) (< (+ i 7) n) (= (byte s (+ i 6)) 92) (= (byte s (+ i 7)) 117))
+                           (hex4 s (+ i 8) n 0 0) -1))
+                      (pr (and (>= lo 56320) (<= lo 57343))))
+                 (if (< u 0)
+                   (cons "" -1)
+                   (jp-str s (+ i (if pr 12 6)) n (push-cp sb (if pr (+ 65536 (* (- u 55296) 1024) (- lo 56320)) u)))))
+               (jp-str s (+ i 2) n
+                 (strbuf-push-byte! sb (cond ((= c 110) 10) ((= c 116) 9) ((= c 114) 13) ((= c 98) 8) ((= c 102) 12) (t c)))))))
+          (t (jp-str s (+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Index after JSON whitespace.
+  (def- jp-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (fg-ws? (byte s i))) (jp-ws s (+ i 1) n) i))
+
+  ;; One JSON value at i0 (nesting depth d <= 16): (value . end).
+  (def- jp-value ((s str) (i0 i64) (n i64) (d i64)) -> (res/Result (pair js/JsVal i64) str)
+    (let* ((i (jp-ws s i0 n)) (b (if (< i n) (byte s i) 0)))
+      (cond
+        ((> d 16) (res/Err "SyntaxError: JSON nesting exceeds depth 16"))
+        ((>= i n) (res/Err "SyntaxError: unexpected end of JSON input"))
+        ((= b 34)
+         (let ((p (jp-str s (+ i 1) n (strbuf-new 16))))
+           (if (< (cdr p) 0) (res/Err "SyntaxError: bad string in JSON") (res/Ok (cons (js/JStr (car p)) (cdr p))))))
+        ((= b 91) (jp-arr s (+ i 1) n d nil 0))
+        ((= b 123) (jp-obj s (+ i 1) n d (map) 0))
+        ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "true")) (res/Ok (cons (js/JBool t) (+ i 4))))
+        ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "false")) (res/Ok (cons (js/JBool nil) (+ i 5))))
+        ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "null")) (res/Ok (cons (js/JNull) (+ i 4))))
+        ((or (= b 45) (fg-dig? b))
+         (let ((r (num-prefix s i n)))
+           (if (< (cdr r) 0) (res/Err "SyntaxError: bad number in JSON") (res/Ok (cons (js/JNum (car r)) (cdr r))))))
+        (t (res/Err "SyntaxError: unexpected token in JSON")))))
+
+  ;; JSON array elements after `[`.
+  (def- jp-arr ((s str) (i0 i64) (n i64) (d i64) (acc (list js/JsVal)) (cnt i64)) -> (res/Result (pair js/JsVal i64) str)
+    (let ((i (jp-ws s i0 n)))
+      (cond
+        ((and (= cnt 0) (< i n) (= (byte s i) 93)) (res/Ok (cons (js/JArr (vec)) (+ i 1))))
+        ((>= cnt 4096) (res/Err "ERR_LIMIT: JSON array exceeds 4096 elements"))
+        (t
+         (match (jp-value s i n (+ d 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok pv)
+            (let ((j (jp-ws s (cdr pv) n)) (acc2 (cons (car pv) acc)))
+              (cond
+                ((and (< j n) (= (byte s j) 44)) (jp-arr s (+ j 1) n d acc2 (+ cnt 1)))
+                ((and (< j n) (= (byte s j) 93)) (res/Ok (cons (js/JArr (apply vec (reverse acc2))) (+ j 1))))
+                (t (res/Err "SyntaxError: expected ',' or ']' in JSON"))))))))))
+
+  ;; JSON object members (prototype-pollution keys and keys starting with a control byte are dropped).
+  (def- jp-obj ((s str) (i0 i64) (n i64) (d i64) (acc (map str js/JsVal)) (cnt i64)) -> (res/Result (pair js/JsVal i64) str)
+    (let ((i (jp-ws s i0 n)))
+      (cond
+        ((and (= cnt 0) (< i n) (= (byte s i) 125)) (res/Ok (cons (js/JObj acc) (+ i 1))))
+        ((>= cnt 4096) (res/Err "ERR_LIMIT: JSON object exceeds 4096 members"))
+        ((not (and (< i n) (= (byte s i) 34))) (res/Err "SyntaxError: expected a string key in JSON"))
+        (t
+         (let* ((kp (jp-str s (+ i 1) n (strbuf-new 16)))
+                (c (jp-ws s (if (< (cdr kp) 0) n (cdr kp)) n))
+                (k (car kp)))
+           (if (not (and (< c n) (= (byte s c) 58)))
+             (res/Err "SyntaxError: expected ':' in JSON")
+             (match (jp-value s (+ c 1) n (+ d 1))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pv)
+                (let ((m2 (if (or (equal k "__proto__") (equal k "constructor") (equal k "prototype")
+                                  (and (> (len k) 0) (<= (byte k 0) 32)))
+                            acc (put acc k (car pv))))
+                      (j (jp-ws s (cdr pv) n)))
+                  (cond
+                    ((and (< j n) (= (byte s j) 44)) (jp-obj s (+ j 1) n d m2 (+ cnt 1)))
+                    ((and (< j n) (= (byte s j) 125)) (res/Ok (cons (js/JObj m2) (+ j 1))))
+                    (t (res/Err "SyntaxError: expected ',' or '}' in JSON"))))))))))))
+
+  ;; Bounded JSON.parse: text <= 64 KiB, nesting depth <= 16, arrays and objects <= 4096 entries.
+  (def js-json-parse ((s str)) -> (res/Result js/JsVal str)
+    (if (> (len s) 65536)
+      (res/Err "ERR_LIMIT: JSON text exceeds 64 KiB")
+      (match (jp-value s 0 (len s) 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pv) (if (< (jp-ws s (cdr pv) (len s)) (len s)) (res/Err "SyntaxError: trailing data in JSON") (res/Ok (car pv)))))))
+
+  ;; Quoted string literal: JSON escapes (json? t) or JS escapes that js_vm's lexer reads back byte for byte.
+  (def- quote-go ((s str) (i i64) (n i64) (json? bool) (sb !strbuf)) -> !strbuf
+    (if (>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((b (byte s i)))
+        (quote-go s (+ i 1) n json?
+          (cond ((= b 34) (strbuf-push-str! sb "\\\""))
+                ((= b 92) (strbuf-push-str! sb "\\\\"))
+                ((= b 10) (strbuf-push-str! sb "\\n"))
+                ((= b 13) (strbuf-push-str! sb "\\r"))
+                ((= b 9) (strbuf-push-str! sb "\\t"))
+                ((and json? (< b 32)) (strbuf-push-str! sb (cat "\\u00" (if (< b 16) "0" "1") (sub "0123456789abcdef" (fxand b 15) (+ (fxand b 15) 1)))))
+                (t (strbuf-push-byte! sb b)))))))
+
+  ;; Append the serialization of v to sb: JSON (src? nil) or a JS expression re-creating it in a web realm (src? t:
+  ;; functions as function source, element handles as getElementById calls). Stops early once sb holds more than
+  ;; cap bytes (callers reject the result), so work stays linear; nesting past depth 16 becomes null.
+  (def- ser-go ((v js/JsVal) (d i64) (src? bool) (cap i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((> (strbuf-len sb) cap) sb)
+      ((> d 16) (strbuf-push-str! sb "null"))
+      (t
+       (match v
+         ((js/JNum x) (strbuf-push-str! sb (if (and (not src?) (or (not (f64= x x)) (f64> x 1.7976931348623157e308)
+                                                                  (f64< x -1.7976931348623157e308)))
+                                             "null" (js/js-val-to-str v))))
+         ((js/JStr s) (quote-go s 0 (if (> (len s) (+ cap 1)) (+ cap 1) (len s)) (not src?) (strbuf-push-byte! sb 34)))
+         ((js/JBool b) (strbuf-push-str! sb (if b "true" "false")))
+         ((js/JUndef) (strbuf-push-str! sb (if src? "undefined" "null")))
+         ((js/JArr xs) (strbuf-push-byte! (ser-arr xs 0 (len xs) d src? cap (strbuf-push-byte! sb 91)) 93))
+         ((js/JObj m) (strbuf-push-byte! (ser-obj m (map-keys m) d src? cap t (strbuf-push-byte! sb 123)) 125))
+         ((js/JFn ps body) (strbuf-push-str! sb (if src? (cat "function(" (join-names ps "") "){" body "\n}") "null")))
+         ((js/JEl id) (if src? (strbuf-push-byte! (quote-go id 0 (len id) nil (strbuf-push-str! sb "document.getElementById(\"")) 41)
+                        (strbuf-push-str! sb "{}")))
+         (_ (strbuf-push-str! sb "null"))))))
+
+  ;; Array elements of a serialization (stops once over cap).
+  (def- ser-arr ((xs (vec js/JsVal)) (i i64) (n i64) (d i64) (src? bool) (cap i64) (sb !strbuf)) -> !strbuf
+    (if (or (>= i n) (> (strbuf-len sb) cap))
+      sb
+      (ser-arr xs (+ i 1) n d src? cap (ser-go (at xs i) (+ d 1) src? cap (if (= i 0) sb (strbuf-push-byte! sb 44))))))
+
+  ;; Object members of a serialization (JSON skips undefined and function values; stops once over cap).
+  (def- ser-obj ((m (map str js/JsVal)) (ks (list str)) (d i64) (src? bool) (cap i64) (first bool) (sb !strbuf)) -> !strbuf
+    (cond
+      ((or (null ks) (> (strbuf-len sb) cap)) sb)
+      ((and (not src?) (skip-ser? (get m (car ks)))) (ser-obj m (cdr ks) d src? cap first sb))
+      (t (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+                ((s2 !strbuf) (strbuf-push-byte! (quote-go (car ks) 0 (len (car ks)) (not src?) (strbuf-push-byte! s1 34)) 58)))
+           (ser-obj m (cdr ks) d src? cap nil (ser-go (get m (car ks)) (+ d 1) src? cap s2))))))
+
+
+  ;; Comma-joined names.
+  (def- join-names ((ps (list str)) (acc str)) -> str
+    (if (null ps) acc (join-names (cdr ps) (if (equal acc "") (car ps) (cat acc "," (car ps))))))
+
+  ;; True for values JSON omits from objects.
+  (def- skip-ser? ((v js/JsVal)) -> bool
+    (match v ((js/JUndef) t) ((js/JFn _ _) t) ((js/JNative _) t) (_ nil)))
+
+  ;; Bounded JSON.stringify (depth <= 16, output <= 64 KiB).
+  (def js-json-stringify ((v js/JsVal)) -> (res/Result str str)
+    (let ((out (strbuf-to-str (ser-go v 0 nil 65536 (strbuf-new 64)))))
+      (if (> (len out) 65536) (res/Err "ERR_LIMIT: JSON.stringify output exceeds 64 KiB") (res/Ok out))))
+
+
+  ;; JS expression source that re-creates v in a web realm (persisting page script state between events); values
+  ;; whose source exceeds 1 MiB persist as undefined.
+  (def js-val-to-source ((v js/JsVal)) -> str
+    (let ((out (strbuf-to-str (ser-go v 0 t 1048576 (strbuf-new 64))))) (if (> (len out) 1048576) "undefined" out)))
+
+
+  ;; Dispatch one pure native by key: "Math.<m>", "JSON.<m>", globals, and "s.<m>" / "n.<m>" string and number
+  ;; methods (receiver first). Failures become catchable throws in the VM.
+  (def- native-call ((key str) (xs (list js/JsVal))) -> (res/Result js/JsVal str)
+    (let* ((dot (string-find key "." 0))
+           (ns (if (< dot 0) key (sub key 0 dot)))
+           (m (if (< dot 0) "" (sub key (+ dot 1) (len key))))
+           (rest (if (null xs) nil (cdr xs)))
+           (v (cond
+                ((equal ns "Math") (math-call m xs))
+                ((and (equal ns "s") (not (null xs))) (str-method (js/js-val-to-str (car xs)) m rest))
+                ((and (equal ns "n") (not (null xs))) (match (car xs) ((js/JNum x) (num-method x m rest)) (_ nil)))
+                ((equal key "JSON.parse") (match (js-json-parse (arg-s xs 0)) ((res/Ok r) r) ((res/Err _) nil)))
+                ((equal key "JSON.stringify")
+                 (match (js-json-stringify (if (null xs) (js/JUndef) (car xs))) ((res/Ok o) (js/JStr o)) ((res/Err _) nil)))
+                (t (global-call key xs)))))
+      (if (null v) (res/Err (cat "TypeError: " key " failed or is unsupported")) (res/Ok v))))
+
+  ;; JNative value bound to a native key.
+  (def- native ((key str)) -> js/JsVal
+    (js/JNative (lambda ((xs (list js/JsVal))) -> (res/Result js/JsVal str) (native-call key xs))))
+
+  ;; Namespace object {m: native("ns.m"), ...} plus constant members.
+  (def- ns-obj ((ns str) (ms (list str)) (acc (map str js/JsVal))) -> js/JsVal
+    (if (null ms) (js/JObj acc) (ns-obj ns (cdr ms) (put acc (car ms) (native (cat ns "." (car ms)))))))
+
+  ;; Hidden method-table entries " s.<m>" / " n.<m>" for string and number receivers.
+  (def- put-methods ((vars (map str js/JsVal)) (pre str) (ms (list str))) -> (map str js/JsVal)
+    (if (null ms) vars (put-methods (put vars (cat " " pre "." (car ms)) (native (cat pre "." (car ms)))) pre (cdr ms))))
+
+  ;; Install the pure builtin library into a realm: Math, JSON, Number, String, Boolean, parseInt, parseFloat, isNaN,
+  ;; Array.isArray, Object.keys/values, Date.now and the String / Number method tables. Scripts may shadow them.
+  (def js-install-builtins ((realm js/JsRealm)) -> js/JsRealm
+    (let* ((math (match (ns-obj "Math" (list "floor" "ceil" "round" "trunc" "abs" "sign" "sqrt" "min" "max" "pow" "random") (map))
+                   ((js/JObj m) (js/JObj (put (put m "PI" (js/JNum 3.141592653589793)) "E" (js/JNum 2.718281828459045))))
+                   (o o)))
+           (v0 (js/jsrealm-vars realm))
+           (v1 (put (put (put v0 "Math" math) "JSON" (ns-obj "JSON" (list "parse" "stringify") (map)))
+                    "Array" (ns-obj "Array" (list "isArray") (map))))
+           (v2 (put (put v1 "Object" (ns-obj "Object" (list "keys" "values") (map))) "Date" (ns-obj "Date" (list "now") (map))))
+           (v3 (put (put (put (put (put (put v2 "Number" (native "Number")) "String" (native "String")) "Boolean" (native "Boolean"))
+                              "parseInt" (native "parseInt")) "parseFloat" (native "parseFloat")) "isNaN" (native "isNaN")))
+           (v4 (put-methods v3 "s" (list "trim" "trimStart" "trimEnd" "toLowerCase" "toUpperCase" "includes" "indexOf"
+                                         "startsWith" "endsWith" "slice" "substring" "charAt" "split" "replace"
+                                         "replaceAll" "repeat" "padStart" "padEnd" "concat" "toString")))
+           (v5 (put-methods v4 "n" (list "toFixed" "toString"))))
+      (js/make-jsrealm v5 (js/jsrealm-dom realm) (js/jsrealm-logs realm) (js/jsrealm-effects realm)
+                       (js/jsrealm-fuel-used realm) (js/jsrealm-heap-bytes realm) (js/jsrealm-dom-mutations realm)
+                       (js/jsrealm-listeners realm))))
+
+  ;; --- Source-level forgiving statement runner (statement splitting with ASI, template and for-of rewriting) ---
+
+  ;; True for a byte that can be part of a JS identifier word.
+  (def- id-byte? ((b i64)) -> bool
+    (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (fg-dig? b) (= b 95) (= b 36) (>= b 128)))
+
+  ;; End of the identifier word from i.
+  (def- word-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (id-byte? (byte s i))) (word-end s (+ i 1) n) i))
+
+  ;; Index past the string literal whose quote q opened before i (an unescaped newline ends a bad string).
+  (def- str-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond ((>= i n) n) ((= (byte s i) 92) (str-end s (+ i 2) n q)) ((= (byte s i) q) (+ i 1)) ((= (byte s i) 10) i)
+          (t (str-end s (+ i 1) n q))))
+
+  ;; Index past the template literal opened before i (substitutions and nested literals skipped).
+  (def- tpl-end ((s str) (i i64) (n i64) (dp i64)) -> i64
+    (cond ((or (>= i n) (fx> dp 16)) n)
+          ((= (byte s i) 92) (tpl-end s (+ i 2) n dp))
+          ((= (byte s i) 96) (+ i 1))
+          ((and (= (byte s i) 36) (< (+ i 1) n) (= (byte s (+ i 1)) 123)) (tpl-end s (subst-end s (+ i 2) n 0 dp) n dp))
+          (t (tpl-end s (+ i 1) n dp))))
+
+  ;; Index past the `}` closing a template substitution opened before i.
+  (def- subst-end ((s str) (i i64) (n i64) (d i64) (dp i64)) -> i64
+    (if (or (>= i n) (fx> dp 16))
+      n
+      (let ((b (byte s i)))
+        (cond ((or (= b 34) (= b 39)) (subst-end s (str-end s (+ i 1) n b) n d dp))
+              ((= b 96) (subst-end s (tpl-end s (+ i 1) n (+ dp 1)) n d dp))
+              ((= b 123) (subst-end s (+ i 1) n (+ d 1) dp))
+              ((= b 125) (if (= d 0) (+ i 1) (subst-end s (+ i 1) n (- d 1) dp)))
+              (t (subst-end s (+ i 1) n d dp))))))
+
+  ;; Index past a regex literal opened before i (escapes and character classes honored) and its flags.
+  (def- re-end ((s str) (i i64) (n i64) (cls bool)) -> i64
+    (if (>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond ((= b 92) (re-end s (+ i 2) n cls))
+              ((= b 10) i)
+              ((= b 91) (re-end s (+ i 1) n t))
+              ((= b 93) (re-end s (+ i 1) n nil))
+              ((and (= b 47) (not cls)) (word-end s (+ i 1) n))
+              (t (re-end s (+ i 1) n cls))))))
+
+  ;; Index of the line break ending a line comment.
+  (def- line-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (>= i n) (= (byte s i) 10)) i (line-end s (+ i 1) n)))
+
+  ;; Index past the `*/` closing a block comment.
+  (def- cmt-end ((s str) (i i64) (n i64)) -> i64
+    (cond ((>= (+ i 1) n) n) ((and (= (byte s i) 42) (= (byte s (+ i 1)) 47)) (+ i 2)) (t (cmt-end s (+ i 1) n))))
+
+  ;; Index of the next significant byte from i (whitespace and comments skipped).
+  (def- skip-wsc ((s str) (i i64) (n i64)) -> i64
+    (cond ((>= i n) n)
+          ((fg-ws? (byte s i)) (skip-wsc s (+ i 1) n))
+          ((and (= (byte s i) 47) (< (+ i 1) n) (= (byte s (+ i 1)) 47)) (skip-wsc s (line-end s i n) n))
+          ((and (= (byte s i) 47) (< (+ i 1) n) (= (byte s (+ i 1)) 42)) (skip-wsc s (cmt-end s (+ i 2) n) n))
+          (t i)))
+
+  ;; True for keywords after which an expression must follow (no automatic semicolon after them).
+  (def- cont-word? ((w str)) -> bool
+    (or (equal w "else") (equal w "do") (equal w "typeof") (equal w "new") (equal w "in") (equal w "of")
+        (equal w "var") (equal w "let") (equal w "const") (equal w "function") (equal w "async") (equal w "instanceof")
+        (equal w "case") (equal w "void") (equal w "delete") (equal w "await") (equal w "yield") (equal w "extends")))
+
+  ;; True when a block `}` at depth 0 ends the statement: the next token is not else/catch/finally or a continuation.
+  (def- block-end? ((s str) (i i64) (n i64)) -> bool
+    (let ((j (skip-wsc s i n)))
+      (cond
+        ((>= j n) t)
+        ((id-byte? (byte s j)) (let ((w (sub s j (word-end s j n)))) (not (or (equal w "else") (equal w "catch") (equal w "finally")))))
+        (t (let ((b (byte s j))) (or (= b 34) (= b 39) (= b 96) (= b 123) (= b 125) (= b 33)))))))
+
+  ;; True when the next significant word from i is `else` (an if statement continues past its `;`).
+  (def- next-else? ((s str) (i i64) (n i64)) -> bool
+    (let ((j (skip-wsc s i n))) (and (< j n) (equal (sub s j (word-end s j n)) "else"))))
+
+  ;; acc with the trimmed statement s[a, e) added unless it is empty.
+  (def- push-stmt ((s str) (a i64) (e i64) (acc (list str))) -> (list str)
+    (let ((x (fg-trim (sub s a e)))) (if (= (len x) 0) acc (cons x acc))))
+
+  ;; Split a script into top-level statements: `;` and block ends at depth 0, and line breaks where automatic
+  ;; semicolon insertion applies (lastc 1: an expression just ended; 3: an if/for/while header just closed).
+  (def- split-go ((s str) (i i64) (n i64) (st i64) (d i64) (lastc i64) (hdr bool) (acc (list str))) -> (list str)
+    (if (>= i n)
+      (reverse (push-stmt s st n acc))
+      (let ((b (byte s i)) (b2 (if (< (+ i 1) n) (byte s (+ i 1)) 0)))
+        (cond
+          ((and (= b 10) (= d 0) (= lastc 1)
+                (let ((j (skip-wsc s (+ i 1) n))) (and (< j n) (let ((c (byte s j))) (or (id-byte? c) (= c 34) (= c 39) (= c 96))))))
+           (split-go s (+ i 1) n (+ i 1) 0 0 nil (push-stmt s st i acc)))
+          ((fg-ws? b) (split-go s (+ i 1) n st d lastc hdr acc))
+          ((and (= b 47) (= b2 47)) (split-go s (line-end s i n) n st d lastc hdr acc))
+          ((and (= b 47) (= b2 42)) (split-go s (cmt-end s (+ i 2) n) n st d lastc hdr acc))
+          ((or (= b 34) (= b 39)) (split-go s (str-end s (+ i 1) n b) n st d 1 hdr acc))
+          ((= b 96) (split-go s (tpl-end s (+ i 1) n 0) n st d 1 hdr acc))
+          ((and (= b 47) (not (= lastc 1))) (split-go s (re-end s (+ i 1) n nil) n st d 1 hdr acc))
+          ((id-byte? b)
+           (let* ((e (word-end s i n)) (w (sub s i e)))
+             (split-go s e n st d (if (cont-word? w) 0 1)
+                       (or hdr (and (= d 0) (or (equal w "if") (equal w "for") (equal w "while")))) acc)))
+          ((= b 59)
+           (if (and (= d 0) (not (next-else? s (+ i 1) n)))
+             (split-go s (+ i 1) n (+ i 1) 0 0 nil (push-stmt s st (+ i 1) acc))
+             (split-go s (+ i 1) n st d 0 hdr acc)))
+          ((or (= b 40) (= b 91) (= b 123)) (split-go s (+ i 1) n st (+ d 1) 0 hdr acc))
+          ((or (= b 41) (= b 93))
+           (let* ((d1 (if (> d 0) (- d 1) 0)) (hc (and hdr (= d1 0) (= b 41))))
+             (split-go s (+ i 1) n st d1 (if hc 3 1) (if hc nil hdr) acc)))
+          ((= b 125)
+           (let ((d1 (if (> d 0) (- d 1) 0)))
+             (if (and (= d1 0) (block-end? s (+ i 1) n))
+               (split-go s (+ i 1) n (+ i 1) 0 0 nil (push-stmt s st (+ i 1) acc))
+               (split-go s (+ i 1) n st d1 1 hdr acc))))
+          ((and (or (= b 43) (= b 45)) (= b2 b)) (split-go s (+ i 2) n st d (if (= lastc 1) 1 0) hdr acc))
+          (t (split-go s (+ i 1) n st d 0 hdr acc))))))
+
+  ;; First word of a statement ("" when it starts with punctuation).
+  (def- head-word ((s str)) -> str
+    (sub s 0 (word-end s 0 (len s))))
+
+  ;; True for statements outside the supported subset, skipped without running: modules, classes, async functions,
+  ;; generators, switch, do-while, decorators and destructuring declarations.
+  (def- unsupported-stmt? ((s str)) -> bool
+    (let* ((w (head-word s)) (j (skip-wsc s (len w) (len s))) (c (if (< j (len s)) (byte s j) 0)))
+      (or (equal w "import") (equal w "export") (equal w "class") (equal w "async") (equal w "await") (equal w "yield")
+          (equal w "enum") (equal w "interface") (equal w "switch") (equal w "do") (equal w "type")
+          (and (> (len s) 0) (= (byte s 0) 64))
+          (and (or (equal w "let") (equal w "const") (equal w "var")) (or (= c 123) (= c 91)))
+          (and (equal w "function") (= c 42)))))
+
+
+
+
+  ;; Append the rewrite of the template literal whose backtick opened before i as a parenthesized string
+  ;; concatenation `("seg" + (expr) + "seg")` to sb (in-segment quotes and line breaks escaped); dp is the
+  ;; template nesting depth (substitutions are rewritten at dp + 1, so nesting past 16 is left unrewritten).
+  (def- tpl-go ((s str) (i i64) (n i64) (sb !strbuf) (dp i64)) -> !strbuf
+    (cond
+      ((>= i n) (strbuf-push-str! sb "\")"))
+      ((= (byte s i) 92) (tpl-go s (+ i 2) n (strbuf-push-slice! sb s i (if (< (+ i 2) n) (+ i 2) n)) dp))
+      ((= (byte s i) 96) (strbuf-push-str! sb "\")"))
+      ((and (= (byte s i) 36) (< (+ i 1) n) (= (byte s (+ i 1)) 123))
+       (let ((e (subst-end s (+ i 2) n 0 dp)))
+         (tpl-go s e n (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\" + (")
+                                                           (rw-src (sub s (+ i 2) (if (> e (+ i 2)) (- e 1) e)) (+ dp 1)))
+                                         ") + \"")
+                 dp)))
+      ((= (byte s i) 34) (tpl-go s (+ i 1) n (strbuf-push-str! sb "\\\"") dp))
+      ((= (byte s i) 10) (tpl-go s (+ i 1) n (strbuf-push-str! sb "\\n") dp))
+      ((= (byte s i) 13) (tpl-go s (+ i 1) n sb dp))
+      (t (tpl-go s (+ i 1) n (strbuf-push-byte! sb (byte s i)) dp))))
+
+
+  ;; `for (let x of e) {` / `for (k in e) {` header at i (just after `for`) rewritten into an indexed loop over e (or
+  ;; Object.keys(e)) binding x first in the body: (header . index after the `{`), or ("" . -1) when not that form.
+  (def- forof-head ((s str) (i i64) (n i64) (k i64) (dp i64)) -> (pair str i64)
+    (let* ((j (skip-wsc s i n))
+           (j2 (skip-wsc s (+ j 1) n))
+           (w1 (sub s j2 (word-end s j2 n)))
+           (decl? (or (equal w1 "let") (equal w1 "const") (equal w1 "var")))
+           (j3 (if decl? (skip-wsc s (+ j2 (len w1)) n) j2))
+           (nm (sub s j3 (word-end s j3 n)))
+           (j4 (skip-wsc s (+ j3 (len nm)) n))
+           (kw (sub s j4 (word-end s j4 n)))
+           (pe (if (and (< j n) (= (byte s j) 40)) (subst-end-paren s (+ j 1) n 0 dp) -1))
+           (bi (if (< pe 0) n (skip-wsc s (+ pe 1) n))))
+      (if (or (= (len nm) 0) (not (or (equal kw "of") (equal kw "in"))) (< pe 0) (>= bi n) (not (= (byte s bi) 123)))
+        (cons "" -1)
+        (let* ((ks (str k)) (iv (cat "__i" ks)) (av (cat "__a" ks))
+               (ex (rw-src (sub s (+ j4 2) pe) (+ dp 1)))
+               (coll (if (equal kw "in") (cat "Object.keys(" ex ")") (cat "(" ex ")"))))
+          (cons (cat "for (var " iv " = 0, " av " = " coll "; " iv " < " av ".length; " iv "++) { var " nm " = " av "[" iv "];")
+                (+ bi 1))))))
+
+  ;; Index of the `)` closing the parenthesis opened before i (strings and templates skipped), or -1.
+  (def- subst-end-paren ((s str) (i i64) (n i64) (d i64) (dp i64)) -> i64
+    (if (>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond ((or (= b 34) (= b 39)) (subst-end-paren s (str-end s (+ i 1) n b) n d dp))
+              ((= b 96) (subst-end-paren s (tpl-end s (+ i 1) n dp) n d dp))
+              ((or (= b 40) (= b 91) (= b 123)) (subst-end-paren s (+ i 1) n (+ d 1) dp))
+              ((= b 41) (if (= d 0) i (subst-end-paren s (+ i 1) n (- d 1) dp)))
+              ((or (= b 93) (= b 125)) (subst-end-paren s (+ i 1) n (if (> d 0) (- d 1) 0) dp))
+              (t (subst-end-paren s (+ i 1) n d dp))))))
+
+  ;; Append the rewrite of s[i, n) to sb: template literals become string concatenations and for-of/for-in loops
+  ;; become indexed loops; strings and comments are copied verbatim. dp is the rewrite nesting depth.
+  (def- rw-go ((s str) (i i64) (n i64) (st i64) (sb !strbuf) (dp i64)) -> !strbuf
+    (if (>= i n)
+      (strbuf-push-slice! sb s st n)
+      (let ((b (byte s i)) (b2 (if (< (+ i 1) n) (byte s (+ i 1)) 0)))
+        (cond
+          ((or (= b 34) (= b 39)) (rw-go s (str-end s (+ i 1) n b) n st sb dp))
+          ((and (= b 47) (= b2 47)) (rw-go s (line-end s i n) n st sb dp))
+          ((and (= b 47) (= b2 42)) (rw-go s (cmt-end s (+ i 2) n) n st sb dp))
+          ((= b 96)
+           (let ((te (tpl-end s (+ i 1) n dp)))
+             (rw-go s te n te (tpl-go s (+ i 1) n (strbuf-push-str! (strbuf-push-slice! sb s st i) "(\"") dp) dp)))
+          ((id-byte? b)
+           (let* ((e (word-end s i n))
+                  (fh (if (and (= (- e i) 3) (equal (sub s i e) "for") (or (= i 0) (not (id-byte? (byte s (- i 1))))))
+                        (forof-head s e n i dp) (cons "" -1))))
+             (if (< (cdr fh) 0)
+               (rw-go s e n st sb dp)
+               (rw-go s (cdr fh) n (cdr fh) (strbuf-push-str! (strbuf-push-slice! sb s st i) (car fh)) dp))))
+          (t (rw-go s (+ i 1) n st sb dp))))))
+
+
+  ;; Source rewrite of a statement at rewrite depth dp (statements over 64 KiB, without templates and loops, or
+  ;; nested past depth 16 are returned as is, so the VM rejects them instead of the rewriter recursing unboundedly).
+  (def- rw-src ((s str) (dp i64)) -> str
+    (if (or (fx> dp 16) (> (len s) 65536) (and (< (string-find s "`" 0) 0) (< (string-find s "for" 0) 0)))
+      s
+      (strbuf-to-str (rw-go s 0 (len s) 0 (strbuf-new (+ (len s) 32)) dp))))
+
+
+  ;; True for resource-exhaustion errors, which stop the whole script.
+  (def- resource-err? ((e str)) -> bool
+    (or (and (>= (len e) 7) (equal (sub e 0 7) "ERR_VM_")) (and (>= (len e) 9) (equal (sub e 0 9) "ERR_LIMIT"))))
+
+  ;; Realm r charged a fixed fuel penalty (max_vm_fuel / 64, at least 256) for a failed statement, so a script of
+  ;; many failing statements still exhausts its fuel budget.
+  (def- penalize ((r js/JsRealm) (lims lim/BrowserLimits)) -> js/JsRealm
+    (let* ((mx (lim/browserlimits-max-vm-fuel lims))
+           (pen (if (> (/ mx 64) 256) (/ mx 64) 256))
+           (f1 (if (> (+ (js/jsrealm-fuel-used r) pen) mx) mx (+ (js/jsrealm-fuel-used r) pen))))
+      (js/make-jsrealm (js/jsrealm-vars r) (js/jsrealm-dom r) (js/jsrealm-logs r) (js/jsrealm-effects r) f1
+                       (js/jsrealm-heap-bytes r) (js/jsrealm-dom-mutations r) (js/jsrealm-listeners r))))
+
+  ;; Run statements in order (fn? t: only function declarations, fn? nil: everything else, so declarations are
+  ;; hoisted). Unsupported, forbidden, throwing or failing statements are skipped and counted; resource exhaustion
+  ;; or 64 failures stop the script; a top-level `return` (event handler bodies) ends it.
+  (def- run-stmts ((ss (list str)) (fn? bool) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64) (fails i64))
+      -> (tuple js/JsRealm i64 i64)
+    (if (null ss)
+      (vec r ran sk)
+      (let* ((s (car ss)) (isfn (equal (head-word s) "function")))
+        (cond
+          ((not (equal isfn fn?)) (run-stmts (cdr ss) fn? r lims ran sk fails))
+          ((unsupported-stmt? s) (run-stmts (cdr ss) fn? r lims ran (+ sk 1) fails))
+          (t
+           (match (js-exec-fast (rw-src s 0) r lims)
+             ((res/Ok pr)
+              (let ((r1 (cdr pr)))
+                (if (has (js/jsrealm-vars r1) " ret")
+                  (vec (js/make-jsrealm (del (js/jsrealm-vars r1) " ret") (js/jsrealm-dom r1) (js/jsrealm-logs r1)
+                         (js/jsrealm-effects r1) (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1)
+                         (js/jsrealm-dom-mutations r1) (js/jsrealm-listeners r1))
+                       (+ ran 1) sk)
+                  (run-stmts (cdr ss) fn? r1 lims (+ ran 1) sk fails))))
+             ((res/Err e)
+              (if (or (resource-err? e) (>= fails 64))
+                (vec r ran (+ sk (len ss)))
+                (run-stmts (cdr ss) fn? (penalize r lims) lims ran (+ sk 1) (+ fails 1))))))))))
+
+  ;; Forgiving script runner for real web pages: (realm ran skipped). The source is split into top-level statements
+  ;; (with automatic semicolon insertion); function declarations are hoisted; statements using unsupported ES2024
+  ;; syntax (import/export, class, async/await, destructuring, regex literals, optional chaining) or unknown globals
+  ;; are skipped one by one instead of aborting the script. Every statement still runs under the js_vm fuel, heap,
+  ;; DOM-mutation and forbidden-sink checks, with the JBC fast path for eligible numeric loops.
+  (def js-exec-forgiving ((src str) (realm js/JsRealm) (limits lim/BrowserLimits)) -> (tuple js/JsRealm i64 i64)
+    (let ((lims (lim/browser-clamp-limits limits)))
+      (if (> (len src) (lim/browserlimits-max-doc-bytes lims))
+        (vec realm 0 1)
+        (let* ((ss (split-go src 0 (len src) 0 0 0 nil nil))
+               (a (run-stmts ss t realm lims 0 0 0))
+               (b (run-stmts ss nil (at a 0) lims 0 0 0)))
+          (vec (at b 0) (+ (at a 1) (at b 1)) (+ (at a 2) (at b 2)))))))
+
+  ;; Run each handler source with the forgiving runner.
+  (def- dispatch-go ((hs (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64)) -> (tuple js/JsRealm i64 i64)
+    (if (null hs)
+      (vec r ran sk)
+      (let ((x (js-exec-forgiving (car hs) r lims)))
+        (dispatch-go (cdr hs) (at x 0) lims (+ ran (at x 1)) (+ sk (at x 2))))))
+
+  ;; Dispatch an event to node-id's listeners with the forgiving runner: (realm ran skipped).
+  (def js-dispatch-forgiving ((realm js/JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits))
+      -> (tuple js/JsRealm i64 i64)
+    (dispatch-go (js/js-listeners-for realm node-id evt-name) realm limits 0 0))
+
+  ;; --- Persisted page script state (variables and listeners as re-evaluable sources) ---
+
+  ;; True for the builtin namespace objects `js-install-builtins` owns (never persisted, always reinstalled).
+  (def- builtin-ns? ((k str)) -> bool
+    (or (equal k "Math") (equal k "JSON") (equal k "Array") (equal k "Object") (equal k "Date")))
+
+  ;; True when v is, or holds within nesting depth 8, a native function (such values cannot round-trip as source).
+  (def- val-has-native? ((v js/JsVal) (d i64)) -> bool
+    (cond
+      ((> d 8) nil)
+      (t (match v
+           ((js/JNative _) t)
+           ((js/JObj m) (members-native? m (map-keys m) d))
+           ((js/JArr xs) (elems-native? xs 0 (len xs) d))
+           (_ nil)))))
+
+  ;; True when any member of m holds a native function.
+  (def- members-native? ((m (map str js/JsVal)) (ks (list str)) (d i64)) -> bool
+    (cond ((null ks) nil) ((val-has-native? (get m (car ks)) (+ d 1)) t) (t (members-native? m (cdr ks) d))))
+
+  ;; True when any element of xs[i, n) holds a native function.
+  (def- elems-native? ((xs (vec js/JsVal)) (i i64) (n i64) (d i64)) -> bool
+    (cond ((>= i n) nil) ((val-has-native? (at xs i) (+ d 1)) t) (t (elems-native? xs (+ i 1) n d))))
+
+  ;; Snapshot entries of script variables (hidden entries, builtin namespaces and native-holding values skipped).
+  (def- snap-vars ((vars (map str js/JsVal)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (v (get vars k)))
+        (snap-vars vars (cdr ks)
+                   (if (or (= (len k) 0) (= (byte k 0) 32) (builtin-ns? k) (val-has-native? v 0))
+                     acc (put acc (cat "v:" k) (js-val-to-source v)))))))
+
+  ;; Snapshot entries of every listener list.
+  (def- snap-ls ((ls (map str (list str))) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (snap-ls ls (cdr ks) (snap-l (car ks) (get ls (car ks)) 0 acc))))
+
+  ;; Snapshot entries of one listener list.
+  (def- snap-l ((lk str) (hs (list str)) (i i64) (acc (map str str))) -> (map str str)
+    (if (null hs) acc (snap-l lk (cdr hs) (+ i 1) (put acc (cat "l:" (str (+ 10000 i)) ":" lk) (car hs)))))
+
+  ;; Persistable snapshot of a page realm: "v:<name>" -> JS source of each script variable (builtins excluded) and
+  ;; "l:<10000 + index>:<listener-key>" -> handler source (fixed-width indices keep registration order sorted).
+  (def js-realm-snapshot ((realm js/JsRealm)) -> (map str str)
+    (let ((vars (js/jsrealm-vars realm)) (ls (js/jsrealm-listeners realm)))
+      (snap-ls ls (map-keys ls) (snap-vars vars (map-keys vars) (map)))))
+
+  ;; Restore snapshot entries into r: variables are re-evaluated from source (a failing entry is dropped), listener
+  ;; handlers are re-registered in index order.
+  (def- restore-go ((snap (map str str)) (ks (list str)) (r js/JsRealm) (ls (map str (list str))) (lims lim/BrowserLimits))
+      -> js/JsRealm
+    (if (null ks)
+      (js/make-jsrealm (js/jsrealm-vars r) (js/jsrealm-dom r) (js/jsrealm-logs r) (js/jsrealm-effects r) 0 0 0 ls)
+      (let* ((k (car ks)) (src (get snap k)))
+        (cond
+          ((and (> (len k) 2) (equal (sub k 0 2) "v:"))
+           (match (js/js-exec-source (cat "(" src ")") r lims)
+             ((res/Ok pr)
+              (let ((r1 (cdr pr)))
+                (restore-go snap (cdr ks)
+                  (js/make-jsrealm (put (js/jsrealm-vars r1) (sub k 2 (len k)) (car pr)) (js/jsrealm-dom r1) (js/jsrealm-logs r1)
+                    (js/jsrealm-effects r1) (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1) (js/jsrealm-dom-mutations r1)
+                    (js/jsrealm-listeners r1))
+                  ls lims)))
+             ((res/Err _) (restore-go snap (cdr ks) r ls lims))))
+          ((and (> (len k) 2) (equal (sub k 0 2) "l:"))
+           (let* ((c (string-find k ":" 2)) (lk (if (< c 0) "" (sub k (+ c 1) (len k)))))
+             (restore-go snap (cdr ks) r (if (equal lk "") ls (put ls lk (insert-h (get-or ls lk nil) (l-idx (int (sub k 2 c))) src))) lims)))
+          (t (restore-go snap (cdr ks) r ls lims))))))
+
+  ;; Listener index of a snapshot key field (10000-offset fixed-width form, or a legacy plain index).
+  (def- l-idx ((x i64)) -> i64 (if (>= x 10000) (- x 10000) x))
+
+  ;; Handler list with src placed at index i (missing earlier slots are filled as they arrive; at most 16).
+  (def- insert-h ((hs (list str)) (i i64) (src str)) -> (list str)
+    (cond
+      ((>= (len hs) 16) hs)
+      ((>= i (len hs)) (append hs (list src)))
+      (t (append (take-h hs i nil) (cons src (drop-h hs i))))))
+
+  ;; First i handlers.
+  (def- take-h ((hs (list str)) (i i64) (acc (list str))) -> (list str)
+    (if (or (<= i 0) (null hs)) (reverse acc) (take-h (cdr hs) (- i 1) (cons (car hs) acc))))
+
+  ;; Handlers after the first i.
+  (def- drop-h ((hs (list str)) (i i64)) -> (list str)
+    (if (or (<= i 0) (null hs)) hs (drop-h (cdr hs) (- i 1))))
+
+  ;; Rebuild a page realm over dom from a `js-realm-snapshot` (builtins reinstalled; fuel, heap and mutation
+  ;; counters start fresh for the new event turn). Builtins are installed again after the restore so a persisted
+  ;; variable can never shadow Math, JSON, Array, Object, Date or the method tables.
+  (def js-realm-restore ((dom (map str js/JsDomNode)) (snap (map str str)) (limits lim/BrowserLimits)) -> js/JsRealm
+    (let ((r0 (js-install-builtins (js/js-realm-new-web dom))))
+      (js-install-builtins (restore-go snap (map-keys snap) r0 (map) (lim/browser-clamp-limits limits))))))

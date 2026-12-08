@@ -4338,6 +4338,9 @@
       "tests/t22_lib_porting_test.aln" (list "--strict-types" "--caps" "none") "T22_LIB_PORTING_OK ALL_TESTS_PASSED"
       (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "t22_lib_porting" "tests/t22_lib_porting_test.aln")
+    (run-modes repo-dir alien "Wave-T24 ported libraries under --acr (borrowed spearman par-let on green actors)"
+      "tests/t22_lib_porting_test.aln" (list "--acr" "--strict-types" "--caps" "none")
+      "T22_LIB_PORTING_OK ALL_TESTS_PASSED" (list 'o2))
     (run-stats-oracle repo-dir alien tmp-dir)))
 
 ;; Runs the independent SciPy/HiGHS oracle in every target mode when that optional tool is available.

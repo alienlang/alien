@@ -1753,6 +1753,35 @@
 ;; True for a user binder spelled with the reserved `__xa_` prefix.
 (def xat21-reserved-p (b) -> bool (and (xat21-name-p b) (string-eq-at (xat21-lc b) 0 "__xa_")))
 
+;; True for a binder name the compiler refuses with "Forbidden internal compiler op" (a refinement binder, a `let`,
+;; `let*` or `par-let` name, a lambda, `mv-let` or `bind` binder, a pattern variable): a reserved name, or `quote`,
+;; which it cannot bind, so both tools would otherwise verify a program that never builds.
+(def xat21-pred-binder-bad-p (b) -> bool (or (xat21-reserved-p b) (and (xat21-name-p b) (equal (xat21-lc b) "quote"))))
+
+;; Refusal text for xat21-pred-binder-bad-p.
+(def xat21-msg-pred-binder (b) -> str
+  (if (xat21-reserved-p b) (xat21-msg-reserved b) "Invalid binder quote: the compiler cannot bind the name of the quote form"))
+
+;; True for a two-element `(quote x)` form, which the compiler's declaration check reads as a quoted type.
+(def xat21-quote-form-p (x) -> bool (and (pairp x) (xat21-is (car x) "quote") (pairp (cdr x)) (null (cddr x))))
+
+;; True when the symbol `quote` occurs in a declaration (a parameter spec or a return type) outside a two-element
+;; `(quote x)` form: the compiler refuses it there, while a plain `(quote T)` parameter passes as a quoted type.
+(def xat21-decl-quote-p (d) -> bool
+  (cond
+    ((xat21-name-p d) (xat21-is d "quote"))
+    ((or (not (pairp d)) (xat21-quote-form-p d)) nil)
+    (t (xat21-decl-quote-list-p d))))
+
+;; `xat21-decl-quote-p` over each element of a list (a dotted tail included); a tail such as the `(quote 0)` of
+;; `(> quote 0)` is never read as a quoted form.
+(def xat21-decl-quote-list-p (xs) -> bool
+  (if (pairp xs) (or (xat21-decl-quote-p (car xs)) (xat21-decl-quote-list-p (cdr xs))) (xat21-decl-quote-p xs)))
+
+;; Refusal text for a signature that uses `quote` where the compiler's declaration check refuses it.
+(def xat21-msg-decl-quote ((ctx str)) -> str
+  (cat "Invalid quote in the signature of " ctx ": the compiler refuses the quote symbol in a parameter or return type"))
+
 ;; Declared parameterized type names (lowercased) of a program, modules included.
 (def xat21-param-types (forms acc)
   (cond
@@ -1886,7 +1915,7 @@
                (t b))))
       (cond
         ((not (and (pairp b) (xat21-name-p nm) (pairp (cdr b)))) (cons nil (xat21-msg-r3 ctx 'let)))
-        ((xat21-reserved-p nm) (cons nil (xat21-msg-reserved nm)))
+        ((xat21-pred-binder-bad-p nm) (cons nil (xat21-msg-pred-binder nm)))
         ((and (not seq) (has seen (xat21-lc nm))) (cons nil (xat21-msg-dup "binding" nm "let" ctx)))
         ((and (pairp (car b)) (pairp (cdr (car b))) (xat21-refine-shape-p (cadr (car b)) (map)))
          (cons nil (xat21-msg-r1 (cadr (car b)) ctx)))
@@ -1928,7 +1957,7 @@
            (ty (if (and (pairp p) (fx= (xat21-plen p) 2)) (cadr p) nil)))
       (cond
         ((or (not (xat21-name-p nm)) (xat21-is nm "&rest")) (cons nil (xat21-msg-r2 ctx)))
-        ((xat21-reserved-p nm) (cons nil (xat21-msg-reserved nm)))
+        ((xat21-pred-binder-bad-p nm) (cons nil (xat21-msg-pred-binder nm)))
         ((has seen (xat21-lc nm)) (cons nil (xat21-msg-dup "parameter" nm "lambda" ctx)))
         ((not (pairp p))
          (xat21-beta-binds (cdr ps) (cdr args) (cons (list nm (car args)) bs) ts ctx pts (put seen (xat21-lc nm) t)))
@@ -2041,7 +2070,8 @@
     (vec (at rs 0) (at rs 1) (if (xat21-name-p ty) (put m nm (xat21-lc ty)) (del m nm)))))
 
 ;; Rewrite one parameter spec: inline / nullable inline refinements to the binder form, binder-form predicates
-;; renamed and reduced; R1 for a refinement nested below a container. `(cons t (cons spec rs))`.
+;; renamed and reduced (a refused binder-form name rejected); R1 for a refinement nested below a container.
+;; `(cons t (cons spec rs))`.
 (def xat21-rf-param (p ptys bound rs (ctx str))
   (let ((nm (car (xat21-param p))))
     (cond
@@ -2054,6 +2084,7 @@
        (let ((ty (nth 1 (cadr p))))
          (xat21-rf-checked nm (list '? (car ty)) (cddr ty) (cadr ty) t ptys bound rs ctx)))
       ((not (null (xat21-nested-refine (cadr p) ptys))) (cons nil (xat21-msg-r1 (xat21-nested-refine (cadr p) ptys) ctx)))
+      ((and (pairp (cddr p)) (xat21-pred-binder-bad-p nm)) (cons nil (xat21-msg-pred-binder nm)))
       ((pairp (cddr p))
        (xat21-let-ok ((r (xat21-rp-list (cddr p) (map) rs ctx nil)))
          (cons t (cons (cons (car p) (cons (cadr p) (car r))) (cdr r)))))
@@ -2061,8 +2092,8 @@
 
 ;; Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 (def xat21-rf-checked (nm base preds binder nullable ptys bound rs (ctx str))
-  (if (xat21-reserved-p binder)
-    (cons nil (xat21-msg-reserved binder))
+  (if (xat21-pred-binder-bad-p binder)
+    (cons nil (xat21-msg-pred-binder binder))
     (xat21-let-ok ((c (xat21-rf-conj preds binder nm (if (pairp base) nil base) rs ctx)))
       (let ((free (xat21-pred-free (car c) bound)))
         (if (not (null free))
@@ -2080,8 +2111,8 @@
 (def xat21-rf-ret (rt ptys bound rs (ctx str))
   (cond
     ((xat21-refine-shape-p rt ptys)
-     (if (xat21-reserved-p (cadr rt))
-       (cons nil (xat21-msg-reserved (cadr rt)))
+     (if (xat21-pred-binder-bad-p (cadr rt))
+       (cons nil (xat21-msg-pred-binder (cadr rt)))
        (xat21-let-ok ((c (xat21-rf-conj (cddr rt) (cadr rt) 'result (car rt) rs ctx)))
          (let ((free (xat21-pred-free (car c) (put bound "result" t))))
            (if (not (null free)) (cons nil (xat21-msg-free ctx free)) (cons t (cons (list (car rt) (car c)) (cdr c))))))))
@@ -2124,19 +2155,19 @@
        (if (not (null b)) b (xat21-clauses-bad (cdr cs) ptys ctx))))
     (t (xat21-clauses-bad (cdr cs) ptys ctx))))
 
-;; Reserved or refined binders in one `match` pattern.
+;; Refused (reserved or `quote`) or refined binders in one `match` pattern.
 (def xat21-pat-bad (pat ptys (ctx str))
   (cond
     ((and (pairp pat) (xat21-is (car pat) ":") (fx= (xat21-plen pat) 3) (xat21-name-p (nth 1 pat)))
      (let ((ty (nth 2 pat)))
        (cond
-         ((xat21-reserved-p (nth 1 pat)) (xat21-msg-reserved (nth 1 pat)))
+         ((xat21-pred-binder-bad-p (nth 1 pat)) (xat21-msg-pred-binder (nth 1 pat)))
          ((or (xat21-refine-shape-p ty ptys) (not (null (xat21-nested-refine ty ptys)))) (xat21-msg-r1 ty ctx))
          (t nil))))
     ((and (pairp pat) (xat21-is (car pat) "quote")) nil)
     ((and (pairp pat) (xat21-name-p (car pat))) (xat21-pat-list-bad (cdr pat) ptys ctx))
     ((pairp pat) (let ((a (xat21-pat-bad (car pat) ptys ctx))) (if (not (null a)) a (xat21-pat-bad (cdr pat) ptys ctx))))
-    ((xat21-reserved-p pat) (xat21-msg-reserved pat))
+    ((xat21-pred-binder-bad-p pat) (xat21-msg-pred-binder pat))
     (t nil)))
 
 ;; Scan sub-patterns of a compound `match` pattern.
@@ -2145,7 +2176,8 @@
     nil
     (let ((a (xat21-pat-bad (car ps) ptys ctx))) (if (not (null a)) a (xat21-pat-list-bad (cdr ps) ptys ctx)))))
 
-;; Reserved or refined `let` binders.
+;; Refused (reserved or `quote`) or refined `let` / `let*` / `par-let` binders: the compiler refuses such a name
+;; plain or typed.
 (def xat21-binds-bad (bs ptys (ctx str))
   (cond
     ((not (pairp bs)) nil)
@@ -2158,18 +2190,19 @@
                 (t b)))
             (ty (if (and (pairp b) (pairp (car b)) (pairp (cdr (car b)))) (cadr (car b)) nil)))
        (cond
-         ((xat21-reserved-p nm) (xat21-msg-reserved nm))
+         ((xat21-pred-binder-bad-p nm) (xat21-msg-pred-binder nm))
          ((and (not (null ty)) (or (xat21-refine-shape-p ty ptys) (not (null (xat21-nested-refine ty ptys)))))
           (xat21-msg-r1 ty ctx))
          (t (xat21-binds-bad (cdr bs) ptys ctx)))))))
 
-;; Reserved or refined lambda / pattern parameters.
+;; Refused or refined lambda / `mv-let` / `bind` binders; a two-element `(quote T)` binder passes, as the compiler
+;; reads it as a quoted type.
 (def xat21-params-bad (ps ptys (ctx str))
   (cond
     ((not (pairp ps)) nil)
     (t (let ((p (xat21-param (car ps))))
          (cond
-           ((xat21-reserved-p (car p)) (xat21-msg-reserved (car p)))
+           ((and (xat21-pred-binder-bad-p (car p)) (not (xat21-quote-form-p (car ps)))) (xat21-msg-pred-binder (car p)))
            ((and (not (null (cdr p))) (or (xat21-refine-shape-p (cdr p) ptys) (not (null (xat21-nested-refine (cdr p) ptys)))))
             (xat21-msg-r1 (cdr p) ctx))
            (t (xat21-params-bad (cdr ps) ptys ctx)))))))
@@ -2179,7 +2212,7 @@
   (if (not (pairp ps)) acc (xat21-param-set (cdr ps) (xat21-env-bind-set acc (car (xat21-param (car ps)))))))
 
 ;; Rewrite a def-like form `(head name params [-> R] tail...)` (also trait signatures `(m params -> R ...)`, where
-;; `off` is 1 instead of 2): parameters, return type and a body scan.
+;; `off` is 1 instead of 2): parameters, return type, the compiler's `quote` declaration check and a body scan.
 (def xat21-rf-def (f (off i64) ptys rs0)
   (let* ((nm (nth (fx- off 1) f))
          (ctx (xat21-lc (if (pairp nm) (car nm) nm)))
@@ -2194,7 +2227,9 @@
                      (rr (if (and (pairp rest) (xat21-is (car rest) "->") (pairp (cdr rest)))
                            (xat21-rf-ret (cadr rest) ptys bound (xat21-rs-with (cdr pr) "result" (xat21-unrefine rt)) ctx)
                            (cons t (cons nil (cdr pr))))))
-        (let ((bad (xat21-rf-scan (list rest) ptys ctx))
+        (let ((bad (if (or (xat21-decl-quote-list-p ps) (xat21-decl-quote-p rt))
+                     (xat21-msg-decl-quote ctx)
+                     (xat21-rf-scan (list rest) ptys ctx)))
               (rest2 (if (and (pairp rest) (xat21-is (car rest) "->") (pairp (cdr rest))) (cons '-> (cons (car rr) (cddr rest))) rest)))
           (if (not (null bad))
             (cons nil bad)
@@ -2204,7 +2239,7 @@
 (def xat21-rf-decl-ty (ty ptys rs (ctx str))
   (cond
     ((not (xat21-refine-shape-p ty ptys)) (cons t (cons ty rs)))
-    ((xat21-reserved-p (cadr ty)) (cons nil (xat21-msg-reserved (cadr ty))))
+    ((xat21-pred-binder-bad-p (cadr ty)) (cons nil (xat21-msg-pred-binder (cadr ty))))
     (t (xat21-let-ok ((r (xat21-rp-list (cddr ty) (map) rs ctx nil)))
          (cons t (cons (cons (car ty) (cons (cadr ty) (car r))) (cdr r)))))))
 
@@ -2341,6 +2376,12 @@
          "(def f ((x (i64 let (let ((y let)) (> y 0))))) -> (i64 (> result 0)) x)")
     (vec "t21_rf_pos_callhead_if"
          "(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)")
+    ;; A parameter spec that is a whole `(quote T)` form compiles (the compiler reads it as a quoted type), so a plain
+    ;; parameter named `quote`, inline refinement included, still verifies.
+    (vec "t21_rf_pos_quote_param"
+         "(def f ((quote i64)) -> (i64 (> result 0)) (requires (> quote 0)) quote)")
+    (vec "t21_rf_pos_quote_param_inline"
+         "(def f ((quote (i64 v (> v 0)))) -> (i64 (> result 0)) quote)")
     ))
 
 ;; Kernel negatives `(vec name source spec witness)`: the false contract must be refuted at theorem `spec`; a
@@ -2514,4 +2555,53 @@
     (vec "t21_rf_free_cond"
          "(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)"
          "uses the free name 'z'")
+    ;; A refinement binder, predicate `let` name or reduced lambda parameter named `quote` makes the compiler's own
+    ;; binding read as a quote form, so the program never builds: refuse it rather than verify it.
+    (vec "t21_rf_quote_binder"
+         "(def f ((x (i64 quote (> quote 0)))) -> (i64 (> result 0)) x)"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    (vec "t21_rf_quote_let"
+         "(def f ((x (i64 p (let ((QUOTE (> p 0))) quote)))) -> (i64 (> result 0)) x)"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    (vec "t21_rf_quote_ret"
+         "(def f ((x i64)) -> (i64 quote (> quote 0)) (if (> x 0) x 1))"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    (vec "t21_rf_quote_lambda"
+         "(def f ((x (i64 p (funcall (lambda (quote) (> quote 0)) p)))) -> (i64 (> result 0)) x)"
+         "Invalid binder quote: the compiler cannot bind the name of the quote form")
+    ;; Every other binder the compiler refuses as `quote`: contract and body `let` / `let*` / `par-let` names (typed
+    ;; too), binder-form refined parameters, `mv-let` / `bind` binders and pattern variables.
+    (xat21-st-qbind "t21_rf_quote_requires_let" "(def f ((x i64)) -> (i64 (> result 0)) (requires (let ((quote (> x 0))) quote)) x)")
+    (xat21-st-qbind "t21_rf_quote_requires_let_uc" "(def f ((x i64)) -> (i64 (> result 0)) (requires (let ((QUOTE (> x 0))) quote)) x)")
+    (xat21-st-qbind "t21_rf_quote_ensures_let" "(def f ((x i64)) -> i64 (ensures (let ((quote (> result 0))) quote)) (if (> x 0) x 1))")
+    (xat21-st-qbind "t21_rf_quote_ensures_letstar"
+                    "(def f ((x i64)) -> i64 (ensures (let* ((a (> result 0)) (quote a)) quote)) (if (> x 0) x 1))")
+    (xat21-st-qbind "t21_rf_quote_decreases_let"
+                    "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (let ((quote n)) quote)) (if (= n 0) 0 (f (- n 1))))")
+    (xat21-st-qbind "t21_rf_quote_body_let" "(def f ((x i64)) -> (i64 (> result 0)) (let ((quote 1)) (if (> x 0) x quote)))")
+    (xat21-st-qbind "t21_rf_quote_body_letstar" "(def f ((x i64)) -> (i64 (> result 0)) (let* ((quote 1)) (if (> x 0) x quote)))")
+    (xat21-st-qbind "t21_rf_quote_body_parlet" "(def f ((x i64)) -> (i64 (> result 0)) (par-let ((quote 1)) (if (> x 0) x quote)))")
+    (xat21-st-qbind "t21_rf_quote_body_typed_let"
+                    "(def f ((x i64)) -> (i64 (> result 0)) (let (((quote i64) 1)) (if (> x 0) x quote)))")
+    (xat21-st-qbind "t21_rf_quote_param_binder" "(def f ((quote i64 (> quote 0))) -> (i64 (> result 0)) quote)")
+    (xat21-st-qbind "t21_rf_quote_param_binder_uc" "(def f ((QUOTE i64 (> quote 0))) -> (i64 (> result 0)) quote)")
+    (xat21-st-qbind "t21_rf_quote_mv_let" "(def f ((x i64)) -> (i64 (> result 0)) (mv-let (quote b) (values 1 2) (if (> x 0) x quote)))")
+    (xat21-st-qbind "t21_rf_quote_bind" "(def f ((x i64)) -> (i64 (> result 0)) (bind (quote b) (values 1 2) (if (> x 0) x quote)))")
+    (xat21-st-qbind "t21_rf_quote_match"
+                    "(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> (i64 (>= result 0)) (match o ((Som quote) (if (> quote 0) quote 0)) (_ 0)))")
+    ;; The compiler's declaration check refuses `quote` anywhere in a parameter spec or return type except a whole
+    ;; two-element `(quote x)` form, even where it only names the parameter `quote`.
+    (vec "t21_rf_quote_sig_param_pred"
+         "(def f ((quote i64) (y i64 (> y quote))) -> (i64 (> result 0)) (requires (> quote 0)) y)"
+         "Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type")
+    (vec "t21_rf_quote_sig_inline_pred"
+         "(def f ((quote i64) (y (i64 v (> v quote)))) -> (i64 (> result 0)) (requires (> quote 0)) y)"
+         "Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type")
+    (vec "t21_rf_quote_sig_ret_pred"
+         "(def f ((quote i64)) -> (i64 (>= result quote)) quote)"
+         "Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type")
     ))
+
+;; Fail-closed case `(vec name source text)` expecting the exact refused `quote` binder diagnostic.
+(def xat21-st-qbind ((name str) (src str))
+  (vec name src "Invalid binder quote: the compiler cannot bind the name of the quote form"))

@@ -70,8 +70,8 @@
 <text x="36.0" y="1147.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">check-db-extraction --check: 0 drift vs</text>
 <text x="36.0" y="1167.9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">alien-lean output of 6 lib/db modules</text>
 <circle cx="27.0" cy="1184.5" r="2.6" fill="#2dd4bf"/>
-<text x="36.0" y="1189.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">73/73 modules pass --strict-types -O2</text>
-<text x="36.0" y="1210.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">and alien-fmt --check</text>
+<text x="36.0" y="1189.5" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">63/63 modules pass --strict-types -O2</text>
+<text x="36.0" y="1210.2" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#c9d1d9" data-role="body">and alien-fmt --check, 62 CI suites</text>
 <rect x="12.0" y="1235.1" width="362.0" height="199.8" rx="9" fill="#241a0b" stroke="#f59e0b" stroke-width="1.6"/>
 <rect x="24.0" y="1247.1" width="48.4" height="21.6" rx="5" fill="#3d2c10"/>
 <text x="48.2" y="1262.8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="middle" fill="#fbbf24" data-role="badge">KEPT</text>

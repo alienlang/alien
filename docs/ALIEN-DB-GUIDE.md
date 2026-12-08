@@ -11,26 +11,26 @@
 **AlienDB** (`lib/db/`) is a pure-by-default, formally verified, high-performance database built directly on the Alien language, type system, compiler, Lean 4 verifier, and ACR green-actor runtime. One immutable storage core serves:
 
 - **Embedded workloads** (in-process Linux, macOS, iOS, and Android `--lib` C-ABI native libraries with zero libc/FFI overhead for Alien callers).
-- **Distributed backend workloads** (shared-nothing ACR green-actor shards, bounded CDC streams, 3-process loopback TCP Raft with Tier 2 `fdatasync` WAL, and LWW CRDT merges).
-- **Unified AlienGraph entity-link workloads** (typed Objects, time-ordered Edges, `O(1)` counts, bidirectional inverses, 2-hop traversals, and a built-in 2-tier ACR Leader/Follower read-through cache).
+- **Distributed backend workloads** (multi-process `ALNR` shard clusters over TCP / mTLS with 2PC, quorum replication and online split / merge, plus 3-process loopback TCP Raft with Tier 2 `fdatasync` WAL).
+- **Unified AlienGraph entity-link workloads** (typed Objects, time-ordered Edges, `O(1)` counts, bidirectional inverses, 2-hop traversals, and opt-in SQL rendering through `db.graph_sql`).
 - **Native typed network clients** (`db.acr_alnr_srv`: the binary `ALNR` v1 TCP RPC server, one `DiskDb` owner actor with WAL group commit, `OP_PIPELINE` batching, plus an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners).
-- **Multi-process distributed clusters and live streams** (`db.acr_dist_alnr` + `db.acr_dist_alnr_node`: independent shard processes over loopback TCP with 2PC, quorum log shipping and online split / merge, rolling `ADD_REPLICA` / `REMOVE_REPLICA` membership with snapshot-stream rejoin; `db.acr_dist_aql_alnr`: opt-in distributed AQL scan, `GROUP BY`, top-k and RRF pushdown over plaintext TCP or keep-alive mTLS; `db.acr_aql_stream`: binary push subscriptions for row, `COUNT` and `SUM` deltas).
+- **Multi-process distributed clusters and live streams** (`db.acr_dist_alnr` + `db.acr_dist_alnr_node`: independent shard processes over loopback TCP with 2PC, quorum log shipping and online split / merge, rolling `ADD_REPLICA` / `REMOVE_REPLICA` membership with snapshot-stream rejoin; `db.acr_dist_aql_alnr`: opt-in distributed AQL scan, `GROUP BY`, top-k and RRF pushdown over plaintext TCP or keep-alive mTLS; `db.acr_dist_stream`: exactly-once multi-shard change streams).
 - **Planning and versioning** (`db.aql_opt`: a pure cost-based AQL optimizer; `db.branch`: O(1) copy-on-write database branches with time travel, diff and 3-way merge).
 - **Browser, edge and mobile embedding** (`db.embed_wasm`: a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25 and reactive views; `db.embed_lite_wasm`: the `84.25 KiB` gzip lite profile built with native `--wasm-strip`; `db.embed_wasm_wal`: an opt-in pure WAL codec with `ADBW` v3 binary checkpoints and torn-tail replay for Wasm hosts).
 - **SQL rendering for external databases and exports** (`db.sql_render` emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
-- **Pay for what you use (Wave 12+)**: a 27-module core / lite profile that never imports the 46 opt-in extensions (enforced by `tests/db/w12_lite_import_gate_test.aln`), so an app that only needs tables, indexes and a WAL ships none of the vector, FTS, JSONB GIN, graph, agent-memory or cluster code ([section 2](#pay-for-what-you-use-core-vs-opt-in-modules)).
+- **Pay for what you use (Wave 12+)**: a 27-module core / lite profile that never imports the 36 opt-in extensions (enforced by `tests/db/w12_lite_import_gate_test.aln`), so an app that only needs tables, indexes and a WAL ships none of the vector, FTS, JSONB GIN, graph, agent-memory or cluster code ([section 2](#pay-for-what-you-use-core-vs-opt-in-modules)).
 - **Live Zero-ETL HTAP (Wave 13)**: the opt-in `db.dw_htap_delta` streams committed OLTP micro-batches and ADBW WAL replay into an AlienDW `DwDeltaTable`, so analytical queries see every commit without a rebuild ([section 8](#opt-in-live-zero-etl-htap-into-aliendw-dwdeltatable-dbdw_htap_delta-wave-13)).
 - **Maintenance, distributed joins & streams, multi-shard HTAP and encrypted backups (Wave 14)**: the opt-in `db.pager_vacuum` compacts a pager file online ([section 5](#opt-in-online-vacuum-dbpager_vacuum-wave-14)); `db.acr_dist_aql_join` adds distributed joins and secondary-index scatter-gather ([section 8](#distributed-aql-joins--secondary-index-scatter-gather-dbacr_dist_aql_join-wave-14)) and `db.acr_dist_stream` exactly-once multi-shard change streams ([section 7](#live-multi-shard-change-streams-dbacr_dist_stream-wave-14)); `db.dw_dist_htap` merges CDC from many shards into one AlienDW table and `db.backup_enc` seals `ADBE` v1 encrypted backups ([section 8](#opt-in-encrypted-backups-dbbackup_enc-adbe-v1-wave-14)).
 - **Leaner builds, faster Wasm reloads, extracted-code proofs and dogfooding apps (Wave 15)**: native `--wasm-strip` release builds bring the lite Wasm to `84.25 KiB` gzip; `ADBW` v3 binary snapshots reload a Wasm WAL checkpoint `8.7x`-`13.2x` faster ([section 9](#adbw-v3-binary-snapshots-dbembed_wasm_wal-wave-15)); 30 Lean theorems now run directly over `alien-lean` extractions of shipped modules ([section 10](#10-formal-verification-deterministic-chaos--differential-fuzzing)); and two apps in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
 
-AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, `db.store`, the composable `db.aql` engine with `db.cidx` composite indexes, the distributed `db.acr_dist_aql` cluster, the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs).
+AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, `db.store`, the composable `db.aql` engine with `db.cidx` composite indexes, distributed AQL over live `ALNR` shards (`db.acr_dist_aql_alnr`), the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs).
 
 There is no SQL execution engine and no PostgreSQL wire protocol; SQL text exists only as rendered output (see [section 8](#8-alienql-aql-query-engine-distributed-aql--sql-rendering)).
 
 For full architectural rationale, binary format layouts, and formal proof tables, see the [AlienDB Design Specification](ALIEN-DB-DESIGN.md).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/aliendb-arch-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/aliendb-arch-light.svg"><img src="assets/aliendb-arch-light.svg" alt="AlienDB pay-for-what-you-use architecture: 27 core and lite modules, 46 opt-in extensions, 84.25 KiB lite wasm32, ADBW v3 Wasm WAL snapshots, 396 public proofs including 30 extracted-code theorems, and the examples/db dogfooding apps" width="400"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/aliendb-arch-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/aliendb-arch-light.svg"><img src="assets/aliendb-arch-light.svg" alt="AlienDB pay-for-what-you-use architecture: 27 core and lite modules, 36 opt-in extensions, 84.25 KiB lite wasm32, ADBW v3 Wasm WAL snapshots, 396 public proofs including 30 extracted-code theorems, and the examples/db dogfooding apps" width="400"></picture>
 </p>
 
 ---
@@ -42,8 +42,8 @@ For full architectural rationale, binary format layouts, and formal proof tables
 3. [Schema & Query DSL (`db.dsl`)](#3-schema--query-dsl-dbdsl)
 4. [Authoritative MVCC Store, Indexes, SIMD Analytics & SI (`db.store`)](#4-authoritative-mvcc-store-indexes-simd-analytics--si-dbstore)
 5. [Durability Tiers, WAL, Checkpoints & Crash Recovery (`db.storage`, `db.wal`)](#5-durability-tiers-wal-checkpoints--crash-recovery-dbstorage-dbwal)
-6. [Unified AlienGraph & 2-Tier ACR Cache (`db.graph`, `db.graph_acr`)](#6-unified-aliengraph--2-tier-acr-cache-dbgraph-dbgraph_acr)
-7. [Distributed ACR Shards, CDC, 3-Process TCP Raft & CRDTs (`db.acr_shard`, `db.acr_raft_tcp`)](#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-dbacr_shard-dbacr_raft_tcp)
+6. [Unified AlienGraph (`db.graph`, `db.graph_sql`)](#6-unified-aliengraph-dbgraph-dbgraph_sql)
+7. [Distributed Clusters: Multi-Process `ALNR`, TCP Raft & Change Streams (`db.acr_dist_alnr`, `db.acr_raft_tcp`)](#7-distributed-clusters-multi-process-alnr-tcp-raft--change-streams-dbacr_dist_alnr-dbacr_raft_tcp)
 8. [AlienQL (AQL) Query Engine, Distributed AQL & SQL Rendering](#8-alienql-aql-query-engine-distributed-aql--sql-rendering)
 9. [Embedded Mobile & C-ABI (`--lib` for iOS, macOS, Android, Linux)](#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux)
 10. [Formal Verification, Deterministic Chaos & Differential Fuzzing](#10-formal-verification-deterministic-chaos--differential-fuzzing)
@@ -62,14 +62,14 @@ build/alien -O2 --lib-dir lib --file tests/db/run_db_tests.aln --run main
 # 2. Deterministic 1,400-seed differential fuzz suite (B+Tree, WAL codecs, SI, AQL aggregates, AlienGraph)
 build/alien -O2 --lib-dir lib --file tests/db/fuzz_db_test.aln --run main
 
-# 3. Distributed ACR cluster: 8-shard routing, CDC, dedup FSM, Raft
-build/alien --acr -O2 --lib-dir lib --file tests/db/acr_db_test.aln --run main
+# 3. Multi-process distributed ALNR cluster: 2PC, quorum replication, live kill -9 Jepsen failover
+build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w11_dist_alnr_jepsen_test.aln --run main
 
 # 4. Real 3-process loopback TCP Raft cluster with SIGKILL leader failover & restart catch-up
 build/alien --acr -O2 --lib-dir lib --file tests/db/raft_tcp_test.aln --run main
 
-# 5. Unified AlienGraph + 2-tier ACR Leader/Follower cache with refill fencing & anti-entropy
-build/alien --acr -O2 --lib-dir lib --file tests/db/graph_test.aln --run main
+# 5. Unified AlienGraph: objects, time-ordered edges, O(1) counts, inverses, 2-hop traversal & SQL render
+build/alien -O2 --lib-dir lib --file tests/db/graph_test.aln --run main
 
 # 6. Formal verification: native verifier + 10 --verify contracts + 356 model theorems (AlienDbSafety.lean)
 #    + 30 extracted-code theorems (AlienDbExtractedProof.lean) = 396 public proofs, 0 sorry; `make verify-db` runs all three
@@ -88,23 +88,21 @@ build/alien --acr -O2 --lib-dir lib --file bench/db/bench_aliendb_acr.aln --out-
 build/alien --target aarch64-linux -O2 --strict-types --lib-dir lib --file tests/db/w9_strict_aot_test.aln --bin /tmp/w9_aot
 qemu-aarch64 /tmp/w9_aot   # or run natively on an AArch64 Linux host; prints W9_STRICT_AOT_OK
 
-# 9. AlienQL engine + composite index + SQL rendering, and the 8-shard distributed AQL cluster
+# 9. AlienQL engine + composite index + SQL rendering
 build/alien --strict-types -O2 --lib-dir lib --file tests/db/aql_engine_w10_test.aln --run main
-build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/acr_dist_aql_w10_test.aln --run main
 
-# 10. Wave 10: Cycle 6 AQL chaos swarm (1,600 trials), storage floors + pager_schema, live ALNR RPC, wasm32 embed
-build/alien --acr --lib-dir lib --strict-types -O2 --file tests/db/w10_aql_chaos_c6_test.aln --run main
+# 10. Wave 10: Cycle 6 AQL chaos swarm (1,300 trials), storage floors + pager_schema, live ALNR RPC, wasm32 embed
+build/alien --lib-dir lib --strict-types -O2 --file tests/db/w10_aql_chaos_c6_test.aln --run main
 build/alien -O2 --strict-types --lib-dir lib --file tests/db/w10_storage_floors_test.aln --run main
 build/alien --acr -O2 --lib-dir lib --file tests/db/acr_alnr_srv_w10_test.aln --run main
 build/alien-run --lib-dir lib tests/db/w10_wasm32_test.aln   # needs node and/or bun; prints [SKIP] otherwise
 
-# 11. Wave 11: Cycle 7 swarm (2,000 trials), pager_mmap + covering indexes, 3-tier WalWriter,
-#     multi-process distributed ALNR Jepsen test, and optimizer + branching + live streams
+# 11. Wave 11: Cycle 7 swarm (1,800 trials), pager_mmap + covering indexes, 3-tier WalWriter,
+#     and optimizer + branching
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w11_chaos_c7_test.aln --run main
 build/alien -O2 --strict-types --lib-dir lib --file tests/db/w11_pager_mmap_test.aln --run main
 build/alien --strict-types -O2 --lib-dir lib --file tests/db/w11_wal_buf_test.aln --run main
-build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w11_dist_alnr_jepsen_test.aln --run main
-build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w11_opt_stream_branch_test.aln --run main
+build/alien --strict-types -O2 --lib-dir lib --file tests/db/w11_opt_stream_branch_test.aln --run main
 
 # 12. Wave 12: lite import gate + lite Wasm / C-ABI profiles, fast KV WAL + JSONB GIN, inline pager leaves,
 #     dist ALNR rejoin + keep-alive mTLS pool, agent memory + live HTAP, Cycle 8 swarm (2,500 trials)
@@ -133,25 +131,25 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w14_chaos_c10
 
 # 15. Wave 15: examples/db dogfooding apps (AlienWeb notes service + offline Wasm ledger on Node / Bun) and every suite
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w15_dogfood_apps_test.aln --run main
-make test-db   # all 71 suites in tests/db/, in parallel
+make test-db   # all 62 suites in tests/db/, in parallel
 ```
 
 ---
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/db/` as **73 opt-in modules (46,409 LOC; the largest file, `pager.aln`, has `1,974` LOC against the 2,000 LOC cap, and `wal.aln` is down to `1,892`)**, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+All AlienDB library code lives under `lib/db/` as **63 opt-in modules (38,683 LOC; the largest file, `pager.aln`, has `1,974` LOC against the 2,000 LOC cap, and `wal.aln` is down to `1,892`)**, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
-All 73 modules build under `--strict-types -O2` and pass `alien-fmt --check` (**73/73 PASS**: the ACR modules with `--acr`, the C-ABI and Wasm modules as `--lib` objects). Wave 15 added the export-free core modules `embed_lite_core` (shared lite fixture and benchmark kernels) and `embed_reactive_core`, removed `wasm_release` (release builds use the compiler's native `--wasm-strip`), moved the `ChaosDisk` simulator to `tests/db/fixtures/chaos_disk.aln`, and slimmed `wal` (`1,892` LOC), `tier25` (`1,358`), `embed_wasm` (`254`), `embed_lite_wasm` (`236`) and `embed_lite_c` (`122`). Wave 14 added the opt-in `pager_vacuum`, `wasm_release`, `acr_dist_aql_join`, `acr_dist_stream`, `dw_dist_htap` and `backup_enc` modules. Wave 11 added `pager_mmap`, `aql_opt`, `branch`, `acr_dist_alnr_node`, `acr_dist_alnr` and `acr_aql_stream`. Wave 12 added `wal_fast`, `jsonb_gin`, `aql_multi`, `pitr_multi`, `graph_sql`, `pager_gap`, `pager_inline`, `pager_schema_jsonb`, `acr_alnr_client`, `ai_memory`, `dw_live_bridge`, `embed_lite_wasm`, `embed_lite_c`, `embed_wasm_accounts` and `embed_wasm_host_rows`, mostly by moving optional code out of the core modules. Wave 13 added `embed_wasm_wal`, `dw_htap_delta`, `acr_dist_alnr_side` (the shard search sidecars, moved out of `acr_dist_alnr_node`), `acr_dist_aql_push` and `acr_dist_aql_alnr`, plus the `pager-open-wb` write buffer and `pager-nowal` bulk-ingest mode inside the core pager. The C-ABI / wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`; `embed_reactive_core` is the export-free implementation that `--acr` and `--out-elf` programs import) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (the CLI refuses `--acr` together with `--strict-types` for ACR objects):
+All 63 modules build under `--strict-types -O2` and pass `alien-fmt --check` (**63/63 PASS**: the ACR modules with `--acr`, the C-ABI and Wasm modules as `--lib` objects, and the four ACR modules whose imports need `!exec` (`acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`) as `--acr` ELFs). The Tier-1 pruning removed ten superseded modules (`7,747` LOC): the in-process distributed generation (`acr_shard`, `acr_dist_aql`, `acr_2pc`, `acr_raft_2pc`, `acr_elastic`, `acr_cdc_durable`, `acr_aql_stream`), the Tier 2.5 cold object-store tiering (`tier25`, `tier25_auto`) and the sharded actor property graph `graph_acr`. The distributed stack is unified on the multi-process TCP / mTLS `ALNR` engine (`acr_dist_alnr*`, `acr_raft_tcp`, `acr_dist_aql_{alnr,push,join}`, `acr_dist_stream`, `acr_mtls`), and the pure `graph` / `graph_sql` modules remain. Wave 15 added the export-free core modules `embed_lite_core` (shared lite fixture and benchmark kernels) and `embed_reactive_core`, removed `wasm_release` (release builds use the compiler's native `--wasm-strip`), moved the `ChaosDisk` simulator to `tests/db/fixtures/chaos_disk.aln`, and slimmed `wal` (`1,892` LOC), `embed_wasm` (`254`), `embed_lite_wasm` (`236`) and `embed_lite_c` (`122`). Wave 14 added the opt-in `pager_vacuum`, `wasm_release`, `acr_dist_aql_join`, `acr_dist_stream`, `dw_dist_htap` and `backup_enc` modules. Wave 11 added `pager_mmap`, `aql_opt`, `branch`, `acr_dist_alnr_node` and `acr_dist_alnr`. Wave 12 added `wal_fast`, `jsonb_gin`, `aql_multi`, `pitr_multi`, `graph_sql`, `pager_gap`, `pager_inline`, `pager_schema_jsonb`, `acr_alnr_client`, `ai_memory`, `dw_live_bridge`, `embed_lite_wasm`, `embed_lite_c`, `embed_wasm_accounts` and `embed_wasm_host_rows`, mostly by moving optional code out of the core modules. Wave 13 added `embed_wasm_wal`, `dw_htap_delta`, `acr_dist_alnr_side` (the shard search sidecars, moved out of `acr_dist_alnr_node`), `acr_dist_aql_push` and `acr_dist_aql_alnr`, plus the `pager-open-wb` write buffer and `pager-nowal` bulk-ingest mode inside the core pager. The C-ABI / wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`; `embed_reactive_core` is the export-free implementation that `--acr` and `--out-elf` programs import) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (the CLI refuses `--acr` together with `--strict-types` for ACR objects):
 
 ### Pay-For-What-You-Use Core vs Opt-In Modules
 
-Wave 12 splits the modules (73 today) into two profiles. Nothing outside the core is linked unless your program imports it.
+Wave 12 splits the modules (63 today) into two profiles. Nothing outside the core is linked unless your program imports it.
 
 | Profile | Modules | Use it for |
 |---|---|---|
-| **Core / lite** (27 modules, 17,367 LOC) | `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`, `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`, `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv` | Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding and the `ALNR` v1 server |
-| **Opt-in** (46 modules, 29,042 LOC) | `aql_multi`, `backup_enc`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `embed_wasm_wal`, `branch`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`, `tier25`, `tier25_auto`, `dw_bridge`, `dw_live_bridge`, `embed_wasm`, `embed_wasm_host_rows`, and the 19 ACR modules (`acr_shard`, `acr_raft_tcp`, `acr_2pc`, `acr_raft_2pc`, `acr_elastic`, `acr_cdc_durable`, `acr_mtls`, `acr_dist_aql`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `acr_aql_stream`, `graph_acr`, `vector_acr`) | Multimodal search, JSONB, graph, branching, SQL export, online vacuum, encrypted backups, agent memory, single/multi-shard HTAP, Tier 2.5, full-featured Wasm, clusters with distributed joins and change streams |
+| **Core / lite** (27 modules, 17,388 LOC) | `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`, `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`, `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv` | Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding and the `ALNR` v1 server |
+| **Opt-in** (36 modules, 21,295 LOC) | `aql_multi`, `backup_enc`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `embed_wasm_wal`, `branch`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`, `dw_bridge`, `dw_live_bridge`, `embed_wasm`, `embed_wasm_host_rows`, and the 11 ACR modules (`acr_raft_tcp`, `acr_mtls`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `vector_acr`) | Multimodal search, JSONB, graph, branching, SQL export, online vacuum, encrypted backups, agent memory, single/multi-shard HTAP, full-featured Wasm, multi-process `ALNR` clusters with distributed AQL, joins and change streams |
 
 - **Gate**: `tests/db/w12_lite_import_gate_test.aln` parses every `(import ...)` in `lib/db/`, computes each core module's transitive closure and fails if it reaches anything except `result`, `std/*`, `math`, other core modules, or `acr_net` (allowed for `acr_alnr_srv` only). It currently reports **27/27** core modules with 0 disallowed imports and builds and runs both lite profiles (Node.js, Bun and a C11 harness, each reported as `[SKIP]` when absent). Lean section 33 models the allowlist closure.
 - **Measured savings** (`gzip -9 -n`, [`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json), regenerated by `bench/db/bench_lite_sizes_w12.aln`):
@@ -190,17 +188,12 @@ Wave 12 splits the modules (73 today) into two profiles. Nothing outside the cor
   - Opt-in multimodal AQL and optimizer facade: vector k-NN (`aql-vec-knn`, `aql-vec-knn-where`, `aql-vec-exact`), BM25 FTS (`aql-fts`), hybrid RRF (`aql-hybrid`), JSONB / graph AQL helpers, and multimodal / SQL-render optimizer entry points (`aql-opt-vector`, `aql-opt-fts`, `aql-opt-render-sql`).
 - **`lib/db/branch.aln`** (`Pure (--caps none)`)
   - O(1) zero-copy copy-on-write branches over `DbSnap` (`branch-fork`), LSN / timestamp time travel (`branch-as-of`), structural `branch-diff`, and 3-way `branch-merge` with explicit conflicts.
-- **`lib/db/acr_dist_aql.aln`** (`!actors !io`)
-  - Distributed AQL cluster: range-partitioned shard actors, one-hop point reads / writes, range scatter-gather, aggregate pushdown, exact vector and global BM25 top-k, co-located and broadcast joins.
-  - Cahill cross-shard SSI over pinned snapshots, plus online split / merge and telemetry-driven rebalance.
 - **`lib/db/graph.aln`** (`Pure (--caps none)`)
   - Unified AlienGraph entity-link store: `GraphObj`, `GraphEdge`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `edge_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, and 2-hop neighbor traversal.
 - **`lib/db/graph_sql.aln`** (`Pure (--caps none)`)
   - Opt-in AlienGraph SQL rendering (`graph-render-ddl`, `graph-render-edge-range-sql`) over `sql_render` for external DBA review and export.
 - **`lib/db/storage.aln`** (`!fs !fs-ro !try`)
   - Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`).
-- **`lib/db/acr_shard.aln`** (`!actors !fs !fs-ro !try`)
-  - Shared-nothing `DbShard` and N-shard `DbCluster`, bounded CDC with `DbChangeGap`, `DedupState` idempotency FSM, in-process 3-node `RaftDbShard`, and LWW CRDT merge helpers.
 - **`lib/db/acr_raft_tcp.aln`** (`!actors !net !fs !fs-ro !try`)
   - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner.
 - **`lib/db/pitr.aln`** (`!fs !fs-ro !io !try`)
@@ -208,8 +201,6 @@ Wave 12 splits the modules (73 today) into two profiles. Nothing outside the cor
   - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and `DiskDb` WAL epoch vacuum.
 - **`lib/db/pitr_multi.aln`** (`Pure (--caps none)`)
   - Opt-in multimodal tombstone vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) for HNSW and BM25 indexes.
-- **`lib/db/graph_acr.aln`** (`!actors`)
-  - Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair.
 - **`lib/db/embed_c.aln`** (`Pure (--caps none, --lib)`)
   - Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64.
 - **`lib/db/embed_lite_c.aln`** (`Pure (--caps none, --lib)`)
@@ -241,22 +232,12 @@ Wave 12 splits the modules (73 today) into two profiles. Nothing outside the cor
   - Distributed broadcast and co-partitioned joins and secondary-index equality / range lookups over live shard processes (`BJOIN` 69, `CJOIN` 70, `SIDX` 71), with single-node oracles.
 - **[`db.acr_dist_stream`](../lib/db/acr_dist_stream.aln)** (opt-in, `!actors !io !fs-ro !try`, `--acr`)
   - Live multi-shard change streams: `CDC_SINCE` (72) log-tail polls and a `DistChangeStream` with a per-shard LSN watermark vector, exactly-once delivery and failover resume.
-- **`lib/db/acr_aql_stream.aln`** (`!actors !io !fs !fs-ro !try`)
-  - Live binary push subscriptions over `ALNR` v1 (`SUBSCRIBE` 12, `UNSUBSCRIBE` 13, `PUSH` 14) for row, `COUNT` and `SUM` deltas, pushed after the synchronous WAL write of one owner.
 - **`lib/db/pager_schema.aln`** (`!fs !fs-ro !try`)
   - Variable-schema larger-than-RAM tables (`i64` / `f64` / `str` / `bool` / `jsonb`, nullable) over `db.pager` with an append-only 4 KiB CRC32C record heap.
   - One pager B+Tree for the primary index plus up to 7 disk secondary indexes committed atomically through one WAL, crash-safe step order, and atomic `schema.aps` (10M rows in a 16 MiB pool); a failed write or `sys-rename` (such as `renameat` `EIO`, covered by an `strace` case in `tests/db/opus_r44_storage_seal.aln`) fails the open and unlinks `schema.aps.tmp`.
   - Wave 11 covering indexes (`pschema-add-covering-index`, rebuilt after a crash) and the mmap read mode (`pschema-open-mmap`); Wave 13 `pschema-nowal` bulk ingest and a type-checked inline load fast path.
-- **`lib/db/tier25.aln`** (`!fs !fs-ro !try !actors`)
-  - Tier 2.5 Larger-than-RAM engine: `ACOL` mmap cold columnar segments + zone maps, `ACZ4` LZ4 checkpoints (>5x ratio), `ADLT` incremental deltas, and async ACR background compactor.
-- **`lib/db/tier25_auto.aln`** (`!fs !fs-ro !try`)
-  - Automatic Tier 2.5 engine (`Tier25Db`): hot->cold `ACOL` spill past threshold, `ACZ4`+`ADLT`+WAL atomic crash recovery, and hot+cold zone-map-pruned `SUM`/`COUNT` range pushdown (`tier25-db-aql-range`).
 - **`lib/db/dw_bridge.aln`** (`Pure + !actors`)
   - Zero-ETL AlienDB <-> AlienDW `ColSegment` fast path (72x-83x vs row ingest) and isolated-RPC live concurrent ACR HTAP view (178k tx/s OLTP + 1.1k rollups/s OLAP).
-- **`lib/db/acr_2pc.aln`** (`!io !fs !fs-ro !try !actors`)
-  - Cross-shard 2PC coordinator/participant over TCP with `fdatasync` CRC32C decision/prepare logs, CAS `expected-ver`, participant log replay, and strict `LogComplete` gating.
-- **`lib/db/acr_raft_2pc.aln`** (`!io !fs !fs-ro !try !actors`)
-  - HA Raft-group-per-shard Cross-Shard 2PC (3 persistent Raft replicas per shard; shard leader crash mid-2PC commits atomically via leader failover).
 - **`lib/db/vector.aln`** (`Pure (--caps none)`)
   - Native SIMD Vector Search (`HnswIndex`, `FlatVecIndex`, `IvfSq8Index`, fused `f32-beam-search`, L2/Cosine/IP, tombstones, hybrid `DbSnap` filter, `AVEC` v1) beating C++ `hnswlib` on both uniform & clustered.
 - **`lib/db/vector_quant.aln`** (`Pure (--caps none)`)
@@ -280,10 +261,6 @@ Wave 12 splits the modules (73 today) into two profiles. Nothing outside the cor
   - Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?|`/`?&`/`jsonb-set`) and `JsonbExprIdx` path-expression index.
 - **[`db.jsonb_gin`](../lib/db/jsonb_gin.aln)** (`--caps none --strict-types`)
   - Import separately for `JsonbGinIdx` and `jsonb-gin-*`, previously in `db.jsonb`. The index intersects sorted path/value postings then runs exact `jsonb-contains?`, so matches on different elements of an array cannot combine into a false result. `put` and `del` return new snapshots, sharing the base and copying only affected posting lists.
-- **`lib/db/acr_elastic.aln`** (`!actors !io !fs !fs-ro !try`)
-  - Zero-downtime online Raft shard splitting (`SnapshotCopy -> DualWriteCatchup -> AtomicCutover`), epoch-fenced router, and Raft `ReadIndex` + bounded-staleness follower reads.
-- **`lib/db/acr_cdc_durable.aln`** (`!actors !io !fs !fs-ro !try`)
-  - Synced WAL-backed resumable CDC streams (`acked-lsn + 1` after consumer crash) and transactional PostgreSQL-style `LISTEN`/`NOTIFY` pub/sub broker.
 - **`lib/db/acr_mtls.aln`** (`!actors !io !fs-ro !try`)
   - Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap.
 - **`lib/db/embed_reactive.aln`** (`--lib C-ABI`) over **`lib/db/embed_reactive_core.aln`** (export-free, importable from `--acr` and `--out-elf` programs)
@@ -476,16 +453,6 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - `f32-vec-dot-batch`, `f32-vec-dot-rows`, `f32-vec-dot-at` (4-row interleaved AVX2+FMA / NEON / scalar), `f64-beam-{reset,merge,pop,sort}`, `f32-beam-step`, and `f32-vec-rng-select`.
   - Powers `db.vector` with zero-allocation old-space FBIP updates when unshared and live `qemu-aarch64` parity.
 
-### Automatic Tier 2.5 Cold Segments, LZ4/Delta Checkpoints & Background Compactor (`db.tier25`, `db.tier25_auto`)
-
-- **Mmap cold columnar segments (`ACOL` v1)**:
-  - `tier25-write-cold-segment` writes 8-byte-aligned columnar payloads with per-column `(min, max)` zone maps and trailing Castagnoli CRC32C atomically (`fdatasync` + `sys-rename` + `fd-fsync-dir`).
-  - `tier25-open-cold-segment` maps via `fd-mmap-ro` without hydrating columns onto the GC heap; `tier25-cold-read-i64-slice`, `tier25-cold-read-f64-slice`, `tier25-cold-sum-i64`, `tier25-cold-range-sum-i64`, and `tier25-cold-batch-read-pages` stream cold chunks on demand.
-- **Automatic hot->cold storage engine (`Tier25Db` in `db.tier25_auto`)**:
-  - Automatically spills hot rows into immutable `ACOL` segments past `spill-threshold` and compacts `ACZ4` LZ4 (>5x ratio: `132,668 B -> 26,066 B`) + `ADLT` delta chains + WAL tail atomically on reopen.
-  - Pushes `SUM`/`COUNT` range predicates (`tier25-db-aql-range`) into cold `(min, max)` zone maps (**1.03-1.10 ms** selective scan across **2,010,000 rows** using only **3.19 MB** peak live GC heap vs **32.16 MB** cold payload).
-- **LZ4-compressed checkpoints (`ACZ4` v1), incremental deltas (`ADLT` v1) & async ACR compactor**: 64 MiB decompression bomb cap, pre-decompression CRC32C + post-decompression `xxh32` validation, bit-exact deltas (`tier25-diff-snap`/`tier25-apply-delta`), and off-writer background compaction (`tier25-compactor-*`).
-
 ### Variable-Schema Larger-than-RAM Paged Tables (`db.pager_schema`, Wave 10)
 
 - **Layout**: one directory per table holds `pager.db` / `pager.wal` (a single `db.pager` B+Tree, so the primary index and every secondary index commit atomically through one WAL).
@@ -554,64 +521,38 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 
 ---
 
-## 6. Unified AlienGraph & 2-Tier ACR Cache (`db.graph`, `db.graph_acr`)
+## 6. Unified AlienGraph (`db.graph`, `db.graph_sql`)
 
-Instead of stitching together separate relational, cache, graph, and invalidation stacks, AlienDB implements the AlienGraph Object/Edge model natively over its packed cache-line B+Tree (`IntOrdTree`) and ACR green actors:
+Instead of stitching together separate relational, graph, and invalidation stacks, AlienDB implements the AlienGraph Object/Edge model natively over its packed cache-line B+Tree (`IntOrdTree`):
 
 ```lisp
 (import db.graph :as gr)
-(import db.graph_acr :as gacr)
+(import db.graph_sql :as gsql)
 
-;; 1. Pure embedded AlienGraph
+;; Pure embedded AlienGraph
 (let* ((g0 (gr/graph-register-inverse (gr/graph-empty) 'peer 'peer))
        (g1 (gr/graph-obj-add g0 1 'service "gateway"))
        (g2 (gr/graph-obj-add g1 2 'service "router"))
-       ;; Atomic same-shard bidirectional inverse maintenance + O(1) count + time-ordered B+Tree
+       ;; Atomic bidirectional inverse maintenance + O(1) count + time-ordered B+Tree
        (g3 (gr/graph-edge-add g2 1 'peer 2 1700000001 "primary"))
        (cnt (gr/graph-edge-count g3 1 'peer))                    ;; => 1 in O(1)
        (top (gr/graph-edge-range g3 1 'peer 0 10))               ;; => newest-first (time DESC, id2 DESC)
        (hop2 (gr/graph-2hop-neighbors g3 1 'peer 5 5)))          ;; => 2-hop distinct neighbor count
   ...)
-
-;; 2. Distributed 2-tier ACR cluster: 4 authoritative Leader shards + 2 read-through Follower caches
-(let* ((cl (gacr/graph-cluster-start 4 2 4096))
-       (_  (gacr/graph-cluster-register-inverse cl 'peer 'peer))
-       (_  (gacr/graph-cluster-obj-add cl 0 10 'service "gateway"))  ;; update-before-ack RYW on follower 0
-       (_  (gacr/graph-cluster-edge-add cl 0 10 'peer 21 1700000005 "link"))
-       (o  (gacr/graph-cluster-obj-get cl 1 10))                     ;; read-through miss -> refill on follower 1
-       (_  (gacr/graph-cluster-anti-entropy-sync cl))                ;; repairs any dropped async inverse edges
-       (_  (gacr/graph-cluster-stop cl)))
-  ...)
 ```
 
 **Consistency guarantees**:
-- **Same-shard**: atomic forward + inverse updates (proved in Lean 4 for both distinct and self-inverse types).
-- **Cross-shard**: canonical write-owner routing (`shard(min(id1, id2))` for self-inverse types like `PEER`) assigns monotonic `(ver, tombstone)`, replicates idempotently, and converges under `graph-cluster-anti-entropy-sync`.
-- **Follower refill fencing**: followers maintain monotonic `inv-ver` maps preserved across `GraphFFlushAll`, rejecting any delayed in-flight refill with `ver < inv-ver` (proved in Lean 4).
+- **Atomic inverses**: forward + inverse updates land in one persistent snapshot (proved in Lean 4 for both distinct and self-inverse types).
+- **Exact counts**: `edge_count` stays exact across add, overwrite and delete, with versioned tombstones.
+- **SQL export**: the opt-in `gsql/graph-render-ddl` and `gsql/graph-render-edge-range-sql` render the graph schema and edge-range queries as parameterized PostgreSQL / SQLite SQL for review and export.
+
+The earlier in-process sharded actor graph cache (`graph_acr`) was removed in the Tier-1 pruning; multi-node AlienDB deployments use the `ALNR` cluster of [section 7](#7-distributed-clusters-multi-process-alnr-tcp-raft--change-streams-dbacr_dist_alnr-dbacr_raft_tcp).
 
 ---
 
-## 7. Distributed ACR Shards, CDC, 3-Process TCP Raft & CRDTs (`db.acr_shard`, `db.acr_raft_tcp`)
+## 7. Distributed Clusters: Multi-Process `ALNR`, TCP Raft & Change Streams (`db.acr_dist_alnr`, `db.acr_raft_tcp`)
 
-### Shared-Nothing N-Shard ACR Cluster + Bounded CDC
-
-```lisp
-(import db.acr_shard :as sh)
-(import db.storage :as stor)
-
-;; Start an 8-shard shared-nothing cluster (overflow-safe partition routing across full i61 PK range)
-(match (sh/db-cluster-start 8 "/tmp/alndb_cluster" (stor/DurableWalBuffered) 100000 65536)
-  ((res/Err e) ...)
-  ((res/Ok cl)
-   (let* ((_ (sh/db-cluster-create-table cl (account-schema) 2000))
-          (_ (sh/db-cluster-put cl 1 (account->dbrow (make-account 42 "ada" 900 1)) 2000))
-          (r (sh/db-cluster-get cl 1 42 2000))
-          (n (sh/db-cluster-scatter-count cl 1 2000))
-          (_ (sh/db-cluster-stop cl)))
-     ...)))
-```
-
-Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChangeMsg` and explicit `DbChangeGap` on subscriber backpressure overflow so downstream consumers such as AlienDW can resync cleanly). Use `sh/dedup-check-and-apply` for exactly-once client retry deduplication.
+AlienDB's distributed stack is unified on the multi-process TCP / mTLS `ALNR` engine: every shard replica is an independent OS process with its own durable `DiskDb`, and the opt-in modules layer sharding, 2PC, quorum replication, online split / merge and rolling membership (`acr_dist_alnr*`), real TCP Raft (`acr_raft_tcp`), distributed AQL and joins (`acr_dist_aql_{alnr,push,join}`, [section 8](#distributed-aql-over-live-alnr-shards-dbacr_dist_aql_alnr-wave-13)), exactly-once change streams (`acr_dist_stream`) and authenticated transport (`acr_mtls`, `acr_alnr_client`) on top. The earlier in-process generation (`acr_shard`, `acr_dist_aql`, `acr_2pc`, `acr_raft_2pc`, `acr_elastic`, `acr_cdc_durable`, `acr_aql_stream`) was superseded by this stack and removed in the Tier-1 pruning.
 
 ### Real Multi-Process TCP Raft (`db.acr_raft_tcp`)
 
@@ -662,14 +603,6 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Snapshot-stream rejoin (`OP_SNAP_CHUNK`, 64)**: a follower whose gap exceeds the 4,096-entry replication log pins the primary's snapshot (`REJOIN` phase 0) and pulls tables 1, 2, 3, 4 and 6 in cursor-paginated chunks of at most 64 KiB of entries (a single larger row travels alone), each carrying a CRC32C that the follower checks before installing (a mismatch refetches the same cursor up to 3 times). Installs are idempotent, the replica stays at seq 0 until the final ownership row lands (so a half-installed replica never wins promotion), and the primary then replays the WAL tail and attaches it as a quorum member.
 - Verified by `tests/db/w13_dist_aql_membership_test.aln`: `rf = 3` under live writers, `kill -9` of a follower, `REMOVE_REPLICA`, a fresh 4th replica, `ADD_REPLICA`, snapshot-stream rejoin past the WAL retention window (4 chunks, largest `65,504 B`), `kill -9` of the leader, promotion within the new membership, 100% of the acknowledged writes durable with an exact `SUM` / `COUNT` (zero duplicates), plus stale-epoch fencing and idempotent repeats.
 
-### Live Reactive Push Streams (`db.acr_aql_stream`, Wave 11)
-
-`acr_aql_stream` is a loopback-only `ALNR` v1 extension server with a single synchronous WAL owner (`stream-start` / `stream-stop`):
-- **Subscribe**: `SUBSCRIBE` (12) registers one typed query per dedicated connection: a table, a mode (`0` rows, `1` `COUNT`, `2` `SUM`) and a predicate (`true`, `EQ`, `GE`, `LE` on one column); `UNSUBSCRIBE` (13) is a barrier. Both ACKs return the current LSN.
-- **Push**: after each synchronous WAL write, `PUSH` (14) frames carry the LSN, a monotonic commit time and either the old and new row or the `COUNT` / `SUM` delta; no frame is sent when a result did not change.
-- **Contract**: there is no initial snapshot or replay (the ACK gives the starting LSN), only writes through this owner are streamed, and EOF, a truncated frame or a write timeout means loss of synchronization, so reconcile before using a new subscription. An uncertain WAL outcome disconnects all subscribers.
-- Verified by `tests/db/w11_opt_stream_branch_test.aln` and the 200 live stream trials of the Cycle 7 swarm; benchmarked against PostgreSQL 17.2 `LISTEN/NOTIFY` in [section 11](#w11-5-optimizer-branching--live-streams).
-
 ### Live Multi-Shard Change Streams (`db.acr_dist_stream`, Wave 14)
 
 The opt-in `db.acr_dist_stream` streams committed KV mutations from every shard of a multi-process `db.acr_dist_alnr` cluster through one `db.acr_dist_aql_alnr` session (plaintext TCP or keep-alive mTLS, every shard polled in parallel):
@@ -698,16 +631,6 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 - **Multimodal (`db.aql_multi`)**: `am/aql-vec-knn`, filtered `am/aql-vec-knn-where` (adaptive HNSW), exact `am/aql-vec-exact`, `am/aql-fts` (BM25), `aq/aql-rrf` / `am/aql-hybrid` (Reciprocal Rank Fusion), `am/aql-jsonb-contains` / `am/aql-jsonb-path-eq`, and `am/aql-graph-1hop` / `-2hop` / `-bfs`.
 - Verified by `tests/db/aql_engine_w10_test.aln` (`--strict-types -O2`).
 
-### Distributed AQL (`db.acr_dist_aql`)
-- `da/dist-aql-start` spawns N range-partitioned shard actors plus one certifier; `da/dist-aql-get` / `-put` / `-del` / `-update` route in one hop, `da/dist-aql-range` and `da/dist-aql-agg` scatter only to overlapping shards and merge in key order or with `aq/aql-agg-merge`.
-- `da/dist-aql-vec-search` (L2 / cosine / inner product) merges exact per-shard top-k; `da/dist-aql-fts-search` gathers global corpus statistics first so every shard scores with the global idf and average length and returns only its bounded top k; `da/dist-aql-hybrid` fuses both with RRF.
-- `da/dist-aql-join-colocated` joins pk-partitioned tables shard-locally; `da/dist-aql-join-broadcast` ships the small side to every shard.
-- **Cross-shard SERIALIZABLE**:
-  - `da/dist-aql-ssi-begin` returns a data version; reads pin each shard's snapshot at that version once (then read locally with zero RPCs) and writes are buffered.
-  - `da/dist-aql-ssi-commit` certifies the footprint with Cahill rules (write-write first committer wins, a transaction with both rw edges aborts, and so does one that would complete a committed pivot) and installs all shard batches atomically with respect to new snapshots. READ COMMITTED operations never contact the certifier.
-- **Elastic topology**: `da/dist-aql-split` / `da/dist-aql-merge` move rows, vectors and documents between shard actors and advance the routing epoch (transactions spanning an epoch change abort); `da/dist-aql-rebalance` samples `da/dist-aql-loads` and applies the pure `da/dist-aql-plan-rebalance` policy.
-- Verified by `tests/db/acr_dist_aql_w10_test.aln` (`--acr`).
-
 ### Distributed AQL over Live `ALNR` Shards (`db.acr_dist_aql_alnr`, Wave 13)
 
 This opt-in module runs typed AQL over the KV table `(id, val, ver)` of a live multi-process `db.acr_dist_alnr` cluster. No core or lite module imports it. Shards evaluate the shard-side pushdown (`db.acr_dist_aql_push`), and every result equals the single-node reference `daq/dist-aql-oracle-*` over the union of the shards' rows.
@@ -732,7 +655,7 @@ The opt-in `db.acr_dist_aql_join` runs over the same `daq/DaqSess` (no core or l
 - **Planning**: `ao/aql-opt-plan` takes relations with local predicates, join edges and a projection, picks access paths (PK, secondary, composite or scan) and an inner-join order by estimated cost (relative page and tuple work, not time), and `ao/aql-opt-execute` runs the plan through `db.aql`. Results are unordered bags unless the caller orders them.
 - **Explain and render**: `ao/aql-explain` returns the plan tree (node, estimated rows, cost, index, children) without executing it; opt-in `am/aql-opt-render-sql` (`db.aql_multi`) delegates parameterized SQL generation to `sql_render` and never executes SQL.
 - **Multimodal (`db.aql_multi`)**: `am/aql-opt-vector` builds a verified bitmap for narrow filters and uses adaptive HNSW traversal for broad ones; `am/aql-opt-fts` uses the BM25 inverted index.
-- Plan equivalence is modeled in Lean section 27; benchmarked in [section 11](#w11-5-optimizer-branching--live-streams).
+- Plan equivalence is modeled in Lean section 27; benchmarked in [section 11](#w11-5-optimizer--branching).
 
 ### O(1) Copy-on-Write Branching & Time Travel (`db.branch`, Wave 11)
 - `br/branch-create` starts a branch at a root and time; `br/branch-fork` shares the entire persistent root and history with no traversal or copying (`7.36 ns` at 100k rows).
@@ -756,16 +679,10 @@ The opt-in `db.acr_dist_aql_join` runs over the same `daq/DaqSess` (no core or l
   - `tests/db/w9_strict_aot_test.aln` (store, `sql_render` `CHECK`, `aql` + `cidx`, `fts`, `jsonb`, `vector` and a 5,000-key file-backed pager with reopen) passes 7/7 sections under `--strict-types -O2` on x86-64.
   - Also passes as an `--target aarch64-linux --bin` ELF under `qemu-aarch64` without any external assembler, linker or C compiler.
 
-### HA Raft-Per-Shard Cross-Shard 2PC, Native SIMD Vector Search & Zero-ETL AlienDW HTAP (`db.acr_2pc`, `db.acr_raft_2pc`, `db.vector`, `db.dw_bridge`)
+### Native SIMD Vector Search & Zero-ETL AlienDW HTAP (`db.vector`, `db.dw_bridge`)
 
-- **Cross-shard 2PC & HA Raft-per-shard 2PC (`db.acr_2pc`, `db.acr_raft_2pc`)**:
-  - `coord-open`, `coord-run-2pc`, `coord-recover-from-log`, and `part-start` execute atomic multi-shard transactions over loopback TCP with durable CRC32C + `fdatasync` coordinator decision logs (`2pc_coord.log`) and participant prepare logs (`2pc_part.log`, replayed on restart).
-  - Enforces CAS `expected-ver` checks, 4 MiB frame caps, and strict `LogComplete` gating (`tests/db/jepsen_2pc_test.aln`).
-  - `db.acr_raft_2pc` layers 2PC over 3-replica persistent Raft shard groups so killing a shard leader between `PREPARE` and `COMMIT` still commits atomically via leader failover (`tests/db/fullstack_tier25_raft2pc_test.aln`).
-- **2PC log durability (`tests/db/twopc_log_tail_test.aln`)**:
-  - `coord-open` and `part-start` truncate an interrupted final append (zero fill, or a strict prefix of a frame the writer can produce) before appending again, and fail closed on a complete but unreadable frame or an impossible header (`coord-open` then has `log-fd` -1 and no entries, `part-start` returns `nil`, and the bytes are kept).
-  - `coord-recover-from-log` acts only on an open log that ends exactly at its entries and makes `LogAbortDecision` durable before aborting an undecided transaction.
-  - A failed append (short write such as `EFBIG`/`ENOSPC`, or an `fdatasync` error) is truncated back to the last frame, and every append first checks that the log still ends there. `coord-open-strict` never modifies the log; the copy-on-write `db.acr_raft_2pc` journal uses it.
+Cross-shard transactions run as `ALNR` 2PC with durable decisions and `da/dist-alnr-recover` ([section 7](#multi-process-distributed-alnr-cluster-dbacr_dist_alnr-wave-11)).
+
 - **Native SIMD Vector Search (`db.vector`)**:
   - Pure `--caps none --strict-types` `HnswIndex`, `FlatVecIndex`, and `IvfSq8Index` over contiguous `f32-vec` slabs with L2 (`<->`), Cosine (`<=>`), and Inner-Product (`<#>`) metrics, tombstone deletion, filtered hybrid `DbSnap` metadata+vector search, and `AVEC` v1 binary codec.
   - Beats C++ `-O3 -march=native` `hnswlib` v0.8.0 on 10k x 128-d HNSW (**23,528 QPS / 956 ms build** vs `16,866 QPS / 1,274 ms build` at higher Recall@10) and runs **38x-46x** faster than DuckDB 1.1.3 on exact flat SIMD (`10,614 QPS`).
@@ -917,7 +834,7 @@ build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib
 Two self-tested apps use AlienDB the way a product would ([`examples/db/README.md`](../examples/db/README.md)):
 - **[`notes_web_app.aln`](../examples/db/notes_web_app.aln)**: an AlienWeb notes service (`web.router`, `web.server`, `web.html`, `web.types`) whose rows live on disk in `db.pager_schema`. Live counts and priority sums come from `db.embed_reactive_core` subscriptions (the export-free core behind `db.embed_reactive`, since `--acr` ELFs cannot use `export-c`), and `POST /api/backup` seals every row with `db.backup_enc` Suite 2 (AES-256-GCM-SIV). `--self-test` drives real HTTP on an ephemeral port and checks recompute parity, escaping, tamper, key and rollback rejection, restore into a fresh directory and restart durability.
 - **[`offline_wasm_app.aln`](../examples/db/offline_wasm_app.aln)** with **[`offline_wasm_demo.mjs`](../examples/db/offline_wasm_demo.mjs)**: an offline-first task ledger built as `wasm32 --lib --caps none --wasm-strip --wasm-min-pages 16` over `db.embed_wasm_wal`. The zero-dependency ESM host only stores bytes (so a browser can use IndexedDB, OPFS or `localStorage`); the demo tears a tail, recovers the committed prefix, rejects corruption, checkpoints to a new generation and rejects the stale one on Node and Bun.
-- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR `db.embed_reactive` driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) and requires exit `0` and `lingering=0`. `make test-db` picks it up with the other suites (**71/71** suites).
+- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR `db.embed_reactive` driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) and requires exit `0` and `lingering=0`. `make test-db` picks it up with the other suites (**62/62** suites).
 
 ```bash
 build/alien --acr --strict-types -O2 --lib-dir lib --file examples/db/notes_web_app.aln --out-elf /tmp/notes-app
@@ -941,7 +858,7 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
   - **Artifact**: `bench/verify/db/AlienDbSafety.lean`
   - **Proof count & audit**: **356 sealed public theorems** (each with a `#print axioms` audit; `154` private helper lemmas, `510` total; `0 sorry`, `0` custom axioms, only `propext` / `Quot.sound` / `Classical.choice`; kernel-checked with Lean 4.36.0); with the `30` extracted-code theorems below and the `10` `--verify` contracts, AlienDB has **`396` public proofs** (`386` sealed Lean 4.36.0 theorems).
   - **Core storage, MVCC & graph**: secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards + Cahill et al. True SSI write-skew/read-only/phantom-range/sticky-GC proofs, relational optimizer rewrites, AlienGraph count exactness & post-`GraphFFlushAll` refill safety.
-  - **2PC, mmap & Tier 2.5**: stateful cross-shard 2PC `CoordLog` recovery & conservation, stateful `MmapTable` lifecycle ABA immunity & reader/close mutual exclusion, multi-key delta+WAL replay equivalence & LZ4 fail-closed decoding.
+  - **2PC, mmap & delta replay models**: stateful cross-shard 2PC `CoordLog` recovery & conservation, stateful `MmapTable` lifecycle ABA immunity & reader/close mutual exclusion, multi-key delta+WAL replay equivalence & LZ4 fail-closed decoding.
   - **Wave 9 distributed SSI & joins**: broadcast / left join equivalence with exact `NULL` padding, distributed SSI cross-shard pivot aborts and write-skew impossibility, zero false aborts on disjoint shards, and key conservation across live range merges.
   - **Wave 10 distributed AQL & `cidx`**: distributed top-k merge equivalence, co-located and broadcast join equivalence, elastic shard merge and auto-rebalance linearizability, `cidx` order-preserving NUL-free key encoding, and `aql` hash / sort-merge / nested-loop join equivalence with aggregate shard homomorphism and materialized-view refresh.
   - **Wave 10 `ADBW` & `APG1`**: `ADBW` group-commit framing with torn-tail prefix recovery and transfer conservation, plus `APG1` leaf packing, cascading redistribution and `pager_schema` heap + index coherence.
@@ -954,25 +871,24 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
   - **Proof count & audit**: **30 sealed public theorems** (`27` private lemmas, `57` total; `0 sorry`, Init-only, only standard axioms, every public theorem `#print axioms` audited) stated directly over the extracted definitions, so there is no hand-written model in between.
   - **Scope**: `backup_enc` `ADBE` v1 u32, suite, chunk-count and tag-overhead fixnum bounds (8); `embed_wasm_wal` `ADBW` v2/v3 frame u32, frame-length, opcode and overflow bounds (7); `types` u60 / i61 range predicates and size caps with `pager_wb` `APG1` `fixp` parity and `layout_word` injectivity (8); `pager_vacuum` error-code positivity and pairwise distinctness (2); `dw_dist_htap` `ShardRange` ownership and disjointness (5).
   - **Drift gate**: `check-db-extraction.aln --check` re-runs `alien-lean` and fails if the checked-in extraction differs, and `make verify-db` runs it before checking `AlienDbSafety.lean` and `AlienDbExtractedProof.lean`.
-- **Deterministic Crash Simulation & Jepsen 2PC**
-  - **Artifacts**: `tests/db/run_db_tests.aln`, `tests/db/jepsen_2pc_test.aln`
-  - **Scope & Guarantee**: **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) + **7 Jepsen 2PC chaos tests** (real `SIGKILL` coordinator crashes before/after `COMMIT_DECISION`, asymmetric partition + heal, delayed/dropping relay, CAS concurrent linearizability, participant log replay).
+- **Deterministic Crash Simulation & Live Jepsen**
+  - **Artifacts**: `tests/db/run_db_tests.aln`, `tests/db/w11_dist_alnr_jepsen_test.aln`
+  - **Scope & Guarantee**: **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) + a live multi-process `ALNR` Jepsen run (real `kill -9` of shard processes, 2PC recovery, quorum replication and failover).
 - **Wave 9 Chaos & Wave 10 AlienQL Suites**
-  - **Artifacts**: `tests/db/w9_chaos_suite_test.aln`, `tests/db/aql_engine_w10_test.aln`, `tests/db/acr_dist_aql_w10_test.aln`
+  - **Artifacts**: `tests/db/w9_chaos_suite_test.aln`, `tests/db/aql_engine_w10_test.aln`
   - **Scope & Guarantee**: **600/600** corruption and torn-frame cases and **500/500** SSI chaos schedules; AQL engine, composite-index, join, window, aggregate and materialized-view checks.
-  - 8-shard distributed AQL parity against a single-snapshot reference, Cahill cross-shard SSI anomalies (write skew, committed pivot, write-write), pinned MVCC snapshots, and live split / merge / rebalance.
 - **Wave 10 Cycle 6 AQL Property & Chaos Swarm**
   - **Artifact**: `tests/db/w10_aql_chaos_c6_test.aln`
-  - **Scope & Guarantee (1,600/1,600 trials, 0 failures):**
+  - **Scope & Guarantee (1,300/1,300 trials, 0 failures):**
     - 500 `cidx` composite-key ordering, NUL-freedom, `-0.0 == +0.0` and prefix / range-scan trials.
     - 500 `aql` differential trials (hash == sort-merge == nested-loop `INNER` / `LEFT` joins, `aql-sum-ge`, `aql-agg-group`, windows, materialized-view refresh parity).
-    - 300 `acr_dist_aql` 4-8 shard schedules (Cahill cross-shard SSI write skew and cycles, online split / merge row conservation) and 300 adversarial pager / WAL / JSONB / FTS / HNSW inputs (torn WAL frames, corrupt page CRCs, edge-case Unicode / empty / huge documents, malformed vector queries).
+    - 300 adversarial pager / WAL / JSONB / FTS / HNSW inputs (torn WAL frames, corrupt page CRCs, edge-case Unicode / empty / huge documents, malformed vector queries).
 - **Wave 11 Cycle 7 Property, Differential & Chaos Swarm**
   - **Artifact**: `tests/db/w11_chaos_c7_test.aln` (`--acr --strict-types -O2`)
-  - **Scope & Guarantee (2,000/2,000 trials, 0 failures):**
+  - **Scope & Guarantee (1,800/1,800 trials, 0 failures):**
     - 500 cost-based `aql_opt` plans against a brute-force scan oracle and 400 branching, time-travel, diff and 3-way merge trials.
     - 400 bulk `OrdTree` ingest trials against sequential `db-snap-put` and 400 3-tier `WalWriter` trials (fencing, checkpoints, torn-tail recovery).
-    - 300 live trials: 200 randomized `PUT` / `DEL` schedules against row, `COUNT` and `SUM` stream subscribers, and 100 `acr_dist_alnr` trials on a live 2-shard x 3-replica (6-process) loopback TCP cluster (90 randomized 2PC transfers with hybrid RRF checks, 5 dangling-prepare recoveries, 5 isolated-primary quorum rejections).
+    - 100 live `acr_dist_alnr` trials on a live 2-shard x 3-replica (6-process) loopback TCP cluster (90 randomized 2PC transfers with hybrid RRF checks, 5 dangling-prepare recoveries, 5 isolated-primary quorum rejections).
 - **Wave 12 Cycle 8 Property, Differential & Chaos Swarm**
   - **Artifact**: `tests/db/w12_chaos_c8_test.aln` (`--acr --strict-types -O2`)
   - **Scope & Guarantee (2,500/2,500 trials, 0 failures):**
@@ -1021,7 +937,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 - **HTAP & backup (Wave 14):** `dw_htap_delta` answers 100 mutations into 100k rows in **5.21 ms** (**53.4x** faster than a full AlienDW rebuild), `dw_dist_htap` serves 8-shard CDC plus `GROUP BY` in **4.08 ms**, and `backup_enc` seals and opens at about **150 MB/s** ([W14-4](#w14-4-htap-and-encrypted-backup)).
 - **Wave 13 (kept for reference):** [W13-1](#w13-1-write-buffered-pager--no-wal-bulk-ingest-vs-rocksdb-lmdb--sqlite3) write buffer, [W13-2](#w13-2-wasm32-vs-sqljs-sweep--sub-100-kib-lite-wasm) Wasm sweep, [W13-3](#w13-3-async-fast-path--distributed-aql-pushdown) distributed AQL pushdown (**10.2x-15.2x** on 8 shards) and [W13-4](#w13-4-live-htap-into-aliendw-dwdeltatable) live HTAP.
 - **LevelDB 1.23 & SQLite 3.54.1 (Wave 12, unchanged):** `wal_fast` wins both matched guarantees (**2.021** vs `2.561 ms`, **556.2** vs `615.8 ms`) and `jsonb_gin` wins **3/3** containment probes ([W12-1](#w12-1-fast-kv-wal-and-opt-in-jsonb-containment)).
-- **PostgreSQL 17.2 (Wave 11, unchanged):** `ALNR` v1 wins **8/8** configurations against both PL/pgSQL and SQL ([W11-1](#w11-1-alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt)); push streams deliver **1.53x-2.40x** faster than `LISTEN/NOTIFY` ([W11-5](#w11-5-optimizer-branching--live-streams)).
+- **PostgreSQL 17.2 (Wave 11, unchanged):** `ALNR` v1 wins **8/8** configurations against both PL/pgSQL and SQL ([W11-1](#w11-1-alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt)).
 - **Ties and losses** are listed in [Honest Remaining Gaps](#honest-remaining-gaps-wave-15).
 
 <p align="center">
@@ -1787,29 +1703,14 @@ Honest gaps: the `async` 8x1 point median is `203,684` ops/s, short of the `215,
 
 Honest gaps: `SIDX` equality loses throughput as shards are added (`0.34x` at 8 shards) because the coordinator queries every shard for each value, and the first run of each `SIDX` configuration pays the lazy index build (for example `2,057 QPS` at 1 shard); `438` to `578` of the multi-shard 2PC transfers per configuration do not commit; the joins were measured over plaintext TCP (mTLS parity is checked by the test, not timed); all shards share one host, scaling stays sublinear, and there is still no external distributed database baseline.
 
-### W11-5 Optimizer, Branching & Live Streams
+### W11-5 Optimizer & Branching
 
-**`bench/db/bench_opt_stream_branch.aln` + `bench/db/bench_stream_vs_pg17.py` (`bench/db/results_opt_stream_w11.json`).**
+**`bench/db/bench_opt_stream_branch.aln` (`bench/db/results_opt_stream_w11.json`).**
 
 - **Cost-based `aql_opt` (native, against intentionally poor plans on the same engine):**
   - Prepared PK plan **94.2 ns** vs the equivalent residual-filtered full scan of 100k rows `26,678,208 ns` (**283,228x**); the plan is checked to be a `PkLookup` with identical results.
   - Optimized 3-way join **39,687 ns** vs a fixed bad order with a large many-to-many intermediate `20,463,873 ns` (**515.6x**), with identical results.
 - **`branch` forks:** `7.43 ns` per fork at 100 rows and **7.36 ns** at 100k rows (O(1): the child shares the parent head).
-- **Live push streams vs PostgreSQL 17.2 `LISTEN/NOTIFY` + re-query** (synchronous WAL on both, 1,000 updates per run after 100 warmup updates, median of 3 runs of p50 / p99):
-  - `acr_aql_stream` runs `ALNR` over loopback TCP; PostgreSQL uses libpq over private Unix sockets with a trigger, `LISTEN/NOTIFY` and a `SELECT`. Delivery means the current row is available on the subscriber.
-  - Request to delivery uses a monotonic writer start on both engines and is the comparable metric: **348 vs 531 µs** p50 at 1 subscriber (**1.53x**), **475 vs 781 µs** at 4, **889 vs 2,137 µs** at 16 (**2.40x**).
-  - Commit to delivery is **29.2 vs 482.6 µs** p50 at 1 subscriber, but the anchors differ (Alien: monotonic, after the synchronous WAL call; PostgreSQL: wall clock before WAL flush via `track_commit_timestamp`), so it is indicative only.
-
-<details>
-<summary>Full W11-5 stream delivery table (µs, median of 3 runs)</summary>
-
-| Subscribers | AlienDB request to delivery p50 / p99 | PG 17.2 request to delivery p50 / p99 | AlienDB commit to delivery p50 / p99 | PG 17.2 commit to delivery p50 / p99 |
-|---:|---:|---:|---:|---:|
-| 1 | **348.1 / 624.8** | 531.1 / 902.5 | **29.2 / 79.5** | 482.6 / 773.9 |
-| 4 | **474.9 / 745.6** | 781.0 / 1,488.7 | **120.2 / 266.8** | 721.6 / 1,385.6 |
-| 16 | **889.0 / 1,809.9** | 2,136.6 / 3,205.4 | **514.5 / 1,083.7** | 2,041.3 / 3,056.4 |
-
-</details>
 
 ### W12-5 Opt-In Agent Memory & Live HTAP
 
@@ -1886,9 +1787,8 @@ Folding 10 delta stripes of 100 mutations each takes `0.691 ms`; opening the 100
 
 Honest gaps: the HTAP baselines are AlienDW rebuilds on the same engine, not an external HTAP system, and the advantage shrinks as batches grow; the multi-shard collector runs in one process over shard snapshots, so network transport is not included; the `backup_enc` throughput comes from a single 1 MiB probe without an external baseline.
 
-### Distributed ACR, Tier 2.5 Cold Storage & Real Mobile Hardware
+### Multi-Shard ACR, HTAP & Real Mobile Hardware
 
-- **Tier 2.5 Cold Mmap Segments (`bench/db/bench_tier25_cold.aln`, 2,010,000 rows: 20 cold `ACOL` segments + 10k hot)**: **1.10 ms** at 1% selectivity (`19/20` segments pruned), **1.03 ms** at 10% (`18/20` pruned), **6.06 ms** full 2M cold scan - peak live GC heap **3.19 MB** vs **32.16 MB** cold dataset payload.
 - **Multi-Shard ACR Scaling (`bench/db/bench_aliendb_acr.aln`, 1 -> 32 shards)**: **55.2M reads/s** (1 shard) -> **214.1M reads/s** (4 shards) and **3.43M writes/s** (1 shard) -> **11.43M writes/s** (4 shards), **10.03M writes/s** at 32 shards.
 - **Zero-ETL AlienDB <-> AlienDW HTAP (`bench/db/bench_htap_dw.aln`)**:
   - 50,000-row zero-copy `ColSegment` handoff in **1.48-1.63 ms** (**71.8x-82.7x** vs row ingest).

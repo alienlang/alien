@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1028,8 +1028,8 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	if ((op == 1) && (nth(2, ins) == 12) && alTruthy(xctHpRegP(xcbReg(st, 12)))) {
-		c2, av := xctHpCopy(c, idx)
-		return alValues(c2, xcbSetVn(st, nth(1, ins), av, xcbFresh(idx)), 0, nil)
+		c2, st2 := xcbHpCopy(c, st, nth(1, ins), 12, idx)
+		return alValues(c2, st2, 0, nil)
 	} else if (op == 1) {
 		return alValues(c, xcbSetVn(st, nth(1, ins), xcbReg(st, nth(2, ins)), xcbVn(st, nth(2, ins))), 0, nil)
 	} else if (op == 4) {
@@ -1078,6 +1078,76 @@ func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 		), 0, nil)
 	} else {
 		return alValues(c, xcbSet(st, nth(1, ins), xctData([]any{xcbReg(st, nth(2, ins))})), 0, nil)
+	}
+}
+
+// Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+// starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+// the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+// "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+// value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+func xcbHpCopy(c XaiCfgMap, st any, d int64, hp int64, idx int64) (any, any) {
+	v := xcbReg(st, hp)
+	vn := xcbVn(st, hp)
+	if (!alTruthy(xctHpFreshP(v))) {
+		return c, xcbSetVn(st, d, xctWithPo(v, nil), vn)
+	} else {
+		c2, av := xctHpCopy(c, idx)
+		st1 := xcbSetVn(xcbSetVn(st, d, av, xcbFresh(idx)), hp, xctWithPo(v, nil), vn)
+		return c2, []any{alAt(st1, 0), alAt(st1, 1), alAt(st1, 2), alPut(alAt(st1, 3), "hpc", vn)}
+	}
+}
+
+// Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+// h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+// and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+// field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+// left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+func xcbHpFreshNorm(c XaiCfgMap, st0 any, st any, ins any, idx int64) any {
+	a64P := alEqual(alGet(c, "arch"), "a64")
+	hp := func() any { if alTruthy(a64P) { return 27 }; return 12 }()
+	v0 := alGet(alAt(st0, 0), hp)
+	v := func() any { if (st == nil) { return nil }; return alGet(alAt(st, 0), hp) }()
+	if ((v == nil) || (!alTruthy(xctHpRegP(v)))) {
+		return st
+	} else if (alEq(v, v0) ||
+		alTruthy(func() any { if alTruthy(a64P) { return alEq(alHead(ins), alSym("bl")) }; return alEqual(alHead(ins), 9) }())) {
+		if (xcbVn(st, hp) == nil) {
+			return xcbSetVn(st, hp, v, alCat("c", alStr(idx)))
+		} else {
+			return st
+		}
+	} else {
+		vn := xcbVn(st, hp)
+		o := func() any { if (vn == nil) { return nil }; return alGet(alAt(st, 3), alCat("o", alStr(vn))) }()
+		src := func() any { if (pairp(o) && (alTail(o) > 0)) { return alHead(o) }; return nil }()
+		fresh := alAnd(
+			(!(src == nil)),
+			func() any {
+				return alOr(
+					alEqual(src, alGet(alAt(st, 3), "hpc")),
+					func() any {
+						return alAnd(
+							(!(v0 == nil)),
+							func() any {
+								return alAnd(xctHpFreshP(v0), func() any { return alEqual(src, xcbVn(st0, hp)) })
+							},
+						)
+					},
+				)
+			},
+		)
+		st2 := xcbSetVn(
+			st,
+			hp,
+			xctWithPo(v, func() any { if alTruthy(fresh) { return 0 }; return nil }()),
+			func() any { if (vn == nil) { return alCat("c", alStr(idx)) }; return vn }(),
+		)
+		if alTruthy(fresh) {
+			return []any{alAt(st2, 0), alAt(st2, 1), alAt(st2, 2), alDel(alAt(st2, 3), "hpc")}
+		} else {
+			return st2
+		}
 	}
 }
 
@@ -2228,7 +2298,8 @@ func xcbWalk(c XaiCfgMap, st any, i int64, start int64) XaiCfgMap {
 			start,
 		)
 	} else {
-		c2, st2, ctl, tgt := func() any { if alEqual(alGet(c, "arch"), "a64") { return xcaStep(c, st, alAt(iv, i), i) }; return xcbStep(c, st, alAt(iv, i), i) }()
+		c2, st1, ctl, tgt := func() any { if alEqual(alGet(c, "arch"), "a64") { return xcaStep(c, st, alAt(iv, i), i) }; return xcbStep(c, st, alAt(iv, i), i) }()
+		st2 := xcbHpFreshNorm(c, st, st1, alAt(iv, i), i)
 		if (ctl == 0) {
 			return xcbWalk(c2, st2, alWrap((i + 1)), start)
 		} else if (ctl == 1) {
@@ -2407,7 +2478,7 @@ func xcbEntryState(avs []any) any {
 	argr := []any{7, 6, 2, 1, 8, 9}
 	regs2 := xcbBindArgRegs(regs, argr, avs)
 	return []any{
-		alPut(alPut(regs2, 12, xctHpAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(alPut(regs2, 12, xctHpEntryAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
 		[]any{nil, nil, nil},
 		map[any]any{},
 		map[any]any{},

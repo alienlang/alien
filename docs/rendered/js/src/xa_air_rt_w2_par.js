@@ -2402,7 +2402,7 @@ function xaAirRtW2pActorPart02() {
                         [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16n]],
                         0n
                       ],
-                      [sym("ret"), -1n]
+                      [sym("ret"), -3n]
                     ]
                   ]
                 ]
@@ -2504,7 +2504,7 @@ function xaAirRtW2pActorPart02() {
                           [sym("call"), "rt_w1s_fut_weak_reg_tc", sym("dst_tc"), sym("dst"), sym("pend2"), 0n],
                           0n
                         ],
-                        [sym("ret"), -1n],
+                        [sym("ret"), -3n],
                         [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pend2"), 56n]], 0n, 1n]
                       ]
                     ]
@@ -2611,7 +2611,7 @@ function xaAirRtW2pActorPart03() {
           [
             sym("if"),
             [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]],
-            [sym("ret"), [null], -1n, 0n, 0n]
+            [sym("ret"), [null], -3n, 0n, 0n]
           ],
           [
             sym("let*"),
@@ -2643,11 +2643,11 @@ function xaAirRtW2pActorPart03() {
               ],
               [
                 sym("if"),
-                [sym("=="), sym("ncw"), -1n],
+                [sym("or"), [sym("=="), sym("ncw"), -1n], [sym("=="), sym("ncw"), -3n]],
                 [
                   sym("progn"),
                   [sym("sys-void"), sym("munmap"), sym("m"), sym("tot_map")],
-                  [sym("ret"), [null], -1n, 0n, 0n]
+                  [sym("ret"), [null], sym("ncw"), 0n, 0n]
                 ]
               ],
               [
@@ -2747,11 +2747,11 @@ function xaAirRtW2pActorPart03() {
                           ],
                           [
                             sym("if"),
-                            [sym("=="), sym("nv"), -1n],
+                            [sym("or"), [sym("=="), sym("nv"), -1n], [sym("=="), sym("nv"), -3n]],
                             [
                               sym("progn"),
                               [sym("sys-void"), sym("munmap"), sym("m"), sym("tot_map")],
-                              [sym("ret"), [null], -1n, 0n, 0n]
+                              [sym("ret"), [null], sym("nv"), 0n, 0n]
                             ]
                           ],
                           [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n, sym("nv")]
@@ -3289,7 +3289,12 @@ function xaAirRtW2pSpawnApplePiece() {
               ],
               [sym("sys-void"), sym("munmap"), sym("tc"), 131072n],
               [sym("call-void"), "rt_w2p_msg_free", sym("amsg")],
-              [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]],
+              [
+                sym("if"),
+                [sym("=="), sym("cap_b"), -3n],
+                [sym("call-void"), "rt_gc_oom"],
+                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]]
+              ],
               [sym("ret"), [null]]
             ]
           ],
@@ -3532,7 +3537,12 @@ function xaAirRtW2pSpawnPortablePiece() {
                 [sym("sys-void"), sym("munmap"), sym("tc"), 131072n],
                 [sym("sys-void"), sym("munmap"), sym("stk"), 2097152n],
                 [sym("call-void"), "rt_w2p_msg_free", sym("amsg")],
-                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]],
+                [
+                  sym("if"),
+                  [sym("=="), sym("cap_b"), -3n],
+                  [sym("call-void"), "rt_gc_oom"],
+                  [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]]
+                ],
                 [sym("ret"), [null]]
               ]
             ],

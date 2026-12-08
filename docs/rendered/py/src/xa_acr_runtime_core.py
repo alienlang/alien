@@ -6599,7 +6599,7 @@ def xa_acr_rt_core_cap_copy():
                                         [
                                             sym("if"),
                                             [sym("=="), [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16]], 0],
-                                            [sym("ret"), -1]
+                                            [sym("ret"), -3]
                                         ]
                                     ]
                                 ]
@@ -6732,7 +6732,7 @@ def xa_acr_rt_core_cap_copy():
                                             [
                                                 sym("if"),
                                                 [sym("=="), [sym("call"), "rt_w1s_fut_weak_reg_tc", sym("dst_tc"), sym("dst"), sym("pend2"), 0], 0],
-                                                [sym("ret"), -1],
+                                                [sym("ret"), -3],
                                                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pend2"), 56]], 0, 1]
                                             ]
                                         ]
@@ -6836,11 +6836,11 @@ def xa_acr_rt_core_cap_copy():
                             ],
                             [
                                 sym("if"),
-                                [sym("=="), sym("ncw"), -1],
+                                [sym("or"), [sym("=="), sym("ncw"), -1], [sym("=="), sym("ncw"), -3]],
                                 [
                                     sym("progn"),
                                     [sym("call-void"), "rt_acr_cap_release", sym("blk"), sym("pgz")],
-                                    [sym("ret"), [None], -1, 0, 0]
+                                    [sym("ret"), [None], sym("ncw"), 0, 0]
                                 ]
                             ],
                             [sym("if"), [sym("=="), sym("ncw"), -2], [sym("set!"), sym("ovf"), 1]],
@@ -6946,11 +6946,11 @@ def xa_acr_rt_core_cap_copy():
                                                     ],
                                                     [
                                                         sym("if"),
-                                                        [sym("=="), sym("nv"), -1],
+                                                        [sym("or"), [sym("=="), sym("nv"), -1], [sym("=="), sym("nv"), -3]],
                                                         [
                                                             sym("progn"),
                                                             [sym("call-void"), "rt_acr_cap_release", sym("blk"), sym("pgz")],
-                                                            [sym("ret"), [None], -1, 0, 0]
+                                                            [sym("ret"), [None], sym("nv"), 0, 0]
                                                         ]
                                                     ],
                                                     [
