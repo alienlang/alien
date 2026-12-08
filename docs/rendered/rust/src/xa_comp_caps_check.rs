@@ -1523,7 +1523,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                     let uhit = xa_uq_utbl_get(hn, utbl);
                     let pu = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { head(tail(uhit)) });
                     let ru = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { tail(tail(uhit)) });
-                    let bs = xa_bor_collect_lent(args, pu, env, None);
+                    let bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), None), pu, env, None);
                     let k1 = cons(vec![sym("ret-fn"), ru], kstk);
                     xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (if bs.is_none() { k1 } else { cons(vec![sym("chk-borrows"), bs], k1) }), state)
                 } else {

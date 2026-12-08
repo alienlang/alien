@@ -1863,7 +1863,8 @@ def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
                     al_eq(ik, sym("str")) or
                     al_eq(ik, sym("float")) or
                     al_eq(ik, sym("sym")) or
-                    al_truthy(xal_t12_symset_kind_p(ik)))):
+                    al_truthy(xal_t12_symset_kind_p(ik)) or
+                    al_truthy(xal_t21a_nt_opt_inner_p(ik, smap)))):
                 return [sym("opt"), ik]
             else:
                 return None

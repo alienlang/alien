@@ -1995,7 +1995,7 @@ function xaeT18bSupersObjSafeReason(sups: unknown, smap: unknown, seen: unknown)
 export function xaeT18bChkObjectSafe(tname: string, smap: unknown): boolean {
   const trec = xaeLookupTrait(tname, smap);
   if ((trec === null)) {
-    return xaeRaise(("Type error: unknown trait " + tname + " in dyn type"));
+    return xaeRaise(("Type error: unknown trait " + tname + " in a dyn type"));
   } else {
     const reason = xaeT18bObjSafeReason(tname, smap, new Map());
     if ((reason === null)) {
@@ -3416,6 +3416,11 @@ function xaeT18bAuditPackDyn(args: unknown, env: unknown, tpset: unknown, effset
     const tname = al_at(sp, 0n);
     const eargs = al_at(sp, 1n);
     const abinds = al_at(sp, 2n);
+    const _kt = (
+      (xaeLookupTrait(tname, smap) === null)
+        ? xaeRaise(("Type error: unknown trait " + tname + " in a dyn type"))
+        : true
+    );
     const _vd = xaeT18bValidateDynType([spec], smap, tpset, effset);
     const _ea = xaeT18bAuditExpr(head(tail(args)), env, tpset, effset, cns, wcons, ctx);
     const cty0 = xaeT18bInferTy(head(tail(args)), env, tpset, ctx);
@@ -3704,7 +3709,10 @@ function xaeT18bAuditIfmatch(h: string, args: unknown, env: unknown, tpset: unkn
   }
 }
 
-/** Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`. */
+/**
+ * Walks one expression checking `(pack-dyn ...)`, forged `|__struct_ dyn:...|` tags (quoted or quasiquoted data
+ * included, as the compiler's `xa-trdyn-chk-forge`), opacity, `:where` calls, nested `(dyn ...)` and quasiquote holes.
+ */
 // local
 function xaeT18bAuditExpr(e: unknown, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): boolean {
   if (vecp(e)) {
@@ -3723,7 +3731,13 @@ function xaeT18bAuditExpr(e: unknown, env: unknown, tpset: unknown, effset: unkn
     } else {
       const h = stringDowncase(al_str(hd));
       if ((al_equal(h, "quote") || al_equal(h, "quasiquote"))) {
-        return true;
+        if (al_truthy(xaeT18bHasForgedDynP(args))) {
+          return xaeRaise("Type error: dyn values are built only by pack-dyn");
+        } else if (al_equal(h, "quasiquote")) {
+          return xaeT18bAuditExprs(xaeT12QqCode(e), env, tpset, effset, cns, wcons, ctx);
+        } else {
+          return true;
+        }
       } else if (al_equal(h, "__xa_vec_lit")) {
         if (al_truthy(xaeT18bHasForgedDynP(args))) {
           return xaeRaise("Type error: dyn values are built only by pack-dyn");

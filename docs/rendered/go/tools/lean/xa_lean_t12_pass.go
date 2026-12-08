@@ -483,6 +483,22 @@ func xalT12RwType(ty any, subject any, amap map[any]any, tmap any, srefs map[any
 		}
 	} else if (!(xalT12StructInvariant(ty, subject, srefs) == nil)) {
 		return []any{alSym("ok"), ty, xalT12StructInvariant(ty, subject, srefs)}
+	} else if (pairp(ty) &&
+		alTruthy(xalProperListP(ty)) &&
+		(xalProperListLen(ty) == 2) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "?") &&
+		(!(xalT12StructInvariant(alHead(alTail(ty)), subject, srefs) == nil))) {
+		return []any{
+			alSym("ok"),
+			ty,
+			[]any{
+				alSym("if"),
+				[]any{alSym("null"), subject},
+				true,
+				xalT12StructInvariant(alHead(alTail(ty)), subject, srefs),
+			},
+		}
 	} else {
 		cr := xalT18RwContainer(ty, subject, amap, tmap)
 		if alEq(alAt(cr, 0), alSym("none")) {
