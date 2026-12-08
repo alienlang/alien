@@ -483,7 +483,7 @@
   (cond
     ((and (not is-amp) intarg) (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
     ((and is-amp intarg) (xae-raise (cat "Type error: unknown type &" tail)))
-    ((not (xae-t21a-bang-nt-ok-p tail smap)) (xae-t21a-raise-bad-qual is-amp tail smap))
+    ((not (xae-t21a-qual-nt-ok-p is-amp tail smap)) (xae-t21a-raise-bad-qual is-amp tail smap))
     (t
      (let ((ar (xae-lookup-tdecl-arity tail smap)))
        (if (and (not (null ar)) (fx= ar 0))
@@ -496,7 +496,7 @@
   (cond
     ((and (not is-amp) intarg) (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
     ((and is-amp intarg) (xae-raise (cat "Type error: unknown parameterized type &" tail)))
-    ((not (xae-t21a-bang-nt-ok-p tail smap)) (xae-t21a-raise-bad-qual is-amp tail smap))
+    ((not (xae-t21a-qual-nt-ok-p is-amp tail smap)) (xae-t21a-raise-bad-qual is-amp tail smap))
     (t
      (let ((ar (xae-lookup-tdecl-arity tail smap))
            (n (xae-proper-list-len-loop args 0)))
@@ -545,6 +545,12 @@
            (or (xae-type-fbip-base-p pt) (equal pt "strbuf") (xae-str-pfx-p pt "rec:")
                (xae-str-pfx-p pt "vecn:") (xae-str-pfx-p pt "i64vn:") (xae-str-pfx-p pt "f64vn:")
                (xae-str-pfx-p pt "f32vn:") (xae-str-pfx-p pt "i32vn:") (xae-str-pfx-p pt "u8vn:"))))))
+
+;; True when `!N` (an affine container base) or `&N` (any container base with a borrowed form, affine or plain)
+;; is admissible for newtype `s`, matching the compiler's messages 14 and 15.
+(def xae-t21a-qual-nt-ok-p ((is-amp bool) (s str) smap) -> bool
+  (and (xae-t21a-bang-nt-ok-p s smap)
+       (or is-amp (not (null (get-or smap (sym (cat "__nt_affine:" s)) nil))))))
 
 ;; True when lowercase name `low` is a declared newtype in `smap`.
 (def xae-t21a-is-newtype-p ((low str) smap) -> bool
