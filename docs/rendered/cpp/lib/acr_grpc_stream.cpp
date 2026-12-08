@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 115 fns, 21 structs | 67 effectful]
+// [Alien pure view (cpp) | 117 fns, 21 structs | 69 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -933,6 +933,8 @@ struct GcStream;
 struct GcConn;
 struct GcPass;
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> gc_map_pairs(std::unordered_map<std::string, std::string> m, std::vector<std::string> ks, std::vector<std::pair<std::string, std::string>> acc);
+[[nodiscard]] bool gc_flush(GcConn st);
+[[nodiscard]] GcConn gc_shutdown(GcConn st, std::string detail);
 
 /// Canonical upper-case name of a gRPC status code, or "CODE_<n>" for codes outside 0..16.
 [[nodiscard]] std::string grpc_status_name_impl(int64_t code) {
@@ -2295,9 +2297,19 @@ struct GcPass;
   }
 }
 
+/// Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+// local
+// effects: (!io !actors !try)
+[[nodiscard]] std::optional<GcConn> gc_fatal(GcConn st, int64_t code, std::string detail) {
+  const auto st1 = gc_push(st, h2::acr_h2_frame_goaway(int64_t{0}, code, detail));
+  (void)(gc_flush(st1));
+  (void)(gc_shutdown(st1, detail));
+  return std::nullopt;
+}
+
 /// Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
 // local
-// effects: (!actors !try)
+// effects: (!io !actors !try)
 [[nodiscard]] std::optional<GcConn> gc_finish_headers(GcConn st, int64_t sid, std::string block, bool es) {
   (void)(gc::gs_hpack_decode(
     st.dec,
@@ -2309,7 +2321,7 @@ struct GcPass;
     nullptr
   ));
   if (false) {
-    return std::nullopt;
+    return gc_fatal(st, int64_t{9}, detail);
   }
   if (false) {
     const auto st1 = gcconn_with_dec(st, dec1);
@@ -2323,7 +2335,17 @@ struct GcPass;
         const auto hst = al_head(pr);
         const auto hdrs = gc::md_decode(al_tail(pr));
         if ((hst >= int64_t{100}) && (hst < int64_t{200})) {
-          return st1;
+          if (es) {
+            return gc_complete_stream(
+              gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+              sid,
+              int64_t{13},
+              "END_STREAM on informational response",
+              {}
+            );
+          } else {
+            return st1;
+          }
         } else if (es) {
           const auto st_msg = gc_resolve_status(hst, hdrs, {}, true);
           const auto s1 = gcstream_with_headers(
@@ -2341,6 +2363,14 @@ struct GcPass;
             )
           );
         }
+      } else if (!es) {
+        return gc_complete_stream(
+          gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+          sid,
+          int64_t{13},
+          "trailers without END_STREAM",
+          {}
+        );
       } else {
         const auto pr = gc_parse_resp_hdrs(pairs, int64_t{0}, {});
         const auto trl = gc::md_decode(al_tail(pr));
@@ -2372,7 +2402,7 @@ struct GcPass;
 
 /// Handle an incoming DATA frame on client stream sid.
 // local
-// effects: (!actors !try)
+// effects: (!io !actors !try)
 [[nodiscard]] std::optional<GcConn> gc_on_data(GcConn st, h2::H2frame frame) {
   const auto sid = h2::h2frame_stream_id(frame);
   const auto flags = h2::h2frame_flags(frame);
@@ -2381,7 +2411,7 @@ struct GcPass;
   const auto es = (!((flags & int64_t{1}) == int64_t{0}));
   const auto cwin = al_fx_sub(st.conn_recv_win, n);
   if (cwin < int64_t{0}) {
-    return std::nullopt;
+    return gc_fatal(st, int64_t{3}, "connection receive window exceeded");
   } else {
     const auto st0 = gc_credit_conn(gcconn_with_conn_recv_win(st, cwin), n);
     const auto ss = st0.streams;
@@ -2390,7 +2420,15 @@ struct GcPass;
     } else {
       const auto s = al_get(ss, sid);
       const auto swin = al_fx_sub(s.recv_win, n);
-      if (swin < int64_t{0}) {
+      if (!al_truthy(s.headers_done)) {
+        return gc_complete_stream(
+          gc_push(st0, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+          sid,
+          int64_t{13},
+          "DATA before response HEADERS",
+          {}
+        );
+      } else if (swin < int64_t{0}) {
         return gc_complete_stream(
           gc_push(st0, h2::acr_h2_frame_rst_stream(sid, int64_t{3})),
           sid,
@@ -2441,27 +2479,33 @@ struct GcPass;
   }
 }
 
-/// Adjust every active stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
+/// Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2).
 // local
-[[nodiscard]] std::unordered_map<int64_t, GcStream> gc_adjust_wins(std::unordered_map<int64_t, GcStream> ss, std::vector<int64_t> ks, int64_t delta) {
+[[nodiscard]] std::pair<std::unordered_map<int64_t, GcStream>, bool> gc_adjust_wins(std::unordered_map<int64_t, GcStream> ss, std::vector<int64_t> ks, int64_t delta, bool over) {
   if (al_list_empty(ks)) {
-    return ss;
+    return std::pair<std::unordered_map<int64_t, GcStream>, bool>{ss, over};
   } else {
     const auto sid = al_head(ks);
     const auto s = al_get(ss, sid);
-    return gc_adjust_wins(
-      al_put(ss, sid, gcstream_with_send_win(s, al_fx_add(s.send_win, delta))),
-      al_tail(ks),
-      delta
-    );
+    if (al_truthy(s.done)) {
+      return gc_adjust_wins(ss, al_tail(ks), delta, over);
+    } else {
+      const auto nw = al_fx_add(s.send_win, delta);
+      return gc_adjust_wins(
+        al_put(ss, sid, gcstream_with_send_win(s, nw)),
+        al_tail(ks),
+        delta,
+        (over || (nw > int64_t{2147483647}))
+      );
+    }
   }
 }
 
-/// Apply peer SETTINGS entries from off.
+/// Apply and validate peer SETTINGS entries from off (RFC 9113 Section 6.5.2), returning (cons err-code st).
 // local
-[[nodiscard]] GcConn gc_settings_loop(GcConn st, std::string p, int64_t off) {
+[[nodiscard]] std::pair<int64_t, GcConn> gc_settings_loop(GcConn st, std::string p, int64_t off) {
   if (off >= al_len(p)) {
-    return st;
+    return std::pair<int64_t, GcConn>{int64_t{0}, st};
   } else {
     const auto id = gc::rd_u16(p, off);
     const auto v = gc::rd_u32(p, al_fx_add(off, int64_t{2}));
@@ -2472,23 +2516,82 @@ struct GcPass;
         p,
         next
       );
+    } else if ((id == int64_t{2}) && (!(v == int64_t{0}))) {
+      return std::pair<int64_t, GcConn>{int64_t{1}, st};
     } else if (id == int64_t{3}) {
       return gc_settings_loop(gcconn_with_peer_max_streams(st, v), p, next);
     } else if (id == int64_t{4}) {
-      const auto delta = al_fx_sub(v, st.peer_init_win);
-      return gc_settings_loop(
-        gcconn_with_peer_init_win(
-          gcconn_with_streams(st, gc_adjust_wins(st.streams, al_map_keys(st.streams), delta)),
-          v
-        ),
-        p,
-        next
-      );
-    } else if ((id == int64_t{5}) && (v >= int64_t{16384}) && (v <= int64_t{16777215})) {
-      return gc_settings_loop(gcconn_with_peer_max_frame(st, v), p, next);
+      if (v > int64_t{2147483647}) {
+        return std::pair<int64_t, GcConn>{int64_t{3}, st};
+      } else {
+        const auto delta = al_fx_sub(v, st.peer_init_win);
+        const auto ss = st.streams;
+        const auto adj = gc_adjust_wins(ss, al_map_keys(ss), delta, false);
+        if (al_truthy(al_tail(adj))) {
+          return std::pair<int64_t, GcConn>{int64_t{3}, st};
+        } else {
+          return gc_settings_loop(
+            gcconn_with_peer_init_win(gcconn_with_streams(st, al_head(adj)), v),
+            p,
+            next
+          );
+        }
+      }
+    } else if (id == int64_t{5}) {
+      if ((v < int64_t{16384}) || (v > int64_t{16777215})) {
+        return std::pair<int64_t, GcConn>{int64_t{1}, st};
+      } else {
+        return gc_settings_loop(gcconn_with_peer_max_frame(st, v), p, next);
+      }
     } else {
       return gc_settings_loop(st, p, next);
     }
+  }
+}
+
+/// Handle WINDOW_UPDATE enforcing RFC 9113 Section 6.9.1 zero-increment and 2^31 - 1 overflow rules.
+// local
+// effects: (!io !actors !try)
+[[nodiscard]] std::optional<GcConn> gc_on_window_update(GcConn st, int64_t sid, int64_t inc) {
+  if ((inc == int64_t{0}) && (sid == int64_t{0})) {
+    return gc_fatal(st, int64_t{1}, "zero connection WINDOW_UPDATE");
+  } else if (inc == int64_t{0}) {
+    if (al_has(st.streams, sid)) {
+      return gc_complete_stream(
+        gc_push(st, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+        sid,
+        int64_t{13},
+        "zero stream WINDOW_UPDATE",
+        {}
+      );
+    } else if ((sid >= st.next_sid) || ((sid & int64_t{1}) == int64_t{0})) {
+      return gc_fatal(st, int64_t{1}, "zero WINDOW_UPDATE on idle stream");
+    } else {
+      return gc_push(st, h2::acr_h2_frame_rst_stream(sid, int64_t{1}));
+    }
+  } else if (sid == int64_t{0}) {
+    const auto nw = al_fx_add(st.conn_send_win, inc);
+    if (nw > int64_t{2147483647}) {
+      return gc_fatal(st, int64_t{3}, "connection window overflow");
+    } else {
+      return gc_drain(gcconn_with_conn_send_win(st, nw));
+    }
+  } else if (al_has(st.streams, sid)) {
+    const auto s = al_get(st.streams, sid);
+    const auto nw = al_fx_add(s.send_win, inc);
+    if (nw > int64_t{2147483647}) {
+      return gc_complete_stream(
+        gc_push(st, h2::acr_h2_frame_rst_stream(sid, int64_t{3})),
+        sid,
+        int64_t{13},
+        "stream send window overflow",
+        {}
+      );
+    } else {
+      return gc_drain(gc_put(st, sid, gcstream_with_send_win(s, nw)));
+    }
+  } else {
+    return st;
   }
 }
 
@@ -2512,7 +2615,7 @@ struct GcPass;
 
 /// Dispatch one incoming HTTP/2 frame on the streaming client connection.
 // local
-// effects: (!actors !try)
+// effects: (!io !actors !try)
 [[nodiscard]] std::optional<GcConn> gc_on_frame(GcConn st, h2::H2frame frame) {
   const auto ftype = h2::h2frame_ftype(frame);
   const auto flags = h2::h2frame_flags(frame);
@@ -2520,11 +2623,11 @@ struct GcPass;
   const auto payload = h2::h2frame_payload(frame);
   if (!(st.cont_sid == int64_t{0})) {
     if ((!(ftype == int64_t{9})) || (!(sid == st.cont_sid))) {
-      return std::nullopt;
+      return gc_fatal(st, int64_t{1}, "expected CONTINUATION");
     } else {
       const auto chunks = al_cons(payload, st.cont_chunks);
       if ((al_len(chunks) > int64_t{64}) || (gc::chunks_len(chunks, int64_t{0}) > int64_t{262144})) {
-        return std::nullopt;
+        return gc_fatal(st, int64_t{11}, "header block too large");
       } else if ((flags & int64_t{4}) == int64_t{0}) {
         return gcconn_with_cont_chunks(st, chunks);
       } else {
@@ -2576,7 +2679,12 @@ struct GcPass;
     if (!((flags & int64_t{1}) == int64_t{0})) {
       return st;
     } else {
-      return gc_drain(gc_push(gc_settings_loop(st, payload, int64_t{0}), h2::acr_h2_frame_settings_ack()));
+      const auto r = gc_settings_loop(st, payload, int64_t{0});
+      if (al_head(r) == int64_t{0}) {
+        return gc_drain(gc_push(al_tail(r), h2::acr_h2_frame_settings_ack()));
+      } else {
+        return gc_fatal(st, al_head(r), "invalid SETTINGS");
+      }
     }
   } else if (ftype == int64_t{6}) {
     if ((flags & int64_t{1}) == int64_t{0}) {
@@ -2595,17 +2703,9 @@ struct GcPass;
       al_cat("connection GOAWAY (HTTP/2 error ", al_str(ecode), ")")
     );
   } else if (ftype == int64_t{8}) {
-    const auto inc = (gc::rd_u32(payload, int64_t{0}) & int64_t{2147483647});
-    if (inc == int64_t{0}) {
-      return st;
-    } else if (sid == int64_t{0}) {
-      return gc_drain(gcconn_with_conn_send_win(st, al_fx_add(st.conn_send_win, inc)));
-    } else if (al_has(st.streams, sid)) {
-      const auto s = al_get(st.streams, sid);
-      return gc_drain(gc_put(st, sid, gcstream_with_send_win(s, al_fx_add(s.send_win, inc))));
-    } else {
-      return st;
-    }
+    return gc_on_window_update(st, sid, (gc::rd_u32(payload, int64_t{0}) & int64_t{2147483647}));
+  } else if (ftype == int64_t{9}) {
+    return gc_fatal(st, int64_t{1}, "unexpected CONTINUATION");
   } else {
     return st;
   }
@@ -2741,7 +2841,7 @@ struct GcPass;
 // local
 // effects: (!io !actors !try)
 [[nodiscard]] AlSym gc_reader_loop(h2::H2transport tr, std::string buf, AlPid<GcMsg> coord) {
-  const auto xar_m = h2::acr_h2_decode_frame(buf, int64_t{16384});
+  const auto xar_m = gs_decode_frame_impl(buf);
   if (false) {
     if (!(al_truthy(gt::grpc_send(coord, GcInFrame{frame})))) {
       return al_sym("coord-gone");
@@ -2797,13 +2897,7 @@ struct GcPass;
     if (const auto* xar_v = al_get_if<GcInFrame>(xar_m)) {
       const auto frame = xar_v->frame;
       if (al_truthy(gt::grpc_send(reader, GcReadNext{}))) {
-        const auto r = gc_on_frame(st, frame);
-        if (al_is_null(r)) {
-          (void)(gc_shutdown(st, "protocol error"));
-          return std::nullopt;
-        } else {
-          return al_narrow<std::optional<GcConn>>(r);
-        }
+        return gc_on_frame(st, frame);
       } else {
         (void)(gc_shutdown(st, "reader unavailable"));
         return std::nullopt;
