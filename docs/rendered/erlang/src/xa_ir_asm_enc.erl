@@ -211,7 +211,8 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 3;
             false -> 2
         end;
-        _ -> 3
+        AlCase_29 when AlCase_29 =:= 1; AlCase_29 =:= 22; AlCase_29 =:= 23; AlCase_29 =:= 24; AlCase_29 =:= 25; AlCase_29 =:= 26; AlCase_29 =:= 27; AlCase_29 =:= 28; AlCase_29 =:= 29; AlCase_29 =:= 30; AlCase_29 =:= 55; AlCase_29 =:= 56; AlCase_29 =:= 57; AlCase_29 =:= 58; AlCase_29 =:= 61; AlCase_29 =:= 62; AlCase_29 =:= 63; AlCase_29 =:= 64; AlCase_29 =:= 65; AlCase_29 =:= 66; AlCase_29 =:= 67; AlCase_29 =:= 182 -> 3;
+        _ -> xa_x64_mir_unknown_err(al_car(Ins))
     end.
 
 %% Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
@@ -485,7 +486,8 @@ xa_enc_inst_raw_low(Ins, Vaddr, Lbls, Acc) ->
         77 -> xa_enc_imulrri_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         78 -> xa_enc_bsf_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
         79 -> xa_enc_pfx_rexw_xr_raw(102, 110, al_nth(1, Ins), al_nth(2, Ins), Acc);
-        _ -> xa_enc_unary_raw(Op, al_nth(1, Ins), Acc)
+        AlCase_4 when AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 63; AlCase_4 =:= 64; AlCase_4 =:= 65; AlCase_4 =:= 66 -> xa_enc_unary_raw(Op, al_nth(1, Ins), Acc);
+        _ -> xa_x64_mir_unknown_err(Op)
     end.
 
 %% Encodes mid opcodes (GS, locks, SSE2 scalar, VEX and indexed ops) into packed byte chunks.
@@ -552,7 +554,7 @@ xa_enc_inst_raw_mid(Ins, Vaddr, Lbls, Acc) ->
         127 -> xa_enc_vex_ymem_pp_raw(1, 2, 111, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         128 -> xa_enc_vex_ymem_pp_raw(1, 2, 127, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         129 -> xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
-        _ -> xa_enc_unary_raw(Op, al_nth(1, Ins), Acc)
+        _ -> xa_x64_mir_unknown_err(Op)
     end.
 
 %% Encodes high opcodes (32-bit, AVX, SHA-NI and GS-base ops) into packed byte chunks.
@@ -696,7 +698,7 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
             al_nth(4, Ins),
             Acc
         );
-        _ -> xa_enc_unary_raw(Op, al_nth(1, Ins), Acc)
+        _ -> xa_x64_mir_unknown_err(Op)
     end.
 
 %% Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).

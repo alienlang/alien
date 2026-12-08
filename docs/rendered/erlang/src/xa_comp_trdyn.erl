@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_plain_trait_p/1, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_qq_form_p/1, xa_trdyn_qq_holes/2, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_rw_qq/3, xa_trdyn_rw_qq_elems/4, xa_trdyn_rw_qq1/3, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/3, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
+-export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_plain_trait_p/1, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_qq_form_p/1, xa_trdyn_qq_holes/2, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_rw_qq/3, xa_trdyn_rw_qq_elems/4, xa_trdyn_rw_qq1/3, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/4, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
 
 %% Tests whether a lowercase name is one of the two Wave-T18 dyn names a definition, macro or type may not take.
 xa_trdyn_reserved_name_p(Nm) ->
@@ -1170,9 +1170,16 @@ xa_trdyn_proj_bind(Aname, C, Ctx) ->
         false -> al_cons(Aname, Nt)
     end.
 
-%% Name of the thunk serving one slot of a pack of receiver type `c`.
-xa_trdyn_thunk_name(Tlow, Comp, M) ->
-    ("__xat_dyn_" ++ (xa_tr_zenc(Tlow) ++ ("_" ++ (xa_tr_zenc(Comp) ++ ("_" ++ xa_tr_zenc(xa_tr_base_name(M))))))).
+%% Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+%% The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+%% `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+%% `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+xa_trdyn_thunk_name(Nm, Tlow, Comp, M) ->
+    Tail = (xa_tr_zenc(Tlow) ++ ("_" ++ (xa_tr_zenc(Comp) ++ ("_" ++ xa_tr_zenc(xa_tr_base_name(M)))))),
+    case (Nm =:= xa_trdyn_nom_name(Tlow, nil)) of
+        true -> ("__xat_dyn_" ++ Tail);
+        false -> ("__xat_dyn__" ++ (xa_tr_zenc(al_sub(Nm, 5, al_len(Nm))) ++ ("_" ++ Tail)))
+    end.
 
 %% Typed thunk parameters `((p1 A1) ...)`.
 xa_trdyn_thunk_ps(Tys, I, Acc) ->
@@ -1186,12 +1193,12 @@ xa_trdyn_thunk_ps(Tys, I, Acc) ->
             )
     end.
 
-%% Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-%% method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+%% Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+%% the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 %% receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
 xa_trdyn_thunk(Ent, C, Dt, Nm, Binds, Ctx, St) ->
     Comp = xa_trmp_tuple_comp([C], nil),
-    Name = xa_trdyn_thunk_name(al_car(Ent), Comp, al_nth(0, al_cdr(Ent))),
+    Name = xa_trdyn_thunk_name(Nm, al_car(Ent), Comp, al_nth(0, al_cdr(Ent))),
     Key = ("dth:" ++ Name),
     case al_truthy(xa_sb_has_p(Key, al_nth(0, St))) of
         true -> al_cons(Name, St);

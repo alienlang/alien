@@ -959,9 +959,16 @@ def xa_trdyn_proj_bind(aname, c, ctx):
     else:
         return cons(aname, nt)
 
-# Name of the thunk serving one slot of a pack of receiver type `c`.
-def xa_trdyn_thunk_name(tlow, comp, m):
-    return ("__xat_dyn_" + (xa_tr_zenc(tlow) + ("_" + (xa_tr_zenc(comp) + ("_" + xa_tr_zenc(xa_tr_base_name(m)))))))
+# Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+# The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+# `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+# `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+def xa_trdyn_thunk_name(nm, tlow, comp, m):
+    tail_2 = (xa_tr_zenc(tlow) + ("_" + (xa_tr_zenc(comp) + ("_" + xa_tr_zenc(xa_tr_base_name(m))))))
+    if al_equal(nm, xa_trdyn_nom_name(tlow, None)):
+        return ("__xat_dyn_" + tail_2)
+    else:
+        return ("__xat_dyn__" + (xa_tr_zenc(al_sub(nm, 5, al_len(nm))) + ("_" + tail_2)))
 
 # Typed thunk parameters `((p1 A1) ...)`.
 def xa_trdyn_thunk_ps(tys, i, acc):
@@ -970,12 +977,12 @@ def xa_trdyn_thunk_ps(tys, i, acc):
     else:
         return xa_trdyn_thunk_ps(tail(tys), (i + 1), cons([string_to_symbol(("__xa_dyn_p" + str(i))), head(tys)], acc))
 
-# Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-# method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+# Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+# the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 # receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
 def xa_trdyn_thunk(ent, c, dt, nm, binds, ctx, st):
     comp = xa_trmp_tuple_comp([c], None)
-    name = xa_trdyn_thunk_name(head(ent), comp, nth(0, tail(ent)))
+    name = xa_trdyn_thunk_name(nm, head(ent), comp, nth(0, tail(ent)))
     key = ("dth:" + name)
     if al_truthy(xa_sb_has_p(key, nth(0, st))):
         return cons(name, st)

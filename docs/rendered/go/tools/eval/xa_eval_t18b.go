@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 227 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2208,18 +2208,25 @@ func xaeT18bObjSafeReason(tname string, smap any, seen any) any {
 	} else if alHas(seen, tname) {
 		return nil
 	} else {
-		tps := xaeT15TrecTps(trec)
-		ntps := xaeProperListLenLoop(tps, 0)
-		if (!(ntps == 1)) {
-			return alCat("it has ", alStr(ntps), " type parameters (dyn needs exactly one)")
+		own := xaeT18bOwnSafeReason(trec, smap)
+		if (!(own == nil)) {
+			return own
 		} else {
-			merr := xaeT18bMethodsObjSafeReason(alAt(trec, 2), alHead(tps), smap)
-			if (!(merr == nil)) {
-				return merr
-			} else {
-				return xaeT18bSupersObjSafeReason(alAt(trec, 3), smap, alPut(seen, tname, true))
-			}
+			return xaeT18bSupersObjSafeReason(alAt(trec, 3), smap, alPut(seen, tname, true))
 		}
+	}
+}
+
+// Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+// nowhere else), or nil when it passes them.
+// local
+func xaeT18bOwnSafeReason(trec any, smap any) any {
+	tps := xaeT15TrecTps(trec)
+	ntps := xaeProperListLenLoop(tps, 0)
+	if (!(ntps == 1)) {
+		return alCat("it has ", alStr(ntps), " type parameters (dyn needs exactly one)")
+	} else {
+		return xaeT18bMethodsObjSafeReason(alAt(trec, 2), alHead(tps), smap)
 	}
 }
 
@@ -2251,17 +2258,26 @@ func xaeT18bMethodsObjSafeReason(ms any, tp string, smap any) any {
 	}
 }
 
-// Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+// Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+// de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 // local
 func xaeT18bSupersObjSafeReason(sups any, smap any, seen any) any {
 	if (!pairp(sups)) {
 		return nil
 	} else {
 		s := alHead(sups)
-		if (!(xaeT18bObjSafeReason(s, smap, seen) == nil)) {
+		trec := xaeLookupTrait(s, smap)
+		if alHas(seen, s) {
+			return xaeT18bSupersObjSafeReason(alTail(sups), smap, seen)
+		} else if (pairp(xaeT18bTraitEps(s, smap)) ||
+			(alTruthy(trec) && (!(xaeT18bOwnSafeReason(trec, smap) == nil)))) {
 			return alCat("supertrait ", s, " is not object safe")
 		} else {
-			return xaeT18bSupersObjSafeReason(alTail(sups), smap, seen)
+			return xaeT18bSupersObjSafeReason(
+				append(alTail(sups), func() any { if (trec == nil) { return nil }; return alAt(trec, 3) }()),
+				smap,
+				alPut(seen, s, true),
+			)
 		}
 	}
 }

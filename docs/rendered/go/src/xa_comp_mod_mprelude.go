@@ -3707,7 +3707,46 @@ func xaW13StBeChecks(bad any) any {
 			return alCons(alSym("mir-reject"), b2)
 		}
 	}()
-	return xaW13StHookChecks(xaW13StLayoutChecks(b3))
+	b4 := func() any {
+		if (alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaInstSize([]any{227, 0, 1}, 0)
+				},
+				"Unknown x86-64 MIR opcode: 227",
+			)) &&
+			alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaEncInstRaw([]any{227, 0, 1, 0}, 0, map[any]any{}, nil)
+				},
+				"Unknown x86-64 MIR opcode",
+			)) &&
+			alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaEncInstRaw([]any{146, 0, 1}, 0, map[any]any{}, nil)
+				},
+				"Unknown x86-64 MIR opcode",
+			)) &&
+			alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaEncInstRaw([]any{-1, 0}, 0, map[any]any{}, nil)
+				},
+				"Unknown x86-64 MIR opcode",
+			)) &&
+			alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaGasInst([]any{227, 0, 1, 2})
+				},
+				"Unknown x86-64 MIR opcode",
+			)) &&
+			(xaInstSize([]any{66, 1}, 0) == 3) &&
+			(xaEncChunksLen(xaEncInstRaw([]any{66, 1}, 0, map[any]any{}, nil), 0) == 3) &&
+			alEqual(xaGasInst([]any{37, 1, 2}), "  imul rcx, rdx\n")) {
+			return b3
+		} else {
+			return alCons(alSym("mir-unknown"), b3)
+		}
+	}()
+	return xaW13StHookChecks(xaW13StLayoutChecks(b4))
 }
 
 // Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
@@ -3901,8 +3940,8 @@ func xaW13StNils(n any, acc any) any {
 }
 
 // W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
-// reproduces today's conventions. Returns t or raises with the failing labels.
+// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+// closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
 // !caps: (!io !try)
 func xaW13ScaffoldSelftest() any {
 	bad := xaW13StBeChecks(xaW13StAirChecks(nil))

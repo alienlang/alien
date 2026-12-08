@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 226 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 227 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1944,18 +1944,25 @@ fn xae_t18b_obj_safe_reason(tname: String, smap: Val, seen: Val) -> Val {
     } else if seen.contains_key(tname) {
         None
     } else {
-        let tps = xae_t15_trec_tps(trec);
-        let ntps = xae_proper_list_len_loop(tps, 0);
-        if (!(ntps == 1)) {
-            concat("it has ", ntps.to_string(), " type parameters (dyn needs exactly one)")
+        let own = xae_t18b_own_safe_reason(trec, smap);
+        if (!own.is_none()) {
+            own
         } else {
-            let merr = xae_t18b_methods_obj_safe_reason(al_at(trec, 2), head(tps), smap);
-            if (!merr.is_none()) {
-                merr
-            } else {
-                xae_t18b_supers_obj_safe_reason(al_at(trec, 3), smap, map_put(seen, tname, true))
-            }
+            xae_t18b_supers_obj_safe_reason(al_at(trec, 3), smap, map_put(seen, tname, true))
         }
+    }
+}
+
+/// Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+/// nowhere else), or nil when it passes them.
+// local
+fn xae_t18b_own_safe_reason(trec: Val, smap: Val) -> Val {
+    let tps = xae_t15_trec_tps(trec);
+    let ntps = xae_proper_list_len_loop(tps, 0);
+    if (!(ntps == 1)) {
+        concat("it has ", ntps.to_string(), " type parameters (dyn needs exactly one)")
+    } else {
+        xae_t18b_methods_obj_safe_reason(al_at(trec, 2), head(tps), smap)
     }
 }
 
@@ -1994,17 +2001,22 @@ fn xae_t18b_methods_obj_safe_reason(ms: Val, tp: String, smap: Val) -> Val {
     }
 }
 
-/// Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+/// Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+/// de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 // local
 fn xae_t18b_supers_obj_safe_reason(sups: Val, smap: Val, seen: Val) -> Val {
     if (!pairp(sups)) {
         None
     } else {
         let s = head(sups);
-        if (!(xae_t18b_obj_safe_reason(s, smap, seen)).is_none()) {
+        let trec = xae_lookup_trait(s, smap);
+        if seen.contains_key(s) {
+            xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
+        } else if (pairp(xae_t18b_trait_eps(s, smap)) ||
+            (al_truthy(&(trec)) && (!(xae_t18b_own_safe_reason(trec, smap)).is_none()))) {
             concat("supertrait ", s, " is not object safe")
         } else {
-            xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
+            xae_t18b_supers_obj_safe_reason(append(tail(sups), (if trec.is_none() { None } else { al_at(trec, 3) })), smap, map_put(seen, s, true))
         }
     }
 }

@@ -1182,9 +1182,19 @@ function xaTrdynProjBind(aname, c, ctx) {
   }
 }
 
-/** Name of the thunk serving one slot of a pack of receiver type `c`. */
-function xaTrdynThunkName(tlow, comp, m) {
-  return ("__xat_dyn_" + (xaTrZenc(tlow) + ("_" + (xaTrZenc(comp) + ("_" + xaTrZenc(xaTrBaseName(m)))))));
+/**
+ * Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+ * The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+ * `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+ * `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+ */
+function xaTrdynThunkName(nm, tlow, comp, m) {
+  const tail_2 = (xaTrZenc(tlow) + ("_" + (xaTrZenc(comp) + ("_" + xaTrZenc(xaTrBaseName(m))))));
+  if (al_equal(nm, xaTrdynNomName(tlow, null))) {
+    return ("__xat_dyn_" + tail_2);
+  } else {
+    return ("__xat_dyn__" + (xaTrZenc(al_sub(nm, 5n, al_len(nm))) + ("_" + tail_2)));
+  }
 }
 
 /** Typed thunk parameters `((p1 A1) ...)`. */
@@ -1197,13 +1207,13 @@ function xaTrdynThunkPs(tys, i, acc) {
 }
 
 /**
- * Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
- * method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+ * Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+ * the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
  * receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
  */
 function xaTrdynThunk(ent, c, dt, nm, binds, ctx, st) {
   const comp = xaTrmpTupleComp([c], null);
-  const name = xaTrdynThunkName(head(ent), comp, nth(0n, tail(ent)));
+  const name = xaTrdynThunkName(nm, head(ent), comp, nth(0n, tail(ent)));
   const key = ("dth:" + name);
   if (al_truthy(xaSbHasP(key, nth(0n, st)))) {
     return cons(name, st);
