@@ -18,12 +18,12 @@
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` on every HW-HAL module (0-drift re-extraction,
 ;;;      parsed required theorem inventory, strict local-only imports, 100% #print axioms), then negative
 ;;;      mutations: extraction drift, a deleted headline theorem, a forbidden Std import, incompatible CLI
-;;;      flags, and three semantic root mutations (an unremapped untrusted MSI, a unit certified below
+;;;      flags, and four semantic root mutations (an unremapped untrusted MSI, a unit certified below
 ;;;      cert_from, a time downgrade, a dropped power-of-two page check) that must each break their theorem,
 ;;;      a weakened H5 that must break its statement-type obligation, a dropped witness that must fail the
 ;;;      Obl_W inventory, and a certificate row mutation that must break its manifest theorem. The 116 witness
-;;;      theorems are pinned verbatim against the comment-stripped Obligations file, and the Obl_H statement
-;;;      section by digest.
+;;;      theorems are pinned verbatim, the Obligations file by digest, and Appendix D of the design must stay
+;;;      byte-identical to lib/os_dev_access.aln.
 ;;;   6. Section 11 item 2: argument-swap mutations and 52-bit / JS safe-integer boundaries.
 
 (import str :as s)
@@ -853,6 +853,28 @@
                                                               (prof/make-devgrantspec 41 5 t 0 9 2 "vendor,phy" 4096 0 3 0 0 4096 0 0 0 14))))
                              m3 t "V9")
                   "V9 one DT selector with conflicting device classes" ok))
+         (ok (chk (rejects-p (with-parts t3 (append (prof/halprofile-parts t3)
+                                                    (list (prof/make-storepartspec 2 40 1 1 (prof/os-dev-prof-demo-media-nor) 1048576 4096 4096 512 512 0 4 0 0 0 0))))
+                             m3 t "V7")
+                  "V7 a different media id does not hide overlap on one NVMe namespace" ok))
+         (ok (chk (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 41 1 1 (prof/os-dev-prof-demo-media-nvme) 1048576 268435456 4096 512 512 3 1 0 0 0 0)))
+                             m3 t "V7")
+                  "V7 a store naming a non-BLOCK controller grant" ok))
+         (ok (chk (rejects-p (with-sensors (with-grants t3 (cons (prof/make-devgrantspec 16 1 nil 4 9 3 "VEND0009" 1 0 1 0 0 0 0 0 0 0) gs))
+                                           (list (prof/make-sensorspec 1 16 1 1 1 0)))
+                             (put m3 16 nil) t "V12")
+                  "V12 a sensor naming a non-SENSOR grant" ok))
+         (ok (chk (res/ok-p (prof/os-dev-prof-validate
+                              (with-grants t3 (append (list (car gs) (car (cdr gs)) (car (cdr (cdr gs)))
+                                                            (prof/make-devgrantspec 40 4 t 0 1 1 "" 305419896 4294967328 3 0 8192 4096 0 0 0 14))
+                                                      (cdr (cdr (cdr gs)))))
+                              m3 t))
+                  "V9 PCI-CLASS and PCI-ID selectors may both name one BDF" ok))
+         (ok (chk (rejects-p (with-grants t3 (append (list (car gs) (car (cdr gs)) (car (cdr (cdr gs)))
+                                                           (prof/make-devgrantspec 40 4 t 0 1 1 "" 4294967296 4294967328 3 0 8192 4096 0 0 0 14))
+                                                     (cdr (cdr (cdr gs)))))
+                             m3 t "V9")
+                  "V9 a PCI-ID wider than 32 bits" ok))
          (ok (chk (res/ok-p (prof/os-dev-prof-validate
                               (with-grants t3 (cons (car gs) (cons (prof/make-devgrantspec 40 2 t 2 1 0 "" 67586 4294967328 8 0 0 0 17 0 0 30) (cdr (cdr gs)))))
                               m3 t))
@@ -937,11 +959,6 @@
          (strip-lean-loop src (skip-to-nl src i n) n depth sb))
         (t (strip-lean-loop src (fx+ i 1) n depth (strbuf-push-byte! sb (byte src i))))))
 
-;; The comment-stripped statement-type section of OsDevAccessObligations.lean (Obl_H1 up to the first Obl_W).
-(def- obl-h-section ((txt str)) -> str
-  (let* ((st (strip-lean txt)) (a (string-find st "theorem Obl_H1_" 0)) (b (string-find st "theorem Obl_W_" 0)))
-    (if (and (fx>= a 0) (fx> b a)) (sub st a b) "")))
-
 ;; True iff every pinned witness theorem occurs in the comment-stripped source st (quiet).
 (def- pins-all-p ((ps (list str)) (st str)) -> bool
   (or (null ps) (and (s/contains st (car ps)) (pins-all-p (cdr ps) st))))
@@ -952,21 +969,38 @@
     ok
     (pins-loop (cdr ps) st (chk (s/contains st (car ps)) (cat "pinned witness missing or altered: " (sub (car ps) 0 60)) ok))))
 
-;; sha256 of the comment-stripped Obl_H1..Obl_H27 statement section, pinned so that weakening a theorem in both
-;; OsDevAccessSafety.lean and OsDevAccessObligations.lean together still fails.
-(def- obl-h-pin () -> str "835acfd27a848e817a5a8992bbb4ca394fa11e71e6afa36b17b953b146cc00d5")
+;; sha256 of the generated bench/verify/os/OsDevAccessObligations.lean, pinned so that no in-file text (comment,
+;; string literal or other decoy) can stand in for a weakened witness or statement obligation, and weakening a
+;; theorem in both OsDevAccessSafety.lean and OsDevAccessObligations.lean together still fails. Regenerating the
+;; file updates this pin.
+(def- obl-file-pin () -> str "76b4eabdfdf84ddae19cd90884c4ce374d57d1e294c8f5c395eab2a7d9293695")
+
+;; The fenced Appendix D source of the design document, or "" when absent.
+(def- appendix-d-source ((doc str)) -> str
+  (let* ((a (string-find doc "## Appendix D" 0))
+         (b (if (fx>= a 0) (string-find doc "```lisp\n" a) -1))
+         (c (if (fx>= b 0) (string-find doc "\n```" (fx+ b 8)) -1)))
+    (if (fx> c b) (cat (sub doc (fx+ b 8) c) "\n") "")))
 ;; Check every pinned witness theorem is present in OsDevAccessObligations.lean.
 (def- test-lean-witness-pins ((root str)) -> bool (!io !fs)
   (let* ((txt (read-file (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean")))
          (pin (car (lean-witness-pins)))
          (weak (s/replace-all txt pin (cat "/- " pin " -/\ntheorem Obl_W_chain_pos :\n    True := trivial")))
+         (sdecoy (s/replace-all txt pin (cat "private def decoy : String := \"" pin "\"\ntheorem Obl_W_chain_pos :\n    True := trivial")))
+         (doc (read-file (sh/path-join root "docs/ALIEN-OS-HW-HAL-DESIGN.md")))
+         (lib-src (read-file (sh/path-join root "lib/os_dev_access.aln")))
          (ok t)
          (ok (chk (fx= (len (lean-witness-pins)) 116) "116 pinned witness theorems" ok))
          (ok (pins-loop (lean-witness-pins) (strip-lean txt) ok))
          (ok (chk (and (s/contains txt pin) (not (pins-all-p (lean-witness-pins) (strip-lean weak))))
                   "a weakened witness hidden behind a comment decoy of its pinned text fails the pin check" ok))
-         (ok (chk (equal (cert/os-dev-cert-bytes-to-hex (sha256 (obl-h-section txt))) (obl-h-pin))
-                  "the comment-stripped Obl_H statement section matches its pinned digest" ok)))
+         (ok (chk (equal (cert/os-dev-cert-bytes-to-hex (sha256 txt)) (obl-file-pin))
+                  "OsDevAccessObligations.lean matches its pinned digest" ok))
+         (ok (chk (not (equal (cert/os-dev-cert-bytes-to-hex (sha256 sdecoy)) (obl-file-pin)))
+                  "a weakened witness behind a string-literal decoy of its pinned text fails the file digest" ok))
+         (ok (chk (equal (appendix-d-source doc) lib-src) "Appendix D of the design is byte-identical to lib/os_dev_access.aln" ok))
+         (ok (chk (not (equal (appendix-d-source (s/replace-all doc "(in-p cur 0 capacity)" "(in-p cur 1 capacity)")) lib-src))
+                  "a doc-only Appendix D drift is detected" ok)))
     ok))
 
 ;; 5. DevOutcome ABI, Root 23 projection, the trusted adapter and broker encodings (lib/os_dev.aln, Section 4.2).
@@ -977,6 +1011,7 @@
         ((equal op "dev_dma_map")
          (cond ((fx= (at args 0) 9) (vec (cat kst "+map9") t (vec 0 "" 5 0)))
                ((fx= (at args 0) 10) (vec (cat kst "+map10") t (vec 0 "" (at args 2) 0)))
+               ((fx= (at args 0) 11) (vec (cat kst "+map11") t (vec 0 "" 1 0)))
                (t (vec (cat kst "+burned") t (vec 9 "bogus")))))
         ((equal op "dev_dma_unmap") (sys/os-fail kst "ERR_RIGHTS" "slot lacks MAP"))
         ((equal op "dev_reset") (vec (cat kst "+burned+latched") t (vec 3 "ERR_DEV_FAULT" nil 0)))
@@ -1041,6 +1076,10 @@
          (ok (chk (and (equal (at r-m9 0) "k0+map9") (outcome-is-p (at r-m9 1) 3 "ERR_STATE" nil 0)
                        (equal (at r-m10 0) "k0+map10") (outcome-is-p (at r-m10 1) 0 "" 268435456 0))
                   "a DevOk IOVA must equal the requested IOVA" ok))
+         (r-m11 (od/os-dev-dma-map drv "k0" pr 11 "f11@0" 1 4096 3))
+         (ok (chk (and (equal (at r-m11 0) "k0+map11") (outcome-is-p (at r-m11 1) 3 "ERR_STATE" nil 0)
+                       (outcome-is-p (od/os-dev-commandfree-outcome nil t "bogus" nil) 2 "ERR_STATE" nil 0))
+                  "an unaligned IOVA equal to the request is refused; command-free outcomes normalize their token" ok))
          (ok (chk (and (equal (at r-lv 0) "k0+lent") (outcome-is-p (at r-lv 1) 3 "ERR_STATE" nil 0))
                   "a DevOk whose value is not the service's typed value keeps kst' as DevErrIndeterminate" ok))
          (ok (chk (and (not (od/os-dev-broker-op-ok-p (od/make-brokercap 99 7 0 0) 1))
@@ -1052,8 +1091,16 @@
                   "broker op masks and the consent rule (SET, AUTHORIZE, REBOOT, POWEROFF)" ok)))
     ok))
 
-;; Section 11 item 2: argument-swap mutations of the shared lifecycle pairs, and 52-bit / JS safe-integer
-;; boundaries (ACC_MAX_ID accepted, 2^52 and Number.MAX_SAFE_INTEGER 2^53 - 1 refused).
+;; v with positions i and j exchanged.
+(def- swap ((v (vec any)) (i i64) (j i64)) -> (vec any) (vset (vset v i (at v j)) j (at v i)))
+
+;; True iff f accepts v and rejects v with positions i and j exchanged (an asymmetric argument pair).
+(def- swap-rejected-p ((f any) (v (vec any)) (i i64) (j i64)) -> bool
+  (and (eq (apply f (v2l v)) t) (not (eq (apply f (v2l (swap v i j))) t))))
+
+;; Section 11 item 2: argument-swap mutations (exchanged pairs of asymmetric accepting tuples, and mismatched
+;; lifecycle pairs), and 52-bit / JS safe-integer boundaries (ACC_MAX_ID accepted, 2^52 and
+;; Number.MAX_SAFE_INTEGER 2^53 - 1 refused).
 (def- test-arg-swaps-and-js-ints () -> bool !io
   (let* ((L (LIFE)) (M (MAXV)) (ok t)
          (ok (chk (apply d/os-dev-lifecycle-ok (v2l L)) "lifecycle base tuple accepted" ok))
@@ -1061,6 +1108,10 @@
                            (apply d/os-dev-lifecycle-ok (v2l (vset L 7 4))) (apply d/os-dev-lifecycle-ok (v2l (vset L 9 6)))
                            (apply d/os-dev-lifecycle-ok (v2l (vset L 11 10)))))
                   "argument-swap mutations of boot, owner, generation, device and slot epochs are refused" ok))
+         (ok (chk (and (swap-rejected-p d/os-dev-blk-range-ok (w-blk) 0 1) (swap-rejected-p d/os-otp-advance-ok (w-otp) 0 1)
+                       (swap-rejected-p d/os-time-sample-ok (w-time) 1 2) (swap-rejected-p d/os-time-cert-ok (w-cert) 3 4)
+                       (swap-rejected-p d/os-wdt-client-alive (w-alive) 0 1) (swap-rejected-p d/os-flash-op-ok (w-flash) 1 2))
+                  "exchanged argument pairs are refused (Roots 7, 26, 9, 14, 18, 22)" ok))
          (ok (chk (apply d/os-dev-lifecycle-ok (v2l (vset (vset L 2 M) 3 M))) "ACC_MAX_ID boot id accepted" ok))
          (ok (chk (not (or (apply d/os-dev-lifecycle-ok (v2l (vset (vset L 2 (fx+ M 1)) 3 (fx+ M 1))))
                            (apply d/os-dev-lifecycle-ok (v2l (vset (vset L 2 9007199254740991) 3 9007199254740991)))))
