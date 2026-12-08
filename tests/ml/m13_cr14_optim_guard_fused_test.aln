@@ -6,7 +6,11 @@
 ;;;   * ml.cuda_optim_guard_fused builds under --caps none and holds zero !dyn; zero bra.uni in every kernel.
 ;;;   * Fail-closed dtype / shape / resident-handle / cast / hyperparameter / missing-kernel checks, plan-line
 ;;;     structure (tick op, launch arg counts == PTX param counts) and the run-length schedule.
-;;;   * ptxas -v: every kernel variant has 0 stack, 0 spill and 0 warnings on sm_80 / sm_86 / sm_90 / sm_100.
+;;;   * ptxas -v: every kernel variant has 0 stack, 0 spill and 0 warnings on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 /
+;;;     sm_120.
+;;;   * Launch guards: every check / update kernel traps before its first global access unless blockDim.x == 256, and
+;;;     every 16-bit tensor of a check kernel peels a 2-byte-aligned first element (element-aligned caller views are
+;;;     checked, not reported non-finite).
 ;;; Gate 2 (live CUDA daemon; [SKIP] on CPU-CI unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * 100-step guarded dense AdamW + sparse rowwise Adagrad loops (dW = X^T dY GEMM in the plan, NaN batch on
 ;;;     steps 9, 29, .., Inf batch on 19, 39, ..) on odd and aligned shapes, f32 and bf16 parameters, fused bf16
@@ -221,6 +225,204 @@
     (print "[PASS] Gate 1c: plan structure (tick, launch / PTX param parity, multi-tensor, schedule, 0 bra.uni)")
     t))
 
+;; Index of the first line of ls containing any of pats, or -1.
+(def- first-line ((ls (list str)) (pats (list str)) (i i64)) -> i64
+  (cond ((null ls) -1) ((any-sub (car ls) pats) i) (t (first-line (cdr ls) pats (fx+ i 1)))))
+
+;; True when s contains any of pats.
+(def- any-sub ((s str) (pats (list str))) -> bool
+  (cond ((null pats) nil) ((s/contains s (car pats)) t) (t (any-sub s (cdr pats)))))
+
+;; Number of lines of ls equal to l.
+(def- count-line ((ls (list str)) (l str) (acc i64)) -> i64
+  (if (null ls) acc (count-line (cdr ls) l (if (equal (car ls) l) (fx+ acc 1) acc))))
+
+;; Number of 16-bit (bf16 / f16) kinds of a check kernel.
+(def- n16 ((kinds (list sym))) -> i64
+  (cond ((null kinds) 0) ((or (eq (car kinds) 'bf16) (eq (car kinds) 'f16)) (fx+ 1 (n16 (cdr kinds)))) (t (n16 (cdr kinds)))))
+
+;; Parses a decimal or 0x-hex unsigned integer token.
+(def- parse-imm ((x str)) -> i64
+  (if (or (s/starts-with x "0x") (s/starts-with x "0X")) (parse-hex x 2 0) (s/parse-int-strict x)))
+
+;; Tail loop of parse-imm for hex digits from index i.
+(def- parse-hex ((x str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len x)) acc
+    (let* ((c (byte x i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    (t (error (cat "m13_cr14_optim_guard_fused_test: bad hex " x))))))
+      (parse-hex x (fx+ i 1) (fx+ (fx* acc 16) d)))))
+
+;; Value of operand x in mini-PTX state m (register or decimal/hex immediate).
+(def- eval-val ((m (map str i64)) (x str)) -> i64
+  (if (fx= (byte x 0) 37) (get-or m x 0) (parse-imm x)))
+
+;; 1 when b holds, else 0.
+(def- b01 ((b bool)) -> i64
+  (if b 1 0))
+
+;; Executes one instruction op with operands a on mini-PTX state m (slice params in env; elem0 is synthetic 16-bit word).
+(def- eval-op ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
+  (let* ((d (car a))
+         (x1 (cond ((null (cdr a)) 0) ((s/starts-with (nth 1 a) "[") 0) (t (eval-val m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (eval-val m (nth 2 a)))))
+    (cond
+      ((equal op "ld.param.u64")
+       (let ((p (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1))))
+         (check (cat "ogf eval param " p) (has env p))
+         (put m d (get env p))))
+      ((equal op "cvta.to.global.u64") (put m d x1))
+      ((or (equal op "mov.u32") (equal op "mov.u64") (equal op "cvt.u64.u32") (equal op "cvt.u32.u16")) (put m d x1))
+      ((equal op "ld.global.nc.b16")
+       (let* ((adr (eval-val m (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1))))
+              (oob (if (or (fx<= (get env "__len") 0) (not (fx= adr (get env "__base")))) 1 (get-or m "__oob" 0))))
+         (put (put (put m "__oob" oob) "__loads" (fx+ (get-or m "__loads" 0) 1)) d (get env "__elem0"))))
+      ((or (equal op "add.u64") (equal op "add.u32")) (put m d (fx+ x1 x2)))
+      ((or (equal op "sub.u64") (equal op "sub.u32")) (put m d (fx- x1 x2)))
+      ((equal op "mul.wide.u32") (put m d (fx* x1 x2)))
+      ((equal op "shr.u64") (put m d (fxshr x1 x2)))
+      ((or (equal op "and.b64") (equal op "and.b32") (equal op "and.pred")) (put m d (fxand x1 x2)))
+      ((or (equal op "or.b64") (equal op "or.b32") (equal op "or.pred")) (put m d (fxor x1 x2)))
+      ((or (equal op "setp.eq.u64") (equal op "setp.eq.u32")) (put m d (b01 (fx= x1 x2))))
+      ((or (equal op "setp.ne.u64") (equal op "setp.ne.u32")) (put m d (b01 (not (fx= x1 x2)))))
+      ((or (equal op "setp.ge.u64") (equal op "setp.ge.u32")) (put m d (b01 (fx>= x1 x2))))
+      ((or (equal op "setp.lt.u64") (equal op "setp.lt.u32")) (put m d (b01 (fx< x1 x2))))
+      ((or (equal op "setp.gt.u64") (equal op "setp.gt.u32")) (put m d (b01 (fx> x1 x2))))
+      ((equal op "selp.u32") (put m d (if (fx= 1 (eval-val m (nth 3 a))) x1 x2)))
+      (t (error (cat "m13_cr14_optim_guard_fused_test: unexpected PTX op in guard/peel: " op))))))
+
+;; Executes one PTX instruction line l (supporting @%pN / @!%pN prefixes) on state m.
+(def- eval-line ((m (map str i64)) (env (map str i64)) (l str)) -> (map str i64)
+  (let* ((tl (s/trim l))
+         (body (sub tl 0 (fx- (len tl) 1))))
+    (if (fx= (byte body 0) 64)
+      (let* ((sp (s/index-of body " "))
+             (neg (fx= (byte body 1) 33))
+             (pr (sub body (if neg 2 1) sp))
+             (pv (get-or m pr 0))
+             (fire (if neg (fx= pv 0) (fx= pv 1)))
+             (rest (sub body (fx+ sp 1) (len body))))
+        (cond
+          ((not fire) m)
+          ((equal rest "trap") (put m "__trap" 1))
+          (t
+           (let ((sp2 (s/index-of rest " ")))
+             (eval-op m env (sub rest 0 sp2) (s/split-str (sub rest (fx+ sp2 1) (len rest)) ", "))))))
+      (let ((sp (s/index-of body " ")))
+        (eval-op m env (sub body 0 sp) (s/split-str (sub body (fx+ sp 1) (len body)) ", "))))))
+
+;; Evaluates gtid-lines through @%p31 trap; returns 'trap or 'ok.
+(def- eval-ntid ((ls (list str)) (m (map str i64)) (on bool)) -> sym
+  (if (null ls) (error "m13_cr14_optim_guard_fused_test: kernel missing @%p31 trap")
+    (let ((l (car ls)))
+      (cond
+        ((not on) (eval-ntid (cdr ls) m (equal l "{")))
+        ((s/starts-with l "  .") (eval-ntid (cdr ls) m t))
+        ((equal l "  @%p31 trap;") (if (fx= 1 (get-or (eval-line m (map) l) "__trap" 0)) 'trap 'ok))
+        (t (eval-ntid (cdr ls) (eval-line m (map) l) t))))))
+
+;; One kernel's launch guard: blockDim.x != 256 traps before the first global access (evaluated on its own PTX).
+(def- ntid-guard! ((ls (list str))) -> bool
+  (let* ((nm (car ls)) (ti (first-line ls (list "  @%p31 trap;") 0))
+         (gi (first-line ls (list "ld.global" "st.global" "atom.global" "red.global") 0))
+         (run (lambda ((nt i64)) -> sym (eval-ntid ls (put (put (put (put (map) "%ntid.x" nt) "%ctaid.x" 0) "%tid.x" 0) "%nctaid.x" 1) nil))))
+    (check (cat nm " traps before its first global access") (and (fx>= ti 0) (fx>= gi 0) (fx< ti gi)))
+    (check (cat nm " blockDim 256 passes") (eq 'ok (funcall run 256)))
+    (check (cat nm " blockDim 128 traps") (eq 'trap (funcall run 128)))
+    (check (cat nm " blockDim 224 traps") (eq 'trap (funcall run 224)))
+    (check (cat nm " blockDim 512 traps") (eq 'trap (funcall run 512)))))
+
+;; Slices ls starting at line target (inclusive) up to stop-line (exclusive).
+(def- slice-between ((ls (list str)) (start str) (stop str) (on bool) (acc (list str))) -> (list str)
+  (cond ((null ls) (error (cat "m13_cr14_optim_guard_fused_test: missing block " start)))
+        ((not on) (if (equal (car ls) start) (slice-between (cdr ls) start stop t (list (car ls)))
+                    (slice-between (cdr ls) start stop nil nil)))
+        ((equal (car ls) stop) (reverse acc))
+        (t (slice-between (cdr ls) start stop t (cons (car ls) acc)))))
+
+;; Runs a sequence of PTX lines on initial state m and param env.
+(def- eval-seq ((ls (list str)) (env (map str i64)) (m (map str i64))) -> (map str i64)
+  (if (null ls) m (eval-seq (cdr ls) env (eval-line m env (car ls)))))
+
+;; Runs one 16-bit tensor i's peel + alignment sequence under (base, length, tid, elem0).
+(def- run-peel ((blk (list str)) (i i64) (base i64) (n i64) (tid i64) (elem0 i64)) -> (map str i64)
+  (let* ((nm (cat "p_g" (str i)))
+         (env (put (put (put (put (put (map) nm base) (cat nm "_len") n) "__base" base) "__len" n) "__elem0" elem0))
+         (st0 (put (put (map) "%rd40" tid) "%r9" 0)))
+    (eval-seq blk env st0)))
+
+;; Verifies one 16-bit tensor i of kind k semantically on finite, +Inf, qNaN, -NaN, thread 1, len 0 and odd bases.
+(def- peel-one! ((nm str) (i i64) (k sym) (ls (list str))) -> i64
+  (let* ((blk (slice-between ls (cat "  ld.param.u64 %rd1, [p_g" (str i) "];") "  mov.u64 %rd4, %rd40;" nil nil))
+         (fin (if (eq k 'bf16) 16256 15360)) (inf (if (eq k 'bf16) 32640 31744))
+         (qnan (if (eq k 'bf16) 32704 32256)) (nnan (if (eq k 'bf16) 65472 65024))
+         (r-fin (run-peel blk i 65538 5 0 fin)) (r-inf (run-peel blk i 65538 5 0 inf))
+         (r-nan (run-peel blk i 65538 5 0 qnan)) (r-neg (run-peel blk i 65538 5 0 nnan))
+         (r-t1 (run-peel blk i 65538 5 1 qnan)) (r-z0 (run-peel blk i 65538 0 0 qnan))
+         (r-z1 (run-peel blk i 65538 0 1 qnan)) (r-a0 (run-peel blk i 65536 5 0 qnan))
+         (r-odd (run-peel blk i 65537 5 0 fin)) (r-odz (run-peel blk i 65537 0 0 fin)))
+    (check (cat nm " g" (str i) " +2B finite")
+           (and (fx= 0 (get-or r-fin "%r9" -1)) (fx= 65540 (get-or r-fin "%rd1" -1)) (fx= 4 (get-or r-fin "%rd8" -1))
+                (fx= 2 (get-or r-fin "%rd2" -1)) (fx= 1 (get-or r-fin "__loads" 0)) (fx= 0 (get-or r-fin "__oob" 0))))
+    (check (cat nm " g" (str i) " +2B +Inf") (and (fx= 1 (get-or r-inf "%r9" -1)) (fx= 0 (get-or r-inf "__oob" 0))))
+    (check (cat nm " g" (str i) " +2B qNaN") (and (fx= 1 (get-or r-nan "%r9" -1)) (fx= 0 (get-or r-nan "__oob" 0))))
+    (check (cat nm " g" (str i) " +2B -NaN") (and (fx= 1 (get-or r-neg "%r9" -1)) (fx= 0 (get-or r-neg "__oob" 0))))
+    (check (cat nm " g" (str i) " +2B tid1")
+           (and (fx= 0 (get-or r-t1 "%r9" -1)) (fx= 65540 (get-or r-t1 "%rd1" -1)) (fx= 4 (get-or r-t1 "%rd8" -1))
+                (fx= 0 (get-or r-t1 "__loads" 0)) (fx= 0 (get-or r-t1 "__oob" 0))))
+    (check (cat nm " g" (str i) " +2B len0 tid0")
+           (and (fx= 0 (get-or r-z0 "%r9" -1)) (fx= 65538 (get-or r-z0 "%rd1" -1)) (fx= 0 (get-or r-z0 "%rd8" -1))
+                (fx= 0 (get-or r-z0 "%rd2" -1)) (fx= 0 (get-or r-z0 "__loads" 0)) (fx= 0 (get-or r-z0 "__oob" 0))))
+    (check (cat nm " g" (str i) " +2B len0 tid1")
+           (and (fx= 0 (get-or r-z1 "%r9" -1)) (fx= 0 (get-or r-z1 "__loads" 0)) (fx= 0 (get-or r-z1 "__oob" 0))))
+    (check (cat nm " g" (str i) " +0B no peel")
+           (and (fx= 0 (get-or r-a0 "%r9" -1)) (fx= 65536 (get-or r-a0 "%rd1" -1)) (fx= 5 (get-or r-a0 "%rd8" -1))
+                (fx= 0 (get-or r-a0 "__loads" 0))))
+    (check (cat nm " g" (str i) " odd base fails closed")
+           (and (fx= 1 (get-or r-odd "%r9" -1)) (fx= 0 (get-or r-odd "%rd8" -1)) (fx= 0 (get-or r-odd "__loads" 0))
+                (fx= 1 (get-or r-odz "%r9" -1)) (fx= 0 (get-or r-odz "__loads" 0))))
+    1))
+
+;; Evaluates every 16-bit tensor of kinds in check kernel ls; returns the 16-bit tensor count.
+(def- peel-loop! ((nm str) (kinds (list sym)) (i i64) (ls (list str)) (acc i64)) -> i64
+  (cond ((null kinds) acc)
+        ((or (eq (car kinds) 'bf16) (eq (car kinds) 'f16))
+         (peel-loop! nm (cdr kinds) (fx+ i 1) ls (fx+ acc (peel-one! nm i (car kinds) ls))))
+        (t (peel-loop! nm (cdr kinds) (fx+ i 1) ls acc))))
+
+;; A check kernel of kinds peels and checks every 16-bit tensor semantically; returns the peel count.
+(def- peel-guard! ((kinds (list sym)) (ls (list str))) -> i64
+  (let ((np (peel-loop! (car ls) kinds 0 ls 0)))
+    (check (cat (car ls) " peels every 16-bit tensor") (fx= np (n16 kinds)))
+    np))
+
+;; Gate 1e: every check / update kernel traps on a non-256 CTA before touching memory, and the 16-bit check path
+;; accepts element-aligned (2 mod 4) bases instead of reporting them as non-finite.
+(def- gate1-guards! () -> bool !io
+  (let* ((cks (list (list 'f32) (list 'bf16) (list 'f16) (list 'f32-bf16) (list 'f32-f16) (list 'bf16 'f16) (list 'f32-f16 'bf16 'f16 'f32)))
+         (ces (map-kinds cks)) (ues (upd-entries (list (list 'f32 'f32 'f32 'cast) (list 'bf16 'bf16 'bf16 'bf16) (list 'none 'none 'f32 'bf16)
+                                                       (list 'bf16 'f16 'none 'none))
+                                                 nil))
+         (np (peel-all cks ces 0)))
+    (guard-all (append ces ues))
+    (print (cat "[PASS] Gate 1e: blockDim guards in " (str (fx+ (length ces) (length ues))) " kernels; " (str np)
+                " 16-bit tensors peel a 2-byte-aligned first element"))
+    t))
+
+;; Check kernels (book + state) of every kind list.
+(def- map-kinds ((ks (list (list sym)))) -> (list (list str))
+  (if (null ks) nil (cons (s/split-lines (string-join (ogf/ogf-check-ptx (car ks) t t) "\n")) (map-kinds (cdr ks)))))
+
+;; Sums peel-guard! over parallel kind lists and kernels.
+(def- peel-all ((ks (list (list sym))) (es (list (list str))) (acc i64)) -> i64
+  (if (null ks) acc (peel-all (cdr ks) (cdr es) (fx+ acc (peel-guard! (car ks) (car es))))))
+
+;; Runs ntid-guard! over every kernel (lines).
+(def- guard-all ((es (list (list str)))) -> bool
+  (if (null es) t (progn (ntid-guard! (s/split-lines (string-join (car es) "\n"))) (guard-all (cdr es)))))
+
 ;; Total bra.uni count across kernels.
 (def- sum-bra-uni ((ks (list ogf/OgfKernel)) (acc i64)) -> i64
   (if (null ks) acc (sum-bra-uni (cdr ks) (fx+ acc (ogf/ogf-bra-uni-count (ogf/ogfkernel-ptx (car ks)))))))
@@ -272,7 +474,7 @@
          (check (cat "ptxas " arch " kernel count") (fx= n (count-sub out "Compiling entry function" 0 0)))
          t))))
 
-;; ptxas -v certification of every variant across sm_80 / sm_86 / sm_90 / sm_100.
+;; ptxas -v certification of every variant across sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120.
 (def- gate1-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas (find-ptxas)))
     (if (null ptxas)
@@ -283,9 +485,11 @@
         (check "0 bra.uni in all variants" (fx= 0 (ogf/ogf-bra-uni-count mod)))
         (ptxas-arch! ptxas pfile cfile "sm_80" (length es))
         (ptxas-arch! ptxas pfile cfile "sm_86" (length es))
+        (ptxas-arch! ptxas pfile cfile "sm_89" (length es))
         (ptxas-arch! ptxas pfile cfile "sm_90" (length es))
         (ptxas-arch! ptxas pfile cfile "sm_100" (length es))
-        (print (cat "[PASS] Gate 1d: ptxas -v 0 stack / 0 spill / 0 warnings on sm_80/86/90/100 (" (str (length es)) " kernels)"))
+        (ptxas-arch! ptxas pfile cfile "sm_120" (length es))
+        (print (cat "[PASS] Gate 1d: ptxas -v 0 stack / 0 spill / 0 warnings on sm_80/86/89/90/100/120 (" (str (length es)) " kernels)"))
         t))))
 
 ;; ---------------------------------------------------------------------------
@@ -922,7 +1126,8 @@
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr14-w2"))
-         (_g1a (gate1-caps! dir)) (_g1b (gate1-fail-closed!)) (_g1c (gate1-structure!)) (_g1d (gate1-ptxas! dir)))
+         (_g1a (gate1-caps! dir)) (_g1b (gate1-fail-closed!)) (_g1c (gate1-structure!)) (_g1d (gate1-ptxas! dir))
+         (_g1e (gate1-guards!)))
     (if (cuda-masked-p)
       (if (cuda-required-p)
         (error "CR14-W2: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
