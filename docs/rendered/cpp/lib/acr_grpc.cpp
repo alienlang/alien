@@ -2106,16 +2106,20 @@ struct GsMgr;
         sid
       );
     } else {
-      return gs_drain(
-        gs_put(
-          st1,
-          sid,
+      const auto in1 = s1.in;
+      const auto nbuf = gs::grpc_buf_sub(st1.buf_bytes, s1.recv_bytes);
+      const auto s2 = gsstream_with_recv_bytes(
+        gsstream_with_in(
           gsstream_with_finished(
             gsstream_with_trailers(s1, gc::status_pairs(status1, message1, md)),
             true
-          )
-        )
+          ),
+          make_gsinstate(in1.active, gs::grpc_input_empty(), gs::mq_empty(), nullptr, nullptr)
+        ),
+        int64_t{0}
       );
+      (void)(gs_ack_pull(in1.waiter, gs::grpcrecverr(int64_t{1}, "stream closed")));
+      return gs_drain(gs_put(gsconn_with_buf_bytes(st1, nbuf), sid, s2));
     }
   }
 }
@@ -2973,6 +2977,8 @@ struct GsMgr;
         )
       ), ""))) {
         return gs_reset(st1, sid, int64_t{1});
+      } else if (al_truthy(s.finished)) {
+        return gs_put(st1, sid, gsstream_with_remote_closed(s, true));
       } else if (al_truthy(s.in.active)) {
         return gs_on_data_stream(st1, sid, s, "", int64_t{0}, true, at_ns);
       } else {
@@ -3185,26 +3191,25 @@ struct GsMgr;
   } else {
     const auto st0 = gs_credit_conn(gsconn_with_conn_recv_win(st, cwin), n);
     const auto ss = st0.streams;
-    if ((!(al_has(ss, sid))) && gs_idle_sid_p(st0, sid)) {
+    const auto s0 = al_map_get_or(ss, sid, nullptr);
+    if (al_is_null(s0) && gs_idle_sid_p(st0, sid)) {
       return gs_fatal(st0, int64_t{1}, "DATA on idle stream");
-    } else if (!(al_has(ss, sid))) {
+    } else if (al_is_null(s0)) {
       return st0;
-    } else if (al_truthy((al_get(ss, sid)).remote_closed)) {
+    } else if (al_truthy(s0.remote_closed)) {
       return gs_reset(st0, sid, int64_t{5});
-    } else if (al_fx_sub((al_get(ss, sid)).recv_win, n) < int64_t{0}) {
+    } else if (al_fx_sub(s0.recv_win, n) < int64_t{0}) {
       return gs_reset(st0, sid, int64_t{3});
-    } else if (al_truthy(((al_get(ss, sid)).in).active)) {
-      return gs_on_data_stream(
+    } else if (al_truthy(s0.finished)) {
+      return gs_put(
         st0,
         sid,
-        al_narrow<GsStream>(al_get(ss, sid)),
-        gc::strip_data(flags, payload),
-        n,
-        al_truthy(es),
-        at_ns
+        gsstream_with_remote_closed(gsstream_with_recv_win(s0, al_fx_sub(s0.recv_win, n)), es)
       );
+    } else if (al_truthy(s0.in.active)) {
+      return gs_on_data_stream(st0, sid, s0, gc::strip_data(flags, payload), n, al_truthy(es), at_ns);
     } else {
-      const auto s = al_get(ss, sid);
+      const auto s = s0;
       const auto data = gc::strip_data(flags, payload);
       const auto dlen = al_len(data);
       const auto total = al_fx_add(s.recv_bytes, dlen);
@@ -3547,7 +3552,11 @@ struct GsMgr;
         if (gs_expired_p(s, now)) {
           return gs_expire(st, sid, s);
         } else if (gs_stalled_p(s, now, gs_idle_ns(st))) {
-          return gs_reject(st, sid, false, int64_t{1}, "request idle timeout");
+          if (al_truthy(s.resp_started)) {
+            return gs_reset(st, sid, int64_t{8});
+          } else {
+            return gs_reject(st, sid, false, int64_t{1}, "request idle timeout");
+          }
         } else {
           return st;
         }

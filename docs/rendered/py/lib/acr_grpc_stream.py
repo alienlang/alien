@@ -352,9 +352,9 @@ def acr_grpc_stream__mq_max_queued_msgs() -> int:
 def acr_grpc_stream__grpc_max_conn_buf() -> int:
     return 16777216
 
-# Total unread request bytes held in a streaming input buffer and its decoded message queue.
+# Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
 def acr_grpc_stream__grpc_in_buffered(buf: AcrGrpcStream__GrpcInput, mq: AcrGrpcStream__MsgQueue) -> int:
-    return al_wrap((al_wrap((al_len(acr_grpc_stream__grpcinput_prefix(buf)) + acr_grpc_stream__grpcinput_buffered(buf))) + acr_grpc_stream__msgqueue_bytes(mq)))
+    return al_wrap((al_wrap((al_len(acr_grpc_stream__grpcinput_prefix(buf)) + acr_grpc_stream__grpcinput_buffered(buf))) + al_wrap((acr_grpc_stream__msgqueue_bytes(mq) + al_wrap((acr_grpc_stream__msgqueue_count(mq) * 64))))))
 
 # Subtract released bytes from a connection buffer counter, clamping at zero.
 def acr_grpc_stream__grpc_buf_sub(cur: int, delta: int) -> int:
