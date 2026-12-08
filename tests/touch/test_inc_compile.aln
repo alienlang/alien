@@ -47,6 +47,8 @@
       (require "split unmatched close" (null (inc/inc-split-forms "() )")))
       (require "split unmatched open" (null (inc/inc-split-forms "()(x")))
       (require "split unterminated string" (null (inc/inc-split-forms "()(\"x\\")))
+      (require "split skips a line-0 shebang" (= (len (inc/inc-split-forms "#!/usr/bin/env alien-run\n()()")) 2))
+      (require "split keeps a later #! line" (null (inc/inc-split-forms "()\n#!x\n()")))
       (require "pipe inside atom is not a delimiter" (= (len (inc/inc-split-forms "(foo|bar)()")) 2)))))
 
 ;; Offset of the AMBC string table's raw payload.
@@ -304,6 +306,39 @@
        ((bc/BcErr d other) (require label (and (= c d) (equal msg other))))
        (_ (error (cat label ": cold compile succeeded")))))))
 
+;; Move the closing paren of module a's last form to the front of module b: neither file is
+;; well formed alone, yet their naive join is the original program.
+(def- split-across ((mods (list (pair str str))) (a str) (b str)) -> (list (pair str str))
+  (if (null mods) nil
+    (let* ((m (car mods)) (src (cdr m)))
+      (cons (cond ((equal (car m) a) (cons a (sub src 0 (- (len src) 2))))
+                  ((equal (car m) b) (cons b (cat ")" src)))
+                  (t m))
+            (split-across (cdr mods) a b)))))
+
+;; Leave a string literal open at the end of module a and close it at the start of module b.
+(def- string-across ((mods (list (pair str str))) (a str) (b str)) -> (list (pair str str))
+  (if (null mods) nil
+    (let* ((m (car mods)) (src (cdr m)))
+      (cons (cond ((equal (car m) a) (cons a (cat src "(def- split-s () -> str \"open")))
+                  ((equal (car m) b) (cons b (cat "close\")\n" src)))
+                  (t m))
+            (string-across (cdr mods) a b)))))
+
+;; One refused module set: no session, and the reader diagnostic names the module left open.
+(def- boundary-result ((label str) (r inc/IncResult) (name str)) -> nil
+  (match r
+    ((inc/IncOk _ _ _ _) (error (cat label ": a form crossing a module boundary was published")))
+    ((inc/IncErr c msg) (require (cat label ": " msg) (and (= c -1) (s/starts-with msg (cat "parse error: " name ": ")))))))
+
+;; A join that only compiles because a form spans two modules is refused cold and as an edit.
+(def- expect-boundary-error ((label str) (sess inc/IncSession) (mods (list (pair str str))) (name str)) -> nil
+  (progn
+    (require (cat label ": the naive join compiles")
+             (match (bc/bc-compile-src (inc/inc-join-modules mods)) ((bc/BcErr _ _) nil) (_ t)))
+    (boundary-result (cat label " cold") (inc/inc-compile-modules mods) name)
+    (boundary-result (cat label " edit") (inc/inc-update-modules sess mods) name)))
+
 ;; Time warm one-function module edits; the median keeps one preemption from failing the run.
 (def- module-samples ((sess inc/IncSession) (mods (list (pair str str))) (n i64) (acc (list i64))) -> (list i64) !io
   (if (= n 0) acc
@@ -332,6 +367,24 @@
           (edit-mod (edit-mod (edit-mod mods "state.aln" "(count i64)" "(total i64)") "logic.aln" "State-count" "State-total")
             "app.aln" "State-count" "State-total"))
         (inc/INC-MODE-SCHEMA) 30)
+      nil)))
+
+;; The joined program's reader skips a line-0 shebang, which only the first module can open: there it
+;; compiles and edits exactly like the plain app, while a `#!` line in a later module stays a cold error.
+(def- test-module-shebang ((mods (list (pair str str))) (ambc str) (edited str)) -> nil
+  (let* ((first (cons (cons (car (car mods)) (cat "#!/usr/bin/env alien-run\n" (cdr (car mods)))) (cdr mods)))
+         (body (edit-mod first "h5.aln" "(+ x 5)" "(+ x 55)"))
+         (base (expect "first-module shebang cold" (inc/inc-compile-modules first) (inc/INC-MODE-FULL) 30))
+         (sess (at base 0))
+         (r1 (expect "body edit after a first-module shebang" (inc/inc-update-modules sess body) (inc/INC-MODE-FAST) 1))
+         (single (expect "single source with a shebang" (inc/inc-init (inc/inc-join-modules first)) (inc/INC-MODE-FULL) 30))
+         (s1 (expect "its body edit" (inc/inc-update (at single 0) (inc/inc-join-modules body)) (inc/INC-MODE-FAST) 1)))
+    (progn
+      (require "shebang images are the plain images"
+               (and (equal (at base 1) ambc) (equal (at single 1) ambc) (equal (at r1 1) edited) (equal (at s1 1) edited)))
+      (expect "shebang line edit" (inc/inc-update-modules sess (edit-mod first "state.aln" "alien-run" "alien")) (inc/INC-MODE-NOOP) 0)
+      (expect "shebang-only first module" (inc/inc-compile-modules (cons (cons "pre.aln" "#!/x") mods)) (inc/INC-MODE-FULL) 30)
+      (expect-mod-error "shebang in a later module" sess (edit-mod first "h3.aln" ";; helpers 3" "#!/x\n;; helpers 3"))
       nil)))
 
 ;; Hash-skipped modules, per-def reuse across edited modules, layout changes and cold diagnostics.
@@ -374,7 +427,10 @@
       (expect "module session takes a joined single-source edit" (inc/inc-update sess (inc/inc-join-modules body)) (inc/INC-MODE-FAST) 1)
       (expect-mod-error "empty module list" sess nil)
       (test-module-schema sess mods)
+      (test-module-shebang mods ambc (at r1 1))
       (expect-mod-error "module syntax error" sess (edit-mod body "h3.aln" "(+ x 3)" "(+ x 3"))
+      (expect-boundary-error "close paren moved to the next module" sess (split-across body "h2.aln" "h3.aln") "h2.aln")
+      (expect-boundary-error "string closed by the next module" sess (string-across body "h5.aln" "h6.aln") "h5.aln")
       (expect-mod-error "module type error" sess (edit-mod body "h4.aln" "((x i64)) -> i64 (+ x 4)" "((x Nope)) -> i64 (+ x 4)"))
       (expect "module recover on original snapshot" (inc/inc-update-modules sess body) (inc/INC-MODE-FAST) 1)
       (print (cat "10-module / 30-function app: median one-function edit " (str fast) " ns"))
