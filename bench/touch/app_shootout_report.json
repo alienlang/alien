@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 157,
+      "theorems_verified": 177,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 157,
+      "theorems_verified": 177,
       "sorry_count": 0,
       "init_only": true
     }
@@ -267,7 +267,50 @@
       "wasm32_release_stack_bytes": 12704,
       "live_devtools_and_aot_cli": "devtools-http loopback HUD (--live) + touch_cli build --release --aot-only + O(log N) touch_cli symbolicate",
       "companion_pillar_studio": "examples/alienpic/studio/ (touch.bridges + live ext/ml_mobile AMPK A8_32/Q8_0 kernels, 0 B core bloat)",
-      "lean4_theorems_verified": 157
+      "lean4_theorems_verified": 177
+    }
+  },
+  "wave14_db_varlist_and_live_verification": {
+    "wave14_db_alienpic_2_0": {
+      "engine": "Embedded AlienDB (db.store MVCC) + AlienDB Mobile ADML v1 WAL (lib/db_mobile/log.aln) via touch.bridge.db.v1",
+      "db_wasm_gz9_bytes": 145592,
+      "cold_ui_shell_gz9_bytes": 77388,
+      "glue_gz9_bytes": 6141,
+      "core_plus_app_aot_gz9_bytes": 47477,
+      "e2e_flows_passed": 20,
+      "wasm_ip_hits": 0,
+      "core_bloat_bytes": 0,
+      "layout_v2_live": "header LTR/RTL toggle + wrapping world filter chips via dynamic pack-layout-flags"
+    },
+    "wave14e_direct_arm64_m1_layout_v2": {
+      "workload": "2,000 live LTR<->RTL flex-wrap toggles (dynamic pack-layout-flags + 18-arg make-style)",
+      "direct_arm64_p50_us": 0.542,
+      "clang_o2_p50_us": 0.583,
+      "ratio_vs_clang_o2": 1.076,
+      "fe_aln_loc": 1686
+    },
+    "wave14b_studio_v2": {
+      "ml_mobile": "vision IMAGE_ENCODE AMPK v1 PLAN/MEMPLAN/TENSORS validated via ext/ml_mobile/ampk_validate.c + ampk_plan.c",
+      "db_mobile": "AI-tag commits persisted & torn-tail crash-recovered via lib/db_mobile/log.aln (ADML v1)",
+      "core_bloat_bytes": 0
+    },
+    "wave14c_varlist_primitives_and_lean4": {
+      "design_doc": "docs/TOUCH-VARLIST-PRIM-DESIGN.md (v3 unanimous 3-way review approved)",
+      "wasm32_release_gz_bytes": 48449,
+      "wasm32_release_stack_bytes": 12704,
+      "slab_growth_bytes": 0,
+      "cli_a11y_lint": "examples/touch/touch_cli.aln a11y-lint [--strict] (0 B release impact)",
+      "lean4_theorems_verified": 177
+    },
+    "wave14d_android15_ndk_r27b_live_check": {
+      "device": "Android 15 Emulator (SDK 35, NDK r27b Wave 14C runtime)",
+      "gesture_frames": 169,
+      "gesture_p50_us": 291.0,
+      "gesture_max_us": 1900.0,
+      "scroll_frames": 105,
+      "scroll_p50_us": 489.0,
+      "amdp_delta_bytes": 104,
+      "state_preserved": true
     }
   }
 }

@@ -55,8 +55,10 @@
       ((fx> (model-problems model contract) 0) 1)
       (t
        (let* ((text (cert/cert-render model (cert/cert-kernel-sections)))
+              (mk (print-all "missing required kernel theorem " (cert/cert-missing-kernel-required text) 0))
               (n (len (cert/cert-theorem-names text))))
          (cond
+           ((fx> mk 0) 1)
            ((equal mode "--write")
             (progn (write-file out text) (print (cat "[OK] wrote " (cert/cert-file-path) " (" (str n) " theorems)")) 0))
            ((equal (read-file out) text)

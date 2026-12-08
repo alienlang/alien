@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -72,6 +72,14 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"]
     } else if (name == "bytes-aes256-gcm-open") {
         vec![4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"]
+    } else if (name == "bytes-aes128-gcm-seal-iv") {
+        vec![4, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv"]
+    } else if (name == "bytes-aes128-gcm-open-iv") {
+        vec![4, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv"]
+    } else if (name == "bytes-aes256-gcm-seal-iv") {
+        vec![4, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv"]
+    } else if (name == "bytes-aes256-gcm-open-iv") {
+        vec![4, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv"]
     } else if (name == "bytes-chacha20-poly1305-seal") {
         vec![4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     } else if (name == "bytes-chacha20-poly1305-open") {
@@ -82,6 +90,10 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"]
     } else if (name == "bytes-sha384") {
         vec![1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"]
+    } else if (name == "bytes-blake2b") {
+        vec![3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
+    } else if (name == "bytes-blake2b-param") {
+        vec![5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"]
     } else if (name == "bytes-keccak-absorb") {
         vec![3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     } else if (name == "bytes-keccak-sponge") {
@@ -157,6 +169,10 @@ pub fn xa_word_aead4_p(hn: Val) -> Val {
         "bytes-aes128-gcm-open",
         "bytes-aes256-gcm-seal",
         "bytes-aes256-gcm-open",
+        "bytes-aes128-gcm-seal-iv",
+        "bytes-aes128-gcm-open-iv",
+        "bytes-aes256-gcm-seal-iv",
+        "bytes-aes256-gcm-open-iv",
         "bytes-chacha20-poly1305-seal",
         "bytes-chacha20-poly1305-open"
     )
@@ -186,6 +202,17 @@ pub fn xa_word_sha512_p(hn: Val) -> Val {
     xa_str_in(hn, "bytes-sha512", "bytes-sha384")
 }
 
+/// The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`.
+pub fn xa_word_blake2b_p(hn: Val, argc: Val) -> Val {
+    if (hn == "bytes-blake2b") {
+        (argc == 3)
+    } else if (hn == "bytes-blake2b-param") {
+        (argc == 5)
+    } else {
+        None
+    }
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -208,7 +235,14 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
             1
         }
     } else if ((argc == 4) &&
-        al_truthy(&(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+        al_truthy(&(xa_str_in(
+            hn,
+            "bytes-aes128-gcm-seal",
+            "bytes-aes256-gcm-seal",
+            "bytes-aes128-gcm-seal-iv",
+            "bytes-aes256-gcm-seal-iv",
+            "bytes-chacha20-poly1305-seal"
+        )))) {
         "str"
     } else if ((argc == 1) && (hn == "f64->bits")) {
         "int"
@@ -221,6 +255,8 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     } else if al_truthy(&(xa_word_keccak_p(hn, argc))) {
         "str"
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
+        "str"
+    } else if al_truthy(&(xa_word_blake2b_p(hn, argc))) {
         "str"
     } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
         "i64-vec"
@@ -270,6 +306,12 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         }
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
         "str"
+    } else if al_truthy(&(xa_word_blake2b_p(hn, argc))) {
+        if (idx == 1) {
+            1
+        } else {
+            "str"
+        }
     } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
         if (idx == 0) {
             "i64-vec"
@@ -340,6 +382,8 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_aes128_ecb_block",
         "rt_b_bytes_aes128_gcm_seal",
         "rt_b_bytes_aes256_gcm_seal",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_strbuf_to_str",
         "rt_fbip_strbuf_to_str",
@@ -348,6 +392,8 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_keccak_sponge",
         "rt_b_bytes_sha512",
         "rt_b_bytes_sha384",
+        "rt_b_bytes_blake2b",
+        "rt_b_bytes_blake2b_param",
         "rt_b_bytes_keccak_f1600_4x",
         "rt_b_bytes_keccak_xof4x"
     ))) {
@@ -505,9 +551,14 @@ pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
     )
 }
 
-/// Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
 pub fn xa_word_rt_arity3_p(rtn: Val) -> Val {
-    (rtn == "rt_b_bytes_keccak_absorb")
+    xa_str_in(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b")
+}
+
+/// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
+pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
+    (rtn == "rt_b_bytes_blake2b_param")
 }
 
 /// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
@@ -522,6 +573,10 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_b_bytes_aes128_gcm_open",
         "rt_b_bytes_aes256_gcm_seal",
         "rt_b_bytes_aes256_gcm_open",
+        "rt_b_bytes_aes128_gcm_seal_iv",
+        "rt_b_bytes_aes128_gcm_open_iv",
+        "rt_b_bytes_aes256_gcm_seal_iv",
+        "rt_b_bytes_aes256_gcm_open_iv",
         "rt_b_bytes_chacha20_poly1305_seal",
         "rt_b_bytes_chacha20_poly1305_open",
         "rt_b_bytes_keccak_sponge",
@@ -555,7 +610,9 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_popcnt", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_ctz", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_clz", 1))) &&
-        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1)))) {
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", 3))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", 5)))) {
         true
     } else {
         panic!("{}", "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
