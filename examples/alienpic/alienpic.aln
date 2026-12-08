@@ -6,9 +6,11 @@
 (caps timer haptic native)
 
 ;; Compact AMSD v1 root state:
-;;   m  = #(dark filter refresh epoch hp ha photo_pid prof_id nav_mode kb_bot)
+;;   m  = #(dark filter refresh epoch hp ha photo_pid prof_id nav_mode kb_bot rtl db_tx)
 ;;        nav_mode: 0=Feed, 1=Photo, 2=Profile, 3=Profile->Photo, 4=Photo->Profile
 ;;        kb_bot:   Wave 3 IME keyboard inset in Q4 px (updated via EvInsets)
+;;        rtl:      Wave 14A Layout Engine v2 direction (0=LTR, 1=RTL)
+;;        db_tx:    Wave 14-DB AlienDB + ADML v1 transaction sequence hydrated via touch.bridge.db.v1
 ;;   lk = toggled likes (list of pid)
 ;;   sv = bookmarked posts (list of pid)
 ;;   rx = reactions (+ (* pid 8) r) for r in 1..4, and followed profiles (- -1 u) for u in 0..11
@@ -21,7 +23,7 @@
 
 ;; Initialize AlienPic in Cosmic Dark theme, All Worlds filter, 10,000-photo feed.
 (def init () -> State
-  (make-State (vec 1 -1 0 1 -1 0 -1 -1 0 0) nil nil nil nil nil (ix) "" ""))
+  (make-State (vec 1 -1 0 1 -1 0 -1 -1 0 0 0 0) nil nil nil nil nil (ix) "" ""))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Helpers (ID sets, 12 alien creators, comments, reactions, Q5/Q16 pinch/pan)
@@ -50,6 +52,26 @@
 
 (def take-s ((xs (list str)) (n i64)) -> (list str)
   (if (or (nilp xs) (<= n 0)) nil (cons (car xs) (take-s (cdr xs) (- n 1)))))
+
+;; Idempotent set membership update for AlienDB hydration replay.
+(def set-id ((xs (list i64)) (id i64) (want bool)) -> (list i64)
+  (let ((has (= (has-id xs id) 1)))
+    (if (= (if has 1 0) (if want 1 0)) xs (tog-id xs id 63 nil nil))))
+
+;; Sanitize user comment string for flat 3-key touch.bridge.db.v1 JSON payload (strip JSON-unsafe/ctrl bytes).
+(def db-clean ((s str) (i i64) (n i64) (acc str)) -> str
+  (if (or (>= i n) (>= i 96))
+    acc
+    (let ((ch (str-slice-bytes s i (+ i 1))))
+      (db-clean s (+ i 1) n
+                (if (or (str-eq ch "\"") (str-eq ch "\\") (str-eq ch "\n") (str-eq ch "\r") (str-eq ch "\t"))
+                  acc
+                  (str-cat acc ch))))))
+
+;; Emit a flat <=3-key touch.bridge.db.v1 native effect aligned with ALIEN-DB-MOBILE-STORAGE-DESIGN §10.
+(def db-eff ((q str)) -> Effect
+  (make-effect 6 (str-cat "touch.bridge.db.v1\n{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\""
+                          (str-cat q "\"}"))))
 
 ;; Frozen Contract v1.0 pinch-anchor & parent-space pan solver (bounds [256, 1024]).
 ;; mode: 0 = lightbox pinch, 1 = feed transient pinch, 2 = lightbox pan.
@@ -194,7 +216,7 @@
        (cons (if (and (= dir 2) (or (>= sp 0) (>= pr 0))) (pop-nav s) s) nil))
       ((EvRefresh _ _ _ _ _ _ _ _)
        (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing...")
-             (vec (make-effect 3 "light") (make-effect 1 "650"))))
+             (vec (make-effect 3 "light") (make-effect 1 "650") (db-eff "sync"))))
       ((EvDeepLink _ _ _ _ _ _ _ route)
        (cons (handle-deep-link s route) hap))
       ((EvInsets _ _ _ _ _ _ _ _)
@@ -204,27 +226,34 @@
        (let ((rf (= (vec-get m 2) 1)))
          (cons (sm s (vec-set (vec-set (vec-set m 2 0) 5 0) 3 (+ (vec-get m 3) (if rf 1 0)))
                    xf (State-dr s) (if rf "Synced" (State-ts s))) nil)))
-      ((EvEffectResult _ _ code _ _ _ _ _)
-       (cons (sm s m xf (State-dr s)
-                 (case code (0 "Done!") (-30 "Cancel") (-31 "Copy") (t "Err"))) nil))
+      ((EvEffectResult _ _ code _ _ _ _ detail)
+       (cond
+         ((and (= code 0) (> (str-byte-len detail) 2) (str-eq (str-slice-bytes detail 0 3) "db:"))
+          (cons (sm s (vec-set m 11 (+ (vec-get m 11) 1)) xf (State-dr s) (State-ts s)) nil))
+         ((= code -25) (cons s nil))
+         (t (cons (sm s m xf (State-dr s)
+                      (case code (0 "Done!") (-30 "Cancel") (-31 "Copy") (t "Err"))) nil))))
       (_
        (case grp
          (1 (let* ((nl (tog-id lk pid 63 nil nil))
-                   (on (= (= (% pid 7) 0) (= (has-id nl pid) 0))))
+                   (on (= (= (% pid 7) 0) (= (has-id nl pid) 0)))
+                   (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
               (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s) "")
-                    (if on (vec (make-effect 3 "medium") (make-effect 1 "550")) hap))))
-         (2 (let ((on (= (= (% pid 7) 0) (= (has-id lk pid) 0))))
+                    (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe) (vec (make-effect 3 "light") dbe)))))
+         (2 (let ((on (= (= (% pid 7) 0) (= (has-id lk pid) 0)))
+                  (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) ":1")))))
               (cons (make-State (vec-set (vec-set m 4 pid) 5 255)
                                 (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "")
-                    (vec (make-effect 3 "medium") (make-effect 1 "550")))))
+                    (vec (make-effect 3 "medium") (make-effect 1 "550") dbe))))
          (3 (cons (sm s m (step-xf xf pid ev 1) (State-dr s) (State-ts s)) nil))
          (4 (cons (if (= pid 99999) (pop-nav s) (open-photo s pid)) nil))
          (t
           (case hid
             (1 (cons (sm s (vec-set m 0 (- 1 (vec-get m 0))) xf (State-dr s) "") hap))
             (2 (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing...")
-                     (vec (make-effect 3 "light") (make-effect 1 "650"))))
+                     (vec (make-effect 3 "light") (make-effect 1 "650") (db-eff "sync"))))
             ((3 4 5 6 7 8 9) (cons (sm s (vec-set (vec-set m 1 (- hid 4)) 5 0) (ix) "" "") nil))
+            (10 (cons (sm s (vec-set m 10 (- 1 (vec-get m 10))) xf (State-dr s) "") hap))
             (20 (cons (pop-nav s) nil))
             ((21 22)
              (let ((u "https://yariv.github.io/alien/alienpic/"))
@@ -235,9 +264,12 @@
                                 (str-cat (w-name (% sp 6)) (str-cat "\",\"url\":\"" (str-cat u "\"}"))))
                               (str-cat "native.clipboard\n{\"text\":\""
                                 (str-cat u (str-cat "?post=" (str-cat (int->str sp) "\"}"))))))))))
-            (23 (let ((ns (tog-id sv sp 63 nil nil)))
+            (23 (let* ((ns (tog-id sv sp 63 nil nil))
+                       (is-sv (= (has-id ns sp) 1)))
                   (cons (make-State m lk ns rx cp ct xf (State-dr s)
-                                    (if (= (has-id ns sp) 1) "Saved!" "Unsaved")) hap)))
+                                    (if is-sv "Saved!" "Unsaved"))
+                        (vec (make-effect 3 "light")
+                             (db-eff (str-cat "save:" (str-cat (int->str sp) (if is-sv ":1" ":0"))))))))
             ((24 25) (cons (sm s m (step-xf xf -1 ev (if (= hid 24) 0 2)) (State-dr s) (State-ts s)) nil))
             ((26 27)
              (let ((ns (if (and (= hid 26) (<= (vec-get xf 1) 320)) 640 256)))
@@ -247,16 +279,35 @@
                     (cons (sm s m xf "" "Type a comment first") nil)
                     (cons (make-State m lk sv rx
                                       (cons sp (take-i cp 15)) (cons d (take-s ct 15))
-                                      xf "" "Comment posted!") hap))))
+                                      xf "" "Comment posted!")
+                          (vec (make-effect 3 "light")
+                               (db-eff (str-cat "comment:" (str-cat (int->str sp)
+                                         (str-cat ":" (db-clean d 0 (str-byte-len d) ""))))))))))
             ((30 31 32 33)
              (let ((rkey (+ (* sp 8) (- hid 29))))
                (cons (make-State m lk sv (tog-id rx rkey 63 nil nil) cp ct xf (State-dr s) "") hap)))
             (40 (if (< pr 0) (cons s nil)
-                  (let ((nr (tog-id rx (- -1 pr) 63 nil nil)))
+                  (let* ((nr (tog-id rx (- -1 pr) 63 nil nil))
+                         (fol (= (has-id nr (- -1 pr)) 1)))
                     (cons (make-State m lk sv nr cp ct xf (State-dr s)
-                                      (if (= (has-id nr (- -1 pr)) 1) "Following!" "Unfollowed")) hap))))
+                                      (if fol "Following!" "Unfollowed"))
+                          (vec (make-effect 3 "light")
+                               (db-eff (str-cat "follow:" (str-cat (int->str pr) (if fol ":1" ":0")))))))))
             ((50 51 52 53 54 55 56 57 58 59 60 61)
              (cons (open-prof s (- hid 50)) hap))
+            (80
+             (let ((op (ev-arg0 ev)) (id (ev-arg1 ev)) (txt (ev-text ev)))
+               (case op
+                 (1 (let ((need-tog (not (= (% id 7) 0))))
+                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s)) nil)))
+                 (6 (let ((need-tog (= (% id 7) 0)))
+                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s)) nil)))
+                 (2 (cons (make-State m lk (set-id sv id t) rx cp ct xf (State-dr s) (State-ts s)) nil))
+                 (3 (cons (make-State m lk sv (set-id rx (- -1 id) t) cp ct xf (State-dr s) (State-ts s)) nil))
+                 (4 (if (str-eq txt "") (cons s nil)
+                      (cons (make-State m lk sv rx (cons id (take-i cp 15)) (cons txt (take-s ct 15)) xf (State-dr s) (State-ts s)) nil)))
+                 (5 (cons (sm s (vec-set m 11 id) xf (State-dr s) (State-ts s)) nil))
+                 (t (cons s nil)))))
             (t (cons s nil)))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -473,8 +524,13 @@
 
 (def view ((s State))
   (let* ((m (State-m s)) (dk (vec-get m 0)) (fw (vec-get m 1))
-         (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8)) (pl (pal dk))
+         (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8))
+         (rtl (vec-get m 10)) (db-tx (vec-get m 11)) (pl (pal dk))
          (fg (vec-get pl 3)) (mu (vec-get pl 4))
+         (hdr-fl (pack-layout-flags 0 0 rtl))
+         (chip-fl (pack-layout-flags 1 0 rtl))
+         (db-cfg (str-cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"tx\":\""
+                          (str-cat (int->str db-tx) "\"}")))
          (root
            (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)
                             (make-prop 27 240) (make-prop 28 1) (make-prop 104 "chrome:root")) nil
@@ -486,12 +542,15 @@
                                        (make-prop 100 "AlienPic") (make-prop 103 "AlienPic Home"))
                               nil nil (default-style) nil)
                       (btn 2 9828095 -1 (if (= (vec-get m 2) 1) "Syncing" "Refresh") 2)
+                      (sm-btn 4 (vec-get pl 5) fg (if (= rtl 1) "RTL" "LTR") 10)
                       (btn 3 (vec-get pl 5) fg (if (= dk 1) "Light" "Dark") 1))
-                 (make-style -1 832 0 536870911 0 536870911 112 160 112 160 112 0 1 -1 1 3 255) nil)
+                 (make-style -1 832 0 536870911 0 536870911 112 160 112 160 80 0 1 -1 1 3 255 hdr-fl) nil)
                (v-node 2 3 (vec (make-prop 1 (vec-get pl 0)) (make-prop 27 240) (make-prop 28 1)) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
-                 (make-style -1 608 0 536870911 0 536870911 64 80 64 80 64 0 1 -1 1 0 255) nil)
+                 (make-style -1 608 0 536870911 0 536870911 64 80 64 80 64 0 1 -1 1 0 255 chip-fl) nil)
+               (v-node 12 6 (vec (make-prop 108 "alienpic.db_bridge") (make-prop 109 db-cfg))
+                 (vec (make-bind 18 80)) nil (vs 320 0 0) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
                  nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5600 1 4 0 (vec-get m 3)))
@@ -500,7 +559,7 @@
                  (vec (nav-tab 1 "icon:feed" "Feed tab" (< fw 0) (if (< fw 0) fg mu) 3)
                       (nav-tab 2 "icon:worlds" "Worlds tab" (>= fw 0) (if (>= fw 0) fg mu) 5)
                       (nav-tab 3 "icon:studio" "Toggle dark mode" nil mu 1))
-                 (make-style -1 768 0 536870911 0 536870911 64 128 64 128 0 0 1 -1 1 4 255) nil))
+                 (make-style -1 768 0 536870911 0 536870911 64 128 64 128 0 0 1 -1 1 4 255 hdr-fl) nil))
              (vs -1 0 0) nil)))
     (case nm
       (1 (view-tree root (make-present 1 1 "Photo" (render-photo s sp))))

@@ -2878,6 +2878,45 @@ AMUIKitOps am_uikit_host_ops(void) {
   return am_ios_host_apply_ambs_chunk(_alienHost, (const uint8_t *)chunk.bytes,
                                       (size_t)chunk.length, &needReset);
 }
+- (int)varlistInitCount:(uint32_t)count defaultHeightQ4:(int32_t)defaultHeightQ4 {
+  NSCAssert([NSThread isMainThread], @"Alien varlistInit off main thread");
+  return _alienHost ? am_ios_host_varlist_init(_alienHost, count, defaultHeightQ4) : AM_ERR_INVALID;
+}
+- (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4
+                   anchorIndex:(uint32_t)anchorIdx scrollYQ4:(int64_t)oldScrollQ4
+                   viewportHQ4:(int64_t)viewportHQ4
+                      outDelta:(int64_t *)outDelta
+                   outScrollQ4:(int64_t *)outScrollQ4 {
+  NSCAssert([NSThread isMainThread], @"Alien varlistSetHeight off main thread");
+  return _alienHost ? am_ios_host_varlist_set_height_anchored(
+                          _alienHost, idx, heightQ4, anchorIdx, oldScrollQ4, viewportHQ4,
+                          outDelta, outScrollQ4)
+                    : AM_ERR_INVALID;
+}
+- (int)varlistWindowForScrollYQ4:(int64_t)scrollYQ4 viewportHQ4:(int64_t)viewportHQ4
+                        overscan:(uint32_t)overscan outWindow:(AmVarListWindow *)outWindow {
+  NSCAssert([NSThread isMainThread], @"Alien varlistWindow off main thread");
+  return _alienHost ? am_ios_host_varlist_window(_alienHost, scrollYQ4, viewportHQ4, overscan, outWindow)
+                    : AM_ERR_INVALID;
+}
+- (int)stickyHeaderForSections:(const AmPrimSection *)sections count:(size_t)count
+                     scrollYQ4:(int64_t)scrollYQ4 outPinned:(AmPrimPinned *)outPinned {
+  NSCAssert([NSThread isMainThread], @"Alien stickyHeader off main thread");
+  return am_ios_host_sticky_header(sections, count, scrollYQ4, outPinned);
+}
+- (AmPrimGesture)pullStepState:(AmPrimGesture)state event:(AmPrimEvent)ev dragQ4:(int64_t)dragQ4 {
+  return am_prim_pull_step(state, ev, dragQ4);
+}
+- (AmPrimGesture)sheetStepState:(AmPrimGesture)state event:(AmPrimEvent)ev yQ4:(int64_t)yQ4
+                     velocityQ4:(int64_t)velQ4 viewportHQ4:(int64_t)vpHQ4
+                     keyboardQ4:(int64_t)kbQ4 peekQ4:(int64_t)peekQ4
+                          topQ4:(int64_t)topQ4 dismiss:(BOOL)dismiss {
+  return am_prim_sheet_step(state, ev, yQ4, velQ4, vpHQ4, kbQ4, peekQ4, topQ4, dismiss ? true : false);
+}
+- (AmPrimGesture)swipeStepState:(AmPrimGesture)state event:(AmPrimEvent)ev travelQ4:(int64_t)travelQ4
+                     rowWidthQ4:(int64_t)rowWidthQ4 actionWidthQ4:(int64_t)actionWidthQ4 {
+  return am_prim_swipe_step(state, ev, travelQ4, rowWidthQ4, actionWidthQ4);
+}
 - (void)dealloc {
   [self stopAnimDisplayLink];
   [NSNotificationCenter.defaultCenter removeObserver:self];

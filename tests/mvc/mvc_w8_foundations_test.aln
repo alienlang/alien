@@ -1092,6 +1092,135 @@
   (print "MVC W8 FULL-MAILBOX REPO TEST PASSED!")
   42)
 
+;; A3-M5 regression: under a 256 KiB aggregate live-total-bytes cap, two subscribed channels each publishing one
+;; 150 KiB patch never retain 300 KiB: eviction empties one 1-op ring (keeping total <= 256 KiB) while preserving
+;; its seq watermark so lagging subscribers cleanly receive SubResync.
+(def- test-r3-aggregate-ring-cap () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (o (ms/make-streambrokeropts t 72 262144 262144 4 1024 72 524288 1048576 1000 1024 256))
+         (_e (must "a3-m5 enable" (msl/stream-broker-enable-live-ns! b o)))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: a3-m5 no lane") l)))
+         (c1 "lv:m5:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaa1")
+         (c2 "lv:m5:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaa2")
+         (r1 (msl/stream-live-register lane 1 c1 (ms/make-streamliverecord "m5" "sid-live" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (r2 (msl/stream-live-register lane 1 c2 (ms/make-streamliverecord "m5" "sid-live" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (a1 (live-att b lane c1 80 2 (spawn-coll 80 nil)))
+         (a2 (live-att b lane c2 81 2 (spawn-coll 81 nil)))
+         (p1 (msl/stream-publish-live lane c1 (list (big-op c1 1 153600)) 3 (dl2)))
+         (p2 (msl/stream-publish-live lane c2 (list (big-op c2 1 153600)) 3 (dl2)))
+         (e1 (next-ev 80 2000)) (e2 (next-ev 81 2000))
+         (i1 (ms/stream-broker-info lane c1 0)) (i2 (ms/stream-broker-info lane c2 0))
+         (empty1 (and (not (null i1)) (fx> (ms/streaminfo-ring-oldest i1) (ms/streaminfo-ring-newest i1))))
+         (empty2 (and (not (null i2)) (fx> (ms/streaminfo-ring-oldest i2) (ms/streaminfo-ring-newest i2))))
+         (evicted-ch (if empty1 c1 c2))
+         (lag (live-att b lane evicted-ch 82 4 (spawn-coll 82 nil)))
+         (lag-ev (next-ev 82 2000))
+         (_m-cur (msl/stream-grant-mint-live lane (grant 83 7 1 "sid-live" evicted-ch 1) "t1" 1 1700000000 5 (dl2)))
+         (cur (att b 83 7 1 "sid-live" evicted-ch (spawn-coll 83 nil)))
+         (cur-ev (next-ev 83 80)))
+    (chk "a3-m5: both channels registered, subscribed, and published 150 KiB each"
+      (and (eq r1 'ok) (eq r2 'ok) (att-ok-p a1) (att-ok-p a2) (eq p1 'applied) (eq p2 'applied)
+           (equal e1 "op:1") (equal e2 "op:1")))
+    (chk "a3-m5: both channels preserve seq watermark 1"
+      (and (not (null i1)) (not (null i2)) (fx= (ms/streaminfo-broker-seq i1) 1) (fx= (ms/streaminfo-broker-seq i2) 1)))
+    (chk "a3-m5: aggregate 256 KiB cap evicts at least one 1-op 150 KiB ring (never retains 300 KiB)"
+      (or empty1 empty2))
+    (chk "a3-m5: lagging subscriber on evicted channel cleanly receives SubResync(1)"
+      (and (att-ok-p lag) (equal lag-ev "resync:1")))
+    (chk "a3-m5: up-to-date subscriber at watermark 1 attaches without resync"
+      (and (att-ok-p cur) (equal cur-ev "none")))
+    (ms/stream-broker-stop b)
+    t))
+
+;; Result reported by a spawned stream-revoke caller.
+(data RevRes (RevDone (tag i64) (ok bool)))
+
+;; Spawn one stream-revoke caller reporting (RevDone tag ok) back to parent.
+(def- spawn-revoker ((brk ms/StreamBroker) (parent (pid RevRes)) (tag i64) (uid i64) (ep i64)) -> bool (!io !actors)
+  (spawn (lambda () -> bool (progn (send parent (RevDone tag (ms/stream-revoke brk uid ep nil 0))) t)) nil)
+  t)
+
+;; Receive (RevDone tag ok) within ms, returning 'ok, 'fail, or 'timeout.
+(def- await-rev ((tag i64) (ms i64)) -> sym !actors
+  (recv-match
+    ((RevDone t0 ok) :when (fx= t0 tag) (if ok 'ok 'fail))
+    ((:after ms) 'timeout)))
+
+;; Mixed-lane revoke happy path: when both an lv: subscriber and a generic subscriber exist for uid 8 and the generic
+;; writer confirms after a brief delay, the lv: subscriber is revoked and stream-revoke returns t.
+(def- test-r3-revoke-mixed-confirm ((b ms/StreamBroker) (lane ms/StreamLiveLane) (me (pid RevRes))) -> bool
+  (!io !actors !try)
+  (let* ((ch "lv:rmix:0123456789abcdef:ccccccccccccccccccccccc3")
+         (reg (msl/stream-live-register lane 1 ch (ms/make-streamliverecord "rmix" "sid-ok" "0123456789abcdef" 8 "t1" 1 0 'active) (dl2)))
+         (_ml (msl/stream-grant-mint-live lane (grant 96 8 1 "sid-ok" ch 0) "t1" 0 1700000000 2 (dl2)))
+         (al (att b 96 8 1 "sid-ok" ch (spawn-coll 88 nil)))
+         (_mg (ms/stream-grant-mint b (grant 97 8 1 "sid-ok" "plain-ok" 0) 1700000000))
+         (gp (spawn-coll 89 t))
+         (ag (att b 97 8 1 "sid-ok" "plain-ok" gp))
+         (gid (match ag ((res/Ok id) id) ((res/Err _) -1)))
+         (_r (spawn-revoker b me 3 8 2))
+         (lv-ev (next-ev 88 200))
+         (gen-ev (next-ev 89 200))
+         (early (await-rev 3 40))
+         (_ack (send b (ms/StreamLiveRevokedAck gid)))
+         (done (await-rev 3 1000)))
+    (send gp (ms/SubStop))
+    (and (chk "r3-mix: happy-path fixture attached" (and (eq reg 'ok) (att-ok-p al) (att-ok-p ag)))
+         (chk "r3-mix: lv: sub revoked immediately before generic writer confirms" (equal lv-ev "revoked"))
+         (chk "r3-mix: generic sub received SubRevoked and RevokeAck waited for ack"
+           (and (equal gen-ev "revoked") (eq early 'timeout)))
+         (chk "r3-mix: RevokeAck arrives once both generic writer and live lane confirm" (eq done 'ok)))))
+
+;; R3 regression: a generic writer that never confirms must NOT block or drop the live-lane StreamRevoke forward
+;; (lv: subscribers still receive SubRevoked at t = 0, lv: ledger records the revocation, and lv: grants are purged),
+;; while stream-revoke still fails closed (returns nil) and follow-up revokes do not ack early while unconfirmed.
+(def- test-r3-revoke-live-on-generic-timeout () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (_e (must "r3-mix enable" (msl/stream-broker-enable-live-ns! b (msl/stream-broker-opts-live-default))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: r3-mix no lane") l)))
+         ((me (pid RevRes)) (self))
+         (ch-lv "lv:rmix:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaa1")
+         (reg (msl/stream-live-register lane 1 ch-lv (ms/make-streamliverecord "rmix" "sid-mix" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (_ml1 (msl/stream-grant-mint-live lane (grant 91 7 1 "sid-mix" ch-lv 0) "t1" 0 1700000000 2 (dl2)))
+         (al1 (att b 91 7 1 "sid-mix" ch-lv (spawn-coll 85 nil)))
+         (ml2 (msl/stream-grant-mint-live lane (grant 92 7 1 "sid-mix" ch-lv 0) "t1" 0 1700000000 3 (dl2)))
+         (_mg (ms/stream-grant-mint b (grant 93 7 1 "sid-mix" "plain-mix" 0) 1700000000))
+         (gp (spawn-coll 86 t))
+         (ag (att b 93 7 1 "sid-mix" "plain-mix" gp))
+         (gid (match ag ((res/Ok id) id) ((res/Err _) -1)))
+         (_r1 (spawn-revoker b me 1 7 2))
+         (lv-ev (next-ev 85 200))
+         (gen-ev (next-ev 86 200))
+         (_r2 (spawn-revoker b me 2 7 2))
+         (r2-early (await-rev 2 80))
+         (r1-res (await-rev 1 1000))
+         (r2-res (await-rev 2 1000))
+         (stale-att (att b 92 7 1 "sid-mix" ch-lv (spawn-coll 87 nil)))
+         (post-mint (msl/stream-grant-mint-live lane (grant 94 7 1 "sid-mix" ch-lv 0) "t1" 0 1700000000 4 (dl2)))
+         (post-reg (msl/stream-live-register lane 1 "lv:rmix:0123456789abcdef:bbbbbbbbbbbbbbbbbbbbbbb2"
+                     (ms/make-streamliverecord "rmix" "sid-mix" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (r3-unconf (ms/stream-revoke b 7 2 nil 0))
+         (_ack (send b (ms/StreamLiveRevokedAck gid)))
+         (_stop (send gp (ms/SubStop)))
+         (r4-after (ms/stream-revoke b 7 2 nil 0)))
+    (chk "r3-mix: fixture attached lv: sub, pre-revoke lv: grant, and stubborn generic sub"
+      (and (eq reg 'ok) (att-ok-p al1) ml2 (att-ok-p ag)))
+    (chk "r3-mix: lv: subscriber receives SubRevoked immediately even when generic writer never confirms"
+      (equal lv-ev "revoked"))
+    (chk "r3-mix: generic subscriber received SubRevoked" (equal gen-ev "revoked"))
+    (chk "r3-mix: overlapping second StreamRevoke does not ack early while generic writer is unconfirmed"
+      (eq r2-early 'timeout))
+    (chk "r3-mix: both StreamRevoke calls fail closed on generic writer timeout"
+      (and (eq r1-res 'fail) (eq r2-res 'fail)))
+    (chk "r3-mix: live lane ledger recorded revocation and purged pre-revoke lv: grant"
+      (and (not (att-ok-p stale-att)) (not post-mint) (eq post-reg 'refused)))
+    (chk "r3-mix: follow-up StreamRevoke still fails closed while generic writer remains live and unconfirmed"
+      (not r3-unconf))
+    (chk "r3-mix: StreamRevoke succeeds once generic writer confirms" r4-after)
+    (test-r3-revoke-mixed-confirm b lane me)
+    (ms/stream-broker-stop b)
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-btree-after)
@@ -1112,6 +1241,8 @@
   (test-lane-qbytes)
   (test-lane-revoked-prune)
   (test-r2-lane)
+  (test-r3-aggregate-ring-cap)
+  (test-r3-revoke-live-on-generic-timeout)
   (test-sse-idle-credit-return)
   (test-prod-wrapped)
   (test-s8)

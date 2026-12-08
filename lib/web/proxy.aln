@@ -644,7 +644,7 @@
       (t fallback)))
 
   ;; Extract client IP, scheme, and host fail-closed: ignores ALL forwarded headers unless peer-addr is trusted,
-  ;; keeps X-Forwarded-For and RFC 7239 Forwarded mutually exclusive, and honors proto/host only when every walked hop is trusted.
+  ;; fails closed when XFF and Forwarded mix, isolates Forwarded from X-Forwarded-Proto/Host, and requires full trust.
   (def proxy-extract-client ((req wt/WebReq) (cfg TrustedProxyCfg)) -> ClientInfo
     (let* ((raw-peer (wt/webreq-peer-addr req))
            (peer-ip (extract-peer-ip raw-peer))
@@ -660,6 +660,8 @@
                 (xfps (wt/req-headers-all req "x-forwarded-proto"))
                 (xfhs (wt/req-headers-all req "x-forwarded-host")))
            (cond
+             ((and (not (null xffs)) (not (null fwds)))
+              (make-clientinfo peer-ip def-proto def-host t))
              ((not (null xffs))
               (let* ((walk-res (walk-xff-rtl (collect-xff-rtl xffs nil) cfg 0 peer-ip))
                      (client-ip (car walk-res))
@@ -672,8 +674,8 @@
               (bind ((client-ip str) (xf-trust bool) (fwd-p (? str)) (fwd-h (? str)))
                 (walk-fwd-lines-rtl (if (null (cdr fwds)) fwds (reverse fwds)) cfg 0 peer-ip nil nil)
                 (make-clientinfo client-ip
-                  (resolve-forwarded-proto xfps fwd-p xf-trust def-proto)
-                  (resolve-forwarded-host xfhs fwd-h xf-trust def-host)
+                  (resolve-forwarded-proto nil fwd-p xf-trust def-proto)
+                  (resolve-forwarded-host nil fwd-h xf-trust def-host)
                   t)))
              (t
               (let ((xf-trust (fx> (trustedproxycfg-max-hops cfg) 0)))

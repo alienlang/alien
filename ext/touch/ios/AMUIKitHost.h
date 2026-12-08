@@ -91,6 +91,24 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 - (BOOL)handleDeepLinkURL:(NSURL *)url;
 /* Wave 13B: multi-chunk AMBS v2 host transport (main-thread only). */
 - (int)applyAmbsChunk:(NSData *)chunk;
+/* Wave 14C: variable-height LazyList, sticky headers & gesture reducers (main-thread only). */
+- (int)varlistInitCount:(uint32_t)count defaultHeightQ4:(int32_t)defaultHeightQ4;
+- (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4
+                   anchorIndex:(uint32_t)anchorIdx scrollYQ4:(int64_t)oldScrollQ4
+                   viewportHQ4:(int64_t)viewportHQ4
+                      outDelta:(int64_t *_Nullable)outDelta
+                   outScrollQ4:(int64_t *_Nullable)outScrollQ4;
+- (int)varlistWindowForScrollYQ4:(int64_t)scrollYQ4 viewportHQ4:(int64_t)viewportHQ4
+                        overscan:(uint32_t)overscan outWindow:(AmVarListWindow *)outWindow;
+- (int)stickyHeaderForSections:(const AmPrimSection *_Nullable)sections count:(size_t)count
+                     scrollYQ4:(int64_t)scrollYQ4 outPinned:(AmPrimPinned *)outPinned;
+- (AmPrimGesture)pullStepState:(AmPrimGesture)state event:(AmPrimEvent)ev dragQ4:(int64_t)dragQ4;
+- (AmPrimGesture)sheetStepState:(AmPrimGesture)state event:(AmPrimEvent)ev yQ4:(int64_t)yQ4
+                     velocityQ4:(int64_t)velQ4 viewportHQ4:(int64_t)vpHQ4
+                     keyboardQ4:(int64_t)kbQ4 peekQ4:(int64_t)peekQ4
+                          topQ4:(int64_t)topQ4 dismiss:(BOOL)dismiss;
+- (AmPrimGesture)swipeStepState:(AmPrimGesture)state event:(AmPrimEvent)ev travelQ4:(int64_t)travelQ4
+                     rowWidthQ4:(int64_t)rowWidthQ4 actionWidthQ4:(int64_t)actionWidthQ4;
 @end
 #endif
 #endif

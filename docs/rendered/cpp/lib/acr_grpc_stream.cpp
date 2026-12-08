@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 117 fns, 21 structs | 69 effectful]
+// [Alien pure view (cpp) | 118 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -827,6 +827,7 @@ struct GcStream {
   int64_t unacked;
   bool headers_done;
   int64_t http_status;
+  int64_t interim;
   std::unordered_map<std::string, std::string> headers;
   std::unordered_map<std::string, std::string> trailers;
   GrpcInput in_buf;
@@ -841,8 +842,8 @@ struct GcStream {
   std::optional<std::pair<AlPid<GcReply>, int64_t>> finish_waiter;
 };
 
-[[nodiscard]] inline GcStream make_gcstream(int64_t send_win, MsgQueue out, int64_t out_off, int64_t out_bytes, bool local_closing, bool local_closed, int64_t recv_win, int64_t unacked, bool headers_done, int64_t http_status, std::unordered_map<std::string, std::string> headers, std::unordered_map<std::string, std::string> trailers, GrpcInput in_buf, MsgQueue in_msgs, bool done, int64_t status, std::string message, int64_t deadline, std::optional<std::pair<AlPid<GcReply>, int64_t>> send_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> close_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> recv_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> finish_waiter) {
-  return GcStream{std::move(send_win), std::move(out), std::move(out_off), std::move(out_bytes), std::move(local_closing), std::move(local_closed), std::move(recv_win), std::move(unacked), std::move(headers_done), std::move(http_status), std::move(headers), std::move(trailers), std::move(in_buf), std::move(in_msgs), std::move(done), std::move(status), std::move(message), std::move(deadline), std::move(send_waiter), std::move(close_waiter), std::move(recv_waiter), std::move(finish_waiter)};
+[[nodiscard]] inline GcStream make_gcstream(int64_t send_win, MsgQueue out, int64_t out_off, int64_t out_bytes, bool local_closing, bool local_closed, int64_t recv_win, int64_t unacked, bool headers_done, int64_t http_status, int64_t interim, std::unordered_map<std::string, std::string> headers, std::unordered_map<std::string, std::string> trailers, GrpcInput in_buf, MsgQueue in_msgs, bool done, int64_t status, std::string message, int64_t deadline, std::optional<std::pair<AlPid<GcReply>, int64_t>> send_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> close_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> recv_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> finish_waiter) {
+  return GcStream{std::move(send_win), std::move(out), std::move(out_off), std::move(out_bytes), std::move(local_closing), std::move(local_closed), std::move(recv_win), std::move(unacked), std::move(headers_done), std::move(http_status), std::move(interim), std::move(headers), std::move(trailers), std::move(in_buf), std::move(in_msgs), std::move(done), std::move(status), std::move(message), std::move(deadline), std::move(send_waiter), std::move(close_waiter), std::move(recv_waiter), std::move(finish_waiter)};
 }
 
 /// Complete state of a streaming client connection coordinator.
@@ -864,13 +865,15 @@ struct GcConn {
   int64_t peer_max_frame;
   int64_t peer_max_streams;
   bool goaway_in;
+  bool got_settings;
+  int64_t ctl_recv;
   int64_t max_recv;
   int64_t max_send;
   std::vector<std::string> wbuf;
 };
 
-[[nodiscard]] inline GcConn make_gcconn(h2::H2transport tr, std::string scheme, std::string authority, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GcStream> streams, int64_t next_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, int64_t peer_max_streams, bool goaway_in, int64_t max_recv, int64_t max_send, std::vector<std::string> wbuf) {
-  return GcConn{std::move(tr), std::move(scheme), std::move(authority), std::move(dec), std::move(enc), std::move(streams), std::move(next_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(peer_max_streams), std::move(goaway_in), std::move(max_recv), std::move(max_send), std::move(wbuf)};
+[[nodiscard]] inline GcConn make_gcconn(h2::H2transport tr, std::string scheme, std::string authority, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GcStream> streams, int64_t next_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, int64_t peer_max_streams, bool goaway_in, bool got_settings, int64_t ctl_recv, int64_t max_recv, int64_t max_send, std::vector<std::string> wbuf) {
+  return GcConn{std::move(tr), std::move(scheme), std::move(authority), std::move(dec), std::move(enc), std::move(streams), std::move(next_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(peer_max_streams), std::move(goaway_in), std::move(got_settings), std::move(ctl_recv), std::move(max_recv), std::move(max_send), std::move(wbuf)};
 }
 
 /// Result of one outbound DATA drain pass on the streaming client.
@@ -935,6 +938,7 @@ struct GcPass;
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> gc_map_pairs(std::unordered_map<std::string, std::string> m, std::vector<std::string> ks, std::vector<std::pair<std::string, std::string>> acc);
 [[nodiscard]] bool gc_flush(GcConn st);
 [[nodiscard]] GcConn gc_shutdown(GcConn st, std::string detail);
+[[nodiscard]] AlSym gc_closed_loop(GcConn st);
 
 /// Canonical upper-case name of a gRPC status code, or "CODE_<n>" for codes outside 0..16.
 [[nodiscard]] std::string grpc_status_name_impl(int64_t code) {
@@ -2063,6 +2067,7 @@ struct GcPass;
       int64_t{0},
       nullptr,
       int64_t{0},
+      int64_t{0},
       AlMap{},
       AlMap{},
       grpc_input_empty(),
@@ -2297,14 +2302,27 @@ struct GcPass;
   }
 }
 
-/// Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+/// Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+/// and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
 // local
 // effects: (!io !actors !try)
 [[nodiscard]] std::optional<GcConn> gc_fatal(GcConn st, int64_t code, std::string detail) {
   const auto st1 = gc_push(st, h2::acr_h2_frame_goaway(int64_t{0}, code, detail));
   (void)(gc_flush(st1));
-  (void)(gc_shutdown(st1, detail));
+  (void)(gc_closed_loop(gc_shutdown(st1, detail)));
   return std::nullopt;
+}
+
+/// Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+// local
+// effects: (!io !actors !try)
+[[nodiscard]] std::optional<GcConn> gc_ctl_reserve(GcConn st) {
+  const auto nrecv = al_fx_add(st.ctl_recv, int64_t{1});
+  if (nrecv > h2::acr_h2_max_ctl_frames()) {
+    return gc_fatal(st, int64_t{11}, "control frame flood");
+  } else {
+    return gcconn_with_ctl_recv(st, nrecv);
+  }
 }
 
 /// Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
@@ -2335,16 +2353,24 @@ struct GcPass;
         const auto hst = al_head(pr);
         const auto hdrs = gc::md_decode(al_tail(pr));
         if ((hst >= int64_t{100}) && (hst < int64_t{200})) {
-          if (es) {
+          if (es || (hst == int64_t{101})) {
             return gc_complete_stream(
               gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
               sid,
               int64_t{13},
-              "END_STREAM on informational response",
+              "invalid informational response",
+              {}
+            );
+          } else if (s.interim >= int64_t{8}) {
+            return gc_complete_stream(
+              gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{11})),
+              sid,
+              int64_t{13},
+              "too many interim responses",
               {}
             );
           } else {
-            return st1;
+            return gc_put(st1, sid, gcstream_with_interim(s, al_fx_add(s.interim, int64_t{1})));
           }
         } else if (es) {
           const auto st_msg = gc_resolve_status(hst, hdrs, {}, true);
@@ -2642,6 +2668,9 @@ struct GcPass;
         );
       }
     }
+  } else if ((!al_truthy(st.got_settings)) &&
+    (!((ftype == int64_t{4}) && ((flags & int64_t{1}) == int64_t{0})))) {
+    return gc_fatal(st, int64_t{1}, "first server frame must be SETTINGS");
   } else if (ftype == int64_t{0}) {
     return gc_on_data(st, frame);
   } else if (ftype == int64_t{1}) {
@@ -2680,17 +2709,29 @@ struct GcPass;
       return st;
     } else {
       const auto r = gc_settings_loop(st, payload, int64_t{0});
-      if (al_head(r) == int64_t{0}) {
-        return gc_drain(gc_push(al_tail(r), h2::acr_h2_frame_settings_ack()));
-      } else {
+      if (!(al_head(r) == int64_t{0})) {
         return gc_fatal(st, al_head(r), "invalid SETTINGS");
+      } else {
+        const auto st1 = gc_ctl_reserve(gcconn_with_got_settings(al_tail(r), true));
+        if (al_is_null(st1)) {
+          return std::nullopt;
+        } else {
+          return gc_drain(gc_push((*st1), h2::acr_h2_frame_settings_ack()));
+        }
       }
     }
+  } else if (ftype == int64_t{5}) {
+    return gc_fatal(st, int64_t{1}, "PUSH_PROMISE received with ENABLE_PUSH=0");
   } else if (ftype == int64_t{6}) {
-    if ((flags & int64_t{1}) == int64_t{0}) {
-      return gc_push(st, h2::acr_h2_frame_ping(payload, true));
-    } else {
+    if (!((flags & int64_t{1}) == int64_t{0})) {
       return st;
+    } else {
+      const auto st1 = gc_ctl_reserve(st);
+      if (al_is_null(st1)) {
+        return std::nullopt;
+      } else {
+        return gc_push((*st1), h2::acr_h2_frame_ping(payload, true));
+      }
     }
   } else if (ftype == int64_t{7}) {
     const auto lsid = (gc::rd_u32(payload, int64_t{0}) & int64_t{2147483647});
@@ -3041,6 +3082,8 @@ struct GcPass;
         int64_t{16384},
         int64_t{100},
         nullptr,
+        nullptr,
+        int64_t{0},
         mr,
         ms,
         nullptr
