@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A type pattern on a newtype over a struct or an ADT tests the base representation when the other members are
+;; disjoint; Wave-T21 previously refused it as `can never match` because the member was read by its own name.
+(struct Pt (x f64) (y f64))
+(newtype P2 Pt)
+(data Shape (Circle (r f64)) (Sq (s f64)))
+(newtype Sh Shape)
+
+;; Struct-based newtype against a string member.
+(def- f ((x (or P2 str))) -> f64 (match x ((: a P2) (pt-y (p2-val a))) ((: w str) 0.0)))
+
+;; ADT-based newtype against an i64 member.
+(def- g ((x (or Sh i64))) -> f64 (match x ((: a Sh) (match (sh-val a) ((Circle r) r) ((Sq s) s))) ((: n i64) -1.0)))
+
+;; Nullable struct-based newtype and `if-match`.
+(def- h ((x (? P2))) -> f64 (if-match (: a P2) x (pt-x (p2-val a)) 9.0))
+
+;; A struct pattern next to a newtype over a different base (an ADT): the struct's test cannot pass `Sh` values.
+(def- k ((x (or Pt Sh))) -> f64 (match x ((Pt a b) (f64+ a b)) ((: s Sh) (match (sh-val s) ((Circle r) r) ((Sq q) q)))))
+
+(def main ()
+  (list (f (make-p2 (make-pt 1.0 4.0))) (f "abc") (g (make-sh (Circle 2.5))) (g (make-sh (Sq 1.5))) (g 3)
+        (h (make-p2 (make-pt 7.0 0.0))) (h nil) (k (make-pt 1.0 2.0)) (k (make-sh (Sq 4.0)))))
