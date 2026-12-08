@@ -8407,9 +8407,30 @@
         "H22_outcome_classification" "H23_blank_cert_conservative" "H24_journal_step" "H25_otp_monotone"
         "H26_sensor_indicator" "H27_consent_bound"))
 
-;; Required qualified theorem names for OsDevAccessObligations.lean.
+;; Required qualified theorem names for OsDevAccessObligations.lean: the 27 statement-type obligations and
+;; the 116 Appendix C.7 witnesses, so deleting or renaming a witness fails closed.
 (def rv-alienhal-obligations-required ()
-  (rv-prefix-names "OsDevAccessObligations.Obl_" (rv-alienhal-safety-stems)))
+  (append (rv-prefix-names "OsDevAccessObligations.Obl_" (rv-alienhal-safety-stems))
+          (rv-prefix-names "OsDevAccessObligations.Obl_W_" (rv-alienhal-witness-stems))))
+
+;; The 116 witness theorem stems of OsDevAccessObligations.lean (one per Appendix C.7 tuple).
+(def rv-alienhal-witness-stems ()
+  (list
+       "chain_pos" "chain_" "life_pos" "life_q" "mmio_pos" "mmio_msix" "mmio_lease" "mmio_winend" "mmio_winend_pos"
+       "irq_pos" "irq_noir" "dma_pos" "dma_hwm2" "dma_kind1" "dma_kind2_pos" "der_pos" "der_reset" "der_oneshot"
+       "der_class" "der_lease" "der_trusted_pos" "der_irq_untrusted_pos" "der_irq_untrusted_noir" "blk_pos"
+       "blk_over" "in_pos" "in_app" "in_sak_pos" "in_sak_unauth" "in_unauth" "in_boot_kbd" "in_desk_nofocus"
+       "in_nodesk_pos" "in_nodesk_nofocus" "in_nodesk_sak_nofocus" "in_boot_sak" "in_boot_ptr" "time_pos" "time_noq"
+       "time_q0_pos" "time_q0_bad" "lo_at" "hi_at" "lo_at_floor" "lo_at_max" "hi_at_max" "mlo_up" "mlo_eq" "mlo_down"
+       "mhi_eq" "mhi_down" "cert_pos" "cert_q1" "rct_pos" "rct_fail" "rct_reset" "apt_pos" "apt_fail_last" "apt_done"
+       "rel_pos" "rel_gen" "alive_pos" "alive_late" "pet_pos" "pet_trial" "pet_trial_stall" "admit_pos"
+       "admit_nobind" "commit_pos" "commit_nofs" "commit_force" "flash_pos" "flash_uncert" "flash_xpage"
+       "flash_inval" "flash_inval_cert" "flash_erase_pos" "flash_erase_ro" "flash_read_pos" "out_not_issued"
+       "out_untrusted" "out_ok" "out_ecc" "out_invalid" "blank_pos" "blank_below" "blank_open0" "rep_prog" "rep_back"
+       "rep_intent" "rep_intent_args" "rep_intent_range" "rep_done" "rep_done_orphan" "rep_intent_bad" "rep_bad"
+       "rep_bad_pending" "rep_units_max" "otp_pos" "otp_back" "otp_neg_cur" "sen_pos" "sen_dark" "sen_led0_pos"
+       "sen_led0_noui" "sen_led2_pos" "sen_expired" "sen_epoch" "sen_sess" "con_pos" "con_expired" "con_locked"
+       "con_consumer" "con_epoch" "con_minter" "con_nobind"))
 
 ;; Required qualified theorem names for AlienOsDevCert.lean (the certified properties of Section 4.6).
 (def rv-alienhal-cert-required ()

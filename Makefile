@@ -1123,7 +1123,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
-# 100% #print axioms, 7 negative mutation tests, plus runtime parity of all 28 roots and Root 1 parity with
+# 100% #print axioms, 11 negative mutation tests, plus runtime parity of all 28 roots and Root 1 parity with
 # AlienFS os-acc-chain-alive). FAILS, exit 1, if lean is missing from PATH.
 verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
