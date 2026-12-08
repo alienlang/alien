@@ -372,7 +372,10 @@ xal_xao6_entry_name(Fn) ->
                                 true -> "xa-compile-rt-xao7-a64";
                                 false -> case (Fn =:= "xa-compile-rt-xao-air-x64") of
                                     true -> "xa-compile-rt-xao7-air-x64";
-                                    false -> nil
+                                    false -> case (Fn =:= "xa-compile-rt-acr-xao-air-x64") of
+                                        true -> "xa-compile-rt-acr-xao7-air-x64";
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -758,17 +761,11 @@ xal_build_tc_mode(Mode) ->
         false -> al_sub(Mode, 0, I)
     end.
 
-%% Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+%% Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 % local
 % -spec xal_build_dd_flags(string()) -> xal_strlist().
 xal_build_dd_flags(Mode) ->
-    (case al_truthy(xal_verify_ir_mode_p(Mode)) of
-    true -> ["--verify-ir"];
-    false -> nil
-end ++ case (string_find(Mode, "+fp-contract=fast", 0) >= 0) of
-    true -> ["--fp-contract=fast"];
-    false -> nil
-end).
+    xal_build_dd_flags_ext(Mode).
 
 %% Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 % !caps: (!io !fs !exec)
@@ -782,6 +779,14 @@ xal_exec_compile_job_xao_nt(Job, Ts) ->
             CallFn = al_at(Job, 2),
             Label = al_at(Job, 3),
             Cdir = al_at(Job, 4),
+            Bmode = al_vec_get_or(Job, 8, nil),
+            Dd = case is_list(Bmode) of
+                true -> xal_build_dd_flags_ext(Bmode);
+                false -> case al_truthy(Bmode) of
+                    true -> ["--verify-ir"];
+                    false -> nil
+                end
+            end,
             xal_compile_one_xao_mode(
                 [Comp, "--call", CallFn],
                 OutXao2,
@@ -790,10 +795,7 @@ xal_exec_compile_job_xao_nt(Job, Ts) ->
                 Label,
                 al_at(Job, 7),
                 Ts,
-                case al_truthy(al_vec_get_or(Job, 8, nil)) of
-                    true -> ["--verify-ir"];
-                    false -> nil
-                end
+                Dd
             );
         false ->
             SrcPath = al_at(Job, 2),
@@ -906,27 +908,30 @@ xal_cleanup_job_tmps(Job, Ts) ->
             sys_unlink(xal_path_join(Cdir_1, (".tmp_mpre_" ++ Suffix_1))),
             sys_unlink(xal_path_join(Cdir_1, (".tmp_xme_" ++ Suffix_1))),
             xal_cleanup_atomic_tmps(Out, ("xme" ++ al_str(Idx_1)), Ts);
-            false -> case (Kind =:= base) of
-                true -> Label = al_at(Job, 3),
-                Cdir_2 = al_at(Job, 4),
-                sys_unlink(xal_path_join(Cdir_2, (".tmp_x1_" ++ Label ++ "_" ++ Ts ++ ".xao"))),
-                xal_cleanup_atomic_tmps(Out, Label, Ts);
-                false -> ObjId = al_at(Job, 3),
-                Meta_2 = al_at(Job, 4),
-                Stem = al_at(Meta_2, 0),
-                Cdir_3 = al_at(Meta_2, 2),
-                Idx_2 = al_at(Meta_2, 3),
-                Tag = ("u" ++ al_str(Idx_2)),
-                Suffix_2 = (Tag ++ "_" ++ Ts ++ "_" ++ ObjId ++ Stem ++ ".aln"),
-                sys_unlink(xal_path_join(Cdir_3, (".tmp_ext_" ++ Suffix_2))),
-                sys_unlink(xal_path_join(Cdir_3, (".tmp_source_" ++ Suffix_2))),
-                sys_unlink(xal_path_join(Cdir_3, (".tmp_x1_" ++ Tag ++ "_" ++ Ts ++ ".xao"))),
-                xal_cleanup_atomic_tmps(Out, Tag, Ts)
+            false -> case (Kind =:= upre) of
+                true -> xal_cleanup_upre_tmps(Job, Ts);
+                false -> case (Kind =:= base) of
+                    true -> Label = al_at(Job, 3),
+                    Cdir_2 = al_at(Job, 4),
+                    sys_unlink(xal_path_join(Cdir_2, (".tmp_x1_" ++ Label ++ "_" ++ Ts ++ ".xao"))),
+                    xal_cleanup_atomic_tmps(Out, Label, Ts);
+                    false -> ObjId = al_at(Job, 3),
+                    Meta_2 = al_at(Job, 4),
+                    Stem = al_at(Meta_2, 0),
+                    Cdir_3 = al_at(Meta_2, 2),
+                    Idx_2 = al_at(Meta_2, 3),
+                    Tag = ("u" ++ al_str(Idx_2)),
+                    Suffix_2 = (Tag ++ "_" ++ Ts ++ "_" ++ ObjId ++ Stem ++ ".aln"),
+                    sys_unlink(xal_path_join(Cdir_3, (".tmp_ext_" ++ Suffix_2))),
+                    sys_unlink(xal_path_join(Cdir_3, (".tmp_source_" ++ Suffix_2))),
+                    sys_unlink(xal_path_join(Cdir_3, (".tmp_x1_" ++ Tag ++ "_" ++ Ts ++ ".xao"))),
+                    xal_cleanup_atomic_tmps(Out, Tag, Ts)
+                end
             end
         end
     end.
 
-%% Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+%% Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 % !caps: (!io !fs !exec)
 % -spec xal_exec_compile_job_nt(list(), string()) -> any().
 xal_exec_compile_job_nt(Job, Ts) ->
@@ -934,7 +939,10 @@ xal_exec_compile_job_nt(Job, Ts) ->
         true -> xal_exec_iface_job_nt(Job, Ts);
         false -> case (al_at(Job, 0) =:= mexp) of
             true -> xal_exec_mexp_job_nt(Job, Ts);
-            false -> xal_exec_compile_job_xao_nt(Job, Ts)
+            false -> case (al_at(Job, 0) =:= upre) of
+                true -> xal_exec_upre_job_nt(Job, Ts);
+                false -> xal_exec_compile_job_xao_nt(Job, Ts)
+            end
         end
     end.
 

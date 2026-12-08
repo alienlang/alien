@@ -1699,13 +1699,17 @@ func gsOnFinish(st GsConn, sid int64, status int64, message string, payload stri
 				sid,
 			)
 		} else {
-			return gsDrain(
-				gsPut(
-					st1,
-					sid,
+			in1 := gsstreamIn(s1)
+			nbuf := gs.grpcBufSub(gsconnBufBytes(st1), gsstreamRecvBytes(s1))
+			s2 := gsstreamWithRecvBytes(
+				gsstreamWithIn(
 					gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true),
+					makeGsinstate(gsinstateActive(in1), gs.grpcInputEmpty(), gs.mqEmpty(), nil, nil),
 				),
+				0,
 			)
+			gsAckPull(gsinstateWaiter(in1), gs.grpcrecverr(1, "stream closed"))
+			return gsDrain(gsPut(gsconnWithBufBytes(st1, nbuf), sid, s2))
 		}
 	}
 }
@@ -2610,6 +2614,8 @@ func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *G
 				),
 			), ""))) {
 				return gsReset(st1, sid, 1)
+			} else if alTruthy(gsstreamFinished(s)) {
+				return gsPut(st1, sid, gsstreamWithRemoteClosed(s, true))
 			} else if alTruthy(gsinstateActive(gsstreamIn(s))) {
 				return gsOnDataStream(st1, sid, s, "", 0, true, atNs)
 			} else {
@@ -2810,18 +2816,25 @@ func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 	} else {
 		st0 := gsCreditConn(gsconnWithConnRecvWin(st, cwin), n)
 		ss := gsconnStreams(st0)
-		if ((!(alHas(ss, sid))) && alTruthy(gsIdleSidP(st0, sid))) {
+		s0 := alMapGetOr(ss, sid, nil)
+		if ((s0 == nil) && alTruthy(gsIdleSidP(st0, sid))) {
 			return gsFatal(st0, 1, "DATA on idle stream")
-		} else if (!(alHas(ss, sid))) {
+		} else if (s0 == nil) {
 			return st0
-		} else if alTruthy(gsstreamRemoteClosed(alGet(ss, sid))) {
+		} else if alTruthy(gsstreamRemoteClosed(s0)) {
 			return gsReset(st0, sid, 5)
-		} else if (alWrap((gsstreamRecvWin(alGet(ss, sid)) - n)) < 0) {
+		} else if (alWrap((gsstreamRecvWin(s0) - n)) < 0) {
 			return gsReset(st0, sid, 3)
-		} else if alTruthy(gsinstateActive(gsstreamIn(alGet(ss, sid)))) {
-			return gsOnDataStream(st0, sid, alGet(ss, sid), gc.stripData(flags, payload), n, es, atNs)
+		} else if alTruthy(gsstreamFinished(s0)) {
+			return gsPut(
+				st0,
+				sid,
+				gsstreamWithRemoteClosed(gsstreamWithRecvWin(s0, alWrap((gsstreamRecvWin(s0) - n))), es),
+			)
+		} else if alTruthy(gsinstateActive(gsstreamIn(s0))) {
+			return gsOnDataStream(st0, sid, s0, gc.stripData(flags, payload), n, es, atNs)
 		} else {
-			s := alGet(ss, sid)
+			s := s0
 			data := gc.stripData(flags, payload)
 			dlen := alLen(data)
 			total := alWrap((gsstreamRecvBytes(s) + dlen))
@@ -3149,7 +3162,11 @@ func gsExpireDue(st GsConn, keys []int64, now int64) GsConn {
 				if alTruthy(gsExpiredP(s, now)) {
 					return gsExpire(st, sid, s)
 				} else if alTruthy(gsStalledP(s, now, gsIdleNs(st))) {
-					return gsReject(st, sid, nil, 1, "request idle timeout")
+					if alTruthy(gsstreamRespStarted(s)) {
+						return gsReset(st, sid, 8)
+					} else {
+						return gsReject(st, sid, nil, 1, "request idle timeout")
+					}
 				} else {
 					return st
 				}

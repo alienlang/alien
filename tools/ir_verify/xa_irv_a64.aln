@@ -169,7 +169,7 @@
                 (not (fx= (xav-i1 ins) (xav-i2 ins))) (not (fx= (xav-i1 ins) (xav-i3 ins))))
          "" (cat fn-name "@" (str idx) ": invalid stlxr operand")))
       ((add-r adds-r sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
-              sdiv udiv lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
+              sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
               crc32cb crc32ch crc32cw crc32cx v-sha256h v-sha256h2 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4
               casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
               swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
@@ -361,10 +361,10 @@
     (else (cat fn-name "@" (str idx) ": unknown or disallowed AArch64 opcode: " (str op)))))
 
 ;; Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-(def xav-a64-check-inst-op (ins (fn-name str) (idx i64) (prev-trap-bl bool)) -> str
+(def xav-a64-check-inst-op (ins (fn-name str) (idx i64) (prev-trap-bl bool) (strict-p bool)) -> str
   (cond
     ((not (pairp ins)) (cat fn-name "@" (str idx) ": non-list AArch64 instruction"))
-    ((xav-a64-d4a-priv-op-p (car ins)) (xav-a64-chk-d4a-op ins fn-name idx))
+    ((xav-a64-d4a-priv-op-p (car ins)) (xav-a64-chk-d4a-op ins fn-name idx strict-p))
     ((xav-a64-priv-op-p (car ins))
      (cat fn-name "@" (str idx) ": forbidden privileged/system instruction: " (str (car ins))))
     ((and (eq (car ins) 'brk) (not prev-trap-bl))
@@ -584,7 +584,7 @@
       (v-dup-gpr (xav-a64-reg-bit (xav-i3 ins) nil))
       ((add-r adds-r sub-r subs-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
         and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr
-        eor-r-lsl eor-r-lsr eor-r-asr mul smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32
+        eor-r-lsl eor-r-lsr eor-r-asr mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32
         crc32cb crc32ch crc32cw crc32cx csel csinc csinv csneg)
        (fxor (xav-a64-reg-bit (xav-i2 ins) nil) (xav-a64-reg-bit (xav-i3 ins) nil)))
       ((madd msub)
@@ -2305,16 +2305,16 @@
            (ll1 (if is-lbl (put llbls lk t) llbls)))
       (xav-a64-index-loop (cdr insts) (fx+ idx 1) ns nb1 (xav-a64-term-op-p op) blks1 l2b1 ll1))))
 
-;; Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels).
-(def- xav-a64-precheck-loop ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str)) -> str
+;; Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+(def- xav-a64-precheck-loop ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool)) -> str
   (if (fx>= i n)
     ""
     (let* ((ins (at imap i))
-           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl)))
+           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p)))
       (if (not (equal e ""))
         e
         (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins)))))
-          (xav-a64-precheck-loop imap (fx+ i 1) n is-trap-bl fn-name))))))
+          (xav-a64-precheck-loop imap (fx+ i 1) n is-trap-bl fn-name strict-p))))))
 
 ;; Clone an AArch64 32-slot abstract state vector for an edge refinement.
 (def- xav-a64-st-clone ((st vec)) -> vec
@@ -2833,7 +2833,7 @@
                  (entry-ins (if has-align (at imap 1) i0)))
             (if (not (and (pairp entry-ins) (eq (car entry-ins) 'lbl) (equal (nth 1 entry-ins) fn-name)))
               (values nil (cat fn-name ": AArch64 function must start with (lbl \"" fn-name "\")") 0)
-              (let ((pe (if (pairp cfg) "" (xav-a64-precheck-loop imap 0 n nil fn-name))))
+              (let ((pe (if (pairp cfg) "" (xav-a64-precheck-loop imap 0 n nil fn-name strict-p))))
                 (if (not (equal pe ""))
                   (values nil pe 0)
                   (let* ((ix (if (pairp cfg) nil (xav-a64-index-loop insts 0 0 0 nil nil (map) (map))))
@@ -2916,7 +2916,7 @@
                 (let ((dup (xav-a64-dup-entry-err mir-fns (map) (equal mode "a64-alien-s"))))
                   (if (not (null dup))
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
-                    (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)))
+                    (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)) strict-p)
                      (let* ((entries (if (fx= (map-len added) 0) env1 (xav-a64-env-fix-rounds cfgs env1 added 63)))
                            (roots (xav-a64-alloc-roots cfgs entries (xav-a64-env-extents cfgs entries (map)) strict-p
                                     (xav-a64-env-roots cfgs entries strict-p))))

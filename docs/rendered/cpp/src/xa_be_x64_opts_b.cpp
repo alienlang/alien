@@ -2339,6 +2339,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (op == int64_t{64}) ||
         (op == int64_t{65}) ||
         (op == int64_t{66}) ||
+        (op == int64_t{238}) ||
         (op == int64_t{67}) ||
         (op == int64_t{80}) ||
         (op == int64_t{84}) ||

@@ -3822,6 +3822,24 @@ function xaAcrRtCoreStackAttach(): unknown {
                 ]
               ]
             ],
+            [
+              sym("let"),
+              [
+                [
+                  sym("pol"),
+                  sym("i64"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_max"]], 0n]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("+"), sym("ntc"), 122992n]],
+                0n,
+                [sym("if"), [sym("<"), sym("pol"), 0n], [sym("-"), 0n, sym("pol")], sym("pol")]
+              ]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("ntc"), 123000n]], 0n, 0n],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 24n, sym("srsp")],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 40n, sym("stk")],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 32n, sym("ntc")],
@@ -7785,63 +7803,64 @@ function xaAcrRtCoreOldPool(): unknown {
             sym("if"),
             [sym("!="), [sym("call"), "rt_acr_old_pool_reserve", sym("sz"), sym("cap")], 0n],
             [
-              sym("progn"),
+              sym("let*"),
               [
-                sym("let"),
                 [
+                  sym("zlen0"),
+                  sym("i64"),
                   [
-                    sym("zlen"),
-                    sym("i64"),
-                    [
-                      sym("if"),
-                      [sym("or"), [sym("<"), sym("used"), 0n], [sym("u>"), sym("used"), sym("sz")]],
-                      sym("sz"),
-                      [sym("and"), [sym("+"), sym("used"), 7n], -8n]
-                    ]
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("used"), 0n], [sym("u>"), sym("used"), sym("sz")]],
+                    sym("sz"),
+                    [sym("and"), [sym("+"), sym("used"), 7n], -8n]
                   ]
                 ],
-                [sym("if"), [sym("u>"), sym("zlen"), sym("sz")], [sym("set!"), sym("zlen"), sym("sz")]],
                 [
-                  sym("if"),
-                  [sym(">"), sym("zlen"), 0n],
-                  [sym("call-void"), "rt_acr_old_zero", sym("p"), sym("sz"), sym("zlen")]
+                  sym("zlen"),
+                  sym("i64"),
+                  [sym("if"), [sym("u>"), sym("zlen0"), sym("sz")], sym("sz"), sym("zlen0")]
+                ],
+                [
+                  sym("mslot"),
+                  sym("i64"),
+                  [sym("call"), "rt_acr_mag_slot", [sym("+"), 127792n, [sym("shl"), sym("b"), 4n]]]
+                ],
+                [sym("wcap"), sym("i64"), [sym("if"), [sym(">"), sym("b"), 3n], 1n, [sym("shr"), 8n, sym("b")]]]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("mslot"), 0n],
+                [
+                  sym("let"),
+                  [[sym("cnt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n]]],
+                  [
+                    sym("if"),
+                    [sym("<"), sym("cnt"), sym("wcap")],
+                    [
+                      sym("progn"),
+                      [
+                        sym("if"),
+                        [sym(">"), sym("zlen"), 0n],
+                        [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0n], sym("zlen")]
+                      ],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("p")],
+                        0n,
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n]
+                      ],
+                      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n, sym("p")],
+                      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n, [sym("+"), sym("cnt"), 1n]],
+                      [sym("ret")]
+                    ]
+                  ]
                 ]
               ],
               [
-                sym("let"),
-                [
-                  [
-                    sym("mslot"),
-                    sym("i64"),
-                    [sym("call"), "rt_acr_mag_slot", [sym("+"), 127792n, [sym("shl"), sym("b"), 4n]]]
-                  ],
-                  [sym("wcap"), sym("i64"), [sym("if"), [sym(">"), sym("b"), 3n], 1n, [sym("shr"), 8n, sym("b")]]]
-                ],
-                [
-                  sym("if"),
-                  [sym("!="), sym("mslot"), 0n],
-                  [
-                    sym("let"),
-                    [[sym("cnt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n]]],
-                    [
-                      sym("if"),
-                      [sym("<"), sym("cnt"), sym("wcap")],
-                      [
-                        sym("progn"),
-                        [
-                          sym("store"),
-                          sym("i64"),
-                          [sym("i64->ptr"), sym("p")],
-                          0n,
-                          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n]
-                        ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n, sym("p")],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n, [sym("+"), sym("cnt"), 1n]],
-                        [sym("ret")]
-                      ]
-                    ]
-                  ]
-                ]
+                sym("if"),
+                [sym(">"), sym("zlen"), 0n],
+                [sym("call-void"), "rt_acr_old_zero", sym("p"), sym("sz"), sym("zlen")]
               ],
               [
                 sym("let*"),
@@ -7878,9 +7897,18 @@ function xaAcrRtCoreOldPool(): unknown {
                   0n,
                   [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cp")], 0n], 1n]
                 ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("lk")], 0n, 0n],
-                [sym("ret")]
-              ]
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("lk")], 0n, 0n]
+              ],
+              [
+                sym("if"),
+                [
+                  sym("u>"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_old_pool_bytes"]], 0n],
+                  [sym("call"), "rt_acr_old_warm_cap"]
+                ],
+                [sym("call-void"), "rt_acr_old_pool_trim_idle", 0n, 0n, 0n, -1n]
+              ],
+              [sym("ret")]
             ]
           ]
         ]
