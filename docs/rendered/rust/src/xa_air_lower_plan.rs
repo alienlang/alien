@@ -1796,7 +1796,10 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     let callee_rty = (if rcc.is_none() { "val" } else { tail(rcc) });
     let rty_ok = (callee_rty == xa_air_l_rcc_cur_rty(st0));
     let tg = xa_air_l_tail_retguard_kind(st0);
-    let bm = xa_bor_utbl_bmask(fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5));
+    let bm = xa_bor_utbl_bmask(
+        xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st0)),
+        xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5)
+    );
     let battrs = (if (bm > 0) { vec![vec!["bmask", bm]] } else { None });
     if (xa_list_len(vnames) > 1030) {
         xa_air_l_cont(vec![sym("err"), "Too many call arguments (max 1030)"], kstk, st0)

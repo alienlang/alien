@@ -401,8 +401,8 @@ func xaAirM4bTmplLinkAt(s any, i any, n any) any {
 	}
 }
 
-// Read the optional feature-precondition lines between link metadata and machine records.
-// local
+// Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+// emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
 func xaAirM4bTmplReadFpre(text any, i any, n any, p any) any {
 	if ((i >= n) || (!(alTruthy(stringEqAt(text, i, "(fpre "))))) {
 		return alCons(i, p)
