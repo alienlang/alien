@@ -3302,7 +3302,29 @@ function xaW13StBeChecks(bad) {
       ? b2
       : cons(sym("mir-reject"), b2)
   );
-  return xaW13StHookChecks(xaW13StLayoutChecks(b3));
+  const b4 = (
+    (al_truthy(xaW13StRaisesP((() => {
+        return xaInstSize([227n, 0n, 1n], 0n);
+      }), "Unknown x86-64 MIR opcode: 227")) &&
+      al_truthy(xaW13StRaisesP((() => {
+        return xaEncInstRaw([227n, 0n, 1n, 0n], 0n, new Map(), null);
+      }), "Unknown x86-64 MIR opcode")) &&
+      al_truthy(xaW13StRaisesP((() => {
+        return xaEncInstRaw([146n, 0n, 1n], 0n, new Map(), null);
+      }), "Unknown x86-64 MIR opcode")) &&
+      al_truthy(xaW13StRaisesP((() => {
+        return xaEncInstRaw([-1n, 0n], 0n, new Map(), null);
+      }), "Unknown x86-64 MIR opcode")) &&
+      al_truthy(xaW13StRaisesP((() => {
+        return xaGasInst([227n, 0n, 1n, 2n]);
+      }), "Unknown x86-64 MIR opcode")) &&
+      (xaInstSize([66n, 1n], 0n) === 3n) &&
+      (xaEncChunksLen(xaEncInstRaw([66n, 1n], 0n, new Map(), null), 0n) === 3n) &&
+      al_equal(xaGasInst([37n, 1n, 2n]), "  imul rcx, rdx\n"))
+      ? b3
+      : cons(sym("mir-unknown"), b3)
+  );
+  return xaW13StHookChecks(xaW13StLayoutChecks(b4));
 }
 
 /** Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`. */
@@ -3528,8 +3550,8 @@ function xaW13StNils(n, acc) {
 
 /**
  * W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
- * clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
- * reproduces today's conventions. Returns t or raises with the failing labels.
+ * clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+ * closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
  */
 /** @caps (!io !try) */
 function xaW13ScaffoldSelftest() {
