@@ -41,6 +41,10 @@
     ((equal name "bytes-aes128-gcm-open") (list 4 "rt_b_bytes_aes128_gcm_open" "rt_clo_bytes_aes128_gcm_open"))
     ((equal name "bytes-aes256-gcm-seal") (list 4 "rt_b_bytes_aes256_gcm_seal" "rt_clo_bytes_aes256_gcm_seal"))
     ((equal name "bytes-aes256-gcm-open") (list 4 "rt_b_bytes_aes256_gcm_open" "rt_clo_bytes_aes256_gcm_open"))
+    ((equal name "bytes-aes128-gcm-seal-iv") (list 4 "rt_b_bytes_aes128_gcm_seal_iv" "rt_clo_bytes_aes128_gcm_seal_iv"))
+    ((equal name "bytes-aes128-gcm-open-iv") (list 4 "rt_b_bytes_aes128_gcm_open_iv" "rt_clo_bytes_aes128_gcm_open_iv"))
+    ((equal name "bytes-aes256-gcm-seal-iv") (list 4 "rt_b_bytes_aes256_gcm_seal_iv" "rt_clo_bytes_aes256_gcm_seal_iv"))
+    ((equal name "bytes-aes256-gcm-open-iv") (list 4 "rt_b_bytes_aes256_gcm_open_iv" "rt_clo_bytes_aes256_gcm_open_iv"))
     ((equal name "bytes-chacha20-poly1305-seal") (list 4 "rt_b_bytes_chacha20_poly1305_seal" "rt_clo_bytes_chacha20_poly1305_seal"))
     ((equal name "bytes-chacha20-poly1305-open") (list 4 "rt_b_bytes_chacha20_poly1305_open" "rt_clo_bytes_chacha20_poly1305_open"))
     ((equal name "bytes-keccak-f1600") (list 1 "rt_b_bytes_keccak_f1600" "rt_clo_bytes_keccak_f1600"))
@@ -88,6 +92,7 @@
 ;; The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
 (def xa-word-aead4-p (hn)
   (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open" "bytes-aes256-gcm-seal" "bytes-aes256-gcm-open"
+                "bytes-aes128-gcm-seal-iv" "bytes-aes128-gcm-open-iv" "bytes-aes256-gcm-seal-iv" "bytes-aes256-gcm-open-iv"
                 "bytes-chacha20-poly1305-seal" "bytes-chacha20-poly1305-open"))
 
 ;; The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
@@ -118,7 +123,9 @@
     ((and (equal argc 2) (equal hn "bytes-aes128-ecb-block")) "str")
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
-    ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes256-gcm-seal" "bytes-chacha20-poly1305-seal"))
+    ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes256-gcm-seal"
+                                        "bytes-aes128-gcm-seal-iv" "bytes-aes256-gcm-seal-iv"
+                                        "bytes-chacha20-poly1305-seal"))
      "str")
     ((and (equal argc 1) (equal hn "f64->bits")) "int")
     ((and (equal argc 1) (xa-str-in hn "bits->f64" "f16-bits->f32")) "f64")
@@ -179,6 +186,7 @@
     ((or (equal rtn "rt_b_vec_make") (equal rtn "rt_b_list_to_vec")) "vec")
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
                     "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes256_gcm_seal"
+                    "rt_b_bytes_aes128_gcm_seal_iv" "rt_b_bytes_aes256_gcm_seal_iv"
                     "rt_b_bytes_chacha20_poly1305_seal" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str"
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
                     "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
@@ -251,6 +259,8 @@
   (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
              "rt_b_bytes_aes256_gcm_seal" "rt_b_bytes_aes256_gcm_open"
+             "rt_b_bytes_aes128_gcm_seal_iv" "rt_b_bytes_aes128_gcm_open_iv"
+             "rt_b_bytes_aes256_gcm_seal_iv" "rt_b_bytes_aes256_gcm_open_iv"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
              "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"))
