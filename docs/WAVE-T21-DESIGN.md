@@ -445,9 +445,10 @@ identity of a runtime value is decided statically or rejected:
    a non-ADT scrutinee binds variant fields opaque (`xa-gtyp-eval-mfld`). A binder the checker types by joining
    members (a final binder arm, the value `(: p vec)`, `(: p map)` or `(: p any)` narrows for `p`, a record field
    binder, a binder of `or` alternatives holding record or type patterns) keeps the gradual join only when it loses no
-   member's type; when the join would be `any`, or would give an `any` slot or field, a bare container or an open
-   record tail to a member without one, or would give a bare vector kind another member's element type and length (an
-   inferred length-indexed vector, at any step of the join), the binder takes the closed union of the members
+   member's type; when the join would be `any` (at any step of the join when no member is `any`, so a later
+   negative-obligation member cannot wash `any` into itself), or would give an `any` slot or field, a bare container or
+   an open record tail to a member without one, or would give a bare vector kind another member's element type and length
+   (an inferred length-indexed vector, at any step of the join), the binder takes the closed union of the members
    (`xa-mty-join-lossy-p`), so `(or (tuple i64 UserId) DO)`, `(or UserId i64)` or `(or (vec OrderId 2) vec)` reaches
    the nested pattern or the call instead of `any` or a forged `(vec OrderId 2)`.
 5. **Unions** over one representation are legal types; they erase to the base and guard as the base.
