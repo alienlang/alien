@@ -1,11 +1,16 @@
-;;; tests/touch/test_touch_offline_sync.aln -- Unit, persistence, idempotency,
-;;; fail-closed cursor, and zero-optional-feature-bloat audit for
-;;; lib/touch/offline_sync.aln (opt-in lightweight AlienDB mobile packaging).
+;;; tests/touch/test_touch_offline_sync.aln -- Hardened unit, cold-restart,
+;;; malformed-snapshot rejection, >=2,049-row and escaped-body coverage, and
+;;; zero-optional-feature-bloat audit for lib/touch/offline_sync.aln (opt-in
+;;; lightweight AlienDB mobile packaging).
 
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
 (import touch.offline_sync :as off)
+
+;; Report the exact failed invariant without treating a runtime trap as rejection.
+(def- check ((ok bool) (label str)) -> i64 !try
+  (if ok 0 (error (cat "offline_sync: " label))))
 
 (def- exec-eng ((eng st/DbEngine) (f (fn (st/DbTxn) (res/Result st/DbTxn dbt/DbErr)))) -> st/DbEngine !try
   (match (st/db-exec-txn eng
@@ -38,10 +43,88 @@
     (and (check-no-bloat-list src forbidden)
          (check-no-bloat-list st-src forbidden))))
 
-(def main () -> i64 (!fs-ro !io !try)
-  (let* ((e0 (exec-eng (st/db-empty-engine "touch-offline-test" 100000)
+;; Reject-check helper: typed DbErrConstraint hydrate fail.
+(def- rejects? ((eng st/DbEngine) (raw str)) -> bool !try
+  (match (st/db-exec-txn eng
+           (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+             (match (off/offline-hydrate-json tx raw)
+               ((res/Err e) (res/Err e))
+               ((res/Ok t1) (res/Ok (cons t1 t))))))
+    ((res/Err (dbt/DbErrConstraint _)) t)
+    (_ nil)))
+
+;; Create an engine with tables initialized so the hydrate transaction can run.
+(def- fresh-engine () -> st/DbEngine !try
+  (exec-eng (st/db-empty-engine "offline-fuzz" 100000)
+            (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+              (off/offline-init-tables tx "feed" 0))))
+
+;; Reject all malformed fixtures and report the specific counterexample, if any.
+(def- reject-all ((cases (list str))) -> i64 !try
+  (if (null cases)
+    0
+    (progn
+      (check (rejects? (fresh-engine) (car cases))
+             (cat "expected DbErrConstraint: " (car cases)))
+      (reject-all (cdr cases)))))
+
+;; Build a large JSON outbox fixture via strbuf (no quadratic enqueue).
+(def- large-rows-loop ((seq i64) (count i64) (buf !strbuf)) -> str
+  (if (> seq count)
+    (strbuf-to-str (strbuf-push-byte! buf 93))
+    (large-rows-loop (+ seq 1) count
+      (strbuf-push-str! buf (cat (if (= seq 1) "" ",") "[" (str seq) ",\"op-" (str seq)
+                                "\",\"comment\",2,7,0,\"hi\",false]")))))
+
+;; Wire fixture envelope with configurable next_client_seq and rows.
+(def- wire ((next i64) (rows str)) -> str
+  (cat "{\"v\":1,\"channel\":\"feed\",\"last_seq\":9,\"needs_resync\":true,\"next_client_seq\":"
+       (str next) ",\"outbox\":" rows "}"))
+
+(def- hydrate-engine ((e st/DbEngine) (raw str)) -> st/DbEngine !try
+  (exec-eng e
+            (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+              (off/offline-hydrate-json tx raw))))
+
+;; Round-trip a >=2,049-row fixture through export + hydrate and confirm length preservation.
+(def- test-large () -> bool !try
+  (let* ((n 2049)
+         (raw (wire (+ n 1) (large-rows-loop 1 n (strbuf-push-byte! (strbuf-new 262144) 91))))
+         (e0 (fresh-engine))
+         (e1 (hydrate-engine e0 raw))
+         (snap1 (st/dbengine-snap e1))
+         (exp1 (off/offline-export-json snap1))
+         (e2 (hydrate-engine (fresh-engine) exp1))
+         (snap2 (st/dbengine-snap e2))
+         (all2 (off/offline-all-ops snap2))
+         (pending2 (off/offline-pending-ops snap2)))
+    (check (equal exp1 raw) "large outbox round-trip (export == input)")
+    (check (= (len all2) n) "large outbox length preserved after export + re-hydrate")
+    (check (= (len pending2) n) "all 2,049 rows are still pending after cold restart")
+    t))
+
+;; Round-trip a row containing escaped quotes, backslash, newline, tab, and control bytes.
+(def- test-escaped () -> bool !try
+  (let* ((body "hi \"quoted\" line\nnext\\end")
+         ;; Enqueue via live API to use op->json (correct JSON escaping) then round-trip.
+         (e0 (fresh-engine))
+         (e1 (exec-eng e0
                (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
-                 (off/offline-init-tables tx "alienpic:feed" 0))))
+                 (match (off/offline-enqueue-op tx "ios" "comment" 1 7 0 body "ios:1:comment:1")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok r) (res/Ok (car r)))))))
+         (exported (off/offline-export-json (st/dbengine-snap e1)))
+         (e2 (hydrate-engine (fresh-engine) exported))
+         (ops (off/offline-all-ops (st/dbengine-snap e2))))
+    (check (= (len ops) 1) "escaped body: round-trip preserves exactly one row")
+    (check (equal (off/outboxop-body (car ops)) body) "escaped body text preserved bit-for-bit")
+    (check (equal (off/offline-export-json (st/dbengine-snap e2)) exported)
+           "canonical escape round-trip re-exports the same wire bytes")
+    t))
+
+;; Exercise the original enqueue/export/restart and monotonic server cursor regression.
+(def- test-local () -> bool !try
+  (let* ((e0 (fresh-engine))
          ;; 1. Enqueue 2 ops + verify duplicate op-id is idempotently ignored.
          (e1 (exec-eng e0
                (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
@@ -60,11 +143,7 @@
                              ((res/Ok r3) (res/Ok (car r3)))))))))))))
          ;; 2. Cold restart JSON export + hydrate into brand-new engine.
          (j (off/offline-export-json (st/dbengine-snap e1)))
-         (e2 (exec-eng (exec-eng (st/db-empty-engine "touch-offline-restarted" 100000)
-                         (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
-                           (off/offline-init-tables tx "alienpic:feed" 0)))
-               (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
-                 (off/offline-hydrate-json tx j))))
+         (e2 (hydrate-engine (fresh-engine) j))
          (p2 (off/offline-pending-ops (st/dbengine-snap e2)))
          ;; 3. Ack first op -> only 1 pending op left; advance cursor 1, dup 1, gap 5 -> resync!
          (e3 (exec-eng e2
@@ -91,13 +170,68 @@
          (p3 (off/offline-pending-ops (st/dbengine-snap e3)))
          (c3 (match (off/offline-get-cursor (st/dbengine-snap e3))
                ((res/Some c) c)
-               ((res/None) (error "missing cursor"))))
-         (no-bloat (audit-zero-bloat))
-         (ok (and (= (len p2) 2)
-                  (= (len p3) 1)
-                  (= (off/offlinecursor-last-seq c3) 1)
-                  (off/offlinecursor-needs-resync c3)
-                  no-bloat)))
+               ((res/None) (error "missing cursor")))))
+    (check (= (len p2) 2) "two pending ops after restart")
+    (check (= (len p3) 1) "one pending after ack")
+    (check (= (off/offlinecursor-last-seq c3) 1) "cursor advanced to 1 only")
+    (check (off/offlinecursor-needs-resync c3) "resync flag latched on gap")
+    t))
+
+;; Fuzz malformed JSON envelopes & outbox rows: version, type, missing keys, wrong arities.
+(def- test-malformed () -> i64 !try
+  (reject-all (list
+    ;; invalid JSON
+    "garbage"
+    "{"
+    ;; version checks
+    "{\"v\":2,\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":[]}"
+    "{\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":[]}"
+    "{\"v\":\"1\",\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":[]}"
+    ;; non-object root
+    "[1,2,3]"
+    "null"
+    ;; missing or wrong-shape cursor fields
+    (wire 1 "{}")
+    "{\"v\":1,\"channel\":7,\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":[]}"
+    "{\"v\":1,\"channel\":\"feed\",\"last_seq\":-1,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":[]}"
+    "{\"v\":1,\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":\"true\",\"next_client_seq\":1,\"outbox\":[]}"
+    "{\"v\":1,\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":0,\"outbox\":[]}"
+    ;; outbox missing or wrong type
+    "{\"v\":1,\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1}"
+    "{\"v\":1,\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":\"[]\"}"
+    "{\"v\":1,\"channel\":\"feed\",\"last_seq\":0,\"needs_resync\":false,\"next_client_seq\":1,\"outbox\":42}"
+    ;; malformed row (short, wrong types)
+    (wire 2 "[[1,\"a\",\"like\",2,7,1,\"\"]]")
+    (wire 2 "[[1,\"a\",\"like\",2,7,1,\"\",false,0]]")
+    (wire 2 "[\"not-a-row\"]")
+    (wire 2 "[[0,\"zero-seq\",\"like\",2,7,1,\"\",false]]")
+    ;; negative seq rejected
+    (wire 3 "[[-1,\"neg\",\"like\",2,7,1,\"\",false]]")
+    ;; seq equal to next_client_seq rejected
+    (wire 2 "[[2,\"eq\",\"like\",2,7,1,\"\",false]]")
+    ;; wrong types inside row
+    (wire 3 "[[1,null,\"like\",2,7,1,\"\",false]]")
+    (wire 3 "[[1,\"a\",\"like\",2,7,1,\"\",\"false\"]]")
+    (wire 3 "[[1,\"a\",\"like\",\"2\",7,1,\"\",false]]")
+    ;; duplicate seq / op-id inside a snapshot
+    (wire 3 "[[1,\"a\",\"like\",2,7,1,\"\",false],[1,\"b\",\"like\",2,7,1,\"\",false]]")
+    (wire 3 "[[1,\"a\",\"like\",2,7,1,\"\",false],[2,\"a\",\"like\",2,7,1,\"\",false]]"))))
+
+(def- test-nonempty-hydrate-rejected () -> bool !try
+  (let ((e1 (exec-eng (fresh-engine)
+              (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+                (match (off/offline-enqueue-op tx "dev" "like" 13 42 1 "" "")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr) (res/Ok (car pr))))))))
+    (rejects? e1 (wire 1 "[]"))))
+
+(def main () -> i64 (!fs-ro !io !try)
+  (let ((ok (and (= (test-malformed) 0)
+                 (test-nonempty-hydrate-rejected)
+                 (test-local)
+                 (test-escaped)
+                 (test-large)
+                 (audit-zero-bloat))))
     (if ok
-      (progn (print "[PASS] test_touch_offline_sync: outbox + cold-restart + idempotency + gap guard + zero-bloat AlienDB audit") 0)
+      (progn (print "[PASS] test_touch_offline_sync: malformed snapshots rejected, >=2,049 rows & escaped bodies preserved, idempotent + fail-closed + zero-bloat AlienDB audit") 0)
       (progn (print-err "[FAIL] test_touch_offline_sync failed") 1))))

@@ -647,7 +647,7 @@ Single Alien source written with `lib/touch/dsl.aln` targeting `AM_PROFILE_UI_V1
 `examples/alienpic/ios/` separates build, sign, install, archive, export, and optional TestFlight upload with **zero hardcoded Team IDs, bundle IDs, UDIDs, certificates, or provisioning profiles in Git**:
 - `LocalSigning.xcconfig.example` -> copy to gitignored `LocalSigning.xcconfig` (`DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`).
 - Prerequisites (macOS): Xcode 16+, personal Apple Developer account signed in to Xcode, iPhone paired via USB/Wi-Fi with Developer Mode enabled (validity governed by active signing cert/profile).
-- Separated scripts: `build_ios_bundle.sh` (emits `.ambc`/AOT + AppIcon), `install_iphone.sh` (`xcodebuild` + `xcrun devicectl device install app` with log redaction), `archive_and_export_ipa.sh` (`xcodebuild archive` + `-exportArchive` via local `ExportOptions.plist`, `--upload-testflight` using `destination=upload` or Transporter).
+- Separated pure-Alien scripts: `build_ios_bundle.aln` (emits `.ambc`/AOT + AppIcon), `install_iphone.aln` (`xcodebuild` + `xcrun devicectl device install app` with log redaction), `archive_and_export_ipa.aln` (`xcodebuild archive` + `-exportArchive` via local `ExportOptions.plist`, `--upload-testflight` using `destination=upload` or Transporter).
 - Remote Apple Silicon iOS Simulator verifies UIKit + SwiftUI builds; physical iPhone signing/install runs locally on the developer's Mac; pre-push scanner audits all staged public files for secrets/IP.
 
 ---
