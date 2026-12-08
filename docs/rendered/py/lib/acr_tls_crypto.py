@@ -643,24 +643,25 @@ def acr_tls_crypto__pss_db_prefix_ok(db: str, i: int, one: int) -> bool:
     else:
         return acr_tls_crypto__pss_db_prefix_ok(db, al_wrap((i + 1)), one)
 
-# Recover a fixed-width RSA encoded message after checking signature range.
+# Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
 # local
 def acr_tls_crypto__rsa_recover(modulus: str, exponent: int, signature: str) -> str | None:
-    n = al_int(acr_tls_crypto__be_to_decimal_loop(modulus, 0, "0"))
-    s = al_int(acr_tls_crypto__be_to_decimal_loop(signature, 0, "0"))
     k = al_len(modulus)
     if ((k < 256) or
         (k > 512) or
         (not al_num_eq(al_len(signature), k)) or
         (exponent <= 1) or
         al_num_eq((exponent & 1), 0) or
-        (s >= n) or
-        al_num_eq(n, 0) or
-        al_num_eq((n % 2), 0) or
-        (not al_num_eq((al_at(modulus, 0) & 128), 128))):
+        (not al_num_eq((al_at(modulus, 0) & 128), 128)) or
+        al_num_eq((al_at(modulus, al_wrap((k - 1))) & 1), 0)):
         return None
     else:
-        return acr_tls_crypto__int_string_to_be_loop(acr_tls_crypto__mod_pow_loop(str((s % n)), str(exponent), str(n), "1"), k, None)
+        n = al_int(acr_tls_crypto__be_to_decimal_loop(modulus, 0, "0"))
+        s = al_int(acr_tls_crypto__be_to_decimal_loop(signature, 0, "0"))
+        if ((s >= n) or al_num_eq(n, 0)):
+            return None
+        else:
+            return acr_tls_crypto__int_string_to_be_loop(acr_tls_crypto__mod_pow_loop(str(s), str(exponent), str(n), "1"), k, None)
 
 # Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
 def acr_tls_crypto__rsa_pss_sha256_verify_impl(modulus: str, exponent: int, msg: str, signature: str) -> bool:
