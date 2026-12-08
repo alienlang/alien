@@ -892,7 +892,8 @@
         (callee-rty (if (null rcc) "val" (cdr rcc)))
         (rty-ok (equal callee-rty (xa-air-l-rcc-cur-rty st0)))
         (tg (xa-air-l-tail-retguard-kind st0))
-        (bm (xa-bor-utbl-bmask fname (xa-air-l-nth-or-nil (xa-air-l-st-fbip st0) 5)))
+        ;; A dual-entry or closed-world W13-B worker (`_f64`, `_rmv`, `_cwv2`) lends its arguments like its source def.
+        (bm (xa-bor-utbl-bmask (xa-air-l-dual-root fname (xa-air-l-st-fnsigs st0)) (xa-air-l-nth-or-nil (xa-air-l-st-fbip st0) 5)))
         (battrs (if (fx> bm 0) (list (list "bmask" bm)) nil)))
    (cond
      ((fx> (xa-list-len vnames) 1030)
