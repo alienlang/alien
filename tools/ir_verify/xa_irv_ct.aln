@@ -201,26 +201,30 @@
       c1)))
 
 ;; Abstract value loaded with width w bytes from taint s and range flag fx (signed-p: sign-extending load); raw-p
-;; means the bytes come from raw data or header words, never from a stored pointer.
+;; means the bytes come from raw data or header words, never from a stored pointer. Any other load of a word or more
+;; may carry a pointer back (a 16- or 32-byte load in a vector lane too), so it is unattributed.
 (def xcb-loaded-av (s fx (w i64) (signed-p bool) (raw-p bool))
   (cond
     ((fx= w 8) (xct-mk s 0 0 nil fx (if raw-p nil (xct-unk-rs)) nil))
+    ((fx> w 8) (xct-mk s 0 0 nil nil (if raw-p nil (xct-unk-rs)) nil))
     (signed-p (xct-mk s 0 0 nil t nil nil))
     (t (xct-zext (xct-mk s 0 0 nil nil nil nil) (fx* w 8)))))
 
-;; Narrow a stack slot value to a w-byte zero-extending load.
+;; Narrow a stack or thread-context slot value to a w-byte load (signed-p: sign-extending). The low bytes of a
+;; pointer keep its region set (xct-mem-rs), so a pointer reassembled from partial loads still reaches its regions.
 (def xcb-narrow (v (w i64) (signed-p bool))
   (cond
-    ((fx= w 8) v)
-    (signed-p (xct-mk (xct-s v) 0 0 nil t nil nil))
-    (t (xct-zext v (fx* w 8)))))
+    ((fx>= w 8) v)
+    (signed-p (xct-mk (xct-s v) 0 0 nil t (xct-mem-rs v) nil))
+    (t (xct-zext (xct-with-rs v (xct-mem-rs v) nil) (fx* w 8)))))
 
-;; Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
-;; unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+;; Width- and alignment-aware TCB load: an aligned access within one word narrows the path-tracked slot (or its "gs"
+;; fallback, xcb-tc-path-load); any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a
+;; sub-word result. Both join the "tcb" region taint (xca-tc-region-join).
 (def xcb-tc-load-w ((c xai-cfg-map) st (off i64) (w i64) (signed-p bool) (where str))
-  (if (and (fx= (fxand off 7) 0) (fx= w 8))
+  (if (and (fx= (fxand off 7) 0) (fx<= w 8))
     (bind (c1 v0) (xcb-tc-path-load c st off where)
-      (values c1 (xca-tc-region-join c1 v0)))
+      (values c1 (xcb-narrow (xca-tc-region-join c1 v0) w signed-p)))
     (bind (c1 v0) (xct-tc-load-span c off w where)
       (let ((v1 (xca-tc-region-join c1 v0)))
         (values c1 (if (fx< w 8) (xcb-narrow v1 w signed-p) v1))))))
@@ -255,13 +259,18 @@
   (if (fx>= a end) (reverse acc) (xcb-span-loop (fx+ a 8) end (cons a acc))))
 
 ;; Value of a w-byte stack load at frame offset off: an aligned load within one slot narrows that slot; any other
-;; access joins the taint of every overlapped slot (caller-frame slots read as top).
+;; access joins the taint of every overlapped slot (caller-frame slots read as top). An unaligned 8-byte load is
+;; unattributed; any other keeps the overlapped slots' region sets (xct-span-rs), so a 16- or 32-byte reload of a
+;; spilled pointer to secret data still reaches it once a lane moves back to a general register.
 (def xcb-stack-load (st (off i64) (w i64) (signed-p bool))
   (let ((sp (xcb-span off w)))
     (if (and (fx= (fxand off 7) 0) (fx<= w 8))
       (xcb-narrow (xcb-slot st off) w signed-p)
-      (let ((s (xav-list-any-p (lambda ((a i64)) -> bool (not (null (xct-s (xcb-slot st a))))) sp)))
-        (if (fx= w 8) (xct-mk s 0 0 nil nil (xct-unk-rs) nil) (xcb-narrow (xct-mk s 0 0 nil nil nil nil) w signed-p))))))
+      (let ((s (xav-list-any-p (lambda ((a i64)) -> bool (not (null (xct-s (xcb-slot st a))))) sp))
+            (rs (xav-list-fold (lambda (acc (a i64)) (xct-rs-union acc (xct-mem-rs (xcb-slot st a)))) nil sp)))
+        (if (fx= w 8)
+          (xct-mk s 0 0 nil nil (xct-unk-rs) nil)
+          (xcb-narrow (xct-mk s 0 0 nil nil (xct-span-rs rs off) nil) w signed-p))))))
 
 ;; True when every region base may point into holds raw bytes/integers (strings, i64 vectors, string buffers).
 (def xcb-raw-regions-p ((c xai-cfg-map) base) -> bool
@@ -299,11 +308,7 @@
               (unk (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids))
               (c2 (xct-heap-store c1b ids (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w) (if (fx< ix 0) w 0)
                                   v (xct-store-taint c1b v) (and (fx= w 8) (xct-fx v))))
-              (c3 (if (not (null tco))
-                    (xav-list-fold (lambda ((acc xai-cfg-map) (s i64)) -> xai-cfg-map
-                                     (put acc "gs" (put (get acc "gs") s (xct-join (get (get acc "gs") s) v))))
-                                   c2 (xcb-span tco w))
-                    c2))
+              (c3 (if (not (null tco)) (xcb-tc-gs-store c2 tco w v) c2))
               (st1 (cond
                      ((and (not (null tco)) (fx= (fxand tco 7) 0) (fx= w 8)) (xcb-tc-path-store st tco v))
                      (tc-p (xcb-drop-tc st))
@@ -325,9 +330,10 @@
   (xav-list-fold (lambda (acc (a i64)) (xcb-set-slot acc a (xct-join (xcb-slot acc a) d))) st (map-keys (at st 2))))
 
 ;; Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
-;; wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
+;; wider store fully covering a slot replaces it with v's taint and region set (xct-span-rs), and a partial overwrite
+;; joins them into it.
 (def xcb-stack-store (st (off i64) (w i64) v)
-  (let ((d (xct-mk (xct-s v) 0 0 nil nil (xct-rs v) nil)))
+  (let ((d (xct-mk (xct-s v) 0 0 nil nil (xct-span-rs (xct-mem-rs v) off) nil)))
     (if (and (fx= w 8) (fx= (fxand off 7) 0))
       (xcb-set-slot st off v)
       (xav-list-fold (lambda (acc (a i64))
@@ -454,7 +460,8 @@
        (values c (xcb-set-flags-x st s (xcb-logic-src a) (cons va0 "sgn")) 0 nil))
       (t (values c (xcb-set-flags st s (xcb-logic-src (if same a (xct-and a b)))) 0 nil)))))
 
-;; Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
+;; Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags). adc/sbb
+;; and setcc keep their operands' region sets (xct-mem-rs): a carry or low-byte rewrite of a pointer still points there.
 (def xcb-step-flag-use ((c xai-cfg-map) st ins (idx i64))
   (let* ((op (nth 0 ins))
          (fl (xcb-flags st))
@@ -463,8 +470,9 @@
       ((or (fx= op 29) (fx= op 30))
        (let* ((d (nth 1 ins))
               (same (fx= d (nth 2 ins)))
-              (s (or fs (and (not (and same (fx= op 30))) (or (xct-s (xcb-reg st d)) (xct-s (xcb-reg st (nth 2 ins))))))))
-         (values c (xcb-set-flags (xcb-set st d (xct-mk s 0 0 nil nil nil nil)) s nil) 0 nil)))
+              (s (or fs (and (not (and same (fx= op 30))) (or (xct-s (xcb-reg st d)) (xct-s (xcb-reg st (nth 2 ins)))))))
+              (rs (if (and same (fx= op 30)) nil (xct-rs-union (xct-mem-rs (xcb-reg st d)) (xct-mem-rs (xcb-reg st (nth 2 ins)))))))
+         (values c (xcb-set-flags (xcb-set st d (xct-mk s 0 0 nil nil rs nil)) s nil) 0 nil)))
       ((fx= op 76)
        (let* ((d (nth 2 ins))
               (dec (xcb-decide (nth 1 ins) (at fl 1)))
@@ -480,11 +488,12 @@
               (bit (if (fx< dec 0) (xct-mk fs 0 0 nil nil nil nil) (xct-const dec)))
               (vn (xcb-fresh idx))
               (st1 (xcb-set-vn st d (xct-mk (or (xct-s old) (xct-s bit)) (fxand (xct-kz old) 65280) (fxand (xct-ko old) 65280)
-                                            nil nil nil nil)
+                                            nil nil (xct-mem-rs old) nil)
                                vn)))
          (values c (vec (at st1 0) (at st1 1) (at st1 2) (put (at st1 3) (cat "lb" (str d)) (cons vn bit))) 0 nil))))))
 
-;; mov/lea/movzx/movsx register forms.
+;; mov/lea/movzx/movsx register forms. A sign extension keeps its source's region set (xct-mem-rs), as AArch64 sbfm
+;; does, so a pointer reassembled from sign-extended halves still reaches its regions.
 (def xcb-step-mov ((c xai-cfg-map) st ins (idx i64))
   (let ((op (nth 0 ins)))
     (cond
@@ -511,7 +520,8 @@
                  0 nil)))
       ((fx= op 141) (values c (xcb-set st (nth 1 ins) (xcb-movzx8 st (nth 1 ins))) 0 nil))
       ((fx= op 145)
-       (values c (xcb-set st (nth 2 ins) (xct-mk (xct-s (xcb-reg st (nth 3 ins))) 0 0 nil (fx<= (nth 1 ins) 32) nil nil)) 0 nil))
+       (let ((a (xcb-reg st (nth 3 ins))))
+         (values c (xcb-set st (nth 2 ins) (xct-mk (xct-s a) 0 0 nil (fx<= (nth 1 ins) 32) (xct-mem-rs a) nil)) 0 nil)))
       (t (values c (xcb-set st (nth 1 ins) (xct-data (list (xcb-reg st (nth 2 ins))))) 0 nil)))))
 
 ;; Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
@@ -561,13 +571,14 @@
       (xct-zext (xcb-reg st d) 8))))
 
 ;; Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+;; neg and not keep their operand's region set (a double negation is the pointer again).
 (def xcb-step-unary ((c xai-cfg-map) st ins (idx i64))
   (let ((op (nth 0 ins)))
     (cond
       ((fx= op 62) (values c (xcb-set st (nth 1 ins) (xct-not (xcb-reg st (nth 1 ins)))) 0 nil))
       ((fx= op 61)
        (let ((a (xcb-reg st (nth 1 ins))))
-         (values c (xcb-set-flags (xcb-set st (nth 1 ins) (xct-mk (xct-s a) (xct-lomask (xct-tz a 0)) 0 nil nil nil nil)) (xct-s a) nil)
+         (values c (xcb-set-flags (xcb-set st (nth 1 ins) (xct-mk (xct-s a) (xct-lomask (xct-tz a 0)) 0 nil nil (xct-mem-rs a) nil)) (xct-s a) nil)
                  0 nil)))
       ((or (fx= op 63) (fx= op 64))
        (let* ((a (xcb-reg st 0))
@@ -601,11 +612,12 @@
       (t (xcb-step-rot c st ins idx)))))
 
 ;; ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
-;; only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
+;; only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t). The result
+;; keeps the operand's region set (xct-mem-rs): two bswap64 are the pointer again.
 (def xcb-step-rot ((c xai-cfg-map) st ins (idx i64))
   (let* ((op (nth 0 ins))
          (a (xcb-reg st (nth 1 ins)))
-         (st1 (xcb-set st (nth 1 ins) (xct-mk (xct-s a) 0 0 nil (not (fx= op 207)) nil nil))))
+         (st1 (xcb-set st (nth 1 ins) (xct-mk (xct-s a) 0 0 nil (not (fx= op 207)) (xct-mem-rs a) nil))))
     (cond
       ((or (fx= op 138) (fx= op 207) (fx= (fxand (nth 2 ins) 31) 0)) (values c st1 0 nil))
       (t (values c (xcb-set-flags st1 (or (at (xcb-flags st) 0) (xct-s a)) nil) 0 nil)))))
@@ -715,6 +727,15 @@
   (let ((k (xcb-tc-key off)))
     (if (null k) st (vec (put (at st 0) k v) (at st 1) (at st 2) (at st 3)))))
 
+;; Join a w-byte store of v at exact thread-context byte offset off into the flow-insensitive "gs" map. An aligned
+;; 8-byte store joins v into its slot; any other store rewrites a slot only in part or with another lane's bytes, so
+;; it joins just v's taint and region set (xct-span-rs) into every overlapped slot, never bits a reload would misread.
+(def xcb-tc-gs-store ((c xai-cfg-map) (off i64) (w i64) v) -> xai-cfg-map
+  (let ((d (if (and (fx= (fxand off 7) 0) (fx= w 8)) v (xct-mk (xct-s v) 0 0 nil nil (xct-span-rs (xct-mem-rs v) off) nil))))
+    (xav-list-fold (lambda ((acc xai-cfg-map) (s i64)) -> xai-cfg-map
+                     (put acc "gs" (put (get acc "gs") s (xct-join (get (get acc "gs") s) d))))
+                   c (xcb-span off w))))
+
 ;; Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
 ;; the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
 ;; (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
@@ -772,14 +793,12 @@
               (fix-ok (or (xct-tc-fix-slot-p off v) (and (xct-tc-val-slot-p off) (not (xct-s v)))))
               (c1 (if (and (or (xct-s v) (xct-store-taint c v)) (not fix-ok))
                     (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
-                    c))
-              (c2 (xav-list-fold (lambda ((acc xai-cfg-map) (s i64)) -> xai-cfg-map
-                                   (put acc "gs" (put (get acc "gs") s (xct-join (get (get acc "gs") s) v))))
-                                 c1 (xcb-span off 8))))
-         (values c2 (if (fx= (fxand off 7) 0) (xcb-tc-path-store st off v) (xcb-drop-tc st)) 0 nil)))
+                    c)))
+         (values (xcb-tc-gs-store c1 off 8 v) (if (fx= (fxand off 7) 0) (xcb-tc-path-store st off v) (xcb-drop-tc st)) 0 nil)))
       ((fx= op 150)
-       (values (put c "gs" (put (get c "gs") (nth 1 ins) (xct-join (get (get c "gs") (nth 1 ins)) (xct-const (nth 2 ins)))))
-               (xcb-tc-path-store st (nth 1 ins) (xct-const (nth 2 ins))) 0 nil))
+       (let ((off (nth 1 ins))
+             (k (xct-const (nth 2 ins))))
+         (values (xcb-tc-gs-store c off 8 k) (if (fx= (fxand off 7) 0) (xcb-tc-path-store st off k) (xcb-drop-tc st)) 0 nil)))
       ((fx= op 15) (values c (xcb-set st (nth 1 ins) (xct-ptr-av (cat "g:" (str (nth 2 ins))) "obj")) 0 nil))
       ((fx= op 16) (values c (xcb-set-vn st (nth 1 ins) (xct-cell-load-av c (nth 2 ins)) (xcb-fresh idx)) 0 nil))
       ((fx= op 180)

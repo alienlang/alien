@@ -130,7 +130,7 @@
 ;; Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 ;; lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 (def xca-keep-rs (r a)
-  (let ((rs (if (null (xct-so a)) (xct-rs a) (xct-rs-add-unk (xct-rs a)))))
+  (let ((rs (xct-mem-rs a)))
     (if (null rs) r (xct-with-po (xct-with-rs r rs nil) nil))))
 
 ;; movz / movn / movk rd, imm, lsl #16*hw.
@@ -527,11 +527,9 @@
                c)))
     (cond
       ((not (null tco))
-       (let* ((c2 (xcb-addr-check c1 st b ix idx))
-              (c3 (xav-list-fold (lambda ((acc xai-cfg-map) (s i64)) -> xai-cfg-map
-                                   (put acc "gs" (put (get acc "gs") s (xct-join (get (get acc "gs") s) v))))
-                                 c2 (xcb-span tco w))))
-         (values c3 (if (and (fx= (fxand tco 7) 0) (fx= w 8)) (xcb-tc-path-store st tco v) (xcb-drop-tc st)) 0 nil)))
+       (let ((c2 (xcb-addr-check c1 st b ix idx)))
+         (values (xcb-tc-gs-store c2 tco w v)
+                 (if (and (fx= (fxand tco 7) 0) (fx= w 8)) (xcb-tc-path-store st tco v) (xcb-drop-tc st)) 0 nil)))
       (t (bind (c2 st2) (xcb-store c1 st b ix disp w v idx) (values c2 (if tc-p (xcb-drop-tc st2) st2) 0 nil))))))
 
 ;; Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset

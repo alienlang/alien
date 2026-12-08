@@ -129,6 +129,14 @@
 ;; Add the unattributed region to a region set.
 (def xct-rs-add-unk (rs) (put (if (null rs) (map) rs) "unk" t))
 
+;; Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+;; unattributed region for a stack address (the frame offset is lost).
+(def xct-mem-rs (v) (if (null (xct-so v)) (xct-rs v) (xct-rs-add-unk (xct-rs v))))
+
+;; Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+;; unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+(def xct-span-rs (rs (off i64)) (if (or (null rs) (fx= (fxand off 7) 0)) rs (xct-rs-add-unk rs)))
+
 ;; Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 (def xct-rs-join (a b)
   (cond
@@ -604,28 +612,33 @@
                (xct-mk nil 7 0 nil t nil nil)))
       (t (values c (xct-pub))))))
 
-;; Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
-;; Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
-;; and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
-(def xct-tc-load-span-loop ((c xai-cfg-map) (slots list) (where str) acc)
+;; Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+;; unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+(def xct-tc-load-span-loop ((c xai-cfg-map) (slots list) (where str) s rs)
   (if (null slots)
-    (values c acc)
+    (values c s rs)
     (bind (c1 v) (xct-tc-load c (car slots) where)
-      (xct-tc-load-span-loop c1 (cdr slots) where (if (null acc) v (xct-join acc v))))))
+      (xct-tc-load-span-loop c1 (cdr slots) where (or s (not (null (xct-s v)))) (xct-rs-union rs (xct-mem-rs v))))))
 
+;; Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av).
+;; An exact aligned 8-byte load returns the slot verbatim; any other load joins the taint of every overlapped slot
+;; and strips exact bit-level facts, so overlapping writes to adjacent aligned slots cannot be laundered, but keeps
+;; their region sets (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
 (def xct-tc-load-span ((c xai-cfg-map) (off i64) (w i64) (where str))
   (if (and (fx= (fxand off 7) 0) (fx= w 8))
     (xct-tc-load c off where)
-    (bind (c1 v) (xct-tc-load-span-loop c (xcb-span off w) where nil)
-      (values c1 (xct-mk (xct-s v) 0 0 nil (fx<= w 4) nil nil)))))
+    (bind (c1 s rs) (xct-tc-load-span-loop c (xcb-span off w) where nil nil)
+      (values c1 (xct-mk s 0 0 nil (fx<= w 4) (xct-span-rs rs off) nil)))))
 
-;; True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
+;; True when the "tcb" region or sticky "unkst" carries secret taint, or any TCB slot in "gs" is secret or points to
+;; secret data (xct-store-taint, as a public pointer the value-slot rules let a store keep): an indexed or computed TCB
+;; load may read any of them.
 (def xct-tc-any-secret-p ((c xai-cfg-map)) -> bool
   (let ((r (get (get c "store") "tcb"))
         (gs (get c "gs")))
     (or (get c "unkst")
         (and (not (null r)) (not (null (or (at r 0) (at r 1)))))
-        (xav-list-any-p (lambda (k) -> bool (let ((v (get gs k))) (and (not (null v)) (not (null (xct-s v))))))
+        (xav-list-any-p (lambda (k) -> bool (let ((v (get gs k))) (and (not (null v)) (xct-store-taint c v))))
                         (map-keys gs)))))
 
 ;; True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
