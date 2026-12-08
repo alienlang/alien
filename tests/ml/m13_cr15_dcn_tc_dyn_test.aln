@@ -1,0 +1,812 @@
+#!/usr/bin/env alien-run
+;;; M13 CR15-W1: Dynamic-SMEM (64 KiB, 2-stage, 128x128x64, 128T, 2 CTAs/SM) sm_80 TensorCore
+;;; DCN-V2 Cross-GEMM & CUDA-Graph Plan Builder Verification (lib/ml/cuda_dcn_tc_dyn.aln).
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr15_dcn_tc_dyn_test.aln
+
+(import ml.cuda_dcn_tc_dyn :as d)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts the test with a clear diagnostic when an invariant fails.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr15_dcn_tc_dyn_test: " label))))
+
+;; True when thunk raises an error (used to verify fail-closed guards).
+(def- raises-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Prints every line of captured child output with a prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Finds a C compiler on PATH, or "".
+(def- find-cc () -> str (!fs-ro !exec !try)
+  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
+    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
+
+;; Locates ptxas on PATH or standard CUDA toolkit paths, or "".
+(def- find-ptxas () -> str (!fs-ro !exec !try)
+  (let ((p (sh/which "ptxas")))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exists-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t ""))))
+
+;; Locates compute-sanitizer on PATH or standard CUDA toolkit paths, or "".
+(def- find-compute-sanitizer () -> str (!fs-ro !exec !try)
+  (let ((p (sh/which "compute-sanitizer")))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+      ((sh/exists-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+      (t ""))))
+
+;; True when CUDA is not explicitly masked off via CUDA_VISIBLE_DEVICES="".
+(def- cuda-env-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (not (and (stringp cvd) (equal cvd "")))))
+
+;; True when ALIEN_ML_REQUIRE_CUDA=1 is set in the environment.
+(def- cuda-required-p () -> bool (!fs-ro !exec !try)
+  (let ((req (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+    (and (stringp req) (equal req "1"))))
+
+;; -----------------------------------------------------------------------------
+;; Phase 1: Pure Validation, Plan Builder & Zero-bra.uni Checks (CPU-only)
+;; -----------------------------------------------------------------------------
+
+;; Verifies that no generated PTX kernel contains bra.uni.
+(def- check-no-bra-uni ((ks (list d/DcnTcDynKSpec))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (ptx (d/dcntcdynkspec-ptx k)))
+      (check (cat "zero bra.uni in " (d/dcntcdynkspec-name k)) (not (s/contains ptx "bra.uni")))
+      (check (cat "trap guard in " (d/dcntcdynkspec-name k)) (s/contains ptx "trap;"))
+      (check-no-bra-uni (cdr ks)))))
+
+;; Builds a deterministic placeholder kernel-id map (idx..idx+N-1) from a kernel spec list.
+(def- dummy-kids ((ks (list d/DcnTcDynKSpec)) (idx i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc
+    (dummy-kids (cdr ks) (fx+ idx 1) (put acc (d/dcntcdynkspec-name (car ks)) idx))))
+
+;; Builds a plan input-ref map ("p:0", "p:1", ...) for keys.
+(def- input-refs-map ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
+  (if (null keys) acc
+    (input-refs-map (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
+
+;; True when any line in xs contains needle.
+(def- any-line-contains-p ((xs (list str)) (needle str)) -> bool
+  (and (not (null xs)) (or (s/contains (car xs) needle) (any-line-contains-p (cdr xs) needle))))
+
+;; Runs pure CPU validation of dcn-tc-dyn predicates, fail-closed guards, PTX syntax, and plan output.
+(def- test-pure-contracts () -> bool (!io !try)
+  (check "dt bf16 ok" (d/dcn-tc-dyn-dt-ok-p 'bf16))
+  (check "dt f16 ok" (d/dcn-tc-dyn-dt-ok-p 'f16))
+  (check "dt f32 rejected" (not (d/dcn-tc-dyn-dt-ok-p 'f32)))
+  (check "bias f32 ok" (d/dcn-tc-dyn-bias-dt-ok-p 'bf16 'f32))
+  (check "bias matching ok" (d/dcn-tc-dyn-bias-dt-ok-p 'f16 'f16))
+  (check "bias mismatch rejected" (not (d/dcn-tc-dyn-bias-dt-ok-p 'bf16 'f16)))
+  (check "fast-p aligned" (d/dcn-tc-dyn-fast-p 2048 4096 4096))
+  (check "fast-p odd M ok" (d/dcn-tc-dyn-fast-p 17 24 40))
+  (check "fast-p odd N rejected" (not (d/dcn-tc-dyn-fast-p 16 13 16)))
+  (check "fast-p overflow rejected" (not (d/dcn-tc-dyn-index-ok-p 100000 100000)))
+  (check "smem bytes == 65536" (fx= (d/dcn-tc-dyn-smem-bytes) 65536))
+  (check "block == 128" (fx= (d/dcn-tc-dyn-block) 128))
+  (check "general-grid-y > 65535 rejected" (not (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048577 7 1 'bf16 nil t 'f32))))
+  (check "general-grid-y == 65535 ok" (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048560 7 1 'bf16 nil t 'f32)))
+  (check "bad dt fails closed" (raises-p (lambda () (d/dcn-tc-dyn-fwd-name 'f32 t 'f32))))
+  (check "bad cfg fails closed" (raises-p (lambda () (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 0 64 1 'bf16 nil t 'f32)))))
+  (let* ((c-inf (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil t 'f32))
+         (c-tr (d/make-dcntcdyncfg 2048 4096 16 'f16 t nil 'f16))
+         (c-odd (d/make-dcntcdyncfg 7 13 2 'bf16 t t 'f32))
+         (ks-inf (d/dcn-tc-dyn-kernels c-inf))
+         (ks-tr (d/dcn-tc-dyn-kernels c-tr))
+         (ks-odd (d/dcn-tc-dyn-kernels c-odd))
+         (p-inf (d/dcn-tc-dyn-plan-compile! c-inf (dummy-kids ks-inf 1 (map))
+                                            (input-refs-map (d/dcn-tc-dyn-input-keys c-inf) 0 (map))))
+         (p-tr (d/dcn-tc-dyn-plan-compile! c-tr (dummy-kids ks-tr 1 (map))
+                                           (input-refs-map (d/dcn-tc-dyn-input-keys c-tr) 0 (map))))
+         (p-odd (d/dcn-tc-dyn-plan-compile! c-odd (dummy-kids ks-odd 1 (map))
+                                            (input-refs-map (d/dcn-tc-dyn-input-keys c-odd) 0 (map)))))
+    (check-no-bra-uni ks-inf)
+    (check-no-bra-uni ks-tr)
+    (check-no-bra-uni ks-odd)
+    (check "infer plan has smem=65536" (any-line-contains-p (d/dcntcdynplan-lines p-inf) "smem=65536"))
+    (check "train plan has smem=65536" (any-line-contains-p (d/dcntcdynplan-lines p-tr) "smem=65536"))
+    (check "odd plan has no smem=" (not (any-line-contains-p (d/dcntcdynplan-lines p-odd) "smem=")))
+    (check "missing kid fails closed"
+           (raises-p (lambda () (d/dcn-tc-dyn-plan-compile! c-inf (map)
+                                                            (input-refs-map (d/dcn-tc-dyn-input-keys c-inf) 0 (map))))))
+    (print "[OK] pure_contracts (predicates, fail-closed guards, 0 bra.uni, trap guards, smem=65536 plan)")
+    t))
+
+;; Writes a list of DcnTcDynKSpec PTX files into dir.
+(def- write-kspecs ((dir str) (ks (list d/DcnTcDynKSpec))) -> bool !fs
+  (if (null ks) t
+    (let ((k (car ks)))
+      (write-file (cat dir "/" (d/dcntcdynkspec-name k) ".ptx") (d/dcntcdynkspec-ptx k))
+      (write-kspecs dir (cdr ks)))))
+
+;; Converts a list of integers to strings.
+(def- ints-to-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ints-to-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Serializes a compiled DcnTcDynPlan (using actual dcn-tc-dyn-plan-compile!) to a manifest file for the C driver.
+(def- write-compiled-plan ((path str) (c d/DcnTcDynCfg)) -> bool !fs
+  (let* ((ks (d/dcn-tc-dyn-kernels c))
+         (kids (dummy-kids ks 1001 (map)))
+         (in-keys (d/dcn-tc-dyn-input-keys c))
+         (plan (d/dcn-tc-dyn-plan-compile! c kids (input-refs-map in-keys 0 (map))))
+         (kmap-lines (format-kmap ks 1001 nil))
+         (out-str (string-join (ints-to-strs (d/dcntcdynplan-out-regs plan) nil) " "))
+         (hdr (list (cat "INPUTS " (str (length in-keys)))
+                    (cat "OUTPUTS " (str (length (d/dcntcdynplan-out-regs plan))) " " out-str)
+                    (cat "NOPS " (str (d/dcntcdynplan-n-ops plan)))
+                    (cat "NKERNELS " (str (length ks))))))
+    (write-file path (string-join (append hdr kmap-lines (list "LINES") (d/dcntcdynplan-lines plan)) "\n"))
+    t))
+
+;; Formats KMAP lines (<placeholder_id> <kernel_name> <block_x>) for write-compiled-plan.
+(def- format-kmap ((ks (list d/DcnTcDynKSpec)) (idx i64) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (format-kmap (cdr ks) (fx+ idx 1)
+                   (cons (cat (str idx) " " (d/dcntcdynkspec-name k) " " (str (d/dcntcdynkspec-block k))) acc)))))
+
+;; Verifies one PTX file with ptxas -v on one arch (0 stack, 0 spills, 0 warnings).
+(def- ptxas-check-one ((ptxas str) (arch str) (ptx-path str) (cubin-path str)) -> bool (!fs !exec !io !try)
+  (let* ((res (sh/exec-cmd (list ptxas "-v" (cat "-arch=" arch) ptx-path "-o" cubin-path) ""))
+         (rc (at res 0)) (out (cat (at res 1) "\n" (at res 2))))
+    (check (cat "ptxas " arch " " ptx-path " rc=0: " out) (fx= rc 0))
+    (check (cat "ptxas " arch " " ptx-path " 0 warnings: " out) (not (s/contains out "warning")))
+    (check (cat "ptxas " arch " " ptx-path " 0 stack/spills: " out)
+           (s/contains out "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+    t))
+
+;; Verifies every PTX file in paths across every arch in arches.
+(def- ptxas-check-matrix ((ptxas str) (arches (list str)) (paths (list str)) (cubin str)) -> bool (!fs !exec !io !try)
+  (if (null arches) t
+    (progn
+      (ptxas-check-files ptxas (car arches) paths cubin)
+      (ptxas-check-matrix ptxas (cdr arches) paths cubin))))
+
+;; Verifies every PTX file in paths on one arch.
+(def- ptxas-check-files ((ptxas str) (arch str) (paths (list str)) (cubin str)) -> bool (!fs !exec !io !try)
+  (if (null paths) t
+    (progn
+      (ptxas-check-one ptxas arch (car paths) cubin)
+      (ptxas-check-files ptxas arch (cdr paths) cubin))))
+
+;; Collects full paths for all .ptx files in dir.
+(def- list-ptx-files ((dir str) (names (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null names) (reverse acc))
+    ((s/ends-with (car names) ".ptx") (list-ptx-files dir (cdr names) (cons (cat dir "/" (car names)) acc)))
+    (t (list-ptx-files dir (cdr names) acc))))
+
+;; Runs ptxas -v verification across sm_80/86/90/100 (or prints [SKIP] when ptxas is absent).
+(def- test-ptxas-matrix ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
+  (let ((ptxas (find-ptxas)))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] ptxas_matrix: ptxas not found") t)
+      (let ((pdir (cat tmp "/ptx")))
+        (sh/mkdir-p pdir)
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil t 'f32)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 t t 'f32)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 t nil 'bf16)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 nil t 'f32)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 t t 'f16)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 t nil 'f32)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 7 13 2 'bf16 t t 'f32)))
+        (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 7 14 2 'f16 t nil 'f16)))
+        (let ((files (list-ptx-files pdir (s/sort-strings (sys-readdir pdir)) nil)))
+          (ptxas-check-matrix ptxas (list "sm_80" "sm_86" "sm_90" "sm_100") files (cat tmp "/out.cubin"))
+          (print (cat "[OK] ptxas_matrix (" (str (length files)) " kernels x sm_80/86/90/100: 0 stack, 0 spills, 0 warnings)"))
+          t)))))
+
+;; -----------------------------------------------------------------------------
+;; Phase 2: Embedded C FFI Driver for Live GPU FP64 Parity, Guards, Sanitizer & Perf
+;; -----------------------------------------------------------------------------
+
+;; C driver part 1: headers, half conversions (bf16/f16), FP64 helpers, and FFI RPC utilities.
+(def- c-driver-part1 () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <time.h>"
+      "#include \"ext/ml/rt_ffi_api.h\""
+      "#include \"ext/ml/rt_dlpack.h\""
+      "static int g_fail = 0;"
+      "static void chk(int ok, const char *msg) {"
+      "  if (!ok) { fprintf(stderr, \"[FAIL] %s (err=%s)\\n\", msg, alien_ml_ffi_last_error()); g_fail++; }"
+      "}"
+      "static uint64_t now_ns(void) {"
+      "  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);"
+      "  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;"
+      "}"
+      "static int cmp_u64(const void *a, const void *b) {"
+      "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;"
+      "  return (x < y) ? -1 : (x > y) ? 1 : 0;"
+      "}"
+      "static uint16_t f32_to_bf16(float f) {"
+      "  uint32_t u; memcpy(&u, &f, 4);"
+      "  uint32_t lsb = (u >> 16) & 1u; u += 0x7fffu + lsb;"
+      "  return (uint16_t)(u >> 16);"
+      "}"
+      "static float bf16_to_f32(uint16_t h) {"
+      "  uint32_t u = ((uint32_t)h) << 16; float f; memcpy(&f, &u, 4); return f;"
+      "}"
+      "static uint16_t f32_to_f16(float f) {"
+      "  uint32_t x; memcpy(&x, &f, 4);"
+      "  uint32_t sign = (x >> 16) & 0x8000u;"
+      "  int exp = (int)((x >> 23) & 0xffu) - 127 + 15;"
+      "  uint32_t mant = x & 0x7fffffu;"
+      "  if (exp <= 0) return (uint16_t)sign;"
+      "  if (exp >= 31) return (uint16_t)(sign | 0x7c00u);"
+      "  uint32_t r = (mant >> 13) + (((mant >> 12) & 1u) && ((mant & 0xfffu) || ((mant >> 13) & 1u)));"
+      "  if (r == 0x400u) { r = 0; exp++; }"
+      "  return (uint16_t)(sign | ((uint32_t)exp << 10) | r);"
+      "}"
+      "static float f16_to_f32(uint16_t h) {"
+      "  uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;"
+      "  uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu;"
+      "  uint32_t u = 0;"
+      "  if (exp == 0) { if (mant == 0) u = sign; else { exp = 1; while (!(mant & 0x400u)) { mant <<= 1; exp--; } mant &= 0x3ffu; u = sign | ((exp + 127 - 15) << 23) | (mant << 13); } }"
+      "  else if (exp == 31) u = sign | 0x7f800000u | (mant << 13);"
+      "  else u = sign | ((exp + 127 - 15) << 23) | (mant << 13);"
+      "  float f; memcpy(&f, &u, 4); return f;"
+      "}"
+      "static uint16_t to_h16(int is_f16, float f) { return is_f16 ? f32_to_f16(f) : f32_to_bf16(f); }"
+      "static double from_h16(int is_f16, uint16_t h) { return (double)(is_f16 ? f16_to_f32(h) : bf16_to_f32(h)); }"
+      "static float rand_f(uint64_t *s, double scale) {"
+      "  *s ^= *s >> 12; *s ^= *s << 25; *s ^= *s >> 27;"
+      "  double u = (double)((*s * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);"
+      "  return (float)((u * 2.0 - 1.0) * scale);"
+      "}"
+      "static char *read_all(const char *path) {"
+      "  FILE *f = fopen(path, \"rb\"); if (!f) return NULL;"
+      "  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);"
+      "  char *b = (char *)malloc((size_t)n + 1); if (!b) { fclose(f); return NULL; }"
+      "  size_t r = fread(b, 1, (size_t)n, f); b[r] = 0; fclose(f); return b;"
+      "}"
+      "static int exec_ok(RtFfiState *st, const char *cmd, char *resp, size_t cap) {"
+      "  int64_t n = alien_ml_ffi_exec_cmd(st, cmd, strlen(cmd), resp, cap - 1);"
+      "  if (n <= 0) return 0; resp[n] = 0; return strncmp(resp, \"OK \", 3) == 0;"
+      "}"
+      "static int32_t load_ptx_file(RtFfiState *st, const char *dir, const char *kname, int bx) {"
+      "  char path[512]; snprintf(path, sizeof(path), \"%s/%s.ptx\", dir, kname);"
+      "  char *ptx = read_all(path); chk(ptx != NULL, path); if (!ptx) return -1;"
+      "  int32_t kid = 0;"
+      "  int32_t rc = alien_ml_dlpack_load_ptx(st, kname, bx, 1, 1, 0, ptx, (uint64_t)strlen(ptx), &kid);"
+      "  free(ptx); chk(rc == RT_FFI_OK && kid > 0, kname); return kid;"
+      "}"
+      "/* Loads a compiled dcn-tc-dyn-plan-compile! manifest, maps placeholder kids -> real kids, creates plan. */"
+      "static int32_t create_plan_from_manifest(RtFfiState *st, const char *pdir, const char *mpath) {"
+      "  FILE *f = fopen(mpath, \"rb\"); chk(f != NULL, mpath); if (!f) return -1;"
+      "  char line[1024], hdr_in[128], hdr_out[1024], hdr_nops[128];"
+      "  chk(fgets(hdr_in, sizeof(hdr_in), f) != NULL, \"manifest INPUTS\");"
+      "  chk(fgets(hdr_out, sizeof(hdr_out), f) != NULL, \"manifest OUTPUTS\");"
+      "  chk(fgets(hdr_nops, sizeof(hdr_nops), f) != NULL, \"manifest NOPS\");"
+      "  hdr_in[strcspn(hdr_in, \"\\r\\n\")] = 0; hdr_out[strcspn(hdr_out, \"\\r\\n\")] = 0; hdr_nops[strcspn(hdr_nops, \"\\r\\n\")] = 0;"
+      "  int nk = 0; chk(fscanf(f, \"NKERNELS %d\\n\", &nk) == 1, \"manifest NKERNELS\");"
+      "  int ph_id[16], real_id[16];"
+      "  for (int i = 0; i < nk; ++i) {"
+      "    char kname[160]; int bx = 0;"
+      "    chk(fscanf(f, \"%d %159s %d\\n\", &ph_id[i], kname, &bx) == 3, \"manifest kmap\");"
+      "    real_id[i] = load_ptx_file(st, pdir, kname, bx);"
+      "  }"
+      "  chk(fgets(line, sizeof(line), f) != NULL && strncmp(line, \"LINES\", 5) == 0, \"manifest LINES\");"
+      "  size_t cap = 524288; char *plan = (char *)malloc(cap);"
+      "  size_t off = (size_t)snprintf(plan, cap, \"PLAN_CREATE_INLINE %s;%s;%s\", hdr_in, hdr_out, hdr_nops);"
+      "  while (fgets(line, sizeof(line), f)) {"
+      "    line[strcspn(line, \"\\r\\n\")] = 0; if (!line[0]) continue;"
+      "    if (strncmp(line, \"KERNEL_LAUNCH \", 14) == 0) {"
+      "      char *endp = NULL; int pid0 = (int)strtol(line + 14, &endp, 10);"
+      "      int rid = -1; for (int i = 0; i < nk; ++i) if (ph_id[i] == pid0) { rid = real_id[i]; break; }"
+      "      chk(rid > 0, \"manifest kid map\");"
+      "      off += (size_t)snprintf(plan + off, cap - off, \";KERNEL_LAUNCH %d%s\", rid, endp);"
+      "    } else {"
+      "      off += (size_t)snprintf(plan + off, cap - off, \";%s\", line);"
+      "    }"
+      "  }"
+      "  fclose(f);"
+      "  char resp[4096]; chk(exec_ok(st, plan, resp, sizeof(resp)), mpath);"
+      "  free(plan); return (int32_t)strtoll(resp + 5, NULL, 10);"
+      "}")
+    "\n"))
+
+;; C driver part 2: single-kernel FP64 parity for odd/partial tiles (extended K/N) + fail-closed trap tests.
+(def- c-driver-part2 () -> str
+  (string-join
+    (list
+      "static void check_fwd_tile(RtFfiState *st, int kid, int is_f16, int tb, int bias_16, int M, int N, int K) {"
+      "  uint64_t rng = (uint64_t)(M * 131 + N * 17 + K * 7 + is_f16 * 3 + tb * 5 + 1);"
+      "  size_t nA = (size_t)M * K, nB = (size_t)N * K, nO = (size_t)M * N;"
+      "  uint16_t *A = (uint16_t *)malloc(nA * 2), *B = (uint16_t *)malloc(nB * 2);"
+      "  uint16_t *X0 = (uint16_t *)malloc(nO * 2), *R = (uint16_t *)malloc(nO * 2), *O = (uint16_t *)calloc(nO, 2);"
+      "  float *bf32 = (float *)malloc((size_t)N * 4); uint16_t *b16 = (uint16_t *)malloc((size_t)N * 2);"
+      "  double sc = 0.5 / sqrt((double)K);"
+      "  for (size_t i = 0; i < nA; ++i) A[i] = to_h16(is_f16, rand_f(&rng, sc));"
+      "  for (size_t i = 0; i < nB; ++i) B[i] = to_h16(is_f16, rand_f(&rng, sc));"
+      "  for (size_t i = 0; i < nO; ++i) { X0[i] = to_h16(is_f16, rand_f(&rng, 0.5)); R[i] = to_h16(is_f16, rand_f(&rng, 0.5)); }"
+      "  for (int j = 0; j < N; ++j) { float v = rand_f(&rng, 0.25); bf32[j] = v; b16[j] = to_h16(is_f16, v); }"
+      "  int32_t dt = is_f16 ? RT_FFI_F16 : RT_FFI_BF16;"
+      "  const char *dts = is_f16 ? \"f16\" : \"bf16\";"
+      "  uint64_t hA=0, hB=0, hBi=0, hX0=0, hR=0, hO=0;"
+      "  chk(alien_ml_ffi_upload(st, dt, A, nA, &hA) == RT_FFI_OK, \"up A\");"
+      "  chk(alien_ml_ffi_upload(st, dt, B, nB, &hB) == RT_FFI_OK, \"up B\");"
+      "  if (bias_16) chk(alien_ml_ffi_upload(st, dt, b16, (uint64_t)N, &hBi) == RT_FFI_OK, \"up b16\");"
+      "  else chk(alien_ml_ffi_upload(st, RT_FFI_F32, bf32, (uint64_t)N, &hBi) == RT_FFI_OK, \"up bf32\");"
+      "  chk(alien_ml_ffi_upload(st, dt, X0, nO, &hX0) == RT_FFI_OK, \"up X0\");"
+      "  chk(alien_ml_ffi_upload(st, dt, R, nO, &hR) == RT_FFI_OK, \"up R\");"
+      "  chk(alien_ml_ffi_upload(st, dt, O, nO, &hO) == RT_FFI_OK, \"up O\");"
+      "  int gx = ((M + 127) / 128) * ((N + 127) / 128);"
+      "  char cmd[1024], resp[4096];"
+      "  snprintf(cmd, sizeof(cmd), \"KERNEL_LAUNCH %d %d 1 1 128 1 1 0 9 r:%s:%llu r:%s:%llu r:%s:%llu r:%s:%llu r:%s:%llu w:%s:%llu s:u32:%d s:u32:%d s:u32:%d smem=65536\","
+      "           kid, gx, dts, (unsigned long long)hA, dts, (unsigned long long)hB, bias_16 ? dts : \"f32\", (unsigned long long)hBi,"
+      "           dts, (unsigned long long)hX0, dts, (unsigned long long)hR, dts, (unsigned long long)hO, M, N, K);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), cmd);"
+      "  uint64_t dl = 0; chk(alien_ml_ffi_download(st, hO, O, nO * 2, &dl) == RT_FFI_OK && dl == nO * 2, \"dl O\");"
+      "  double max_err = 0.0;"
+      "  for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {"
+      "    double acc = 0.0;"
+      "    for (int k = 0; k < K; ++k) {"
+      "      double a = from_h16(is_f16, A[(size_t)m * K + k]);"
+      "      double b = from_h16(is_f16, tb ? B[(size_t)n * K + k] : B[(size_t)k * N + n]);"
+      "      acc += a * b;"
+      "    }"
+      "    double bi = bias_16 ? from_h16(is_f16, b16[n]) : (double)bf32[n];"
+      "    double ref = from_h16(is_f16, X0[(size_t)m * N + n]) * (acc + bi) + from_h16(is_f16, R[(size_t)m * N + n]);"
+      "    double got = from_h16(is_f16, O[(size_t)m * N + n]);"
+      "    double err = fabs(got - ref); if (err > max_err) max_err = err;"
+      "  }"
+      "  double tol = is_f16 ? 8e-3 : 2.5e-2;"
+      "  if (max_err > tol) { fprintf(stderr, \"[FAIL] tile M=%d N=%d K=%d f16=%d tb=%d max_err=%g > %g\\n\", M, N, K, is_f16, tb, max_err, tol); g_fail++; }"
+      "  alien_ml_ffi_free(st, hA); alien_ml_ffi_free(st, hB); alien_ml_ffi_free(st, hBi);"
+      "  alien_ml_ffi_free(st, hX0); alien_ml_ffi_free(st, hR); alien_ml_ffi_free(st, hO);"
+      "  free(A); free(B); free(X0); free(R); free(O); free(bf32); free(b16);"
+      "}"
+      "static void test_odd_tiles(RtFfiState *st, const char *pdir) {"
+      "  int k_bf_nk = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
+      "  int k_bf_kn = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_kn_bbf16\", 128);"
+      "  int k_f16_nk = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_f16_nk_bf32\", 128);"
+      "  int k_f16_kn = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_f16_kn_bf16\", 128);"
+      "  const int ks[] = {8, 16, 24, 32, 40, 48, 64, 96, 128, 160, 192, 224, 232, 256, 264};"
+      "  for (int i = 0; i < 15; ++i) {"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, ks[i]);"
+      "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 129, 136, ks[i]);"
+      "    check_fwd_tile(st, k_f16_nk, 1, 1, 0, 127, 120, ks[i]);"
+      "    check_fwd_tile(st, k_f16_kn, 1, 0, 1, 1, 16, ks[i]);"
+      "  }"
+      "  check_fwd_tile(st, k_bf_nk, 0, 1, 0, 7, 8, 264);"
+      "  check_fwd_tile(st, k_f16_nk, 1, 1, 0, 129, 136, 256);"
+      "  printf(\"[OK] odd_partial_tiles (M in {1,7,17,127,129}, N in {8,16,24,120,136}, K in {8..264}, bf16+f16, W_nk+W_kn)\\n\");"
+      "}")
+    "\n"))
+
+;; C driver trap helper: verifies valid control launch + fail-closed PTX trap (CUDA error 719) with zero aliasing.
+(def- c-driver-trap () -> str
+  (string-join
+    (list
+      "static int run_trap_case(RtFfiState *st, const char *mode, const char *ok_cmd, const char *bad_cmd, uint64_t hOut) {"
+      "  char resp[4096]; uint16_t dlbuf[256]; uint64_t dl = 0;"
+      "  if (!exec_ok(st, ok_cmd, resp, sizeof(resp))) {"
+      "    fprintf(stderr, \"[FAIL] trap control (%s) failed: %s\\n\", mode, resp); return 1;"
+      "  }"
+      "  if (alien_ml_ffi_download(st, hOut, dlbuf, sizeof(dlbuf), &dl) != RT_FFI_OK || dl != sizeof(dlbuf)) {"
+      "    fprintf(stderr, \"[FAIL] trap control (%s) download failed (err=%s)\\n\", mode, alien_ml_ffi_last_error()); return 1;"
+      "  }"
+      "  int64_t n = alien_ml_ffi_exec_cmd(st, bad_cmd, strlen(bad_cmd), resp, sizeof(resp) - 1);"
+      "  if (n > 0) resp[n] = 0; else resp[0] = 0;"
+      "  if (strncmp(resp, \"OK \", 3) == 0) {"
+      "    fprintf(stderr, \"[FAIL] trap guard (%s) unexpectedly succeeded: %s\\n\", mode, resp); return 1;"
+      "  }"
+      "  if (strstr(resp, \"ERR_ALIAS_VIOLATION\") || strstr(resp, \"ERR_TOO_LARGE\")) {"
+      "    fprintf(stderr, \"[FAIL] trap guard (%s) rejected by host instead of PTX trap: %s\\n\", mode, resp); return 1;"
+      "  }"
+      "  if (!strstr(resp, \"719\") || !strstr(resp, \"ERR_SESSION_POISONED\")) {"
+      "    fprintf(stderr, \"[FAIL] trap guard (%s) expected ERR_SESSION_POISONED + 719, got: %s\\n\", mode, resp); return 1;"
+      "  }"
+      "  if (alien_ml_ffi_download(st, hOut, dlbuf, sizeof(dlbuf), &dl) == RT_FFI_OK) {"
+      "    fprintf(stderr, \"[FAIL] trap guard (%s) download succeeded after poison!\\n\", mode); return 1;"
+      "  }"
+      "  printf(\"[OK] fail_closed_trap (%s): control OK, invalid launch trapped (719 / ERR_SESSION_POISONED)\\n\", mode);"
+      "  return 0;"
+      "}"
+      "static int test_trap_guard(RtFfiState *st, const char *pdir, const char *mode) {"
+      "  uint16_t buf[256]; memset(buf, 0, sizeof(buf)); float fb[16]; memset(fb, 0, sizeof(fb));"
+      "  uint64_t h0=0, h1=0, h2=0, h3=0, h4=0, h5=0, h6=0;"
+      "  char ok_cmd[1024], bad_cmd[1024];"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 256, &h0) == RT_FFI_OK, \"trap up 0\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 256, &h1) == RT_FFI_OK, \"trap up 1\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_F32, fb, 16, &h2) == RT_FFI_OK, \"trap up 2\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 256, &h3) == RT_FFI_OK, \"trap up 3\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 256, &h4) == RT_FFI_OK, \"trap up 4\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 256, &h5) == RT_FFI_OK, \"trap up 5\");"
+      "  chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 256, &h6) == RT_FFI_OK, \"trap up 6\");"
+      "  if (strncmp(mode, \"fast\", 4) == 0) {"
+      "    int kid = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
+      "    snprintf(ok_cmd, sizeof(ok_cmd), \"KERNEL_LAUNCH %d 1 1 1 128 1 1 0 9 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu s:u32:16 s:u32:16 s:u32:16 smem=65536\","
+      "             kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5);"
+      "    if (strcmp(mode, \"fast-smem\") == 0)"
+      "      snprintf(bad_cmd, sizeof(bad_cmd), \"KERNEL_LAUNCH %d 1 1 1 128 1 1 0 9 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu s:u32:16 s:u32:16 s:u32:16 smem=32768\","
+      "               kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5);"
+      "    else if (strcmp(mode, \"fast-ntid\") == 0) {"
+      "      int kid_bad = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 64);"
+      "      snprintf(bad_cmd, sizeof(bad_cmd), \"KERNEL_LAUNCH %d 1 1 1 64 1 1 0 9 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu s:u32:16 s:u32:16 s:u32:16 smem=65536\","
+      "               kid_bad, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5);"
+      "    } else if (strcmp(mode, \"fast-grid\") == 0)"
+      "      snprintf(bad_cmd, sizeof(bad_cmd), \"KERNEL_LAUNCH %d 2 1 1 128 1 1 0 9 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu s:u32:16 s:u32:16 s:u32:16 smem=65536\","
+      "               kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5);"
+      "    else"
+      "      snprintf(bad_cmd, sizeof(bad_cmd), \"KERNEL_LAUNCH %d 1 1 1 128 1 1 0 9 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu s:u32:32 s:u32:16 s:u32:16 smem=65536\","
+      "               kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5);"
+      "    return run_trap_case(st, mode, ok_cmd, bad_cmd, h5);"
+      "  } else if (strcmp(mode, \"gen\") == 0) {"
+      "    int kid = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_gen_fwd_bf16_nk_bf32_tr\", 256);"
+      "    uint64_t h_short = 0;"
+      "    chk(alien_ml_ffi_upload(st, RT_FFI_BF16, buf, 16, &h_short) == RT_FFI_OK, \"trap up short\");"
+      "    snprintf(ok_cmd, sizeof(ok_cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 10 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu w:bf16:%llu s:u32:16 s:u32:13 s:u32:13\","
+      "             kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5, (unsigned long long)h6);"
+      "    snprintf(bad_cmd, sizeof(bad_cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 10 r:bf16:%llu r:bf16:%llu r:f32:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu w:bf16:%llu s:u32:16 s:u32:13 s:u32:13\","
+      "             kid, (unsigned long long)h_short, (unsigned long long)h1, (unsigned long long)h2, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5, (unsigned long long)h6);"
+      "    return run_trap_case(st, mode, ok_cmd, bad_cmd, h5);"
+      "  } else {"
+      "    int kid = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_bwd_prep_bf16_set_v8\", 256);"
+      "    snprintf(ok_cmd, sizeof(ok_cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 8 r:bf16:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu w:bf16:%llu w:f32:%llu s:u32:16 s:u32:16\","
+      "             kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5, (unsigned long long)h2);"
+      "    snprintf(bad_cmd, sizeof(bad_cmd), \"KERNEL_LAUNCH %d 1 1 1 256 1 1 0 8 r:bf16:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu w:bf16:%llu w:f32:%llu s:u32:32 s:u32:16\","
+      "             kid, (unsigned long long)h0, (unsigned long long)h1, (unsigned long long)h3, (unsigned long long)h4, (unsigned long long)h5, (unsigned long long)h2);"
+      "    return run_trap_case(st, mode, ok_cmd, bad_cmd, h4);"
+      "  }"
+      "}")
+    "\n"))
+
+;; C driver part 3: FP64 verifier for compiled dcn-tc-dyn-plan-compile! train plans (verifies BOTH A and B + A2==A1).
+(def- c-driver-part3 () -> str
+  (string-join
+    (list
+      "static void verify_train_outputs(RtFfiState *st, int is_f16, int tb, int bias_16, int B, int D, int L,"
+      "                                 const uint16_t *x0, const uint16_t *g_in, uint16_t *const *W,"
+      "                                 float *const *bf32, uint16_t *const *b16, const int64_t *out_h, const char *tag) {"
+      "  size_t nBD = (size_t)B * D, nDD = (size_t)D * D; uint64_t dl = 0;"
+      "  uint16_t *o1 = (uint16_t *)malloc(nBD*2), *dx1 = (uint16_t *)malloc(nBD*2);"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)out_h[0], o1, nBD*2, &dl) == RT_FFI_OK && dl == nBD*2, \"dl out\");"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)out_h[1], dx1, nBD*2, &dl) == RT_FFI_OK && dl == nBD*2, \"dl dx0\");"
+      "  double *xs[5], *ybs[4]; for (int l = 0; l <= L; ++l) xs[l] = (double *)calloc(nBD, 8);"
+      "  for (int l = 0; l < L; ++l) ybs[l] = (double *)calloc(nBD, 8);"
+      "  for (size_t i = 0; i < nBD; ++i) xs[0][i] = from_h16(is_f16, x0[i]);"
+      "  for (int l = 0; l < L; ++l) for (int m = 0; m < B; ++m) for (int n = 0; n < D; ++n) {"
+      "    double acc = bias_16 ? from_h16(is_f16, b16[l][n]) : (double)bf32[l][n];"
+      "    for (int k = 0; k < D; ++k) acc += xs[l][(size_t)m*D + k] * from_h16(is_f16, tb ? W[l][(size_t)n*D + k] : W[l][(size_t)k*D + n]);"
+      "    ybs[l][(size_t)m*D + n] = acc;"
+      "    xs[l+1][(size_t)m*D + n] = xs[0][(size_t)m*D + n] * acc + xs[l][(size_t)m*D + n];"
+      "  }"
+      "  double e_out = 0.0; for (size_t i = 0; i < nBD; ++i) { double e = fabs(from_h16(is_f16, o1[i]) - xs[L][i]); if (e > e_out) e_out = e; }"
+      "  double *g = (double *)calloc(nBD, 8), *dx0_ref = (double *)calloc(nBD, 8), *dy = (double *)calloc(nBD, 8);"
+      "  for (size_t i = 0; i < nBD; ++i) g[i] = from_h16(is_f16, g_in[i]);"
+      "  double e_dw = 0.0, e_db = 0.0;"
+      "  uint16_t *dw1 = (uint16_t *)malloc(nDD*2); float *db1 = (float *)malloc((size_t)D*4);"
+      "  for (int l = L - 1; l >= 0; --l) {"
+      "    double *db_r = (double *)calloc((size_t)D, 8);"
+      "    for (int m = 0; m < B; ++m) for (int n = 0; n < D; ++n) {"
+      "      size_t idx = (size_t)m*D + n; dy[idx] = g[idx] * xs[0][idx];"
+      "      dx0_ref[idx] += g[idx] * ybs[l][idx]; db_r[n] += dy[idx];"
+      "    }"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)out_h[2+l*2], dw1, nDD*2, &dl) == RT_FFI_OK && dl == nDD*2, \"dl dw\");"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)out_h[3+l*2], db1, (size_t)D*4, &dl) == RT_FFI_OK && dl == (size_t)D*4, \"dl db\");"
+      "    for (int j = 0; j < D; ++j) { double e = fabs((double)db1[j] - db_r[j]); if (e > e_db) e_db = e; }"
+      "    for (int r = 0; r < D; ++r) for (int c = 0; c < D; ++c) {"
+      "      double acc = 0.0;"
+      "      for (int m = 0; m < B; ++m) acc += tb ? (dy[(size_t)m*D + r] * xs[l][(size_t)m*D + c]) : (xs[l][(size_t)m*D + r] * dy[(size_t)m*D + c]);"
+      "      double e = fabs(from_h16(is_f16, dw1[(size_t)r*D + c]) - acc); if (e > e_dw) e_dw = e;"
+      "    }"
+      "    double *gprev = (double *)calloc(nBD, 8);"
+      "    for (int m = 0; m < B; ++m) for (int n = 0; n < D; ++n) {"
+      "      double acc = g[(size_t)m*D + n];"
+      "      for (int k = 0; k < D; ++k) acc += dy[(size_t)m*D + k] * from_h16(is_f16, tb ? W[l][(size_t)k*D + n] : W[l][(size_t)n*D + k]);"
+      "      gprev[(size_t)m*D + n] = acc;"
+      "    }"
+      "    free(g); g = gprev; free(db_r);"
+      "  }"
+      "  double e_dx0 = 0.0; for (size_t i = 0; i < nBD; ++i) { double e = fabs(from_h16(is_f16, dx1[i]) - (g[i] + dx0_ref[i])); if (e > e_dx0) e_dx0 = e; }"
+      "  double tol = is_f16 ? 1.5e-2 : 4.5e-2;"
+      "  if (!(e_out <= tol && e_dx0 <= tol && e_dw <= tol && e_db <= tol * 4.0)) {"
+      "    fprintf(stderr, \"[FAIL] %s: e_out=%g e_dx0=%g e_dw=%g e_db=%g (tol=%g)\\n\", tag, e_out, e_dx0, e_dw, e_db, tol); g_fail++;"
+      "  }"
+      "  for (int l = 0; l <= L; ++l) free(xs[l]); for (int l = 0; l < L; ++l) free(ybs[l]);"
+      "  free(o1); free(dx1); free(dw1); free(db1); free(g); free(dx0_ref); free(dy);"
+      "}"
+      "static void test_compiled_train_plan(RtFfiState *st, const char *pdir, const char *mpath,"
+      "                                     int is_f16, int tb, int bias_16, int B, int D, int L) {"
+      "  const char *dts = is_f16 ? \"f16\" : \"bf16\";"
+      "  int32_t dt = is_f16 ? RT_FFI_F16 : RT_FFI_BF16;"
+      "  int32_t pid = create_plan_from_manifest(st, pdir, mpath);"
+      "  int n_in = 2 + 2 * L, n_out = 2 + 2 * L;"
+      "  size_t nBD = (size_t)B * D, nDD = (size_t)D * D;"
+      "  uint16_t *x0A = (uint16_t *)malloc(nBD*2), *x0B = (uint16_t *)malloc(nBD*2);"
+      "  uint16_t *gA = (uint16_t *)malloc(nBD*2), *gB = (uint16_t *)malloc(nBD*2);"
+      "  uint16_t *W[4], *b16[4]; float *bf32[4]; uint64_t hW[4], hB[4];"
+      "  uint64_t rng = 0x9e3779b97f4a7c15ULL + (uint64_t)(is_f16 * 17 + tb * 31 + D * 13 + bias_16 * 7);"
+      "  double sc = 0.3 / sqrt((double)D);"
+      "  for (size_t i = 0; i < nBD; ++i) { x0A[i] = to_h16(is_f16, rand_f(&rng, 0.4)); x0B[i] = to_h16(is_f16, rand_f(&rng, 0.4)); gA[i] = to_h16(is_f16, rand_f(&rng, 0.3)); gB[i] = to_h16(is_f16, rand_f(&rng, 0.3)); }"
+      "  uint64_t hx0A=0, hx0B=0, hgA=0, hgB=0;"
+      "  chk(alien_ml_ffi_upload(st, dt, x0A, nBD, &hx0A) == RT_FFI_OK, \"up x0A\");"
+      "  chk(alien_ml_ffi_upload(st, dt, x0B, nBD, &hx0B) == RT_FFI_OK, \"up x0B\");"
+      "  chk(alien_ml_ffi_upload(st, dt, gA, nBD, &hgA) == RT_FFI_OK, \"up gA\");"
+      "  chk(alien_ml_ffi_upload(st, dt, gB, nBD, &hgB) == RT_FFI_OK, \"up gB\");"
+      "  for (int l = 0; l < L; ++l) {"
+      "    W[l] = (uint16_t *)malloc(nDD*2); bf32[l] = (float *)malloc((size_t)D*4); b16[l] = (uint16_t *)malloc((size_t)D*2);"
+      "    for (size_t i = 0; i < nDD; ++i) W[l][i] = to_h16(is_f16, rand_f(&rng, sc));"
+      "    for (int j = 0; j < D; ++j) { float v = rand_f(&rng, 0.1); bf32[l][j] = v; b16[l][j] = to_h16(is_f16, v); }"
+      "    chk(alien_ml_ffi_upload(st, dt, W[l], nDD, &hW[l]) == RT_FFI_OK, \"up W\");"
+      "    if (bias_16) chk(alien_ml_ffi_upload(st, dt, b16[l], (uint64_t)D, &hB[l]) == RT_FFI_OK, \"up b16\");"
+      "    else chk(alien_ml_ffi_upload(st, RT_FFI_F32, bf32[l], (uint64_t)D, &hB[l]) == RT_FFI_OK, \"up bf32\");"
+      "  }"
+      "  int64_t ihA[16], ihB[16]; ihA[0]=(int64_t)hx0A; ihA[1]=(int64_t)hgA; ihB[0]=(int64_t)hx0B; ihB[1]=(int64_t)hgB;"
+      "  for (int l = 0; l < L; ++l) { ihA[2+l*2]=ihB[2+l*2]=(int64_t)hW[l]; ihA[3+l*2]=ihB[3+l*2]=(int64_t)hB[l]; }"
+      "  int64_t outA1[16], outB[16], outA2[16]; int32_t nout = 0;"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid, ihA, n_in, outA1, n_out, &nout, 0) == RT_FFI_OK, \"run A1\");"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid, ihB, n_in, outB, n_out, &nout, 0) == RT_FFI_OK, \"run B\");"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid, ihA, n_in, outA2, n_out, &nout, 0) == RT_FFI_OK, \"run A2\");"
+      "  /* Verify BOTH A1 AND B against FP64 reference (LOW-5), plus A2 == A1 replay parity! */"
+      "  verify_train_outputs(st, is_f16, tb, bias_16, B, D, L, x0A, gA, W, bf32, b16, outA1, \"run A1\");"
+      "  verify_train_outputs(st, is_f16, tb, bias_16, B, D, L, x0B, gB, W, bf32, b16, outB, \"run B\");"
+      "  uint16_t *o1 = (uint16_t *)malloc(nBD*2), *o2 = (uint16_t *)malloc(nBD*2);"
+      "  uint16_t *dx1 = (uint16_t *)malloc(nBD*2), *dx2 = (uint16_t *)malloc(nBD*2);"
+      "  uint16_t *dw1 = (uint16_t *)malloc(nDD*2), *dw2 = (uint16_t *)malloc(nDD*2);"
+      "  float *db1 = (float *)malloc((size_t)D*4), *db2 = (float *)malloc((size_t)D*4); uint64_t dl = 0;"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)outA1[0], o1, nBD*2, &dl) == RT_FFI_OK, \"dl o1\");"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)outA2[0], o2, nBD*2, &dl) == RT_FFI_OK, \"dl o2\");"
+      "  chk(memcmp(o1, o2, nBD*2) == 0, \"A2 == A1 out\");"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)outA1[1], dx1, nBD*2, &dl) == RT_FFI_OK, \"dl dx1\");"
+      "  chk(alien_ml_ffi_download(st, (uint64_t)outA2[1], dx2, nBD*2, &dl) == RT_FFI_OK, \"dl dx2\");"
+      "  chk(memcmp(dx1, dx2, nBD*2) == 0, \"A2 == A1 dx0\");"
+      "  for (int l = 0; l < L; ++l) {"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)outA1[2+l*2], dw1, nDD*2, &dl) == RT_FFI_OK, \"dl dw1\");"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)outA2[2+l*2], dw2, nDD*2, &dl) == RT_FFI_OK, \"dl dw2\");"
+      "    chk(memcmp(dw1, dw2, nDD*2) == 0, \"A2 == A1 dw\");"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)outA1[3+l*2], db1, (size_t)D*4, &dl) == RT_FFI_OK, \"dl db1\");"
+      "    chk(alien_ml_ffi_download(st, (uint64_t)outA2[3+l*2], db2, (size_t)D*4, &dl) == RT_FFI_OK, \"dl db2\");"
+      "    for (int j = 0; j < D; ++j) chk(fabsf(db1[j] - db2[j]) <= 1e-4f, \"A2 == A1 db replay\");"
+      "  }"
+      "  printf(\"[OK] compiled_train_plan (%s tb=%d b16=%d B=%d D=%d L=%d): A1+B FP64 OK, A2==A1 OK\\n\", dts, tb, bias_16, B, D, L);"
+      "  for (int i = 0; i < n_out; ++i) { alien_ml_ffi_free(st, (uint64_t)outA1[i]); alien_ml_ffi_free(st, (uint64_t)outB[i]); alien_ml_ffi_free(st, (uint64_t)outA2[i]); }"
+      "  char fc[64], resp[256]; snprintf(fc, sizeof(fc), \"PLAN_FREE %d\", pid); exec_ok(st, fc, resp, sizeof(resp));"
+      "  alien_ml_ffi_free(st, hx0A); alien_ml_ffi_free(st, hx0B); alien_ml_ffi_free(st, hgA); alien_ml_ffi_free(st, hgB);"
+      "  for (int l = 0; l < L; ++l) { alien_ml_ffi_free(st, hW[l]); alien_ml_ffi_free(st, hB[l]); free(W[l]); free(bf32[l]); free(b16[l]); }"
+      "  free(x0A); free(x0B); free(gA); free(gB); free(o1); free(o2); free(dx1); free(dx2); free(dw1); free(dw2); free(db1); free(db2);"
+      "}")
+    "\n"))
+
+;; C driver part 4: 16-layer B=2048 D=4096 CUDA-Graph REAL SEEDED RANDOM (1/sqrt(D)) benchmark + main.
+(def- c-driver-part4 () -> str
+  (string-join
+    (list
+      "static void bench_16L_dcn(RtFfiState *st, const char *pdir, const char *mdir, int is_f16) {"
+      "  const int B = 2048, D = 4096, L = 16;"
+      "  const char *dts = is_f16 ? \"f16\" : \"bf16\";"
+      "  int32_t dt = is_f16 ? RT_FFI_F16 : RT_FFI_BF16;"
+      "  size_t nBD = (size_t)B * D, nDD = (size_t)D * D;"
+      "  uint64_t rng = 0x123456789abcdef0ULL + (uint64_t)is_f16 * 99991ULL;"
+      "  double sc = 1.0 / sqrt((double)D);"
+      "  uint16_t *hx = (uint16_t *)malloc(nBD * 2), *hg = (uint16_t *)malloc(nBD * 2), *hw = (uint16_t *)malloc(nDD * 2);"
+      "  float *hb = (float *)malloc((size_t)D * 4);"
+      "  for (size_t i = 0; i < nBD; ++i) { hx[i] = to_h16(is_f16, rand_f(&rng, 0.5)); hg[i] = to_h16(is_f16, rand_f(&rng, 0.25)); }"
+      "  uint64_t hX0 = 0, hG = 0, hW[16], hB[16];"
+      "  chk(alien_ml_ffi_upload(st, dt, hx, nBD, &hX0) == RT_FFI_OK, \"bench up x0\");"
+      "  chk(alien_ml_ffi_upload(st, dt, hg, nBD, &hG) == RT_FFI_OK, \"bench up g\");"
+      "  for (int l = 0; l < L; ++l) {"
+      "    for (size_t i = 0; i < nDD; ++i) hw[i] = to_h16(is_f16, rand_f(&rng, sc));"
+      "    for (int j = 0; j < D; ++j) hb[j] = rand_f(&rng, 0.05);"
+      "    chk(alien_ml_ffi_upload(st, dt, hw, nDD, &hW[l]) == RT_FFI_OK, \"bench up W\");"
+      "    chk(alien_ml_ffi_upload(st, RT_FFI_F32, hb, (uint64_t)D, &hB[l]) == RT_FFI_OK, \"bench up b\");"
+      "  }"
+      "  free(hx); free(hg); free(hw); free(hb);"
+      "  char mpath[512], fc[64], resp[4096]; int64_t ih[34], oh[36]; int32_t nout = 0; uint64_t ts[15];"
+      "  /* 1. 16-layer Infer CUDA Graph (actual dcn-tc-dyn-plan-compile! plan) */"
+      "  snprintf(mpath, sizeof(mpath), \"%s/bench_inf_%s.plan\", mdir, dts);"
+      "  int32_t pid = create_plan_from_manifest(st, pdir, mpath);"
+      "  ih[0] = (int64_t)hX0; for (int l = 0; l < L; ++l) { ih[1+l*2]=(int64_t)hW[l]; ih[2+l*2]=(int64_t)hB[l]; }"
+      "  for (int w = 0; w < 30; ++w) { chk(alien_ml_ffi_plan_run_handles(st, pid, ih, 33, oh, 1, &nout, 0) == RT_FFI_OK, \"inf warm\"); alien_ml_ffi_free(st, (uint64_t)oh[0]); }"
+      "  for (int it = 0; it < 15; ++it) {"
+      "    uint64_t t0 = now_ns();"
+      "    chk(alien_ml_ffi_plan_run_handles(st, pid, ih, 33, oh, 1, &nout, 0) == RT_FFI_OK, \"inf run\");"
+      "    ts[it] = now_ns() - t0; alien_ml_ffi_free(st, (uint64_t)oh[0]);"
+      "  }"
+      "  qsort(ts, 15, sizeof(uint64_t), cmp_u64);"
+      "  double inf_us = (double)ts[7] / 1000.0, inf_tf = (16.0 * 2.0 * B * D * D) / (inf_us * 1e6);"
+      "  snprintf(fc, sizeof(fc), \"PLAN_FREE %d\", pid); exec_ok(st, fc, resp, sizeof(resp));"
+      "  /* 2. 16-layer Train CUDA Graph (actual dcn-tc-dyn-plan-compile! plan; dw uses LT_GEMM) */"
+      "  snprintf(mpath, sizeof(mpath), \"%s/bench_tr_%s.plan\", mdir, dts);"
+      "  pid = create_plan_from_manifest(st, pdir, mpath);"
+      "  ih[0] = (int64_t)hX0; ih[1] = (int64_t)hG; for (int l = 0; l < L; ++l) { ih[2+l*2]=(int64_t)hW[l]; ih[3+l*2]=(int64_t)hB[l]; }"
+      "  for (int w = 0; w < 10; ++w) { chk(alien_ml_ffi_plan_run_handles(st, pid, ih, 34, oh, 34, &nout, 0) == RT_FFI_OK, \"tr warm\"); for (int i = 0; i < nout; ++i) alien_ml_ffi_free(st, (uint64_t)oh[i]); }"
+      "  for (int it = 0; it < 15; ++it) {"
+      "    uint64_t t0 = now_ns();"
+      "    chk(alien_ml_ffi_plan_run_handles(st, pid, ih, 34, oh, 34, &nout, 0) == RT_FFI_OK, \"tr run\");"
+      "    ts[it] = now_ns() - t0; for (int i = 0; i < nout; ++i) alien_ml_ffi_free(st, (uint64_t)oh[i]);"
+      "  }"
+      "  qsort(ts, 15, sizeof(uint64_t), cmp_u64);"
+      "  double tr_us = (double)ts[7] / 1000.0, tr_tf = (3.0 * 16.0 * 2.0 * B * D * D) / (tr_us * 1e6);"
+      "  snprintf(fc, sizeof(fc), \"PLAN_FREE %d\", pid); exec_ok(st, fc, resp, sizeof(resp));"
+      "  printf(\"[BENCH] %s 16L B=2048 D=4096 (real random 1/sqrt(D), 512MiB weights, CGraph): infer=%.1f us (%.1f TFLOPS), e2e_train=%.1f us (%.1f TFLOPS, dw via LT_GEMM)\\n\","
+      "         dts, inf_us, inf_tf, tr_us, tr_tf);"
+      "  alien_ml_ffi_free(st, hX0); alien_ml_ffi_free(st, hG);"
+      "  for (int l = 0; l < L; ++l) { alien_ml_ffi_free(st, hW[l]); alien_ml_ffi_free(st, hB[l]); }"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  if (argc < 3) { fprintf(stderr, \"usage: %s <ptx_dir> <plan_dir> [--sanitize|--trap-fast|--trap-gen|--trap-prep]\\n\", argv[0]); return 2; }"
+      "  const char *pdir = argv[1], *mdir = argv[2];"
+      "  const char *mode = (argc >= 4) ? argv[3] : \"full\";"
+      "  RtFfiState *st = alien_ml_ffi_create(\"cuda\", 0);"
+      "  if (!st) { printf(\"[SKIP] gpu_dcn_tc_dyn: no CUDA GPU available\\n\"); return 0; }"
+      "  if (strncmp(mode, \"--trap-\", 7) == 0) {"
+      "    int rc = test_trap_guard(st, pdir, mode + 7); alien_ml_ffi_destroy(st); return rc;"
+      "  }"
+      "  char mp[512];"
+      "  if (strcmp(mode, \"--sanitize\") == 0) {"
+      "    int k_bf_nk = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
+      "    int k_bf_kn = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_kn_bbf16\", 128);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 129, 136, 264);"
+      "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 129, 136, 264);"
+      "    snprintf(mp, sizeof(mp), \"%s/san_bf16_nk.plan\", mdir);"
+      "    test_compiled_train_plan(st, pdir, mp, 0, 1, 0, 129, 256, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/san_bf16_kn.plan\", mdir);"
+      "    test_compiled_train_plan(st, pdir, mp, 0, 0, 1, 129, 256, 2);"
+      "  } else {"
+      "    test_odd_tiles(st, pdir);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_nk_f32.plan\", mdir);  test_compiled_train_plan(st, pdir, mp, 0, 1, 0, 131, 136, 3);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_nk_d256.plan\", mdir); test_compiled_train_plan(st, pdir, mp, 0, 1, 0, 131, 256, 3);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_kn_b16.plan\", mdir);  test_compiled_train_plan(st, pdir, mp, 0, 0, 1, 67, 160, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_f16_nk_b16.plan\", mdir);   test_compiled_train_plan(st, pdir, mp, 1, 1, 1, 129, 136, 3);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_f16_kn_d256.plan\", mdir);  test_compiled_train_plan(st, pdir, mp, 1, 0, 1, 129, 256, 3);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_f16_kn_f32.plan\", mdir);   test_compiled_train_plan(st, pdir, mp, 1, 0, 0, 71, 160, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_odd23.plan\", mdir);         test_compiled_train_plan(st, pdir, mp, 0, 1, 0, 19, 23, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_even22.plan\", mdir);        test_compiled_train_plan(st, pdir, mp, 1, 0, 1, 17, 22, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/tr_odd1.plan\", mdir);          test_compiled_train_plan(st, pdir, mp, 0, 1, 0, 9, 1, 2);"
+      "    bench_16L_dcn(st, pdir, mdir, 0);"
+      "    bench_16L_dcn(st, pdir, mdir, 1);"
+      "  }"
+      "  alien_ml_ffi_destroy(st);"
+      "  if (g_fail > 0) { fprintf(stderr, \"[FAIL] g_fail=%d\\n\", g_fail); return 1; }"
+      "  printf(\"GPU_DCN_TC_DYN_OK\\n\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Writes all PTX files and compiled dcn-tc-dyn-plan-compile! manifests needed by the C GPU test driver.
+(def- emit-driver-assets ((pdir str) (mdir str)) -> bool !fs
+  (let ((cfgs (list (cons "bench_inf_bf16.plan" (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil t 'f32))
+                    (cons "bench_tr_bf16.plan"  (d/make-dcntcdyncfg 2048 4096 16 'bf16 t t 'f32))
+                    (cons "bench_inf_f16.plan"  (d/make-dcntcdyncfg 2048 4096 16 'f16 nil t 'f32))
+                    (cons "bench_tr_f16.plan"   (d/make-dcntcdyncfg 2048 4096 16 'f16 t t 'f32))
+                    (cons "san_bf16_nk.plan"    (d/make-dcntcdyncfg 129 256 2 'bf16 t t 'f32))
+                    (cons "san_bf16_kn.plan"    (d/make-dcntcdyncfg 129 256 2 'bf16 t nil 'bf16))
+                    (cons "tr_bf16_nk_f32.plan" (d/make-dcntcdyncfg 131 136 3 'bf16 t t 'f32))
+                    (cons "tr_bf16_nk_d256.plan" (d/make-dcntcdyncfg 131 256 3 'bf16 t t 'f32))
+                    (cons "tr_bf16_kn_b16.plan" (d/make-dcntcdyncfg 67 160 2 'bf16 t nil 'bf16))
+                    (cons "tr_f16_nk_b16.plan"  (d/make-dcntcdyncfg 129 136 3 'f16 t t 'f16))
+                    (cons "tr_f16_kn_d256.plan" (d/make-dcntcdyncfg 129 256 3 'f16 t nil 'f16))
+                    (cons "tr_f16_kn_f32.plan"  (d/make-dcntcdyncfg 71 160 2 'f16 t nil 'f32))
+                    (cons "tr_odd23.plan"       (d/make-dcntcdyncfg 19 23 2 'bf16 t t 'f32))
+                    (cons "tr_even22.plan"      (d/make-dcntcdyncfg 17 22 2 'f16 t nil 'f16))
+                    (cons "tr_odd1.plan"        (d/make-dcntcdyncfg 9 1 2 'bf16 t t 'f32)))))
+    (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil nil 'bf16)))
+    (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 2048 4096 16 'f16 nil nil 'f16)))
+    (emit-driver-assets-go pdir mdir cfgs)))
+
+;; Helper loop for emit-driver-assets.
+(def- emit-driver-assets-go ((pdir str) (mdir str) (items (list (pair str d/DcnTcDynCfg)))) -> bool !fs
+  (if (null items) t
+    (let* ((it (car items)) (fname (car it)) (cfg (cdr it)))
+      (write-kspecs pdir (d/dcn-tc-dyn-kernels cfg))
+      (write-compiled-plan (cat mdir "/" fname) cfg)
+      (emit-driver-assets-go pdir mdir (cdr items)))))
+
+;; Runs one isolated trap-guard subprocess and verifies exit code 0.
+(def- run-one-trap ((bin str) (pdir str) (mdir str) (flag str)) -> bool (!fs-ro !exec !io !try)
+  (let ((r (sh/exec-cmd (list bin pdir mdir flag) "")))
+    (relay-lines "  " (s/split-lines (at r 1)))
+    (check (cat flag " exit 0: " (at r 2)) (fx= (at r 0) 0))
+    t))
+
+;; Runs fail-closed trap guard tests in isolated subprocesses (fast TC buf/smem/ntid/grid, general, bwd-prep).
+(def- run-trap-tests ((bin str) (pdir str) (mdir str)) -> bool (!fs-ro !exec !io !try)
+  (run-one-trap bin pdir mdir "--trap-fast")
+  (run-one-trap bin pdir mdir "--trap-fast-smem")
+  (run-one-trap bin pdir mdir "--trap-fast-ntid")
+  (run-one-trap bin pdir mdir "--trap-fast-grid")
+  (run-one-trap bin pdir mdir "--trap-gen")
+  (run-one-trap bin pdir mdir "--trap-prep"))
+
+;; Builds a private libalien_ml_rt.so inside tmp, returning (ok . dir) or (err . reason).
+(def- ensure-rt-so! ((cc str) (tmp str)) -> (pair sym str) (!fs !fs-ro !exec !try)
+  (if (equal cc "")
+    (cons 'err "C compiler not found to build libalien_ml_rt.so")
+    (let* ((so (cat tmp "/libalien_ml_rt.so"))
+           (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                 "-fPIC" "-shared" "-fvisibility=hidden"
+                                 "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_dw_stream.c"
+                                 "-o" so "-pthread" "-ldl" "-lm") "")))
+      (if (not (fx= (at r 0) 0))
+        (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
+        (cons 'ok tmp)))))
+
+;; Runs compute-sanitizer (memcheck + racecheck) when ALIEN_CR15_SANITIZE=1.
+(def- run-sanitizer-checks ((bin str) (pdir str) (mdir str)) -> bool (!fs-ro !exec !io !try)
+  (let ((cs (find-compute-sanitizer)))
+    (if (equal cs "")
+      (progn (print "[SKIP] compute-sanitizer: not found") t)
+      (let* ((r1 (sh/exec-cmd (list cs "--tool" "memcheck" "--report-api-errors=no" "--error-exitcode=99" bin pdir mdir "--sanitize") ""))
+             (r2 (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode=99" bin pdir mdir "--sanitize") "")))
+        (relay-lines "  [memcheck] " (s/split-lines (at r1 1)))
+        (check (cat "compute-sanitizer memcheck 0 errors: " (at r1 2)) (fx= (at r1 0) 0))
+        (relay-lines "  [racecheck] " (s/split-lines (at r2 1)))
+        (check (cat "compute-sanitizer racecheck 0 hazards: " (at r2 2)) (fx= (at r2 0) 0))
+        (print "[OK] compute-sanitizer (memcheck 0 errors, racecheck 0 hazards)")
+        t))))
+
+;; Compiles and executes the live GPU parity, trap-guard, benchmark (+ optional sanitizer) suite.
+(def- run-gpu-suite ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
+  (cond
+    ((not (cuda-env-enabled-p))
+     (if (cuda-required-p)
+       (error "m13_cr15_dcn_tc_dyn_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
+       (progn (print "[SKIP] gpu_dcn_tc_dyn: CUDA_VISIBLE_DEVICES is empty") t)))
+    (t
+     (let* ((cc (find-cc))
+            (so-res (ensure-rt-so! cc tmp)))
+       (cond
+         ((equal cc "")
+          (if (cuda-required-p) (error "m13_cr15_dcn_tc_dyn_test: no C compiler found")
+            (progn (print "[SKIP] gpu_dcn_tc_dyn: C compiler not found") t)))
+         ((not (eq (car so-res) 'ok))
+          (if (cuda-required-p) (error (cat "m13_cr15_dcn_tc_dyn_test: " (cdr so-res)))
+            (progn (print (cat "[SKIP] gpu_dcn_tc_dyn: " (cdr so-res))) t)))
+         (t
+          (let* ((so-dir (cdr so-res))
+                 (abs-so-dir (if (s/starts-with so-dir "/") so-dir (sh/path-join (sh/cwd) so-dir)))
+                 (pdir (cat tmp "/gpu_ptx"))
+                 (mdir (cat tmp "/plans"))
+                 (src (cat tmp "/driver.c"))
+                 (bin (cat tmp "/driver"))
+                 (rpath (cat "-Wl,-rpath," abs-so-dir))
+                 (san-env (sh/getenv "ALIEN_CR15_SANITIZE"))
+                 (do-san (and (stringp san-env) (equal san-env "1"))))
+            (sh/mkdir-p pdir) (sh/mkdir-p mdir)
+            (emit-driver-assets pdir mdir)
+            (write-file src (string-join (list (c-driver-part1) (c-driver-part2) (c-driver-trap) (c-driver-part3) (c-driver-part4)) "\n"))
+            (let ((bl (sh/exec-cmd (list cc "-O2" "-I." src (cat "-L" abs-so-dir) "-lalien_ml_rt"
+                                         rpath "-lm" "-ldl" "-lpthread" "-o" bin) "")))
+              (if (not (fx= (at bl 0) 0))
+                (progn (relay-lines "  [cc] " (s/split-lines (at bl 2)))
+                       (error "m13_cr15_dcn_tc_dyn_test: failed to compile GPU driver"))
+                nil))
+            (let* ((run (sh/exec-cmd (list bin pdir mdir) ""))
+                   (out (at run 1)))
+              (relay-lines "  " (s/split-lines out))
+              (check (cat "gpu driver exit 0: " (at run 2)) (fx= (at run 0) 0))
+              (if (s/contains out "[SKIP] gpu_dcn_tc_dyn")
+                (if (cuda-required-p) (error "m13_cr15_dcn_tc_dyn_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU") t)
+                (progn
+                  (check "gpu driver marker" (s/contains out "GPU_DCN_TC_DYN_OK"))
+                  (run-trap-tests bin pdir mdir)
+                  (if do-san (run-sanitizer-checks bin pdir mdir) t)))))))))))
+
+;; Entrypoint: runs pure contracts, ptxas 4-arch check, and live GPU parity/trap/bench/sanitizer.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (test-pure-contracts)
+  (sh/with-temp-dir "cr15_dcn_tc_dyn"
+    (lambda ((tmp str))
+      (test-ptxas-matrix tmp)
+      (run-gpu-suite tmp)))
+  (print "M13_CR15_DCN_TC_DYN_PASS")
+  0)
