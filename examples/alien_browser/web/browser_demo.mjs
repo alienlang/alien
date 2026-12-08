@@ -11,14 +11,18 @@ const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
 const DIRECT_TIMEOUT_MS = 7000;
-const PROXY_TIMEOUT_MS = 9000;
+const PROXY_TIMEOUT_MS = 5500;
+const READER_TIMEOUT_MS = 10000;
 const HOME_URL = "aml://home";
+// Linear memory a Wasm32 instance may reach (the module declares a 256 MiB maximum). Past RECYCLE_BYTES the shell
+// moves to a fresh instance at the next quiet point (like a browser discarding a tab), so memory stays bounded.
+const RECYCLE_BYTES = 192 * 1024 * 1024;
 
 // Public CORS HTML gateways tried in order when the host browser blocks a direct cross-origin fetch.
+// Try raw HTML relay first, then Jina Reader (CORS-enabled on Safari/Chrome/Firefox) so any public URL loads.
 const PROXIES = [
-  { name: "allorigins", wrap: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` },
-  { name: "codetabs", wrap: (u) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}` },
-  { name: "corsproxy", wrap: (u) => `https://corsproxy.io/?url=${encodeURIComponent(u)}` },
+  { name: "allorigins", kind: "raw", wrap: (u) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}` },
+  { name: "jina-reader", kind: "jina", wrap: (u) => `https://r.jina.ai/${u}` },
 ];
 
 // ---------------------------------------------------------------------------
@@ -124,11 +128,11 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <h2>Visit the web</h2>
 <div class="grid">
 ${link("https://example.com/", "example.com", "The classic reserved domain")}
-${link("https://info.cern.ch/", "info.cern.ch", "The first website")}
-${link("https://lite.cnn.com/", "lite.cnn.com", "Text-only news")}
+${link("http://info.cern.ch/hypertext/WWW/TheProject.html", "info.cern.ch", "The first website (1991)")}
+${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "Direct Wikipedia REST HTML5")}
+${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")}
+${link("https://news.ycombinator.com/", "Hacker News", "Classic table layout")}
 ${link("https://text.npr.org/", "text.npr.org", "NPR text edition")}
-${link("https://motherfuckingwebsite.com/", "motherfuckingwebsite.com", "Fast by design")}
-${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "Via the Wikipedia REST API")}
 </div>
 <h2>Live JavaScript</h2>
 <div class="card">
@@ -246,8 +250,8 @@ body { margin: 0; padding: 72px 28px; background: ${c.bg}; color: ${c.fg}; font-
 main { max-width: 600px; margin: 0 auto; }
 h1 { font-size: 28px; margin: 0 0 12px; }
 p { color: ${c.muted}; }
-code { font-family: monospace; font-size: 14px; color: ${c.fg}; }
-a.btn { display: inline-block; margin-top: 12px; background: ${c.btn}; color: #ffffff; padding: 10px 18px; border-radius: 8px; text-decoration: none; }
+code { font-family: monospace; font-size: 14px; color: ${c.fg}; background: ${c.card}; border: 1px solid ${c.border}; padding: 2px 6px; border-radius: 5px; }
+a.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ${c.btn}; color: #ffffff; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: bold; }
 </style></head><body><main>
 <h1>${escapeHtml(heading)}</h1>
 <p><b>${escapeHtml(url)}</b></p>
@@ -281,6 +285,12 @@ class AlienWasm {
     this.e = exports;
     this.frame = { ptr: 0, cap: 0 };
     this.json = { ptr: 0, cap: 0 };
+    this.onFatal = null; // called after an out-of-memory error so the host can move to a fresh instance
+    this.img = null; // cached ImageData over the frame buffer (rebuilt when memory grows or the frame moves)
+  }
+
+  memoryBytes() {
+    return this.e.memory.buffer.byteLength;
   }
 
   ensure(slot, need) {
@@ -352,6 +362,7 @@ class AlienWasm {
 
   recover(msg) {
     console.warn("[alien_browser.wasm]", msg);
+    this.img = null;
     try {
       if (this.e.alien_wasm_reset) this.e.alien_wasm_reset();
     } catch {}
@@ -363,6 +374,7 @@ class AlienWasm {
     }
     this.frame = { ptr: 0, cap: 0 };
     this.json = { ptr: 0, cap: 0 };
+    if (this.onFatal && /out of memory/i.test(String(msg))) this.onFatal(msg);
   }
 
   callJson(fnName, args, retry = true) {
@@ -388,6 +400,17 @@ class AlienWasm {
 
   frameView(len) {
     return new Uint8ClampedArray(this.e.memory.buffer, this.frame.ptr, len);
+  }
+
+  // ImageData aliasing the w x h frame in linear memory, reused across frames. It is rebuilt whenever memory grows
+  // (which detaches the old ArrayBuffer), the frame buffer moves, or the size changes.
+  frameImage(w, h) {
+    const c = this.img;
+    const buf = this.e.memory.buffer;
+    if (c && c.buf === buf && c.ptr === this.frame.ptr && c.w === w && c.h === h) return c.data;
+    const data = new ImageData(new Uint8ClampedArray(buf, this.frame.ptr, w * h * 4), w, h);
+    this.img = { buf, ptr: this.frame.ptr, w, h, data };
+    return data;
   }
 }
 
@@ -443,22 +466,190 @@ function wikipediaRestUrl(u) {
   return `https://${m[1].toLowerCase()}.wikipedia.org/api/rest_v1/page/html/${title}`;
 }
 
+function safeInlineMd(raw, baseUrl) {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "!" && raw[i + 1] === "[") {
+      const cb = raw.indexOf("]", i + 2);
+      if (cb > i + 1 && raw[cb + 1] === "(") {
+        const cp = raw.indexOf(")", cb + 2);
+        if (cp > cb + 1) {
+          const alt = raw.slice(i + 2, cb).trim();
+          if (alt) out += `<code>[img: ${escapeHtml(alt.slice(0, 60))}]</code> `;
+          i = cp + 1;
+          continue;
+        }
+      }
+    }
+    if (raw[i] === "[") {
+      const cb = raw.indexOf("]", i + 1);
+      if (cb > i && raw[cb + 1] === "(") {
+        const cp = raw.indexOf(")", cb + 2);
+        if (cp > cb + 1) {
+          const label = raw.slice(i + 1, cb).trim();
+          const hrefRaw = raw.slice(cb + 2, cp).trim().split(/\s+/)[0] || "";
+          const resolved = resolveHref(hrefRaw, baseUrl);
+          if (label && /^https?:\/\//i.test(resolved)) {
+            out += `<a href="${escapeHtml(resolved)}">${escapeHtml(label)}</a>`;
+          } else if (label) {
+            out += escapeHtml(label);
+          }
+          i = cp + 1;
+          continue;
+        }
+      }
+    }
+    if (raw[i] === "`") {
+      const ce = raw.indexOf("`", i + 1);
+      if (ce > i + 1) {
+        out += `<code>${escapeHtml(raw.slice(i + 1, ce))}</code>`;
+        i = ce + 1;
+        continue;
+      }
+    }
+    if (raw[i] === "*" && raw[i + 1] === "*") {
+      const ce = raw.indexOf("**", i + 2);
+      if (ce > i + 2) {
+        out += `<b>${escapeHtml(raw.slice(i + 2, ce))}</b>`;
+        i = ce + 2;
+        continue;
+      }
+    }
+    out += escapeHtml(raw[i]);
+    i++;
+  }
+  return out;
+}
+
+function jinaReaderToHtml(text, pageUrl) {
+  const c = themeColors();
+  let title = pageUrl;
+  let body = text;
+  const tm = /^Title:\s*(.+)$/m.exec(text.slice(0, 1024));
+  if (tm) title = tm[1].trim();
+  const mc = text.indexOf("Markdown Content:");
+  if (mc >= 0) body = text.slice(mc + 17).trim();
+  const lines = body.split(/\r?\n/);
+  const parts = [];
+  let inList = false;
+  let inCode = false;
+  let codeLines = [];
+  const flushList = () => { if (inList) { parts.push("</ul>"); inList = false; } };
+  for (let idx = 0; idx < lines.length && parts.length < 400; idx++) {
+    const ln = lines[idx];
+    const t = ln.trim();
+    if (t.startsWith("```")) {
+      if (inCode) {
+        parts.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+        codeLines = [];
+        inCode = false;
+      } else {
+        flushList();
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) { if (codeLines.length < 400) codeLines.push(ln); continue; }
+    if (!t) { flushList(); continue; }
+    if (/^[-=*_]{3,}$/.test(t)) { flushList(); parts.push("<hr>"); continue; }
+    const hm = /^(#{1,4})\s+(.+)$/.exec(t);
+    if (hm) {
+      flushList();
+      const lvl = hm[1].length;
+      parts.push(`<h${lvl}>${safeInlineMd(hm[2], pageUrl)}</h${lvl}>`);
+      continue;
+    }
+    if (idx + 1 < lines.length && /^={3,}$/.test(lines[idx + 1].trim())) {
+      flushList();
+      parts.push(`<h1>${safeInlineMd(t, pageUrl)}</h1>`);
+      idx++;
+      continue;
+    }
+    if (idx + 1 < lines.length && /^-{3,}$/.test(lines[idx + 1].trim()) && t.length < 120) {
+      flushList();
+      parts.push(`<h2>${safeInlineMd(t, pageUrl)}</h2>`);
+      idx++;
+      continue;
+    }
+    const lm = /^[-*+]\s+(.+)$/.exec(t);
+    if (lm) {
+      if (!inList) { parts.push("<ul>"); inList = true; }
+      parts.push(`<li>${safeInlineMd(lm[1], pageUrl)}</li>`);
+      continue;
+    }
+    flushList();
+    if (t.startsWith("> ")) {
+      parts.push(`<blockquote>${safeInlineMd(t.slice(2), pageUrl)}</blockquote>`);
+    } else {
+      parts.push(`<p>${safeInlineMd(t, pageUrl)}</p>`);
+    }
+  }
+  if (inCode && codeLines.length) parts.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+  flushList();
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
+body { margin: 0; padding: 32px 24px 64px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.6; }
+main { max-width: 760px; margin: 0 auto; }
+h1 { font-size: 30px; line-height: 1.2; margin: 0 0 12px; }
+h2 { font-size: 22px; margin: 24px 0 10px; }
+h3 { font-size: 18px; margin: 18px 0 8px; }
+p, li { margin: 8px 0; }
+a { color: ${c.accent}; }
+code { font-family: monospace; font-size: 14px; background: ${c.card}; border: 1px solid ${c.border}; padding: 1px 5px; border-radius: 4px; color: ${c.fg}; }
+pre { background: ${c.card}; border: 1px solid ${c.border}; padding: 12px 14px; border-radius: 8px; }
+blockquote { border-left: 3px solid ${c.border}; padding-left: 14px; color: ${c.muted}; margin: 12px 0; }
+hr { border: 0; border-top: 1px solid ${c.border}; margin: 20px 0; }
+.meta { font-size: 13px; color: ${c.muted}; margin-bottom: 18px; }
+</style></head><body><main>
+<p class="meta">${escapeHtml(pageUrl)}</p>
+${parts.join("\n")}
+</main></body></html>`;
+}
+
 // Fetch a page's HTML: first-party fetches first (Wikipedia REST for /wiki/ titles, then direct CORS), and
-// only then the fixed list of public CORS gateways. The gateway list is hardcoded; no URL parameter can
-// redirect fetches elsewhere. Throws the last error when every attempt fails or is aborted.
+// only then the fixed list of public CORS gateways (raw HTML first, then Jina Reader fallback so any public
+// site loads even when raw CORS proxies rate-limit or require keys). Also falls back to http:// on TLS-less
+// legacy hosts (e.g. info.cern.ch) when https:// fails.
 async function fetchUrlHtml(rawUrl, signal) {
   const u = new URL(rawUrl);
   const attempts = [];
   const wiki = wikipediaRestUrl(u);
-  if (wiki) attempts.push({ via: "wikipedia-rest", url: wiki, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
-  attempts.push({ via: "direct", url: u.href, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
-  for (const p of PROXIES) attempts.push({ via: `proxy:${p.name}`, url: p.wrap(u.href), ms: PROXY_TIMEOUT_MS });
+  if (wiki) attempts.push({ via: "wikipedia-rest", kind: "raw", url: wiki, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
+  attempts.push({ via: "direct", kind: "raw", url: u.href, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
+  for (const p of PROXIES) {
+    attempts.push({
+      via: `proxy:${p.name}`,
+      kind: p.kind,
+      url: p.wrap(u.href),
+      pageUrl: u.href,
+      ms: p.kind === "jina" ? READER_TIMEOUT_MS : PROXY_TIMEOUT_MS,
+    });
+  }
+  // Explicit HTTP-only fallback strictly for known TLS-less historical hosts (e.g. info.cern.ch);
+  // never silently downgrade arbitrary HTTPS URLs, and surface the http:// URL honestly in the omnibox.
+  if (u.protocol === "https:" && u.hostname.toLowerCase() === "info.cern.ch") {
+    const httpHref = "http://" + u.href.slice(8);
+    attempts.push({
+      via: "proxy:jina-reader",
+      kind: "jina",
+      url: `https://r.jina.ai/${httpHref}`,
+      pageUrl: httpHref,
+      downgradedUrl: httpHref,
+      ms: READER_TIMEOUT_MS,
+    });
+  }
   let lastErr = null;
   for (const a of attempts) {
     if (signal && signal.aborted) throw new DOMException("aborted", "AbortError");
     try {
-      const html = await fetchText(a.url, signal, a.ms, a.opts || {});
-      return { html, via: a.via };
+      const raw = await fetchText(a.url, signal, a.ms, a.opts || {});
+      if (a.kind === "jina") {
+        if (/^(?:Title:\s*Error|Warning:\s*Target URL returned error|Failed to fetch)|AsyncSocketException|ERR_SSL_/i.test(raw.slice(0, 300))) {
+          throw new Error("upstream TLS/connection error");
+        }
+        return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null };
+      }
+      return { html: raw, via: a.via, themed: false, effectiveUrl: null };
     } catch (err) {
       if (signal && signal.aborted) throw err;
       lastErr = err;
@@ -509,14 +700,46 @@ async function boot() {
     bootMsg.textContent = "Could not load ./alien_browser.wasm";
     return;
   }
-  const { instance } = await WebAssembly.instantiate(wasmBuf, {});
-  const W = new AlienWasm(instance.exports);
+  const wasmModule = await WebAssembly.compile(wasmBuf);
+  const fontBytes = fontBufs.map((buf) => (buf ? new Uint8Array(buf) : null));
   let fontsLoaded = 0;
-  fontBufs.forEach((buf, slot) => {
-    if (!buf) return;
-    const rc = W.withStrings([new Uint8Array(buf)], ([p, n]) => Number(W.e.browser_load_font(BigInt(slot), p.v, n)));
-    if (rc === 0) fontsLoaded++;
-  });
+
+  // Instantiate the module and load the TrueType fonts (glyphs are rasterized lazily on first paint).
+  async function startWasm() {
+    const inst = await WebAssembly.instantiate(wasmModule, {});
+    const w = new AlienWasm(inst.exports);
+    let n = 0;
+    fontBytes.forEach((bytes, slot) => {
+      if (!bytes) return;
+      const rc = w.withStrings([bytes], ([p, len]) => Number(w.e.browser_load_font(BigInt(slot), p.v, len)));
+      if (rc === 0) n++;
+    });
+    fontsLoaded = n;
+    w.onFatal = () => scheduleRecycle(true);
+    return w;
+  }
+
+  let W = await startWasm();
+  let recycling = null;
+  let recycledFor = null;
+
+  // Move to a fresh instance (bounded memory after very large pages or an out-of-memory error) and repaint the
+  // current document there. Each document triggers at most one recycle, so a page that is too large even for a
+  // fresh instance cannot loop.
+  function scheduleRecycle(force) {
+    if (recycling || (!force && W.memoryBytes() < RECYCLE_BYTES)) return;
+    if (recycledFor && recycledFor === S.doc) return;
+    recycledFor = S.doc;
+    recycling = startWasm()
+      .then((w) => {
+        W = w;
+        if (S.doc) renderDoc();
+      })
+      .catch((e) => console.error(e))
+      .finally(() => {
+        recycling = null;
+      });
+  }
 
   const S = {
     doc: null, // { kind: "html"|"aml", url, src, title, via }
@@ -600,7 +823,7 @@ async function boot() {
 
   function blit() {
     const { w, h } = S.phys;
-    ctx.putImageData(new ImageData(W.frameView(w * h * 4), w, h), 0, 0);
+    ctx.putImageData(W.frameImage(w, h), 0, 0);
     bootMsg.hidden = true;
   }
 
@@ -617,7 +840,7 @@ async function boot() {
     let r;
     if (d.kind === "html") {
       const base = d.base || d.url;
-      const dark = base.startsWith("aml:") && prefersDark() ? 1 : 0;
+      const dark = (d.themed || base.startsWith("aml:")) && prefersDark() ? 1 : 0;
       const html = capBytes(TE.encode(d.src), MAX_DOC_BYTES);
       r = W.withStrings([base, html], (u, h) =>
         W.call("browser_render_web_rgba", [...u, ...h, ...renderArgsHtml(), S.scrollY, dark], W.frame, need, false));
@@ -632,6 +855,7 @@ async function boot() {
       r = paintAml(need);
     }
     finishFrame(r, need, t0);
+    scheduleRecycle(false);
   }
 
   function paintAml(need) {
@@ -801,12 +1025,14 @@ async function boot() {
     setLoading(true);
     try {
       const t0 = performance.now();
-      const { html, via } = await fetchUrlHtml(canonical, ctl.signal);
+      const { html, via, themed, effectiveUrl } = await fetchUrlHtml(canonical, ctl.signal);
       if (ctl.signal.aborted || seq !== S.navSeq) return;
-      commit({ kind: "html", url: canonical, src: html, title: "", via, fetchMs: performance.now() - t0 });
+      const finalUrl = effectiveUrl || canonical;
+      const remoteAml = /\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html);
+      commit({ kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, fetchMs: performance.now() - t0 });
     } catch (err) {
       if (ctl.signal.aborted || seq !== S.navSeq) return;
-      commit({ kind: "html", url: canonical, title: "Can't reach this page", via: "error",
+      commit({ kind: "html", url: canonical, title: "Can't reach this page", via: "error", themed: true,
         src: errorPage(canonical, "This site can't be reached", "The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.", String(err && err.message ? err.message : err)) });
     } finally {
       if (seq === S.navSeq) {
