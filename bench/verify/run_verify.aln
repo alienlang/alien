@@ -3556,7 +3556,32 @@
                "  (def- fe-r2 " "  (def- fe-canon " "  (def- fe-from-mont " "  (def- fe-lt-p " "  (def- fe-to-mont "
                "  (def- sn-sub-n-if-ge " "  (def- sn-neg " "  (def- sn-add " "  (def- sn-mul " "  (def- sn-r2 "
                "  (def- sn-reduce " "  (def p256-fe-add " "  (def p256-fe-sub " "  (def p256-fe-neg " "  (def p256-fe-mul "
-               "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))))
+               "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))
+    (vec "OsAccessExtracted" 'extracted "bench/verify/os/OsAccessExtracted.lean" "lib/os_access.aln"
+         (rv-os-access-roots) (rv-os-access-heads))
+    (vec "OsAccessSafety" 'proof "bench/verify/os/OsAccessSafety.lean" nil nil)
+    (vec "OsAccessObligations" 'proof "bench/verify/os/OsAccessObligations.lean" nil nil)
+    (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)))
+
+;; alien-lean roots of OsAccessExtracted: the 17 pure Proven Access decision roots in lib/os_access.aln.
+(def rv-os-access-roots ()
+  (cat "os-acc-valid-id-p,os-acc-valid-ts-p,os-acc-single-bit6-p,os-acc-single-type-p,os-acc-valid-masks-p,"
+       "os-acc-lease-ok,os-acc-chain-alive,os-acc-lifecycle-ok,os-acc-hwm-next,os-acc-hwm-recv,"
+       "os-acc-egress-allowed-core,os-acc-stream-chunk-ok,os-acc-entry-visible-core,os-acc-fs-allowed-core,"
+       "os-acc-flow-allowed-core,os-acc-derive-allowed-core,os-acc-filter-object-entries"))
+
+;; Declaration heads sliced from lib/os_access.aln for OsAccessExtracted (17 roots + 12 pure helpers).
+(def rv-os-access-heads ()
+  (list "  (def os-acc-valid-id-p " "  (def os-acc-valid-ts-p " "  (def os-acc-single-bit6-p "
+        "  (def os-acc-single-type-p " "  (def os-acc-valid-masks-p " "  (def os-acc-lease-ok "
+        "  (def- os-acc-hop-ok " "  (def os-acc-chain-alive " "  (def os-acc-lifecycle-ok "
+        "  (def os-acc-hwm-next " "  (def os-acc-hwm-recv " "  (def- os-acc-sink-gate-ok "
+        "  (def os-acc-egress-allowed-core " "  (def os-acc-stream-chunk-ok " "  (def- os-acc-obj-common-ok "
+        "  (def- os-acc-obj-target-ok " "  (def- os-acc-visible-mode-ok " "  (def os-acc-entry-visible-core "
+        "  (def- os-acc-fs-target-ok " "  (def- os-acc-fs-op-ok " "  (def os-acc-fs-allowed-core "
+        "  (def- os-acc-flow-obj-ok " "  (def os-acc-flow-allowed-core " "  (def- os-acc-derive-shape-ok "
+        "  (def- os-acc-derive-masks-ok " "  (def- os-acc-derive-target-ok " "  (def- os-acc-derive-confine-ok "
+        "  (def os-acc-derive-allowed-core " "  (def os-acc-filter-object-entries"))
 
 ;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
 ;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
@@ -8315,12 +8340,79 @@
 
 ;; Headline obligations a domain proof file must keep declaring as public theorems, keyed by file name, so deleting or
 ;; renaming a planned obligation fails `--verify-acr-file` closed instead of silently shrinking the audited set.
+
+;; Required AlienFS safety theorem stems checked in OsAccessSafety.lean and OsAccessObligations.lean.
+(def rv-alienfs-safety-stems ()
+  (list "A1_space_isolation" "A2_sensitive_owner_only" "A3_non_exfil_and_write_down"
+        "A4_sealed_immutable" "A5_epoch_revoke_and_erasure" "A6_stale_gen_or_boot_denied"
+        "A7_derive_monotonic" "A8_untrusted_and_oneshot_confinement"
+        "A9a_lease_bounds" "A9b_lifecycle_bounds" "A9c_entry_visible_bounds"
+        "A9d_fs_bounds" "A9e_flow_bounds" "A9f_egress_bounds" "A9g_derive_bounds"
+        "A9h_chain_alive_bounds" "A9i_stream_chunk_bounds"
+        "A10_projection_exact_filter" "A10b_filter_invalid_lifecycle_or_lease_nil"
+        "A11_ancestor_chain_revoke" "A11b_anc_dead_denies_all"
+        "A12_scoped_obj_confinement" "A13_scoped_obj_owner_and_temporal"
+        "A13e_filter_query_no_nonowner_cls2" "A13e_filter_scoped_query_nonowner_cls2_nil"
+        "A14_egress_hwm" "A15a_hwm_next_exact" "A15b_hwm_recv_exact"
+        "A15c_hwm_next_unpack_exact" "A15d_hwm_recv_unpack_exact"
+        "A16_stream_chunk_revocation"
+        "W1_positive_read" "W2_positive_write" "W3_positive_flow"
+        "W4a_positive_derive_unscoped" "W4b_positive_derive_scoped"
+        "W5_filter_exact_four_rows"
+        "W6a_scoped_nonowner_cls2_read_retained"
+        "W6b_scoped_nonowner_cls2_query_dropped"
+        "W6c_scoped_owner_cls2_query_retained"))
+
+;; Required qualified theorem names for OsAccessObligations.lean.
+(def rv-alienfs-obligations-required ()
+  (rv-prefix-names "OsAccessObligations.Obl_" (rv-alienfs-safety-stems)))
+
+;; Required qualified theorem names for AlienOsAccessCert.lean.
+(def rv-alienfs-cert-required ()
+  (rv-prefix-names "AlienOsAccessCert."
+    (list "manifest_aosp1_digests_pinned" "manifest_alienpic_has_zero_system_grants"
+          "manifest_alienpic_denies_system_space" "manifest_alienpic_user_photos_denies_read_and_query"
+          "manifest_alienpic_user_photos_allows_photo_create"
+          "manifest_alienpic_oneshot_photo_upload_auth_witness"
+          "manifest_alienpic_oneshot_unselected_photo_denied"
+          "manifest_alienpic_logs_isolated_and_fast" "manifest_other_apps_denied_alienpic_logs"
+          "manifest_files_cannot_delegate_system" "manifest_all_boot_grants_untrusted_confined")))
+
+;; Strict per-module local-only import allowlist for AlienFS proof files (rejects Std, crypto, etc.).
+(def rv-alienfs-allowed-imports (label)
+  (cond
+    ((equal label "OsAccessExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsAccessSafety.lean") (list "Init" "AlienPrelude" "OsAccessExtracted"))
+    ((equal label "OsAccessObligations.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsAccessSafety"))
+    ((equal label "AlienOsAccessCert.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsAccessSafety"))
+    (t nil)))
+
+;; First import in names not in allowed, or nil.
+(def rv-first-disallowed-import (names allowed)
+  (cond
+    ((null names) nil)
+    ((null (member (car names) allowed)) (car names))
+    (t (rv-first-disallowed-import (cdr names) allowed))))
+
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS modules.
+(def rv-check-module-imports (raw label)
+  (let ((allowed (rv-alienfs-allowed-imports label)))
+    (if (null allowed)
+      (cons 'ok nil)
+      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
+        (if (null bad)
+          (cons 'ok nil)
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienFS local-only allowlist")))))))
+
 (def rv-required-theorems (label)
   (cond
     ((equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems))
     ((equal label "verify_touch_theorems.lean") (rv-touch-required-theorems))
     ((equal label "AlienWebWave7Safety.lean") (rvp/wave7-required-theorems))
     ((equal label "AlienWebWave75Safety.lean") (rv-wave75-required-theorems))
+    ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
+    ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
+    ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8351,15 +8443,22 @@
 ;; Module names a Lean file imports, read from its comment- and string-stripped text (the static gate has already
 ;; validated every import line, so only the names are collected here).
 (def rv-lean-file-imports (raw)
-  (rv-lean-import-names (s/split-lines (rv-strip-lean-comments-and-strings raw)) nil))
+  (let ((code (rv-strip-lean-comments-and-strings raw)))
+    (rv-lean-import-tokens code 0 (len code) nil)))
 
-;; Collects the tokens after each `import` keyword line by line.
-(def rv-lean-import-names (lines acc)
-  (if (null lines)
-    (reverse acc)
-    (let ((ws (s/split-ws (car lines))))
-      (rv-lean-import-names (cdr lines)
-        (if (and (pairp ws) (equal (car ws) "import")) (rv-rev-onto (cdr ws) acc) acc)))))
+;; Token-based import collector matching rv-scan-import (handles single-line AND multiline `import\nMod`).
+(def rv-lean-import-tokens (code i n acc)
+  (let ((p (rv-skip-ws code i n)))
+    (if (fx>= p n)
+      (reverse acc)
+      (let ((ed (rv-lean-ident-end code p n)))
+        (if (and (fx> ed p) (equal (sub code p ed) "import"))
+          (let* ((np (rv-skip-ws code ed n))
+                 (ned (rv-lean-name-end code np n)))
+            (if (fx> ned np)
+              (rv-lean-import-tokens code ned n (cons (sub code np ned) acc))
+              (rv-lean-import-tokens code ed n acc)))
+          (rv-lean-import-tokens code (if (fx> ed p) ed (fx+ p 1)) n acc))))))
 
 ;; Prepends xs, reversed, onto acc.
 (def rv-rev-onto (xs acc)
@@ -8412,8 +8511,11 @@
     (cond
       ((not (eq (car r) 'ok)) r)
       ((not (equal (cdr r) raw))
-       (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
-                       (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run make crypto-extract)")))
+       (let ((cmd (if (s/starts-with (at entry 2) "bench/verify/os/")
+                    "./bench/verify/run_verify.aln --alienfs-extract"
+                    "make crypto-extract")))
+         (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
+                         (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
       (t (cons 'ok nil)))))
 
 ;; Check one registered extraction without invoking Lean or maintaining a second copy of its source manifest.
@@ -8435,11 +8537,15 @@
            (progn (print (cat "[PASS] " mod " matches a fresh alien-lean extraction")) 0)
            (progn (print-err (cat "[FAIL] " mod ": " (cdr r))) 1)))))))
 
-;; `--crypto-extract`: rewrites every checked-in 'extracted and 'prelude bridge module from its source (make crypto-extract).
-(def rv-run-crypto-extract (root entries) (!io !fs !exec !try)
+;; Rewrites registered 'extracted/'prelude bridge modules selected by pfx (or all non-os/ modules when pfx is "").
+(def rv-run-extract-prefix (root entries pfx) (!io !fs !exec !try)
   (cond
     ((null entries) 0)
-    ((not (rv-crypto-generated-p (at (car entries) 1))) (rv-run-crypto-extract root (cdr entries)))
+    ((or (not (rv-crypto-generated-p (at (car entries) 1)))
+         (if (equal pfx "")
+           (s/starts-with (at (car entries) 2) "bench/verify/os/")
+           (not (s/starts-with (at (car entries) 2) pfx))))
+     (rv-run-extract-prefix root (cdr entries) pfx))
     (t
      (let* ((entry (car entries))
             (work (sh/mktemp-dir "alien_crypto_extract"))
@@ -8450,7 +8556,7 @@
        (if (car w)
          (progn (print (cat "[OK] " (at entry 2) " regenerated"
                             (if (null (at entry 3)) "" (cat " from " (at entry 3)))))
-                (rv-run-crypto-extract root (cdr entries)))
+                (rv-run-extract-prefix root (cdr entries) pfx))
          (progn (print-err (cat "[FAIL] " (at entry 2) ": " (cdr w))) 1))))))
 
 ;; Audits, regenerates (for 'extracted) and compiles one bridge module and, first, every bridge module it
@@ -8470,8 +8576,10 @@
                      ((not (eq (car g) 'ok)) g)
                      ((eq (at entry 1) 'proof) (rv-check-audit-coverage (cdr g) label t))
                      (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
+              (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
+              (mi (if (eq (car rq) 'ok) (rv-check-module-imports raw label) rq))
               (fresh (cond
-                       ((not (eq (car cov) 'ok)) cov)
+                       ((not (eq (car mi) 'ok)) mi)
                        ((rv-crypto-generated-p (at entry 1)) (rv-crypto-regen-check root entry raw snap-dir))
                        (t (cons 'ok nil)))))
          (if (not (eq (car fresh) 'ok))
@@ -8588,7 +8696,8 @@
              (cov (if (eq (car g) 'ok)
                     (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
                     g))
-             (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov)))
+             (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
+             (rq (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
         (if (not (eq (car rq) 'ok))
           (progn (print-err (cat "[REJECT] " (cdr rq))) 1)
           (let ((lean-bin (if (null lean-opt) (sh/find-lean) lean-opt)))
@@ -8636,6 +8745,22 @@
                                         (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
                             0)))))))))))))))
 
+
+;; Dispatch single-mode verification and extraction commands out of xa-cli-main.
+(def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
+  (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
+    (cond
+      ((not (null audit-file)) (rv-run-audit-lean-file audit-file nil))
+      ((not (null scan-file)) (rv-run-audit-lean-file scan-file t))
+      ((not (null acr-file)) (rv-run-verify-acr-file acr-file lean-opt root))
+      ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
+      ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
+      ((not (null (get opts "check-crypto-extraction")))
+       (rv-run-crypto-extraction-check root (get opts "check-crypto-extraction")))
+      ((get opts "crypto-extract") (rv-run-extract-prefix root (rv-crypto-modules) ""))
+      ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
+      (t 1))))
+
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv-all (sys-argv))
@@ -8647,6 +8772,7 @@
                   (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports: the audit without coverage, and no macro")
                   (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
                   (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
+                  (list "alienfs-extract" 'flag nil nil "Regenerate the checked-in extracted AlienFS Proven Access module bench/verify/os/OsAccessExtracted.lean from lib/os_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors)")
                   (list "check-crypto-extraction" 'str nil nil "Check one registered crypto bridge module against a fresh extraction, without Lean")
@@ -8693,27 +8819,15 @@
            ((and (not (null lean-opt)) (not (sh/safe-exe-p lean-opt)))
             (progn (print-err (cat "ERROR: --lean '" lean-opt "' is not an executable file passing the ownership and "
                                    "permission checks of sh/find-lean")) 2))
-           ((not (null audit-file))
-            (rv-run-audit-lean-file audit-file nil))
-           ((not (null scan-file))
-            (rv-run-audit-lean-file scan-file t))
-           ((get opts "gen-w7-vectors")
-            (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
-              (if (null root)
-                (progn (print-err "ERROR: could not locate the Alien repository root") 1)
-                (rv-run-gen-w7-vectors root (get opts "check")))))
-           ((not (null (get opts "check-crypto-extraction")))
-            (rv-run-crypto-extraction-check
-              (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))
-              (get opts "check-crypto-extraction")))
-           ((get opts "crypto-extract")
-            (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
-              (if (null root)
-                (progn (print-err "ERROR: could not locate the Alien repository root") 1)
-                (rv-run-crypto-extract root (rv-crypto-modules)))))
-           ((not (null acr-file))
-            (rv-run-verify-acr-file acr-file lean-opt
-              (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
+           ((and (get opts "alienfs-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
+           ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors")
+                (not (null (get opts "check-crypto-extraction")))
+                (get opts "crypto-extract") (get opts "alienfs-extract") (not (null acr-file)))
+            (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
            (t
