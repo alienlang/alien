@@ -25,6 +25,7 @@
   (import ml.exec_rt_lower :as erl)
   (import ml.exec_rt_cuda :as erc)
   (import ml.plan_lt_fuse :as plf)
+  (import ml.plan_recsys_wire :as prw)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs rtplan-n-casts
@@ -608,9 +609,122 @@
                                            (ten/tensor-id idx-t) idx-ref)))
                    (cons 'ok (cons (if (eq op 'topk-values) val-ref idx-ref) st3)))))))))))
 
-  ;; Lowers an 'op DAG node, applying fusion, expand-fill, cuBLAS transpose, HSTU, and dW-GEMM folds.
+  ;; ---------------------------------------------------------------------------
+  ;; CR12-W3: RecSys kernels wired into CUDA lowering (ml.plan_recsys_wire patterns)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads the verified wired kernel ast once per lowering under cache key name, returning (ok . (kid . st)) or
+  ;; (skip . st) when it cannot be built or loaded (the failure is remembered as kid -1; callers lower normally).
+  (def- ensure-wired-kernel! ((sess rt/RtSession) (st erl/LowerState) (name str) (ast any)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((known (map-get-or (erl/lowerstate-kcache st) name 0)))
+      (cond
+        ((fx> known 0) (cons 'ok (cons known st)))
+        ((fx< known 0) (cons 'skip st))
+        (t (let* ((g (prw/wired-gir ast))
+                  (rl (if (eq (car g) 'ok) (rt/rt-kernel-load-arch sess (cdr g) (erl/lowerstate-cuda-arch st)) g)))
+             (if (eq (car rl) 'ok)
+               (cons 'ok (cons (cdr rl) (erl/kcache-put st name (cdr rl))))
+               (cons 'skip (erl/kcache-put st name -1))))))))
+
+  ;; Emits one ALLOC per slot dtype / numel pair, returning (refs . st).
+  (def- alloc-all ((dt sym) (numels (list i64)) (st erl/LowerState) (acc (list str))) -> (pair (list str) erl/LowerState)
+    (if (null numels)
+      (cons (reverse acc) st)
+      (let ((em (erl/emit-op st (cat "ALLOC " (str dt) " " (str (car numels))))))
+        (alloc-all dt (cdr numels) (cdr em) (cons (car em) acc)))))
+
+  ;; Memoizes tensors ts under refs.
+  (def- memo-all ((ts (list ten/Tensor)) (refs (list str)) (st erl/LowerState)) -> erl/LowerState
+    (if (null ts) st (memo-all (cdr ts) (cdr refs) (erl/memo-put st (ten/tensor-id (car ts)) (car refs)))))
+
+  ;; Numels of tensors.
+  (def- numels-of ((ts (list ten/Tensor))) -> (list i64)
+    (if (null ts) nil (cons (ten/tensor-numel (car ts)) (numels-of (cdr ts)))))
+
+  ;; Lowers a fusable concat as ONE fused chunk-cat launch; (skip . st) when its kernel is unavailable.
+  (def- lower-fused-cat! ((sess rt/RtSession) (tn ten/Tensor) (spec prw/ScSpec) (st erl/LowerState)
+                          (key (pair i64 i64))) -> (pair sym any) (!io !fs !net !try)
+    (let ((rk (ensure-wired-kernel! sess st (prw/sc-kernel-key nil spec) (prw/sc-kernel-ast nil spec))))
+      (if (not (eq (car rk) 'ok))
+        rk
+        (let ((ri (lower-tensor-list! sess (at (ten/tensor-node tn) 2) (cdr (cdr rk)) nil)))
+          (if (eq (car ri) 'err)
+            ri
+            (let* ((em (erl/emit-op (cdr (cdr ri)) (cat "ALLOC " (str (ten/tensor-dtype tn)) " " (str (ten/tensor-numel tn)))))
+                   (line (erc/fmt-cuda-launch (car (cdr rk)) (prw/sc-grid spec) (list 256 1 1)
+                                              (prw/sc-args nil spec (car (cdr ri)) (list (car em)))))
+                   (st2 (cdr (erl/emit-op (cdr em) line))))
+              (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
+
+  ;; Lowers an f32 LayerNorm match as ONE warp LayerNorm launch; (skip . st) when its kernel is unavailable.
+  (def- lower-ln-warp! ((sess rt/RtSession) (m prw/LnMatch) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((biased (not (null (prw/lnmatch-b m))))
+           (rk (ensure-wired-kernel! sess st (if biased "layernorm_warp_f32_bias" "layernorm_warp_f32") (prw/ln-kernel-ast biased))))
+      (if (not (eq (car rk) 'ok))
+        rk
+        (let ((ri (lower-tensor-list! sess (if biased (list (prw/lnmatch-x m) (prw/lnmatch-w m) (prw/lnmatch-b m))
+                                             (list (prw/lnmatch-x m) (prw/lnmatch-w m)))
+                                      (cdr (cdr rk)) nil)))
+          (if (eq (car ri) 'err)
+            ri
+            (let* ((refs (car (cdr ri)))
+                   (em (erl/emit-op (cdr (cdr ri)) (cat "ALLOC f32 " (str (fx* (prw/lnmatch-rows m) (prw/lnmatch-cols m))))))
+                   (args (prw/ln-args m (car refs) (cadr refs) (if biased (at refs 2) "") (car em)))
+                   (st2 (cdr (erl/emit-op (cdr em) (erc/fmt-cuda-launch (car (cdr rk)) (prw/ln-grid m) (list 32 1 1) args)))))
+              (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
+
+  ;; Lowers every output split group (graph outputs tiling one tensor) as ONE fused split launch each.
+  (def- lower-split-groups! ((sess rt/RtSession) (gs (list prw/SplitGroup)) (st erl/LowerState)) -> (pair sym any)
+    (!io !fs !net !try)
+    (if (null gs)
+      (cons 'ok (cons nil st))
+      (let* ((g (car gs)) (spec (prw/splitgroup-spec g))
+             (rk (ensure-wired-kernel! sess st (prw/sc-kernel-key t spec) (prw/sc-kernel-ast t spec))))
+        (if (not (eq (car rk) 'ok))
+          (lower-split-groups! sess (cdr gs) (cdr rk))
+          (let ((rb (lower-node! sess (prw/splitgroup-base g) (cdr (cdr rk)))))
+            (if (eq (car rb) 'err)
+              rb
+              (let* ((ss (prw/splitgroup-slices g))
+                     (ra (alloc-all (prw/scspec-dt spec) (numels-of ss) (cdr (cdr rb)) nil))
+                     (line (erc/fmt-cuda-launch (car (cdr rk)) (prw/sc-grid spec) (list 256 1 1)
+                                                (prw/sc-args t spec (list (car (cdr rb))) (car ra)))))
+                (lower-split-groups! sess (cdr gs) (memo-all ss (car ra) (cdr (erl/emit-op (cdr ra) line)))))))))))
+
+  ;; Pre-lowers the graph outputs that tile one tensor (ml.plan_recsys_wire split groups) on CUDA.
+  (def- lower-output-splits! ((sess rt/RtSession) (outputs (list ten/Tensor)) (st erl/LowerState)) -> (pair sym any)
+    (!io !fs !net !try)
+    (if (erl/lowerstate-is-cuda st)
+      (lower-split-groups! sess (prw/split-groups outputs (erl/lowerstate-memo st)) st)
+      (cons 'ok (cons nil st))))
+
+  ;; Wired lowering of a CUDA node (fused concat, warp LayerNorm), or nil when no pattern applies.
+  (def- lower-wired! ((sess rt/RtSession) (tn ten/Tensor) (op sym) (st erl/LowerState) (key (pair i64 i64)))
+    -> any (!io !fs !net !try)
+    (cond
+      ((not (erl/lowerstate-is-cuda st)) nil)
+      ((eq op 'concat)
+       (let ((spec (prw/cat-spec tn))) (if (null spec) nil (lower-fused-cat! sess tn spec st key))))
+      ((or (eq op 'add) (eq op 'layer-norm))
+       (let* ((fz (erl/lowerstate-fz st))
+              (m (prw/ln-match tn (if (pairp fz) fz nil) (erl/lowerstate-memo st))))
+         (if (null m) nil (lower-ln-warp! sess m st key))))
+      (t nil)))
+
+  ;; Lowers an 'op DAG node: a wired RecSys kernel when one applies, else lower-op-node-std!.
   (def- lower-op-node-dispatch! ((sess rt/RtSession) (tn ten/Tensor) (node any) (st erl/LowerState)
                                  (key (pair i64 i64))) -> (pair sym any) (!io !fs !net !try)
+    (let ((w (lower-wired! sess tn (car (cdr node)) st key)))
+      (cond
+        ((null w) (lower-op-node-std! sess tn node st key))
+        ((eq (car w) 'skip) (lower-op-node-std! sess tn node (cdr w) key))
+        (t w))))
+
+  ;; Lowers an 'op DAG node, applying fusion, expand-fill, cuBLAS transpose, HSTU, and dW-GEMM folds.
+  (def- lower-op-node-std! ((sess rt/RtSession) (tn ten/Tensor) (node any) (st erl/LowerState)
+                            (key (pair i64 i64))) -> (pair sym any) (!io !fs !net !try)
     (let* ((op (car (cdr node)))
            (inputs (car (cdr (cdr node))))
            (attrs (car (cdr (cdr (cdr node)))))
@@ -936,7 +1050,8 @@
                      (fz-ctx (if fuse-p (fz/fz-use-counts outputs) nil))
                      (planned (mem/planning-enabled!))
                      (st0 (erl/make-lowerstate nil 0 (map) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx planned))
-                     (rl (lower-tensor-list! sess outputs st0 nil)))
+                     (rs (lower-output-splits! sess outputs st0))
+                     (rl (if (eq (car rs) 'err) rs (lower-tensor-list! sess outputs (cdr (cdr rs)) nil))))
                 (if (eq (car rl) 'err)
                   (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr rl))))))
                     (cons 'err (car (cdr rl))))
@@ -1048,21 +1163,23 @@
     (ml-plan-compile-opts! sess inputs outputs fuse 'env))
 
   ;; CR10-W1: plan_lt_fuse chains whose GEMM dtype has a cuBLAS route in this session, inner chains first.
-  (def- lt-matches ((outputs (list ten/Tensor)) (ctx any) (st erl/LowerState)) -> (list plf/LtMatch)
-    (lt-filter (plf/lt-collect outputs (if (null ctx) (fz/fz-use-counts outputs) ctx) (erl/lowerstate-memo st)) st nil))
+  (def- lt-matches ((outputs (list ten/Tensor)) (ctx any) (st erl/LowerState) (f32-all bool)) -> (list plf/LtMatch)
+    (lt-filter (plf/lt-collect outputs (if (null ctx) (fz/fz-use-counts outputs) ctx) (erl/lowerstate-memo st)) st f32-all nil))
 
   ;; Keeps the matches whose operand dtype cuBLAS (f32) or cublasGemmEx (bf16 / f16) serves. An f32 GEMM fuses only below
-  ;; 2^27 multiply-adds (launch-bound): on A100 larger strict-f32 cuBLASLt epilogue GEMMs lose to the GEMM verb + fused kernel.
-  (def- lt-filter ((ms (list plf/LtMatch)) (st erl/LowerState) (acc (list plf/LtMatch))) -> (list plf/LtMatch)
+  ;; 2^27 multiply-adds (launch-bound) unless f32-all (ALIEN_ML_PLAN_LT_F32=all): on A100 cuBLASLt serves larger strict-f32
+  ;; epilogue GEMMs with split-K plus a separate epilogue kernel (DLRM 4096 x 1024 x 1024 relu_bias: 675 us against 301 us
+  ;; for the GEMM verb's sgemm), so they keep the GEMM verb + quad epilogue kernel.
+  (def- lt-filter ((ms (list plf/LtMatch)) (st erl/LowerState) (f32-all bool) (acc (list plf/LtMatch))) -> (list plf/LtMatch)
     (if (null ms)
       (reverse acc)
       (let* ((dt (ten/tensor-dtype (plf/ltmatch-a (car ms))))
              (mt (car ms))
-             (small-fma (plf/lt-small-f32-fma-p (plf/ltmatch-m mt) (plf/ltmatch-n mt) (plf/ltmatch-k mt)))
+             (small-fma (or f32-all (plf/lt-small-f32-fma-p (plf/ltmatch-m mt) (plf/ltmatch-n mt) (plf/ltmatch-k mt))))
              (ok (if (eq dt 'f32)
                    (and (erl/lowerstate-has-cublas st) small-fma)
                    (erl/lowerstate-has-cublas-gemm-ex st))))
-        (lt-filter (cdr ms) st (if ok (cons (car ms) acc) acc)))))
+        (lt-filter (cdr ms) st f32-all (if ok (cons (car ms) acc) acc)))))
 
   ;; CR10-W1: lowers each chain as one LT_GEMM line (last-2-dim transposes fold into ta / tb) and memoizes its
   ;; root, so the regular lowering reuses the result instead of emitting GEMM + bias + activation ops.
@@ -1102,6 +1219,10 @@
            (fl (if lt-p
                  (plf/fuse-plan-lines-typed lines out-regs nil (plan-param-dtypes inputs 0 nil))
                  (plf/make-ltfused lines out-regs 0)))
+           (env (fz/fz-env-read))
+           (_fs (fz/fz-stats-append! (fz/fz-env-lookup env "ALIEN_ML_FUSE_STATS") "ml-plan-compile!"
+                                     (plf/ltfused-lines fl) (erl/lowerstate-kcache st2)))
+           (_fd (fz/fz-dump-ops! (fz/fz-env-lookup env "ALIEN_ML_PLAN_DUMP") (plf/ltfused-lines fl) (erl/lowerstate-kcache st2)))
            (rp (rt/rt-plan-create sess n-in (plf/ltfused-out-regs fl) (plf/ltfused-lines fl))))
       (if (eq (car rp) 'err)
         (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs st2))))
@@ -1134,8 +1255,10 @@
                  (st0 (erl/make-lowerstate nil 0 (cdr sm) nil t (rt/rt-session-has-cublas sess)
                                            (rt/rt-session-has-cublas-gemm-ex sess) (rt/rt-session-arch sess)
                                            (map) (map) nil fz-ctx nil))
-                 (rm (if lt-p (lower-lt-matches! sess (lt-matches outputs fz-ctx st0) st0) (cons 'ok (cons nil st0))))
-                 (rl (if (eq (car rm) 'err) rm (lower-tensor-list! sess outputs (cdr (cdr rm)) nil))))
+                 (f32-all (equal (fz/fz-env-lookup env "ALIEN_ML_PLAN_LT_F32") "all"))
+                 (rm (if lt-p (lower-lt-matches! sess (lt-matches outputs fz-ctx st0 f32-all) st0) (cons 'ok (cons nil st0))))
+                 (rs (if (eq (car rm) 'err) rm (lower-output-splits! sess outputs (cdr (cdr rm)))))
+                 (rl (if (eq (car rs) 'err) rs (lower-tensor-list! sess outputs (cdr (cdr rs)) nil))))
             (if (eq (car rl) 'err)
               (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr rl))))))
                 (cons 'err (car (cdr rl))))
