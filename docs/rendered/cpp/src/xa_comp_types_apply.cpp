@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -445,7 +445,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-/// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+/// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
+/// unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
+/// two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
 // local
 [[nodiscard]] AlVal xa_gtyp_apply_map_fold(auto hn, auto args_orig, auto arg_vals, auto env, auto state, auto dyn) {
   const auto gid = al_tail(dyn);
@@ -536,9 +538,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_equal(tret, "__err__")) {
     return al_cons(tinit, dyn4);
   } else if (al_is_null(tinit)) {
-    return al_cons(al_if(al_truthy(xa_gtyp_claim_bot_p(al_list(tret), al_head(dyn4))), [&]() { return nullptr; }, [&]() { return tret; }), dyn4);
+    return al_cons(xa_gtyp_fold_unk_join(tret, al_head(dyn4)), dyn4);
   } else if (al_is_null(tret)) {
-    return al_cons(al_if(al_truthy(xa_gtyp_claim_bot_p(al_list(tinit), al_head(dyn4))), [&]() { return nullptr; }, [&]() { return tinit; }), dyn4);
+    return al_cons(xa_gtyp_fold_unk_join(tinit, al_head(dyn4)), dyn4);
   } else {
     const auto ur = xa_gtyp_unify_one(tinit, tret, dyn4);
     if (al_truthy(al_head(ur))) {
@@ -556,9 +558,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
-/// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
-/// `xa-gtyp-eval-apply-like`.
+/// Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
+/// `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and `spawn` route through `xa-gtyp-eval-apply-like` in
+/// every mode, so a spawned function's claiming parameters (a refined newtype, an effect contract) are checked as a
+/// direct call checks them; `xa-try` erases its thunk's result into the `any` slot of its `#(ok val)` vector, so the
+/// thunk is checked as an `any` argument (`xa-gtyp-chk-any-args`).
 [[nodiscard]] AlVal xa_gtyp_eval_ho_bi_core(auto hn, auto argc, auto args_orig, auto arg_vals, auto env, auto state, auto dyn) {
   if (al_equal(hn, "map-fold") && al_equal(argc, int64_t{3})) {
     return xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn);
@@ -583,11 +587,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ), dyn);
   } else if (al_equal(hn, "apply") && al_is_pair(arg_vals)) {
     return xa_gtyp_eval_apply_like("apply", args_orig, arg_vals, env, state, dyn);
-  } else if (al_equal(hn, "spawn") &&
-    al_equal(argc, int64_t{2}) &&
-    al_truthy(al_at_c<10>(state)) &&
-    al_is_pair(arg_vals)) {
+  } else if (al_equal(hn, "spawn") && al_equal(argc, int64_t{2}) && al_is_pair(arg_vals)) {
     return xa_gtyp_eval_apply_like("spawn", args_orig, arg_vals, env, state, dyn);
+  } else if (al_equal(hn, "xa-try") && al_equal(argc, int64_t{1})) {
+    return al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), xa_gtyp_chk_any_args(hn, arg_vals, state, dyn));
   } else if ((al_equal(hn, "pmap-vec") || al_equal(hn, "pmap")) && al_equal(argc, int64_t{2})) {
     const auto ctor = (al_equal(hn, "pmap-vec") ? "vec" : "list");
     const auto gid = al_tail(dyn);
@@ -722,9 +725,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_equal(tret, "__err__")) {
       return al_cons(tinit, dyn4);
     } else if (al_is_null(tinit)) {
-      return al_cons(al_if(al_truthy(xa_gtyp_claim_bot_p(al_list(tret), al_head(dyn4))), [&]() { return nullptr; }, [&]() { return tret; }), dyn4);
+      return al_cons(xa_gtyp_fold_unk_join(tret, al_head(dyn4)), dyn4);
     } else if (al_is_null(tret)) {
-      return al_cons(al_if(al_truthy(xa_gtyp_claim_bot_p(al_list(tinit), al_head(dyn4))), [&]() { return nullptr; }, [&]() { return tinit; }), dyn4);
+      return al_cons(xa_gtyp_fold_unk_join(tinit, al_head(dyn4)), dyn4);
     } else {
       const auto ur = xa_gtyp_unify_one(tinit, tret, dyn4);
       if (al_truthy(al_head(ur))) {
@@ -745,11 +748,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
-/// higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+/// Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3), or outside
+/// `--strict-types` (which keeps the elements opaque) a refined type parameter whose instance owes one, as the
+/// collection of a higher-order builtin, whose callback would receive its elements as `any`
+/// (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
 [[nodiscard]] AlVal xa_gtyp_ho_het_chk(auto hn, auto tc, auto state, auto dyn) {
   const auto d = xa_gtyp_deref(tc, al_head(dyn));
-  if (al_is_pair(d) && al_equal(al_head(d), "h") && al_is_null(xa_gtyp_het_elems(d))) {
+  if ((al_is_pair(d) && al_equal(al_head(d), "h") && al_is_null(xa_gtyp_het_elems(d))) ||
+    (al_is_pair(d) && al_equal(al_head(d), "tp") && al_is_null(al_at_c<10>(state)))) {
     return al_tail(xa_gtyp_vecref_neg_chk(hn, d, nullptr, state, al_cons(nullptr, dyn)));
   } else {
     return dyn;
@@ -2730,6 +2736,29 @@ template <typename A = AlVal, typename B = AlVal>
   }
 }
 
+/// Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
+/// `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
+/// unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
+/// trusting a pure callback never leaves through it.
+[[nodiscard]] AlVal xa_gtyp_eval_escape(auto hn, auto args, auto env, auto kstk, auto state, auto dyn) {
+  if (al_is_null(args)) {
+    return xa_gtyp_cont(nullptr, env, kstk, state, dyn);
+  } else {
+    return xa_gtyp_eval(
+      al_head(args),
+      env,
+      al_cons(std::vector<AlVal>{
+        int64_t{4},
+        xa_gtyp_push_pairs_env(al_tail(args), env),
+        true,
+        std::vector<AlVal>{int64_t{12}, nullptr, env, hn},
+      }, kstk),
+      state,
+      dyn
+    );
+  }
+}
+
 /// `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 /// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 [[nodiscard]] AlVal xa_gtyp_mfld_spec(auto args) {
@@ -2763,8 +2792,10 @@ template <typename A = AlVal, typename B = AlVal>
 /// carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 /// value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
 /// own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
-/// directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
-/// parameters bind a fresh opaque rigid type instead of `any`.
+/// directly (preserving opaque `<a#e>`), a known non-ADT scrutinee (a vector or union the variant test may meet as a
+/// forgery) and a shadowed-accessor one carrying typed `(pid M)` or rigid parameters bind a fresh opaque rigid type
+/// instead of `any`. A matched union holding a newtype over the ADT is refused (`xa-mty-chk-nom-member`): the variant
+/// test passes the newtype's erased values too.
 [[nodiscard]] AlVal xa_gtyp_eval_mfld(auto rhs, auto spec, auto env, auto kstk, auto state, auto dyn) {
   const auto vs = [&]() -> AlVal {
     if (al_is_pair(rhs) &&
@@ -2784,13 +2815,15 @@ template <typename A = AlVal, typename B = AlVal>
     (al_is_pair(vt) && al_equal(al_head(vt), "g") && al_equal(al_nth(int64_t{1}, vt), tname)));
   const auto shad = (!(al_is_null(xa_avl_get(acc, al_head(env)))));
   const auto strict_p = al_at_c<10>(state);
+  [[maybe_unused]] const auto _nt = al_if((al_truthy(adt_p) || al_is_null(vt)), [&]() { return true; }, [&]() { return xa_mty_chk_nom_member(vt, tname, xa_mty_cx(state, dyn)); });
   if (al_truthy(strict_p) && al_is_pair(vt) && al_equal(al_head(vt), "tp")) {
     return xa_gtyp_eval(rhs, env, kstk, state, dyn);
   } else if (al_truthy(strict_p) &&
     (!al_is_null(vt)) &&
-    ((!al_truthy(adt_p)) || al_truthy(shad)) &&
-    (al_truthy(xa_gtyp_type_has_typed_pid_p(vt, al_head(dyn))) ||
-      al_truthy(xa_gtyp_type_has_tp_p(vt, al_head(dyn))))) {
+    ((!al_truthy(adt_p)) ||
+      (al_truthy(shad) &&
+        (al_truthy(xa_gtyp_type_has_typed_pid_p(vt, al_head(dyn))) ||
+          al_truthy(xa_gtyp_type_has_tp_p(vt, al_head(dyn))))))) {
     const auto gid = al_tail(dyn);
     return xa_gtyp_cont(
       al_list("tp", al_cons(nullptr, al_cat("#mf:", al_str(gid)))),

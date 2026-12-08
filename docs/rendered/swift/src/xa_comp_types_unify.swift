@@ -331,7 +331,8 @@ func xaGtypAbsorbDeepLoop(_ stk: Any?, _ subst: Any?, _ n: Any?) -> Any? {
 }
 
 /// Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
-/// (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+/// (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+/// application; else nil.
 func xaGtypClaimNomName(_ t0: Any?) -> Any? {
     if stringp(t0) {
         let n = Int64(t0.count)
@@ -341,6 +342,8 @@ func xaGtypClaimNomName(_ t0: Any?) -> Any? {
             return sub(t0, 5, n)
         } else if (n > 4 && stringEqAt(t0, 0, "adt:") != nil) {
             return sub(t0, 4, n)
+        } else if xaNtCodeP(t0) != nil {
+            return xaNtCodeName(t0)
         } else {
             return nil
         }
@@ -656,14 +659,17 @@ func xaGtypWithClaimNoms(_ keys: Any?, _ st0: Any?) -> Any? {
 /// (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
 /// `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
 /// for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-/// to a joint fixpoint over the finite set of declarations.
+/// to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+/// (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+/// every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
 func xaGtypClaimNoms(_ keys: Any?, _ st0: Any?) -> Any? {
     let decls = xaGtypClaimDecls(keys, st0, nil)
     let tvtbl = xaSbGetVal(" ?tvar", st0)
+    let rtbl = (xaSbHasP(" ?nt", st0) != nil ? xaNtRefinedClaims(keys, st0, nil) : nil)
     if decls == nil {
-        return (nil, nil)
+        return (rtbl, nil)
     } else {
-        return xaGtypClaimFix(decls, nil, nil, tvtbl)
+        return xaGtypClaimFix(decls, rtbl, nil, tvtbl)
     }
 }
 
@@ -2970,7 +2976,9 @@ func xaGtypUnifyOne(_ t1: Any?, _ t2: Any?, _ dyn: Any?) -> Any? {
 /// Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 /// upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 /// rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+/// instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+/// or one of `any` elements would drop the obligation.
 func xaGtypCompatOne(_ ta: Any?, _ tk: Any?, _ dyn: Any?) -> Any? {
     let subst = dyn.0
     let da = xaGtypDeref(ta, subst)
@@ -2988,6 +2996,8 @@ func xaGtypCompatOne(_ ta: Any?, _ tk: Any?, _ dyn: Any?) -> Any? {
             return ur
         } else if xaGtypTpScalarRefP(rk) != nil {
             return xaGtypUnifyOne(rk, dk, dyn)
+        } else if xaGtypEffClaimNegP(da, subst) != nil {
+            return (nil, dyn)
         } else if rk == "fn" {
             if dk0 == "fn" {
                 return (true, dyn)

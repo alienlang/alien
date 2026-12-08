@@ -86,6 +86,8 @@
       "bench/physics3d/scene.aln" "bench/physics3d/run.aln"
       "bench/gif_webp/run.aln"
       "bench/gif_webp/alien_arm.aln"
+      "bench/media/run.aln" "bench/media/alien_arm.aln" "bench/media/gen_fixtures.aln"
+      "bench/media/gen_divergences.aln" "bench/media/classify.aln" "bench/media/gen_charts.aln"
       "bench/raft/run.aln" "bench/raft/driver.aln"
       "bench/ecc_qr/alien_arm.aln" "bench/ecc_qr/run.aln"
       "bench/crypto_proto/alien_arm.aln"
@@ -207,6 +209,7 @@
       "tests/compiler/bytes_find_html_special_test.aln"
       "tests/multi_target/p10_a64_codegen_w2_test.aln" "tests/multi_target/p10_mt_apple_android_ml_test.aln"
       "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln" "tests/multi_target/p12_wasm32_opt_w2_test.aln"
+      "tests/multi_target/wasm32_serial_par_r6_test.aln"
       "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
       "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
       "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -345,6 +348,8 @@
       "tests/x509_test.aln" "tests/x509_hostile_test.aln" "tests/x509_oracle_test.aln"
       "tests/x509_regress_test.aln"
       "tests/gif_webp_test.aln" "tests/gif_webp_hostile_test.aln" "tests/gif_oracle_test.aln"
+      "tests/media/run_media_tests.aln" "tests/media/golden_test.aln" "tests/media/png_mutants_test.aln"
+      "tests/media/vp8l_mutants_test.aln"
       "tests/raft_test.aln" "tests/raft_hostile_test.aln"
       "tests/rope_crdt_test.aln" "tests/rope_crdt_hostile_test.aln"
       "tests/rope_crdt_oracle_test.aln"
@@ -554,6 +559,7 @@
       (pkg-job "lib-robo-test" (list "robo"))
       (pkg-job "lib-x509-test" (list "x509"))
       (pkg-job "lib-gif-test" (list "gif"))
+      (pkg-job "lib-media-test" (list "media"))
       (pkg-job "lib-automata-test" (list "automata"))
       (pkg-job "lib-bio-test" (list "bio"))
       (pkg-job "lib-raft-test" (list "raft"))

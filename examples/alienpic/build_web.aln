@@ -136,6 +136,13 @@
                       ((aw/WasmAotErr code msg) (error (cat "alienpic aot_wasm32 failed (" (str code) "): " msg)))
                       ((aw/WasmAotOk bytes) bytes))))
       (need (sh/write-atomic (cat stage "/alienpic.aot.wasm") aot-wasm 420) "write aot wasm failed"))
+    ;; 2b. Compile lazy companion AlienDB + ADML v1 Wasm engine (alienpic_db.wasm, loaded async after UI paint)
+    (let ((alien-bin (let ((b (cat root "/build/alien")))
+                       (if (sh/file-p b) b "alien"))))
+      (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "--wasm-strip" "--wasm-no-eh"
+                     "--wasm-min-pages" "16" "-O2" "--lib-dir" (cat root "/lib")
+                     "--file" (cat app-dir "/mvc/alienpic_db_wasm.aln")
+                     "--out-obj" (cat stage "/alienpic_db.wasm"))))
     ;; 3. Generate square PWA icons
     (let ((icon-bin (cat tmp "/gen_icons")))
       (run-cmd (list "cc" "-O2" (cat app-dir "/gen_icons.c")
@@ -144,11 +151,13 @@
     ;; 4. Copy core ES modules, AlienPic Web glue, icons (SW-precached), and immutable content-hashed media
     (let* ((js-entries (copy-files web-core stage "" host-js nil))
            (app-entries (copy-files (cat app-dir "/web") stage ""
-                                    (list "alienpic_web.mjs" "styles.css") nil))
+                                    (list "alienpic_web.mjs" "db.mjs" "styles.css") nil))
            (core-raw (read-file (cat stage "/alien_touch_core.wasm")))
            (app-raw (read-file (cat stage "/alienpic.aot.wasm")))
+           (db-raw (read-file (cat stage "/alienpic_db.wasm")))
            (core-list (append (list (cons "alien_touch_core.wasm" core-raw)
-                                    (cons "alienpic.aot.wasm" app-raw))
+                                    (cons "alienpic.aot.wasm" app-raw)
+                                    (cons "alienpic_db.wasm" db-raw))
                               (append js-entries app-entries)))
            (icon-entries (append (copy-files icons-tmp stage "assets/" icons nil)
                                  (copy-files (cat app-dir "/assets") stage "assets/" svg-icons nil)))
@@ -188,7 +197,8 @@
           (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets) (sh/mkdir-p out-media))
           "mkdir out-dir failed")
         (copy-files stage v-dir "" (append (list "alien_touch_core.wasm" "alienpic.aot.wasm"
-                                                 "alienpic_web.mjs" "styles.css") host-js) nil)
+                                                 "alienpic_db.wasm" "alienpic_web.mjs"
+                                                 "db.mjs" "styles.css") host-js) nil)
         (copy-files icons-tmp v-assets "" icons nil)
         (copy-files (cat app-dir "/assets") v-assets "" svg-icons nil)
         (copy-files media-tmp out-media "" media nil)

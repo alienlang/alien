@@ -6,6 +6,8 @@
 #define ALIEN_TOUCH_IOS_RECONCILER_H
 
 #include "../core/am_runtime.h"
+#include "../core/am_layout_v2.h"
+#include "../core/am_primitives.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -221,6 +223,16 @@ int am_ios_host_apply_patch_gated(AmIosHost *host, const AmPatchEnvelope *env,
                                   bool *out_need_host_reset);
 int am_ios_host_apply_ambs_chunk(AmIosHost *host, const uint8_t *chunk, size_t len,
                                  bool *out_need_host_reset);
+/* Wave 14C: lazy zero-slab-growth variable-height LazyList & sticky-header host wiring. */
+int am_ios_host_varlist_init(AmIosHost *host, uint32_t count, int32_t default_h_q4);
+int am_ios_host_varlist_set_height_anchored(AmIosHost *host, uint32_t idx, int32_t new_h_q4,
+                                            uint32_t anchor_idx, int64_t old_scroll_q4,
+                                            int64_t viewport_h_q4, int64_t *out_delta,
+                                            int64_t *out_new_scroll);
+int am_ios_host_varlist_window(const AmIosHost *host, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                               uint32_t overscan, AmVarListWindow *out);
+int am_ios_host_sticky_header(const AmPrimSection *sections, size_t count, int64_t scroll_y_q4,
+                              AmPrimPinned *out);
 int am_ios_host_read_effects(AmIosHost *host, const uint8_t **out_buf, uint32_t *out_len);
 int am_ios_host_ack_effects(AmIosHost *host);
 
