@@ -165,18 +165,20 @@
   ;; Publish a committed patch as one stream-publish-live batch (skipped, with reconciliation, while a call is
   ;; unanswered); a resync or a dropped batch reconciles through the watermark sweep.
   (def- (publish s) ((env SessEnv) (ss (Sess s)) (p lc/LivePatch) (seq0 i64)) -> (Sess s) (!io !actors !try)
-    (let ((ops (ld/live-patch-ops p)))
-      (cond
-        ((and (null ops) (fx= (ld/live-patch-op-count p) 0)) ss)
-        ((or (fx>= (sess-pend ss) 0) (fx< (ld/live-patch-op-count p) 0)) (sweep env (sess-with-recon ss t) (dl-ms 1000)))
-        ((not (cs-ok ss)) (sess-with-exit ss t))
-        (t (let ((sops (to-stream-ops (sess-ch ss) ops seq0 nil)) (cs (fx+ (sess-cs ss) 1)))
-             (if (null sops) (sweep env (sess-with-recon ss t) (dl-ms 1000))
-               (let ((r (msl/stream-publish-live (lane-of env) (sess-ch ss) sops cs (dl-ms 1000))) (ss1 (sess-with-cs ss cs)))
-                 (cond
-                   ((eq r 'applied) (sess-with-lst ss1 (lc/livestate-with-published (sess-lst ss1) (lc/livestate-seq (sess-lst ss1)))))
-                   ((eq r 'timeout) (pending ss1 cs))
-                   (t (sweep env (sess-with-recon ss1 t) (dl-ms 1000)))))))))))
+    (match p
+      ((lc/LivePatchResync) (sweep env (sess-with-recon ss t) (dl-ms 1000)))
+      ((lc/LivePatchOps ops _)
+       (cond
+         ((null ops) ss)
+         ((fx>= (sess-pend ss) 0) (sweep env (sess-with-recon ss t) (dl-ms 1000)))
+         ((not (cs-ok ss)) (sess-with-exit ss t))
+         (t (let ((sops (to-stream-ops (sess-ch ss) ops seq0 nil)) (cs (fx+ (sess-cs ss) 1)))
+              (if (null sops) (sweep env (sess-with-recon ss t) (dl-ms 1000))
+                (let ((r (msl/stream-publish-live (lane-of env) (sess-ch ss) sops cs (dl-ms 1000))) (ss1 (sess-with-cs ss cs)))
+                  (cond
+                    ((eq r 'applied) (sess-with-lst ss1 (lc/livestate-with-published (sess-lst ss1) (lc/livestate-seq (sess-lst ss1)))))
+                    ((eq r 'timeout) (pending ss1 cs))
+                    (t (sweep env (sess-with-recon ss1 t) (dl-ms 1000))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Events: admit, step, validate, diff, :commit, commit, publish
@@ -201,28 +203,38 @@
       (if (not (eq (at r 0) 'ok)) (res/Err (cons 500 "commit raised"))
         (let (((x (res/Result s str)) (at r 1))) (match x ((res/Ok y) (res/Ok y)) ((res/Err e) (res/Err (cons 422 e))))))))
 
-  ;; :size and :render of s1 probed inside xa-try (SafeHtml never leaves a try value, so the pure :render is then
-  ;; re-run outside it to build the snapshot): the snapshot, Err 413 (state budget), Err 500 (render refused) or Err -1
-  ;; (:size or :render raised).
-  (def- (snap-try s) ((v (LiveSpec s)) (s1 s)) -> (res/Result lc/LiveSnap i64) !try
+  ;; Probe :size and :render of s1 inside xa-try (SafeHtml never leaves a try value, so the pure :render is then
+  ;; re-run outside it): 0 when ok, 413 (state budget), or -1 (:size or :render raised).
+  (def- (render-probe s) ((v (LiveSpec s)) (s1 s)) -> i64 !try
     (let ((r (xa-try (lambda () -> i64 (if (fx> (funcall (livespec-size v) s1) (livespec-state-cap v)) -413
                                          (len (lc/livetree-regions (funcall (livespec-render v) s1))))))))
       (cond
-        ((not (eq (at r 0) 'ok)) (res/Err -1))
-        ((equal (at r 1) -413) (res/Err 413))
-        (t (match (lc/live-snapshot (funcall (livespec-render v) s1) (livespec-schema v) (livespec-render-cap v))
-             ((res/Err _) (res/Err 500))
-             ((res/Ok sn) (res/Ok sn)))))))
+        ((not (eq (at r 0) 'ok)) -1)
+        ((equal (at r 1) -413) 413)
+        (t 0))))
 
-  ;; Candidate render of s1: (snapshot . patch from the committed snapshot), or Err with the snap-try status.
+  ;; Initial snapshot of s1: the snapshot, Err 413 (state budget), Err 500 (render refused) or Err -1
+  ;; (:size or :render raised).
+  (def- (snap-try s) ((v (LiveSpec s)) (s1 s)) -> (res/Result lc/LiveSnap i64) !try
+    (let ((st (render-probe v s1)))
+      (if (not (fx= st 0)) (res/Err st)
+        (match (lc/live-snapshot (funcall (livespec-render v) s1) (livespec-schema v) (livespec-render-cap v))
+          ((res/Err _) (res/Err 500))
+          ((res/Ok sn) (res/Ok sn))))))
+
+  ;; Candidate render of s1 against the committed snapshot via incremental slot reuse and diff:
+  ;; (snapshot . patch from the committed snapshot), or Err 413 / 500 / -1.
   (def- (candidate s) ((v (LiveSpec s)) (ss (Sess s)) (s1 s)) -> (res/Result (pair lc/LiveSnap lc/LivePatch) i64) !try
-    (match (snap-try v s1)
-      ((res/Err st) (res/Err st))
-      ((res/Ok sn) (res/Ok (cons sn (ld/live-diff-snaps (lc/livestate-snap (sess-lst ss)) sn))))))
+    (let ((st (render-probe v s1)))
+      (if (not (fx= st 0)) (res/Err st)
+        (match (ld/live-diff (lc/livestate-snap (sess-lst ss)) (funcall (livespec-render v) s1) (livespec-schema v)
+                 (livespec-render-cap v))
+          ((res/Err _) (res/Err 500))
+          ((res/Ok c) (res/Ok c))))))
 
   ;; The committed outcome of :commit's state s2 (re-rendered once when it differs from the candidate s1).
   (def- (recommit s) ((v (LiveSpec s)) (ss (Sess s)) (s1 s) (s2 s) (c (pair lc/LiveSnap lc/LivePatch))) -> (res/Result (pair lc/LiveSnap lc/LivePatch) i64) !try
-    (if (equal s1 s2) (res/Ok c) (candidate v ss s2)))
+    (if (or (eq s1 s2) (equal s1 s2)) (res/Ok c) (candidate v ss s2)))
 
   ;; True iff an LsStop is queued (it is consumed and handled by the caller through stop-now).
   (def- stop-queued () -> (? (pair i64 i64)) (!io !actors)
@@ -231,12 +243,14 @@
   ;; Commit s2 with snapshot and patch for action aid, publish, and answer 200 (counters checked first).
   (def- (commit-and-publish s) ((env SessEnv) (ss (Sess s)) (s2 s) (c (pair lc/LiveSnap lc/LivePatch)) (aid str) (ref i64)
       (reply (pid lr/LiveReply))) -> (Sess s) (!io !actors !try)
-    (let* ((lst (sess-lst ss)) (k (let ((n (ld/live-patch-op-count (cdr c)))) (if (fx< n 0) 1 n)))
+    (let* ((lst (sess-lst ss)) (p (cdr c))
+           (k (match p ((lc/LivePatchOps ops _) (len ops)) ((lc/LivePatchResync) 1)))
            (seq0 (lc/livestate-seq lst)) (seq (fx+ seq0 k)) (ev (fx+ (lc/livestate-ev lst) 1)))
       (if (or (fx> seq (lc/LIVE-INT-MAX)) (fx> ev (lc/LIVE-INT-MAX)))
         (sess-with-exit (answer env ss ref reply 503 (err-json "counter exhausted") 1) t)
-        (let* ((ss1 (sess-with-attached (sess-with-lst (sess-with-app ss s2) (lc/live-state-commit lst (car c) seq ev aid)) t))
-               (ss2 (publish env ss1 (cdr c) seq0)))
+        (let* ((ss0 (sess-with-lst (sess-with-app ss s2) (lc/live-state-commit lst (car c) seq ev aid)))
+               (ss1 (if (sess-attached ss0) ss0 (sess-with-attached ss0 t)))
+               (ss2 (publish env ss1 p seq0)))
           (answer env ss2 ref reply 200 (ev-json ev seq) 0)))))
 
   ;; :commit of candidate s1 (inside xa-try), then the commit; a raise answers 500 and retires the session.
@@ -572,19 +586,19 @@
   ;; Body length of the request.
   (def- body-len ((ctx mt/MvcCtx)) -> i64 (match (wt/webreq-body (mt/mvcctx-req ctx)) ((wt/ReqBytes b) (len b)) (_ 0)))
 
-  ;; Request snapshot handed to :handle.
-  (def- req-ctx ((ctx mt/MvcCtx) (tenant str)) -> lc/LiveReqCtx
-    (let ((u (mt/mvcctx-user ctx)) (w (who ctx)))
-      (lc/make-livereqctx (at w 0) (if (null u) 'none (mt/authuser-role u)) tenant (at w 2) (wt/reqenv-now-unix (mt/mvcctx-env ctx)))))
-
   ;; The event action: the schema gate in the controller, then LrEvent through the data lane.
   (def live-event ((schema lc/LiveSchema) (mount str) (reg lr/LiveRegistry) (ctx mt/MvcCtx) (tenant (? str))) -> mt/MvcResp (!io !actors !try)
     (if (null tenant) (live-guard-halt reg ctx mount (respond 403 (err-json "tenant") 0))
       (match (lc/live-event-parse schema (mt/mvcctx-body-params ctx) (body-len ctx))
         ((res/Err e) (respond (lc/live-err-status e) (err-json (lc/live-err-msg e)) 0))
         ((res/Ok ev)
-         (let* ((ms (lr/liveregistry-call-ms reg)) (ref (now-ns)) ((me (pid lr/LiveReply)) (self)))
-           (reply->resp (lr/live-reg-call reg (lr/LrEvent ref (key-of ctx mount) (binding ctx tenant) ev (req-ctx ctx (tenant-key ctx tenant)) ctx (dl-ms ms) me)
+         (let* ((ms (lr/liveregistry-call-ms reg)) (ref (now-ns)) ((me (pid lr/LiveReply)) (self))
+                (s (mt/mvcctx-session ctx)) (uid (mt/sessiondata-uid s)) (sid (mt/sessiondata-sid s)) (ep (mt/sessiondata-epoch s))
+                (u (mt/mvcctx-user ctx)))
+           (reply->resp (lr/live-reg-call reg
+                          (lr/LrEvent ref (lr/live-key uid sid mount) (lc/make-livebinding tenant uid ep "") ev
+                            (lc/make-livereqctx uid (if (null u) 'none (mt/authuser-role u)) tenant ep (wt/reqenv-now-unix (mt/mvcctx-env ctx)))
+                            ctx (fx+ ref (fx* ms 1000000)) me)
                           ref (fx+ ms 200))))))))
 
   ;; Single value of parameter k, or "".
