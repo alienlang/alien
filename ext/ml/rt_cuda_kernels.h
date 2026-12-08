@@ -1436,23 +1436,26 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<10>; .reg .u64 %rd<14>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<16>; .reg .u64 %rd<14>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
-    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11;\n"
-    "  ld.global.v2.u32 {%r4, %r5}, [%rd12];\n"
-    "  shl.b32 %r6, %r4, 16; and.b32 %r7, %r4, 0xffff0000;\n"
-    "  shl.b32 %r8, %r5, 16; and.b32 %r9, %r5, 0xffff0000;\n"
-    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
-    "  st.global.v4.u32 [%rd13], {%r6, %r7, %r8, %r9};\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.u32 {%r4, %r5, %r6, %r7}, [%rd12];\n"
+    "  shl.b32 %r8, %r4, 16; and.b32 %r9, %r4, 0xffff0000;\n"
+    "  shl.b32 %r10, %r5, 16; and.b32 %r11, %r5, 0xffff0000;\n"
+    "  shl.b32 %r12, %r6, 16; and.b32 %r13, %r6, 0xffff0000;\n"
+    "  shl.b32 %r14, %r7, 16; and.b32 %r15, %r7, 0xffff0000;\n"
+    "  shl.b64 %rd11, %rd10, 5; add.u64 %rd13, %rd1, %rd11;\n"
+    "  st.global.v4.u32 [%rd13], {%r8, %r9, %r10, %r11};\n"
+    "  st.global.v4.u32 [%rd13 + 16], {%r12, %r13, %r14, %r15};\n"
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
-    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
     "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16;\n"
@@ -1485,27 +1488,30 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<2>; .reg .u64 %rd<14>; .reg .f32 %f<5>; .reg .b16 %h<5>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<9>; .reg .b16 %h<9>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7;\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
     "L_VEC:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
-    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11;\n"
-    "  ld.global.v2.b32 {%b0, %b1}, [%rd12];\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
     "  mov.b32 {%h0, %h1}, %b0; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;\n"
     "  mov.b32 {%h2, %h3}, %b1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;\n"
-    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
+    "  mov.b32 {%h4, %h5}, %b2; cvt.f32.f16 %f4, %h4; cvt.f32.f16 %f5, %h5;\n"
+    "  mov.b32 {%h6, %h7}, %b3; cvt.f32.f16 %f6, %h6; cvt.f32.f16 %f7, %h7;\n"
+    "  shl.b64 %rd11, %rd10, 5; add.u64 %rd13, %rd1, %rd11;\n"
     "  st.global.v4.f32 [%rd13], {%f0, %f1, %f2, %f3};\n"
+    "  st.global.v4.f32 [%rd13 + 16], {%f4, %f5, %f6, %f7};\n"
     "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
     "L_TAIL:\n"
-    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
-    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h4, [%rd12];\n"
-    "  cvt.f32.f16 %f4, %h4;\n"
-    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h8, [%rd12];\n"
+    "  cvt.f32.f16 %f8, %h8;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f64_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1566,31 +1572,53 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<6>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<3>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "L_L:\n"
-    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  shl.b32 %r4, %b0, 16; mov.b32 %f0, %r4; and.b32 %r5, %b0, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b0, %f1, %f0;\n"
+    "  shl.b32 %r4, %b1, 16; mov.b32 %f0, %r4; and.b32 %r5, %b1, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b1, %f1, %f0;\n"
+    "  shl.b32 %r4, %b2, 16; mov.b32 %f0, %r4; and.b32 %r5, %b2, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b2, %f1, %f0;\n"
+    "  shl.b32 %r4, %b3, 16; mov.b32 %f0, %r4; and.b32 %r5, %b3, 0xffff0000; mov.b32 %f1, %r5; cvt.rn.f16x2.f32 %b3, %f1, %f0;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.rn.f16.f32 %hb0, %f0;\n"
-    "  add.u64 %rd12, %rd1, %rd9; st.global.u16 [%rd12], %hb0;\n"
-    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %hb0;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<3>; .reg .b16 %h<3>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "L_L:\n"
-    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
-    "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h1, %f0;\n"
-    "  add.u64 %rd12, %rd1, %rd9; st.global.u16 [%rd12], %h1;\n"
-    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  mov.b32 {%h0, %h1}, %b0; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b0, %f1, %f0;\n"
+    "  mov.b32 {%h0, %h1}, %b1; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b1, %f1, %f0;\n"
+    "  mov.b32 {%h0, %h1}, %b2; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b2, %f1, %f0;\n"
+    "  mov.b32 {%h0, %h1}, %b3; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.rn.bf16x2.f32 %b3, %f1, %f0;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
+    "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h2, %f0;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h2;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_copy_u16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -1619,9 +1647,10 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .param .s64 p_in_off, .param .s64 p_out_off, .param .s32 p_rank,\n"
     "  .param .align 8 .b8 p_dims[64], .param .align 8 .b8 p_ist[64], .param .align 8 .b8 p_ost[64]\n"
     ") {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<15>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<4>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<15>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank];\n"
+    "  setp.lt.s32 %p2, %rs0, 0; @%p2 neg.s32 %rs0, %rs0;\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
@@ -1638,8 +1667,13 @@ static const char RT_CUDA_HALF_PTX[] =
     "  mad.lo.s64 %sd3, %sd9, %sd7, %sd3; mad.lo.s64 %sd4, %sd9, %sd8, %sd4;\n"
     "  sub.s32 %rs1, %rs1, 1; bra L_LOOP;\n"
     "L_DONE:\n"
+    "  @%p2 bra L_VEC8;\n"
     "  shl.b64 %rd11, %sd3, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  shl.b64 %rd13, %sd4, 1; add.u64 %rd14, %rd1, %rd13; st.global.u16 [%rd14], %h0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_OUTER;\n"
+    "L_VEC8:\n"
+    "  shl.b64 %rd11, %sd3, 4; add.u64 %rd12, %rd0, %rd11; ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  shl.b64 %rd13, %sd4, 4; add.u64 %rd14, %rd1, %rd13; st.global.v4.b32 [%rd14], {%b0, %b1, %b2, %b3};\n"
     "  add.u64 %rd7, %rd7, %rd8; bra L_OUTER;\n"
     "L_END: ret;\n"
     "}\n";
@@ -1688,15 +1722,15 @@ static bool rt_cuda_half_legacy_fn(const RtState *st, RtDtype src, RtDtype dst, 
     *fn = NULL;
     *vec_shift = 0u;
     if (src == DT_F32 && dst == DT_BF16)       { *fn = st->cu.fn_f32_to_bf16; *vec_shift = 3u; }
-    else if (src == DT_BF16 && dst == DT_F32)  { *fn = st->cu.fn_bf16_to_f32; *vec_shift = 2u; }
+    else if (src == DT_BF16 && dst == DT_F32)  { *fn = st->cu.fn_bf16_to_f32; *vec_shift = 3u; }
     else if (src == DT_F32 && dst == DT_F16)   { *fn = st->cu.fn_f32_to_f16;  *vec_shift = 3u; }
-    else if (src == DT_F16 && dst == DT_F32)   { *fn = st->cu.fn_f16_to_f32;  *vec_shift = 2u; }
+    else if (src == DT_F16 && dst == DT_F32)   { *fn = st->cu.fn_f16_to_f32;  *vec_shift = 3u; }
     else if (src == DT_F64 && dst == DT_BF16)  *fn = st->cu.fn_f64_to_bf16;
     else if (src == DT_BF16 && dst == DT_F64)  *fn = st->cu.fn_bf16_to_f64;
     else if (src == DT_F64 && dst == DT_F16)   *fn = st->cu.fn_f64_to_f16;
     else if (src == DT_F16 && dst == DT_F64)   *fn = st->cu.fn_f16_to_f64;
-    else if (src == DT_BF16 && dst == DT_F16)  *fn = st->cu.fn_bf16_to_f16;
-    else if (src == DT_F16 && dst == DT_BF16)  *fn = st->cu.fn_f16_to_bf16;
+    else if (src == DT_BF16 && dst == DT_F16)  { *fn = st->cu.fn_bf16_to_f16; *vec_shift = 3u; }
+    else if (src == DT_F16 && dst == DT_BF16)  { *fn = st->cu.fn_f16_to_bf16; *vec_shift = 3u; }
     else if ((src == DT_BF16 && dst == DT_BF16) ||
              (src == DT_F16  && dst == DT_F16)) { *fn = st->cu.fn_copy_u16; *vec_shift = 3u; }
     else return false;
@@ -1879,11 +1913,39 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
     uint64_t n = (uint64_t)iter_n;
     CUdeviceptr in_p = src->dev_ptr;
     CUdeviceptr out_p = st->slots[out_slot].dev_ptr;
-    int32_t rk32 = (int32_t)rank;
-    void *params[9] = { &in_p, &out_p, &n, &in_off, &out_off, &rk32, dims, ist, ost };
     unsigned int bx = 256u;
-    unsigned int gx = rt_cuda_grid_1d_capped(n, bx);
-    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    CUresult r;
+    if (rank == 1 && ist[0] == 1 && ost[0] == 1 && in_off == 0 && out_off == 0 &&
+        ((in_p | out_p) & 15ULL) == 0ULL) {
+        void *cparams[3] = { &in_p, &out_p, &n };
+        uint64_t work = (n >> 3) > 0 ? (n >> 3) : 1ULL;
+        unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
+        r = st->cu.cuLaunchKernel(st->cu.fn_copy_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, cparams, NULL);
+    } else {
+        bool vec8_ok = (rank >= 1 && ist[rank - 1] == 1 && ost[rank - 1] == 1 &&
+                        (dims[rank - 1] % 8) == 0 && in_off >= 0 && out_off >= 0 &&
+                        (in_off % 8) == 0 && (out_off % 8) == 0 &&
+                        ((in_p | out_p) & 15ULL) == 0ULL);
+        for (int d = 0; vec8_ok && d < rank - 1; ++d) {
+            if ((ist[d] % 8) != 0 || (ost[d] % 8) != 0) vec8_ok = false;
+        }
+        int32_t rk32 = (int32_t)rank;
+        int64_t eff_in_off = in_off, eff_out_off = out_off;
+        if (vec8_ok) {
+            rk32 = -rk32;
+            n /= 8ULL;
+            dims[rank - 1] /= 8;
+            eff_in_off /= 8;
+            eff_out_off /= 8;
+            for (int d = 0; d < rank - 1; ++d) {
+                ist[d] /= 8;
+                ost[d] /= 8;
+            }
+        }
+        void *params[9] = { &in_p, &out_p, &n, &eff_in_off, &eff_out_off, &rk32, dims, ist, ost };
+        unsigned int gx = rt_cuda_grid_1d_capped(n, bx);
+        r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    }
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;

@@ -557,22 +557,69 @@ static bool dlp_can_direct_output_op(RtPlanOpKind k) {
            k == POP_LT_GEMM || k == POP_GEMM_EPI || k == POP_FILL;
 }
 
-/* Parses ALIEN_ML_CUDA_POOL_MAX_MB (default 2048 MiB; 0 frees all pooled blocks; <0 disables cap). */
-static bool dlp_pool_cap_bytes(size_t *out_cap) {
-    const char *env = getenv("ALIEN_ML_CUDA_POOL_MAX_MB");
+/* Parses an env var in MiB with fallback default; negative returns false (disabled). */
+static bool dlp_parse_mb_env(const char *name, size_t default_mb, size_t *out_bytes, bool *was_explicit) {
+    if (was_explicit) *was_explicit = false;
+    const char *env = getenv(name);
     if (!env || !env[0]) {
-        *out_cap = (size_t)2048u << 20;
+        *out_bytes = default_mb << 20;
         return true;
     }
     char *end = NULL;
     long long mb = strtoll(env, &end, 10);
     if (end == env || *end != '\0') {
-        *out_cap = (size_t)2048u << 20;
+        *out_bytes = default_mb << 20;
         return true;
     }
+    if (was_explicit) *was_explicit = true;
     if (mb < 0) return false;
-    if ((uint64_t)mb > (UINT64_MAX >> 20)) return false;
-    *out_cap = (size_t)mb << 20;
+    if ((uint64_t)mb > (uint64_t)(SIZE_MAX >> 20)) return false;
+    *out_bytes = (size_t)mb << 20;
+    return true;
+}
+
+/* Queries current device free VRAM via cuMemGetInfo_v2 without synchronizing any GPU stream.
+ * Cache is keyed on st->cu.dl_handle (invalidated across dlclose/reopen) and uses memcpy for
+ * strict-aliasing-clean C11 function-pointer conversion. */
+static bool dlp_cuda_free_vram(RtState *st, size_t *out_free) {
+    if (!st->is_cuda || !st->cu.loaded || !st->cu.dl_handle) return false;
+    typedef CUresult (*CuMemGetInfoFn)(size_t *, size_t *);
+    static void *cached_handle = NULL;
+    static CuMemGetInfoFn fn = NULL;
+    if (cached_handle != st->cu.dl_handle) {
+        void *sym = dlsym(st->cu.dl_handle, "cuMemGetInfo_v2");
+        CuMemGetInfoFn resolved_fn = NULL;
+        if (sym) memcpy(&resolved_fn, &sym, sizeof(resolved_fn));
+        fn = resolved_fn;
+        cached_handle = st->cu.dl_handle;
+    }
+    if (!fn) return false;
+    size_t free_b = 0, total_b = 0;
+    if (fn(&free_b, &total_b) != CUDA_SUCCESS) return false;
+    *out_free = free_b;
+    return true;
+}
+
+/* Decides whether cu_pool should be trimmed. When ALIEN_ML_CUDA_POOL_MAX_MB is not forced to 0,
+ * avoids expensive cuStreamSynchronize/cuMemFree_v2 stalls while ample device VRAM remains free
+ * (above ALIEN_ML_CUDA_POOL_MIN_FREE_MB, default 4096 MiB) up to a hard cap (6x soft cap, >=16 GiB). */
+static bool dlp_should_trim_pool(RtState *st, size_t *out_target_cap) {
+    size_t soft_cap = 0;
+    bool explicit_max = false;
+    if (!dlp_parse_mb_env("ALIEN_ML_CUDA_POOL_MAX_MB", 2048u, &soft_cap, &explicit_max)) return false;
+    if (st->cu_pool_bytes <= soft_cap) return false;
+    *out_target_cap = soft_cap;
+    if (explicit_max && soft_cap == 0) return true;
+    size_t min_free = 0;
+    if (!dlp_parse_mb_env("ALIEN_ML_CUDA_POOL_MIN_FREE_MB", 4096u, &min_free, NULL)) min_free = 0;
+    size_t hard_cap = (soft_cap <= (SIZE_MAX / 6u)) ? (soft_cap * 6u) : SIZE_MAX;
+    size_t floor_hard = (size_t)16384u << 20;
+    if (!explicit_max && hard_cap < floor_hard) hard_cap = floor_hard;
+    if (st->cu_pool_bytes > hard_cap) return true;
+    size_t free_b = 0;
+    if (min_free > 0 && dlp_cuda_free_vram(st, &free_b)) {
+        return free_b < min_free;
+    }
     return true;
 }
 
@@ -729,7 +776,7 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
             }
         }
         size_t cap_bytes = 0;
-        if (dlp_pool_cap_bytes(&cap_bytes) && st->cu_pool_bytes > cap_bytes) {
+        if (dlp_should_trim_pool(st, &cap_bytes)) {
             if (!dlp_trim_pool_to_cap(st, cap_bytes) && rc == RT_FFI_OK) {
                 rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED CUDA pool trim failed");
             }
