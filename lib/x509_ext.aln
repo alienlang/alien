@@ -1104,11 +1104,16 @@
           (t (check-nc-ips (cdr ips) perm excl))))))
 
   ;; Check all email addresses against one NameConstraints record.
+  ;; Reject oversized DN/SAN emails (> 320 B) and quoted/escaped local-parts (" / \) when email constraints apply.
   (def- check-nc-emails ((emails (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
-    (if (null emails)
+    (if (or (null emails) (and (null perm) (null excl)))
       (r/Ok t)
       (let ((em (car emails)))
         (cond
+          ((fx> (len em) 320)
+           (r/Err "x509: email exceeds 320-byte limit under NameConstraints"))
+          ((or (fx>= (bytes-find-byte em 0 34) 0) (fx>= (bytes-find-byte em 0 92) 0))
+           (r/Err "x509: quoted or escaped email local-part unsupported under NameConstraints"))
           ((and (not (null excl)) (any-email-sub? em excl))
            (r/Err (cat "x509: email excluded by NameConstraints: " em)))
           ((and (not (null perm)) (not (any-email-sub? em perm)))
@@ -1139,9 +1144,12 @@
   ;; True iff a subject CN could be accepted by the x509-verify-host CN fallback (dotted, or a valid single label),
   ;; so NameConstraints must also cover it.
   (def- cn-hostname-like? ((cn str)) -> bool
-    (let* ((c (strip-fqdn-dot (bytes-ascii-downcase cn))) (n (len c)))
-      (or (fx> (bytes-find-byte cn 0 46) 0)
-          (and (fx> n 0) (fx>= (count-valid-labels c 0 n 0 0 t) 1)))))
+    (let ((n (len cn)))
+      (if (fx> n 253)
+        nil
+        (let ((c (strip-fqdn-dot (bytes-ascii-downcase cn))))
+          (or (fx> (bytes-find-byte cn 0 46) 0)
+              (and (fx> (len c) 0) (fx>= (count-valid-labels c 0 (len c) 0 0 t) 1)))))))
 
   ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent).
   ;; Unsupported subtree types (directoryName, otherName, ...) in either permitted or excluded fail closed.

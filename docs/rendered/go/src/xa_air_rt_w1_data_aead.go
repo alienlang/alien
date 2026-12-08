@@ -8070,6 +8070,7 @@ func xaAirRtW1dSha512BlockRoutine() any {
 				56,
 				[]any{alSym("+"), []any{alSym("load"), alSym("i64"), alSym("st"), 56}, alSym("h")},
 			},
+			[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("wp"), 128},
 		},
 	}
 }
