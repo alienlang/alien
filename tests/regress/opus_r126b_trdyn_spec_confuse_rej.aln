@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Dyn nominals are injective in (trait, bindings): `(dyn (TT (= (A) i64)))` and the dyn of a trait literally named
+;; `|tt\|(("a" . i64))|` once shared one nominal struct, so the compiler accepted this program, packed TT's impl as
+;; the other trait and dispatched `tm2` into it. The two dyn types are distinct, so the call is a static type error
+;; (alien-eval rejects it at run time, when the argument guard sees TT's tag).
+(trait (TT x) (:type A) (tm ((v x)) -> i64))
+(trait (|tt\|(("a" . i64))| x) (tm2 ((v x)) -> str))
+(impl (TT i64) (:type A i64) (def tm ((v i64)) -> i64 (+ v 1)))
+(impl (|tt\|(("a" . i64))| i64) (def tm2 ((v i64)) -> str "weird"))
+(def use2 ((d (dyn |tt\|(("a" . i64))|))) -> str (tm2 d))
+(def main () -> str (use2 (pack-dyn (TT (= (A) i64)) 10)))

@@ -46,9 +46,29 @@
 (impl ((e T1)) (T5|Q (Bx e)) (def m5q ((v (Bx e))) -> i64 (+ 100 (m1 (Bx-v v)))))
 (impl ((e T1)) (T5 (Q|Bx e)) (def m5 ((v (Q|Bx e))) -> i64 (+ 300 (m1 (Q|Bx-w v)))))
 
-(def main () -> (list i64)
+;; Dyn nominals stay injective too: `(dyn (TT (= (Ta) i64)))` once spelled trait `|tt\|(("ta" . i64))|`'s nominal, so
+;; the program was refused ("tm2 is not a method of (dyn tt)"), and `(|a\|(b| (= (Tb) i64))` did the same to trait
+;; `|a\|(b\|(("tb" . i64))|`. A trait name the readable spelling cannot split back prints length-prefixed, identically
+;; in every engine.
+(trait (TT x) (:type Ta) (tm ((v x)) -> i64))
+(trait (|tt\|(("ta" . i64))| x) (tm2 ((v x)) -> i64))
+(trait (|a\|(b| x) (:type Tb) (tm3 ((v x)) -> i64))
+(trait (|a\|(b\|(("tb" . i64))| x) (tm4 ((v x)) -> i64))
+(impl (TT i64) (:type Ta i64) (def tm ((v i64)) -> i64 (+ v 1)))
+(impl (|tt\|(("ta" . i64))| i64) (def tm2 ((v i64)) -> i64 (+ v 2)))
+(impl (|a\|(b| i64) (:type Tb i64) (def tm3 ((v i64)) -> i64 (+ v 3)))
+(impl (|a\|(b\|(("tb" . i64))| i64) (def tm4 ((v i64)) -> i64 (+ v 4)))
+(def use1 ((d (dyn (TT (= (Ta) i64))))) -> i64 (tm d))
+(def use2 ((d (dyn |tt\|(("ta" . i64))|))) -> i64 (tm2 d))
+(def use3 ((d (dyn (|a\|(b| (= (Tb) i64))))) -> i64 (tm3 d))
+(def use4 ((d (dyn |a\|(b\|(("tb" . i64))|))) -> i64 (tm4 d))
+
+(def main () -> (list any)
   (list (combine (make-A_B 1) (make-C 2))
         (combine (make-A 3) (make-B_C 4))
         (c|m (make-B 7)) (m (make-B|C "hello")) (m (make-B 7)) (c|m (make-B|C "hello"))
         (m4x (make-C 5)) (m4 (make-X|C "ab"))
-        (m5q (make-Bx (make-A 1))) (m5 (make-Q|Bx (make-A_B 2)))))
+        (m5q (make-Bx (make-A 1))) (m5 (make-Q|Bx (make-A_B 2)))
+        (use1 (pack-dyn (TT (= (Ta) i64)) 10)) (use2 (pack-dyn |tt\|(("ta" . i64))| 10))
+        (use3 (pack-dyn (|a\|(b| (= (Tb) i64)) 10)) (use4 (pack-dyn |a\|(b\|(("tb" . i64))| 10))
+        (str (pack-dyn |a\|(b| 5))))
