@@ -37,7 +37,7 @@ Alien emits standalone, static Linux ELF64 executables by default (on a [native 
 - `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (auto-enabled on macOS, iOS Simulator, and iOS `>= 16`; overrides `ALIEN_A64_LSE`).
 - `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS and iOS Simulator).
 - `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
-- `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-embedded`: Opt-in freestanding/embedded `wasm32` output flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
+- `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-max-pages <N>`, `--wasm-import-memory`, `--wasm-embedded`: Opt-in freestanding/embedded and imported-memory `wasm32` output flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
 
 ### Optional Host Link Convenience Flags (`alien` CLI)
 
@@ -371,15 +371,17 @@ Wasm direct calls use typed scalar operands and native stack results for fixed m
 
 ### WebAssembly Freestanding & Embedded Output Flags
 
-All seven flags are opt-in and off by default (default `.wasm` output is byte-identical):
+All nine flags are opt-in and off by default (default `.wasm` output is byte-identical):
 
 - `--wasm-no-eh`: Emits no tag section (id 13) and no `try`/`catch`/`catch_all`/`rethrow`/`throw` instructions. Alien errors and exits trap with `unreachable` (leaving the message in `alien_last_error`, and the next host entry recovers); if a host `extern-c` import throws a host exception across the boundary, call `alien_wasm_reset()` from top level before reusing the instance.
 - `--wasm-no-simd`: Emits zero `v128` types and zero `0xFD` SIMD opcodes (runtime 128-bit moves scalarize to `i64` pairs, loops stay scalar, and any remaining vector op or `v128` local/param/result fails the build).
 - `--wasm-no-tail-call`: Emits `call` + `return` / `call_indirect` + `return` instead of `return_call` (`0x12`) / `return_call_indirect` (`0x13`). Self tail loops remain constant-stack loops; cross-function tail-call chains use the host stack.
 - `--wasm-compact`: Shrinks the runtime footprint to a 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena, and 64 KiB default nursery (explicit `--gc-size` still overrides).
 - `--wasm-strip`: Omits the custom `name` section.
-- `--wasm-min-pages <N>`: Sets the initial linear memory floor to `max(image pages, N)` in 64 KiB pages (`1..4095`, default `128`).
-- `--wasm-embedded`: Enables all six flags above with `--wasm-min-pages 1`, targeting baseline Wasm runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals.
+- `--wasm-min-pages <N>`: Sets the initial linear memory floor to `max(image pages, N)` in 64 KiB pages (`1..65536`, default `min(128, max-pages)`).
+- `--wasm-max-pages <N>`: Sets the certified linear memory maximum in 64 KiB pages (`1..65536`, default `4096` = 256 MiB; e.g. `32768` = 2 GiB, `65536` = 4 GiB). Must satisfy `image-pages < max-pages` (leaving room for the runtime heap) and `min-pages <= max-pages`. When `--wasm-max-pages > 32768`, exported Wasm `i32` linear-memory pointers (`alien_wasm_alloc`, `alien_last_error`, `export-c` `c-ptr` returns) at or above 2 GiB arrive in JavaScript as negative signed 32-bit integers: normalize every returned pointer with `const uptr = ptr >>> 0;` before indexing `memory.buffer` or testing for null (`uptr === 0`, never `ptr <= 0`).
+- `--wasm-import-memory`: `wasm32-web` (`wasm32-unknown-unknown`) only; imports non-shared `env.memory` with certified `(init-pages, max-pages)` limits in section 2 and omits section 5 (no defined memory). Rejected on `wasm32-wasi` and native targets. Host precondition: the imported `WebAssembly.Memory` must be freshly allocated (zero-initialized) and owned exclusively by one module instance (never pre-filled with arbitrary bytes or shared across concurrent instances).
+- `--wasm-embedded`: Enables the six embedded flags above with `--wasm-min-pages 1`, targeting baseline Wasm runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals.
 
 [`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes emitted modules instruction by instruction and verifies every variant in Node and Bun.
 
