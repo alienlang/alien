@@ -12,6 +12,7 @@
 (import opt_law_obligations :as olo)
 (import rv_pins :as rvp)
 (import rv_w7_vectors :as rvw7)
+(import rv_w8_vectors :as rvw8)
 
 ;; ===========================================================================
 ;; Basic Character, String, List & Number Helpers
@@ -7056,7 +7057,6 @@
        (cons 'err (cat "Expected-failure fixture t18b_forged_pure_io_neg.aln failed for an unexpected reason:\n" out)))
       (t (cons 'ok t)))))
 
-
 ;; Wave-T21 Pillar D live-generated negatives (docs/WAVE-T21-DESIGN.md Section 5.3): `(vec fixture spec witness twin)`.
 ;; Each fixture is extracted through build/alien-lean; Lean must fail exactly at theorem `spec`, a companion file (the
 ;; same extraction with `spec` removed) must prove `witness` (the claim's negation on a concrete packed value) by
@@ -7324,7 +7324,6 @@
                    (if (fx<= cnt 0)
                      (cons 'err (cat (sh/basename ir-path) " contained 0 RawEncCheck entries!"))
                      (cons 'ok (vec cnt stripped)))))))))))))
-
 
 ;; Validate a prepped opt-cert Lean file (exists, non-empty, 0 forbidden tokens) and return stripped code.
 (def rv-validate-opt-cert-prep (oc-path) (!fs-ro !try)
@@ -8410,6 +8409,7 @@
     ((equal label "verify_touch_theorems.lean") (rv-touch-required-theorems))
     ((equal label "AlienWebWave7Safety.lean") (rvp/wave7-required-theorems))
     ((equal label "AlienWebWave75Safety.lean") (rv-wave75-required-theorems))
+    ((equal label "AlienWebWave8Safety.lean") (rvp/wave8-required-theorems))
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
@@ -8680,6 +8680,51 @@
            (if (car w) (progn (print (cat "[OK] wrote " (str (car (cdr r))) " W7 vectors to " lp)) 0)
              (progn (print-err (cat "[FAIL] write failed: " (cdr w))) 1)))))))
 
+;; Verify Wave 8 canonical path, marker, pins, Init-only imports, explicit axiom audits, witness map & vectors (§8.1).
+(def rv-verify-wave8-integrity (label path raw root lean-bin) (!fs-ro !exec !try)
+  (cond
+    ((not (equal label "AlienWebWave8Safety.lean"))
+     (cons 'err "marker outside the canonical file (basename must be AlienWebWave8Safety.lean)"))
+    ((null root) (cons 'err "cannot locate repository root"))
+    (t
+     (let* ((rp (sh/realpath path))
+            (canon (sh/realpath (sh/path-join root "bench/verify/web/AlienWebWave8Safety.lean"))))
+       (if (or (null rp) (null canon) (not (equal rp canon)))
+         (cons 'err (cat "not the canonical path (expected " (sh/path-join root "bench/verify/web/AlienWebWave8Safety.lean") ")"))
+         (let* ((pr (rv-read-nonlink-file (sh/path-join root "bench/verify/web/AlienWebWave8Safety.pins")))
+                (vr (rv-read-nonlink-file (sh/path-join root "tests/web/w8_vectors.sexp")))
+                (lr (sh/exec-cmd (list lean-bin "--version") ""))
+                (vl (if (fx= (at lr 0) 0) (list-head-or (s/split-lines (at lr 1)) "") "")))
+           (cond
+             ((not (car pr)) (cons 'err (cat "AlienWebWave8Safety.pins: " (cdr pr))))
+             ((not (car vr)) (cons 'err (cat "w8_vectors.sexp: " (cdr vr))))
+             (t (rvp/verify-wave8-all raw (cdr pr) (cdr vr) vl)))))))))
+
+;; Dispatch Wave 7 or Wave 8 integrity verification by canonical label or Wave 8 marker presence (§8.1).
+(def rv-integrity-check (label path raw root lean-bin) (!fs-ro !exec !try)
+  (cond
+    ((equal label "AlienWebWave7Safety.lean") (rv-verify-wave7-integrity raw root lean-bin))
+    ((or (equal label "AlienWebWave8Safety.lean") (rvp/has-wave8-marker-p raw))
+     (rv-verify-wave8-integrity label path raw root lean-bin))
+    (t (cons 'ok nil))))
+
+;; `--gen-w8-vectors [--check]`: render or drift-check the marked W8 vector region in AlienWebWave8Safety.lean.
+(def rv-run-gen-w8-vectors (root check-only) (!io !fs !try)
+  (let* ((lp (sh/path-join root "bench/verify/web/AlienWebWave8Safety.lean"))
+         (lr (rv-read-nonlink-file lp))
+         (sr (rv-read-nonlink-file (sh/path-join root "tests/web/w8_vectors.sexp")))
+         (r (cond
+              ((not (car lr)) (cons 'err (cat lp ": " (cdr lr))))
+              ((not (car sr)) (cons 'err (cat "w8_vectors.sexp: " (cdr sr))))
+              (check-only (rvw8/check-w8-vectors-region (cdr lr) (cdr sr)))
+              (t (rvw8/splice-w8-vectors (cdr lr) (cdr sr))))))
+    (cond
+      ((not (eq (car r) 'ok)) (progn (print-err (cat "[FAIL] " (cdr r))) 1))
+      (check-only (progn (print (cat "[OK] AlienWebWave8Safety.lean W8 vectors up to date (" (str (cdr r)) " vectors)")) 0))
+      (t (let ((w (rv-try-write-file lp (cdr (cdr r)))))
+           (if (car w) (progn (print (cat "[OK] wrote " (str (car (cdr r))) " W8 vectors to " lp)) 0)
+             (progn (print-err (cat "[FAIL] write failed: " (cdr w))) 1)))))))
+
 ;; Verify one `bench/verify/acr` proof file for `make verify-acr`: the static gate with no `macro`, then write the
 ;; exact scanned bytes to a private 0700 temp snapshot (eliminating TOCTOU file swaps) and run
 ;; `lean -DwarningAsError=true` on that snapshot under a bounded timeout (`VERIFY_STEP_TIMEOUT`, default 300s).
@@ -8692,59 +8737,67 @@
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
       (let* ((raw (cdr rd))
              (label (sh/basename path))
-             (g (rv-static-gate raw label t))
-             (cov (if (eq (car g) 'ok)
-                    (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
-                    g))
-             (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
-             (rq (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
-        (if (not (eq (car rq) 'ok))
-          (progn (print-err (cat "[REJECT] " (cdr rq))) 1)
-          (let ((lean-bin (if (null lean-opt) (sh/find-lean) lean-opt)))
-            (if (null lean-bin)
-              (progn (print-err (cat "[REJECT] " label ": lean not found")) 1)
-              (let ((snap-dir (sh/mktemp-dir "alien_acr_snap")))
-                (if (null snap-dir)
-                  (progn (print-err (cat "[REJECT] " label ": failed to create private snapshot directory")) 1)
-                  (let* ((pub (at (cdr g) 0))
-                         (file-aud (cdr cov))
-                         (synth-p (and (null file-aud) (not (null pub))))
-                         (snap-bytes (if synth-p
-                                       (cat raw "\n" (rv-build-synth-axiom-audits pub nil))
-                                       raw))
-                         (expected-aud (if synth-p pub file-aud))
-                         (snap-path (sh/path-join snap-dir "snapshot.lean"))
-                         (w7-chk (if (equal label "AlienWebWave7Safety.lean") (rv-verify-wave7-integrity raw root lean-bin) (cons 'ok nil)))
-                         (wr (if (eq (car w7-chk) 'ok) (rv-try-write-file snap-path snap-bytes) (cons nil "")))
-                         (prep (if (and (eq (car w7-chk) 'ok) (car wr)) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
-                    (cond
-                      ((not (eq (car w7-chk) 'ok)) (progn (sh/rm-rf snap-dir) (print-err (cat "[REJECT] " label ": " (cdr w7-chk))) 1))
-                      ((not (car wr))
-                      (progn
-                        (sh/rm-rf snap-dir)
-                        (print-err (cat "[REJECT] " label ": failed to write snapshot: " (cdr wr)))
-                        1))
-                      ((not (eq (car prep) 'ok))
+             (w8-p (or (equal label "AlienWebWave8Safety.lean") (rvp/has-wave8-marker-p raw)))
+             (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt))
+             (w8-pre (cond
+                       ((not w8-p) (cons 'ok nil))
+                       ((null lean-bin) (cons 'err "lean not found"))
+                       (t (rv-integrity-check label path raw root lean-bin)))))
+        (if (not (eq (car w8-pre) 'ok))
+          (progn (print-err (cat "[REJECT] " label ": " (cdr w8-pre))) 1)
+          (let* ((g (rv-static-gate raw label t))
+                 (cov (if (eq (car g) 'ok)
+                        (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
+                        g))
+                 (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
+                 (rq (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
+            (cond
+              ((not (eq (car rq) 'ok))
+               (progn (print-err (cat "[REJECT] " (cdr rq))) 1))
+              ((null lean-bin)
+               (progn (print-err (cat "[REJECT] " label ": lean not found")) 1))
+              (t
+               (let ((snap-dir (sh/mktemp-dir "alien_acr_snap")))
+                 (if (null snap-dir)
+                   (progn (print-err (cat "[REJECT] " label ": failed to create private snapshot directory")) 1)
+                   (let* ((pub (at (cdr g) 0))
+                          (file-aud (cdr cov))
+                          (synth-p (and (not w8-p) (null file-aud) (not (null pub))))
+                          (snap-bytes (if synth-p
+                                        (cat raw "\n" (rv-build-synth-axiom-audits pub nil))
+                                        raw))
+                          (expected-aud (if synth-p pub file-aud))
+                          (snap-path (sh/path-join snap-dir "snapshot.lean"))
+                          (w7-chk (if (equal label "AlienWebWave7Safety.lean") (rv-integrity-check label path raw root lean-bin) (cons 'ok nil)))
+                          (wr (if (eq (car w7-chk) 'ok) (rv-try-write-file snap-path snap-bytes) (cons nil "")))
+                          (prep (if (and (eq (car w7-chk) 'ok) (car wr)) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
+                     (cond
+                       ((not (eq (car w7-chk) 'ok)) (progn (sh/rm-rf snap-dir) (print-err (cat "[REJECT] " label ": " (cdr w7-chk))) 1))
+                       ((not (car wr))
                        (progn
                          (sh/rm-rf snap-dir)
-                         (print-err (cat "[REJECT] " label ": " (cdr prep)))
+                         (print-err (cat "[REJECT] " label ": failed to write snapshot: " (cdr wr)))
                          1))
-                      (t
-                      (let* ((tsecs (rv-detect-acr-timeout))
-                             (res (sh/exec-timeout tsecs (cdr prep) (list lean-bin "-DwarningAsError=true" snap-path) ""))
-                             (_rm (sh/rm-rf snap-dir))
-                             (out (cat (at res 1) (at res 2)))
-                             (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
-                        (if (not (eq (car chk) 'ok))
-                          (progn
-                            (if (fx> (len out) 0) (print-err out) nil)
-                            (print-err (cat "[REJECT] " (cdr chk)))
-                            1)
-                          (progn
-                            (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
-                                        (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
-                            0)))))))))))))))
-
+                       ((not (eq (car prep) 'ok))
+                        (progn
+                          (sh/rm-rf snap-dir)
+                          (print-err (cat "[REJECT] " label ": " (cdr prep)))
+                          1))
+                       (t
+                       (let* ((tsecs (rv-detect-acr-timeout))
+                              (res (sh/exec-timeout tsecs (cdr prep) (list lean-bin "-DwarningAsError=true" snap-path) ""))
+                              (_rm (sh/rm-rf snap-dir))
+                              (out (cat (at res 1) (at res 2)))
+                              (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
+                         (if (not (eq (car chk) 'ok))
+                           (progn
+                             (if (fx> (len out) 0) (print-err out) nil)
+                             (print-err (cat "[REJECT] " (cdr chk)))
+                             1)
+                           (progn
+                             (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
+                                         (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
+                             0))))))))))))))))
 
 ;; Dispatch single-mode verification and extraction commands out of xa-cli-main.
 (def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
@@ -8755,6 +8808,7 @@
       ((not (null acr-file)) (rv-run-verify-acr-file acr-file lean-opt root))
       ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
       ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
+      ((get opts "gen-w8-vectors") (rv-run-gen-w8-vectors root (get opts "check")))
       ((not (null (get opts "check-crypto-extraction")))
        (rv-run-crypto-extraction-check root (get opts "check-crypto-extraction")))
       ((get opts "crypto-extract") (rv-run-extract-prefix root (rv-crypto-modules) ""))
@@ -8774,7 +8828,8 @@
                   (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
                   (list "alienfs-extract" 'flag nil nil "Regenerate the checked-in extracted AlienFS Proven Access module bench/verify/os/OsAccessExtracted.lean from lib/os_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
-                  (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors)")
+                  (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
+                  (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
                   (list "check-crypto-extraction" 'str nil nil "Check one registered crypto bridge module against a fresh extraction, without Lean")
                   (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
@@ -8820,11 +8875,11 @@
             (progn (print-err (cat "ERROR: --lean '" lean-opt "' is not an executable file passing the ownership and "
                                    "permission checks of sh/find-lean")) 2))
            ((and (get opts "alienfs-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "check")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
-           ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors")
+           ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
                 (get opts "crypto-extract") (get opts "alienfs-extract") (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
