@@ -161,7 +161,7 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
   if (typeof host?.x?.am_wasm_hot_reload !== "function" || typeof WS !== "function") return null;
   installDevApi(host);
   const url = (loc.protocol === "https:" ? "wss://" : "ws://") + loc.host + path;
-  const st = { socketId: 0, sessionId: null, highestSeenRev: 0, lastAppliedRev: 0, pending: null, closed: false, applied: [], diagError: null, lastBc: bc ? new Uint8Array(bc) : null };
+  const st = { socketId: 0, sessionId: null, highestSeenRev: 0, lastAppliedRev: 0, highestSeenAmdvSeq: 0n, lastAppliedAmdvSeq: 0n, pending: null, closed: false, applied: [], diagError: null, lastBc: bc ? new Uint8Array(bc) : null };
   let ws = null, retry = 250, hudEl = null;
 
   const showHud = (msg) => {
@@ -179,18 +179,24 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
     const c = st.pending;
     if (!c || st.closed) return;
     if (host.busy) { win.setTimeout(apply, 0); return; }
-    if (c.sessionId !== st.sessionId || c.rev !== st.highestSeenRev || c.rev <= st.lastAppliedRev) { st.pending = null; return; }
+    if (c.sessionId !== st.sessionId) { st.pending = null; return; }
+    if (c.amdv) {
+      if (c.seq !== st.highestSeenAmdvSeq || c.seq <= st.lastAppliedAmdvSeq) { st.pending = null; return; }
+    } else {
+      if (c.rev !== st.highestSeenRev || c.rev <= st.lastAppliedRev) { st.pending = null; return; }
+    }
     if (c.amdp) {
       c.bc = st.lastBc && applyDeltaAmdp(host, st.lastBc, c.amdp);
-      if (!c.bc) { st.pending = null; showHud(`delta ${c.rev} does not apply to the running AMBC`); return; }
+      if (!c.bc) { st.pending = null; showHud(`delta ${c.amdv ? c.seq : c.rev} does not apply to the running AMBC`); return; }
       delete c.amdp;
     }
     const rc = c.kind === AMDV_KIND_REPLAY_AMBC ? dispatchReplay(host, c.bc)
       : c.kind === AMDV_KIND_DELTA_AMDP ? hotReloadLive(host, c.bc) : hotReload(host, c.bc);
     if (rc === -21) { win.setTimeout(apply, 0); return; }
-    st.lastAppliedRev = c.rev;
+    if (c.amdv) st.lastAppliedAmdvSeq = c.seq;
+    else st.lastAppliedRev = c.rev;
     st.pending = null;
-    st.applied.push({ rev: c.rev, rc });
+    st.applied.push({ rev: c.amdv ? c.seq : c.rev, rc });
     if (rc >= 0) { st.lastBc = c.bc; clearHud(); }
     else if (c.kind === AMDV_KIND_REPLAY_AMBC && host.devReplayFailedTurn >= 0) showHud(`gesture replay trapped at turn ${host.devReplayFailedTurn} (rc=${rc})`);
   };
@@ -200,7 +206,9 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
       if (m?.type === "hello" && m.protocol === "alien-dev-v1" && typeof m.sessionId === "string") {
-        if (m.sessionId !== st.sessionId) Object.assign(st, { sessionId: m.sessionId, highestSeenRev: 0, lastAppliedRev: 0, pending: null });
+        if (m.sessionId !== st.sessionId) {
+          Object.assign(st, { sessionId: m.sessionId, highestSeenRev: 0, lastAppliedRev: 0, highestSeenAmdvSeq: 0n, lastAppliedAmdvSeq: 0n, pending: null });
+        }
       } else if (m?.type === "diag_err") {
         const seq = Number(m.seq ?? 0);
         const msg = String(m.msg ?? m.message ?? "");
@@ -220,7 +228,8 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
       const dv = new DataView(b.buffer, b.byteOffset, AMDV_HDR_BYTES);
       if (dv.getUint32(0, true) === AMDV_MAGIC) {
         const kind = b[4];
-        const seq = dv.getUint32(5, true) + dv.getUint32(9, true) * 4294967296;
+        const seqBig = dv.getBigUint64(5, true);
+        const seqOut = seqBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(seqBig) : seqBig;
         const plen = dv.getUint32(13, true);
         if (plen > AMDV_MAX_PAYLOAD || AMDV_HDR_BYTES + plen > b.length) return;
         const payload = b.subarray(AMDV_HDR_BYTES, AMDV_HDR_BYTES + plen);
@@ -228,14 +237,14 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
           const msg = new TextDecoder().decode(payload);
           st.pending = null;
           showHud(msg);
-          host.onDevError?.({ type: "diag_err", seq, msg });
+          host.onDevError?.({ type: "diag_err", seq: seqOut, msg });
         } else if (kind === AMDV_KIND_FULL_AMBC || kind === AMDV_KIND_REPLAY_AMBC || kind === AMDV_KIND_DELTA_AMDP) {
           if (!st.sessionId) st.sessionId = "amdv";
-          if (seq <= st.highestSeenRev) return;
-          st.highestSeenRev = seq;
+          if (seqBig <= st.highestSeenAmdvSeq) return;
+          st.highestSeenAmdvSeq = seqBig;
           const body = payload.slice();
-          st.pending = kind === AMDV_KIND_DELTA_AMDP ? { sessionId: st.sessionId, rev: seq, kind, amdp: body }
-            : { sessionId: st.sessionId, rev: seq, kind, bc: body };
+          st.pending = kind === AMDV_KIND_DELTA_AMDP ? { sessionId: st.sessionId, amdv: true, seq: seqBig, kind, amdp: body }
+            : { sessionId: st.sessionId, amdv: true, seq: seqBig, kind, bc: body };
           apply();
         }
         return;
@@ -245,7 +254,7 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
     const rev = new DataView(b.buffer, b.byteOffset, 4).getUint32(0, true);
     if (rev <= st.highestSeenRev) return;
     st.highestSeenRev = rev;
-    st.pending = { sessionId: st.sessionId, rev, bc: b.slice(4) };
+    st.pending = { sessionId: st.sessionId, amdv: false, rev, bc: b.slice(4) };
     apply();
   };
   const open = () => {
