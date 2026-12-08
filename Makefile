@@ -829,10 +829,12 @@ ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
+ML_DW_LINK = -L$(ML_RT_BUILD) -lalien_ml_rt -Wl,-rpath,'$$ORIGIN'
 ifdef DARWIN_HOST
 ML_RT_METAL := $(ML_RT_BUILD)/rt_metal_ops.o
 ML_RT_LIBS := -framework Metal -framework Foundation
 ML_RT_SHARED := -dynamiclib -install_name @rpath/libalien_ml_rt.so
+ML_DW_LINK = $(ML_RT_BUILD)/libalien_ml_rt.so -Wl,-rpath,@loader_path
 ML_RT_FLAGS += -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 
 $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Makefile
@@ -840,8 +842,17 @@ $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Make
 	$(CC) $(ML_RT_FLAGS) -fPIC -fobjc-arc -c $< -o $@
 endif
 
-.PHONY: ml-runtime test-ml-vulkan ptx-check alien-serve
+.PHONY: ml-runtime test-ml-vulkan test-dw-stream ptx-check alien-serve
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
+
+# Optional C ABI gate, built against the same shared library used by callers.
+test-dw-stream:
+	@if ! command -v $(firstword $(CC)) >/dev/null 2>&1; then \
+		printf '[SKIP] test-dw-stream: %s not found\n' '$(firstword $(CC))'; \
+	else $(MAKE) $(ML_RT_BUILD)/test_rt_dw_stream && $(ML_RT_BUILD)/test_rt_dw_stream; fi
+
+$(ML_RT_BUILD)/test_rt_dw_stream: $(ML_RT_DIR)/test_rt_dw_stream.c $(ML_RT_BUILD)/libalien_ml_rt.so
+	$(CC) $(ML_RT_FLAGS) -DRT_DW_TEST_LINKED $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
 
 alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
@@ -862,9 +873,9 @@ $(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT
 	mkdir -p $(ML_RT_BUILD)
 	$(CC) $(ML_RT_FLAGS) $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path
