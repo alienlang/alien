@@ -1,0 +1,168 @@
+;;; tests/audio_rt/f32_exact_test.aln -- audio_rt.f32_exact tests (pure: passes --caps none --strict-types)
+;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/f32_exact_test.aln --run main -O2 --caps none --strict-types
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import audio_rt.f32_exact :as fx)
+
+;; True when a and b are the same f64, bit for bit (so signed zeros differ and equal NaNs match).
+(def- same ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
+
+;; True when x is a NaN.
+(def- nan-p ((x f64)) -> bool (not (f64= x x)))
+
+;; Group 1: rounding to f32 at ties (to even), in the subnormal range, at the overflow boundary, and the bit
+;; patterns of round trips.
+(def- t-round () -> bool
+  (and (same (fx/f32-round 1.0000000596046448) 1.0)
+       (same (fx/f32-round 1.0000001788139343) 1.000000238418579)
+       (same (fx/f32-round 2.1019476964872256e-45) 2.802596928649634e-45)
+       (same (fx/f32-round 7.006492321624085e-46) 0.0)
+       (same (fx/f32-round -7.006492321624085e-46) -0.0)
+       (same (fx/f32-round 3.4028235677973366e38) (fx/f32-round 1.0e39))
+       (not (f64< (fx/f32-round 3.4028235677973366e38) 1.0e39))
+       (same (fx/f32-round 3.4028235677973362e38) 3.4028234663852886e38)
+       (fx= (fx/f32-bits 1.0) 1065353216)
+       (fx= (fx/f32-bits -1.0) 3212836864)
+       (same (fx/f32-of-bits 1) 1.401298464324817e-45)
+       (fx= (fx/f32-bits (fx/nan-c)) 2143289344)
+       (= (fx/f64-bits-u -0.0) 9223372036854775808)
+       (same (fx/f64-of-bits-u 4607182418800017408) 1.0)))
+
+;; Group 2: the four arithmetic operations and square root round once.
+(def- t-arith () -> bool
+  (and (same (fx/f32-add 1.0 5.960464477539063e-08) 1.0)
+       (same (fx/f32-add 1.0 5.960465188081798e-08) 1.0000001192092896)
+       (same (fx/f32-mul 3.0 0.3333333432674408) 1.0)
+       (same (fx/f32-div 1.0 3.0) 0.3333333432674408)
+       (same (fx/f32-sqrt 2.0) 1.4142135381698608)
+       (same (fx/f32-sub 0.0 0.0) 0.0)
+       (same (fx/f32-sub -0.0 0.0) -0.0)
+       (nan-p (fx/f32-div 0.0 0.0))))
+
+;; A list of f32 operands for the fma comparison (each rounded to f32 first): zeros, ones, tiny, huge, and
+;; infinite values, and values whose products are inexact.
+(def- fma-operands () -> (list f64)
+  (round-all (list 0.0 -0.0 1.0 -1.0 1.5 1.00000011920928955078125 -1.401298464324817e-45 1.401298464324817e-45
+                   3.4028234663852886e38 -3.4028234663852886e38 1.1754943508222875e-38 0.3333333432674408 -2.5 1.0e10
+                   7.0e-20 1.0e39 -1.0e39 (f64/ 0.0 0.0))
+             nil))
+
+;; Every value rounded to f32.
+(def- round-all ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (round-all (cdr xs) (cons (fx/f32-round (car xs)) acc))))
+
+;; True when the exact fma agrees with the runtime's fused f32 fma on every triple drawn from xs (NaN results
+;; must both be NaN).
+(def- fma-agree ((as (list f64)) (xs (list f64))) -> bool
+  (if (null as) t (and (fma-agree-b (car as) xs xs) (fma-agree (cdr as) xs))))
+
+;; See fma-agree.
+(def- fma-agree-b ((a f64) (bs (list f64)) (xs (list f64))) -> bool
+  (if (null bs) t (and (fma-agree-c a (car bs) xs) (fma-agree-b a (cdr bs) xs))))
+
+;; See fma-agree.
+(def- fma-agree-c ((a f64) (b f64) (cs (list f64))) -> bool
+  (if (null cs)
+    t
+    (let ((x (fx/f32-fma-exact a b (car cs))) (y (f32-fma a b (car cs))))
+      (and (if (nan-p y) (nan-p x) (same x y)) (fma-agree-c a b (cdr cs))))))
+
+;; Group 3: fma is correctly rounded, including just below a binary32 midpoint, where double rounding fails, and
+;; agrees with the runtime's fused fma on 5,832 triples, infinities and NaN included.
+(def- t-fma () -> bool
+  (and (same (fx/f32-fma-exact 1.00000011920928955078125 1.5 -1.401298464324817e-45) 1.5000001192092896)
+       (not (same (fx/f32-round (f64+ (f64* 1.00000011920928955078125 1.5) -1.401298464324817e-45)) 1.5000001192092896))
+       (same (fx/f32-fma-exact 1.0 -0.0 0.0) 0.0)
+       (same (fx/f32-fma-exact -1.0 0.0 -0.0) -0.0)
+       (nan-p (fx/f32-fma-exact 0.0 (fx/f32-round 1.0e39) 1.0))
+       (fma-agree (fma-operands) (fma-operands))
+       (same (fx/f32-fma-exact 1.5 (f64+ 1.0 (f64* 3.0 (u23))) (tiny)) (f64+ 1.5 (f64* 5.0 (u23))))
+       (same (fx/f32-fma-exact (f64* (f64+ 1.0 (u23)) 1.0141204801825835e31) (f64- 1.0 (u23)) 3.4028234663852886e38)
+             3.4028234663852886e38)
+       (same (fx/f32-fma-exact 1.000244140625 1.000244140625 (tiny)) (f64+ 1.00048828125 (u23)))
+       (same (fx/f32-fma-exact -1.000244140625 1.000244140625 (fx/f-neg (tiny))) (fx/f-neg (f64+ 1.00048828125 (u23))))
+       (same (fx/f32-fma-exact (fx/f-neg (f64+ 1.0 (u23))) 1.5 (tiny)) -1.5000001192092896)))
+
+;; 2^-23, the f32 unit in the last place at 1.
+(def- u23 () -> f64 1.1920928955078125e-07)
+
+;; 2^-149, the smallest f32 subnormal.
+(def- tiny () -> f64 1.401298464324817e-45)
+
+;; Group 4: integer-to-float conversions round once, directly to the target.
+(def- t-int () -> bool
+  (and (same (fx/int-to-f32 4611686293305294849) 4.611686568183202e18)
+       (same (fx/int-to-f32 16777217) 16777216.0)
+       (same (fx/int-to-f32 16777219) 16777220.0)
+       (same (fx/int-to-f32 -16777219) -16777220.0)
+       (same (fx/int-to-f32 0) 0.0)
+       (same (fx/int-to-f32 -9223372036854775808) -9.223372036854776e18)
+       (same (fx/int-to-f64 9007199254740993) 9007199254740992.0)
+       (same (fx/int-to-f64 9007199254740995) 9007199254740996.0)
+       (same (fx/int-to-f64 18446744073709551615) 1.8446744073709552e19)
+       (same (fx/int-to-f32 4611686293305294849) (bytes-f32-at (strbuf-to-str (strbuf-push-f32! (strbuf-new 4) 4611686293305294849)) 0))
+       (same (fx/int-to-f32 33554431) 33554432.0)
+       (same (fx/int-to-f32 18446744073709551615) 1.8446744073709552e19)
+       (same (fx/int-to-f64 -9007199254740995) -9007199254740996.0)
+       (not (f64< (fx/int-to-f32 340282366920938463463374607431768211456) 1.0e300))
+       (not (f64< (fx/int-to-f32 340282356779733661637539395458142568448) 1.0e300))
+       (same (fx/int-to-f32 340282356779733661637539395458142568447) 3.4028234663852886e38)
+       (same (fx/int-to-f32 -16777217) -16777216.0)
+       (not (same (fx/f32-round (fx/int-to-f64 4611686293305294849)) 4.611686568183202e18))
+       (same (fx/int-to-f64 -9223372036854775808) -9.223372036854776e18)
+       (same (fx/int-to-f64 9223372036854775807) 9.223372036854776e18)))
+
+;; Group 5: the saturating float-to-i32 conversion and the bit casts.
+(def- t-cvt () -> bool
+  (and (fx= (fx/f-to-i32 (fx/nan-c)) 0)
+       (fx= (fx/f-to-i32 2147483648.0) 2147483647)
+       (fx= (fx/f-to-i32 1.0e39) 2147483647)
+       (fx= (fx/f-to-i32 -2147483648.0) -2147483648)
+       (fx= (fx/f-to-i32 -2147483904.0) -2147483648)
+       (fx= (fx/f-to-i32 3.9) 3)
+       (fx= (fx/f-to-i32 -3.9) -3)
+       (fx= (fx/f-to-i32 (f64/ 1.0 0.0)) 2147483647)
+       (fx= (fx/f-to-i32 (f64/ -1.0 0.0)) -2147483648)
+       (fx= (fx/f-to-i32 -0.0) 0)
+       (fx= (fx/f-to-i32 2147483647.5) 2147483647)
+       (fx= (fx/f-to-i32 2147483647.9999998) 2147483647)
+       (fx= (fx/f-to-i32 -2147483648.5) -2147483648)
+       (fx= (fx/f-to-i32 (f64/ 0.0 0.0)) 0)
+       (fx= (fx/bits-f32-to-i32 -1.0) -1082130432)
+       (fx= (fx/bits-f32-to-i32 (f64/ 0.0 0.0)) 2143289344)
+       (same (fx/bits-i32-to-f32 -1082130432) -1.0)
+       (= (fx/bits-f64-to-i64 -0.0) -9223372036854775808)
+       (same (fx/bits-i64-to-f64 -9223372036854775808) -0.0)
+       (= (fx/bits-f64-to-i64 (f64/ 0.0 0.0)) 9221120237041090560)))
+
+;; Group 6: canon, flush, guard, pmin, pmax, negation, and absolute value, including signed zeros and NaN.
+(def- t-ops () -> bool
+  (let ((nan (f64/ 0.0 0.0)))
+    (and (nan-p (fx/canon32 nan)) (fx= (fx/f32-bits (fx/canon32 nan)) 2143289344) (same (fx/canon32 -0.0) -0.0)
+         (same (fx/flush 1.0e-31) 0.0) (same (fx/flush -1.0e-31) 0.0) (same (fx/flush 1.0e-30) 1.0e-30) (nan-p (fx/flush nan))
+         (same (fx/guard32 nan 0.5) 0.5) (same (fx/guard32 1.0e39 0.5) 0.5) (same (fx/guard32 -3.4028234663852886e38 0.5) -3.4028234663852886e38)
+         (same (fx/guard64 1.0e300 0.5) 1.0e300)
+         (same (fx/guard64 -1.7976931348623157e308 0.5) -1.7976931348623157e308)
+         (same (fx/guard64 (f64/ -1.0 0.0) 0.5) 0.5) (same (fx/guard64 nan 0.5) 0.5)
+         (same (fx/flush -7.888609052210118e-31) -7.888609052210118e-31)
+         (same (fx/flush (fx/f64-of-bits-u (- (f64->bits -7.888609052210118e-31) 1))) 0.0)
+         (nan-p (fx/pmax nan 1.0))
+         (same (fx/pmax -0.0 0.0) -0.0) (same (fx/f-neg -0.0) 0.0) (same (fx/flush -0.0) 0.0)
+         (nan-p (fx/canon64 nan)) (= (f64->bits (fx/canon64 nan)) 9221120237041090560) (same (fx/canon64 -0.0) -0.0)
+         (same (fx/guard32 3.4028234663852886e38 0.5) 3.4028234663852886e38) (same (fx/guard32 3.4028235e38 0.5) 0.5)
+         (same (fx/guard32 (f64/ -1.0 0.0) 0.5) 0.5) (same (fx/guard32 -0.0 0.5) -0.0)
+         (= (f64->bits (fx/f-neg (fx/nan-c))) 18444492273895866368)
+         (= (f64->bits (fx/f-abs (fx/f-neg (fx/nan-c)))) 9221120237041090560)
+         (same (fx/pmin -0.0 0.0) -0.0) (same (fx/pmin 0.0 -0.0) 0.0) (same (fx/pmin 1.0 nan) 1.0) (nan-p (fx/pmin nan 1.0))
+         (same (fx/pmax 0.0 -0.0) 0.0) (same (fx/pmax 1.0 2.0) 2.0) (same (fx/pmax 1.0 nan) 1.0)
+         (same (fx/f-neg 0.0) -0.0) (same (fx/f-abs -0.0) 0.0) (same (fx/f-abs -2.5) 2.5))))
+
+;; Return the 1-based index of the first false result, or 0 when all are true.
+(def- first-fail ((rs (list bool)) (i i64)) -> i64
+  (cond ((null rs) 0)
+        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
+        (t i)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (first-fail (list (t-round) (t-arith) (t-fma) (t-int) (t-cvt) (t-ops)) 1))
