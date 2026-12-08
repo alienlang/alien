@@ -357,6 +357,13 @@ static void test_sparse(rt_cuda_shampoo_t *cu) {
         CHECK(rt_shampoo_narrow(0x1.ffcp-15f, RT_SHAMPOO_F16) == 0x400);
         CHECK(rt_shampoo_narrow(65520, RT_SHAMPOO_F16) == 0x7c00);
         CHECK(signbit(rt_shampoo_read(&(uint16_t){0x8000}, 0, RT_SHAMPOO_F16)));
+        /* Every NaN narrows to canonical 0x7fff on both paths, like cvt.rn.{f16,bf16}.f32. */
+        const uint32_t nan_bits[] = {0xffc00000u, 0xff800001u, 0x7fc00000u, 0x7f800001u};
+        for (unsigned i = 0; i < 4; ++i) {
+            CHECK(rt_shampoo_narrow(rt_shampoo_bits_f32(nan_bits[i]), RT_SHAMPOO_F16) == 0x7fff);
+            CHECK(rt_shampoo_narrow(rt_shampoo_bits_f32(nan_bits[i]), RT_SHAMPOO_BF16) == 0x7fff);
+        }
+        CHECK(rt_shampoo_narrow(-INFINITY, RT_SHAMPOO_F16) == 0xfc00);
     }
 }
 
