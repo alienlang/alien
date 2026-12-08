@@ -573,11 +573,20 @@
       (assert-true (cat kn " has scalar tail loop " tl) (s/contains body tl))
       (check-entry-align-specs ptx (cdr specs)))))
 
-;; Verify all 12 built-in vectorized PTX kernels guard 16B/8B pointer alignment before v4/v2 accesses.
+;; The 128-bit FP8 quant/dequant kernels of the jagged BMM/attention pack for one arch suffix.
+(def- jag-quant-specs ((arch str)) -> (list (pair str str))
+  (list (cons (cat "alien_fp8_quant_e4m3_bf16_" arch) "L_SCAL:")
+        (cons (cat "alien_fp8_quant_e5m2_bf16_" arch) "L_SCAL:")
+        (cons (cat "alien_fp8_dequant_e4m3_bf16_" arch) "L_SCAL:")
+        (cons (cat "alien_fp8_dequant_e5m2_bf16_" arch) "L_SCAL:")))
+
+;; Verify all 20 built-in vectorized PTX kernels guard 16B/8B pointer alignment before v4/v2 accesses.
 (def- verify-vec-align-guards ((td str)) -> bool (!fs-ro)
   (let ((vec-ptx (read-file (sh/path-join td "RT_CUDA_VEC_PTX.ptx")))
         (rec-ptx (read-file (sh/path-join td "RT_CUDA_RECSYS_PTX.ptx")))
-        (dst-ptx (read-file (sh/path-join td "RT_CUDA_DIST_BF16_CAST_PTX.ptx"))))
+        (dst-ptx (read-file (sh/path-join td "RT_CUDA_DIST_BF16_CAST_PTX.ptx")))
+        (jag80-ptx (read-file (sh/path-join td "RT_CUDA_JAG_BMM_ATTN_SM80_PTX.ptx")))
+        (jag89-ptx (read-file (sh/path-join td "RT_CUDA_JAG_BMM_ATTN_SM89_PTX.ptx"))))
     (check-entry-align-specs
       vec-ptx
       (list (cons "alien_vec_add_f32" "L_T_L:")
@@ -590,6 +599,8 @@
             (cons "alien_vec_rsqrt_f32" "L_T_L:")
             (cons "alien_vec_silu_f32" "L_T_L:")))
     (check-entry-align-specs rec-ptx (list (cons "alien_fill_u64" "L_T_L:")))
+    (check-entry-align-specs jag80-ptx (jag-quant-specs "sm_80"))
+    (check-entry-align-specs jag89-ptx (jag-quant-specs "sm_89"))
     (check-entry-align-specs
       dst-ptx
       (list (cons "alien_dist_f32_to_bf16" "L_TAIL:")
