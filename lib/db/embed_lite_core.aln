@@ -15,9 +15,10 @@
   (def gen-bal ((id i64)) -> i64
     (fxmod (fx+ (fx* (fxmod id 100000) 7919) 13) 100000))
 
-  ;; Deterministic secondary index code in [0, 4999] for account id.
+  ;; Deterministic secondary index code in [0, 4999]; reduces out-of-range IDs before multiply to prevent 61-bit wrap.
   (def gen-code ((id i64)) -> i64
-    (fxmod (fx+ (fx* id 31337) 7) 5000))
+    (let ((r (if (fx= (fxshr id 45) 0) id (fxmod id 5000))))
+      (fxmod (fx+ (fx* r 31337) 7) 5000)))
 
   ;; Fixture row for account id with balance bal and the deterministic code.
   (def account-fixture-row ((id i64) (bal i64)) -> dbt/DbRow

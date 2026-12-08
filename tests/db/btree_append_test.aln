@@ -11,6 +11,7 @@
 (import db.btree :as bt)
 (import db.types :as dt)
 (import db.store :as st)
+(import db.embed_lite_core :as elc)
 
 ;; Print a PASS or FAIL line and return ok.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -139,9 +140,25 @@
 (def- test-from-ints () -> bool !io
   (chk "db-ordered-index-from-ints equals repeated ord-insert on shuffled lanes 0..257" (ints-ok 0)))
 
+;; Deterministic lite fixture generators stay in range without 61-bit signed fixnum wrap on large IDs.
+(def- test-lite-gen-code () -> bool !io
+  (let ((c0 (elc/gen-code 0))
+        (c1 (elc/gen-code 36791061831313))
+        (c2 (elc/gen-code 1000000000000000))
+        (c3 (elc/gen-code (dt/DB-I61-MAX)))
+        (b3 (elc/gen-bal (dt/DB-I61-MAX))))
+    (and (chk "embed_lite_core gen-code stays exact across 61-bit multiply boundary"
+              (and (fx= c0 7)
+                   (fx= c1 (elc/gen-code (fxmod 36791061831313 5000)))
+                   (fx= c1 488)
+                   (fx= c2 7)
+                   (fx= c3 (elc/gen-code (fxmod (dt/DB-I61-MAX) 5000)))
+                   (fx>= c3 0) (fx< c3 5000)
+                   (fx>= b3 0) (fx< b3 100000))))))
+
 ;; Run every group and print one summary line.
 (def main () -> i64 !io
-  (let ((ok (and (test-append) (test-fallback) (test-single-key) (test-ranges) (test-from-ints))))
+  (let ((ok (and (test-append) (test-fallback) (test-single-key) (test-ranges) (test-from-ints) (test-lite-gen-code))))
     (print (if ok "[PASS] btree_append_test: balanced bulk append, per-key fallback, range parity"
              "[FAIL] btree_append_test"))
     (if ok 0 1)))
