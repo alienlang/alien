@@ -292,6 +292,22 @@ static void ev_add_viewport(EvBuf *e, int32_t scale, int32_t w, int32_t h, uint3
     am_wr_u32(e->buf + 16, am_rd_u32(e->buf + 16) + 1U);
 }
 
+#ifndef ALIEN_TOUCH_RELEASE
+static void ev_add_insets(EvBuf *e, int32_t safe_l, int32_t safe_r, int32_t kb_bot, uint32_t gen) {
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_INSETS;
+    r.aux_seq = gen;
+    r.arg1 = safe_l;
+    r.arg2 = safe_r;
+    r.arg3 = kb_bot;
+    int n = am_amev_write_record(e->buf + e->len, sizeof(e->buf) - e->len, &r);
+    REQUIRE(n > 0);
+    e->len += (size_t)n;
+    am_wr_u32(e->buf + 16, am_rd_u32(e->buf + 16) + 1U);
+}
+#endif
+
 static void ev_add_tap(EvBuf *e, uint32_t node_id, uint32_t handler_id, uint32_t view_epoch) {
     AmEvRec r;
     memset(&r, 0, sizeof(r));
@@ -1980,6 +1996,35 @@ static void test_amdp_apply_delta(void) {
         free(amdp);
     }
 
+    /* (f) Large new_str_count (1100 empty strings): AMBC str_entries add +4B per string
+     * beyond AMDP's 4B length prefix, so output exceeds l_base + amdp_len + 4096U and
+     * requires at least l_base + 2*amdp_len + 4096U (matching Android/iOS host caps). */
+    {
+        uint32_t nstr = 1100U;
+        size_t alen = AM_AMDP_HDR_SIZE + (size_t)nstr * 4U;
+        uint8_t *amdp = (uint8_t *)calloc(1, alen);
+        REQUIRE(amdp != NULL);
+        am_wr_u32(amdp, AM_AMDP_MAGIC);
+        am_wr_u16(amdp + 4, AM_AMDP_VERSION);
+        am_sha256(base, l_base - AM_BC_SHA256_BYTES, amdp + 8);
+        am_wr_u32(amdp + 76, nstr);
+        size_t ol = 0;
+        /* First apply with dummy target SHA to obtain the real patched AMBC digest. */
+        int rc0 = am_bc_apply_delta(base, l_base, amdp, alen, out, AM_BC_MAX_BYTES, &ol);
+        CHECK_EQ(rc0, AM_ERR_VERIFY);
+        uint32_t out_total = am_rd_u32(out + 8);
+        REQUIRE(out_total > AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES && out_total <= AM_BC_MAX_BYTES);
+        am_sha256(out, (size_t)out_total - AM_BC_SHA256_BYTES, amdp + 40);
+        size_t old_cap = l_base + alen + 4096U;
+        size_t safe_cap = l_base + alen * 2U + 4096U;
+        if (safe_cap > AM_BC_MAX_BYTES) safe_cap = AM_BC_MAX_BYTES;
+        CHECK(out_total > old_cap);
+        CHECK_EQ(am_bc_apply_delta(base, l_base, amdp, alen, out, old_cap, &ol), AM_ERR_OOM);
+        CHECK_EQ(am_bc_apply_delta(base, l_base, amdp, alen, out, safe_cap, &ol), AM_OK);
+        CHECK_EQ(ol, (size_t)out_total);
+        free(amdp);
+    }
+
     free(out);
     free(base);
     free(tgt1);
@@ -2221,7 +2266,101 @@ static void test_hot_reload_live_auto_migrate(void) {
         free(tmod);
     }
 
-    puts("[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS)");
+    /* (i) AUTO_MIGRATE OOM fallback resets app->frame arena & VM budgets so
+     * clean init() reset succeeds instead of cascading into AM_ERR_OOM. */
+    {
+        AmApp *a4 = am_app_create(0);
+        REQUIRE(a4 != NULL);
+        size_t l_w2 = 0, l_w3 = 0;
+        uint8_t *w2 = build_wrap_mod(&l_w2, false);
+        uint8_t *w3 = build_wrap_mod(&l_w3, true);
+        REQUIRE(am_app_load_bytecode(a4, w2, l_w2) == AM_OK);
+        mount_viewport(a4);
+        /* Tighten frame arena so am_amst_decode_amstval + init + structural_migrate
+         * exhausts frame, while a fresh reset init() + view() fits cleanly. */
+        size_t orig_cap = a4->frame.cap;
+        a4->frame.cap = 1024U;
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        int rc = am_app_hot_reload_live(a4, w3, l_w3, NULL, 0, flags, &pe, &me, &rep);
+        if (rc == AM_STATUS_MEASURE_PENDING) rc = drive_measures(a4, rc, &pe, &me);
+        a4->frame.cap = orig_cap;
+        CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(rep.mode, AM_RELOAD_MODE_RESET);
+        CHECK_EQ(rep.was_full_reset, 1);
+        REQUIRE(am_app_commit(a4, pe.pending_token) == AM_OK);
+        am_app_destroy(a4);
+        free(w2);
+        free(w3);
+    }
+
+    /* (j) Wave 3 profile: pre-mount hot_reload_live rejects empty opt_vp (§A.5.3 parity). */
+    {
+        AmApp *a5 = am_app_create_with_config_profile(AM_PROFILE_WAVE3_V1, 0, &AM_SLAB_COMPACT);
+        REQUIRE(a5 != NULL);
+        int64_t v0[3] = { 10, 20, 0 };
+        size_t l_m = 0;
+        uint8_t *m = build_theme_mod(&l_m, DESC_THEME2, sizeof(DESC_THEME2), 2, v0, NULL);
+        REQUIRE(am_app_load_bytecode(a5, m, l_m) == AM_OK);
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        CHECK_EQ(am_app_hot_reload_live(a5, m, l_m, NULL, 0, flags, &pe, &me, &rep), AM_ERR_INVALID);
+        am_app_destroy(a5);
+        free(m);
+    }
+
+    /* (k) UI_V1 and Wave 3 profiles: hot_reload_live accepts [VIEWPORT, INSETS] pair
+     * with matching generation, stages insets onto committed_vp, and rejects
+     * generation mismatches and Wave 3 post-mount standalone VIEWPORT-only batches. */
+    {
+        int64_t v0[3] = { 10, 20, 0 };
+        size_t l_m = 0;
+        uint8_t *m = build_theme_mod(&l_m, DESC_THEME2, sizeof(DESC_THEME2), 2, v0, NULL);
+        const uint32_t profs[2] = { AM_PROFILE_UI_V1, AM_PROFILE_WAVE3_V1 };
+        for (size_t pi = 0; pi < 2U; ++pi) {
+            AmApp *a6 = am_app_create_with_config_profile(profs[pi], 0, &AM_SLAB_COMPACT);
+            REQUIRE(a6 != NULL);
+            REQUIRE(am_app_load_bytecode(a6, m, l_m) == AM_OK);
+            EvBuf mv;
+            ev_begin(&mv, 0, 0, 0);
+            ev_add_viewport(&mv, 16, 6240, 13440, 1);
+            if (profs[pi] == AM_PROFILE_WAVE3_V1) ev_add_insets(&mv, 0, 0, 0, 1);
+            REQUIRE(step_and_commit(a6, &mv, NULL) == AM_OK);
+
+            /* Valid [VIEWPORT, INSETS] pair with matching generation=2 must succeed. */
+            EvBuf pair;
+            ev_begin(&pair, 0, 0, 0);
+            ev_add_viewport(&pair, 16, 6400, 12800, 2);
+            ev_add_insets(&pair, 160, 320, 480, 2);
+            int rc = am_app_hot_reload_live(a6, m, l_m, pair.buf, pair.len,
+                                            AM_RELOAD_FLAG_DIFF, &pe, &me, &rep);
+            rc = drive_measures(a6, rc, &pe, &me);
+            CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+            REQUIRE(am_app_commit(a6, pe.pending_token) == AM_OK);
+            CHECK_EQ(a6->committed_vp.safe_left, 160);
+            CHECK_EQ(a6->committed_vp.safe_right, 320);
+            CHECK_EQ(a6->committed_vp.keyboard_bot, 480);
+
+            /* Mismatched generation between VIEWPORT and INSETS must fail closed. */
+            EvBuf bad_gen;
+            ev_begin(&bad_gen, 0, 0, 0);
+            ev_add_viewport(&bad_gen, 16, 6400, 12800, 3);
+            ev_add_insets(&bad_gen, 160, 320, 480, 4);
+            CHECK_EQ(am_app_hot_reload_live(a6, m, l_m, bad_gen.buf, bad_gen.len,
+                                            AM_RELOAD_FLAG_DIFF, &pe, &me, &rep), AM_ERR_INVALID);
+
+            /* Wave 3 rejects standalone VIEWPORT-only opt_vp post-mount as well. */
+            if (profs[pi] == AM_PROFILE_WAVE3_V1) {
+                EvBuf vp_only;
+                ev_begin(&vp_only, 0, 0, 0);
+                ev_add_viewport(&vp_only, 16, 6400, 12800, 3);
+                CHECK_EQ(am_app_hot_reload_live(a6, m, l_m, vp_only.buf, vp_only.len,
+                                                AM_RELOAD_FLAG_DIFF, &pe, &me, &rep), AM_ERR_INVALID);
+            }
+            am_app_destroy(a6);
+        }
+        free(m);
+    }
+
+    puts("[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS/OOM-fallback/UI_V1-insets)");
 }
 
 /* ========================================================================= */
@@ -2382,12 +2521,47 @@ static void test_dev_tape_replay(void) {
         free(bad_base);
     }
 
+    /* (g) tape_replay_inner AUTO_MIGRATE OOM fallback resets app->frame arena & VM budgets
+     * so clean init() reset succeeds instead of cascading into AM_ERR_OOM. */
+    {
+        size_t l_w2 = 0, l_w3 = 0;
+        uint8_t *w2 = build_wrap_mod(&l_w2, false);
+        uint8_t *w3 = build_wrap_mod(&l_w3, true);
+        AmApp *at = am_app_create(0);
+        REQUIRE(at != NULL);
+        REQUIRE(am_app_load_bytecode(at, w2, l_w2) == AM_OK);
+        mount_viewport(at);
+        AmDevTape *tp_oom = (AmDevTape *)calloc(1, sizeof(AmDevTape));
+        REQUIRE(tp_oom != NULL);
+        am_dev_tape_init(tp_oom);
+        REQUIRE(am_dev_tape_checkpoint(tp_oom, at) == AM_OK);
+
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        AmTapeReplayReport rep;
+        size_t orig_cap = at->frame.cap;
+        at->frame.cap = 1024U;
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        int rc = am_dev_tape_replay_reload(at, tp_oom, w3, l_w3, flags, &pe, &me, &rep);
+        if (rc == AM_STATUS_MEASURE_PENDING) rc = drive_measures(at, rc, &pe, &me);
+        at->frame.cap = orig_cap;
+        CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(rep.reload.mode, AM_RELOAD_MODE_RESET);
+        CHECK_EQ(rep.reload.was_full_reset, 1);
+        REQUIRE(am_app_commit(at, pe.pending_token) == AM_OK);
+
+        free(tp_oom);
+        am_app_destroy(at);
+        free(w2);
+        free(w3);
+    }
+
     free(tape);
     am_app_destroy(app);
     free(base);
     free(tgt);
     free(trap_mod);
-    puts("[PASS] Suite 7: AmDevTape checkpoint + record 10 events + replay + trap rollback");
+    puts("[PASS] Suite 7: AmDevTape checkpoint + record 10 events + replay + trap rollback + OOM fallback");
 }
 #else /* ALIEN_TOUCH_RELEASE */
 
