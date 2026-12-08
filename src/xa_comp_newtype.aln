@@ -732,16 +732,18 @@
 (def xa-nt-fn-plain-tps (fn st)
   (if (or (null st) (null (stringp fn))) nil (xa-nt-plain-tps (xa-sb-get-val (cat " ?gfntp:" fn) st) nil)))
 
-;; Canonical disjointness class of a mono code: `"*"` overlaps every class.
+;; Canonical disjointness class of a mono code: `"*"` overlaps every class (a nullable `"opt:..."` code included, as it
+;; holds `nil` and its base); the generic checker's `"tuple"` is a `vec`, and a singleton symbol keeps its own class,
+;; which `sym` contains (`xa-nt-cls-overlap-p`).
 (def xa-nt-code-cls-of (c)
   (cond
     ((equal c 1) "i")
     ((or (equal c 0) (null (stringp c))) "*")
     ((equal c "f64") "f")
-    ((xa-str-in c "int" "num" "number") "*")
+    ((or (xa-str-in c "int" "num" "number") (xa-typ-is-opt-p c)) "*")
     ((xa-str-in c "sym" "bool") "sym")
     ((xa-str-in c "list" "pair") "pair")
-    ((or (xa-str-in c "vec" "pvec") (xa-typ-is-struct-p c) (string-eq-at c 0 "tup:") (string-eq-at c 0 "vecn:")) "vec")
+    ((or (xa-str-in c "vec" "pvec" "tuple") (xa-typ-is-struct-p c) (string-eq-at c 0 "tup:") (string-eq-at c 0 "vecn:")) "vec")
     ((xa-typ-rec-code-p c) "map")
     (t c)))
 
@@ -771,12 +773,19 @@
     ((equal (car ms) self) (xa-nt-overlap (cdr ms) self cls st))
     ((equal (car ms) "nil") (if (xa-str-in cls "sym" "pair" "*") "nil" (xa-nt-overlap (cdr ms) self cls st)))
     (t (let ((mc (xa-nt-member-cls (car ms) st)))
-         (if (or (equal mc "*") (equal cls "*") (equal mc cls)) (car ms) (xa-nt-overlap (cdr ms) self cls st))))))
+         (if (xa-nt-cls-overlap-p mc cls) (car ms) (xa-nt-overlap (cdr ms) self cls st))))))
 
-;; Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible.
+;; True when disjointness classes `a` and `b` overlap: equal, either `"*"`, or `sym` beside a singleton symbol.
+(def xa-nt-cls-overlap-p (a b)
+  (or (equal a "*") (equal b "*") (equal a b)
+      (and (equal a "sym") (xa-sym-lit-p b)) (and (equal b "sym") (xa-sym-lit-p a))))
+
+;; Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible. A predicate that is
+;; `t` (`xa-mty-nt-test-all-p`: a record, tuple, length-indexed vector, `bool`, nullable, union or parametric base)
+;; tells nothing apart, so it overlaps every class and is admitted only against the newtype itself, like `(: x N)`.
 (def xa-nt-chk-pred-call (n targ st)
   (let* ((self (xa-nt-code n st))
-         (cls (xa-nt-member-cls self st))
+         (cls (if (xa-mty-nt-test-all-p (xa-nte-name-code n st)) "*" (xa-nt-member-cls self st)))
          (bad (if (equal targ 0) 0 (xa-nt-overlap (xa-nt-members targ) self cls st))))
     (if (null bad)
       t
