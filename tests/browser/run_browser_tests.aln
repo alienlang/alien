@@ -7,7 +7,8 @@
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
 ;;;   5. 5,000,000-trial (5.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (24-export Full w/ V8 Real-Web TTF HiDPI + 1920x1080@2x fractional-HiDPI scroll + interactive scroll-y>0 + 15-reload/20-scroll Wasm32 stability soak + Slim + <600 KiB Core) E2E in Node.js
+;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (24-export Full w/ V8 Real-Web TTF HiDPI + 1920x1080@2x fractional-HiDPI scroll + interactive scroll-y>0 + 15-reload/20-scroll Wasm32 stability soak + Slim + <600 KiB Core) E2E in Node.js,
+;;;      plus the web shell's proxy-race regressions (`tests/browser/test_browser_demo_race.mjs`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
@@ -146,7 +147,8 @@
                       "const coreBytes=fs.readFileSync(\"" tmp "/ab_core.wasm\");a(coreBytes.length<614400);"
                       "const cm=new WebAssembly.Module(coreBytes);a.strictEqual(WebAssembly.Module.imports(cm).length,0);"
                       "const ci=await WebAssembly.instantiate(cm,{});const ce=ci.exports;"
-                      "const cj=JSON.parse(TD.decode(cw(ce,ce.core_verify_cors_sri_json,\"v7\",2048)));a.strictEqual(cj.ok,true);a.strictEqual(cj.sri_verified,true);})();'"))
+                      "const cj=JSON.parse(TD.decode(cw(ce,ce.core_verify_cors_sri_json,\"v7\",2048)));a.strictEqual(cj.ok,true);a.strictEqual(cj.sri_verified,true);})();'"
+                      " && node tests/browser/test_browser_demo_race.mjs"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") 0)))
          (f6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin "
