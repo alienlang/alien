@@ -253,25 +253,60 @@
     ((s/contains (car xs) "/") (mlm-group-keys (cdr xs)))
     (t (cons (car xs) (mlm-group-keys (cdr xs))))))
 
-;; A script suite's structure: it has a suite-inputs table, every group of the table is used through
-;; (inputs-of "group"), and no tests/ml_mobile or lib/ml_mobile path is quoted outside the table, so a file
-;; only mentioned somewhere cannot pass as wired. Returns the failure count.
+;; The text with every ; comment removed (quoted strings, with backslash escapes, are kept as they are).
+(def- mlm-strip ((text str) (i i64) (n i64) (in-str bool) (acc (list str)) (from i64)) -> str
+  (cond
+    ((fx>= i n) (string-join (reverse (cons (sub text from n) acc)) ""))
+    (in-str
+     (let ((c (byte text i)))
+       (cond
+         ((fx= c 92) (mlm-strip text (fx+ i 2) n t acc from))
+         ((fx= c 34) (mlm-strip text (fx+ i 1) n nil acc from))
+         (t (mlm-strip text (fx+ i 1) n t acc from)))))
+    ((fx= (byte text i) 34) (mlm-strip text (fx+ i 1) n t acc from))
+    ((fx= (byte text i) 59)
+     (let ((nl (string-find text "\n" i)))
+       (if (fx< nl 0)
+         (string-join (reverse (cons (sub text from i) acc)) "")
+         (mlm-strip text nl n nil (cons (sub text from i) acc) nl))))
+    (t (mlm-strip text (fx+ i 1) n nil acc from))))
+
+;; The paths listed for group key in a suite-inputs table's strings (key, then its paths, then the next key).
+(def- mlm-group-paths ((xs (list str)) (key str) (in bool)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((not (s/contains (car xs) "/")) (mlm-group-paths (cdr xs) key (equal (car xs) key)))
+    (in (cons (car xs) (mlm-group-paths (cdr xs) key in)))
+    (t (mlm-group-paths (cdr xs) key in))))
+
+;; A script suite's structure: it has a suite-inputs table; every group is used in code (comments stripped)
+;; through (inputs-of "group"), or through (input-of "group") only when it lists exactly one file; and no
+;; tests/ml_mobile or lib/ml_mobile path is quoted outside the table, so a file merely mentioned somewhere
+;; cannot pass as wired. Returns the failure count.
 (def- mlm-script-structure ((root str) (script str)) -> i64 (!io !fs-ro)
   (let* ((text (read-file (sh/path-join root script)))
          (table (mlm-def-strings text "(def- suite-inputs"))
          (outside (mlm-without text "(def- suite-inputs"))
-         (stray (mlm-tree-paths (mlm-quoted outside 0 nil))))
+         (code (mlm-strip outside 0 (len outside) nil nil 0))
+         (stray (mlm-tree-paths (mlm-quoted code 0 nil))))
     (fx+ (if (null table) (mlm-fail (cat script ": no suite-inputs table")) 0)
-         (fx+ (mlm-unused-groups script outside (mlm-group-keys table))
+         (fx+ (mlm-unused-groups script code table (mlm-group-keys table))
               (mlm-missing-list stray nil (cat script ": quotes a test path outside suite-inputs: "))))))
 
-;; Count the groups never used through inputs-of, printing each.
-(def- mlm-unused-groups ((script str) (outside str) (keys (list str))) -> i64 !io
-  (cond
-    ((null keys) 0)
-    ((s/contains outside (cat "(inputs-of \"" (car keys) "\")")) (mlm-unused-groups script outside (cdr keys)))
-    (t (fx+ (mlm-fail (cat script ": input group '" (car keys) "' is never used"))
-            (mlm-unused-groups script outside (cdr keys))))))
+;; Count the groups that code never uses, or uses only through input-of while listing other than one file.
+(def- mlm-unused-groups ((script str) (code str) (table (list str)) (keys (list str))) -> i64 !io
+  (if (null keys)
+    0
+    (let* ((k (car keys))
+           (plural (s/contains code (cat "(inputs-of \"" k "\")")))
+           (single (s/contains code (cat "(input-of \"" k "\")")))
+           (n (len (mlm-group-paths table k nil)))
+           (here (cond
+                   ((and (not plural) (not single)) (mlm-fail (cat script ": input group '" k "' is never used")))
+                   ((and single (not plural) (not (fx= n 1)))
+                    (mlm-fail (cat script ": input group '" k "' is read by input-of but lists " (str n) " files")))
+                   (t 0))))
+      (fx+ here (mlm-unused-groups script code table (cdr keys))))))
 
 ;; Count the strings of `xs` absent from the list `ys`, printing each with `label`.
 (def- mlm-missing-list ((xs (list str)) (ys (list str)) (label str)) -> i64 !io
