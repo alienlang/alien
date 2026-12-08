@@ -68,6 +68,15 @@ static void emit_parity(void) {
 
     printf("BAD ooo=%d rst=%d cont=%d extra=%d\n", ab_ooo, ab_rst, ab_cont, ab_extra);
 
+    /* Chunk 0 larger than the reassembly buffer: the abort is atomic, so no frame field binds. */
+    AmAmbpStreamReader rf;
+    am_ambs_reader_init(&rf, dst, 64U);
+    am_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
+    int rc_oom = am_ambs_reader_feed(&rf, pkt, plen);
+    printf("OOM0 rc=%d st=%u ep=%u sq=%u tot=%u exp=%u rst=%u used=%u ops=%u comp=%u ab=%u\n",
+           rc_oom, rf.started, rf.view_epoch, rf.frame_seq, rf.total_chunks, rf.expected_idx,
+           rf.full_reset, rf.dst_used, rf.total_ops, rf.complete, rf.aborted);
+
     static const AmAotLineEntry entries[4] = {
         {1U, 0U,  0U, 4U, 10U},
         {1U, 32U, 0U, 8U, 14U},
@@ -140,11 +149,61 @@ static void check_aot_only_ios_host(void) {
     am_ios_host_destroy(host);
 }
 
+/* Every single-bit flip of every header byte of a valid 3-chunk frame fails closed (sticky abort with no
+ * bytes or ops kept, and a rejected chunk 0 binds no frame field), except the two fields AMBS v2 carries
+ * no redundancy for: dropping FULL_RESET on chunk 0 and a still-in-range op_count, which reassemble the
+ * same payload bytes. dst_used never passes dst_cap. */
+static void check_header_bitflips(void) {
+    static uint8_t dst[512];
+    static uint8_t payload[96];
+    static uint8_t pkt[3][96 + AM_AMBS_HDR_SIZE];
+    uint32_t plen[3];
+    for (uint32_t i = 0; i < 96U; ++i) payload[i] = (uint8_t)(i * 7U);
+    for (uint16_t c = 0; c < 3U; ++c) {
+        if (am_ambs_encode_chunk(9U, 77U, c, 3U, c == 0U, 5U, payload, 96U, pkt[c], sizeof(pkt[c]),
+                                 &plen[c]) != AM_OK) exit(30);
+    }
+    for (uint32_t c = 0; c < 3U; ++c) {
+        for (uint32_t byte = 0; byte < AM_AMBS_HDR_SIZE; ++byte) {
+            for (uint32_t bit = 0; bit < 8U; ++bit) {
+                AmAmbpStreamReader r;
+                if (am_ambs_reader_init(&r, dst, sizeof(dst)) != AM_OK) exit(31);
+                int last = AM_OK;
+                uint32_t abort_at = 3U;
+                for (uint32_t k = 0; k < 3U; ++k) {
+                    uint8_t tmp[96 + AM_AMBS_HDR_SIZE];
+                    memcpy(tmp, pkt[k], plen[k]);
+                    if (k == c) tmp[byte] ^= (uint8_t)(1U << bit);
+                    last = am_ambs_reader_feed(&r, tmp, plen[k]);
+                    if (r.dst_used > r.dst_cap) exit(32);
+                    if (last != AM_OK) {
+                        abort_at = k;
+                        break;
+                    }
+                }
+                if (last == AM_OK) {
+                    int benign = (c == 0U && byte == 6U && bit == 0U) || (byte >= 20U && byte < 24U);
+                    if (!benign || !am_ambs_reader_is_complete(&r) || r.dst_used != 288U) exit(33);
+                    for (uint32_t i = 0; i < 288U; ++i) {
+                        if (dst[i] != payload[i % 96U]) exit(33);
+                    }
+                    continue;
+                }
+                if (am_ambs_reader_is_complete(&r) || !am_ambs_reader_is_aborted(&r)) exit(33);
+                if (abort_at == 0U && (r.started != 0U || r.view_epoch != 0U || r.frame_seq != 0U ||
+                                       r.total_chunks != 0U || r.full_reset != 0U)) exit(34);
+                if (r.dst_used != 0U || r.total_ops != 0U) exit(35);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--parity") == 0) {
         emit_parity();
         return 0;
     }
+    check_header_bitflips();
     check_aot_only_ios_host();
     puts("[PASS] C11 am_ambp_stream + zero-VM AOT-only iOS reconciler turn");
     return 0;
