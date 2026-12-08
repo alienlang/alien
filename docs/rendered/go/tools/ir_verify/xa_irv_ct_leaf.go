@@ -311,9 +311,9 @@ func xclSet(st any, k int64, v int64) any {
 	return []any{i64VecSet(alAt(st, 0), k, v), alAt(st, 1)}
 }
 
-// Value of frame cell c (never written cells are public).
+// Value of frame cell c (never-written cells are secret fail-closed).
 func xclCget(st any, c int64) int64 {
-	return alNarrow[int64](alMapGetOr(alAt(st, 1), c, 1))
+	return alNarrow[int64](alMapGetOr(alAt(st, 1), c, 2))
 }
 
 // State with frame cell c set to v.
@@ -524,7 +524,7 @@ func xclLoad(st any, ea any, w int64, pubm bool) int64 {
 			}
 		}
 	} else if (k == 1) {
-		return xclNorm(xclCallJoin(st, mapKeys(alAt(st, 1)), 1))
+		return 2
 	} else if ((k == 2) || (k == 4) || alTruthy(pubm)) {
 		return 1
 	} else {
@@ -566,7 +566,8 @@ func xclCellV(v int64, o int64, lo int64, w int64) int64 {
 	}
 }
 
-// Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it.
+// Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+// already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
 func xclCstore(st any, c int64, ce int64, lo int64, end int64, v int64, strong bool) any {
 	if (c > ce) {
 		return st
@@ -574,19 +575,19 @@ func xclCstore(st any, c int64, ce int64, lo int64, end int64, v int64, strong b
 		o := xclCoff(c)
 		full := alAnd(strong, func() any { return ((o >= lo) && (alWrap((o + 4)) <= end)) })
 		cv := xclCellV(v, o, lo, alWrap((end - lo)))
-		return xclCstore(
-			xclCput(
-				st,
-				c,
-				func() any { if alTruthy(full) { return cv }; return xclJoin(xclCget(st, c), xclNorm(v)) }(),
-			),
-			alWrap((c + 1)),
-			ce,
-			lo,
-			end,
-			v,
-			strong,
-		)
+		nv := xclNorm(v)
+		st1 := func() any {
+			if alTruthy(full) {
+				return xclCput(st, c, cv)
+			} else if alHas(alAt(st, 1), c) {
+				return xclCput(st, c, xclJoin(xclCget(st, c), nv))
+			} else if (nv == 2) {
+				return xclCput(st, c, 2)
+			} else {
+				return st
+			}
+		}()
+		return xclCstore(st1, alWrap((c + 1)), ce, lo, end, v, strong)
 	}
 }
 
@@ -701,7 +702,8 @@ func xclFinish(st any, ins any, v int64, av any, errs any) any {
 	return alCons(xclCmpSlots(alHead(r), ins, fk), func() any { if (alTail(r) == nil) { return errs }; return alCons(alTail(r), errs) }())
 }
 
-// Value read through the load operand of ins (or `none` when it has none), with a secret-address error.
+// Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+// addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
 func xclMload(st any, ins any, pubm bool) struct{ Head int64; Tail any } {
 	mem := alAt(ins, 4)
 	if ((mem == nil) || (alAt(mem, 4) == 2)) {
@@ -710,8 +712,10 @@ func xclMload(st any, ins any, pubm bool) struct{ Head int64; Tail any } {
 		ea := xclEa(st, mem)
 		if (alAt(ea, 0) == 5) {
 			return struct{ Head int64; Tail any }{Head: 2, Tail: "secret-indexed memory access"}
+		} else if ((!alTruthy(pubm)) && (alAt(ea, 0) == 0) && (alWrap((alAt(ea, 2) + alAt(mem, 3))) > 0)) {
+			return struct{ Head int64; Tail any }{Head: 2, Tail: "stack load above the entry stack pointer"}
 		} else {
-			return struct{ Head int64; Tail any }{Head: xclLoad(st, ea, alAt(mem, 3), pubm), Tail: nil}
+			return struct{ Head int64; Tail any }{Head: func() any { if alTruthy(pubm) { return 1 }; return xclLoad(st, ea, alAt(mem, 3), pubm) }(), Tail: nil}
 		}
 	}
 }
@@ -859,9 +863,9 @@ func xclStep(st any, ins any, av any) any {
 	ml := xclMload(st, ins, pubm)
 	lv := alHead(ml)
 	err := alOr(
-		alTail(ml),
+		xclA64FrameErr(st, ins, av),
 		func() any {
-			return alOr(xclSaddrErr(st, ins), func() any { return xclA64FrameErr(st, ins, av) })
+			return alOr(alTail(ml), func() any { return xclSaddrErr(st, ins) })
 		},
 	)
 	e0 := func() any { if (err == nil) { return nil }; return []any{err} }()
@@ -1054,7 +1058,7 @@ func xclCcVerdict(cx any, i int64, ins any, st any, key int64) any {
 }
 
 // Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
-// AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+// Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
 func xclCondChk(cx any, i int64, ins any, st any, prev any) any {
 	fk := alAt(alGet(cx, "av"), 1)
 	key := func() any { if (alAt(ins, 1) == 3) { return fk }; return alHead(alAt(ins, 3)) }()
@@ -1064,8 +1068,18 @@ func xclCondChk(cx any, i int64, ins any, st any, prev any) any {
 		alTruthy(alAt(prev, 7)) &&
 		alTruthy(member(key, alAt(prev, 2))) &&
 		(alAt(alGet(cx, "pol"), 1) > 0) &&
-		((!(alEqual(alGet(cx, "arch"), "aarch64"))) ||
-			(alTruthy(member(alAt(ins, 9), []any{10, 11})) && (!(alHas(alGet(cx, "lead"), i))))) &&
+		alTruthy(func() any {
+			if alEqual(alGet(cx, "arch"), "aarch64") {
+				return alAnd(
+					member(alAt(ins, 9), []any{10, 11}),
+					func() any {
+						return (!(alHas(alGet(cx, "lead"), i)))
+					},
+				)
+			} else {
+				return alAnd(member(alAt(ins, 9), []any{5, 6}), func() any { return (!(alHas(alGet(cx, "lead"), i))) })
+			}
+		}()) &&
 		alTruthy(xclCcVerdict(cx, i, ins, st, key))) {
 		return alCons(alPut(cx, "vd", alPut(alGet(cx, "vd"), i, true)), true)
 	} else {
@@ -1819,7 +1833,7 @@ func xclVd(ins any) any {
 	return vecSet(ins, 7, true)
 }
 
-// Condition class of x86 condition code cc for compare refinement.
+// Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz).
 func xclX86Cls(cc int64) int64 {
 	if (cc == 2) {
 		return 1
@@ -1829,6 +1843,10 @@ func xclX86Cls(cc int64) int64 {
 		return 3
 	} else if (cc == 7) {
 		return 4
+	} else if (cc == 4) {
+		return 5
+	} else if (cc == 5) {
+		return 6
 	} else {
 		return 0
 	}
@@ -1956,7 +1974,7 @@ func xclX86Alu(code string, p0 int64, q int64, end int64, pf int64, rex int64, b
 				}
 			} else {
 				ins := func() any { if alTruthy(edst) { return xclEop(n, 0, mr, []any{ek}, w, true, true, []any{80}, xclAluSs(k, []any{gk}), nm) }; return xclEop(n, 0, mr, []any{ek}, w, true, nil, []any{gk, 80}, xclAluSs(k, []any{gk}), nm) }()
-				if (alTruthy(r3) && (k == 1) && (!(gk == ek))) {
+				if (alTruthy(r3) && (k == 1) && (w == 8) && (!(gk == ek))) {
 					return xclVd(ins)
 				} else {
 					return ins

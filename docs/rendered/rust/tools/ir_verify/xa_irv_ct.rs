@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2069,10 +2069,44 @@ pub fn xcb_rounds(c: XaiCfgMap, lbl: String, st: Val, n: i64) -> XaiCfgMap {
     }
 }
 
-/// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
-/// extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
-/// of inline-allocated objects, every other register public, rsp at offset 0.
-pub fn xcb_entry_state(avs: Vec<Val>) -> Val {
+/// True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers).
+pub fn xcb_fp_param_p(p: Val) -> bool {
+    let ty = (if (pairp(p) && pairp(tail(p))) { xav_air_type_str(nth(1, p)) } else { "unknown" });
+    ((ty == "f64") || (ty == "f32"))
+}
+
+/// Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+/// (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+pub fn xcb_bind_typed_args(regs: XctAmap, grs: Vec<Val>, frs: Vec<Val>, ps: Val, avs: Vec<Val>) -> XctAmap {
+    if avs.is_none() {
+        regs
+    } else if (pairp(ps) && al_truthy(&(xcb_fp_param_p(head(ps))))) {
+        if frs.is_none() {
+            regs
+        } else {
+            xcb_bind_typed_args(map_put(regs, head(frs), head(avs)), grs, tail(frs), tail(ps), tail(avs))
+        }
+    } else if grs.is_none() {
+        regs
+    } else {
+        xcb_bind_typed_args(map_put(regs, head(grs), head(avs)), tail(grs), frs, (if pairp(ps) { tail(ps) } else { None }), tail(avs))
+    }
+}
+
+/// True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count.
+pub fn xcb_mixed_overflow_p(ps: Val, nreg: i64, ng: i64, nf: i64) -> bool {
+    if ps.is_none() {
+        ((nf > 8) || ((nf > 0) && (ng > nreg)))
+    } else if al_truthy(&(xcb_fp_param_p(head(ps)))) {
+        xcb_mixed_overflow_p(tail(ps), nreg, ng, al_wrap((nf + 1)))
+    } else {
+        xcb_mixed_overflow_p(tail(ps), nreg, al_wrap((ng + 1)), nf)
+    }
+}
+
+/// Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+/// parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0.
+pub fn xcb_entry_state(avs: Vec<Val>, ps: Val) -> Val {
     let regs = xav_list_fold(
         (|acc: XctAmap, r: i64| -> XctAmap {
             map_put(acc, r, xct_pub())
@@ -2113,7 +2147,8 @@ pub fn xcb_entry_state(avs: Vec<Val>) -> Val {
         ]
     );
     let argr = vec![7, 6, 2, 1, 8, 9];
-    let regs2 = xcb_bind_arg_regs(regs, argr, avs);
+    let fpr = vec![16, 17, 18, 19, 20, 21, 22, 23];
+    let regs2 = xcb_bind_typed_args(regs, argr, fpr, ps, avs);
     vec![
         map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![None, None, None],
@@ -2186,6 +2221,8 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
         (None, (if rerr.is_none() { concat("MIR function not found: ", want) } else { rerr }), None)
     } else if ((!by_air.is_none()) && (!(xav_list_len(labels) == xav_list_len(lnames)))) {
         (None, concat("AIR-L/MIR function count mismatch (", xav_list_len(lnames).to_string(), " vs ", xav_list_len(labels).to_string(), "): cannot map ", want, " to its MIR label"), None)
+    } else if ((!f.is_none()) && al_truthy(&(xcb_mixed_overflow_p(nth(2, f), xcb_nreg(arch), 0, 0)))) {
+        (None, concat(want, ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), None)
     } else if (al_truthy(&(xav_list_any_p(
             (|i| -> bool {
                 (i >= xcb_nreg(arch))
@@ -2203,9 +2240,11 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
         (None, concat(want, ": secret parameter index out of range"), None)
     } else {
         let c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", HashMap::new()), arch));
+        let ps = (if f.is_none() { None } else { nth(2, f) });
         let (c1a, avs) = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None);
         let c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch));
-        let viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args((if (arch == "a64") { xca_entry_state(avs) } else { xcb_entry_state(avs) }), avs, 0, xcb_nreg(arch)), 0)).get("viol"));
+        let est = (if (arch == "a64") { xca_entry_state(avs, ps) } else { xcb_entry_state(avs, ps) });
+        let viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args(est, avs, 0, xcb_nreg(arch)), 0)).get("viol"));
         (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols)
     }
 }

@@ -723,6 +723,8 @@ pub fn xct_cls(kind: String, objrel: Val) -> i64 {
         } else {
             2
         }
+    } else if (objrel < 0) {
+        2
     } else if (objrel < xct_meta_end(kind)) {
         0
     } else {
@@ -750,6 +752,8 @@ pub fn xct_objrel(base: Val, disp: Val, idx_p: bool, idx_nn: bool) -> Val {
 pub fn xct_orel_w(objrel: Val, w: i64) -> Val {
     if (!numberp(objrel)) {
         objrel
+    } else if (objrel < 0) {
+        None
     } else if (((objrel < 16) && (al_wrap((objrel + w)) > 16)) ||
         ((objrel < 24) && (al_wrap((objrel + w)) > 24))) {
         vec![objrel]
@@ -761,14 +765,18 @@ pub fn xct_orel_w(objrel: Val, w: i64) -> Val {
 /// True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 pub fn xct_meta_load_p(c: XaiCfgMap, base: Val, objrel: Val) -> bool {
     if numberp(objrel) {
-        if (!xct_rs(base).is_none()) {
-            xav_list_all_p(
-                (|id: String| -> bool {
-                    let k = al_at(xct_rg_get(c, id), 3);
-                    (if al_truthy(&(xct_meta_kind_p(k))) { (objrel < xct_meta_end(k)) } else { None })
-                }),
-                map_keys(xct_rs(base))
-            )
+        if (objrel >= 0) {
+            if (!xct_rs(base).is_none()) {
+                xav_list_all_p(
+                    (|id: String| -> bool {
+                        let k = al_at(xct_rg_get(c, id), 3);
+                        (if al_truthy(&(xct_meta_kind_p(k))) { (objrel < xct_meta_end(k)) } else { None })
+                    }),
+                    map_keys(xct_rs(base))
+                )
+            } else {
+                None
+            }
         } else {
             None
         }

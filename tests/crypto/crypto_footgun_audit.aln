@@ -50,9 +50,12 @@
   (if (not (pairp x)) (and (symbolp x) (let ((n (name x))) (or (auth-name-p n) (member n secrets))))
     (let ((op (name (car x))))
       (or (and (symbolp (car x)) (not (equal op "token")) (auth-name-p op))
-          (and (member op '("sub" "slice" "car" "cdr" "at" "byte" "bytes-u32-at" "hex-encode"
-                            "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "base64url-nopad-encode" "compare"
-                            "string-compare" "bytes-compare"))
+          (and (member op '("sub" "slice" "car" "cdr" "at" "byte" "bytes-u32-at" "hex-encode" "hex-decode"
+                            "hex" "trim-ows" "first" "rest" "nth" "ascii-lower" "bytes-ascii-downcase" "string-downcase"
+                            "base64-encode" "base64-decode" "base64url-encode" "base64url-decode"
+                            "base64url-nopad-encode" "base64url-nopad-decode" "cat" "string-append" "bytes-concat"
+                            "list" "cons" "vec"
+                            "compare" "string-compare" "bytes-compare"))
                (auth-args-p (cdr x) secrets))))))
 ;; Preserve auth provenance across byte transformations regardless of the operand position.
 (def- auth-args-p ((xs any) (secrets (list str))) -> bool
@@ -213,9 +216,18 @@
              (t nil))))
     (t nil)))
 
+;; True when op is a non-constant-time equality, ordering, membership, or prefix/suffix comparator.
+(def- non-ct-cmp-op-p ((op str)) -> bool
+  (member op '("equal" "=" "eq" "!=" "fx!=" "string=" "string-equal" "bytes-equal" "bytes-eq" "fx="
+               "string-eq-at" "bytes-span-eq" "string-compare" "bytes-compare" "member" "assoc"
+               "starts-with" "ends-with")))
+
 ;; Detect known comparisons and unqualified legacy calls, rather than flagging bare field names.
 (def- form-rule ((p str) (fnm str) (x any) (security bool) (aliases Aliases)) -> (? str)
-  (let ((op (name (car x))))
+  (let* ((op0 (name (car x)))
+         (ho (and (or (equal op0 "funcall") (equal op0 "apply")) (pairp (cdr x)) (non-ct-cmp-op-p (name (arg x 1)))))
+         (op (if ho (name (arg x 1)) op0))
+         (cargs (if ho (cdr (cdr x)) (cdr x))))
     (cond
       ((and (equal op "make-verifyopts") (not (null (arg x 7)))
             (not (and (equal p "lib/x509_verify.aln")
@@ -225,10 +237,9 @@
             (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg x 11) 'insecure)))) "tls-default")
       ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
             (not (equal x '(insecure (equal verify-opt "true"))))) "tls-default")
-      ((and (member op '("equal" "=" "eq" "string=" "string-equal" "bytes-equal" "bytes-eq" "fx="
-                         "string-eq-at" "string-compare" "bytes-compare"))
-            (or (and (not (equal op "fx=")) (compare-helper-p p fnm))
-                (auth-args-p (cdr x) (aliases-auth aliases)))
+      ((and (non-ct-cmp-op-p op)
+            (or (and (not (equal op "fx=")) (not (equal op "fx!=")) (compare-helper-p p fnm))
+                (auth-args-p cargs (aliases-auth aliases)))
             (not (public-comparison-p p fnm x))) "non-ct-compare")
       ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
             ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
@@ -356,6 +367,15 @@
          (equal (scan "lib/x509_verify.aln" "(make-verifyopts time nil nil nil 10 1024 t)") "<top>: sha1-default (make-verifyopts)")
          (equal (scan "lib/noise_core.aln" "(def leak () (read-file path))") "pure-module-effect")
          (equal (scan auth "(def broken (") "reader-error")
+         (equal (scan auth "(bytes-span-eq hmac-tag 0 got)") "<top>: non-ct-compare (bytes-span-eq)")
+         (equal (scan auth "(!= expected-mac got)") "<top>: non-ct-compare (!=)")
+         (equal (scan auth "(member got (list hmac-tag))") "<top>: non-ct-compare (member)")
+         (equal (scan auth "(starts-with hmac-tag got)") "<top>: non-ct-compare (starts-with)")
+         (equal (scan auth "(funcall equal got (hmac-sha256 k m))") "<top>: non-ct-compare (funcall)")
+         (equal (scan auth "(apply equal (list got (hmac-sha256 k m)))") "<top>: non-ct-compare (apply)")
+         (equal (scan auth "(equal (hex-decode got) auth-tag)") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal (bytes-ascii-downcase got) (bytes-ascii-downcase auth-tag))") "<top>: non-ct-compare (equal)")
+         (equal (scan auth "(equal (cat \"Bearer \" token) hdr)") "<top>: non-ct-compare (equal)")
          (null (scan auth "; (equal x hmac-tag) /proc/sys/kernel/random/uuid\n(def verify (tag) (ct-eq tag (hmac-sha256 k m)))"))
          (null (scan auth "(def new-token () (hex (sys-random-bytes 32)))\n(equal alg \"HS256\")\n(= (len token) 32)"))
          (null (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"false\"))")))))

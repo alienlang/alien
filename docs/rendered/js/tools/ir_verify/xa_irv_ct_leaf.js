@@ -199,10 +199,10 @@ function xclSet(st, k, v) {
   return [i64VecSet(al_at(st, 0n), k, v), al_at(st, 1n)];
 }
 
-/** Value of frame cell c (never written cells are public). */
+/** Value of frame cell c (never-written cells are secret fail-closed). */
 /** @param {bigint} c @returns {bigint} */
 function xclCget(st, c) {
-  return al_map_get_or(al_at(st, 1n), c, 1n);
+  return al_map_get_or(al_at(st, 1n), c, 2n);
 }
 
 /** State with frame cell c set to v. */
@@ -408,7 +408,7 @@ function xclLoad(st, ea, w, pubm) {
       }
     }
   } else if ((k === 1n)) {
-    return xclNorm(xclCallJoin(st, mapKeys(al_at(st, 1n)), 1n));
+    return 2n;
   } else if (((k === 2n) || (k === 4n) || al_truthy(pubm))) {
     return 1n;
   } else {
@@ -453,7 +453,10 @@ function xclCellV(v, o, lo, w) {
   }
 }
 
-/** Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it. */
+/**
+ * Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+ * already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
+ */
 /** @param {bigint} c @param {bigint} ce @param {bigint} lo @param {bigint} end @param {bigint} v @param {boolean} strong */
 function xclCstore(st, c, ce, lo, end, v, strong) {
   if ((c > ce)) {
@@ -462,7 +465,9 @@ function xclCstore(st, c, ce, lo, end, v, strong) {
     const o = xclCoff(c);
     const full = (al_truthy(strong) ? (al_bool((o >= lo)) && al_bool((al_wrap((o + 4n)) <= end))) : null);
     const cv = xclCellV(v, o, lo, al_wrap((end - lo)));
-    return xclCstore(xclCput(st, c, (al_truthy(full) ? cv : xclJoin(xclCget(st, c), xclNorm(v)))), al_wrap((c + 1n)), ce, lo, end, v, strong);
+    const nv = xclNorm(v);
+    const st1 = (al_truthy(full) ? xclCput(st, c, cv) : ((al_at(st, 1n)).has(c) ? xclCput(st, c, xclJoin(xclCget(st, c), nv)) : ((nv === 2n) ? xclCput(st, c, 2n) : st)));
+    return xclCstore(st1, al_wrap((c + 1n)), ce, lo, end, v, strong);
   }
 }
 
@@ -579,7 +584,10 @@ function xclFinish(st, ins, v, av, errs) {
   return cons(xclCmpSlots(head(r), ins, fk), ((tail(r) === null) ? errs : cons(tail(r), errs)));
 }
 
-/** Value read through the load operand of ins (or `none` when it has none), with a secret-address error. */
+/**
+ * Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+ * addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
+ */
 /** @param {boolean} pubm @returns {[bigint, unknown]} */
 function xclMload(st, ins, pubm) {
   const mem = al_at(ins, 4n);
@@ -589,8 +597,12 @@ function xclMload(st, ins, pubm) {
     const ea = xclEa(st, mem);
     if ((al_at(ea, 0n) === 5n)) {
       return cons(2n, "secret-indexed memory access");
+    } else if (((!al_truthy(pubm)) &&
+      (al_at(ea, 0n) === 0n) &&
+      (al_wrap((al_at(ea, 2n) + al_at(mem, 3n))) > 0n))) {
+      return cons(2n, "stack load above the entry stack pointer");
     } else {
-      return cons(xclLoad(st, ea, al_at(mem, 3n), pubm), null);
+      return cons((al_truthy(pubm) ? 1n : xclLoad(st, ea, al_at(mem, 3n), pubm)), null);
     }
   }
 }
@@ -716,7 +728,7 @@ function xclStep(st, ins, av) {
   const pubm = al_at(av, 3n);
   const ml = xclMload(st, ins, pubm);
   const lv = head(ml);
-  const err = al_or(tail(ml), () => al_or(xclSaddrErr(st, ins), () => xclA64FrameErr(st, ins, av)));
+  const err = al_or(xclA64FrameErr(st, ins, av), () => al_or(tail(ml), () => xclSaddrErr(st, ins)));
   const e0 = ((err === null) ? null : [err]);
   const sv = xclJkeys(st, al_at(ins, 3n), ((lv === -1n) ? -1n : lv));
   const gv = ((sv === -1n) ? 1n : sv);
@@ -883,7 +895,7 @@ function xclCcVerdict(cx, i, ins, st, key) {
 
 /**
  * Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
- * AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+ * Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
  */
 /** @param {bigint} i */
 function xclCondChk(cx, i, ins, st, prev) {
@@ -895,8 +907,19 @@ function xclCondChk(cx, i, ins, st, prev) {
     al_truthy(al_at(prev, 7n)) &&
     al_truthy(member(key, al_at(prev, 2n))) &&
     (al_at((cx.get("pol") ?? null), 1n) > 0n) &&
-    ((!(al_equal((cx.get("arch") ?? null), "aarch64"))) ||
-      (al_truthy(member(al_at(ins, 9n), [10n, 11n])) && (!(cx.get("lead") ?? null).has(i)))) &&
+    al_truthy((
+      al_equal((cx.get("arch") ?? null), "aarch64")
+        ? (
+          al_truthy(member(al_at(ins, 9n), [10n, 11n]))
+            ? al_bool((!(cx.get("lead") ?? null).has(i)))
+            : null
+        )
+        : (
+          al_truthy(member(al_at(ins, 9n), [5n, 6n]))
+            ? al_bool((!(cx.get("lead") ?? null).has(i)))
+            : null
+        )
+    )) &&
     al_truthy(xclCcVerdict(cx, i, ins, st, key)))) {
     return cons(mapPut(cx, "vd", mapPut((cx.get("vd") ?? null), i, true)), true);
   } else {
@@ -1577,7 +1600,7 @@ function xclVd(ins) {
   return vecSet(ins, 7n, true);
 }
 
-/** Condition class of x86 condition code cc for compare refinement. */
+/** Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz). */
 /** @param {bigint} cc @returns {bigint} */
 function xclX86Cls(cc) {
   if ((cc === 2n)) {
@@ -1588,6 +1611,10 @@ function xclX86Cls(cc) {
     return 3n;
   } else if ((cc === 7n)) {
     return 4n;
+  } else if ((cc === 4n)) {
+    return 5n;
+  } else if ((cc === 5n)) {
+    return 6n;
   } else {
     return 0n;
   }
@@ -1701,7 +1728,7 @@ function xclX86Alu(code, p0, q, end, pf, rex, b) {
             ? xclEop(n, 0n, mr, [ek], w, true, true, [80n], xclAluSs(k, [gk]), nm)
             : xclEop(n, 0n, mr, [ek], w, true, null, [gk, 80n], xclAluSs(k, [gk]), nm)
         );
-        if ((al_truthy(r3) && (k === 1n) && (!(gk === ek)))) {
+        if ((al_truthy(r3) && (k === 1n) && (w === 8n) && (!(gk === ek)))) {
           return xclVd(ins);
         } else {
           return ins;
