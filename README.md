@@ -1050,22 +1050,22 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
-  - **147 us** full-fidelity 720p page render (**6,803 FPS**: **1.51x** C11 `-O3`, **1.90x** Rust `-O3`, **8.99x** Bun JSC, **11.0x** Node V8)
-  - **12 us** dirty-tile repaint (**2.50x-17.8x** faster)
-  - **278 us** cold `.amlb` v2 first frame (**5.92x** faster than HTML5+CSS4)
-  - **28.0x** faster AML parse+audit (`51 us`) and **46 us** 2D Grid layout
-  - **3.36 ms** live QUIC HTTP/3 fetch-to-pixel
+  - **124 us** full-fidelity 720p page render (**8,065 FPS**: **1.79x** C11 `-O3`, **2.25x** Rust `-O3`, **10.7x** Bun JSC, **13.1x** Node V8)
+  - **11 us** dirty-tile repaint (ties C11/Rust flat `11 us`; **2.73x-19.4x** faster than full-fidelity C11/Rust/Bun/Node)
+  - **207 us** cold `.amlb` v2 first frame (**6.96x** faster than HTML5+CSS4)
+  - **33.5x** faster AML parse+audit (`39 us`) and **37 us** 2D Grid layout
+  - **3.29 ms** live QUIC HTTP/3 fetch-to-pixel
   - **32 us** hardware-isolated 20-domain multi-tab recycling (**3.88x-15.9x** faster than Bun, C `fork`, Rust, and Node)
-  - Compiled Legacy JS (`250 ns` `JBC`) and sandboxed `AMLV1` (`155 ns`) both beating Node V8 & Bun JSC
+  - Compiled Legacy JS (`155 ns` `JBC`) and sandboxed `AMLV1` (`147 ns`) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
 - **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
   - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, `margin: 0 auto`, shadows, gradients, `opacity`) + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) that gracefully ignores unknown tags, CSS, and unsupported syntax while enforcing strict security boundaries.
   - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **261** public Lean 4.36.0 `0 sorry` theorems (`18` extracted from `verify_sec.aln` + `243` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **366** security assertions
-  - **3.0M** fuzz trials
-  - **30-page** offline corpus
+  - **412** security assertions
+  - **3.5M** fuzz trials
+  - **32-page** offline corpus
   - **16** E2E gates
   - [Live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and **`566 KiB`** (`228 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 

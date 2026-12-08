@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 30-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 32-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -12,8 +12,9 @@
 ;;;  18. CSP Level 3 + DownloadLedger Quarantine Page (multi-policy intersection + ELF/exe blocked)
 ;;;  19. Origin-Partitioned Storage + ALST1 Snapshot + AlienOS VFS Confinement Page
 ;;;  20. Multi-Tab BrowserShell Workspace w/ Isolated Crash Recovery & Chrome+Viewport PNG Composite
-;;;  21..30. V8 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
-;;;          messy modern ES2024/custom-elements, tech docs, RTL+CJK+Latin-1, 50+ link news edition, forms+a11y, dark FX)
+;;;  21..32. V8/V8.1 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
+;;;          messy modern ES2024/custom-elements, tech docs, RTL+CJK+Latin-1, 50+ link news edition, forms+a11y, dark FX,
+;;;          HN-style dense 40-item table list, Wikipedia-style multi-section article w/ infobox + 30+ CSS rules)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -223,7 +224,8 @@
          (p (check ok10 "10-positioned-z-index-modal-hit-and-paint" p))
          (p (run-v6-corpus-pages p orig vp lims))
          (p (run-v8-corpus-21-25 p lims))
-         (p (run-v8-corpus-26-30 p lims)))
+         (p (run-v8-corpus-26-30 p lims))
+         (p (run-v81-corpus-31-32 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -539,4 +541,112 @@
          (r30 (v8-corpus-run "https://dark.alien.dev/fx" h30 t lims))
          (ok30 (and (cdr r30) (boxes-have-text? (we/webpage-boxes (car r30)) 0 (len (we/webpage-boxes (car r30))) "Dark Mode FX")))
          (p (check ok30 "30-dark-mode-opacity-shadow-radius-rgba" p)))
+    p))
+
+;; Build 40 Hacker-News-style dense table rows with inline story link, score, and comments link.
+(def- build-hn-rows ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "<tr class=\"athing\"><td class=\"rank\">"))
+           ((s2 !strbuf) (strbuf-push-str! s1 (str i)))
+           ((s3 !strbuf) (strbuf-push-str! s2 ".</td><td class=\"title\"><a href=\"https://news.alien.dev/story/"))
+           ((s4 !strbuf) (strbuf-push-str! s3 (str i)))
+           ((s5 !strbuf) (strbuf-push-str! s4 "\">Show Alien: Verified Engine Item #"))
+           ((s6 !strbuf) (strbuf-push-str! s5 (str i)))
+           ((s7 !strbuf) (strbuf-push-str! s6 "</a> <span class=\"site\">(alien.dev)</span></td></tr><tr class=\"sub\"><td></td><td><span class=\"score\">"))
+           ((s8 !strbuf) (strbuf-push-str! s7 (str (+ 50 (* i 7)))))
+           ((s9 !strbuf) (strbuf-push-str! s8 " points</span> by <b>user"))
+           ((s10 !strbuf) (strbuf-push-str! s9 (str i)))
+           ((s11 !strbuf) (strbuf-push-str! s10 "</b> | <a href=\"/item?id="))
+           ((s12 !strbuf) (strbuf-push-str! s11 (str (+ 40000 i))))
+           ((s13 !strbuf) (strbuf-push-str! s12 "\">"))
+           ((s14 !strbuf) (strbuf-push-str! s13 (str (+ 10 (* i 3)))))
+           ((s15 !strbuf) (strbuf-push-str! s14 " comments</a></td></tr>")))
+      (build-hn-rows (+ i 1) n s15))))
+
+;; Find the first WebBox with a non-empty href and return its center (x . y), or (-1 . -1).
+(def- first-link-center ((bs (vec we/WebBox)) (i i64) (n i64)) -> (pair i64 i64)
+  (cond
+    ((>= i n) (cons -1 -1))
+    ((not (equal (we/webbox-href (at bs i)) ""))
+     (let ((b (at bs i))) (cons (+ (we/webbox-x b) (/ (we/webbox-w b) 2)) (+ (we/webbox-y b) (/ (we/webbox-h b) 2)))))
+    (t (first-link-center bs (+ i 1) n))))
+
+;; V8.1 real-world stress corpus pages 31..32 (HN dense table list + Wikipedia multi-section article w/ 30+ CSS rules).
+(def- run-v81-corpus-31-32 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 31. Hacker-News-style dense <table> + 40-item inline link/score/comment list
+         (h31 (cat "<!doctype html><html><head><title>Alien News</title><style>"
+                   "body{background:#f6f6ef;color:#000;font-family:sans-serif;margin:0;padding:8px}"
+                   ".hdr{background:#ff6600;padding:4px 8px;color:#000;font-weight:bold}"
+                   "table{width:100%}.rank{color:#828282;padding-right:6px}.title a{color:#000}"
+                   ".site{color:#828282;font-size:12px}.sub{color:#828282;font-size:11px}.score{color:#444}"
+                   "</style></head><body><div class=\"hdr\">Alien News | new | past | comments | ask | show</div>"
+                   "<table>" (build-hn-rows 1 41 (strbuf-new 8192)) "</table></body></html>"))
+         (r31 (v8-corpus-run "https://news.alien.dev/" h31 nil lims))
+         (pg31 (car r31))
+         (bs31 (we/webpage-boxes pg31))
+         (lp31 (first-link-center bs31 0 (len bs31)))
+         (hv31 (we/web-hover-url pg31 (car lp31) (cdr lp31) 0))
+         (ok31 (and (cdr r31)
+                    (equal (we/webpage-title pg31) "Alien News")
+                    (>= (boxes-link-count bs31 0 (len bs31) 0) 40)
+                    (<= (len bs31) 4096)
+                    (cdr hv31)
+                    (not (equal (car hv31) ""))))
+         (p (check ok31 "31-hn-dense-table-40-items-links-hover" p0))
+
+         ;; 32. Wikipedia-style multi-section article w/ infobox table, <pre><code>, inline <b>/<a>/<code>, <hr>, <img> alt, 32 CSS rules
+         (wiki-css (cat "body{background:#fff;color:#202122;margin:0;padding:16px}"
+                        "h1{font-size:28px;color:#000;margin-bottom:8px}"
+                        "h2{font-size:22px;color:#111;margin-top:16px}"
+                        "h3{font-size:17px;color:#222;margin-top:12px}"
+                        "p{line-height:1.5;margin:8px 0}"
+                        "a{color:#0645ad}a:visited{color:#0b0080}"
+                        "code{background:#f8f9fa;color:#111;padding:2px 4px}"
+                        "pre{background:#f8f9fa;border:1px solid #eaecf0;padding:10px}"
+                        "hr{border:1px solid #a2a9b1;margin:12px 0}"
+                        "table.infobox{background:#f8f9fa;border:1px solid #a2a9b1;padding:6px}"
+                        ".infobox th{background:#eaecf0;padding:4px}.infobox td{padding:4px}"
+                        ".toc{background:#f8f9fa;border:1px solid #a2a9b1;padding:8px}"
+                        ".toc-title{font-weight:bold;color:#000}.lead{font-size:15px}"
+                        ".note{background:#eef4ff;padding:8px;border-radius:4px}"
+                        ".warn{background:#fff3cd;padding:8px}.sec-1{margin:8px 0}"
+                        ".sec-2{margin:8px 0}.sec-3{margin:8px 0}.sec-4{margin:8px 0}"
+                        ".ref-list{font-size:13px;color:#54595d}.badge{background:#eaf3ff;color:#0645ad;padding:2px 6px}"
+                        ".meta{color:#54595d;font-size:12px}.caption{color:#54595d;font-size:12px}"
+                        ".mono{font-family:monospace}.bold{font-weight:bold}.muted{color:#72777d}"
+                        ".box{padding:6px}.card{background:#f8f9fa;padding:8px;border-radius:6px}"
+                        ".footer{margin-top:20px;color:#54595d;font-size:12px}"))
+         (h32 (cat "<!doctype html><html><head><title>Alien (programming language) - Encyclopedia</title><style>"
+                   wiki-css "</style></head><body><h1>Alien (programming language)</h1>"
+                   "<p class=\"lead\"><b>Alien</b> is a self-hosted, zero-dependency <a href=\"/wiki/Compiler\">compiled language</a> with formal <code>Lean 4</code> verification.</p>"
+                   "<table class=\"infobox\"><tr><th colspan=\"2\">Alien</th></tr>"
+                   "<tr><td><b>Paradigm</b></td><td>Functional, Systems</td></tr>"
+                   "<tr><td><b>Backends</b></td><td><code>x86-64</code>, <code>AArch64</code>, <code>Wasm32</code></td></tr>"
+                   "<tr><td><b>Website</b></td><td><a href=\"https://alien.dev\">alien.dev</a></td></tr></table>"
+                   "<img src=\"/static/arch.png\" alt=\"Alien Compiler Pipeline Diagram\">"
+                   "<div class=\"toc\"><div class=\"toc-title\">Contents</div><ul>"
+                   "<li><a href=\"#arch\">1 Architecture</a></li><li><a href=\"#ir\">2 AIR IR</a></li>"
+                   "<li><a href=\"#browser\">3 AlienBrowser</a></li></ul></div><hr>"
+                   "<div class=\"sec-1\"><h2>Architecture</h2><p>The compiler lowers S-expressions through <b>AIR-H</b> and <b>AIR-L</b> into direct machine code.</p>"
+                   "<pre><code>(def fib ((n i64)) -> i64 (if (&lt; n 2) n (+ (fib (- n 1)) (fib (- n 2)))))</code></pre></div><hr>"
+                   "<div class=\"sec-2\"><h2>AIR IR</h2><h3>Register Allocation</h3>"
+                   "<p>GC roots follow rules <code>R1..R4</code> and <code>P1</code> across every safepoint.</p>"
+                   "<pre><code>(with-arena (let ((buf (u8-vec-make 1024 0))) (u8-vec-len buf)))</code></pre></div><hr>"
+                   "<div class=\"sec-3\"><h2>AlienBrowser</h2><p>Renders <b>AML</b> and forgiving <b>HTML5/CSS/JS</b> with <a href=\"/wiki/Security\">zero ambient authority</a>.</p></div>"
+                   "<div class=\"footer\">Categories: <a href=\"/wiki/Cat:Compilers\">Compilers</a> | <a href=\"/wiki/Cat:Browsers\">Browsers</a></div></body></html>"))
+         (r32 (v8-corpus-run "https://en.wiki.alien.dev/wiki/Alien" h32 nil lims))
+         (pg32 (car r32))
+         (bs32 (we/webpage-boxes pg32))
+         (lp32 (first-link-center bs32 0 (len bs32)))
+         (hv32 (we/web-hover-url pg32 (car lp32) (cdr lp32) 0))
+         (ok32 (and (cdr r32)
+                    (equal (we/webpage-title pg32) "Alien (programming language) - Encyclopedia")
+                    (boxes-have-text? bs32 0 (len bs32) "Architecture")
+                    (boxes-have-text? bs32 0 (len bs32) "AIR IR")
+                    (>= (boxes-link-count bs32 0 (len bs32) 0) 6)
+                    (<= (len bs32) 4096)
+                    (cdr hv32)
+                    (not (equal (car hv32) ""))))
+         (p (check ok32 "32-wikipedia-multisection-infobox-code-32css-rules" p)))
     p))

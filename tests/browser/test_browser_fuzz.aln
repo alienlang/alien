@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 3,000,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 3,500,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -12,9 +12,14 @@
 ;;;   - 500,000 V7 trials: CORS/CORP, W3C SRI strongest-algo, Zstd/Gzip/Deflate decode budgets, JBC closed-form!
 ;;;   - 500,000 V8 trials: forgiving HTML/entities/CSS, web-load-page/hover, DevTools JSON, Wasm byte-slice OOB,
 ;;;     and bounded JSON.parse deep-nesting bombs!
+;;;   - 500,000 V8.1 deep-hardening trials: forgiving HTML5/entities/grid/i64-coord extremes, paint_fx extreme
+;;;     blur/radius/alpha/clip/gradient, devtools control-char JSON escaping, wasm_plugin v2 hostile sections/imports/fuel,
+;;;     and touch_bridge v2 deep NK-GRID/VK-STR-ID/OOB action dispatch!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
+(import raster :as r)
+(import json :as json)
 (import browser.verify_sec :as vs)
 (import browser.limits :as lim)
 (import browser.sec_url :as u)
@@ -42,8 +47,10 @@
 (import browser.text_engine :as te)
 (import browser.browser_shell :as sh)
 (import browser.web_engine :as we)
+(import browser.paint_fx :as pfx)
 (import browser.devtools :as dt)
 (import browser.wasm_plugin :as wp)
+(import browser.touch_bridge :as tb)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
 (def lcg-next ((st i64)) -> i64
@@ -625,11 +632,215 @@
         (fuzz-v8-loop (fx+ i 1) n r2 seed-pg seed-wasm seed-html seed-css lims)
         (cons (+ i 1) r2)))))
 
+;; Pack a list of byte values into a string for compact hostile Wasm fixtures.
+(def- pack-bytes ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (pack-bytes (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Build a deeply nested unclosed-tag HTML bomb of depth d.
+(def- html-unclosed-bomb ((d i64) (acc str)) -> str
+  (if (<= d 0) acc (html-unclosed-bomb (- d 1) (cat "<div><span>" acc))))
+
+;; Build a nested NK-GRID AML node tree of depth d for touch_bridge fuzzing.
+(def- deep-grid-node ((d i64) (cols i64) (vk i64)) -> ast/AmlNode
+  (if (<= d 0)
+    (ast/make-amlnode (ast/NK-TEXT) 0 0 65535 "cell" 0 0 nil nil)
+    (let ((kid (deep-grid-node (- d 1) cols vk)))
+      (ast/make-amlnode (ast/NK-GRID) 0 0 65535 "" 0 0
+        (list (ast/make-amlprop (ast/PK-COLS-SPEC) vk cols "repeat(3,1fr)"))
+        (list kid kid)))))
+
+;; Arm 0 of Phase 11: forgiving HTML5, bogus entities, adversarial CSS Grid specs, and extreme hover/click coords.
+(def- fuzz-v81-arm0 ((i i64) (r1 i64) (r2 i64) (seed-pg we/WebPage) (deep-html str)
+                     (lims lim/BrowserLimits)) -> bool
+  (let* ((ent-s (cond
+                  ((fx= (fxmod r1 4) 0) (mutate-str "&#999999999;&#xFFFFFFFF;&#0;&#x110000;" r2))
+                  ((fx= (fxmod r1 4) 1) (mutate-str "&amp;&#x7FFFFFFF;&notanentity;&#-1;" r2))
+                  ((fx= (fxmod r1 4) 2) "&#999999999; &#xFFFFFFFF; &#0;")
+                  (t (mutate-str "a&lt;b&#x10FFFF;c&#2147483647;d" r2))))
+         (dec (lh/legacy-decode-entities ent-s))
+         (gspec (cond
+                  ((fx= (fxmod r2 4) 0) "repeat(999999, 1fr)")
+                  ((fx= (fxmod r2 4) 1) "calc(100% - 20px) repeat(99999, 10px)")
+                  ((fx= (fxmod r2 4) 2) ", , ,")
+                  (t (mutate-str "repeat(999999, 1fr) calc(50% + 1fr)" r1))))
+         (gt (css/css-grid-template gspec))
+         (ex-x (cond
+                 ((fx= (fxmod r1 5) 0) -999999999)
+                 ((fx= (fxmod r1 5) 1) 1152921504606846975)
+                 ((fx= (fxmod r1 5) 2) -1152921504606846976)
+                 ((fx= (fxmod r1 5) 3) 0)
+                 (t (fx- (fxmod r2 4000) 2000))))
+         (ex-y (cond
+                 ((fx= (fxmod r2 5) 0) -999999999)
+                 ((fx= (fxmod r2 5) 1) 1152921504606000000)
+                 ((fx= (fxmod r2 5) 2) -1152921504606000000)
+                 (t (fx- (fxmod r1 4000) 2000))))
+         (hv (we/web-hover-url seed-pg ex-x ex-y (if (fx= (fxmod r1 3) 0) -50000 (fxmod r2 50000))))
+         (ck-ok (if (fx= (fxmod i 25) 0)
+                  (let ((cr (we/web-click-page seed-pg ex-x ex-y 0 nil nil nil nil nil nil lims)))
+                    (not (null (at cr 0))))
+                  t))
+         (pg-ok (if (fx= (fxmod i 125) 0)
+                  (let* ((h (cond
+                              ((fx= (fxmod r1 3) 0) deep-html)
+                              ((fx= (fxmod r1 3) 1) "<html><head><style>.a{color:red</head><body><script>let x=1;<h1>Unclosed")
+                              (t (cat "<div data-huge=\"" deep-html "\"><p>Ok</p>"))))
+                         (ld (lh/legacy-parse-html-forgiving h lims))
+                         (pg (we/web-load-page "https://v81.alien.dev/" h 640 360 nil nil nil nil nil nil nil lims)))
+                    (and (not (null ld)) (fx<= (len (we/webpage-boxes pg)) 4096)))
+                  t)))
+    (and (fx<= (len dec) (fx+ (len ent-s) 64))
+         (fx>= (car gt) 0) (fx<= (car gt) 64)
+         (>= (len (car hv)) 0)
+         ck-ok pg-ok)))
+
+;; Arm 1 of Phase 11: paint_fx extreme blur/rounded-rect/alpha/clip/gradient stress.
+(def- fuzz-v81-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((w 24) (h 16)
+         (mode (fxmod r1 4))
+         (cx0 (cond ((fx= (fxmod r2 4) 0) -50) ((fx= (fxmod r2 4) 1) 50) (t 0)))
+         (cy0 (if (fx= (fxmod (fxshr r2 2) 2) 0) -20 0))
+         (cx1 (cond ((fx= (fxmod (fxshr r2 3) 4) 0) -10) ((fx= (fxmod (fxshr r2 3) 4) 1) 9999) (t w)))
+         (cy1 (if (fx= (fxmod (fxshr r2 5) 2) 0) 9999 h))
+         (clip (r/make-cliprect cx0 cy0 cx1 cy1))
+         ((b0 !u8-vec) (u8-vec-make (* w h 4) 0))
+         ((b1 !u8-vec)
+           (cond
+             ((fx= mode 0)
+              (let ((blur (cond ((fx= (fxmod r2 3) 0) -5) ((fx= (fxmod r2 3) 1) 0) (t 99999)))
+                    (rad (cond ((fx= (fxmod (fxshr r1 2) 3) 0) -10) ((fx= (fxmod (fxshr r1 2) 3) 1) 0) (t 99999)))
+                    (a (cond ((fx= (fxmod (fxshr r1 4) 3) 0) 0) ((fx= (fxmod (fxshr r1 4) 3) 1) 255) (t 128))))
+                (pfx/paint-box-shadow! b0 w h clip 2 2 22 6 rad -4 4 blur -50 (fxor 305419776 a))))
+             ((fx= mode 1)
+              (let ((x1 (cond ((fx= (fxmod r2 3) 0) 3) ((fx= (fxmod r2 3) 1) 24) (t 2)))
+                    (y1 (cond ((fx= (fxmod (fxshr r2 2) 3) 0) 3) ((fx= (fxmod (fxshr r2 2) 3) 1) 6) (t 2)))
+                    (rad (cond ((fx= (fxmod (fxshr r1 2) 3) 0) -5) ((fx= (fxmod (fxshr r1 2) 3) 1) 0) (t 99999))))
+                (pfx/paint-rounded-rect-aa! b0 w h clip 2 2 x1 y1 rad 1484259327 3874354175)))
+             ((fx= mode 2)
+              (let ((op (cond ((fx= (fxmod r2 4) 0) 0) ((fx= (fxmod r2 4) 1) 255) ((fx= (fxmod r2 4) 2) -1) (t 999))))
+                (pfx/paint-alpha-rect! b0 w h clip -5 -5 30 20 1484259327 op)))
+             (t
+              (let ((gx0 (if (fx= (fxmod r2 3) 0) 20 0))
+                    (gx1 (if (fx= (fxmod r2 3) 1) 0 1))
+                    (gy1 (if (fx= (fxmod (fxshr r2 2) 2) 0) 0 h))
+                    (vert (fx= (fxmod (fxshr r1 2) 2) 0))
+                    (c0 (if (fx= (fxmod (fxshr r1 3) 2) 0) 236000767 236000640)))
+                (pfx/paint-linear-gradient! b0 w h clip gx0 0 gx1 gy1 c0 1484259327 vert))))))
+    (fx= (u8-vec-len b1) (* w h 4))))
+
+;; Arm 2 of Phase 11: devtools JSON escaping on control chars, quotes, backslashes, NUL bytes, huge strings.
+(def- fuzz-v81-arm2 ((i i64) (r1 i64) (r2 i64) (huge-s str) (lims lim/BrowserLimits)) -> bool
+  (let* ((ctrl (cat "q\"b\\n\n\t\r" (bytes-byte 0) (bytes-byte 1) (bytes-byte 31) (str (fxmod r1 9999))))
+         (bad-u (mutate-str (cat "https://x.test/" ctrl) r2))
+         (rep (dt/devtools-error-report bad-u (if (fx= (fxmod r1 8) 0) huge-s ctrl) (len bad-u)))
+         (jsn (dt/devtools-summary-json rep))
+         (jn (len jsn))
+         (bal (and (fx>= jn 2) (fx= (byte jsn 0) 123) (fx= (byte jsn (fx- jn 1)) 125) (fx< jn 32768))))
+    (cond
+      ((not bal) nil)
+      ((fx= (fxmod i 50) 0)
+       (let* ((jok (car (json/parse jsn)))
+              (h (cat "<html><head><title>" ctrl "</title></head><body><p>ok</p></body></html>"))
+              (pg (we/web-load-page "https://dt.test/" h 320 200 nil nil nil nil nil nil nil lims))
+              (j2 (dt/devtools-summary-json (dt/devtools-inspect-page pg (list 50))))
+              (j3 (dt/devtools-summary-json (dt/devtools-inspect-aml "(aml 1 (head (title \"A\\\"B\\\\C\") (caps none)) (view (page (h1 \"H\"))))" "https://dt.test/a" 320 200 nil))))
+         (and jok (car (json/parse j2)) (car (json/parse j3)))))
+      (t t))))
+
+;; Arm 3 of Phase 11: wasm_plugin v2 hostile headers, oversized sections, imports, OOB slices, fuel exhaustion.
+(def- fuzz-v81-arm3 ((i i64) (r1 i64) (r2 i64) (seed-wasm str) (wasm-imp str) (wasm-bigmem str)
+                     (wasm-spin str) (low-lims lim/BrowserLimits) (lims lim/BrowserLimits)) -> bool
+  (let ((mode (fxmod r1 5)))
+    (cond
+      ;; Truncated headers & bad magic
+      ((fx= mode 0)
+       (let ((wb (cond ((fx= (fxmod r2 3) 0) "")
+                       ((fx= (fxmod r2 3) 1) "\x00as")
+                       (t (cat "BAD!" (sub seed-wasm 4 (len seed-wasm)))))))
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wb "xf" "ab" 0 64 16 lims)
+           ((res/Err _) t) ((res/Ok _) nil))))
+      ;; Oversized memory or table section (> 16 pages / huge table)
+      ((fx= mode 1)
+       (let ((wb (if (fx= (fxmod r2 2) 0) wasm-bigmem
+                   (pack-bytes (list 0 97 115 109 1 0 0 0 4 6 1 112 0 128 128 6) (strbuf-new 24)))))
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wb "xf" "ab" 0 64 16 lims)
+           ((res/Err _) t) ((res/Ok _) nil))))
+      ;; Imported function must be rejected under zero-import policy
+      ((fx= mode 2)
+       (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-imp "evil" "ab" 0 64 16 lims)
+         ((res/Err _) t) ((res/Ok _) nil)))
+      ;; Out-of-bounds input/output slices
+      ((fx= mode 3)
+       (let ((ioff (if (fx= (fxmod r2 2) 0) -1 1048577))
+             (ooff (if (fx= (fxmod (fxshr r2 1) 2) 0) -8 65535))
+             (ocap (if (fx= (fxmod (fxshr r2 2) 2) 0) -1 300000)))
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) seed-wasm "xf" "0123456789" ioff ooff ocap lims)
+           ((res/Err _) t) ((res/Ok _) nil))))
+      ;; Fuel exhaustion (periodic to keep 500k fast)
+      (t
+       (if (fx= (fxmod i 20) 0)
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-spin "xf" "ab" 0 64 16 low-lims)
+           ((res/Err _) t) ((res/Ok _) nil))
+         (match (wp/wasm-plugin-run-bytes 0 seed-wasm "xf" "ab" 0 64 16 lims)
+           ((res/Err _) t) ((res/Ok _) nil)))))))
+
+;; Arm 4 of Phase 11: touch_bridge v2 deep NK-GRID trees, mismatched VK-STR-ID props, OOB action IDs.
+(def- fuzz-v81-arm4 ((r1 i64) (r2 i64) (seed-ts tb/TouchBridgeSession) (lims lim/BrowserLimits)) -> bool
+  (let ((mode (fxmod r1 3)))
+    (cond
+      ((fx= mode 0)
+       (let* ((d (fx+ 1 (fxmod r2 5)))
+              (cols (fx- (fxmod (fxshr r2 3) 8) 2))
+              (nd (deep-grid-node d cols (ast/VK-I64-Q4)))
+              (doc (ast/make-amldoc 1 (ast/make-amlmeta "G" "en" "") (ast/empty-cap-manifest)
+                     (vec (ast/default-computed-style)) nd nil 0)))
+         (match (tb/aml-doc-to-touch-vnode doc lims) ((res/Ok _) t) ((res/Err _) t))))
+      ((fx= mode 1)
+       (let* ((cols (fx- (fxmod r2 1000) 500))
+              (nd (deep-grid-node 2 cols (ast/VK-STR-ID)))
+              (doc (ast/make-amldoc 1 (ast/make-amlmeta "S" "en" "") (ast/empty-cap-manifest)
+                     (vec (ast/default-computed-style)) nd nil 0)))
+         (match (tb/aml-doc-to-touch-vnode doc lims) ((res/Ok _) t) ((res/Err _) t))))
+      (t
+       (let* ((ev (cond
+                    ((fx= (fxmod r2 4) 0) (tb/TouchTap (fx- (fxmod r1 2000) 1000)))
+                    ((fx= (fxmod r2 4) 1) (tb/TouchToggle (fx+ 50 (fxmod r1 500)) t))
+                    ((fx= (fxmod r2 4) 2) (tb/TouchTextInput (fx+ 50 (fxmod r1 500)) "fuzz"))
+                    (t (tb/TouchScroll (if (fx= (fxmod r1 2) 0) -9999999 2000000000))))))
+         (match (tb/touch-bridge-dispatch seed-ts ev) ((res/Ok _) t) ((res/Err _) t)))))))
+
+;; Phase 11: 500,000 V8.1 deep-hardening trials across forgiving HTML5/grid/coords, paint_fx, devtools,
+;; wasm_plugin v2, and touch_bridge v2.
+(def fuzz-v81-loop ((i i64) (n i64) (rng i64) (seed-pg we/WebPage) (deep-html str) (huge-s str)
+                    (seed-wasm str) (wasm-imp str) (wasm-bigmem str) (wasm-spin str)
+                    (seed-ts tb/TouchBridgeSession) (low-lims lim/BrowserLimits)
+                    (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxmod i 5))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v81-arm0 i r1 r2 seed-pg deep-html lims))
+               ((fx= arm 1) (fuzz-v81-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-v81-arm2 i r1 r2 huge-s lims))
+               ((fx= arm 3) (fuzz-v81-arm3 i r1 r2 seed-wasm wasm-imp wasm-bigmem wasm-spin low-lims lims))
+               (t (fuzz-v81-arm4 r1 r2 seed-ts lims)))))
+      (if ok
+        (fuzz-v81-loop (fx+ i 1) n r2 seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims)
+        (cons (fx+ 3000000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
                  1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
                  2000 4000 100000 512 65536 500 8 32 4000 4 4 262144))
+         (low-lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                     1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                     2000 4000 200 512 65536 500 8 32 4000 4 4 262144))
          (pol (u/url-default-policy))
          (apol (sv/audit-default-policy))
          (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
@@ -658,7 +869,13 @@
          (seed-html "<html><head><title>T</title><style>p{color:red}</style></head><body><div class=\"card\"><a href=\"https://alien.dev\">Hi</a></div></body></html>")
          (seed-js "let a = 1; while (a < 5) { a = a + 1; } console.log(a);")
          (seed-pg (we/web-load-page "https://alien.dev/" seed-html 640 360 nil nil nil nil nil nil nil lims))
+         (deep-html (html-unclosed-bomb 48 "leaf"))
+         (huge-s (cat deep-html deep-html deep-html deep-html))
          (seed-wasm "\x00asm\x01\x00\x00\x00\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x06\x01\x02xf\x00\x00\x0a\x05\x01\x03\x00\x41\x00\x0b")
+         (wasm-imp (pack-bytes (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 12 1 3 101 110 118 4 101 118 105 108 0 0) (strbuf-new 64)))
+         (wasm-bigmem (pack-bytes (list 0 97 115 109 1 0 0 0 1 9 1 96 4 127 127 127 127 1 127 3 2 1 0 5 3 1 0 100 7 6 1 2 120 102 0 0 10 5 1 3 0 65 0 11) (strbuf-new 64)))
+         (wasm-spin (pack-bytes (list 0 97 115 109 1 0 0 0 1 9 1 96 4 127 127 127 127 1 127 3 2 1 0 5 3 1 0 1 7 6 1 2 120 102 0 0 10 11 1 9 0 3 64 12 0 11 65 0 11) (strbuf-new 64)))
+         (seed-ts (match (tb/touch-bridge-new seed-doc lims) ((res/Ok ts) ts) ((res/Err e) (error e))))
          (r0 (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
          (p1 (fuzz-hostile-loop 0 250000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
          (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 50000 (cdr p1) orig apol lims) p1))
@@ -669,11 +886,12 @@
          (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6))
          (p8 (if (= (car p7) 0) (fuzz-v6-loop 0 500000 (cdr p7) seed-doc seed-env seed-lbox seed-pbin seed-sblob seed-sh0 orig orig-b pol lims) p7))
          (p9 (if (= (car p8) 0) (fuzz-v7-loop 0 500000 (cdr p8) orig orig-b r0 lims) p8))
-         (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 500000 (cdr p9) seed-pg seed-wasm seed-html seed-css lims) p9)))
-    (if (= (car p10) 0)
+         (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 500000 (cdr p9) seed-pg seed-wasm seed-html seed-css lims) p9))
+         (p11 (if (= (car p10) 0) (fuzz-v81-loop 0 500000 (cdr p10) seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims) p10)))
+    (if (= (car p11) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 3000000/3000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 web/css/wasm/json, seed="
+        (print (cat "[PASS] test_browser_fuzz: 3500000/3500000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 deep-hardening, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p10)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p11)) " (seed=" (str seed) ")")))))
