@@ -630,6 +630,27 @@
            (chk "m1-rl-check-ok" (match r1 ((wrl/RateOk _ _) t) (_ nil)))
            (chk "m1-hello-preserved-intact" got-hello)))))
 
+;; Slot release order: with one slot, every back-to-back call races the previous call's slot return, so the slot-ctl
+;; must hand the slot back to the gate before the caller can read its answer (no spurious CallerDenied / RlDenied).
+(def- test-single-slot-back-to-back () -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+         (ch (match (wc/cache-start cfg (wc/make-cacheshellcfg 1 200 131072 nil 1000 512) 1 (salt32))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         (c-ok (cache-call-burst ch 0 150))
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 (salt32)))
+         (plan (match (wrl/rl-stages-plan (list (rlc/make-ratepolicy "p1" 50 60000 50 1 32)) tcfg
+                                          (rlc/rate-key-cfg-default) nil
+                                          (list (wrl/make-rateroute "/x" "p1" "p1")))
+                 ((res/Ok pl) pl) ((res/Err e) (error e))))
+         (rh (match (wrl/rl-start plan 1 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:b2b-u" "p1") ((res/Ok x) x) (_ (error "rk"))))
+         (r-ok (rl-call-burst rh rk 0 300))
+         (c-stop (wc/cache-stop ch (fx+ (net/acr-monotonic-ns) 2000000000)))
+         (r-stop (wrl/rl-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (and (chk "single-slot-cache-back-to-back-ok" c-ok)
+         (chk "single-slot-rl-back-to-back-ok" r-ok)
+         (chk "single-slot-stopped" (and c-stop r-stop)))))
+
 ;; M3 ack correlation, L1 attach-persist validation, L2 unknown-seq PersistFailed drop, L7 stop stops writers.
 (def- test-m3-l1-l2-l7-regressions () -> bool (!io !actors !fs-ro !try)
   (let* ((cfg (cc/make-cachecfg 128 65536 1024 128 10 64 1000 60000 256))
@@ -805,5 +826,6 @@
        (test-m3-l1-l2-l7-regressions)
        (test-m4-flood-refs-and-bind-deadline)
        (test-cache-slot-retirement-and-churn)
-       (test-ratelimit-acr-and-live-server))
+       (test-ratelimit-acr-and-live-server)
+       (test-single-slot-back-to-back))
   0)
