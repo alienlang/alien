@@ -223,13 +223,14 @@ func tlsDirRotate(d GrpcTlsDir) GrpcTlsDir {
 	return makeGrpctlsdir(alAt(nx, 0), alAt(nx, 1), alAt(nx, 2), 0, 0)
 }
 
-// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+// XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
 // local
-func tlsNonceXor(iv string, seq string, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
+// !unique: sb: !strbuf
+func tlsNonceXor(iv string, seq string, i int64, sb Strbuf) string {
+	if (i >= 12) {
+		return strbufToStr(sb)
 	} else {
-		return tlsNonceXor(iv, seq, alWrap((i - 1)), alCons(bytesByte((alAt(iv, i) ^ alAt(seq, i))), acc))
+		return tlsNonceXor(iv, seq, alWrap((i + 1)), strbufPushByteBang(sb, (alAt(iv, i) ^ alAt(seq, i))))
 	}
 }
 
@@ -239,8 +240,8 @@ func tlsDirNonce(d GrpcTlsDir) string {
 	return tlsNonceXor(
 		grpctlsdirIv(d),
 		alCat(gc.u32Be(0), gc.u32Be(grpctlsdirSeqHi(d)), gc.u32Be(grpctlsdirSeqLo(d))),
-		11,
-		nil,
+		0,
+		strbufNew(12),
 	)
 }
 

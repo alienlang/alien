@@ -114,20 +114,21 @@ pub mod acr_grpc_tls {
         make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0)
     }
 
-    /// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+    /// XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
     // local
-    fn tls_nonce_xor(iv: String, seq: String, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    // !unique: sb: !strbuf
+    fn tls_nonce_xor(iv: String, seq: String, i: i64, sb: Strbuf) -> String {
+        if (i >= 12) {
+            strbuf_to_str(sb)
         } else {
-            tls_nonce_xor(iv, seq, al_wrap((i - 1)), cons(bytes_byte((al_at(iv, i) ^ al_at(seq, i))), acc))
+            tls_nonce_xor(iv, seq, al_wrap((i + 1)), strbuf_push_byte_bang(sb, (al_at(iv, i) ^ al_at(seq, i))))
         }
     }
 
     /// Derive the nonce from the current direction's record sequence.
     // local
     fn tls_dir_nonce(d: GrpcTlsDir) -> String {
-        tls_nonce_xor(grpctlsdir_iv(d), concat(gc::u32_be(0), gc::u32_be(grpctlsdir_seq_hi(d)), gc::u32_be(grpctlsdir_seq_lo(d))), 11, None)
+        tls_nonce_xor(grpctlsdir_iv(d), concat(gc::u32_be(0), gc::u32_be(grpctlsdir_seq_hi(d)), gc::u32_be(grpctlsdir_seq_lo(d))), 0, strbuf_new(12))
     }
 
     /// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.

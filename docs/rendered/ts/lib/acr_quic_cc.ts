@@ -500,12 +500,16 @@ export namespace acr_quic_cc {
 
   /**
    * Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+   * Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
    * Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
    */
   export function cidsOnPeerNew(cs: QCids, curDcid: string, seq: bigint, ret: bigint, cid: string, tok: string): [QCids, [string, readonly bigint[]]] {
-    const rhi = w.imax(qcidsRetireHi(cs), ret);
+    const oldRhi = qcidsRetireHi(cs);
+    const rhi = w.imax(oldRhi, ret);
     const aseq = qcidsActiveSeq(cs);
-    if ((seq < rhi)) {
+    if ((seq < oldRhi)) {
+      return cons(cs, cons(curDcid, null));
+    } else if ((seq < rhi)) {
       return cons(cs, cons(curDcid, ((seq === aseq) ? null : [seq])));
     } else {
       const pr = peerRetireBelow(qcidsPeer(cs), rhi, null, null);

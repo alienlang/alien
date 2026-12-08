@@ -13,7 +13,7 @@
     qkeyup-with-tx-pkts qkeyup-with-integ-limit qkeyup-with-conf-limit
     KuOpenRes kuopenres-status kuopenres-pn kuopenres-payload kuopenres-b0 kuopenres-ku
     kuopenres-rx-key kuopenres-rx-iv kuopenres-rotate-tx
-    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-unprotect-1rtt
+    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-clear-prev ku-unprotect-1rtt
     HsStepRes hsstepres-err hsstepres-reason hsstepres-hs hsstepres-flow hsstepres-c0 hsstepres-c1
     hsstepres-hs-tx hsstepres-hs-rx hsstepres-ap-tx hsstepres-ap-rx hsstepres-est hsstepres-discard
     hs-step-msg
@@ -137,6 +137,12 @@
          (fx= (qkeyup-tx-phase ku) (qkeyup-rx-phase ku))
          (fx>= (qkeyup-first-tx-pn ku) 0)
          (fx>= largest-acked (qkeyup-first-tx-pn ku))))
+
+  ;; Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+  (def ku-clear-prev ((ku QKeyUp)) -> QKeyUp
+    (if (fx= (len (qkeyup-prev-rx-key ku)) 0)
+      ku
+      (qkeyup-with-prev-rx-iv (qkeyup-with-prev-rx-key ku "") "")))
 
   ;; Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
   ;; TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
@@ -332,15 +338,20 @@
   ;; Result of validating a receive- or send-side stream frame and opening implicit peer streams.
   (struct StreamPartRes (err i64) (msg str) (streams (map i64 w/QStream)) (new (list i64)) (flow w/QFlow))
 
-  ;; Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
-  (def- open-peer-loop ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
-                        (sm (map i64 w/QStream)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+  ;; Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
+  (def- open-peer-acc ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
+                       (sm (map i64 w/QStream)) (acc (list i64)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
     (if (fx> from to)
-      (make-streampartres -1 "" sm ns
+      (make-streampartres -1 "" sm (append ns (reverse acc))
         (if uni (w/qflow-with-peer-uni-count fl (fx+ to 1)) (w/qflow-with-peer-bidi-count fl (fx+ to 1))))
       (let* ((sid (fx+ (fx* from 4) (fx+ (if cl 1 0) (if uni 2 0))))
              (st (w/new-stream sid (if uni 0 (w/qflow-peer-sd-bl fl)) msd)))
-        (open-peer-loop cl uni (fx+ from 1) to msd (put sm sid st) (append ns (list sid)) fl))))
+        (open-peer-acc cl uni (fx+ from 1) to msd (put sm sid st) (cons sid acc) ns fl))))
+
+  ;; Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+  (def- open-peer-loop ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
+                        (sm (map i64 w/QStream)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+    (open-peer-acc cl uni from to msd sm nil ns fl))
 
   ;; Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,
   ;; enforcing direction/limits and opening implicit peer streams as required by RFC 9000 Section 3.2.
