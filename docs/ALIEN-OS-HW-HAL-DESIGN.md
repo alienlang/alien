@@ -885,6 +885,7 @@ The design review stopped after Round 18 (19 rounds) under `docs/DESIGN-REVIEW.m
 | Non-core: failed posted-write retirement (A M9) | The normal class shutdown runs only after a successful qualified readback; otherwise the forced path | Drivers suite | `ahal-6` |
 | Non-core: phase-2 viability (A M11) | The boot design checks phase-2 viability before its destructive cut | Joint fixture | boot/package |
 | Non-core: xHCI slot retirement (A M12) | Rollback retires a slot only with `Disable Slot`; `Reset Device` alone never frees it | Drivers suite | `ahal-6` |
+| Fractional entropy credits (`ahal-1` code review; maintainer-delegated decision) | v1's validator admits raw noise sources only with whole-bit credits (`H = 1..8` bits per sample, Section 5.3); a fractional credit is refused until a conservative fractional cutoff is specified and tested | Validator fixtures (`V6`) | `ahal-4b` |
 
 Round-18 LOW findings stay in the review record.
 ---
