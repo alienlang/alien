@@ -215,12 +215,37 @@
              (sp (string-find text " " start)))
         (if (fx< sp 0) acc (mlm-imports text sp (cons (cat "lib/ml_mobile/" (sub text start sp) ".aln") acc)))))))
 
-;; The tests/ml_mobile headers that the given C files include with quotes.
+;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
+;; never counts as wiring.
+(def- mlm-strip-c ((text str) (i i64) (n i64) (q i64) (acc (list str)) (from i64)) -> str
+  (cond
+    ((fx>= i n) (string-join (reverse (cons (sub text from n) acc)) ""))
+    ((fx> q 0)
+     (let ((c (byte text i)))
+       (cond ((fx= c 92) (mlm-strip-c text (fx+ i 2) n q acc from))
+             ((fx= c q) (mlm-strip-c text (fx+ i 1) n 0 acc from))
+             (t (mlm-strip-c text (fx+ i 1) n q acc from)))))
+    ((or (fx= (byte text i) 34) (fx= (byte text i) 39)) (mlm-strip-c text (fx+ i 1) n (byte text i) acc from))
+    ((and (fx= (byte text i) 47) (fx< (fx+ i 1) n) (fx= (byte text (fx+ i 1)) 47))
+     (let ((nl (string-find text "\n" i)))
+       (if (fx< nl 0)
+         (string-join (reverse (cons (sub text from i) acc)) "")
+         (mlm-strip-c text nl n 0 (cons (sub text from i) acc) nl))))
+    ((and (fx= (byte text i) 47) (fx< (fx+ i 1) n) (fx= (byte text (fx+ i 1)) 42))
+     (let ((e (string-find text "*/" (fx+ i 2))))
+       (if (fx< e 0)
+         (string-join (reverse (cons (sub text from i) acc)) "")
+         (mlm-strip-c text (fx+ e 2) n 0 (cons " " (cons (sub text from i) acc)) (fx+ e 2)))))
+    (t (mlm-strip-c text (fx+ i 1) n 0 acc from))))
+
+;; The tests/ml_mobile headers that the given C files include with quotes (comments stripped first).
 (def- mlm-headers ((root str) (cs (list str)) (acc (list str))) -> (list str) !fs-ro
   (cond
     ((null cs) acc)
     ((and (s/ends-with (car cs) ".c") (sh/file-p (sh/path-join root (car cs))))
-     (mlm-headers root (cdr cs) (append (mlm-existing root (mlm-includes (read-file (sh/path-join root (car cs))) 0 nil)) acc)))
+     (let* ((raw (read-file (sh/path-join root (car cs))))
+            (code (mlm-strip-c raw 0 (len raw) 0 nil 0)))
+       (mlm-headers root (cdr cs) (append (mlm-existing root (mlm-includes code 0 nil)) acc))))
     (t (mlm-headers root (cdr cs) acc))))
 
 ;; The paths that exist under root (includes found through -I elsewhere are not this tree's files).
@@ -243,8 +268,9 @@
 ;; suite may name them), the modules it imports and the headers its tabled C files include.
 (def- mlm-suite-inputs ((root str) (script str)) -> (list str) !fs-ro
   (let* ((text (read-file (sh/path-join root script)))
+         (code (mlm-strip text 0 (len text) nil nil 0))
          (tabled (mlm-tree-paths (mlm-def-strings text "(def- suite-inputs"))))
-    (cons script (append tabled (append (mlm-imports text 0 nil) (mlm-headers root tabled nil))))))
+    (cons script (append tabled (append (mlm-imports code 0 nil) (mlm-headers root tabled nil))))))
 
 ;; The group keys of a suite-inputs table (its quoted strings that are not paths).
 (def- mlm-group-keys ((xs (list str))) -> (list str)
