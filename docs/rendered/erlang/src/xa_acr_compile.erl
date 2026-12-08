@@ -589,7 +589,6 @@ xa_acr_front_opts(Forms, O2P, PreemptP, JitMsg, CapsStr, Contracts, Dbg) ->
         true -> xa_acr_front(Forms, O2P, PreemptP, JitMsg);
         false ->
             Cmod00 = xa_air_prep_cmod_opts(Forms, CapsStr, true, nil, true, O2P, Contracts, nil, true),
-            _Bchk = xa_borp_acr_reject(Cmod00),
             Cmod01 = case (Dbg =:= nil orelse Dbg =:= []) of
                 true -> Cmod00;
                 false -> xa_cmod_upd(Cmod00, ':dbg', Dbg)

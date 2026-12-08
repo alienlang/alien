@@ -507,7 +507,7 @@ func xaAcrParSpawnRoutines() any {
 												0,
 												-1,
 											},
-											[]any{alSym("ret"), -2},
+											[]any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), alSym("cap_b"), -3}, 0, -2}},
 										},
 									},
 									[]any{

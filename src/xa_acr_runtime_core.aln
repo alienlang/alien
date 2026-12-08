@@ -2554,7 +2554,8 @@
 (def- xa-acr-rt-core-cap-copy ()
   '(
     ;; Copy one value into a pooled small capture block using a 64-slot stack hash table.
-    ;; Returns copied tagged val, -1 on illegal capture (mutable cell / reg failure), or -2 on size/table overflow.
+    ;; Returns copied tagged val, -1 on illegal capture (mutable cell), -2 on size/table overflow, or -3 when a
+    ;; shared-binary or future registration cannot map its table (soft OOM).
     (routine "rt_acr_cap_copy_one_small" ((vw i64) (ns i64) (hp i64) (os i64) (ob i64)
                                            (tab i64) (cnt_slot i64) (bump_slot i64) (end_lim i64) (dst_tc i64)) -> (i64)
       (attrs noguard)
@@ -2569,7 +2570,7 @@
               (if (or (== tg 2) (== tg 5))
                 (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
                   (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
-                    (if (== (call "rt_w2p_sbin_register_tc" dst_tc (- obj 16)) 0) (ret -1)))))
+                    (if (== (call "rt_w2p_sbin_register_tc" dst_tc (- obj 16)) 0) (ret -3)))))
               (if (and (== tg 5) (== (and (load i64 (i64->ptr obj) 0) 248) 176))
                 (let ((pend i64 (load-acq i64 (i64->ptr obj) 16)))
                   (if (and (!= pend 0) (!= pend 1) (!= pend 2))
@@ -2602,7 +2603,7 @@
                   (let ((pend2 i64 (load-acq i64 (i64->ptr dst) 16)))
                     (if (and (!= pend2 0) (!= pend2 1) (!= pend2 2))
                       (if (== (call "rt_w1s_fut_weak_reg_tc" dst_tc dst pend2 0) 0)
-                        (ret -1)
+                        (ret -3)
                         (xadd i64 (i64->ptr (+ pend2 56)) 0 1)))))
                 (ret nv)))))))
 
@@ -2633,8 +2634,8 @@
             (store i64 (i64->ptr bump_slot) 0 blk)
             (let ((ncw i64 (call "rt_acr_cap_copy_one_small" cw ns hp os ob tab cnt_slot bump_slot end_lim dst_tc))
                   (ovf i64 0))
-              (if (== ncw -1)
-                (progn (call-void "rt_acr_cap_release" blk pgz) (ret (nil) -1 0 0)))
+              (if (or (== ncw -1) (== ncw -3))
+                (progn (call-void "rt_acr_cap_release" blk pgz) (ret (nil) ncw 0 0)))
               (if (== ncw -2) (set! ovf 1))
               (let ((scan i64 blk))
                 (while (and (== ovf 0) (u< scan (load i64 (i64->ptr bump_slot) 0)))
@@ -2657,8 +2658,8 @@
                       (while (u< p send)
                         (let* ((ov i64 (load i64 (i64->ptr p) 0))
                                (nv i64 (call "rt_acr_cap_copy_one_small" ov ns hp os ob tab cnt_slot bump_slot end_lim dst_tc)))
-                          (if (== nv -1)
-                            (progn (call-void "rt_acr_cap_release" blk pgz) (ret (nil) -1 0 0)))
+                          (if (or (== nv -1) (== nv -3))
+                            (progn (call-void "rt_acr_cap_release" blk pgz) (ret (nil) nv 0 0)))
                           (if (== nv -2)
                             (progn (set! ovf 1) (break)))
                           (store i64 (i64->ptr p) 0 nv))

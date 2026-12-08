@@ -1606,7 +1606,6 @@ def xa_acr_verify_mod_par(mod, allow_priv_p):
 # insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 # Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 def xa_acr_audit_and_rewrite_mod(lmod, cmod0b, bclo_refs0, preempt_p):
-    _bchk = (True if (cmod0b is None) else xa_borp_acr_reject(cmod0b))
     _d0 = xa_acr_p_audit_sexp_stk([xa_air_mod_data(lmod)], "lmod-data")
     _d1 = (True if (cmod0b is None) else xa_acr_p_audit_sexp_stk([xa_cmod_xcmdata(cmod0b)], "cmod-data"))
     _d2 = (
@@ -1941,7 +1940,6 @@ def xa_acr_fr_seq(cmod0, top_fn, fn_lbl_map0, par_p, preempt_p, jit_msg):
 # !caps: (!jit !io !try)
 def xa_acr_front(forms, o2_p, preempt_p, jit_msg):
     cmod00 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2_p, None, None, True)
-    _bchk = xa_borp_acr_reject(cmod00)
     cmod0 = (xa_cmod_with_acr_preempt(cmod00) if al_truthy(preempt_p) else cmod00)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
