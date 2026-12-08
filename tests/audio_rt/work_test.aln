@@ -1,0 +1,114 @@
+;;; tests/audio_rt/work_test.aln -- audio_rt.work tests (pure: passes --caps none --strict-types)
+;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/work_test.aln --run main -O2 --caps none --strict-types
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import audio_rt.ir :as ir)
+(import audio_rt.work :as wk)
+
+;; The f32 type.
+(def- f32 () -> ir/Ty (ir/TF32))
+
+;; Frame input port 0.
+(def- x () -> ir/Expr (ir/XIn 0))
+
+;; The index 2 * i + 1.
+(def- idx () -> ir/IExpr (ir/IAdd (ir/IMulc 2 (ir/IVar "i")) (ir/IConst 1)))
+
+;; Group 1: operations cost 1 each; constants, names, and loop counters cost nothing.
+(def- t-exprs () -> bool
+  (and (fx= (wk/iexpr-cost (idx)) 2)
+       (fx= (wk/iexpr-cost (ir/IMask 3 (ir/IClamp 0 7 (ir/IVar "p")))) 2)
+       (fx= (wk/expr-cost (ir/XLoad (f32) "st" (idx))) 3)
+       (fx= (wk/expr-cost (ir/XF32 0)) 0)
+       (fx= (wk/expr-cost (ir/XVar "g")) 0)
+       (fx= (wk/expr-cost (ir/XFBin (ir/FMul) (f32) (x) (ir/XVar "g"))) 2)
+       (fx= (wk/expr-cost (ir/XFma (f32) (x) (x) (ir/XLoad (f32) "st" (ir/IConst 0)))) 4)
+       (fx= (wk/expr-cost (ir/XSelect (f32) (ir/XFCmp (ir/FLt) (f32) (x) (ir/XF32 0)) (x) (ir/XF32 0))) 4)))
+
+;; Group 2: statements follow the Lean cost semantics: chain, branch (1 plus the dearer arm after the test),
+;; counted loops n * (body + 1) + 1, and early-exit loops m * (test + body + 1) + 1.
+(def- t-stmts () -> bool
+  (let ((st (ir/SStore (f32) "st" (idx) (x)))
+        (c (ir/XFCmp (ir/FLt) (f32) (x) (ir/XF32 0))))
+    (and (= (wk/stmts-cost (list st)) 4)
+         (= (wk/stmts-cost (list st st)) 8)
+         (= (wk/stmts-cost (list (ir/SLet "g" (f32) (x)))) 1)
+         (= (wk/stmts-cost (list (ir/SIf c (list st st) (list st)))) 11)
+         (= (wk/stmts-cost (list (ir/SIf c nil nil))) 3)
+         (= (wk/stmts-cost (list (ir/SFor "i" 5 (list st)))) 26)
+         (= (wk/stmts-cost (list (ir/SFor "i" 3 (list (ir/SFor "j" 2 (list st)))))) 37)
+         (= (wk/stmts-cost (list (ir/SLoopExit "i" 4 c (list st)))) 29)
+         (= (wk/stmts-cost (list (ir/SOut 0 (x)) (ir/SDelayWrite "line" (x)))) 4)
+         (= (wk/step-cost (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ir/XFBin (ir/FMul) (f32) (x) (x)))))) 4))))
+
+;; A step of kind k whose cost is exactly n (n output stores of a constant into state).
+(def- step-of ((k ir/StepKind) (n i64)) -> ir/Step
+  (ir/make-step "n" k 0 0 (stores n nil)))
+
+;; n stores of 0 into state element 0 (each costs 1).
+(def- stores ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= n 0) acc (stores (fx- n 1) (cons (ir/SStore (f32) "st" (ir/IConst 0) (ir/XF32 0)) acc))))
+
+;; A kernel with a frame step of cost 6, a block step (B = 4) of cost 50, a control step (P = 8) of cost 20, two
+;; event steps of costs 9 and 11, E = 16, max_frames mf, and ceiling ceil.
+(def- kern ((mf i64) (ceil i64)) -> ir/Kernel
+  (ir/make-kernel "t" mf 1 1 (list 48000) 6 16 4 t ceil
+                  (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n"))
+                  (list (step-of (ir/SKFrame) 6) (step-of (ir/SKBlock 4) 50) (step-of (ir/SKControl 8) 20)
+                        (step-of (ir/SKEvent) 9) (step-of (ir/SKEvent) 11))))
+
+;; The template costs used by the tests.
+(def- tm () -> wk/Template (wk/make-template 2 3 5 7))
+
+;; Group 3: the call bound charges frames, segments (E + 1 + the block and control runs), every block and
+;; control run, every admitted unit at the dearest event step, and the per-call constant.
+(def- t-call () -> bool
+  (let ((k (kern 10 1000000)))
+    (and (= (wk/call-bound k (tm) 10)
+              (fx+ (fx* 10 (fx+ 2 6)) (fx+ (fx* 3 (fx+ 17 (fx+ 4 3))) (fx+ (fx* 4 50) (fx+ (fx* 3 20) (fx+ (fx* 16 (fx+ 5 11)) 7))))))
+         (= (wk/call-bound k (tm) 0) (fx+ (fx* 3 (fx+ 17 (fx+ 1 1))) (fx+ 50 (fx+ 20 (fx+ (fx* 16 16) 7)))))
+         (>= (wk/call-bound k (tm) 4096) (wk/call-bound k (tm) 4095)))))
+
+;; The fixnum of an exact integer known to be one.
+(def- small ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; Group 4: the ceiling and the max_frames and period rules.
+(def- t-ceiling () -> bool
+  (let* ((w (small (wk/call-bound (kern 256 0) (tm) 256))))
+    (and (null (wk/ceiling-violations (kern 256 w) (tm)))
+         (fx= (len (wk/ceiling-violations (kern 256 (fx- w 1)) (tm))) 1)
+         (fx= (len (wk/ceiling-violations (kern 0 1000000000) (tm))) 1)
+         (fx= (len (wk/ceiling-violations (kern 4097 1000000000) (tm))) 1)
+         (null (wk/ceiling-violations (kern 4096 1000000000) (tm)))
+         (fx= (len (wk/ceiling-violations (ir/make-kernel "z" 64 1 1 (list 48000) 6 16 4 t 1000000000 nil
+                                                         (list (step-of (ir/SKBlock 0) 1)))
+                                          (tm))) 1))))
+
+;; A one-frame kernel with one frame step whose body is b, and ceiling ceil.
+(def- kern1 ((b (list ir/Stmt)) (ceil i64)) -> ir/Kernel
+  (ir/make-kernel "o" 1 1 1 (list 48000) 6 0 4 t ceil (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n"))
+                  (list (ir/make-step "n" (ir/SKFrame) 0 0 b))))
+
+;; Group 5: bounds are exact integers, so a nested loop near 2^60 operations, or a period near 2^60, never wraps
+;; into a small or negative bound; loops below one iteration and negative template costs are rejected.
+(def- t-exact () -> bool
+  (let* ((st (ir/SStore (f32) "st" (ir/IConst 0) (ir/XF32 0)))
+         (big (list (ir/SFor "i" 1073741824 (list (ir/SFor "j" 536870912 (list st)))))))
+    (and (> (wk/stmts-cost big) 1152921504606846975)
+         (fx= (len (wk/ceiling-violations (kern1 big 1) (wk/make-template 0 0 0 0))) 1)
+         (fx= (len (wk/ceiling-violations (kern1 (list (ir/SFor "i" -5 (list st))) 1000000) (tm))) 1)
+         (fx= (len (wk/ceiling-violations (kern1 (list (ir/SLoopExit "i" 0 (ir/XFCmp (ir/FLt) (f32) (x) (ir/XF32 0)) nil)) 1000000) (tm))) 1)
+         (fx= (len (wk/ceiling-violations (kern1 (list st) 1000000) (wk/make-template -1 0 0 0))) 1)
+         (= (wk/call-bound (ir/make-kernel "p" 4096 1 1 (list 48000) 6 0 4 t 0 nil (list (step-of (ir/SKBlock 1152921504606842880) 5)))
+                           (wk/make-template 0 0 0 0) 4096)
+            10))))
+
+;; Return the 1-based index of the first false result, or 0 when all are true.
+(def- first-fail ((rs (list bool)) (i i64)) -> i64
+  (cond ((null rs) 0)
+        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
+        (t i)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact)) 1))
