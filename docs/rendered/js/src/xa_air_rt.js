@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 153 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1865,40 +1865,54 @@ function xaAirRtSAtomicChecked(extra, len_2, base, idx, st) {
   }
 }
 
+/**
+ * `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+ * index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+ * immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+ */
+function xaAirRtSAtomicAddr(ptr, idx, st) {
+  if ((al_eq(xaAirVOpTag(idx), sym("imm-i")) && (al_mod(xaAirVOpArg1(idx), 8n) === 0n))) {
+    return cons(cons(ptr, idx), st);
+  } else {
+    const r = xaAirRtEmit1("pa_", "ptr", "l.ptr.add", [ptr, idx], st);
+    return cons(cons(head(head(r)), [sym("imm-i"), 0n]), tail(r));
+  }
+}
+
 /** Issues a checked 64-bit acquire atomic load from a byte slice. */
 function xaAirRtSAtomicLoad(extra, vals, st) {
-  const ptr = head(nth(0n, vals));
   const idx = head(nth(3n, vals));
   const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
-  return xaAirRtEmit1Attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], ptr, idx], [["ord", "acq"]], st1);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit1Attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad))], [["ord", "acq"]], tail(ad));
 }
 
 /** Issues a checked 64-bit release atomic store to a mutable byte slice. */
 function xaAirRtSAtomicStore(extra, vals, st) {
-  const ptr = head(nth(0n, vals));
   const idx = head(nth(3n, vals));
   const val = head(nth(4n, vals));
   const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
-  return xaAirRtEmit0Attrs("l.store.rel", [[sym("imm-type"), "i64"], ptr, idx, val], [["ord", "rel"]], st1);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit0Attrs("l.store.rel", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), val], [["ord", "rel"]], tail(ad));
 }
 
 /** Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word. */
 function xaAirRtSAtomicCas(extra, vals, st) {
-  const ptr = head(nth(0n, vals));
   const idx = head(nth(3n, vals));
   const exp = head(nth(4n, vals));
   const des = head(nth(5n, vals));
   const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
-  return xaAirRtEmit1Attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], ptr, idx, exp, des], [["ord", "sc"]], st1);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit1Attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), exp, des], [["ord", "sc"]], tail(ad));
 }
 
 /** Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word. */
 function xaAirRtSAtomicXadd(extra, vals, st) {
-  const ptr = head(nth(0n, vals));
   const idx = head(nth(3n, vals));
   const delta = head(nth(4n, vals));
   const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
-  return xaAirRtEmit1Attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], ptr, idx, delta], [["ord", "sc"]], st1);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit1Attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), delta], [["ord", "sc"]], tail(ad));
 }
 
 /** Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees. */
