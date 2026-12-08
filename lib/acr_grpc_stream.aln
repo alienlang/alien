@@ -225,8 +225,7 @@
 
   ;; Total unread request bytes held in a streaming input buffer and its decoded message queue.
   (def grpc-in-buffered ((buf GrpcInput) (mq MsgQueue)) -> i64
-    (fx+ (fx+ (len (grpcinput-prefix buf)) (fx+ (grpcinput-buffered buf) (grpcinput-tail-bytes buf)))
-      (msgqueue-bytes mq)))
+    (fx+ (fx+ (len (grpcinput-prefix buf)) (grpcinput-buffered buf)) (msgqueue-bytes mq)))
 
   ;; Subtract released bytes from a connection buffer counter, clamping at zero.
   (def grpc-buf-sub ((cur i64) (delta i64)) -> i64
