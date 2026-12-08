@@ -80,6 +80,7 @@
     (22 (equal rt-name "rt_sha256_blocks_shani"))
     (24 (equal rt-name "rt_arena_unwind_to_depth"))
     (25 (equal rt-name "rt_b_bytes_find_non_ascii"))
+    (28 (equal rt-name "rt_b_bytes_find_html_special"))
     (else nil))))
 
 ;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
@@ -294,6 +295,7 @@
     (23 (if (equal rt-name "rt_b_unix_write_bounded") 3 -1))
     (24 (if (equal rt-name "rt_arena_unwind_to_depth") 2 -1))
     (27 (if (equal rt-name "rt_b_unix_read_line_bounded") 3 -1))
+    (28 (if (equal rt-name "rt_b_bytes_find_html_special") 2 -1))
     (else -1)))
 
 ;; Legacy alias forwarding to O(1) length-bucketed `xa-be-a64-rt-fixed-arity-1`.

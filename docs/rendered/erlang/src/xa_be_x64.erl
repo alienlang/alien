@@ -356,6 +356,7 @@ xa_be_x64_rt_nogc_p(RtName) ->
                                 (RtName =:= "rt_b_bytes_find_byte") orelse
                                 (RtName =:= "rt_b_bytes_find_non_ascii") orelse
                                 (RtName =:= "rt_b_bytes_skip_ws") orelse
+                                (RtName =:= "rt_b_bytes_find_html_special") orelse
                                 (RtName =:= "rt_b_bytes_find_byte_in") orelse
                                 (RtName =:= "rt_b_bytes_scan_atom") orelse
                                 (RtName =:= "rt_b_bytes_find_json_special") orelse
@@ -489,6 +490,7 @@ xa_be_x64_rt_fixed_arity_b_lo(RtName, C5) ->
                 (RtName =:= "rt_b_bytes_i64_at") orelse
                 (RtName =:= "rt_b_bytes_skip_ws") orelse
                 (RtName =:= "rt_b_bytes_find_non_ascii") orelse
+                (RtName =:= "rt_b_bytes_find_html_special") orelse
                 (RtName =:= "rt_b_bytes_scan_atom")) of
                 true -> 2;
                 false -> case ((RtName =:= "rt_b_bytes_patch_u32") orelse

@@ -3349,6 +3349,9 @@ pub fn xaire_byte_op(key: String) -> Val {
         "bytes-find-non-ascii" | "rt_b_bytes_find_non_ascii" => {
             vec!["rt_b_bytes_find_non_ascii", 2, sym("non-ascii")]
         }
+        "bytes-find-html-special" | "rt_b_bytes_find_html_special" => {
+            vec!["rt_b_bytes_find_html_special", 2, sym("html")]
+        }
         "bytes-find-byte-in" | "rt_b_bytes_find_byte_in" => {
             vec!["rt_b_bytes_find_byte_in", 4, sym("find-in")]
         }
@@ -3450,6 +3453,8 @@ pub fn xaire_byte_indexed(op: Symbol, width: Val, text: String, args: XaaeAnyLis
         (true, vec![bytes_skip_ws(text, i)])
     } else if al_eq(op, sym("atom")) {
         (true, vec![bytes_scan_atom(text, i)])
+    } else if al_eq(op, sym("html")) {
+        (true, vec![bytes_find_html_special(text, i)])
     } else if al_eq(op, sym("non-ascii")) {
         if ((i < 0) || (i > text.len())) {
             (None, vec![sym("trap"), "bounds", "Index out of bounds"])

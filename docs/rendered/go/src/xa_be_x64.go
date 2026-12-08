@@ -536,6 +536,7 @@ func xaBeX64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_bytes_find_byte") ||
 				alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
 				alEqual(rtName, "rt_b_bytes_skip_ws") ||
+				alEqual(rtName, "rt_b_bytes_find_html_special") ||
 				alEqual(rtName, "rt_b_bytes_find_byte_in") ||
 				alEqual(rtName, "rt_b_bytes_scan_atom") ||
 				alEqual(rtName, "rt_b_bytes_find_json_special") ||
@@ -689,6 +690,7 @@ func xaBeX64RtFixedArityBLo(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_bytes_i64_at") ||
 			alEqual(rtName, "rt_b_bytes_skip_ws") ||
 			alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
+			alEqual(rtName, "rt_b_bytes_find_html_special") ||
 			alEqual(rtName, "rt_b_bytes_scan_atom")) {
 			return 2
 		} else if (alEqual(rtName, "rt_b_bytes_patch_u32") ||

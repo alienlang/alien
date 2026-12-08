@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 222 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2966,6 +2966,35 @@ function xaeBBytesFindByte(args, genv) {
     return bytesFindByte(s, i, b);
   } else {
     return xaeRaise("Index out of bounds");
+  }
+}
+
+/**
+ * Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+ * scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+ */
+function xaeBBytesFindHtmlSpecial(args, genv) {
+  xaeArity2(args, "bytes-find-html-special");
+  const s = xaeExpectStr(head(args), "bytes-find-html-special");
+  const i = head(tail(args));
+  if ((numberp(i) && al_truthy(xaeFix61p(i)))) {
+    return xaeHtmlSpecialAt(s, ((i < 0n) ? 0n : i), al_len(s));
+  } else {
+    return xaeRaise("Index out of bounds");
+  }
+}
+
+/** Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1. */
+function xaeHtmlSpecialAt(s, i, n) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const b = al_at(s, i);
+    if (((b === 34n) || (b === 38n) || (b === 39n) || (b === 60n) || (b === 62n))) {
+      return i;
+    } else {
+      return xaeHtmlSpecialAt(s, al_wrap((i + 1n)), n);
+    }
   }
 }
 

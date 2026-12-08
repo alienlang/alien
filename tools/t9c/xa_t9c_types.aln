@@ -1519,6 +1519,7 @@
          (eq h 'bytes-u32be-at) (eq h 'slice-ref) (eq h 'i32-vec-ref) (eq h 'u8-vec-ref) (eq h 'u8-vec-sum)
          (eq h 'string-find) (eq h 'bytes-find-byte) (eq h 'u8-vec-find)
          (eq h 'bytes-find-byte-in) (eq h 'bytes-find-json-special) (eq h 'bytes-skip-json-ws)
+         (eq h 'bytes-find-html-special)
          (eq h '+) (eq h '-) (eq h '*) (eq h '/)) 'i64)
     ((eq h 'mod) 'any)
     ((or (eq h '=) (eq h '<) (eq h '>) (eq h '<=) (eq h '>=)

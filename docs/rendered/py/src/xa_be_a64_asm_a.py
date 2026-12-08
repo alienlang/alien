@@ -1861,74 +1861,77 @@ def xa_be_a64_peep_rt_sv_p(lbl):
                                         (
                                             al_equal(lbl, "rt_b_bytes_skip_ws") or
                                             (
-                                                al_equal(lbl, "rt_b_bytes_scan_atom") or
+                                                al_equal(lbl, "rt_b_bytes_find_html_special") or
                                                 (
-                                                    al_equal(lbl, "rt_b_bytes_find_byte") or
+                                                    al_equal(lbl, "rt_b_bytes_scan_atom") or
                                                     (
-                                                        al_equal(lbl, "rt_b_map_get") or
+                                                        al_equal(lbl, "rt_b_bytes_find_byte") or
                                                         (
-                                                            al_equal(lbl, "rt_b_map_put") or
+                                                            al_equal(lbl, "rt_b_map_get") or
                                                             (
-                                                                al_equal(lbl, "rt_b_map_get_raw") or
+                                                                al_equal(lbl, "rt_b_map_put") or
                                                                 (
-                                                                    al_equal(lbl, "rt_b_map_get_sym_raw") or
+                                                                    al_equal(lbl, "rt_b_map_get_raw") or
                                                                     (
-                                                                        al_equal(lbl, "rt_b_map_has") or
+                                                                        al_equal(lbl, "rt_b_map_get_sym_raw") or
                                                                         (
-                                                                            al_equal(lbl, "rt_b_map_del") or
+                                                                            al_equal(lbl, "rt_b_map_has") or
                                                                             (
-                                                                                al_equal(lbl, "rt_b_map_keys") or
+                                                                                al_equal(lbl, "rt_b_map_del") or
                                                                                 (
-                                                                                    al_equal(lbl, "rt_b_make_map") or
+                                                                                    al_equal(lbl, "rt_b_map_keys") or
                                                                                     (
-                                                                                        al_equal(lbl, "rt_b_reverse") or
+                                                                                        al_equal(lbl, "rt_b_make_map") or
                                                                                         (
-                                                                                            al_equal(lbl, "rt_b_substring") or
+                                                                                            al_equal(lbl, "rt_b_reverse") or
                                                                                             (
-                                                                                                al_equal(lbl, "rt_b_lt") or
+                                                                                                al_equal(lbl, "rt_b_substring") or
                                                                                                 (
-                                                                                                    al_equal(lbl, "rt_b_gt") or
+                                                                                                    al_equal(lbl, "rt_b_lt") or
                                                                                                     (
-                                                                                                        al_equal(lbl, "rt_b_le") or
+                                                                                                        al_equal(lbl, "rt_b_gt") or
                                                                                                         (
-                                                                                                            al_equal(lbl, "rt_b_ge") or
+                                                                                                            al_equal(lbl, "rt_b_le") or
                                                                                                             (
-                                                                                                                al_equal(lbl, "rt_b_num_eq") or
+                                                                                                                al_equal(lbl, "rt_b_ge") or
                                                                                                                 (
-                                                                                                                    al_equal(lbl, "rt_b_char_code_at") or
+                                                                                                                    al_equal(lbl, "rt_b_num_eq") or
                                                                                                                     (
-                                                                                                                        al_equal(lbl, "rt_b_char_code") or
+                                                                                                                        al_equal(lbl, "rt_b_char_code_at") or
                                                                                                                         (
-                                                                                                                            al_equal(lbl, "rt_b_int") or
+                                                                                                                            al_equal(lbl, "rt_b_char_code") or
                                                                                                                             (
-                                                                                                                                al_equal(lbl, "rt_b_string_ref") or
+                                                                                                                                al_equal(lbl, "rt_b_int") or
                                                                                                                                 (
-                                                                                                                                    al_equal(lbl, "rt_b_car") or
+                                                                                                                                    al_equal(lbl, "rt_b_string_ref") or
                                                                                                                                     (
-                                                                                                                                        al_equal(lbl, "rt_b_cdr") or
+                                                                                                                                        al_equal(lbl, "rt_b_car") or
                                                                                                                                         (
-                                                                                                                                            al_equal(lbl, "rt_b_bytes_concat") or
+                                                                                                                                            al_equal(lbl, "rt_b_cdr") or
                                                                                                                                             (
-                                                                                                                                                al_equal(lbl, "rt_b_string_append") or
+                                                                                                                                                al_equal(lbl, "rt_b_bytes_concat") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(lbl, "rt_b_string_downcase") or
+                                                                                                                                                    al_equal(lbl, "rt_b_string_append") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(lbl, "rt_b_format_sexp") or
+                                                                                                                                                        al_equal(lbl, "rt_b_string_downcase") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(lbl, "rt_b_str") or
+                                                                                                                                                            al_equal(lbl, "rt_b_format_sexp") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(lbl, "rt_b_sym") or
+                                                                                                                                                                al_equal(lbl, "rt_b_str") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(lbl, "rt_b_len") or
+                                                                                                                                                                    al_equal(lbl, "rt_b_sym") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(lbl, "rt_b_length") or
+                                                                                                                                                                        al_equal(lbl, "rt_b_len") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(lbl, "rt_b_nth") or
+                                                                                                                                                                            al_equal(lbl, "rt_b_length") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(lbl, "rt_b_elt") or
+                                                                                                                                                                                al_equal(lbl, "rt_b_nth") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(lbl, "rt_b_member") or
-                                                                                                                                                                                    (al_equal(lbl, "rt_b_append") or (al_equal(lbl, "rt_b_assoc") or al_equal(lbl, "rt_b_put")))
+                                                                                                                                                                                    al_equal(lbl, "rt_b_elt") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(lbl, "rt_b_member") or
+                                                                                                                                                                                        (al_equal(lbl, "rt_b_append") or (al_equal(lbl, "rt_b_assoc") or al_equal(lbl, "rt_b_put")))
+                                                                                                                                                                                    )
                                                                                                                                                                                 )
                                                                                                                                                                             )
                                                                                                                                                                         )

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 23 effectful]
 # effects: sys-exec=1, io=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2412,6 +2412,32 @@ def xae_b_bytes_find_byte(args, genv):
         return bytes_find_byte(s, i, b)
     else:
         return xae_raise("Index out of bounds")
+
+# Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+# scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+def xae_b_bytes_find_html_special(args, genv):
+    xae_arity2(args, "bytes-find-html-special")
+    s = xae_expect_str(head(args), "bytes-find-html-special")
+    i = head(tail(args))
+    if (numberp(i) and al_truthy(xae_fix61p(i))):
+        return xae_html_special_at(s, (0 if (i < 0) else i), al_len(s))
+    else:
+        return xae_raise("Index out of bounds")
+
+# Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+def xae_html_special_at(s, i, n):
+    if (i >= n):
+        return -1
+    else:
+        b = al_at(s, i)
+        if (al_num_eq(b, 34) or
+            al_num_eq(b, 38) or
+            al_num_eq(b, 39) or
+            al_num_eq(b, 60) or
+            al_num_eq(b, 62)):
+            return i
+        else:
+            return xae_html_special_at(s, al_wrap((i + 1)), n)
 
 # Mirror the runtime's checked start offset and end-of-string sentinel.
 def xae_b_bytes_find_non_ascii(args, genv):

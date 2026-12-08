@@ -1,8 +1,8 @@
 ;;; ============================================================================
-;;; xa_air_rt_w1_data_str.aln - M4b Wave 1 Data, Groups C, F, G, H & I
+;;; xa_air_rt_w1_data_str.aln - M4b Wave 1 Data, Groups C, F, G, H, I & J
 ;;; in Alien-S v2: zero-copy slices and string utilities, streaming SHA-256 and
-;;; HMAC-SHA256, f32-beam-search graph walks, compact-code row scans and 2D byte
-;;; copies. Shard of the Wave 1 Data runtime (see xa_air_rt_w1_data.aln).
+;;; HMAC-SHA256, f32-beam-search graph walks, compact-code row scans, 2D byte
+;;; copies and the HTML special-byte scan. Shard of the Wave 1 Data runtime (see xa_air_rt_w1_data.aln).
 ;;;
 ;;; Strictly Stage-0 compliant (def, def-, let, if; zero non-tail direct self-recursion;
 ;;; xa-air-rt-w1d- namespace prefix). Every `def-` part helper lives in this shard with
@@ -14,6 +14,8 @@
 ;;;   (xa-air-rt-w1d-beam-search-routines) -> Group G f32-beam-search graph walks
 ;;;   (xa-air-rt-w1d-code-scan-routines) -> Group H compact-code row scans
 ;;;   (xa-air-rt-w1d-u8-2d-routines) -> Group I 2D byte copies (u8-vec-copy-str-2d, u8-vec-blit-2d)
+;;;   (xa-air-rt-w1d-html-scan-routines) -> Group J HTML special-byte scan (bytes-find-html-special)
+;;;   (xa-air-rt-w1d-html-data) -> Group J classifier splat rows (rt_d_simd_html)
 ;;;   (xa-air-rt-w1d-rng) -> f32-vec-rng-select diversity pruning routines
 ;;;   (xa-air-rt-w1d-strbuf-freeze-routines) -> zero-copy strbuf-to-str of a consumed builder
 ;;; ============================================================================
@@ -2508,3 +2510,250 @@
   (->> (xa-air-rt-w1d-vecx-part-03)
     (xa-append-fast (xa-air-rt-w1d-vecx-part-02))
     (xa-append-fast (xa-air-rt-w1d-vecx-part-01))))
+
+;;; ----------------------------------------------------------------------------
+;;; Routines Group J: HTML special-byte scan (bytes-find-html-special)
+;;; ----------------------------------------------------------------------------
+;;; The five HTML special bytes are `"` (34), `&` (38), `'` (39), `<` (60) and `>` (62). Three exact byte tests
+;;; classify them with no false positive: b == 34, (b | 1) == 39 (only 38 and 39) and (b | 2) == 62 (only 60 and 62).
+;;; The vector kernels apply the three tests to 16 (SSE2, NEON) or 32 (AVX2) bytes at a time with v.cmpeq and v.or,
+;;; the SWAR kernel to 8 bytes of a word, and the byte loops test bit b of the set mask 2^34 + 2^38 + 2^39 + 2^60 +
+;;; 2^62 = 5764608364847824896 for b < 64. Every kernel reads only bytes in [start, slen).
+
+;; Splat rows of the vector classifier (34, 1, 39, 2 and 62 at 32-byte strides): the SSE2 and NEON kernels read the
+;; first 16 bytes of a row and the AVX2 kernel all 32.
+(def xa-air-rt-w1d-html-data ()
+  (list (list 'data "rt_d_simd_html" "raw" (xa-air-rt-w1d-splats32-rev (list 62 2 39 1 34) nil))))
+
+;; Entry, full checks and the SWAR word scan of bytes-find-html-special.
+(def- xa-air-rt-w1d-html-scan-a ()
+  '(
+    ;; bytes-find-html-special fast path (string, fixnum start >= 0, not sandboxed): the combined tag check and the
+    ;; unsigned bounds fold of rt_b_bytes_find_byte. Fewer than 16 bytes go to the SWAR word scan with no vector setup.
+    ;; x86-64 tests the first 16 bytes inline (a short gap to the next special, common in markup, returns with no further
+    ;; jump) and a last block ending at slen when under 16 bytes remain (its bytes before pos + 16 were just found
+    ;; clean), then sends 64 or more remaining bytes on an AVX2 host to the AVX2 kernel and the rest to the 16-byte one.
+    (routine "rt_b_bytes_find_html_special" ((s val) (start val)) -> (val)
+      (attrs noguard)
+      (let ((ws i64 (val->i64 s))
+            (wstart i64 (val->i64 start)))
+        (if (or (!= (and (or (+ ws 6) wstart) 7) 0) (== (tc-load sandbox) 2))
+          (tailcall "rt_w1d_html_special_full" (i64->val ws) (i64->val wstart)))
+        (let ((pos i64 (sar wstart 3))
+              (slen i64 (load i64 (i64->ptr ws) 6)))
+          (if (u>= pos slen)
+            (if (< pos 0)
+              (tailcall "rt_w1d_html_special_full" (i64->val ws) (i64->val wstart))
+              (ret (i64->val -8))))
+          (let ((sp ptr (i64->ptr (+ ws 14))))
+            (if (> (+ pos 16) slen) (tailcall "rt_w1d_html_special_words" sp pos slen))
+            (impl
+              (x86-64
+                (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_html"))))
+                       (k34 (vec i8 16) (vload (vec i8 16) tb 0))
+                       (k1 (vec i8 16) (vload (vec i8 16) tb 32))
+                       (k39 (vec i8 16) (vload (vec i8 16) tb 64))
+                       (k2 (vec i8 16) (vload (vec i8 16) tb 96))
+                       (k62 (vec i8 16) (vload (vec i8 16) tb 128))
+                       (v (vec i8 16) (vload (vec i8 16) sp pos))
+                       (m i64 (vmask (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62)))))
+                       (p2 i64 (+ pos 16)))
+                  (if (!= m 0) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+                  (if (> (+ p2 16) slen)
+                    (progn
+                      (if (>= p2 slen) (ret (i64->val -8)))
+                      (let* ((last i64 (- slen 16))
+                             (w (vec i8 16) (vload (vec i8 16) sp last))
+                             (m2 i64 (vmask (vor (veq w k34) (vor (veq (vor w k1) k39) (veq (vor w k2) k62))))))
+                        (if (!= m2 0) (ret (fix-word (shl (+ last (ctz m2)) 3))))
+                        (ret (i64->val -8)))))
+                  (if (and (>= (- slen p2) 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                    (tailcall "rt_w1x_html_special_avx" sp p2 slen))
+                  (tailcall "rt_w1x_html_special_sse" sp p2 slen)))
+              (aarch64 (tailcall "rt_w1x_html_special_sse" sp pos slen))
+              (portable (tailcall "rt_w1d_html_special_words" sp pos slen)))))))
+
+    ;; Full bytes-find-html-special, reached from rt_b_bytes_find_html_special: a non-string raises Expected string, a
+    ;; non-fixnum start Index out of bounds, and a negative start scans from 0. Tier-1 sandbox mode 2 scans at most 64
+    ;; bytes per fuel unit and charges 1 + scanned / 64 units, as rt_w1d_bytes_find_byte_full does.
+    (routine "rt_w1d_html_special_full" ((s val) (start val)) -> (val)
+      (attrs noguard)
+      (let ((ws i64 (val->i64 s))
+            (wstart i64 (val->i64 start)))
+        (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        (if (!= (and wstart 7) 0) (progn (call-void "rt_prim_oob") (ret (nil))))
+        (let ((pos i64 (sar wstart 3))
+              (slen i64 (load i64 (i64->ptr ws) 6)))
+          (if (< pos 0) (set! pos 0))
+          (if (>= pos slen) (progn (call-void "rt_w1d_sb_charge" 1) (ret (i64->val -8))))
+          (if (!= (tc-load sandbox) 2) (tailcall "rt_b_bytes_find_html_special" (i64->val ws) (i64->val (shl pos 3))))
+          (let* ((sp ptr (i64->ptr (+ ws 14)))
+                 (tc i64 (tc-load base))
+                 (f i64 (load i64 (i64->ptr (+ tc 328)) 0))
+                 (p0 i64 pos)
+                 (lim i64 slen))
+            (if (<= f 0) (progn (call-void "rt_w1d_sb_charge" 1) (ret (i64->val -8))))
+            (if (and (<= f 1048576) (< (+ p0 (shl f 6)) slen)) (set! lim (+ p0 (shl f 6))))
+            (while (< pos lim)
+              (let ((b i64 (zext i64 (load i8 sp pos))))
+                (if (and (u< b 64) (!= (and (shr 5764608364847824896 b) 1) 0))
+                  (progn
+                    (call-void "rt_w1d_sb_charge" (+ 1 (shr (- pos p0) 6)))
+                    (ret (fix-word (shl pos 3))))))
+              (set! pos (+ pos 1)))
+            (if (< lim slen)
+              (call-void "rt_w1d_sb_charge" (+ f 1))
+              (call-void "rt_w1d_sb_charge" (+ 1 (shr (- slen p0) 6))))
+            (ret (i64->val -8))))))
+
+    ;; First HTML special in sp[pos, slen) (pos <= slen) as a fixnum val, -1 when absent: 8-byte SWAR words, where a
+    ;; zero byte of w ^ 0x22.., (w | 0x01..) ^ 0x27.. or (w | 0x02..) ^ 0x3e.. is a special and the lowest flagged lane
+    ;; of the joined haszero masks is the first one (a borrow only flags lanes above a zero byte). The last 1..7 bytes
+    ;; of a string of 8 or more take its last word shifted right past the bytes before pos (a vacated zero lane is no
+    ;; special and no shifted-out byte can borrow), shorter strings a byte loop.
+    (routine "rt_w1d_html_special_words" ((sp ptr) (pos i64) (slen i64)) -> (val)
+      (attrs noguard)
+      (let ((ones i64 72340172838076673)
+            (highs i64 -9187201950435737472))
+        (while (<= (+ pos 8) slen)
+          (let* ((w i64 (load i64 sp pos))
+                 (x1 i64 (xor w 2459565876494606882))
+                 (x2 i64 (xor (or w ones) 2821266740684990247))
+                 (x3 i64 (xor (or w 144680345676153346) 4485090715960753726))
+                 (hz i64 (and (or (and (- x1 ones) (xor x1 -1))
+                                  (or (and (- x2 ones) (xor x2 -1)) (and (- x3 ones) (xor x3 -1))))
+                              highs)))
+            (if (!= hz 0) (ret (fix-word (shl (+ pos (shr (ctz hz) 3)) 3)))))
+          (set! pos (+ pos 8)))
+        (if (>= pos slen) (ret (i64->val -8)))
+        (if (>= slen 8)
+          (let* ((w i64 (shr (load i64 sp (- slen 8)) (shl (- (+ pos 8) slen) 3)))
+                 (x1 i64 (xor w 2459565876494606882))
+                 (x2 i64 (xor (or w ones) 2821266740684990247))
+                 (x3 i64 (xor (or w 144680345676153346) 4485090715960753726))
+                 (hz i64 (and (or (and (- x1 ones) (xor x1 -1))
+                                  (or (and (- x2 ones) (xor x2 -1)) (and (- x3 ones) (xor x3 -1))))
+                              highs)))
+            (if (!= hz 0) (ret (fix-word (shl (+ pos (shr (ctz hz) 3)) 3))))
+            (ret (i64->val -8))))
+        (while (< pos slen)
+          (let ((b i64 (zext i64 (load i8 sp pos))))
+            (if (and (u< b 64) (!= (and (shr 5764608364847824896 b) 1) 0)) (ret (fix-word (shl pos 3)))))
+          (set! pos (+ pos 1)))
+        (ret (i64->val -8))))
+   ))
+
+;; The 16-byte and AVX2 vector kernels of bytes-find-html-special.
+(def- xa-air-rt-w1d-html-scan-b ()
+  '(
+    ;; First HTML special in sp[pos, slen) (pos + 16 <= slen) as a fixnum val, -1 when absent. x86-64 SSE2 tests 32
+    ;; bytes per iteration (two classifier masks joined), then one 16-byte block and one overlapping block ending at slen
+    ;; with the scanned bytes masked off; AArch64 NEON does the same with SMINV testing for a hit before the bitmasks
+    ;; locate it; other targets take the SWAR word scan.
+    (routine "rt_w1x_html_special_sse" ((sp ptr) (pos i64) (slen i64)) -> (val)
+      (attrs noguard)
+      (impl
+        (x86-64
+          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_html"))))
+                 (k34 (vec i8 16) (vload (vec i8 16) tb 0))
+                 (k1 (vec i8 16) (vload (vec i8 16) tb 32))
+                 (k39 (vec i8 16) (vload (vec i8 16) tb 64))
+                 (k2 (vec i8 16) (vload (vec i8 16) tb 96))
+                 (k62 (vec i8 16) (vload (vec i8 16) tb 128)))
+            (while (<= (+ pos 32) slen)
+              (let* ((v0 (vec i8 16) (vload (vec i8 16) sp pos))
+                     (v1 (vec i8 16) (vload (vec i8 16) sp (+ pos 16)))
+                     (m i64 (or (vmask (vor (veq v0 k34) (vor (veq (vor v0 k1) k39) (veq (vor v0 k2) k62))))
+                                (shl (vmask (vor (veq v1 k34) (vor (veq (vor v1 k1) k39) (veq (vor v1 k2) k62)))) 16))))
+                (if (!= m 0) (ret (fix-word (shl (+ pos (ctz m)) 3)))))
+              (set! pos (+ pos 32)))
+            (if (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) sp pos))
+                     (m i64 (vmask (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62))))))
+                (if (!= m 0) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+                (set! pos (+ pos 16))))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 16))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (m i64 (and (vmask (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62))))
+                                 (load i64 hm (shl (- pos last) 3)))))
+                (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
+            (ret (i64->val -8))))
+        (aarch64
+          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_html"))))
+                 (k34 (vec i8 16) (vload (vec i8 16) tb 0))
+                 (k1 (vec i8 16) (vload (vec i8 16) tb 32))
+                 (k39 (vec i8 16) (vload (vec i8 16) tb 64))
+                 (k2 (vec i8 16) (vload (vec i8 16) tb 96))
+                 (k62 (vec i8 16) (vload (vec i8 16) tb 128)))
+            (while (<= (+ pos 32) slen)
+              (let* ((v0 (vec i8 16) (vload (vec i8 16) sp pos))
+                     (v1 (vec i8 16) (vload (vec i8 16) sp (+ pos 16)))
+                     (e0 (vec i8 16) (vor (veq v0 k34) (vor (veq (vor v0 k1) k39) (veq (vor v0 k2) k62))))
+                     (e1 (vec i8 16) (vor (veq v1 k34) (vor (veq (vor v1 k1) k39) (veq (vor v1 k2) k62)))))
+                (if (!= (vred min (vor e0 e1)) 0)
+                  (let ((m0 i64 (vmask e0)))
+                    (if (!= m0 0) (ret (fix-word (shl (+ pos (ctz m0)) 3))))
+                    (ret (fix-word (shl (+ (+ pos 16) (ctz (vmask e1))) 3))))))
+              (set! pos (+ pos 32)))
+            (if (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) sp pos))
+                     (e (vec i8 16) (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62)))))
+                (if (!= (vred min e) 0) (ret (fix-word (shl (+ pos (ctz (vmask e))) 3))))
+                (set! pos (+ pos 16))))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 16))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (m i64 (and (vmask (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62))))
+                                 (load i64 hm (shl (- pos last) 3)))))
+                (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
+            (ret (i64->val -8))))
+        (portable (tailcall "rt_w1d_html_special_words" sp pos slen))))
+
+    ;; AVX2 first HTML special in sp[pos, slen) (slen - pos >= 64) as a fixnum val, -1 when absent: 64 bytes per
+    ;; iteration (two 32-byte classifier masks joined into one 64-bit mask), one more 32-byte block, then one overlapping
+    ;; block ending at slen with the scanned bytes masked off. Windows x64 allocates only xmm0..xmm5, too few for the
+    ;; five 32-byte splats (a spilled 256-bit vector has no lowering), so it takes the 16-byte kernel instead.
+    (routine "rt_w1x_html_special_avx" ((sp ptr) (pos i64) (slen i64)) -> (val)
+      (attrs noguard)
+      (impl
+        (x86-64
+          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_html"))))
+                 (k34 (vec i8 32) (vload (vec i8 32) tb 0))
+                 (k1 (vec i8 32) (vload (vec i8 32) tb 32))
+                 (k39 (vec i8 32) (vload (vec i8 32) tb 64))
+                 (k2 (vec i8 32) (vload (vec i8 32) tb 96))
+                 (k62 (vec i8 32) (vload (vec i8 32) tb 128)))
+            (while (<= (+ pos 64) slen)
+              (let* ((v0 (vec i8 32) (vload (vec i8 32) sp pos))
+                     (v1 (vec i8 32) (vload (vec i8 32) sp (+ pos 32)))
+                     (m i64 (or (vmask (vor (veq v0 k34) (vor (veq (vor v0 k1) k39) (veq (vor v0 k2) k62))))
+                                (shl (vmask (vor (veq v1 k34) (vor (veq (vor v1 k1) k39) (veq (vor v1 k2) k62)))) 32))))
+                (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ pos (ctz m)) 3))))))
+              (set! pos (+ pos 64)))
+            (if (<= (+ pos 32) slen)
+              (let* ((v (vec i8 32) (vload (vec i8 32) sp pos))
+                     (m i64 (vmask (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62))))))
+                (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ pos (ctz m)) 3)))))
+                (set! pos (+ pos 32))))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 32))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (v (vec i8 32) (vload (vec i8 32) sp last))
+                     (m i64 (and (vmask (vor (veq v k34) (vor (veq (vor v k1) k39) (veq (vor v k2) k62))))
+                                 (load i64 hm (shl (- pos last) 3)))))
+                (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ last (ctz m)) 3)))))))
+            (vzeroupper)
+            (ret (i64->val -8))))
+        (windows (tailcall "rt_w1x_html_special_sse" sp pos slen))
+        (portable (tailcall "rt_w1x_html_special_sse" sp pos slen))))
+   ))
+
+;; Returns the bytes-find-html-special routines (entry, full checks, SWAR word scan, 16-byte and AVX2 kernels).
+(def xa-air-rt-w1d-html-scan-routines ()
+  (xa-air-rt-w1d-concat
+    (list
+      (xa-air-rt-w1d-html-scan-a)
+      (xa-air-rt-w1d-html-scan-b))))
