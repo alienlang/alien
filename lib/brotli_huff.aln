@@ -9,8 +9,14 @@
     HuffTable make-hufftable hufftable-table hufftable-root-bits hufftable-size
     br-bits-new br-bits-with-work br-bits-reset-aux br-refill br-charge-work br-charge-aux
     br-read-bits br-align-zero br-read-var-u8 br-bit-len
-    br-huff-decode br-read-prefix-code br-read-prefix-trees br-read-context-map br-decode-block-count
-    br-cur-refill br-cur-read-bits br-cur-huff-decode br-cur-decode-block-count)
+    br-huff-decode br-read-prefix-code br-read-prefix-trees br-read-prefix-trees-flat
+    br-read-context-map br-pack-cmap br-decode-block-count
+    br-cur-refill br-cur-read-bits br-cur-huff-decode br-cur-flat-decode br-cur-decode-block-count
+    CatCfg make-catcfg catcfg-ntypes catcfg-bt catcfg-bc catcfg-init-blen
+    br-read-cat-cfg br-read-cmodes
+    br-utf8-lut0-str br-utf8-lut1-str br-signed-lut-str br-literal-ctx
+    br-ins-range-str br-cpy-range-str br-ins-extra-str br-cpy-extra-str br-ins-base br-cpy-base
+    br-copy-backref-4 br-ring-dist)
 
   (import result :as res)
 
@@ -752,4 +758,216 @@
                 (ex (i64-vec-ref c2 19)))
            (if (fx< ex 0)
              c2
-             (i64-vec-set c2 19 (fx+ (vec-ref (bcount-base) sym) ex)))))))))
+             (i64-vec-set c2 19 (fx+ (vec-ref (bcount-base) sym) ex))))))))
+
+  ;; Copy k i32 entries from src[0..k) into dst[off..off+k).
+  (def- copy-i32-slice ((src i32-vec) (dst !i32-vec) (i i64) (k i64) (off i64)) -> !i32-vec
+    (if (fx>= i k)
+      dst
+      (copy-i32-slice src (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) (fx+ i 1) k off)))
+
+  ;; Ensure flat !i32-vec holds at least need entries without exceeding max-aux, preserving flat[0..off).
+  (def- grow-flat-buf ((flat !i32-vec) (off i64) (need i64) (max-aux i64)) -> !i32-vec
+    (let ((cap (i32-vec-len flat)))
+      (if (fx<= need cap)
+        flat
+        (let* ((grown (fx+ cap (fxshr (if (fx> cap 512) cap 512) 1)))
+               (ncap0 (if (fx> need grown) need grown))
+               (ncap (if (fx> ncap0 max-aux) max-aux ncap0)))
+          (copy-i32-slice flat (i32-vec-make ncap 0) 0 off 0)))))
+
+  ;; Read count prefix codes directly into one contiguous flat i32-vec, dropping each temporary HuffTable immediately.
+  (def- read-trees-flat-loop ((st BrBits) (i i64) (count i64) (alpha i64) (off i64)
+                              (flat !i32-vec) (info !i32-vec))
+    -> (res/Result (pair (pair i32-vec i32-vec) BrBits) HuffErr)
+    (if (fx>= i count)
+      (res/Ok (cons (cons flat info) st))
+      (match (br-read-prefix-code st alpha)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (let* ((ht (car p))
+                (st1 (cdr p))
+                (sz (hufftable-size ht))
+                (rbits (hufftable-root-bits ht))
+                (rmask (if (fx= rbits 0) 0 (fx- (fxshl 1 rbits) 1)))
+                (need (fx+ off sz))
+                ((f0 !i32-vec) (grow-flat-buf flat off need (brbits-max-aux st1)))
+                ((f1 !i32-vec) (copy-i32-slice (hufftable-table ht) f0 0 sz off))
+                ((in1 !i32-vec) (i32-vec-set info i (fxor (fxshl off 8) rmask))))
+           (read-trees-flat-loop st1 (fx+ i 1) count alpha need f1 in1))))))
+
+  ;; Decode count prefix codes directly into (flat-table . info-vec) without retaining a duplicate vec of HuffTables.
+  (def br-read-prefix-trees-flat ((st BrBits) (count i64) (alpha i64))
+    -> (res/Result (pair (pair i32-vec i32-vec) BrBits) HuffErr)
+    (if (fx<= count 1)
+      (match (br-read-prefix-code st alpha)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (let* ((ht (car p))
+                (rbits (hufftable-root-bits ht))
+                (rmask (if (fx= rbits 0) 0 (fx- (fxshl 1 rbits) 1))))
+           (res/Ok (cons (cons (hufftable-table ht) (i32-vec-make 1 rmask)) (cdr p))))))
+      (let* ((cap0 (fxshl count 7))
+             (cap1 (if (fx> cap0 (brbits-max-aux st)) (brbits-max-aux st) cap0)))
+        (read-trees-flat-loop st 0 count alpha 0 (i32-vec-make cap1 0) (i32-vec-make count 0)))))
+
+  ;; Rewrite context-map indices cmap[i..n) to packed (base << 8) | rmask descriptors from info.
+  (def- pack-cmap-loop ((cmap i32-vec) (info i32-vec) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      dst
+      (pack-cmap-loop cmap info (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref info (i32-vec-ref cmap i))))))
+
+  ;; Pack a context map with flattened tree descriptors so each lookup needs one i32-vec-ref.
+  (def br-pack-cmap ((cmap i32-vec) (info i32-vec) (multi bool)) -> i32-vec
+    (if (not multi)
+      cmap
+      (let ((n (i32-vec-len cmap)))
+        (pack-cmap-loop cmap info 0 n (i32-vec-make n 0)))))
+
+  ;; Decode one symbol from flattened Huffman table descriptor meta ((base << 8) | rmask) on cur into slot 19.
+  (def br-cur-flat-decode ((src str) (slen i64) (cur !i64-vec) (flat i32-vec) (meta i64)) -> !i64-vec
+    (let ((base (fxshr meta 8))
+          (rmask (fxand meta 255)))
+      (if (fx= rmask 0)
+        (let ((work (i64-vec-ref cur 3)))
+          (if (fx< work 1)
+            (i64-vec-set cur 19 -1)
+            (i64-vec-set (i64-vec-set cur 3 (fx- work 1)) 19 (fxshr (i32-vec-ref flat base) 5))))
+        (let* (((c1 !i64-vec) (if (fx< (i64-vec-ref cur 2) 15) (br-cur-refill src slen cur) cur))
+               (work (i64-vec-ref c1 3)))
+          (if (fx< work 1)
+            (i64-vec-set c1 19 -1)
+            (let* ((bc (i64-vec-ref c1 2))
+                   (bb (i64-vec-ref c1 1))
+                   (e (i32-vec-ref flat (fx+ base (fxand bb rmask))))
+                   (bits (fxand e 31)))
+              (cond
+                ((fx<= bits 15)
+                 (if (fx> bits bc)
+                   (i64-vec-set c1 19 -2)
+                   (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb bits)) 2 (fx- bc bits))
+                                             3 (fx- work 1))
+                                19 (fxshr e 5))))
+                ((fx< bc 8) (i64-vec-set c1 19 -2))
+                (t
+                 (let* ((sbits (fx- bits 16))
+                        (soff (fxshr e 5))
+                        (e2 (i32-vec-ref flat (fx+ base (fx+ soff (fxand (fxshr bb 8) (fx- (fxshl 1 sbits) 1))))))
+                        (tot (fx+ 8 (fxand e2 31))))
+                   (if (fx> tot bc)
+                     (i64-vec-set c1 19 -2)
+                     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb tot)) 2 (fx- bc tot))
+                                               3 (fx- work 1))
+                                  19 (fxshr e2 5))))))))))))
+
+  ;; Placeholder empty Huffman table used when a block category has only one block type.
+  (def- empty-ht () -> HuffTable (make-hufftable (i32-vec-make 0 0) 0 0))
+
+  ;; Decoded block-switch parameters for one category (L, I, or D).
+  (struct CatCfg (ntypes i64) (bt HuffTable) (bc HuffTable) (init-blen i64))
+
+  ;; Decode NBLTYPES and optional block-type/block-count prefix codes and initial count for one category.
+  (def br-read-cat-cfg ((st BrBits)) -> (res/Result (pair CatCfg BrBits) HuffErr)
+    (match (br-read-var-u8 st)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p0)
+       (let ((nt (car p0)) (st0 (cdr p0)))
+         (if (fx<= nt 1)
+           (res/Ok (cons (make-catcfg 1 (empty-ht) (empty-ht) 16777216) st0))
+           (match (br-read-prefix-code st0 (fx+ nt 2))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p1)
+              (match (br-read-prefix-code (cdr p1) 26)
+                ((res/Err e) (res/Err e))
+                ((res/Ok p2)
+                 (match (br-decode-block-count (cdr p2) (car p2))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok p3)
+                    (res/Ok (cons (make-catcfg nt (car p1) (car p2) (car p3)) (cdr p3))))))))))))))
+
+  ;; Read n 2-bit literal context modes into an i32-vec.
+  (def- read-cmodes-loop ((st BrBits) (i i64) (n i64) (acc !i32-vec))
+    -> (res/Result (pair i32-vec BrBits) HuffErr)
+    (if (fx>= i n)
+      (res/Ok (cons acc st))
+      (match (br-read-bits st 2)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (read-cmodes-loop (cdr p) (fx+ i 1) n (i32-vec-set acc i (car p)))))))
+
+  ;; Read n 2-bit literal context modes for a compressed meta-block.
+  (def br-read-cmodes ((st BrBits) (n i64)) -> (res/Result (pair i32-vec BrBits) HuffErr)
+    (read-cmodes-loop st 0 n (i32-vec-make n 0)))
+
+  ;; RFC 7932 section 7.1 UTF8 context LUT0(0..255) encoded as ASCII ('A' + val).
+  (def br-utf8-lut0-str () -> str
+    "AAAAAAAAAEEAAEAAAAAAAAAAAAAAAAAAIMQMMUMQY]MMaMeMmmmmmmmmmmaaYi]MMquuuquuuquuuuuquuuuuquuuuuYM]MMMy}}}y}}}y}}}}}y}}}}}y}}}}}YM]MAABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD")
+
+  ;; RFC 7932 section 7.1 UTF8 context LUT1(0..255) encoded as ASCII ('0' + val).
+  (def br-utf8-lut1-str () -> str
+    "0000000000000000000000000000000001111111111111112222222222111111122222222222222222222222222111111333333333333333333333333331111000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000022222222222222222222222222222222")
+
+  ;; RFC 7932 section 7.1 Signed context LUT(0..255) encoded as ASCII ('0' + val).
+  (def br-signed-lut-str () -> str
+    "0111111111111111222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333344444444444444444444444444444444444444444444444444444444444444445555555555555555555555555555555555555555555555556666666666666667")
+
+  ;; Compute literal context id (0..63) for context mode (0..3) and previous two bytes (p1, p2).
+  (def br-literal-ctx ((mode i64) (p1 i64) (p2 i64)) -> i64
+    (cond
+      ((fx= mode 0) (fxand p1 63))
+      ((fx= mode 1) (fxshr p1 2))
+      ((fx= mode 2) (fxor (fx- (byte (br-utf8-lut0-str) p1) 65) (fxand (byte (br-utf8-lut1-str) p2) 3)))
+      (t (fxor (fxshl (fxand (byte (br-signed-lut-str) p1) 7) 3) (fxand (byte (br-signed-lut-str) p2) 7)))))
+
+  ;; RFC 7932 section 5 insert-and-copy range base table encoded as ASCII ('0' + base).
+  (def br-ins-range-str () -> str "0000880@8@@")
+  ;; RFC 7932 section 5 copy range base table encoded as ASCII ('0' + base).
+  (def br-cpy-range-str () -> str "080808@0@8@")
+  ;; RFC 7932 section 5 insert-length extra bits encoded as ASCII ('A' + extra).
+  (def br-ins-extra-str () -> str "AAAAAABBCCDDEEFFGHIJKMOY")
+  ;; RFC 7932 section 5 copy-length extra bits encoded as ASCII ('A' + extra).
+  (def br-cpy-extra-str () -> str "AAAAAAAABBCCDDEEFFGHIJKY")
+  ;; RFC 7932 section 5 insert-length base table (24 entries).
+  (def br-ins-base () -> (vec i64)
+    #(0 1 2 3 4 5 6 8 10 14 18 26 34 50 66 98 130 194 322 578 1090 2114 6210 22594))
+  ;; RFC 7932 section 5 copy-length base table (24 entries).
+  (def br-cpy-base () -> (vec i64)
+    #(2 3 4 5 6 7 8 9 10 12 14 18 22 30 38 54 70 102 134 198 326 582 1094 2118))
+
+  ;; Sequential 8x/4x-unrolled backref copy with inline 1..3 byte tail, valid for all dist >= 1.
+  (def br-copy-backref-4 ((out !u8-vec) (src-i i64) (dst-i i64) (rem i64)) -> !u8-vec
+    (cond
+      ((fx>= rem 8)
+       (let* (((o0 !u8-vec) (u8-vec-set out dst-i (u8-vec-ref out src-i)))
+              ((o1 !u8-vec) (u8-vec-set o0 (fx+ dst-i 1) (u8-vec-ref o0 (fx+ src-i 1))))
+              ((o2 !u8-vec) (u8-vec-set o1 (fx+ dst-i 2) (u8-vec-ref o1 (fx+ src-i 2))))
+              ((o3 !u8-vec) (u8-vec-set o2 (fx+ dst-i 3) (u8-vec-ref o2 (fx+ src-i 3))))
+              ((o4 !u8-vec) (u8-vec-set o3 (fx+ dst-i 4) (u8-vec-ref o3 (fx+ src-i 4))))
+              ((o5 !u8-vec) (u8-vec-set o4 (fx+ dst-i 5) (u8-vec-ref o4 (fx+ src-i 5))))
+              ((o6 !u8-vec) (u8-vec-set o5 (fx+ dst-i 6) (u8-vec-ref o5 (fx+ src-i 6))))
+              ((o7 !u8-vec) (u8-vec-set o6 (fx+ dst-i 7) (u8-vec-ref o6 (fx+ src-i 7)))))
+         (br-copy-backref-4 o7 (fx+ src-i 8) (fx+ dst-i 8) (fx- rem 8))))
+      ((fx>= rem 4)
+       (let* (((o0 !u8-vec) (u8-vec-set out dst-i (u8-vec-ref out src-i)))
+              ((o1 !u8-vec) (u8-vec-set o0 (fx+ dst-i 1) (u8-vec-ref o0 (fx+ src-i 1))))
+              ((o2 !u8-vec) (u8-vec-set o1 (fx+ dst-i 2) (u8-vec-ref o1 (fx+ src-i 2))))
+              ((o3 !u8-vec) (u8-vec-set o2 (fx+ dst-i 3) (u8-vec-ref o2 (fx+ src-i 3)))))
+         (br-copy-backref-4 o3 (fx+ src-i 4) (fx+ dst-i 4) (fx- rem 4))))
+      ((fx= rem 3)
+       (let* (((o0 !u8-vec) (u8-vec-set out dst-i (u8-vec-ref out src-i)))
+              ((o1 !u8-vec) (u8-vec-set o0 (fx+ dst-i 1) (u8-vec-ref o0 (fx+ src-i 1)))))
+         (u8-vec-set o1 (fx+ dst-i 2) (u8-vec-ref o1 (fx+ src-i 2)))))
+      ((fx= rem 2)
+       (let (((o0 !u8-vec) (u8-vec-set out dst-i (u8-vec-ref out src-i))))
+         (u8-vec-set o0 (fx+ dst-i 1) (u8-vec-ref o0 (fx+ src-i 1)))))
+      ((fx= rem 1) (u8-vec-set out dst-i (u8-vec-ref out src-i)))
+      (t out)))
+
+  ;; Resolve short distance code (0 <= dcode < 16) from the stream-wide distance ring (r0..r3).
+  (def br-ring-dist ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (dcode i64)) -> i64
+    (cond ((fx= dcode 0) r0) ((fx= dcode 1) r1) ((fx= dcode 2) r2) ((fx= dcode 3) r3)
+          ((fx= dcode 4) (fx- r0 1)) ((fx= dcode 5) (fx+ r0 1))
+          ((fx= dcode 6) (fx- r0 2)) ((fx= dcode 7) (fx+ r0 2))
+          ((fx= dcode 8) (fx- r0 3)) ((fx= dcode 9) (fx+ r0 3))
+          ((fx= dcode 10) (fx- r1 1)) ((fx= dcode 11) (fx+ r1 1))
+          ((fx= dcode 12) (fx- r1 2)) ((fx= dcode 13) (fx+ r1 2))
+          ((fx= dcode 14) (fx- r1 3)) (t (fx+ r1 3)))))

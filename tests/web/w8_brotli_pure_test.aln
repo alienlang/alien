@@ -461,6 +461,55 @@
               (match (creq/req-decode small-plan br-req)
                 ((creq/ReqDecodeReject 413 (creq/DecodeOutputLimit) _) t) (_ nil))))))
 
+;; Verify fast-path edge boundaries: dist == cpy-len, 16-byte blit threshold, overlapping backrefs,
+;; EOF near pos+4/pos+8, dynamic output growth (>64 KiB from tiny compressed input), and huge-mlen bombs.
+(def- test-fast-path-edges ((d br/BrotliDict)) -> bool
+  (let ((d15 (hx "1b3b00f8c50dc6f6c6ca702a04e8402c6a1e593d7b0f"))
+        (d16 (hx "1b3f00f8e5c1b8bd23c2a91840052416358fac9ebd07"))
+        (exact16 (hx "1b1f00f8e5c1b8bd2342a91840018945cd23ab67ef01"))
+        (d17 (hx "1b4300f8e5b1b1bda9d6b02a400003128b9a4756cfdefb00"))
+        (d32 (hx "1b7f00f865d8b87903dfb403c378c11a408409655c48a58d753ec4944b6d7dccb5cf7d1f"))
+        (ov1 (hx "1b3f00f825b0e28c00c000"))
+        (ov3 (hx "1b5900f825b1b2b402b320206a"))
+        (ov7 (hx "1b5300f80536606c6ecc802d127890d31d"))
+        (short4 (hx "8b0080616203"))
+        (short8 (hx "8b028068656c6c6f2103"))
+        (q4-multi (hx "1b4f0500444fd695f4144cea3766369ac9749272acac158d7ecb0d34781e51dc2522e7980f1c1d51"))
+        (big80k (hx "5bff3f815f1e8c9b37703a1e8c0154bd09002416358fac9ebd07"))
+        (huge-mlen-bomb (hx "f2ffffff0000")))
+    (and (chk "dist=15 below 16B blit threshold"
+              (equal (br/brotli-decompress-limits d d15 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNO" 4))))
+         (chk "dist=16 exact 16B blit threshold (4x)"
+              (equal (br/brotli-decompress-limits d d16 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNOP" 4))))
+         (chk "dist == cpy-len == 16 exact non-overlap boundary"
+              (equal (br/brotli-decompress-limits d exact16 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNOP" 2))))
+         (chk "dist=17 above 16B blit threshold"
+              (equal (br/brotli-decompress-limits d d17 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNOPQ" 4))))
+         (chk "dist=32 bulk blit"
+              (equal (br/brotli-decompress-limits d d32 256 16777216)
+                     (br/BrotliOk (rep-str "0123456789abcdefghijklmnopqrstuv" 4))))
+         (chk "overlapping backref dist=1 (RLE 64B)"
+              (equal (br/brotli-decompress-limits d ov1 256 16777216) (br/BrotliOk (rep-str "X" 64))))
+         (chk "overlapping backref dist=3 (90B)"
+              (equal (br/brotli-decompress-limits d ov3 256 16777216) (br/BrotliOk (rep-str "XYZ" 30))))
+         (chk "overlapping backref dist=7 (84B)"
+              (equal (br/brotli-decompress-limits d ov7 256 16777216) (br/BrotliOk (rep-str "1234567" 12))))
+         (chk "EOF near pos+4 (6-byte stream)"
+              (equal (br/brotli-decompress-limits d short4 64 16777216) (br/BrotliOk "ab")))
+         (chk "EOF near pos+8 (10-byte stream)"
+              (equal (br/brotli-decompress-limits d short8 64 16777216) (br/BrotliOk "hello!")))
+         (chk "q4 multi-tree context-modeled HTML"
+              (equal (br/brotli-decompress-limits d q4-multi 4096 16777216)
+                     (br/BrotliOk (rep-str "<div>alpha beta gamma delta</div>\n" 40))))
+         (chk "26B -> 80 KiB dynamic output growth past 64 KiB initial cap hint"
+              (equal (br/brotli-decompress-limits d big80k 131072 16777216)
+                     (br/BrotliOk (rep-str "0123456789ABCDEF" 5120))))
+         (chk "80 KiB stream hits OutputLimit at 65535"
+              (equal (br/brotli-decompress-limits d big80k 65535 16777216) (br/BrotliOutputLimit)))
+         (chk "6B huge-mlen (16 MiB) bomb fails closed without huge upfront alloc"
+              (match (br/brotli-decompress-limits d huge-mlen-bomb 16777216 16777216)
+                ((br/BrotliCorrupt _) t) (_ nil))))))
+
 ;; Run all pure RFC 7932 Brotli conformance, precedence, aux-cap, and wiring checks.
 (def main () -> str
   (match (br/brotli-dict-load)
@@ -473,6 +522,7 @@
               (test-hostile-work-streams d)
               (test-small-window-300k d)
               (test-precedence-and-aux-caps d)
+              (test-fast-path-edges d)
               (test-br-wiring d))
        "PASS w8_brotli_pure_test"
        (error "FAIL: w8_brotli_pure_test")))))
