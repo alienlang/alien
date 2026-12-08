@@ -1,5 +1,6 @@
 /* Linux development adapter: local TCP and nanosecond stat for touch_cli.aln.
- * The CLI owns compilation, HMAC framing, sequencing and retry policy. */
+ * The CLI owns compilation, HMAC framing, sequencing and retry policy of the
+ * reload bridge. The push hub authenticates its own AMDV v2 clients. */
 #define _GNU_SOURCE
 #include "AMUIKitMockRuntime.h"
 #include "am_runtime.h"
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,7 +56,21 @@ enum {
     AMDV_KIND_DIAG_ERR = 3,
     AMDV_KIND_REPLAY_AMBC = 4,
     AMDV_KIND_PING = 5,
-    PUSH_MAX_CLIENTS = 16
+    AMDV_KIND_HELLO = 6, /* hub -> client: version, session id, hub nonce */
+    AMDV_KIND_AUTH = 7,  /* client -> hub: client nonce, session id, HMAC proof */
+    AMDV_VERSION = 2,
+    AMDV_KEY_BYTES = 32,
+    AMDV_SID_BYTES = 8,
+    AMDV_NONCE_BYTES = 32,
+    AMDV_TAG_BYTES = 32,
+    AMDV_HELLO_BYTES = 4 + AMDV_SID_BYTES + AMDV_NONCE_BYTES,
+    AMDV_AUTH_BYTES = AMDV_NONCE_BYTES + AMDV_SID_BYTES + 32,
+    PUSH_MAX_CLIENTS = 16,
+    PUSH_MAX_PENDING = 16,
+    PUSH_AUTH_MS = 2000,
+    PUSH_CATCHUP_MS = 3000,
+    PUSH_RING_FRAMES = 64,
+    PUSH_RING_BYTES = 8 * 1024 * 1024
 };
 
 static int64_t now_ns(clockid_t clock) {
@@ -601,14 +617,275 @@ static bool read_line_fd(int fd, char *buf, size_t cap, char first) {
     return false;
 }
 
-static void evict_client(int *clients, int idx) {
-    if (clients[idx] >= 0) {
-        close(clients[idx]);
-        clients[idx] = -1;
+static uint64_t rd_u64_le(const uint8_t *p) {
+    return (uint64_t)rd_u32_le(p) | ((uint64_t)rd_u32_le(p + 4) << 32);
+}
+
+/* ------------------------------------------------------------------------- */
+/* AMDV v2 push hub. Every accepted socket first gets HELLO (version, session */
+/* id, hub nonce) and must answer with AUTH, an HMAC-SHA256 proof under the   */
+/* per-session key, within PUSH_AUTH_MS. Only then does it take a broadcast   */
+/* slot. Each frame it receives is followed by a 32-byte tag under a key      */
+/* bound to both nonces and a per-connection counter, so a process that does  */
+/* not hold the key can neither read the stream nor impersonate the hub. A    */
+/* ring of recent frames and the newest full AMBC image catch up a client     */
+/* that reconnects: missed frames are replayed in order, or the image is sent */
+/* first when the ring no longer reaches back to the client's resume point.   */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int fd;
+    uint64_t ctr;                 /* frames tagged on this connection so far */
+    uint8_t kc[32];               /* per-connection frame key */
+} PushClient;
+
+typedef struct {
+    int fd;
+    int64_t deadline_ns;
+    size_t got;
+    uint8_t nonce_h[AMDV_NONCE_BYTES];
+    uint8_t buf[AMDV_HDR_BYTES + AMDV_AUTH_BYTES];
+} PushPending;
+
+typedef struct {
+    uint8_t kind;
+    uint64_t seq;
+    uint32_t len;
+    uint8_t *data;
+    uint8_t digest[32];           /* SHA-256 of data, computed once per frame */
+} PushRec;
+
+typedef struct {
+    uint8_t key[AMDV_KEY_BYTES];
+    uint8_t sid[AMDV_SID_BYTES];
+    uint8_t empty_digest[32];
+    PushClient clients[PUSH_MAX_CLIENTS];
+    PushPending pending[PUSH_MAX_PENDING];
+    PushRec ring[PUSH_RING_FRAMES];
+    int ring_start;
+    int ring_count;
+    size_t ring_bytes;
+    uint64_t ring_floor;          /* every stored frame with seq > ring_floor is still in the ring */
+    uint64_t head_seq;            /* newest stored frame or snapshot epoch */
+    PushRec snap;                 /* newest full AMBC image */
+    bool snap_valid;
+} PushHub;
+
+static bool ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint8_t d = 0;
+    for (size_t i = 0; i < n; ++i) d |= (uint8_t)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+/* AUTH proof: HMAC(K, "AMDV2 auth" || nonce_h || nonce_c || sid || u64le(resume_seq)). */
+static void amdv_auth_mac(const uint8_t *key, const uint8_t *nonce_h, const uint8_t *nonce_c,
+                          const uint8_t *sid, uint64_t resume, uint8_t out[32]) {
+    uint8_t m[10 + 2 * AMDV_NONCE_BYTES + AMDV_SID_BYTES + 8];
+    memcpy(m, "AMDV2 auth", 10);
+    memcpy(m + 10, nonce_h, AMDV_NONCE_BYTES);
+    memcpy(m + 10 + AMDV_NONCE_BYTES, nonce_c, AMDV_NONCE_BYTES);
+    memcpy(m + 10 + 2 * AMDV_NONCE_BYTES, sid, AMDV_SID_BYTES);
+    wr_u64_le(m + 10 + 2 * AMDV_NONCE_BYTES + AMDV_SID_BYTES, resume);
+    am_hmac_sha256(key, AMDV_KEY_BYTES, m, sizeof(m), out);
+}
+
+/* Per-connection frame key: HMAC(K, "AMDV2 conn" || nonce_h || nonce_c). */
+static void amdv_conn_key(const uint8_t *key, const uint8_t *nonce_h, const uint8_t *nonce_c, uint8_t out[32]) {
+    uint8_t m[10 + 2 * AMDV_NONCE_BYTES];
+    memcpy(m, "AMDV2 conn", 10);
+    memcpy(m + 10, nonce_h, AMDV_NONCE_BYTES);
+    memcpy(m + 10 + AMDV_NONCE_BYTES, nonce_c, AMDV_NONCE_BYTES);
+    am_hmac_sha256(key, AMDV_KEY_BYTES, m, sizeof(m), out);
+}
+
+/* Frame tag: HMAC(Kc, u64le(ctr) || 17-byte header || SHA-256(payload)). */
+static void amdv_frame_tag(const uint8_t *kc, uint64_t ctr, const uint8_t *hdr, const uint8_t *digest,
+                           uint8_t out[32]) {
+    uint8_t m[8 + AMDV_HDR_BYTES + 32];
+    wr_u64_le(m, ctr);
+    memcpy(m + 8, hdr, AMDV_HDR_BYTES);
+    memcpy(m + 8 + AMDV_HDR_BYTES, digest, 32);
+    am_hmac_sha256(kc, 32, m, sizeof(m), out);
+}
+
+static void amdv_header(uint8_t *hdr, uint8_t kind, uint64_t seq, uint32_t len) {
+    wr_u32_le(hdr, AMDV_MAGIC);
+    hdr[4] = kind;
+    wr_u64_le(hdr + 5, seq);
+    wr_u32_le(hdr + 13, len);
+}
+
+static bool write_all_fd(int fd, const uint8_t *p, size_t n) {
+    while (n) {
+        ssize_t got = write(fd, p, n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        p += got;
+        n -= (size_t)got;
+    }
+    return true;
+}
+
+/* A fresh per-session key goes to a new 0600 file renamed over `path`, so a stale
+ * file or a planted symlink there is replaced, never written through. */
+static bool write_key_file(const char *path, const uint8_t *key) {
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = write_all_fd(fd, key, AMDV_KEY_BYTES);
+    if (close(fd) != 0) ok = false;
+    if (ok && rename(tmp, path) == 0) return true;
+    unlink(tmp);
+    return false;
+}
+
+/* A provisioned key must be a 32-byte regular file of this user that group and
+ * others cannot read, as ssh requires of private keys. */
+static bool load_key_file(const char *path, uint8_t *key) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+              (st.st_mode & 077) == 0 && st.st_size == AMDV_KEY_BYTES && read_exact_fd(fd, key, AMDV_KEY_BYTES);
+    close(fd);
+    return ok;
+}
+
+static void rec_free(PushRec *r) {
+    free(r->data);
+    r->data = NULL;
+    r->len = 0;
+}
+
+/* Fill an empty record with a copy of data; false on allocation failure. */
+static bool rec_set(PushRec *r, uint8_t kind, uint64_t seq, const uint8_t *data, uint32_t len,
+                    const uint8_t *digest) {
+    uint8_t *copy = NULL;
+    if (len) {
+        copy = malloc(len);
+        if (!copy) return false;
+        memcpy(copy, data, len);
+    }
+    r->kind = kind;
+    r->seq = seq;
+    r->len = len;
+    r->data = copy;
+    memcpy(r->digest, digest, 32);
+    return true;
+}
+
+static void ring_evict_oldest(PushHub *h) {
+    PushRec *r = &h->ring[h->ring_start];
+    h->ring_floor = r->seq;
+    h->ring_bytes -= r->len;
+    rec_free(r);
+    h->ring_start = (h->ring_start + 1) % PUSH_RING_FRAMES;
+    h->ring_count--;
+}
+
+/* Forget every stored frame: clients behind `floor` then take the snapshot. */
+static void ring_clear(PushHub *h, uint64_t floor) {
+    while (h->ring_count) ring_evict_oldest(h);
+    h->ring_start = 0;
+    h->ring_floor = floor;
+}
+
+/* Keep a broadcast frame for catch-up, evicting the oldest past the frame or byte cap. */
+static void ring_push(PushHub *h, uint8_t kind, uint64_t seq, const uint8_t *data, uint32_t len,
+                      const uint8_t *digest) {
+    while (h->ring_count == PUSH_RING_FRAMES || (h->ring_count && h->ring_bytes + len > PUSH_RING_BYTES))
+        ring_evict_oldest(h);
+    PushRec *r = &h->ring[(h->ring_start + h->ring_count) % PUSH_RING_FRAMES];
+    if (!rec_set(r, kind, seq, data, len, digest)) {
+        ring_clear(h, seq);
+        return;
+    }
+    h->ring_count++;
+    h->ring_bytes += len;
+}
+
+/* Replace the catch-up image; it is invalid when the copy cannot be made. */
+static void snap_set(PushHub *h, uint8_t kind, uint64_t seq, const uint8_t *data, uint32_t len) {
+    uint8_t digest[32];
+    am_sha256(data, len, digest);
+    rec_free(&h->snap);
+    h->snap_valid = rec_set(&h->snap, kind, seq, data, len, digest);
+}
+
+static void evict_client(PushClient *c) {
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
     }
 }
 
-static void accept_push_clients(int listener, int *clients) {
+static void drop_pending(PushPending *p) {
+    if (p->fd >= 0) {
+        close(p->fd);
+        p->fd = -1;
+    }
+}
+
+/* Blocking-with-deadline send on a non-blocking socket. */
+static bool send_until(int fd, const uint8_t *p, size_t n, int64_t deadline) {
+    while (n) {
+        int64_t left = deadline - now_ns(CLOCK_MONOTONIC);
+        if (left <= 0) return false;
+        ssize_t got = send(fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (got > 0) {
+            p += got;
+            n -= (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pf = {fd, POLLOUT, 0};
+            int rc = poll(&pf, 1, (int)((left + 999999) / 1000000));
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc <= 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/* Send one stored record to one client with the next tag of its connection. */
+static bool send_rec(PushClient *c, const PushRec *r, int64_t deadline) {
+    uint8_t hdr[AMDV_HDR_BYTES], tag[AMDV_TAG_BYTES];
+    amdv_header(hdr, r->kind, r->seq, r->len);
+    amdv_frame_tag(c->kc, c->ctr++, hdr, r->digest, tag);
+    return send_until(c->fd, hdr, sizeof(hdr), deadline) &&
+           (r->len == 0 || send_until(c->fd, r->data, r->len, deadline)) &&
+           send_until(c->fd, tag, sizeof(tag), deadline);
+}
+
+/* Bring a newly authenticated client to the head: replay the ring after its resume point
+ * when the ring still reaches back that far, else send the newest full image first. A
+ * different session id, or a resume point past the head, is a client that has nothing of
+ * this session. A PING carrying head_seq always ends catch-up. */
+static bool push_catch_up(PushHub *h, PushClient *c, const uint8_t *sid, uint64_t resume) {
+    int64_t deadline = now_ns(CLOCK_MONOTONIC) + (int64_t)PUSH_CATCHUP_MS * 1000000;
+    bool same = memcmp(sid, h->sid, AMDV_SID_BYTES) == 0 && resume <= h->head_seq;
+    uint64_t from = same ? resume : 0;
+    if ((!same || resume < h->ring_floor) && h->snap_valid && (!same || h->snap.seq > resume)) {
+        if (!send_rec(c, &h->snap, deadline)) return false;
+        from = h->snap.seq;
+    }
+    for (int i = 0; i < h->ring_count; ++i) {
+        const PushRec *r = &h->ring[(h->ring_start + i) % PUSH_RING_FRAMES];
+        if (r->seq > from && !send_rec(c, r, deadline)) return false;
+    }
+    PushRec sync = {AMDV_KIND_PING, h->head_seq, 0, NULL, {0}};
+    memcpy(sync.digest, h->empty_digest, 32);
+    return send_rec(c, &sync, deadline);
+}
+
+/* Every accepted socket gets HELLO and joins the bounded pending set; when it is full the
+ * oldest pending socket makes room, so unauthenticated peers never hold a broadcast slot. */
+static void accept_push_clients(PushHub *h, int listener) {
     for (;;) {
         int cfd = accept(listener, NULL, NULL);
         if (cfd < 0) {
@@ -617,89 +894,185 @@ static void accept_push_clients(int listener, int *clients) {
         }
         cfd = low_latency(cfd);
         if (cfd < 0) continue;
-        if (!set_nonblock(cfd)) {
+        int slot = 0;
+        for (int i = 0; i < PUSH_MAX_PENDING; ++i) {
+            if (h->pending[i].fd < 0) { slot = i; break; }
+            if (h->pending[i].deadline_ns < h->pending[slot].deadline_ns) slot = i;
+        }
+        PushPending *p = &h->pending[slot];
+        drop_pending(p);
+        uint8_t hello[AMDV_HDR_BYTES + AMDV_HELLO_BYTES];
+        amdv_header(hello, AMDV_KIND_HELLO, h->head_seq, AMDV_HELLO_BYTES);
+        wr_u32_le(hello + AMDV_HDR_BYTES, AMDV_VERSION);
+        memcpy(hello + AMDV_HDR_BYTES + 4, h->sid, AMDV_SID_BYTES);
+        if (!set_nonblock(cfd) || !entropy(p->nonce_h, AMDV_NONCE_BYTES)) {
             close(cfd);
             continue;
         }
-        int slot = -1;
-        for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
-            if (clients[i] < 0) { slot = i; break; }
+        memcpy(hello + AMDV_HDR_BYTES + 4 + AMDV_SID_BYTES, p->nonce_h, AMDV_NONCE_BYTES);
+        if (send(cfd, hello, sizeof(hello), MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)sizeof(hello)) {
+            close(cfd);
+            continue;
         }
-        if (slot < 0) {
-            for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
-                uint8_t peek = 0;
-                ssize_t r = recv(clients[i], &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    evict_client(clients, i);
-                    slot = i;
-                    break;
-                }
-            }
-        }
-        if (slot >= 0) clients[slot] = cfd;
-        else close(cfd);
+        p->fd = cfd;
+        p->got = 0;
+        p->deadline_ns = now_ns(CLOCK_MONOTONIC) + (int64_t)PUSH_AUTH_MS * 1000000;
     }
 }
 
-static void prune_idle_client(int *clients, int idx, short revents) {
-    if (clients[idx] < 0) return;
+/* A free broadcast slot, reclaiming one whose peer already hung up; -1 when all are live. */
+static int free_client_slot(PushHub *h) {
+    for (int i = 0; i < PUSH_MAX_CLIENTS; ++i)
+        if (h->clients[i].fd < 0) return i;
+    for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
+        uint8_t peek = 0;
+        ssize_t r = recv(h->clients[i].fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            evict_client(&h->clients[i]);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool auth_header_ok(const uint8_t *b) {
+    return rd_u32_le(b) == AMDV_MAGIC && b[4] == AMDV_KIND_AUTH && rd_u32_le(b + 13) == AMDV_AUTH_BYTES;
+}
+
+/* Collect the fixed-size AUTH; a valid proof promotes the socket to a broadcast slot and
+ * runs catch-up, while EOF, a malformed header (checked as soon as it is complete, so an
+ * HTTP request or other garbage is dropped at once) or a wrong proof closes it. */
+static void pending_input(PushHub *h, PushPending *p) {
+    const size_t want = sizeof(p->buf);
+    while (p->got < want) {
+        ssize_t r = recv(p->fd, p->buf + p->got, want - p->got, MSG_DONTWAIT);
+        if (r > 0) {
+            p->got += (size_t)r;
+            if (p->got >= AMDV_HDR_BYTES && !auth_header_ok(p->buf)) {
+                drop_pending(p);
+                return;
+            }
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        drop_pending(p);
+        return;
+    }
+    const uint8_t *b = p->buf, *nonce_c = b + AMDV_HDR_BYTES, *sid = nonce_c + AMDV_NONCE_BYTES;
+    uint64_t resume = rd_u64_le(b + 5);
+    uint8_t mac[32];
+    amdv_auth_mac(h->key, p->nonce_h, nonce_c, sid, resume, mac);
+    bool ok = auth_header_ok(b) && ct_equal(mac, sid + AMDV_SID_BYTES, 32);
+    int slot = ok ? free_client_slot(h) : -1;
+    if (slot < 0) {
+        drop_pending(p);
+        return;
+    }
+    PushClient *c = &h->clients[slot];
+    amdv_conn_key(h->key, p->nonce_h, nonce_c, c->kc);
+    c->fd = p->fd;
+    c->ctr = 0;
+    p->fd = -1;
+    if (!push_catch_up(h, c, sid, resume)) evict_client(c);
+}
+
+/* Close pending sockets past their AUTH deadline; ms until the next deadline, or -1. */
+static int expire_pending(PushHub *h) {
+    int64_t now = now_ns(CLOCK_MONOTONIC), next = -1;
+    for (int i = 0; i < PUSH_MAX_PENDING; ++i) {
+        PushPending *p = &h->pending[i];
+        if (p->fd < 0) continue;
+        int64_t left = p->deadline_ns - now;
+        if (left <= 0) drop_pending(p);
+        else if (next < 0 || left < next) next = left;
+    }
+    return next < 0 ? -1 : (int)((next + 999999) / 1000000);
+}
+
+static void prune_idle_client(PushClient *c, short revents) {
+    if (c->fd < 0) return;
     if (revents & (POLLHUP | POLLERR | POLLRDHUP)) {
-        evict_client(clients, idx);
+        evict_client(c);
         return;
     }
     if (revents & POLLIN) {
         uint8_t drain[256];
         int chunks = 0;
         for (;;) {
-            ssize_t r = recv(clients[idx], drain, sizeof(drain), MSG_DONTWAIT);
+            ssize_t r = recv(c->fd, drain, sizeof(drain), MSG_DONTWAIT);
             if (r > 0) {
                 if (++chunks >= 64) {
                     /* Evict a peer flooding unexpected inbound bytes on a push-only socket. */
-                    evict_client(clients, idx);
+                    evict_client(c);
                     break;
                 }
                 continue;
             }
             if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                evict_client(clients, idx);
+                evict_client(c);
             }
             break;
         }
     }
 }
 
-static void prune_all_clients(int *clients) {
+static void prune_all_clients(PushHub *h) {
     for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
-        if (clients[i] < 0) continue;
-        struct pollfd p = {clients[i], POLLIN | POLLRDHUP | POLLHUP | POLLERR, 0};
-        if (poll(&p, 1, 0) > 0 && p.revents) prune_idle_client(clients, i, p.revents);
+        PushClient *c = &h->clients[i];
+        if (c->fd < 0) continue;
+        struct pollfd p = {c->fd, POLLIN | POLLRDHUP | POLLHUP | POLLERR, 0};
+        if (poll(&p, 1, 0) > 0 && p.revents) prune_idle_client(c, p.revents);
     }
 }
 
-/* Non-blocking fast broadcast across all healthy clients, then bounded drain/evict for slow peers. */
-static int broadcast_frame(int *clients, const uint8_t *frame, size_t total, int64_t *push_us_out) {
+/* Non-blocking send of the rest of one tagged frame (frame bytes, then this client's tag). */
+static bool push_some(int fd, const uint8_t *frame, size_t total, const uint8_t *tag, size_t *off) {
+    while (*off < total + AMDV_TAG_BYTES) {
+        struct iovec iov[2];
+        int n = 0;
+        if (*off < total) {
+            iov[n].iov_base = (void *)(frame + *off);
+            iov[n++].iov_len = total - *off;
+            iov[n].iov_base = (void *)tag;
+            iov[n++].iov_len = AMDV_TAG_BYTES;
+        } else {
+            iov[n].iov_base = (void *)(tag + (*off - total));
+            iov[n++].iov_len = AMDV_TAG_BYTES - (*off - total);
+        }
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = iov;
+        msg.msg_iovlen = n;
+        ssize_t got = sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (got > 0) {
+            *off += (size_t)got;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        return got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    }
+    return true;
+}
+
+/* Non-blocking fast broadcast across all authenticated clients, each frame tagged for its
+ * connection, then bounded drain/evict for slow peers. */
+static int broadcast_frame(PushHub *h, const uint8_t *frame, size_t total, const uint8_t *digest,
+                           int64_t *push_us_out) {
     int64_t t0 = now_ns(CLOCK_MONOTONIC);
+    const size_t want = total + AMDV_TAG_BYTES;
+    uint8_t tags[PUSH_MAX_CLIENTS][AMDV_TAG_BYTES];
     size_t off[PUSH_MAX_CLIENTS];
     int sent = 0;
     int pending = 0;
     for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
+        PushClient *c = &h->clients[i];
         off[i] = 0;
-        if (clients[i] < 0) continue;
-        while (off[i] < total) {
-            ssize_t got = send(clients[i], frame + off[i], total - off[i], MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (got > 0) {
-                off[i] += (size_t)got;
-                continue;
-            }
-            if (got < 0 && errno == EINTR) continue;
-            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            evict_client(clients, i);
-            break;
-        }
-        if (clients[i] >= 0) {
-            if (off[i] == total) sent++;
-            else pending++;
-        }
+        if (c->fd < 0) continue;
+        amdv_frame_tag(c->kc, c->ctr++, frame, digest, tags[i]);
+        if (!push_some(c->fd, frame, total, tags[i], &off[i])) evict_client(c);
+        else if (off[i] == want) sent++;
+        else pending++;
     }
     if (pending > 0) {
         int64_t deadline = now_ns(CLOCK_MONOTONIC) + INT64_C(100000000);
@@ -710,8 +1083,8 @@ static int broadcast_frame(int *clients, const uint8_t *frame, size_t total, int
             int map[PUSH_MAX_CLIENTS];
             nfds_t n = 0;
             for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
-                if (clients[i] >= 0 && off[i] < total) {
-                    pfds[n].fd = clients[i];
+                if (h->clients[i].fd >= 0 && off[i] < want) {
+                    pfds[n].fd = h->clients[i].fd;
                     pfds[n].events = POLLOUT;
                     pfds[n].revents = 0;
                     map[n] = i;
@@ -727,75 +1100,195 @@ static int broadcast_frame(int *clients, const uint8_t *frame, size_t total, int
             if (rc == 0) break;
             for (nfds_t k = 0; k < n; ++k) {
                 int idx = map[k];
+                PushClient *c = &h->clients[idx];
                 if (!pfds[k].revents) continue;
-                if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                    evict_client(clients, idx);
+                if ((pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+                    !push_some(c->fd, frame, total, tags[idx], &off[idx])) {
+                    evict_client(c);
                     pending--;
                     continue;
                 }
-                while (off[idx] < total) {
-                    ssize_t got = send(clients[idx], frame + off[idx], total - off[idx], MSG_DONTWAIT | MSG_NOSIGNAL);
-                    if (got > 0) {
-                        off[idx] += (size_t)got;
-                        continue;
-                    }
-                    if (got < 0 && errno == EINTR) continue;
-                    if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                    evict_client(clients, idx);
-                    pending--;
-                    break;
-                }
-                if (clients[idx] >= 0 && off[idx] == total) {
+                if (off[idx] == want) {
                     sent++;
                     pending--;
                 }
             }
         }
         for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
-            if (clients[i] >= 0 && off[i] < total) evict_client(clients, i);
+            if (h->clients[i].fd >= 0 && off[i] < want) evict_client(&h->clients[i]);
         }
     }
     if (push_us_out) *push_us_out = (now_ns(CLOCK_MONOTONIC) - t0) / 1000;
     return sent;
 }
 
-static bool parse_push_cmd(const char *line, uint8_t *kind_out, uint64_t *seq_out, uint32_t *len_out) {
-    if (line[0] != 'P' || line[1] != ' ') return false;
+/* `P kind seq len [image_len]` (broadcast, optionally with the post-edit full image a
+ * DELTA_AMDP leaves the client at) or `S seq len` (catch-up image only, no broadcast). */
+static bool parse_push_cmd(const char *line, bool *snap_only, uint8_t *kind_out, uint64_t *seq_out,
+                           uint32_t *len_out, uint32_t *img_out) {
+    if ((line[0] != 'P' && line[0] != 'S') || line[1] != ' ') return false;
+    *snap_only = line[0] == 'S';
+    unsigned long long v[4] = {0, 0, 0, 0};
+    int want = *snap_only ? 2 : 3, got = 0;
     const char *p = line + 2;
-    char *end = NULL;
-    if (*p < '0' || *p > '9') return false;
-    errno = 0;
-    unsigned long kind = strtoul(p, &end, 10);
-    if (errno || end == p || *end != ' ' || kind < AMDV_KIND_FULL_AMBC || kind > AMDV_KIND_PING) return false;
-    p = end + 1;
-    if (*p < '0' || *p > '9') return false;
-    unsigned long long seq = strtoull(p, &end, 10);
-    if (errno || end == p || *end != ' ') return false;
-    p = end + 1;
-    if (*p < '0' || *p > '9') return false;
-    unsigned long plen = strtoul(p, &end, 10);
-    if (errno || end == p || *end != '\0' || plen > AMDV_MAX_PAYLOAD) return false;
-    *kind_out = (uint8_t)kind;
-    *seq_out = (uint64_t)seq;
-    *len_out = (uint32_t)plen;
+    while (got < 4) {
+        char *end = NULL;
+        if (*p < '0' || *p > '9') return false;
+        errno = 0;
+        v[got++] = strtoull(p, &end, 10);
+        if (errno || end == p) return false;
+        if (*end == '\0') break;
+        if (*end != ' ') return false;
+        p = end + 1;
+    }
+    if (got != want && !(got == 4 && !*snap_only)) return false;
+    if (*snap_only) {
+        v[2] = v[1];
+        v[1] = v[0];
+        v[0] = AMDV_KIND_FULL_AMBC;
+    }
+    if (v[0] < AMDV_KIND_FULL_AMBC || v[0] > AMDV_KIND_PING || v[2] > AMDV_MAX_PAYLOAD || v[3] > AMDV_MAX_PAYLOAD)
+        return false;
+    *kind_out = (uint8_t)v[0];
+    *seq_out = (uint64_t)v[1];
+    *len_out = (uint32_t)v[2];
+    *img_out = (uint32_t)v[3];
     return true;
 }
 
-/* Persistent AMDV v1 multi-client TCP push hub with optional inotify/kqueue file watch. */
-static int push_hub(unsigned port, const char *watch_path) {
+static bool code_kind(uint8_t kind) {
+    return kind == AMDV_KIND_FULL_AMBC || kind == AMDV_KIND_DELTA_AMDP || kind == AMDV_KIND_REPLAY_AMBC;
+}
+
+/* Store a broadcast frame for catch-up: the ring keeps every non-PING frame, a FULL/REPLAY
+ * payload or an attached image becomes the catch-up image, and a DELTA_AMDP without one
+ * leaves no valid image. */
+static void hub_record(PushHub *h, const uint8_t *frame, uint32_t plen, const uint8_t *digest,
+                       const uint8_t *img, uint32_t ilen) {
+    uint8_t kind = frame[4];
+    uint64_t seq = rd_u64_le(frame + 5);
+    if (kind == AMDV_KIND_PING) return;
+    h->head_seq = seq;
+    ring_push(h, kind, seq, frame + AMDV_HDR_BYTES, plen, digest);
+    uint8_t snap_kind = kind == AMDV_KIND_REPLAY_AMBC ? AMDV_KIND_REPLAY_AMBC : AMDV_KIND_FULL_AMBC;
+    if (img) snap_set(h, snap_kind, seq, img, ilen);
+    else if (kind == AMDV_KIND_FULL_AMBC || kind == AMDV_KIND_REPLAY_AMBC)
+        snap_set(h, kind, seq, frame + AMDV_HDR_BYTES, plen);
+    else if (kind == AMDV_KIND_DELTA_AMDP) {
+        rec_free(&h->snap);
+        h->snap_valid = false;
+    }
+}
+
+/* One daemon command on stdin. Returns 1 to keep serving, 0 to stop cleanly (EOF or Q) and
+ * -1 on a protocol error, including a non-PING frame whose seq does not advance the head. */
+static int hub_command(PushHub *h, int listener, uint8_t *frame) {
+    uint8_t first = 0;
+    ssize_t r = read(STDIN_FILENO, &first, 1);
+    if (r == 0) return 0;
+    if (r < 0) return errno == EINTR ? 1 : -1;
+    if (first == '\n' || first == '\r') return 1;
+    if (first == 'Q') {
+        char line[16];
+        (void)read_line_fd(STDIN_FILENO, line, sizeof(line), 'Q');
+        return 0;
+    }
+    bool snap_only = false;
+    uint8_t kind = 0;
+    uint64_t seq = 0;
+    uint32_t plen = 0, ilen = 0;
+    if (first == 'A') {
+        frame[0] = 'A';
+        if (!read_exact_fd(STDIN_FILENO, frame + 1, AMDV_HDR_BYTES - 1)) return -1;
+        kind = frame[4];
+        seq = rd_u64_le(frame + 5);
+        plen = rd_u32_le(frame + 13);
+        if (rd_u32_le(frame) != AMDV_MAGIC || kind < AMDV_KIND_FULL_AMBC || kind > AMDV_KIND_PING ||
+            plen > AMDV_MAX_PAYLOAD) return -1;
+    } else if (first == 'P' || first == 'S') {
+        char line[128];
+        if (!read_line_fd(STDIN_FILENO, line, sizeof(line), (char)first) ||
+            !parse_push_cmd(line, &snap_only, &kind, &seq, &plen, &ilen)) return -1;
+    } else {
+        return -1;
+    }
+    if (snap_only ? seq < h->head_seq : (kind != AMDV_KIND_PING && seq <= h->head_seq)) return -1;
+    if (ilen && !code_kind(kind)) return -1;
+    amdv_header(frame, kind, seq, plen);
+    if (plen > 0 && !read_exact_fd(STDIN_FILENO, frame + AMDV_HDR_BYTES, plen)) return -1;
+    uint8_t *img = NULL;
+    if (ilen) {
+        img = malloc(ilen);
+        if (!img || !read_exact_fd(STDIN_FILENO, img, ilen)) {
+            free(img);
+            return -1;
+        }
+    }
+    if (snap_only) {
+        ring_clear(h, seq);
+        h->head_seq = seq;
+        snap_set(h, AMDV_KIND_FULL_AMBC, seq, frame + AMDV_HDR_BYTES, plen);
+        puts("OK 0 0");
+        fflush(stdout);
+        return 1;
+    }
+    uint8_t digest[32];
+    am_sha256(frame + AMDV_HDR_BYTES, plen, digest);
+    accept_push_clients(h, listener);
+    prune_all_clients(h);
+    int64_t push_us = 0;
+    int sent = broadcast_frame(h, frame, AMDV_HDR_BYTES + plen, digest, &push_us);
+    hub_record(h, frame, plen, digest, img, ilen);
+    free(img);
+    printf("OK %d %lld\n", sent, (long long)push_us);
+    fflush(stdout);
+    return 1;
+}
+
+static void hub_free(PushHub *h) {
+    for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) evict_client(&h->clients[i]);
+    for (int i = 0; i < PUSH_MAX_PENDING; ++i) drop_pending(&h->pending[i]);
+    ring_clear(h, 0);
+    rec_free(&h->snap);
+    volatile uint8_t *k = h->key;
+    for (size_t i = 0; i < sizeof(h->key); ++i) k[i] = 0;
+    free(h);
+}
+
+/* Session key from --key (provisioned) or --key-out (fresh, written 0600), plus a random
+ * session id that tells a reconnecting client whether its resume point is from this hub. */
+static PushHub *hub_create(const char *key_in, const char *key_out) {
+    PushHub *h = calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) h->clients[i].fd = -1;
+    for (int i = 0; i < PUSH_MAX_PENDING; ++i) h->pending[i].fd = -1;
+    am_sha256(NULL, 0, h->empty_digest);
+    if (key_in && !load_key_file(key_in, h->key)) {
+        fprintf(stderr, "mobile dev: push-hub --key needs a %u-byte regular file of this user with mode 0600\n",
+                (unsigned)AMDV_KEY_BYTES);
+    } else if (!key_in && (!entropy(h->key, sizeof(h->key)) || !write_key_file(key_out, h->key))) {
+        perror("mobile dev: push-hub --key-out");
+    } else if (entropy(h->sid, sizeof(h->sid))) {
+        return h;
+    }
+    hub_free(h);
+    return NULL;
+}
+
+/* Persistent AMDV v2 multi-client TCP push hub with optional inotify/kqueue file watch. */
+static int push_hub(unsigned port, const char *watch_path, const char *key_in, const char *key_out) {
     int listener = loopback(port, true);
     if (listener < 0) { perror("mobile dev: push-hub bind loopback"); return 1; }
-    if (!set_nonblock(listener)) { close(listener); return 1; }
     struct sockaddr_in addr;
     socklen_t size = sizeof(addr);
     uint8_t *frame = malloc(AMDV_HDR_BYTES + AMDV_MAX_PAYLOAD);
-    if (!frame || getsockname(listener, (struct sockaddr *)&addr, &size) != 0) {
+    PushHub *h = NULL;
+    if (!set_nonblock(listener) || !frame || getsockname(listener, (struct sockaddr *)&addr, &size) != 0 ||
+        !(h = hub_create(key_in, key_out))) {
         free(frame);
         close(listener);
         return 1;
     }
-    int clients[PUSH_MAX_CLIENTS];
-    for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) clients[i] = -1;
     FileWatcher fw;
     struct stat last;
     bool present = false;
@@ -807,34 +1300,46 @@ static int push_hub(unsigned port, const char *watch_path) {
     fflush(stdout);
     int rc_exit = 0;
     for (;;) {
-        struct pollfd fds[3 + PUSH_MAX_CLIENTS];
-        int slot_map[PUSH_MAX_CLIENTS];
+        struct pollfd fds[3 + PUSH_MAX_CLIENTS + PUSH_MAX_PENDING];
+        int slot_map[PUSH_MAX_CLIENTS + PUSH_MAX_PENDING];
         fds[0].fd = STDIN_FILENO; fds[0].events = POLLIN; fds[0].revents = 0;
         fds[1].fd = listener;     fds[1].events = POLLIN; fds[1].revents = 0;
         fds[2].fd = (watch_path ? fw.fd : -1); fds[2].events = POLLIN; fds[2].revents = 0;
         nfds_t nfds = 3;
         for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) {
-            if (clients[i] >= 0) {
-                fds[nfds].fd = clients[i];
-                fds[nfds].events = POLLIN | POLLRDHUP | POLLHUP | POLLERR;
-                fds[nfds].revents = 0;
-                slot_map[nfds - 3] = i;
-                nfds++;
-            }
+            if (h->clients[i].fd < 0) continue;
+            fds[nfds].fd = h->clients[i].fd;
+            fds[nfds].events = POLLIN | POLLRDHUP | POLLHUP | POLLERR;
+            fds[nfds].revents = 0;
+            slot_map[nfds - 3] = i;
+            nfds++;
         }
-        int timeout_ms = (watch_path && fw.fd < 0) ? 1 : -1;
+        nfds_t first_pending = nfds;
+        for (int i = 0; i < PUSH_MAX_PENDING; ++i) {
+            if (h->pending[i].fd < 0) continue;
+            fds[nfds].fd = h->pending[i].fd;
+            fds[nfds].events = POLLIN | POLLRDHUP | POLLHUP | POLLERR;
+            fds[nfds].revents = 0;
+            slot_map[nfds - 3] = i;
+            nfds++;
+        }
+        int timeout_ms = expire_pending(h);
+        if (watch_path && fw.fd < 0 && (timeout_ms < 0 || timeout_ms > 1)) timeout_ms = 1;
         int ready = poll(fds, nfds, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
             rc_exit = 1;
             break;
         }
-        if (ready > 0 && (fds[1].revents & POLLIN)) {
-            accept_push_clients(listener, clients);
+        for (nfds_t k = 3; k < first_pending; ++k) {
+            if (fds[k].revents) prune_idle_client(&h->clients[slot_map[k - 3]], fds[k].revents);
         }
-        for (nfds_t k = 3; k < nfds; ++k) {
-            if (fds[k].revents) prune_idle_client(clients, slot_map[k - 3], fds[k].revents);
+        for (nfds_t k = first_pending; k < nfds; ++k) {
+            PushPending *p = &h->pending[slot_map[k - 3]];
+            if (fds[k].revents && p->fd == fds[k].fd) pending_input(h, p);
         }
+        if (ready > 0 && (fds[1].revents & POLLIN)) accept_push_clients(h, listener);
+        expire_pending(h);
         if (watch_path) {
             int64_t lag_us = -1;
             if (fw.fd >= 0) {
@@ -849,70 +1354,35 @@ static int push_hub(unsigned port, const char *watch_path) {
             }
         }
         if (ready > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-            uint8_t first = 0;
-            ssize_t r = read(STDIN_FILENO, &first, 1);
-            if (r == 0) break;
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                rc_exit = 1;
+            int st = hub_command(h, listener, frame);
+            if (st <= 0) {
+                rc_exit = st < 0;
                 break;
             }
-            if (first == '\n' || first == '\r') continue;
-            if (first == 'Q') {
-                char line[16];
-                (void)read_line_fd(STDIN_FILENO, line, sizeof(line), 'Q');
-                break;
-            }
-            uint32_t plen = 0;
-            if (first == 'A') {
-                frame[0] = 'A';
-                if (!read_exact_fd(STDIN_FILENO, frame + 1, AMDV_HDR_BYTES - 1)) { rc_exit = 1; break; }
-                uint32_t magic = rd_u32_le(frame);
-                uint8_t kind = frame[4];
-                plen = rd_u32_le(frame + 13);
-                if (magic != AMDV_MAGIC || kind < AMDV_KIND_FULL_AMBC ||
-                    kind > AMDV_KIND_PING || plen > AMDV_MAX_PAYLOAD) {
-                    rc_exit = 1;
-                    break;
-                }
-                if (plen > 0 && !read_exact_fd(STDIN_FILENO, frame + AMDV_HDR_BYTES, plen)) {
-                    rc_exit = 1;
-                    break;
-                }
-            } else if (first == 'P') {
-                char line[128];
-                uint8_t kind = 0;
-                uint64_t seq = 0;
-                if (!read_line_fd(STDIN_FILENO, line, sizeof(line), 'P') ||
-                    !parse_push_cmd(line, &kind, &seq, &plen)) {
-                    rc_exit = 1;
-                    break;
-                }
-                wr_u32_le(frame, AMDV_MAGIC);
-                frame[4] = kind;
-                wr_u64_le(frame + 5, seq);
-                wr_u32_le(frame + 13, plen);
-                if (plen > 0 && !read_exact_fd(STDIN_FILENO, frame + AMDV_HDR_BYTES, plen)) {
-                    rc_exit = 1;
-                    break;
-                }
-            } else {
-                rc_exit = 1;
-                break;
-            }
-            accept_push_clients(listener, clients);
-            prune_all_clients(clients);
-            int64_t push_us = 0;
-            int sent = broadcast_frame(clients, frame, AMDV_HDR_BYTES + plen, &push_us);
-            printf("OK %d %lld\n", sent, (long long)push_us);
-            fflush(stdout);
         }
     }
     if (watch_path) fw_destroy(&fw);
-    for (int i = 0; i < PUSH_MAX_CLIENTS; ++i) evict_client(clients, i);
+    hub_free(h);
     close(listener);
     free(frame);
     return rc_exit;
+}
+
+/* `push-hub PORT [--watch PATH] (--key PATH | --key-out PATH)`; each option at most once. */
+static int push_hub_main(unsigned port, int argc, char **argv) {
+    const char *watch = NULL, *key_in = NULL, *key_out = NULL;
+    for (int i = 3; i < argc; i += 2) {
+        const char **opt = strcmp(argv[i], "--watch") == 0 ? &watch
+                         : strcmp(argv[i], "--key") == 0 ? &key_in
+                         : strcmp(argv[i], "--key-out") == 0 ? &key_out : NULL;
+        if (!opt || *opt || i + 1 >= argc) return 2;
+        *opt = argv[i + 1];
+    }
+    if (!key_in == !key_out) {
+        fprintf(stderr, "mobile dev: push-hub needs exactly one of --key PATH or --key-out PATH\n");
+        return 2;
+    }
+    return push_hub(port, watch, key_in, key_out);
 }
 
 int main(int argc, char **argv) {
@@ -925,8 +1395,6 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 4 && strcmp(argv[1], "bridge") == 0) return bridge((unsigned)port, argv[3]);
     if (argc == 5 && port && strcmp(argv[1], "host") == 0) return headless((unsigned)port, argv[3], argv[4]);
-    if (argc == 3 && strcmp(argv[1], "push-hub") == 0) return push_hub((unsigned)port, NULL);
-    if (argc == 5 && strcmp(argv[1], "push-hub") == 0 && strcmp(argv[3], "--watch") == 0)
-        return push_hub((unsigned)port, argv[4]);
+    if (strcmp(argv[1], "push-hub") == 0) return push_hub_main((unsigned)port, argc, argv);
     return 2;
 }
