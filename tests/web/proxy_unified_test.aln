@@ -1160,6 +1160,79 @@
     (chk "uni-drain-stopped-fast-after" (and (null dc-after) (fx< el2-ms 500)))
     6))
 
+;; Minimum wall time in ns over k proxy-extract-client calls on req, or -1 if any call misses want-ip.
+(def- fwd-min-call-ns ((req wt/WebReq) (cfg proxy/TrustedProxyCfg) (want-ip str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (net/acr-monotonic-ns))
+           (ci (proxy/proxy-extract-client req cfg))
+           (dt (fx- (net/acr-monotonic-ns) t0)))
+      (if (not (equal (proxy/clientinfo-client-ip ci) want-ip))
+        -1
+        (fwd-min-call-ns req cfg want-ip (fx- k 1) (if (or (fx< best 0) (fx< dt best)) dt best))))))
+
+;; True iff the 64 KB input costs under 8x its 16 KB counterpart (linear scans give ~4x, quadratic ones ~16x).
+(def- fwd-linear-ratio-p ((r16 wt/WebReq) (r64 wt/WebReq) (cfg proxy/TrustedProxyCfg) (want-ip str)) -> bool !io
+  (let ((t16 (fwd-min-call-ns r16 cfg want-ip 5 -1))
+        (t64 (fwd-min-call-ns r64 cfg want-ip 5 -1)))
+    (and (fx>= t16 0) (fx>= t64 0) (fx< t64 (fx* 8 (if (fx< t16 50000) 50000 t16))))))
+
+;; Pin the right-to-left Forwarded walk's invariants: the max-hops bound (within a line and across lines),
+;; continuation onto earlier header lines, X-Forwarded-Proto/Host trust only when no element remains to the left,
+;; and an architecture-independent linear-time ratio for 16 KB vs 64 KB escape-run and quoted-span values.
+(def- test-fwd-walk-invariants () -> i64 !io
+  (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+         (cfg1 (proxy/trusted-proxy-private-cfg 1))
+         (r-chain (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded" "for=203.0.113.9, for=10.0.0.3, for=10.0.0.2"))))
+         (r-lines (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded" "for=203.0.113.9;proto=https")
+                          (cons "Forwarded" "for=10.0.0.2"))))
+         (r-left (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                   (list (cons "Forwarded" "for=6.6.6.6, for=203.0.113.9")
+                         (cons "X-Forwarded-Proto" "https")
+                         (cons "X-Forwarded-Host" "xfh.example.com"))))
+         (r-left-line (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                        (list (cons "Forwarded" "for=6.6.6.6")
+                              (cons "Forwarded" "for=203.0.113.9")
+                              (cons "X-Forwarded-Proto" "https"))))
+         (r-alone (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded" "for=203.0.113.9")
+                          (cons "X-Forwarded-Proto" "https")
+                          (cons "X-Forwarded-Host" "xfh.example.com"))))
+         (ci-chain1 (proxy/proxy-extract-client r-chain cfg1))
+         (ci-chain4 (proxy/proxy-extract-client r-chain cfg))
+         (ci-lines1 (proxy/proxy-extract-client r-lines cfg1))
+         (ci-lines4 (proxy/proxy-extract-client r-lines cfg))
+         (ci-left (proxy/proxy-extract-client r-left cfg))
+         (ci-left-line (proxy/proxy-extract-client r-left-line cfg))
+         (ci-alone (proxy/proxy-extract-client r-alone cfg))
+         (esc16 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                  (list (cons "Forwarded" (make-repeated-str "for=\"" "\\a" 8175 "\"")))))
+         (esc64 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                  (list (cons "Forwarded" (make-repeated-str "for=\"" "\\a" 32700 "\"")))))
+         (qsp16 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                  (list (cons "Forwarded" (make-repeated-str "" "\"a\"" 5450 "")))))
+         (qsp64 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                  (list (cons "Forwarded" (make-repeated-str "" "\"a\"" 21800 ""))))))
+    (chk "fwd-max-hops-stops-within-line" (equal (proxy/clientinfo-client-ip ci-chain1) "10.0.0.2"))
+    (chk "fwd-trusted-chain-walks-to-client" (equal (proxy/clientinfo-client-ip ci-chain4) "203.0.113.9"))
+    (chk "fwd-max-hops-stops-across-lines" (equal (proxy/clientinfo-client-ip ci-lines1) "10.0.0.2"))
+    (chk "fwd-walk-continues-onto-earlier-line"
+      (and (equal (proxy/clientinfo-client-ip ci-lines4) "203.0.113.9")
+           (equal (proxy/clientinfo-proto ci-lines4) "https")))
+    (chk "fwd-xf-untrusted-when-element-left"
+      (and (equal (proxy/clientinfo-client-ip ci-left) "203.0.113.9")
+           (equal (proxy/clientinfo-proto ci-left) "http")
+           (equal (proxy/clientinfo-host ci-left) "safe.example.com")
+           (equal (proxy/clientinfo-proto ci-left-line) "http")))
+    (chk "fwd-xf-trusted-when-client-leftmost"
+      (and (equal (proxy/clientinfo-proto ci-alone) "https")
+           (equal (proxy/clientinfo-host ci-alone) "xfh.example.com")))
+    (chk "fwd-escape-run-linear-ratio" (fwd-linear-ratio-p esc16 esc64 cfg "10.0.0.1"))
+    (chk "fwd-quoted-span-linear-ratio" (fwd-linear-ratio-p qsp16 qsp64 cfg "10.0.0.1"))
+    8))
+
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
@@ -1178,7 +1251,8 @@
          (n14 (test-unified-host-validation))
          (n15 (test-shutdown-order-and-drain))
          (n16 (test-fwd-unbalanced-quotes))
+         (n17 (test-fwd-walk-invariants))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
-                   (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))))))
+                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))) n17))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))
