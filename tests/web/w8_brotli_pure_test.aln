@@ -289,8 +289,21 @@
             (match (br/brotli-decompress-limits d (hx "11df") 1024 16777216)
               ((br/BrotliCorrupt _) t) (_ nil)))
        (chk "metadata ok" (equal (br/brotli-decompress-limits d (hx "2c0158595a03") 1024 65536) (br/BrotliOk "")))
-       (chk "metadata in last corrupt" (match (br/brotli-decompress-limits d (hx "1a") 1024 65536)
-                                         ((br/BrotliCorrupt _) t) (_ nil)))
+       ;; RFC 7932 §10: an ISLAST metadata meta-block ends the stream, as in the reference decoder.
+       (chk "metadata in last ok" (equal (br/brotli-decompress-limits d (hx "1a") 1024 65536) (br/BrotliOk "")))
+       (chk "uncompressed then metadata in last" (equal (br/brotli-decompress-limits d (hx "20001078797a2d0000") 1024 65536)
+                                                   (br/BrotliOk "xyz")))
+       (chk "metadata in last trailing" (equal (br/brotli-decompress-limits d (hx "1a00") 1024 65536) (br/BrotliTrailing)))
+       ;; RFC 7932 §3.5: complex data-code lengths must fill the Kraft space; one symbol needs the simple form.
+       (chk "simple 1-symbol literal ok" (equal (br/brotli-decompress-limits d (hx "020000004450201000") 1024 65536)
+                                           (br/BrotliOk "A")))
+       (chk "complex 1-symbol literal corrupt" (match (br/brotli-decompress-limits d (hx "0200000070005cb7e90b040200") 1024 65536)
+                                                 ((br/BrotliCorrupt _) t) (_ nil)))
+       ;; A 3-tree literal context map coded with inverse move-to-front (nontrivial moves), decoded in place.
+       (chk "imtf 3-tree context map" (equal (br/brotli-decompress-limits d (hx (cat "e20400004319ffffffffffffff7ff8ddb394d5e8bdf7de7bb70f5bbf87fad9af1fdf7befbdf7de7bcfbfffb9bf9b7efe"
+                                                    "f6bdf7de7befbdf778efbdf7de7bf3de7befbdf7de7befbdf7de7befbdf7de7befbdf7f6e3bbf7de7befbd37dfbdf79e"
+                                                    "881c03000000b0dafed7074801d8ff5fffefefeb2ae7bdfe938efe96ae2b771a")) 1024 65536)
+                                             (br/BrotliOk "aZYYY!ZcZYaYc!ccY!bY!!!c!bYcZXbcYaYb!cYc")))
        (chk "metadata reserved bit corrupt" (match (br/brotli-decompress-limits d (hx "1c03") 1024 65536)
                                               ((br/BrotliCorrupt _) t) (_ nil)))
        (chk "metadata non-shortest corrupt" (match (br/brotli-decompress-limits d (hx "cc020031323334353603") 1024 65536)
