@@ -115,7 +115,7 @@
       (and c1 (t22-run-eq b1 "main" nil w-main))
       (and c2 (t22-run-eq b2 "main" nil w-main))
       (and c1 (t22-run-eq b1 "main" t w-main))
-      (and c1 (t22-run-eq b1 "eval-demo" nil w-eval) (t22-eval-eq ev src "eval-demo" w-eval))
+      (and c1 (t22-run-eq b1 "eval-demo" nil w-eval) (t22-eval-eq ev src "eval-demo" w-eval) (t22-eval-eq ev src "main" w-main))
       (and core-ok (t22-verify-ok av cli core))
       (and core-ok
            (t22-lean-ok al lean-bin core "NewtypesCore"
