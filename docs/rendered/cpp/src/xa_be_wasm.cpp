@@ -7172,7 +7172,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto imp_r = xa_be_wasm_import_types(imports, mc5, nullptr);
   const auto mc6 = al_tail(imp_r);
   const auto image_pages = al_div(mmap_base, int64_t{65536});
-  const auto mplan = xa_be_wasm_mem_plan(image_pages, wasi, mc6);
+  const auto mplan = xa_be_wasm_mem_plan(image_pages, wasi, imports, mc6);
   const auto init_pages = al_nth(int64_t{0}, mplan);
   const auto max_pages = al_nth(int64_t{1}, mplan);
   const auto imp_mem = al_nth(int64_t{2}, mplan);

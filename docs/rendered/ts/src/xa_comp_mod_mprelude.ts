@@ -3329,16 +3329,16 @@ export function xaW13StBeChecks(bad: unknown): unknown {
       pairp(xaBeX64ChkOneInst([223n, 0n, 1n, 3n, 4n], 0n, null)) &&
       pairp(xaBeX64ChkOneInst(cons(225n, cons(0n, 1n)), 0n, null)) &&
       pairp(xaBeX64ChkOneInst([226n, 0n, 1n, 1n], 0n, null)) &&
-      pairp(xaBeX64ChkOneInst([227n, 0n, 1n], 0n, null)))
+      pairp(xaBeX64ChkOneInst([999n, 0n, 1n], 0n, null)))
       ? b2
       : cons(sym("mir-shapes"), b2)
   );
   const b4 = (
     (al_truthy(xaW13StRaisesP((() => {
-        return xaInstSize([227n, 0n, 1n], 0n);
-      }), "Unknown x86-64 MIR opcode: 227")) &&
+        return xaInstSize([999n, 0n, 1n], 0n);
+      }), "Unknown x86-64 MIR opcode: 999")) &&
       al_truthy(xaW13StRaisesP((() => {
-        return xaEncInstRaw([227n, 0n, 1n, 0n], 0n, new Map(), null);
+        return xaEncInstRaw([999n, 0n, 1n, 0n], 0n, new Map(), null);
       }), "Unknown x86-64 MIR opcode")) &&
       al_truthy(xaW13StRaisesP((() => {
         return xaEncInstRaw([146n, 0n, 1n], 0n, new Map(), null);
@@ -3347,7 +3347,7 @@ export function xaW13StBeChecks(bad: unknown): unknown {
         return xaEncInstRaw([-1n, 0n], 0n, new Map(), null);
       }), "Unknown x86-64 MIR opcode")) &&
       al_truthy(xaW13StRaisesP((() => {
-        return xaGasInst([227n, 0n, 1n, 2n]);
+        return xaGasInst([999n, 0n, 1n, 2n]);
       }), "Unknown x86-64 MIR opcode")) &&
       (xaInstSize([66n, 1n], 0n) === 3n) &&
       (xaEncChunksLen(xaEncInstRaw([66n, 1n], 0n, new Map(), null), 0n) === 3n) &&

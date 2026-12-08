@@ -933,7 +933,7 @@ def xa_acr_rt_nursery_routines():
             [
                 [sym("ns"), sym("i64")],
                 [sym("size"), sym("i64")],
-                [sym("large"), sym("i64")],
+                [sym("want"), sym("i64")],
                 [sym("surv"), sym("i64")]
             ],
             sym("->"),
@@ -957,7 +957,8 @@ def xa_acr_rt_nursery_routines():
                         sym("base_size"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_bytes"]], 0]
-                    ]
+                    ],
+                    [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
                 ],
                 [
                     sym("if"),
@@ -967,8 +968,12 @@ def xa_acr_rt_nursery_routines():
                         [sym("=="), sym("ns"), 0],
                         [sym("u<"), sym("size"), sym("base_size")],
                         [sym("u>="), sym("size"), sym("cap")],
-                        [sym("u<"), [sym("tc-load"), sym("gc-bytes-alloc")], [sym("shl"), sym("size"), 2]],
-                        [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                        [
+                            sym("and"),
+                            [sym("=="), sym("want"), 0],
+                            [sym("u<"), [sym("tc-load"), sym("gc-bytes-alloc")], [sym("shl"), sym("size"), 2]]
+                        ],
+                        [sym("and"), [sym("!="), sym("sb"), 0], [sym("!="), sym("sb"), 3]],
                         [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122896], 0]
                     ],
                     [sym("ret"), 0]
@@ -976,87 +981,146 @@ def xa_acr_rt_nursery_routines():
                 [
                     sym("let*"),
                     [
-                        [
-                            sym("target"),
-                            sym("i64"),
-                            [
-                                sym("if"),
-                                [sym("u<"), [sym("shl"), sym("size"), 1], sym("cap")],
-                                [sym("shl"), sym("size"), 1],
-                                sym("cap")
-                            ]
-                        ],
-                        [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122888]],
-                        [
-                            sym("stk"),
-                            sym("i64"),
-                            [
-                                sym("if"),
-                                [sym("=="), sym("act"), 0],
-                                0,
-                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 40]
-                            ]
-                        ]
+                        [sym("need2"), sym("i64"), [sym("shl"), sym("want"), 1]],
+                        [sym("target"), sym("i64"), [sym("shl"), sym("size"), 1]]
                     ],
-                    [sym("if"), [sym("=="), sym("stk"), 0], [sym("ret"), 0]],
+                    [
+                        sym("while"),
+                        [sym("and"), [sym("u<"), sym("target"), sym("need2")], [sym("u<"), sym("target"), sym("cap")]],
+                        [sym("set!"), sym("target"), [sym("shl"), sym("target"), 1]]
+                    ],
+                    [sym("if"), [sym("u>"), sym("target"), sym("cap")], [sym("set!"), sym("target"), sym("cap")]],
                     [
                         sym("let*"),
                         [
+                            [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122888]],
                             [
-                                sym("cns"),
-                                sym("i64"),
-                                [
-                                    sym("+"),
-                                    [sym("+"), sym("stk"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 48]],
-                                    3456
-                                ]
-                            ],
-                            [sym("held"), sym("i64"), [sym("if"), [sym("=="), sym("ns"), sym("cns")], 0, sym("size")]],
-                            [
-                                sym("next"),
+                                sym("stk"),
                                 sym("i64"),
                                 [
                                     sym("if"),
-                                    [
-                                        sym("and"),
-                                        [sym("<"), sym("policy"), 0],
-                                        [sym("u>"), sym("target"), 65536],
-                                        [sym("=="), sym("large"), 0]
-                                    ],
-                                    [sym("call"), "rt_acr_nursery_auto", sym("target"), sym("held"), sym("surv"), sym("size")],
-                                    sym("target")
+                                    [sym("=="), sym("act"), 0],
+                                    0,
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 40]
                                 ]
                             ]
                         ],
-                        [sym("if"), [sym("u>="), sym("size"), sym("next")], [sym("ret"), 0]],
+                        [sym("if"), [sym("=="), sym("stk"), 0], [sym("ret"), 0]],
                         [
-                            sym("let"),
-                            [[sym("mem"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("next"), 3, 34, -1, 0]]],
+                            sym("let*"),
                             [
-                                sym("if"),
-                                [sym("or"), [sym("<="), sym("mem"), 0], [sym("u>"), sym("mem"), -4096]],
-                                [sym("ret"), 0]
+                                [
+                                    sym("cns"),
+                                    sym("i64"),
+                                    [
+                                        sym("+"),
+                                        [sym("+"), sym("stk"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 48]],
+                                        3456
+                                    ]
+                                ],
+                                [sym("held"), sym("i64"), [sym("if"), [sym("=="), sym("ns"), sym("cns")], 0, sym("size")]],
+                                [
+                                    sym("next"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("<"), sym("policy"), 0],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("want"), 0],
+                                            [sym("call"), "rt_acr_nursery_auto_want", sym("target"), sym("held")],
+                                            [
+                                                sym("if"),
+                                                [sym("u>"), sym("target"), 65536],
+                                                [sym("call"), "rt_acr_nursery_auto", sym("target"), sym("held"), sym("surv"), sym("size")],
+                                                sym("target")
+                                            ]
+                                        ],
+                                        sym("target")
+                                    ]
+                                ]
                             ],
+                            [sym("if"), [sym("u>="), sym("size"), sym("next")], [sym("ret"), 0]],
                             [
-                                sym("if"),
-                                [sym("=="), sym("ns"), sym("cns")],
-                                [sym("call-void"), "rt_acr_madvise_inward", sym("ns"), [sym("+"), sym("ns"), sym("size")]],
-                                [sym("sys-void"), sym("munmap"), sym("ns"), sym("size")]
-                            ],
-                            [
-                                sym("xadd"),
-                                sym("i64"),
-                                [sym("i64->ptr"), [sym("sym-addr"), "acr_nur_grown"]],
-                                0,
-                                [sym("-"), sym("next"), sym("held")]
-                            ],
-                            [sym("tc-store"), sym("nursery-start"), sym("mem")],
-                            [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("mem"), sym("next")]],
-                            [sym("tc-store"), sym("nursery-size"), sym("next")],
-                            [sym("ret"), sym("mem")]
+                                sym("let"),
+                                [[sym("mem"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("next"), 3, 34, -1, 0]]],
+                                [
+                                    sym("if"),
+                                    [sym("or"), [sym("<="), sym("mem"), 0], [sym("u>"), sym("mem"), -4096]],
+                                    [sym("ret"), 0]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("ns"), sym("cns")],
+                                    [sym("call-void"), "rt_acr_madvise_inward", sym("ns"), [sym("+"), sym("ns"), sym("size")]],
+                                    [sym("sys-void"), sym("munmap"), sym("ns"), sym("size")]
+                                ],
+                                [
+                                    sym("xadd"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("sym-addr"), "acr_nur_grown"]],
+                                    0,
+                                    [sym("-"), sym("next"), sym("held")]
+                                ],
+                                [sym("tc-store"), sym("nursery-start"), sym("mem")],
+                                [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("mem"), sym("next")]],
+                                [sym("tc-store"), sym("nursery-size"), sym("next")],
+                                [sym("ret"), sym("mem")]
+                            ]
                         ]
                     ]
                 ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_nursery_auto_want",
+            [[sym("target"), sym("i64")], [sym("held"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("live"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0]
+                    ],
+                    [
+                        sym("grown"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nur_grown"]], 0]
+                    ],
+                    [
+                        sym("bud"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nur_budget"]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("u<="), [sym("*"), sym("live"), sym("target")], 4194304],
+                        [sym("<="), [sym("+"), [sym("-"), sym("grown"), sym("held")], sym("target")], sym("bud")]
+                    ],
+                    [sym("ret"), sym("target")]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("u>"), sym("target"), 65536],
+                        [
+                            sym("or"),
+                            [sym("u<="), [sym("*"), sym("live"), 65536], 4194304],
+                            [sym("<="), [sym("+"), [sym("-"), sym("grown"), sym("held")], 65536], sym("bud")]
+                        ]
+                    ],
+                    [sym("ret"), 65536]
+                ],
+                [sym("ret"), 0]
             ]
         ],
         [
@@ -5243,6 +5307,7 @@ def xa_acr_rt_expected_sigs_w9b():
         ["rt_acr_old_pool_drain", None, None],
         ["rt_acr_gc_run", None, None],
         ["rt_acr_nursery_grow", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_nursery_auto_want", ["i64", "i64"], ["i64"]],
         ["rt_acr_nursery_auto", ["i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_nursery_unspill", ["i64", "i64"], None],
         ["rt_acr_auxv_ehdr", None, ["i64"]],

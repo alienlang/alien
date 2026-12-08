@@ -1033,7 +1033,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         63 | 64 => {
             ((1 | xav_bitm(xav_i1(ins))), 5, 0, 0)
         }
-        65 | 66 => {
+        65 | 66 | 238 => {
             ((5 | xav_bitm(xav_i1(ins))), 5, 0, 0)
         }
         68 => {
@@ -1590,7 +1590,7 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
         52 => {
             (xav_vk_set(vk, 2, 2), rslots, xav_nfx_clr(nfx, 2))
         }
-        65 | 66 | 68 | 233 => {
+        65 | 66 | 68 | 233 | 238 => {
             (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
         }
         77 => {

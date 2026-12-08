@@ -530,7 +530,10 @@ object AcrHttpClient {
         val te = if (stringp(te0)) te0 else ""
         val cl0 = if (hasCl != null) hm["content-length"] else ""
         val cl = if (stringp(cl0)) httpParseNonnegInt(cl0) else -1L
-        val noBody = (method == "HEAD" || status == 204L || status == 304L)
+        val noBody = (method == "HEAD" ||
+            status == 204L ||
+            status == 304L ||
+            (method == "CONNECT" && status >= 200L && status < 300L))
         val br = run {
             when {
                 noBody != null -> {
@@ -564,6 +567,7 @@ object AcrHttpClient {
             return exFail(br, null, "body-too-large")
         } else {
             return HttpReadEx("ok", "", HttpRespEx(status, ver, hl, hb, dlresData(br), (!(noBody != null) &&
+                !(method == "CONNECT") &&
                 (hasTe != null || hasCl != null) &&
                 dlresRest(br).size == 0L &&
                 !(hasTe != null && ver == "HTTP/1.0") &&

@@ -513,7 +513,8 @@ function xavGenFpxOps(acc: readonly unknown[]): readonly unknown[] {
   const __th_13 = xavGenCross(226n, [r, r, [0n]], __th_12);
   const __th_14 = xavGenCross(235n, [[0n, 3n, 7n, 8n, 11n, 15n]], __th_13);
   const __th_15 = xavGenCross(236n, [[0n, 3n, 7n, 8n, 11n, 15n]], __th_14);
-  return append([[227n], [228n], [229n], [230n], [231n], [232n], [233n], [234n], [237n]], __th_15);
+  const __th_16 = xavGenCross(238n, [[0n, 3n, 6n, 7n, 8n, 11n, 15n]], __th_15);
+  return append([[227n], [228n], [229n], [230n], [231n], [232n], [233n], [234n], [237n]], __th_16);
 }
 
 /**
@@ -605,7 +606,9 @@ export function xavBuildEncCodeIr(): readonly unknown[] {
     65n(6n),
     65n(11n),
     66n(7n),
-    66n(15n)
+    66n(15n),
+    238n(6n),
+    238n(11n)
   );
   const a_35 = xavPushInsts(a_34, 68n(), 75n());
   const a_36 = xavGenRrOps([69n, 78n, 139n, 189n], rrPairs, a_35);
