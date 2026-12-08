@@ -324,7 +324,7 @@
 
 ;; Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 (def xa-vlin-raw-name (nm rawt tmap st0)
-  (let ((hit (xa-avl-get nm tmap)))
+  (let ((hit (xa-gtyp-lr-get nm tmap)))
     (cond
       (hit (cdr hit))
       ((xa-sb-has-p nm (xa-sb-get-val " ?all_tparams" st0)) (list "tp" nm))
