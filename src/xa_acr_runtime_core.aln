@@ -1397,6 +1397,9 @@
                 (progn
                   (store i64 (i64->ptr act) 248 0)
                   (call-void "rt_acr_cblk_free" blk))))
+            (let ((pol i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_max")) 0)))
+              (store i64 (i64->ptr (+ ntc 122992)) 0 (if (< pol 0) (- 0 pol) pol)))
+            (store i64 (i64->ptr (+ ntc 123000)) 0 0)
             (store i64 (i64->ptr act) 24 srsp)
             (store i64 (i64->ptr act) 40 stk)
             (store-rel i64 (i64->ptr act) 32 ntc)
@@ -2857,7 +2860,11 @@
 
     ;; Return a clean (non-ring, non-VMA-split) old-gen slab to the pool, delegating pgz capture blocks to cap_release.
     ;; Zeroes only the used prefix [p, p + used) rounded up to 8 B (or full sz when used < 0 or > sz) so untouched
-    ;; demand-zero tail pages stay unfaulted (rt_acr_old_zero).
+    ;; demand-zero tail pages stay unfaulted. Slabs cached in the worker's own small hot magazine stay warm via memset
+    ;; (bounded well under rt_acr_old_warm_cap per worker) so hot major-GC recycling never faults or triggers TLB
+    ;; shootdowns; slabs spilling to the global pool use rt_acr_old_zero (which drops pages past rt_acr_old_warm_cap)
+    ;; and trigger bounded idle-bucket eviction (rt_acr_old_pool_trim_idle) when over the warm budget so abandoned
+    ;; warmup buckets are reclaimed even under sustained load.
     (routine "rt_acr_old_free" ((p i64) (sz i64) (used i64)) -> ()
       (attrs noguard)
       (if (or (== p 0) (<= sz 0)) (ret))
@@ -2867,21 +2874,22 @@
              (cap i64 (if (>= b 0) (call "rt_acr_old_pool_cap") 0)))
         (if (and (>= b 0) (> cap 0))
           (if (!= (call "rt_acr_old_pool_reserve" sz cap) 0)
-            (progn
-              (let ((zlen i64 (if (or (< used 0) (u> used sz)) sz (and (+ used 7) -8))))
-                (if (u> zlen sz) (set! zlen sz))
-                (if (> zlen 0)
-                  (call-void "rt_acr_old_zero" p sz zlen)))
-              (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127792 (shl b 4))))
-                    (wcap i64 (if (> b 3) 1 (shr 8 b))))
-                (if (!= mslot 0)
-                  (let ((cnt i64 (load i64 (i64->ptr mslot) 8)))
-                    (if (< cnt wcap)
-                      (progn
-                        (store i64 (i64->ptr p) 0 (load i64 (i64->ptr mslot) 0))
-                        (store i64 (i64->ptr mslot) 0 p)
-                        (store i64 (i64->ptr mslot) 8 (+ cnt 1))
-                        (ret))))))
+            (let* ((zlen0 i64 (if (or (< used 0) (u> used sz)) sz (and (+ used 7) -8)))
+                   (zlen i64 (if (u> zlen0 sz) sz zlen0))
+                   (mslot i64 (call "rt_acr_mag_slot" (+ 127792 (shl b 4))))
+                   (wcap i64 (if (> b 3) 1 (shr 8 b))))
+              (if (!= mslot 0)
+                (let ((cnt i64 (load i64 (i64->ptr mslot) 8)))
+                  (if (< cnt wcap)
+                    (progn
+                      (if (> zlen 0)
+                        (memset (i64->ptr p) (trunc i8 0) zlen))
+                      (store i64 (i64->ptr p) 0 (load i64 (i64->ptr mslot) 0))
+                      (store i64 (i64->ptr mslot) 0 p)
+                      (store i64 (i64->ptr mslot) 8 (+ cnt 1))
+                      (ret)))))
+              (if (> zlen 0)
+                (call-void "rt_acr_old_zero" p sz zlen))
               (let* ((lk i64 (sym-addr "acr_old_pool_lock"))
                      (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
                      (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3))))
@@ -2890,8 +2898,10 @@
                 (store i64 (i64->ptr p) 0 (load i64 (i64->ptr fp) 0))
                 (store i64 (i64->ptr fp) 0 p)
                 (store i64 (i64->ptr cp) 0 (+ (load i64 (i64->ptr cp) 0) 1))
-                (store-rel i64 (i64->ptr lk) 0 0)
-                (ret))))))
+                (store-rel i64 (i64->ptr lk) 0 0))
+              (if (u> (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0) (call "rt_acr_old_warm_cap"))
+                (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1))
+              (ret)))))
       (sys-void munmap p sz)
       (ret))))
 

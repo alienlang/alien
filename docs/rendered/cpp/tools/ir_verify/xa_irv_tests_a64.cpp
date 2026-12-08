@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 64 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 66 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -10342,6 +10342,281 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_r181b_pos_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-pos-r181b-udiv32",
+      true,
+      xav_a64_dump(
+        "xfn_r181bp1",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181bp1"),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("udiv32"), int64_t{0}, int64_t{0}, int64_t{1}),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+  };
+}
+
+/// Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+/// multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_neg_r181b_cases() {
+  const auto sp = "forbidden privileged/system instruction under --strict-unpriv: ";
+  return std::vector<AlVal>{
+    al_list(
+      "a64-neg-r181b-dead-hvc",
+      true,
+      xav_a64_dump(
+        "xfn_r181b01",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b01"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("hvc"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_r181b01@3: ", sp, "hvc")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-smc",
+      true,
+      xav_a64_dump(
+        "xfn_r181b02",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b02"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("smc"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_r181b02@3: ", sp, "smc")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-wfi",
+      true,
+      xav_a64_dump(
+        "xfn_r181b03",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b03"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("wfi"))
+        )
+      ),
+      al_cat("xfn_r181b03@3: ", sp, "wfi")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-mrs",
+      true,
+      xav_a64_dump(
+        "xfn_r181b04",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b04"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("mrs-sysreg"), int64_t{0}, int64_t{24322})
+        )
+      ),
+      al_cat("xfn_r181b04@3: ", sp, "mrs-sysreg")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-msr",
+      true,
+      xav_a64_dump(
+        "xfn_r181b05",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b05"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{24345})
+        )
+      ),
+      al_cat("xfn_r181b05@3: ", sp, "msr-sysreg")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-dc-cvac",
+      true,
+      xav_a64_dump(
+        "xfn_r181b06",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b06"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("dc-cvac"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_r181b06@3: ", sp, "dc-cvac")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-dc-civac",
+      true,
+      xav_a64_dump(
+        "xfn_r181b07",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b07"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("dc-civac"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_r181b07@3: ", sp, "dc-civac")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-dc-ivac",
+      true,
+      xav_a64_dump(
+        "xfn_r181b08",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b08"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("dc-ivac"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_r181b08@3: ", sp, "dc-ivac")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-ic-ivau",
+      true,
+      xav_a64_dump(
+        "xfn_r181b09",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b09"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("ic-ivau"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_r181b09@3: ", sp, "ic-ivau")
+    ),
+    al_list(
+      "a64-neg-r181b-dead-multifn-hvc",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_r181b10a",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_r181b10a"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "xfn_r181b10b",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_r181b10b"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret")),
+              sexp(al_sym("hvc"), int64_t{0}),
+              sexp(al_sym("smc"), int64_t{0}),
+              sexp(al_sym("wfi"))
+            )
+          )
+        )
+      ),
+      al_cat("xfn_r181b10b@3: ", sp, "hvc")
+    ),
+    al_list(
+      "a64-neg-r181b-udiv32-ptr-taint",
+      true,
+      xav_a64_dump(
+        "xfn_r181b11",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b11"),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("udiv32"), int64_t{0}, int64_t{28}, int64_t{1}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0"
+    ),
+    al_list(
+      "a64-neg-r181b-udiv32-rm-ptr-taint",
+      true,
+      xav_a64_dump(
+        "xfn_r181b16",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b16"),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("udiv32"), int64_t{0}, int64_t{1}, int64_t{28}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0"
+    ),
+    al_list(
+      "a64-neg-r181b-udiv32-sa-taint",
+      true,
+      xav_a64_dump(
+        "xfn_r181b12",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b12"),
+          sexp(al_sym("adr-lbl"), int64_t{2}, "xglb_u32"),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("udiv32"), int64_t{2}, int64_t{2}, int64_t{1}),
+          sexp(al_sym("str-x"), int64_t{0}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_r181b12@4: forbidden store through static code/data label address x2"
+    ),
+    al_list(
+      "a64-neg-r181b-udiv32-forged-clo",
+      true,
+      xav_a64_w6_clo_call(
+        "xfn_r181b13",
+        sexp(
+          sexp(al_sym("movz"), int64_t{1}, int64_t{2}, int64_t{0}),
+          sexp(al_sym("udiv32"), int64_t{0}, int64_t{0}, int64_t{1})
+        )
+      ),
+      "unvalidated indirect call blr x16"
+    ),
+    al_list(
+      "a64-neg-r181b-udiv32-bad-reg",
+      true,
+      xav_a64_dump(
+        "xfn_r181b14",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b14"),
+          sexp(al_sym("udiv32"), int64_t{0}, int64_t{32}, int64_t{1}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_r181b14@1: invalid 3-reg operand"
+    ),
+    al_list(
+      "a64-neg-r181b-udiv32-x18",
+      true,
+      xav_a64_dump(
+        "xfn_r181b15",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_r181b15"),
+          sexp(al_sym("udiv32"), int64_t{18}, int64_t{0}, int64_t{1}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_r181b15@1: forbidden write to platform register x18"
+    ),
+  };
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // effects: (!fs !exec !try)
@@ -10349,11 +10624,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto rt_b = xav_make_rt_tables_opts(true);
   const auto negs = xav_a64_acr_neg(
     xav_pol_acr_internal(),
-    al_append(xav_a64_neg_priv_cases(), al_append(xav_a64_neg_frame_cases(), al_append(xav_a64_neg_policy_cases(), al_append(xav_a64_neg_hardening_cases(), al_append(xav_a64_neg_round2_cases(), al_append(xav_a64_neg_b4_cases_a(), al_append(xav_a64_neg_b4_cases_b(), al_append(xav_a64_neg_w6_a7_cases_a(), al_append(xav_a64_neg_w6_a7_cases_b(), al_append(xav_a64_neg_w6_a6_cases(), al_append(xav_a64_neg_w6_b_cases(), al_append(xav_a64_neg_w6_catch_cases(), al_append(xav_a64_neg_w6_review_cases(), al_append(xav_a64_neg_vec_cases(), al_append(xav_a64_neg_w7_fuel_cases(), al_append(xav_a64_neg_w7_env_cases(), al_append(xav_a64_neg_w8_cases(), al_append(xav_a64_neg_w8r2_cases(), al_append(xav_a64_neg_w87_cases(), al_append(xav_a64_neg_r85b_cases(), al_append(xav_a64_neg_w93_entry_cases(), al_append(xav_a64_neg_w93_alloc_cases(), al_append(xav_a64_isr_x9_neg_cases(), al_append(xav_a64_neg_frame_link_cases(), al_append(xav_a64_neg_tc_link_cases(), al_append(xav_a64_neg_r141c_cases(), al_append(xav_a64_neg_vscr_cases(), al_append(xav_a64_neg_r159_cases(), al_append(xav_a64_neg_r159_cases_b(), al_append(xav_a64_neg_r159b_cases(), al_append(xav_a64_neg_r159b_cases_b(), al_append(xav_a64_neg_r159c_cases(), xav_a64_neg_r159c_cases_b()))))))))))))))))))))))))))))))))
+    al_append(xav_a64_neg_priv_cases(), al_append(xav_a64_neg_frame_cases(), al_append(xav_a64_neg_policy_cases(), al_append(xav_a64_neg_hardening_cases(), al_append(xav_a64_neg_round2_cases(), al_append(xav_a64_neg_b4_cases_a(), al_append(xav_a64_neg_b4_cases_b(), al_append(xav_a64_neg_w6_a7_cases_a(), al_append(xav_a64_neg_w6_a7_cases_b(), al_append(xav_a64_neg_w6_a6_cases(), al_append(xav_a64_neg_w6_b_cases(), al_append(xav_a64_neg_w6_catch_cases(), al_append(xav_a64_neg_w6_review_cases(), al_append(xav_a64_neg_vec_cases(), al_append(xav_a64_neg_w7_fuel_cases(), al_append(xav_a64_neg_w7_env_cases(), al_append(xav_a64_neg_w8_cases(), al_append(xav_a64_neg_w8r2_cases(), al_append(xav_a64_neg_w87_cases(), al_append(xav_a64_neg_r85b_cases(), al_append(xav_a64_neg_w93_entry_cases(), al_append(xav_a64_neg_w93_alloc_cases(), al_append(xav_a64_isr_x9_neg_cases(), al_append(xav_a64_neg_frame_link_cases(), al_append(xav_a64_neg_tc_link_cases(), al_append(xav_a64_neg_r141c_cases(), al_append(xav_a64_neg_vscr_cases(), al_append(xav_a64_neg_r159_cases(), al_append(xav_a64_neg_r159_cases_b(), al_append(xav_a64_neg_r159b_cases(), al_append(xav_a64_neg_r159b_cases_b(), al_append(xav_a64_neg_r159c_cases(), al_append(xav_a64_neg_r159c_cases_b(), xav_a64_neg_r181b_cases())))))))))))))))))))))))))))))))))
   );
   const auto poss = xav_a64_acr_pos(
     xav_pol_acr_public(),
-    al_append(xav_a64_pos_cases(), al_append(xav_a64_b4_pos_cases(), al_append(xav_a64_w6_pos_cases(), al_append(xav_a64_w7_fuel_pos_cases(), al_append(xav_a64_w8_pos_cases(), al_append(xav_a64_w87_pos_cases(), al_append(xav_a64_w93_pos_cases(), al_append(xav_a64_isr_x9_pos_cases(), al_append(xav_a64_frame_link_pos_cases(), al_append(xav_a64_tc_link_pos_cases(), al_append(xav_a64_r141c_pos_cases(), al_append(xav_a64_r159_pos_cases(), al_append(xav_a64_r159b_pos_cases(), xav_a64_r159c_pos_cases())))))))))))))
+    al_append(xav_a64_pos_cases(), al_append(xav_a64_b4_pos_cases(), al_append(xav_a64_w6_pos_cases(), al_append(xav_a64_w7_fuel_pos_cases(), al_append(xav_a64_w8_pos_cases(), al_append(xav_a64_w87_pos_cases(), al_append(xav_a64_w93_pos_cases(), al_append(xav_a64_isr_x9_pos_cases(), al_append(xav_a64_frame_link_pos_cases(), al_append(xav_a64_tc_link_pos_cases(), al_append(xav_a64_r141c_pos_cases(), al_append(xav_a64_r159_pos_cases(), al_append(xav_a64_r159b_pos_cases(), al_append(xav_a64_r159c_pos_cases(), xav_a64_r181b_pos_cases()))))))))))))))
   );
   const auto [okp, np, errp] = xav_a64_run_pos_loop(poss, rt_a, rt_b, int64_t{0});
   if (al_is_null(okp)) {

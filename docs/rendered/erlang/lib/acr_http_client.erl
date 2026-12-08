@@ -760,7 +760,10 @@ resp_ex_body(S, Rest, Method, Dl, MaxBody, Ver, Status, Hm, Hl, Hb) ->
         true -> http_parse_nonneg_int(Cl0);
         false -> -1
     end,
-    NoBody = ((Method =:= "HEAD") orelse (Status =:= 204) orelse (Status =:= 304)),
+    NoBody = ((Method =:= "HEAD") orelse
+        (Status =:= 204) orelse
+        (Status =:= 304) orelse
+        ((Method =:= "CONNECT") andalso (Status >= 200) andalso (Status < 300))),
     Br = case al_truthy(NoBody) of
         true -> make_dlres(ok, "", Rest, S);
         false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
@@ -806,18 +809,22 @@ resp_ex_body(S, Rest, Method, Dl, MaxBody, Ver, Status, Hm, Hl, Hb) ->
                     dlres_data(Br),
                     case (not al_truthy(NoBody)) of
                         true ->
-                            case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
+                            case (not (Method =:= "CONNECT")) of
                                 true ->
-                                    case (al_len(dlres_rest(Br)) =:= 0) of
+                                    case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
                                         true ->
-                                            case (not (al_truthy(HasTe) andalso (Ver =:= "HTTP/1.0"))) of
+                                            case (al_len(dlres_rest(Br)) =:= 0) of
                                                 true ->
-                                                    case al_truthy(case dlres_src(Br) of
-                                                        _ -> (al_len(acr_tls:acr_tls_read_ahead(c)) =:= 0);
-                                                        _ -> true
-                                                    end) of
+                                                    case (not (al_truthy(HasTe) andalso (Ver =:= "HTTP/1.0"))) of
                                                         true ->
-                                                            http_should_keep_alive_p(Ver, Hm);
+                                                            case al_truthy(case dlres_src(Br) of
+                                                                _ -> (al_len(acr_tls:acr_tls_read_ahead(c)) =:= 0);
+                                                                _ -> true
+                                                            end) of
+                                                                true ->
+                                                                    http_should_keep_alive_p(Ver, Hm);
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil
