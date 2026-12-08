@@ -9,7 +9,8 @@
     HuffTable make-hufftable hufftable-table hufftable-root-bits hufftable-size
     br-bits-new br-bits-with-work br-bits-reset-aux br-refill br-charge-work br-charge-aux
     br-read-bits br-align-zero br-read-var-u8 br-bit-len
-    br-huff-decode br-read-prefix-code br-read-prefix-trees br-read-context-map br-decode-block-count)
+    br-huff-decode br-read-prefix-code br-read-prefix-trees br-read-context-map br-decode-block-count
+    br-cur-refill br-cur-read-bits br-cur-huff-decode br-cur-decode-block-count)
 
   (import result :as res)
 
@@ -132,9 +133,17 @@
                   ((res/Err e) (res/Err e))
                   ((res/Ok p2) (res/Ok (cons (fx+ (fx+ (fxshl 1 n) (car p2)) 1) (cdr p2)))))))))))))
 
-  ;; Reverse the low k bits of integer v (1 <= k <= 15) for LSB-first canonical table indexing.
+  ;; 4-bit bit-reversal lookup encoded as ASCII ('0' + rev4(nibble)).
+  (def- rev4-str () -> str "084<2:6>195=3;7?")
+
+  ;; Reverse the low k bits of integer v (1 <= k <= 15) using 4-bit LUT steps.
   (def- rev-bits-loop ((v i64) (k i64) (acc i64)) -> i64
-    (if (fx<= k 0) acc (rev-bits-loop (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+    (cond
+      ((fx>= k 4)
+       (rev-bits-loop (fxshr v 4) (fx- k 4) (fxor (fxshl acc 4) (fx- (byte (rev4-str) (fxand v 15)) 48))))
+      ((fx> k 0)
+       (rev-bits-loop (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1))))
+      (t acc)))
 
   ;; Decode one symbol from a two-level Huffman lookup table, checking EOF against actual code length.
   (def br-huff-decode ((st BrBits) (ht HuffTable)) -> (res/Result (pair i64 BrBits) HuffErr)
@@ -450,44 +459,53 @@
   (def- fill-lens-run ((lens !i32-vec) (sym i64) (cnt i64) (val i64)) -> !i32-vec
     (if (fx<= cnt 0) lens (fill-lens-run (i32-vec-set lens sym val) (fx+ sym 1) (fx- cnt 1) val)))
 
-  ;; Decode alphabet code lengths with the 5-bit code-length table (alpha pre-charged); RFC 7932 §3.5 requires an exact
-  ;; Kraft fill here, so a one-symbol data code must use the simple form (NSYM = 1), never a complex code.
-  (def- read-sym-lens-loop ((st BrBits) (cl-ht HuffTable) (alpha i64) (sym i64) (space i64)
-                            (prev i64) (rep i64) (rep-cl i64) (nz i64) (last-s i64) (lens !i32-vec))
+  ;; Decode alphabet code lengths with the 5-bit code-length table on linear cursor cur (zero per-symbol allocs);
+  ;; RFC 7932 §3.5 requires an exact Kraft fill here, so a one-symbol data code must use the simple form (NSYM = 1).
+  (def- read-sym-lens-cur ((src str) (slen i64) (cur !i64-vec) (cl-ht HuffTable) (alpha i64) (sym i64) (space i64)
+                           (prev i64) (rep i64) (rep-cl i64) (nz i64) (last-s i64) (lens !i32-vec)
+                           (saved-aux i64) (max-aux i64))
     -> (res/Result (pair (pair i32-vec (pair i64 i64)) BrBits) HuffErr)
     (if (or (fx>= sym alpha) (fx<= space 0))
       (cond
         ((fx< space 0) (res/Err (HuffCorrupt "sym-oversubscribed")))
         ((fx= nz 0) (res/Err (HuffCorrupt "sym-empty")))
         ((fx> space 0) (res/Err (HuffCorrupt "sym-incomplete")))
-        (t (res/Ok (cons (cons lens (cons nz last-s)) st))))
-      (match (br-huff-decode st cl-ht)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p0)
-         (let ((code (car p0)) (st0 (cdr p0)))
-           (if (fx< code 16)
-             (if (fx= code 0)
-               (read-sym-lens-loop st0 cl-ht alpha (fx+ sym 1) space prev 0 rep-cl nz last-s lens)
-               (read-sym-lens-loop st0 cl-ht alpha (fx+ sym 1) (fx- space (fxshr 32768 code))
-                                   code 0 rep-cl (fx+ nz 1) sym (i32-vec-set lens sym code)))
-             (let* ((eb (if (fx= code 16) 2 3))
-                    (nlen (if (fx= code 16) prev 0))
-                    (r0 (if (fx= rep-cl nlen) rep 0)))
-               (match (br-read-bits st0 eb)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok p1)
-                  (let* ((old-r r0)
-                         (r1 (if (fx> r0 0) (fxshl (fx- r0 2) eb) 0))
-                         (r2 (fx+ (fx+ r1 (car p1)) 3))
-                         (delta (fx- r2 old-r)))
-                    (if (fx> (fx+ sym delta) alpha)
-                      (res/Err (HuffCorrupt "cl-repeat-oob"))
-                      (let* ((nspace (if (fx= nlen 0) space (fx- space (fx* delta (fxshr 32768 nlen)))))
-                             (nnz (if (fx= nlen 0) nz (fx+ nz delta)))
-                             (nlast (if (fx= nlen 0) last-s (fx+ sym (fx- delta 1))))
-                             ((l2 !i32-vec) (if (fx= nlen 0) lens (fill-lens-run lens sym delta nlen))))
-                        (read-sym-lens-loop (cdr p1) cl-ht alpha (fx+ sym delta) nspace prev r2 nlen
-                                            nnz nlast l2)))))))))))))
+        (t (res/Ok (cons (cons lens (cons nz last-s))
+                         (make-brbits src slen (i64-vec-ref cur 0) (i64-vec-ref cur 1)
+                                      (i64-vec-ref cur 2) (i64-vec-ref cur 3) saved-aux max-aux)))))
+      (let* (((c1 !i64-vec) (br-cur-huff-decode src slen cur cl-ht))
+             (code (i64-vec-ref c1 19)))
+        (cond
+          ((fx= code -1) (res/Err (HuffWork)))
+          ((fx< code 0) (res/Err (HuffCorrupt "huff-eof")))
+          ((fx< code 16)
+           (if (fx= code 0)
+             (read-sym-lens-cur src slen c1 cl-ht alpha (fx+ sym 1) space prev 0 rep-cl nz last-s lens
+                                saved-aux max-aux)
+             (read-sym-lens-cur src slen c1 cl-ht alpha (fx+ sym 1) (fx- space (fxshr 32768 code))
+                                code 0 rep-cl (fx+ nz 1) sym (i32-vec-set lens sym code) saved-aux max-aux)))
+          (t
+           (let* ((eb (if (fx= code 16) 2 3))
+                  (nlen (if (fx= code 16) prev 0))
+                  (r0 (if (fx= rep-cl nlen) rep 0))
+                  ((c2 !i64-vec) (br-cur-read-bits src slen c1 eb))
+                  (ex (i64-vec-ref c2 19)))
+             (cond
+               ((fx= ex -1) (res/Err (HuffWork)))
+               ((fx< ex 0) (res/Err (HuffCorrupt "eof")))
+               (t
+                (let* ((old-r r0)
+                       (r1 (if (fx> r0 0) (fxshl (fx- r0 2) eb) 0))
+                       (r2 (fx+ (fx+ r1 ex) 3))
+                       (delta (fx- r2 old-r)))
+                  (if (fx> (fx+ sym delta) alpha)
+                    (res/Err (HuffCorrupt "cl-repeat-oob"))
+                    (let* ((nspace (if (fx= nlen 0) space (fx- space (fx* delta (fxshr 32768 nlen)))))
+                           (nnz (if (fx= nlen 0) nz (fx+ nz delta)))
+                           (nlast (if (fx= nlen 0) last-s (fx+ sym (fx- delta 1))))
+                           ((l2 !i32-vec) (if (fx= nlen 0) lens (fill-lens-run lens sym delta nlen))))
+                      (read-sym-lens-cur src slen c2 cl-ht alpha (fx+ sym delta) nspace prev r2 nlen
+                                         nnz nlast l2 saved-aux max-aux))))))))))))
 
   ;; Decode an RFC 7932 section 3.5 complex prefix code with two-stage aux checks before allocation.
   (def- read-complex-code ((st BrBits) (hskip i64) (alpha i64)) -> (res/Result (pair HuffTable BrBits) HuffErr)
@@ -509,11 +527,17 @@
                 (match (br-charge-work st1 alpha)
                   ((res/Err e) (res/Err e))
                   ((res/Ok st1w)
-                   (match (read-sym-lens-loop st1w cl-ht alpha 0 32768 8 0 0 0 0 (i32-vec-make alpha 0))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok p2)
-                      ;; Release temporary 5-bit cl-ht before Stage (b) exact check and final table build.
-                      (build-huff-table (with-aux (cdr p2) saved-aux) (car (car p2)) alpha 8 15 (fx+ alpha 32))))))))))))))
+                   (let (((cur !i64-vec)
+                          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 20 0) 0 (brbits-pos st1w))
+                                                                 1 (brbits-bb st1w))
+                                                    2 (brbits-bc st1w))
+                                       3 (brbits-work st1w))))
+                     (match (read-sym-lens-cur (brbits-src st1w) (brbits-slen st1w) cur cl-ht alpha 0 32768 8 0 0 0 0
+                                               (i32-vec-make alpha 0) saved-aux (brbits-max-aux st1w))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok p2)
+                        ;; Release temporary 5-bit cl-ht before Stage (b) exact check and final table build.
+                        (build-huff-table (cdr p2) (car (car p2)) alpha 8 15 (fx+ alpha 32)))))))))))))))
 
   ;; Read one RFC 7932 prefix code (simple or complex) for an alphabet of size alpha >= 2.
   (def br-read-prefix-code ((st BrBits) (alpha i64)) -> (res/Result (pair HuffTable BrBits) HuffErr)
@@ -633,9 +657,8 @@
   (def- bcount-base () -> (vec i64)
     #(1 5 9 13 17 25 33 41 49 65 81 97 113 145 177 209 241 305 369 497 753 1265 2289 4337 8433 16625))
 
-  ;; RFC 7932 section 6 block-count extra-bits table (symbols 0..25).
-  (def- bcount-extra () -> (vec i64)
-    #(2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 6 6 7 8 9 10 11 12 13 24))
+  ;; RFC 7932 section 6 block-count extra-bits table (symbols 0..25) encoded as ASCII ('A' + extra).
+  (def- bcount-extra-str () -> str "CCCCDDDDEEEEFFFFGGHIJKLMNY")
 
   ;; Decode one block-count value (symbol 0..25 plus extra bits) using block-count prefix code ht.
   (def br-decode-block-count ((st BrBits) (ht HuffTable)) -> (res/Result (pair i64 BrBits) HuffErr)
@@ -645,6 +668,88 @@
        (let ((sym (car p0)))
          (if (or (fx< sym 0) (fx>= sym 26))
            (res/Err (HuffCorrupt "bcount-sym-oob"))
-           (match (br-read-bits (cdr p0) (at (bcount-extra) sym))
+           (match (br-read-bits (cdr p0) (fx- (byte (bcount-extra-str) sym) 65))
              ((res/Err e) (res/Err e))
-             ((res/Ok p1) (res/Ok (cons (fx+ (at (bcount-base) sym) (car p1)) (cdr p1)))))))))))
+             ((res/Ok p1) (res/Ok (cons (fx+ (vec-ref (bcount-base) sym) (car p1)) (cdr p1))))))))))
+
+  ;; Refill bit buffer 1 byte at a time near stream EOF and write updated (pos, bb, bc) back to cursor cur.
+  (def- br-cur-refill-bytes ((src str) (slen i64) (pos i64) (bb i64) (bc i64) (cur !i64-vec)) -> !i64-vec
+    (if (or (fx>= pos slen) (fx> bc 48))
+      (i64-vec-set (i64-vec-set (i64-vec-set cur 0 pos) 1 bb) 2 bc)
+      (br-cur-refill-bytes src slen (fx+ pos 1) (fxor bb (fxshl (byte src pos) bc)) (fx+ bc 8) cur)))
+
+  ;; Refill bit buffer in linear cursor cur (slots 0=pos, 1=bb, 2=bc) using 4-byte loads when safe.
+  (def br-cur-refill ((src str) (slen i64) (cur !i64-vec)) -> !i64-vec
+    (let ((pos (i64-vec-ref cur 0)) (bb (i64-vec-ref cur 1)) (bc (i64-vec-ref cur 2)))
+      (if (and (fx<= bc 24) (fx<= (fx+ pos 4) slen))
+        (i64-vec-set (i64-vec-set (i64-vec-set cur 0 (fx+ pos 4)) 1
+                                  (fxor bb (fxshl (bytes-u32-at src pos) bc)))
+                     2 (fx+ bc 32))
+        (br-cur-refill-bytes src slen pos bb bc cur))))
+
+  ;; Read n bits (0 <= n <= 32) from linear cursor cur into slot 19, or store -3 (eof) / -1 (work).
+  (def br-cur-read-bits ((src str) (slen i64) (cur !i64-vec) (n i64)) -> !i64-vec
+    (if (fx= n 0)
+      (i64-vec-set cur 19 0)
+      (let* (((c1 !i64-vec) (if (fx< (i64-vec-ref cur 2) n) (br-cur-refill src slen cur) cur))
+             (bc (i64-vec-ref c1 2))
+             (work (i64-vec-ref c1 3)))
+        (cond
+          ((fx< bc n) (i64-vec-set c1 19 -3))
+          ((fx< work 1) (i64-vec-set c1 19 -1))
+          (t
+           (let* ((bb (i64-vec-ref c1 1))
+                  (val (fxand bb (fx- (fxshl 1 n) 1))))
+             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb n)) 2 (fx- bc n))
+                                       3 (fx- work 1))
+                          19 val)))))))
+
+  ;; Decode one symbol from two-level Huffman table ht on linear cursor cur into slot 19 (-1 work, -2 huff-eof).
+  (def br-cur-huff-decode ((src str) (slen i64) (cur !i64-vec) (ht HuffTable)) -> !i64-vec
+    (let ((rbits (hufftable-root-bits ht))
+          (tb (hufftable-table ht)))
+      (if (fx= rbits 0)
+        (let ((work (i64-vec-ref cur 3)))
+          (if (fx< work 1)
+            (i64-vec-set cur 19 -1)
+            (i64-vec-set (i64-vec-set cur 3 (fx- work 1)) 19 (fxshr (i32-vec-ref tb 0) 5))))
+        (let* (((c1 !i64-vec) (if (fx< (i64-vec-ref cur 2) 15) (br-cur-refill src slen cur) cur))
+               (work (i64-vec-ref c1 3)))
+          (if (fx< work 1)
+            (i64-vec-set c1 19 -1)
+            (let* ((bc (i64-vec-ref c1 2))
+                   (bb (i64-vec-ref c1 1))
+                   (e (i32-vec-ref tb (fxand bb (fx- (fxshl 1 rbits) 1))))
+                   (bits (fxand e 31)))
+              (cond
+                ((fx<= bits 15)
+                 (if (fx> bits bc)
+                   (i64-vec-set c1 19 -2)
+                   (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb bits)) 2 (fx- bc bits))
+                                             3 (fx- work 1))
+                                19 (fxshr e 5))))
+                ((fx< bc rbits) (i64-vec-set c1 19 -2))
+                (t
+                 (let* ((sbits (fx- bits 16))
+                        (soff (fxshr e 5))
+                        (e2 (i32-vec-ref tb (fx+ soff (fxand (fxshr bb rbits) (fx- (fxshl 1 sbits) 1)))))
+                        (tot (fx+ rbits (fxand e2 31))))
+                   (if (fx> tot bc)
+                     (i64-vec-set c1 19 -2)
+                     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb tot)) 2 (fx- bc tot))
+                                               3 (fx- work 1))
+                                  19 (fxshr e2 5))))))))))))
+
+  ;; Decode one block-count value on linear cursor cur into slot 19 (-1 work, -2/-3 eof, -5 bcount-sym-oob).
+  (def br-cur-decode-block-count ((src str) (slen i64) (cur !i64-vec) (ht HuffTable)) -> !i64-vec
+    (let* (((c1 !i64-vec) (br-cur-huff-decode src slen cur ht))
+           (sym (i64-vec-ref c1 19)))
+      (cond
+        ((fx< sym 0) c1)
+        ((fx>= sym 26) (i64-vec-set c1 19 -5))
+        (t
+         (let* (((c2 !i64-vec) (br-cur-read-bits src slen c1 (fx- (byte (bcount-extra-str) sym) 65)))
+                (ex (i64-vec-ref c2 19)))
+           (if (fx< ex 0)
+             c2
+             (i64-vec-set c2 19 (fx+ (vec-ref (bcount-base) sym) ex)))))))))
