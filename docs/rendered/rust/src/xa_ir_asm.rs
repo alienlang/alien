@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -134,6 +134,12 @@ pub fn xa_x64_mir_w13_reserved_p(op: Val) -> bool {
 /// Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
 pub fn xa_x64_mir_w13_reserved_err(op: Val) -> Val {
     panic!("{}", concat("Unsupported x86-64 MIR opcode (reserved for W13-D): ", op.to_string()));
+}
+
+/// Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+/// negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+pub fn xa_x64_mir_unknown_err(op: Val) -> Val {
+    panic!("{}", concat("Unknown x86-64 MIR opcode: ", op.to_string()));
 }
 
 /// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
@@ -4328,8 +4334,11 @@ fn xa_gas_inst_low(op: Val, ins: Val) -> Val {
         69 => {
             xa_cat5("  popcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
         }
-        _ => {
+        22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+        }
+        _ => {
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -4489,7 +4498,7 @@ fn xa_gas_inst_mid(op: Val, ins: Val) -> Val {
             xa_gas_xx("  mulss ", nth(1, ins), nth(2, ins))
         }
         _ => {
-            xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -4788,8 +4797,11 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
                 }
             }
         }
+        182 => {
+            panic!("{}", "xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object");
+        }
         _ => {
-            xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+            xa_x64_mir_unknown_err(op)
         }
     }
 }

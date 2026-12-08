@@ -297,8 +297,10 @@ def xa_inst_size(ins, pos):
             return 3
         else:
             return 2
-    else:
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 182):
         return 3
+    else:
+        return xa_x64_mir_unknown_err(head(ins))
 
 # Return encoded byte size of push imm (2 bytes for i8, 5 bytes for i32).
 def xa_pushi_size(imm):
@@ -594,8 +596,10 @@ def xa_enc_inst_raw_low(ins, vaddr, lbls, acc):
         return xa_enc_bsf_raw(nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 79):
         return xa_enc_pfx_rexw_xr_raw(102, 110, nth(1, ins), nth(2, ins), acc)
-    else:
+    elif al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66):
         return xa_enc_unary_raw(op, nth(1, ins), acc)
+    else:
+        return xa_x64_mir_unknown_err(op)
 
 # Encodes mid opcodes (GS, locks, SSE2 scalar, VEX and indexed ops) into packed byte chunks.
 # local
@@ -703,7 +707,7 @@ def xa_enc_inst_raw_mid(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 129):
         return xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     else:
-        return xa_enc_unary_raw(op, nth(1, ins), acc)
+        return xa_x64_mir_unknown_err(op)
 
 # Encodes high opcodes (32-bit, AVX, SHA-NI and GS-base ops) into packed byte chunks.
 # local
@@ -875,7 +879,7 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 190):
         return xa_enc_idxop_disp_raw(1, xa_alu_rr_opcode(nth(5, ins)), nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
     else:
-        return xa_enc_unary_raw(op, nth(1, ins), acc)
+        return xa_x64_mir_unknown_err(op)
 
 # Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 # Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.

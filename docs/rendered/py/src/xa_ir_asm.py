@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -144,6 +144,11 @@ def xa_x64_mir_w13_reserved_p(op) -> bool:
 # Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
 def xa_x64_mir_w13_reserved_err(op):
     raise RuntimeError(("Unsupported x86-64 MIR opcode (reserved for W13-D): " + str(op)))
+
+# Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+# negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+def xa_x64_mir_unknown_err(op):
+    raise RuntimeError(("Unknown x86-64 MIR opcode: " + str(op)))
 
 # Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 def xa_op_id_a(op: str) -> int:
@@ -3515,8 +3520,10 @@ def xa_gas_inst_low(op, ins):
         return "  rdtsc\n"
     elif al_equal(__xar_case_k, 69):
         return xa_cat5("  popcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-    else:
+    elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37):
         return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+    else:
+        return xa_x64_mir_unknown_err(op)
 
 # Renders GAS lines for mid opcodes (shifts, calls, 32-bit ops and SSE2 scalar ops).
 # local
@@ -3623,7 +3630,7 @@ def xa_gas_inst_mid(op, ins):
     elif al_equal(__xar_case_k, 119):
         return xa_gas_xx("  mulss ", nth(1, ins), nth(2, ins))
     else:
-        return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+        return xa_x64_mir_unknown_err(op)
 
 # Renders GAS lines for high opcodes (AVX, packed, SHA-NI, GS-base and setcc ops).
 # local
@@ -3822,8 +3829,10 @@ def xa_gas_inst_high(op, ins):
             return "  mfence\n"
         else:
             raise RuntimeError(("xa-gas-inst: invalid fence kind: " + str(nth(1, ins))))
+    elif al_equal(__xar_case_k, 182):
+        raise RuntimeError("xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object")
     else:
-        return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+        return xa_x64_mir_unknown_err(op)
 
 # Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 def xa_gas_inst(ins):

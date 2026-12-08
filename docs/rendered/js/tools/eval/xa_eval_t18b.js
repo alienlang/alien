@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 226 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 227 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1996,18 +1996,27 @@ function xaeT18bObjSafeReason(tname, smap, seen) {
   } else if (seen.has(tname)) {
     return null;
   } else {
-    const tps = xaeT15TrecTps(trec);
-    const ntps = xaeProperListLenLoop(tps, 0n);
-    if ((!(ntps === 1n))) {
-      return ("it has " + al_str(ntps) + " type parameters (dyn needs exactly one)");
+    const own = xaeT18bOwnSafeReason(trec, smap);
+    if ((!(own === null))) {
+      return own;
     } else {
-      const merr = xaeT18bMethodsObjSafeReason(al_at(trec, 2n), head(tps), smap);
-      if ((!(merr === null))) {
-        return merr;
-      } else {
-        return xaeT18bSupersObjSafeReason(al_at(trec, 3n), smap, mapPut(seen, tname, true));
-      }
+      return xaeT18bSupersObjSafeReason(al_at(trec, 3n), smap, mapPut(seen, tname, true));
     }
+  }
+}
+
+/**
+ * Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+ * nowhere else), or nil when it passes them.
+ */
+// local
+function xaeT18bOwnSafeReason(trec, smap) {
+  const tps = xaeT15TrecTps(trec);
+  const ntps = xaeProperListLenLoop(tps, 0n);
+  if ((!(ntps === 1n))) {
+    return ("it has " + al_str(ntps) + " type parameters (dyn needs exactly one)");
+  } else {
+    return xaeT18bMethodsObjSafeReason(al_at(trec, 2n), head(tps), smap);
   }
 }
 
@@ -2050,17 +2059,24 @@ function xaeT18bMethodsObjSafeReason(ms, tp, smap) {
   }
 }
 
-/** Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil. */
+/**
+ * Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+ * de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
+ */
 // local
 function xaeT18bSupersObjSafeReason(sups, smap, seen) {
   if ((!pairp(sups))) {
     return null;
   } else {
     const s = head(sups);
-    if ((!(xaeT18bObjSafeReason(s, smap, seen) === null))) {
+    const trec = xaeLookupTrait(s, smap);
+    if (seen.has(s)) {
+      return xaeT18bSupersObjSafeReason(tail(sups), smap, seen);
+    } else if ((pairp(xaeT18bTraitEps(s, smap)) ||
+      (al_truthy(trec) && (!(xaeT18bOwnSafeReason(trec, smap) === null))))) {
       return ("supertrait " + s + " is not object safe");
     } else {
-      return xaeT18bSupersObjSafeReason(tail(sups), smap, seen);
+      return xaeT18bSupersObjSafeReason(append(tail(sups), ((trec === null) ? null : al_at(trec, 3n))), smap, mapPut(seen, s, true));
     }
   }
 }

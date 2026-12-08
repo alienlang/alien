@@ -375,8 +375,11 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 2
             }
         }
-        _ => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 55 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 182 => {
             3
+        }
+        _ => {
+            xa_x64_mir_unknown_err(head(ins))
         }
     }
 }
@@ -794,8 +797,11 @@ fn xa_enc_inst_raw_low(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         79 => {
             xa_enc_pfx_rexw_xr_raw(102, 110, nth(1, ins), nth(2, ins), acc)
         }
-        _ => {
+        61 | 62 | 63 | 64 | 65 | 66 => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
+        }
+        _ => {
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -956,7 +962,7 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         _ => {
-            xa_enc_unary_raw(op, nth(1, ins), acc)
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -1213,7 +1219,7 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_idxop_disp_raw(1, xa_alu_rr_opcode(nth(5, ins)), nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
         }
         _ => {
-            xa_enc_unary_raw(op, nth(1, ins), acc)
+            xa_x64_mir_unknown_err(op)
         }
     }
 }

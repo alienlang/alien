@@ -3272,7 +3272,29 @@ pub fn xa_w13_st_be_checks(bad: Val) -> Val {
     } else {
         cons(sym("mir-reject"), b2)
     };
-    xa_w13_st_hook_checks(xa_w13_st_layout_checks(b3))
+    let b4 = if (al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_inst_size(vec![227, 0, 1], 0)
+            }), "Unknown x86-64 MIR opcode: 227"))) &&
+            al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_enc_inst_raw(vec![227, 0, 1, 0], 0, HashMap::new(), None)
+            }), "Unknown x86-64 MIR opcode"))) &&
+            al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_enc_inst_raw(vec![146, 0, 1], 0, HashMap::new(), None)
+            }), "Unknown x86-64 MIR opcode"))) &&
+            al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_enc_inst_raw(vec![-1, 0], 0, HashMap::new(), None)
+            }), "Unknown x86-64 MIR opcode"))) &&
+            al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_gas_inst(vec![227, 0, 1, 2])
+            }), "Unknown x86-64 MIR opcode"))) &&
+            (xa_inst_size(vec![66, 1], 0) == 3) &&
+            (xa_enc_chunks_len(xa_enc_inst_raw(vec![66, 1], 0, HashMap::new(), None), 0) == 3) &&
+            (xa_gas_inst(vec![37, 1, 2]) == "  imul rcx, rdx\n")) {
+        b3
+    } else {
+        cons(sym("mir-unknown"), b3)
+    };
+    xa_w13_st_hook_checks(xa_w13_st_layout_checks(b4))
 }
 
 /// Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
@@ -3493,8 +3515,8 @@ pub fn xa_w13_st_nils(n: Val, acc: Val) -> Val {
 }
 
 /// W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-/// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
-/// reproduces today's conventions. Returns t or raises with the failing labels.
+/// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+/// closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
 // !caps: (!io !try)
 pub fn xa_w13_scaffold_selftest() -> Val {
     let bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None));
