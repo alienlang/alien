@@ -988,7 +988,6 @@
          (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "test_aot_wasm32" "io" "0")))
     (+ a (+ b (+ c d)))))
 
-;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 ;; Use one strict invocation for both regression and differential modes.
 (def- primitives-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_primitives.aln"))
