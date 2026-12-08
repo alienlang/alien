@@ -109,14 +109,15 @@ theorem mask_eq_mod {off p : Int} (ho0 : 0 <= off) (ho1 : off <= 450359962737049
     simp only [Int.ofNat_eq_natCast] at h0
     exact Int.ofNat_inj.mp h0
   have hpw : p.toNat.isPowerOfTwo := (Nat.and_sub_one_eq_zero_iff_isPowerOfTwo (by omega)).mp hnat
-  obtain ⟨k, hk⟩ := hpw
-  rw [hk, Nat.and_two_pow_sub_one_eq_mod]
-  have hp : p = ((2 ^ k : Nat) : Int) := by rw [<- hk]; exact (Int.toNat_of_nonneg (by omega)).symm
-  have ho : off = ((off.toNat : Nat) : Int) := (Int.toNat_of_nonneg ho0).symm
-  rw [hp]
-  conv => rhs; rw [ho]
-  simp only [Int.ofNat_eq_natCast]
-  exact Int.natCast_emod _ _
+  cases hpw with
+  | intro k hk =>
+    rw [hk, Nat.and_two_pow_sub_one_eq_mod]
+    have hp : p = ((2 ^ k : Nat) : Int) := by rw [<- hk]; exact (Int.toNat_of_nonneg (by omega)).symm
+    have ho : off = ((off.toNat : Nat) : Int) := (Int.toNat_of_nonneg ho0).symm
+    rw [hp]
+    conv => rhs; rw [ho]
+    simp only [Int.ofNat_eq_natCast]
+    exact Int.natCast_emod _ _
 
 theorem max2_spec {a b : Int} (ha : inFix61 a) (hb : inFix61 b) :
     (os_dev_access_max2_typed a b = a /\ b <= a) \/ (os_dev_access_max2_typed a b = b /\ a < b) := by
