@@ -129,6 +129,14 @@
 ;; Add the unattributed region to a region set.
 (def xct-rs-add-unk (rs) (put (if (null rs) (map) rs) "unk" t))
 
+;; Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+;; unattributed region for a stack address (the frame offset is lost).
+(def xct-mem-rs (v) (if (null (xct-so v)) (xct-rs v) (xct-rs-add-unk (xct-rs v))))
+
+;; Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+;; unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+(def xct-span-rs (rs (off i64)) (if (or (null rs) (fx= (fxand off 7) 0)) rs (xct-rs-add-unk rs)))
+
 ;; Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 (def xct-rs-join (a b)
   (cond
@@ -199,6 +207,9 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Known-bits transfer functions (shared by both levels)
 ;;; ---------------------------------------------------------------------------
+;;; A result that is not an exact stack address takes its operands' region sets through xct-mem-rs, so a Level B
+;;; frame address rewritten by any of them (xor with the heap pointer, not, a shift, a multiply, a zero extension)
+;;; becomes unattributed, never a pointer into the other operand's regions alone.
 
 ;; Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
 ;; a non-negative fixnum m gives a result in [0, m], so it is a non-negative fixnum whatever the other operand.
@@ -206,20 +217,20 @@
   (let* ((hz (or (xct-hz a) (xct-hz b)))
          (nfx (or (and (xct-nn a) (xct-fx a)) (and (xct-nn b) (xct-fx b))))
          (r (xct-mk (or (xct-s a) (xct-s b)) (fxor (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b)) hz
-                    (or hz nfx (and (xct-fx a) (xct-fx b))) (xct-rs-union (xct-rs a) (xct-rs b)) nil)))
+                    (or hz nfx (and (xct-fx a) (xct-fx b))) (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)) nil)))
     (if (or (xct-nn a) (xct-nn b)) (xct-with-nn r) r)))
 
 ;; Bitwise or.
 (def xct-or (a b)
   (xct-mk (or (xct-s a) (xct-s b)) (fxand (xct-kz a) (xct-kz b)) (fxor (xct-ko a) (xct-ko b))
-          (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b)) (xct-rs-union (xct-rs a) (xct-rs b)) nil))
+          (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b)) (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)) nil))
 
 ;; Bitwise xor.
 (def xct-xor (a b)
   (let ((kz (fxor (fxand (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b))))
         (ko (fxor (fxand (xct-kz a) (xct-ko b)) (fxand (xct-ko a) (xct-kz b)))))
     (xct-mk (or (xct-s a) (xct-s b)) kz ko (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
-            (xct-rs-union (xct-rs a) (xct-rs b)) nil)))
+            (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)) nil)))
 
 ;; Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
 ;; values below 2^16 is non-negative.
@@ -261,7 +272,7 @@
   (let* ((za (xct-tz a 0))
          (zb (xct-tz b 0))
          (z (if (fx> (fx+ za zb) 16) 16 (fx+ za zb)))
-         (rs (xct-rs-union (xct-rs a) (xct-rs b))))
+         (rs (xct-rs-union (xct-mem-rs a) (xct-mem-rs b))))
     (if (and (xct-known-p a) (xct-known-p b))
       (xct-with-rs (xct-const (* (xct-ko a) (xct-ko b))) rs nil)
       (xct-mk (or (xct-s a) (xct-s b)) (xct-lomask z) 0 nil nil rs nil))))
@@ -279,19 +290,19 @@
   (cond
     ((fx<= k 0) a)
     ((and (xct-known-p a) (fx< k 32) (null (xct-rs a)) (null (xct-so a))) (xct-const (fxshl (xct-ko a) k)))
-    ((fx>= k 16) (xct-mk (xct-s a) 65535 0 nil nil (xct-rs a) nil))
+    ((fx>= k 16) (xct-mk (xct-s a) 65535 0 nil nil (xct-mem-rs a) nil))
     (t
      (let* ((hz-nn (and (xct-hz a) (null (xct-rs a)) (null (xct-so a))))
             (fx-nn (and (fx<= k 3) (xct-nn a) (xct-fx a) (null (xct-rs a)) (null (xct-so a))))
             (r (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535)
-                       (fxand (fxshl (xct-ko a) k) 65535) nil (or hz-nn (and fx-nn (xct-sm a))) (xct-rs a) nil)))
+                       (fxand (fxshl (xct-ko a) k) 65535) nil (or hz-nn (and fx-nn (xct-sm a))) (xct-mem-rs a) nil)))
        (if (or hz-nn fx-nn) (xct-with-nn r) r)))))
 
 ;; Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
 ;; non-negative (the sign bit shifted in by sar is 0).
 (def xct-shr-k (a (k i64) (arith-p bool))
   (let ((fx (or (and arith-p (fx>= k 3)) (fx>= k 4) (xct-hz a) (and arith-p (xct-fx a))))
-        (rs (xct-rs a)))
+        (rs (xct-mem-rs a)))
     (cond
       ((fx<= k 0) a)
       ((and (fx>= k 16) (xct-hz a)) (xct-with-rs (xct-const 0) rs nil))
@@ -303,16 +314,16 @@
 
 ;; Bitwise not.
 (def xct-not (a)
-  (xct-mk (xct-s a) (xct-ko a) (xct-kz a) nil (xct-fx a) (xct-rs a) nil))
+  (xct-mk (xct-s a) (xct-ko a) (xct-kz a) nil (xct-fx a) (xct-mem-rs a) nil))
 
 ;; A data-dependent scalar result of the given operands with no known bits.
 (def xct-data ((avs list))
-  (let ((rs (xav-list-fold (lambda (acc v) (xct-rs-union acc (xct-rs v))) nil avs)))
+  (let ((rs (xav-list-fold (lambda (acc v) (xct-rs-union acc (xct-mem-rs v))) nil avs)))
     (xct-mk (xav-list-any-p (lambda (v) -> bool (not (null (xct-s v)))) avs) 0 0 nil nil rs nil)))
 
 ;; Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 (def xct-zext (a (w i64))
-  (let ((rs (xct-rs a)))
+  (let ((rs (xct-mem-rs a)))
     (cond
       ((fx<= w 1) (xct-mk (xct-s a) (fxor (xct-kz a) 65534) (fxand (xct-ko a) 1) t t rs nil))
       ((fx<= w 8) (xct-mk (xct-s a) (fxor (xct-kz a) 65280) (fxand (xct-ko a) 255) t t rs nil))
@@ -378,9 +389,13 @@
 
 ;; Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
 ;; and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+;; The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+;; while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+;; helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 (def xct-rg-get ((c xai-cfg-map) (id str))
   (let ((r (get (get c "store") id)))
     (cond
+      ((equal id "tcb") (vec t t nil "obj"))
       ((not (null r)) r)
       ((equal id "const") (vec nil nil t "obj"))
       ((and (xav-str-starts-with-p id "g:")
@@ -591,42 +606,49 @@
 (def xct-tc-val-slot-p ((off i64)) -> bool
   (and (fx= (fxand off 7) 0) (or (and (fx>= off 232) (fx< off 264)) (and (fx>= off 512) (fx< off 8704)))))
 
-;; Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-;; written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-;; join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-;; holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+;; True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+;; belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+(def xct-tc-in-block-p ((off i64) (w i64)) -> bool (and (fx>= off 0) (fx<= (fx+ off w) 131072)))
+
+;; Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+;; secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+;; address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+;; and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+;; A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+;; the plain-data words it may also reach the TCB (xca-tc-p).
+(def xct-tc-init-av ((off i64))
+  (xct-mk nil 0 0 nil nil (if (xav-tc-clean-p off 8) (xct-unk-rs) (put (xct-unk-rs) "tcb" t)) nil))
+
+;; Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+;; wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+;; the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+;; receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+;; the rounds converge, and records a violation: in the final round the map holds every store of the converged
+;; analysis, so such a read is a genuinely unwritten slot (fail closed).
 (def xct-tc-load ((c xai-cfg-map) (off i64) (where str))
   (let ((v (get (get c "gs") off)))
     (cond
-      ((not (null v)) (values c v))
+      ((not (null v)) (values c (xct-join v (xct-tc-init-av off))))
       ((xct-tc-val-slot-p off)
        (values (xct-viol c (cat where ": read of thread-context value slot " (str off) " that no analyzed code writes (fail closed)"))
                (xct-mk nil 7 0 nil t nil nil)))
-      (t (values c (xct-pub))))))
+      (t (values c (xct-tc-init-av off))))))
 
-;; Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
-;; Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
-;; and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
-(def xct-tc-load-span-loop ((c xai-cfg-map) (slots list) (where str) acc)
+;; Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+;; unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+(def xct-tc-load-span-loop ((c xai-cfg-map) (slots list) (where str) s rs)
   (if (null slots)
-    (values c acc)
+    (values c s rs)
     (bind (c1 v) (xct-tc-load c (car slots) where)
-      (xct-tc-load-span-loop c1 (cdr slots) where (if (null acc) v (xct-join acc v))))))
+      (xct-tc-load-span-loop c1 (cdr slots) where (or s (not (null (xct-s v)))) (xct-rs-union rs (xct-mem-rs v))))))
 
+;; Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+;; joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+;; slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+;; (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
 (def xct-tc-load-span ((c xai-cfg-map) (off i64) (w i64) (where str))
-  (if (and (fx= (fxand off 7) 0) (fx= w 8))
-    (xct-tc-load c off where)
-    (bind (c1 v) (xct-tc-load-span-loop c (xcb-span off w) where nil)
-      (values c1 (xct-mk (xct-s v) 0 0 nil (fx<= w 4) nil nil)))))
-
-;; True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
-(def xct-tc-any-secret-p ((c xai-cfg-map)) -> bool
-  (let ((r (get (get c "store") "tcb"))
-        (gs (get c "gs")))
-    (or (get c "unkst")
-        (and (not (null r)) (not (null (or (at r 0) (at r 1)))))
-        (xav-list-any-p (lambda (k) -> bool (let ((v (get gs k))) (and (not (null v)) (not (null (xct-s v))))))
-                        (map-keys gs)))))
+  (bind (c1 s rs) (xct-tc-load-span-loop c (xcb-span off w) where nil nil)
+    (values c1 (xct-mk s 0 0 nil (fx<= w 4) (xct-span-rs rs off) nil))))
 
 ;; True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
 ;; interned symbol (xsym_*), a BigInt literal (xbig_*) or the runtime's frozen empty-string root (rt_val_empty_str).
@@ -801,13 +823,25 @@
       ((equal kind "sbpush")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "buffer pointer passed to " name) where) a1 name where)))
          (values (xct-rg-write-loop c1 (xct-base-ids a0) 24 (xct-s a1) nil) a0)))
-      (t
-       (let ((c1 (xct-need-pub c a0 (cat "buffer pointer passed to " name) where)))
-         (bind (ms mfx) (xct-rg-read-meta c1 (xct-base-ids a0))
-           (bind (cs cfx) (xct-rg-read-loop c1 (xct-base-ids a0) 24 nil t)
-             (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret buffer length passed to " name " (length-dependent copy)")) c1)
-                                 site ms cs nil "str")
-                     (xct-ptr-av site "str")))))))))
+      (t (xct-rt-sbstr c name a0 site where)))))
+
+;; CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+;; the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+;; consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+;; last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+;; (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+;; consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+(def xct-rt-sbstr ((c xai-cfg-map) (name str) a0 (site str) (where str))
+  (let* ((c1 (xct-need-pub c a0 (cat "buffer pointer passed to " name) where))
+         (ids (xct-base-ids a0))
+         (fb (equal name "rt_fbip_strbuf_to_str")))
+    (bind (ms mfx) (xct-rg-read-meta c1 ids)
+      (bind (cs cfx) (xct-rg-read-loop c1 ids 24 nil t)
+        (let* ((c2 (if ms (xct-viol c1 (cat where ": secret buffer length passed to " name " (length-dependent copy)")) c1))
+               (c3 (if fb (xct-rg-write-loop (xct-rg-write-loop c2 ids 8 ms t) ids 24 cs nil) c2))
+               (sv (xct-ptr-av site "str")))
+          (values (xct-rg-put c3 site ms cs nil "str")
+                  (if fb (xct-with-rs sv (xct-rs-union (xct-rs sv) (xct-mem-rs a0)) nil) sv)))))))
 
 ;; CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
 ;; the substring bounds must be public (they fix every branch, copy length and allocation); the bytes are copied with
@@ -827,7 +861,7 @@
                (xct-sub-lens (xct-ln (xct-arg args 0)) (xct-arg args 1) (xct-arg args 2)))))
     (bind (ms mfx) (xct-rg-read-meta c2 ids)
       (bind (cs cfx) (xct-rg-read-loop c2 ids 16 nil t)
-        (let* ((rs (xav-list-fold (lambda (acc v) (xct-rs-union acc (xct-rs v))) (put (put (map) site t) "const" t) srcs))
+        (let* ((rs (xav-list-fold (lambda (acc v) (xct-rs-union acc (xct-mem-rs v))) (put (put (map) site t) "const" t) srcs))
                (c3 (if ms (xct-viol c2 (cat where ": secret string length passed to " name)) c2))
                (c4 (if (and cs (not cat-p) (or (null ln) (has ln 1)))
                      (xct-viol c3 (cat where ": secret string passed to " name " with a possible 1-byte result"
@@ -1424,10 +1458,17 @@
               (orel (xct-orel-w (xct-objrel base (xct-disp-of (nth 3 sh)) indexed (and indexed (xct-idx-nn-p c (nth 1 sh) idx))) w)))
          (xct-heap-store c2 (xct-base-ids base) orel (if (or indexed (not (xct-word-ty-p ty))) 0 w) val (xct-store-taint c2 val) fx))))))
 
-;; Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
-;; secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
-(def xct-store-taint ((c xai-cfg-map) v) -> bool
+;; True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+;; control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+(def xct-reach-taint ((c xai-cfg-map) v) -> bool
   (or (not (null (xct-s v))) (and (not (null (xct-rs v))) (xct-reach-secret-p c v))))
+
+;; Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+;; reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+;; drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+;; stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
+(def xct-store-taint ((c xai-cfg-map) v) -> bool
+  (or (xct-reach-taint c v) (not (null (xct-so v))) (and (not (null (xct-rs v))) (has (xct-rs v) "tcb"))))
 
 ;; Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
 ;; the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.
