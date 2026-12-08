@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 6 structs | 21 effectful]
+# [Alien pure view (python) | 83 fns, 6 structs | 21 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -221,12 +221,12 @@ def acr_raft_store__dec_u16(s: str, off: int) -> int:
 def acr_raft_store__dec_u32(s: str, off: int) -> int:
     return (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
 
-# Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off.
+# Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
 # local
-def acr_raft_store__dec_i64(s: str, off: int) -> int:
+def acr_raft_store__dec_u60(s: str, off: int) -> int:
     hi = acr_raft_store__dec_u32(s, off)
     lo = acr_raft_store__dec_u32(s, al_wrap((off + 4)))
-    if (al_num_eq(hi, 4294967295) and al_num_eq(lo, 4294967295)):
+    if (hi >= 268435456):
         return -1
     else:
         return (al_wrap((hi << 32)) | lo)
@@ -263,7 +263,7 @@ def acr_raft_store__enc_i64_list(xs: list[int], acc: list[str]) -> str:
 def acr_raft_store__enc_voters(vs: list[int]) -> str:
     return (acr_raft_store__enc_u32(al_len(vs)) + acr_raft_store__enc_i64_list(vs, None))
 
-# Decode count i64 voter IDs starting at off.
+# Decode count non-negative 60-bit voter IDs starting at off.
 # local
 def acr_raft_store__dec_voters_loop(s: str, off: int, end: int, rem: int, acc: list[int]) -> tuple[list[int], int] | None:
     if al_num_eq(rem, 0):
@@ -271,7 +271,11 @@ def acr_raft_store__dec_voters_loop(s: str, off: int, end: int, rem: int, acc: l
     elif (al_wrap((off + 8)) > end):
         return None
     else:
-        return acr_raft_store__dec_voters_loop(s, al_wrap((off + 8)), end, al_wrap((rem - 1)), cons(acr_raft_store__dec_i64(s, off), acc))
+        vid = acr_raft_store__dec_u60(s, off)
+        if (vid < 0):
+            return None
+        else:
+            return acr_raft_store__dec_voters_loop(s, al_wrap((off + 8)), end, al_wrap((rem - 1)), cons(vid, acc))
 
 # Decode a count-prefixed voter list at off.
 # local
@@ -309,17 +313,17 @@ def acr_raft_store__tag_from_str(s: str) -> str:
     else:
         return string_to_symbol(s)
 
-# Decode one WalEntry at off within [off, end).
+# Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
 # local
 def acr_raft_store__dec_wal_entry(s: str, off: int, end: int) -> tuple[AcrRaftStore__WalEntry, int] | None:
     if (al_wrap((off + 18)) > end):
         return None
     else:
-        tm = acr_raft_store__dec_i64(s, off)
-        idx = acr_raft_store__dec_i64(s, al_wrap((off + 8)))
+        tm = acr_raft_store__dec_u60(s, off)
+        idx = acr_raft_store__dec_u60(s, al_wrap((off + 8)))
         tlen = acr_raft_store__dec_u16(s, al_wrap((off + 16)))
         t_end = al_wrap((al_wrap((off + 18)) + tlen))
-        if (t_end > end):
+        if ((tm < 0) or (idx < 1) or (t_end > end)):
             return None
         else:
             kr = acr_raft_store__dec_str(s, t_end, end)
@@ -409,11 +413,11 @@ def acr_raft_store__dec_meta_body(s: str, off: int, end: int) -> tuple[int, int 
     if (al_wrap((off + 17)) > end):
         return None
     else:
-        tm = acr_raft_store__dec_i64(s, off)
+        tm = acr_raft_store__dec_u60(s, off)
         hv = al_at(s, al_wrap((off + 8)))
-        vf = acr_raft_store__dec_i64(s, al_wrap((off + 9)))
+        vf = acr_raft_store__dec_u60(s, al_wrap((off + 9)))
         vr = acr_raft_store__dec_voters(s, al_wrap((off + 17)), end)
-        if ((vr is None) or (hv > 1)):
+        if ((vr is None) or (tm < 0) or (hv > 1) or (al_num_eq(hv, 1) and (vf < 0))):
             return None
         else:
             return [tm, (vf if al_num_eq(hv, 1) else None), head(vr), tail(vr)]
@@ -596,13 +600,32 @@ class AcrRaftStore__ReplayAcc:
     log: dict[int, AcrRaftStore__WalEntry]
     last_idx: int
 
-# Drop entries with index > keep-idx from log map.
+# Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
 # local
-def acr_raft_store__drop_after_loop(m: dict[int, AcrRaftStore__WalEntry], idx: int, hi: int) -> dict[int, AcrRaftStore__WalEntry]:
+def acr_raft_store__drop_after_keys(ks: list[int], m: dict[int, AcrRaftStore__WalEntry], keep: int) -> dict[int, AcrRaftStore__WalEntry]:
+    if (ks is None):
+        return m
+    else:
+        k = head(ks)
+        return acr_raft_store__drop_after_keys(tail(ks), (map_del(m, k) if (k > keep) else m), keep)
+
+# Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+# local
+def acr_raft_store__drop_after_dense(m: dict[int, AcrRaftStore__WalEntry], idx: int, hi: int) -> dict[int, AcrRaftStore__WalEntry]:
     if (idx > hi):
         return m
     else:
-        return acr_raft_store__drop_after_loop((map_del(m, idx) if (idx in m) else m), al_wrap((idx + 1)), hi)
+        return acr_raft_store__drop_after_dense((map_del(m, idx) if (idx in m) else m), al_wrap((idx + 1)), hi)
+
+# Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+# local
+def acr_raft_store__drop_after(m: dict[int, AcrRaftStore__WalEntry], keep: int, hi: int) -> dict[int, AcrRaftStore__WalEntry]:
+    if (hi <= keep):
+        return m
+    elif (al_wrap((hi - keep)) <= al_len(m)):
+        return acr_raft_store__drop_after_dense(m, al_wrap((keep + 1)), hi)
+    else:
+        return acr_raft_store__drop_after_keys(map_keys(m), m, keep)
 
 # Insert WalEntry list into log map, tracking max index.
 # local
@@ -652,16 +675,19 @@ def acr_raft_store__apply_wal_body(acc: AcrRaftStore__ReplayAcc, body: str) -> A
             if (not al_num_eq(n, 9)):
                 return None
             else:
-                keep = acr_raft_store__dec_i64(body, 1)
-                m1 = acr_raft_store__drop_after_loop(acr_raft_store__replayacc_log(acc), al_wrap((keep + 1)), acr_raft_store__replayacc_last_idx(acc))
-                return acr_raft_store__replayacc_with_last_idx(
-                    acr_raft_store__replayacc_with_log(acc, m1),
-                    (
-                        keep
-                        if (keep < acr_raft_store__replayacc_last_idx(acc))
-                        else acr_raft_store__replayacc_last_idx(acc)
+                keep = acr_raft_store__dec_u60(body, 1)
+                if (keep < 0):
+                    return None
+                else:
+                    m1 = acr_raft_store__drop_after(acr_raft_store__replayacc_log(acc), keep, acr_raft_store__replayacc_last_idx(acc))
+                    return acr_raft_store__replayacc_with_last_idx(
+                        acr_raft_store__replayacc_with_log(acc, m1),
+                        (
+                            keep
+                            if (keep < acr_raft_store__replayacc_last_idx(acc))
+                            else acr_raft_store__replayacc_last_idx(acc)
+                        )
                     )
-                )
         else:
             return None
 
@@ -739,7 +765,7 @@ def acr_raft_store__valid_wal_body_p(body: str) -> bool:
                 er = (None if (cnt > 1048576) else acr_raft_store__dec_entries_loop(body, 5, n, cnt, None))
                 return (al_bool((not (er is None))) and al_bool(al_num_eq(tail(er), n)))
         elif al_num_eq(typ, 3):
-            return al_bool(al_num_eq(n, 9))
+            return (al_bool(al_num_eq(n, 9)) and al_bool((acr_raft_store__dec_u60(body, 1) >= 0)))
         else:
             return None
 
@@ -834,13 +860,77 @@ def acr_raft_store__replay_wal_loop(data: str, off: int, n: int, prev_crc: int, 
                 else:
                     return acr_raft_store__replay_wal_loop(data, rec_end, n, rcrc, acc1)
 
-# Collect chronological WalEntry list for indices in (snap-idx, last-idx].
+# Collect map keys strictly greater than snap-idx.
 # local
-def acr_raft_store__collect_post_snap(m: dict[int, AcrRaftStore__WalEntry], idx: int, hi: int, acc: list[AcrRaftStore__WalEntry]) -> list[AcrRaftStore__WalEntry]:
+def acr_raft_store__post_snap_keys(ks: list[int], snap_idx: int, acc: list[int]) -> list[int]:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return acr_raft_store__post_snap_keys(tail(ks), snap_idx, (cons(k, acc) if (k > snap_idx) else acc))
+
+# Reverse-append xs onto tail.
+# local
+def acr_raft_store__rev_append_i64s(xs: list[int], tail_2: list[int]) -> list[int]:
+    if (xs is None):
+        return tail_2
+    else:
+        return acr_raft_store__rev_append_i64s(tail(xs), cons(head(xs), tail_2))
+
+# Split list xs into two halves (a . b) for O(n log n) merge sort.
+# local
+def acr_raft_store__split_i64s(xs: list[int], a: list[int], b: list[int]) -> tuple[list[int], list[int]]:
+    if (xs is None):
+        return cons(a, b)
+    else:
+        return acr_raft_store__split_i64s(tail(xs), b, cons(head(xs), a))
+
+# Merge two ascending i64 lists tail-recursively.
+# local
+def acr_raft_store__merge_i64s(a: list[int], b: list[int], acc: list[int]) -> list[int]:
+    if (a is None):
+        return acr_raft_store__rev_append_i64s(acc, b)
+    elif (b is None):
+        return acr_raft_store__rev_append_i64s(acc, a)
+    elif (head(a) <= head(b)):
+        return acr_raft_store__merge_i64s(tail(a), b, cons(head(a), acc))
+    else:
+        return acr_raft_store__merge_i64s(a, tail(b), cons(head(b), acc))
+
+# Sort an i64 list in ascending order in O(n log n).
+# local
+def acr_raft_store__sort_i64s(xs: list[int]) -> list[int]:
+    if ((xs is None) or (tail(xs) is None)):
+        return xs
+    else:
+        sp = acr_raft_store__split_i64s(xs, None, None)
+        return acr_raft_store__merge_i64s(acr_raft_store__sort_i64s(head(sp)), acr_raft_store__sort_i64s(tail(sp)), None)
+
+# Gather WalEntry records for sorted ascending indices ks.
+# local
+def acr_raft_store__collect_by_keys(m: dict[int, AcrRaftStore__WalEntry], ks: list[int], acc: list[AcrRaftStore__WalEntry]) -> list[AcrRaftStore__WalEntry]:
+    if (ks is None):
+        return reverse(acc)
+    else:
+        return acr_raft_store__collect_by_keys(m, tail(ks), cons(m.get(head(ks)), acc))
+
+# Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+# local
+def acr_raft_store__collect_post_snap_dense(m: dict[int, AcrRaftStore__WalEntry], idx: int, hi: int, acc: list[AcrRaftStore__WalEntry]) -> list[AcrRaftStore__WalEntry]:
     if (idx > hi):
         return reverse(acc)
     else:
-        return acr_raft_store__collect_post_snap(m, al_wrap((idx + 1)), hi, (cons(m.get(idx), acc) if (idx in m) else acc))
+        return acr_raft_store__collect_post_snap_dense(m, al_wrap((idx + 1)), hi, (cons(m.get(idx), acc) if (idx in m) else acc))
+
+# Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+# local
+def acr_raft_store__collect_post_snap(m: dict[int, AcrRaftStore__WalEntry], snap_idx: int, hi: int) -> list[AcrRaftStore__WalEntry]:
+    if ((hi <= snap_idx) or al_num_eq(al_len(m), 0)):
+        return None
+    elif (al_wrap((hi - snap_idx)) <= al_wrap((2 * al_len(m)))):
+        return acr_raft_store__collect_post_snap_dense(m, al_wrap((snap_idx + 1)), hi, None)
+    else:
+        return acr_raft_store__collect_by_keys(m, acr_raft_store__sort_i64s(acr_raft_store__post_snap_keys(map_keys(m), snap_idx, None)), None)
 
 # Decode snap.bin bytes into #(snap-idx snap-term snap-voters snap-kv) or Err.
 # local
@@ -852,10 +942,10 @@ def acr_raft_store__decode_snap_file(blob: str) -> Result[tuple[int, int, list[i
         return err("corrupted snap.bin header or crc")
     else:
         end = al_wrap((n - 4))
-        sidx = acr_raft_store__dec_i64(blob, 4)
-        stm = acr_raft_store__dec_i64(blob, 12)
+        sidx = acr_raft_store__dec_u60(blob, 4)
+        stm = acr_raft_store__dec_u60(blob, 12)
         vr = acr_raft_store__dec_voters(blob, 20, end)
-        if ((vr is None) or (al_wrap((tail(vr) + 4)) > end)):
+        if ((sidx < 0) or (stm < 0) or (vr is None) or (al_wrap((tail(vr) + 4)) > end)):
             return err("corrupted snap.bin voters")
         else:
             kcnt = acr_raft_store__dec_u32(blob, tail(vr))
@@ -1015,7 +1105,7 @@ def acr_raft_store__recover_wal_stage(dir: str, sp: tuple[int, int, list[int], d
                 if False:
                     return err(e)
                 elif False:
-                    es = acr_raft_store__collect_post_snap(acr_raft_store__replayacc_log(acc1), al_wrap((al_at(sp, 0) + 1)), acr_raft_store__replayacc_last_idx(acc1), None)
+                    es = acr_raft_store__collect_post_snap(acr_raft_store__replayacc_log(acc1), al_at(sp, 0), acr_raft_store__replayacc_last_idx(acc1))
                     return ok(
                         cons(
                             acr_raft_store__make_raftrecovered(
