@@ -504,7 +504,6 @@ def xa_acr_front_opts(forms, o2_p, preempt_p, jit_msg, caps_str, contracts, dbg)
         return xa_acr_front(forms, o2_p, preempt_p, jit_msg)
     else:
         cmod00 = xa_air_prep_cmod_opts(forms, caps_str, True, None, True, o2_p, contracts, None, True)
-        _bchk = xa_borp_acr_reject(cmod00)
         cmod01 = (cmod00 if (dbg is None) else xa_cmod_upd(cmod00, _dbg, dbg))
         cmod0 = (xa_cmod_with_acr_preempt(cmod01) if al_truthy(preempt_p) else cmod01)
         top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)

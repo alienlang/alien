@@ -561,7 +561,6 @@ pub fn xa_acr_front_opts(forms: Val, o2_p: Val, preempt_p: Val, jit_msg: Val, ca
         xa_acr_front(forms, o2_p, preempt_p, jit_msg)
     } else {
         let cmod00 = xa_air_prep_cmod_opts(forms, caps_str, true, None, true, o2_p, contracts, None, true);
-        let _bchk = xa_borp_acr_reject(cmod00);
         let cmod01 = (if dbg.is_none() { cmod00 } else { xa_cmod_upd(cmod00, _dbg, dbg) });
         let cmod0 = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(cmod01) } else { cmod01 });
         let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);

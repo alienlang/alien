@@ -94,8 +94,8 @@
 (def- xa-acr-par-spawn-routines ()
   '(
     ;; Spawn a 0-arg green actor on the ACR scheduler without requiring !actors capability.
-    ;; Returns 1 on success, 0 on soft capacity/OOM failure (caller falls back to lazy),
-    ;; or -2 if capture copy failed (e.g. mutable cell in closure capture).
+    ;; Returns 1 on success, 0 on soft capacity/OOM failure, including an unmappable capture copy (caller falls back
+    ;; to a lazy future), or -2 if the capture is illegal (e.g. a mutable cell in the closure capture).
     (routine "rt_acr_par_spawn_green" ((fn val)) -> (i64)
       (let* ((fn_keep val fn)
              (lid i64 (call "rt_w2p_alloc_local_id")))
@@ -175,7 +175,7 @@
                       (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
                       (call-void "rt_acr_desc_release" act)
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                      (ret -2)))
+                      (ret (if (== cap_b -3) 0 -2))))
                   (if (> cap_b 0)
                     (let ((tp ptr (i64->ptr tc)))
                       (store i64 tp 40 cap_b)

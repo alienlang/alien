@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 48 fns, 0 structs | 27 effectful]
+% [Alien pure view (erlang) | 49 fns, 0 structs | 27 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
--export([xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_f5_src/0, xat_p15e_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16a_mac_src/0, xat_check_p16a_mac/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c_xao_targ/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_o4r9_cli_xao_case/8, xat_check_o4r9_xao/4, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17a_xao_ref_fields/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0]).
+-export([xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_f5_src/0, xat_p15e_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16a_mac_src/0, xat_check_p16a_mac/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c_xao_targ/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_o4r9_cli_xao_case/8, xat_check_o4r9_xao/4, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17a_xao_ref_fields/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_p16e_acr_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0]).
 
 %% Execute a compiled binary with `ALIEN_GC_STATS=1 ALIEN_PROFILE_JSON=1` and parse `GC_COLLECTIONS=` and `ALLOC_BYTES=`.
 % !caps: !exec
@@ -3262,7 +3262,41 @@ xat_p16e_reject_cases_at(OptFlag, OptLbl) ->
         ]
     ].
 
-%% Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
+%% Return 4 `--acr` rejection cases at a given `-O` level: the ACR runtime accepts read-only `par-let` borrows but still
+%% rejects a branch returning (B1), updating or storing (B2) an outer `!T`, and a closure capturing it.
+xat_p16e_acr_reject_cases_at(OptFlag, OptLbl) ->
+    [
+        [
+            ("p16e_acr_rej_ret_" ++ OptLbl),
+            "(def f ((v !vec)) (par-let ((a v) (b (len v))) (+ (len a) b)))\n",
+            ["--acr", OptFlag],
+            ["Borrow error: par-let branch 1 cannot return the borrowed variable v"],
+            ("Phase16E-acr-rej-parlet-ret-" ++ OptLbl)
+        ],
+        [
+            ("p16e_acr_rej_mutu_" ++ OptLbl),
+            "(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n",
+            ["--acr", OptFlag],
+            ["Borrow error: par-let branch 1 cannot consume or update the outer unique variable v"],
+            ("Phase16E-acr-rej-parlet-mutuniq-" ++ OptLbl)
+        ],
+        [
+            ("p16e_acr_rej_stou_" ++ OptLbl),
+            "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
+            ["--acr", OptFlag],
+            ["cannot consume or update the outer unique variable"],
+            ("Phase16E-acr-rej-parlet-storeuniq-" ++ OptLbl)
+        ],
+        [
+            ("p16e_acr_rej_capu_" ++ OptLbl),
+            "(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n",
+            ["--acr", OptFlag],
+            ["Uniqueness error: cannot capture unique variable in closure: v"],
+            ("Phase16E-acr-rej-parlet-capuniq-" ++ OptLbl)
+        ]
+    ].
+
+%% Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 42 rejects.
 % !caps: (!io !fs !exec)
 xat_check_p16e(CliBin, Comp, Td) ->
     ExpConc = ("((t t t t) (t t t t) (72 44 72 36 116 36 204) " ++ "(77 42 42 105 6765 t 255 (7 12)) " ++ "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) " ++ "(20 420) (t t t 30 (2 3 4 5 6 7)) " ++ "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))"),
@@ -3349,7 +3383,7 @@ xat_check_p16e(CliBin, Comp, Td) ->
                                         CliBin,
                                         Comp,
                                         Td,
-                                        (xat_p16e_reject_cases_at("-O1", "o1") ++ xat_p16e_reject_cases_at("-O2", "o2"))
+                                        (xat_p16e_reject_cases_at("-O1", "o1") ++ (xat_p16e_reject_cases_at("-O2", "o2") ++ (xat_p16e_acr_reject_cases_at("-O1", "o1") ++ xat_p16e_acr_reject_cases_at("-O2", "o2"))))
                                     )
                             end
                         end
