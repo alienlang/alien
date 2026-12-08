@@ -36,8 +36,8 @@
     httppoolreqopts-max-response-bytes httppoolreqopts-no-reuse http-pool-req-opts-default
     HttpPoolRespEx make-httppoolrespex httppoolrespex-p httppoolrespex-status httppoolrespex-header-list
     httppoolrespex-head-bytes httppoolrespex-body
-    HttpPoolErr PoolErrInvalid PoolErrTrust PoolErrConnect PoolErrTlsOrConnect PoolErrReset PoolErrTimeout
-    PoolErrHeadTooLarge PoolErrBodyTooLarge PoolErrProtocol PoolErrClosed http-pool-request-pinned-ex)
+    HttpPoolErr PoolErrInvalid PoolErrTrust PoolErrConnect PoolErrTlsOrConnect PoolErrReset0 PoolErrReset PoolErrTimeout
+    PoolErrHeadTooLarge PoolErrBodyTooLarge PoolErrProtocol PoolErrBusy PoolErrClosed http-pool-request-pinned-ex)
   (import result :as res)
   (import acr_net :as net)
   (import acr_tls :as tls)
@@ -251,9 +251,9 @@
     (last-used-ns i64)
     (draining bool))
 
-  ;; One active lease held by a caller actor, used to reclaim slots automatically if the holder exits.
+  ;; A lease retains the generation-checked TCP handle, even as the borrower spends TLS epochs.
   (data PoolLease
-    (LeaseH1 (origin str))
+    (LeaseH1 (origin str) (handle (? i64)))
     (LeaseH2Conn (origin str))
     (LeaseH2Stream (origin str) (slot-id i64)))
 
@@ -262,6 +262,7 @@
     (CheckoutTcp (tok i64) (fd i64))
     (CheckoutTls (tok i64) (conn tls/TLSConnection) (ticket str))
     (CheckoutFresh (tok i64) (ticket str))
+    (H1Opened (tok i64) (conn (? hp/DlSrc)))
     (CheckoutH2Use (tok i64) (slot-id i64) (client h2/H2Client) (reused bool))
     (CheckoutH2Connect (tok i64) (ticket str))
     (CheckoutDenied (tok i64) (reason str))
@@ -273,6 +274,7 @@
   (data PoolCmd
     (PoolCheckout (origin str) (h2-p bool) (reply-to (pid PoolReply)) (tok i64))
     (PoolWaitCancel (origin str) (h2-p bool) (reply-to (pid PoolReply)) (tok i64))
+    (PoolH1Opened (holder (pid PoolReply)) (tok i64) (conn (? hp/DlSrc)))
     (PoolReleaseH1 (origin str) (conn (? IdleConn)) (connected bool) (resumed bool) (stale-retry bool)
       (ticket str) (holder (pid PoolReply)) (tok i64))
     (PoolH2Register (origin str) (client (? h2/H2Client)) (resumed bool) (ticket str)
@@ -340,6 +342,16 @@
     (spawn (lambda () (xa-try (lambda () -> bool (h2/acr-h2-close cli))) 'closed) nil)
     t)
 
+  ;; Extract the stable transport handle without relying on an old TLS epoch to close it.
+  (def- src-handle ((s hp/DlSrc)) -> i64
+    (match s
+      ((hp/DlFd fd) fd)
+      ((hp/DlTls tc) (match tc ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))))
+
+  ;; The handle remains safe to close after another path closes the same generation.
+  (def- idle-handle ((c IdleConn)) -> i64
+    (match c ((IdleTcp fd _) fd) ((IdleTls tc _) (src-handle (hp/DlTls tc)))))
+
   ;; Expiry timestamp in ns of an IdleConn.
   (def- idle-expires ((c IdleConn)) -> i64
     (match c
@@ -378,7 +390,16 @@
             (prune-h2-slots (cdr slots) now idle-ns keep (fx+ evicted 1)))
           (prune-h2-slots (cdr slots) now idle-ns (cons s keep) evicted)))))
 
-  ;; Evict expired idle H1/HTTPS connections and idle H2 slots across all origins.
+  ;; No outstanding work can depend on an origin once its leases and waiters are gone.
+  (def- origin-quiescent-p ((o OriginSt)) -> bool
+    (and (fx= (originst-active o) 0) (fx= (originst-h2-connecting o) 0)
+         (null (originst-waiters o)) (null (originst-h2-waiters o)) (h2-slots-idle-p (originst-h2-slots o))))
+
+  ;; Do not evict an H2 origin while any multiplexed stream still uses it.
+  (def- h2-slots-idle-p ((xs (list H2Slot))) -> bool
+    (or (null xs) (and (fx= (h2slot-in-flight (car xs)) 0) (h2-slots-idle-p (cdr xs)))))
+
+  ;; Evict expired connections and tickets, then drop origins with no remaining state.
   (def- prune-all-origins ((st PoolSt) (ks (list str)) (now i64)) -> PoolSt (!io !actors !try)
     (if (null ks) st
       (let* ((k (car ks))
@@ -386,12 +407,28 @@
              (idle-ns (fx* (httppoolopts-max-idle-ms (poolst-opts st)) 1000000))
              (pr1 (prune-idle-list (originst-idle o) now nil 0))
              (pr2 (prune-h2-slots (originst-h2-slots o) now idle-ns nil 0))
-             (o1 (originst-with-h2-slots (originst-with-idle o (car pr1)) (car pr2)))
+             (ticket (fresh-ticket-or-empty (originst-ticket o)))
+             (o1 (originst-with-ticket (originst-with-h2-slots (originst-with-idle o (car pr1)) (car pr2)) ticket))
              (ev (fx+ (cdr pr1) (cdr pr2)))
+             (empty (and (null (car pr1)) (null (car pr2)) (equal ticket "") (origin-quiescent-p o1)))
+             (origins (poolst-origins st))
              (st1 (poolst-with-idle-evictions
-                    (poolst-with-origins st (put (poolst-origins st) k o1))
+                    (poolst-with-origins st (if empty (del origins k) (put origins k o1)))
                     (fx+ (poolst-idle-evictions st) ev))))
         (prune-all-origins st1 (cdr ks) now))))
+
+  ;; Bound retained origin keys, including those holding only idle sockets or TLS tickets.
+  (def- max-origins () -> i64 256)
+
+  ;; Evict one quiescent origin under table pressure, even if it still has idle sockets or a fresh ticket.
+  (def- evict-origin ((st PoolSt) (ks (list str))) -> PoolSt (!io !actors !try)
+    (if (null ks) st
+      (let* ((os (poolst-origins st)) (k (car ks)) (o (get os k)))
+        (if (not (origin-quiescent-p o)) (evict-origin st (cdr ks))
+          (let ((h1 (close-idle-list (originst-idle o) 0)) (h2 (originst-h2-slots o)))
+            (drain-h2-slots-on-close h2 nil)
+            (poolst-with-idle-evictions (poolst-with-origins st (del os k))
+              (fx+ (poolst-idle-evictions st) (fx+ h1 (len h2)))))))))
 
   ;; Earliest idle expiry timestamp across a single H1 idle list.
   (def- min-idle-exp ((xs (list IdleConn)) (best i64)) -> i64
@@ -495,6 +532,10 @@
                     (poolst-with-monitored st (put mon holder t))))))
       (poolst-with-leases st0 (put ls holder (put (if (null hm) (map) hm) tok lease)))))
 
+  ;; Look up the lease before accepting a socket from a fresh connector or releasing a handle.
+  (def- holder-lease ((st PoolSt) (holder (pid PoolReply)) (tok i64)) -> (? PoolLease)
+    (let ((hm (get-or (poolst-leases st) holder nil))) (if (null hm) nil (get-or hm tok nil))))
+
   ;; Remove a holder's lease for tok; returns (cons updated-st found-bool).
   (def- untrack-lease ((st PoolSt) (holder (pid PoolReply)) (tok i64)) -> (pair PoolSt bool)
     (let* ((ls (poolst-leases st))
@@ -545,6 +586,23 @@
             (cons s1 (append (reverse acc) (cons s1 (cdr slots)))))
           (h2-acquire-slot (cdr slots) max-s now (cons s acc))))))
 
+  ;; Transfer a checked-out connection without dropping the coordinator's closeable reference.
+  (def- grant-h1 ((st PoolSt) (origin str) (holder (pid PoolReply)) (tok i64) (c (? IdleConn)) (ticket str))
+    -> (pair PoolSt bool) (!actors !try)
+    (let* ((next (track-lease st holder tok (LeaseH1 origin (if (null c) nil (idle-handle c)))))
+           (ok (and (__acr_rt_pid_alive holder)
+                 (match c
+                   ((IdleTcp fd _) (safe-send holder (CheckoutTcp tok fd)))
+                   ((IdleTls tc _) (safe-send holder (CheckoutTls tok tc ticket)))
+                   (_ (safe-send holder (CheckoutFresh tok ticket)))))))
+      (cons next ok)))
+
+  ;; Abandon an undelivered grant; close the handle before freeing the slot.
+  (def- abandon-h1 ((st PoolSt) (origin str) (holder (pid PoolReply)) (tok i64) (handle (? i64)))
+    -> PoolSt (!io !actors !try)
+    (if (null handle) nil (net/acr-tcp-close handle))
+    (release-h1-core (car (untrack-lease st holder tok)) origin nil))
+
   ;; Handle an HTTP/1.1 or HTTPS checkout request for origin.
   (def- coord-checkout-h1 ((st PoolSt) (origin str) (reply-to (pid PoolReply)) (tok i64) (now i64))
       -> PoolSt (!io !actors !try)
@@ -562,22 +620,15 @@
           ((not (null idle))
            (let* ((c (car idle))
                   (o1 (originst-with-active (originst-with-idle o (cdr idle)) (fx+ (originst-active o) 1)))
-                  (st1 (track-lease
-                         (poolst-with-reuses
-                           (poolst-with-origins st0 (put (poolst-origins st0) origin o1))
-                           (fx+ (poolst-reuses st0) 1))
-                         reply-to tok (LeaseH1 origin))))
-             (match c
-               ((IdleTcp fd _) (safe-send reply-to (CheckoutTcp tok fd)))
-               ((IdleTls conn _) (safe-send reply-to (CheckoutTls tok conn (originst-ticket o)))))
-             st1))
+                  (st1 (poolst-with-reuses (poolst-with-origins st0 (put (poolst-origins st0) origin o1))
+                         (fx+ (poolst-reuses st0) 1)))
+                  (g (grant-h1 st1 origin reply-to tok c (originst-ticket o))))
+             (if (cdr g) (car g) (abandon-h1 (car g) origin reply-to tok (idle-handle c)))))
           ((fx< (originst-active o) max-c)
            (let* ((o1 (originst-with-active o (fx+ (originst-active o) 1)))
-                  (st1 (track-lease
-                         (poolst-with-origins st0 (put (poolst-origins st0) origin o1))
-                         reply-to tok (LeaseH1 origin))))
-             (safe-send reply-to (CheckoutFresh tok (originst-ticket o)))
-             st1))
+                  (st1 (poolst-with-origins st0 (put (poolst-origins st0) origin o1)))
+                  (g (grant-h1 st1 origin reply-to tok nil (originst-ticket o))))
+             (if (cdr g) (car g) (abandon-h1 (car g) origin reply-to tok nil))))
           (t
            (let ((o1 (originst-with-waiters o (append (originst-waiters o) (list (cons reply-to tok))))))
              (poolst-with-origins st0 (put (poolst-origins st0) origin o1))))))))
@@ -658,25 +709,14 @@
          (let* ((act (if (fx> (originst-active o1) 0) (fx- (originst-active o1) 1) 0))
                 (o2 (originst-with-active o1 act)))
            (poolst-with-origins st (put (poolst-origins st) origin o2))))
-        ((and (not (null conn)) (not (null ws)))
-         (let* ((w (car ws))
-                (o2 (originst-with-waiters o1 (cdr ws)))
-                (st2 (track-lease
-                       (poolst-with-reuses
-                         (poolst-with-origins st (put (poolst-origins st) origin o2))
-                         (fx+ (poolst-reuses st) 1))
-                       (car w) (cdr w) (LeaseH1 origin))))
-           (match conn
-             ((IdleTcp fd _) (safe-send (car w) (CheckoutTcp (cdr w) fd)))
-             ((IdleTls tc _) (safe-send (car w) (CheckoutTls (cdr w) tc (originst-ticket o2)))))
-           st2))
-        ((and (null conn) (not (null ws)))
-         (let* ((w (car ws))
-                (o2 (originst-with-waiters o1 (cdr ws)))
-                (st2 (track-lease (poolst-with-origins st (put (poolst-origins st) origin o2))
-                       (car w) (cdr w) (LeaseH1 origin))))
-           (safe-send (car w) (CheckoutFresh (cdr w) (originst-ticket o2)))
-           st2))
+        ((not (null ws))
+         (let* ((w (car ws)) (o2 (originst-with-waiters o1 (cdr ws)))
+                (st1 (poolst-with-origins st (put (poolst-origins st) origin o2)))
+                (st2 (if (null conn) st1 (poolst-with-reuses st1 (fx+ (poolst-reuses st1) 1))))
+                (g (grant-h1 st2 origin (car w) (cdr w) conn (originst-ticket o2))))
+           (if (cdr g) (car g)
+             (progn (if (null conn) nil (net/acr-tcp-close (idle-handle conn)))
+                    (release-h1-core (car (untrack-lease (car g) (car w) (cdr w))) origin nil)))))
         (t
          (let* ((act (if (fx> (originst-active o1) 0) (fx- (originst-active o1) 1) 0))
                 (idle1 (if (null conn) (originst-idle o1) (cons conn (originst-idle o1))))
@@ -687,10 +727,9 @@
   (def- coord-release-h1 ((st PoolSt) (origin str) (conn (? IdleConn)) (connected bool) (resumed bool)
                           (stale-retry bool) (ticket str) (holder (pid PoolReply)) (tok i64))
       -> PoolSt (!io !actors !try)
-    (let* ((ur (untrack-lease st holder tok))
-           (st0 (car ur))
-           (had-lease (cdr ur)))
-      (if (not had-lease)
+    (let* ((lease (holder-lease st holder tok))
+           (st0 (car (untrack-lease st holder tok))))
+      (if (null lease)
         (progn (if (not (null conn)) (close-idle-conn conn) nil) st0)
         (let* ((o0 (get-or (poolst-origins st0) origin (empty-origin)))
                (o1 (if (fx> (len ticket) 0) (originst-with-ticket o0 ticket) o0))
@@ -701,7 +740,19 @@
                           (if connected (fx+ (poolst-connects st0) 1) (poolst-connects st0)))
                         (if stale-retry (fx+ (poolst-stale-retries st0) 1) (poolst-stale-retries st0)))
                       (if resumed (fx+ (poolst-psk-resumptions st0) 1) (poolst-psk-resumptions st0)))))
+          (match lease ((LeaseH1 _ fd) (if (and (null conn) (not (null fd))) (net/acr-tcp-close fd) nil)) (_ nil))
           (release-h1-core st1 origin conn)))))
+
+  ;; Accept a worker's fresh socket only while the borrower still holds its slot. Register before replying.
+  (def- coord-h1-opened ((st PoolSt) (holder (pid PoolReply)) (tok i64) (src (? hp/DlSrc))) -> PoolSt (!io !actors !try)
+    (let ((fd (if (null src) nil (src-handle src))))
+      (match (holder-lease st holder tok)
+        ((LeaseH1 origin prev)
+         (if (null prev) nil (net/acr-tcp-close prev))
+         (let ((next (track-lease st holder tok (LeaseH1 origin fd))))
+           (if (and (__acr_rt_pid_alive holder) (safe-send holder (H1Opened tok src)))
+             next (abandon-h1 next origin holder tok fd))))
+        (_ (if (null fd) nil (net/acr-tcp-close fd)) st))))
 
   ;; Register a newly connected H2Client (or nil on failure) and wake queued H2 waiters.
   (def- coord-h2-register ((st PoolSt) (origin str) (client (? h2/H2Client)) (resumed bool) (ticket str)
@@ -718,7 +769,7 @@
                      o0)))
           (if (not (null client)) (close-h2-async client) nil)
           (safe-send reply-to (CheckoutDenied reg-tok "pool closed"))
-          (poolst-with-origins st0 (put (poolst-origins st0) origin o1)))
+          (if had-lease (poolst-with-origins st0 (put (poolst-origins st0) origin o1)) st0))
         (let* ((o0 (get-or (poolst-origins st0) origin (empty-origin)))
                (o1 (originst-with-h2-connecting
                      (if (fx> (len ticket) 0) (originst-with-ticket o0 ticket) o0)
@@ -817,7 +868,9 @@
     (if (null ks) st
       (let ((st1
               (match (get hm (car ks))
-                ((LeaseH1 origin) (release-h1-core st origin nil))
+                ((LeaseH1 origin fd)
+                 (if (null fd) nil (net/acr-tcp-close fd))
+                 (release-h1-core st origin nil))
                 ((LeaseH2Conn origin)
                  (let* ((o0 (get-or (poolst-origins st) origin (empty-origin)))
                         (o1 (originst-with-h2-connecting o0
@@ -848,6 +901,17 @@
                   (cons (cons reply-to tok) (poolst-close-waiters st)))))
       st1))
 
+  ;; Admit existing keys, or make room for a new key within the global cap without disturbing in-flight work.
+  (def- coord-checkout ((st PoolSt) (origin str) (h2-p bool) (holder (pid PoolReply)) (tok i64)) -> PoolSt (!io !actors !try)
+    (let* ((os (poolst-origins st))
+           (full (and (not (has os origin)) (fx>= (len os) (max-origins))))
+           (s (if (and full (not (poolst-closing st))) (evict-origin st (map-keys os)) st)))
+      (cond
+        ((poolst-closing s) (safe-send holder (CheckoutDenied tok "pool closed")) s)
+        ((and full (fx>= (len (poolst-origins s)) (max-origins))) (safe-send holder (CheckoutDenied tok "origin capacity")) s)
+        (h2-p (coord-checkout-h2 s origin holder tok (net/acr-monotonic-ns)))
+        (t (coord-checkout-h1 s origin holder tok (net/acr-monotonic-ns))))))
+
   ;; Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
   (def- pool-coord-loop ((st PoolSt)) -> sym (!io !actors !try)
     (if (and (poolst-closing st) (origins-drained-p (poolst-origins st) (map-keys (poolst-origins st))))
@@ -860,14 +924,12 @@
              (nxt (if (poolst-closing st0) 0 (next-evict-ns (poolst-origins st0) (map-keys (poolst-origins st0)) idle-ns 0)))
              (wait-ms (if (fx= nxt 0) 60000
                         (let ((diff (fx- nxt now)))
-                          (if (fx<= diff 0) 1 (fx+ (fx/ diff 1000000) 1))))))
+                          (clamp-pos (fx+ (fx/ diff 1000000) 1) 1 1 60000)))))
         (recv-match
           ((PoolCheckout origin h2-p reply-to tok)
-           (let ((tnow (net/acr-monotonic-ns)))
-             (pool-coord-loop
-               (if h2-p
-                 (coord-checkout-h2 st0 origin reply-to tok tnow)
-                 (coord-checkout-h1 st0 origin reply-to tok tnow)))))
+           (pool-coord-loop (coord-checkout st0 origin h2-p reply-to tok)))
+          ((PoolH1Opened holder tok src)
+           (pool-coord-loop (coord-h1-opened st0 holder tok src)))
           ((PoolWaitCancel origin h2-p who tok)
            (pool-coord-loop (coord-cancel-wait st0 origin h2-p who tok)))
           ((PoolReleaseH1 origin conn connected resumed stale-retry ticket holder tok)
@@ -958,6 +1020,46 @@
       t
       (progn (if (not (null conn)) (close-idle-conn conn) nil) nil)))
 
+  ;; Connect in an independent worker so borrower exit during a dial or TLS handshake cannot orphan the socket.
+  ;; Delivery to the coordinator transfers ownership, not to the borrower until its lease has the handle.
+  (def- open-h1-worker ((coord (pid PoolCmd)) (holder (pid PoolReply)) (tok i64) (host str) (port i64)
+                        (topts (? (map sym str))) (dl i64)) -> bool (!io !fs-ro !actors !try)
+    (let* ((ms (ms-left dl))
+           ((src (? hp/DlSrc))
+            (cond
+              ((fx<= ms 0) nil)
+              ((null topts) (let ((fd (net/acr-tcp-connect-opt host port ms))) (if (null fd) nil (hp/DlFd fd))))
+              (t (let ((c (hc/tls-connect-safe host port (get-or topts 'sni host) (put topts 'timeout-ms (str ms)))))
+                   (if (null c) nil (hp/DlTls c)))))))
+      ;; A send to an already stopped local PID is silently dropped, so check after sending as well.
+      (cond
+        ((and (safe-send coord (PoolH1Opened holder tok src)) (__acr_rt_pid_alive coord))
+         t)
+        ((null src) nil)
+        (t (net/acr-tcp-close (src-handle src))))))
+
+  ;; Fence a raced fresh grant after giving up its lease, so its reply cannot accumulate in the mailbox.
+  (def- drain-h1-open ((tok i64)) -> bool !actors
+    (recv-match
+      ((H1Opened t0 _) :when (fx= t0 tok) (drain-h1-open tok))
+      ((PoolCancelAck t0) :when (fx= t0 tok) t)
+      ((:after 2000) nil)))
+
+  ;; Wait for a registered fresh connection within the exchange deadline.
+  (def- open-h1 ((coord (pid PoolCmd)) (origin str) (holder (pid PoolReply)) (tok i64) (host str) (port i64)
+                 (topts (? (map sym str))) (dl i64)) -> (? hp/DlSrc) (!io !fs-ro !actors !try)
+    (if (fx<= (ms-left dl) 0) nil
+      (progn
+        (spawn open-h1-worker (list coord holder tok host port topts dl))
+        (let ((left (ms-left dl)))
+          (recv-match
+            ((H1Opened t0 src) :when (fx= t0 tok) src)
+            ((:after left)
+             (send-release-h1 coord origin nil nil nil nil "" holder tok)
+             (if (and (safe-send coord (PoolWaitCancel origin nil holder tok)) (__acr_rt_pid_alive coord))
+               (drain-h1-open tok) nil)
+             nil))))))
+
   ;; Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
   ;; Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
   (def- exchange-http ((fd i64) (host str) (port i64) (method str) (path str)
@@ -1016,47 +1118,38 @@
                           (tkt (tls/acr-tls-take-ticket c3)))
                      (if (or (not (eq (at rr 0) 'ok)) (null rm))
                        (vec nil nil c3 tkt nil)
-                       (let ((ka (tls-resp-keep-alive-p rm (at rr 2) method)))
+                       (let ((ka (and (tls-resp-keep-alive-p rm (at rr 2) method) (fx= (len (tls/acr-tls-read-ahead c3)) 0))))
                          (vec (resp-map-to-struct rm reused resumed) ka c3 tkt nil)))))))))))))
 
   ;; Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
   (def- run-fresh-http ((coord (pid PoolCmd)) (origin str) (host str) (port i64) (method str) (path str)
                         (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (idle-ns i64) (stale-retry bool)
-                        (me (pid PoolReply)) (tok i64)) -> (? HttpPoolResp) (!io !actors !try)
-    (let* ((c-ms (ms-left deadline-ns))
-           (fd (if (fx> c-ms 0) (net/acr-tcp-connect-opt host port c-ms) nil)))
-      (if (null fd)
-        (progn (send-release-h1 coord origin nil nil nil stale-retry "" me tok) nil)
-        (let* ((ex (exchange-http fd host port method path headers body deadline-ns cap nil))
-               (resp (at ex 0))
-               (ka (at ex 1))
-               (ret-conn (if (and (not (null resp)) ka) (IdleTcp fd (fx+ (net/acr-monotonic-ns) idle-ns)) nil)))
-          (if (null ret-conn) (net/acr-tcp-close fd) nil)
-          (send-release-h1 coord origin ret-conn t nil stale-retry "" me tok)
-          resp))))
+                        (me (pid PoolReply)) (tok i64)) -> (? HttpPoolResp) (!io !fs-ro !actors !try)
+    (match (open-h1 coord origin me tok host port nil deadline-ns)
+      ((hp/DlFd fd)
+       (let* ((ex (exchange-http fd host port method path headers body deadline-ns cap nil))
+              (resp (at ex 0)) (ka (at ex 1))
+              (ret (if (and (not (null resp)) ka) (IdleTcp fd (fx+ (net/acr-monotonic-ns) idle-ns)) nil)))
+         (if (null ret) (net/acr-tcp-close fd) nil)
+         (send-release-h1 coord origin ret t nil stale-retry "" me tok)
+         resp))
+      (_ (send-release-h1 coord origin nil nil nil stale-retry "" me tok) nil)))
 
   ;; Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
   (def- run-fresh-https ((coord (pid PoolCmd)) (origin str) (host str) (port i64) (method str) (path str)
                          (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (idle-ns i64) (topts (map sym str))
                          (ticket str) (stale-retry bool) (me (pid PoolReply)) (tok i64))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
-    (let* ((c-ms (ms-left deadline-ns))
-           (sni (get-or topts 'sni host))
-           (copts0 (build-tls-opts topts nil ticket "http/1.1"))
-           (copts (put copts0 'timeout-ms (str (if (fx> c-ms 0) c-ms 1))))
-           (conn (if (fx> c-ms 0) (hc/tls-connect-safe host port sni copts) nil)))
-      (if (null conn)
-        (progn (send-release-h1 coord origin nil nil nil stale-retry "" me tok) nil)
-        (let* ((resumed (tls/acr-tls-resumed conn))
-               (ex (exchange-https conn host port method path headers body deadline-ns cap nil resumed))
-               (resp (at ex 0))
-               (ka (at ex 1))
-               (c3 (at ex 2))
-               (tkt (at ex 3))
-               (ret-conn (if (and (not (null resp)) ka) (IdleTls c3 (fx+ (net/acr-monotonic-ns) idle-ns)) nil)))
-          (if (null ret-conn) (xa-try (lambda () -> bool (tls/acr-tls-close c3))) nil)
-          (send-release-h1 coord origin ret-conn t resumed stale-retry tkt me tok)
-          resp))))
+    (match (open-h1 coord origin me tok host port (build-tls-opts topts nil ticket "http/1.1") deadline-ns)
+      ((hp/DlTls conn)
+       (let* ((resumed (tls/acr-tls-resumed conn))
+              (ex (exchange-https conn host port method path headers body deadline-ns cap nil resumed))
+              (resp (at ex 0)) (ka (at ex 1)) (c3 (at ex 2)) (tkt (at ex 3))
+              (ret (if (and (not (null resp)) ka) (IdleTls c3 (fx+ (net/acr-monotonic-ns) idle-ns)) nil)))
+         (if (null ret) (xa-try (lambda () -> bool (tls/acr-tls-close c3))) nil)
+         (send-release-h1 coord origin ret t resumed stale-retry tkt me tok)
+         resp))
+      (_ (send-release-h1 coord origin nil nil nil stale-retry "" me tok) nil)))
 
   ;; Drain any racing H1 checkout reply delivered before PoolCancelAck, returning resources cleanly.
   (def- drain-cancel-h1 ((coord (pid PoolCmd)) (origin str) (idle-ns i64) (me (pid PoolReply)) (tok i64))
@@ -1453,10 +1546,11 @@
   (struct HttpPoolRespEx (status i64) (header-list (list (pair str str))) (head-bytes i64) (body str))
 
   ;; Typed pinned failure. PoolErrTrust is a pre-I/O TLS policy refusal; PoolErrTlsOrConnect is every nil of the
-  ;; crypto-owned TLS connector (never retried); only plaintext dials report the retryable PoolErrConnect.
+  ;; TLS connector (never retried); only plaintext dials report PoolErrConnect. PoolErrReset0 means no response byte
+  ;; arrived, unlike PoolErrReset. PoolErrBusy means all retained origin slots are in use.
   (data HttpPoolErr
-    (PoolErrInvalid (why str)) (PoolErrTrust) (PoolErrConnect) (PoolErrTlsOrConnect) (PoolErrReset) (PoolErrTimeout)
-    (PoolErrHeadTooLarge) (PoolErrBodyTooLarge) (PoolErrProtocol (why str)) (PoolErrClosed))
+    (PoolErrInvalid (why str)) (PoolErrTrust) (PoolErrConnect) (PoolErrTlsOrConnect) (PoolErrReset0) (PoolErrReset) (PoolErrTimeout)
+    (PoolErrHeadTooLarge) (PoolErrBodyTooLarge) (PoolErrProtocol (why str)) (PoolErrBusy) (PoolErrClosed))
 
   ;; Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
   (def http-pool-req-opts-default ((timeout-ms i64)) -> HttpPoolReqOpts !io
@@ -1467,7 +1561,7 @@
     (let ((tg (hc/httpreadex-tag r)))
       (cond ((eq tg 'timeout) (PoolErrTimeout)) ((eq tg 'head-too-large) (PoolErrHeadTooLarge))
             ((eq tg 'body-too-large) (PoolErrBodyTooLarge)) ((eq tg 'closed) (PoolErrClosed))
-            ((or (eq tg 'reset) (eq tg 'reset0)) (PoolErrReset)) (t (PoolErrProtocol (hc/httpreadex-why r))))))
+            ((eq tg 'reset0) (PoolErrReset0)) ((eq tg 'reset) (PoolErrReset)) (t (PoolErrProtocol (hc/httpreadex-why r))))))
 
   ;; Write wire[i..] to fd in slices of at most 16 KiB, the deadline checked before each slice: t iff all were sent.
   (def- write-slices-dl ((fd i64) (wire str) (i i64) (dl i64)) -> bool !io
@@ -1521,16 +1615,15 @@
   (def- fresh-ex ((coord (pid PoolCmd)) (origin str) (https-p bool) (ip str) (port i64) (topts (map sym str)) (tkt str)
                   (wire str) (method str) (o HttpPoolReqOpts) (mb i64) (idle-ns i64) (me (pid PoolReply)) (tok i64))
       -> (res/Result HttpPoolRespEx HttpPoolErr) (!io !fs-ro !actors !try)
-    (let* ((dl (httppoolreqopts-deadline-ns o)) (ms (ms-left dl)) (mh (httppoolreqopts-max-header-bytes o))
-           ((src (? hp/DlSrc))
-            (cond ((fx<= ms 0) nil)
-                  ((not https-p) (let ((fd (net/acr-tcp-connect-opt ip port ms))) (if (null fd) nil (hp/DlFd fd))))
-                  (t (let ((conn (hc/tls-connect-safe ip port (get-or topts 'sni ip)
-                                   (put (build-tls-opts topts nil (if (httppoolreqopts-no-reuse o) "" tkt) "http/1.1") 'timeout-ms (str (if (fx< ms 15000) ms 15000))))))
-                       (if (null conn) nil (hp/DlTls conn)))))))
+    (let* ((dl (httppoolreqopts-deadline-ns o)) (expired (fx<= (ms-left dl) 0))
+           (mh (httppoolreqopts-max-header-bytes o))
+           (top (if https-p (build-tls-opts topts nil (if (httppoolreqopts-no-reuse o) "" tkt) "http/1.1") nil))
+           (tls-dl (fx+ (net/acr-monotonic-ns) 15000000000))
+           (dial-dl (if (and https-p (fx< tls-dl dl)) tls-dl dl))
+           (src (open-h1 coord origin me tok ip port top dial-dl)))
       (if (null src)
         (progn (send-release-h1 coord origin nil nil nil nil "" me tok)
-               (res/Err (cond ((fx<= ms 0) (PoolErrTimeout)) (https-p (PoolErrTlsOrConnect))
+               (res/Err (cond (expired (PoolErrTimeout)) (https-p (PoolErrTlsOrConnect))
                               ((fx<= (ms-left dl) 0) (PoolErrTimeout)) (t (PoolErrConnect)))))
         (finish-ex coord origin (exchange-ex src wire method dl mh mb) (not (httppoolreqopts-no-reuse o)) t
           (match src ((hp/DlTls c) (tls/acr-tls-resumed c)) (_ nil)) "" idle-ns me tok))))
@@ -1567,7 +1660,8 @@
           ((CheckoutFresh _ tkt) (fresh-ex coord origin https-p ip port topts tkt wire method o mb idle-ns me tok))
           ((CheckoutTcp _ fd) (reused-ex coord origin https-p ip port topts "" (hp/DlFd fd) wire method o mb idle-ns me tok))
           ((CheckoutTls _ c tkt) (reused-ex coord origin https-p ip port topts tkt (hp/DlTls c) wire method o mb idle-ns me tok))
-          ((CheckoutDenied _ r) (res/Err (if (equal r "checkout timeout") (PoolErrTimeout) (PoolErrClosed))))
+          ((CheckoutDenied _ r) (res/Err (cond ((equal r "checkout timeout") (PoolErrTimeout))
+                                               ((equal r "origin capacity") (PoolErrBusy)) (t (PoolErrClosed)))))
           (_ (res/Err (PoolErrClosed)))))))
 
   ;; http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and

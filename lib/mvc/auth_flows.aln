@@ -149,8 +149,8 @@
 
   ;; Plain-data service handle (pids, the repository, the OIDC client handle and validated GCRA parameters; no closure
   ;; and no key), safe to carry in a BootCell message.
-  (struct AuthSvc (repo mdl/MvcRepo) (maint (pid as/MaintMsg)) (jwks (? (pid as/JwksMsg))) (client (? wc/Client))
-    (mfa rlc/GcraParams))
+  (struct AuthSvc (repo mdl/MvcRepo) (maint (pid as/MaintMsg)) (admit (pid as/MaintMsg)) (jwks (? (pid as/JwksMsg)))
+    (client (? wc/Client)) (mfa rlc/GcraParams))
 
   ;; Per-request runtime assembled inside the actor that uses it.
   (struct AuthRt (cfg AuthCfg) (keys ac/AuthKeys) (svc AuthSvc) (store as/AuthStore))
@@ -301,8 +301,8 @@
   ;; GCRA parameters of one begin-admission policy.
   (def- begin-params ((p rlc/RatePolicy)) -> (res/Result rlc/GcraParams str) (mf/auth-mfa-params p))
 
-  ;; Start Track D: validate cfg, check the seven tables, start the maintenance actor and (with providers) the OIDC
-  ;; client and JWKS cache; any failure stops what was started.
+  ;; Start Track D: validate cfg, check the seven tables, start the begin-admission and maintenance actors and (with
+  ;; providers) the OIDC client and JWKS cache; any failure stops what was started.
   (def auth-flows-start ((cfg AuthCfg) (keys ac/AuthKeys) (repo mdl/MvcRepo) (root (pid sym)))
       -> (res/Result AuthSvc str) (!io !actors !fs-ro !try)
     (let ((ce (cfg-error cfg)))
@@ -325,19 +325,19 @@
             ((res/Ok pu)
              (let* ((store (as/make-authstore repo (authcfg-base-table-id cfg) keys (caps-of cfg) (authcfg-default-role cfg)
                              (authcfg-on-revoke cfg)))
-                    (m (as/maint-start store pa pu root)))
-               (if (null (authcfg-providers cfg)) (res/Ok (make-authsvc repo m nil nil mp))
+                    (m (as/maint-start store root)) (ad (as/admit-start pa pu root)))
+               (if (null (authcfg-providers cfg)) (res/Ok (make-authsvc repo m ad nil nil mp))
                  (match (wc/client-start (oidc-http-cfg cfg) (authcfg-oidc-ca cfg))
-                   ((res/Err e) (as/maint-stop m 1000) (res/Err e))
-                   ((res/Ok c) (res/Ok (make-authsvc repo m (as/jwks-start c (authcfg-providers cfg) (authcfg-oidc-timeout-ms cfg) root)
+                   ((res/Err e) (as/maint-stop m 1000) (as/maint-stop ad 1000) (res/Err e))
+                   ((res/Ok c) (res/Ok (make-authsvc repo m ad (as/jwks-start c (authcfg-providers cfg) (authcfg-oidc-timeout-ms cfg) root)
                                          c mp)))))))))))))
 
   ;; Idempotent stop of every actor and the client within deadline-ms.
   (def auth-flows-stop ((s AuthSvc) (deadline-ms i64)) -> bool (!io !actors !try)
-    (let* ((a (as/maint-stop (authsvc-maint s) deadline-ms))
+    (let* ((a (as/maint-stop (authsvc-maint s) deadline-ms)) (ad (as/maint-stop (authsvc-admit s) deadline-ms))
            (j (let ((p (authsvc-jwks s))) (if (null p) t (as/jwks-stop p deadline-ms))))
            (c (let ((cl (authsvc-client s))) (if (null cl) t (wc/client-stop cl deadline-ms)))))
-      (and a j c)))
+      (and a ad j c)))
 
   ;; JWKS slot of provider p: (state . fetcher pid) ('none without providers).
   (def auth-jwks-probe ((s AuthSvc) (p str)) -> (pair sym (? (pid sym))) (!io !actors !try)
@@ -751,16 +751,20 @@
   (def- flow ((a AuthRt) (purpose str) (uid i64) (epoch i64)) -> ac/WaFlow
     (let ((c (authrt-cfg a))) (ac/make-waflow (authcfg-rp-id c) (authcfg-origin c) (uv-req a) (list -7 -8) purpose uid epoch)))
 
-  ;; Begin a ceremony: admission token, 32-byte challenge, the begin row sealing the flow; Ok the challenge bytes.
+  ;; Begin a ceremony: admission token, 32-byte challenge, the begin row sealing the flow and pinning the sid fence
+  ;; (a sid revoked meanwhile never gains a challenge row); Ok the challenge bytes.
   (def- wa-begin ((a AuthRt) (ctx mvc/MvcCtx) (purpose str) (uid i64) (epoch i64)) -> (res/Result str i64) (!io !actors !fs-ro !try)
     (let ((chal (as/st-rand 32)) (fl (ac/wa-flow-encode (flow a purpose uid epoch))))
       (cond
-        ((not (as/maint-admit (authsvc-maint (authrt-svc a)) (fx= (uid-of ctx) 0))) (res/Err 503))
+        ((not (as/maint-admit (authsvc-admit (authrt-svc a)) (fx= (uid-of ctx) 0))) (res/Err 503))
         ((null chal) (res/Err 503))
-        (t (match (as/st-begin (st a) purpose (sid-of ctx) uid epoch (ac/auth-chal-hash chal)
-                    (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok fl)) (fx+ (now-of ctx) 300) (mf/plan-empty))
+        (t (match (as/st-fence (st a) (sid-of ctx))
              ((res/Err e) (res/Err e))
-             ((res/Ok _) (res/Ok chal)))))))
+             ((res/Ok fence)
+              (match (as/st-begin (st a) purpose (sid-of ctx) uid epoch (ac/auth-chal-hash chal)
+                       (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok fl)) (fx+ (now-of ctx) 300) fence)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (res/Ok chal)))))))))
 
   ;; Finish steps 1..2: parse the body, check clientDataJSON against the flow sealed in the row read once, then the
   ;; pinned consume of exactly that incarnation (no re-read) and the challenge comparison; Ok (flow . message).
@@ -1025,7 +1029,7 @@
                  (match (mf/totp-enroll-uri (authcfg-totp-issuer (authrt-cfg a)) (str uid) secret)
                    ((res/Err _) (serr 500))
                    ((res/Ok bu)
-                    (if (not (as/maint-admit (authsvc-maint (authrt-svc a)) nil)) (serr 503)
+                    (if (not (as/maint-admit (authsvc-admit (authrt-svc a)) nil)) (serr 503)
                       (let ((ks (authrt-keys a)))
                         (match (as/st-begin (st a) "totp-enroll" (sid-of ctx) uid ep ""
                                  (lambda ((pk i64) (rv i64)) -> (res/Result str str) (ac/auth-totp-enroll-seal ks uid pk rv n12 secret))
@@ -1218,7 +1222,7 @@
         (t (let ((m (if link (link-marker a ctx uid) nil)))
              (cond
                ((and link (null m)) (serr 403))
-               ((not (as/maint-admit (authsvc-maint (authrt-svc a)) (fx= uid 0))) (serr 503))
+               ((not (as/maint-admit (authsvc-admit (authrt-svc a)) (fx= uid 0))) (serr 503))
                (t (oidc-start-flow a ctx p link m))))))))
 
   ;; The stepup-ok marker a link start seals: an authenticated session's marker passing the commit-time checks of the
@@ -1230,7 +1234,8 @@
         (t (match (as/st-sens-pins-of (st a) (sdata ctx) m (need-of a uid) (now-of ctx)) ((res/Ok _) m) ((res/Err _) nil))))))
 
   ;; Draw state, nonce, verifier and the envelope nonce, seal the v3 flow (with the marker's incarnation for link)
-  ;; into the oidc:<id> row and answer 303 to the authorization URL.
+  ;; into the oidc:<id> row pinned to the sid fence (a revoked sid never gains a flow) and answer 303 to the
+  ;; authorization URL.
   (def- oidc-start-flow ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider) (link bool) (m (? mf/ChalObs))) -> mvc/MvcResp
       (!io !actors !try !fs-ro)
     (let* ((id (ao/oidcprovider-id p)) (rt0 (param ctx "return_to")) (rt (if (ctrl/mvc-safe-local-redirect-p rt0) rt0 "/"))
@@ -1243,16 +1248,26 @@
              (match (ao/oidc-start-url p fl)
                ((res/Err _) (serr 500))
                ((res/Ok url)
-                (match (as/st-begin (st a) (cat "oidc:" id) (sid-of ctx) uid (mvc/sessiondata-epoch sd0) (ac/auth-chal-hash st1)
-                         (lambda ((pk i64) (rv i64)) -> (res/Result str str) (ac/auth-oidc-seal ks id pk rv n12 blob)) (fx+ (now-of ctx) 300)
-                         (mf/plan-empty))
+                (match (as/st-fence (st a) (sid-of ctx))
                   ((res/Err e) (serr e))
-                  ((res/Ok _) (see-other url nil))))))))))
+                  ((res/Ok fence)
+                   (match (as/st-begin (st a) (cat "oidc:" id) (sid-of ctx) uid (mvc/sessiondata-epoch sd0) (ac/auth-chal-hash st1)
+                            (lambda ((pk i64) (rv i64)) -> (res/Result str str) (ac/auth-oidc-seal ks id pk rv n12 blob))
+                            (fx+ (now-of ctx) 300) fence)
+                     ((res/Err e) (serr e))
+                     ((res/Ok _) (see-other url nil))))))))))))
 
-  ;; Callback steps 1..5: read the row once, expiry first, its binding tag, open with the current key, validate the
-  ;; callback (nothing is consumed on a mismatch), then the consume pinned to exactly that incarnation (no re-read, so
-  ;; a superseded callback never deletes a replacement flow); Ok (flow . code).
+  ;; Callback steps 1..5: a revoked sid stops first (401: nothing is consumed, exchanged, created or linked), then
+  ;; read the row once, expiry first, its binding tag, open with the current key, validate the callback (nothing is
+  ;; consumed on a mismatch), then the consume pinned to exactly that incarnation (no re-read, so a superseded
+  ;; callback never deletes a replacement flow); Ok (flow . code).
   (def- oidc-precheck ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider)) -> (res/Result (pair ao/OidcFlow str) i64) (!io !actors)
+    (match (as/st-fence (st a) (sid-of ctx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (oidc-precheck-row a ctx p))))
+
+  ;; oidc-precheck steps 1..5 over the oidc:<id> row of a non-revoked sid.
+  (def- oidc-precheck-row ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider)) -> (res/Result (pair ao/OidcFlow str) i64) (!io !actors)
     (let* ((id (ao/oidcprovider-id p)) (purpose (cat "oidc:" id)) (sid (sid-of ctx)))
       (match (as/st-chal (st a) purpose sid)
         ((res/Err _) (res/Err 503))
@@ -1369,7 +1384,9 @@
                ((ao/LnTryEmail)
                 (let ((owner (as/app-hook-uid (authcfg-app-hooks (authrt-cfg a)) (or tenant "") "" (or email ""))))
                   (oidc-anon-link a ctx (if (null owner) (as/app-hook-uid (authcfg-app-hooks (authrt-cfg a)) (or tenant "") iss (or email "")) owner) h iss rt)))
-               ((ao/LnCreate) (oidc-anon-link a ctx (as/app-hook-uid (authcfg-app-hooks (authrt-cfg a)) (or tenant "") iss (or email "")) h iss rt))
+               ;; Only a verified email of an authoritative issuer reaches AppCreateAccount; any other claim is "".
+               ((ao/LnCreate) (oidc-anon-link a ctx (as/app-hook-uid (authcfg-app-hooks (authrt-cfg a)) (or tenant "") iss
+                                                     (if (and auth (cdr em)) (or email "") "")) h iss rt))
                ((ao/LnRefuse st) (serr st)))))))))
 
   ;; The app's pure login-tenant hook applied to ctx.
@@ -1438,13 +1455,24 @@
       (match (stepup-done a ctx (ac/make-factor 'password "" nil nil) (mf/plan-empty) (as/LkNone)) ((res/Err e) (serr e)) ((res/Ok r) r))))
 
   ;; Row 3 for an app-managed signup (never the OIDC path): one rotation with the grace row and, under require-mfa,
-  ;; enroll-only; the context carrying the new session, which the action must return. An account that already has a
-  ;; second factor is refused (a signup never logs into an existing MFA account without that factor).
+  ;; enroll-only; the context carrying the new session (see rotated-ctx), which the action must return. An account
+  ;; that already has a second factor is refused (a signup never logs into an existing MFA account without that factor).
   (def auth-account-created! ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (uid i64)) -> (res/Result mvc/MvcCtx str) (!io !actors !try !fs-ro)
     (if (or (fx<= uid 0) (fx> (uid-of ctx) 0)) (res/Err "auth: signup needs an anonymous session and a positive uid")
       (match (login-first a ctx uid (ac/make-factor 'password "" nil nil) 0 (ac/EvSignup))
         ((res/Err e) (res/Err (cat "auth: signup failed " (str e))))
-        ((res/Ok r) (let ((s2 (mvc/mvcresp-session-out r))) (if (null s2) (res/Err "auth: signup did not rotate") (res/Ok (mvc/mvcctx-with-session ctx s2))))))))
+        ((res/Ok r) (let ((s2 (mvc/mvcresp-session-out r))) (if (null s2) (res/Err "auth: signup did not rotate") (res/Ok (rotated-ctx ctx s2))))))))
+
+  ;; ctx after a rotation to s2 (mirroring mvc.session's rotated context): a changed (uid, epoch) drops the user and
+  ;; the attested principal, which this request never verified, and the CSRF token, MACed under the revoked sid, is
+  ;; cleared rather than left stale. Track D never holds the framework's CSRF key, so a form for s2 is rendered after
+  ;; the "rotated" reply makes the client refetch GET /auth/session.
+  (def- rotated-ctx ((ctx mvc/MvcCtx) (s2 mvc/SessionData)) -> mvc/MvcCtx
+    (let* ((old (sdata ctx)) (c1 (mvc/mvcctx-with-csrf-token (mvc/mvcctx-with-session ctx s2) "")))
+      (if (and (fx= (mvc/sessiondata-uid old) (mvc/sessiondata-uid s2)) (fx= (mvc/sessiondata-epoch old) (mvc/sessiondata-epoch s2))) c1
+        (let ((env (mvc/mvcctx-env ctx)))
+          (mvc/mvcctx-with-env (mvc/mvcctx-with-user c1 nil)
+            (wt/make-reqenv (wt/reqenv-now-unix env) (wt/reqenv-now-ms env) (wt/reqenv-nonce env) nil "" (wt/reqenv-tenant env)))))))
 
   ;; Role change (A' then B', hooks, C'): OpSetUserRole and the dirty-gen record commit together under the operator's
   ;; assurance-2 pins plus its role, after step 0 on the target; only a self change rotates the acting session.
@@ -1464,7 +1492,7 @@
                          (pins (mf/plan-add-pre (car pf) (mf/make-ppre (mig/MVC-TBL-USER-EPOCHS) me -1 2 (dbt/DbText (str (mvc/authuser-role u0))))))
                          (plan (mf/plan-add-op (mf/plan-merge pins (user-cas a tu (u-plus-factor tu 0))) (mf/PSetRole target role))))
                     (match (privileged a ctx target g plan (fx= target me))
-                      ((PrivOk s2 _) (res/Ok (if (null s2) ctx (mvc/mvcctx-with-session ctx s2))))
+                      ((PrivOk s2 _) (res/Ok (if (null s2) ctx (rotated-ctx ctx s2))))
                       ((PrivPre e) (res/Err (cat "auth: role change failed " (str e))))
                       ((PrivPost e) (res/Err (cat "auth: role change failed " (str e)))))))))))))))
 
@@ -1478,9 +1506,8 @@
         (equal path "/auth/totp/enroll/confirm") (equal path "/auth/logout") (equal path "/auth/session")))
 
   ;; Services-aware guard: 403 mfa_enrollment_required under enroll-only (except enrollment and logout routes) and
-  ;; 503 auth_repair_pending while dirty-gen > 0 (after asking the maintenance actor to repair). Its row is the
-  ;; (!io !actors) of section 5.7, so the (!io !actors) actions of defadmin can take it as their :guard.
-  (def auth-assurance-guard ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (!io !actors)
+  ;; 503 auth_repair_pending while dirty-gen > 0 (after asking the maintenance actor to repair).
+  (def auth-assurance-guard ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (!io !actors !try)
     (let ((uid (uid-of ctx)))
       (if (fx= uid 0) (mvc/mvc-continue ctx)
         (match (as/st-user (st a) uid)
@@ -1544,11 +1571,12 @@
     (cond ((null clauses) nil) ((and (pairp (car clauses)) (eq (car (car clauses)) ':before)) (cons (car clauses) (before-clauses (cdr clauses))))
           (t (before-clauses (cdr clauses)))))
 
-  ;; One :action form per name, calling the module function by its qualified name.
+  ;; One :action form per name, calling the module function by its qualified name; the generated context parameter
+  ;; is mvc_auth_ctx, a reserved name no (:deps (d T)) binding may take, so it never shadows the dependency.
   (def- action-forms (names d svc auth)
     (if (null names) nil
-      (cons `(:action ,(car names) ((ctx mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors !try !fs-ro)
-               (,(sym (cat "mvc.auth_flows/auth-act-" (str (car names)))) (,auth ,d) (,svc ,d) ctx))
+      (cons `(:action ,(car names) ((mvc_auth_ctx mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors !try !fs-ro)
+               (,(sym (cat "mvc.auth_flows/auth-act-" (str (car names)))) (,auth ,d) (,svc ,d) mvc_auth_ctx))
             (action-forms (cdr names) d svc auth))))
 
   ;; (defauth Name (:deps (d T)) (:services f) (:auth g) [(:before ...)]): a defcontroller Name over the single
@@ -1557,6 +1585,7 @@
     (let ((deps (clause-arg clauses ':deps)) (svc (clause-arg clauses ':services)) (auth (clause-arg clauses ':auth)))
       (cond
         ((not (and (pairp deps) (= (len deps) 2) (symbolp (car deps)))) (error "defauth: expected (:deps (d T))"))
+        ((string-eq-at (str (car deps)) 0 "mvc_") (error "defauth: the (:deps (d T)) binding d must not start with mvc_"))
         ((not (symbolp svc)) (error "defauth: (:services f) must name an accessor function"))
         ((not (symbolp auth)) (error "defauth: (:auth f) is required and must name an accessor function"))
         (t `(mvc.controller/defcontroller ,name (,deps) ,@(before-clauses clauses)
@@ -1564,4 +1593,4 @@
 
   ;; The browser helper served as lib/web/alien_passkey.js (byte-equal, <= 2,048 bytes; zero eval and innerHTML).
   (def passkey-client-js () -> str
-    "(function(){\"use strict\";var t=null;\nfunction b(u){var s=atob(u.split(\"-\").join(\"+\").split(\"_\").join(\"/\")),a=new Uint8Array(s.length);for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);return a.buffer}\nfunction e(x){var a=new Uint8Array(x),s=\"\";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).split(\"+\").join(\"-\").split(\"/\").join(\"_\").split(\"=\").join(\"\")}\nfunction csrf(){return t?Promise.resolve(t):fetch(\"/auth/session\",{credentials:\"same-origin\"}).then(function(r){return r.json()}).then(function(j){t=j.csrf;return t})}\nfunction post(p,o){return csrf().then(function(k){return fetch(p,{method:\"POST\",credentials:\"same-origin\",headers:{\"Content-Type\":\"application/json\",\"X-CSRF-Token\":k},body:JSON.stringify(o||{})})}).then(function(r){return r.json().then(function(j){if(j.rotated)t=null;if(!r.ok)throw j;return j})})}\nfunction cred(c,x){var r=c.response,o={id:c.id,rawId:e(c.rawId),type:c.type,response:{clientDataJSON:e(r.clientDataJSON)}};if(r.attestationObject)o.response.attestationObject=e(r.attestationObject);if(r.authenticatorData){o.response.authenticatorData=e(r.authenticatorData);o.response.signature=e(r.signature);if(r.userHandle)o.response.userHandle=e(r.userHandle)}for(var k in x||{})o[k]=x[k];return o}\nfunction opts(o){o.challenge=b(o.challenge);if(o.user)o.user.id=b(o.user.id);(o.excludeCredentials||[]).concat(o.allowCredentials||[]).forEach(function(c){c.id=b(c.id)});return o}\nfunction reg(){return post(\"/auth/passkey/register/begin\").then(function(o){return navigator.credentials.create({publicKey:opts(o)})}).then(function(c){return post(\"/auth/passkey/register/finish\",cred(c))})}\nfunction get(p,x){return function(){return post(\"/auth/\"+p+\"/begin\",x).then(function(o){return navigator.credentials.get({publicKey:opts(o)})}).then(function(c){return post(\"/auth/\"+p+\"/finish\",cred(c,x))})}}\nwindow.AlienPasskey={register:reg,login:get(\"passkey/login\"),stepUp:get(\"stepup\",{kind:\"passkey\"}),unsuspend:get(\"passkey/unsuspend\"),post:post,csrf:csrf}})();\n"))
+    "(function(){\"use strict\";var t=null;\nfunction b(u){var s=atob(u.split(\"-\").join(\"+\").split(\"_\").join(\"/\")),a=new Uint8Array(s.length);for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);return a.buffer}\nfunction e(x){var a=new Uint8Array(x),s=\"\";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).split(\"+\").join(\"-\").split(\"/\").join(\"_\").split(\"=\").join(\"\")}\nfunction csrf(){return t?Promise.resolve(t):fetch(\"/auth/session\",{credentials:\"same-origin\"}).then(function(r){return r.json()}).then(function(j){t=j.csrf;return t})}\nfunction post(p,o){return csrf().then(function(k){return fetch(p,{method:\"POST\",credentials:\"same-origin\",headers:{\"Content-Type\":\"application/json\",\"X-CSRF-Token\":k},body:JSON.stringify(o||{})})}).then(function(r){return r.json().then(function(j){if(j.rotated)t=null;if(!r.ok)throw j;return j})})}\nfunction cred(c,x){var r=c.response,o={id:c.id,rawId:e(c.rawId),type:c.type,response:{clientDataJSON:e(r.clientDataJSON)}};if(r.attestationObject)o.response.attestationObject=e(r.attestationObject);if(r.authenticatorData){o.response.authenticatorData=e(r.authenticatorData);o.response.signature=e(r.signature);if(r.userHandle&&r.userHandle.byteLength)o.response.userHandle=e(r.userHandle)}for(var k in x||{})o[k]=x[k];return o}\nfunction opts(o){o.challenge=b(o.challenge);if(o.user)o.user.id=b(o.user.id);(o.excludeCredentials||[]).concat(o.allowCredentials||[]).forEach(function(c){c.id=b(c.id)});return o}\nfunction reg(){return post(\"/auth/passkey/register/begin\").then(function(o){return navigator.credentials.create({publicKey:opts(o)})}).then(function(c){return post(\"/auth/passkey/register/finish\",cred(c))})}\nfunction get(p,x){return function(){return post(\"/auth/\"+p+\"/begin\",x).then(function(o){return navigator.credentials.get({publicKey:opts(o)})}).then(function(c){return post(\"/auth/\"+p+\"/finish\",cred(c,x))})}}\nwindow.AlienPasskey={register:reg,login:get(\"passkey/login\"),stepUp:get(\"stepup\",{kind:\"passkey\"}),unsuspend:get(\"passkey/unsuspend\"),post:post,csrf:csrf}})();\n"))

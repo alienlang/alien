@@ -159,11 +159,13 @@
       ((pool/PoolErrTrust) (cc/HopErrTrust))
       ((pool/PoolErrConnect) (cc/HopErrConnect))
       ((pool/PoolErrTlsOrConnect) (cc/HopErrTlsOrConnect))
+      ((pool/PoolErrReset0) (cc/HopErrReset0))
       ((pool/PoolErrReset) (cc/HopErrReset))
       ((pool/PoolErrTimeout) (cc/HopErrTimeout))
       ((pool/PoolErrHeadTooLarge) (cc/HopErrHeadTooLarge))
       ((pool/PoolErrBodyTooLarge) (cc/HopErrBodyTooLarge))
       ((pool/PoolErrProtocol w) (cc/HopErrProtocol w))
+      ((pool/PoolErrBusy) (cc/HopErrBusy))
       ((pool/PoolErrClosed) (cc/HopErrClosed))))
 
   ;; ---------------------------------------------------------------------------
