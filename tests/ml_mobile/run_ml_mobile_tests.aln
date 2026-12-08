@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -30,11 +30,16 @@
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
            (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded") (list "kernel builds:")))
     ((equal id "format")
-     (list (list "format expectations") (list "format constants") (list "format golden package") (list "format packer")
-           (list "format checkers clang" "agree clang-o2") (list "format checkers gcc" "agree gcc-o2") (list "trapping ubsan")
+     (list (list "format expectations") (list "format constants") (list "format golden package") (list "format packer:")
+           (list "format checkers clang" "format checkers agree clang-o2") (list "format checkers gcc" "format checkers agree gcc-o2") (list "trapping ubsan")
            (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")
-           (list "guard canar") (list "layout rules") (list "role sizes") (list "kind sets") (list "packer encoders") (list "through libampk.a")
-           (list "plan mutants") (list "mutation self-check") (list "format:")))
+           (list "guard canar") (list "layout rules") (list "through libampk.a") (list "mutation self-check") (list "format:")))
+    ((equal id "plan")
+     (list (list "plan expectations") (list "plan constants") (list "plan kind sets") (list "plan role sizes")
+           (list "plan packer:") (list "plan packer encoders")
+           (list "plan checkers clang" "plan checkers agree clang-o2") (list "plan checkers gcc" "plan checkers agree gcc-o2") (list "trapping ubsan")
+           (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")
+           (list "through libampk.a") (list "plan mutants") (list "mutation self-check") (list "plan:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -72,6 +77,7 @@
     ((equal id "kernels") "tests/ml_mobile/test_kernels_bitexact.aln")
     ((equal id "builds") "tests/ml_mobile/test_kernel_builds.aln")
     ((equal id "format") "tests/ml_mobile/test_format.aln")
+    ((equal id "plan") "tests/ml_mobile/test_plan.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.
