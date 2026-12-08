@@ -220,6 +220,7 @@ static void refs(void) {
     CHECK(rt_dw_dense_ref(0, -0x1.03p0f, 1) == 0x3f82);
     CHECK(rt_dw_dense_ref(1, 0, 1) == 0x3f31);
     CHECK(rt_dw_hash_ref(1, 0, 100) == 4 && rt_dw_hash_ref(UINT64_MAX, 0, 100) == 89);
+    CHECK(rt_dw_hash_ref(1, 0, 0) == 0 && rt_dw_hash_ref(UINT64_MAX, seed, 0) == 0); /* no SIGFPE */
     int64_t out[4];
     rt_dw_uhm_ref(out, 4, events, 6);
     CHECK(out[0] == 18 && out[3] == 21);
