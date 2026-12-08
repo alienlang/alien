@@ -144,15 +144,20 @@ public final class BackendReuseTest extends Instrumentation {
         button.setStateListAnimator(states);
         button.setPressed(true);
         check(button.getTranslationZ() == 19f, "themed press changed Z");
+        Typeface defaultFace = button.getTypeface();
+        boolean defaultFakeBold = button.getPaint().isFakeBoldText();
         backend.setPropInt(1, AmProtocol.PROP_BG_RGBA, 0x123456ff);
         backend.setPropInt(1, AmProtocol.PROP_FG_RGBA, 0xfedcbaff);
+        backend.setPropInt(1, AmProtocol.PROP_FONT_WEIGHT, 900);
         backend.setPropInt(1, AmProtocol.PROP_MAX_LINES, 1);
         backend.setPropInt(1, AmProtocol.PROP_TEXT_ALIGN, 2);
         backend.bindEvent(1, AmProtocol.EV_TAP, 0, 1);
         backend.destroyView(1);
         backend.createView(2, AmProtocol.VIEW_BUTTON);
         check(backend.getMountedView(2) == button && button.getBackground() == bg
-            && button.getTextColors() == colors && button.getMaxLines() == lines
+            && button.getTextColors() == colors && button.getTypeface() == defaultFace
+            && button.getPaint().isFakeBoldText() == defaultFakeBold
+            && button.getMaxLines() == lines
             && button.getGravity() == gravity && button.isClickable() == clickable
             && button.getTranslationZ() == translationZ, "restore themed button");
         backend.destroyView(2);
@@ -213,6 +218,7 @@ public final class BackendReuseTest extends Instrumentation {
         check(a != backend.measureText(1, 400, 224, 0, 0, "Aa")
             && a != backend.measureText(0, 600, 224, 0, 0, "Aa")
             && a != backend.measureText(0, 400, 225, 0, 0, "Aa")
+            && a != backend.measureText(0, 400, (1 << 30) | 224, 0, 0, "Aa")
             && a != backend.measureText(0, 400, 224, 1, 0, "Aa")
             && a != backend.measureText(0, 400, 224, 0, 1, "Aa"), "all measurement inputs key the cache");
         check(backend.refreshConfiguration(context.getResources().getConfiguration()), "restore configuration");
