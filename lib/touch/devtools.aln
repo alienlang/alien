@@ -21,7 +21,8 @@
           devsnapshot-app devsnapshot-seq devsnapshot-widgets devsnapshot-frames
           devsnapshot-diffs devsnapshot-tape
           devtools-clamp-tape-idx devtools-frame-budget-x10 devtools-json-escape
-          devtools-snapshot-json devtools-export-tape-test devtools-inspector-html)
+          devtools-snapshot-json devtools-export-tape-test devtools-inspector-html
+          devtools-live-inspector-html)
 
   (def DEV-TAPE-MAX-TURNS () -> i64 64)
   (def DEV-BUDGET-120HZ-US () -> i64 8333)
@@ -289,4 +290,60 @@
            "'<input type=range min=0 max='+Math.max(0,SNAP.tape.length-1)+' value='+tIdx+' oninput=\"scrub(this.value)\" style=\"width:100%\">'+"
            "(t?'<p>Turn #'+t.turn+': ev='+t.ev+' node='+t.node+' a0='+t.a0+' a1='+t.a1+' ts='+t.ts+'ms</p>':'<p>No recorded turns.</p>')+"
            "'<h4>Exported Pure-Alien Regression Test (.aln)</h4><pre>'+esc(REG_ALN)+'</pre></div>';}}"
+           "render();</script></body></html>\n")))
+
+  ;; Wave 13D: Emit live-streaming DevTools HUD HTML that polls /api/snapshot, renders
+  ;; an interactive click-to-highlight q4 flexbox SVG overlay, and triggers POST /api/scrub?turn=N.
+  (def devtools-live-inspector-html ((snap DevSnapshot)) -> str
+    (let* ((j (devtools-snapshot-json snap))
+           (reg (devtools-json-escape (devtools-export-tape-test (devsnapshot-app snap) (devsnapshot-tape snap)))))
+      (cat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+           "<title>AlienTouch Live DevTools</title>"
+           "<style>body{margin:0;background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,monospace}"
+           "header{padding:12px 16px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}"
+           ".tabs{display:flex;gap:8px;padding:8px 16px;border-bottom:1px solid #21262d;background:#161b22}"
+           ".tabs button,.btn{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}"
+           ".tabs button.on,.btn.pri{background:#1f6feb;border-color:#388bfd}"
+           "main{padding:16px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}"
+           ".row{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #21262d;cursor:pointer}"
+           ".row.sel{background:#1f6feb33}.ok{color:#3fb950}.warn{color:#d29922}.drop{color:#f85149}"
+           "svg.ov{width:100%;max-width:390px;height:240px;background:#010409;border:1px solid #30363d;border-radius:6px;display:block;margin-bottom:10px}"
+           "pre{background:#010409;padding:10px;border-radius:6px;overflow:auto}</style></head><body>"
+           "<header><strong>AlienTouch Live DevTools</strong><span id=\"hdr\"></span></header>"
+           "<nav class=\"tabs\">"
+           "<button class=\"on\" onclick=\"tab('tree',this)\">Widget &amp; Box</button>"
+           "<button onclick=\"tab('perf',this)\">120 Hz &amp; Physics</button>"
+           "<button onclick=\"tab('diff',this)\">State AUTO_MIGRATE</button>"
+           "<button onclick=\"tab('tape',this)\">AmDevTape Scrubber</button></nav>"
+           "<main id=\"view\"></main>"
+           "<script>let SNAP=" j ";const REG_ALN=" reg ";"
+           "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
+           "let cur='tree',selId=0,tIdx=Math.max(0,SNAP.tape.length-1),scrubMsg='';"
+           "function hdr(){document.getElementById('hdr').textContent=SNAP.app+' · seq #'+SNAP.seq+' · LIVE 120 Hz (8.33 ms)';}"
+           "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
+           "function sel(id){selId=id;render();}"
+           "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,Math.trunc(Number(v)||0)));render();}"
+           "async function replay(){try{const r=await fetch('/api/scrub?turn='+tIdx,{method:'POST'});scrubMsg=r.ok?('Replayed turn #'+tIdx):('Scrub err '+r.status);}catch(e){scrubMsg='Offline';}render();}"
+           "function boxSvg(){const rects=SNAP.widgets.map(w=>{const x=Math.max(0,w.x/16),y=Math.max(0,w.y/16),wd=Math.max(1,w.w/16),ht=Math.max(1,w.h/16);"
+           "const on=w.id===selId;return '<rect x='+x+' y='+y+' width='+wd+' height='+ht+' fill=\"'+(on?'#388bfd44':'none')+'\" stroke=\"'+(on?'#58a6ff':'#3fb950')+'\" stroke-width='+(on?2:1)+'/>';}).join('');"
+           "return '<svg class=ov viewBox=\"0 0 390 844\" preserveAspectRatio=\"xMidYMid meet\">'+rects+'</svg>';}"
+           "function render(){hdr();const v=document.getElementById('view');if(cur==='tree'){"
+           "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox Overlay ('+SNAP.widgets.length+')</h3>'+boxSvg()+"
+           "SNAP.widgets.map(w=>'<div class=\"row'+(w.id===selId?' sel':'')+'\" onclick=\"sel('+w.id+')\"><span>'+'&nbsp;'.repeat(Math.min(32,Math.max(0,Math.trunc(Number(w.depth)||0)))*2)+'#'+w.id+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
+           "'<span>('+(w.x/16).toFixed(1)+','+(w.y/16).toFixed(1)+') '+(w.w/16).toFixed(1)+'x'+(w.h/16).toFixed(1)+'pt</span></div>').join('')+'</div>';"
+           "}else if(cur==='perf'){"
+           "v.innerHTML='<div class=card><h3>120 Hz Frame &amp; am_anim Physics Telemetry</h3>'+"
+           "SNAP.frames.map(f=>'<div class=row><span>seq #'+f.seq+' ['+esc(f.mode)+'] AMDP '+f.amdp_bytes+'B · '+f.springs+' springs</span>'+"
+           "'<span>'+(f.step_us/1000).toFixed(2)+' ms ('+(f.budget_x10/10).toFixed(1)+'%)</span></div>').join('')+'</div>';"
+           "}else if(cur==='diff'){"
+           "v.innerHTML='<div class=card><h3>Live State Auto-Migration Diff</h3>'+"
+           "SNAP.state_diffs.map(d=>'<div class=row><span>'+esc(d.field)+'</span><span class='+(d.status==='dropped'?'drop':d.status==='defaulted'?'warn':'ok')+'>'+esc(d.status)+': '+esc(d.before)+' -> '+esc(d.after)+'</span></div>').join('')+'</div>';"
+           "}else{const t=SNAP.tape[tIdx];"
+           "v.innerHTML='<div class=card><h3>Interactive 64-Turn AmDevTape Scrubber ('+SNAP.tape.length+' turns)</h3>'+"
+           "'<input type=range min=0 max='+Math.max(0,SNAP.tape.length-1)+' value='+tIdx+' oninput=\"scrub(this.value)\" style=\"width:100%\">'+"
+           "'<p><button class=\"btn pri\" onclick=\"replay()\">Rewind &amp; Replay Turn #'+tIdx+' on Device</button> <span>'+esc(scrubMsg)+'</span></p>'+"
+           "(t?'<p>Turn #'+t.turn+': ev='+t.ev+' node='+t.node+' a0='+t.a0+' a1='+t.a1+' ts='+t.ts+'ms</p>':'<p>No recorded turns.</p>')+"
+           "'<h4>Exported Pure-Alien Regression Test (.aln)</h4><pre>'+esc(REG_ALN)+'</pre></div>';}}"
+           "setInterval(async()=>{try{const r=await fetch('/api/snapshot',{cache:'no-store'});if(r.ok){const s=await r.json();if(s&&s.seq!==SNAP.seq){SNAP=s;render();}}}catch{}},250);"
            "render();</script></body></html>\n"))))
