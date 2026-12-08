@@ -61,8 +61,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make test-touch` / `test-browser` / `test-ml-cpu` | Runs the consolidated AlienTouch (`tests/touch/run_touch_tests.aln`), AlienBrowser (`tests/browser/run_browser_tests.aln`), or parallel Alien-ML CPU fast (`tests/ml/run_ml_tests.aln --fast cpu`) regression suites. |
 | `make ml-runtime` | Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`). |
 | `make ml-mobile-runtime` | Builds the [on-device ML runtime](ALIEN-ML-MOBILE-DESIGN.md)'s C11 executor objects for the host (`build/ml_mobile/libampk.a`), with contraction and fast math off and no LTO; AArch64 hosts pin baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for the DotProd tier unit (`-mcpu=generic` too on Apple). |
-| `make build-aln-tools` | Builds the opt-in native [checkpoint, scorecard, and recommender CLIs](../tools/aln/README.md) under `build/aln/`. |
-| `make test-aln-tools` | Runs the native utilities on synthetic fixtures and runs the recommender engine's CPU self-test. The engine build requires a C11 compiler, but no CUDA SDK or GPU. |
+| `make build-aln-tools` | Builds the opt-in native [checkpoint, scorecard, and recommender CLIs and the batching model server](../tools/aln/README.md) under `build/aln/`. |
+| `make test-aln-tools` | Runs the native utilities on synthetic fixtures, runs the recommender engine's CPU self-test, and runs a live loopback CPU smoke of every model server endpoint. The engine builds require a C11 compiler, but no CUDA SDK or GPU. |
 | `make alien-serve` | Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from `tools/ml/alien_serve.aln`). |
 | `make ptx-check` | Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`). |
 | `make test-ml-vulkan` | Runs the Alien-ML Vulkan compute and runtime tests (`m13_vulkan_ml_test.aln`, `p8_vulkan_rt_test.aln`). |
