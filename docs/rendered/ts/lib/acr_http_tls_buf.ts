@@ -85,6 +85,7 @@ export namespace acr_http_tls_buf {
       return null;
     } else if ((al_len(tail(rd)) === 0n)) {
       if ((remEmpty <= 0n)) {
+        const _ = tls.acrTlsClose(head(rd));
         return null;
       } else {
         return tlsReadChunkLoop(head(rd), deadlineNs, al_wrap((remEmpty - 1n)));

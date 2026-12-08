@@ -420,7 +420,7 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
   - Fail-closed: if `sys-random-bytes` or epoch `fdatasync` fails, abort immediately (zero deterministic production fallback!).
 - **Master secret HKDF separation**:
   - Operator provides `ALIEN_MVC_SECRET` (`>= 32` raw bytes; startup aborts if shorter unless explicit `--dev` ephemeral CSPRNG secret).
-  - Startup derives independent 32B keys via `(crypto/hkdf-sha256 ...)` (fail-closed unwrap!): per-`(db-uuid, key-id)` `cookie-aead-key` and `csrf-hmac-key` (`info = "alienmvc-v1-csrf-hmac"`).
+  - Startup derives independent 32B keys via `(crypto/hkdf-sha256 ...)` (fail-closed unwrap!): per-`(db-uuid, key-id)` `cookie-aead-key` and `csrf-hmac-key` (`info = "alienmvc-v1-csrf-hmac|<db-uuid>|<key-id>"`).
 - **Exact live `web.mw/CookieCfg` alignment & immediate revocation**:
   - Plaintext session payloads are hard-capped at **`<= 2,000` bytes** (fail-closed `ErrSessionTooLarge`). A flash-free session seals the compact form `~<sid>.<uid>.<ep>.<abs>.` (about 39 bytes, so the framed plaintext fits one ChaCha20 block); a session carrying a flash, or a field longer than 18 digits, seals JSON `{"sid":"...","uid":42,"ep":3,"abs":1796600000,"fn":"...","fa":"..."}`. Opening accepts both: the compact form is parsed strictly (exact layout, canonical 1..18 digit fields, no trailing bytes) and both forms pass the same sid, epoch and expiry validation.
   - `CookieCfg.host` is always canonical host `str` (AAD); when `tls = t`, `cookie-seal` unconditionally prepends `"__Host-"`; open/clear always uses the exact prefixed name.

@@ -67,6 +67,7 @@ pub mod acr_http_tls_buf {
                 None
             } else if (tail(rd).len() == 0) {
                 if (rem_empty <= 0) {
+                    let _ = tls::acr_tls_close(head(rd));
                     None
                 } else {
                     tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))

@@ -1422,11 +1422,14 @@ export namespace acr_http_pool {
     }
   }
 
-  /** Merge caller TLS options with optional validated PSK ticket and ALPN override. */
+  /**
+   * Merge caller TLS options with optional validated PSK ticket and ALPN override.
+   * Single-use 'ephemeral-seed is stripped so pooled connections and retries always use fresh OS CSPRNG entropy.
+   */
   // local
   /** @caps !io */
   function buildTlsOpts(base: ReadonlyMap<string, string>, override: ReadonlyMap<string, string> | null, ticket: string, alpn: string): ReadonlyMap<string, string> {
-    const m0 = ((override === null) ? base : mergeSymMap(base, override, mapKeys(override)));
+    const m0 = mapDel(((override === null) ? base : mergeSymMap(base, override, mapKeys(override))), sym("ephemeral-seed"));
     const m1 = ((al_len(alpn) > 0n) ? mapPut(m0, sym("alpn"), alpn) : m0);
     const tkt = freshTicketOrEmpty(ticket);
     if ((al_len(tkt) > 0n)) {
@@ -2124,8 +2127,17 @@ export namespace acr_http_pool {
    */
   /** @caps (!io !fs-ro !actors !try) */
   export function httpPoolRequestOpts(pool: HttpPool, scheme: string, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<string, string>, body: string, timeoutMs: bigint, tlsOverride: ReadonlyMap<string, string> | null): HttpPoolResp | null {
-    const topts = buildTlsOpts(httppooloptsTlsOpts(httppoolOpts(pool)), tlsOverride, "", "");
-    return poolDispatch(pool, scheme, originKeyFor(scheme, host, port, topts), host, "", port, method, path, headers, body, timeoutMs, topts, 16777216n);
+    const base = httppooloptsTlsOpts(httppoolOpts(pool));
+    const hasSeed = (
+      al_bool(base.has(sym("ephemeral-seed"))) ||
+      (al_bool((!(tlsOverride === null))) && al_bool(tlsOverride.has(sym("ephemeral-seed"))))
+    );
+    if ((al_truthy(hasSeed) && (al_equal(scheme, "https") || al_equal(scheme, "h2")))) {
+      return null;
+    } else {
+      const topts = buildTlsOpts(base, tlsOverride, "", "");
+      return poolDispatch(pool, scheme, originKeyFor(scheme, host, port, topts), host, "", port, method, path, headers, body, timeoutMs, topts, 16777216n);
+    }
   }
 
   /** Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics). */
@@ -2164,6 +2176,9 @@ export namespace acr_http_pool {
       return "ERR_POOL_LIMIT";
     } else if ((al_equal(scheme, "http") || al_equal(scheme, "h2c"))) {
       return "";
+    } else if ((httppooloptsTlsOpts(httppoolOpts(pool)).has(sym("ephemeral-seed")) ||
+      httppooldialTlsOpts(d).has(sym("ephemeral-seed")))) {
+      return "ERR_POOL_TLS_SEED";
     } else if (((al_at(httppooldialAuthority(d), 0n) === 91n) ||
       (!(al_equal(al_map_get_or(to_2, sym("sni"), ah), ah))))) {
       return "ERR_POOL_SNI";
