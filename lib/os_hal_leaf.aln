@@ -12,7 +12,7 @@
 ;;;     serialized calibrated-TSC DelayUs, and the full x86-64 BusOp executor (refusing FwCall with EXEC-ERR-NOSYS).
 ;;;   - Privileged AArch64 leaves (hal-leaf-a64-priv-src): CNTVCT_EL0/CNTFRQ_EL0 DelayUs, DMA-window-validated
 ;;;     IOVA-to-VA cache maintenance (dc cvac/ivac/civac + dsb sy), SMCCC FwCall (hvc #0 / smc #0), wfi, and the
-;;;     full AArch64 BusOp executor.
+;;;     split AArch64 BusOp executors (hal_busop_exec_a64 and geometry-bound hal_busop_exec_a64_dma).
 ;;; Pure (--caps none), imports ONLY result and os_hal_types.
 
 (module os_hal_leaf
@@ -25,9 +25,9 @@
     SBSA-WCS SBSA-WCS-EN SBSA-WCS-WS0 SBSA-WCS-WS1 SBSA-WOR SBSA-WOR-HI SBSA-WCV-LO SBSA-WCV-HI SBSA-WRR
     SP805-WDOGLOAD SP805-WDOGVALUE SP805-WDOGCONTROL SP805-WDOGINTCLR SP805-WDOGLOCK SP805-UNLOCK-MAGIC
     BCM-PM-RSTC BCM-PM-WDOG BCM-PM-PASSWORD
-    ;; Pure BusOp packet codec, DMA window packer/planner, watchdog support check and execution result ADT
+    ;; Pure BusOp packet codec, DMA geometry/window packer, watchdog support check and execution result ADT
     LeafExecResult LeafDone LeafEvent LeafWait LeafErr
-    hal-busop-pack hal-busop-unpack-result hal-dma-win-pack hal-dma-line-plan hal-wdt-leaf-supported
+    hal-busop-pack hal-busop-unpack-result hal-a64-pack-geom hal-dma-win-pack hal-wdt-leaf-supported
     ;; Typed Alien-S leaf module sources (expanded by xa-air-rt-s-expand-mod)
     hal-leaf-pkt-layout-src hal-leaf-mmio-core-src hal-leaf-wdt-src hal-leaf-mmio-src
     hal-leaf-x64-priv-src hal-leaf-x64-full-src
@@ -229,14 +229,24 @@
             (bytes-byte (fxand (fxshr v 16) 255))
             (bytes-byte (fxand (fxshr v 24) 255)))))
 
-  ;; True iff line-sz is a valid power-of-two cache line size in [16, 2048].
+  ;; True iff line-sz is a valid power-of-two cache line stride in [16, 2048].
   (def- valid-line-sz-p ((line-sz i64)) -> bool
     (and (fx>= line-sz 16) (fx<= line-sz 2048) (fx= (fxand line-sz (fx- line-sz 1)) 0)))
 
-  ;; Validate and encode a 48-byte HalDmaWin descriptor bound to platform-qualified hw-dmin-line.
-  ;; CTR_EL0 is absent from the D4a 27-sysreg a64-mrs allowlist, so the kernel supplies hw-dmin-line;
-  ;; non-coherent windows require line-sz = hw-dmin-line and line-aligned va_base and win_len.
-  (def hal-dma-win-pack ((iova-base i64) (va-lo i64) (va-hi i64) (win-len i64) (coherent bool) (line-sz i64) (hw-dmin-line i64)) -> (res/Result str i64)
+  ;; True iff gran is a valid power-of-two DMA ownership/isolation granule in [16, 4096].
+  (def- valid-own-granule-p ((gran i64)) -> bool
+    (and (fx>= gran 16) (fx<= gran 4096) (fx= (fxand gran (fx- gran 1)) 0)))
+
+  ;; Pack platform-qualified (dmin-line, own-granule) into one 32-bit word: dmin-line | (own-granule << 16).
+  (def hal-a64-pack-geom ((dmin-line i64) (own-granule i64)) -> (res/Result i64 i64)
+    (if (and (valid-line-sz-p dmin-line) (valid-own-granule-p own-granule) (fx>= own-granule dmin-line))
+      (res/Ok (fxor dmin-line (fxshl own-granule 16)))
+      (res/Err (EXEC-ERR-ARG))))
+
+  ;; Validate and encode a 48-byte HalDmaWin descriptor bound to platform-qualified (hw-dmin-line, own-granule).
+  ;; CTR_EL0 is absent from the D4a 27-sysreg a64-mrs allowlist, so the kernel supplies both qualified geometry
+  ;; values; non-coherent windows require own-granule alignment on va_base and win_len.
+  (def hal-dma-win-pack ((iova-base i64) (va-lo i64) (va-hi i64) (win-len i64) (coherent bool) (hw-dmin-line i64) (own-granule i64)) -> (res/Result str i64)
     (let ((max52 4503599627370495)
           (u32m 4294967295))
       (if (or (fx< iova-base 0) (fx> iova-base max52)
@@ -245,11 +255,11 @@
               (fx< va-lo 0) (fx> va-lo u32m) (fx< va-hi 0) (fx> va-hi u32m)
               (and (fx= va-lo 0) (fx= va-hi 0))
               (not (valid-line-sz-p hw-dmin-line))
+              (not (valid-own-granule-p own-granule))
+              (fx< own-granule hw-dmin-line)
               (and (not coherent)
-                   (or (not (fx= line-sz hw-dmin-line))
-                       (not (fx= (fxand va-lo (fx- hw-dmin-line 1)) 0))
-                       (not (fx= (fxand win-len (fx- hw-dmin-line 1)) 0))))
-              (and coherent (not (fx= line-sz 0)) (not (fx= line-sz hw-dmin-line))))
+                   (or (not (fx= (fxand va-lo (fx- own-granule 1)) 0))
+                       (not (fx= (fxand win-len (fx- own-granule 1)) 0)))))
         (res/Err (EXEC-ERR-ARG))
         (let* ((wl-lo (fxand win-len u32m))
                (wl-hi (fxshr win-len 32))
@@ -263,34 +273,8 @@
                       (u32-le va-lo) (u32-le va-hi)
                       (u64-le win-len)
                       (u64-le (if coherent 1 0))
-                      (u64-le line-sz)
-                      (u64-le hw-dmin-line)))))))))
-
-  ;; Pure non-coherent DMA cache-line plan: returns (vec first-line last-line line-count) for a valid
-  ;; line-owned window and request, or Err EXEC-ERR-ARG if geometry, bounds or alignment fail.
-  (def hal-dma-line-plan ((iova i64) (nbytes i64) (dir i64) (iova-base i64) (va-base i64) (win-len i64) (dmin-line i64)) -> (res/Result (vec i64) i64)
-    (let ((max52 4503599627370495))
-      (if (or (fx< iova 0) (fx> iova max52) (fx< nbytes 1) (fx> nbytes max52)
-              (fx< dir 1) (fx> dir 3) (fx< iova-base 0) (fx> iova-base max52)
-              (fx< win-len 1) (fx> win-len max52) (fx> win-len (fx- max52 iova-base))
-              (fx<= va-base 0) (not (valid-line-sz-p dmin-line)))
-        (res/Err (EXEC-ERR-ARG))
-        (let ((lmask (fx- dmin-line 1))
-              (off (fx- iova iova-base)))
-          (if (or (not (fx= (fxand va-base lmask) 0))
-                  (not (fx= (fxand win-len lmask) 0))
-                  (fx< off 0) (fx>= off win-len) (fx> nbytes (fx- win-len off)))
-            (res/Err (EXEC-ERR-ARG))
-            (let* ((va (fx+ va-base off))
-                   (end (fx+ va nbytes)))
-              (if (and (or (fx= dir 2) (fx= dir 3))
-                       (or (not (fx= (fxand va lmask) 0)) (not (fx= (fxand end lmask) 0))))
-                (res/Err (EXEC-ERR-ARG))
-                (let* ((first-ln (fx- va (fxand va lmask)))
-                       (last-end (fx- end 1))
-                       (last-ln (fx- last-end (fxand last-end lmask)))
-                       (cnt (fx+ (fx/ (fx- last-ln first-ln) dmin-line) 1)))
-                  (res/Ok (vec first-ln last-ln cnt))))))))))
+                      (u64-le hw-dmin-line)
+                      (u64-le own-granule)))))))))
 
   ;; Validate whether watchdog hardware kind is served by os_hal_leaf MMIO leaves.
   ;; Refuses WDT-KIND-ESB with EXEC-ERR-NOSYS because i6300ESB enable lives in PCI config space (os_hal_pci).
@@ -311,7 +295,7 @@
         (kind u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64)
         (a4 u64) (aux u64) (res_lo u64) (res_hi u64))
       (struct-layout HalDmaWin
-        (iova_base u64) (va_base u64) (win_len u64) (coherent u64) (line_sz u64) (hw_dmin_line u64))))
+        (iova_base u64) (va_base u64) (win_len u64) (coherent u64) (hw_dmin_line u64) (own_granule u64))))
 
   ;; Core unprivileged MMIO, readback, fence, coherent DMA sync and BusOp executor leaves.
   (def hal-leaf-mmio-core-src () -> list
@@ -538,9 +522,9 @@
   ;; 5. Privileged AArch64 Typed Alien-S Leaves (D4a CNTVCT, DC, SMCCC, WFI)
   ;; ---------------------------------------------------------------------------
 
-  ;; Privileged AArch64 leaves: counter DelayUs, VA cache maintenance, SMCCC FwCall, WFI, and full BusOp executor.
-  ;; CTR_EL0 is absent from the D4a 27-sysreg a64-mrs allowlist, so hal_a64_dma_sync binds maintenance stride
-  ;; and window line-ownership to the platform-qualified dmin_line parameter and HalDmaWin.hw_dmin_line.
+  ;; Privileged AArch64 leaves: counter DelayUs, VA cache maintenance, SMCCC FwCall, WFI, and split BusOp executors.
+  ;; CTR_EL0 is absent from the D4a 27-sysreg a64-mrs allowlist, so hal_a64_dma_sync and hal_busop_exec_a64_dma
+  ;; take caller-supplied packed plat_geom = dmin_line | (own_granule << 16) and validate HalDmaWin against it.
   (def hal-leaf-a64-priv-src () -> list
     '((def hal_a64_delay_us ((us i64)) -> i64
         (if (or (< us 1) (> us 1000000)) (return -1))
@@ -556,58 +540,62 @@
                 (set! now (a64-mrs CNTVCT_EL0)))
               (return 0)))))
 
-      (def hal_a64_dma_sync ((iova i64) (nbytes i64) (dir i64) (dma_win (slice u8)) (dmin_line i64)) -> i64
+      (def hal_a64_dma_sync ((iova i64) (nbytes i64) (dir i64) (dma_win (slice u8)) (plat_geom i64)) -> i64
         (if (< (len dma_win) (sizeof HalDmaWin)) (return -1))
         (if (or (< iova 0) (> iova 4503599627370495)
                 (< nbytes 1) (> nbytes 4503599627370495)
                 (< dir 1) (> dir 3)
-                (< dmin_line 16) (> dmin_line 2048) (!= (bit-and dmin_line (- dmin_line 1)) 0))
+                (< plat_geom 0) (> plat_geom 4294967295))
           (return -1))
-        (let* ((iova_base i64 (field-get HalDmaWin iova_base dma_win 0))
-               (va_base i64 (field-get HalDmaWin va_base dma_win 0))
-               (win_len i64 (field-get HalDmaWin win_len dma_win 0))
-               (coherent i64 (field-get HalDmaWin coherent dma_win 0))
-               (line_sz i64 (field-get HalDmaWin line_sz dma_win 0))
-               (hw_dmin i64 (field-get HalDmaWin hw_dmin_line dma_win 0)))
-          (if (or (!= hw_dmin dmin_line)
-                  (and (!= coherent 0) (!= coherent 1))
-                  (< iova_base 0) (> iova_base 4503599627370495)
-                  (< win_len 1) (> win_len 4503599627370495)
-                  (> win_len (- 4503599627370495 iova_base))
-                  (= va_base 0) (u<= (+ va_base win_len) va_base))
+        (let* ((dmin_line i64 (bit-and plat_geom 65535))
+               (own_granule i64 (shr plat_geom 16)))
+          (if (or (< dmin_line 16) (> dmin_line 2048) (!= (bit-and dmin_line (- dmin_line 1)) 0)
+                  (< own_granule dmin_line) (> own_granule 4096)
+                  (!= (bit-and own_granule (- own_granule 1)) 0))
             (return -1))
-          (if (< iova iova_base) (return -1))
-          (let ((off i64 (- iova iova_base)))
-            (if (or (>= off win_len) (> nbytes (- win_len off))) (return -1))
-            (let* ((va i64 (+ va_base off))
-                   (end i64 (+ va nbytes)))
-              (if (u<= end va) (return -1))
-              (if (= coherent 1)
-                (progn
-                  (if (and (!= line_sz 0) (!= line_sz dmin_line)) (return -1))
-                  (if (= dir 1) (progn (fence-rel) (return 0)))
-                  (if (= dir 2) (progn (fence-acq) (return 0)))
-                  (fence-seq)
-                  (return 0)))
-              (if (!= line_sz dmin_line) (return -1))
-              (let ((lmask i64 (- dmin_line 1)))
-                (if (or (!= (bit-and va_base lmask) 0) (!= (bit-and win_len lmask) 0)) (return -1))
-                (if (and (or (= dir 2) (= dir 3))
-                         (or (!= (bit-and va lmask) 0) (!= (bit-and end lmask) 0)))
-                  (return -1))
-                (let* ((mask i64 (bit-not lmask))
-                       (cur i64 (bit-and va mask))
-                       (last_line i64 (bit-and (- end 1) mask)))
-                  (while (u< cur last_line)
-                    (if (= dir 1) (a64-dc-cvac cur))
-                    (if (= dir 2) (a64-dc-ivac cur))
-                    (if (= dir 3) (a64-dc-civac cur))
-                    (set! cur (+ cur dmin_line)))
-                  (if (= dir 1) (a64-dc-cvac last_line))
-                  (if (= dir 2) (a64-dc-ivac last_line))
-                  (if (= dir 3) (a64-dc-civac last_line))
-                  (a64-dsb-sy)
-                  (return 0)))))))
+          (let* ((iova_base i64 (field-get HalDmaWin iova_base dma_win 0))
+                 (va_base i64 (field-get HalDmaWin va_base dma_win 0))
+                 (win_len i64 (field-get HalDmaWin win_len dma_win 0))
+                 (coherent i64 (field-get HalDmaWin coherent dma_win 0))
+                 (hw_dmin i64 (field-get HalDmaWin hw_dmin_line dma_win 0))
+                 (win_own i64 (field-get HalDmaWin own_granule dma_win 0)))
+            (if (or (!= hw_dmin dmin_line) (!= win_own own_granule)
+                    (and (!= coherent 0) (!= coherent 1))
+                    (< iova_base 0) (> iova_base 4503599627370495)
+                    (< win_len 1) (> win_len 4503599627370495)
+                    (> win_len (- 4503599627370495 iova_base))
+                    (= va_base 0) (u<= (+ va_base win_len) va_base))
+              (return -1))
+            (if (< iova iova_base) (return -1))
+            (let ((off i64 (- iova iova_base)))
+              (if (or (>= off win_len) (> nbytes (- win_len off))) (return -1))
+              (let* ((va i64 (+ va_base off))
+                     (end i64 (+ va nbytes)))
+                (if (u<= end va) (return -1))
+                (if (= coherent 1)
+                  (progn
+                    (if (= dir 1) (progn (fence-rel) (return 0)))
+                    (if (= dir 2) (progn (fence-acq) (return 0)))
+                    (fence-seq)
+                    (return 0)))
+                (let ((omask i64 (- own_granule 1)))
+                  (if (or (!= (bit-and va_base omask) 0) (!= (bit-and win_len omask) 0)) (return -1))
+                  (if (and (or (= dir 2) (= dir 3))
+                           (or (!= (bit-and va omask) 0) (!= (bit-and end omask) 0)))
+                    (return -1))
+                  (let* ((mask i64 (bit-not (- dmin_line 1)))
+                         (cur i64 (bit-and va mask))
+                         (last_line i64 (bit-and (- end 1) mask)))
+                    (while (u< cur last_line)
+                      (if (= dir 1) (a64-dc-cvac cur))
+                      (if (= dir 2) (a64-dc-ivac cur))
+                      (if (= dir 3) (a64-dc-civac cur))
+                      (set! cur (+ cur dmin_line)))
+                    (if (= dir 1) (a64-dc-cvac last_line))
+                    (if (= dir 2) (a64-dc-ivac last_line))
+                    (if (= dir 3) (a64-dc-civac last_line))
+                    (a64-dsb-sy)
+                    (return 0))))))))
 
       (def hal_a64_fw_call ((pkt (slice u8 mut))) -> i64
         (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
@@ -634,21 +622,23 @@
         (a64-wfi)
         (return 0))
 
-      (def hal_busop_exec_a64 ((regs (slice u8 mut)) (pkt (slice u8 mut)) (dma_win (slice u8))) -> i64
+      (def hal_busop_exec_a64 ((regs (slice u8 mut)) (pkt (slice u8 mut))) -> i64
         (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
         (let ((kind i64 (field-get HalBusOpPkt kind pkt 0)))
           (if (= kind 4) (return (call-leaf hal_a64_delay_us (field-get HalBusOpPkt a0 pkt 0))))
-          (if (= kind 5)
-            (if (< (len dma_win) (sizeof HalDmaWin))
-              (return -1)
-              (return (call-leaf hal_a64_dma_sync
-                        (field-get HalBusOpPkt a0 pkt 0)
-                        (field-get HalBusOpPkt a1 pkt 0)
-                        (field-get HalBusOpPkt a2 pkt 0)
-                        dma_win
-                        (field-get HalDmaWin hw_dmin_line dma_win 0)))))
+          (if (= kind 5) (return -2))
           (if (= kind 6) (return (call-leaf hal_a64_fw_call pkt)))
-          (return (call-leaf hal_busop_exec_mmio regs pkt))))))
+          (return (call-leaf hal_busop_exec_mmio regs pkt))))
+
+      (def hal_busop_exec_a64_dma ((pkt (slice u8 mut)) (dma_win (slice u8)) (plat_geom i64)) -> i64
+        (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
+        (if (!= (field-get HalBusOpPkt kind pkt 0) 5) (return -1))
+        (return (call-leaf hal_a64_dma_sync
+                  (field-get HalBusOpPkt a0 pkt 0)
+                  (field-get HalBusOpPkt a1 pkt 0)
+                  (field-get HalBusOpPkt a2 pkt 0)
+                  dma_win
+                  plat_geom)))))
 
   ;; Complete AArch64 leaf module (unprivileged MMIO + watchdog + privileged AArch64 counter/DC/SMCCC/WFI/BusOp).
   (def hal-leaf-a64-full-src () -> list
