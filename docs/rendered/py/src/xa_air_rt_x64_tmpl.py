@@ -211,8 +211,8 @@ def xa_air_m4b_tmpl_link_at(s, i, n):
     else:
         return -1
 
-# Read the optional feature-precondition lines between link metadata and machine records.
-# local
+# Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+# emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
 def xa_air_m4b_tmpl_read_fpre(text, i, n, p):
     if ((i >= n) or (not al_truthy(string_eq_at(text, i, "(fpre ")))):
         return cons(i, p)
