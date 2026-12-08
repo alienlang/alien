@@ -855,3 +855,1025 @@
 ;; True when string `s` is an element of list `xs`.
 (def- xae-t21a-str-in-p ((s str) xs) -> bool
   (and (pairp xs) (or (equal (car xs) s) (xae-t21a-str-in-p s (cdr xs)))))
+
+;;; ============================================================================
+;;; T21A.6 Static trait resolution for newtype receivers
+;;; ============================================================================
+;;; A newtype is erased to its base at run time, so run-time trait dispatch (which keys on the value) would select
+;;; the base type's impl. The compiler resolves every trait call statically from the receiver's static type (Pass B,
+;;; `xa-tr-rw-method`), so a newtype keeps its own impl. Before evaluation this pass rewrites each single-parameter
+;;; trait call whose static receiver type is a newtype (or a generic newtype application) into a direct call of the
+;;; selected impl closure, specializes constrained generics and parameterized impls instantiated at newtype types,
+;;; pins the impl key of a `pack-dyn` of a newtype value, and pre-stamps the inherited default methods of newtype
+;;; impls. A receiver whose static type is unknown keeps run-time dispatch. Programs without newtypes and traits are
+;;; returned unchanged. The context is `#(t15-ctx newtype-set generics parameterized-impls type-substitution
+;;; open-type-vars)`, the last the type variables of the unconstrained generic being rewritten (xae-t21n-open-tvs).
+
+;; Prefix of the unforgeable specialization names this pass generates (`__xae_b_` is rejected in user source).
+(def xae-t21n-spec-pfx () -> str "__xae_b_nts:")
+
+;; Prefix of the unforgeable `pack-dyn` impl-key marker symbol appended as a third `pack-dyn` operand.
+(def xae-t21n-key-pfx () -> str "__xae_b_ntkey:")
+
+;; Lowercases every symbol of a raw surface type so newtype names compare by their declared lowercase spelling.
+(def xae-t21n-norm (ty)
+  (cond
+    ((and (symbolp ty) (not (null ty))) (sym (string-downcase (str ty))))
+    ((pairp ty) (cons (xae-t21n-norm (car ty)) (xae-t21n-norm (cdr ty))))
+    (t ty)))
+
+;; True when normalized type `ty` mentions a declared newtype anywhere.
+(def xae-t21n-ment-p (ty nts) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (has nts (str ty)))
+    ((pairp ty) (or (xae-t21n-ment-p (car ty) nts) (xae-t21n-ment-p (cdr ty) nts)))
+    (t nil)))
+
+;; Expands type aliases (plain and parameterized, at most 16 levels) inside raw type `ty`, so an alias of a newtype
+;; is recognized as that newtype.
+(def xae-t21n-unalias (ty smap (d i64))
+  (cond
+    ((fx> d 16) ty)
+    ((and (symbolp ty) (not (null ty)))
+     (let ((a (xae-lookup-alias (string-downcase (str ty)) smap)))
+       (if (and (vecp a) (not (pairp (at a 0)))) (xae-t21n-unalias (at a 1) smap (fx+ d 1)) ty)))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xae-proper-list-p ty))
+     (let ((a (xae-lookup-alias (string-downcase (str (car ty))) smap)))
+       (if (and (vecp a) (pairp (at a 0)) (fx= (xae-proper-list-len-loop (at a 0) 0) (xae-proper-list-len-loop (cdr ty) 0)))
+         (xae-t21n-unalias (xae-t15-subst-many (at a 1) (xae-t21n-zip (at a 0) (cdr ty) (map))) smap (fx+ d 1))
+         (cons (car ty) (xae-t21n-unalias-list (cdr ty) smap d nil)))))
+    (t ty)))
+
+;; Maps `xae-t21n-unalias` over a list of types.
+(def xae-t21n-unalias-list (xs smap (d i64) acc)
+  (if (not (pairp xs)) (reverse acc) (xae-t21n-unalias-list (cdr xs) smap d (cons (xae-t21n-unalias (car xs) smap d) acc))))
+
+;; Static type of expression `e` under `env` (normalized, aliases expanded, specialization substitution applied), or nil.
+(def xae-t21n-ty (e env cx)
+  (let ((ty (xae-t15-infer-raw-ty e env (at cx 0))))
+    (if (null ty) nil (xae-t21n-norm (xae-t21n-unalias (xae-t15-subst-many ty (at cx 4)) (at (at cx 0) 0) 0)))))
+
+;; Static types of a list of expressions.
+(def xae-t21n-tys (es env cx acc)
+  (if (not (pairp es)) (reverse acc) (xae-t21n-tys (cdr es) env cx (cons (xae-t21n-ty (car es) env cx) acc))))
+
+;; Declared parameter or binder type `texpr` as an environment entry (normalized, aliases expanded, substitution applied).
+(def xae-t21n-decl-ty (texpr cx)
+  (xae-t21n-norm (xae-t21n-unalias (xae-t15-subst-many texpr (at cx 4)) (at (at cx 0) 0) 0)))
+
+;; Newtype result of a `[mod/]make-<n>` or `<n>-with-<field>` helper call (`(<n> ...)` of its first operand for a
+;; generic newtype), or nil when `h` is no such helper.
+(def xae-t21n-helper-ty ((h str) args env ctx)
+  (let* ((smap (at ctx 0))
+         (mp (xae-split-mod-prefix h))
+         (mk (if (xae-str-pfx-p (cdr mp) "make-") (cat (car mp) (sub (cdr mp) 5 (len (cdr mp)))) "")))
+    (if (and (not (equal mk "")) (has smap (sym (cat "__nt_base:" mk))))
+      (if (pairp (at (get smap (sym (cat "__nt_base:" mk))) 0)) nil (sym mk))
+      (xae-t21n-with-ty h (string-find h "-with-" 0) args env ctx))))
+
+;; Tries each `-with-` split point of `h` from index `i` for a newtype updater `<n>-with-<field>`.
+(def xae-t21n-with-ty ((h str) (i i64) args env ctx)
+  (if (fx< i 0)
+    nil
+    (let* ((smap (at ctx 0))
+           (n (sub h 0 i))
+           (nb (get smap (sym (cat "__nt_base:" n)))))
+      (cond
+        ((and (not (null nb)) (equal (sub h (fx+ i 6) (len h)) (string-downcase (str (at nb 2)))))
+         (if (pairp (at nb 0))
+           (if (pairp args) (xae-t15-infer-raw-ty (car args) env ctx) nil)
+           (sym n)))
+        (t (xae-t21n-with-ty h (string-find h "-with-" (fx+ i 1)) args env ctx))))))
+
+;; Entry point from `xae-eval-program`: returns `#(forms default-bodies)`, the rewritten program (generated
+;; specializations first) and the map of pre-stamped inherited default method bodies (nil when nothing applies).
+(def xae-t21n-rewrite (forms smap)
+  (let ((nl (get-or smap '__nt_names nil)))
+    (if (not (and (pairp nl) (xae-has-trait-p forms)))
+      (vec forms nil)
+      (let* ((t15 (xae-t15-collect-prog-ctx forms smap))
+             (cx (vec t15 (xae-t21n-name-set nl (map)) (xae-t21n-gens (at t15 4) (map-keys (at t15 4)) (map))
+                      (xae-t21n-bimpls forms (map)) (map) (map)))
+             (out (xae-t21n-top-forms forms cx nil))
+             (dfl (xae-t21n-dflts forms cx (map)))
+             (roots (xae-t21n-scan (list out (xae-t21n-map-vals dfl (map-keys dfl) nil)) (map)))
+             (specs (xae-t21n-specs roots 1 cx (map) nil)))
+        (vec (append specs out) (if (fx= (len dfl) 0) nil dfl))))))
+
+;; Set of declared newtype names.
+(def xae-t21n-name-set (xs acc)
+  (if (not (pairp xs)) acc (xae-t21n-name-set (cdr xs) (put acc (car xs) t))))
+
+;; Values of map `m` for keys `ks`.
+(def xae-t21n-map-vals (m ks acc)
+  (if (not (pairp ks)) acc (xae-t21n-map-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Constrained generics (a constraint or `:where` clause) of the T15 signature map, by lowercase name.
+(def xae-t21n-gens (fsigs ks acc)
+  (if (not (pairp ks))
+    acc
+    (let ((sig (get fsigs (car ks))))
+      (xae-t21n-gens fsigs (cdr ks)
+        (if (and (pairp (at sig 1)) (or (pairp (at sig 6)) (pairp (at sig 4)))) (put acc (car ks) sig) acc)))))
+
+;; Ordered type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
+(def xae-t21n-cs-tps (cs acc)
+  (cond
+    ((not (pairp cs)) (reverse acc))
+    ((and (symbolp (car cs)) (not (null (car cs))) (equal (string-downcase (str (car cs))) ":where")) (reverse acc))
+    ((and (symbolp (car cs)) (not (null (car cs)))) (xae-t21n-cs-tps (cdr cs) (cons (string-downcase (str (car cs))) acc)))
+    ((and (pairp (car cs)) (symbolp (car (car cs))) (not (null (car (car cs)))))
+     (xae-t21n-cs-tps (cdr cs) (cons (string-downcase (str (car (car cs)))) acc)))
+    (t (xae-t21n-cs-tps (cdr cs) acc))))
+
+;; Indexes every top-level parameterized impl over one constructor target as `trait|ctor` ->
+;; `#(type-params targets items type-param-set constraints)`, `constraints` the raw `(a (b Ord) ...)` list.
+(def xae-t21n-bimpls (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (xae-unwrap-mod-top (car forms)))
+           (args (if (pairp f) (cdr f) nil))
+           (hdr (if (and (equal (xae-top-head f) "impl") (xae-t15-impl-par-form-p args)) (cadr args) nil))
+           (tg (if (and (pairp hdr) (pairp (cdr hdr)) (null (cddr hdr))) (cadr hdr) nil)))
+      (xae-t21n-bimpls (cdr forms)
+        (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp tg) (symbolp (car tg)) (not (null (car tg))))
+          (put acc (cat (string-downcase (str (car hdr))) "|" (string-downcase (str (car tg))))
+               (vec (xae-t21n-cs-tps (car args) nil) (list tg) (cddr args) (xae-mod-cs-tp-set (car args) (map)) (car args)))
+          acc)))))
+
+;; Rewrites every top-level form: definitions and impl methods under their typed parameters, expressions as is.
+(def xae-t21n-top-forms (forms cx acc)
+  (if (not (pairp forms)) (reverse acc) (xae-t21n-top-forms (cdr forms) cx (cons (xae-t21n-top (car forms) cx) acc))))
+
+;; Rewrites one top-level form; declarations other than definitions and impls are kept verbatim.
+(def xae-t21n-top (f cx)
+  (let ((h (xae-top-head f)))
+    (cond
+      ((xae-impl-def-head-p (if (pairp f) (car f) nil)) (xae-t21n-def f cx))
+      ((and (equal h "impl") (xae-proper-list-p f) (pairp (cdr f)))
+       (if (xae-t15-impl-par-form-p (cdr f))
+         (cons (car f) (cons (cadr f) (cons (nth 2 f) (xae-t21n-items (cdr (cddr f)) cx nil))))
+         (cons (car f) (cons (cadr f) (xae-t21n-items (cddr f) cx nil)))))
+      ((and (equal h "__xa_mod_top") (xae-proper-list-p f) (fx= (xae-proper-list-len-loop f 0) 3))
+       (list (car f) (cadr f) (xae-t21n-top (nth 2 f) cx)))
+      ((or (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "type") (equal h "trait")
+           (equal h "export") (equal h "extern-c") (equal h "export-c") (equal h "law") (equal h "bidi-law")
+           (equal h "verify-theorem") (xae-str-pfx-p h "__xa_"))
+       f)
+      (t (xae-t21n-ex f (map) cx)))))
+
+;; Rewrites the method definitions among an impl's items (associated-type bindings are kept).
+(def xae-t21n-items (items cx acc)
+  (if (not (pairp items))
+    (reverse acc)
+    (let ((it (car items)))
+      (xae-t21n-items (cdr items) cx
+        (cons (if (and (pairp it) (xae-impl-def-head-p (car it))) (xae-t21n-def it cx) it) acc)))))
+
+;; Rewrites one `(def name params [-> ret] ...)`: the body, effect clause and contracts are walked under the typed
+;; parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs), while the header,
+;; parameter list and return type stay verbatim.
+(def xae-t21n-def (f cx0)
+  (if (not (and (xae-proper-list-p f) (fx>= (xae-proper-list-len-loop f 0) 3)))
+    f
+    (let* ((cx (vec (at cx0 0) (at cx0 1) (at cx0 2) (at cx0 3) (at cx0 4)
+                    (if (pairp (cadr f)) (xae-t21n-open-tvs (cdr (cadr f)) (map)) (map))))
+           (ps (nth 2 f))
+           (env (xae-t21n-param-env ps (map) cx))
+           (after (cdr (cddr f))))
+      (cons (car f)
+        (cons (cadr f)
+          (cons ps
+            (if (and (xae-return-arrow-p after) (pairp (cdr after)))
+              (cons (car after) (cons (cadr after) (xae-t21n-exs (cddr after) env cx nil)))
+              (xae-t21n-exs after env cx nil))))))))
+
+;; Type variables of an unconstrained generic header's parameter list `(tp ...)` (effect parameters skipped) as a set
+;; of lowercase names; an empty map when any parameter carries a constraint or a `:where` clause follows (a constrained
+;; generic, whose variables its declared bounds cover). The compiler gives such a variable no trait bounds, so the
+;; static checks judge it as a type that implements nothing (xae-t21n-known-ty-p) and never specialize at it.
+(def xae-t21n-open-tvs (xs acc)
+  (cond
+    ((not (pairp xs)) acc)
+    ((not (and (symbolp (car xs)) (not (null (car xs))))) (map))
+    ((equal (string-downcase (str (car xs))) ":where") (map))
+    ((xae-sym-bang-p (car xs)) (xae-t21n-open-tvs (cdr xs) acc))
+    (t (xae-t21n-open-tvs (cdr xs) (put acc (string-downcase (str (car xs))) t)))))
+
+;; Extends `env` with a parameter list: `(x T)` binds the declared type, a bare name or `&rest` binder binds nil.
+(def xae-t21n-param-env (ps env cx)
+  (cond
+    ((and (symbolp ps) (not (null ps))) (put env (string-downcase (str ps)) nil))
+    ((not (pairp ps)) env)
+    (t
+     (let ((p (car ps)))
+       (xae-t21n-param-env (cdr ps)
+         (cond
+           ((and (pairp p) (symbolp (car p)) (not (null (car p))))
+            (put env (string-downcase (str (car p))) (if (pairp (cdr p)) (xae-t21n-decl-ty (cadr p) cx) nil)))
+           ((and (symbolp p) (not (null p)) (not (xae-rest-marker-p p))) (put env (string-downcase (str p)) nil))
+           (t env))
+         cx)))))
+
+;; Rewrites one expression (see T21A.6).
+(def xae-t21n-ex (e env cx)
+  (cond
+    ((not (and (pairp e) (xae-proper-list-p e))) e)
+    ((and (symbolp (car e)) (not (null (car e))))
+     (xae-t21n-form (string-downcase (str (car e))) e (cdr e) env cx))
+    (t (xae-t21n-exs e env cx nil))))
+
+;; Rewrites every expression of a list in order.
+(def xae-t21n-exs (es env cx acc)
+  (if (not (pairp es)) (reverse acc) (xae-t21n-exs (cdr es) env cx (cons (xae-t21n-ex (car es) env cx) acc))))
+
+;; Dispatches one symbol-headed form: binders extend or shadow the environment, a single-parameter trait call or a
+;; constrained generic call may be resolved, and every other form has its operands rewritten.
+(def xae-t21n-form ((h str) e args env cx)
+  (cond
+    ((or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit")) e)
+    ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+     (if (pairp args)
+       (bind (nb env2) (xae-t21n-let-bnds (car args) env env (equal h "let*") cx nil)
+         (cons (car e) (cons nb (xae-t21n-exs (cdr args) env2 cx nil))))
+       e))
+    ((or (equal h "bind") (equal h "mv-let"))
+     (if (and (pairp args) (pairp (cdr args)))
+       (cons (car e) (cons (car args) (cons (xae-t21n-ex (cadr args) env cx)
+                                            (xae-t21n-exs (cddr args) (xae-t21n-param-env (car args) env cx) cx nil))))
+       e))
+    ((equal h "lambda")
+     (if (pairp args)
+       (let ((env2 (xae-t21n-param-env (car args) env cx))
+             (after (cdr args)))
+         (cons (car e) (cons (car args)
+                             (if (and (xae-return-arrow-p after) (pairp (cdr after)))
+                               (cons (car after) (cons (cadr after) (xae-t21n-exs (cddr after) env2 cx nil)))
+                               (xae-t21n-exs after env2 cx nil)))))
+       e))
+    ((equal h "match")
+     (if (pairp args) (cons (car e) (cons (xae-t21n-ex (car args) env cx) (xae-t21n-cls (cdr args) env cx 'pat nil))) e))
+    ((equal h "recv-match") (cons (car e) (xae-t21n-cls args env cx 'pat nil)))
+    ((equal h "case")
+     (if (pairp args) (cons (car e) (cons (xae-t21n-ex (car args) env cx) (xae-t21n-cls (cdr args) env cx 'key nil))) e))
+    ((equal h "cond") (cons (car e) (xae-t21n-cls args env cx 'cond nil)))
+    ((or (equal h "if-some") (equal h "when-some")) (xae-t21n-some e args env cx))
+    ((or (equal h "if-match") (equal h "when-match"))
+     (if (and (pairp args) (pairp (cdr args)))
+       (let ((env2 (xae-t15-shadow-pat-vars (car args) env)))
+         (cons (car e) (cons (car args) (cons (xae-t21n-ex (cadr args) env cx)
+                                              (if (and (equal h "if-match") (pairp (cddr args)))
+                                                (cons (xae-t21n-ex (nth 2 args) env2 cx) (xae-t21n-exs (cdr (cddr args)) env cx nil))
+                                                (xae-t21n-exs (cddr args) env2 cx nil))))))
+       e))
+    ((equal h "->>")
+     (if (pairp args)
+       (cons (car e) (cons (xae-t21n-ex (car args) env cx) (xae-t21n-steps (cdr args) (xae-t21n-ty (car args) env cx) env cx nil)))
+       e))
+    ((equal h "pack-dyn") (xae-t21n-pack e args env cx))
+    ((has env h) (cons (car e) (xae-t21n-exs args env cx nil)))
+    ((xae-t21n-sp-method-p h cx) (xae-t21n-tcall e args env cx))
+    ((has (at cx 2) h) (xae-t21n-gcall h e args env cx))
+    (t (cons (car e) (xae-t21n-exs args env cx nil)))))
+
+;; Rewrites `let`/`let*`/`par-let` bindings, returning `(values bindings body-env)`; a typed binder takes its declared
+;; type and an untyped one the static type of its (unrewritten) initializer.
+(def xae-t21n-let-bnds (bnds outer cur (is-star bool) cx acc)
+  (if (not (pairp bnds))
+    (values (reverse acc) cur)
+    (let ((b (car bnds))
+          (renv (if is-star cur outer)))
+      (cond
+        ((and (pairp b) (pairp (cdr b)) (pairp (car b)) (symbolp (car (car b))) (not (null (car (car b)))))
+         (xae-t21n-let-bnds (cdr bnds) outer
+           (put cur (string-downcase (str (car (car b)))) (if (pairp (cdr (car b))) (xae-t21n-decl-ty (cadr (car b)) cx) nil))
+           is-star cx (cons (cons (car b) (xae-t21n-exs (cdr b) renv cx nil)) acc)))
+        ((and (pairp b) (pairp (cdr b)) (symbolp (car b)) (not (null (car b))))
+         (xae-t21n-let-bnds (cdr bnds) outer (put cur (string-downcase (str (car b))) (xae-t21n-ty (cadr b) renv cx))
+           is-star cx (cons (cons (car b) (xae-t21n-exs (cdr b) renv cx nil)) acc)))
+        ((and (pairp b) (symbolp (car b)) (not (null (car b))))
+         (xae-t21n-let-bnds (cdr bnds) outer (put cur (string-downcase (str (car b))) nil) is-star cx (cons b acc)))
+        ((and (symbolp b) (not (null b)))
+         (xae-t21n-let-bnds (cdr bnds) outer (put cur (string-downcase (str b)) nil) is-star cx (cons b acc)))
+        (t (xae-t21n-let-bnds (cdr bnds) outer cur is-star cx (cons b acc)))))))
+
+;; Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+;; (`'cond`: every element rewritten) clauses.
+(def xae-t21n-cls (cls env cx (mode sym) acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (xae-t21n-cls (cdr cls) env cx mode
+        (cons (cond
+                ((not (pairp cl)) cl)
+                ((eq mode 'cond) (xae-t21n-exs cl env cx nil))
+                ((eq mode 'key) (cons (car cl) (xae-t21n-exs (cdr cl) env cx nil)))
+                (t (cons (car cl) (xae-t21n-exs (cdr cl) (xae-t15-shadow-pat-vars (car cl) env) cx nil))))
+              acc)))))
+
+;; Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+(def xae-t21n-some (e args env cx)
+  (if (not (and (pairp args) (pairp (car args))))
+    (cons (car e) (xae-t21n-exs args env cx nil))
+    (let* ((spec (car args))
+           (single (and (symbolp (car spec)) (not (null (car spec)))))
+           (bs (if single (list spec) spec))
+           (nbs (xae-t21n-some-bnds bs env cx nil))
+           (env2 (xae-t21n-some-env bs env))
+           (nspec (if single (car nbs) nbs)))
+      (if (and (equal (string-downcase (str (car e))) "if-some") (pairp (cdr args)))
+        (cons (car e) (cons nspec (cons (xae-t21n-ex (cadr args) env2 cx) (xae-t21n-exs (cddr args) env cx nil))))
+        (cons (car e) (cons nspec (xae-t21n-exs (cdr args) env2 cx nil)))))))
+
+;; Rewrites the initializers of `if-some`/`when-some` binders.
+(def xae-t21n-some-bnds (bs env cx acc)
+  (if (not (pairp bs))
+    (reverse acc)
+    (let ((b (car bs)))
+      (xae-t21n-some-bnds (cdr bs) env cx
+        (cons (if (and (pairp b) (pairp (cdr b))) (cons (car b) (xae-t21n-exs (cdr b) env cx nil)) b) acc)))))
+
+;; Shadows the names `if-some`/`when-some` binders introduce.
+(def xae-t21n-some-env (bs env)
+  (if (not (pairp bs))
+    env
+    (xae-t21n-some-env (cdr bs)
+      (if (and (pairp (car bs)) (symbolp (car (car bs))) (not (null (car (car bs)))))
+        (put env (string-downcase (str (car (car bs)))) nil)
+        env))))
+
+;; True when `h` names a method of a declared single-parameter trait.
+(def xae-t21n-sp-method-p ((h str) cx) -> bool
+  (let* ((t15 (at cx 0))
+         (msig (get (at t15 3) h))
+         (tr (if (null msig) nil (get (at t15 1) (at msig 0)))))
+    (and (not (null tr)) (pairp (at tr 1)) (null (cdr (at tr 1))))))
+
+;; Index of the first parameter declared with the trait's own type variable `tp` (the dispatch receiver), or -1.
+(def xae-t21n-self-idx (ptys (tp str) (i i64)) -> i64
+  (cond
+    ((not (pairp ptys)) -1)
+    ((and (symbolp (car ptys)) (not (null (car ptys))) (equal (string-downcase (str (car ptys))) tp)) i)
+    (t (xae-t21n-self-idx (cdr ptys) tp (fx+ i 1)))))
+
+;; Rewrites a single-parameter trait call `(m arg ...)`: the receiver's static type picks the impl closure (or a
+;; parameterized-impl specialization) the compiler would call; an unresolved receiver keeps run-time dispatch.
+(def xae-t21n-tcall (e args env cx)
+  (let* ((t15 (at cx 0))
+         (msig (get (at t15 3) (string-downcase (str (car e)))))
+         (tnm (at msig 0))
+         (tp (string-downcase (str (car (at (get (at t15 1) tnm) 1)))))
+         (ptys (at msig 2))
+         (sargs (xae-t21n-exs args env cx nil))
+         (si (xae-t21n-self-idx ptys tp 0)))
+    (if (or (fx< si 0) (not (fx= (xae-proper-list-len-loop args 0) (xae-proper-list-len-loop ptys 0))))
+      (cons (car e) sargs)
+      (let ((hit (xae-t21n-disp tnm (at msig 1) (xae-t21n-ty (nth si args) env cx) cx)))
+        (cons (if (null hit) (car e) hit) sargs)))))
+
+;; True when trait `tnm` has a concrete (non-parameterized) impl registered under key `k`.
+(def xae-t21n-conc-impl-p ((tnm str) (k str) entries) -> bool
+  (cond
+    ((not (pairp entries)) nil)
+    ((and (equal (at (car entries) 0) k) (not (at (car entries) 2))) t)
+    (t (xae-t21n-conc-impl-p tnm k (cdr entries)))))
+
+;; Callee symbol of trait method `m` of `tnm` at static receiver type `d`: the newtype's impl closure (a missing impl
+;; is the compiler's type error), a parameterized impl of a generic newtype, a specialization of a parameterized impl
+;; whose binding mentions a newtype, or nil to keep run-time dispatch. A structured `d` that mentions a newtype is first
+;; checked as the compiler checks the call (xae-t21n-chk-call), since the erased value can no longer show its elements.
+(def xae-t21n-disp ((tnm str) (m str) d cx)
+  (cond
+    ((and (symbolp d) (not (null d)) (has (at cx 1) (str d)))
+     (if (xae-t21n-conc-impl-p tnm (str d) (get-or (at (at cx 0) 2) tnm nil))
+       (xae-impl-fn-sym tnm (str d) m)
+       (xae-raise (cat "Type error: type " (str d) " does not implement trait " tnm " (calling trait method " m ")"))))
+    ((and (pairp d) (symbolp (car d)) (not (null (car d))))
+     (let* ((hn (str (car d)))
+            (bi (get (at cx 3) (cat tnm "|" hn)))
+            (_ck (if (xae-t21n-chk-p d tnm cx) (xae-t21n-chk-call tnm d cx) t)))
+       (if (null bi)
+         nil
+         (bind (ok b) (xae-t21n-tg-bind bi d cx)
+           (let ((bl (xae-t21n-binds-list (at bi 0) b nil)))
+             (cond
+               ((or (not ok) (null bl)) nil)
+               ((and (xae-t21n-ment-p bl (at cx 1)) (not (null (xae-t21n-bdef bi tnm m cx))))
+                (sym (xae-t21n-spec-name "b" (cat tnm " " hn " " m) bl)))
+               ((has (at cx 1) hn) (xae-impl-fn-sym tnm hn m))
+               (t nil)))))))
+    (t nil)))
+
+;; True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions a declared
+;; newtype (erased at run time, so a run-time element check cannot see it), has a shape the checks judge
+;; (xae-t21n-known-ty-p) and is no `dyn` type (a call on one dispatches through its vtable).
+(def xae-t21n-chk-p (d (tn str) cx) -> bool
+  (and (not (null d)) (xae-t21n-ment-p d (at cx 1)) (xae-t21n-known-ty-p d tn cx)
+       (not (and (pairp d) (eq (car d) 'dyn)))))
+
+;; True when normalized type `ty` is one the static checks for trait `tn` judge as the compiler does: every constructor
+;; application `(ctor arg ...)` (Alien has no higher-kinded type variables, so `fn`, option, tuple, record, `dyn` and
+;; `future` types are concrete too), a declared newtype, primitive, struct or data name, a type with an impl of `tn` at
+;; its key, a built-in type name (xae-t21n-builtin-ty-p), or a type variable of the enclosing unconstrained generic.
+;; Only nil (unknown) and the type variables of a constrained generic or impl (covered by their declared bounds) are
+;; left to run-time dispatch.
+(def xae-t21n-known-ty-p (ty (tn str) cx) -> bool
+  (cond
+    ((pairp ty) (and (symbolp (car ty)) (not (null (car ty))) (xae-proper-list-p ty)))
+    ((and (symbolp ty) (not (null ty)))
+     (let ((h (str ty)))
+       (or (has (at cx 1) h) (xae-impl-target-ok-p h (at (at cx 0) 0))
+           (xae-t21n-conc-impl-p tn h (get-or (at (at cx 0) 2) tn nil)) (xae-t21n-builtin-ty-p h) (has (at cx 5) h))))
+    (t nil)))
+
+;; True for a bare built-in type name, including the compiler's `| dyn:<trait>|` nominal. None is an impl target (an
+;; impl targets a primitive, struct or data name), so such a type implements no trait, as in the compiler.
+(def xae-t21n-builtin-ty-p ((h str)) -> bool
+  (or (xae-str-pfx-p h " dyn:") (xae-str-pfx-p h "__struct_ dyn:")
+      (not (null (member h '("any" "list" "vec" "pvec" "map" "pair" "fn" "function" "tuple" "record" "future" "chan"
+                             "ref" "pid" "slice" "strbuf" "bytes" "i64-vec" "f64-vec" "i32-vec" "f32-vec" "u8-vec"))))))
+
+;; True when normalized type `ty` has an impl of trait `tn` as the compiler's `xa-tr-has-impl-p` resolves one: a
+;; concrete impl at its key, or the parameterized impl of its constructor whose every constraint holds at the types its
+;; target binds (xae-t21n-cs-ok-p, one level deeper); past the compiler's depth cap (16) it has none, and neither has a
+;; type variable of the enclosing unconstrained generic. A type the static pass cannot judge (xae-t21n-known-ty-p)
+;; passes and is left to run-time dispatch.
+(def xae-t21n-impl-ok-p ((tn str) ty cx (d i64)) -> bool
+  (let ((ents (get-or (at (at cx 0) 2) tn nil)))
+    (cond
+      ((fx> d 16) nil)
+      ((not (xae-t21n-known-ty-p ty tn cx)) t)
+      ((symbolp ty) (and (not (has (at cx 5) (str ty))) (xae-t21n-conc-impl-p tn (str ty) ents)))
+      ((xae-t21n-conc-impl-p tn (str (car ty)) ents) t)
+      (t
+       (let ((bi (get (at cx 3) (cat tn "|" (str (car ty))))))
+         (and (not (null bi))
+              (bind (ok bm) (xae-t21n-tg-bind bi ty cx)
+                (and ok (xae-t21n-cs-ok-p (at bi 4) bm cx (fx+ d 1) nil)))))))))
+
+;; Binding of the type parameters of parameterized impl `bi` at normalized type `ty`, as the compiler's
+;; `xa-tr-has-pimpl-p` zips a target `(ctor p ...)` of distinct parameters with the type's arguments, so a parameter at
+;; an `any` argument binds `any` (the pattern matcher leaves it unbound, which would skip its constraints). Any other
+;; target shape goes through the pattern matcher. Returns `(values ok binding)`.
+(def xae-t21n-tg-bind (bi ty cx)
+  (let ((tg (car (at bi 1))))
+    (if (and (pairp tg) (xae-proper-list-p ty) (xae-t21n-dist-tps-p (cdr tg) (at bi 3) (map))
+             (fx= (xae-proper-list-len-loop (cdr tg) 0) (xae-proper-list-len-loop (cdr ty) 0)))
+      (values t (xae-t21n-zip (cdr tg) (cdr ty) (map)))
+      (xae-t15-match-ty-list (at bi 1) (list ty) (at bi 3) (at (at cx 0) 0) (map)))))
+
+;; True when `xs` is a proper list of distinct type parameters of `tpset` (`seen` those already met).
+(def xae-t21n-dist-tps-p (xs tpset seen) -> bool
+  (cond
+    ((null xs) t)
+    ((not (and (pairp xs) (symbolp (car xs)) (not (null (car xs))))) nil)
+    (t
+     (let ((s (string-downcase (str (car xs)))))
+       (and (has tpset s) (not (has seen s)) (xae-t21n-dist-tps-p (cdr xs) tpset (put seen s t)))))))
+
+;; True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm` (type-parameter
+;; name to normalized type) at depth `d` (xae-t21n-impl-ok-p): each inline `(tp Trait ...)` and, after `:where`, each
+;; constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
+;; constraints are left to the impl's own checks). With `raise-p` a failing trait raises the compiler's element
+;; diagnostic (xae-t21n-no-impl) instead.
+(def xae-t21n-cs-ok-p (cs bm cx (d i64) (raise-p bool)) -> bool
+  (cond
+    ((not (pairp cs)) t)
+    ((and (symbolp (car cs)) (not (null (car cs))) (equal (string-downcase (str (car cs))) ":where"))
+     (xae-t21n-wcs-ok-p (cdr cs) bm cx d raise-p))
+    ((and (pairp (car cs)) (symbolp (car (car cs))) (not (null (car (car cs)))))
+     (and (xae-t21n-trs-ok-p (cdr (car cs)) (get-or bm (string-downcase (str (car (car cs)))) nil) cx d raise-p)
+          (xae-t21n-cs-ok-p (cdr cs) bm cx d raise-p)))
+    (t (xae-t21n-cs-ok-p (cdr cs) bm cx d raise-p))))
+
+;; xae-t21n-cs-ok-p over the constraints `ws` of a `:where` tail.
+(def xae-t21n-wcs-ok-p (ws bm cx (d i64) (raise-p bool)) -> bool
+  (if (not (pairp ws))
+    t
+    (let* ((w (car ws))
+           (ta (if (and (pairp w) (xae-proper-list-p w) (symbolp (car w)) (not (null (car w))) (not (equal (str (car w)) "=")))
+                 (xae-t18b-strip-eff-args (cdr w))
+                 nil)))
+      (and (or (not (and (pairp ta) (null (cdr ta))))
+               (xae-t21n-trs-ok-p (list (car w)) (xae-t21n-norm (xae-t15-subst-many (car ta) bm)) cx d raise-p))
+           (xae-t21n-wcs-ok-p (cdr ws) bm cx d raise-p)))))
+
+;; True when every trait named in `trs` (symbols or lowercase strings; effect names skipped) has an impl at bound type
+;; `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element diagnostic.
+(def xae-t21n-trs-ok-p (trs bt cx (d i64) (raise-p bool)) -> bool
+  (if (not (pairp trs))
+    t
+    (let ((tn (cond
+                ((stringp (car trs)) (car trs))
+                ((and (symbolp (car trs)) (not (null (car trs))) (not (xae-sym-bang-p (car trs))))
+                 (string-downcase (str (car trs))))
+                (t ""))))
+      (cond
+        ((or (equal tn "") (xae-str-pfx-p tn "!") (xae-t21n-impl-ok-p tn bt cx d)) (xae-t21n-trs-ok-p (cdr trs) bt cx d raise-p))
+        (raise-p (xae-t21n-no-impl bt tn))
+        (t nil)))))
+
+;; Raises the compiler's diagnostic for type `ty` lacking an impl of trait `tn`, spelled as the compiler shows it: a
+;; type name as itself, any other type as its s-expression, each plain `(dyn T)` as the nominal `| dyn:t|`.
+(def xae-t21n-no-impl (ty (tn str)) -> bool
+  (let ((dt (xae-t21n-disp-ty ty)))
+    (xae-raise (cat "Type error: type " (string-downcase (if (symbolp dt) (str dt) (xae-format-sexp dt)))
+                    " does not implement trait " tn))))
+
+;; Normalized type `ty` with each `(dyn T)` of a plain trait name `T` replaced by the compiler's nominal `| dyn:t|`.
+(def xae-t21n-disp-ty (ty)
+  (cond
+    ((and (pairp ty) (eq (car ty) 'dyn) (pairp (cdr ty)) (null (cddr ty)) (symbolp (cadr ty)) (not (null (cadr ty))))
+     (sym (cat " dyn:" (xae-t18b-dyn-nom (str (cadr ty))))))
+    ((pairp ty) (cons (xae-t21n-disp-ty (car ty)) (xae-t21n-disp-ty (cdr ty))))
+    (t ty)))
+
+;; Checks a call of a method of trait `tn` at static receiver type `d` = `(ctor arg ...)` as the compiler's
+;; `xa-tr-rw-bmethod` does: a concrete impl over the constructor needs nothing more; else the constructor's
+;; parameterized impl must match `d`, every constraint must hold at the types its target binds (the diagnostic names the
+;; element type), and every supertrait of `tn` must have an impl at `d` (`xa-tr-chk-conc-supers`). Raises the
+;; compiler's type error.
+(def xae-t21n-chk-call ((tn str) d cx) -> bool
+  (let ((hn (str (car d))))
+    (if (xae-t21n-conc-impl-p tn hn (get-or (at (at cx 0) 2) tn nil))
+      t
+      (let ((bi (get (at cx 3) (cat tn "|" hn))))
+        (if (null bi)
+          (xae-t21n-no-impl d tn)
+          (bind (ok bm) (xae-t21n-tg-bind bi d cx)
+            (if (not ok)
+              (xae-t21n-no-impl d tn)
+              (and (xae-t21n-cs-ok-p (at bi 4) bm cx 0 t) (xae-t21n-sups-ok-p (xae-t21n-all-sups tn cx) d tn cx)))))))))
+
+;; Requires an impl at `d` of every supertrait in `ss` of trait `tn`, raising the compiler's supertrait diagnostic.
+(def xae-t21n-sups-ok-p (ss d (tn str) cx) -> bool
+  (cond
+    ((not (pairp ss)) t)
+    ((xae-t21n-impl-ok-p (car ss) d cx 0) (xae-t21n-sups-ok-p (cdr ss) d tn cx))
+    (t (xae-raise (cat "Type error: type " (string-downcase (xae-format-sexp d)) " must implement supertrait " (car ss)
+                       " required by " tn)))))
+
+;; Every supertrait of trait `tn`, transitively and once each (`tn` excluded), by lowercase name.
+(def xae-t21n-all-sups ((tn str) cx)
+  (xae-t21n-sups-walk (xae-t21n-sup-list tn cx) cx (put (map) tn t) nil))
+
+;; Lowercase names of the direct supertraits of trait `tn` (nil for an unknown trait).
+(def xae-t21n-sup-list ((tn str) cx)
+  (let ((tr (get (at (at cx 0) 1) tn))) (if (null tr) nil (xae-t21n-sup-names (at tr 3) nil))))
+
+;; Breadth-first walk of supertrait work list `wl` (`vis` the traits seen), accumulating each new trait in `acc`.
+(def xae-t21n-sups-walk (wl cx vis acc)
+  (cond
+    ((not (pairp wl)) (reverse acc))
+    ((has vis (car wl)) (xae-t21n-sups-walk (cdr wl) cx vis acc))
+    (t (xae-t21n-sups-walk (append (cdr wl) (xae-t21n-sup-list (car wl) cx)) cx (put vis (car wl) t) (cons (car wl) acc)))))
+
+;; Checks a `pack-dyn` for trait `tn` at static type `d` as compiled code does: `d` must have an impl of `tn`
+;; (xae-t21n-impl-ok-p, the compiler's `xa-trmp-has-impl-p`), and a structured `d` must pass the call check of `tn` and
+;; of every supertrait (xae-t21n-chk-call), whose methods its vtable slots instantiate at `d`.
+(def xae-t21n-chk-pack ((tn str) d cx) -> bool
+  (cond
+    ((not (xae-t21n-impl-ok-p tn d cx 0)) (xae-t21n-no-impl d tn))
+    ((pairp d) (xae-t21n-chk-calls (cons tn (xae-t21n-all-sups tn cx)) d cx))
+    (t t)))
+
+;; xae-t21n-chk-call of each trait of `trs` at `d`.
+(def xae-t21n-chk-calls (trs d cx) -> bool
+  (if (not (pairp trs)) t (and (xae-t21n-chk-call (car trs) d cx) (xae-t21n-chk-calls (cdr trs) d cx))))
+
+;; Rejects a `pack-dyn` (dyn spec `sp`) whose receiver `d` mentions a type variable of the enclosing unconstrained
+;; generic with the compiler's diagnostic (`xa-trdyn-bad-recv-p`), unless it may pack through the one generic instance
+;; of blanket impls (`xa-trdyn-erasable-p`): a constructor application whose constructor has, for the trait and every
+;; supertrait, a parameterized impl that constrains no element, and a spec with no associated-type binding.
+(def xae-t21n-chk-open-pack (sp d cx) -> bool
+  (if (or (not (xae-t21n-open-p d (at cx 5)))
+          (and (null (at sp 2)) (pairp d)
+               (xae-t21n-free-impls-p (cons (at sp 0) (xae-t21n-all-sups (at sp 0) cx)) (str (car d)) cx)))
+    t
+    (xae-raise (cat "Type error: pack-dyn needs a statically known receiver type for trait " (at sp 0)
+                    "; annotate the operand"))))
+
+;; True when each trait of `trs` has a parameterized impl over constructor `hn` that constrains no element.
+(def xae-t21n-free-impls-p (trs (hn str) cx) -> bool
+  (or (not (pairp trs))
+      (let ((bi (get (at cx 3) (cat (car trs) "|" hn))))
+        (and (not (null bi)) (xae-t21n-cs-free-p (at bi 4)) (xae-t21n-free-impls-p (cdr trs) hn cx)))))
+
+;; True when a parameterized impl's raw constraint list `cs` names no trait or effect: bare type parameters (or `(tp)`)
+;; and no `:where` constraint.
+(def xae-t21n-cs-free-p (cs) -> bool
+  (cond
+    ((not (pairp cs)) t)
+    ((and (symbolp (car cs)) (not (null (car cs))) (equal (string-downcase (str (car cs))) ":where"))
+     (not (pairp (cdr cs))))
+    ((or (symbolp (car cs)) (and (pairp (car cs)) (null (cdr (car cs))))) (xae-t21n-cs-free-p (cdr cs)))
+    (t nil)))
+
+;; True when normalized type `ty` mentions a name of set `tvs` (a type variable of the enclosing unconstrained generic).
+(def xae-t21n-open-p (ty tvs) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (has tvs (str ty)))
+    ((pairp ty) (or (xae-t21n-open-p (car ty) tvs) (xae-t21n-open-p (cdr ty) tvs)))
+    (t nil)))
+
+;; Bound types of type parameters `tps` (in order) from binding map `b`, or nil when one is unbound.
+(def xae-t21n-binds-list (tps b acc)
+  (cond
+    ((not (pairp tps)) (reverse acc))
+    ((has b (car tps)) (xae-t21n-binds-list (cdr tps) b (cons (xae-t21n-norm (get b (car tps))) acc)))
+    (t nil)))
+
+;; Template of method `m` of parameterized impl `bi` of trait `tnm`: the impl's own clause, else the trait's default
+;; with the trait's type variable bound to the impl target (the clause the impl inherits), or nil.
+(def xae-t21n-bdef (bi (tnm str) (m str) cx)
+  (let ((own (xae-t21n-item-def (at bi 2) m)))
+    (if (not (null own))
+      own
+      (let* ((tr (get (at (at cx 0) 1) tnm))
+             (d (if (null tr) nil (xae-t21n-item-def (at tr 4) m))))
+        (if (or (null d) (not (pairp (cddr d))))
+          nil
+          (let* ((tp (string-downcase (str (car (at tr 1)))))
+                 (tg (car (at bi 1)))
+                 (after (cdr (cddr d))))
+            (cons (car d)
+              (cons (cadr d)
+                (cons (xae-subst-param-types (nth 2 d) tp tg nil)
+                  (if (and (xae-return-arrow-p after) (pairp (cdr after)))
+                    (cons (car after) (cons (xae-subst-tparam (cadr after) tp tg) (cddr after)))
+                    after))))))))))
+
+;; The `(def m ...)` method item of an impl named `m` (by base name), or nil.
+(def xae-t21n-item-def (items (m str))
+  (cond
+    ((not (pairp items)) nil)
+    ((let ((it (car items)))
+       (and (pairp it) (xae-impl-def-head-p (car it)) (pairp (cdr it)) (symbolp (cadr it)) (not (null (cadr it)))
+            (equal (xae-base-name (string-downcase (str (cadr it)))) (xae-base-name m))))
+     (car items))
+    (t (xae-t21n-item-def (cdr items) m))))
+
+;; Rewrites a call of constrained generic `h`: a type-parameter binding that mentions a newtype selects a
+;; specialization whose body resolves trait calls at those types, as the compiler's monomorphizer does.
+(def xae-t21n-gcall ((h str) e args env cx)
+  (let* ((sargs (xae-t21n-exs args env cx nil))
+         (g (xae-t21n-gspec h (xae-t21n-tys args env cx nil) cx)))
+    (cons (if (null g) (car e) g) sargs)))
+
+;; Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
+;; give mentions a newtype (nil otherwise, or when the argument count differs from the signature). Such a binding is
+;; first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation.
+(def xae-t21n-gspec ((h str) atys cx)
+  (let* ((sig (get (at cx 2) h))
+         (tps (at sig 1))
+         (ptys (at sig 2)))
+    (if (not (fx= (xae-proper-list-len-loop atys 0) (xae-proper-list-len-loop ptys 0)))
+      nil
+      (bind (ok b) (xae-t15-match-ty-list ptys atys (xae-tparam-set tps (map)) (at (at cx 0) 0) (map))
+        (let ((bl (if ok (xae-t21n-binds-list tps b nil) nil)))
+          (if (and (not (null bl)) (xae-t21n-ment-p bl (at cx 1)))
+            (progn
+              (xae-t21n-gen-cs-chk (at sig 6) (at sig 4) b cx)
+              (sym (xae-t21n-spec-name "g" h bl)))
+            nil))))))
+
+;; Checks a constrained generic's constraints at binding `b` (type-parameter name to normalized type) as the compiler's
+;; `xa-tr-chk-impls` does: every trait of each `(tp trait ...)` entry of `cns` (inline and unary `:where` constraints,
+;; lowercase), then each other `:where` trait constraint on one type in `wcons` with the binding substituted, raising
+;; the compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p).
+(def xae-t21n-gen-cs-chk (cns wcons b cx) -> bool
+  (cond
+    ((pairp cns)
+     (and (or (not (pairp (car cns))) (xae-t21n-trs-ok-p (cdr (car cns)) (get-or b (str (car (car cns))) nil) cx 0 t))
+          (xae-t21n-gen-cs-chk (cdr cns) wcons b cx)))
+    ((not (pairp wcons)) t)
+    ((let ((w (car wcons)))
+       (and (vecp w) (eq (at w 0) 'trait) (pairp (xae-t18b-strip-eff-args (at w 2))) (null (cdr (xae-t18b-strip-eff-args (at w 2))))))
+     (and (xae-t21n-trs-ok-p (list (at (car wcons) 1))
+            (xae-t21n-norm (xae-t15-subst-many (car (xae-t18b-strip-eff-args (at (car wcons) 2))) b)) cx 0 t)
+          (xae-t21n-gen-cs-chk nil (cdr wcons) b cx)))
+    (t (xae-t21n-gen-cs-chk nil (cdr wcons) b cx))))
+
+;; Rewrites `(pack-dyn spec expr)`: a newtype operand with its own impl (or a generic newtype's parameterized impl)
+;; gets the unforgeable impl-key marker, so its vtable is built from that impl instead of the base type's. An operand
+;; whose parameterized impl binds a newtype (`(Box UserId)`, `(list UserId)`) instead gets the marker list
+;; `(key-marker spec ...)` of the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's
+;; monomorphized vtable does. An operand type that mentions a newtype is checked first as the compiler checks the
+;; pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically verified instantiation.
+(def xae-t21n-pack (e args env cx)
+  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+    (cons (car e) (xae-t21n-exs args env cx nil))
+    (let* ((sx (xae-t21n-ex (cadr args) env cx))
+           (sp (xae-t18b-try-parse-dyn-spec (car args)))
+           (d (if (null sp) nil (xae-t21n-ty (cadr args) env cx)))
+           (_ck (if (and (not (null sp)) (xae-t21n-chk-p d (at sp 0) cx))
+                  (and (xae-t21n-chk-open-pack sp d cx) (xae-t21n-chk-pack (at sp 0) d cx))
+                  t))
+           (k (if (null sp) "" (xae-t21n-pack-key (at sp 0) d cx)))
+           (ss (if (and (equal k "") (not (null sp)) (pairp d)) (xae-t21n-pack-specs (at sp 0) d cx) nil)))
+      (cond
+        ((not (equal k "")) (list (car e) (car args) sx (sym (cat (xae-t21n-key-pfx) k))))
+        ((pairp ss) (list (car e) (car args) sx (cons (sym (cat (xae-t21n-key-pfx) (str (car d)))) ss)))
+        (t (list (car e) (car args) sx))))))
+
+;; Impl key a `pack-dyn` of static type `d` must use for trait `tnm`, or "" to keep run-time resolution.
+(def xae-t21n-pack-key ((tnm str) d cx) -> str
+  (cond
+    ((and (symbolp d) (not (null d)) (has (at cx 1) (str d))
+          (xae-t21n-conc-impl-p tnm (str d) (get-or (at (at cx 0) 2) tnm nil)))
+     (str d))
+    ((and (pairp d) (symbolp (car d)) (not (null (car d))) (has (at cx 1) (str (car d)))
+          (has (at cx 3) (cat tnm "|" (str (car d)))) (not (xae-t21n-ment-p (cdr d) (at cx 1))))
+     (str (car d)))
+    (t "")))
+
+;; Specializations the vtable of a `pack-dyn` at static type `d` = `(ctor arg ...)` calls: for trait `tnm` and each of
+;; its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions a newtype, one per method
+;; with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps run-time resolution.
+(def xae-t21n-pack-specs ((tnm str) d cx)
+  (if (not (and (symbolp (car d)) (not (null (car d)))))
+    nil
+    (xae-t21n-pack-tr-specs (list tnm) d cx (map) nil)))
+
+;; Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
+;; A trait's binding `bl` emits them only when closed, mentioning no type variable of the enclosing unconstrained
+;; generic, or when its impl constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a
+;; specialized slot, so every one must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+(def xae-t21n-pack-tr-specs (trs d cx vis acc)
+  (cond
+    ((not (pairp trs)) (reverse acc))
+    ((has vis (car trs)) (xae-t21n-pack-tr-specs (cdr trs) d cx vis acc))
+    (t
+     (let* ((tn (car trs))
+            (tr (get (at (at cx 0) 1) tn))
+            (hn (str (car d)))
+            (bi (get (at cx 3) (cat tn "|" hn)))
+            (bl (if (null bi)
+                  nil
+                  (bind (ok b) (xae-t15-match-ty-list (at bi 1) (list d) (at bi 3) (at (at cx 0) 0) (map))
+                    (if ok (xae-t21n-binds-list (at bi 0) b nil) nil)))))
+       (xae-t21n-pack-tr-specs (append (if (null tr) nil (xae-t21n-sup-names (at tr 3) nil)) (cdr trs)) d cx (put vis tn t)
+         (if (and (not (null tr)) (not (null bl)) (xae-t21n-ment-p bl (at cx 1))
+                  (or (not (xae-t21n-open-p bl (at cx 5))) (xae-t21n-cs-free-p (at bi 4)))
+                  (xae-t21n-pack-cs-ok-p (at bi 4) (xae-t21n-zip (at bi 0) bl (map)) cx))
+           (xae-t21n-pack-m-specs (at tr 2) bi tn hn bl cx acc)
+           acc))))))
+
+;; True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm`: the inline
+;; `(tp Trait ...)` entries and the `:where` constraints, each bound type checked to any depth (newtype or not,
+;; structured ones through their own parameterized impls, xae-t21n-cs-ok-p); a failing one raises the compiler's
+;; diagnostic (as the compiler rejects the instantiation).
+(def xae-t21n-pack-cs-ok-p (cs bm cx) -> bool
+  (xae-t21n-cs-ok-p cs bm cx 0 t))
+
+;; Lowercase trait names of raw `(Super a)` supertrait entries.
+(def xae-t21n-sup-names (es acc)
+  (cond
+    ((not (pairp es)) (reverse acc))
+    ((and (pairp (car es)) (symbolp (car (car es))) (not (null (car (car es)))))
+     (xae-t21n-sup-names (cdr es) (cons (string-downcase (str (car (car es)))) acc)))
+    (t (xae-t21n-sup-names (cdr es) acc))))
+
+;; Specialization symbols, at binding `bl`, of the methods `ms` (T15 `#(name ptys ret)` descriptors) of trait `tn`
+;; that parameterized impl `bi` over constructor `hn` defines or inherits.
+(def xae-t21n-pack-m-specs (ms bi (tn str) (hn str) bl cx acc)
+  (if (not (pairp ms))
+    acc
+    (xae-t21n-pack-m-specs (cdr ms) bi tn hn bl cx
+      (if (null (xae-t21n-bdef bi tn (at (car ms) 0) cx))
+        acc
+        (cons (sym (xae-t21n-spec-name "b" (cat tn " " hn " " (at (car ms) 0)) bl)) acc)))))
+
+;; Unforgeable local `xae-t21n-step-ty` binds the value a `->>` pipeline threads into a step.
+(def xae-t21n-thr-name () -> str "__xae_b_t21n_thr")
+
+;; Rewrites the steps of a `->>` pipeline whose prior value has static type `ct`: a trait-method step receiving it
+;; resolves like a direct call, a constrained-generic step instantiated at a newtype becomes its specialization
+;; (xae-t21n-gspec), and the step's result type (a trait method's declared result, else xae-t21n-step-ty) feeds the
+;; next step.
+(def xae-t21n-steps (steps ct env cx acc)
+  (if (not (pairp steps))
+    (reverse acc)
+    (let* ((s (car steps))
+           (hd (cond ((and (symbolp s) (not (null s))) s)
+                     ((and (pairp s) (xae-proper-list-p s) (symbolp (car s)) (not (null (car s)))) (car s))
+                     (t nil)))
+           (h (if (null hd) "" (string-downcase (str hd))))
+           (sargs0 (if (pairp s) (cdr s) nil))
+           (sargs (if (pairp s) (xae-t21n-exs sargs0 env cx nil) nil))
+           (glob (and (not (equal h "")) (not (has env h))))
+           (tc (if (and glob (xae-t21n-sp-method-p h cx)) (xae-t21n-step-call h sargs0 ct env cx) nil))
+           (gs (if (and glob (null tc) (has (at cx 2) h))
+                 (xae-t21n-gspec h (append (xae-t21n-tys sargs0 env cx nil) (list ct)) cx)
+                 nil))
+           (callee (if (null tc) gs (car tc))))
+      (xae-t21n-steps (cdr steps) (if (null tc) (xae-t21n-step-ty s ct env cx) (cdr tc)) env cx
+        (cons (cond
+                ((not (null callee)) (if (pairp s) (cons callee sargs) callee))
+                ((pairp s) (if (null hd) (xae-t21n-exs s env cx nil) (cons hd sargs)))
+                (t s))
+              acc)))))
+
+;; Static type of the `->>` step `s` (a function symbol or a call form) applied to a threaded value of type `ct`: the
+;; step call with that value appended as its last operand, typed with the value bound to an unforgeable local.
+(def xae-t21n-step-ty (s ct env cx)
+  (let ((v (sym (xae-t21n-thr-name)))
+        (env2 (put env (xae-t21n-thr-name) ct)))
+    (cond
+      ((and (symbolp s) (not (null s))) (xae-t21n-ty (list s v) env2 cx))
+      ((and (pairp s) (xae-proper-list-p s) (symbolp (car s)) (not (null (car s)))) (xae-t21n-ty (append s (list v)) env2 cx))
+      (t nil))))
+
+;; Resolution of one trait-method `->>` step `(m a ...)` threaded with a value of type `ct`: `(callee-or-nil . result-type)`.
+(def xae-t21n-step-call ((h str) sargs0 ct env cx)
+  (let* ((t15 (at cx 0))
+         (msig (get (at t15 3) h))
+         (tnm (at msig 0))
+         (tp (string-downcase (str (car (at (get (at t15 1) tnm) 1)))))
+         (ptys (at msig 2))
+         (k (xae-proper-list-len-loop sargs0 0))
+         (si (xae-t21n-self-idx ptys tp 0)))
+    (if (or (fx< si 0) (not (fx= (fx+ k 1) (xae-proper-list-len-loop ptys 0))))
+      (cons nil nil)
+      (let ((d (if (fx= si k) ct (xae-t21n-ty (nth si sargs0) env cx))))
+        (cons (xae-t21n-disp tnm (at msig 1) d cx)
+              (if (or (null d) (null (at msig 3))) nil (xae-t21n-norm (xae-t15-subst-many (at msig 3) (put (map) tp d)))))))))
+
+;; Unforgeable name of the specialization of template `id` at type binding `bl` (kind "g": constrained generic `id`;
+;; kind "b": the method `"<trait> <ctor> <method>"` of a parameterized impl). The template name is length-prefixed
+;; and the binding printed last, so `xae-t21n-spec-parse` recovers all three.
+(def xae-t21n-spec-name ((kind str) (id str) bl) -> str
+  (cat (xae-t21n-spec-pfx) kind ":" (str (len id)) ":" id ":" (xae-format-sexp bl)))
+
+;; Parses a specialization name into `#(kind id binding)`.
+(def xae-t21n-spec-parse ((s str))
+  (let* ((p (len (xae-t21n-spec-pfx)))
+         (c (string-find s ":" (fx+ p 2)))
+         (n (int (sub s (fx+ p 2) c)))
+         (b (fx+ (fx+ c 1) n)))
+    (vec (sub s p (fx+ p 1)) (sub s (fx+ c 1) b) (car (parse-lisp (sub s (fx+ b 1) (len s)))))))
+
+;; Collects into set `acc` every specialization name referenced in the work list `stk` of form trees.
+(def xae-t21n-scan (stk acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp x) (xae-t21n-scan (cons (car x) (cons (cdr x) rem)) acc))
+        ((and (symbolp x) (not (null x)) (xae-str-pfx-p (str x) (xae-t21n-spec-pfx))) (xae-t21n-scan rem (put acc (str x) t)))
+        (t (xae-t21n-scan rem acc))))))
+
+;; Names of `ks` not yet in `done`.
+(def xae-t21n-new-keys (ks done acc)
+  (cond
+    ((not (pairp ks)) (reverse acc))
+    ((has done (car ks)) (xae-t21n-new-keys (cdr ks) done acc))
+    (t (xae-t21n-new-keys (cdr ks) done (cons (car ks) acc)))))
+
+;; Generates, round by round, every specialization reachable from the names in set `todo`; a chain deeper than the
+;; compiler's monomorphization cap (16) fails with its diagnostic.
+(def xae-t21n-specs (todo (d i64) cx done acc)
+  (let ((ks (xae-t21n-new-keys (map-keys todo) done nil)))
+    (cond
+      ((not (pairp ks)) (reverse acc))
+      ((fx> d 16)
+       (xae-raise (cat "Type error: trait specialization depth exceeded while instantiating "
+                       (at (xae-t21n-spec-parse (car ks)) 1))))
+      (t
+       (let ((defs (xae-t21n-gen-all ks cx nil)))
+         (xae-t21n-specs (xae-t21n-scan defs (map)) (fx+ d 1) cx (xae-t21n-name-set ks done) (append (reverse defs) acc)))))))
+
+;; Generates the specialization definitions named by `ks`.
+(def xae-t21n-gen-all (ks cx acc)
+  (if (not (pairp ks)) (reverse acc) (xae-t21n-gen-all (cdr ks) cx (cons (xae-t21n-gen (car ks) cx) acc))))
+
+;; Binding map of type-parameter names `tps` to the types of `bl`.
+(def xae-t21n-zip (tps bl acc)
+  (if (or (not (pairp tps)) (not (pairp bl)))
+    acc
+    (xae-t21n-zip (cdr tps) (cdr bl) (put acc (string-downcase (str (car tps))) (car bl)))))
+
+;; Type-parameter and effect-parameter names of a generic header's parameter list (constraints and `:where` dropped).
+(def xae-t21n-hdr-tps (xs acc)
+  (cond
+    ((not (pairp xs)) (reverse acc))
+    ((and (symbolp (car xs)) (not (null (car xs))) (equal (string-downcase (str (car xs))) ":where")) (reverse acc))
+    ((and (symbolp (car xs)) (not (null (car xs)))) (xae-t21n-hdr-tps (cdr xs) (cons (car xs) acc)))
+    ((and (pairp (car xs)) (symbolp (car (car xs))) (not (null (car (car xs)))))
+     (xae-t21n-hdr-tps (cdr xs) (cons (car (car xs)) acc)))
+    (t (xae-t21n-hdr-tps (cdr xs) acc))))
+
+;; Splits `"<trait> <ctor> <method>"` at its spaces.
+(def xae-t21n-split3 ((s str))
+  (let* ((i (string-find s " " 0))
+         (j (string-find s " " (fx+ i 1))))
+    (list (sub s 0 i) (sub s (fx+ i 1) j) (sub s (fx+ j 1) (len s)))))
+
+;; Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding.
+(def xae-t21n-gen ((name str) cx)
+  (let* ((pr (xae-t21n-spec-parse name))
+         (bl (at pr 2)))
+    (if (equal (at pr 0) "g")
+      (let* ((sig (get (at cx 2) (at pr 1)))
+             (f (at sig 5)))
+        (xae-t21n-spec-def (sym name) (xae-t21n-hdr-tps (cdr (cadr f)) nil) f
+          (vec (at cx 0) (at cx 1) (at cx 2) (at cx 3) (xae-t21n-zip (at sig 1) bl (map)) (map))))
+      (let* ((ps (xae-t21n-split3 (at pr 1)))
+             (bi (get (at cx 3) (cat (car ps) "|" (cadr ps)))))
+        (xae-t21n-spec-def (sym name) (xae-t21n-syms (at bi 0) nil) (xae-t21n-bdef bi (car ps) (nth 2 ps) cx)
+          (vec (at cx 0) (at cx 1) (at cx 2) (at cx 3) (xae-t21n-zip (at bi 0) bl (map)) (map)))))))
+
+;; Symbols of a list of names.
+(def xae-t21n-syms (xs acc)
+  (if (not (pairp xs)) (reverse acc) (xae-t21n-syms (cdr xs) (cons (sym (car xs)) acc))))
+
+;; Renames template definition `f` to `nm` (generic over `tps`) after rewriting its body under `cx`.
+(def xae-t21n-spec-def (nm tps f cx)
+  (let ((g (xae-t21n-def f cx)))
+    (cons 'def (cons (if (pairp tps) (cons nm tps) nm) (cddr g)))))
+
+;; Pre-stamps, for each top-level concrete impl of a single-parameter trait at a newtype, the body of every default
+;; method the impl inherits, keyed `trait|type|method` (the runtime builds that default with this body).
+(def xae-t21n-dflts (forms cx acc)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (xae-unwrap-mod-top (car forms)))
+           (args (if (pairp f) (cdr f) nil))
+           (hdr (if (and (equal (xae-top-head f) "impl") (pairp args) (not (xae-t15-impl-par-form-p args))) (car args) nil))
+           (tnm (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))) ""))
+           (tg (if (and (pairp hdr) (pairp (cdr hdr)) (null (cddr hdr))) (cadr hdr) nil))
+           (tr (if (equal tnm "") nil (get (at (at cx 0) 1) tnm))))
+      (xae-t21n-dflts (cdr forms) cx
+        (if (and (not (null tr)) (symbolp tg) (not (null tg)) (has (at cx 1) (string-downcase (str tg)))
+                 (pairp (at tr 1)) (null (cdr (at tr 1))))
+          (xae-t21n-dflt-ms (at tr 4) tnm (string-downcase (str (car (at tr 1)))) (xae-t21n-norm tg) (cdr args) cx acc)
+          acc)))))
+
+;; Pre-stamps the inherited defaults among `ds` (raw trait default forms) of one newtype impl with items `items`.
+(def xae-t21n-dflt-ms (ds (tnm str) (tp str) tg items cx acc)
+  (if (not (pairp ds))
+    acc
+    (let* ((d (car ds))
+           (m (if (and (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d)))) (string-downcase (str (cadr d))) "")))
+      (xae-t21n-dflt-ms (cdr ds) tnm tp tg items cx
+        (if (or (equal m "") (not (null (xae-t21n-item-def items m))) (not (pairp (cddr d))))
+          acc
+          (let* ((cx2 (vec (at cx 0) (at cx 1) (at cx 2) (at cx 3) (put (map) tp tg) (map)))
+                 (after (cdr (cddr d)))
+                 (tail (if (and (pairp after) (pairp (cdr after))) (cddr after) nil))
+                 (rest (if (and (pairp tail) (xae-trait-cap-form-p (car tail))) (cdr tail) tail)))
+            (bind (_ctrs body) (xae-trait-split-ctrs rest nil)
+              (put acc (cat tnm "|" (str tg) "|" m) (xae-t21n-exs body (xae-t21n-param-env (nth 2 d) (map) cx2) cx2 nil)))))))))
+
+;; Default method clause an impl inherits: `xae-trait-default-form`, with the body pre-stamped by T21A.6 when the impl
+;; target is a newtype, so trait calls inside the inherited body resolve at the newtype as compiled code does.
+(def xae-t21n-default-form (rec (tp str) tysym (tname str) (ty str) smap)
+  (let ((sb (get-or (get-or smap '__t21n_dflt (map)) (cat tname "|" ty "|" (at rec 0)) nil)))
+    (if (null sb)
+      (xae-trait-default-form rec tp tysym)
+      (append (list 'def (sym (at rec 0)) (xae-subst-param-types (at rec 1) tp tysym nil) '->
+                    (xae-subst-tparam (at rec 2) tp tysym))
+              (append (at (at rec 7) 0) sb)))))
+
+;; Impl key carried by a `pack-dyn` operand list's unforgeable third marker (a key-marker symbol, or the marker list
+;; `(key-marker spec ...)` of xae-t21n-pack), or "" when it has none.
+(def xae-t21n-pack-okey (args) -> str
+  (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
+    (let ((m (car (cddr args))))
+      (cond
+        ((xae-t21n-key-sym-p m) (let ((s (str m))) (sub s (len (xae-t21n-key-pfx)) (len s))))
+        ((and (pairp m) (xae-t21n-key-sym-p (car m)) (xae-t21n-spec-syms-p (cdr m)))
+         (let ((s (str (car m)))) (sub s (len (xae-t21n-key-pfx)) (len s))))
+        (t "")))
+    ""))
+
+;; True for an unforgeable `pack-dyn` impl-key marker symbol.
+(def xae-t21n-key-sym-p (x) -> bool
+  (and (symbolp x) (not (null x)) (xae-str-pfx-p (str x) (xae-t21n-key-pfx))))
+
+;; True when `xs` is a non-empty proper list of unforgeable specialization symbols.
+(def xae-t21n-spec-syms-p (xs) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (pairp xs)) nil)
+    ((not (and (symbolp (car xs)) (not (null (car xs))) (xae-str-pfx-p (str (car xs)) (xae-t21n-spec-pfx)))) nil)
+
+    ((null (cdr xs)) t)
+    (t (xae-t21n-spec-syms-p (cdr xs)))))
+
+;; Specialization symbols of a `pack-dyn` operand list's marker list (xae-t21n-pack), or nil for any other operand list.
+(def xae-t21n-pack-ospecs (args)
+  (if (equal (xae-t21n-pack-okey args) "")
+    nil
+    (let ((m (car (cddr args)))) (if (pairp m) (cdr m) nil))))
+
+;; The specialization among `specs` of method `mnm` of trait `otr`'s parameterized impl under impl key `key` (the
+;; method a vtable slot calls), or nil.
+(def xae-t21n-pack-slot-fn (specs (otr str) (key str) (mnm str))
+  (cond
+    ((not (pairp specs)) nil)
+    ((let ((pr (xae-t21n-spec-parse (str (car specs)))))
+       (and (equal (at pr 0) "b") (equal (at pr 1) (cat otr " " key " " mnm))))
+     (car specs))
+    (t (xae-t21n-pack-slot-fn (cdr specs) otr key mnm))))
