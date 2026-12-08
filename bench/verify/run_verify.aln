@@ -3572,7 +3572,12 @@
          (rv-os-dev-access-roots))
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
     (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)
-    (vec "AlienOsDevCert" 'proof "bench/verify/os/AlienOsDevCert.lean" nil nil)))
+    (vec "AlienOsDevCert" 'proof "bench/verify/os/AlienOsDevCert.lean" nil nil)
+    (vec "OsUiAccessExtracted" 'extracted "bench/verify/os/OsUiAccessExtracted.lean" "lib/os_ui_access.aln"
+         (rv-os-ui-access-roots))
+    (vec "OsUiAccessSafety" 'proof "bench/verify/os/OsUiAccessSafety.lean" nil nil)
+    (vec "OsUiAccessObligations" 'proof "bench/verify/os/OsUiAccessObligations.lean" nil nil)
+    (vec "AlienOsDesktopCert" 'proof "bench/verify/os/AlienOsDesktopCert.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -3624,6 +3629,16 @@
        "os_boot_access/os-ba-win-start-next,os_boot_access/os-ba-backoff-ms,"
        "os_boot_access/os-ba-ks-use-ok,os_boot_access/os-ba-unlock-gate,"
        "os_boot_access/os-ba-fresh-accept,os_boot_access/os-ba-tier-bit"))
+
+;; alien-lean roots of OsUiAccessExtracted: the 18 pure desktop decision roots of lib/os_ui_access.aln, extracted
+;; from the whole parsed module (no source slicing), so inert source text can never stand in for a live root.
+(def rv-os-ui-access-roots ()
+  (cat "os_ui_access/os-ui-valid-id-p,os_ui_access/os-ui-valid-ts-p,os_ui_access/os-ui-lease-ok,os_ui_access/os-ui-lifecycle-ok,"
+       "os_ui_access/os-ui-layer-allowed-core,os_ui_access/os-ui-commit-allowed-core,os_ui_access/os-ui-ptr-route-core,"
+       "os_ui_access/os-ui-key-route-core,os_ui_access/os-ui-focus-allowed-core,os_ui_access/os-ui-gesture-ok-core,"
+       "os_ui_access/os-ui-activation-ok-core,os_ui_access/os-ui-consent-admit-core,os_ui_access/os-ui-consent-complete-ok-core,"
+       "os_ui_access/os-ui-media-deliver-ok-core,os_ui_access/os-ui-sensor-power-ok-core,os_ui_access/os-ui-indicator-on-core,"
+       "os_ui_access/os-ui-derive-sub-ok-core,os_ui_access/os-ui-sys-decide-ok-core"))
 
 ;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
 ;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
@@ -8407,6 +8422,40 @@
 (def rv-alienfs-obligations-required ()
   (rv-prefix-names "OsAccessObligations.Obl_" (rv-alienfs-safety-stems)))
 
+;; Required desktop safety theorem stems checked in OsUiAccessSafety.lean and OsUiAccessObligations.lean
+;; (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.4 and Appendix D).
+(def rv-os-ui-safety-stems ()
+  (list "U0_lifecycle_equiv_alienfs" "U1_layer_confinement" "U2_commit_sound" "U5_no_focus_steal"
+        "U6_gesture_fresh_bound" "U7_activation_after_enable" "U8_consent_admission" "U10_indicator_before_data"
+        "U11_power_follows_indicator" "U13_derive_monotonic_confined" "U16_system_decision" "U3_pointer_route"
+        "U4_key_route" "U9_completion_bound" "U12_indicator_linger" "U2b_commit_implies_alienfs_egress" "U15_r6_deny"
+        "U15_r9_deny" "U15_r10_deny" "U15_r12_deny" "U15_r14_deny" "U15_r15_deny" "U15_r17_deny" "U15_r18_deny"
+        "U15_r11_deny" "U15_r5_deny" "U15_r7_deny" "U15_r8_deny" "U15_r13_deny" "U15_r1_deny" "U15_r2_deny"
+        "U15_r3_deny" "U15_r4_deny" "U14_quarantine_dominance" "UW1a_commit_accepted" "UW1b_commit_no_bit2_rejected"
+        "UW2a_owner_routing" "UW2b_secure_mode_display" "UW2c_unauthorized_dropped" "UW3a_key_delivered"
+        "UW3b_label_dropped" "UW3c_unauthorized_dropped" "UW3d_lock_bootstrap_tcb" "UW4a_pointer_at_enable"
+        "UW4b_press_before_enable" "UW4c_entry_before_enable" "UW4d_entry_after_press" "UW4e_not_quiet"
+        "UW4f_press_held_too_long" "UW5a_completion_mints" "UW5b_generation_change_closes" "UW5c_self_owner_rejected"
+        "UW5d_minting_rejected" "UW6a_delivery_at_stall" "UW6b_delivery_past_stall" "UW6c_delivery_without_permit"
+        "UW7a_indicator_lingers" "UW7b_indicator_off" "UW8a_tab_derive_accepted" "UW8b_tab_derive_mask_rejected"
+        "UW8c_trusted_derive_accepted" "UW8d_trusted_derive_mask_rejected" "UW9a_launch_grant_focus"
+        "UW9b_launch_grant_stale" "UW10a_keyboard_authorized" "UW10b_keyboard_unauthorized" "UW11a_system_decision"
+        "UW11b_system_args_mismatch" "inFix61_pin"))
+
+;; Required qualified theorem names for OsUiAccessObligations.lean.
+(def rv-os-ui-obligations-required ()
+  (rv-prefix-names "OsUiAccessObligations.Obl_" (rv-os-ui-safety-stems)))
+
+;; Required qualified theorem names for AlienOsDesktopCert.lean (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
+(def rv-os-ui-cert-required ()
+  (rv-prefix-names "AlienOsDesktopCert."
+    (list "manifest_aosd1_digest_pinned" "manifest_display_media_unique" "manifest_fixed_roles"
+          "manifest_no_retired_class" "manifest_untrusted_rows_inert" "manifest_consent_owner_unique"
+          "manifest_no_self_request" "manifest_media_sinks_within_ceiling" "manifest_param_bounds"
+          "manifest_names_unique_and_fit" "manifest_reserved_names" "manifest_quota_partition" "manifest_sub_mode"
+          "manifest_ceilings_valid" "manifest_trust_matches_aosp1" "manifest_picker_owner_matches_aosp1"
+          "manifest_consent_gated_rows" "manifest_permanent_confinement")))
+
 ;; Required qualified theorem names for AlienOsAccessCert.lean.
 (def rv-alienfs-cert-required ()
   (rv-prefix-names "AlienOsAccessCert."
@@ -8523,13 +8572,19 @@
     ((equal label "OsBootAccessObligations.lean")
      (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
     ((equal label "AlienOsBootCert.lean") (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
+    ((equal label "OsUiAccessExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsUiAccessSafety.lean") (list "Init" "AlienPrelude" "OsUiAccessExtracted" "OsAccessExtracted"))
+    ((equal label "OsUiAccessObligations.lean")
+     (list "Init" "AlienPrelude" "OsUiAccessExtracted" "OsAccessExtracted" "OsUiAccessSafety"))
+    ((equal label "AlienOsDesktopCert.lean") (list "Init"))
     (t nil)))
 
-;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL or AlienFS modules).
+;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop or AlienFS modules).
 (def rv-os-proof-family (label)
   (cond
     ((or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot")
     ((or (s/starts-with label "OsDev") (s/starts-with label "AlienOsDev")) "HW-HAL")
+    ((or (s/starts-with label "OsUi") (s/starts-with label "AlienOsDesktop")) "AlienOS desktop")
     (t "AlienFS")))
 
 ;; First import in names not in allowed, or nil.
@@ -8572,6 +8627,9 @@
     ((equal label "OsDevAccessSafety.lean") (rv-prefix-names "OsDevAccessSafety." (rv-alienhal-safety-stems)))
     ((equal label "OsDevAccessObligations.lean") (rv-alienhal-obligations-required))
     ((equal label "AlienOsDevCert.lean") (rv-alienhal-cert-required))
+    ((equal label "OsUiAccessSafety.lean") (rv-prefix-names "OsUiAccessSafety." (rv-os-ui-safety-stems)))
+    ((equal label "OsUiAccessObligations.lean") (rv-os-ui-obligations-required))
+    ((equal label "AlienOsDesktopCert.lean") (rv-os-ui-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8990,7 +9048,8 @@
                   (list "alienfs-extract" 'flag nil nil
                         (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
                              "(OsAccessExtracted.lean from lib/os_access.aln, OsBootAccessExtracted.lean from "
-                             "lib/os_boot_access.aln, OsDevAccessExtracted.lean from lib/os_dev_access.aln)"))
+                             "lib/os_boot_access.aln, OsDevAccessExtracted.lean from lib/os_dev_access.aln, "
+                             "OsUiAccessExtracted.lean from lib/os_ui_access.aln)"))
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
