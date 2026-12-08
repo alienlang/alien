@@ -1354,14 +1354,28 @@ ALN_TOOLS_BACKEND ?=
 ALN_TOOL_NAMES := aln_ckpt_tool aln_scorecard_report aln_recsys_runner
 ALN_TOOL_BINS := $(addprefix build/aln/,$(ALN_TOOL_NAMES))
 ALN_TOOL_LIBS := $(wildcard lib/*.aln) lib/ml/math_pure.aln
+# The model server is an ACR HTTP front plus an engine process that links the in-process ML runtime.
+ALN_SERVE_BINS := build/aln/aln_serve_daemon build/aln/aln_serve_engine
+ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/ml/*.aln)
 ALN_TOOLS_RECSYS ?= $(ML_RT_BUILD)/alien-recsys-e2e
 
 .PHONY: build-aln-tools test-aln-tools
-build-aln-tools: $(ALN_TOOL_BINS)
+build-aln-tools: $(ALN_TOOL_BINS) $(ALN_SERVE_BINS)
 
 build/aln/%: tools/aln/%.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_TOOL_LIBS) | build
 	@mkdir -p build/aln
 	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" --bin "$@"
+
+build/aln/aln_serve_daemon: tools/aln/aln_serve_daemon.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_SERVE_LIBS) | build
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") --acr -O2 --lib-dir lib --file "$<" --bin "$@"
+
+# --link-exe links through the host C compiler driver; run the engine with LD_LIBRARY_PATH=$(ML_RT_BUILD).
+build/aln/aln_serve_engine: tools/aln/aln_serve_engine.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_SERVE_LIBS) $(ML_RT_BUILD)/libalien_ml_rt.so | build
+	@command -v cc >/dev/null 2>&1 || { printf '[SKIP] build-aln-tools: cc not found (aln_serve_engine)\n'; exit 1; }
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" \
+		--link-exe "$@" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"
 
 $(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS)
 	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
@@ -1369,7 +1383,7 @@ $(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS
 	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" -lm -ldl -o "$@"
 
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS)
-	sh tools/aln/test_aln_tools.sh build/aln "$(ALN_TOOLS_RECSYS)"
+	sh tools/aln/test_aln_tools.sh build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))"
 
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
