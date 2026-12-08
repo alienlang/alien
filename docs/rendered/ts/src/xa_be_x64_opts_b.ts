@@ -1180,6 +1180,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 68n:
     {
       return 5n;
@@ -1424,6 +1425,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 138n:
     case 207n:
@@ -4386,6 +4388,7 @@ function xaBeX64CrfAnySpbpP(args: unknown, op: unknown, p: unknown): unknown {
             case 64n:
             case 65n:
             case 66n:
+            case 238n:
             case 67n:
             case 137n:
             case 138n:
@@ -4569,6 +4572,7 @@ function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unkn
         case 64n:
         case 65n:
         case 66n:
+        case 238n:
         case 67n:
         case 137n:
         case 138n:

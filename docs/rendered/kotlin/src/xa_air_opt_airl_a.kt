@@ -2279,6 +2279,31 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
                 true
             )
         }
+        (xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M)) != null -> {
+            return xaAirOptLSrMulK(
+                insts,
+                i,
+                n,
+                valtbl,
+                blocks,
+                tag0M,
+                ci64M,
+                cb1M,
+                notB1M,
+                defM,
+                subst,
+                ext1,
+                tmpId,
+                acc,
+                chg,
+                d0,
+                dsts,
+                facts,
+                isrc,
+                attrs,
+                xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M)
+            )
+        }
         (xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M)) != null -> {
             val br = xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M)
             val bk = br.first

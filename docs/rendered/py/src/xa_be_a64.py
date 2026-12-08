@@ -869,6 +869,8 @@ def xa_be_a64_inst_word(ins, pc_vaddr, lbls):
         return xa_be_a64_dproc2_word(2596277248, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("udiv")):
         return xa_be_a64_dproc2_word(2596276224, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("udiv32")):
+        return xa_be_a64_dproc2_word(448792576, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("lslv")):
         return xa_be_a64_dproc2_word(2596282368, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("lsrv")):

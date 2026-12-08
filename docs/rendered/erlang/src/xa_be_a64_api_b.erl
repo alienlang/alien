@@ -2662,7 +2662,7 @@ xa_be_a64_ipra_ins_mask(Ins, Own, LblM) ->
             true -> (xa_be_a64_ipra_rbit(al_nth(1, Ins)) bor xa_be_a64_ipra_rbit(al_nth(2, Ins)));
             false -> -1
         end;
-        AlCase_5 when AlCase_5 =:= 'mov-rr'; AlCase_5 =:= movz; AlCase_5 =:= movn; AlCase_5 =:= movk; AlCase_5 =:= 'neg-r'; AlCase_5 =:= 'mvn-r'; AlCase_5 =:= 'add-i'; AlCase_5 =:= 'sub-i'; AlCase_5 =:= 'add-i12'; AlCase_5 =:= 'sub-i12'; AlCase_5 =:= 'adds-i'; AlCase_5 =:= 'subs-i'; AlCase_5 =:= 'adds-i12'; AlCase_5 =:= 'subs-i12'; AlCase_5 =:= 'add-r'; AlCase_5 =:= 'sub-r'; AlCase_5 =:= 'adds-r'; AlCase_5 =:= 'subs-r'; AlCase_5 =:= 'add-ext'; AlCase_5 =:= 'sub-ext'; AlCase_5 =:= 'add-r-lsl'; AlCase_5 =:= 'add-r-lsr'; AlCase_5 =:= 'add-r-asr'; AlCase_5 =:= 'sub-r-lsl'; AlCase_5 =:= 'sub-r-lsr'; AlCase_5 =:= 'sub-r-asr'; AlCase_5 =:= 'and-r'; AlCase_5 =:= 'bic-r'; AlCase_5 =:= 'orr-r'; AlCase_5 =:= 'eor-r'; AlCase_5 =:= 'orn-r'; AlCase_5 =:= 'and-r-lsl'; AlCase_5 =:= 'and-r-lsr'; AlCase_5 =:= 'and-r-asr'; AlCase_5 =:= 'orr-r-lsl'; AlCase_5 =:= 'orr-r-lsr'; AlCase_5 =:= 'orr-r-asr'; AlCase_5 =:= 'eor-r-lsl'; AlCase_5 =:= 'eor-r-lsr'; AlCase_5 =:= 'eor-r-asr'; AlCase_5 =:= 'and-bm'; AlCase_5 =:= 'and-bm0'; AlCase_5 =:= 'orr-bm'; AlCase_5 =:= 'orr-bm0'; AlCase_5 =:= 'eor-bm'; AlCase_5 =:= 'eor-bm0'; AlCase_5 =:= mul; AlCase_5 =:= smulh; AlCase_5 =:= umulh; AlCase_5 =:= madd; AlCase_5 =:= msub; AlCase_5 =:= sdiv; AlCase_5 =:= udiv; AlCase_5 =:= lslv; AlCase_5 =:= lsrv; AlCase_5 =:= asrv; AlCase_5 =:= rorv; AlCase_5 =:= rorv32; AlCase_5 =:= 'ror-i32'; AlCase_5 =:= 'ror-i64'; AlCase_5 =:= ubfm; AlCase_5 =:= sbfm; AlCase_5 =:= rbit; AlCase_5 =:= clz; AlCase_5 =:= rev; AlCase_5 =:= rev32; AlCase_5 =:= cset; AlCase_5 =:= csel; AlCase_5 =:= csinc; AlCase_5 =:= csinv; AlCase_5 =:= csneg; AlCase_5 =:= 'adr-lbl'; AlCase_5 =:= 'adr-lbl-add'; AlCase_5 =:= 'adr-ldr-x'; AlCase_5 =:= 'mrs-cntvct'; AlCase_5 =:= 'ldr-x'; AlCase_5 =:= 'ldur-x'; AlCase_5 =:= 'ldr-w'; AlCase_5 =:= 'ldur-w'; AlCase_5 =:= 'ldrsw-x'; AlCase_5 =:= 'ldursw-x'; AlCase_5 =:= 'ldr-h'; AlCase_5 =:= 'ldur-h'; AlCase_5 =:= 'ldrsh-x'; AlCase_5 =:= 'ldursh-x'; AlCase_5 =:= 'ldr-b'; AlCase_5 =:= 'ldur-b'; AlCase_5 =:= 'ldrsb-x'; AlCase_5 =:= 'ldursb-x'; AlCase_5 =:= 'ldr-rx'; AlCase_5 =:= 'ldr-rw'; AlCase_5 =:= 'ldrsw-rx'; AlCase_5 =:= 'ldr-rh'; AlCase_5 =:= 'ldrsh-rx'; AlCase_5 =:= 'ldr-rb'; AlCase_5 =:= 'ldrsb-rx'; AlCase_5 =:= 'ldar-x'; AlCase_5 =:= 'ldar-w'; AlCase_5 =:= 'ldar-h'; AlCase_5 =:= 'ldar-b'; AlCase_5 =:= 'ldaxr-x'; AlCase_5 =:= 'ldaxr-w'; AlCase_5 =:= 'ldaxr-h'; AlCase_5 =:= 'ldaxr-b'; AlCase_5 =:= 'stlxr-x'; AlCase_5 =:= 'stlxr-w'; AlCase_5 =:= 'stlxr-h'; AlCase_5 =:= 'stlxr-b'; AlCase_5 =:= 'casal-x'; AlCase_5 =:= 'casal-w'; AlCase_5 =:= 'casal-h'; AlCase_5 =:= 'casal-b' -> xa_be_a64_ipra_rbit(al_nth(1, Ins));
+        AlCase_5 when AlCase_5 =:= 'mov-rr'; AlCase_5 =:= movz; AlCase_5 =:= movn; AlCase_5 =:= movk; AlCase_5 =:= 'neg-r'; AlCase_5 =:= 'mvn-r'; AlCase_5 =:= 'add-i'; AlCase_5 =:= 'sub-i'; AlCase_5 =:= 'add-i12'; AlCase_5 =:= 'sub-i12'; AlCase_5 =:= 'adds-i'; AlCase_5 =:= 'subs-i'; AlCase_5 =:= 'adds-i12'; AlCase_5 =:= 'subs-i12'; AlCase_5 =:= 'add-r'; AlCase_5 =:= 'sub-r'; AlCase_5 =:= 'adds-r'; AlCase_5 =:= 'subs-r'; AlCase_5 =:= 'add-ext'; AlCase_5 =:= 'sub-ext'; AlCase_5 =:= 'add-r-lsl'; AlCase_5 =:= 'add-r-lsr'; AlCase_5 =:= 'add-r-asr'; AlCase_5 =:= 'sub-r-lsl'; AlCase_5 =:= 'sub-r-lsr'; AlCase_5 =:= 'sub-r-asr'; AlCase_5 =:= 'and-r'; AlCase_5 =:= 'bic-r'; AlCase_5 =:= 'orr-r'; AlCase_5 =:= 'eor-r'; AlCase_5 =:= 'orn-r'; AlCase_5 =:= 'and-r-lsl'; AlCase_5 =:= 'and-r-lsr'; AlCase_5 =:= 'and-r-asr'; AlCase_5 =:= 'orr-r-lsl'; AlCase_5 =:= 'orr-r-lsr'; AlCase_5 =:= 'orr-r-asr'; AlCase_5 =:= 'eor-r-lsl'; AlCase_5 =:= 'eor-r-lsr'; AlCase_5 =:= 'eor-r-asr'; AlCase_5 =:= 'and-bm'; AlCase_5 =:= 'and-bm0'; AlCase_5 =:= 'orr-bm'; AlCase_5 =:= 'orr-bm0'; AlCase_5 =:= 'eor-bm'; AlCase_5 =:= 'eor-bm0'; AlCase_5 =:= mul; AlCase_5 =:= smulh; AlCase_5 =:= umulh; AlCase_5 =:= madd; AlCase_5 =:= msub; AlCase_5 =:= sdiv; AlCase_5 =:= udiv; AlCase_5 =:= udiv32; AlCase_5 =:= lslv; AlCase_5 =:= lsrv; AlCase_5 =:= asrv; AlCase_5 =:= rorv; AlCase_5 =:= rorv32; AlCase_5 =:= 'ror-i32'; AlCase_5 =:= 'ror-i64'; AlCase_5 =:= ubfm; AlCase_5 =:= sbfm; AlCase_5 =:= rbit; AlCase_5 =:= clz; AlCase_5 =:= rev; AlCase_5 =:= rev32; AlCase_5 =:= cset; AlCase_5 =:= csel; AlCase_5 =:= csinc; AlCase_5 =:= csinv; AlCase_5 =:= csneg; AlCase_5 =:= 'adr-lbl'; AlCase_5 =:= 'adr-lbl-add'; AlCase_5 =:= 'adr-ldr-x'; AlCase_5 =:= 'mrs-cntvct'; AlCase_5 =:= 'ldr-x'; AlCase_5 =:= 'ldur-x'; AlCase_5 =:= 'ldr-w'; AlCase_5 =:= 'ldur-w'; AlCase_5 =:= 'ldrsw-x'; AlCase_5 =:= 'ldursw-x'; AlCase_5 =:= 'ldr-h'; AlCase_5 =:= 'ldur-h'; AlCase_5 =:= 'ldrsh-x'; AlCase_5 =:= 'ldursh-x'; AlCase_5 =:= 'ldr-b'; AlCase_5 =:= 'ldur-b'; AlCase_5 =:= 'ldrsb-x'; AlCase_5 =:= 'ldursb-x'; AlCase_5 =:= 'ldr-rx'; AlCase_5 =:= 'ldr-rw'; AlCase_5 =:= 'ldrsw-rx'; AlCase_5 =:= 'ldr-rh'; AlCase_5 =:= 'ldrsh-rx'; AlCase_5 =:= 'ldr-rb'; AlCase_5 =:= 'ldrsb-rx'; AlCase_5 =:= 'ldar-x'; AlCase_5 =:= 'ldar-w'; AlCase_5 =:= 'ldar-h'; AlCase_5 =:= 'ldar-b'; AlCase_5 =:= 'ldaxr-x'; AlCase_5 =:= 'ldaxr-w'; AlCase_5 =:= 'ldaxr-h'; AlCase_5 =:= 'ldaxr-b'; AlCase_5 =:= 'stlxr-x'; AlCase_5 =:= 'stlxr-w'; AlCase_5 =:= 'stlxr-h'; AlCase_5 =:= 'stlxr-b'; AlCase_5 =:= 'casal-x'; AlCase_5 =:= 'casal-w'; AlCase_5 =:= 'casal-h'; AlCase_5 =:= 'casal-b' -> xa_be_a64_ipra_rbit(al_nth(1, Ins));
         AlCase_6 when AlCase_6 =:= 'adr-str-x'; AlCase_6 =:= 'ldaddal-x'; AlCase_6 =:= 'ldaddal-w'; AlCase_6 =:= 'ldaddal-h'; AlCase_6 =:= 'ldaddal-b'; AlCase_6 =:= 'swpal-x'; AlCase_6 =:= 'swpal-w'; AlCase_6 =:= 'swpal-h'; AlCase_6 =:= 'swpal-b'; AlCase_6 =:= 'ldsetal-x'; AlCase_6 =:= 'ldsetal-w'; AlCase_6 =:= 'ldclral-x'; AlCase_6 =:= 'ldclral-w' -> xa_be_a64_ipra_rbit(al_nth(2, Ins));
         _ -> -1
     end.
@@ -3877,6 +3877,10 @@ xa_be_a64_compile_fn_with_tgt_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Ch
 %% Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 % local
 xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, Nhr, Ipra) ->
+    AirLFn0b = case al_truthy(FastRaP) of
+        true -> AirLFn0;
+        false -> xa_be_a64_hoist_loop_consts(AirLFn0)
+    end,
     IpraM = case (Ipra =:= nil orelse Ipra =:= []) of
         true -> nil;
         false -> al_at(Ipra, 1)
@@ -3886,12 +3890,12 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
         false -> al_at(Ipra, 2)
     end,
     Rm = xa_be_a64_ra_remat_nhr_ipra(
-        AirLFn0,
+        AirLFn0b,
         FastRaP,
         CheckP,
         Target,
         FnLblMap,
-        xa_be_a64_nhr_resolve(Nhr, AirLFn0, Cmod, FastRaP),
+        xa_be_a64_nhr_resolve(Nhr, AirLFn0b, Cmod, FastRaP),
         IpraM
     ),
     AirLFn = al_nth(0, Rm),

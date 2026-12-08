@@ -1085,6 +1085,8 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         {
           if (al_equal(op, "div-r")) {
             return int64_t{65};
+          } else if (al_equal(op, "div-r32")) {
+            return int64_t{238};
           } else if (al_equal(op, "divsd-xx")) {
             return int64_t{89};
           } else if (al_equal(op, "divpd-xx")) {
@@ -4735,6 +4737,7 @@ template <typename A = AlVal>
       case int64_t{64}:
       case int64_t{65}:
       case int64_t{66}:
+      case int64_t{238}:
       case int64_t{67}:
       case int64_t{70}:
       case int64_t{80}:
@@ -5336,6 +5339,7 @@ template <typename A = AlVal>
         case int64_t{64}:
         case int64_t{65}:
         case int64_t{66}:
+        case int64_t{238}:
         case int64_t{57}:
         case int64_t{58}:
         case int64_t{67}:
@@ -7668,6 +7672,10 @@ template <typename A = AlVal>
           xa_ymm_name(al_nth(int64_t{2}, ins)),
           "\n"
         );
+      }
+      case int64_t{238}:
+      {
+        return xa_cat3("  div ", xa_reg32_name(al_nth(int64_t{1}, ins)), "\n");
       }
       case int64_t{186}:
       {

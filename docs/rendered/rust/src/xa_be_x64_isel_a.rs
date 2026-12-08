@@ -1088,51 +1088,51 @@ pub fn xa_be_x64_wrap_reg_width(reg: Val, wty: Val, signed_p: Val, st: Val) -> V
 
 /// Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 /// and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-pub fn xa_be_x64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+/// 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+/// (skipped when numerator is a known non-INT64_MIN immediate).
+pub fn xa_be_x64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, op_b: Val, attrs: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let signed_p = ((opstr == "l.sdiv") || (opstr == "l.srem"));
     let rem_p = ((opstr == "l.srem") || (opstr == "l.urem"));
+    let nz_p = xa_be_x64_attr_flag_p(attrs, "nz");
     let wty = d0_ty.to_string();
-    let lz_r = xa_be_x64_new_lbl(".Ldivz_", st);
-    let ldivz = head(lz_r);
-    let st1 = {
-        let __th_1 = tail(lz_r);
+    let u32_p = if (!al_truthy(&(signed_p))) {
+        if (!al_truthy(&(rem_p))) {
+            (if (wty == "i64") { xa_be_x64_attr_flag_p(attrs, "u32") } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let st0 = {
+        let __th_1 = st;
         let __th_2 = xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1);
         let __th_3 = xa_be_x64_load_op_gpr(op_a, 0, loc_map, vmap, fr, None, data_map, __th_2);
         let __th_4 = xa_be_x64_wrap_reg_width(11, wty, signed_p, __th_3);
-        let __th_5 = xa_be_x64_wrap_reg_width(0, wty, signed_p, __th_4);
-        let __th_6 = xa_be_x64_emit(vec![28, 11, 11], __th_5);
-        let __th_7 = xa_be_x64_emit(vec![5, "e", ldivz], __th_6);
-        let __th_8 = xa_be_x64_emit_cold(vec![0, ldivz], __th_7);
-        xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, __th_8)
+        xa_be_x64_wrap_reg_width(0, wty, signed_p, __th_4)
+    };
+    let st1 = if al_truthy(&(nz_p)) {
+        st0
+    } else {
+        {
+            let lz_r = xa_be_x64_new_lbl(".Ldivz_", st0);
+            let ldivz = head(lz_r);
+            let __th_1 = tail(lz_r);
+            let __th_2 = xa_be_x64_emit(vec![28, 11, 11], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![5, "e", ldivz], __th_2);
+            let __th_4 = xa_be_x64_emit_cold(vec![0, ldivz], __th_3);
+            xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, __th_4)
+        }
     };
     if al_truthy(&(signed_p)) {
-        let l1 = xa_be_x64_new_lbl(".Ldivok_", st1);
-        let lok = head(l1);
-        let l2 = xa_be_x64_new_lbl(".Ldivdn_", tail(l1));
-        let ldn = head(l2);
-        let res_r = (if al_truthy(&(rem_p)) { 2 } else { 0 });
-        let st2 = {
-            let __th_1 = tail(l2);
-            let __th_2 = xa_be_x64_emit(vec![10, 11, -1], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![5, "ne", lok], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![4, 2, -9223372036854775808], __th_3);
-            let __th_5 = xa_be_x64_emit(vec![22, 0, 2], __th_4);
-            let __th_6 = xa_be_x64_emit(vec![5, "ne", lok], __th_5);
-            let __th_7 = xa_be_x64_emit(vec![4, res_r, (if al_truthy(&(rem_p)) { 0 } else { -9223372036854775808 })], __th_6);
-            let __th_8 = xa_be_x64_emit(vec![7, ldn], __th_7);
-            let __th_9 = xa_be_x64_emit(vec![0, lok], __th_8);
-            let __th_10 = xa_be_x64_emit(vec![52], __th_9);
-            let __th_11 = xa_be_x64_emit(vec![66, 11], __th_10);
-            let __th_12 = xa_be_x64_emit(vec![0, ldn], __th_11);
-            xa_be_x64_wrap_reg_width(res_r, wty, signed_p, __th_12)
-        };
-        xa_be_x64_store_gpr(dst_xloc, res_r, st2)
+        xa_be_x64_emit_divrem_signed(rem_p, wty, dst_xloc, op_a, st1)
     } else {
         let res_r = (if al_truthy(&(rem_p)) { 2 } else { 0 });
         let st2 = {
             let __th_1 = st1;
-            let __th_2 = xa_be_x64_emit(vec![27, 2, 2], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![65, 11], __th_2);
+            let __th_2 = xa_be_x64_emit(vec![163, 2, 2], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![(if al_truthy(&(u32_p)) { 238 } else { 65 }), 11], __th_2);
             xa_be_x64_wrap_reg_width(res_r, wty, true, __th_3)
         };
         xa_be_x64_store_gpr(dst_xloc, res_r, st2)

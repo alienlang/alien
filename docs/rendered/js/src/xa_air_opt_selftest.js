@@ -2749,7 +2749,7 @@ function xaAirOptStScanIvSelftest() {
         ],
         xaAirOptStSrngBinopChecks()
       ),
-      xaAirOptSuSelftest()
+      append(xaAirOptSuSelftest(), xaAirOptKdSelftest())
     );
   }
 }

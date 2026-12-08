@@ -1188,51 +1188,46 @@ fun xaBeX64WrapRegWidth(reg: Any?, wty: Any?, signedP: Any?, st: Any?): Any? {
 
 // Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 // and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-fun xaBeX64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
+// Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+// 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+// (skipped when numerator is a known non-INT64_MIN immediate).
+fun xaBeX64EmitDivrem(opstr: Any?, d0Ty: Any?, dstXloc: Any?, opA: Any?, opB: Any?, attrs: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     val signedP = (opstr == "l.sdiv" || opstr == "l.srem")
     val remP = (opstr == "l.srem" || opstr == "l.urem")
+    val nzP = xaBeX64AttrFlagP(attrs, "nz")
     val wty = d0Ty.toString()
-    val lzR = xaBeX64NewLbl(".Ldivz_", st)
-    val ldivz = lzR.first
-    val st1 = run {
-        val __th_1 = lzR.second
+    val u32P = (!(signedP != null) &&
+        !(remP != null) &&
+        wty == "i64" &&
+        xaBeX64AttrFlagP(attrs, "u32") != null)
+    val st0 = run {
+        val __th_1 = st
         val __th_2 = xaBeX64LoadOpGpr(opB, 11L, locMap, vmap, fr, null, dataMap, __th_1)
         val __th_3 = xaBeX64LoadOpGpr(opA, 0L, locMap, vmap, fr, null, dataMap, __th_2)
         val __th_4 = xaBeX64WrapRegWidth(11L, wty, signedP, __th_3)
-        val __th_5 = xaBeX64WrapRegWidth(0L, wty, signedP, __th_4)
-        val __th_6 = xaBeX64Emit(listOf(28L, 11L, 11L), __th_5)
-        val __th_7 = xaBeX64Emit(listOf(5L, "e", ldivz), __th_6)
-        val __th_8 = xaBeX64EmitCold(listOf(0L, ldivz), __th_7)
-        xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_8)
+        xaBeX64WrapRegWidth(0L, wty, signedP, __th_4)
+    }
+    val st1 = run {
+        if (nzP != null) {
+            st0
+        } else {
+            val lzR = xaBeX64NewLbl(".Ldivz_", st0)
+            val ldivz = lzR.first
+            val __th_1 = lzR.second
+            val __th_2 = xaBeX64Emit(listOf(28L, 11L, 11L), __th_1)
+            val __th_3 = xaBeX64Emit(listOf(5L, "e", ldivz), __th_2)
+            val __th_4 = xaBeX64EmitCold(listOf(0L, ldivz), __th_3)
+            xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_4)
+        }
     }
     if (signedP != null) {
-        val l1 = xaBeX64NewLbl(".Ldivok_", st1)
-        val lok = l1.first
-        val l2 = xaBeX64NewLbl(".Ldivdn_", l1.second)
-        val ldn = l2.first
-        val resR = if (remP != null) 2L else 0L
-        val st2 = run {
-            val __th_1 = l2.second
-            val __th_2 = xaBeX64Emit(listOf(10L, 11L, -1L), __th_1)
-            val __th_3 = xaBeX64Emit(listOf(5L, "ne", lok), __th_2)
-            val __th_4 = xaBeX64Emit(listOf(4L, 2L, -9223372036854775808L), __th_3)
-            val __th_5 = xaBeX64Emit(listOf(22L, 0L, 2L), __th_4)
-            val __th_6 = xaBeX64Emit(listOf(5L, "ne", lok), __th_5)
-            val __th_7 = xaBeX64Emit(listOf(4L, resR, if (remP != null) 0L else -9223372036854775808L), __th_6)
-            val __th_8 = xaBeX64Emit(listOf(7L, ldn), __th_7)
-            val __th_9 = xaBeX64Emit(listOf(0L, lok), __th_8)
-            val __th_10 = xaBeX64Emit(listOf(52L), __th_9)
-            val __th_11 = xaBeX64Emit(listOf(66L, 11L), __th_10)
-            val __th_12 = xaBeX64Emit(listOf(0L, ldn), __th_11)
-            xaBeX64WrapRegWidth(resR, wty, signedP, __th_12)
-        }
-        return xaBeX64StoreGpr(dstXloc, resR, st2)
+        return xaBeX64EmitDivremSigned(remP, wty, dstXloc, opA, st1)
     } else {
         val resR = if (remP != null) 2L else 0L
         val st2 = run {
             val __th_1 = st1
-            val __th_2 = xaBeX64Emit(listOf(27L, 2L, 2L), __th_1)
-            val __th_3 = xaBeX64Emit(listOf(65L, 11L), __th_2)
+            val __th_2 = xaBeX64Emit(listOf(163L, 2L, 2L), __th_1)
+            val __th_3 = xaBeX64Emit(listOf(if (u32P != null) 238L else 65L, 11L), __th_2)
             xaBeX64WrapRegWidth(resR, wty, true, __th_3)
         }
         return xaBeX64StoreGpr(dstXloc, resR, st2)

@@ -80,7 +80,15 @@
      `compactDetached = true` denotes compact-detach eligibility rather than guaranteed live
      detachment. `gcEntryStep` abstracts the GC's old-alt nursery swap
      (`src/xa_air_rt_w1_sys_gc_b.aln:327-337,485-494`). Heap object graph contents, stack frame
-     copy bytes, and OS `madvise` reclamation are abstracted.
+     copy bytes, and OS `madvise` reclamation are abstracted. The live budget retention gate of
+     `rt_acr_park_evac` (a grown nursery kept warm, with no unspill, while `acr_nur_grown <=
+     acr_nur_budget`) and the automatic growth policy past 64 KiB (`rt_acr_nursery_auto`: live
+     actors x target <= 4 MiB, or survivors >= 1/16 of the nursery within that budget) are not
+     separate choices here: retention parks with an external nursery and no compact detach,
+     the state `parkEvacStep` reaches when unspill cannot empty the nursery, and the policy
+     only picks a size `growNextSize` already bounds, so the VMA, unmap and teardown
+     invariants cover both, while the compact-detach eligibility results speak only of
+     nurseries that never grew.
    - Pillar 2 models arbitrary interleavings of `N` accepters (`Nat`), kernel listen queue
      `backlog`, Linux `EPOLLET` edge delivery (new arrival on linked fd or `EPOLL_CTL_ADD` on
      non-empty backlog), shard-lock atomic sections (`dispatch`, `waitPark`), and exact 32-bit

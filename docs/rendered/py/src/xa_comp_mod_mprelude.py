@@ -2044,29 +2044,34 @@ def xa_air_prep_cmod_tail(mod1c, mres0, o2, pre_done, defer_gtyp):
 def xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
     return xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, None)
 
-# Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-# function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-def xa_air_opt_hl_fns_loop(fns, data_kinds, acc):
+# Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+def xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(
-            xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds)),
+        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, kd_ctx, cons(
+            xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(head(fns), data_kinds), data_kinds),
+                    kd_ctx
+                )
+            ),
             acc
         ))
 
-# Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+# Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 def xa_air_opt_hl_par_chunk(task):
-    return xa_air_opt_hl_fns_loop(head(task), tail(task), None)
+    sh = tail(task)
+    return xa_air_opt_hl_fns_loop(head(task), head(sh), tail(sh), None)
 
-# Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-def xa_air_opt_hl_split_loop(fns, k, nworkers, q, r, data_kinds, acc):
+# Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+def xa_air_opt_hl_split_loop(fns, k, nworkers, q, r, shared, acc):
     if (k >= nworkers):
         return xa_air_list_to_vec(reverse(acc))
     else:
         ck = al_wrap((q + (1 if (k < r) else 0)))
         pr = xa_take_drop(fns, ck, None)
-        return xa_air_opt_hl_split_loop(tail(pr), al_wrap((k + 1)), nworkers, q, r, data_kinds, cons(cons(head(pr), data_kinds), acc))
+        return xa_air_opt_hl_split_loop(tail(pr), al_wrap((k + 1)), nworkers, q, r, shared, cons(cons(head(pr), shared), acc))
 
 # Flatten ordered chunk result lists back into module function order.
 def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
@@ -2076,19 +2081,20 @@ def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
         return xa_air_opt_hl_merge_loop(res_vec, al_wrap((idx + 1)), n, xa_rev_prepend(al_at(res_vec, idx), acc_rev))
 
 # Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-# module-wide W13-C certifier runs first, before any split.
-def xa_air_opt_hl_fns(fns0, data_kinds0):
+# module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+def xa_air_opt_hl_fns(fns0, data_kinds0, mod_data):
     wcr = xa_air_wproof_certify_fns(fns0, data_kinds0)
     fns = head(wcr)
     data_kinds = tail(wcr)
+    kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data)
     n = xa_list_len(fns)
     if (n >= 24):
         nw = 8
-        tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap((n // nw)), (n % nw), data_kinds, None)
+        tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap((n // nw)), (n % nw), cons(data_kinds, kd_ctx), None)
         res_vec = pmap_vec(xa_air_opt_hl_par_chunk, tasks)
         return xa_air_opt_hl_merge_loop(res_vec, 0, al_len(res_vec), None)
     else:
-        return xa_air_opt_hl_fns_loop(fns, data_kinds, None)
+        return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
 
 # Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 # The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
@@ -2107,7 +2113,10 @@ def xa_air_opt_compile_hmod_opts(fast_p, hmod, no_inline_p):
         hmod1 = (hmod if al_truthy(no_inline_p) else xa_air_opt_h_inline_mod(hmod))
         data_kinds = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), {})
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod1), "privileged")
-        lfns = xa_air_l_fix_effects_opts(xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds), priv_p)
+        lfns = xa_air_l_fix_effects_opts(
+            xa_air_opt_hl_fns(xa_air_mod_funcs(hmod1), data_kinds, xa_air_mod_data(hmod1)),
+            priv_p
+        )
         return xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), lfns, xa_air_mod_attrs(hmod1))
 
 # Optimize and lower an AIR-H module to AIR-L with inlining enabled.

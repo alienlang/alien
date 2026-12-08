@@ -999,11 +999,24 @@ def xa_be_a64_emit_shift(skind, dty, dst_xloc, op_a, op_b, loc_map, vmap, fr, da
         )(s1)
         return xa_be_a64_store_gpr(dst_xloc, r_d, s2)
 
-# Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!)
-def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st):
+# Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+# Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+# in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, attrs, loc_map, vmap, fr, data_map, st):
     signed_p = (al_equal(opstr, "l.sdiv") or al_equal(opstr, "l.srem"))
     rem_p = (al_equal(opstr, "l.srem") or al_equal(opstr, "l.urem"))
+    nz_p = xa_be_a64_attr_flag_p(attrs, "nz")
+    u32_p = (
+        (
+            (xa_be_a64_attr_flag_p(attrs, "u32") if al_equal(str(d0_ty), "i64") else None)
+            if (not al_truthy(rem_p))
+            else None
+        )
+        if (not al_truthy(signed_p))
+        else None
+    )
     wty = str(d0_ty)
+    sub64_p = (al_equal(wty, "i8") or (al_equal(wty, "i16") or al_equal(wty, "i32")))
     dg = xa_be_a64_op_gpr_id(dst_xloc)
     ag = (
         xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_a), loc_map, vmap, fr))
@@ -1015,7 +1028,8 @@ def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr,
         if al_eq(xa_air_v_op_tag(op_b), sym("var"))
         else -1
     )
-    need_t0 = (rem_p if al_truthy(rem_p) else (al_bool((ag < 0)) or al_bool((bg < 0))))
+    a_const_p = al_eq(xa_air_v_op_tag(op_a), sym("imm-i"))
+    b_const_p = al_eq(xa_air_v_op_tag(op_b), sym("imm-i"))
     forb = (
         lambda f0:
             (lambda f1: (cons(bg, f1) if (bg >= 0) else f1))((cons(ag, f0) if (ag >= 0) else f0))
@@ -1024,18 +1038,22 @@ def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr,
     t1 = xa_be_a64_pick_gpr_temp(cons(t0, forb))
     tmp0 = xa_be_a64_fr_tmp0(fr)
     tmp1 = xa_be_a64_fr_tmp1(fr)
-    ra = (
-        ag
-        if ((ag >= 0) and (not (al_equal(wty, "i8") or al_equal(wty, "i16") or al_equal(wty, "i32"))))
-        else t0
+    use_s16_a = (
+        ((a_const_p if (ag < 0) else None) if (not al_truthy(sub64_p)) else None)
+        if (not al_truthy(rem_p))
+        else None
     )
-    rb = (
-        bg
-        if ((bg >= 0) and (not (al_equal(wty, "i8") or al_equal(wty, "i16") or al_equal(wty, "i32"))))
-        else t1
+    use_s17_b = (
+        ((b_const_p if (bg < 0) else None) if (not al_truthy(sub64_p)) else None)
+        if (not al_truthy(rem_p))
+        else None
     )
-    save_t0 = al_bool((not al_num_eq(ra, ag)))
-    save_t1 = al_bool((not al_num_eq(rb, bg)))
+    ra = (ag if ((ag >= 0) and (not al_truthy(sub64_p))) else (16 if al_truthy(use_s16_a) else t0))
+    rb = (bg if ((bg >= 0) and (not al_truthy(sub64_p))) else (17 if al_truthy(use_s17_b) else t1))
+    save_t0 = (al_bool((not al_num_eq(ra, ag))) and al_bool((not al_truthy(use_s16_a))))
+    save_t1 = (al_bool((not al_num_eq(rb, bg))) and al_bool((not al_truthy(use_s17_b))))
+    load_a = al_bool((not al_num_eq(ra, ag)))
+    load_b = al_bool((not al_num_eq(rb, bg)))
     r_d = (dg if (dg >= 0) else 16)
     s0 = (xa_be_a64_emit_store_off(sym("x"), ra, 29, tmp0, 17, st) if al_truthy(save_t0) else st)
     s1 = (xa_be_a64_emit_store_off(sym("x"), rb, 29, tmp1, 17, s0) if al_truthy(save_t1) else s0)
@@ -1047,7 +1065,7 @@ def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr,
                         xa_be_a64_wrap_reg_width(ra, wty, signed_p, __th_2)
                 )(xa_be_a64_load_op_gpr(op_a, ra, loc_map, vmap, fr, None, data_map, __th_1))
         )(s1)
-        if al_truthy(save_t0)
+        if al_truthy(load_a)
         else s1
     )
     s3 = (
@@ -1058,22 +1076,30 @@ def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr,
                         xa_be_a64_wrap_reg_width(rb, wty, signed_p, __th_2)
                 )(xa_be_a64_load_op_gpr(op_b, rb, loc_map, vmap, fr, None, data_map, __th_1))
         )(s2)
-        if al_truthy(save_t1)
+        if al_truthy(load_b)
         else s2
     )
-    div_op = (sym("sdiv") if al_truthy(signed_p) else sym("udiv"))
-    lz_r = xa_be_a64_new_lbl(".La_divz_", s3)
-    ldivz = head(lz_r)
+    div_op = (sym("sdiv") if al_truthy(signed_p) else (sym("udiv32") if al_truthy(u32_p) else sym("udiv")))
     s4 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            xa_be_a64_emit_trap_call_cold("rt_div_zero", fr, __th_3)
-                    )(xa_be_a64_emit_cold([sym("lbl"), ldivz], __th_2))
-            )(xa_be_a64_emit([sym("cbz"), rb, ldivz], __th_1))
-    )(tail(lz_r))
+        s3
+        if al_truthy(nz_p)
+        else (
+            lambda lz_r:
+                (
+                    lambda ldivz:
+                        (
+                            lambda __th_1:
+                                (
+                                    lambda __th_2:
+                                        (
+                                            lambda __th_3:
+                                                xa_be_a64_emit_trap_call_cold("rt_div_zero", fr, __th_3)
+                                        )(xa_be_a64_emit_cold([sym("lbl"), ldivz], __th_2))
+                                )(xa_be_a64_emit([sym("cbz"), rb, ldivz], __th_1))
+                        )(tail(lz_r))
+                )(head(lz_r))
+        )(xa_be_a64_new_lbl(".La_divz_", s3))
+    )
     s5 = (
         (
             lambda __th_1:

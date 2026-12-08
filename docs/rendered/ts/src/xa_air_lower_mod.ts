@@ -4825,7 +4825,7 @@ export function xaAirLLowerModCmodOpts(cmod: unknown, topFn: unknown, opts: unkn
     } else {
       const fns0 = head(tail(lr));
       const data = tail(tail(lr));
-      const fns = xaAirLFixEffectsOpts(fns0, hasExt);
+      const fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap);
       const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
       return xaAirOk(xaAirMkMod(mn, data, fns, mattrs));
     }

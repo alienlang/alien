@@ -601,6 +601,8 @@ export function xaOpId(op: unknown): bigint {
       {
         if (al_equal(op, "div-r")) {
           return 65n;
+        } else if (al_equal(op, "div-r32")) {
+          return 238n;
         } else if (al_equal(op, "divsd-xx")) {
           return 89n;
         } else if (al_equal(op, "divpd-xx")) {
@@ -4005,6 +4007,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 70n:
     case 80n:
@@ -4538,6 +4541,7 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 64n:
       case 65n:
       case 66n:
+      case 238n:
       case 57n:
       case 58n:
       case 67n:
@@ -6102,6 +6106,10 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 214n:
     {
       return xaCat5("  vsqrtpd ", xaYmmName(nth(1n, ins)), ", ", xaYmmName(nth(2n, ins)), "\n");
+    }
+    case 238n:
+    {
+      return xaCat3("  div ", xaReg32Name(nth(1n, ins)), "\n");
     }
     case 186n:
     {

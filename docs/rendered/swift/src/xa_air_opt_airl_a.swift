@@ -2266,6 +2266,30 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
             xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
             true
         )
+    } else if (xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M)) != nil {
+        return xaAirOptLSrMulK(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0M,
+            ci64M,
+            cb1M,
+            notB1M,
+            defM,
+            subst,
+            ext1,
+            tmpId,
+            acc,
+            chg,
+            d0,
+            dsts,
+            facts,
+            isrc,
+            attrs,
+            xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M)
+        )
     } else if (xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M)) != nil {
         let br = xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M)
         let bk = br.0

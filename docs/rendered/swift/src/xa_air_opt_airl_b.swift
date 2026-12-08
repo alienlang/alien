@@ -4705,14 +4705,14 @@ func xaAirOptLFn(_ fn0: Any?) -> Any? {
             return f1
         }
     }())
-    return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2))))))
+    return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))))
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
-    let fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))
+    let fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))))
     let blocks0 = xaAirFnBlocks(fn)
     let valtbl0 = xaAirFnValtbl(fn)
     let blkidx0 = xaAirFnBlkidx(fn)
@@ -4843,7 +4843,8 @@ func xaAirOptLMod(_ lmod: Any?) -> Any? {
     if !(pairp(lmod) && lmod.0 == "air-mod") {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
-        let fns1 = xaAirOptLFnsLoop(xaAirModFuncs(lmod), nil)
+        let fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
+        let fns1 = xaAirOptLFnsLoop(fns0, nil)
         let privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         let fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))

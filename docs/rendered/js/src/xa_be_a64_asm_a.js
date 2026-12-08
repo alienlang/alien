@@ -1363,6 +1363,7 @@ function xaBeA64PeepKillsGprP(ins, d) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1491,6 +1492,7 @@ function xaBeA64PeepFoldMovOp(d, s, ins1) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1635,6 +1637,7 @@ function xaBeA64PeepNotReadsGprP(ins, d) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -2396,6 +2399,7 @@ function xaBeA64PeepCopyProp(ins, copyM) {
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):
@@ -3082,6 +3086,7 @@ function xaBeA64PeepSingleGprDefP(op) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("madd"):
     case sym("msub"):
     case sym("and-bm"):
@@ -3634,6 +3639,7 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -4531,6 +4537,7 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):
