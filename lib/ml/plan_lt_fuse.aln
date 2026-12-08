@@ -41,11 +41,18 @@
   (def- lt-dtype-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
 
-  ;; True when positive m * n * k < 2^27 (134217728) without overflowing 61-bit signed fixnums.
-  (def lt-small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
+  ;; True when positive m * n * k <= lim, computed with floor divisions so 61-bit fixnums never overflow.
+  (def- fma-le-p ((m i64) (n i64) (k i64) (lim i64)) -> bool
     (and (fx> m 0) (fx> n 0) (fx> k 0)
-         (let ((lim (fx/ 134217727 k)))
-           (and (fx> lim 0) (fx<= n lim) (fx<= m (fx/ lim n))))))
+         (let ((q (fx/ lim k)))
+           (and (fx> q 0) (fx<= n q) (fx<= m (fx/ q n))))))
+
+  ;; Strict-f32 LT_GEMM epilogue gate (exec_rt lt-filter): positive m * n * k < 2^27 (134217728). CR13-W3 re-measured
+  ;; it on A100 after the CR12-W2 autotuner (PLAN_RUN ABBA, DLRM B=4096 f32 infer): lifting it fuses 26 -> 10 ops but
+  ;; runs 0.97x of the LT-free plan, a 2^27..2^31 window (14 ops) 0.96x of this gate, and thin-K wide GEMMs
+  ;; (4096 x 164 x 1024) 0.89x, so GEMMs at or above 2^27 multiply-adds keep the GEMM verb + epilogue kernel.
+  (def lt-small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
+    (fma-le-p m n k 134217727))
 
   ;; ---------------------------------------------------------------------------
   ;; Plan-line pass
