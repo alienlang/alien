@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 163 fns, 3 structs | 70 effectful]
+% [Alien pure view (erlang) | 164 fns, 3 structs | 71 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_write_deadline/3, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 
 %% Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
 %% single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
@@ -2821,18 +2821,33 @@ tls_seal_ku(C, Request) ->
         false -> al_cons(tls_rotate(C, tlsconnection_client(C), nil), Rec)
     end.
 
-%% Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-%% nil means the offset is no longer available to TLS and this batch must never be retried.
+%% Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+%% 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+%% offset is no longer available to TLS and this batch must never be retried.
 % local
 % !caps: !io
-% -spec tls_flush(tlsconnection(), list(string())) -> boolean().
-tls_flush(C, Acc) ->
+% -spec tls_flush(tlsconnection(), list(string()), integer()) -> boolean().
+tls_flush(C, Acc, Deadline) ->
     case (Acc =:= nil orelse Acc =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             begin
-                Pending = bytes_concat(lists:reverse(Acc)),
-                (acr_tcp_write_opt(tlsconnection_fd(C), Pending, 10000) =:= al_len(Pending))
+                Left = tls_ms_left(Deadline),
+                case (not (Left =:= 0)) of
+                    true ->
+                        begin
+                            Pending = bytes_concat(lists:reverse(Acc)),
+                            (acr_tcp_write_opt(
+    tlsconnection_fd(C),
+    Pending,
+    case (Left < 0) of
+        true -> 10000;
+        false -> Left
+    end
+) =:= al_len(Pending))
+                        end;
+                    false -> nil
+                end
             end
     end.
 
@@ -2874,14 +2889,14 @@ tls_seal_batch(C, Data, Off, Acc, N) ->
 %% these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
 % local
 % !caps: !io
-% -spec tls_write_loop(tlsconnection(), string(), integer()) -> tlsconnection() | nil.
-tls_write_loop(C, Data, Off) ->
+% -spec tls_write_loop(tlsconnection(), string(), integer(), integer()) -> tlsconnection() | nil.
+tls_write_loop(C, Data, Off, Deadline) ->
     B = tls_seal_batch(C, Data, Off, nil, 0),
-    case ((B =:= nil orelse B =:= []) orelse (not al_truthy(tls_flush(C, al_at(B, 2))))) of
+    case ((B =:= nil orelse B =:= []) orelse (not al_truthy(tls_flush(C, al_at(B, 2), Deadline)))) of
         true -> tls_abort(tlsconnection_fd(C));
         false -> case (al_at(B, 1) >= al_len(Data)) of
             true -> al_at(B, 0);
-            false -> tls_write_loop(al_at(B, 0), Data, al_at(B, 1))
+            false -> tls_write_loop(al_at(B, 0), Data, al_at(B, 1), Deadline)
         end
     end.
 
@@ -2894,7 +2909,22 @@ acr_tls_write(Conn, Data) ->
     C = tls_claim(Conn, 1, nil),
     case (C =:= nil orelse C =:= []) of
         true -> nil;
-        false -> tls_write_loop(C, Data, 0)
+        false -> tls_write_loop(C, Data, 0, -1)
+    end.
+
+%% Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+%% deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+%% nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+% !caps: !io
+% -spec acr_tls_write_deadline(tlsconnection(), string(), integer()) -> tlsconnection() | nil.
+acr_tls_write_deadline(Conn, Data, DeadlineNs) ->
+    C = tls_claim(Conn, 1, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false -> case ((DeadlineNs =< 0) orelse (tls_ms_left(DeadlineNs) =:= 0)) of
+            true -> tls_abort(tlsconnection_fd(C));
+            false -> tls_write_loop(C, Data, 0, DeadlineNs)
+        end
     end.
 
 %% Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
@@ -2907,7 +2937,7 @@ acr_tls_key_update(Conn, RequestPeer) ->
         true -> nil;
         false ->
             Ku = tls_seal_ku(C, RequestPeer),
-            case ((not (Ku =:= nil orelse Ku =:= [])) andalso al_truthy(tls_flush(C, [al_cdr(Ku)]))) of
+            case ((not (Ku =:= nil orelse Ku =:= [])) andalso al_truthy(tls_flush(C, [al_cdr(Ku)], -1))) of
                 true -> al_car(Ku);
                 false -> tls_abort(tlsconnection_fd(Conn))
             end
@@ -3477,7 +3507,7 @@ acr_tls_read_duplex(Conn, TimeoutMs, Notify) ->
 % -spec tls_send_close(tlsconnection()) -> boolean().
 tls_send_close(C) ->
     Rec = tls_seal_tx(C, 21, bytes_u16_be(256)),
-    case (not (Rec =:= nil orelse Rec =:= [])) of true -> tls_flush(C, [Rec]); false -> nil end.
+    case (not (Rec =:= nil orelse Rec =:= [])) of true -> tls_flush(C, [Rec], -1); false -> nil end.
 
 %% Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
 %% on failure close immediately because the last write's offset may be unknown.
