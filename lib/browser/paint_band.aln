@@ -11,9 +11,9 @@
           bandtemplate-cx0 bandtemplate-cx1 bandtemplate-w bandtemplate-rad
           bandtemplate-bg bandtemplate-fill bandtemplate-has-bdr bandtemplate-bdr
           bandtemplate-spans bandtemplate-caps bandtemplate-body1 bandtemplate-body4
-          band-rrect-inset make-solid-span
+          band-rrect-inset make-solid-span make-row4
           copy-contig-rows! copy-strided-rows! blit-bg-rows!
-          band-template-matches? build-band-template blit-band-template!)
+          band-template-matches? build-band-template build-band-template-bg blit-band-template!)
 
   ;; One sorted non-overlapping horizontal interval [x0..x1) inside a horizontal band.
   (struct BandSpan
@@ -63,24 +63,24 @@
                ((fx= row 4) 2) ((fx= row 5) 1) ((fx= row 6) 1) (t 0)))
         (t (fx- rad (isqrt (fx- (fx* rad rad) (fx* dy dy))))))))
 
-  ;; Exponential string doubling to build a solid-color RGBA span in O(log target) steps.
-  (def- double-span ((s str) (target i64)) -> str
-    (let ((n (len s)))
-      (cond
-        ((fx>= n target) (sub s 0 target))
-        ((fx<= (fxshl n 1) target) (double-span (cat s s) target))
-        (t (cat s (sub s 0 (fx- target n)))))))
-
-  ;; Build a solid RGBA pixel span of length `npx` pixels via O(log npx) string doubling.
+  ;; Build a solid RGBA pixel span of length `npx` pixels in ONE exact-size allocation: 4 seed bytes, then a
+  ;; distance-4 overlapping back-reference copy repeats the pixel (no doubling intermediates).
   (def make-solid-span ((npx i64) (rgba i64)) -> str
     (if (fx<= npx 0)
       ""
-      (let* ((sb (strbuf-new 4))
-             (s1 (strbuf-push-byte! sb (fxand (fxshr rgba 24) 255)))
-             (s2 (strbuf-push-byte! s1 (fxand (fxshr rgba 16) 255)))
-             (s3 (strbuf-push-byte! s2 (fxand (fxshr rgba 8) 255)))
-             (s4 (strbuf-push-byte! s3 (fxand rgba 255))))
-        (double-span (strbuf-to-str s4) (fxshl npx 2)))))
+      (let* (((s0 !strbuf) (strbuf-new (fxshl npx 2)))
+             ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr rgba 24) 255)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr rgba 16) 255)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr rgba 8) 255)))
+             ((s4 !strbuf) (strbuf-push-byte! s3 (fxand rgba 255))))
+        (strbuf-to-str (strbuf-push-backref! s4 4 (fx- (fxshl npx 2) 4))))))
+
+  ;; Four back-to-back copies of scanline `row` in one exact-size allocation (contiguous 4-row burst source).
+  (def make-row4 ((row str)) -> str
+    (let ((n (len row)))
+      (if (fx<= n 0)
+        ""
+        (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new (fxshl n 2)) row) n (fx* n 3))))))
 
   ;; Inner contiguous 16x/4x/1x row blit loop (lengths pre-validated by copy-contig-rows!).
   (def- copy-contig-go! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64) (r4 i64)
@@ -324,12 +324,18 @@
   ;; Clamps `rad` to [0..15] and uses L1-resident 4-row bursts for full-width frames.
   (def build-band-template ((w i64) (cx0 i64) (cx1 i64) (rad0 i64) (bg i64) (fill i64)
                             (has-bdr bool) (bdr i64) (spans (list BandSpan))) -> BandTemplate
+    (build-band-template-bg w cx0 cx1 rad0 bg fill has-bdr bdr spans ""))
+
+  ;; build-band-template reusing the caller's solid bg span `bg-sp0` when it is exactly `(cx1 - cx0) * 4` bytes
+  ;; (the banded painter already holds it), saving one full-row allocation per template.
+  (def build-band-template-bg ((w i64) (cx0 i64) (cx1 i64) (rad0 i64) (bg i64) (fill i64)
+                               (has-bdr bool) (bdr i64) (spans (list BandSpan)) (bg-sp0 str)) -> BandTemplate
     (let* ((rad (cond ((fx< rad0 0) 0) ((fx> rad0 15) 15) (t rad0)))
            (cw (fx- cx1 cx0)))
       (if (or (fx<= cw 0) (fx<= w 0) (fx< cx0 0) (fx> cx1 w))
         (make-bandtemplate cx0 cx1 w rad bg fill has-bdr bdr spans (vec) "" "")
         (let* ((max-card (let ((m (max-span-w spans cx0 cx1 0))) (if (fx> m 0) m 1)))
-               (bg-sp (make-solid-span cw bg))
+               (bg-sp (if (fx= (len bg-sp0) (fxshl cw 2)) bg-sp0 (make-solid-span cw bg)))
                (fill-sp (make-solid-span max-card fill))
                (bdr-sp (if has-bdr (make-solid-span max-card bdr) ""))
                (ncap (if (and has-bdr (fx< rad 1)) 1 rad))
@@ -337,7 +343,7 @@
                         has-bdr nil 0 bg-sp fill-sp bdr-sp))
                (caps (build-caps-loop 0 ncap rad cx0 cx1 spans has-bdr bg-sp fill-sp bdr-sp body1 -1 "" nil))
                (contig? (and (fx= cx0 0) (fx= cx1 w)))
-               (body4 (if contig? (let ((b2 (cat body1 body1))) (cat b2 b2)) "")))
+               (body4 (if contig? (make-row4 body1) "")))
           (make-bandtemplate cx0 cx1 w rad bg fill has-bdr bdr spans caps body1 body4)))))
 
   ;; Blit cap scanlines in vertical range [y..y-end), verifying exact scanline byte length.

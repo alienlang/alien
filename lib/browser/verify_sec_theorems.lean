@@ -4069,4 +4069,317 @@ theorem shell_anti_aba (s : ShellSlots) (i : Nat) (ops : List ShellOp) :
   have h0 : (shellStep s (.free i)).gens i = s.gens i + 1 := by simp [shellStep]
   omega
 
+-- =============================================================================
+-- V8.1 Security & Soundness Proofs (Theorems 244..267)
+-- =============================================================================
+
+/-- 56-bit ancestor Bloom filter check mirroring `web_engine.aln` (`(anc &&& req) == req`). -/
+def bloomMatches (anc req : BitVec 56) : Bool := (anc &&& req) == req
+
+/-- Theorem 244 (Ancestor Bloom Filter Bailout): when `req = 0` (bailout on escapes, quotes, or
+    non-ancestor selectors), the Bloom filter always passes (zero false negatives). -/
+theorem bloom_req_zero_always_passes (anc : BitVec 56) :
+    bloomMatches anc 0 = true := by
+  simp [bloomMatches]
+
+/-- Theorem 245 (Ancestor Bloom Filter Monotonicity): OR-ing an element's bits into the ancestor
+    mask never removes any bit required by a selector. -/
+theorem bloom_or_monotone (anc elem req : BitVec 56)
+    (h : bloomMatches anc req = true) :
+    bloomMatches (anc ||| elem) req = true := by
+  simp only [bloomMatches, beq_iff_eq] at h ⊢
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  have hi_eq := congrArg (fun x => x.getLsbD i) h
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_or] at hi_eq ⊢
+  cases ha : anc.getLsbD i <;> cases he : elem.getLsbD i <;> cases hr : req.getLsbD i <;>
+    simp_all
+
+/-- Theorem 246 (Ancestor Bloom Filter Element Self-Containment): OR-ing `elem` into `anc`
+    guarantees `elem` itself is a subset of the resulting ancestor mask. -/
+theorem bloom_elem_self_subset (anc elem : BitVec 56) :
+    bloomMatches (anc ||| elem) elem = true := by
+  simp only [bloomMatches, beq_iff_eq]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_or]
+  cases anc.getLsbD i <;> cases elem.getLsbD i <;> rfl
+
+/-- Theorem 247 (Ancestor Bloom Filter Chain Monotonicity): folding any list of ancestor element
+    bitmasks via bitwise OR preserves every previously satisfied selector requirement. -/
+theorem bloom_chain_monotone (elems : List (BitVec 56)) (req : BitVec 56) :
+    ∀ anc : BitVec 56, bloomMatches anc req = true →
+      bloomMatches (elems.foldl (· ||| ·) anc) req = true := by
+  induction elems with
+  | nil => intro anc h; exact h
+  | cons e es ih =>
+    intro anc h
+    simp only [List.foldl_cons]
+    exact ih (anc ||| e) (bloom_or_monotone anc e req h)
+
+/-- Theorem 248 (Ancestor Bloom Filter No-False-Negatives Composition): if `req` is contained in
+    the accumulated mask of a prefix of ancestors, appending any suffix of ancestors preserves the match. -/
+theorem bloom_sound_no_false_negatives (pref suff : List (BitVec 56)) (req : BitVec 56)
+    (h : (pref.foldl (· ||| ·) 0 &&& req) = req) :
+    bloomMatches ((pref ++ suff).foldl (· ||| ·) 0) req = true := by
+  rw [List.foldl_append]
+  exact bloom_chain_monotone suff req (pref.foldl (· ||| ·) 0) (by simp only [bloomMatches, beq_iff_eq]; exact h)
+
+/-- Natural-number clamp to `[lo, hi]`. -/
+def clampNat (v lo hi : Nat) : Nat :=
+  if v < lo then lo else if v > hi then hi else v
+
+private theorem clampNat_bounds (v lo hi : Nat) (hlo : lo ≤ hi) :
+    lo ≤ clampNat v lo hi ∧ clampNat v lo hi ≤ hi := by
+  unfold clampNat
+  split
+  · omega
+  · split <;> omega
+
+/-- Wasm32 physical viewport width after clamping CSS width to `[200, 4096]`, DPR Q4 to `[16, 48]`,
+    and physical pixels to `[1, 4096]`. -/
+def wasmViewportW (vw dprQ4 : Nat) : Nat :=
+  clampNat ((clampNat vw 200 4096 * clampNat dprQ4 16 48) / 16) 1 4096
+
+/-- Wasm32 physical viewport height after clamping CSS height to `[1, 4096]`, DPR Q4 to `[16, 48]`,
+    and physical pixels to `[1, 4096]`. -/
+def wasmViewportH (vh dprQ4 : Nat) : Nat :=
+  clampNat ((clampNat vh 1 4096 * clampNat dprQ4 16 48) / 16) 1 4096
+
+/-- Theorem 249 (Wasm32 Viewport Width Clamp Bounds): clamped physical width always lies in `[1, 4096]`. -/
+theorem wasm_viewport_w_bounds (vw dprQ4 : Nat) :
+    1 ≤ wasmViewportW vw dprQ4 ∧ wasmViewportW vw dprQ4 ≤ 4096 :=
+  clampNat_bounds _ 1 4096 (by omega)
+
+/-- Theorem 250 (Wasm32 Viewport Height Clamp Bounds): clamped physical height always lies in `[1, 4096]`. -/
+theorem wasm_viewport_h_bounds (vh dprQ4 : Nat) :
+    1 ≤ wasmViewportH vh dprQ4 ∧ wasmViewportH vh dprQ4 ≤ 4096 :=
+  clampNat_bounds _ 1 4096 (by omega)
+
+/-- Theorem 251 (Wasm32 RGBA Buffer 64 MiB Cap Soundness): for any untrusted `(vw, vh, dprQ4)`,
+    the clamped physical RGBA frame size satisfies `0 < w_px * h_px * 4 ≤ 67108864` (zero overflow,
+    strictly within the 64 MiB cap). -/
+theorem wasm_viewport_buf_within_64mib (vw vh dprQ4 : Nat) :
+    0 < wasmViewportW vw dprQ4 * wasmViewportH vh dprQ4 * 4 ∧
+    wasmViewportW vw dprQ4 * wasmViewportH vh dprQ4 * 4 ≤ 67108864 := by
+  have ⟨hw1, hw2⟩ := wasm_viewport_w_bounds vw dprQ4
+  have ⟨hh1, hh2⟩ := wasm_viewport_h_bounds vh dprQ4
+  constructor
+  · have hpos : 0 < wasmViewportW vw dprQ4 * wasmViewportH vh dprQ4 :=
+      Nat.mul_pos (by omega) (by omega)
+    omega
+  · have hmul : wasmViewportW vw dprQ4 * wasmViewportH vh dprQ4 ≤ 4096 * 4096 :=
+      Nat.mul_le_mul hw2 hh2
+    omega
+
+/-- Theorem 252 (Wasm32 CSS Viewport & DPR Input Clamp Bounds): CSS width, CSS height, and Q4 DPR
+    all land inside their exact verified intervals `[200, 4096]`, `[1, 4096]`, and `[16, 48]`. -/
+theorem wasm_viewport_dpr_clamp_exact (vw vh dprQ4 : Nat) :
+    200 ≤ clampNat vw 200 4096 ∧ clampNat vw 200 4096 ≤ 4096 ∧
+    1 ≤ clampNat vh 1 4096 ∧ clampNat vh 1 4096 ≤ 4096 ∧
+    16 ≤ clampNat dprQ4 16 48 ∧ clampNat dprQ4 16 48 ≤ 48 := by
+  have ⟨a1, a2⟩ := clampNat_bounds vw 200 4096 (by omega)
+  have ⟨b1, b2⟩ := clampNat_bounds vh 1 4096 (by omega)
+  have ⟨c1, c2⟩ := clampNat_bounds dprQ4 16 48 (by omega)
+  exact ⟨a1, a2, b1, b2, c1, c2⟩
+
+/-- Theorem 253 (Strip-Scroll Down Blit Bounds Safety): for `0 ≤ dy < h` and any copied row
+    `r < h - dy`, both source range `[(r + dy) * rowBytes, (r + dy + 1) * rowBytes)` and destination
+    range `[r * rowBytes, (r + 1) * rowBytes)` lie strictly within `[0, w * h * 4]`. -/
+theorem strip_scroll_down_copy_in_bounds (w h dy r : Nat)
+    (hdy : dy < h) (hr : r < h - dy) :
+    let rowBytes := w * 4
+    let bufBytes := w * h * 4
+    (r + dy) * rowBytes + rowBytes ≤ bufBytes ∧ r * rowBytes + rowBytes ≤ bufBytes := by
+  intro rowBytes bufBytes
+  have h1 : (r + dy + 1) * rowBytes ≤ h * rowBytes := Nat.mul_le_mul_right rowBytes (by omega)
+  have h2 : (r + 1) * rowBytes ≤ h * rowBytes := Nat.mul_le_mul_right rowBytes (by omega)
+  have hbuf : h * rowBytes = bufBytes := by
+    show h * (w * 4) = w * h * 4
+    rw [Nat.mul_comm w h, Nat.mul_assoc]
+  have ha : (r + dy) * rowBytes + rowBytes = (r + dy + 1) * rowBytes := (Nat.succ_mul (r + dy) rowBytes).symm
+  have hb : r * rowBytes + rowBytes = (r + 1) * rowBytes := (Nat.succ_mul r rowBytes).symm
+  omega
+
+/-- Theorem 254 (Strip-Scroll Up Blit Bounds Safety): for `0 ≤ dy < h` and any copied row
+    `r < h - dy`, both source range `[r * rowBytes, (r + 1) * rowBytes)` and destination range
+    `[(r + dy) * rowBytes, (r + dy + 1) * rowBytes)` lie strictly within `[0, w * h * 4]`. -/
+theorem strip_scroll_up_copy_in_bounds (w h dy r : Nat)
+    (hdy : dy < h) (hr : r < h - dy) :
+    let rowBytes := w * 4
+    let bufBytes := w * h * 4
+    r * rowBytes + rowBytes ≤ bufBytes ∧ (r + dy) * rowBytes + rowBytes ≤ bufBytes := by
+  have ⟨hsrc, hdst⟩ := strip_scroll_down_copy_in_bounds w h dy r hdy hr
+  exact ⟨hdst, hsrc⟩
+
+/-- Theorem 255 (Strip-Scroll Down Exposed Strip Bounds): the newly exposed bottom strip
+    `[h - dy, h)` lies strictly inside `[0, h]` with height `dy < h`. -/
+theorem strip_scroll_down_exposed_in_bounds (h dy : Nat) (hdy : dy < h) :
+    let stripY := h - dy
+    let stripH := dy
+    stripY ≤ h ∧ stripH < h ∧ stripY + stripH = h := by
+  omega
+
+/-- Theorem 256 (Strip-Scroll Up Exposed Strip Bounds): the newly exposed top strip `[0, dy)` lies
+    strictly inside `[0, h]` with height `dy < h`. -/
+theorem strip_scroll_up_exposed_in_bounds (h dy : Nat) (hdy : dy < h) :
+    let stripY := 0
+    let stripH := dy
+    stripY + stripH ≤ h ∧ stripH < h := by
+  omega
+
+/-- Theorem 257 (Strip-Scroll Zero-Delta Identity): when `dy = 0`, all `h` rows are retained and
+    the exposed strip has zero height. -/
+theorem strip_scroll_zero_dy_noop (h : Nat) :
+    h - 0 = h ∧ (0 : Nat) + 0 = 0 := by
+  omega
+
+/-- Bounded JS `String.prototype.repeat` output length under the 64 KiB (65536-byte) cap. -/
+def jsRepeatLen (baseLen repCnt : Nat) : Option Nat :=
+  if baseLen = 0 ∨ repCnt = 0 then some 0
+  else if repCnt ≤ 65536 / baseLen then some (baseLen * repCnt)
+  else none
+
+/-- Theorem 258 (JS String 64 KiB Output Cap Soundness): every accepted `jsRepeatLen` result
+    satisfies `outLen ≤ 65536`. -/
+theorem js_repeat_cap_sound (baseLen repCnt outLen : Nat)
+    (h : jsRepeatLen baseLen repCnt = some outLen) :
+    outLen ≤ 65536 := by
+  unfold jsRepeatLen at h
+  split at h
+  · injection h with heq
+    omega
+  · split at h
+    · rename_i hne hle
+      injection h with heq
+      have hpos : 0 < baseLen := by omega
+      have hmul : baseLen * repCnt ≤ baseLen * (65536 / baseLen) := Nat.mul_le_mul_left baseLen hle
+      have hdiv : baseLen * (65536 / baseLen) ≤ 65536 := Nat.mul_div_le 65536 baseLen
+      omega
+    · cases h
+
+/-- Theorem 259 (JS `repeat(0)` and `"".repeat(n)` O(1) Zero-Length Guarantee): repeating 0 times
+    or repeating an empty string always produces length 0 regardless of the other operand. -/
+theorem js_repeat_zero_o1 (baseLen repCnt : Nat) :
+    jsRepeatLen baseLen 0 = some 0 ∧ jsRepeatLen 0 repCnt = some 0 := by
+  simp [jsRepeatLen]
+
+/-- Single JS VM fuel-metering deduction step. -/
+def jsFuelStep (fuel cost : Nat) : Option Nat :=
+  if fuel < cost then none else some (fuel - cost)
+
+/-- Execute a sequence of JS fuel deductions, short-circuiting on exhaustion (`none`). -/
+def jsFuelRun : Option Nat → List Nat → Option Nat
+  | none, _ => none
+  | some f, [] => some f
+  | some f, c :: cs => jsFuelRun (jsFuelStep f c) cs
+
+/-- Theorem 260 (JS Fuel Single-Step Monotonicity): a single fuel step never increases remaining
+    fuel, and any positive cost strictly decreases it. -/
+theorem js_fuel_step_monotone (fuel cost fuel' : Nat)
+    (h : jsFuelStep fuel cost = some fuel') :
+    fuel' ≤ fuel ∧ (0 < cost → fuel' < fuel) := by
+  unfold jsFuelStep at h
+  split at h
+  · cases h
+  · injection h with heq
+    omega
+
+/-- Theorem 261 (JS Fuel Trace Monotonicity): across any sequence of JS operations, remaining fuel
+    never increases above its initial budget. -/
+theorem js_fuel_trace_monotone (costs : List Nat) :
+    ∀ fuel0 fuel' : Nat, jsFuelRun (some fuel0) costs = some fuel' → fuel' ≤ fuel0 := by
+  induction costs with
+  | nil =>
+    intro fuel0 fuel' h
+    simp only [jsFuelRun] at h
+    injection h with heq
+    omega
+  | cons c cs ih =>
+    intro fuel0 fuel' h
+    simp only [jsFuelRun] at h
+    cases hstep : jsFuelStep fuel0 c with
+    | none =>
+      rw [hstep] at h
+      simp [jsFuelRun] at h
+    | some f1 =>
+      rw [hstep] at h
+      have hf1 := (js_fuel_step_monotone fuel0 c f1 hstep).1
+      have hf2 := ih f1 fuel' h
+      omega
+
+/-- Theorem 262 (JS Fuel Exhaustion Termination): any sequence of strictly positive-cost operations
+    longer than `fuel0` necessarily exhausts fuel (`none`). -/
+theorem js_fuel_exhaustion_bounded (costs : List Nat) :
+    ∀ fuel0 : Nat, (∀ c ∈ costs, 0 < c) → fuel0 < costs.length →
+      jsFuelRun (some fuel0) costs = none := by
+  induction costs with
+  | nil => intro fuel0 _ hlen; simp at hlen
+  | cons c cs ih =>
+    intro fuel0 hpos hlen
+    simp only [jsFuelRun]
+    have hc : 0 < c := hpos c (List.mem_cons_self ..)
+    cases hstep : jsFuelStep fuel0 c with
+    | none => simp [jsFuelRun]
+    | some f1 =>
+      have hlt : f1 < fuel0 := (js_fuel_step_monotone fuel0 c f1 hstep).2 hc
+      have hpos' : ∀ x ∈ cs, 0 < x := fun x hx => hpos x (List.mem_cons_of_mem c hx)
+      simp only [List.length_cons] at hlen
+      exact ih f1 hpos' (by omega)
+
+/-- Exact-match padlock rule for Wikipedia REST transport (`via == "wikipedia-rest"` over HTTPS). -/
+def wikiRestPadlock (scheme via : String) : Bool :=
+  scheme == "https" && via == "wikipedia-rest"
+
+/-- Exact-match host allowlist for HTTP fallback (no prefix, suffix, or subdomain wildcards). -/
+def httpFallbackAllowed (host : String) (allowlist : List String) : Bool :=
+  allowlist.any (fun h => h == host)
+
+/-- Theorem 263 (Wikipedia REST Padlock Exactness): the `wikipedia-rest` padlock holds if and only
+    if the scheme is strictly `"https"` and the transport tag is strictly `"wikipedia-rest"`. -/
+theorem wiki_rest_padlock_exact (scheme via : String) :
+    wikiRestPadlock scheme via = true ↔ scheme = "https" ∧ via = "wikipedia-rest" := by
+  simp [wikiRestPadlock]
+
+/-- Theorem 264 (HTTP Downgrade Allowlist Exact Membership): HTTP fallback is permitted if and only
+    if the host matches an entry in the allowlist byte-for-byte. -/
+theorem http_allowlist_exact_membership (host : String) (allowlist : List String) :
+    httpFallbackAllowed host allowlist = true ↔ host ∈ allowlist := by
+  induction allowlist with
+  | nil => simp [httpFallbackAllowed]
+  | cons h hs ih =>
+    simp only [httpFallbackAllowed, List.any_cons, Bool.or_eq_true, beq_iff_eq, List.mem_cons]
+    constructor
+    · intro hor
+      cases hor with
+      | inl heq => exact Or.inl heq.symm
+      | inr hmem => exact Or.inr (ih.mp hmem)
+    · intro hor
+      cases hor with
+      | inl heq => exact Or.inl heq.symm
+      | inr hmem => exact Or.inr (ih.mpr hmem)
+
+/-- Theorem 265 (Empty HTTP Allowlist Denies All Hosts): when no HTTP fallback host is configured,
+    no host is ever allowed over plaintext HTTP. -/
+theorem http_allowlist_empty_denies_all (host : String) :
+    httpFallbackAllowed host [] = false := by
+  rfl
+
+/-- Theorem 266 (HTTP Allowlist Subdomain and Suffix Spoof Rejection): an allowlist containing
+    `"info.cern.ch"` rejects `"evil-info.cern.ch"`, `"sub.info.cern.ch"`, and `"info.cern.ch.evil.com"`. -/
+theorem http_allowlist_rejects_subdomain_spoof :
+    httpFallbackAllowed "evil-info.cern.ch" ["info.cern.ch"] = false ∧
+    httpFallbackAllowed "sub.info.cern.ch" ["info.cern.ch"] = false ∧
+    httpFallbackAllowed "info.cern.ch.evil.com" ["info.cern.ch"] = false := by
+  decide
+
+/-- Theorem 267 (Origin Lock Prevents Arbitrary HTTP Downgrade): for any host absent from the exact
+    HTTP fallback allowlist, plaintext HTTP is rejected regardless of prior HTTPS state. -/
+theorem origin_lock_no_arbitrary_http_downgrade (host : String) (allowlist : List String)
+    (hnot : host ∉ allowlist) :
+    httpFallbackAllowed host allowlist = false := by
+  cases h : httpFallbackAllowed host allowlist with
+  | false => rfl
+  | true => exact False.elim (hnot ((http_allowlist_exact_membership host allowlist).mp h))
+
 end AlienBrowserSec
