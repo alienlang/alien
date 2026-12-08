@@ -1172,16 +1172,19 @@ def xa_obj_compact_bss_syms(sorted, bss_sz, ref_m, prev_end, new_off, acc):
         else:
             return xa_obj_compact_bss_syms(tail(sorted), bss_sz, ref_m, next_off, new_off, acc)
 
-# Prune unreferenced standalone runtime `.bss` buffers from an ObjBundle before ELF64, Mach-O, or PE/COFF emission.
-# Fails closed (returning `bundle` unchanged) if `xa_bss_base` is referenced, any global lies in `.bss`, or any
-# non-runtime `.bss` layout is present.
+# Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+# emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+# is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
 def xa_obj_prune_bss_bundle(bundle):
     bss_sz = xa_obj_b_bss(bundle)
     trelocs = xa_obj_b_trelocs(bundle)
     drelocs = xa_obj_b_drelocs(bundle)
     local_defs = xa_obj_b_locals(bundle)
     global_defs = xa_obj_b_globals(bundle)
-    if ((not numberp(bss_sz)) or (bss_sz <= 0) or al_truthy(xa_obj_has_bss_global_p(global_defs))):
+    if ((not al_truthy(xa_obj_b_lib_p(bundle))) or
+        (not numberp(bss_sz)) or
+        (bss_sz <= 0) or
+        al_truthy(xa_obj_has_bss_global_p(global_defs))):
         return bundle
     else:
         ref_m = xa_obj_bss_dreloc_refs(drelocs, xa_obj_bss_treloc_refs(trelocs, {}))

@@ -1325,16 +1325,19 @@ fn xa_obj_compact_bss_syms(sorted: Val, bss_sz: Val, ref_m: Val, prev_end: Val, 
     }
 }
 
-/// Prune unreferenced standalone runtime `.bss` buffers from an ObjBundle before ELF64, Mach-O, or PE/COFF emission.
-/// Fails closed (returning `bundle` unchanged) if `xa_bss_base` is referenced, any global lies in `.bss`, or any
-/// non-runtime `.bss` layout is present.
+/// Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+/// emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+/// is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
 pub fn xa_obj_prune_bss_bundle(bundle: Val) -> Val {
     let bss_sz = xa_obj_b_bss(bundle);
     let trelocs = xa_obj_b_trelocs(bundle);
     let drelocs = xa_obj_b_drelocs(bundle);
     let local_defs = xa_obj_b_locals(bundle);
     let global_defs = xa_obj_b_globals(bundle);
-    if ((!numberp(bss_sz)) || (bss_sz <= 0) || al_truthy(&(xa_obj_has_bss_global_p(global_defs)))) {
+    if ((!al_truthy(&(xa_obj_b_lib_p(bundle)))) ||
+        (!numberp(bss_sz)) ||
+        (bss_sz <= 0) ||
+        al_truthy(&(xa_obj_has_bss_global_p(global_defs)))) {
         bundle
     } else {
         let ref_m = xa_obj_bss_dreloc_refs(drelocs, xa_obj_bss_treloc_refs(trelocs, HashMap::new()));

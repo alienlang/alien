@@ -1370,9 +1370,9 @@ function xaObjCompactBssSyms(sorted: unknown, bssSz: unknown, refM: unknown, pre
 }
 
 /**
- * Prune unreferenced standalone runtime `.bss` buffers from an ObjBundle before ELF64, Mach-O, or PE/COFF emission.
- * Fails closed (returning `bundle` unchanged) if `xa_bss_base` is referenced, any global lies in `.bss`, or any
- * non-runtime `.bss` layout is present.
+ * Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+ * emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+ * is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
  */
 export function xaObjPruneBssBundle(bundle: unknown): unknown {
   const bssSz = xaObjBBss(bundle);
@@ -1380,7 +1380,10 @@ export function xaObjPruneBssBundle(bundle: unknown): unknown {
   const drelocs = xaObjBDrelocs(bundle);
   const localDefs = xaObjBLocals(bundle);
   const globalDefs = xaObjBGlobals(bundle);
-  if (((!numberp(bssSz)) || (bssSz <= 0n) || al_truthy(xaObjHasBssGlobalP(globalDefs)))) {
+  if (((!al_truthy(xaObjBLibP(bundle))) ||
+    (!numberp(bssSz)) ||
+    (bssSz <= 0n) ||
+    al_truthy(xaObjHasBssGlobalP(globalDefs)))) {
     return bundle;
   } else {
     const refM = xaObjBssDrelocRefs(drelocs, xaObjBssTrelocRefs(trelocs, new Map()));
