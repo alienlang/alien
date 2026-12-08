@@ -1,0 +1,43 @@
+;;; examples/alienpic/studio/studio_bridges.aln -- Wave 13E Opt-in AlienPic Studio
+;;; Companion Mobile Pillar Bridge Showcase (touch.bridges -> ml_mobile, mobile-media,
+;;; audio-dsp, db-mobile).
+;;;
+;;; Strictly opt-in: importing nothing from touch.bridges adds 0 bytes to core
+;;; lib/touch or AM_SLAB_WIDGET. Verified --caps none --strict-types (0 !dyn).
+
+(import touch.bridges :as br)
+
+(def- need ((ok bool) (msg str)) -> i64 !io
+  (if ok
+    0
+    (progn
+      (print-err (cat "[FAIL] studio_bridges: " msg))
+      (error msg)
+      1)))
+
+(def- check-bridge ((label str) (res br/BridgeResult) (want-kind str)) -> i64 !io
+  (match res
+    ((br/BridgeOk spec)
+     (progn
+       (need (equal (br/bridgespec-kind spec) want-kind) (cat label " kind mismatch"))
+       (need (br/bridge-kind-known? (br/bridgespec-kind spec)) (cat label " unknown kind"))
+       (need (br/bridge-fits-120hz? spec) (cat label " must fit 120 Hz 8.33 ms budget"))
+       (need (br/bridge-config-clean? spec) (cat label " config JSON clean"))
+       (print (cat "[OK] studio bridge " label ": " (br/bridgespec-kind spec)
+                   " budget_us=" (str (br/bridgespec-budget-us spec))
+                   " cfg=" (br/bridgespec-config-json spec)))
+       0))
+    ((br/BridgeErr code msg)
+     (need nil (cat label " unexpected err " (str code) ": " msg)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
+         (aud-res (br/bridge-audio-spec (br/make-audiobridgecfg "shutter_fx" 48000 128)))
+         (med-res (br/bridge-media-spec (br/make-mediabridgecfg "studio_preview" "webp" "bloom_hdr")))
+         (db-res (br/bridge-db-spec (br/make-dbbridgecfg "alienpic_local" "hnsw" "favorites_v1"))))
+    (check-bridge "ml_mobile" ml-res (br/BRIDGE-KIND-ML))
+    (check-bridge "audio_dsp" aud-res (br/BRIDGE-KIND-AUDIO))
+    (check-bridge "mobile_media" med-res (br/BRIDGE-KIND-MEDIA))
+    (check-bridge "db_mobile" db-res (br/BRIDGE-KIND-DB))
+    (print "[PASS] AlienPic Studio: all 4 companion pillar bridge descriptors validated under 120 Hz budget")
+    0))
