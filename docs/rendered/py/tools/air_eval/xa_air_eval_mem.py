@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 185 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -475,7 +475,8 @@ def xaire_fact_valid_str_p(s: Any) -> bool:
         )
     )
 
-# Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
+# Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`,
+# and the W13-C claims `(len-lin K (C P) ...)` and `(shape NAME)`; the internal `(cert ...)` wrapper is rejected.
 def xaire_parse_fact(form: Any) -> XaaeParseRes:
     if symbolp(form):
         s = symbol_to_string(form)
@@ -516,10 +517,53 @@ def xaire_parse_fact(form: Any) -> XaaeParseRes:
                 return xaire_ok(["len-of", vn])
             else:
                 return xaire_err("invalid len-of in fact")
+        elif (al_equal(hd, "len-lin") and (n >= 2)):
+            return xaire_parse_len_lin(form)
+        elif (al_equal(hd, "shape") and al_num_eq(n, 2)):
+            nm = xaire_ident_str(nth(1, form))
+            if (stringp(nm) and (al_len(nm) > 0)):
+                return xaire_ok(["shape", nm])
+            else:
+                return xaire_err("invalid shape in fact")
+        elif al_equal(hd, "cert"):
+            return xaire_err("air-parse: reserved (cert ...) fact")
         else:
             return xaire_err("invalid fact form")
     else:
         return xaire_err("invalid fact form")
+
+# Parses a W13-C `(len-lin K (C P) ...)` claim (Section 7.2 schema: integer `|K| < 2^40`, `K >= 0` without peers, at
+# most 4 peer terms with `1 <= C <= 2^16` naming SSA values) into `("len-lin" K (C "P") ...)`; the claim is inert
+# and only checked dynamically under `--check-facts`.
+def xaire_parse_len_lin(form: Any) -> XaaeParseRes:
+    k = nth(1, form)
+    ts = xaire_parse_len_lin_terms(tail(tail(form)), None)
+    if (numberp(k) and
+        (not f64p(k)) and
+        (k < 1099511627776) and
+        (k > -1099511627776) and
+        (not al_eq(ts, sym("bad"))) and
+        (pairp(ts) or (k >= 0)) and
+        (xaire_list_len(ts) <= 4)):
+        return xaire_ok(cons("len-lin", cons(k, ts)))
+    else:
+        return xaire_err("invalid len-lin in fact")
+
+# `(C "P")` peer terms of a parsed `len-lin` form, or 'bad.
+def xaire_parse_len_lin_terms(xs: Any, acc: Any) -> Any:
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(head(xs)) and
+        al_truthy(xaire_proper_list_p(head(xs))) and
+        al_num_eq(xaire_list_len(head(xs)), 2) and
+        numberp(nth(0, head(xs))) and
+        (not f64p(nth(0, head(xs)))) and
+        (nth(0, head(xs)) >= 1) and
+        (nth(0, head(xs)) <= 65536) and
+        stringp(xaire_val_ident_str(nth(1, head(xs))))):
+        return xaire_parse_len_lin_terms(tail(xs), cons([nth(0, head(xs)), xaire_val_ident_str(nth(1, head(xs)))], acc))
+    else:
+        return sym("bad")
 
 # Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error.
 def xaire_parse_facts_loop(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:

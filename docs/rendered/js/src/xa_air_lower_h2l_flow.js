@@ -3389,7 +3389,14 @@ function xaAirH2lBceInbP(r, i, ml) {
  * in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
  */
 function xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, acc) {
-  const ml1 = xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml);
+  const ml1 = xaAirWproofLinAddOff(
+    op,
+    ins,
+    subst,
+    valtbl,
+    blocks,
+    xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
+  );
   const vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks);
   if (((!(vr === null)) && al_truthy(xaAirH2lBceInbP(head(vr), tail(vr), ml1)))) {
     return cons(ml1, vecSet(acc, 1n, xaSbPut(head(head(xaAirInstDsts(ins))), true, al_vec_ref(acc, 1n))));
@@ -3547,7 +3554,6 @@ function xaAirH2lBceOblFail(obl, subst, valtbl, blocks, ends, acc) {
 }
 
 /** True when `n` is an exact integer within the H2L linear arithmetic budget. */
-// local
 function xaAirLinOkP(n) {
   return (
     numberp(n) &&
@@ -3556,7 +3562,6 @@ function xaAirLinOkP(n) {
 }
 
 /** Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms. */
-// local
 function xaAirLinAddTerm(root, sc, ts, acc) {
   if ((sc === 0n)) {
     return xaRevPrepend(acc, ts);
@@ -3609,7 +3614,6 @@ function xaAirLinArithOp(ins) {
 }
 
 /** Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic. */
-// local
 function xaAirLinEvalStk(stk, c0, ts, steps, subst, valtbl, blocks, lenof) {
   if ((stk === null)) {
     return cons(c0, ts);
@@ -3677,7 +3681,6 @@ function xaAirLinEvalStk(stk, c0, ts, steps, subst, valtbl, blocks, lenof) {
 }
 
 /** Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms. */
-// local
 function xaAirLinSubTs(bts, ts) {
   if (((bts === null) || al_eq(ts, sym("bad")))) {
     return ts;
@@ -3692,7 +3695,6 @@ function xaAirLinSubTs(bts, ts) {
 }
 
 /** Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow. */
-// local
 function xaAirLinSub(ea, eb, cshift) {
   const c0 = ((head(ea) - head(eb)) - cshift);
   const ts = (al_truthy(xaAirLinOkP(c0)) ? xaAirLinSubTs(tail(eb), tail(ea)) : sym("bad"));
@@ -3744,7 +3746,7 @@ function xaAirLinRecNeg(p, cp, c, neg, ml) {
     const ml1 = (
       ((dq >= cp) && (!(al_equal(p, q))))
         ? (() => {
-          const ml0 = xaAirLinPutGe(p, q, ml);
+          const ml0 = xaAirWproofLinPutOff(p, q, ((cp === 1n) ? c : 0n), xaAirLinPutGe(p, q, ml));
           const mq = xaAirH2lBceMinlen(q, ml0);
           const mp = ((mq === null) ? null : (mq + al_wrap(al_div(c, cp))));
           if (((!(mp === null)) && al_truthy(xaAirLinOkP(mp)))) {
@@ -3760,7 +3762,6 @@ function xaAirLinRecNeg(p, cp, c, neg, ml) {
 }
 
 /** Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only. */
-// local
 function xaAirLinRecordGe(diff, ml) {
   if ((diff === null)) {
     return ml;
@@ -3960,7 +3961,7 @@ function xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml, obl) 
  * Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
  * (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
  * length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
- * one equal-length class. `cls` accumulates `(ID . first-param)`.
+ * one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
  */
 function xaAirH2lBceParamFacts(ps, cls, ml) {
   if ((ps === null)) {
@@ -3985,6 +3986,8 @@ function xaAirH2lBceParamFactList(fs, pn, cls, ml) {
       return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lBceAddGe0(pn, ml));
     } else if ((al_equal(hd, "len-is") && (n === 2n) && numberp(nth(1n, f)) && (nth(1n, f) >= 0n))) {
       return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lVsSetExact(pn, "gen", nth(1n, f), xaAirH2lVsRaise(pn, nth(1n, f), ml)));
+    } else if ((al_equal(hd, "cert") && (n === 2n))) {
+      return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirWproofSeedCert(pn, nth(1n, f), ml));
     } else if ((al_equal(hd, "len-class") && (n === 2n))) {
       const id = al_str(nth(1n, f));
       const hit = xaSbGetVal(id, cls);
@@ -4554,7 +4557,7 @@ function xaAirH2lVsLeave(b, st) {
  * (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
  */
 function xaAirH2lFnWithData(fn0, dataMap) {
-  const fn = xaAirSbfFn(fn0);
+  const fn = xaAirSbfFn(xaAirWproofGate(fn0, dataMap));
   const fparams = xaAirFnParams(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -4611,11 +4614,11 @@ function xaAirH2lFnWithData(fn0, dataMap) {
   const st1 = xaAirH2lBlksLoop(blocks, 0n, nb, valtbl, fp, seed, st0);
   const tt = xaAirH2lStTraptype(st1);
   const st2 = (pairp(tt) ? xaAirH2lEmitSharedTrapBlks(tt, st1) : st1);
-  const rawBlks = reverse(xaAirH2lStFblks(st2));
+  const rawBlks = xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)));
   const bi = xaAirLBuildBlksLoop(rawBlks, 0n, null, null, null, new Map(), null, 0n, new Map());
   return xaAirMkFn(
     xaAirFnName(fn),
-    fparams,
+    xaAirWproofStripPs(fparams),
     xaAirFnRets(fn),
     xaAirFnEffects(fn),
     xaAirFnCaps(fn),

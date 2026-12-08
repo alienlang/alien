@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -15,6 +15,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -1859,7 +1860,8 @@ pub fn xa_xif_item_kind_p(it: Val, kind: Val) -> Val {
 }
 
 /// Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
-/// linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
+/// linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`,
+/// and W13-C `abi-entry` records, which are no meta forms, to `xa-xif-abi-entry-stale-items`).
 pub fn xa_xif_pick_item_metas(items: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
@@ -1867,7 +1869,8 @@ pub fn xa_xif_pick_item_metas(items: Val, acc: Val) -> Val {
         let it = head(items);
         xa_xif_pick_item_metas(tail(items), if (al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) &&
                 (!al_truthy(&(xa_xif_dbase_pin_item_p(it)))) &&
-                (!(al_truthy(&(xa_tgx_meta_p(nth(1, it))))))) {
+                (!(al_truthy(&(xa_tgx_meta_p(nth(1, it)))))) &&
+                (!al_truthy(&(xa_xif_abi_item_p(it))))) {
             cons(nth(1, it), acc)
         } else {
             acc
@@ -3329,10 +3332,568 @@ pub fn xa_check_enc_sizes(codeinsts: Val) -> Val {
     xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
 }
 
-/// Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
-/// ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
-/// the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+/// Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
+/// per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/w13c_abi_entry_test).
+pub fn xa_ir_enc_tile_hex(insts: Val, lbls: Val) -> Val {
+    xa_ir_enc_tile_loop(insts, 0, lbls, None)
+}
+
+/// Encoding loop of xa-ir-enc-tile-hex at address `pos`.
+pub fn xa_ir_enc_tile_loop(insts: Val, pos: Val, lbls: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse(acc)
+    } else {
+        let chs = reverse(xa_enc_inst_raw(head(insts), pos, lbls, None));
+        xa_ir_enc_tile_loop(tail(insts), al_wrap((pos + xa_enc_chunks_len(chs, 0))), lbls, cons(xa_chunks_to_hex_safe(chs), acc))
+    }
+}
+
+/// SHA-256 round constants.
+pub fn xa_xif_sha_k() -> Val {
+    vec![
+        1116352408,
+        1899447441,
+        3049323471,
+        3921009573,
+        961987163,
+        1508970993,
+        2453635748,
+        2870763221,
+        3624381080,
+        310598401,
+        607225278,
+        1426881987,
+        1925078388,
+        2162078206,
+        2614888103,
+        3248222580,
+        3835390401,
+        4022224774,
+        264347078,
+        604807628,
+        770255983,
+        1249150122,
+        1555081692,
+        1996064986,
+        2554220882,
+        2821834349,
+        2952996808,
+        3210313671,
+        3336571891,
+        3584528711,
+        113926993,
+        338241895,
+        666307205,
+        773529912,
+        1294757372,
+        1396182291,
+        1695183700,
+        1986661051,
+        2177026350,
+        2456956037,
+        2730485921,
+        2820302411,
+        3259730800,
+        3345764771,
+        3516065817,
+        3600352804,
+        4094571909,
+        275423344,
+        430227734,
+        506948616,
+        659060556,
+        883997877,
+        958139571,
+        1322822218,
+        1537002063,
+        1747873779,
+        1955562222,
+        2024104815,
+        2227730452,
+        2361852424,
+        2428436474,
+        2756734187,
+        3204031479,
+        3329325298
+    ]
+}
+
+/// 32-bit right rotation of `x` by `n`.
+pub fn xa_xif_rotr(x: Val, n: Val) -> Val {
+    ((x >> (n & 63)) | al_wrap(((x & al_wrap((al_wrap((1 << (n & 63))) - 1))) << (al_wrap((32 - n)) & 63))))
+}
+
+/// Message bytes of string `s` (positions `i..`) consed in reverse onto `acc`.
+pub fn xa_xif_sha_bytes(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_xif_sha_bytes(s, al_wrap((i + 1)), n, cons(al_at(s, i), acc))
+    }
+}
+
+/// `k` zero bytes consed onto `acc`.
+pub fn xa_xif_sha_zeros(k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        acc
+    } else {
+        xa_xif_sha_zeros(al_wrap((k - 1)), cons(0, acc))
+    }
+}
+
+/// Big-endian bytes of the 64-bit bit length `bits`, the last `k` of them consed onto `acc` (low byte first).
+pub fn xa_xif_sha_len(bits: Val, k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        acc
+    } else {
+        xa_xif_sha_len((bits >> 8), al_wrap((k - 1)), cons((bits & 255), acc))
+    }
+}
+
+/// Padded message of `s` as a byte vector (a multiple of 64 bytes).
+pub fn xa_xif_sha_pad(s: Val) -> Val {
+    let n = s.len();
+    let r0 = cons(128, xa_xif_sha_bytes(s, 0, n, None));
+    let z = (al_wrap((56 - al_mod(al_wrap((n + 1)), 64))) & 63);
+    let r1 = xa_xif_sha_zeros(z, r0);
+    xa_air_list_to_vec(xa_rev_prepend(r1, xa_xif_sha_len(al_wrap((n * 8)), 8, None)))
+}
+
+/// Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
+pub fn xa_xif_sha_w(m: Val, off: Val, t: Val, ws: Val) -> Val {
+    if (t < 16) {
+        (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4 * t))))) << 24)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 1))))) << 16)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 2))))) << 8)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 3))))))))
+    } else {
+        let w2 = nth(1, ws);
+        let w7 = nth(6, ws);
+        let w15 = nth(14, ws);
+        let w16 = nth(15, ws);
+        let s0 = (xa_xif_rotr(w15, 7) ^ (xa_xif_rotr(w15, 18) ^ (w15 >> 3)));
+        let s1 = (xa_xif_rotr(w2, 17) ^ (xa_xif_rotr(w2, 19) ^ (w2 >> 10)));
+        (al_wrap((al_wrap((w16 + s0)) + al_wrap((w7 + s1)))) & 4294967295)
+    }
+}
+
+/// The 64 schedule words of the block at `off`, in reverse order.
+pub fn xa_xif_sha_sched(m: Val, off: Val, t: Val, ws: Val) -> Val {
+    if (t >= 64) {
+        ws
+    } else {
+        xa_xif_sha_sched(m, off, al_wrap((t + 1)), cons(xa_xif_sha_w(m, off, t, ws), ws))
+    }
+}
+
+/// Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
+pub fn xa_xif_sha_rounds(st: Val, w: Val, t: Val, k: Val) -> Val {
+    if (t >= 64) {
+        st
+    } else {
+        let a = nth(0, st);
+        let b = nth(1, st);
+        let c = nth(2, st);
+        let d = nth(3, st);
+        let e = nth(4, st);
+        let f = nth(5, st);
+        let g = nth(6, st);
+        let h = nth(7, st);
+        let s1 = (xa_xif_rotr(e, 6) ^ (xa_xif_rotr(e, 11) ^ xa_xif_rotr(e, 25)));
+        let ch = ((e & f) ^ ((e ^ 4294967295) & g));
+        let t1 = (al_wrap((al_wrap((h + s1)) + al_wrap((ch + al_wrap((al_vec_ref(k, t) + al_vec_ref(w, t))))))) & 4294967295);
+        let s0 = (xa_xif_rotr(a, 2) ^ (xa_xif_rotr(a, 13) ^ xa_xif_rotr(a, 22)));
+        let mj = ((a & b) ^ ((a & c) ^ (b & c)));
+        let t2 = (al_wrap((s0 + mj)) & 4294967295);
+        xa_xif_sha_rounds(vec![(al_wrap((t1 + t2)) & 4294967295), a, b, c, (al_wrap((d + t1)) & 4294967295), e, f, g], w, al_wrap((t + 1)), k)
+    }
+}
+
+/// Pairwise 32-bit sums of state lists `xs` and `ys`.
+pub fn xa_xif_sha_add(xs: Val, ys: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_xif_sha_add(tail(xs), tail(ys), cons((al_wrap((head(xs) + head(ys))) & 4294967295), acc))
+    }
+}
+
+/// Hash state after the blocks of padded message `m` from byte offset `off`.
+pub fn xa_xif_sha_blocks(m: Val, off: Val, hs: Val, k: Val) -> Val {
+    if (off >= m.len()) {
+        hs
+    } else {
+        let w = xa_air_list_to_vec(reverse(xa_xif_sha_sched(m, off, 0, None)));
+        xa_xif_sha_blocks(m, al_wrap((off + 64)), xa_xif_sha_add(hs, xa_xif_sha_rounds(hs, w, 0, k), None), k)
+    }
+}
+
+/// Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
+pub fn xa_xif_sha_hex8(x: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        xa_xif_sha_hex8(x, al_wrap((i - 1)), cons(
+            (&"0123456789abcdef"[((x >> (al_wrap((4 * i)) & 63)) & 15)..al_wrap((((x >> (al_wrap((4 * i)) & 63)) & 15) + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+            acc
+        ))
+    }
+}
+
+/// Lowercase hex SHA-256 digest of the byte string `s`.
+pub fn xa_xif_sha256_hex(s: Val) -> Val {
+    let hs = xa_xif_sha_blocks(xa_xif_sha_pad(s), 0, vec![1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], xa_xif_sha_k());
+    xa_join_rev(xa_xif_sha_hex_loop(hs, None))
+}
+
+/// Hex digits of every state word of `hs`, consed in order for xa-join-rev.
+pub fn xa_xif_sha_hex_loop(hs: Val, acc: Val) -> Val {
+    if hs.is_none() {
+        acc
+    } else {
+        xa_xif_sha_hex_loop(tail(hs), xa_xif_sha_hex8(head(hs), 7, acc))
+    }
+}
+
+/// True for one record field `(key ...)` whose key is `k`.
+pub fn xa_xif_abi_field_p(f: Val, k: Val) -> Val {
+    (pairp(f) && (symbolp(head(f)) && (string_downcase(head(f).to_string()) == k)))
+}
+
+/// Field `(k ...)` of `abi-entry` record `m`, else nil.
+pub fn xa_xif_abi_field(m: Val, k: Val) -> Val {
+    if (!pairp(m)) {
+        None
+    } else if al_truthy(&(xa_xif_abi_field_p(head(m), k))) {
+        head(m)
+    } else {
+        xa_xif_abi_field(tail(m), k)
+    }
+}
+
+/// True for an `(abi-entry ...)` record form.
+pub fn xa_xif_abi_entry_p(m: Val) -> Val {
+    (pairp(m) && (symbolp(head(m)) && (string_downcase(head(m).to_string()) == "abi-entry")))
+}
+
+/// Record fields of `m` (after the head and the two names) without the `obj` field.
+pub fn xa_xif_abi_no_obj(fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_xif_abi_field_p(head(fs), "obj"))) {
+        xa_xif_abi_no_obj(tail(fs), acc)
+    } else {
+        xa_xif_abi_no_obj(tail(fs), cons(head(fs), acc))
+    }
+}
+
+/// `<h16>` of `abi-entry` record `m`: the first 16 hex digits of the SHA-256 of its canonical text without the
+/// worker symbol and the `obj` field.
+pub fn xa_xif_abi_entry_h16(m: Val) -> Val {
+    (&(xa_xif_sha256_hex(xa_std_format_sexp(cons(sym("abi-entry"), cons(nth(1, m), xa_xif_abi_no_obj(tail(tail(tail(m))), None))))))[0..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// Hidden global alias `__air_w_<h16>_<name>` of `abi-entry` record `m`.
+pub fn xa_xif_abi_entry_wsym(m: Val) -> Val {
+    concat("__air_w_", concat(xa_xif_abi_entry_h16(m), concat("_", nth(1, m))))
+}
+
+/// Record of a finalized worker of `name` in provider module `prov`: its kind, ordered parameter and result reps,
+/// dropped guards `(I FACT)`, the importer-visible target triple and semantic options, and the provider object hash.
+pub fn xa_xif_abi_entry_mk(name: Val, prov: Val, kind: Val, params: Val, rets: Val, dropped: Val, target: Val, opts: Val, obj: Val) -> Val {
+    let m0 = vec![
+        sym("abi-entry"),
+        name,
+        "",
+        vec![sym("abi"), 1],
+        vec![sym("provider"), prov],
+        vec![sym("target"), target],
+        vec![sym("opts"), opts],
+        vec![sym("obj"), obj],
+        vec![sym("worker-kind"), string_to_symbol(kind)],
+        cons(sym("params"), params),
+        cons(sym("rets"), rets),
+        cons(sym("dropped-guards"), dropped)
+    ];
+    cons(sym("abi-entry"), cons(name, cons(xa_xif_abi_entry_wsym(m0), tail(tail(tail(m0))))))
+}
+
+/// XIF1 metadata line of record `m`.
+pub fn xa_xif_abi_entry_line(m: Val) -> Val {
+    concat("M ", concat(xa_xif_esc_line(xa_std_format_sexp(m)), "\n"))
+}
+
+/// True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
+pub fn xa_xif_abi_reps_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else if (symbolp(head(xs)) &&
+        al_truthy(&({
+            let r = head(xs).to_string();
+            ((r == "val") || ((r == "i64") || (r == "f64")))
+        }))) {
+        xa_xif_abi_reps_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
+pub fn xa_xif_abi_guards_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else if (pairp(head(xs)) && numberp(head(head(xs))) && (head(head(xs)) >= 0) && pairp(tail(head(xs)))) {
+        xa_xif_abi_guards_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
+/// `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+pub fn xa_xif_abi_entry_valid_p(m: Val) -> Val {
+    let ab = xa_xif_abi_field(m, "abi");
+    let pv = xa_xif_abi_field(m, "provider");
+    let tg = xa_xif_abi_field(m, "target");
+    let op = xa_xif_abi_field(m, "opts");
+    let ob = xa_xif_abi_field(m, "obj");
+    let wk = xa_xif_abi_field(m, "worker-kind");
+    let ps = xa_xif_abi_field(m, "params");
+    let rs = xa_xif_abi_field(m, "rets");
+    let dg = xa_xif_abi_field(m, "dropped-guards");
+    if al_truthy(&(xa_xif_abi_entry_p(m))) {
+        if al_truthy(&(xa_proper_list_p(m))) {
+            if stringp(nth(1, m)) {
+                if stringp(nth(2, m)) {
+                    if pairp(ab) {
+                        if (nth(1, ab) == 1) {
+                            if pairp(pv) {
+                                if stringp(nth(1, pv)) {
+                                    if ((nth(1, pv)).len() > 0) {
+                                        if pairp(tg) {
+                                            if stringp(nth(1, tg)) {
+                                                if pairp(op) {
+                                                    if stringp(nth(1, op)) {
+                                                        if pairp(ob) {
+                                                            if stringp(nth(1, ob)) {
+                                                                if ((nth(1, ob)).len() == 64) {
+                                                                    if pairp(wk) {
+                                                                        if al_truthy(&({
+                                                                                let k = (nth(1, wk)).to_string();
+                                                                                ((k == "raw-f64") || ((k == "unchecked") || (k == "raw-f64+unchecked")))
+                                                                            })) {
+                                                                            if pairp(ps) {
+                                                                                if al_truthy(&(xa_xif_abi_reps_p(tail(ps)))) {
+                                                                                    if pairp(rs) {
+                                                                                        if al_truthy(&(xa_xif_abi_reps_p(tail(rs)))) {
+                                                                                            if pairp(dg) {
+                                                                                                if al_truthy(&(xa_xif_abi_guards_p(tail(dg)))) {
+                                                                                                    (nth(2, m) == xa_xif_abi_entry_wsym(m))
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True for an interface item `(xif-meta (abi-entry ...))`.
+pub fn xa_xif_abi_item_p(it: Val) -> Val {
+    if al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) {
+        (if pairp(tail(it)) { xa_xif_abi_entry_p(nth(1, it)) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
+/// longer matches the record), consed in order onto `acc`.
+pub fn xa_xif_abi_entry_stale_loop(items: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else if (al_truthy(&(xa_xif_abi_item_p(head(items)))) &&
+        (!(al_truthy(&(xa_xif_abi_entry_valid_p(nth(1, head(items)))))))) {
+        xa_xif_abi_entry_stale_loop(tail(items), acc)
+    } else {
+        xa_xif_abi_entry_stale_loop(tail(items), cons(head(items), acc))
+    }
+}
+
+/// Interface items of an XAO unit without its stale XIF1 `abi-entry` records, so a rebuilt importer never depends on a
+/// stale record and calls the checked entry; items without any record come back unchanged (`eq`).
 pub fn xa_xif_abi_entry_stale_items(items: Val) -> Val {
-    items
+    if al_truthy(&(xa_xif_abi_any_p(items))) {
+        xa_xif_abi_entry_stale_loop(items, None)
+    } else {
+        items
+    }
+}
+
+/// True when some item of `items` is an `abi-entry` record.
+pub fn xa_xif_abi_any_p(items: Val) -> Val {
+    if items.is_none() {
+        None
+    } else if al_truthy(&(xa_xif_abi_item_p(head(items)))) {
+        true
+    } else {
+        xa_xif_abi_any_p(tail(items))
+    }
+}
+
+/// XIF1 `abi-entry` self-test: SHA-256 known answers (empty, `abc`, the 56-byte two-block vector, 64 `a`s), a built
+/// record validates and its alias carries the recomputed `<h16>` (independent of `obj`, dependent on the provider), tampered or foreign-version records are invalid,
+/// and the stale filter drops exactly the invalid records. Returns the failing labels (nil when all pass).
+pub fn xa_xif_abi_entry_selftest() -> Val {
+    let obj = "0000000000000000000000000000000000000000000000000000000000000000";
+    let r = xa_xif_abi_entry_mk("rows", "m1", "unchecked", vec![sym("val"), sym("val"), sym("val")], vec![sym("val")], vec![vec![0, vec![sym("len-lin"), 1, vec![1, 1]]]], "x86_64-linux", "o2", obj);
+    let r2 = xa_xif_abi_entry_mk("rows", "m2", "unchecked", vec![sym("val"), sym("val"), sym("val")], vec![sym("val")], vec![vec![0, vec![sym("len-lin"), 1, vec![1, 1]]]], "x86_64-linux", "o2", obj);
+    let bad_name = cons(sym("abi-entry"), cons("other", tail(tail(r))));
+    let bad_abi = xa_xif_abi_st_set(r, "abi", vec![sym("abi"), 2]);
+    let items = vec![
+        vec![sym("xif-meta"), r],
+        vec![sym("xif-sig"), "f", 1, None],
+        vec![sym("xif-meta"), bad_name],
+        vec![sym("xif-meta"), bad_abi]
+    ];
+    let cs = vec![
+        cons(
+            "sha-empty",
+            (xa_xif_sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        ),
+        cons(
+            "sha-abc",
+            (xa_xif_sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        ),
+        cons(
+            "sha-2blk",
+            (xa_xif_sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        ),
+        cons(
+            "sha-64a",
+            (xa_xif_sha256_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+        ),
+        cons("valid", xa_xif_abi_entry_valid_p(r)),
+        cons("alias", (nth(2, r) == concat("__air_w_", concat(xa_xif_abi_entry_h16(r), "_rows")))),
+        cons(
+            "obj-free-h16",
+            (xa_xif_abi_entry_h16(r) == xa_xif_abi_entry_h16(xa_xif_abi_st_set(r, "obj", vec![sym("obj"), "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"])))
+        ),
+        cons(
+            "provider-h16",
+            (if al_truthy(&(xa_xif_abi_entry_valid_p(r2))) { (!(nth(2, r) == nth(2, r2))) } else { None })
+        ),
+        cons(
+            "no-provider",
+            (!(al_truthy(&(xa_xif_abi_entry_valid_p(xa_xif_abi_st_set(r, "provider", vec![sym("provider"), ""]))))))
+        ),
+        cons("tampered", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_name))))),
+        cons("version", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_abi))))),
+        cons("stale", (xa_xif_abi_entry_stale_items(items) == vec![head(items), nth(1, items)])),
+        cons(
+            "no-records-eq",
+            {
+                let xs = vec![vec![sym("xif-sig"), "f", 1, None]];
+                al_eq(xa_xif_abi_entry_stale_items(xs), xs)
+            }
+        )
+    ];
+    xa_xif_abi_st_fails(cs, None)
+}
+
+/// Record `m` with its field `k` replaced by `f`.
+pub fn xa_xif_abi_st_set(m: Val, k: Val, f: Val) -> Val {
+    cons(
+        head(m),
+        cons(nth(1, m), cons(nth(2, m), xa_xif_abi_st_set_loop(tail(tail(tail(m))), k, f, None)))
+    )
+}
+
+/// Field replacement loop of xa-xif-abi-st-set.
+pub fn xa_xif_abi_st_set_loop(fs: Val, k: Val, f: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_xif_abi_field_p(head(fs), k))) {
+        xa_xif_abi_st_set_loop(tail(fs), k, f, cons(f, acc))
+    } else {
+        xa_xif_abi_st_set_loop(tail(fs), k, f, cons(head(fs), acc))
+    }
+}
+
+/// Labels of the failing `(label . ok)` cases of `cs`.
+pub fn xa_xif_abi_st_fails(cs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(tail(head(cs)))) {
+        xa_xif_abi_st_fails(tail(cs), acc)
+    } else {
+        xa_xif_abi_st_fails(tail(cs), cons(head(head(cs)), acc))
+    }
 }
 

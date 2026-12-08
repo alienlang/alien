@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W13-C: a user function whose name merely looks like a twin (`__air_u_x`) is an ordinary function: only the targets
+;; the gate itself retargeted (the caller's `wproof-calls`) are workers, so its calls are never demoted to `x`.
+(def __air_u_x (a) (if (< a 0) 0 (+ 1 (__air_u_x (- a 50)))))
+
+(def x (a) 1000)
+
+(def main () (list (__air_u_x 100) (x 1)))

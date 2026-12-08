@@ -6059,7 +6059,8 @@ xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, AccErrs)
 xa_air_verify_mod_opts(Mod, AllowPrivP) ->
     xa_air_verify_mod_ext_opts(Mod, AllowPrivP, nil).
 
-%% Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+%% Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+%% backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
 xa_air_verify_mod_ext_opts(Mod, AllowPrivP, ExtSigs) ->
     Funcs = xa_air_mod_funcs(Mod),
     ModAttrs = xa_air_mod_attrs(Mod),
@@ -6085,7 +6086,10 @@ xa_air_verify_mod_ext_opts(Mod, AllowPrivP, ExtSigs) ->
     FnMap = xa_air_v_attach_eff_caps(Funcs, FnMap0, ModPrivP),
     E1 = al_cdr(FmRes),
     E1b = xa_air_v_check_all_entry_aliases(Funcs, FnMap, #{}, E1),
-    E2 = xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, E1b),
+    E2 = xa_air_wproof_verify_mod(
+        Funcs,
+        xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, E1b)
+    ),
     Errs = lists:reverse(E2),
     [(Errs =:= nil orelse Errs =:= []), Errs].
 

@@ -326,7 +326,8 @@
   (or (equal s "fix") (equal s "nonzero") (equal s "immutable")
       (equal s "unique") (equal s "young") (equal s "noescape")))
 
-;; Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
+;; Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`,
+;; and the W13-C claims `(len-lin K (C P) ...)` and `(shape NAME)`; the internal `(cert ...)` wrapper is rejected.
 (def xaire-parse-fact ((form any)) -> xaae-parse-res
   (cond
     ((symbolp form)
@@ -357,8 +358,34 @@
          ((and (equal hd "len-of") (= n 2))
           (let ((vn (xaire-val-ident-str (nth 1 form))))
             (if (stringp vn) (xaire-ok (list "len-of" vn)) (xaire-err "invalid len-of in fact"))))
+         ((and (equal hd "len-lin") (>= n 2)) (xaire-parse-len-lin form))
+         ((and (equal hd "shape") (= n 2))
+          (let ((nm (xaire-ident-str (nth 1 form))))
+            (if (and (stringp nm) (fx> (len nm) 0)) (xaire-ok (list "shape" nm)) (xaire-err "invalid shape in fact"))))
+         ((equal hd "cert") (xaire-err "air-parse: reserved (cert ...) fact"))
          (t (xaire-err "invalid fact form")))))
     (t (xaire-err "invalid fact form"))))
+
+;; Parses a W13-C `(len-lin K (C P) ...)` claim (Section 7.2 schema: integer `|K| < 2^40`, `K >= 0` without peers, at
+;; most 4 peer terms with `1 <= C <= 2^16` naming SSA values) into `("len-lin" K (C "P") ...)`; the claim is inert
+;; and only checked dynamically under `--check-facts`.
+(def xaire-parse-len-lin ((form any)) -> xaae-parse-res
+  (let ((k (nth 1 form))
+        (ts (xaire-parse-len-lin-terms (cdr (cdr form)) nil)))
+    (if (and (numberp k) (not (f64p k)) (< k 1099511627776) (> k -1099511627776) (not (eq ts 'bad))
+             (or (pairp ts) (>= k 0)) (fx<= (xaire-list-len ts) 4))
+      (xaire-ok (cons "len-lin" (cons k ts)))
+      (xaire-err "invalid len-lin in fact"))))
+
+;; `(C "P")` peer terms of a parsed `len-lin` form, or 'bad.
+(def xaire-parse-len-lin-terms ((xs any) (acc any)) -> any
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (car xs)) (xaire-proper-list-p (car xs)) (= (xaire-list-len (car xs)) 2) (numberp (nth 0 (car xs)))
+          (not (f64p (nth 0 (car xs)))) (>= (nth 0 (car xs)) 1) (<= (nth 0 (car xs)) 65536)
+          (stringp (xaire-val-ident-str (nth 1 (car xs)))))
+     (xaire-parse-len-lin-terms (cdr xs) (cons (list (nth 0 (car xs)) (xaire-val-ident-str (nth 1 (car xs)))) acc)))
+    (t 'bad)))
 
 ;; Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error.
 (def xaire-parse-facts-loop ((xs xaae-any-list) (acc xaae-any-list)) -> xaae-parse-res
