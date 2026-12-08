@@ -1266,7 +1266,7 @@ func xcbMovzx8(st any, d int64) any {
 	}
 }
 
-// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 // neg and not keep their operand's region set (a double negation is the pointer again).
 func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
@@ -1289,19 +1289,20 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(hi) }),
 			nil,
 		), 0, nil)
-	} else if ((op == 65) || (op == 66)) {
+	} else if ((op == 65) || (op == 66) || (op == 238)) {
 		avs := []any{xcbReg(st, 0), xcbReg(st, 2), xcbReg(st, nth(1, ins))}
-		r := xctData(avs)
-		c1 := func() any {
-			if alTruthy(xctS(r)) {
-				return xctViol(
-					c,
-					alCat(xcbWhere(c, idx), ": secret operand to variable-latency ", func() any { if (op == 65) { return "div" }; return "idiv" }()),
-				)
+		r0 := xctData(avs)
+		r := func() any { if (op == 238) { return xctZext(r0, 32) }; return r0 }()
+		nm := func() any {
+			if (op == 65) {
+				return "div"
+			} else if (op == 66) {
+				return "idiv"
 			} else {
-				return c
+				return "div-r32"
 			}
 		}()
+		c1 := func() any { if alTruthy(xctS(r)) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret operand to variable-latency ", nm)) }; return c }()
 		return alValues(c1, xcbSetFlags(
 			xcbSet(xcbSet(st, 0, r), 2, r),
 			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(r) }),
@@ -2628,7 +2629,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139},
+		[]any{52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139},
 	)) {
 		return xcbStepUnary(c, st, ins, idx)
 	} else if alTruthy(xavListAnyP(

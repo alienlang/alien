@@ -1030,7 +1030,7 @@ pub fn xcb_movzx8(st: Val, d: i64) -> Val {
     }
 }
 
-/// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+/// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 /// neg and not keep their operand's region set (a double negation is the pointer again).
 pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
@@ -1045,14 +1045,13 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let lo = xct_mul(a, b);
         let hi = xct_data(vec![a, b]);
         (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), al_or(al_at(xcb_flags(st), 0), || xct_s(hi)), None), 0, None)
-    } else if ((op == 65) || (op == 66)) {
+    } else if ((op == 65) || (op == 66) || (op == 238)) {
         let avs = vec![xcb_reg(st, 0), xcb_reg(st, 2), xcb_reg(st, nth(1, ins))];
-        let r = xct_data(avs);
+        let r0 = xct_data(avs);
+        let r = (if (op == 238) { xct_zext(r0, 32) } else { r0 });
+        let nm = (if (op == 65) { "div" } else { (if (op == 66) { "idiv" } else { "div-r32" }) });
         let c1 = if al_truthy(&(xct_s(r))) {
-            xct_viol(
-                c,
-                concat(xcb_where(c, idx), ": secret operand to variable-latency ", (if (op == 65) { "div" } else { "idiv" }))
-            )
+            xct_viol(c, concat(xcb_where(c, idx), ": secret operand to variable-latency ", nm))
         } else {
             c
         };
@@ -2261,7 +2260,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
+        vec![52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
     ))) {
         xcb_step_unary(c, st, ins, idx)
     } else if al_truthy(&(xav_list_any_p(
