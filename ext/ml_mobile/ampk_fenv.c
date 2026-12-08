@@ -85,9 +85,9 @@ void ampk_fenv_read(uint64_t *control, uint64_t *status) {
     *status = 0;
 }
 
-#else
+#elif defined(__wasm__)
 
-/* WebAssembly and other targets have no floating-point environment to switch. */
+/* WebAssembly has no floating-point environment to switch. */
 void ampk_fenv_enter(ampk_fenv_saved *saved) {
     saved->control = 0;
     saved->status = 0;
@@ -102,4 +102,6 @@ void ampk_fenv_read(uint64_t *control, uint64_t *status) {
     *status = 0;
 }
 
+#else
+#error "ampk_fenv.c supports AArch64, x86-64 and WebAssembly only"
 #endif

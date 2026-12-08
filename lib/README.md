@@ -2519,9 +2519,9 @@ Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numeri
 
 Opt-in pure modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (`--caps none --strict-types`), separate from the `ml.*` extension, whose `ml.num` and `ml.bin_codec` they import:
 
-- [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln): the normative reference of the CPU numerics contract (binary16 conversions, `A8_32` activation quantization, `Q8_0` and `Q4_0` block dot products, the eight-partial `f32` dot product). Every binary32 operation is the binary64 operation narrowed once, and the C11 executor tiers in `ext/ml_mobile/` must match it bit for bit.
+- [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln): the normative reference of the CPU numerics contract (binary16 conversions, the `max`, `min` and `relu` signed-zero rules, `A8_32` activation quantization, `Q8_0` and `Q4_0` block dot products, the eight-partial `f32` dot product). Every binary32 operation is the binary64 operation narrowed once, and the C11 executor tiers in `ext/ml_mobile/` must match it bit for bit.
 
-Run `make test-ml-mobile` for the strict compiles and the bit-exact kernel vectors.
+Run `make test-ml-mobile` for the strict compiles, the bit-exact kernel vectors and the build audits.
 
 ### `brotli` and `inflate_stream`
 
