@@ -4320,6 +4320,68 @@ static void st_cuda_mock(void) {
     dlclose(drv);
 }
 
+/* Focused BMM_EX smoke inside the existing C FFI selftest: RPC, compiled plan, mixed bf16/f16,
+ * transposes, alpha, error rejection, and zero leaked handles. */
+static void st_bmm_ex(void) {
+    RtFfiState *st = alien_ml_ffi_create("cpu", 2);
+    st_check(st != NULL, "bmm_ex create");
+    if (!st) return;
+    /* A[2,2,3] bf16, B[2,3,2] f16, C = -0.5 * A @ B in f32. */
+    uint16_t a_bf[12], b_f16[12];
+    const float av[12] = {1.0f, 2.0f, -1.0f, 0.5f, -2.0f, 3.0f, 2.0f, -1.0f, 0.5f, -0.5f, 1.5f, 2.0f};
+    const float bv[12] = {0.5f, -1.0f, 1.5f, 2.0f, -0.5f, 0.25f, 1.0f, 0.5f, -2.0f, 1.5f, 0.25f, -1.0f};
+    for (int i = 0; i < 12; ++i) {
+        a_bf[i] = rt_f32_to_bf16(av[i]);
+        b_f16[i] = rt_f32_to_f16(bv[i]);
+    }
+    uint64_t ha = 0, hb = 0, hc = 0, out_n = 0;
+    st_check(alien_ml_ffi_upload(st, RT_FFI_BF16, a_bf, 12, &ha) == RT_FFI_OK, "bmm_ex upload A");
+    st_check(alien_ml_ffi_upload(st, RT_FFI_F16, b_f16, 12, &hb) == RT_FFI_OK, "bmm_ex upload B");
+    char cmd[256], resp[256];
+    snprintf(cmd, sizeof(cmd), "V1 1 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 3 0 0 f32 -0.5", ha, hb);
+    hc = st_op(st, cmd);
+    st_check(hc != 0, "bmm_ex rpc");
+    float got[8] = {0}, ref[8] = {0};
+    int64_t got_n = 0;
+    st_check(alien_ml_ffi_download_f32(st, hc, got, 8, &got_n) == RT_FFI_OK && got_n == 8, "bmm_ex download");
+    for (int bi = 0; bi < 2; ++bi) {
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                float acc = 0.0f;
+                for (int p = 0; p < 3; ++p)
+                    acc += rt_bf16_to_f32(a_bf[bi * 6 + i * 3 + p]) * rt_f16_to_f32(b_f16[bi * 6 + p * 2 + j]);
+                ref[bi * 4 + i * 2 + j] = -0.5f * acc;
+            }
+        }
+    }
+    st_check(memcmp(got, ref, sizeof(ref)) == 0, "bmm_ex rpc exact match");
+    uint64_t pid = st_op(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 2 2 3 0 0 f32 -0.5");
+    st_check(pid != 0, "bmm_ex plan create");
+    uint64_t ins[2] = {ha, hb}, outs[1] = {0};
+    int32_t n_out = 0;
+    st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, 2, NULL, 0, outs, 1, &n_out) == RT_FFI_OK && n_out == 1,
+             "bmm_ex plan run");
+    float pgot[8] = {0};
+    st_check(alien_ml_ffi_download_f32(st, outs[0], pgot, 8, &got_n) == RT_FFI_OK && got_n == 8 &&
+             memcmp(pgot, ref, sizeof(ref)) == 0, "bmm_ex plan exact match");
+    /* Reject bad transpose flag and non-finite alpha. */
+    snprintf(cmd, sizeof(cmd), "V1 3 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 3 2 0 f32 1.0", ha, hb);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &out_n) == RT_FFI_OK && strncmp(resp, "ERR ", 4) == 0,
+             "bmm_ex reject bad trans_a");
+    snprintf(cmd, sizeof(cmd), "V1 4 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 3 0 0 f32 0x7fc00000", ha, hb);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &out_n) == RT_FFI_OK && strncmp(resp, "ERR ", 4) == 0,
+             "bmm_ex reject nan alpha");
+    snprintf(cmd, sizeof(cmd), "V1 5 PLAN_FREE %" PRIu64, pid);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &out_n) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "bmm_ex plan free");
+    st_check(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
+             alien_ml_ffi_free(st, hc) == RT_FFI_OK && alien_ml_ffi_free(st, outs[0]) == RT_FFI_OK,
+             "bmm_ex free handles");
+    int64_t active = -1;
+    st_check(alien_ml_ffi_stats(st, &active, NULL, NULL) == RT_FFI_OK && active == 0, "bmm_ex zero leaks");
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "bmm_ex destroy");
+}
+
 /* Monotonic nanoseconds for the in-process latency probe. */
 static int64_t st_now_ns(void) {
     struct timespec ts;
@@ -4361,6 +4423,7 @@ int main(int argc, char **argv) {
     for (int round = 0; round < 3; ++round) st_session(round);
     st_large_plan();
     st_large_batch();
+    st_bmm_ex();
     st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
     const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
     for (int si = 0; si < 2; ++si) {
