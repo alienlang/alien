@@ -189,7 +189,7 @@
                (let ((y (leb b (at x 1))))
                  (need (= 0 (at y 0)) "unsupported memory.copy index") (tuple op 0 0 (at y 1)))
                (tuple op 0 0 (at x 1)))))))
-      ;; Scalar numeric compare (69..102), arithmetic (103..166), and conversions (167..191) —
+      ;; Scalar numeric compare (69..102), arithmetic (103..166), and conversions (167..191):
       ;; strictly non-memory, non-table, non-control-flow Wasm core opcodes.
       ((or (includes op '(0 1 5 11 15 26 27 192 193 194 195 196))
            (and (>= op 69) (<= op 191))) (tuple op 0 0 q))

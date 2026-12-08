@@ -104,14 +104,17 @@
   (def copy-strided-rows! ((buf !u8-vec) (off i64) (stride i64) (rem i64) (s1 str)) -> !u8-vec
     (if (or (fx<= rem 0) (fx<= (len s1) 0)) buf (u8-vec-copy-str-2d buf off stride rem s1)))
 
-  ;; Blit pure background rows [y0..y1) inside horizontal clip [cx0..cx1) with full bounds validation.
+  ;; Blit pure background rows [y0..y1) inside horizontal clip [cx0..cx1) with overflow-free bounds validation.
   (def blit-bg-rows! ((buf !u8-vec) (w i64) (cx0 i64) (cx1 i64) (y0 i64) (y1 i64)
                       (bg4 str) (bg1 str)) -> !u8-vec
     (let* ((rem (fx- y1 y0))
            (cw (fx- cx1 cx0))
-           (need-bytes (fxshl (fx* y1 w) 2)))
-      (if (or (fx<= rem 0) (fx<= cw 0) (fx<= w 0) (fx< cx0 0) (fx> cx1 w)
-              (fx< y0 0) (fx> need-bytes (u8-vec-len buf))
+           (blen (u8-vec-len buf)))
+      (if (or (fx<= y1 y0) (fx<= cx1 cx0) (fx<= w 0) (fx< cx0 0) (fx> cx1 w)
+              (fx< y0 0) (fx> w (fxshr blen 2))
+              (if (and (fx<= w 65536) (fx<= y1 65536))
+                (fx> (fxshl (fx* y1 w) 2) blen)
+                (fx> y1 (fx/ blen (fxshl w 2))))
               (not (fx= (len bg1) (fxshl cw 2))))
         buf
         (let ((off (fxshl (fx+ (fx* y0 w) cx0) 2)))
@@ -312,7 +315,7 @@
         (blit-cap-range! b1 w cx0 row-bytes (fx+ y 1) y-end y0 y1 from-top? caps))))
 
   ;; Blit a pre-built BandTemplate over vertical range [y0..y1) clipped strictly to [cy0..cy1).
-  ;; Validates stride `w == bandtemplate-w`, buffer capacity, and exact scanline lengths before writing.
+  ;; Validates stride `w == bandtemplate-w`, overflow-free buffer capacity, and exact scanline lengths before writing.
   (def blit-band-template! ((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (y0 i64) (y1 i64)
                             (tpl BandTemplate)) -> !u8-vec
     (let* ((cx0 (bandtemplate-cx0 tpl))
@@ -320,9 +323,13 @@
            (cw (fx- cx1 cx0))
            (row-bytes (fxshl cw 2))
            (ay0 (let ((v (if (fx> y0 cy0) y0 cy0))) (if (fx< v 0) 0 v)))
-           (ay1 (if (fx< y1 cy1) y1 cy1)))
-      (if (or (fx>= ay0 ay1) (fx<= cw 0) (fx<= w 0) (not (fx= w (bandtemplate-w tpl)))
-              (fx< cx0 0) (fx> cx1 w) (fx> (fxshl (fx* ay1 w) 2) (u8-vec-len buf))
+           (ay1 (if (fx< y1 cy1) y1 cy1))
+           (blen (u8-vec-len buf)))
+      (if (or (fx>= ay0 ay1) (fx<= cx1 cx0) (fx<= w 0) (not (fx= w (bandtemplate-w tpl)))
+              (fx< cx0 0) (fx> cx1 w) (fx> w (fxshr blen 2))
+              (if (and (fx<= w 65536) (fx<= ay1 65536))
+                (fx> (fxshl (fx* ay1 w) 2) blen)
+                (fx> ay1 (fx/ blen (fxshl w 2))))
               (not (fx= (len (bandtemplate-body1 tpl)) row-bytes)))
         buf
         (let* ((caps (bandtemplate-caps tpl))
@@ -330,7 +337,8 @@
                (top-end0 (fx+ y0 ncap))
                (bot-start0 (fx- y1 ncap))
                (top-cap-end
-                 (let* ((m (fxshr (fx+ y0 (fx+ y1 1)) 1))
+                 (let* ((m (fx+ (fx+ (fxshr y0 1) (fxshr y1 1))
+                                (fxshr (fx+ (fxand y0 1) (fx+ (fxand y1 1) 1)) 1)))
                         (t0 (if (fx< top-end0 m) top-end0 m)))
                    (if (fx< t0 ay1) t0 ay1)))
                (body-y0 (if (fx> top-end0 ay0) top-end0 ay0))
