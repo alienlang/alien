@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 274 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 281 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xat21_lc/1, xat21_plen_loop/2, xat21_plen/1, xat21_plist_p/1, xat21_name_p/1, xat21_is/2, xat21_form_p/2, xat21_def_head_p/1, xat21_eff_sym_p/1, xat21_eff_clause_p/1, xat21_all_eff_p/1, xat21_pure_clause_p/1, xat21_app/2, xat21_smem_p/2, xat21_sadd/2, xat21_hex/1, xat21_zenc_loop/4, xat21_zenc/1, xat21_contracts/2, xat21_req_ens/2, xat21_has_decreases_p/1, xat21_split_def/1, xat21_hdr_tvs/2, xat21_param/1, xat21_syms_loop/2, xat21_syms/1, xat21_fresh/3, xat21_parse_sig/1, xat21_parse_default/1, xat21_trait_items/5, xat21_parse_trait/1, xat21_effs_of/2, xat21_impl_items/3, xat21_defs_impure_p/1, xat21_parse_impl/2, xat21_decl_hdr/1, xat21_field_tys/2, xat21_variants/2, xat21_maker_names/3, xat21_add_makers/3, xat21_last_slash/3, xat21_empty_st/0, xat21_add_trait/2, xat21_add_mnames/3, xat21_add_type/2, xat21_add_ctors/3, xat21_add_def/2, xat21_collect_a/2, xat21_collect_b/2, xat21_collect/1, xat21_collect_nt/2, xat21_unrefine/1, xat21_type_head_p/1, xat21_norm_ty/3, xat21_norm_list/4, xat21_ty_key/2, xat21_ty_tvar/2, xat21_set_of/2, xat21_subst_ty/2, xat21_zip_sm/3, xat21_ty_bad/4, xat21_list_bad/4, xat21_name_bad/5, xat21_vars_bad/6, xat21_closure/3, xat21_closure_assocs/3, xat21_spec/1, xat21_spec_effs/2, xat21_known_effect_p/1, xat21_provably_pure_p/1, xat21_concrete_effect_p/1, xat21_spec_assocs/2, xat21_akey/4, xat21_gkey/2, xat21_env_bind/3, xat21_decl_ty/2, xat21_param_env/3, xat21_pat_env/4, xat21_pat_list_env/4, xat21_vars_env/3, xat21_elem_ty/1, xat21_gen_app/6, xat21_gen_app_loop/4, xat21_infer_tps/5, xat21_tyof/3, xat21_tyof_call/3, xat21_last/1, xat21_ctor_ty/4, xat21_binds_env/5, xat21_bind_all/2, xat21_walk_list/5, xat21_walk_let/4, xat21_walk_binds/6, xat21_walk_mv/4, xat21_walk_lambda/4, xat21_walk_params/5, xat21_walk_clauses/5, xat21_walk_case/5, xat21_acc_site/2, xat21_acc_factor/2, xat21_walk/4, xat21_special_head_p/1, xat21_walk_form/4, xat21_walk_pack/4, xat21_site_of/5, xat21_ty_bad_dyn/1, xat21_msg_d1/2, xat21_msg_d2/3, xat21_msg_d3/2, xat21_msg_d4/3, xat21_msg_d5/3, xat21_msg_d6/1, xat21_msg_d7/2, xat21_msg_d8/2, xat21_msg_d9/3, xat21_split_cap/0, xat21_inst_cap/0, xat21_mod_info/5, xat21_mod_traits/2, xat21_mod_exports/3, xat21_exp_hits/4, xat21_whole_p/1, xat21_base/1, xat21_meta_unit/1, xat21_meta_hit/2, xat21_str_mention_p/2, xat21_ext_import/2, xat21_closed_err/3, xat21_occ/4, xat21_params_dyn_p/1, xat21_walk_def/6, xat21_walk_impl_items/7, xat21_walk_impl/4, xat21_take/3, xat21_drop/2, xat21_walk_trait/4, xat21_walk_top/5, xat21_walk_all/8, xat21_rw_dyn/3, xat21_rw_dyn_list/4, xat21_groups/2, xat21_impls_of/3, xat21_has_pimpl_p/2, xat21_pat_match/4, xat21_find_impl/5, xat21_assoc_ok_p/4, xat21_ground_p/2, xat21_covariant_p/2, xat21_cov_loop/2, xat21_variance_ok_p/5, xat21_any_occ_ok_p/3, xat21_add_variant/4, xat21_has_variant_p/2, xat21_variants_of/6, xat21_add_impls/5, xat21_impure_method/2, xat21_first_eff_def/1, xat21_variant_err/3, xat21_check_group/5, xat21_dname/1, xat21_gpart/1, xat21_cname/2, xat21_wname/4, xat21_ctor_map/3, xat21_gen_data/2, xat21_gen_vars/3, xat21_assoc_subst/2, xat21_sub_params/5, xat21_arg_names/2, xat21_am_merge/2, xat21_am_merge_loop/3, xat21_var_am/4, xat21_mk_def/5, xat21_gen_wrappers/7, xat21_gen_arms/6, xat21_gen_dispatch/6, xat21_gen_assoc_items/6, xat21_gen_trait_impl/7, xat21_gen_all_wrappers/7, xat21_gen_all_dispatch/7, xat21_gen_group/5, xat21_gen_closure/9, xat21_tparam_site_p/2, xat21_uncovered_impl/3, xat21_build_table/10, xat21_wire_pk/3, xat21_finish_forms/6, xat21_cg_index/4, xat21_trait_defaults/2, xat21_cg_methods/6, xat21_sig_dec_p/2, xat21_sig_dec_loop/2, xat21_succ/2, xat21_succ_loop/3, xat21_bfs/3, xat21_chk_d8/2, xat21_d8_member/3, xat21_label_name/1, xat21_last_bar/3, xat21_label_trait/1, xat21_factor_size/3, xat21_max_size/4, xat21_chk_d9/4, xat21_has_dyn_p/1, xat21_gen_forms/3, xat21_dyn_desugar/3, xat21_dyn_desugar_nt/4, xan_t21_dyn_desugar/4, xat21_msg_r1/2, xat21_msg_r2/1, xat21_msg_r3/2, xat21_msg_free/2, xat21_msg_reserved/1, xat21_msg_dup/4, xat21_reserved_p/1, xat21_param_types/2, xat21_builtin_ty_p/1, xat21_refine_shape_p/2, xat21_all_lists_p/1, xat21_nested_refine/2, xat21_nested_list/2, xat21_impure_head_p/1, xat21_binder_head_p/1, xat21_kind_test/2, xat21_fresh_sym/1, xat21_rp/4, xat21_rp_list/5, xat21_rp_cond/5, xat21_rp_let/4, xat21_rp_binds/8, xat21_rp_beta/4, xat21_rp_beta_bind/6, xat21_beta_binds/7, xat21_and_tests/2, xat21_pred_free/2, xat21_pred_free_list/2, xat21_pred_free_cond/2, xat21_pred_free_let/5, xat21_env_bind_set/2, xat21_pred_free_bad/2, xat21_names_set/2, xat21_subst_sym/3, xat21_subst_cond/4, xat21_subst_list/4, xat21_subst_binds/4, xat21_rf_conj/6, xat21_rs_with/3, xat21_rf_param/5, xat21_rf_checked/9, xat21_rf_params/6, xat21_rf_ret/5, xat21_unq/1, xat21_rf_scan/3, xat21_clauses_bad/3, xat21_pat_bad/3, xat21_pat_list_bad/3, xat21_binds_bad/3, xat21_params_bad/3, xat21_param_set/2, xat21_rf_def/4, xat21_rf_decl_ty/4, xat21_rf_fields/5, xat21_rf_variants/5, xat21_rf_items/5, xat21_rf_form/3, xat21_rf_forms/4, xat21_refine_desugar/1, xan_t21_refine_desugar/1, xan_t21_pred_free/2, xat21_guarded_p/3, xat21_param_types_map/2, xat21_st_good/0, xat21_st_refuted/0, xat21_st_bad/0]).
+-export([xat21_lc/1, xat21_plen_loop/2, xat21_plen/1, xat21_plist_p/1, xat21_name_p/1, xat21_is/2, xat21_form_p/2, xat21_def_head_p/1, xat21_eff_sym_p/1, xat21_eff_clause_p/1, xat21_all_eff_p/1, xat21_pure_clause_p/1, xat21_app/2, xat21_smem_p/2, xat21_sadd/2, xat21_hex/1, xat21_zenc_loop/4, xat21_zenc/1, xat21_contracts/2, xat21_req_ens/2, xat21_has_decreases_p/1, xat21_split_def/1, xat21_hdr_tvs/2, xat21_param/1, xat21_syms_loop/2, xat21_syms/1, xat21_fresh/3, xat21_parse_sig/1, xat21_parse_default/1, xat21_trait_items/5, xat21_parse_trait/1, xat21_effs_of/2, xat21_impl_items/3, xat21_defs_impure_p/1, xat21_parse_impl/2, xat21_decl_hdr/1, xat21_field_tys/2, xat21_variants/2, xat21_maker_names/3, xat21_add_makers/3, xat21_last_slash/3, xat21_empty_st/0, xat21_add_trait/2, xat21_add_mnames/3, xat21_add_type/2, xat21_add_ctors/3, xat21_add_def/2, xat21_collect_a/2, xat21_collect_b/2, xat21_collect/1, xat21_collect_nt/2, xat21_unrefine/1, xat21_type_head_p/1, xat21_norm_ty/3, xat21_norm_list/4, xat21_ty_key/2, xat21_ty_tvar/2, xat21_set_of/2, xat21_subst_ty/2, xat21_zip_sm/3, xat21_ty_bad/4, xat21_list_bad/4, xat21_name_bad/5, xat21_vars_bad/6, xat21_closure/3, xat21_closure_assocs/3, xat21_spec/1, xat21_spec_effs/2, xat21_known_effect_p/1, xat21_provably_pure_p/1, xat21_concrete_effect_p/1, xat21_spec_assocs/2, xat21_akey/4, xat21_gkey/2, xat21_env_bind/3, xat21_decl_ty/2, xat21_param_env/3, xat21_pat_env/4, xat21_pat_list_env/4, xat21_vars_env/3, xat21_elem_ty/1, xat21_gen_app/6, xat21_gen_app_loop/4, xat21_infer_tps/5, xat21_tyof/3, xat21_tyof_call/3, xat21_last/1, xat21_ctor_ty/4, xat21_binds_env/5, xat21_bind_all/2, xat21_walk_list/5, xat21_walk_let/4, xat21_walk_binds/6, xat21_walk_mv/4, xat21_walk_lambda/4, xat21_walk_params/5, xat21_walk_clauses/5, xat21_walk_case/5, xat21_acc_site/2, xat21_acc_factor/2, xat21_walk/4, xat21_special_head_p/1, xat21_walk_form/4, xat21_walk_pack/4, xat21_site_of/5, xat21_ty_bad_dyn/1, xat21_msg_d1/2, xat21_msg_d2/3, xat21_msg_d3/2, xat21_msg_d4/3, xat21_msg_d5/3, xat21_msg_d6/1, xat21_msg_d7/2, xat21_msg_d8/2, xat21_msg_d9/3, xat21_split_cap/0, xat21_inst_cap/0, xat21_mod_info/5, xat21_mod_traits/2, xat21_mod_exports/3, xat21_exp_hits/4, xat21_whole_p/1, xat21_base/1, xat21_meta_unit/1, xat21_meta_hit/2, xat21_str_mention_p/2, xat21_ext_import/2, xat21_closed_err/3, xat21_occ/4, xat21_params_dyn_p/1, xat21_walk_def/6, xat21_walk_impl_items/7, xat21_walk_impl/4, xat21_take/3, xat21_drop/2, xat21_walk_trait/4, xat21_walk_top/5, xat21_walk_all/8, xat21_rw_dyn/3, xat21_rw_dyn_list/4, xat21_groups/2, xat21_impls_of/3, xat21_has_pimpl_p/2, xat21_pat_match/4, xat21_find_impl/5, xat21_assoc_ok_p/4, xat21_ground_p/2, xat21_covariant_p/2, xat21_cov_loop/2, xat21_variance_ok_p/5, xat21_any_occ_ok_p/3, xat21_add_variant/4, xat21_has_variant_p/2, xat21_variants_of/6, xat21_add_impls/5, xat21_impure_method/2, xat21_first_eff_def/1, xat21_variant_err/3, xat21_check_group/5, xat21_dname/1, xat21_gpart/1, xat21_cname/2, xat21_wname/4, xat21_ctor_map/3, xat21_gen_data/2, xat21_gen_vars/3, xat21_assoc_subst/2, xat21_sub_params/5, xat21_arg_names/2, xat21_am_merge/2, xat21_am_merge_loop/3, xat21_var_am/4, xat21_mk_def/5, xat21_gen_wrappers/7, xat21_gen_arms/6, xat21_gen_dispatch/6, xat21_gen_assoc_items/6, xat21_gen_trait_impl/7, xat21_gen_all_wrappers/7, xat21_gen_all_dispatch/7, xat21_gen_group/5, xat21_gen_closure/9, xat21_tparam_site_p/2, xat21_uncovered_impl/3, xat21_build_table/10, xat21_wire_pk/3, xat21_finish_forms/6, xat21_cg_index/4, xat21_trait_defaults/2, xat21_cg_methods/6, xat21_sig_dec_p/2, xat21_sig_dec_loop/2, xat21_succ/2, xat21_succ_loop/3, xat21_bfs/3, xat21_chk_d8/2, xat21_d8_member/3, xat21_label_name/1, xat21_last_bar/3, xat21_label_trait/1, xat21_factor_size/3, xat21_max_size/4, xat21_chk_d9/4, xat21_has_dyn_p/1, xat21_gen_forms/3, xat21_dyn_desugar/3, xat21_dyn_desugar_nt/4, xan_t21_dyn_desugar/4, xat21_msg_r1/2, xat21_msg_r2/1, xat21_msg_r3/2, xat21_msg_free/2, xat21_msg_reserved/1, xat21_msg_dup/4, xat21_reserved_p/1, xat21_pred_binder_bad_p/1, xat21_msg_pred_binder/1, xat21_quote_form_p/1, xat21_decl_quote_p/1, xat21_decl_quote_list_p/1, xat21_msg_decl_quote/1, xat21_param_types/2, xat21_builtin_ty_p/1, xat21_refine_shape_p/2, xat21_all_lists_p/1, xat21_nested_refine/2, xat21_nested_list/2, xat21_impure_head_p/1, xat21_binder_head_p/1, xat21_kind_test/2, xat21_fresh_sym/1, xat21_rp/4, xat21_rp_list/5, xat21_rp_cond/5, xat21_rp_let/4, xat21_rp_binds/8, xat21_rp_beta/4, xat21_rp_beta_bind/6, xat21_beta_binds/7, xat21_and_tests/2, xat21_pred_free/2, xat21_pred_free_list/2, xat21_pred_free_cond/2, xat21_pred_free_let/5, xat21_env_bind_set/2, xat21_pred_free_bad/2, xat21_names_set/2, xat21_subst_sym/3, xat21_subst_cond/4, xat21_subst_list/4, xat21_subst_binds/4, xat21_rf_conj/6, xat21_rs_with/3, xat21_rf_param/5, xat21_rf_checked/9, xat21_rf_params/6, xat21_rf_ret/5, xat21_unq/1, xat21_rf_scan/3, xat21_clauses_bad/3, xat21_pat_bad/3, xat21_pat_list_bad/3, xat21_binds_bad/3, xat21_params_bad/3, xat21_param_set/2, xat21_rf_def/4, xat21_rf_decl_ty/4, xat21_rf_fields/5, xat21_rf_variants/5, xat21_rf_items/5, xat21_rf_form/3, xat21_rf_forms/4, xat21_refine_desugar/1, xan_t21_refine_desugar/1, xan_t21_pred_free/2, xat21_guarded_p/3, xat21_param_types_map/2, xat21_st_good/0, xat21_st_refuted/0, xat21_st_bad/0, xat21_st_qbind/2]).
 
 %% Short-circuiting Result binder `(cons ok val)` local to this shard, so it depends on no tool's macro.
 % @macro
@@ -3315,6 +3315,69 @@ xat21_reserved_p(B) ->
         false -> nil
     end.
 
+%% True for a binder name the compiler refuses with "Forbidden internal compiler op" (a refinement binder, a `let`,
+%% `let*` or `par-let` name, a lambda, `mv-let` or `bind` binder, a pattern variable): a reserved name, or `quote`,
+%% which it cannot bind, so both tools would otherwise verify a program that never builds.
+% -spec xat21_pred_binder_bad_p(any()) -> boolean().
+xat21_pred_binder_bad_p(B) ->
+    case xat21_reserved_p(B) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(xat21_name_p(B)) of true -> (xat21_lc(B) =:= "quote"); false -> nil end
+    end.
+
+%% Refusal text for xat21-pred-binder-bad-p.
+% -spec xat21_msg_pred_binder(any()) -> string().
+xat21_msg_pred_binder(B) ->
+    case al_truthy(xat21_reserved_p(B)) of
+        true -> xat21_msg_reserved(B);
+        false -> "Invalid binder quote: the compiler cannot bind the name of the quote form"
+    end.
+
+%% True for a two-element `(quote x)` form, which the compiler's declaration check reads as a quoted type.
+% -spec xat21_quote_form_p(any()) -> boolean().
+xat21_quote_form_p(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true ->
+            case al_truthy(xat21_is(al_car(X), "quote")) of
+                true ->
+                    (al_pairp(al_cdr(X)) andalso al_null(al_cdr(al_cdr(X))));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when the symbol `quote` occurs in a declaration (a parameter spec or a return type) outside a two-element
+%% `(quote x)` form: the compiler refuses it there, while a plain `(quote T)` parameter passes as a quoted type.
+% -spec xat21_decl_quote_p(any()) -> boolean().
+xat21_decl_quote_p(D) ->
+    case al_truthy(xat21_name_p(D)) of
+        true -> xat21_is(D, "quote");
+        false -> case ((not (is_list(D) andalso D =/= [])) orelse al_truthy(xat21_quote_form_p(D))) of
+            true -> nil;
+            false -> xat21_decl_quote_list_p(D)
+        end
+    end.
+
+%% `xat21-decl-quote-p` over each element of a list (a dotted tail included); a tail such as the `(quote 0)` of
+%% `(> quote 0)` is never read as a quoted form.
+% -spec xat21_decl_quote_list_p(any()) -> boolean().
+xat21_decl_quote_list_p(Xs) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true ->
+            case xat21_decl_quote_p(al_car(Xs)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xat21_decl_quote_list_p(al_cdr(Xs))
+            end;
+        false -> xat21_decl_quote_p(Xs)
+    end.
+
+%% Refusal text for a signature that uses `quote` where the compiler's declaration check refuses it.
+% -spec xat21_msg_decl_quote(string()) -> string().
+xat21_msg_decl_quote(Ctx) ->
+    ("Invalid quote in the signature of " ++ Ctx ++ ": the compiler refuses the quote symbol in a parameter or return type").
+
 %% Declared parameterized type names (lowercased) of a program, modules included.
 xat21_param_types(Forms, Acc) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
@@ -3619,8 +3682,8 @@ xat21_rp_binds(Bs, Ren0, Ren, Rs, Ctx, Seq, Seen, Acc) ->
             end,
             case (not ((is_list(B) andalso B =/= []) andalso al_truthy(xat21_name_p(Nm)) andalso al_pairp(al_cdr(B)))) of
                 true -> al_cons(nil, xat21_msg_r3(Ctx, 'let'));
-                false -> case al_truthy(xat21_reserved_p(Nm)) of
-                    true -> al_cons(nil, xat21_msg_reserved(Nm));
+                false -> case al_truthy(xat21_pred_binder_bad_p(Nm)) of
+                    true -> al_cons(nil, xat21_msg_pred_binder(Nm));
                     false -> case ((not al_truthy(Seq)) andalso maps:is_key(xat21_lc(Nm), Seen)) of
                         true -> al_cons(nil, xat21_msg_dup("binding", Nm, "let", Ctx));
                         false -> case (al_pairp(al_car(B)) andalso
@@ -3734,8 +3797,8 @@ xat21_beta_binds(Ps, Args, Bs, Ts, Ctx, Pts, Seen) ->
             end,
             case ((not al_truthy(xat21_name_p(Nm))) orelse al_truthy(xat21_is(Nm, "&rest"))) of
                 true -> al_cons(nil, xat21_msg_r2(Ctx));
-                false -> case al_truthy(xat21_reserved_p(Nm)) of
-                    true -> al_cons(nil, xat21_msg_reserved(Nm));
+                false -> case al_truthy(xat21_pred_binder_bad_p(Nm)) of
+                    true -> al_cons(nil, xat21_msg_pred_binder(Nm));
                     false -> case maps:is_key(xat21_lc(Nm), Seen) of
                         true -> al_cons(nil, xat21_msg_dup("parameter", Nm, "lambda", Ctx));
                         false -> case (not (is_list(P) andalso P =/= [])) of
@@ -3975,7 +4038,8 @@ xat21_rs_with(Rs, Nm, Ty) ->
     ]).
 
 %% Rewrite one parameter spec: inline / nullable inline refinements to the binder form, binder-form predicates
-%% renamed and reduced; R1 for a refinement nested below a container. `(cons t (cons spec rs))`.
+%% renamed and reduced (a refused binder-form name rejected); R1 for a refinement nested below a container.
+%% `(cons t (cons spec rs))`.
 % -spec xat21_rf_param(any(), any(), any(), any(), string()) -> any().
 xat21_rf_param(P, Ptys, Bound, Rs, Ctx) ->
     Nm = al_car(xat21_param(P)),
@@ -4014,12 +4078,15 @@ xat21_rf_param(P, Ptys, Bound, Rs, Ctx) ->
                     );
                     false -> case (not al_null(xat21_nested_refine(al_car(al_cdr(P)), Ptys))) of
                         true -> al_cons(nil, xat21_msg_r1(xat21_nested_refine(al_car(al_cdr(P)), Ptys), Ctx));
-                        false -> case al_pairp(al_cdr(al_cdr(P))) of
-                            true -> xat21_let_ok(
-                                (r(xat21_rp_list(al_cdr(al_cdr(P)), #{}, Rs, Ctx, nil)))(),
-                                [[true | al_cons([al_car(P) | al_cons(al_car(al_cdr(P)), al_car(r))], al_cdr(r))]]
-                            );
-                            false -> [true | al_cons(P, Rs)]
+                        false -> case (al_pairp(al_cdr(al_cdr(P))) andalso al_truthy(xat21_pred_binder_bad_p(Nm))) of
+                            true -> al_cons(nil, xat21_msg_pred_binder(Nm));
+                            false -> case al_pairp(al_cdr(al_cdr(P))) of
+                                true -> xat21_let_ok(
+                                    (r(xat21_rp_list(al_cdr(al_cdr(P)), #{}, Rs, Ctx, nil)))(),
+                                    [[true | al_cons([al_car(P) | al_cons(al_car(al_cdr(P)), al_car(r))], al_cdr(r))]]
+                                );
+                                false -> [true | al_cons(P, Rs)]
+                            end
                         end
                     end
                 end
@@ -4030,8 +4097,8 @@ xat21_rf_param(P, Ptys, Bound, Rs, Ctx) ->
 %% Build `(x T q)` (or the nullable form), checking reserved binders and predicate scope.
 % -spec xat21_rf_checked(any(), any(), any(), any(), any(), any(), any(), any(), string()) -> any().
 xat21_rf_checked(Nm, Base, Preds, Binder, Nullable, Ptys, Bound, Rs, Ctx) ->
-    case al_truthy(xat21_reserved_p(Binder)) of
-        true -> al_cons(nil, xat21_msg_reserved(Binder));
+    case al_truthy(xat21_pred_binder_bad_p(Binder)) of
+        true -> al_cons(nil, xat21_msg_pred_binder(Binder));
         false ->
             xat21_let_ok(
                 (c(
@@ -4081,8 +4148,8 @@ xat21_rf_params(Ps, Ptys, Bound, Rs, Ctx, Acc) ->
 % -spec xat21_rf_ret(any(), any(), any(), any(), string()) -> any().
 xat21_rf_ret(Rt, Ptys, Bound, Rs, Ctx) ->
     case al_truthy(xat21_refine_shape_p(Rt, Ptys)) of
-        true -> case al_truthy(xat21_reserved_p(al_car(al_cdr(Rt)))) of
-            true -> al_cons(nil, xat21_msg_reserved(al_car(al_cdr(Rt))));
+        true -> case al_truthy(xat21_pred_binder_bad_p(al_car(al_cdr(Rt)))) of
+            true -> al_cons(nil, xat21_msg_pred_binder(al_car(al_cdr(Rt))));
             false ->
                 xat21_let_ok(
                     (c(xat21_rf_conj(al_cdr(al_cdr(Rt)), al_car(al_cdr(Rt)), result, al_car(Rt), Rs, Ctx)))(),
@@ -4181,7 +4248,7 @@ xat21_clauses_bad(Cs, Ptys, Ctx) ->
         end
     end.
 
-%% Reserved or refined binders in one `match` pattern.
+%% Refused (reserved or `quote`) or refined binders in one `match` pattern.
 % -spec xat21_pat_bad(any(), any(), string()) -> any().
 xat21_pat_bad(Pat, Ptys, Ctx) ->
     case ((is_list(Pat) andalso Pat =/= []) andalso
@@ -4189,8 +4256,8 @@ xat21_pat_bad(Pat, Ptys, Ctx) ->
         (xat21_plen(Pat) =:= 3) andalso
         al_truthy(xat21_name_p(al_nth(1, Pat)))) of
         true -> Ty = al_nth(2, Pat),
-        case al_truthy(xat21_reserved_p(al_nth(1, Pat))) of
-            true -> xat21_msg_reserved(al_nth(1, Pat));
+        case al_truthy(xat21_pred_binder_bad_p(al_nth(1, Pat))) of
+            true -> xat21_msg_pred_binder(al_nth(1, Pat));
             false -> case (al_truthy(xat21_refine_shape_p(Ty, Ptys)) orelse (not al_null(xat21_nested_refine(Ty, Ptys)))) of
                 true -> xat21_msg_r1(Ty, Ctx);
                 false -> nil
@@ -4206,8 +4273,8 @@ xat21_pat_bad(Pat, Ptys, Ctx) ->
                         true -> A;
                         false -> xat21_pat_bad(al_cdr(Pat), Ptys, Ctx)
                     end;
-                    false -> case al_truthy(xat21_reserved_p(Pat)) of
-                        true -> xat21_msg_reserved(Pat);
+                    false -> case al_truthy(xat21_pred_binder_bad_p(Pat)) of
+                        true -> xat21_msg_pred_binder(Pat);
                         false -> nil
                     end
                 end
@@ -4228,7 +4295,8 @@ xat21_pat_list_bad(Ps, Ptys, Ctx) ->
             end
     end.
 
-%% Reserved or refined `let` binders.
+%% Refused (reserved or `quote`) or refined `let` / `let*` / `par-let` binders: the compiler refuses such a name
+%% plain or typed.
 % -spec xat21_binds_bad(any(), any(), string()) -> any().
 xat21_binds_bad(Bs, Ptys, Ctx) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
@@ -4245,8 +4313,8 @@ xat21_binds_bad(Bs, Ptys, Ctx) ->
             true -> al_car(al_cdr(al_car(B)));
             false -> nil
         end,
-        case al_truthy(xat21_reserved_p(Nm)) of
-            true -> xat21_msg_reserved(Nm);
+        case al_truthy(xat21_pred_binder_bad_p(Nm)) of
+            true -> xat21_msg_pred_binder(Nm);
             false -> case ((not (Ty =:= nil orelse Ty =:= [])) andalso
                 (al_truthy(xat21_refine_shape_p(Ty, Ptys)) orelse (not al_null(xat21_nested_refine(Ty, Ptys))))) of
                 true -> xat21_msg_r1(Ty, Ctx);
@@ -4255,14 +4323,16 @@ xat21_binds_bad(Bs, Ptys, Ctx) ->
         end
     end.
 
-%% Reserved or refined lambda / pattern parameters.
+%% Refused or refined lambda / `mv-let` / `bind` binders; a two-element `(quote T)` binder passes, as the compiler
+%% reads it as a quoted type.
 % -spec xat21_params_bad(any(), any(), string()) -> any().
 xat21_params_bad(Ps, Ptys, Ctx) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> nil;
         false -> P = xat21_param(al_car(Ps)),
-        case al_truthy(xat21_reserved_p(al_car(P))) of
-            true -> xat21_msg_reserved(al_car(P));
+        case (al_truthy(xat21_pred_binder_bad_p(al_car(P))) andalso
+            (not al_truthy(xat21_quote_form_p(al_car(Ps))))) of
+            true -> xat21_msg_pred_binder(al_car(P));
             false -> case ((not al_null(al_cdr(P))) andalso
                 (al_truthy(xat21_refine_shape_p(al_cdr(P), Ptys)) orelse
                     (not al_null(xat21_nested_refine(al_cdr(P), Ptys))))) of
@@ -4280,7 +4350,7 @@ xat21_param_set(Ps, Acc) ->
     end.
 
 %% Rewrite a def-like form `(head name params [-> R] tail...)` (also trait signatures `(m params -> R ...)`, where
-%% `off` is 1 instead of 2): parameters, return type and a body scan.
+%% `off` is 1 instead of 2): parameters, return type, the compiler's `quote` declaration check and a body scan.
 % -spec xat21_rf_def(any(), integer(), any(), any()) -> any().
 xat21_rf_def(F, Off, Ptys, Rs0) ->
     Nm = al_nth(al_wrap((Off - 1)), F),
@@ -4327,7 +4397,10 @@ xat21_rf_def(F, Off, Ptys, Rs0) ->
                     end
                 )),
                 [begin
-                    Bad = xat21_rf_scan([Rest], Ptys, Ctx),
+                    Bad = case (al_truthy(xat21_decl_quote_list_p(Ps)) orelse al_truthy(xat21_decl_quote_p(Rt))) of
+                        true -> xat21_msg_decl_quote(Ctx);
+                        false -> xat21_rf_scan([Rest], Ptys, Ctx)
+                    end,
                     Rest2 = case ((is_list(Rest) andalso Rest =/= []) andalso
                         al_truthy(xat21_is(al_car(Rest), "->")) andalso
                         al_pairp(al_cdr(Rest))) of
@@ -4347,8 +4420,8 @@ xat21_rf_def(F, Off, Ptys, Rs0) ->
 xat21_rf_decl_ty(Ty, Ptys, Rs, Ctx) ->
     case (not al_truthy(xat21_refine_shape_p(Ty, Ptys))) of
         true -> [true | al_cons(Ty, Rs)];
-        false -> case al_truthy(xat21_reserved_p(al_car(al_cdr(Ty)))) of
-            true -> al_cons(nil, xat21_msg_reserved(al_car(al_cdr(Ty))));
+        false -> case al_truthy(xat21_pred_binder_bad_p(al_car(al_cdr(Ty)))) of
+            true -> al_cons(nil, xat21_msg_pred_binder(al_car(al_cdr(Ty))));
             false -> xat21_let_ok(
                 (r(xat21_rp_list(al_cdr(al_cdr(Ty)), #{}, Rs, Ctx, nil)))(),
                 [[true | al_cons([al_car(Ty) | al_cons(al_car(al_cdr(Ty)), al_car(r))], al_cdr(r))]]
@@ -4633,6 +4706,14 @@ xat21_st_good() ->
         al_vec([
             "t21_rf_pos_callhead_if",
             "(def f ((x (i64 if (if (> if 0) t nil)))) -> (i64 (> result 0)) x)"
+        ]),
+        al_vec([
+            "t21_rf_pos_quote_param",
+            "(def f ((quote i64)) -> (i64 (> result 0)) (requires (> quote 0)) quote)"
+        ]),
+        al_vec([
+            "t21_rf_pos_quote_param_inline",
+            "(def f ((quote (i64 v (> v 0)))) -> (i64 (> result 0)) quote)"
         ])
     ].
 
@@ -4923,8 +5004,104 @@ xat21_st_bad() ->
             "t21_rf_free_cond",
             "(def f ((x (i64 p (cond (z (> p 0)) (t (> p 1)))))) -> i64 x)",
             "uses the free name 'z'"
+        ]),
+        al_vec([
+            "t21_rf_quote_binder",
+            "(def f ((x (i64 quote (> quote 0)))) -> (i64 (> result 0)) x)",
+            "Invalid binder quote: the compiler cannot bind the name of the quote form"
+        ]),
+        al_vec([
+            "t21_rf_quote_let",
+            "(def f ((x (i64 p (let ((QUOTE (> p 0))) quote)))) -> (i64 (> result 0)) x)",
+            "Invalid binder quote: the compiler cannot bind the name of the quote form"
+        ]),
+        al_vec([
+            "t21_rf_quote_ret",
+            "(def f ((x i64)) -> (i64 quote (> quote 0)) (if (> x 0) x 1))",
+            "Invalid binder quote: the compiler cannot bind the name of the quote form"
+        ]),
+        al_vec([
+            "t21_rf_quote_lambda",
+            "(def f ((x (i64 p (funcall (lambda (quote) (> quote 0)) p)))) -> (i64 (> result 0)) x)",
+            "Invalid binder quote: the compiler cannot bind the name of the quote form"
+        ]),
+        xat21_st_qbind(
+            "t21_rf_quote_requires_let",
+            "(def f ((x i64)) -> (i64 (> result 0)) (requires (let ((quote (> x 0))) quote)) x)"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_requires_let_uc",
+            "(def f ((x i64)) -> (i64 (> result 0)) (requires (let ((QUOTE (> x 0))) quote)) x)"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_ensures_let",
+            "(def f ((x i64)) -> i64 (ensures (let ((quote (> result 0))) quote)) (if (> x 0) x 1))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_ensures_letstar",
+            "(def f ((x i64)) -> i64 (ensures (let* ((a (> result 0)) (quote a)) quote)) (if (> x 0) x 1))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_decreases_let",
+            "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (let ((quote n)) quote)) (if (= n 0) 0 (f (- n 1))))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_body_let",
+            "(def f ((x i64)) -> (i64 (> result 0)) (let ((quote 1)) (if (> x 0) x quote)))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_body_letstar",
+            "(def f ((x i64)) -> (i64 (> result 0)) (let* ((quote 1)) (if (> x 0) x quote)))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_body_parlet",
+            "(def f ((x i64)) -> (i64 (> result 0)) (par-let ((quote 1)) (if (> x 0) x quote)))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_body_typed_let",
+            "(def f ((x i64)) -> (i64 (> result 0)) (let (((quote i64) 1)) (if (> x 0) x quote)))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_param_binder",
+            "(def f ((quote i64 (> quote 0))) -> (i64 (> result 0)) quote)"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_param_binder_uc",
+            "(def f ((QUOTE i64 (> quote 0))) -> (i64 (> result 0)) quote)"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_mv_let",
+            "(def f ((x i64)) -> (i64 (> result 0)) (mv-let (quote b) (values 1 2) (if (> x 0) x quote)))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_bind",
+            "(def f ((x i64)) -> (i64 (> result 0)) (bind (quote b) (values 1 2) (if (> x 0) x quote)))"
+        ),
+        xat21_st_qbind(
+            "t21_rf_quote_match",
+            "(data Opt (Non) (Som (v i64))) (def f ((o Opt)) -> (i64 (>= result 0)) (match o ((Som quote) (if (> quote 0) quote 0)) (_ 0)))"
+        ),
+        al_vec([
+            "t21_rf_quote_sig_param_pred",
+            "(def f ((quote i64) (y i64 (> y quote))) -> (i64 (> result 0)) (requires (> quote 0)) y)",
+            "Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type"
+        ]),
+        al_vec([
+            "t21_rf_quote_sig_inline_pred",
+            "(def f ((quote i64) (y (i64 v (> v quote)))) -> (i64 (> result 0)) (requires (> quote 0)) y)",
+            "Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type"
+        ]),
+        al_vec([
+            "t21_rf_quote_sig_ret_pred",
+            "(def f ((quote i64)) -> (i64 (>= result quote)) quote)",
+            "Invalid quote in the signature of f: the compiler refuses the quote symbol in a parameter or return type"
         ])
     ].
+
+%% Fail-closed case `(vec name source text)` expecting the exact refused `quote` binder diagnostic.
+% -spec xat21_st_qbind(string(), string()) -> any().
+xat21_st_qbind(Name, Src) ->
+    al_vec([Name, Src, "Invalid binder quote: the compiler cannot bind the name of the quote form"]).
 
 %% Alien semantics helpers
 

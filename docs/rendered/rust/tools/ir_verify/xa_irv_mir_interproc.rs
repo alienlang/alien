@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3111,8 +3111,8 @@ fn xav_a64_x9_blk_eff(imap: Vec<Val>, i: i64, e: i64, env: XaiStrSet, x10e: bool
 }
 
 /// CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
-/// targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
-/// function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+/// targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+/// leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
 // local
 fn xav_a64_x9_succs(imap: Vec<Val>, bmap: Vec<Val>, b: i64, nb: i64, l2b: XaiStrIntMap, addr: Vec<Val>, jt: Vec<Val>) -> Vec<Val> {
     let ins = al_at(imap, al_wrap((tail(al_at(bmap, b)) - 1)));
@@ -3144,7 +3144,7 @@ fn xav_a64_x9_succs(imap: Vec<Val>, bmap: Vec<Val>, b: i64, nb: i64, l2b: XaiStr
             } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
                 append(tb, fall)
             } else if __xar_case_k == sym("br") {
-                jt
+                xav_a64_br_arms(imap, head(al_at(bmap, b)), al_wrap((tail(al_at(bmap, b)) - 1)), jt)
             } else if __xar_case_k == sym("ret") || __xar_case_k == sym("brk") {
                 None
             } else {
@@ -3154,13 +3154,33 @@ fn xav_a64_x9_succs(imap: Vec<Val>, bmap: Vec<Val>, b: i64, nb: i64, l2b: XaiStr
     )
 }
 
-/// Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+/// Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+/// dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+/// T's own arms, and any other `br` keeps every arm of every table.
 // local
-fn xav_a64_jt_blks(jtbls: Val, l2b: XaiStrIntMap, acc: Vec<Val>) -> Vec<Val> {
-    if (!pairp(jtbls)) {
-        acc
+fn xav_a64_br_arms(imap: Vec<Val>, s: i64, i0: i64, jt: Vec<Val>) -> Vec<Val> {
+    let r = xav_i1(al_at(imap, i0));
+    if (!al_truthy(&(fixnump(r)))) {
+        al_at(jt, 0)
     } else {
-        xav_a64_jt_blks(tail(jtbls), l2b, if pairp(head(jtbls)) {
+        let (is_jt, tlbl, _ir) = xav_a64_match_jtbl_br(imap, s, i0, r);
+        if (al_truthy(&(is_jt)) && (al_at(jt, 1)).contains_key(tlbl)) {
+            (al_at(jt, 1)).get(tlbl)
+        } else {
+            al_at(jt, 0)
+        }
+    }
+}
+
+/// Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+/// every table and `by` each table label's own (the union over repeated metadata entries of one label).
+// local
+fn xav_a64_jt_blks(jtbls: Val, l2b: XaiStrIntMap, all: Vec<Val>, by: Val) -> Vec<Val> {
+    if (!pairp(jtbls)) {
+        vec![all, by]
+    } else {
+        let tb = head(jtbls);
+        let bs = if pairp(tb) {
             xav_list_fold(
                 (|a: Vec<Val>, l| -> Vec<Val> {
                     if l2b.contains_key(xav_lbl_key(l)) {
@@ -3169,11 +3189,16 @@ fn xav_a64_jt_blks(jtbls: Val, l2b: XaiStrIntMap, acc: Vec<Val>) -> Vec<Val> {
                         a
                     }
                 }),
-                acc,
-                tail(head(jtbls))
+                None,
+                tail(tb)
             )
         } else {
-            acc
+            None
+        };
+        xav_a64_jt_blks(tail(jtbls), l2b, append(bs, all), if (pairp(tb) && stringp(head(tb))) {
+            map_put(by, head(tb), append(bs, al_map_get_or(by, head(tb), None)))
+        } else {
+            by
         })
     }
 }
@@ -3260,7 +3285,7 @@ fn xav_a64_x9_cfg(fe: Val) -> Vec<Val> {
                 bmap.len(),
                 l2b,
                 addr,
-                xav_a64_jt_blks((if (xav_list_len(fe) >= 6) { nth(5, fe) } else { None }), l2b, None),
+                xav_a64_jt_blks((if (xav_list_len(fe) >= 6) { nth(5, fe) } else { None }), l2b, None, HashMap::new()),
                 tgts,
                 nth(2, ix),
                 reverse(scl)
