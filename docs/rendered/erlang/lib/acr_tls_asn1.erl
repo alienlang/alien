@@ -342,6 +342,7 @@ map_spki(Pk) ->
                     false -> make_x509publickey(rsa, Nb, Ei)
                 end
         end;
+        _ -> nil;
         _ -> case (al_len(k) =:= x509_pqc:mldsa_pk_len(lvl)) of
             true -> make_x509publickey(x509_pqc:mldsa_kind(lvl), k, 0);
             false -> nil
@@ -393,11 +394,20 @@ x509_parse_certificate(Der) ->
         Na = x509_ext:x509cert_not_after_unix(c),
         Ext = x509_ext:x509cert_extensions(c),
         Nc = x509_ext:x509extensions_name_constraints(Ext),
+        MldsaKuBad = case x509_ext:x509cert_spki(c) of
+            _ -> case al_truthy(x509_ext:x509extensions_has_key_usage_p(Ext)) of
+                true ->
+                    (not al_truthy(x509_pqc:mldsa_ku_allowed_p(x509_ext:x509extensions_key_usage_bits(Ext))));
+                false -> nil
+            end;
+            _ -> nil
+        end,
         case ((Kind =:= nil orelse Kind =:= []) orelse
             (Key =:= nil orelse Key =:= []) orelse
             (Nb < 0) orelse
             (Na < 0) orelse
             (Nb > Na) orelse
+            al_truthy(MldsaKuBad) orelse
             al_truthy(x509_ext:nameconstraints_present_p(Nc)) orelse
             al_truthy(has_unhandled_critical_ext(x509_ext:x509extensions_all_extensions(Ext)))) of
             true -> nil;

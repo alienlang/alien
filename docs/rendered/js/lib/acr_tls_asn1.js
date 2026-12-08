@@ -443,6 +443,9 @@ function acr_tls_asn1__mapSpki(pk) {
     }
   }
   if (false) {
+    return null;
+  }
+  if (false) {
     if ((al_len(k) === pqc.mldsaPkLen(lvl))) {
       return acr_tls_asn1__makeX509publickey(pqc.mldsaKind(lvl), k, 0n);
     } else {
@@ -504,11 +507,23 @@ function acr_tls_asn1__x509ParseCertificate(der) {
     const na = xext.x509certNotAfterUnix(c);
     const ext = xext.x509certExtensions(c);
     const nc = xext.x509extensionsNameConstraints(ext);
+    const mldsaKuBad = (() => {
+      const __xar_m_2 = xext.x509certSpki(c);
+      if (false) {
+        return (
+          al_truthy(xext.x509extensionsHasKeyUsageP(ext))
+            ? al_bool((!al_truthy(pqc.mldsaKuAllowedP(xext.x509extensionsKeyUsageBits(ext)))))
+            : null
+        );
+      }
+      return null;
+    })();
     if (((kind === null) ||
       (key === null) ||
       (nb < 0n) ||
       (na < 0n) ||
       (nb > na) ||
+      al_truthy(mldsaKuBad) ||
       al_truthy(xext.nameconstraintsPresentP(nc)) ||
       al_truthy(acr_tls_asn1__hasUnhandledCriticalExt(xext.x509extensionsAllExtensions(ext))))) {
       return null;
