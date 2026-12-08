@@ -367,18 +367,26 @@
   ;; Monotonic milliseconds keep timeouts independent of wall-clock adjustments.
   (def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
 
-  ;; Disjoint slices of one 64-byte CSPRNG draw keep public CSP entropy separate from session and CSRF state.
+  ;; Disjoint slices keep public CSP entropy separate from session and CSRF state.
   (def- entropy-of ((raw str)) -> mvc/MvcEntropy
-    (if (not (fx= (len raw) 64)) (error "mvc: request entropy unavailable")
-      (match (mvc/mvc-entropy-make (crypto/base64url-nopad-encode (sub raw 0 16))
-               (crypto/base64url-nopad-encode (sub raw 16 32)) (sub raw 32 64))
-        ((res/Ok e) e) ((res/Err _) (error "mvc: request entropy unavailable")))))
+    (match (mvc/mvc-entropy-from-bytes raw)
+      ((res/Ok e) e) ((res/Err _) (error "mvc: request entropy unavailable"))))
 
   ;; Fresh request entropy for direct dispatch: one kernel CSPRNG draw.
   (def- request-entropy () -> mvc/MvcEntropy !fs-ro (entropy-of (sys-random-bytes 64)))
 
-  ;; Bytes one connection draws from the kernel at a time: the getrandom maximum, 4 requests' worth of entropy.
-  (def- ENTROPY-POOL-BYTES () -> i64 256)
+  ;; Bytes in one connection entropy pool: 16 requests' worth of disjoint 64-byte slices.
+  (def- ENTROPY-POOL-BYTES () -> i64 1024)
+
+  ;; Re-seed ChaCha20 for each pool. Seal zero bytes with a one-use OS-random key and discard the tag;
+  ;; only the stream's 16 disjoint request slices are used, never its key or authenticator. The inner arena
+  ;; reclaims the zero plaintext and the sealed frame, so only the pool itself reaches the caller's region.
+  (def- draw-entropy-pool () -> str !fs-ro
+    (with-arena
+      (let* ((key (sys-random-bytes 32)) (n (ENTROPY-POOL-BYTES))
+             (zeroes (bytes-from-tvec (u8-vec-make n 0) 0 n)))
+        (match (crypto/chacha20-poly1305-seal key "000000000000" "" zeroes)
+          ((res/Ok bs) (sub bs 0 n)) ((res/Err _) (error "mvc: request entropy unavailable"))))))
 
   ;; Serialize the immutable token-bucket state, direct-dispatch nonce counter, and disjoint unified block grants.
   (def- gate-loop ((rl (? auth/RateLimiter)) (seq i64) (u-seq i64) (epoch-tag str)) -> bool !actors
@@ -685,8 +693,8 @@
         (t (dispatch-action action r req env entropy nonce ad)))))
 
   ;; Apply the nonce policy to all finite responses. Compression ignores cookie-bearing and HTML responses.
-  (def- secure-response ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (w wt/WebResp)) -> wt/WebResp
-    (let ((secured (mw/apply-security-headers w env (runtime-tls r))))
+  (def- secure-response ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (w wt/WebResp)) -> wt/WebResp
+    (let ((secured (mw/apply-security-headers-validated w (mvc/mvcentropy-csp-proof e) (runtime-tls r))))
       (if (runtime-gzip r)
         (funcall (funcall (mw/mw-gzip 512) (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp secured)) req env)
         secured)))
@@ -707,7 +715,7 @@
       (_ nil)))
 
   ;; Apply optional resp-filter (direct ex sees exact real pre including SafeHtml; FilterBox fallback keeps RespHtml).
-  (def- apply-ext-response ((r Runtime) (ex-dir (? MvcExtOpts)) (req wt/WebReq) (env wt/ReqEnv) (pre wt/WebResp)) -> wt/WebResp
+  (def- apply-ext-response ((r Runtime) (ex-dir (? MvcExtOpts)) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (pre wt/WebResp)) -> wt/WebResp
     (let* ((ex (runtime-ext r)) (rf-dir (if (null ex-dir) nil (mvcextopts-resp-filter ex-dir)))
            (rfb (rtext-resp-filter ex)) (re (rtext-resp-encode ex))
            ((w1 (? wt/WebResp))
@@ -724,7 +732,7 @@
         (let ((w2 (if (null re) w1
                     (let ((sp (ext/mvc-asset-path-p (wt/webreq-path req))))
                       (ext/ext-apply-resp-encode re (if sp nil (matched-route-doc r req)) sp req env pre w1)))))
-          (if (null w2) (request-failure) (secure-response r req env w2))))))
+          (if (null w2) (request-failure) (secure-response r req env e w2))))))
 
   ;; Allocate the request's nonce once, run optional body-decode, strip validators when resp-encode is set, and apply hooks.
   (def- run-finite ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (r Runtime) (req wt/WebReq) (e mvc/MvcEntropy) (env wt/ReqEnv) (slot i64) (seq i64) (ad Admit))
@@ -732,14 +740,14 @@
     (let* ((ex (runtime-ext r)) (bd (rtext-body-decode ex))
            (dec (if (null bd) (res/Ok req) (funcall (bodybox-run bd) req))))
       (match dec
-        ((res/Err rej) (secure-response r req env (sess/session-cache-private rej)))
+        ((res/Err rej) (secure-response r req env e (sess/session-cache-private rej)))
         ((res/Ok req1)
          (let* ((re (rtext-resp-encode ex))
                 (req-in (if (and (not (null re)) (ext/ext-owned-request-p req1)) (ext/ext-strip-validators req1) req1))
                 (pre (match (sess/mvc-nonce-encode (runtime-epoch r) slot seq)
                        ((res/Err _) (proxy/drain-503-resp))
                        ((res/Ok nonce) (finite-response action r req-in env e nonce ad)))))
-           (apply-ext-response r ex-dir req1 env pre))))))
+           (apply-ext-response r ex-dir req1 env e pre))))))
 
   ;; In-process dispatch shares the same policy but uses a separate allocator slot.
   (def- run-direct ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
@@ -747,7 +755,7 @@
       (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req body-p)
         (let* ((ad (if (null early) (admit-request r req env body-p has-ct) (make-admit early nil nil)))
                (blocked (admit-blocked ad)))
-          (if (not (null blocked)) (secure-response r req env (sess/session-cache-private blocked))
+          (if (not (null blocked)) (secure-response r req env e (sess/session-cache-private blocked))
             (let ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self)))
               (send (runtime-gate r) (DirectNonce ref me))
               (recv-match
@@ -872,12 +880,12 @@
       (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
 
   ;; Finite errors get the same CSP/header policy as controller responses. Returns the next carry or nil.
-  (def- write-secure ((fd i64) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (w wt/WebResp) (ka bool) (carry str)) -> Served !io
-    (write-ka fd (secure-response r req env (sess/session-cache-private w)) (equal (wt/webreq-method req) "HEAD") ka carry))
+  (def- write-secure ((fd i64) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (w wt/WebResp) (ka bool) (carry str)) -> Served !io
+    (write-ka fd (secure-response r req env e (sess/session-cache-private w)) (equal (wt/webreq-method req) "HEAD") ka carry))
 
   ;; A closing secured error (the SSE attach path never keeps its connection).
-  (def- write-secure-close ((fd i64) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (w wt/WebResp)) -> bool !io
-    (progn (write-secure fd r req env w nil "") nil))
+  (def- write-secure-close ((fd i64) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (w wt/WebResp)) -> bool !io
+    (progn (write-secure fd r req env e w nil "") nil))
 
   ;; Closing the owned handle interrupts pending writes at the deadline, even with queued patches.
   (def- expire-stream ((p (pid stream/StreamSubEvent)) (fd i64) (delay i64)) -> bool (!io !actors)
@@ -888,15 +896,15 @@
         ((:after delay) (net/acr-tcp-close fd) (send p (stream/SubStop)) t))))
 
   ;; Stop counting SSE as finite work immediately before handing the socket to the SSE writer; returns true iff dc was released.
-  (def- serve-attach ((fd i64) (r Runtime) (dc proxy/DrainCoord) (req wt/WebReq) (env wt/ReqEnv)) -> bool (!io !actors)
+  (def- serve-attach ((fd i64) (r Runtime) (dc proxy/DrainCoord) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy)) -> bool (!io !actors)
     (let ((b (mvcservices-broker (runtime-services r))))
       (match (attach-request r req (wt/reqenv-now-unix env))
-        ((res/Err w) (write-secure-close fd r req env w) nil)
+        ((res/Err w) (write-secure-close fd r req env e w) nil)
         ((res/Ok q)
          (let ((left (fx- (fx* (fx- (cdr q) (runtime-wall r)) 1000) (now-ms))))
            (cond
-             ((null b) (write-secure-close fd r req env (wt/resp-text 404 "Not Found")) nil)
-             ((fx<= left 0) (write-secure-close fd r req env (wt/resp-text 403 "Session expired")) nil)
+             ((null b) (write-secure-close fd r req env e (wt/resp-text 404 "Not Found")) nil)
+             ((fx<= left 0) (write-secure-close fd r req env e (wt/resp-text 403 "Session expired")) nil)
              (t
               (let (((me (pid stream/StreamSubEvent)) (self)))
                 (spawn (lambda () -> bool (expire-stream me fd left)) nil)
@@ -911,7 +919,7 @@
     (let* ((n (srv/h1head-content-len head))
            (body (if (fx>= (len prefix) n) (res/Ok prefix) (read-body fd (fx- n (len prefix)) (list prefix) (fx+ (now-ms) 5000)))))
       (match body
-        ((res/Err st) (write-secure fd r req env (wt/resp-text st (wt/http-status-reason st)) nil ""))
+        ((res/Err st) (write-secure fd r req env e (wt/resp-text st (wt/http-status-reason st)) nil ""))
         ((res/Ok data)
           (let* ((bytes
                    (cond
@@ -932,17 +940,17 @@
            (bodyless (and ka (fx= n 0) (not (srv/h1head-chunked head)) (not (srv/h1head-expect-100 head)))))
       (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req (fx> n 0))
         (cond
-          ((not (null early)) (write-secure fd r req env early bodyless prefix))
-          ((srv/h1head-chunked head) (write-secure fd r req env (wt/resp-text 501 "Chunked requests are not supported") nil ""))
-          ((srv/h1head-expect-100 head) (write-secure fd r req env (wt/resp-text 417 "Expectation Failed") nil ""))
-          ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (write-secure fd r req env (wt/resp-text 413 "Payload Too Large") nil ""))
+          ((not (null early)) (write-secure fd r req env e early bodyless prefix))
+          ((srv/h1head-chunked head) (write-secure fd r req env e (wt/resp-text 501 "Chunked requests are not supported") nil ""))
+          ((srv/h1head-expect-100 head) (write-secure fd r req env e (wt/resp-text 417 "Expectation Failed") nil ""))
+          ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (write-secure fd r req env e (wt/resp-text 413 "Payload Too Large") nil ""))
           ((and sse (or (fx> n 0) (not (equal prefix ""))))
-           (write-secure fd r req env (wt/resp-text 400 "Invalid SSE request body") nil ""))
+           (write-secure fd r req env e (wt/resp-text 400 "Invalid SSE request body") nil ""))
           (t
            (let* ((ad (admit-request r req env (fx> n 0) has-ct)) (blocked (admit-blocked ad)))
              (cond
-               ((not (null blocked)) (write-secure fd r req env blocked bodyless prefix))
-               (sse (make-served nil 0 (serve-attach fd r dc req env)))
+               ((not (null blocked)) (write-secure fd r req env e blocked bodyless prefix))
+               (sse (make-served nil 0 (serve-attach fd r dc req env e)))
                (t (serve-body action ex-dir fd r head req prefix e env slot seq ad ka)))))))))
 
   ;; Requests one keep-alive connection may serve before closing (fits 16-bit k inside 40-bit seal-seq = seq*65536 + k).
@@ -951,13 +959,14 @@
   ;; True iff body-decode extension is installed, requiring arena depth 0 for writable strbuf decoding.
   (def- body-decode-on-p ((r Runtime)) -> bool (not (null (rtext-body-decode (runtime-ext r)))))
 
-  ;; Refill the per-connection entropy pool when fewer than 64 unused bytes remain; returns empty bytes on CSPRNG failure.
-  (def- ensure-pool ((p EntPool)) -> EntPool (!fs-ro !try)
-    (if (fx<= (fx+ (entpool-off p) 64) (len (entpool-bytes p)))
-      p
-      (match (guarded str (sys-random-bytes (ENTROPY-POOL-BYTES)))
-        ((res/Ok bs) (if (fx>= (len bs) 64) (make-entpool bs 0) (make-entpool "" 0)))
-        ((res/Err _) (make-entpool "" 0)))))
+  ;; True iff pool bytes eb still hold an unused 64-byte slice at off (a negative off marks a retired pool).
+  (def- pool-slice-p ((eb str) (off i64)) -> bool (and (fx>= off 0) (fx<= (fx+ off 64) (len eb))))
+
+  ;; Refill only after all 64-byte slices have been consumed. Empty bytes signal CSPRNG failure.
+  (def- ensure-pool ((eb str) (off i64)) -> EntPool (!fs-ro !try)
+    (if (pool-slice-p eb off) (make-entpool eb off)
+      (match (guarded str (draw-entropy-pool))
+        ((res/Ok bs) (make-entpool bs 0)) ((res/Err _) (make-entpool "" 0)))))
 
   ;; Drain any pipelined requests already buffered in carry inside an active turn arena, returning consumed count (> 0)
   ;; for keep-alive, 0 for clean close, or -1 on trap.
@@ -971,7 +980,7 @@
         ((res/Ok p)
          (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
            (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) 0)
-             (let* ((p1 (ensure-pool pool))
+             (let* ((p1 (ensure-pool (entpool-bytes pool) (entpool-off pool)))
                     (ok-e (fx<= (fx+ (entpool-off p1) 64) (len (entpool-bytes p1))))
                     (raw (if ok-e (sub (entpool-bytes p1) (entpool-off p1) (fx+ (entpool-off p1) 64)) ""))
                     (p2 (make-entpool (entpool-bytes p1) (fx+ (entpool-off p1) 64)))
@@ -994,22 +1003,23 @@
   (def- open-gate-alive-p ((r Runtime)) -> bool !actors
     (let ((og (runtime-open-gate r))) (and (not (null og)) (__acr_rt_pid_alive og))))
 
-  ;; Run up to rem consecutive small keep-alive turns inside an already-open arena using one 256B entropy draw.
-  ;; Stops immediately after any large response (> 4096 B) so M1/M2 rewind their arena every turn.
-  ;; The caller (conn-loop) has just seen the open-gate alive; each later turn reuses the post-response probe.
+  ;; Batch small turns in one arena, stopping after large responses, idle, or pool/lease exhaustion.
+  ;; One probe between consecutive turns serves as both the prior turn's drain check and the next admission check.
+  ;; Probe after the bounded read (which may park) so drain cannot admit a newly arrived request on a stale result.
   (def- held-batch-go ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
       (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
       (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (rem i64) (done i64)) -> i64 (!io !actors !try !fs-ro !fs)
-    (if (or (fx<= rem 0) (fx> (fx+ eoff 64) (len eb)))
+    (if (or (fx<= rem 0) (not (pool-slice-p eb eoff)))
       done
       (let ((first (net/acr-tcp-read-opt fd 4096 1)))
         (cond
           ((null first) (if (fx> done 0) done -2))
           ((equal first "") 0)
           ((not (open-gate-alive-p r))
+           (proxy/drain-leave-req dc)
            (match (read-head fd first 0 (fx+ (now-ms) 5000) t prev-raw prev-head)
-             ((res/Ok p) (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method (at p 0)) "HEAD") nil) 0)
-             ((res/Err _) 0)))
+             ((res/Ok p) (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method (at p 0)) "HEAD") nil) -3)
+             ((res/Err _) -3)))
           (t
            (match (read-head fd first 0 0 t prev-raw prev-head)
              ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
@@ -1022,40 +1032,41 @@
                   ((res/Ok s)
                    (if (served-attached s)
                      -3
-                     (let* ((next (served-next s)) (alive (or (null next) (open-gate-alive-p r))))
+                     (let ((next (served-next s)))
                        (cond
-                         ((or (null next) (and (not alive) (conn-stop-p))) 0)
+                         ((null next) 0)
                          ((equal next "")
-                          (if (and alive (fx<= (served-bytes s) 4096) (fx> rem 1))
+                          (if (and (fx<= (served-bytes s) 4096) (fx> rem 1))
                             (held-batch-go action ex-dir fd r dc slot seq (fx+ k 1) eb (fx+ eoff 64)
                               (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx- rem 1) (fx+ done 1))
                             (fx+ done 1)))
                          (t
                           ;; Release held lease before entering drain-pipelined so dc is never double-held!
                           (proxy/drain-leave-req dc)
-                          (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool "" 0)
+                          (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool eb (fx+ eoff 64))
                                      (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx+ done 1))))
                             (if (fx> d 0) (fx- -100 d) -3)))))))
                   ((res/Err _) (write-response fd (request-failure) nil nil) -1))))))))))
 
-  ;; Serve 1..4 active keep-alive turns inside one arena (bypassing arena when body-decode is installed).
+  ;; Serve 1..16 held turns from the connection's pool, or from a pool drawn inside this turn arena (a full pool,
+  ;; or one 64-byte slice after a single-turn batch) so steady-state refills never grow the connection arena.
   (def- ka-held-body ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
       (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
-      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (max-n i64) (want-bytes i64)) -> i64 (!io !actors !try !fs-ro !fs)
-    (let ((lim (if (fx< max-n 4) max-n 4)))
-      (if (and (fx>= eoff 0) (fx<= (fx+ eoff 64) (len eb)))
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (max-n i64) (full bool)) -> i64 (!io !actors !try !fs-ro !fs)
+    (let ((lim (if (fx< max-n 16) max-n 16)))
+      (if (pool-slice-p eb eoff)
         (held-batch-go action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lim 0)
-        (match (guarded str (sys-random-bytes want-bytes))
+        (match (guarded str (if full (draw-entropy-pool) (sys-random-bytes 64)))
           ((res/Ok bs) (if (fx< (len bs) 64) (progn (write-response fd (request-failure) nil nil) -1)
                          (held-batch-go action ex-dir fd r dc slot seq k bs 0 prev-raw prev-head lim 0)))
           ((res/Err _) (write-response fd (request-failure) nil nil) -1)))))
 
-  ;; Run ka-held-body with or without a turn arena depending on body-decode.
+  ;; Run ka-held-body, rewinding temporaries unless the body decoder requires arena depth zero.
   (def- serve-ka-held-arena ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
       (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
-      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (max-n i64) (want-bytes i64)) -> i64 (!io !actors !try !fs-ro !fs)
-    (if (body-decode-on-p r) (ka-held-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head max-n want-bytes)
-      (with-arena (ka-held-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head max-n want-bytes))))
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (max-n i64) (full bool)) -> i64 (!io !actors !try !fs-ro !fs)
+    (if (body-decode-on-p r) (ka-held-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head max-n full)
+      (with-arena (ka-held-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head max-n full))))
 
   ;; Body of serve-ka-fresh-arena shared by arena and arena-bypassed (body-decode) paths.
   (def- ka-fresh-body ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
@@ -1072,10 +1083,10 @@
                ((res/Ok s)
                 (if (served-attached s) 0
                   (let ((next (served-next s)))
-                    (cond ((or (null next) (and (not (open-gate-alive-p r)) (conn-stop-p))) (proxy/drain-leave-req dc) 0)
+                    (cond ((null next) (proxy/drain-leave-req dc) 0)
                           ((equal next "") 1)
                           (t (proxy/drain-leave-req dc)
-                             (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool "" 0)
+                             (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool eb (fx+ eoff 64))
                                         (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) 1)))
                                (if (fx> d 0) (fx- -100 d) 0)))))))
                ((res/Err _) (proxy/drain-leave-req dc) (write-response fd (request-failure) nil nil) -1))))))))
@@ -1087,47 +1098,47 @@
     (if (body-decode-on-p r) (ka-fresh-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head)
       (with-arena (ka-fresh-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head))))
 
+  ;; Run one held batch while the connection owns a DrainCoord lease and continue conn-loop from its outcome.
+  ;; The connection pool advances only when the batch consumed it; an in-arena pool is gone after the batch,
+  ;; and a single-turn batch from one (large response) makes the next refill a 64-byte draw until the lease renews.
+  (def- conn-held ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64) (eb str) (eoff i64)
+      (prev-raw str) (prev-head (? srv/H1Head)) (lease-rem i64)) -> bool (!io !actors !try !fs-ro !fs)
+    (let* ((had-eb (pool-slice-p eb eoff))
+           (n (serve-ka-held-arena action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lease-rem
+                (or (fx= lease-rem 255) (fx>= eoff 0))))
+           (neoff (cond ((and had-eb (fx> n 0)) (fx+ eoff (fx* n 64))) ((and (not had-eb) (fx= n 1)) -1) (t (len eb)))))
+      (cond
+        ((fx> n 0)
+         (let ((left (fx- lease-rem n)))
+           (if (fx= left 0) (proxy/drain-leave-req dc) nil)
+           (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb neoff prev-raw prev-head left)))
+        ((fx= n -2)
+         (proxy/drain-leave-req dc)
+         (conn-loop action ex-dir fd r dc slot seq k "" eb eoff prev-raw prev-head 0))
+        ((fx= n -3) t)
+        ;; The pipelined path may have refilled; retire this pool rather than risk repeating a slice.
+        ((fx< n -100) (conn-loop action ex-dir fd r dc slot seq (fx+ k (fx- -100 n)) "" eb (len eb) prev-raw prev-head 0))
+        (t (proxy/drain-leave-req dc) t))))
+
   ;; Serve request k of a connection directly on the connection actor under guarded trap protection, amortizing one
   ;; DrainCoord lease over up to 256 consecutive active keep-alive turns and releasing immediately on 1 ms idle or drain.
   (def- conn-loop ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime)
       (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64) (carry str) (eb str) (eoff i64)
       (prev-raw str) (prev-head (? srv/H1Head)) (lease-rem i64)) -> bool (!io !actors !try !fs-ro !fs)
     (if (and (fx>= k 2) (equal carry "") (not (null prev-head)))
-      (if (and (fx> lease-rem 0) (open-gate-alive-p r))
-        (let* ((had-eb (and (fx>= eoff 0) (fx<= (fx+ eoff 64) (len eb))))
-               (n (serve-ka-held-arena action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lease-rem (if (fx= lease-rem 255) 256 (if (fx< eoff 0) 64 256))))
-               (neoff (cond ((and had-eb (fx> n 0)) (fx+ eoff (fx* n 64))) ((and (not had-eb) (fx= n 1)) -1) (t (len eb)))))
-          (cond
-            ((fx> n 0)
-             (let ((rem1 (fx- lease-rem n)))
-               (if (and (fx> rem1 0) (open-gate-alive-p r))
-                 (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb neoff prev-raw prev-head rem1)
-                 (progn (proxy/drain-leave-req dc)
-                        (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb neoff prev-raw prev-head 0)))))
-            ((fx= n -2)
-             (proxy/drain-leave-req dc)
-             (conn-loop action ex-dir fd r dc slot seq k "" eb eoff prev-raw prev-head 0))
-            ((fx= n -3) t)
-            ((fx< n -100)
-             (conn-loop action ex-dir fd r dc slot seq (fx+ k (fx- -100 n)) "" eb neoff prev-raw prev-head 0))
-            (t (proxy/drain-leave-req dc) t)))
-        (let* ((_rel (if (fx> lease-rem 0) (proxy/drain-leave-req dc) nil))
-               (refill (or (fx< eoff 0) (fx> (fx+ eoff 64) (len eb))))
-               (eb1 (if refill
-                      (match (guarded str (sys-random-bytes (ENTROPY-POOL-BYTES))) ((res/Ok bs) bs) ((res/Err _) ""))
-                      eb))
-               (eoff1 (if refill 0 eoff)))
-          (if (fx> (fx+ eoff1 64) (len eb1))
+      (if (fx> lease-rem 0)
+        (conn-held action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lease-rem)
+        (let* ((pool (ensure-pool eb eoff)) (eb1 (entpool-bytes pool)) (off (entpool-off pool)))
+          (if (equal eb1 "")
             (progn (write-response fd (request-failure) nil nil) t)
-            (let ((n (serve-ka-fresh-arena action ex-dir fd r dc slot seq k eb1 eoff1 prev-raw prev-head)))
+            (let ((n (serve-ka-fresh-arena action ex-dir fd r dc slot seq k eb1 off prev-raw prev-head)))
               (cond
                 ((fx> n 0)
-                 (if (open-gate-alive-p r)
-                   (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb1 (fx+ eoff1 64) prev-raw prev-head 255)
-                   (progn (proxy/drain-leave-req dc)
-                          (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb1 (fx+ eoff1 64) prev-raw prev-head 0))))
+                 (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb1 (fx+ off 64) prev-raw prev-head 255))
                 ((fx< n -100)
-                 (conn-loop action ex-dir fd r dc slot seq (fx+ k (fx- -100 n)) "" eb1 (fx+ eoff1 64) prev-raw prev-head 0))
+                 ;; The pipelined path may have refilled; retire this pool rather than risk repeating a slice.
+                 (conn-loop action ex-dir fd r dc slot seq (fx+ k (fx- -100 n)) "" eb1 (len eb1) prev-raw prev-head 0))
                 (t t))))))
       (progn
         (if (fx> lease-rem 0) (proxy/drain-leave-req dc) nil)
@@ -1137,15 +1148,11 @@
             ((res/Ok p)
              (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
                (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) t)
-                 (let* ((refill (or (fx< eoff 0) (fx> (fx+ eoff 64) (len eb))))
-                        (eb1 (if refill
-                               (match (guarded str (sys-random-bytes (ENTROPY-POOL-BYTES))) ((res/Ok bs) bs) ((res/Err _) ""))
-                               eb))
-                        (eoff1 (if refill 0 eoff))
+                 (let* ((pool (ensure-pool eb eoff)) (eb1 (entpool-bytes pool)) (eoff1 (entpool-off pool))
                         (ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
                         (nraw (if (equal raw-h "") "" raw-h))
                         (nh (if (equal raw-h "") nil h)))
-                   (if (fx> (fx+ eoff1 64) (len eb1))
+                   (if (not (pool-slice-p eb1 eoff1))
                      (progn (proxy/drain-leave-req dc) (write-response fd (request-failure) nil nil) t)
                      (let ((out (guarded Served (serve-head action ex-dir fd r dc h rest (ext/mvc-conn-nonce-slot slot seq) (ext/mvc-conn-nonce-seq seq k)
                                                   (sub eb1 eoff1 (fx+ eoff1 64)) ka))))
@@ -1763,7 +1770,7 @@
         (let* ((ad (if (null early) (admit-request r req env body-p has-ct) (make-admit early nil nil)))
                (blocked (admit-blocked ad)))
           (if (not (null blocked))
-            (secure-response r req env (sess/session-cache-private blocked))
+            (secure-response r req env e (sess/session-cache-private blocked))
             (let* ((sh (at shards (fxand (net/acr-monotonic-ns) 3)))
                    (ns (shard-take-nonce sh epoch-tag))
                    (slot (car ns))
