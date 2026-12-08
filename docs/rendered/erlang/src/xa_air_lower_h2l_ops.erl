@@ -1024,7 +1024,10 @@ xa_air_h2l_emit_numberp(XOp, Dst, St) ->
     ).
 
 %% Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-%% 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+%% 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+%% header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+%% `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+%% `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
     case al_truthy(KnownVecNew) of
         true -> Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St),
@@ -1056,13 +1059,7 @@ xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
             Hdrr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St4),
             Szr = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr)], ['imm-i', 8]], al_cdr(Hdrr)),
             Sub8 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr)], ['imm-i', 8]], al_cdr(Szr)),
-            Fwr0 = xa_air_h2l_emit_fresh_attrs(
-                "val",
-                "l.fix.word",
-                [[var, al_car(Sub8)]],
-                [["tag0", true]],
-                al_cdr(Sub8)
-            ),
+            Fwr0 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8)]], al_cdr(Sub8)),
             St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr0)], Src), al_cdr(Fwr0)),
             xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St5);
             false -> Src_1 = xa_air_h2l_st_src(St),
@@ -1107,13 +1104,7 @@ xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
             St2d = xa_air_h2l_open_blk(Rblk_1, nil, nil, St2c),
             Szr_1 = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr_1)], ['imm-i', 8]], St2d),
             Sub8_1 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr_1)], ['imm-i', 8]], al_cdr(Szr_1)),
-            Fwr0_1 = xa_air_h2l_emit_fresh_attrs(
-                "val",
-                "l.fix.word",
-                [[var, al_car(Sub8_1)]],
-                [["tag0", true]],
-                al_cdr(Sub8_1)
-            ),
+            Fwr0_1 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8_1)]], al_cdr(Sub8_1)),
             St3_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Fwr0_1)], Src_1), al_cdr(Fwr0_1)),
             St4_1 = xa_air_h2l_open_blk(Fblk_1, nil, nil, St3_1),
             Lr_2 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St4_1),

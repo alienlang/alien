@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 59 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5137,6 +5137,120 @@ function xavPolPosFp3Cases(): readonly unknown[] {
         [19n, 5n],
         [21n]
       ])
+    ],
+    [
+      "fp3-pos-nonnil-je7-fall",
+      true,
+      xavPolDump("xfn_fp3p4", 0n, [
+        [0n, "xfn_fp3p4"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 7n],
+        [5n, "e", 10n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 10n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "fp3-pos-nonnil-jg6-fall",
+      true,
+      xavPolDump("xfn_fp3p5", 0n, [
+        [0n, "xfn_fp3p5"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 6n],
+        [5n, "g", 10n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 10n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "fp3-pos-nonnil-je7-trap-target",
+      true,
+      xavPolDump("xfn_fp3p6", 0n, [
+        [0n, "xfn_fp3p6"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 7n],
+        [5n, "e", "rt_fx_ovf"],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "fp3-pos-and-ri-jne-fall",
+      true,
+      xavPolDump("xfn_fp3p7", 2n, [
+        [0n, "xfn_fp3p7"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 6n, 7n],
+        [31n, 6n, 7n],
+        [5n, "ne", 9n],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
     ]
   ];
 }
@@ -5447,6 +5561,276 @@ function xavPolNegFp3Cases(): readonly unknown[] {
         [21n]
       ]),
       "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-je7-target",
+      true,
+      xavPolDump("xfn_fp3n12", 0n, [
+        [0n, "xfn_fp3n12"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 7n],
+        [5n, "e", 10n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 10n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-jle7-target",
+      true,
+      xavPolDump("xfn_fp3n13", 0n, [
+        [0n, "xfn_fp3n13"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 7n],
+        [5n, "le", 10n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 10n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-jg7-fall",
+      true,
+      xavPolDump("xfn_fp3n14", 0n, [
+        [0n, "xfn_fp3n14"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 7n],
+        [5n, "g", 10n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 10n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-jge7-target",
+      true,
+      xavPolDump("xfn_fp3n15", 0n, [
+        [0n, "xfn_fp3n15"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 7n],
+        [5n, "ge", 10n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 10n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-and-ri-jne-target",
+      true,
+      xavPolDump("xfn_fp3n16", 2n, [
+        [0n, "xfn_fp3n16"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 6n, 7n],
+        [31n, 6n, 7n],
+        [5n, "ne", 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
+    ]
+  ];
+}
+
+/**
+ * A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
+ * `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
+ */
+// local
+function xavPolBsxDump(caller: string, callee: string, pre: readonly unknown[], pair: readonly unknown[], d: bigint): readonly unknown[] {
+  return xavPolFnsDump([
+    [
+      caller,
+      0n,
+      80n,
+      true,
+      append(
+        [[0n, caller], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 16n]],
+        append(pre, [[4n, 7n, 8n], [9n, callee], [1n, 4n, 5n], [19n, 5n], [21n]])
+      )
+    ],
+    [
+      callee,
+      0n,
+      80n,
+      true,
+      append(
+        [[0n, callee], [4n, 11n, 127n]],
+        append(pair, [[33n, d, 63n], [1n, 0n, d], [35n, 0n, 3n], [21n]])
+      )
+    ]
+  ]);
+}
+
+/**
+ * Positives: `bsf`/`bsr d, s` + `cmove d, t` (the x86-64 clz/ctz lowering) fully defines `d`, so a destination r10 does
+ * not make its function a closure-environment reader and a destination argument register is not passed by its callers.
+ */
+// local
+function xavPolPosBsxCases(): readonly unknown[] {
+  return [
+    [
+      "bsx-pos-bsr-cmove-r10-direct-call",
+      true,
+      xavPolBsxDump("xfn_bsxp1a", "xfn_bsxp1b", null, [[139n, 10n, 7n], [76n, "e", 10n, 11n]], 10n)
+    ],
+    [
+      "bsx-pos-bsf-cmove-r10-direct-call",
+      true,
+      xavPolBsxDump("xfn_bsxp2a", "xfn_bsxp2b", null, [[78n, 10n, 7n], [76n, "e", 10n, 11n]], 10n)
+    ],
+    [
+      "bsx-pos-bsr-cmove-rsi-frame-ptr-not-passed",
+      true,
+      xavPolBsxDump("xfn_bsxp3a", "xfn_bsxp3b", [[1n, 6n, 5n]], [[139n, 6n, 7n], [76n, "e", 6n, 11n]], 6n)
+    ]
+  ];
+}
+
+/** Negatives: every variant of the pair that lets the old destination survive (or reads it) still reads it on entry. */
+// local
+function xavPolNegBsxCases(): readonly unknown[] {
+  return [
+    [
+      "bsx-neg-cmovne-keeps-r10",
+      true,
+      xavPolBsxDump("xfn_bsxn1a", "xfn_bsxn1b", null, [[139n, 10n, 7n], [76n, "ne", 10n, 11n]], 10n),
+      "xfn_bsxn1a@6: function xfn_bsxn1b reads r10 as its closure environment"
+    ],
+    [
+      "bsx-neg-src-is-dst",
+      true,
+      xavPolBsxDump("xfn_bsxn2a", "xfn_bsxn2b", null, [[139n, 10n, 10n], [76n, "e", 10n, 11n]], 10n),
+      "xfn_bsxn2a@6: function xfn_bsxn2b reads r10 as its closure environment"
+    ],
+    [
+      "bsx-neg-cmove-src-is-dst",
+      true,
+      xavPolBsxDump("xfn_bsxn3a", "xfn_bsxn3b", null, [[78n, 10n, 7n], [76n, "e", 10n, 10n]], 10n),
+      "xfn_bsxn3a@6: function xfn_bsxn3b reads r10 as its closure environment"
+    ],
+    [
+      "bsx-neg-flags-rewritten-between",
+      true,
+      xavPolBsxDump("xfn_bsxn4a", "xfn_bsxn4b", null, [[139n, 10n, 7n], [10n, 6n, 0n], [76n, "e", 10n, 11n]], 10n),
+      "xfn_bsxn4a@6: function xfn_bsxn4b reads r10 as its closure environment"
+    ],
+    [
+      "bsx-neg-cmove-first",
+      true,
+      xavPolBsxDump("xfn_bsxn5a", "xfn_bsxn5b", null, [[76n, "e", 10n, 11n], [139n, 10n, 7n]], 10n),
+      "xfn_bsxn5a@6: function xfn_bsxn5b reads r10 as its closure environment"
+    ],
+    [
+      "bsx-neg-cmove-other-dst",
+      true,
+      xavPolBsxDump("xfn_bsxn6a", "xfn_bsxn6b", null, [[78n, 10n, 7n], [76n, "e", 6n, 11n]], 10n),
+      "xfn_bsxn6a@6: function xfn_bsxn6b reads r10 as its closure environment"
+    ],
+    [
+      "bsx-neg-cmovne-frame-ptr-passed",
+      true,
+      xavPolBsxDump("xfn_bsxn7a", "xfn_bsxn7b", [[1n, 6n, 5n]], [[139n, 6n, 7n], [76n, "ne", 6n, 11n]], 6n),
+      "xfn_bsxn7a@7: frame pointer passed in rsi to xfn_bsxn7b"
+    ],
+    [
+      "bsx-neg-src-reads-frame-ptr",
+      true,
+      xavPolBsxDump("xfn_bsxn8a", "xfn_bsxn8b", [[1n, 6n, 5n]], [[139n, 0n, 6n], [76n, "e", 0n, 11n]], 0n),
+      "xfn_bsxn8a@7: frame pointer passed in rsi to xfn_bsxn8b"
+    ],
+    [
+      "bsx-neg-cmove-src-reads-frame-ptr",
+      true,
+      xavPolBsxDump("xfn_bsxn9a", "xfn_bsxn9b", [[1n, 6n, 5n]], [[78n, 0n, 7n], [76n, "e", 0n, 6n]], 0n),
+      "xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b"
     ]
   ];
 }
@@ -5469,7 +5853,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
             xavPolPosCloCases(),
             append(
               xavPolPosS1Cases(),
-              append(xavPolPosJtblCopyCases(), append(xavPolPosIsrCases(), xavPolPosFp3Cases()))
+              append(
+                xavPolPosJtblCopyCases(),
+                append(xavPolPosIsrCases(), append(xavPolPosFp3Cases(), xavPolPosBsxCases()))
+              )
             )
           )
         )
@@ -5496,7 +5883,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
                     xavPolNegS1NhrCases(),
                     append(
                       xavPolNegS1IpraCases(),
-                      append(xavPolNegS1R2Cases(), append(xavPolNegIsrCases(), xavPolNegFp3Cases()))
+                      append(
+                        xavPolNegS1R2Cases(),
+                        append(xavPolNegIsrCases(), append(xavPolNegFp3Cases(), xavPolNegBsxCases()))
+                      )
                     )
                   )
                 )

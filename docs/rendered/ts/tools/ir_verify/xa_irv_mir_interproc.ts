@@ -820,9 +820,10 @@ function xavAmirIsrSlotOkP(imap: XaiInstVec, i: bigint, n: bigint, saveIdx: bigi
 /**
  * Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
  * `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
- * block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
- * writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue callee-save
- * restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+ * block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
+ * implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
+ * cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue
+ * callee-save restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
  * rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
  * them as values after the call.
  */
@@ -905,6 +906,17 @@ function xavAmirBlkArgSum(imap: XaiInstVec, idx: bigint, end: bigint, l2b: XaiSt
         if (((al_wrap((idx + 1n)) < end) &&
           al_truthy(xavAmirSetccZextP(al_at(imap, al_wrap((idx + 1n))), ins)))) {
           return xavAmirBlkArgSum(imap, al_wrap((idx + 2n)), end, l2b, isJtbl, trapSucc, entryP, used, (defd | (xavBitm(xavI2(ins)) & 53199n)), callees);
+        } else {
+          return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
+        }
+      }
+      case 78n:
+      case 139n:
+      {
+        if (((al_wrap((idx + 1n)) < end) &&
+          al_truthy(xavAmirBsxCmoveP(al_at(imap, al_wrap((idx + 1n))), ins)))) {
+          const rm = (xavBitm(xavI2(ins)) | xavBitm(nth(3n, al_at(imap, al_wrap((idx + 1n))))));
+          return xavAmirBlkArgSum(imap, al_wrap((idx + 2n)), end, l2b, isJtbl, trapSucc, entryP, (used | (rm & avail)), (defd | (xavBitm(xavI1(ins)) & 53199n)), callees);
         } else {
           return xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entryP, used, defd, callees, avail);
         }
