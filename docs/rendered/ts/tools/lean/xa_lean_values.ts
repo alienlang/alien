@@ -2394,7 +2394,8 @@ export function xalTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, dmap: 
           al_eq(ik, sym("str")) ||
           al_eq(ik, sym("float")) ||
           al_eq(ik, sym("sym")) ||
-          al_truthy(xalT12SymsetKindP(ik))))) {
+          al_truthy(xalT12SymsetKindP(ik)) ||
+          al_truthy(xalT21aNtOptInnerP(ik, smap))))) {
         return [sym("opt"), ik];
       } else {
         return null;

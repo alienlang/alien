@@ -173,25 +173,29 @@ def xal_kind_avalfree_p(k, smap, dmap):
         return None
 
 # Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
-# on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
+# on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+# newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
 def xal_comparison_kind_p(op, kind, tenv):
     __xar_case_k = op
     if al_equal(__xar_case_k, sym("eq")):
         return al_eq(kind, sym("bool"))
     elif al_equal(__xar_case_k, sym("equal")):
-        return (
+        return al_or(
             (
-                xal_kind_avalfree_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
-                if al_truthy(xal_kind_decidable_eq_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv)))
+                (
+                    xal_kind_avalfree_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+                    if al_truthy(xal_kind_decidable_eq_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv)))
+                    else None
+                )
+                if (al_eq(kind, sym("int")) or
+                    al_eq(kind, sym("str")) or
+                    al_eq(kind, sym("bool")) or
+                    al_eq(kind, sym("i64vec")) or
+                    al_eq(kind, sym("i32vec")) or
+                    al_eq(kind, sym("u8vec")))
                 else None
-            )
-            if (al_eq(kind, sym("int")) or
-                al_eq(kind, sym("str")) or
-                al_eq(kind, sym("bool")) or
-                al_eq(kind, sym("i64vec")) or
-                al_eq(kind, sym("i32vec")) or
-                al_eq(kind, sym("u8vec")))
-            else None
+            ),
+            lambda: xal_t21a_nt_cmp_kind_p(sym("equal"), kind, tenv)
         )
     else:
         return al_eq(kind, sym("int"))
@@ -1281,11 +1285,22 @@ def xal_contract_prop(expr, vt, tsigs, tenv):
                             lambda: (xal_comparison_kind_p(hd, head(r0), tenv) if al_equal(head(r0), head(r1)) else None)
                         )
                         if (al_eq(hd, sym("eq")) or al_eq(hd, sym("equal")))
-                        else xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))
+                        else al_or(
+                            xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd)),
+                            lambda: (xal_t21a_nt_cmp_kind_p(hd, head(r0), tenv) if al_equal(head(r0), head(r1)) else None)
+                        )
                     ))):
                     is_fx = xal_fx_cmp_op_p(hd)
-                    s0 = (("(aFxWrap " + tail(r0) + ")") if al_truthy(is_fx) else tail(r0))
-                    s1 = (("(aFxWrap " + tail(r1) + ")") if al_truthy(is_fx) else tail(r1))
+                    s0 = (
+                        ("(aFxWrap " + tail(r0) + ")")
+                        if al_truthy(is_fx)
+                        else xal_t21a_nt_cmp_term(head(r0), tail(r0), tenv)
+                    )
+                    s1 = (
+                        ("(aFxWrap " + tail(r1) + ")")
+                        if al_truthy(is_fx)
+                        else xal_t21a_nt_cmp_term(head(r1), tail(r1), tenv)
+                    )
                     return (s0 + " " + cop + " " + s1)
                 else:
                     return None

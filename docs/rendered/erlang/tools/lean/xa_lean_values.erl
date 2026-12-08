@@ -2093,7 +2093,8 @@ xal_type_kind_in(Ty, TpEnv, Smap, Dmap, AllowAval) ->
                                                                     (Ik_1 =:= str) orelse
                                                                     (Ik_1 =:= float) orelse
                                                                     (Ik_1 =:= sym) orelse
-                                                                    al_truthy(xal_t12_symset_kind_p(Ik_1)))) of
+                                                                    al_truthy(xal_t12_symset_kind_p(Ik_1)) orelse
+                                                                    al_truthy(xal_t21a_nt_opt_inner_p(Ik_1, Smap)))) of
                                                                 true -> [opt, Ik_1];
                                                                 false -> nil
                                                             end;
