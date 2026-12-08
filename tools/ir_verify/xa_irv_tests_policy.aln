@@ -1956,7 +1956,36 @@
         (list (list 0 "xfn_fp3p3") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
               (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
               (list 10 1 8) (list 5 "l" 9) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
-              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))))
+              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    ;; Edge-table boundary positives: rcx is fixnum 2 or nil (7) at the compare, so each named edge holds rcx != 7.
+    ;; (c) `cmp rcx, 7; je` fallthrough holds rcx != 7.
+    (list "fp3-pos-nonnil-je7-fall" t
+      (xav-pol-dump "xfn_fp3p4" 0
+        (list (list 0 "xfn_fp3p4") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 7) (list 5 "e" 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    ;; (c) `cmp rcx, 6; jg` fallthrough holds rcx <= 6.
+    (list "fp3-pos-nonnil-jg6-fall" t
+      (xav-pol-dump "xfn_fp3p5" 0
+        (list (list 0 "xfn_fp3p5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 6) (list 5 "g" 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    ;; (c) `cmp rcx, 7; je <trap>`: the fallthrough (the only edge) holds rcx != 7.
+    (list "fp3-pos-nonnil-je7-trap-target" t
+      (xav-pol-dump "xfn_fp3p6" 0
+        (list (list 0 "xfn_fp3p6") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 7) (list 5 "e" "rt_fx_ovf") (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    ;; (a) `and rsi, 7; jne` fallthrough is the ZF=1 edge: rsi is fixnum 0 there.
+    (list "fp3-pos-and-ri-jne-fall" t
+      (xav-pol-dump "xfn_fp3p7" 2
+        (list (list 0 "xfn_fp3p7") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 1 6 7) (list 31 6 7) (list 5 "ne" 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 4 0 7)
+              (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
 
 ;; Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed.
 (def- xav-pol-neg-fp3-cases () -> list
@@ -2048,7 +2077,112 @@
         (list (list 0 "xfn_fp3n11") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
               (list 4 0 7) (list 10 0 8) (list 5 "ge" 9) (list 14 1 0 -8) (list 71 512 1) (list 150 200 1)
               (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")))
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+    ;; Edge-table boundaries at imm 7 (rcx is fixnum 2 or nil at the compare): each named edge admits rcx == 7, so the
+    ;; `lea rax, [rcx-8]` stored into gs:[512] must stay raw. Each one kills one unsound arm of xav-nonnil-guard-edge.
+    ;; (c5) `cmp rcx, 7; je` target holds rcx == 7 (an e arm that always refines its target).
+    (list "fp3-neg-nonnil-je7-target" t
+      (xav-pol-dump "xfn_fp3n12" 0
+        (list (list 0 "xfn_fp3n12") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 7) (list 5 "e" 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+    ;; (c6) `cmp rcx, 7; jle` target holds rcx <= 7 (an le arm testing imm > 7 instead of imm >= 7).
+    (list "fp3-neg-nonnil-jle7-target" t
+      (xav-pol-dump "xfn_fp3n13" 0
+        (list (list 0 "xfn_fp3n13") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 7) (list 5 "le" 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+    ;; (c7) `cmp rcx, 7; jg` fallthrough holds rcx <= 7 (a g arm testing imm > 7 instead of imm >= 7).
+    (list "fp3-neg-nonnil-jg7-fall" t
+      (xav-pol-dump "xfn_fp3n14" 0
+        (list (list 0 "xfn_fp3n14") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 7) (list 5 "g" 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+    ;; (c8) `cmp rcx, 7; jge` target holds rcx >= 7 (a ge arm testing imm >= 7 instead of imm > 7).
+    (list "fp3-neg-nonnil-jge7-target" t
+      (xav-pol-dump "xfn_fp3n15" 0
+        (list (list 0 "xfn_fp3n15") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
+              (list 10 1 7) (list 5 "ge" 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+    ;; (a4) `and rsi, 7; jne` target is the ZF=0 edge (rsi in 1..7): never refined (an and-ri shape forced to "e").
+    (list "fp3-neg-and-ri-jne-target" t
+      (xav-pol-dump "xfn_fp3n16" 2
+        (list (list 0 "xfn_fp3n16") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 1 6 7) (list 31 6 7) (list 5 "ne" 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5)
+              (list 21)))
+      "R1 violation")))
+
+;; A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
+;; `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
+(def- xav-pol-bsx-dump ((caller str) (callee str) (pre list) (pair list) (d i64)) -> list
+  (xav-pol-fns-dump
+    (list (list caller 0 80 t
+            (append (list (list 0 caller) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16))
+                    (append pre (list (list 4 7 8) (list 9 callee) (list 1 4 5) (list 19 5) (list 21)))))
+          (list callee 0 80 t
+            (append (list (list 0 callee) (list 4 11 127))
+                    (append pair (list (list 33 d 63) (list 1 0 d) (list 35 0 3) (list 21))))))))
+
+;; Positives: `bsf`/`bsr d, s` + `cmove d, t` (the x86-64 clz/ctz lowering) fully defines `d`, so a destination r10 does
+;; not make its function a closure-environment reader and a destination argument register is not passed by its callers.
+(def- xav-pol-pos-bsx-cases () -> list
+  (list
+    (list "bsx-pos-bsr-cmove-r10-direct-call" t
+      (xav-pol-bsx-dump "xfn_bsxp1a" "xfn_bsxp1b" nil (list (list 139 10 7) (list 76 "e" 10 11)) 10))
+    (list "bsx-pos-bsf-cmove-r10-direct-call" t
+      (xav-pol-bsx-dump "xfn_bsxp2a" "xfn_bsxp2b" nil (list (list 78 10 7) (list 76 "e" 10 11)) 10))
+    ;; The caller's rsi holds its frame pointer, which never reaches the callee: the pair overwrites rsi.
+    (list "bsx-pos-bsr-cmove-rsi-frame-ptr-not-passed" t
+      (xav-pol-bsx-dump "xfn_bsxp3a" "xfn_bsxp3b" (list (list 1 6 5)) (list (list 139 6 7) (list 76 "e" 6 11)) 6))))
+
+;; Negatives: every variant of the pair that lets the old destination survive (or reads it) still reads it on entry.
+(def- xav-pol-neg-bsx-cases () -> list
+  (list
+    ;; `cmovne` keeps the old r10 for a zero source.
+    (list "bsx-neg-cmovne-keeps-r10" t
+      (xav-pol-bsx-dump "xfn_bsxn1a" "xfn_bsxn1b" nil (list (list 139 10 7) (list 76 "ne" 10 11)) 10)
+      "xfn_bsxn1a@6: function xfn_bsxn1b reads r10 as its closure environment")
+    ;; `bsr r10, r10` reads r10 as its source.
+    (list "bsx-neg-src-is-dst" t
+      (xav-pol-bsx-dump "xfn_bsxn2a" "xfn_bsxn2b" nil (list (list 139 10 10) (list 76 "e" 10 11)) 10)
+      "xfn_bsxn2a@6: function xfn_bsxn2b reads r10 as its closure environment")
+    ;; `cmove r10, r10` takes the old r10 for a zero source.
+    (list "bsx-neg-cmove-src-is-dst" t
+      (xav-pol-bsx-dump "xfn_bsxn3a" "xfn_bsxn3b" nil (list (list 78 10 7) (list 76 "e" 10 10)) 10)
+      "xfn_bsxn3a@6: function xfn_bsxn3b reads r10 as its closure environment")
+    ;; `cmp rsi, 0` between the two rewrites ZF, so a zero rdi with a nonzero rsi keeps the old r10.
+    (list "bsx-neg-flags-rewritten-between" t
+      (xav-pol-bsx-dump "xfn_bsxn4a" "xfn_bsxn4b" nil (list (list 139 10 7) (list 10 6 0) (list 76 "e" 10 11)) 10)
+      "xfn_bsxn4a@6: function xfn_bsxn4b reads r10 as its closure environment")
+    ;; `cmove` before `bsr` reads r10 first.
+    (list "bsx-neg-cmove-first" t
+      (xav-pol-bsx-dump "xfn_bsxn5a" "xfn_bsxn5b" nil (list (list 76 "e" 10 11) (list 139 10 7)) 10)
+      "xfn_bsxn5a@6: function xfn_bsxn5b reads r10 as its closure environment")
+    ;; The cmove writes rsi, not the bsf destination r10.
+    (list "bsx-neg-cmove-other-dst" t
+      (xav-pol-bsx-dump "xfn_bsxn6a" "xfn_bsxn6b" nil (list (list 78 10 7) (list 76 "e" 6 11)) 10)
+      "xfn_bsxn6a@6: function xfn_bsxn6b reads r10 as its closure environment")
+    ;; `cmovne` keeps the caller's frame pointer in rsi for a zero rdi.
+    (list "bsx-neg-cmovne-frame-ptr-passed" t
+      (xav-pol-bsx-dump "xfn_bsxn7a" "xfn_bsxn7b" (list (list 1 6 5)) (list (list 139 6 7) (list 76 "ne" 6 11)) 6)
+      "xfn_bsxn7a@7: frame pointer passed in rsi to xfn_bsxn7b")
+    ;; The pair still reads its source: `bsr rax, rsi` takes the bit index of the caller's frame pointer.
+    (list "bsx-neg-src-reads-frame-ptr" t
+      (xav-pol-bsx-dump "xfn_bsxn8a" "xfn_bsxn8b" (list (list 1 6 5)) (list (list 139 0 6) (list 76 "e" 0 11)) 0)
+      "xfn_bsxn8a@7: frame pointer passed in rsi to xfn_bsxn8b")
+    ;; ... and its cmove source: a zero rdi copies the caller's frame pointer from rsi into rax.
+    (list "bsx-neg-cmove-src-reads-frame-ptr" t
+      (xav-pol-bsx-dump "xfn_bsxn9a" "xfn_bsxn9b" (list (list 1 6 5)) (list (list 78 0 7) (list 76 "e" 0 6)) 0)
+      "xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b")))
 
 ;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 ;; the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
@@ -2062,7 +2196,8 @@
                         (append (xav-pol-pos-clo-cases)
                           (append (xav-pol-pos-s1-cases)
                             (append (xav-pol-pos-jtbl-copy-cases)
-                              (append (xav-pol-pos-isr-cases) (xav-pol-pos-fp3-cases)))))))))))
+                              (append (xav-pol-pos-isr-cases)
+                                (append (xav-pol-pos-fp3-cases) (xav-pol-pos-bsx-cases))))))))))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (append (xav-pol-neg-jtbl-cases)
                   (append (xav-pol-neg-call-cases)
@@ -2075,7 +2210,8 @@
                                 (append (xav-pol-neg-s1-nhr-cases)
                                   (append (xav-pol-neg-s1-ipra-cases)
                                     (append (xav-pol-neg-s1-r2-cases)
-                                      (append (xav-pol-neg-isr-cases) (xav-pol-neg-fp3-cases))))))))))))))))
+                                      (append (xav-pol-neg-isr-cases)
+                                        (append (xav-pol-neg-fp3-cases) (xav-pol-neg-bsx-cases)))))))))))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)

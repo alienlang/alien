@@ -2061,10 +2061,7 @@
       ((not (pairp prev-ins)) fpm)
       ((and (fx= op 141) (eq (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins)))
        (xav-fpm-del-mask fpm (xav-bit (nth 1 ins))))
-      ((and (fx= op 76) (equal (nth 1 ins) "e")
-            (or (eq (car prev-ins) 78) (eq (car prev-ins) 139))
-            (equal (nth 1 prev-ins) (nth 2 ins)) (not (equal (nth 2 prev-ins) (nth 1 prev-ins)))
-            (not (equal (nth 3 ins) (nth 2 ins))))
+      ((xav-amir-bsx-cmove-p ins prev-ins)
        (let* ((d (nth 2 ins))
               (s (nth 2 prev-ins))
               (f0 (xav-fpm-del-mask fpm (xav-bit d)))
@@ -2282,6 +2279,16 @@
 ;; 0 or 1 whatever it held before, so no local code label or exact label address mark survives in it.
 (def xav-amir-setcc-zext-p ((ins list) prev-ins) -> bool
   (and (fx= (car ins) 141) (pairp prev-ins) (eq (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins))))
+
+;; True when `ins` is `cmove d, t` (76 "e") right after `bsf`/`bsr d, s` (78 / 139) `prev-ins` with `s` and `t` both
+;; distinct from `d`: a zero source, the only case where bsf/bsr keep `d`, sets ZF and the cmove then takes `t`, so the
+;; pair reads `s` and `t` and fully defines `d` (the clz/ctz lowering, any allocatable `d` including r10). `cmovne`,
+;; `s == d` (bsf/bsr then read `d` as its source) and `t == d` all let the old `d` survive.
+(def xav-amir-bsx-cmove-p ((ins list) prev-ins) -> bool
+  (and (fx= (car ins) 76) (equal (nth 1 ins) "e") (pairp prev-ins)
+       (or (eq (car prev-ins) 78) (eq (car prev-ins) 139))
+       (equal (nth 1 prev-ins) (nth 2 ins)) (not (equal (nth 2 prev-ins) (nth 1 prev-ins)))
+       (not (equal (nth 3 ins) (nth 2 ins)))))
 
 ;; True when `ins` reads GPRs only as memory addresses or leaves its written GPRs independent of their values (loads
 ;; of every width, xadd / xchg, which load their register from memory, pop, syscall): such a read of an exact label
