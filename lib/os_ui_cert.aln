@@ -500,11 +500,11 @@
 
   ;; The dom_id of the single row owning PHOTO-PICK, or -1.
   (def- pick-owner ((rows (list prof/UiDomRow)) (found i64)) -> i64
-    (if (null rows)
-      found
-      (if (fx= (fxand (prof/uidomrow-owner-mask (car rows)) 1) 1)
-        (if (fx< found 0) (pick-owner (cdr rows) (prof/uidomrow-dom-id (car rows))) -2)
-        (pick-owner (cdr rows) found))))
+    (cond
+      ((null rows) found)
+      ((fx= (fxand (prof/uidomrow-owner-mask (car rows)) 1) 1)
+       (if (fx< found 0) (pick-owner (cdr rows) (prof/uidomrow-dom-id (car rows))) -2))
+      (t (pick-owner (cdr rows) found))))
 
   ;; The user_photos Spaces of sps.
   (def- photo-spaces ((sps (list afs/SpacePolicy))) -> (list afs/SpacePolicy)
