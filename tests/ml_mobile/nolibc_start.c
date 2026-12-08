@@ -117,6 +117,32 @@ long hx_read_file(const char *path, char **out) {
     return (long)len;
 }
 
+static long sys6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+
+unsigned long hx_getauxval(unsigned long type);
+
+void *hx_guarded(size_t bytes) {
+    size_t pg = (size_t)hx_getauxval(6); /* AT_PAGESZ */
+    if (pg == 0) pg = 4096;
+    size_t data = (bytes + pg - 1) / pg * pg;
+    if (data == 0) data = pg;
+    /* mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), then mprotect the last page. */
+    long base = sys6(222, 0, (long)(data + pg), 3, 0x22, -1, 0);
+    if (base < 0 && base > -4096) return 0;
+    if (sys3(226, base + (long)data, (long)pg, 0) != 0) return 0;
+    return (unsigned char *)base + data - bytes;
+}
+
 unsigned long hx_getauxval(unsigned long type) {
     for (const unsigned long *p = g_auxv; p != 0 && p[0] != 0; p += 2) {
         if (p[0] == type) return p[1];

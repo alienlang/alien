@@ -10,6 +10,7 @@ tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/kernels_harness.c kernels,size
 tests/ml_mobile/fenv_test.c builds,size
 tests/ml_mobile/dispatch_test.c builds,size
+tests/ml_mobile/guard_test.c builds,size
 tests/ml_mobile/fenv_hostile.h kernels,builds,size
 tests/ml_mobile/harness_io.h kernels,builds,size
 tests/ml_mobile/harness_hosted.c kernels,builds,size

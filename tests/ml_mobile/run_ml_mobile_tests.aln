@@ -116,7 +116,7 @@
     (let* ((ln (car lines))
            (tl (s/trim ln))
            (dir (s/starts-with tl "#"))
-           (word (if dir (s/trim (sub tl 1 (len tl))) ""))
+           (word (if dir (s/trim (cut-comment (sub tl 1 (len tl)))) ""))
            (opens (or (s/starts-with word "if")))
            (next-cont (and (or cont dir) (s/ends-with ln "\\"))))
       (cond
@@ -129,10 +129,18 @@
                      ((and dir (fx= skip 1) (or (s/starts-with word "else") (s/starts-with word "elif"))) 0)
                      (t skip))
                    next-cont (cons "" acc)))
-        ((and dir (or (equal word "if 0") (s/starts-with word "if 0 ") (s/starts-with word "if 0/")))
+        ((and dir (equal word "if 0"))
          (blank-pp (cdr lines) 1 next-cont (cons "" acc)))
         (dir (blank-pp (cdr lines) 0 next-cont (cons "" acc)))
         (t (blank-pp (cdr lines) 0 nil (cons ln acc)))))))
+
+;; A directive's text without a trailing // or /* comment, so only a provably false #if 0 counts as dead code
+;; (#if 0 || 1 stays live).
+(def- cut-comment ((w str)) -> str
+  (let* ((a (string-find w "//" 0))
+         (b (string-find w "/*" 0))
+         (c (cond ((and (fx>= a 0) (or (fx< b 0) (fx< a b))) a) ((fx>= b 0) b) (t (len w)))))
+    (sub w 0 c)))
 
 ;; The longest C function definition as (lines . first line): a depth-0 brace block opened right after a ")",
 ;; counted from the first line of its declaration (where the depth-0 statement began) to its closing "}".
@@ -242,10 +250,12 @@
          (cl (c-measure (read-file cpath)))
          (al (aln-longest (read-file apath) 0 (len (read-file apath)) 1 0 -1 -1 (cons 0 0)))
          (unbalanced (c-measure "int f(void) {\n    if (1) {\n    return 0;\n}\n"))
-         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0))))
+         (live (c-measure (cat "#if 0 || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
+         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150))))
     (if ok
       (progn (print (cat "[PASS] size canaries: a C function with a two-line signature and a dead #if 0 brace (" (cat (str (car cl))
-                         (cat " lines) and an impl-nested method (" (cat (str (car al)) " lines) are measured; unbalanced braces fail closed")))))
+                         (cat " lines), a function under a live #if 0 || 1, and an impl-nested method (" (cat (str (car al))
+                         " lines) are measured; unbalanced braces fail closed")))))
              0)
       (progn (print-err (cat "[FAIL] size canaries: measured " (cat (str (car cl)) (cat " and " (cat (str (car al)) " lines, want > 150 each")))))
              1))))
