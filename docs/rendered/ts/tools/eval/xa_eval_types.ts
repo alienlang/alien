@@ -3833,6 +3833,9 @@ function xaeT15InferCallRawTy(h: string, args: unknown, env: unknown, ctx: unkno
       return (smap.get(stringToSymbol(("__t15_ctor:" + h))) ?? null);
     } else if ((!((smap.get(stringToSymbol(("__t15_gctor:" + h))) ?? null) === null))) {
       return xaeT18bInferT15Gctor((smap.get(stringToSymbol(("__t15_gctor:" + h))) ?? null), args, env, ctx);
+    } else if ((pairp(al_map_get_or(smap, sym("__nt_names"), null)) &&
+      (!(xaeT21nHelperTy(h, args, env, ctx) === null)))) {
+      return xaeT21nHelperTy(h, args, env, ctx);
     } else if (((al_len(h) > 5n) &&
       al_equal(al_sub(h, 0n, 5n), "make-") &&
       (!((smap.get(stringToSymbol(("__stype:" + al_sub(h, 5n, al_len(h))))) ?? null) === null)) &&

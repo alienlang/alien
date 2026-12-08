@@ -1705,7 +1705,7 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     }
     case sym("import"):
     {
-      return xaeRaise("Module error: import must be at top level");
+      return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)");
     }
     case sym("__xa_vec_lit"):
     {

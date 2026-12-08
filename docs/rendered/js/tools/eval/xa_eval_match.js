@@ -2563,6 +2563,7 @@ function xaeEvalProgram(forms0, genv) {
       ? xaeModChkGenCollisions(stripped, new Map())
       : true
   );
+  const _tpd = xaeChkTopPrognDecls(stripped, xaeTopDefNames(stripped, new Map()));
   const expandedPre = (
     (al_truthy(hasm) || (al_len(privmap) > 0n))
       ? xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, null)
@@ -2577,8 +2578,12 @@ function xaeEvalProgram(forms0, genv) {
   const _t12 = xaeT12StaticProgram(expanded, smap1, privmap);
   const expandedT15 = xaeT15StaticAndRewrite(expanded, smap1);
   const smap1d = xaeXatPrescanDefs(expandedT15, smap1);
-  const g1 = xaeGenvWithStructs(genv, smap1d);
-  const evalForms = (al_truthy(xaeGenvCtr(genv)) ? xaeT12eWrProgram(expandedT15, smap1) : expandedT15);
+  const ntr = xaeT21nRewrite(expandedT15, smap1);
+  const g1 = xaeGenvWithStructs(
+    genv,
+    ((al_at(ntr, 1n) === null) ? smap1d : mapPut(smap1d, sym("__t21n_dflt"), al_at(ntr, 1n)))
+  );
+  const evalForms = (al_truthy(xaeGenvCtr(genv)) ? xaeT12eWrProgram(al_at(ntr, 0n), smap1) : al_at(ntr, 0n));
   const g2 = (
     al_eq(al_at(genv, 17n), sym("check-maps"))
       ? mapPut(g1, 17n, (

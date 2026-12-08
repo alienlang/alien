@@ -2878,6 +2878,7 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	_mscw := func() any { if (alLen(scope) > 0) { return xaeModChkScopeBinds(expanded1, scope) }; return true }()
 	stripped := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeMhStripLoop(expanded1, nil) }; return expanded1 }()
 	_gcol := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModChkGenCollisions(stripped, map[any]any{}) }; return true }()
+	_tpd := xaeChkTopPrognDecls(stripped, xaeTopDefNames(stripped, map[any]any{}))
 	expandedPre := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expandedPre) }; return true }()
 	expanded := func() any { if alTruthy(hasmac) { return xaeT21aDesugarForms(expandedPre) }; return expandedPre }()
@@ -2888,8 +2889,12 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	_t12 := xaeT12StaticProgram(expanded, smap1, privmap)
 	expandedT15 := xaeT15StaticAndRewrite(expanded, smap1)
 	smap1d := xaeXatPrescanDefs(expandedT15, smap1)
-	g1 := xaeGenvWithStructs(genv, smap1d)
-	evalForms := func() any { if alTruthy(xaeGenvCtr(genv)) { return xaeT12eWrProgram(expandedT15, smap1) }; return expandedT15 }()
+	ntr := xaeT21nRewrite(expandedT15, smap1)
+	g1 := xaeGenvWithStructs(
+		genv,
+		func() any { if (alAt(ntr, 1) == nil) { return smap1d }; return alPut(smap1d, alSym("__t21n_dflt"), alAt(ntr, 1)) }(),
+	)
+	evalForms := func() any { if alTruthy(xaeGenvCtr(genv)) { return xaeT12eWrProgram(alAt(ntr, 0), smap1) }; return alAt(ntr, 0) }()
 	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expandedT15))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
 	v, ng := xaeEvalFormsLoop(xaeTraitOrder(evalForms), g2, nil)
 	smap2 := xaeGenvStructs(ng)

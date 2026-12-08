@@ -2559,9 +2559,11 @@ func xaeT18bValidateAbindTys(abinds any, smap any, tpset any, effset any) bool {
 	}
 }
 
-// Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types`.
+// Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types` (a T21A.6 impl-key marker may follow).
 func xaeT18bValidatePackDynExpr(args any, smap any, tpset any, effset any) bool {
-	if (!(pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil))) {
+	if (!(pairp(args) &&
+		pairp(alTail(args)) &&
+		((alTail(alTail(args)) == nil) || (!(alEqual(xaeT21nPackOkey(args), "")))))) {
 		return xaeRaise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
 	} else {
 		xaeT18bValidateDynType([]any{alHead(args)}, smap, tpset, effset)
@@ -2659,9 +2661,15 @@ func xaeT18bZeroList(k int64, acc any) any {
 	}
 }
 
-// Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`.
+// Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
+// a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
+// whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
+// generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
+// after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
+// binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
+// (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 // local
-func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any, acc any) any {
+func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any, okey string, ospecs any, acc any) any {
 	if (!pairp(slots)) {
 		return reverse(acc)
 	} else {
@@ -2669,18 +2677,20 @@ func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any
 		otr := alAt(sl, 0)
 		mnm := alAt(sl, 1)
 		ar := alAt(sl, 2)
-		rkey := xaeTraitResolveVal(otr, selfVal, smap)
+		rkey := func() any { if alEqual(okey, "") { return xaeTraitResolveVal(otr, selfVal, smap) }; return okey }()
+		sfn := func() any { if ((rkey == nil) || (!pairp(ospecs))) { return nil }; return xaeT21nPackSlotFn(ospecs, otr, rkey, mnm) }()
 		if (rkey == nil) {
 			return xaeRaise(alCat("Type error: type ", xaeTraitValTyname(selfVal, smap), " does not implement trait ", otr))
 		} else {
-			_pc := xaeTraitParChk(otr, rkey, selfVal, smap)
-			fn := alGet(xaeGenvBindings(genv), xaeImplFnSym(otr, rkey, mnm))
+			_pc := func() any { if (sfn == nil) { return xaeTraitParChk(otr, rkey, selfVal, smap) }; return true }()
+			callee := func() any { if (sfn == nil) { return xaeImplFnSym(otr, rkey, mnm) }; return sfn }()
+			fn := alGet(xaeGenvBindings(genv), callee)
 			if (!alTruthy(functionp(fn))) {
 				return xaeRaise(alCat("Type error: impl of trait ", otr, " for type ", rkey, " defines no method ", mnm))
 			} else {
 				extras := xaeT18bThunkArgSyms(alWrap((ar - 1)), 1, nil)
 				params := alCons(alSym("_d"), extras)
-				body := []any{alCons(xaeImplFnSym(otr, rkey, mnm), alCons([]any{alSym("__xae_b_vec-ref"), alSym("_d"), 1}, extras))}
+				body := []any{alCons(callee, alCons([]any{alSym("__xae_b_vec-ref"), alSym("_d"), 1}, extras))}
 				ptypes := alCons(alCat("dyn:", tname), xaeT18bZeroList(alWrap((ar - 1)), nil))
 				clo := xaeMakeCloT(
 					params,
@@ -2694,7 +2704,7 @@ func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any
 					ptypes,
 					nil,
 				)
-				return xaeT18bBuildThunks(alTail(slots), tname, selfVal, smap, genv, alCons(clo, acc))
+				return xaeT18bBuildThunks(alTail(slots), tname, selfVal, smap, genv, okey, ospecs, alCons(clo, acc))
 			}
 		}
 	}
@@ -2702,8 +2712,8 @@ func xaeT18bBuildThunks(slots any, tname string, selfVal any, smap any, genv any
 
 // Runtime check on concrete impl effects and associated types at `pack-dyn` (catches top-level mismatches pre-call).
 // local
-func xaeT18bRtChkPack(tname string, spec any, eargs any, abinds any, selfVal any, smap any) bool {
-	rkey := xaeTraitResolveVal(tname, selfVal, smap)
+func xaeT18bRtChkPack(tname string, spec any, eargs any, abinds any, selfVal any, smap any, okey string) bool {
+	rkey := func() any { if alEqual(okey, "") { return xaeTraitResolveVal(tname, selfVal, smap) }; return okey }()
 	eps := xaeT18bTraitEps(tname, smap)
 	vars := xaeT18bTraitVars(tname, smap)
 	padded := xaeT18bPadEffs(eargs, xaeProperListLenLoop(eps, 0))
@@ -2747,10 +2757,13 @@ func xaeT18bRtChkPackAssocs(abinds any, amap any, tname string, rkey string, spe
 	}
 }
 
-// Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`.
+// Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`; the T21A.6 pass may
+// append an unforgeable impl-key marker for a newtype operand (`xae-t21n-pack-okey`).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeT18bEvalPackDynD(args any, lenv any, genv any, d int64) (any, any) {
-	if (!(pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil))) {
+	if (!(pairp(args) &&
+		pairp(alTail(args)) &&
+		((alTail(alTail(args)) == nil) || (!(alEqual(xaeT21nPackOkey(args), "")))))) {
 		return xaeRaise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)")
 	} else {
 		smap := xaeGenvStructs(genv)
@@ -2768,8 +2781,9 @@ func xaeT18bEvalPackDynD(args any, lenv any, genv any, d int64) (any, any) {
 			selfVal, ng1 := xaeEvalNtD(alHead(alTail(args)), lenv, genv, d)
 			smap1 := xaeGenvStructs(ng1)
 			slots := xaeT18bDynSlots(tname, smap1)
-			thunks := xaeT18bBuildThunks(slots, tname, selfVal, smap1, ng1, nil)
-			_rc := xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap1)
+			okey := xaeT21nPackOkey(args)
+			thunks := xaeT18bBuildThunks(slots, tname, selfVal, smap1, ng1, okey, xaeT21nPackOspecs(args), nil)
+			_rc := xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap1, okey)
 			tag := alSym(alCat("__struct_ dyn:", xaeT18bDynNom(tname)))
 			return alApply(vec, alCons(tag, alCons(selfVal, thunks))), ng1
 		}

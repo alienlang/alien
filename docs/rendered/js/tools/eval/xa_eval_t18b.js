@@ -2367,10 +2367,12 @@ function xaeT18bValidateAbindTys(abinds, smap, tpset, effset) {
   }
 }
 
-/** Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types`. */
+/** Validates a `(pack-dyn spec expr)` expression during `xae-validate-expr-types` (a T21A.6 impl-key marker may follow). */
 /** @returns {boolean} */
 function xaeT18bValidatePackDynExpr(args, smap, tpset, effset) {
-  if ((!(pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null)))) {
+  if ((!(pairp(args) &&
+    pairp(tail(args)) &&
+    ((tail(tail(args)) === null) || (!(al_equal(xaeT21nPackOkey(args), ""))))))) {
     return xaeRaise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)");
   } else {
     xaeT18bValidateDynType([head(args)], smap, tpset, effset);
@@ -2493,10 +2495,18 @@ function xaeT18bZeroList(k, acc) {
   }
 }
 
-/** Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`. */
+/**
+ * Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
+ * a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
+ * whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
+ * generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
+ * after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
+ * binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
+ * (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+ */
 // local
-/** @param {string} tname */
-function xaeT18bBuildThunks(slots, tname, selfVal, smap, genv, acc) {
+/** @param {string} tname @param {string} okey */
+function xaeT18bBuildThunks(slots, tname, selfVal, smap, genv, okey, ospecs, acc) {
   if ((!pairp(slots))) {
     return reverse(acc);
   } else {
@@ -2504,18 +2514,20 @@ function xaeT18bBuildThunks(slots, tname, selfVal, smap, genv, acc) {
     const otr = al_at(sl, 0n);
     const mnm = al_at(sl, 1n);
     const ar = al_at(sl, 2n);
-    const rkey = xaeTraitResolveVal(otr, selfVal, smap);
+    const rkey = (al_equal(okey, "") ? xaeTraitResolveVal(otr, selfVal, smap) : okey);
+    const sfn = (((rkey === null) || (!pairp(ospecs))) ? null : xaeT21nPackSlotFn(ospecs, otr, rkey, mnm));
     if ((rkey === null)) {
       return xaeRaise(("Type error: type " + xaeTraitValTyname(selfVal, smap) + " does not implement trait " + otr));
     } else {
-      const _pc = xaeTraitParChk(otr, rkey, selfVal, smap);
-      const fn = (xaeGenvBindings(genv).get(xaeImplFnSym(otr, rkey, mnm)) ?? null);
+      const _pc = ((sfn === null) ? xaeTraitParChk(otr, rkey, selfVal, smap) : true);
+      const callee = ((sfn === null) ? xaeImplFnSym(otr, rkey, mnm) : sfn);
+      const fn = (xaeGenvBindings(genv).get(callee) ?? null);
       if ((!al_truthy(functionp(fn)))) {
         return xaeRaise(("Type error: impl of trait " + otr + " for type " + rkey + " defines no method " + mnm));
       } else {
         const extras = xaeT18bThunkArgSyms(al_wrap((ar - 1n)), 1n, null);
         const params = cons(sym("_d"), extras);
-        const body = [cons(xaeImplFnSym(otr, rkey, mnm), cons([sym("__xae_b_vec-ref"), sym("_d"), 1n], extras))];
+        const body = [cons(callee, cons([sym("__xae_b_vec-ref"), sym("_d"), 1n], extras))];
         const ptypes = cons(("dyn:" + tname), xaeT18bZeroList(al_wrap((ar - 1n)), null));
         const clo = xaeMakeCloT(
           params,
@@ -2529,7 +2541,7 @@ function xaeT18bBuildThunks(slots, tname, selfVal, smap, genv, acc) {
           ptypes,
           null
         );
-        return xaeT18bBuildThunks(tail(slots), tname, selfVal, smap, genv, cons(clo, acc));
+        return xaeT18bBuildThunks(tail(slots), tname, selfVal, smap, genv, okey, ospecs, cons(clo, acc));
       }
     }
   }
@@ -2537,9 +2549,9 @@ function xaeT18bBuildThunks(slots, tname, selfVal, smap, genv, acc) {
 
 /** Runtime check on concrete impl effects and associated types at `pack-dyn` (catches top-level mismatches pre-call). */
 // local
-/** @param {string} tname @returns {boolean} */
-function xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap) {
-  const rkey = xaeTraitResolveVal(tname, selfVal, smap);
+/** @param {string} tname @param {string} okey @returns {boolean} */
+function xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap, okey) {
+  const rkey = (al_equal(okey, "") ? xaeTraitResolveVal(tname, selfVal, smap) : okey);
   const eps = xaeT18bTraitEps(tname, smap);
   const vars = xaeT18bTraitVars(tname, smap);
   const padded = xaeT18bPadEffs(eargs, xaeProperListLenLoop(eps, 0n));
@@ -2588,10 +2600,15 @@ function xaeT18bRtChkPackAssocs(abinds, amap, tname, rkey, specStr, smap) {
   }
 }
 
-/** Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`. */
+/**
+ * Evaluates `(pack-dyn dyn-spec expr)` into `#(|__struct_ dyn:<trait>| self th1 ... thN)`; the T21A.6 pass may
+ * append an unforgeable impl-key marker for a newtype operand (`xae-t21n-pack-okey`).
+ */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeT18bEvalPackDynD(args, lenv, genv, d) {
-  if ((!(pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null)))) {
+  if ((!(pairp(args) &&
+    pairp(tail(args)) &&
+    ((tail(tail(args)) === null) || (!(al_equal(xaeT21nPackOkey(args), ""))))))) {
     return xaeRaise("Type error: pack-dyn expects (pack-dyn dyn-spec expr)");
   } else {
     const smap = xaeGenvStructs(genv);
@@ -2609,8 +2626,9 @@ function xaeT18bEvalPackDynD(args, lenv, genv, d) {
       const [selfVal, ng1] = xaeEvalNtD(head(tail(args)), lenv, genv, d);
       const smap1 = xaeGenvStructs(ng1);
       const slots = xaeT18bDynSlots(tname, smap1);
-      const thunks = xaeT18bBuildThunks(slots, tname, selfVal, smap1, ng1, null);
-      const _rc = xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap1);
+      const okey = xaeT21nPackOkey(args);
+      const thunks = xaeT18bBuildThunks(slots, tname, selfVal, smap1, ng1, okey, xaeT21nPackOspecs(args), null);
+      const _rc = xaeT18bRtChkPack(tname, spec, eargs, abinds, selfVal, smap1, okey);
       const tag = stringToSymbol(("__struct_ dyn:" + xaeT18bDynNom(tname)));
       return [vec(...(cons(tag, cons(selfVal, thunks)))), ng1];
     }

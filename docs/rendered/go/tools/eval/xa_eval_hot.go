@@ -1706,7 +1706,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 	case alSym("module"):
 		return xaeRaise("Module error: module must be at top level")
 	case alSym("import"):
-		return xaeRaise("Module error: import must be at top level")
+		return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
 	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_plain-vec-p"), alSym("__xae_b_raw-f64-struct-p"), alSym("__xae_b_raw-i64-struct-p"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_>="), alSym("__xae_b_<"), alSym("__xae_b_numberp"):

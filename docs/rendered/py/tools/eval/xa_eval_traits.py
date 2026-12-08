@@ -1806,7 +1806,7 @@ def xae_impl_fill_defaults(ms, tname: str, ty: str, tysym, tp: str, btp, genv, t
         if ((string_to_symbol(mnm) in tbl) or (al_len(rec) < 8) or (not vecp(al_at(rec, 7)))):
             return xae_impl_fill_defaults(tail(ms), tname, ty, tysym, tp, btp, genv, tbl)
         else:
-            clo = xae_impl_build_method(xae_trait_default_form(rec, tp, tysym), rec, tname, ty, tysym, tp, map_put(btp, tp, True), genv)
+            clo = xae_impl_build_method(xae_t21n_default_form(rec, tp, tysym, tname, ty, xae_genv_structs(genv)), rec, tname, ty, tysym, tp, map_put(btp, tp, True), genv)
             return xae_impl_fill_defaults(tail(ms), tname, ty, tysym, tp, btp, xae_env_define_global(
                 string_to_symbol(xae_xat_impl_name(tname, ty, mnm)),
                 clo,
