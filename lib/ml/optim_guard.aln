@@ -30,7 +30,8 @@
           og-scale-set! og-poll-async! og-poll-read! og-poll-wait! og-info! og-plan-run!
           GuardLoop guardloop-p guardloop-plan guardloop-flag guardloop-inv guardloop-scaler guardloop-pending
           guardloop-applied guardloop-skipped guardloop-outs guardloop-async
-          og-loop-new og-loop-step! og-loop-drain! og-loop-free!)
+          og-loop-new og-loop-step! og-loop-drain! og-loop-free!
+          optim-guard-run-inproc!)
 
   ;; ---------------------------------------------------------------------------
   ;; Pure plan-line builders
@@ -300,4 +301,14 @@
 
   ;; Frees handles through FREE.
   (def- (free-handles! !e) ((rpc (fn (str) (pair sym any) !e)) (hs (list i64))) -> bool !e
-    (if (null hs) t (let ((_f (funcall rpc (cat "FREE " (str (car hs)))))) (free-handles! rpc (cdr hs))))))
+    (if (null hs) t (let ((_f (funcall rpc (cat "FREE " (str (car hs)))))) (free-handles! rpc (cdr hs)))))
+
+  ;; Runs n-steps of a guarded optimizer plan in-process via repeat-fn with zero per-step host joins or
+  ;; verdict waits, enabling CG_PATCH and REUSE_OUTS when reuse-outs is provided.
+  (def (optim-guard-run-inproc! !e)
+    ((repeat-fn (fn (i64 i64 (list i64) i64 bool (list i64) i64 i64) (pair sym any) !e))
+     (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64) (per-step bool)
+     (reuse-outs (list i64)) (max-outs i64))
+    -> (pair sym any) !e
+    (let ((flags (if (null reuse-outs) 2 6)))
+      (funcall repeat-fn plan-id n-steps ins-table n-in per-step reuse-outs max-outs flags))))
