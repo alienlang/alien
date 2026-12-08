@@ -100,8 +100,14 @@
           ((f64< x 0.125) (r/Ok (f64+ i0 (f64/ (log-gap (f64- 0.0 x) 2 (f64* x x) 0.0) r0))))
           (t (r/Ok (f64+ i0 (f64- s0 (f64/ (f64+ 1.0 (m/log (f64* r0 s0))) r0)))))))))
 
+  ;; Smallest strictly positive initial coordinate, used to scale RK45 absolute tolerance for tiny seeds.
+  (def- min-pos-lane ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx= i n) best
+      (let ((x (f64-vec-ref v i)))
+        (min-pos-lane v (fx+ i 1) n (if (and (f64> x 0.0) (f64< x best)) x best)))))
+
   ;; Keeps requested rows and adaptive attempts inside a previously checked budget.
-  (def- ode-rows ((f oc/OdeFn) (y f64-vec) (times f64-vec) (budget (vec i64))) -> (r/Result f64-vec str)
+  (def- ode-rows ((f oc/OdeFn) (y f64-vec) (times f64-vec) (budget (vec i64)) (atol f64)) -> (r/Result f64-vec str)
     (let ((n (f64-vec-len times)) (d (f64-vec-len y)))
       (if (or (fx< n 1) (fx< d 1) (fx> d (at budget 1))) (r/Err "epi: invalid trajectory shape")
         (let* ((cap (at budget 2)) (per-step (fx/ (at budget 3) d))
@@ -109,7 +115,7 @@
                (end (f64-vec-ref times (fx- n 1))))
           (if (or (fx> n (fx/ (at budget 0) d)) (fx> n per-step) (fx< attempts 1) (f64< end 0.0))
             (r/Err "epi: trajectory exceeds limits")
-            (let ((opts (oc/ode-opts-full 4e-14 2e-16 attempts (oc/inf-f64) 0.0 0.0)))
+            (let ((opts (oc/ode-opts-full 4e-14 atol attempts (oc/inf-f64) 0.0 0.0)))
               (let-result ((ans (rk/rk45 f 0.0 end y times opts)))
                 (if (and (fx= (oc/oderesult-status ans) 0) (fx= (f64-vec-len (oc/oderesult-y ans)) (fx* d n)))
                   (r/Ok (oc/oderesult-y ans))
@@ -117,7 +123,7 @@
 
   ;; Share the bounded integration policy with the predator-prey module.
   (def (epi-ode-rows a) ((f oc/OdeFn) (y f64-vec) (times f64-vec) (limits a)) -> (r/Result f64-vec str)
-    (let-result ((budget (epi-budget limits))) (ode-rows f y times budget)))
+    (let-result ((budget (epi-budget limits))) (ode-rows f y times budget 2e-16)))
 
   ;; Packs one small state without exposing an unchecked constructor.
   (def- state4 ((s f64) (e f64) (i f64) (r0 f64)) -> f64-vec
@@ -158,8 +164,10 @@
              (z (f64-vec-ref initial 3)) (sum (f64+ (f64+ s e) (f64+ i z))))
         (if (or (and (not latent) (not (f64= e 0.0))) (not (f64< (oc/absf (f64- sum 1.0)) 2e-15)))
           (r/Err "epi: initial state must be a unit simplex row")
-          (let ((rhs (lambda ((_t f64) (y f64-vec)) (seirs-flow y beta sigma gamma omega latent))))
-            (let-result ((out (ode-rows rhs initial times budget)))
+          (let* ((rhs (lambda ((_t f64) (y f64-vec)) (seirs-flow y beta sigma gamma omega latent)))
+                 (scaled (f64* 4e-14 (min-pos-lane initial 0 4 1.0)))
+                 (atol (if (f64< scaled 2e-16) (oc/maxf scaled 1e-308) 2e-16)))
+            (let-result ((out (ode-rows rhs initial times budget atol)))
               (let ((n (f64-vec-len out))) (simplex-rows out (f64-vec-make n 0.0) 0 n))))))))
 
   ;; Output is row-major [S, 0, I, R], at sorted times measured from the initial state at zero.
@@ -400,13 +408,14 @@
              (logadd2 row (f64+ (f64-vec-ref a (fx+ (fx* i n) j)) du))
              (logadd2 col (f64- (f64-vec-ref a (fx+ (fx* j n) i)) du)))))))
 
-  ;; Osborne balancing in logarithms, quantized to exact binary scalings to preserve significant bits.
+  ;; Osborne balancing in logarithms, quantized to exact binary scalings; deadzone < 0.75 avoids +-1 ring cycles.
   (def- balance-sweep ((a f64-vec) (n i64) (i i64) (d i64-vec) (changed bool)) -> (pair i64-vec bool)
     (if (fx= i n) (cons d changed)
       (let ((ni (f64/ -1.0 0.0)))
         (bind ((row f64) (col f64)) (scale-sums a d n i 0 ni ni)
           (let* ((z (f64* 0.5 (f64- row col)))
-                 (delta (qm/trunc-int (f64+ z (if (f64< z 0.0) -0.5 0.5)) -10000000 10000000 0)))
+                 (delta (if (f64< (oc/absf z) 0.75) 0
+                          (qm/trunc-int (f64+ z (if (f64< z 0.0) -0.5 0.5)) -10000000 10000000 0))))
             (if (fx= delta 0) (balance-sweep a n (fx+ i 1) d changed)
               (balance-sweep a n (fx+ i 1) (i64-vec-set d i (fx+ (i64-vec-ref d i) delta)) t)))))))
 
@@ -435,13 +444,116 @@
       (let ((z (f64/ (f64+ (f64* rho (f64-vec-ref v i)) (f64-vec-ref w i)) den)))
         (adaptive-shift v w rho den (fx+ i 1) n (f64-vec-set out i z)))))
 
-  ;; For an irreducible balanced block, certify the unshifted eigen-equation after each product.
-  (def- balanced-iteration ((a f64-vec) (v f64-vec) (n i64) (left i64)) -> (r/Result EpiPerron str)
+  ;; Finds the largest magnitude pivot in column col at or below row i.
+  (def- g-pivot ((a &f64-vec) (w i64) (col i64) (i i64) (n i64) (best i64) (mx f64)) -> (values i64 f64)
+    (if (fx= i n) (values best mx)
+      (let ((x (oc/absf (f64-vec-ref a (fx+ (fx* i w) col)))))
+        (if (f64> x mx) (g-pivot a w col (fx+ i 1) n i x) (g-pivot a w col (fx+ i 1) n best mx)))))
+
+  ;; Swaps the trailing entries [k, w) of two augmented rows in place.
+  (def- g-swap ((a !f64-vec) (r1 i64) (r2 i64) (k i64) (w i64)) -> !f64-vec
+    (if (or (fx= r1 r2) (fx= k w)) a
+      (let* ((p1 (fx+ r1 k)) (p2 (fx+ r2 k)) (u (f64-vec-ref a p1)) (v (f64-vec-ref a p2)))
+        (g-swap (f64-vec-set (f64-vec-set a p1 v) p2 u) r1 r2 (fx+ k 1) w))))
+
+  ;; Subtracts f times pivot row rp from row ri across columns [k, w).
+  (def- g-elim-row ((a !f64-vec) (ri i64) (rp i64) (k i64) (w i64) (f f64)) -> !f64-vec
+    (if (fx= k w) a
+      (let* ((p (fx+ ri k)) (z (f64- (f64-vec-ref a p) (f64* f (f64-vec-ref a (fx+ rp k))))))
+        (g-elim-row (f64-vec-set a p z) ri rp (fx+ k 1) w f))))
+
+  ;; Eliminates column col from rows [i, n) using the active pivot row rp.
+  (def- g-elim ((a !f64-vec) (w i64) (col i64) (rp i64) (piv f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) a
+      (let* ((ri (fx* i w)) (c (f64-vec-ref a (fx+ ri col))))
+        (if (f64= c 0.0) (g-elim a w col rp piv (fx+ i 1) n)
+          (g-elim (g-elim-row a ri rp (fx+ col 1) w (f64/ c piv)) w col rp piv (fx+ i 1) n)))))
+
+  ;; Accumulates the known upper-triangular suffix during back substitution.
+  (def- g-back-dot ((a &f64-vec) (x &f64-vec) (ri i64) (j i64) (n i64) (rhs f64)) -> f64
+    (if (fx= j n) rhs (g-back-dot a x ri (fx+ j 1) n (f64- rhs (f64* (f64-vec-ref a (fx+ ri j)) (f64-vec-ref x j))))))
+
+  ;; Back-substitutes an upper-triangular n x (n+1) system; returns empty on nonfinite division.
+  (def- g-back ((a &f64-vec) (w i64) (i i64) (n i64) (x !f64-vec)) -> f64-vec
+    (if (fx< i 0) x
+      (let* ((ri (fx* i w)) (z (f64/ (g-back-dot a x ri (fx+ i 1) n (f64-vec-ref a (fx+ ri n))) (f64-vec-ref a (fx+ ri i)))))
+        (if (epi-finite? z) (g-back a w (fx- i 1) n (f64-vec-set x i z)) (f64-vec-make 0 0.0)))))
+
+  ;; Dense Gaussian elimination with partial pivoting on an n x (n+1) augmented system.
+  (def- gauss-solve ((a !f64-vec) (n i64) (col i64)) -> f64-vec
+    (let ((w (fx+ n 1)))
+      (if (fx= col n) (g-back a w (fx- n 1) n (f64-vec-make n 0.0))
+        (bind ((best i64) (mx f64)) (g-pivot a w col col n col 0.0)
+          (if (not (and (epi-finite? mx) (f64> mx 0.0))) (f64-vec-make 0 0.0)
+            (let* ((rp (fx* col w)) ((b !f64-vec) (g-swap a rp (fx* best w) col w))
+                   (piv (f64-vec-ref b (fx+ rp col))))
+              (gauss-solve (g-elim b w col rp piv (fx+ col 1) n) n (fx+ col 1))))))))
+
+  ;; Computes Collatz-Wielandt lower and upper spectral bounds min(w/v) and max(w/v).
+  (def- cw-bounds ((v f64-vec) (w f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (values f64 f64)
+    (if (fx= i n) (values lo hi)
+      (let ((vi (f64-vec-ref v i)))
+        (if (not (f64> vi 0.0)) (cw-bounds v w (fx+ i 1) n lo hi)
+          (let ((q (f64/ (f64-vec-ref w i) vi)))
+            (cw-bounds v w (fx+ i 1) n (if (f64< q lo) q lo) (if (f64> q hi) q hi)))))))
+
+  ;; Builds the n x (n+1) augmented shifted M-matrix system (mu*I - a) | v.
+  (def- fill-shifted-sys ((a f64-vec) (v f64-vec) (mu f64) (n i64) (p i64) (out !f64-vec)) -> !f64-vec
+    (let* ((w (fx+ n 1)) (row (fx/ p w)) (col (fx- p (fx* row w))))
+      (if (fx= row n) out
+        (let ((z (cond ((fx= col n) (f64-vec-ref v row))
+                   ((fx= col row) (f64- mu (f64-vec-ref a (fx+ (fx* row n) col))))
+                   (t (f64- 0.0 (f64-vec-ref a (fx+ (fx* row n) col)))))))
+          (fill-shifted-sys a v mu n (fx+ p 1) (f64-vec-set out p z))))))
+
+  ;; Normalizes a nonnegative inverse-iteration vector to unit L1 mass without overflow.
+  (def- normalize-l1 ((x f64-vec) (n i64)) -> f64-vec
+    (let ((mx (max-entry x 0 n 0.0)))
+      (if (not (and (epi-finite? mx) (f64> mx 0.0))) (f64-vec-make 0 0.0)
+        (let* ((u (divide x mx 0 n (f64-vec-make n 0.0))) (s (f64-vec-sum u)))
+          (if (and (epi-finite? s) (f64> s 0.0)) (divide u s 0 n (f64-vec-make n 0.0)) (f64-vec-make 0 0.0))))))
+
+  ;; Solves (mu*I - a) x = v and certifies mu > rho via strict nonnegativity of the M-matrix inverse.
+  (def- try-inv-step ((a f64-vec) (v f64-vec) (mu f64) (n i64)) -> f64-vec
+    (let ((x (gauss-solve (fill-shifted-sys a v mu n 0 (f64-vec-make (fx* n (fx+ n 1)) 0.0)) n 0)))
+      (if (and (fx= (f64-vec-len x) n) (epi-scan-nonnegative? x)) (normalize-l1 x n) (f64-vec-make 0 0.0))))
+
+  ;; Collatz-Wielandt shifted inverse iteration for slow-mixing or periodic irreducible balanced blocks.
+  (def- inverse-perron ((a f64-vec) (v f64-vec) (n i64) (lo f64) (hi f64) (left i64)) -> (r/Result EpiPerron str)
     (let* ((w (matvec a v 0 n (f64-vec-make n 0.0))) (mass (f64-vec-sum v)) (sum (f64-vec-sum w)) (rho (f64/ sum mass)))
       (cond ((or (not (epi-finite? rho)) (not (f64> rho 0.0))) (r/Err "ngm: degenerate balanced iteration"))
         ((not (f64> (residual v w rho 0 n 0.0) (f64* 5e-16 rho))) (r/Ok (make-epiperron rho v)))
+        (t (bind ((rmin f64) (rmax f64)) (cw-bounds v w 0 n (oc/inf-f64) 0.0)
+             (let* ((lo1 (oc/maxf lo rmin)) (hi1 (oc/minf hi rmax)) (gap (f64- hi1 lo1)))
+               (cond
+                 ((and (not (f64> gap (f64* 2e-15 hi1))) (not (f64> (residual v w rho 0 n 0.0) (f64* 4e-15 rho))))
+                  (r/Ok (make-epiperron rho v)))
+                 ((fx<= left 1) (r/Err "ngm: balanced Perron iteration limit"))
+                 (t (let* ((mu (if (f64> gap (f64* 1e-13 hi1)) hi1 (f64* hi1 (f64+ 1.0 1e-13))))
+                           (x1 (try-inv-step a v mu n))
+                           (x2 (if (fx= (f64-vec-len x1) n) x1
+                                 (try-inv-step a v (f64+ hi1 (oc/maxf (f64* 1e-11 hi1) (f64* 0.5 gap))) n)))
+                           (vn (if (fx= (f64-vec-len x2) n) x2
+                                 (adaptive-shift v w rho (f64+ sum sum) 0 n (f64-vec-make n 0.0)))))
+                      (inverse-perron a vn n lo1 hi1 (fx- left 1)))))))))))
+
+  ;; For an irreducible balanced block, certify the unshifted eigen-equation after each product; fall back to
+  ;; Collatz-Wielandt shifted inverse iteration if periodic or slow-mixing modes stall power iteration.
+  (def- balanced-iteration ((a f64-vec) (v f64-vec) (n i64) (left i64) (inv-at i64) (inv-left i64) (lanes i64))
+      -> (r/Result EpiPerron str)
+    (let* ((w (matvec a v 0 n (f64-vec-make n 0.0))) (mass (f64-vec-sum v)) (sum (f64-vec-sum w)) (rho (f64/ sum mass)))
+      (cond ((or (not (epi-finite? rho)) (not (f64> rho 0.0))) (r/Err "ngm: degenerate balanced iteration"))
+        ((not (f64> (residual v w rho 0 n 0.0) (f64* 5e-16 rho))) (r/Ok (make-epiperron rho v)))
+        ((and (fx<= left inv-at) (fx> inv-left 0) (fx<= (fx* n (fx+ n 1)) lanes))
+         (match (inverse-perron a v n 0.0 (oc/inf-f64) inv-left)
+           ((r/Ok e) (r/Ok e))
+           ((r/Err _)
+            (if (fx<= left 1) (r/Err "ngm: balanced Perron iteration limit")
+              (balanced-iteration a (adaptive-shift v w rho (f64+ sum sum) 0 n (f64-vec-make n 0.0))
+                n (fx- left 1) -1 0 lanes)))))
         ((fx<= left 1) (r/Err "ngm: balanced Perron iteration limit"))
-        (t (balanced-iteration a (adaptive-shift v w rho (f64+ sum sum) 0 n (f64-vec-make n 0.0)) n (fx- left 1))))))
+        (t (balanced-iteration a (adaptive-shift v w rho (f64+ sum sum) 0 n (f64-vec-make n 0.0))
+             n (fx- left 1) inv-at inv-left lanes)))))
 
   ;; Recover the original-coordinate eigenvector as logs so tiny lanes survive downstream forcing.
   (def- unbalance-logs ((v f64-vec) (d i64-vec) (n i64) (j i64) (out !f64-vec)) -> f64-vec
@@ -453,19 +565,26 @@
   (struct PerronBlock (nodes i64-vec) (size i64) (radius f64) (logs f64-vec))
 
   ;; Return the balanced eigensolution before assembling the reducible matrix's complete vector.
-  (def- balanced-block ((a f64-vec) (nodes i64-vec) (n i64) (passes i64)) -> (r/Result PerronBlock str)
+  (def- balanced-block ((a f64-vec) (nodes i64-vec) (n i64) (passes i64) (lanes i64)) -> (r/Result PerronBlock str)
     (let* ((nn (fx* n n)) (logs (matrix-logs a 0 nn (f64-vec-make nn 0.0)))
-           (cap (fx/ passes 4)) (balanced (balance-loop logs n (i64-vec-make n 0) (if (fx< cap 32) cap 32) passes))
+           (cap (fx/ passes 4)) (want (let ((w (fx* 4 n))) (if (fx< w 32) 32 w)))
+           (balanced (balance-loop logs n (i64-vec-make n 0) (if (fx< cap want) cap want) passes))
            (d (car balanced)) (s (qm/trunc-int (scaled-maximum logs d n 0 (f64/ -1.0 0.0)) -10000000 10000000 0))
-           (scaled (scaled-matrix a d n s 0 (f64-vec-make nn 0.0))))
-      (let-result ((e (balanced-iteration scaled (f64-vec-make n (f64/ 1.0 (f64 n))) n (cdr balanced))))
+           (scaled (scaled-matrix a d n s 0 (f64-vec-make nn 0.0)))
+           (rem (cdr balanced))
+           (inv-cap (if (fx<= (fx* n (fx+ n 1)) lanes)
+                      (let ((c (fx/ (if (fx> rem 256) (fx- rem 256) 0) n))) (if (fx< c 32) c 32))
+                      0))
+           (left (fx- rem (fx* inv-cap n))))
+      (let-result ((e (balanced-iteration scaled (f64-vec-make n (f64/ 1.0 (f64 n))) n left
+                        (if (fx> inv-cap 0) (let ((at (fx- left 255))) (if (fx< at 1) 1 at)) -1) inv-cap lanes)))
         (let ((rho (qm/scale2 (epiperron-radius e) s)))
           (if (epi-finite? rho)
             (r/Ok (make-perronblock nodes n rho (unbalance-logs (epiperron-vector e) d n 0 (f64-vec-make n 0.0))))
             (r/Err "ngm: spectral radius overflows"))))))
 
   ;; Compute one component's Perron data in its own scale. Singleton and pair radii need no iteration.
-  (def- solve-block ((a f64-vec) (nodes i64-vec) (n i64) (passes i64)) -> (r/Result PerronBlock str)
+  (def- solve-block ((a f64-vec) (nodes i64-vec) (n i64) (passes i64) (lanes i64)) -> (r/Result PerronBlock str)
     (cond ((fx= n 1) (r/Ok (make-perronblock nodes n (f64-vec-ref a 0) (f64-vec-make 1 0.0))))
       ((fx= n 2)
        (let-result ((e (perron2 a)))
@@ -477,16 +596,16 @@
                       (f64+ (m/log x) (f64- (m/log (f64-vec-ref a 2)) (m/log (f64- rho (f64-vec-ref a 3))))))))
            (r/Ok (make-perronblock nodes n rho (f64-vec-set (f64-vec-make 2 l0) 1 l1))))))
       ((fx< passes 1) (r/Err "ngm: SCC spectral work limit"))
-      (t (balanced-block a nodes n passes))))
+      (t (balanced-block a nodes n passes lanes))))
 
   ;; Each block charges at most passes times its squared size; the squares sum to at most n squared.
-  (def- solve-blocks ((k f64-vec) (n i64) (labels i64-vec) (i i64) (count i64) (passes i64)
+  (def- solve-blocks ((k f64-vec) (n i64) (labels i64-vec) (i i64) (count i64) (passes i64) (lanes i64)
                      (out (list PerronBlock)) (rho f64)) -> (r/Result (pair (list PerronBlock) f64) str)
     (if (fx= i count) (r/Ok (cons (reverse out) rho))
       (let* ((loc (block-nodes labels i n 0 0 (i64-vec-make n 0))) (nodes (car loc)) (m0 (cdr loc))
              (a (block-matrix k n nodes m0 0 (f64-vec-make (fx* m0 m0) 0.0))))
-        (let-result ((block (solve-block a nodes m0 passes)))
-          (solve-blocks k n labels (fx+ i 1) count passes (cons block out) (oc/maxf rho (perronblock-radius block)))))))
+        (let-result ((block (solve-block a nodes m0 passes lanes)))
+          (solve-blocks k n labels (fx+ i 1) count passes lanes (cons block out) (oc/maxf rho (perronblock-radius block)))))))
 
   ;; Select the last numerically critical SCC, so none of its descendants has a comparably large radius.
   (def- last-critical ((blocks (list PerronBlock)) (rho f64) (best (list PerronBlock))) -> (list PerronBlock)
@@ -582,7 +701,7 @@
       (if (fx< work 0) (r/Err "ngm: SCC decomposition exceeds work limit")
         (let* ((order (finish-all k n 0 (make-finish (i64-vec-make n 0) (i64-vec-make n 0) 0)))
                (labels (label-all k n order (fx- n 1) 0 (i64-vec-make n -1))))
-          (let-result ((blocks (solve-blocks k n (car labels) 0 (cdr labels) passes nil 0.0)))
+          (let-result ((blocks (solve-blocks k n (car labels) 0 (cdr labels) passes (at lim 0) nil 0.0)))
             (let* ((rho (cdr blocks)) (chosen (last-critical (car blocks) rho nil)))
               (if (null chosen) (r/Err "ngm: no critical component")
                 (let ((b (car chosen)))
@@ -629,12 +748,123 @@
       (let ((a (epi-one-minus-exp (f64-vec-ref x j))) (b (epi-one-minus-exp (f64-vec-ref y j))))
         (and (not (f64> (oc/absf (f64- a b)) (f64* 4e-16 b))) (attack-close? x y (fx+ j 1) n)))))
 
-  ;; Monotone iteration from zero selects the seeded outbreak, including disconnected groups.
-  (def- final-groups ((k f64-vec) (s f64-vec) (i0 f64-vec) (x f64-vec) (n i64) (left i64)) -> (r/Result f64-vec str)
+  ;; Marks initially seeded groups as active sources for seeded-outbreak reachability.
+  (def- seed-active ((i0 f64-vec) (j i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx= j n) out (seed-active i0 (fx+ j 1) n (i64-vec-set out j (if (f64> (f64-vec-ref i0 j) 0.0) 1 0)))))
+
+  ;; True when any currently active group has a strictly positive contact edge into row i.
+  (def- row-exposed? ((k f64-vec) (active i64-vec) (base i64) (j i64) (n i64)) -> bool
+    (and (fx< j n)
+      (or (and (fx= (i64-vec-ref active j) 1) (f64> (f64-vec-ref k (fx+ base j)) 0.0))
+          (row-exposed? k active base (fx+ j 1) n))))
+
+  ;; One reachability sweep marking groups exposed by active groups; returns updated (exposed, active, changed).
+  (def- reach-sweep ((k f64-vec) (s f64-vec) (n i64) (i i64) (exposed i64-vec) (active i64-vec) (changed bool)) -> (values i64-vec i64-vec bool)
+    (cond
+      ((fx= i n) (values exposed active changed))
+      ((and (fx= (i64-vec-ref exposed i) 0) (row-exposed? k active (fx* i n) 0 n))
+       (reach-sweep k s n (fx+ i 1) (i64-vec-set exposed i 1)
+         (if (f64> (f64-vec-ref s i) 0.0) (i64-vec-set active i 1) active) t))
+      (t (reach-sweep k s n (fx+ i 1) exposed active changed))))
+
+  ;; Computes all groups reachable from positive initial infections via positive susceptible groups.
+  (def- reach-fix ((k f64-vec) (s f64-vec) (n i64) (exposed i64-vec) (active i64-vec)) -> (values i64-vec i64-vec)
+    (bind ((e1 i64-vec) (a1 i64-vec) (ch bool)) (reach-sweep k s n 0 exposed active nil)
+      (if ch (reach-fix k s n e1 a1) (values e1 a1))))
+
+  ;; Builds maximal attack fractions on seeded/reachable groups so u0 = K * amax upper-bounds the seeded root.
+  (def- max-attacks ((s f64-vec) (i0 f64-vec) (exposed i64-vec) (active i64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (let ((z (if (fx= (i64-vec-ref active j) 1)
+                 (f64+ (f64-vec-ref i0 j) (if (fx= (i64-vec-ref exposed j) 1) (f64-vec-ref s j) 0.0)) 0.0)))
+        (max-attacks s i0 exposed active (fx+ j 1) n (f64-vec-set out j z)))))
+
+  ;; Clamps finite hazards to [0, 750] on exposed lanes and zeroes unexposed lanes.
+  (def- clamp-hazard ((exposed i64-vec) (u f64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (let* ((uj (f64-vec-ref u j))
+             (z (cond ((fx= (i64-vec-ref exposed j) 0) 0.0)
+                  ((or (not (epi-finite? uj)) (f64> uj 750.0)) 750.0)
+                  ((f64< uj 0.0) 0.0)
+                  (t uj))))
+        (clamp-hazard exposed u (fx+ j 1) n (f64-vec-set out j z)))))
+
+  ;; Checks hazard fixed-point convergence across all lanes, treating saturated lanes >= 40 as converged.
+  (def- hazard-close? ((u f64-vec) (y f64-vec) (j i64) (n i64)) -> bool
+    (or (fx= j n)
+      (let ((uj (f64-vec-ref u j)) (yj (f64-vec-ref y j)))
+        (and (or (and (f64= uj 0.0) (f64= yj 0.0))
+                 (and (not (f64< uj 40.0)) (not (f64< yj 40.0)))
+                 (and (epi-finite? yj) (not (f64> (oc/absf (f64- uj yj)) (f64* 4e-15 (oc/maxf uj yj))))))
+             (hazard-close? u y (fx+ j 1) n)))))
+
+  ;; Evaluates s[j] * exp(-u[j]) on exposed lanes for the Newton Jacobian J(u) = I - K diag(s exp(-u)).
+  (def- jac-weights ((s f64-vec) (exposed i64-vec) (u f64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (let ((z (if (fx= (i64-vec-ref exposed j) 1) (f64* (f64-vec-ref s j) (m/exp (f64- 0.0 (f64-vec-ref u j)))) 0.0)))
+        (jac-weights s exposed u (fx+ j 1) n (f64-vec-set out j z)))))
+
+  ;; Fills the n x (n+1) Newton system (I - K diag(dw)) dx = u - y, fixing saturated or unexposed rows to dx = 0.
+  (def- fill-fs-newton ((k f64-vec) (dw f64-vec) (exposed i64-vec) (u f64-vec) (y f64-vec) (n i64) (p i64)
+                        (out !f64-vec)) -> !f64-vec
+    (let* ((w (fx+ n 1)) (row (fx/ p w)) (col (fx- p (fx* row w))))
+      (if (fx= row n) out
+        (let* ((yr (f64-vec-ref y row))
+               (fixed (or (fx= (i64-vec-ref exposed row) 0) (not (epi-finite? yr)) (not (f64< yr 750.0))))
+               (z (cond ((fx= col n) (if fixed 0.0 (f64- (f64-vec-ref u row) yr)))
+                    (fixed (if (fx= col row) 1.0 0.0))
+                    (t (let ((c (f64* (f64-vec-ref k (fx+ (fx* row n) col)) (f64-vec-ref dw col))))
+                         (if (fx= col row) (f64- 1.0 c) (f64- 0.0 c)))))))
+          (fill-fs-newton k dw exposed u y n (fx+ p 1) (f64-vec-set out p z))))))
+
+  ;; Applies one damped Newton update u - dx clamped to [0, 750] on exposed lanes.
+  (def- apply-fs-step ((exposed i64-vec) (u f64-vec) (dx f64-vec) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (let* ((un (f64- (f64-vec-ref u j) (f64-vec-ref dx j)))
+             (z (cond ((fx= (i64-vec-ref exposed j) 0) 0.0)
+                  ((f64< un 0.0) 0.0)
+                  ((f64> un 750.0) 750.0)
+                  (t un))))
+        (apply-fs-step exposed u dx (fx+ j 1) n (f64-vec-set out j z)))))
+
+  ;; Monotone M-matrix Newton from the reachable upper bound u0; exits only once its own correction is negligible.
+  (def- final-newton ((k f64-vec) (s f64-vec) (i0 f64-vec) (exposed i64-vec) (u f64-vec) (n i64) (left i64))
+      -> (r/Result f64-vec str)
+    (let* ((a (attacks s i0 u 0 n (f64-vec-make n 0.0))) (y (matvec k a 0 n (f64-vec-make n 0.0)))
+           (dw (jac-weights s exposed u 0 n (f64-vec-make n 0.0)))
+                  (dx (gauss-solve (fill-fs-newton k dw exposed u y n 0 (f64-vec-make (fx* n (fx+ n 1)) 0.0)) n 0))
+           (ok (fx= (f64-vec-len dx) n)))
+      (cond ((and (hazard-close? u y 0 n) (not ok)) (r/Ok (final-susceptible s y 0 n (f64-vec-make n 0.0))))
+        ((and (hazard-close? u y 0 n) (step-small? dx u 0 n))
+         (r/Ok (final-susceptible s (apply-fs-step exposed u dx 0 n (f64-vec-make n 0.0)) 0 n (f64-vec-make n 0.0))))
+        ((fx<= left 1) (r/Err "ngm: final-size iteration limit"))
+        (t (final-newton k s i0 exposed
+             (if ok (apply-fs-step exposed u dx 0 n (f64-vec-make n 0.0)) (clamp-hazard exposed y 0 n (f64-vec-make n 0.0)))
+             n (fx- left 1))))))
+
+  ;; The Newton correction is relatively small on every unsaturated lane, so the update itself is quadratically accurate.
+  (def- step-small? ((dx f64-vec) (u f64-vec) (j i64) (n i64)) -> bool
+    (or (fx= j n)
+      (let ((uj (f64-vec-ref u j)))
+        (and (or (not (f64< uj 40.0)) (not (f64> (oc/absf (f64-vec-ref dx j)) (f64* 1e-10 uj))))
+             (step-small? dx u (fx+ j 1) n)))))
+
+  ;; Monotone iteration from zero selects the seeded outbreak; falls back to monotone Newton if near-critical.
+  (def- final-groups ((k f64-vec) (s f64-vec) (i0 f64-vec) (x f64-vec) (n i64) (left i64)
+                      (newton-at i64) (newton-left i64) (lanes i64)) -> (r/Result f64-vec str)
     (let* ((a (attacks s i0 x 0 n (f64-vec-make n 0.0))) (y (matvec k a 0 n (f64-vec-make n 0.0))))
       (cond ((attack-close? x y 0 n) (r/Ok (final-susceptible s y 0 n (f64-vec-make n 0.0))))
+        ((and (fx<= left newton-at) (fx> newton-left 0) (fx<= (fx* n (fx+ n 1)) lanes))
+           (bind ((exposed i64-vec) (active i64-vec)) (reach-fix k s n (i64-vec-make n 0) (seed-active i0 0 n (i64-vec-make n 0)))
+             (let* ((amax (max-attacks s i0 exposed active 0 n (f64-vec-make n 0.0)))
+                    (u0 (clamp-hazard exposed (matvec k amax 0 n (f64-vec-make n 0.0)) 0 n (f64-vec-make n 0.0))))
+             (match (final-newton k s i0 exposed u0 n newton-left)
+               ((r/Ok z) (r/Ok z))
+               ((r/Err _)
+                (if (fx<= left 1) (r/Err "ngm: final-size iteration limit")
+                  (final-groups k s i0 y n (fx- left 1) -1 0 lanes)))))))
         ((fx<= left 1) (r/Err "ngm: final-size iteration limit"))
-        (t (final-groups k s i0 y n (fx- left 1))))))
+        (t (final-groups k s i0 y n (fx- left 1) newton-at newton-left lanes)))))
 
   ;; Final susceptible fractions use the fraction-space matrix D^-1 K D, not count-space K for unequal group sizes.
   (def (epi-ngm-final-size a) ((k f64-vec) (s f64-vec) (i0 f64-vec) (limits a)) -> (r/Result f64-vec str)
@@ -642,5 +872,9 @@
       (let ((n (f64-vec-len s)))
         (if (not (and (matrix-shape? k n b) (fx= (f64-vec-len i0) n) (initial-groups? s i0 0 n)
                       (epi-scan-nonnegative? k))) (r/Err "ngm: invalid matrix or initial fractions")
-          (let ((iters (fx/ (at b 3) (fx* n n))))
-            (final-groups k s i0 (f64-vec-make n 0.0) n (if (fx< iters (at b 2)) iters (at b 2)))))))))
+          (let* ((iters (fx/ (at b 3) (fx* n n))) (lim (if (fx< iters (at b 2)) iters (at b 2)))
+                 (ncap (if (fx<= (fx* n (fx+ n 1)) (at b 0))
+                         (let ((c (fx/ (if (fx> lim 64) (fx- lim 64) 0) n))) (if (fx< c 600) c 600))
+                         0))
+                 (left (fx- lim (fx* ncap n))))
+            (final-groups k s i0 (f64-vec-make n 0.0) n left (if (fx> ncap 0) (let ((at (fx- left 63))) (if (fx< at 1) 1 at)) -1) ncap (at b 0))))))))
