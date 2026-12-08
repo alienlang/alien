@@ -3591,10 +3591,10 @@ function xavA64NegW7FuelCases() {
         [sym("stp-pre"), 29n, 30n, 31n, -2n],
         [sym("mov-rr"), 29n, 31n],
         [sym("sub-i"), 31n, 31n, 32n],
-        [sym("ldr-x"), 16n, 28n, 328n],
-        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("ldr-x"), 12n, 28n, 328n],
+        [sym("subs-i"), 12n, 12n, 1n],
         [sym("bl"), "rt_b_cons"],
-        [sym("str-x"), 16n, 28n, 328n],
+        [sym("str-x"), 12n, 28n, 328n],
         [sym("mov-rr"), 31n, 29n],
         [sym("ldp-post"), 29n, 30n, 31n, 2n],
         [sym("ret")]
@@ -7859,7 +7859,25 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                                 xavA64IsrX9NegCases(),
                                                 append(
                                                   xavA64NegFrameLinkCases(),
-                                                  append(xavA64NegTcLinkCases(), append(xavA64NegR141cCases(), xavA64NegVscrCases()))
+                                                  append(
+                                                    xavA64NegTcLinkCases(),
+                                                    append(
+                                                      xavA64NegR141cCases(),
+                                                      append(
+                                                        xavA64NegVscrCases(),
+                                                        append(
+                                                          xavA64NegR159Cases(),
+                                                          append(
+                                                            xavA64NegR159CasesB(),
+                                                            append(
+                                                              xavA64NegR159bCases(),
+                                                              append(xavA64NegR159bCasesB(), append(xavA64NegR159cCases(), xavA64NegR159cCasesB()))
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
                                                 )
                                               )
                                             )
@@ -7900,7 +7918,16 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                 xavA64W93PosCases(),
                 append(
                   xavA64IsrX9PosCases(),
-                  append(xavA64FrameLinkPosCases(), append(xavA64TcLinkPosCases(), xavA64R141cPosCases()))
+                  append(
+                    xavA64FrameLinkPosCases(),
+                    append(
+                      xavA64TcLinkPosCases(),
+                      append(
+                        xavA64R141cPosCases(),
+                        append(xavA64R159PosCases(), append(xavA64R159bPosCases(), xavA64R159cPosCases()))
+                      )
+                    )
+                  )
                 )
               )
             )

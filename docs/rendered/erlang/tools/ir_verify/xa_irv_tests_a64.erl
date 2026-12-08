@@ -3732,10 +3732,10 @@ xav_a64_neg_w7_fuel_cases() ->
                     ['stp-pre', 29, 30, 31, -2],
                     ['mov-rr', 29, 31],
                     ['sub-i', 31, 31, 32],
-                    ['ldr-x', 16, 28, 328],
-                    ['subs-i', 16, 16, 1],
+                    ['ldr-x', 12, 28, 328],
+                    ['subs-i', 12, 12, 1],
                     [bl, "rt_b_cons"],
-                    ['str-x', 16, 28, 328],
+                    ['str-x', 12, 28, 328],
                     ['mov-rr', 31, 29],
                     ['ldp-post', 29, 30, 31, 2],
                     [ret]
@@ -7910,11 +7910,11 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ xav_a64_neg_vscr_cases()))))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ xav_a64_neg_r159c_cases_b()))))))))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ xav_a64_r141c_pos_cases()))))))))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ xav_a64_r159c_pos_cases())))))))))))))
     ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of
