@@ -340,6 +340,11 @@
                                (clienthopreq-scope cur) cs cred (or cross (clienthopreq-cross-origin cur))
                                (fx+ (clienthopreq-hops cur) 1))))))))
 
+  ;; Drop a resolved Location's fragment: it is client-side only and never sent (RFC 9110 §10.2.2). url-format output
+  ;; is unambiguous, so its first '#' is the fragment delimiter.
+  (def- strip-fragment ((u str)) -> str
+    (let ((h (string-find u "#" 0))) (if (fx>= h 0) (sub u 0 h) u)))
+
   ;; Evaluate a response for redirect following, enforcing hop cap, exact single Location, downgrade and cross-origin rules.
   (def client-redirect-next ((plan ClientPlan) (cur ClientHopReq) (status i64)
                              (raw-headers (list (pair str str)))) -> RedirectStep
@@ -356,18 +361,19 @@
                     (base (cat (whc/webhook-url-origin cur-url) (whc/webhookurl-target cur-url))))
                (match (uri/url-resolve base raw-loc)
                  ((res/Err _) (RedirectRefuse (ClientErrRedirect "bad-location")))
-                 ((res/Ok resolved)
-                  (if (downgrade-url-p (whc/webhookurl-scheme cur-url) resolved)
-                    (RedirectRefuse (ClientErrRedirect "downgrade"))
-                    (match (whc/webhook-validate-url (clientplan-ssrf plan) resolved)
-                      ((res/Err we)
-                       (RedirectRefuse (match we ((whc/WebhookErrSsrfBlocked) (ClientErrSsrf))
-                                                 (_ (ClientErrRedirect "bad-location")))))
-                      ((res/Ok next-url)
-                       (if (and (equal (whc/webhookurl-scheme cur-url) "https")
-                                (equal (whc/webhookurl-scheme next-url) "http"))
-                         (RedirectRefuse (ClientErrRedirect "downgrade"))
-                         (redirect-build-next plan cur status next-url)))))))))))))
+                 ((res/Ok resolved-ref)
+                  (let ((resolved (strip-fragment resolved-ref)))
+                    (if (downgrade-url-p (whc/webhookurl-scheme cur-url) resolved)
+                      (RedirectRefuse (ClientErrRedirect "downgrade"))
+                      (match (whc/webhook-validate-url (clientplan-ssrf plan) resolved)
+                        ((res/Err we)
+                         (RedirectRefuse (match we ((whc/WebhookErrSsrfBlocked) (ClientErrSsrf))
+                                                   (_ (ClientErrRedirect "bad-location")))))
+                        ((res/Ok next-url)
+                         (if (and (equal (whc/webhookurl-scheme cur-url) "https")
+                                  (equal (whc/webhookurl-scheme next-url) "http"))
+                           (RedirectRefuse (ClientErrRedirect "downgrade"))
+                           (redirect-build-next plan cur status next-url))))))))))))))
 
   ;; 4. Retry Classifier, Error Mapping & Wire-Send Bounds
   ;; Pure representation of one pool attempt result for retry and breaker classification.
