@@ -131,7 +131,7 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 | `lib/os_hal_types.aln` (pure: `DevOutcome`, `BusOp`, interface record types) | `result` | `400` |
 | `lib/os_hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves) | `result`, `os_hal_types` | `700` |
 | `lib/os_hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`) | `result`, `os_hal_leaf`, `os_hal_tpm` | `500` |
-| `lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry) | `result`, `os_sys`, `os_dev_access`, `os_hal_types` | `1,300` |
+| `lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry) | `result`, `os_sys`, `os_dev_access`, `os_hal_types` | `1,400` |
 | `lib/os_hal_{uart,gpio}.aln` | `result`, `os_hal_core` | `600` each |
 | `lib/os_hal_{spi,i2c,dma}.aln` | `result`, `os_hal_core` | `800` each |
 | `lib/os_hal_flash.aln` (raw-flash reads and the boot-slot reader in v1; the companion design adds the `AOSEJ2` journal and the raw-flash `FsBackend`) | `result`, `os_sys`, `os_dev_access`, `os_hal_core` | `1,900` |
@@ -144,12 +144,12 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 | `lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel) | `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp` | `600` |
 | `lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models) | `result`, `os_hal_core` | `1,600` / `1,400` / `1,800` / `1,900` |
 
-Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile.
+Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile. The `lib/os_hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
 
 ### 3.3 Three-Layer Driver Architecture
 
 1. **Data plane (Typed Alien-S leaves)**: register access with the checked MMIO accessors and fences, ring updates and doorbells; `noguard` and allocation-free; unprivileged leaves are gated by `alien-ir-verify --strict-unpriv` on x86-64 and AArch64, kernel leaves by the privileged AIR verifier (`xa-air-verify-mod-opts`); emitted per track by `examples/alien_os/hal/hal_emit_{bus,plat,drv}.aln`.
-2. **Control plane (pure `--caps none` transducers)**: each driver is a total function `(DrvState, DevEvent) -> (DrvState', (list BusOp))` with `BusOp` one of `MmioRd`, `MmioWr`, `Fence`, `WaitEvent(kind, deadline_us)`, `DelayUs`, `DmaSync(iova, len, dir)`; read results arrive as events. The identical code runs against the deterministic models of Section 11 and against hardware.
+2. **Control plane (pure `--caps none` transducers)**: each driver is a total function `(DrvState, DevEvent) -> (DrvState', (list BusOp))` with `BusOp` one of `MmioRd`, `MmioWr`, `Fence`, `WaitEvent(kind, deadline_us)`, `DelayUs`, `DmaSync(iova, len, dir)`, `FwCall(conduit, fid, x1, x2, x3, tag)` (Appendix A.1); read results arrive as events. The identical code runs against the deterministic models of Section 11 and against hardware.
 3. **Effect adapter (thin)**: executes `BusOp` lists through layer-1 leaves in a domain holding the matching `DevCap`s, using the PAL mapping handles of `D4e` on `T2`/`T3-HW`.
 
 Hot paths (NVMe submission/completion, xHCI transfer events) run entirely in layer 1 over pre-validated ring memory; layer 2 handles setup and exceptions.
