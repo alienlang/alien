@@ -242,12 +242,19 @@
   (def- strip-css-comments ((s str)) -> str
     (if (fx< (string-find s "/*" 0) 0) s (strip-css-comments-go s 0 (len s) nil (strbuf-new (len s)))))
 
-  ;; Find first index of byte ch in [i, n) via bytes-find-byte, or -1.
+  ;; Byte loop scanning [i, n) for ch when n < (len s) so short-slice checks never scan to EOF.
+  (def- find-b-loop ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-b-loop s (fx+ i 1) n ch))))
+
+  ;; Find first index of byte ch in [i, n), using native bytes-find-byte when n reaches end of s.
   (def- find-b ((s str) (i i64) (n i64) (ch i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((p (bytes-find-byte s i ch)))
-        (if (and (fx>= p 0) (fx< p n)) p -1))))
+    (cond
+      ((fx>= i n) -1)
+      ((fx>= n (len s)) (bytes-find-byte s i ch))
+      (t (find-b-loop s i n ch))))
 
   ;; True when s contains any ASCII uppercase byte.
   (def- has-upper? ((s str) (i i64) (n i64)) -> bool
@@ -669,63 +676,93 @@
         ((and (>= n 3) (equal (sub s (- n 2) n) "em")) (* (extract-first-px s 0 (- n 2)) 256))
         (t -1))))
 
-  ;; Find matching ')' for '(' at i-1 with paren nesting, or -1.
-  (def- match-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (byte s i) 40) (match-rparen s (fx+ i 1) n (fx+ d 1)))
-      ((fx= (byte s i) 41) (if (fx= d 1) i (match-rparen s (fx+ i 1) n (fx- d 1))))
-      (t (match-rparen s (fx+ i 1) n d))))
+  ;; Zero-alloc trim when s has no leading or trailing CSS whitespace.
+  (def- fast-trim ((s str)) -> str
+    (let ((n (len s)))
+      (if (or (fx= n 0) (and (not (ws? (byte s 0))) (not (ws? (byte s (fx- n 1)))))) s (trim s))))
 
-  ;; Find first top-level comma (depth 0) in s[i, n), or -1.
-  (def- find-top-comma ((s str) (i i64) (n i64) (d i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (byte s i) 40) (find-top-comma s (fx+ i 1) n (fx+ d 1)))
-      ((fx= (byte s i) 41) (find-top-comma s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0)))
-      ((and (fx= d 0) (fx= (byte s i) 44)) i)
-      (t (find-top-comma s (fx+ i 1) n d))))
-
-  ;; Resolve nested and embedded var(--name[, fallback]) with cycle/depth cap <= 8 and output cap <= 1024 B.
-  (def- resolve-var-scan ((s str) (i i64) (n i64) (vars (map str str)) (depth i64) (rem i64) (sb !strbuf)) -> (pair str i64)
-    (if (or (fx>= i n) (fx>= (strbuf-len sb) 1024) (fx<= rem 0))
-      (cons (strbuf-to-str sb) rem)
-      (let ((lp (bytes-find-byte s i 40)))
+  ;; First index >= i of an unprefixed ASCII case-insensitive `var(` call outside quoted strings in s, or -1.
+  (def- find-var-call ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((b (byte s i)))
         (cond
-          ((fx< lp 0) (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) rem))
-          ((and (fx>= lp (fx+ i 3))
-                (let ((b0 (byte s (fx- lp 3))) (b1 (byte s (fx- lp 2))) (b2 (byte s (fx- lp 1))))
-                  (and (or (fx= b0 118) (fx= b0 86)) (or (fx= b1 97) (fx= b1 65)) (or (fx= b2 114) (fx= b2 82))))
-                (or (fx= lp (fx+ i 3)) (not (ident-byte? (byte s (fx- lp 4))))))
-           (let* ((vs (fx- lp 3))
-                  (rp (match-rparen s (fx+ lp 1) n 1)))
-             (if (fx< rp 0)
-               (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) rem)
-               (let* (((sb1 !strbuf) (if (fx> vs i) (strbuf-push-slice! sb s i vs) sb))
-                      (inner (trim (sub s (fx+ lp 1) rp)))
-                      (comma (find-top-comma inner 0 (len inner) 0))
-                      (vname (if (fx< comma 0) inner (trim (sub inner 0 comma))))
-                      (fb (if (fx< comma 0) "" (trim (sub inner (fx+ comma 1) (len inner)))))
-                      (rem1 (vs/sec-css-var-budget-step rem))
-                      (pr
-                        (cond
-                          ((fx< rem1 0) (cons "" 0))
-                          ((has vars vname)
-                           (resolve-css-var-b (get vars vname) vars (fx+ depth 1) rem1))
-                          (t (resolve-css-var-b fb vars (fx+ depth 1) rem1)))))
-                 (resolve-var-scan s (fx+ rp 1) n vars depth (cdr pr) (strbuf-push-str! sb1 (car pr)))))))
-          (t
-           (resolve-var-scan s (fx+ lp 1) n vars depth rem (strbuf-push-slice! sb s i (fx+ lp 1))))))))
+          ((or (fx= b 34) (fx= b 39)) (find-var-call s (skip-css-string s (fx+ i 1) n b) n))
+          ((and (or (fx= b 118) (fx= b 86))
+                (or (fx= (byte s (fx+ i 1)) 97) (fx= (byte s (fx+ i 1)) 65))
+                (or (fx= (byte s (fx+ i 2)) 114) (fx= (byte s (fx+ i 2)) 82))
+                (fx= (byte s (fx+ i 3)) 40)
+                (or (fx= i 0) (not (ident-byte? (byte s (fx- i 1))))))
+           i)
+          (t (find-var-call s (fx+ i 1) n))))))
 
-  ;; Bounded nested var() resolver threading remaining expansion budget (stops exponential k^8 empty bombs).
-  (def- resolve-css-var-b ((val str) (vars (map str str)) (depth i64) (rem i64)) -> (pair str i64)
-    (if (or (fx>= depth 8) (fx<= rem 0) (fx< (len val) 6) (fx< (bytes-find-byte val 0 40) 0))
-      (cons val rem)
-      (resolve-var-scan val 0 (len val) vars depth rem (strbuf-new (len val)))))
+  ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and strings, or -1 when unclosed.
+  (def- match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (match-var-rparen s (skip-css-string s (fx+ i 1) n b) n d))
+          ((fx= b 40) (match-var-rparen s (fx+ i 1) n (fx+ d 1)))
+          ((fx= b 41) (if (fx= d 0) i (match-var-rparen s (fx+ i 1) n (fx- d 1))))
+          (t (match-var-rparen s (fx+ i 1) n d))))))
 
-  ;; Resolve var(--name[, fallback]) with cycle/depth <= 8 and shared budget <= 32 expansions.
+  ;; Resolve one `var(inner)` body (inside `(` and `)`), charging 1 + len(val)/64 against bud and tracking seen for defined vars.
+  (def- resolve-one-var ((s str) (a i64) (b i64) (vars (map str str)) (depth i64)
+                         (bud i64) (seen (list str))) -> (pair str i64)
+    (let* ((inner (fast-trim (sub s a b)))
+           (comma (bytes-find-byte inner 0 44))
+           (vname (if (fx< comma 0) inner (fast-trim (sub inner 0 comma))))
+           (fb (if (fx< comma 0) "" (fast-trim (sub inner (fx+ comma 1) (len inner)))))
+           (has-v (has vars vname))
+           (sv (if has-v (get vars vname) fb)))
+      (if (and has-v (not (null (member vname seen))))
+        (cons "" (fx- bud 1))
+        (resolve-css-var-b sv vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len sv) 6)))
+          (if has-v (cons vname seen) seen)))))
+
+  ;; Substitute var(--name[, fallback]) calls in s[i, n) starting with first call at vp (depth <= 8, output <= 16 KiB,
+  ;; weighted budget bud where each substitution costs 1 + len(val)/64, cycles yield ""); returns (text . rem-budget).
+  (def- resolve-vars-scan ((s str) (i i64) (n i64) (vp i64) (vars (map str str)) (depth i64) (sb !strbuf)
+                           (bud i64) (seen (list str))) -> (pair str i64)
+    (if (or (fx<= bud 0) (fx< vp 0))
+      (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) bud)
+      (let ((rp (match-var-rparen s (fx+ vp 4) n 0)))
+        (if (fx< rp 0)
+          (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) bud)
+          (let* ((rr (resolve-one-var s (fx+ vp 4) rp vars depth bud seen))
+                 (nb (cdr rr))
+                 ((s1 !strbuf) (if (fx> vp i) (strbuf-push-slice! sb s i vp) sb))
+                 ((s2 !strbuf) (strbuf-push-str! s1 (car rr)))
+                 (ni (fx+ rp 1)))
+            (if (or (fx> (strbuf-len s2) 16384) (fx<= nb 0))
+              (cons "" 0)
+              (resolve-vars-scan s ni n (find-var-call s ni n) vars depth s2 nb seen)))))))
+
+  ;; `resolve-css-var` with native `(` pre-check, single-var zero-strbuf fast path, weighted budget, and cycle stack.
+  (def- resolve-css-var-b ((val str) (vars (map str str)) (depth i64) (bud i64) (seen (list str))) -> (pair str i64)
+    (cond
+      ((fx<= bud 0) (cons "" 0))
+      ((or (fx< (len val) 6) (fx< (bytes-find-byte val 0 40) 0)) (cons (fast-trim val) bud))
+      (t
+       (let* ((s (fast-trim val)) (n (len s)) (vp (find-var-call s 0 n)))
+         (cond
+           ((fx< vp 0) (cons s bud))
+           ((or (fx>= depth 8) (fx> n 4096)) (cons "" 0))
+           (t
+            (let ((rp (if (fx= vp 0) (match-var-rparen s 4 n 0) -1)))
+              (if (fx= rp (fx- n 1))
+                (let* ((rr (resolve-one-var s 4 rp vars depth bud seen)) (out (car rr)))
+                  (if (or (fx<= (cdr rr) 0) (fx> (len out) 16384)) (cons "" 0) rr))
+                (let* ((rr (resolve-vars-scan s 0 n vp vars depth (strbuf-new (fx+ n 16)) bud seen)) (out (car rr)))
+                  (if (or (fx<= (cdr rr) 0) (fx> (len out) 16384)) (cons "" 0) (cons (fast-trim out) (cdr rr))))))))))))
+
+  ;; Resolve all var(--name[, fallback]) calls in val with cycle detection, depth cap <= 8, 16 KiB output cap, and
+  ;; a 256-unit weighted budget (1 + len/64 per substitution); invalidates to "" on cap/budget exhaustion so raw var() never leaks.
   (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
-    (car (resolve-css-var-b val vars depth 32)))
+    (if (or (fx< (len val) 6) (fx< (bytes-find-byte val 0 40) 0))
+      val
+      (let ((r (resolve-css-var-b val vars depth 256 nil))) (if (fx<= (cdr r) 0) "" (car r)))))
 
   ;; Set only top or left margin/offset without clobbering all 4 margins (fixes top/left CSS override!).
   (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
@@ -1070,7 +1107,9 @@
         (let* ((inner (sub s 7 n)) (cm (find-b inner 0 (len inner) 44)) (cnt-s (trim (sub inner 0 (if (< cm 0) 0 cm)))))
           (if (or (equal cnt-s "auto-fill") (equal cnt-s "auto-fit"))
             (let ((px (extract-first-px inner 0 (len inner)))) (cons 0 (if (< px 1) 200 px)))
-            (let ((k (extract-first-px cnt-s 0 (len cnt-s)))) (cons (cond ((< k 1) 1) ((> k 24) 24) (t k)) 0))))
+            (let* ((nv (num-milli cnt-s 0 (len cnt-s)))
+                   (k (if (= (cdr nv) 0) 1 (/ (car nv) 1000))))
+              (cons (cond ((< k 1) 1) ((> k 24) 24) (t k)) 0))))
         (let ((k (len (value-tokens s 0 n 0 0 nil)))) (cons (if (> k 24) 24 k) 0)))))
 
   ;; Resolve every var(--name[, fallback]) in a value against inherited custom properties (depth <= 8).
@@ -1188,11 +1227,19 @@
          (let* ((lp (find-b s 0 n 40)) (as (color-args s (+ lp 1) (- n 1) (+ lp 1) nil)))
            (if (< (len as) 3)
              -1
-             (let* ((h (mod (+ (/ (car (num-milli (at as 0) 0 (len (at as 0)))) 1000) 3600) 360))
-                    (sa (/ (car (num-milli (at as 1) 0 (len (at as 1)))) 100))
-                    (li (/ (car (num-milli (at as 2) 0 (len (at as 2)))) 100))
-                    (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
-               (+ (* (hsl-chan 0 h sa li) 16777216) (* (hsl-chan 8 h sa li) 65536) (* (hsl-chan 4 h sa li) 256) a)))))
+             (let* ((hnv (num-milli (at as 0) 0 (len (at as 0))))
+                    (snv (num-milli (at as 1) 0 (len (at as 1))))
+                    (lnv (num-milli (at as 2) 0 (len (at as 2)))))
+               (if (or (= (cdr hnv) 0) (= (cdr snv) 0) (= (cdr lnv) 0))
+                 -1
+                 (let* ((hm (mod (/ (car hnv) 1000) 360))
+                        (h (if (< hm 0) (+ hm 360) hm))
+                        (sa0 (/ (car snv) 100))
+                        (li0 (/ (car lnv) 100))
+                        (sa (cond ((< sa0 0) 0) ((> sa0 1000) 1000) (t sa0)))
+                        (li (cond ((< li0 0) 0) ((> li0 1000) 1000) (t li0)))
+                        (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
+                   (+ (* (hsl-chan 0 h sa li) 16777216) (* (hsl-chan 8 h sa li) 65536) (* (hsl-chan 4 h sa li) 256) a)))))))
         (t (named-color s)))))))
 
   ;; Index of the last top-level descendant/child/sibling combinator in a selector, or -1.
