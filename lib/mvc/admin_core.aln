@@ -37,6 +37,7 @@
     admin-gate admin-scope-ok-p admin-scope-valid-p admin-cell-text admin-project-row admin-project-full admin-framework-field-p
     admin-filter-params admin-error-text admin-errors-fixed admin-changed-cols admin-summary admin-row-tag
     admin-row-ver admin-row-tenant admin-in-scope-p admin-if-match admin-plan-check admin-plan-finish admin-plan-write admin-repo-err-status
+    admin-plan-add-pre
     admin-page-limit admin-parse-cursor admin-list-read admin-search-read admin-audit-read admin-read-limit
     admin-page-empty admin-page-step admin-page-more-p admin-page-next
     admin-audit-schema admin-audit-index-name admin-audit-row admin-audit-decode admin-audit-cells mvc__admin-edit)
@@ -527,6 +528,11 @@
            (spre (match su ((StepUpPins p _) p) (_ nil))) (sops (match su ((StepUpPins _ o) o) (_ nil))))
       (make-adminwriteplan (append (operator-pins reg a) spre) (list (target-pin t0 row)) (append sops (list change aud))
         new-tag summary entry)))
+
+  ;; Add request authority to a plan's non-target preconditions, which fail as 403, not 412.
+  (def admin-plan-add-pre ((p AdminWritePlan) (pin AdminPin)) -> AdminWritePlan
+    (make-adminwriteplan (cons pin (adminwriteplan-pre p)) (adminwriteplan-pins p) (adminwriteplan-ops p)
+      (adminwriteplan-new-tag p) (adminwriteplan-summary p) (adminwriteplan-audit p)))
 
   ;; Copy the :edit cells of cand into old and stamp row-ver; nil when cand has a different shape.
   (def- merge-edit ((t0 AdminTable) (old dbt/DbRow) (cand dbt/DbRow) (ver i64)) -> (? dbt/DbRow)
