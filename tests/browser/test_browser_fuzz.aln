@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 2,000,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 3,000,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -9,6 +9,9 @@
 ;;;     and paint_band vs reference pixel-exact differential fuzzing!
 ;;;   - 500,000 V6 trials: AMLP1 bit-flip/apply/non-escalation, partitioned storage/ALST1 CRC, Unicode BiDi/caret
 ;;;     bounds, incremental vs full layout equivalence, and BrowserShell multi-tab invariants!
+;;;   - 500,000 V7 trials: CORS/CORP, W3C SRI strongest-algo, Zstd/Gzip/Deflate decode budgets, JBC closed-form!
+;;;   - 500,000 V8 trials: forgiving HTML/entities/CSS, web-load-page/hover, DevTools JSON, Wasm byte-slice OOB,
+;;;     and bounded JSON.parse deep-nesting bombs!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -38,6 +41,9 @@
 (import browser.storage :as bstor)
 (import browser.text_engine :as te)
 (import browser.browser_shell :as sh)
+(import browser.web_engine :as we)
+(import browser.devtools :as dt)
+(import browser.wasm_plugin :as wp)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
 (def lcg-next ((st i64)) -> i64
@@ -552,6 +558,73 @@
         (fuzz-v7-loop (fx+ i 1) n r2 oa ob r0 lims)
         (cons (+ i 1) r2)))))
 
+;; Build a nested JSON array string of depth d (`[[...0...]]`) for deep-nesting bomb fuzzing.
+(def- json-nest-bomb ((d i64) (acc str)) -> str
+  (if (<= d 0) acc (json-nest-bomb (- d 1) (cat "[" acc "]"))))
+
+;; Phase 10: 500,000 V8 trials across forgiving HTML/entities, forgiving CSS, web-load-page/hover/DevTools,
+;; Wasm byte-slice OOB/malformed fuzzing, and bounded JSON.parse deep-nesting bombs.
+(def fuzz-v8-loop ((i i64) (n i64) (rng i64) (seed-pg we/WebPage) (seed-wasm str) (seed-html str)
+                   (seed-css str) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxmod i 5))
+           (ok
+             (cond
+               ;; Arm 0 (100k): legacy-decode-entities + forgiving HTML parser crash-freedom!
+               ((fx= arm 0)
+                (let* ((ent-in (mutate-str "&amp;&lt;&gt;&mdash;&#39;&#x2713;&#9999999;&bogus;" r1))
+                       (dec (lh/legacy-decode-entities ent-in)))
+                  (if (fx= (fxmod i 20) 0)
+                    (let ((ld (lh/legacy-parse-html-forgiving (mutate-str seed-html r2) lims)))
+                      (and (not (null ld)) (fx<= (len dec) (fx+ (len ent-in) 32))))
+                    (fx<= (len dec) (fx+ (len ent-in) 32)))))
+               ;; Arm 1 (100k): css-parse-stylesheet-forgiving crash-freedom on mutated @layer/@keyframes/grid CSS!
+               ((fx= arm 1)
+                (if (fx= (fxmod i 10) 0)
+                  (let ((sh (css/css-parse-stylesheet-forgiving (mutate-str seed-css r1) (fx+ 320 (fxmod r2 1024)) (fx= (fxmod r1 2) 0) lims)))
+                    (not (null sh)))
+                  (>= (car (css/css-grid-template (mutate-str "repeat(3, 1fr) 100px 2fr" r2))) 0)))
+               ;; Arm 2 (100k): web-hover-url bounds + periodic web-load-page & devtools-summary-json crash-freedom!
+               ((fx= arm 2)
+                (let* ((hx (fx- (fxmod r1 1200) 200))
+                       (hy (fx- (fxmod r2 1200) 200))
+                       (hv (we/web-hover-url seed-pg hx hy (fxmod r1 300))))
+                  (if (fx= (fxmod i 50) 0)
+                    (let* ((pg (we/web-load-page "https://fuzz.alien.dev/" (mutate-str seed-html r2) 640 360 nil nil nil nil nil nil nil lims))
+                           (rep (dt/devtools-inspect-page pg (list 100 200)))
+                           (jsn (dt/devtools-summary-json rep)))
+                      (and (>= (len jsn) 2) (= (byte jsn 0) 123)))
+                    (>= (len (car hv)) 0))))
+               ;; Arm 3 (100k): wasm-plugin-run-bytes OOB offsets/caps & malformed wasm bytes fail closed!
+               ((fx= arm 3)
+                (let* ((mode (fxmod r1 4))
+                       (ioff (cond ((fx= mode 0) (fx- 0 (fx+ 1 (fxmod r2 1024))))
+                                   ((fx= mode 1) (fx+ 65530 (fxmod r2 4096)))
+                                   (t 0)))
+                       (ooff (if (fx= mode 2) (fx+ 65530 (fxmod r2 4096)) 1024))
+                       (ocap (if (fx= mode 3) (fx+ 300000 (fxmod r2 100000)) 16))
+                       (wb (if (fx= (fxmod i 25) 0) (mutate-str seed-wasm r2) seed-wasm)))
+                  (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wb "xf" "0123456789" ioff ooff ocap lims)
+                    ((res/Err _) t)
+                    ((res/Ok sr) (fx<= (len (wp/wasmsliceresult-out-bytes sr)) ocap)))))
+               ;; Arm 4 (100k): bounded JSON.parse deep-nesting bombs (>16 MUST fail closed) & mutated JSON!
+               (t
+                (if (fx= (fxmod r1 2) 0)
+                  (let* ((d (fx+ 1 (fxmod r2 28)))
+                         (bomb (json-nest-bomb d "0")))
+                    (match (jc/js-json-parse bomb)
+                      ((res/Err _) (> d 16))
+                      ((res/Ok _) (<= d 16))))
+                  (match (jc/js-json-parse (mutate-str "{\"a\":[1,true,null,\"x\"]}" r2))
+                    ((res/Err _) t)
+                    ((res/Ok _) t)))))))
+      (if ok
+        (fuzz-v8-loop (fx+ i 1) n r2 seed-pg seed-wasm seed-html seed-css lims)
+        (cons (+ i 1) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -584,6 +657,8 @@
          (seed-css "@media (min-width: 640px) { .card { background: #161b22; padding: 12px; --v: 8px; margin: var(--v, 4px); } }")
          (seed-html "<html><head><title>T</title><style>p{color:red}</style></head><body><div class=\"card\"><a href=\"https://alien.dev\">Hi</a></div></body></html>")
          (seed-js "let a = 1; while (a < 5) { a = a + 1; } console.log(a);")
+         (seed-pg (we/web-load-page "https://alien.dev/" seed-html 640 360 nil nil nil nil nil nil nil lims))
+         (seed-wasm "\x00asm\x01\x00\x00\x00\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x06\x01\x02xf\x00\x00\x0a\x05\x01\x03\x00\x41\x00\x0b")
          (r0 (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
          (p1 (fuzz-hostile-loop 0 250000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
          (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 50000 (cdr p1) orig apol lims) p1))
@@ -593,11 +668,12 @@
          (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5))
          (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6))
          (p8 (if (= (car p7) 0) (fuzz-v6-loop 0 500000 (cdr p7) seed-doc seed-env seed-lbox seed-pbin seed-sblob seed-sh0 orig orig-b pol lims) p7))
-         (p9 (if (= (car p8) 0) (fuzz-v7-loop 0 500000 (cdr p8) orig orig-b r0 lims) p8)))
-    (if (= (car p9) 0)
+         (p9 (if (= (car p8) 0) (fuzz-v7-loop 0 500000 (cdr p8) orig orig-b r0 lims) p8))
+         (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 500000 (cdr p9) seed-pg seed-wasm seed-html seed-css lims) p9)))
+    (if (= (car p10) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 2500000/2500000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 cors/corp/sri/zstd/jbc, seed="
+        (print (cat "[PASS] test_browser_fuzz: 3000000/3000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 web/css/wasm/json, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p9)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p10)) " (seed=" (str seed) ")")))))
