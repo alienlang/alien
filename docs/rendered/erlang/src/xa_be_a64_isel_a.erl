@@ -4883,8 +4883,8 @@ xa_be_a64_lower_isa(Ins, Dsts, Args, LocMap, Vmap, Fr, DataMap, St) ->
                 _Th1_2 = St,
                 _Th2_2 = xa_be_a64_emit(['mrs-sysreg', 16, Enc], _Th1_2),
                 _Th3 = xa_be_a64_emit([cset, 17, "ne"], _Th2_2),
-                _Th4 = xa_be_a64_store_gpr(D0_1, 16, _Th3),
-                xa_be_a64_store_gpr(D1, 17, _Th4);
+                _Th4 = xa_be_a64_store_gpr(D1, 17, _Th3),
+                xa_be_a64_store_gpr(D0_1, 16, _Th4);
                 false -> case (Kind =:= "a64-hvc0") of
                     true -> xa_be_a64_lower_isa_smccc(hvc, Dsts, Args, LocMap, Vmap, Fr, DataMap, St);
                     false -> case (Kind =:= "a64-smc0") of

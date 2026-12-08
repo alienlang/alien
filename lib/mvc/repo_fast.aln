@@ -418,8 +418,8 @@
        (let* ((pk-ord2 (if mono
                          (bt/ord-append-mono-rev pk-ord keys-rev cnt)
                          (bt/ord-append-asc pk-ord (reverse keys-rev))))
-              (ops2 (if (and (not emit-ops) (null ops) (not (null last-row)))
-                      (list (st/TxnPut tid (dbt/dbrow-pk last-row) last-row))
+              (ops2 (if (and (not emit-ops) (not (null last-row)))
+                      (cons (st/TxnPut tid (dbt/dbrow-pk last-row) last-row) ops)
                       ops)))
          (res/Ok (vec rows pk-ord2 ops2 cur-seq))))
       ((fx>= cur-seq (dbt/DB-I61-MAX))

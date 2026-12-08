@@ -1354,6 +1354,21 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     std::vector<AlVal>{sexp(int64_t{0}, int64_t{3}, int64_t{7}, int64_t{8}, int64_t{11}, int64_t{15})},
     _x_th_14
   );
+  [[maybe_unused]] const auto _x_th_16 = xav_gen_cross(
+    int64_t{238},
+    std::vector<AlVal>{
+      sexp(
+        int64_t{0},
+        int64_t{3},
+        int64_t{6},
+        int64_t{7},
+        int64_t{8},
+        int64_t{11},
+        int64_t{15}
+      ),
+    },
+    _x_th_15
+  );
   return al_append(sexp(
     sexp(int64_t{227}),
     sexp(int64_t{228}),
@@ -1364,7 +1379,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     sexp(int64_t{233}),
     sexp(int64_t{234}),
     sexp(int64_t{237})
-  ), _x_th_15);
+  ), _x_th_16);
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
@@ -1611,7 +1626,9 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     int64_t{65}(int64_t{6}),
     int64_t{65}(int64_t{11}),
     int64_t{66}(int64_t{7}),
-    int64_t{66}(int64_t{15})
+    int64_t{66}(int64_t{15}),
+    int64_t{238}(int64_t{6}),
+    int64_t{238}(int64_t{11})
   );
   const auto a_35 = xav_push_insts(a_34, int64_t{68}(), int64_t{75}());
   const auto a_36 = xav_gen_rr_ops(

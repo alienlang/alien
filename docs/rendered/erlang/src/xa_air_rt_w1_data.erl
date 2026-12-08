@@ -730,7 +730,10 @@ xa_air_rt_w1d_data() ->
     Strs,
     xa_append_fast(
         xa_air_rt_w1d_html_data(),
-        xa_append_fast(xa_air_rt_w1d_aead_data(), xa_air_rt_w1d_blake2b_data())
+        xa_append_fast(
+            xa_air_rt_w1d_aead_data(),
+            xa_append_fast(xa_air_rt_w1d_blake2b_data(), xa_air_rt_w1d_sha1_data())
+        )
     )
 ))]]]]]]]]]]]]]].
 
@@ -6128,7 +6131,8 @@ xa_air_rt_w1d_routines() ->
     _Th13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th12),
     _Th14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th13),
     _Th15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), _Th14),
-    xa_append_fast(xa_air_rt_w1d_blake2b_routines(), _Th15).
+    _Th16 = xa_append_fast(xa_air_rt_w1d_blake2b_routines(), _Th15),
+    xa_append_fast(xa_air_rt_w1d_sha1_routines(), _Th16).
 
 %% Alien semantics helpers
 

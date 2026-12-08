@@ -3557,8 +3557,8 @@ function xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st) {
     const __th_1 = st;
     const __th_2 = xaBeA64Emit([sym("mrs-sysreg"), 16n, enc], __th_1);
     const __th_3 = xaBeA64Emit([sym("cset"), 17n, "ne"], __th_2);
-    const __th_4 = xaBeA64StoreGpr(d0, 16n, __th_3);
-    return xaBeA64StoreGpr(d1, 17n, __th_4);
+    const __th_4 = xaBeA64StoreGpr(d1, 17n, __th_3);
+    return xaBeA64StoreGpr(d0, 16n, __th_4);
   } else if (al_equal(kind, "a64-hvc0")) {
     return xaBeA64LowerIsaSmccc(sym("hvc"), dsts, args, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(kind, "a64-smc0")) {

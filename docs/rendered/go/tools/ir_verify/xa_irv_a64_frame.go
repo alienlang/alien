@@ -380,58 +380,63 @@ func xavA64SysregWritableP(enc int64) bool {
 	}
 }
 
-// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-func xavA64ChkD4aOp(ins []any, fnName string, idx int64) string {
-	op := alHead(ins)
-	n := xavListLen(ins)
-	__xar_case_k := op
-	switch __xar_case_k {
-	case alSym("mrs-sysreg"):
-		if (!((n == 3) &&
-			alTruthy(xavA64Gpr30P(xavI1(ins))) &&
-			alTruthy(xavA64FxP(xavI2(ins))) &&
-			(xavI2(ins) >= 0) &&
-			(xavI2(ins) <= 65535))) {
-			return alCat(fnName, "@", alStr(idx), ": invalid mrs-sysreg operands")
-		} else if (!alTruthy(xavA64SysregReadableP(xavI2(ins)))) {
-			return alCat(fnName, "@", alStr(idx), ": disallowed mrs-sysreg encoding: ", alStr(xavI2(ins)))
-		} else {
-			return ""
+// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool) string {
+	if alTruthy(strictP) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", alStr(alHead(ins)))
+	} else {
+		op := alHead(ins)
+		n := xavListLen(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("mrs-sysreg"):
+			if (!((n == 3) &&
+				alTruthy(xavA64Gpr30P(xavI1(ins))) &&
+				alTruthy(xavA64FxP(xavI2(ins))) &&
+				(xavI2(ins) >= 0) &&
+				(xavI2(ins) <= 65535))) {
+				return alCat(fnName, "@", alStr(idx), ": invalid mrs-sysreg operands")
+			} else if (!alTruthy(xavA64SysregReadableP(xavI2(ins)))) {
+				return alCat(fnName, "@", alStr(idx), ": disallowed mrs-sysreg encoding: ", alStr(xavI2(ins)))
+			} else {
+				return ""
+			}
+		case alSym("msr-sysreg"):
+			if (!((n == 3) &&
+				alTruthy(xavA64Reg31P(xavI1(ins))) &&
+				alTruthy(xavA64FxP(xavI2(ins))) &&
+				(xavI2(ins) >= 0) &&
+				(xavI2(ins) <= 65535))) {
+				return alCat(fnName, "@", alStr(idx), ": invalid msr-sysreg operands")
+			} else if (xavI1(ins) == 28) {
+				return alCat(fnName, "@", alStr(idx), ": forbidden msr-sysreg from x28")
+			} else if (!alTruthy(xavA64SysregWritableP(xavI2(ins)))) {
+				return alCat(fnName, "@", alStr(idx), ": disallowed msr-sysreg encoding: ", alStr(xavI2(ins)))
+			} else {
+				return ""
+			}
+		case alSym("hvc"), alSym("smc"):
+			if ((n == 2) && alTruthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 65535)) {
+				return ""
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " immediate")
+			}
+		case alSym("wfi"):
+			if (n == 1) {
+				return ""
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": unexpected operand on wfi")
+			}
+		case alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
+			if ((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins)))) {
+				return ""
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " register operand")
+			}
+		default:
+			return alCat(fnName, "@", alStr(idx), ": unknown D4a privileged opcode: ", alStr(op))
 		}
-	case alSym("msr-sysreg"):
-		if (!((n == 3) &&
-			alTruthy(xavA64Reg31P(xavI1(ins))) &&
-			alTruthy(xavA64FxP(xavI2(ins))) &&
-			(xavI2(ins) >= 0) &&
-			(xavI2(ins) <= 65535))) {
-			return alCat(fnName, "@", alStr(idx), ": invalid msr-sysreg operands")
-		} else if (xavI1(ins) == 28) {
-			return alCat(fnName, "@", alStr(idx), ": forbidden msr-sysreg from x28")
-		} else if (!alTruthy(xavA64SysregWritableP(xavI2(ins)))) {
-			return alCat(fnName, "@", alStr(idx), ": disallowed msr-sysreg encoding: ", alStr(xavI2(ins)))
-		} else {
-			return ""
-		}
-	case alSym("hvc"), alSym("smc"):
-		if ((n == 2) && alTruthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 65535)) {
-			return ""
-		} else {
-			return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " immediate")
-		}
-	case alSym("wfi"):
-		if (n == 1) {
-			return ""
-		} else {
-			return alCat(fnName, "@", alStr(idx), ": unexpected operand on wfi")
-		}
-	case alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
-		if ((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins)))) {
-			return ""
-		} else {
-			return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " register operand")
-		}
-	default:
-		return alCat(fnName, "@", alStr(idx), ": unknown D4a privileged opcode: ", alStr(op))
 	}
 }
 

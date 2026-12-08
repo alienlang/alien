@@ -2413,6 +2413,7 @@ function xavCheckInstOperands(ins: unknown, fnName: string, idx: bigint, op: unk
     case 207n:
     case 235n:
     case 236n:
+    case 238n:
     {
       if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
         return null;
