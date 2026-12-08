@@ -14,6 +14,7 @@
 #include "adsp_w1_biquad8.h"
 #include "adsp_w2_svf16.h"
 #include "adsp_w1_delay.h"
+#include "adsp_core_chain.h"
 #include "ops_offsets.h"
 
 static void sys_write(int fd, const void *buf, size_t n) {
@@ -257,29 +258,49 @@ static void run_w1_certified(void) {
 
   uint8_t *sbq = alloc_mmap((size_t)adsp_w1_biquad8_slab_bytes());
   CHECK(sbq && adsp_w1_biquad8_init(sbq, 48000u) == ADSP_OK, 53);
+  struct adsp_event bq_ev[6];
+  bq_ev[0].kind = ADSP_EV_BANK; bq_ev[0].flags = ADSP_EV_FLAG_GROUP_HEAD; bq_ev[0].target = 0u; bq_ev[0].when = 8u; bq_ev[0].group = 6u; bq_ev[0].value = 0.0;
+  double bqv[5]; bqv[0] = 0.25; bqv[1] = 0.5; bqv[2] = 0.25; bqv[3] = 0.0; bqv[4] = 0.0;
+  for (uint32_t i = 0; i < 5u; i++) {
+    bq_ev[1u + i].kind = ADSP_EV_BANK_COEF; bq_ev[1u + i].flags = ADSP_EV_FLAG_GROUP_MEMBER;
+    bq_ev[1u + i].target = i; bq_ev[1u + i].when = 8u; bq_ev[1u + i].group = 0u; bq_ev[1u + i].value = bqv[i];
+  }
+  CHECK(adsp_w1_biquad8_ring_push_n(sbq, bq_ev, 6u) == ADSP_OK, 54);
   const float *bq_in[2]; bq_in[0] = s0; bq_in[1] = s1;
   float bq_o0[16], bq_o1[16]; float *bq_out[2]; bq_out[0] = bq_o0; bq_out[1] = bq_o1;
-  CHECK(adsp_w1_biquad8_process(sbq, bq_in, bq_out, 16u) == ADSP_OK, 54);
+  CHECK(adsp_w1_biquad8_process(sbq, bq_in, bq_out, 16u) == ADSP_OK, 55);
   put_str("W1_BQ8");
   for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(bq_o0[i]), 8); put_str(" "); put_hex(f32_bits(bq_o1[i]), 8); }
   put_str("\n");
 
   uint8_t *ssv = alloc_mmap((size_t)adsp_w2_svf16_slab_bytes());
-  CHECK(ssv && adsp_w2_svf16_init(ssv, 48000u) == ADSP_OK && adsp_w2_svf16_prefault(ssv) == ADSP_OK, 55);
+  CHECK(ssv && adsp_w2_svf16_init(ssv, 48000u) == ADSP_OK && adsp_w2_svf16_prefault(ssv) == ADSP_OK, 56);
   const float *sv_in[1]; sv_in[0] = s0;
   float sv_o0[16]; float *sv_out[1]; sv_out[0] = sv_o0;
-  CHECK(adsp_w2_svf16_process(ssv, sv_in, sv_out, 16u) == ADSP_OK, 56);
+  CHECK(adsp_w2_svf16_process(ssv, sv_in, sv_out, 16u) == ADSP_OK, 57);
   put_str("W2_SVF16");
   for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(sv_o0[i]), 8); }
   put_str("\n");
 
   uint8_t *sdl = alloc_mmap((size_t)adsp_w1_delay_slab_bytes());
-  CHECK(sdl && adsp_w1_delay_init(sdl, 48000u) == ADSP_OK && adsp_w1_delay_param_set(sdl, 0u, 3.5) == ADSP_OK, 57);
+  CHECK(sdl && adsp_w1_delay_init(sdl, 48000u) == ADSP_OK && adsp_w1_delay_param_set(sdl, 0u, 3.5) == ADSP_OK, 58);
+  struct adsp_event dl_ev;
+  dl_ev.kind = ADSP_EV_PARAM; dl_ev.flags = ADSP_EV_FLAG_SINGLE; dl_ev.target = 0u; dl_ev.when = 6u; dl_ev.group = 0u; dl_ev.value = 4.5;
+  CHECK(adsp_w1_delay_ring_push_n(sdl, &dl_ev, 1u) == ADSP_OK, 59);
   const float *dl_in[2]; dl_in[0] = s0; dl_in[1] = s1;
   float dl_o0[16], dl_o1[16]; float *dl_out[2]; dl_out[0] = dl_o0; dl_out[1] = dl_o1;
-  CHECK(adsp_w1_delay_process(sdl, dl_in, dl_out, 16u) == ADSP_OK, 58);
+  CHECK(adsp_w1_delay_process(sdl, dl_in, dl_out, 16u) == ADSP_OK, 60);
   put_str("W1_DLY");
   for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(dl_o0[i]), 8); put_str(" "); put_hex(f32_bits(dl_o1[i]), 8); }
+  put_str("\n");
+
+  uint8_t *scc = alloc_mmap((size_t)adsp_core_chain_slab_bytes());
+  CHECK(scc && adsp_core_chain_init(scc, 48000u) == ADSP_OK && adsp_core_chain_prefault(scc) == ADSP_OK, 61);
+  const float *cc_in[1]; cc_in[0] = s0;
+  float cc_o0[16], cc_o1[16]; float *cc_out[2]; cc_out[0] = cc_o0; cc_out[1] = cc_o1;
+  CHECK(adsp_core_chain_process(scc, cc_in, cc_out, 16u) == ADSP_OK, 62);
+  put_str("CORE_CH");
+  for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(cc_o0[i]), 8); put_str(" "); put_hex(f32_bits(cc_o1[i]), 8); }
   put_str("\n");
 }
 

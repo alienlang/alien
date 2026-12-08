@@ -3242,155 +3242,420 @@ end AdspCertificates
 
 namespace AdspCertificates
 
-/-- Layout soundness certificate for kernel adsp_w1_gain_mix: every slab and constant region is aligned,
-in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+/-- Layout soundness certificate for kernel adsp_w1_gain_mix: power-of-two base alignments cover every region,
+and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
 theorem adsp_w1_gain_mix_layout_ok :
-    384 ≤ 5888 ∧ 5888 ≤ 67108864 ∧ 128 ≤ 128 ∧ 5888 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧
-    384 ≤ 384 ∧ 384 + 8 ≤ 5888 ∧ 384 % 16 = 0 ∧
-    392 ≤ 400 ∧ 400 + 2048 ≤ 5888 ∧ 400 % 16 = 0 ∧
-    2448 ≤ 2448 ∧ 2448 + 1024 ≤ 5888 ∧ 2448 % 16 = 0 ∧
-    3472 ≤ 3472 ∧ 3472 + 1536 ≤ 5888 ∧ 3472 % 16 = 0 ∧
-    5008 ≤ 5008 ∧ 5008 + 768 ≤ 5888 ∧ 5008 % 16 = 0 ∧
-    5776 ≤ 5776 ∧ 5776 + 40 ≤ 5888 ∧ 5776 % 16 = 0 ∧
-    5816 ≤ 5824 ∧ 5824 + 4 ≤ 5888 ∧ 5824 % 16 = 0 := by
+    384 ≤ 5888 ∧ 5888 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 5888 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 8 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 8 ≤ 5888 ∧ 384 % 16 = 0 ∧
+    0 < 2048 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 392 ≤ 400 ∧ 400 + 2048 ≤ 5888 ∧ 400 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 2448 ≤ 2448 ∧ 2448 + 1024 ≤ 5888 ∧ 2448 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3472 ≤ 3472 ∧ 3472 + 1536 ≤ 5888 ∧ 3472 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5008 ≤ 5008 ∧ 5008 + 768 ≤ 5888 ∧ 5008 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5776 ≤ 5776 ∧ 5776 + 40 ≤ 5888 ∧ 5776 % 16 = 0 ∧
+    0 < 4 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5816 ≤ 5824 ∧ 5824 + 4 ≤ 5888 ∧ 5824 % 16 = 0 := by
   omega
 
-/-- Memory-access bounds certificate for kernel adsp_w1_gain_mix: every step load, store, block read, and
-delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+/-- IR-level memory-access bounds certificate for kernel adsp_w1_gain_mix: for every admitted loop
+environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval
+stays within its region count and below 2^27 bytes. -/
 theorem adsp_w1_gain_mix_access_in_bounds :
-    0 < 1 ∧ 1 ≤ 2 ∧ 0 ≤ 0 ∧ 0 + 1 ≤ 2 ∧ (0 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 2 ∧ 1 ≤ 1 ∧ 1 + 1 ≤ 2 ∧ (1 + 1) * 4 ≤ 134217728 := by
-  omega
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) := by
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  intro env
+  have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+  have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+  refine ⟨hall, ?_⟩
+  rw [hw]; dsimp [exactEval]; omega
 
-/-- Work-bound certificate for kernel adsp_w1_gain_mix: for every admitted frame count, the certified static
-work bound stays within the declared ceiling. -/
+def adsp_w1_gain_mix_step_0_prog : Prog :=
+  (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))))
+
+def adsp_w1_gain_mix_step_1_prog : Prog :=
+  (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))))
+
+def adsp_w1_gain_mix_step_2_prog : Prog :=
+  (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))))
+
+/-- IR-level work-bound certificate for kernel adsp_w1_gain_mix: evaluates staticBound directly on each
+step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_gain_mix_work_bound (frames : Nat) (hf : frames ≤ 128) :
-    frames * 50 + 32 * (16 + 1) + 16 * 80 + 152 ≤ 16384 := by
+    frames * (28 + staticBound adsp_w1_gain_mix_step_0_prog + staticBound adsp_w1_gain_mix_step_1_prog + staticBound adsp_w1_gain_mix_step_2_prog) + 32 * (16 + 1) + 16 * 80 + 152 ≤ 16384 := by
+  simp only [staticBound, adsp_w1_gain_mix_step_0_prog, adsp_w1_gain_mix_step_1_prog, adsp_w1_gain_mix_step_2_prog]
   omega
 
 end AdspCertificates
 
 namespace AdspCertificates
 
-/-- Layout soundness certificate for kernel adsp_w1_biquad8: every slab and constant region is aligned,
-in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+/-- Layout soundness certificate for kernel adsp_w1_biquad8: power-of-two base alignments cover every region,
+and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
 theorem adsp_w1_biquad8_layout_ok :
-    384 ≤ 5632 ∧ 5632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 5632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧
-    384 ≤ 384 ∧ 384 + 160 ≤ 5632 ∧ 384 % 16 = 0 ∧
-    544 ≤ 544 ∧ 544 + 160 ≤ 5632 ∧ 544 % 16 = 0 ∧
-    704 ≤ 704 ∧ 704 + 160 ≤ 5632 ∧ 704 % 16 = 0 ∧
-    864 ≤ 864 ∧ 864 + 160 ≤ 5632 ∧ 864 % 16 = 0 ∧
-    1024 ≤ 1024 ∧ 1024 + 128 ≤ 5632 ∧ 1024 % 16 = 0 ∧
-    1152 ≤ 1152 ∧ 1152 + 1024 ≤ 5632 ∧ 1152 % 16 = 0 ∧
-    2176 ≤ 2176 ∧ 2176 + 1024 ≤ 5632 ∧ 2176 % 16 = 0 ∧
-    3200 ≤ 3200 ∧ 3200 + 1536 ≤ 5632 ∧ 3200 % 16 = 0 ∧
-    4736 ≤ 4736 ∧ 4736 + 768 ≤ 5632 ∧ 4736 % 16 = 0 ∧
-    5504 ≤ 5504 ∧ 5504 + 40 ≤ 5632 ∧ 5504 % 16 = 0 ∧
-    5544 ≤ 5552 ∧ 5552 + 20 ≤ 5632 ∧ 5552 % 16 = 0 := by
+    384 ≤ 5632 ∧ 5632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 5632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 160 ≤ 5632 ∧ 384 % 16 = 0 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 544 ≤ 544 ∧ 544 + 160 ≤ 5632 ∧ 544 % 16 = 0 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 704 ≤ 704 ∧ 704 + 160 ≤ 5632 ∧ 704 % 16 = 0 ∧
+    0 < 160 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 864 ≤ 864 ∧ 864 + 160 ≤ 5632 ∧ 864 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1024 ≤ 1024 ∧ 1024 + 128 ≤ 5632 ∧ 1024 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1152 ≤ 1152 ∧ 1152 + 1024 ≤ 5632 ∧ 1152 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 2176 ≤ 2176 ∧ 2176 + 1024 ≤ 5632 ∧ 2176 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3200 ≤ 3200 ∧ 3200 + 1536 ≤ 5632 ∧ 3200 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 4736 ≤ 4736 ∧ 4736 + 768 ≤ 5632 ∧ 4736 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5504 ≤ 5504 ∧ 5504 + 40 ≤ 5632 ∧ 5504 % 16 = 0 ∧
+    0 < 20 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 5544 ≤ 5552 ∧ 5552 + 20 ≤ 5632 ∧ 5552 % 16 = 0 := by
   omega
 
-/-- Memory-access bounds certificate for kernel adsp_w1_biquad8: every step load, store, block read, and
-delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+/-- IR-level memory-access bounds certificate for kernel adsp_w1_biquad8: for every admitted loop
+environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval
+stays within its region count and below 2^27 bytes. -/
 theorem adsp_w1_biquad8_access_in_bounds :
-    0 < 1 ∧ 1 ≤ 40 ∧ 0 ≤ 35 ∧ 35 + 1 ≤ 40 ∧ (35 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 1 ≤ 36 ∧ 36 + 1 ≤ 40 ∧ (36 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 2 ≤ 37 ∧ 37 + 1 ≤ 40 ∧ (37 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 3 ≤ 38 ∧ 38 + 1 ≤ 40 ∧ (38 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 4 ≤ 39 ∧ 39 + 1 ≤ 40 ∧ (39 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 0 ≤ 14 ∧ 14 + 1 ≤ 32 ∧ (14 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 1 ≤ 15 ∧ 15 + 1 ≤ 32 ∧ (15 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 0 ≤ 14 ∧ 14 + 1 ≤ 32 ∧ (14 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 1 ≤ 15 ∧ 15 + 1 ≤ 32 ∧ (15 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 0 ≤ 35 ∧ 35 + 1 ≤ 40 ∧ (35 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 1 ≤ 36 ∧ 36 + 1 ≤ 40 ∧ (36 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 2 ≤ 37 ∧ 37 + 1 ≤ 40 ∧ (37 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 3 ≤ 38 ∧ 38 + 1 ≤ 40 ∧ (38 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 40 ∧ 4 ≤ 39 ∧ 39 + 1 ≤ 40 ∧ (39 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 16 ≤ 30 ∧ 30 + 1 ≤ 32 ∧ (30 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 17 ≤ 31 ∧ 31 + 1 ≤ 32 ∧ (31 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 16 ≤ 30 ∧ 30 + 1 ≤ 32 ∧ (30 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 32 ∧ 17 ≤ 31 ∧ 31 + 1 ≤ 32 ∧ (31 + 1) * 4 ≤ 134217728 := by
-  omega
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.mulc 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 5 (IExpr.var 0))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.mulc 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.mulc 5 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 5 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 5 (IExpr.var 0))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.mulc 5 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4))).toInt + 1 ≤ 40 ∧ ((wordEval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 40) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 8 → AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17))).toInt + 1 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 32) := by
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 1)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 5 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 5 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 1)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 2)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 3)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 5 (IExpr.var 0)) (IExpr.const 4)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 16)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  intro env h
+  have hall : AllInRange env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+  have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 2 (IExpr.var 0)) (IExpr.const 17)) hall
+  refine ⟨hall, ?_⟩
+  rw [hw]; dsimp [exactEval]; omega
 
-/-- Work-bound certificate for kernel adsp_w1_biquad8: for every admitted frame count, the certified static
-work bound stays within the declared ceiling. -/
+def adsp_w1_biquad8_step_0_prog : Prog :=
+  (Prog.chain Prog.prim (Prog.chain (Prog.counted 8 (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))))))))))))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.counted 8 (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))))))))))))) Prog.prim)))))
+
+/-- IR-level work-bound certificate for kernel adsp_w1_biquad8: evaluates staticBound directly on each
+step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_biquad8_work_bound (frames : Nat) (hf : frames ≤ 128) :
-    frames * 638 + 32 * (16 + 1) + 16 * 240 + 144 ≤ 131072 := by
+    frames * (24 + staticBound adsp_w1_biquad8_step_0_prog) + 32 * (16 + 1) + 16 * 368 + 144 ≤ 131072 := by
+  simp only [staticBound, adsp_w1_biquad8_step_0_prog]
   omega
 
 end AdspCertificates
 
 namespace AdspCertificates
 
-/-- Layout soundness certificate for kernel adsp_w2_svf16: every slab and constant region is aligned,
-in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+/-- Layout soundness certificate for kernel adsp_w2_svf16: power-of-two base alignments cover every region,
+and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
 theorem adsp_w2_svf16_layout_ok :
-    384 ≤ 3968 ∧ 3968 ≤ 67108864 ∧ 128 ≤ 128 ∧ 3968 % 128 = 0 ∧ 64 ≤ 16777216 ∧ 16 ≤ 16 ∧
-    384 ≤ 384 ∧ 384 + 8 ≤ 3968 ∧ 384 % 16 = 0 ∧
-    392 ≤ 400 ∧ 400 + 128 ≤ 3968 ∧ 400 % 16 = 0 ∧
-    528 ≤ 528 ∧ 528 + 512 ≤ 3968 ∧ 528 % 16 = 0 ∧
-    1040 ≤ 1040 ∧ 1040 + 512 ≤ 3968 ∧ 1040 % 16 = 0 ∧
-    1552 ≤ 1552 ∧ 1552 + 1536 ≤ 3968 ∧ 1552 % 16 = 0 ∧
-    3088 ≤ 3088 ∧ 3088 + 768 ≤ 3968 ∧ 3088 % 16 = 0 ∧
-    3856 ≤ 3856 ∧ 3856 + 40 ≤ 3968 ∧ 3856 % 16 = 0 ∧
-    3896 ≤ 3904 ∧ 3904 + 4 ≤ 3968 ∧ 3904 % 16 = 0 ∧
-    0 ≤ 0 ∧ 0 + 64 ≤ 64 ∧ 0 % 16 = 0 := by
+    384 ≤ 3968 ∧ 3968 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 3968 % 128 = 0 ∧ 64 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 8 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 8 ≤ 3968 ∧ 384 % 16 = 0 ∧
+    0 < 128 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 392 ≤ 400 ∧ 400 + 128 ≤ 3968 ∧ 400 % 16 = 0 ∧
+    0 < 512 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 528 ≤ 528 ∧ 528 + 512 ≤ 3968 ∧ 528 % 16 = 0 ∧
+    0 < 512 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1040 ≤ 1040 ∧ 1040 + 512 ≤ 3968 ∧ 1040 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 1552 ≤ 1552 ∧ 1552 + 1536 ≤ 3968 ∧ 1552 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3088 ≤ 3088 ∧ 3088 + 768 ≤ 3968 ∧ 3088 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3856 ≤ 3856 ∧ 3856 + 40 ≤ 3968 ∧ 3856 % 16 = 0 ∧
+    0 < 4 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 3896 ≤ 3904 ∧ 3904 + 4 ≤ 3968 ∧ 3904 % 16 = 0 ∧
+    0 < 64 ∧ 16 ≤ 16 ∧ 16 % 16 = 0 ∧ 0 ≤ 0 ∧ 0 + 64 ≤ 64 ∧ 0 % 16 = 0 := by
   omega
 
-/-- Memory-access bounds certificate for kernel adsp_w2_svf16: every step load, store, block read, and
-delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+/-- IR-level memory-access bounds certificate for kernel adsp_w2_svf16: for every admitted loop
+environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval
+stays within its region count and below 2^27 bytes. -/
 theorem adsp_w2_svf16_access_in_bounds :
-    0 < 1 ∧ 1 ≤ 2 ∧ 0 ≤ 0 ∧ 0 + 1 ≤ 2 ∧ (0 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 2 ∧ 1 ≤ 1 ∧ 1 + 1 ≤ 2 ∧ (1 + 1) * 4 ≤ 134217728 ∧
-    0 < 4 ∧ 4 ≤ 16 ∧ 0 ≤ 12 ∧ 12 + 4 ≤ 16 ∧ (12 + 4) * 4 ≤ 134217728 ∧
-    0 < 4 ∧ 4 ≤ 32 ∧ 0 ≤ 12 ∧ 12 + 4 ≤ 32 ∧ (12 + 4) * 4 ≤ 134217728 ∧
-    0 < 4 ∧ 4 ≤ 32 ∧ 16 ≤ 28 ∧ 28 + 4 ≤ 32 ∧ (28 + 4) * 4 ≤ 134217728 ∧
-    0 < 4 ∧ 4 ≤ 32 ∧ 0 ≤ 12 ∧ 12 + 4 ≤ 32 ∧ (12 + 4) * 4 ≤ 134217728 ∧
-    0 < 4 ∧ 4 ≤ 32 ∧ 16 ≤ 28 ∧ 28 + 4 ≤ 32 ∧ (28 + 4) * 4 ≤ 134217728 := by
-  omega
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 4 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 16 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 16) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 4 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 32 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 4 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16))).toInt + 4 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 4 → AllInRange env (IExpr.mulc 4 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4 ≤ 32 ∧ ((wordEval env (IExpr.mulc 4 (IExpr.var 0))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 32) ∧
+    (∀ env : Nat → Int, 0 ≤ env 0 ∧ env 0 < 4 → AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16)) ∧ (0 : Int) ≤ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16))).toInt ∧ (wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16))).toInt + 4 ≤ 32 ∧ ((wordEval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16))).toInt + 4) * 4 ≤ 134217728 ∧ (0 : Int) < 4 ∧ (4 : Int) ≤ 32) := by
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env h
+    have hall : AllInRange env (IExpr.mulc 4 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mulc 4 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  intro env h
+  have hall : AllInRange env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+  have hw := exact_eval_eq_word_eval env (IExpr.add (IExpr.mulc 4 (IExpr.var 0)) (IExpr.const 16)) hall
+  refine ⟨hall, ?_⟩
+  rw [hw]; dsimp [exactEval]; omega
 
-/-- Work-bound certificate for kernel adsp_w2_svf16: for every admitted frame count, the certified static
-work bound stays within the declared ceiling. -/
+def adsp_w2_svf16_step_0_prog : Prog :=
+  (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.counted 4 (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) Prog.prim)) Prog.prim)) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))))) (Prog.chain (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))))) Prog.prim)))))))))))))) (Prog.chain Prog.prim Prog.prim))))))))))
+
+/-- IR-level work-bound certificate for kernel adsp_w2_svf16: evaluates staticBound directly on each
+step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w2_svf16_work_bound (frames : Nat) (hf : frames ≤ 128) :
-    frames * 204 + 32 * (16 + 1) + 16 * 80 + 136 ≤ 65536 := by
+    frames * (20 + staticBound adsp_w2_svf16_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 136 ≤ 65536 := by
+  simp only [staticBound, adsp_w2_svf16_step_0_prog]
   omega
 
 end AdspCertificates
 
 namespace AdspCertificates
 
-/-- Layout soundness certificate for kernel adsp_w1_delay: every slab and constant region is aligned,
-in bounds, and pairwise disjoint inside the certified slab and constant area. -/
+/-- Layout soundness certificate for kernel adsp_w1_delay: power-of-two base alignments cover every region,
+and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/
 theorem adsp_w1_delay_layout_ok :
-    384 ≤ 37632 ∧ 37632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 37632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧
-    384 ≤ 384 ∧ 384 + 8 ≤ 37632 ∧ 384 % 16 = 0 ∧
-    392 ≤ 400 ∧ 400 + 16384 ≤ 37632 ∧ 400 % 16 = 0 ∧
-    16784 ≤ 16784 ∧ 16784 + 16384 ≤ 37632 ∧ 16784 % 16 = 0 ∧
-    33168 ≤ 33168 ∧ 33168 + 1024 ≤ 37632 ∧ 33168 % 16 = 0 ∧
-    34192 ≤ 34192 ∧ 34192 + 1024 ≤ 37632 ∧ 34192 % 16 = 0 ∧
-    35216 ≤ 35216 ∧ 35216 + 1536 ≤ 37632 ∧ 35216 % 16 = 0 ∧
-    36752 ≤ 36752 ∧ 36752 + 768 ≤ 37632 ∧ 36752 % 16 = 0 ∧
-    37520 ≤ 37520 ∧ 37520 + 40 ≤ 37632 ∧ 37520 % 16 = 0 ∧
-    37560 ≤ 37568 ∧ 37568 + 12 ≤ 37632 ∧ 37568 % 16 = 0 := by
+    384 ≤ 37632 ∧ 37632 ≤ 67108864 ∧ 128 ≤ 128 ∧ 128 ≤ 4096 ∧ 128 = 2 ^ 7 ∧ 37632 % 128 = 0 ∧ 0 ≤ 16777216 ∧ 16 ≤ 16 ∧ 16 ≤ 4096 ∧ 16 = 2 ^ 4 ∧
+    0 < 8 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 384 ≤ 384 ∧ 384 + 8 ≤ 37632 ∧ 384 % 16 = 0 ∧
+    0 < 16384 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 392 ≤ 400 ∧ 400 + 16384 ≤ 37632 ∧ 400 % 16 = 0 ∧
+    0 < 16384 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 16784 ≤ 16784 ∧ 16784 + 16384 ≤ 37632 ∧ 16784 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 33168 ≤ 33168 ∧ 33168 + 1024 ≤ 37632 ∧ 33168 % 16 = 0 ∧
+    0 < 1024 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 34192 ≤ 34192 ∧ 34192 + 1024 ≤ 37632 ∧ 34192 % 16 = 0 ∧
+    0 < 1536 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 35216 ≤ 35216 ∧ 35216 + 1536 ≤ 37632 ∧ 35216 % 16 = 0 ∧
+    0 < 768 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 36752 ≤ 36752 ∧ 36752 + 768 ≤ 37632 ∧ 36752 % 16 = 0 ∧
+    0 < 40 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 37520 ≤ 37520 ∧ 37520 + 40 ≤ 37632 ∧ 37520 % 16 = 0 ∧
+    0 < 12 ∧ 16 ≤ 128 ∧ 128 % 16 = 0 ∧ 37560 ≤ 37568 ∧ 37568 + 12 ≤ 37632 ∧ 37568 % 16 = 0 := by
   omega
 
-/-- Memory-access bounds certificate for kernel adsp_w1_delay: every step load, store, block read, and
-delay access stays within its region count and below the 2^27 byte-offset ceiling. -/
+/-- IR-level memory-access bounds certificate for kernel adsp_w1_delay: for every admitted loop
+environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval
+stays within its region count and below 2^27 bytes. -/
 theorem adsp_w1_delay_access_in_bounds :
-    0 < 1 ∧ 1 ≤ 2 ∧ 0 ≤ 0 ∧ 0 + 1 ≤ 2 ∧ (0 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 2 ∧ 1 ≤ 1 ∧ 1 + 1 ≤ 2 ∧ (1 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 ∧
-    0 < 1 ∧ 1 ≤ 4096 ∧ 0 ≤ 4095 ∧ 4095 + 1 ≤ 4096 ∧ (4095 + 1) * 4 ≤ 134217728 := by
-  omega
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 0) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 0)).toInt ∧ (wordEval env (IExpr.const 0)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 0)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.const 1) ∧ (0 : Int) ≤ (wordEval env (IExpr.const 1)).toInt ∧ (wordEval env (IExpr.const 1)).toInt + 1 ≤ 2 ∧ ((wordEval env (IExpr.const 1)).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 2) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 12 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1 ≤ 4096 ∧ ((wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 4096) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 12 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1 ≤ 4096 ∧ ((wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 4096) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 12 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1 ≤ 4096 ∧ ((wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 4096) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 12 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1 ≤ 4096 ∧ ((wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 4096) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 12 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1 ≤ 4096 ∧ ((wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 4096) ∧
+    (∀ env : Nat → Int, AllInRange env (IExpr.mask 12 (IExpr.var 0)) ∧ (0 : Int) ≤ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt ∧ (wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1 ≤ 4096 ∧ ((wordEval env (IExpr.mask 12 (IExpr.var 0))).toInt + 1) * 4 ≤ 134217728 ∧ (0 : Int) < 1 ∧ (1 : Int) ≤ 4096) := by
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 0) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 0) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hall : AllInRange env (IExpr.const 1) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.const 1) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 12 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 12 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 12 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 12 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 12 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 12 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 12 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 12 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 12 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 12 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 12 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 12 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  constructor
+  ·
+    intro env
+    have hm0 := mask_range 12 (by omega) (wordEval env (IExpr.var 0))
+    have hall : AllInRange env (IExpr.mask 12 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+    have hw := exact_eval_eq_word_eval env (IExpr.mask 12 (IExpr.var 0)) hall
+    refine ⟨hall, ?_⟩
+    rw [hw]; dsimp [exactEval]; omega
+  intro env
+  have hm0 := mask_range 12 (by omega) (wordEval env (IExpr.var 0))
+  have hall : AllInRange env (IExpr.mask 12 (IExpr.var 0)) := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)
+  have hw := exact_eval_eq_word_eval env (IExpr.mask 12 (IExpr.var 0)) hall
+  refine ⟨hall, ?_⟩
+  rw [hw]; dsimp [exactEval]; omega
 
-/-- Work-bound certificate for kernel adsp_w1_delay: for every admitted frame count, the certified static
-work bound stays within the declared ceiling. -/
+def adsp_w1_delay_step_0_prog : Prog :=
+  (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim Prog.prim) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)) (Prog.chain (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim (Prog.chain Prog.prim Prog.prim)))) Prog.prim)))))))))))))))))
+
+/-- IR-level work-bound certificate for kernel adsp_w1_delay: evaluates staticBound directly on each
+step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_delay_work_bound (frames : Nat) (hf : frames ≤ 128) :
-    frames * 57 + 32 * (16 + 1) + 16 * 80 + 144 ≤ 32768 := by
+    frames * (28 + staticBound adsp_w1_delay_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 144 ≤ 32768 := by
+  simp only [staticBound, adsp_w1_delay_step_0_prog]
   omega
 
 end AdspCertificates

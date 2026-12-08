@@ -21,6 +21,8 @@
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
+(import audio_rt.graph :as gr)
+(import audio_rt.lower :as lw)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
@@ -197,11 +199,32 @@
   (if (or (null a) (null b)) acc
     (fmt-pairs (cdr a) (cdr b) (cat acc " " (hex-n (fe/f32-bits (car a)) 8 "") " " (hex-n (fe/f32-bits (car b)) 8 "")))))
 
+;; Build a 5-node lowered graph exercising the remaining core-node C11 paths:
+;; NPan -> NDcBlock -> scalar NSvf (BP & HP) -> NDelayInt, plus NSmooth mixed into ch 1!
+(def- core-chain-program () -> sc/Program
+  (let* ((ps (list (gr/make-gparam 0 "pan" -1.0 1.0 -0.25 0.0)
+                   (gr/make-gparam 1 "dc_r" 0.0 0.99 0.95 1.0)
+                   (gr/make-gparam 2 "svf_g" 0.01 1.5 0.25 0.0)
+                   (gr/make-gparam 3 "svf_k" 0.1 2.0 1.0 0.0)
+                   (gr/make-gparam 4 "dly_i" 1.0 7.0 3.0 0.0)
+                   (gr/make-gparam 5 "dly_fb" -0.9 0.9 0.4 1.0)
+                   (gr/make-gparam 6 "sm_tgt" 0.0 2.0 0.5 0.0)))
+         (n0 (gr/make-gnode 0 "pan" (gr/NPan 0) (list (gr/GIn 0))))
+         (n1 (gr/make-gnode 1 "dc" (gr/NDcBlock 2 1) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+         (n2 (gr/make-gnode 2 "svbp" (gr/NSvf 1 2 3 (gr/SvfBP) (list 1.0)) (list (gr/GNodePort 1 0))))
+         (n3 (gr/make-gnode 3 "svhp" (gr/NSvf 1 2 3 (gr/SvfHP) (list 1.0)) (list (gr/GNodePort 1 1))))
+         (n4 (gr/make-gnode 4 "dlyi" (gr/NDelayInt 1 8 4 5) (list (gr/GNodePort 2 0))))
+         (n5 (gr/make-gnode 5 "sm" (gr/NSmooth 6 0.25) nil))
+         (n6 (gr/make-gnode 6 "mx" (gr/NMix 2 1) (list (gr/GNodePort 3 0) (gr/GNodePort 5 0))))
+         (g (gr/make-graph "adsp_core_chain" 64 1 2 (list 48000) 4 8 4 t 65536 ps nil
+                           (list n0 n1 n2 n3 n4 n5 n6) (list (gr/GNodePort 4 0) (gr/GNodePort 6 0)))))
+    (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m)))))
+
 ;; Format single-channel output list as 8-hex words.
 (def- fmt-mono ((a (list f64)) (acc str)) -> str
   (if (null a) acc (fmt-mono (cdr a) (cat acc " " (hex-n (fe/f32-bits (car a)) 8 "")))))
 
-;; Compute expected reference lines for the four certified Wave 1 kernels (`W1_GM`, `W1_BQ8`, `W2_SVF16`, `W1_DLY`).
+;; Compute expected reference lines for the 4 certified Wave 1 kernels + adsp_core_chain.
 (def- compute-w1-expected () -> (list str)
   (let* ((s0 (list 1.0 (fe/f32-of-bits 2139095040) (fe/f32-of-bits 2141192193) (fe/f32-of-bits 2147483648)
                    (fe/f32-of-bits 1) 0.5 -0.75 0.25 0.125 -0.5 0.875 -0.25 0.375 -0.125 0.625 -0.375))
@@ -211,17 +234,24 @@
          (sgm1 (cdr (sc/sched-param-set pgm (cdr (sc/sched-param-set pgm sgm0 0 1.25)) 1 0.75)))
          (rgm (sc/sched-process pgm sgm1 (list s0 s1 s1 s0) 16))
          (pbq (kw1/w1-biquad8 t))
-         (rbq (sc/sched-process pbq (cdr (sc/sched-init pbq (sc/sched-empty pbq) 48000)) (list s0 s1) 16))
+         (bq-ev (list (sc/make-event 3 1 0 8 6 0.0)
+                      (sc/make-event 4 2 0 8 0 0.25) (sc/make-event 4 2 1 8 0 0.5)
+                      (sc/make-event 4 2 2 8 0 0.25) (sc/make-event 4 2 3 8 0 0.0) (sc/make-event 4 2 4 8 0 0.0)))
+         (sbq1 (cdr (sc/sched-ring-push-n pbq (cdr (sc/sched-init pbq (sc/sched-empty pbq) 48000)) bq-ev)))
+         (rbq (sc/sched-process pbq sbq1 (list s0 s1) 16))
          (psv (kw1/w2-svf16 t))
          (rsv (sc/sched-process psv (cdr (sc/sched-init psv (sc/sched-empty psv) 48000)) (list s0) 16))
          (pdl (kw1/w1-delay t))
-         (sdl0 (cdr (sc/sched-init pdl (sc/sched-empty pdl) 48000)))
-         (sdl1 (cdr (sc/sched-param-set pdl sdl0 0 3.5)))
-         (rdl (sc/sched-process pdl sdl1 (list s0 s1) 16)))
+         (sdl1 (cdr (sc/sched-param-set pdl (cdr (sc/sched-init pdl (sc/sched-empty pdl) 48000)) 0 3.5)))
+         (sdl2 (cdr (sc/sched-ring-push-n pdl sdl1 (list (sc/make-event 1 0 0 6 0 4.5)))))
+         (rdl (sc/sched-process pdl sdl2 (list s0 s1) 16))
+         (pcc (core-chain-program))
+         (rcc (sc/sched-process pcc (cdr (sc/sched-init pcc (sc/sched-empty pcc) 48000)) (list s0) 16)))
     (list (cat "W1_GM" (fmt-pairs (nth 0 (sc/schedout-outs rgm)) (nth 1 (sc/schedout-outs rgm)) ""))
           (cat "W1_BQ8" (fmt-pairs (nth 0 (sc/schedout-outs rbq)) (nth 1 (sc/schedout-outs rbq)) ""))
           (cat "W2_SVF16" (fmt-mono (nth 0 (sc/schedout-outs rsv)) ""))
-          (cat "W1_DLY" (fmt-pairs (nth 0 (sc/schedout-outs rdl)) (nth 1 (sc/schedout-outs rdl)) "")))))
+          (cat "W1_DLY" (fmt-pairs (nth 0 (sc/schedout-outs rdl)) (nth 1 (sc/schedout-outs rdl)) ""))
+          (cat "CORE_CH" (fmt-pairs (nth 0 (sc/schedout-outs rcc)) (nth 1 (sc/schedout-outs rcc)) "")))))
 
 ;; Compute expected reference lines (GM_F, GM_U, OPS_OUT, OPS_PERSIST, W1_GM, W1_BQ8, W2_SVF16, W1_DLY).
 (def- compute-expected ((pf sc/Program) (pu sc/Program) (po sc/Program)) -> (list str)
@@ -336,6 +366,8 @@
          "#define OPS_OFF_STATS " (str (off-of po (sc/program-stats po))) "u\n"
          "#define OPS_OFF_SCHED " (str (off-of po (sc/program-sched po))) "u\n"
          "#define OPS_SCHED_CNT " (str sc-cnt) "u\n"
+         "#define W1_BQ_OFF_ST " (str (off-of (kw1/w1-biquad8 t) "st_bq8")) "u\n"
+         "#define W2_SVF_OFF_ST " (str (off-of (kw1/w2-svf16 t) "st_svf16")) "u\n"
          "#endif\n")))
 
 ;; Emit a Program's C11 source and header into `dir/<name>.{c,h}`.
@@ -887,7 +919,7 @@
              ((sb8 !strbuf) (push-zeros! sb7 (fx- rw-end-fo cur7))))
         (apply-all-relas (strbuf-to-str sb8) all all pm gm)))))
 
-;; Verify that stdout lines from an oracle binary match all 4 expected lines bit for bit.
+;; Verify that stdout lines from an oracle binary match every expected line bit for bit.
 (def- check-oracle-lines ((label str) (out str) (expected (list str))) -> str
   (check-exp-loop label (s/split-lines out) expected))
 
@@ -1010,7 +1042,7 @@
         (let ((ae (audit-object obj prefix (audittgt-is-elf t0) (audittgt-is-a64 t0) tls)))
           (if (not (equal ae "")) ae (audit-kernel-targets clang dir prefix (cdr targets) tls)))))))
 
-;; Preflight nm/readelf/objdump, build & audit all 3 kernels across all 7 targets, and run all 9 negative controls.
+;; Preflight nm/readelf/objdump, build & audit all 8 kernels across all 7 targets, and run all 9 negative controls.
 (def- run-audit-suite ((clang str) (dir str)) -> str (!io !fs !fs-ro !exec)
   (let* ((targets (list (make-audittgt "x64_sw" "x86_64-linux-gnu" (list "-mno-fma") t nil)
                         (make-audittgt "x64_hw" "x86_64-linux-gnu" (list "-mfma") t nil)
@@ -1043,8 +1075,9 @@
               (e4 (if (equal e3 "") (audit-kernel-targets clang dir "adsp_w1_gain_mix" targets tls) e3))
               (e5 (if (equal e4 "") (audit-kernel-targets clang dir "adsp_w1_biquad8" targets tls) e4))
               (e6 (if (equal e5 "") (audit-kernel-targets clang dir "adsp_w2_svf16" targets tls) e5))
-              (e7 (if (equal e6 "") (audit-kernel-targets clang dir "adsp_w1_delay" targets tls) e6)))
-         (if (not (equal e7 "")) e7 (run-audit-negatives clang dir tls)))))))
+              (e7 (if (equal e6 "") (audit-kernel-targets clang dir "adsp_w1_delay" targets tls) e6))
+              (e8 (if (equal e7 "") (audit-kernel-targets clang dir "adsp_core_chain" targets tls) e7)))
+         (if (not (equal e8 "")) e8 (run-audit-negatives clang dir tls)))))))
 
 ;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
 (def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
@@ -1060,6 +1093,7 @@
                      (sh/path-join dir (cat "adsp_w1_biquad8_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_w2_svf16_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_w1_delay_" obj-tag ".o"))
+                     (sh/path-join dir (cat "adsp_core_chain_" obj-tag ".o"))
                      "-o" bin))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
@@ -1085,6 +1119,7 @@
                                      (sh/path-join dir "adsp_w1_biquad8.c")
                                      (sh/path-join dir "adsp_w2_svf16.c")
                                      (sh/path-join dir "adsp_w1_delay.c")
+                                     (sh/path-join dir "adsp_core_chain.c")
                                      "-o" bin))))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
@@ -1126,13 +1161,15 @@
              (o-w1bq (sh/path-join dir "adsp_w1_biquad8_a64_gnu.o"))
              (o-w2sv (sh/path-join dir "adsp_w2_svf16_a64_gnu.o"))
              (o-w1dl (sh/path-join dir "adsp_w1_delay_a64_gnu.o"))
+             (o-cc (sh/path-join dir "adsp_core_chain_a64_gnu.o"))
              (o-st (sh/path-join dir "q_start.o"))
              (b4 (build-freestanding clang "aarch64-linux-gnu"
                                      (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
                                      (sh/path-join root "tests/audio_rt/oracle_a64_start.c") o-st)))
         (if (not (equal b4 "")) b4
           (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-gmf) (read-file o-gmu) (read-file o-ops)
-                                        (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv) (read-file o-w1dl))
+                                        (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv) (read-file o-w1dl)
+                                        (read-file o-cc))
                                   "_start")))
             (match lk
               ((res/Err m) (cat "AArch64 static ELF link failed: " m))
@@ -1170,8 +1207,9 @@
                     (e-w2 (emit-to-dir (kw1/w1-biquad8 t) dir))
                     (e-w3 (emit-to-dir (kw1/w2-svf16 t) dir))
                     (e-w4 (emit-to-dir (kw1/w1-delay t) dir))
+                    (e-cc (emit-to-dir (core-chain-program) dir))
                     (_oh (write-file (sh/path-join dir "ops_offsets.h") (make-offsets-h pf po)))
-                    (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4))
+                    (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4 e-cc))
                     (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em))))
                (if (not (equal e-aud ""))
                  (progn (print-err (cat "[FAIL] c11_oracle audit: " e-aud)) 1)

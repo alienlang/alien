@@ -83,14 +83,21 @@
                        (ir/SOut c (ir/XVar yn)))))
         (dc-chans fused st (fx+ c 1) chans (append acc ss)))))
 
-  ;; Lower `NSmooth pid coeff` using 1-element state region `st`.
+  ;; Lower `NSmooth pid coeff` using 1-element state region `st`: exact identity when rounded coeff == 1.0,
+  ;; otherwise overflow-free convex combination `(1 - c) * s + c * target` (never overflows on opposite signs).
   (def- lower-smooth ((fused bool) (st str) (pid i64) (coeff f64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
-      (list (ir/SLet "s" f32 (ir/XLoad f32 st (ir/IConst 0)))
-            (ir/SLet "sn" f32 (safe-f f32 (mac fused f32 (kf32 coeff) (ir/XFBin (ir/FSub) f32 (ld-param pid) (ir/XVar "s"))
-                                               (ir/XVar "s"))))
-            (ir/SStore f32 st (ir/IConst 0) (ir/XVar "sn"))
-            (ir/SOut 0 (ir/XVar "sn")))))
+    (let* ((f32 (ir/TF32))
+           (rc (fe/f32-round coeff)))
+      (if (f64= rc 1.0)
+        (list (ir/SLet "sn" f32 (safe-f f32 (ld-param pid)))
+              (ir/SStore f32 st (ir/IConst 0) (ir/XVar "sn"))
+              (ir/SOut 0 (ir/XVar "sn")))
+        (let ((omc (fe/f32-sub 1.0 rc)))
+          (list (ir/SLet "s" f32 (ir/XLoad f32 st (ir/IConst 0)))
+                (ir/SLet "sn" f32 (safe-f f32 (mac fused f32 (kf32 rc) (ld-param pid)
+                                                   (ir/XFBin (ir/FMul) f32 (kf32 omc) (ir/XVar "s")))))
+                (ir/SStore f32 st (ir/IConst 0) (ir/XVar "sn"))
+                (ir/SOut 0 (ir/XVar "sn")))))))
 
   ;; Lower `NBiquad chans sections bank-id` using state region `st` and active bank region `bk`.
   (def- lower-biquad ((fused bool) (st str) (bk str) (chans i64) (sections i64)) -> (list ir/Stmt)
@@ -139,14 +146,20 @@
                     (ir/XFBin (ir/FSub) ty (ir/XVar "v0") (ir/XFBin (ir/FMul) ty (ir/XVar "kv") (ir/XVar "v1")))
                     (ir/XVar "v2")))))
 
+  ;; Replace NaN with `fallback` while letting signed infinities pass through for subsequent saturation clamp.
+  (def- denan ((ty ir/Ty) (x ir/Expr) (fallback ir/Expr)) -> ir/Expr
+    (ir/XSelect ty (ir/XFCmp (ir/FEq) ty x x) x fallback))
+
   ;; Lower `NSvf` (scalar when `nf == 1`, lane-packed `f32x4` loop over `nf / 4` groups when `nf >= 4`).
+  ;; NaN inputs fall back to defaults while finite overflow saturates monotonically to `[0.0001, 4.0]`.
   (def- lower-svf ((fused bool) (st str) (ct str) (nf i64) (gp i64) (kp i64) (mode gr/SvfMode)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
       (if (fx= nf 1)
         (list (ir/SLet "v0" f32 (ir/XIn 0))
               (ir/SLet "gv0" f32 (ir/XFBin (ir/FMul) f32 (ld-param gp) (ir/XLoad f32 ct (ir/IConst 0))))
-              (ir/SLet "gv" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ir/XVar "gv0") (kf32 0.1)) (kf32 0.0001)) (kf32 4.0)))
-              (ir/SLet "kv" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ld-param kp) (kf32 1.0)) (kf32 0.05)) (kf32 4.0)))
+              (ir/SLet "gv" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "gv0") (kf32 0.1)) (kf32 0.0001)) (kf32 4.0)))
+              (ir/SLet "kp0" f32 (ld-param kp))
+              (ir/SLet "kv" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "kp0") (kf32 1.0)) (kf32 0.05)) (kf32 4.0)))
               (ir/SLet "ic1" f32 (ir/XLoad f32 st (ir/IConst 0)))
               (ir/SLet "ic2" f32 (ir/XLoad f32 st (ir/IConst 1)))
               (ir/SLet "den" f32 (mac fused f32 (ir/XVar "gv") (ir/XFBin (ir/FAdd) f32 (ir/XVar "gv") (ir/XVar "kv")) (kf32 1.0)))
@@ -163,14 +176,16 @@
         (let ((idx (ir/IMulc 4 (ir/IVar "q")))
               (idx2 (ir/IAdd (ir/IMulc 4 (ir/IVar "q")) (ir/IConst nf))))
           (list (ir/SLet "v0" v4 (ir/XSplat v4 (ir/XIn 0)))
-                (ir/SLet "gpv" v4 (ir/XSplat v4 (ir/XGuard f32 (ld-param gp) (kf32 0.1))))
-                (ir/SLet "kv" v4 (ir/XSplat v4 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ld-param kp) (kf32 1.0)) (kf32 0.05)) (kf32 4.0))))
+                (ir/SLet "gp0" f32 (ld-param gp))
+                (ir/SLet "gpv" v4 (ir/XSplat v4 (denan f32 (ir/XVar "gp0") (kf32 0.1))))
+                (ir/SLet "kp0" f32 (ld-param kp))
+                (ir/SLet "kv" v4 (ir/XSplat v4 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "kp0") (kf32 1.0)) (kf32 0.05)) (kf32 4.0))))
                 (ir/SLet "one" v4 (ir/XSplat v4 (kf32 1.0)))
                 (ir/SLet "two" v4 (ir/XSplat v4 (kf32 2.0)))
                 (ir/SLet "sum" v4 (ir/XSplat v4 (kf32 0.0)))
                 (ir/SFor "q" (fx/ nf 4)
                   (list (ir/SLet "gv0" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "gpv") (ir/XLoad v4 ct idx)))
-                        (ir/SLet "gv" v4 (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FPmax) v4 (ir/XGuard v4 (ir/XVar "gv0") (ir/XSplat v4 (kf32 0.1))) (ir/XSplat v4 (kf32 0.0001))) (ir/XSplat v4 (kf32 4.0))))
+                        (ir/SLet "gv" v4 (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FPmax) v4 (denan v4 (ir/XVar "gv0") (ir/XSplat v4 (kf32 0.1))) (ir/XSplat v4 (kf32 0.0001))) (ir/XSplat v4 (kf32 4.0))))
                         (ir/SLet "ic1" v4 (ir/XLoad v4 st idx))
                         (ir/SLet "ic2" v4 (ir/XLoad v4 st idx2))
                         (ir/SLet "den" v4 (mac fused v4 (ir/XVar "gv") (ir/XFBin (ir/FAdd) v4 (ir/XVar "gv") (ir/XVar "kv")) (ir/XVar "one")))
@@ -203,14 +218,19 @@
                   (ir/SDelayWrite ln (safe-f f32 (mac fused f32 (ir/XVar "fb") (ir/XVar yn) (ir/XIn c))))
                   (ir/SOut c (ir/XVar yn))))))))
 
-  ;; Lower `NDelayFrac chans cap dp fp` (linear interpolation over `[1, cap - 1]`).
+  ;; Lower `NDelayFrac chans cap dp fp`: admits full read-before-write range `[1, cap]`, returns exact tap at
+  ;; integral delays (`fr == 0`), and uses overflow-free convex interpolation `(1 - fr) * t0 + fr * t1` so
+  ;; opposite-sign finite taps (`+-FLT_MAX`) never overflow or produce NaN.
   (def- lower-delay-frac ((fused bool) (nm str) (chans i64) (cap i64) (dp i64) (fp i64)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (append (list (ir/SLet "d_c" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ld-param dp) (kf32 1.0)) (kf32 1.0))
-                                                 (kf32 (f64 (fx- cap 1)))))
+      (append (list (ir/SLet "d0" f32 (ld-param dp))
+                    (ir/SLet "d_c" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "d0") (kf32 1.0)) (kf32 1.0))
+                                                 (kf32 (f64 cap))))
                     (ir/SLet "di" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "d_c")))
                     (ir/SLet "di1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "di") (ir/XInt i32 1)))
                     (ir/SLet "fr" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "d_c") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "di"))))
+                    (ir/SLet "omf" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "fr")))
+                    (ir/SLet "is0" (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "fr") (kf32 0.0)))
                     (ir/SLet "fb" f32 (ld-param fp)))
               (dfrac-chans fused nm 0 chans nil))))
 
@@ -223,7 +243,10 @@
           (append acc
             (list (ir/SLet t0 f32 (ir/XDelayRead ln (ir/XVar "di")))
                   (ir/SLet t1 f32 (ir/XDelayRead ln (ir/XVar "di1")))
-                  (ir/SLet yn f32 (mac fused f32 (ir/XVar "fr") (ir/XFBin (ir/FSub) f32 (ir/XVar t1) (ir/XVar t0)) (ir/XVar t0)))
+                  (ir/SLet yn f32
+                           (ir/XSelect f32 (ir/XVar "is0") (ir/XVar t0)
+                             (mac fused f32 (ir/XVar "fr") (ir/XVar t1)
+                                  (ir/XFBin (ir/FMul) f32 (ir/XVar "omf") (ir/XVar t0)))))
                   (ir/SDelayWrite ln (safe-f f32 (mac fused f32 (ir/XVar "fb") (ir/XVar yn) (ir/XIn c))))
                   (ir/SOut c (ir/XVar yn))))))))
 

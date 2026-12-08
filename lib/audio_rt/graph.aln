@@ -126,6 +126,19 @@
     (and (fx>= bid 0) (fx< bid (len (graph-banks g)))
          (fx= (gbank-sections (nth bid (graph-banks g))) sections)))
 
+  ;; True when parameter `pid` has f32-rounded endpoints and default strictly inside `(-1.0, 1.0)` and declares
+  ;; `0 < stab-limit <= 1.0` (section 5.5 recursive pole/feedback stability condition).
+  (def- stable-unit-param-p ((g Graph) (pid i64)) -> bool
+    (if (not (param-ok-p g pid)) nil
+      (let* ((pr (nth pid (graph-params g)))
+             (rlo (fe/f32-round (gparam-lo pr)))
+             (rhi (fe/f32-round (gparam-hi pr)))
+             (rdf (fe/f32-round (gparam-def pr)))
+             (sl (gparam-stab-limit pr)))
+        (and (finite-p rlo) (finite-p rhi) (finite-p rdf)
+             (f64< (fe/f-abs rlo) 1.0) (f64< (fe/f-abs rhi) 1.0) (f64< (fe/f-abs rdf) 1.0)
+             (finite-p sl) (f64< 0.0 sl) (f64<= sl 1.0)))))
+
   ;; Validate one NodeKind's own parameters.
   (def- kind-error ((g Graph) (nk NodeKind)) -> str
     (match nk
@@ -134,7 +147,9 @@
       ((NMix nb c) (if (and (fx>= nb 2) (fx<= nb 16) (fx>= c 1) (fx<= c 16)) "" "NMix needs 2..16 buses, 1..16 chans"))
       ((NPan pid) (if (param-ok-p g pid) "" "NPan invalid param id"))
       ((NDcBlock c pid) (cond ((or (fx<= c 0) (fx> c 16)) "NDcBlock chans must be 1..16")
-                              ((not (param-ok-p g pid)) "NDcBlock invalid pole param") (t "")))
+                              ((not (stable-unit-param-p g pid))
+                               "NDcBlock pole param must declare 0 < stab_limit <= 1 and round strictly inside (-1, 1)")
+                              (t "")))
       ((NSmooth pid co)
        (let ((rc (fe/f32-round co)))
          (cond ((not (param-ok-p g pid)) "NSmooth invalid param id")
@@ -154,29 +169,45 @@
       ((NDelayInt c cap dp fp)
        (cond ((or (fx<= c 0) (fx> c 8)) "NDelayInt chans must be 1..8")
              ((or (not (pow2-p cap)) (fx< cap 2) (fx> cap 65536)) "NDelayInt cap must be power of two in 2..65536")
-             ((or (not (param-ok-p g dp)) (not (param-ok-p g fp))) "NDelayInt invalid delay or feedback param")
+             ((not (param-ok-p g dp)) "NDelayInt invalid delay param")
+             ((not (stable-unit-param-p g fp))
+              "NDelayInt feedback param must declare 0 < stab_limit <= 1 and round strictly inside (-1, 1)")
              (t "")))
       ((NDelayFrac c cap dp fp)
        (cond ((or (fx<= c 0) (fx> c 8)) "NDelayFrac chans must be 1..8")
              ((or (not (pow2-p cap)) (fx< cap 4) (fx> cap 65536)) "NDelayFrac cap must be power of two in 4..65536")
-             ((or (not (param-ok-p g dp)) (not (param-ok-p g fp))) "NDelayFrac invalid delay or feedback param")
+             ((not (param-ok-p g dp)) "NDelayFrac invalid delay param")
+             ((not (stable-unit-param-p g fp))
+              "NDelayFrac feedback param must declare 0 < stab_limit <= 1 and round strictly inside (-1, 1)")
              (t "")))))
 
-  ;; Validate sequential parameter ids.
-  (def- gparam-violations ((ps (list GParam)) (idx i64)) -> (list str)
+  ;; Validate sequential parameter ids and unique C-identifier names.
+  (def- gparam-violations ((ps (list GParam)) (idx i64) (seen (list str))) -> (list str)
     (if (null ps) nil
-      (let ((pr (car ps)))
-        (append (if (and (fx= (gparam-id pr) idx) (c-ident-p (gparam-name pr))) nil
-                  (list (cat "graph param '" (gparam-name pr) "': invalid name or non-sequential id")))
-                (gparam-violations (cdr ps) (fx+ idx 1))))))
+      (let* ((pr (car ps)) (nm (gparam-name pr)))
+        (append (if (and (fx= (gparam-id pr) idx) (c-ident-p nm) (null (member nm seen))) nil
+                  (list (cat "graph param '" nm "': invalid, duplicate, or non-sequential")))
+                (gparam-violations (cdr ps) (fx+ idx 1) (cons nm seen))))))
 
-  ;; Validate sequential bank ids and unique usage.
-  (def- gbank-violations ((bs (list GBank)) (idx i64)) -> (list str)
+  ;; Collect bank ids referenced by NBiquad nodes.
+  (def- used-bank-ids ((ns (list GNode)) (acc (list i64))) -> (list i64)
+    (if (null ns) acc
+      (used-bank-ids (cdr ns) (match (gnode-kind (car ns)) ((NBiquad _ _ bid) (cons bid acc)) (_ acc)))))
+
+  ;; Validate sequential bank ids, unique names, bounded section counts (1..32), defaults length, and ownership.
+  (def- gbank-violations ((bs (list GBank)) (used (list i64)) (idx i64) (seen (list str))) -> (list str)
     (if (null bs) nil
-      (let ((b (car bs)))
-        (append (if (and (fx= (gbank-id b) idx) (c-ident-p (gbank-name b)) (fx> (gbank-sections b) 0)) nil
-                  (list (cat "graph bank '" (gbank-name b) "': invalid name, id, or sections")))
-                (gbank-violations (cdr bs) (fx+ idx 1))))))
+      (let* ((b (car bs)) (nm (gbank-name b)) (secs (gbank-sections b))
+             (v (cond ((not (and (fx= (gbank-id b) idx) (c-ident-p nm) (null (member nm seen))))
+                       (cat "graph bank '" nm "': invalid, duplicate, or non-sequential"))
+                      ((or (fx<= secs 0) (fx> secs 32))
+                       (cat "graph bank '" nm "': sections must be in 1..32"))
+                      ((not (fx= (len (gbank-defaults b)) (fx* 5 secs)))
+                       (cat "graph bank '" nm "': defaults length must equal 5 * sections"))
+                      ((null (member idx used))
+                       (cat "graph bank '" nm "': bank is unused (no NBiquad node owns it)"))
+                      (t ""))))
+        (append (if (equal v "") nil (list v)) (gbank-violations (cdr bs) used (fx+ idx 1) (cons nm seen))))))
 
   ;; Validate nodes: sequential ids, unique C-identifier names (not "_sched"), valid kinds and ports, unique bank use.
   (def- gnode-violations ((g Graph) (ns (list GNode)) (idx i64) (names (list str)) (banks (list i64))) -> (list str)
@@ -227,10 +258,11 @@
       (let ((nxt (pick-ready ns placed)))
         (if (fx< nxt 0) nil (topo-loop ns (fx- rem 1) (cons nxt placed))))))
 
-  ;; All validation violations of a Graph (empty when valid and acyclic).
+  ;; All validation violations of a Graph (empty when valid and acyclic; Wave 1 lowers DAGs with internal delay
+  ;; feedback via NDelayInt/NDelayFrac; arbitrary graph-level delayed feedback cycles are deferred).
   (def graph-violations ((g Graph)) -> (list str)
-    (let* ((pvs (gparam-violations (graph-params g) 0))
-           (bvs (gbank-violations (graph-banks g) 0))
+    (let* ((pvs (gparam-violations (graph-params g) 0 nil))
+           (bvs (gbank-violations (graph-banks g) (used-bank-ids (graph-nodes g) nil) 0 nil))
            (nvs (gnode-violations g (graph-nodes g) 0 nil nil))
            (ovs (cond ((not (fx= (len (graph-outputs g)) (graph-chans-out g)))
                        (list "graph outputs length must equal channels_out"))
@@ -238,6 +270,6 @@
                        (list "graph outputs contain an invalid port"))
                       (t nil)))
            (cyc (if (and (null nvs) (not (fx= (len (topo-order g)) (len (graph-nodes g)))))
-                  (list "graph contains an illegal zero-delay cycle")
+                  (list "graph contains a cycle (Wave 1 requires an acyclic graph; use NDelayInt/NDelayFrac internal feedback)")
                   nil)))
       (append pvs (append bvs (append nvs (append ovs cyc)))))))
