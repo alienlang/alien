@@ -214,7 +214,8 @@
         (r5 (xa-try (lambda () (v8/split-row-col-sum-stage1-ast 'f64 32))))
         (r6 (xa-try (lambda () (v8/split-row-ln-dw-db-stage2-ast 'i32))))
         (r7 (xa-try (lambda () (v8/vec8-add-mul-silu-ast 'f64 32))))
-        (r8 (xa-try (lambda () (v8/vec8-bias-act-res-ast 'bf16 'gelu 32)))))
+        (r8 (xa-try (lambda () (v8/vec8-bias-act-res-ast 'bf16 'gelu 32))))
+        (r9 (xa-try (lambda () (dcn/dcn-cross-bwd-dbias-odd-ast 'f32)))))
     (check "fail-closed dcn-fwd dt" (eq (at r1 0) 'err))
     (check "fail-closed dcn-fwd act" (eq (at r2 0) 'err))
     (check "fail-closed dcn-bwd dt" (eq (at r3 0) 'err))
@@ -223,6 +224,7 @@
     (check "fail-closed ln-s2 dt" (eq (at r6 0) 'err))
     (check "fail-closed vec8-ams dt" (eq (at r7 0) 'err))
     (check "fail-closed vec8-bar act" (eq (at r8 0) 'err))
+    (check "fail-closed dcn-dbias-odd f32" (eq (at r9 0) 'err))
     (print "[PASS] Gate 1c: unknown dt/act rejected fail-closed across all builders")
     t))
 
