@@ -3565,7 +3565,8 @@
     (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)
     (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
          (rv-os-dev-access-roots))
-    (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)))
+    (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
+    (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -8405,6 +8406,10 @@
         "H22_outcome_classification" "H23_blank_cert_conservative" "H24_journal_step" "H25_otp_monotone"
         "H26_sensor_indicator" "H27_consent_bound"))
 
+;; Required qualified theorem names for OsDevAccessObligations.lean.
+(def rv-alienhal-obligations-required ()
+  (rv-prefix-names "OsDevAccessObligations.Obl_" (rv-alienhal-safety-stems)))
+
 ;; Strict per-module local-only import allowlist for HW-HAL proof files (rejects Std, crypto, etc.).
 (def rv-alienhal-allowed-imports (label)
   (cond
@@ -8454,6 +8459,7 @@
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
     ((equal label "OsDevAccessSafety.lean") (rv-prefix-names "OsDevAccessSafety." (rv-alienhal-safety-stems)))
+    ((equal label "OsDevAccessObligations.lean") (rv-alienhal-obligations-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
