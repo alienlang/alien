@@ -44,6 +44,7 @@
     os-fs-svc-query-state os-fs-svc-stop)
 
   (import result :as res)
+  (import ct :as ct)
   (import os_access :as acc)
   (import os_fs_wire)
   (import os_fs_log)
@@ -1019,12 +1020,22 @@
 
   ;; Sends ONLY `(vec "rep" hmac pmac req-id enc)` -- five flat strings, ZERO structured `val`!
   ;; Failing closed on encoding overflow guarantees the authenticated bytes ARE the decoded value!
+  ;; Pure RFC 2104 HMAC-SHA256 using built-in sha256 (zero crypto imports, immune to length extension).
+  (def- xor-pad-64 ((k str) (pad i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 64) (strbuf-to-str sb)
+      (let ((kb (if (fx< i (len k)) (at k i) 0)))
+        (xor-pad-64 k pad (fx+ i 1) (strbuf-push-byte! sb (fxxor kb pad))))))
+
+  (def- svc-hmac-sha256 ((key str) (msg str)) -> str
+    (let ((k0 (if (fx> (len key) 64) (sha256 key) key)))
+      (sha256 (cat (xor-pad-64 k0 92 0 (strbuf-new 64)) (sha256 (cat (xor-pad-64 k0 54 0 (strbuf-new 64)) msg))))))
+
   (def- safe-reply ((reply pid) (tok str) (req-id str) (val any)) -> bool (!actors !try)
     (let* ((re (os-fs-svc-canon-val val))
            (enc (if (res/ok-p re) (res/ok-val re)
                   (res/ok-val (os-fs-svc-canon-val (res/Err (res/err-err re))))))
-           (hmac (sha256 (cat "AOSHDR:" tok ":" req-id ":" (str (len enc)))))
-           (pmac (sha256 (cat "AOSREP:" tok ":" req-id ":" enc))))
+           (hmac (svc-hmac-sha256 tok (cat "AOSHDR:" req-id ":" (str (len enc)))))
+           (pmac (svc-hmac-sha256 tok (cat "AOSREP:" req-id ":" enc))))
       (xa-try (lambda () (send reply (vec "rep" hmac pmac req-id enc))))
       t))
 
@@ -1094,8 +1105,8 @@
   ;; O(1) header + bounded flat-byte MAC predicate (ZERO structured decoding before auth!).
   (def- frame-mac-ok-p ((tok str) (req-id str) (hmac any) (pmac any) (enc any)) -> bool
     (and (stringp hmac) (stringp pmac) (stringp enc) (fx<= (len enc) (MAX-RPC-FRAME-BYTES))
-         (equal hmac (sha256 (cat "AOSHDR:" tok ":" req-id ":" (str (len enc)))))
-         (equal pmac (sha256 (cat "AOSREP:" tok ":" req-id ":" enc)))))
+         (ct/ct-eq hmac (svc-hmac-sha256 tok (cat "AOSHDR:" req-id ":" (str (len enc)))))
+         (ct/ct-eq pmac (svc-hmac-sha256 tok (cat "AOSREP:" req-id ":" enc)))))
 
   ;; Stash-free bounded collector loop: pops directly via `recv-timeout` (zero selective-receive stash
   ;; accumulation!) and drops at most 16 unauthenticated frames before failing closed.
@@ -1148,18 +1159,23 @@
         (t (res/Err (cdr res-msg))))))
 
   (def- start-svc ((nor-mode bool) (eb i64) (pu i64) (usable i64) (tier i64) (init-ms i64)
-                   (svc-secret str) (nonce str) (uuid16 str) (domains (map i64 acc/DomainState)))
-      -> (res/Result FsSvcSupervisor str) (!actors !try)
+                   (svc-secret str) (nonce str) (uuid16 str) (domains (map i64 acc/DomainState))) -> (res/Result FsSvcSupervisor str) (!actors !try)
     (if (or (fx< (len svc-secret) 32) (equal svc-secret nonce))
       (res/Err "ERR_INVAL: svc-secret requires >= 32 bytes independent of boot-nonce")
       (let* ((me (self))
              (btok (sha256 (cat "AOSBOOT:" svc-secret ":" (str me) ":" nonce ":" uuid16)))
              (p (spawn svc-boot (list nor-mode eb pu usable tier init-ms svc-secret nonce uuid16 btok domains me)))
-             (ack (recv-match
-                    (m :when (and (vecp m) (fx= (len m) 4) (equal (vec-ref m 0) "boot-ack")
-                                  (equal (vec-ref m 1) btok) (equal (vec-ref m 2) p))
-                       (vec-ref m 3))
-                    ((:after (RPC-TIMEOUT-MS)) (res/Err "ERR_TIMEOUT: coordinator boot timed out")))))
+             (ack
+               (recv-match
+                 (m :when
+                   (and (vecp m)
+                     (fx= (len m) 4)
+                     (equal (vec-ref m 0) "boot-ack")
+                     (stringp (vec-ref m 1))
+                     (ct/ct-eq (vec-ref m 1) btok)
+                     (equal (vec-ref m 2) p))
+                   (vec-ref m 3))
+                 ((:after (RPC-TIMEOUT-MS)) (res/Err "ERR_TIMEOUT: coordinator boot timed out")))))
         (if (res/err-p ack) (res/Err (res/err-err ack)) (res/Ok (make-fssvcsupervisor p (res/ok-val ack)))))))
 
   (def os-fs-svc-start-ram ((eb i64) (pu i64) (usable i64) (tier i64) (init-ms i64)
