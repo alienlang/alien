@@ -5,8 +5,8 @@
 ;;;    row of `xav-x64-lower-edges`, a declared non-edge or a data symbol, so a new runtime emission fails here until
 ;;;    the table gains its row; every row callee is a literal the x86-64 backend really emits or compares.
 ;;; 2. The linked-image layout helper accepts a production executable (RW load with BSS).
-;;; 3. The compiler's W13-0 selftest: reserved AIR ops typed and rejected by the backends, reserved clauses rejected by
-;;;    the parser, x86-64 MIR 215..226 named but never encoded, the ABI layout stub equal to today's conventions.
+;;; 3. The compiler's W13 scaffold selftest: AIR typing, fail-closed parsing, x86-64 MIR 215..226 sized, encoded and
+;;;    printed, unassigned MIR ids (an out-of-range id 999, a hole, a negative id) rejected, legacy ABI layouts.
 ;;; 4. The compilers' MIR dumps carry an `(ev 1 ...)` evidence element on every function entry and verify as emitted
 ;;;    (x86-64 `-v2`, AArch64 `-v1`); x86-64 rejects a `-v2` dump without it, AArch64 still accepts a bare `(ev 1)`.
 ;;; 5. `--fp-contract=fast|off` is accepted (byte-identical output) and any other value is rejected.
