@@ -394,6 +394,30 @@
         (check "h6 server stop" (grpc/grpc-server-stop srv))))
     t))
 
+;; Feed a frame a byte at a time, crossing many segment batches without emitting premature messages.
+(def- feed-one-byte ((in gs/GrpcInput) (wire str) (off i64)) -> gs/GrpcFeedRes
+  (let* ((next (fx+ off 1))
+         (end (fx= next (len wire)))
+         (r (gs/grpc-feed-frames in (sub wire off next) 262144 end)))
+    (cond
+      (end r)
+      ((or (not (null (gs/grpcfeedres-err r))) (not (null (gs/grpcfeedres-msgs r))))
+       (error "fragment decoder emitted before the message was complete"))
+      (t (feed-one-byte (gs/grpcfeedres-buf r) wire next)))))
+
+;; Exercise the decoder shared by the server and streaming client with tiny fragments and a split prefix.
+(def- test-fragment-decoder () -> bool !io
+  (let* ((payload (cat (make-string 65536 97) (make-string 65536 98) "end"))
+         (prefix (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte (fxshr (len payload) 16))
+                   (bytes-byte (fxand (fxshr (len payload) 8) 255)) (bytes-byte (fxand (len payload) 255))))
+         (r (feed-one-byte (gs/grpc-input-empty) (cat prefix payload) 0))
+         (tr (gs/grpc-feed-frames (gs/grpc-input-empty) prefix 262144 t)))
+    (check "131K one-byte fragments assemble exactly once"
+      (and (null (gs/grpcfeedres-err r)) (equal (gs/grpcfeedres-msgs r) (list payload))
+           (not (gs/grpc-input-pending-p (gs/grpcfeedres-buf r)))))
+    (check "a parsed prefix without its payload is still incomplete"
+      (let ((e (gs/grpcfeedres-err tr))) (and (not (null e)) (fx= (car e) 13))))))
+
 ;; Build a deterministic repeated ASCII string of length n.
 (def- make-string ((n i64) (ch i64)) -> str
   (make-string-loop (bytes-byte ch) n))
@@ -445,5 +469,6 @@
     (check "health stop" (health/grpc-health-stop h))
     (send audit (AuditStop))
     (test-flow-control-and-codec)
+    (test-fragment-decoder)
     (print "PASS t_w11e_grpc_bidi_health: h2c+tls13 bidi+client-stream+interceptors+deadline+rst+max-recv+health+crash-isolation+h6-2mib+h7-o1-queue")
     0))

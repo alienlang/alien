@@ -254,7 +254,10 @@
   (let ((p (test-plan 5 2 nil nil)))
     ;; Plaintext connect, reset, 429/502/503/504 retry for idempotent methods.
     (chk "get-connect-retries" (match (cc/client-retry-next p "GET" (cc/HopErrConnect) 0 0 3000) ((cc/RetryAfter _) t) (_ nil)))
-    (chk "put-reset-retries" (match (cc/client-retry-next p "PUT" (cc/HopErrReset) 0 0 3000) ((cc/RetryAfter _) t) (_ nil)))
+    (chk "put-reset-before-response-retries"
+      (match (cc/client-retry-next p "PUT" (cc/HopErrReset0) 0 0 3000) ((cc/RetryAfter _) t) (_ nil)))
+    (chk "put-reset-during-response-never-retries"
+      (match (cc/client-retry-next p "PUT" (cc/HopErrReset) 0 0 3000) ((cc/RetryStop (cc/ClientErrNetwork)) t) (_ nil)))
     (chk "del-503-retries" (match (cc/client-retry-next p "DELETE" (cc/HopStatus 503 nil) 1 0 3000) ((cc/RetryAfter _) t) (_ nil)))
     ;; Retry-After honored and capped; stops if delay crosses remaining deadline.
     (chk "ra-override"
