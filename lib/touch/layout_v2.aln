@@ -1,0 +1,583 @@
+;;; lib/touch/layout_v2.aln -- Production Layout Engine v2 (Pure Alien Mirror).
+;;;   1. O(log N) Fenwick Variable-Height LazyList + Scroll-Anchor Stability
+;;;   2. Multi-Line Flexbox Wrapping (NOWRAP / WRAP / WRAP_REVERSE + align-content + justify-content)
+;;;   3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring
+;;; 100% pure (--caps none), --strict-types, 0 !dyn, bit-exact with ext/touch/core/am_layout_v2.c.
+
+(module touch.layout_v2
+  (import touch.proto_ids :as p)
+  (export AM-WRAP-NOWRAP AM-WRAP-WRAP AM-WRAP-WRAP-REVERSE
+          AM-ALIGN-CONTENT-START AM-ALIGN-CONTENT-END AM-ALIGN-CONTENT-CENTER
+          AM-ALIGN-CONTENT-STRETCH AM-ALIGN-CONTENT-SPACE-BETWEEN AM-ALIGN-CONTENT-SPACE-AROUND
+          AM-JUSTIFY-START AM-JUSTIFY-END AM-JUSTIFY-CENTER
+          AM-JUSTIFY-SPACE-BETWEEN AM-JUSTIFY-SPACE-AROUND AM-JUSTIFY-SPACE-EVENLY
+          AM-DIR-LTR AM-DIR-RTL
+          VarList make-varlist varlist-p varlist-heights varlist-bit varlist-count
+          VarListWindow make-varlistwindow varlistwindow-p
+          varlistwindow-first-idx varlistwindow-end-idx varlistwindow-window-origin-y-q4
+          varlistwindow-content-h-q4 varlistwindow-max-scroll-q4 varlistwindow-clamped-scroll-q4
+          FlexWrapItem make-flexwrapitem flexwrapitem-p
+          flexwrapitem-main-base flexwrapitem-main-min flexwrapitem-main-max
+          flexwrapitem-cross-size flexwrapitem-grow flexwrapitem-shrink
+          FlexWrapCfg make-flexwrapcfg flexwrapcfg-p
+          flexwrapcfg-container-w flexwrapcfg-container-h flexwrapcfg-main-gap flexwrapcfg-cross-gap
+          flexwrapcfg-is-column flexwrapcfg-wrap-mode flexwrapcfg-justify-content flexwrapcfg-align-content
+          FlexWrapRect make-flexwraprect flexwraprect-p
+          flexwraprect-x flexwraprect-y flexwraprect-w flexwraprect-h flexwraprect-line-idx
+          FlexWrapResult make-flexwrapresult flexwrapresult-p
+          flexwrapresult-rects flexwrapresult-content-w flexwrapresult-content-h flexwrapresult-line-count
+          PhysicalInsets make-physicalinsets physicalinsets-p
+          physicalinsets-left physicalinsets-right physicalinsets-top physicalinsets-bottom
+          LayoutRect make-layoutrect layoutrect-p
+          layoutrect-x layoutrect-y layoutrect-w layoutrect-h
+          varlist-clamp-height varlist-build varlist-set-height varlist-prefix
+          varlist-total-height varlist-find-offset varlist-window varlist-anchor-scroll
+          flex-wrap-layout
+          insets-logical->physical layout-mirror-rtl-x layout-mirror-rtl)
+
+  (def AM-WRAP-NOWRAP () -> i64 0)
+  (def AM-WRAP-WRAP () -> i64 1)
+  (def AM-WRAP-WRAP-REVERSE () -> i64 2)
+
+  (def AM-ALIGN-CONTENT-START () -> i64 0)
+  (def AM-ALIGN-CONTENT-CENTER () -> i64 1)
+  (def AM-ALIGN-CONTENT-END () -> i64 2)
+  (def AM-ALIGN-CONTENT-STRETCH () -> i64 3)
+  (def AM-ALIGN-CONTENT-SPACE-BETWEEN () -> i64 4)
+  (def AM-ALIGN-CONTENT-SPACE-AROUND () -> i64 5)
+
+  (def AM-JUSTIFY-START () -> i64 0)
+  (def AM-JUSTIFY-CENTER () -> i64 1)
+  (def AM-JUSTIFY-END () -> i64 2)
+  (def AM-JUSTIFY-SPACE-BETWEEN () -> i64 3)
+  (def AM-JUSTIFY-SPACE-AROUND () -> i64 4)
+  (def AM-JUSTIFY-SPACE-EVENLY () -> i64 5)
+
+  (def AM-DIR-LTR () -> i64 0)
+  (def AM-DIR-RTL () -> i64 1)
+
+  (struct VarList (heights i64-vec) (bit i64-vec) (count i64))
+
+  (struct VarListWindow
+    (first-idx i64)
+    (end-idx i64)
+    (window-origin-y-q4 i64)
+    (content-h-q4 i64)
+    (max-scroll-q4 i64)
+    (clamped-scroll-q4 i64))
+
+  (struct FlexWrapItem
+    (main-base i64)
+    (main-min i64)
+    (main-max i64)
+    (cross-size i64)
+    (grow i64)
+    (shrink i64))
+
+  (struct FlexWrapCfg
+    (container-w i64)
+    (container-h i64)
+    (main-gap i64)
+    (cross-gap i64)
+    (is-column bool)
+    (wrap-mode i64)
+    (justify-content i64)
+    (align-content i64))
+
+  (struct FlexWrapRect (x i64) (y i64) (w i64) (h i64) (line-idx i64))
+
+  (struct FlexWrapResult
+    (rects (list FlexWrapRect))
+    (content-w i64)
+    (content-h i64)
+    (line-count i64))
+
+  (struct PhysicalInsets (left i64) (right i64) (top i64) (bottom i64))
+  (struct LayoutRect (x i64) (y i64) (w i64) (h i64))
+
+  (def- max2 ((a i64) (b i64)) -> i64 (if (> a b) a b))
+  (def- min2 ((a i64) (b i64)) -> i64 (if (< a b) a b))
+  (def- abs-i64 ((x i64)) -> i64 (if (< x 0) (- 0 x) x))
+  (def- lowbit ((i i64)) -> i64 (fxand i (- 0 i)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. O(log N) Fenwick Variable-Height LazyList + Scroll-Anchor
+  ;; ---------------------------------------------------------------------------
+
+  (def varlist-clamp-height ((h-q4 i64)) -> i64
+    (p/am-clamp-i64 h-q4 (p/AM-LAZY-ITEM-H-MIN) (p/AM-LAZY-ITEM-H-MAX)))
+
+  (def- vl-fill-h ((hs (list i64)) (i i64) (hvec !i64-vec)) -> !i64-vec
+    (if (null hs)
+      hvec
+      (vl-fill-h (cdr hs) (+ i 1) (i64-vec-set hvec i (varlist-clamp-height (car hs))))))
+
+  (def- vl-fill-b ((hs (list i64)) (i i64) (bvec !i64-vec)) -> !i64-vec
+    (if (null hs)
+      bvec
+      (vl-fill-b (cdr hs) (+ i 1) (i64-vec-set bvec (+ i 1) (varlist-clamp-height (car hs))))))
+
+  (def- vl-build-bit ((bvec !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (> i n)
+      bvec
+      (let ((parent (+ i (lowbit i))))
+        (if (<= parent n)
+          (let ((nv (+ (i64-vec-ref bvec parent) (i64-vec-ref bvec i))))
+            (vl-build-bit (i64-vec-set bvec parent nv) (+ i 1) n))
+          (vl-build-bit bvec (+ i 1) n)))))
+
+  (def varlist-build ((heights (list i64))) -> VarList
+    (let* ((n (len heights))
+           ((hv !i64-vec) (vl-fill-h heights 0 (i64-vec-make n 0)))
+           ((bv0 !i64-vec) (vl-fill-b heights 0 (i64-vec-make (+ n 1) 0)))
+           ((bv !i64-vec) (vl-build-bit bv0 1 n)))
+      (make-varlist hv bv n)))
+
+  (def- vl-bit-add ((bvec !i64-vec) (i i64) (n i64) (delta i64)) -> !i64-vec
+    (if (> i n)
+      bvec
+      (let ((nv (+ (i64-vec-ref bvec i) delta)))
+        (vl-bit-add (i64-vec-set bvec i nv) (+ i (lowbit i)) n delta))))
+
+  (def- copy-i64-vec ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (>= i n)
+      dst
+      (copy-i64-vec src (i64-vec-set dst i (i64-vec-ref src i)) (+ i 1) n)))
+
+  (def varlist-set-height ((vl VarList) (idx i64) (new-h-q4 i64)) -> VarList
+    (let ((n (varlist-count vl)))
+      (if (or (< idx 0) (>= idx n))
+        vl
+        (let* ((clamped (varlist-clamp-height new-h-q4))
+               (old-h (i64-vec-ref (varlist-heights vl) idx))
+               (delta (- clamped old-h)))
+          (if (= delta 0)
+            vl
+            (let* (((hv !i64-vec) (copy-i64-vec (varlist-heights vl) (i64-vec-make n 0) 0 n))
+                   ((hv1 !i64-vec) (i64-vec-set hv idx clamped))
+                   ((bv !i64-vec) (copy-i64-vec (varlist-bit vl) (i64-vec-make (+ n 1) 0) 0 (+ n 1)))
+                   ((bv1 !i64-vec) (vl-bit-add bv (+ idx 1) n delta)))
+              (make-varlist hv1 bv1 n)))))))
+
+  (def- vl-prefix-loop ((bit i64-vec) (i i64) (acc i64)) -> i64
+    (if (<= i 0)
+      acc
+      (vl-prefix-loop bit (- i (lowbit i)) (+ acc (i64-vec-ref bit i)))))
+
+  (def varlist-prefix ((vl VarList) (k i64)) -> i64
+    (let ((n (varlist-count vl)))
+      (if (or (<= n 0) (<= k 0))
+        0
+        (vl-prefix-loop (varlist-bit vl) (min2 k n) 0))))
+
+  (def varlist-total-height ((vl VarList)) -> i64
+    (varlist-prefix vl (varlist-count vl)))
+
+  (def- highest-pow2 ((step i64) (n i64)) -> i64
+    (let ((nxt (* step 2)))
+      (if (<= nxt n) (highest-pow2 nxt n) step)))
+
+  (def- vl-find-loop ((bit i64-vec) (n i64) (y-q4 i64) (step i64) (pos i64) (acc i64)) -> i64
+    (if (<= step 0)
+      pos
+      (let ((nxt (+ pos step)))
+        (if (and (<= nxt n) (<= (+ acc (i64-vec-ref bit nxt)) y-q4))
+          (vl-find-loop bit n y-q4 (/ step 2) nxt (+ acc (i64-vec-ref bit nxt)))
+          (vl-find-loop bit n y-q4 (/ step 2) pos acc)))))
+
+  (def varlist-find-offset ((vl VarList) (y-q4 i64)) -> i64
+    (let ((n (varlist-count vl)))
+      (if (or (<= n 0) (<= y-q4 0))
+        0
+        (vl-find-loop (varlist-bit vl) n y-q4 (highest-pow2 1 n) 0 0))))
+
+  (def varlist-window ((vl VarList) (scroll-y-q4 i64) (viewport-h-q4 i64) (overscan i64)) -> VarListWindow
+    (let* ((ov (p/am-clamp-i64 overscan 0 (p/AM-LAZY-OVERSCAN-MAX)))
+           (vp (max2 0 viewport-h-q4))
+           (n (varlist-count vl))
+           (total (varlist-total-height vl))
+           (max-scroll (max2 0 (- total vp)))
+           (clamped-scroll (p/am-clamp-i64 scroll-y-q4 0 max-scroll)))
+      (if (or (<= n 0) (= vp 0))
+        (make-varlistwindow 0 0 0 total max-scroll clamped-scroll)
+        (let* ((vf0 (varlist-find-offset vl clamped-scroll))
+               (vis-first (if (>= vf0 n) (- n 1) vf0))
+               (bottom-y (+ clamped-scroll vp))
+               (vis-last (varlist-find-offset vl bottom-y))
+               (ve0 (if (and (< vis-last n) (< (varlist-prefix vl vis-last) bottom-y))
+                      (+ vis-last 1)
+                      vis-last))
+               (vis-end (min2 n (if (<= ve0 vis-first) (+ vis-first 1) ve0)))
+               (first (if (> vis-first ov) (- vis-first ov) 0))
+               (end0 (if (> (- n vis-end) ov) (+ vis-end ov) n))
+               (end (if (> (- end0 first) (p/AM-MAX-LAZY-ROWS))
+                      (+ first (p/AM-MAX-LAZY-ROWS))
+                      end0)))
+          (make-varlistwindow first end (varlist-prefix vl first) total max-scroll clamped-scroll)))))
+
+  (def varlist-anchor-scroll ((old-scroll-q4 i64) (anchor-old-y-q4 i64) (anchor-new-y-q4 i64)
+                              (total-h-q4 i64) (viewport-h-q4 i64)) -> i64
+    (let* ((vp (max2 0 viewport-h-q4))
+           (max-scroll (max2 0 (- total-h-q4 vp)))
+           (shifted (+ old-scroll-q4 (- anchor-new-y-q4 anchor-old-y-q4))))
+      (p/am-clamp-i64 shifted 0 max-scroll)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Multi-Line Flexbox Wrapping (matching ext/touch/core/am_layout_v2.c)
+  ;; ---------------------------------------------------------------------------
+
+  (def- item-hyp ((it FlexWrapItem)) -> i64
+    (let* ((mn (flexwrapitem-main-min it))
+           (mx (max2 mn (flexwrapitem-main-max it))))
+      (max2 0 (p/am-clamp-i64 (flexwrapitem-main-base it) mn mx))))
+
+  (def- item-cross ((it FlexWrapItem)) -> i64
+    (max2 0 (flexwrapitem-cross-size it)))
+
+  (struct LineSpec (start i64) (length i64) (cross i64))
+
+  (def- max-cross-all ((its (list FlexWrapItem)) (acc i64)) -> i64
+    (if (null its)
+      acc
+      (max-cross-all (cdr its) (max2 acc (item-cross (car its))))))
+
+  (def- pack-lines-loop ((its (list FlexWrapItem)) (idx i64) (c-main i64) (main-gap i64)
+                         (cur-start i64) (cur-len i64) (cur-main i64) (cur-cross i64)
+                         (acc (list LineSpec))) -> (list LineSpec)
+    (if (null its)
+      (reverse (if (> cur-len 0) (cons (make-linespec cur-start cur-len cur-cross) acc) acc))
+      (let* ((it (car its))
+             (hyp (item-hyp it))
+             (cs (item-cross it))
+             (add (if (> cur-len 0) (+ main-gap hyp) hyp)))
+        (if (and (> cur-len 0) (> (+ cur-main add) c-main))
+          (pack-lines-loop (cdr its) (+ idx 1) c-main main-gap idx 1 hyp cs
+                           (cons (make-linespec cur-start cur-len cur-cross) acc))
+          (pack-lines-loop (cdr its) (+ idx 1) c-main main-gap
+                           cur-start (+ cur-len 1) (+ cur-main add) (max2 cur-cross cs) acc)))))
+
+  (def- partition-lines ((its (list FlexWrapItem)) (c-main i64) (main-gap i64) (wrap-mode i64)) -> (list LineSpec)
+    (cond
+      ((null its) nil)
+      ((= wrap-mode 0)
+       (list (make-linespec 0 (len its) (max-cross-all its 0))))
+      (t (pack-lines-loop its 0 c-main main-gap 0 0 0 0 nil))))
+
+  (def- sum-line-cross ((ls (list LineSpec)) (acc i64)) -> i64
+    (if (null ls) acc (sum-line-cross (cdr ls) (+ acc (linespec-cross (car ls))))))
+
+  (def- stretch-lines ((ls (list LineSpec)) (idx i64) (extra i64) (rem i64) (acc (list LineSpec))) -> (list LineSpec)
+    (if (null ls)
+      (reverse acc)
+      (let* ((sp (car ls))
+             (add (+ extra (if (< idx rem) 1 0))))
+        (stretch-lines (cdr ls) (+ idx 1) extra rem
+                       (cons (make-linespec (linespec-start sp) (linespec-length sp) (+ (linespec-cross sp) add))
+                             acc)))))
+
+  (def- compute-justify ((mode i64) (free-sp i64) (cnt i64) (base-gap i64)) -> (pair i64 i64)
+    (cond
+      ((or (<= free-sp 0) (<= cnt 0)) (cons 0 base-gap))
+      ((= mode 1) (cons (/ free-sp 2) base-gap))
+      ((= mode 2) (cons free-sp base-gap))
+      ((= mode 3) (if (> cnt 1) (cons 0 (+ base-gap (/ free-sp (- cnt 1)))) (cons 0 base-gap)))
+      ((= mode 4) (let ((slot (/ free-sp cnt))) (cons (/ slot 2) (+ base-gap slot))))
+      ((= mode 5) (let ((slot (/ free-sp (+ cnt 1)))) (cons slot (+ base-gap slot))))
+      (t (cons 0 base-gap))))
+
+  ;; Single-line integer flex resolver matching am_flex_resolve bit-for-bit.
+  ;; Packed !i64-vec stride 8 per item: [base min max grow shrink frozen size in_e] + 4 scratch slots.
+  (def- lf-fill ((its (list FlexWrapItem)) (i i64) (n i64) (fv !i64-vec) (hyp i64)) -> !i64-vec
+    (if (null its)
+      (i64-vec-set fv (+ (* n 8) 1) hyp)
+      (let* ((it (car its))
+             (off (* i 8))
+             (mn (flexwrapitem-main-min it))
+             (mx (max2 mn (flexwrapitem-main-max it)))
+             (base (flexwrapitem-main-base it))
+             (cl (p/am-clamp-i64 base mn mx))
+             ((v1 !i64-vec) (i64-vec-set fv off base))
+             ((v2 !i64-vec) (i64-vec-set v1 (+ off 1) mn))
+             ((v3 !i64-vec) (i64-vec-set v2 (+ off 2) mx))
+             ((v4 !i64-vec) (i64-vec-set v3 (+ off 3) (flexwrapitem-grow it)))
+             ((v5 !i64-vec) (i64-vec-set v4 (+ off 4) (flexwrapitem-shrink it)))
+             ((v6 !i64-vec) (i64-vec-set v5 (+ off 6) cl)))
+        (lf-fill (cdr its) (+ i 1) n v6 (+ hyp cl)))))
+
+  (def- lf-init-freeze ((fv !i64-vec) (i i64) (n i64) (free0 i64) (uc i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (+ (* n 8) 2) uc)
+      (let* ((off (* i 8))
+             (mn (i64-vec-ref fv (+ off 1)))
+             (mx (i64-vec-ref fv (+ off 2)))
+             (gr (i64-vec-ref fv (+ off 3)))
+             (sh (i64-vec-ref fv (+ off 4)))
+             (frz (or (= free0 0) (and (> free0 0) (= gr 0)) (and (< free0 0) (= sh 0)) (= mn mx))))
+        (if frz
+          (lf-init-freeze (i64-vec-set fv (+ off 5) 1) (+ i 1) n free0 uc)
+          (lf-init-freeze fv (+ i 1) n free0 (+ uc 1))))))
+
+  (def- lf-rem-and-w ((fv !i64-vec) (i i64) (n i64) (sf i64) (su i64)) -> !i64-vec
+    (if (>= i n)
+      (let* (((v1 !i64-vec) (i64-vec-set fv (* n 8) sf)))
+        (i64-vec-set v1 (+ (* n 8) 1) su))
+      (let* ((off (* i 8))
+             (frz (i64-vec-ref fv (+ off 5)))
+             (sz (i64-vec-ref fv (+ off 6)))
+             (base (i64-vec-ref fv off)))
+        (if (= frz 1)
+          (lf-rem-and-w fv (+ i 1) n (+ sf sz) su)
+          (lf-rem-and-w fv (+ i 1) n sf (+ su base))))))
+
+  (def- lf-sum-w ((fv !i64-vec) (i i64) (n i64) (pos bool) (acc i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (+ (* n 8) 2) acc)
+      (let* ((off (* i 8))
+             (frz (i64-vec-ref fv (+ off 5)))
+             (gr (i64-vec-ref fv (+ off 3)))
+             (sh (i64-vec-ref fv (+ off 4)))
+             (base (i64-vec-ref fv off)))
+        (if (= frz 1)
+          (lf-sum-w fv (+ i 1) n pos acc)
+          (lf-sum-w fv (+ i 1) n pos (+ acc (if pos gr (* sh base))))))))
+
+  (def- lf-freeze-rest ((fv !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (>= i n)
+      fv
+      (let* ((off (* i 8))
+             (frz (i64-vec-ref fv (+ off 5)))
+             (cl (p/am-clamp-i64 (i64-vec-ref fv off) (i64-vec-ref fv (+ off 1)) (i64-vec-ref fv (+ off 2)))))
+        (if (= frz 1)
+          (lf-freeze-rest fv (+ i 1) n)
+          (let* (((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 6) cl)))
+            (lf-freeze-rest v2 (+ i 1) n))))))
+
+  (def- lf-eval ((fv !i64-vec) (i i64) (n i64) (pos bool) (mag i64) (sum-w i64) (viol i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (* n 8) viol)
+      (let ((off (* i 8)))
+        (if (= (i64-vec-ref fv (+ off 5)) 1)
+          (lf-eval fv (+ i 1) n pos mag sum-w viol)
+          (let* ((base (i64-vec-ref fv off))
+                 (mn (i64-vec-ref fv (+ off 1)))
+                 (mx (i64-vec-ref fv (+ off 2)))
+                 (wi (if pos (i64-vec-ref fv (+ off 3)) (* (i64-vec-ref fv (+ off 4)) base)))
+                 (delta (/ (* mag wi) sum-w))
+                 (target (if pos (+ base delta) (- base delta)))
+                 (cl (p/am-clamp-i64 target mn mx))
+                 ((v1 !i64-vec) (i64-vec-set fv (+ off 6) cl))
+                 ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) target)))
+            (lf-eval v2 (+ i 1) n pos mag sum-w (+ viol (- cl target))))))))
+
+  (def- lf-apply ((fv !i64-vec) (i i64) (n i64) (viol i64) (pos bool) (uc i64) (he i64)) -> !i64-vec
+    (if (>= i n)
+      (let* (((v1 !i64-vec) (i64-vec-set fv (+ (* n 8) 2) uc)))
+        (i64-vec-set v1 (+ (* n 8) 3) he))
+      (let* ((off (* i 8))
+             (frz (i64-vec-ref fv (+ off 5))))
+        (if (= frz 1)
+          (lf-apply fv (+ i 1) n viol pos uc he)
+          (let* ((cl (i64-vec-ref fv (+ off 6)))
+                 (target (i64-vec-ref fv (+ off 7)))
+                 (mn (i64-vec-ref fv (+ off 1)))
+                 (mx (i64-vec-ref fv (+ off 2))))
+            (cond
+              ((= viol 0)
+               (let* ((slack (if pos (< cl mx) (> cl mn)))
+                      ((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                      ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) (if slack 1 0))))
+                 (lf-apply v2 (+ i 1) n viol pos uc (if slack 1 he))))
+              ((or (and (> viol 0) (> cl target)) (and (< viol 0) (< cl target)))
+               (let* (((v1 !i64-vec) (i64-vec-set fv (+ off 5) 1))
+                      ((v2 !i64-vec) (i64-vec-set v1 (+ off 7) 0)))
+                 (lf-apply v2 (+ i 1) n viol pos uc he)))
+              (t (lf-apply (i64-vec-set fv (+ off 7) 0) (+ i 1) n viol pos (+ uc 1) he))))))))
+
+  (def- lf-loop ((fv !i64-vec) (n i64) (inner i64) (gaps i64) (iters i64)) -> !i64-vec
+    (let ((uc (i64-vec-ref fv (+ (* n 8) 2))))
+      (if (or (<= uc 0) (<= iters 0))
+        fv
+        (let* (((v0 !i64-vec) (lf-rem-and-w fv 0 n 0 0))
+               (sb (* n 8))
+               (rem (- inner (+ gaps (i64-vec-ref v0 sb) (i64-vec-ref v0 (+ sb 1)))))
+               (pos (> rem 0)))
+          (if (= rem 0)
+            (lf-freeze-rest v0 0 n)
+            (let* (((v0b !i64-vec) (lf-sum-w v0 0 n pos 0))
+                   (sw (i64-vec-ref v0b (+ sb 2))))
+              (if (= sw 0)
+                (lf-freeze-rest v0b 0 n)
+                (let* (((v1 !i64-vec) (lf-eval v0b 0 n pos (abs-i64 rem) sw 0))
+                       (viol (i64-vec-ref v1 sb))
+                       ((v2 !i64-vec) (lf-apply v1 0 n viol pos 0 0)))
+                  (if (= viol 0)
+                    v2
+                    (lf-loop v2 n inner gaps (- iters 1)))))))))))
+
+  (def- lf-rem-pass ((fv !i64-vec) (i i64) (n i64) (rem i64) (chg i64)) -> !i64-vec
+    (if (or (>= i n) (= rem 0))
+      (let* (((v1 !i64-vec) (i64-vec-set fv (* n 8) rem)))
+        (i64-vec-set v1 (+ (* n 8) 1) chg))
+      (let* ((off (* i 8))
+             (ine (i64-vec-ref fv (+ off 7)))
+             (sz (i64-vec-ref fv (+ off 6)))
+             (mn (i64-vec-ref fv (+ off 1)))
+             (mx (i64-vec-ref fv (+ off 2))))
+        (cond
+          ((= ine 0) (lf-rem-pass fv (+ i 1) n rem chg))
+          ((and (> rem 0) (< sz mx))
+           (lf-rem-pass (i64-vec-set fv (+ off 6) (+ sz 1)) (+ i 1) n (- rem 1) 1))
+          ((and (< rem 0) (> sz mn))
+           (lf-rem-pass (i64-vec-set fv (+ off 6) (- sz 1)) (+ i 1) n (+ rem 1) 1))
+          (t (lf-rem-pass fv (+ i 1) n rem chg))))))
+
+  (def- lf-rem-loop ((fv !i64-vec) (n i64) (rem i64)) -> !i64-vec
+    (if (= rem 0)
+      fv
+      (let* (((v1 !i64-vec) (lf-rem-pass fv 0 n rem 0))
+             (nr (i64-vec-ref v1 (* n 8)))
+             (chg (i64-vec-ref v1 (+ (* n 8) 1))))
+        (if (or (= nr 0) (= chg 0)) v1 (lf-rem-loop v1 n nr)))))
+
+  (def- lf-sum-sizes-mut ((fv !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec
+    (if (>= i n)
+      (i64-vec-set fv (* n 8) acc)
+      (let ((sz (i64-vec-ref fv (+ (* i 8) 6))))
+        (lf-sum-sizes-mut fv (+ i 1) n (+ acc sz)))))
+
+  (def- lf-sum-sizes ((fv i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (>= i n) acc (lf-sum-sizes fv (+ i 1) n (+ acc (i64-vec-ref fv (+ (* i 8) 6))))))
+
+  (def- solve-line-flex ((its (list FlexWrapItem)) (c-main i64) (line-gaps i64)) -> i64-vec
+    (let* ((n (len its))
+           ((v0 !i64-vec) (lf-fill its 0 n (i64-vec-make (+ (* n 8) 4) 0) 0))
+           (hyp (i64-vec-ref v0 (+ (* n 8) 1)))
+           (free0 (- c-main (+ hyp line-gaps)))
+           ((v1 !i64-vec) (lf-init-freeze v0 0 n free0 0))
+           ((v2 !i64-vec) (lf-loop v1 n c-main line-gaps n)))
+      (if (= (i64-vec-ref v2 (+ (* n 8) 3)) 0)
+        v2
+        (let* (((v2s !i64-vec) (lf-sum-sizes-mut v2 0 n 0))
+               (rem (- c-main (+ line-gaps (i64-vec-ref v2s (* n 8)))))
+               ((v3 !i64-vec) (lf-rem-loop v2s n rem)))
+          v3))))
+
+  (def- list-drop ((xs (list FlexWrapItem)) (k i64)) -> (list FlexWrapItem)
+    (if (or (<= k 0) (null xs)) xs (list-drop (cdr xs) (- k 1))))
+
+  (def- list-take ((xs (list FlexWrapItem)) (k i64) (acc (list FlexWrapItem))) -> (list FlexWrapItem)
+    (if (or (<= k 0) (null xs)) (reverse acc) (list-take (cdr xs) (- k 1) (cons (car xs) acc))))
+
+  (def- build-line-cross-pos ((ls (list LineSpec)) (n-lines i64) (wrap-mode i64)
+                              (lead i64) (eff-gap i64) (ord i64) (cursor i64)
+                              (posv !i64-vec)) -> !i64-vec
+    (if (>= ord n-lines)
+      posv
+      (let* ((l (if (= wrap-mode 2) (- (- n-lines 1) ord) ord))
+             (sp (nth l ls))
+             (nxt (+ cursor (linespec-cross sp) (if (< (+ ord 1) n-lines) eff-gap 0))))
+        (build-line-cross-pos ls n-lines wrap-mode lead eff-gap (+ ord 1) nxt
+                              (i64-vec-set posv l cursor)))))
+
+  (def- emit-line-rects ((its (list FlexWrapItem)) (fv i64-vec) (k i64) (ln i64) (line-idx i64)
+                         (is-col bool) (c-pos i64) (c-sz i64) (m-pos i64) (step-gap i64)
+                         (acc (list FlexWrapRect))) -> (list FlexWrapRect)
+    (if (>= k ln)
+      acc
+      (let* ((it (car its))
+             (msz (i64-vec-ref fv (+ (* k 8) 6)))
+             (csz (if (> (flexwrapitem-cross-size it) 0) (flexwrapitem-cross-size it) c-sz))
+             (rc (if is-col
+                   (make-flexwraprect c-pos m-pos csz msz line-idx)
+                   (make-flexwraprect m-pos c-pos msz csz line-idx)))
+             (nm (+ m-pos msz (if (< (+ k 1) ln) step-gap 0))))
+        (emit-line-rects (cdr its) fv (+ k 1) ln line-idx is-col c-pos c-sz nm step-gap (cons rc acc)))))
+
+  (def- layout-lines-loop ((all-its (list FlexWrapItem)) (ls (list LineSpec)) (l i64)
+                           (c-main i64) (main-gap i64) (is-col bool) (justify i64)
+                           (posv i64-vec) (max-used i64) (acc (list FlexWrapRect))) -> (pair (list FlexWrapRect) i64)
+    (if (null ls)
+      (cons (reverse acc) max-used)
+      (let* ((sp (car ls))
+             (st (linespec-start sp))
+             (ln (linespec-length sp))
+             (slice (list-take (list-drop all-its st) ln nil))
+             (line-gaps (if (> ln 1) (* (- ln 1) main-gap) 0))
+             (fv (solve-line-flex slice c-main line-gaps))
+             (sum-m (lf-sum-sizes fv 0 ln 0))
+             (used (+ sum-m line-gaps))
+             (jinfo (compute-justify justify (- c-main used) ln main-gap))
+             (acc1 (emit-line-rects slice fv 0 ln l is-col (i64-vec-ref posv l)
+                                    (linespec-cross sp) (car jinfo) (cdr jinfo) acc)))
+        (layout-lines-loop all-its (cdr ls) (+ l 1) c-main main-gap is-col justify posv
+                           (max2 max-used used) acc1))))
+
+  (def flex-wrap-layout ((cfg FlexWrapCfg) (items (list FlexWrapItem))) -> FlexWrapResult
+    (if (null items)
+      (make-flexwrapresult nil 0 0 0)
+      (let* ((main-gap (max2 0 (flexwrapcfg-main-gap cfg)))
+             (cross-gap (max2 0 (flexwrapcfg-cross-gap cfg)))
+             (is-col (flexwrapcfg-is-column cfg))
+             (c-main (max2 0 (if is-col (flexwrapcfg-container-h cfg) (flexwrapcfg-container-w cfg))))
+             (c-cross (max2 0 (if is-col (flexwrapcfg-container-w cfg) (flexwrapcfg-container-h cfg))))
+             (wrap-mode (flexwrapcfg-wrap-mode cfg))
+             (align-c (flexwrapcfg-align-content cfg))
+             (lines0 (partition-lines items c-main main-gap wrap-mode))
+             (n-lines (len lines0))
+             (tot-cg (if (> n-lines 1) (* (- n-lines 1) cross-gap) 0))
+             (sum-lc0 (sum-line-cross lines0 0))
+             (c-free (- c-cross (+ sum-lc0 tot-cg)))
+             (lines (if (and (> c-free 0) (= align-c 3))
+                      (stretch-lines lines0 0 (/ c-free n-lines) (mod c-free n-lines) nil)
+                      lines0))
+             (sum-lc (if (and (> c-free 0) (= align-c 3)) (+ sum-lc0 c-free) sum-lc0))
+             (c-lead (cond
+                       ((<= c-free 0) 0)
+                       ((= align-c 1) (/ c-free 2))
+                       ((= align-c 2) c-free)
+                       ((= align-c 5) (/ (/ c-free n-lines) 2))
+                       (t 0)))
+             (eff-cg (cond
+                       ((<= c-free 0) cross-gap)
+                       ((and (= align-c 4) (> n-lines 1)) (+ cross-gap (/ c-free (- n-lines 1))))
+                       ((= align-c 5) (+ cross-gap (/ c-free n-lines)))
+                       (t cross-gap)))
+             ((posv0 !i64-vec) (build-line-cross-pos lines n-lines wrap-mode c-lead eff-cg 0 c-lead
+                                                    (i64-vec-make n-lines 0)))
+             (posv posv0)
+             (laid (layout-lines-loop items lines 0 c-main main-gap is-col
+                                      (flexwrapcfg-justify-content cfg) posv 0 nil))
+             (tot-cross (+ sum-lc tot-cg))
+             (max-main (cdr laid)))
+        (make-flexwrapresult (car laid)
+                             (if is-col tot-cross max-main)
+                             (if is-col max-main tot-cross)
+                             n-lines))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring
+  ;; ---------------------------------------------------------------------------
+
+  (def insets-logical->physical ((dir i64) (start-q4 i64) (end-q4 i64)
+                                 (top-q4 i64) (bottom-q4 i64)) -> PhysicalInsets
+    (if (= dir 1)
+      (make-physicalinsets end-q4 start-q4 top-q4 bottom-q4)
+      (make-physicalinsets start-q4 end-q4 top-q4 bottom-q4)))
+
+  (def layout-mirror-rtl-x ((container-w i64) (x i64) (w i64)) -> i64
+    (- (- container-w x) w))
+
+  (def- mirror-rects-loop ((cw i64) (rs (list LayoutRect)) (acc (list LayoutRect))) -> (list LayoutRect)
+    (if (null rs)
+      (reverse acc)
+      (let ((r (car rs)))
+        (mirror-rects-loop cw (cdr rs)
+                           (cons (make-layoutrect (layout-mirror-rtl-x cw (layoutrect-x r) (layoutrect-w r))
+                                                  (layoutrect-y r)
+                                                  (layoutrect-w r)
+                                                  (layoutrect-h r))
+                                 acc)))))
+
+  (def layout-mirror-rtl ((container-w i64) (rects (list LayoutRect))) -> (list LayoutRect)
+    (mirror-rects-loop container-w rects nil)))

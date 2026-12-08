@@ -1,0 +1,167 @@
+/*
+ * ext/touch/core/am_layout_v2.h -- Production Layout Engine v2:
+ *   1. O(log N) Fenwick Variable-Height LazyList + Scroll-Anchor Stability
+ *   2. Multi-Line Flexbox Wrapping (NOWRAP / WRAP / WRAP_REVERSE + align-content + justify-content)
+ *   3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring
+ *
+ * Strictly freestanding C11: 0 malloc, 0 libc, 0 static mutable globals.
+ * Caller owns all buffers; zero impact on AM_SLAB_WIDGET or Wasm32 stack.
+ */
+#ifndef ALIEN_TOUCH_AM_LAYOUT_V2_H
+#define ALIEN_TOUCH_AM_LAYOUT_V2_H
+
+#include "am_runtime.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ========================================================================= */
+/* 1. O(log N) Fenwick Variable-Height LazyList + Scroll-Anchor              */
+/* ========================================================================= */
+
+typedef struct {
+    int32_t *heights;   /* caller-owned array[cap], clamped q4 heights */
+    int64_t *bit;       /* caller-owned 1-indexed Fenwick tree array[cap + 1] */
+    uint32_t cap;       /* max item count */
+    uint32_t count;     /* active item count <= cap */
+} AmVarList;
+
+typedef struct {
+    uint32_t first_idx;
+    uint32_t end_idx;
+    int64_t  window_origin_y_q4;
+    int64_t  content_h_q4;
+    int64_t  max_scroll_q4;
+    int64_t  clamped_scroll_q4;
+} AmVarListWindow;
+
+int32_t am_varlist_clamp_height(int32_t h_q4);
+
+/* Initializes AmVarList in O(N) over caller-owned heights[cap] and bit[cap + 1].
+ * If init_heights is NULL, every item starts at default_h_q4 (clamped). */
+int am_varlist_init(AmVarList *vl, int32_t *heights_buf, int64_t *bit_buf,
+                    uint32_t cap, uint32_t count,
+                    const int32_t *init_heights, int32_t default_h_q4);
+
+/* Updates item idx height in O(log N). Returns AM_OK and writes signed delta to *out_delta if non-NULL. */
+int am_varlist_set_height(AmVarList *vl, uint32_t idx, int32_t new_h_q4, int64_t *out_delta);
+
+/* Prefix sum of heights[0..k) in O(log N). Clamps k to vl->count. */
+int64_t am_varlist_prefix(const AmVarList *vl, uint32_t k);
+
+/* Total content height in O(log N). */
+int64_t am_varlist_total_height(const AmVarList *vl);
+
+/* Fenwick binary-lifting lower bound in O(log N): largest idx in [0, count]
+ * such that prefix(idx) <= y_q4 (returns 0 if y_q4 <= 0, count if y_q4 >= total). */
+uint32_t am_varlist_find_offset(const AmVarList *vl, int64_t y_q4);
+
+/* Computes visible row window [first_idx, end_idx) with overscan clamped to AM_MAX_LAZY_ROWS. */
+int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                      uint32_t overscan, AmVarListWindow *out);
+
+/* Scroll-anchor preservation: keeps anchor item at identical screen offset
+ * (anchor_new_y - new_scroll == anchor_old_y - old_scroll) clamped to [0, max_scroll]. */
+int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4,
+                                 int64_t anchor_new_y_q4, int64_t total_h_q4,
+                                 int64_t viewport_h_q4);
+
+/* ========================================================================= */
+/* 2. Multi-Line Flexbox Wrapping                                            */
+/* ========================================================================= */
+
+typedef enum {
+    AM_WRAP_NOWRAP       = 0,
+    AM_WRAP_WRAP         = 1,
+    AM_WRAP_WRAP_REVERSE = 2
+} AmFlexWrapMode;
+
+typedef enum {
+    AM_ALIGN_CONTENT_START         = 0,
+    AM_ALIGN_CONTENT_CENTER        = 1,
+    AM_ALIGN_CONTENT_END           = 2,
+    AM_ALIGN_CONTENT_STRETCH       = 3,
+    AM_ALIGN_CONTENT_SPACE_BETWEEN = 4,
+    AM_ALIGN_CONTENT_SPACE_AROUND  = 5
+} AmAlignContent;
+
+#define AM_FLEX_WRAP_MAX_ITEMS 256U
+
+typedef struct {
+    int64_t  main_base;
+    int64_t  main_min;
+    int64_t  main_max;
+    int64_t  cross_size;
+    uint32_t grow;
+    uint32_t shrink;
+} AmFlexWrapItem;
+
+typedef struct {
+    int64_t  x;
+    int64_t  y;
+    int64_t  w;
+    int64_t  h;
+    uint32_t line_idx;
+} AmFlexWrapRect;
+
+typedef struct {
+    int64_t  container_w;
+    int64_t  container_h;
+    int64_t  main_gap;
+    int64_t  cross_gap;
+    uint8_t  is_column;       /* 0 = row, 1 = column */
+    uint8_t  wrap_mode;       /* AmFlexWrapMode */
+    uint8_t  justify_content; /* AmJustify from am_protocol.h */
+    uint8_t  align_content;   /* AmAlignContent */
+} AmFlexWrapCfg;
+
+typedef struct {
+    int64_t  content_w;
+    int64_t  content_h;
+    uint32_t line_count;
+} AmFlexWrapResult;
+
+int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
+                        const AmFlexWrapItem *items, uint32_t n,
+                        AmFlexWrapRect *out_rects,
+                        AmFlexWrapResult *out_res,
+                        int64_t *work);
+
+/* ========================================================================= */
+/* 3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring                */
+/* ========================================================================= */
+
+typedef enum {
+    AM_DIR_LTR = 0,
+    AM_DIR_RTL = 1
+} AmLayoutDir;
+
+typedef struct {
+    int64_t left;
+    int64_t right;
+    int64_t top;
+    int64_t bottom;
+} AmPhysicalInsets;
+
+typedef struct {
+    int64_t x;
+    int64_t y;
+    int64_t w;
+    int64_t h;
+} AmLayoutRect;
+
+void am_insets_logical_to_physical(uint8_t dir,
+                                   int64_t start_q4, int64_t end_q4,
+                                   int64_t top_q4, int64_t bottom_q4,
+                                   AmPhysicalInsets *out);
+
+int64_t am_layout_mirror_rtl_x(int64_t container_w, int64_t x, int64_t w);
+
+void am_layout_mirror_rtl(int64_t container_w, AmLayoutRect *rects, uint32_t n);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ALIEN_TOUCH_AM_LAYOUT_V2_H */
