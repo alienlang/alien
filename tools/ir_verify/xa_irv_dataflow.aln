@@ -399,6 +399,69 @@
       (xav-fpm-catch-changed-loop (if (and (pairp p) (not (eq (car p) 'tcb))) (put fpm (fx+ r 16) 'raw) fpm)
         (fx+ r 1)))))
 
+;; Uninitialized stack bytes of a no-heap-regs function (fpm key 40, xav-amir-nhr-us-step): an ascending list of
+;; disjoint, non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+(def xav-fpm-us ((fpm xai-fp-map))
+  (if (fx= (map-len fpm) 0) nil (get-or fpm 40 nil)))
+
+;; `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+(def xav-fpm-us-put ((fpm xai-fp-map) u) -> xai-fp-map
+  (cond
+    ((not (null u)) (put fpm 40 u))
+    ((has fpm 40) (del fpm 40))
+    (t fpm)))
+
+;; The reversed range list `acc` prepended onto `tail`.
+(def- xav-us-revapp (acc tail)
+  (if (null acc) tail (xav-us-revapp (cdr acc) (cons (car acc) tail))))
+
+;; Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+;; below `a`, reversed.
+(def xav-us-add (u (a i64) (b i64) acc)
+  (cond
+    ((fx>= a b) (xav-us-revapp acc u))
+    ((null u) (xav-us-revapp acc (list (cons a b))))
+    ((fx< (cdr (car u)) a) (xav-us-add (cdr u) a b (cons (car u) acc)))
+    ((fx< b (car (car u))) (xav-us-revapp acc (cons (cons a b) u)))
+    (t (xav-us-add (cdr u) (if (fx< (car (car u)) a) (car (car u)) a) (if (fx> (cdr (car u)) b) (cdr (car u)) b)
+         acc))))
+
+;; Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+(def xav-us-sub (u (a i64) (b i64) acc)
+  (cond
+    ((or (null u) (fx>= a b)) (xav-us-revapp acc u))
+    ((fx<= (cdr (car u)) a) (xav-us-sub (cdr u) a b (cons (car u) acc)))
+    ((fx<= b (car (car u))) (xav-us-revapp acc u))
+    (t (let* ((lo (car (car u)))
+              (hi (cdr (car u)))
+              (acc1 (if (fx< lo a) (cons (cons lo a) acc) acc)))
+         (if (fx< b hi)
+           (xav-us-revapp acc1 (cons (cons b hi) (cdr u)))
+           (xav-us-sub (cdr u) a b acc1))))))
+
+;; True when byte range set `u` meets the non-empty byte range `[a, b)`.
+(def xav-us-hit-p (u (a i64) (b i64)) -> bool
+  (fx>= (xav-us-first-hit u a b) 0))
+
+;; Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+(def xav-us-first-hit (u (a i64) (b i64)) -> i64
+  (cond
+    ((or (null u) (fx>= a b) (fx<= b (car (car u)))) -1)
+    ((fx< a (cdr (car u))) (if (fx> (car (car u)) a) (fx- (car (car u)) a) 0))
+    (t (xav-us-first-hit (cdr u) a b))))
+
+;; Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+(def xav-us-drop-below (u (r i64))
+  (cond
+    ((null u) nil)
+    ((fx<= (cdr (car u)) r) (xav-us-drop-below (cdr u) r))
+    ((fx< (car (car u)) r) (cons (cons r (cdr (car u))) (cdr u)))
+    (t u)))
+
+;; Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+(def xav-us-union (u v)
+  (if (null v) u (xav-us-union (xav-us-add u (car (car v)) (cdr (car v)) nil) (cdr v))))
+
 ;; Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 (def- xav-fpm-merge-left ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map)) -> xai-fp-map
   (if (null ks)
@@ -409,6 +472,8 @@
                  ((or (fx= k 36) (fx= k 37) (fx= k 39))
                   (let ((m (fxor va (get-or b k 0))))
                     (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
+                 ((fx= k 40)
+                  (let ((m (xav-us-union va (get-or b k nil)))) (if (equal m va) a (put a k m))))
                  ((and (has b k) (equal va (get b k))) a)
                  ((fx>= k 32) (del a k))
                  ((eq va 'raw) a)
@@ -425,6 +490,7 @@
         (let ((acc1 (cond
                       ((or (fx= k 36) (fx= k 37) (fx= k 39))
                        (let ((vb (get b k))) (if (fx= vb 0) acc (put acc k vb))))
+                      ((fx= k 40) (put acc k (get b k)))
                       ((fx>= k 32) acc)
                       (t (put acc k 'raw)))))
           (xav-fpm-merge-right (cdr ks) orig-a b acc1))))))

@@ -344,6 +344,73 @@
             "R4 violation: no-heap-regs function reads its saved rbp")
            (t "")))))))
 
+;; Pre-step R4 check of a no-heap-regs function: "" unless `ins` (a GPR or XMM load, a lock xadd / xchg / cmpxchg or a
+;; `pop`) reads stack bytes that this frame allocated and has not written since (fpm key 40), which may still hold a
+;; popped save slot, a torn-down frame or a dead callee's frame: a caller's r12, r13 or rbp. The one exemption is the
+;; lane idiom of xav-amir-us-shift-out-p, whose unwritten bytes never reach anything but bits shifted out at once.
+(def- xav-amir-nhr-uninit-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (idx i64)) -> str
+  (let ((u (xav-fpm-us (at st 10))))
+    (if (null u)
+      ""
+      (bind (mkind base disp width) (xav-amir-mem-info ins)
+        (let* ((rsp (at st 0))
+               (be (if (or (fx= mkind 1) (fx= mkind 2) (fx= op 72) (fx= op 73) (fx= op 74))
+                     (xav-fp-base-ea base rsp (xav-flag-pm (at st 2) 1) (at st 10))
+                     nil))
+               (a (cond ((fx= op 19) rsp) ((numberp be) (fx+ be disp)) (t nil))))
+          (cond
+            ((or (null a) (not (xav-us-hit-p u a (fx+ a (if (fx= op 19) 8 width))))) "")
+            ((and (fx= op 2) (xav-amir-us-shift-out-p u a (xav-i1 ins) imap idx)) "")
+            (t "R4 violation: no-heap-regs function reads stack bytes it has not written since allocating them")))))))
+
+;; True when the qword load into GPR `d` at entry_rsp-relative `a` finds unwritten bytes (set `u`) only in the bits the
+;; next instruction, `shl d, s`, shifts out, and xav-amir-flags-dead-p holds after it: the x64 v.extract-mem
+;; integer-lane idiom, whose 8-byte load of a high lane runs past the staged 16-byte vector.
+(def- xav-amir-us-shift-out-p (u (a i64) (d i64) (imap xai-inst-vec) (idx i64)) -> bool
+  (and (fx< (fx+ idx 1) (len imap))
+       (let ((i1 (at imap (fx+ idx 1))))
+         (and (fx= (car i1) 34) (equal (xav-i1 i1) d) (fixnump (xav-i2 i1)) (fx<= (xav-i2 i1) 63)
+              (fx>= (xav-i2 i1) (fx- 64 (fx* 8 (xav-us-first-hit u a (fx+ a 8)))))
+              (xav-amir-flags-dead-p imap (fx+ idx 2) 16)))))
+
+;; True when an instruction from index `i` on (at most `n` of them) rewrites every flag (cmp, test, add, sub, and, or or
+;; xor) before one reads a flag (jcc, adc, sbb, cmov, setcc) or control may leave the straight-line run (a label, jump,
+;; call, ret or syscall), so neither the CF a shift took from an unwritten byte nor the OF and AF a multi-bit shift
+;; leaves undefined reaches any observer.
+(def- xav-amir-flags-dead-p ((imap xai-inst-vec) (i i64) (n i64)) -> bool
+  (if (or (fx>= i (len imap)) (fx<= n 0))
+    nil
+    (let ((op (car (at imap i))))
+      (cond
+        ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 28)) (and (fx>= op 31) (fx<= op 33))) t)
+        ((or (fx= op 0) (and (fx>= op 5) (fx<= op 9)) (fx= op 21) (fx= op 29) (fx= op 30) (fx= op 53) (fx= op 59)
+             (fx= op 60) (fx= op 76) (fx= op 140))
+         nil)
+        (t (xav-amir-flags-dead-p imap (fx+ i 1) (fx- n 1)))))))
+
+;; fpm key 40 of a no-heap-regs function after `ins` (xav-fpm-us; `fpm` and `rsp` before it, `fpm1` its other keys):
+;; `sub rsp` adds the bytes it allocates, a push or a store at a known frame offset (any width, partial and vector stores
+;; included) removes the bytes it writes, and `pop`, `add rsp` and `mov rsp, rbp` drop the bytes they free, so a byte is
+;; readable only once this frame has written it since it was last allocated (xav-amir-nhr-uninit-err).
+(def- xav-amir-nhr-us-step ((ins list) (op i64) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
+                            (fpm xai-fp-map) (fpm1 xai-fp-map)) -> xai-fp-map
+  (let* ((u0 (xav-fpm-us fpm))
+         (k (if (and (or (fx= op 11) (fx= op 12)) (fx= (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fx> (xav-i2 ins) 0))
+              (xav-i2 ins)
+              0))
+         (u1 (cond
+               ((and (fx= op 12) (fx> k 0)) (xav-us-add u0 (fx- rsp k) rsp nil))
+               ((null u0) nil)
+               ((or (fx= op 18) (fx= op 20)) (xav-us-sub u0 (fx- rsp 8) rsp nil))
+               ((fx= op 19) (xav-us-drop-below u0 (fx+ rsp 8)))
+               ((and (fx= op 11) (fx> k 0)) (xav-us-drop-below u0 (fx+ rsp k)))
+               ((and (fx= op 1) (fx= (xav-i1 ins) 4) (fx= (xav-i2 ins) 5)) (xav-us-drop-below u0 -8))
+               ((or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5))
+                (let ((be (xav-fp-base-ea base rsp framed fpm)))
+                  (if (numberp be) (xav-us-sub u0 (fx+ be disp) (fx+ (fx+ be disp) width) nil) u0)))
+               (t u0))))
+    (if (equal u1 (xav-fpm-us fpm1)) fpm1 (xav-fpm-us-put fpm1 u1))))
+
 ;; Second check stage of xav-amir-step-inst: escape, TC-write, code-label and rip-label store/load, root-word and
 ;; r13/r12/rbp write checks, in their original order; `mi-bits`/`disp`/`be` carry stage 1's facts with zero heap alloc.
 (def- xav-amir-step-regs ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (is-jtbl-last bool)
@@ -565,6 +632,7 @@
              (fpm1 (xav-amir-link-taint-fpm
                      (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3)
                      ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
+             (fpm1u (if in-mir-nhr (xav-amir-nhr-us-step ins op mkind base disp width rsp framed fpm fpm1) fpm1))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
                          0
                          (fxor (if (and (fx= (fxand nhr-cs0 1) 0) (not (fx= (fxand nhr-cs3 1) 0))) 4096 0)
@@ -577,18 +645,18 @@
              (cd1 (xav-amir-adr-cd-fast ins prev-ins op mkind base st cd0b fpm amask aux rmask wmask code-lbls)))
         (cond
           ((or (fx= op 18) (fx= op 20) (fx= op 19))
-           (xav-amir-step-push-pop ins prev-ins st fn-name idx meta-ngc l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1 cd1 in-mir-nhr))
+           (xav-amir-step-push-pop ins prev-ins st fn-name idx meta-ngc l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1u cd1 in-mir-nhr))
           ((or (and (fx= op 1) (fx= (xav-i1 ins) 5) (fx= (xav-i2 ins) 4))
                (and (fx= op 1) (fx= (xav-i1 ins) 4) (fx= (xav-i2 ins) 5))
                (and (fx= op 12) (fx= (xav-i1 ins) 4))
                (and (fx= op 11) (fx= (xav-i1 ins) 4)))
-           (xav-amir-step-rsp ins prev-ins st fn-name idx l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1 cd1))
+           (xav-amir-step-rsp ins prev-ins st fn-name idx l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1u cd1))
           ((or (fx= op 9) (fx= op 59))
            (xav-amir-step-call ins prev-ins st fn-name idx meta-ngc rt-tbls l2b code-lbls sw f4 soffs1 am1 b1 aux1))
           (t
            (xav-amir-step-ctl ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx l2b code-lbls rt-tbls
              (fxor wmask (fxor (if is-jtbl-last 65536 0) (if mv-cmov-p 131072 0)))
-             f4 soffs1 am1 b1 aux1 fpm1 cd1 sw)))))))
+             f4 soffs1 am1 b1 aux1 fpm1u cd1 sw)))))))
 
 ;; Transfer for push r (18), push-i (20) and pop r (19): frame-slot, saved-register and prologue checks plus the
 ;; pushed or popped slot's value kind.
@@ -1475,8 +1543,9 @@
 ;; still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
 ;; transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a closure body
 ;; is entered only through its own closure or a self transfer keeping its entry r10 (xav-amir-cfi-env-err), rt_alloc_clo
-;; allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), and a decremented fuel store
-;; has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
+;; allocates at least the captured slots its closure body reads (xav-amir-alloc-clo-err), a decremented fuel store
+;; has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err), and a
+;; no-heap-regs function reads no stack bytes it has not written since allocating them (xav-amir-nhr-uninit-err). "" or why.
 ;; Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
 ;; rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 (def- xav-amir-pre-step-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (lrip list)
@@ -1506,6 +1575,8 @@
     ((and (fx= op 71) (equal (xav-i1 ins) 328) (xav-cfi-has-p (at st 15) 48 (xav-i2 ins))
           (not (equal (xav-amir-fuel-tick-err ins imap idx) "")))
      (cat fn-name "@" (str idx) ": " (xav-amir-fuel-tick-err ins imap idx)))
+    ((not (equal (xav-amir-nhr-uninit-err ins op st imap idx) ""))
+     (cat fn-name "@" (str idx) ": " (xav-amir-nhr-uninit-err ins op st imap idx)))
     (t "")))
 
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
