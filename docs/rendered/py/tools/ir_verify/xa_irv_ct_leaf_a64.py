@@ -254,8 +254,8 @@ def xcl_a64_dpr(w: int):
     else:
         return xcl_a64_dpr2(w, rd, rn, rm)
 
-# Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-# 3-source multiplies.
+# Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+# pointer authentication fails closed), 3-source multiplies.
 def xcl_a64_dpr2(w: int, rd: int, rn: int, rm: int):
     if al_num_eq((w & 1608515584), 448790528):
         o = xcl_ab(w, 10, 6)
@@ -270,7 +270,9 @@ def xcl_a64_dpr2(w: int, rd: int, rn: int, rm: int):
             return xcl_bad(4, "unmodeled 2-source")
     elif al_num_eq((w & 1608515584), 1522532352):
         o = xcl_ab(w, 10, 6)
-        if (o <= 3):
+        if ((not al_num_eq(xcl_ab(w, 16, 5), 0)) or al_num_eq(xcl_ab(w, 29, 1), 1)):
+            return xcl_bad(4, "unmodeled 1-source (pointer authentication)")
+        elif (o <= 3):
             return xcl_a4(xcl_az(rd), xcl_az(rn), "rbit/rev")
         elif (o <= 5):
             return xcl_ins(4, 13, xcl_az(rd), xcl_az(rn), None, -1, "clz/cls")
@@ -479,7 +481,7 @@ def xcl_a64_simd(w: int):
         return xcl_bad(4, ("unmodeled SIMD/FP word 0x" + xcl_hex(w)))
 
 # Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-# saba/uaba and fmla also read the destination.
+# saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 def xcl_a64_3same(w: int, rd: int, rn: int, rm: int):
     o = xcl_ab(w, 11, 5)
     u = xcl_ab(w, 29, 1)
@@ -493,7 +495,8 @@ def xcl_a64_3same(w: int, rd: int, rn: int, rm: int):
     elif ((al_num_eq(o, 3) and al_num_eq(u, 1) and (sz > 0)) or
         al_num_eq(o, 15) or
         al_num_eq(o, 18) or
-        al_num_eq(o, 25)):
+        al_num_eq(o, 25) or
+        (al_num_eq(o, 29) and al_num_eq(u, 0))):
         return xcl_a4([rd], [rd, rn, rm], "simd 3-same acc")
     else:
         return xcl_a4([rd], [rn, rm], "simd 3-same")
@@ -815,7 +818,28 @@ def xcl_unit_cases():
             "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
             None,
             "missing zeroization"
-        ]
+        ],
+        ["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        ["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        ["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", None, "secret left in v0"],
+        ["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", True, ""],
+        [
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        [
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        ["x86-64", "488b07 31c9 660f8500000000 c3", None, "operand-size prefixed"],
+        ["x86-64", "66eb00 c3", None, "operand-size prefixed"],
+        ["x86-64", "66c3", None, "operand-size prefixed"],
+        ["x86-64", "f3c3", True, ""],
+        ["x86-64", "31c9 480f8500000000 c3", True, ""]
     ]
 
 # True when some message of errs contains needle.

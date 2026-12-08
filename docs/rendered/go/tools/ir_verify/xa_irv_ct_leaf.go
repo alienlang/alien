@@ -2305,6 +2305,8 @@ func xclX861b(code string, p0 int64, q int64, end int64, addr int64, pf int64, r
 		} else {
 			return xclIns(n1, 9, []any{(alWrap((b - 88)) | bx)}, nil, nil, -1, "pop")
 		}
+	} else if ((!((pf & 1) == 0)) && (((b >= 112) && (b < 128)) || (b == 195) || (b == 233) || (b == 235))) {
+		return xclBad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
 	} else if ((b >= 112) && (b < 128)) {
 		if (alWrap((q + 1)) >= end) {
 			return xclBad(0, "truncated")
@@ -2420,6 +2422,8 @@ func xclX860f(code string, p0 int64, q int64, end int64, addr int64, pf int64, r
 			return xclIns(n1, 0, []any{0, 1, 2, 3}, []any{0, 1}, nil, -1, "cpuid")
 		} else if ((b == 1) && (alWrap((q + 1)) < end) && (alAt(code, alWrap((q + 1))) == 208)) {
 			return xclIns(alWrap((n1 + 1)), 0, []any{0, 2}, []any{1}, nil, -1, "xgetbv")
+		} else if ((b >= 128) && (b < 144) && (!((pf & 1) == 0))) {
+			return xclBad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
 		} else if ((b >= 128) && (b < 144)) {
 			if (alWrap((q + 5)) > end) {
 				return xclBad(0, "truncated")

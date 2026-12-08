@@ -272,8 +272,8 @@ pub fn xcl_a64_dpr(w: i64) -> Val {
     }
 }
 
-/// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-/// 3-source multiplies.
+/// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+/// pointer authentication fails closed), 3-source multiplies.
 pub fn xcl_a64_dpr2(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
     if ((w & 1608515584) == 448790528) {
         let o = xcl_ab(w, 10, 6);
@@ -289,7 +289,9 @@ pub fn xcl_a64_dpr2(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
         }
     } else if ((w & 1608515584) == 1522532352) {
         let o = xcl_ab(w, 10, 6);
-        if (o <= 3) {
+        if ((!(xcl_ab(w, 16, 5) == 0)) || (xcl_ab(w, 29, 1) == 1)) {
+            xcl_bad(4, "unmodeled 1-source (pointer authentication)")
+        } else if (o <= 3) {
             xcl_a4(xcl_az(rd), xcl_az(rn), "rbit/rev")
         } else if (o <= 5) {
             xcl_ins(4, 13, xcl_az(rd), xcl_az(rn), None, -1, "clz/cls")
@@ -516,7 +518,7 @@ pub fn xcl_a64_simd(w: i64) -> Val {
 }
 
 /// Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-/// saba/uaba and fmla also read the destination.
+/// saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 pub fn xcl_a64_3same(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
     let o = xcl_ab(w, 11, 5);
     let u = xcl_ab(w, 29, 1);
@@ -527,7 +529,11 @@ pub fn xcl_a64_3same(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
         xcl_pub(4, vec![rd], 0, "eor zero")
     } else if ((o == 3) && (u == 0) && (sz == 2) && (rn == rm)) {
         xcl_ins(4, 1, vec![rd], vec![rn], None, -1, "mov")
-    } else if (((o == 3) && (u == 1) && (sz > 0)) || (o == 15) || (o == 18) || (o == 25)) {
+    } else if (((o == 3) && (u == 1) && (sz > 0)) ||
+        (o == 15) ||
+        (o == 18) ||
+        (o == 25) ||
+        ((o == 29) && (u == 0))) {
         xcl_a4(vec![rd], vec![rd, rn, rm], "simd 3-same acc")
     } else {
         xcl_a4(vec![rd], vec![rn, rm], "simd 3-same")
@@ -851,7 +857,28 @@ pub fn xcl_unit_cases() -> Val {
             "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
             None,
             "missing zeroization"
-        ]
+        ],
+        vec!["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        vec!["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        vec!["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", None, "secret left in v0"],
+        vec!["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""],
+        vec![
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        vec![
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        vec!["x86-64", "488b07 31c9 660f8500000000 c3", None, "operand-size prefixed"],
+        vec!["x86-64", "66eb00 c3", None, "operand-size prefixed"],
+        vec!["x86-64", "66c3", None, "operand-size prefixed"],
+        vec!["x86-64", "f3c3", true, ""],
+        vec!["x86-64", "31c9 480f8500000000 c3", true, ""]
     ]
 }
 
