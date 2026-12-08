@@ -1382,7 +1382,8 @@
            (xav-ubnd-eq-p (at s1 11) (at s1 12) (at s2 11) (at s2 12)))))
 
 ;; Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
-;; records this function installed (fpm key 35) MUST match!
+;; records this function installed (fpm key 35) MUST match! The dirty bits (448) and the freed-header flag (32768, set
+;; by `mov rsp, rbp`) join by union.
 (def xav-amir-st-merge ((old xai-amir-st) (new xai-amir-st) (fn-name str) (blk i64)) -> (values bool any)
   (let ((rsp1 (at old 0)) (rsp2 (at new 0))
         (ns1 (at old 1))  (ns2 (at new 1))
@@ -1412,7 +1413,7 @@
        (values nil (cat fn-name " blk#" (str blk) ": MIR no-heap-regs saved-reg state mismatch at merge")))
       (t
        (let* ((struct-fl (fxand fl1 1087))
-              (dirty-fl (fxand (fxor fl1 fl2) 448))
+              (dirty-fl (fxand (fxor fl1 fl2) 33216))
               (pro-fl (fxand (fxand fl1 fl2) 31232))
               (mfl (fxor (fxor struct-fl (fxor dirty-fl pro-fl))
                          (fxshl (if (fx> (xav-hi fl1) (xav-hi fl2)) (xav-hi fl1) (xav-hi fl2)) 16)))
