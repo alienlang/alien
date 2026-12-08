@@ -240,6 +240,10 @@
   (def- status-interim-p ((status i64)) -> bool
     (and (fx>= status 100) (fx< status 200)))
 
+  ;; Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
+  (def- valid-http-status ((status i64)) -> i64
+    (if (and (fx>= status 100) (fx<= status 999)) status 200))
+
   ;; Returns t if any header entry in hdrs specifies Connection containing exact token "close".
   (def- (headers-close-loop k u) ((hdrs (map k u)) (keys (list k))) -> bool
     (if (null keys)
@@ -296,9 +300,10 @@
   ;; requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
   ;; carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
   ;; response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
-  (def- format-http-response-parts ((status i64) (hdrs HttpRespHeaders) (body0 str)
+  (def- format-http-response-parts ((status0 i64) (hdrs HttpRespHeaders) (body0 str)
                                     (keep-alive bool) (head-p bool)) -> str
-    (let* ((no-body (status-no-body-p status))
+    (let* ((status (valid-http-status status0))
+           (no-body (status-no-body-p status))
            (body (if (or head-p no-body) "" body0))
            (status-line (format-status-line status))
            (hlen (len hdrs))
@@ -524,7 +529,7 @@
   ;; without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
   ;; RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
   ;; connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
-  (def (acr-http-stream-start k u) ((rq HttpStreamReq) (status i64) (headers (? (map k u)))) -> HttpStreamHandle (!io !actors)
+  (def (acr-http-stream-start k u) ((rq HttpStreamReq) (status0 i64) (headers (? (map k u)))) -> HttpStreamHandle (!io !actors)
     (match rq
       ((record
          (:fd fd)
@@ -533,7 +538,8 @@
          (:keep-alive req-ka)
          (:write-timeout-ms tmo)
          &open)
-        (let* ((no-body (or (status-no-body-p status) (equal method "HEAD")))
+        (let* ((status (valid-http-status status0))
+               (no-body (or (status-no-body-p status) (equal method "HEAD")))
                (raw (and (not no-body) (equal version "HTTP/1.0")))
                (ka (if (status-interim-p status) nil req-ka))
                (hdrs (if (null headers) (map) headers))
@@ -672,8 +678,9 @@
   ;; non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
   ;; HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
   ;; path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
-  (def (acr-http-send-file k u) ((rq HttpSendFileReq) (status i64) (headers (? (map k u))) (path str)) -> HttpHandlerOut (!io !actors !fs-ro !try)
-    (let* ((st (sys-stat path))
+  (def (acr-http-send-file k u) ((rq HttpSendFileReq) (status0 i64) (headers (? (map k u))) (path str)) -> HttpHandlerOut (!io !actors !fs-ro !try)
+    (let* ((status (valid-http-status status0))
+           (st (sys-stat path))
            (hdrs0 (if (null headers) (map) headers))
            (closes (headers-closes-conn-p hdrs0))
            (hdrs (strip-framing-loop hdrs0 (map-keys hdrs0))))
@@ -801,7 +808,7 @@
            ':keep-alive (and (has res ':keep-alive) (not (null (get res ':keep-alive))))
            ':ok (if (has res ':ok) (not (null (get res ':ok))) t))
       (let* ((s0 (if (has res ':status) (get res ':status) 200))
-             (status (if (fixnump s0) s0 200))
+             (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
              (h0 (if (has res ':headers) (get res ':headers) nil))
              (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
              (b0 (if (has res ':body) (get res ':body) ""))
@@ -809,12 +816,13 @@
         (map ':status status ':headers hdrs ':body body))))
 
   ;; True when a legacy handler's map already is a normalized buffered response: exactly the three fields
-  ;; :status (a fixnum), :headers (a map) and :body (a string), which normalize-handler-map would copy unchanged.
+  ;; :status (a valid 3-digit fixnum), :headers (a map) and :body (a string), which normalize-handler-map copies unchanged.
   (def- (normalized-resp-p v) ((res (map sym v))) -> bool
-    (and (fx= (len res) 3)
-         (fixnump (get res ':status))
-         (mapp (get res ':headers))
-         (stringp (get res ':body))))
+    (let ((st (get res ':status)))
+      (and (fx= (len res) 3)
+           (fixnump st) (fx>= st 100) (fx<= st 999)
+           (mapp (get res ':headers))
+           (stringp (get res ':body)))))
 
   ;; Views a response map that normalized-resp-p accepted as an HttpResp; the parameter check proves the record.
   (def- as-http-resp ((r HttpResp)) -> HttpResp r)
@@ -903,7 +911,7 @@
        (and ka (has resp ':keep-alive) (not (null (get resp ':keep-alive)))))
       (t
        (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
-              (status (if (fixnump s0) s0 200))
+              (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
               (line (cond ((fx= status 200) "HTTP/1.1 200 OK\r\n")
                           ((fx= status 404) "HTTP/1.1 404 Not Found\r\n")
                           (t nil)))
@@ -957,7 +965,7 @@
   (def- (serve-fresh-keep-alive v) ((fd i64) (resp (map sym v)) (head-p bool) (wr-tmo i64) (cache WireCache))
                                    -> (? WireCache) !io
     (let* ((s0 (get resp ':status))
-           (status (if (fixnump s0) s0 200))
+           (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
            (hdrs0 (get resp ':headers))
            (b0 (get resp ':body))
            (body0 (if (stringp b0) b0 ""))
@@ -1431,7 +1439,7 @@
                  ((and (has resp ':streamed) (not (null (get resp ':streamed)))) nil)
                  (t
                   (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
-                         (status (if (fixnump s0) s0 200))
+                         (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
                          (h0 (if (has resp ':headers) (get resp ':headers) nil))
                          (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
                          (b0 (if (has resp ':body) (get resp ':body) ""))
