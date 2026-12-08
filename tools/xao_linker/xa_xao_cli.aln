@@ -3,14 +3,14 @@
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;;; Options vec (12 slots):
+;;; Options vec (14 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-;;; 11:fp-contract ("", "off" or "fast")
+;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 ;; Construct the default CLI options vector expected by xal-parse-cli.
 (def- xal-default-cli-opts () -> vec
-  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil ""))
+  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil ""))
 
-;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
+;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
   (cond
     ((fx< (len opts) 11)
@@ -29,6 +29,24 @@
           (xal-parse-cli rem (put opts 6 t)))
          ((equal flag "--verify-ir")
           (xal-parse-cli rem (put opts 10 t)))
+         ((or (equal flag "-O2") (equal flag "--O2"))
+          (cond
+            ((fx< (len opts) 14)
+             (values nil "Internal error: -O2 requires a 14-slot options vector"))
+            ((equal (at opts 13) "acr-coop")
+             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+            (t (xal-parse-cli rem (put opts 12 t)))))
+         ((equal flag "--acr")
+          (if (fx< (len opts) 14)
+            (values nil "Internal error: --acr requires a 14-slot options vector")
+            (xal-parse-cli rem (if (equal (at opts 13) "acr-coop") opts (put opts 13 "acr")))))
+         ((equal flag "--acr-coop")
+          (cond
+            ((fx< (len opts) 14)
+             (values nil "Internal error: --acr-coop requires a 14-slot options vector"))
+            ((at opts 12)
+             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+            (t (xal-parse-cli rem (put opts 13 "acr-coop")))))
          ((or (equal flag "--fp-contract=fast") (equal flag "--fp-contract=off"))
           (if (fx< (len opts) 12)
             (values nil "Internal error: --fp-contract requires a 12-slot options vector")
@@ -1451,7 +1469,18 @@
          (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))"
         "(def fwd (q) (g q 20 30))"
         "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))")
-      "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)))
+      "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)
+    ;; Module-private defmacro alongside cross-unit sibling import must not fail Phase-1 isolated interface extraction.
+    (xal-st-xif-build comp "private defmacro with cross-unit module import"
+      (list "(module m1 (export f) (def f () -> i64 42))"
+        "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "private defmacro with unqualified cross-unit import"
+      (list "(module m1 (export f) (def f () -> i64 40))"
+        "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)))
 
 ;; Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
 ;; `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and

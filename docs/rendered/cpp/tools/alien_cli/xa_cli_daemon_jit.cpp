@@ -1360,18 +1360,18 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
 /// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 [[nodiscard]] AlVal xac_unsupported_xao_flags_err(XacOpts opts, std::string mode) {
   const auto sec_err = xac_unsupported_sec_flags_err(opts, mode);
   if (!al_is_null(sec_err)) {
     return sec_err;
-  } else if (al_truthy(al_get(opts, "no-typecheck"))) {
-    return al_cat(mode, " does not support --no-typecheck");
-  } else if (al_truthy(al_get(opts, "strict-types"))) {
-    return al_cat(mode, " does not support --strict-types");
-  } else if (al_truthy(al_get(opts, "o2"))) {
-    return al_cat(mode, " does not support -O2");
+  } else if (al_truthy(al_get(opts, "o2")) && al_truthy(xac_a64_target_p(opts))) {
+    return al_cat(mode, " does not support -O2 for aarch64-linux yet");
+  } else if (al_truthy(al_get(opts, "acr")) && al_truthy(xac_a64_target_p(opts))) {
+    return al_cat(mode, " does not support --acr for aarch64-linux yet");
+  } else if (al_truthy(al_get(opts, "acr")) && al_truthy(al_get(opts, "acr-rt-qos"))) {
+    return al_cat(mode, " does not support --acr-rt-qos");
   } else if (al_truthy(al_get(opts, "shake"))) {
     return al_cat(mode, " does not support --shake");
   } else if (al_truthy(al_get(opts, "profile"))) {
