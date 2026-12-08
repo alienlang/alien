@@ -47,7 +47,7 @@ xa_be_wasm_ffi_size(Mc) ->
         false -> 4194304
     end.
 
-%% Maximum linear memory pages (256 MiB ceiling).
+%% Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 xa_be_wasm_max_pages() ->
     4096.
 
@@ -2287,8 +2287,9 @@ xa_be_wasm_thunk_ret(Rvt, Acc) ->
         false -> xa_be_wasm_conv(Rvt, 126, Acc)
     end.
 
-%% The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-%% instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+%% The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+%% instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+%% Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 %% Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 xa_be_wasm_rt_ffi_routines() ->
     [
@@ -2955,7 +2956,7 @@ xa_be_wasm_ffi_pvts(Ps, Acc) ->
     end.
 
 %% Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-%% ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+%% ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 xa_be_wasm_o(Mc, K) ->
     O = maps:get("wo", Mc, nil),
     case (O =:= nil orelse O =:= []) of
@@ -3991,17 +3992,10 @@ xa_be_wasm_compile_mod(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps,
     ImpR = xa_be_wasm_import_types(Imports, Mc5, nil),
     Mc6 = al_cdr(ImpR),
     ImagePages = al_div(MmapBase, 65536),
-    MinPages = begin
-        N = xa_be_wasm_o(Mc6, "min-pages"),
-        case is_number(N) of
-            true -> N;
-            false -> 128
-        end
-    end,
-    InitPages = case (ImagePages > MinPages) of
-        true -> ImagePages;
-        false -> MinPages
-    end,
+    Mplan = xa_be_wasm_mem_plan(ImagePages, Wasi, Mc6),
+    InitPages = al_nth(0, Mplan),
+    MaxPages = al_nth(1, Mplan),
+    ImpMem = al_nth(2, Mplan),
     Nthunk = maps:get("nthunk", Mc6, nil),
     GenNames = xa_be_wasm_rec_names(xa_append_fast(Gens, Helpers), nil),
     Exports0 = al_cons(["memory", 2, 0], xa_be_wasm_exports_for(GenNames, al_wrap((GenBase + 2)), nil)),
@@ -4019,7 +4013,14 @@ xa_be_wasm_compile_mod(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps,
         al_cons(imports, al_nth(1, Types)),
         al_cons(funcs, al_nth(2, Types)),
         [table | [al_wrap((Nthunk + 1)), al_wrap((Nthunk + 1))]],
-        [memory | [InitPages, xa_be_wasm_max_pages()]],
+        al_cons(memory, case al_truthy(ImpMem) of
+            true -> nil;
+            false -> [InitPages, MaxPages]
+        end),
+        al_cons('mem-import', case al_truthy(ImpMem) of
+            true -> ["env", "memory", InitPages, MaxPages];
+            false -> nil
+        end),
         al_cons(tags, case al_truthy(xa_be_wasm_o(Mc6, "no-eh")) of
             true -> nil;
             false -> [xa_be_wasm_void_type(), xa_be_wasm_void_type()]
@@ -4043,10 +4044,7 @@ xa_be_wasm_compile_mod(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps,
                 )
         end)
     ],
-    case (InitPages >= xa_be_wasm_max_pages()) of
-        true -> error("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling");
-        false -> xa_obj_wasm_emit(Spec)
-    end.
+    xa_obj_wasm_emit(Spec).
 
 %% Encoder import entries with interned type indices.
 xa_be_wasm_import_types(Imps, Mc, Acc) ->

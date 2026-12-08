@@ -197,7 +197,7 @@ func xaBeWasmFfiSize(mc any) any {
 	}
 }
 
-// Maximum linear memory pages (256 MiB ceiling).
+// Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 func xaBeWasmMaxPages() any {
 	return 4096
 }
@@ -3548,8 +3548,9 @@ func xaBeWasmThunkRet(rvt any, acc any) any {
 	}
 }
 
-// The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-// instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+// The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+// instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+// Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 // Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 func xaBeWasmRtFfiRoutines() any {
 	return []any{
@@ -4509,7 +4510,7 @@ func xaBeWasmFfiPvts(ps any, acc any) any {
 }
 
 // Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-// ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+// ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 func xaBeWasmO(mc any, k any) any {
 	o := alGet(mc, "wo")
 	if (o == nil) {
@@ -5574,15 +5575,10 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	impR := xaBeWasmImportTypes(imports, mc5, nil)
 	mc6 := alTail(impR)
 	imagePages := alDiv(mmapBase, 65536)
-	minPages := func() any {
-		n := xaBeWasmO(mc6, "min-pages")
-		if numberp(n) {
-			return n
-		} else {
-			return 128
-		}
-	}()
-	initPages := func() any { if (imagePages > minPages) { return imagePages }; return minPages }()
+	mplan := xaBeWasmMemPlan(imagePages, wasi, mc6)
+	initPages := nth(0, mplan)
+	maxPages := nth(1, mplan)
+	impMem := nth(2, mplan)
 	nthunk := alGet(mc6, "nthunk")
 	genNames := xaBeWasmRecNames(xaAppendFast(gens, helpers), nil)
 	exports0 := alCons([]any{"memory", 2, 0}, xaBeWasmExportsFor(genNames, alWrap((genBase + 2)), nil))
@@ -5596,7 +5592,8 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 		alCons(alSym("imports"), nth(1, types)),
 		alCons(alSym("funcs"), nth(2, types)),
 		alCons(alSym("table"), []any{alWrap((nthunk + 1)), alWrap((nthunk + 1))}),
-		alCons(alSym("memory"), []any{initPages, xaBeWasmMaxPages()}),
+		alCons(alSym("memory"), func() any { if alTruthy(impMem) { return nil }; return []any{initPages, maxPages} }()),
+		alCons(alSym("mem-import"), func() any { if alTruthy(impMem) { return []any{"env", "memory", initPages, maxPages} }; return nil }()),
 		alCons(alSym("tags"), func() any { if alTruthy(xaBeWasmO(mc6, "no-eh")) { return nil }; return []any{xaBeWasmVoidType(), xaBeWasmVoidType()} }()),
 		alCons(alSym("globals"), xaBeWasmGlobals(((initPages * 65536) - 4096), ffiBase, ffiLimit, mc6)),
 		alCons(alSym("exports"), exports),
@@ -5605,11 +5602,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 		alCons(alSym("datas"), segs),
 		alCons(alSym("names"), func() any { if alTruthy(xaBeWasmO(mc6, "strip")) { return nil }; return xaBeWasmKeepNames(xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin)), 0, remap, nil) }()),
 	}
-	if (initPages >= xaBeWasmMaxPages()) {
-		panic("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
-	} else {
-		return xaObjWasmEmit(spec)
-	}
+	return xaObjWasmEmit(spec)
 }
 
 // Encoder import entries with interned type indices.
