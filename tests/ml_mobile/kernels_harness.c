@@ -16,15 +16,35 @@
 #define MAX_FLOATS (1u << 16)
 #define MAX_BLOCKS (MAX_FLOATS / 32u)
 
-static float g_x[MAX_FLOATS];
-static float g_y[MAX_FLOATS];
+static float g_x_static[MAX_FLOATS];
+static float g_y_static[MAX_FLOATS];
+static uint8_t g_w_static[MAX_BLOCKS * AMPK_Q8_0_BYTES];
+static uint8_t g_a_static[MAX_BLOCKS * AMPK_A8_32_BYTES];
+
+/* The input buffers. Where the platform offers guard pages (hx_guarded) each ends where an inaccessible page
+ * begins, and every record's inputs are placed at the end of their buffer, so a kernel that reads past n
+ * floats or nb blocks faults instead of reading leftover bytes. */
+static float *g_xb = g_x_static, *g_yb = g_y_static;
+static uint8_t *g_wb = g_w_static, *g_ab = g_a_static;
+static float *g_x, *g_y;
 /* Quantization output, with GUARD_BYTES after each record's logical end that no kernel may touch. */
 #define GUARD_BYTES 64u
 #define GUARD_FILL 0xA5u
 static uint8_t g_got[MAX_BLOCKS * AMPK_A8_32_BYTES + GUARD_BYTES];
 static uint8_t g_want[MAX_BLOCKS * AMPK_A8_32_BYTES];
-static uint8_t g_w[MAX_BLOCKS * AMPK_Q8_0_BYTES];
-static uint8_t g_a[MAX_BLOCKS * AMPK_A8_32_BYTES];
+static uint8_t *g_w, *g_a;
+
+/* Switch to guarded input buffers when the platform provides them. */
+static void use_guarded_inputs(void) {
+    float *x = hx_guarded(sizeof g_x_static), *y = hx_guarded(sizeof g_y_static);
+    uint8_t *w = hx_guarded(sizeof g_w_static), *a = hx_guarded(sizeof g_a_static);
+    if (x != 0 && y != 0 && w != 0 && a != 0) {
+        g_xb = x;
+        g_yb = y;
+        g_wb = w;
+        g_ab = a;
+    }
+}
 
 typedef struct {
     char *buf;
@@ -155,6 +175,7 @@ static int run_qa8(cursor *c, const ampk_tier *tier, long idx) {
     size_t k;
     uint32_t want_status;
     if (!parse_dec(next_token(c), &k) || k == 0 || k % 32 != 0 || k > MAX_FLOATS) return 0;
+    g_x = g_xb + (MAX_FLOATS - k);
     if (!parse_floats(c, g_x, k) || !parse_u32(next_token(c), &want_status)) return 0;
     const char *payload = next_token(c);
     if (payload == 0) return 0;
@@ -186,6 +207,8 @@ static int run_dot_q(cursor *c, const ampk_tier *tier, long idx, int q4) {
     uint32_t want;
     size_t wbytes = q4 ? AMPK_Q4_0_BYTES : AMPK_Q8_0_BYTES;
     if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_BLOCKS) return 0;
+    g_w = g_wb + (MAX_BLOCKS * AMPK_Q8_0_BYTES - nb * wbytes);
+    g_a = g_ab + (MAX_BLOCKS * AMPK_A8_32_BYTES - nb * AMPK_A8_32_BYTES);
     if (!parse_bytes(next_token(c), g_w, nb * wbytes) ||
         !parse_bytes(next_token(c), g_a, nb * AMPK_A8_32_BYTES) || !parse_u32(next_token(c), &want)) {
         return 0;
@@ -199,6 +222,8 @@ static int run_dot_f32(cursor *c, const ampk_tier *tier, long idx) {
     size_t n;
     uint32_t want;
     if (!parse_dec(next_token(c), &n) || n == 0 || n > MAX_FLOATS) return 0;
+    g_x = g_xb + (MAX_FLOATS - n);
+    g_y = g_yb + (MAX_FLOATS - n);
     if (!parse_floats(c, g_x, n) || !parse_floats(c, g_y, n) || !parse_u32(next_token(c), &want)) return 0;
     float r = tier->dot_f32(g_x, g_y, n);
     if (ampk_f32_bits(r) != want) report("DF32", idx, ampk_f32_bits(r), want);
@@ -251,6 +276,8 @@ static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long i
 int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     const ampk_tier *tier = ampk_find_tier(tier_name);
     n_fail = 0;
+    use_guarded_inputs();
+    g_x = g_xb;
     if (tier == 0) {
         hx_puts(2, "[FAIL] unknown or unavailable tier\n");
         return 2;
