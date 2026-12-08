@@ -434,6 +434,61 @@ def _broadcast_strides(src_shape: Tuple[int, ...], src_strides: Tuple[int, ...],
     return tuple(res)
 
 
+def _match_batched_last2_transpose(
+    shape: Tuple[int, ...], strides: Tuple[int, ...], offset: int
+) -> Optional[Tuple[int, int, int]]:
+    """Matches a contiguous-batch last-2-dim transpose [B, W, H] viewed as [..., H, W]."""
+    if offset != 0 or len(shape) < 2:
+        return None
+    H, W = shape[-2], shape[-1]
+    if H < 16 or W < 16:
+        return None
+    if strides[-2] != 1 or strides[-1] != H:
+        return None
+    exp = H * W
+    B = 1
+    for d in range(len(shape) - 3, -1, -1):
+        dim_sz = shape[d]
+        if dim_sz > 1 and strides[d] != exp:
+            return None
+        B *= dim_sz
+        exp *= dim_sz
+    # Guard u32 tile/dimension indexing inside the 64x64 SMEM transpose kernel.
+    if (
+        B >= (1 << 31)
+        or H >= (1 << 31)
+        or W >= (1 << 31)
+        or B * ((H + 63) // 64) * ((W + 63) // 64) >= (1 << 31)
+    ):
+        return None
+    return (B, H, W)
+
+
+def _pad_or_slice_2d(
+    pb: "PlanBuilder", src: PlanTensor, r_in: int, c_in: int, r_out: int, c_out: int
+) -> PlanTensor:
+    if r_in == r_out and c_in == c_out:
+        return src
+    out = pb.alloc(src.dtype, (r_out, c_out))
+    kname, kptx = ptx.emit_pad_or_slice_2d_ptx(src.rt_dtype)
+    kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+    gx = max(1, min(16384, (r_out + 7) // 8))
+    pb.launch(
+        kid,
+        gx,
+        256,
+        [
+            f"r:{src.rt_dtype}:{src.ref}",
+            f"w:{out.rt_dtype}:{out.ref}",
+            f"s:i64:{r_in}",
+            f"s:i64:{c_in}",
+            f"s:i64:{r_out}",
+            f"s:i64:{c_out}",
+        ],
+    )
+    return out
+
+
 class PlanBuilder:
     """Builds an Alien PLAN_CREATE_INLINE command string and manages PTX kernel loading."""
 
@@ -442,6 +497,8 @@ class PlanBuilder:
         self.n_inputs = n_inputs
         self.ops: List[str] = []
         self.reg_numels: Dict[int, int] = {}
+        # reg -> (alloc_idx, launch_idx, kid, src_ref, B, H, W, producer_fx_node)
+        self.tr64_copy_info: Dict[int, Tuple[int, int, int, str, int, int, int, Optional[fx.Node]]] = {}
 
     def add_op(self, op_str: str, numel: Optional[int] = None) -> int:
         idx = len(self.ops)
@@ -468,6 +525,20 @@ class PlanBuilder:
                 same_size = False
         if t.is_contiguous and same_size:
             return t
+        if t.dtype == torch.bfloat16 and t.numel >= 65536 and same_size:
+            tr_m = _match_batched_last2_transpose(t.shape, t.strides, t.offset)
+            if tr_m is not None:
+                B, H, W = tr_m
+                out = self.alloc(t.dtype, t.shape)
+                kname, kptx = ptx.emit_transpose_smem64_bf16_ptx("copy")
+                kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                tot_t = B * ((H + 63) // 64) * ((W + 63) // 64)
+                gx = max(1, min(16384, tot_t))
+                self.launch(
+                    kid, gx, 256,
+                    [f"r:bf16:{t.ref}", f"w:bf16:{out.ref}", f"s:i64:{B}", f"s:i64:{H}", f"s:i64:{W}", f"s:i64:{W}"],
+                )
+                return out
         out = self.alloc(t.dtype, t.shape)
         kname, kptx = ptx.emit_strided_copy_ptx(t.rt_dtype, t.shape, t.strides, t.offset)
         kid = self.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
@@ -718,6 +789,71 @@ def _lower_ew_group(
         env[onode] = opt
 
     _c_st = _contig_strides(out_shape)
+
+    # Fast path: 64x64 bank-conflict-free SMEM tiled batched BF16 transpose (pure, +contig, +rowbias).
+    if (
+        len(out_pts) == 1
+        and out_pts[0].dtype == torch.bfloat16
+        and total_elems >= 65536
+        and len(out_shape) >= 2
+        and all(t.dtype == torch.bfloat16 for t in in_tensors)
+    ):
+        opt = out_pts[0]
+        if len(in_tensors) == 1 and ops_out == [("load", 0, 0)]:
+            tr_m = _match_batched_last2_transpose(out_shape, in_specs[0][1], in_tensors[0].offset)
+            if tr_m is not None:
+                B, H, W = tr_m
+                kname, kptx = ptx.emit_transpose_smem64_bf16_ptx("copy")
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                gx = max(1, min(16384, B * ((H + 63) // 64) * ((W + 63) // 64)))
+                alloc_idx = int(opt.ref[2:])
+                launch_idx = pb.launch(
+                    kid, gx, 256,
+                    [f"r:bf16:{in_tensors[0].ref}", f"w:bf16:{opt.ref}", f"s:i64:{B}", f"s:i64:{H}", f"s:i64:{W}", f"s:i64:{W}"],
+                )
+                pb.tr64_copy_info[alloc_idx] = (alloc_idx, launch_idx, kid, in_tensors[0].ref, B, H, W, external_outputs[0])
+                return
+        elif (
+            len(in_tensors) == 2
+            and len(ops_out) == 3
+            and ops_out[0] == ("load", 0, 0)
+            and ops_out[1] == ("load", 1, 1)
+            and ops_out[2][0] == "binary"
+            and ops_out[2][2] == "add"
+            and {ops_out[2][3], ops_out[2][4]} == {0, 1}
+            and out_specs[0][1] == ops_out[2][1]
+        ):
+            for tr_i, aux_i in ((0, 1), (1, 0)):
+                tr_m = _match_batched_last2_transpose(out_shape, in_specs[tr_i][1], in_tensors[tr_i].offset)
+                if tr_m is None or in_tensors[aux_i].offset != 0:
+                    continue
+                B, H, W = tr_m
+                aux_st = in_specs[aux_i][1]
+                mode_hit = None
+                if list(aux_st) == list(_c_st):
+                    mode_hit = "add_contig"
+                elif aux_st[-2] == 1 and all(aux_st[d] == 0 for d in range(len(aux_st)) if d != len(aux_st) - 2):
+                    mode_hit = "add_rowbias"
+                if mode_hit is not None:
+                    kname, kptx = ptx.emit_transpose_smem64_bf16_ptx(mode_hit)
+                    kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                    gx = max(1, min(16384, B * ((H + 63) // 64) * ((W + 63) // 64)))
+                    pb.launch(
+                        kid, gx, 256,
+                        [
+                            f"r:bf16:{in_tensors[tr_i].ref}",
+                            f"r:bf16:{in_tensors[aux_i].ref}",
+                            f"w:bf16:{opt.ref}",
+                            f"s:i64:{B}",
+                            f"s:i64:{H}",
+                            f"s:i64:{W}",
+                            f"s:i64:{W}",
+                        ],
+                    )
+                    if len(group) > 1:
+                        _GLOBAL_STATS["ew_kernels_fused"] += 1
+                    return
+
     _norm_ins = tuple(
         (dt, "S" if all(st == 0 for st in sts) else ("C" if (not out_shape or list(sts) == list(_c_st)) else sts))
         for dt, sts in in_specs
@@ -916,10 +1052,84 @@ def _lower_gemm_like(
             consumed.add(cand_act)
             tail_node = cand_act
 
-    # Fast path 1: First-class CR10-W1 POP_LT_GEMM (cuBLASLt + fused sm_80 mma.sync BF16/FP16/FP32 GEMM+bias+act)
+    # Align-8 padding for huge odd-dimension BF16/FP16 GEMMs (avoids slow Turing align1 kernels).
     lt_supported_act = act_name in ("none", "relu", "silu", "gelu_tanh")
+    pad_min_fma = int(os.environ.get("ALIEN_PAD_MM_MIN_FMA", "20000000000"))
+    pad_applied = False
+    pM, pN, pK = M, N, K
     if (
-        M > 0 and N > 0 and K > 0
+        pad_min_fma > 0
+        and dt in (torch.bfloat16, torch.float16)
+        and M > 0 and N > 0 and K > 0
+        and ((M & 7) or (N & 7) or (K & 7))
+        and (M * N * K >= pad_min_fma)
+        and lt_supported_act
+        and (t != aten.addmm.default or bias_pt is not None)
+        and a_base.offset == 0 and b_base.offset == 0
+    ):
+        pM = (M + 7) & ~7
+        pN = (N + 7) & ~7
+        pK = (K + 7) & ~7
+        # Fuse pad-K directly into an exclusively-owned preceding SMEM64 transpose by walking the full view chain.
+        a_fused_tr = False
+        a_fx_node = node.args[1] if t == aten.addmm.default else node.args[0]
+        if (
+            not ta
+            and pM == M
+            and pK > K
+            and pK < (1 << 31)
+            and a_base.ref.startswith("r:")
+            and isinstance(a_fx_node, fx.Node)
+        ):
+            reg_a = int(a_base.ref[2:])
+            tr_info = pb.tr64_copy_info.get(reg_a)
+            if tr_info is not None:
+                alloc_idx, launch_idx, tr_kid, tr_src, tr_B, tr_H, tr_W, tr_prod = tr_info
+                if (
+                    tr_prod is not None
+                    and tr_B * tr_H == M
+                    and tr_W == K
+                    and tr_B * ((tr_H + 63) // 64) * ((pK + 63) // 64) < (1 << 31)
+                ):
+                    cur_n: Optional[fx.Node] = a_fx_node
+                    seen_chain: Set[fx.Node] = set()
+                    chain_exclusive = True
+                    while cur_n is not None and cur_n not in seen_chain:
+                        seen_chain.add(cur_n)
+                        if cur_n in gouts or len(cur_n.users) != 1:
+                            chain_exclusive = False
+                            break
+                        if cur_n is tr_prod:
+                            break
+                        if cur_n.op == "call_function" and cur_n.target in _VIEW_OPS and cur_n.args and isinstance(cur_n.args[0], fx.Node):
+                            cur_n = cur_n.args[0]
+                            continue
+                        chain_exclusive = False
+                        break
+                    if chain_exclusive and cur_n is tr_prod:
+                        new_numel = tr_B * tr_H * pK
+                        pb.ops[alloc_idx] = f"ALLOC bf16 {new_numel} UNINIT"
+                        pb.reg_numels[alloc_idx] = new_numel
+                        new_gx = max(1, min(16384, tr_B * ((tr_H + 63) // 64) * ((pK + 63) // 64)))
+                        tr_args = [
+                            f"r:bf16:{tr_src}", f"w:bf16:r:{alloc_idx}",
+                            f"s:i64:{tr_B}", f"s:i64:{tr_H}", f"s:i64:{tr_W}", f"s:i64:{pK}",
+                        ]
+                        pb.ops[launch_idx] = f"KERNEL_LAUNCH {tr_kid} {new_gx} 1 1 256 1 1 0 {len(tr_args)} " + " ".join(tr_args)
+                        pb.tr64_copy_info.pop(reg_a, None)
+                        a_base = PlanTensor(a_base.ref, (pM, pK), (pK, 1), 0, dt)
+                        a_fused_tr = True
+        if not a_fused_tr:
+            a_base = _pad_or_slice_2d(pb, a_base, K if ta else M, M if ta else K, pK if ta else pM, pM if ta else pK)
+        b_base = _pad_or_slice_2d(pb, b_base, N if tb else K, K if tb else N, pN if tb else pK, pK if tb else pN)
+        if bias_pt is not None and pN != N:
+            bias_pt = _pad_or_slice_2d(pb, bias_pt, 1, N, 1, pN)
+            bias_pt = PlanTensor(bias_pt.ref, (pN,), (1,), 0, dt)
+        pad_applied = True
+
+    # Fast path 1: First-class cuBLASLt fused GEMM+bias+activation (POP_LT_GEMM)
+    if (
+        pM > 0 and pN > 0 and pK > 0
         and dt in (torch.float32, torch.bfloat16, torch.float16)
         and lt_supported_act
         and (bias_pt is not None or act_name != "none")
@@ -934,9 +1144,12 @@ def _lower_gemm_like(
             b_ref = "none"
         if dt == torch.float32 and bool(torch.backends.cuda.matmul.allow_tf32):
             ep = f"{ep}_tf32"
-        reg = pb.add_op(f"LT_GEMM {ep} {a_base.ref} {b_base.ref} {b_ref} {M} {N} {K} {int(ta)} {int(tb)}", numel=M * N)
-        out_pt_2d = PlanTensor(f"r:{reg}", (M, N), _contig_strides((M, N)), 0, dt)
-        out_pt_fin = PlanTensor(f"r:{reg}", final_shape, _contig_strides(final_shape), 0, dt)
+        reg = pb.add_op(f"LT_GEMM {ep} {a_base.ref} {b_base.ref} {b_ref} {pM} {pN} {pK} {int(ta)} {int(tb)}", numel=pM * pN)
+        raw_out = PlanTensor(f"r:{reg}", (pM, pN), _contig_strides((pM, pN)), 0, dt)
+        if pad_applied and (pM != M or pN != N):
+            raw_out = _pad_or_slice_2d(pb, raw_out, pM, pN, M, N)
+        out_pt_2d = PlanTensor(raw_out.ref, (M, N), _contig_strides((M, N)), 0, dt)
+        out_pt_fin = PlanTensor(raw_out.ref, final_shape, _contig_strides(final_shape), 0, dt)
         env[tail_node] = out_pt_fin
         if mid_view_node is not None:
             env[mid_view_node] = out_pt_fin
@@ -946,8 +1159,10 @@ def _lower_gemm_like(
         return
 
     # Plain cuBLASLt GEMM (FP32 / BF16 / FP16)
-    gemm_reg = pb.add_op(f"GEMM {a_base.ref} {b_base.ref} {M} {N} {K} {int(ta)} {int(tb)}", numel=M * N)
-    gemm_pt = PlanTensor(f"r:{gemm_reg}", (M, N), _contig_strides((M, N)), 0, dt)
+    gemm_reg = pb.add_op(f"GEMM {a_base.ref} {b_base.ref} {pM} {pN} {pK} {int(ta)} {int(tb)}", numel=pM * pN)
+    gemm_pt = PlanTensor(f"r:{gemm_reg}", (pM, pN), _contig_strides((pM, pN)), 0, dt)
+    if pad_applied and (pM != M or pN != N):
+        gemm_pt = _pad_or_slice_2d(pb, gemm_pt, pM, pN, M, N)
 
     # Handle non-1D addmm bias (rare 2D bias) via residual add
     if t == aten.addmm.default and bias_pt is None:
@@ -1275,12 +1490,26 @@ def _lower_special_op(
             else "mean" if t in (aten.mean.dim, aten.mean.default)
             else "amax" if t == aten.amax.default else "amin"
         )
-        # Fast path: full-tensor reduction to scalar in ONE warp-shuffle launch!
+        # Fast path: full-tensor floating-point reduction to scalar (2-stage 256-CTA parallel when large & divisible by 256).
         if len(dims) == len(x.shape) and op_name in ("sum", "mean", "amax"):
             out_pt = pb.alloc(out_meta.dtype, out_shape)
-            kname, kptx = ptx.emit_reduce_last_ptx(op_name, x.rt_dtype, out_pt.rt_dtype)
-            kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
-            pb.launch(kid, 1, 256, [f"r:{x.rt_dtype}:{x.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", "s:i64:1", f"s:i64:{x.numel}"])
+            if (
+                x.dtype in _FLOAT_DTYPES
+                and out_meta.dtype in _FLOAT_DTYPES
+                and x.numel >= 65536
+                and (x.numel & 255) == 0
+            ):
+                part_pt = pb.alloc(torch.float32, (256,))
+                k1name, k1ptx = ptx.emit_reduce_last_ptx(op_name, x.rt_dtype, "f32")
+                k1id = pb.sess.load_ptx(k1name, 256, 1, 1, 0, k1ptx)
+                pb.launch(k1id, 256, 256, [f"r:{x.rt_dtype}:{x.ref}", f"w:f32:{part_pt.ref}", "s:i64:256", f"s:i64:{x.numel // 256}"])
+                k2name, k2ptx = ptx.emit_reduce_last_ptx(op_name, "f32", out_pt.rt_dtype)
+                k2id = pb.sess.load_ptx(k2name, 256, 1, 1, 0, k2ptx)
+                pb.launch(k2id, 1, 256, [f"r:f32:{part_pt.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", "s:i64:1", "s:i64:256"])
+            else:
+                kname, kptx = ptx.emit_reduce_last_ptx(op_name, x.rt_dtype, out_pt.rt_dtype)
+                kid = pb.sess.load_ptx(kname, 256, 1, 1, 0, kptx)
+                pb.launch(kid, 1, 256, [f"r:{x.rt_dtype}:{x.ref}", f"w:{out_pt.rt_dtype}:{out_pt.ref}", "s:i64:1", f"s:i64:{x.numel}"])
             env[node] = PlanTensor(out_pt.ref, out_shape, _contig_strides(out_shape), 0, out_meta.dtype)
             return
         cur = x
@@ -2064,11 +2293,425 @@ def _build_decompositions() -> Dict[Any, Callable]:
     return decomps
 
 
+_FRESH_ALLOC_OPS = {
+    aten.empty.memory_format,
+    aten.empty_strided.default,
+    aten.empty_permuted.default,
+    aten.empty_like.default,
+    aten.zeros.default,
+    aten.zeros_like.default,
+    aten.ones.default,
+    aten.ones_like.default,
+    aten.full.default,
+    aten.full_like.default,
+    aten.new_empty.default,
+    aten.new_zeros.default,
+    aten.new_full.default,
+}
+
+_SINGLE_VIEW_OPS = {
+    aten.view.default,
+    aten._unsafe_view.default,
+    aten.reshape.default,
+    aten.as_strided.default,
+    aten.unsqueeze.default,
+    aten.squeeze.default,
+    aten.squeeze.dim,
+    aten.squeeze.dims,
+}
+
+
+def _is_dead_fresh_buffer(node: fx.Node, consumer: fx.Node, fused_gm: fx.GraphModule) -> bool:
+    """True iff `node` is backed by a proven fresh allocation exclusively consumed by `consumer`."""
+    cur = node
+    seen: Set[fx.Node] = set()
+    while cur not in seen:
+        seen.add(cur)
+        if len(cur.users) != 1:
+            return False
+        if cur.op != "call_function":
+            return False
+        if cur.target in _FRESH_ALLOC_OPS:
+            return True
+        if cur.target in _SINGLE_VIEW_OPS and cur.args and isinstance(cur.args[0], fx.Node):
+            cur = cur.args[0]
+            continue
+        return False
+    return False
+
+
+def _count_fx_nodes(obj: Any, counts: Dict[fx.Node, int]) -> None:
+    if isinstance(obj, fx.Node):
+        counts[obj] = counts.get(obj, 0) + 1
+    elif isinstance(obj, (list, tuple)):
+        for x in obj:
+            _count_fx_nodes(x, counts)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _count_fx_nodes(v, counts)
+
+
+class _FastTritonKernelModule(torch.nn.Module):
+    """Pre-resolved low-overhead runner for PyTorch triton_kernel_wrapper_{functional,mutation}.
+
+    Eliminates per-call `user_defined_kernel_grid_fn_code` + `exec()` overhead (~1.3-3.0ms/call)
+    and elides provably-dead `tensors_to_clone` DtoD copies while preserving exact semantics.
+    """
+
+    def __init__(
+        self,
+        kernel: Any,
+        constant_args: Dict[str, Any],
+        grid_fn: Any,
+        arg_names: Tuple[str, ...],
+        launch_kwargs: Tuple[str, ...],
+        is_functional: bool,
+        tensors_to_clone: Tuple[str, ...],
+        inplace_keys: Set[str],
+        has_tensor_bases: bool,
+        dyn_grid_matcher: Optional[Callable] = None,
+    ) -> None:
+        super().__init__()
+        self._kernel = kernel
+        self._const_args = dict(constant_args)
+        self._grid_fn = grid_fn
+        self._dyn_grid_matcher = dyn_grid_matcher
+        self._arg_names = arg_names
+        self._launch_kwargs = set(launch_kwargs)
+        self._is_functional = is_functional
+        self._tensors_to_clone = tensors_to_clone
+        self._inplace_keys = inplace_keys
+        self._has_tensor_bases = has_tensor_bases
+
+        # Pre-compute positional arg extraction plan once at compile time.
+        self._pos_plan: List[Tuple[bool, str, Any]] = []  # (is_kw, name, const_val)
+        consumed_const: Set[str] = set()
+        consumed_kw: Set[str] = set()
+        for name in arg_names:
+            if name in self._launch_kwargs:
+                break
+            if name in self._const_args:
+                self._pos_plan.append((False, name, self._const_args[name]))
+                consumed_const.add(name)
+            else:
+                self._pos_plan.append((True, name, None))
+                consumed_kw.add(name)
+        self._pos_kw_set = consumed_kw
+        self._rem_const = {k: v for k, v in self._const_args.items() if k not in consumed_const}
+
+        # Direct Autotuner config cache (public JITFunction launch API; never retries post-launch exceptions).
+        _inner_fn = getattr(kernel, "fn", None)
+        self._is_autotuner = (
+            hasattr(kernel, "configs")
+            and _inner_fn is not None
+            and hasattr(_inner_fn, "__getitem__")
+            and hasattr(kernel, "keys")
+            and hasattr(kernel, "cache")
+            and not getattr(kernel, "pre_hook", None)
+            and not getattr(kernel, "post_hook", None)
+            and not getattr(kernel, "reset_to_zero", None)
+        )
+        self._auto_keys: Tuple[str, ...] = tuple(getattr(kernel, "keys", ())) if self._is_autotuner else ()
+        self._cfg_cache: Dict[Tuple, Tuple[Any, Dict[str, Any]]] = {}
+
+    def forward(
+        self,
+        kwargs: Dict[str, Any],
+        tensor_bases: Optional[Dict[str, torch.Tensor]] = None,
+        dyn_grid: Optional[List[Any]] = None,
+    ) -> Any:
+        if self._is_functional:
+            if self._inplace_keys and not self._has_tensor_bases and not tensor_bases:
+                run_kw = {
+                    k: (v if k in self._inplace_keys else (v.clone() if k in self._tensors_to_clone else v))
+                    for k, v in kwargs.items()
+                }
+            else:
+                from torch._higher_order_ops.user_kernel_hop import clone_mutated_arg
+                run_kw = {
+                    k: (
+                        v
+                        if k in self._inplace_keys
+                        else (clone_mutated_arg(k, v, tensor_bases) if k in self._tensors_to_clone else v)
+                    )
+                    for k, v in kwargs.items()
+                }
+        else:
+            run_kw = kwargs
+
+        if dyn_grid is not None:
+            if len(dyn_grid) == 1:
+                grid_fn = dyn_grid[0]
+            else:
+                matcher = self._dyn_grid_matcher
+                grid_fn = lambda meta, _dg=dyn_grid, _m=matcher: _dg[_m(meta)]
+        else:
+            grid_fn = self._grid_fn
+
+        pos_args: List[Any] = []
+        rem_kw: Dict[str, Any] = {}
+        pos_kw_set = self._pos_kw_set
+        for is_kw, name, cval in self._pos_plan:
+            if is_kw:
+                if name in run_kw:
+                    pos_args.append(run_kw[name])
+                else:
+                    break
+            else:
+                pos_args.append(cval)
+        n_pos_taken = len(pos_args)
+        if n_pos_taken == len(self._pos_plan):
+            for k, v in run_kw.items():
+                if k not in pos_kw_set:
+                    rem_kw[k] = v
+            rem_const = self._rem_const
+        else:
+            taken_names = {self._pos_plan[i][1] for i in range(n_pos_taken)}
+            for k, v in run_kw.items():
+                if k not in taken_names:
+                    rem_kw[k] = v
+            rem_const = {k: v for k, v in self._const_args.items() if k not in taken_names}
+
+        if self._is_autotuner and len(self._kernel.configs) > 1:
+            all_named = {**self._const_args, **run_kw}
+            # Match Autotuner key exactly (including device index so configs never cross GPUs).
+            if all(ak in all_named for ak in self._auto_keys):
+                auto_key_parts: List[Any] = [all_named[ak] for ak in self._auto_keys]
+                devs: List[Any] = []
+                for name in self._arg_names:
+                    v = all_named.get(name)
+                    if hasattr(v, "dtype"):
+                        auto_key_parts.append(str(v.dtype))
+                        if isinstance(v, torch.Tensor) and v.is_cuda:
+                            devs.append(v.get_device())
+                auto_key = tuple(auto_key_parts)
+                ckey = (auto_key, tuple(devs), torch.cuda.current_device() if torch.cuda.is_available() else -1)
+                hit = self._cfg_cache.get(ckey)
+                if hit is not None:
+                    _, cfg_kw = hit
+                    merged_meta = {**all_named, **cfg_kw}
+                    g = grid_fn(merged_meta) if callable(grid_fn) else grid_fn
+                    self._kernel.fn[g](*pos_args, **rem_kw, **rem_const, **cfg_kw)
+                else:
+                    self._kernel[grid_fn](*pos_args, **rem_kw, **rem_const)
+                    best_cfg = self._kernel.cache.get(auto_key)
+                    if best_cfg is not None and not getattr(best_cfg, "pre_hook", None):
+                        try:
+                            cfg_kw = dict(best_cfg.all_kwargs())
+                            self._cfg_cache[ckey] = (best_cfg, cfg_kw)
+                        except Exception:
+                            pass
+            else:
+                self._kernel[grid_fn](*pos_args, **rem_kw, **rem_const)
+        else:
+            self._kernel[grid_fn](*pos_args, **rem_kw, **rem_const)
+
+        if self._is_functional:
+            return {k: run_kw[k] for k in self._tensors_to_clone}
+        return None
+
+
+def _has_fx_node(obj: Any) -> bool:
+    if isinstance(obj, fx.Node):
+        return True
+    if isinstance(obj, (list, tuple)):
+        return any(_has_fx_node(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_has_fx_node(v) for v in obj.values())
+    return False
+
+
+def _rewrite_triton_wrappers(fused_gm: fx.GraphModule) -> None:
+    """Replaces triton_kernel_wrapper_{functional,mutation} nodes with pre-resolved fast runners."""
+    if os.environ.get("ALIEN_FAST_TRITON_WRAP", "1") == "0":
+        return
+    try:
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            kernel_side_table,
+            triton_kernel_wrapper_functional,
+            triton_kernel_wrapper_mutation,
+        )
+    except Exception:
+        return
+
+    count = 0
+    for node in list(fused_gm.graph.nodes):
+        if node.op != "call_function":
+            continue
+        is_func = (node.target is triton_kernel_wrapper_functional)
+        is_mut = (node.target is triton_kernel_wrapper_mutation)
+        if not (is_func or is_mut):
+            continue
+        kw = node.kwargs
+        if kw.get("tma_descriptor_metadata"):
+            continue
+        try:
+            kernel = kernel_side_table.get_kernel(kw["kernel_idx"])
+            const_args = kernel_side_table.get_constant_args(kw["constant_args_idx"])
+            grid = kw["grid"]
+            grid_is_dyn = _has_fx_node(grid)
+            dyn_matcher: Optional[Callable] = None
+            grid_fn: Any = None
+            if grid_is_dyn:
+                if len(grid) > 1:
+                    if not (hasattr(kernel, "fn") and hasattr(kernel, "configs")):
+                        continue
+                    # Compile a static config-index matcher ONCE (maps config dict -> index 0..len(grid)-1).
+                    from torch._inductor.codegen.wrapper import user_defined_kernel_grid_fn_code
+                    idx_grids = [(i,) for i in range(len(grid))]
+                    fn_name, code = user_defined_kernel_grid_fn_code(
+                        kernel.fn.__name__, kernel.configs, idx_grids
+                    )
+                    ns: Dict[str, Any] = {}
+                    exec(code, ns)
+                    idx_fn = ns[fn_name]
+                    dyn_matcher = lambda cfg_d, _f=idx_fn: _f(cfg_d)[0]
+            else:
+                if len(grid) == 1:
+                    grid_fn = grid[0]
+                else:
+                    if not (hasattr(kernel, "fn") and hasattr(kernel, "configs")):
+                        continue
+                    from torch._inductor.codegen.wrapper import user_defined_kernel_grid_fn_code
+                    fn_name, code = user_defined_kernel_grid_fn_code(
+                        kernel.fn.__name__, kernel.configs, grid
+                    )
+                    ns = {}
+                    exec(code, ns)
+                    grid_fn = ns[fn_name]
+            arg_names = tuple(kernel.arg_names)
+            launch_kw = tuple(kw.get("launch_kwargs") or ())
+            tensors_to_clone = tuple(kw.get("tensors_to_clone") or ()) if is_func else ()
+            t_bases = kw.get("tensor_bases")
+            has_bases = bool(t_bases)
+            call_kwargs = kw["kwargs"]
+            inplace_keys: Set[str] = set()
+            if is_func and isinstance(call_kwargs, dict):
+                # Count EVERY FX reference across kwargs, tensor_bases, and grid so aliased buffers are never elided.
+                node_occ: Dict[fx.Node, int] = {}
+                _count_fx_nodes(call_kwargs, node_occ)
+                _count_fx_nodes(t_bases, node_occ)
+                _count_fx_nodes(grid, node_occ)
+                base_dict = t_bases if isinstance(t_bases, dict) else {}
+                for ck in tensors_to_clone:
+                    v = call_kwargs.get(ck)
+                    if not isinstance(v, fx.Node) or node_occ.get(v, 0) != 1:
+                        continue
+                    if ck in base_dict:
+                        bnode = base_dict[ck]
+                        # Safe to elide base clone iff bnode appears ONLY in t_bases[ck] (occ==1),
+                        # is a proven fresh alloc whose only users are {v, node}, and v is its exclusive view.
+                        if (
+                            isinstance(bnode, fx.Node)
+                            and node_occ.get(bnode, 0) == 1
+                            and bnode.op == "call_function"
+                            and bnode.target in _FRESH_ALLOC_OPS
+                            and len(v.users) == 1
+                            and v.op == "call_function"
+                            and v.target in _SINGLE_VIEW_OPS
+                            and v.args
+                            and v.args[0] is bnode
+                            and set(bnode.users.keys()) <= {v, node}
+                        ):
+                            inplace_keys.add(ck)
+                    elif _is_dead_fresh_buffer(v, node, fused_gm):
+                        inplace_keys.add(ck)
+
+            mod_name = f"_alien_fast_triton_{count}"
+            runner = _FastTritonKernelModule(
+                kernel=kernel,
+                constant_args=const_args,
+                grid_fn=grid_fn,
+                arg_names=arg_names,
+                launch_kwargs=launch_kw,
+                is_functional=is_func,
+                tensors_to_clone=tensors_to_clone,
+                inplace_keys=inplace_keys,
+                has_tensor_bases=has_bases,
+                dyn_grid_matcher=dyn_matcher,
+            )
+        except Exception:
+            continue
+        # Commit graph mutation only after all setup succeeded cleanly.
+        count += 1
+        setattr(fused_gm, mod_name, runner)
+        with fused_gm.graph.inserting_before(node):
+            if grid_is_dyn:
+                new_n = fused_gm.graph.call_module(
+                    mod_name, args=(call_kwargs, t_bases if has_bases else None, grid)
+                )
+            elif has_bases:
+                new_n = fused_gm.graph.call_module(mod_name, args=(call_kwargs, t_bases))
+            else:
+                new_n = fused_gm.graph.call_module(mod_name, args=(call_kwargs,))
+            new_n.meta = dict(node.meta)
+        node.replace_all_uses_with(new_n)
+        fused_gm.graph.erase_node(node)
+
+
 def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], cfg: AlienBackendConfig) -> fx.GraphModule:
     # Only partition if at least one CUDA tensor exists in the graph.
     has_cuda = any(isinstance(x, torch.Tensor) and x.is_cuda for x in example_inputs)
     if not has_cuda:
         return gm
+
+    # Fold static aten.sym_size.int and CSE duplicate SymInt queries on intermediate tensors so they don't split partitions.
+    sym_size_op = getattr(getattr(aten, "sym_size", None), "int", None)
+    if sym_size_op is not None:
+        folded_any = False
+        _const_binops = {
+            operator.mul: operator.mul,
+            operator.add: operator.add,
+            operator.sub: operator.sub,
+            operator.floordiv: operator.floordiv,
+        }
+        sym_seen: Dict[Tuple[int, Any], fx.Node] = {}
+        for node in list(gm.graph.nodes):
+            if node.op == "call_function" and node.target is sym_size_op:
+                sv = node.meta.get("val")
+                if not (isinstance(sv, int) and not isinstance(sv, bool)) and len(node.args) == 2:
+                    a0, dim = node.args[0], node.args[1]
+                    if isinstance(a0, fx.Node) and isinstance(dim, int):
+                        tv = a0.meta.get("val")
+                        if isinstance(tv, torch.Tensor) and -tv.ndim <= dim < tv.ndim:
+                            dval = tv.shape[dim]
+                            if isinstance(dval, int) and not isinstance(dval, bool):
+                                sv = dval
+                if isinstance(sv, int) and not isinstance(sv, bool):
+                    node.replace_all_uses_with(int(sv))
+                    gm.graph.erase_node(node)
+                    folded_any = True
+                elif isinstance(sv, torch.SymInt):
+                    snode = getattr(sv, "node", None)
+                    senv = getattr(snode, "shape_env", None)
+                    sexpr = getattr(snode, "expr", None)
+                    if senv is not None and sexpr is not None:
+                        skey = (id(senv), sexpr)
+                        prev = sym_seen.get(skey)
+                        if prev is not None:
+                            node.replace_all_uses_with(prev)
+                            gm.graph.erase_node(node)
+                            folded_any = True
+                        else:
+                            sym_seen[skey] = node
+            elif (
+                node.op == "call_function"
+                and node.target in _const_binops
+                and len(node.args) == 2
+                and isinstance(node.args[0], int)
+                and not isinstance(node.args[0], bool)
+                and isinstance(node.args[1], int)
+                and not isinstance(node.args[1], bool)
+            ):
+                if node.target is operator.floordiv and node.args[1] == 0:
+                    continue
+                res = _const_binops[node.target](int(node.args[0]), int(node.args[1]))
+                node.replace_all_uses_with(int(res))
+                gm.graph.erase_node(node)
+                folded_any = True
+        if folded_any:
+            gm.graph.eliminate_dead_code()
+            gm.recompile()
 
     part = CapabilityBasedPartitioner(
         gm,
@@ -2079,6 +2722,8 @@ def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], c
     if cfg.min_partition_ops > 1:
         partitions = [p for p in partitions if len(p.nodes) >= cfg.min_partition_ops]
     if not partitions:
+        _rewrite_triton_wrappers(gm)
+        gm.recompile()
         return gm
 
     fused_gm = part.fuse_partitions(partitions)
@@ -2089,6 +2734,7 @@ def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], c
                 # Re-attach meta['val'] onto subgraph nodes? fuse_partitions preserves node.meta!
                 wrapped = AlienSubgraphModule(submod, cfg)
                 setattr(fused_gm, node.target, wrapped)
+    _rewrite_triton_wrappers(fused_gm)
     fused_gm.recompile()
     non_ph = [n for n in fused_gm.graph.nodes if n.op != "placeholder"]
     if (
