@@ -928,7 +928,10 @@
            (css-all (ws/join-css (lh/legacydoc-styles ldoc)))
            (sheet (if (= (len css-all) 0) (css/make-csssheet nil nil (map)) (css/css-parse-stylesheet-forgiving css-all vw dark lims)))
            (has-rs (not (null (css/csssheet-rules sheet))))
-           (buckets (if has-rs (ws/bucketize-rules (css/css-compile-sheet-selectors sheet)) (ws/empty-rulebuckets)))
+           (buckets (if has-rs
+                      (ws/bucketize-rules-quirks (css/css-compile-sheet-selectors sheet)
+                        (and (not (null hdoc)) (fx= (h5/htmldoc-quirks hdoc) 1)))
+                      (ws/empty-rulebuckets)))
            (pol (u/make-urlpolicy t nil nil 524288))
            (base (match (u/sec-url-parse (ws/trim base-url) pol) ((res/Ok su) su) ((res/Err _) nil)))
            (sov (if has-ov (ws/style-index over (map-keys over) (map)) (map)))

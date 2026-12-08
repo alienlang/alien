@@ -943,7 +943,11 @@
            (cond ((or (= (len p) 0) (null x0) (not (f64= x0 x0)) (f64< x0 (f64 (+ n 1)))) (Text s))
                  ((not (f64< x0 65537.0)) (Oversize))
                  (t (Text (js-pad s (int x0) p (equal m "padStart")))))))
-        ((equal m "concat") (Text (cat s (if missing0 "" a0))))
+        ((equal m "concat")
+         (let ((b (if missing0 "" a0)))
+           (cond ((= (len b) 0) (Text s))
+                 ((> (+ n (len b)) 65536) (Oversize))
+                 (t (Text (cat s b))))))
         ((equal m "toString") (Text s))
         (t nil))))
 

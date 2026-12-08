@@ -177,7 +177,8 @@
     (or (fx> (len (get-or opts 'client-cert-pem "")) 0)
         (fx> (len (get-or opts 'client-key-pem "")) 0)
         (fx> (len (get-or opts 'client-cert-der "")) 0)
-        (fx> (len (get-or opts 'client-key "")) 0)))
+        (fx> (len (get-or opts 'client-key "")) 0)
+        (fx> (len (get-or opts 'client-key-kind "")) 0)))
 
   ;; Strip single-use 'ephemeral-seed and 'session-ticket before any redirect hop.
   (def- tls-opts-for-redirect ((opts (map sym str))) -> (map sym str)
@@ -186,7 +187,7 @@
   ;; Override mTLS client identity and session ticket to empty strings when CORS credential mode omits credentials
   ;; (explicit "" entries ensure pool-default mTLS credentials cannot shine through merge-sym-map).
   (def- tls-opts-without-creds ((opts (map sym str))) -> (map sym str)
-    (put (put (put (put (put opts 'client-cert-pem "") 'client-key-pem "") 'client-cert-der "") 'client-key "") 'session-ticket ""))
+    (put (put (put (put (put (put opts 'client-cert-pem "") 'client-key-pem "") 'client-cert-der "") 'client-key "") 'client-key-kind "") 'session-ticket ""))
 
   ;; Scope HTTPS HTTP-cache entries by the active TLS trust policy so cache hits/304 cannot cross pins or CA bundles.
   (def- tls-cache-accept ((sid i64) (acc str) (opts (map sym str))) -> str

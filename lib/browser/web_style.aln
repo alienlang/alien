@@ -17,7 +17,7 @@
           text-of-cap text-of text-len-cap join-css find-child isqrt cp-next
           utf8-len tabs-out sum-i take-i drop-i drop-s
           ua-style apply-html-attrs apply-decls style-index
-          sel-anc-mask elem-bloom bucketize-rules resolve-elem-style)
+          sel-anc-mask elem-bloom bucketize-rules bucketize-rules-quirks resolve-elem-style)
 
   (import html5 :as h5)
   (import css_selector :as cs)
@@ -882,7 +882,8 @@
              (t (make-ruleentry (sel-anc-mask sel) 0 "" "" (sel-req-cls sel) cr))))))))
 
   ;; Build split selector buckets from compiled rules (uncompilable rules skipped).
-  (def- bucketize-go ((crs (list css/CompiledRule)) (univ (list RuleEntry))
+  ;; In quirks mode, #id and .class bucket keys are ASCII-lowercased for case-insensitive lookup.
+  (def- bucketize-go ((crs (list css/CompiledRule)) (quirks bool) (univ (list RuleEntry))
                       (btag (map str (list RuleEntry))) (bid (map str (list RuleEntry)))
                       (bcls (map str (list RuleEntry)))) -> RuleBuckets
     (if (null crs)
@@ -891,25 +892,31 @@
                         (not (null (map-keys bid))) (not (null (map-keys bcls))))
       (let ((cr (car crs)))
         (if (null (css/compiledrule-sel cr))
-          (bucketize-go (cdr crs) univ btag bid bcls)
+          (bucketize-go (cdr crs) quirks univ btag bid bcls)
           (let* ((ent (classify-rule cr))
                  (k (css/css-rule-bucket-key (css/cssrule-selector (css/compiledrule-rule cr))))
                  (kn (len k)))
             (cond
               ((and (fx> kn 2) (fx= (byte k 0) 116) (fx= (byte k 1) 58))
                (let ((tk (sub k 2 kn)))
-                 (bucketize-go (cdr crs) univ (put btag tk (cons ent (get-or btag tk nil))) bid bcls)))
+                 (bucketize-go (cdr crs) quirks univ (put btag tk (cons ent (get-or btag tk nil))) bid bcls)))
               ((and (fx> kn 1) (fx= (byte k 0) 35))
-               (let ((ik (sub k 1 kn)))
-                 (bucketize-go (cdr crs) univ btag (put bid ik (cons ent (get-or bid ik nil))) bcls)))
+               (let* ((ik0 (sub k 1 kn))
+                      (ik (if quirks (fast-lo ik0) ik0)))
+                 (bucketize-go (cdr crs) quirks univ btag (put bid ik (cons ent (get-or bid ik nil))) bcls)))
               ((and (fx> kn 1) (fx= (byte k 0) 46))
-               (let ((ck (sub k 1 kn)))
-                 (bucketize-go (cdr crs) univ btag bid (put bcls ck (cons ent (get-or bcls ck nil))))))
-              (t (bucketize-go (cdr crs) (cons ent univ) btag bid bcls))))))))
+               (let* ((ck0 (sub k 1 kn))
+                      (ck (if quirks (fast-lo ck0) ck0)))
+                 (bucketize-go (cdr crs) quirks univ btag bid (put bcls ck (cons ent (get-or bcls ck nil))))))
+              (t (bucketize-go (cdr crs) quirks (cons ent univ) btag bid bcls))))))))
+
+  ;; Selector bucket index of compiled rules with quirks-mode flag for case-insensitive #id/.class bucketing.
+  (def bucketize-rules-quirks ((crs (list css/CompiledRule)) (quirks bool)) -> RuleBuckets
+    (bucketize-go crs quirks nil (map) (map) (map)))
 
   ;; Selector bucket index of compiled rules paired with their fast-match tags and 56-bit ancestor bloom masks.
   (def bucketize-rules ((crs (list css/CompiledRule))) -> RuleBuckets
-    (bucketize-go crs nil (map) (map) (map)))
+    (bucketize-go crs nil nil (map) (map) (map)))
 
   ;; True when rule a precedes rule b in cascade order (specificity, then source order).
   (def- rule-before? ((a css/CssRule) (b css/CssRule)) -> bool
@@ -979,7 +986,7 @@
            ((or (fx= fk 11) (fx= fk 12))
             (let ((req (ruleentry-anc-mask e)))
               (if (or (not (fx= (fxand anc req) req)) (and (fx= fk 12) (not (equal tg (ruleentry-fast-tag e)))))
-                (match-bucket (cdr xs) tg anc acls atag hdoc nid work max-work acc)
+                (match-bucket (cdr xs) tg anc acls atag hdoc nid (fx+ work 1) max-work acc)
                 (let ((d1 (get-or acls (ruleentry-fast-sub e) 0))
                       (d2 (get-or acls (ruleentry-fast-anc2 e) 0)))
                   (cond
@@ -997,7 +1004,7 @@
                   (rc (ruleentry-fast-anc2 e)))
               (if (or (not (fx= (fxand anc req) req))
                       (and (not quirks) (fx> (len rc) 0) (fx= (get-or acls rc 0) 0)))
-                (match-bucket (cdr xs) tg anc acls atag hdoc nid work max-work acc)
+                (match-bucket (cdr xs) tg anc acls atag hdoc nid (fx+ work 1) max-work acc)
                 (let* ((csel (css/compiledrule-sel cr))
                        (hit (if (null csel) nil (cs/css-matches-compiled? hdoc nid csel))))
                   (match-bucket (cdr xs) tg anc acls atag hdoc nid (fx+ work 1) max-work
@@ -1007,21 +1014,22 @@
   (def- str-in? ((x str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in? x (cdr xs)))))
 
-  ;; Match class buckets for each distinct class in cls.
-  (def- match-cls-buckets ((bcls (map str (list RuleEntry))) (cls (list str)) (seen (list str))
+  ;; Match class buckets for each distinct class in cls (ASCII-lowercased in quirks mode).
+  (def- match-cls-buckets ((bcls (map str (list RuleEntry))) (cls (list str)) (seen (list str)) (quirks bool)
                            (tg str) (anc i64) (acls (map str i64)) (atag (map str i64))
                            (hdoc h5/HtmlDoc) (nid i64) (work i64) (max-work i64)
                            (acc (list css/CssRule))) -> (pair (list css/CssRule) i64)
     (if (or (null cls) (fx>= work max-work))
       (cons acc work)
-      (let ((c (car cls)))
+      (let* ((c0 (car cls))
+             (c (if quirks (fast-lo c0) c0)))
         (if (and (not (null seen)) (str-in? c seen))
-          (match-cls-buckets bcls (cdr cls) seen tg anc acls atag hdoc nid work max-work acc)
+          (match-cls-buckets bcls (cdr cls) seen quirks tg anc acls atag hdoc nid work max-work acc)
           (let ((bkt (get-or bcls c nil)))
             (if (null bkt)
-              (match-cls-buckets bcls (cdr cls) (cons c seen) tg anc acls atag hdoc nid work max-work acc)
+              (match-cls-buckets bcls (cdr cls) (cons c seen) quirks tg anc acls atag hdoc nid work max-work acc)
               (let ((r1 (match-bucket bkt tg anc acls atag hdoc nid work max-work acc)))
-                (match-cls-buckets bcls (cdr cls) (cons c seen) tg anc acls atag hdoc nid (cdr r1) max-work (car r1)))))))))
+                (match-cls-buckets bcls (cdr cls) (cons c seen) quirks tg anc acls atag hdoc nid (cdr r1) max-work (car r1)))))))))
 
   ;; Split declarations into reversed normal and !important lists.
   (def- split-imp-rev ((ds (list css/CssDecl)) (nrev (list css/CssDecl)) (irev (list css/CssDecl)))
@@ -1045,13 +1053,16 @@
                            (hdoc h5/HtmlDoc) (nid i64) (idecls (list css/CssDecl)) (lims lim/BrowserLimits))
       -> (list css/CssDecl)
     (let* ((mw (lim/browserlimits-max-selector-work lims))
+           (quirks (fx= (h5/htmldoc-quirks hdoc) 1))
            (r0 (if (rulebuckets-has-univ bk) (match-bucket (rulebuckets-univ bk) tg anc acls atag hdoc nid 0 mw nil) (cons nil 0)))
            (tb (if (rulebuckets-has-tag bk) (get-or (rulebuckets-by-tag bk) tg nil) nil))
            (r1 (if (null tb) r0 (match-bucket tb tg anc acls atag hdoc nid (cdr r0) mw (car r0))))
-           (ib (if (and (rulebuckets-has-id bk) (fx> (len idv) 0)) (get-or (rulebuckets-by-id bk) idv nil) nil))
+           (ib (if (and (rulebuckets-has-id bk) (fx> (len idv) 0))
+                 (get-or (rulebuckets-by-id bk) (if quirks (fast-lo idv) idv) nil)
+                 nil))
            (r2 (if (null ib) r1 (match-bucket ib tg anc acls atag hdoc nid (cdr r1) mw (car r1))))
            (r3 (if (and (rulebuckets-has-cls bk) (not (null cls)))
-                 (match-cls-buckets (rulebuckets-by-cls bk) cls nil tg anc acls atag hdoc nid (cdr r2) mw (car r2))
+                 (match-cls-buckets (rulebuckets-by-cls bk) cls nil quirks tg anc acls atag hdoc nid (cdr r2) mw (car r2))
                  r2))
            (ms (if (fx>= (cdr r3) mw) nil (car r3))))
       (if (null ms)
