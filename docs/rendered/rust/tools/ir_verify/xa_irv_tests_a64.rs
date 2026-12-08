@@ -3649,10 +3649,10 @@ fn xav_a64_neg_w7_fuel_cases() -> Vec<Val> {
                 vec![sym("stp-pre"), 29, 30, 31, -2],
                 vec![sym("mov-rr"), 29, 31],
                 vec![sym("sub-i"), 31, 31, 32],
-                vec![sym("ldr-x"), 16, 28, 328],
-                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("ldr-x"), 12, 28, 328],
+                vec![sym("subs-i"), 12, 12, 1],
                 vec![sym("bl"), "rt_b_cons"],
-                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("str-x"), 12, 28, 328],
                 vec![sym("mov-rr"), 31, 29],
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
@@ -7912,7 +7912,25 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                                 xav_a64_isr_x9_neg_cases(),
                                                                                                 append(
                                                                                                     xav_a64_neg_frame_link_cases(),
-                                                                                                    append(xav_a64_neg_tc_link_cases(), append(xav_a64_neg_r141c_cases(), xav_a64_neg_vscr_cases()))
+                                                                                                    append(
+                                                                                                        xav_a64_neg_tc_link_cases(),
+                                                                                                        append(
+                                                                                                            xav_a64_neg_r141c_cases(),
+                                                                                                            append(
+                                                                                                                xav_a64_neg_vscr_cases(),
+                                                                                                                append(
+                                                                                                                    xav_a64_neg_r159_cases(),
+                                                                                                                    append(
+                                                                                                                        xav_a64_neg_r159_cases_b(),
+                                                                                                                        append(
+                                                                                                                            xav_a64_neg_r159b_cases(),
+                                                                                                                            append(xav_a64_neg_r159b_cases_b(), append(xav_a64_neg_r159c_cases(), xav_a64_neg_r159c_cases_b()))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )
@@ -7955,7 +7973,13 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                     xav_a64_isr_x9_pos_cases(),
                                     append(
                                         xav_a64_frame_link_pos_cases(),
-                                        append(xav_a64_tc_link_pos_cases(), xav_a64_r141c_pos_cases())
+                                        append(
+                                            xav_a64_tc_link_pos_cases(),
+                                            append(
+                                                xav_a64_r141c_pos_cases(),
+                                                append(xav_a64_r159_pos_cases(), append(xav_a64_r159b_pos_cases(), xav_a64_r159c_pos_cases()))
+                                            )
+                                        )
                                     )
                                 )
                             )

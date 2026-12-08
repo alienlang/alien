@@ -4770,10 +4770,10 @@ func xavA64NegW7FuelCases() []any {
 					[]any{alSym("stp-pre"), 29, 30, 31, -2},
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("sub-i"), 31, 31, 32},
-					[]any{alSym("ldr-x"), 16, 28, 328},
-					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("ldr-x"), 12, 28, 328},
+					[]any{alSym("subs-i"), 12, 12, 1},
 					[]any{alSym("bl"), "rt_b_cons"},
-					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("str-x"), 12, 28, 328},
 					[]any{alSym("mov-rr"), 31, 29},
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
 					[]any{alSym("ret")},
@@ -9827,7 +9827,25 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																									xavA64IsrX9NegCases(),
 																									append(
 																										xavA64NegFrameLinkCases(),
-																										append(xavA64NegTcLinkCases(), append(xavA64NegR141cCases(), xavA64NegVscrCases())),
+																										append(
+																											xavA64NegTcLinkCases(),
+																											append(
+																												xavA64NegR141cCases(),
+																												append(
+																													xavA64NegVscrCases(),
+																													append(
+																														xavA64NegR159Cases(),
+																														append(
+																															xavA64NegR159CasesB(),
+																															append(
+																																xavA64NegR159bCases(),
+																																append(xavA64NegR159bCasesB(), append(xavA64NegR159cCases(), xavA64NegR159cCasesB())),
+																															),
+																														),
+																													),
+																												),
+																											),
+																										),
 																									),
 																								),
 																							),
@@ -9871,7 +9889,16 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 									xavA64W93PosCases(),
 									append(
 										xavA64IsrX9PosCases(),
-										append(xavA64FrameLinkPosCases(), append(xavA64TcLinkPosCases(), xavA64R141cPosCases())),
+										append(
+											xavA64FrameLinkPosCases(),
+											append(
+												xavA64TcLinkPosCases(),
+												append(
+													xavA64R141cPosCases(),
+													append(xavA64R159PosCases(), append(xavA64R159bPosCases(), xavA64R159cPosCases())),
+												),
+											),
+										),
 									),
 								),
 							),

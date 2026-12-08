@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 151 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2163,12 +2163,13 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
 }
 
 /**
- * Construct a 31-slot AArch64 abstract state vector:
+ * Construct a 32-slot AArch64 abstract state vector:
  *   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
  *   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
  *   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
  *   20:flags 21:x9-save-sp (0 when unsaved, else exact negative sp-off of saved x9)
- *   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted)
+ *   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted, bit 4
+ *      a spilled dead scratch register, xav-a64-dead-spill-p)
  *   24:tcf (TC words written here: bit 1 forged / not eligible, bit 2 static-address tainted)
  *   25:sa-m (GPRs holding or derived from a static label address)
  *   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
@@ -2178,11 +2179,11 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
  *      hold it minus a positive immediate)
  *   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
  *      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9), bit 58 EN (x9
- *      still holds the closure an x9 reader was entered with, xav-a64-env-en-p))
+ *      still holds the closure an x9 reader was entered with, xav-a64-env-en-p)) 31:hdlv (xav-a64-hdlv-post)
  *   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
  */
 // local
-function xavA64MkSt(spOff: bigint, framed: unknown, fpSaved: unknown, fpOff: bigint, csDirty: bigint, csSaves: XaiIntIntMap, ubnds: XaiIntIntMap, um: bigint, hpPre: XaiIntIntMap, hpCand: bigint, hpRem: bigint, cloM: bigint, clofnM: bigint, consts: XaiIntIntMap, tcPtrs: XaiIntIntMap, stkPtrs: XaiIntIntMap, unkM: bigint, ctopM: bigint, ccandM: bigint, crecM: bigint, flags: bigint, x9SaveSp: bigint, eligM: bigint, eslots: XaiIntIntMap, tcf: XaiIntIntMap, saM: bigint, hstk: unknown, ftopM: bigint, fsaM: bigint, fuelM: bigint, envW: bigint): readonly unknown[] {
+function xavA64MkSt(spOff: bigint, framed: unknown, fpSaved: unknown, fpOff: bigint, csDirty: bigint, csSaves: XaiIntIntMap, ubnds: XaiIntIntMap, um: bigint, hpPre: XaiIntIntMap, hpCand: bigint, hpRem: bigint, cloM: bigint, clofnM: bigint, consts: XaiIntIntMap, tcPtrs: XaiIntIntMap, stkPtrs: XaiIntIntMap, unkM: bigint, ctopM: bigint, ccandM: bigint, crecM: bigint, flags: bigint, x9SaveSp: bigint, eligM: bigint, eslots: XaiIntIntMap, tcf: XaiIntIntMap, saM: bigint, hstk: unknown, ftopM: bigint, fsaM: bigint, fuelM: bigint, envW: bigint, hdlv: bigint): readonly unknown[] {
   return [
     spOff,
     framed,
@@ -2214,7 +2215,8 @@ function xavA64MkSt(spOff: bigint, framed: unknown, fpSaved: unknown, fpOff: big
     ftopM,
     fsaM,
     fuelM,
-    envW
+    envW,
+    hdlv
   ];
 }
 
@@ -2224,7 +2226,7 @@ function xavA64MkSt(spOff: bigint, framed: unknown, fpSaved: unknown, fpOff: big
  */
 // local
 function xavA64EntrySt(): readonly unknown[] {
-  return xavA64MkSt(0n, null, null, 0n, 0n, new Map(), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), 0n, 0n, 0n, 0n, 0n, 0n, 255n, new Map(), new Map(), 0n, null, 0n, 0n, 0n, 0n);
+  return xavA64MkSt(0n, null, null, 0n, 0n, new Map(), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), 0n, 0n, 0n, 0n, 0n, 0n, 255n, new Map(), new Map(), 0n, null, 0n, 0n, 0n, 0n, 0n);
 }
 
 /**
@@ -2394,20 +2396,24 @@ function xavA64StEqP(a: readonly unknown[], b: readonly unknown[]): boolean {
                                                                                           ? (
                                                                                             (al_at(a, 30n) === al_at(b, 30n))
                                                                                               ? (
-                                                                                                al_truthy(xavA64ImapEqP(al_at(a, 23n), al_at(b, 23n)))
+                                                                                                (al_at(a, 31n) === al_at(b, 31n))
                                                                                                   ? (
-                                                                                                    al_truthy(xavA64ImapEqP(al_at(a, 24n), al_at(b, 24n)))
+                                                                                                    al_truthy(xavA64ImapEqP(al_at(a, 23n), al_at(b, 23n)))
                                                                                                       ? (
-                                                                                                        al_truthy(xavA64ImapEqP(al_at(a, 5n), al_at(b, 5n)))
+                                                                                                        al_truthy(xavA64ImapEqP(al_at(a, 24n), al_at(b, 24n)))
                                                                                                           ? (
-                                                                                                            al_truthy(xavA64ImapEqP(al_at(a, 6n), al_at(b, 6n)))
+                                                                                                            al_truthy(xavA64ImapEqP(al_at(a, 5n), al_at(b, 5n)))
                                                                                                               ? (
-                                                                                                                al_truthy(xavA64ImapEqP(al_at(a, 8n), al_at(b, 8n)))
+                                                                                                                al_truthy(xavA64ImapEqP(al_at(a, 6n), al_at(b, 6n)))
                                                                                                                   ? (
-                                                                                                                    al_truthy(xavA64ImapEqP(al_at(a, 13n), al_at(b, 13n)))
+                                                                                                                    al_truthy(xavA64ImapEqP(al_at(a, 8n), al_at(b, 8n)))
                                                                                                                       ? (
-                                                                                                                        al_truthy(xavA64ImapEqP(al_at(a, 14n), al_at(b, 14n)))
-                                                                                                                          ? xavA64ImapEqP(al_at(a, 15n), al_at(b, 15n))
+                                                                                                                        al_truthy(xavA64ImapEqP(al_at(a, 13n), al_at(b, 13n)))
+                                                                                                                          ? (
+                                                                                                                            al_truthy(xavA64ImapEqP(al_at(a, 14n), al_at(b, 14n)))
+                                                                                                                              ? xavA64ImapEqP(al_at(a, 15n), al_at(b, 15n))
+                                                                                                                              : null
+                                                                                                                          )
                                                                                                                           : null
                                                                                                                       )
                                                                                                                       : null
@@ -2511,7 +2517,7 @@ function xavA64WordMerge(src: XaiIntIntMap, a: XaiIntIntMap, b: XaiIntIntMap, an
   return al_map_fold(((m: XaiIntIntMap, k: bigint, _v: any): XaiIntIntMap => {
     const va = al_map_get_or(a, k, 0n);
     const vb = al_map_get_or(b, k, 0n);
-    const v = (((va & vb) & andM) | ((va | vb) & (andM ^ 3n)));
+    const v = (((va & vb) & andM) | ((va | vb) & (andM ^ 7n)));
     if ((v === 0n)) {
       if (m.has(k)) {
         return mapDel(m, k);
@@ -2613,7 +2619,7 @@ function xavA64StMerge(a: readonly unknown[], b: readonly unknown[], fnName: str
       }
     })();
     const [nelig, neslots, ntcf] = xavA64EligMerge(a, b);
-    return [true, xavA64MkSt(al_at(a, 0n), al_at(a, 1n), al_at(a, 2n), al_at(a, 3n), (al_at(a, 4n) | al_at(b, 4n)), csSaves, nu, num, hpPre, (al_at(a, 9n) & al_at(b, 9n)), hpRem, (al_at(a, 11n) & al_at(b, 11n)), (al_at(a, 12n) & al_at(b, 12n)), consts, ntc, nstk, unk3, (al_at(a, 17n) & al_at(b, 17n)), (al_at(a, 18n) & al_at(b, 18n)), ncrec, nflags, nx9s, nelig, neslots, ntcf, (al_at(a, 25n) | al_at(b, 25n)), xavA64HstkMerge(al_at(a, 26n), al_at(b, 26n)), (al_at(a, 27n) & al_at(b, 27n)), (al_at(a, 28n) | al_at(b, 28n)), (al_at(a, 29n) & al_at(b, 29n)), (al_at(a, 30n) & al_at(b, 30n))), ""];
+    return [true, xavA64MkSt(al_at(a, 0n), al_at(a, 1n), al_at(a, 2n), al_at(a, 3n), (al_at(a, 4n) | al_at(b, 4n)), csSaves, nu, num, hpPre, (al_at(a, 9n) & al_at(b, 9n)), hpRem, (al_at(a, 11n) & al_at(b, 11n)), (al_at(a, 12n) & al_at(b, 12n)), consts, ntc, nstk, unk3, (al_at(a, 17n) & al_at(b, 17n)), (al_at(a, 18n) & al_at(b, 18n)), ncrec, nflags, nx9s, nelig, neslots, ntcf, (al_at(a, 25n) | al_at(b, 25n)), xavA64HstkMerge(al_at(a, 26n), al_at(b, 26n)), (al_at(a, 27n) & al_at(b, 27n)), (al_at(a, 28n) | al_at(b, 28n)), (al_at(a, 29n) & al_at(b, 29n)), (al_at(a, 30n) & al_at(b, 30n)), xavA64HdlvMerge(a, b)), ""];
   }
 }
 
@@ -2850,7 +2856,10 @@ function xavA64AllPtrMask(st: readonly unknown[]): bigint {
   return (xavBit(28n) | (xavBit(29n) | (al_at(st, 16n) | (al_at(st, 17n) | (al_at(st, 18n) | (al_at(st, 19n) | (xavA64MapBitmask(al_at(st, 14n)) | xavA64MapBitmask(al_at(st, 15n)))))))));
 }
 
-/** Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory. */
+/**
+ * Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory (a dead
+ * scratch register may only be spilled whole to an own stack word, xav-a64-dead-spill-p).
+ */
 // local
 function xavA64CheckPtrEscape(ins: readonly unknown[], st: readonly unknown[], base: bigint, lo: bigint, fnName: string, idx: bigint): string {
   const op = head(ins);
@@ -2907,6 +2916,8 @@ function xavA64CheckPtrEscape(ins: readonly unknown[], st: readonly unknown[], b
       (((lo === 0n) && (!((al_at(st, 17n) & xavBit(xavI1(ins))) === 0n))) ||
         ((lo === 8n) && (xavI1(ins) === 29n)) ||
         ((lo === 16n) && (al_at(st, 15n)).has(xavI1(ins)))))) {
+      return "";
+    } else if (al_truthy(xavA64DeadSpillP(ins, st))) {
       return "";
     } else if ((al_eq(op, sym("stp-off")) &&
       al_truthy(isCrec) &&
@@ -4076,8 +4087,9 @@ function xavA64StepUbnds(ins: readonly unknown[], ubnds: XaiIntIntMap, um: bigin
 /**
  * Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks), plus the code
  * address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks; an
- * x9 reader's own entry gets the self marker). `movk` only updates a non-negative constant: on a far-negative marker
- * its 48-bit field mask would drop the high bits and turn a code address into a small exact constant (W9-3).
+ * x9 reader's own entry gets the self marker). `movz`/`movn`/`movk` keep an exact 48-bit sign-extended word exact
+ * (xav-a64-put-k48); a `movk` on a far-negative marker would drop its high bits and turn a code address into a small
+ * exact constant (W9-3), so it untracks the register.
  */
 // local
 function xavA64StepConsts(ins: readonly unknown[], consts: XaiIntIntMap, wmask: bigint, fnEntries: XaiStrSet, strictP: boolean, fnName: string): XaiIntIntMap {
@@ -4089,26 +4101,31 @@ function xavA64StepConsts(ins: readonly unknown[], consts: XaiIntIntMap, wmask: 
     (!(xavA64CodeAddrMark(xavI2(ins), fnEntries, strictP) === 0n)))) {
     const mk = xavA64CodeAddrMark(xavI2(ins), fnEntries, strictP);
     return mapPut(consts, xavI1(ins), (((mk === xavA64EnvEntryMark()) && al_equal(xavI2(ins), fnName)) ? xavA64SelfEntryMark() : mk));
-  } else if ((al_eq(op, sym("movz")) && (xavI1(ins) < 31n))) {
-    const rd = xavI1(ins);
-    const imm = xavI2(ins);
-    const hw = xavI3(ins);
-    if ((hw <= 2n)) {
-      return mapPut(consts, rd, al_wrap((imm << (al_wrap((hw * 16n)) & 63n))));
-    } else {
-      return mapDel(consts, rd);
-    }
+  } else if (((al_eq(op, sym("movz")) || al_eq(op, sym("movn"))) && (xavI1(ins) < 31n))) {
+    return xavA64PutK48(
+      consts,
+      xavI1(ins),
+      xavA64MovwLo(op, xavI2(ins), xavI3(ins)),
+      xavA64MovwHi(op, xavI2(ins), xavI3(ins))
+    );
   } else if ((al_eq(op, sym("movk")) &&
     (xavI1(ins) < 31n) &&
     consts.has(xavI1(ins)) &&
-    (xavI3(ins) <= 2n) &&
-    ((consts.get(xavI1(ins)) ?? null) >= 0n))) {
+    al_truthy(xavA64K48P((consts.get(xavI1(ins)) ?? null))))) {
     const rd = xavI1(ins);
-    const imm = xavI2(ins);
-    const sh = al_wrap((xavI3(ins) * 16n));
     const old = (consts.get(rd) ?? null);
-    const cleared = (old & (al_wrap((65535n << (sh & 63n))) ^ 281474976710655n));
-    return mapPut(consts, rd, (cleared | al_wrap((imm << (sh & 63n)))));
+    const hw = xavI3(ins);
+    const lo = (old & 281474976710655n);
+    if ((hw <= 2n)) {
+      return xavA64PutK48(
+        consts,
+        rd,
+        ((lo & (al_wrap((65535n << (al_wrap((hw * 16n)) & 63n))) ^ 281474976710655n)) | al_wrap((xavI2(ins) << (al_wrap((hw * 16n)) & 63n)))),
+        ((old < 0n) ? 65535n : 0n)
+      );
+    } else {
+      return xavA64PutK48(consts, rd, lo, xavI2(ins));
+    }
   } else if ((al_eq(op, sym("mov-rr")) && (xavI1(ins) < 31n) && (xavI2(ins) < 31n) && consts.has(xavI2(ins)))) {
     return mapPut(consts, xavI1(ins), (consts.get(xavI2(ins)) ?? null));
   } else {
@@ -4560,14 +4577,22 @@ function xavA64DelOverlap(m: XaiIntIntMap, lo: bigint, hi: bigint): XaiIntIntMap
   }
 }
 
-/** `m` without every key below `lim` (stack words under sp, which a callee or signal frame may overwrite). */
+/**
+ * `m` with every key below `lim` released (stack words under sp, which a callee, the unwinder or a signal frame may
+ * overwrite): such a word loses its eligibility (bit 1) but keeps its static-address (bit 2) and dead scratch (bit 4)
+ * taint, since lowering sp again exposes the same bytes; a key left with no bit is dropped.
+ */
 // local
 function xavA64DelBelow(m: XaiIntIntMap, lim: bigint): XaiIntIntMap {
-  return al_map_fold(((acc: XaiIntIntMap, k: bigint, _v: any): XaiIntIntMap => {
-    if ((k < lim)) {
-      return mapDel(acc, k);
-    } else {
+  return al_map_fold(((acc: XaiIntIntMap, k: bigint, v: bigint): XaiIntIntMap => {
+    if ((k >= lim)) {
       return acc;
+    } else if (((v & 6n) === 0n)) {
+      return mapDel(acc, k);
+    } else if (((v & 1n) === 0n)) {
+      return acc;
+    } else {
+      return mapPut(acc, k, (v & 6n));
     }
   }), m, m);
 }
@@ -5135,7 +5160,8 @@ function xavA64StoreDataSaP(ins: readonly unknown[], sa: bigint): boolean {
  * Re-mark each 8-byte word in `[w, ehi)` overwritten by a store spanning `[elo, ehi)` (`m` has the overlapped keys
  * removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
  * `src` takes its eligibility and taint, a whole FP/SIMD word only `dsa`, and a partial write is never eligible and keeps
- * the old taint plus `dsa`. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC) bit 1 forged; bit 2 tainted.
+ * the old taint plus `dsa` and the old stack-word bit 4. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC)
+ * bit 1 forged; bit 2 tainted; bit 4 a spilled dead scratch register (marked by xav-a64-step-post).
  */
 // local
 function xavA64WordMarkLoop(ins: readonly unknown[], m: XaiIntIntMap, old: XaiIntIntMap, w: bigint, elo: bigint, ehi: bigint, em: bigint, sa: bigint, dsa: boolean, esP: boolean): XaiIntIntMap {
@@ -5147,7 +5173,7 @@ function xavA64WordMarkLoop(ins: readonly unknown[], m: XaiIntIntMap, old: XaiIn
     const fpw = (al_truthy(whole) ? xavA64FpStoreOpP(head(ins)) : null);
     const e = xavA64EligRegP(src, em);
     const s = ((src >= 0n) ? (al_bool((src < 31n)) && al_bool((!((sa & xavBit(src)) === 0n)))) : (al_truthy(fpw) ? dsa : (((al_map_get_or(old, w, 0n) & 2n) === 2n) ? true : dsa)));
-    const v = ((al_eq(e, esP) ? 1n : 0n) | (al_truthy(s) ? 2n : 0n));
+    const v = (((al_eq(e, esP) ? 1n : 0n) | (al_truthy(s) ? 2n : 0n)) | (al_truthy(whole) ? 0n : (al_map_get_or(old, w, 0n) & 4n)));
     return xavA64WordMarkLoop(ins, ((v === 0n) ? m : mapPut(m, w, v)), old, al_wrap((w + 8n)), elo, ehi, em, sa, dsa, esP);
   }
 }
@@ -5176,8 +5202,8 @@ function xavA64FpStoreOpP(op: unknown): boolean {
 
 /**
  * Advance the eligible stack-slot set `eslots` and the forged TC-word set `tcf` across one store, call or sp change:
- * stores re-mark every word they overlap (xav-a64-word-mark-loop), calls drop the stack words below sp (the callee's
- * frame) and raising sp drops the words it releases.
+ * stores re-mark every word they overlap (xav-a64-word-mark-loop), while a call (the callee's frame) and raising sp
+ * release the stack words below sp (xav-a64-del-below: no longer eligible, still tainted).
  */
 // local
 function xavA64StepWords(ins: readonly unknown[], st: readonly unknown[], nsp: bigint): [XaiIntIntMap, XaiIntIntMap] {
@@ -5547,7 +5573,11 @@ function xavA64StepInst(ins: readonly unknown[], st: readonly unknown[], fnEntri
         const [cloM, clofnM, nelig] = xavA64StepClo(ins, st, wmask, nconsts);
         const [neslots, ntcf] = xavA64StepWords(ins, st, nsp);
         const [f2, nx9s] = xavA64StepX9Save(ins, st, wmask, nsp, f1);
-        return [true, xavA64MkSt(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhpPre, hpCand, nhpRem, cloM, clofnM, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s, nelig, neslots, ntcf, xavA64StepSa(ins, st, wmask), al_at(st, 26n), xavA64StepFtop(ins, st, wmask), xavA64StepFsa(ins, st), xavA64StepFuel(ins, st, wmask), xavA64StepEnv(ins, st, wmask, clofnM)), ""];
+        return [true, xavA64StepPost(
+          ins,
+          st,
+          xavA64MkSt(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhpPre, hpCand, nhpRem, cloM, clofnM, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s, nelig, neslots, ntcf, xavA64StepSa(ins, st, wmask), al_at(st, 26n), xavA64StepFtop(ins, st, wmask), xavA64StepFsa(ins, st), xavA64StepFuel(ins, st, wmask), xavA64StepEnv(ins, st, wmask, clofnM), al_at(st, 31n))
+        ), ""];
       }
     }
   }
@@ -5614,7 +5644,7 @@ function xavA64PrecheckLoop(imap: readonly unknown[], i: bigint, n: bigint, prev
   }
 }
 
-/** Clone an AArch64 31-slot abstract state vector for an edge refinement. */
+/** Clone an AArch64 32-slot abstract state vector for an edge refinement. */
 // local
 function xavA64StClone(st: readonly unknown[]): readonly unknown[] {
   return [
@@ -5648,7 +5678,8 @@ function xavA64StClone(st: readonly unknown[]): readonly unknown[] {
     al_at(st, 27n),
     al_at(st, 28n),
     al_at(st, 29n),
-    al_at(st, 30n)
+    al_at(st, 30n),
+    al_at(st, 31n)
   ];
 }
 
@@ -5810,30 +5841,6 @@ function xavA64MatchJtblBr(imap: readonly unknown[], s: bigint, i0: bigint, dst:
   }
 }
 
-/**
- * Return the length of the exact atomic `h.catch-ret` unwind tail ending block `[s, e)`, or 0: the 5-instruction
- * `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`, or the 4-instruction form whose first two
- * loads the AArch64 peephole fused into `ldp-off 29 16 9 1` (the same two words [x9 + 8] and [x9 + 16]), which the
- * multi-value catch-return path emits after publishing its values.
- */
-// local
-function xavA64CatchUnwindLen(imap: readonly unknown[], s: bigint, e: bigint): bigint {
-  if ((!((al_wrap((e - s)) >= 4n) &&
-    al_equal(al_at(imap, al_wrap((e - 3n))), [sym("mov-rr"), 31n, 16n]) &&
-    al_equal(al_at(imap, al_wrap((e - 2n))), [sym("ldr-x"), 16n, 9n, 24n]) &&
-    al_equal(al_at(imap, al_wrap((e - 1n))), [sym("br"), 16n])))) {
-    return 0n;
-  } else if (((al_wrap((e - s)) >= 5n) &&
-    al_equal(al_at(imap, al_wrap((e - 5n))), [sym("ldr-x"), 29n, 9n, 8n]) &&
-    al_equal(al_at(imap, al_wrap((e - 4n))), [sym("ldr-x"), 16n, 9n, 16n]))) {
-    return 5n;
-  } else if (al_equal(al_at(imap, al_wrap((e - 4n))), [sym("ldp-off"), 29n, 16n, 9n, 1n])) {
-    return 4n;
-  } else {
-    return 0n;
-  }
-}
-
 /** Resolve every slot target in a jump-table manifest to its local block index, rejecting any non-local/undefined slot. */
 // local
 function xavA64JtblTargets(slots: readonly unknown[], l2b: XaiStrIntMap, st: readonly unknown[], tlbl: string, fnName: string, idx: bigint, acc: readonly unknown[]): [boolean, readonly unknown[], string] {
@@ -5976,15 +5983,17 @@ function xavA64CatchPopAtP(imap: readonly unknown[], s: bigint, i: bigint): bool
 }
 
 /**
- * Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
- * unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
- * never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
- * record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
- * are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
- * stack, a dead frame or an sp above the record's.
+ * Build the CFG edge from a potential throw point in state `st` (a call, or with `trap-p` a trap branch) to the
+ * innermost own catch handler of stack `h`: the unwinder pops the record and lands with the record's sp and x29, every
+ * callee-saved register dirty (skipped frames never restore them). It restores nothing else: x0 is the delivered value
+ * (on a trap edge this function's own x0), every x1..x25 is an unknown-offset pointer (the lanes x1..x7 dead until a
+ * verified multi-value receive revives them, x9/x10 the popped record and its prev link, x19..x25 and the caller-saved
+ * scratch what the thrower or the unwinder left; xav-a64-hdl-unk-m, xav-a64-hdl-hdlv), and pre-throw pointers and
+ * static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-sa-m), like the stack words below the record's sp
+ * (released by xav-a64-del-below). Fails on an unknown stack, a dead frame or an sp above the record's.
  */
 // local
-function xavA64UnwindEdges(st: readonly unknown[], h: unknown, fnName: string, idx: bigint): [boolean, readonly unknown[], string] {
+function xavA64UnwindEdges(st: readonly unknown[], h: unknown, fnName: string, idx: bigint, trapP: boolean): [boolean, readonly unknown[], string] {
   if (al_eq(h, sym("unk"))) {
     return [null, null, (fnName + "@" + al_str(idx) + ": potential throw with an unknown catch handler stack")];
   } else if ((!al_truthy(xavA64HstkLiveP(h)))) {
@@ -6002,7 +6011,7 @@ function xavA64UnwindEdges(st: readonly unknown[], h: unknown, fnName: string, i
       return [true, [
         cons(
           head(e),
-          xavA64MkSt(hsp, true, true, hfp, 32767n, xavA64InvalCsSlots(mapKeys(al_at(st, 5n)), al_at(st, 5n), -1099511627776n, hsp, -1n, -1n), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), (66584576n | (512n | (xavA64AllPtrMask(st) & 268435200n))), 0n, 0n, 0n, 0n, 0n, 255n, ((al_len(al_at(st, 23n)) === 0n) ? al_at(st, 23n) : xavA64DelBelow(al_at(st, 23n), hsp)), al_at(st, 24n), ((al_at(st, 25n) & 66584576n) | 65536n), cons(sym("h"), tail(tail(h))), 0n, (al_at(st, 28n) & 65280n), 0n, 0n)
+          xavA64MkSt(hsp, true, true, hfp, 32767n, xavA64InvalCsSlots(mapKeys(al_at(st, 5n)), al_at(st, 5n), -1099511627776n, hsp, -1n, -1n), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), xavA64HdlUnkM(st, trapP), 0n, 0n, 0n, 0n, 0n, xavA64HdlEligM(st, trapP), ((al_len(al_at(st, 23n)) === 0n) ? al_at(st, 23n) : xavA64DelBelow(al_at(st, 23n), hsp)), al_at(st, 24n), xavA64HdlSaM(st, trapP), cons(sym("h"), tail(tail(h))), 0n, al_at(st, 28n), 0n, 0n, xavA64HdlHdlv(st))
         )
       ], ""];
     }
@@ -6012,14 +6021,15 @@ function xavA64UnwindEdges(st: readonly unknown[], h: unknown, fnName: string, i
 /**
  * Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
  * pushes `(handler-block sp fp)`, the compiler pop idiom pops, any other catch-top store makes an installed stack
- * unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler.
+ * unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
+ * call of rt_unwind_return, which delivers this function's own x0).
  */
 // local
 function xavA64CatchStep(ins: readonly unknown[], st: readonly unknown[], nst: readonly unknown[], imap: readonly unknown[], s: bigint, k: bigint, i: bigint, l2b: XaiStrIntMap, fnName: string): [boolean, readonly unknown[], string, readonly unknown[]] {
   const op = head(ins);
   const h = al_at(st, 26n);
   if ((al_eq(op, sym("bl")) || al_eq(op, sym("blr")))) {
-    const [ok, edges, err] = xavA64UnwindEdges(st, h, fnName, i);
+    const [ok, edges, err] = xavA64UnwindEdges(st, h, fnName, i, (al_eq(op, sym("bl")) && al_equal(xavI1(ins), "rt_unwind_return")));
     return [ok, nst, err, edges];
   } else if ((!(al_truthy(xavA64TopStoreP(ins, st))))) {
     return [true, nst, "", null];
@@ -6114,7 +6124,7 @@ function xavA64TermThrowEdges(ins0: readonly unknown[], st: readonly unknown[], 
     }
   })();
   if ((stringp(tgt) && al_truthy(xavA64TrapLblP(tgt)))) {
-    return xavA64UnwindEdges(st, al_at(st, 26n), fnName, idx);
+    return xavA64TrapUnwindEdges(st, tgt, fnName, idx);
   } else {
     return [true, null, ""];
   }
@@ -6211,7 +6221,7 @@ function xavA64StepTerm(imap: readonly unknown[], b: bigint, nb: bigint, s: bigi
       } else {
         const tgt = ((al_eq(op0, sym("tbz")) || al_eq(op0, sym("tbnz"))) ? xavI3(ins0) : xavI2(ins0));
         const tk = xavLblKey(tgt);
-        const [stT, stF] = xavA64RefineBranch(imap, s, e, st);
+        const [stT, stF] = xavA64RefineBranchMv(imap, s, e, st);
         if (l2b.has(tk)) {
           return [true, [cons((l2b.get(tk) ?? null), stT), cons(al_wrap((b + 1n)), stF)], ""];
         } else if (al_truthy(xavA64LocalLblP(tgt))) {
@@ -6370,10 +6380,8 @@ function xavA64WlLoop(wl: readonly unknown[], inMap: ReadonlyMap<bigint, readonl
         return xavA64WlLoop(nwl, nim, bmap, imap, l2b, llbls, jtblM, fnEntries, strictP, fnName, al_wrap((steps + 1n)), maxSteps, t2InB);
       }
     } else if (al_truthy(isCatchTail)) {
-      if ((!((!((al_at(st1, 20n) & 2n) === 0n)) && (!((al_at(st1, 17n) & xavBit(9n)) === 0n))))) {
-        return [null, (fnName + "@" + al_str(al_wrap((e - tailN))) + ": catch unwind tail without verified non-null catch-top in x9")];
-      } else if (al_truthy(xavA64HstkLiveP(al_at(st1, 26n)))) {
-        return [null, (fnName + "@" + al_str(al_wrap((e - tailN))) + ": catch unwind tail with own catch record still installed")];
+      if ((!(al_equal(xavA64CatchTailErr(st1), "")))) {
+        return [null, (fnName + "@" + al_str(al_wrap((e - tailN))) + ": " + xavA64CatchTailErr(st1))];
       } else {
         const [okp, nim, nwl, ep] = xavA64PushEdgesEnv(xedges, inMap, tail(wl), fnName, fnEntries, al_wrap((e - 1n)));
         if ((!al_truthy(okp))) {
