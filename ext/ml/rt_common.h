@@ -539,6 +539,10 @@ typedef struct {
     CUresult (*cuDeviceGetCount)(int *);
     CUresult (*cuDeviceGetName)(char *, int, CUdevice);
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*cuFuncGetAttribute)(int *, int, CUfunction);
+    CUresult (*cuFuncSetAttribute)(CUfunction, int, int);
+    int max_smem_per_block;
+    int max_smem_per_block_optin;
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
@@ -1019,6 +1023,8 @@ typedef struct {
     AlienKernelGridFn cpu_grid_fn;
     CUmodule cu_mod;
     CUfunction cu_fn;
+    uint32_t static_smem_bytes;
+    uint32_t configured_max_dyn_smem;
     /* CR5-W1: nonzero when this PTX kernel is a generated axis-sum kernel that
      * rt_kernel_launch reroutes to the block-tiled column reduction (rt_cuda_colred.h). */
     uint8_t colred;
