@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -313,6 +313,51 @@ pub fn xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: i64, framed: bool, b: i64, i: i
     }
 }
 
+/// True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+/// frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+/// word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
+/// may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+// local
+fn xav_amir_link_load_p(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap) -> bool {
+    if (mkind == 6) {
+        (
+            (!(xav_fp_base_ea(base, rsp, framed, fpm)).is_none()) ||
+            (!(xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm)).is_none())
+        )
+    } else if (!((mkind == 1) || (mkind == 2))) {
+        None
+    } else {
+        let be = xav_fp_base_ea(base, rsp, framed, fpm);
+        if be.is_none() {
+            None
+        } else if (!numberp(be)) {
+            true
+        } else {
+            let lo = al_wrap((be + disp));
+            if (al_wrap((lo + width)) > 8) {
+                true
+            } else {
+                (if al_truthy(&(rbp_saved)) { ((lo < 0) && (al_wrap((lo + width)) > -8)) } else { None })
+            }
+        }
+    }
+}
+
+/// Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+/// may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+/// loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+// local
+fn xav_amir_link_taint_fpm(f: XaiFpMap, ins: Vec<Val>, op: i64, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, rbp_saved: bool, fpm: XaiFpMap) -> XaiFpMap {
+    if (((mkind == 1) || ((mkind == 6) && (!((op == 196) || (op == 197) || (op == 210))))) &&
+        (!(xav_i1(ins) == 4)) &&
+        (!(xav_i1(ins) == 5)) &&
+        al_truthy(&(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm)))) {
+        map_put(f, xav_i1(ins), sym("raw"))
+    } else {
+        f
+    }
+}
+
 /// Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 /// post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 /// and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
@@ -495,6 +540,9 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
         (rbp_off < -8) &&
         (rbp_end > gc_hi)) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": R2 violation: unboxed float/SIMD write overlaps GC-root slots"))
+    } else if ((mkind == 2) &&
+        al_truthy(&(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm)))) {
+        (None, st, concat(fn_name, "@", idx.to_string(), ": saved frame link escapes into an XMM register"))
     } else {
         xav_amir_step_regs(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, is_jtbl_last, l2b, rt_tbls, code_lbls, rmask, wmask, (mkind | (al_wrap((base << 4)) | (al_wrap((width << 10)) | (if al_truthy(&(is_uncounted_cs_save)) { 65536 } else { 0 })))), disp, be, sw)
     }
@@ -1045,7 +1093,7 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
         } else {
             aux0
         };
-        let fpm1 = xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3);
+        let fpm1 = xav_amir_link_taint_fpm(xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3), ins, op, mkind, base, disp, width, rsp, framed, rbp_saved, fpm);
         let nhr_seed = if (nhr_cs0 == nhr_cs3) {
             0
         } else {

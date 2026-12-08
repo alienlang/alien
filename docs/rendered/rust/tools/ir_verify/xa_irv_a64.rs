@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1659,38 +1659,6 @@ fn xav_a64_tc_store_span_ok_p(elo: i64, ehi: i64, strict_p: bool) -> bool {
     )
 }
 
-/// Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
-/// (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
-/// yields an internal pointer and must taint the loaded register into `unk-m`).
-// local
-fn xav_a64_tc_plain_load_off_p(off: i64) -> bool {
-    (
-        (off == 144) ||
-        (
-            (off == 152) ||
-            (
-                (off == 160) ||
-                (
-                    (off == 168) ||
-                    (
-                        (off == 200) ||
-                        (
-                            (off == 216) ||
-                            (
-                                ((off >= 232) && (off <= 256)) ||
-                                (
-                                    ((off >= 320) && (off < 400)) ||
-                                    ((off == 496) || (((off >= 512) && (off < 8704)) || (off == 65496)))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-}
-
 /// Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`.
 // local
 fn xav_a64_store_span(ins: Vec<Val>) -> (bool, i64, i64, i64) {
@@ -1834,7 +1802,9 @@ fn xav_a64_check_ptr_escape(ins: Vec<Val>, st: Vec<Val>, base: i64, lo: i64, fn_
         } else if (al_eq(op, sym("str-x")) &&
             al_truthy(&(is_tc)) &&
             (tc_off == 224) &&
-            ((al_at(st, 15)).contains_key(xav_i1(ins)) || (xav_i1(ins) == 29))) {
+            ((al_at(st, 15)).contains_key(xav_i1(ins)) ||
+                (xav_i1(ins) == 29) ||
+                al_truthy(&(xav_a64_unk_ptr_reg_p(xav_i1(ins), st))))) {
             ""
         } else if (al_eq(op, sym("str-x")) &&
             al_truthy(&(is_tc)) &&
@@ -2862,6 +2832,8 @@ fn xav_a64_check_exit(st: Vec<Val>, fn_name: String, idx: i64, what: String) -> 
         concat(fn_name, "@", idx.to_string(), ": ", what, " with unrestored callee-saved register(s) mask=", (al_at(st, 4)).to_string())
     } else if al_truthy(&(xav_a64_hstk_live_p(al_at(st, 26)))) {
         concat(fn_name, "@", idx.to_string(), ": ", what, " with own catch record still installed")
+    } else if (!(xav_a64_exit_ptr_err(st, what) == "")) {
+        concat(fn_name, "@", idx.to_string(), ": ", xav_a64_exit_ptr_err(st, what))
     } else {
         ""
     }
@@ -2918,10 +2890,10 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
             (!(((ctop_in | crec_in) & xav_bit(xav_i2(ins))) == 0))) {
             (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
         } else if (!al_truthy(&(is_tc))) {
-            (tc0, stk0, unk0, ctop0, ccand0, crec0)
+            (tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask)), ctop0, ccand0, crec0)
         } else if (al_eq(op, sym("ldr-x")) && (al_wrap((toff + xav_i3(ins))) == 208)) {
             (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
-        } else if al_truthy(&(xav_a64_tc_plain_load_off_p(al_wrap((toff + xav_i3(ins)))))) {
+        } else if al_truthy(&(xav_a64_tc_plain_load_p(ins, toff))) {
             (tc0, stk0, unk0, ctop0, ccand0, crec0)
         } else {
             (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
@@ -2992,7 +2964,7 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
         let rn = xav_i2(ins);
         let rm = xav_i3(ins);
         let is_sub = (al_eq(op, sym("sub-r")) || al_eq(op, sym("sub-ext")));
-        let has_c = consts.contains_key(rm);
+        let has_c = (consts.contains_key(rm) && (consts.get(rm) >= 0));
         let delta = if al_truthy(&(has_c)) {
             (if al_truthy(&(is_sub)) { al_wrap((0 - consts.get(rm))) } else { consts.get(rm) })
         } else {
@@ -3024,7 +2996,11 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
     } else {
         let pm = (xav_a64_all_ptr_mask(st) | xav_bit(31));
         let reads_ptr = (!((xav_a64_gpr_val_read_mask(ins) & pm) == 0));
-        (tc0, stk0, (if al_truthy(&(reads_ptr)) { (unk0 | (wmask & 2147483647)) } else { unk0 }), ctop0, ccand0, crec0)
+        (tc0, stk0, (unk0 | if al_truthy(&(reads_ptr)) {
+            (wmask & 2147483647)
+        } else {
+            xav_a64_link_taint_mask(ins, st, wmask)
+        }), ctop0, ccand0, crec0)
     }
 }
 
@@ -3923,7 +3899,7 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
     } else {
         let (e_res, nhp_rem) = xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx);
         let e_pol = if (e_res == "") {
-            xav_a64_check_inst_policy(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
+            xav_a64_inst_policy_err(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
         } else {
             e_res
         };
@@ -4366,7 +4342,9 @@ fn xav_a64_catch_pop_at_p(imap: Vec<Val>, s: i64, i: i64) -> bool {
 
 /// Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
 /// unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-/// never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+/// never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
+/// record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
+/// are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
 /// stack, a dead frame or an sp above the record's.
 // local
 fn xav_a64_unwind_edges(st: Vec<Val>, h: Val, fn_name: String, idx: i64) -> (bool, Vec<Val>, String) {
@@ -4387,11 +4365,11 @@ fn xav_a64_unwind_edges(st: Vec<Val>, h: Val, fn_name: String, idx: i64) -> (boo
             (true, vec![
                 cons(
                     head(e),
-                    xav_a64_mk_st(hsp, true, true, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), HashMap::new(), 0, HashMap::new(), 0, 0, 0, 0, HashMap::new(), map_put(HashMap::new(), 28, 0), HashMap::new(), 0, 0, 0, 0, 0, 0, 255, if ((al_at(st, 23)).len() == 0) {
+                    xav_a64_mk_st(hsp, true, true, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), HashMap::new(), 0, HashMap::new(), 0, 0, 0, 0, HashMap::new(), map_put(HashMap::new(), 28, 0), HashMap::new(), (66584576 | (512 | (xav_a64_all_ptr_mask(st) & 268435200))), 0, 0, 0, 0, 0, 255, if ((al_at(st, 23)).len() == 0) {
                         al_at(st, 23)
                     } else {
                         xav_a64_del_below(al_at(st, 23), hsp)
-                    }, al_at(st, 24), (al_at(st, 25) & 66584576), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280), 0, 0)
+                    }, al_at(st, 24), ((al_at(st, 25) & 66584576) | 65536), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280), 0, 0)
                 )
             ], "")
         }
