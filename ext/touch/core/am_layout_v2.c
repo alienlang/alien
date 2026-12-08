@@ -170,6 +170,54 @@ int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4,
     return am_clamp_i64(shifted, 0, max_scroll);
 }
 
+int am_varlist_set_height_anchored(AmVarList *vl, uint32_t idx, int32_t new_h_q4,
+                                   uint32_t anchor_idx, int64_t old_scroll_q4,
+                                   int64_t viewport_h_q4,
+                                   int64_t *out_delta, int64_t *out_new_scroll) {
+    if (vl == NULL || vl->heights == NULL || vl->bit == NULL ||
+        vl->cap == 0U || vl->count == 0U || vl->count > vl->cap) {
+        return AM_ERR_INVALID;
+    }
+    if (idx >= vl->count || anchor_idx > vl->count) {
+        return AM_ERR_INVALID;
+    }
+    if (viewport_h_q4 < 0 || viewport_h_q4 > AM_VARLIST_COORD_MAX ||
+        old_scroll_q4 < 0 || old_scroll_q4 > AM_VARLIST_COORD_MAX) {
+        return AM_ERR_INVALID;
+    }
+    if (out_delta != NULL && out_new_scroll != NULL && out_delta == out_new_scroll) {
+        return AM_ERR_INVALID;
+    }
+    int64_t anchor_old_y = am_varlist_prefix(vl, anchor_idx);
+    int64_t delta = 0;
+    int rc = am_varlist_set_height(vl, idx, new_h_q4, &delta);
+    if (rc != AM_OK) return rc;
+    int64_t anchor_new_y = am_varlist_prefix(vl, anchor_idx);
+    int64_t total_h = am_varlist_total_height(vl);
+    int64_t new_scroll = am_varlist_anchor_scroll(old_scroll_q4, anchor_old_y, anchor_new_y,
+                                                  total_h, viewport_h_q4);
+    if (out_delta != NULL) *out_delta = delta;
+    if (out_new_scroll != NULL) *out_new_scroll = new_scroll;
+    return AM_OK;
+}
+
+int am_varlist_window_checked(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                              uint32_t overscan, AmVarListWindow *out) {
+    if (out == NULL) return AM_ERR_INVALID;
+    *out = (AmVarListWindow){0};
+    if (vl == NULL || vl->heights == NULL || vl->bit == NULL ||
+        vl->cap == 0U || vl->count > vl->cap ||
+        viewport_h_q4 <= 0 || viewport_h_q4 > AM_VARLIST_COORD_MAX ||
+        scroll_y_q4 < -AM_VARLIST_COORD_MAX || scroll_y_q4 > AM_VARLIST_COORD_MAX) {
+        return AM_ERR_INVALID;
+    }
+    int rc = am_varlist_window(vl, scroll_y_q4, viewport_h_q4, overscan, out);
+    if (rc != AM_OK) {
+        *out = (AmVarListWindow){0};
+    }
+    return rc;
+}
+
 /* ========================================================================= */
 /* 2. Multi-Line Flexbox Wrapping                                            */
 /* ========================================================================= */

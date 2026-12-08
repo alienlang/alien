@@ -1796,6 +1796,45 @@ public final class AlienTouchHost implements AutoCloseable {
         return AmProtocol.AM_OK;
     }
 
+    /** Wave 14C: Initialize lazy variable-height LazyList (zero AM_SLAB_WIDGET growth). */
+    public int varlistInit(int count, int defaultHeightQ4) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeVarListInit(handle, count, defaultHeightQ4);
+    }
+
+    /** Wave 14C: O(log N) anchored height update; writes [delta, newScrollQ4] into outDeltaScroll. */
+    public int varlistSetHeightAnchored(int itemIdx, int newHeightQ4, int anchorIdx,
+                                        long oldScrollQ4, long viewportHQ4, long[] outDeltaScroll) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeVarListSetHeightAnchored(
+                handle, itemIdx, newHeightQ4, anchorIdx, oldScrollQ4, viewportHQ4, outDeltaScroll);
+    }
+
+    /** Wave 14C: O(log N) visible window query; writes 6 longs into outWindow. */
+    public int varlistWindow(long scrollYQ4, long viewportHQ4, int overscan, long[] outWindow) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeVarListWindow(handle, scrollYQ4, viewportHQ4, overscan, outWindow);
+    }
+
+    /** Wave 14C: Sticky section header lookup; returns 1 (pinned), 0 (none), or <0 (error). */
+    public static int stickyHeader(long[] ids, long[] tops, long[] heights,
+                                   long scrollYQ4, long[] outPinned) {
+        return AlienJniBridge.nativeStickyHeader(ids, tops, heights, scrollYQ4, outPinned);
+    }
+
+    public static long pullStep(long state, int ev, long dragQ4) {
+        return AlienJniBridge.nativePullStep(state, ev, dragQ4);
+    }
+
+    public static long sheetStep(long state, int ev, long yQ4, long velQ4,
+                                 long vpHQ4, long kbQ4, long peekQ4, long topQ4, boolean dismiss) {
+        return AlienJniBridge.nativeSheetStep(state, ev, yQ4, velQ4, vpHQ4, kbQ4, peekQ4, topQ4, dismiss);
+    }
+
+    public static long swipeStep(long state, int ev, long travelQ4, long rowWQ4, long actionWQ4) {
+        return AlienJniBridge.nativeSwipeStep(state, ev, travelQ4, rowWQ4, actionWQ4);
+    }
+
     public boolean isClosed() {
         return closed;
     }
