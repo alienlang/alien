@@ -2,6 +2,8 @@
 #ifndef ALIEN_TOUCH_UIKIT_HOST_H
 #define ALIEN_TOUCH_UIKIT_HOST_H
 #include "am_ios_reconciler.h"
+#include "../core/am_anim.h"
+#include "../core/am_primitives.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -57,6 +59,23 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 - (int)hotReloadReplayTapeWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
 #endif
 - (UIScrollView *)primaryScrollView;
+/* Wave 12A: 120 Hz CADisplayLink-driven interruptible physics & hero engine (am_anim). */
+- (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId
+                            propKind:(uint8_t)propKind
+                         valueFormat:(uint8_t)valueFormat
+                                from:(double)pos
+                            velocity:(double)vel
+                                  to:(double)target
+                           stiffness:(double)stiffness
+                             damping:(double)damping;
+- (AmAnimHandle)startHeroForNodeId:(uint32_t)nodeId
+                              from:(AmHeroRect)fromRect
+                                to:(AmHeroRect)toRect
+                         stiffness:(double)stiffness
+                           damping:(double)damping;
+- (BOOL)retargetSpring:(AmAnimHandle)handle to:(double)newTarget;
+- (void)cancelPhysicsAnimation:(AmAnimHandle)handle;
+- (uint32_t)activePhysicsAnimations;
 /* Per-instance native escape hatches (default-deny; zero SwiftUI link dep). */
 - (void)registerNativeViewKind:(NSString *)kind
                         create:(AMNativeViewCreateBlock)createBlock
