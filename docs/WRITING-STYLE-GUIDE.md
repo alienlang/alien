@@ -61,6 +61,7 @@ Every documentation agent must follow these rules and **update this guide whenev
 - **Keep unrelated topics in separate bullets:** Never combine orthogonal claims (such as HTTP/1.1 throughput and static binary size, or a Wasm footprint and a Lean theorem count) into one bullet.
 - **Zero Markdown tables in `README.md`:**
   - GitHub strips custom CSS, so wide tables force horizontal scrolling on phones. Use nested bullets even inside `<details>` in `README.md` (enforced mechanically by `[README-TABLE]`).
+  - **One narrow layout exception:** the 2-column icon overview table inside `<!-- README-ICON-TABLE:START/END -->` (strictly `<= 2` `<td>` cells per row, `0` `<th>`, `0` `colspan`/`rowspan`, fixed `64px` icon column so it fits iPhone `358px` with zero horizontal scroll). All Markdown pipe tables and wider HTML tables in `README.md` remain forbidden.
   - In `docs/*.md`, keep visible tables to at most 3 narrow columns; wrap dense 5+ column numeric matrices inside `<details>` directly beneath responsive `width="390"` Light/Dark SVG charts.
 - **Avoid prose em dashes (`U+2014`):** Use periods, commas, colons, parentheses, or shorter sentences in prose, headings, bullets, chart titles, and docblocks (Markdown tables may use an em dash only as an empty-cell placeholder).
 - **Add deep links everywhere:** Link every concrete capability, target list, proof inventory, caught-bug list, and benchmark claim directly to the exact owning file or `#anchor`.
@@ -74,8 +75,9 @@ Every documentation agent must follow these rules and **update this guide whenev
    - Lead with a short invitation (*"Before you dive in, check out our browser-based demos..."*).
    - Every demo link MUST point directly to a live compiled WebAssembly binary on its own page (`https://yariv.github.io/alien/<demo>/`), never to a `README.md` file, with a compact `([source](...))` link and a 1-line blurb beside it.
 3. **The 8 Pillars at a Glance:**
-   - Insert vertical spacing (`<br>`) before each pillar's clickable Light/Dark `320x60` mini-banner linking directly to its section below (`<a href="#N-...">`).
-   - Follow each mini-banner with `**Alternative to:**` + explicit deep links to the section below and its guides, plus concise 1-metric-per-line highlights.
+   - Render a compact 2-column HTML icon table inside `<!-- README-ICON-TABLE:START/END -->` (`<= 2` `<td>` cells per row, `0` `<th>`, `0` `colspan`/`rowspan`):
+     - **Left column (`width="64"`):** clickable `48x48` Light/Dark `<picture>` icon linking directly to `#N-...`.
+     - **Right column:** pillar title + concise guide link(s), 1-line "what it is" description, and 1-line highlight with 3 top big-picture benchmarks plus formal proof count.
 
 ### Uniform 8-Section Pattern (`## 1` through `## 8`)
 
