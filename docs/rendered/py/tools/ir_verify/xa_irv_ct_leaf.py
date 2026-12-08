@@ -103,6 +103,8 @@ def xcl_join(a: int, b: int) -> int:
         return xcl_spv(xcl_min(xcl_splo(a), xcl_splo(b)), xcl_max(xcl_sphi(a), xcl_sphi(b)))
     elif (al_truthy(xcl_stk_p(a)) or al_truthy(xcl_stk_p(b))):
         return 4
+    elif (al_num_eq(a, 0) or al_num_eq(b, 0) or al_num_eq(a, 3) or al_num_eq(b, 3)):
+        return 0
     elif (al_num_eq(xcl_k(a), 1) and al_num_eq(xcl_k(b), 1)):
         if ((xcl_ub(a) < 0) or (xcl_ub(b) < 0)):
             return 1
@@ -123,12 +125,15 @@ def xcl_widen(old: int, new: int) -> int:
     else:
         return j
 
-# Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped.
+# Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
+# M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
 def xcl_norm(v: int) -> int:
     if al_num_eq(v, 2):
         return 2
     elif al_truthy(xcl_stk_p(v)):
         return 4
+    elif (al_num_eq(v, 3) or al_num_eq(v, 0)):
+        return 0
     else:
         return 1
 
@@ -268,7 +273,9 @@ def xcl_ea(st, mem):
             ]
     elif al_num_eq(bv, 4):
         return [1, 0, 0]
-    elif (al_num_eq(bv, 3) or al_num_eq(xv, 3)):
+    elif (al_num_eq(bv, 0) or al_num_eq(xv, 0) or (al_num_eq(bv, 3) and (x >= 0)) or al_num_eq(xv, 3)):
+        return [6, 0, 0]
+    elif (al_num_eq(bv, 3) and (x < 0)):
         return [2, d, d]
     else:
         return [3, 0, 0]
@@ -407,6 +414,8 @@ def xcl_store(st, ea, w: int, v: int, sp: int):
         return cons(st, "secret stored into the public context struct")
     elif (al_num_eq(v, 2) and al_num_eq(k, 4)):
         return cons(st, "secret stored to pc-relative global memory")
+    elif (al_num_eq(v, 2) and al_num_eq(k, 6)):
+        return cons(st, "secret stored through a pointer that may alias context or global memory")
     elif al_num_eq(k, 5):
         return cons(st, "secret-indexed memory access")
     else:
@@ -484,7 +493,7 @@ def xcl_saddr_err(st, ins):
     else:
         return None
 
-# Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates.
+# Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0.
 def xcl_addi_v(v: int, imm: int) -> int:
     if al_num_eq(xcl_k(v), 5):
         return xcl_spv(al_wrap((xcl_splo(v) + imm)), al_wrap((xcl_sphi(v) + imm)))
@@ -492,6 +501,8 @@ def xcl_addi_v(v: int, imm: int) -> int:
         return 2
     elif al_truthy(xcl_stk_p(v)):
         return 4
+    elif (al_num_eq(v, 3) or al_num_eq(v, 0)):
+        return 0
     elif ((imm >= 0) and (xcl_ub(v) >= 0)):
         return xcl_pv(al_wrap((xcl_ub(v) + imm)))
     else:
@@ -501,8 +512,6 @@ def xcl_addi_v(v: int, imm: int) -> int:
 def xcl_add2_v(a: int, b: int) -> int:
     if (al_num_eq(a, 2) or al_num_eq(b, 2)):
         return 2
-    elif (al_num_eq(a, 3) or al_num_eq(b, 3)):
-        return 3
     elif (al_num_eq(xcl_k(a), 5) and (xcl_ub(b) >= 0)):
         return xcl_spv(xcl_splo(a), al_wrap((xcl_sphi(a) + xcl_ub(b))))
     elif (al_num_eq(xcl_k(b), 5) and (xcl_ub(a) >= 0)):
@@ -512,7 +521,7 @@ def xcl_add2_v(a: int, b: int) -> int:
     else:
         return xcl_norm(xcl_join(a, b))
 
-# Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
+# Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join).
 def xcl_lea_v(st, mem) -> int:
     b = al_at(mem, 0)
     x = al_at(mem, 1)
@@ -521,8 +530,8 @@ def xcl_lea_v(st, mem) -> int:
     xv = (xcl_rv(st, x) if (x >= 0) else xcl_pv(0))
     if (al_num_eq(bv, 2) or al_num_eq(xv, 2)):
         return 2
-    elif (al_num_eq(b, -2) or al_num_eq(bv, 3) or al_num_eq(xv, 3)):
-        return 3
+    elif al_num_eq(b, -2):
+        return 0
     elif (al_num_eq(xcl_k(bv), 5) and (xcl_ub(xv) >= 0)):
         return xcl_spv(al_wrap((xcl_splo(bv) + d)), al_wrap((al_wrap((xcl_sphi(bv) + d)) + al_wrap((xcl_ub(xv) * al_at(mem, 5))))))
     else:
@@ -549,7 +558,7 @@ def xcl_step_stack(st, ins, op: int, av):
         if (al_num_eq(dv, 2) or al_num_eq(cv, 2)):
             return cons(st, ["secret-indexed memory access"])
         else:
-            r = xcl_store(st, ([1, 0, 0] if al_truthy(xcl_stk_p(dv)) else ([2, 0, 0] if al_num_eq(dv, 3) else [3, 0, 0])), 1, xcl_rv(st, 0), xcl_rv(st, spk))
+            r = xcl_store(st, ([1, 0, 0] if al_truthy(xcl_stk_p(dv)) else ([6, 0, 0] if al_num_eq(dv, 0) else ([2, 0, 0] if al_num_eq(dv, 3) else [3, 0, 0]))), 1, xcl_rv(st, 0), xcl_rv(st, spk))
             return cons(
                 xcl_set(xcl_set(xcl_set(head(r), 7, xcl_norm(dv)), 1, xcl_pv(0)), 81, -1),
                 (None if (tail(r) is None) else [tail(r)])
@@ -593,7 +602,8 @@ def xcl_step(st, ins, av):
         elif al_num_eq(op, 11):
             return xcl_finish(st, ins, xcl_addi_v(xcl_rv(st, head(al_at(ins, 3))), al_at(ins, 9)), av, e0)
         elif al_num_eq(op, 12):
-            return xcl_finish(st, ins, xcl_lea_v(st, al_at(ins, 4)), av, e0)
+            lv_2 = xcl_lea_v(st, al_at(ins, 4))
+            return xcl_finish(st, ins, (lv_2 if (al_at(ins, 3) is None) else xcl_join(xcl_jkeys(st, al_at(ins, 3), -1), lv_2)), av, e0)
         elif al_num_eq(op, 13):
             return xcl_finish(st, ins, xcl_norm(gv), av, (cons("bit scan of a secret operand", e0) if al_num_eq(gv, 2) else e0))
         elif al_num_eq(op, 16):
@@ -1509,10 +1519,10 @@ def xcl_x86_movs(code: str, p0: int, q: int, end: int, pf: int, rex: int, b: int
         elif al_num_eq(b, 141):
             if al_num_eq(al_at(mr, 1), 3):
                 return xcl_bad(n, "lea with a register operand")
+            elif (al_num_eq(w, 8) or al_num_eq(al_at(al_at(mr, 4), 0), -2)):
+                return xcl_ins(n, 12, [gk], ([gk] if al_num_eq(w, 2) else None), xcl_memw(al_at(mr, 4), 0, 0), -1, "lea")
             elif al_num_eq(w, 2):
                 return xcl_ins(n, 0, [gk], cons(gk, xcl_mregs(al_at(mr, 4))), None, -1, "lea")
-            elif al_num_eq(w, 8):
-                return xcl_ins(n, 12, [gk], None, xcl_memw(al_at(mr, 4), 0, 0), -1, "lea")
             else:
                 return xcl_ins(n, 0, [gk], xcl_mregs(al_at(mr, 4)), None, -1, "lea")
         elif (not al_num_eq((al_at(mr, 2) & 7), 0)):

@@ -4450,7 +4450,7 @@ func xaAirRtW1dKeccakBuiltins() any {
 						[]any{
 							alSym("call-void"),
 							"rt_w1d_sb_charge",
-							[]any{alSym("+"), 4, []any{alSym("shr"), alSym("n"), 5}},
+							[]any{alSym("*"), 4, []any{alSym("+"), []any{alSym("udiv"), alSym("n"), alSym("r")}, 2}},
 						},
 					},
 					[]any{
@@ -4554,7 +4554,15 @@ func xaAirRtW1dKeccakBuiltins() any {
 						[]any{
 							alSym("call-void"),
 							"rt_w1d_sb_charge",
-							[]any{alSym("+"), 4, []any{alSym("shr"), []any{alSym("+"), alSym("n"), alSym("o")}, 5}},
+							[]any{
+								alSym("*"),
+								4,
+								[]any{
+									alSym("+"),
+									[]any{alSym("+"), []any{alSym("udiv"), alSym("n"), alSym("r")}, 2},
+									[]any{alSym("udiv"), alSym("o"), alSym("r")},
+								},
+							},
 						},
 					},
 					[]any{
@@ -5260,9 +5268,13 @@ func xaAirRtW1dKeccak4Builtins() any {
 							alSym("call-void"),
 							"rt_w1d_sb_charge",
 							[]any{
-								alSym("+"),
+								alSym("*"),
 								16,
-								[]any{alSym("shr"), []any{alSym("+"), alSym("n4"), []any{alSym("shl"), alSym("o"), 2}}, 5},
+								[]any{
+									alSym("+"),
+									[]any{alSym("+"), []any{alSym("udiv"), []any{alSym("shr"), alSym("n4"), 2}, alSym("r")}, 2},
+									[]any{alSym("udiv"), alSym("o"), alSym("r")},
+								},
 							},
 						},
 					},
