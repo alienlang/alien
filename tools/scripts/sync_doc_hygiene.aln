@@ -6,7 +6,7 @@
 ;;; delimited 2-column README-ICON-TABLE HTML blocks), verifies paired
 ;;; <!-- BENCH:<NAME>:START/END --> markers, catches unmatched ](target) garbled
 ;;; Markdown link tails, guards against OSS IP leaks, flags stale pre-migration
-;;; CLI paths, and enforces Makefile verify:/test-* target and layout-dir doc sync.
+;;; CLI paths, and enforces Makefile verify:/test-* target, layout-dir, and rendered-lang doc sync.
 
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
@@ -14,7 +14,7 @@
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
           sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
-          sdh-check-test-targets sdh-check-layout-dirs)
+          sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -2338,4 +2338,311 @@
                    (if (null txt)
                      (append dir-errs (list "[ERROR] README.md: failed to read doc file"))
                      (append dir-errs
-                       (sdh-check-doc-layout-dirs "README.md" (sdh-doc-visible-text txt) dirs nil)))))))))))))
+                       (sdh-check-doc-layout-dirs "README.md" (sdh-doc-visible-text txt) dirs nil))))))))))))
+  ;; ===========================================================================
+  ;; Rendered Language Subdirectory Documentation Guard (docs/rendered/*)
+  ;; ===========================================================================
+
+  ;; Probes sys-lstat under xa-try so EACCES/ELOOP/etc. return nil instead of throwing.
+  (def- sdh-try-lstat ((p str)) -> (? (list any)) (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> (? (list any)) (sys-lstat p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Returns t when byte b is an allowed ASCII left boundary before a rendered-language directory token.
+  (def- sdh-rendered-left-delim-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)
+        (fx= b 96) (fx= b 40) (fx= b 91) (fx= b 123) (fx= b 60)
+        (fx= b 34) (fx= b 39) (fx= b 44) (fx= b 59) (fx= b 124)
+        (fx= b 42) (fx= b 62)))
+
+  ;; Returns t when byte b is an allowed ASCII right boundary immediately after a rendered-language directory token.
+  (def- sdh-rendered-right-delim-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)
+        (fx= b 96) (fx= b 41) (fx= b 93) (fx= b 125) (fx= b 62)
+        (fx= b 34) (fx= b 39) (fx= b 44) (fx= b 59) (fx= b 124)
+        (fx= b 42)))
+
+  ;; Returns t when hit in doc-txt has an allowed left delimiter or an explicit "./" preceded by an allowed left delimiter.
+  (def- sdh-rendered-left-boundary-p ((doc-txt str) (hit i64)) -> bool
+    (cond
+      ((fx= hit 0) t)
+      ((sdh-rendered-left-delim-p (byte doc-txt (fx- hit 1))) t)
+      ((and (fx>= hit 2)
+            (fx= (byte doc-txt (fx- hit 1)) 47)
+            (fx= (byte doc-txt (fx- hit 2)) 46)
+            (or (fx= hit 2) (sdh-rendered-left-delim-p (byte doc-txt (fx- hit 3)))))
+       t)
+      (t nil)))
+
+  ;; Returns t when end-pos in doc-txt is at EOF or followed by an allowed ASCII right delimiter.
+  (def- sdh-rendered-right-boundary-p ((doc-txt str) (end-pos i64)) -> bool
+    (let ((n (len doc-txt)))
+      (or (fx>= end-pos n) (sdh-rendered-right-delim-p (byte doc-txt end-pos)))))
+
+  ;; Returns t when doc-txt visibly mentions dir-tok with strict ASCII left (or "./") and right delimiter boundaries.
+  (def- sdh-doc-mentions-dir-exact-loop ((doc-txt str) (dir-tok str) (pos i64) (tn i64)) -> bool
+    (let ((hit (string-find doc-txt dir-tok pos)))
+      (cond
+        ((fx< hit 0) nil)
+        ((and (sdh-rendered-left-boundary-p doc-txt hit)
+              (sdh-rendered-right-boundary-p doc-txt (fx+ hit tn)))
+         t)
+        (t (sdh-doc-mentions-dir-exact-loop doc-txt dir-tok (fx+ hit 1) tn)))))
+
+  ;; Skips up to 3 leading ASCII space bytes starting at line[i..n), returning the next index.
+  (def- sdh-skip-spaces-max3 ((line str) (i i64) (n i64) (rem i64)) -> i64
+    (if (and (fx> rem 0) (fx< i n) (fx= (byte line i) 32))
+      (sdh-skip-spaces-max3 line (fx+ i 1) n (fx- rem 1))
+      i))
+
+  ;; Returns t when line starts a Markdown link reference definition (0..3 leading spaces + "[label]:").
+  (def- sdh-md-ref-def-line-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (sdh-skip-spaces-max3 line 0 n 3)))
+      (if (or (fx>= i n) (not (fx= (byte line i) 91)))
+        nil
+        (let ((rb (bytes-find-byte line (fx+ i 1) 93)))
+          (and (fx> rb (fx+ i 1))
+               (fx< (fx+ rb 1) n)
+               (fx= (byte line (fx+ rb 1)) 58))))))
+
+  ;; Scans line[i..n) from '<' to the matching '>' of a raw HTML tag (honoring quoted attributes), returning index after '>' or -1.
+  (def- sdh-scan-html-tag-end ((line str) (i i64) (n i64) (qch i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((fx> qch 0)
+           (if (fx= b qch)
+             (sdh-scan-html-tag-end line (fx+ i 1) n 0)
+             (sdh-scan-html-tag-end line (fx+ i 1) n qch)))
+          ((or (fx= b 34) (fx= b 39))
+           (sdh-scan-html-tag-end line (fx+ i 1) n b))
+          ((fx= b 62) (fx+ i 1))
+          (t (sdh-scan-html-tag-end line (fx+ i 1) n 0))))))
+
+  ;; Scans line[i..n) from an opening quote byte qch inside a Markdown link destination, returning index after closing quote or n.
+  (def- sdh-scan-md-title-end ((line str) (i i64) (n i64) (qch i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (sdh-scan-md-title-end line (fx+ i 2) n qch))
+          ((fx= b qch) (fx+ i 1))
+          (t (sdh-scan-md-title-end line (fx+ i 1) n qch))))))
+
+  ;; Strips quoted link title text inside a Markdown link parenthesized tail "(dest "title")", keeping destination text.
+  (def- sdh-strip-md-link-parens ((line str) (i i64) (n i64) (depth i64) (after-ws bool) (acc (list str))) -> (vec any)
+    (if (fx>= i n)
+      (vec (bytes-concat (reverse acc)) n)
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (sdh-strip-md-link-parens line (fx+ i 2) n depth nil (cons (sub line i (fx+ i 2)) acc)))
+          ((fx= b 40)
+           (sdh-strip-md-link-parens line (fx+ i 1) n (fx+ depth 1) nil (cons "(" acc)))
+          ((fx= b 41)
+           (if (fx<= depth 1)
+             (vec (bytes-concat (reverse (cons ")" acc))) (fx+ i 1))
+             (sdh-strip-md-link-parens line (fx+ i 1) n (fx- depth 1) nil (cons ")" acc))))
+          ((or (fx= b 32) (fx= b 9))
+           (sdh-strip-md-link-parens line (fx+ i 1) n depth t (cons " " acc)))
+          ((and after-ws (or (fx= b 34) (fx= b 39)))
+           (let ((te (sdh-scan-md-title-end line (fx+ i 1) n b)))
+             (sdh-strip-md-link-parens line te n depth nil (cons " " acc))))
+          (t
+           (sdh-strip-md-link-parens line (fx+ i 1) n depth nil (cons (sub line i (fx+ i 1)) acc)))))))
+
+  ;; Strips all HTML comments (including inline/list/blockquote/EOF), raw HTML tags, and Markdown link titles on one line.
+  (def- sdh-rendered-strip-line-loop ((line str) (i i64) (n i64) (in-comm bool) (acc (list str))) -> (vec any)
+    (cond
+      ((fx>= i n) (vec (bytes-concat (reverse acc)) in-comm))
+      (in-comm
+       (let ((cl-end (sdh-find-html-comment-end line i)))
+         (if (fx< cl-end 0)
+           (vec (bytes-concat (reverse acc)) t)
+           (sdh-rendered-strip-line-loop line cl-end n nil (cons " " acc)))))
+      (t
+       (let ((b (byte line i)))
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)
+                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96) (fx= nx 60))))
+            (sdh-rendered-strip-line-loop line (fx+ i 2) n nil (cons (sub line i (fx+ i 2)) acc)))
+           ((fx= b 96)
+            (let* ((end-run (sdh-skip-byte-run line i n 96))
+                   (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i)))
+                   (nxt (if (fx>= close-bt 0) close-bt end-run)))
+              (sdh-rendered-strip-line-loop line nxt n nil (cons (sub line i nxt) acc))))
+           ((and (fx= b 60) (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
+            (let ((cl-end (sdh-find-html-comment-end line (fx+ i 2))))
+              (if (fx>= cl-end 0)
+                (sdh-rendered-strip-line-loop line cl-end n nil (cons " " acc))
+                (vec (bytes-concat (reverse acc)) t))))
+           ((and (fx= b 60) (fx< (fx+ i 1) n)
+                 (let ((nx (byte line (fx+ i 1))))
+                   (or (fx= nx 47) (fx= nx 33) (and (fx>= nx 65) (fx<= nx 90)) (and (fx>= nx 97) (fx<= nx 122)))))
+            (let ((te (sdh-scan-html-tag-end line (fx+ i 1) n 0)))
+              (if (fx>= te 0)
+                (sdh-rendered-strip-line-loop line te n nil (cons " " acc))
+                (sdh-rendered-strip-line-loop line (fx+ i 1) n nil (cons "<" acc)))))
+           ((and (fx= b 93) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 40))
+            (let* ((pr (sdh-strip-md-link-parens line (fx+ i 2) n 1 nil nil))
+                   (ptxt (at pr 0))
+                   (pnxt (at pr 1)))
+              (sdh-rendered-strip-line-loop line pnxt n nil (cons (cat "](" ptxt) acc))))
+           (t
+            (sdh-rendered-strip-line-loop line (fx+ i 1) n nil (cons (sub line i (fx+ i 1)) acc))))))))
+
+  ;; Walks Markdown lines stripping all HTML comments, raw HTML tags, link titles, and ref definitions outside fences.
+  (def- sdh-rendered-visible-lines-loop ((lines (list str)) fence-state (in-comm bool) (acc (list str))) -> str
+    (if (null lines)
+      (string-join (reverse acc) "\n")
+      (let* ((line (car lines))
+             (fr (if in-comm (vec nil fence-state nil) (sdh-step-fence line fence-state)))
+             (in-fence (at fr 0))
+             (next-fence (at fr 1)))
+        (cond
+          (in-fence
+           (sdh-rendered-visible-lines-loop (cdr lines) next-fence in-comm (cons line acc)))
+          ((and (not in-comm) (sdh-md-ref-def-line-p line))
+           (sdh-rendered-visible-lines-loop (cdr lines) next-fence nil (cons "" acc)))
+          (t
+           (let* ((cr (sdh-rendered-strip-line-loop line 0 (len line) in-comm nil))
+                  (vis (at cr 0))
+                  (next-comm (at cr 1)))
+             (sdh-rendered-visible-lines-loop (cdr lines) next-fence next-comm (cons vis acc))))))))
+
+  ;; Returns visible text for rendered-language checks (all HTML comments, raw HTML tags, link titles, and ref defs stripped).
+  (def- sdh-rendered-visible-text ((txt str)) -> str
+    (sdh-rendered-visible-lines-loop (s/split-lines txt) nil nil nil))
+
+  ;; Returns t when doc-txt visibly documents rendered language lang as "<lang>/", "rendered/<lang>/", or "docs/rendered/<lang>/".
+  (def- sdh-doc-mentions-rendered-lang-p ((doc-txt str) (lang str)) -> bool
+    (let ((t1 (cat lang "/"))
+          (t2 (cat "rendered/" lang "/"))
+          (t3 (cat "docs/rendered/" lang "/")))
+      (or (sdh-doc-mentions-dir-exact-loop doc-txt t1 0 (len t1))
+          (sdh-doc-mentions-dir-exact-loop doc-txt t2 0 (len t2))
+          (sdh-doc-mentions-dir-exact-loop doc-txt t3 0 (len t3)))))
+
+  ;; Returns t when mode bits grant execute without read for any permission class (preventing nil-readdir empty-dir confirmation).
+  (def- sdh-dir-search-without-read-p ((mode i64)) -> bool
+    (or (and (fx= (fxand mode 64) 64) (fx= (fxand mode 256) 0))
+        (and (fx= (fxand mode 8) 8) (fx= (fxand mode 32) 0))
+        (and (fx= (fxand mode 1) 1) (fx= (fxand mode 4) 0))))
+
+  ;; Verifies whether a nil sys-readdir on dir genuinely means an empty readable directory, returning an error message or nil.
+  (def- sdh-empty-dir-error ((dir str)) -> (? str) (!fs-ro !try)
+    (let ((probe (sdh-try-lstat (sh/path-join dir "."))))
+      (cond
+        ((null probe) (cat "[ERROR] " dir ": failed to read directory"))
+        ((not (fx= (fxand (nth 2 probe) 61440) 16384))
+         (cat "[ERROR] " dir ": expected a directory"))
+        ((sdh-dir-search-without-read-p (nth 2 probe))
+         (cat "[ERROR] " dir ": cannot verify directory is readable"))
+        (t nil))))
+
+  ;; Classifies immediate non-hidden entries under docs/rendered/ via one lstat each, failing closed on errors/symlinks/special files.
+  (def- sdh-collect-rendered-entries-loop ((root str) (abs-dir str) (ents (list str))
+                                           (langs-rev (list str)) (errs-rev (list str)))
+    -> (pair (list str) (list str)) (!fs-ro !try)
+    (if (null ents)
+      (cons (s/sort-strings langs-rev) (reverse errs-rev))
+      (let ((e (car ents)))
+        (if (s/starts-with e ".")
+          (sdh-collect-rendered-entries-loop root abs-dir (cdr ents) langs-rev errs-rev)
+          (let* ((rel (cat "docs/rendered/" e))
+                 (raw-p (path/normalize-lexical (sh/path-join abs-dir e)))
+                 (st (sdh-try-lstat raw-p)))
+            (if (null st)
+              (sdh-collect-rendered-entries-loop root abs-dir (cdr ents) langs-rev
+                (cons (cat "[ERROR] " rel ": failed to lstat entry under docs/rendered/") errs-rev))
+              (let ((ft (fxand (nth 2 st) 61440)))
+                (cond
+                  ((fx= ft 40960)
+                   (sdh-collect-rendered-entries-loop root abs-dir (cdr ents) langs-rev
+                     (cons (cat "[SYMLINK] " rel ": refusing symlinked entry under docs/rendered/") errs-rev)))
+                  ((fx= ft 16384)
+                   (let ((cr (fs/resolve-canonical root rel)))
+                     (if (or (null (car cr)) (not (equal (cdr cr) raw-p)))
+                       (sdh-collect-rendered-entries-loop root abs-dir (cdr ents) langs-rev
+                         (cons (cat "[SYMLINK] " rel ": refusing directory traversing symlink") errs-rev))
+                       (sdh-collect-rendered-entries-loop root abs-dir (cdr ents)
+                         (cons e langs-rev) errs-rev))))
+                  ((fx= ft 32768)
+                   (sdh-collect-rendered-entries-loop root abs-dir (cdr ents) langs-rev errs-rev))
+                  (t
+                   (sdh-collect-rendered-entries-loop root abs-dir (cdr ents) langs-rev
+                     (cons (cat "[ERROR] " rel ": unsupported non-regular entry under docs/rendered/") errs-rev)))))))))))
+
+  ;; Discovers immediate language subdirectories under docs/rendered/ while failing closed on symlinks, non-dirs, and unreadable dirs.
+  (def- sdh-collect-rendered-langs ((root str)) -> (pair (list str) (list str)) (!fs-ro !try)
+    (let* ((docs-p (path/normalize-lexical (sh/path-join root "docs")))
+           (rend-p (path/normalize-lexical (sh/path-join root "docs/rendered")))
+           (dst (sdh-try-lstat docs-p))
+           (rst (sdh-try-lstat rend-p)))
+      (cond
+        ((and (not (null dst)) (fx= (fxand (nth 2 dst) 61440) 40960))
+         (cons nil (list "[SYMLINK] docs/: refusing symlinked docs/ directory")))
+        ((null rst)
+         (cons nil nil))
+        ((fx= (fxand (nth 2 rst) 61440) 40960)
+         (cons nil (list "[SYMLINK] docs/rendered/: refusing symlinked docs/rendered/ directory")))
+        ((not (fx= (fxand (nth 2 rst) 61440) 16384))
+         (cons nil (list "[ERROR] docs/rendered: expected a directory")))
+        (t
+         (let ((cr (fs/resolve-canonical root "docs/rendered")))
+           (if (or (null (car cr)) (not (equal (cdr cr) rend-p)))
+             (cons nil (list "[SYMLINK] docs/rendered/: refusing directory traversing symlink"))
+             (let ((ents (sys-readdir rend-p)))
+               (if (null ents)
+                 (let ((prob (sdh-empty-dir-error rend-p)))
+                   (cons nil (if (null prob) nil (list prob))))
+                 (sdh-collect-rendered-entries-loop root rend-p ents nil nil)))))))))
+
+  ;; Accumulates [RENDERED-LANG-DOC] errors for rendered language subdirs missing from doc-rel.
+  (def- sdh-check-doc-rendered-langs ((doc-rel str) (doc-txt str) (langs (list str))
+                                      (errs-rev (list str))) -> (list str)
+    (if (null langs)
+      (reverse errs-rev)
+      (let* ((lang (car langs))
+             (ok (sdh-doc-mentions-rendered-lang-p doc-txt lang))
+             (e1 (if ok
+                   errs-rev
+                   (cons (cat "[RENDERED-LANG-DOC] " doc-rel
+                              ": rendered language directory 'docs/rendered/" lang "/' is not documented")
+                         errs-rev))))
+        (sdh-check-doc-rendered-langs doc-rel doc-txt (cdr langs) e1))))
+
+  ;; Checks one required doc file under root for visible coverage of all docs/rendered/<lang>/ subdirs.
+  (def- sdh-check-one-rendered-doc ((root str) (doc-rel str) (langs (list str))) -> (list str) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
+           (st (sdh-try-lstat raw-p)))
+      (cond
+        ((null st)
+         (list (cat "[RENDERED-LANG-DOC] " doc-rel ": required documentation file is missing")))
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
+        (t
+         (let ((vr (sdh-verify-direct-file root doc-rel)))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
+             (let ((txt (sdh-read-file-fast raw-p)))
+               (if (null txt)
+                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
+                 (sdh-check-doc-rendered-langs doc-rel (sdh-rendered-visible-text txt) langs nil)))))))))
+
+  ;; Verifies that every immediate non-hidden subdir under docs/rendered/ is visibly documented in docs/rendered/README.md and docs/README.md.
+  (def sdh-check-rendered-langs ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((cr (sdh-collect-rendered-langs root))
+           (langs (car cr))
+           (dir-errs (cdr cr)))
+      (if (null langs)
+        dir-errs
+        (append dir-errs
+          (append (sdh-check-one-rendered-doc root "docs/rendered/README.md" langs)
+                  (sdh-check-one-rendered-doc root "docs/README.md" langs))))))
+)

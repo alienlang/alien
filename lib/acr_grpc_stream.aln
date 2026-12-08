@@ -554,6 +554,7 @@
     (unacked i64)
     (headers-done bool)
     (http-status i64)
+    (interim i64)
     (headers (map str str))
     (trailers (map str str))
     (in-buf GrpcInput)
@@ -586,6 +587,8 @@
     (peer-max-frame i64)
     (peer-max-streams i64)
     (goaway-in bool)
+    (got-settings bool)
+    (ctl-recv i64)
     (max-recv i64)
     (max-send i64)
     (wbuf (list str)))
@@ -784,7 +787,7 @@
                            (fx+ (net/acr-monotonic-ns) (fx* (gc/imin timeout-ms 86400000) 1000000))
                            0))
                (pairs (gc-req-pairs (gcconn-scheme st) (gcconn-authority st) path md timeout-ms))
-               (s (make-gcstream (gcconn-peer-init-win st) (mq-empty) 0 0 nil nil (gc-stream-win) 0 nil 0
+               (s (make-gcstream (gcconn-peer-init-win st) (mq-empty) 0 0 nil nil (gc-stream-win) 0 nil 0 0
                     (map) (map) (grpc-input-empty) (mq-empty) nil 0 "" deadline nil nil nil nil))
                (st1 (gc-emit-headers (gc-put (gcconn-with-next-sid st (fx+ sid 2)) sid s) sid pairs nil)))
           (gt/grpc-send reply-to (GcOpenRes tok sid))
@@ -937,12 +940,20 @@
         ((fx< code 0) (cons 13 "missing or malformed grpc-status"))
         (t (cons code msg)))))
 
-  ;; Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+  ;; Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+  ;; and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
   (def- gc-fatal ((st GcConn) (code i64) (detail str)) -> (? GcConn) (!io !actors !try)
     (let ((st1 (gc-push st (h2/acr-h2-frame-goaway 0 code detail))))
       (gc-flush st1)
-      (gc-shutdown st1 detail)
+      (gc-closed-loop (gc-shutdown st1 detail))
       nil))
+
+  ;; Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+  (def- gc-ctl-reserve ((st GcConn)) -> (? GcConn) (!io !actors !try)
+    (let ((nrecv (fx+ (gcconn-ctl-recv st) 1)))
+      (if (fx> nrecv (h2/acr-h2-max-ctl-frames))
+        (gc-fatal st 11 "control frame flood")
+        (gcconn-with-ctl-recv st nrecv))))
 
   ;; Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
   (def- gc-finish-headers ((st GcConn) (sid i64) (block str) (es bool)) -> (? GcConn) (!io !actors !try)
@@ -961,10 +972,14 @@
                        (hdrs (gc/md-decode (cdr pr))))
                   (cond
                     ((and (fx>= hst 100) (fx< hst 200))
-                     (if es
-                       (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 1)) sid 13
-                         "END_STREAM on informational response" (map))
-                       st1))
+                     (cond
+                       ((or es (fx= hst 101))
+                        (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 1)) sid 13
+                          "invalid informational response" (map)))
+                       ((fx>= (gcstream-interim s) 8)
+                        (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 11)) sid 13
+                          "too many interim responses" (map)))
+                       (t (gc-put st1 sid (gcstream-with-interim s (fx+ (gcstream-interim s) 1))))))
                     (es
                      (let* ((st-msg (gc-resolve-status hst hdrs (map) t))
                             (s1 (gcstream-with-headers (gcstream-with-http-status (gcstream-with-headers-done s t) hst) hdrs)))
@@ -1136,6 +1151,9 @@
                 (gc-finish-headers
                   (gcconn-with-cont-es (gcconn-with-cont-chunks (gcconn-with-cont-sid st 0) nil) nil)
                   sid (bytes-concat (reverse chunks)) (gcconn-cont-es st)))))))
+        ;; RFC 9113 Section 3.4: the server connection preface is a non-ACK SETTINGS frame.
+        ((and (not (gcconn-got-settings st)) (not (and (fx= ftype 4) (fx= (fxand flags 1) 0))))
+         (gc-fatal st 1 "first server frame must be SETTINGS"))
         ((fx= ftype 0) (gc-on-data st frame))
         ((fx= ftype 1)
          (let ((es (not (fx= (fxand flags 1) 0)))
@@ -1152,11 +1170,16 @@
         ((fx= ftype 4)
          (if (not (fx= (fxand flags 1) 0)) st
            (let ((r (gc-settings-loop st payload 0)))
-             (if (fx= (car r) 0)
-               (gc-drain (gc-push (cdr r) (h2/acr-h2-frame-settings-ack)))
-               (gc-fatal st (car r) "invalid SETTINGS")))))
+             (if (not (fx= (car r) 0))
+               (gc-fatal st (car r) "invalid SETTINGS")
+               (let ((st1 (gc-ctl-reserve (gcconn-with-got-settings (cdr r) t))))
+                 (if (null st1) nil (gc-drain (gc-push st1 (h2/acr-h2-frame-settings-ack)))))))))
+        ;; SETTINGS_ENABLE_PUSH=0 is always advertised, so PUSH_PROMISE is a PROTOCOL_ERROR.
+        ((fx= ftype 5) (gc-fatal st 1 "PUSH_PROMISE received with ENABLE_PUSH=0"))
         ((fx= ftype 6)
-         (if (fx= (fxand flags 1) 0) (gc-push st (h2/acr-h2-frame-ping payload t)) st))
+         (if (not (fx= (fxand flags 1) 0)) st
+           (let ((st1 (gc-ctl-reserve st)))
+             (if (null st1) nil (gc-push st1 (h2/acr-h2-frame-ping payload t))))))
         ((fx= ftype 7)
          (let ((lsid (fxand (gc/rd-u32 payload 0) 2147483647))
                (ecode (gc/rd-u32 payload 4)))
@@ -1288,7 +1311,7 @@
                               ((reader (pid GcReadAck))
                                (spawn (lambda () (monitor me) (gt/tr-watch tr) (gc-reader-loop tr "" me)) nil))
                               (st (make-gcconn tr scheme auth (h2/acr-h2-hpack-new 4096) (h2/acr-h2-hpack-new 4096)
-                                    (map) 1 0 nil nil (gc-conn-win) 0 65535 65535 16384 100 nil mr ms nil)))
+                                    (map) 1 0 nil nil (gc-conn-win) 0 65535 65535 16384 100 nil nil 0 mr ms nil)))
                          (monitor reader)
                          (gc-loop st reader)))
                        nil)))

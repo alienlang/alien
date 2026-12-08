@@ -25,6 +25,15 @@ typedef struct {
     uint64_t step; /* One-based; betas must stay fixed across steps. */
 } rt_adam_clippy_options_t;
 
+#define RT_ADAM_CLIPPY_FLAG_NONE       0u
+#define RT_ADAM_CLIPPY_FLAG_TENSORWISE (1u << 0)
+
+typedef struct {
+    rt_adam_clippy_options_t base;
+    uint32_t flags;    /* RT_ADAM_CLIPPY_FLAG_* bitmask (0 = elementwise, 1 = tensorwise). */
+    uint32_t reserved; /* Must be 0. */
+} rt_adam_clippy_v3_options_t;
+
 typedef struct {
     float lr, beta1, beta2, eps, weight_decay;
     rt_shampoo_graft_t graft;
@@ -49,18 +58,30 @@ static inline bool rt_shampoo_hyper(float lr, float b1, float b2, float eps, flo
            eps > 0 && isfinite(eps) && wd >= 0 && isfinite(wd) && isfinite(lr * wd);
 }
 
+static inline bool rt_shampoo_adam_hyper(float lr, float b1, float b2, float eps, float wd) {
+    return lr >= 0 && isfinite(lr) && b1 >= 0 && b1 < 1 && b2 >= 0 && b2 <= 1 &&
+           eps > 0 && isfinite(eps) && wd >= 0 && isfinite(wd) && isfinite(lr * wd);
+}
+
 static inline rt_shampoo_adam_args rt_shampoo_adam_constants(float lr, float b1, float b2,
         float eps, float wd, float scale, float g1, float g2, uint64_t step) {
-    return (rt_shampoo_adam_args){b1, b2, 1.f - b1, 1.f - b2,
+    bool cumulative_v = (b2 == 1.0f);
+    return (rt_shampoo_adam_args){b1, b2, 1.f - b1, cumulative_v ? 1.f : (1.f - b2),
         (float)(1. - pow((double)b1, (double)step)),
-        (float)(1. - pow((double)b2, (double)step)), lr, eps, lr * wd, scale, g1, g2};
+        cumulative_v ? 1.f : (float)(1. - pow((double)b2, (double)step)),
+        lr, eps, lr * wd, scale, g1, g2};
 }
 
 static inline bool rt_shampoo_adam_valid(rt_shampoo_dtype_t dtype, const rt_adam_clippy_options_t *o) {
     return (dtype == RT_SHAMPOO_F32 || dtype == RT_SHAMPOO_BF16) && o && o->step &&
-           rt_shampoo_hyper(o->lr, o->beta1, o->beta2, o->eps, o->weight_decay) &&
+           rt_shampoo_adam_hyper(o->lr, o->beta1, o->beta2, o->eps, o->weight_decay) &&
            o->grad_scale >= 0 && isfinite(o->grad_scale) && o->gamma1 >= 0 && isfinite(o->gamma1) &&
            o->gamma2 >= 0 && isfinite(o->gamma2);
+}
+
+static inline bool rt_shampoo_adam_v3_valid(rt_shampoo_dtype_t dtype, const rt_adam_clippy_v3_options_t *o) {
+    return o && rt_shampoo_adam_valid(dtype, &o->base) &&
+           (o->flags & ~RT_ADAM_CLIPPY_FLAG_TENSORWISE) == 0u && o->reserved == 0u;
 }
 
 static inline float rt_shampoo_bits_f32(uint32_t bits) {
@@ -123,6 +144,27 @@ static inline float rt_shampoo_fmax_nan(float a, float b) {
     return (isnan(a) || isnan(b)) ? (a + b) : fmaxf(a, b);
 }
 
+static inline double rt_shampoo_fmax_nan_f64(double a, double b) {
+    return (isnan(a) || isnan(b)) ? (a + b) : fmax(a, b);
+}
+
+/* FP64 unclipped step prevents premature f32 overflow before tensorwise scaling. */
+static inline double rt_shampoo_step_f64(float m, float vv, const rt_shampoo_adam_args *p) {
+    return (double)p->lr * (((double)m / (double)p->bc1) / (sqrt((double)vv / (double)p->bc2) + (double)p->eps));
+}
+
+/* FP64 ratio prevents premature f32 overflow on finite |step| / small limit. */
+static inline double rt_shampoo_clip_ratio_f64(double step, float limit) {
+    double a = fabs(step), lim = (double)limit;
+    if (lim == 0.0) return (a > 0.0) ? (double)INFINITY : a;
+    return a / lim;
+}
+
+static inline double rt_shampoo_clip_scale_f64(double max_ratio) {
+    if (max_ratio > 1.0) return 1.0 / max_ratio;
+    return isnan(max_ratio) ? max_ratio : 1.0;
+}
+
 /* v_max is the running maximum of the uncorrected second moment. Clippy
  * bounds the adaptive step using the pre-decay weight; decoupled decay is
  * separate. v_max and shadow may independently be NULL/0. All buffers are
@@ -141,6 +183,45 @@ static inline rt_shampoo_status_t rt_cpu_adam_clippy_step(float *weights, uint16
         float step = p.lr * ((m[i] / p.bc1) / (sqrtf(vv / p.bc2) + p.eps));
         float limit = fmaf(p.gamma1, fabsf(w), p.gamma2);
         weights[i] = fmaf(-p.decay, w, w) - rt_shampoo_fmax_nan(-limit, rt_shampoo_fmin_nan(limit, step));
+        if (shadow) shadow[i] = rt_shampoo_narrow(weights[i], RT_SHAMPOO_BF16);
+    }
+    return RT_SHAMPOO_OK;
+}
+
+/* AdamClippy V3 step supporting beta2 == 1.0 (cumulative Adagrad-hybrid v) and
+ * opt-in tensorwise relative clipping (RT_ADAM_CLIPPY_FLAG_TENSORWISE). Pass 1
+ * is strictly read-only and reduces max_ratio in FP64; pass 2 commits moments
+ * and weights atomically. When flags == 0, behavior matches rt_cpu_adam_clippy_step. */
+static inline rt_shampoo_status_t rt_cpu_adam_clippy_v3_step(float *weights, uint16_t *shadow,
+        const void *grad, float *m, float *v, float *v_max, uint32_t count,
+        rt_shampoo_dtype_t dtype, const rt_adam_clippy_v3_options_t *o) {
+    if (!rt_shampoo_adam_v3_valid(dtype, o) || (count && (!weights || !grad || !m || !v)))
+        return RT_SHAMPOO_INVALID;
+    if ((o->flags & RT_ADAM_CLIPPY_FLAG_TENSORWISE) == 0u) {
+        return rt_cpu_adam_clippy_step(weights, shadow, grad, m, v, v_max, count, dtype, &o->base);
+    }
+    if (!count) return RT_SHAMPOO_OK;
+    const rt_adam_clippy_options_t *b = &o->base;
+    rt_shampoo_adam_args p = rt_shampoo_adam_constants(b->lr, b->beta1, b->beta2, b->eps,
+        b->weight_decay, b->grad_scale, b->gamma1, b->gamma2, b->step);
+    double max_ratio = 0.0;
+    for (uint32_t i = 0; i < count; ++i) {
+        float w = weights[i], g = p.scale * rt_shampoo_read(grad, i, dtype);
+        float mi = m[i], vi = v[i];
+        float vv = rt_shampoo_moments(g, &mi, &vi, &p);
+        if (v_max) vv = rt_shampoo_fmax_nan(v_max[i], vv);
+        double step = rt_shampoo_step_f64(mi, vv, &p);
+        float limit = fmaf(p.gamma1, fabsf(w), p.gamma2);
+        max_ratio = rt_shampoo_fmax_nan_f64(max_ratio, rt_shampoo_clip_ratio_f64(step, limit));
+    }
+    double clip_scale = rt_shampoo_clip_scale_f64(max_ratio);
+    for (uint32_t i = 0; i < count; ++i) {
+        float w = weights[i], g = p.scale * rt_shampoo_read(grad, i, dtype);
+        float vv = rt_shampoo_moments(g, m + i, v + i, &p);
+        if (v_max) vv = v_max[i] = rt_shampoo_fmax_nan(v_max[i], vv);
+        double step = rt_shampoo_step_f64(m[i], vv, &p);
+        float clipped = (float)(step * clip_scale);
+        weights[i] = fmaf(-p.decay, w, w) - clipped;
         if (shadow) shadow[i] = rt_shampoo_narrow(weights[i], RT_SHAMPOO_BF16);
     }
     return RT_SHAMPOO_OK;
@@ -308,7 +389,13 @@ typedef struct {
         rt_shampoo_lt_layout, void *, rt_shampoo_lt_layout, const rt_shampoo_lt_algo *, void *, size_t, CUstream);
 } rt_shampoo_lt;
 
-enum { RT_SH_ADAM, RT_SH_NORM, RT_SH_SPARSE, RT_SH_MATRIX, RT_SH_GRAFT, RT_SH_TILE, RT_SH_NKERNELS };
+enum {
+    RT_SH_ADAM, RT_SH_NORM, RT_SH_SPARSE, RT_SH_MATRIX, RT_SH_GRAFT, RT_SH_TILE,
+    RT_SH_ADAM_TW_MAX, RT_SH_ADAM_TW_REDUCE, RT_SH_ADAM_TW_APPLY, RT_SH_NKERNELS
+};
+#define RT_SH_KERNEL_NAMES \
+    "sh_adam", "sh_norm", "sh_sparse", "sh_matrix", "sh_graft", "sh_tile", \
+    "sh_adam_tw_max", "sh_adam_tw_reduce", "sh_adam_tw_apply"
 
 typedef struct rt_cuda_shampoo {
     void *lib;
@@ -424,9 +511,7 @@ static inline rt_shampoo_status_t rt_cuda_shampoo_open(rt_cuda_shampoo_t **out, 
     cu->bound = true;
     if (cu->cuStreamCreate(&cu->stream, 1) != CUDA_SUCCESS ||
         cu->cuModuleLoadDataEx(&cu->module, rt_shampoo_ptx, 0, NULL, NULL) != CUDA_SUCCESS) goto fail;
-    static const char *const names[RT_SH_NKERNELS] = {
-        "sh_adam", "sh_norm", "sh_sparse", "sh_matrix", "sh_graft", "sh_tile"
-    };
+    static const char *const names[RT_SH_NKERNELS] = { RT_SH_KERNEL_NAMES };
     for (unsigned i = 0; i < RT_SH_NKERNELS; ++i)
         if (cu->cuModuleGetFunction(&cu->fn[i], cu->module, names[i]) != CUDA_SUCCESS) goto fail;
     if (cu->cuMemAlloc_v2(&cu->reduce, (RT_SHAMPOO_REDUCTION_BLOCKS + 2u) * sizeof(double)) != CUDA_SUCCESS)
@@ -534,6 +619,43 @@ static inline rt_shampoo_status_t rt_cuda_adam_clippy_step(rt_cuda_shampoo_t *cu
     uint32_t dt = dtype;
     void *args[] = {&weights, &shadow, &grad, &m, &v, &v_max, &count, &dt, &p};
     return rt_shampoo_launch(cu, RT_SH_ADAM, rt_shampoo_grid(count), args);
+}
+
+/* Async CUDA counterpart of rt_cpu_adam_clippy_v3_step. Uses cu->reduce for
+ * FP64 tensorwise max_ratio reduction with zero extra allocations or host sync.
+ * Pass 1 (sh_adam_tw_max) is read-only on all user tensors; only the final
+ * sh_adam_tw_apply kernel mutates weights, shadow, m, v, and v_max, so a failed
+ * earlier launch leaves all user state untouched. Callers sharing one thread-
+ * confined rt_cuda_shampoo_t handle must serialize calls externally because
+ * cu->reduce and cu->stream are handle-scoped. */
+static inline rt_shampoo_status_t rt_cuda_adam_clippy_v3_step(rt_cuda_shampoo_t *cu, CUdeviceptr weights,
+        CUdeviceptr shadow, CUdeviceptr grad, CUdeviceptr m, CUdeviceptr v, CUdeviceptr v_max,
+        uint32_t count, rt_shampoo_dtype_t dtype, const rt_adam_clippy_v3_options_t *o) {
+    if (!cu || !rt_shampoo_adam_v3_valid(dtype, o) || (count && (!weights || !grad || !m || !v)))
+        return RT_SHAMPOO_INVALID;
+    if ((o->flags & RT_ADAM_CLIPPY_FLAG_TENSORWISE) == 0u) {
+        return rt_cuda_adam_clippy_step(cu, weights, shadow, grad, m, v, v_max, count, dtype, &o->base);
+    }
+    if (!count) return RT_SHAMPOO_OK;
+    const rt_adam_clippy_options_t *b = &o->base;
+    rt_shampoo_adam_args p = rt_shampoo_adam_constants(b->lr, b->beta1, b->beta2, b->eps,
+        b->weight_decay, b->grad_scale, b->gamma1, b->gamma2, b->step);
+    uint32_t dt = dtype;
+    uint32_t grid = rt_shampoo_grid(count);
+    if (grid > RT_SHAMPOO_REDUCTION_BLOCKS) grid = RT_SHAMPOO_REDUCTION_BLOCKS;
+    CUdeviceptr partial_out = cu->reduce;
+    void *max_args[] = {&weights, &grad, &m, &v, &v_max, &partial_out, &count, &dt, &p};
+    rt_shampoo_status_t rc = rt_shampoo_launch(cu, RT_SH_ADAM_TW_MAX, grid, max_args);
+    if (rc != RT_SHAMPOO_OK) return rc;
+    CUdeviceptr max_ratio_ptr = partial_out;
+    if (grid > 1u) {
+        max_ratio_ptr = cu->reduce + (CUdeviceptr)(RT_SHAMPOO_REDUCTION_BLOCKS * sizeof(double));
+        void *red_args[] = {&partial_out, &max_ratio_ptr, &grid};
+        rc = rt_shampoo_launch(cu, RT_SH_ADAM_TW_REDUCE, 1u, red_args);
+        if (rc != RT_SHAMPOO_OK) return rc;
+    }
+    void *apply_args[] = {&weights, &shadow, &grad, &m, &v, &v_max, &max_ratio_ptr, &count, &dt, &p};
+    return rt_shampoo_launch(cu, RT_SH_ADAM_TW_APPLY, rt_shampoo_grid(count), apply_args);
 }
 
 static inline rt_shampoo_status_t rt_shampoo_gpu_norm(rt_cuda_shampoo_t *cu, CUdeviceptr out,

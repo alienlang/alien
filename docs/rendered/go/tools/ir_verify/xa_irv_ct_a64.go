@@ -693,7 +693,7 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	a := xcaRz(st, rn)
 	b := xcaRz(st, rm)
 	acc := func() any { if (alEq(op, alSym("madd")) || alEq(op, alSym("msub"))) { return xcaRz(st, nth(4, ins)) }; return nil }()
-	div := (alEq(op, alSym("sdiv")) || alEq(op, alSym("udiv")))
+	div := (alEq(op, alSym("sdiv")) || alEq(op, alSym("udiv")) || alEq(op, alSym("udiv32")))
 	vsh := (alEq(op, alSym("lslv")) ||
 		alEq(op, alSym("lsrv")) ||
 		alEq(op, alSym("asrv")) ||
@@ -728,7 +728,9 @@ func xcaStepMul(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 				a,
 				(xctKo(b) & func() any { if alEq(op, alSym("rorv32")) { return 31 }; return 63 }()),
 			)
-		} else if (alEq(op, alSym("rorv32")) || alTruthy(xavStrStartsWithP(alStr(op), "crc32c"))) {
+		} else if (alEq(op, alSym("udiv32")) ||
+			alEq(op, alSym("rorv32")) ||
+			alTruthy(xavStrStartsWithP(alStr(op), "crc32c"))) {
 			return xctZext(xctData([]any{a, b}), 32)
 		} else {
 			return xctData([]any{a, b})
@@ -1718,7 +1720,7 @@ func xcaAddiOpP(op any) bool {
 func xcaMulOpP(op any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("mul"), alSym("madd"), alSym("msub"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("crc32cb"), alSym("crc32ch"), alSym("crc32cw"), alSym("crc32cx"):
+	case alSym("mul"), alSym("madd"), alSym("msub"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("udiv32"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("crc32cb"), alSym("crc32ch"), alSym("crc32cw"), alSym("crc32cx"):
 		return true
 	default:
 		return nil

@@ -2964,7 +2964,7 @@ function acr_http_pool__exchangeEx(src, wire, method, dl, mh, mb) {
     }
   }
   if (false) {
-    const c2 = ((acr_http_pool__msLeft(dl) <= 0n) ? null : tls.acrTlsWrite(c, wire));
+    const c2 = tls.acrTlsWriteDeadline(c, wire, dl);
     if ((c2 === null)) {
       return acr_http_pool__writeFail(src, dl);
     } else {
@@ -3196,8 +3196,8 @@ function acr_http_pool__pinnedExRun(pool, origin, httpsP, ip, port, topts, wire,
 
 /**
  * http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
- * "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
- * writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+ * "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+ * TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
  * With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
  */
 /** @param {AcrHttpPool__HttpPool} pool @param {string} scheme @param {AcrHttpPool__HttpPoolDial} d @param {bigint} port @param {string} method @param {string} path @param {ReadonlyMap<string, string>} headers @param {string} body @param {AcrHttpPool__HttpPoolReqOpts} o @caps (!io !fs-ro !actors !try) @returns {res.Result<AcrHttpPool__HttpPoolRespEx, AcrHttpPool__HttpPoolErr>} */
