@@ -16,7 +16,7 @@
     authstore-default-role authstore-hooks
     st-rand st-get st-index st-user st-epoch st-run st-finish-run st-chal st-new-chal st-begin st-consume st-consume-obs st-slot
     st-markers st-marker-ok st-sens-pins st-sens-pins-of st-fence st-epoch-ensure st-rotate st-revoke-sid st-barrier st-hooks
-    st-clear-dirty st-repair st-err-status st-sens-status st-denied-p
+    st-clear-dirty st-repair st-privilege-barrier st-err-status st-sens-status st-denied-p st-consume-pinned jwks-refresh-doc
     LkRetry LkNone LkTotp LkRc
     MaintMsg MaintReply admit-start maint-start maint-admit maint-repair maint-stop
     JwksMsg JwksReply jwks-start jwks-get jwks-stop jwks-probe)
@@ -49,7 +49,8 @@
   ;; App account hooks (plain data): the uid owning a verified email in a tenant, or a freshly created account.
   (data AuthAppMsg
     (AppEmailOwner (ref i64) (tenant str) (email str) (deadline-ms i64) (reply (pid AuthHookReply)))
-    (AppCreateAccount (ref i64) (tenant str) (iss str) (email str) (deadline-ms i64) (reply (pid AuthHookReply))))
+    ;; The app must include these preconditions in the Writer batch that publishes the account.
+    (AppCreateAccount (ref i64) (tenant str) (iss str) (email str) (pre (list mdl/RowPrecondition)) (deadline-ms i64) (reply (pid AuthHookReply))))
 
   ;; Hook replies.
   (data AuthHookReply (HookAck (ref i64) (ok bool)) (HookUid (ref i64) (uid (? i64))))
@@ -225,11 +226,16 @@
   ;; a row bound to a uid, that uid and the session epoch (403). 409 lost pin, 503 capacity or contention.
   (def st-consume-obs ((s AuthStore) (p str) (sid str) (c mf/ChalObs) (uid i64) (epoch i64) (now i64)) -> (res/Result mf/ChalObs i64)
       (!io !actors)
+    (st-consume-pinned s p sid c uid epoch now (mf/plan-empty)))
+
+  ;; Consume an observed flow with additional authority pins checked atomically with its deletion.
+  (def st-consume-pinned ((s AuthStore) (p str) (sid str) (c mf/ChalObs) (uid i64) (epoch i64) (now i64) (pins mf/Plan))
+      -> (res/Result mf/ChalObs i64) (!io !actors)
     (let ((ks (authstore-keys s)))
       (if (or (not (fx= (mf/chalobs-pk c) (ac/auth-chal-pk ks p sid)))
               (not (ac/auth-chal-bind-ok-p ks p sid (mf/chalobs-nonce c) (mf/chalobs-rv c) (mf/chalobs-bind c))))
         (res/Err 400)
-        (match (st-finish-run s (mf/plan-consume (mf/plan-empty) (authstore-base s) c))
+        (match (st-finish-run s (mf/plan-consume pins (authstore-base s) c))
           ((res/Err e) (res/Err (if (fx= (st-err-status e) 503) 503 409)))
           ((res/Ok _)
            (cond
@@ -348,11 +354,11 @@
 
   ;; Ask the app account actor (5 s deadline): email-owner when iss is "", else create-account; the uid it answers,
   ;; or nil (no actor, a refusal or a timeout).
-  (def app-hook-uid ((app (? (pid AuthAppMsg))) (tenant str) (iss str) (email str)) -> (? i64) (!io !actors !try)
+  (def app-hook-uid ((app (? (pid AuthAppMsg))) (tenant str) (iss str) (email str) (fence mf/Plan)) -> (? i64) (!io !actors !try)
     (if (null app) nil
       (let* ((ref (net/acr-monotonic-ns)) ((me (pid AuthHookReply)) (self)) (dl (fx+ (now-ms) 5000)))
         (drain-hook-replies)
-        (if (not (safe-send app (if (equal iss "") (AppEmailOwner ref tenant email dl me) (AppCreateAccount ref tenant iss email dl me)))) nil
+        (if (not (safe-send app (if (equal iss "") (AppEmailOwner ref tenant email dl me) (AppCreateAccount ref tenant iss email (pres (mf/plan-pre fence) nil) dl me)))) nil
           (recv-match ((HookUid r u) :when (fx= r ref) u) ((:after 5000) nil))))))
 
   ;; New S2 rows of a rotation: (purpose uid epoch sealed ttl) specs keyed by the new sid.
@@ -425,7 +431,7 @@
       (mf/make-rotin (authstore-base s) (mig/MVC-TBL-USER-EPOCHS) sid1 (ac/auth-chal-pk ks "sess" sid1) (ac/auth-chal-owner ks "sess" sid1)
         slot1 (mvc/sessiondata-uid old) (mvc/sessiondata-abs-exp old) (st-markers s sid1 (not (null pending)))
         (if (rotreq-pin rq) (rotreq-uid rq) 0) (rotreq-epoch rq) pending (ac/auth-chal-pk ks "sess" sid2) (ac/auth-chal-owner ks "sess" sid2)
-        nil rec (mvc/sessiondata-abs-exp old) rows (rotreq-extra rq))))
+        nil rec (mvc/sessiondata-abs-exp old) rows (sid-absence (rotreq-extra rq) sid1))))
 
   ;; Step 3 after the committed rotation: the revoke barrier and the hooks for S1; S2 is released only when both
   ;; succeeded (503 otherwise: S1 is already refused everywhere).
@@ -439,7 +445,7 @@
   ;; replaced pending row); a lost lockout success CAS rebuilds the no-refund write once or fails closed (401) on its
   ;; fence; anything else re-reads S1 and retries.
   (def- rotate-lost ((s AuthStore) (rq RotReq) (e str) (attempt i64)) -> (res/Result mvc/SessionData i64) (!io !actors !fs-ro !try)
-    (if (st-denied-p e) (res/Err 401)
+    (if (or (st-denied-p e) (and (match (rotreq-lk rq) ((LkNone) t) (_ nil)) (string-eq-at e 0 "not-found: row not found pk="))) (res/Err 401)
       (match (lk-rebuild s (rotreq-lk rq))
         ((res/Err st) (res/Err st))
         ((res/Ok np) (if (null np) (rotate-retry s rq attempt) (rotate-try s (rq-with-extra rq np) attempt))))))
@@ -521,12 +527,22 @@
                      ((res/Err _) (res/Err 503))
                      ((res/Ok _) (if (st-hooks s uid sid 0) (res/Ok t) (res/Err 503))))))))))))))
 
-  ;; The sid fence of sid (its slot absent or at its observed non-revoked version), or Err 401 when revoked.
+  ;; Pin the SID's absence from the indexed revocation table, including framework-only revocations.
+  (def- sid-absence ((p mf/Plan) (sid str)) -> mf/Plan
+    (mf/plan-add-pre p (mf/make-ppre (mig/MVC-TBL-REVOKED-SIDS) 0 0 1 (dbt/DbText sid))))
+
+  ;; Require both the observed non-revoked slot and absence from the repository revocation index.
   (def st-fence ((s AuthStore) (sid str)) -> (res/Result mf/Plan i64) (!io !actors)
     (match (st-slot s sid)
       ((res/Err _) (res/Err 503))
-      ((res/Ok slot) (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
-                       (res/Ok (mf/plan-slot-pin (mf/plan-empty) (authstore-base s) (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot))))))
+      ((res/Ok slot)
+       (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
+         (match (st-index s (mdl/SubIndexEq (mig/MVC-TBL-REVOKED-SIDS) "_mvc_revoked_sids_sid" (dbt/DbText sid) 1))
+           ((res/Err _) (res/Err 503))
+           ((res/Ok rs)
+            (if (not (null rs)) (res/Err 401)
+              (res/Ok (sid-absence (mf/plan-slot-pin (mf/plan-empty) (authstore-base s)
+                                    (ac/auth-chal-pk (authstore-keys s) "sess" sid) slot) sid)))))))))
 
   ;; The epoch of uid, first installing the default role (epoch 1) under an absence pin when its row is absent.
   (def st-epoch-ensure ((s AuthStore) (uid i64)) -> (res/Result i64 str) (!io !actors)
@@ -554,6 +570,18 @@
          (match (mdl/repo-bump-user-epoch! repo uid "")
            ((res/Err e) (res/Err (core/repo-err-msg e)))
            ((res/Ok w) (let ((ids (mdl/writebatchresult-allocated-ids w))) (if (null ids) (res/Err "epoch") (res/Ok (car ids))))))))))
+
+  ;; A privilege change can rotate only from its Batch A epoch. If another bump won, finish repair at the
+  ;; barrier's epoch and return nil to forbid rotation, even though the durable work succeeded.
+  (def st-privilege-barrier ((s AuthStore) (uid i64) (gen i64) (a-epoch i64)) -> (res/Result (? i64) str) (!io !actors !try)
+    (match (st-barrier s uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e2)
+        (cond
+          ((fx= e2 (fx+ a-epoch 1)) (res/Ok e2))
+          ((and (st-hooks s uid nil e2) (st-clear-dirty s uid gen))
+           (res/Ok nil))
+          (t (res/Err "repair"))))))
 
   ;; Batch C: clear dirty-gen only if it still equals gen (CAS on the version read now).
   (def st-clear-dirty ((s AuthStore) (uid i64) (gen i64)) -> bool (!io !actors)
@@ -837,10 +865,18 @@
   (def- jw-with ((sl JwSlot) (state sym) (f (? (pid sym))) (dl i64) (ws (list JwWait))) -> JwSlot
     (make-jwslot state (jwslot-doc sl) (jwslot-fetched-ms sl) (jwslot-attempt-ms sl) (jwslot-gen sl) f dl ws))
 
-  ;; True iff doc is younger than 1 h and lists kid (or no kid was asked).
-  (def- jw-fresh-p ((sl JwSlot) (kid (? str)) (now i64)) -> bool
+  ;; True iff the cached document is younger than one hour.
+  (def- jw-fresh-p ((doc (? str)) (fetched-ms i64) (now i64)) -> bool
+    (and (not (null doc)) (fx< (fx- now fetched-ms) 3600000)))
+
+  ;; Select a successful refresh, or a still-fresh fallback for a failed refresh.
+  (def jwks-refresh-doc ((doc (? str)) (cached (? str)) (fetched-ms i64) (now i64)) -> (? str)
+    (if (null doc) (if (jw-fresh-p cached fetched-ms now) cached nil) doc))
+
+  ;; True iff the slot is fresh and lists the requested key, when specified.
+  (def- jw-slot-fresh-p ((sl JwSlot) (kid (? str)) (now i64)) -> bool
     (let ((d (jwslot-doc sl)))
-      (and (not (null d)) (fx< (fx- now (jwslot-fetched-ms sl)) 3600000) (or (null kid) (ao/oidc-jwks-has-kid d kid)))))
+      (and (jw-fresh-p d (jwslot-fetched-ms sl) now) (not (null d)) (or (null kid) (ao/oidc-jwks-has-kid d kid)))))
 
   ;; Answer every waiter (dropping those past their deadline).
   (def- jw-answer ((ws (list JwWait)) (doc (? str)) (now i64)) -> bool (!actors !try)
@@ -864,7 +900,7 @@
         ((null pr) (progn (jw-answer ws nil now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil)))
         ((or (not (eq (jwslot-state sl) 'idle)) (fx< (fx- now (jwslot-attempt-ms sl)) 60000))
          (if (eq (jwslot-state sl) 'fetching) (jw-with sl 'fetching (jwslot-fetcher sl) (jwslot-deadline-ms sl) ws)
-           (progn (jw-answer ws (if (jw-fresh-p sl nil now) (jwslot-doc sl) nil) now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil))))
+           (progn (jw-answer ws (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now) (jw-with sl (jwslot-state sl) (jwslot-fetcher sl) (jwslot-deadline-ms sl) nil))))
         (t (let* ((gen (fx+ (jwslot-gen sl) 1)) (url (oidc/oidcdiscovery-jwks-uri (ao/oidcprovider-disc pr)))
                   ((f (pid sym)) (spawn (lambda () (jw-fetch c me p url gen)) nil)))
              (make-jwslot 'fetching (jwslot-doc sl) (jwslot-fetched-ms sl) now gen f (fx+ now to) ws))))))
@@ -876,7 +912,7 @@
     (let* ((f (jwslot-fetcher sl)) (live (jw-alive-p f)))
       (cond
         ((and (eq (jwslot-state sl) 'fetching) (or (fx> now (jwslot-deadline-ms sl)) (not live)))
-         (progn (jw-answer (jwslot-waiters sl) (if (jw-fresh-p sl nil now) (jwslot-doc sl) nil) now)
+         (progn (jw-answer (jwslot-waiters sl) (if (jw-slot-fresh-p sl nil now) (jwslot-doc sl) nil) now)
                 (jw-with sl (if live 'reclaiming 'idle) (if live f nil) 0 nil)))
         ((and (eq (jwslot-state sl) 'reclaiming) (not live)) (jw-with sl 'idle nil 0 nil))
         (t sl))))
@@ -891,7 +927,7 @@
   ;; Apply a fetch result: accepted only for the current gen; the slot stays 'reclaiming until JwExit (both paths).
   (def- jw-result ((sl JwSlot) (gen i64) (doc (? str)) (now i64)) -> JwSlot (!actors !try)
     (if (or (not (fx= gen (jwslot-gen sl))) (not (eq (jwslot-state sl) 'fetching))) sl
-      (let ((nd (if (null doc) (jwslot-doc sl) doc)) (nf (if (null doc) (jwslot-fetched-ms sl) now)))
+      (let ((nd (jwks-refresh-doc doc (jwslot-doc sl) (jwslot-fetched-ms sl) now)) (nf (if (null doc) (jwslot-fetched-ms sl) now)))
         (jw-answer-kids (jwslot-waiters sl) nd now)
         (make-jwslot 'reclaiming nd nf (jwslot-attempt-ms sl) gen (jwslot-fetcher sl) 0 nil))))
 
@@ -909,14 +945,14 @@
         (recv-match
           ((JwStop ref r) (safe-send r (JwStopped ref)) t)
           ((JwGet ref p kid dl r)
-           (let ((sl (get-or sl1 p (jw-empty))) (w (make-jwwait ref kid dl r)))
+           (let ((sl (get-or sl1 p (jw-empty))) (w (make-jwwait ref kid dl r)) (now (now-ms)))
              (cond
                ((fx> now dl) (jw-loop c ps to root sl1))
                ((null (ao/oidc-find-provider ps p)) (progn (safe-send r (JwDoc ref nil)) (jw-loop c ps to root sl1)))
-               ((jw-fresh-p sl kid now) (progn (safe-send r (JwDoc ref (jwslot-doc sl))) (jw-loop c ps to root sl1)))
+               ((jw-slot-fresh-p sl kid now) (progn (safe-send r (JwDoc ref (jwslot-doc sl))) (jw-loop c ps to root sl1)))
                ((fx>= (len (jwslot-waiters sl)) 64) (progn (safe-send r (JwDoc ref nil)) (jw-loop c ps to root sl1)))
                (t (jw-loop c ps to root (put sl1 p (jw-start c me ps p sl w to now)))))))
-          ((JwResult p gen doc) (jw-loop c ps to root (put sl1 p (jw-result (get-or sl1 p (jw-empty)) gen doc now))))
+          ((JwResult p gen doc) (jw-loop c ps to root (put sl1 p (jw-result (get-or sl1 p (jw-empty)) gen doc (now-ms)))))
           ((JwExit p gen)
            (let ((sl (get-or sl1 p (jw-empty))))
              (jw-loop c ps to root (if (and (fx= gen (jwslot-gen sl)) (not (eq (jwslot-state sl) 'fetching))) (put sl1 p (jw-with sl 'idle nil 0 nil)) sl1))))

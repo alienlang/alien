@@ -35,6 +35,7 @@
   (import db.btree :as bt)
   (import mvc.rowpack :as rp)
   (import mvc.core :as core)
+  (import mvc.migrate :as mig)
 
   ;; Bounded cache of pre-chunked packed replies valid solely at exact snapshot tx-id.
   (struct ReadCache
@@ -1194,10 +1195,22 @@
              (fast (collect-pks-asc-pub (cdr xs) f k0 (list k0))))
         (if (not (null fast)) fast (collect-pks-loop-pub xs f (map) nil)))))
 
-  ;; Check one row precondition on tx; returns DbErrPrecondFailed when pin-mode is t.
+  ;; Revoked SIDs use sequence PKs. The reserved (pk=0, ver=0, col=1) precondition checks absence by SID index.
   (def check-one-precond-pub ((tx st/DbTxn) (tid i64) (pk i64) (ever i64) (ocol i64)
                               (oval dbt/DbVal) (vidx i64) (pin-mode bool)) -> (res/Result bool dbt/DbErr)
-    (let ((got (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)))
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (if (and (fx= tid (mig/MVC-TBL-REVOKED-SIDS)) (fx= pk 0) (fx= ever 0) (fx= ocol 1))
+        (match oval
+          ((dbt/DbText sid)
+           (if (and (not (equal sid "")) (null (st/db-index-eq snap tid "_mvc_revoked_sids_sid" oval))) (res/Ok t)
+             (res/Err (dbt/DbErrConflict "pin failed: session revoked"))))
+          (_ (res/Err (dbt/DbErrConflict "pin failed: invalid SID"))))
+        (check-row-precond snap tid pk ever ocol oval vidx pin-mode))))
+
+  ;; Check PK/row-version/owner preconditions, distinguishing ordinary conflicts from target pin failures.
+  (def- check-row-precond ((snap st/DbSnap) (tid i64) (pk i64) (ever i64) (ocol i64)
+                            (oval dbt/DbVal) (vidx i64) (pin-mode bool)) -> (res/Result bool dbt/DbErr)
+    (let ((got (st/db-snap-get snap tid pk)))
       (if (fx= ever 0)
         (match got
           ((res/Ok _) (res/Err (if pin-mode (dbt/DbErrPrecondFailed (cat "pin failed: row exists pk=" (str pk)))
