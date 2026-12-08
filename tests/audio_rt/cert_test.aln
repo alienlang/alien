@@ -35,6 +35,11 @@
          (violations-n (clean-section) 0)
          (violations-n (cat "import Std\n" m) 1)
          (violations-n (cat "  import Init\n" m) 1)
+         (violations-n (cat "import\tStd\n" m) 1)
+         (violations-n (cat "import\n" m) 1)
+         (violations-n (cat "axiom\tbad : False\n" m) 1)
+         (violations-n (cat m "namespace\tOther\nend Other\n") 1)
+         (violations-n (cat m "-- importance and axiomatic words are fine\n") 0)
          (violations-n (cat m "axiom bad : False\n") 1)
          (violations-n (cat m "theorem s : 1 = 2 := by sorry\n") 1)
          (violations-n (cat m "-- admit\n") 1)
@@ -66,12 +71,42 @@
          (not (equal (cert/cert-render (cat m "\n") nil) r0))
          (equal (cert/cert-theorem-names r1) (list "one_eq" "two_le" "k_layout_ok")))))
 
-;; Group 5: the fixed paths and the checked-in kernel list (no certified kernel yet).
+;; Group 5: the fixed paths, the checked-in kernel list (no certified kernel yet) and the required theorems.
 (def- t-paths () -> bool
   (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
        (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
+       (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
        (null (cert/cert-kernel-sections))
-       (equal (cert/cert-namespace) "AdspCertificates")))
+       (equal (cert/cert-namespace) "AdspCertificates")
+       (not (null (member "split_invariant" (cert/cert-required-theorems))))
+       (not (null (member "runSeg_eq_runCall" (cert/cert-required-theorems))))
+       (equal (len (cert/cert-missing-required (clean-model))) (len (cert/cert-required-theorems)))
+       (equal (cert/cert-missing-required (cat "theorem exact_eval_eq_word_eval : True := trivial\n" (clean-model)))
+              (cdr (cert/cert-required-theorems)))))
+
+;; A model with a definition and theorems whose statements span lines.
+(def- spec-model () -> str
+  (cat "namespace AdspCertificates\n\n/-- A doc. -/\ndef Covers : Nat → Prop\n  | 0 => True\n  | _ => False\n\n"
+       "theorem a (n : Nat) :\n    n ≤ n + 1 := by\n  omega\n\n"
+       "theorem b : True := trivial\n\nend AdspCertificates\n"))
+
+;; Group 6: the statement contract holds every definition and theorem statement, and only those.
+(def- t-spec () -> bool
+  (let* ((m (spec-model))
+         (sp (cert/cert-spec m)))
+    (and (equal sp (cat "def Covers : Nat → Prop | 0 => True | _ => False\n"
+                        "theorem a (n : Nat) : n ≤ n + 1\ntheorem b : True\n"))
+         (equal (cert/cert-spec (cert/cert-spec m)) (cert/cert-spec (cert/cert-spec m)))
+         (equal (cert/cert-spec (cat m "\n")) sp)
+         (equal (cert/cert-spec (s-replace m "  omega\n" "  simp\n")) sp)
+         (not (equal (cert/cert-spec (s-replace m "n ≤ n + 1" "n ≤ n + 2")) sp))
+         (not (equal (cert/cert-spec (s-replace m "| _ => False" "| _ => True")) sp))
+         (not (equal (cert/cert-spec (s-replace m "theorem b : True := trivial\n\n" "")) sp)))))
+
+;; Replace the first occurrence of old in text with new, or return text unchanged.
+(def- s-replace ((text str) (old str) (new str)) -> str
+  (let ((i (string-find text old 0)))
+    (if (fx< i 0) text (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
 
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
@@ -81,4 +116,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths)) 1))
+  (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec)) 1))

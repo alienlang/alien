@@ -5,10 +5,12 @@
 ;;; Suites: the manifest below lists every tests/audio_rt/*_test.aln (an unlisted or missing suite fails the run).
 ;;; A pure suite runs its `main` with --caps none --strict-types -O2 and must print exactly 0; each runs in its own
 ;;; temporary directory, in parallel. Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
-;;; Lean gate (section 6.4): AdspCertificates.lean must equal the audio_rt.cert rendering of AdspModel.lean.in byte
-;;; for byte; with `lean` (exact 4.36.0; --require-lean fails closed without it) `run_verify.aln --verify-acr-file`
-;;; must accept it with every theorem audited, and reject a copy with an injected `sorry` and a copy that drops an
-;;; axiom report.
+;;; Lean gate (section 6.4): the model must follow the source rules, declare every required theorem, and match the
+;;; frozen statement contract AdspContract.txt, and AdspCertificates.lean must equal its audio_rt.cert rendering byte
+;;; for byte (weakened, deleted, and redefined model copies must be rejected); with `lean` (exact 4.36.0;
+;;; --require-lean fails closed without it) `run_verify.aln --verify-acr-file` must accept a private snapshot of the
+;;; compared bytes with every theorem audited, and reject an injected `sorry`, a dropped axiom report, and a broken
+;;; proof for exactly those reasons.
 
 (import cli :as cli)
 (import sh :as sh)
@@ -92,6 +94,12 @@
       ((not (equal last "0")) (cat "main returned " (if (equal last "") "nothing" last)))
       (t ""))))
 
+;; Print every child skip line (each starts with its [SKIP] tag) with the suite it came from.
+(def- print-skips ((name str) (skips (list str))) -> i64 !io
+  (if (null skips)
+    0
+    (progn (print (cat "  " (car skips) " (tests/audio_rt/" name ")")) (print-skips name (cdr skips)))))
+
 ;; Report suite results in order; returns #(passed failed skipped-checks).
 (def- report ((results (list art-result)) (pass i64) (fail i64) (skips i64)) -> (vec i64) !io
   (if (null results)
@@ -103,6 +111,7 @@
       (if (equal why "")
         (progn
           (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") "tests/audio_rt/" (at r 0) " (" (str (at r 4)) " ms)"))
+          (print-skips (at r 0) skip-lines)
           (report (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
         (progn
           (print (cat "[FAIL] tests/audio_rt/" (at r 0) " (" why ", " (str (at r 4)) " ms)"))
@@ -124,7 +133,7 @@
              (names (select (suites) filt nil))
              (job-list (if (null names) nil (build-jobs root tmp path-env 0 names nil))))
         (cond
-          ((null names) (progn (print "[SKIP] audio_rt: no suite matches the filter") (vec 0 0 1)))
+          ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
           ((null job-list) (progn (print-err "[FAIL] audio_rt: cannot create a job directory") (vec 0 1 0)))
           (t (report (sh/run-parallel jobs job-list) 0 0 0)))))))
 
@@ -150,49 +159,113 @@
 (def- gate-fail ((msg str)) -> bool !io
   (progn (print-err (cat "[FAIL] verify-audio-rt: " msg)) nil))
 
-;; The static half of the gate: model rules and byte-exact freshness of the committed certificate.
-(def- gate-fresh ((model (? str)) (committed (? str))) -> bool !io
+;; Replace the first occurrence of old in text with new; "" when old does not occur (a setup failure).
+(def- replace-once ((text str) (old str) (new str)) -> str
+  (let ((i (string-find text old 0)))
+    (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+;; True when a model copy is rejected by the model checks: a source-rule violation, a missing required theorem,
+;; or a statement contract mismatch.
+(def- model-rejected-p ((model str) (contract str)) -> bool
+  (or (not (null (cert/cert-source-violations model))) (not (null (cert/cert-missing-required model)))
+      (not (equal (cert/cert-spec model) contract))))
+
+;; The static half of the gate: the model and every kernel section follow the source rules, the model declares
+;; every required theorem and matches the frozen statement contract, and the committed certificate equals the
+;; rendering byte for byte. Weakened, deleted, and redefined copies of the model must be rejected.
+(def- gate-fresh ((model (? str)) (committed (? str)) (contract (? str))) -> bool !io
   (cond
     ((null model) (gate-fail (cat "cannot read " (cert/cert-model-path))))
     ((null committed) (gate-fail (cat "cannot read " (cert/cert-file-path))))
+    ((null contract) (gate-fail (cat "cannot read " (cert/cert-contract-path))))
     ((not (null (cert/cert-source-violations model)))
      (gate-fail (cat "AdspModel.lean.in breaks a source rule: " (car (cert/cert-source-violations model)))))
+    ((not (null (sections-violations (cert/cert-kernel-sections) nil)))
+     (gate-fail (cat "a kernel section breaks a source rule: " (car (sections-violations (cert/cert-kernel-sections) nil)))))
+    ((not (null (cert/cert-missing-required model)))
+     (gate-fail (cat "AdspModel.lean.in lacks required theorem " (car (cert/cert-missing-required model)))))
+    ((not (equal (cert/cert-spec model) contract))
+     (gate-fail (cat "the model's statements or definitions differ from " (cert/cert-contract-path)
+                     "; review the change and update the contract with gen_certs.aln --print-contract")))
     ((not (equal committed (cert/cert-render model (cert/cert-kernel-sections))))
      (gate-fail "AdspCertificates.lean is stale or hand-edited: run bench/verify/audio_rt/gen_certs.aln --write"))
-    ((equal committed (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
-     (gate-fail "the freshness check cannot see a one-byte model edit"))
-    (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " equals the audio_rt.cert rendering")) t))))
+    (t (gate-negatives model contract))))
 
-;; The Lean half of the gate: the committed file verifies with every theorem audited, and two tampered copies fail.
-(def- gate-lean ((root str) (lean-bin str) (committed str)) -> bool (!io !fs !exec !try)
-  (let* ((n (len (cert/cert-theorem-names committed)))
-         (ok-line (cat "[OK] AdspCertificates.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
-         (r (verify-file root lean-bin (sh/path-join root (cert/cert-file-path)))))
+;; The source-rule violations of every kernel section.
+(def- sections-violations ((secs (list str)) (acc (list str))) -> (list str)
+  (if (null secs) acc (sections-violations (cdr secs) (append acc (cert/cert-source-violations (car secs))))))
+
+;; Model-level negatives: a weakened statement, a deleted required theorem, a redefined definition, an Init-only
+;; breach with a tab, and a one-byte edit must each be rejected or seen as stale.
+(def- gate-negatives ((model str) (contract str)) -> bool !io
+  (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
+         (gone (replace-once model "theorem drain_exact " "theorem drain_exact_gone "))
+         (redef (replace-once model "  | p, F, [] => p = F\n" "  | _, _, [] => True\n"))
+         (tabimp (cat "import\tStd\n" model)))
     (cond
-      ((not (and (equal (at r 0) "0") (s/contains (at r 1) ok-line))) (gate-fail (cat "run_verify rejected:\n" (at r 1))))
-      (t
-       (let ((tdir (sh/mktemp-dir "audio_rt_neg")))
-         (if (null tdir)
-           (gate-fail "cannot create a temporary directory")
-           (let* ((sorry-copy (s/replace-all committed "  split <;> omega\n" "  sorry\n"))
-                  (drop-copy (s/replace-all committed "#print axioms AdspCertificates.ring_fifo\n" ""))
-                  (r1 (verify-copy root lean-bin tdir sorry-copy))
-                  (r2 (verify-copy root lean-bin tdir drop-copy))
-                  (_ (sh/rm-rf tdir)))
-             (cond
-               ((equal sorry-copy committed) (gate-fail "negative test setup: no proof to replace with sorry"))
-               ((equal drop-copy committed) (gate-fail "negative test setup: no axiom report to drop"))
-               ((equal (at r1 0) "0") (gate-fail "a copy with an injected sorry was accepted"))
-               ((equal (at r2 0) "0") (gate-fail "a copy without one axiom report was accepted"))
-               (t (progn (print (cat "[OK] verify-audio-rt: " (str n) " theorems verified; an injected sorry and a "
-                                     "dropped axiom report are rejected"))
-                         t))))))))))
+      ((or (equal weak "") (equal gone "") (equal redef ""))
+       (gate-fail "negative test setup: a mutation target is missing from the model"))
+      ((not (model-rejected-p weak contract)) (gate-fail "a weakened group_atomic statement was accepted"))
+      ((not (model-rejected-p gone contract)) (gate-fail "a deleted drain_exact theorem was accepted"))
+      ((not (model-rejected-p redef contract)) (gate-fail "a redefined Covers was accepted"))
+      ((not (model-rejected-p tabimp contract)) (gate-fail "a tab-separated import was accepted"))
+      ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
+       (gate-fail "the freshness check cannot see a one-byte model edit"))
+      (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
+                            " required theorems present, statement contract unchanged; 5 model negatives rejected"))
+                t)))))
+
+;; True when run_verify rejected a copy for the expected reason.
+(def- rejected-for ((r (list str)) (why str)) -> bool
+  (and (not (equal (at r 0) "0")) (s/contains (at r 1) "[REJECT] AdspCertificates.lean: ") (s/contains (at r 1) why)))
+
+;; The Lean half of the gate, on a private snapshot of the bytes the freshness check compared: run_verify accepts
+;; it with every theorem audited, and rejects an injected sorry, a dropped axiom report, and a broken proof for
+;; exactly those reasons.
+(def- gate-lean ((root str) (lean-bin str) (committed-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_gate"))
+        (committed (if (null committed-opt) "" committed-opt)))
+    (if (null tdir)
+      (gate-fail "cannot create a temporary directory")
+      (let* ((n (len (cert/cert-theorem-names committed)))
+             (ok-line (cat "[OK] AdspCertificates.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+             (r0 (verify-copy root lean-bin tdir committed))
+             (sorry-copy (replace-once committed "  split <;> omega\n" "  sorry\n"))
+             (drop-copy (replace-once committed "#print axioms AdspCertificates.ring_fifo\n" ""))
+             (broken-copy (replace-once committed "  split <;> omega\n" "  rfl\n"))
+             (r1 (verify-copy root lean-bin tdir sorry-copy))
+             (r2 (verify-copy root lean-bin tdir drop-copy))
+             (r3 (verify-copy root lean-bin tdir broken-copy))
+             (_ (sh/rm-rf tdir)))
+        (cond
+          ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line))) (gate-fail (cat "run_verify rejected:\n" (at r0 1))))
+          ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+           (gate-fail "negative test setup: a mutation target is missing from the certificate"))
+          ((not (rejected-for r1 "forbidden token(s) [sorry]")) (gate-fail "an injected sorry was not rejected as such"))
+          ((not (rejected-for r2 "without a '#print axioms' command: AdspCertificates.ring_fifo"))
+           (gate-fail "a dropped axiom report was not rejected as such"))
+          ((not (rejected-for r3 "lean exited")) (gate-fail "a broken proof was not rejected by Lean"))
+          (t (progn (print (cat "[OK] verify-audio-rt: " (str n) " theorems verified on a private snapshot; an injected "
+                                "sorry, a dropped axiom report and a broken proof are rejected for those reasons"))
+                    t)))))))
+
+;; Run gen_certs.aln --check, the developer path to the same freshness check; true when it exits 0.
+(def- gen-check-ok ((root str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "bench/verify/audio_rt/gen_certs.aln") "--check")
+                        "")))
+    (if (fx= (at r 0) 0) t (gate-fail (cat "gen_certs.aln --check failed:\n" (at r 1) (at r 2))))))
+
+;; Read a repository file, or nil when it does not exist.
+(def- read-opt ((root str) (rel str)) -> (? str) !fs-ro
+  (let ((p (sh/path-join root rel))) (if (sh/file-p p) (read-file p) nil)))
 
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
 (def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((model (read-file (sh/path-join root (cert/cert-model-path))))
-        (committed (read-file (sh/path-join root (cert/cert-file-path)))))
-    (if (not (gate-fresh model committed))
+  (let ((model (read-opt root (cert/cert-model-path)))
+        (committed (read-opt root (cert/cert-file-path)))
+        (contract (read-opt root (cert/cert-contract-path))))
+    (if (not (and (gate-fresh model committed contract) (gen-check-ok root)))
       -1
       (let ((lean-bin (sh/find-lean)))
         (cond

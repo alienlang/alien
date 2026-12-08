@@ -4,8 +4,9 @@
 ;;; `#print axioms` line per theorem. `make verify-audio-rt` re-renders it and fails on any byte difference.
 ;;; Pure: callers read and write the files.
 (module audio_rt.cert
-  (export cert-namespace cert-banner cert-model-path cert-file-path cert-kernel-sections cert-theorem-names
-          cert-source-violations cert-axioms-block cert-render)
+  (export cert-namespace cert-banner cert-model-path cert-file-path cert-contract-path cert-kernel-sections
+          cert-required-theorems cert-theorem-names cert-missing-required cert-spec cert-source-violations
+          cert-axioms-block cert-render)
 
   ;; True when text begins with prefix.
   (def- starts-with ((text str) (prefix str)) -> bool
@@ -71,6 +72,19 @@
   ;; The generated certificate file, relative to the repository root.
   (def cert-file-path () -> str "bench/verify/audio_rt/AdspCertificates.lean")
 
+  ;; The frozen statement contract: every definition and theorem statement of the model, maintained by hand.
+  (def cert-contract-path () -> str "bench/verify/audio_rt/AdspContract.txt")
+
+  ;; The theorems of design section 6.4 and of the template's segmented execution that the model must keep.
+  (def cert-required-theorems () -> (list str)
+    (list "exact_eval_eq_word_eval" "mask_range" "clamp_range" "modular_range" "cost_le_bound"
+          "segments_partition" "blocks_partition" "spaced_count_le" "segments_count_le" "cost_segments_le"
+          "cost_blocks_le" "runSeg_eq_runCall" "segLen_props" "split_invariant" "split_invariant_seq"
+          "block_step_frames" "bufOk_frame" "ring_wrap_ok" "ring_no_overflow" "when_delta_ok" "ring_fifo"
+          "contents_pushN" "writes_invisible" "contents_release" "ring_protocol" "occ_refines" "slot_refines"
+          "drain_facts" "drain_within_prefix" "malformed_skipped" "drain_budget_stop" "drain_skipped"
+          "group_atomic" "applied_frames_monotone" "drain_exact" "schedule_on_time"))
+
   ;; The theorem sections of the checked-in certified kernels, in file order. None is checked in yet; each
   ;; certified kernel adds its `<k>_layout_ok`, `<k>_access_in_bounds` and `<k>_work_bound` section here.
   (def cert-kernel-sections () -> (list str) nil)
@@ -106,11 +120,16 @@
           ((equal (trim-right (car lines)) line) (count-lines-eq (cdr lines) line (fx+ n 1)))
           (t (count-lines-eq (cdr lines) line n))))
 
-  ;; Count the lines whose left-trimmed text starts with prefix.
-  (def- count-lines-prefix ((lines (list str)) (prefix str) (n i64)) -> i64
+  ;; True when the left-trimmed line starts with keyword as a whole word (followed by a blank or the line end).
+  (def- keyword-line-p ((line str) (keyword str)) -> bool
+    (let ((tl (trim-left line)))
+      (and (starts-with tl keyword) (or (fx= (len tl) (len keyword)) (blank-byte-p (byte tl (len keyword)))))))
+
+  ;; Count the lines that start with keyword as a whole word.
+  (def- count-lines-prefix ((lines (list str)) (keyword str) (n i64)) -> i64
     (cond ((null lines) n)
-          ((starts-with (trim-left (car lines)) prefix) (count-lines-prefix (cdr lines) prefix (fx+ n 1)))
-          (t (count-lines-prefix (cdr lines) prefix n))))
+          ((keyword-line-p (car lines) keyword) (count-lines-prefix (cdr lines) keyword (fx+ n 1)))
+          (t (count-lines-prefix (cdr lines) keyword n))))
 
   ;; Words no certificate source may contain anywhere, comments included.
   (def- forbidden-tokens () -> (list str)
@@ -130,13 +149,71 @@
     (let* ((lines (split-lines text))
            (ns (cat "namespace " (cert-namespace)))
            (en (cat "end " (cert-namespace)))
-           (v-import (if (fx> (count-lines-prefix lines "import " 0) 0) (list "an import (the certificate is Init-only)") nil))
-           (v-axiom (if (fx> (count-lines-prefix lines "axiom " 0) 0) (list "an axiom declaration") nil))
+           (v-import (if (fx> (count-lines-prefix lines "import" 0) 0) (list "an import (the certificate is Init-only)") nil))
+           (v-axiom (if (fx> (count-lines-prefix lines "axiom" 0) 0) (list "an axiom declaration") nil))
            (v-ns (if (and (fx= (count-lines-eq lines ns 0) 1) (fx= (count-lines-eq lines en 0) 1)
-                          (fx= (count-lines-prefix lines "namespace " 0) 1) (fx= (count-lines-prefix lines "section" 0) 0))
+                          (fx= (count-lines-prefix lines "namespace" 0) 1) (fx= (count-lines-prefix lines "section" 0) 0))
                    nil
                    (list (cat "not exactly one '" ns "' ... '" en "' block")))))
       (append v-import (append v-axiom (append v-ns (token-violations text (forbidden-tokens) nil))))))
+
+  ;; The required theorems that names lacks, in order.
+  (def- missing-from ((req (list str)) (names (list str)) (acc (list str))) -> (list str)
+    (cond ((null req) (reverse acc))
+          ((null (member (car req) names)) (missing-from (cdr req) names (cons (car req) acc)))
+          (t (missing-from (cdr req) names acc))))
+
+  ;; The required theorems that a certificate source does not declare.
+  (def cert-missing-required ((text str)) -> (list str)
+    (missing-from (cert-required-theorems) (cert-theorem-names text) nil))
+
+  ;; True when a line starts a declaration that belongs to the contract.
+  (def- spec-start-p ((line str)) -> bool
+    (or (starts-with line "def ") (starts-with line "structure ") (starts-with line "inductive ")
+        (starts-with line "theorem ")))
+
+  ;; Collapse every run of blanks and newlines in text to one space, from position i.
+  (def- squash-from ((text str) (i i64) (gap bool) (acc str)) -> str
+    (cond ((fx>= i (len text)) acc)
+          ((or (blank-byte-p (byte text i)) (fx= (byte text i) 10)) (squash-from text (fx+ i 1) t acc))
+          (t (squash-from text (fx+ i 1) nil
+                          (cat acc (if (and gap (fx> (len acc) 0)) " " "") (sub text i (fx+ i 1)))))))
+
+  ;; One contract entry: a theorem's text up to its `:=`, or a definition's whole text, whitespace collapsed.
+  (def- spec-entry ((text str) (thm bool)) -> str
+    (let ((i (if thm (string-find text ":=" 0) -1)))
+      (squash-from (if (fx< i 0) text (sub text 0 i)) 0 nil "")))
+
+  ;; Scan lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside a
+  ;; definition, and 3 inside a proof.
+  (def- spec-scan ((lines (list str)) (mode i64) (cur str) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse (if (fx= mode 2) (cons (spec-entry cur nil) acc) acc)))
+      ((fx= mode 1)
+       (let ((c (cat cur "\n" (car lines))))
+         (if (contains-word-from (car lines) ":=" 0)
+           (spec-scan (cdr lines) 3 "" (cons (spec-entry c t) acc))
+           (spec-scan (cdr lines) 1 c acc))))
+      ((fx= mode 2)
+       (if (equal (trim-right (car lines)) "")
+         (spec-scan (cdr lines) 0 "" (cons (spec-entry cur nil) acc))
+         (spec-scan (cdr lines) 2 (cat cur "\n" (car lines)) acc)))
+      ((spec-start-p (car lines))
+       (let ((thm (starts-with (car lines) "theorem ")))
+         (if (and thm (contains-word-from (car lines) ":=" 0))
+           (spec-scan (cdr lines) 3 "" (cons (spec-entry (car lines) t) acc))
+           (spec-scan (cdr lines) (if thm 1 2) (car lines) acc))))
+      (t (spec-scan (cdr lines) mode cur acc))))
+
+  ;; Join entries, one per line.
+  (def- join-lines ((xs (list str)) (acc str)) -> str
+    (if (null xs) acc (join-lines (cdr xs) (cat acc (car xs) "\n"))))
+
+  ;; The statement contract of a certificate source: every definition's text and every theorem statement, in order,
+  ;; one per line with whitespace collapsed. Proofs are not part of it, so any change to what the model claims or
+  ;; to the definitions its claims use changes the contract.
+  (def cert-spec ((text str)) -> str
+    (join-lines (spec-scan (split-lines text) 0 "" nil) ""))
 
   ;; Render one `#print axioms` line per name.
   (def- axioms-lines ((names (list str)) (acc str)) -> str

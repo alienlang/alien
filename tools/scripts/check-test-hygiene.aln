@@ -502,6 +502,28 @@
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
+;; The recipe lines that follow the target line `name:` in the Makefile lines, joined (empty when absent).
+(def- recipe-of ((lines (list str)) (name str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) (cat name ":")) (recipe-lines (cdr lines) ""))
+    (t (recipe-of (cdr lines) name))))
+
+;; Join the tab-indented recipe lines at the head of lines.
+(def- recipe-lines ((lines (list str)) (acc str)) -> str
+  (if (and (not (null lines)) (s/starts-with (car lines) "\t"))
+    (recipe-lines (cdr lines) (cat acc " " (car lines)))
+    acc))
+
+;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed, not just names its files.
+(def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
+  (let ((r (recipe-of lines "verify-audio-rt")))
+    (if (and (s/contains r "tests/audio_rt/run_audio_rt_tests.aln") (s/contains r "--require-lean"))
+      0
+      (progn
+        (print-err "[FAIL] Makefile verify-audio-rt: recipe must run tests/audio_rt/run_audio_rt_tests.aln --require-lean")
+        1))))
+
 ;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.
 (def- lean-path-wired-p ((rel str) (mk str) (rv str) (crypto-r str) (os-f str) (os-e str)) -> bool
   (let* ((base (sh/basename rel))
@@ -574,7 +596,7 @@
              (f5m (fx+ f5a (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
              (f7 (check-all-lean-wiring root mk f6))
-             (f8 (fx+ f7 (check-verify-prereqs (s/split-lines mk)))))
+             (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk)) (check-audio-rt-recipe (s/split-lines mk))))))
         (if (fx= f8 0)
           (progn
             (print "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, complete verify: prerequisites")
