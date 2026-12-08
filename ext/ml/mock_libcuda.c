@@ -1312,10 +1312,14 @@ CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     if (!pi || dev < 0 || dev >= mock_num_gpus()) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (attrib == 75) {
+    if (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR) {
         *pi = 8;
-    } else if (attrib == 76) {
+    } else if (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR) {
         *pi = 0;
+    } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK) {
+        *pi = MOCK_DEFAULT_MAX_DYNAMIC_SMEM;
+    } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) {
+        *pi = MOCK_SM80_MAX_DYNAMIC_SMEM;
     } else {
         *pi = 0;
     }
@@ -1593,6 +1597,30 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     return CUDA_SUCCESS;
 }
 
+CUresult cuFuncGetAttribute(int *pi, int attrib, CUfunction hfunc) {
+    mock_log_call("cuFuncGetAttribute");
+    if (!pi || !hfunc) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (attrib == CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) {
+        const char *env_s = getenv("ALIEN_ML_MOCK_STATIC_SMEM");
+        if (env_s && env_s[0] != '\0') {
+            long v = strtol(env_s, NULL, 10);
+            if (v >= 0 && v <= MOCK_SM80_MAX_DYNAMIC_SMEM) {
+                *pi = (int)v;
+                return CUDA_SUCCESS;
+            }
+        }
+        *pi = 0;
+        return CUDA_SUCCESS;
+    }
+    if (attrib == MOCK_FUNC_ATTR_MAX_DYNAMIC_SMEM) {
+        *pi = hfunc->max_dynamic_smem;
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
 CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
     mock_log_call("cuFuncSetAttribute");
     if (!hfunc) {
@@ -1603,6 +1631,12 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
             return CUDA_ERROR_INVALID_VALUE;
         }
         hfunc->max_dynamic_smem = value;
+        return CUDA_SUCCESS;
+    }
+    if (attrib == CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT) {
+        if (value < 0 || value > 100) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
         return CUDA_SUCCESS;
     }
     return CUDA_ERROR_NOT_SUPPORTED;
