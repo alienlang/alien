@@ -1,18 +1,18 @@
-;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser V8
+;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser V9
 ;;; Runs:
-;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, 28 contracts)
-;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 28 theorems, 0 sorry)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 292 theorems, 0 sorry -> 320 total theorems, 0 sorry)
-;;;   4. 550 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
+;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, 34 contracts)
+;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 34 theorems, 0 sorry)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 316 theorems, 0 sorry -> 350 total theorems, 0 sorry)
+;;;   4. 567 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
-;;;   5. 5,000,000-trial (5.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (24-export Full w/ V8 Real-Web TTF HiDPI + 1920x1080@2x fractional-HiDPI scroll + interactive scroll-y>0 + 15-reload/20-scroll Wasm32 stability soak + Slim + <600 KiB Core) E2E in Node.js,
+;;;   5. 5,500,000-trial (5.5M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
+;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (30-export Full w/ V9 Real-Web Media+Forms+Find+TTF HiDPI + 1920x1080@2x fractional-HiDPI scroll + interactive scroll-y>0 + 15-reload/20-scroll Wasm32 stability soak + Slim + <600 KiB Core) E2E in Node.js,
 ;;;      plus the web shell's proxy-race regressions (`tests/browser/test_browser_demo_race.mjs`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
-;;;  10. 42-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
+;;;  10. 46-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
 ;;;  11. Responsive Browser SVGs --check + AlienOS Tier-1 `app-browser` + AlienTouch Bridge E2E (`os_shell_browser_demo.aln` + `touch_browser_demo.aln`)
 ;;;  12. Live `--acr` loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E (`examples/alien_browser/h3_ws_demo.aln`)
 ;;;  13. Live `--acr` loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E (`examples/alien_browser/amlp1_live_demo.aln`)
@@ -28,7 +28,7 @@
 ;; Assertion total test_browser_security.aln prints on success. Gate 4 fails when the suite's total moves
 ;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
 ;; are updated with it instead of drifting.
-(def- TSEC-ASSERTIONS () -> i64 550)
+(def- TSEC-ASSERTIONS () -> i64 567)
 
 ;; Run one shell gate and print its verdict; returns 1 on failure, 0 on success.
 (def- run-cmd ((label str) (cmd str)) -> i64 (!io !exec)
@@ -51,13 +51,13 @@
 
 ;; Run all 16 gates with build artifacts under the private temp dir tmp; returns the failure count.
 (def- run-gates ((tmp str) (require-lean bool)) -> i64 (!io !exec)
-  (let* ((f0 (run-cmd "1. verify-native (verify_sec.aln, 28 contracts)"
+  (let* ((f0 (run-cmd "1. verify-native (verify_sec.aln, 34 contracts)"
                "./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln"))
-         (f1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, 28 theorems, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 28"
+         (f1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, 34 theorems, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 34"
                require-lean))
-         (f2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 292 theorems, 0 sorry -> 320 total >= 315, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 292"
+         (f2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 316 theorems, 0 sorry -> 350 total >= 345, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 316"
                require-lean))
          (f3 (run-cmd (cat "4. Adversarial security & V8.1 suite (" (str (TSEC-ASSERTIONS))
                            " assertions) + regression guards (test_browser_security/regress/r106/net_live.aln)")
@@ -70,11 +70,11 @@
                     tmp "/tr106 --call main && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
                     tmp "/tnet --call main")))
-         (f4 (run-cmd "5. Deterministic 5,000,000-trial (5.0M) hostile + differential fuzz gate"
+         (f4 (run-cmd "5. Deterministic 5,500,000-trial (5.5M) hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     tmp "/tfuzz --gc-size 67108864 --call main")))
          (f5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser 3 stripped profiles (24-export Full w/ V8 Real-Web TTF HiDPI + 15-reload/20-scroll soak + Slim + <600 KiB Core, 0 imports) in Node.js"
+               (run-cmd "6. Live wasm32-web AlienBrowser 3 stripped profiles (30-export Full w/ V9 Real-Web Media+Forms+Find+TTF HiDPI + 15-reload/20-scroll soak + Slim + <600 KiB Core, 0 imports) in Node.js"
                  (cat "./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
                       tmp "/ab_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_slim.aln --out-obj "
                       tmp "/ab_slim_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_core.aln --out-obj "
@@ -97,7 +97,7 @@
                       "const rg=cw(e,e.browser_render_aml_rgba,s,640*360*4+64);a.strictEqual(rg.length,640*360*4);"
                       "const hp=cw(e,e.browser_render_html_png,\"<html><body><h1>Hi</h1><script>eval(1)</script></body></html>\",16384,[1]);a(hp.length>100&&hp[0]===137);"
                       "const ub=JSON.parse(TD.decode(cw(e,e.browser_audit_url_json,\"https://[0:0:0:0:0:ffff:127.0.0.1]/\",1024)));a.strictEqual(ub.ok,false);"
-                      "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a(os.lean4_theorems>=320);"
+                      "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a(os.lean4_theorems>=350);for(const k of [\"browser_web_clear_subresources\",\"browser_web_add_css\",\"browser_web_add_image\",\"browser_web_subresources_json\",\"browser_web_set_input_json\",\"browser_web_find_json\"])a.strictEqual(typeof e[k],\"function\");a.strictEqual(Number(e.browser_web_clear_subresources()),0);const v9u=TE.encode(\"https://v9.example.com/\"),v9h=TE.encode(\"<html><head><link rel=\\\"stylesheet\\\" href=\\\"/s.css\\\"><link rel=\\\"stylesheet\\\" href=\\\"http://insecure.example/x.css\\\"></head><body><h1>FindMeV9</h1><form action=\\\"/go\\\"><input id=\\\"q\\\" name=\\\"q\\\"><button type=\\\"submit\\\">Go</button></form><form method=\\\"post\\\" action=\\\"/login\\\"><input id=\\\"pw\\\" type=\\\"password\\\" name=\\\"pw\\\"><button id=\\\"ps\\\" type=\\\"submit\\\">In</button></form></body></html>\");const v9up=e.alien_wasm_alloc(v9u.length),v9hp=e.alien_wasm_alloc(v9h.length),v9ob=e.alien_wasm_alloc(320*180*4),v9jb=e.alien_wasm_alloc(8192);new Uint8Array(e.memory.buffer,v9up,v9u.length).set(v9u);new Uint8Array(e.memory.buffer,v9hp,v9h.length).set(v9h);a.strictEqual(Number(e.browser_render_web_rgba(v9up,BigInt(v9u.length),v9hp,BigInt(v9h.length),320n,180n,16n,0n,0n,v9ob,BigInt(320*180*4))),320*180*4);const srl=Number(e.browser_web_subresources_json(v9jb,8192n));const srj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,srl)));a.deepStrictEqual(srj.stylesheets,[\"https://v9.example.com/s.css\"]);const cu=TE.encode(\"https://v9.example.com/s.css\"),cb=TE.encode(\"body{background:#123456}\"),cup=e.alien_wasm_alloc(cu.length),cbp=e.alien_wasm_alloc(cb.length);new Uint8Array(e.memory.buffer,cup,cu.length).set(cu);new Uint8Array(e.memory.buffer,cbp,cb.length).set(cb);a.strictEqual(Number(e.browser_web_add_css(cup,BigInt(cu.length),cbp,BigInt(cb.length))),0);const svu=TE.encode(\"https://v9.example.com/i.svg\"),svb=TE.encode(\"<svg width=\\\"16\\\" height=\\\"16\\\"><rect width=\\\"16\\\" height=\\\"16\\\" fill=\\\"#00ff00\\\"/></svg>\"),svup=e.alien_wasm_alloc(svu.length),svbp=e.alien_wasm_alloc(svb.length);new Uint8Array(e.memory.buffer,svup,svu.length).set(svu);new Uint8Array(e.memory.buffer,svbp,svb.length).set(svb);a.strictEqual(Number(e.browser_web_add_image(svup,BigInt(svu.length),svbp,BigInt(svb.length))),0);a.strictEqual(Number(e.browser_web_scroll_rgba(0n,320n,180n,16n,v9ob,BigInt(320*180*4))),320*180*4);const px0=new Uint8Array(e.memory.buffer,v9ob,4);a(px0[0]===0x12&&px0[1]===0x34&&px0[2]===0x56);const fqb=TE.encode(\"findmev9\"),fqp=e.alien_wasm_alloc(fqb.length);new Uint8Array(e.memory.buffer,fqp,fqb.length).set(fqb);const fjl=Number(e.browser_web_find_json(fqp,BigInt(fqb.length),v9jb,8192n));const fj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,fjl)));a(fj.ok&&fj.count===1);const ckq=TE.encode(\"q\"),cvq=TE.encode(\"alien\"),ckp=e.alien_wasm_alloc(ckq.length),cvp=e.alien_wasm_alloc(cvq.length);new Uint8Array(e.memory.buffer,ckp,ckq.length).set(ckq);new Uint8Array(e.memory.buffer,cvp,cvq.length).set(cvq);const ijl=Number(e.browser_web_set_input_json(ckp,BigInt(ckq.length),cvp,BigInt(cvq.length),1n,v9jb,8192n));const ij=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,ijl)));a(ij.ok&&ij.url===\"https://v9.example.com/go?q=alien\");const psk=TE.encode(\"ps\"),psp=e.alien_wasm_alloc(psk.length);new Uint8Array(e.memory.buffer,psp,psk.length).set(psk);const pjl=Number(e.browser_web_set_input_json(psp,BigInt(psk.length),cvp,0n,1n,v9jb,8192n));const pj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,pjl)));a.strictEqual(pj.ok,false);a.strictEqual(Number(e.browser_web_clear_subresources()),0);e.alien_wasm_free(v9up,v9u.length);e.alien_wasm_free(v9hp,v9h.length);e.alien_wasm_free(v9ob,320*180*4);e.alien_wasm_free(v9jb,8192);e.alien_wasm_free(cup,cu.length);e.alien_wasm_free(cbp,cb.length);e.alien_wasm_free(svup,svu.length);e.alien_wasm_free(svbp,svb.length);e.alien_wasm_free(fqp,fqb.length);e.alien_wasm_free(ckp,ckq.length);e.alien_wasm_free(cvp,cvq.length);e.alien_wasm_free(psp,psk.length);"
                       "const a1=JSON.parse(TD.decode(cw(e,e.browser_a11y_tree_json,s,16384)));a.strictEqual(a1.ok,true);a(a1.wcag_aaa&&a1.tree.focus_count===1);"
                       "const cs=JSON.parse(TD.decode(cw(e,e.browser_audit_csp_json,\"default-src \x27self\x27; script-src \x27unsafe-inline\x27\",4096)));a.strictEqual(cs.ok,true);a.strictEqual(cs.policy.script_blocked,true);"
                       "const shj=JSON.parse(TD.decode(cw(e,e.browser_shell_demo_json,null,8192)));a.strictEqual(shj.ok,true);a(shj.png_bytes>100&&shj.shell.tab_count===2);"
@@ -167,7 +167,7 @@
          (f8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin "
                     tmp "/ab_h2 && " tmp "/ab_h2 --call main")))
-         (f9 (run-cmd "10. 42-Page Real-World Offline Web & AML Corpus (V1..V8.1: real-web, HN 40-item + nested comments, Wikipedia 32-CSS + footnotes, GitHub, MDN, Substack, E-Commerce Grid, SVG Dashboard, 375px Mobile, JS filterable table, dark dev docs, RTL/CJK, AMLP1, CSP3, VFS, shell)"
+         (f9 (run-cmd "10. 46-Page Real-World Offline Web & AML Corpus (V1..V9: real-web, HN 40-item + nested comments, Wikipedia 32-CSS + footnotes, GitHub, MDN, Substack, E-Commerce Grid, SVG Dashboard, 375px Mobile, JS filterable table, dark dev docs, RTL/CJK, AMLP1, CSP3, VFS, shell)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
                     tmp "/tcorp && " tmp "/tcorp --call main")))
          (f10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"

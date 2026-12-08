@@ -1,0 +1,78 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/audio_rt/gen_certs.aln -- render bench/verify/audio_rt/AdspCertificates.lean with audio_rt.cert
+;;; Usage: build/alien-run --lib-dir lib bench/verify/audio_rt/gen_certs.aln (--check | --write | --print-contract)
+;;; --check exits 1 unless the model follows the certificate source rules, declares every required theorem, and
+;;; matches the frozen statement contract (bench/verify/audio_rt/AdspContract.txt), and the committed certificate
+;;; equals the rendering byte for byte; --write rewrites the certificate after the same model checks;
+;;; --print-contract prints the model's current contract, for a deliberate, reviewed update of the frozen file.
+;;; See docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4.
+
+(import sh :as sh)
+(import audio_rt.cert :as cert)
+
+;; Locate the Alien checkout root from a candidate directory.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/audio_rt/cert.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Print every message with a prefix and return how many there were.
+(def- print-all ((prefix str) (vs (list str)) (n i64)) -> i64 !io
+  (if (null vs)
+    n
+    (progn (print-err (cat "[FAIL] " prefix (car vs))) (print-all prefix (cdr vs) (fx+ n 1)))))
+
+;; The number of model problems: source-rule violations in the model and every kernel section, missing
+;; required theorems, and a contract mismatch.
+(def- model-problems ((model str) (contract (? str))) -> i64 !io
+  (let* ((v1 (print-all "AdspModel.lean.in: " (cert/cert-source-violations model) 0))
+         (v2 (print-all "kernel section: " (sections-violations (cert/cert-kernel-sections) nil) 0))
+         (v3 (print-all "missing required theorem " (cert/cert-missing-required model) 0))
+         (v4 (cond ((null contract) (progn (print-err (cat "[FAIL] cannot read " (cert/cert-contract-path))) 1))
+                   ((equal (cert/cert-spec model) contract) 0)
+                   (t (progn (print-err (cat "[FAIL] the model's statements or definitions differ from "
+                                             (cert/cert-contract-path) "; review the change and update the "
+                                             "contract with --print-contract"))
+                             1)))))
+    (fx+ v1 (fx+ v2 (fx+ v3 v4)))))
+
+;; The source-rule violations of every kernel section.
+(def- sections-violations ((secs (list str)) (acc (list str))) -> (list str)
+  (if (null secs) acc (sections-violations (cdr secs) (append acc (cert/cert-source-violations (car secs))))))
+
+;; Render the certificate and check or write it; returns the exit code.
+(def- run ((root str) (mode str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((model (read-file (sh/path-join root (cert/cert-model-path))))
+         (cpath (sh/path-join root (cert/cert-contract-path)))
+         (contract (if (sh/file-p cpath) (read-file cpath) nil))
+         (out (sh/path-join root (cert/cert-file-path))))
+    (cond
+      ((null model) (progn (print-err (cat "[FAIL] cannot read " (cert/cert-model-path))) 1))
+      ((equal mode "--print-contract")
+       (let ((spec (cert/cert-spec model))) (progn (print (sub spec 0 (fx- (len spec) 1))) 0)))
+      ((fx> (model-problems model contract) 0) 1)
+      (t
+       (let* ((text (cert/cert-render model (cert/cert-kernel-sections)))
+              (n (len (cert/cert-theorem-names text))))
+         (cond
+           ((equal mode "--write")
+            (progn (write-file out text) (print (cat "[OK] wrote " (cert/cert-file-path) " (" (str n) " theorems)")) 0))
+           ((equal (read-file out) text)
+            (progn (print (cat "[OK] " (cert/cert-file-path) " is fresh (" (str n) " theorems)")) 0))
+           (t
+            (progn (print-err (cat "[FAIL] " (cert/cert-file-path) " is stale or hand-edited: run "
+                                   "bench/verify/audio_rt/gen_certs.aln --write"))
+                   1))))))))
+
+;; CLI entrypoint: exactly one of --check, --write or --print-contract.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (cond
+      ((not (and (fx= (len args) 1) (member (car args) (list "--check" "--write" "--print-contract"))))
+       (progn (print-err "Usage: gen_certs.aln (--check | --write | --print-contract)") 2))
+      ((null root) (progn (print-err "[FAIL] gen_certs.aln: run from the Alien checkout") 1))
+      (t (run root (car args))))))

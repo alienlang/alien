@@ -13,8 +13,8 @@
     GrpcStreamResponse make-grpcstreamresponse grpcstreamresponse-status grpcstreamresponse-message
     grpcstreamresponse-messages grpcstreamresponse-headers grpcstreamresponse-trailers
     GrpcRecvItem GrpcRecvMsg GrpcRecvEof GrpcRecvErr
-    GrpcFeedRes make-grpcfeedres grpcfeedres-buf grpcfeedres-msgs grpcfeedres-err
-    grpc-feed-frames grpc-msgs-bytes
+    GrpcFeedRes grpcfeedres-buf grpcfeedres-msgs grpcfeedres-err
+    GrpcInput grpc-input-empty grpc-input-pending-p grpc-feed-frames grpc-msgs-bytes
     MsgQueue make-msgqueue msgqueue-front msgqueue-back msgqueue-count msgqueue-bytes
     mq-empty mq-empty-p mq-push-one mq-push-list mq-pop mq-peek mq-to-list
     mq-pressure-bytes mq-max-queued-msgs
@@ -140,9 +140,12 @@
     (GrpcRecvEof)
     (GrpcRecvErr (code i64) (detail str)))
 
+  ;; Unfinished gRPC message. The prefix is at most four bytes; payload fragments are compacted in batches.
+  (struct GrpcInput (prefix str) (size i64) (buffered i64) (blocks (list str)) (tail (list str)) (tail-bytes i64))
+
   ;; Result of feeding one DATA chunk into an incremental 5-byte gRPC frame decoder.
   (struct GrpcFeedRes
-    (buf str)
+    (buf GrpcInput)
     (msgs (list str))
     (err (? (pair i64 str))))
 
@@ -217,33 +220,62 @@
   ;; Hard per-stream queued complete-message count cap above which WINDOW_UPDATE credit is withheld.
   (def mq-max-queued-msgs () -> i64 4096)
 
-  ;; Extract complete uncompressed gRPC frames from buf starting at off, enforcing max-recv.
-  (def- feed-loop ((buf str) (off i64) (n i64) (max-recv i64) (acc (list str))) -> GrpcFeedRes
-    (if (fx< (fx- n off) 5)
-      (make-grpcfeedres (if (fx= off 0) buf (sub buf off n)) (reverse acc) nil)
-      (let ((comp (byte buf off))
-            (mlen (gc/rd-u32 buf (fx+ off 1))))
-        (cond
-          ((not (fx= comp 0))
-           (make-grpcfeedres "" (reverse acc) (cons 13 "compressed message without grpc-encoding")))
-          ((fx> mlen max-recv)
-           (make-grpcfeedres "" (reverse acc) (cons 8 "message exceeds max receive message size")))
-          ((fx< (fx- n (fx+ off 5)) mlen)
-           (make-grpcfeedres (if (fx= off 0) buf (sub buf off n)) (reverse acc) nil))
-          (t
-           (let ((end (fx+ (fx+ off 5) mlen)))
-             (feed-loop buf end n max-recv (cons (sub buf (fx+ off 5) end) acc))))))))
+  ;; Start at a message boundary with no retained bytes.
+  (def grpc-input-empty () -> GrpcInput (make-grpcinput "" -1 0 nil nil 0))
 
-  ;; Append chunk to leftover buf, decode every complete frame, and flag truncated trailers on END_STREAM.
-  (def grpc-feed-frames ((buf str) (chunk str) (max-recv i64) (es bool)) -> GrpcFeedRes
-    (let* ((combined
-             (cond
-               ((fx= (len buf) 0) chunk)
-               ((fx= (len chunk) 0) buf)
-               (t (cat buf chunk))))
-           (r (feed-loop combined 0 (len combined) max-recv nil)))
-      (if (and (null (grpcfeedres-err r)) es (fx> (len (grpcfeedres-buf r)) 0))
-        (make-grpcfeedres "" (grpcfeedres-msgs r) (cons 13 "truncated grpc message frame"))
+  ;; True for an unfinished prefix or payload (including a parsed prefix with no payload yet).
+  (def grpc-input-pending-p ((in GrpcInput)) -> bool
+    (or (fx>= (grpcinput-size in) 0) (fx> (len (grpcinput-prefix in)) 0)))
+
+  ;; Keep small fragments until 4 KiB is available, then compact once. Each stored block is at least
+  ;; 4 KiB and each unmerged fragment is nonempty, bounding list overhead even on one-byte DATA.
+  (def- input-push ((in GrpcInput) (piece str)) -> GrpcInput
+    (let* ((tail (grpcinput-tail in)) (blocks (grpcinput-blocks in))
+           (pending (fx+ (grpcinput-tail-bytes in) (len piece)))
+           (total (fx+ (grpcinput-buffered in) (len piece))) (size (grpcinput-size in)))
+      (if (fx< pending 4096)
+        (make-grpcinput "" size total blocks (cons piece tail) pending)
+        (let ((block (if (null tail) piece (bytes-concat (reverse (cons piece tail))))))
+          (make-grpcinput "" size total (cons block blocks) nil 0)))))
+
+  ;; Flatten an entire payload once. Unfragmented messages need only the final slice.
+  (def- input-finish ((in GrpcInput) (last str)) -> str
+    (let ((blocks (grpcinput-blocks in)) (tail (grpcinput-tail in)))
+      (if (and (null blocks) (null tail)) last
+        (bytes-concat (append (reverse blocks) (reverse (cons last tail)))))))
+
+  ;; Parse each five-byte prefix once and walk new DATA by offset, retaining only unfinished payload segments.
+  (def- feed-loop ((in GrpcInput) (chunk str) (off i64) (max-recv i64) (acc (list str))) -> GrpcFeedRes
+    (let ((size (grpcinput-size in)) (avail (fx- (len chunk) off)))
+      (cond
+        ((fx= avail 0) (make-grpcfeedres in (reverse acc) nil))
+        ((fx< size 0)
+         (let* ((prefix (grpcinput-prefix in)) (need (fx- 5 (len prefix))))
+           (if (fx< avail need)
+             (make-grpcfeedres (make-grpcinput (cat prefix (sub chunk off (len chunk))) -1 0 nil nil 0) (reverse acc) nil)
+             (let* ((end (fx+ off need))
+                    (buf (if (fx= need 5) chunk (cat prefix (sub chunk off end))))
+                    (start (if (fx= need 5) off 0))
+                    (mlen (gc/rd-u32 buf (fx+ start 1))))
+               (cond
+                 ((not (fx= (byte buf start) 0))
+                  (make-grpcfeedres (grpc-input-empty) (reverse acc) (cons 13 "compressed message without grpc-encoding")))
+                 ((fx> mlen max-recv)
+                  (make-grpcfeedres (grpc-input-empty) (reverse acc) (cons 8 "message exceeds max receive message size")))
+                 ((fx= mlen 0) (feed-loop (grpc-input-empty) chunk end max-recv (cons "" acc)))
+                 (t (feed-loop (make-grpcinput "" mlen 0 nil nil 0) chunk end max-recv acc)))))))
+        (t
+         (let ((need (fx- size (grpcinput-buffered in))))
+           (if (fx< avail need)
+             (make-grpcfeedres (input-push in (sub chunk off (len chunk))) (reverse acc) nil)
+             (let ((end (fx+ off need)))
+               (feed-loop (grpc-input-empty) chunk end max-recv (cons (input-finish in (sub chunk off end)) acc)))))))))
+
+  ;; Decode all complete messages and reject an unfinished prefix or payload on END_STREAM.
+  (def grpc-feed-frames ((buf GrpcInput) (chunk str) (max-recv i64) (es bool)) -> GrpcFeedRes
+    (let ((r (feed-loop buf chunk 0 max-recv nil)))
+      (if (and (null (grpcfeedres-err r)) es (grpc-input-pending-p (grpcfeedres-buf r)))
+        (make-grpcfeedres (grpc-input-empty) (grpcfeedres-msgs r) (cons 13 "truncated grpc message frame"))
         r)))
 
   ;; ---------------------------------------------------------------------------
@@ -513,7 +545,7 @@
     (http-status i64)
     (headers (map str str))
     (trailers (map str str))
-    (in-buf str)
+    (in-buf GrpcInput)
     (in-msgs MsgQueue)
     (done bool)
     (status i64)
@@ -742,7 +774,7 @@
                            0))
                (pairs (gc-req-pairs (gcconn-scheme st) (gcconn-authority st) path md timeout-ms))
                (s (make-gcstream (gcconn-peer-init-win st) (mq-empty) 0 0 nil nil (gc-stream-win) 0 nil 0
-                    (map) (map) "" (mq-empty) nil 0 "" deadline nil nil nil nil))
+                    (map) (map) (grpc-input-empty) (mq-empty) nil 0 "" deadline nil nil nil nil))
                (st1 (gc-emit-headers (gc-put (gcconn-with-next-sid st (fx+ sid 2)) sid s) sid pairs nil)))
           (gt/grpc-send reply-to (GcOpenRes tok sid))
           st1))))
@@ -920,7 +952,7 @@
                ;; Trailing HEADERS block.
                (let* ((pr (gc-parse-resp-hdrs pairs 0 (map)))
                       (trl (gc/md-decode (cdr pr)))
-                      (fr (if (fx> (len (gcstream-in-buf s)) 0)
+                      (fr (if (grpc-input-pending-p (gcstream-in-buf s))
                             (cons 13 "truncated grpc response frame")
                             nil))
                       (st-msg (if (not (null fr)) fr (gc-resolve-status (gcstream-http-status s) (gcstream-headers s) trl nil))))
