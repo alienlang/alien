@@ -1006,7 +1006,7 @@ The [`lib/`](../lib/README.md) opt-in package tier contains **390+ top-level `.a
 - **Search, time-series & sketches**: BM25, HNSW, FST/FM-index automata, TSDB/PromQL, HyperLogLog/CMS/DDSketch.
 - **Scientific computing, optimization & classical ML**: Kalman filters, timeseries, FFT, statistics, dense/sparse linear algebra, ODE/interpolation/quadrature, L-BFGS/CG/Nelder-Mead/LP simplex, MILP, SAT, flow/min-cost-flow, Hungarian assignment, GBDT/trees/k-means/KD-tree.
 - **Cryptography, PKI & distributed systems**: AEAD, Curve25519/Ed25519, ML-KEM/ML-DSA, PKI/X.509/OpenSSH, `SecretBuf`, CRDTs, Raft.
-- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`prop`), profiling (`prof`), sanitizer probing (`san_probe`), and scripting (`{str,sjson,cli,sh,bench,testkit}`).
+- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`prop`), profiling (`prof`), sanitizer probing (`san_probe`), and scripting (`{str,sjson,cli,sh,bench,testkit,suite_runner}`).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
@@ -1214,7 +1214,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes and OIDC PKCE login for A
 
 ### Scripting Extensions
 
-See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `san_probe`, `prof`).
+See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `suite_runner`, `san_probe`, `prof`).
 
 | Module | File | Capabilities (max) | Key Exports & Role |
 |---|---|---|---|
@@ -1224,6 +1224,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 | `sh` | [`lib/sh.aln`](../lib/sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try` | Pure path helpers (`dirname`, `basename`, `path-join`), zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` atomic writes (`write-atomic`), env/temp/copy/chmod/tool discovery (`getenv*`, `which`, `nproc`, `find-*`, `mktemp-*`, `with-temp-dir`), and process execution / parallel actor waves (`exec-*`, `run-parallel`). |
 | `bench` | [`lib/bench.aln`](../lib/bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`). |
 | `testkit` | [`lib/testkit.aln`](../lib/testkit.aln) | `pure` + `!io !fs-ro !exec !try` | Zero-fork assembly freshness checks (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`), structured test assertions (`expect-eq`, `expect-contains`, `expect-rc`), and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!` with its `[SKIP-SUITE]` sentinel, `fail-lines`, `has-skip-suite`, `has-output-line`). |
+| `suite_runner` | [`lib/suite_runner.aln`](../lib/suite_runner.aln) | `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`) | Parallel, fail-closed runner for a directory of `*_test.aln` suites (`run-suite-dir`): shebang script suites run with `build/alien-run`, others run `main` with the caller's allowlisted flags (capability-free only under `--caps none`), each in its own temporary directory under a 300 s limit (an explicit skip when no trusted `timeout` exists); allowlisted compiler flags (`suite-flags-ok-p`), result checks (`suite-check-output`), skip lines with repeats (`suite-skip-lines`) and `PASSED-WITH-SKIPS` summaries (`suite-summary-line`), and the shebang dispatch rule (`suite-script-p`, `dispatch-self-check-p`) |
 | `san_probe` | [`lib/san_probe.aln`](../lib/san_probe.aln) | `pure` + `!io !fs-ro !exec` (imports `sh`) | Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes). |
 | `prof` | [`lib/prof.aln`](../lib/prof.aln) | `pure` (`--caps none --strict-types`) | Profile parser (`parse-profile-json`, `parse-profile-text`, `parse-trace`, `parse-gc-stats`, `parse-folded`, `parse-perf`), static ELF64 `BTBL` symbolizer (`elf-symtab`), hotspot/diff reports, and self-contained SVG flamegraphs (`render-svg`, `render-diff-svg`) backing `tools/scripts/alien-flamegraph.aln`. |
 

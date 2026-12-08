@@ -1,0 +1,381 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/suite_runner_test.aln -- Tests of lib/suite_runner.aln's rules (a script suite: suite_runner
+;;; imports testkit, which strict type checking rejects, so this suite is not run with --strict-types)
+;;; Run with: build/alien-run --lib-dir lib tests/db_mobile/suite_runner_test.aln
+;;; Prints 0 when every group passes, else the 1-based index of the first failing group.
+
+(import sh :as sh)
+(import str :as s)
+(import suite_runner :as sr)
+
+;; Test assertion helper: returns ok, printing a [FAIL] line that names the check when it is false.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] suite_runner: " name)) nil)))
+
+;; Group 1: suite kind follows the first line only.
+(def- g-dispatch () -> bool !io
+  (and (chk "self-check passes" (sr/dispatch-self-check-p))
+       (chk "shebang script" (sr/suite-script-p "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
+       (chk "shebang with trailing spaces" (sr/suite-script-p "#!/usr/bin/env alien-run   \n"))
+       (chk "shebang alone" (sr/suite-script-p "#!/usr/bin/env alien-run"))
+       (chk "pure suite" (not (sr/suite-script-p ";;; pure\n(def main () -> i64 0)\n")))
+       (chk "other interpreter" (not (sr/suite-script-p "#!/usr/bin/env python3\n")))
+       (chk "shebang on a later line" (not (sr/suite-script-p "\n#!/usr/bin/env alien-run\n")))
+       (chk "indented shebang" (not (sr/suite-script-p "  #!/usr/bin/env alien-run\n")))))
+
+;; Group 2: the fail-closed output check, including a whole-suite skip on either stream.
+(def- g-check () -> bool !io
+  (and (chk "pass" (equal (sr/suite-check-output 0 "Built x\n0\n" "") ""))
+       (chk "nonzero exit" (equal (sr/suite-check-output 1 "0\n" "") "exit 1"))
+       (chk "timeout" (equal (sr/suite-check-output 124 "" "") "timeout or killed (exit 124)"))
+       (chk "killed" (equal (sr/suite-check-output 137 "" "") "timeout or killed (exit 137)"))
+       (chk "fail line on stderr" (equal (sr/suite-check-output 0 "0\n" "[FAIL] x") "reported failure: [FAIL] x"))
+       (chk "nonzero result" (equal (sr/suite-check-output 0 "3\n" "") "main returned 3"))
+       (chk "no result" (equal (sr/suite-check-output 0 "" "") "main returned nothing"))
+       (chk "a zero that is not last" (equal (sr/suite-check-output 0 "0\n1\n" "") "main returned 1"))
+       (chk "suite skip on stdout"
+            (equal (sr/suite-check-output 0 "[SKIP-SUITE] x: no tool\n0\n" "") "skipped the whole suite"))
+       (chk "suite skip on stderr" (equal (sr/suite-check-output 0 "0\n" "[SKIP-SUITE] x") "skipped the whole suite"))))
+
+;; Group 3: the summary line marks skips as PASSED-WITH-SKIPS only when nothing failed.
+(def- g-summary () -> bool !io
+  (and (chk "clean" (equal (sr/suite-summary-line "X" (vec 2 0 0) 5) "X summary: 2 passed, 0 failed (5 ms)"))
+       (chk "skips without failures"
+            (equal (sr/suite-summary-line "X" (vec 2 0 3) 5)
+                   "X summary: 2 passed, 0 failed, PASSED-WITH-SKIPS (3 skipped checks are NOT verified) (5 ms)"))
+       (chk "skips with failures"
+            (equal (sr/suite-summary-line "X" (vec 1 1 3) 5)
+                   "X summary: 1 passed, 1 failed, 3 skipped checks (5 ms)"))))
+
+;; Group 4: skip lines keep repeats and leave out whole-suite skips; the flag allowlist.
+(def- g-skips-flags () -> bool !io
+  (and (chk "repeats kept" (equal (len (sr/suite-skip-lines "[SKIP] a\n0\n\n[SKIP] a\n")) 2))
+       (chk "bare and tabbed markers" (equal (len (sr/suite-skip-lines "[SKIP]\n[SKIP]\tx: y\n  [SKIP]z\n")) 3))
+       (chk "tag inside a line is not a skip" (null (sr/suite-skip-lines "note: [SKIP] w: tool not found\n")))
+       (chk "explicit reason with inner spaces and its legacy summary"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] elf_vs_gas cross-check:   as not found\n"
+                                                  "elf_vs_gas=SKIPPED(as not found)\n")))
+                   1))
+       (chk "detailed objdump form and its legacy summary"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check:"
+                                                  "  as not found\nelf_vs_gas=SKIPPED(as not found)\n")))
+                   1))
+       (chk "detailed skip with trailing spaces and its legacy summary"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] encoder ELF64-vs-GAS cross-check: as not found  \n"
+                                                  "elf_vs_gas=SKIPPED(as not found)\n")))
+                   1))
+       (chk "explicit legacy-form line with trailing spaces"
+            (equal (len (sr/suite-skip-lines "[SKIP] elf_vs_gas cross-check: as not found  \n")) 1))
+       (chk "temporary path in both the explicit line and the summary"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] elf_vs_gas cross-check: /tmp/abc/as not found\n"
+                                                  "elf_vs_gas=SKIPPED(/tmp/abc/as not found)\n")))
+                   1))
+       (chk "explicit line with a temporary path and its legacy summary"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] elf_vs_gas cross-check: /tmp/abc/as not found\n"
+                                                  "elf_vs_gas=SKIPPED(as not found)\n")))
+                   1))
+       (chk "explicit legacy-form line with a temporary path"
+            (equal (len (sr/suite-skip-lines "[SKIP] elf_vs_gas cross-check: /tmp/abc/as not found\n")) 1))
+       (chk "detailed encoder skip and its legacy summary"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] encoder ELF64-vs-GAS cross-check: as not found\n"
+                                                  "elf_vs_gas=SKIPPED(as not found)\n")))
+                   1))
+       (chk "legacy summary" (equal (sr/suite-skip-lines "elf_vs_gas=SKIPPED(as not found)\n0\n")
+                                    (list "[SKIP] elf_vs_gas cross-check: as not found")))
+       (chk "legacy summary stated explicitly"
+            (equal (len (sr/suite-skip-lines (cat "[SKIP] elf_vs_gas cross-check: as not found\n"
+                                                  "elf_vs_gas=SKIPPED(as not found)\n")))
+                   1))
+       (chk "suite skip is not a check skip" (null (sr/suite-skip-lines "[SKIP-SUITE] a\n")))
+       (chk "pure flags" (sr/suite-flags-ok-p (list "-O2" "--caps" "none" "--strict-types" "--gc-size" "64")))
+       (chk "entry override" (not (sr/suite-flags-ok-p (list "--run" "other"))))
+       (chk "file override" (not (sr/suite-flags-ok-p (list "--file" "x.aln"))))
+       (chk "caps without a value" (not (sr/suite-flags-ok-p (list "--caps"))))
+       (chk "caps swallowing a flag" (not (sr/suite-flags-ok-p (list "--caps" "--run" "main"))))
+       (chk "gc-size not a number" (not (sr/suite-flags-ok-p (list "--gc-size" "1x"))))))
+
+;; A shebang script suite whose entry point evaluates body (an i64 expression that prints the result).
+(def- script-suite ((body str)) -> str
+  (cat "#!/usr/bin/env alien-run\n(import sh :as sh)\n(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n  " body ")\n"))
+
+;; A script suite that passes only in a private directory: its cwd is its TMPDIR and is named by its suite index.
+(def- dir-suite ((idx str)) -> str
+  (script-suite (cat "(progn (print (if (and (equal (sh/cwd) (sh/getenv \"TMPDIR\")) (equal (sh/basename (sh/cwd)) \""
+                     idx "\")) 0 1)) 0)")))
+
+;; A script suite that passes only if the first PATH entry is a normalized build directory holding alien-run (no `.`
+;; or `..` segment, which sh's command lookup would skip). It names no path itself, so any checkout path works.
+(def- path-suite () -> str
+  (cat "#!/usr/bin/env alien-run\n(import sh :as sh)\n(import str :as s)\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
+       "  (let ((first (car (s/split-str (or (sh/getenv \"PATH\") \"\") \":\"))))\n"
+       "    (progn (print (if (and (s/starts-with first \"/\") (s/ends-with first \"/build\")\n"
+       "                           (< (s/index-of first \"/./\") 0) (< (s/index-of first \"/../\") 0)\n"
+       "                           (sh/file-p (sh/path-join first \"alien-run\")))\n"
+       "                      0 1))\n"
+       "           0)))\n"))
+
+;; The fixture suites as (name . source), in sorted order (the runner indexes suites by it); g-end-to-end checks each
+;; one's expected outcome.
+(def- fixtures () -> (list (pair str str))
+  (list (cons "a_pass_test.aln" "(def main () -> i64 0)\n")
+        (cons "b_ret_test.aln" "(def main () -> i64 1)\n")
+        (cons "c_fail_test.aln" (script-suite "(progn (print \"[FAIL] c: broken\") (print 0) 0)"))
+        (cons "d_skipsuite_test.aln" (script-suite "(progn (print \"[SKIP-SUITE] d: no tool\") (print 0) 0)"))
+        (cons "e_skip_test.aln"
+              (script-suite (cat "(progn (print \"[SKIP] e: same\") (print-err \"[SKIP] e: same\") (print \"[SKIP]\")"
+                                 " (print \"[SKIP]\\ttabbed\") (print 0) 0)")))
+        (cons "f_both_test.aln"
+              (cat "#!/usr/bin/env alien-run\n(def main () -> i64 7)\n"
+                   "(def xa-cli-main () -> i64 !io (progn (print 0) 0))\n"))
+        (cons "g_tmpdir_test.aln" (dir-suite "6"))
+        (cons "h_exit_test.aln" (script-suite "(progn (print 0) 3)"))
+        (cons "i_tmpdir_test.aln" (dir-suite "8"))
+        (cons "j_failskip_test.aln" (script-suite "(progn (print \"[SKIP] j: no tool\") (print 1) 0)"))
+        (cons "k_which_test.aln" (path-suite))
+        (cons "l_caps_test.aln" "(def main () -> i64 !io (progn (print-err \"io\") 0))\n")
+        (cons "m_strict_test.aln" "(def- zero (x) x)\n(def main () -> i64 (zero 0))\n")))
+
+;; The driver script: run-suite-dir over argv root dir filter jobs mode, where mode bad passes a disallowed flag.
+(def- driver-source () -> str
+  (cat "#!/usr/bin/env alien-run\n(import str :as s)\n(import suite_runner :as sr)\n"
+       "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)\n"
+       "  (let ((a (cdr (sys-argv))))\n"
+       "    (sr/run-suite-dir (nth 0 a) (nth 1 a) \"Fixture\" (nth 2 a) (or (s/parse-uint (nth 3 a)) 0)\n"
+       "                      (if (equal (nth 4 a) \"bad\") (list \"--run\" \"other\")\n"
+       "                          (list \"-O2\" \"--caps\" \"none\" \"--strict-types\")))))\n"))
+
+;; Write every fixture under dir; true on success.
+(def- write-all ((dir str) (fs (list (pair str str)))) -> bool !fs
+  (or (null fs)
+      (and (write-file (sh/path-join dir (car (car fs))) (cdr (car fs)))
+           (write-all dir (cdr fs)))))
+
+;; Run the driver script in directory cwd with args and extra environment pairs; returns #(rc stdout stderr).
+(def- drive-env ((root str) (cwd str) (env (list (pair str str))) (drv str) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir cwd env (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") drv)
+                                  args)
+                  nil))
+
+;; Run the driver script in directory cwd with args; returns #(rc stdout stderr).
+(def- drive ((root str) (cwd str) (drv str) (args (list str))) -> (vec any) !exec
+  (drive-env root cwd nil drv args))
+
+;; True iff text contains needle.
+(def- contains-p ((text str) (needle str)) -> bool
+  (fx>= (s/index-of text needle) 0))
+
+;; Number of occurrences of needle in text from position i.
+(def- count-of ((text str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((at-hit (string-find text needle i)))
+    (if (fx< at-hit 0) acc (count-of text needle (fx+ at-hit (len needle)) (fx+ acc 1)))))
+
+;; Check the displayed skip lines and the dumped output of a failing suite.
+(def- check-display ((fix str) (out str)) -> bool !io
+  (and (chk "repeated skip displayed twice"
+            (fx= (count-of out (cat "  [SKIP] e: same (" fix "/e_skip_test.aln)") 0 0) 2))
+       (chk "bare skip displayed" (contains-p out (cat "  [SKIP] (" fix "/e_skip_test.aln)")))
+       (chk "tabbed skip displayed" (contains-p out (cat "  [SKIP]\ttabbed (" fix "/e_skip_test.aln)")))
+       (chk "failing suite's skip shown once, in its output" (fx= (count-of out "[SKIP] j: no tool" 0 0) 1))
+       (chk "failing suite's output dumped"
+            (contains-p out (cat "[FAIL] " fix "/c_fail_test.aln (reported failure: [FAIL] c: broken, ")))
+       (chk "dumped output line" (contains-p out "\n[FAIL] c: broken\n"))))
+
+;; Check the full fixture run's outcome lines and summary; fix is the directory as the runner displays it.
+(def- check-full ((fix str) (full (vec any))) -> bool !io
+  (let ((out (at full 1)))
+    (and (chk "failures fail the run" (fx= (at full 0) 1))
+         (chk "pure pass" (contains-p out (cat "[PASS] " fix "/a_pass_test.aln")))
+         (chk "nonzero main" (contains-p out (cat "[FAIL] " fix "/b_ret_test.aln (main returned 1")))
+         (chk "fail line" (contains-p out (cat "[FAIL] " fix "/c_fail_test.aln (reported failure: [FAIL] c: broken")))
+         (chk "suite skip" (contains-p out (cat "[FAIL] " fix "/d_skipsuite_test.aln (skipped the whole suite")))
+         (chk "pass with skips" (contains-p out (cat "[PASS-WITH-SKIPS] " fix "/e_skip_test.aln")))
+         (chk "script entry point" (contains-p out (cat "[PASS] " fix "/f_both_test.aln")))
+         (chk "private directory" (contains-p out (cat "[PASS] " fix "/g_tmpdir_test.aln")))
+         (chk "nonzero exit" (contains-p out (cat "[FAIL] " fix "/h_exit_test.aln (exit 3")))
+         (chk "second private directory" (contains-p out (cat "[PASS] " fix "/i_tmpdir_test.aln")))
+         (chk "failing suite with a skip" (contains-p out (cat "[FAIL] " fix "/j_failskip_test.aln (main returned 1")))
+         (check-display fix out)
+         (chk "build tools on PATH" (contains-p out (cat "[PASS] " fix "/k_which_test.aln")))
+         (chk "caller's --caps reaches non-shebang suites"
+              (contains-p out (cat "[FAIL] " fix "/l_caps_test.aln (exit ")))
+         (chk "caller's --strict-types reaches non-shebang suites"
+              (contains-p out (cat "[FAIL] " fix "/m_strict_test.aln (exit ")))
+         (chk "summary" (contains-p out "Fixture summary: 6 passed, 7 failed, 5 skipped checks (")))))
+
+;; One copy of step per non-empty component of parts, prepended to acc.
+(def- per-part ((parts (list str)) (step str) (acc str)) -> str
+  (cond
+    ((null parts) acc)
+    ((equal (car parts) "") (per-part (cdr parts) step acc))
+    (t (per-part (cdr parts) step (cat step acc)))))
+
+;; dir (absolute) spelled relative to root (absolute): one ../ per component of root, then dir's own components. Run
+;; from a directory deeper than root, the same spelling resolves elsewhere, so only root-relative resolution finds it.
+(def- relative-to ((root str) (dir str)) -> str
+  (per-part (s/split-str root "/") "../" (sub dir 1 (len dir))))
+
+;; Group 5: run-suite-dir end to end over fixture suites (outcomes, skip counts, private directories, a relative root,
+;; argument and discovery failures).
+(def- g-end-to-end ((root str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "suite-runner-test"
+    (lambda ((tmp0 str)) -> bool
+      (let* ((tmp (or (sh/realpath-existing tmp0) tmp0))
+             (fix (sh/path-join tmp "fix"))
+             (odd (sh/path-join tmp "odd"))
+             (link (sh/path-join tmp "tmp-link"))
+             (drv (sh/path-join tmp "drv.aln"))
+             (ln (sh/sys-which "ln"))
+             (made (and (sh/mkdir-p fix) (sh/mkdir-p odd) (sh/mkdir-p (sh/path-join tmp "tmp-real"))
+                        (write-file drv (driver-source)) (write-all fix (fixtures))
+                        (write-file (sh/path-join odd "a_pass_test.aln") "(def main () -> i64 0)\n")
+                        (sh/mkdir-p (sh/path-join odd "z_dir_test.aln"))))
+             (linked (and made (not (null ln))
+                          (fx= (at (sh/exec-cmd (list ln "-s" (sh/path-join tmp "tmp-real") link) nil) 0) 0)))
+             (escapes (and linked (not (null ln)) (symlink-cases root tmp (or ln "ln") drv)))
+             (rel (relative-to root fix))
+             (deep (sh/path-join tmp (per-part (s/split-str root "/") "x/" "d")))
+             (made-deep (sh/mkdir-p deep)))
+        (and (chk "fixtures written" made)
+             (check-full fix (drive root tmp drv (list root fix "" "4" "ok")))
+             (chk "trailing slashes" (check-full fix (drive root tmp drv (list root (cat fix "///") "" "4" "ok"))))
+             (chk "relative dir against root"
+                  (and made-deep (check-full rel (drive root deep drv (list root rel "" "4" "ok")))))
+             (cond
+               ((null ln) (progn (print "[SKIP] suite_runner symlinked paths: ln not found") t))
+               ((not linked) (chk "symlink fixture created" nil))
+               (t (and (chk "symlinked TMPDIR"
+                            (check-full fix (drive-env root tmp (list (cons "TMPDIR" link)) drv
+                                                       (list root fix "" "4" "ok"))))
+                       escapes)))
+             (let ((rel-root (drive root root drv (list "." fix "k_which" "2" "ok"))))
+               (chk "relative root"
+                    (and (fx= (at rel-root 0) 0) (contains-p (at rel-root 1) "Fixture summary: 1 passed, 0 failed"))))
+             (let ((r (drive root tmp drv (list "" fix "" "2" "ok"))))
+               (chk "empty root" (and (fx= (at r 0) 1) (contains-p (at r 2) "cannot resolve the root"))))
+             (let ((r (and (write-file (sh/path-join tmp "file-root") "x")
+                           (drive root tmp drv (list (sh/path-join tmp "file-root") fix "" "2" "ok")))))
+               (chk "file as root" (and (vecp r) (fx= (at r 0) 1) (contains-p (at r 2) "cannot resolve the root"))))
+             (let* ((ws (sh/path-join tmp "ws"))
+                    (made (and (sh/mkdir-p (sh/path-join ws "cases ")) (sh/mkdir-p (sh/path-join ws "cases"))
+                               (write-file (sh/path-join ws "cases /a_test.aln") "(def main () -> i64 1)\n")
+                               (write-file (sh/path-join ws "cases/a_test.aln") "(def main () -> i64 0)\n")))
+                    (r (drive root tmp drv (list root (sh/path-join ws "cases ") "" "2" "ok"))))
+               (chk "trailing space in a directory name"
+                    (and made (fx= (at r 0) 1) (contains-p (at r 1) "cases /a_test.aln (main returned 1"))))
+             (cdpath-case root tmp drv fix)
+             (hostile-cases root tmp drv)
+             (let* ((dash (sh/path-join tmp "dash"))
+                    (made (sh/mkdir-p (sh/path-join dash "-")))
+                    (r (drive root dash drv (list "-" fix "a_pass" "2" "ok"))))
+               (chk "a root named -"
+                    (and made (contains-p (at r 1) "Fixture: running 1 suites") (fx= (at r 0) 1))))
+             (let* ((script (cat "d=$1; shift; CDPATH= cd -P -- \"$d\" && mkdir gone && CDPATH= cd ./gone"
+                                 " && rmdir -- \"$d/gone\" && exec \"$@\""))
+                    (gone (sh/exec-in-dir tmp nil
+                                          (list "/bin/sh" "-c" script "_" tmp (sh/path-join root "build/alien-run")
+                                                "--lib-dir" (sh/path-join root "lib") drv "." fix "" "2" "ok")
+                                          nil)))
+               (chk "relative root without a current directory"
+                    (and (fx= (at gone 0) 1) (contains-p (at gone 2) "cannot resolve the root"))))
+             (let* ((script (cat "d=$1; shift; CDPATH= cd -P -- \"$d\" && mkdir -p up/sib && CDPATH= cd ./up"
+                                 " && mkdir gone2 && CDPATH= cd ./gone2 && rmdir -- \"$d/up/gone2\" && exec \"$@\""))
+                    (up (sh/exec-in-dir tmp nil
+                                        (list "/bin/sh" "-c" script "_" tmp (sh/path-join root "build/alien-run")
+                                              "--lib-dir" (sh/path-join root "lib") drv "../sib" fix "a_pass" "2" "ok")
+                                        nil)))
+               ;; ../sib exists beside the unlinked cwd, so only the unavailable-cwd rule refuses it.
+               (chk "../ root without a current directory"
+                    (and (fx= (at up 0) 1) (contains-p (at up 2) "cannot resolve the root")
+                         (not (contains-p (at up 1) "running")))))
+             (chk "jobs 0" (fx= (at (drive root tmp drv (list root fix "" "0" "ok")) 0) 2))
+             (chk "jobs 17" (fx= (at (drive root tmp drv (list root fix "" "17" "ok")) 0) 2))
+             (chk "disallowed flags" (fx= (at (drive root tmp drv (list root fix "" "2" "bad")) 0) 2))
+             (chk "no matching suite" (fx= (at (drive root tmp drv (list root fix "nomatch" "2" "ok")) 0) 1))
+             (let ((r (drive root tmp drv (list root odd "" "2" "ok"))))
+               (chk "not a regular file"
+                    (and (fx= (at r 0) 1)
+                         (contains-p (at r 2) (cat "not a readable regular file: " odd "/z_dir_test.aln"))))))))))
+
+;; Paths through a symlink followed by `..` resolve as the kernel resolves them: with link -> actual/nested,
+;; link/../cases is actual/cases (whose suite fails), never the lexical cases/ (whose same-named suite passes); a
+;; missing/../cases path fails the run; and TMPDIR=lex/link/.. keeps every job directory inside the temporary
+;; directory the runner created (none escapes to lex/).
+(def- symlink-cases ((root str) (tmp str) (ln str) (drv str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((j (lambda ((a str) (b str)) -> str (sh/path-join a b)))
+         (made (and (sh/mkdir-p (j tmp "actual/nested")) (sh/mkdir-p (j tmp "actual/cases"))
+                    (sh/mkdir-p (j tmp "cases")) (sh/mkdir-p (j tmp "lex")) (sh/mkdir-p (j tmp "actual/sub"))
+                    (write-file (j tmp "actual/cases/a_test.aln") "(def main () -> i64 1)\n")
+                    (write-file (j tmp "cases/a_test.aln") "(def main () -> i64 0)\n")
+                    (fx= (at (sh/exec-cmd (list ln "-s" (j tmp "actual/nested") (j tmp "link")) nil) 0) 0)
+                    (fx= (at (sh/exec-cmd (list ln "-s" (j tmp "actual/sub") (j tmp "lex/link")) nil) 0) 0))))
+    (and (chk "symlink case fixtures" made)
+         (let ((phys (drive root tmp drv (list root (j tmp "link/../cases") "" "2" "ok"))))
+           (chk "link/.. resolves physically"
+                (and (fx= (at phys 0) 1) (contains-p (at phys 1) "/link/../cases/a_test.aln (main returned 1"))))
+         (let ((miss (drive root tmp drv (list root (j tmp "missing/../cases") "" "2" "ok"))))
+           (chk "missing/.. fails" (and (fx= (at miss 0) 1) (contains-p (at miss 2) "no such directory"))))
+         (let ((r (drive-env root tmp (list (cons "TMPDIR" (j tmp "lex/link/.."))) drv
+                             (list root (j tmp "cases") "" "2" "ok"))))
+           (and (chk "TMPDIR through link/.." (fx= (at r 0) 0))
+                (chk "no job directory escapes" (fx= (len (sys-readdir (j tmp "lex"))) 1))
+                (chk "temporary directory removed" (fx= (len (sys-readdir (j tmp "actual"))) 3)))))))
+
+;; A relative root is taken from the current directory even when CDPATH names a directory holding the same name:
+;; with ./x an empty directory and CDPATH/x a link to the checkout, root "x" must resolve to ./x (so the suite runs
+;; and fails for want of build tools there), never to the checkout through CDPATH.
+(def- cdpath-case ((root str) (tmp str) (drv str) (fix str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ln (sh/sys-which "ln"))
+         (cwd (sh/path-join tmp "cdcase"))
+         (cdp (sh/path-join tmp "cdp"))
+         (made (and (not (null ln)) (sh/mkdir-p (sh/path-join cwd "x")) (sh/mkdir-p cdp)
+                    (fx= (at (sh/exec-cmd (list (or ln "ln") "-s" root (sh/path-join cdp "x")) nil) 0) 0))))
+    (if (null ln)
+      (progn (print "[SKIP] suite_runner CDPATH: ln not found") t)
+      (let ((r (drive-env root cwd (list (cons "CDPATH" cdp)) drv (list "x" fix "a_pass" "2" "ok"))))
+        (chk "CDPATH ignored for a relative root"
+             (and made (contains-p (at r 1) "Fixture: running 1 suites") (fx= (at r 0) 1)))))))
+
+;; Hostile names and environments: a passing suite whose file name holds a newline and a forged [FAIL] marker must
+;; pass with no output line starting with that marker; and an exported shell function standing in for `pwd` (which
+;; Bash imports, even as /bin/sh) must not redirect discovery from a failing suite to a passing one.
+(def- hostile-cases ((root str) (tmp str) (drv str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((nl (sh/path-join tmp "nl"))
+         (fail-dir (sh/path-join tmp "fn/failing"))
+         (pass-dir (sh/path-join tmp "fn/passing"))
+         (made (and (sh/mkdir-p nl) (sh/mkdir-p fail-dir) (sh/mkdir-p pass-dir)
+                    (write-file (sh/path-join nl "a\n[FAIL] injected_test.aln") "(def main () -> i64 0)\n")
+                    (write-file (sh/path-join fail-dir "check_test.aln") "(def main () -> i64 1)\n")
+                    (write-file (sh/path-join pass-dir "check_test.aln") "(def main () -> i64 0)\n")))
+         (forged (drive root tmp drv (list root nl "" "2" "ok")))
+         (run (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") drv root fail-dir ""
+                    "2" "ok"))
+         (fn (sh/exec-in-dir tmp nil
+                             (append (list "/usr/bin/env" (cat "BASH_FUNC_pwd%%=() { echo " pass-dir "; }")) run) nil)))
+    (and (chk "hostile fixtures" made)
+         (chk "newline in a suite name"
+              (and (fx= (at forged 0) 0) (contains-p (at forged 1) "1 passed, 0 failed")
+                   (not (contains-p (at forged 1) "\n[FAIL] injected"))))
+         (chk "exported pwd function ignored"
+              (and (fx= (at fn 0) 1) (contains-p (at fn 1) "failing/check_test.aln (main returned 1"))))))
+
+;; The checkout root: three levels above this script's path (from ALIEN_SCRIPT_PATH), or nil.
+(def- checkout-root () -> (? str) (!fs-ro !exec)
+  (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (if (null script) nil (sh/dirname (sh/dirname (sh/dirname script))))))
+
+;; The 1-based index of the first failing group, or 0 when all pass.
+(def- first-failure () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (checkout-root)))
+    (cond
+      ((not (g-dispatch)) 1)
+      ((not (g-check)) 2)
+      ((not (g-summary)) 3)
+      ((not (g-skips-flags)) 4)
+      ((or (null root) (not (sh/file-p (sh/path-join root "build/alien-run")))) 5)
+      ((not (g-end-to-end root)) 5)
+      (t 0))))
+
+;; Entry point: print the outcome code.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (first-failure))) (progn (print rc) rc)))
