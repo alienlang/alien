@@ -285,39 +285,6 @@
         (cons (touch (with-pend (car c) (put (dansess-pend (car c)) port (fx+ 1 (get-or (dansess-pend (car c)) port 0)))) port) t)
         (cons (forget (car c) port) nil))))
 
-  ;; Pipelined calls: open one session per distinct port, write every (port, op, body) request before reading any
-  ;; reply, then read the replies in request order. Each reply starts with its status byte (NOT-SENT when it was
-  ;; never written, LOST when no reply arrived; later requests on a broken session are LOST too).
-  (def- pcall ((s DanSess) (reqs (list (tuple i64 i64 str)))) -> (pair DanSess (list str)) !io
-    (let* ((c (open-ports s reqs (map))) (sent (pc-write (car c) (cdr c) reqs nil)))
-      (pc-read (car c) (cdr c) reqs sent nil)))
-
-  ;; Sessions (port -> fd, -1 on connect failure) for the distinct ports of reqs.
-  (def- open-ports ((s DanSess) (reqs (list (tuple i64 i64 str))) (fds (map i64 i64))) -> (pair DanSess (map i64 i64)) !io
-    (cond ((null reqs) (cons s fds))
-          ((has fds (at (car reqs) 0)) (open-ports s (cdr reqs) fds))
-          (t (let ((c (conn-for s (at (car reqs) 0)))) (open-ports (car c) (cdr reqs) (put fds (at (car reqs) 0) (cdr c)))))))
-
-  ;; Write every request; returns per-request written flags in order.
-  (def- pc-write ((s DanSess) (fds (map i64 i64)) (reqs (list (tuple i64 i64 str))) (acc (list bool))) -> (list bool) !io
-    (if (null reqs) (reverse acc)
-      (let* ((r (car reqs)) (fd (get fds (at r 0))) (frame (rpc/alnr-frame (at r 1) 7 (at r 2)))
-             (n (if (or (fx< fd 0) (fx= (len frame) 0)) nil (net/acr-tcp-write-opt fd frame 5000))))
-        (pc-write s fds (cdr reqs) (cons (and (not (null n)) (fx= n (len frame))) acc)))))
-
-  ;; Read the reply of every written request in order, forgetting sessions whose reply stream broke.
-  (def- pc-read ((s DanSess) (fds (map i64 i64)) (reqs (list (tuple i64 i64 str))) (sent (list bool)) (acc (list str)))
-      -> (pair DanSess (list str)) !io
-    (if (null reqs) (cons s (reverse acc))
-      (let* ((r (car reqs)) (port (at r 0)) (fd (get-or (dansess-conns s) port -1)))
-        (cond
-          ((not (car sent)) (pc-read s fds (cdr reqs) (cdr sent) (cons (bytes-byte (NOT-SENT)) acc)))
-          ((or (fx< fd 0) (not (fx= fd (get fds port)))) (pc-read s fds (cdr reqs) (cdr sent) (cons (bytes-byte (LOST)) acc)))
-          (t (let ((f (rpc/alnr-read-frame fd 30000)))
-               (if (or (null f) (fx< (len f) 14) (not (fx= (byte f 8) (at r 1))))
-                 (pc-read (forget s port) fds (cdr reqs) (cdr sent) (cons (bytes-byte (LOST)) acc))
-                 (pc-read s fds (cdr reqs) (cdr sent) (cons (sub f 13 (len f)) acc)))))))))
-
   ;; One request/reply on port; the reply starts with a status byte (NOT-SENT / LOST when transport fails).
   (def- call-port ((s DanSess) (port i64) (op i64) (body str)) -> (pair DanSess str) !io
     (let ((fd (get-or (dansess-conns s) port -1)))
