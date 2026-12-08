@@ -97,9 +97,14 @@
          "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
          "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
 
+  ;; The bytes of the comment opener `/-` at o outside a comment: 3 for a doc comment `/--` or a module doc `/-!`,
+  ;; whose body Lean starts after the third byte (so `/--/` does not close), else 2.
+  (def- opener-len ((line str) (o i64)) -> i64
+    (if (and (fx< (fx+ o 2) (len line)) (or (fx= (byte line (fx+ o 2)) 45) (fx= (byte line (fx+ o 2)) 33))) 3 2))
+
   ;; The code of one line outside comments, given the block-comment depth it starts at: the code and the depth at
   ;; the line's end. `--` starts a line comment; `/-` (docstrings included) opens a block comment and `-/` closes
-  ;; one, nested as in Lean.
+  ;; one, nested as in Lean (outside a comment, `/--` and `/-!` open as one token: `opener-len`).
   (def- code-scan ((line str) (i i64) (depth i64) (acc str)) -> (pair str i64)
     (if (fx> depth 0)
       (let* ((o (string-find line "/-" i))
@@ -111,7 +116,7 @@
              (o (string-find line "/-" i)))
         (cond ((and (fx< d 0) (fx< o 0)) (cons (cat acc (sub line i (len line))) 0))
               ((and (fx>= d 0) (or (fx< o 0) (fx< d o))) (cons (cat acc (sub line i d)) 0))
-              (t (code-scan line (fx+ o 2) 1 (cat acc (sub line i o))))))))
+              (t (code-scan line (fx+ o (opener-len line o)) 1 (cat acc (sub line i o))))))))
 
   ;; The code lines of text, comments removed and line structure kept, from block-comment depth depth.
   (def- code-lines-from ((lines (list str)) (depth i64) (acc (list str))) -> (list str)
@@ -153,14 +158,18 @@
       (and (starts-with tl keyword) (or (fx= (len tl) (len keyword)) (blank-byte-p (byte tl (len keyword)))))))
 
   ;; Words no certificate source may contain in its code (comments are not code). Together with the forbidden
-  ;; characters they exclude every command but the four declaration forms, and every modifier and attribute.
+  ;; characters and the layout rule that a declaration keyword starts only a top-level line, they exclude every
+  ;; command but the four declaration forms, and every modifier and attribute: the list includes the other Lean
+  ;; 4.36.0 commands that need no forbidden character (`coinductive`, `unif_hint`, `with_weak_namespace`, ...).
   (def- forbidden-tokens () -> (list str)
     (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
           "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
           "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "section" "open" "export" "universe"
           "variable" "include" "omit" "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix"
           "infixl" "infixr" "prefix" "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd"
-          "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"))
+          "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"
+          "coinductive" "unif_hint" "with_weak_namespace" "end_local_scope" "seal" "unseal" "init_quot"
+          "aux_def" "reprove" "add_decl_doc" "gen_injective_theorems" "unlock_limits"))
 
   ;; Characters no certificate source may contain in its code: string literals (which could hide comment
   ;; markers from the scans), guillemet identifiers, attributes, commands, and quotations.
@@ -195,14 +204,35 @@
          (or (keyword-line-p line "theorem") (keyword-line-p line "def") (keyword-line-p line "structure")
              (keyword-line-p line "inductive"))))
 
+  ;; The declaration keywords. Lean also starts a declaration right after the previous command ends on the same
+  ;; line (`  omega theorem t : True := trivial`), where the theorem and contract scans would not see it.
+  (def- decl-keywords () -> (list str)
+    (list "theorem" "def" "structure" "inductive"))
+
+  ;; A code line without the keyword of a top-level declaration line (the whole line otherwise).
+  (def- after-decl-keyword ((line str)) -> str
+    (cond ((not (decl-line-p line)) line)
+          ((starts-with line "def ") (sub line 4 (len line)))
+          ((starts-with line "theorem ") (sub line 8 (len line)))
+          (t (sub line 10 (len line)))))
+
+  ;; The first of words that occurs in text as a whole word, or "".
+  (def- first-word-in ((text str) (words (list str))) -> str
+    (cond ((null words) "")
+          ((contains-word-from text (car words) 0) (car words))
+          (t (first-word-in text (cdr words)))))
+
   ;; The code lines between the namespace lines that break the layout rules: every top-level line declares one
-  ;; name, and no indented line starts a declaration.
+  ;; name, no indented line starts a declaration, and no declaration keyword occurs anywhere else in a line.
   (def- layout-violations ((lines (list str)) (acc (list str))) -> (list str)
     (cond ((null lines) (reverse acc))
           ((and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))) (not (decl-line-p (car lines))))
            (layout-violations (cdr lines) (cons (cat "an unexpected top-level line: " (car lines)) acc)))
           ((hidden-decl-p (car lines))
            (layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
+          ((not (equal (first-word-in (after-decl-keyword (car lines)) (decl-keywords)) ""))
+           (layout-violations (cdr lines)
+                              (cons (cat "a declaration keyword that does not start a line: " (trim-left (car lines))) acc)))
           (t (layout-violations (cdr lines) acc))))
 
   ;; The code lines that are not blank, in order.
@@ -222,10 +252,10 @@
   ;; Violations of the certificate source rules for one model or kernel section, or nil. The rules look only at
   ;; code (comments removed, every block comment closed): the first code line is `namespace AdspCertificates`
   ;; and the last is `end AdspCertificates` (the words `namespace` and `end` occur nowhere else), every other
-  ;; top-level line declares one name with `def`, `structure`, `inductive`, or `theorem`, no indented line starts
-  ;; a declaration, and no forbidden word or character occurs (no `import`, `axiom`, `variable`, attribute,
-  ;; command, or string literal). So every theorem is `AdspCertificates.<name>`, and the theorem and contract
-  ;; scans see exactly the declarations Lean elaborates.
+  ;; top-level line declares one name with `def`, `structure`, `inductive`, or `theorem`, those keywords occur
+  ;; nowhere else (no indented or mid-line declaration), and no forbidden word or character occurs (no `import`,
+  ;; `axiom`, `variable`, attribute, command, or string literal). So every theorem is `AdspCertificates.<name>`,
+  ;; and the theorem and contract scans see exactly the declarations Lean elaborates.
   (def cert-source-violations ((text str)) -> (list str)
     (let* ((lines (code-lines text))
            (code (join-code lines ""))
