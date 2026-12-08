@@ -2783,9 +2783,9 @@ theorem varlist_window_overscan_bounded (visFirst visEnd n ov : Nat) :
   simp only [varlistWindowRange]
   omega
 
-/-- Extra space `am_flex_positions` (and `line-positions` in `layout_v2.aln`) hands slot `i` of `k` slots when it
-distributes the leftover `left`: `left / k`, plus one unit for each of the first `left % k` slots (space-between uses
-the `k = n - 1` gaps, space-evenly the `k = n + 1` slots). -/
+/-- Extra space `am_flex_positions` (and `justify-plan` / `emit-line-rects` in `layout_v2.aln`) hands slot `i` of
+`k` slots when it distributes the leftover `left`: `left / k`, plus one unit for each of the first `left % k` slots
+(space-between uses the `k = n - 1` gaps, space-evenly the `k = n + 1` slots). -/
 def justifySlot (left k i : Nat) : Nat := left / k + (if i < left % k then 1 else 0)
 
 /-- Space handed out over the first `m` slots. -/
