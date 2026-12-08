@@ -1281,6 +1281,28 @@
     (chk "single-slot MVC rate-gate stopped cleanly" stopped)
     t))
 
+;; B-M2 regression: failed safe-send of MvcRateBind to ctl-p denies caller and requeues/retires slot without leaking active permit.
+(def- test-bm2-bind-fail-no-leak () -> bool (!io !actors !fs-ro !try)
+  (chk "b-m2 deterministic bind-fail denies caller, does not arm call-p, leaks 0 active permits"
+    (mrl/mvc-rate-test-bind-fail-no-leak))
+  (let* ((salt "0123456789abcdef0123456789abcdef")
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 salt))
+         (cfg (mrl/make-mvcratecfg
+                (list (rlc/make-ratepolicy "p1" 500 60000 500 1 32))
+                tcfg
+                (rlc/rate-key-cfg-default)
+                (list (wrl/make-rateroute "/x" "p1" "p1"))
+                1 2 50 salt))
+         (h (match (mrl/mvc-rate-gate-start-handle cfg) ((res/Ok x) x) ((res/Err e) (error e))))
+         (_kill (mrl/mvc-rate-test-kill-slot-ctl! h 0))
+         (_burst (mvc-rl-single-slot-burst (mrl/mvc-rate-gate-pid h) 0 40 0))
+         (_settle (recv-match ((:after 80) t)))
+         (stats (mrl/mvc-rate-test-gate-active-stats h))
+         (stopped (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid h) (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (chk "b-m2 live gate after slot-ctl kill has 0 leaked active permits" (fx= (car stats) 0))
+    (chk "b-m2 live gate stopped cleanly" stopped)
+    t))
+
 ;; Run all Wave 7 Lane C2 extension seam, pinned-write, allocator, and HTTP cache tests.
 (def main () -> i64 (!io !actors !fs !fs-ro !try)
   (test-ext-core-guards)
@@ -1295,4 +1317,5 @@
   (test-killed-caller-live-bind)
   (test-m2-m3-rate-gate-and-bind-info)
   (test-rate-gate-single-slot-back-to-back)
+  (test-bm2-bind-fail-no-leak)
   42)
