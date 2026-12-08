@@ -2745,8 +2745,8 @@ object AcrHttpPool {
     }
 
     // http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-    // "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-    // writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+    // "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+    // TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
     // With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
     // !caps: (!io !fs-ro !actors !try)
     fun httpPoolRequestPinnedEx(pool: HttpPool, scheme: String, d: HttpPoolDial, port: Long, method: String, path: String, headers: Map<String, String>, body: String, o: HttpPoolReqOpts): Res.Result<HttpPoolRespEx, HttpPoolErr> {
