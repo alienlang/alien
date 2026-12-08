@@ -16,7 +16,7 @@
     mvcctx-path-params mvcctx-query-params mvcctx-body-params mvcctx-session mvcctx-user mvcctx-csrf-token
     mvcctx-with-env mvcctx-with-user mvcctx-with-session mvcctx-with-csrf-token ctx-user-id ctx-path-param ctx-csrf
     MvcResp make-mvcresp mvcresp-p mvcresp-web mvcresp-session-out mvcresp-flash-out mvc-resp-of
-    StreamAction StreamAppend StreamPrepend StreamReplace StreamUpdate StreamRemove
+    StreamAction StreamAppend StreamPrepend StreamReplace StreamUpdate StreamRemove StreamSetAttrs
     StreamOp streamop-p streamop-channel streamop-seq streamop-action streamop-target-id streamop-frag
     stream-op-make stream-channel-valid-p stream-target-valid-p
     MvcBeforeOutcome mvc-continue mvc-halt)
@@ -148,13 +148,15 @@
   ;; 3. Typed stream operations
   ;; ---------------------------------------------------------------------------
 
-  ;; DOM patch applied inside #aw-live-root.
+  ;; DOM patch applied inside #aw-live-root. StreamSetAttrs ("attrs") is AlienLive-only: lv: channels on a
+  ;; live-ns broker, never sent to /mvc/stream.js.
   (data StreamAction
     (StreamAppend)
     (StreamPrepend)
     (StreamReplace)
     (StreamUpdate)
-    (StreamRemove))
+    (StreamRemove)
+    (StreamSetAttrs))
 
   ;; Validated stream patch: channel, contiguous per-channel sequence, action, "u-" target id and the opaque
   ;; materialized fragment (zero closures, so ACR send-safe). Minted only by stream-op-make.
@@ -186,11 +188,13 @@
       (and (fx>= n 3) (fx<= n 66) (string-eq-at target 0 "u-") (name-bytes-p target 2 n nil))))
 
   ;; Validated StreamOp: valid channel and target, seq >= 1, a fragment for every action except StreamRemove and
-  ;; none for StreamRemove.
+  ;; none for StreamRemove; StreamSetAttrs only on an lv: channel.
   (def stream-op-make ((channel str) (seq i64) (action StreamAction) (target-id str) (frag (? html/SafeHtmlFragment)))
       -> (res/Result StreamOp str)
-    (let ((remove (match action ((StreamRemove) t) (_ nil))))
+    (let ((remove (match action ((StreamRemove) t) (_ nil)))
+          (attrs (match action ((StreamSetAttrs) t) (_ nil))))
       (cond
+        ((and attrs (not (string-eq-at channel 0 "lv:"))) (res/Err "stream-op: attrs requires an lv: channel"))
         ((not (stream-channel-valid-p channel)) (res/Err "stream-op: invalid channel"))
         ((fx< seq 1) (res/Err "stream-op: seq must be >= 1"))
         ((not (stream-target-valid-p target-id)) (res/Err "stream-op: invalid target id"))

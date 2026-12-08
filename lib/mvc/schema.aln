@@ -14,7 +14,7 @@
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
     mvc__jv-i64! mvc__jv-str! mvc__jv-bool! mvc__json-list mvc__json-cap
-    mvc__col-name-error mvc__schema-symbols mvc__collision-error)
+    mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
 
   (import result :as res)
   (import mvc.core :as core)
@@ -251,13 +251,18 @@
                        (cat "packed->" n)
                        (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
                        (cat n "-changeset-update") (cat n "->json") (cat n "s->json") (cat n "->json!")
-                       (cat n "s->json!") (cat n "-api-name") (cat n "-api-fields") (cat n "-api-secret-names")))))
+                       (cat n "s->json!") (cat n "-api-name") (cat n "-api-fields") (cat n "-api-secret-names")
+                       (cat n "-changeset-update-only") (cat n "-pk-auto-p")))))
 
   ;; defschema collision rule ("" when allowed): no symbol of mvc__schema-symbols may repeat (catching, e.g., a
   ;; with-title column next to title, a schema column, or a user row-ver column).
   (def mvc__collision-error ((n str) (fs (list str))) -> str
     (let ((d (first-dup (mvc__schema-symbols n fs))))
       (if (equal d "") "" (cat "defschema: generated symbol collision on " d))))
+
+  ;; True iff column name c is listed in cols (the runtime gate of <n>-changeset-update-only).
+  (def mvc__col-in-p ((cols (list str)) (c str)) -> bool
+    (cond ((null cols) nil) ((equal (car cols) c) t) (t (mvc__col-in-p (cdr cols) c))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Macro-time clause parsing & checks (expansion only)
@@ -668,15 +673,20 @@
     (if (null vs) nil (cons (cons 'mvc_validator (cons c (car vs))) (map-validators n c (cdr vs)))))
 
   ;; let* bindings threading changeset symbols mvc_cs0 -> mvc_cs<k> through steps; returns (bindings . last-sym).
-  (def- thread-steps (n steps i acc)
+  ;; When gate names a (list str) symbol, each step runs only if its column is listed there.
+  (def- thread-steps (n steps i acc gate)
     (if (null steps)
       (cons (reverse acc) (mksym "mvc_cs" (str i)))
       (let* ((st (car steps))
              (prev (mksym "mvc_cs" (str i)))
-             (form (if (eq (car st) 'mvc_validator)
-                     (validator-form n (nth 1 st) (cdr (cdr st)) prev)
-                     (cons (car st) (cons prev (cdr st))))))
-        (thread-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_cs" (str (+ i 1))) form) acc)))))
+             (vstep (eq (car st) 'mvc_validator))
+             (form0 (if vstep
+                      (validator-form n (nth 1 st) (cdr (cdr st)) prev)
+                      (cons (car st) (cons prev (cdr st)))))
+             (form (if (null gate)
+                     form0
+                     `(if (mvc.schema/mvc__col-in-p ,gate ,(if vstep (col-str (nth 1 st)) (nth 2 st))) ,form0 ,prev))))
+        (thread-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_cs" (str (+ i 1))) form) acc) gate))))
 
   ;; <n>-changeset-create and <n>-changeset-update definitions.
   (def- gen-changesets (name n cols)
@@ -684,8 +694,8 @@
            (ctor (mksym "make-" n))
            (cargs (map-create-args cols 'mvc_p))
            (uargs (map-update-args n cols 'mvc_p 'mvc_old))
-           (cthread (thread-steps n (check-steps n cols 'mvc_p 'create) 0 nil))
-           (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil)))
+           (cthread (thread-steps n (check-steps n cols 'mvc_p 'create) 0 nil nil))
+           (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil nil)))
       `((def ,(mksym n "-changeset-create") ((mvc_p mvc.core/PermittedParams) ,@(create-params cols))
             -> (mvc.core/Changeset ,tyname)
           (let* ((mvc_cs0 (mvc.changeset/cs-for-create (quote ,(sym n)) (,ctor ,@cargs)))
@@ -697,6 +707,26 @@
                             (,ctor ,@uargs)))
                  ,@(car uthread))
             ,(cdr uthread))))))
+
+  ;; <n>-changeset-update-only: <n>-changeset-update restricted to the listed columns. Only listed update-permitted
+  ;; columns are read from mvc_p (every other column keeps mvc_old), and only their type checks and validators run.
+  (def- gen-changeset-only (name n cols)
+    (let ((oargs (map-update-only-args n cols 'mvc_p 'mvc_old 'mvc_cols))
+          (othread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil 'mvc_cols)))
+      `((def ,(mksym n "-changeset-update-only") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams) (mvc_cols (list str)))
+            -> (mvc.core/Changeset ,name)
+          (let* ((mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old)
+                            (,(mksym "make-" n) ,@oargs)))
+                 ,@(car othread))
+            ,(cdr othread))))))
+
+  ;; Constructor arguments for update-only: a listed update-permitted column from p (falling back to old), else old.
+  (def- map-update-only-args (n cols p old gate)
+    (if (null cols)
+      nil
+      (let* ((c (car cols)) (o (acc-call n c old)))
+        (cons (if (col-pu c) `(if (mvc.schema/mvc__col-in-p ,gate ,(col-str c)) ,(permitted-read c p o) ,o) o)
+              (map-update-only-args n (cdr cols) p old gate)))))
 
   ;; Constructor arguments for create.
   (def- map-create-args (cols p)
@@ -746,6 +776,7 @@
   (def- gen-meta (name n tid ver cols us)
     (let ((pkc (car cols)))
       `((def ,(mksym n "-table-id") () -> i64 ,tid)
+        (def ,(mksym n "-pk-auto-p") () -> bool ,(if (col-auto pkc) t nil))
         (def ,(mksym n "-schema") () -> db.types/TableSchema
           (db.types/make-tableschema ,tid ,n ,ver ,(col-str pkc) (list ,@(gen-coldefs cols))
             (list ,@(gen-indexdefs n cols us)) (quote raft)))
@@ -821,6 +852,7 @@
               ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed))
               ,@(gen-api n cols)
               ,@(gen-changesets name n cols)
+              ,@(gen-changeset-only name n cols)
               ,@(gen-json name n cols)))))))
 
   ;; ---------------------------------------------------------------------------

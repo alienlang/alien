@@ -408,7 +408,8 @@
                    (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O2" nil)
                    (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)))
+                   (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)))
          (acr-o1 (if fast nil
                    (list
                      (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
@@ -417,7 +418,8 @@
                      (mk-acr-job env dir "mvc_w7_ext_acr_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O1" nil)
                      (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil))))
+                     (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil))))
          (ap-jobs (list
                     (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))
