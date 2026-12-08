@@ -265,6 +265,8 @@ func xclJoin(a int64, b int64) int64 {
 		return xclSpv(xclMin(xclSplo(a), xclSplo(b)), xclMax(xclSphi(a), xclSphi(b)))
 	} else if (alTruthy(xclStkP(a)) || alTruthy(xclStkP(b))) {
 		return 4
+	} else if ((a == 0) || (b == 0) || (a == 3) || (b == 3)) {
+		return 0
 	} else if ((xclK(a) == 1) && (xclK(b) == 1)) {
 		if ((xclUb(a) < 0) || (xclUb(b) < 0)) {
 			return 1
@@ -290,12 +292,15 @@ func xclWiden(old int64, new_2 int64) int64 {
 	}
 }
 
-// Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped.
+// Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
+// M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
 func xclNorm(v int64) int64 {
 	if (v == 2) {
 		return 2
 	} else if alTruthy(xclStkP(v)) {
 		return 4
+	} else if ((v == 3) || (v == 0)) {
+		return 0
 	} else {
 		return 1
 	}
@@ -477,7 +482,9 @@ func xclEa(st any, mem any) any {
 		}
 	} else if (bv == 4) {
 		return []any{1, 0, 0}
-	} else if ((bv == 3) || (xv == 3)) {
+	} else if ((bv == 0) || (xv == 0) || ((bv == 3) && (x >= 0)) || (xv == 3)) {
+		return []any{6, 0, 0}
+	} else if ((bv == 3) && (x < 0)) {
 		return []any{2, d, d}
 	} else {
 		return []any{3, 0, 0}
@@ -642,6 +649,8 @@ func xclStore(st any, ea any, w int64, v int64, sp int64) any {
 		return alCons(st, "secret stored into the public context struct")
 	} else if ((v == 2) && (k == 4)) {
 		return alCons(st, "secret stored to pc-relative global memory")
+	} else if ((v == 2) && (k == 6)) {
+		return alCons(st, "secret stored through a pointer that may alias context or global memory")
 	} else if (k == 5) {
 		return alCons(st, "secret-indexed memory access")
 	} else {
@@ -746,7 +755,7 @@ func xclSaddrErr(st any, ins any) any {
 	}
 }
 
-// Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates.
+// Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0.
 func xclAddiV(v int64, imm int64) int64 {
 	if (xclK(v) == 5) {
 		return xclSpv(alWrap((xclSplo(v) + imm)), alWrap((xclSphi(v) + imm)))
@@ -754,6 +763,8 @@ func xclAddiV(v int64, imm int64) int64 {
 		return 2
 	} else if alTruthy(xclStkP(v)) {
 		return 4
+	} else if ((v == 3) || (v == 0)) {
+		return 0
 	} else if ((imm >= 0) && (xclUb(v) >= 0)) {
 		return xclPv(alWrap((xclUb(v) + imm)))
 	} else {
@@ -765,8 +776,6 @@ func xclAddiV(v int64, imm int64) int64 {
 func xclAdd2V(a int64, b int64) int64 {
 	if ((a == 2) || (b == 2)) {
 		return 2
-	} else if ((a == 3) || (b == 3)) {
-		return 3
 	} else if ((xclK(a) == 5) && (xclUb(b) >= 0)) {
 		return xclSpv(xclSplo(a), alWrap((xclSphi(a) + xclUb(b))))
 	} else if ((xclK(b) == 5) && (xclUb(a) >= 0)) {
@@ -778,7 +787,7 @@ func xclAdd2V(a int64, b int64) int64 {
 	}
 }
 
-// Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
+// Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join).
 func xclLeaV(st any, mem any) int64 {
 	b := alAt(mem, 0)
 	x := alAt(mem, 1)
@@ -787,8 +796,8 @@ func xclLeaV(st any, mem any) int64 {
 	xv := func() any { if (x >= 0) { return xclRv(st, x) }; return xclPv(0) }()
 	if ((bv == 2) || (xv == 2)) {
 		return 2
-	} else if ((b == -2) || (bv == 3) || (xv == 3)) {
-		return 3
+	} else if (b == -2) {
+		return 0
 	} else if ((xclK(bv) == 5) && (xclUb(xv) >= 0)) {
 		return xclSpv(
 			alWrap((xclSplo(bv) + d)),
@@ -836,6 +845,8 @@ func xclStepStack(st any, ins any, op int64, av any) any {
 				func() any {
 					if alTruthy(xclStkP(dv)) {
 						return []any{1, 0, 0}
+					} else if (dv == 0) {
+						return []any{6, 0, 0}
 					} else if (dv == 3) {
 						return []any{2, 0, 0}
 					} else {
@@ -897,7 +908,14 @@ func xclStep(st any, ins any, av any) any {
 		} else if (op == 11) {
 			return xclFinish(st, ins, xclAddiV(xclRv(st, alHead(alAt(ins, 3))), alAt(ins, 9)), av, e0)
 		} else if (op == 12) {
-			return xclFinish(st, ins, xclLeaV(st, alAt(ins, 4)), av, e0)
+			lv_2 := xclLeaV(st, alAt(ins, 4))
+			return xclFinish(
+				st,
+				ins,
+				func() any { if (alAt(ins, 3) == nil) { return lv_2 }; return xclJoin(xclJkeys(st, alAt(ins, 3), -1), lv_2) }(),
+				av,
+				e0,
+			)
 		} else if (op == 13) {
 			return xclFinish(
 				st,
@@ -2226,10 +2244,18 @@ func xclX86Movs(code string, p0 int64, q int64, end int64, pf int64, rex int64, 
 		} else if (b == 141) {
 			if (alAt(mr, 1) == 3) {
 				return xclBad(n, "lea with a register operand")
+			} else if ((w == 8) || (alAt(alAt(mr, 4), 0) == -2)) {
+				return xclIns(
+					n,
+					12,
+					[]any{gk},
+					func() any { if (w == 2) { return []any{gk} }; return nil }(),
+					xclMemw(alAt(mr, 4), 0, 0),
+					-1,
+					"lea",
+				)
 			} else if (w == 2) {
 				return xclIns(n, 0, []any{gk}, alCons(gk, xclMregs(alAt(mr, 4))), nil, -1, "lea")
-			} else if (w == 8) {
-				return xclIns(n, 12, []any{gk}, nil, xclMemw(alAt(mr, 4), 0, 0), -1, "lea")
 			} else {
 				return xclIns(n, 0, []any{gk}, xclMregs(alAt(mr, 4)), nil, -1, "lea")
 			}
