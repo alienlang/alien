@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -937,8 +937,13 @@ def xct_ptr_av(id: str, kind: str):
 
 # The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 # allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+# Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 def xct_hp_av():
     return xct_ptr_av("hp", "obj")
+
+# The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+def xct_hp_entry_av():
+    return xct_with_po(xct_hp_av(), 0)
 
 # Register the "hp" region as initially public (an unknown region would read as fully secret).
 def xct_hp_init(c: XaiCfgMap) -> XaiCfgMap:
@@ -954,9 +959,14 @@ def xct_hp_reg_p(v) -> bool:
         )
     )
 
+# True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+def xct_hp_fresh_p(v) -> bool:
+    return (al_equal(xct_po(v), 0) if al_truthy(xct_hp_reg_p(v)) else None)
+
 # Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 # pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-# "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+# "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+# take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 def xct_hp_copy(c: XaiCfgMap, idx: int):
     site = ("hp@" + c.get("fn") + "@" + str(idx))
     return (xct_fld_init(xct_rg_put(c, site, None, None, True, "obj"), site, {}), xct_with_po(xct_mk(None, 0, 0, None, None, map_put({}, site, True), None), 0))
@@ -2535,6 +2545,8 @@ def xct_eval_call(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     return xct_def_dsts(c2, dsts, r)
 
 # Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+# A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+# stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
     name = xct_sym_name(head(args))
     avs = xct_opnds(c, tail(args))
@@ -2547,14 +2559,16 @@ def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
         return xct_call_fn(c, name, avs)
     else:
         c2, r, handled = xct_rt_apply(c, name, avs, (c.get("fn") + "@" + dst), where)
-        if ((not al_truthy(handled)) and
-            al_truthy(xav_list_any_p((lambda v: xct_reach_secret_p(c2, v)), avs))):
+        if al_truthy(handled):
+            return (c2, r)
+        elif al_truthy(xav_list_any_p((lambda v: xct_reach_secret_p(c2, v)), avs)):
             return (xct_viol(c2, (where + ": call to non-CT-summarized function " + name + " with secret input")), r)
         else:
-            return (c2, r)
+            return (xav_list_fold((lambda acc, id: xct_fld_kill(acc, id)), c2, map_keys(c2.get("fld"))), r)
 
 # Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-# not yet computed).
+# not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+# value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 def xct_edge(c: XaiCfgMap, bname: str, argforms: list[Any], extra: list[Any]) -> XaiCfgMap:
     b = (al_at(c.get("pf"), 3)).get(bname)
     avs = xct_opnds(c, argforms)
@@ -2568,7 +2582,12 @@ def xct_edge(c: XaiCfgMap, bname: str, argforms: list[Any], extra: list[Any]) ->
         ps = xav_list_fold((lambda acc, p: map_put(acc, p, True)), {}, al_at(b, 1))
         cx = map_put(c, "facts", xav_list_fold((lambda acc, n: map_put(acc, n, True)), c.get("facts"), extra))
         nn = xct_param_nn(cx, al_at(b, 1), argforms, avs, None)
-        c1 = xct_bind_params(xct_edge_facts(c, bname, append(extra, nn), ps), al_at(b, 1), avs)
+        ex = xav_list_fold(
+            (lambda acc, k: (acc if al_truthy(xct_fact_redef_p(ps, k)) else cons(k, acc))),
+            None,
+            extra
+        )
+        c1 = xct_bind_params(xct_edge_facts(c, bname, append(ex, nn), ps), al_at(b, 1), avs)
         reach = c1.get("reach")
         if (bname in reach):
             return c1

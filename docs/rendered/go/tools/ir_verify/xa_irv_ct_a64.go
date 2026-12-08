@@ -771,8 +771,8 @@ func xcaStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 	if (d == 31) {
 		return alValues(c, xcbSet(st, 31, xcbReg(st, s)), 0, nil)
 	} else if ((s == 27) && alTruthy(xctHpRegP(xcbReg(st, 27)))) {
-		c2, av := xctHpCopy(c, idx)
-		return alValues(c2, xcbSetVn(st, d, av, xcbFresh(idx)), 0, nil)
+		c2, st2 := xcbHpCopy(c, st, d, 27, idx)
+		return alValues(c2, st2, 0, nil)
 	} else {
 		return alValues(c, xcbSetVn(st, d, xcbReg(st, s), xcbVn(st, s)), 0, nil)
 	}
@@ -1764,7 +1764,7 @@ func xcaEntryState(avs []any) any {
 	regs := xcaEntryPubLoop(0, map[any]any{})
 	regs2 := xcbBindArgRegs(regs, []any{0, 1, 2, 3, 4, 5, 6, 7}, avs)
 	return []any{
-		alPut(alPut(alPut(regs2, 27, xctHpAv()), 28, xcaTcAv()), 31, xctMk(nil, 0, 0, nil, nil, nil, 0)),
+		alPut(alPut(alPut(regs2, 27, xctHpEntryAv()), 28, xcaTcAv()), 31, xctMk(nil, 0, 0, nil, nil, nil, 0)),
 		[]any{nil, nil, nil},
 		map[any]any{},
 		map[any]any{},
