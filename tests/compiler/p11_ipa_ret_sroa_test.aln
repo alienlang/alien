@@ -566,13 +566,23 @@
                              (cat (str (if (fx= (at cxa 0) 0) (alloc-delta (list qemu) xba "xmod") -1)) " B per 100000 iterations")))))
         (fx+ fx (report (null xa) "heap: -O2 aarch64 f64 return slots allocate 0 B/iteration" (format-sexp xa)))))))
 
+;; True when some clone header in `air` from byte `from` on ends in `head` and its attrs line names `owner` or the
+;; W13-B worker `__air_lam_<owner>_rmv` as `ipa-owner`; inherited W13-B attrs may precede the owner on that line.
+(def- owned-clone-from-p ((air str) (head str) (owner str) (from i64)) -> bool
+  (let ((i (string-find air head from)))
+    (if (fx< i 0)
+      nil
+      (let* ((e (string-find air "\n" (fx+ i (len head))))
+             (line (sub air i (if (fx< e 0) (len air) e))))
+        (or (s/contains line (cat "(ipa-owner \"" (cat owner "\")")))
+            (s/contains line (cat "(ipa-owner \"__air_lam_" (cat owner "_rmv\")")))
+            (owned-clone-from-p air head owner (fx+ i 1)))))))
+
 ;; True when the AIR-L text `air` holds a clone returning `rets` whose `ipa-owner` is `owner` or its W13-B closed-world
 ;; worker `__air_lam_<owner>_rmv`, which takes over the body of a non-escaping `def-` multi-value returner (leaving
 ;; `owner` an unreachable stub) before return SROA clones it; backtraces map both owners back to `owner`.
 (def- owned-clone-p ((air str) (rets str) (owner str)) -> bool
-  (let ((head (cat ") -> " (cat rets "\n    (attrs (effects div) (ipa-owner \""))))
-    (or (s/contains air (cat head (cat owner "\")")))
-        (s/contains air (cat head (cat "__air_lam_" (cat owner "_rmv\")")))))))
+  (owned-clone-from-p air (cat ") -> " (cat rets "\n    (attrs (effects div) ")) owner 0))
 
 ;; AIR-L shape checks of corpus part 3 at -O2 (`(f64 f64)` and `(val val f64)` clones), alien-ir-verify, and an -O2
 ;; Win64 COFF build of it.
