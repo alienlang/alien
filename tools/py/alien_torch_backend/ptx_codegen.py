@@ -2750,6 +2750,473 @@ def emit_rmsnorm_fwd_ptx(
     ])
     return kname, "\n".join(lines) + "\n"
 
+def emit_transpose_smem64_bf16_ptx(mode: str = "copy") -> Tuple[str, str]:
+    """High-bandwidth 64x64 bank-conflict-free SMEM tiled batched BF16 transpose (sm_80).
+
+    Transforms input [B, W, H] (contiguous) -> output [B, H, W_out] (contiguous, zero-padded if W_out > W).
+    Modes:
+      - "copy"        : out[b, h, w] = in_tr[b, w, h]  (params: in_tr, out, B, H, W, W_out)
+      - "add_contig"  : out[b, h, w] = in_tr[b, w, h] + in_c[b, h, w]  (params: in_tr, in_c, out, B, H, W, W_out)
+      - "add_rowbias" : out[b, h, w] = in_tr[b, w, h] + bias[h]        (params: in_tr, bias, out, B, H, W, W_out)
+    """
+    if mode not in ("copy", "add_contig", "add_rowbias"):
+        raise ValueError(f"Unsupported transpose mode: {mode}")
+    kname = {
+        "copy": "alien_tr64_bf16",
+        "add_contig": "alien_tr64_bf16_addc",
+        "add_rowbias": "alien_tr64_bf16_addrb",
+    }[mode]
+    has_aux = mode != "copy"
+    param_lines = [
+        "  .param .u64 p_in, .param .s64 p_in_n,",
+    ]
+    if has_aux:
+        param_lines.append("  .param .u64 p_aux, .param .s64 p_aux_n,")
+    param_lines.extend([
+        "  .param .u64 p_out, .param .s64 p_out_n,",
+        "  .param .u64 p_B, .param .u64 p_H, .param .u64 p_W, .param .u64 p_Wout",
+    ])
+
+    lines = [
+        ".version 7.5",
+        ".target sm_80",
+        ".address_size 64",
+        f".visible .entry {kname}(",
+        *param_lines,
+        ") {",
+        "  .shared .align 16 .b8 smem[8320];",
+        "  .reg .u64 %in, %aux, %out, %B64, %H64, %W64, %Wo64, %hw_in, %hw_out, %base_in, %base_out, %addr, %addr2;",
+        "  .reg .u32 %B, %H, %W, %Wo, %th, %tw, %tpb, %tot, %tidx, %gstr, %sh_base;",
+        "  .reg .u32 %r_tid, %tx, %ty, %b, %rem, %bh, %bw, %r0, %r1, %c0, %c1, %s_off, %r_cta, %r_ncta, %al_in, %al_out, %al_aux;",
+        "  .reg .u16 %v0, %v1, %a0, %a1;",
+        "  .reg .b32 %vp;",
+        "  .reg .u32 %ap<8>, %t0, %t1;",
+        "  .reg .f32 %f0, %f1, %fa0, %fa1, %fb<8>;",
+        "  .reg .pred %p0, %p1, %p2, %p_even_h, %p_even_w, %p_in_fast, %p_out_fast;",
+        "  ld.param.u64 %in, [p_in];",
+    ]
+    if has_aux:
+        lines.append("  ld.param.u64 %aux, [p_aux];")
+    lines.extend([
+        "  ld.param.u64 %out, [p_out];",
+        "  ld.param.u64 %B64, [p_B]; cvt.u32.u64 %B, %B64;",
+        "  ld.param.u64 %H64, [p_H]; cvt.u32.u64 %H, %H64;",
+        "  ld.param.u64 %W64, [p_W]; cvt.u32.u64 %W, %W64;",
+        "  ld.param.u64 %Wo64, [p_Wout]; cvt.u32.u64 %Wo, %Wo64;",
+        "  mov.u32 %r_tid, %tid.x;",
+        "  and.b32 %tx, %r_tid, 31;",
+        "  shr.u32 %ty, %r_tid, 5;",
+        "  mov.u32 %r_cta, %ctaid.x;",
+        "  mov.u32 %r_ncta, %nctaid.x;",
+        "  mov.u32 %tidx, %r_cta;",
+        "  mov.u32 %gstr, %r_ncta;",
+        "  add.u32 %th, %H, 63; shr.u32 %th, %th, 6;",
+        "  add.u32 %tw, %Wo, 63; shr.u32 %tw, %tw, 6;",
+        "  mul.lo.u32 %tpb, %th, %tw;",
+        "  mul.lo.u32 %tot, %B, %tpb;",
+        "  mul.lo.u64 %hw_in, %H64, %W64;",
+        "  mul.lo.u64 %hw_out, %H64, %Wo64;",
+        # Runtime base-pointer 4B alignment check + even-dim check for u32 vectorized load/store safety.
+        "  cvt.u32.u64 %al_in, %in; and.b32 %al_in, %al_in, 3;",
+        "  and.b32 %r0, %H, 1; or.b32 %r0, %r0, %al_in; setp.eq.u32 %p_even_h, %r0, 0;",
+        "  cvt.u32.u64 %al_out, %out; and.b32 %al_out, %al_out, 3;",
+        "  and.b32 %r0, %Wo, 1; or.b32 %r0, %r0, %al_out;",
+    ])
+    if mode == "add_contig":
+        lines.append("  cvt.u32.u64 %al_aux, %aux; and.b32 %al_aux, %al_aux, 3; or.b32 %r0, %r0, %al_aux;")
+    lines.extend([
+        "  setp.eq.u32 %p_even_w, %r0, 0;",
+        "  mov.u32 %sh_base, smem;",
+        "L_TILE:",
+        "  setp.ge.u32 %p0, %tidx, %tot;",
+        "  @%p0 bra L_DONE;",
+        "  div.u32 %b, %tidx, %tpb;",
+        "  rem.u32 %rem, %tidx, %tpb;",
+        "  div.u32 %bw, %rem, %th;",
+        "  rem.u32 %bh, %rem, %th;",
+        "  cvt.u64.u32 %base_in, %b; mul.lo.u64 %base_in, %base_in, %hw_in;",
+        "  cvt.u64.u32 %base_out, %b; mul.lo.u64 %base_out, %base_out, %hw_out;",
+        "  shl.b32 %bh, %bh, 6;",
+        "  shl.b32 %bw, %bw, 6;",
+        "  add.u32 %r0, %bh, 64; setp.le.u32 %p1, %r0, %H;",
+        "  add.u32 %r1, %bw, 64; setp.le.u32 %p2, %r1, %W;",
+        "  and.pred %p_in_fast, %p1, %p2;",
+        "  and.pred %p_in_fast, %p_in_fast, %p_even_h;",
+        "  @!%p_in_fast bra L_LD_TAIL;",
+        "  shl.b32 %c0, %tx, 1; add.u32 %c1, %bh, %c0;",
+    ])
+    for k in range(8):
+        lines.extend([
+            f"  add.u32 %r0, %ty, {k * 8};",
+            "  add.u32 %r1, %bw, %r0;",
+            "  mad.wide.u32 %addr, %r1, %H, %base_in;",
+            "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
+            "  shl.b64 %addr, %addr, 1; add.u64 %addr, %in, %addr;",
+            f"  ld.global.nc.u32 %ap{k}, [%addr];",
+        ])
+    for k in range(8):
+        lines.extend([
+            f"  add.u32 %r0, %ty, {k * 8};",
+            f"  mov.b32 {{%v0, %v1}}, %ap{k};",
+            "  mul.lo.u32 %s_off, %r0, 65; add.u32 %s_off, %s_off, %c0; shl.b32 %s_off, %s_off, 1; add.u32 %s_off, %sh_base, %s_off;",
+            "  st.shared.u16 [%s_off], %v0;",
+            "  st.shared.u16 [%s_off+2], %v1;",
+        ])
+    lines.append("  bra L_SYNC1;")
+    lines.append("L_LD_TAIL:")
+    for half in (0, 32):
+        lines.extend([
+            f"  add.u32 %c0, %tx, {half};",
+            "  add.u32 %c1, %bh, %c0;",
+            "  setp.lt.u32 %p1, %c1, %H;",
+        ])
+        for k in range(8):
+            lines.extend([
+                f"  add.u32 %r0, %ty, {k * 8};",
+                "  add.u32 %r1, %bw, %r0;",
+                "  setp.lt.u32 %p2, %r1, %W;",
+                "  and.pred %p2, %p1, %p2;",
+                "  mov.u16 %v0, 0;",
+                f"  @!%p2 bra L_TZ_{half}_{k};",
+                "  mad.wide.u32 %addr, %r1, %H, %base_in;",
+                "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
+                "  shl.b64 %addr, %addr, 1; add.u64 %addr, %in, %addr;",
+                "  ld.global.nc.u16 %v0, [%addr];",
+                f"L_TZ_{half}_{k}:",
+                "  mul.lo.u32 %s_off, %r0, 65; add.u32 %s_off, %s_off, %c0; shl.b32 %s_off, %s_off, 1; add.u32 %s_off, %sh_base, %s_off;",
+                "  st.shared.u16 [%s_off], %v0;",
+            ])
+    lines.extend([
+        "L_SYNC1:",
+        "  bar.sync 0;",
+        "  add.u32 %r0, %bh, 64; setp.le.u32 %p1, %r0, %H;",
+        "  add.u32 %r1, %bw, 64; setp.le.u32 %p2, %r1, %Wo;",
+        "  and.pred %p_out_fast, %p1, %p2;",
+        "  and.pred %p_out_fast, %p_out_fast, %p_even_w;",
+    ])
+    if mode == "add_rowbias":
+        for k in range(8):
+            lines.extend([
+                f"  add.u32 %r0, %ty, {k * 8};",
+                "  add.u32 %r1, %bh, %r0;",
+                "  setp.lt.u32 %p2, %r1, %H;",
+                f"  mov.f32 %fb{k}, 0f00000000;",
+                f"  @!%p2 bra L_RB_SK_{k};",
+                "  cvt.u64.u32 %addr2, %r1; shl.b64 %addr2, %addr2, 1; add.u64 %addr2, %aux, %addr2;",
+                "  ld.global.nc.u16 %a0, [%addr2];",
+                f"  cvt.u32.u16 %t0, %a0; shl.b32 %t0, %t0, 16; mov.b32 %fb{k}, %t0;",
+                f"L_RB_SK_{k}:",
+            ])
+    lines.extend([
+        "  @!%p_out_fast bra L_ST_TAIL;",
+        "  shl.b32 %c0, %tx, 1; add.u32 %c1, %bw, %c0;",
+    ])
+    if mode == "add_contig":
+        # Pre-issue all 8 coalesced u32 loads of in_c concurrently so memory latency overlaps completely!
+        for k in range(8):
+            lines.extend([
+                f"  add.u32 %r0, %ty, {k * 8};",
+                "  add.u32 %r1, %bh, %r0;",
+                "  mad.wide.u32 %addr, %r1, %Wo, %base_out;",
+                "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
+                "  shl.b64 %addr, %addr, 1; add.u64 %addr2, %aux, %addr;",
+                f"  ld.global.nc.u32 %ap{k}, [%addr2];",
+            ])
+    for k in range(8):
+        lines.extend([
+            f"  add.u32 %r0, %ty, {k * 8};",
+            "  add.u32 %r1, %bh, %r0;",
+            "  mul.lo.u32 %s_off, %c0, 65; add.u32 %s_off, %s_off, %r0; shl.b32 %s_off, %s_off, 1; add.u32 %s_off, %sh_base, %s_off;",
+            "  ld.shared.u16 %v0, [%s_off];",
+            "  ld.shared.u16 %v1, [%s_off+130];",
+            "  mad.wide.u32 %addr, %r1, %Wo, %base_out;",
+            "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
+            "  shl.b64 %addr, %addr, 1; add.u64 %addr, %out, %addr;",
+        ])
+        if mode == "copy":
+            lines.extend([
+                "  mov.b32 %vp, {%v0, %v1};",
+                "  st.global.b32 [%addr], %vp;",
+            ])
+        elif mode == "add_contig":
+            lines.extend([
+                f"  mov.b32 {{%a0, %a1}}, %ap{k};",
+                "  cvt.u32.u16 %t0, %v0; shl.b32 %t0, %t0, 16; mov.b32 %f0, %t0;",
+                "  cvt.u32.u16 %t1, %v1; shl.b32 %t1, %t1, 16; mov.b32 %f1, %t1;",
+                "  cvt.u32.u16 %t0, %a0; shl.b32 %t0, %t0, 16; mov.b32 %fa0, %t0;",
+                "  cvt.u32.u16 %t1, %a1; shl.b32 %t1, %t1, 16; mov.b32 %fa1, %t1;",
+                "  add.f32 %f0, %f0, %fa0;",
+                "  add.f32 %f1, %f1, %fa1;",
+                "  cvt.rn.bf16x2.f32 %vp, %f1, %f0;",
+                "  st.global.b32 [%addr], %vp;",
+            ])
+        else:  # add_rowbias
+            lines.extend([
+                "  cvt.u32.u16 %t0, %v0; shl.b32 %t0, %t0, 16; mov.b32 %f0, %t0;",
+                "  cvt.u32.u16 %t1, %v1; shl.b32 %t1, %t1, 16; mov.b32 %f1, %t1;",
+                f"  add.f32 %f0, %f0, %fb{k};",
+                f"  add.f32 %f1, %f1, %fb{k};",
+                "  cvt.rn.bf16x2.f32 %vp, %f1, %f0;",
+                "  st.global.b32 [%addr], %vp;",
+            ])
+    lines.append("  bra L_NEXT;")
+    lines.append("L_ST_TAIL:")
+    for half in (0, 32):
+        lines.extend([
+            f"  add.u32 %c0, %tx, {half};",
+            "  add.u32 %c1, %bw, %c0;",
+            "  setp.lt.u32 %p1, %c1, %Wo;",
+        ])
+        for k in range(8):
+            lines.extend([
+                f"  add.u32 %r0, %ty, {k * 8};",
+                "  add.u32 %r1, %bh, %r0;",
+                "  setp.lt.u32 %p2, %r1, %H;",
+                "  and.pred %p2, %p1, %p2;",
+                f"  @!%p2 bra L_ST_SK_{half}_{k};",
+                "  mul.lo.u32 %s_off, %c0, 65; add.u32 %s_off, %s_off, %r0; shl.b32 %s_off, %s_off, 1; add.u32 %s_off, %sh_base, %s_off;",
+                "  ld.shared.u16 %v0, [%s_off];",
+                "  mad.wide.u32 %addr, %r1, %Wo, %base_out;",
+                "  cvt.u64.u32 %addr2, %c1; add.u64 %addr, %addr, %addr2;",
+                "  shl.b64 %addr, %addr, 1;",
+            ])
+            if mode == "copy":
+                lines.extend([
+                    "  add.u64 %addr, %out, %addr;",
+                    "  st.global.u16 [%addr], %v0;",
+                ])
+            elif mode == "add_contig":
+                lines.extend([
+                    "  add.u64 %addr2, %aux, %addr;",
+                    "  ld.global.nc.u16 %a0, [%addr2];",
+                    "  cvt.u32.u16 %t0, %v0; shl.b32 %t0, %t0, 16; mov.b32 %f0, %t0;",
+                    "  cvt.u32.u16 %t1, %a0; shl.b32 %t1, %t1, 16; mov.b32 %fa0, %t1;",
+                    "  add.f32 %f0, %f0, %fa0;",
+                    "  cvt.rn.bf16x2.f32 %vp, %f0, %f0;",
+                    "  mov.b32 {%v0, %a0}, %vp;",
+                    "  add.u64 %addr, %out, %addr;",
+                    "  st.global.u16 [%addr], %v0;",
+                ])
+            else:  # add_rowbias
+                lines.extend([
+                    "  cvt.u32.u16 %t0, %v0; shl.b32 %t0, %t0, 16; mov.b32 %f0, %t0;",
+                    f"  add.f32 %f0, %f0, %fb{k};",
+                    "  cvt.rn.bf16x2.f32 %vp, %f0, %f0;",
+                    "  mov.b32 {%v0, %a0}, %vp;",
+                    "  add.u64 %addr, %out, %addr;",
+                    "  st.global.u16 [%addr], %v0;",
+                ])
+            lines.append(f"L_ST_SK_{half}_{k}:")
+    lines.extend([
+        "L_NEXT:",
+        "  bar.sync 0;",
+        "  add.u32 %tidx, %tidx, %gstr;",
+        "  bra L_TILE;",
+        "L_DONE:",
+        "  ret;",
+        "}",
+    ])
+    return kname, "\n".join(lines) + "\n"
+
+
+def emit_pad_or_slice_2d_ptx(dt_name: str) -> Tuple[str, str]:
+    """Warp-per-row (8 warps/CTA) 2D pad/slice PTX kernel for bf16/f16/f32.
+
+    Copies [R_in, C_in] -> [R_out, C_out] with zero-fill outside (R_in, C_in).
+    Uses 128-bit v4.b32 stores when C_out is 8-aligned (16-bit) and base pointers are
+    runtime-verified aligned, falling back cleanly to 32-bit/16-bit accesses otherwise.
+    Params: (in_ptr, in_n, out_ptr, out_n, R_in, C_in, R_out, C_out).
+    """
+    if dt_name not in ("bf16", "f16", "f32"):
+        raise ValueError(f"Unsupported pad/slice dtype: {dt_name}")
+    kname = f"alien_padslice2d_{dt_name}"
+    if dt_name in ("bf16", "f16"):
+        lines = [
+            ".version 7.5",
+            ".target sm_80",
+            ".address_size 64",
+            f".visible .entry {kname}(",
+            "  .param .u64 p_in, .param .s64 p_in_n,",
+            "  .param .u64 p_out, .param .s64 p_out_n,",
+            "  .param .u64 p_ri, .param .u64 p_ci, .param .u64 p_ro, .param .u64 p_co",
+            ") {",
+            "  .reg .u64 %in, %out, %ri, %ci, %ro, %co, %r, %gstr, %row_i, %row_o, %c, %pi, %po, %ci_m8;",
+            "  .reg .u32 %r_tid, %r_cta, %r_ncta, %lane, %warp, %co_m8, %ci_m2, %co_m2, %al_i, %al_o;",
+            "  .reg .u32 %w0, %w1, %w2, %w3;",
+            "  .reg .u16 %h<8>;",
+            "  .reg .pred %p0, %p1, %p2, %p3, %p_v8o, %p_v8i, %p_e2i, %p_e2o, %p_ci_ge8;",
+            "  ld.param.u64 %in, [p_in];",
+            "  ld.param.u64 %out, [p_out];",
+            "  ld.param.u64 %ri, [p_ri];",
+            "  ld.param.u64 %ci, [p_ci];",
+            "  ld.param.u64 %ro, [p_ro];",
+            "  ld.param.u64 %co, [p_co];",
+            "  mov.u32 %r_tid, %tid.x;",
+            "  and.b32 %lane, %r_tid, 31;",
+            "  shr.u32 %warp, %r_tid, 5;",
+            "  mov.u32 %r_cta, %ctaid.x;",
+            "  mov.u32 %r_ncta, %nctaid.x;",
+            "  cvt.u64.u32 %r, %r_cta; shl.b64 %r, %r, 3;",
+            "  cvt.u64.u32 %pi, %warp; add.u64 %r, %r, %pi;",
+            "  cvt.u64.u32 %gstr, %r_ncta; shl.b64 %gstr, %gstr, 3;",
+            # Runtime base-pointer alignment + dim alignment checks (16B for v4.b32, 4B for u32).
+            "  cvt.u32.u64 %al_o, %out; and.b32 %al_o, %al_o, 15;",
+            "  cvt.u32.u64 %co_m8, %co; and.b32 %co_m8, %co_m8, 7; or.b32 %co_m8, %co_m8, %al_o; setp.eq.u32 %p_v8o, %co_m8, 0;",
+            "  cvt.u32.u64 %al_i, %in; and.b32 %al_i, %al_i, 15;",
+            "  cvt.u32.u64 %co_m8, %ci; and.b32 %co_m8, %co_m8, 7; or.b32 %co_m8, %co_m8, %al_i; setp.eq.u32 %p_v8i, %co_m8, 0;",
+            "  cvt.u32.u64 %al_i, %in; and.b32 %al_i, %al_i, 3;",
+            "  cvt.u32.u64 %ci_m2, %ci; and.b32 %ci_m2, %ci_m2, 1; or.b32 %ci_m2, %ci_m2, %al_i; setp.eq.u32 %p_e2i, %ci_m2, 0;",
+            "  cvt.u32.u64 %al_o, %out; and.b32 %al_o, %al_o, 3;",
+            "  cvt.u32.u64 %co_m2, %co; and.b32 %co_m2, %co_m2, 1; or.b32 %co_m2, %co_m2, %al_o; setp.eq.u32 %p_e2o, %co_m2, 0;",
+            # Explicit C_in >= 8 predicate so C_in in [0, 7] never takes the 8-element interior load path.
+            "  setp.ge.u64 %p_ci_ge8, %ci, 8;",
+            "  sub.u64 %ci_m8, %ci, 8;",
+            "L_ROW:",
+            "  setp.ge.u64 %p0, %r, %ro;",
+            "  @%p0 bra L_DONE;",
+            "  setp.lt.u64 %p1, %r, %ri;",
+            "  mul.lo.u64 %row_i, %r, %ci;",
+            "  mul.lo.u64 %row_o, %r, %co;",
+            "  @!%p_v8o bra L_ROW_E2;",
+            "  cvt.u64.u32 %c, %lane; shl.b64 %c, %c, 3;",
+            "L_V8_LOOP:",
+            "  setp.ge.u64 %p2, %c, %co;",
+            "  @%p2 bra L_ROW_NEXT;",
+            "  add.u64 %po, %row_o, %c; shl.b64 %po, %po, 1; add.u64 %po, %out, %po;",
+            "  setp.le.u64 %p3, %c, %ci_m8;",
+            "  and.pred %p3, %p3, %p_ci_ge8;",
+            "  and.pred %p3, %p1, %p3;",
+            "  @!%p3 bra L_V8_EDGE;",
+            "  add.u64 %pi, %row_i, %c; shl.b64 %pi, %pi, 1; add.u64 %pi, %in, %pi;",
+            "  @%p_v8i bra L_V8_ALIGN8;",
+            "  @%p_e2i bra L_V8_ALIGN2;",
+            # Odd C_in interior (e.g. C_in=1091, 731): 8x u16 loads packed into v4.b32 store!
+            "  ld.global.nc.u16 %h0, [%pi];    ld.global.nc.u16 %h1, [%pi+2];",
+            "  ld.global.nc.u16 %h2, [%pi+4];  ld.global.nc.u16 %h3, [%pi+6];",
+            "  ld.global.nc.u16 %h4, [%pi+8];  ld.global.nc.u16 %h5, [%pi+10];",
+            "  ld.global.nc.u16 %h6, [%pi+12]; ld.global.nc.u16 %h7, [%pi+14];",
+            "  mov.b32 %w0, {%h0, %h1}; mov.b32 %w1, {%h2, %h3};",
+            "  mov.b32 %w2, {%h4, %h5}; mov.b32 %w3, {%h6, %h7};",
+            "  st.global.v4.b32 [%po], {%w0, %w1, %w2, %w3};",
+            "  bra L_V8_INC;",
+            "L_V8_ALIGN2:",
+            # Even C_in interior (e.g. C_in=774, 750, 390): 4x u32 loads + v4.b32 store!
+            "  ld.global.nc.u32 %w0, [%pi];    ld.global.nc.u32 %w1, [%pi+4];",
+            "  ld.global.nc.u32 %w2, [%pi+8];  ld.global.nc.u32 %w3, [%pi+12];",
+            "  st.global.v4.b32 [%po], {%w0, %w1, %w2, %w3};",
+            "  bra L_V8_INC;",
+            "L_V8_ALIGN8:",
+            "  ld.global.nc.v4.b32 {%w0, %w1, %w2, %w3}, [%pi];",
+            "  st.global.v4.b32 [%po], {%w0, %w1, %w2, %w3};",
+            "  bra L_V8_INC;",
+            "L_V8_EDGE:",
+            "  mov.u32 %w0, 0; mov.u32 %w1, 0; mov.u32 %w2, 0; mov.u32 %w3, 0;",
+            "  @!%p1 bra L_V8_EDGE_ST;",
+            "  setp.ge.u64 %p3, %c, %ci;",
+            "  @%p3 bra L_V8_EDGE_ST;",
+            "  add.u64 %pi, %row_i, %c; shl.b64 %pi, %pi, 1; add.u64 %pi, %in, %pi;",
+        ]
+        for j in range(8):
+            lines.extend([
+                f"  mov.u16 %h{j}, 0;",
+                f"  add.u64 %c, %c, {j}; setp.lt.u64 %p3, %c, %ci; sub.u64 %c, %c, {j};",
+                f"  @%p3 ld.global.nc.u16 %h{j}, [%pi+{j * 2}];",
+            ])
+        lines.extend([
+            "  mov.b32 %w0, {%h0, %h1}; mov.b32 %w1, {%h2, %h3};",
+            "  mov.b32 %w2, {%h4, %h5}; mov.b32 %w3, {%h6, %h7};",
+            "L_V8_EDGE_ST:",
+            "  st.global.v4.b32 [%po], {%w0, %w1, %w2, %w3};",
+            "L_V8_INC:",
+            "  add.u64 %c, %c, 256;",
+            "  bra L_V8_LOOP;",
+            # FAST PATH B: SLICE where C_out % 8 != 0 (e.g. 776->774, 1096->1091, 752->750, 392->390)!
+            "L_ROW_E2:",
+            "  and.pred %p3, %p_e2i, %p_e2o;",
+            "  @!%p3 bra L_ROW_SCAL;",
+            "  cvt.u64.u32 %c, %lane; shl.b64 %c, %c, 1;",
+            "L_E2_LOOP:",
+            "  setp.ge.u64 %p2, %c, %co;",
+            "  @%p2 bra L_ROW_NEXT;",
+            "  mov.u32 %w0, 0;",
+            "  setp.lt.u64 %p3, %c, %ci;",
+            "  and.pred %p3, %p1, %p3;",
+            "  @!%p3 bra L_E2_ST;",
+            "  add.u64 %pi, %row_i, %c; shl.b64 %pi, %pi, 1; add.u64 %pi, %in, %pi;",
+            "  ld.global.nc.u32 %w0, [%pi];",
+            "L_E2_ST:",
+            "  add.u64 %po, %row_o, %c; shl.b64 %po, %po, 1; add.u64 %po, %out, %po;",
+            "  st.global.u32 [%po], %w0;",
+            "  add.u64 %c, %c, 64;",
+            "  bra L_E2_LOOP;",
+            "L_ROW_SCAL:",
+            "  cvt.u64.u32 %c, %lane;",
+            "L_SCAL_LOOP:",
+            "  setp.ge.u64 %p2, %c, %co;",
+            "  @%p2 bra L_ROW_NEXT;",
+            "  mov.u16 %h0, 0;",
+            "  setp.lt.u64 %p3, %c, %ci;",
+            "  and.pred %p3, %p1, %p3;",
+            "  @!%p3 bra L_SCAL_ST;",
+            "  add.u64 %pi, %row_i, %c; shl.b64 %pi, %pi, 1; add.u64 %pi, %in, %pi;",
+            "  ld.global.nc.u16 %h0, [%pi];",
+            "L_SCAL_ST:",
+            "  add.u64 %po, %row_o, %c; shl.b64 %po, %po, 1; add.u64 %po, %out, %po;",
+            "  st.global.u16 [%po], %h0;",
+            "  add.u64 %c, %c, 32;",
+            "  bra L_SCAL_LOOP;",
+            "L_ROW_NEXT:",
+            "  add.u64 %r, %r, %gstr;",
+            "  bra L_ROW;",
+            "L_DONE:",
+            "  ret;",
+            "}",
+        ])
+        return kname, "\n".join(lines) + "\n"
+
+    # f32 fallback (8 warps/CTA, 1 warp per row, u32 coalesced 128B/warp)
+    lines = [
+        ".version 7.5",
+        ".target sm_80",
+        ".address_size 64",
+        f".visible .entry {kname}(",
+        "  .param .u64 p_in, .param .s64 p_in_n,",
+        "  .param .u64 p_out, .param .s64 p_out_n,",
+        "  .param .u64 p_ri, .param .u64 p_ci, .param .u64 p_ro, .param .u64 p_co",
+        ") {",
+        "  .reg .u64 %in, %out, %ri, %ci, %ro, %co, %r, %c, %gstr, %row_i, %row_o, %pi, %po;",
+        "  .reg .u32 %r_tid, %r_cta, %r_ncta, %lane, %warp, %v;",
+        "  .reg .pred %p0, %p1, %p2, %p3;",
+        "  ld.param.u64 %in, [p_in]; ld.param.u64 %out, [p_out];",
+        "  ld.param.u64 %ri, [p_ri]; ld.param.u64 %ci, [p_ci];",
+        "  ld.param.u64 %ro, [p_ro]; ld.param.u64 %co, [p_co];",
+        "  mov.u32 %r_tid, %tid.x; and.b32 %lane, %r_tid, 31; shr.u32 %warp, %r_tid, 5;",
+        "  mov.u32 %r_cta, %ctaid.x; mov.u32 %r_ncta, %nctaid.x;",
+        "  cvt.u64.u32 %r, %r_cta; shl.b64 %r, %r, 3; cvt.u64.u32 %pi, %warp; add.u64 %r, %r, %pi;",
+        "  cvt.u64.u32 %gstr, %r_ncta; shl.b64 %gstr, %gstr, 3;",
+        "L_ROW:",
+        "  setp.ge.u64 %p0, %r, %ro; @%p0 bra L_DONE;",
+        "  setp.lt.u64 %p1, %r, %ri;",
+        "  mul.lo.u64 %row_i, %r, %ci; mul.lo.u64 %row_o, %r, %co;",
+        "  cvt.u64.u32 %c, %lane;",
+        "L_COL:",
+        "  setp.ge.u64 %p2, %c, %co; @%p2 bra L_ROW_NEXT;",
+        "  mov.u32 %v, 0;",
+        "  setp.lt.u64 %p3, %c, %ci; and.pred %p3, %p1, %p3;",
+        "  @!%p3 bra L_ST;",
+        "  add.u64 %pi, %row_i, %c; shl.b64 %pi, %pi, 2; add.u64 %pi, %in, %pi; ld.global.nc.u32 %v, [%pi];",
+        "L_ST:",
+        "  add.u64 %po, %row_o, %c; shl.b64 %po, %po, 2; add.u64 %po, %out, %po; st.global.u32 [%po], %v;",
+        "  add.u64 %c, %c, 32; bra L_COL;",
+        "L_ROW_NEXT:",
+        "  add.u64 %r, %r, %gstr; bra L_ROW;",
+        "L_DONE:",
+        "  ret;",
+        "}",
+    ]
+    return kname, "\n".join(lines) + "\n"
+
+
 # 128-bit vectorized BF16 LayerNorm / Reduction / Concat / Strided-Copy PTX emitters
 from .ptx_norm_red import (  # noqa: E402, F401
     emit_concat_multi_ptx,
