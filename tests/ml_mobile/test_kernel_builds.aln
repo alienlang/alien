@@ -283,9 +283,15 @@
 (def- starts-with-any ((w str) (ps (list str))) -> bool
   (cond ((null ps) nil) ((s/starts-with w (car ps)) t) (t (starts-with-any w (cdr ps)))))
 
-;; True when an operand is register prefix c followed by a number (h3, z12, p0), with an optional .lane suffix.
+;; The index of the first "." or "/" in o (a lane or predicate suffix), or its length.
+(def- reg-end ((o str)) -> i64
+  (let ((d (string-find o "." 0)) (sl (string-find o "/" 0)))
+    (cond ((and (fx>= d 0) (or (fx< sl 0) (fx< d sl))) d) ((fx>= sl 0) sl) (t (len o)))))
+
+;; True when an operand is register prefix c followed by a number (h3, z12, p0), with an optional .lane or
+;; /m-style predicate suffix.
 (def- reg-operand-p ((o str) (c str)) -> bool
-  (and (fx>= (len o) 2) (s/starts-with o c) (s/digits-p (sub o 1 (if (s/contains o ".") (string-find o "." 0) (len o))))))
+  (and (fx>= (len o) 2) (s/starts-with o c) (fx> (reg-end o) 1) (s/digits-p (sub o 1 (reg-end o)))))
 
 ;; True when some operand is a half-precision register or arrangement (h0..h31, .4h, .8h).
 (def- half-operand-p ((ops (list str))) -> bool
@@ -302,12 +308,14 @@
     (t (sve-operand-p (cdr ops)))))
 
 ;; True for FP16 arithmetic (FEAT_FP16): a floating-point instruction, or scvtf/ucvtf, on half-precision
-;; operands, except the baseline ARMv8-A conversions fcvt, fcvtn, fcvtn2, fcvtl and fcvtl2. Integer NEON
-;; instructions on .8h or .4h lanes (smull, sadalp) are baseline and never match.
+;; operands or lanes, except the baseline ARMv8-A conversions fcvt, fcvtn, fcvtn2, fcvtl and fcvtl2. Apple's
+;; llvm-objdump puts the arrangement on the mnemonic (fadd.8h), so both places are checked and the exemption
+;; compares the mnemonic without that suffix. Integer NEON on .8h or .4h lanes (smull, sadalp) never matches.
 (def- fp16-insn-p ((m str) (ops (list str))) -> bool
-  (and (or (s/starts-with m "f") (equal m "scvtf") (equal m "ucvtf"))
-       (not (has-word (list "fcvt" "fcvtn" "fcvtn2" "fcvtl" "fcvtl2") m))
-       (half-operand-p ops)))
+  (let ((base (if (s/contains m ".") (sub m 0 (string-find m "." 0)) m)))
+    (and (or (s/starts-with base "f") (equal base "scvtf") (equal base "ucvtf"))
+         (not (has-word (list "fcvt" "fcvtn" "fcvtn2" "fcvtl" "fcvtl2") base))
+         (or (s/contains m ".4h") (s/contains m ".8h") (half-operand-p ops)))))
 
 ;; The instruction text of one objdump -d line, joined from the tab fields after the address and the bytes, with
 ;; any // comment dropped; "" for a line that holds no instruction. The columns are found by position, never by
@@ -337,7 +345,8 @@
           (and (not dotprod-unit) (has-prefix-in m (list "sdot" "udot")))
           (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot"))
           (starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
-                                   "stadd" "stclr" "steor" "stset" "stsmax" "stsmin" "stumax" "stumin"))
+                                   "stadd" "stclr" "steor" "stset" "stsmax" "stsmin" "stumax" "stumin" "ldapr" "ldapur"
+                                   "stlur"))
           (fp16-insn-p m ops)
           (sve-operand-p ops))
       (or (s/starts-with m "vfmadd") (s/starts-with m "vfmsub") (s/starts-with m "vfnmadd") (s/starts-with m "vfnmsub")))))
@@ -399,7 +408,12 @@
              (not (shipped-bad-p "   0:\t0e216800 \tfcvtn\tv0.4h, v0.4s" nil t))
              (shipped-bad-p "   0:\t1ef80000 \tfcvtzs\tw0, h0" nil t)
              (shipped-bad-p "   0:\t1ee22820 \tfadd\th0, h1, h2" nil t)
-             (shipped-bad-p "   0:\t04a00000 \tadd\tz0.s, z0.s, z0.s" nil t))
+             (shipped-bad-p "   0:\t04a00000 \tadd\tz0.s, z0.s, z0.s" nil t)
+             (shipped-bad-p "       0: 6e411c00     \tfmul.8h\tv0, v0, v1" nil t)
+             (shipped-bad-p "       0: 65cab000     \tfcvt\tz0.s, p0/m, z0.d" nil t)
+             (shipped-bad-p "       0: b8bfc000     \tldapr\tw0, [x0]" nil t)
+             (not (shipped-bad-p "       0: 0e612ab5     \txtn\tv21.4h, v21.4s" nil t))
+             (equal (decode-insn "       0: 1ee12800     \tfadd\th0, h0, h1") "fadd h0, h0, h1"))
       (progn (print "[PASS] decoded-scan fixtures: GNU and LLVM layouts decode; integer NEON and baseline fcvt pass, FP16 and SVE are flagged") 0)
       (progn (print-err "[FAIL] decoded-scan fixtures: an objdump layout no longer decodes") 1))))
 
@@ -492,7 +506,8 @@
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
       (skip "AArch64 ISA audit: clang not found")
-      (let* ((fails (fx+ (fx+ (a64-canaries cl dir) (inst-canary dir)) (audit-all cl (a64-targets) opts dir)))
+      (let* ((fails (fx+ (fx+ (fx+ (a64-canaries cl dir) (inst-canary dir)) (audit-all cl (a64-targets) opts dir))
+                         (cross-decoded-scan cl opts dir)))
              (gcc-fails (run-a64-gcc-audit cl opts dir)))
         (if (fx= (fails-of fails) 0)
           (print (cat "[PASS] AArch64 ISA audit: " (cat (str (len (units))) (cat " units x " (cat (str (len (a64-targets)))
@@ -671,6 +686,22 @@
            (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
       (t 0))))
 
+;; The tiers a native test runs on this host: scalar everywhere; on AArch64 also neon, and dotprod when
+;; host-dotprod reports DotProd.
+(def- native-tiers () -> (list str) (!io !fs-ro !exec)
+  (let ((h (host-os-arch)))
+    (cond
+      ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) (list "scalar"))
+      ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
+      (t (list "scalar" "neon")))))
+
+;; One native fenv_test run per tier.
+(def- fenv-native-tiers ((name str) (c (vec any)) (bin str) (tiers (list str))) -> i64 (!io !exec)
+  (if (null tiers)
+    0
+    (fx+ (fenv-report (cat "FP environment test " (cat name (cat " " (car tiers)))) c (list bin (car tiers)))
+         (fenv-native-tiers name c bin (cdr tiers)))))
+
 ;; The tier dispatch must pick on this host: scalar off AArch64; on AArch64 dotprod or neon as host-dotprod
 ;; reports; "" when the probe is unavailable (the native dispatch check is then skipped).
 (def- native-expected-tier () -> str (!io !fs-ro !exec)
@@ -708,7 +739,7 @@
                    (sh/exec-cmd (cons cc (append base (append (native-units)
                                                  (append (inputs-of "dispatch-hosted") (list dp obj "-o" dbin))))) "")
                    c1)))
-        (fx+ (fenv-report (cat "FP environment test " name) c2 (list bin))
+        (fx+ (fenv-native-tiers name c2 bin (native-tiers))
              (if (equal (native-expected-tier) "")
                (skip (cat "dispatch test " (cat name ": the host DotProd probe is unavailable")))
                (fenv-report (cat "dispatch test " name) c3 (list dbin (native-expected-tier)))))))))
@@ -814,27 +845,49 @@
       (progn (print-err "[FAIL] footprint linux-aarch64: compile failed") 1)
       (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) "")))
         (if (fx= (at l 0) 0)
-          (fx+ (gate-footprint "linux-aarch64 (stripped shared library)" (file-bytes so)) (cross-decoded-scan dir objs))
+          (gate-footprint "linux-aarch64 (stripped shared library)" (file-bytes so))
           (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (at l 2))) 1))))))
 
-;; The decoded scan of the Linux AArch64 objects built with the production flags, on any host with an AArch64
-;; disassembler: no fused multiply-add, estimate, LSE, FP16, SVE or I8MM instruction, and DotProd only in the
-;; DotProd unit. Returns the failure count, or a skip mark without a disassembler.
-(def- cross-decoded-scan ((dir str) (objs (list str))) -> i64 (!io !fs-ro !exec)
+;; The decoded scan of every unit compiled for Linux AArch64 with the production flags at each level, on any
+;; host with an AArch64 disassembler: clean code must pass (no false positive on baseline NEON), and no fused
+;; multiply-add, estimate, LSE, RCpc, FP16, SVE or I8MM instruction may appear, nor DotProd outside its unit.
+;; Returns the failure count, or a skip mark without a disassembler.
+(def- cross-decoded-scan ((cl str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((od (find-a64-objdump (or (sh/sys-which "objdump") "objdump"))))
     (if (null od)
       (skip "decoded scan of the AArch64 objects: no AArch64 disassembler (set LLVM_OBJDUMP or put llvm-objdump on PATH)")
-      (let ((r (scan-objs od dir (base-names objs) t 0)))
-        (cond
-          ((not (equal (cdr r) "")) (print-err (cat "[FAIL] decoded scan of the AArch64 objects: " (cdr r))) 1)
-          ((fx> (car r) 0)
-           (print-err (cat "[FAIL] decoded scan of the AArch64 objects: " (cat (str (car r)) " forbidden instructions")))
-           1)
-          (t (print "[PASS] decoded scan of the AArch64 objects: only baseline ARMv8-A, plus DotProd in its unit") 0))))))
+      (let ((fails (cross-scan-opts cl od opts dir)))
+        (if (fx= fails 0)
+          (print (cat "[PASS] decoded scan of the AArch64 objects at " (cat (string-join opts " ")
+                      ": only baseline ARMv8-A, plus DotProd in its unit")))
+          nil)
+        fails))))
 
-;; The file names of paths (scan-objs joins them to dir).
-(def- base-names ((ps (list str))) -> (list str)
-  (if (null ps) nil (cons (sh/basename (car ps)) (base-names (cdr ps)))))
+;; One level: compile every unit into dir/xscan<opt>-<unit>.o and scan the objects.
+(def- cross-scan-opts ((cl str) (od str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts)
+    0
+    (let* ((sub-dir (cat dir (cat "/xscan" (car opts))))
+           (_ (sh/mkdir-p sub-dir))
+           (built (cross-objs cl (car opts) (units) sub-dir))
+           (r (if (fx= built 0) (scan-objs od sub-dir (with-o (sys-readdir sub-dir)) t 0) (cons 0 "a unit failed to compile")))
+           (bad (or (not (equal (cdr r) "")) (fx> (car r) 0))))
+      (if bad
+        (print-err (cat "[FAIL] decoded scan of the AArch64 objects " (cat (car opts) (cat ": " (if (equal (cdr r) "")
+                        (cat (str (car r)) " forbidden instructions") (cdr r))))))
+        nil)
+      (fx+ (if bad 1 0) (cross-scan-opts cl od (cdr opts) dir)))))
+
+;; Compile each unit for Linux AArch64 with its production flags at opt; returns the number that failed.
+(def- cross-objs ((cl str) (opt str) (us (list (pair str str))) (dir str)) -> i64 (!io !fs-ro !exec)
+  (if (null us)
+    0
+    (let* ((u (car us))
+           (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
+           (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (unit-isa "aarch64" (cdr u)))
+                                                                 (append extra (list opt "-nostdlibinc" "-c" (car u) "-o"
+                                                                                     (cat dir (cat "/" (cat (sh/basename (car u)) ".o")))))))) "")))
+      (fx+ (if (fx= (at c 0) 0) 0 1) (cross-objs cl opt (cdr us) dir)))))
 
 ;; The -fPIC Linux AArch64 objects of the units, or nil when one fails to compile.
 (def- fp-objs ((cl str) (us (list (pair str str))) (dir str)) -> (list str) (!io !fs-ro !exec)
@@ -863,12 +916,11 @@
          (cond
            ((or (null cl) (null wld)) (skip "footprint wasm32: clang or wasm-ld not found"))
            (t (let* ((stripped (cat dir "/ampk-stripped.wasm"))
-                     (l (sh/exec-cmd (list wld "--no-entry" "--strip-all" "--export=ampk_quant_a8_32_scalar"
-                                           "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-                                           "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier"
-                                           "-o" stripped (cat dir "/w-ampk_tier_scalar.c.o") (cat dir "/w-ampk_tier_neon.c.o")
-                                           (cat dir "/w-ampk_tier_dotprod.c.o") (cat dir "/w-ampk_tiers.c.o")
-                                           (cat dir "/w-ampk_cpu.c.o") (cat dir "/w-ampk_fenv.c.o")) "")))
+                     (l (sh/exec-cmd (append (list wld "--no-entry" "--strip-all" "--export=ampk_quant_a8_32_scalar"
+                                                   "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
+                                                   "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier"
+                                                   "-o" stripped)
+                                             (wasm-objs (units) dir)) "")))
                 (if (fx= (at l 0) 0)
                   (gate-footprint "wasm32 prototype (scalar module, custom sections stripped; the browser and WASI artifacts and glue land in Wave 3)"
                                   (file-bytes stripped))

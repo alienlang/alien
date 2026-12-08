@@ -291,7 +291,8 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
 #if !defined(HX_NO_FENV)
     hx_fenv_set(HX_CONTRACT_CONTROL, 0);
 #endif
-    if (c1 != c0 || s1 != s0) report("caller environment after the bracket", 0, (uint32_t)c1, (uint32_t)c0);
+    if (c1 != c0) report("caller control register after the bracket", 0, (uint32_t)c1, (uint32_t)c0);
+    if (s1 != s0) report("caller status register after the bracket", 0, (uint32_t)s1, (uint32_t)s0);
     if (malformed) {
         hx_puts(2, "[FAIL] malformed vector record ");
         hx_put_dec(2, (uint64_t)n);
