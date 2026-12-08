@@ -98,7 +98,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ## Verification & Quality Gates
 
-Run the complete **16-gate** AlienBrowser verification suite (**320** public Lean 4 `0 sorry` proofs: `28` extracted from `verify_sec.aln` + `292` in `verify_sec_theorems.lean`, **527/527** security assertions, **5,000,000**-trial differential fuzzing, **42-page** offline corpus, **3 stripped zero-import Wasm32 profiles** E2E, AlienTouch + AlienOS + Multi-Tab Shell/VFS E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
+Run the complete **16-gate** AlienBrowser verification suite (**320** public Lean 4 `0 sorry` proofs: `28` extracted from `verify_sec.aln` + `292` in `verify_sec_theorems.lean`, **543/543** security assertions, **5,000,000**-trial differential fuzzing, **42-page** offline corpus, **3 stripped zero-import Wasm32 profiles** E2E, AlienTouch + AlienOS + Multi-Tab Shell/VFS E2E, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E):
 
 ```bash
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
