@@ -379,21 +379,23 @@
            (dbt/DbText (chalobs-purpose c)) (dbt/DbInt (chalobs-uid c)) (dbt/DbInt (chalobs-epoch c))
            (dbt/DbText (chalobs-hash c)) (dbt/DbText (chalobs-sealed c)) (dbt/DbInt (chalobs-exp c)) (dbt/DbInt (chalobs-rv c)))))
 
-  ;; An observed auth_session slot.
-  (struct SlotObs (ver i64) (owner str) (revoked bool) (anon bool) (first ac/Factor) (exp i64))
+  ;; An observed auth_session slot; first is its login record, nil for a sid without one (row 4 then uses a1 only).
+  (struct SlotObs (ver i64) (owner str) (revoked bool) (anon bool) (first (? ac/Factor)) (exp i64))
 
-  ;; Decode an auth_session row.
+  ;; Decode an auth_session row; a first-class that names no known factor class ("" is stored for a sid without a
+  ;; login record) decodes to nil, never to a fabricated password record that would pair with any second factor.
   (def slot-obs-of ((r dbt/DbRow)) -> SlotObs
-    (let ((c (sym (if (ac/auth-class-sym-p (sym (dv-str r (SC-CLASS)))) (dv-str r (SC-CLASS)) "password"))))
+    (let* ((cs (dv-str r (SC-CLASS))) (c (sym cs)))
       (make-slotobs (dv-int r (SC-VER)) (dv-str r (SC-OWNER)) (dv-bool r (SC-REVOKED)) (dv-bool r (SC-ANON))
-        (ac/make-factor c (dv-str r (SC-CRED)) (dv-bool r (SC-UV)) (dv-bool r (SC-REG))) (dv-int r (SC-EXP)))))
+        (if (and (fx> (len cs) 0) (ac/auth-class-sym-p c)) (ac/make-factor c (dv-str r (SC-CRED)) (dv-bool r (SC-UV)) (dv-bool r (SC-REG))) nil)
+        (dv-int r (SC-EXP)))))
 
-  ;; Encode an auth_session row.
-  (def session-row ((pk i64) (owner str) (f ac/Factor) (revoked bool) (anon bool) (exp i64) (ver i64)) -> dbt/DbRow
+  ;; Encode an auth_session row; a nil login record is stored as first-class "" (no record).
+  (def session-row ((pk i64) (owner str) (f (? ac/Factor)) (revoked bool) (anon bool) (exp i64) (ver i64)) -> dbt/DbRow
     (dbt/make-dbrow pk
-      (vec (dbt/DbInt pk) (dbt/DbText owner) (dbt/DbText (str (ac/factor-class f))) (dbt/DbText (ac/factor-cred f))
-           (dbt/DbBool (ac/factor-uv f)) (dbt/DbBool (ac/factor-regressed f)) (dbt/DbBool revoked) (dbt/DbBool anon)
-           (dbt/DbInt exp) (dbt/DbInt ver))))
+      (vec (dbt/DbInt pk) (dbt/DbText owner) (dbt/DbText (if (null f) "" (str (ac/factor-class f)))) (dbt/DbText (if (null f) "" (ac/factor-cred f)))
+           (dbt/DbBool (and (not (null f)) (ac/factor-uv f))) (dbt/DbBool (and (not (null f)) (ac/factor-regressed f))) (dbt/DbBool revoked)
+           (dbt/DbBool anon) (dbt/DbInt exp) (dbt/DbInt ver))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Pure write planner (exact counter shards, pinned consumes, rotation and revocation batches)
@@ -503,11 +505,11 @@
 
   ;; Rotation inputs: the old sid S1 (its slot, owner tag, observed stepup-ok and pending rows, absolute expiry and
   ;; uid), the epoch to pin (ep-tid, uid, epoch; uid 0 skips), the consumed pending row, the new sid S2 (slot pk,
-  ;; owner, observed slot, login record), the rows S2 receives (marker or grace challenges) and an extra plan merged
-  ;; into the same batch (an auth_user write, a lockout success write).
+  ;; owner, observed slot, login record or nil for none), the rows S2 receives (marker or grace challenges) and an
+  ;; extra plan merged into the same batch (an auth_user write, a lockout success write).
   (struct RotIn (base i64) (ep-tid i64) (s1-sid str) (s1-pk i64) (s1-owner str) (s1-slot (? SlotObs)) (s1-uid i64)
     (s1-exp i64) (s1-markers (list ChalObs)) (pin-uid i64) (pin-epoch i64) (pending (? ChalObs)) (s2-pk i64)
-    (s2-owner str) (s2-slot (? SlotObs)) (s2-first ac/Factor) (s2-exp i64) (s2-rows (list ChalObs)) (extra Plan))
+    (s2-owner str) (s2-slot (? SlotObs)) (s2-first (? ac/Factor)) (s2-exp i64) (s2-rows (list ChalObs)) (extra Plan))
 
   ;; Insert each new challenge row for S2.
   (def- add-chals ((p Plan) (base i64) (cs (list ChalObs))) -> Plan
@@ -556,14 +558,14 @@
     (if (null ds) p (merge-ds (plan-add-delta p (car (car ds)) (cdr (car ds))) (cdr ds))))
 
   ;; The standalone revocation batch of sid (logout, af/auth-revoke-sid!): its observed markers deleted, its slot
-  ;; written revoked (created at ver 1 in the authenticated or anonymous band when absent) and OpRevokeSid, together
-  ;; (counter deltas left for plan-finish).
+  ;; written revoked (created at ver 1 in the authenticated or anonymous band when absent, with no login record) and
+  ;; OpRevokeSid, together (counter deltas left for plan-finish).
   (def plan-revocation ((base i64) (sid str) (pk i64) (owner str) (slot (? SlotObs)) (uid i64) (exp i64)
                         (markers (list ChalObs))) -> (res/Result Plan str)
     (let* ((st (fx+ base (T-SESS)))
            (anon (fx= uid 0))
            (p0 (del-chals (plan-empty) base markers))
-           (first (if (null slot) (ac/make-factor 'password "" nil nil) (slotobs-first slot)))
+           (first (if (null slot) nil (slotobs-first slot)))
            (p1 (if (null slot)
                  (plan-add-delta (plan-add-op (plan-add-pre p0 (make-ppre st pk 0 -1 (dbt/DbNull)))
                                    (PPut st (session-row pk owner first t anon exp 1) 0))
