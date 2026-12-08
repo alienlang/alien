@@ -1212,7 +1212,9 @@ error, and a positive twin with the false part removed must verify (O-M3). The a
 2. **Alpha-renaming** (O-L3). Every predicate-local name is renamed to a fresh `__xa_rf<k>` chosen against **every**
    symbol of the enclosing definition (parameters, body, contracts) before substitution. Both tools also reject any user
    binder whose name starts with `__xa_` (`Invalid binder <b>: the __xa_ prefix is reserved`), as the compiler does, so a
-   fresh name cannot collide.
+   fresh name cannot collide. They likewise refuse, as the compiler does, every binder named `quote` (`Invalid binder
+   quote: ...`) and any `quote` in a parameter spec or return type other than a whole `(quote T)` parameter (`Invalid
+   quote in the signature of <f>: ...`), so neither tool certifies a program that never builds.
 3. **`lambda`** (O-L4). Only the form `(funcall (lambda (p ...) body) a ...)` is reduced: matching arity, no `&rest`, a
    body whose free names are its parameters plus names in scope by rule 1 and Section 5.4. It becomes
    `(let ((p a) ...) body)`; a typed parameter `(p T)` keeps its guard by becoming `(and (<kind-test T> a') body')`, with
