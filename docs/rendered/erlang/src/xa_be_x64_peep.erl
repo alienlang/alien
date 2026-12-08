@@ -5955,6 +5955,7 @@ xa_be_x64_sp_mentions_reg_p(Ins, R) ->
                     (Op =:= 64) orelse
                     (Op =:= 65) orelse
                     (Op =:= 66) orelse
+                    (Op =:= 238) orelse
                     (Op =:= 67) orelse
                     (Op =:= 70) orelse
                     (Op =:= 137) orelse

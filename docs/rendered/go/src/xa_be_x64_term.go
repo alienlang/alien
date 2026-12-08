@@ -4015,8 +4015,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 237) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..237 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 238) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..238 at #", alStr(idx)), errs)
 		} else if (op == 191) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4113,7 +4113,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 			(op == 66) ||
 			(op == 67) ||
 			(op == 138) ||
-			(op == 207)) {
+			(op == 207) ||
+			(op == 238)) {
 			if alTruthy(xaBeX64ChkRegP(nth(1, ins))) {
 				return errs
 			} else {
