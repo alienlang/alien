@@ -12,7 +12,7 @@ const require = createRequire(import.meta.url);
 const here = process.cwd();
 const sqlEntry = require.resolve('sql.js');
 const sqlVersion = JSON.parse(fs.readFileSync(path.join(path.dirname(sqlEntry), '../package.json'))).version;
-const RUNS = 5;
+const RUNS = 9;
 const BASE = 10000;
 const FRAMES = 1000;
 const CAP = 2 ** 20;
@@ -73,8 +73,11 @@ function verifySql(SQL, bytes, count) {
 
 // Keep the Wasm exchange allocation alive, but reacquire views after memory growth.
 function bridge(mod) {
-  let checkpointStart;
-  const e = new WebAssembly.Instance(mod, { env: { checkpoint_start: () => { checkpointStart = performance.now(); } } }).exports;
+  let checkpointStart, replayChecksum;
+  const e = new WebAssembly.Instance(mod, { env: {
+    checkpoint_start: () => { checkpointStart = performance.now(); },
+    replay_checksum: value => { replayChecksum = value; },
+  } }).exports;
   const ptr = e.alien_wasm_alloc(CAP * 2);
   assert(ptr > 0);
   const output = ptr + CAP;
@@ -90,9 +93,20 @@ function bridge(mod) {
   return {
     base: () => read(e.wal_base(output, ptrSize)),
     frame: (lsn, start, count) => read(e.wal_append(output, ptrSize, BigInt(lsn), BigInt(start), BigInt(count))),
-    replay(bytes, generation, lsn, count, checksum) {
+    query(bytes, generation, lsn, count) {
       put(bytes);
-      return Number(e.wal_replay_query(ptr, BigInt(bytes.length), BigInt(generation), BigInt(lsn), BigInt(count), BigInt(checksum)));
+      replayChecksum = undefined;
+      return Number(e.wal_replay_query(ptr, BigInt(bytes.length), BigInt(generation), BigInt(lsn), BigInt(count)));
+    },
+    verifyChecksum(want) { assert.equal(replayChecksum, BigInt(want)); },
+    replay(bytes, generation, lsn, count, checksum) {
+      const offset = this.query(bytes, generation, lsn, count);
+      this.verifyChecksum(checksum);
+      return offset;
+    },
+    reload(bytes, generation, lsn, count) {
+      put(bytes);
+      return Number(e.wal_reload(ptr, BigInt(bytes.length), BigInt(generation), BigInt(lsn), BigInt(count)));
     },
     compact(bytes) {
       put(bytes);
@@ -133,8 +147,8 @@ async function main() {
     execFileSync(path.join(here, 'build/alien'), ['--target', 'wasm32', '--caps', 'ffi', '--strict-types', '-O2',
       '--gc-size', '16777216', '--lib', '--lib-dir', 'lib', '--file', 'bench/db/bench_wasm_wal_fixture.aln', '--out-obj', wasm]);
     const mod = new WebAssembly.Module(fs.readFileSync(wasm));
-    assert.deepEqual(WebAssembly.Module.imports(mod).map(({ module, name, kind }) => ({ module, name, kind })),
-      [{ module: 'env', name: 'checkpoint_start', kind: 'function' }]);
+    assert.deepEqual(WebAssembly.Module.imports(mod).map(({ module, name, kind }) => `${module}.${name}:${kind}`).sort(),
+      ['env.checkpoint_start:function', 'env.replay_checksum:function']);
     const SQL = await require(sqlEntry)({ wasmBinary: fs.readFileSync(path.join(path.dirname(sqlEntry), 'sql-wasm.wasm')) });
     const baseline = new SQL.Database();
     baseline.run('CREATE TABLE accounts (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, balance INTEGER NOT NULL, tier INTEGER NOT NULL)');
@@ -195,28 +209,57 @@ async function main() {
       methodology: {
         storage: 'POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test.',
         commit: 'Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides.',
-        reload: 'Read and recover 1000 commits plus repair the torn tail, then verify a weighted balance query. SQLite reads its last atomically published image, opens it, and runs the same query.',
+        reload: 'Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer.',
         checkpoint: 'From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed.',
+        checkpoint_codec: 'In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer.',
+        cold_checkpoint_reload: 'Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query.',
       },
       persist_100_row_commit: commit(100),
       persist_1000_row_commit: commit(1000),
+      cold_checkpoint_reload: measure(alienFirst => {
+        const alien = bridge(mod);
+        let offset, db;
+        const times = pair(alienFirst, () => duration(() => { offset = alien.reload(base, 1, 0, BASE); }),
+          () => duration(() => { db = new SQL.Database(sqlBase); }));
+        assert.equal(offset, base.length);
+        assert.equal(alien.replay(base, 1, 0, BASE, sum(BASE)), offset);
+        try { assert.deepEqual(sqlQuery(db), [BASE, sum(BASE)]); } finally { db.close(); }
+        return { ...times, bytes: { wal_checkpoint: base.length, sqlite_export: sqlBase.length } };
+      }),
       reload_and_query: measure(alienFirst => {
         const alien = bridge(mod);
         publish(log, torn);
         publish(sqlite, sqlFinal);
         let offset, query;
         const times = pair(alienFirst, () => duration(() => {
-          offset = alien.replay(fs.readFileSync(log), 1, FRAMES, count, checksum);
-          assert(offset >= 0);
+          offset = alien.query(fs.readFileSync(log), 1, FRAMES, count);
+          if (offset < 0) throw new Error('WAL reload failed');
           repair(log, offset);
         }), () => duration(() => {
           const db = new SQL.Database(fs.readFileSync(sqlite));
           try { query = sqlQuery(db); } finally { db.close(); }
         }));
         assert.deepEqual(query, [count, checksum]);
+        alien.verifyChecksum(checksum);
         assert.equal(offset, valid.length);
         assert.deepEqual(fs.readFileSync(log), valid);
         return { ...times, bytes: { wal_with_torn_tail: torn.length, sqlite_export: sqlFinal.length } };
+      }),
+      checkpoint_codec: measure(alienFirst => {
+        const alien = bridge(mod);
+        const db = new SQL.Database(sqlFinal);
+        let checkpoint, sqlData;
+        let times;
+        try {
+          times = pair(alienFirst, () => {
+            const { data, start } = alien.compact(valid);
+            checkpoint = data;
+            return performance.now() - start;
+          }, () => duration(() => { sqlData = db.export(); }));
+        } finally { db.close(); }
+        assert.equal(alien.replay(checkpoint, 2, FRAMES, count, checksum), checkpoint.length);
+        verifySql(SQL, sqlData, count);
+        return { ...times, bytes: { wal_checkpoint: checkpoint.length, sqlite_export: sqlData.length } };
       }),
       checkpoint: measure(alienFirst => {
         const alien = bridge(mod);
