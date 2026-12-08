@@ -649,9 +649,17 @@ static void prune_idle_client(int *clients, int idx, short revents) {
     }
     if (revents & POLLIN) {
         uint8_t drain[256];
+        int chunks = 0;
         for (;;) {
             ssize_t r = recv(clients[idx], drain, sizeof(drain), MSG_DONTWAIT);
-            if (r > 0) continue;
+            if (r > 0) {
+                if (++chunks >= 64) {
+                    /* Evict a peer flooding unexpected inbound bytes on a push-only socket. */
+                    evict_client(clients, idx);
+                    break;
+                }
+                continue;
+            }
             if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 evict_client(clients, idx);
             }
