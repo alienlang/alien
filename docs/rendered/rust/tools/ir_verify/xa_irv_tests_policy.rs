@@ -3540,7 +3540,32 @@ fn xav_pol_pos_clo_cases() -> Vec<Val> {
             true,
             xav_pol_clo_cross("xfn_clop4", vec![vec![10, 7, 7], vec![5, "ne", 7101], vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]], 7101)
         ],
-        vec!["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", None, 7102)]
+        vec!["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", None, 7102)],
+        vec![
+            "clo-pos-slot-prespill-reg-guard",
+            true,
+            xav_pol_clo_fixture_args("xfn_clop6", 1, vec![vec![4, 7, 7], vec![4, 6, 7]], vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![14, 11, 7, -4],
+                vec![13, 11, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 11, 7, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![1, 7, 6],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
     ]
 }
 
@@ -3754,6 +3779,59 @@ fn xav_pol_neg_clo_cases() -> Vec<Val> {
                 vec![21]
             ]),
             "call-clobbered register passed in rcx to xfn_clon12f"
+        ],
+        vec![
+            "clo-neg-slot-prespill-reg-clobber",
+            None,
+            xav_pol_clo_fixture_args("xfn_clon16", 1, vec![vec![4, 7, 7], vec![4, 6, 7]], vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![14, 11, 7, -4],
+                vec![13, 11, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![3, 5, -16, 7],
+                vec![1, 7, 6],
+                vec![2, 11, 7, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon16f"
+        ],
+        vec![
+            "clo-neg-slot-prespill-slot-overwrite",
+            None,
+            xav_pol_clo_fixture_args("xfn_clon17", 1, vec![vec![4, 7, 7], vec![4, 6, 7]], vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![14, 11, 6, -4],
+                vec![13, 11, 6],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 11, 7, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![3, 5, -16, 6],
+                vec![1, 7, 6],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon17f"
         ]
     ]
 }

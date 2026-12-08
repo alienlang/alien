@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 26 effectful]
+// [Alien pure view (go) | 91 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -2764,6 +2764,79 @@ func xavAirMirPosGroup08() []any {
 			[]any{21},
 		),
 		xavAmirPos(
+			"air-mir-pos-r142-spill-and-guard",
+			"xfn_r142p_1",
+			1,
+			true,
+			[]any{0, "xfn_r142p_1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{3, 5, -16, 7},
+			[]any{31, 7, 7},
+			[]any{10, 7, 4},
+			[]any{5, "ne", ".Lr142x"},
+			[]any{2, 10, 5, -16},
+			[]any{2, 11, 10, 4},
+			[]any{59, 11},
+			[]any{0, ".Lr142x"},
+			[]any{142, 5, -16, 7},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r142-prespill-reg-guard",
+			"xfn_r142p_2",
+			1,
+			true,
+			[]any{0, "xfn_r142p_2"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{3, 5, -16, 7},
+			[]any{10, 6, 0},
+			[]any{5, "e", ".Lr142x"},
+			[]any{14, 11, 7, -4},
+			[]any{13, 11, 7},
+			[]any{5, "ne", ".Lr142x"},
+			[]any{1, 7, 6},
+			[]any{2, 10, 5, -16},
+			[]any{2, 11, 10, 4},
+			[]any{59, 11},
+			[]any{0, ".Lr142x"},
+			[]any{142, 5, -16, 7},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r142-guard-then-spill",
+			"xfn_r142p_3",
+			1,
+			true,
+			[]any{0, "xfn_r142p_3"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{14, 11, 7, -4},
+			[]any{13, 11, 7},
+			[]any{5, "ne", ".Lr142x"},
+			[]any{3, 5, -16, 7},
+			[]any{1, 7, 6},
+			[]any{2, 10, 5, -16},
+			[]any{2, 11, 10, 4},
+			[]any{59, 11},
+			[]any{0, ".Lr142x"},
+			[]any{142, 5, -16, 7},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
 			"air-mir-pos-w7-copy-before-guard",
 			"xfn_w7p_6",
 			0,
@@ -4873,6 +4946,20 @@ func xavAirNegExpectedGroup17() XaiStrPairList {
 	}
 }
 
+// Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness).
+// local
+func xavAirNegExpectedGroup18() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-r142-spill-and-guard-forged", "xfn_r142_1@12: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-spill-and-guard-overwrite", "xfn_r142_2@13: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-alias-clobber", "xfn_r142_3@15: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11"),
+	}
+}
+
 // Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 // case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 func xavAirNegExpected() XaiStrPairList {
@@ -4895,6 +4982,7 @@ func xavAirNegExpected() XaiStrPairList {
 			xavAirNegExpectedGroup15(),
 			xavAirNegExpectedGroup16(),
 			xavAirNegExpectedGroup17(),
+			xavAirNegExpectedGroup18(),
 		},
 		nil,
 	)
@@ -5160,7 +5248,7 @@ func xavStV2DumpErr(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 122
+	return 125
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.

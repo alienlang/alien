@@ -3577,7 +3577,7 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 	e,
 	l2b,
 	nb1,
-	func() any { if pairp(pre) { return alHead(pre) }; return nil }(),
+	func() any { if pairp(pre) { return nth(0, pre) }; return nil }(),
 )
 	if (gb >= 0) {
 		return alValues(gb, gm, -1, 0)
@@ -3588,7 +3588,7 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 	e,
 	l2b,
 	nb1,
-	func() any { if pairp(pre) { return alTail(pre) }; return nil }(),
+	func() any { if pairp(pre) { return nth(1, pre) }; return nil }(),
 )
 		zb, zm := xavZeroGuardEdge(
 	imap,
@@ -3596,7 +3596,7 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 	e,
 	l2b,
 	nb1,
-	func() any { if pairp(pre) { return alHead(pre) }; return nil }(),
+	func() any { if pairp(pre) { return nth(0, pre) }; return nil }(),
 )
 		if (ib >= 0) {
 			return alValues(ib, im, zb, zm)
@@ -3625,21 +3625,18 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 				ubLim,
 				xavAmirFallthroughCatchPtrP(imap, s, e),
 				xavAmirFallthroughMvMarkerP(imap, s, e, l2b, nb1),
-				xavAmirCloGuardInfo(
-					imap,
-					s,
-					e,
-					l2b,
-					nb1,
-					func() any {
-						pre := func() any { if (alLen(eqM) == 0) { return nil }; return alGet(eqM, b) }()
-						if pairp(pre) {
-							return alHead(pre)
-						} else {
-							return nil
-						}
-					}(),
-				),
+				func() any {
+					pre := func() any { if (alLen(eqM) == 0) { return nil }; return alGet(eqM, b) }()
+					return xavAmirCloGuardInfo(
+						imap,
+						s,
+						e,
+						l2b,
+						nb1,
+						func() any { if pairp(pre) { return nth(0, pre) }; return nil }(),
+						func() any { if pairp(pre) { return nth(2, pre) }; return map[any]any{} }(),
+					)
+				}(),
 				ubCopy,
 				nnBlk,
 				nnReg,

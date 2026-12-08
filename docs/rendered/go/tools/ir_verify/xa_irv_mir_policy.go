@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -156,6 +156,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -2867,7 +2874,22 @@ func xavAmirCfiStoreMap(ins []any, st XaiAmirSt, a int64) any {
 	case 20:
 		return xavCfmStore(m, alWrap((alAt(st, 0) - 8)), 8, xavCfiImmBits(xavI1(ins)))
 	case 3:
-		return xavCfmStore(m, xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins)), 8, xavCfiSrcBits(a, xavI3(ins)))
+		k := xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins))
+		r := xavI3(ins)
+		sb := xavCfiSrcBits(a, r)
+		gbit := func() any {
+			if (numberp(k) &&
+				(k < 0) &&
+				(alWrap((k + 8)) <= -16) &&
+				alTruthy(xavFlagPm(alAt(st, 2), 1)) &&
+				((sb & 1) == 0) &&
+				alTruthy(xavCfiHasP(alAt(st, 15), 0, r))) {
+				return 4
+			} else {
+				return 0
+			}
+		}()
+		return xavCfmStore(m, k, 8, (sb | gbit))
 	case 142:
 		return xavCfmStore(m, xavAmirCfiMemKey(st, xavI1(ins), xavI2(ins)), 8, xavCfiImmBits(xavI3(ins)))
 	case 73:
@@ -3110,15 +3132,43 @@ func xavAmirCfiCall(ins []any, st XaiAmirSt) (any, any) {
 	return ((a & (c3 ^ -1)) | (c & (res ^ -1))), ((alAt(st, 15) & 4294967295) & ((c | alWrap(alShl(c, 16))) ^ -1))
 }
 
+// Drop bit 4 (`G`) from every `cfm` word outside the live GC-scanned root window `[ea = -8*(nslots+2), -24]` across a
+// call: unscanned frame slots are not updated by a moving GC, so a closure pointer in them may be stale after a call.
+// local
+func xavCfmCallDropG(m any, framed bool, nslots int64) any {
+	if ((m == nil) || alEq(m, alSym("all"))) {
+		return m
+	} else if ((!alTruthy(framed)) || (nslots <= 0)) {
+		return xavCfmDropG(m, mapKeys(m), m)
+	} else {
+		lo := alWrap((-8 * alWrap((nslots + 2))))
+		res := alMapFold(func(acc any, k int64, v int64) any {
+			if (((v & 4) == 0) || ((k >= lo) && (k <= -24))) {
+				return acc
+			} else if (v == 4) {
+				return alDel(acc, k)
+			} else {
+				return alPut(acc, k, (v & 3))
+			}
+		}, m, m)
+		if (alLen(res) == 0) {
+			return nil
+		} else {
+			return res
+		}
+	}
+}
+
 // `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
 // allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
 // `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
-// xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+// xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it, and
+// any guarded-closure bit on an unscanned frame slot is cleared.
 func xavAmirCfiWords(ins []any, prevIns any, st XaiAmirSt, sw int64, fxp int64, nvk int64, l2b XaiStrIntMap, codeLbls XaiStrSet) (any, any, any, any) {
 	op := alHead(ins)
 	if ((op == 9) || (op == 59)) {
 		a, b := xavAmirCfiCall(ins, st)
-		return a, b, alAt(st, 16), 0
+		return a, b, xavCfmCallDropG(alAt(st, 16), xavFlagPm(alAt(st, 2), 1), alAt(st, 1)), 0
 	} else {
 		wmask := (alShr(sw, 16) & 65535)
 		a, b := func() any { if ((wmask == 0) && (!alTruthy(xavAmirCfiRegsOpP(op)))) { return alValues(alAt(st, 14), alAt(st, 15)) }; return xavAmirCfiRegs(ins, prevIns, st, fxp, nvk, (sw & 65535), wmask, l2b, codeLbls) }()
@@ -3458,12 +3508,13 @@ func xavAmirCloConstP(imap XaiInstVec, s int64, i int64, c int64) bool {
 	}
 }
 
-// Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
-// `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
-// `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
-// bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+// Closure tag guard ending block `[s, e)` (`eq0` / `slots0` the copy partition and rbp-slot equalities at its entry,
+// xav-amir-copy-eq): nil, or `(blk reg mask base disp drop eq-slots)` for the successor `blk` entered when the low 3 bits
+// matched the tag 4. Register forms `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c
+// (`reg`; `mask` the GPRs and `eq-slots` the rbp frame slots then bit-identical to it); `(2 t base disp) (31 t 7)
+// (10 t 4) (5|6 cc L)` and `(3 base disp t) (31 t 7) (10 t 4) (5|6 cc L)` test a frame word (`reg` -1); `drop` is t when
 // c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
-func xavAmirCloGuardInfo(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) any {
+func xavAmirCloGuardInfo(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any, slots0 XaiIntIntMap) any {
 	if (alWrap((e - s)) < 3) {
 		return nil
 	} else {
@@ -3538,24 +3589,120 @@ func xavAmirCloGuardInfo(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fa
 				)
 			},
 		)
-		blk := func() any { if (alTruthy(leaP) || alTruthy(andP)) { return xavAmirCloMatchBlk(i0, l2b, fallBlk) }; return -1 }()
+		stP := alAnd(
+			(!alTruthy(leaP)),
+			func() any {
+				return alAnd(
+					(!alTruthy(andP)),
+					func() any {
+						return alAnd(
+							(alHead(i1) == 10),
+							func() any {
+								return alAnd(
+									alEqual(xavI2(i1), 4),
+									func() any {
+										return alAnd(
+											(alHead(i2) == 31),
+											func() any {
+												return alAnd(
+													alEqual(xavI2(i2), 7),
+													func() any {
+														return alAnd(
+															alEqual(xavI1(i1), xavI1(i2)),
+															func() any {
+																return alAnd(
+																	(alHead(i3) == 3),
+																	func() any {
+																		return alAnd(
+																			alEqual(xavI3(i3), xavI1(i2)),
+																			func() any {
+																				return alAnd(
+																					fixnump(xavI1(i3)),
+																					func() any {
+																						return alAnd(
+																							(!(alEqual(xavI1(i3), xavI3(i3)))),
+																							func() any {
+																								return func() any {
+																									tr := xavI3(i3)
+																									return alAnd(
+																										fixnump(tr),
+																										func() any {
+																											return ((tr >= 0) && (tr < 16) && (!(tr == 4)) && (!(tr == 5)) && (!(tr == 12)) && (!(tr == 13)))
+																										},
+																									)
+																								}()
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		blk := func() any { if (alTruthy(leaP) || alTruthy(andP) || alTruthy(stP)) { return xavAmirCloMatchBlk(i0, l2b, fallBlk) }; return -1 }()
 		if (blk < 0) {
 			return nil
 		} else if (alTruthy(andP) && (alHead(i3) == 2)) {
-			return []any{blk, -1, 0, xavI2(i3), xavI3(i3), nil}
+			return []any{blk, -1, 0, xavI2(i3), xavI3(i3), nil, nil}
+		} else if alTruthy(stP) {
+			return []any{
+				blk,
+				-1,
+				0,
+				xavI1(i3),
+				xavI2(i3),
+				xavAmirCloConstP(imap, s, alWrap((e - 5)), xavI3(i3)),
+				nil,
+			}
 		} else {
 			c := xavI2(func() any { if alTruthy(leaP) { return i2 }; return i3 }())
 			lim := alWrap((e - func() any { if alTruthy(leaP) { return 3 }; return 4 }()))
-			vids := xavVidSimLoop(imap, s, alWrap((e - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
+			vids, slots1 := xavSlotEqSim(imap, s, alWrap((e - 1)), eq0, slots0)
 			v := alMapGetOr(vids, c, c)
+			gm := (xavVidMatchMaskLoop(vids, v, v, 0, 0) & 53199)
 			return []any{
 				blk,
 				c,
-				(xavVidMatchMaskLoop(vids, v, v, 0, 0) & 53199),
+				gm,
 				0,
 				0,
 				xavAmirCloConstP(imap, s, alWrap((lim - 1)), c),
+				xavSlotEqMatchList(slots1, (gm | xavBit(c))),
 			}
+		}
+	}
+}
+
+// Mark every eligible rbp frame slot in `disps` (proven bit-identical to the guarded register) with bit 4 (`G`) in `m`.
+// local
+func xavAmirMarkEqSlots(st XaiAmirSt, disps XaiIntList, m any) any {
+	if (disps == nil) {
+		return m
+	} else {
+		disp := alHead(disps)
+		if alTruthy(xavAmirCfiSlotEligP(st, 5, disp)) {
+			k := xavAmirCfiMemKey(st, 5, disp)
+			return xavAmirMarkEqSlots(
+				st,
+				alTail(disps),
+				func() any { if numberp(k) { return xavCfmPut(m, k, (xavCfmGet(m, k) | 4)) }; return m }(),
+			)
+		} else {
+			return xavAmirMarkEqSlots(st, alTail(disps), m)
 		}
 	}
 }
@@ -3582,8 +3729,8 @@ func xavAmirCfiSlotEligP(st XaiAmirSt, base int64, disp any) bool {
 }
 
 // Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
-// never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
-// eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+// never taken, otherwise a closure-eligible guarded register, its register copies, and its bit-identical eligible rbp
+// frame slots become guarded closures (G), and a guarded eligible frame word is marked guarded (memory-map bit 4).
 func xavAmirMarkCloEdges(edges XaiEdgeList, gi any, acc XaiEdgeList) XaiEdgeList {
 	if (edges == nil) {
 		return reverse(acc)
@@ -3598,10 +3745,11 @@ func xavAmirMarkCloEdges(edges XaiEdgeList, gi any, acc XaiEdgeList) XaiEdgeList
 		} else if ((c >= 0) && alTruthy(xavAmirCfiEligP(st, c))) {
 			gm := (nth(2, gi) | xavBit(c))
 			q := func() any { if ((gm & 1024) == 0) { return 0 }; return (gm & (1024 ^ 65535)) }()
+			m2 := xavAmirMarkEqSlots(st, nth(6, gi), alAt(st, 16))
 			return xavAmirMarkCloEdges(
 				alTail(edges),
 				gi,
-				alCons(alCons(alHead(ed), xavAmirStCfie(st, alAt(st, 14), (alAt(st, 15) | gm), alAt(st, 16), (alAt(st, 17) | q))), acc),
+				alCons(alCons(alHead(ed), xavAmirStCfie(st, alAt(st, 14), (alAt(st, 15) | gm), m2, (alAt(st, 17) | q))), acc),
 			)
 		} else if ((c < 0) && alTruthy(xavAmirCfiSlotEligP(st, nth(3, gi), nth(4, gi)))) {
 			k := xavAmirCfiMemKey(st, nth(3, gi), nth(4, gi))

@@ -2962,12 +2962,12 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
         } else {
             let (fx_blk, fx_mask, z_blk, z_mask) = {
     let pre = (if (eq_m.len() == 0) { None } else { eq_m.get(b) });
-    let (gb, gm) = xav_fx_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { head(pre) } else { None }));
+    let (gb, gm) = xav_fx_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(0, pre) } else { None }));
     if (gb >= 0) {
         (gb, gm, -1, 0)
     } else {
-        let (ib, im) = xav_impl_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { tail(pre) } else { None }));
-        let (zb, zm) = xav_zero_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { head(pre) } else { None }));
+        let (ib, im) = xav_impl_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(1, pre) } else { None }));
+        let (zb, zm) = xav_zero_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(0, pre) } else { None }));
         if (ib >= 0) {
             (ib, im, zb, zm)
         } else {
@@ -2999,21 +2999,18 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
                 ub_lim,
                 xav_amir_fallthrough_catch_ptr_p(imap, s, e),
                 xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, nb1),
-                xav_amir_clo_guard_info(
-                    imap,
-                    s,
-                    e,
-                    l2b,
-                    nb1,
-                    {
-                        let pre = (if (eq_m.len() == 0) { None } else { eq_m.get(b) });
-                        if pairp(pre) {
-                            head(pre)
-                        } else {
-                            None
-                        }
-                    }
-                ),
+                {
+                    let pre = (if (eq_m.len() == 0) { None } else { eq_m.get(b) });
+                    xav_amir_clo_guard_info(
+                        imap,
+                        s,
+                        e,
+                        l2b,
+                        nb1,
+                        (if pairp(pre) { nth(0, pre) } else { None }),
+                        (if pairp(pre) { nth(2, pre) } else { HashMap::new() })
+                    )
+                },
                 ub_copy,
                 nn_blk,
                 nn_reg

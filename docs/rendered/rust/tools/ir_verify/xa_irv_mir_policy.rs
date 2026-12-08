@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2950,7 +2950,20 @@ pub fn xav_amir_cfi_store_map(ins: Vec<Val>, st: XaiAmirSt, a: i64) -> Val {
             xav_cfm_store(m, al_wrap((al_at(st, 0) - 8)), 8, xav_cfi_imm_bits(xav_i1(ins)))
         }
         3 => {
-            xav_cfm_store(m, xav_amir_cfi_mem_key(st, xav_i1(ins), xav_i2(ins)), 8, xav_cfi_src_bits(a, xav_i3(ins)))
+            let k = xav_amir_cfi_mem_key(st, xav_i1(ins), xav_i2(ins));
+            let r = xav_i3(ins);
+            let sb = xav_cfi_src_bits(a, r);
+            let gbit = if (numberp(k) &&
+                    (k < 0) &&
+                    (al_wrap((k + 8)) <= -16) &&
+                    al_truthy(&(xav_flag_pm(al_at(st, 2), 1))) &&
+                    ((sb & 1) == 0) &&
+                    al_truthy(&(xav_cfi_has_p(al_at(st, 15), 0, r)))) {
+                4
+            } else {
+                0
+            };
+            xav_cfm_store(m, k, 8, (sb | gbit))
         }
         142 => {
             xav_cfm_store(m, xav_amir_cfi_mem_key(st, xav_i1(ins), xav_i2(ins)), 8, xav_cfi_imm_bits(xav_i3(ins)))
@@ -3181,15 +3194,43 @@ pub fn xav_amir_cfi_call(ins: Vec<Val>, st: XaiAmirSt) -> Val {
     (((a & (c3 ^ -1)) | (c & (res ^ -1))), ((al_at(st, 15) & 4294967295) & ((c | al_wrap((c << 16))) ^ -1)))
 }
 
+/// Drop bit 4 (`G`) from every `cfm` word outside the live GC-scanned root window `[ea = -8*(nslots+2), -24]` across a
+/// call: unscanned frame slots are not updated by a moving GC, so a closure pointer in them may be stale after a call.
+// local
+fn xav_cfm_call_drop_g(m: Val, framed: bool, nslots: i64) -> Val {
+    if (m.is_none() || al_eq(m, sym("all"))) {
+        m
+    } else if ((!al_truthy(&(framed))) || (nslots <= 0)) {
+        xav_cfm_drop_g(m, map_keys(m), m)
+    } else {
+        let lo = al_wrap((-8 * al_wrap((nslots + 2))));
+        let res = al_map_fold((|acc, k: i64, v: i64| {
+            if (((v & 4) == 0) || ((k >= lo) && (k <= -24))) {
+                acc
+            } else if (v == 4) {
+                map_del(acc, k)
+            } else {
+                map_put(acc, k, (v & 3))
+            }
+        }), m, m);
+        if (res.len() == 0) {
+            None
+        } else {
+            res
+        }
+    }
+}
+
 /// `(values cfa cfb cfm cfe)` (slots 14..17) after `ins` stepped from `st`, folded into the step's single post-state
 /// allocation (xav-amir-mk-stf): `sw` packs the GPR read (bits 0..15) and write (bits 16..31) masks of `ins`, and
 /// `fxp` / `nvk` are the post-step fixnum mask and value kinds (xav-amir-cfi-regs, xav-amir-cfi-call,
-/// xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it.
+/// xav-amir-cfi-store-map, xav-amir-cfi-env-step). A call clobbers r10, so no Q copy or WR code word survives it, and
+/// any guarded-closure bit on an unscanned frame slot is cleared.
 pub fn xav_amir_cfi_words(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, fxp: i64, nvk: i64, l2b: XaiStrIntMap, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
     if ((op == 9) || (op == 59)) {
         let (a, b) = xav_amir_cfi_call(ins, st);
-        (a, b, al_at(st, 16), 0)
+        (a, b, xav_cfm_call_drop_g(al_at(st, 16), xav_flag_pm(al_at(st, 2), 1), al_at(st, 1)), 0)
     } else {
         let wmask = ((sw >> 16) & 65535);
         let (a, b) = if ((wmask == 0) && (!al_truthy(&(xav_amir_cfi_regs_op_p(op))))) {
@@ -3527,12 +3568,13 @@ fn xav_amir_clo_const_p(imap: XaiInstVec, s: i64, i: i64, c: i64) -> bool {
     }
 }
 
-/// Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
-/// `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
-/// `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
-/// bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+/// Closure tag guard ending block `[s, e)` (`eq0` / `slots0` the copy partition and rbp-slot equalities at its entry,
+/// xav-amir-copy-eq): nil, or `(blk reg mask base disp drop eq-slots)` for the successor `blk` entered when the low 3 bits
+/// matched the tag 4. Register forms `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c
+/// (`reg`; `mask` the GPRs and `eq-slots` the rbp frame slots then bit-identical to it); `(2 t base disp) (31 t 7)
+/// (10 t 4) (5|6 cc L)` and `(3 base disp t) (31 t 7) (10 t 4) (5|6 cc L)` test a frame word (`reg` -1); `drop` is t when
 /// c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
-pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val) -> Val {
+pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val, slots0: XaiIntIntMap) -> Val {
     if (al_wrap((e - s)) < 3) {
         None
     } else {
@@ -3594,7 +3636,62 @@ pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntM
         } else {
             None
         };
-        let blk = if (al_truthy(&(lea_p)) || al_truthy(&(and_p))) {
+        let st_p = if (!al_truthy(&(lea_p))) {
+            if (!al_truthy(&(and_p))) {
+                if (head(i1) == 10) {
+                    if (xav_i2(i1) == 4) {
+                        if (head(i2) == 31) {
+                            if (xav_i2(i2) == 7) {
+                                if (xav_i1(i1) == xav_i1(i2)) {
+                                    if (head(i3) == 3) {
+                                        if (xav_i3(i3) == xav_i1(i2)) {
+                                            if al_truthy(&(fixnump(xav_i1(i3)))) {
+                                                if (!(xav_i1(i3) == xav_i3(i3))) {
+                                                    {
+                                                        let tr = xav_i3(i3);
+                                                        if al_truthy(&(fixnump(tr))) {
+                                                            (
+                                                                (tr >= 0) &&
+                                                                ((tr < 16) && ((!(tr == 4)) && ((!(tr == 5)) && ((!(tr == 12)) && (!(tr == 13))))))
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let blk = if (al_truthy(&(lea_p)) || al_truthy(&(and_p)) || al_truthy(&(st_p))) {
             xav_amir_clo_match_blk(i0, l2b, fall_blk)
         } else {
             -1
@@ -3602,20 +3699,48 @@ pub fn xav_amir_clo_guard_info(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntM
         if (blk < 0) {
             None
         } else if (al_truthy(&(and_p)) && (head(i3) == 2)) {
-            vec![blk, -1, 0, xav_i2(i3), xav_i3(i3), None]
+            vec![blk, -1, 0, xav_i2(i3), xav_i3(i3), None, None]
+        } else if al_truthy(&(st_p)) {
+            vec![
+                blk,
+                -1,
+                0,
+                xav_i1(i3),
+                xav_i2(i3),
+                xav_amir_clo_const_p(imap, s, al_wrap((e - 5)), xav_i3(i3)),
+                None
+            ]
         } else {
             let c = xav_i2((if al_truthy(&(lea_p)) { i2 } else { i3 }));
             let lim = al_wrap((e - (if al_truthy(&(lea_p)) { 3 } else { 4 })));
-            let vids = xav_vid_sim_loop(imap, s, al_wrap((e - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+            let (vids, slots1) = xav_slot_eq_sim(imap, s, al_wrap((e - 1)), eq0, slots0);
             let v = al_map_get_or(vids, c, c);
+            let gm = (xav_vid_match_mask_loop(vids, v, v, 0, 0) & 53199);
             vec![
                 blk,
                 c,
-                (xav_vid_match_mask_loop(vids, v, v, 0, 0) & 53199),
+                gm,
                 0,
                 0,
-                xav_amir_clo_const_p(imap, s, al_wrap((lim - 1)), c)
+                xav_amir_clo_const_p(imap, s, al_wrap((lim - 1)), c),
+                xav_slot_eq_match_list(slots1, (gm | xav_bit(c)))
             ]
+        }
+    }
+}
+
+/// Mark every eligible rbp frame slot in `disps` (proven bit-identical to the guarded register) with bit 4 (`G`) in `m`.
+// local
+fn xav_amir_mark_eq_slots(st: XaiAmirSt, disps: XaiIntList, m: Val) -> Val {
+    if disps.is_none() {
+        m
+    } else {
+        let disp = head(disps);
+        if al_truthy(&(xav_amir_cfi_slot_elig_p(st, 5, disp))) {
+            let k = xav_amir_cfi_mem_key(st, 5, disp);
+            xav_amir_mark_eq_slots(st, tail(disps), (if numberp(k) { xav_cfm_put(m, k, (xav_cfm_get(m, k) | 4)) } else { m }))
+        } else {
+            xav_amir_mark_eq_slots(st, tail(disps), m)
         }
     }
 }
@@ -3660,8 +3785,8 @@ fn xav_amir_cfi_slot_elig_p(st: XaiAmirSt, base: i64, disp: Val) -> bool {
 }
 
 /// Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
-/// never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
-/// eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+/// never taken, otherwise a closure-eligible guarded register, its register copies, and its bit-identical eligible rbp
+/// frame slots become guarded closures (G), and a guarded eligible frame word is marked guarded (memory-map bit 4).
 pub fn xav_amir_mark_clo_edges(edges: XaiEdgeList, gi: Val, acc: XaiEdgeList) -> XaiEdgeList {
     if edges.is_none() {
         reverse(acc)
@@ -3676,11 +3801,9 @@ pub fn xav_amir_mark_clo_edges(edges: XaiEdgeList, gi: Val, acc: XaiEdgeList) ->
         } else if ((c >= 0) && al_truthy(&(xav_amir_cfi_elig_p(st, c)))) {
             let gm = (nth(2, gi) | xav_bit(c));
             let q = (if ((gm & 1024) == 0) { 0 } else { (gm & (1024 ^ 65535)) });
+            let m2 = xav_amir_mark_eq_slots(st, nth(6, gi), al_at(st, 16));
             xav_amir_mark_clo_edges(tail(edges), gi, cons(
-                cons(
-                    head(ed),
-                    xav_amir_st_cfie(st, al_at(st, 14), (al_at(st, 15) | gm), al_at(st, 16), (al_at(st, 17) | q))
-                ),
+                cons(head(ed), xav_amir_st_cfie(st, al_at(st, 14), (al_at(st, 15) | gm), m2, (al_at(st, 17) | q))),
                 acc
             ))
         } else if ((c < 0) && al_truthy(&(xav_amir_cfi_slot_elig_p(st, nth(3, gi), nth(4, gi))))) {

@@ -102,9 +102,9 @@ def xav_amir_tg_target(imap: XaiInstVec, i: int, rem: int):
 # through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
 # `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
 # guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), across a label the scanned
-# path alone enters (xav-amir-lbl-pred-idx), or a reload of the frame slot `clo` was reloaded from
-# (xav-amir-clo-slot-scan). Anything else (no guard, no branch, another register, a call, or a label another path may
-# enter on the way) fails closed to all six (966).
+# path alone enters (xav-amir-lbl-pred-idx), or via the frame slot `clo` was reloaded from (xav-amir-clo-slot-scan).
+# Anything else (no guard, no branch, another register, a call, or a label another path may enter on the way) fails
+# closed to all six (966).
 # local
 def xav_amir_clo_arity_mask(imap: XaiInstVec, i: int, treg: int) -> int:
     return xav_amir_clo_tgt_scan(imap, i, 24, treg)
@@ -272,7 +272,7 @@ def xav_amir_clo_chk_scan(imap: XaiInstVec, i: int, rem: int, nx: int, clo: int,
             al_equal(xav_i1(ins), clo) and
             al_equal(xav_i2(ins), 5) and
             al_truthy(fixnump(xav_i3(ins)))):
-            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i3(ins))
+            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), xav_i3(ins), -1, 0)
         else:
             return 966
 
@@ -340,30 +340,65 @@ def xav_amir_may_write_slot_p(ins: list[Any], off: int) -> bool:
         )
     )
 
-# Look backward for the arity guard of the closure held in frame slot `[rbp + off]`: a guard whose arity load
-# `(2 r y 12)` follows the reload `(2 y 5 off)` of the same slot proves `K` while nothing between it and the dispatch's
-# own reload may write the slot (xav-amir-may-write-slot-p); a call or label fails closed (966).
+# Look backward for the arity guard of the closure held in frame slot `[rbp + off]` while nothing between the guard
+# or save and the dispatch's reload may write the slot (xav-amir-may-write-slot-p); a call, label or non-fallthrough
+# transfer fails closed (966). Accepts a guard on a reload `(2 y 5 off)` of the same slot (directly or with
+# intervening non-clobbering instructions), a save-then-check pattern where `(3 5 off x)` saved `x` before an arity
+# guard on `x` (tracked as pending `px`/`pk`, killed on any write to `px`, and followed back through plain `mov`
+# copies), or a guard-then-save where `(3 5 off y)` is reached with no pending guard (handing off straight-line to
+# xav-amir-clo-chk-scan on `y`).
 # local
-def xav_amir_clo_slot_scan(imap: XaiInstVec, i: int, rem: int, off: int) -> int:
-    if ((i < 3) or (rem < 0)):
+def xav_amir_clo_slot_scan(imap: XaiInstVec, i: int, rem: int, off: int, px: int, pk: int) -> int:
+    if ((i < 0) or (rem < 0) or ((px < 0) and (i < 2))):
         return 966
     else:
         ins = al_at(imap, i)
         op = head(ins)
+        w = xav_gpr_write_superset(ins)
         g = xav_amir_clo_guard_at(imap, i)
-        sl = al_at(imap, al_wrap((i - 3)))
-        if (al_num_eq(op, 0) or al_num_eq(op, 9) or al_num_eq(op, 59)):
+        if (al_num_eq(op, 0) or
+            al_num_eq(op, 9) or
+            al_num_eq(op, 59) or
+            al_truthy(xav_amir_no_fall_p(ins))):
             return 966
+        elif ((px >= 0) and
+            ((al_num_eq(op, 3) and
+                    al_equal(xav_i1(ins), 5) and
+                    al_equal(xav_i2(ins), off) and
+                    al_equal(xav_i3(ins), px)) or
+                (al_num_eq(op, 2) and
+                    al_equal(xav_i1(ins), px) and
+                    al_equal(xav_i2(ins), 5) and
+                    al_equal(xav_i3(ins), off)))):
+            return xav_amir_arity_mask(pk)
         elif (pairp(g) and
-            al_num_eq(head(sl), 2) and
-            al_equal(xav_i1(sl), head(g)) and
-            al_equal(xav_i2(sl), 5) and
-            al_equal(xav_i3(sl), off)):
-            return xav_amir_arity_mask(tail(g))
+            (not al_equal(head(g), 5)) and
+            (not al_truthy(xav_amir_may_write_slot_p(al_at(imap, al_wrap((i - 2))), off)))):
+            if ((i >= 3) and
+                al_num_eq(head(al_at(imap, al_wrap((i - 3)))), 2) and
+                al_equal(xav_i1(al_at(imap, al_wrap((i - 3)))), head(g)) and
+                al_equal(xav_i2(al_at(imap, al_wrap((i - 3)))), 5) and
+                al_equal(xav_i3(al_at(imap, al_wrap((i - 3)))), off)):
+                return xav_amir_arity_mask(tail(g))
+            else:
+                return xav_amir_clo_slot_scan(imap, al_wrap((i - 3)), al_wrap((rem - 3)), off, head(g), tail(g))
+        elif ((px < 0) and
+            al_num_eq(op, 3) and
+            al_equal(xav_i1(ins), 5) and
+            al_equal(xav_i2(ins), off) and
+            al_truthy(fixnump(xav_i3(ins))) and
+            (not al_equal(xav_i3(ins), 5))):
+            return xav_amir_clo_chk_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), 0, xav_i3(ins), -1, 0)
         elif al_truthy(xav_amir_may_write_slot_p(ins, off)):
             return 966
+        elif ((px >= 0) and
+            al_num_eq(op, 1) and
+            al_equal(xav_i1(ins), px) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            (not al_equal(xav_i2(ins), 5))):
+            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), off, xav_i2(ins), pk)
         else:
-            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), off)
+            return xav_amir_clo_slot_scan(imap, al_wrap((i - 1)), al_wrap((rem - 1)), off, (-1 if ((px >= 0) and (not al_num_eq((w & xav_bitm(px)), 0))) else px), pk)
 
 # True when block `[idx, end)` is a trap-only leaf: it touches no memory and no stack (no load, store, lea, push,
 # pop or string move) and ends in a non-returning trap transfer, so frame spills feeding only it are dead.
