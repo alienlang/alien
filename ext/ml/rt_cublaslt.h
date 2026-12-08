@@ -3073,16 +3073,9 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
     if (!hit) {
         uint64_t t0 = rt_sym_now_ns();
         const RtSlot *heur_only = rt_lt_should_tune_now(st, prepare) ? NULL : d;
-        if (!rt_lt_entry_prepare_acc(st, bufs, oldest, key, a, b, c_in, heur_only, bias, aux, aux_ld, errcode, errbuf, errsz))
-            return -1;
-        hit = oldest;
-        if (!hit->tune_done) hit->hot_calls = 1;
-        if (!prepare) {
-            lt->sym.lt_cache_misses++;
-            rt_sym_gemm_note_stall(&lt->sym, t0);
         if (!(heur_only && !prepare && (hit = rt_lt_cold_bucket_entry(st, bufs, key, a, b, d, bias)) != NULL)) {
-            if (!rt_lt_entry_prepare_ex(st, bufs, oldest, key, a, b, heur_only, bias, aux, aux_ld, errcode, errbuf,
-                                        errsz))
+            if (!rt_lt_entry_prepare_acc(st, bufs, oldest, key, a, b, c_in, heur_only, bias, aux, aux_ld, errcode,
+                                         errbuf, errsz))
                 return -1;
             hit = oldest;
             if (!hit->tune_done) hit->hot_calls = 1;
