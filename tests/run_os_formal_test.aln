@@ -35,6 +35,11 @@
 (def- alienboot-lean-modules () -> (list str)
   (list "OsBootAccessExtracted" "OsBootAccessSafety" "OsBootAccessObligations" "AlienOsBootCert"))
 
+;; HW-HAL Proven Device Access Lean 4 modules audited separately by `make verify-alienhal`
+;; (tests/run_os_dev_access_test.aln).
+(def- alienhal-lean-modules () -> (list str)
+  (list "OsDevAccessExtracted" "OsDevAccessSafety" "OsDevAccessObligations" "AlienOsDevCert"))
+
 ;; Allowed import targets inside bench/verify/os/*.lean (strict Init-only + local OS proof modules).
 (def- allowed-imports () -> (list str)
   (list "Init" "AlienOSModel" "CapProofs" "FrameProofs" "IpcProofs" "MovePageProofs"))
@@ -701,7 +706,7 @@
          (lines (s/split-lines (at res 1))))
     (if (not (fx= (at res 0) 0))
       (progn (print-err "[FAIL] cannot enumerate bench/verify/os/*.lean") nil)
-      (all-paths-covered-p lines (append (os-lean-modules) (alienfs-lean-modules) (alienboot-lean-modules))))))
+      (all-paths-covered-p lines (append (os-lean-modules) (alienfs-lean-modules) (alienboot-lean-modules) (alienhal-lean-modules))))))
 
 ;; Check that each non-blank discovered path corresponds to a registered module name.
 (def- all-paths-covered-p ((lines (list str)) (mods (list str))) -> bool !io
