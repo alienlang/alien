@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 14 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 15 fns, 0 structs | 7 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -313,6 +313,8 @@ func xalPrintHelp() any {
 	print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
 	print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
 	print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
+	print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
+	print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
 	print("  --lean <path>        Explicit lean4 binary path for --self-test")
 	print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
 	print("  --stats              Print LEAN stats line")
@@ -381,6 +383,10 @@ func xalParseArgsLoop(args XalStrlist, opts map[string]any) XalRespair {
 			return xalTakeStr(a, rest, opts, "module")
 		} else if alEqual(a, "--roots") {
 			return xalTakeStr(a, rest, opts, "roots")
+		} else if alEqual(a, "--emit-prelude") {
+			return xalParseArgsLoop(rest, alPut(opts, "emit-prelude", true))
+		} else if alEqual(a, "--import-prelude") {
+			return xalParseArgsLoop(rest, alPut(opts, "import-prelude", true))
 		} else if alEqual(a, "--lean") {
 			return xalTakeStr(a, rest, opts, "lean")
 		} else if alEqual(a, "--jobs") {
@@ -460,7 +466,12 @@ func xalRunExtractFile(opts map[string]any) int64 {
 			modName := alMapGetOr(opts, "module", "AlienExtracted")
 			outPath := alMapGetOr(opts, "out", nil)
 			wantStats := alMapGetOr(opts, "stats", nil)
-			ok, res, dcnt, lcnt := xalTranslateProgramRoots(xalT18cLeanEraseForms(alTail(pres), nil), modName, nil, roots)
+			ok, res, dcnt, lcnt := xalTranslateProgramRoots(
+	xalT18cLeanEraseForms(alTail(pres), nil),
+	modName,
+	func() any { if alTruthy(opts["import-prelude"]) { return alSym("open") }; return nil }(),
+	roots,
+)
 			if (ok == nil) {
 				return xalErr(res)
 			} else {
@@ -483,7 +494,21 @@ func xalRunExtractFile(opts map[string]any) int64 {
 	}
 }
 
-// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+// local
+// !caps: (!io !fs)
+func xalRunEmitPrelude(opts map[string]any) int64 {
+	outPath := alMapGetOr(opts, "out", nil)
+	res := xalEmitPreludeStandalone()
+	if (!(outPath == nil)) {
+		writeFile(outPath, res)
+	} else {
+		xalWriteStdout(res)
+	}
+	return 0
+}
+
+// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
 	argv := sysArgv()
@@ -504,6 +529,8 @@ func xaCliMain() any {
 				return xalPrintHelp()
 			} else if alTruthy(alGet(opts, "self-test")) {
 				return xalRunSelfTest(opts)
+			} else if alTruthy(alGet(opts, "emit-prelude")) {
+				return xalRunEmitPrelude(opts)
 			} else {
 				return xalRunExtractFile(opts)
 			}

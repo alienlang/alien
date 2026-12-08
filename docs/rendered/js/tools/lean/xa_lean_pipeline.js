@@ -1098,7 +1098,7 @@ function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, us
   const wrapfOrd = xalTopoSort(wrapf, cg);
   const cgNoself = xalBuildNoselfCgLoop(mutf, cg, new Map());
   const mutfOrd = xalTopoSort(mutf, cgNoself);
-  const sPre = (al_truthy(usePre) ? xalEmitPreludeImport(modName) : xalEmitPrelude(modName));
+  const sPre = (al_eq(usePre, sym("open")) ? xalEmitPreludeOpen(modName) : (al_truthy(usePre) ? xalEmitPreludeImport(modName) : xalEmitPrelude(modName)));
   const sTypes = xalEmitTypeDeclsLoop(tdeclsOrd, xalTenvSmap(tenv), xalTenvDmap(tenv), null);
   const nonfRes = xalEmitNonfuelDefunsLoop(nonfOrd, nf, new Map(), tenv, cg, null);
   if ((al_at(nonfRes, 0n) === null)) {

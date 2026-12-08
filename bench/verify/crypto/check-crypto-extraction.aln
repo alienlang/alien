@@ -26,7 +26,8 @@
          (r1 (sh/exec-cmd (list alien "--expand-macros" "--file" (nth 2 tgt) "--lib-dir" "lib" "--out" expanded) "")))
     (if (not (fx= (at r1 0) 0))
       (progn (print-err (cat "[FAIL] alien --expand-macros " (nth 2 tgt) ": " (at r1 1) (at r1 2))) 1)
-      (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (nth 3 tgt) "--module" name "--out" out) "")))
+      (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (nth 3 tgt) "--module" name
+                                   "--import-prelude" "--out" out) "")))
         (if (not (fx= (at r2 0) 0))
           (progn (print-err (cat "[FAIL] alien-lean " name ": " (at r2 1) (at r2 2))) 1)
           (compare-one name (nth 1 tgt) (sh/read-file-or out "") update))))))

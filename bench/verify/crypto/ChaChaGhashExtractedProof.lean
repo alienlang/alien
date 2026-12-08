@@ -19,6 +19,7 @@ set_option linter.unusedSimpArgs false
 
 namespace ChaChaGhashExtractedProof
 
+open AlienPrelude
 open ChaChaGhashExtracted
 open ChaChaGhashAesProofs (Q S16 qr invQr qrN qrN_toNat invQr_qr qr_invQr
   rounds chachaInit rfcKey rfcNonce chacha_rfc8439_2_3_2_rounds
