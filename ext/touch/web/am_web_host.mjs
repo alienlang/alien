@@ -212,7 +212,7 @@ export async function boot() {
  const host = new AlienWebHost({ wasm: mod.instance, mount: id("app"), history: win.history, tier: 2, assetUrl: (k) => meta("alien-assets") + k });
  for (const [e, f] of [["resize", () => host.viewport()], ["popstate", (ev) => host.modal.pop(ev)], ["pageshow", (ev) => ev.persisted && host.modal.resume()]]) win.addEventListener(e, f);
  host.start(new Uint8Array(bc));
- if (id("aw-dev-cfg")) { if (/[?&]dev=1(&|$)/.test(location.search)) (await import("./am_web_dev_client.mjs")).connectDevClient({ host, win }); }
+ if (id("aw-dev-cfg")) { if (/[?&]dev=1(&|$)/.test(location.search)) (await import("./am_web_dev_client.mjs")).connectDevClient({ host, win, bc }); }
  else if (sw) {
   const reg = await sw.register("./sw.js", { scope: "./" });
   sw.ready.then((r) => r.active.postMessage({ type: "ALIEN_PIN_GEN", gen: meta("alien-gen") }));

@@ -1,5 +1,7 @@
 ;;; Pure function-level Touch compiler. Sessions are immutable, so an edit can
 ;;; be rejected or branched without invalidating the last working AMBC image.
+;;; Multi-file sessions hash every module source, so an edit re-scans only the
+;;; modules whose bytes changed and reuses the shared per-def cache for them.
 
 (module touch.inc_compile
   (import touch.fe :as fe)
@@ -7,7 +9,8 @@
   (import result :as res)
   (export TopForm topform-start topform-end topform-raw topform-hash inc-split-forms
           IncSession IncResult IncOk IncErr IncStats incstats-mode incstats-recompiled-fns
-          INC-MODE-NOOP INC-MODE-FAST INC-MODE-FULL INC-MODE-SCHEMA inc-init inc-update)
+          INC-MODE-NOOP INC-MODE-FAST INC-MODE-FULL INC-MODE-SCHEMA inc-init inc-update
+          inc-join-modules inc-compile-modules inc-update-modules)
 
   ;; An edit changed no top-level form bytes.
   (def INC-MODE-NOOP () -> i64 0)
@@ -100,7 +103,15 @@
     (fn-idx i64)
     (fn-name str))
 
+  ;; One module of a multi-file session: its SHA-256 and its slice of the form cache.
+  (struct CachedMod
+    (name str)
+    (sha str)
+    (first i64)
+    (count i64))
+
   ;; Snapshot of the cold declarations, immutable pool prefixes and compiled functions.
+  ;; `mods` is empty for single-source sessions.
   (struct IncSession
     (env fe/FeEnv)
     (meta fe/MirMod)
@@ -111,7 +122,8 @@
     (ambc str)
     (ambc-sha256 str)
     (base-const-count i64)
-    (base-str-count i64))
+    (base-str-count i64)
+    (mods (pvec CachedMod)))
 
   ;; Report which path ran and how many functions were emitted on that path.
   (struct IncStats
@@ -145,7 +157,8 @@
     (sub ambc (- (len ambc) 32) (len ambc)))
 
   ;; Compile from scratch for initialization, schema changes and incompatible edits.
-  (def- compile-cold ((src str) (old-schema str)) -> IncResult
+  ;; `split` holds the reader slices of `src` in order, so module caches line up with fn slots.
+  (def- compile-cold ((src str) (split (list TopForm)) (mods (pvec CachedMod)) (old-schema str)) -> IncResult
     (match (fe/fe-compile-env src)
       ((res/Err ep) (IncErr (car ep) (cdr ep)))
       ((res/Ok em)
@@ -159,17 +172,79 @@
               (match (bc/bc-assemble mir packed fns)
                 ((bc/BcErr c m) (IncErr c m))
                 ((bc/BcOk ambc)
-                 (let* ((forms (cache-forms (inc-split-forms src) env (fe/mirmod-fns mir) 0 (pvec-empty)))
+                 (let* ((forms (cache-forms split env (fe/mirmod-fns mir) 0 (pvec-empty)))
                         (sess (make-incsession env (mod-meta mir) forms fns (bc/bc-pool-checkpoint pools)
-                                packed ambc (digest ambc) (bc/bcpools-const-count pools) (bc/bcpools-str-count pools)))
+                                packed ambc (digest ambc) (bc/bcpools-const-count pools) (bc/bcpools-str-count pools)
+                                mods))
                         (mode (if (and (not (equal old-schema ""))
                                         (not (equal old-schema (fe/mirmod-schema-hash-bytes mir))))
                                 (INC-MODE-SCHEMA) (INC-MODE-FULL))))
                    (IncOk sess ambc "" (make-incstats mode (pvec-len fns)))))))))))))
 
+  ;; Cold-compile one source file with a fresh single-file form cache.
+  (def- cold-one ((src str) (schema str)) -> IncResult
+    (compile-cold src (inc-split-forms src) (pvec-empty) schema))
+
   ;; Initialize an edit session and return its full image (no delta).
   (def inc-init ((src str)) -> IncResult
-    (compile-cold src ""))
+    (cold-one src ""))
+
+  ;; Concatenate (name . source) modules in order. The newline after each module
+  ;; ends a trailing comment, so the joined forms are exactly the per-module forms.
+  (def- join-loop ((mods (list (pair str str))) (sb !strbuf)) -> str
+    (if (null mods) (strbuf-to-str sb)
+      (join-loop (cdr mods) (strbuf-push-str! (strbuf-push-str! sb (cdr (car mods))) "\n"))))
+
+  ;; Byte size of the joined program, so the join allocates once.
+  (def- joined-size ((mods (list (pair str str))) (n i64)) -> i64
+    (if (null mods) n (joined-size (cdr mods) (+ n 1 (len (cdr (car mods)))))))
+
+  ;; The single program the cold compiler sees for an ordered module list.
+  (def inc-join-modules ((mods (list (pair str str)))) -> str
+    (join-loop mods (strbuf-new (joined-size mods 0))))
+
+  ;; Prepend forms in reverse so the planner can build one ordered list at the end.
+  (def- push-forms ((forms (list TopForm)) (acc (list TopForm))) -> (list TopForm)
+    (if (null forms) acc (push-forms (cdr forms) (cons (car forms) acc))))
+
+  ;; Split each module once, recording its hash and form range. A module that
+  ;; cannot be split leaves the form cache empty, so later edits compile cold.
+  (def- plan-mods ((mods (list (pair str str))) (pos i64) (acc (list TopForm))
+                   (out (pvec CachedMod)) (ok bool)) -> (pair (list TopForm) (pvec CachedMod))
+    (if (null mods) (cons (if ok (reverse acc) nil) out)
+      (let* ((src (cdr (car mods)))
+             (forms (inc-split-forms src))
+             (n (len forms))
+             (empty (fx= (skip-trivia src 0 (len src)) (len src))))
+        (plan-mods (cdr mods) (+ pos n) (push-forms forms acc)
+          (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) pos n))
+          (and ok (or empty (> n 0)))))))
+
+  ;; Cold-compile the joined program and seed a module-aware session.
+  (def- cold-mods ((mods (list (pair str str))) (schema str)) -> IncResult
+    (let ((plan (plan-mods mods 0 nil (pvec-empty) t)))
+      (compile-cold (inc-join-modules mods) (car plan) (cdr plan) schema)))
+
+  ;; Compile an ordered list of (name . source) modules as one app.
+  (def inc-compile-modules ((mods (list (pair str str)))) -> IncResult
+    (cold-mods mods ""))
+
+  ;; Which program a fallback must rebuild: one source, or the module list.
+  (data ColdInput
+    (ColdOne (src str))
+    (ColdMods (mods (list (pair str str)))))
+
+  ;; Rebuild from the edit's own input, keeping the cold compiler's diagnostics.
+  (def- recompile ((in ColdInput) (schema str)) -> IncResult
+    (match in
+      ((ColdOne src) (cold-one src schema))
+      ((ColdMods mods) (cold-mods mods schema))))
+
+  ;; Replace only the module hashes; a no-op edit keeps every compiled byte.
+  (def- with-mods ((s IncSession) (mods (pvec CachedMod))) -> IncSession
+    (make-incsession (incsession-env s) (incsession-meta s) (incsession-forms s) (incsession-fns s)
+      (incsession-pools s) (incsession-pool-bytes s) (incsession-ambc s) (incsession-ambc-sha256 s)
+      (incsession-base-const-count s) (incsession-base-str-count s) mods))
 
   ;; Stage the edit and keep patched slots in reverse source order until commit.
   (struct StagedEdit
@@ -275,22 +350,23 @@
         (> (bc/bcpools-str-count pools) (+ (* 2 (incsession-base-str-count sess)) 1024))))
 
   ;; Seal the new image and delta atomically, falling back if old pool baggage will not fit.
-  (def- publish ((sess IncSession) (edit StagedEdit) (src str) (schema str)) -> IncResult
+  (def- publish ((sess IncSession) (edit StagedEdit) (in ColdInput) (schema str)
+                 (mods (pvec CachedMod))) -> IncResult
     (let* ((ids (reverse (stagededit-changed edit)))
            (pools (stagededit-pools edit))
            (fns (stagededit-fns edit))
            (meta (incsession-meta sess)))
       (cond
-        ((null ids) (IncOk sess (incsession-ambc sess) "" (make-incstats (INC-MODE-NOOP) 0)))
-        ((compact? sess pools) (compile-cold src schema))
+        ((null ids) (IncOk (with-mods sess mods) (incsession-ambc sess) "" (make-incstats (INC-MODE-NOOP) 0)))
+        ((compact? sess pools) (recompile in schema))
         (t
          (let ((packed (bc/bc-pack-pools (incsession-pool-bytes sess) pools)))
            (match (bc/bc-assemble meta packed fns)
-             ((bc/BcErr _ _) (compile-cold src schema))
+             ((bc/BcErr _ _) (recompile in schema))
              ((bc/BcOk ambc)
               (let ((next (make-incsession (incsession-env sess) meta (stagededit-forms edit) fns
                             (bc/bc-pool-checkpoint pools) packed ambc (digest ambc)
-                            (incsession-base-const-count sess) (incsession-base-str-count sess))))
+                            (incsession-base-const-count sess) (incsession-base-str-count sess) mods)))
                 (IncOk next ambc (make-delta sess next ids) (make-incstats (INC-MODE-FAST) (len ids)))))))))))
 
   ;; Compile an edit against a reusable snapshot; full fallback preserves cold diagnostics.
@@ -298,7 +374,39 @@
     (let* ((old (incsession-forms sess))
            (schema (fe/mirmod-schema-hash-bytes (incsession-meta sess)))
            (initial (make-stagededit old (incsession-fns sess) (incsession-pools sess) nil)))
-      (if (fx= (pvec-len old) 0) (compile-cold new-src schema)
+      (if (fx= (pvec-len old) 0) (cold-one new-src schema)
         (match (stage-edits sess new-src 0 (len new-src) 0 (pvec-len old) initial)
-          ((res/None) (compile-cold new-src schema))
-          ((res/Some edit) (publish sess edit new-src schema)))))))
+          ((res/None) (cold-one new-src schema))
+          ((res/Some edit) (publish sess edit (ColdOne new-src) schema (pvec-empty)))))))
+
+  ;; Stage modules in order. A module whose SHA-256 is unchanged is skipped
+  ;; without splitting; a changed one is diffed form by form against its cache slice.
+  (def- stage-mods ((sess IncSession) (mods (list (pair str str))) (cached (pvec CachedMod)) (i i64)
+                    (edit StagedEdit) (acc (pvec CachedMod))) -> (res/Option (pair StagedEdit (pvec CachedMod)))
+    (if (null mods) (res/Some (cons edit acc))
+      (let* ((name (car (car mods)))
+             (src (cdr (car mods)))
+             (old (pvec-ref cached i))
+             (sha (sha256 src))
+             (first (cachedmod-first old))
+             (count (cachedmod-count old)))
+        (cond
+          ((not (equal name (cachedmod-name old))) (res/None))
+          ((equal sha (cachedmod-sha old)) (stage-mods sess (cdr mods) cached (fx+ i 1) edit (pvec-push acc old)))
+          (t
+           (match (stage-edits sess src 0 (len src) first (fx+ first count) edit)
+             ((res/None) (res/None))
+             ((res/Some e)
+              (stage-mods sess (cdr mods) cached (fx+ i 1) e (pvec-push acc (make-cachedmod name sha first count))))))))))
+
+  ;; Edit a module session. Renamed, added, removed or reordered modules, and any
+  ;; edit the per-def path cannot prove safe, rebuild cold (SCHEMA when State changed).
+  (def inc-update-modules ((sess IncSession) (mods (list (pair str str)))) -> IncResult
+    (let* ((old (incsession-forms sess))
+           (cached (incsession-mods sess))
+           (schema (fe/mirmod-schema-hash-bytes (incsession-meta sess)))
+           (initial (make-stagededit old (incsession-fns sess) (incsession-pools sess) nil)))
+      (if (or (null mods) (fx= (pvec-len old) 0) (not (fx= (pvec-len cached) (len mods)))) (cold-mods mods schema)
+        (match (stage-mods sess mods cached 0 initial (pvec-empty))
+          ((res/None) (cold-mods mods schema))
+          ((res/Some st) (publish sess (car st) (ColdMods mods) schema (cdr st))))))))
