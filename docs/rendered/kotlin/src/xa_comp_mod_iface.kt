@@ -3083,7 +3083,7 @@ fun xaLeanInstChecks(ins: Any?, va: Any?, tbl: Any?, acc: Any?): Any? {
             val a1 = xaLeanPushRegreg(17L, nth(2L, ins), nth(2L, ins), acc)
             return xaLeanPushBr(17L, nth(1L, ins), va + 7L, tbl, a1)
         }
-        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 138L, 207L -> {
+        18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 138L, 207L -> {
             return xaLeanPushRegreg(op, nth(1L, ins), nth(1L, ins), acc)
         }
         20L -> {
