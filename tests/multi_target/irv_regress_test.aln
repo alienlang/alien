@@ -690,7 +690,8 @@
       (and (irvr-file-lane (cdr srcs)) here))))
 
 ;; Programs (label . source) that must verify: a 6-argument leaf whose first `i64-ctz` result lands in r10 at -O1 and
-;; -O2 (its body then reads no register it has not written), with the clz/ctz chain kept live across the whole body.
+;; -O2 (its body then reads no register it has not written), with the clz/ctz chain kept live across the whole body;
+;; and the Wave-13 float builtins taken as 0-capture closures (each an h.clo.new of its static builtin closure).
 (def- irvr-src-cases () -> (list (pair str str))
   (list
     (cons "i64-ctz destination in r10 (bsf + cmove pair)"
@@ -698,7 +699,12 @@
                "  (let* ((v0 (i64-ctz (fx+ a4 a3))) (v1 (i64-clz (fx+ v0 2))) (v2 (i64-clz (fx+ v1 7))) (v3 (i64-ctz (fx+ a4 a3))))\n"
                "    (fx+ (fx* v3 7) (fx+ (fx* v2 9) (fx+ (fx* v1 7) (fx+ (fx* v0 6) (fx+ (fx* a5 4) (fx+ (fx* a4 4)\n"
                "      (fx+ (fx* a3 9) (fx+ (fx* a2 6) (fx+ (fx* a1 9) a0)))))))))))\n"
-               "(def main () -> i64 (f 10 37 45 43 23 18))\n"))))
+               "(def main () -> i64 (f 10 37 45 43 23 18))\n"))
+    (cons "f64-fma, f32-fma, f16-bits->f32 and f32->f16-bits as first-class closures"
+          (cat "(def app3 (f a b c) (funcall f a b c))\n(def app1 (f a) (funcall f a))\n"
+               "(def main ()\n  (let ((fs (list f64-fma f32-fma f16-bits->f32 f32->f16-bits)))\n"
+               "    (list (app3 (car fs) 2.0 3.0 1.0) (app3 (nth 1 fs) 0.1 10.0 -1.0)\n"
+               "          (app1 (nth 2 fs) 15360) (app1 (nth 3 fs) -0.0))))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
