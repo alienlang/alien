@@ -392,7 +392,8 @@
          (let ((r (sdh-scan-bare-dest line p n 0 nil nil)))
            (if (null r) nil (vec (sub line p (at r 0)) (at r 1))))))))
 
-  ;; Scans line[i..n) tracking multiline backtick and '[' states and collecting all [GARBLED-LINK] errors on the line.
+  ;; Scans line[i..n) tracking multiline backtick and '[' states and collecting all [GARBLED-LINK] errors on the line;
+  ;; the destination and title of a real link are skipped, not scanned.
   (def- sdh-garbled-links-loop ((doc-rel str) (ln i64) (line str) (i i64) (n i64)
                                 (open-bt i64) (depth i64) (errs-rev (list str))) -> (vec any)
     (cond
@@ -423,7 +424,12 @@
            ((fx= b 93)
             (cond
               ((fx> depth 0)
-               (sdh-garbled-links-loop doc-rel ln line (fx+ i 1) n 0 (fx- depth 1) errs-rev))
+               ;; A matched ']' opens a real link when '(' follows: skip its destination and title, which may
+               ;; themselves contain '](' (a quoted title, or a ']' inside a bare URL).
+               (let ((dest (if (and (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 40))
+                             (sdh-parse-garbled-tail line (fx+ i 2) n)
+                             nil)))
+                 (sdh-garbled-links-loop doc-rel ln line (if (null dest) (fx+ i 1) (at dest 1)) n 0 (fx- depth 1) errs-rev)))
               ((and (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 40))
                (let ((gt (sdh-parse-garbled-tail line (fx+ i 2) n)))
                  (if (null gt)

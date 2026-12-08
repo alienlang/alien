@@ -1068,7 +1068,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **320** public Lean 4.36.0 `0 sorry` theorems (`28` extracted from `verify_sec.aln` + `292` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **527** security assertions
+  - **543** security assertions
   - **5.0M** fuzz trials
   - **42-page** offline corpus
   - **16** E2E gates
