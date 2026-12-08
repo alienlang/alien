@@ -44544,34 +44544,47 @@
                       (xa-air-rt-emit1 "aa_" "i64" "l.and" (list (car (car bits)) (list 'imm-i 7)) (cdr bits))))))
         (xa-air-rt-s-guarded (cons (list "l.ne" (car (car low)) (list 'imm-i 0)) bchecks) (cdr low))))))
 
+;; `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+;; index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+;; immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+(def xa-air-rt-s-atomic-addr (ptr idx st)
+  (if (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) 8) 0))
+    (cons (cons ptr idx) st)
+    (let ((r (xa-air-rt-emit1 "pa_" "ptr" "l.ptr.add" (list ptr idx) st)))
+      (cons (cons (car (car r)) (list 'imm-i 0)) (cdr r)))))
+
 ;; Issues a checked 64-bit acquire atomic load from a byte slice.
 (def xa-air-rt-s-atomic-load (extra vals st)
-  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals)))
-         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st)))
+  (let* ((idx (car (nth 3 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
     (xa-air-rt-emit1-attrs "la_" "i64" "l.load.acq"
-      (list (list 'imm-type "i64") ptr idx) (list (list "ord" "acq")) st1)))
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad))) (list (list "ord" "acq")) (cdr ad))))
 
 ;; Issues a checked 64-bit release atomic store to a mutable byte slice.
 (def xa-air-rt-s-atomic-store (extra vals st)
-  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals))) (val (car (nth 4 vals)))
-         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st)))
+  (let* ((idx (car (nth 3 vals))) (val (car (nth 4 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
     (xa-air-rt-emit0-attrs "l.store.rel"
-      (list (list 'imm-type "i64") ptr idx val) (list (list "ord" "rel")) st1)))
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad)) val) (list (list "ord" "rel")) (cdr ad))))
 
 ;; Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
 (def xa-air-rt-s-atomic-cas (extra vals st)
-  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals)))
+  (let* ((idx (car (nth 3 vals)))
          (exp (car (nth 4 vals))) (des (car (nth 5 vals)))
-         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
     (xa-air-rt-emit1-attrs "ac_" "i64" "l.cas"
-      (list (list 'imm-type "i64") ptr idx exp des) (list (list "ord" "sc")) st1)))
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad)) exp des) (list (list "ord" "sc")) (cdr ad))))
 
 ;; Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
 (def xa-air-rt-s-atomic-xadd (extra vals st)
-  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals))) (delta (car (nth 4 vals)))
-         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st)))
+  (let* ((idx (car (nth 3 vals))) (delta (car (nth 4 vals)))
+         (st1 (xa-air-rt-s-atomic-checked extra (car (nth 1 vals)) (car (nth 2 vals)) idx st))
+         (ad (xa-air-rt-s-atomic-addr (car (nth 0 vals)) idx st1)))
     (xa-air-rt-emit1-attrs "ax_" "i64" "l.xadd"
-      (list (list 'imm-type "i64") ptr idx delta) (list (list "ord" "sc")) st1)))
+      (list (list 'imm-type "i64") (car (car ad)) (cdr (car ad)) delta) (list (list "ord" "sc")) (cdr ad))))
 
 ;; Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 (def xa-air-rt-s-call-leaf (callee vals st)
