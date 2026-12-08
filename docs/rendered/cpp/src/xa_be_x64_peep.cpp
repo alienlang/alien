@@ -6849,6 +6849,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (op == int64_t{64}) ||
     (op == int64_t{65}) ||
     (op == int64_t{66}) ||
+    (op == int64_t{238}) ||
     (op == int64_t{67}) ||
     (op == int64_t{70}) ||
     (op == int64_t{137}) ||

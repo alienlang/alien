@@ -945,7 +945,8 @@
               (t155 (run-a64-w13h t154 acr-comp alien-cli qemu verbose))
               (t156 (run-a64-w14a t155 acr-comp alien-cli qemu verbose))
               (t157 (run-a64-t68 t156 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t157 acr-comp alien-cli qemu verbose)))
+              (t158 (run-a64-t69 t157 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t158 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1040,6 +1041,17 @@
                  (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
       (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
     (record-skip tly "t68_acr_keepalive_nursery_pid_alive [aarch64]: build/alien CLI not found")))
+
+;; Run medium-strbuf nursery jump and GC scan-loop parity on AArch64: O1 W=4, O2 W=1 tc-cache=0, and O2 W=4 GC64K.
+(def- run-a64-t69 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t69_acr_medium_strbuf_nursery")
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4"))
+           (c1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "-O2")
+                 (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
+      (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "4" 240 verbose
+        (list "-O2" "--gc-size" "65536") nil " W=4 GC64K"))
+    (record-skip tly "t69_acr_medium_strbuf_nursery [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

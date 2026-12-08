@@ -162,8 +162,10 @@
     0))
 
 ;; Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+;; The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+;; owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
 ;; Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
-(def xa-be-wasm-mem-plan (image-pages wasi mc)
+(def xa-be-wasm-mem-plan (image-pages wasi imports mc)
   (let* ((raw-max (xa-be-wasm-o mc "max-pages"))
          (max-pages (if (numberp raw-max) raw-max (xa-be-wasm-max-pages)))
          (_mchk (if (or (fx< max-pages 1) (fx> max-pages 65536))
@@ -171,6 +173,9 @@
          (imp-mem (not (null (xa-be-wasm-o mc "import-memory"))))
          (_ichk (if (and imp-mem wasi)
                   (error "xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)") t))
+         (_cchk (if (and imp-mem (xa-be-wasm-env-import-p imports "memory"))
+                  (error (cat "xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol "
+                              "\"memory\" also imports env.memory (rename the extern-c symbol)")) t))
          (raw-min (xa-be-wasm-o mc "min-pages"))
          (min-pages
            (cond
@@ -179,8 +184,27 @@
              (t 128)))
          (_nchk (if (or (fx< min-pages 1) (fx> min-pages max-pages))
                   (error (cat "xa-be-wasm: min-pages (" (str min-pages) ") exceeds max-pages (" (str max-pages) ")")) t))
-         (init-pages (if (fx> image-pages min-pages) image-pages min-pages)))
-    (if (fx>= image-pages max-pages)
-      (error (cat "xa-be-wasm: static image (" (str image-pages) " pages) meets or exceeds wasm32 memory maximum ("
-                  (str max-pages) " pages)"))
-      (list init-pages max-pages imp-mem))))
+         (init-pages (if (fx> image-pages min-pages) image-pages min-pages))
+         (need-pages (fx+ image-pages (xa-be-wasm-init-heap-pages mc))))
+    (cond
+      ((fx>= image-pages max-pages)
+       (error (cat "xa-be-wasm: static image (" (str image-pages) " pages) meets or exceeds wasm32 memory maximum ("
+                   (str max-pages) " pages)")))
+      ((fx> need-pages max-pages)
+       (error (cat "xa-be-wasm: wasm32 memory maximum (" (str max-pages) " pages) cannot hold the static image ("
+                   (str image-pages) " pages) plus the runtime startup heap; it needs at least " (str need-pages)
+                   " pages")))
+      (t (list init-pages max-pages imp-mem)))))
+
+;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+;; nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+(def xa-be-wasm-init-heap-pages (mc)
+  (let ((nb (xa-be-wasm-mg mc "nursery")))
+    (/ (fx+ (fx+ (if (numberp nb) nb 4194304) 135168) 65535) 65536)))
+
+;; True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
+(def xa-be-wasm-env-import-p (imps field)
+  (cond
+    ((null imps) nil)
+    ((and (equal (nth 0 (car imps)) "env") (equal (nth 1 (car imps)) field)) t)
+    (t (xa-be-wasm-env-import-p (cdr imps) field))))

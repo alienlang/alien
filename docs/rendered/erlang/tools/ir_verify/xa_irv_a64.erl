@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 151 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
+-export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/5, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
 %% Return true when `x` is a fixnum integer (not a float or BigInt).
 % local
@@ -178,7 +178,7 @@ xav_a64_chk_inst_g1(Ins, FnName, Idx, Op) ->
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid stlxr operand")
         end;
-        AlCase_4 when AlCase_4 =:= 'add-r'; AlCase_4 =:= 'adds-r'; AlCase_4 =:= 'sub-r'; AlCase_4 =:= 'subs-r'; AlCase_4 =:= 'add-ext'; AlCase_4 =:= 'sub-ext'; AlCase_4 =:= 'and-r'; AlCase_4 =:= 'bic-r'; AlCase_4 =:= 'orr-r'; AlCase_4 =:= 'eor-r'; AlCase_4 =:= 'orn-r'; AlCase_4 =:= mul; AlCase_4 =:= smulh; AlCase_4 =:= umulh; AlCase_4 =:= sdiv; AlCase_4 =:= udiv; AlCase_4 =:= lslv; AlCase_4 =:= lsrv; AlCase_4 =:= asrv; AlCase_4 =:= rorv; AlCase_4 =:= rorv32; AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s'; AlCase_4 =:= crc32cb; AlCase_4 =:= crc32ch; AlCase_4 =:= crc32cw; AlCase_4 =:= crc32cx; AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su1'; AlCase_4 =:= 'v-smull-h8'; AlCase_4 =:= 'v-smull2-h8'; AlCase_4 =:= 'v-smull-s4'; AlCase_4 =:= 'v-smull2-s4'; AlCase_4 =:= 'v-addp-s4'; AlCase_4 =:= 'casal-x'; AlCase_4 =:= 'casal-w'; AlCase_4 =:= 'casal-h'; AlCase_4 =:= 'casal-b'; AlCase_4 =:= 'ldaddal-x'; AlCase_4 =:= 'ldaddal-w'; AlCase_4 =:= 'ldaddal-h'; AlCase_4 =:= 'ldaddal-b'; AlCase_4 =:= 'swpal-x'; AlCase_4 =:= 'swpal-w'; AlCase_4 =:= 'swpal-h'; AlCase_4 =:= 'swpal-b'; AlCase_4 =:= 'ldsetal-x'; AlCase_4 =:= 'ldsetal-w'; AlCase_4 =:= 'ldclral-x'; AlCase_4 =:= 'ldclral-w' -> case ((N =:= 4) andalso
+        AlCase_4 when AlCase_4 =:= 'add-r'; AlCase_4 =:= 'adds-r'; AlCase_4 =:= 'sub-r'; AlCase_4 =:= 'subs-r'; AlCase_4 =:= 'add-ext'; AlCase_4 =:= 'sub-ext'; AlCase_4 =:= 'and-r'; AlCase_4 =:= 'bic-r'; AlCase_4 =:= 'orr-r'; AlCase_4 =:= 'eor-r'; AlCase_4 =:= 'orn-r'; AlCase_4 =:= mul; AlCase_4 =:= smulh; AlCase_4 =:= umulh; AlCase_4 =:= sdiv; AlCase_4 =:= udiv; AlCase_4 =:= udiv32; AlCase_4 =:= lslv; AlCase_4 =:= lsrv; AlCase_4 =:= asrv; AlCase_4 =:= rorv; AlCase_4 =:= rorv32; AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s'; AlCase_4 =:= crc32cb; AlCase_4 =:= crc32ch; AlCase_4 =:= crc32cw; AlCase_4 =:= crc32cx; AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su1'; AlCase_4 =:= 'v-smull-h8'; AlCase_4 =:= 'v-smull2-h8'; AlCase_4 =:= 'v-smull-s4'; AlCase_4 =:= 'v-smull2-s4'; AlCase_4 =:= 'v-addp-s4'; AlCase_4 =:= 'casal-x'; AlCase_4 =:= 'casal-w'; AlCase_4 =:= 'casal-h'; AlCase_4 =:= 'casal-b'; AlCase_4 =:= 'ldaddal-x'; AlCase_4 =:= 'ldaddal-w'; AlCase_4 =:= 'ldaddal-h'; AlCase_4 =:= 'ldaddal-b'; AlCase_4 =:= 'swpal-x'; AlCase_4 =:= 'swpal-w'; AlCase_4 =:= 'swpal-h'; AlCase_4 =:= 'swpal-b'; AlCase_4 =:= 'ldsetal-x'; AlCase_4 =:= 'ldsetal-w'; AlCase_4 =:= 'ldclral-x'; AlCase_4 =:= 'ldclral-w' -> case ((N =:= 4) andalso
             al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
             al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
             al_truthy(xav_a64_reg31_p(xav_i3(Ins)))) of
@@ -530,12 +530,12 @@ xav_a64_chk_inst_g2(Ins, FnName, Idx, Op, N) ->
     end.
 
 %% Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-% -spec xav_a64_check_inst_op(any(), string(), integer(), boolean()) -> string().
-xav_a64_check_inst_op(Ins, FnName, Idx, PrevTrapBl) ->
+% -spec xav_a64_check_inst_op(any(), string(), integer(), boolean(), boolean()) -> string().
+xav_a64_check_inst_op(Ins, FnName, Idx, PrevTrapBl, StrictP) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": non-list AArch64 instruction");
         false -> case al_truthy(xav_a64_d4a_priv_op_p(al_car(Ins))) of
-            true -> xav_a64_chk_d4a_op(Ins, FnName, Idx);
+            true -> xav_a64_chk_d4a_op(Ins, FnName, Idx, StrictP);
             false -> case al_truthy(xav_a64_priv_op_p(al_car(Ins))) of
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden privileged/system instruction: " ++ al_str(al_car(Ins)));
                 false -> case ((al_car(Ins) =:= brk) andalso (not al_truthy(PrevTrapBl))) of
@@ -877,7 +877,7 @@ xav_a64_gpr_val_read_mask(Ins) ->
         'cmp-sp' -> (xav_a64_reg_bit(xav_i1(Ins), true) bor xav_a64_reg_bit(xav_i2(Ins), nil));
         AlCase_9 when AlCase_9 =:= 'mvn-r'; AlCase_9 =:= 'neg-r'; AlCase_9 =:= clz; AlCase_9 =:= rbit; AlCase_9 =:= rev; AlCase_9 =:= rev32; AlCase_9 =:= 'fmov-dx'; AlCase_9 =:= 'fmov-sx'; AlCase_9 =:= 'scvtf-dx'; AlCase_9 =:= 'ror-i32'; AlCase_9 =:= 'ror-i64'; AlCase_9 =:= 'and-bm'; AlCase_9 =:= 'orr-bm'; AlCase_9 =:= 'eor-bm'; AlCase_9 =:= 'and-bm0'; AlCase_9 =:= 'orr-bm0'; AlCase_9 =:= 'eor-bm0'; AlCase_9 =:= ubfm; AlCase_9 =:= sbfm -> xav_a64_reg_bit(xav_i2(Ins), nil);
         'v-dup-gpr' -> xav_a64_reg_bit(xav_i3(Ins), nil);
-        AlCase_10 when AlCase_10 =:= 'add-r'; AlCase_10 =:= 'adds-r'; AlCase_10 =:= 'sub-r'; AlCase_10 =:= 'subs-r'; AlCase_10 =:= 'add-r-lsl'; AlCase_10 =:= 'add-r-lsr'; AlCase_10 =:= 'add-r-asr'; AlCase_10 =:= 'sub-r-lsl'; AlCase_10 =:= 'sub-r-lsr'; AlCase_10 =:= 'sub-r-asr'; AlCase_10 =:= 'and-r'; AlCase_10 =:= 'bic-r'; AlCase_10 =:= 'orr-r'; AlCase_10 =:= 'eor-r'; AlCase_10 =:= 'orn-r'; AlCase_10 =:= 'and-r-lsl'; AlCase_10 =:= 'and-r-lsr'; AlCase_10 =:= 'and-r-asr'; AlCase_10 =:= 'orr-r-lsl'; AlCase_10 =:= 'orr-r-lsr'; AlCase_10 =:= 'orr-r-asr'; AlCase_10 =:= 'eor-r-lsl'; AlCase_10 =:= 'eor-r-lsr'; AlCase_10 =:= 'eor-r-asr'; AlCase_10 =:= mul; AlCase_10 =:= smulh; AlCase_10 =:= umulh; AlCase_10 =:= sdiv; AlCase_10 =:= udiv; AlCase_10 =:= lslv; AlCase_10 =:= lsrv; AlCase_10 =:= asrv; AlCase_10 =:= rorv; AlCase_10 =:= rorv32; AlCase_10 =:= crc32cb; AlCase_10 =:= crc32ch; AlCase_10 =:= crc32cw; AlCase_10 =:= crc32cx; AlCase_10 =:= csel; AlCase_10 =:= csinc; AlCase_10 =:= csinv; AlCase_10 =:= csneg -> (xav_a64_reg_bit(xav_i2(Ins), nil) bor xav_a64_reg_bit(xav_i3(Ins), nil));
+        AlCase_10 when AlCase_10 =:= 'add-r'; AlCase_10 =:= 'adds-r'; AlCase_10 =:= 'sub-r'; AlCase_10 =:= 'subs-r'; AlCase_10 =:= 'add-r-lsl'; AlCase_10 =:= 'add-r-lsr'; AlCase_10 =:= 'add-r-asr'; AlCase_10 =:= 'sub-r-lsl'; AlCase_10 =:= 'sub-r-lsr'; AlCase_10 =:= 'sub-r-asr'; AlCase_10 =:= 'and-r'; AlCase_10 =:= 'bic-r'; AlCase_10 =:= 'orr-r'; AlCase_10 =:= 'eor-r'; AlCase_10 =:= 'orn-r'; AlCase_10 =:= 'and-r-lsl'; AlCase_10 =:= 'and-r-lsr'; AlCase_10 =:= 'and-r-asr'; AlCase_10 =:= 'orr-r-lsl'; AlCase_10 =:= 'orr-r-lsr'; AlCase_10 =:= 'orr-r-asr'; AlCase_10 =:= 'eor-r-lsl'; AlCase_10 =:= 'eor-r-lsr'; AlCase_10 =:= 'eor-r-asr'; AlCase_10 =:= mul; AlCase_10 =:= smulh; AlCase_10 =:= umulh; AlCase_10 =:= sdiv; AlCase_10 =:= udiv; AlCase_10 =:= udiv32; AlCase_10 =:= lslv; AlCase_10 =:= lsrv; AlCase_10 =:= asrv; AlCase_10 =:= rorv; AlCase_10 =:= rorv32; AlCase_10 =:= crc32cb; AlCase_10 =:= crc32ch; AlCase_10 =:= crc32cw; AlCase_10 =:= crc32cx; AlCase_10 =:= csel; AlCase_10 =:= csinc; AlCase_10 =:= csinv; AlCase_10 =:= csneg -> (xav_a64_reg_bit(xav_i2(Ins), nil) bor xav_a64_reg_bit(xav_i3(Ins), nil));
         AlCase_11 when AlCase_11 =:= madd; AlCase_11 =:= msub -> (xav_a64_reg_bit(xav_i2(Ins), nil) bor (xav_a64_reg_bit(xav_i3(Ins), nil) bor xav_a64_reg_bit(xav_i4(Ins), nil)));
         AlCase_12 when AlCase_12 =:= 'cmp-r'; AlCase_12 =:= 'cmp-r-asr63'; AlCase_12 =:= 'cmp-r-lsl'; AlCase_12 =:= 'cmp-r-lsr'; AlCase_12 =:= 'cmp-r-asr'; AlCase_12 =:= 'tst-r'; AlCase_12 =:= 'tst-r-lsl'; AlCase_12 =:= 'tst-r-lsr'; AlCase_12 =:= 'tst-r-asr' -> (xav_a64_reg_bit(xav_i1(Ins), nil) bor xav_a64_reg_bit(xav_i2(Ins), nil));
         AlCase_13 when AlCase_13 =:= 'ccmp-i'; AlCase_13 =:= 'tst-bm'; AlCase_13 =:= 'tst-bm0'; AlCase_13 =:= cbz; AlCase_13 =:= cbnz; AlCase_13 =:= tbz; AlCase_13 =:= tbnz; AlCase_13 =:= br; AlCase_13 =:= blr; AlCase_13 =:= 'adr-str-x'; AlCase_13 =:= 'str-w'; AlCase_13 =:= 'str-h'; AlCase_13 =:= 'str-b'; AlCase_13 =:= 'stur-w'; AlCase_13 =:= 'stur-h'; AlCase_13 =:= 'stur-b'; AlCase_13 =:= 'stlr-x'; AlCase_13 =:= 'stlr-w'; AlCase_13 =:= 'stlr-h'; AlCase_13 =:= 'stlr-b'; AlCase_13 =:= 'str-rx'; AlCase_13 =:= 'str-rw'; AlCase_13 =:= 'str-rh'; AlCase_13 =:= 'str-rb' -> xav_a64_reg_bit(xav_i1(Ins), nil);
@@ -4005,15 +4005,15 @@ xav_a64_index_loop(Insts, Idx, CurS, Nb, PrevTerm, BlksRev, L2b, Llbls) ->
             )
     end.
 
-%% Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels).
+%% Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
 % local
-% -spec xav_a64_precheck_loop(list(), integer(), integer(), boolean(), string()) -> string().
-xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName) ->
+% -spec xav_a64_precheck_loop(list(), integer(), integer(), boolean(), string(), boolean()) -> string().
+xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName, StrictP) ->
     case (I >= N) of
         true -> "";
         false ->
             Ins = al_at(Imap, I),
-            E = xav_a64_check_inst_op(Ins, FnName, I, PrevTrapBl),
+            E = xav_a64_check_inst_op(Ins, FnName, I, PrevTrapBl, StrictP),
             case (not (E =:= "")) of
                 true -> E;
                 false ->
@@ -4022,7 +4022,7 @@ xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName) ->
                             case (al_car(Ins) =:= bl) of true -> xav_a64_trap_lbl_p(xav_i1(Ins)); false -> nil end;
                         false -> nil
                     end,
-                    xav_a64_precheck_loop(Imap, al_wrap((I + 1)), N, IsTrapBl, FnName)
+                    xav_a64_precheck_loop(Imap, al_wrap((I + 1)), N, IsTrapBl, FnName, StrictP)
             end
     end.
 
@@ -4963,7 +4963,7 @@ xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, Cfg, Lmod) ->
                         false ->
                             Pe = case (is_list(Cfg) andalso Cfg =/= []) of
                                 true -> "";
-                                false -> xav_a64_precheck_loop(Imap, 0, N, nil, FnName)
+                                false -> xav_a64_precheck_loop(Imap, 0, N, nil, FnName, StrictP)
                             end,
                             case (not (Pe =:= "")) of
                                 true -> {values, nil, Pe, 0};
@@ -5101,7 +5101,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                     case (not (Dup =:= nil orelse Dup =:= [])) of
                                         true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
                                         false ->
-                                            {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(MirFns, xav_a64_collect_entries(MirFns, #{})),
+                                            {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(MirFns, xav_a64_collect_entries(MirFns, #{}), StrictP),
                                             Entries = case (al_len(Added) =:= 0) of
                                                 true -> Env1;
                                                 false -> xav_a64_env_fix_rounds(Cfgs, Env1, Added, 63)
