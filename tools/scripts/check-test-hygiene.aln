@@ -118,7 +118,7 @@
            (child-abs (sh/path-join abs-dir e))
            (child-rel (cat rel-prefix "/" e)))
       (cond
-        ((s/starts-with e ".") (walk-all-entries abs-dir rel-prefix (cdr entries) acc))
+        ((or (equal e ".") (equal e "..")) (walk-all-entries abs-dir rel-prefix (cdr entries) acc))
         ((sh/dir-p child-abs)
          (walk-all-entries abs-dir rel-prefix (cdr entries) (walk-all-entries child-abs child-rel (sys-readdir child-abs) acc)))
         (t (walk-all-entries abs-dir rel-prefix (cdr entries) (cons child-rel acc)))))))
@@ -169,16 +169,158 @@
 (def- mlm-firsts ((rows (list (list str)))) -> (list str)
   (if (null rows) nil (cons (car (car rows)) (mlm-firsts (cdr rows)))))
 
-;; Count the registry ids the runner does not implement (each must appear as a quoted literal in it).
-(def- mlm-unwired ((ids (list str)) (runner str)) -> i64 !io
+;; The double-quoted strings of `text` from `pos` on, in order (the scanned sources hold no escaped quotes).
+(def- mlm-quoted ((text str) (pos i64) (acc (list str))) -> (list str)
+  (let ((q1 (string-find text "\"" pos)))
+    (if (fx< q1 0)
+      (reverse acc)
+      (let ((q2 (string-find text "\"" (fx+ q1 1))))
+        (if (fx< q2 0) (reverse acc) (mlm-quoted text (fx+ q2 1) (cons (sub text (fx+ q1 1) q2) acc)))))))
+
+;; The quoted strings of one top-level definition: from `head` to the next blank line (nil when absent).
+(def- mlm-def-strings ((text str) (head str)) -> (list str)
+  (let ((at (string-find text head 0)))
+    (if (fx< at 0)
+      nil
+      (let* ((end (string-find text "\n\n" at))
+             (body (sub text at (if (fx< end 0) (len text) end))))
+        (mlm-quoted body 0 nil)))))
+
+;; The (suite . script) pairs of the runner's suite-script definition.
+(def- mlm-script-pairs ((xs (list str))) -> (list (pair str str))
+  (if (or (null xs) (null (cdr xs))) nil (cons (cons (car xs) (car (cdr xs))) (mlm-script-pairs (cdr (cdr xs))))))
+
+;; Keep the strings that name files of this program's test and library trees.
+(def- mlm-tree-paths ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((or (s/starts-with (car xs) "tests/ml_mobile/") (s/starts-with (car xs) "lib/ml_mobile/"))
+     (cons (car xs) (mlm-tree-paths (cdr xs))))
+    (t (mlm-tree-paths (cdr xs)))))
+
+;; The lib/ml_mobile paths of the `(import ml_mobile.X` forms in text from `pos` on.
+(def- mlm-imports ((text str) (pos i64) (acc (list str))) -> (list str)
+  (let ((at (string-find text "(import ml_mobile." pos)))
+    (if (fx< at 0)
+      acc
+      (let* ((start (fx+ at (len "(import ml_mobile.")))
+             (sp (string-find text " " start)))
+        (if (fx< sp 0) acc (mlm-imports text sp (cons (cat "lib/ml_mobile/" (sub text start sp) ".aln") acc)))))))
+
+;; The tests/ml_mobile headers that the given C files include with quotes.
+(def- mlm-headers ((root str) (cs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond
+    ((null cs) acc)
+    ((and (s/ends-with (car cs) ".c") (sh/file-p (sh/path-join root (car cs))))
+     (mlm-headers root (cdr cs) (append (mlm-existing root (mlm-includes (read-file (sh/path-join root (car cs))) 0 nil)) acc)))
+    (t (mlm-headers root (cdr cs) acc))))
+
+;; The paths that exist under root (includes found through -I elsewhere are not this tree's files).
+(def- mlm-existing ((root str) (ps (list str))) -> (list str) !fs-ro
+  (cond
+    ((null ps) nil)
+    ((sh/file-p (sh/path-join root (car ps))) (cons (car ps) (mlm-existing root (cdr ps))))
+    (t (mlm-existing root (cdr ps)))))
+
+;; The quoted #include targets of one C source, as tests/ml_mobile/ paths.
+(def- mlm-includes ((text str) (pos i64) (acc (list str))) -> (list str)
+  (let ((at (string-find text "#include \"" pos)))
+    (if (fx< at 0)
+      acc
+      (let* ((start (fx+ at 10))
+             (q (string-find text "\"" start)))
+        (if (fx< q 0) acc (mlm-includes text q (cons (cat "tests/ml_mobile/" (sub text start q)) acc)))))))
+
+;; Every file a script suite uses: its own path, the tree paths it quotes, the modules it imports and the
+;; headers its C inputs include.
+(def- mlm-suite-inputs ((root str) (script str)) -> (list str) !fs-ro
+  (let* ((text (read-file (sh/path-join root script)))
+         (quoted (mlm-tree-paths (mlm-quoted text 0 nil))))
+    (cons script (append quoted (append (mlm-imports text 0 nil) (mlm-headers root quoted nil))))))
+
+;; Count the strings of `xs` absent from the list `ys`, printing each with `label`.
+(def- mlm-missing-list ((xs (list str)) (ys (list str)) (label str)) -> i64 !io
+  (cond
+    ((null xs) 0)
+    ((mlm-member (car xs) ys) (mlm-missing-list (cdr xs) ys label))
+    (t (fx+ (mlm-fail (cat label (car xs))) (mlm-missing-list (cdr xs) ys label)))))
+
+;; True when x is one of ys.
+(def- mlm-member ((x str) (ys (list str))) -> bool
+  (cond ((null ys) nil) ((equal x (car ys)) t) (t (mlm-member x (cdr ys)))))
+
+;; Whether file `path` may carry suite `id`: script suites must use it; pure takes lib modules, fmt .aln
+;; files, size sources, and manifest only the manifest and the runner.
+(def- mlm-id-fits ((root str) (path str) (id str) (scripts (list (pair str str)))) -> bool !fs-ro
+  (let ((sc (mlm-lookup id scripts)))
+    (cond
+      ((not (null sc)) (mlm-member path (mlm-suite-inputs root sc)))
+      ((equal id "pure") (and (s/starts-with path "lib/ml_mobile/") (s/ends-with path ".aln")))
+      ((equal id "fmt") (s/ends-with path ".aln"))
+      ((equal id "size") (or (s/ends-with path ".aln") (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
+      ((equal id "manifest") (or (equal path "tests/ml_mobile/manifest.txt") (equal path "tests/ml_mobile/run_ml_mobile_tests.aln")))
+      (t nil))))
+
+;; The script of suite `id`, or nil for an in-process suite.
+(def- mlm-lookup ((id str) (ps (list (pair str str)))) -> (? str)
+  (cond ((null ps) nil) ((equal (car (car ps)) id) (cdr (car ps))) (t (mlm-lookup id (cdr ps)))))
+
+;; Check that each suite id of a row really uses its file, and that the file runs in some suite beyond the
+;; fmt and size checks. Returns the failure count.
+(def- mlm-row-use ((root str) (path str) (ids (list str)) (scripts (list (pair str str)))) -> i64 (!io !fs-ro)
+  (let ((exec-ids (mlm-exec-ids ids)))
+    (fx+ (if (null exec-ids) (mlm-fail (cat path ": mapped only to fmt or size, so no suite executes it")) 0)
+         (mlm-ids-fit root path ids scripts))))
+
+;; The ids other than fmt and size.
+(def- mlm-exec-ids ((ids (list str))) -> (list str)
+  (cond
+    ((null ids) nil)
+    ((or (equal (car ids) "fmt") (equal (car ids) "size")) (mlm-exec-ids (cdr ids)))
+    (t (cons (car ids) (mlm-exec-ids (cdr ids))))))
+
+;; Count the ids that do not fit the file, printing each.
+(def- mlm-ids-fit ((root str) (path str) (ids (list str)) (scripts (list (pair str str)))) -> i64 (!io !fs-ro)
   (cond
     ((null ids) 0)
-    ((s/contains runner (cat "\"" (car ids) "\"")) (mlm-unwired (cdr ids) runner))
-    (t (fx+ (mlm-fail (cat "suite '" (car ids) "' is not wired into run_ml_mobile_tests.aln")) (mlm-unwired (cdr ids) runner)))))
+    ((mlm-id-fits root path (car ids) scripts) (mlm-ids-fit root path (cdr ids) scripts))
+    (t (fx+ (mlm-fail (cat path ": suite '" (car ids) "' does not use this file"))
+            (mlm-ids-fit root path (cdr ids) scripts)))))
+
+;; Check every well-formed row for real use; returns the failure count.
+(def- mlm-rows-use ((root str) (rows (list (list str))) (scripts (list (pair str str)))) -> i64 (!io !fs-ro)
+  (cond
+    ((null rows) 0)
+    ((and (fx= (len (car rows)) 2)
+          (or (s/starts-with (car (car rows)) "tests/ml_mobile/") (s/starts-with (car (car rows)) "lib/ml_mobile/")))
+     (fx+ (mlm-row-use root (car (car rows)) (s/split-char (car (cdr (car rows))) ",") scripts)
+          (mlm-rows-use root (cdr rows) scripts)))
+    ((fx= (len (car rows)) 2)
+     (fx+ (mlm-fail (cat "entry outside tests/ml_mobile/ and lib/ml_mobile/: " (car (car rows))))
+          (mlm-rows-use root (cdr rows) scripts)))
+    (t (mlm-rows-use root (cdr rows) scripts))))
+
+;; The paths the manifest maps to suite `id`.
+(def- mlm-paths-of ((rows (list (list str))) (id str)) -> (list str)
+  (cond
+    ((null rows) nil)
+    ((and (fx= (len (car rows)) 2) (mlm-member id (s/split-char (car (cdr (car rows))) ",")))
+     (cons (car (car rows)) (mlm-paths-of (cdr rows) id)))
+    (t (mlm-paths-of (cdr rows) id))))
+
+;; Reverse direction: every file a script suite uses must be mapped to that suite. Returns the failure count.
+(def- mlm-scripts-listed ((root str) (rows (list (list str))) (ps (list (pair str str)))) -> i64 (!io !fs-ro)
+  (if (null ps)
+    0
+    (fx+ (mlm-missing-list (mlm-suite-inputs root (cdr (car ps))) (mlm-paths-of rows (car (car ps)))
+                           (cat "suite '" (car (car ps)) "' uses a file the manifest does not map to it: "))
+         (mlm-scripts-listed root rows (cdr ps)))))
 
 ;; The ml_mobile manifest audit (design Section 10.2): every file under tests/ml_mobile/ and lib/ml_mobile/
-;; (recursively) appears exactly once, no entry is stale, every suite id is in the suites: registry, and
-;; every registered suite is wired into the runner. Returns the failure count.
+;; (recursively) appears exactly once; no entry is stale or outside those trees; the suites: registry equals
+;; the runner's suite-ids definition; each suite a row names really uses the file (script suites quote,
+;; import or include it); every file a script suite uses is mapped to it; and every test file runs in some
+;; suite beyond fmt and size. Returns the failure count.
 (def- check-mlm-manifest ((root str)) -> i64 (!io !fs-ro)
   (let ((mpath (sh/path-join root "tests/ml_mobile/manifest.txt")))
     (if (not (sh/file-p mpath))
@@ -189,11 +331,23 @@
              (files (if (null reg-ids) rows (cdr rows)))
              (reg (mlm-set reg-ids (map)))
              (inventory (append (walk-all-files root "tests/ml_mobile") (walk-all-files root "lib/ml_mobile")))
-             (runner (read-file (sh/path-join root "tests/ml_mobile/run_ml_mobile_tests.aln"))))
-        (fx+ (if (null reg-ids) (mlm-fail "the first entry must be the suites: registry line") 0)
-             (fx+ (mlm-check-rows root files (map) reg)
-                  (fx+ (mlm-missing inventory (mlm-set (mlm-firsts files) (map)) "file missing from the manifest: ")
-                       (mlm-unwired reg-ids runner))))))))
+             (runner (read-file (sh/path-join root "tests/ml_mobile/run_ml_mobile_tests.aln")))
+             (runner-ids (mlm-def-strings runner "(def- suite-ids"))
+             (scripts (mlm-script-pairs (mlm-def-strings runner "(def- suite-script"))))
+        (fx+ (fx+ (if (null reg-ids) (mlm-fail "the first entry must be the suites: registry line") 0)
+                  (if (equal reg-ids runner-ids) 0
+                    (mlm-fail (cat "the suites: registry must equal the runner's suite-ids: " (string-join runner-ids " ")))))
+             (fx+ (fx+ (mlm-check-rows root files (map) reg)
+                       (mlm-missing inventory (mlm-set (mlm-firsts files) (map)) "file missing from the manifest: "))
+                  (fx+ (mlm-rows-use root files scripts) (mlm-scripts-listed root files scripts))))))))
+
+;; Run only the ml_mobile manifest audit (the domain runner's manifest suite calls this).
+(def- run-mlm-only () -> i64 (!io !fs-ro)
+  (let ((root (find-root (sh/cwd))))
+    (cond
+      ((null root) (print-err "[FAIL] check-test-hygiene: run from Alien repo root") 1)
+      ((fx= (check-mlm-manifest root) 0) (print "[PASS] ml_mobile manifest: every file mapped once, every suite uses its files") 0)
+      (t 1))))
 
 ;; Check every tests/multi_target/*_test.aln is either executable (+x for CI) or referenced by an executable runner.
 (def- check-mt-list ((root str) (files (list str)) (runners-txt str) (fails i64)) -> i64 (!io !fs-ro)
@@ -287,8 +441,13 @@
          (all-leans (append (walk-lean-files root "bench/verify") (walk-lean-files root "lib"))))
     (check-lean-paths all-leans mk rv crypto-r os-f os-e fails)))
 
-;; Run all v2 test & formal-verification hygiene gates and exit 0 iff zero violations.
+;; Run all v2 test & formal-verification hygiene gates (or, with --only-ml-mobile, just the ml_mobile manifest
+;; audit) and exit 0 iff zero violations.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (if (equal (cdr (sys-argv)) (list "--only-ml-mobile")) (run-mlm-only) (check-all)))
+
+;; Run every hygiene check from the repository root; 0 when there is no violation.
+(def- check-all () -> i64 (!io !fs-ro !exec)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
     (if (null root)
