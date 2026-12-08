@@ -236,19 +236,28 @@
           ((fx= s (fx+ b 1)) (lpush-loop (ms/stream__ring-push-cap c op cap maxb) (cdr ops) cap maxb contig (cons op kept) (fx+ f (ms/stream-live-frame-charge op))))
           (t (lpush-loop (ms/stream__re-anchor c s op) (cdr ops) cap maxb nil (cons op kept) (fx+ f (ms/stream-live-frame-charge op))))))))
 
-  ;; Channel among ks whose ring holds the most bytes with at least two ops ("" when none).
-  (def- largest-ring ((b ms/BrokerSt) (ks (list str)) (best str) (bb i64)) -> str
+  ;; Channel among ks whose ring holds the most bytes (preferring rings with >= 2 ops when multi-only is set, else
+  ;; any non-empty ring, "" when none).
+  (def- largest-ring ((b ms/BrokerSt) (ks (list str)) (best str) (bb i64) (multi-only bool)) -> str
     (if (null ks) best
-      (let ((c (ms/stream__chan-get b (car ks))))
-        (if (and (fx< (ms/chanstate-oldest c) (ms/chanstate-newest c)) (fx> (ms/chanstate-bytes c) bb))
-          (largest-ring b (cdr ks) (car ks) (ms/chanstate-bytes c))
-          (largest-ring b (cdr ks) best bb)))))
+      (let* ((c (ms/stream__chan-get b (car ks)))
+             (ok (if multi-only (fx< (ms/chanstate-oldest c) (ms/chanstate-newest c))
+                   (fx<= (ms/chanstate-oldest c) (ms/chanstate-newest c)))))
+        (if (and ok (fx> (ms/chanstate-bytes c) bb))
+          (largest-ring b (cdr ks) (car ks) (ms/chanstate-bytes c) multi-only)
+          (largest-ring b (cdr ks) best bb multi-only)))))
 
-  ;; Lane whose lv: rings total at most live-total-bytes: the oldest op of the largest ring is trimmed first (its
-  ;; newest op always stays), which only shortens replay and forces Case D for its laggards.
+  ;; Pick the next channel to evict from: largest multi-op ring first, falling back to the largest 1-op ring so the
+  ;; aggregate live-total-bytes cap is strictly enforced even when every channel holds a single large patch.
+  (def- pick-evict-ring ((b ms/BrokerSt) (ks (list str))) -> str
+    (let ((ch (largest-ring b ks "" 0 t)))
+      (if (equal ch "") (largest-ring b ks "" 0 nil) ch)))
+
+  ;; Lane whose lv: rings total at most live-total-bytes: the oldest op of the largest ring is trimmed first (multi-op
+  ;; rings before 1-op rings; emptying a 1-op ring preserves its seq watermark so lagging subscribers cleanly resync).
   (def- lane-trim-total ((ls LaneSt)) -> LaneSt
     (let ((ch (if (fx<= (lanest-rbytes ls) (ms/streambrokeropts-live-total-bytes (lanest-o ls))) ""
-                (largest-ring (lanest-b ls) (map-keys (ms/brokerst-chans (lanest-b ls))) "" 0))))
+                (pick-evict-ring (lanest-b ls) (map-keys (ms/brokerst-chans (lanest-b ls)))))))
       (if (equal ch "") ls
         (let* ((c (ms/stream__chan-get (lanest-b ls) ch)) (lo (ms/chanstate-oldest c)) (ob (ms/stream__op-bytes (get (ms/chanstate-ring c) lo)))
                (c1 (ms/make-chanstate (ms/chanstate-seq c) (del (ms/chanstate-ring c) lo) (fx+ lo 1) (ms/chanstate-newest c)
