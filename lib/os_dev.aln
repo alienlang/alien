@@ -50,8 +50,11 @@
 
   ;; Payload accessors.
   (def os-dev-outcome-tag ((o (vec any))) -> i64 (at o 0))
+  ;; The error token of a DevOutcome payload (empty on success).
   (def os-dev-outcome-token ((o (vec any))) -> str (at o 1))
+  ;; The typed success value of a DevOutcome payload (nil on error).
   (def os-dev-outcome-value ((o (vec any))) -> any (at o 2))
+  ;; The i64 diagnostic of a DevOutcome payload.
   (def os-dev-outcome-diag ((o (vec any))) -> i64 (at o 3))
 
   ;; True iff o is exactly a four-element payload with an i64 tag in 0..3, a str token and an i64 diag;
@@ -69,7 +72,11 @@
   ;; is never a mutation); anything else (-1, or 3 for a mutation) is a wrapper bug: DevErrIndeterminate, ERR_STATE.
   (def os-dev-project-root23 ((r i64) (is-read bool) (burned bool) (refusal str) (value any) (diag i64)) -> (vec any)
     (cond ((fx= r 0) (os-dev-ok value diag))
-          ((fx= r 1) (os-dev-err (if burned 2 1) (if (equal refusal "") "ERR_DEV_TIMEOUT" refusal) diag))
+          ((fx= r 1) (os-dev-err (if burned 2 1)
+                                 (cond ((equal refusal "") "ERR_DEV_TIMEOUT")
+                                       ((and (sys/os-err-known-p refusal) (equal (sys/os-err-code refusal) refusal)) refusal)
+                                       (t "ERR_STATE"))
+                                 diag))
           ((and is-read (or (fx= r 2) (fx= r 3))) (os-dev-err 1 "ERR_DEV_FAULT" r))
           ((fx= r 2) (os-dev-err 3 "ERR_DEV_FAULT" diag))
           (t (os-dev-err 3 "ERR_STATE" diag))))
@@ -81,16 +88,24 @@
           (burned (os-dev-err 2 code 0))
           (t (os-dev-err 1 code 0))))
 
-  ;; The trusted adapter over one os-trap result (kst ok payload-or-error): a failed trap was a pure,
-  ;; state-free pre-validation failure and becomes DevErrClean with its code; a successful trap's kernel
-  ;; state is authoritative, and a malformed payload keeps it and becomes DevErrIndeterminate with ERR_STATE.
+  ;; True iff v is the typed success value of service kind: 1 a non-empty mapping handle (dev_mmio_map),
+  ;; 2 a non-negative IOVA (dev_dma_map, dev_dma_lend), 0 none (dev_dma_unmap, dev_reset).
+  (def- service-value-ok ((kind i64) (v any)) -> bool
+    (cond ((fx= kind 1) (and (stringp v) (fx> (len v) 0)))
+          ((fx= kind 2) (and (fixnump v) (fx>= v 0) (fx<= v 4503599627370495)))
+          (t (null v))))
+
+  ;; The trusted adapter over one os-trap result (kst ok payload-or-error) of a service whose success value
+  ;; has kind vkind: a failed trap was a pure, state-free pre-validation failure and becomes DevErrClean with
+  ;; its code; a successful trap's kernel state is authoritative, and a malformed payload, or a DevOk whose
+  ;; value is not the service's typed value, keeps it and becomes DevErrIndeterminate with ERR_STATE.
   ;; Returns (kst outcome).
-  (def os-dev-adapt ((r (vec any))) -> (vec any)
-    (let ((kst (at r 0)))
+  (def os-dev-adapt ((r (vec any)) (vkind i64)) -> (vec any)
+    (let ((kst (at r 0)) (o (at r 2)))
       (cond ((null (at r 1))
-             (let ((code (sys/os-err-code (at r 2))))
+             (let ((code (sys/os-err-code o)))
                (vec kst (os-dev-err 1 (if (sys/os-err-known-p code) code "ERR_STATE") 0))))
-            ((os-dev-outcome-valid-p (at r 2)) (vec kst (at r 2)))
+            ((and (os-dev-outcome-valid-p o) (or (not (fx= (at o 0) 0)) (service-value-ok vkind (at o 2)))) (vec kst o))
             (t (vec kst (os-dev-err 3 "ERR_STATE" 0))))))
 
   ;; ---------------------------------------------------------------------------
@@ -104,26 +119,26 @@
   ;; Map map-len bytes at map-off of the BAR window of device slot into the caller (Root 3), perm 1 or 3.
   (def os-dev-mmio-map ((d sys/OsDriver) (k any) (p sys/Principal) (slot i64) (map-off i64) (map-len i64) (perm i64))
       -> (vec any)
-    (os-dev-adapt (sys/os-trap d k p "dev_mmio_map" (vec slot map-off map-len perm))))
+    (os-dev-adapt (sys/os-trap d k p "dev_mmio_map" (vec slot map-off map-len perm)) 1))
 
   ;; Install one IOMMU mapping of the caller's pinned frame at iova for len bytes (Root 5).
   (def os-dev-dma-map ((d sys/OsDriver) (k any) (p sys/Principal) (slot i64) (frame str) (iova i64) (len i64) (perm i64))
       -> (vec any)
-    (os-dev-adapt (sys/os-trap d k p "dev_dma_map" (vec slot frame iova len perm))))
+    (os-dev-adapt (sys/os-trap d k p "dev_dma_map" (vec slot frame iova len perm)) 2))
 
   ;; Remove one IOMMU mapping; the frame stays pinned until the qualified invalidation barrier completes.
   (def os-dev-dma-unmap ((d sys/OsDriver) (k any) (p sys/Principal) (slot i64) (iova i64) (len i64)) -> (vec any)
-    (os-dev-adapt (sys/os-trap d k p "dev_dma_unmap" (vec slot iova len))))
+    (os-dev-adapt (sys/os-trap d k p "dev_dma_unmap" (vec slot iova len)) 0))
 
   ;; DMA-only loan of a kernel I/O buffer into the device's IOMMU domain; called only by the kernel-side
   ;; lender, never by a driver holding a device capability.
   (def os-dev-dma-lend ((d sys/OsDriver) (k any) (p sys/Principal) (slot i64) (frame str) (iova i64) (len i64) (perm i64))
       -> (vec any)
-    (os-dev-adapt (sys/os-trap d k p "dev_dma_lend" (vec slot frame iova len perm))))
+    (os-dev-adapt (sys/os-trap d k p "dev_dma_lend" (vec slot frame iova len perm)) 2))
 
   ;; Reset the device behind slot (trusted RESET grants only).
   (def os-dev-reset ((d sys/OsDriver) (k any) (p sys/Principal) (slot i64)) -> (vec any)
-    (os-dev-adapt (sys/os-trap d k p "dev_reset" (vec slot))))
+    (os-dev-adapt (sys/os-trap d k p "dev_reset" (vec slot)) 0))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Broker encodings (Section 5)
@@ -131,31 +146,48 @@
 
   ;; Brokers.
   (def BROKER-TIME () -> i64 1)
+  ;; The RNG broker ID.
   (def BROKER-RNG () -> i64 2)
+  ;; The INPUT broker ID.
   (def BROKER-INPUT () -> i64 3)
+  ;; The POWER broker ID.
   (def BROKER-POWER () -> i64 4)
   ;; Operations.
   (def TIME-READ-MONO () -> i64 1)
+  ;; TIME operation READ-WALL.
   (def TIME-READ-WALL () -> i64 2)
+  ;; TIME operation SET (consent-bound).
   (def TIME-SET () -> i64 4)
+  ;; RNG operation READ.
   (def RNG-READ () -> i64 1)
+  ;; INPUT operation RECEIVE.
   (def INPUT-RECEIVE () -> i64 1)
+  ;; INPUT operation AUTHORIZE (consent-bound).
   (def INPUT-AUTHORIZE () -> i64 2)
+  ;; POWER operation REBOOT (consent-bound).
   (def POWER-REBOOT () -> i64 1)
+  ;; POWER operation POWEROFF (consent-bound).
   (def POWER-POWEROFF () -> i64 2)
   ;; Broker grant flags.
   (def BFLAG-ONESHOT-REQUIRED () -> i64 1)
+  ;; Broker grant flag UNTRUSTED.
   (def BFLAG-UNTRUSTED () -> i64 4)
+  ;; Broker grant flag COARSE (time only).
   (def BFLAG-COARSE () -> i64 32)
 
   ;; A broker capability as minted from one BrokerGrantSpec row (non-delegable in v1).
   (struct BrokerCap (broker i64) (op-mask i64) (flags i64) (quota i64))
 
-  ;; True iff op is one operation bit of the broker that cap grants.
+  ;; The operation bits each broker defines (0 for an unknown broker, which therefore grants nothing).
+  (def- broker-ops ((broker i64)) -> i64
+    (cond ((fx= broker (BROKER-TIME)) 7) ((fx= broker (BROKER-RNG)) 1) ((fx= broker (BROKER-INPUT)) 3)
+          ((fx= broker (BROKER-POWER)) 3) (t 0)))
+
+  ;; True iff op is one operation bit that cap's broker defines and cap grants.
   (def os-dev-broker-op-ok-p ((cap BrokerCap) (op i64)) -> bool
     (and (or (fx= op 1) (fx= op 2) (fx= op 4))
-         (fx= (fxand (brokercap-op-mask cap) op) op)
-         (fx<= op (if (fx= (brokercap-broker cap) (BROKER-TIME)) 4 (if (fx= (brokercap-broker cap) (BROKER-RNG)) 1 2)))))
+         (fx= (fxand (broker-ops (brokercap-broker cap)) op) op)
+         (fx= (fxand (brokercap-op-mask cap) op) op)))
 
   ;; True iff op of broker is consent-bound (SET, AUTHORIZE, REBOOT, POWEROFF).
   (def os-dev-broker-consent-op-p ((broker i64) (op i64)) -> bool
