@@ -4199,7 +4199,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let imp_r = xa_be_wasm_import_types(imports, mc5, None);
     let mc6 = tail(imp_r);
     let image_pages = al_div(mmap_base, 65536);
-    let mplan = xa_be_wasm_mem_plan(image_pages, wasi, mc6);
+    let mplan = xa_be_wasm_mem_plan(image_pages, wasi, imports, mc6);
     let init_pages = nth(0, mplan);
     let max_pages = nth(1, mplan);
     let imp_mem = nth(2, mplan);

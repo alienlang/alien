@@ -320,9 +320,10 @@
       (xav-gen-cross 220 (list r '(0 8 15))) (xav-gen-cross 221 (list r r '(0 136 221 255)))
       (xav-gen-cross 222 rr) (xav-gen-cross 223 (list r r '(0 3 7)))
       (xav-gen-cross 224 rr) (xav-gen-cross 225 rr) (xav-gen-cross 226 (list r r '(0)))
-      ;; Privileged & ISA opcodes 227..237 (in/out 8/16/32, rdmsr/wrmsr, rdrand/rdseed, hlt)
+      ;; Privileged & ISA opcodes 227..237 (in/out 8/16/32, rdmsr/wrmsr, rdrand/rdseed, hlt) + div-r32 (238)
       (xav-gen-cross 235 (list '(0 3 7 8 11 15)))
       (xav-gen-cross 236 (list '(0 3 7 8 11 15)))
+      (xav-gen-cross 238 (list '(0 3 6 7 8 11 15)))
       (append '((227) (228) (229) (230) (231) (232) (233) (234) (237))))))
 
 ;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
@@ -389,7 +390,7 @@
          (a (xav-gen-rr-pairs 56 rr-pairs a))
          (a (xav-push-insts a (59 0) (59 11) (59 15) (60 2) (60 11) (60 12)))
          (a (xav-push-insts a (61 0) (61 12) (62 3) (62 15) (63 1) (63 13)
-                              (64 2) (64 14) (65 6) (65 11) (66 7) (66 15)))
+                              (64 2) (64 14) (65 6) (65 11) (66 7) (66 15) (238 6) (238 11)))
          (a (xav-push-insts a (68) (75)))
          (a (xav-gen-rr-ops (list 69 78 139 189) rr-pairs a))
          (a (xav-push-insts a (70 0 0) (70 9 224) (70 15 65496) (71 0 0) (71 216 9) (71 65496 15)))

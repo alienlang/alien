@@ -575,7 +575,7 @@
                   (fx= op 194) (fx= op 195) (and (fx>= op 198) (fx<= op 206)) (fx= op 208) (fx= op 209)
                   (and (fx>= op 212) (fx<= op 226)))
               (xa-be-x64-rcs-can-strip-frame-p (cdr xs) seen-pro))
-             ((or (fx= op 57) (fx= op 58) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 67)
+             ((or (fx= op 57) (fx= op 58) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 238) (fx= op 67)
                   (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 137) (fx= op 183)
                   (fx= op 138) (fx= op 207) (fx= op 151))
               (if (or (fx= (nth 1 ins) 4) (fx= (nth 1 ins) 5))
