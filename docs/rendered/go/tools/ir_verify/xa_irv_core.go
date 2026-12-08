@@ -1495,15 +1495,16 @@ func xavBuildMaskMapLoop[K any, V any](xs []K, mask V, m map[K]V) map[K]V {
 	)
 }
 
-// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 // in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-// `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 func xavRtI64UnboxP(tgt any) any {
 	return (alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_w1d_in_nursery") ||
 		alEqual(tgt, "rt_w1d_strbuf_writable") ||
-		alEqual(tgt, "rt_w1d_vec_writable"))
+		alEqual(tgt, "rt_w1d_vec_writable") ||
+		(xavAmirVecScratchSize(tgt) > 0))
 }
 
 // Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
@@ -2081,6 +2082,8 @@ func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) (int64, in
 		return 4038, 1, 0, 0
 	} else if alHas(xmmPart, lbl) {
 		return 4038, 1, alGet(xmmPart, lbl), 0
+	} else if (xavAmirVecScratchSize(lbl) > 0) {
+		return 4038, 65537, 65535, 0
 	} else {
 		return 4038, 1, 65535, 0
 	}
@@ -2486,10 +2489,16 @@ func xavInstNeedsUbndP(ins []any, op int64) bool {
 		return alEqual(xavI1(ins), 216)
 	} else if (((op == 5) || (op == 6)) && pairp(alTail(ins)) && pairp(alTail(alTail(ins)))) {
 		tgt := xavI2(ins)
-		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))
+		return (stringp(tgt) &&
+			(alEqual(tgt, "rt_call_clo") ||
+				alEqual(tgt, "rt_f16_widen_v") ||
+				alTruthy(xavRtVariadicNameP(tgt))))
 	} else if (((op == 7) || (op == 8) || (op == 9)) && pairp(alTail(ins))) {
 		tgt := xavI1(ins)
-		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))
+		return (stringp(tgt) &&
+			(alEqual(tgt, "rt_call_clo") ||
+				alEqual(tgt, "rt_f16_widen_v") ||
+				alTruthy(xavRtVariadicNameP(tgt))))
 	} else {
 		return nil
 	}

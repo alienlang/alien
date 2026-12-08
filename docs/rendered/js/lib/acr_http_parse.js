@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 126 fns, 4 structs | 35 effectful]
+// [Alien pure view (js) | 128 fns, 4 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -66,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
 // import acr_net as net
 
@@ -1984,47 +1984,17 @@ function acr_http_parse__dlLeftMs(dlNs) {
   }
 }
 
-/**
- * One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
- * trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
- * read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
- * at any w, and only a slice that ran out with time still left is retried.
- */
+/** Plain socket reads may resume after a one-second slice, but early failures are terminal. */
 // local
-/** @param {AcrHttpParse__DlSrc} s @param {bigint} want @param {bigint} dl @caps !io @returns {[string, AcrHttpParse__DlSrc, string]} */
-function acr_http_parse__dlRead(s, want, dl) {
+/** @param {AcrHttpParse__DlSrc} s @param {bigint} fd @param {bigint} want @param {bigint} dl @caps !io @returns {[string, AcrHttpParse__DlSrc, string]} */
+function acr_http_parse__dlReadFd(s, fd, want, dl) {
   const left = acr_http_parse__dlLeftMs(dl);
   const w = ((left > 1000n) ? 1000n : left);
   const slack = ((w < 40n) ? al_wrap(al_div(al_wrap((w + 1n)), 2n)) : 20n);
   const t0 = net.acrMonotonicNs();
-  const r = (
-    (left <= 0n)
-      ? null
-      : (() => {
-        const __xar_m = s;
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__DlFd")) {
-          const fd = __xar_m.fd;
-          const c = net.acrTcpReadOpt(fd, want, w);
-          if ((c === null)) {
-            return null;
-          } else {
-            return cons(s, c);
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__DlTls")) {
-          const c = __xar_m.conn;
-          const rd = tlsReadChunk(c, w);
-          if ((rd === null)) {
-            return null;
-          } else {
-            return cons(AcrHttpParse__DlTls(head(rd)), tail(rd));
-          }
-        }
-        return null;
-      })()
-  );
+  const r = ((left <= 0n) ? null : net.acrTcpReadOpt(fd, want, w));
   if ((!(r === null))) {
-    return [sym("ok"), head(r), tail(r)];
+    return [sym("ok"), s, r];
   } else if ((left <= 0n)) {
     return [sym("timeout"), s, ""];
   } else if ((al_wrap((net.acrMonotonicNs() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000n)))) {
@@ -2032,8 +2002,25 @@ function acr_http_parse__dlRead(s, want, dl) {
   } else if ((acr_http_parse__dlLeftMs(dl) <= 0n)) {
     return [sym("timeout"), s, ""];
   } else {
-    return acr_http_parse__dlRead(s, want, dl);
+    return acr_http_parse__dlReadFd(s, fd, want, dl);
   }
+}
+
+/** A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once. */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {bigint} want @param {bigint} dl @caps !io @returns {[string, AcrHttpParse__DlSrc, string]} */
+function acr_http_parse__dlRead(s, want, dl) {
+  const __xar_m = s;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__DlFd")) {
+    const fd = __xar_m.fd;
+    return acr_http_parse__dlReadFd(s, fd, want, dl);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__DlTls")) {
+    const c = __xar_m.conn;
+    const r = tlsReadChunkDl(c, dl);
+    return [al_at(r, 0n), AcrHttpParse__DlTls(al_at(r, 1n)), al_at(r, 2n)];
+  }
+  return null;
 }
 
 /** DlRes for a failed dl-read: 'timeout, or err-tag for any other failure. */
@@ -2175,6 +2162,12 @@ function acr_http_parse__trailersDl(s, buf, dl, n) {
   }
 }
 
+/** Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success. */
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readChunkedTrailersDl(s, buf, dl) {
+  return acr_http_parse__trailersDl(s, buf, dl, 64n);
+}
+
 /** Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds. */
 // local
 /** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} maxBody @param {bigint} dl @param {bigint} total @param {bigint} budget @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__DlRes} */
@@ -2192,7 +2185,7 @@ function acr_http_parse__readChunkedDlBounded(s, buf, maxBody, dl, total, budget
     } else if ((elen > extLeft)) {
       return acr_http_parse__makeDlres(sym("bad"), "chunk extensions too large", "", s1);
     } else if ((sz === 0n)) {
-      const tr = acr_http_parse__trailersDl(s1, acr_http_parse__dlresRest(lr), dl, 64n);
+      const tr = acr_http_parse__readChunkedTrailersDl(s1, acr_http_parse__dlresRest(lr), dl);
       if (al_eq(acr_http_parse__dlresTag(tr), sym("ok"))) {
         return acr_http_parse__makeDlres(
           sym("ok"),
