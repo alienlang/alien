@@ -22,9 +22,9 @@
     XExtract XInsert XHadd XIn XDelayRead XBlockIn
     Stmt SLet SSet SStore SIf SFor SLoopExit SOut SDelayWrite
     StepKind SKFrame SKBlock SKControl SKEvent stepkind-name
-    Step make-step step-node step-kind step-body
+    Step make-step step-node step-kind step-outs step-body
     Kernel make-kernel kernel-name kernel-max-frames kernel-chans-in kernel-chans-out kernel-rates kernel-ring-log2
-    kernel-budget-e kernel-group-g kernel-regions kernel-steps
+    kernel-budget-e kernel-group-g kernel-fused kernel-ceiling kernel-regions kernel-steps
     kernel-find-region kernel-slab-regions kernel-const-regions)
 
   ;; Value types (section 5.1): scalars, vectors, and masks. A mask has the lane shape of what produced it.
@@ -201,13 +201,15 @@
     (match k ((SKFrame) "frame") ((SKBlock b) (cat "block " (str b))) ((SKControl p) (cat "control " (str p)))
       ((SKEvent) "event")))
 
-  ;; A step: the node it belongs to, its kind, and its body.
-  (struct Step (node str) (kind StepKind) (body (list Stmt)))
+  ;; A step: the node it belongs to, its kind, the number of output ports it writes (a frame step writes ports
+  ;; 0 .. outs - 1 on every path; other kinds have none), and its body.
+  (struct Step (node str) (kind StepKind) (outs i64) (body (list Stmt)))
 
   ;; A kernel declaration: its name, `max_frames`, bus channel counts, rate set, ring capacity exponent `c`,
-  ;; event budget `E`, group bound `G`, regions, and steps.
+  ;; event budget `E`, group bound `G`, floating-point profile (`fused` allows `fma`, section 5.7), declared work
+  ;; ceiling (section 6.3), regions, and steps.
   (struct Kernel (name str) (max-frames i64) (chans-in i64) (chans-out i64) (rates (list i64)) (ring-log2 i64)
-    (budget-e i64) (group-g i64) (regions (list Region)) (steps (list Step)))
+    (budget-e i64) (group-g i64) (fused bool) (ceiling i64) (regions (list Region)) (steps (list Step)))
 
   ;; The region of a kernel with this name, or nil.
   (def kernel-find-region ((k Kernel) (name str)) -> (? Region) (find-region (kernel-regions k) name))
