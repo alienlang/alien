@@ -207,9 +207,20 @@
                     (acc-append acc sh sb pre pb a1 s1 b1
                       (acc-append a1 s1 b1 e eb a2 s2 b2 (push-text-loop s (fx+ (fx+ i p) 1) n a2 s2 b2))))))))))))
 
-  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations.
+  ;; True iff short s (0 < n < 7) has no HTML special, proven by two overlapping zero-extended 2- or 4-byte loads that
+  ;; cover every byte (a zero byte is never special). A nil result only skips the fast path ("#" also fails the word
+  ;; test), so the output never changes.
+  (def- short-text-clean-p ((s str) (n i64)) -> bool
+    (cond
+      ((fx>= n 4) (fx= (fxor (swar-special (bytes-u32-at s 0)) (swar-special (bytes-u32-at s (fx- n 4)))) 0))
+      ((fx>= n 2) (fx= (fxor (swar-special (bytes-u16-at s 0)) (swar-special (bytes-u16-at s (fx- n 2)))) 0))
+      (t (not (html-special-p (byte s 0))))))
+
+  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations; a clean label under
+  ;; 7 bytes is appended whole, skipping the word-packing loop (byte-for-byte identical output).
   (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
-    (push-text-loop s 0 (len s) 0 0 sb))
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx< n 7) (short-text-clean-p s n)) (strbuf-push-str! sb s) (push-text-loop s 0 n 0 0 sb))))
 
   ;; True iff the 7-byte word w needs no attribute escaping: no HTML special or "#", no C0 control, and no DEL.
   (def- attr-clean-word-p ((w i64)) -> bool
