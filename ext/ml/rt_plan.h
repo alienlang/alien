@@ -213,6 +213,8 @@ struct RtCompiledPlan {
      * other streams exist) and whether it is still unjoined. A run, free or recapture of this plan on
      * any other stream first joins it, since the plan's staging, output and scratch buffers are single. */
     CUstream cg_async_stream;
+    CUevent cg_async_ev;
+    bool cg_async_ev_recorded;
     bool cg_async_pending;
     /* Set at PLAN_CREATE when a run updates caller-visible tensors in place (TBE_BWD_ADAGRAD on
      * non-register weights / accumulators): once its graph launched, a run is never retried. */
@@ -334,16 +336,23 @@ static bool rt_plan_async_join(RtState *st, RtCompiledPlan *pl) {
     /* CGRAPH_BEGIN drained every stream before the capture began. */
     if (st->cu.is_capturing) return true;
     bool ok = !st->poisoned && st->is_cuda && st->cu.loaded;
-    if (ok && pl->cg_async_stream == st->cu.stream)
-        ok = (!st->has_user_streams && pl->cg_async_epoch <= st->comp_completed_epoch) ||
+    if (ok && pl->cg_async_ev_recorded && pl->cg_async_ev && st->cu.cuEventSynchronize) {
+        ok = (!st->is_inproc && !st->has_user_streams && !st->dlpack_stream_active &&
+              pl->cg_async_stream == st->cu.stream && pl->cg_async_epoch <= st->comp_completed_epoch) ||
+             (st->cu.cuEventSynchronize(pl->cg_async_ev) == CUDA_SUCCESS);
+    } else if (ok && pl->cg_async_stream == st->cu.stream) {
+        ok = (!st->is_inproc && !st->has_user_streams && !st->dlpack_stream_active &&
+              pl->cg_async_epoch <= st->comp_completed_epoch) ||
              rt_cuda_sync(st) == CUDA_SUCCESS;
-    else if (ok)
+    } else if (ok) {
         ok = pl->cg_async_stream == NULL
             ? (st->cu.cuStreamSynchronize(NULL) == CUDA_SUCCESS)
             : rt_streams_sync_handle(st, pl->cg_async_stream, NULL, NULL, 0);
+    }
     if (!ok) { st->poisoned = true; return false; }
     pl->cg_async_pending = false;
     pl->cg_async_stream = NULL;
+    pl->cg_async_ev_recorded = false;
     pl->cg_async_epoch = 0;
     return true;
 }
@@ -358,12 +367,28 @@ static bool rt_plan_join_async_all(RtState *st) {
     return true;
 }
 
+/* Orders stream after pl's pending async replay using zero-host-stall cuStreamWaitEvent when
+ * stream matches (guarding against ABA CUstream handle pointer reuse), or joins on the host
+ * via rt_plan_async_join when switching streams or when event wait is unavailable/fails. */
+static bool rt_plan_async_wait_stream(RtState *st, RtCompiledPlan *pl, CUstream stream) {
+    if (!pl->cg_async_pending || st->cu.is_capturing) return true;
+    if (pl->cg_async_stream == stream && pl->cg_async_ev_recorded && pl->cg_async_ev &&
+        st->cu.cuStreamWaitEvent) {
+        if (st->cu.cuStreamWaitEvent(stream, pl->cg_async_ev, 0u) == CUDA_SUCCESS) {
+            return true;
+        }
+    }
+    return rt_plan_async_join(st, pl);
+}
+
 /* Forgets every plan-owned graph buffer without freeing it: a poisoned session (or a failed join of
  * an async replay) may still have kernels touching them; the context release reclaims the memory. */
 static void rt_plan_cg_quarantine(RtState *st, RtCompiledPlan *pl) {
     rt_cgp_free(st, pl->cg_patch); /* CR11-W5: host tables and the template graph only, never the exec */
     pl->cg_patch = NULL;
     pl->cg_exec = NULL;
+    pl->cg_async_ev = NULL;
+    pl->cg_async_ev_recorded = false;
     memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
     memset(pl->cg_out_bufs, 0, sizeof(pl->cg_out_bufs));
     memset(pl->cg_scratch_bufs, 0, sizeof(pl->cg_scratch_bufs));
@@ -379,11 +404,16 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     bool clean = rt_plan_async_join(st, pl) && !st->poisoned;
     pl->cg_async_pending = false;
     pl->cg_async_stream = NULL;
+    pl->cg_async_ev_recorded = false;
     pl->cg_async_epoch = 0;
     bool had_exec = pl->cg_exec != NULL;
     rt_plan_scratch_mark_dirty(pl);
     if (!clean) rt_plan_cg_quarantine(st, pl);
     if (st->is_cuda && st->cu.loaded) {
+        if (pl->cg_async_ev && !st->cu.is_capturing && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(pl->cg_async_ev);
+            pl->cg_async_ev = NULL;
+        }
         if (pl->cg_exec && st->cu.cuGraphExecDestroy) {
             (void)st->cu.cuGraphExecDestroy(pl->cg_exec);
         }
@@ -3367,6 +3397,18 @@ static void rt_plan_async_mark(RtState *st, RtCompiledPlan *pl) {
     if (pl->cg_mutates_ext || pl->has_paged_append) st->comp_any_slot_epoch = ep;
     pl->cg_async_epoch = ep;
     pl->cg_async_stream = st->cu.stream;
+    pl->cg_async_ev_recorded = false;
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+        if (!pl->cg_async_ev && st->cu.cuEventCreate) {
+            if (st->cu.cuEventCreate(&pl->cg_async_ev, 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
+                pl->cg_async_ev = NULL;
+            }
+        }
+        if (pl->cg_async_ev && st->cu.cuEventRecord &&
+            st->cu.cuEventRecord(pl->cg_async_ev, st->cu.stream) == CUDA_SUCCESS) {
+            pl->cg_async_ev_recorded = true;
+        }
+    }
     pl->cg_async_pending = true;
     st->comp_epoch = ep + 1u;
 }
@@ -3907,7 +3949,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
 
     /* CR9-W3: a replay this plan left unjoined on another stream may still read its staging buffers or
      * write its outputs and scratch: join it before this run stages, launches or recaptures. */
-    if (pl->cg_async_pending && pl->cg_async_stream != st->cu.stream && !rt_plan_async_join(st, pl)) {
+    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, st->cu.stream)) {
         rt_plan_reply_err(fd, req_id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
         return;
     }
