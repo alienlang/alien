@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2077,65 +2077,77 @@ func xaAirRtSAtomicChecked(extra any, len_2 any, base any, idx any, st any) any 
 	}
 }
 
+// `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+// index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+// immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+func xaAirRtSAtomicAddr(ptr any, idx any, st any) any {
+	if (alEq(xaAirVOpTag(idx), alSym("imm-i")) && (alMod(xaAirVOpArg1(idx), 8) == 0)) {
+		return alCons(alCons(ptr, idx), st)
+	} else {
+		r := xaAirRtEmit1("pa_", "ptr", "l.ptr.add", []any{ptr, idx}, st)
+		return alCons(alCons(alHead(alHead(r)), []any{alSym("imm-i"), 0}), alTail(r))
+	}
+}
+
 // Issues a checked 64-bit acquire atomic load from a byte slice.
 func xaAirRtSAtomicLoad(extra any, vals any, st any) any {
-	ptr := alHead(nth(0, vals))
 	idx := alHead(nth(3, vals))
 	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	ad := xaAirRtSAtomicAddr(alHead(nth(0, vals)), idx, st1)
 	return xaAirRtEmit1Attrs(
 		"la_",
 		"i64",
 		"l.load.acq",
-		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx},
+		[]any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(ad)), alTail(alHead(ad))},
 		[]any{[]any{"ord", "acq"}},
-		st1,
+		alTail(ad),
 	)
 }
 
 // Issues a checked 64-bit release atomic store to a mutable byte slice.
 func xaAirRtSAtomicStore(extra any, vals any, st any) any {
-	ptr := alHead(nth(0, vals))
 	idx := alHead(nth(3, vals))
 	val := alHead(nth(4, vals))
 	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	ad := xaAirRtSAtomicAddr(alHead(nth(0, vals)), idx, st1)
 	return xaAirRtEmit0Attrs(
 		"l.store.rel",
-		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx, val},
+		[]any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(ad)), alTail(alHead(ad)), val},
 		[]any{[]any{"ord", "rel"}},
-		st1,
+		alTail(ad),
 	)
 }
 
 // Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
 func xaAirRtSAtomicCas(extra any, vals any, st any) any {
-	ptr := alHead(nth(0, vals))
 	idx := alHead(nth(3, vals))
 	exp := alHead(nth(4, vals))
 	des := alHead(nth(5, vals))
 	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	ad := xaAirRtSAtomicAddr(alHead(nth(0, vals)), idx, st1)
 	return xaAirRtEmit1Attrs(
 		"ac_",
 		"i64",
 		"l.cas",
-		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx, exp, des},
+		[]any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(ad)), alTail(alHead(ad)), exp, des},
 		[]any{[]any{"ord", "sc"}},
-		st1,
+		alTail(ad),
 	)
 }
 
 // Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
 func xaAirRtSAtomicXadd(extra any, vals any, st any) any {
-	ptr := alHead(nth(0, vals))
 	idx := alHead(nth(3, vals))
 	delta := alHead(nth(4, vals))
 	st1 := xaAirRtSAtomicChecked(extra, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, st)
+	ad := xaAirRtSAtomicAddr(alHead(nth(0, vals)), idx, st1)
 	return xaAirRtEmit1Attrs(
 		"ax_",
 		"i64",
 		"l.xadd",
-		[]any{[]any{alSym("imm-type"), "i64"}, ptr, idx, delta},
+		[]any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(ad)), alTail(alHead(ad)), delta},
 		[]any{[]any{"ord", "sc"}},
-		st1,
+		alTail(ad),
 	)
 }
 
