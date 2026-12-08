@@ -107,12 +107,39 @@
     ((and (fx= (byte t0 i) 42) (fx= (byte t0 (fx+ i 1)) 47)) (cons (fx+ i 2) nl))
     (t (skip-block t0 (fx+ i 1) n (if (fx= (byte t0 i) 10) (fx+ nl 1) nl)))))
 
+;; The lines of C text with every preprocessor directive (and its backslash continuations) and every #if 0
+;; branch blanked, so line numbers stay put and code the compiler never sees cannot unbalance the brace scan.
+;; skip is the #if nesting inside a dead #if 0 branch (0 when live); cont marks a continued directive.
+(def- blank-pp ((lines (list str)) (skip i64) (cont bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (tl (s/trim ln))
+           (dir (s/starts-with tl "#"))
+           (word (if dir (s/trim (sub tl 1 (len tl))) ""))
+           (opens (or (s/starts-with word "if")))
+           (next-cont (and (or cont dir) (s/ends-with ln "\\"))))
+      (cond
+        (cont (blank-pp (cdr lines) skip next-cont (cons "" acc)))
+        ((fx> skip 0)
+         (blank-pp (cdr lines)
+                   (cond
+                     ((and dir opens) (fx+ skip 1))
+                     ((and dir (s/starts-with word "endif")) (fx- skip 1))
+                     ((and dir (fx= skip 1) (or (s/starts-with word "else") (s/starts-with word "elif"))) 0)
+                     (t skip))
+                   next-cont (cons "" acc)))
+        ((and dir (or (equal word "if 0") (s/starts-with word "if 0 ") (s/starts-with word "if 0/")))
+         (blank-pp (cdr lines) 1 next-cont (cons "" acc)))
+        (dir (blank-pp (cdr lines) 0 next-cont (cons "" acc)))
+        (t (blank-pp (cdr lines) 0 nil (cons ln acc)))))))
+
 ;; The longest C function definition as (lines . first line): a depth-0 brace block opened right after a ")",
 ;; counted from the first line of its declaration (where the depth-0 statement began) to its closing "}".
 ;; Strings, character literals, comments and preprocessor lines are skipped.
 (def- c-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (prev i64) (stmt i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
   (if (fx>= i n)
-    best
+    (if (fx= depth 0) best (cons -1 line))
     (let ((c (byte t0 i)) (c2 (if (fx< (fx+ i 1) n) (byte t0 (fx+ i 1)) 0)))
       (cond
         ((fx= c 10) (c-longest t0 (fx+ i 1) n (fx+ line 1) depth prev stmt start best))
@@ -131,6 +158,7 @@
      (let ((r (skip-quoted t0 (fx+ i 1) n c 0))) (c-longest t0 (car r) n (fx+ line (cdr r)) depth c stmt start best)))
     ((fx= c 123)
      (c-longest t0 (fx+ i 1) n line (fx+ depth 1) c stmt (if (and (fx= depth 0) (fx= prev 41)) stmt start) best))
+    ((and (fx= c 125) (fx= depth 0)) (cons -1 line))
     ((fx= c 125)
      (let* ((d (fx- depth 1))
             (closes (and (fx= d 0) (fx>= start 0)))
@@ -139,6 +167,12 @@
                   (if (and closes (fx> len-here (car best))) (cons len-here start) best))))
     ((and (fx= c 59) (fx= depth 0)) (c-longest t0 (fx+ i 1) n line depth c -1 start best))
     (t (c-longest t0 (fx+ i 1) n line depth c stmt start best))))
+
+;; The longest C function of a source as (lines . first line), or (-1 . line) when its braces do not balance
+;; once preprocessor lines and #if 0 branches are blanked.
+(def- c-measure ((text str)) -> (pair i64 i64)
+  (let ((clean (string-join (blank-pp (s/split-lines text) 0 nil nil) "\n")))
+    (c-longest clean 0 (len clean) 1 0 0 -1 -1 (cons 0 0))))
 
 ;; True when the text at i (just past a "(") begins a definition form: def, def-, defun or defmacro.
 (def- def-head-p ((t0 str) (i i64) (n i64)) -> bool
@@ -176,36 +210,42 @@
          (fn-cap (or c (and (s/ends-with path ".aln") (not (s/starts-with path "lib/")))))
          (lf (cond
                ((not fn-cap) (cons 0 0))
-               (c (c-longest text 0 (len text) 1 0 0 -1 -1 (cons 0 0)))
+               (c (c-measure text))
                (t (aln-longest text 0 (len text) 1 0 -1 -1 (cons 0 0)))))
          (too-long (fx> (len lines) 2000))
          (fn-long (fx> (car lf) 150)))
     (if too-long (print-err (cat "[FAIL] size: " (cat path (cat " has " (cat (str (len lines)) " lines (cap 2,000)"))))) nil)
+    (if (fx< (car lf) 0)
+      (print-err (cat "[FAIL] size: " (cat path (cat ":" (cat (str (cdr lf)) ": unbalanced braces, so its functions cannot be measured")))))
+      nil)
     (if fn-long
       (print-err (cat "[FAIL] size: " (cat path (cat ":" (cat (str (cdr lf)) (cat " a function of "
                       (cat (str (car lf)) " lines (cap 150)")))))))
       nil)
-    (fx+ (if too-long 1 0) (if fn-long 1 0))))
+    (fx+ (fx+ (if too-long 1 0) (if fn-long 1 0)) (if (fx< (car lf) 0) 1 0))))
 
 ;; n numbered statement lines with the given indent and line template parts.
 (def- filler ((n i64) (pre str) (post str)) -> str
   (if (fx<= n 0) "" (cat pre (cat (str n) (cat post (filler (fx- n 1) pre post))))))
 
 ;; Over-cap fixtures the scanners must flag: a C function whose brace-to-brace span is exactly 150 lines but
-;; whose two-line declaration makes it 152, and a 151-line method nested in a module's impl. Returns the
-;; failure count.
+;; whose two-line declaration makes it 152, with an unmatched { inside an #if 0 block that the compiler never
+;; sees; a 151-line method nested in a module's impl; and a source whose live braces do not balance, which
+;; must fail closed. Returns the failure count.
 (def- size-canaries ((dir str)) -> i64 (!io !fs !fs-ro)
   (let* ((cpath (cat dir "/canary_next_line_brace.c"))
          (apath (cat dir "/canary_nested.aln"))
-         (_ (write-file cpath (cat "static int f(int x,\n             int y)\n{\n" (cat (filler 147 "    x += " ";\n") "    return x + y;\n}\n"))))
+         (_ (write-file cpath (cat "static int f(int x,\n             int y)\n{\n#if 0\n    if (x) {\n#endif\n"
+                                    (cat (filler 144 "    x += " ";\n") "    return x + y;\n}\nint g(void) { return 0; }\n"))))
          (_ (write-file apath (cat "(module m\n  (export f)\n  (impl Thing\n    ;; f\n    (def f ((x i64)) -> i64\n      (fx+ x\n"
                                     (cat (filler 149 "        " "\n") "        0))))\n"))))
-         (cl (c-longest (read-file cpath) 0 (len (read-file cpath)) 1 0 0 -1 -1 (cons 0 0)))
+         (cl (c-measure (read-file cpath)))
          (al (aln-longest (read-file apath) 0 (len (read-file apath)) 1 0 -1 -1 (cons 0 0)))
-         (ok (and (fx> (car cl) 150) (fx> (car al) 150))))
+         (unbalanced (c-measure "int f(void) {\n    if (1) {\n    return 0;\n}\n"))
+         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0))))
     (if ok
-      (progn (print (cat "[PASS] size canaries: a C function with a two-line signature (" (cat (str (car cl)) (cat " lines) and an impl-nested method ("
-                         (cat (str (car al)) " lines) are measured")))))
+      (progn (print (cat "[PASS] size canaries: a C function with a two-line signature and a dead #if 0 brace (" (cat (str (car cl))
+                         (cat " lines) and an impl-nested method (" (cat (str (car al)) " lines) are measured; unbalanced braces fail closed")))))
              0)
       (progn (print-err (cat "[FAIL] size canaries: measured " (cat (str (car cl)) (cat " and " (cat (str (car al)) " lines, want > 150 each")))))
              1))))
