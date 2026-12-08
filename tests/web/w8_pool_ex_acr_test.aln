@@ -508,6 +508,79 @@
            (equal (get-or (pool/httppoolresp-headers ok) "x-a" "") "1, 2")
            (equal (get-or (pool/httppoolresp-headers ok) "set-cookie" "") "a=1, b=2")))))
 
+;; TLS peer that finishes the handshake and then trickles 1 byte every 250 ms (never draining a multi-MiB POST)
+;; until the client aborts at its absolute deadline, then closes cleanly.
+(def- slow-tls-write-peer ((lfd i64) (cfg tls/TLSServerCfg) (done (pid i64))) -> bool (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null fd) nil
+      (let ((c (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+        (if (not (null c))
+          (slow-tls-drip-loop fd 16)
+          nil)
+        (net/acr-tcp-close fd)
+        (send done 1)
+        t))))
+
+;; Drain 1 raw ciphertext byte per 250 ms while the peer is still open so TCP stays alive but backpressured.
+(def- slow-tls-drip-loop ((fd i64) (steps i64)) -> bool (!io !actors)
+  (if (fx<= steps 0) t
+    (let ((b (net/acr-tcp-read-opt fd 1 250)))
+      (if (or (null b) (equal b "")) t
+        (progn (sleep-ms 250) (slow-tls-drip-loop fd (fx- steps 1)))))))
+
+;; TLS peer that finishes the handshake and reads one application record, echoing "ok" back.
+(def- quick-tls-echo-peer ((lfd i64) (cfg tls/TLSServerCfg)) -> bool (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null fd) nil
+      (let* ((c (tls/acr-tls-accept-fd-opts fd cfg 5000))
+             (rd (if (null c) nil (tls/acr-tls-read c 5000)))
+             (c1 (if (or (null rd) (not (equal (cdr rd) "ping"))) nil (tls/acr-tls-write (car rd) "pong"))))
+        (if (not (null c1)) (tls/acr-tls-close c1) (net/acr-tcp-close fd))
+        t))))
+
+;; Verify acr-tls-write-deadline enforces absolute deadlines directly (including <= 0 fail-closed) and inside
+;; http-pool-request-pinned-ex against a slow-drip TLS peer that would otherwise stall 10 s per 64 KiB batch.
+(def- test-tls-write-deadline () -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs)))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1")))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pk) (null cfg) (null lp)) (chk "TLS write deadline setup" nil)
+      (let* ((lfd (car lp)) (port (cdr lp))
+             ;; 1. In-budget acr-tls-write-deadline succeeds cleanly.
+             (_e1 (spawn quick-tls-echo-peer (list lfd cfg)))
+             (c0 (tls/acr-tls-connect-pinned "127.0.0.1" port pk 5000))
+             (c1 (if (null c0) nil (tls/acr-tls-write-deadline c0 "ping" (fx+ (net/acr-monotonic-ns) 5000000000))))
+             (rd (if (null c1) nil (tls/acr-tls-read c1 5000))))
+        (chk "acr-tls-write-deadline succeeds within deadline" (and (not (null rd)) (equal (cdr rd) "pong")))
+        (if (not (null rd)) (tls/acr-tls-close (car rd)) nil)
+        ;; 2. Negative deadline fails closed at once (never infinite) and retires/closes the connection.
+        (spawn quick-tls-echo-peer (list lfd cfg))
+        (let* ((cn (tls/acr-tls-connect-pinned "127.0.0.1" port pk 5000))
+               (t0 (net/acr-monotonic-ns))
+               (rn (if (null cn) nil (tls/acr-tls-write-deadline cn "ping" -1)))
+               (ms-n (since-ms t0))
+               (stale (if (null cn) nil (tls/acr-tls-write cn "ping"))))
+          (chk "acr-tls-write-deadline negative deadline fails closed immediately"
+            (and (not (null cn)) (null rn) (null stale) (fx< ms-n 250))))
+        ;; 3. Slow-drip TLS peer under http-pool-request-pinned-ex aborts at the ~450 ms request deadline
+        ;;    instead of stalling 10 s per 64 KiB batch, and leaves no leaked pool slot.
+        (let* (((me (pid i64)) (self))
+               (_sp (spawn slow-tls-write-peer (list lfd cfg me)))
+               (p (pool/http-pool-new (pool/http-pool-default-opts)))
+               (d (pool/http-pool-dial "127.0.0.1" "alien" "slow-tls-write" (map 'pin pk)))
+               (big (rep-str (rep-str (rep-str "w" 64 nil) 64 nil) 2048 nil))
+               (t1 (net/acr-monotonic-ns))
+               (r (pool/http-pool-request-pinned-ex p "https" d port "POST" "/upload" (map) big (opts 450 65536 0 t)))
+               (ms-w (since-ms t1))
+               (st (pool/http-pool-stats p)))
+          (chk (cat "HTTPS slow-drip write aborts at deadline (got " (tag r) " in " (str ms-w) " ms)")
+            (and (equal (tag r) "timeout") (fx< ms-w 1800)))
+          (chk "HTTPS slow-drip write leaves pool clean"
+            (and (fx= (pool/httppoolstats-active-conns st) 0) (fx= (pool/httppoolstats-idle-conns st) 0)))
+          (chk "slow-drip TLS pool close" (pool/http-pool-close p))
+          (recv-match (_ t) ((:after 4000) nil)))
+        (net/acr-tcp-close lfd)))))
+
 ;; Every suite; prints the PASS marker.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((lp (net/acr-tcp-listen-opt 0)) (_ (chk "listen" (not (null lp)))) (lfd (if (null lp) -1 (car lp))) (port (if (null lp) 0 (cdr lp)))
@@ -528,6 +601,7 @@
     (test-tls-script 'delay 5000 "ok:200")
     (test-tls-script 'delay 650 "timeout")
     (test-negative-tls-deadline)
+    (test-tls-write-deadline)
     (test-lease-holder-down nil)
     (test-lease-holder-down t)
     (test-tls-holder-down)

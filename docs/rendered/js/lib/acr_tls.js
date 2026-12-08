@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 163 fns, 3 structs | 70 effectful]
+// [Alien pure view (js) | 164 fns, 3 structs | 71 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -63,7 +63,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -2519,18 +2519,26 @@ function acr_tls__tlsSealKu(c, request) {
 }
 
 /**
- * Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
- * nil means the offset is no longer available to TLS and this batch must never be retried.
+ * Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+ * 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+ * offset is no longer available to TLS and this batch must never be retried.
  */
 // local
-/** @param {AcrTls__TLSConnection} c @param {readonly string[]} acc @caps !io @returns {boolean} */
-function acr_tls__tlsFlush(c, acc) {
+/** @param {AcrTls__TLSConnection} c @param {readonly string[]} acc @param {bigint} deadline @caps !io @returns {boolean} */
+function acr_tls__tlsFlush(c, acc, deadline) {
   return (
     (acc === null)
       ? true
       : (() => {
-        const pending = bytesConcat(reverse(acc));
-        return al_equal(acrTcpWriteOpt(acr_tls__tlsconnectionFd(c), pending, 10000n), al_len(pending));
+        const left = tlsMsLeft(deadline);
+        return (
+          (!(left === 0n))
+            ? (() => {
+              const pending = bytesConcat(reverse(acc));
+              return al_equal(acrTcpWriteOpt(acr_tls__tlsconnectionFd(c), pending, ((left < 0n) ? 10000n : left)), al_len(pending));
+            })()
+            : null
+        );
       })()
   );
 }
@@ -2571,15 +2579,15 @@ function acr_tls__tlsSealBatch(c, data, off, acc, n) {
  * these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
  */
 // local
-/** @param {AcrTls__TLSConnection} c @param {string} data @param {bigint} off @caps !io @returns {(AcrTls__TLSConnection | null)} */
-function acr_tls__tlsWriteLoop(c, data, off) {
+/** @param {AcrTls__TLSConnection} c @param {string} data @param {bigint} off @param {bigint} deadline @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsWriteLoop(c, data, off, deadline) {
   const b = acr_tls__tlsSealBatch(c, data, off, null, 0n);
-  if (((b === null) || (!(al_truthy(acr_tls__tlsFlush(c, al_at(b, 2n))))))) {
+  if (((b === null) || (!(al_truthy(acr_tls__tlsFlush(c, al_at(b, 2n), deadline)))))) {
     return tlsAbort(acr_tls__tlsconnectionFd(c));
   } else if ((al_at(b, 1n) >= al_len(data))) {
     return al_at(b, 0n);
   } else {
-    return acr_tls__tlsWriteLoop(al_at(b, 0n), data, al_at(b, 1n));
+    return acr_tls__tlsWriteLoop(al_at(b, 0n), data, al_at(b, 1n), deadline);
   }
 }
 
@@ -2594,7 +2602,24 @@ function acr_tls__acrTlsWrite(conn, data) {
   if ((c === null)) {
     return null;
   } else {
-    return acr_tls__tlsWriteLoop(c, data, 0n);
+    return acr_tls__tlsWriteLoop(c, data, 0n, -1n);
+  }
+}
+
+/**
+ * Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+ * deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+ * nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+ */
+/** @param {AcrTls__TLSConnection} conn @param {string} data @param {bigint} deadlineNs @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__acrTlsWriteDeadline(conn, data, deadlineNs) {
+  const c = acr_tls__tlsClaim(conn, 1n, null);
+  if ((c === null)) {
+    return null;
+  } else if (((deadlineNs <= 0n) || (tlsMsLeft(deadlineNs) === 0n))) {
+    return tlsAbort(acr_tls__tlsconnectionFd(c));
+  } else {
+    return acr_tls__tlsWriteLoop(c, data, 0n, deadlineNs);
   }
 }
 
@@ -2609,7 +2634,7 @@ function acr_tls__acrTlsKeyUpdate(conn, requestPeer) {
     return null;
   } else {
     const ku = acr_tls__tlsSealKu(c, requestPeer);
-    if (((!(ku === null)) && al_truthy(acr_tls__tlsFlush(c, [tail(ku)])))) {
+    if (((!(ku === null)) && al_truthy(acr_tls__tlsFlush(c, [tail(ku)], -1n)))) {
       return head(ku);
     } else {
       return tlsAbort(acr_tls__tlsconnectionFd(conn));
@@ -3156,7 +3181,7 @@ function acr_tls__acrTlsReadDuplex(conn, timeoutMs, notify) {
 /** @param {AcrTls__TLSConnection} c @caps !io @returns {boolean} */
 function acr_tls__tlsSendClose(c) {
   const rec = acr_tls__tlsSealTx(c, 21n, bytesU16Be(256n));
-  return ((!(rec === null)) ? acr_tls__tlsFlush(c, [rec]) : null);
+  return ((!(rec === null)) ? acr_tls__tlsFlush(c, [rec], -1n) : null);
 }
 
 /**

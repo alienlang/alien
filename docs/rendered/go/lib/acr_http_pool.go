@@ -3511,7 +3511,7 @@ func exchangeEx(src hp.Dlsrc, wire string, method string, dl int64, mh int64, mb
 		}
 	}
 	if false {
-		c2 := func() any { if (msLeft(dl) <= 0) { return nil }; return tls.acrTlsWrite(c, wire) }()
+		c2 := tls.acrTlsWriteDeadline(c, wire, dl)
 		if (c2 == nil) {
 			return writeFail(src, dl)
 		} else {
@@ -3832,8 +3832,8 @@ func pinnedExRun(pool HttpPool, origin string, httpsP bool, ip string, port int6
 }
 
 // http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-// "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-// writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+// "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+// TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
 // With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
 // !caps: (!io !fs-ro !actors !try)
 func httpPoolRequestPinnedEx(pool HttpPool, scheme string, d HttpPoolDial, port int64, method string, path string, headers map[string]string, body string, o HttpPoolReqOpts) res.Result[HttpPoolRespEx, HttpPoolErr] {
