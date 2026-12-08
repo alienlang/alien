@@ -6,6 +6,7 @@
 (module touch.inc_compile
   (import touch.fe :as fe)
   (import touch.bc_emit :as bc)
+  (import touch.proto_ids :as p)
   (import result :as res)
   (export TopForm topform-start topform-end topform-raw topform-hash inc-split-forms
           IncSession IncResult IncOk IncErr IncStats incstats-mode incstats-recompiled-fns
@@ -93,9 +94,18 @@
            (if (fx< end 0) nil
              (split-loop src end n (cons (make-topform start end (sub src start end) (cdr scanned)) acc))))))))
 
+  ;; Offset just past a line-0 `#!` shebang, else 0. parse-lisp skips that line of a whole program,
+  ;; so only a single source or the first module of a join can carry one.
+  (def- shebang-end ((src str)) -> i64
+    (if (and (fx>= (len src) 2) (string-eq-at src 0 "#!"))
+      (let ((nl (bytes-find-byte src 2 10)))
+        (if (fx< nl 0) (len src) (fx+ nl 1)))
+      0))
+
   ;; Return top-level list slices in source order, or nil for empty or unsplittable input.
+  ;; Like parse-lisp on a whole program, the reader skips a line-0 `#!` shebang.
   (def inc-split-forms ((src str)) -> (list TopForm)
-    (split-loop src 0 (len src) nil))
+    (split-loop src (shebang-end src) (len src) nil))
 
   ;; Cache source identity separately from the function chunk indexed by fn-idx.
   (struct CachedForm
@@ -190,7 +200,8 @@
     (cold-one src ""))
 
   ;; Concatenate (name . source) modules in order. The newline after each module
-  ;; ends a trailing comment, so the joined forms are exactly the per-module forms.
+  ;; ends a trailing comment, so when every module splits the joined forms are
+  ;; exactly the per-module forms (cold-mods refuses any other compiling join).
   (def- join-loop ((mods (list (pair str str))) (sb !strbuf)) -> str
     (if (null mods) (strbuf-to-str sb)
       (join-loop (cdr mods) (strbuf-push-str! (strbuf-push-str! sb (cdr (car mods))) "\n"))))
@@ -207,23 +218,51 @@
   (def- push-forms ((forms (list TopForm)) (acc (list TopForm))) -> (list TopForm)
     (if (null forms) acc (push-forms (cdr forms) (cons (car forms) acc))))
 
-  ;; Split each module once, recording its hash and form range. A module that
-  ;; cannot be split leaves the form cache empty, so later edits compile cold.
+  ;; Reader slices of every module in order (empty when some module does not split),
+  ;; each module's hash and form range, and the first (name . source) that does not split.
+  (struct ModPlan
+    (forms (list TopForm))
+    (mods (pvec CachedMod))
+    (bad (? (pair str str))))
+
+  ;; Where the reader starts in module i of a join: past a line-0 shebang in the first module only,
+  ;; whose bytes open the joined program (parse-lisp reads a later `#!` line as a top-level atom).
+  (def- mod-start ((src str) (i i64)) -> i64
+    (if (fx= i 0) (shebang-end src) 0))
+
+  ;; Split each module once, recording its hash and form range plus the first
+  ;; module that does not split, whose presence leaves the form cache empty.
   (def- plan-mods ((mods (list (pair str str))) (pos i64) (acc (list TopForm))
-                   (out (pvec CachedMod)) (ok bool)) -> (pair (list TopForm) (pvec CachedMod))
-    (if (null mods) (cons (if ok (reverse acc) nil) out)
+                   (out (pvec CachedMod)) (bad (? (pair str str)))) -> ModPlan
+    (if (null mods) (make-modplan (if (null bad) (reverse acc) nil) out bad)
       (let* ((src (cdr (car mods)))
-             (forms (inc-split-forms src))
+             (from (mod-start src (pvec-len out)))
+             (forms (split-loop src from (len src) nil))
              (n (len forms))
-             (empty (fx= (skip-trivia src 0 (len src)) (len src))))
+             (split (or (> n 0) (fx= (skip-trivia src from (len src)) (len src)))))
         (plan-mods (cdr mods) (+ pos n) (push-forms forms acc)
           (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) pos n))
-          (and ok (or empty (> n 0)))))))
+          (if (or split (not (null bad))) bad (car mods))))))
 
-  ;; Cold-compile the joined program and seed a module-aware session.
+  ;; A module that does not end on a top-level form boundary, with its own reader diagnostic.
+  (def- boundary-err ((name str) (src str)) -> IncResult
+    (IncErr (p/AM-ERR-INVALID)
+            (cat "parse error: " name ": "
+                 (match (res/parse-lisp-result src)
+                   ((res/Err e) e)
+                   ((res/Ok _) "a top-level form crosses the module boundary")))))
+
+  ;; Cold-compile the joined program and seed a module-aware session. The frontend
+  ;; accepts only top-level list forms, so a join that compiles although a module
+  ;; does not split has a form spanning two files (an open form or string absorbing
+  ;; the next module): refuse it instead of publishing the stitched program.
   (def- cold-mods ((mods (list (pair str str))) (schema str)) -> IncResult
-    (let ((plan (plan-mods mods 0 nil (pvec-empty) t)))
-      (compile-cold (inc-join-modules mods) (car plan) (cdr plan) schema)))
+    (let* ((plan (plan-mods mods 0 nil (pvec-empty) nil))
+           (bad (modplan-bad plan))
+           (r (compile-cold (inc-join-modules mods) (modplan-forms plan) (modplan-mods plan) schema)))
+      (match r
+        ((IncErr _ _) r)
+        ((IncOk _ _ _ _) (if (null bad) r (boundary-err (car bad) (cdr bad)))))))
 
   ;; Compile an ordered list of (name . source) modules as one app.
   (def inc-compile-modules ((mods (list (pair str str)))) -> IncResult
@@ -375,7 +414,7 @@
            (schema (fe/mirmod-schema-hash-bytes (incsession-meta sess)))
            (initial (make-stagededit old (incsession-fns sess) (incsession-pools sess) nil)))
       (if (fx= (pvec-len old) 0) (cold-one new-src schema)
-        (match (stage-edits sess new-src 0 (len new-src) 0 (pvec-len old) initial)
+        (match (stage-edits sess new-src (shebang-end new-src) (len new-src) 0 (pvec-len old) initial)
           ((res/None) (cold-one new-src schema))
           ((res/Some edit) (publish sess edit (ColdOne new-src) schema (pvec-empty)))))))
 
@@ -394,7 +433,7 @@
           ((not (equal name (cachedmod-name old))) (res/None))
           ((equal sha (cachedmod-sha old)) (stage-mods sess (cdr mods) cached (fx+ i 1) edit (pvec-push acc old)))
           (t
-           (match (stage-edits sess src 0 (len src) first (fx+ first count) edit)
+           (match (stage-edits sess src (mod-start src i) (len src) first (fx+ first count) edit)
              ((res/None) (res/None))
              ((res/Some e)
               (stage-mods sess (cdr mods) cached (fx+ i 1) e (pvec-push acc (make-cachedmod name sha first count))))))))))
