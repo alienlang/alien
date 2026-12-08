@@ -113,6 +113,18 @@ private func xaAcrRtSchedInitTc() -> Any? {
                 ["store", "i64", ["i64->ptr", ["+", "tc", 122976]], 0, 0],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 184]], 0, 0],
                 [
+                    "let",
+                    [["pol", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_max"]], 0]]],
+                    [
+                        "store",
+                        "i64",
+                        ["i64->ptr", ["+", "tc", 122992]],
+                        0,
+                        ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"]
+                    ]
+                ],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 123000]], 0, 0],
+                [
                     "ret",
                     [
                         "call",
@@ -2481,15 +2493,30 @@ private func xaAcrRtSchedWorkerLoop() -> Any? {
                                     "if",
                                     ["!=", "started", 0],
                                     [
-                                        "call-void",
-                                        "rt_acr_tc_snapshot",
-                                        "ntc",
+                                        "progn",
                                         [
-                                            "+",
-                                            ["+", ["load", "i64", ["i64->ptr", "act"], 40], ["load", "i64", ["i64->ptr", "act"], 48]],
-                                            2560
+                                            "call-void",
+                                            "rt_acr_tc_snapshot",
+                                            "ntc",
+                                            [
+                                                "+",
+                                                ["+", ["load", "i64", ["i64->ptr", "act"], 40], ["load", "i64", ["i64->ptr", "act"], 48]],
+                                                2560
+                                            ],
+                                            1
                                         ],
-                                        1
+                                        [
+                                            "let",
+                                            [["pol", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_max"]], 0]]],
+                                            [
+                                                "store",
+                                                "i64",
+                                                ["i64->ptr", ["+", "ntc", 122992]],
+                                                0,
+                                                ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"]
+                                            ]
+                                        ],
+                                        ["store", "i64", ["i64->ptr", ["+", "ntc", 123000]], 0, 0]
                                     ]
                                 ],
                                 ["store-rel", "i64", ["i64->ptr", "act"], 32, "ntc"]

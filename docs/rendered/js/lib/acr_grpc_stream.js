@@ -433,10 +433,10 @@ function acr_grpc_stream__grpcMaxConnBuf() {
   return 16777216n;
 }
 
-/** Total unread request bytes held in a streaming input buffer and its decoded message queue. */
+/** Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead). */
 /** @param {AcrGrpcStream__GrpcInput} buf @param {AcrGrpcStream__MsgQueue} mq @returns {bigint} */
 function acr_grpc_stream__grpcInBuffered(buf, mq) {
-  return al_wrap((al_wrap((al_len(acr_grpc_stream__grpcinputPrefix(buf)) + acr_grpc_stream__grpcinputBuffered(buf))) + acr_grpc_stream__msgqueueBytes(mq)));
+  return al_wrap((al_wrap((al_len(acr_grpc_stream__grpcinputPrefix(buf)) + acr_grpc_stream__grpcinputBuffered(buf))) + al_wrap((acr_grpc_stream__msgqueueBytes(mq) + al_wrap((acr_grpc_stream__msgqueueCount(mq) * 64n))))));
 }
 
 /** Subtract released bytes from a connection buffer counter, clamping at zero. */

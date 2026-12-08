@@ -882,6 +882,8 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"bytes_chacha20_poly1305_open", 4},
 			[]any{"bytes_sha512", 1},
 			[]any{"bytes_sha384", 1},
+			[]any{"bytes_sha1", 1},
+			[]any{"bytes_hmac_sha1", 2},
 			[]any{"bytes_blake2b", 3},
 			[]any{"bytes_blake2b_param", 5},
 			[]any{"bytes_keccak_f1600", 1},

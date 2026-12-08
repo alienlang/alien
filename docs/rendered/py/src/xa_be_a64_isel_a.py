@@ -3612,8 +3612,8 @@ def xa_be_a64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st):
         __th_1 = st
         __th_2 = xa_be_a64_emit([sym("mrs-sysreg"), 16, enc], __th_1)
         __th_3 = xa_be_a64_emit([sym("cset"), 17, "ne"], __th_2)
-        __th_4 = xa_be_a64_store_gpr(d0, 16, __th_3)
-        return xa_be_a64_store_gpr(d1, 17, __th_4)
+        __th_4 = xa_be_a64_store_gpr(d1, 17, __th_3)
+        return xa_be_a64_store_gpr(d0, 16, __th_4)
     elif al_equal(kind, "a64-hvc0"):
         return xa_be_a64_lower_isa_smccc(sym("hvc"), dsts, args, loc_map, vmap, fr, data_map, st)
     elif al_equal(kind, "a64-smc0"):

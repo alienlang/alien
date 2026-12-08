@@ -383,9 +383,9 @@ export namespace acr_grpc_stream {
     return 16777216n;
   }
 
-  /** Total unread request bytes held in a streaming input buffer and its decoded message queue. */
+  /** Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead). */
   export function grpcInBuffered(buf: GrpcInput, mq: MsgQueue): bigint {
-    return al_wrap((al_wrap((al_len(grpcinputPrefix(buf)) + grpcinputBuffered(buf))) + msgqueueBytes(mq)));
+    return al_wrap((al_wrap((al_len(grpcinputPrefix(buf)) + grpcinputBuffered(buf))) + al_wrap((msgqueueBytes(mq) + al_wrap((msgqueueCount(mq) * 64n))))));
   }
 
   /** Subtract released bytes from a connection buffer counter, clamping at zero. */

@@ -2743,8 +2743,8 @@
          (->> st
            (xa-be-a64-emit (list 'mrs-sysreg 16 enc))
            (xa-be-a64-emit (list 'cset 17 "ne"))
-           (xa-be-a64-store-gpr d0 16)
-           (xa-be-a64-store-gpr d1 17))))
+           (xa-be-a64-store-gpr d1 17)
+           (xa-be-a64-store-gpr d0 16))))
       ((equal kind "a64-hvc0") (xa-be-a64-lower-isa-smccc 'hvc dsts args loc-map vmap fr data-map st))
       ((equal kind "a64-smc0") (xa-be-a64-lower-isa-smccc 'smc dsts args loc-map vmap fr data-map st))
       ((equal kind "a64-wfi") (xa-be-a64-emit (list 'wfi) st))
