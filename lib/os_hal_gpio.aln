@@ -263,7 +263,7 @@
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
 
-  ;; Step pin level write: writes masked GPIODATA or GPSET/GPCLR, fences, and reads back level.
+  ;; Step pin level write: verifies GPIO mux and output direction ownership before writing and checking pad readback.
   (def- step-write ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ph (ht/drvstate-phase st))
           (k (at ws 1))
@@ -273,36 +273,50 @@
       (match ev
         ((ht/EvStart)
           (cond
-            ((not (fx= ph 0))
-             (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+            ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
             ((fx= k (GPIO-KIND-PL061))
-             (let ((off (pl061-mask-off pin)) (wv (if (fx= val 1) (fxshl 1 pin) 0)))
-               (ht/drv-continue (next-st 20 ws)
-                                (list (ht/MmioWr w off 4 wv 0)
-                                      (ht/Fence (ht/FENCE-WRITE))
-                                      (ht/MmioRd w off 4 20)))))
+             (ht/drv-continue (next-st 21 ws) (list (ht/MmioRd w (PL061-AFSEL) 4 21))))
             (t
-             (let ((woff (fx+ (if (fx= val 1) (BCM-GPSET0) (BCM-GPCLR0)) (bcm-bank-off pin)))
-                   (roff (fx+ (BCM-GPLEV0) (bcm-bank-off pin))))
-               (ht/drv-continue (next-st 20 ws)
-                                (list (ht/MmioWr w woff 4 (bcm-bank-bit pin) 0)
-                                      (ht/Fence (ht/FENCE-WRITE))
-                                      (ht/MmioRd w roff 4 20)))))))
+             (ht/drv-continue (next-st 22 ws) (list (ht/MmioRd w (bcm-fsel-off pin) 4 22))))))
         ((ht/EvRead tg lo _)
-          (if (and (fx= ph 20) (fx= tg 20))
-            (let ((bit
-                    (cond
-                      ((fx= k (GPIO-KIND-PL061))
-                       (if (fx= (fxand lo (fxshl 1 pin)) 0) 0 1))
-                      ((fx= (fxand lo (bcm-bank-bit pin)) 0) 0)
-                      (t 1))))
-              (if (fx= bit val)
-                (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvInt bit) 0))
-                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" bit))))
-            (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
-        (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
+          (cond
+            ((and (fx= ph 21) (fx= tg 21))
+             (if (not (fx= (fxand (fxshr lo pin) 1) 0))
+               (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))
+               (ht/drv-continue (next-st 22 ws) (list (ht/MmioRd w (PL061-DIR) 4 22)))))
+            ((and (fx= ph 22) (fx= tg 22))
+             (cond
+               ((fx= k (GPIO-KIND-PL061))
+                (if (not (fx= (fxand (fxshr lo pin) 1) (GPIO-DIR-OUT)))
+                  (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))
+                  (let ((off (pl061-mask-off pin)) (wv (if (fx= val 1) (fxshl 1 pin) 0)))
+                    (ht/drv-continue (next-st 20 ws)
+                                     (list (ht/MmioWr w off 4 wv 0)
+                                           (ht/Fence (ht/FENCE-WRITE))
+                                           (ht/MmioRd w off 4 20))))))
+               ((not (fx= (fxand (fxshr lo (bcm-fsel-shift pin)) 7) (GPIO-DIR-OUT)))
+                (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo)))
+               (t
+                (let ((woff (fx+ (if (fx= val 1) (BCM-GPSET0) (BCM-GPCLR0)) (bcm-bank-off pin)))
+                      (roff (fx+ (BCM-GPLEV0) (bcm-bank-off pin))))
+                  (ht/drv-continue (next-st 20 ws)
+                                   (list (ht/MmioWr w woff 4 (bcm-bank-bit pin) 0)
+                                         (ht/Fence (ht/FENCE-WRITE))
+                                         (ht/MmioRd w roff 4 20)))))))
+            ((and (fx= ph 20) (fx= tg 20))
+             (let ((bit
+                     (cond
+                       ((fx= k (GPIO-KIND-PL061))
+                        (if (fx= (fxand lo (fxshl 1 pin)) 0) 0 1))
+                       ((fx= (fxand lo (bcm-bank-bit pin)) 0) 0)
+                       (t 1))))
+               (if (fx= bit val)
+                 (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvInt bit) 0))
+                 (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" bit)))))
+            (t (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_STATE" ph))))))
 
   ;; Total GPIO control-plane transducer (DrvState, DevEvent) -> DrvStep.
   (def gpio-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
