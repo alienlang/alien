@@ -1950,6 +1950,7 @@
       ((equal h "quote")
        (cond
          ((not (pairp args)) nil)
+         ((eq (car args) t) 'bool)
          ((and (symbolp (car args)) (not (null (car args)))) 'sym)
          ((f64p (car args)) 'f64)
          ((stringp (car args)) 'str)
