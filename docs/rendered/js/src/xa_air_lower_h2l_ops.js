@@ -3304,7 +3304,7 @@ function xaAirH2lFpxNarrow(op, orig, kmap, dst, st) {
 // local
 function xaAirH2lLowerRtNumber(ins, dsts, origArgs, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, cname, blop, cpred) {
   if ((al_truthy(dst) &&
-    al_truthy(xaStrIn(cname, "rt_b_f64_fma", "rt_b_f32_fma")) &&
+    (al_equal(cname, "rt_b_f64_fma") || al_equal(cname, "rt_b_f32_fma")) &&
     (xaListLen(args) === 4n))) {
     return xaAirH2lFpxFma(al_equal(cname, "rt_b_f32_fma"), args, origArgs, kmap, dst, facts, attrs, st0);
   } else if ((al_truthy(dst) && al_equal(cname, "rt_b_f16_bits_to_f32") && (xaListLen(args) === 2n))) {

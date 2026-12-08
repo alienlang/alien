@@ -1193,16 +1193,13 @@ export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
     al_equal(op, "l.srem") ||
     al_equal(op, "l.urem"))) {
     return cons("rt_div_zero", acc);
-  } else if (al_truthy(xaStrIn(
-    op,
-    "l.fma",
-    "l.fmsub",
-    "v.fma",
-    "l.f16.widen",
-    "l.f16.narrow",
-    "v.f16.widen",
-    "v.f16.narrow"
-  ))) {
+  } else if ((al_equal(op, "l.fma") ||
+    al_equal(op, "l.fmsub") ||
+    al_equal(op, "v.fma") ||
+    al_equal(op, "l.f16.widen") ||
+    al_equal(op, "l.f16.narrow") ||
+    al_equal(op, "v.f16.widen") ||
+    al_equal(op, "v.f16.narrow"))) {
     const ty = nth(1n, head(xaAirInstDsts(ins)));
     const lane = (pairp(ty) ? al_str(nth(1n, ty)) : ty);
     const lanes = (pairp(ty) ? nth(2n, ty) : 1n);
