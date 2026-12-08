@@ -350,12 +350,16 @@
                           (fxor (bytes-u32-at tag 12) 2147483648)))
       data))
 
+  ;; Runtime string concatenation ceiling minus the 16-byte AEAD tag (64 MiB - 16 B).
+  (def- siv-max-pt () -> i64 67108848)
+
   ;; RFC 8452 AES-256-GCM-SIV seal: Ok (ct || 16-byte tag). A repeated nonce reveals only whether two (aad, pt)
-  ;; pairs are equal. Err on a nonce that is not 12 bytes or inputs over 2^36 bytes.
+  ;; pairs are equal. Err on a nonce that is not 12 bytes or inputs exceeding the 64 MiB runtime output cap.
   (def aes256-gcm-siv-seal ((key GcmSiv256Key) (nonce str) (aad str) (pt str)) -> (res/Result str str)
     (cond
       ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
-      ((or (fx> (len pt) (siv-max)) (fx> (len aad) (siv-max))) (res/Err "aes256-gcm-siv: input exceeds 2^36 bytes"))
+      ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
+      ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
       (t (let* ((kp (siv-keys (funcall (gcmsiv256key-k key)) nonce))
                 (tag (siv-tag (cdr kp) (car kp) nonce aad pt)))
            (res/Ok (cat (siv-ctr (cdr kp) tag pt) tag))))))
@@ -453,22 +457,27 @@
       ((fx> n (fx- vlimit vol)) "crypto_safe: AEAD stream volume limit reached (rekey)")
       (t "")))
 
-  ;; Seal with the sender state x: the next state and the result. A refusal closes the stream for good.
+  ;; Seal with the sender state x: the next state and the result. A refusal or final-seal failure closes the stream.
   (def- tx-step ((x AeadTx) (aad str) (pt str) (final bool)) -> (pair AeadTx (res/Result str str))
     (let ((why (refusal (aeadtx-closed x) (aeadtx-ctr x) (aeadtx-limit x) (aeadtx-vol x) (aeadtx-vlimit x) (len pt))))
-      (if (fx> (len why) 0)
-        (cons (aeadtx-with-closed x t) (res/Err why))
-        (match (aead-call (aeadtx-alg x) t (funcall (aeadtx-key x)) (msg-nonce (aeadtx-iv x) (aeadtx-ctr x) final)
-                          aad pt)
-          ((res/Ok ct)
-           (cons (make-aeadtx (aeadtx-alg x) (aeadtx-key x) (aeadtx-iv x) (fx+ (aeadtx-ctr x) 1) (aeadtx-limit x)
-                              (fx+ (aeadtx-vol x) (len pt)) (aeadtx-vlimit x) final)
-                 (res/Ok ct)))
-          ((res/Err e) (cons x (res/Err e)))))))
+      (cond
+        ((fx> (len why) 0) (cons (aeadtx-with-closed x t) (res/Err why)))
+        ((fx> (len pt) (siv-max-pt))
+         (cons (if final (aeadtx-with-closed x t) x)
+               (res/Err "crypto_safe: plaintext exceeds 64 MiB runtime output cap")))
+        (t
+         (match (aead-call (aeadtx-alg x) t (funcall (aeadtx-key x)) (msg-nonce (aeadtx-iv x) (aeadtx-ctr x) final)
+                           aad pt)
+           ((res/Ok ct)
+            (cons (make-aeadtx (aeadtx-alg x) (aeadtx-key x) (aeadtx-iv x) (fx+ (aeadtx-ctr x) 1) (aeadtx-limit x)
+                               (fx+ (aeadtx-vol x) (len pt)) (aeadtx-vlimit x) final)
+                  (res/Ok ct)))
+           ((res/Err e) (cons (if final (aeadtx-with-closed x t) x) (res/Err e))))))))
 
-  ;; Open with the receiver state x: verify-before-release; any failure closes the stream for good.
+  ;; Open with the receiver state x: verify-before-release; enforces volume budget before opening and closes on failure.
   (def- rx-step ((x AeadRx) (aad str) (ct str) (final bool)) -> (pair AeadRx (res/Result str str))
-    (let ((why (refusal (aeadrx-closed x) (aeadrx-ctr x) (aeadrx-limit x) (aeadrx-vol x) (aeadrx-vlimit x) 0)))
+    (let* ((pt-len (if (fx>= (len ct) 16) (fx- (len ct) 16) 0))
+           (why (refusal (aeadrx-closed x) (aeadrx-ctr x) (aeadrx-limit x) (aeadrx-vol x) (aeadrx-vlimit x) pt-len)))
       (if (fx> (len why) 0)
         (cons (aeadrx-with-closed x t) (res/Err why))
         (match (aead-call (aeadrx-alg x) nil (funcall (aeadrx-key x)) (msg-nonce (aeadrx-iv x) (aeadrx-ctr x) final)
