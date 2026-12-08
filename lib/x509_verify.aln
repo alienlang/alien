@@ -310,8 +310,9 @@
         (if (and (not is-leaf?) (self-issued? c))
           (nc-chain-name-count (cdr certs) nil acc)
           (let* ((san (xext/x509extensions-san (xext/x509cert-extensions c)))
+                 (dn-n (len (xext/x509name-attrs (xext/x509cert-subject c))))
                  (n (fx+ (fx+ (len (xext/subjectaltname-dns-names san)) (len (xext/subjectaltname-ip-bytes san)))
-                         (fx+ (len (xext/subjectaltname-emails san)) (fx+ (len (xext/subjectaltname-uris san)) 2)))))
+                         (fx+ (len (xext/subjectaltname-emails san)) (fx+ (len (xext/subjectaltname-uris san)) (fx+ dn-n 1))))))
             (nc-chain-name-count (cdr certs) nil (fx+ acc n)))))))
 
   (def- nc-work-cost ((ca xext/X509Cert) (chain-rev (list xext/X509Cert))) -> i64

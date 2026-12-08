@@ -741,6 +741,26 @@ func xaAirRtW1dSha256BlockRoutine() any {
 							},
 						},
 					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("wbase"), alSym("i64"), []any{alSym("ptr->i64"), alSym("wbuf")}},
+							[]any{alSym("wi"), alSym("i64"), 0},
+						},
+						[]any{
+							alSym("while"),
+							[]any{alSym("<"), alSym("wi"), 264},
+							[]any{
+								alSym("store-rel"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("wbase"), alSym("wi")}},
+								0,
+								0,
+							},
+							[]any{alSym("set!"), alSym("wi"), []any{alSym("+"), alSym("wi"), 8}},
+						},
+					},
+					[]any{alSym("fence")},
 				},
 			},
 		},
