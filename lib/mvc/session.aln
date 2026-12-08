@@ -62,8 +62,26 @@
            (and (or (fx= c21 65) (fx= c21 81) (fx= c21 103) (fx= c21 119))
                 (b64u-chars-loop sid 0 21)))))
 
-  ;; Serialize SessionData directly into one pre-sized !strbuf (sid is already verified [A-Za-z0-9_-]).
-  (def- encode-payload ((s mvc/SessionData)) -> str
+  ;; True iff n fits the 1..18 digit decimal fields parse-dec-until accepts.
+  (def- dec18-p ((n i64)) -> bool
+    (and (fx>= n 0) (fx< n 1000000000000000000)))
+
+  ;; Compact flash-free payload "~<sid22>.<uid>.<ep>.<abs>." (~39 B instead of ~64 B of JSON), so the sealed frame
+  ;; fits one ChaCha20 block; nil when the session carries a flash or a field the strict decoder would reject.
+  (def- encode-compact ((s mvc/SessionData)) -> (? str)
+    (let ((sid (mvc/sessiondata-sid s)) (uid (mvc/sessiondata-uid s)) (ep (mvc/sessiondata-epoch s))
+          (ab (mvc/sessiondata-abs-exp s)))
+      (if (and (match (mvc/sessiondata-flash s) ((mvc/FlashNone) t) (_ nil))
+               (sid-valid-p sid) (dec18-p uid) (dec18-p ep) (dec18-p ab))
+        (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-new 64) 126) sid))
+               ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb0 46) uid))
+               ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 46) ep))
+               ((sb3 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb2 46) ab)))
+          (strbuf-to-str (strbuf-push-byte! sb3 46)))
+        nil)))
+
+  ;; JSON session payload {"sid":...,"uid":N,"ep":N,"abs":N[,"fn"|"fa":...]}.
+  (def- encode-json-payload ((s mvc/SessionData)) -> str
     (let* ((sid (mvc/sessiondata-sid s))
            ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 96) "{\"sid\":"))
            ((sb1 !strbuf) (if (sid-valid-p sid)
@@ -77,6 +95,11 @@
                             ((mvc/FlashNotice msg) (strbuf-push-str! (strbuf-push-str! sb4 ",\"fn\":") (json/quote-str msg)))
                             ((mvc/FlashAlert msg) (strbuf-push-str! (strbuf-push-str! sb4 ",\"fa\":") (json/quote-str msg))))))
       (strbuf-to-str (strbuf-push-byte! sb5 125))))
+
+  ;; Serialize SessionData directly into one pre-sized !strbuf (sid is already verified [A-Za-z0-9_-]).
+  ;; Flash-free sessions use the compact form; JSON remains for flash payloads and is always accepted on open.
+  (def- encode-payload ((s mvc/SessionData)) -> str
+    (let ((c (encode-compact s))) (if (null c) (encode-json-payload s) c)))
 
   (def- (decode-flash a) ((obj (map str a))) -> (res/Result mvc/Flash str)
     (let ((fn (get obj "fn")) (fa (get obj "fa")))
@@ -122,7 +145,25 @@
                     (let ((s (mvc/make-sessiondata (sub p 8 30) (car u) (car ep) (car ab) (mvc/FlashNone) nil)))
                       (if (data-valid-p s now) s nil)))))))))))
 
-  (def- decode-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
+  ;; Strict parser for the compact payload: exact layout, canonical 1..18 digit fields, nothing after the final dot.
+  (def- decode-compact ((p str) (now i64)) -> (? mvc/SessionData)
+    (let ((n (len p)))
+      (if (or (fx< n 30) (not (fx= (byte p 0) 126)) (not (fx= (byte p 23) 46)))
+        nil
+        (let ((u (parse-dec-until p 24 n 46 0 0)))
+          (if (null u)
+            nil
+            (let ((ep (parse-dec-until p (fx+ (cdr u) 1) n 46 0 0)))
+              (if (null ep)
+                nil
+                (let ((ab (parse-dec-until p (fx+ (cdr ep) 1) n 46 0 0)))
+                  (if (or (null ab) (not (fx= (fx+ (cdr ab) 1) n)))
+                    nil
+                    (let ((s (mvc/make-sessiondata (sub p 1 23) (car u) (car ep) (car ab) (mvc/FlashNone) nil)))
+                      (if (data-valid-p s now) s nil)))))))))))
+
+  ;; Decode the JSON payload: canonical fast path first, then the full strict JSON parser.
+  (def- decode-json-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
     (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge")
       (let ((fast (decode-canonical-fast payload now)))
         (if (not (null fast))
@@ -135,6 +176,15 @@
                  (let ((s (mvc/make-sessiondata (json/get-str obj "sid" "") (payload-int obj "uid")
                             (payload-int obj "ep") (payload-int obj "abs") flash nil)))
                    (if (data-valid-p s now) (res/Ok s) (res/Err "session: expired or invalid payload")))))))))))
+
+  ;; Decode an opened payload: '~' selects the strict compact form, anything else the JSON forms.
+  (def- decode-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
+    (cond
+      ((fx> (len payload) 2000) (res/Err "ErrSessionTooLarge"))
+      ((and (fx> (len payload) 0) (fx= (byte payload 0) 126))
+       (let ((c (decode-compact payload now)))
+         (if (null c) (res/Err "session: expired or invalid payload") (res/Ok c))))
+      (t (decode-json-payload payload now))))
 
   (def session-cookie-open ((cfg mw/CookieCfg) (value str) (now i64)) -> (res/Result mvc/SessionData str)
     (match (mw/cookie-open cfg value now)

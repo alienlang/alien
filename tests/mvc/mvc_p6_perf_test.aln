@@ -2,7 +2,8 @@
 ;;; Verifies SWAR HTML/attr/ID/URL escaping boundaries & UTF-8, flat defview & chunked SafeHtml parity,
 ;;; Reader ReadCache MVCC invalidation on write/update/delete, Writer strict-FIFO group commit + rollback
 ;;; isolation, RevokeWm empty-fast-path fail-closed revocation, H1 keep-alive head reuse & smuggling guards,
-;;; bitmask singleton header checking, and sharded DrainCoord admission.
+;;; bitmask singleton header checking, and sharded DrainCoord admission; Phase 7 adds the compact session payload,
+;;; the %-free ASCII form fast path and case-insensitive singleton header replacement.
 (import result :as res)
 (import acr_net :as net)
 (import db.store :as db)
@@ -756,6 +757,96 @@
       (chk "seal-header-mask-ct-bit" (and (fx= (fxand mk-get 8) 0) (not (fx= (fxand mk-je 8) 0))))
       (chk "seal-bearer-prechecked-ct-parity" (and (fx= st-ct0 200) (fx= st-ct1 400))))))
 
+;; Scalar form value for k, or "" when absent or ambiguous.
+(def- p7-param ((raw core/RawParams) (k str)) -> str
+  (match (core/rawparams-get-scalar raw k) ((res/Ok v) (or v "")) ((res/Err _) "")))
+
+;; Value part of a Set-Cookie line "<name>=<value>; ...".
+(def- p7-cookie-val ((line str)) -> str
+  (let ((eq0 (bytes-find-byte line 0 61))) (sub line (fx+ eq0 1) (bytes-find-byte line 0 59))))
+
+;; Seal raw plaintext payload p with the real cookie AEAD and open it as a session at now.
+(def- p7-open-raw ((cc mw/CookieCfg) (p str) (now i64)) -> (res/Result mvc/SessionData str)
+  (match (mw/cookie-seal cc "123456789012" p 1700000000)
+    ((res/Ok line) (sess/session-cookie-open cc (p7-cookie-val line) now))
+    ((res/Err e) (res/Err e))))
+
+;; True iff a raw payload is rejected on open.
+(def- p7-rejected ((cc mw/CookieCfg) (p str)) -> bool
+  (match (p7-open-raw cc p 1700000100) ((res/Err _) t) (_ nil)))
+
+;; Seal sd, reopen it, and return (opened-session . opened-plaintext-payload).
+(def- p7-roundtrip ((cc mw/CookieCfg) (sd mvc/SessionData)) -> (pair mvc/SessionData str)
+  (let* ((line (match (sess/session-cookie-seal cc "abcdefghijkl" sd 1700000000) ((res/Ok l) l) ((res/Err e) (error e))))
+         (v (p7-cookie-val line))
+         (o (match (sess/session-cookie-open cc v 1700000100) ((res/Ok x) x) ((res/Err e) (error e))))
+         (pl (match (mw/cookie-open cc v 1700000100) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (cons o pl)))
+
+;; Same fields (sid, uid, epoch, absolute expiry, flash) on two sessions.
+(def- p7-same-session ((a mvc/SessionData) (b mvc/SessionData)) -> bool
+  (and (equal (mvc/sessiondata-sid a) (mvc/sessiondata-sid b)) (fx= (mvc/sessiondata-uid a) (mvc/sessiondata-uid b))
+       (fx= (mvc/sessiondata-epoch a) (mvc/sessiondata-epoch b)) (fx= (mvc/sessiondata-abs-exp a) (mvc/sessiondata-abs-exp b))
+       (equal (mvc/flash-message (mvc/sessiondata-flash a)) (mvc/flash-message (mvc/sessiondata-flash b)))))
+
+;; Phase 7: compact session payload (strict parse, JSON compatibility), %-free ASCII form fast path, header replacement.
+(def- test-p7-session-form-headers () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (cc (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "127.0.0.1" nil 3600 "Lax"))
+         (sid "AbCdEfGhIjKlMnOpQr_-0w")
+         (anon (mvc/make-sessiondata sid 0 0 1700086400 (mvc/FlashNone) t))
+         (user (mvc/make-sessiondata sid 42 7 1700086400 (mvc/FlashNone) t))
+         (flash (mvc/make-sessiondata sid 42 7 1700086400 (mvc/FlashNotice "Saved <ok>") t))
+         (huge (mvc/make-sessiondata sid 1000000000000000000 0 1700086400 (mvc/FlashNone) t))
+         (ra (p7-roundtrip cc anon)) (ru (p7-roundtrip cc user)) (rf (p7-roundtrip cc flash)) (rh (p7-roundtrip cc huge))
+         (legacy (p7-open-raw cc (cat "{\"sid\":\"" sid "\",\"uid\":42,\"ep\":7,\"abs\":1700086400}") 1700000100))
+         (good (p7-open-raw cc (cat "~" sid ".42.7.1700086400.") 1700000100))
+         (f-clean (params/params-parse-form "title=Bench+Post+1&body=Hello+world+safe+post&_csrf=Ab-_09"))
+         (f-pct (params/params-parse-form "title=a%20b+c&body=caf%C3%A9"))
+         (f-raw8 (params/params-parse-form (cat "title=caf" (bytes-byte 195) (bytes-byte 169) "&body=x")))
+         (f-bad8 (params/params-parse-form (cat "title=" (bytes-byte 255))))
+         (f-nul (params/params-parse-form (cat "a" (bytes-byte 0) "b=1")))
+         (r2 (wt/resp-with-header (wt/resp-with-header (wt/resp-empty 303) "location" "/a") "Location" "/b"))
+         (r3 (wt/resp-with-header (wt/resp-with-header (wt/resp-empty 200) "CACHE-CONTROL" "x") "Cache-Control" "y")))
+    (and
+      (chk "p7-compact-anon-roundtrip" (and (p7-same-session (car ra) anon) (string-eq-at (cdr ra) 0 "~")))
+      (chk "p7-compact-fits-one-chacha-block" (fx<= (fx+ 11 (len (cdr ra))) 64))
+      (chk "p7-compact-user-roundtrip" (and (p7-same-session (car ru) user) (equal (cdr ru) (cat "~" sid ".42.7.1700086400."))))
+      (chk "p7-flash-keeps-json" (and (p7-same-session (car rf) flash) (string-eq-at (cdr rf) 0 "{")))
+      (chk "p7-19-digit-uid-keeps-json" (and (p7-same-session (car rh) huge) (string-eq-at (cdr rh) 0 "{")))
+      (chk "p7-legacy-json-cookie-opens" (match legacy ((res/Ok o) (p7-same-session o user)) (_ nil)))
+      (chk "p7-compact-raw-opens" (match good ((res/Ok o) (p7-same-session o user)) (_ nil)))
+      (chk "p7-compact-strict-rejects"
+        (and (p7-rejected cc (cat "~" sid ".42.7.1700086400"))
+             (p7-rejected cc (cat "~" sid ".42.7.1700086400.x"))
+             (p7-rejected cc (cat "~" sid ".042.7.1700086400."))
+             (p7-rejected cc (cat "~" sid ".-1.0.1700086400."))
+             (p7-rejected cc (cat "~" sid "..7.1700086400."))
+             (p7-rejected cc (cat "~" sid ".0.1.1700086400."))
+             (p7-rejected cc (cat "~" sid ".42.7.1700000050."))
+             (p7-rejected cc (cat "~" sid ".1000000000000000000.7.1700086400."))
+             (p7-rejected cc (cat "~" (sub sid 0 21) ".42.7.1700086400."))
+             (p7-rejected cc (cat "~AbCdEfGhIjKlMnOpQr_-0x.42.7.1700086400."))
+             (p7-rejected cc (cat "~AbCdEfGhIjKlMnOpQr.-0w.42.7.1700086400."))
+             (p7-rejected cc "~")))
+      (chk "p7-form-clean-fast-path"
+        (match f-clean
+          ((res/Ok raw) (and (equal (p7-param raw "title") "Bench Post 1")
+                             (equal (p7-param raw "body") "Hello world safe post")
+                             (equal (p7-param raw "_csrf") "Ab-_09")))
+          (_ nil)))
+      (chk "p7-form-percent-path"
+        (match f-pct
+          ((res/Ok raw) (and (equal (p7-param raw "title") "a b c")
+                             (equal (p7-param raw "body") (cat "caf" (bytes-byte 195) (bytes-byte 169)))))
+          (_ nil)))
+      (chk "p7-form-raw-utf8-ok" (match f-raw8 ((res/Ok _) t) (_ nil)))
+      (chk "p7-form-raw-bad-utf8-rejected" (match f-bad8 ((res/Err e) (eq (core/paramerr-code e) 'bad-utf8)) (_ nil)))
+      (chk "p7-form-clean-nul-key-rejected" (match f-nul ((res/Err e) (eq (core/paramerr-code e) 'bad-key)) (_ nil)))
+      (chk "p7-resp-with-header-replaces-ci"
+        (and (equal (wt/webresp-headers r2) (list (cons "Location" "/b")))
+             (equal (wt/webresp-headers r3) (list (cons "Cache-Control" "y"))))))))
+
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
     (test-swar-escaping)
@@ -771,6 +862,7 @@
     (test-p6b-review-seals)
     (test-p6b-ka-pipelined-entropy)
     (test-p6b-neg-pk-cache-key)
-    (test-p6b-bearer-empty-body-validation))
+    (test-p6b-bearer-empty-body-validation)
+    (test-p7-session-form-headers))
   (print "PASS mvc_p6_perf_test")
   42)

@@ -150,11 +150,32 @@
   (def- insert-each ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
     (if (null ks) tr (insert-each (ord-insert-key tr (car ks)) (cdr ks))))
 
+  ;; Insert k, strictly above every key of tr, along the right spine. Appending on the right can only leave a node
+  ;; right-heavy by 2, so one left rotation restores balance; heights and sizes are read straight from the nodes.
+  (def- spine-append ((tr OrdTree) (k OrdKey)) -> OrdTree
+    (match tr
+      (OrdEmpty (OrdNode 1 1 k (OrdEmpty) (OrdEmpty)))
+      ((OrdNode _ sz tk l r)
+       (let* ((r2 (spine-append r k)) (hl (ord-height l)) (h2 (ord-height r2)))
+         (if (fx<= h2 (fx+ hl 1))
+           (OrdNode (fx+ 1 (if (fx> hl h2) hl h2)) (fx+ sz 1) tk l r2)
+           (match r2
+             ((OrdNode _ _ rk rl rr)
+              (let* ((hrl (ord-height rl)) (hn (fx+ 1 (if (fx> hl hrl) hl hrl))) (hrr (ord-height rr)))
+                (OrdNode (fx+ 1 (if (fx> hn hrr) hn hrr)) (fx+ sz 1) rk
+                  (OrdNode hn (fx+ 1 (fx+ (ord-size l) (ord-size rl))) tk l rl) rr)))
+             (OrdEmpty r2)))))))
+
   ;; Append a run of keys in O(k + log N) with one balanced build and one AVL join when ks ascends strictly above
   ;; every key of tr (auto-increment PKs); any other run falls back to insert-each. Both give the same key set.
+  ;; An empty tr takes the balanced build directly, and a single key walks the right spine without a join.
   (def ord-append-asc ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
     (cond
       ((null ks) tr)
+      ((fx= (ord-height tr) 0) (if (keys-asc-above-p ks nil) (car (build-asc ks (len ks))) (insert-each tr ks)))
+      ((null (cdr ks))
+       (let ((mx (ord-max-key tr)))
+         (if (or (null mx) (fx> (cmp-ordkey (car ks) mx) 0)) (spine-append tr (car ks)) (ord-insert-key tr (car ks)))))
       ((keys-asc-above-p ks (ord-max-key tr))
        (let ((r (car (build-asc (cdr ks) (fx- (len ks) 1)))))
          (if (fx>= (ord-height tr) (ord-height r)) (join-right tr (car ks) r) (join-left tr (car ks) r))))
