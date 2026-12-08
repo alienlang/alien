@@ -628,7 +628,7 @@
       ((57 58 67) (values (fxor (xav-bitm (xav-i1 ins)) 2) (xav-bitm (xav-i1 ins)) 0 0))
       ((59 60) (values (xav-bitm (xav-i1 ins)) 0 0 0))
       ((63 64) (values (fxor 1 (xav-bitm (xav-i1 ins))) 5 0 0))
-      ((65 66) (values (fxor 5 (xav-bitm (xav-i1 ins))) 5 0 0))
+      ((65 66 238) (values (fxor 5 (xav-bitm (xav-i1 ins))) 5 0 0))
       (68 (values 0 5 0 0))                 ;; rdtsc: writes rax, rdx
       ((72 73)
        (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i3 ins)) 0 0))
@@ -923,7 +923,7 @@
          (values (xav-vk-set vk dst k) rslots nnfx)))
       (52
        (values (xav-vk-set vk 2 2) rslots (xav-nfx-clr nfx 2)))
-      ((65 66 68 233)
+      ((65 66 68 233 238)
        (values (xav-vk-set (xav-vk-set vk 0 2) 2 2) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2)))
       (77
        ;; imul dst, src, imm: imm%8==0 yields tagged fixnum (1); otherwise rejects raw/nfx -> raw (2)!
