@@ -14,7 +14,9 @@
           sec-mixed-content-ok sec-redirect-ok
           sec-budget-check-add sec-pixel-budget-ok sec-bipc-stream-add
           sec-frame-step sec-clip-depth-step sec-embed-quota-split
-          sec-q4-clamp sec-q4-safe-add)
+          sec-q4-clamp sec-q4-safe-add
+          sec-bipc-hdr-ok sec-wasm-slice-bounds-ok sec-grid-span-clamp
+          sec-json-depth-ok sec-js-fail-budget-ok sec-alpha-channel-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -238,4 +240,99 @@
     (requires (and (<= -536870912 a) (<= a 536870911)
                    (<= -536870912 b) (<= b 536870911)))
     (ensures (and (<= -536870912 result) (<= result 536870911)))
-    (sec-q4-clamp (+ a b))))
+    (sec-q4-clamp (+ a b)))
+  ;; Wave 245 BIPC v1 header guard mirroring `bipc.aln/bipc-decode-frame` framing checks.
+  ;; Flags: 0=DATA, 1=END, 2=ABORT, 4=CREDIT_ACK. Control frames (2, 4) must be exactly 40 bytes.
+  (def sec-bipc-hdr-ok ((frame-len i64) (magic-ok i64) (version i64) (chunk-len i64) (flags i64)) -> i64
+    (requires (and (<= 0 frame-len) (<= frame-len 1000000000)
+                   (<= 0 magic-ok) (<= magic-ok 1)
+                   (<= 0 version) (<= version 255)
+                   (<= 0 chunk-len) (<= chunk-len 65535)
+                   (<= 0 flags) (<= flags 65535)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (= magic-ok 1) (= version 1)
+                           (<= 40 frame-len) (<= frame-len 4096)
+                           (= frame-len (+ 40 chunk-len)) (<= chunk-len 4056)
+                           (or (= flags 0) (= flags 1) (= flags 2) (= flags 4))))
+                  (or (= result 0) (not (or (= flags 2) (= flags 4))) (= frame-len 40))))
+    (cond
+      ((or (< frame-len 40) (> frame-len 4096)) 0)
+      ((not (= magic-ok 1)) 0)
+      ((not (= version 1)) 0)
+      ((not (= (+ 40 chunk-len) frame-len)) 0)
+      ((not (or (= flags 0) (= flags 1) (= flags 2) (= flags 4))) 0)
+      ((and (or (= flags 2) (= flags 4)) (not (= chunk-len 0))) 0)
+      (t 1)))
+
+  ;; Overflow-safe Wasm32 linear-memory slice guard mirroring `wasm_plugin.aln/slice-bounds-ok?`.
+  ;; Uses subtraction against mem-bytes so in-off + in-len and out-off + out-cap never wrap.
+  (def sec-wasm-slice-bounds-ok ((in-off i64) (in-len i64) (out-off i64) (out-cap i64) (mem-bytes i64)) -> i64
+    (requires (and (<= -1125899906842623 in-off) (<= in-off 1125899906842623)
+                   (<= -1125899906842623 in-len) (<= in-len 1125899906842623)
+                   (<= -1125899906842623 out-off) (<= out-off 1125899906842623)
+                   (<= -1125899906842623 out-cap) (<= out-cap 1125899906842623)
+                   (<= 0 mem-bytes) (<= mem-bytes 4294967296)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 in-off) (<= 0 in-len) (<= in-len 65536)
+                           (<= 0 out-off) (<= 0 out-cap) (<= out-cap 262144)
+                           (<= (+ in-off in-len) mem-bytes)
+                           (<= (+ out-off out-cap) mem-bytes)))))
+    (cond
+      ((or (< in-off 0) (< in-len 0) (> in-len 65536)) 0)
+      ((or (< out-off 0) (< out-cap 0) (> out-cap 262144)) 0)
+      ((or (> in-off mem-bytes) (> in-len (- mem-bytes in-off))) 0)
+      ((or (> out-off mem-bytes) (> out-cap (- mem-bytes out-off))) 0)
+      (t 1)))
+
+  ;; 2D CSS Grid column span clamp: any authored span lands in [1, cols]; in-range spans are kept.
+  (def sec-grid-span-clamp ((span i64) (cols i64)) -> i64
+    (requires (and (<= -1000000000 span) (<= span 1000000000)
+                   (<= 1 cols) (<= cols 1000)))
+    (ensures (and (<= 1 result) (<= result cols)
+                  (or (not (and (<= 1 span) (<= span cols))) (= result span))
+                  (or (<= 1 span) (= result 1))
+                  (or (<= span cols) (= result cols))))
+    (cond
+      ((< span 1) 1)
+      ((> span cols) cols)
+      (t span)))
+
+  ;; Bounded JSON.parse admission guard: nesting depth in [0, 16] and input size in [0, 65536] bytes.
+  (def sec-json-depth-ok ((depth i64) (size i64)) -> i64
+    (requires (and (<= -1000000000 depth) (<= depth 1000000000)
+                   (<= -1000000000 size) (<= size 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0) (and (<= 0 depth) (<= depth 16) (<= 0 size) (<= size 65536)))
+                  (or (= result 1) (< depth 0) (> depth 16) (< size 0) (> size 65536))))
+    (if (and (<= 0 depth) (<= depth 16) (<= 0 size) (<= size 65536)) 1 0))
+
+  ;; Forgiving JS failure budget: execution may continue only while 0 <= fails < 64, so the
+  ;; decreasing measure (64 - fails) bounds every forgiving run-stmts loop.
+  (def sec-js-fail-budget-ok ((fails i64)) -> i64
+    (requires (and (<= -1000000000 fails) (<= fails 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0) (and (<= 0 fails) (< fails 64) (<= (+ fails 1) 64)))
+                  (or (= result 1) (< fails 0) (>= fails 64))))
+    (if (and (<= 0 fails) (< fails 64)) 1 0))
+
+  ;; Rounded shift-blend one channel mirroring `paint_fx.aln/blend-px-fast!`: a <= 0 keeps dst,
+  ;; a >= 255 writes src, else (src * a + dst * (255 - a) + 128) / 256. The [0, 255] guard is a proven
+  ;; no-op (`alpha_blend_channel_bounds` in verify_sec_theorems.lean) kept for the linear Lean extractor.
+  (def sec-alpha-channel-ok ((src i64) (dst i64) (a i64)) -> i64
+    (requires (and (<= 0 src) (<= src 255)
+                   (<= 0 dst) (<= dst 255)
+                   (<= 0 a) (<= a 255)))
+    (ensures (and (<= 0 result) (<= result 255)
+                  (or (not (= a 0)) (= result dst))
+                  (or (not (= a 255)) (= result src))))
+    (cond
+      ((<= a 0) dst)
+      ((>= a 255) src)
+      (t
+       (let ((v (/ (+ (+ (* src a) (* dst (- 255 a))) 128) 256)))
+         (cond
+           ((< v 0) 0)
+           ((> v 255) 255)
+           (t v)))))))
