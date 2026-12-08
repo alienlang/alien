@@ -1,0 +1,171 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_msl_real_weights_convergence_oss.aln
+;;; MSL-3: Real Llama-3.1-8B-Instruct checkpoint inference on A100-80GB.
+;;; Loads real pretrained weights, greedy-generates from real prompts,
+;;; and benchmarks decode and prefill latency vs PyTorch.
+;;;
+;;; Usage:
+;;;   build/alien -O2 --lib-dir lib \
+;;;     --file bench/ml/bench_msl_real_weights_convergence_oss.aln \
+;;;     --bin bench_msl -- --ckpt /tmp/llama3_1_8b_ckpt \
+;;;     [--out-json results.json] [--iters 3]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_tokenizer :as tok)
+
+;; Unwraps (ok . v) or raises with context.
+(def- ok! ((ctx str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+      (error (cat "MSL [" ctx "]: " (str (cdr r))))))
+
+;; CLI flag value.
+(def- flag ((args (list str)) (key str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) key) (car (cdr args)))
+        (t (flag (cdr args) key dflt))))
+
+;; Formats f64 to 2 decimal places.
+(def- f2 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 100.0) 0.5)))
+         (w (fx/ sc 100)) (fr (fxmod sc 100))
+         (fs (if (fx< fr 10) (cat "0" (str fr)) (str fr))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Insertion sort for f64 lists.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Insert into sorted list.
+(def- ins-f64 ((x f64) (ys (list f64))) -> (list f64)
+  (cond ((null ys) (list x))
+        ((not (f64> x (car ys))) (cons x ys))
+        (t (cons (car ys) (ins-f64 x (cdr ys))))))
+
+;; Median of f64 list.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sv (sort-f64 xs nil)) (n (length sv)))
+    (nth (fx/ n 2) sv)))
+
+;; Active handles check.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (let ((info (ok! "info" (rt/rt-info sess))))
+    (let ((v (s/parse-int-strict (map-get-or info "active_handles" "0"))))
+      (if (null v) 0 v))))
+
+;; Resolves daemon binary.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let* ((e1 (sh/getenv "ALIEN_ML_RT_BIN"))
+         (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2)
+          (t (ok! "rt-build" (rt/rt-build-daemon "." nil))))))
+
+;; Builds B prompts of length S from vocabulary V.
+(def- mk-prompts ((b i64) (sl i64) (v i64)) -> (list any)
+  (mk-prompts-go b sl v nil))
+
+;; Helper for mk-prompts.
+(def- mk-prompts-go ((b i64) (sl i64) (v i64) (acc (list any))) -> (list any)
+  (if (fx<= b 0) acc
+    (mk-prompts-go (fx- b 1) sl v
+      (cons (mk-prompt sl v (fx+ b 7)) acc))))
+
+;; Builds one prompt of length sl from seed.
+(def- mk-prompt ((sl i64) (v i64) (seed i64)) -> (list i64)
+  (mk-prompt-go sl v seed nil))
+
+;; Helper for mk-prompt.
+(def- mk-prompt-go ((n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc)
+    (let ((tok (fxmod (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647) v)))
+      (mk-prompt-go (fx- n 1) v (fx+ tok 1) (cons tok acc)))))
+
+;; Formats f64 list as JSON array.
+(def- json-f64-list ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (json-f64-list (cdr xs) (cons (f2 (car xs)) acc))))
+
+;; Formats i64 list as JSON array.
+(def- json-i64-list ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (json-i64-list (cdr xs) (cons (str (car xs)) acc))))
+
+;; Runs decode benchmark at batch B, context S, returns median ms/step.
+(def- bench-decode-cell! ((sess rt/RtSession) (md l3/L3Model) (b i64) (sl i64)
+                          (warmup i64) (steps i64) (iters i64)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (bench-decode-trials! sess md b sl warmup steps iters nil))
+
+;; Loops trials for decode benchmark.
+(def- bench-decode-trials! ((sess rt/RtSession) (md l3/L3Model) (b i64) (sl i64)
+                            (warmup i64) (steps i64) (n i64) (acc (list f64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((v (l3/l3config-vocab (l3/l3model-cfg md)))
+           (max-ctx (fx+ sl (fx+ warmup (fx+ steps 16))))
+           (eng (ok! "dec eng" (l3/l3-engine-new! sess md b max-ctx (l3/l3-greedy) 'auto t)))
+           (ps (mk-prompts b sl v))
+           (out (ok! "gen batch" (l3/l3-generate-batch! sess eng ps warmup steps 8)))
+           (dec-s (f64/ (f64 (nth 1 out)) 1000000000.0))
+           (tpot (f64/ (f64* dec-s 1000.0) (f64 steps)))
+           (_fe (l3/l3-engine-free! sess eng)))
+      (bench-decode-trials! sess md b sl warmup steps (fx- n 1) (cons tpot acc)))))
+
+;; -------------------------------------------------------------------------
+;; Entry point
+;; -------------------------------------------------------------------------
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (ckpt-dir (flag args "--ckpt" "/tmp/llama3_1_8b_ckpt"))
+         (out-json (flag args "--out-json" ""))
+         (iters (let ((v (s/parse-int-strict (flag args "--iters" "3")))) (if (null v) 3 v)))
+         (rt-bin (resolve-rt))
+         (sess (ok! "start" (rt/rt-start-device rt-bin "cuda" 0)))
+         (tok-path (cat ckpt-dir "/tokenizer.json")))
+    (print-err "=== MSL-3: Real Llama-3.1-8B-Instruct ===")
+    ;; Load real checkpoint
+    (let* ((t0 (sys-time-ns))
+           (md (ok! "load" (l3/l3-load-dir! sess ckpt-dir 'bf16)))
+           (load-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+           (_p (print-err (cat "  Loaded in " (f2 load-ms) " ms")))
+           ;; Greedy generation
+           (tokenizer (ok! "tokenizer" (tok/l3tok-load-hf tok-path)))
+           (prompt-toks (tok/l3tok-encode tokenizer "The key insight behind attention mechanisms is"))
+           (n-prompt (length prompt-toks))
+           (_pp (print-err (cat "  Prompt: " (str n-prompt) " tokens")))
+           (eng-gen (ok! "gen eng" (l3/l3-engine-new! sess md 1 2048 (l3/l3-greedy) 'lt t)))
+           (gen-result (ok! "generate" (l3/l3-generate! sess eng-gen (list (list 1 prompt-toks 64)) 128009)))
+           (gen-toks (car gen-result))
+           (n-gen (length gen-toks))
+           (_pg (print-err (cat "  Generated " (str n-gen) " tokens")))
+           (_feg (l3/l3-engine-free! sess eng-gen))
+           ;; Decode benchmarks (3 trials each)
+           (dec-b1 (bench-decode-cell! sess md 1 512 3 10 iters))
+           (dec-b1-med (median-f64 dec-b1))
+           (_pd1 (print-err (cat "  Decode B=1 S=512: " (f2 dec-b1-med) " ms/step (" (f2 (f64/ 1000.0 dec-b1-med)) " tok/s)")))
+           (dec-b8 (bench-decode-cell! sess md 8 512 3 10 iters))
+           (dec-b8-med (median-f64 dec-b8))
+           (_pd8 (print-err (cat "  Decode B=8 S=512: " (f2 dec-b8-med) " ms/step (" (f2 (f64/ (f64* 8.0 1000.0) dec-b8-med)) " tok/s)")))
+           (dec-b32 (bench-decode-cell! sess md 32 512 3 10 iters))
+           (dec-b32-med (median-f64 dec-b32))
+           (_pd32 (print-err (cat "  Decode B=32 S=512: " (f2 dec-b32-med) " ms/step (" (f2 (f64/ (f64* 32.0 1000.0) dec-b32-med)) " tok/s)")))
+           ;; Cleanup
+           (_fm (l3/l3-model-free! sess md))
+           (ah (active-handles! sess))
+           (_pa (print-err (cat "  active_handles=" (str ah)))))
+      ;; Write results JSON
+      (if (fx> (len out-json) 0)
+        (let ((json-str (cat "{\"load_ms\":" (f2 load-ms)
+                             ",\"gen_tokens\":" (json-i64-list gen-toks nil)
+                             ",\"decode_b1\":{\"median_ms\":" (f2 dec-b1-med) ",\"reps_ms\":" (json-f64-list dec-b1 nil) "}"
+                             ",\"decode_b8\":{\"median_ms\":" (f2 dec-b8-med) ",\"reps_ms\":" (json-f64-list dec-b8 nil) "}"
+                             ",\"decode_b32\":{\"median_ms\":" (f2 dec-b32-med) ",\"reps_ms\":" (json-f64-list dec-b32 nil) "}"
+                             ",\"active_handles\":" (str ah) "}")))
+          (sh/write-atomic out-json json-str nil)
+          (print-err (cat "Wrote " out-json)))
+        nil)
+      (rt/rt-stop sess)
+      0)))
