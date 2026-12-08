@@ -1891,6 +1891,8 @@
         nil "xa-cli-main" "M13_CR15_DCN_TC_DYN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_seq_vec8_wire_test" "tests/ml/m13_cr15_seq_vec8_wire_test.aln"
         nil "main" "M13_CR15_SEQ_VEC8_WIRE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
+        nil "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
