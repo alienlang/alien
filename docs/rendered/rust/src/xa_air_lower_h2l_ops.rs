@@ -4204,7 +4204,7 @@ fn xa_air_h2l_fpx_narrow(op: Val, orig: Val, kmap: Val, dst: Val, st: Val) -> Va
 // local
 fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, cname: Val, blop: Val, cpred: Val) -> Val {
     if (al_truthy(&(dst)) &&
-        al_truthy(&(xa_str_in(cname, "rt_b_f64_fma", "rt_b_f32_fma"))) &&
+        ((cname == "rt_b_f64_fma") || (cname == "rt_b_f32_fma")) &&
         (xa_list_len(args) == 4)) {
         xa_air_h2l_fpx_fma((cname == "rt_b_f32_fma"), args, orig_args, kmap, dst, facts, attrs, st0)
     } else if (al_truthy(&(dst)) && (cname == "rt_b_f16_bits_to_f32") && (xa_list_len(args) == 2)) {
