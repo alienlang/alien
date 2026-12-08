@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 138 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2254,13 +2254,52 @@ function xcbRounds(c, lbl, st, n) {
   }
 }
 
+/** True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers). */
+/** @returns {boolean} */
+function xcbFpParamP(p) {
+  const ty = ((pairp(p) && pairp(tail(p))) ? xavAirTypeStr(nth(1n, p)) : "unknown");
+  return (al_equal(ty, "f64") || al_equal(ty, "f32"));
+}
+
 /**
- * Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
- * extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
- * of inline-allocated objects, every other register public, rsp at offset 0.
+ * Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+ * (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+ */
+/** @param {XctAmap} regs @param {readonly unknown[]} grs @param {readonly unknown[]} frs @param {readonly unknown[]} avs @returns {XctAmap} */
+function xcbBindTypedArgs(regs, grs, frs, ps, avs) {
+  if ((avs === null)) {
+    return regs;
+  } else if ((pairp(ps) && al_truthy(xcbFpParamP(head(ps))))) {
+    if ((frs === null)) {
+      return regs;
+    } else {
+      return xcbBindTypedArgs(mapPut(regs, head(frs), head(avs)), grs, tail(frs), tail(ps), tail(avs));
+    }
+  } else if ((grs === null)) {
+    return regs;
+  } else {
+    return xcbBindTypedArgs(mapPut(regs, head(grs), head(avs)), tail(grs), frs, (pairp(ps) ? tail(ps) : null), tail(avs));
+  }
+}
+
+/** True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count. */
+/** @param {bigint} nreg @param {bigint} ng @param {bigint} nf @returns {boolean} */
+function xcbMixedOverflowP(ps, nreg, ng, nf) {
+  if ((ps === null)) {
+    return (al_bool((nf > 8n)) || (al_bool((nf > 0n)) && al_bool((ng > nreg))));
+  } else if (al_truthy(xcbFpParamP(head(ps)))) {
+    return xcbMixedOverflowP(tail(ps), nreg, ng, al_wrap((nf + 1n)));
+  } else {
+    return xcbMixedOverflowP(tail(ps), nreg, al_wrap((ng + 1n)), nf);
+  }
+}
+
+/**
+ * Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+ * parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0.
  */
 /** @param {readonly unknown[]} avs */
-function xcbEntryState(avs) {
+function xcbEntryState(avs, ps) {
   const regs = xavListFold(
     ((acc, r) => {
       return mapPut(acc, r, xctPub());
@@ -2301,7 +2340,8 @@ function xcbEntryState(avs) {
     ]
   );
   const argr = [7n, 6n, 2n, 1n, 8n, 9n];
-  const regs2 = xcbBindArgRegs(regs, argr, avs);
+  const fpr = [16n, 17n, 18n, 19n, 20n, 21n, 22n, 23n];
+  const regs2 = xcbBindTypedArgs(regs, argr, fpr, ps, avs);
   return [
     mapPut(mapPut(regs2, 12n, xctHpEntryAv()), 4n, xctMk(null, 0n, 0n, null, null, null, 0n)),
     [null, null, null],
@@ -2379,6 +2419,8 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) {
     return [null, ((rerr === null) ? ("MIR function not found: " + want) : rerr), null];
   } else if (((!(byAir === null)) && (!(xavListLen(labels) === xavListLen(lnames))))) {
     return [null, ("AIR-L/MIR function count mismatch (" + al_str(xavListLen(lnames)) + " vs " + al_str(xavListLen(labels)) + "): cannot map " + want + " to its MIR label"), null];
+  } else if (((!(f === null)) && al_truthy(xcbMixedOverflowP(nth(2n, f), xcbNreg(arch), 0n, 0n)))) {
+    return [null, (want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), null];
   } else if ((al_truthy(xavListAnyP(
       ((i) => {
         return al_bool((i >= xcbNreg(arch)));
@@ -2396,9 +2438,11 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls, arch) {
     return [null, (want + ": secret parameter index out of range"), null];
   } else {
     const c0 = xctHpInit(xcbArchCtx(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", new Map()), arch));
+    const ps = ((f === null) ? null : nth(2n, f));
     const [c1a, avs] = xctEntryArgsLoop(c0, kinds, 0n, idxs, ovr, null);
     const c1 = xcbSeedExtraArgs(c1a, avs, 0n, xcbNreg(arch));
-    const viols = reverse(((xcbRounds(c1, lbl, xcbSeedTcArgs((al_equal(arch, "a64") ? xcaEntryState(avs) : xcbEntryState(avs)), avs, 0n, xcbNreg(arch)), 0n)).get("viol") ?? null));
+    const est = (al_equal(arch, "a64") ? xcaEntryState(avs, ps) : xcbEntryState(avs, ps));
+    const viols = reverse(((xcbRounds(c1, lbl, xcbSeedTcArgs(est, avs, 0n, xcbNreg(arch)), 0n)).get("viol") ?? null));
     return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols];
   }
 }

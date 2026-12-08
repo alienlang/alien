@@ -634,12 +634,34 @@ pub fn xcl_unit_cases() -> Val {
         ],
         vec![
             "x86-64",
-            "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4409c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
+            "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
             None,
             "verdict branch inside a loop",
             "rt_aead_aes128_gcm_hw"
         ],
         vec!["x86-64", "488b7708 488b06 488b4e08 4809c8 7400 c3", true, "", "rt_aead_aes128_gcm_hw"],
+        vec!["x86-64", "488b442408 4885c0 7400 c3", None, "stack load above the entry stack pointer"],
+        vec!["x86-64", "488b4424c0 4885c0 7400 c3", None, "conditional branch on secret data"],
+        vec![
+            "aarch64",
+            "ff4300d1 e10340f9 610000b4 ff430091 c0035fd6 ff430091 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "488b7708 488b06 488b4e08 08c8 7a00 c3",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "x86-64",
+            "488b7708 488b06 488b4e08 09c8 7800 c3",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
         vec![
             "aarch64",
             "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6",

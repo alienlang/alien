@@ -138,9 +138,9 @@ pub fn xcl_set(st: Val, k: i64, v: i64) -> Val {
     vec![i64_vec_set(al_at(st, 0), k, v), al_at(st, 1)]
 }
 
-/// Value of frame cell c (never written cells are public).
+/// Value of frame cell c (never-written cells are secret fail-closed).
 pub fn xcl_cget(st: Val, c: i64) -> i64 {
-    al_map_get_or(al_at(st, 1), c, 1)
+    al_map_get_or(al_at(st, 1), c, 2)
 }
 
 /// State with frame cell c set to v.
@@ -329,7 +329,7 @@ pub fn xcl_load(st: Val, ea: Val, w: i64, pubm: bool) -> i64 {
             }
         }
     } else if (k == 1) {
-        xcl_norm(xcl_call_join(st, map_keys(al_at(st, 1)), 1))
+        2
     } else if ((k == 2) || (k == 4) || al_truthy(&(pubm))) {
         1
     } else {
@@ -371,7 +371,8 @@ pub fn xcl_cell_v(v: i64, o: i64, lo: i64, w: i64) -> i64 {
     }
 }
 
-/// Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it.
+/// Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+/// already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
 pub fn xcl_cstore(st: Val, c: i64, ce: i64, lo: i64, end: i64, v: i64, strong: bool) -> Val {
     if (c > ce) {
         st
@@ -379,7 +380,9 @@ pub fn xcl_cstore(st: Val, c: i64, ce: i64, lo: i64, end: i64, v: i64, strong: b
         let o = xcl_coff(c);
         let full = (if al_truthy(&(strong)) { ((o >= lo) && (al_wrap((o + 4)) <= end)) } else { None });
         let cv = xcl_cell_v(v, o, lo, al_wrap((end - lo)));
-        xcl_cstore(xcl_cput(st, c, (if al_truthy(&(full)) { cv } else { xcl_join(xcl_cget(st, c), xcl_norm(v)) })), al_wrap((c + 1)), ce, lo, end, v, strong)
+        let nv = xcl_norm(v);
+        let st1 = (if al_truthy(&(full)) { xcl_cput(st, c, cv) } else { (if (al_at(st, 1)).contains_key(c) { xcl_cput(st, c, xcl_join(xcl_cget(st, c), nv)) } else { (if (nv == 2) { xcl_cput(st, c, 2) } else { st }) }) });
+        xcl_cstore(st1, al_wrap((c + 1)), ce, lo, end, v, strong)
     }
 }
 
@@ -490,7 +493,8 @@ pub fn xcl_finish(st: Val, ins: Val, v: i64, av: Val, errs: Val) -> Val {
     cons(xcl_cmp_slots(head(r), ins, fk), (if tail(r).is_none() { errs } else { cons(tail(r), errs) }))
 }
 
-/// Value read through the load operand of ins (or `none` when it has none), with a secret-address error.
+/// Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+/// addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
 pub fn xcl_mload(st: Val, ins: Val, pubm: bool) -> (i64, Val) {
     let mem = al_at(ins, 4);
     if (mem.is_none() || (al_at(mem, 4) == 2)) {
@@ -499,8 +503,10 @@ pub fn xcl_mload(st: Val, ins: Val, pubm: bool) -> (i64, Val) {
         let ea = xcl_ea(st, mem);
         if (al_at(ea, 0) == 5) {
             cons(2, "secret-indexed memory access")
+        } else if ((!al_truthy(&(pubm))) && (al_at(ea, 0) == 0) && (al_wrap((al_at(ea, 2) + al_at(mem, 3))) > 0)) {
+            cons(2, "stack load above the entry stack pointer")
         } else {
-            cons(xcl_load(st, ea, al_at(mem, 3), pubm), None)
+            cons((if al_truthy(&(pubm)) { 1 } else { xcl_load(st, ea, al_at(mem, 3), pubm) }), None)
         }
     }
 }
@@ -622,7 +628,7 @@ pub fn xcl_step(st: Val, ins: Val, av: Val) -> Val {
     let pubm = al_at(av, 3);
     let ml = xcl_mload(st, ins, pubm);
     let lv = head(ml);
-    let err = al_or(tail(ml), || al_or(xcl_saddr_err(st, ins), || xcl_a64_frame_err(st, ins, av)));
+    let err = al_or(xcl_a64_frame_err(st, ins, av), || al_or(tail(ml), || xcl_saddr_err(st, ins)));
     let e0 = (if err.is_none() { None } else { vec![err] });
     let sv = xcl_jkeys(st, al_at(ins, 3), (if (lv == -1) { -1 } else { lv }));
     let gv = (if (sv == -1) { 1 } else { sv });
@@ -777,7 +783,7 @@ pub fn xcl_cc_verdict(cx: Val, i: i64, ins: Val, st: Val, key: i64) -> Val {
 }
 
 /// Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
-/// AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+/// Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
 pub fn xcl_cond_chk(cx: Val, i: i64, ins: Val, st: Val, prev: Val) -> Val {
     let fk = al_at(cx.get("av"), 1);
     let key = (if (al_at(ins, 1) == 3) { fk } else { head(al_at(ins, 3)) });
@@ -787,8 +793,19 @@ pub fn xcl_cond_chk(cx: Val, i: i64, ins: Val, st: Val, prev: Val) -> Val {
         al_truthy(&(al_at(prev, 7))) &&
         al_truthy(&(member(key, al_at(prev, 2)))) &&
         (al_at(cx.get("pol"), 1) > 0) &&
-        ((!(cx.get("arch") == "aarch64")) ||
-            (al_truthy(&(member(al_at(ins, 9), vec![10, 11]))) && (!cx.get("lead").contains_key(i)))) &&
+        al_truthy(&(if (cx.get("arch") == "aarch64") {
+            if al_truthy(&(member(al_at(ins, 9), vec![10, 11]))) {
+                (!cx.get("lead").contains_key(i))
+            } else {
+                None
+            }
+        } else {
+            if al_truthy(&(member(al_at(ins, 9), vec![5, 6]))) {
+                (!cx.get("lead").contains_key(i))
+            } else {
+                None
+            }
+        })) &&
         al_truthy(&(xcl_cc_verdict(cx, i, ins, st, key)))) {
         cons(map_put(cx, "vd", map_put(cx.get("vd"), i, true)), true)
     } else {
@@ -1430,7 +1447,7 @@ pub fn xcl_vd(ins: Val) -> Val {
     vec_set(ins, 7, true)
 }
 
-/// Condition class of x86 condition code cc for compare refinement.
+/// Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz).
 pub fn xcl_x86_cls(cc: i64) -> i64 {
     if (cc == 2) {
         1
@@ -1440,6 +1457,10 @@ pub fn xcl_x86_cls(cc: i64) -> i64 {
         3
     } else if (cc == 7) {
         4
+    } else if (cc == 4) {
+        5
+    } else if (cc == 5) {
+        6
     } else {
         0
     }
@@ -1551,7 +1572,7 @@ pub fn xcl_x86_alu(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, b
                 } else {
                     xcl_eop(n, 0, mr, vec![ek], w, true, None, vec![gk, 80], xcl_alu_ss(k, vec![gk]), nm)
                 };
-                if (al_truthy(&(r3)) && (k == 1) && (!(gk == ek))) {
+                if (al_truthy(&(r3)) && (k == 1) && (w == 8) && (!(gk == ek))) {
                     xcl_vd(ins)
                 } else {
                     ins

@@ -411,6 +411,7 @@
     ((not (xct-meta-kind-p kind)) 2)
     ((null objrel) 2)
     ((pairp objrel) (if (fx>= (car objrel) (xct-meta-end kind)) 1 2))
+    ((fx< objrel 0) 2)
     ((fx< objrel (xct-meta-end kind)) 0)
     (t 1)))
 
@@ -429,12 +430,13 @@
 (def xct-orel-w (objrel (w i64))
   (cond
     ((not (numberp objrel)) objrel)
+    ((fx< objrel 0) nil)
     ((or (and (fx< objrel 16) (fx> (fx+ objrel w) 16)) (and (fx< objrel 24) (fx> (fx+ objrel w) 24))) (list objrel))
     (t objrel)))
 
 ;; True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 (def xct-meta-load-p ((c xai-cfg-map) base objrel) -> bool
-  (and (numberp objrel) (not (null (xct-rs base)))
+  (and (numberp objrel) (fx>= objrel 0) (not (null (xct-rs base)))
        (xav-list-all-p (lambda ((id str)) -> bool
                          (let ((k (at (xct-rg-get c id) 3))) (and (xct-meta-kind-p k) (fx< objrel (xct-meta-end k)))))
                        (map-keys (xct-rs base)))))

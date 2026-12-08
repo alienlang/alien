@@ -998,6 +998,8 @@ func xctCls(kind string, objrel any) int64 {
 		} else {
 			return 2
 		}
+	} else if (objrel < 0) {
+		return 2
 	} else if (objrel < xctMetaEnd(kind)) {
 		return 0
 	} else {
@@ -1025,6 +1027,8 @@ func xctObjrel(base any, disp any, idxP bool, idxNn bool) any {
 func xctOrelW(objrel any, w int64) any {
 	if (!numberp(objrel)) {
 		return objrel
+	} else if (objrel < 0) {
+		return nil
 	} else if (((objrel < 16) && (alWrap((objrel + w)) > 16)) ||
 		((objrel < 24) && (alWrap((objrel + w)) > 24))) {
 		return []any{objrel}
@@ -1036,6 +1040,7 @@ func xctOrelW(objrel any, w int64) any {
 // True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 func xctMetaLoadP(c XaiCfgMap, base any, objrel any) bool {
 	return (numberp(objrel) &&
+		(objrel >= 0) &&
 		(!(xctRs(base) == nil)) &&
 		alTruthy(xavListAllP(
 			func(id string) bool {

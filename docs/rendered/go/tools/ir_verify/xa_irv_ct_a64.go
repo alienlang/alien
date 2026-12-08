@@ -511,7 +511,7 @@ func xcaStepAlu(c XaiCfgMap, st any, ins any, idx int64) any {
 	r := func() any { if alTruthy(same) { return xctConst(0) }; return xcaAlu2(fam, a, b) }()
 	st1 := func() any { if (alTruthy(ext) && (d == 31)) { return xcbSet(st, 31, r) }; return xcaWz(st, d, r, xcbFresh(idx)) }()
 	if alEq(op, alSym("subs-r")) {
-		va0 := func() any { if (n == 31) { return nil }; return xcbVn(st1, n) }()
+		va0 := func() any { if ((n == 31) || (d == n)) { return nil }; return xcbVn(st, n) }()
 		needVn := ((!(n == 31)) && (!(d == n)) && (va0 == nil))
 		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
 		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, n, a, va) }; return st1 }()
@@ -560,7 +560,7 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	}()
 	if alTruthy(fl) {
 		rn := nth(2, ins)
-		va0 := xcbVn(st1, rn)
+		va0 := func() any { if ((rn == 31) || (d == rn)) { return nil }; return xcbVn(st, rn) }()
 		needVn := alAnd(subP, func() any { return ((!(rn == 31)) && (!(d == rn)) && (va0 == nil)) })
 		va := func() any { if alTruthy(needVn) { return xcbFresh(idx) }; return va0 }()
 		st2 := func() any { if alTruthy(needVn) { return xcbSetVn(st1, rn, a, va) }; return st1 }()
@@ -1757,12 +1757,17 @@ func xcaSimdOpP(op any) bool {
 		}()))
 }
 
-// Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-// x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-// and flags public.
-func xcaEntryState(avs []any) any {
+// Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+// parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+func xcaEntryState(avs []any, ps any) any {
 	regs := xcaEntryPubLoop(0, map[any]any{})
-	regs2 := xcbBindArgRegs(regs, []any{0, 1, 2, 3, 4, 5, 6, 7}, avs)
+	regs2 := xcbBindTypedArgs(
+		regs,
+		[]any{0, 1, 2, 3, 4, 5, 6, 7},
+		[]any{32, 33, 34, 35, 36, 37, 38, 39},
+		ps,
+		avs,
+	)
 	return []any{
 		alPut(alPut(alPut(regs2, 27, xctHpEntryAv()), 28, xcaTcAv()), 31, xctMk(nil, 0, 0, nil, nil, nil, 0)),
 		[]any{nil, nil, nil},

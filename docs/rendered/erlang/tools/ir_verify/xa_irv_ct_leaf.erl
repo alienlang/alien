@@ -120,10 +120,10 @@ xcl_rv(St, K) ->
 xcl_set(St, K, V) ->
     al_vec([i64_vec_set(al_at(St, 0), K, V), al_at(St, 1)]).
 
-%% Value of frame cell c (never written cells are public).
+%% Value of frame cell c (never-written cells are secret fail-closed).
 % -spec xcl_cget(any(), integer()) -> integer().
 xcl_cget(St, C) ->
-    al_map_get_or(al_at(St, 1), C, 1).
+    al_map_get_or(al_at(St, 1), C, 2).
 
 %% State with frame cell c set to v.
 % -spec xcl_cput(any(), integer(), integer()) -> any().
@@ -356,7 +356,7 @@ xcl_load(St, Ea, W, Pubm) ->
                 end
         end;
         false -> case (K =:= 1) of
-            true -> xcl_norm(xcl_call_join(St, maps:keys(al_at(St, 1)), 1));
+            true -> 2;
             false -> case ((K =:= 2) orelse (K =:= 4) orelse al_truthy(Pubm)) of
                 true -> 1;
                 false -> 2
@@ -400,7 +400,8 @@ xcl_cell_v(V, O, Lo, W) ->
         end
     end.
 
-%% Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it.
+%% Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+%% already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
 % -spec xcl_cstore(any(), integer(), integer(), integer(), integer(), integer(), boolean()) -> any().
 xcl_cstore(St, C, Ce, Lo, End, V, Strong) ->
     case (C > Ce) of
@@ -413,22 +414,18 @@ xcl_cstore(St, C, Ce, Lo, End, V, Strong) ->
                 false -> nil
             end,
             Cv = xcl_cell_v(V, O, Lo, al_wrap((End - Lo))),
-            xcl_cstore(
-                xcl_cput(
-                    St,
-                    C,
-                    case al_truthy(Full) of
-                        true -> Cv;
-                        false -> xcl_join(xcl_cget(St, C), xcl_norm(V))
+            Nv = xcl_norm(V),
+            St1 = case al_truthy(Full) of
+                true -> xcl_cput(St, C, Cv);
+                false -> case maps:is_key(C, al_at(St, 1)) of
+                    true -> xcl_cput(St, C, xcl_join(xcl_cget(St, C), Nv));
+                    false -> case (Nv =:= 2) of
+                        true -> xcl_cput(St, C, 2);
+                        false -> St
                     end
-                ),
-                al_wrap((C + 1)),
-                Ce,
-                Lo,
-                End,
-                V,
-                Strong
-            )
+                end
+            end,
+            xcl_cstore(St1, al_wrap((C + 1)), Ce, Lo, End, V, Strong)
     end.
 
 %% Join v into every frame cell from the stack pointer value sp up to the entry stack pointer and every recorded cell.
@@ -568,7 +565,8 @@ xcl_finish(St, Ins, V, Av, Errs) ->
     false -> al_cons(al_cdr(R), Errs)
 end).
 
-%% Value read through the load operand of ins (or `none` when it has none), with a secret-address error.
+%% Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+%% addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
 % -spec xcl_mload(any(), any(), boolean()) -> {integer(), any()}.
 xcl_mload(St, Ins, Pubm) ->
     Mem = al_at(Ins, 4),
@@ -578,7 +576,15 @@ xcl_mload(St, Ins, Pubm) ->
             Ea = xcl_ea(St, Mem),
             case (al_at(Ea, 0) =:= 5) of
                 true -> al_cons(2, "secret-indexed memory access");
-                false -> [xcl_load(St, Ea, al_at(Mem, 3), Pubm)]
+                false -> case ((not al_truthy(Pubm)) andalso
+                    (al_at(Ea, 0) =:= 0) andalso
+                    (al_wrap((al_at(Ea, 2) + al_at(Mem, 3))) > 0)) of
+                    true -> al_cons(2, "stack load above the entry stack pointer");
+                    false -> [case al_truthy(Pubm) of
+    true -> 1;
+    false -> xcl_load(St, Ea, al_at(Mem, 3), Pubm)
+end]
+                end
             end
     end.
 
@@ -736,13 +742,13 @@ xcl_step(St, Ins, Av) ->
     Pubm = al_at(Av, 3),
     Ml = xcl_mload(St, Ins, Pubm),
     Lv = al_car(Ml),
-    Err = case al_cdr(Ml) of
+    Err = case xcl_a64_frame_err(St, Ins, Av) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case xcl_saddr_err(St, Ins) of
+            case al_cdr(Ml) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    xcl_a64_frame_err(St, Ins, Av)
+                    xcl_saddr_err(St, Ins)
             end
     end,
     E0 = case (Err =:= nil orelse Err =:= []) of
@@ -976,7 +982,7 @@ xcl_cc_verdict(Cx, I, Ins, St, Key) ->
     end.
 
 %% Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
-%% AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+%% Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
 % -spec xcl_cond_chk(any(), integer(), any(), any(), any()) -> any().
 xcl_cond_chk(Cx, I, Ins, St, Prev) ->
     Fk = al_at(maps:get("av", Cx, nil), 1),
@@ -990,9 +996,20 @@ xcl_cond_chk(Cx, I, Ins, St, Prev) ->
             al_truthy(al_at(Prev, 7)) andalso
             al_truthy(member(Key, al_at(Prev, 2))) andalso
             (al_at(maps:get("pol", Cx, nil), 1) > 0) andalso
-            ((not (maps:get("arch", Cx, nil) =:= "aarch64")) orelse
-                (al_truthy(member(al_at(Ins, 9), [10, 11])) andalso
-                    (not maps:is_key(I, maps:get("lead", Cx, nil))))) andalso
+            al_truthy(case (maps:get("arch", Cx, nil) =:= "aarch64") of
+                true ->
+                    case al_truthy(member(al_at(Ins, 9), [10, 11])) of
+                        true ->
+                            (not maps:is_key(I, maps:get("lead", Cx, nil)));
+                        false -> nil
+                    end;
+                false ->
+                    case al_truthy(member(al_at(Ins, 9), [5, 6])) of
+                        true ->
+                            (not maps:is_key(I, maps:get("lead", Cx, nil)));
+                        false -> nil
+                    end
+            end) andalso
             al_truthy(xcl_cc_verdict(Cx, I, Ins, St, Key))) of
             true -> al_cons(al_put(Cx, "vd", al_put(maps:get("vd", Cx, nil), I, true)), true);
             false -> [xcl_err(Cx, I, "conditional branch on secret data")]
@@ -1784,7 +1801,7 @@ xcl_mregs(M) ->
 xcl_vd(Ins) ->
     vec_set(Ins, 7, true).
 
-%% Condition class of x86 condition code cc for compare refinement.
+%% Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz).
 % -spec xcl_x86_cls(integer()) -> integer().
 xcl_x86_cls(Cc) ->
     case (Cc =:= 2) of
@@ -1795,7 +1812,13 @@ xcl_x86_cls(Cc) ->
                 true -> 3;
                 false -> case (Cc =:= 7) of
                     true -> 4;
-                    false -> 0
+                    false -> case (Cc =:= 4) of
+                        true -> 5;
+                        false -> case (Cc =:= 5) of
+                            true -> 6;
+                            false -> 0
+                        end
+                    end
                 end
             end
         end
@@ -1948,7 +1971,7 @@ xcl_x86_alu(Code, P0, Q, End, Pf, Rex, B) ->
                                     true -> xcl_eop(N_1, 0, Mr, [Ek], W, true, true, [80], xcl_alu_ss(K, [Gk]), Nm);
                                     false -> xcl_eop(N_1, 0, Mr, [Ek], W, true, nil, [Gk, 80], xcl_alu_ss(K, [Gk]), Nm)
                                 end,
-                                case (al_truthy(R3) andalso (K =:= 1) andalso (not (Gk =:= Ek))) of
+                                case (al_truthy(R3) andalso (K =:= 1) andalso (W =:= 8) andalso (not (Gk =:= Ek))) of
                                     true -> xcl_vd(Ins_1);
                                     false -> Ins_1
                                 end

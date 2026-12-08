@@ -180,9 +180,13 @@
     (list "x64 8-byte reload of one bounded 8-byte store"
           "4883ec20 48c7042405000000 488b0c24 f30f6f07 f30f7f040c 660fefc0 f30f7f0424 f30f7f442410 4883c420 c3" "P" "")
     (list "x64 early-exit tag compare loop"
-          "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4409c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3" "F"
+          "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3" "F"
           "verdict branch inside a loop" "rt_aead_aes128_gcm_hw")
     (list "x64 single OR-fold verdict" "488b7708 488b06 488b4e08 4809c8 7400 c3" "P" "" "rt_aead_aes128_gcm_hw")
+    (list "x64 load above entry rsp rejected" "488b442408 4885c0 7400 c3" "F" "stack load above the entry stack pointer")
+    (list "x64 stale unwritten frame cell treated as secret" "488b4424c0 4885c0 7400 c3" "F" "conditional branch on secret data")
+    (list "x64 8-bit or + jp verdict rejected" "488b7708 488b06 488b4e08 08c8 7a00 c3" "F" "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    (list "x64 32-bit or + js verdict rejected" "488b7708 488b06 488b4e08 09c8 7800 c3" "F" "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "x64 unaligned wide store spills a bound into the next cell"
           "4883ec20 48c744240200001000 8b4c2404 f30f6f07 f30f7f040c 660fefc0 f30f7f0424 4883c420 c3" "F" "unbounded offset")
     (list "x64 stos without rep keeps rcx" "4883ec20 488b4f08 31c0 4889f7 aa f30f6f07 f30f7f040c 660fefc0 f30f7f0424 4883c420 c3" "F" "stos without rep" "rt_aead_aes128_gcm_hw")
