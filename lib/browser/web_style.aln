@@ -17,7 +17,8 @@
           text-of-cap text-of text-len-cap join-css find-child isqrt cp-next
           utf8-len tabs-out sum-i take-i drop-i drop-s
           ua-style apply-html-attrs apply-decls style-index
-          sel-anc-mask elem-bloom bucketize-rules resolve-elem-style)
+          sel-anc-mask elem-bloom bucketize-rules resolve-elem-style
+          select-options select-default-val select-label-for select-next-val)
 
   (import html5 :as h5)
   (import css_selector :as cs)
@@ -692,6 +693,9 @@
          (sp st "grow" (if (or (equal v "none") (equal v "0") (has-sub? v "0 0")) 0 (if (equal v "auto") 1 (imax 0 (/ (milli (first-word v)) 1000))))))
         ((equal p "flex-direction") (sp st "fdir" (if (has-sub? v "column") 1 0)))
         ((equal p "flex-wrap") (sp st "wrap" (if (has-sub? v "wrap") (if (has-sub? v "nowrap") 0 1) 0)))
+        ((equal p "flex-flow")
+         (let ((s1 (if (has-sub? v "column") (sp st "fdir" 1) st)))
+           (if (and (has-sub? v "wrap") (not (has-sub? v "nowrap"))) (sp s1 "wrap" 1) s1)))
         ((equal p "justify-content")
          (sp st "jc" (cond ((equal v "center") 1) ((equal v "space-between") 2)
                            ((or (equal v "flex-end") (equal v "end") (equal v "right")) 3)
@@ -746,6 +750,8 @@
              ((equal p "padding-left") (apply-sides st "p" v 3 vw))
              ((equal p "padding-inline") (apply-logical-sides st "p" t v vw))
              ((equal p "padding-block") (apply-logical-sides st "p" nil v vw))
+             ((equal p "position")
+              (sp st "pos" (cond ((equal v "sticky") 1) ((equal v "fixed") 2) ((equal v "absolute") 3) ((equal v "relative") 4) (t 0))))
              (t st)))
           ((= b0 102)
            (if (or (equal p "font") (equal p "font-size") (equal p "font-weight") (equal p "font-family"))
@@ -758,6 +764,7 @@
              ((or (equal p "text-decoration") (equal p "text-decoration-line"))
               (sp-bit st 4 (if (has-sub? v "underline") 1 0)))
              ((equal p "text-transform") (sp-bit st 16 (if (equal v "uppercase") 1 0)))
+             ((equal p "top") (if (equal v "auto") st (sp st "top" (clampi (len-px v fs vw) 0 2048))))
              (t st)))
           ((= b0 108)
            (cond
@@ -1366,4 +1373,67 @@
     (if (or (<= k 0) (null xs)) xs (drop-i (cdr xs) (- k 1))))
   ;; Strings after the first k.
   (def drop-s ((xs (list str)) (k i64)) -> (list str)
-    (if (or (<= k 0) (null xs)) xs (drop-s (cdr xs) (- k 1)))))
+    (if (or (<= k 0) (null xs)) xs (drop-s (cdr xs) (- k 1))))
+
+  ;; Collect (value . label) option pairs from `<option>` / `<optgroup>` children (capped at 64).
+  (def- opt-go ((cs (list lh/LegacyNode)) (acc (list (pair str str))) (n i64)) -> (list (pair str str))
+    (if (or (null cs) (>= n 64))
+      (reverse acc)
+      (let* ((nd (car cs)) (tg (lh/legacynode-tag nd)))
+        (cond
+          ((equal tg "option")
+           (let* ((attrs (lh/legacynode-attrs nd))
+                  (lbl (trim (text-of-cap nd 128)))
+                  (val (if (has attrs "value") (get attrs "value") lbl)))
+             (opt-go (cdr cs) (cons (cons val (if (> (len lbl) 0) lbl val)) acc) (+ n 1))))
+          ((equal tg "optgroup")
+           (let ((sub-opts (opt-go (lh/legacynode-children nd) nil n)))
+             (opt-go (cdr cs) (append (reverse sub-opts) acc) (+ n (len sub-opts)))))
+          (t (opt-go (cdr cs) acc n))))))
+
+  ;; Extract `(value . label)` options from a `<select>` element (at most 64).
+  (def select-options ((nd lh/LegacyNode)) -> (list (pair str str))
+    (opt-go (lh/legacynode-children nd) nil 0))
+
+  ;; Find the first `<option selected>` value in children, or "" if none is marked selected.
+  (def- opt-sel-go ((cs (list lh/LegacyNode))) -> str
+    (if (null cs)
+      ""
+      (let* ((nd (car cs)) (tg (lh/legacynode-tag nd)))
+        (cond
+          ((and (equal tg "option") (has (lh/legacynode-attrs nd) "selected"))
+           (let ((attrs (lh/legacynode-attrs nd)))
+             (if (has attrs "value") (get attrs "value") (trim (text-of-cap nd 128)))))
+          ((equal tg "optgroup")
+           (let ((r (opt-sel-go (lh/legacynode-children nd))))
+             (if (> (len r) 0) r (opt-sel-go (cdr cs)))))
+          (t (opt-sel-go (cdr cs)))))))
+
+  ;; Default selected value of a `<select>` element (first `selected` option, else first option, else "").
+  (def select-default-val ((nd lh/LegacyNode) (opts (list (pair str str)))) -> str
+    (let ((s (opt-sel-go (lh/legacynode-children nd))))
+      (cond ((> (len s) 0) s) ((not (null opts)) (car (car opts))) (t ""))))
+
+  ;; Display label for option value val (falls back to first option label, else val).
+  (def- lbl-go ((opts (list (pair str str))) (val str)) -> str
+    (cond ((null opts) "")
+          ((equal (car (car opts)) val) (cdr (car opts)))
+          (t (lbl-go (cdr opts) val))))
+
+  ;; Look up display label of val in opts (falls back to first option label, else val).
+  (def select-label-for ((opts (list (pair str str))) (val str)) -> str
+    (let ((hit (lbl-go opts val)))
+      (cond ((> (len hit) 0) hit)
+            ((not (null opts)) (cdr (car opts)))
+            (t val))))
+
+  ;; Next option value after cur in opts (wraps to first option when at end or absent).
+  (def- next-opt-go ((opts (list (pair str str))) (cur str) (first-v str)) -> str
+    (cond
+      ((null opts) first-v)
+      ((equal (car (car opts)) cur) (if (null (cdr opts)) first-v (car (car (cdr opts)))))
+      (t (next-opt-go (cdr opts) cur first-v))))
+
+  ;; Cycle to the next `<option>` value after cur (wraps to the first option).
+  (def select-next-val ((opts (list (pair str str))) (cur str)) -> str
+    (if (null opts) cur (next-opt-go opts cur (car (car opts))))))

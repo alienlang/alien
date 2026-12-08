@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 71 fns, 6 structs | 0 effectful]
+// [Alien pure view (cpp) | 77 fns, 6 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -371,6 +371,13 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -469,7 +476,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 namespace acr_h3_qpack {
 
-// export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
+// export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-enc-stream-need, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
 
 // namespace huff = acr_huff  (import acr_huff)
 // namespace res = result  (import result)
@@ -553,14 +560,6 @@ struct QpackDecRes {
 [[nodiscard]] inline QpackDecRes make_qpackdecres(int64_t status, std::vector<std::pair<std::string, std::string>> fields, int64_t ric, int64_t err) {
   return QpackDecRes{std::move(status), std::move(fields), std::move(ric), std::move(err)};
 }
-
-struct QpackEntry;
-struct QpackSecRef;
-struct QpackTable;
-struct QpackStreamRes;
-struct QpackEncRes;
-struct QpackDecRes;
-[[nodiscard]] bool int_trunc_loop(std::string s, int64_t off, int64_t shift);
 
 /// Largest prefix integer accepted (2^53 - 1) so arithmetic never overflows 61-bit fixnums.
 // local
@@ -1768,49 +1767,296 @@ struct QpackDecRes;
   return qpack_encode_int(int64_t{0}, int64_t{6}, inc);
 }
 
-/// True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+/// Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
 // local
-[[nodiscard]] bool int_truncated_p(std::string s, int64_t off, int64_t n) {
-  const auto lim = al_len(s);
-  if (off >= lim) {
-    return true;
-  } else {
-    const auto maxp = al_fx_sub(al_shl(int64_t{1}, n), int64_t{1});
-    if ((al_at(s, off) & maxp) < maxp) {
-      return false;
-    } else {
-      return int_trunc_loop(s, al_fx_add(off, int64_t{1}), int64_t{0});
-    }
-  }
-}
-
-/// Walk continuation bytes to distinguish truncation from shift/value overflow.
-// local
-[[nodiscard]] bool int_trunc_loop(std::string s, int64_t off, int64_t shift) {
-  if (shift > int64_t{49}) {
+[[nodiscard]] bool int_trunc_loop(std::string s, int64_t off, int64_t acc, int64_t shift, int64_t max_val) {
+  if ((shift > int64_t{49}) || (acc > max_val)) {
     return false;
   } else if (off >= al_len(s)) {
     return true;
   } else if (al_at(s, off) < int64_t{128}) {
     return false;
   } else {
-    return int_trunc_loop(s, al_fx_add(off, int64_t{1}), al_fx_add(shift, int64_t{7}));
+    const auto next_acc = al_fx_add(acc, al_shl((al_at(s, off) & int64_t{127}), shift));
+    if ((next_acc < int64_t{0}) || (next_acc > max_val)) {
+      return false;
+    } else {
+      return int_trunc_loop(
+        s,
+        al_fx_add(off, int64_t{1}),
+        next_acc,
+        al_fx_add(shift, int64_t{7}),
+        max_val
+      );
+    }
   }
 }
 
-/// True when a string literal starting at off is merely truncated (header or payload incomplete).
+/// True when a prefix integer starting at off is truncated and can still decode <= max-val.
 // local
-[[nodiscard]] bool str_truncated_p(std::string s, int64_t off, int64_t n) {
-  if (off >= al_len(s)) {
+[[nodiscard]] bool int_truncated_bounded_p(std::string s, int64_t off, int64_t n, int64_t max_val) {
+  const auto lim = al_len(s);
+  if (max_val < int64_t{0}) {
+    return false;
+  } else if (off >= lim) {
+    return true;
+  } else {
+    const auto maxp = al_fx_sub(al_shl(int64_t{1}, n), int64_t{1});
+    if (((al_at(s, off) & maxp) < maxp) || (maxp > max_val)) {
+      return false;
+    } else {
+      return int_trunc_loop(s, al_fx_add(off, int64_t{1}), maxp, int64_t{0}, max_val);
+    }
+  }
+}
+
+/// True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+// local
+[[nodiscard]] bool int_truncated_p(std::string s, int64_t off, int64_t n) {
+  return int_truncated_bounded_p(s, off, n, qint_max());
+}
+
+/// True when a string literal starting at off is truncated and its declared length fits in max-len.
+// local
+[[nodiscard]] bool str_truncated_p(std::string s, int64_t off, int64_t n, int64_t max_len) {
+  if (max_len < int64_t{0}) {
+    return false;
+  } else if (off >= al_len(s)) {
     return true;
   } else {
     const auto r = qpack_decode_int(s, off, n);
     if (al_is_null(r)) {
-      return int_truncated_p(s, off, n);
+      return int_truncated_bounded_p(s, off, n, max_len);
     } else {
       return ((al_head(r) >= int64_t{0}) &&
-        (al_head(r) <= hard_max_table_cap()) &&
+        (al_head(r) <= max_len) &&
         (al_head(r) > al_fx_sub(al_len(s), al_tail(r))));
+    }
+  }
+}
+
+/// Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+// local
+[[nodiscard]] std::optional<std::string> enc_ref_name(QpackTable tbl, bool is_st, int64_t idx) {
+  if (is_st) {
+    if ((idx < int64_t{0}) || (idx >= int64_t{99})) {
+      return std::nullopt;
+    } else {
+      return qpack_static_name(idx);
+    }
+  } else {
+    const auto e = qpack_table_get_abs(tbl, al_fx_sub(al_fx_sub(tbl.insert_count, int64_t{1}), idx));
+    if (al_is_null(e)) {
+      return std::nullopt;
+    } else {
+      return e.name;
+    }
+  }
+}
+
+/// Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+/// 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+// local
+[[nodiscard]] int64_t str_need_bytes(std::string s, int64_t off, int64_t n, int64_t max_len, int64_t tail) {
+  const auto slen = al_len(s);
+  if (max_len < int64_t{0}) {
+    return int64_t{-1};
+  } else if (off >= slen) {
+    return al_fx_add(off, al_fx_add(int64_t{1}, tail));
+  } else {
+    const auto r = qpack_decode_int(s, off, n);
+    if (al_is_null(r)) {
+      if (int_truncated_bounded_p(s, off, n, max_len)) {
+        return al_fx_add(slen, int64_t{1});
+      } else {
+        return int64_t{-1};
+      }
+    } else {
+      const auto dlen = al_head(r);
+      const auto start = al_tail(r);
+      if ((dlen < int64_t{0}) || (dlen > max_len)) {
+        return int64_t{-1};
+      } else {
+        const auto need = al_fx_add(al_fx_add(start, dlen), tail);
+        if (need > slen) {
+          return need;
+        } else {
+          return int64_t{0};
+        }
+      }
+    }
+  }
+}
+
+/// Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+/// can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+[[nodiscard]] int64_t qpack_enc_stream_need(QpackTable tbl, std::string buf) {
+  const auto slen = al_len(buf);
+  if (slen == int64_t{0}) {
+    return int64_t{0};
+  } else {
+    const auto b = al_at_c<0>(buf);
+    const auto cap = tbl.cap;
+    if ((b & int64_t{128}) == int64_t{128}) {
+      if (cap < int64_t{32}) {
+        return int64_t{-1};
+      } else {
+        const auto is_st = ((b & int64_t{64}) == int64_t{64});
+        const auto ri = qpack_decode_int(buf, int64_t{0}, int64_t{6});
+        if (al_is_null(ri)) {
+          if (int_truncated_bounded_p(
+            buf,
+            int64_t{0},
+            int64_t{6},
+            al_if(al_truthy(is_st), [&]() { return int64_t{98}; }, [&]() { return al_fx_sub(tbl.insert_count, int64_t{1}); })
+          )) {
+            return al_fx_add(slen, int64_t{1});
+          } else {
+            return int64_t{-1};
+          }
+        } else {
+          const auto nm = enc_ref_name(tbl, al_truthy(is_st), al_head(ri));
+          if (al_is_null(nm)) {
+            return int64_t{-1};
+          } else {
+            return str_need_bytes(
+              buf,
+              al_tail(ri),
+              int64_t{7},
+              al_fx_sub(al_fx_sub(cap, int64_t{32}), al_len(nm)),
+              int64_t{0}
+            );
+          }
+        }
+      }
+    } else if ((b & int64_t{192}) == int64_t{64}) {
+      const auto name_max = al_fx_sub(cap, int64_t{32});
+      const auto nn = str_need_bytes(buf, int64_t{0}, int64_t{5}, name_max, int64_t{1});
+      if (!(nn == int64_t{0})) {
+        return nn;
+      } else {
+        const auto rn = qpack_decode_str(buf, int64_t{0}, int64_t{5}, true, tbl.huff, name_max);
+        if (al_is_null(rn)) {
+          return int64_t{-1};
+        } else {
+          return str_need_bytes(
+            buf,
+            al_tail(rn),
+            int64_t{7},
+            al_fx_sub(name_max, al_len(al_head(rn))),
+            int64_t{0}
+          );
+        }
+      }
+    } else if ((b & int64_t{224}) == int64_t{32}) {
+      const auto rc = qpack_decode_int(buf, int64_t{0}, int64_t{5});
+      if (al_is_null(rc)) {
+        if (int_truncated_bounded_p(buf, int64_t{0}, int64_t{5}, tbl.max_cap)) {
+          return al_fx_add(slen, int64_t{1});
+        } else {
+          return int64_t{-1};
+        }
+      } else if ((al_head(rc) < int64_t{0}) || (al_head(rc) > tbl.max_cap)) {
+        return int64_t{-1};
+      } else {
+        return int64_t{0};
+      }
+    } else {
+      const auto rd = qpack_decode_int(buf, int64_t{0}, int64_t{5});
+      if (al_is_null(rd)) {
+        if (int_truncated_bounded_p(
+          buf,
+          int64_t{0},
+          int64_t{5},
+          al_fx_sub(tbl.insert_count, int64_t{1})
+        )) {
+          return al_fx_add(slen, int64_t{1});
+        } else {
+          return int64_t{-1};
+        }
+      } else {
+        return int64_t{0};
+      }
+    }
+  }
+}
+
+/// Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+// local
+[[nodiscard]] std::pair<int64_t, std::pair<QpackTable, int64_t>> enc_inst_name_ref(QpackTable tbl, std::string s, int64_t off, bool is_st) {
+  const auto cap = tbl.cap;
+  const auto ht = tbl.huff;
+  if (cap < int64_t{32}) {
+    return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+  } else {
+    const auto ri = qpack_decode_int(s, off, int64_t{6});
+    if (al_is_null(ri)) {
+      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{[&]() -> AlVal {
+        if (int_truncated_bounded_p(
+          s,
+          off,
+          int64_t{6},
+          al_if(is_st, [&]() { return int64_t{98}; }, [&]() { return al_fx_sub(tbl.insert_count, int64_t{1}); })
+        )) {
+          return int64_t{1};
+        } else {
+          return int64_t{2};
+        }
+      }(), al_cons(tbl, off)};
+    } else {
+      const auto nm = enc_ref_name(tbl, is_st, al_head(ri));
+      if (al_is_null(nm)) {
+        return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+      } else {
+        const auto val_max = al_fx_sub(al_fx_sub(cap, int64_t{32}), al_len(nm));
+        if (val_max < int64_t{0}) {
+          return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+        } else {
+          const auto rv = qpack_decode_str(s, al_tail(ri), int64_t{7}, true, ht, val_max);
+          if (al_is_null(rv)) {
+            return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(str_truncated_p(s, al_tail(ri), int64_t{7}, val_max) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
+          } else {
+            const auto t2 = qpack_table_insert(tbl, (*nm), al_head(rv));
+            if (al_is_null(t2)) {
+              return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+            } else {
+              return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{0}, al_cons(t2, al_tail(rv))};
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+// local
+[[nodiscard]] std::pair<int64_t, std::pair<QpackTable, int64_t>> enc_inst_lit_name(QpackTable tbl, std::string s, int64_t off) {
+  const auto name_max = al_fx_sub(tbl.cap, int64_t{32});
+  const auto ht = tbl.huff;
+  if (name_max < int64_t{0}) {
+    return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+  } else {
+    const auto rn = qpack_decode_str(s, off, int64_t{5}, true, ht, name_max);
+    if (al_is_null(rn)) {
+      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(str_truncated_p(s, off, int64_t{5}, name_max) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
+    } else {
+      const auto val_max = al_fx_sub(name_max, al_len(al_head(rn)));
+      if (val_max < int64_t{0}) {
+        return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+      } else {
+        const auto rv = qpack_decode_str(s, al_tail(rn), int64_t{7}, true, ht, val_max);
+        if (al_is_null(rv)) {
+          return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(str_truncated_p(s, al_tail(rn), int64_t{7}, val_max) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
+        } else {
+          const auto t2 = qpack_table_insert(tbl, al_head(rn), al_head(rv));
+          if (al_is_null(t2)) {
+            return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
+          } else {
+            return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{0}, al_cons(t2, al_tail(rv))};
+          }
+        }
+      }
     }
   }
 }
@@ -1820,70 +2066,14 @@ struct QpackDecRes;
 // local
 [[nodiscard]] std::pair<int64_t, std::pair<QpackTable, int64_t>> enc_inst_step(QpackTable tbl, std::string s, int64_t off) {
   const auto b = al_at(s, off);
-  const auto ht = tbl.huff;
-  const auto cap = tbl.cap;
   if ((b & int64_t{128}) == int64_t{128}) {
-    const auto is_st = ((b & int64_t{64}) == int64_t{64});
-    const auto ri = qpack_decode_int(s, off, int64_t{6});
-    if (al_is_null(ri)) {
-      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(int_truncated_p(s, off, int64_t{6}) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
-    } else {
-      const auto rv = qpack_decode_str(s, al_tail(ri), int64_t{7}, true, ht, cap);
-      if (al_is_null(rv)) {
-        return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(str_truncated_p(s, al_tail(ri), int64_t{7}) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
-      } else {
-        const auto nm = [&]() -> AlVal {
-          if (al_truthy(is_st)) {
-            if ((al_head(ri) < int64_t{0}) || (al_head(ri) >= int64_t{99})) {
-              return nullptr;
-            } else {
-              return qpack_static_name(al_head(ri));
-            }
-          } else {
-            const auto e = qpack_table_get_abs(
-              tbl,
-              al_fx_sub(al_fx_sub(tbl.insert_count, int64_t{1}), al_head(ri))
-            );
-            if (al_is_null(e)) {
-              return nullptr;
-            } else {
-              return e.name;
-            }
-          }
-        }();
-        if (al_is_null(nm)) {
-          return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
-        } else {
-          const auto t2 = qpack_table_insert(tbl, nm, al_head(rv));
-          if (al_is_null(t2)) {
-            return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
-          } else {
-            return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{0}, al_cons(t2, al_tail(rv))};
-          }
-        }
-      }
-    }
+    return enc_inst_name_ref(tbl, s, off, ((b & int64_t{64}) == int64_t{64}));
   } else if ((b & int64_t{192}) == int64_t{64}) {
-    const auto rn = qpack_decode_str(s, off, int64_t{5}, true, ht, cap);
-    if (al_is_null(rn)) {
-      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(str_truncated_p(s, off, int64_t{5}) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
-    } else {
-      const auto rv = qpack_decode_str(s, al_tail(rn), int64_t{7}, true, ht, cap);
-      if (al_is_null(rv)) {
-        return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(str_truncated_p(s, al_tail(rn), int64_t{7}) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
-      } else {
-        const auto t2 = qpack_table_insert(tbl, al_head(rn), al_head(rv));
-        if (al_is_null(t2)) {
-          return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{2}, al_cons(tbl, off)};
-        } else {
-          return std::pair<int64_t, std::pair<QpackTable, int64_t>>{int64_t{0}, al_cons(t2, al_tail(rv))};
-        }
-      }
-    }
+    return enc_inst_lit_name(tbl, s, off);
   } else if ((b & int64_t{224}) == int64_t{32}) {
     const auto rc = qpack_decode_int(s, off, int64_t{5});
     if (al_is_null(rc)) {
-      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(int_truncated_p(s, off, int64_t{5}) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
+      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(int_truncated_bounded_p(s, off, int64_t{5}, tbl.max_cap) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
     } else {
       const auto t2 = qpack_table_set_cap(tbl, al_head(rc));
       if (al_is_null(t2)) {
@@ -1895,7 +2085,7 @@ struct QpackDecRes;
   } else {
     const auto rd = qpack_decode_int(s, off, int64_t{5});
     if (al_is_null(rd)) {
-      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(int_truncated_p(s, off, int64_t{5}) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
+      return std::pair<int64_t, std::pair<QpackTable, int64_t>>{(int_truncated_bounded_p(s, off, int64_t{5}, al_fx_sub(tbl.insert_count, int64_t{1})) ? int64_t{1} : int64_t{2}), al_cons(tbl, off)};
     } else {
       const auto e = qpack_table_get_abs(
         tbl,

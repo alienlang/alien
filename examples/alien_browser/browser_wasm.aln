@@ -34,7 +34,7 @@
 (import browser.sec_validate :as sv)
 (import browser.browser :as br)
 (import browser.session :as sess)
-(import browser.os_browser :as ob)
+(import browser.os_browser :as osb)
 (import browser.paint :as pt)
 (import browser.layout :as lay)
 (import browser.glyph_atlas :as ga)
@@ -51,6 +51,7 @@
 (import ttf :as ttf)
 (import browser.web_engine :as we)
 (import browser.web_media :as wm)
+(import browser.web_v10 :as w10)
 (import browser.devtools :as dt)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
@@ -169,16 +170,18 @@
   (if (fx< out-cap 0)
     -1
     (with-arena
-      (match (ob/browser-os-boot 1 "wasm-playground")
+      (match (osb/browser-os-boot 1 "wasm-playground")
         ((res/Err e)
          (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
         ((res/Ok bs0)
-         (match (ob/os-browser-recycle-slot bs0 "tab-0")
+         (match (osb/os-browser-recycle-slot bs0 "tab-0")
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":350}")
+                            (str (osb/browserosstate-next-nav-id bs1))
+                            ",\"lean4_theorems\":386,\"security_assertions\":603,\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"codecs\":[\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -1330,15 +1333,19 @@
                  0)
                -1)))))))))
 
-;; Audited external stylesheet and image URLs of the current page (`wm/web-subresources-json`, http/https public
-;; hosts only, so SSRF targets never reach the host fetcher) as `{"stylesheets":[...],"images":[...]}`.
+;; Audited external stylesheet, image and audio URLs of the current page (`wm/web-subresources-json` +
+;; `wm/web-extract-audio-subresources`, http/https public hosts only) as `{"stylesheets":[...],"images":[...],"audios":[...]}`.
 (def browser-web-subresources-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
     (let ((sb (bwstate-sub (bw-state))))
       (if (fx= (len (bwsub-raw-html sb)) 0)
-        (write-out "{\"stylesheets\":[],\"images\":[]}" out-buf out-cap)
-        (with-arena (write-out (wm/web-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24) out-buf out-cap))))))
+        (write-out "{\"stylesheets\":[],\"images\":[],\"audios\":[]}" out-buf out-cap)
+        (with-arena
+          (let* ((base (wm/web-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24))
+                 (auds (wm/web-extract-audio-subresources (bwsub-url sb) (bwsub-raw-html sb) 16)))
+            (write-out (cat (sub base 0 (fx- (len base) 1)) ",\"audios\":" (logs-json auds t "[") "}")
+                       out-buf out-cap)))))))
 
 ;; Form-value key of a control: its `name`, else its id (the engine looks values up by id, then by name).
 (def- ctl-key ((c we/WebControl)) -> str
@@ -1447,3 +1454,104 @@
 
 (export-c "browser_web_find_json" browser-web-find-json
   ((q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; V10 media & interactive exports (Zero-Cap PDF viewer, Pure-Alien WAV PCM, live hover, drag-to-select)
+;; ---------------------------------------------------------------------------
+
+;; Count boxes with non-empty href in `bs[i, n)` for PDF page status reporting.
+(def- count-link-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-link-boxes bs (fx+ i 1) n (if (fx> (len (we/webbox-href (at bs i))) 0) (fx+ acc 1) acc))))
+
+;; Open untrusted `.pdf` bytes via `w10/web-load-pdf-page-v10`, store the resulting WebPage as the active page
+;; (warming visible glyphs for immediate painting), and return standard page status JSON.
+(def browser-web-load-pdf-json ((url-ptr any) (url-len i64) (pdf-ptr any) (pdf-len i64) (w i64) (h i64)
+                                (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
+         (fx< pdf-len 1) (fx> pdf-len (max-doc-bytes)) (ffi-ptr-null? pdf-ptr)
+         (fx< w 1) (fx< h 1) (fx< out-cap 0)) -1)
+    (t
+     (let* ((dk (not (fx= dark 0)))
+            (st (bw-state))
+            (url (ffi-read-str url-ptr url-len))
+            (st0 (ffi-state-set (bw-with-sub (bw-with-page st nil dk 0) (sub-empty url))))
+            (_q (quiesce-nursery))
+            (raw (ffi-read-str pdf-ptr pdf-len))
+            (pg (w10/web-load-pdf-page-v10 url raw w h dk
+                  (bwstate-f0 st0) (bwstate-m0 st0) (bwstate-f1 st0) (bwstate-m1 st0)
+                  (bwstate-f2 st0) (bwstate-m2 st0) (lim/browser-default-limits)))
+            (st1 (ffi-state-set (warm-visible (bw-with-page st0 pg dk 1) pg 0 (clampi h 1 4096) 16)))
+            (bs (we/webpage-boxes pg))
+            (nlinks (count-link-boxes bs 0 (len bs) 0)))
+       (write-out (cat "{\"ok\":true,\"is_pdf\":true,\"title\":" (json/quote-str (we/webpage-title pg))
+                       ",\"url\":" (json/quote-str (we/webpage-url pg))
+                       ",\"content_h\":" (str (we/webpage-content-h pg))
+                       ",\"boxes\":" (str (len bs))
+                       ",\"links\":" (str nlinks)
+                       ",\"loads\":" (str (bwstate-loads st1)) "}")
+                  out-buf out-cap)))))
+
+;; Decode untrusted WAV bytes under strict V10 AudioLimits and write metadata JSON into `out-buf`.
+(def browser-web-decode-audio-wav-json ((wav-ptr any) (wav-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< wav-len 0) (fx> wav-len (max-img-bytes)) (fx< out-cap 0) (ffi-ptr-null? wav-ptr)) -1)
+    (t
+     (with-arena
+       (write-out (w10/web-decode-audio-wav-json (ffi-read-str wav-ptr wav-len)) out-buf out-cap)))))
+
+;; Decode untrusted WAV bytes into contiguous little-endian signed 16-bit interleaved PCM bytes; returns byte
+;; length (`>= 0`), or `-1` on decode error or output buffer overflow.
+(def browser-web-decode-audio-wav-pcm ((wav-ptr any) (wav-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< wav-len 0) (fx> wav-len (max-img-bytes)) (fx< out-cap 0) (ffi-ptr-null? wav-ptr)) -1)
+    (t
+     (with-arena
+       (match (w10/web-decode-audio-wav-pcm (ffi-read-str wav-ptr wav-len))
+         ((res/Err _) -1)
+         ((res/Ok pcm)
+          (let ((n (len pcm)))
+            (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+              -1
+              (progn (ffi-write-bytes out-buf out-cap pcm) n)))))))))
+
+;; Hit-test active page at page coords `(x-px, y-px)` and write hover info JSON `{cursor, href, title, ctl, kind}`.
+(def browser-web-hover-info-json ((x-px i64) (y-px i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((pg (bwstate-page (bw-state))))
+    (cond
+      ((fx< out-cap 0) -1)
+      ((null pg) (write-out "{\"cursor\":\"default\",\"href\":\"\",\"title\":\"\",\"ctl\":\"\",\"kind\":\"none\"}" out-buf out-cap))
+      (t
+       (with-arena
+         (write-out (w10/web-hover-info-json pg (clampi x-px -65536 65536) (clampi y-px -65536 1073741824))
+                    out-buf out-cap))))))
+
+;; Collect text runs intersecting page-coord drag box `(x0, y0)..(x1, y1)` (skipping password controls) -> JSON.
+(def browser-web-select-text-json ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((pg (bwstate-page (bw-state))))
+    (cond
+      ((fx< out-cap 0) -1)
+      ((null pg) (write-out "{\"text\":\"\",\"rects\":[]}" out-buf out-cap))
+      (t
+       (with-arena
+         (write-out (w10/web-select-text-json pg (clampi x0 -65536 65536) (clampi y0 -65536 1073741824)
+                      (clampi x1 -65536 65536) (clampi y1 -65536 1073741824))
+                    out-buf out-cap))))))
+
+(export-c "browser_web_load_pdf_json" browser-web-load-pdf-json
+  ((url-ptr c-ptr) (url-len i64) (pdf-ptr c-ptr) (pdf-len i64) (w i64) (h i64) (dark i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_decode_audio_wav_json" browser-web-decode-audio-wav-json
+  ((wav-ptr c-ptr) (wav-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_decode_audio_wav_pcm" browser-web-decode-audio-wav-pcm
+  ((wav-ptr c-ptr) (wav-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_hover_info_json" browser-web-hover-info-json
+  ((x-px i64) (y-px i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_select_text_json" browser-web-select-text-json
+  ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (out-buf c-ptr) (out-cap i64)) -> i64)
