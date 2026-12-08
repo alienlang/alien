@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 249 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3343,7 +3343,62 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_aead_ghash_block(a6, int64_t{0});
 }
 
-/// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+/// Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+/// Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+// local
+[[nodiscard]] AlVal xa_aead_gcm_j0_onto(auto acc, auto p) {
+  const auto a0 = xa_asm(
+    acc,
+    mov_rm(int64_t{6}, int64_t{8}, int64_t{8}),
+    mov_rm(int64_t{1}, int64_t{8}, int64_t{80}),
+    cmp_ri(int64_t{1}, int64_t{12}),
+    jcc("ne", al_cat(p, "_j0_iv")),
+    mov_rm(int64_t{0}, int64_t{6}, int64_t{0}),
+    mov_mr(int64_t{4}, int64_t{256}, int64_t{0}),
+    mov_rm32(int64_t{0}, int64_t{6}, int64_t{8}),
+    mov_mr32(int64_t{4}, int64_t{264}, int64_t{0}),
+    mov_ri(int64_t{0}, int64_t{16777216}),
+    mov_mr32(int64_t{4}, int64_t{268}, int64_t{0}),
+    movdqu_xm(int64_t{11}, int64_t{4}, int64_t{256}),
+    jmp(al_cat(p, "_j0_done")),
+    label(al_cat(p, "_j0_iv")),
+    pxor_xx(int64_t{10}, int64_t{10}),
+    label(al_cat(p, "_iv_lp")),
+    cmp_ri(int64_t{1}, int64_t{16}),
+    jcc("b", al_cat(p, "_iv_rem")),
+    movdqu_xm(int64_t{0}, int64_t{6}, int64_t{0})
+  );
+  const auto a1 = xa_aead_ghash_block(a0, int64_t{0});
+  const auto a2 = xa_asm(
+    a1,
+    add_ri(int64_t{6}, int64_t{16}),
+    sub_ri(int64_t{1}, int64_t{16}),
+    jmp(al_cat(p, "_iv_lp")),
+    label(al_cat(p, "_iv_rem")),
+    cmp_ri(int64_t{1}, int64_t{0}),
+    jcc("e", al_cat(p, "_iv_len"))
+  );
+  const auto a3 = xa_asm(
+    xa_aead_ghash_partial(a2, al_cat(p, "_iv")),
+    label(al_cat(p, "_iv_len")),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{80}),
+    shl_ri(int64_t{0}, int64_t{3}),
+    mov_mr(int64_t{4}, int64_t{256}, int64_t{0}),
+    xor_rr(int64_t{0}, int64_t{0}),
+    mov_mr(int64_t{4}, int64_t{264}, int64_t{0}),
+    movdqu_xm(int64_t{0}, int64_t{4}, int64_t{256}),
+    pxor_xx(int64_t{10}, int64_t{0})
+  );
+  const auto a4 = xa_aead_ghash_mul(a3);
+  return xa_asm(
+    a4,
+    movdqa_xx(int64_t{11}, int64_t{10}),
+    pshufb_xx(int64_t{11}, int64_t{6}),
+    label(al_cat(p, "_j0_done"))
+  );
+}
+
+/// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
 /// Leaves r8 = ctx.
 // local
 [[nodiscard]] AlVal xa_aead_gcm_setup_onto(auto acc, auto nr, auto p) {
@@ -3370,22 +3425,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
   const auto a3 = xa_aead_enc1(xa_asm(a1d, pxor_xx(int64_t{8}, int64_t{8})), int64_t{8}, nr);
   const auto a4 = xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(a3, pshufb_xx(int64_t{8}, int64_t{6}))));
-  const auto a5 = xa_asm(
-    a4,
-    mov_rm(int64_t{8}, int64_t{4}, int64_t{272}),
-    mov_rm(int64_t{6}, int64_t{8}, int64_t{8}),
-    mov_rm(int64_t{0}, int64_t{6}, int64_t{0}),
-    mov_mr(int64_t{4}, int64_t{256}, int64_t{0}),
-    mov_rm32(int64_t{0}, int64_t{6}, int64_t{8}),
-    mov_mr32(int64_t{4}, int64_t{264}, int64_t{0}),
-    mov_ri(int64_t{0}, int64_t{16777216}),
-    mov_mr32(int64_t{4}, int64_t{268}, int64_t{0}),
-    movdqu_xm(int64_t{11}, int64_t{4}, int64_t{256}),
-    movdqa_xx(int64_t{0}, int64_t{11})
-  );
+  const auto a4b = xa_aead_vaes_setup(xa_asm(a4, mov_rm(int64_t{8}, int64_t{4}, int64_t{272})), nr, p);
+  const auto a5 = xa_asm(xa_aead_gcm_j0_onto(a4b, p), movdqa_xx(int64_t{0}, int64_t{11}));
   const auto a6 = xa_aead_enc1(a5, int64_t{0}, nr);
   const auto a7 = xa_asm(
-    xa_aead_vaes_setup(a6, nr, p),
+    a6,
     movdqu_mx(int64_t{4}, int64_t{240}, int64_t{0}),
     pshufb_xx(int64_t{11}, int64_t{6}),
     pxor_xx(int64_t{10}, int64_t{10}),
@@ -7170,6 +7214,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_open", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_seal_iv", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_open_iv", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal_iv", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha512", rt_names)))) ||

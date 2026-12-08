@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 249 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1476,7 +1476,57 @@ fn xa_aead_gcm_tail_onto(acc: Val, nr: Val, p: Val) -> Val {
     xa_aead_ghash_block(a6, 0)
 }
 
-/// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+/// Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+/// Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+// local
+fn xa_aead_gcm_j0_onto(acc: Val, p: Val) -> Val {
+    let a0 = xa_asm(
+        acc,
+        mov_rm(6, 8, 8),
+        mov_rm(1, 8, 80),
+        cmp_ri(1, 12),
+        jcc("ne", concat(p, "_j0_iv")),
+        mov_rm(0, 6, 0),
+        mov_mr(4, 256, 0),
+        mov_rm32(0, 6, 8),
+        mov_mr32(4, 264, 0),
+        mov_ri(0, 16777216),
+        mov_mr32(4, 268, 0),
+        movdqu_xm(11, 4, 256),
+        jmp(concat(p, "_j0_done")),
+        label(concat(p, "_j0_iv")),
+        pxor_xx(10, 10),
+        label(concat(p, "_iv_lp")),
+        cmp_ri(1, 16),
+        jcc("b", concat(p, "_iv_rem")),
+        movdqu_xm(0, 6, 0)
+    );
+    let a1 = xa_aead_ghash_block(a0, 0);
+    let a2 = xa_asm(
+        a1,
+        add_ri(6, 16),
+        sub_ri(1, 16),
+        jmp(concat(p, "_iv_lp")),
+        label(concat(p, "_iv_rem")),
+        cmp_ri(1, 0),
+        jcc("e", concat(p, "_iv_len"))
+    );
+    let a3 = xa_asm(
+        xa_aead_ghash_partial(a2, concat(p, "_iv")),
+        label(concat(p, "_iv_len")),
+        mov_rm(0, 8, 80),
+        shl_ri(0, 3),
+        mov_mr(4, 256, 0),
+        xor_rr(0, 0),
+        mov_mr(4, 264, 0),
+        movdqu_xm(0, 4, 256),
+        pxor_xx(10, 0)
+    );
+    let a4 = xa_aead_ghash_mul(a3);
+    xa_asm(a4, movdqa_xx(11, 10), pshufb_xx(11, 6), label(concat(p, "_j0_done")))
+}
+
+/// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
 /// Leaves r8 = ctx.
 // local
 fn xa_aead_gcm_setup_onto(acc: Val, nr: Val, p: Val) -> Val {
@@ -1486,22 +1536,11 @@ fn xa_aead_gcm_setup_onto(acc: Val, nr: Val, p: Val) -> Val {
     let a1d = xa_aead_load_xmm128(a1c, 7, 0, 256, vec![0, 3254779904, 0, 0]);
     let a3 = xa_aead_enc1(xa_asm(a1d, pxor_xx(8, 8)), 8, nr);
     let a4 = xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(a3, pshufb_xx(8, 6))));
-    let a5 = xa_asm(
-        a4,
-        mov_rm(8, 4, 272),
-        mov_rm(6, 8, 8),
-        mov_rm(0, 6, 0),
-        mov_mr(4, 256, 0),
-        mov_rm32(0, 6, 8),
-        mov_mr32(4, 264, 0),
-        mov_ri(0, 16777216),
-        mov_mr32(4, 268, 0),
-        movdqu_xm(11, 4, 256),
-        movdqa_xx(0, 11)
-    );
+    let a4b = xa_aead_vaes_setup(xa_asm(a4, mov_rm(8, 4, 272)), nr, p);
+    let a5 = xa_asm(xa_aead_gcm_j0_onto(a4b, p), movdqa_xx(0, 11));
     let a6 = xa_aead_enc1(a5, 0, nr);
     let a7 = xa_asm(
-        xa_aead_vaes_setup(a6, nr, p),
+        a6,
         movdqu_mx(4, 240, 0),
         pshufb_xx(11, 6),
         pxor_xx(10, 10),
@@ -3039,14 +3078,26 @@ pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
                     (
                         (!(xa_sb_has_p("rt_b_bytes_aes256_gcm_open", rt_names)).is_none()) ||
                         (
-                            (!(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names)).is_none()) ||
+                            (!(xa_sb_has_p("rt_b_bytes_aes128_gcm_seal_iv", rt_names)).is_none()) ||
                             (
-                                (!(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)).is_none()) ||
+                                (!(xa_sb_has_p("rt_b_bytes_aes128_gcm_open_iv", rt_names)).is_none()) ||
                                 (
-                                    (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                    (!(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal_iv", rt_names)).is_none()) ||
                                     (
-                                        (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
-                                        (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                        (!(xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", rt_names)).is_none()) ||
+                                        (
+                                            (!(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", rt_names)).is_none()) ||
+                                            (
+                                                (!(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", rt_names)).is_none()) ||
+                                                (
+                                                    (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                                    (
+                                                        (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
+                                                        (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                    )
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             )

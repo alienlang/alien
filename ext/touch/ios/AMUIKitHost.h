@@ -96,11 +96,11 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 - (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4
                    anchorIndex:(uint32_t)anchorIdx scrollYQ4:(int64_t)oldScrollQ4
                    viewportHQ4:(int64_t)viewportHQ4
-                      outDelta:(int64_t *_Nullable)outDelta
-                   outScrollQ4:(int64_t *_Nullable)outScrollQ4;
+                      outDelta:(int64_t *)outDelta
+                   outScrollQ4:(int64_t *)outScrollQ4;
 - (int)varlistWindowForScrollYQ4:(int64_t)scrollYQ4 viewportHQ4:(int64_t)viewportHQ4
                         overscan:(uint32_t)overscan outWindow:(AmVarListWindow *)outWindow;
-- (int)stickyHeaderForSections:(const AmPrimSection *_Nullable)sections count:(size_t)count
+- (int)stickyHeaderForSections:(const AmPrimSection *)sections count:(size_t)count
                      scrollYQ4:(int64_t)scrollYQ4 outPinned:(AmPrimPinned *)outPinned;
 - (AmPrimGesture)pullStepState:(AmPrimGesture)state event:(AmPrimEvent)ev dragQ4:(int64_t)dragQ4;
 - (AmPrimGesture)sheetStepState:(AmPrimGesture)state event:(AmPrimEvent)ev yQ4:(int64_t)yQ4

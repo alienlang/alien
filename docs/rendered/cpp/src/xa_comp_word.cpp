@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -400,6 +400,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal");
   } else if (al_equal(name, "bytes-aes256-gcm-open")) {
     return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open");
+  } else if (al_equal(name, "bytes-aes128-gcm-seal-iv")) {
+    return al_list(int64_t{4}, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv");
+  } else if (al_equal(name, "bytes-aes128-gcm-open-iv")) {
+    return al_list(int64_t{4}, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv");
+  } else if (al_equal(name, "bytes-aes256-gcm-seal-iv")) {
+    return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv");
+  } else if (al_equal(name, "bytes-aes256-gcm-open-iv")) {
+    return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv");
   } else if (al_equal(name, "bytes-chacha20-poly1305-seal")) {
     return al_list(
       int64_t{4},
@@ -418,6 +426,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{1}, "rt_b_bytes_sha512", "rt_clo_bytes_sha512");
   } else if (al_equal(name, "bytes-sha384")) {
     return al_list(int64_t{1}, "rt_b_bytes_sha384", "rt_clo_bytes_sha384");
+  } else if (al_equal(name, "bytes-blake2b")) {
+    return al_list(int64_t{3}, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b");
+  } else if (al_equal(name, "bytes-blake2b-param")) {
+    return al_list(int64_t{5}, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param");
   } else if (al_equal(name, "bytes-keccak-absorb")) {
     return al_list(int64_t{3}, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb");
   } else if (al_equal(name, "bytes-keccak-sponge")) {
@@ -499,6 +511,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "bytes-aes128-gcm-open",
     "bytes-aes256-gcm-seal",
     "bytes-aes256-gcm-open",
+    "bytes-aes128-gcm-seal-iv",
+    "bytes-aes128-gcm-open-iv",
+    "bytes-aes256-gcm-seal-iv",
+    "bytes-aes256-gcm-open-iv",
     "bytes-chacha20-poly1305-seal",
     "bytes-chacha20-poly1305-open"
   );
@@ -528,6 +544,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_str_in(hn, "bytes-sha512", "bytes-sha384");
 }
 
+/// The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`.
+[[nodiscard]] AlVal xa_word_blake2b_p(auto hn, auto argc) {
+  if (al_equal(hn, "bytes-blake2b")) {
+    return al_equal(argc, int64_t{3});
+  } else if (al_equal(hn, "bytes-blake2b-param")) {
+    return al_equal(argc, int64_t{5});
+  } else {
+    return nullptr;
+  }
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -554,6 +581,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       hn,
       "bytes-aes128-gcm-seal",
       "bytes-aes256-gcm-seal",
+      "bytes-aes128-gcm-seal-iv",
+      "bytes-aes256-gcm-seal-iv",
       "bytes-chacha20-poly1305-seal"
     ))) {
     return "str";
@@ -568,6 +597,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_truthy(xa_word_keccak_p(hn, argc))) {
     return "str";
   } else if (al_equal(argc, int64_t{1}) && al_truthy(xa_word_sha512_p(hn))) {
+    return "str";
+  } else if (al_truthy(xa_word_blake2b_p(hn, argc))) {
     return "str";
   } else if (al_equal(argc, int64_t{4}) &&
     al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
@@ -618,6 +649,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   } else if (al_equal(argc, int64_t{1}) && al_truthy(xa_word_sha512_p(hn))) {
     return "str";
+  } else if (al_truthy(xa_word_blake2b_p(hn, argc))) {
+    if (al_equal(idx, int64_t{1})) {
+      return int64_t{1};
+    } else {
+      return "str";
+    }
   } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "i64-vec-ntt")) {
     if (al_equal(idx, int64_t{0})) {
       return "i64-vec";
@@ -688,6 +725,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_aes128_ecb_block",
     "rt_b_bytes_aes128_gcm_seal",
     "rt_b_bytes_aes256_gcm_seal",
+    "rt_b_bytes_aes128_gcm_seal_iv",
+    "rt_b_bytes_aes256_gcm_seal_iv",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_strbuf_to_str",
     "rt_fbip_strbuf_to_str",
@@ -696,6 +735,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_keccak_sponge",
     "rt_b_bytes_sha512",
     "rt_b_bytes_sha384",
+    "rt_b_bytes_blake2b",
+    "rt_b_bytes_blake2b_param",
     "rt_b_bytes_keccak_f1600_4x",
     "rt_b_bytes_keccak_xof4x"
   ))) {
@@ -881,9 +922,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+/// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
 [[nodiscard]] AlVal xa_word_rt_arity3_p(auto rtn) {
-  return al_equal(rtn, "rt_b_bytes_keccak_absorb");
+  return xa_str_in(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b");
+}
+
+/// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
+[[nodiscard]] AlVal xa_word_rt_arity5_p(auto rtn) {
+  return al_equal(rtn, "rt_b_bytes_blake2b_param");
 }
 
 /// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
@@ -898,6 +944,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_aes128_gcm_open",
     "rt_b_bytes_aes256_gcm_seal",
     "rt_b_bytes_aes256_gcm_open",
+    "rt_b_bytes_aes128_gcm_seal_iv",
+    "rt_b_bytes_aes128_gcm_open_iv",
+    "rt_b_bytes_aes256_gcm_seal_iv",
+    "rt_b_bytes_aes256_gcm_open_iv",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_bytes_chacha20_poly1305_open",
     "rt_b_bytes_keccak_sponge",
@@ -931,7 +981,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_popcnt", int64_t{1})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_ctz", int64_t{1})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_clz", int64_t{1})) &&
-    al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", int64_t{1}))) {
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", int64_t{1})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", int64_t{3})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", int64_t{5}))) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)"));
