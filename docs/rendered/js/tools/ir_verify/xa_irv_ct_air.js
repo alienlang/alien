@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 218 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1211,9 +1211,15 @@ function xctPtrAv(id, kind) {
 /**
  * The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
  * allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+ * Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
  */
 function xctHpAv() {
   return xctPtrAv("hp", "obj");
+}
+
+/** The pinned heap pointer at a function entry: fresh (no copy of its value is live yet). */
+function xctHpEntryAv() {
+  return xctWithPo(xctHpAv(), 0n);
 }
 
 /** Register the "hp" region as initially public (an unknown region would read as fully secret). */
@@ -1234,10 +1240,17 @@ function xctHpRegP(v) {
   );
 }
 
+/** True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches. */
+/** @returns {boolean} */
+function xctHpFreshP(v) {
+  return (al_truthy(xctHpRegP(v)) ? al_equal(xctPo(v), 0n) : null);
+}
+
 /**
  * Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
  * pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
- * "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+ * "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+ * take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
  */
 /** @param {XaiCfgMap} c @param {bigint} idx */
 function xctHpCopy(c, idx) {
@@ -3193,7 +3206,11 @@ function xctEvalCall(c, op, dsts, args) {
   return xctDefDsts(c2, dsts, r);
 }
 
-/** Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns. */
+/**
+ * Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+ * A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+ * stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
+ */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} args @param {string} dst */
 function xctDoCall(c, op, args, dst) {
   const name = xctSymName(head(args));
@@ -3207,23 +3224,31 @@ function xctDoCall(c, op, args, dst) {
     return xctCallFn(c, name, avs);
   } else {
     const [c2, r, handled] = xctRtApply(c, name, avs, ((c.get("fn") ?? null) + "@" + dst), where);
-    if (((!al_truthy(handled)) &&
-      al_truthy(xavListAnyP(
-        ((v) => {
-          return xctReachSecretP(c2, v);
-        }),
-        avs
-      )))) {
+    if (al_truthy(handled)) {
+      return [c2, r];
+    } else if (al_truthy(xavListAnyP(
+      ((v) => {
+        return xctReachSecretP(c2, v);
+      }),
+      avs
+    ))) {
       return [xctViol(c2, (where + ": call to non-CT-summarized function " + name + " with secret input")), r];
     } else {
-      return [c2, r];
+      return [xavListFold(
+        ((acc, id) => {
+          return xctFldKill(acc, id);
+        }),
+        c2,
+        mapKeys((c2.get("fld") ?? null))
+      ), r];
     }
   }
 }
 
 /**
  * Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
- * not yet computed).
+ * not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+ * value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
  */
 /** @param {XaiCfgMap} c @param {string} bname @param {readonly unknown[]} argforms @param {readonly unknown[]} extra @returns {XaiCfgMap} */
 function xctEdge(c, bname, argforms, extra) {
@@ -3251,7 +3276,18 @@ function xctEdge(c, bname, argforms, extra) {
       extra
     ));
     const nn = xctParamNn(cx, al_at(b, 1n), argforms, avs, null);
-    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(extra, nn), ps), al_at(b, 1n), avs);
+    const ex = xavListFold(
+      ((acc, k) => {
+        if (al_truthy(xctFactRedefP(ps, k))) {
+          return acc;
+        } else {
+          return cons(k, acc);
+        }
+      }),
+      null,
+      extra
+    );
+    const c1 = xctBindParams(xctEdgeFacts(c, bname, append(ex, nn), ps), al_at(b, 1n), avs);
     const reach = (c1.get("reach") ?? null);
     if (reach.has(bname)) {
       return c1;

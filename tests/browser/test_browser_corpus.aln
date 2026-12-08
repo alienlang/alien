@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 20-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 30-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -12,10 +12,13 @@
 ;;;  18. CSP Level 3 + DownloadLedger Quarantine Page (multi-policy intersection + ELF/exe blocked)
 ;;;  19. Origin-Partitioned Storage + ALST1 Snapshot + AlienOS VFS Confinement Page
 ;;;  20. Multi-Tab BrowserShell Workspace w/ Isolated Crash Recovery & Chrome+Viewport PNG Composite
+;;;  21..30. V8 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
+;;;          messy modern ES2024/custom-elements, tech docs, RTL+CJK+Latin-1, 50+ link news edition, forms+a11y, dark FX)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
 (import result :as res)
+(import raster :as r)
 (import pdf :as pdf)
 (import os_vfs :as vfs)
 (import browser.verify_sec :as vs)
@@ -42,6 +45,7 @@
 (import browser.csp :as csp)
 (import browser.os_browser :as ob)
 (import browser.browser_shell :as sh)
+(import browser.web_engine :as we)
 
 (def- png-ok? ((s str)) -> bool
   (and (> (len s) 128) (= (byte s 0) 137) (= (byte s 1) 80) (= (byte s 2) 78) (= (byte s 3) 71)))
@@ -217,7 +221,9 @@
                             (not (null hit))
                             (= (pt/hitentry-node-id hit) 999))))))))
          (p (check ok10 "10-positioned-z-index-modal-hit-and-paint" p))
-         (p (run-v6-corpus-pages p orig vp lims)))
+         (p (run-v6-corpus-pages p orig vp lims))
+         (p (run-v8-corpus-21-25 p lims))
+         (p (run-v8-corpus-26-30 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -397,4 +403,140 @@
                                    (sh/browsertab-crashed (at (sh/browsershell-tabs sh4) 1))
                                    (not (sh/browsertab-crashed (at (sh/browsershell-tabs sh4) 0)))))))))))))))
          (p (check ok20 "20-multi-tab-browser-shell-crash-isolation-and-png" p)))
+    p))
+
+;; True when any pixel in RGBA buffer differs from the first pixel (non-blank render).
+(def- buf-nonblank? ((buf u8-vec) (i i64) (n i64) (r0 i64) (g0 i64) (b0 i64)) -> bool
+  (cond ((>= i n) nil)
+        ((or (not (= (u8-vec-ref buf i) r0))
+             (not (= (u8-vec-ref buf (+ i 1)) g0))
+             (not (= (u8-vec-ref buf (+ i 2)) b0))) t)
+        (t (buf-nonblank? buf (+ i 4) n r0 g0 b0))))
+
+;; True when any WebBox text contains sub-s.
+(def- boxes-have-text? ((bs (vec we/WebBox)) (i i64) (n i64) (sub-s str)) -> bool
+  (cond ((>= i n) nil)
+        ((>= (string-find (we/webbox-text (at bs i)) sub-s 0) 0) t)
+        (t (boxes-have-text? bs (+ i 1) n sub-s))))
+
+;; Count WebBoxes carrying a non-empty resolved href.
+(def- boxes-link-count ((bs (vec we/WebBox)) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (boxes-link-count bs (+ i 1) n (if (not (equal (we/webbox-href (at bs i)) "")) (+ acc 1) acc))))
+
+;; Find the first WebBox with dom-id equal to did, or nil.
+(def- boxes-find-id ((bs (vec we/WebBox)) (i i64) (n i64) (did str)) -> (? we/WebBox)
+  (cond ((>= i n) nil)
+        ((equal (we/webbox-dom-id (at bs i)) did) (at bs i))
+        (t (boxes-find-id bs (+ i 1) n did))))
+
+;; Exercise raw HTML through BOTH legacy-parse-html-forgiving AND web-load-page + web-paint-page!.
+(def- v8-corpus-run ((url str) (html str) (dark bool) (lims lim/BrowserLimits)) -> (pair we/WebPage bool)
+  (let* ((ld (lh/legacy-parse-html-forgiving html lims))
+         (pg (we/web-load-page url html 800 450 dark nil nil nil nil nil nil lims))
+         (buf (we/web-paint-page! (r/buf-make 400 225) 400 225 16 0 pg nil nil nil nil nil nil))
+         (ok (and (not (null ld))
+                  (> (len (we/webpage-boxes pg)) 0)
+                  (> (we/webpage-content-h pg) 0)
+                  (buf-nonblank? buf 4 (* 400 225 4) (u8-vec-ref buf 0) (u8-vec-ref buf 1) (u8-vec-ref buf 2)))))
+    (cons pg ok)))
+
+;; Build 55 news links and paragraphs for corpus page 28 (lite.cnn.com / text.npr.org style).
+(def- build-news-items ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "<li><a href=\"/story/"))
+           ((s2 !strbuf) (strbuf-push-str! s1 (str i)))
+           ((s3 !strbuf) (strbuf-push-str! s2 "\">Headline Story #"))
+           ((s4 !strbuf) (strbuf-push-str! s3 (str i)))
+           ((s5 !strbuf) (strbuf-push-str! s4 "</a><p>Brief summary paragraph for dispatch "))
+           ((s6 !strbuf) (strbuf-push-str! s5 (str i)))
+           ((s7 !strbuf) (strbuf-push-str! s6 ".</p></li>")))
+      (build-news-items (+ i 1) n s7))))
+
+;; V8 real-world corpus pages 21..25.
+(def- run-v8-corpus-21-25 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 21. example.com exact real HTML+CSS card
+         (h21 "<!doctype html><html><head><title>Example Domain</title><style>body{background-color:#f0f0f2;margin:0;padding:0;font-family:sans-serif}div{width:600px;margin:5em auto;padding:2em;background-color:#fdfdff;border-radius:0.5em}</style></head><body><div><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents.</p><p><a href=\"https://www.iana.org/domains/example\">More information...</a></p></div></body></html>")
+         (r21 (v8-corpus-run "https://example.com/" h21 nil lims))
+         (ok21 (and (cdr r21) (equal (we/webpage-title (car r21)) "Example Domain")
+                    (>= (boxes-link-count (we/webpage-boxes (car r21)) 0 (len (we/webpage-boxes (car r21))) 0) 1)))
+         (p (check ok21 "21-example-com-exact-card" p0))
+
+         ;; 22. info.cern.ch classic 1991 hypertext links & lists
+         (h22 "<html><head><title>The World Wide Web project</title></head><body><h1>World Wide Web</h1><p>The WorldWideWeb (W3) is a wide-area <a href=\"WhatIs.html\">hypermedia</a> information retrieval initiative.</p><ul><li><a href=\"Summary.html\">What's out there?</a></li><li><a href=\"Help.html\">Help</a></li><li><a href=\"Status.html\">Software Products</a></li><li><a href=\"Technical.html\">Technical</a></li></ul></body></html>")
+         (r22 (v8-corpus-run "http://info.cern.ch/hypertext/WWW/TheProject.html" h22 nil lims))
+         (ok22 (and (cdr r22) (equal (we/webpage-title (car r22)) "The World Wide Web project")
+                    (>= (boxes-link-count (we/webpage-boxes (car r22)) 0 (len (we/webpage-boxes (car r22))) 0) 5)))
+         (p (check ok22 "22-info-cern-ch-1991-hypertext" p))
+
+         ;; 23. CSS Grid 4-column analytics dashboard (repeat(4, 1fr), span 2)
+         (h23 "<html><head><title>Analytics Grid</title><style>.dash{display:grid;grid-template-columns:repeat(4, 1fr);gap:12px}.wide{grid-column:span 2;background:#161b22;color:#e6edf3;padding:12px}.kpi{background:#21262d;color:#58a6ff;padding:12px}</style></head><body><h1>Telemetry</h1><div class=\"dash\"><div class=\"wide\">Throughput 9.4M/s</div><div class=\"kpi\">P99 0.27ms</div><div class=\"kpi\">Errors 0</div><div class=\"kpi\">CPU 14%</div><div class=\"kpi\">RAM 64MB</div><div class=\"wide\">All 16 Gates Green</div></div></body></html>")
+         (r23 (v8-corpus-run "https://dash.alien.dev/" h23 t lims))
+         (ok23 (and (cdr r23) (boxes-have-text? (we/webpage-boxes (car r23)) 0 (len (we/webpage-boxes (car r23))) "Throughput")))
+         (p (check ok23 "23-css-grid-4col-analytics-dashboard" p))
+
+         ;; 24. Interactive HTML+JS JSON.parse + Array.map/filter/reduce + button click counter
+         (h24 "<html><head><title>Interactive JS</title></head><body><h1>Counter</h1><p id=\"sum\">0</p><p id=\"cnt\">C=0</p><button id=\"inc\" onclick=\"c = c + 1; document.getElementById('cnt').textContent = 'C=' + c;\">Add</button><script>let c = 0; let d = JSON.parse('{\"xs\":[2,4,6,8]}'); let s = d.xs.map(function(x){return x+1;}).filter(function(x){return x>4;}).reduce(function(a,b){return a+b;}, 0); document.getElementById('sum').textContent = 'SUM=' + s;</script></body></html>")
+         (r24 (v8-corpus-run "https://app.alien.dev/calc" h24 nil lims))
+         (pg24 (car r24))
+         (bs24 (we/webpage-boxes pg24))
+         (btn24 (boxes-find-id bs24 0 (len bs24) "inc"))
+         (ck24 (if (null btn24) (vec pg24 "" "" nil)
+                 (we/web-click-page pg24 (+ (we/webbox-x btn24) 4) (+ (we/webbox-y btn24) 4) 0 nil nil nil nil nil nil lims)))
+         (bs24b (we/webpage-boxes (at ck24 0)))
+         (ok24 (and (cdr r24) (at ck24 3)
+                    (boxes-have-text? bs24 0 (len bs24) "SUM=21")
+                    (boxes-have-text? bs24b 0 (len bs24b) "C=1")))
+         (p (check ok24 "24-interactive-js-json-array-click-counter" p))
+
+         ;; 25. Messy modern web page: custom elements, @layer/@keyframes/@font-face, ES2024 import/class/?., window.gtag
+         (h25 "<html><head><title>Messy Modern Web</title><style>@font-face{font-family:X;src:url(x.woff2)}@layer reset{@keyframes fade{from{opacity:0}to{opacity:1}}.main{color:#222;unknown-x:42px}}</style></head><body><custom-nav><nav-pill>Home</nav-pill></custom-nav><main class=\"main\"><h1>Graceful Content</h1><p>Readable even with modern noise.</p></main><script>import {foo} from './mod.mjs'; class Tracker { ping(a){ return a?.b; } }</script><script>window.gtag('event', 'page_view');</script></body></html>")
+         (r25 (v8-corpus-run "https://modern.alien.dev/" h25 nil lims))
+         (pg25 (car r25))
+         (ok25 (and (cdr r25) (>= (we/webpage-ignored-tags pg25) 1) (>= (we/webpage-scripts-skipped pg25) 1)
+                    (boxes-have-text? (we/webpage-boxes pg25) 0 (len (we/webpage-boxes pg25)) "Graceful")))
+         (p (check ok25 "25-messy-modern-web-graceful-ignore" p)))
+    p))
+
+;; V8 real-world corpus pages 26..30.
+(def- run-v8-corpus-26-30 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 26. Technical docs page: <pre><code>, <blockquote>, <table>, <hr>, HTML entities
+         (h26 "<html><head><title>Alien Docs</title></head><body><h1>API &amp; Semantics</h1><blockquote>Pure core &mdash; zero ambient authority &#x2713;</blockquote><hr><pre><code>(def add ((a i64) (b i64)) -&gt; i64 (+ a b))</code></pre><table><tr><th>Pass</th><th>Status</th></tr><tr><td>AIR</td><td>Verified</td></tr></table></body></html>")
+         (r26 (v8-corpus-run "https://docs.alien.dev/spec" h26 nil lims))
+         (bs26 (we/webpage-boxes (car r26)))
+         (ok26 (and (cdr r26) (boxes-have-text? bs26 0 (len bs26) "API & Semantics")
+                    (boxes-have-text? bs26 0 (len bs26) "Verified")))
+         (p (check ok26 "26-technical-docs-code-table-entities" p0))
+
+         ;; 27. RTL + CJK + Latin-1 accented typography page
+         (he-word (cat (bytes-byte 215) (bytes-byte 169) (bytes-byte 215) (bytes-byte 156) (bytes-byte 215) (bytes-byte 149) (bytes-byte 215) (bytes-byte 157)))
+         (cjk-word (cat (bytes-byte 228) (bytes-byte 184) (bytes-byte 150) (bytes-byte 231) (bytes-byte 149) (bytes-byte 140)))
+         (lat-word (cat "Caf" (bytes-byte 195) (bytes-byte 169) " na" (bytes-byte 195) (bytes-byte 175) "ve"))
+         (h27 (cat "<html><head><title>Multilingual</title></head><body><h1>" he-word " / " cjk-word "</h1><p>" lat-word " typography.</p></body></html>"))
+         (r27 (v8-corpus-run "https://i18n.alien.dev/" h27 nil lims))
+         (ok27 (and (cdr r27) (boxes-have-text? (we/webpage-boxes (car r27)) 0 (len (we/webpage-boxes (car r27))) "typography")))
+         (p (check ok27 "27-rtl-cjk-latin1-typography" p))
+
+         ;; 28. News text-edition article (lite.cnn.com / text.npr.org style) with 55 links & paragraphs
+         (h28 (cat "<html><head><title>Alien News Text Edition</title></head><body><h1>Top Stories</h1><ul>"
+                   (build-news-items 1 56 (strbuf-new 4096)) "</ul></body></html>"))
+         (r28 (v8-corpus-run "https://text.news.alien.dev/" h28 nil lims))
+         (bs28 (we/webpage-boxes (car r28)))
+         (ok28 (and (cdr r28) (>= (boxes-link-count bs28 0 (len bs28) 0) 50)))
+         (p (check ok28 "28-news-text-edition-50plus-links" p))
+
+         ;; 29. Form + buttons + <input> + <img alt="..."> accessibility page
+         (h29 "<html><head><title>A11y Form</title></head><body><h1>Sign Up</h1><img src=\"/hero.png\" alt=\"AlienBrowser Hero Banner\"><form action=\"/submit\"><input type=\"text\" placeholder=\"Email\"><button id=\"sub\">Continue</button></form></body></html>")
+         (r29 (v8-corpus-run "https://a11y.alien.dev/form" h29 nil lims))
+         (bs29 (we/webpage-boxes (car r29)))
+         (ok29 (and (cdr r29) (boxes-have-text? bs29 0 (len bs29) "Continue")))
+         (p (check ok29 "29-form-buttons-input-img-alt-a11y" p))
+
+         ;; 30. Dark-mode styled page with opacity, box-shadow, border-radius, rgb()/rgba()
+         (h30 "<html><head><title>Dark FX</title><style>body{background:rgb(14,17,22);color:rgb(230,237,243)}.card{background:rgba(22,27,34,0.92);border:1px solid rgba(88,166,255,0.4);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,0.45);opacity:0.95;padding:20px;max-width:560px;margin:24px auto}</style></head><body><div class=\"card\"><h1>Dark Mode FX</h1><p>Soft shadow, rounded corners, and translucent surface.</p></div></body></html>")
+         (r30 (v8-corpus-run "https://dark.alien.dev/fx" h30 t lims))
+         (ok30 (and (cdr r30) (boxes-have-text? (we/webpage-boxes (car r30)) 0 (len (we/webpage-boxes (car r30))) "Dark Mode FX")))
+         (p (check ok30 "30-dark-mode-opacity-shadow-radius-rgba" p)))
     p))

@@ -637,7 +637,11 @@
 
 ;; The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 ;; allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+;; Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 (def xct-hp-av () (xct-ptr-av "hp" "obj"))
+
+;; The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+(def xct-hp-entry-av () (xct-with-po (xct-hp-av) 0))
 
 ;; Register the "hp" region as initially public (an unknown region would read as fully secret).
 (def xct-hp-init ((c xai-cfg-map)) -> xai-cfg-map (xct-rg-put c "hp" nil nil t "obj"))
@@ -646,9 +650,13 @@
 (def xct-hp-reg-p (v) -> bool
   (and (not (xct-s v)) (not (null (xct-rs v))) (has (xct-rs v) "hp") (fx= (len (map-keys (xct-rs v))) 1)))
 
+;; True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+(def xct-hp-fresh-p (v) -> bool (and (xct-hp-reg-p v) (equal (xct-po v) 0)))
+
 ;; Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 ;; pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-;; "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+;; "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+;; take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 (def xct-hp-copy ((c xai-cfg-map) (idx i64))
   (let ((site (cat "hp@" (get c "fn") "@" (str idx))))
     (values (xct-fld-init (xct-rg-put c site nil nil t "obj") site (map))
@@ -1672,6 +1680,8 @@
     (xct-def-dsts c2 dsts r)))
 
 ;; Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+;; A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+;; stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 (def xct-do-call ((c xai-cfg-map) (op str) (args list) (dst str))
   (let* ((name (xct-sym-name (car args)))
          (avs (xct-opnds c (cdr args)))
@@ -1682,16 +1692,21 @@
       ((and (or (equal op "call") (equal op "tailcall")) (has (get c "fns") name)) (xct-call-fn c name avs))
       (t
        (bind (c2 r handled) (xct-rt-apply c name avs (cat (get c "fn") "@" dst) where)
-         (if (and (not handled) (xav-list-any-p (lambda (v) -> bool (xct-reach-secret-p c2 v)) avs))
-           (values (xct-viol c2 (cat where ": call to non-CT-summarized function " name " with secret input")) r)
-           (values c2 r)))))))
+         (cond
+           (handled (values c2 r))
+           ((xav-list-any-p (lambda (v) -> bool (xct-reach-secret-p c2 v)) avs)
+            (values (xct-viol c2 (cat where ": call to non-CT-summarized function " name " with secret input")) r))
+           (t (values (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map (xct-fld-kill acc id))
+                                     c2 (map-keys (get c2 "fld")))
+                      r))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Level A terminators, block evaluation and fixpoint
 ;;; ---------------------------------------------------------------------------
 
 ;; Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-;; not yet computed).
+;; not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+;; value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 (def xct-edge ((c xai-cfg-map) (bname str) (argforms list) (extra list)) -> xai-cfg-map
   (let ((b (get (at (get c "pf") 3) bname))
         (avs (xct-opnds c argforms)))
@@ -1704,7 +1719,8 @@
        (let* ((ps (xav-list-fold (lambda ((acc xct-amap) p) -> xct-amap (put acc p t)) (map) (at b 1)))
               (cx (put c "facts" (xav-list-fold (lambda ((acc xct-amap) n) -> xct-amap (put acc n t)) (get c "facts") extra)))
               (nn (xct-param-nn cx (at b 1) argforms avs nil))
-              (c1 (xct-bind-params (xct-edge-facts c bname (append extra nn) ps) (at b 1) avs))
+              (ex (xav-list-fold (lambda ((acc list) (k str)) -> list (if (xct-fact-redef-p ps k) acc (cons k acc))) nil extra))
+              (c1 (xct-bind-params (xct-edge-facts c bname (append ex nn) ps) (at b 1) avs))
               (reach (get c1 "reach")))
          (if (has reach bname) c1 (put (put c1 "reach" (put reach bname t)) "chg" t)))))))
 

@@ -571,8 +571,8 @@ pub fn xca_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     if (d == 31) {
         (c, xcb_set(st, 31, xcb_reg(st, s)), 0, None)
     } else if ((s == 27) && al_truthy(&(xct_hp_reg_p(xcb_reg(st, 27))))) {
-        let (c2, av) = xct_hp_copy(c, idx);
-        (c2, xcb_set_vn(st, d, av, xcb_fresh(idx)), 0, None)
+        let (c2, st2) = xcb_hp_copy(c, st, d, 27, idx);
+        (c2, st2, 0, None)
     } else {
         (c, xcb_set_vn(st, d, xcb_reg(st, s), xcb_vn(st, s)), 0, None)
     }
@@ -1431,7 +1431,7 @@ pub fn xca_entry_state(avs: Vec<Val>) -> Val {
     let regs = xca_entry_pub_loop(0, HashMap::new());
     let regs2 = xcb_bind_arg_regs(regs, vec![0, 1, 2, 3, 4, 5, 6, 7], avs);
     vec![
-        map_put(map_put(map_put(regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![None, None, None],
         HashMap::new(),
         HashMap::new()

@@ -1854,6 +1854,8 @@
         nil "main" "M13_CR11_JAGGED_SPLITCAT_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_rope_lnv2_test" "tests/ml/m13_cr11_rope_lnv2_test.aln"
         nil "main" "M13_CR11_ROPE_LNV2_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_cg_zerocopy_test" "tests/ml/m13_cr11_cg_zerocopy_test.aln"
+        nil "xa-cli-main" "M13_CR11_CG_ZEROCOPY_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"
