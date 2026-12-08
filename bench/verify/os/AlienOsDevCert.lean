@@ -146,7 +146,8 @@ theorem manifest_dma_requires_reset_qualification :
     (!t1Grants.any (fun g => g.cap_kind == 3) || hasConst t1Consts 16 1) = true := by decide
 
 theorem manifest_aosh1_digests_pinned :
-    aosh1_demo_t3hw.length = 64 /\ aosh1_demo_t1enc.length = 64 := by decide
+    aosh1_demo_t3hw = "763f8c3ec6ea57796c3d411e390c5e76771a85d34e529b4ba90fead7778ddef4" /\
+    aosh1_demo_t1enc = "812f116f04ee48e5352a0d4034c87a3b99329526015591064540b8f4b653cf72" := by decide
 
 end AlienOsDevCert
 
