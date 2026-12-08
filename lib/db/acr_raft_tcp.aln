@@ -943,50 +943,64 @@
            ((res/Err e) (res/Err e))
            ((res/Ok tx2) (put-all-rows-tx tx2 (cdr rbs))))))))
 
-  ;; Handle an inbound InstallSnapshot RPC, verifying content CRC32C before replacing DiskDb rows.
+  ;; Handle an inbound InstallSnapshot RPC: verify CRC32C, reject stale snapshots (sidx <= commit/applied/snap),
+  ;; fail closed on DiskDb/log/meta persistence errors, and retain trailing log entries only when term-at(sidx) == stm
+  ;; per Raft Figure 13 Steps 6-7.
   (def- handle-snap-req ((ns NodeState) (tm i64) (lid i64) (sidx i64) (stm i64)
                          (rnd i64) (crc i64) (rows (list str))) -> (pair NodeState RaftTcpRpc) (!fs !try !actors)
     (if (fx< tm (nodestate-term ns))
       (cons ns (SnapResp (nodestate-term ns) nil (nodestate-snap-idx ns) (nodestate-id ns) rnd))
-      (let* ((ns1 (nodestate-with-idle-ticks (step-down ns tm lid) 0)))
+      (let* ((ns1 (nodestate-with-idle-ticks (step-down ns tm lid) 0))
+             (floor-idx (max-i64 (nodestate-snap-idx ns1)
+                          (max-i64 (nodestate-commit-idx ns1) (nodestate-applied-idx ns1)))))
         (cond
-          ((or (not (fx= (nodestate-term ns1) tm)) (not (fx= crc (raft-tcp-snap-rows-crc rows))))
+          ((or (not (fx= (nodestate-term ns1) tm)) (fx< stm 0) (fx> stm tm)
+               (not (fx= crc (raft-tcp-snap-rows-crc rows))))
            (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
-          ((fx<= sidx (nodestate-snap-idx ns1))
-           (cons ns1 (SnapResp (nodestate-term ns1) t (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
+          ((fx<= sidx floor-idx)
+           (cons ns1 (SnapResp (nodestate-term ns1) t floor-idx (nodestate-id ns1) rnd)))
           (t
-           (let* ((old-rows (st/db-pk-range (stor/diskdb-snap (nodestate-ddb ns1))
-                                            1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1))
-                  (ddb1 (match (stor/disk-db-exec-txn (nodestate-ddb ns1)
-                                 (lambda (tx)
-                                   (match (del-all-rows-tx tx old-rows)
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok tx2)
-                                      (match (put-all-rows-tx tx2 rows)
-                                        ((res/Err e) (res/Err e))
-                                        ((res/Ok tx3) (res/Ok (cons tx3 t))))))))
-                          ((res/Ok pr)
-                           (match (stor/disk-db-checkpoint (car pr))
-                             ((res/Ok d2) d2)
-                             ((res/Err _) (car pr))))
-                          ((res/Err _) (nodestate-ddb ns1))))
-                  (new-lidx (if (fx> sidx (nodestate-last-idx ns1)) sidx (nodestate-last-idx ns1)))
-                  (new-ltm (if (fx>= sidx (nodestate-last-idx ns1)) stm (nodestate-last-term ns1)))
-                  (new-c (if (fx> sidx (nodestate-commit-idx ns1)) sidx (nodestate-commit-idx ns1)))
-                  (lg2 (collect-log-map (nodestate-log ns1) (fx+ sidx 1) new-lidx (map)))
-                  (_ (rewrite-log-file (nodestate-dir ns1) lg2 (fx+ sidx 1) new-lidx))
-                  (_2 (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1) (nodestate-voted-for ns1)
-                                      sidx stm new-c))
-                  (ns2 (nodestate-with-ddb
-                         (nodestate-with-log
-                           (nodestate-with-snap-idx
-                             (nodestate-with-snap-term
-                               (nodestate-with-last-idx
-                                 (nodestate-with-last-term
-                                   (nodestate-with-commit-idx
-                                     (nodestate-with-applied-idx ns1 new-c) new-c)
-                                   new-ltm) new-lidx) stm) sidx) lg2) ddb1)))
-             (cons ns2 (SnapResp (nodestate-term ns2) t sidx (nodestate-id ns2) rnd))))))))
+           (let ((old-rows (st/db-pk-range (stor/diskdb-snap (nodestate-ddb ns1))
+                                           1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1)))
+             (match (stor/disk-db-exec-txn (nodestate-ddb ns1)
+                      (lambda (tx)
+                        (match (del-all-rows-tx tx old-rows)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx2)
+                           (match (put-all-rows-tx tx2 rows)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok tx3) (res/Ok (cons tx3 t))))))))
+               ((res/Err _)
+                (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
+               ((res/Ok pr)
+                (let* ((ddb1 (match (stor/disk-db-checkpoint (car pr))
+                               ((res/Ok d2) d2)
+                               ((res/Err _) (car pr))))
+                       (keep-suffix (and (fx> (nodestate-last-idx ns1) sidx)
+                                         (fx>= (term-at ns1 sidx) 0)
+                                         (fx= (term-at ns1 sidx) stm)))
+                       (new-lidx (if keep-suffix (nodestate-last-idx ns1) sidx))
+                       (new-ltm (if keep-suffix (nodestate-last-term ns1) stm))
+                       (lg2 (if keep-suffix
+                              (collect-log-map (nodestate-log ns1) (fx+ sidx 1) new-lidx (map))
+                              (map)))
+                       (log-ok (rewrite-log-file (nodestate-dir ns1) lg2 (fx+ sidx 1) new-lidx))
+                       (meta-ok (and log-ok
+                                     (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1)
+                                                     (nodestate-voted-for ns1) sidx stm sidx))))
+                  (if (not meta-ok)
+                    (cons (nodestate-with-ddb ns1 ddb1)
+                          (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd))
+                    (let ((ns2 (nodestate-with-ddb
+                                 (nodestate-with-log
+                                   (nodestate-with-snap-idx
+                                     (nodestate-with-snap-term
+                                       (nodestate-with-last-idx
+                                         (nodestate-with-last-term
+                                           (nodestate-with-commit-idx
+                                             (nodestate-with-applied-idx ns1 sidx) sidx)
+                                           new-ltm) new-lidx) stm) sidx) lg2) ddb1)))
+                      (cons ns2 (SnapResp (nodestate-term ns2) t sidx (nodestate-id ns2) rnd)))))))))))))
 
   ;; Copy log entries in [from..to] into a fresh map.
   (def- collect-log-map ((lg (map i64 RaftLogRec)) (from i64) (to i64)
@@ -1093,15 +1107,19 @@
              ((fx> tm (nodestate-term ns0)) (step-down ns0 tm -1))
              ((not (and (eq (nodestate-role ns0) 'leader) (fx= tm (nodestate-term ns0)))) ns0)
              (ok
-              (let* ((cur-r (if (has (nodestate-round-acks ns0) from-id) (get (nodestate-round-acks ns0) from-id) 0))
+              (let* ((cur-m (if (has (nodestate-match-idx ns0) from-id) (get (nodestate-match-idx ns0) from-id) 0))
+                     (nm (if (fx> sidx cur-m) sidx cur-m))
+                     (cur-r (if (has (nodestate-round-acks ns0) from-id) (get (nodestate-round-acks ns0) from-id) 0))
                      (nr (if (fx> rnd cur-r) rnd cur-r))
                      (ns1 (nodestate-with-match-idx
                             (nodestate-with-next-idx
                               (nodestate-with-round-acks ns0 (put (nodestate-round-acks ns0) from-id nr))
-                              (put (nodestate-next-idx ns0) from-id (fx+ sidx 1)))
-                            (put (nodestate-match-idx ns0) from-id sidx)))
-                     (ns2 (serve-ready-reads ns1 (nodestate-pend-r ns1) nil)))
-                (if (fx< sidx (nodestate-last-idx ns2)) (send-append-to-peer ns2 core-pid from-id) ns2)))
+                              (put (nodestate-next-idx ns0) from-id (fx+ nm 1)))
+                            (put (nodestate-match-idx ns0) from-id nm)))
+                     (nc (find-new-commit ns1 (nodestate-last-idx ns1) n))
+                     (ns2 (apply-committed-loop (nodestate-with-commit-idx ns1 nc)))
+                     (ns3 (serve-ready-reads ns2 (nodestate-pend-r ns2) nil)))
+                (if (fx< nm (nodestate-last-idx ns3)) (send-append-to-peer ns3 core-pid from-id) ns3)))
              (t ns0)))
           (_ ns0)))))
 
