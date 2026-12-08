@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_pcache/1, xa_air_rt_st_set_pcache/2, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_emit_popcnt_swar/2, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_st_set_pcache_to/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_addr/4, xa_air_rt_s_load_w/7, xa_air_rt_s_imm_fits_p/2, xa_air_rt_s_put_w/8, xa_air_rt_s_mmio_checked/7, xa_air_rt_s_mmio_load/3, xa_air_rt_s_mmio_put/3, xa_air_rt_s_atomic_checked/5, xa_air_rt_s_atomic_load/3, xa_air_rt_s_atomic_store/3, xa_air_rt_s_atomic_cas/3, xa_air_rt_s_atomic_xadd/3, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_pcache/1, xa_air_rt_st_set_pcache/2, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_emit_popcnt_swar/2, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_st_set_pcache_to/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_addr/4, xa_air_rt_s_load_w/7, xa_air_rt_s_imm_fits_p/2, xa_air_rt_s_put_w/8, xa_air_rt_s_mmio_checked/7, xa_air_rt_s_mmio_load/3, xa_air_rt_s_mmio_put/3, xa_air_rt_s_atomic_checked/5, xa_air_rt_s_atomic_addr/3, xa_air_rt_s_atomic_load/3, xa_air_rt_s_atomic_store/3, xa_air_rt_s_atomic_cas/3, xa_air_rt_s_atomic_xadd/3, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -1950,57 +1950,73 @@ xa_air_rt_s_atomic_checked(Extra, Len, Base, Idx, St) ->
             xa_air_rt_s_guarded(al_cons(["l.ne", al_car(al_car(Low)), ['imm-i', 0]], Bchecks), al_cdr(Low))
     end.
 
+%% `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+%% index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+%% immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+xa_air_rt_s_atomic_addr(Ptr, Idx, St) ->
+    case ((xa_air_v_op_tag(Idx) =:= 'imm-i') andalso (al_mod(xa_air_v_op_arg1(Idx), 8) == 0)) of
+        true -> al_cons(al_cons(Ptr, Idx), St);
+        false ->
+            R = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", [Ptr, Idx], St),
+            al_cons([al_car(al_car(R)) | ['imm-i', 0]], al_cdr(R))
+    end.
+
 %% Issues a checked 64-bit acquire atomic load from a byte slice.
 xa_air_rt_s_atomic_load(Extra, Vals, St) ->
-    Ptr = al_car(al_nth(0, Vals)),
     Idx = al_car(al_nth(3, Vals)),
     St1 = xa_air_rt_s_atomic_checked(Extra, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, St),
+    Ad = xa_air_rt_s_atomic_addr(al_car(al_nth(0, Vals)), Idx, St1),
     xa_air_rt_emit1_attrs(
         "la_",
         "i64",
         "l.load.acq",
-        [['imm-type', "i64"], Ptr, Idx],
+        [['imm-type', "i64"], al_car(al_car(Ad)), al_cdr(al_car(Ad))],
         [["ord", "acq"]],
-        St1
+        al_cdr(Ad)
     ).
 
 %% Issues a checked 64-bit release atomic store to a mutable byte slice.
 xa_air_rt_s_atomic_store(Extra, Vals, St) ->
-    Ptr = al_car(al_nth(0, Vals)),
     Idx = al_car(al_nth(3, Vals)),
     Val = al_car(al_nth(4, Vals)),
     St1 = xa_air_rt_s_atomic_checked(Extra, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, St),
-    xa_air_rt_emit0_attrs("l.store.rel", [['imm-type', "i64"], Ptr, Idx, Val], [["ord", "rel"]], St1).
+    Ad = xa_air_rt_s_atomic_addr(al_car(al_nth(0, Vals)), Idx, St1),
+    xa_air_rt_emit0_attrs(
+        "l.store.rel",
+        [['imm-type', "i64"], al_car(al_car(Ad)), al_cdr(al_car(Ad)), Val],
+        [["ord", "rel"]],
+        al_cdr(Ad)
+    ).
 
 %% Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
 xa_air_rt_s_atomic_cas(Extra, Vals, St) ->
-    Ptr = al_car(al_nth(0, Vals)),
     Idx = al_car(al_nth(3, Vals)),
     Exp = al_car(al_nth(4, Vals)),
     Des = al_car(al_nth(5, Vals)),
     St1 = xa_air_rt_s_atomic_checked(Extra, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, St),
+    Ad = xa_air_rt_s_atomic_addr(al_car(al_nth(0, Vals)), Idx, St1),
     xa_air_rt_emit1_attrs(
         "ac_",
         "i64",
         "l.cas",
-        [['imm-type', "i64"], Ptr, Idx, Exp, Des],
+        [['imm-type', "i64"], al_car(al_car(Ad)), al_cdr(al_car(Ad)), Exp, Des],
         [["ord", "sc"]],
-        St1
+        al_cdr(Ad)
     ).
 
 %% Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
 xa_air_rt_s_atomic_xadd(Extra, Vals, St) ->
-    Ptr = al_car(al_nth(0, Vals)),
     Idx = al_car(al_nth(3, Vals)),
     Delta = al_car(al_nth(4, Vals)),
     St1 = xa_air_rt_s_atomic_checked(Extra, al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals)), Idx, St),
+    Ad = xa_air_rt_s_atomic_addr(al_car(al_nth(0, Vals)), Idx, St1),
     xa_air_rt_emit1_attrs(
         "ax_",
         "i64",
         "l.xadd",
-        [['imm-type', "i64"], Ptr, Idx, Delta],
+        [['imm-type', "i64"], al_car(al_car(Ad)), al_cdr(al_car(Ad)), Delta],
         [["ord", "sc"]],
-        St1
+        al_cdr(Ad)
     ).
 
 %% Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.

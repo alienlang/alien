@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1552,37 +1552,47 @@ def xa_air_rt_s_atomic_checked(extra, len_2, base, idx, st):
         )
         return xa_air_rt_s_guarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], bchecks), tail(low))
 
+# `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+# index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+# immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+def xa_air_rt_s_atomic_addr(ptr, idx, st):
+    if (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and al_num_eq((xa_air_v_op_arg1(idx) % 8), 0)):
+        return cons(cons(ptr, idx), st)
+    else:
+        r = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", [ptr, idx], st)
+        return cons(cons(head(head(r)), [sym("imm-i"), 0]), tail(r))
+
 # Issues a checked 64-bit acquire atomic load from a byte slice.
 def xa_air_rt_s_atomic_load(extra, vals, st):
-    ptr = head(nth(0, vals))
     idx = head(nth(3, vals))
     st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
-    return xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], ptr, idx], [["ord", "acq"]], st1)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad))], [["ord", "acq"]], tail(ad))
 
 # Issues a checked 64-bit release atomic store to a mutable byte slice.
 def xa_air_rt_s_atomic_store(extra, vals, st):
-    ptr = head(nth(0, vals))
     idx = head(nth(3, vals))
     val = head(nth(4, vals))
     st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
-    return xa_air_rt_emit0_attrs("l.store.rel", [[sym("imm-type"), "i64"], ptr, idx, val], [["ord", "rel"]], st1)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit0_attrs("l.store.rel", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), val], [["ord", "rel"]], tail(ad))
 
 # Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
 def xa_air_rt_s_atomic_cas(extra, vals, st):
-    ptr = head(nth(0, vals))
     idx = head(nth(3, vals))
     exp = head(nth(4, vals))
     des = head(nth(5, vals))
     st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
-    return xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], ptr, idx, exp, des], [["ord", "sc"]], st1)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), exp, des], [["ord", "sc"]], tail(ad))
 
 # Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
 def xa_air_rt_s_atomic_xadd(extra, vals, st):
-    ptr = head(nth(0, vals))
     idx = head(nth(3, vals))
     delta = head(nth(4, vals))
     st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
-    return xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], ptr, idx, delta], [["ord", "sc"]], st1)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), delta], [["ord", "sc"]], tail(ad))
 
 # Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 def xa_air_rt_s_call_leaf(callee, vals, st):
