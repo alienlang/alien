@@ -260,6 +260,8 @@ static cublasStatus_t rt_cublas_math16_leave(RtState *st, bool entered, cublasSt
 /* Launches a validated GEMM via classic cuBLAS, also used as the autotune baseline. */
 static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
                                              int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
+    if (!a || !b || !c || a->dtype != b->dtype || a->dtype != c->dtype)
+        return (cublasStatus_t)7; /* CUBLAS_STATUS_INVALID_VALUE */
     /* Row-major C[M,N] = op(A) @ op(B) is column-major C[N,M] = op(B) @ op(A). */
     cublasOperation_t opb = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t opa = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
