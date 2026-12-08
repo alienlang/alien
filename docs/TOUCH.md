@@ -923,7 +923,7 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 ![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
-- **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.13 ms** (`131.5 us`) p50 touch->frame (`0.71 ms` max), **0.24 ms** (`244.5 us`) p50 10K scroll, **13.3 ms** (`0.03 ms` inc compile + `0.40 ms` TCP push of `104 B` `AMDP v1` + `12.89 ms` `hotReloadDeltaAmdp`) vs **2.98 s** warm `swiftc` (**224x** faster, zero polling), state preserved (`#13`, `2.4x`, `1285`).
+- **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols):** **0.15 ms** (`152.6 us`) p50 touch->frame (`0.60 ms` max), **0.29 ms** (`285.3 us`) p50 10K scroll (`6.33 ms` max), **9.1 ms** (`0.04 ms` inc compile + `0.40 ms` TCP push of `104 B` `AMDP v1` + `8.63 ms` `hotReloadDeltaAmdp`) vs **3.02 s** warm `swiftc` (**333x** faster, zero polling), state preserved (`#13`, `2.4x`, `1285`).
 - **Android 15 (`SDK 35` Emulator, Material 3):** **0.28 ms** (`277.0 us`) p50 touch->frame, **0.45 ms** (`452.5 us`) p50 10K scroll, **1.28 ms** (`0.03 ms` inc compile + `0.32 ms` TCP push of `104 B` `AMDP v1` + `0.93 ms` `applyDeltaAmdp` + `hotReloadLive`) vs **5.91 s** SDK (**4,613x** faster), state preserved (`#13`, `2.4x`, `1285`).
 
 <details>
@@ -931,7 +931,7 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 
 | Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live 104 B AMDP Push vs. Native | State After Edit |
 |---|---:|---:|---:|---|
-| **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.13 ms** p50 (`0.71 ms` max, 194 frames) | **0.24 ms** p50 (127 frames) | **13.3 ms** (`104 B` `AMDP` TCP push) vs. **2.98 s** warm `swiftc` (**224x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **iOS 26 (`iPhone 17 Pro` M1 Simulator, SF Symbols)** | **0.15 ms** p50 (`0.60 ms` max, 194 frames) | **0.29 ms** p50 (`6.33 ms` max, 128 frames) | **9.1 ms** (`104 B` `AMDP` TCP push) vs. **3.02 s** warm `swiftc` (**333x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
 | **Android 15 (`SDK 35` Emulator, Material 3)** | **0.28 ms** p50 (171 frames) | **0.45 ms** p50 (106 frames) | **1.28 ms** (`104 B` `AMDP` TCP push) vs. **5.91 s** SDK (**4,613x**) | **Preserved** (`#13`, `2.4x`, `1285`) |
 
 </details>
