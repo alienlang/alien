@@ -1,0 +1,1063 @@
+;;; lib/os_hal_core.aln -- HW-HAL core: outcomes, device registry, quarantine and installed authority
+;;;
+;;; The pure kernel-side model of track ahal-2a (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.2, 4.2, 4.3, 5.4,
+;;; 6.5, 7.3, 7.7, 7.8, 13.1 and Appendix A):
+;;;   1. DevOutcome construction against the os_sys registry, the Root 23 projection, the flush composition and
+;;;      the broker veto rule, and the os_dev payload view of a typed outcome.
+;;;   2. The device and isolation-group registry with the group states DETACHED, RUNNING, DRAINING,
+;;;      QUARANTINING, FENCED and DEAD, one fence owner per group (the single-owner quarantine latch), I/O
+;;;      reservations, installer admission claims, the withheld-EOI word and the power transition latch.
+;;;   3. The installed-authority registry (DevInstalled, keyed by slot id and slot epoch, kind 3 NIC CPU aliases
+;;;      with their target domain and generation), authorized by Roots 1, 2, 3, 4 and 5 of os_dev_access, swept on
+;;;      revocation and epoch bumps, with frame retirement that waits for both the CPU-alias shootdown and the
+;;;      qualified IOMMU barrier in either order.
+;;;   4. Interface-record wiring (FlashChip, ClockSource, WatchdogOps, PlatformOps, SensorOps) and the checked
+;;;      transducer driver.
+;;; Every transition is total: it returns the new registry, an ok flag, an os_sys error token and the kernel
+;;; actions to run. A refusal returns the input registry unchanged, except that a losing quarantine detector
+;;; records its cause. Imports result, os_sys, os_dev_access and os_hal_types only.
+
+(module os_hal_core
+  (export
+    ;; 1. Outcomes
+    hal-token hal-ok hal-err hal-outcome-valid-p hal-outcome-payload hal-project-root23
+    hal-covered-aggregate hal-flush-compose hal-veto-outcome
+    FlushReport make-flushreport flushreport-p flushreport-own flushreport-covered flushreport-final
+    ;; 2. Registry
+    GS-DETACHED GS-RUNNING GS-DRAINING GS-QUARANTINING GS-FENCED GS-DEAD
+    CAUSE-IOMMU-FAULT CAUSE-DEVICE-FATAL CAUSE-WATCHDOG-MISS CAUSE-IRQ-STORM CAUSE-RING-INVARIANT CAUSE-PLANNED
+    CAUSE-BAR-MOVED CAUSE-UNMATCHED-COMPLETION
+    ACT-MASK-VECTORS ACT-QUEUE-TEARDOWN ACT-SELF-MASK ACT-CLEAR-IRTE ACT-WAIT-HANDLERS ACT-UNMAP-MMIO
+    ACT-UNBIND-VECTOR ACT-UNMAP-IOVA ACT-UNMAP-ALIAS ACT-CLEAR-BME ACT-ABORT-CONTEXT ACT-CLASS-RESET
+    ACT-DEFERRED-EOI ACT-RELEASE-FRAMES ACT-LOST ACT-STOP-DRIVER ACT-FENCED-ACK ACT-ENABLE-CONTEXT ACT-EOI
+    HalAct make-halact halact-p halact-kind halact-group halact-a halact-b halact-c
+    HalDev make-haldev haldev-p haldev-dev-id haldev-class haldev-group haldev-dev-epoch
+    HalGroup make-halgroup halgroup-p halgroup-group-id halgroup-state halgroup-gen halgroup-dom halgroup-owner
+    halgroup-cause halgroup-causes halgroup-claims halgroup-reservations halgroup-withheld halgroup-cleared
+    halgroup-phase
+    DevCapRecord make-devcaprecord devcaprecord-p devcaprecord-slot-id devcaprecord-cap-kind
+    devcaprecord-parent-slot-id devcaprecord-parent-slot-epoch devcaprecord-depth devcaprecord-boot-id
+    devcaprecord-owner-dom devcaprecord-owner-gen devcaprecord-dev-id devcaprecord-dev-epoch
+    devcaprecord-slot-epoch devcaprecord-dev-class devcaprecord-op-mask devcaprecord-flags
+    devcaprecord-win-index devcaprecord-win-off devcaprecord-win-len devcaprecord-irq-count
+    devcaprecord-iova-lo devcaprecord-iova-hi devcaprecord-lease-exp devcaprecord-active
+    devcaprecord-with-boot-id devcaprecord-with-lease-exp devcaprecord-with-dev-epoch
+    DevInstalled make-devinstalled devinstalled-p devinstalled-slot-id devinstalled-slot-epoch
+    devinstalled-kind devinstalled-target-dom devinstalled-target-gen devinstalled-base devinstalled-len
+    HalRetire make-halretire halretire-p halretire-slot-id halretire-slot-epoch halretire-group
+    halretire-aliases halretire-need-barrier halretire-barrier
+    HalReg halreg-p halreg-boot halreg-now-ms halreg-power-latch halreg-installed halreg-retiring
+    halreg-retired-vectors halreg-frozen halreg-with-ir-enabled halreg-with-cfi-blocked halreg-with-iommu-ok
+    HalRes make-halres halres-p halres-reg halres-ok halres-code halres-acts
+    hal-reg-empty hal-reg-with-now hal-group hal-dev hal-slot hal-dom-gen
+    hal-add-device hal-attach hal-add-slot hal-reserve hal-reserve-done hal-begin-drain
+    hal-enter-quarantine hal-planned-fence hal-irq-handler hal-teardown-fence hal-teardown-complete
+    hal-respawn hal-power-latch hal-power-clear hal-dma-freeze
+    ;; 3. Installed authority
+    InstallReq make-installreq installreq-p installreq-kind installreq-slot-id installreq-slot-epoch
+    installreq-caller-dom installreq-caller-gen installreq-target-dom installreq-target-gen installreq-base
+    installreq-len installreq-perm installreq-is-msi installreq-msix-lo installreq-msix-hi
+    installreq-frame-kind installreq-frame-owner installreq-frame-holder installreq-owner-hwm
+    installreq-owner-sinks installreq-owner-frozen installreq-with-kind installreq-with-caller-dom
+    hal-install hal-install-finish hal-revoke-slot hal-bump-slot-epoch hal-bump-dev-epoch
+    hal-alias-shootdown-done hal-iommu-barrier-done hal-installed-count
+    ;; 4. Interface records
+    hal-flash-ok-p hal-clock-ok-p hal-watchdog-ok-p hal-platform-ok-p hal-sensor-ok-p
+    hal-wire-flash hal-wire-clock hal-wire-watchdog hal-wire-platform hal-wire-sensor
+    hal-flash-of hal-clock-of hal-watchdog-of hal-platform-of hal-sensor-of hal-drive)
+
+  (import result :as res)
+  (import os_sys :as sys)
+  (import os_dev_access :as acc)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Outcomes (Sections 4.2, 6.5, 13.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff code is exactly an os_sys registry token.
+  (def- registry-p ((code str)) -> bool
+    (and (ht/dev-token-shape-p code) (sys/os-err-known-p code) (equal (sys/os-err-code code) code)))
+
+  ;; code when it is exactly a registry token, else ERR_STATE (a wrapper bug never invents a token).
+  (def hal-token ((code str)) -> str
+    (if (registry-p code) code "ERR_STATE"))
+
+  ;; DevOk with value v.
+  (def hal-ok ((v ht/DevValue) (diag i64)) -> ht/DevOutcome
+    (ht/DevOk v diag))
+
+  ;; Error outcome of tag 1..3 (anything else is DevErrIndeterminate) with a registry token.
+  (def hal-err ((tag i64) (code str) (diag i64)) -> ht/DevOutcome
+    (let ((k (hal-token code)))
+      (cond ((fx= tag 1) (ht/DevErrClean k diag))
+            ((fx= tag 2) (ht/DevErrReset k diag))
+            (t (ht/DevErrIndeterminate k diag)))))
+
+  ;; The os_dev payload rules on a typed outcome: shape plus registry membership of every error token.
+  (def hal-outcome-valid-p ((o ht/DevOutcome)) -> bool
+    (and (ht/dev-outcome-shape-p o)
+         (or (fx= (ht/dev-outcome-tag o) 0) (registry-p (ht/dev-outcome-token o)))))
+
+  ;; The os_dev payload (tag error_token value diag) of o: DvNone is nil, DvInt an i64, DvBytes a str and
+  ;; DvInterval a two-element vector (lo hi).
+  (def hal-outcome-payload ((o ht/DevOutcome)) -> (vec any)
+    (vec (ht/dev-outcome-tag o) (ht/dev-outcome-token o) (payload-value (ht/dev-outcome-value o))
+         (ht/dev-outcome-diag o)))
+
+  ;; The untyped payload view of a typed success value.
+  (def- payload-value ((v ht/DevValue)) -> any
+    (match v ((ht/DvNone) nil) ((ht/DvInt x) x) ((ht/DvBytes b) b) ((ht/DvInterval lo hi) (vec lo hi))))
+
+  ;; Root 23 class r projected onto a DevOutcome exactly as os-dev-project-root23: 0 DevOk; 1 DevErrClean
+  ;; (DevErrReset when a consent cap was burned) with the refusal or ERR_DEV_TIMEOUT; reads map 2 and 3 to
+  ;; DevErrClean ERR_DEV_FAULT with the class in diag; a mutation's 2 is DevErrIndeterminate ERR_DEV_FAULT; any
+  ;; other value is a wrapper bug, DevErrIndeterminate ERR_STATE.
+  (def hal-project-root23 ((r i64) (is-read bool) (burned bool) (refusal str) (v ht/DevValue) (diag i64))
+      -> ht/DevOutcome
+    (cond ((fx= r 0) (hal-ok v diag))
+          ((fx= r 1) (hal-err (if burned 2 1) (if (equal refusal "") "ERR_DEV_TIMEOUT" refusal) diag))
+          ((and is-read (or (fx= r 2) (fx= r 3))) (hal-err 1 "ERR_DEV_FAULT" r))
+          ((fx= r 2) (hal-err 3 "ERR_DEV_FAULT" diag))
+          (t (hal-err 3 "ERR_STATE" diag))))
+
+  ;; Aggregate of a flush's covered writes: 0 when none ended DevErrIndeterminate (DevErrClean writes were never
+  ;; issued and do not count), 2 when at least one did.
+  (def hal-covered-aggregate ((ws (list ht/DevOutcome))) -> i64
+    (cond ((null ws) 0) ((fx= (ht/dev-outcome-tag (car ws)) 3) 2) (t (hal-covered-aggregate (cdr ws)))))
+
+  ;; A flush outcome with its own Root 23 class and its covered writes' aggregate reported separately.
+  (struct FlushReport (own ht/DevOutcome) (covered i64) (final ht/DevOutcome))
+
+  ;; Section 6.5 rule 5 and the Section 13.1 composition: an ended attachment generation completes the flush as
+  ;; DevErrIndeterminate ERR_STALE; otherwise any covered DevErrIndeterminate write makes the flush
+  ;; DevErrIndeterminate ERR_DEV_FAULT even when it issued nothing; otherwise a command-free flush is DevOk
+  ;; without Root 23, and a non-empty flush is its own Root 23 class r projected as a mutation.
+  (def hal-flush-compose ((covered (list ht/DevOutcome)) (gen-ended bool) (cmd-free bool) (r i64)) -> FlushReport
+    (let* ((agg (hal-covered-aggregate covered))
+           (own (if cmd-free (hal-ok (ht/DvNone) 0) (hal-project-root23 r nil nil "" (ht/DvNone) 0)))
+           (fin (cond (gen-ended (hal-err 3 "ERR_STALE" 0))
+                      ((fx= agg 2) (hal-err 3 "ERR_DEV_FAULT" 0))
+                      (t own))))
+      (make-flushreport own agg fin)))
+
+  ;; A broker-only veto (no device milestone): DevErrReset once the consent cap was burned, else DevErrClean.
+  (def hal-veto-outcome ((burned bool) (code str)) -> ht/DevOutcome
+    (hal-err (if burned 2 1) code 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Device and isolation-group registry (Sections 4.3, 5.4, 7.3, 7.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Group state: registered, never attached.
+  (def GS-DETACHED () -> i64 0)
+  ;; Attached and admitting reservations and installs.
+  (def GS-RUNNING () -> i64 1)
+  ;; A power transition stopped admission; earlier reservations drain.
+  (def GS-DRAINING () -> i64 2)
+  ;; Latched by its single fence owner, the teardown worker.
+  (def GS-QUARANTINING () -> i64 3)
+  ;; Teardown complete behind a qualified barrier; only respawn leaves it.
+  (def GS-FENCED () -> i64 4)
+  ;; Teardown timed out or had no qualified barrier: frames stay pinned until platform reset.
+  (def GS-DEAD () -> i64 5)
+
+  ;; Quarantine cause: IOMMU fault.
+  (def CAUSE-IOMMU-FAULT () -> i64 1)
+  ;; Quarantine cause: device fatal status (NVMe CSTS.CFS, xHCI HSE).
+  (def CAUSE-DEVICE-FATAL () -> i64 2)
+  ;; Quarantine cause: driver watchdog miss.
+  (def CAUSE-WATCHDOG-MISS () -> i64 3)
+  ;; Quarantine cause: interrupt storm.
+  (def CAUSE-IRQ-STORM () -> i64 4)
+  ;; Quarantine cause: ring invariant violation.
+  (def CAUSE-RING-INVARIANT () -> i64 5)
+  ;; Quarantine cause: planned fence of a power transition (only through hal-planned-fence).
+  (def CAUSE-PLANNED () -> i64 6)
+  ;; Quarantine cause: a BAR moved across a reset.
+  (def CAUSE-BAR-MOVED () -> i64 7)
+  ;; Quarantine cause: an unmatched completion.
+  (def CAUSE-UNMATCHED-COMPLETION () -> i64 8)
+
+  ;; Action: mask the group's vectors at lock-free mask points.
+  (def ACT-MASK-VECTORS () -> i64 1)
+  ;; Action: queue the teardown worker a = owner.
+  (def ACT-QUEUE-TEARDOWN () -> i64 2)
+  ;; Action: an installer that lost the race masks its own vector (a slot, b vector).
+  (def ACT-SELF-MASK () -> i64 3)
+  ;; Action: clear the remapping entries and invalidate the interrupt-entry cache.
+  (def ACT-CLEAR-IRTE () -> i64 4)
+  ;; Action: wait for in-flight handlers.
+  (def ACT-WAIT-HANDLERS () -> i64 5)
+  ;; Action: unmap MMIO with a TLB shootdown (a slot, b base, c len).
+  (def ACT-UNMAP-MMIO () -> i64 6)
+  ;; Action: mask, unbind and retire a vector (a slot, b vector).
+  (def ACT-UNBIND-VECTOR () -> i64 7)
+  ;; Action: clear an IOVA mapping and start its invalidation (a slot, b iova, c len).
+  (def ACT-UNMAP-IOVA () -> i64 8)
+  ;; Action: unmap a kernel ring's CPU alias with a TLB shootdown (a target domain, b base, c len).
+  (def ACT-UNMAP-ALIAS () -> i64 9)
+  ;; Action: clear Bus-Master-Enable and wait for Transactions Pending.
+  (def ACT-CLEAR-BME () -> i64 10)
+  ;; Action: abort the context or stream table entries and invalidate with completion.
+  (def ACT-ABORT-CONTEXT () -> i64 11)
+  ;; Action: class reset, then function-level reset on timeout.
+  (def ACT-CLASS-RESET () -> i64 12)
+  ;; Action: the single deferred EOI on the designated CPU.
+  (def ACT-DEFERRED-EOI () -> i64 13)
+  ;; Action: release (zero and free, or hand back fenced) the frames of slot a, epoch b.
+  (def ACT-RELEASE-FRAMES () -> i64 14)
+  ;; Action: frames of slot a, epoch b stay pinned forever and lenders get lost.
+  (def ACT-LOST () -> i64 15)
+  ;; Action: stop the driver domain a.
+  (def ACT-STOP-DRIVER () -> i64 16)
+  ;; Action: fenced acknowledgment to the group's lenders.
+  (def ACT-FENCED-ACK () -> i64 17)
+  ;; Action: install a fresh IOMMU domain for generation a and only then re-enable bus mastering.
+  (def ACT-ENABLE-CONTEXT () -> i64 18)
+  ;; Action: a normal EOI.
+  (def ACT-EOI () -> i64 19)
+
+  ;; One kernel action for the effect adapter.
+  (struct HalAct (kind i64) (group i64) (a i64) (b i64) (c i64))
+
+  ;; A discovered device: its class (Section 4.1), isolation group and device epoch.
+  (struct HalDev (dev-id i64) (class i64) (group i64) (dev-epoch i64))
+
+  ;; One isolation group: state, attachment generation, driver domain, fence owner and causes, installer claims
+  ;; and I/O reservations, the withheld-EOI word and the teardown phase (0 none, 1 fenced).
+  (struct HalGroup
+    (group-id i64) (state i64) (gen i64) (dom i64) (owner i64) (cause i64) (causes i64) (claims i64)
+    (reservations i64) (withheld bool) (cleared bool) (phase i64))
+
+  ;; Device capability slot of Appendix A (kernel CapTable; slot-id never reused).
+  (struct DevCapRecord
+    (slot-id i64) (cap-kind i64) (parent-slot-id i64) (parent-slot-epoch i64) (depth i64)
+    (boot-id i64) (owner-dom i64) (owner-gen i64) (dev-id i64) (dev-epoch i64) (slot-epoch i64)
+    (dev-class i64) (op-mask i64) (flags i64) (win-index i64) (win-off i64) (win-len i64)
+    (irq-count i64) (iova-lo i64) (iova-hi i64) (lease-exp i64) (active bool))
+
+  ;; Installed authority registered under the slot that authorized it: kind 0 MMIO mapping, 1 bound vector,
+  ;; 2 IOVA mapping, 3 CPU alias of a kernel NIC ring; target-dom and target-gen name the domain whose address
+  ;; space holds it (the driver for kind 3, the slot holder otherwise).
+  (struct DevInstalled
+    (slot-id i64) (slot-epoch i64) (kind i64) (target-dom i64) (target-gen i64) (base i64) (len i64))
+
+  ;; Frames of one swept slot awaiting retirement: the CPU aliases still to be shot down and whether a qualified
+  ;; IOMMU barrier is still needed (any IOVA mapping) and has completed.
+  (struct HalRetire
+    (slot-id i64) (slot-epoch i64) (group i64) (aliases (list DevInstalled)) (need-barrier bool) (barrier bool))
+
+  ;; The registry: live boot and time, platform remapping facts, the power latch, devices, groups, slots, live
+  ;; domain generations, installed entries, retirements, retired vectors (slot, vector), DMA-frozen domain
+  ;; generations (dom, gen) and wired records.
+  (struct HalReg
+    (boot i64) (now-ms i64) (ir-enabled i64) (cfi-blocked i64) (iommu-ok i64) (power-latch i64)
+    (devs (map i64 HalDev)) (groups (map i64 HalGroup)) (slots (map i64 DevCapRecord)) (dom-gens (map i64 i64))
+    (installed (list DevInstalled)) (retiring (list HalRetire)) (retired-vectors (list (vec i64))) (frozen (list (vec i64)))
+    (flash (map i64 ht/FlashChip)) (clocks (map i64 ht/ClockSource)) (wdts (map i64 ht/WatchdogOps))
+    (plats (map i64 ht/PlatformOps)) (sensors (map i64 ht/SensorOps)))
+
+  ;; A transition result.
+  (struct HalRes (reg HalReg) (ok bool) (code str) (acts (list HalAct)))
+
+  ;; Exact 52-bit identifier (positive).
+  (def- idp ((x i64)) -> bool
+    (and (fx>= x 1) (fx<= x 4503599627370495)))
+
+  ;; Exact 52-bit non-negative value.
+  (def- natp ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x 4503599627370495)))
+
+  ;; Value in [lo, hi].
+  (def- inr ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; Successful result.
+  (def- ok ((g HalReg) (acts (list HalAct))) -> HalRes
+    (make-halres g t "" acts))
+
+  ;; Refusal that leaves the registry unchanged.
+  (def- no ((g HalReg) (code str)) -> HalRes
+    (make-halres g nil (hal-token code) nil))
+
+  ;; Action shorthand.
+  (def- act ((k i64) (grp i64) (a i64) (b i64) (c i64)) -> HalAct
+    (make-halact k grp a b c))
+
+  ;; Empty registry for boot boot at now-ms with the platform's remapping and IOMMU facts (0/1); the kernel
+  ;; domain 1 is live at generation 1.
+  (def hal-reg-empty ((boot i64) (now-ms i64) (ir-enabled i64) (cfi-blocked i64) (iommu-ok i64)) -> HalReg
+    (make-halreg boot now-ms ir-enabled cfi-blocked iommu-ok 0 (map) (map) (map) (put (map) 1 1) nil nil nil nil
+                 (map) (map) (map) (map) (map)))
+
+  ;; Advance the registry clock (monotonic; a backward step is ignored).
+  (def hal-reg-with-now ((g HalReg) (now-ms i64)) -> HalReg
+    (if (fx> now-ms (halreg-now-ms g)) (halreg-with-now-ms g now-ms) g))
+
+  ;; Placeholder group for absent keys.
+  (def- no-group () -> HalGroup
+    (make-halgroup 0 -1 0 0 0 0 0 0 0 nil nil 0))
+
+  ;; Group grp, or a group of id 0 and state -1 when absent.
+  (def hal-group ((g HalReg) (grp i64)) -> HalGroup
+    (get-or (halreg-groups g) grp (no-group)))
+
+  ;; Device dev, or a device of id 0 when absent.
+  (def hal-dev ((g HalReg) (dev i64)) -> HalDev
+    (get-or (halreg-devs g) dev (make-haldev 0 0 0 0)))
+
+  ;; Placeholder slot for absent keys.
+  (def- no-slot () -> DevCapRecord
+    (make-devcaprecord 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 nil))
+
+  ;; Slot sid, or a slot of id 0 when absent.
+  (def hal-slot ((g HalReg) (sid i64)) -> DevCapRecord
+    (get-or (halreg-slots g) sid (no-slot)))
+
+  ;; Live generation of domain dom (0 when never attached).
+  (def hal-dom-gen ((g HalReg) (dom i64)) -> i64
+    (get-or (halreg-dom-gens g) dom 0))
+
+  ;; Store group gr.
+  (def- put-group ((g HalReg) (gr HalGroup)) -> HalReg
+    (halreg-with-groups g (put (halreg-groups g) (halgroup-group-id gr) gr)))
+
+  ;; Register device dev of class 1..20 in isolation group grp (created DETACHED on first use) at epoch 1.
+  (def hal-add-device ((g HalReg) (dev i64) (class i64) (grp i64)) -> HalRes
+    (cond ((not (and (idp dev) (inr class 1 20) (idp grp))) (no g "ERR_ARG"))
+          ((has (halreg-devs g) dev) (no g "ERR_STATE"))
+          (t (let* ((g1 (halreg-with-devs g (put (halreg-devs g) dev (make-haldev dev class grp 1))))
+                    (g2 (if (has (halreg-groups g) grp) g1
+                          (put-group g1 (make-halgroup grp (GS-DETACHED) 0 0 0 0 0 0 0 nil nil 0)))))
+               (ok g2 nil)))))
+
+  ;; Attach a DETACHED group to driver domain dom at generation dom-gen (refused while a power transition is
+  ;; latched); its attachment generation becomes 1. Domain 1 is the kernel (kernel-resident drivers) at its fixed
+  ;; generation 1; any other domain drives at most one group (V4c).
+  (def hal-attach ((g HalReg) (grp i64) (dom i64) (dom-gen i64)) -> HalRes
+    (let ((gr (hal-group g grp)))
+      (cond ((not (and (idp dom) (idp dom-gen))) (no g "ERR_ARG"))
+            ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
+            ((not (fx= (halreg-power-latch g) 0)) (no g "ERR_STATE"))
+            ((not (fx= (halgroup-state gr) (GS-DETACHED))) (no g "ERR_STATE"))
+            ((and (fx= dom 1) (not (fx= dom-gen 1))) (no g "ERR_STALE"))
+            ((fx< dom-gen (hal-dom-gen g dom)) (no g "ERR_STALE"))
+            ((and (fx> dom 1) (dom-busy-p g (map-keys (halreg-groups g)) dom)) (no g "ERR_STATE"))
+            (t (ok (halreg-with-dom-gens
+                     (put-group g (halgroup-with-dom (halgroup-with-gen (halgroup-with-state gr (GS-RUNNING)) 1) dom))
+                     (put (halreg-dom-gens g) dom dom-gen))
+                   nil)))))
+
+  ;; True iff some attached group of ks is driven by dom.
+  (def- dom-busy-p ((g HalReg) (ks (list i64)) (dom i64)) -> bool
+    (cond ((null ks) nil)
+          ((let ((x (hal-group g (car ks)))) (and (fx= (halgroup-dom x) dom) (not (fx= (halgroup-state x) (GS-DETACHED))))) t)
+          (t (dom-busy-p g (cdr ks) dom))))
+
+  ;; True iff the fields of slot c are inside their Appendix A ranges for a registered device.
+  (def- slot-fields-ok ((g HalReg) (c DevCapRecord)) -> bool
+    (let ((d (hal-dev g (devcaprecord-dev-id c))))
+      (and (idp (devcaprecord-slot-id c)) (inr (devcaprecord-cap-kind c) 0 5)
+           (natp (devcaprecord-parent-slot-id c)) (natp (devcaprecord-parent-slot-epoch c))
+           (inr (devcaprecord-depth c) 0 8) (idp (devcaprecord-boot-id c)) (idp (devcaprecord-owner-dom c))
+           (idp (devcaprecord-owner-gen c)) (idp (haldev-dev-id d)) (idp (devcaprecord-dev-epoch c))
+           (idp (devcaprecord-slot-epoch c)) (fx= (devcaprecord-dev-class c) (haldev-class d))
+           (inr (devcaprecord-op-mask c) 0 63) (inr (devcaprecord-flags c) 0 31) (inr (devcaprecord-win-index c) 0 5)
+           (natp (devcaprecord-win-off c)) (natp (devcaprecord-win-len c)) (inr (devcaprecord-irq-count c) 0 2048)
+           (natp (devcaprecord-iova-lo c)) (natp (devcaprecord-iova-hi c)) (natp (devcaprecord-lease-exp c))
+           (fx= (fxand (devcaprecord-flags c) 1) 0)
+           (if (fx= (devcaprecord-parent-slot-id c) 0) (fx= (devcaprecord-depth c) 0)
+             (fx= (devcaprecord-depth c) (fx+ (devcaprecord-depth (hal-slot g (devcaprecord-parent-slot-id c))) 1))))))
+
+  ;; Mint slot c: every field in range, a fresh slot id, the live device epoch and boot, and no ONESHOT device
+  ;; flag (V10); a child (parent-slot-id > 0) is a cap_derive by the parent's holder, admitted only by Root 6
+  ;; against the live parent (same device and window index, monotonic kind, ops, window, vectors, flags and
+  ;; depth, the target's slot quota) and refused with ERR_RIGHTS otherwise.
+  (def hal-add-slot ((g HalReg) (c DevCapRecord)) -> HalRes
+    (let* ((pid (devcaprecord-parent-slot-id c)) (p (hal-slot g pid)))
+      (cond ((not (slot-fields-ok g c)) (no g "ERR_ARG"))
+            ((has (halreg-slots g) (devcaprecord-slot-id c)) (no g "ERR_STATE"))
+            ((not (and (fx= (devcaprecord-dev-epoch c) (haldev-dev-epoch (hal-dev g (devcaprecord-dev-id c))))
+                       (fx= (devcaprecord-boot-id c) (halreg-boot g))))
+             (no g "ERR_STALE"))
+            ((and (fx> pid 0) (not (and (fx= (devcaprecord-dev-id p) (devcaprecord-dev-id c))
+                                        (fx= (devcaprecord-win-index p) (devcaprecord-win-index c)))))
+             (no g "ERR_ARG"))
+            ((and (fx> pid 0) (not (derive-ok g p c))) (no g "ERR_RIGHTS"))
+            (t (ok (halreg-with-slots g (put (halreg-slots g) (devcaprecord-slot-id c) c)) nil)))))
+
+  ;; Window offset of slot c for Root 6: the IOVA window for DMA slots, the register window otherwise.
+  (def- win-off-of ((c DevCapRecord)) -> i64
+    (if (fx= (devcaprecord-cap-kind c) 3) (devcaprecord-iova-lo c) (devcaprecord-win-off c)))
+
+  ;; Window length of slot c for Root 6.
+  (def- win-len-of ((c DevCapRecord)) -> i64
+    (if (fx= (devcaprecord-cap-kind c) 3) (fx- (devcaprecord-iova-hi c) (devcaprecord-iova-lo c)) (devcaprecord-win-len c)))
+
+  ;; Number of slots held by dom.
+  (def- slots-of ((g HalReg) (ks (list i64)) (dom i64) (n i64)) -> i64
+    (if (null ks) n (slots-of g (cdr ks) dom (if (fx= (devcaprecord-owner-dom (hal-slot g (car ks))) dom) (fx+ n 1) n))))
+
+  ;; Root 6 for deriving child c from parent p by p's holder, presenting c's recorded parent epoch.
+  (def- derive-ok ((g HalReg) (p DevCapRecord) (c DevCapRecord)) -> bool
+    (let* ((d (hal-dev g (devcaprecord-dev-id p))) (gr (hal-group g (haldev-group d))))
+      (acc/os-dev-derive-allowed-core (if (devcaprecord-active p) 1 0) (if (chain-ok g p) 1 0) (devcaprecord-boot-id p)
+                                      (halreg-boot g) (devcaprecord-owner-dom p) (devcaprecord-owner-dom p)
+                                      (devcaprecord-owner-gen p) (hal-dom-gen g (devcaprecord-owner-dom p))
+                                      (devcaprecord-dev-epoch p) (haldev-dev-epoch d) (devcaprecord-parent-slot-epoch c)
+                                      (devcaprecord-slot-epoch p) (halreg-now-ms g) (devcaprecord-lease-exp p)
+                                      (if (fx= (halgroup-state gr) (GS-RUNNING)) 0 1)
+                                      (devcaprecord-cap-kind p) (devcaprecord-cap-kind c) (devcaprecord-op-mask p)
+                                      (devcaprecord-op-mask c) (win-off-of p) (win-len-of p) (win-off-of c) (win-len-of c)
+                                      (devcaprecord-irq-count p) (devcaprecord-irq-count c) (devcaprecord-flags p)
+                                      (devcaprecord-flags c) (devcaprecord-depth p) (devcaprecord-depth c)
+                                      (devcaprecord-lease-exp c) (if (fx= (fxand (devcaprecord-flags c) 4) 4) 1 0)
+                                      (slots-of g (map-keys (halreg-slots g)) (devcaprecord-owner-dom c) 0))))
+
+  ;; Record dev-dma-freeze(dom, gen) in O(1) (Section 4.3): Root 5 then refuses every caller-private frame of
+  ;; that domain generation.
+  (def hal-dma-freeze ((g HalReg) (dom i64) (gen i64)) -> HalRes
+    (cond ((not (and (idp dom) (idp gen))) (no g "ERR_ARG"))
+          ((frozen-p g dom gen) (ok g nil))
+          (t (ok (halreg-with-frozen g (cons (vec dom gen) (halreg-frozen g))) nil))))
+
+  ;; True iff (dom, gen) is DMA-frozen.
+  (def- frozen-p ((g HalReg) (dom i64) (gen i64)) -> bool
+    (frozen-loop (halreg-frozen g) dom gen))
+
+  ;; Loop of frozen-p.
+  (def- frozen-loop ((xs (list (vec i64))) (dom i64) (gen i64)) -> bool
+    (cond ((null xs) nil) ((and (fx= (at (car xs) 0) dom) (fx= (at (car xs) 1) gen)) t) (t (frozen-loop (cdr xs) dom gen))))
+
+  ;; Reserve one I/O submission: only while the group is RUNNING (ERR_DEV_FAULT once quarantined or fenced,
+  ;; ERR_STATE while draining or detached).
+  (def hal-reserve ((g HalReg) (grp i64)) -> HalRes
+    (let* ((gr (hal-group g grp)) (s (halgroup-state gr)))
+      (cond ((fx< s 0) (no g "ERR_ARG"))
+            ((fx= s (GS-RUNNING)) (ok (put-group g (halgroup-with-reservations gr (fx+ (halgroup-reservations gr) 1))) nil))
+            ((fx>= s (GS-QUARANTINING)) (no g "ERR_DEV_FAULT"))
+            (t (no g "ERR_STATE")))))
+
+  ;; Retire one reservation (completed or timed out).
+  (def hal-reserve-done ((g HalReg) (grp i64)) -> HalRes
+    (let ((gr (hal-group g grp)))
+      (if (fx<= (halgroup-reservations gr) 0) (no g "ERR_STATE")
+        (ok (put-group g (halgroup-with-reservations gr (fx- (halgroup-reservations gr) 1))) nil))))
+
+  ;; Power step 5: RUNNING -> DRAINING; a QUARANTINING group stays with its owner (ok, no change).
+  (def hal-begin-drain ((g HalReg) (grp i64)) -> HalRes
+    (let* ((gr (hal-group g grp)) (s (halgroup-state gr)))
+      (cond ((fx= s (GS-RUNNING)) (ok (put-group g (halgroup-with-state gr (GS-DRAINING))) nil))
+            ((fx= s (GS-QUARANTINING)) (ok g nil))
+            ((fx< s 0) (no g "ERR_ARG"))
+            (t (no g "ERR_STATE")))))
+
+  ;; Bit of cause c in the causes mask.
+  (def- cause-bit ((c i64)) -> i64
+    (fxshl 1 c))
+
+  ;; enter-dev-quarantine: the first detector moves RUNNING or DRAINING to QUARANTINING and becomes the single
+  ;; owner (mask the vectors, queue the teardown worker); a later detector gets ERR_STATE and only records its
+  ;; cause. CAUSE-PLANNED is reserved for hal-planned-fence.
+  (def hal-enter-quarantine ((g HalReg) (grp i64) (detector i64) (cause i64)) -> HalRes
+    (let* ((gr (hal-group g grp)) (s (halgroup-state gr)))
+      (cond ((not (and (idp detector) (inr cause 1 8) (not (fx= cause (CAUSE-PLANNED))))) (no g "ERR_ARG"))
+            ((fx< s 0) (no g "ERR_ARG"))
+            ((or (fx= s (GS-RUNNING)) (fx= s (GS-DRAINING))) (latch g gr detector cause))
+            ((fx= s (GS-QUARANTINING))
+             (make-halres (put-group g (halgroup-with-causes gr (fxor (halgroup-causes gr) (cause-bit cause))))
+                          nil "ERR_STATE" nil))
+            (t (no g "ERR_STATE")))))
+
+  ;; The winning compare-and-swap of a quarantine latch.
+  (def- latch ((g HalReg) (gr HalGroup) (owner i64) (cause i64)) -> HalRes
+    (let* ((grp (halgroup-group-id gr))
+           (g2 (halgroup-with-causes
+                 (halgroup-with-cause (halgroup-with-owner (halgroup-with-state gr (GS-QUARANTINING)) owner) cause)
+                 (fxor (halgroup-causes gr) (cause-bit cause)))))
+      (ok (put-group g g2)
+          (list (act (ACT-MASK-VECTORS) grp 0 0 0) (act (ACT-QUEUE-TEARDOWN) grp owner 0 0)))))
+
+  ;; Power step 5: DRAINING -> QUARANTINING with cause planned once earlier reservations drained (or the drain
+  ;; deadline passed), by the same compare-and-swap a fault detector uses; losing it to a fault only records
+  ;; the planned cause.
+  (def hal-planned-fence ((g HalReg) (grp i64) (worker i64) (deadline-passed bool)) -> HalRes
+    (let* ((gr (hal-group g grp)) (s (halgroup-state gr)))
+      (cond ((not (idp worker)) (no g "ERR_ARG"))
+            ((fx= s (GS-QUARANTINING))
+             (make-halres (put-group g (halgroup-with-causes gr (fxor (halgroup-causes gr) (cause-bit (CAUSE-PLANNED)))))
+                          nil "ERR_STATE" nil))
+            ((not (fx= s (GS-DRAINING))) (no g "ERR_STATE"))
+            ((and (fx> (halgroup-reservations gr) 0) (not deadline-passed)) (no g "ERR_STATE"))
+            (t (latch g gr worker (CAUSE-PLANNED))))))
+
+  ;; One interrupt handler run on the designated CPU: outside QUARANTINING, or once the worker cleared the
+  ;; remapping entries, a normal EOI; otherwise the first handler withholds the EOI (no action) so the
+  ;; in-service bit blocks the class.
+  (def hal-irq-handler ((g HalReg) (grp i64)) -> HalRes
+    (let ((gr (hal-group g grp)))
+      (cond ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
+            ((or (not (fx= (halgroup-state gr) (GS-QUARANTINING))) (halgroup-cleared gr))
+             (ok g (list (act (ACT-EOI) grp 0 0 0))))
+            ((halgroup-withheld gr) (ok g nil))
+            (t (ok (put-group g (halgroup-with-withheld gr t)) nil)))))
+
+  ;; Slot ids of every slot on a device of group grp, in canonical order.
+  (def- group-slots ((g HalReg) (grp i64)) -> (list i64)
+    (group-slots-loop g grp (map-keys (halreg-slots g)) nil))
+
+  ;; Loop of group-slots.
+  (def- group-slots-loop ((g HalReg) (grp i64) (ks (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc)
+      (let ((d (hal-dev g (devcaprecord-dev-id (hal-slot g (car ks))))))
+        (group-slots-loop g grp (cdr ks) (if (fx= (haldev-group d) grp) (cons (car ks) acc) acc)))))
+
+  ;; Teardown steps 1-3 by the single owner after every installer claim drained: stop the driver, clear the
+  ;; remapping entries and wait for handlers, issue the deferred EOI if one was withheld, revoke and sweep
+  ;; every slot of the group, clear bus mastering, abort the context and class-reset the device.
+  (def hal-teardown-fence ((g HalReg) (grp i64) (worker i64)) -> HalRes
+    (let ((gr (hal-group g grp)))
+      (cond ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
+            ((not (fx= (halgroup-state gr) (GS-QUARANTINING))) (no g "ERR_STATE"))
+            ((not (fx= (halgroup-owner gr) worker)) (no g "ERR_STATE"))
+            ((not (fx= (halgroup-phase gr) 0)) (no g "ERR_STATE"))
+            ((fx> (halgroup-claims gr) 0) (no g "ERR_STATE"))
+            (t (let* ((pre (list (act (ACT-STOP-DRIVER) grp (halgroup-dom gr) 0 0) (act (ACT-CLEAR-IRTE) grp 0 0 0)
+                                 (act (ACT-WAIT-HANDLERS) grp 0 0 0)))
+                      (eoi (if (halgroup-withheld gr) (list (act (ACT-DEFERRED-EOI) grp 0 0 0)) nil))
+                      (sw (sweep (deactivate g (group-slots g grp)) (group-slots g grp)))
+                      (gr2 (halgroup-with-phase (halgroup-with-cleared gr t) 1))
+                      (post (list (act (ACT-CLEAR-BME) grp 0 0 0) (act (ACT-ABORT-CONTEXT) grp 0 0 0)
+                                  (act (ACT-CLASS-RESET) grp 0 0 0))))
+                 (ok (put-group (halres-reg sw) gr2) (append pre eoi (halres-acts sw) post)))))))
+
+  ;; Teardown step 4 by the owner: with the fence and reset complete and a qualified reuse barrier the group is
+  ;; FENCED (lenders get fenced, frames release once their aliases are shot down too); otherwise it is DEAD and
+  ;; every pending frame stays pinned (lost).
+  (def hal-teardown-complete ((g HalReg) (grp i64) (worker i64) (completed bool) (qualified bool)) -> HalRes
+    (let ((gr (hal-group g grp)))
+      (cond ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
+            ((not (and (fx= (halgroup-state gr) (GS-QUARANTINING)) (fx= (halgroup-owner gr) worker)
+                       (fx= (halgroup-phase gr) 1)))
+             (no g "ERR_STATE"))
+            (t (let* ((good (and completed qualified))
+                      (b (hal-iommu-barrier-done g grp good))
+                      (gr2 (halgroup-with-state gr (if good (GS-FENCED) (GS-DEAD)))))
+                 (ok (put-group (halres-reg b) gr2)
+                     (append (halres-acts b) (if good (list (act (ACT-FENCED-ACK) grp 0 0 0)) nil))))))))
+
+  ;; Respawn protocol, the only way back to RUNNING: a FENCED group with no power transition latched restarts
+  ;; its driver at dom-gen (above the old generation; a kernel-resident group keeps the kernel's generation 1),
+  ;; with attachment generation + 1, fresh device epochs and a fresh IOMMU domain.
+  (def hal-respawn ((g HalReg) (grp i64) (dom-gen i64)) -> HalRes
+    (let* ((gr (hal-group g grp)) (kern (fx= (halgroup-dom gr) 1)))
+      (cond ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
+            ((not (fx= (halreg-power-latch g) 0)) (no g "ERR_STATE"))
+            ((not (fx= (halgroup-state gr) (GS-FENCED))) (no g "ERR_STATE"))
+            ((if kern (not (fx= dom-gen 1)) (not (and (idp dom-gen) (fx> dom-gen (hal-dom-gen g (halgroup-dom gr))))))
+             (no g "ERR_STALE"))
+            ((fx>= (halgroup-gen gr) 4503599627370495) (no g "ERR_LIMIT"))
+            (t (let* ((ngen (fx+ (halgroup-gen gr) 1))
+                      (gr2 (make-halgroup grp (GS-RUNNING) ngen (halgroup-dom gr) 0 0 0 0 0 nil nil 0))
+                      (g2 (bump-group-devs (put-group g gr2) (map-keys (halreg-devs g)) grp)))
+                 (ok (halreg-with-dom-gens g2 (put (halreg-dom-gens g2) (halgroup-dom gr) dom-gen))
+                     (list (act (ACT-ENABLE-CONTEXT) grp ngen 0 0))))))))
+
+  ;; Advance the device epoch of every device of group grp.
+  (def- bump-group-devs ((g HalReg) (ks (list i64)) (grp i64)) -> HalReg
+    (if (null ks) g
+      (let ((d (hal-dev g (car ks))))
+        (bump-group-devs (if (fx= (haldev-group d) grp)
+                           (halreg-with-devs g (put (halreg-devs g) (car ks) (haldev-with-dev-epoch d (fx+ (haldev-dev-epoch d) 1))))
+                           g)
+                         (cdr ks) grp))))
+
+  ;; Latch a power transition for request req: denies attach and respawn until hal-power-clear.
+  (def hal-power-latch ((g HalReg) (req i64)) -> HalRes
+    (cond ((not (idp req)) (no g "ERR_ARG"))
+          ((not (fx= (halreg-power-latch g) 0)) (no g "ERR_STATE"))
+          (t (ok (halreg-with-power-latch g req) nil))))
+
+  ;; Clear the power latch after the platform action or a qualified reset.
+  (def hal-power-clear ((g HalReg)) -> HalRes
+    (ok (halreg-with-power-latch g 0) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Installed authority (Sections 7.3, 7.8, 13.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One installation request: kind 0 MMIO (base = map offset, len, perm, msix page hull), 1 vector (base =
+  ;; vector index, is-msi), 2 IOVA (base = iova, len, perm, frame facts), 3 kernel NIC ring CPU alias (caller 1,
+  ;; target-dom and target-gen the driver, base and len the alias pages).
+  (struct InstallReq
+    (kind i64) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64) (target-dom i64) (target-gen i64)
+    (base i64) (len i64) (perm i64) (is-msi i64) (msix-lo i64) (msix-hi i64) (frame-kind i64) (frame-owner i64)
+    (frame-holder i64) (owner-hwm i64) (owner-sinks i64) (owner-frozen i64))
+
+  ;; Hop for Root 1 at index i: 31 below depth while ancestor i (counted from the slot) is live, 0 otherwise.
+  (def- hop ((g HalReg) (c DevCapRecord) (i i64)) -> i64
+    (cond ((fx>= i (devcaprecord-depth c)) 0)
+          ((anc-live g (devcaprecord-parent-slot-id c) (devcaprecord-parent-slot-epoch c) i) 31)
+          (t 0)))
+
+  ;; True iff the ancestor i hops above (sid, ep) exists, is active, and every link's recorded epoch matches.
+  (def- anc-live ((g HalReg) (sid i64) (ep i64) (i i64)) -> bool
+    (let ((p (hal-slot g sid)))
+      (cond ((not (and (fx> sid 0) (fx= (devcaprecord-slot-id p) sid) (devcaprecord-active p)
+                       (fx= (devcaprecord-slot-epoch p) ep)))
+             nil)
+            ((fx= i 0) t)
+            (t (anc-live g (devcaprecord-parent-slot-id p) (devcaprecord-parent-slot-epoch p) (fx- i 1))))))
+
+  ;; Root 1 over the slot's live ancestor chain.
+  (def- chain-ok ((g HalReg) (c DevCapRecord)) -> bool
+    (acc/os-dev-chain-alive (devcaprecord-depth c) (hop g c 0) (hop g c 1) (hop g c 2) (hop g c 3) (hop g c 4)
+                            (hop g c 5) (hop g c 6) (hop g c 7)))
+
+  ;; Root 2 against live epochs for caller (dom, gen) presenting slot epoch ep.
+  (def- life-ok ((g HalReg) (c DevCapRecord) (dom i64) (gen i64) (ep i64)) -> bool
+    (let* ((d (hal-dev g (devcaprecord-dev-id c))) (gr (hal-group g (haldev-group d))))
+      (acc/os-dev-lifecycle-ok (if (devcaprecord-active c) 1 0) (if (chain-ok g c) 1 0) (devcaprecord-boot-id c)
+                               (halreg-boot g) (devcaprecord-owner-dom c) dom (devcaprecord-owner-gen c) gen
+                               (devcaprecord-dev-epoch c) (haldev-dev-epoch d) ep (devcaprecord-slot-epoch c)
+                               (halreg-now-ms g) (devcaprecord-lease-exp c)
+                               (if (fx= (halgroup-state gr) (GS-RUNNING)) 0 1))))
+
+  ;; Root 3, 4 or 5 (or the alias rule) for request q on slot c.
+  (def- kind-root-ok ((g HalReg) (c DevCapRecord) (q InstallReq)) -> bool
+    (let ((k (installreq-kind q)) (dom (installreq-caller-dom q)) (gen (installreq-caller-gen q)))
+      (cond ((fx= k 0) (mmio-ok g c q))
+            ((fx= k 1) (irq-ok g c q))
+            ((fx= k 2) (dma-ok g c q))
+            (t (and (fx= (devcaprecord-cap-kind c) 3) (fx= (devcaprecord-owner-dom c) 1) (fx= dom 1)
+                    (life-ok g c dom gen (installreq-slot-epoch q)) (page-run-ok (installreq-base q) (installreq-len q)))))))
+
+  ;; Root 3 for an MMIO mapping.
+  (def- mmio-ok ((g HalReg) (c DevCapRecord) (q InstallReq)) -> bool
+    (let* ((d (hal-dev g (devcaprecord-dev-id c))) (gr (hal-group g (haldev-group d))))
+      (acc/os-dev-mmio-map-ok (if (devcaprecord-active c) 1 0) (if (chain-ok g c) 1 0) (devcaprecord-boot-id c)
+                              (halreg-boot g) (devcaprecord-owner-dom c) (installreq-caller-dom q)
+                              (devcaprecord-owner-gen c) (installreq-caller-gen q) (devcaprecord-dev-epoch c)
+                              (haldev-dev-epoch d) (installreq-slot-epoch q) (devcaprecord-slot-epoch c)
+                              (halreg-now-ms g) (devcaprecord-lease-exp c) (if (fx= (halgroup-state gr) (GS-RUNNING)) 0 1)
+                              (devcaprecord-cap-kind c) (devcaprecord-op-mask c) (installreq-perm q)
+                              (devcaprecord-win-off c) (devcaprecord-win-len c) (installreq-base q) (installreq-len q)
+                              (installreq-msix-lo q) (installreq-msix-hi q))))
+
+  ;; Root 4 for binding one vector.
+  (def- irq-ok ((g HalReg) (c DevCapRecord) (q InstallReq)) -> bool
+    (let* ((d (hal-dev g (devcaprecord-dev-id c))) (gr (hal-group g (haldev-group d))))
+      (acc/os-dev-irq-allowed-core (if (devcaprecord-active c) 1 0) (if (chain-ok g c) 1 0) (devcaprecord-boot-id c)
+                                   (halreg-boot g) (devcaprecord-owner-dom c) (installreq-caller-dom q)
+                                   (devcaprecord-owner-gen c) (installreq-caller-gen q) (devcaprecord-dev-epoch c)
+                                   (haldev-dev-epoch d) (installreq-slot-epoch q) (devcaprecord-slot-epoch c)
+                                   (halreg-now-ms g) (devcaprecord-lease-exp c)
+                                   (if (fx= (halgroup-state gr) (GS-RUNNING)) 0 1)
+                                   (devcaprecord-cap-kind c) (devcaprecord-op-mask c) (devcaprecord-flags c)
+                                   (installreq-base q) (devcaprecord-irq-count c) (installreq-is-msi q)
+                                   (halreg-ir-enabled g) (halreg-cfi-blocked g))))
+
+  ;; Root 5 for one IOMMU mapping; a caller-private frame of a DMA-frozen domain generation counts as frozen.
+  (def- dma-ok ((g HalReg) (c DevCapRecord) (q InstallReq)) -> bool
+    (let* ((d (hal-dev g (devcaprecord-dev-id c))) (gr (hal-group g (haldev-group d))))
+      (acc/os-dev-dma-map-allowed-core (if (devcaprecord-active c) 1 0) (if (chain-ok g c) 1 0) (devcaprecord-boot-id c)
+                                       (halreg-boot g) (devcaprecord-owner-dom c) (installreq-caller-dom q)
+                                       (devcaprecord-owner-gen c) (installreq-caller-gen q) (devcaprecord-dev-epoch c)
+                                       (haldev-dev-epoch d) (installreq-slot-epoch q) (devcaprecord-slot-epoch c)
+                                       (halreg-now-ms g) (devcaprecord-lease-exp c)
+                                       (if (fx= (halgroup-state gr) (GS-RUNNING)) 0 1)
+                                       (devcaprecord-cap-kind c) (devcaprecord-op-mask c) (devcaprecord-flags c)
+                                       (devcaprecord-iova-lo c) (devcaprecord-iova-hi c) (installreq-base q)
+                                       (installreq-len q) (installreq-perm q) (installreq-frame-kind q)
+                                       (installreq-frame-owner q) (installreq-frame-holder q) (installreq-owner-hwm q)
+                                       (installreq-owner-sinks q)
+                                       (if (and (fx= (installreq-frame-kind q) 0)
+                                                (frozen-p g (installreq-frame-owner q) (installreq-caller-gen q)))
+                                         1
+                                         (installreq-owner-frozen q))
+                                       (halreg-iommu-ok g))))
+
+  ;; A non-empty page-granular run that ends within 52 bits.
+  (def- page-run-ok ((base i64) (len i64)) -> bool
+    (and (natp base) (inr len 4096 4503599627370495) (fx= (fxand base 4095) 0) (fx= (fxand len 4095) 0)
+         (fx<= base (fx- 4503599627370495 len))))
+
+  ;; True iff [a, a + la) and [b, b + lb) overlap.
+  (def- overlap-p ((a i64) (la i64) (b i64) (lb i64)) -> bool
+    (and (fx< a (fx+ b lb)) (fx< b (fx+ a la))))
+
+  ;; True iff e duplicates an entry, overlaps a live IOVA entry of group grp, or overlaps a live CPU alias in the
+  ;; same driver domain.
+  (def- clash-p ((g HalReg) (es (list DevInstalled)) (grp i64) (e DevInstalled)) -> bool
+    (if (null es) nil
+      (let* ((x (car es))
+             (same (and (fx= (devinstalled-slot-id x) (devinstalled-slot-id e)) (fx= (devinstalled-kind x) (devinstalled-kind e))
+                        (fx= (devinstalled-base x) (devinstalled-base e)) (fx= (devinstalled-target-dom x) (devinstalled-target-dom e))))
+             (xgrp (haldev-group (hal-dev g (devcaprecord-dev-id (hal-slot g (devinstalled-slot-id x))))))
+             (iova (and (fx= (devinstalled-kind e) 2) (fx= (devinstalled-kind x) 2) (fx= xgrp grp)
+                        (overlap-p (devinstalled-base x) (devinstalled-len x) (devinstalled-base e) (devinstalled-len e))))
+             (alias (and (fx= (devinstalled-kind e) 3) (fx= (devinstalled-kind x) 3)
+                         (fx= (devinstalled-target-dom x) (devinstalled-target-dom e))
+                         (overlap-p (devinstalled-base x) (devinstalled-len x) (devinstalled-base e) (devinstalled-len e)))))
+        (or same iova alias (clash-p g (cdr es) grp e)))))
+
+  ;; True iff (slot, vector) was retired.
+  (def- vector-retired-p ((vs (list (vec i64))) (sid i64) (v i64)) -> bool
+    (cond ((null vs) nil)
+          ((and (fx= (at (car vs) 0) sid) (fx= (at (car vs) 1) v)) t)
+          (t (vector-retired-p (cdr vs) sid v))))
+
+  ;; Pre-classified refusal code of request q on slot c in group gr, "" when only the root can still refuse.
+  (def- install-refusal ((g HalReg) (c DevCapRecord) (gr HalGroup) (q InstallReq) (e DevInstalled)) -> str
+    (let ((k (installreq-kind q)) (s (halgroup-state gr)) (d (hal-dev g (devcaprecord-dev-id c))))
+      (cond ((not (fx= s (GS-RUNNING))) (if (fx>= s (GS-QUARANTINING)) "ERR_DEV_FAULT" "ERR_STATE"))
+            ((not (devcaprecord-active c)) "ERR_REVOKED")
+            ((not (and (fx= (installreq-slot-epoch q) (devcaprecord-slot-epoch c))
+                       (fx= (devcaprecord-dev-epoch c) (haldev-dev-epoch d))))
+             "ERR_STALE")
+            ((not (and (fx= (installreq-caller-dom q) (devcaprecord-owner-dom c))
+                       (fx= (installreq-caller-gen q) (devcaprecord-owner-gen c))
+                       (fx= (installreq-caller-gen q) (hal-dom-gen g (installreq-caller-dom q)))))
+             "ERR_PRINCIPAL")
+            ((and (fx= k 3) (not (fx= (installreq-target-dom q) (halgroup-dom gr)))) "ERR_PRINCIPAL")
+            ((and (fx= k 3) (not (fx= (installreq-target-gen q) (hal-dom-gen g (installreq-target-dom q))))) "ERR_STALE")
+            ((and (fx= k 1) (vector-retired-p (halreg-retired-vectors g) (installreq-slot-id q) (installreq-base q))) "ERR_STALE")
+            ((clash-p g (halreg-installed g) (halgroup-group-id gr) e) (if (fx>= k 2) "ERR_ARG" "ERR_STATE"))
+            (t ""))))
+
+  ;; The entry request q registers.
+  (def- entry-of ((q InstallReq)) -> DevInstalled
+    (let ((k (installreq-kind q)))
+      (make-devinstalled (installreq-slot-id q) (installreq-slot-epoch q) k
+                         (if (fx= k 3) (installreq-target-dom q) (installreq-caller-dom q))
+                         (if (fx= k 3) (installreq-target-gen q) (installreq-caller-gen q))
+                         (installreq-base q) (if (fx= k 1) 1 (installreq-len q)))))
+
+  ;; Install under InstallLock[group]: the group's admission claim (RUNNING only), live epochs and principal,
+  ;; Root 2 and the kind's root (Root 3 MMIO, Root 4 vector, Root 5 IOVA; kernel slot and live driver
+  ;; generation for a kind 3 alias), no duplicate and no IOVA overlap; then the entry is registered exactly once
+  ;; and the claim stays held until hal-install-finish.
+  (def hal-install ((g HalReg) (q InstallReq)) -> HalRes
+    (let* ((c (hal-slot g (installreq-slot-id q))) (d (hal-dev g (devcaprecord-dev-id c)))
+           (gr (hal-group g (haldev-group d))) (e (entry-of q)))
+      (if (not (and (inr (installreq-kind q) 0 3) (idp (installreq-slot-id q)) (fx= (devcaprecord-slot-id c) (installreq-slot-id q))
+                    (fx>= (halgroup-state gr) 0)))
+        (no g "ERR_ARG")
+        (let ((why (install-refusal g c gr q e)))
+          (cond ((not (equal why "")) (no g why))
+                ((not (kind-root-ok g c q)) (no g "ERR_RIGHTS"))
+                (t (ok (put-group (halreg-with-installed g (append (halreg-installed g) (list e)))
+                                  (halgroup-with-claims gr (fx+ (halgroup-claims gr) 1)))
+                       nil)))))))
+
+  ;; Drop the installer's claim on group grp; an installer that finds the group no longer RUNNING masks the
+  ;; vector it just bound itself (is-vector with slot sid, vector v).
+  (def hal-install-finish ((g HalReg) (grp i64) (is-vector bool) (sid i64) (v i64)) -> HalRes
+    (let ((gr (hal-group g grp)))
+      (if (fx<= (halgroup-claims gr) 0) (no g "ERR_STATE")
+        (ok (put-group g (halgroup-with-claims gr (fx- (halgroup-claims gr) 1)))
+            (if (and is-vector (not (fx= (halgroup-state gr) (GS-RUNNING)))) (list (act (ACT-SELF-MASK) grp sid v 0)) nil)))))
+
+  ;; Mark every slot of ks inactive.
+  (def- deactivate ((g HalReg) (ks (list i64))) -> HalReg
+    (if (null ks) g
+      (deactivate (halreg-with-slots g (put (halreg-slots g) (car ks) (devcaprecord-with-active (hal-slot g (car ks)) nil)))
+                  (cdr ks))))
+
+  ;; True iff slot sid descends from a slot of roots (walks at most 8 parents).
+  (def- descends-p ((g HalReg) (sid i64) (roots (list i64)) (n i64)) -> bool
+    (cond ((or (fx<= sid 0) (fx> n 8)) nil)
+          ((member sid roots) t)
+          (t (descends-p g (devcaprecord-parent-slot-id (hal-slot g sid)) roots (fx+ n 1)))))
+
+  ;; sid and every slot below it.
+  (def- subtree ((g HalReg) (sid i64)) -> (list i64)
+    (subtree-loop g (map-keys (halreg-slots g)) (list sid) nil))
+
+  ;; Loop of subtree.
+  (def- subtree-loop ((g HalReg) (ks (list i64)) (roots (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc)
+      (subtree-loop g (cdr ks) roots (if (descends-p g (car ks) roots 0) (cons (car ks) acc) acc))))
+
+  ;; Sweep every installed entry of the slots in ks: MMIO unmapped with a shootdown, vectors unbound and retired
+  ;; (one handler wait), IOVAs cleared and aliases shot down, their frames passing to retirement records.
+  (def- sweep ((g HalReg) (ks (list i64))) -> HalRes
+    (sweep-loop g (halreg-installed g) ks nil nil nil))
+
+  ;; Loop of sweep over es: kept entries, actions and swept entries in order.
+  (def- sweep-loop ((g HalReg) (es (list DevInstalled)) (ks (list i64)) (kept (list DevInstalled))
+                    (acts (list HalAct)) (gone (list DevInstalled))) -> HalRes
+    (if (null es)
+      (let* ((g2 (halreg-with-installed g (reverse kept)))
+             (g3 (retire-all g2 (reverse gone)))
+             (vec-any (has-kind (reverse gone) 1)))
+        (ok g3 (append (reverse acts)
+                       (if vec-any (list (act (ACT-WAIT-HANDLERS) (entry-group g (car (reverse gone))) 0 0 0)) nil))))
+      (let ((e (car es)))
+        (if (member (devinstalled-slot-id e) ks)
+          (sweep-loop g (cdr es) ks kept (cons (entry-act g e) acts) (cons e gone))
+          (sweep-loop g (cdr es) ks (cons e kept) acts gone)))))
+
+  ;; True iff some entry of es has kind k.
+  (def- has-kind ((es (list DevInstalled)) (k i64)) -> bool
+    (cond ((null es) nil) ((fx= (devinstalled-kind (car es)) k) t) (t (has-kind (cdr es) k))))
+
+  ;; Isolation group of entry e.
+  (def- entry-group ((g HalReg) (e DevInstalled)) -> i64
+    (haldev-group (hal-dev g (devcaprecord-dev-id (hal-slot g (devinstalled-slot-id e))))))
+
+  ;; The sweep action of entry e.
+  (def- entry-act ((g HalReg) (e DevInstalled)) -> HalAct
+    (let ((k (devinstalled-kind e)) (grp (entry-group g e)) (sid (devinstalled-slot-id e)))
+      (cond ((fx= k 0) (act (ACT-UNMAP-MMIO) grp sid (devinstalled-base e) (devinstalled-len e)))
+            ((fx= k 1) (act (ACT-UNBIND-VECTOR) grp sid (devinstalled-base e) 0))
+            ((fx= k 2) (act (ACT-UNMAP-IOVA) grp sid (devinstalled-base e) (devinstalled-len e)))
+            (t (act (ACT-UNMAP-ALIAS) grp (devinstalled-target-dom e) (devinstalled-base e) (devinstalled-len e))))))
+
+  ;; Record retired vectors and retirement records for swept entries es.
+  (def- retire-all ((g HalReg) (es (list DevInstalled))) -> HalReg
+    (if (null es) g
+      (let* ((e (car es)) (k (devinstalled-kind e)))
+        (retire-all (cond ((fx= k 1)
+                           (halreg-with-retired-vectors g (cons (vec (devinstalled-slot-id e) (devinstalled-base e))
+                                                                (halreg-retired-vectors g))))
+                          ((fx>= k 2) (add-retire g e))
+                          (t g))
+                    (cdr es)))))
+
+  ;; Fold IOVA or alias entry e into the retirement record of its (slot, epoch).
+  (def- add-retire ((g HalReg) (e DevInstalled)) -> HalReg
+    (let* ((sid (devinstalled-slot-id e)) (ep (devinstalled-slot-epoch e))
+           (old (find-retire (halreg-retiring g) sid ep))
+           (base (if (null old) (make-halretire sid ep (entry-group g e) nil nil nil) old))
+           (r2 (if (fx= (devinstalled-kind e) 3)
+                 (halretire-with-aliases base (append (halretire-aliases base) (list e)))
+                 (halretire-with-need-barrier base t))))
+      (halreg-with-retiring g (append (drop-retire (halreg-retiring g) sid ep) (list r2)))))
+
+  ;; The retirement record of (sid, ep), or nil.
+  (def- find-retire ((rs (list HalRetire)) (sid i64) (ep i64)) -> (? HalRetire)
+    (cond ((null rs) nil)
+          ((and (fx= (halretire-slot-id (car rs)) sid) (fx= (halretire-slot-epoch (car rs)) ep)) (car rs))
+          (t (find-retire (cdr rs) sid ep))))
+
+  ;; rs without the record of (sid, ep).
+  (def- drop-retire ((rs (list HalRetire)) (sid i64) (ep i64)) -> (list HalRetire)
+    (cond ((null rs) nil)
+          ((and (fx= (halretire-slot-id (car rs)) sid) (fx= (halretire-slot-epoch (car rs)) ep)) (cdr rs))
+          (t (cons (car rs) (drop-retire (cdr rs) sid ep)))))
+
+  ;; True iff record r has nothing left to wait for.
+  (def- retire-done-p ((r HalRetire)) -> bool
+    (and (null (halretire-aliases r)) (or (not (halretire-need-barrier r)) (halretire-barrier r))))
+
+  ;; Replace record r, releasing its frames (and dropping it) once both its shootdowns and barrier completed.
+  (def- settle ((g HalReg) (r HalRetire)) -> HalRes
+    (let* ((sid (halretire-slot-id r)) (ep (halretire-slot-epoch r)) (rest (drop-retire (halreg-retiring g) sid ep)))
+      (if (retire-done-p r)
+        (ok (halreg-with-retiring g rest) (list (act (ACT-RELEASE-FRAMES) (halretire-group r) sid ep 0)))
+        (ok (halreg-with-retiring g (append rest (list r))) nil))))
+
+  ;; Invalidate under InstallLock: revoke slot sid and its descendants, then sweep their installed authority
+  ;; before returning.
+  (def hal-revoke-slot ((g HalReg) (sid i64)) -> HalRes
+    (if (not (fx= (devcaprecord-slot-id (hal-slot g sid)) sid)) (no g "ERR_ARG")
+      (let ((ks (subtree g sid)))
+        (sweep (deactivate g ks) ks))))
+
+  ;; Bump the epoch of slot sid: authority installed under the old epoch is swept (descendants keep their
+  ;; recorded parent epoch, so they stop being live too and are swept).
+  (def hal-bump-slot-epoch ((g HalReg) (sid i64)) -> HalRes
+    (let ((c (hal-slot g sid)))
+      (cond ((not (fx= (devcaprecord-slot-id c) sid)) (no g "ERR_ARG"))
+            ((fx>= (devcaprecord-slot-epoch c) 4503599627370495) (no g "ERR_LIMIT"))
+            (t (let ((g2 (halreg-with-slots g (put (halreg-slots g) sid (devcaprecord-with-slot-epoch c (fx+ (devcaprecord-slot-epoch c) 1))))))
+                 (sweep g2 (subtree g sid)))))))
+
+  ;; Bump the epoch of device dev: every installed entry of its slots is swept.
+  (def hal-bump-dev-epoch ((g HalReg) (dev i64)) -> HalRes
+    (let ((d (hal-dev g dev)))
+      (if (not (fx= (haldev-dev-id d) dev)) (no g "ERR_ARG")
+        (let ((g2 (halreg-with-devs g (put (halreg-devs g) dev (haldev-with-dev-epoch d (fx+ (haldev-dev-epoch d) 1))))))
+          (sweep g2 (dev-slots g (map-keys (halreg-slots g)) dev nil))))))
+
+  ;; Slot ids of device dev.
+  (def- dev-slots ((g HalReg) (ks (list i64)) (dev i64) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc)
+      (dev-slots g (cdr ks) dev (if (fx= (devcaprecord-dev-id (hal-slot g (car ks))) dev) (cons (car ks) acc) acc))))
+
+  ;; The CPU-alias shootdown of the kind 3 entry (sid, ep, target-dom, base) completed for target generation
+  ;; tgen (ERR_STALE when it names another generation); frames release once the IOMMU barrier is also done.
+  (def hal-alias-shootdown-done ((g HalReg) (sid i64) (ep i64) (tdom i64) (tgen i64) (base i64)) -> HalRes
+    (let ((r (find-retire (halreg-retiring g) sid ep)))
+      (if (null r) (no g "ERR_ARG")
+        (let ((x (find-alias (halretire-aliases r) tdom base)))
+          (cond ((null x) (no g "ERR_ARG"))
+                ((not (fx= (devinstalled-target-gen x) tgen)) (no g "ERR_STALE"))
+                (t (settle g (halretire-with-aliases r (drop-alias (halretire-aliases r) tdom base)))))))))
+
+  ;; The alias of target-dom at base, or nil.
+  (def- find-alias ((es (list DevInstalled)) (tdom i64) (base i64)) -> (? DevInstalled)
+    (cond ((null es) nil)
+          ((and (fx= (devinstalled-target-dom (car es)) tdom) (fx= (devinstalled-base (car es)) base)) (car es))
+          (t (find-alias (cdr es) tdom base))))
+
+  ;; es without the alias of target-dom at base.
+  (def- drop-alias ((es (list DevInstalled)) (tdom i64) (base i64)) -> (list DevInstalled)
+    (cond ((null es) nil)
+          ((and (fx= (devinstalled-target-dom (car es)) tdom) (fx= (devinstalled-base (car es)) base)) (cdr es))
+          (t (cons (car es) (drop-alias (cdr es) tdom base)))))
+
+  ;; The group's IOMMU invalidation completed: with a qualified barrier every record of the group waiting on it
+  ;; is marked and released when its aliases are also gone; without one its frames stay pinned (lost).
+  (def hal-iommu-barrier-done ((g HalReg) (grp i64) (qualified bool)) -> HalRes
+    (barrier-loop g (halreg-retiring g) grp qualified nil))
+
+  ;; Loop of hal-iommu-barrier-done over the records present at the call.
+  (def- barrier-loop ((g HalReg) (rs (list HalRetire)) (grp i64) (q bool) (acts (list HalAct))) -> HalRes
+    (if (null rs) (ok g acts)
+      (let ((r (car rs)))
+        (cond ((not (and (fx= (halretire-group r) grp) (halretire-need-barrier r)))
+               (barrier-loop g (cdr rs) grp q acts))
+              (q (let ((s (settle g (halretire-with-barrier r t))))
+                   (barrier-loop (halres-reg s) (cdr rs) grp q (append acts (halres-acts s)))))
+              (t (barrier-loop (halreg-with-retiring g (drop-retire (halreg-retiring g) (halretire-slot-id r) (halretire-slot-epoch r)))
+                               (cdr rs) grp q
+                               (append acts (list (act (ACT-LOST) grp (halretire-slot-id r) (halretire-slot-epoch r) 0)))))))))
+
+  ;; Number of live installed entries.
+  (def hal-installed-count ((g HalReg)) -> i64
+    (length (halreg-installed g)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Interface records (Sections 3.2, 5.2, 5.4, 5.6, 6.2-6.4, 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Positive power of two.
+  (def- pow2 ((x i64)) -> bool
+    (and (fx>= x 1) (fx= (fxand x (fx- x 1)) 0)))
+
+  ;; FlashChip data: NOR (4 KiB erase blocks, byte program unit, ppage within the block) or NAND (page-sized
+  ;; program unit of 2 or 4 KiB), power-of-two density of whole blocks, 3- or 4-byte addressing (a NOR part
+  ;; above 16 MiB needs declared 4-byte opcodes), a 16-byte unique id, read-only in v1.
+  (def hal-flash-ok-p ((c ht/FlashChip)) -> bool
+    (let ((m (ht/flashchip-media c)) (eb (ht/flashchip-erase-blk c)) (pu (ht/flashchip-prog-unit c))
+          (pp (ht/flashchip-ppage c)) (den (ht/flashchip-density c)) (ab (ht/flashchip-addr-bytes c)))
+      (and (inr (ht/flashchip-jedec-id c) 1 16777215) (pow2 den) (pow2 eb) (pow2 pp) (fx<= pp eb) (fx<= eb den)
+           (inr den 65536 4503599627370495)
+           (or (and (fx= m 1) (fx= eb 4096) (fx= pu 1)) (and (fx= m 2) (fx= pu pp) (or (fx= pp 2048) (fx= pp 4096))))
+           (or (fx= ab 3) (fx= ab 4)) (or (fx= m 2) (fx<= den 16777216) (and (fx= ab 4) (ht/flashchip-has-4b-ops c)))
+           (inr (ht/flashchip-part-flags c) 0 15) (inr (ht/flashchip-ecc c) 0 1)
+           (or (fx= m 2) (fx= (ht/flashchip-ecc c) 0))
+           (inr (ht/flashchip-max-read-us c) 1 (ht/WAIT-US-MAX)) (fx= (len (ht/flashchip-unique-id c)) 16)
+           (ht/flashchip-read-only c))))
+
+  ;; ClockSource data: known kind, frequency and width, bounded error and drift, wall flag matching the kind and
+  ;; quality cap 1 or 2 only for wall sources (AUTH never comes from a clock source).
+  (def hal-clock-ok-p ((c ht/ClockSource)) -> bool
+    (let ((k (ht/clocksource-kind c)) (w (ht/clocksource-wall c)))
+      (and (inr k 1 7) (inr (ht/clocksource-freq-hz c) 1 1099511627776) (inr (ht/clocksource-counter-bits c) 24 64)
+           (inr (ht/clocksource-err-us c) 0 1000000) (inr (ht/clocksource-max-drift-ppm c) 0 999)
+           (if (or (fx= k 6) (fx= k 7)) w (not w))
+           (if w (inr (ht/clocksource-quality-cap c) 1 2) (fx= (ht/clocksource-quality-cap c) 0))
+           (or (fx= k 7) (fx= (ht/clocksource-quality-cap c) 0) (fx= (ht/clocksource-quality-cap c) 1)))))
+
+  ;; WatchdogOps data: known kind and a timeout range inside 1,000..600,000 ms that admits the defaults' clamp.
+  (def hal-watchdog-ok-p ((w ht/WatchdogOps)) -> bool
+    (and (inr (ht/watchdogops-kind w) 1 5) (inr (ht/watchdogops-min-timeout-ms w) 1 600000)
+         (inr (ht/watchdogops-max-timeout-ms w) 1000 600000)
+         (fx<= (ht/watchdogops-min-timeout-ms w) (ht/watchdogops-max-timeout-ms w))))
+
+  ;; PlatformOps data: architecture-consistent methods (PSCI only on aarch64 with a conduit and version >= 0.2,
+  ;; ACPI and 0xCF9 only on x86-64, no reset or power-off on wasm32), sleep types 0..7 or -1, 1..4096 CPUs.
+  (def hal-platform-ok-p ((p ht/PlatformOps)) -> bool
+    (let ((a (ht/platformops-arch p)) (rm (ht/platformops-reset-methods p)) (om (ht/platformops-off-methods p))
+          (cd (ht/platformops-psci-conduit p)))
+      (and (inr a 1 3) (inr rm 0 31) (inr om 0 15) (inr cd 0 2) (inr (ht/platformops-psci-version p) 0 4294967295)
+           (inr (ht/platformops-slp-typa p) -1 7) (inr (ht/platformops-slp-typb p) -1 7)
+           (inr (ht/platformops-cpu-count p) 1 4096)
+           (if (or (fx= (fxand rm 1) 1) (fx= (fxand om 1) 1))
+             (and (fx= a 2) (fx> cd 0) (fx>= (ht/platformops-psci-version p) 2))
+             t)
+           (or (fx= a 1) (and (fx= (fxand rm 14) 0) (fx= (fxand om 6) 0)))
+           (or (not (fx= a 3)) (and (fx= rm 0) (fx= om 0)))
+           (or (fx= (fxand om 6) 0) (fx>= (ht/platformops-slp-typa p) 0)))))
+
+  ;; SensorOps data: id, kind, LED class and flags (output_confined_qualified only on speakers).
+  (def hal-sensor-ok-p ((s ht/SensorOps)) -> bool
+    (let ((k (ht/sensorops-kind s)) (f (ht/sensorops-flags s)))
+      (and (idp (ht/sensorops-sensor-id s)) (inr k 1 2) (inr (ht/sensorops-led-class s) 0 2) (inr f 0 7)
+           (or (fx= k 2) (fx= (fxand f 4) 0)))))
+
+  ;; Common wiring refusal for device dev of required class cls already wired in has-it: ERR_ARG unknown device or
+  ;; invalid record, ERR_KIND wrong class, ERR_STATE already wired; "" when the record may be wired.
+  (def- wire-refusal ((g HalReg) (dev i64) (cls i64) (wired bool) (valid bool)) -> str
+    (let ((d (hal-dev g dev)))
+      (cond ((not (fx= (haldev-dev-id d) dev)) "ERR_ARG")
+            ((not (fx= (haldev-class d) cls)) "ERR_KIND")
+            (wired "ERR_STATE")
+            ((not valid) "ERR_ARG")
+            (t ""))))
+
+  ;; Wire chip c to FLASH device dev (class 2); a writable record is refused with ERR_RO in v1.
+  (def hal-wire-flash ((g HalReg) (dev i64) (c ht/FlashChip)) -> HalRes
+    (let ((why (wire-refusal g dev 2 (has (halreg-flash g) dev) (or (hal-flash-ok-p c) (not (ht/flashchip-read-only c))))))
+      (cond ((not (equal why "")) (no g why))
+            ((not (ht/flashchip-read-only c)) (no g "ERR_RO"))
+            (t (ok (halreg-with-flash g (put (halreg-flash g) dev c)) nil)))))
+
+  ;; Wire clock c to CLOCK device dev (class 5).
+  (def hal-wire-clock ((g HalReg) (dev i64) (c ht/ClockSource)) -> HalRes
+    (let ((why (wire-refusal g dev 5 (has (halreg-clocks g) dev) (hal-clock-ok-p c))))
+      (if (equal why "") (ok (halreg-with-clocks g (put (halreg-clocks g) dev c)) nil) (no g why))))
+
+  ;; Wire watchdog w to WATCHDOG device dev (class 7).
+  (def hal-wire-watchdog ((g HalReg) (dev i64) (w ht/WatchdogOps)) -> HalRes
+    (let ((why (wire-refusal g dev 7 (has (halreg-wdts g) dev) (hal-watchdog-ok-p w))))
+      (if (equal why "") (ok (halreg-with-wdts g (put (halreg-wdts g) dev w)) nil) (no g why))))
+
+  ;; Wire platform ops p to POWER device dev (class 8).
+  (def hal-wire-platform ((g HalReg) (dev i64) (p ht/PlatformOps)) -> HalRes
+    (let ((why (wire-refusal g dev 8 (has (halreg-plats g) dev) (hal-platform-ok-p p))))
+      (if (equal why "") (ok (halreg-with-plats g (put (halreg-plats g) dev p)) nil) (no g why))))
+
+  ;; Wire sensor s to SENSOR device dev (class 20).
+  (def hal-wire-sensor ((g HalReg) (dev i64) (s ht/SensorOps)) -> HalRes
+    (let ((why (wire-refusal g dev 20 (has (halreg-sensors g) dev) (hal-sensor-ok-p s))))
+      (if (equal why "") (ok (halreg-with-sensors g (put (halreg-sensors g) dev s)) nil) (no g why))))
+
+  ;; The FlashChip wired to dev.
+  (def hal-flash-of ((g HalReg) (dev i64)) -> (res/Option ht/FlashChip)
+    (if (has (halreg-flash g) dev) (res/Some (get (halreg-flash g) dev)) (res/None)))
+
+  ;; The ClockSource wired to dev.
+  (def hal-clock-of ((g HalReg) (dev i64)) -> (res/Option ht/ClockSource)
+    (if (has (halreg-clocks g) dev) (res/Some (get (halreg-clocks g) dev)) (res/None)))
+
+  ;; The WatchdogOps wired to dev.
+  (def hal-watchdog-of ((g HalReg) (dev i64)) -> (res/Option ht/WatchdogOps)
+    (if (has (halreg-wdts g) dev) (res/Some (get (halreg-wdts g) dev)) (res/None)))
+
+  ;; The PlatformOps wired to dev.
+  (def hal-platform-of ((g HalReg) (dev i64)) -> (res/Option ht/PlatformOps)
+    (if (has (halreg-plats g) dev) (res/Some (get (halreg-plats g) dev)) (res/None)))
+
+  ;; The SensorOps wired to dev.
+  (def hal-sensor-of ((g HalReg) (dev i64)) -> (res/Option ht/SensorOps)
+    (if (has (halreg-sensors g) dev) (res/Some (get (halreg-sensors g) dev)) (res/None)))
+
+  ;; Run one checked transducer step for device dev: an invalid event or unknown device is a wrapper bug that
+  ;; ends the operation DevErrIndeterminate ERR_STATE without running step; outside RUNNING and DRAINING the
+  ;; transducer sees EvFault 1 (the quarantine latch) instead of ev; a step whose ops break their frozen widths
+  ;; or whose outcome breaks the payload ABI ends DevErrIndeterminate ERR_STATE with no ops.
+  (def hal-drive ((g HalReg) (dev i64) (step (fn (ht/DrvState ht/DevEvent) ht/DrvStep)) (st ht/DrvState)
+                  (ev ht/DevEvent)) -> ht/DrvStep
+    (let* ((d (hal-dev g dev)) (s (halgroup-state (hal-group g (haldev-group d)))))
+      (if (not (and (fx= (haldev-dev-id d) dev) (ht/dev-event-valid-p ev)))
+        (ht/drv-finish st (hal-err 3 "ERR_STATE" 0))
+        (let ((r (funcall step st (if (or (fx= s (GS-RUNNING)) (fx= s (GS-DRAINING))) ev (ht/EvFault 1)))))
+          (if (and (ht/bus-ops-valid-p (ht/drvstep-ops r))
+                   (or (not (ht/drvstep-done r)) (hal-outcome-valid-p (ht/drvstep-out r))))
+            r
+            (ht/drv-finish st (hal-err 3 "ERR_STATE" 0))))))))
