@@ -388,8 +388,8 @@ func xclA64Dpr(w int64) any {
 	}
 }
 
-// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-// 3-source multiplies.
+// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+// pointer authentication fails closed), 3-source multiplies.
 func xclA64Dpr2(w int64, rd int64, rn int64, rm int64) any {
 	if ((w & 1608515584) == 448790528) {
 		o := xclAb(w, 10, 6)
@@ -405,7 +405,9 @@ func xclA64Dpr2(w int64, rd int64, rn int64, rm int64) any {
 		}
 	} else if ((w & 1608515584) == 1522532352) {
 		o := xclAb(w, 10, 6)
-		if (o <= 3) {
+		if ((!(xclAb(w, 16, 5) == 0)) || (xclAb(w, 29, 1) == 1)) {
+			return xclBad(4, "unmodeled 1-source (pointer authentication)")
+		} else if (o <= 3) {
 			return xclA4(xclAz(rd), xclAz(rn), "rbit/rev")
 		} else if (o <= 5) {
 			return xclIns(4, 13, xclAz(rd), xclAz(rn), nil, -1, "clz/cls")
@@ -682,7 +684,7 @@ func xclA64Simd(w int64) any {
 }
 
 // Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-// saba/uaba and fmla also read the destination.
+// saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 func xclA643same(w int64, rd int64, rn int64, rm int64) any {
 	o := xclAb(w, 11, 5)
 	u := xclAb(w, 29, 1)
@@ -693,7 +695,11 @@ func xclA643same(w int64, rd int64, rn int64, rm int64) any {
 		return xclPub(4, []any{rd}, 0, "eor zero")
 	} else if ((o == 3) && (u == 0) && (sz == 2) && (rn == rm)) {
 		return xclIns(4, 1, []any{rd}, []any{rn}, nil, -1, "mov")
-	} else if (((o == 3) && (u == 1) && (sz > 0)) || (o == 15) || (o == 18) || (o == 25)) {
+	} else if (((o == 3) && (u == 1) && (sz > 0)) ||
+		(o == 15) ||
+		(o == 18) ||
+		(o == 25) ||
+		((o == 29) && (u == 0))) {
 		return xclA4([]any{rd}, []any{rd, rn, rm}, "simd 3-same acc")
 	} else {
 		return xclA4([]any{rd}, []any{rn, rm}, "simd 3-same")
@@ -1039,6 +1045,27 @@ func xclUnitCases() any {
 			nil,
 			"missing zeroization",
 		},
+		[]any{"aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", nil, "pointer authentication"},
+		[]any{"aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", nil, "pointer authentication"},
+		[]any{"aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", nil, "secret left in v0"},
+		[]any{"aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""},
+		[]any{
+			"aarch64",
+			"0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+			nil,
+			"secret left in v0",
+		},
+		[]any{
+			"aarch64",
+			"0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+			nil,
+			"secret left in v0",
+		},
+		[]any{"x86-64", "488b07 31c9 660f8500000000 c3", nil, "operand-size prefixed"},
+		[]any{"x86-64", "66eb00 c3", nil, "operand-size prefixed"},
+		[]any{"x86-64", "66c3", nil, "operand-size prefixed"},
+		[]any{"x86-64", "f3c3", true, ""},
+		[]any{"x86-64", "31c9 480f8500000000 c3", true, ""},
 	}
 }
 
