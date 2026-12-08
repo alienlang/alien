@@ -825,9 +825,9 @@ def xa_tref_reg(tlow, trec, pimpl, ident, comp, ie, ctx):
     if (xa_tref_trec_eps(trec) is None):
         return ctx
     elif al_truthy(pimpl):
-        return xa_avl_put(("pe:" + (tlow + ("|" + comp))), [nth(2, ie), nth(1, ie), nth(3, ie)], ctx)
+        return xa_avl_put(("pe:" + xa_tr_k2(tlow, comp)), [nth(2, ie), nth(1, ie), nth(3, ie)], ctx)
     else:
-        return xa_avl_put(("ie:" + (tlow + ("|" + ident))), nth(1, ie), ctx)
+        return xa_avl_put(("ie:" + xa_tr_k2(tlow, ident)), nth(1, ie), ctx)
 
 # Normal-form effect sets of the instance of a trait at a concrete tuple, one per effect parameter: a concrete
 # impl's recorded arguments, a parameterized impl's arguments with its determined parameters bound to the union
@@ -836,13 +836,13 @@ def xa_tref_inst_effs(tlow, tys, ctx, d):
     trec = xa_trmp_trec(tlow, ctx)
     n = xa_list_len(xa_tref_trec_eps(trec))
     ident = xa_trmp_tuple_ident(tys)
-    ie = (xa_avl_get(("ie:" + (tlow + ("|" + ident))), ctx) if (al_truthy(ident) and (n > 0)) else None)
+    ie = (xa_avl_get(("ie:" + xa_tr_k2(tlow, ident)), ctx) if (al_truthy(ident) and (n > 0)) else None)
     if al_equal(n, 0):
         return None
     elif (not (ie is None)):
         return tail(ie)
     elif ((d > xa_tr_depth_cap()) or
-        (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + (tlow + ("|" + ident))), ctx)))):
+        (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + xa_tr_k2(tlow, ident)), ctx)))):
         return xa_tref_pad(None, n, None)
     else:
         return xa_tref_pimpl_effs(tlow, tys, n, ctx, d)
@@ -853,7 +853,7 @@ def xa_tref_pimpl_effs(tlow, tys, n, ctx, d):
     pe = (
         None
         if (pm is None)
-        else xa_avl_get(("pe:" + (tlow + ("|" + xa_trmp_patterns_comp(head(head(pm)), None)))), ctx)
+        else xa_avl_get(("pe:" + xa_tr_k2(tlow, xa_trmp_patterns_comp(head(head(pm)), None))), ctx)
     )
     if (pe is None):
         return xa_tref_pad(None, n, None)
@@ -1690,7 +1690,7 @@ def xa_tref_seed_impl(f, tlow, trec, pats, tys, ctx):
         return ctx
     elif pairp(nth(4, f)):
         return xa_avl_put(
-            ("pe:" + (tlow + ("|" + xa_trmp_patterns_comp(pats, None)))),
+            ("pe:" + xa_tr_k2(tlow, xa_trmp_patterns_comp(pats, None))),
             [
                 nth(1, s),
                 xa_tref_pad(xa_tref_unpub_sets(nth(2, s), None), n, None),
@@ -1700,7 +1700,7 @@ def xa_tref_seed_impl(f, tlow, trec, pats, tys, ctx):
         )
     else:
         return xa_avl_put(
-            ("ie:" + (tlow + ("|" + xa_trmp_tuple_ident(tys)))),
+            ("ie:" + xa_tr_k2(tlow, xa_trmp_tuple_ident(tys))),
             xa_tref_pad(xa_tref_unpub_sets(nth(2, s), None), n, None),
             ctx
         )

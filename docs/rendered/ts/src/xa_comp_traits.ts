@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 253 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 258 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1932,7 +1932,7 @@ export function xaTrRegImplMethods(recs: unknown, tlow: unknown, tyident: unknow
     return ctx;
   } else {
     const m = nth(0n, head(recs));
-    const owner = (tlow + ("|" + (tyident + ("|" + m))));
+    const owner = xaTrK3(tlow, tyident, m);
     const mangled = xaTrImplNameC(tlow, tycomp, m);
     const ctx1 = xaTrChkImplNameUniq(mangled, owner, ctx);
     return xaTrRegImplMethods(tail(recs), tlow, tyident, tycomp, xaAvlPut(("im:" + owner), mangled, ctx1));
@@ -1991,7 +1991,7 @@ export function xaTrLowerImpl(f: unknown, ctx: unknown): unknown {
       : (() => { throw new Error(("Impl error: invalid target type " + (tydisp + (" for trait " + (tdisp + "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)"))))); })()
   );
   const tycomp = xaTrZenc(tylow);
-  const ikey = ("i:" + (tlow + ("|" + tylow)));
+  const ikey = ("i:" + xaTrK2(tlow, tylow));
   const _dup = (
     al_truthy(xaSbHasP(ikey, ctx))
       ? (() => { throw new Error(("Impl error: duplicate impl of trait " + (tdisp + (" for " + tydisp)))); })()
@@ -2146,7 +2146,7 @@ export function xaTrLowerPimpl(f: unknown, ctx: unknown): unknown {
       : (() => { throw new Error(("Impl error: target " + (tydisp + (" of trait " + (tdisp + " must apply its constructor to each declared type parameter exactly once"))))); })()
   );
   const _ca = xaTrChkCtor(chead, xaListLen(targs), tdisp, tydisp, ctx);
-  const pkey = ("p:" + (tlow + ("|" + chead)));
+  const pkey = ("p:" + xaTrK2(tlow, chead));
   const _dup = (
     al_truthy(xaSbHasP(pkey, ctx))
       ? (() => { throw new Error(("Impl error: overlapping impls of trait " + (tdisp + (" for " + (tydisp + " and for an earlier target of the same constructor"))))); })()
@@ -2519,12 +2519,8 @@ export function xaTrHasAnyImplP(tlow: unknown, ty: unknown, ctx: unknown): unkno
   const ident = xaTrTyIdent(ty);
   const head_2 = xaTrTyHead(ty);
   return al_or(
-    (al_truthy(ident) ? xaSbHasP(("i:" + (tlow + ("|" + ident))), ctx) : null),
-    () => (
-      pairp(ty)
-        ? (al_truthy(head_2) ? xaSbHasP(("p:" + (tlow + ("|" + head_2))), ctx) : null)
-        : null
-    )
+    (al_truthy(ident) ? xaSbHasP(("i:" + xaTrK2(tlow, ident)), ctx) : null),
+    () => (pairp(ty) ? (al_truthy(head_2) ? xaSbHasP(("p:" + xaTrK2(tlow, head_2)), ctx) : null) : null)
   );
 }
 
@@ -2563,8 +2559,8 @@ export function xaTrSuperOkP(slow: unknown, rec: unknown, ctx: unknown): unknown
 export function xaTrPsuperOkP(slow: unknown, ty: unknown, cps: unknown, ctx: unknown): unknown {
   const ident = xaTrTyIdent(ty);
   const head_2 = ((pairp(ty) && al_truthy(xaProperListP(ty))) ? xaTrTyHead(ty) : null);
-  const hit = ((head_2 === null) ? null : xaAvlGet(("p:" + (slow + ("|" + head_2))), ctx));
-  if ((al_truthy(ident) && al_truthy(xaSbHasP(("i:" + (slow + ("|" + ident))), ctx)))) {
+  const hit = ((head_2 === null) ? null : xaAvlGet(("p:" + xaTrK2(slow, head_2)), ctx));
+  if ((al_truthy(ident) && al_truthy(xaSbHasP(("i:" + xaTrK2(slow, ident)), ctx)))) {
     return true;
   } else if ((hit === null)) {
     return null;
@@ -2884,7 +2880,7 @@ export function xaTrSeedImpl(f: unknown, ctx: unknown): unknown {
     return xaTrmpSeedNoteOld(
       f,
       tail(trhit),
-      xaTrRegImplMethods(nth(2n, tail(trhit)), nth(1n, f), nth(2n, f), xaTrZenc(nth(2n, f)), xaAvlPut(("i:" + (nth(1n, f) + ("|" + nth(2n, f)))), nth(2n, f), ctx))
+      xaTrRegImplMethods(nth(2n, tail(trhit)), nth(1n, f), nth(2n, f), xaTrZenc(nth(2n, f)), xaAvlPut(("i:" + xaTrK2(nth(1n, f), nth(2n, f))), nth(2n, f), ctx))
     );
   }
 }
@@ -4355,6 +4351,51 @@ export function xaTgxLinkSigOne(ls: unknown, seen: unknown, acc: unknown): unkno
     return xaTgxLinkSigOne(tail(ls), seen, acc);
   } else {
     return xaTgxLinkSigOne(tail(ls), xaAvlPut(nth(0n, head(ls)), true, seen), cons([sym("xif-sig"), nth(0n, head(ls)), nth(1n, head(ls)), nth(5n, head(ls))], acc));
+  }
+}
+
+/** Key part `<len>:<s>`, whose byte-length prefix delimits `s` whatever bytes it holds. */
+export function xaTrKlen(s: unknown): unknown {
+  return (al_str(al_len(s)) + (":" + s));
+}
+
+/**
+ * Injective trait-table key of two components, `<len a>:<a>|<b>`. `|` is legal inside a symbol (`a|b` reads as one
+ * name), so the old `<a>|<b>` spelling let trait `a|b` at type `c` and trait `a` at type `b|c` share one key (a false
+ * duplicate impl, or one impl's method helper answering another impl's call); the length prefix rules that out.
+ */
+export function xaTrK2(a: unknown, b: unknown): unknown {
+  return (xaTrKlen(a) + ("|" + b));
+}
+
+/** Injective key of three components (`im:` method helpers, `normalize|` paths): `xa-tr-k2` nested on the last two. */
+export function xaTrK3(a: unknown, b: unknown, c: unknown): unknown {
+  return xaTrK2(a, xaTrK2(b, c));
+}
+
+/** Decimal value of the bytes of `k` in [i, e), or -1 when one of them is not a digit. */
+export function xaTrKNum(k: unknown, i: unknown, e: unknown, acc: unknown): unknown {
+  if ((i >= e)) {
+    return acc;
+  } else if (((al_at(k, i) >= 48n) && (al_at(k, i) <= 57n))) {
+    return xaTrKNum(k, (i + 1n), e, ((acc * 10n) + (al_at(k, i) - 48n)));
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Components `(a . b)` of the `xa-tr-k2` key that starts at byte `off` of `k` (after its table tag), or nil when the
+ * text there is not one.
+ */
+export function xaTrK2Split(k: unknown, off: unknown): unknown {
+  const c = stringFind(k, ":", off);
+  const n = ((c > off) ? xaTrKNum(k, off, c, 0n) : -1n);
+  const e = (c + (1n + n));
+  if (((n < 0n) || (e >= al_len(k)) || (!(al_equal(al_at(k, e), 124n))))) {
+    return null;
+  } else {
+    return cons(al_sub(k, (c + 1n), e), al_sub(k, (e + 1n), al_len(k)));
   }
 }
 

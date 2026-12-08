@@ -1000,7 +1000,7 @@ func xaTrHasImplP(tlow any, ty any, ctx any, d any) any {
 	ident := xaTrTyIdent(ty)
 	if (d > xaTrDepthCap()) {
 		return nil
-	} else if (alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", alCat(tlow, alCat("|", ident))), ctx))) {
+	} else if (alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", xaTrK2(tlow, ident)), ctx))) {
 		return true
 	} else {
 		return xaTrHasPimplP(tlow, ty, ctx, d)
@@ -1010,7 +1010,7 @@ func xaTrHasImplP(tlow any, ty any, ctx any, d any) any {
 // Resolution of one trait obligation through the parameterized impl of the type's own constructor.
 func xaTrHasPimplP(tlow any, ty any, ctx any, d any) any {
 	head := func() any { if (pairp(ty) && alTruthy(xaProperListP(ty))) { return xaTrTyHead(ty) }; return nil }()
-	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", head))), ctx) }()
+	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", xaTrK2(tlow, head)), ctx) }()
 	if (pr == nil) {
 		return nil
 	} else {
@@ -1150,13 +1150,13 @@ func xaTrSubstParams(ps any, tyenv any, acc any) any {
 	}
 }
 
-// Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
-// type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+// Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
+// so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
 func xaTrSpecOwnerLoop(names any, acc any) any {
 	if (names == nil) {
 		return acc
 	} else {
-		return xaTrSpecOwnerLoop(alTail(names), alCat(acc, alCat("|", alHead(names))))
+		return xaTrSpecOwnerLoop(alTail(names), alCat(acc, alCat("|", xaTrKlen(alHead(names)))))
 	}
 }
 
@@ -1165,7 +1165,7 @@ func xaTrSpecOwnerLoop(names any, acc any) any {
 // every type parameter of its template rather than only the constrained ones; `owner` names the module that
 // wrote such an impl, so the generated helper keeps that module's privacy.
 func xaTrEnqueue(fnlow any, spec any, names any, tyargs any, benv any, owner any, st any) any {
-	okey := xaTrSpecOwnerLoop(names, fnlow)
+	okey := xaTrSpecOwnerLoop(names, xaTrKlen(fnlow))
 	prev := xaAvlGet(alCat("s:", spec), nth(0, st))
 	if ((!(prev == nil)) && alEqual(alTail(prev), okey)) {
 		return st
@@ -1512,7 +1512,7 @@ func xaTrImplHit(tlow any, dty any, hn any, ctx any) any {
 	if (ident == nil) {
 		return nil
 	} else {
-		return xaAvlGet(alCat("im:", alCat(tlow, alCat("|", alCat(ident, alCat("|", hn))))), ctx)
+		return xaAvlGet(alCat("im:", xaTrK3(tlow, ident, hn)), ctx)
 	}
 }
 
@@ -1578,7 +1578,7 @@ func xaTrRwMethod1(hn any, args any, tys any, tps any, ctx any, st any) any {
 // template's own type variables are shown to cover the impl's element constraints.
 func xaTrRwBmethod(hn any, args any, tps any, ctx any, st any, tlow any, tdisp any, tp any, mrec any, dty any, rty any) any {
 	head := func() any { if (pairp(dty) && alTruthy(xaProperListP(dty))) { return xaTrTyHead(dty) }; return nil }()
-	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", head))), ctx) }()
+	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", xaTrK2(tlow, head)), ctx) }()
 	_im := func() any {
 		if alTruthy(pr) {
 			return true
@@ -1660,7 +1660,7 @@ func xaTrChkAbsTraits(traits any, ty any, ctx any) any {
 func xaTrChkAbsLoop(traits any, ty any, h any, ctx any) any {
 	if (traits == nil) {
 		return true
-	} else if alTruthy(xaSbHasP(alCat("p:", alCat(stringDowncase(alHead(traits)), alCat("|", h))), ctx)) {
+	} else if alTruthy(xaSbHasP(alCat("p:", xaTrK2(stringDowncase(alHead(traits)), h)), ctx)) {
 		return xaTrChkAbsLoop(alTail(traits), ty, h, ctx)
 	} else {
 		panic(alCat("Type error: type ", alCat(xaTrTyShow(ty), alCat(" does not implement trait ", alHead(traits)))))

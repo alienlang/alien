@@ -906,7 +906,7 @@ function xaTrHasImplP(tlow, ty, ctx, d) {
   const ident = xaTrTyIdent(ty);
   if ((d > xaTrDepthCap())) {
     return null;
-  } else if ((al_truthy(ident) && al_truthy(xaSbHasP(("i:" + (tlow + ("|" + ident))), ctx)))) {
+  } else if ((al_truthy(ident) && al_truthy(xaSbHasP(("i:" + xaTrK2(tlow, ident)), ctx)))) {
     return true;
   } else {
     return xaTrHasPimplP(tlow, ty, ctx, d);
@@ -916,7 +916,7 @@ function xaTrHasImplP(tlow, ty, ctx, d) {
 /** Resolution of one trait obligation through the parameterized impl of the type's own constructor. */
 function xaTrHasPimplP(tlow, ty, ctx, d) {
   const head_2 = ((pairp(ty) && al_truthy(xaProperListP(ty))) ? xaTrTyHead(ty) : null);
-  const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + (tlow + ("|" + head_2))), ctx));
+  const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + xaTrK2(tlow, head_2)), ctx));
   if ((pr === null)) {
     return null;
   } else {
@@ -1061,14 +1061,14 @@ function xaTrSubstParams(ps, tyenv, acc) {
 }
 
 /**
- * Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
- * type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+ * Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
+ * so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
  */
 function xaTrSpecOwnerLoop(names, acc) {
   if ((names === null)) {
     return acc;
   } else {
-    return xaTrSpecOwnerLoop(tail(names), (acc + ("|" + head(names))));
+    return xaTrSpecOwnerLoop(tail(names), (acc + ("|" + xaTrKlen(head(names)))));
   }
 }
 
@@ -1079,7 +1079,7 @@ function xaTrSpecOwnerLoop(names, acc) {
  * wrote such an impl, so the generated helper keeps that module's privacy.
  */
 function xaTrEnqueue(fnlow, spec, names, tyargs, benv, owner, st) {
-  const okey = xaTrSpecOwnerLoop(names, fnlow);
+  const okey = xaTrSpecOwnerLoop(names, xaTrKlen(fnlow));
   const prev = xaAvlGet(("s:" + spec), nth(0n, st));
   if (((!(prev === null)) && al_equal(tail(prev), okey))) {
     return st;
@@ -1337,7 +1337,7 @@ function xaTrImplHit(tlow, dty, hn, ctx) {
   if ((ident === null)) {
     return null;
   } else {
-    return xaAvlGet(("im:" + (tlow + ("|" + (ident + ("|" + hn))))), ctx);
+    return xaAvlGet(("im:" + xaTrK3(tlow, ident, hn)), ctx);
   }
 }
 
@@ -1407,7 +1407,7 @@ function xaTrRwMethod1(hn, args, tys, tps, ctx, st) {
  */
 function xaTrRwBmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty) {
   const head_2 = ((pairp(dty) && al_truthy(xaProperListP(dty))) ? xaTrTyHead(dty) : null);
-  const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + (tlow + ("|" + head_2))), ctx));
+  const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + xaTrK2(tlow, head_2)), ctx));
   const _im = (al_truthy(pr) ? true : ((al_truthy(head_2) && al_truthy(xaTrxuPimplRefusal(tlow, xaTrZenc(head_2), ctx))) ? xaTrxuRefused(tdisp, xaTrTyShow(dty), xaTrxuPimplRefusal(tlow, xaTrZenc(head_2), ctx)) : (() => { throw new Error(("Type error: type " + (xaTrTyDispOf(dty, ctx) + (" does not implement trait " + tdisp)))); })()));
   const rec = tail(pr);
   const targs = nth(1n, rec);
@@ -1485,7 +1485,7 @@ function xaTrChkAbsTraits(traits, ty, ctx) {
 function xaTrChkAbsLoop(traits, ty, h, ctx) {
   if ((traits === null)) {
     return true;
-  } else if (al_truthy(xaSbHasP(("p:" + (stringDowncase(head(traits)) + ("|" + h))), ctx))) {
+  } else if (al_truthy(xaSbHasP(("p:" + xaTrK2(stringDowncase(head(traits)), h)), ctx))) {
     return xaTrChkAbsLoop(tail(traits), ty, h, ctx);
   } else {
     throw new Error(("Type error: type " + (xaTrTyShow(ty) + (" does not implement trait " + head(traits)))));

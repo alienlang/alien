@@ -843,7 +843,7 @@ function xaBeA64R6CodegenSelftestBranchSensitiveConstTag(): unknown {
     [sym("lbl"), "r6_tco"],
     [sym("stp-pre"), 29n, 30n, 31n, -2n],
     [sym("mov-rr"), 29n, 31n],
-    [sym("bl"), "rt_str_range_to_sym"],
+    [sym("bl"), "rt_b_cons"],
     [sym("str-x"), 31n, 28n, 224n],
     [sym("ldur-x"), 19n, 29n, -16n],
     [sym("mov-rr"), 31n, 29n],
@@ -867,7 +867,10 @@ function xaBeA64R6CodegenSelftestBranchSensitiveConstTag(): unknown {
   ];
 }
 
-/** Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`. */
+/**
+ * Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+ * caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
+ */
 // local
 function xaBeA64R6CodegenSelftestTcoEscOut(frTco: unknown): unknown {
   const tcoEscIr = [
@@ -875,13 +878,24 @@ function xaBeA64R6CodegenSelftestTcoEscOut(frTco: unknown): unknown {
     [sym("stp-pre"), 29n, 30n, 31n, -2n],
     [sym("mov-rr"), 29n, 31n],
     [sym("add-i"), 0n, 29n, 16n],
-    [sym("bl"), "rt_str_range_to_sym"],
+    [sym("bl"), "rt_b_cons"],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const tcoRaiseIr = [
+    [sym("lbl"), "r6_tco_raise"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("bl"), "rt_b_vec_ref"],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("ldur-x"), 19n, 29n, -16n],
     [sym("mov-rr"), 31n, 29n],
     [sym("ldp-post"), 29n, 30n, 31n, 2n],
     [sym("ret")]
   ];
   const tcoEscOut = xaBeA64PeepSiblingTco(tcoEscIr, frTco, null, null);
-  return tcoEscOut;
+  return xaAppendFast(tcoEscOut, xaBeA64PeepSiblingTco(tcoRaiseIr, frTco, null, null));
 }
 
 /**
@@ -1032,10 +1046,18 @@ function xaBeA64R6CodegenSelftestColdCallShrinkWrap(ktOut: unknown, tagOut: unkn
     )
   );
   const okTco = (
-    al_truthy(xaBeA64IrHasExactOpP(tcoOut, [sym("b"), "rt_str_range_to_sym"]))
+    al_truthy(xaBeA64IrHasExactOpP(tcoOut, [sym("b"), "rt_b_cons"]))
       ? (
         (!(al_truthy(xaBeA64IrHasOpP(tcoOut, sym("bl")))))
-          ? xaBeA64IrHasExactOpP(tcoEscOut, [sym("bl"), "rt_str_range_to_sym"])
+          ? (
+            al_truthy(xaBeA64IrHasExactOpP(tcoEscOut, [sym("bl"), "rt_b_cons"]))
+              ? (
+                al_truthy(xaBeA64IrHasExactOpP(tcoEscOut, [sym("bl"), "rt_b_vec_ref"]))
+                  ? al_bool((!(al_truthy(xaBeA64IrHasExactOpP(tcoEscOut, [sym("b"), "rt_b_vec_ref"])))))
+                  : null
+              )
+              : null
+          )
           : null
       )
       : null
