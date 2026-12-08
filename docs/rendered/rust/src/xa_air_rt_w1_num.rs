@@ -6596,7 +6596,8 @@ fn xa_air_rt_w1n_fmx_ret(ty: Val, from_bits: Val, a: Val, b: Val, c: Val, frac: 
     ]
 }
 
-/// Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place.
+/// Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+/// `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
 // local
 fn xa_air_rt_w1n_fmx_vector(name: Val, helper: Val, ty: Val, lanes: Val, width: Val) -> Val {
     vec![
@@ -6604,7 +6605,7 @@ fn xa_air_rt_w1n_fmx_vector(name: Val, helper: Val, ty: Val, lanes: Val, width: 
         name,
         vec![vec![sym("buf"), sym("i64")]],
         sym("->"),
-        None,
+        vec![sym("i64")],
         vec![sym("attrs"), sym("noguard")],
         vec![
             sym("let"),
@@ -6632,7 +6633,7 @@ fn xa_air_rt_w1n_fmx_vector(name: Val, helper: Val, ty: Val, lanes: Val, width: 
                 ]
             ]
         ],
-        vec![sym("ret")]
+        vec![sym("ret"), sym("buf")]
     ]
 }
 
@@ -6838,7 +6839,7 @@ fn xa_air_rt_w1n_f16_routines() -> Val {
             "rt_f16_widen_v",
             vec![vec![sym("buf"), sym("i64")], vec![sym("half"), sym("i64")]],
             sym("->"),
-            None,
+            vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
@@ -6881,14 +6882,14 @@ fn xa_air_rt_w1n_f16_routines() -> Val {
                     ]
                 ]
             ],
-            vec![sym("ret")]
+            vec![sym("ret"), sym("buf")]
         ],
         vec![
             sym("routine"),
             "rt_f16_narrow_v",
             vec![vec![sym("buf"), sym("i64")]],
             sym("->"),
-            None,
+            vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
@@ -6921,7 +6922,7 @@ fn xa_air_rt_w1n_f16_routines() -> Val {
                     ]
                 ]
             ],
-            vec![sym("ret")]
+            vec![sym("ret"), sym("buf")]
         ]
     ]
 }

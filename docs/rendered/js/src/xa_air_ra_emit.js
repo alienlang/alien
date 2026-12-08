@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1539,6 +1539,20 @@ function xaAirRaChkCspMap(ord, blks, blkSpans, m) {
 }
 
 /**
+ * True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+ * frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+ */
+function xaAirRaChkGcCspP(ps, cspM) {
+  if ((ps === null)) {
+    return null;
+  } else if (al_truthy((cspM.get(head(ps)) ?? null))) {
+    return true;
+  } else {
+    return xaAirRaChkGcCspP(tail(ps), cspM);
+  }
+}
+
+/**
  * Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
  * (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
  * two saves of one position, every saved register caller-saved.
@@ -1675,10 +1689,15 @@ function xaAirRaCheckResultCore(mfn, target, res, pr) {
   const totBytes = xaAirRaResTotalFrameBytes(res);
   const align = xaAirRaTgtStackAlign(target);
   const hasCatch = al_bool((!(al_vec_ref(mfn, 5n) === null)));
+  const cspM = xaAirRaChkCspMap(order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo), new Map());
   const hasSp = (
     (!(al_vec_ref(mfn, 4n) === null))
       ? true
-      : ((!(xaAirRaIvinfoSafepoints(ivinfo) === null)) ? true : hasCatch)
+      : (
+        (!(xaAirRaIvinfoSafepoints(ivinfo) === null))
+          ? true
+          : (al_truthy(hasCatch) ? hasCatch : xaAirRaChkGcCspP(mapKeys(cspM), cspM))
+      )
   );
   const errs1 = (al_truthy(countedP) ? xaAirRaChkSavedRootSlotsOrder(savedRoots, 0n, errs0) : ((!(nGcSlots === 0n)) ? cons("uncounted frame must have n-gc-slots = 0", errs0) : errs0));
   const errs2 = (
@@ -1759,7 +1778,7 @@ function xaAirRaCheckResultCore(mfn, target, res, pr) {
       ? errs16a
       : xaAirRaChkArenaCfgBlks(order, xaAirRaMfnBlks(mfn), al_len(xaAirRaMfnBlks(mfn)), acfgIdMap, acfgArenaIn, acfgCstkIn, errs16a)
   );
-  const errs18 = xaAirRaChkSavePlan(plan, -1n, xaAirRaChkCspMap(order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo), new Map()), gcFloor, nGcSlots, ownedM, target, errs16);
+  const errs18 = xaAirRaChkSavePlan(plan, -1n, cspM, gcFloor, nGcSlots, ownedM, target, errs16);
   const finalErrs = reverse(errs18);
   return [al_bool((finalErrs === null)), finalErrs];
 }
@@ -3502,8 +3521,8 @@ function xaAirRaBsRawRoot(tx64) {
 }
 
 /**
- * Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
- * cold-safepoint plans.
+ * Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+ * safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
  */
 // local
 function xaAirRaBsCsp(tx64) {
@@ -3535,31 +3554,7 @@ function xaAirRaBsCsp(tx64) {
   const csRes = xaAirRaAllocate(csMfn, tx64);
   const csReg = (xaAirRaResLocMap(csRes).get(0n) ?? null);
   const csBad = xaAirRaTResWith(xaAirRaTResWith(csRes, 10n, 0n), 17n, [cons(2n, [[csReg, [sym("raw-slot"), -5n], sym("raw-int")]])]);
-  const bsMfn = xaAirRaMkMfn(
-    "csp_bare",
-    xaAirListToVec([xaAirRaMkVreg(0n, "v", "val"), xaAirRaMkVreg(1n, "n", "i64"), xaAirRaMkVreg(2n, "p", "ptr")]),
-    xaAirListToVec(
-      [
-        xaAirRaMkMblk(
-          0n,
-          "entry",
-          null,
-          [0n, 1n],
-          xaAirListToVec(
-            [
-              xaAirRaMkMinst("l.alloc", null, [xaAirRaMkDef(2n, sym("any"))], ["rax", "rcx"], 256n),
-              xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(1n, sym("any"))], null, null, 0n)
-            ]
-          ),
-          null,
-          null
-        )
-      ]
-    ),
-    null,
-    null,
-    null
-  );
+  const bsMfn = xaAirRaBsCspBareMfn(256n);
   const bsRes = xaAirRaAllocate(bsMfn, tx64);
   const bsBad = [
     sym("ra-result"),
@@ -3590,8 +3585,20 @@ function xaAirRaBsCsp(tx64) {
               ? (
                 al_truthy(nth(0n, xaAirRaCheckResult(bsMfn, tx64, bsRes)))
                   ? (
-                    al_truthy(xaAirRaResCountedP(bsRes))
-                      ? al_bool((nth(0n, xaAirRaCheckResult(bsMfn, tx64, bsBad)) === null))
+                    (!al_truthy(xaAirRaResCountedP(bsRes)))
+                      ? (
+                        al_truthy(nth(0n, xaAirRaCheckResult(bsMfn, tx64, bsBad)))
+                          ? (
+                            (nth(0n, xaAirRaCheckResult(xaAirRaBsCspBareMfn(257n), tx64, bsBad)) === null)
+                              ? (
+                                al_truthy(xaAirRaBsCspUncountedP(xaAirRaBsCspPressMfn(16n, null), xaAirRaTargetX64Nhr()))
+                                  ? xaAirRaBsCspUncountedP(xaAirRaBsCspPressMfn(16n, true), xaAirRaTargetX64Nhr())
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
                       : null
                   )
                   : null
@@ -3603,6 +3610,128 @@ function xaAirRaBsCsp(tx64) {
       : null
   );
   return cspOk;
+}
+
+/** One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear. */
+// local
+function xaAirRaBsCspBareMfn(fl) {
+  return xaAirRaMkMfn(
+    "csp_bare",
+    xaAirListToVec([xaAirRaMkVreg(0n, "v", "val"), xaAirRaMkVreg(1n, "n", "i64"), xaAirRaMkVreg(2n, "p", "ptr")]),
+    xaAirListToVec(
+      [
+        xaAirRaMkMblk(
+          0n,
+          "entry",
+          null,
+          [0n, 1n],
+          xaAirListToVec(
+            [
+              xaAirRaMkMinst("l.alloc", null, [xaAirRaMkDef(2n, sym("any"))], ["rax", "rcx"], fl),
+              xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(1n, sym("any"))], null, null, 0n)
+            ]
+          ),
+          null,
+          null
+        )
+      ]
+    ),
+    null,
+    null,
+    null
+  );
+}
+
+/**
+ * Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+ * them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+ */
+// local
+function xaAirRaBsCspPressMfn(n, twoP) {
+  const defs = xaAirRaBsCspInsts(0n, n, sym("def"), null);
+  const csp = xaAirRaMkMinst("call.rt", null, null, null, 258n);
+  const ret = xaAirRaMkMinst("ret", xaAirRaBsCspInsts(0n, n, sym("use"), null), null, null, 0n);
+  return xaAirRaMkMfn(
+    "csp_press",
+    xaAirListToVec(xaAirRaBsCspInsts(0n, n, sym("vreg"), null)),
+    xaAirListToVec(
+      (
+        al_truthy(twoP)
+          ? [
+            xaAirRaMkMblk(
+              0n,
+              "entry",
+              null,
+              null,
+              xaAirListToVec(xaAppendFast(defs, [csp, xaAirRaMkMinst("jump", null, null, null, 0n)])),
+              [1n],
+              null
+            ),
+            xaAirRaMkMblk(1n, "exit", null, null, xaAirListToVec([ret]), null, null)
+          ]
+          : [xaAirRaMkMblk(0n, "entry", null, null, xaAirListToVec(xaAppendFast(defs, [csp, ret])), null, null)]
+      )
+    ),
+    null,
+    null,
+    null
+  );
+}
+
+/** Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order. */
+// local
+function xaAirRaBsCspInsts(i, n, kind, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    return xaAirRaBsCspInsts(al_wrap((i + 1n)), n, kind, cons(
+      (al_eq(kind, sym("vreg")) ? xaAirRaMkVreg(i, ("v" + al_str(i)), "val") : (al_eq(kind, sym("def")) ? xaAirRaMkMinst("h.const", null, [xaAirRaMkDef(i, sym("any"))], null, 0n) : xaAirRaMkUse(i, sym("any")))),
+      acc
+    ));
+  }
+}
+
+/**
+ * Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+ * no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+ */
+// local
+function xaAirRaBsCspUncountedP(mfn, tgt) {
+  const full = xaAirRaAllocate(mfn, tgt);
+  const fast = xaAirRaAllocateFast(mfn, tgt);
+  return (
+    (!al_truthy(xaAirRaResCountedP(full)))
+      ? (
+        (xaAirRaResNGcSlots(full) === 0n)
+          ? (
+            al_truthy(xaAirRaBsCspRawValP(0n, al_len(al_vec_ref(mfn, 2n)), xaAirRaResLocMap(full)))
+              ? (
+                al_truthy(nth(0n, xaAirRaCheckResult(mfn, tgt, full)))
+                  ? (
+                    (!al_truthy(xaAirRaResCountedP(fast)))
+                      ? ((xaAirRaResNGcSlots(fast) === 0n) ? nth(0n, xaAirRaCheckResult(mfn, tgt, fast)) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val). */
+// local
+function xaAirRaBsCspRawValP(i, n, locMap) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirRaRawSlotP((locMap.get(i) ?? null)))) {
+    return true;
+  } else {
+    return xaAirRaBsCspRawValP(al_wrap((i + 1n)), n, locMap);
+  }
 }
 
 /**
