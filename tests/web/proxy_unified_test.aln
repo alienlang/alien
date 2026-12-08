@@ -926,6 +926,9 @@
          (empty (fwd-body (fwd-chunked "0\r\n\r\n" w 4096)))
          (single (fwd-body (fwd-chunked "5\r\nhello\r\n0\r\n\r\n" w 4096)))
          (no-final (fwd-body (fwd-chunked "5\r\nhello\r\n0\r\n" w 4096)))
+         (truncated (fwd-body (fwd-chunked "0\r\nX-End: yes\r\n" w 4096)))
+         (forbidden (fwd-body (fwd-chunked "5\r\nhello\r\n0\r\nContent-Length: 9\r\n\r\n" w 4096)))
+         (oversize (fwd-body (fwd-chunked (cat "0\r\nX-End: " (chunk-rep-str "a" 8192) "\r\n\r\n") w 4096)))
          (not-bare-0 (fwd-body (fwd-chunked "5\r\nhello\r\n00;e\r\n\r\n" w 4096)))
          (upper (fwd-body (fwd-chunked "F\r\n0123456789abcde\r\n0\r\n\r\n" w 4096)))
          (bad-crlf (fwd-body (fwd-chunked "5\r\nhelloXX0\r\n\r\n" w 4096)))
@@ -937,7 +940,10 @@
          (split (fwd-body (fwd-chunked "5\r\nhello\r\n0\r\n\r\n" 1 4096))))
     (chk "chunk-fast-empty" (equal empty ""))
     (chk "chunk-fast-single" (equal single "hello"))
-    (chk "chunk-fast-no-final-crlf" (equal no-final "hello"))
+    (chk "chunk-fast-no-final-crlf-502" (equal no-final "<err 502>"))
+    (chk "chunk-trailer-no-final-crlf-502" (equal truncated "<err 502>"))
+    (chk "chunk-trailer-forbidden-field-502" (equal forbidden "<err 502>"))
+    (chk "chunk-trailer-oversize-502" (equal oversize "<err 502>"))
     (chk "chunk-fast-last-line-not-bare-0" (equal not-bare-0 "hello"))
     (chk "chunk-fast-one-digit-upper-hex" (equal upper "0123456789abcde"))
     (chk "chunk-fast-bad-data-crlf-502" (equal bad-crlf "<err 502>"))
@@ -947,7 +953,7 @@
     (chk "chunk-fast-last-line-eof-502" (equal term-eof "<err 502>"))
     (chk "chunk-fast-tiny-chunks" (equal tiny "abcdef"))
     (chk "chunk-fast-split-reads" (equal split "hello"))
-    12))
+    15))
 
 ;; Interim 1xx upstream responses (RFC 9110 15.2: 100 Continue, 103 Early Hints) are skipped before the final response
 ;; instead of failing with 502 and counting against the circuit breaker; 101 and 1xx floods past the 64 KiB head

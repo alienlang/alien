@@ -49,7 +49,7 @@
           http-read-exact-body
           http-read-chunked
           DlSrc DlFd DlTls DlRes make-dlres dlres-tag dlres-data dlres-rest dlres-src dl-left-ms
-          read-header-range-dl read-exact-loop-dl read-line-crlf-dl read-chunked-loop-dl read-until-eof-dl)
+          read-header-range-dl read-exact-loop-dl read-line-crlf-dl read-chunked-loop-dl read-chunked-trailers-dl read-until-eof-dl)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_http_tls_buf)
@@ -1016,24 +1016,22 @@
   (def dl-left-ms ((dl-ns i64)) -> i64 !io
     (let ((rem (fx- dl-ns (net/acr-monotonic-ns)))) (if (fx<= rem 0) 0 (fx/ (fx+ rem 999999) 1000000))))
 
-  ;; One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
-  ;; trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
-  ;; read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
-  ;; at any w, and only a slice that ran out with time still left is retried.
-  (def- dl-read ((s DlSrc) (want i64) (dl i64)) -> (tuple sym DlSrc str) !io
+  ;; Plain socket reads may resume after a one-second slice, but early failures are terminal.
+  (def- dl-read-fd ((s DlSrc) (fd i64) (want i64) (dl i64)) -> (tuple sym DlSrc str) !io
     (let* ((left (dl-left-ms dl)) (w (if (fx> left 1000) 1000 left)) (slack (if (fx< w 40) (fx/ (fx+ w 1) 2) 20))
-           (t0 (net/acr-monotonic-ns))
-           ((r (? (pair DlSrc str)))
-            (if (fx<= left 0) nil
-              (match s
-                ((DlFd fd) (let ((c (net/acr-tcp-read-opt fd want w))) (if (null c) nil (cons s c))))
-                ((DlTls c) (let ((rd (tls-read-chunk c w))) (if (null rd) nil (cons (DlTls (car rd)) (cdr rd)))))))))
+           (t0 (net/acr-monotonic-ns)) (r (if (fx<= left 0) nil (net/acr-tcp-read-opt fd want w))))
       (cond
-        ((not (null r)) (vec 'ok (car r) (cdr r)))
+        ((not (null r)) (vec 'ok s r))
         ((fx<= left 0) (vec 'timeout s ""))
         ((fx< (fx- (net/acr-monotonic-ns) t0) (fx* (fx- w slack) 1000000)) (vec 'err s ""))
         ((fx<= (dl-left-ms dl) 0) (vec 'timeout s ""))
-        (t (dl-read s want dl)))))
+        (t (dl-read-fd s fd want dl)))))
+
+  ;; A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+  (def- dl-read ((s DlSrc) (want i64) (dl i64)) -> (tuple sym DlSrc str) !io
+    (match s
+      ((DlFd fd) (dl-read-fd s fd want dl))
+      ((DlTls c) (let ((r (tls-read-chunk-dl c dl))) (vec (at r 0) (DlTls (at r 1)) (at r 2))))))
 
   ;; DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
   (def- dl-fail ((rd (tuple sym DlSrc str)) (err-tag sym)) -> DlRes
@@ -1095,6 +1093,10 @@
         ((or (fx<= n 0) (not (trailer-line-ok-p (dlres-data lr)))) (make-dlres 'bad "invalid trailer line" "" (dlres-src lr)))
         (t (trailers-dl (dlres-src lr) (dlres-rest lr) dl (fx- n 1))))))
 
+  ;; Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+  (def read-chunked-trailers-dl ((s DlSrc) (buf str) (dl i64)) -> DlRes !io
+    (trailers-dl s buf dl 64))
+
   ;; Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
   (def- read-chunked-dl-bounded ((s DlSrc) (buf str) (max-body i64) (dl i64) (total i64)
                                  (budget i64) (parts (list str))) -> DlRes !io
@@ -1108,7 +1110,7 @@
               ((fx< sz 0) (make-dlres 'bad "invalid chunk size" "" s1))
               ((fx> elen ext-left) (make-dlres 'bad "chunk extensions too large" "" s1))
               ((fx= sz 0)
-               (let ((tr (trailers-dl s1 (dlres-rest lr) dl 64)))
+               (let ((tr (read-chunked-trailers-dl s1 (dlres-rest lr) dl)))
                  (if (eq (dlres-tag tr) 'ok) (make-dlres 'ok (dl-join parts) (dlres-rest tr) (dlres-src tr)) tr)))
               ((fx<= chunks-left 0) (make-dlres 'bad "too many chunks" "" s1))
               ((fx> sz (fx- 1152921504606846973 total))
