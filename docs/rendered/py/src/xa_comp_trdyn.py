@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 137 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -438,6 +438,8 @@ def xa_trdyn_collect(stk, acc, ctx):
         return xa_trdyn_collect(tail(stk), acc, ctx)
     elif al_truthy(xa_trdyn_head_p(head(stk), "quote")):
         return xa_trdyn_collect(tail(stk), acc, ctx)
+    elif al_truthy(xa_trdyn_qq_form_p(head(stk))):
+        return xa_trdyn_collect(xa_trdyn_qq_holes(head(stk), tail(stk)), acc, ctx)
     elif al_truthy(xa_trdyn_dyn_ty_p(head(stk), ctx)):
         return xa_trdyn_collect(tail(stk), cons(nth(1, head(stk)), acc), ctx)
     elif al_truthy(xa_trdyn_pack_form_p(head(stk))):
@@ -477,6 +479,19 @@ def xa_trdyn_pack_form_p(x):
         if al_truthy(xa_trdyn_head_p(x, "pack-dyn"))
         else None
     )
+
+# Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+# holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+def xa_trdyn_qq_form_p(x):
+    return (
+        (pairp(tail(x)) and al_bool((tail(tail(x)) is None)))
+        if al_truthy(xa_trdyn_head_p(x, "quasiquote"))
+        else None
+    )
+
+# Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+def xa_trdyn_qq_holes(x, rest):
+    return xa_append_fast(xa_chk_push_qq_unq_raw([cons(nth(1, x), 0)], None), rest)
 
 # Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 # `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
@@ -618,12 +633,14 @@ def xa_trdyn_method_fty(ent, selft, binds, ctx, sigma):
     return [sym("fn"), cons(selft, ps), ret, xa_tref_render(xa_tref_norm(nth(4, r), sigma))]
 
 # Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-# `(pack-dyn <nominal> e)`, quoted data excluded.
+# `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 def xa_trdyn_rw(x, ctx):
     if (pairp(x) is None):
         return x
     elif al_truthy(xa_trdyn_head_p(x, "quote")):
         return x
+    elif al_truthy(xa_trdyn_qq_form_p(x)):
+        return [head(x), xa_trdyn_rw_qq(nth(1, x), 0, ctx)]
     elif al_truthy(xa_trdyn_dyn_ty_p(x, ctx)):
         return xa_trdyn_spec_type(nth(1, x), ctx)
     elif al_truthy(xa_trdyn_pack_form_p(x)):
@@ -641,6 +658,40 @@ def xa_trdyn_rw_elems(xs, ctx, acc):
 # Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 def xa_trdyn_rw1(x, ctx):
     return xa_trdyn_rw(x, ctx)
+
+# Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+# templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+def xa_trdyn_rw_qq(x, depth, ctx):
+    if (pairp(x) is None):
+        return x
+    elif ((al_truthy(xa_trdyn_head_p(x, "unquote")) or al_truthy(xa_trdyn_head_p(x, "unquote-splicing"))) and
+        pairp(tail(x)) and
+        (tail(tail(x)) is None)):
+        return [
+            head(x),
+            (
+                xa_trdyn_rw1(nth(1, x), ctx)
+                if al_equal(depth, 0)
+                else xa_trdyn_rw_qq1(nth(1, x), (depth - 1), ctx)
+            )
+        ]
+    elif al_truthy(xa_trdyn_qq_form_p(x)):
+        return [head(x), xa_trdyn_rw_qq1(nth(1, x), (depth + 1), ctx)]
+    elif al_truthy(xa_trdyn_head_p(x, "__xa_vec_lit")):
+        return cons(head(x), xa_trdyn_rw_qq_elems(tail(x), depth, ctx, None))
+    else:
+        return cons(xa_trdyn_rw_qq1(head(x), depth, ctx), xa_trdyn_rw_qq1(tail(x), depth, ctx))
+
+# Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+def xa_trdyn_rw_qq_elems(xs, depth, ctx, acc):
+    if pairp(xs):
+        return xa_trdyn_rw_qq_elems(tail(xs), depth, ctx, cons(xa_trdyn_rw_qq1(head(xs), depth, ctx), acc))
+    else:
+        return xa_rev_prepend(acc, xs)
+
+# Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+def xa_trdyn_rw_qq1(x, depth, ctx):
+    return xa_trdyn_rw_qq(x, depth, ctx)
 
 # Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
 # metadata-only struct record per nominal (no constructor, predicate or accessor) and rewrites dyn types; takes

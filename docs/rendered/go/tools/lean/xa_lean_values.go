@@ -2317,7 +2317,8 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 					alEq(ik, alSym("str")) ||
 					alEq(ik, alSym("float")) ||
 					alEq(ik, alSym("sym")) ||
-					alTruthy(xalT12SymsetKindP(ik)))) {
+					alTruthy(xalT12SymsetKindP(ik)) ||
+					alTruthy(xalT21aNtOptInnerP(ik, smap)))) {
 				return []any{alSym("opt"), ik}
 			} else {
 				return nil

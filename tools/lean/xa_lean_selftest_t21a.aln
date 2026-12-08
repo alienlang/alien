@@ -62,10 +62,15 @@
     "(def opt-uid ((u (? UserId))) -> i64 (ensures (>= result 0)) (if (null u) 0 (let ((v (userid-val u))) (if (>= v 0) v 0))))\n"
     "(def mk-opt-uid ((x i64)) -> (? UserId) (ensures (if (null result) (< x 0) (= (userid-val result) x)))\n"
     "  (if (< x 0) nil (make-userid x)))\n"
-    "(def use-opt-uid ((x i64)) -> i64 (ensures (>= result 0)) (opt-uid (make-userid x)))\n"))
+    "(def use-opt-uid ((x i64)) -> i64 (ensures (>= result 0)) (opt-uid (make-userid x)))\n"
+    "(def eq-b ((x B) (y B)) -> bool (ensures (equal result (= (a-val (b-val x)) (a-val (b-val y))))) (= x y))\n"
+    "(def opt-port ((p (? Port))) -> i64 (ensures (>= result 1)) (if (null p) 1 (port-val p)))\n"
+    "(def req-uid ((x i64)) -> UserId (requires (> x 0)) (make-userid x))\n"
+    "(def uid-p-req ((x i64)) -> bool (requires (> x 0)) (ensures (eq result t)) (userid-p (req-uid x)))\n"))
 
-;; Kernel-rejected Wave-T24 paper cut A negatives: false claims over newtype `=`, `<n>-p`, `(? N)`, and an unguarded
-;; `make-port` under a nullable return or inside an equality.
+;; Kernel-rejected Wave-T24 paper cut A negatives: false claims over newtype `=` (chains included), `<n>-p` (whose
+;; operand keeps its callee `requires`), `(? N)` and `(? Port)` invariants, and an unguarded `make-port` under a
+;; nullable return or inside an equality.
 (def- xal-st-t24-knegs ()
   (let ((nts "(newtype UserId i64)\n(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"))
     (list
@@ -76,7 +81,14 @@
       (list "t24_kneg_opt" "T24KNegOpt"
             (cat nts "(def bad ((u (? UserId))) -> i64 (ensures (>= result 1)) (if (null u) 0 (userid-val u)))\n"))
       (list "t24_kneg_opt_port" "T24KNegOptPort" (cat nts "(def bad ((x i64)) -> (? Port) (if (< x 0) nil (make-port x)))\n"))
-      (list "t24_kneg_eq_port" "T24KNegEqPort" (cat nts "(def bad ((x i64)) -> bool (= (make-port x) (make-port 5)))\n")))))
+      (list "t24_kneg_eq_port" "T24KNegEqPort" (cat nts "(def bad ((x i64)) -> bool (= (make-port x) (make-port 5)))\n"))
+      (list "t24_kneg_pred_req" "T24KNegPredReq"
+            (cat nts "(def req-uid ((x i64)) -> UserId (requires (> x 0)) (make-userid x))\n"
+                     "(def bad ((x i64)) -> bool (ensures (eq result t)) (userid-p (req-uid x)))\n"))
+      (list "t24_kneg_opt_port_inv" "T24KNegOptPortInv"
+            (cat nts "(def bad ((p (? Port))) -> i64 (ensures (>= result 2)) (if (null p) 2 (port-val p)))\n"))
+      (list "t24_kneg_chain_eq" "T24KNegChainEq"
+            (cat nts "(newtype A UserId)\n(def bad ((x A) (y A)) -> bool (ensures (eq result t)) (= x y))\n")))))
 
 ;; Module-scoped newtype positive program (carrier form inside a module, affine `&Buf` and plain-base `&Ids` borrows).
 (def- xal-st-t21a-mod-src () -> str
@@ -151,6 +163,10 @@
            "cannot extract contract for f")
       (vec (cat "(struct Pt (x i64)) (newtype Wrap Pt)\n"
                 "(def f ((x (? Wrap))) -> bool (ensures (eq result t)) (wrap-p x))\n")
+           "cannot extract contract for f")
+      ;; Wave-T24: an erased `bool` accepts any truthy value, so `equal` on a `bool`-based newtype stays unmodelled.
+      (vec (cat "(newtype Flag bool)\n"
+                "(def f ((a Flag)) -> bool (ensures (eq result t)) (if (equal a (make-flag nil)) t (equal a (make-flag t))))\n")
            "cannot extract contract for f"))))
 
 ;; Checks every extraction-time negative case, returning `(cons ok count-or-detail)`.
@@ -196,6 +212,9 @@
        (xal-str-contains-p c1 "theorem uid_p_ok_spec")
        (xal-str-contains-p c1 "theorem opt_uid_spec")
        (xal-str-contains-p c1 "theorem mk_opt_uid_spec")
+       (xal-str-contains-p c1 "theorem eq_b_spec")
+       (xal-str-contains-p c1 "theorem opt_port_spec")
+       (xal-str-contains-p c1 "theorem uid_p_req_spec")
        (xal-str-contains-p c2 "theorem ok_mod_spec")
        (xal-str-contains-p c2 "theorem ok_mport_spec")
        (xal-str-contains-p c2 "theorem peek_buf_spec")
@@ -222,18 +241,20 @@
         r
         (xal-st-t21a-prep-knegs (cdr specs) tmp-dir use-pre (cons (cdr r) acc))))))
 
-;; Checks that every kernel-negative job failed with `unsolved goals` under Lean 4, returning `(cons ok count-or-detail)`.
+;; Checks that every kernel-negative job failed under Lean 4 (`unsolved goals`, or an unprovable `requires` auto-param),
+;; returning `(cons ok count-or-detail)`.
 (def- xal-st-t21a-chk-knegs (jobs lean-bin tmp-dir res-map use-pre (n i64)) (!io !exec)
   (if (null jobs)
     (cons t n)
     (let* ((j (car jobs))
            (e (xal-st-get-lean-res lean-bin tmp-dir res-map (nth 0 j) (nth 1 j) use-pre))
            (out (cat (nth 1 e) "\n" (nth 2 e))))
-      (if (and (not (fx= (nth 0 e) 0)) (xal-str-contains-p out "unsolved goals"))
+      (if (and (not (fx= (nth 0 e) 0))
+               (or (xal-str-contains-p out "unsolved goals") (xal-str-contains-p out "could not synthesize default value")))
         (xal-st-t21a-chk-knegs (cdr jobs) lean-bin tmp-dir res-map use-pre (fx+ n 1))
         (cons nil (cat (nth 0 j) " rc=" (str (nth 0 e)) " out=" out))))))
 
-;; Prepares Wave-T21A live Lean 4 jobs: whole-file positive, module positive, and 11 kernel-refuted negatives.
+;; Prepares Wave-T21A live Lean 4 jobs: whole-file positive, module positive, and 14 kernel-refuted negatives.
 (def xal-st-prep-t21a (lean-bin tmp-dir use-pre) !fs
   (let ((nr (xal-st-t21a-chk-negs (xal-st-t21a-extract-negs) 0)))
     (cond
@@ -269,7 +290,7 @@
                           (vec 'run (cons (list "t21a_pos" f1) (cons (list "t21a_mod" f2) (cdr kr)))
                                (vec f1 f2 (cdr kr) dc1 (cdr nr) mok))))))))))))))))
 
-;; Verifies live Lean 4.36.0 results for Wave-T21A (0 sorry, 0 sorryAx, 0 warnings, 11/11 kernel negatives refuted).
+;; Verifies live Lean 4.36.0 results for Wave-T21A (0 sorry, 0 sorryAx, 0 warnings, 14/14 kernel negatives refuted).
 (def xal-st-finish-t21a (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond

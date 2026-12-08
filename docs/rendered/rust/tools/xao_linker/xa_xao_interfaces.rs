@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 250 fns, 0 structs | 48 effectful]
+// [Alien pure view (rust) | 251 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3642,7 +3642,7 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
             None
         };
         let sib = if al_truthy(&(needs_sib)) {
-            xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
+            xal_xif_meta_text_refine(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
         } else {
             ""
         };
@@ -4830,6 +4830,14 @@ pub fn xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset {
 /// Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 pub fn xal_xif_meta_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
     xal_t21a_meta_text_for(al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0), ictx)
+}
+
+/// Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+/// the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+/// marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+/// strict producer check still runs on the final interfaces every object compile reads (fail closed).
+pub fn xal_xif_meta_text_refine(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
+    xal_xif_meta_text_for(self_, cbin, pbin, ibin, (if al_truthy(&(xal_t21a_any_pending_p(ictx))) { xal_t21a_relax_pending(ictx) } else { ictx }))
 }
 
 /// Interface item text for module `self` (or "" when it references no sibling interface names)

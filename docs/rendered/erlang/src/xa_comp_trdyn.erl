@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 132 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 137 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/3, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
+-export([xa_trdyn_reserved_name_p/1, xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_collect/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_qq_form_p/1, xa_trdyn_qq_holes/2, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_rw_qq/3, xa_trdyn_rw_qq_elems/4, xa_trdyn_rw_qq1/3, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/3, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_thunk_fn_p/1, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
 
 %% Tests whether a lowercase name is one of the two Wave-T18 dyn names a definition, macro or type may not take.
 xa_trdyn_reserved_name_p(Nm) ->
@@ -474,18 +474,21 @@ xa_trdyn_collect(Stk, Acc, Ctx) ->
             true -> xa_trdyn_collect(al_cdr(Stk), Acc, Ctx);
             false -> case al_truthy(xa_trdyn_head_p(al_car(Stk), "quote")) of
                 true -> xa_trdyn_collect(al_cdr(Stk), Acc, Ctx);
-                false -> case al_truthy(xa_trdyn_dyn_ty_p(al_car(Stk), Ctx)) of
-                    true -> xa_trdyn_collect(al_cdr(Stk), al_cons(al_nth(1, al_car(Stk)), Acc), Ctx);
-                    false -> case al_truthy(xa_trdyn_pack_form_p(al_car(Stk))) of
-                        true -> xa_trdyn_collect(
-                            xa_append_fast(al_cdr(al_cdr(al_car(Stk))), al_cdr(Stk)),
-                            case al_truthy(xa_trdyn_ty_name(al_nth(1, al_car(Stk)))) of
-                                true -> Acc;
-                                false -> al_cons(al_nth(1, al_car(Stk)), Acc)
-                            end,
-                            Ctx
-                        );
-                        false -> xa_trdyn_collect(xa_trdyn_push_elems(al_car(Stk), al_cdr(Stk)), Acc, Ctx)
+                false -> case al_truthy(xa_trdyn_qq_form_p(al_car(Stk))) of
+                    true -> xa_trdyn_collect(xa_trdyn_qq_holes(al_car(Stk), al_cdr(Stk)), Acc, Ctx);
+                    false -> case al_truthy(xa_trdyn_dyn_ty_p(al_car(Stk), Ctx)) of
+                        true -> xa_trdyn_collect(al_cdr(Stk), al_cons(al_nth(1, al_car(Stk)), Acc), Ctx);
+                        false -> case al_truthy(xa_trdyn_pack_form_p(al_car(Stk))) of
+                            true -> xa_trdyn_collect(
+                                xa_append_fast(al_cdr(al_cdr(al_car(Stk))), al_cdr(Stk)),
+                                case al_truthy(xa_trdyn_ty_name(al_nth(1, al_car(Stk)))) of
+                                    true -> Acc;
+                                    false -> al_cons(al_nth(1, al_car(Stk)), Acc)
+                                end,
+                                Ctx
+                            );
+                            false -> xa_trdyn_collect(xa_trdyn_push_elems(al_car(Stk), al_cdr(Stk)), Acc, Ctx)
+                        end
                     end
                 end
             end
@@ -532,6 +535,19 @@ xa_trdyn_pack_form_p(X) ->
                 al_null(al_cdr(al_cdr(al_cdr(X)))));
         false -> nil
     end.
+
+%% Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+%% holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+xa_trdyn_qq_form_p(X) ->
+    case al_truthy(xa_trdyn_head_p(X, "quasiquote")) of
+        true ->
+            (al_pairp(al_cdr(X)) andalso al_null(al_cdr(al_cdr(X))));
+        false -> nil
+    end.
+
+%% Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+xa_trdyn_qq_holes(X, Rest) ->
+    xa_append_fast(xa_chk_push_qq_unq_raw([al_cons(al_nth(1, X), 0)], nil), Rest).
 
 %% Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 %% `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
@@ -687,17 +703,20 @@ xa_trdyn_method_fty(Ent, Selft, Binds, Ctx, Sigma) ->
     [fn, al_cons(Selft, Ps), Ret, xa_tref_render(xa_tref_norm(al_nth(4, R), Sigma))].
 
 %% Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-%% `(pack-dyn <nominal> e)`, quoted data excluded.
+%% `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 xa_trdyn_rw(X, Ctx) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> X;
         false -> case al_truthy(xa_trdyn_head_p(X, "quote")) of
             true -> X;
-            false -> case al_truthy(xa_trdyn_dyn_ty_p(X, Ctx)) of
-                true -> xa_trdyn_spec_type(al_nth(1, X), Ctx);
-                false -> case al_truthy(xa_trdyn_pack_form_p(X)) of
-                    true -> [al_car(X) | al_cons(xa_trdyn_nominal(al_nth(1, X), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(X)), Ctx, nil))];
-                    false -> xa_trdyn_rw_elems(X, Ctx, nil)
+            false -> case al_truthy(xa_trdyn_qq_form_p(X)) of
+                true -> [al_car(X), xa_trdyn_rw_qq(al_nth(1, X), 0, Ctx)];
+                false -> case al_truthy(xa_trdyn_dyn_ty_p(X, Ctx)) of
+                    true -> xa_trdyn_spec_type(al_nth(1, X), Ctx);
+                    false -> case al_truthy(xa_trdyn_pack_form_p(X)) of
+                        true -> [al_car(X) | al_cons(xa_trdyn_nominal(al_nth(1, X), Ctx), xa_trdyn_rw_elems(al_cdr(al_cdr(X)), Ctx, nil))];
+                        false -> xa_trdyn_rw_elems(X, Ctx, nil)
+                    end
                 end
             end
         end
@@ -713,6 +732,43 @@ xa_trdyn_rw_elems(Xs, Ctx, Acc) ->
 %% Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 xa_trdyn_rw1(X, Ctx) ->
     xa_trdyn_rw(X, Ctx).
+
+%% Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+%% templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+xa_trdyn_rw_qq(X, Depth, Ctx) ->
+    case al_null((is_list(X) andalso X =/= [])) of
+        true -> X;
+        false -> case ((al_truthy(xa_trdyn_head_p(X, "unquote")) orelse
+                al_truthy(xa_trdyn_head_p(X, "unquote-splicing"))) andalso
+            al_pairp(al_cdr(X)) andalso
+            al_null(al_cdr(al_cdr(X)))) of
+            true -> [
+                al_car(X),
+                case (Depth =:= 0) of
+                    true -> xa_trdyn_rw1(al_nth(1, X), Ctx);
+                    false -> xa_trdyn_rw_qq1(al_nth(1, X), (Depth - 1), Ctx)
+                end
+            ];
+            false -> case al_truthy(xa_trdyn_qq_form_p(X)) of
+                true -> [al_car(X), xa_trdyn_rw_qq1(al_nth(1, X), (Depth + 1), Ctx)];
+                false -> case al_truthy(xa_trdyn_head_p(X, "__xa_vec_lit")) of
+                    true -> al_cons(al_car(X), xa_trdyn_rw_qq_elems(al_cdr(X), Depth, Ctx, nil));
+                    false -> al_cons(xa_trdyn_rw_qq1(al_car(X), Depth, Ctx), xa_trdyn_rw_qq1(al_cdr(X), Depth, Ctx))
+                end
+            end
+        end
+    end.
+
+%% Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+xa_trdyn_rw_qq_elems(Xs, Depth, Ctx, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_trdyn_rw_qq_elems(al_cdr(Xs), Depth, Ctx, al_cons(xa_trdyn_rw_qq1(al_car(Xs), Depth, Ctx), Acc));
+        false -> xa_rev_prepend(Acc, Xs)
+    end.
+
+%% Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+xa_trdyn_rw_qq1(X, Depth, Ctx) ->
+    xa_trdyn_rw_qq(X, Depth, Ctx).
 
 %% Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
 %% metadata-only struct record per nominal (no constructor, predicate or accessor) and rewrites dyn types; takes

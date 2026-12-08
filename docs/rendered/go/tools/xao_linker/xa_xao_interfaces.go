@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 250 fns, 0 structs | 48 effectful]
+// [Alien pure view (go) | 251 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -4077,7 +4077,7 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 				)
 			},
 		)
-		sib := func() any { if alTruthy(needsSib) { return xalXifMetaTextFor(idx, alAt(sum, 5), alAt(sum, 10), alAt(sum, 6), ictx) }; return "" }()
+		sib := func() any { if alTruthy(needsSib) { return xalXifMetaTextRefine(idx, alAt(sum, 5), alAt(sum, 10), alAt(sum, 6), ictx) }; return "" }()
 		items := func() any {
 			if alEq(mode, alSym("pin")) {
 				return xalXifItemsWithPins("", pin)
@@ -5569,6 +5569,20 @@ func xalXifUnionKeys(xs XalStrlist, set XalStrset) XalStrset {
 // Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 func xalXifMetaTextFor(self int64, cbin string, pbin string, ibin string, ictx []any) string {
 	return xalT21aMetaTextFor(alAt(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0), ictx)
+}
+
+// Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+// the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+// marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+// strict producer check still runs on the final interfaces every object compile reads (fail closed).
+func xalXifMetaTextRefine(self int64, cbin string, pbin string, ibin string, ictx []any) string {
+	return xalXifMetaTextFor(
+		self,
+		cbin,
+		pbin,
+		ibin,
+		func() any { if alTruthy(xalT21aAnyPendingP(ictx)) { return xalT21aRelaxPending(ictx) }; return ictx }(),
+	)
 }
 
 // Interface item text for module `self` (or "" when it references no sibling interface names)

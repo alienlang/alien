@@ -2135,7 +2135,7 @@
                                (and has-iface (fx> (len (at sum 6)) 0))
                                (xal-xif-tgen-retry-p (at rec 1)))))
            (sib (if needs-sib
-                  (xal-xif-meta-text-or-defer idx (at sum 5) (at sum 10) (at sum 6) ictx)
+                  (xal-xif-meta-text-refine idx (at sum 5) (at sum 10) (at sum 6) ictx)
                   ""))
            (items (cond
                     ((eq mode 'pin) (xal-xif-items-with-pins "" pin))
@@ -2927,15 +2927,12 @@
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
   (xal-t21a-meta-text-for (at (xal-xif-mods-for self cbin pbin ibin ictx) 0) ictx))
 
-;; Phase-2 sibling items for module `self`, or "" to defer it one refinement round when its producer check traps while
-;; some unit still awaits its own phase 2 (an isolated interface naming a sibling newtype before it carries the t21
-;; marker); any other trap, or the same trap once no unit is pending, propagates (fail closed).
-(def xal-xif-meta-text-or-defer ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str !try
-  (let ((r (xa-try (lambda () (xal-xif-meta-text-for self cbin pbin ibin ictx)))))
-    (cond
-      ((eq (at r 0) 'ok) (at r 1))
-      ((xal-t21a-any-pending-p ictx) "")
-      (t (error (str (at r 1)))))))
+;; Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+;; the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+;; marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+;; strict producer check still runs on the final interfaces every object compile reads (fail closed).
+(def xal-xif-meta-text-refine ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
+  (xal-xif-meta-text-for self cbin pbin ibin (if (xal-t21a-any-pending-p ictx) (xal-t21a-relax-pending ictx) ictx)))
 
 ;;; Interface item text for module `self` (or "" when it references no sibling interface names)
 (def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -8,6 +8,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -1437,14 +1438,38 @@ def xa_nt_rw_ref(n, raw, pfx, stbl):
     aff = (nth(2, rep) if pairp(rep) else None)
     if (al_equal(pfx, "!") and (aff is None)):
         raise RuntimeError(("Type error: !" + (n + (" is not a unique type: newtype " + (n + (" erases to " + (format_sexp(head(rep)) + ", which has no unique form")))))))
-    elif (al_equal(pfx, "&") and (aff is None)):
-        raise RuntimeError(("Type error: &" + (n + (" is not a borrow type: newtype " + (n + (" erases to " + (format_sexp(head(rep)) + ", which has no borrowed form")))))))
+    elif al_equal(pfx, "&"):
+        amp = (xa_nt_amp_base(head(rep)) if pairp(rep) else None)
+        if (amp is None):
+            raise RuntimeError(("Type error: &" + (n + (" is not a borrow type: newtype " + (n + (" erases to " + (format_sexp(head(rep)) + ", which has no borrowed form")))))))
+        else:
+            return [sym("__xa_ntb"), raw, amp]
     elif (aff is None):
         return raw
-    elif al_equal(pfx, "&"):
-        return [sym("__xa_ntb"), raw, xa_nt_amp_of(head(rep))]
     else:
         return [sym("__xa_ntu"), raw, head(rep)]
+
+# The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+# base that is not a symbol or a proper application headed by one.
+def xa_nt_bang_of(b):
+    if (symbolp(b) and (not (b is None))):
+        return string_to_symbol(("!" + str(b)))
+    elif (pairp(b) and al_truthy(xa_proper_list_p(b)) and symbolp(head(b)) and (not (head(b) is None))):
+        return cons(string_to_symbol(("!" + str(head(b)))), tail(b))
+    else:
+        return None
+
+# The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+# well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+def xa_nt_amp_base(raw):
+    if al_truthy(xa_nt_affine_raw_p(raw)):
+        return xa_nt_amp_of(raw)
+    else:
+        bang = xa_nt_bang_of(raw)
+        if ((not (bang is None)) and al_truthy(xa_bor_valid_bang_p(bang))):
+            return xa_nt_amp_of(bang)
+        else:
+            return None
 
 # Newtype name and prefix of a type head symbol (`Buf`, `!Buf`, `&Buf`), as `(n . pfx)`, or nil.
 def xa_nt_head_ref(h, stbl):
@@ -1630,7 +1655,8 @@ def xa_nt_rw_forms(forms, stbl):
     else:
         return xa_nt_rw_list(forms, stbl, None)
 
-# Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+# Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+# borrowed form) in stypes `st`, else nil.
 def xa_nt_affine_acc_name(hn, ns, st):
     if (ns is None):
         return None
@@ -1641,7 +1667,15 @@ def xa_nt_affine_acc_name(hn, ns, st):
                     (
                         lambda rep:
                             (
-                                ((pairp(m) and al_equal(hn, (n + ("-" + nth(4, m))))) if al_truthy(nth(2, rep)) else None)
+                                (
+                                    (
+                                        al_or(nth(2, rep), lambda: al_bool((not (xa_nt_amp_base(head(rep)) is None))))
+                                        if al_equal(hn, (n + ("-" + nth(4, m))))
+                                        else None
+                                    )
+                                    if pairp(m)
+                                    else None
+                                )
                                 if pairp(rep)
                                 else None
                             )
@@ -1652,9 +1686,8 @@ def xa_nt_affine_acc_name(hn, ns, st):
     else:
         return xa_nt_affine_acc_name(hn, tail(ns), st)
 
-# True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-# builtin operand) it projects that variable in borrow mode instead of consuming it.
-def xa_nt_proj_call_p(a, st):
+# True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+def xa_nt_proj_step_p(a, st):
     return (
         pairp(a) and
         (
@@ -1665,18 +1698,26 @@ def xa_nt_proj_call_p(a, st):
                     pairp(tail(a)) and
                     (
                         al_bool((tail(tail(a)) is None)) and
-                        (
-                            symbolp(nth(1, a)) and
-                            (
-                                al_bool((not (nth(1, a) is None))) and
-                                al_bool((not (xa_nt_affine_acc_name(str(head(a)), xa_sb_get_val(" ?nt_names", st), st) is None)))
-                            )
-                        )
+                        al_bool((not (xa_nt_affine_acc_name(str(head(a)), xa_sb_get_val(" ?nt_names", st), st) is None)))
                     )
                 )
             )
         )
     )
+
+# Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+def xa_nt_proj_root(a, st):
+    if (xa_nt_proj_step_p(a, st) is None):
+        return None
+    elif (symbolp(nth(1, a)) and (not (nth(1, a) is None))):
+        return nth(1, a)
+    else:
+        return xa_nt_proj_root(nth(1, a), st)
+
+# True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+# read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+def xa_nt_proj_call_p(a, st):
+    return al_bool((not (xa_nt_proj_root(a, st) is None)))
 
 # Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
 def xa_nt_unproj_args(args, st, acc):
@@ -1685,7 +1726,7 @@ def xa_nt_unproj_args(args, st, acc):
     elif (pairp(args) is None):
         return xa_rev_prepend(acc, args)
     elif al_truthy(xa_nt_proj_call_p(head(args), st)):
-        return xa_nt_unproj_args(tail(args), st, cons(nth(1, head(args)), acc))
+        return xa_nt_unproj_args(tail(args), st, cons(xa_nt_proj_root(head(args), st), acc))
     else:
         return xa_nt_unproj_args(tail(args), st, cons(head(args), acc))
 

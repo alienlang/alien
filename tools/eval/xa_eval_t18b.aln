@@ -2366,7 +2366,8 @@
           (if (at sp 3) (xae-t18b-audit-expr (at sp 4) env tpset effset cns wcons ctx) t))
         (xae-t18b-audit-exprs (at sp 2) env2 tpset effset cns wcons ctx)))))
 
-;; Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
+;; Walks one expression checking `(pack-dyn ...)`, forged `|__struct_ dyn:...|` tags (quoted or quasiquoted data
+;; included, as the compiler's `xa-trdyn-chk-forge`), opacity, `:where` calls, nested `(dyn ...)` and quasiquote holes.
 (def- xae-t18b-audit-expr (e env tpset effset cns wcons ctx) -> bool
   (cond
     ((vecp e)
@@ -2379,7 +2380,11 @@
          (xae-t18b-audit-exprs e env tpset effset cns wcons ctx)
          (let ((h (string-downcase (str hd))))
            (cond
-             ((or (equal h "quote") (equal h "quasiquote")) t)
+             ((or (equal h "quote") (equal h "quasiquote"))
+              (cond
+                ((xae-t18b-has-forged-dyn-p args) (xae-raise "Type error: dyn values are built only by pack-dyn"))
+                ((equal h "quasiquote") (xae-t18b-audit-exprs (xae-t12-qq-code e) env tpset effset cns wcons ctx))
+                (t t)))
              ((equal h "__xa_vec_lit")
               (if (xae-t18b-has-forged-dyn-p args) (xae-raise "Type error: dyn values are built only by pack-dyn") t))
              ((equal h "pack-dyn") (xae-t18b-audit-pack-dyn args env tpset effset cns wcons ctx))

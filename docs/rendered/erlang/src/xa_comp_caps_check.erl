@@ -1923,7 +1923,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                     true -> nil;
                                                     false -> al_cdr(al_cdr(Uhit))
                                                 end,
-                                                Bs_1 = xa_bor_collect_lent(Args, Pu, Env, nil),
+                                                Bs_1 = xa_bor_collect_lent(xa_nt_unproj_args(Args, xa_nth_safe(4, State), nil), Pu, Env, nil),
                                                 K1_1 = al_cons(['ret-fn', Ru], Kstk),
                                                 xa_uq_eval_fn_args(
                                                     Args,

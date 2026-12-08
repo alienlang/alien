@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -924,4 +924,130 @@ def xal_t21a_emit_nt_aval(srec, smap, dmap) -> str:
     a_def = ("@[simp] def " + a_lname + " (v : AVal) : AVal := " + acc_body + "\n")
     u_def = ("@[simp] def " + u_lname + " " + v_param + " (nv : AVal) : AVal := " + u_body + "\n")
     return (mk_def + p_def + a_def + u_def + "\n")
+
+# True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`.
+# local
+def xal_t21a_nt_mono_kind_p(k, smap) -> bool:
+    return (
+        (pairp(tail(tail(k))) and al_bool((nth(2, k) is None)))
+        if al_truthy(xal_t21a_nt_kind_p(k, smap))
+        else None
+    )
+
+# Peels a newtype chain (`A` over `UserId` over `i64`) down to its erased base: `(cons base-kind field-read-text)`,
+# reading one field per link (`((x).val).val`); nil for a non-newtype kind or a chain deeper than `depth`.
+# local
+def xal_t21a_nt_peel(k, s, smap, dmap, depth: int):
+    if (depth <= 0):
+        return None
+    elif (not al_truthy(xal_t21a_nt_mono_kind_p(k, smap))):
+        return None
+    else:
+        sr = smap.get(head(tail(k)))
+        fk = (xal_type_kind(head(al_at(sr, 2)), smap, dmap) if pairp(al_at(sr, 2)) else None)
+        s1 = ("(" + s + ")." + xal_lean_ident(head(al_at(sr, 1))))
+        if (fk is None):
+            return None
+        elif al_truthy(xal_t21a_nt_mono_kind_p(fk, smap)):
+            return xal_t21a_nt_peel(fk, s1, smap, dmap, al_wrap((depth - 1)))
+        else:
+            return cons(fk, s1)
+
+# Erased base kind of the non-generic newtype kind `k` (`'int` for `UserId` over `i64`, also through a chain), or nil.
+def xal_t21a_nt_base_kind(k, smap, dmap):
+    r = xal_t21a_nt_peel(k, "x", smap, dmap, 16)
+    if (r is None):
+        return None
+    else:
+        return head(r)
+
+# True when `op` compares two values of the one newtype kind `k` faithfully: comparing the peeled erased bases is
+# equality of the values, which `=` models for an `i64` base and `equal` for an `i64` or `str` base (a `bool` base
+# is excluded: an erased `bool` accepts any truthy value, which Lean `Bool` cannot represent).
+def xal_t21a_nt_cmp_kind_p(op, k, tenv) -> bool:
+    bk = xal_t21a_nt_base_kind(k, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+    if (bk is None):
+        return None
+    elif al_eq(op, sym("=")):
+        return al_eq(bk, sym("int"))
+    elif al_eq(op, sym("equal")):
+        return (al_eq(bk, sym("int")) or al_eq(bk, sym("str")))
+    else:
+        return None
+
+# True when the inner kind of a typed `(? N)` is an unrefined non-generic newtype over a symbol-named `i64`, `str`
+# or `sym` base, so `Option N` models it exactly (a refined base keeps failing closed).
+def xal_t21a_nt_opt_inner_p(ik, smap) -> bool:
+    return (
+        (
+            (
+                (
+                    lambda info:
+                        (
+                            (
+                                (
+                                    (
+                                        lambda sk:
+                                            (al_eq(sk, sym("int")) or (al_eq(sk, sym("str")) or al_eq(sk, sym("sym"))))
+                                    )(xal_scalar_kind(head(info)))
+                                    if (not (head(info) is None))
+                                    else None
+                                )
+                                if symbolp(head(info))
+                                else None
+                            )
+                            if pairp(info)
+                            else None
+                        )
+                )(al_at(smap.get(head(tail(ik))), 7))
+                if (nth(2, ik) is None)
+                else None
+            )
+            if pairp(tail(tail(ik)))
+            else None
+        )
+        if al_truthy(xal_t21a_nt_kind_p(ik, smap))
+        else None
+    )
+
+# Newtype name symbol whose `<n>-p` predicate is `hd`, or nil.
+def xal_t21a_pred_nt(hd, smap):
+    s = (str(hd) if (symbolp(hd) and (not (hd is None))) else "")
+    n = al_len(s)
+    if ((n < 3) or (smap is None) or (not al_equal(al_sub(s, al_wrap((n - 2)), n), "-p"))):
+        return None
+    else:
+        nm = string_to_symbol(al_sub(s, 0, al_wrap((n - 2))))
+        if ((nm in smap) and
+            al_truthy(xal_t21a_nt_srec_p(smap.get(nm))) and
+            al_equal(str(xal_struct_op_sym_pred(nm)), s)):
+            return nm
+        else:
+            return None
+
+# Typed `(<n>-p e)` with `e` statically of newtype kind `N` (never `(? N)` or a union): the erased representation
+# test always holds for a guarded `N`, so the result is `true`, applied to the translated operand so Lean still
+# elaborates every obligation inside `e` (a callee's `requires`); any other operand fails closed (nil).
+def xal_t21a_typed_pred(nm, args, vt, tsigs, tenv):
+    if (not (pairp(args) and (tail(args) is None))):
+        return None
+    else:
+        r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None)
+        if ((not (r is None)) and
+            al_truthy(xal_t21a_nt_kind_p(head(r), xal_tenv_smap(tenv))) and
+            pairp(tail(tail(head(r)))) and
+            (nth(2, head(r)) is None) and
+            al_equal(str(head(tail(head(r)))), str(nm))):
+            return cons(sym("bool"), ("((fun (_ : " + xal_kind_lean_type(head(r)) + ") => true) " + tail(r) + ")"))
+        else:
+            return None
+
+# Operand text of a comparison: a newtype-kind operand is read down to its erased base through every chain link
+# (`((a).val).val`), so Lean compares base values that `omega` and `simp` see directly; other kinds are unchanged.
+def xal_t21a_nt_cmp_term(k, s, tenv) -> str:
+    r = xal_t21a_nt_peel(k, s, xal_tenv_smap(tenv), xal_tenv_dmap(tenv), 16)
+    if (r is None):
+        return s
+    else:
+        return tail(r)
 

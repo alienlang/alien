@@ -1028,7 +1028,7 @@
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                         (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
-                        (bs (xa-bor-collect-lent args pu env nil))
+                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) nil) pu env nil))
                         (k1 (cons (list 'ret-fn ru) kstk)))
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))

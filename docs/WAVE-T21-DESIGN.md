@@ -534,8 +534,9 @@ for the base; `equal` through `any` compares base values; a struct with newtype 
   `(newtype Scores f64-vec)` as `(__xa_ntb Scores &f64-vec)`; `!N` there stays message 14. The borrow slot, the
   projection rules above, `par-let`, XIF1 signature text and the proof and render views are the same as for an affine
   base. In the XAO linker, a unit whose isolated interface names a sibling newtype gains its `t21` marker only from
-  its own phase-2 re-derivation, so a dependent's phase-2 items wait one refinement round instead of failing the
-  producer check early (`xal-xif-meta-text-or-defer`).
+  its own phase-2 re-derivation, so phase-2 items (only) count such pending producers as marked
+  (`xal-xif-meta-text-refine`, `xal-t21a-relax-pending`); mutually dependent units then refine in one round, and the
+  strict producer check still guards the final interfaces and every object compile.
 - **Affine newtypes.** `make-buf : (!vec i64) -> Buf` consumes, `buf-val : Buf -> (!vec i64)` consumes in a consuming
   position, `buf-with-val` consumes both; a `Buf` may appear only where a `!` type may.
 - `__xa_ntu`, `__xa_ntb`, `__xa_ntbase`, `__xa_ntwrap`, `__xa_ntunwrap` and `__xa_newtype_meta` are internal heads.

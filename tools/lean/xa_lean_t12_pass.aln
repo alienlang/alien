@@ -220,6 +220,11 @@
                      (format-sexp ty))))
       ((not (null (xal-t12-struct-invariant ty subject srefs)))
        (vec 'ok ty (xal-t12-struct-invariant ty subject srefs)))
+      ;; Wave-T24: a nullable struct or refined newtype `(? Port)` carries its field invariant when present.
+      ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?")
+            (not (null (xal-t12-struct-invariant (cadr ty) subject srefs))))
+       (vec 'ok ty (list 'if (list 'null subject) t (xal-t12-struct-invariant (cadr ty) subject srefs))))
       (t
        (let ((cr (xal-t18-rw-container ty subject amap tmap)))
          (if (eq (at cr 0) 'none) (vec 'ok ty nil) cr))))))
