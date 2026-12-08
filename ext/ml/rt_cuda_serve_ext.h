@@ -59,7 +59,7 @@
  *
  * RT_SV_PTX is generated from the CUDA C reference source kept in the `#if 0` block below
  * (NVRTC 12.8 --gpu-architecture=compute_80 -std=c++17 --fmad=true, ".version" pinned to 7.0; regenerate with
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_serve_ext, checked by make ptx-check;
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_serve_ext, checked by make ptx-check;
  * ptxas -arch=sm_80/sm_90 -v: 0 bytes stack frame, 0 spill stores, 0 spill loads for every entry).
  * ------------------------------------------------------------------------- */
 
