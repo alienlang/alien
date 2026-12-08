@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -274,6 +274,12 @@ func xaX64MirW13ReservedP(op any) bool {
 // Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
 func xaX64MirW13ReservedErr(op any) any {
 	panic(alCat("Unsupported x86-64 MIR opcode (reserved for W13-D): ", alStr(op)))
+}
+
+// Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+// negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+func xaX64MirUnknownErr(op any) any {
+	panic(alCat("Unknown x86-64 MIR opcode: ", alStr(op)))
 }
 
 // Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
@@ -4579,8 +4585,10 @@ func xaGasInstLow(op any, ins any) any {
 		return "  rdtsc\n"
 	case 69:
 		return xaCat5("  popcnt ", xaRegName(nth(1, ins)), ", ", xaRegName(nth(2, ins)), "\n")
-	default:
+	case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
+	default:
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -4708,7 +4716,7 @@ func xaGasInstMid(op any, ins any) any {
 	case 119:
 		return xaGasXx("  mulss ", nth(1, ins), nth(2, ins))
 	default:
-		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -4985,8 +4993,10 @@ func xaGasInstHigh(op any, ins any) any {
 		default:
 			panic(alCat("xa-gas-inst: invalid fence kind: ", alStr(nth(1, ins))))
 		}
+	case 182:
+		panic("xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object")
 	default:
-		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
+		return xaX64MirUnknownErr(op)
 	}
 }
 

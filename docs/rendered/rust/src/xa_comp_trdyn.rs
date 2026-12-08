@@ -1112,9 +1112,17 @@ pub fn xa_trdyn_proj_bind(aname: Val, c: Val, ctx: Val) -> Val {
     }
 }
 
-/// Name of the thunk serving one slot of a pack of receiver type `c`.
-pub fn xa_trdyn_thunk_name(tlow: Val, comp: Val, m: Val) -> Val {
-    concat("__xat_dyn_", concat(xa_tr_zenc(tlow), concat("_", concat(xa_tr_zenc(comp), concat("_", xa_tr_zenc(xa_tr_base_name(m)))))))
+/// Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+/// The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+/// `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+/// `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+pub fn xa_trdyn_thunk_name(nm: Val, tlow: Val, comp: Val, m: Val) -> Val {
+    let tail_2 = concat(xa_tr_zenc(tlow), concat("_", concat(xa_tr_zenc(comp), concat("_", xa_tr_zenc(xa_tr_base_name(m))))));
+    if (nm == xa_trdyn_nom_name(tlow, None)) {
+        concat("__xat_dyn_", tail_2)
+    } else {
+        concat("__xat_dyn__", concat(xa_tr_zenc((&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), concat("_", tail_2)))
+    }
 }
 
 /// Typed thunk parameters `((p1 A1) ...)`.
@@ -1126,12 +1134,12 @@ pub fn xa_trdyn_thunk_ps(tys: Val, i: Val, acc: Val) -> Val {
     }
 }
 
-/// Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-/// method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+/// Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+/// the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 /// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
 pub fn xa_trdyn_thunk(ent: Val, c: Val, dt: Val, nm: Val, binds: Val, ctx: Val, st: Val) -> Val {
     let comp = xa_trmp_tuple_comp(vec![c], None);
-    let name = xa_trdyn_thunk_name(head(ent), comp, nth(0, tail(ent)));
+    let name = xa_trdyn_thunk_name(nm, head(ent), comp, nth(0, tail(ent)));
     let key = concat("dth:", name);
     if al_truthy(&(xa_sb_has_p(key, nth(0, st)))) {
         cons(name, st)
