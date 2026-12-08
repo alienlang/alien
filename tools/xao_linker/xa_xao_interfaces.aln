@@ -1257,6 +1257,8 @@
                         ((xal-t15-member-p h (list "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat" "__xa_newtype_meta"))
                          (xal-xif-valid-meta2-p h m f))
                         ((xal-xu-head-p h) (xal-xu-valid-p h m f))
+                        ;; W13-C `abi-entry` records (also vetted per line by xa-xao-abi-entry-check before parsing).
+                        ((equal h "abi-entry") (xa-xao-abi-entry-form-ok-p f))
                         (t nil))))))))))
 
 ;; Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).

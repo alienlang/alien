@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1869,7 +1869,8 @@ function xaAirOptStFfiMvChecks() {
     xaAirOptStCheck(xaAirOptStW10bJoinDiamondP(), "w10b-join-diamond-fix"),
     xaAirOptStCheck(xaAirOptStW10bJoinLoopP(), "w10b-join-loop-fix"),
     xaAirOptStCheck(xaAirOptStW10bBadBackedgeP(), "w10b-bad-backedge-kept"),
-    xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept")
+    xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept"),
+    xaAirOptStCheck(al_bool((xaAirWproofSelftest() === null)), "w13c-wproof")
   ];
 }
 
@@ -2750,6 +2751,127 @@ function xaAirOptStScanIvSelftest() {
       ),
       xaAirOptSuSelftest()
     );
+  }
+}
+
+/**
+ * W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+ * its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+ * substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+ * address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+ * peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+ */
+function xaAirWproofSelftest() {
+  const site = "      (tailcall (sym __air_u_f) a b d))";
+  const w1 = [[0n, "w12", cons(1n, [cons(1n, 1n)])]];
+  const w2 = [[0n, "w12", cons(2n, [cons(1n, 1n)])]];
+  const tw = [cons(0n, cons(1n, [cons(1n, 1n)]))];
+  const fOk = xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "", site));
+  const f3 = xaAirWproofStFn(xaAirWproofStSrc("r1", "ok bad", "", site));
+  const w3 = [[0n, "w3", cons(1n, [cons(1n, 1n)])]];
+  const cs = [
+    cons("pos", xaAirWproofStCaseP(fOk, w1, null, true, null)),
+    cons(
+      "other-value",
+      xaAirWproofStCaseP(xaAirWproofStFn(xaAirWproofStSrc("r1", "ok bad", "", site)), w1, null, null, "f")
+    ),
+    cons(
+      "polarity",
+      xaAirWproofStCaseP(xaAirWproofStFn(xaAirWproofStSrc("s", "bad ok", "", site)), w1, null, null, "f")
+    ),
+    cons("constant", xaAirWproofStCaseP(fOk, w2, null, null, "f")),
+    cons(
+      "substitution",
+      xaAirWproofStCaseP(
+        xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+        w1,
+        null,
+        null,
+        "f"
+      )
+    ),
+    cons(
+      "kill",
+      xaAirWproofStCaseP(
+        xaAirWproofStFn(xaAirWproofStSrc("s", "ok bad", "      (= (k val) (call (sym g) a))\n", site)),
+        w1,
+        null,
+        null,
+        "f"
+      )
+    ),
+    cons(
+      "no-clause",
+      xaAirWproofStCaseP(xaAirWproofStStrip(xaAirWproofStAttach(fOk, w1)), null, true, null, "f")
+    ),
+    cons(
+      "user-name",
+      (() => {
+        const l = xaAirWproofLCheck(fOk);
+        return (
+          al_equal(xaAirWproofStCallee(l, "ok"), "__air_u_f") &&
+          al_bool((xaAirWproofVerifyMod([fOk], null) === null))
+        );
+      })()
+    ),
+    cons("w3-twin", xaAirWproofStCaseP(xaAirWproofStTwin(f3, tw), w3, null, true, null)),
+    cons("w3-checked", xaAirWproofStCaseP(f3, w3, null, null, "f")),
+    cons("w3-constant", xaAirWproofStCaseP(xaAirWproofStTwin(f3, tw), w2, null, null, "f")),
+    cons(
+      "w3-peer",
+      xaAirWproofStCaseP(xaAirWproofStTwin(f3, [cons(0n, cons(1n, [cons(2n, 1n)]))]), w3, null, null, "f")
+    ),
+    cons(
+      "partners",
+      (
+        al_equal(xaAirWproofPartner("__air_u_f"), "f") &&
+        al_equal(xaAirWproofPartner("__air_lamu_f_f64"), "__air_lam_f_f64")
+      )
+    ),
+    cons(
+      "u2",
+      pairp(
+        xaAirWproofVerifyMod(
+          [
+            xaAirWproofStFn(
+              xaAirWproofStSrc(
+                "s",
+                "ok bad",
+                "      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+                "      (ret k))"
+              )
+            ),
+            xaAirWproofStCalleeTwin()
+          ],
+          null
+        )
+      )
+    ),
+    cons(
+      "cert-parse",
+      al_bool((head(xaAirParseStr(
+        xaAirWproofStSrc(
+          "s",
+          "ok bad",
+          "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+          "      (ret k))"
+        )
+      )) === null))
+    ),
+    cons("bounds", xaAirWproofStBoundsP()),
+    cons("peer-drop", xaAirWproofStPeerDropP())
+  ];
+  return xaAirWproofStFails(cs, null);
+}
+
+/** Labels of the failing `(label . ok)` cases of `cs`. */
+function xaAirWproofStFails(cs, acc) {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else if (al_truthy(tail(head(cs)))) {
+    return xaAirWproofStFails(tail(cs), acc);
+  } else {
+    return xaAirWproofStFails(tail(cs), cons(head(head(cs)), acc));
   }
 }
 

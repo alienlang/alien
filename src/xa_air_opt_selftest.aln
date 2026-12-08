@@ -1926,7 +1926,8 @@
         (xa-air-opt-st-check (xa-air-opt-st-w10b-join-diamond-p) "w10b-join-diamond-fix")
         (xa-air-opt-st-check (xa-air-opt-st-w10b-join-loop-p) "w10b-join-loop-fix")
         (xa-air-opt-st-check (xa-air-opt-st-w10b-bad-backedge-p) "w10b-bad-backedge-kept")
-        (xa-air-opt-st-check (xa-air-opt-st-w10b-swap-params-p) "w10b-swap-params-kept")))
+        (xa-air-opt-st-check (xa-air-opt-st-w10b-swap-params-p) "w10b-swap-params-kept")
+        (xa-air-opt-st-check (null (xa-air-wproof-selftest)) "w13c-wproof")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()
@@ -2927,3 +2928,48 @@
                 "x64-ddb-ref0-kept"))
             (xa-air-opt-st-srng-binop-checks))
           (xa-air-opt-su-selftest))))))
+
+;; W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+;; its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+;; substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+;; address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+;; peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+(def xa-air-wproof-selftest ()
+  (let* ((site "      (tailcall (sym __air_u_f) a b d))")
+         (w1 (list (list 0 "w12" (cons 1 (list (cons 1 1))))))
+         (w2 (list (list 0 "w12" (cons 2 (list (cons 1 1))))))
+         (tw (list (cons 0 (cons 1 (list (cons 1 1))))))
+         (f-ok (xa-air-wproof-st-fn (xa-air-wproof-st-src "s" "ok bad" "" site)))
+         (f3 (xa-air-wproof-st-fn (xa-air-wproof-st-src "r1" "ok bad" "" site)))
+         (w3 (list (list 0 "w3" (cons 1 (list (cons 1 1))))))
+         (cs (list
+               (cons "pos" (xa-air-wproof-st-case-p f-ok w1 nil t nil))
+               (cons "other-value" (xa-air-wproof-st-case-p (xa-air-wproof-st-fn (xa-air-wproof-st-src "r1" "ok bad" "" site)) w1 nil nil "f"))
+               (cons "polarity" (xa-air-wproof-st-case-p (xa-air-wproof-st-fn (xa-air-wproof-st-src "s" "bad ok" "" site)) w1 nil nil "f"))
+               (cons "constant" (xa-air-wproof-st-case-p f-ok w2 nil nil "f"))
+               (cons "substitution" (xa-air-wproof-st-case-p (xa-air-wproof-st-fn (xa-air-wproof-st-src "s" "ok bad" "" "      (tailcall (sym __air_u_f) b a d))")) w1 nil nil "f"))
+               (cons "kill" (xa-air-wproof-st-case-p (xa-air-wproof-st-fn (xa-air-wproof-st-src "s" "ok bad" "      (= (k val) (call (sym g) a))\n" site)) w1 nil nil "f"))
+               (cons "no-clause" (xa-air-wproof-st-case-p (xa-air-wproof-st-strip (xa-air-wproof-st-attach f-ok w1)) nil t nil "f"))
+               (cons "user-name" (let ((l (xa-air-wproof-l-check f-ok)))
+                                   (and (equal (xa-air-wproof-st-callee l "ok") "__air_u_f") (null (xa-air-wproof-verify-mod (list f-ok) nil)))))
+               (cons "w3-twin" (xa-air-wproof-st-case-p (xa-air-wproof-st-twin f3 tw) w3 nil t nil))
+               (cons "w3-checked" (xa-air-wproof-st-case-p f3 w3 nil nil "f"))
+               (cons "w3-constant" (xa-air-wproof-st-case-p (xa-air-wproof-st-twin f3 tw) w2 nil nil "f"))
+               (cons "w3-peer" (xa-air-wproof-st-case-p (xa-air-wproof-st-twin f3 (list (cons 0 (cons 1 (list (cons 2 1)))))) w3 nil nil "f"))
+               (cons "partners" (and (equal (xa-air-wproof-partner "__air_u_f") "f")
+                                     (equal (xa-air-wproof-partner "__air_lamu_f_f64") "__air_lam_f_f64")))
+               (cons "u2" (pairp (xa-air-wproof-verify-mod (list (xa-air-wproof-st-fn (xa-air-wproof-st-src "s" "ok bad"
+                                     "      (= (k val) (l.sym.addr (sym __air_u_f)))\n" "      (ret k))"))
+                                     (xa-air-wproof-st-callee-twin)) nil)))
+               (cons "cert-parse" (null (car (xa-air-parse-str (xa-air-wproof-st-src "s" "ok bad"
+                                             "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n" "      (ret k))")))))
+               (cons "bounds" (xa-air-wproof-st-bounds-p))
+               (cons "peer-drop" (xa-air-wproof-st-peer-drop-p)))))
+    (xa-air-wproof-st-fails cs nil)))
+
+;; Labels of the failing `(label . ok)` cases of `cs`.
+(def xa-air-wproof-st-fails (cs acc)
+  (cond
+    ((null cs) (reverse acc))
+    ((cdr (car cs)) (xa-air-wproof-st-fails (cdr cs) acc))
+    (t (xa-air-wproof-st-fails (cdr cs) (cons (car (car cs)) acc)))))

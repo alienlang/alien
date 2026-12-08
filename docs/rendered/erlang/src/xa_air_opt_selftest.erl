@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0, xa_air_opt_st_scan_iv_selftest/0]).
+-export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_sroa_st_bx_src_a/0, xa_air_sroa_st_bx_src_b/0, xa_air_sroa_st_bx_chain/3, xa_air_sroa_st_bx_src_c/0, xa_air_sroa_st_reads_p/4, xa_air_sroa_st_reads_blks/5, xa_air_sroa_st_reads_insts/4, xa_air_sroa_bx_selftest/0, xa_air_opt_st_scan_iv_selftest/0, xa_air_wproof_selftest/0, xa_air_wproof_st_fails/2]).
 
 %% Self-test helper looking up an optimized function record by name in an AIR module.
 xa_air_opt_st_find_fn(Mod, Fname) ->
@@ -2172,7 +2172,8 @@ xa_air_opt_st_ffi_mv_checks() ->
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_diamond_p(), "w10b-join-diamond-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
         xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
-        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept")
+        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept"),
+        xa_air_opt_st_check(al_null(xa_air_wproof_selftest()), "w13c-wproof")
     ].
 
 %% Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
@@ -3378,6 +3379,105 @@ xa_air_opt_st_scan_iv_selftest() ->
                 ] ++ xa_air_opt_st_srng_binop_checks()),
                 xa_air_opt_su_selftest()
             )
+    end.
+
+%% W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
+%% its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
+%% substitution, a kill or a hoist above the guard, a W3 clause outside a twin or with a wrong fact, a clause-less or
+%% address-taken worker) is demoted to the checked same-rep partner and rejected by the strict backstop; the AIR-L
+%% peer drop removes stale `len-of` facts. Returns the failing labels (nil when all pass).
+xa_air_wproof_selftest() ->
+    Site = "      (tailcall (sym __air_u_f) a b d))",
+    W1 = [[0, "w12", [1 | [al_cons(1, 1)]]]],
+    W2 = [[0, "w12", [2 | [al_cons(1, 1)]]]],
+    Tw = [[0 | [1 | [al_cons(1, 1)]]]],
+    FOk = xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", Site)),
+    F3 = xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", Site)),
+    W3 = [[0, "w3", [1 | [al_cons(1, 1)]]]],
+    Cs = [
+        al_cons("pos", xa_air_wproof_st_case_p(FOk, W1, nil, true, nil)),
+        al_cons("other-value", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("r1", "ok bad", "", Site)),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("polarity", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "bad ok", "", Site)),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("constant", xa_air_wproof_st_case_p(FOk, W2, nil, nil, "f")),
+        al_cons("substitution", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "", "      (tailcall (sym __air_u_f) b a d))")),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("kill", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_fn(xa_air_wproof_st_src("s", "ok bad", "      (= (k val) (call (sym g) a))\n", Site)),
+            W1,
+            nil,
+            nil,
+            "f"
+        )),
+        al_cons("no-clause", xa_air_wproof_st_case_p(
+            xa_air_wproof_st_strip(xa_air_wproof_st_attach(FOk, W1)),
+            nil,
+            true,
+            nil,
+            "f"
+        )),
+        al_cons("user-name", begin
+            L = xa_air_wproof_l_check(FOk),
+            ((xa_air_wproof_st_callee(L, "ok") =:= "__air_u_f") andalso
+                al_null(xa_air_wproof_verify_mod([FOk], nil)))
+        end),
+        al_cons("w3-twin", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(F3, Tw), W3, nil, true, nil)),
+        al_cons("w3-checked", xa_air_wproof_st_case_p(F3, W3, nil, nil, "f")),
+        al_cons("w3-constant", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(F3, Tw), W2, nil, nil, "f")),
+        al_cons("w3-peer", xa_air_wproof_st_case_p(xa_air_wproof_st_twin(F3, [[0 | [1 | [al_cons(2, 1)]]]]), W3, nil, nil, "f")),
+        al_cons("partners", ((xa_air_wproof_partner("__air_u_f") =:= "f") andalso
+            (xa_air_wproof_partner("__air_lamu_f_f64") =:= "__air_lam_f_f64"))),
+        al_cons("u2", al_pairp(xa_air_wproof_verify_mod(
+            [
+                xa_air_wproof_st_fn(
+                    xa_air_wproof_st_src(
+                        "s",
+                        "ok bad",
+                        "      (= (k val) (l.sym.addr (sym __air_u_f)))\n",
+                        "      (ret k))"
+                    )
+                ),
+                xa_air_wproof_st_callee_twin()
+            ],
+            nil
+        ))),
+        al_cons("cert-parse", al_null(al_car(xa_air_parse_str(
+            xa_air_wproof_st_src(
+                "s",
+                "ok bad",
+                "      (= (k val) (h.const (i 0)) (facts (cert (len-lin 1))))\n",
+                "      (ret k))"
+            )
+        )))),
+        al_cons("bounds", xa_air_wproof_st_bounds_p()),
+        al_cons("peer-drop", xa_air_wproof_st_peer_drop_p())
+    ],
+    xa_air_wproof_st_fails(Cs, nil).
+
+%% Labels of the failing `(label . ok)` cases of `cs`.
+xa_air_wproof_st_fails(Cs, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(al_cdr(al_car(Cs))) of
+            true -> xa_air_wproof_st_fails(al_cdr(Cs), Acc);
+            false -> xa_air_wproof_st_fails(al_cdr(Cs), al_cons(al_car(al_car(Cs)), Acc))
+        end
     end.
 
 %% Alien semantics helpers

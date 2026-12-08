@@ -2940,7 +2940,8 @@
 (def xa-air-verify-mod-opts (mod allow-priv-p)
   (xa-air-verify-mod-ext-opts mod allow-priv-p nil))
 
-;; Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+;; Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+;; backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
 (def xa-air-verify-mod-ext-opts (mod allow-priv-p ext-sigs)
   (let* ((funcs (xa-air-mod-funcs mod))
          (mod-attrs (xa-air-mod-attrs mod))
@@ -2957,7 +2958,7 @@
          (fn-map (xa-air-v-attach-eff-caps funcs fn-map0 mod-priv-p))
          (e1 (cdr fm-res))
          (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) e1))
-         (e2 (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b))
+         (e2 (xa-air-wproof-verify-mod funcs (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b)))
          (errs (reverse e2)))
     (list (null errs) errs)))
 

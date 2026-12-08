@@ -3222,6 +3222,30 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "w13c-wproof-airl",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13cwp",
+                xrt_aln_script(Repo, "tests/compiler/w13c_wproof_airl_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13c-abi-entry",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13cae",
+                xrt_aln_script(Repo, "tests/compiler/w13c_abi_entry_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p12-typefacts",
             "",
             al_vec([

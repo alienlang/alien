@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 172 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2935,7 +2935,7 @@ pub fn xaire_val_len(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     }
 }
 
-/// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+/// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     let (ok0, dv) = xaire_deref(v, dead_gens);
     if ok0.is_none() {
@@ -3027,11 +3027,72 @@ pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSe
                     ])
                 }
             }
+        } else if (hd == "len-lin") {
+            xaire_check_len_lin(v, fact, env, dead_gens, mem, ctx)
+        } else if (hd == "shape") {
+            xaire_check_shape(dv, (nth(1, fact)).to_string(), ctx)
         } else {
             (true, None)
         }
     } else {
         (true, None)
+    }
+}
+
+/// Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+pub fn xaire_len_lin_rhs(ts: Val, acc: Val, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
+    if ts.is_none() {
+        (true, acc)
+    } else {
+        let pn = (nth(1, head(ts))).to_string();
+        if (!env.contains_key(pn)) {
+            (None, vec![sym("fact-fail"), concat(ctx, ": len-lin peer not in scope: ", pn)])
+        } else {
+            let (ok, l) = xaire_val_len(env.get(pn), dead_gens, mem);
+            if ok.is_none() {
+                (None, l)
+            } else if (!numberp(l)) {
+                (None, vec![sym("fact-fail"), concat(ctx, ": len-lin peer ", concat(pn, " has no length"))])
+            } else {
+                xaire_len_lin_rhs(tail(ts), (acc + (nth(0, head(ts)) * l)), env, dead_gens, mem, ctx)
+            }
+        }
+    }
+}
+
+/// Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+pub fn xaire_check_len_lin(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
+    let (ok, l) = xaire_val_len(v, dead_gens, mem);
+    if ok.is_none() {
+        (None, l)
+    } else {
+        let (okr, rhs) = xaire_len_lin_rhs(tail(tail(fact)), nth(1, fact), env, dead_gens, mem, ctx);
+        if okr.is_none() {
+            (None, rhs)
+        } else if (numberp(l) && (l == rhs)) {
+            (true, None)
+        } else {
+            (None, vec![
+                sym("fact-fail"),
+                concat(ctx, ": expected len-lin length ", concat(rhs.to_string(), concat(", got ", l.to_string())))
+            ])
+        }
+    }
+}
+
+/// Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+pub fn xaire_check_shape(dv: Val, nm: String, ctx: String) -> Val {
+    let ok = (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) { ((nth(1, dv)).to_string() == nm) } else { (if (vecp(dv) && (dv.len() > 0)) { {
+        let s0 = dv[0].to_string();
+        ((s0 == nm) || (s0 == concat("__struct_", nm)))
+    } } else { None }) });
+    if al_truthy(&(ok)) {
+        (true, None)
+    } else {
+        (None, vec![
+            sym("fact-fail"),
+            concat(ctx, ": expected (shape ", concat(nm, concat("), got ", xaire_format_val(dv))))
+        ])
     }
 }
 

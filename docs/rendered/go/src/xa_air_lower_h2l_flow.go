@@ -4198,7 +4198,14 @@ func xaAirH2lBceInbP(r any, i any, ml any) any {
 // Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
 // in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
 func xaAirH2lBceInst(op any, ins any, subst any, valtbl any, blocks any, ml any, acc any) any {
-	ml1 := xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
+	ml1 := xaAirWproofLinAddOff(
+		op,
+		ins,
+		subst,
+		valtbl,
+		blocks,
+		xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml),
+	)
 	vr := xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
 	if ((!(vr == nil)) && alTruthy(xaAirH2lBceInbP(alHead(vr), alTail(vr), ml1))) {
 		return alCons(ml1, vecSet(acc, 1, xaSbPut(alHead(alHead(xaAirInstDsts(ins))), true, alVecRef(acc, 1))))
@@ -4380,13 +4387,11 @@ func xaAirH2lBceOblFail(obl any, subst any, valtbl any, blocks any, ends any, ac
 }
 
 // True when `n` is an exact integer within the H2L linear arithmetic budget.
-// local
 func xaAirLinOkP(n any) any {
 	return (numberp(n) && (!f64p(n)) && (n >= -268435454) && (n <= 268435454))
 }
 
 // Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
-// local
 func xaAirLinAddTerm(root any, sc any, ts any, acc any) any {
 	if (sc == 0) {
 		return xaRevPrepend(acc, ts)
@@ -4447,7 +4452,6 @@ func xaAirLinArithOp(ins any) any {
 }
 
 // Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic.
-// local
 func xaAirLinEvalStk(stk any, c0 any, ts any, steps any, subst any, valtbl any, blocks any, lenof any) any {
 	if (stk == nil) {
 		return alCons(c0, ts)
@@ -4542,7 +4546,6 @@ func xaAirLinEvalStk(stk any, c0 any, ts any, steps any, subst any, valtbl any, 
 }
 
 // Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms.
-// local
 func xaAirLinSubTs(bts any, ts any) any {
 	if ((bts == nil) || alEq(ts, alSym("bad"))) {
 		return ts
@@ -4557,7 +4560,6 @@ func xaAirLinSubTs(bts any, ts any) any {
 }
 
 // Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
-// local
 func xaAirLinSub(ea any, eb any, cshift any) any {
 	c0 := ((alHead(ea) - alHead(eb)) - cshift)
 	ts := func() any { if alTruthy(xaAirLinOkP(c0)) { return xaAirLinSubTs(alTail(eb), alTail(ea)) }; return alSym("bad") }()
@@ -4608,7 +4610,12 @@ func xaAirLinRecNeg(p any, cp any, c any, neg any, ml any) any {
 		dq := alTail(it)
 		ml1 := func() any {
 			if ((dq >= cp) && (!(alEqual(p, q)))) {
-				ml0 := xaAirLinPutGe(p, q, ml)
+				ml0 := xaAirWproofLinPutOff(
+					p,
+					q,
+					func() any { if (cp == 1) { return c }; return 0 }(),
+					xaAirLinPutGe(p, q, ml),
+				)
 				mq := xaAirH2lBceMinlen(q, ml0)
 				mp := func() any { if (mq == nil) { return nil }; return (mq + alWrap(alDiv(c, cp))) }()
 				if ((!(mp == nil)) && alTruthy(xaAirLinOkP(mp))) {
@@ -4625,7 +4632,6 @@ func xaAirLinRecNeg(p any, cp any, c any, neg any, ml any) any {
 }
 
 // Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only.
-// local
 func xaAirLinRecordGe(diff any, ml any) any {
 	if (diff == nil) {
 		return ml
@@ -4823,7 +4829,7 @@ func xaAirLinInductParam(preds any, j any, pn any, bname any, blocks any, subst 
 // Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
 // (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
 // length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
-// one equal-length class. `cls` accumulates `(ID . first-param)`.
+// one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
 func xaAirH2lBceParamFacts(ps any, cls any, ml any) any {
 	if (ps == nil) {
 		return ml
@@ -4852,6 +4858,8 @@ func xaAirH2lBceParamFactList(fs any, pn any, cls any, ml any) any {
 				cls,
 				xaAirH2lVsSetExact(pn, "gen", nth(1, f), xaAirH2lVsRaise(pn, nth(1, f), ml)),
 			)
+		} else if (alEqual(hd, "cert") && (n == 2)) {
+			return xaAirH2lBceParamFactList(alTail(fs), pn, cls, xaAirWproofSeedCert(pn, nth(1, f), ml))
 		} else if (alEqual(hd, "len-class") && (n == 2)) {
 			id := alStr(nth(1, f))
 			hit := xaSbGetVal(id, cls)
@@ -5532,7 +5540,7 @@ func xaAirH2lVsLeave(b any, st any) any {
 // Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
 // (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
 func xaAirH2lFnWithData(fn0 any, dataMap any) any {
-	fn := xaAirSbfFn(fn0)
+	fn := xaAirSbfFn(xaAirWproofGate(fn0, dataMap))
 	fparams := xaAirFnParams(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -5621,11 +5629,11 @@ func xaAirH2lFnWithData(fn0 any, dataMap any) any {
 	st1 := xaAirH2lBlksLoop(blocks, 0, nb, valtbl, fp, seed, st0)
 	tt := xaAirH2lStTraptype(st1)
 	st2 := func() any { if pairp(tt) { return xaAirH2lEmitSharedTrapBlks(tt, st1) }; return st1 }()
-	rawBlks := reverse(xaAirH2lStFblks(st2))
+	rawBlks := xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)))
 	bi := xaAirLBuildBlksLoop(rawBlks, 0, nil, nil, nil, map[any]any{}, nil, 0, map[any]any{})
 	return xaAirMkFn(
 		xaAirFnName(fn),
-		fparams,
+		xaAirWproofStripPs(fparams),
 		xaAirFnRets(fn),
 		xaAirFnEffects(fn),
 		xaAirFnCaps(fn),

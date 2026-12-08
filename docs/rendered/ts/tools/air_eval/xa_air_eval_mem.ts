@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 183 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 185 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -558,7 +558,10 @@ export function xaireFactValidStrP(s: unknown): boolean {
   );
 }
 
-/** Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`. */
+/**
+ * Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`,
+ * and the W13-C claims `(len-lin K (C P) ...)` and `(shape NAME)`; the internal `(cert ...)` wrapper is rejected.
+ */
 export function xaireParseFact(form: unknown): XaaeParseRes {
   if (symbolp(form)) {
     const s = symbolToString(form);
@@ -605,11 +608,61 @@ export function xaireParseFact(form: unknown): XaaeParseRes {
       } else {
         return xaireErr("invalid len-of in fact");
       }
+    } else if ((al_equal(hd, "len-lin") && (n >= 2n))) {
+      return xaireParseLenLin(form);
+    } else if ((al_equal(hd, "shape") && (n === 2n))) {
+      const nm = xaireIdentStr(nth(1n, form));
+      if ((stringp(nm) && (al_len(nm) > 0n))) {
+        return xaireOk(["shape", nm]);
+      } else {
+        return xaireErr("invalid shape in fact");
+      }
+    } else if (al_equal(hd, "cert")) {
+      return xaireErr("air-parse: reserved (cert ...) fact");
     } else {
       return xaireErr("invalid fact form");
     }
   } else {
     return xaireErr("invalid fact form");
+  }
+}
+
+/**
+ * Parses a W13-C `(len-lin K (C P) ...)` claim (Section 7.2 schema: integer `|K| < 2^40`, `K >= 0` without peers, at
+ * most 4 peer terms with `1 <= C <= 2^16` naming SSA values) into `("len-lin" K (C "P") ...)`; the claim is inert
+ * and only checked dynamically under `--check-facts`.
+ */
+export function xaireParseLenLin(form: unknown): XaaeParseRes {
+  const k = nth(1n, form);
+  const ts = xaireParseLenLinTerms(tail(tail(form)), null);
+  if ((numberp(k) &&
+    (!f64p(k)) &&
+    (k < 1099511627776n) &&
+    (k > -1099511627776n) &&
+    (!(al_eq(ts, sym("bad")))) &&
+    (pairp(ts) || (k >= 0n)) &&
+    (xaireListLen(ts) <= 4n))) {
+    return xaireOk(cons("len-lin", cons(k, ts)));
+  } else {
+    return xaireErr("invalid len-lin in fact");
+  }
+}
+
+/** `(C "P")` peer terms of a parsed `len-lin` form, or 'bad. */
+export function xaireParseLenLinTerms(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(xs)) &&
+    al_truthy(xaireProperListP(head(xs))) &&
+    (xaireListLen(head(xs)) === 2n) &&
+    numberp(nth(0n, head(xs))) &&
+    (!(f64p(nth(0n, head(xs))))) &&
+    (nth(0n, head(xs)) >= 1n) &&
+    (nth(0n, head(xs)) <= 65536n) &&
+    stringp(xaireValIdentStr(nth(1n, head(xs)))))) {
+    return xaireParseLenLinTerms(tail(xs), cons([nth(0n, head(xs)), xaireValIdentStr(nth(1n, head(xs)))], acc));
+  } else {
+    return sym("bad");
   }
 }
 

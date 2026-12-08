@@ -2053,7 +2053,7 @@
       ((null dv) (values t 0))
       (t (values t nil)))))
 
-;; Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+;; Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 (def xaire-check-fact ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
   (bind (ok0 dv) (xaire-deref v dead-gens)
     (cond
@@ -2117,8 +2117,43 @@
                      (values t nil))
                     (t
                      (values nil (list 'fact-fail (cat ctx ": expected (len-of " (cat tname (cat ")=" (cat (str tlen) (cat ", got " (xaire-format-val v))))))))))))))
+           ((equal hd "len-lin") (xaire-check-len-lin v fact env dead-gens mem ctx))
+           ((equal hd "shape") (xaire-check-shape dv (str (nth 1 fact)) ctx))
            (t (values t nil)))))
       (t (values t nil)))))
+
+;; Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+(def xaire-len-lin-rhs ((ts any) (acc any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (if (null ts)
+    (values t acc)
+    (let ((pn (str (nth 1 (car ts)))))
+      (if (not (has env pn))
+        (values nil (list 'fact-fail (cat ctx ": len-lin peer not in scope: " pn)))
+        (bind (ok l) (xaire-val-len (get env pn) dead-gens mem)
+          (cond
+            ((null ok) (values nil l))
+            ((not (numberp l)) (values nil (list 'fact-fail (cat ctx ": len-lin peer " (cat pn " has no length")))))
+            (t (xaire-len-lin-rhs (cdr ts) (+ acc (* (nth 0 (car ts)) l)) env dead-gens mem ctx))))))))
+
+;; Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+(def xaire-check-len-lin ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (bind (ok l) (xaire-val-len v dead-gens mem)
+    (if (null ok)
+      (values nil l)
+      (bind (okr rhs) (xaire-len-lin-rhs (cdr (cdr fact)) (nth 1 fact) env dead-gens mem ctx)
+        (cond
+          ((null okr) (values nil rhs))
+          ((and (numberp l) (= l rhs)) (values t nil))
+          (t (values nil (list 'fact-fail (cat ctx ": expected len-lin length " (cat (str rhs) (cat ", got " (str l))))))))))))
+
+;; Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+(def xaire-check-shape ((dv any) (nm str) (ctx str))
+  (let ((ok (cond
+              ((xaire-tag-head-p dv 'xaire-struct) (equal (str (nth 1 dv)) nm))
+              ((and (vecp dv) (fx> (vec-len dv) 0))
+               (let ((s0 (str (vec-ref dv 0)))) (or (equal s0 nm) (equal s0 (cat "__struct_" nm)))))
+              (t nil))))
+    (if ok (values t nil) (values nil (list 'fact-fail (cat ctx ": expected (shape " (cat nm (cat "), got " (xaire-format-val dv)))))))))
 
 ;; Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
 (def xaire-check-facts-list ((v any) (facts xaae-any-list) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))

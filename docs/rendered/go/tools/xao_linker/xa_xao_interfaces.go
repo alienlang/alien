@@ -2476,6 +2476,8 @@ func xalXifValidMetaP(m string) bool {
 												return xalXifValidMeta2P(h, m, f)
 											} else if alTruthy(xalXuHeadP(h)) {
 												return xalXuValidP(h, m, f)
+											} else if alEqual(h, "abi-entry") {
+												return xaXaoAbiEntryFormOkP(f)
 											} else {
 												return nil
 											}
