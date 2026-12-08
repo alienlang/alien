@@ -1287,14 +1287,99 @@
         (nth 2 i3)
         -1))))
 
-;; Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
-;; (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
-;; touches before a completed fixnum test adds one), returning `(values vids impl)`.
-(def xav-eqi-sim-loop ((imap xai-inst-vec) (lo i64) (idx i64) (limit i64) (vids xai-int-int-map) (nid i64) (impl list))
+;; True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
+(def- xav-slot-eq-pure-op-p ((op i64)) -> bool
+  (case op
+    ((0 1 2 4 5 6 7 8 10 11 12 13 14 15 16 21 22 23 24 25 26 27 28 29 31 34 35 36
+      38 40 42 44 52 56 60 63 69 70 75 76 78 79 80 81 82 83 84 85 86 87 88 89 90
+      91 92 93 94 95 97 99 100 101 102 114 116 117 118 119 120 135 139 140 141
+      143 145 148 152 153 154 155 156 157 163 168 169 170 179 180 181 184 185
+      187 192 193 195 199 200 201 202 203 204 205 206) t)
+    (else nil)))
+
+;; Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
+(def- xav-slot-eq-kill-mask ((slots xai-int-int-map) (wm i64)) -> xai-int-int-map
+  (cond
+    ((fx= (map-len slots) 0) slots)
+    ((not (fx= (fxand wm 32) 0)) (map))
+    (t
+     (let ((keep (fxand (fxxor wm 65535) 65535)))
+       (map-fold (lambda ((acc xai-int-int-map) (k i64) (rm i64)) -> xai-int-int-map
+                   (let ((nrm (fxand rm keep)))
+                     (cond ((fx= nrm rm) acc) ((fx= nrm 0) (del acc k)) (t (put acc k nrm)))))
+         slots slots)))))
+
+;; Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp).
+(def- xav-slot-eq-copy ((slots xai-int-int-map) (d i64) (s i64)) -> xai-int-int-map
+  (cond
+    ((fx= d 5) (map))
+    ((or (fx= d s) (fx= (map-len slots) 0)) slots)
+    (t
+     (let ((db (xav-bitm d))
+           (sb (xav-bitm s))
+           (ndb (fxand (fxxor (xav-bitm d) 65535) 65535)))
+       (map-fold (lambda ((acc xai-int-int-map) (k i64) (rm i64)) -> xai-int-int-map
+                   (let ((nrm (if (not (fx= (fxand rm sb) 0)) (fxor rm db) (fxand rm ndb))))
+                     (cond ((fx= nrm rm) acc) ((fx= nrm 0) (del acc k)) (t (put acc k nrm)))))
+         slots slots)))))
+
+;; Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+;; other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
+(def- xav-slot-eq-step ((ins list) (vids xai-int-int-map) (slots xai-int-int-map)) -> xai-int-int-map
+  (let ((op (car ins)))
+    (cond
+      ((fx= op 1) (xav-slot-eq-copy slots (xav-i1 ins) (xav-i2 ins)))
+      ((fx= op 3)
+       (let ((b (xav-i1 ins)) (disp (xav-i2 ins)) (r (xav-i3 ins)))
+         (if (and (equal b 5) (numberp disp) (fx<= disp -16) (fx= (fxand disp 7) 0)
+                  (fixnump r) (fx>= r 0) (fx< r 16) (not (fx= r 4)) (not (fx= r 5)))
+           (let* ((vr (get-or vids r r))
+                  (rm (fxand (xav-vid-match-mask-loop vids vr vr 0 0) 65487)))
+             (if (fx= rm 0) (del slots disp) (put slots disp rm)))
+           (map))))
+      ((fx= op 2)
+       (let ((d (xav-i1 ins)) (b (xav-i2 ins)) (disp (xav-i3 ins)))
+         (if (equal d 5)
+           (map)
+           (let ((s1 (xav-slot-eq-kill-mask slots (xav-bitm d))))
+             (if (and (equal b 5) (numberp disp) (fx<= disp -16) (fx= (fxand disp 7) 0)
+                      (fixnump d) (fx>= d 0) (fx< d 16) (not (fx= d 4)))
+               (put s1 disp (fxor (get-or s1 disp 0) (xav-bitm d)))
+               s1)))))
+      ((xav-slot-eq-pure-op-p op)
+       (let ((wm (xav-gpr-write-superset ins)))
+         (cond ((fx= wm 0) slots) ((fx= wm 65535) (map)) (t (xav-slot-eq-kill-mask slots wm)))))
+      (t (map)))))
+
+;; Meet (intersection) of two rbp-slot equality maps at a CFG join.
+(def- xav-slot-eq-meet ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (cond
+    ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+    ((eq a b) a)
+    (t
+     (map-fold (lambda ((acc xai-int-int-map) (k i64) (rm i64)) -> xai-int-int-map
+                 (let ((nrm (fxand rm (get-or b k 0))))
+                   (if (fx= nrm 0) acc (put acc k nrm))))
+       (map) a))))
+
+;; Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`.
+(def xav-slot-eq-match-list ((slots xai-int-int-map) (mask i64)) -> xai-int-list
+  (if (or (fx= mask 0) (fx= (map-len slots) 0))
+    nil
+    (map-fold (lambda ((acc xai-int-list) (k i64) (rm i64)) -> xai-int-list
+                (if (fx= (fxand rm mask) 0) acc (cons k acc)))
+      nil slots)))
+
+;; Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+;; starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+;; implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+(def xav-eqi-sim-loop ((imap xai-inst-vec) (lo i64) (idx i64) (limit i64) (vids xai-int-int-map) (nid i64)
+                       (impl list) (slots xai-int-int-map))
   (if (fx>= idx limit)
-    (values vids impl)
+    (values vids impl slots)
     (let* ((ins (at imap idx))
-           (op (car ins)))
+           (op (car ins))
+           (slots2 (xav-slot-eq-step ins vids slots)))
       (cond
         ((fx= op 1)
          (let ((d (xav-i1 ins))
@@ -1302,34 +1387,45 @@
            (xav-eqi-sim-loop imap lo (fx+ idx 1) limit
              (if (fx= d s) vids (put vids d (get-or vids s s)))
              nid
-             (if (null impl) impl (xav-impl-kill impl (xav-bitm d) nil)))))
+             (if (null impl) impl (xav-impl-kill impl (xav-bitm d) nil))
+             slots2)))
         ((and (fx= (map-len vids) 0) (null impl) (not (fx= op 141)))
-         (xav-eqi-sim-loop imap lo (fx+ idx 1) limit vids nid nil))
+         (xav-eqi-sim-loop imap lo (fx+ idx 1) limit vids nid nil slots2))
         (t
          (let ((wm (xav-gpr-write-superset ins)))
            (cond
-             ((fx= wm 0) (xav-eqi-sim-loop imap lo (fx+ idx 1) limit vids nid impl))
-             ((fx= wm 65535) (xav-eqi-sim-loop imap lo (fx+ idx 1) limit (map) 16 nil))
+             ((fx= wm 0) (xav-eqi-sim-loop imap lo (fx+ idx 1) limit vids nid impl slots2))
+             ((fx= wm 65535) (xav-eqi-sim-loop imap lo (fx+ idx 1) limit (map) 16 nil slots2))
              (t
               (bind (v2 nid2)
                 (if (fx= (map-len vids) 0) (values vids nid) (xav-vid-kill-mask vids wm 0 nid))
                 (let* ((k (if (null impl) impl (xav-impl-kill impl wm nil)))
                        (w (if (and (fx= op 141) (numberp (xav-i1 ins))) (xav-impl-idiom-w imap lo idx (xav-i1 ins)) -1)))
                   (xav-eqi-sim-loop imap lo (fx+ idx 1) limit v2 nid2
-                    (if (fx< w 0) k (xav-impl-add k (xav-i1 ins) w nil)))))))))))))
+                    (if (fx< w 0) k (xav-impl-add k (xav-i1 ins) w nil))
+                    slots2)))))))))))
 
-;; Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+;; Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching.
+(def xav-slot-eq-sim ((imap xai-inst-vec) (s i64) (limit i64) eq0 (slots0 xai-int-int-map))
+  (bind (vids _impl slots) (xav-eqi-sim-loop imap s s limit (xav-eq-to-vids eq0 0 (map)) 16 nil slots0)
+    (values vids slots)))
+
+;; Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities.
 (def xav-eqi-identity () -> list
-  (cons (xav-eq-identity) nil))
+  (list (xav-eq-identity) nil (map)))
 
-;; Meet of pre-pass facts `(partition . implications)` at a CFG join.
+;; Meet of pre-pass facts `(partition impl slots)` at a CFG join.
 (def xav-eqi-meet ((a list) (b list)) -> list
-  (if (equal a b) a (cons (xav-eq-meet (car a) (car b)) (xav-impl-meet (cdr a) (cdr b) nil))))
+  (if (equal a b)
+    a
+    (list (xav-eq-meet (nth 0 a) (nth 0 b))
+          (xav-impl-meet (nth 1 a) (nth 1 b) nil)
+          (xav-slot-eq-meet (nth 2 a) (nth 2 b)))))
 
 ;; Exit facts of block `[s, e)` entered with pre-pass facts `st`.
 (def xav-eqi-transfer ((imap xai-inst-vec) (s i64) (e i64) (st list)) -> list
-  (bind (vids impl) (xav-eqi-sim-loop imap s s e (xav-eq-to-vids (car st) 0 (map)) 16 (cdr st))
-    (cons (if (fx= (map-len vids) 0) (xav-eq-identity) (xav-eq-canon vids 0 (map) nil)) impl)))
+  (bind (vids impl slots) (xav-eqi-sim-loop imap s s e (xav-eq-to-vids (nth 0 st) 0 (map)) 16 (nth 1 st) (nth 2 st))
+    (list (if (fx= (map-len vids) 0) (xav-eq-identity) (xav-eq-canon vids 0 (map) nil)) impl slots)))
 
 ;; Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
 ;; local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
@@ -1355,7 +1451,7 @@
                         (t -1))))
             (if (fx< blk 0)
               (values -1 0)
-              (bind (_vids impl) (xav-eqi-sim-loop imap s s (fx- i0 1) (map) 16 impl0)
+              (bind (_vids impl _slots) (xav-eqi-sim-loop imap s s (fx- i0 1) (map) 16 impl0 (map))
                 (let ((w (xav-impl-get impl f)))
                   (if (fx< w 0) (values -1 0) (values blk (xav-bit w))))))))))))
 

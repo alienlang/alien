@@ -521,12 +521,27 @@ export async function createPlaygroundEngine({
   }
 
   let lastCompiledUiBytes = null;
+  let lastCompiledAmbc = null;
+  let lastCompiledSchemaHash = "";
+
+  function setUiBase(src, ambc, schemaHash = "") {
+    if (typeof src === "string" && src.length > 0 && ambc instanceof Uint8Array && ambc.length > 0) {
+      lastCompiledUiBytes = TE.encode(src);
+      lastCompiledAmbc = ambc.slice();
+      lastCompiledSchemaHash = typeof schemaHash === "string" ? schemaHash : "";
+    } else {
+      lastCompiledUiBytes = null;
+      lastCompiledAmbc = null;
+      lastCompiledSchemaHash = "";
+    }
+  }
 
   function compileUi(src) {
     const t0 = nowFn();
     const srcBytes = TE.encode(src);
     if (typeof cExp.ambc_inc_diff === "function") {
-      const prev = lastCompiledUiBytes || new Uint8Array(0);
+      const hasBase = Boolean(lastCompiledUiBytes && lastCompiledAmbc && lastCompiledAmbc.length > 0);
+      const prev = hasBase ? lastCompiledUiBytes : new Uint8Array(0);
       const req = new Uint8Array(4 + prev.length + srcBytes.length);
       new DataView(req.buffer).setUint32(0, prev.length, true);
       if (prev.length > 0) req.set(prev, 4);
@@ -553,13 +568,22 @@ export async function createPlaygroundEngine({
         const ambcLen = dv.getUint32(8, true);
         if (12 + amdpLen + ambcLen === inc.bytes.length) {
           const amdp = inc.bytes.slice(12, 12 + amdpLen);
-          const ambc = inc.bytes.slice(12 + amdpLen, 12 + amdpLen + ambcLen);
+          let ambc = inc.bytes.slice(12 + amdpLen, 12 + amdpLen + ambcLen);
           const modeNames = ["noop", "fast", "full", "schema"];
           const modeName = modeNames[mode] || "full";
-          lastCompiledUiBytes = srcBytes;
-          const h = mode === 0 ? { ok: false, bytes: new Uint8Array(0) } : callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
-          const schemaHash = h.ok ? TD.decode(h.bytes) : "";
-          return { ok: true, ambc, amdp, mode, modeName, recompiledFns, schemaHash, ms };
+          if (mode === 0 && hasBase) {
+            ambc = lastCompiledAmbc.slice();
+            lastCompiledUiBytes = srcBytes;
+            return { ok: true, ambc, amdp, mode, modeName, recompiledFns: 0, schemaHash: lastCompiledSchemaHash, ms };
+          }
+          if (ambc.length > 0) {
+            const h = callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
+            const schemaHash = h.ok ? TD.decode(h.bytes) : "";
+            lastCompiledUiBytes = srcBytes;
+            lastCompiledAmbc = ambc.slice();
+            lastCompiledSchemaHash = schemaHash;
+            return { ok: true, ambc, amdp, mode, modeName, recompiledFns, schemaHash, ms };
+          }
         }
       }
     }
@@ -579,6 +603,9 @@ export async function createPlaygroundEngine({
     }
     const h = callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
     const schemaHash = h.ok ? TD.decode(h.bytes) : "";
+    lastCompiledUiBytes = srcBytes;
+    lastCompiledAmbc = comp.bytes.slice();
+    lastCompiledSchemaHash = schemaHash;
     return { ok: true, ambc: comp.bytes, amdp: new Uint8Array(0), mode: 2, modeName: "full", recompiledFns: 0, schemaHash, ms };
   }
 
@@ -1098,6 +1125,7 @@ export async function createPlaygroundEngine({
     resetDb,
     crashAndRespawnBackend,
     compileUi,
+    setUiBase,
     checkBackend,
     setBackendSrc,
     getBackendSrc: () => backendSrc,
