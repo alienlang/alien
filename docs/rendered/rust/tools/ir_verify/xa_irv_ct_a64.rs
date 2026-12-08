@@ -1049,7 +1049,7 @@ pub fn xca_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
     } else if r.is_none() {
         (c2, None)
     } else {
-        (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), true, None)))
+        (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xcb_set(xca_clobber(st, 0), 0, r), 30, xct_pub()), true, None)))
     }
 }
 
@@ -1211,7 +1211,9 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 pub fn xca_step_jmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = head(ins);
     if al_eq(op, sym("ret")) {
-        if ((!xca_sp(st).is_none()) && (xca_sp(st) == 0)) {
+        if al_truthy(&(xct_s(xca_rz(st, 30)))) {
+            (xct_viol(c, concat(xcb_where(c, idx), ": ret on secret link register x30")), st, 3, None)
+        } else if ((!xca_sp(st).is_none()) && (xca_sp(st) == 0)) {
             (xcb_add_exit(c, st), st, 3, None)
         } else {
             (xct_viol(c, concat(xcb_where(c, idx), ": ret with unbalanced or untracked stack (fail closed)")), st, 3, None)

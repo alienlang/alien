@@ -1405,7 +1405,7 @@ xca_rt_call(C, St, Name, Idx) ->
 ), nil};
         false -> case (R =:= nil orelse R =:= []) of
             true -> {values, C2, nil};
-            false -> {values, C2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(St, 0), 0, R), true, nil))}
+            false -> {values, C2, xcb_drop_tc(xcb_set_flags(xcb_set(xcb_set(xca_clobber(St, 0), 0, R), 30, xct_pub()), true, nil))}
         end
     end.
 
@@ -1634,9 +1634,12 @@ end, Ins),
 xca_step_jmp(C, St, Ins, Idx) ->
     Op = al_car(Ins),
     case (Op =:= ret) of
-        true -> case ((not al_null(xca_sp(St))) andalso (xca_sp(St) =:= 0)) of
-            true -> {values, xcb_add_exit(C, St), St, 3, nil};
-            false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret with unbalanced or untracked stack (fail closed)")), St, 3, nil}
+        true -> case al_truthy(xct_s(xca_rz(St, 30))) of
+            true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret on secret link register x30")), St, 3, nil};
+            false -> case ((not al_null(xca_sp(St))) andalso (xca_sp(St) =:= 0)) of
+                true -> {values, xcb_add_exit(C, St), St, 3, nil};
+                false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret with unbalanced or untracked stack (fail closed)")), St, 3, nil}
+            end
         end;
         false -> case ((Op =:= b) andalso maps:is_key(al_nth(1, Ins), maps:get("lmap", C, nil))) of
             true -> {values, C, St, 2, maps:get(al_nth(1, Ins), maps:get("lmap", C, nil), nil)};
