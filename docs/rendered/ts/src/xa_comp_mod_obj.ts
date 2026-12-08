@@ -434,7 +434,10 @@ export function xaObjPickEntryLbl(fnLblMap: unknown): unknown {
   }
 }
 
-/** Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod. */
+/**
+ * Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+ * builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
+ */
 // local
 function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, nogc: unknown, nhrCtx: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
@@ -445,7 +448,13 @@ function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: un
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
-      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, checkP, nogc, nhrCtx, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
+      const ir = xaPeepholeForMod(nth(0n, pl), nth(1n, pl));
+      const e = (al_truthy(checkP) ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), ir, nth(2n, pl)) : null);
+      if (al_truthy(e)) {
+        throw new Error(e);
+      } else {
+        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, checkP, nogc, nhrCtx, cons(ir, acc));
+      }
     }
   }
 }

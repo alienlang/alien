@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 247 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3793,8 +3793,40 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_
         if head(chk).is_none() {
             xa_air_err(concat("Post-emission IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk))))))
         } else {
-            xa_air_ok(vec![ir_list, new_cmod, vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
+            xa_air_ok(
+                vec![
+                    ir_list,
+                    new_cmod,
+                    vec![
+                        n_vregs,
+                        n_gc_slots,
+                        tot_bytes,
+                        xa_air_ra_res_mode(ra_res),
+                        if al_truthy(&(check_p)) {
+                            vec![xa_be_x64_fr_counted_p(fr), n_gc_min, noguard_p, min_guard]
+                        } else {
+                            None
+                        }
+                    ]
+                ]
+            )
         }
+    }
+}
+
+/// Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+/// the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+pub fn xa_be_x64_final_ir_err(fname: Val, ir: Val, meta: Val) -> Val {
+    let ca = xa_nth_safe(4, meta);
+    let chk = if pairp(ca) {
+        xa_be_x64_check_ir_full(ir, nth(0, ca), nth(1, ca), nth(2, ca), nth(3, ca))
+    } else {
+        cons(None, vec!["no post-emission frame facts"])
+    };
+    if al_truthy(&(head(chk))) {
+        None
+    } else {
+        concat("Post-peephole IR check failed in ", concat(fname, concat(": ", xa_be_x64_join_errs(tail(chk)))))
     }
 }
 
@@ -3853,7 +3885,8 @@ pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
 }
 
 /// Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-/// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+/// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+/// caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 // local
 fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, nhr_ctx: Val, ipra: Val, acc: Val) -> Val {
     if funcs.is_none() {
@@ -3866,7 +3899,16 @@ fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, 
             let payload = tail(res);
             let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
-            xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+            let e = if al_truthy(&(check_p)) {
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), xa_peephole_for_mod(fn_ir, cmod1), nth(2, payload))
+            } else {
+                None
+            };
+            if al_truthy(&(e)) {
+                xa_air_err(e)
+            } else {
+                xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+            }
         }
     }
 }

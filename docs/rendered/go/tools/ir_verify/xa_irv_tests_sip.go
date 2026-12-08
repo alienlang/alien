@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 8 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 11 fns, 0 structs | 4 effectful]
+// effects: sys-exec=3
 package alien
 
 // Alien semantics helpers used below
@@ -340,6 +341,92 @@ func xavSipTestMirErr(dump any, diagnostic string) string {
 	}
 }
 
+// A checked build must compile the stock code: `-O2 --verify-ir` takes the stock `-O2` inline plan, so a module whose
+// private helpers that plan inlines yields the stock ELF byte for byte.
+// local
+// !caps: (!fs !exec)
+func xavSipVerifyIrParity(comp string, td string) string {
+	src := xavPathJoin(td, "vir-parity.aln")
+	stock := xavPathJoin(td, "vir-parity-o2")
+	checked := xavPathJoin(td, "vir-parity-checked")
+	_w := writeFile(
+		src,
+		alCat("(def- sq ((x i64)) -> i64 (* x x))\n", "(def- add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n", "(def main () -> i64 (add3 (sq 3) (sq 4) 5))\n"),
+	)
+	r1 := sysExec(
+		[]any{comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", src, "--out-elf", stock},
+		"",
+	)
+	r2 := sysExec(
+		[]any{
+			comp,
+			"--call",
+			"xa-compile-air-elf-verified",
+			"--aln-file-arg",
+			src,
+			"--args",
+			"(\"all\" t nil t t nil nil nil nil)",
+			"--out-elf",
+			checked,
+			"--",
+			"--verify-ir",
+		},
+		"",
+	)
+	if (!(alHead(r1) == 0)) {
+		return alCat("stock -O2 build: ", nth(2, r1))
+	} else if (!(alHead(r2) == 0)) {
+		return alCat("--verify-ir -O2 build: ", nth(2, r2))
+	} else if (!(alEqual(readFile(stock), readFile(checked)))) {
+		return "the --verify-ir -O2 ELF differs from the stock -O2 ELF"
+	} else {
+		return ""
+	}
+}
+
+// Each final x86-64 IR case is `(args-tail expected-output-prefix)`: a guarded function passes, while a lost entry
+// stack guard, a dangling local label and a compile result without frame facts are rejected.
+// local
+func xavSipFinalIrCases() []any {
+	g := "(70 11 504) (22 4 11) (5 \"be\" \"rt_sb_stack_err\")"
+	facts := " (0 0 0 full (nil 0 nil 0))"
+	fail := "\"Post-peephole IR check failed in f: "
+	return []any{
+		[]any{alCat("((0 \"xfn_f\") ", g, " (4 0 7) (21))", facts), "nil"},
+		[]any{alCat("((0 \"xfn_f\") (4 0 7) (21))", facts), alCat(fail, "missing entry stack guard")},
+		[]any{
+			alCat("((0 \"xfn_f\") ", g, " (7 77) (21))", facts),
+			alCat(fail, "undefined local numeric label: 77"),
+		},
+		[]any{
+			alCat("((0 \"xfn_f\") ", g, " (4 0 7) (21)) (0 0 0 full)"),
+			alCat(fail, "no post-emission frame facts"),
+		},
+	}
+}
+
+// Run the final (post-peephole) x86-64 IR check that checked builds apply to every user function; "" when each case
+// prints its expected result.
+// local
+// !caps: !exec
+func xavSipFinalIrLoop(comp string, cases []any) string {
+	if (cases == nil) {
+		return ""
+	} else {
+		c := alHead(cases)
+		r := sysExec(
+			[]any{comp, "--call", "xa-be-x64-final-ir-err", "--args", alCat("(\"f\" ", alHead(c), ")")},
+			"",
+		)
+		out := nth(1, r)
+		if ((alHead(r) == 0) && alTruthy(stringEqAt(out, 0, nth(1, c)))) {
+			return xavSipFinalIrLoop(comp, alTail(cases))
+		} else {
+			return alCat("final x86-64 IR check, expected ", nth(1, c), ": ", out, nth(2, r))
+		}
+	}
+}
+
 // Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
 // !caps: (!fs !exec)
 func xavSipSelftest(comp string, td string) string {
@@ -356,10 +443,16 @@ func xavSipSelftest(comp string, td string) string {
 	out := xavPathJoin(td, "elf-bind-fixture")
 	errRet := xavSipTestMirErr(xavSipTestReturnDump(), "frame pointer passed in rax to <return>")
 	errCount := xavSipTestMirErr(xavSipTestCountDump(nil), "staged-array count in rdi")
+	errFinal := xavSipFinalIrLoop(comp, xavSipFinalIrCases())
+	errParity := xavSipVerifyIrParity(comp, td)
 	if (!(alEqual(errRet, ""))) {
 		return errRet
 	} else if (!(alEqual(errCount, ""))) {
 		return errCount
+	} else if (!(alEqual(errFinal, ""))) {
+		return errFinal
+	} else if (!(alEqual(errParity, ""))) {
+		return errParity
 	} else {
 		okCount, msgCount, _, _, _ := xavVerifyAirFormRt(xavSipTestCountDump(true), xavMakeRtTablesOpts(true))
 		if (!alTruthy(okCount)) {
