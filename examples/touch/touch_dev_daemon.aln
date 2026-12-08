@@ -141,16 +141,22 @@
                     (t (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta replay next-w))))))))))
       (t (daemon-loop proc app-path sess seq once prefer-delta replay nil)))))
 
-;; Write the --inspect DevTools snapshot (nothing when out-path is empty); 0 on success.
-(def- write-inspect-html ((out-path str) (app-path str) (seq i64) (compile-us i64) (wire-bytes i64) (mode-str str)) -> i64 (!fs !try)
-  (if (equal out-path "")
-    0
-    (let* ((snap (dt/make-devsnapshot app-path seq
-                                      (list (dt/make-devwidgetbox 1 "ROOT" "app" 0 0 6240 13504 0))
-                                      (list (dt/make-devframesample seq compile-us 0 wire-bytes mode-str))
-                                      nil nil))
-           (html (dt/devtools-inspector-html snap)))
-      (if (sh/write-atomic out-path html 420) 0 1))))
+;; Write the --inspect DevTools snapshot (and optional --inspect-json for live HTTP HUD); 0 on success.
+(def- write-inspect-html ((out-path str) (json-path str) (live bool) (app-path str)
+                          (seq i64) (compile-us i64) (wire-bytes i64) (mode-str str)) -> i64 (!fs !try)
+  (let* ((snap (dt/make-devsnapshot app-path seq
+                                    (list (dt/make-devwidgetbox 1 "ROOT" "app" 0 0 6240 13504 0))
+                                    (list (dt/make-devframesample seq compile-us 0 wire-bytes mode-str))
+                                    nil nil))
+         (h-ok (if (equal out-path "")
+                 t
+                 (sh/write-atomic out-path
+                                  (if live (dt/devtools-live-inspector-html snap) (dt/devtools-inspector-html snap))
+                                  420)))
+         (j-ok (if (equal json-path "")
+                 t
+                 (sh/write-atomic json-path (dt/devtools-snapshot-json snap) 420))))
+    (if (and h-ok j-ok) 0 1)))
 
 ;; The hub's key option: exactly one of --key-out (fresh per-session key) and --key (provisioned file).
 (def- key-args ((argv (list str))) -> (? (list str))
@@ -196,6 +202,8 @@
              (tool (arg-val argv "--tool" ""))
              (keys (key-args argv))
              (inspect-out (arg-val argv "--inspect" ""))
+             (inspect-json (arg-val argv "--inspect-json" ""))
+             (live-hud (has-flag argv "--live"))
              (once (has-flag argv "--once"))
              (prefer-delta (has-flag argv "--delta"))
              (replay (has-flag argv "--replay"))
@@ -213,11 +221,11 @@
                ((ic/IncErr c m)
                 (progn (print-err (cat "initial compile failed (" (str c) "): " m)) 1))
                ((ic/IncOk sess0 ambc0 _ _)
-                (let ((wrc (write-inspect-html inspect-out app-path 0 cold-us (len ambc0) "cold")))
+                (let ((wrc (write-inspect-html inspect-out inspect-json live-hud app-path 0 cold-us (len ambc0) "cold")))
                   (cond
                     ((not (= wrc 0))
                      (progn (print-err (cat "touch_dev_daemon: failed writing inspect snapshot: " inspect-out)) 1))
-                    ((and (equal tool "") (not (equal inspect-out "")))
+                    ((and (equal tool "") (or (not (equal inspect-out "")) (not (equal inspect-json ""))))
                      (progn
                        (print (cat "[dev] inspect snapshot written: " inspect-out
                                    " cold_us=" (str cold-us) " ambc_bytes=" (str (len ambc0))))

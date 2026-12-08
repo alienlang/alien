@@ -2,6 +2,7 @@
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import touch.aot_arm64 :as arm64)
+(import touch.ambp_stream :as amb)
 (import touch.dev_server :as ds)
 (import sh :as sh)
 (import str :as s)
@@ -9,6 +10,7 @@
 (type TouchOpts (map str str))
 (struct TouchWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str) (ws-dir str))
 (struct TouchEdit (ambc str) (detected i64) (compile-us i64) (mtime-lag i64))
+(struct LineMapData (entries (list amb/AotLineEntry)) (files (list str)))
 
 ;; Keep each subcommand's option namespace closed and reject duplicate flags.
 (def- options ((args (list str)) (keys (list str)) (flags (list str)) (opts TouchOpts)) -> (? TouchOpts)
@@ -25,7 +27,8 @@
 (def- usage ((rc i64)) -> i64 !io
   (print "Usage (from repository root):")
   (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
-  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release] [--direct-arm64]")
+  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release] [--aot-only] [--direct-arm64]")
+  (print "  touch_cli.aln symbolicate LINEMAP.tsv FN_ID PC_OFFSET")
   (print "  touch_cli.aln test [--quick] [--out SCRATCH_DIR]")
   rc)
 
@@ -76,18 +79,97 @@
       (macho (sh/which "llvm-nm"))
       (t (sh/sys-which "nm")))))
 
-;; Fail closed if nm cannot read the product or any reload symbol is present.
-(def- audit ((path str) (macho bool)) -> bool (!io !exec !fs-ro)
+;; Fail closed if nm cannot read the product or any reload (or VM under --aot-only) symbol is present.
+(def- audit-mode ((path str) (macho bool) (aot-only bool)) -> bool (!io !exec !fs-ro)
   (let ((nm (nm-tool macho)))
     (cond
       ((null nm) (progn (print-err "[SKIP] release symbol audit: nm/llvm-nm not found") nil))
       ((not (require-tool nm)) nil)
       (t
        (let* ((r (sh/exec-cmd (list nm path) ""))
-              (symbols (string-downcase (at r 1))))
-         (if (and (= (at r 0) 0) (not (s/contains symbols "reload")))
-           (progn (print "[PASS] release symbol audit: no reload symbols") t)
+              (symbols (string-downcase (at r 1)))
+              (has-reload (s/contains symbols "reload"))
+              (has-vm (and aot-only
+                           (or (s/contains symbols "am_vm_invoke")
+                               (s/contains symbols "am_vm_load_slot")
+                               (s/contains symbols "am_dev_tape")))))
+         (if (and (= (at r 0) 0) (not has-reload) (not has-vm))
+           (progn
+             (print (if aot-only
+                      "[PASS] release AOT-only symbol audit: 0 VM/reload/tape symbols"
+                      "[PASS] release symbol audit: no reload symbols"))
+             t)
            (progn (print-err (at r 2)) (print-err "release symbol audit failed") nil)))))))
+
+;; Fail closed if nm cannot read the product or any reload symbol is present.
+(def- audit ((path str) (macho bool)) -> bool (!io !exec !fs-ro)
+  (audit-mode path macho nil))
+
+;; Scan source lines and emit compact sorted AOT line-map TSV (fn_id\tpc_offset\tfile\tline\tcol)
+;; for every top-level `(def ...)` declaration so `touch_cli.aln symbolicate` resolves crash sites.
+(def- scan-linemap-lines ((lines (list str)) (file str) (ln i64) (fn-id i64) (acc (list str))) -> str
+  (if (null lines)
+    (s/join-nonempty (reverse acc) "\n")
+    (let ((trimmed (s/trim (car lines))))
+      (if (or (s/starts-with trimmed "(def ") (s/starts-with trimmed "(def- "))
+        (scan-linemap-lines (cdr lines) file (+ ln 1) (+ fn-id 1)
+                            (cons (cat (str fn-id) "\t0\t" file "\t" (str ln) "\t1") acc))
+        (scan-linemap-lines (cdr lines) file (+ ln 1) fn-id acc)))))
+
+(def- write-linemap ((source-path str) (src str) (out-dir str)) -> i64 (!fs !fs-ro !io !try)
+  (let* ((lines (s/split-lines src))
+         (body (scan-linemap-lines lines source-path 1 0 nil))
+         (dest (cat out-dir "/app.linemap.tsv")))
+    (if (sh/write-atomic dest (cat body "\n") 420)
+      (progn (print dest) 0)
+      (fail (cat "cannot write linemap " dest)))))
+
+;; Parse a TSV linemap into LineMapData for touch.ambp_stream/aot-lookup-line.
+(def- parse-linemap-rows ((rows (list str)) (entries (list amb/AotLineEntry)) (files (list str))) -> LineMapData
+  (if (null rows)
+    (make-LineMapData (reverse entries) (reverse files))
+    (let ((row (s/trim (car rows))))
+      (if (equal row "")
+        (parse-linemap-rows (cdr rows) entries files)
+        (let ((cols (s/split-str row "\t")))
+          (if (< (len cols) 5)
+            (parse-linemap-rows (cdr rows) entries files)
+            (let ((fid (s/parse-int-strict (nth 0 cols)))
+                  (pc (s/parse-int-strict (nth 1 cols)))
+                  (fnm (nth 2 cols))
+                  (ln (s/parse-int-strict (nth 3 cols)))
+                  (col (s/parse-int-strict (nth 4 cols))))
+              (if (and (numberp fid) (numberp pc) (numberp ln) (numberp col))
+                (let ((fidx (len files)))
+                  (parse-linemap-rows (cdr rows)
+                                      (cons (amb/make-aotlineentry fid pc fidx ln col) entries)
+                                      (cons fnm files)))
+                (parse-linemap-rows (cdr rows) entries files)))))))))
+
+;; Resolve (fn_id, pc_offset) via O(log N) touch.ambp_stream/aot-lookup-line.
+(def- symbolicate-command ((args (list str))) -> i64 (!io !fs-ro)
+  (if (not (= (len args) 3))
+    (usage 2)
+    (let* ((lmap-path (nth 0 args))
+           (fid (s/parse-int-strict (nth 1 args)))
+           (pc (s/parse-int-strict (nth 2 args))))
+      (cond
+        ((or (not (sh/file-p lmap-path)) (not (numberp fid)) (not (numberp pc)) (< fid 0) (< pc 0))
+         (fail "symbolicate expects readable LINEMAP.tsv and non-negative integer FN_ID PC_OFFSET"))
+        (t
+         (let* ((parsed (parse-linemap-rows (s/split-lines (read-file lmap-path)) nil nil))
+                (entries (LineMapData-entries parsed))
+                (files (LineMapData-files parsed))
+                (hit (amb/aot-lookup-line entries fid pc)))
+           (match hit
+             ((amb/LineHit e)
+              (let ((fname (nth (amb/aotlineentry-file-idx e) files)))
+                (print (cat fname ":" (str (amb/aotlineentry-line e)) ":" (str (amb/aotlineentry-col e))
+                            " (fn_id=" (str (amb/aotlineentry-fn-id e))
+                            " site_pc=" (str (amb/aotlineentry-pc-offset e)) ")"))
+                0))
+             ((amb/LineNone)
+              (fail (cat "no linemap entry for fn_id=" (str fid) " pc=" (str pc)))))))))))
 
 ;; Publish a checked file by same-directory atomic rename, preserving old output on failure.
 (def- publish ((staged str) (path str)) -> i64 (!fs !fs-ro !exec !io)
@@ -119,27 +201,30 @@
           1)))))
 
 ;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
-(def- build-aot ((src str) (target str) (release bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+(def- build-aot ((source-path str) (src str) (target str) (release bool) (aot-only bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (and direct (or (equal target "ios-arm64") (equal target "android-arm64")))
-    (build-direct-arm64 src target release dir out)
+    (let ((rc (build-direct-arm64 src target release dir out)))
+      (if (= rc 0) (write-linemap source-path src out) rc))
     (let* ((cc (sh/which "clang"))
            (macho (equal target "ios-arm64"))
            (android (equal target "android-arm64"))
            (c (cat dir "/app.c"))
-           (obj (cat dir "/app.o")))
+           (obj (cat dir "/app.o"))
+           (extra-flags (if aot-only (list "-DALIEN_TOUCH_AOT_ONLY" "-ffunction-sections" "-fdata-sections") nil)))
       (if (null cc) (progn (print-err "[SKIP] AOT C11 object: clang not found") 1)
         (match (aot/aot-compile-src src "am_aot")
           ((aot/AotErr code msg) (fail (cat "AOT (" (str code) "): " msg)))
           ((aot/AotOk data)
            (write-file c data)
-           (if (and (run (append (list cc "-ffreestanding") (cflags release)
+           (if (and (run (append (list cc "-ffreestanding") (cflags (or release aot-only)) extra-flags
                            (cond
                              (macho (list "--target=arm64-apple-ios17.0"))
                              (android (list "--target=aarch64-linux-android29" "-fPIC")))
                            (list "-c" c "-o" obj)))
-                    (or (not release) (audit obj macho)))
-             (if (equal target "aot-c11") (publish c (cat out "/app.c"))
-               (publish obj (cat out "/" target ".o")))
+                    (or (not (or release aot-only)) (audit-mode obj macho aot-only)))
+             (let ((pub (if (equal target "aot-c11") (publish c (cat out "/app.c"))
+                          (publish obj (cat out "/" target ".o")))))
+               (if (= pub 0) (write-linemap source-path src out) pub))
              1)))))))
 
 ;; Enumerate only Java translation units in the two existing adapter source directories.
@@ -267,7 +352,7 @@
                    (publish (cat dir "/app.apk") (cat out "/app.apk")) 1))))))))))
 
 ;; Route checked source through the requested builder in a private temporary workspace.
-(def- build-app ((source str) (target str) (out str) (release bool) (direct bool)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- build-app ((source str) (target str) (out str) (release bool) (aot-only bool) (direct bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (sh/file-p source)) (fail (cat "not a regular file: " source)))
     ((not (sh/mkdir-p out)) (fail (cat "cannot create directory: " out)))
@@ -280,7 +365,7 @@
               (if (null data) 1
                 (progn (write-file staged data) (publish staged (cat out "/app.ambc"))))))
            ((equal target "android-apk") (build-apk src release dir out))
-           (t (build-aot src target release direct dir out)))))))))
+           (t (build-aot source src target release aot-only direct dir out)))))))))
 
 ;; Decode only fixed-size lowercase hex from the private binary adapter pipe.
 (def- nibble ((b i64)) -> i64
@@ -501,11 +586,11 @@
 
 ;; Validate target and output before reading the input program.
 (def- build-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--target" "--out") (list "--release" "--direct-arm64") (map))))
+  (let ((opts (options args (list "--target" "--out") (list "--release" "--aot-only" "--direct-arm64") (map))))
     (if (null opts) (usage 2)
       (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
         (if (and (not (equal out "")) (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk")))
-          (build-app path target out (has opts "--release") (has opts "--direct-arm64")) (usage 2))))))
+          (build-app path target out (has opts "--release") (has opts "--aot-only") (has opts "--direct-arm64")) (usage 2))))))
 
 ;; Listen on an explicit local port, or let the kernel reserve one without a race.
 (def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
@@ -527,4 +612,5 @@
       ((null (cdr args)) (usage 2))
       ((equal (car args) "dev") (dev-command (cadr args) (cddr args)))
       ((equal (car args) "build") (build-command (cadr args) (cddr args)))
+      ((equal (car args) "symbolicate") (symbolicate-command (cdr args)))
       (t (usage 2)))))
