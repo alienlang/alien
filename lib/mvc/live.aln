@@ -91,12 +91,14 @@
   ;; 2. Lane calls (one in flight; a lost answer is recovered by LsLaneProbe with one re-arm)
   ;; ---------------------------------------------------------------------------
 
-  ;; Session with a probe answer (q . status) applied to its unanswered call: q at or above it completes it (a
-  ;; non-applied, non-swept completion starts reconciliation); a lower q means the call is still queued.
+  ;; Session with a probe answer (q . status) applied to its unanswered call: 'gone exits at once; q at or above it
+  ;; completes it (a non-applied, non-swept completion starts reconciliation); a lower q means the call is still queued.
   (def- (probe-apply s) ((ss (Sess s)) (pa (pair i64 sym))) -> (Sess s)
-    (if (fx< (car pa) (sess-pend ss)) ss
-      (let ((ok (or (eq (cdr pa) 'applied) (eq (cdr pa) 'swept) (eq (cdr pa) 'minted) (eq (cdr pa) 'ok))))
-        (sess-with-recon (sess-with-probes (sess-with-pend ss -1) 0) (or (sess-recon ss) (not ok))))))
+    (cond
+      ((eq (cdr pa) 'gone) (sess-with-exit (sess-with-probes (sess-with-pend ss -1) 0) t))
+      ((fx< (car pa) (sess-pend ss)) ss)
+      (t (let ((ok (or (eq (cdr pa) 'applied) (eq (cdr pa) 'swept) (eq (cdr pa) 'minted) (eq (cdr pa) 'ok))))
+           (sess-with-recon (sess-with-probes (sess-with-pend ss -1) 0) (or (sess-recon ss) (not ok)))))))
 
   ;; Session with lane call cs recorded as unanswered (probe count reset, probe clock started).
   (def- (pending s) ((ss (Sess s)) (cs i64)) -> (Sess s) !io (sess-with-probe-ns (sess-with-probes (sess-with-pend ss cs) 0) (now-ns)))
@@ -273,7 +275,7 @@
           ((lc/AdmitWrongInst) (answer env ss ref reply 404 (err-json "stale incarnation") 0))
           ((lc/AdmitCached e q) (answer env ss ref reply 200 (ev-json e q) 0))
           ((lc/AdmitStale e) (answer env ss ref reply 409 (cat "{\"ev\":" (str e) "}") 0))
-          ((lc/AdmitRun) (run-event v cm env (sess-with-attached ss t) ev rc ctx ref reply))))))
+          ((lc/AdmitRun) (run-event v cm env ss ev rc ctx ref reply))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Render, grant, stop and the session loop
@@ -301,16 +303,17 @@
         (t (let ((lf (lane-free env ss dl)))
              (if (not (car lf)) (answer env (cdr lf) ref reply 503 "" 1)
                (let* ((ss1 (sweep env (sess-with-recon (cdr lf) t) (cap-dl dl 1000))))
-                 (answer env ss1 ref reply 200 (lc/live-render-json (sessenv-inst env) seq (lc/livestate-ev lst) (lc/livesnap-html (lc/livestate-snap lst))) 0))))))))
+                 (if (or (sess-exit ss1) (sess-recon ss1)) (answer env ss1 ref reply 503 "" 1)
+                   (answer env ss1 ref reply 200 (lc/live-render-json (sessenv-inst env) seq (lc/livestate-ev lst) (lc/livesnap-html (lc/livestate-snap lst))) 0)))))))))
 
-  ;; Mint g as lane call cs + 1 (answer awaited until dl): 200 with the grant, 404 when refused, 503 when unsent, and
-  ;; 503 with the call recorded as unanswered on a timeout (one lane call in flight).
+  ;; Mint g as lane call cs + 1 (answer awaited until dl): 200 with the grant (marking attached), 404 when refused,
+  ;; 503 when unsent, and 503 with the call recorded as unanswered on a timeout (one lane call in flight).
   (def- (mint-grant s) ((env SessEnv) (ss (Sess s)) (g ms/StreamAttachGrant) (seq i64) (now-u i64) (dl i64) (ref i64) (reply (pid lr/LiveReply)))
       -> (Sess s) (!io !actors !try)
-    (let* ((cs (fx+ (sess-cs ss) 1)) (ss1 (sess-with-attached (sess-with-cs ss cs) t))
+    (let* ((cs (fx+ (sess-cs ss) 1)) (ss1 (sess-with-cs ss cs))
            (r (msl/stream-grant-mint-live-ex (lane-of env) g (lc/livebinding-tenant (sessenv-bind env)) seq now-u cs dl)))
       (cond
-        ((eq r 'minted) (answer env ss1 ref reply 200 (ms/stream-grant-json g) 0))
+        ((eq r 'minted) (answer env (sess-with-attached ss1 t) ref reply 200 (ms/stream-grant-json g) 0))
         ((eq r 'timeout) (answer env (pending ss1 cs) ref reply 503 "" 1))
         ((eq r 'unsent) (answer env ss1 ref reply 503 "" 1))
         (t (answer env ss1 ref reply 404 (err-json "not minted") 0)))))
@@ -356,11 +359,11 @@
 
   ;; Retire on a raise or refusal (:handle, :size, :render, :commit), counter exhaustion, idle or unattached expiry, a
   ;; failed lane or a gone registry: queued calls answered 404, the record tombstoned when no lane call is unanswered
-  ;; (one call in flight), LrGone, exit.
+  ;; (one call in flight), LrStopAck when quiesced, LrGone, exit.
   (def- (retire-self s) ((env SessEnv) (ss (Sess s))) -> (Sess s) (!io !actors !try)
-    (let ((ss1 (drain-calls env ss)))
-      (self-tombstone env ss1)
-      (safe-tell (lr/liveregistry-core (sessenv-reg env)) (lr/LrGone (sessenv-key env) (sessenv-gen env)))
+    (let* ((ss1 (drain-calls env ss)) (st (self-tombstone env ss1)) (core (lr/liveregistry-core (sessenv-reg env))))
+      (if (eq st 'quiesced) (safe-tell core (lr/LrStopAck (sessenv-key env) (sessenv-gen env) 'quiesced)) nil)
+      (safe-tell core (lr/LrGone (sessenv-key env) (sessenv-gen env)))
       (sess-with-gone (sess-with-exit ss1 t) t)))
 
   ;; The reconciliation tick (1 s): probe or re-arm an unanswered call, sweep, heartbeat, registry liveness.
@@ -534,10 +537,17 @@
            ((lr/LrBound _ ch)
             (if (null (probe-session reg ctx mount tenant)) (respond 503 "" 1)
               (page svc ctx (cfg-json (live-base (wt/webreq-path (mt/mvcctx-req ctx)) mount) mount inst ch 0 0) (lc/livesnap-root snap))))
-           (_ (safe-tell sp (lr/LsStop gen 0)) (respond 503 "" 1)))))))
+           (_ (safe-tell sp (lr/LsStop gen 0)) (release reg ctx mount gen) (respond 503 "" 1)))))))
+
+  ;; :init inside xa-try so a raise releases the reservation at once instead of stranding it for 5 s.
+  (def- (init-try s) ((init (fn (app/MvcServices mt/MvcCtx) (res/Result s str) (!io !actors !try !fs-ro !fs)))
+      (svc app/MvcServices) (ctx mt/MvcCtx)) -> (res/Result s str) (!io !actors !try !fs-ro !fs)
+    (let ((r (xa-try (lambda () -> (res/Result s str) (funcall init svc ctx)))))
+      (if (not (eq (at r 0) 'ok)) (res/Err "init raised")
+        (let (((x (res/Result s str)) (at r 1))) x))))
 
   ;; The mount action: a nil tenant fences (403 after 'fenced); reserve (an existing matching session is reused);
-  ;; :init (an Err releases the reservation at once), spawn, bind and the page.
+  ;; :init (an Err or raise releases the reservation at once), spawn, bind and the page.
   (def (live-mount s) ((v (LiveSpec s)) (cm (fn (app/MvcServices mt/MvcCtx s s) (res/Result s str) (!io !actors !try !fs-ro !fs))) (reg lr/LiveRegistry) (svc app/MvcServices) (ctx mt/MvcCtx) (tenant (? str))
       (init (fn (app/MvcServices mt/MvcCtx) (res/Result s str) (!io !actors !try !fs-ro !fs)))) -> mt/MvcResp (!io !actors !try !fs-ro !fs)
     (let* ((mount (livespec-mount v)) (w (who ctx)) (anon (fx= (at w 0) 0)) (ms (lr/liveregistry-call-ms reg)) (ref (now-ns))
@@ -547,7 +557,7 @@
                                        (tenant-key ctx tenant) anon (lr/live-view-charge (livespec-state-cap v) (livespec-render-cap v)) (dl-ms ms) me) ref (fx+ ms 200))
           ((lr/LrExisting _ _) (existing-page reg svc ctx mount tenant))
           ((lr/LrReserved _ gen)
-           (match (funcall init svc ctx)
+           (match (init-try init svc ctx)
              ((res/Err e) (release reg ctx mount gen) (respond 500 (err-json e) 0))
              ((res/Ok st0) (new-session v cm reg svc ctx tenant gen st0))))
           (r (reply->resp r))))))
@@ -573,9 +583,13 @@
   ;; Single value of parameter k, or "".
   (def- param ((p core/RawParams) (k str)) -> str (let ((vs (core/rawparams-get-list p k))) (if (fx= (len vs) 1) (car vs) "")))
 
-  ;; Optional non-negative decimal parameter (-1 when absent, -2 when malformed).
+  ;; Optional non-negative decimal parameter (-1 when absent, -2 when duplicate, empty or malformed).
   (def- opt-int ((p core/RawParams) (k str)) -> i64
-    (let ((v (param p k))) (if (equal v "") -1 (let ((n (wt/parse-nonneg-i64-strict v))) (if (or (null n) (fx> n (lc/LIVE-INT-MAX))) -2 n)))))
+    (let ((vs (core/rawparams-get-list p k)))
+      (cond
+        ((null vs) -1)
+        ((not (null (cdr vs))) -2)
+        (t (let ((n (wt/parse-nonneg-i64-strict (car vs)))) (if (or (null n) (fx> n (lc/LIVE-INT-MAX))) -2 n))))))
 
   ;; True iff the request passes the same-origin header gate of the stream endpoints.
   (def- same-origin-p ((svc app/MvcServices) (ctx mt/MvcCtx)) -> bool
@@ -726,15 +740,20 @@
   (def- mvc__live-field-ty (spec)
     (cond
       ((eq spec 'bool) '(mvc.live_core/LBool))
-      ((and (pairp spec) (eq (car spec) 'str) (integerp (nth 1 spec)) (>= (nth 1 spec) 1) (<= (nth 1 spec) 1024)) `(mvc.live_core/LStr ,(nth 1 spec)))
-      ((and (pairp spec) (eq (car spec) 'i64) (integerp (nth 1 spec)) (integerp (nth 2 spec)) (<= (nth 1 spec) (nth 2 spec))
+      ((and (pairp spec) (= (len spec) 2) (eq (car spec) 'str) (integerp (nth 1 spec)) (>= (nth 1 spec) 1) (<= (nth 1 spec) 1024))
+       `(mvc.live_core/LStr ,(nth 1 spec)))
+      ((and (pairp spec) (= (len spec) 3) (eq (car spec) 'i64) (integerp (nth 1 spec)) (integerp (nth 2 spec)) (<= (nth 1 spec) (nth 2 spec))
             (>= (nth 1 spec) -9007199254740991) (<= (nth 2 spec) 9007199254740991))
        `(mvc.live_core/LInt ,(nth 1 spec) ,(nth 2 spec)))
-      ((and (pairp spec) (eq (car spec) 'enum) (pairp (cdr spec)) (<= (len (cdr spec)) 16) (enum-ok (cdr spec))) `(mvc.live_core/LEnum (list ,@(cdr spec))))
+      ((and (pairp spec) (eq (car spec) 'enum) (pairp (cdr spec)) (<= (len (cdr spec)) 16) (enum-ok (cdr spec) nil))
+       `(mvc.live_core/LEnum (list ,@(cdr spec))))
       (t (live-error "invalid field type"))))
 
-  ;; True iff every enum choice is a 1..32 byte string.
-  (def- enum-ok (cs) (or (null cs) (and (stringp (car cs)) (>= (len (car cs)) 1) (<= (len (car cs)) 32) (enum-ok (cdr cs)))))
+  ;; True iff every enum choice is a unique 1..32 byte NUL-free string.
+  (def- enum-ok (cs seen)
+    (or (null cs)
+        (and (stringp (car cs)) (>= (len (car cs)) 1) (<= (len (car cs)) 32) (< (bytes-find-byte (car cs) 0 0) 0)
+             (not (member-of (car cs) seen)) (enum-ok (cdr cs) (cons (car cs) seen)))))
 
   ;; True iff s matches ^[a-z][a-z0-9_]{0,31}$.
   (def- mvc__live-schema-ok (s) (lc/live-name-valid-p s))
@@ -746,21 +765,32 @@
         (if (= b 95) (camel s (+ i 1) t acc)
           (camel s (+ i 1) nil (cat acc (if (and up (>= b 97) (<= b 122)) (bytes-byte (- b 32)) (sub s i (+ i 1)))))))))
 
+  ;; Action name s without underscores (case-folded constructor key since action names are [a-z0-9_]).
+  (def- strip-under (s i acc)
+    (if (>= i (len s)) acc (strip-under s (+ i 1) (if (= (byte s i) 95) acc (cat acc (sub s i (+ i 1)))))))
+
   ;; Parsed actions: (name-str ctor fields) with fields ((fname-str ty-form decode-fn ctor-ty) ...).
-  (def- parse-events (evs seen acc)
+  (def- parse-events (evs seen seen-ctors acc)
     (if (null evs) (reverse acc)
-      (let* ((e (car evs)) (n (if (and (pairp e) (symbolp (car e))) (str (car e)) "")) (fs (if (pairp e) (nth 1 e) nil)))
-        (if (or (not (mvc__live-schema-ok n)) (member-of n seen) (> (len fs) 8)) (live-error (cat "invalid or duplicate action " n))
-          (parse-events (cdr evs) (cons n seen) (cons (list n (camel n 0 t "") (parse-fields fs nil)) acc))))))
+      (let ((e (car evs)))
+        (if (not (and (pairp e) (= (len e) 2) (name-p (car e)) (or (null (nth 1 e)) (pairp (nth 1 e)))))
+          (live-error "malformed event action")
+          (let* ((n (str (car e))) (fs (nth 1 e)) (ctor (camel n 0 t "")) (ckey (strip-under n 0 "")))
+            (if (or (not (mvc__live-schema-ok n)) (member-of n seen) (member-of ckey seen-ctors) (> (len fs) 8))
+              (live-error (cat "invalid or duplicate action " n))
+              (parse-events (cdr evs) (cons n seen) (cons ckey seen-ctors) (cons (list n ctor (parse-fields fs nil)) acc))))))))
 
   ;; Parsed fields of one action.
   (def- parse-fields (fs acc)
     (if (null fs) (reverse acc)
-      (let* ((f (car fs)) (n (str (car f))) (spec (nth 1 f)) (ty (mvc__live-field-ty spec)))
-        (if (or (not (mvc__live-schema-ok n)) (string-eq-at n 0 "_lv_") (member-of n (field-names acc))) (live-error (cat "invalid field " n))
-          (parse-fields (cdr fs) (cons (list n ty (cond ((eq spec 'bool) 'mvc.live_core/live-ev-bool) ((eq (car spec) 'i64) 'mvc.live_core/live-ev-int)
-                                                        (t 'mvc.live_core/live-ev-str))
-                                             (cond ((eq spec 'bool) 'bool) ((eq (car spec) 'i64) 'i64) (t 'str))) acc))))))
+      (let ((f (car fs)))
+        (if (not (and (pairp f) (= (len f) 2) (name-p (car f))))
+          (live-error "malformed event field")
+          (let* ((n (str (car f))) (spec (nth 1 f)) (ty (mvc__live-field-ty spec)))
+            (if (or (not (mvc__live-schema-ok n)) (string-eq-at n 0 "_lv_") (member-of n (field-names acc))) (live-error (cat "invalid field " n))
+              (parse-fields (cdr fs) (cons (list n ty (cond ((eq spec 'bool) 'mvc.live_core/live-ev-bool) ((eq (car spec) 'i64) 'mvc.live_core/live-ev-int)
+                                                            (t 'mvc.live_core/live-ev-str))
+                                                 (cond ((eq spec 'bool) 'bool) ((eq (car spec) 'i64) 'i64) (t 'str))) acc))))))))
 
   ;; Names of parsed fields.
   (def- field-names (fs) (if (null fs) nil (cons (car (car fs)) (field-names (cdr fs)))))
@@ -797,63 +827,83 @@
            ((,halt r#) (mvc.live/live-guard-halt ,reg ,ctx ,mount r#))
            ((,cont c#) (let ((,ctx c#)) ,body))))))
 
-  ;; One controller action clause.
-  (def- action-clause (name guard svc reg d mount body)
-    `(:action ,name ((ctx mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors !try !fs-ro !fs)
-       ,(guarded-body guard svc reg d 'ctx mount body)))
+  ;; One controller action clause (hygienic context binder ctx-sym prevents capture when :deps names its arg ctx).
+  (def- action-clause (name guard svc reg d ctx-sym mount body)
+    `(:action ,name ((,ctx-sym mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors !try !fs-ro !fs)
+       ,(guarded-body guard svc reg d ctx-sym mount body)))
 
   ;; Value of a one-argument clause (k x), or fallback.
   (def- arg (clauses k fallback) (let ((c (clause clauses k))) (if (null c) fallback (nth 1 c))))
 
-  ;; Generated definitions of a view (names derived from the lowercase mount id).
+  ;; Generated definitions of a view (names derived from the lowercase mount id; gensym binders prevent capture).
   (def- view-defs (name clauses acts mount st evname)
     (let* ((p (lambda (suffix) (sym (cat mount suffix)))) (msb (clause clauses ':max-state-bytes)) (handle (arg clauses ':handle nil))
            (render (arg clauses ':render nil)) (commit (arg clauses ':commit nil)) (init (arg clauses ':init nil)) (tenant (arg clauses ':tenant nil))
-           (cap (if (null msb) 32768 (nth 1 msb))) (rcap (arg clauses ':max-render-bytes 65536)))
+           (cap (if (null msb) 32768 (nth 1 msb))) (rcap (arg clauses ':max-render-bytes 65536))
+           (evv `ev#) (rcv `rc#) (stv `st#) (svcv `svc#) (ctxv `ctx#) (oldv `old#) (newv `new#) (er `e#) (okv `x#))
       (if (not (and (name-p handle) (name-p render) (name-p init) (integerp cap) (integerp rcap) (>= cap 1) (<= cap 262144) (>= rcap 1) (<= rcap 262144)
-                    (or (null commit) (name-p commit)) (or (null tenant) (name-p tenant)) (or (null msb) (name-p (nth 2 msb)))))
+                    (or (null commit) (name-p commit)) (or (null tenant) (name-p tenant)) (or (null msb) (and (= (len msb) 3) (name-p (nth 2 msb))))))
         (live-error "need :handle, :render and :init names and bounded caps")
         (list
           (event-data acts evname)
           `(def ,(funcall p "-schema") () -> mvc.live_core/LiveSchema ,(schema-form acts))
-          `(def ,(funcall p "-decode") ((ev mvc.live_core/LiveEvent)) -> (result/Result ,(sym evname) str)
-             (cond ,@(decode-clauses acts 'ev evname) (t (result/Err "unknown action"))))
-          `(def ,(funcall p "-step") ((rc mvc.live_core/LiveReqCtx) (st ,st) (ev mvc.live_core/LiveEvent)) -> (result/Result ,st str)
-             (match (,(funcall p "-decode") ev) ((,(sym "result/Err") e) (result/Err e)) ((,(sym "result/Ok") x) (,handle rc st x))))
-          `(def ,(funcall p "-size") ((st ,st)) -> i64 ,(if (null msb) 0 `(,(nth 2 msb) st)))
-          `(def ,(funcall p "-render") ((st ,st)) -> mvc.live_core/LiveTree (,render st))
-          `(def ,(funcall p "-commit") ((svc mvc.app/MvcServices) (ctx mvc.types/MvcCtx) (old ,st) (new ,st)) -> (result/Result ,st str)
-             (!io !actors !try !fs-ro !fs) ,(if (null commit) '(result/Ok new) `(,commit svc ctx old new)))
-          `(def ,(funcall p "-init") ((svc mvc.app/MvcServices) (ctx mvc.types/MvcCtx)) -> (result/Result ,st str) (!io !actors !try !fs-ro !fs) (,init svc ctx))
-          `(def ,(funcall p "-tenant") ((ctx mvc.types/MvcCtx)) -> (? str) ,(if (null tenant) '(mvc.live/live-base-tenant ctx) `(,tenant ctx)))
+          `(def ,(funcall p "-decode") ((,evv mvc.live_core/LiveEvent)) -> (result/Result ,(sym evname) str)
+             (cond ,@(decode-clauses acts evv evname) (t (result/Err "unknown action"))))
+          `(def ,(funcall p "-step") ((,rcv mvc.live_core/LiveReqCtx) (,stv ,st) (,evv mvc.live_core/LiveEvent)) -> (result/Result ,st str)
+             (match (,(funcall p "-decode") ,evv) ((,(sym "result/Err") ,er) (result/Err ,er)) ((,(sym "result/Ok") ,okv) (,handle ,rcv ,stv ,okv))))
+          `(def ,(funcall p "-size") ((,stv ,st)) -> i64 ,(if (null msb) 0 `(,(nth 2 msb) ,stv)))
+          `(def ,(funcall p "-render") ((,stv ,st)) -> mvc.live_core/LiveTree (,render ,stv))
+          `(def ,(funcall p "-commit") ((,svcv mvc.app/MvcServices) (,ctxv mvc.types/MvcCtx) (,oldv ,st) (,newv ,st)) -> (result/Result ,st str)
+             (!io !actors !try !fs-ro !fs) ,(if (null commit) `(result/Ok ,newv) `(,commit ,svcv ,ctxv ,oldv ,newv)))
+          `(def ,(funcall p "-init") ((,svcv mvc.app/MvcServices) (,ctxv mvc.types/MvcCtx)) -> (result/Result ,st str) (!io !actors !try !fs-ro !fs) (,init ,svcv ,ctxv))
+          `(def ,(funcall p "-tenant") ((,ctxv mvc.types/MvcCtx)) -> (? str) ,(if (null tenant) `(mvc.live/live-base-tenant ,ctxv) `(,tenant ,ctxv)))
           `(def ,(funcall p "-spec") () -> (mvc.live/LiveSpec ,st)
              (mvc.live/make-livespec ,mount (,(funcall p "-schema")) ,cap ,rcap ,(funcall p "-size") ,(funcall p "-step") ,(funcall p "-render")))))))
+
+  ;; Error message for the first malformed clause arity/shape in cs, or nil when every clause is well formed.
+  (def- bad-shape (cs)
+    (if (null cs) nil
+      (let* ((c (car cs)) (k (car c)) (n (len c)))
+        (cond
+          ((eq k ':deps)
+           (if (and (= n 2) (pairp (nth 1 c)) (= (len (nth 1 c)) 2) (name-p (car (nth 1 c))) (name-p (nth 1 (nth 1 c))))
+             (bad-shape (cdr cs)) "malformed :deps clause"))
+          ((eq k ':max-state-bytes) (if (= n 3) (bad-shape (cdr cs)) "malformed :max-state-bytes clause"))
+          ((eq k ':guard) (if (>= n 2) (bad-shape (cdr cs)) "malformed :guard clause"))
+          ((eq k ':before) (if (>= n 2) (bad-shape (cdr cs)) "malformed :before clause"))
+          ((eq k ':events) (if (and (>= n 2) (<= (- n 1) 32)) (bad-shape (cdr cs)) "(:events ...) needs 1..32 actions"))
+          (t (if (= n 2) (bad-shape (cdr cs)) (cat "malformed " (str k) " clause")))))))
 
   ;; The live view macro: (deflive Name (:deps (d T)) (:services f) (:registry f) (:before ...)* (:guard g a ...)
   ;; (:state S) (:max-state-bytes N f) (:max-render-bytes N) (:tenant f) (:init f) (:events ...) (:handle f)
   ;; (:commit f) (:render f)), each clause at most once except :before (any other clause is refused); expands to the
   ;; event ADT, schema, decoder, step and NameCtrl (mount, event, render, grant).
   (defmacro deflive (name &rest clauses)
-    (let* ((mount (rt/mvc__live-mount-id (str name))) (deps (arg clauses ':deps nil)) (d (if (null deps) 's (car deps)))
-           (dt (if (null deps) 'mvc.app/MvcServices (nth 1 deps))) (sacc (arg clauses ':services nil)) (racc (arg clauses ':registry nil))
-           (guard (clause clauses ':guard)) (st (arg clauses ':state nil)) (evs (clause clauses ':events)) (evname (cat (str name) "Ev"))
-           (svc (if (null sacc) d `(,sacc ,d))) (reg (if (name-p racc) `(,racc ,d) nil)) (p (lambda (suffix) (sym (cat mount suffix)))))
+    (let* ((mount (rt/mvc__live-mount-id (str name))) (bc (bad-clause clauses nil)) (bs (if bc nil (bad-shape clauses))))
       (cond
-        ((not (and (symbolp name) (lc/live-mount-valid-p mount))) (live-error "name must map to a mount id ^[a-z0-9_]{1,16}$"))
-        ((bad-clause clauses nil) (live-error (cat "unknown or duplicate clause " (bad-clause clauses nil))))
-        ((or (null reg) (not (name-p st)) (null evs)) (live-error "need (:registry f), (:state S) and (:events ...)"))
-        ((and guard (not (and (name-p (nth 1 guard)) (all-names (cdr (cdr guard)))))) (live-error "(:guard g a ...) takes static names"))
-        ((or (not (or (null sacc) (name-p sacc))) (> (len (cdr evs)) 32)) (live-error "bad :services or more than 32 actions"))
+        ((not (and (name-p name) (lc/live-mount-valid-p mount))) (live-error "name must map to a mount id ^[a-z0-9_]{1,16}$"))
+        (bc (live-error (cat "unknown or duplicate clause " bc)))
+        (bs (live-error bs))
         (t
-         (let ((acts (parse-events (cdr evs) nil nil)))
-           `(progn
-              ,@(view-defs name clauses acts mount st evname)
-              (mvc.controller/defcontroller ,(sym (cat (str name) "Ctrl")) ((,d ,dt))
-                ,@(befores clauses nil)
-                ,(action-clause 'mount guard svc reg d mount `(mvc.live/live-mount (,(funcall p "-spec")) ,(funcall p "-commit") ,reg ,svc ctx (,(funcall p "-tenant") ctx) ,(funcall p "-init")))
-                ,(action-clause 'event guard svc reg d mount `(mvc.live/live-event (,(funcall p "-schema")) ,mount ,reg ctx (,(funcall p "-tenant") ctx)))
-                ,(action-clause 'render guard svc reg d mount `(mvc.live/live-render ,mount ,reg ,svc ctx (,(funcall p "-tenant") ctx)))
-                ,(action-clause 'grant guard svc reg d mount `(mvc.live/live-grant ,mount ,reg ctx (,(funcall p "-tenant") ctx))))))))))
+         (let* ((deps (arg clauses ':deps nil)) (d `deps#) (dt (if (null deps) 'mvc.app/MvcServices (nth 1 deps)))
+                (sacc (arg clauses ':services nil)) (racc (arg clauses ':registry nil)) (guard (clause clauses ':guard))
+                (st (arg clauses ':state nil)) (evs (clause clauses ':events)) (evname (cat (str name) "Ev"))
+                (svc (if (null sacc) d `(,sacc ,d))) (reg (if (name-p racc) `(,racc ,d) nil)) (p (lambda (suffix) (sym (cat mount suffix))))
+                (ctxv `ctx#))
+           (cond
+             ((or (null reg) (not (name-p st)) (null evs)) (live-error "need (:registry f), (:state S) and (:events ...)"))
+             ((and guard (not (and (name-p (nth 1 guard)) (all-names (cdr (cdr guard)))))) (live-error "(:guard g a ...) takes static names"))
+             ((not (or (null sacc) (name-p sacc))) (live-error "bad :services"))
+             (t
+              (let ((acts (parse-events (cdr evs) nil nil nil)))
+                `(progn
+                   ,@(view-defs name clauses acts mount st evname)
+                   (mvc.controller/defcontroller ,(sym (cat (str name) "Ctrl")) ((,d ,dt))
+                     ,@(befores clauses nil)
+                     ,(action-clause 'mount guard svc reg d ctxv mount `(mvc.live/live-mount (,(funcall p "-spec")) ,(funcall p "-commit") ,reg ,svc ,ctxv (,(funcall p "-tenant") ,ctxv) ,(funcall p "-init")))
+                     ,(action-clause 'event guard svc reg d ctxv mount `(mvc.live/live-event (,(funcall p "-schema")) ,mount ,reg ,ctxv (,(funcall p "-tenant") ,ctxv)))
+                     ,(action-clause 'render guard svc reg d ctxv mount `(mvc.live/live-render ,mount ,reg ,svc ,ctxv (,(funcall p "-tenant") ,ctxv)))
+                     ,(action-clause 'grant guard svc reg d ctxv mount `(mvc.live/live-grant ,mount ,reg ,ctxv (,(funcall p "-tenant") ,ctxv)))))))))))))
 
   ;; The first unknown or repeated clause of a deflive (only :before repeats) as a string, or nil.
   (def- bad-clause (cs seen)
