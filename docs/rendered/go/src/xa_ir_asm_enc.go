@@ -460,8 +460,10 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 2
 		}
-	default:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 182:
 		return 3
+	default:
+		return xaX64MirUnknownErr(alHead(ins))
 	}
 }
 
@@ -799,8 +801,10 @@ func xaEncInstRawLow(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncBsfRaw(nth(1, ins), nth(2, ins), acc)
 	case 79:
 		return xaEncPfxRexwXrRaw(102, 110, nth(1, ins), nth(2, ins), acc)
-	default:
+	case 61, 62, 63, 64, 65, 66:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
+	default:
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -911,7 +915,7 @@ func xaEncInstRawMid(ins any, vaddr any, lbls any, acc any) any {
 	case 129:
 		return xaEncVexYyyPpRaw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	default:
-		return xaEncUnaryRaw(op, nth(1, ins), acc)
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -1095,7 +1099,7 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 			acc,
 		)
 	default:
-		return xaEncUnaryRaw(op, nth(1, ins), acc)
+		return xaX64MirUnknownErr(op)
 	}
 }
 

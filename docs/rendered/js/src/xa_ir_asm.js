@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 219 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -193,6 +193,14 @@ function xaX64MirW13ReservedP(op) {
 /** Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer. */
 function xaX64MirW13ReservedErr(op) {
   throw new Error(("Unsupported x86-64 MIR opcode (reserved for W13-D): " + al_str(op)));
+}
+
+/**
+ * Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+ * negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+ */
+function xaX64MirUnknownErr(op) {
+  throw new Error(("Unknown x86-64 MIR opcode: " + al_str(op)));
 }
 
 /** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
@@ -5452,9 +5460,22 @@ function xaGasInstLow(op, ins) {
     {
       return xaCat5("  popcnt ", xaRegName(nth(1n, ins)), ", ", xaRegName(nth(2n, ins)), "\n");
     }
-    default:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 37n:
     {
       return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -5665,7 +5686,7 @@ function xaGasInstMid(op, ins) {
     }
     default:
     {
-      return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -6071,9 +6092,13 @@ function xaGasInstHigh(op, ins) {
         }
       }
     }
+    case 182n:
+    {
+      throw new Error("xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object");
+    }
     default:
     {
-      return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
+      return xaX64MirUnknownErr(op);
     }
   }
 }

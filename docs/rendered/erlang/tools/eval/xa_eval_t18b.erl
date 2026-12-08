@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 226 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 227 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xae_t18b_dyn_form_p/1, xae_t18b_eff_atom_p/1, xae_t18b_eff_arg_p/1, xae_t18b_hdr_tp_count/1, xae_t18b_strip_eff_syms/1, xae_t18b_split_eff_args/1, xae_t18b_strip_eff_args/1, xae_t18b_unary_wcon_tp/2, xae_t18b_norm_eff/2, xae_t18b_fmt_eff/1, xae_t18b_eff_var_ok_p/3, xae_t18b_trait_eff_rec/2, xae_t18b_trait_eps/2, xae_t18b_trait_vars/2, xae_t18b_trait_sup_effs/2, xae_t18b_trait_has_eff_p/1, xae_t18b_chk_method_eff/4, xae_t18b_eval_trait/2, xae_t18b_chk_hdr_shorthand/3, xae_t18b_validate_where_cons/5, xae_t18b_impl_needs_p/2, xae_t18b_eval_impl/2, xae_t18b_parse_dyn_spec/1, xae_t18b_try_parse_dyn_spec/1, xae_t18b_validate_dyn_bangs/2, xae_t18b_dyn_has_unique_p/1, xae_t18b_dyn_type_expr_p/3, xae_t18b_alias_refs_dyn/4, xae_t18b_expand_dyn_in/6, xae_t18b_mod_rw_dyn_spec/3, xae_t18b_mod_rw_dyn_type/3, xae_t18b_mod_rw_pack_dyn/4, xae_t18b_chk_object_safe/2, xae_t18b_dyn_slots/2, xae_t18b_dyn_method_slot/4, xae_t18b_chk_dyn_assocs/3, xae_t18b_validate_dyn_type/4, xae_t18b_validate_pack_dyn_expr/4, xae_t18b_norm_dyn/2, xae_t18b_dyn_nom/1, xae_t18b_dyn_unnom/1, xae_t18b_dyn_ok_p/3, xae_t18b_dyn_val_p/1, xae_t18b_disp_dyn/7, xae_t18b_eval_pack_dyn_d/4, xae_t18b_zip_binds/3, xae_t18b_eff_of/4, xae_t18b_audit_top_impl/2, xae_t18b_has_forged_dyn_p/1, xae_t18b_infer_ty/4, xae_t18b_rec_fty/3, xae_t18b_reg_struct_ctor/2, xae_t18b_infer_t15_gctor/4, xae_t18b_audit_program/2, xae_t18b_caps_wspec/4, xae_t18b_param_of_type/3, xae_t18b_caps_wspec_ub/3, xae_t18b_caps_lists_concrete_p/1, xae_t18b_caps_names_p/1, xae_t18b_caps_lists_mask/2, xae_t18b_caps_names_mask/2, xae_t18b_trait_caps_ub/2, xae_t18b_impl_effs_ub/4, xae_t18b_caps_raw_mask/2]).
 
@@ -2223,18 +2223,23 @@ xae_t18b_obj_safe_reason(Tname, Smap, Seen) ->
         true -> nil;
         false -> case maps:is_key(Tname, Seen) of
             true -> nil;
-            false -> Tps = xae_t15_trec_tps(Trec),
-            Ntps = xae_proper_list_len_loop(Tps, 0),
-            case (not (Ntps =:= 1)) of
-                true -> ("it has " ++ al_str(Ntps) ++ " type parameters (dyn needs exactly one)");
-                false ->
-                    Merr = xae_t18b_methods_obj_safe_reason(al_at(Trec, 2), al_car(Tps), Smap),
-                    case (not (Merr =:= nil orelse Merr =:= [])) of
-                        true -> Merr;
-                        false -> xae_t18b_supers_obj_safe_reason(al_at(Trec, 3), Smap, al_put(Seen, Tname, true))
-                    end
+            false -> Own = xae_t18b_own_safe_reason(Trec, Smap),
+            case (not (Own =:= nil orelse Own =:= [])) of
+                true -> Own;
+                false -> xae_t18b_supers_obj_safe_reason(al_at(Trec, 3), Smap, al_put(Seen, Tname, true))
             end
         end
+    end.
+
+%% Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+%% nowhere else), or nil when it passes them.
+% local
+xae_t18b_own_safe_reason(Trec, Smap) ->
+    Tps = xae_t15_trec_tps(Trec),
+    Ntps = xae_proper_list_len_loop(Tps, 0),
+    case (not (Ntps =:= 1)) of
+        true -> ("it has " ++ al_str(Ntps) ++ " type parameters (dyn needs exactly one)");
+        false -> xae_t18b_methods_obj_safe_reason(al_at(Trec, 2), al_car(Tps), Smap)
     end.
 
 %% Checks rules O2 and O3 across every method of a 1-parameter trait, returning the first failure reason or nil.
@@ -2268,16 +2273,29 @@ xae_t18b_methods_obj_safe_reason(Ms, Tp, Smap) ->
             end
     end.
 
-%% Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+%% Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+%% de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 % local
 xae_t18b_supers_obj_safe_reason(Sups, Smap, Seen) ->
     case (not (is_list(Sups) andalso Sups =/= [])) of
         true -> nil;
         false ->
             S = al_car(Sups),
-            case (not al_null(xae_t18b_obj_safe_reason(S, Smap, Seen))) of
-                true -> ("supertrait " ++ S ++ " is not object safe");
-                false -> xae_t18b_supers_obj_safe_reason(al_cdr(Sups), Smap, Seen)
+            Trec = xae_lookup_trait(S, Smap),
+            case maps:is_key(S, Seen) of
+                true -> xae_t18b_supers_obj_safe_reason(al_cdr(Sups), Smap, Seen);
+                false -> case (al_pairp(xae_t18b_trait_eps(S, Smap)) orelse
+                    (al_truthy(Trec) andalso (not al_null(xae_t18b_own_safe_reason(Trec, Smap))))) of
+                    true -> ("supertrait " ++ S ++ " is not object safe");
+                    false -> xae_t18b_supers_obj_safe_reason(
+                        (al_cdr(Sups) ++ case (Trec =:= nil orelse Trec =:= []) of
+                            true -> nil;
+                            false -> al_at(Trec, 3)
+                        end),
+                        Smap,
+                        al_put(Seen, S, true)
+                    )
+                end
             end
     end.
 

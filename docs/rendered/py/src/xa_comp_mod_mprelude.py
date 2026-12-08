@@ -2845,7 +2845,19 @@ def xa_w13_st_be_checks(bad):
             al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([215, 0, 1, 2])), "reserved for W13-D")))
         else cons(sym("mir-reject"), b2)
     )
-    return xa_w13_st_hook_checks(xa_w13_st_layout_checks(b3))
+    b4 = (
+        b3
+        if (al_truthy(xa_w13_st_raises_p((lambda : xa_inst_size([227, 0, 1], 0)), "Unknown x86-64 MIR opcode: 227")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([227, 0, 1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([146, 0, 1], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([-1, 0], 0, {}, None)), "Unknown x86-64 MIR opcode")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([227, 0, 1, 2])), "Unknown x86-64 MIR opcode")) and
+            al_num_eq(xa_inst_size([66, 1], 0), 3) and
+            al_num_eq(xa_enc_chunks_len(xa_enc_inst_raw([66, 1], 0, {}, None), 0), 3) and
+            al_equal(xa_gas_inst([37, 1, 2]), "  imul rcx, rdx\n"))
+        else cons(sym("mir-unknown"), b3)
+    )
+    return xa_w13_st_hook_checks(xa_w13_st_layout_checks(b4))
 
 # Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
 def xa_w13_st_layout_checks(bad):
@@ -3058,8 +3070,8 @@ def xa_w13_st_nils(n, acc):
         return xa_w13_st_nils(al_wrap((n - 1)), cons(None, acc))
 
 # W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-# clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
-# reproduces today's conventions. Returns t or raises with the failing labels.
+# clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+# closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
 # !caps: (!io !try)
 def xa_w13_scaffold_selftest():
     bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None))

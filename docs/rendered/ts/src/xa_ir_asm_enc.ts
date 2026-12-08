@@ -618,9 +618,34 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
         return 2n;
       }
     }
-    default:
+    case 1n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 55n:
+    case 56n:
+    case 57n:
+    case 58n:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
+    case 67n:
+    case 182n:
     {
       return 3n;
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(head(ins));
     }
   }
 }
@@ -1137,9 +1162,18 @@ function xaEncInstRawLow(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     {
       return xaEncPfxRexwXrRaw(102n, 110n, nth(1n, ins), nth(2n, ins), acc);
     }
-    default:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -1351,7 +1385,7 @@ function xaEncInstRawMid(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     default:
     {
-      return xaEncUnaryRaw(op, nth(1n, ins), acc);
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -1703,7 +1737,7 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     }
     default:
     {
-      return xaEncUnaryRaw(op, nth(1n, ins), acc);
+      return xaX64MirUnknownErr(op);
     }
   }
 }
