@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 96 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -458,9 +458,44 @@ func xaA64aeGcmPrologue(acc any, nr any) any {
 	)
 }
 
-// Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9.
+// Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
+// Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
 // local
-func xaA64aeGcmSetup(acc any, nr any) any {
+func xaA64aeGcmJ0(acc any, p any) any {
+	a0 := func() any {
+		__th_1 := acc
+		__th_2 := alCons([]any{alSym("ldr-x"), 2, 15, 8}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-x"), 3, 15, 80}, __th_2)
+		__th_4 := alCons([]any{alSym("cmp-i"), 3, 12}, __th_3)
+		__th_5 := alCons([]any{alSym("bcond"), "ne", alCat(p, "_j0_iv")}, __th_4)
+		__th_6 := alCons([]any{alSym("ldr-x"), 10, 2, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("ldr-w"), 11, 2, 8}, __th_6)
+		__th_8 := alCons([]any{alSym("str-x"), 10, 31, 240}, __th_7)
+		__th_9 := alCons([]any{alSym("str-w"), 11, 31, 248}, __th_8)
+		__th_10 := alCons([]any{alSym("movz"), 12, 256, 1}, __th_9)
+		__th_11 := alCons([]any{alSym("str-w"), 12, 31, 252}, __th_10)
+		__th_12 := alCons([]any{alSym("ldr-q"), 9, 31, 240}, __th_11)
+		__th_13 := alCons([]any{alSym("b"), alCat(p, "_j0_done")}, __th_12)
+		__th_14 := alCons([]any{alSym("lbl"), alCat(p, "_j0_iv")}, __th_13)
+		return alCons([]any{alSym("v-movi0"), 8}, __th_14)
+	}()
+	a1 := func() any {
+		__th_1 := xaA64aeHashBuf(a0, alCat(p, "_iv"), 2, 3)
+		__th_2 := alCons([]any{alSym("str-x"), 31, 31, 240}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-x"), 14, 15, 80}, __th_2)
+		__th_4 := alCons([]any{alSym("ubfm"), 14, 14, 61, 60}, __th_3)
+		__th_5 := alCons([]any{alSym("rev"), 14, 14}, __th_4)
+		__th_6 := alCons([]any{alSym("str-x"), 14, 31, 248}, __th_5)
+		return alCons([]any{alSym("ldr-q"), 0, 31, 240}, __th_6)
+	}()
+	__th_1 := xaA64aeHash1(a1)
+	__th_2 := alCons([]any{alSym("v-rbit"), 9, 8}, __th_1)
+	return alCons([]any{alSym("lbl"), alCat(p, "_j0_done")}, __th_2)
+}
+
+// Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+// local
+func xaA64aeGcmSetup(acc any, nr any, p any) any {
 	a0 := func() any {
 		__th_1 := xaA64aeEnc1(
 			func() any {
@@ -478,18 +513,7 @@ func xaA64aeGcmSetup(acc any, nr any) any {
 	a1 := xaA64aeReduce(xaA64aeMul(a0, 0, 11, true), 12)
 	a2 := xaA64aeReduce(xaA64aeMul(alCons([]any{alSym("v-mov"), 0, 12}, a1), 0, 11, true), 13)
 	a3 := xaA64aeReduce(xaA64aeMul(alCons([]any{alSym("v-mov"), 0, 13}, a2), 0, 11, true), 14)
-	a4 := func() any {
-		__th_1 := a3
-		__th_2 := alCons([]any{alSym("ldr-x"), 2, 15, 8}, __th_1)
-		__th_3 := alCons([]any{alSym("ldr-x"), 10, 2, 0}, __th_2)
-		__th_4 := alCons([]any{alSym("ldr-w"), 11, 2, 8}, __th_3)
-		__th_5 := alCons([]any{alSym("str-x"), 10, 31, 240}, __th_4)
-		__th_6 := alCons([]any{alSym("str-w"), 11, 31, 248}, __th_5)
-		__th_7 := alCons([]any{alSym("movz"), 12, 256, 1}, __th_6)
-		__th_8 := alCons([]any{alSym("str-w"), 12, 31, 252}, __th_7)
-		__th_9 := alCons([]any{alSym("ldr-q"), 9, 31, 240}, __th_8)
-		return alCons([]any{alSym("v-mov"), 0, 9}, __th_9)
-	}()
+	a4 := alCons([]any{alSym("v-mov"), 0, 9}, xaA64aeGcmJ0(a3, p))
 	__th_1 := xaA64aeEnc1(a4, 0, nr)
 	__th_2 := alCons([]any{alSym("str-q"), 0, 31, 256}, __th_1)
 	__th_3 := alCons([]any{alSym("v-rev32"), 9, 9}, __th_2)
@@ -689,7 +713,7 @@ func xaA64aeGcmFinal(acc any, p any) any {
 // Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 // local
 func xaA64aeGcmIr(lbl any, nr any, p any) any {
-	a0 := xaA64aeGcmSetup(xaA64aeGcmPrologue([]any{[]any{alSym("lbl"), lbl}}, nr), nr)
+	a0 := xaA64aeGcmSetup(xaA64aeGcmPrologue([]any{[]any{alSym("lbl"), lbl}}, nr), nr, p)
 	a1 := alCons([]any{alSym("cbz"), 9, alCat(p, "_ctr")}, xaA64aeHashBuf(a0, alCat(p, "_aad"), 3, 4))
 	a2 := func() any {
 		__th_1 := a1
