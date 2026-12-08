@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 177 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 183 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_cw_wname/2, xa_air_w13b_cw_workers/7, xa_air_w13b_mark_worker_sig/2, xa_air_w13b_def_attrs/3, xa_air_w13b_cw_sigs/3, xa_air_w13b_n_nils/2, xa_air_w13b_cw_stub/1, xa_air_w13b_cw_rename_defs/3, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs/2, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2, xa_air_l_dual_fp_cap/1, xa_air_l_dual_t1_cap/1, xa_air_l_dual_demote_t2_tails/3, xa_air_l_dual_demote_t2_loop/4, xa_air_l_dual_has_other_key_p/2, xa_air_l_dual_count_f64/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_conv_atom_p/2, xa_air_int_conv_has_p/2, xa_air_int_a64_p/1, xa_air_int_win64_p/1, xa_air_int_has_simd_p/1, xa_air_int_gpr_arg_count/1, xa_air_int_fp_arg_count/1, xa_air_int_fp_v2_count/1, xa_air_int_arg_entries/6, xa_air_int_arg_entries_v2/9, xa_air_int_ret_entries_ex/7, xa_air_int_ret_entries/5, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_ret_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_mfn_param_reps/3, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_desc_rows/4, xa_air_dual_fnv32/4, xa_air_dual_hex8/3, xa_air_dual_dropped_guards/1, xa_air_dual_attr_wsym/1, xa_air_dual_worker_sym/5, xa_air_dual_abi_desc_records/3, xa_air_dual_abi_desc_extract/2, xa_air_dual_abi_desc/4, xa_air_w13b_mget/2, xa_air_w13b_fn_esc_attr_p/1, xa_air_w13b_esc_ops/3, xa_air_w13b_scan_insts/6, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_blks/6, xa_air_w13b_scan_mod/3, xa_air_w13b_param_only_unbox_p/5, xa_air_w13b_insts_only_unbox_p/5, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ops_has_var_p/2, xa_air_w13b_pick_f64_promos/7, xa_air_w13b_ret_counts/3, xa_air_w13b_ends_with_p/2, xa_air_w13b_worker_kind/1, xa_air_w13b_facts_fix_p/1, xa_air_w13b_i64_op_p/1, xa_air_w13b_proven_i64_set/1, xa_air_w13b_proven_i64_params/2, xa_air_w13b_proven_i64_blks/4, xa_air_w13b_proven_i64_insts/4, xa_air_w13b_ret_lanes_proven_p/2, xa_air_w13b_ret_blks_proven_p/5, xa_air_w13b_ret_ops_proven_p/3, xa_air_w13b_classify_fns/6, xa_air_w13b_rmv_fix/3, xa_air_w13b_rmv_pass/5, xa_air_w13b_rmv_check_edges/4, xa_air_w13b_rewrite_params/4, xa_air_w13b_subst_flat_ops/3, xa_air_w13b_subst_ops/3, xa_air_w13b_promo_name_set/3, xa_air_w13b_collect_unbox_sub/5, xa_air_w13b_collect_unbox_insts/5, xa_air_w13b_put_attr/4, xa_air_w13b_add_flag/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_verify_abi_fns/2, xa_air_w13b_verify_abi_blks/4, xa_air_w13b_verify_abi_insts/4, xa_air_w13b_verify_abi_site/4, xa_air_w13b_unbox_call_args/7, xa_air_w13b_rw_insts/10, xa_air_w13b_vec_to_list/4, xa_air_w13b_rw_blks/11, xa_air_w13b_build_abi_map/4, xa_air_w13b_rw_fns/5, xa_air_w13b_promote_mod/2, xa_air_w13b_audit_sink_fn/1, xa_air_w13b_param_name_set/2, xa_air_w13b_audit_sink_blks/4, xa_air_w13b_audit_sink_insts/4, xa_air_w13b_audit_sink_list/3]).
+-export([xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_cw_wname/2, xa_air_w13b_cw_workers/7, xa_air_w13b_mark_worker_sig/2, xa_air_w13b_def_attrs/3, xa_air_w13b_cw_sigs/3, xa_air_w13b_n_nils/2, xa_air_w13b_cw_stub/1, xa_air_w13b_cw_rename_defs/3, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs_opts/3, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2, xa_air_l_dual_fp_cap/1, xa_air_l_dual_t1_cap/1, xa_air_l_dual_demote_t2_tails/3, xa_air_l_dual_demote_t2_loop/4, xa_air_l_dual_has_other_key_p/2, xa_air_l_dual_count_f64/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_conv_atom_p/2, xa_air_int_conv_has_p/2, xa_air_int_a64_p/1, xa_air_int_win64_p/1, xa_air_int_has_simd_p/1, xa_air_int_gpr_arg_count/1, xa_air_int_fp_arg_count/1, xa_air_int_fp_v2_count/1, xa_air_int_arg_entries/6, xa_air_int_arg_entries_v2/9, xa_air_int_ret_entries_ex/7, xa_air_int_ret_entries/5, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_ret_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_mfn_param_reps/3, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_desc_rows/4, xa_air_dual_fnv32/4, xa_air_dual_hex8/3, xa_air_dual_dropped_guards/1, xa_air_dual_attr_wsym/1, xa_air_dual_worker_sym/5, xa_air_dual_abi_desc_records/3, xa_air_dual_abi_desc_extract/2, xa_air_dual_abi_desc/4, xa_air_w13b_mget/2, xa_air_w13b_fn_esc_attr_p/1, xa_air_w13b_esc_flat_ops/3, xa_air_w13b_esc_ops/3, xa_air_w13b_scan_insts/6, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_blks/6, xa_air_w13b_scan_mod/3, xa_air_w13b_param_only_unbox_p/5, xa_air_w13b_insts_only_unbox_p/5, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ops_has_var_p/2, xa_air_w13b_param_f64_fact_p/1, xa_air_w13b_pick_f64_promos/7, xa_air_w13b_ret_counts/3, xa_air_w13b_ends_with_p/2, xa_air_w13b_worker_kind/1, xa_air_w13b_facts_fix_p/1, xa_air_w13b_i64_op_p/1, xa_air_w13b_proven_i64_set/1, xa_air_w13b_proven_i64_params/2, xa_air_w13b_proven_i64_blks/4, xa_air_w13b_proven_i64_insts/4, xa_air_w13b_ret_lanes_proven_p/2, xa_air_w13b_ret_blks_proven_p/5, xa_air_w13b_ret_ops_proven_p/3, xa_air_w13b_classify_fns/6, xa_air_w13b_rmv_fix/3, xa_air_w13b_rmv_pass/5, xa_air_w13b_rmv_check_edges/4, xa_air_w13b_rewrite_params/4, xa_air_w13b_subst_flat_ops/3, xa_air_w13b_subst_ops/3, xa_air_w13b_promo_name_set/3, xa_air_w13b_collect_unbox_sub/5, xa_air_w13b_collect_unbox_insts/5, xa_air_w13b_put_attr/4, xa_air_w13b_drop_attr/3, xa_air_w13b_drop_flag/3, xa_air_w13b_any_tagged_p/1, xa_air_w13b_add_flag/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_verify_abi_fns/2, xa_air_w13b_verify_abi_blks/4, xa_air_w13b_verify_abi_insts/4, xa_air_w13b_verify_abi_site/4, xa_air_w13b_fresh_unbox/2, xa_air_w13b_unbox_call_args/8, xa_air_w13b_rw_insts/10, xa_air_w13b_vec_to_list/4, xa_air_w13b_rw_blks/11, xa_air_w13b_build_abi_map/4, xa_air_w13b_rw_fns/5, xa_air_w13b_promote_mod/2, xa_air_w13b_audit_sink_fn/1, xa_air_w13b_param_name_set/2, xa_air_w13b_audit_sink_blks/4, xa_air_w13b_audit_sink_insts/4, xa_air_w13b_audit_sink_list/3]).
 
 %% True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
 %% the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
@@ -402,7 +402,7 @@ xa_air_w13b_mark_worker_sig(Sig, Kind) ->
     ].
 
 %% Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
-%% `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+%% `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
 xa_air_w13b_def_attrs(Fname, Fnsigs, Attrs) ->
     Sig = xa_sb_get_val(Fname, Fnsigs),
     case ((is_list(Sig) andalso Sig =/= []) andalso
@@ -535,13 +535,14 @@ xa_air_l_dual_finish(Defs, Sqs, Sr, Dset, FnSigs, Cmod, Tfn) ->
         nil
     ),
     Win64P = xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod)),
-    Cwm = case ((not (Cands0 =:= nil orelse Cands0 =:= [])) andalso al_truthy(xa_air_w13b_mode_on_p(Cmod))) of
+    W13bP = xa_air_w13b_mode_on_p(Cmod),
+    Cwm = case ((not (Cands0 =:= nil orelse Cands0 =:= [])) andalso al_truthy(W13bP)) of
         true -> xa_air_w13b_cw_workers(Defs, Cands0, Esc, Duals, Fs, Win64P, #{});
         false -> #{}
     end,
     Fs1 = case (al_len(Duals) =:= 0) of
         true -> Fs;
-        false -> xa_air_l_dual_sigs(maps:keys(Duals), Fs)
+        false -> xa_air_l_dual_sigs_opts(maps:keys(Duals), Fs, W13bP)
     end,
     Defs1 = case (al_len(Duals) =:= 0) of
         true -> Rdefs;
@@ -613,21 +614,29 @@ xa_air_l_dual_chosen(Ks, Fs, Acc) ->
     end.
 
 %% Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
-%% to the worker `W`, which carries `nm`'s representation.
-xa_air_l_dual_sigs(Ks, Fs) ->
+%% to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+xa_air_l_dual_sigs_opts(Ks, Fs, W13bP) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Fs;
         false ->
             Nm = al_car(Ks),
             Sig = xa_sb_get_val(Nm, Fs),
             W = xa_air_l_dual_wname(Nm),
-            xa_air_l_dual_sigs(
+            xa_air_l_dual_sigs_opts(
                 al_cdr(Ks),
                 xa_sb_put(
                     Nm,
                     [al_nth(0, Sig), al_nth(1, Sig), al_nth(2, Sig), al_nth(3, Sig), al_nth(4, Sig), nil, dual, W],
-                    xa_sb_put(W, xa_air_w13b_mark_worker_sig(Sig, dual), Fs)
-                )
+                    xa_sb_put(
+                        W,
+                        case al_truthy(W13bP) of
+                            true -> xa_air_w13b_mark_worker_sig(Sig, dual);
+                            false -> Sig
+                        end,
+                        Fs
+                    )
+                ),
+                W13bP
             )
     end.
 
@@ -1528,11 +1537,14 @@ xa_air_l_dual_push_last(Forms, Stk) ->
         false -> Stk
     end.
 
-%% Raw `f64` parameter budget for dual-entry analysis: 6 on Win64 (unchanged), 32 (Tier 1 + Tier 2) elsewhere.
+%% Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
 xa_air_l_dual_fp_cap(Cmod) ->
     case al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod))) of
         true -> 6;
-        false -> 32
+        false -> case al_truthy(xa_air_w13b_mode_on_p(Cmod)) of
+            true -> 32;
+            false -> 8
+        end
     end.
 
 %% Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
@@ -2322,13 +2334,13 @@ xa_air_w13b_fn_esc_attr_p(Fn) ->
             end
     end.
 
-%% Record any symbol operands referencing module functions in `ops` into the escape map `esc` (skipping callee pos 0).
-xa_air_w13b_esc_ops(Ops, Fm, Esc) ->
+%% Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
+xa_air_w13b_esc_flat_ops(Ops, Fm, Esc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Esc;
         false ->
             Op = al_car(Ops),
-            xa_air_w13b_esc_ops(
+            xa_air_w13b_esc_flat_ops(
                 al_cdr(Ops),
                 Fm,
                 case ((xa_air_v_op_tag(Op) =:= 'imm-sym') andalso maps:is_key(al_str(xa_air_v_op_arg1(Op)), Fm)) of
@@ -2336,6 +2348,29 @@ xa_air_w13b_esc_ops(Ops, Fm, Esc) ->
                     false -> Esc
                 end
             )
+    end.
+
+%% Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
+xa_air_w13b_esc_ops(Ops, Fm, Esc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Esc;
+        false ->
+            Op = al_car(Ops),
+            Tag = xa_air_v_op_tag(Op),
+            case ((Tag =:= 'imm-sym') andalso maps:is_key(al_str(xa_air_v_op_arg1(Op)), Fm)) of
+                true -> xa_air_w13b_esc_ops(al_cdr(Ops), Fm, al_put(Esc, al_str(xa_air_v_op_arg1(Op)), true));
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> xa_air_w13b_esc_ops(al_cdr(Ops), Fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(Op), Fm, Esc));
+                    false -> case ((Tag =:= 'sw-arm') andalso (xa_air_v_op_tag(xa_air_v_op_arg2(Op)) =:= 'blk-ref')) of
+                        true -> xa_air_w13b_esc_ops(
+                            al_cdr(Ops),
+                            Fm,
+                            xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(xa_air_v_op_arg2(Op)), Fm, Esc)
+                        );
+                        false -> xa_air_w13b_esc_ops(al_cdr(Ops), Fm, Esc)
+                    end
+                end
+            end
     end.
 
 %% Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
@@ -2463,7 +2498,7 @@ xa_air_w13b_scan_blks(Blks, B, Nb, Fname, Fm, St) ->
             HasCatch = case xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler") of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    (Top =:= "h.catch.enter")
+                    ((Top =:= "h.catch.enter") orelse (Top =:= "h.catch-ret"))
             end,
             Bad1 = case al_truthy(HasCatch) of
                 true -> al_put(BadMv, Fname, true);
@@ -2542,7 +2577,7 @@ xa_air_w13b_flat_ops_has_var_p(Ops, Vname) ->
         end
     end.
 
-%% True when any operand (or block-ref arg list) in `ops` references SSA variable `vname`.
+%% True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
 xa_air_w13b_ops_has_var_p(Ops, Vname) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> nil;
@@ -2551,12 +2586,23 @@ xa_air_w13b_ops_has_var_p(Ops, Vname) ->
             Tag = xa_air_v_op_tag(Op),
             case ((Tag =:= var) andalso (xa_air_v_op_arg1(Op) =:= Vname)) of
                 true -> true;
-                false -> case ((Tag =:= bref) andalso al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(Op), Vname))) of
+                false -> case ((Tag =:= 'blk-ref') andalso
+                    al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(Op), Vname))) of
                     true -> true;
-                    false -> xa_air_w13b_ops_has_var_p(al_cdr(Ops), Vname)
+                    false -> case ((Tag =:= 'sw-arm') andalso
+                        (xa_air_v_op_tag(xa_air_v_op_arg2(Op)) =:= 'blk-ref') andalso
+                        al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(xa_air_v_op_arg2(Op)), Vname))) of
+                        true -> true;
+                        false -> xa_air_w13b_ops_has_var_p(al_cdr(Ops), Vname)
+                    end
                 end
             end
     end.
+
+%% True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+xa_air_w13b_param_f64_fact_p(P) ->
+    Kf = xa_air_v_get_fact(xa_air_v_param_facts(P), "kind"),
+    ((is_list(Kf) andalso Kf =/= []) andalso (al_str(al_cdr(Kf)) =:= "f64")).
 
 %% Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
 %% `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
@@ -2567,7 +2613,9 @@ xa_air_w13b_pick_f64_promos(Params, Idx, Blks, Nb, Budget, Acc, Cnt) ->
             P = al_car(Params),
             Pnm = xa_air_v_param_name(P),
             Pty = al_str(xa_air_v_param_type(P)),
-            case ((Pty =:= "val") andalso al_truthy(xa_air_w13b_param_only_unbox_p(Blks, 0, Nb, Pnm, nil))) of
+            case ((Pty =:= "val") andalso
+                al_truthy(xa_air_w13b_param_f64_fact_p(P)) andalso
+                al_truthy(xa_air_w13b_param_only_unbox_p(Blks, 0, Nb, Pnm, nil))) of
                 true ->
                     xa_air_w13b_pick_f64_promos(
                         al_cdr(Params),
@@ -2609,26 +2657,40 @@ xa_air_w13b_ends_with_p(Nm, Sfx) ->
         false -> nil
     end.
 
-%% Closed-world worker kind of `fn`: requires the internal `"closed-world"` attribute (set ONLY by
-%% `xa-air-w13b-cw-sigs` / `xa-air-l-dual-sigs`, never by user function names), then classifies `'rmv6`/`'rmv`/`'cwv2`/`'dual`.
+%% Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+%% `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
 xa_air_w13b_worker_kind(Fn) ->
-    case (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "closed-world"))) of
-        true -> nil;
-        false ->
-            Nm = xa_air_fn_name(Fn),
-            case al_truthy(xa_air_w13b_ends_with_p(Nm, "_rmv6")) of
-                true -> rmv6;
-                false -> case al_truthy(xa_air_w13b_ends_with_p(Nm, "_rmv")) of
-                    true -> rmv;
-                    false -> case al_truthy(xa_air_w13b_ends_with_p(Nm, "_cwv2")) of
-                        true -> cwv2;
-                        false -> case al_truthy(xa_air_w13b_ends_with_p(Nm, "_f64")) of
-                            true -> dual;
-                            false -> rmv
-                        end
+    Attrs = xa_air_fn_attrs(Fn),
+    Ioa = xa_air_v_get_attr(Attrs, "ipa-owner"),
+    Io = case ((is_list(Ioa) andalso Ioa =/= []) andalso is_list(al_cdr(Ioa))) of
+        true -> al_cdr(Ioa);
+        false -> nil
+    end,
+    case al_truthy(xa_air_v_has_attr_p(Attrs, "closed-world")) of
+        true -> Nm = xa_air_fn_name(Fn),
+        case al_truthy(xa_air_w13b_ends_with_p(Nm, "_rmv6")) of
+            true -> rmv6;
+            false -> case al_truthy(xa_air_w13b_ends_with_p(Nm, "_rmv")) of
+                true -> rmv;
+                false -> case al_truthy(xa_air_w13b_ends_with_p(Nm, "_cwv2")) of
+                    true -> cwv2;
+                    false -> case al_truthy(xa_air_w13b_ends_with_p(Nm, "_f64")) of
+                        true -> dual;
+                        false -> rmv
                     end
                 end
             end
+        end;
+        false -> case is_list(Io) of
+            true -> case al_truthy(xa_air_w13b_ends_with_p(Io, "_rmv6")) of
+                true -> rmv6;
+                false -> case al_truthy(xa_air_w13b_ends_with_p(Io, "_rmv")) of
+                    true -> rmv;
+                    false -> ipa
+                end
+            end;
+            false -> nil
+        end
     end.
 
 %% True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof.
@@ -2781,7 +2843,7 @@ xa_air_w13b_classify_fns(Funcs, Esc, Nstail, BadMv, V2m, Rmvm) ->
                 true -> nil;
                 false -> case (Nf64 > 8) of
                     true -> true;
-                    false -> case (Nf64 =:= 8) of
+                    false -> case ((Nf64 =:= 8) andalso (not (Wk =:= ipa))) of
                         true -> Blks = xa_air_fn_blocks(Fn),
                         Cap = case maps:is_key(Nm, Nstail) of
                             true -> 15;
@@ -2939,7 +3001,7 @@ xa_air_w13b_subst_flat_ops(Ops, Sub, Acc) ->
             )
     end.
 
-%% Substitute SSA var names in operand list `ops` (including `bref` arg lists) using string map `sub`.
+%% Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
 xa_air_w13b_subst_ops(Ops, Sub, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
@@ -2952,13 +3014,25 @@ xa_air_w13b_subst_ops(Ops, Sub, Acc) ->
                     Sub,
                     al_cons([var, maps:get(xa_air_v_op_arg1(Op), Sub, nil)], Acc)
                 );
-                false -> case (Tag =:= bref) of
+                false -> case (Tag =:= 'blk-ref') of
                     true -> xa_air_w13b_subst_ops(
                         al_cdr(Ops),
                         Sub,
-                        al_cons([bref, xa_air_v_op_arg1(Op), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(Op), Sub, nil)], Acc)
+                        al_cons(['blk-ref', xa_air_v_op_arg1(Op), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(Op), Sub, nil)], Acc)
                     );
-                    false -> xa_air_w13b_subst_ops(al_cdr(Ops), Sub, al_cons(Op, Acc))
+                    false -> case ((Tag =:= 'sw-arm') andalso (xa_air_v_op_tag(xa_air_v_op_arg2(Op)) =:= 'blk-ref')) of
+                        true -> Br = xa_air_v_op_arg2(Op),
+                        xa_air_w13b_subst_ops(
+                            al_cdr(Ops),
+                            Sub,
+                            al_cons([
+                                'sw-arm',
+                                xa_air_v_op_arg1(Op),
+                                ['blk-ref', xa_air_v_op_arg1(Br), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(Br), Sub, nil)]
+                            ], Acc)
+                        );
+                        false -> xa_air_w13b_subst_ops(al_cdr(Ops), Sub, al_cons(Op, Acc))
+                    end
                 end
             end
     end.
@@ -3018,6 +3092,43 @@ xa_air_w13b_put_attr(Attrs, K, V, Acc) ->
         false -> case (al_pairp(al_car(Attrs)) andalso (al_str(al_car(al_car(Attrs))) =:= K)) of
             true -> xa_append_fast(lists:reverse(Acc), al_cons([K, V], al_cdr(Attrs)));
             false -> xa_air_w13b_put_attr(al_cdr(Attrs), K, V, al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% Drop any attribute `(k ...)` from attribute list `attrs`.
+xa_air_w13b_drop_attr(Attrs, K, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Attrs)) andalso (al_str(al_car(al_car(Attrs))) =:= K)) of
+            true -> xa_air_w13b_drop_attr(al_cdr(Attrs), K, Acc);
+            false -> xa_air_w13b_drop_attr(al_cdr(Attrs), K, al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% Drop bare symbol/string flag `flag` from function attributes `attrs`.
+xa_air_w13b_drop_flag(Attrs, Flag, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((not al_pairp(al_car(Attrs))) andalso (al_str(al_car(Attrs)) =:= Flag)) of
+            true -> xa_air_w13b_drop_flag(al_cdr(Attrs), Flag, Acc);
+            false -> xa_air_w13b_drop_flag(al_cdr(Attrs), Flag, al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+xa_air_w13b_any_tagged_p(Funcs) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Attrs = xa_air_fn_attrs(al_car(Funcs)),
+            case xa_air_v_has_attr_p(Attrs, "raw-f64-v2") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_v_has_attr_p(Attrs, "raw-mv")
+            end
+        end) of
+            true -> true;
+            false -> xa_air_w13b_any_tagged_p(al_cdr(Funcs))
         end
     end.
 
@@ -3131,27 +3242,59 @@ xa_air_w13b_verify_abi_site(Site, Args, Dsts, Fm) ->
             end
     end.
 
+%% Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+xa_air_w13b_fresh_unbox(Vt, Uid) ->
+    Nm = ("__w13b_u_" ++ al_str(Uid)),
+    case ((not (Vt =:= nil orelse Vt =:= [])) andalso maps:is_key(Nm, Vt)) of
+        true -> xa_air_w13b_fresh_unbox(Vt, al_wrap((Uid + 1)));
+        false -> al_cons(Nm, al_wrap((Uid + 1)))
+    end.
+
 %% Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
-xa_air_w13b_unbox_call_args(Cargs, Idx, Pm, Vt, Uid, Pre, Acc) ->
+%% Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+xa_air_w13b_unbox_call_args(Cargs, Idx, Pm, Pset, Vt, Uid, Pre, Acc) ->
     case (Cargs =:= nil orelse Cargs =:= []) of
         true -> [Pre, lists:reverse(Acc), Uid];
         false ->
             Arg = al_car(Cargs),
             case (not maps:is_key(Idx, Pm)) of
-                true -> xa_air_w13b_unbox_call_args(al_cdr(Cargs), al_wrap((Idx + 1)), Pm, Vt, Uid, Pre, al_cons(Arg, Acc));
+                true ->
+                    xa_air_w13b_unbox_call_args(
+                        al_cdr(Cargs),
+                        al_wrap((Idx + 1)),
+                        Pm,
+                        Pset,
+                        Vt,
+                        Uid,
+                        Pre,
+                        al_cons(Arg, Acc)
+                    );
                 false ->
-                    Aty = xa_air_v_op_type(Arg, Vt),
-                    case (al_str(Aty) =:= "f64") of
-                        true -> xa_air_w13b_unbox_call_args(al_cdr(Cargs), al_wrap((Idx + 1)), Pm, Vt, Uid, Pre, al_cons(Arg, Acc));
+                    AlreadyF64 = ((al_str(xa_air_v_op_type(Arg, Vt)) =:= "f64") orelse
+                        ((xa_air_v_op_tag(Arg) =:= var) andalso maps:is_key(xa_air_v_op_arg1(Arg), Pset))),
+                    case al_truthy(AlreadyF64) of
+                        true ->
+                            xa_air_w13b_unbox_call_args(
+                                al_cdr(Cargs),
+                                al_wrap((Idx + 1)),
+                                Pm,
+                                Pset,
+                                Vt,
+                                Uid,
+                                Pre,
+                                al_cons(Arg, Acc)
+                            );
                         false ->
-                            Unm = ("__w13b_u_" ++ al_str(Uid)),
+                            Fr = xa_air_w13b_fresh_unbox(Vt, Uid),
+                            Unm = al_car(Fr),
                             Uins = xa_air_mk_inst([[Unm, "f64"]], "h.f64.unbox", [Arg], nil, nil, nil),
                             xa_air_w13b_unbox_call_args(
                                 al_cdr(Cargs),
                                 al_wrap((Idx + 1)),
                                 Pm,
+                                Pset,
                                 Vt,
-                                al_wrap((Uid + 1)),
+                                al_cdr(Fr),
                                 al_cons(Uins, Pre),
                                 al_cons([var, Unm], Acc)
                             )
@@ -3160,7 +3303,7 @@ xa_air_w13b_unbox_call_args(Cargs, Idx, Pm, Vt, Uid, Pre, Acc) ->
     end.
 
 %% Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
-%% attach `(attr abi ...)` to direct calls targeting `abi-map` callees.
+%% attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
 xa_air_w13b_rw_insts(Insts, I, N, Pset, Sub, PromoM, AbiM, Vt, Uid, Acc) ->
     case (I >= N) of
         true -> al_cons(xa_air_list_to_vec(lists:reverse(Acc)), Uid);
@@ -3195,7 +3338,7 @@ xa_air_w13b_rw_insts(Insts, I, N, Pset, Sub, PromoM, AbiM, Vt, Uid, Acc) ->
                         false -> xa_air_w13b_mget(AbiM, Cname)
                     end,
                     Ur = case ((not (Pm =:= nil orelse Pm =:= [])) andalso (not (Pm =:= true))) of
-                        true -> xa_air_w13b_unbox_call_args(al_cdr(Args1), 0, Pm, Vt, Uid, nil, nil);
+                        true -> xa_air_w13b_unbox_call_args(al_cdr(Args1), 0, Pm, Pset, Vt, Uid, nil, nil);
                         false ->
                             [
                                 nil,
@@ -3210,9 +3353,13 @@ xa_air_w13b_rw_insts(Insts, I, N, Pset, Sub, PromoM, AbiM, Vt, Uid, Acc) ->
                         true -> al_cons(al_car(Args1), al_nth(1, Ur));
                         false -> Args1
                     end,
-                    Attrs1 = case (Abiv =:= nil orelse Abiv =:= []) of
-                        true -> xa_air_inst_attrs(Ins);
-                        false -> xa_air_w13b_put_attr(xa_air_inst_attrs(Ins), "abi", Abiv, nil)
+                    Attrs0 = xa_air_inst_attrs(Ins),
+                    Attrs1 = case (not (Abiv =:= nil orelse Abiv =:= [])) of
+                        true -> xa_air_w13b_put_attr(Attrs0, "abi", Abiv, nil);
+                        false -> case (al_truthy(IsCall) andalso (not al_null(xa_air_v_get_attr(Attrs0, "abi")))) of
+                            true -> xa_air_w13b_drop_attr(Attrs0, "abi", nil);
+                            false -> Attrs0
+                        end
                     end,
                     Nins = xa_air_mk_inst(
                         Dsts,
@@ -3283,7 +3430,7 @@ xa_air_w13b_rw_blks(Blks, B, Nb, Pset, Sub, PmSelf, PromoM, AbiM, Vt, Uid, Acc) 
                 false -> xa_air_w13b_mget(AbiM, Cname)
             end,
             Ur = case ((not (Pm =:= nil orelse Pm =:= [])) andalso (not (Pm =:= true))) of
-                true -> xa_air_w13b_unbox_call_args(al_cdr(Targs1), 0, Pm, Vt, al_cdr(Ir), nil, nil);
+                true -> xa_air_w13b_unbox_call_args(al_cdr(Targs1), 0, Pm, Pset, Vt, al_cdr(Ir), nil, nil);
                 false ->
                     [
                         nil,
@@ -3298,9 +3445,13 @@ xa_air_w13b_rw_blks(Blks, B, Nb, Pset, Sub, PmSelf, PromoM, AbiM, Vt, Uid, Acc) 
                 true -> al_cons(al_car(Targs1), al_nth(1, Ur));
                 false -> Targs1
             end,
-            Tattrs1 = case (Abiv =:= nil orelse Abiv =:= []) of
-                true -> xa_air_term_attrs(Tm);
-                false -> xa_air_w13b_put_attr(xa_air_term_attrs(Tm), "abi", Abiv, nil)
+            Tattrs0 = xa_air_term_attrs(Tm),
+            Tattrs1 = case (not (Abiv =:= nil orelse Abiv =:= [])) of
+                true -> xa_air_w13b_put_attr(Tattrs0, "abi", Abiv, nil);
+                false -> case (al_truthy(IsTc) andalso (not al_null(xa_air_v_get_attr(Tattrs0, "abi")))) of
+                    true -> xa_air_w13b_drop_attr(Tattrs0, "abi", nil);
+                    false -> Tattrs0
+                end
             end,
             Ntm = xa_air_mk_term(xa_air_term_op(Tm), Targs2, xa_air_term_src(Tm), Tattrs1),
             Ninsts = case al_null(al_nth(0, Ur)) of
@@ -3384,13 +3535,19 @@ xa_air_w13b_rw_fns(Funcs, V2m, Rmvm, AbiM, Acc) ->
                 false -> xa_air_fn_params(Fn)
             end,
             A0 = xa_air_fn_attrs(Fn),
-            A1 = case (V2e =:= nil orelse V2e =:= []) of
-                true -> A0;
-                false -> xa_air_w13b_add_flag(A0, "raw-f64-v2")
+            A1 = case (not (V2e =:= nil orelse V2e =:= [])) of
+                true -> xa_air_w13b_add_flag(A0, "raw-f64-v2");
+                false -> case al_truthy(xa_air_v_has_attr_p(A0, "raw-f64-v2")) of
+                    true -> xa_air_w13b_drop_flag(A0, "raw-f64-v2", nil);
+                    false -> A0
+                end
             end,
-            A2 = case (Rmve =:= nil orelse Rmve =:= []) of
-                true -> A1;
-                false -> xa_air_w13b_add_flag(xa_air_w13b_add_flag(A1, "closed-world"), "raw-mv")
+            A2 = case (not (Rmve =:= nil orelse Rmve =:= [])) of
+                true -> xa_air_w13b_add_flag(xa_air_w13b_add_flag(A1, "closed-world"), "raw-mv");
+                false -> case al_truthy(xa_air_v_has_attr_p(A1, "raw-mv")) of
+                    true -> xa_air_w13b_drop_flag(A1, "raw-mv", nil);
+                    false -> A1
+                end
             end,
             Fn1 = xa_air_mk_fn(
                 Nm,
@@ -3419,7 +3576,9 @@ xa_air_w13b_promote_mod(Funcs, DataKinds) ->
             Cl = xa_air_w13b_classify_fns(Funcs, al_nth(0, Sc), al_nth(1, Sc), al_nth(3, Sc), #{}, #{}),
             V2m = al_car(Cl),
             Rmvm = xa_air_w13b_rmv_fix(al_cdr(Cl), al_nth(2, Sc), al_wrap((al_len(al_cdr(Cl)) + 2))),
-            case ((al_len(V2m) =:= 0) andalso (al_len(Rmvm) =:= 0)) of
+            case ((al_len(V2m) =:= 0) andalso
+                (al_len(Rmvm) =:= 0) andalso
+                (not al_truthy(xa_air_w13b_any_tagged_p(Funcs)))) of
                 true -> Funcs;
                 false ->
                     AbiM = xa_air_w13b_build_abi_map(Funcs, V2m, Rmvm, #{}),

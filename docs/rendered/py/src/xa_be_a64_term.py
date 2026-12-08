@@ -1991,9 +1991,7 @@ def xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr):
             __th_2 = xa_be_a64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, __th_1)
             __th_3 = xa_be_a64_emit_imm64(0, argc, __th_2)
             __th_4 = xa_be_a64_emit_argv_ptr(1, argc, fr, __th_3)
-            __th_5 = xa_be_a64_emit([sym("bl"), "rt_b_error"], __th_4)
-            __th_6 = xa_be_a64_scrub_stage_slots(argc, fr, __th_5)
-            return xa_be_a64_emit_mv_fwd_epilogue(fr, __th_6)
+            return xa_be_a64_emit_trap_call("rt_b_error", fr, __th_4)
         elif (al_equal(kind, "i64") and pairp(tail(args))):
             __th_1 = st
             __th_2 = xa_be_a64_load_op_gpr(nth(1, args), 0, loc_map, vmap, fr, None, data_map, __th_1)
