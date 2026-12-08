@@ -186,10 +186,34 @@ static UIFontWeight weight(int32_t w) {
 @implementation AMUIKitDismissControl
 @end
 
+@interface AMUIKitViewController (AMAnimTick)
+- (void)onAnimDisplayLink:(CADisplayLink *)link;
+@end
+
+@interface AMUIKitDisplayLinkProxy : NSObject
+@property(nonatomic, weak) AMUIKitViewController *target;
+@end
+@implementation AMUIKitDisplayLinkProxy
+- (void)onTick:(CADisplayLink *)link {
+  AMUIKitViewController *vc = self.target;
+  if (vc) {
+    [vc onAnimDisplayLink:link];
+  } else {
+    [link invalidate];
+  }
+}
+@end
+
 @interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate> {
 @package
   AMUIKitNodeMap _nodes;
+  AmAnimEngine _animEngine;
+  AmAnimHandle _animSlotHandles[AM_ANIM_MAX_SLOTS];
+  AmHeroRect _animHeroFrom[AM_ANIM_MAX_SLOTS];
+  AmHeroRect _animHeroTo[AM_ANIM_MAX_SLOTS];
+  CFTimeInterval _animLastTs;
 }
+@property(nonatomic, strong) CADisplayLink *animDisplayLink;
 @property(nonatomic) AmIosHost *alienHost;
 @property(nonatomic) uint32_t uiProfile;
 @property(nonatomic, strong) UIView *rootNodeView;
@@ -2679,7 +2703,159 @@ AMUIKitOps am_uikit_host_ops(void) {
     [self dispatchCommittedEffects];
   }
 }
+- (void)ensureAnimDisplayLink {
+  if (_animDisplayLink != nil) return;
+  AMUIKitDisplayLinkProxy *proxy = [[AMUIKitDisplayLinkProxy alloc] init];
+  proxy.target = self;
+  CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onTick:)];
+  if (@available(iOS 15.0, *)) {
+    dl.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+  }
+  _animLastTs = 0.0;
+  _animDisplayLink = dl;
+  [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (void)stopAnimDisplayLink {
+  if (_animDisplayLink != nil) {
+    [_animDisplayLink invalidate];
+    _animDisplayLink = nil;
+    _animLastTs = 0.0;
+  }
+}
+- (void)onAnimDisplayLink:(CADisplayLink *)link {
+  CFTimeInterval ts = link.timestamp;
+  uint32_t dtUs = 8333U;
+  if (_animLastTs > 0.0 && ts > _animLastTs) {
+    double d = (ts - _animLastTs) * 1e6;
+    if (d < 1000.0) d = 1000.0;
+    if (d > 33333.0) d = 33333.0;
+    dtUs = (uint32_t)d;
+  }
+  _animLastTs = ts;
+  AmAnimOut outs[AM_ANIM_MAX_SLOTS];
+  uint32_t n = am_anim_tick(&_animEngine, dtUs, outs, AM_ANIM_MAX_SLOTS);
+  if (n > 0U) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (uint32_t i = 0U; i < n; ++i) {
+      AMUIKitNode *node = node_map_get(&_nodes, outs[i].node_id);
+      if (!node || !node.view) continue;
+      UIView *v = node.view;
+      switch (outs[i].prop_kind) {
+        case AM_ANIM_PROP_OPACITY_Q8: {
+          CGFloat a = (CGFloat)outs[i].value / 256.0;
+          if (a < 0.0) a = 0.0;
+          if (a > 1.0) a = 1.0;
+          v.alpha = a;
+          break;
+        }
+        case AM_ANIM_PROP_RADIUS_Q4:
+          v.layer.cornerRadius = (CGFloat)outs[i].value / 16.0;
+          break;
+        case AM_ANIM_PROP_SCALE_Q8:
+          node.scaleQ8 = outs[i].value;
+          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
+          break;
+        case AM_ANIM_PROP_TRANSLATE_X_Q4:
+          node.translateXQ4 = outs[i].value;
+          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
+          break;
+        case AM_ANIM_PROP_TRANSLATE_Y_Q4:
+          node.translateYQ4 = outs[i].value;
+          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
+          break;
+        case AM_ANIM_PROP_ROTATE_Q4:
+          node.rotateQ4 = outs[i].value;
+          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
+          break;
+        case AM_ANIM_PROP_HERO_PROGRESS_Q8: {
+          uint8_t si = outs[i].slot_index;
+          if (si < AM_ANIM_MAX_SLOTS) {
+            AmHeroRect hr;
+            /* Mid-flight: am_anim_hero_get_rect populates hr and returns true.
+             * Settled tick: am_anim_tick already retired the slot, so fallback
+             * evaluates the final progress (p = 1.0) from saved endpoints. */
+            BOOL midFlight = am_anim_hero_get_rect(&_animEngine, _animSlotHandles[si], &hr);
+            if (!midFlight) {
+              double p = (double)outs[i].value / 256.0;
+              AmHeroRect f = _animHeroFrom[si];
+              AmHeroRect t = _animHeroTo[si];
+              hr.x = (float)((double)f.x + ((double)t.x - (double)f.x) * p);
+              hr.y = (float)((double)f.y + ((double)t.y - (double)f.y) * p);
+              hr.w = (float)((double)f.w + ((double)t.w - (double)f.w) * p);
+              hr.h = (float)((double)f.h + ((double)t.h - (double)f.h) * p);
+              hr.radius = (float)((double)f.radius + ((double)t.radius - (double)f.radius) * p);
+              hr.opacity = (float)((double)f.opacity + ((double)t.opacity - (double)f.opacity) * p);
+            }
+            v.frame = CGRectMake(hr.x, hr.y, hr.w, hr.h);
+            v.layer.cornerRadius = hr.radius;
+            v.alpha = MAX(0.0, MIN(1.0, (CGFloat)hr.opacity));
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      if (outs[i].settled && outs[i].slot_index < AM_ANIM_MAX_SLOTS) {
+        _animSlotHandles[outs[i].slot_index] = AM_ANIM_INVALID_HANDLE;
+      }
+    }
+    [CATransaction commit];
+  }
+  if (am_anim_active_count(&_animEngine) == 0U) {
+    [self stopAnimDisplayLink];
+  }
+}
+- (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId
+                            propKind:(uint8_t)propKind
+                         valueFormat:(uint8_t)valueFormat
+                                from:(double)pos
+                            velocity:(double)vel
+                                  to:(double)target
+                           stiffness:(double)stiffness
+                             damping:(double)damping {
+  if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
+  AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
+  AmAnimHandle h = am_anim_spring_start(&_animEngine, nodeId, propKind, valueFormat, pos, vel, target, cfg);
+  if (am_anim_handle_valid(h)) {
+    _animSlotHandles[h.slot] = h;
+    [self ensureAnimDisplayLink];
+  }
+  return h;
+}
+- (AmAnimHandle)startHeroForNodeId:(uint32_t)nodeId
+                              from:(AmHeroRect)fromRect
+                                to:(AmHeroRect)toRect
+                         stiffness:(double)stiffness
+                           damping:(double)damping {
+  if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
+  AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_HERO_POS_EPS, AM_ANIM_HERO_VEL_EPS};
+  AmAnimHandle h = am_anim_hero_start(&_animEngine, nodeId, fromRect, toRect, 0.0, 0.0, 1.0, cfg);
+  if (am_anim_handle_valid(h)) {
+    _animSlotHandles[h.slot] = h;
+    _animHeroFrom[h.slot] = fromRect;
+    _animHeroTo[h.slot] = toRect;
+    [self ensureAnimDisplayLink];
+  }
+  return h;
+}
+- (BOOL)retargetSpring:(AmAnimHandle)handle to:(double)newTarget {
+  return am_anim_spring_retarget(&_animEngine, handle, newTarget) ? YES : NO;
+}
+- (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
+  if (am_anim_handle_valid(handle)) {
+    _animSlotHandles[handle.slot] = AM_ANIM_INVALID_HANDLE;
+  }
+  (void)am_anim_cancel(&_animEngine, handle);
+  if (am_anim_active_count(&_animEngine) == 0U) {
+    [self stopAnimDisplayLink];
+  }
+}
+- (uint32_t)activePhysicsAnimations {
+  return am_anim_active_count(&_animEngine);
+}
 - (void)dealloc {
+  [self stopAnimDisplayLink];
   [NSNotificationCenter.defaultCenter removeObserver:self];
   [_imageSession invalidateAndCancel];
   if (_alienHost)

@@ -1672,6 +1672,57 @@ public final class AlienTouchHost implements AutoCloseable {
         closeNow();
     }
 
+    public interface PhysicsFrameListener {
+        void onPhysicsValue(int nodeId, int propKind, int valueFormat, boolean settled, int value);
+    }
+
+    private final int[] animTickScratch = new int[256];
+
+    public long startSpringAnimation(int nodeId, int propKind, int valueFormat,
+                                     double pos, double vel, double target,
+                                     double stiffness, double damping) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimStartSpring(handle, nodeId, propKind, valueFormat,
+                pos, vel, target, stiffness, damping);
+    }
+
+    public boolean retargetSpringAnimation(long animHandle, double newTarget) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimRetargetSpring(handle, animHandle, newTarget);
+    }
+
+    public boolean cancelPhysicsAnimation(long animHandle) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimCancel(handle, animHandle);
+    }
+
+    public int activePhysicsAnimations() {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimActiveCount(handle);
+    }
+
+    public int tickPhysics(int dtUs, PhysicsFrameListener listener) {
+        checkOwnerAndOpen();
+        int n = AlienJniBridge.nativeAnimTick(handle, dtUs, animTickScratch);
+        if (listener != null) {
+            for (int i = 0; i < n; i++) {
+                int base = i * 4;
+                int flags = animTickScratch[base + 2];
+                listener.onPhysicsValue(
+                        animTickScratch[base],
+                        animTickScratch[base + 1],
+                        flags & 0xFF,
+                        ((flags >>> 8) & 1) != 0,
+                        animTickScratch[base + 3]);
+            }
+        }
+        return n;
+    }
+
+    public static int computeSheetAnchor(int detent, int viewport, int keyboard, int peek, int top) {
+        return AlienJniBridge.nativeSheetAnchor(detent, viewport, keyboard, peek, top);
+    }
+
     public boolean isClosed() {
         return closed;
     }
