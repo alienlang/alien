@@ -284,7 +284,8 @@
 
 ;; Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
 ;; in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
-;; same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+;; same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written on EVERY path since the
+;; save or the last reload from its slot (`dirty == 1, partial == 0`; the caller-bits flag unions at joins).
 (def- xav-amir-nhr-read-err ((ins list) prev-ins (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (rt-tbls list)
                              (rmask i64) (is-uncounted-cs-save bool)) -> str
   (if (fx= (fxand rmask 12288) 0)
@@ -386,24 +387,26 @@
        (let ((o (xav-amir-soffs-get soffs r))) (and (not (fx= o 0)) (fx= o rsp)))))
 
 ;; Advance `fpm[39]` (no-heap-regs saved/dirty bits for `r12`/`r13`) across framed NHR saves/restores and compact
-;; unframed `push/pop r12/r13`.
+;; unframed `push/pop r12/r13`. A save or a reload from the save slot also sets the register's caller-bits flag (16 for
+;; `r12`, 32 for `r13`, xav-amir-nhr-reg-partial-p): the register then holds the caller's heap register until a full
+;; write clears the flag, and joins union the flags, so a path that never overwrote it keeps every read rejected.
 (def- xav-amir-nhr-step-cs ((nhr-cs0 i64) (op i64) (ins list) (is-uncounted-cs-save bool) (is-cp-push bool)
                             (is-cp-pop bool) (rm-dst i64) (rm-off i64) soffs (w12 bool) (w13 bool)) -> i64
   (let* ((sreg (cond (is-uncounted-cs-save (xav-i3 ins)) (is-cp-push (xav-i1 ins)) (t -1)))
-         (c1 (cond ((fx= sreg 12) (fxor nhr-cs0 1)) ((fx= sreg 13) (fxor nhr-cs0 2)) (t nhr-cs0)))
+         (c1 (cond ((fx= sreg 12) (fxor nhr-cs0 17)) ((fx= sreg 13) (fxor nhr-cs0 34)) (t nhr-cs0)))
          (r12-pop (and is-cp-pop (fx= (xav-i1 ins) 12)))
          (r13-pop (and is-cp-pop (fx= (xav-i1 ins) 13)))
          (r12-rm (and (fx= rm-dst 12) (let ((o (at soffs 1))) (and (not (fx= o 0)) (fx= rm-off o)))))
          (r13-rm (and (fx= rm-dst 13) (let ((o (at soffs 2))) (and (not (fx= o 0)) (fx= rm-off o)))))
          (c2 (cond (r12-pop (fxand c1 (fxxor 21 -1)))
-                   (r12-rm (fxand c1 (fxxor 20 -1)))
+                   (r12-rm (fxor (fxand c1 (fxxor 20 -1)) 16))
                    ((and w12 (not (fx= (fxand c1 1) 0)))
                     (if (and (fx= op 140) (or (fx= (fxand c1 4) 0) (not (fx= (fxand c1 16) 0))))
                       (fxor c1 20)
                       (fxand (fxor c1 4) (fxxor 16 -1))))
                    (t c1))))
     (cond (r13-pop (fxand c2 (fxxor 42 -1)))
-          (r13-rm (fxand c2 (fxxor 40 -1)))
+          (r13-rm (fxor (fxand c2 (fxxor 40 -1)) 32))
           ((and w13 (not (fx= (fxand c2 2) 0)))
            (if (and (fx= op 140) (or (fx= (fxand c2 8) 0) (not (fx= (fxand c2 32) 0))))
              (fxor c2 40)
