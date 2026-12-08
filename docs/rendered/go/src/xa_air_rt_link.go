@@ -606,6 +606,7 @@ func xaAirRtBcloTableA() any {
 			[]any{"bytes_scan_atom", 2},
 			[]any{"bytes_find_byte", 3},
 			[]any{"bytes_find_non_ascii", 2},
+			[]any{"bytes_find_html_special", 2},
 			[]any{"bytes_find_byte_in", 4},
 			[]any{"bytes_find_json_special", 3},
 			[]any{"bytes_skip_json_ws", 3},

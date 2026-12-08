@@ -486,6 +486,7 @@ fn xa_air_rt_bclo_table_a() -> Val {
         vec!["bytes_scan_atom", 2],
         vec!["bytes_find_byte", 3],
         vec!["bytes_find_non_ascii", 2],
+        vec!["bytes_find_html_special", 2],
         vec!["bytes_find_byte_in", 4],
         vec!["bytes_find_json_special", 3],
         vec!["bytes_skip_json_ws", 3],

@@ -1087,6 +1087,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_skip_ws") orelse
                 (Nm =:= "rt_b_bytes_find_non_ascii") orelse
                 (Nm =:= "rt_b_bytes_scan_atom") orelse
+                (Nm =:= "rt_b_bytes_find_html_special") orelse
                 (Nm =:= "rt_b_bytes_aes128_ecb_block")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse

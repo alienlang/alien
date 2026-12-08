@@ -5034,6 +5034,7 @@ func xaBeA64AstSvBuiltinP(bn any) any {
 			alEqual(bn, "bytes-skip-ws") ||
 			alEqual(bn, "bytes-scan-atom") ||
 			alEqual(bn, "bytes-find-byte") ||
+			alEqual(bn, "bytes-find-html-special") ||
 			alEqual(bn, "str-range-to-sym") ||
 			alEqual(bn, "str-range-to-str") ||
 			alEqual(bn, "slice") ||

@@ -2017,6 +2017,7 @@ xa_be_a64_peep_rt_sv_p(Lbl) ->
                                                     (Lbl =:= "rt_b_cons") orelse
                                                     (Lbl =:= "rt_b_equal") orelse
                                                     (Lbl =:= "rt_b_bytes_skip_ws") orelse
+                                                    (Lbl =:= "rt_b_bytes_find_html_special") orelse
                                                     (Lbl =:= "rt_b_bytes_scan_atom") orelse
                                                     (Lbl =:= "rt_b_bytes_find_byte") orelse
                                                     (Lbl =:= "rt_b_map_get") orelse

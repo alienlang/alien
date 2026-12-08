@@ -368,12 +368,15 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                             (
                                 al_equal(rt_name, "rt_b_bytes_skip_ws") or
                                 (
-                                    al_equal(rt_name, "rt_b_bytes_find_byte_in") or
+                                    al_equal(rt_name, "rt_b_bytes_find_html_special") or
                                     (
-                                        al_equal(rt_name, "rt_b_bytes_scan_atom") or
+                                        al_equal(rt_name, "rt_b_bytes_find_byte_in") or
                                         (
-                                            al_equal(rt_name, "rt_b_bytes_find_json_special") or
-                                            al_equal(rt_name, "rt_b_bytes_skip_json_ws")
+                                            al_equal(rt_name, "rt_b_bytes_scan_atom") or
+                                            (
+                                                al_equal(rt_name, "rt_b_bytes_find_json_special") or
+                                                al_equal(rt_name, "rt_b_bytes_skip_json_ws")
+                                            )
                                         )
                                     )
                                 )
@@ -636,6 +639,7 @@ def xa_be_x64_rt_fixed_arity_b_lo(rt_name, c5):
             al_equal(rt_name, "rt_b_bytes_i64_at") or
             al_equal(rt_name, "rt_b_bytes_skip_ws") or
             al_equal(rt_name, "rt_b_bytes_find_non_ascii") or
+            al_equal(rt_name, "rt_b_bytes_find_html_special") or
             al_equal(rt_name, "rt_b_bytes_scan_atom")):
             return 2
         elif (al_equal(rt_name, "rt_b_bytes_patch_u32") or

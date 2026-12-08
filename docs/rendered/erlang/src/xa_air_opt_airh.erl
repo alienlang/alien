@@ -383,6 +383,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
                     (Rtn =:= "rt_b_bytes_find_byte_in") orelse
                     (Rtn =:= "rt_b_bytes_find_non_ascii") orelse
+                    (Rtn =:= "rt_b_bytes_find_html_special") orelse
                     (Rtn =:= "rt_ffi_read_u8") orelse
                     (Rtn =:= "rt_ffi_read_i64_fx") orelse
                     (Rtn =:= "rt_ffi_read_i32") orelse

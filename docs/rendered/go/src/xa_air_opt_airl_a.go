@@ -4612,6 +4612,7 @@ func xaAirOptLSbposRtPureP(rtn any) any {
 				alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
 				alEqual(rtn, "rt_b_bytes_find_byte") ||
 				alEqual(rtn, "rt_b_bytes_find_byte_in") ||
+				alEqual(rtn, "rt_b_bytes_find_html_special") ||
 				alEqual(rtn, "rt_b_bytes_u32_at") ||
 				alEqual(rtn, "rt_b_string_eq_at") ||
 				alEqual(rtn, "rt_b_char_code_at") ||

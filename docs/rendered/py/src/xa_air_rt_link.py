@@ -477,6 +477,7 @@ def xa_air_rt_bclo_table_a():
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
         ["bytes_find_non_ascii", 2],
+        ["bytes_find_html_special", 2],
         ["bytes_find_byte_in", 4],
         ["bytes_find_json_special", 3],
         ["bytes_skip_json_ws", 3],

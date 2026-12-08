@@ -1873,6 +1873,25 @@
     (if (and (numberp i) (xae-fix61p i) (numberp b) (xae-fix61p b))
       (bytes-find-byte s i b)
       (xae-raise "Index out of bounds"))))
+
+;; Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+;; scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+(def xae-b-bytes-find-html-special (args genv)
+  (xae-arity2 args "bytes-find-html-special")
+  (let ((s (xae-expect-str (car args) "bytes-find-html-special"))
+        (i (cadr args)))
+    (if (and (numberp i) (xae-fix61p i))
+      (xae-html-special-at s (if (fx< i 0) 0 i) (len s))
+      (xae-raise "Index out of bounds"))))
+
+;; Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+(def xae-html-special-at (s i n)
+  (if (fx>= i n)
+    -1
+    (let ((b (byte s i)))
+      (if (or (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 60) (fx= b 62))
+        i
+        (xae-html-special-at s (fx+ i 1) n)))))
 ;; Mirror the runtime's checked start offset and end-of-string sentinel.
 (def xae-b-bytes-find-non-ascii (args genv)
   (xae-arity2 args "bytes-find-non-ascii")

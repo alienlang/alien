@@ -3037,6 +3037,7 @@ export function xaStaticFixExprP(expr: unknown, pfix: unknown, funs: unknown): u
             "bytes-scan-atom",
             "bytes-find-byte",
             "bytes-crc32c",
+            "bytes-find-html-special",
             "slice-len",
             "slice-ref",
             "f64-vec-len",

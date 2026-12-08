@@ -3605,6 +3605,11 @@ export function xaireByteOp(key: string): unknown {
     {
       return ["rt_b_bytes_find_non_ascii", 2n, sym("non-ascii")];
     }
+    case "bytes-find-html-special":
+    case "rt_b_bytes_find_html_special":
+    {
+      return ["rt_b_bytes_find_html_special", 2n, sym("html")];
+    }
     case "bytes-find-byte-in":
     case "rt_b_bytes_find_byte_in":
     {
@@ -3725,6 +3730,8 @@ export function xaireByteIndexed(op: string, width: unknown, text: string, args:
     return [true, [bytesSkipWs(text, i)]];
   } else if (al_eq(op, sym("atom"))) {
     return [true, [bytesScanAtom(text, i)]];
+  } else if (al_eq(op, sym("html"))) {
+    return [true, [bytesFindHtmlSpecial(text, i)]];
   } else if (al_eq(op, sym("non-ascii"))) {
     if (((i < 0n) || (i > al_len(text)))) {
       return [null, [sym("trap"), "bounds", "Index out of bounds"]];

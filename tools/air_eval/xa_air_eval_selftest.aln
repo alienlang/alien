@@ -1985,6 +1985,39 @@
       (xaire-st-check "64b.airl_vol_io_fences_facts" m64 "xa_main" nil 10000 t 'done
         "(values 305419896 -1234567890123)"))))
 
+;; Runs self-test cases `66a`/`66b` for bytes-find-html-special: direct and first-class calls (a negative start scans
+;; from 0, a start past the end and a string of near misses give -1) and the native error order (a non-string first).
+(def- xaire-tests-21-html ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m66 "(air-module m66
+                (func hs_main () -> (val val val val val)
+                  (block entry ()
+                    (= hc (h.clo.new bytes-find-html-special))
+                    (= s (h.const (str \"ab<c&d\")))
+                    (= e (h.const (str \"#/!=?\")))
+                    (= n0 (h.const 0))
+                    (= n3 (h.const 3))
+                    (= nm (h.const -7))
+                    (= n9 (h.const 9))
+                    (= r0 (call.rt (sym rt_b_bytes_find_html_special) s n0))
+                    (= r1 (call.clo hc s n3))
+                    (= r2 (call.clo hc s nm))
+                    (= r3 (call.rt (sym rt_b_bytes_find_html_special) s n9))
+                    (= r4 (call.clo hc e n0))
+                    (ret r0 r1 r2 r3 r4)))
+                (func hs_nostr () -> (val)
+                  (block entry () (= k (h.const 5)) (= f (call.rt (sym rt_b_f64) k))
+                    (= r (call.rt (sym rt_b_bytes_find_html_special) k f)) (ret r)))
+                (func hs_nofix () -> (val)
+                  (block entry () (= s (h.const (str \"a<\"))) (= k (h.const 5)) (= f (call.rt (sym rt_b_f64) k))
+                    (= r (call.rt (sym rt_b_bytes_find_html_special) s f)) (ret r)))
+                (func hs_err () -> (val val)
+                  (block entry () (= t0 (h.clo.new hs_nostr)) (= t1 (h.clo.new hs_nofix))
+                    (= r0 (call.rt (sym rt_b_xa_try) t0)) (= r1 (call.rt (sym rt_b_xa_try) t1)) (ret r0 r1))))"))
+    (->> acc
+      (xaire-st-check "66a.html_special_direct_and_first_class" m66 "hs_main" nil 10000 nil 'done "(values 2 4 2 -1 -1)")
+      (xaire-st-check "66b.html_special_error_order" m66 "hs_err" nil 10000 nil 'done
+        "(values #(err \"Expected string\") #(err \"Index out of bounds\"))"))))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2009,6 +2042,7 @@
     (xaire-tests-18)
     (xaire-tests-19)
     (xaire-tests-20-t21)
+    (xaire-tests-21-html)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
