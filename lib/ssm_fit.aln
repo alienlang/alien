@@ -177,33 +177,88 @@
              ((lf) 11) ((qs) 12) ((hx) 13) ((em) 14) ((hv) 15) ((hc) 16) ((rs) 17) ((end) 18))
           ,bs))
 
-  ;; Two rows of A (a0, a0 + inner) against four rows of B (b0 + j*inner): eight inner products of `left` unit-stride
-  ;; lanes, each ascending from 0.0 as control_num sums, stored as two output rows of four (row stride `cols`).
-  ;; Bumped lane pointers keep this short loop free of versioning prologues.
+  ;; One k-step of a 2x4 tile using constant stride s (only a0 and b0 live in GPRs, zero spills).
+  (defmacro k1-24s (w a0 b0 s d s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
+      `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+              (y# (f64-vec-ref ,w (fx+ ,a0 ,o1)))
+              (c0# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))
+              (c1# (f64-vec-ref ,w (fx+ ,b0 ,o1)))
+              (c2# (f64-vec-ref ,w (fx+ ,b0 ,o2)))
+              (c3# (f64-vec-ref ,w (fx+ ,b0 ,o3)))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,s2 (f64+ ,s2 (f64* x# c2#))) (,s3 (f64+ ,s3 (f64* x# c3#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#)))
+              (,u2 (f64+ ,u2 (f64* y# c2#))) (,u3 (f64+ ,u3 (f64* y# c3#))))
+         ,body)))
+
+  ;; Recursive macro expanding k = d..n-1 of k1-24s.
+  (defmacro unroll-24s (w a0 b0 s d n s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (if (fx>= d n) body
+      `(k1-24s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,s2 ,s3 ,u0 ,u1 ,u2 ,u3
+         (unroll-24s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,u0 ,u1 ,u2 ,u3 ,body))))
+
+  ;; One k-step of a 2x2 tile using constant stride s.
+  (defmacro k1-22s (w a0 b0 s d s0 s1 u0 u1 body)
+    (let ((o0 d) (o1 (fx+ s d)))
+      `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+              (y# (f64-vec-ref ,w (fx+ ,a0 ,o1)))
+              (c0# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))
+              (c1# (f64-vec-ref ,w (fx+ ,b0 ,o1)))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#))))
+         ,body)))
+
+  ;; Recursive macro expanding k = d..n-1 of k1-22s.
+  (defmacro unroll-22s (w a0 b0 s d n s0 s1 u0 u1 body)
+    (if (fx>= d n) body
+      `(k1-22s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,u0 ,u1
+         (unroll-22s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,u0 ,u1 ,body))))
+
+  ;; Recursive macro expanding k = d..n-1 of 1x4 tile with constant stride s.
+  (defmacro unroll-14s (w a0 b0 s d n s0 s1 s2 s3 body)
+    (if (fx>= d n) body
+      (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
+        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
+                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1)))))
+                (,s2 (f64+ ,s2 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o2)))))
+                (,s3 (f64+ ,s3 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o3))))))
+           (unroll-14s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,body)))))
+
+  ;; Recursive macro expanding k = d..n-1 of 1x2 tile with constant stride s.
+  (defmacro unroll-12s (w a0 b0 s d n s0 s1 body)
+    (if (fx>= d n) body
+      (let ((o0 d) (o1 (fx+ s d)))
+        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
+                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1))))))
+           (unroll-12s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,body)))))
+
+  ;; Two rows of A against four rows of B for general inner dimension.
   (def- dot24 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
                (s0 f64) (s1 f64) (s2 f64) (s3 f64) (u0 f64) (u1 f64) (u2 f64) (u3 f64)) -> !f64-vec
     (if (fx= left 0)
-      (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1))
-             ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3)) (o2 (fx+ out cols))
-             ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 o2 u0) (fx+ o2 1) u1)))
-        (f64-vec-set (f64-vec-set w3 (fx+ o2 2) u2) (fx+ o2 3) u3))
+      (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                              (fx+ out 2) s2) (fx+ out 3) s3))
+             (o2 (fx+ out cols)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) (fx+ o2 2) u2) (fx+ o2 3) u3))
       (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
              (c0 (f64-vec-ref w b0)) (c1 (f64-vec-ref w b1)) (c2 (f64-vec-ref w b2)) (c3 (f64-vec-ref w (fx+ b2 inner))))
         (dot24 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
                (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ s2 (f64* x c2)) (f64+ s3 (f64* x c3))
                (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1)) (f64+ u2 (f64* y c2)) (f64+ u3 (f64* y c3))))))
 
-  ;; One row of A against four rows of B (row stride `inner`): four inner products in the same order, at out..out+3.
+  ;; One row of A against four rows of B for general inner dimension.
   (def- dot14 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
     (if (fx= left 0)
-      (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)))
-        (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) (fx+ out 2) s2) (fx+ out 3) s3)
       (let* ((x (f64-vec-ref w a0)) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
              (t0 (f64+ s0 (f64* x (f64-vec-ref w b0)))) (t1 (f64+ s1 (f64* x (f64-vec-ref w b1))))
              (t2 (f64+ s2 (f64* x (f64-vec-ref w b2)))) (t3 (f64+ s3 (f64* x (f64-vec-ref w (fx+ b2 inner))))))
         (dot14 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1 t2 t3))))
 
-  ;; Two rows of A against two rows of B: four inner products in the same order, stored as two output rows of two.
+  ;; Two rows of A against two rows of B for general inner dimension.
   (def- dot22 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
                (s0 f64) (s1 f64) (u0 f64) (u1 f64)) -> !f64-vec
     (if (fx= left 0)
@@ -214,7 +269,7 @@
         (dot22 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
                (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1))))))
 
-  ;; One row of A against two rows of B: two inner products in the same order, stored at out and out+1.
+  ;; One row of A against two rows of B for general inner dimension.
   (def- dot12 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64)) -> !f64-vec
     (if (fx= left 0) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
       (let* ((x (f64-vec-ref w a0)) (t0 (f64+ s0 (f64* x (f64-vec-ref w b0))))
@@ -226,83 +281,195 @@
     (if (fx= left 0) (f64-vec-set w out s)
       (let ((t0 (f64+ s (f64* (f64-vec-ref w a0) (f64-vec-ref w b0))))) (dot11 w (fx+ a0 1) (fx+ b0 1) (fx- left 1) out t0))))
 
-  ;; Product C = A B^T into the row-major rows x cols block at c, with A (rows x inner) and B (cols x inner) stored
-  ;; row-major, so every inner product reads two unit-stride rows; a vector is a one-row matrix. Outputs go in tiles
-  ;; of two rows by four columns, then two and one columns and a single row at the edges.
-  (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+  ;; Single-call 2x4 + 2x2 tiled C = A B^T for inner == 6 (6x6 and 6x4 EM covariance sums).
+  (def- mmt-k6 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k6 w a b c rows cols (fx+ r 2) 0))
+      ((fx<= (fx+ j 4) cols)
+       (let ((a0 (fx+ a (fx* r 6))) (b0 (fx+ b (fx* j 6))) (out (fx+ c (fx+ (fx* r cols) j)))
+             (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+         (unroll-24s w a0 b0 6 0 6 s0 s1 s2 s3 u0 u1 u2 u3
+           (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                   (fx+ out 2) s2) (fx+ out 3) s3))
+                  (o2 (fx+ out cols)))
+             (mmt-k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                       (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))
+      (t (let ((a0 (fx+ a (fx* r 6))) (b0 (fx+ b (fx* j 6))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (u0 0.0) (u1 0.0))
+           (unroll-22s w a0 b0 6 0 6 s0 s1 u0 u1
+             (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+               (mmt-k6 (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) a b c rows cols r (fx+ j 2))))))))
+
+  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 6.
+  (def- mmt-1k6 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= j cols) w)
+      ((fx<= (fx+ j 4) cols)
+       (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+         (unroll-14s w a b0 6 0 6 s0 s1 s2 s3
+           (mmt-1k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
+      (t (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
+           (unroll-12s w a b0 6 0 6 s0 s1
+             (mmt-1k6 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
+
+  ;; Single-call 2x4 tiled C = A B^T for inner == 8.
+  (def- mmt-k8 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k8 w a b c rows cols (fx+ r 2) 0))
+      (t (let ((a0 (fx+ a (fx* r 8))) (b0 (fx+ b (fx* j 8))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+           (unroll-24s w a0 b0 8 0 8 s0 s1 s2 s3 u0 u1 u2 u3
+             (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                     (fx+ out 2) s2) (fx+ out 3) s3))
+                    (o2 (fx+ out cols)))
+               (mmt-k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                         (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))))
+
+  ;; Single-row 1x4 C = a * B^T for inner == 8.
+  (def- mmt-1k8 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (if (fx>= j cols) w
+      (let ((b0 (fx+ b (fx* j 8))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+        (unroll-14s w a b0 8 0 8 s0 s1 s2 s3
+          (mmt-1k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                     (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4))))))
+
+  ;; General fallback for C = A B^T.
+  (def- mmt-gen ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (let ((pair (fx< (fx+ r 1) rows)))
       (cond
         ((fx>= r rows) w)
-        ((fx>= j cols) (mmt w a b c rows inner cols (fx+ r (if pair 2 1)) 0))
+        ((fx>= j cols) (mmt-gen w a b c rows inner cols (fx+ r (if pair 2 1)) 0))
         (t (let* ((ia (fx+ a (fx* r inner))) (ib (fx+ b (fx* j inner))) (out (fx+ c (fx+ (fx* r cols) j))))
              (cond
                ((and pair (fx<= (fx+ j 4) cols))
-                (mmt (dot24 w ia ib inner inner out cols 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
-               ((fx<= (fx+ j 4) cols) (mmt (dot14 w ia ib inner inner out 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+                (mmt-gen (dot24 w ia ib inner inner out cols 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+               ((fx<= (fx+ j 4) cols) (mmt-gen (dot14 w ia ib inner inner out 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
                ((and pair (fx<= (fx+ j 2) cols))
-                (mmt (dot22 w ia ib inner inner out cols 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
-               ((fx<= (fx+ j 2) cols) (mmt (dot12 w ia ib inner inner out 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
-               (pair (mmt (dot11 (dot11 w ia ib inner out 0.0) (fx+ ia inner) ib inner (fx+ out cols) 0.0)
+                (mmt-gen (dot22 w ia ib inner inner out cols 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               ((fx<= (fx+ j 2) cols) (mmt-gen (dot12 w ia ib inner inner out 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               (pair (mmt-gen (dot11 (dot11 w ia ib inner out 0.0) (fx+ ia inner) ib inner (fx+ out cols) 0.0)
                           a b c rows inner cols r (fx+ j 1)))
-               (t (mmt (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
+               (t (mmt-gen (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
 
-
-  ;; Load n lanes of a packed vector at `from` into the workspace at `to`, four lanes per step.
-  (def- vload ((w !f64-vec) (src f64-vec) (from i64) (to i64) (i i64) (n i64)) -> !f64-vec
+  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call kernels for inner 6 and 8.
+  (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((a (f64-vec-ref src (fx+ from i))) (b (f64-vec-ref src (fx+ from (fx+ i 1))))
-              (c (f64-vec-ref src (fx+ from (fx+ i 2)))) (d (f64-vec-ref src (fx+ from (fx+ i 3))))
-              ((w1 !f64-vec) (f64-vec-set (f64-vec-set w (fx+ to i) a) (fx+ to (fx+ i 1)) b)))
-         (vload (f64-vec-set (f64-vec-set w1 (fx+ to (fx+ i 2)) c) (fx+ to (fx+ i 3)) d) src from to (fx+ i 4) n)))
-      ((fx< i n) (vload (f64-vec-set w (fx+ to i) (f64-vec-ref src (fx+ from i))) src from to (fx+ i 1) n))
-      (t w)))
+      ((and (fx= r 0) (fx= j 0))
+       (cond
+         ((and (fx= inner 6) (fx= (fxand cols 1) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k6 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k6 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         ((and (fx= inner 8) (fx= (fxand cols 3) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k8 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k8 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         (t (mmt-gen w a b c rows inner cols 0 0))))
+      (t (mmt-gen w a b c rows inner cols r j))))
+
+  ;; Load n lanes of a packed vector at `from` into the workspace at `to` via single-latch loop (#641 SIMD movupd).
+  (def- vload ((w !f64-vec) (src f64-vec) (from i64) (to i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (vload (f64-vec-set w (fx+ to i) (f64-vec-ref src (fx+ from i))) src from to (fx+ i 1) n)))
 
   ;; Copy a workspace span out as a fresh packed vector.
   (def- span-out ((w &f64-vec) (from i64) (i i64) (v !f64-vec)) -> f64-vec
     (if (fx= i (f64-vec-len v)) v (span-out w from (fx+ i 1) (f64-vec-set v i (f64-vec-ref w (fx+ from i))))))
 
-  ;; Residual lanes out[i] = x[i] - y[i] of a workspace vector (mat-sub order); `y` may be an external vector
-  ;; read at `yoff` when `ext` is set, as for the measured y[t] - H x[t].
-  (def- vsub ((w !f64-vec) (x i64) (ext f64-vec) (yoff i64) (y i64) (out i64) (i i64) (n i64) (from-ext bool)) -> !f64-vec
-    (if (fx= i n) w
-      (let ((z (if from-ext (f64- (f64-vec-ref ext (fx+ yoff i)) (f64-vec-ref w (fx+ y i)))
-                 (f64- (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i))))))
-        (vsub (f64-vec-set w (fx+ out i) z) x ext yoff y out (fx+ i 1) n from-ext))))
+  ;; Workspace subtraction out[i] = x[i] - y[i] without allocating a dummy external vector.
+  (def- vsub-ws ((w !f64-vec) (x i64) (y i64) (out i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((z (f64- (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i)))))
+        (vsub-ws (f64-vec-set w (fx+ out i) z) x y out (fx+ i 1) n))))
 
-  ;; qs += ((v + F V' F^T) - (lag F^T + (lag F^T)^T)) + outer(e, e), lane by lane in process-residual, second and
-  ;; f64-vec-add order; the outer lane is 0.0 + e[r] e[c] as mat-mul-t sums it.
-  (def- q-acc ((w !f64-vec) (n i64) (bs i64) (vc i64) (r i64) (c i64)) -> !f64-vec
+  ;; External-minus-workspace subtraction out[i] = ext[yoff+i] - w[y+i].
+  (def- vsub-ext ((w !f64-vec) (ext f64-vec) (yoff i64) (y i64) (out i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((z (f64- (f64-vec-ref ext (fx+ yoff i)) (f64-vec-ref w (fx+ y i)))))
+        (vsub-ext (f64-vec-set w (fx+ out i) z) ext yoff y out (fx+ i 1) n))))
+
+  ;; Inner row update for q-acc with hoisted e[r], row base rn, and stepped transpose index ct (zero imul).
+  (def- q-acc-row ((w !f64-vec) (n i64) (vc i64) (fvv i64) (lf i64) (eb i64) (qs i64) (er f64)
+                   (rn i64) (ct i64) (c i64)) -> !f64-vec
+    (if (fx>= c n) w
+      (let* ((k (fx+ rn c))
+             (cov (f64- (f64+ (f64-vec-ref w (fx+ vc k)) (f64-vec-ref w (fx+ fvv k)))
+                        (f64+ (f64-vec-ref w (fx+ lf k)) (f64-vec-ref w (fx+ lf ct)))))
+             (o (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ eb c)))))
+             (z (f64+ (f64-vec-ref w (fx+ qs k)) (f64+ cov o))))
+        (q-acc-row (f64-vec-set w (fx+ qs k) z) n vc fvv lf eb qs er rn (fx+ ct n) (fx+ c 1)))))
+
+  ;; Unrolled 6-column q-acc row macro for n == 6 (single function call & writability check per 6x6 EM update).
+  (defmacro q-acc-c6 (w vc fvv lf eb qs er rn r c body)
+    (let ((k `(fx+ ,rn ,c)) (ct `(fx+ ,r ,(fx* c 6))))
+      `(let* ((k# ,k)
+              (cov# (f64- (f64+ (f64-vec-ref ,w (fx+ ,vc k#)) (f64-vec-ref ,w (fx+ ,fvv k#)))
+                          (f64+ (f64-vec-ref ,w (fx+ ,lf k#)) (f64-vec-ref ,w (fx+ ,lf ,ct)))))
+              (o# (f64+ 0.0 (f64* ,er (f64-vec-ref ,w (fx+ ,eb ,c)))))
+              (z# (f64+ (f64-vec-ref ,w (fx+ ,qs k#)) (f64+ cov# o#)))
+              ((,w !f64-vec) (f64-vec-set ,w (fx+ ,qs k#) z#)))
+         ,body)))
+
+  ;; Single-call 6x6 q-acc loop for EM (zero inner-loop calls, single writability check).
+  (def- q-acc-6 ((w !f64-vec) (vc i64) (fvv i64) (lf i64) (eb i64) (qs i64) (r i64)) -> !f64-vec
+    (if (fx>= r 6) w
+      (let ((er (f64-vec-ref w (fx+ eb r))) (rn (fx* r 6)))
+        (q-acc-c6 w vc fvv lf eb qs er rn r 0
+          (q-acc-c6 w vc fvv lf eb qs er rn r 1
+            (q-acc-c6 w vc fvv lf eb qs er rn r 2
+              (q-acc-c6 w vc fvv lf eb qs er rn r 3
+                (q-acc-c6 w vc fvv lf eb qs er rn r 4
+                  (q-acc-c6 w vc fvv lf eb qs er rn r 5
+                    (q-acc-6 w vc fvv lf eb qs (fx+ r 1)))))))))))
+
+  ;; qs += ((v + F V' F^T) - (lag F^T + (lag F^T)^T)) + outer(e, e), specializing n == 6.
+  (def- q-acc ((w !f64-vec) (n i64) (bs i64) (vc i64) (r i64) (rn i64)) -> !f64-vec
     (cond
-      ((fx= r n) w)
-      ((fx= c n) (q-acc w n bs vc (fx+ r 1) 0))
-      (t (let* ((k (fx+ (fx* r n) c)) (lf (blk lf bs))
-                (cov (f64- (f64+ (f64-vec-ref w (fx+ vc k)) (f64-vec-ref w (fx+ (blk fvv bs) k)))
-                           (f64+ (f64-vec-ref w (fx+ lf k)) (f64-vec-ref w (fx+ lf (fx+ (fx* c n) r))))))
-                (o (f64+ 0.0 (f64* (f64-vec-ref w (fx+ (blk e bs) r)) (f64-vec-ref w (fx+ (blk e bs) c)))))
-                (z (f64+ (f64-vec-ref w (fx+ (blk qs bs) k)) (f64+ cov o))))
-           (q-acc (f64-vec-set w (fx+ (blk qs bs) k) z) n bs vc r (fx+ c 1))))))
+      ((and (fx= n 6) (fx= r 0)) (q-acc-6 w vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) 0))
+      ((fx>= r n) w)
+      (t (let ((er (f64-vec-ref w (fx+ (blk e bs) r))))
+           (q-acc (q-acc-row w n vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) er rn r 0)
+             n bs vc (fx+ r 1) (fx+ rn n))))))
 
-  ;; rs += H v H^T + outer(e, e) for the measured residual e = y[t] - H x[t] (obs-residual, second, f64-vec-add).
-  (def- r-acc ((w !f64-vec) (p i64) (bs i64) (r i64) (c i64)) -> !f64-vec
+  ;; Inner row update for r-acc with hoisted em[r] and row base rp (zero imul).
+  (def- r-acc-row ((w !f64-vec) (p i64) (em i64) (hc i64) (rs i64) (er f64) (rp i64) (c i64)) -> !f64-vec
+    (if (fx>= c p) w
+      (let* ((k (fx+ rp c))
+             (o (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em c)))))
+             (z (f64+ (f64-vec-ref w (fx+ rs k)) (f64+ (f64-vec-ref w (fx+ hc k)) o))))
+        (r-acc-row (f64-vec-set w (fx+ rs k) z) p em hc rs er rp (fx+ c 1)))))
+
+  ;; Single-call 4x4 r-acc loop for EM (zero inner-loop calls, single writability check).
+  (def- r-acc-4 ((w !f64-vec) (em i64) (hc i64) (rs i64) (r i64)) -> !f64-vec
+    (if (fx>= r 4) w
+      (let* ((er (f64-vec-ref w (fx+ em r))) (rp (fx* r 4))
+             (z0 (f64+ (f64-vec-ref w (fx+ rs rp)) (f64+ (f64-vec-ref w (fx+ hc rp)) (f64+ 0.0 (f64* er (f64-vec-ref w em))))))
+             (z1 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 1))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 1))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 1)))))))
+             (z2 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 2))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 2))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 2)))))))
+             (z3 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 3))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 3))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 3))))))))
+        (r-acc-4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ rs rp) z0) (fx+ rs (fx+ rp 1)) z1)
+                   (fx+ rs (fx+ rp 2)) z2) (fx+ rs (fx+ rp 3)) z3) em hc rs (fx+ r 1)))))
+
+  ;; rs += H v H^T + outer(e, e), specializing p == 4.
+  (def- r-acc ((w !f64-vec) (p i64) (bs i64) (r i64) (rp i64)) -> !f64-vec
     (cond
-      ((fx= r p) w)
-      ((fx= c p) (r-acc w p bs (fx+ r 1) 0))
-      (t (let* ((k (fx+ (fx* r p) c))
-                (o (f64+ 0.0 (f64* (f64-vec-ref w (fx+ (blk em bs) r)) (f64-vec-ref w (fx+ (blk em bs) c)))))
-                (z (f64+ (f64-vec-ref w (fx+ (blk rs bs) k)) (f64+ (f64-vec-ref w (fx+ (blk hc bs) k)) o))))
-           (r-acc (f64-vec-set w (fx+ (blk rs bs) k) z) p bs r (fx+ c 1))))))
+      ((and (fx= p 4) (fx= r 0)) (r-acc-4 w (blk em bs) (blk hc bs) (blk rs bs) 0))
+      ((fx>= r p) w)
+      (t (let ((er (f64-vec-ref w (fx+ (blk em bs) r))))
+           (r-acc (r-acc-row w p (blk em bs) (blk hc bs) (blk rs bs) er rp 0) p bs (fx+ r 1) (fx+ rp p))))))
 
-  ;; Process residual of frame t from the loaded x[t], V[t], x[t-1], V[t-1] and lag covariance: e = x - F x', then
-  ;; F V' F^T and lag F^T (the smoothed V' is exactly symmetric, so F V' is formed as F V'^T).
+  ;; Process residual of frame t from the loaded x[t], V[t], x[t-1], V[t-1] and lag covariance (zero allocations).
   (def- q-step ((w !f64-vec) (n i64) (bs i64) (xc i64) (vc i64) (xo i64) (vo i64)) -> !f64-vec
-    (let* (((w1 !f64-vec) (vsub (mmt w xo (blk f bs) (blk fx bs) 1 n n 0 0) xc (f64-vec-make 0 0.0) 0 (blk fx bs) (blk e bs) 0 n nil))
+    (let* (((w1 !f64-vec) (vsub-ws (mmt w xo (blk f bs) (blk fx bs) 1 n n 0 0) xc (blk fx bs) (blk e bs) 0 n))
            ((w2 !f64-vec) (mmt (mmt w1 (blk f bs) vo (blk fov bs) n n n 0 0) (blk fov bs) (blk f bs) (blk fvv bs) n n n 0 0)))
       (q-acc (mmt w2 (blk lag bs) (blk f bs) (blk lf bs) n n n 0 0) n bs vc 0 0)))
 
-  ;; Measured residual of frame t: e = y[t] - H x[t] and H v H^T (H v formed as H v^T for the symmetric v).
+  ;; Measured residual of frame t: e = y[t] - H x[t] and H v H^T.
   (def- r-step ((w !f64-vec) (y f64-vec) (n i64) (p i64) (bs i64) (off i64) (xc i64) (vc i64)) -> !f64-vec
-    (let* (((w1 !f64-vec) (vsub (mmt w xc (blk h bs) (blk hx bs) 1 n p 0 0) 0 y off (blk hx bs) (blk em bs) 0 p t))
+    (let* (((w1 !f64-vec) (vsub-ext (mmt w xc (blk h bs) (blk hx bs) 1 n p 0 0) y off (blk hx bs) (blk em bs) 0 p))
            ((w2 !f64-vec) (mmt (mmt w1 (blk h bs) vc (blk hv bs) p n n 0 0) (blk hv bs) (blk h bs) (blk hc bs) p n p 0 0)))
       (r-acc w2 p bs 0 0)))
 
