@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Definitions using an implicit length n and row r named like the declared nullary structs N and R are accepted even
+;; when nothing calls them, by the compiler and alien-eval alike (alien-eval used to reject them as undeclared).
+(struct N ((k i64)))
+(struct R ((k i64)))
+(struct (Sized n) ((v (vec i64 n))))
+(struct (Bx r) ((v r)))
+
+;; Never called.
+(def id-v ((v (vec i64 n))) -> (vec i64 n) v)
+
+;; Never called.
+(def id-rec ((x (record (:a i64) &open r))) -> (record (:a i64) &open r) x)
+
+;; Uses only the structs.
+(def main () -> i64 (+ (N-k (make-N 9)) (R-k (make-R 5))))

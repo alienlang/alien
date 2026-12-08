@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; An implicit length n that a declared newtype N shadows in type-name positions is still the length parameter when
+;; passed as the type argument of a length-indexed struct, so (Sized n) and (vec i64 n) share it: a call whose
+;; arguments disagree on n is the same static error as without N.
+(newtype N i64)
+(struct (Sized n) ((v (vec i64 n))))
+
+;; Needs a struct and a vector of one length n.
+(def both ((a (Sized n)) (b (vec i64 n))) -> i64 (+ (len (Sized-v a)) (len b)))
+
+;; Passes lengths 3 and 2.
+(def main () -> i64 (+ (N-val (make-N 0)) (both (make-Sized (vec 1 2 3)) (vec 4 5))))
