@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 17 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -129,11 +129,12 @@ pub fn xav_t2_in_bytes_map(fents: Val, lmod: Val, acc: Val) -> Val {
 /// Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
 /// follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
 /// caller's frame at or above the entry sp outside the verified `[0, t2-in-b)` Tier-2 incoming stack-argument window,
-/// a stale word below sp, where a returned callee's frame record holds this function's x29, any word through x29 of an
-/// unframed function, the caller's frame record, or through an unknown-offset frame, TC or catch-record pointer, or a
-/// register-offset load with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data
-/// ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer,
-/// or a register-offset load with an x28 or TC pointer base or index); 0 neither.
+/// a stale word below sp, where a returned callee's frame record holds this function's x29, an own stack word holding a
+/// spilled dead scratch register (eslots bit 4, xav-a64-dead-spill-p), any word through x29 of an unframed function, the
+/// caller's frame record, or through an unknown-offset frame, TC or catch-record pointer, or a register-offset load
+/// with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data ranges of
+/// xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer, or a
+/// register-offset load with an x28 or TC pointer base or index); 0 neither.
 // local
 fn xav_a64_link_load_kind(ins: Vec<Val>, st: Vec<Val>, t2_in_b: i64) -> i64 {
     let op = head(ins);
@@ -169,7 +170,8 @@ fn xav_a64_link_load_kind(ins: Vec<Val>, st: Vec<Val>, t2_in_b: i64) -> i64 {
             let hi = al_wrap((lo + w));
             if (((hi > 0) && ((lo < 0) || (hi > t2_in_b))) ||
                 (lo < al_at(st, 0)) ||
-                (al_truthy(&(al_at(st, 2))) && (lo < al_wrap((al_at(st, 3) + 8))) && (hi > al_at(st, 3)))) {
+                (al_truthy(&(al_at(st, 2))) && (lo < al_wrap((al_at(st, 3) + 8))) && (hi > al_at(st, 3))) ||
+                al_truthy(&(xav_a64_word_bit_overlap_p(al_at(st, 23), lo, hi, 4)))) {
                 1
             } else {
                 0
@@ -323,6 +325,8 @@ pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSe
         concat(fn_name, "@", idx.to_string(), ": saved frame link escapes into an FP/SIMD register")
     } else if (k == 2) {
         concat(fn_name, "@", idx.to_string(), ": private thread-context word escapes into an FP/SIMD register")
+    } else if (al_eq(head(ins), sym("bl")) && (!(xav_a64_unwind_deliver_err(xav_i1(ins), st) == ""))) {
+        concat(fn_name, "@", idx.to_string(), ": ", xav_a64_unwind_deliver_err(xav_i1(ins), st))
     } else {
         xav_a64_check_inst_policy(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
     }
@@ -337,6 +341,532 @@ pub fn xav_a64_exit_ptr_err(st: Vec<Val>, what: String) -> String {
         concat(what, " returns a frame/stack/TC pointer in x0")
     } else {
         ""
+    }
+}
+
+/// unk-m of a catch-handler entry from throw state `st` (xav-a64-unwind-edges): every x1..x25 is an unknown-offset
+/// pointer. The multi-value lanes x1..x7 are dead until a verified multi-value receive revives them (xav-a64-hdlv-post):
+/// the thrower, the unwinder (whose rt_arena_unwind_to call may leave the popped record in x1) or this function may have
+/// left anything there. x9 and x10 hold the popped record and its prev link (rt_unwind_return leaves the live outer
+/// record in x10), x19..x25 what the thrower left, and the other caller-saved x8 and x11..x18 whatever the thrower or the
+/// unwinder left: rt_arena_unwind_to leaves the TC pointer x28 + 61440 in x17, a thrower may leave x28 or its catcher's
+/// x29 in any of them, and x16 is the handler address. Every x26/x27, and on a trap edge (`trap-p`, whose x0 is this
+/// function's own) x0, that held a frame, stack, TC or catch pointer at the throw stays one.
+pub fn xav_a64_hdl_unk_m(st: Vec<Val>, trap_p: bool) -> i64 {
+    (67108862 | (xav_a64_all_ptr_mask(st) & (if al_truthy(&(trap_p)) { 268435201 } else { 268435200 })))
+}
+
+/// sa-m of a catch-handler entry: x16 (the handler address) and every x8..x27, and on a trap edge x0, that held a static
+/// label address at the throw (a callee or a trap may leave it as it was).
+pub fn xav_a64_hdl_sa_m(st: Vec<Val>, trap_p: bool) -> i64 {
+    (65536 | (al_at(st, 25) & (if al_truthy(&(trap_p)) { 268435201 } else { 268435200 })))
+}
+
+/// hdlv of a catch-handler entry (xav-a64-hdlv-post): the dead lanes x1..x7 with FRESH (510), and as dead scratch every
+/// x8 and x11..x17 that held no frame, stack, TC or catch pointer at the throw (xav-a64-dead-spill-p).
+pub fn xav_a64_hdl_hdlv(st: Vec<Val>) -> i64 {
+    (510 | xav_a64_dead_bits((260352 & (xav_a64_all_ptr_mask(st) ^ -1))))
+}
+
+/// GPR mask of the dead scratch registers x8 and x11..x17 that the facts `h` record (hdlv bit 51 for x8, bits 52..58 for
+/// x11..x17).
+// local
+fn xav_a64_dead_m(h: i64) -> i64 {
+    ((if ((h & xav_bit(51)) == 0) { 0 } else { 256 }) | al_wrap((((h >> 52) & 127) << 11)))
+}
+
+/// hdlv bits (51..58) recording the dead scratch registers of GPR mask `m` (its x8 and x11..x17, xav-a64-dead-m).
+// local
+fn xav_a64_dead_bits(m: i64) -> i64 {
+    ((if ((m & 256) == 0) { 0 } else { xav_bit(51) }) | al_wrap((((m >> 11) & 127) << 52)))
+}
+
+/// True when `ins` spills a dead scratch register whole into an own stack word: a `str-x` / `stur-x` of a register in
+/// the dead scratch set (xav-a64-dead-m) whose only pointer fact is its unknown-offset taint, through sp, x29 or an exact
+/// stack pointer, to an aligned word at or above sp. The compiler's call staging saves and restores x11 around a TC
+/// extra-argument store this way after a handler joins; the word is marked (eslots bit 4), its reloads stay dead
+/// unknown-offset pointers (xav-a64-link-load-kind, xav-a64-hdlv-dead) and no other store of a dead register passes.
+pub fn xav_a64_dead_spill_p(ins: Vec<Val>, st: Vec<Val>) -> bool {
+    if (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) {
+        {
+            let r = xav_i1(ins);
+            if al_truthy(&(fixnump(r))) {
+                if (r >= 0) {
+                    if (r < 18) {
+                        if (!((xav_a64_dead_m(al_at(st, 31)) & xav_bit(r)) == 0)) {
+                            if (!((al_at(st, 16) & xav_bit(r)) == 0)) {
+                                if (((al_at(st, 17) | (al_at(st, 18) | al_at(st, 19))) & xav_bit(r)) == 0) {
+                                    if (!(al_at(st, 14)).contains_key(r)) {
+                                        if (!(al_at(st, 15)).contains_key(r)) {
+                                            if al_truthy(&(fixnump(xav_i2(ins)))) {
+                                                if al_truthy(&(fixnump(xav_i3(ins)))) {
+                                                    {
+                                                        let (is_stk, boff) = xav_a64_stk_base_off(xav_i2(ins), st);
+                                                        let w = al_wrap((boff + xav_i3(ins)));
+                                                        (if al_truthy(&(is_stk)) { (((w & 7) == 0) && (w >= al_at(st, 0))) } else { None })
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// elig-m of a catch-handler entry: only x0, the delivered value, which on a trap edge is this function's own x0 and
+/// eligible only if it was at the throw; a dead lane x1..x7 becomes eligible only when a verified receive revives it.
+pub fn xav_a64_hdl_elig_m(st: Vec<Val>, trap_p: bool) -> i64 {
+    if al_truthy(&(trap_p)) {
+        (al_at(st, 22) & 1)
+    } else {
+        1
+    }
+}
+
+/// True when `c` is an exact `consts` value (xav-a64-step-consts): a 64-bit word whose bits 48..63 all equal its sign,
+/// which keeps it clear of the far-negative code-address markers.
+pub fn xav_a64_k48_p(c: i64) -> bool {
+    ((c >= -281474976710656) && (c < 281474976710656))
+}
+
+/// `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact
+/// (xav-a64-k48-p: `hi` 0 or 65535, such as `movn rd 3 0`, -4, or a `movk rd 0 3` on a 48-bit constant), else
+/// without `rd`.
+pub fn xav_a64_put_k48(consts: XaiIntIntMap, rd: i64, lo: i64, hi: i64) -> XaiIntIntMap {
+    if (hi == 0) {
+        map_put(consts, rd, lo)
+    } else if (hi == 65535) {
+        map_put(consts, rd, al_wrap((lo - 281474976710656)))
+    } else {
+        map_del(consts, rd)
+    }
+}
+
+/// Low 48 bits of the word `movz` / `movn` `op` writes from the 16-bit `imm` at halfword `hw`.
+pub fn xav_a64_movw_lo(op: Val, imm: i64, hw: i64) -> i64 {
+    let w = (if (hw <= 2) { al_wrap((imm << (al_wrap((hw * 16)) & 63))) } else { 0 });
+    if al_eq(op, sym("movn")) {
+        (w ^ 281474976710655)
+    } else {
+        w
+    }
+}
+
+/// High 16 bits (48..63) of the word `movz` / `movn` `op` writes from the 16-bit `imm` at halfword `hw`.
+pub fn xav_a64_movw_hi(op: Val, imm: i64, hw: i64) -> i64 {
+    let w = (if (hw <= 2) { 0 } else { imm });
+    if al_eq(op, sym("movn")) {
+        (w ^ 65535)
+    } else {
+        w
+    }
+}
+
+/// True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
+/// tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
+// local
+fn xav_a64_forged_clo_const_p(r: i64, st: Vec<Val>) -> bool {
+    if (al_at(st, 13)).contains_key(r) {
+        {
+            let c = (al_at(st, 13)).get(r);
+            (if al_truthy(&(xav_a64_k48_p(c))) { ((c & 7) == 4) } else { None })
+        }
+    } else {
+        None
+    }
+}
+
+/// Mask of the lanes x0..x7 of `st` from lane `r` on that hold a forged closure constant (xav-a64-forged-clo-const-p).
+// local
+fn xav_a64_forged_lanes(st: Vec<Val>, r: i64, acc: i64) -> i64 {
+    if (r > 7) {
+        acc
+    } else {
+        xav_a64_forged_lanes(st, al_wrap((r + 1)), (if al_truthy(&(xav_a64_forged_clo_const_p(r, st))) { (acc | xav_bit(r)) } else { acc }))
+    }
+}
+
+/// "" or why branch or call target `tgt` hands a frame, stack, TC or catch pointer or a forged closure constant
+/// (xav-a64-forged-clo-const-p) to a catch handler: rt_unwind_return delivers x0 as the caught value, which the handler
+/// takes as a plain value it may dispatch as a closure, as a caller takes `ret`'s x0. Any other value is trusted like a
+/// returned one (the call-boundary model; an ALU result may be a fixnum or a tagged fresh allocation).
+pub fn xav_a64_unwind_deliver_err(tgt: Val, st: Vec<Val>) -> String {
+    if (!(tgt == "rt_unwind_return")) {
+        ""
+    } else if (!((1 & xav_a64_all_ptr_mask(st)) == 0)) {
+        "catch-return value x0 is a frame/stack/TC pointer"
+    } else if al_truthy(&(xav_a64_forged_clo_const_p(0, st))) {
+        "catch-return value x0 is a forged closure (an exact tag-4 constant)"
+    } else {
+        ""
+    }
+}
+
+/// Unwind edges of a trap branch to `tgt` in state `st` (xav-a64-term-throw-edges): the delivered x0 is checked
+/// (xav-a64-unwind-deliver-err), then the edge to the innermost own handler is a trap edge (x0 is this function's own).
+pub fn xav_a64_trap_unwind_edges(st: Vec<Val>, tgt: Val, fn_name: String, idx: i64) -> (bool, Vec<Val>, String) {
+    let de = xav_a64_unwind_deliver_err(tgt, st);
+    if (de == "") {
+        xav_a64_unwind_edges(st, al_at(st, 26), fn_name, idx, true)
+    } else {
+        (None, None, concat(fn_name, "@", idx.to_string(), ": ", de))
+    }
+}
+
+/// Return the length of the exact atomic `h.catch-ret` unwind tail ending block `[s, e)`, or 0: the 5-instruction
+/// `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`, or the 4-instruction form whose first two
+/// loads the AArch64 peephole fused into `ldp-off 29 16 9 1` (the same two words [x9 + 8] and [x9 + 16]), which the
+/// multi-value catch-return path emits after publishing its values.
+// local
+fn xav_a64_catch_unwind_len(imap: Vec<Val>, s: i64, e: i64) -> i64 {
+    if (!((al_wrap((e - s)) >= 4) &&
+        (al_at(imap, al_wrap((e - 3))) == vec![sym("mov-rr"), 31, 16]) &&
+        (al_at(imap, al_wrap((e - 2))) == vec![sym("ldr-x"), 16, 9, 24]) &&
+        (al_at(imap, al_wrap((e - 1))) == vec![sym("br"), 16]))) {
+        0
+    } else if ((al_wrap((e - s)) >= 5) &&
+        (al_at(imap, al_wrap((e - 5))) == vec![sym("ldr-x"), 29, 9, 8]) &&
+        (al_at(imap, al_wrap((e - 4))) == vec![sym("ldr-x"), 16, 9, 16])) {
+        5
+    } else if (al_at(imap, al_wrap((e - 4))) == vec![sym("ldp-off"), 29, 16, 9, 1]) {
+        4
+    } else {
+        0
+    }
+}
+
+/// "" or why the inline catch unwind tail (xav-a64-catch-unwind-len) of a block in state `st` may not transfer: x9 must
+/// be a verified non-null catch top, no own record may still be installed, and the delivered values x0..x7 may hold no
+/// frame, stack, TC or catch pointer and no forged closure constant (the handler revives them as plain values it may
+/// dispatch once its count check passes).
+pub fn xav_a64_catch_tail_err(st: Vec<Val>) -> String {
+    let pm = (255 & xav_a64_all_ptr_mask(st));
+    let fm = xav_a64_forged_lanes(st, 0, 0);
+    if (!((!((al_at(st, 20) & 2) == 0)) && (!((al_at(st, 17) & xav_bit(9)) == 0)))) {
+        "catch unwind tail without verified non-null catch-top in x9"
+    } else if al_truthy(&(xav_a64_hstk_live_p(al_at(st, 26)))) {
+        "catch unwind tail with own catch record still installed"
+    } else if (!(pm == 0)) {
+        concat("catch unwind tail delivers a frame/stack/TC pointer in x", (xav_first_bit_loop(pm, 0)).to_string())
+    } else if (!(fm == 0)) {
+        concat("catch unwind tail delivers a forged closure (an exact tag-4 constant) in x", (xav_first_bit_loop(fm, 0)).to_string())
+    } else {
+        ""
+    }
+}
+
+/// Post-step hook of the AArch64 step (xav-a64-step-inst) on its post-state `nst`: a dead scratch spill
+/// (xav-a64-dead-spill-p) marks its stack word (eslots bit 4) and the handler delivery facts advance (xav-a64-hdlv-post).
+/// A call leaves x16 and x17, the reserved large-offset and veneer temporaries, as dead scratch: a runtime routine that
+/// stores beyond [x28 + 32760] returns with a TC pointer such as x28 + 61440 in x17, and compiled code only overwrites
+/// them or saves and restores them around a large-offset frame access.
+pub fn xav_a64_step_post(ins: Vec<Val>, st: Vec<Val>, nst: Vec<Val>) -> Vec<Val> {
+    let op = head(ins);
+    let n1 = if al_truthy(&(xav_a64_dead_spill_p(ins, st))) {
+        {
+            let (_s, boff) = xav_a64_stk_base_off(xav_i2(ins), st);
+            let w = al_wrap((boff + xav_i3(ins)));
+            map_put(nst, 23, map_put(al_at(nst, 23), w, (al_map_get_or(al_at(nst, 23), w, 0) | 4)))
+        }
+    } else {
+        nst
+    };
+    let n2 = xav_a64_hdlv_post(ins, st, n1);
+    if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
+        map_put(map_put(n2, 16, (al_at(n2, 16) | 196608)), 31, (al_at(n2, 31) | xav_a64_dead_bits(196608)))
+    } else {
+        n2
+    }
+}
+
+/// Handler delivery facts (state slot 31, `hdlv`), set at a catch-handler entry (xav-a64-hdl-hdlv) and only weakened
+/// afterwards: bits 1..7 (DLV) the dead lanes x1..x7 still as the unwinder left them; 256 (FRESH) the multi-value count
+/// [x28 + 216] and marker [x28 + 224] unchanged since entry; 512 (MKOK) the entry marker proven equal to x29 on this path;
+/// 1024 (EQM) the flags hold `entry marker == x29`; 2048 (GTV) the flags satisfy `gt` only when the entry marker equals
+/// x29 and the entry count exceeds J (bits 12..14); bits 15..32 x0..x17 holding the entry marker; bits 33..50 x0..x17
+/// holding the entry count; bits 51..58 the dead scratch registers (xav-a64-dead-m, xav-a64-hdlv-dead). A merge ANDs the
+/// delivery facts, which keeps each sound (J only shrinks; xav-a64-hdlv-merge). Every path into a user handler writes
+/// the marker last: rt_unwind_return clears it and the inline multi-value catch unwind publishes the record's x29 with
+/// the count after delivering its values in x0..x7, so `entry marker == x29` (this frame's x29) and `entry count > k`
+/// prove lane k was delivered. A frame teardown or any x29 move (the post-state `nst` without its frame record pushed
+/// and x29 set, or at another frame-pointer offset) ends the delivery facts, since the marker then no longer names this
+/// frame.
+pub fn xav_a64_hdlv_post(ins: Vec<Val>, st: Vec<Val>, nst: Vec<Val>) -> Vec<Val> {
+    let h = al_at(st, 31);
+    if ((h == 0) && (!(al_eq(head(ins), sym("ldr-x")))) && (!(al_eq(head(ins), sym("ldur-x"))))) {
+        nst
+    } else {
+        let hl = if (al_truthy(&(al_at(nst, 1))) && al_truthy(&(al_at(nst, 2))) && (al_at(st, 3) == al_at(nst, 3))) {
+            (h & 2251799813685247)
+        } else {
+            0
+        };
+        let n2 = map_put(nst, 31, ((if (hl == 0) { 0 } else { xav_a64_hdlv_next(ins, st, hl) }) | xav_a64_hdlv_dead(ins, st, h)));
+        if ((!(hl == 0)) && al_truthy(&(xav_a64_hdlv_revive_p(ins, st, hl)))) {
+            let d = xav_i1(ins);
+            map_put(map_put(n2, 16, (al_at(n2, 16) & (xav_bit(d) ^ 2147483647))), 22, if al_truthy(&(xav_a64_elig_reg_p(xav_i3(ins), al_at(st, 22)))) {
+                (al_at(n2, 22) | xav_bit(d))
+            } else {
+                al_at(n2, 22)
+            })
+        } else {
+            n2
+        }
+    }
+}
+
+/// Dead scratch bits (hdlv 51..58) after `ins` from facts `h`: a write retires its registers, while a copy of a dead
+/// register or a whole-word reload of a marked dead stack word (eslots bit 4) at or above sp into x8 or x11..x17 makes
+/// the destination dead (a stale word below sp keeps its mark but grants no spill permission).
+// local
+fn xav_a64_hdlv_dead(ins: Vec<Val>, st: Vec<Val>, h: i64) -> i64 {
+    let op = head(ins);
+    let dm = xav_a64_dead_m(h);
+    let d = (dm & (xav_a64_gpr_write_mask(ins) ^ -1));
+    let rd = if ((al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x")) || al_eq(op, sym("mov-rr"))) &&
+            al_truthy(&(fixnump(xav_i1(ins))))) {
+        xav_i1(ins)
+    } else {
+        -1
+    };
+    xav_a64_dead_bits((if (!((rd >= 0) && (rd < 18) && al_truthy(&(fixnump(xav_i2(ins)))))) { d } else { (if al_eq(op, sym("mov-rr")) { if ((xav_i2(ins) < 18) && (!((dm & xav_bit(xav_i2(ins))) == 0))) {
+        (d | xav_bit(rd))
+    } else {
+        d
+    } } else { (if (!al_truthy(&(fixnump(xav_i3(ins))))) { d } else { {
+        let (is_stk, boff) = xav_a64_stk_base_off(xav_i2(ins), st);
+        let w = al_wrap((boff + xav_i3(ins)));
+        if (al_truthy(&(is_stk)) && (w >= al_at(st, 0)) && ((al_map_get_or(al_at(st, 23), w, 0) & 4) == 4)) {
+            (d | xav_bit(rd))
+        } else {
+            d
+        }
+    } }) }) }))
+}
+
+/// Handler delivery facts of a CFG join of states `a` and `b` (xav-a64-st-merge): the lane, count and flag facts hold
+/// only when they hold on both edges (AND), and a register stays dead scratch when it is an unknown-offset pointer on an
+/// edge and, on each edge, either dead scratch or no frame, stack, TC or catch pointer at all.
+pub fn xav_a64_hdlv_merge(a: Vec<Val>, b: Vec<Val>) -> i64 {
+    let ha = al_at(a, 31);
+    let hb = al_at(b, 31);
+    (((ha & hb) & 2251799813685247) | xav_a64_dead_bits(((al_at(a, 16) | al_at(b, 16)) & ((xav_a64_dead_m(ha) | (xav_a64_all_ptr_mask(a) ^ -1)) & (xav_a64_dead_m(hb) | (xav_a64_all_ptr_mask(b) ^ -1))))))
+}
+
+/// True when `ins` is the receive's `csel d k s "gt"` reviving dead lane k (1..7, still in DLV of `h`) into d: the flags
+/// satisfy `gt` only when the entry marker equals x29 and the entry count exceeds J >= k (GTV), so a selected x_k holds
+/// a delivered value, and s (the tagged nil selected otherwise) holds no pointer, static address or dead lane.
+// local
+fn xav_a64_hdlv_revive_p(ins: Vec<Val>, st: Vec<Val>, h: i64) -> bool {
+    if al_eq(head(ins), sym("csel")) {
+        if (xav_i4(ins) == "gt") {
+            if (!((h & 2048) == 0)) {
+                {
+                    let d = xav_i1(ins);
+                    let k = xav_i2(ins);
+                    let s = xav_i3(ins);
+                    if al_truthy(&(fixnump(d))) {
+                        if (d >= 0) {
+                            if (d < 31) {
+                                if al_truthy(&(fixnump(k))) {
+                                    if (k >= 1) {
+                                        if (k <= ((h >> 12) & 7)) {
+                                            if (!((h & xav_bit(k)) == 0)) {
+                                                if al_truthy(&(fixnump(s))) {
+                                                    ((s >= 0) && ((s < 31) && (((xav_a64_all_ptr_mask(st) | al_at(st, 25)) & xav_bit(s)) == 0)))
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Handler delivery facts after `ins` from state `st` with facts `h` (xav-a64-hdlv-post): a call ends them; a write
+/// retires the lanes and the marker/count registers it overwrites; a store overlapping TC [216, 232) ends FRESH; a load of
+/// the marker or count while FRESH records its register (xav-a64-hdlv-loads); the flag facts follow xav-a64-hdlv-flags.
+// local
+fn xav_a64_hdlv_next(ins: Vec<Val>, st: Vec<Val>, h: i64) -> i64 {
+    let wm = xav_a64_gpr_write_mask(ins);
+    let dlv = (h & (254 & (wm ^ 2147483647)));
+    let keep = ((wm ^ 2147483647) & 262143);
+    let fresh = (!((h & 256) == 0));
+    if ((dlv == 0) || al_eq(head(ins), sym("bl")) || al_eq(head(ins), sym("blr"))) {
+        0
+    } else {
+        let (mr, cr) = xav_a64_hdlv_loads(ins, st, fresh, ((h >> 15) & keep), ((h >> 33) & keep));
+        (dlv | (if (al_truthy(&(fresh)) && (!(al_truthy(&(xav_a64_hdlv_mv_store_p(ins, st)))))) {
+            256
+        } else {
+            0
+        } | ((h & 512) | (xav_a64_hdlv_flags(ins, st, h) | (al_wrap((mr << 15)) | al_wrap((cr << 33)))))))
+    }
+}
+
+/// True when store `ins` may write the multi-value count or marker (TC bytes [216, 232) through x28 or a TC pointer).
+// local
+fn xav_a64_hdlv_mv_store_p(ins: Vec<Val>, st: Vec<Val>) -> bool {
+    let (is_st, base, lo, hi) = xav_a64_store_span(ins);
+    if al_truthy(&(is_st)) {
+        {
+            let (is_tc, toff) = xav_a64_tc_base_off(base, al_at(st, 14));
+            if al_truthy(&(is_tc)) {
+                ((al_wrap((toff + lo)) < 232) && (al_wrap((toff + hi)) > 216))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Entry marker / count registers `(mr cr)` (x0..x17 masks, written registers already retired) after `ins`: while FRESH
+/// a qword load of the marker [x28 + 224] or the count [x28 + 216] (ldr-x, ldur-x, or either half of an ldp-off with two
+/// distinct destinations, through x28 or an exact TC pointer) records its destination.
+// local
+fn xav_a64_hdlv_loads(ins: Vec<Val>, st: Vec<Val>, fresh: Val, mr: i64, cr: i64) -> (i64, i64) {
+    let op = head(ins);
+    if (!(al_truthy(&(fresh)) &&
+        (al_eq(op, sym("ldr-x")) ||
+            al_eq(op, sym("ldur-x")) ||
+            (al_eq(op, sym("ldp-off")) && (!(xav_i1(ins) == xav_i2(ins))))))) {
+        (mr, cr)
+    } else {
+        let (is_tc, toff) = xav_a64_tc_base_off(
+    (if al_eq(op, sym("ldp-off")) { xav_i3(ins) } else { xav_i2(ins) }),
+    al_at(st, 14)
+);
+        if (!al_truthy(&(is_tc))) {
+            (mr, cr)
+        } else {
+            let t0 = al_wrap((toff + (if al_eq(op, sym("ldp-off")) { al_wrap((8 * xav_i4(ins))) } else { xav_i3(ins) })));
+            let b1 = (if (xav_i1(ins) < 18) { xav_bit(xav_i1(ins)) } else { 0 });
+            let b2 = (if (al_eq(op, sym("ldp-off")) && (xav_i2(ins) < 18)) { xav_bit(xav_i2(ins)) } else { 0 });
+            ((mr | ((if (t0 == 224) { b1 } else { 0 }) | (if (t0 == 216) { b2 } else { 0 }))), (cr | ((if (t0 == 216) { b1 } else { 0 }) | (if (t0 == 208) { b2 } else { 0 }))))
+        }
+    }
+}
+
+/// Flag facts (EQM, GTV and J of xav-a64-hdlv-post, at their bit positions) after `ins`: `cmp-r m 29` (either order)
+/// with an entry-marker m in the active frame gives EQM; `ccmp-i c j 4 cc` with an entry-count c gives GTV with J =
+/// min(j, 7) when `cc` is "eq" under EQM or "gt" under GTV (a failed condition sets NZCV 4, so `gt` fails); `cmp-i c j`
+/// does under MKOK; movz, mov-rr and csel set no flags and keep them; every other instruction clears them.
+// local
+fn xav_a64_hdlv_flags(ins: Vec<Val>, st: Vec<Val>, h: i64) -> i64 {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("movz") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("csel") {
+        (h & 31744)
+    } else if __xar_case_k == sym("cmp-r") {
+        let a = xav_i1(ins);
+        let b = xav_i2(ins);
+        let mr = (h >> 15);
+        if (al_truthy(&(al_at(st, 1))) &&
+            al_truthy(&(al_at(st, 2))) &&
+            (((b == 29) && (a < 18) && (!((mr & xav_bit(a)) == 0))) ||
+                ((a == 29) && (b < 18) && (!((mr & xav_bit(b)) == 0))))) {
+            1024
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("cmp-i") {
+        let c = xav_i1(ins);
+        let j = xav_i2(ins);
+        if (al_truthy(&(fixnump(c))) &&
+            (c < 18) &&
+            (!(((h >> 33) & xav_bit(c)) == 0)) &&
+            al_truthy(&(fixnump(j))) &&
+            (j >= 0) &&
+            al_truthy(&(if al_eq(op, sym("cmp-i")) {
+                (!((h & 512) == 0))
+            } else {
+                (
+                    (xav_i3(ins) == 4) &&
+                    (
+                        ((xav_i4(ins) == "eq") && (!((h & 1024) == 0))) ||
+                        ((xav_i4(ins) == "gt") && (!((h & 2048) == 0)))
+                    )
+                )
+            }))) {
+            (2048 | al_wrap(((if (j < 7) { j } else { 7 }) << 12)))
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// xav-a64-refine-branch plus the receive's marker check: a `bcond` on flags holding `entry marker == x29` (EQM) proves
+/// the marker on its "eq" edge (taken for `eq`, the fallthrough for `ne`), so MKOK lets the count compare revive lanes.
+pub fn xav_a64_refine_branch_mv(imap: Vec<Val>, s: i64, e: i64, st: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+    let (st_t, st_f) = xav_a64_refine_branch(imap, s, e, st);
+    let ins0 = al_at(imap, al_wrap((e - 1)));
+    if ((!(al_eq(head(ins0), sym("bcond")))) || ((al_at(st, 31) & 1024) == 0)) {
+        (st_t, st_f)
+    } else if (xav_i1(ins0) == "ne") {
+        (st_t, xav_a64_st_set_bit(st_f, 31, 512))
+    } else if (xav_i1(ins0) == "eq") {
+        (xav_a64_st_set_bit(st_t, 31, 512), st_f)
+    } else {
+        (st_t, st_f)
     }
 }
 

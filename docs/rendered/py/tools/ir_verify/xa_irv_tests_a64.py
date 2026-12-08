@@ -3429,10 +3429,10 @@ def xav_a64_neg_w7_fuel_cases() -> list[Any]:
                 [sym("stp-pre"), 29, 30, 31, -2],
                 [sym("mov-rr"), 29, 31],
                 [sym("sub-i"), 31, 31, 32],
-                [sym("ldr-x"), 16, 28, 328],
-                [sym("subs-i"), 16, 16, 1],
+                [sym("ldr-x"), 12, 28, 328],
+                [sym("subs-i"), 12, 12, 1],
                 [sym("bl"), "rt_b_cons"],
-                [sym("str-x"), 16, 28, 328],
+                [sym("str-x"), 12, 28, 328],
                 [sym("mov-rr"), 31, 29],
                 [sym("ldp-post"), 29, 30, 31, 2],
                 [sym("ret")]
@@ -7486,7 +7486,25 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                                 xav_a64_isr_x9_neg_cases(),
                                                                                                 append(
                                                                                                     xav_a64_neg_frame_link_cases(),
-                                                                                                    append(xav_a64_neg_tc_link_cases(), append(xav_a64_neg_r141c_cases(), xav_a64_neg_vscr_cases()))
+                                                                                                    append(
+                                                                                                        xav_a64_neg_tc_link_cases(),
+                                                                                                        append(
+                                                                                                            xav_a64_neg_r141c_cases(),
+                                                                                                            append(
+                                                                                                                xav_a64_neg_vscr_cases(),
+                                                                                                                append(
+                                                                                                                    xav_a64_neg_r159_cases(),
+                                                                                                                    append(
+                                                                                                                        xav_a64_neg_r159_cases_b(),
+                                                                                                                        append(
+                                                                                                                            xav_a64_neg_r159b_cases(),
+                                                                                                                            append(xav_a64_neg_r159b_cases_b(), append(xav_a64_neg_r159c_cases(), xav_a64_neg_r159c_cases_b()))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )
@@ -7529,7 +7547,13 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                     xav_a64_isr_x9_pos_cases(),
                                     append(
                                         xav_a64_frame_link_pos_cases(),
-                                        append(xav_a64_tc_link_pos_cases(), xav_a64_r141c_pos_cases())
+                                        append(
+                                            xav_a64_tc_link_pos_cases(),
+                                            append(
+                                                xav_a64_r141c_pos_cases(),
+                                                append(xav_a64_r159_pos_cases(), append(xav_a64_r159b_pos_cases(), xav_a64_r159c_pos_cases()))
+                                            )
+                                        )
                                     )
                                 )
                             )
