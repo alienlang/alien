@@ -9,12 +9,13 @@
   (import web.http_cond :as hc)
   (import deflate :as df)
   (import zstd :as zstd)
+  (import brotli :as br)
 
   ;; Bound work, output and allowed codecs before the plan is used by a request handler.
   (struct ReqDecodeCfg (max-compressed-bytes i64) (max-decoded-bytes i64) (max-ratio i64)
     (max-empty-blocks i64) (allow (list hc/Coding)) (zstd-window-bytes i64))
-  ;; Hide construction so callers cannot bypass resource bounds.
-  (struct ReqDecodePlan (cfg ReqDecodeCfg) (advertise str))
+  ;; Hide construction so callers cannot bypass resource bounds; load Brotli dictionary once when br is allowed.
+  (struct ReqDecodePlan (cfg ReqDecodeCfg) (advertise str) (br-dict (? br/BrotliDict)))
   ;; Preserve the reason for each rejection independently of HTTP status and diagnostic text.
   (data ReqDecodeErr (DecodeInputTooLarge) (DecodeOutputLimit) (DecodeWorkBudget) (DecodeCorrupt)
     (DecodeTrailing) (DecodeUnsupported (what str)))
@@ -32,14 +33,14 @@
   (def- allow-tokens ((xs (list hc/Coding)) (seen (list str))) -> (? (list str))
     (if (null xs) (reverse seen)
       (let ((x (hc/coding-token (car xs))))
-        (if (and (member x (list "gzip" "deflate" "zstd")) (null (member x seen)))
+        (if (and (member x (list "gzip" "deflate" "zstd" "br")) (null (member x seen)))
           (allow-tokens (cdr xs) (cons x seen)) nil))))
 
-  ;; Build the 415 advertisement once, from a list of at most three canonical names.
+  ;; Build the 415 advertisement once, from a list of at most four canonical names.
   (def- advertise ((xs (list str)) (acc str)) -> str
     (if (null xs) acc (advertise (cdr xs) (if (equal acc "") (car xs) (cat acc ", " (car xs))))))
 
-  ;; Seal only plans whose ratio multiplication and builder sizing are safe.
+  ;; Seal only plans whose ratio multiplication and builder sizing are safe; load Brotli dictionary if br is enabled.
   (def req-decode-cfg-validate ((c ReqDecodeCfg)) -> (res/Result ReqDecodePlan str)
     (let ((i (reqdecodecfg-max-compressed-bytes c)) (o (reqdecodecfg-max-decoded-bytes c))
           (r (reqdecodecfg-max-ratio c)) (e (reqdecodecfg-max-empty-blocks c))
@@ -49,8 +50,12 @@
             ((or (fx< r 1) (fx> r 1024)) (res/Err "decode ratio must be 1..1024"))
             ((or (fx< e 0) (fx> e 64)) (res/Err "empty-block budget must be 0..64"))
             ((or (fx< w 1024) (fx> w 8388608)) (res/Err "zstd window cap must be 1024..8388608"))
-            ((null tokens) (res/Err "provide a nonempty subset of gzip, deflate, and zstd"))
-            (t (res/Ok (make-reqdecodeplan c (advertise tokens "")))))))
+            ((null tokens) (res/Err "provide a nonempty subset of gzip, deflate, zstd, and br"))
+            ((not (null (member "br" tokens)))
+             (match (br/brotli-dict-load)
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok dict) (res/Ok (make-reqdecodeplan c (advertise tokens "") dict)))))
+            (t (res/Ok (make-reqdecodeplan c (advertise tokens "") nil))))))
 
   ;; Count codings, not fields, ignoring identity tokens after OWS and ASCII normalization.
   (def- active-tokens ((xs (list str)) (acc (list str))) -> (list str)
@@ -89,14 +94,26 @@
          ((zstd/ZstdCorrupt _) (DecodeCorrupt)) ((zstd/ZstdTrailing) (DecodeTrailing))
          ((zstd/ZstdUnsupported reason) (DecodeUnsupported reason)))))))
 
+  ;; Map bounded Brotli outcomes onto the shared request-decode error taxonomy (Wave 8 §6.4).
+  (def- brotli-decision ((r br/BrotliOutcome)) -> Decision
+    (match r
+      ((br/BrotliOk bytes) (make-decision (hc/BodyReplace bytes) nil))
+      ((br/BrotliOutputLimit) (fail-decode (DecodeOutputLimit)))
+      ((br/BrotliWindowLimit) (fail-decode (DecodeUnsupported "window")))
+      ((br/BrotliUnsupported reason) (fail-decode (DecodeUnsupported reason)))
+      ((br/BrotliWorkBudget) (fail-decode (DecodeWorkBudget)))
+      ((br/BrotliCorrupt _) (fail-decode (DecodeCorrupt)))
+      ((br/BrotliTrailing) (fail-decode (DecodeTrailing)))))
+
   ;; Membership is against the validated allow set, with x-gzip normalized before this check.
   (def- allowed-p ((coding hc/Coding) (xs (list hc/Coding))) -> bool
     (and (not (null xs))
          (or (equal (hc/coding-token coding) (hc/coding-token (car xs))) (allowed-p coding (cdr xs)))))
 
   ;; Enforce the input cap before multiplication, then dispatch exactly one codec.
-  (def- decode-one ((cfg ReqDecodeCfg) (coding hc/Coding) (body wt/ReqBody)) -> Decision
-    (let* ((bytes (match body ((wt/ReqBytes s) s) (_ ""))) (n (len bytes)))
+  (def- decode-one ((plan ReqDecodePlan) (coding hc/Coding) (body wt/ReqBody)) -> Decision
+    (let* ((cfg (reqdecodeplan-cfg plan))
+           (bytes (match body ((wt/ReqBytes s) s) (_ ""))) (n (len bytes)))
       (cond ((fx= n 0) (fail-decode (DecodeCorrupt)))
             ((fx> n (reqdecodecfg-max-compressed-bytes cfg)) (fail-decode (DecodeInputTooLarge)))
             (t (let* ((ratio (fx* n (reqdecodecfg-max-ratio cfg))) (max-out (reqdecodecfg-max-decoded-bytes cfg))
@@ -107,6 +124,12 @@
                    ((hc/CodingDeflate) (inflate-decision (df/zlib-decompress-budget bytes cap e)))
                    ((hc/CodingZstd) (zstd-decision (zstd/decompress-frame-budget bytes cap
                                       (reqdecodecfg-zstd-window-bytes cfg) (fx+ (fx/ cap 3) 1) e)))
+                   ((hc/CodingBr)
+                    (let ((dict (reqdecodeplan-br-dict plan)))
+                      (if (null dict)
+                        (fail-decode (DecodeUnsupported "br"))
+                        (brotli-decision (br/brotli-decompress-budget dict bytes cap
+                                           (reqdecodecfg-zstd-window-bytes cfg) e)))))
                    (_ (fail-decode (DecodeUnsupported "coding")))))))))
 
   ;; Validate every coding before looking at the body, including absent or empty bodies.
@@ -121,7 +144,7 @@
                  (if (or (null c) (not (allowed-p c (reqdecodecfg-allow cfg))))
                    (make-decision (hc/BodyReject 415 "Unsupported content coding" (reqdecodeplan-advertise plan))
                      (DecodeUnsupported (car xs)))
-                   (decode-one cfg c (wt/webreq-body req))))))))
+                   (decode-one plan c (wt/webreq-body req))))))))
 
   ;; Preserve routing and transport metadata when replacing the request body or its metadata.
   (def- rewrite-req ((req wt/WebReq) (hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
