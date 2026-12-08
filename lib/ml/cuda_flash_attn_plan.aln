@@ -57,9 +57,11 @@
       (t t)))
 
   ;; True when every element index of a launch fits the kernels' 32-bit index math: rows (BH * S) of row stride ld
-  ;; plus the largest column offset cols stay below 2^32 (callers launching kernels directly must check this).
+  ;; plus the largest column offset cols stay below 2^32 (overflow-free in 61-bit fixnum math).
   (def fa-index-ok-p ((rows i64) (ld i64) (cols i64)) -> bool
-    (and (fx>= rows 0) (fx>= ld 0) (fx>= cols 0) (fx< (fx+ (fx* rows ld) cols) 4294967296)))
+    (and (fx>= rows 0) (fx>= ld 0) (fx>= cols 0)
+         (fx< rows 4294967296) (fx< ld 4294967296) (fx< cols 4294967296)
+         (or (fx= ld 0) (fx<= rows (fx/ (fx- 4294967295 cols) ld)))))
 
   ;; S rounded up to the 16-row MMA / micro-tile granule.
   (def fa-sp ((s i64)) -> i64
@@ -1004,7 +1006,7 @@
       (cat-lines
         (list (colsum32 "s" rm sp red pbar (f32-hex (f64/ 1.0 (f64 s)))) (fl-setup fv s sp (if (equal px "%r0") (u32-reg ps "ld" 100) px))
               (list (ins "and.b32 %r22, %r0, 63") (ins "shr.u32 %r23, %r0, 6") (ins "shl.b32 %r11, %r22, 2") (ins "add.u32 %r11, %r11, %r12")
-                    (ins "shl.b32 %r24, %r23, 8") (ins "add.u32 %r24, %r24, %r11") (ins "setp.lt.u32 %p8, %r0, 64")
+                    (ins "shl.b32 %r24, %r23, 8") (ins "add.u32 %r24, %r24, %r11") (ins "setp.lt.u32 %p14, %r0, 64")
                     (ins "shl.b32 %r26, %r23, 2") (ins "add.u32 %r26, %r26, %r12") (ins (cat "mad.lo.u32 %r27, %r23, " (str (fx* 4 68)) ", %r11")))
               (fpipe (fx/ d 64) (lambda ((c i64)) -> (list str) (fl-load fv sp (fx* c 64))) (fl-store fv sp)
                      (lambda ((c i64)) -> (list str)
@@ -1017,13 +1019,13 @@
                                               (ins (cat "@%p9 ld.shared.f32 %f22, [%r27+" (str (fx+ vb (fx* 16 (fx* m 68)))) "]"))
                                               (ins "@%p9 fma.rn.f32 %f20, %f21, %f22, %f20"))))
                                (list (ins (cat "st.shared.f32 [%r24+" (str red2) "], %f20")) (ins "bar.sync 0")
-                                     (ins (cat "@%p8 ld.shared.f32 %f20, [%r11+" (str red2) "]"))
-                                     (ins (cat "@%p8 ld.shared.f32 %f21, [%r11+" (str (fx+ red2 256)) "]")) (ins "@%p8 add.f32 %f20, %f20, %f21")
-                                     (ins (cat "@%p8 ld.shared.f32 %f21, [%r11+" (str (fx+ red2 512)) "]")) (ins "@%p8 add.f32 %f20, %f20, %f21")
-                                     (ins (cat "@%p8 ld.shared.f32 %f21, [%r11+" (str (fx+ red2 768)) "]")) (ins "@%p8 add.f32 %f20, %f20, %f21")
+                                     (ins (cat "@%p14 ld.shared.f32 %f20, [%r11+" (str red2) "]"))
+                                     (ins (cat "@%p14 ld.shared.f32 %f21, [%r11+" (str (fx+ red2 256)) "]")) (ins "@%p14 add.f32 %f20, %f20, %f21")
+                                     (ins (cat "@%p14 ld.shared.f32 %f21, [%r11+" (str (fx+ red2 512)) "]")) (ins "@%p14 add.f32 %f20, %f20, %f21")
+                                     (ins (cat "@%p14 ld.shared.f32 %f21, [%r11+" (str (fx+ red2 768)) "]")) (ins "@%p14 add.f32 %f20, %f20, %f21")
                                      (ins (cat "mad.lo.u32 %r25, %r5, " (str d) ", %r22")))
                                (addr "%rd60" (slice-reg ps "m" 1) "%r25" 4)
-                               (list (ins (cat "@%p8 st.global.f32 [%rd60+" (str (fx* 4 (fx* c 64))) "], %f20")))))))))))
+                               (list (ins (cat "@%p14 st.global.f32 [%rd60+" (str (fx* 4 (fx* c 64))) "], %f20")))))))))))
 
   ;; The strict f32 forward kernel (mode 'o, 'ol, 'm or 'ml; bias adds f32 [3d] to Q / K / V columns).
   (def fa32-fwd-ptx ((s i64) (d i64) (mode sym) (bias bool)) -> (list str)
@@ -1280,6 +1282,7 @@
   ;; needs a 16-bit odt (f32 with outs 'dt / 'both is rejected rather than silently writing nothing).
   (def emb-ln-fwd-ptx ((odt sym) (s i64) (d i64) (outs sym) (mean bool)) -> (list str)
     (let* ((_c (check-row-d "emb-ln-fwd" d s)) (_d (if (fa-dt-ok-p odt) t (error (cat "emb-ln-fwd: bad dtype " (str odt)))))
+           (_v (if (or (eq outs 'f32) (eq outs 'dt) (eq outs 'both)) t (error (cat "emb-ln-fwd: bad outs " (str outs)))))
            (_o (if (and (eq odt 'f32) (or (eq outs 'dt) (eq outs 'both))) (error "emb-ln-fwd: f32 output uses outs 'f32") t))
            (nk (fx/ d 32)) (ps (emb-ln-fwd-params outs mean)) (eps "%f0"))
       (cat-lines
@@ -1397,7 +1400,7 @@
       (cat-lines
         (list (head (colsum-name idt) (decl-params ps) 256 0) (load-params ps 1 100) (tid-prologue 1 nil)
               (list (ins "mov.u32 %r7, %ctaid.x") (ins "shl.b32 %r7, %r7, 8") (ins "add.u32 %r7, %r7, %r0")
-                    (ins "setp.ge.u32 %p1, %r7, %r101") (ins "@%p1 bra.uni Lc_end")
+                    (ins "setp.ge.u32 %p1, %r7, %r101") (ins "@%p1 bra Lc_end")
                     (ins "mov.u32 %r8, %ctaid.y") (ins "mul.lo.u32 %r9, %r8, %r102") (ins "add.u32 %r10, %r9, %r102") (ins "min.u32 %r10, %r10, %r100")
                     (ins "mad.lo.u32 %r11, %r9, %r101, %r7"))
               (addr "%rd10" "%rd1" "%r11" esz)
@@ -1441,23 +1444,25 @@
 
   ;; Stacks W_q / W_k / W_v and their biases (grid-stride loops over the 3 n weight and 3 nb bias elements).
   (def pack-qkv-ptx ((idt sym) (odt sym)) -> (list str)
-    (let ((ps (pack-qkv-params)))
+    (let* ((_d (if (and (fa-dt-ok-p idt) (fa-dt-ok-p odt)) t
+                 (error (cat "pack-qkv: bad dtype " (str idt) " -> " (str odt)))))
+           (ps (pack-qkv-params)))
       (cat-lines
         (list (head (pack-qkv-name idt odt) (decl-params ps) 256 0) (load-params ps 1 100) (tid-prologue 1 nil)
               (list (ins "mad.lo.u32 %r7, %r5, 256, %r0") (ins "mov.u32 %r8, %nctaid.x") (ins "shl.b32 %r8, %r8, 8")
-                    (ins "mul.lo.u32 %r9, %r100, 3") "Lq_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra.uni Lq_b")
+                    (ins "mul.lo.u32 %r9, %r100, 3") "Lq_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra Lq_b")
                     (ins "div.u32 %r10, %r7, %r100") (ins "rem.u32 %r11, %r7, %r100")
                     (ins "setp.eq.u32 %p2, %r10, 0") (ins "setp.eq.u32 %p3, %r10, 1")
                     (ins "selp.b64 %rd20, %rd1, %rd3, %p2") (ins "selp.b64 %rd20, %rd2, %rd20, %p3"))
               (ld-elem idt "%rd20" "%r11") (st-elem odt "%rd7" "%r7")
-              (list (ins "add.u32 %r7, %r7, %r8") (ins "bra.uni Lq_top") "Lq_b:"
+              (list (ins "add.u32 %r7, %r7, %r8") (ins "bra Lq_top") "Lq_b:"
                     (ins "mad.lo.u32 %r7, %r5, 256, %r0") (ins "mul.lo.u32 %r9, %r101, 3")
-                    "Lq_btop:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra.uni Lq_end")
+                    "Lq_btop:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra Lq_end")
                     (ins "div.u32 %r10, %r7, %r101") (ins "rem.u32 %r11, %r7, %r101")
                     (ins "setp.eq.u32 %p2, %r10, 0") (ins "setp.eq.u32 %p3, %r10, 1")
                     (ins "selp.b64 %rd20, %rd4, %rd6, %p2") (ins "selp.b64 %rd20, %rd5, %rd20, %p3"))
               (ld-elem 'f32 "%rd20" "%r11") (st-elem 'f32 "%rd8" "%r7")
-              (list (ins "add.u32 %r7, %r7, %r8") (ins "bra.uni Lq_btop") "Lq_end:" (ins "ret") "}")))))
+              (list (ins "add.u32 %r7, %r7, %r8") (ins "bra Lq_btop") "Lq_end:" (ins "ret") "}")))))
 
   ;; Residual + mean + concat entry name (s positions averaged; s = 1 concatenates already pooled rows).
   (def res-mean-concat-name ((odt sym) (s i64) (two bool)) -> str
@@ -1476,20 +1481,20 @@
            (us (slice-reg ps "user" 1)) (fe (slice-reg ps "feat" 1)))
       (cat-lines
         (list (head (res-mean-concat-name odt s two) (decl-params ps) 256 0) (load-params ps 1 100) (tid-prologue 1 nil)
-              (list (ins "add.u32 %r9, %r100, %r101") (ins "mov.u32 %r7, %r0") "Lr_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra.uni Lr_end")
-                    (ins "setp.lt.u32 %p2, %r7, %r100") (ins "@!%p2 bra.uni Lr_user")
+              (list (ins "add.u32 %r9, %r100, %r101") (ins "mov.u32 %r7, %r0") "Lr_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra Lr_end")
+                    (ins "setp.lt.u32 %p2, %r7, %r100") (ins "@!%p2 bra Lr_user")
                     (ins (cat "mul.lo.u32 %r10, %r5, " (str s))) (ins "mul.lo.u32 %r10, %r10, %r100") (ins "add.u32 %r10, %r10, %r7"))
               (addr "%rd20" xa "%r10" 4) (if two (addr "%rd21" xb "%r10" 4) nil)
               (list (ins "mul.wide.u32 %rd22, %r100, 4") (ins "mov.f32 %f20, 0f00000000"))
               (for-n s (lambda ((j i64)) -> (list str)
                          (append (list (ins "ld.global.nc.f32 %f21, [%rd20]") (ins "add.f32 %f20, %f20, %f21") (ins "add.u64 %rd20, %rd20, %rd22"))
                                  (if two (list (ins "ld.global.nc.f32 %f21, [%rd21]") (ins "add.f32 %f20, %f20, %f21") (ins "add.u64 %rd21, %rd21, %rd22")) nil))))
-              (list (ins (cat "mul.f32 %f20, %f20, " (f32-hex (f64/ 1.0 (f64 s))))) (ins "bra.uni Lr_st") "Lr_user:"
+              (list (ins (cat "mul.f32 %f20, %f20, " (f32-hex (f64/ 1.0 (f64 s))))) (ins "bra Lr_st") "Lr_user:"
                     (ins "sub.u32 %r11, %r7, %r100") (ins "mad.lo.u32 %r11, %r5, %r101, %r11"))
               (addr "%rd23" us "%r11" 4)
               (list (ins "ld.global.nc.f32 %f20, [%rd23]") "Lr_st:" (ins "mad.lo.u32 %r12, %r5, %r9, %r7"))
               (st-elem odt fe "%r12")
-              (list (ins "add.u32 %r7, %r7, 256") (ins "bra.uni Lr_top") "Lr_end:" (ins "ret") "}")))))
+              (list (ins "add.u32 %r7, %r7, 256") (ins "bra Lr_top") "Lr_end:" (ins "ret") "}")))))
 
   ;; BCE-with-logits entry name.
   (def bce-name () -> str "alien_bce_logits")
@@ -1504,7 +1509,7 @@
       (cat-lines
         (list (head (bce-name) (decl-params ps) 256 64) (load-params ps 1 100) (tid-prologue 1 t)
               (list (ins "cvt.rn.f32.u32 %f10, %r100") (ins "rcp.rn.f32 %f10, %f10") (ins "mov.f32 %f11, 0f00000000") (ins "mov.u32 %r7, %r0")
-                    "Lz_top:" (ins "setp.ge.u32 %p1, %r7, %r100") (ins "@%p1 bra.uni Lz_end"))
+                    "Lz_top:" (ins "setp.ge.u32 %p1, %r7, %r100") (ins "@%p1 bra Lz_end"))
               (addr "%rd20" "%rd1" "%r7" 4) (addr "%rd21" "%rd2" "%r7" 4) (addr "%rd22" "%rd4" "%r7" 4)
               (list (ins "ld.global.nc.f32 %f20, [%rd20]") (ins "ld.global.nc.f32 %f21, [%rd21]")
                     (ins "abs.f32 %f22, %f20") (ins "mul.f32 %f22, %f22, 0fBFB8AA3B") (ins "ex2.approx.ftz.f32 %f22, %f22")
@@ -1513,10 +1518,10 @@
                     (ins "add.f32 %f11, %f11, %f25")
                     (ins "rcp.rn.f32 %f27, %f23") (ins "setp.ge.f32 %p2, %f20, 0f00000000") (ins "mul.f32 %f28, %f22, %f27")
                     (ins "selp.f32 %f27, %f27, %f28, %p2") (ins "sub.f32 %f27, %f27, %f21") (ins "mul.f32 %f27, %f27, %f10")
-                    (ins "st.global.f32 [%rd22], %f27") (ins "add.u32 %r7, %r7, 256") (ins "bra.uni Lz_top") "Lz_end:")
+                    (ins "st.global.f32 [%rd22], %f27") (ins "add.u32 %r7, %r7, 256") (ins "bra Lz_top") "Lz_end:")
               (warp-sum "%f11")
               (list (ins "setp.eq.u32 %p3, %r1, 0") (ins "shl.b32 %r8, %r2, 2") (ins "add.u32 %r8, %r8, %r12") (ins "@%p3 st.shared.f32 [%r8], %f11")
-                    (ins "bar.sync 0") (ins "setp.ne.u32 %p4, %r0, 0") (ins "@%p4 bra.uni Lz_out") (ins "mov.f32 %f12, 0f00000000"))
+                    (ins "bar.sync 0") (ins "setp.ne.u32 %p4, %r0, 0") (ins "@%p4 bra Lz_out") (ins "mov.f32 %f12, 0f00000000"))
               (for-n 8 (lambda ((w i64)) -> (list str) (list (ins (cat "ld.shared.f32 %f13, [%r12+" (str (fx* 4 w)) "]")) (ins "add.f32 %f12, %f12, %f13"))))
               (list (ins "mul.f32 %f12, %f12, %f10") (ins "st.global.f32 [%rd3], %f12") "Lz_out:" (ins "ret") "}")))))
 
@@ -1534,12 +1539,12 @@
       (cat-lines
         (list (head (head-bwd-name) (decl-params ps) 256 0) (load-params ps 1 100) (tid-prologue 1 nil)
               (list (ins "mad.lo.u32 %r7, %r5, 256, %r0") (ins "mov.u32 %r8, %nctaid.x") (ins "shl.b32 %r8, %r8, 8")
-                    (ins "mul.lo.u32 %r9, %r100, %r101") "Lh_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra.uni Lh_end")
+                    (ins "mul.lo.u32 %r9, %r100, %r101") "Lh_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra Lh_end")
                     (ins "div.u32 %r10, %r7, %r101") (ins "rem.u32 %r11, %r7, %r101"))
               (addr "%rd20" "%rd1" "%r10" 4) (addr "%rd21" "%rd2" "%r7" 4) (addr "%rd22" "%rd3" "%r11" 4) (addr "%rd23" "%rd4" "%r7" 4)
               (list (ins "ld.global.nc.f32 %f20, [%rd20]") (ins "ld.global.nc.f32 %f21, [%rd21]") (ins "ld.global.nc.f32 %f22, [%rd22]")
                     (ins "mul.f32 %f20, %f20, %f22") (ins "setp.gt.f32 %p2, %f21, 0f00000000") (ins "selp.f32 %f20, %f20, 0f00000000, %p2")
-                    (ins "st.global.f32 [%rd23], %f20") (ins "add.u32 %r7, %r7, %r8") (ins "bra.uni Lh_top") "Lh_end:" (ins "ret") "}")))))
+                    (ins "st.global.f32 [%rd23], %f20") (ins "add.u32 %r7, %r7, %r8") (ins "bra Lh_top") "Lh_end:" (ins "ret") "}")))))
 
   ;; Column-slice copy entry name.
   (def pool-bwd-name () -> str "alien_slice_cols_f32")
@@ -1555,11 +1560,11 @@
       (cat-lines
         (list (head (pool-bwd-name) (decl-params ps) 256 0) (load-params ps 1 100) (tid-prologue 1 nil)
               (list (ins "mad.lo.u32 %r7, %r5, 256, %r0") (ins "mov.u32 %r8, %nctaid.x") (ins "shl.b32 %r8, %r8, 8")
-                    (ins "mul.lo.u32 %r9, %r100, %r101") "Lp_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra.uni Lp_end")
+                    (ins "mul.lo.u32 %r9, %r100, %r101") "Lp_top:" (ins "setp.ge.u32 %p1, %r7, %r9") (ins "@%p1 bra Lp_end")
                     (ins "div.u32 %r10, %r7, %r101") (ins "rem.u32 %r11, %r7, %r101") (ins "mad.lo.u32 %r12, %r10, %r102, %r11"))
               (addr "%rd20" "%rd1" "%r12" 4) (addr "%rd21" "%rd2" "%r7" 4)
               (list (ins "ld.global.nc.f32 %f20, [%rd20]") (ins "st.global.f32 [%rd21], %f20")
-                    (ins "add.u32 %r7, %r7, %r8") (ins "bra.uni Lp_top") "Lp_end:" (ins "ret") "}")))))
+                    (ins "add.u32 %r7, %r7, %r8") (ins "bra Lp_top") "Lp_end:" (ins "ret") "}")))))
 
   ;; ---------------------------------------------------------------------------
   ;; dtype dispatch
