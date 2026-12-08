@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5102,6 +5102,411 @@ function xavPolNegIsrCases() {
 }
 
 /**
+ * Positive regressions for the three sound IR-verifier refinements: (a) `and r, imm; je` zero-equality refinement,
+ * (b) aligned 8-byte `movsd` store overwriting a `'clob` spill slot, and (c) signed `cmp r, imm; jcc` proving `r != 7`
+ * clearing nil-only `nfx` (when `cd.ptr60` is clear).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolPosFp3Cases() {
+  return [
+    [
+      "fp3-pos-and-ri-je-zero",
+      true,
+      xavPolDump("xfn_fp3p1", 2n, [
+        [0n, "xfn_fp3p1"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 6n, 7n],
+        [31n, 6n, 7n],
+        [5n, "e", 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "fp3-pos-movsd-overwrite-clob",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_fp3p2a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_fp3p2a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 32n],
+            [9n, "xfn_fp3p2b"],
+            [3n, 5n, -16n, 6n],
+            [96n, 5n, -16n, 0n],
+            [95n, 1n, 5n, -16n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_fp3p2b", 0n, 80n, true, [[0n, "xfn_fp3p2b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ])
+    ],
+    [
+      "fp3-pos-nonnil-cmp-lea-extra-arg",
+      true,
+      xavPolDump("xfn_fp3p3", 0n, [
+        [0n, "xfn_fp3p3"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 1n, 16n],
+        [10n, 7n, 0n],
+        [5n, "e", 8n],
+        [4n, 1n, 7n],
+        [0n, 8n],
+        [10n, 1n, 8n],
+        [5n, "l", 9n],
+        [14n, 0n, 1n, -8n],
+        [71n, 512n, 0n],
+        [150n, 200n, 1n],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ]
+  ];
+}
+
+/** Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed. */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegFp3Cases() {
+  return [
+    [
+      "fp3-neg-and-ri-wrong-polarity",
+      true,
+      xavPolDump("xfn_fp3n1", 2n, [
+        [0n, "xfn_fp3n1"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 6n, 7n],
+        [31n, 6n, 7n],
+        [5n, "e", 9n],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-and-ri-copy-not-refined",
+      true,
+      xavPolDump("xfn_fp3n2", 2n, [
+        [0n, "xfn_fp3n2"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [4n, 2n, 8n],
+        [31n, 2n, 1n],
+        [1n, 6n, 2n],
+        [31n, 6n, 7n],
+        [5n, "e", 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [3n, 5n, -24n, 2n],
+        [9n, "rt_b_cons"],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-and-ri-retaddr-adr",
+      true,
+      xavPolDump("xfn_fp3n3", 2n, [
+        [0n, "xfn_fp3n3"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [2n, 0n, 5n, 8n],
+        [31n, 0n, -8n],
+        [5n, "e", 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [3n, 5n, -24n, 0n],
+        [9n, "rt_b_cons"],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-clob-movsd-load",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_fp3n4a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_fp3n4a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 32n],
+            [9n, "xfn_fp3n4b"],
+            [3n, 5n, -16n, 6n],
+            [95n, 0n, 5n, -16n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_fp3n4b", 0n, 80n, true, [[0n, "xfn_fp3n4b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "partial, vector or atomic access to a call-clobbered spill slot"
+    ],
+    [
+      "fp3-neg-clob-movsd-unaligned",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_fp3n5a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_fp3n5a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 32n],
+            [9n, "xfn_fp3n5b"],
+            [3n, 5n, -24n, 6n],
+            [96n, 5n, -20n, 0n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_fp3n5b", 0n, 80n, true, [[0n, "xfn_fp3n5b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "partial, vector or atomic access to a call-clobbered spill slot"
+    ],
+    [
+      "fp3-neg-clob-movsd-reload-gpr-root",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_fp3n6a",
+          2n,
+          80n,
+          true,
+          [
+            [0n, "xfn_fp3n6a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 2n],
+            [18n, 3n],
+            [20n, 7n],
+            [12n, 4n, 64n],
+            [9n, "xfn_fp3n6b"],
+            [3n, 5n, -40n, 6n],
+            [96n, 5n, -40n, 0n],
+            [2n, 0n, 5n, -40n],
+            [3n, 5n, -24n, 0n],
+            [9n, "rt_b_cons"],
+            [2n, 3n, 5n, -16n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_fp3n6b", 0n, 80n, true, [[0n, "xfn_fp3n6b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-clob-movsd-k57-adr",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_fp3n7a",
+          2n,
+          80n,
+          true,
+          [
+            [0n, "xfn_fp3n7a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 2n],
+            [18n, 3n],
+            [20n, 7n],
+            [12n, 4n, 64n],
+            [9n, "xfn_fp3n7b"],
+            [3n, 5n, -40n, 6n],
+            [2n, 1n, 5n, 8n],
+            [79n, 0n, 1n],
+            [96n, 5n, -40n, 0n],
+            [2n, 0n, 5n, -40n],
+            [35n, 0n, 3n],
+            [34n, 0n, 3n],
+            [3n, 5n, -24n, 0n],
+            [9n, "rt_b_cons"],
+            [2n, 3n, 5n, -16n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_fp3n7b", 0n, 80n, true, [[0n, "xfn_fp3n7b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-nonnil-heap-ptr-cmp8",
+      true,
+      xavPolDump("xfn_fp3n8", 0n, [
+        [0n, "xfn_fp3n8"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [9n, "rt_b_cons"],
+        [10n, 0n, 8n],
+        [5n, "l", 9n],
+        [14n, 1n, 0n, -8n],
+        [71n, 512n, 1n],
+        [150n, 200n, 1n],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-sym-ptr-cmp8",
+      true,
+      xavPolDump("xfn_fp3n9", 0n, [
+        [0n, "xfn_fp3n9"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [16n, 0n, "xsym_1"],
+        [10n, 0n, 8n],
+        [5n, "l", 9n],
+        [14n, 1n, 0n, -8n],
+        [71n, 512n, 1n],
+        [150n, 200n, 1n],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-wrong-bound-cmp7",
+      true,
+      xavPolDump("xfn_fp3n10", 0n, [
+        [0n, "xfn_fp3n10"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 0n, 7n],
+        [10n, 0n, 7n],
+        [5n, "l", 9n],
+        [14n, 1n, 0n, -8n],
+        [71n, 512n, 1n],
+        [150n, 200n, 1n],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ],
+    [
+      "fp3-neg-nonnil-wrong-polarity-jge",
+      true,
+      xavPolDump("xfn_fp3n11", 0n, [
+        [0n, "xfn_fp3n11"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [4n, 0n, 7n],
+        [10n, 0n, 8n],
+        [5n, "ge", 9n],
+        [14n, 1n, 0n, -8n],
+        [71n, 512n, 1n],
+        [150n, 200n, 1n],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ]
+  ];
+}
+
+/**
  * Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
  * the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
  */
@@ -5118,7 +5523,10 @@ function xavRunV1PolicyTests(rtA) {
           xavPolPosArityCases(),
           append(
             xavPolPosCloCases(),
-            append(xavPolPosS1Cases(), append(xavPolPosJtblCopyCases(), xavPolPosIsrCases()))
+            append(
+              xavPolPosS1Cases(),
+              append(xavPolPosJtblCopyCases(), append(xavPolPosIsrCases(), xavPolPosFp3Cases()))
+            )
           )
         )
       )
@@ -5142,7 +5550,10 @@ function xavRunV1PolicyTests(rtA) {
                   xavPolNegS1FrameCases(),
                   append(
                     xavPolNegS1NhrCases(),
-                    append(xavPolNegS1IpraCases(), append(xavPolNegS1R2Cases(), xavPolNegIsrCases()))
+                    append(
+                      xavPolNegS1IpraCases(),
+                      append(xavPolNegS1R2Cases(), append(xavPolNegIsrCases(), xavPolNegFp3Cases()))
+                    )
                   )
                 )
               )

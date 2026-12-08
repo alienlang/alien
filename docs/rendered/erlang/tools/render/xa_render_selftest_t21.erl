@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 13 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 14 fns, 0 structs | 7 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
 -export([xar_st_t18c_borrows/1]).
@@ -343,6 +343,79 @@ xar_t21b_chk_sym_cmt(Td) ->
         false -> nil
     end.
 
+%% Verify record-field key comments containing overlapping `/*`/`*/` (such as `:p/*/q`, `:/*/*/`, `:/**/*/`, `:*/*`)
+%% use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
+% local
+% !caps: (!io !fs !exec)
+% -spec xar_t21b_chk_rec_cmt(any()) -> boolean().
+xar_t21b_chk_rec_cmt(Td) ->
+    Src = ("(def rec-cmt ((r (record (|:p/*/q| i64) (|:/*/*/| i64) (|:/**/*/| i64) (|:*/*| i64)))) -> i64 10)\n" ++ "(def run-bor () -> i64 10)\n"),
+    Forms = al_cdr(xar_parse_lisp(Src)),
+    Rs = xar_st_m_rs(Src, Forms, "rust", nil),
+    GoS = xar_st_m_rs(Src, Forms, "go", nil),
+    Cpp = xar_st_m_rs(Src, Forms, "cpp", nil),
+    Sw = xar_st_m_rs(Src, Forms, "swift", nil),
+    Kt = xar_st_m_rs(Src, Forms, "kotlin", nil),
+    UnitOk = ((xar_cpp_sanitize_comment(":p/*/q", true) =:= ":p/ * /q") andalso
+        (xar_cpp_sanitize_comment(":/*/*/", true) =:= ":/ * / * /") andalso
+        (xar_cpp_sanitize_comment(":/**/*/", true) =:= ":/ ** / * /") andalso
+        (xar_cpp_sanitize_comment(":*/*", true) =:= ":* / *")),
+    TxtOk = case al_truthy(UnitOk) of
+        true ->
+            case al_truthy(xar_has_all(Rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64")) of
+                true ->
+                    case al_truthy(xar_has_all(GoS, ":p/ * /q int64", ":* / * int64", ":* / int64")) of
+                        true ->
+                            case al_truthy(xar_has_all(Cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t")) of
+                                true ->
+                                    case al_truthy(xar_has_all(Sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64")) of
+                                        true ->
+                                            case al_truthy(xar_has_all(Kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long")) of
+                                                true ->
+                                                    ((not al_truthy(xar_str_contains_p(Rs, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(GoS, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(Cpp, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(Sw, ":p/ */q"))) andalso
+                                                        (not al_truthy(xar_str_contains_p(Kt, ":p/ */q"))));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    FGo = xar_path_join(Td, "t21b_reccmt.go"),
+    _Wg = write_file(FGo, GoS),
+    GfOk = begin
+        {values, Ok, _E} = xar_validate_go(FGo),
+        Ok
+    end,
+    _Ug = xar_safe_unlink(FGo),
+    CppOk = xar_t21b_run_cpp(Td, Cpp, "10"),
+    RsPre = "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n",
+    RsOk = xar_t18_st_run_rust(
+        Td,
+        "t21b_reccmt",
+        RsPre,
+        Rs,
+        "fn main() { println!(\"{}\", run_bor()); }\n",
+        "10"
+    ),
+    case al_truthy(TxtOk) of
+        true ->
+            case al_truthy(GfOk) of
+                true ->
+                    case al_truthy(CppOk) of true -> RsOk; false -> nil end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 % local
 % !caps: (!io !fs !exec)
@@ -507,13 +580,18 @@ xar_st_t18c_borrows(Td) ->
     ),
     NestOk = xar_t21b_chk_cpp_nested(Td),
     ScmtOk = xar_t21b_chk_sym_cmt(Td),
+    RcmtOk = xar_t21b_chk_rec_cmt(Td),
     Ok = case al_truthy(POk) of
         true ->
             case al_truthy(SOk) of
                 true ->
                     case al_truthy(TcOk) of
                         true ->
-                            case al_truthy(NestOk) of true -> ScmtOk; false -> nil end;
+                            case al_truthy(NestOk) of
+                                true ->
+                                    case al_truthy(ScmtOk) of true -> RcmtOk; false -> nil end;
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -524,8 +602,8 @@ xar_st_t18c_borrows(Td) ->
         "t21b-borrow-views (9 views + compact + live toolchains)",
         Ok,
         case al_truthy(Ok) of
-            true -> "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt sanitize, and live toolchains OK";
-            false -> ("primary=" ++ al_str(POk) ++ " secondary=" ++ al_str(SOk) ++ " toolchains=" ++ al_str(TcOk) ++ " cpp-nested=" ++ al_str(NestOk) ++ " sym-cmt=" ++ al_str(ScmtOk))
+            true -> "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt/rec-cmt sanitize, and live toolchains OK";
+            false -> ("primary=" ++ al_str(POk) ++ " secondary=" ++ al_str(SOk) ++ " toolchains=" ++ al_str(TcOk) ++ " cpp-nested=" ++ al_str(NestOk) ++ " sym-cmt=" ++ al_str(ScmtOk) ++ " rec-cmt=" ++ al_str(RcmtOk))
         end
     ).
 

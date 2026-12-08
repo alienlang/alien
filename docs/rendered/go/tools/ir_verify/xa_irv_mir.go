@@ -3248,8 +3248,16 @@ func xavAmirUpdateVkindB(ins []any, prevIns any, prevVk int64, prevAux int64, pr
 		be := xavFpBaseEa(base, rsp, framed, fpm)
 		if (alTruthy(framed) && numberp(be)) {
 			roff := alWrap((alWrap((be + off)) + 8))
-			r1 := xavAmirTaintStoreRange(roff, alWrap((roff + width)), rslots)
-			return alValues(vk, func() any { if (!alTruthy(xavCdK57P(cd))) { return r1 }; return xavAmirAdrStoreRange(xavAlignDown8(roff), alWrap((roff + width)), r1) }(), nfx)
+			if ((op == 96) && ((roff & 7) == 0) && (roff <= -16)) {
+				return alValues(vk, xavRsPut(
+					rslots,
+					roff,
+					func() any { if alTruthy(xavCdK57P(cd)) { return alSym("adr") }; return true }(),
+				), nfx)
+			} else {
+				r1 := xavAmirTaintStoreRange(roff, alWrap((roff + width)), rslots)
+				return alValues(vk, func() any { if (!alTruthy(xavCdK57P(cd))) { return r1 }; return xavAmirAdrStoreRange(xavAlignDown8(roff), alWrap((roff + width)), r1) }(), nfx)
+			}
 		} else {
 			return alValues(vk, rslots, nfx)
 		}

@@ -178,15 +178,15 @@ def xar_cpp_sanitize_comment_loop(s, i, n, seg, is_block, acc):
         elif (al_num_eq(cc, 63) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 63)):
             return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("? ", xar_cge_flush(s, seg, i, acc)))
         elif (al_truthy(is_block) and
-            al_num_eq(cc, 42) and
             (al_wrap((i + 1)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
-            return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", xar_cge_flush(s, seg, i, acc)))
-        elif (al_truthy(is_block) and
-            al_num_eq(cc, 47) and
-            (al_wrap((i + 1)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 42)):
-            return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("/ *", xar_cge_flush(s, seg, i, acc)))
+            al_truthy((
+                lambda d:
+                    (
+                        (al_bool(al_num_eq(cc, 42)) and al_bool(al_num_eq(d, 47))) or
+                        (al_bool(al_num_eq(cc, 47)) and al_bool(al_num_eq(d, 42)))
+                    )
+            )(al_at(s, al_wrap((i + 1)))))):
+            return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
         elif (al_num_eq(cc, 226) and
             (al_wrap((i + 2)) < n) and
             al_num_eq(al_at(s, al_wrap((i + 1))), 128) and

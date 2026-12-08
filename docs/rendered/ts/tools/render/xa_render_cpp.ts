@@ -226,15 +226,15 @@ export function xarCppSanitizeCommentLoop(s: unknown, i: unknown, n: unknown, se
     } else if (((cc === 63n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 63n))) {
       return xarCppSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons("? ", xarCgeFlush(s, seg, i, acc)));
     } else if ((al_truthy(isBlock) &&
-      (cc === 42n) &&
       (al_wrap((i + 1n)) < n) &&
-      (al_at(s, al_wrap((i + 1n))) === 47n))) {
-      return xarCppSanitizeCommentLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), isBlock, cons("* /", xarCgeFlush(s, seg, i, acc)));
-    } else if ((al_truthy(isBlock) &&
-      (cc === 47n) &&
-      (al_wrap((i + 1n)) < n) &&
-      (al_at(s, al_wrap((i + 1n))) === 42n))) {
-      return xarCppSanitizeCommentLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), isBlock, cons("/ *", xarCgeFlush(s, seg, i, acc)));
+      al_truthy((() => {
+        const d = al_at(s, al_wrap((i + 1n)));
+        return (
+          (al_bool((cc === 42n)) && al_bool((d === 47n))) ||
+          (al_bool((cc === 47n)) && al_bool((d === 42n)))
+        );
+      })()))) {
+      return xarCppSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons(" ", xarCgeFlush(s, seg, al_wrap((i + 1n)), acc)));
     } else if (((cc === 226n) &&
       (al_wrap((i + 2n)) < n) &&
       (al_at(s, al_wrap((i + 1n))) === 128n) &&
