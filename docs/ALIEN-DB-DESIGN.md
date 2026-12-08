@@ -8,7 +8,7 @@
 
 # AlienDB: Native Embedded & Distributed Database for Alien (`db`)
 
-- **Status**: Draft v3.0 (Wave 14 sync: AlienQL-only, 366 machine-checked public proofs, 73 modules / 46,997 LOC split into 25 core / lite and 48 opt-in modules)
+- **Status**: Draft v3.0 (Wave 14 sync: AlienQL-only, 366 machine-checked public proofs, 74 modules / 47,076 LOC split into 26 core / lite and 48 opt-in modules)
 - **Scope**: Opt-in Extension (`lib/db/`, `tests/db/`, `bench/db/`, `bench/verify/db/`, `docs/ALIEN-DB-DESIGN.md`)
 - **Core Alien Impact**: **Zero stock cost** (same principle as ACR: zero bytes added to default Alien compiler, embedded stdlib, or static ELF64 binaries unless explicitly imported or enabled; gated by build artifact byte-parity check)
 
@@ -157,7 +157,7 @@ To avoid running separate relational + cache + graph + invalidation stacks for e
 
 ### 2.4 Pay-For-What-You-Use Core / Opt-In Boundary (Wave 12)
 - **Rule**: a core / lite module may import only `result`, `std/*`, `math` and other core modules; `acr_alnr_srv` alone may also import `acr_net`. Opt-in modules may import the core, never the reverse, so a program that imports only core modules links none of the vector, FTS, JSONB GIN, graph, SQL-render, agent-memory, HTAP or cluster code.
-- **Enforcement**: `tests/db/w12_lite_import_gate_test.aln` parses every `(import ...)` form in `lib/db/` outside strings and comments, computes each core module's transitive closure and fails closed on any other module, including 2-hop and external leaks (its unit regressions check `db.vector_quant`, `dw.db_bridge`, `acr_raft` and `acr_net`). It reports 25/25 core modules with 0 disallowed imports. Lean section 33 proves closed-allowlist closure soundness and the unreachability of heavy modules.
+- **Enforcement**: `tests/db/w12_lite_import_gate_test.aln` parses every `(import ...)` form in `lib/db/` outside strings and comments, computes each core module's transitive closure and fails closed on any other module, including 2-hop and external leaks (its unit regressions check `db.vector_quant`, `dw.db_bridge`, `acr_raft` and `acr_net`). It reports 26/26 core modules with 0 disallowed imports. Lean section 33 proves closed-allowlist closure soundness and the unreachability of heavy modules.
 - **Refactors that made the split possible**: GIN containment moved from `jsonb` to `jsonb_gin`; multimodal AQL from `aql` to `aql_multi`; AJNB column validation from `pager_schema` to `pager_schema_jsonb`; HNSW / BM25 vacuum from `pitr` to `pitr_multi`; AlienGraph SQL from `graph` to `graph_sql`; the shared Wasm accounts schema into `embed_wasm_accounts`.
 - **Measured effect** (`gzip -9 -n`, `bench/db/results_lite_sizes_w12.json`, stripped release Wasm & current C-ABI): `embed_lite_wasm` `91,904 B` (**89.75 KiB**) vs `182.2 KiB` for `embed_wasm` (**50.74%** smaller, **3.66x** smaller than `sql.js`; historical W13-2 `99.1 KiB`, Wave 12 `115.4 KiB`); the `aql` core ELF `290.6 KiB` vs `535.3 KiB` for `aql_multi` on x86-64 (**45.72%** smaller); `embed_lite_c` `191.0 KiB` on arm64 Darwin, `194.3 KiB` on AArch64 Linux and `206.9 KiB` on x86-64.
 - **Boundary cost**: lite profiles do not include multimodal search or JSONB containment, and C-ABI savings (`7.67%` to `10.81%`) are smaller than Wasm savings (`50.74%`) because the store, B+Tree and runtime dominate native objects.
@@ -591,15 +591,15 @@ Full tables with methodology, every arm and honest gaps live in the [User Guide,
 
 Every `.aln` module obeys Alien's Wave R0 modularity caps (`<= 2,000 LOC/file`, `<= 150 LOC/fn`, target `<= 80-100 LOC/fn`, concise `;;` docblocks, zero em dashes, `alien-fmt --check`).
 
-### 7.1 Module Map (73 Modules, 46,997 LOC)
+### 7.1 Module Map (74 Modules, 47,076 LOC)
 
-All 73 `lib/db/*.aln` modules build under `--strict-types -O2` (**73/73 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects); the largest file is `wal.aln` at `1,995` LOC (cap `2,000`; `pager.aln` is `1,974`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `46,997`. There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](ALIEN-DB-GUIDE.md#2-module-map). The first four layers are the 25-module core / lite profile (17,481 LOC) checked by the import-graph gate (§2.4); the last five are the 48 opt-in modules (29,516 LOC).
+All 74 `lib/db/*.aln` modules build under `--strict-types -O2` (**74/74 PASS**: ACR modules with `--acr`, C-ABI and Wasm modules as `--lib` objects); the largest file is `wal.aln` at `1,995` LOC (cap `2,000`; `pager.aln` is `1,974`), and the per-layer totals below sum to the exact `wc -l lib/db/*.aln` total of `47,076`. There are zero SQL execution modules and zero PostgreSQL wire modules; `sql_render.aln` only renders. Per-module responsibilities are in the [User Guide module map](ALIEN-DB-GUIDE.md#2-module-map). The first four layers are the 26-module core / lite profile (17,560 LOC) checked by the import-graph gate (§2.4); the last five are the 48 opt-in modules (29,516 LOC).
 
 | Layer | Modules (LOC) | Total |
 |---|---|---:|
 | **Core: pure engine** (`--caps none`) | `types` (826), `btree` (859), `cidx` (224), `store` (1,200), `dense` (139), `dsl` (194), `ssi` (638), `aql` (839), `aql_opt` (468) | 9 modules, 5,387 LOC |
 | **Core: storage & durability** (`!fs !fs-ro !try`; `wal` keeps a pure codec, `pager_gap` / `pager_inline` are pure) | `wal` (1,995), `wal_fast` (337), `storage` (952), `pager` (1,974), `pager_wb` (499), `pager_gap` (483), `pager_inline` (365), `pager_mmap` (503), `pager_schema` (1,636), `pitr` (1,171) | 10 modules, 9,915 LOC |
-| **Core: embedded lite** (`--lib`) | `embed_c` (261), `embed_reactive` (360), `embed_wasm_accounts` (272), `embed_lite_wasm` (343), `embed_lite_c` (217) | 5 modules, 1,453 LOC |
+| **Core: embedded lite** (`--lib`) | `embed_c` (261), `embed_reactive` (91), `embed_reactive_core` (348), `embed_wasm_accounts` (272), `embed_lite_wasm` (343), `embed_lite_c` (217) | 6 modules, 1,532 LOC |
 | **Core: network server** (`--acr`) | `acr_alnr_srv` (726) | 1 module, 726 LOC |
 | **Opt-in: pure multimodal & tooling** (`--caps none`) | `aql_multi` (214), `branch` (161), `chaos_disk` (269), `sql_render` (567), `graph` (354), `graph_sql` (61), `vector` (1,598), `vector_quant` (789), `vector_1m` (870), `fts` (1,499), `fts_codec` (537), `jsonb` (1,300), `jsonb_gin` (648), `ai_memory` (401), `pitr_multi` (80) | 15 modules, 9,348 LOC |
 | **Opt-in: storage extensions & backup** (`!fs !fs-ro !try`; `backup_enc` is pure) | `pager_schema_jsonb` (53), `pager_vacuum` (443), `tier25` (1,502), `tier25_auto` (612), `vector_1m_io` (442), `backup_enc` (747) | 6 modules, 3,799 LOC |
