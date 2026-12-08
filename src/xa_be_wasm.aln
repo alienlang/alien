@@ -130,6 +130,9 @@
 ;; Absolute address of the c-str scratch arena top offset (TC[70080]).
 (def xa-be-wasm-tc-cstr-top () (fx+ (xa-be-wasm-tc-base) 70080))
 
+;; Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks).
+(def xa-be-wasm-tc-arena-save () (fx+ (xa-be-wasm-tc-base) 70088))
+
 ;; Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
 ;; top, $act} at offsets 0..40.
 (def xa-be-wasm-host-rec-size () 48)
@@ -1497,16 +1500,20 @@
     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_host_exit" mc))
     (xa-obj-wasm-unreachable)))
 
-;; Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
-;; when it differs from TC[65496].
+;; Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
 (def xa-be-wasm-unwind-arena-to (tgt mc acc)
-  (->> acc
-    (xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0)
-    (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82)
-    (xa-obj-wasm-if 64)
-    (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1)
-    (xa-obj-wasm-call (xa-be-wasm-fidx "rt_arena_unwind_to_depth" mc))
-    (xa-obj-wasm-end)))
+  (let* ((uw (xa-be-wasm-fn-info "rt_w2p_wasm_arena_unwind" mc))
+         (a0 (if (null uw) acc
+               (xa-be-wasm-asm acc
+                 (i32 (xa-be-wasm-tc-arena-save)) (mem 41 3 0) (i64 0) (op 82) (if 64)
+                 (gget (xa-be-wasm-g-ssp)) (call (nth 0 uw)) (end)))))
+    (->> a0
+      (xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0)
+      (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82)
+      (xa-obj-wasm-if 64)
+      (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1)
+      (xa-obj-wasm-call (xa-be-wasm-fidx "rt_arena_unwind_to_depth" mc))
+      (xa-obj-wasm-end))))
 
 ;; Release FFI cleanup buffers down to the list head pushed by the reversed fragment tgt, calling rt_ffi_cleanup_unwind
 ;; only when it differs from TC[70064].

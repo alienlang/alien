@@ -3786,7 +3786,7 @@ def xa_air_rt_pal_vdso_resolver():
         ]
     ]
 
-# Emit stock clock dispatch and its compiler-visible builtin override. Keep all other targets on their old paths.
+# Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 # local
 def xa_air_rt_pal_vdso_clock():
     return [
@@ -3819,6 +3819,95 @@ def xa_air_rt_pal_vdso_clock():
         ],
         [
             sym("routine"),
+            "rt_pal_vdso_gettime",
+            [[sym("clk"), sym("i64")], [sym("ts_i"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [sym("static"), [sym("tailcall"), "rt_pal_vdso_gettime_raw", sym("clk"), sym("ts_i")]],
+                [
+                    sym("linux-glibc"),
+                    [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [
+                                sym("sext"),
+                                sym("i64"),
+                                [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "clock_gettime", 0, sym("clk"), sym("ts_i")]]
+                            ],
+                            0
+                        ],
+                        [sym("ret"), 0]
+                    ],
+                    [sym("ret"), [sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]
+                ],
+                [sym("linux"), [sym("tailcall"), "rt_pal_vdso_gettime_raw", sym("clk"), sym("ts_i")]],
+                [sym("portable"), [sym("ret"), [sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_pal_vdso_gettime_raw",
+            [[sym("clk"), sym("i64")], [sym("ts_i"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("linux"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("clo"), sym("i64"), [sym("val->i64"), [sym("data"), "rt_vdso_clock_clo"]]],
+                            [sym("entry"), sym("i64"), [sym("+"), sym("clo"), 8]],
+                            [sym("fn"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("entry")], 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("fn"), 0],
+                            [sym("set!"), sym("fn"), [sym("call"), "rt_pal_vdso_probe", sym("entry")]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">"), sym("fn"), 0],
+                                [
+                                    sym("=="),
+                                    [
+                                        sym("sext"),
+                                        sym("i64"),
+                                        [
+                                            sym("trunc"),
+                                            sym("i32"),
+                                            [
+                                                sym("val->i64"),
+                                                [
+                                                    sym("call-clo"),
+                                                    [sym("i64->val"), [sym("or"), sym("clo"), 4]],
+                                                    [sym("i64->val"), sym("clk")],
+                                                    [sym("i64->val"), sym("ts_i")]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    0
+                                ]
+                            ],
+                            [sym("ret"), 0]
+                        ],
+                        [sym("ret"), [sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]
+                    ]
+                ],
+                [sym("portable"), [sym("ret"), [sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_b_sys_time_ns",
             None,
             sym("->"),
@@ -3833,57 +3922,18 @@ def xa_air_rt_pal_vdso_clock():
                     [
                         sym("linux"),
                         [
-                            sym("let*"),
-                            [
-                                [sym("ts-i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
-                                [sym("clo"), sym("i64"), [sym("val->i64"), [sym("data"), "rt_vdso_clock_clo"]]],
-                                [sym("entry"), sym("i64"), [sym("+"), sym("clo"), 8]],
-                                [sym("fn"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("entry")], 0]]
-                            ],
+                            sym("let"),
+                            [[sym("ts-i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]]],
                             [
                                 sym("if"),
-                                [sym("=="), sym("fn"), 0],
-                                [sym("set!"), sym("fn"), [sym("call"), "rt_pal_vdso_probe", sym("entry")]]
+                                [sym("!="), [sym("call"), "rt_pal_vdso_gettime", 1, sym("ts-i")], 0],
+                                [sym("ret"), [sym("fix-word"), 0]]
                             ],
                             [
-                                sym("if"),
+                                sym("let"),
                                 [
-                                    sym("or"),
-                                    [sym("<="), sym("fn"), 0],
-                                    [
-                                        sym("!="),
-                                        [
-                                            sym("sext"),
-                                            sym("i64"),
-                                            [
-                                                sym("trunc"),
-                                                sym("i32"),
-                                                [
-                                                    sym("val->i64"),
-                                                    [
-                                                        sym("call-clo"),
-                                                        [sym("i64->val"), [sym("or"), sym("clo"), 4]],
-                                                        [sym("i64->val"), 1],
-                                                        [sym("i64->val"), sym("ts-i")]
-                                                    ]
-                                                ]
-                                            ]
-                                        ],
-                                        0
-                                    ]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("!="), [sym("sys"), sym("clock_gettime"), 1, sym("ts-i")], 0],
-                                    [sym("ret"), [sym("fix-word"), 0]]
-                                ]
-                            ],
-                            [
-                                sym("let*"),
-                                [
-                                    [sym("ts"), sym("ptr"), [sym("i64->ptr"), sym("ts-i")]],
-                                    [sym("sec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 0]],
-                                    [sym("ns"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 8]]
+                                    [sym("sec"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ts-i")], 0]],
+                                    [sym("ns"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ts-i")], 8]]
                                 ],
                                 [
                                     sym("if"),
@@ -3929,6 +3979,39 @@ def xa_air_rt_pal_vdso_clock():
                     [sym("ret"), [sym("fix-word"), [sym("shl"), sym("tot"), 3]]]
                 ],
                 [sym("ret"), [sym("call-rt"), "rt_u64_to_val", sym("tot")]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 1],
+            [
+                sym("let"),
+                [[sym("ts-i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]]],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts-i")], 0, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts-i")], 8, 0],
+                [
+                    sym("if"),
+                    [sym("<"), [sym("call"), "rt_pal_vdso_gettime", 0, sym("ts-i")], 0],
+                    [sym("ret"), [sym("fix-word"), -8]]
+                ],
+                [
+                    sym("let"),
+                    [[sym("sec"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ts-i")], 0]]],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym(">="), sym("sec"), 0],
+                            [sym("=="), [sym("sar"), [sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                        ],
+                        [sym("ret"), [sym("fix-word"), [sym("shl"), sym("sec"), 3]]]
+                    ],
+                    [sym("ret"), [sym("fix-word"), -8]]
+                ]
             ]
         ]
     ]

@@ -38,6 +38,7 @@
 #if defined(ALIEN_TOUCH_ANDROID_SHIM)
 /* Compile-only shim for off-NDK cross-object checks. Not ABI-compatible with ART. */
 void *malloc(size_t len);
+void *calloc(size_t nmemb, size_t size);
 void  free(void *ptr);
 typedef int8_t   jbyte;
 typedef int32_t  jint;
@@ -69,6 +70,7 @@ struct JNINativeInterface_ {
     void       (*SetByteArrayRegion)(void *env, jbyteArray arr, jsize start, jsize len, const jbyte *buf);
     void       (*SetIntArrayRegion)(void *env, jintArray arr, jsize start, jsize len, const jint *buf);
     void       (*SetLongArrayRegion)(void *env, jlongArray arr, jsize start, jsize len, const jlong *buf);
+    void       (*GetLongArrayRegion)(void *env, jlongArray arr, jsize start, jsize len, jlong *buf);
 };
 typedef const struct JNINativeInterface_ *JNIEnv;
 typedef int am_mutex_t;
@@ -90,6 +92,7 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #include "am_anim.h"
 #include "am_primitives.h"
 #include "am_ambp_stream.h"
+#include "am_layout_v2.h"
 
 /* ========================================================================= */
 /* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
@@ -150,6 +153,10 @@ typedef struct {
     AmAnimEngine *anim;
     AmAmbsHostGate *ambs_gate;
     uint8_t        *ambs_buf;
+    AmVarList       varlist;
+    int32_t        *varlist_heights;
+    int64_t        *varlist_bit;
+    bool            varlist_inited;
 #ifdef AM_JNI_HAS_DEV_TAPE
     AmJniDevTape *dev_tape;
     bool          tape_recording;
@@ -184,6 +191,12 @@ static AmApp *slot_detach(AmJniSlot *slot) {
     slot->ambs_gate = NULL;
     free(slot->ambs_buf);
     slot->ambs_buf = NULL;
+    free(slot->varlist_heights);
+    slot->varlist_heights = NULL;
+    free(slot->varlist_bit);
+    slot->varlist_bit = NULL;
+    slot->varlist = (AmVarList){0};
+    slot->varlist_inited = false;
 #ifdef AM_JNI_HAS_DEV_TAPE
     free(slot->dev_tape);
     slot->dev_tape = NULL;
@@ -1974,4 +1987,200 @@ Java_com_alien_touch_AlienJniBridge_nativeAmbsAbortInflight(JNIEnv *env, jclass 
         am_ambs_gate_abort_inflight(g_slots[idx].ambs_gate);
     }
     slot_release(idx);
+}
+
+/* ========================================================================= */
+/* Wave 14C: Variable-Height LazyList (AmVarList) & Native Primitives JNI    */
+/* ========================================================================= */
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeVarListInit(JNIEnv *env, jclass cls,
+                                                      jlong handle, jint count, jint defaultHQ4) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    if (count <= 0 || (uint32_t)count > AM_VARLIST_MAX_ITEMS) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    uint32_t n = (uint32_t)count;
+    int32_t *nh = (int32_t *)calloc((size_t)n, sizeof(int32_t));
+    if (nh == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_OOM;
+    }
+    int64_t *nb = (int64_t *)calloc((size_t)n + 1U, sizeof(int64_t));
+    if (nb == NULL) {
+        free(nh);
+        slot_release(idx);
+        return (jint)AM_ERR_OOM;
+    }
+    AmVarList next = {0};
+    rc = am_varlist_init(&next, nh, nb, n, n, NULL, (int32_t)defaultHQ4);
+    if (rc != AM_OK) {
+        free(nh);
+        free(nb);
+        slot_release(idx);
+        return (jint)rc;
+    }
+    free(g_slots[idx].varlist_heights);
+    free(g_slots[idx].varlist_bit);
+    g_slots[idx].varlist_heights = nh;
+    g_slots[idx].varlist_bit = nb;
+    g_slots[idx].varlist = next;
+    g_slots[idx].varlist_inited = true;
+    slot_release(idx);
+    return (jint)AM_OK;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeVarListSetHeightAnchored(
+    JNIEnv *env, jclass cls, jlong handle, jint itemIdx, jint newHQ4,
+    jint anchorIdx, jlong oldScrollQ4, jlong viewportHQ4, jlongArray outDeltaScroll) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    if (!g_slots[idx].varlist_inited || itemIdx < 0 || anchorIdx < 0 ||
+        outDeltaScroll == NULL || (*env)->GetArrayLength(env, outDeltaScroll) < 2 ||
+        (*env)->ExceptionCheck(env)) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    int64_t delta = 0, new_scroll = 0;
+    rc = am_varlist_set_height_anchored(&g_slots[idx].varlist, (uint32_t)itemIdx,
+                                        (int32_t)newHQ4, (uint32_t)anchorIdx,
+                                        (int64_t)oldScrollQ4, (int64_t)viewportHQ4,
+                                        &delta, &new_scroll);
+    if (rc == AM_OK) {
+        jlong pair[2] = {(jlong)delta, (jlong)new_scroll};
+        (*env)->SetLongArrayRegion(env, outDeltaScroll, 0, 2, pair);
+        if ((*env)->ExceptionCheck(env)) rc = AM_ERR_INVALID;
+    }
+    slot_release(idx);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeVarListWindow(
+    JNIEnv *env, jclass cls, jlong handle, jlong scrollYQ4, jlong viewportHQ4,
+    jint overscan, jlongArray outWindow) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    if (!g_slots[idx].varlist_inited || overscan < 0 ||
+        outWindow == NULL || (*env)->GetArrayLength(env, outWindow) < 6 ||
+        (*env)->ExceptionCheck(env)) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    AmVarListWindow win = {0};
+    rc = am_varlist_window_checked(&g_slots[idx].varlist, (int64_t)scrollYQ4,
+                                   (int64_t)viewportHQ4, (uint32_t)overscan, &win);
+    jlong vals[6] = {
+        (jlong)win.first_idx, (jlong)win.end_idx, (jlong)win.window_origin_y_q4,
+        (jlong)win.content_h_q4, (jlong)win.max_scroll_q4, (jlong)win.clamped_scroll_q4
+    };
+    (*env)->SetLongArrayRegion(env, outWindow, 0, 6, vals);
+    if ((*env)->ExceptionCheck(env)) rc = AM_ERR_INVALID;
+    slot_release(idx);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeStickyHeader(
+    JNIEnv *env, jclass cls, jlongArray ids, jlongArray tops, jlongArray heights,
+    jlong scrollYQ4, jlongArray outPinned) {
+    (void)cls;
+    if (outPinned == NULL || (*env)->GetArrayLength(env, outPinned) < 2 ||
+        (*env)->ExceptionCheck(env)) {
+        return (jint)AM_ERR_INVALID;
+    }
+    if ((int64_t)scrollYQ4 < -AM_VARLIST_COORD_MAX || (int64_t)scrollYQ4 > AM_VARLIST_COORD_MAX) {
+        return (jint)AM_ERR_INVALID;
+    }
+    if (ids == NULL || tops == NULL || heights == NULL) return (jint)AM_ERR_INVALID;
+    jsize n = (*env)->GetArrayLength(env, ids);
+    if ((*env)->ExceptionCheck(env) || n < 0 || n > 4096 ||
+        (*env)->GetArrayLength(env, tops) != n ||
+        (*env)->GetArrayLength(env, heights) != n ||
+        (*env)->ExceptionCheck(env)) {
+        return (jint)AM_ERR_INVALID;
+    }
+    if (n == 0) return 0;
+
+    AmPrimSection stack_buf[128];
+    AmPrimSection *secs = (n <= 128) ? stack_buf : (AmPrimSection *)malloc((size_t)n * sizeof(AmPrimSection));
+    if (secs == NULL) return (jint)AM_ERR_OOM;
+
+    jlong id_chunk[128], top_chunk[128], h_chunk[128];
+    int64_t prev_top = -AM_VARLIST_COORD_MAX;
+    bool ok = true;
+    for (jsize base = 0; base < n && ok; base += 128) {
+        jsize cnt = (n - base < 128) ? (n - base) : 128;
+        (*env)->GetLongArrayRegion(env, ids, base, cnt, id_chunk);
+        (*env)->GetLongArrayRegion(env, tops, base, cnt, top_chunk);
+        (*env)->GetLongArrayRegion(env, heights, base, cnt, h_chunk);
+        if ((*env)->ExceptionCheck(env)) { ok = false; break; }
+        for (jsize j = 0; j < cnt; ++j) {
+            int64_t tp = (int64_t)top_chunk[j];
+            int64_t hh = (int64_t)h_chunk[j];
+            if (tp < -AM_VARLIST_COORD_MAX || tp > AM_VARLIST_COORD_MAX ||
+                hh < 0 || hh > AM_PRIM_MAX_EXTENT_Q4 ||
+                ((base + j) > 0 && tp < prev_top)) {
+                ok = false;
+                break;
+            }
+            prev_top = tp;
+            secs[base + j].id = (int64_t)id_chunk[j];
+            secs[base + j].top = tp;
+            secs[base + j].height = hh;
+        }
+    }
+    int rc = AM_ERR_INVALID;
+    if (ok) {
+        AmPrimPinned pin = {0, 0};
+        if (am_prim_sticky_header(secs, (size_t)n, (int64_t)scrollYQ4, &pin)) {
+            jlong out_pair[2] = {(jlong)pin.id, (jlong)pin.y};
+            (*env)->SetLongArrayRegion(env, outPinned, 0, 2, out_pair);
+            rc = (*env)->ExceptionCheck(env) ? AM_ERR_INVALID : 1;
+        } else {
+            rc = 0;
+        }
+    }
+    if (secs != stack_buf) free(secs);
+    return (jint)rc;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_touch_AlienJniBridge_nativePullStep(JNIEnv *env, jclass cls,
+                                                   jlong state, jint ev, jlong dragQ4) {
+    (void)env; (void)cls;
+    return (jlong)am_prim_pull_step((AmPrimGesture)state, (AmPrimEvent)ev, (int64_t)dragQ4);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeSheetStep(JNIEnv *env, jclass cls,
+                                                    jlong state, jint ev, jlong yQ4,
+                                                    jlong velQ4, jlong vpHQ4, jlong kbQ4,
+                                                    jlong peekQ4, jlong topQ4, jboolean dismiss) {
+    (void)env; (void)cls;
+    return (jlong)am_prim_sheet_step((AmPrimGesture)state, (AmPrimEvent)ev, (int64_t)yQ4,
+                                     (int64_t)velQ4, (int64_t)vpHQ4, (int64_t)kbQ4,
+                                     (int64_t)peekQ4, (int64_t)topQ4, dismiss != 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeSwipeStep(JNIEnv *env, jclass cls,
+                                                    jlong state, jint ev, jlong travelQ4,
+                                                    jlong rowWQ4, jlong actionWQ4) {
+    (void)env; (void)cls;
+    return (jlong)am_prim_swipe_step((AmPrimGesture)state, (AmPrimEvent)ev, (int64_t)travelQ4,
+                                     (int64_t)rowWQ4, (int64_t)actionWQ4);
 }

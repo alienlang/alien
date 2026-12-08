@@ -21,6 +21,7 @@
   (import acr_net :as net)
   (import crypto :as crypto)
   (import json :as json)
+  (import uri :as uri)
   (import web.types :as wt)
   (import web.html :as html)
   (import mvc.core :as core)
@@ -486,8 +487,41 @@
   (def- binding ((ctx mt/MvcCtx) (tenant (? str))) -> lc/LiveBinding
     (let ((w (who ctx))) (lc/make-livebinding (tenant-key ctx tenant) (at w 0) (at w 2) "")))
 
-  ;; Registry key of the request's mount.
-  (def- key-of ((ctx mt/MvcCtx) (mount str)) -> str (let ((w (who ctx))) (lr/live-key (at w 0) (at w 1) mount)))
+  ;; Lexicographic byte comparison a < b from offset i.
+  (def- str-lt ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt a b (fx+ i 1) na nb))))
+
+  ;; Insert string s into sorted list xs in ascending lexicographic order.
+  (def- str-insert ((s str) (xs (list str))) -> (list str)
+    (cond ((null xs) (list s)) ((str-lt s (car xs) 0 (len s) (len (car xs))) (cons s xs))
+          (t (cons (car xs) (str-insert s (cdr xs))))))
+
+  ;; Sort string list xs in ascending lexicographic order.
+  (def- str-sort ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (str-sort (cdr xs) (str-insert (car xs) acc))))
+
+  ;; Percent-encode one path parameter key or value (falling back to a disjoint %00-prefixed hex encoding on Err).
+  (def- enc-param ((s str)) -> str
+    (match (uri/uri-encode-component s) ((res/Ok e) e) ((res/Err _) (cat "%00" (crypto/hex-encode s)))))
+
+  ;; Canonical sorted URL-encoded query suffix of path parameters ps over keys ks.
+  (def- scope-pairs ((ps (map str str)) (ks (list str)) (acc str)) -> str
+    (if (null ks) acc
+      (let* ((k (car ks)) (p (cat (enc-param k) "=" (enc-param (get-or ps k "")))))
+        (scope-pairs ps (cdr ks) (if (equal acc "") p (cat acc "&" p))))))
+
+  ;; Scoped mount identifier: mount when the route has no path captures, else mount?<sorted k=v pairs>.
+  (def- scoped-mount ((ctx mt/MvcCtx) (mount str)) -> str
+    (let ((ps (mt/mvcctx-path-params ctx)))
+      (if (fx= (len ps) 0) mount (cat mount "?" (scope-pairs ps (str-sort (map-keys ps) nil) "")))))
+
+  ;; Registry key of the request's mount (isolated per captured route parameter tuple).
+  (def- key-of ((ctx mt/MvcCtx) (mount str)) -> str (let ((w (who ctx))) (lr/live-key (at w 0) (at w 1) (scoped-mount ctx mount))))
 
   ;; Fence the request's mount (a request-triggered fence): 'fenced, 'timeout or 'refused.
   (def live-fence ((reg lr/LiveRegistry) (ctx mt/MvcCtx) (mount str)) -> sym (!io !actors !try)
@@ -558,7 +592,7 @@
            ((lr/LrBound _ ch)
             (if (null (probe-session reg ctx mount tenant)) (respond 503 "" 1)
               (page svc ctx (cfg-json (live-base (wt/webreq-path (mt/mvcctx-req ctx)) mount) mount inst ch 0 0) (lc/livesnap-root snap))))
-           (_ (safe-tell sp (lr/LsStop gen 0)) (release reg ctx mount gen) (respond 503 "" 1)))))))
+           (r (safe-tell sp (lr/LsStop gen 0)) (release reg ctx mount gen) (reply->resp r)))))))
 
   ;; :init inside xa-try so a raise releases the reservation at once instead of stranding it for 5 s.
   (def- (init-try s) ((init (fn (app/MvcServices mt/MvcCtx) (res/Result s str) (!io !actors !try !fs-ro !fs)))
@@ -596,7 +630,7 @@
                 (s (mt/mvcctx-session ctx)) (uid (mt/sessiondata-uid s)) (sid (mt/sessiondata-sid s)) (ep (mt/sessiondata-epoch s))
                 (u (mt/mvcctx-user ctx)))
            (reply->resp (lr/live-reg-call reg
-                          (lr/LrEvent ref (lr/live-key uid sid mount) (lc/make-livebinding tenant uid ep "") ev
+                          (lr/LrEvent ref (key-of ctx mount) (lc/make-livebinding tenant uid ep "") ev
                             (lc/make-livereqctx uid (if (null u) 'none (mt/authuser-role u)) tenant ep (wt/reqenv-now-unix (mt/mvcctx-env ctx)))
                             ctx (fx+ ref (fx* ms 1000000)) me)
                           ref (fx+ ms 200))))))))
