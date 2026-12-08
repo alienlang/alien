@@ -25,6 +25,11 @@
 ;;;     dh0) are stored in the active precision (unscaled f16 gradients below ~6.1e-5 can underflow
 ;;;     unless paired with dynamic loss scaling via lib/ml/mixed_precision.aln). Bias and tower-1
 ;;;     weight gradient reductions use atom.global.add.f32, so f32 rounding order is non-deterministic.
+;;;
+;;; Launch safety: every kernel loads each slice's element count and traps fail-closed before touching
+;;; global memory unless blockDim.x == 256, every slice holds the elements its u32 scalars imply (each
+;;; count below 2^32) and, for the gate kernels, T * E <= 1024. Vector paths run only on vector-aligned
+;;; bases; element-aligned (DLPack) buffers take the scalar path with the same coverage.
 
 (module ml.cuda_mmoe_fused
   (export MmoeCfg make-mmoecfg mmoecfg-p mmoecfg-prec mmoecfg-train mmoecfg-b mmoecfg-in-dim
@@ -159,7 +164,8 @@
             "  .reg .f32 %f<80>;")
       (if (fx> smem 0) (list (cat "  .shared .align 16 .b8 mmoe_smem[" (str smem) "];")) nil)))
 
-  ;; Loads slice pointers into %rd1.., u32 scalars into %r100.., f32 scalars into %f60..
+  ;; Loads slice pointers into %rd1.. with their element counts into %rd20.., u32 scalars into %r100.., f32 scalars
+  ;; into %f60.. (the counts feed the fail-closed launch guard).
   (def- load-params ((ps (list any)) (rd i64) (ru i64) (rf i64)) -> (list str)
     (if (null ps) nil
       (let ((k (car (car ps))) (n (cdr (car ps))))
@@ -173,8 +179,74 @@
           (t
            (let ((reg (rg "rd" rd)))
              (append (list (ins (cat "ld.param.u64 " reg ", [p_" n "]"))
-                           (ins (cat "cvta.to.global.u64 " reg ", " reg)))
+                           (ins (cat "cvta.to.global.u64 " reg ", " reg))
+                           (ins (cat "ld.param.u64 " (rg "rd" (fx+ rd 19)) ", [p_" n "_len]")))
                      (load-params (cdr ps) (fx+ rd 1) ru rf))))))))
+
+  ;; Or-s %p60 when the partial product %rd60 reaches 2^32 (every kernel indexes with 32-bit math).
+  (def- ovf-lines () -> (list str)
+    (list (ins "setp.gt.u64 %p61, %rd60, 4294967295") (ins "or.pred %p60, %p60, %p61")))
+
+  ;; Multiplies %rd60 by each remaining u32 factor register (exact: %rd60 < 2^32 unless already flagged).
+  (def- factor-lines ((fs (list str))) -> (list str)
+    (if (null fs) nil
+      (append (list (ins (cat "cvt.u64.u32 %rd61, " (car fs))) (ins "mul.lo.u64 %rd60, %rd60, %rd61"))
+              (ovf-lines)
+              (factor-lines (cdr fs)))))
+
+  ;; Emits %rd60 = product of fs: a single u32 register or integer immediate, else u32 registers whose first two
+  ;; multiply exactly through mul.wide.u32.
+  (def- product-lines ((fs (list str))) -> (list str)
+    (cond
+      ((not (null (cdr fs)))
+       (append (list (ins (cat "mul.wide.u32 %rd60, " (car fs) ", " (car (cdr fs))))) (ovf-lines)
+               (factor-lines (cdr (cdr fs)))))
+      ((equal (sub (car fs) 0 1) "%") (list (ins (cat "cvt.u64.u32 %rd60, " (car fs)))))
+      (t (list (ins (cat "mov.u64 %rd60, " (car fs)))))))
+
+  ;; Or-s %p60 for every (length-register . factors) need whose factor list is fs and whose slice is shorter.
+  (def- cmp-lines ((fs (list str)) (needs (list any))) -> (list str)
+    (cond ((null needs) nil)
+          ((equal (cdr (car needs)) fs)
+           (append (list (ins (cat "setp.lt.u64 %p61, " (car (car needs)) ", %rd60")) (ins "or.pred %p60, %p60, %p61"))
+                   (cmp-lines fs (cdr needs))))
+          (t (cmp-lines fs (cdr needs)))))
+
+  ;; True when factor list fs is structurally equal to a member of done.
+  (def- seen-p ((fs (list str)) (done (list (list str)))) -> bool
+    (cond ((null done) nil) ((equal fs (car done)) t) (t (seen-p fs (cdr done)))))
+
+  ;; Emits each distinct factor product once, comparing every slice length that needs it (done: products emitted).
+  (def- need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
+    (cond ((null needs) nil)
+          ((seen-p (cdr (car needs)) done) (need-lines (cdr needs) done))
+          (t (let ((fs (cdr (car needs))))
+               (append (product-lines fs) (cmp-lines fs needs) (need-lines (cdr needs) (cons fs done)))))))
+
+  ;; Fail-closed launch guard (the pk-guard contract of ml.cuda_split_row_vec8): traps unless blockDim.x is 256 (the
+  ;; strides every kernel hard-codes), every slice holds its needed elements and, when smem-te, T * E <= 1024 (the
+  ;; mmoe_smem probability tile), so a launch bound to undersized buffers or inconsistent scalars never reads or
+  ;; writes out of bounds.
+  (def- guard ((needs (list any)) (smem-te bool)) -> (list str)
+    (append (list (ins "mov.u32 %r130, %ntid.x") (ins "setp.ne.u32 %p60, %r130, 256"))
+            (need-lines needs nil)
+            (if smem-te
+              (list (ins "mul.wide.u32 %rd62, %r103, %r102") (ins "setp.gt.u64 %p61, %rd62, 1024")
+                    (ins "or.pred %p60, %p60, %p61"))
+              nil)
+            (list (ins "@%p60 trap"))))
+
+  ;; Byte mask of one 4-element vector access of dt (v4.f32 needs 16-byte, v2.u32 of 16-bit pairs 8-byte alignment).
+  (def- vmask ((dt sym)) -> str
+    (if (eq dt 'f32) "15" "7"))
+
+  ;; Or-s predicate p (take the scalar path) when any (pointer-register . byte-mask) is misaligned for its vector
+  ;; width: element-aligned caller buffers (DLPack views) stay correct instead of faulting.
+  (def- misaligned-or ((p str) (ptrs (list any))) -> (list str)
+    (if (null ptrs) nil
+      (append (list (ins (cat "and.b64 %rd62, " (car (car ptrs)) ", " (cdr (car ptrs))))
+                    (ins "setp.ne.u64 %p62, %rd62, 0") (ins (cat "or.pred " p ", " p ", %p62")))
+              (misaligned-or p (cdr ptrs)))))
 
   ;; Computes byte address out = base + idx32 * esz.
   (def- addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
@@ -343,16 +415,17 @@
         (list "Lfv_t_next:" (ins "add.u32 %r24, %r24, 4") (ins "bra Lfv_t")
               "Lfv_d_next:" (ins "add.u32 %r23, %r23, 1024") (ins "bra Lfv_d")))))
 
-  ;; Weighted expert combine loop of mmoe-gate-combine-fwd-ptx: uses 4-elem vectorized path when D % 4 == 0,
-  ;; falling back to scalar path for arbitrary odd D.
+  ;; Weighted expert combine loop of mmoe-gate-combine-fwd-ptx: uses 4-elem vectorized path when D % 4 == 0 and
+  ;; e_out / mix are vector-aligned, falling back to the scalar path for arbitrary odd D or element-aligned buffers.
   (def- fwd-combine-body ((dt sym)) -> (list str)
     (cat-lines
       (list
         (list (ins "mul.lo.u32 %r20, %r100, %r101")
               (ins "mul.lo.u32 %r21, %r5, %r101")
               (ins "mul.lo.u32 %r22, %r5, %r102") (ins "mul.lo.u32 %r22, %r22, %r101")
-              (ins "and.b32 %r35, %r101, 3") (ins "setp.ne.u32 %p35, %r35, 0")
-              (ins "@%p35 bra Lf_scalar"))
+              (ins "and.b32 %r35, %r101, 3") (ins "setp.ne.u32 %p35, %r35, 0"))
+        (misaligned-or "%p35" (list (cons "%rd2" (vmask dt)) (cons "%rd3" (vmask dt))))
+        (list (ins "@%p35 bra Lf_scalar"))
         (fwd-combine-vec4 dt)
         (list "Lf_scalar:"
               (ins "mov.u32 %r23, %r0")
@@ -399,6 +472,11 @@
       (cat-lines
         (list (head (mmoe-gate-combine-fwd-name dt save-probs) (decl-params ps) 256 4096)
               (load-params ps 1 100 60)
+              (guard (lens-of (append (list (list "%r100" "%r103" "%r102") (list "%r100" "%r102" "%r101")
+                                            (list "%r103" "%r100" "%r101"))
+                                      (if save-probs (list (list "%r100" "%r103" "%r102")) nil))
+                              20)
+                     t)
               (list (ins "mov.u32 %r0, %tid.x") (ins "mov.u32 %r5, %ctaid.x")
                     (ins "mov.u32 %r6, mmoe_smem") (ins "mov.b16 %h7, 0")
                     (ins "setp.ge.u32 %p0, %r5, %r100") (ins "@%p0 bra Lf_end"))
@@ -495,17 +573,27 @@
         (bwd-de-store-one dt rd-eout rd-de fuse-relu fuse-bgrad "%f13" "%f23" "%r33" "%p13" "3")
         (list "Lde_row_sync:" (ins "@%p40 bra Lde_no_bar") (ins "bar.sync 0") "Lde_no_bar:"))))
 
+  ;; Pairs each slice's factor list with its length register %rd<k>, %rd<k+1>, .. (load-params order).
+  (def- lens-of ((specs (list (list str))) (k i64)) -> (list any)
+    (if (null specs) nil (cons (cons (rg "rd" k) (car specs)) (lens-of (cdr specs) (fx+ k 1)))))
+
   ;; Fused backward for dE [B, E, D] (and optional ReLU mask + d_b_exp [E, D]).
   ;; Grid: (ceil(D/256), ceil(B/32), 1), block: (256, 1, 1).
   (def mmoe-gate-combine-bwd-dE-ptx ((dt sym) (fuse-relu bool) (fuse-bgrad bool)) -> (list str)
     (let* ((_c (check-dt! "mmoe-gate-combine-bwd-dE-ptx" dt))
            (ps (mmoe-gate-combine-bwd-dE-params fuse-relu fuse-bgrad))
+           (bed (list "%r100" "%r102" "%r101"))
            (rd-eout (if fuse-relu "%rd3" ""))
            (rd-de (if fuse-relu "%rd4" "%rd3"))
            (rd-db (if fuse-relu "%rd5" "%rd4")))
       (cat-lines
         (list (head (mmoe-gate-combine-bwd-dE-name dt fuse-relu fuse-bgrad) (decl-params ps) 256 4096)
               (load-params ps 1 100 60)
+              (guard (lens-of (append (list (list "%r103" "%r100" "%r101") (list "%r100" "%r103" "%r102"))
+                                      (if fuse-relu (list bed) nil) (list bed)
+                                      (if fuse-bgrad (list (list "%r102" "%r101")) nil))
+                              20)
+                     t)
               (list (ins "mov.u32 %r0, %tid.x") (ins "mov.u32 %r5, %ctaid.x") (ins "mov.u32 %r7, %ctaid.y")
                     (ins "mov.u32 %r6, mmoe_smem") (ins "mov.b16 %h7, 0")
                     (ins "mad.lo.u32 %r23, %r5, 256, %r0") (ins "setp.lt.u32 %p1, %r23, %r101")
@@ -697,6 +785,11 @@
       (cat-lines
         (list (head (mmoe-gate-combine-bwd-dG-name dt out-dt fuse-bgrad) (decl-params ps) 256 4608)
               (load-params ps 1 100 60)
+              (guard (lens-of (append (list (list "%r103" "%r100" "%r101") (list "%r100" "%r102" "%r101")
+                                            (list "%r100" "%r103" "%r102") (list "%r100" "%r103" "%r102"))
+                                      (if fuse-bgrad (list (list "%r103" "%r102")) nil))
+                              20)
+                     t)
               (list (ins "mov.u32 %r0, %tid.x") (ins "and.b32 %r1, %r0, 31") (ins "shr.u32 %r2, %r0, 5")
                     (ins "setp.eq.u32 %p30, %r1, 0") (ins "mov.u32 %r5, %ctaid.x")
                     (ins "mov.u32 %r6, mmoe_smem") (ins "mov.b16 %h7, 0")
@@ -704,8 +797,9 @@
                     (ins "setp.ge.u32 %p0, %r5, %r100") (ins "@%p0 bra Ldg_end")
                     (ins "mul.lo.u32 %r20, %r100, %r101") (ins "mul.lo.u32 %r21, %r5, %r101")
                     (ins "mul.lo.u32 %r22, %r5, %r102") (ins "mul.lo.u32 %r22, %r22, %r101")
-                    (ins "and.b32 %r44, %r101, 3") (ins "setp.ne.u32 %p35, %r44, 0")
-                    (ins "mov.u32 %r24, 0")
+                    (ins "and.b32 %r44, %r101, 3") (ins "setp.ne.u32 %p35, %r44, 0"))
+              (misaligned-or "%p35" (list (cons "%rd1" (vmask dt)) (cons "%rd2" (vmask dt))))
+              (list (ins "mov.u32 %r24, 0")
                     "Ldg_t:" (ins "setp.ge.u32 %p1, %r24, %r103") (ins "@%p1 bra Ldg_t_done")
                     (ins "add.u32 %r25, %r24, 1") (ins "setp.lt.u32 %p11, %r25, %r103")
                     (ins "add.u32 %r26, %r24, 2") (ins "setp.lt.u32 %p12, %r26, %r103")
@@ -764,6 +858,11 @@
       (cat-lines
         (list (head (mmoe-bce-fwd-bwd-name dt has-bias out-dt) (decl-params ps) 256 64)
               (load-params ps 1 100 60)
+              (guard (lens-of (append (list (list "%r101" "%r100")) (if has-bias (list (list "%r101")) nil)
+                                      (list (list "%r101" "%r100") (list "1") (list "%r101" "%r100"))
+                                      (if has-bias (list (list "%r101")) nil))
+                              20)
+                     nil)
               (list (ins "mov.u32 %r0, %tid.x") (ins "and.b32 %r1, %r0, 31") (ins "shr.u32 %r2, %r0, 5")
                     (ins "mov.u32 %r5, %ctaid.x") (ins "mov.u32 %r6, mmoe_smem") (ins "mov.b16 %h7, 0")
                     (ins "setp.ge.u32 %p0, %r5, %r101") (ins "@%p0 bra Lb_end")
@@ -826,8 +925,40 @@
   (def mmoe-bias-act-3d-params () -> (list any)
     (list (cons 'r "x") (cons 'r "bias") (cons 'w "out") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "nc")))
 
-  ;; Fused 3D bias add (+ optional ReLU) + cast (grid=(ceil(B*C/256), T, 1), block=(256,1,1)).
-  ;; Uses 4-elem vectorized path when C % 4 == 0 (grid=(ceil(B*C/1024), T, 1) also works via stride).
+  ;; Scalar replacement of ld-elem4 for a base that is not vector-aligned: element loads at idx .. idx + 3 into fs
+  ;; (clobbers %r16 and %rd50).
+  (def- ld4s ((dt sym) (fs (list str)) (base str) (idx str) (k i64)) -> (list str)
+    (if (null fs) nil
+      (append (list (ins (cat "add.u32 %r16, " idx ", " (str k))))
+              (ld-elem dt (car fs) base "%r16")
+              (ld4s dt (cdr fs) base idx (fx+ k 1)))))
+
+  ;; Scalar replacement of st-elem4: element stores of fs at idx .. idx + 3 (clobbers %r16 and %rd51).
+  (def- st4s ((dt sym) (base str) (idx str) (fs (list str)) (k i64)) -> (list str)
+    (if (null fs) nil
+      (append (list (ins (cat "add.u32 %r16, " idx ", " (str k))))
+              (st-elem dt base "%r16" (car fs))
+              (st4s dt base idx (cdr fs) (fx+ k 1)))))
+
+  ;; Four elements of mmoe-bias-act-3d-ptx at x / out index %r13 and bias index %r14: vector accesses, or (scalar)
+  ;; element accesses with the same coverage when a base is only element-aligned.
+  (def- bias-act-body4 ((dt sym) (do-relu bool) (out-dt sym) (scalar bool)) -> (list str)
+    (let ((fx (list "%f1" "%f2" "%f3" "%f4")) (fb (list "%f5" "%f6" "%f7" "%f8")))
+      (cat-lines
+        (list (if scalar (ld4s dt fx "%rd1" "%r13" 0) (ld-elem4 dt "%f1" "%f2" "%f3" "%f4" "%rd1" "%r13"))
+              (if scalar (ld4s 'f32 fb "%rd2" "%r14" 0) (ld-elem4 'f32 "%f5" "%f6" "%f7" "%f8" "%rd2" "%r14"))
+              (list (ins "add.f32 %f1, %f1, %f5") (ins "add.f32 %f2, %f2, %f6")
+                    (ins "add.f32 %f3, %f3, %f7") (ins "add.f32 %f4, %f4, %f8"))
+              (if do-relu
+                (list (ins "max.f32 %f1, %f1, 0f00000000") (ins "max.f32 %f2, %f2, 0f00000000")
+                      (ins "max.f32 %f3, %f3, 0f00000000") (ins "max.f32 %f4, %f4, 0f00000000"))
+                nil)
+              (if scalar (st4s out-dt "%rd3" "%r13" fx 0) (st-elem4 out-dt "%rd3" "%r13" "%f1" "%f2" "%f3" "%f4"))
+              (list (ins "bra Lba_end"))))))
+
+  ;; Fused 3D bias add (+ optional ReLU) + cast (block=(256,1,1); grid=(ceil(B*C/1024), T, 1) when C % 4 == 0,
+  ;; 4 elements per thread, else grid=(ceil(B*C/256), T, 1)). Element-aligned bases keep the 4-element coverage
+  ;; through scalar accesses.
   (def mmoe-bias-act-3d-ptx ((dt sym) (do-relu bool) (out-dt sym)) -> (list str)
     (let* ((_c1 (check-dt! "mmoe-bias-act-3d-ptx" dt))
            (_c2 (check-dt! "mmoe-bias-act-3d-ptx" out-dt))
@@ -835,28 +966,25 @@
       (cat-lines
         (list (head (mmoe-bias-act-3d-name dt do-relu out-dt) (decl-params ps) 256 0)
               (load-params ps 1 100 60)
+              (guard (lens-of (list (list "%r100" "%r101" "%r102") (list "%r100" "%r102") (list "%r100" "%r101" "%r102")) 20)
+                     nil)
               (list (ins "mov.u32 %r0, %tid.x") (ins "mov.u32 %r5, %ctaid.x") (ins "mov.u32 %r7, %ctaid.y")
                     (ins "mov.b16 %h7, 0")
                     (ins "setp.ge.u32 %p0, %r7, %r100") (ins "@%p0 bra Lba_end")
                     (ins "mul.lo.u32 %r10, %r101, %r102")
                     (ins "and.b32 %r15, %r102, 3") (ins "setp.ne.u32 %p5, %r15, 0")
-                    (ins "@%p5 bra Lba_sc")
-                    (ins "mad.lo.u32 %r11, %r5, 256, %r0") (ins "shl.b32 %r11, %r11, 2")
+                    (ins "@%p5 bra Lba_sc") (ins "setp.ne.u32 %p6, 0, 0"))
+              (misaligned-or "%p6" (list (cons "%rd1" (vmask dt)) (cons "%rd2" "15") (cons "%rd3" (vmask out-dt))))
+              (list (ins "mad.lo.u32 %r11, %r5, 256, %r0") (ins "shl.b32 %r11, %r11, 2")
                     (ins "setp.ge.u32 %p1, %r11, %r10") (ins "@%p1 bra Lba_end")
                     (ins "rem.u32 %r12, %r11, %r102")
                     (ins "mad.lo.u32 %r13, %r7, %r10, %r11")
-                    (ins "mad.lo.u32 %r14, %r7, %r102, %r12"))
-              (ld-elem4 dt "%f1" "%f2" "%f3" "%f4" "%rd1" "%r13")
-              (ld-elem4 'f32 "%f5" "%f6" "%f7" "%f8" "%rd2" "%r14")
-              (list (ins "add.f32 %f1, %f1, %f5") (ins "add.f32 %f2, %f2, %f6")
-                    (ins "add.f32 %f3, %f3, %f7") (ins "add.f32 %f4, %f4, %f8"))
-              (if do-relu
-                (list (ins "max.f32 %f1, %f1, 0f00000000") (ins "max.f32 %f2, %f2, 0f00000000")
-                      (ins "max.f32 %f3, %f3, 0f00000000") (ins "max.f32 %f4, %f4, 0f00000000"))
-                nil)
-              (st-elem4 out-dt "%rd3" "%r13" "%f1" "%f2" "%f3" "%f4")
-              (list (ins "bra Lba_end")
-                    "Lba_sc:"
+                    (ins "mad.lo.u32 %r14, %r7, %r102, %r12")
+                    (ins "@%p6 bra Lba_v4s"))
+              (bias-act-body4 dt do-relu out-dt nil)
+              (list "Lba_v4s:")
+              (bias-act-body4 dt do-relu out-dt t)
+              (list "Lba_sc:"
                     (ins "mad.lo.u32 %r11, %r5, 256, %r0")
                     (ins "setp.ge.u32 %p1, %r11, %r10") (ins "@%p1 bra Lba_end")
                     (ins "rem.u32 %r12, %r11, %r102")
@@ -890,6 +1018,10 @@
       (cat-lines
         (list (head (mmoe-tower1-fwd-name dt add-bias) (decl-params ps) 256 0)
               (load-params ps 1 100 60)
+              (guard (lens-of (append (list (list "%r100" "%r101" "%r102") (list "%r100" "%r102"))
+                                      (if add-bias (list (list "%r100")) nil) (list (list "%r100" "%r101")))
+                              20)
+                     nil)
               (list (ins "mov.u32 %r0, %tid.x") (ins "and.b32 %r1, %r0, 31") (ins "shr.u32 %r2, %r0, 5")
                     (ins "mov.u32 %r5, %ctaid.x") (ins "mov.u32 %r7, %ctaid.y") (ins "mov.b16 %h7, 0")
                     (ins "setp.ge.u32 %p0, %r7, %r100") (ins "@%p0 bra Lt1f_end")
@@ -899,8 +1031,9 @@
                     (ins "mul.lo.u32 %r11, %r10, %r102")
                     (ins "mul.lo.u32 %r12, %r7, %r102")
                     (ins "mov.f32 %f1, 0f00000000")
-                    (ins "and.b32 %r15, %r102, 3") (ins "setp.ne.u32 %p5, %r15, 0")
-                    (ins "@%p5 bra Lt1f_sc")
+                    (ins "and.b32 %r15, %r102, 3") (ins "setp.ne.u32 %p5, %r15, 0"))
+              (misaligned-or "%p5" (list (cons "%rd1" (vmask dt)) (cons "%rd2" (vmask dt))))
+              (list (ins "@%p5 bra Lt1f_sc")
                     (ins "shl.b32 %r13, %r1, 2")
                     "Lt1f_v4:" (ins "setp.ge.u32 %p2, %r13, %r102") (ins "@%p2 bra Lt1f_red")
                     (ins "add.u32 %r14, %r11, %r13") (ins "add.u32 %r16, %r12, %r13"))
@@ -947,6 +1080,10 @@
       (cat-lines
         (list (head (mmoe-tower1-bwd-name dt) (decl-params ps) 256 0)
               (load-params ps 1 100 60)
+              (guard (lens-of (list (list "%r100" "%r101") (list "%r100" "%r102") (list "%r100" "%r101" "%r102")
+                                    (list "%r100" "%r101" "%r102") (list "%r100" "%r102") (list "%r100" "%r102"))
+                              20)
+                     nil)
               (list (ins "mov.u32 %r0, %tid.x") (ins "mov.u32 %r5, %ctaid.x")
                     (ins "mov.u32 %r7, %ctaid.y") (ins "mov.u32 %r8, %ctaid.z")
                     (ins "mov.b16 %h7, 0")
@@ -987,44 +1124,58 @@
   (def mmoe-drelu-colsum-2d-params () -> (list any)
     (list (cons 'r "dy") (cons 'r "y") (cons 'w "d_pre") (cons 'w "d_bias") (cons 'u32 "nb") (cons 'u32 "nc")))
 
+  ;; Row loop of the 4-column path of mmoe-drelu-colsum-2d-ptx (labels suffixed sfx): vector accesses, or (scalar)
+  ;; element accesses with the same 4-column coverage when a base is only element-aligned; then the 4 dbias atomics.
+  (def- drelu-v4-loop ((dt sym) (scalar bool) (sfx str)) -> (list str)
+    (let ((fy (list "%f10" "%f11" "%f12" "%f13")) (fm (list "%f14" "%f15" "%f16" "%f17")))
+      (cat-lines
+        (list
+          (list (cat "Ldr_v4b" sfx ":") (ins "setp.ge.u32 %p2, %r11, %r12") (ins (cat "@%p2 bra Ldr_v4done" sfx))
+                (ins "mad.lo.u32 %r13, %r11, %r101, %r10"))
+          (if scalar (ld4s dt fy "%rd1" "%r13" 0) (ld-elem4 dt "%f10" "%f11" "%f12" "%f13" "%rd1" "%r13"))
+          (if scalar (ld4s dt fm "%rd2" "%r13" 0) (ld-elem4 dt "%f14" "%f15" "%f16" "%f17" "%rd2" "%r13"))
+          (list (ins "setp.gt.f32 %p10, %f14, 0f00000000") (ins "selp.f32 %f10, %f10, 0f00000000, %p10")
+                (ins "setp.gt.f32 %p11, %f15, 0f00000000") (ins "selp.f32 %f11, %f11, 0f00000000, %p11")
+                (ins "setp.gt.f32 %p12, %f16, 0f00000000") (ins "selp.f32 %f12, %f12, 0f00000000, %p12")
+                (ins "setp.gt.f32 %p13, %f17, 0f00000000") (ins "selp.f32 %f13, %f13, 0f00000000, %p13")
+                (ins "add.f32 %f20, %f20, %f10") (ins "add.f32 %f21, %f21, %f11")
+                (ins "add.f32 %f22, %f22, %f12") (ins "add.f32 %f23, %f23, %f13"))
+          (if scalar (st4s dt "%rd3" "%r13" fy 0) (st-elem4 dt "%rd3" "%r13" "%f10" "%f11" "%f12" "%f13"))
+          (list (ins "add.u32 %r11, %r11, 1") (ins (cat "bra Ldr_v4b" sfx))
+                (cat "Ldr_v4done" sfx ":"))
+          (addr "%rd10" "%rd4" "%r10" 4)
+          (list (ins "atom.global.add.f32 %f78, [%rd10], %f20")
+                (ins "atom.global.add.f32 %f78, [%rd10+4], %f21")
+                (ins "atom.global.add.f32 %f78, [%rd10+8], %f22")
+                (ins "atom.global.add.f32 %f78, [%rd10+12], %f23")
+                (ins "bra Ldr_end"))))))
+
   ;; Fuses d_pre = (y > 0) ? dy : 0 and d_bias[c] = sum_b d_pre[b, c].
-  ;; Uses 4-elem vectorized path when C % 4 == 0 (grid=(ceil(C/1024), ceil(B/64), 1)); scalar otherwise.
+  ;; Uses the 4-column path when C % 4 == 0 (grid=(ceil(C/1024), ceil(B/64), 1); vector accesses only for
+  ;; vector-aligned bases), the 1-column scalar path otherwise (grid=(ceil(C/256), ceil(B/64), 1)).
   (def mmoe-drelu-colsum-2d-ptx ((dt sym)) -> (list str)
     (let* ((_c (check-dt! "mmoe-drelu-colsum-2d-ptx" dt))
            (ps (mmoe-drelu-colsum-2d-params)))
       (cat-lines
         (list (head (mmoe-drelu-colsum-2d-name dt) (decl-params ps) 256 0)
               (load-params ps 1 100 60)
+              (guard (lens-of (list (list "%r100" "%r101") (list "%r100" "%r101") (list "%r100" "%r101") (list "%r101")) 20)
+                     nil)
               (list (ins "mov.u32 %r0, %tid.x") (ins "mov.u32 %r5, %ctaid.x") (ins "mov.u32 %r7, %ctaid.y")
                     (ins "mov.b16 %h7, 0")
                     (ins "mul.lo.u32 %r11, %r7, 64") (ins "add.u32 %r12, %r11, 64") (ins "min.u32 %r12, %r12, %r100")
                     (ins "setp.ge.u32 %p1, %r11, %r12") (ins "@%p1 bra Ldr_end")
                     (ins "and.b32 %r15, %r101, 3") (ins "setp.ne.u32 %p5, %r15, 0")
-                    (ins "@%p5 bra Ldr_sc")
-                    (ins "mad.lo.u32 %r10, %r5, 256, %r0") (ins "shl.b32 %r10, %r10, 2")
+                    (ins "@%p5 bra Ldr_sc") (ins "setp.ne.u32 %p6, 0, 0"))
+              (misaligned-or "%p6" (list (cons "%rd1" (vmask dt)) (cons "%rd2" (vmask dt)) (cons "%rd3" (vmask dt))))
+              (list (ins "mad.lo.u32 %r10, %r5, 256, %r0") (ins "shl.b32 %r10, %r10, 2")
                     (ins "setp.ge.u32 %p0, %r10, %r101") (ins "@%p0 bra Ldr_end")
                     (ins "mov.f32 %f20, 0f00000000") (ins "mov.f32 %f21, 0f00000000")
                     (ins "mov.f32 %f22, 0f00000000") (ins "mov.f32 %f23, 0f00000000")
-                    "Ldr_v4b:" (ins "setp.ge.u32 %p2, %r11, %r12") (ins "@%p2 bra Ldr_v4done")
-                    (ins "mad.lo.u32 %r13, %r11, %r101, %r10"))
-              (ld-elem4 dt "%f10" "%f11" "%f12" "%f13" "%rd1" "%r13")
-              (ld-elem4 dt "%f14" "%f15" "%f16" "%f17" "%rd2" "%r13")
-              (list (ins "setp.gt.f32 %p10, %f14, 0f00000000") (ins "selp.f32 %f10, %f10, 0f00000000, %p10")
-                    (ins "setp.gt.f32 %p11, %f15, 0f00000000") (ins "selp.f32 %f11, %f11, 0f00000000, %p11")
-                    (ins "setp.gt.f32 %p12, %f16, 0f00000000") (ins "selp.f32 %f12, %f12, 0f00000000, %p12")
-                    (ins "setp.gt.f32 %p13, %f17, 0f00000000") (ins "selp.f32 %f13, %f13, 0f00000000, %p13")
-                    (ins "add.f32 %f20, %f20, %f10") (ins "add.f32 %f21, %f21, %f11")
-                    (ins "add.f32 %f22, %f22, %f12") (ins "add.f32 %f23, %f23, %f13"))
-              (st-elem4 dt "%rd3" "%r13" "%f10" "%f11" "%f12" "%f13")
-              (list (ins "add.u32 %r11, %r11, 1") (ins "bra Ldr_v4b")
-                    "Ldr_v4done:")
-              (addr "%rd10" "%rd4" "%r10" 4)
-              (list (ins "atom.global.add.f32 %f78, [%rd10], %f20")
-                    (ins "atom.global.add.f32 %f78, [%rd10+4], %f21")
-                    (ins "atom.global.add.f32 %f78, [%rd10+8], %f22")
-                    (ins "atom.global.add.f32 %f78, [%rd10+12], %f23")
-                    (ins "bra Ldr_end")
-                    "Ldr_sc:"
+                    (ins "@%p6 bra Ldr_v4bs"))
+              (drelu-v4-loop dt nil "")
+              (drelu-v4-loop dt t "s")
+              (list "Ldr_sc:"
                     (ins "mad.lo.u32 %r10, %r5, 256, %r0")
                     (ins "setp.ge.u32 %p0, %r10, %r101") (ins "@%p0 bra Ldr_end")
                     (ins "mov.f32 %f2, 0f00000000")
