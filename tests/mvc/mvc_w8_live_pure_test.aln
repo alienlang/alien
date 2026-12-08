@@ -83,7 +83,8 @@
         (cons 'div "<label for=\"title\">x</label>") (cons 'div "<label for=\"u-lv-k\">x</label>") (cons 'div "<div for=\"u-x\">y</div>")
         (cons 'div "<div><span></div></span>") (cons 'div "<div>x") (cons 'div "</div>") (cons 'div "<!-- c -->")
         (cons 'div "<!doctype html>") (cons 'div "<div class=x>y</div>") (cons 'div "<meta name=\"viewport\">")
-        (cons 'div "<a target=\"_blank\" href=\"/x\">y</a>") (cons 'div "<div charset=\"x\">y</div>")))
+        (cons 'div "<a target=\"_blank\" href=\"/x\">y</a>") (cons 'div "<div charset=\"x\">y</div>")
+        (cons 'div "<div class>y</div>") (cons 'div "<span title>y</span>") (cons 'div "<div data-x>y</div>")))
 
 ;; The HTML Standard's p-closing start tags, entry by entry.
 (def- standard-p () -> (list sym)
@@ -134,6 +135,11 @@
                                                                   (lc/live-attr-ok-p 'blockquote (lc/LUrl 'cite "/x")))))
        (chk "LData lv- refused" (and (not (lc/live-attr-ok-p 'div (lc/LData "lv-click" "x"))) (lc/live-attr-ok-p 'div (lc/LData "x-y" "v"))))
        (chk "LFlag autofocus refused as by the client" (and (not (lc/live-attr-ok-p 'input (lc/LFlag 'autofocus t))) (not (lc/live-raw-attr-ok-p 'input "autofocus" "" t))))
+       (chk "structural raw attrs enforce u-lv- key grammar and framework data-lv- set"
+         (and (lc/live-raw-attr-ok-p 'div "id" "u-lv--top" t) (lc/live-raw-attr-ok-p 'div "id" "u-lv-row_1" t)
+              (not (lc/live-raw-attr-ok-p 'div "id" "u-lv-BAD!" t)) (not (lc/live-raw-attr-ok-p 'div "id" "u-lv-" t))
+              (lc/live-raw-attr-ok-p 'div "data-lv-click" "add" t) (lc/live-raw-attr-ok-p 'div "data-lv-f-item-id" "1" t)
+              (not (lc/live-raw-attr-ok-p 'div "data-lv-evil" "x" t)) (not (lc/live-raw-attr-ok-p 'div "data-lv-f-1bad" "x" t))))
        (chk "LFlag and LOn and LField" (and (lc/live-attr-ok-p 'input (lc/LFlag 'disabled t)) (not (lc/live-attr-ok-p 'div (lc/LAttr 'disabled "")))
                                             (lc/live-attr-ok-p 'li (lc/LOn 'click "toggle")) (not (lc/live-attr-ok-p 'li (lc/LOn 'hover "toggle")))
                                             (lc/live-attr-ok-p 'li (lc/LField "id" "3")) (not (lc/live-attr-ok-p 'li (lc/LField "Id" "3")))))))
@@ -212,6 +218,9 @@
          (chk "attrs keeps id and name; remove and replace never target the top" (and (has-p js "e=='id'|e=='name'||") (has-p js "(x=x[0])==X&&/^re/.test(a)")))
          (chk "a table region's tbody content node carries no attribute" (has-p js "((v=t=='tbody'&&p=='table')?y:!(y&1))"))
          (chk "queue overflow drops the oldest unsent action" (and (has-p (lc/live-client-ev-js) "q.length>7&&(q.splice(1,1),L.y())") (not (has-p (lc/live-client-ev-js) "q.length>7&&dr()"))))
+         (chk "429 retry-after keeps queue locked" (has-p (lc/live-client-ev-js) "s==429)return bz=1,setTimeout(()=>(bz=0,pu()),1e3*(+j||1))"))
+         (chk "503 and error backoff keeps queue locked"
+           (has-p (lc/live-client-ev-js) "x.u=1;++x.n<3?(bz=1,setTimeout(()=>(bz=0,pu()),W*x.n)):(bz=0,dr(),pu())"))
          (chk "client child table" (has-p js "CP=/^(t(body|head|foot)>tr|tr>t[dh]|table>t(body|head|foot)|[uo]l>li|select>option|dl>d[td])$/"))
          (chk "client asset caps" (and (fx<= (len js) 4096) (fx<= (len (lc/live-client-ev-js)) 2048)))
          (chk "one inert template parse site" (and (fx= (count-of js "innerHTML" 0 0) 1)
@@ -426,7 +435,18 @@
          (chk "attribute-only" (equal (kinds (oracle "sattr" base (snap (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "a") (lc/make-livefragment "b" 'li (list (lc/LAttr 'class "done")) (txt "b")) (slot "c" 'li "c")))
                                                                                              (region "side" 'div (divs (list "s") nil))))))) "attrs:b"))
          (chk "mixed remove edit append" (equal (funcall k "mixed" (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "A") (slot "c" 'li "c") (slot "d" 'li "d")))
-                                                                                            (region "side" 'div (divs (list "s") nil))))) "remove:b replace:a append:l")))))
+                                                                                            (region "side" 'div (divs (list "s") nil))))) "remove:b replace:a append:l"))
+         (chk "append from empty" (equal (kinds (oracle "app-empty" (snap (tr2 nil (list "s") nil)) (snap (tr2 (list "a" "b") (list "s") nil)))) "append:l append:l"))
+         (chk "tail truncate" (equal (funcall k "trunc" (tr2 (list "a") (list "s") nil)) "remove:b remove:c"))
+         (chk "tail truncate with edit" (equal (funcall k "trunc-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "A!")))
+                                                                                              (region "side" 'div (divs (list "s") nil))))) "remove:b remove:c replace:a"))
+         (chk "tail append with edit" (equal (funcall k "app-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "a") (slot "b" 'li "B!") (slot "c" 'li "c") (slot "d" 'li "d")))
+                                                                                          (region "side" 'div (divs (list "s") nil))))) "replace:b append:l"))
+         (chk "head remove" (equal (funcall k "head-rem" (tr2 (list "b" "c") (list "s") nil)) "remove:a"))
+         (chk "head remove with edit" (equal (funcall k "head-rem-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "b" 'li "B!") (slot "c" 'li "c")))
+                                                                                                (region "side" 'div (divs (list "s") nil))))) "remove:a replace:b"))
+         (chk "head prepend with edit" (equal (funcall k "head-pre-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "z" 'li "z") (slot "a" 'li "a") (slot "b" 'li "B!") (slot "c" 'li "c")))
+                                                                                                 (region "side" 'div (divs (list "s") nil))))) "replace:b prepend:l")))))
 
 ;; 70 edited slots collapse to one region update (the region attribute change kept); a tab-heavy edit whose JSON
 ;; framing doubles its markup still fits as one replace, but changing every slot exceeds 256 KiB framed at every
@@ -441,7 +461,13 @@
          (chk "framed edit within budget" (equal (kinds (oracle "framed-edit" c d)) "replace:p0"))
          (chk "framed collapse ends in resync" (match (oracle "framed-all" c e) ((lc/LivePatchResync) t) (_ nil)))
          (chk "first render over 256 KiB framed is a resync" (match (ld/live-diff-snaps (lc/live-snap-empty) e) ((lc/LivePatchResync) t) (_ nil)))
-         (chk "live-diff renders and diffs" (ok-p (ld/live-diff a (lc/make-livetree nil) (schema) 65536))))))
+         (chk "live-diff renders and diffs" (ok-p (ld/live-diff a (lc/make-livetree nil) (schema) 65536)))
+         (chk "512-slot diff preserves DOM equivalence on lockstep edit and reorder"
+           (let* ((big0 (snap (lc/make-livetree (list (region "l" 'ul (slots-n "b" 0 512 'li nil))))))
+                  (big1 (snap (lc/make-livetree (list (region "l" 'ul (cons (slot "b0" 'li "edited") (slots-n "b" 1 512 'li nil)))))))
+                  (big2 (snap (lc/make-livetree (list (region "l" 'ul (reverse (slots-n "b" 0 512 'li nil))))))))
+             (and (equal (kinds (oracle "big-edit" big0 big1)) "replace:b0")
+                  (equal (kinds (oracle "big-reorder" big0 big2)) "update:l")))))))
 
 ;; s repeated to n bytes.
 (def- fill ((s str) (n i64)) -> str (if (fx>= (len s) n) (sub s 0 n) (fill (cat s s) n)))
@@ -477,12 +503,32 @@
       (if (has used k) (gen-slots (lcg x) (fx+ i 1) n tag used acc)
         (gen-slots (lcg x) (fx+ i 1) n tag (put used k t) (cons f acc))))))
 
-;; The DOM-equivalence property over 300 generated tree pairs.
-(def- test-diff-property ((i i64) (x i64)) -> bool
-  (if (fx>= i 300) t
-    (let* ((y (lcg x)) (o (snap (gen-tree x))) (n (snap (gen-tree y))))
-      (oracle (cat "generated pair " (str i)) o n)
-      (test-diff-property (fx+ i 1) (lcg y)))))
+;; Canonical serialization of one patch op (kind, key and exact fragment bytes) for deterministic digest parity.
+(def- op-digest-str ((op lc/LiveOp)) -> str
+  (match op
+    ((lc/PatchRemove k) (cat "rm:" k))
+    ((lc/PatchReplace k f) (cat "rp:" k "=" (html/safehtml-fragment-bytes f)))
+    ((lc/PatchAppend k f) (cat "ap:" k "=" (html/safehtml-fragment-bytes f)))
+    ((lc/PatchPrepend k f) (cat "pr:" k "=" (html/safehtml-fragment-bytes f)))
+    ((lc/PatchSetAttr k f) (cat "at:" k "=" (html/safehtml-fragment-bytes f)))
+    ((lc/PatchRegion k f) (cat "rg:" k "=" (html/safehtml-fragment-bytes f)))))
+
+;; Canonical serialization of ops.
+(def- ops-digest-str ((ops (list lc/LiveOp)) (acc str)) -> str
+  (if (null ops) acc (ops-digest-str (cdr ops) (cat acc (op-digest-str (car ops)) "\n"))))
+
+;; Rolling SHA-256 hex digest over patch p folded into acc.
+(def- patch-fold-sha ((acc str) (p lc/LivePatch)) -> str
+  (match p
+    ((lc/LivePatchResync) (crypto/sha256-hex (cat acc "|RESYNC")))
+    ((lc/LivePatchOps ops f) (crypto/sha256-hex (cat acc "|OPS:" (str f) ":" (ops-digest-str ops ""))))))
+
+;; The DOM-equivalence property and rolling byte-exact patch digest over 300 generated tree pairs.
+(def- test-diff-property ((i i64) (x i64) (acc str)) -> str
+  (if (fx>= i 300) acc
+    (let* ((y (lcg x)) (o (snap (gen-tree x))) (n (snap (gen-tree y)))
+           (p (oracle (cat "generated pair " (str i)) o n)))
+      (test-diff-property (fx+ i 1) (lcg y) (patch-fold-sha acc p)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Events: schema decoding and admission
@@ -523,6 +569,8 @@
                                                           (fx= (ev-status (append (fw "add" "1x") (list (cons "title" "x")))) 400)))
          (chk "unknown framework field 400" (fx= (ev-status (append (fw "add" "1") (list (cons "_lv_x" "1") (cons "title" "x")))) 400))
          (chk "body over 4 KiB 400" (not (ok-p (lc/live-event-parse (schema) (form (append (fw "add" "1") (list (cons "title" "x")))) 4097))))
+         (chk "live-event-check rejects duplicate field directly"
+           (not (ok-p (lc/live-event-check (schema) (lc/make-liveevent "0123456789abcdef" "fedcba9876543210" 1 "add" (list (cons "title" "a") (cons "title" "b")))))))
          (chk "schema rules" (and (ok-p (lc/live-schema-check (schema)))
                                   (not (ok-p (lc/live-schema-check (lc/make-liveschema (list (lc/make-liveactionspec "a" (list (cons "x" (lc/LInt -9007199254740992 0)))))))))
                                   (not (ok-p (lc/live-schema-check (lc/make-liveschema (list (lc/make-liveactionspec "a" (list (cons "_lv_x" (lc/LStr 3)))))))))
@@ -566,6 +614,10 @@
     (and (chk "channel shape" (and (fx<= (len ch) 61) (mt/stream-channel-valid-p ch) (string-eq-at ch 0 "lv:todolive:0123456789abcdef:")))
          (chk "channel verifies for its (uid, sid)" (funcall ok ch 7 "sid-1"))
          (chk "channel refuses another uid, sid or key" (not (or (funcall ok ch 8 "sid-1") (funcall ok ch 7 "sid-2") (lc/live-channel-ok-p (crypto/sha256 "k2") ch 7 "sid-1"))))
+         (chk "channel refuses negative uid and empty sid"
+           (let ((anon-ch (lc/live-channel key "todolive" inst 0 "sid-1"))
+                 (empty-ch (lc/live-channel key "todolive" inst 0 "")))
+             (not (or (funcall ok anon-ch -1 "sid-1") (funcall ok empty-ch 0 "")))))
          (chk "channel binds the incarnation" (not (funcall ok (cat "lv:todolive:0123456789abcdee:" (sub ch 30 (len ch))) 7 "sid-1")))
          (chk "channel binds the mount" (not (funcall ok (cat "lv:todolivx:" (sub ch 12 (len ch))) 7 "sid-1")))
          (chk "malformed channels refused" (not (or (funcall ok "lv:x" 7 "sid-1") (funcall ok "board" 7 "sid-1") (funcall ok (cat ch "0") 7 "sid-1"))))
@@ -638,7 +690,9 @@
   (test-trees)
   (test-diff-cases)
   (test-diff-budgets)
-  (test-diff-property 0 12345)
+  (let ((dg (test-diff-property 0 12345 "seed")))
+    (chk (cat "300-pair diff digest parity (got " dg ")")
+      (equal dg "7eccd8bf1709be5c7b8c4bc973c1bc07a6fd902c9cd6582b9276fbed44a418b4")))
   (test-events)
   (test-channels)
   (test-router)

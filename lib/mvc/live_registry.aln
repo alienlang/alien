@@ -308,16 +308,17 @@
     (let (((me (pid ms/StreamReply)) (self)))
       (if (safe-tell (corest-slane st) (ms/LsTombstone 0 (entry-ch e) (entry-inst e) me)) (entry-with-tomb-out e t) e)))
 
-  ;; Start (or continue) retiring e: a reservation is freed at once; a bound session becomes 'retiring, its record is
-  ;; tombstoned and LsStop is sent; a dead session counts as done.
+  ;; Start (or continue) retiring e: a reservation or an already-done quiesced entry is freed at once; a bound session
+  ;; becomes 'retiring, its record is tombstoned (unless already quiesced) and LsStop is sent (unless already done).
   (def- retire ((st CoreSt) (e Entry)) -> CoreSt (!io !actors !try)
     (cond
-      ((eq (entry-state e) 'reserved) (finish-retire st e))
+      ((or (eq (entry-state e) 'reserved) (and (entry-sess-done e) (entry-quiesced e))) (finish-retire st e))
       ((eq (entry-state e) 'retiring) st)
       (t (let* ((p (entry-spid e)) (now (net/acr-monotonic-ns))
-                (sent (and (not (null p)) (safe-tell p (LsStop (entry-gen e) 0))))
+                (sent (or (entry-sess-done e) (and (not (null p)) (safe-tell p (LsStop (entry-gen e) 0)))))
                 (dead (or (null p) (not (__acr_rt_pid_alive p))))
-                (e1 (send-tomb st (entry-with-stop-ns (entry-with-sess-done (entry-with-state e 'retiring) (or (entry-sess-done e) dead (and (not sent) (null p)))) now))))
+                (e0 (entry-with-stop-ns (entry-with-sess-done (entry-with-state e 'retiring) (or (entry-sess-done e) dead (and (not sent) (null p)))) now))
+                (e1 (if (entry-quiesced e0) e0 (send-tomb st e0))))
            (corest-with-retiring (put-e st e1) (cons (entry-key e) (corest-retiring st)))))))
 
   ;; Answer every waiter of a completed retirement and re-run joined reserves.
@@ -372,16 +373,17 @@
     (let ((c (corest-cfg st)))
       (cond
         ((corest-draining st) 503)
-        ((or (fx< bytes 1) (fx>= (corest-n-sess st) (livecfg-max-sessions c)) (fx> (fx+ (corest-bytes st) bytes) (livecfg-max-total-bytes c))) 503)
-        ((and anon (fx> (fx+ (corest-anon-bytes st) bytes) (livecfg-max-anon-bytes c))) 503)
+        ((or (fx< bytes 1) (fx> bytes (livecfg-max-total-bytes c)) (fx>= (corest-n-sess st) (livecfg-max-sessions c))
+             (fx> (fx+ (corest-bytes st) bytes) (livecfg-max-total-bytes c))) 503)
+        ((and anon (or (fx> bytes (livecfg-max-anon-bytes c)) (fx> (fx+ (corest-anon-bytes st) bytes) (livecfg-max-anon-bytes c)))) 503)
         ((and anon (or (fx>= (corest-n-anon st) (livecfg-max-anon-sessions c)) (fx>= (corest-n-pending st) (livecfg-max-anon-pending c)))) 429)
         ((and (not anon) (fx> bytes (fx- (livecfg-max-total-bytes c) (livecfg-max-anon-bytes c)))) 503)
         ((fx>= (get-or (corest-princs st) pkey 0) (livecfg-max-per-principal c)) 429)
         ((and (not anon) (fx>= (get-or (corest-tenants st) tkey 0) (livecfg-max-per-tenant c))) 429)
         (t 0))))
 
-  ;; LrReserve: refused while draining; an existing matching live session is reused, a mismatching, dead or retiring
-  ;; one is retired first (the reserve joins it), else the caps decide.
+  ;; LrReserve: refused while draining; an existing matching live session is reused, an expired reservation is freed
+  ;; immediately, a mismatching, dead or retiring one is retired first (the reserve joins it), else the caps decide.
   (def- on-reserve ((st CoreSt) (c LiveRegCmd)) -> CoreSt (!io !actors !try)
     (match c
       ((LrReserve ref key b sid mount pkey tkey anon bytes dl reply)
@@ -390,7 +392,9 @@
            ((or (fx>= now dl) (corest-draining st)) (tell reply (LvAnswer ref 503 "" 1)) st)
            ((and (not (null e)) (eq (entry-state e) 'bound) (lc/livebinding-same-p (entry-bind e) b) (not (spid-dead-p e)))
             (tell reply (LrExisting ref (entry-gen e))) st)
-           ((and (not (null e)) (eq (entry-state e) 'reserved)) (tell reply (LvAnswer ref 503 "" 1)) st)
+           ((and (not (null e)) (eq (entry-state e) 'reserved))
+            (if (fx>= now (fx+ (entry-born-ns e) 5000000000)) (on-reserve (finish-retire st e) c)
+              (progn (tell reply (LvAnswer ref 503 "" 1)) st)))
            ((not (null e))
             (let ((st1 (retire st e)) (w (make-waiter ref 'reserve dl reply c nil)))
               (let ((e1 (get (corest-entries st1) key))) (if (null e1) (on-reserve st1 c) (join st1 e1 w)))))
@@ -403,18 +407,23 @@
                     (if anon (corest-with-n-pending st1 (fx+ (corest-n-pending st1) 1)) st1))))))))
       (_ st)))
 
-  ;; LrBind: a live reservation becomes 'bound; the core computes the channel and sends LsBound gen ch.
+  ;; LrBind: a live reservation becomes 'bound; the core computes the channel and sends LsBound gen ch. Refusing a
+  ;; matching reservation (dead PID, draining, bad inst, expired) frees it at once instead of stranding it for 5 s.
   (def- on-bind ((st CoreSt) (ref i64) (key str) (gen i64) (p (pid LsMsg)) (inst str) (reply (pid LiveReply))) -> CoreSt (!io !actors !try)
     (let ((e (get (corest-entries st) key)))
-      (if (or (null e) (not (eq (entry-state e) 'reserved)) (not (fx= (entry-gen e) gen)) (not (lc/live-hex16-p inst))
-              (fx>= (net/acr-monotonic-ns) (fx+ (entry-born-ns e) 5000000000)))
-        (progn (tell reply (LvAnswer ref 503 "" 1)) st)
-        (let* ((b (entry-bind e)) (ch (lc/live-channel (livecfg-key (corest-cfg st)) (entry-mount e) inst (lc/livebinding-uid b) (entry-sid e)))
-               (e1 (entry-with-ch (entry-with-inst (entry-with-spid (entry-with-state e 'bound) p) inst) ch))
-               (st1 (corest-with-chans (put-e st e1) (put (corest-chans st) ch key))))
-          (safe-tell p (LsBound gen ch))
-          (tell reply (LrBound ref ch))
-          (if (entry-anon e) (corest-with-n-pending st1 (fx- (corest-n-pending st1) 1)) st1)))))
+      (cond
+        ((or (null e) (not (eq (entry-state e) 'reserved)) (not (fx= (entry-gen e) gen)))
+         (tell reply (LvAnswer ref 503 "" 1)) st)
+        ((or (corest-draining st) (not (lc/live-hex16-p inst)) (not (__acr_rt_pid_alive p))
+             (fx>= (net/acr-monotonic-ns) (fx+ (entry-born-ns e) 5000000000)))
+         (tell reply (LvAnswer ref 503 "" 1)) (finish-retire st e))
+        (t
+         (let* ((b (entry-bind e)) (ch (lc/live-channel (livecfg-key (corest-cfg st)) (entry-mount e) inst (lc/livebinding-uid b) (entry-sid e)))
+                (e1 (entry-with-ch (entry-with-inst (entry-with-spid (entry-with-state e 'bound) p) inst) ch))
+                (st1 (corest-with-chans (put-e st e1) (put (corest-chans st) ch key))))
+           (safe-tell p (LsBound gen ch))
+           (tell reply (LrBound ref ch))
+           (if (entry-anon e) (corest-with-n-pending st1 (fx- (corest-n-pending st1) 1)) st1))))))
 
   ;; Forward a data call to the bound session of key: draining (503 at once), expired, absent, retiring (joined), dead,
   ;; mismatched binding, credit and rate checks first; a failed forward rolls back.
@@ -480,6 +489,33 @@
   (def- present ((st CoreSt) (ks (list str)) (acc (list str))) -> (list str)
     (cond ((null ks) acc) ((has (corest-entries st) (car ks)) (present st (cdr ks) (cons (car ks) acc))) (t (present st (cdr ks) acc))))
 
+  ;; True iff a joined reserve command matches a sid (uid < 0) or uid/min-ep revocation.
+  (def- reserve-revoked-p ((cmd (? LiveRegCmd)) (sid str) (uid i64) (min-ep i64)) -> bool
+    (if (null cmd) nil
+      (match cmd
+        ((LrReserve _ _ b rsid _ _ _ _ _ _ _)
+         (if (fx< uid 0) (equal rsid sid)
+           (and (fx= (lc/livebinding-uid b) uid) (or (fx< min-ep 0) (fx< (lc/livebinding-auth-epoch b) min-ep)))))
+        (_ nil))))
+
+  ;; Waiters of ws with any revoked joined reserves removed and answered 404 (prevents post-revoke resurrection).
+  (def- filter-revoked-waiters ((ws (list Waiter)) (sid str) (uid i64) (min-ep i64) (acc (list Waiter))) -> (list Waiter) (!actors !try)
+    (if (null ws) (reverse acc)
+      (let ((w (car ws)))
+        (if (and (eq (waiter-kind w) 'reserve) (reserve-revoked-p (waiter-cmd w) sid uid min-ep))
+          (progn (tell (waiter-reply w) (LvAnswer (waiter-ref w) 404 "{\"error\":\"revoked\"}" 0))
+                 (filter-revoked-waiters (cdr ws) sid uid min-ep acc))
+          (filter-revoked-waiters (cdr ws) sid uid min-ep (cons w acc))))))
+
+  ;; Cancel any joined reserve waiters matching a revocation across keys ks before retiring them.
+  (def- cancel-revoked-reserves ((st CoreSt) (ks (list str)) (sid str) (uid i64) (min-ep i64)) -> CoreSt (!actors !try)
+    (if (null ks) st
+      (let ((e (get (corest-entries st) (car ks))))
+        (cancel-revoked-reserves
+          (if (or (null e) (null (entry-waiters e))) st
+            (put-e st (entry-with-waiters e (filter-revoked-waiters (entry-waiters e) sid uid min-ep nil))))
+          (cdr ks) sid uid min-ep))))
+
   ;; A revocation or drain over ks: every key retired; answered at once when none remain.
   (def- on-revoke ((st CoreSt) (ks (list str)) (ref i64) (dl i64) (reply (pid LiveReply))) -> CoreSt (!io !actors !try)
     (let* ((st1 (retire-keys st ks)) (left (present st1 ks nil)))
@@ -508,11 +544,14 @@
   (def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (if (or (null xs) (fx<= n 0)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-  ;; Heartbeat: inflight = forwarded - done for the generation, the newest outstanding refs kept, then acknowledged.
+  ;; Heartbeat: inflight = min(current inflight, max(0, forwarded - done)), the newest outstanding refs kept, then acked.
   (def- on-heartbeat ((st CoreSt) (key str) (gen i64) (done i64)) -> CoreSt (!actors !try)
     (let ((e (get (corest-entries st) key)))
       (if (or (null e) (not (fx= (entry-gen e) gen))) st
-        (let ((n (if (fx> (fx- (entry-fwd e) done) 0) (fx- (entry-fwd e) done) 0)) (p (entry-spid e)))
+        (let* ((d0 (if (fx< done 0) 0 done))
+               (n0 (if (fx> (fx- (entry-fwd e) d0) 0) (fx- (entry-fwd e) d0) 0))
+               (n (if (fx< n0 (entry-inflight e)) n0 (entry-inflight e)))
+               (p (entry-spid e)))
           (if (null p) nil (safe-tell p (LrHeartbeatAck gen)))
           (put-e st (entry-with-outs (entry-with-inflight e n) (take-i64 (entry-outs e) n nil)))))))
 
@@ -522,7 +561,7 @@
     (let ((e (get (corest-entries st) key)))
       (if (or (null e) (not (fx= (entry-gen e) gen))) st
         (let ((e1 (entry-with-quiesced (entry-with-sess-done e t) (or (entry-quiesced e) (eq status 'quiesced)))))
-          (if (eq (entry-state e) 'retiring) (put-e st e1) (retire st (entry-with-sess-done e t)))))))
+          (if (eq (entry-state e) 'retiring) (put-e st e1) (retire st e1))))))
 
   ;; The broker lane's answer to a registry tombstone of channel ch.
   (def- on-tomb-ack ((st CoreSt) (ch str) (status sym)) -> CoreSt
@@ -608,14 +647,20 @@
   ;; 8. The core loop
   ;; ---------------------------------------------------------------------------
 
-  ;; State after counting one dequeued caller command (credits are returned every 64 dequeues and on every tick).
+  ;; Credit return stride: every quarter-window, capped at 64 (so windows 16..63 never stall waiting for the 1 s tick).
+  (def- credit-step ((st CoreSt)) -> i64
+    (let ((q (fx/ (livecfg-lane-window (corest-cfg st)) 4)))
+      (cond ((fx>= q 64) 64) ((fx< q 1) 1) (t q))))
+
+  ;; State after counting one dequeued caller command (credits are returned every credit-step dequeues and on every tick).
   (def- count-dq ((st CoreSt) (c LiveRegCmd)) -> CoreSt (!actors !try)
-    (cond
-      ((null (cmd-reply c)) st)
-      ((live-cmd-ctl-p c)
-       (let ((n (fx+ (corest-dq-ctl st) 1))) (if (fx= (fxmod n 64) 0) (safe-tell (corest-ctl st) (LnCredit n)) nil) (corest-with-dq-ctl st n)))
-      (t
-       (let ((n (fx+ (corest-dq-data st) 1))) (if (fx= (fxmod n 64) 0) (safe-tell (corest-data st) (LnCredit n)) nil) (corest-with-dq-data st n)))))
+    (let ((step (credit-step st)))
+      (cond
+        ((null (cmd-reply c)) st)
+        ((live-cmd-ctl-p c)
+         (let ((n (fx+ (corest-dq-ctl st) 1))) (if (fx= (fxmod n step) 0) (safe-tell (corest-ctl st) (LnCredit n)) nil) (corest-with-dq-ctl st n)))
+        (t
+         (let ((n (fx+ (corest-dq-data st) 1))) (if (fx= (fxmod n step) 0) (safe-tell (corest-data st) (LnCredit n)) nil) (corest-with-dq-data st n))))))
 
   ;; Absolute deadline of a caller command (-1 for peer notices, stats, init and stop, which never expire).
   (def- cmd-deadline ((c LiveRegCmd)) -> i64
@@ -641,8 +686,12 @@
           ((LrRender ref key b _ _ dl reply) (on-call st c key b ref dl reply nil))
           ((LrGrant ref key b _ _ _ dl reply) (on-call st c key b ref dl reply nil))
           ((LrFence ref key req dl reply) (on-fence st ref key req dl reply))
-          ((LrRevokeSid ref sid dl reply) (on-revoke st (match-keys (entries-of st) sid -1 0 nil) ref dl reply))
-          ((LrRevokeUid ref uid mep dl reply) (on-revoke st (match-keys (entries-of st) "" uid mep nil) ref dl reply))
+          ((LrRevokeSid ref sid dl reply)
+           (let ((ks (match-keys (entries-of st) sid -1 0 nil)))
+             (on-revoke (cancel-revoked-reserves st ks sid -1 0) ks ref dl reply)))
+          ((LrRevokeUid ref uid mep dl reply)
+           (let ((ks (match-keys (entries-of st) "" uid mep nil)))
+             (on-revoke (cancel-revoked-reserves st ks "" uid mep) ks ref dl reply)))
           ((LrDrain ref dl reply) (on-revoke (corest-with-draining st t) (map-keys (corest-entries st)) ref dl reply))
           ((LrStats ref reply) (tell reply (LrStatsIs ref (stats-of st))) st)
           ((LrDone key gen ref) (on-done st key gen ref))

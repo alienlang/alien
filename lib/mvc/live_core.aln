@@ -281,10 +281,18 @@
   ;; True iff u is a URL html-safe-url keeps unchanged (no javascript:, data:, // or control bytes).
   (def- url-ok-p ((u str)) -> bool (and (fx> (len u) 0) (equal (html/html-safe-url u) u)))
 
+  ;; True iff a data- suffix starting with lv- names a framework event or field attribute.
+  (def- lv-data-ok-p ((suf str)) -> bool
+    (or (equal suf "lv-click") (equal suf "lv-change") (equal suf "lv-submit")
+        (and (fx>= (len suf) 6) (fx<= (len suf) 37) (string-eq-at suf 0 "lv-f-")
+             (fx>= (byte suf 5) 97) (fx<= (byte suf 5) 122) (bytes-ok-p suf 6 (len suf) 3))))
+
   ;; True iff raw attribute name=val is legal on tag inside a slot body or (structural) on a framework wrapper.
   (def live-raw-attr-ok-p ((tag sym) (name str) (val str) (structural bool)) -> bool
     (cond
-      ((equal name "id") (if structural (string-eq-at val 0 "u-lv-") (app-id-p val)))
+      ((equal name "id")
+       (if structural (and (string-eq-at val 0 "u-lv-") (or (equal val "u-lv--top") (live-key-valid-p (sub val 5 (len val)))))
+         (app-id-p val)))
       ((equal name "name")
        (and (case tag ((input select textarea button) t) (else nil)) (fx>= (len val) 3) (string-eq-at val 0 "u-")
             (live-name-valid-p (sub val 2 (len val)))))
@@ -292,7 +300,8 @@
       ((equal name "href") (and (eq tag 'a) (url-ok-p val)))
       ((equal name "src") (and (eq tag 'img) (url-ok-p val)))
       ((string-eq-at name 0 "data-")
-       (and (or structural (not (string-eq-at name 0 "data-lv-"))) (html/html-safe-suffix-p (sub name 5 (len name)))))
+       (let ((suf (sub name 5 (len name))))
+         (if (string-eq-at name 0 "data-lv-") (and structural (lv-data-ok-p suf)) (html/html-safe-suffix-p suf))))
       ((string-eq-at name 0 "aria-") (html/html-safe-suffix-p (sub name 5 (len name))))
       (t (and (plain-attr-p (sym name)) (html/html-patch-attr-ok-p tag name val)))))
 
@@ -349,7 +358,8 @@
                 (let ((val (sub s (fx+ ne 2) q)))
                   (if (not (live-raw-attr-ok-p tag name val structural)) (res/Err (cat "live-body: attribute " name " refused on " (str tag)))
                     (scan-attrs s (fx+ q 1) n tag (if (and (equal name "id") (not structural)) (cons val ids) ids) structural))))))
-           ((live-raw-attr-ok-p tag name "" structural) (scan-attrs s ne n tag ids structural))
+           ((and (html/html-bool-attr-p (sym name)) (live-raw-attr-ok-p tag name "" structural))
+            (scan-attrs s ne n tag ids structural))
            (t (res/Err (cat "live-body: attribute " name " refused on " (str tag)))))))))
 
   ;; Start tag t0 under the current stack: tag, parent/child and ancestor rules.
@@ -517,19 +527,20 @@
 
   ;; Validate and render one slot of a region whose content node is parent.
   (def- snap-slot ((f LiveFragment) (parent sym) (s LiveSchema) (acc VAcc)) -> (res/Result (pair SnapSlot VAcc) LiveErr)
-    (let* ((tag (livefragment-tag f)) (k (livefragment-key f)) (acc1 (add-key acc k)) (body (html/safehtml-bytes (livefragment-body f)))
-           (why (attrs-why tag (livefragment-attrs f) s)))
-      (cond
-        ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
-        ((or (not (live-tag-ok-p tag)) (live-void-tag-p tag) (html/html-rcdata-tag-p tag) (not (live-child-ok-p parent tag)))
-         (res/Err (LiveErrTree (cat "slot tag " (str tag) " refused under " (str parent)))))
-        ((not (equal why "")) (res/Err (LiveErrTree (cat "slot " k ": " why))))
-        ((fx> (len body) (LIVE-MAX-SLOT-BYTES)) (res/Err (LiveErrTree (cat "slot " k " too large"))))
-        (t (match (live-body-scan tag body)
-             ((res/Err e) (res/Err (LiveErrTree (cat "slot " k ": " e))))
-             ((res/Ok ids)
-              (let ((acc2 (add-ids acc1 ids)))
-                (if (null acc2) (res/Err (LiveErrTree "duplicate u- id")) (snap-slot-render f body acc2)))))))))
+    (if (fx>= (vacc-slots acc) (LIVE-MAX-SLOTS)) (res/Err (LiveErrTree "more than 512 slots"))
+      (let* ((tag (livefragment-tag f)) (k (livefragment-key f)) (acc1 (add-key acc k)) (body (html/safehtml-bytes (livefragment-body f)))
+             (why (attrs-why tag (livefragment-attrs f) s)))
+        (cond
+          ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
+          ((or (not (live-tag-ok-p tag)) (live-void-tag-p tag) (html/html-rcdata-tag-p tag) (not (live-child-ok-p parent tag)))
+           (res/Err (LiveErrTree (cat "slot tag " (str tag) " refused under " (str parent)))))
+          ((not (equal why "")) (res/Err (LiveErrTree (cat "slot " k ": " why))))
+          ((fx> (len body) (LIVE-MAX-SLOT-BYTES)) (res/Err (LiveErrTree (cat "slot " k " too large"))))
+          (t (match (live-body-scan tag body)
+               ((res/Err e) (res/Err (LiveErrTree (cat "slot " k ": " e))))
+               ((res/Ok ids)
+                (let ((acc2 (add-ids acc1 ids)))
+                  (if (null acc2) (res/Err (LiveErrTree "duplicate u- id")) (snap-slot-render f body acc2))))))))))
 
   ;; Validate and render slots in order.
   (def- snap-slots ((fs (list LiveFragment)) (parent sym) (s LiveSchema) (acc VAcc) (out (list SnapSlot)))
@@ -539,8 +550,8 @@
         ((res/Err e) (res/Err e))
         ((res/Ok r) (snap-slots (cdr fs) parent s (cdr r) (cons (car r) out))))))
 
-  ;; Validate and render one region.
-  (def- snap-region ((r LiveRegion) (s LiveSchema) (acc VAcc)) -> (res/Result (pair SnapRegion VAcc) LiveErr)
+  ;; Validate and render one region, failing early if the cumulative render exceeds lim.
+  (def- snap-region ((r LiveRegion) (s LiveSchema) (lim i64) (acc VAcc)) -> (res/Result (pair SnapRegion VAcc) LiveErr)
     (let* ((tag (liveregion-tag r)) (k (liveregion-key r)) (acc1 (add-key acc k)) (why (attrs-why tag (liveregion-attrs r) s)))
       (cond
         ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
@@ -552,20 +563,21 @@
               (match (region-doc tag k (liveregion-attrs r) (slot-docs (car sr) nil))
                 ((res/Err e) (res/Err e))
                 ((res/Ok d)
-                 (match (live-render-shell tag k (liveregion-attrs r))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok sh)
-                    (let ((acc2 (cdr sr)))
-                      (res/Ok (cons (make-snapregion k tag (liveregion-attrs r) (html/safehtml-bytes sh) (car sr) d)
-                                    (vacc-with-bytes acc2 (fx+ (vacc-bytes acc2) (html/safehtml-byte-len d))))))))))))))))
+                 (let* ((acc2 (cdr sr)) (nb (fx+ (vacc-bytes acc2) (html/safehtml-byte-len d))))
+                   (if (fx> nb lim) (res/Err (LiveErrTree "render larger than the mount's cap"))
+                     (match (live-render-shell tag k (liveregion-attrs r))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok sh)
+                        (res/Ok (cons (make-snapregion k tag (liveregion-attrs r) (html/safehtml-bytes sh) (car sr) d)
+                                      (vacc-with-bytes acc2 nb)))))))))))))))
 
   ;; Validate and render regions in order.
-  (def- snap-regions ((rs (list LiveRegion)) (s LiveSchema) (acc VAcc) (out (list SnapRegion)))
+  (def- snap-regions ((rs (list LiveRegion)) (s LiveSchema) (lim i64) (acc VAcc) (out (list SnapRegion)))
       -> (res/Result (pair (list SnapRegion) VAcc) LiveErr)
     (if (null rs) (res/Ok (cons (reverse out) acc))
-      (match (snap-region (car rs) s acc)
+      (match (snap-region (car rs) s lim acc)
         ((res/Err e) (res/Err e))
-        ((res/Ok r) (snap-regions (cdr rs) s (cdr r) (cons (car r) out))))))
+        ((res/Ok r) (snap-regions (cdr rs) s lim (cdr r) (cons (car r) out))))))
 
   ;; Documents of rendered regions, in order.
   (def- region-docs ((rs (list SnapRegion)) (acc (list html/SafeHtml))) -> (list html/SafeHtml)
@@ -577,7 +589,7 @@
   (def live-snapshot ((t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
     (let ((rs (livetree-regions t0)) (lim (if (or (fx< cap 1) (fx> cap (LIVE-MAX-RENDER-BYTES))) (LIVE-MAX-RENDER-BYTES) cap)))
       (if (fx> (len rs) (LIVE-MAX-REGIONS)) (res/Err (LiveErrTree "more than 16 regions"))
-        (match (snap-regions rs s (make-vacc (map) (map) 0 0) nil)
+        (match (snap-regions rs s lim (make-vacc (map) (map) 0 0) nil)
           ((res/Err e) (res/Err e))
           ((res/Ok r)
            (cond
@@ -664,11 +676,12 @@
   (def- ev-field ((fs (list (pair str str))) (f str)) -> (? str)
     (cond ((null fs) nil) ((equal (car (car fs)) f) (cdr (car fs))) (t (ev-field (cdr fs) f))))
 
-  ;; nil when every event field is known and valid for spec fields sfs, else the bad field's name.
-  (def- fields-bad ((fs (list (pair str str))) (sfs (list (pair str LiveFieldTy)))) -> (? str)
+  ;; nil when every event field is known, unique and valid for spec fields sfs, else the bad field's name.
+  (def- fields-bad ((fs (list (pair str str))) (sfs (list (pair str LiveFieldTy))) (seen (list str))) -> (? str)
     (if (null fs) nil
-      (let ((ty (assoc-ty sfs (car (car fs)))))
-        (if (or (null ty) (not (value-ok-p ty (cdr (car fs))))) (car (car fs)) (fields-bad (cdr fs) sfs)))))
+      (let* ((k (car (car fs))) (ty (assoc-ty sfs k)))
+        (if (or (null ty) (not (null (member k seen))) (not (value-ok-p ty (cdr (car fs))))) k
+          (fields-bad (cdr fs) sfs (cons k seen))))))
 
   ;; nil when every spec field is present, else the missing field's name.
   (def- fields-missing ((sfs (list (pair str LiveFieldTy))) (fs (list (pair str str)))) -> (? str)
@@ -678,7 +691,7 @@
   (def live-event-check ((s LiveSchema) (ev LiveEvent)) -> (res/Result LiveEvent LiveErr)
     (let ((spec (find-action (liveschema-actions s) (liveevent-action ev))) (fs (liveevent-fields ev)))
       (if (null spec) (res/Err (LiveErrUnknownAction))
-        (let ((bad (fields-bad fs (liveactionspec-fields spec))) (miss (fields-missing (liveactionspec-fields spec) fs)))
+        (let ((bad (fields-bad fs (liveactionspec-fields spec) nil)) (miss (fields-missing (liveactionspec-fields spec) fs)))
           (cond ((not (null bad)) (res/Err (LiveErrField bad))) ((not (null miss)) (res/Err (LiveErrField miss))) (t (res/Ok ev)))))))
 
   ;; Payload fields of form keys ks (each present exactly once), or the first duplicated key.
@@ -764,7 +777,7 @@
   ;; True iff ch parses as lv:<mount>:<inst>:<tag> and its tag, recomputed for (uid, sid), matches under ct-eq.
   (def live-channel-ok-p ((key str) (ch str) (uid i64) (sid str)) -> bool
     (let* ((n (len ch)) (c1 (if (string-eq-at ch 0 "lv:") (bytes-find-byte ch 3 58) -1)) (c2 (if (fx< c1 0) -1 (bytes-find-byte ch (fx+ c1 1) 58))))
-      (and (fx> c2 0) (fx= (fx- n c2) 25) (fx< (len sid) 65536)
+      (and (fx>= uid 0) (fx> (len sid) 0) (fx> c2 0) (fx= (fx- n c2) 25) (fx< (len sid) 65536)
            (let ((mount (sub ch 3 c1)) (inst (sub ch (fx+ c1 1) c2)))
              (and (live-mount-valid-p mount) (live-hex16-p inst)
                   (crypto/ct-eq (sub ch (fx+ c2 1) n) (channel-tag key mount inst uid sid)))))))
@@ -880,13 +893,13 @@
       "form-urlencoded','X-CSRF-Token':L.t},body:x.b}).then(async r=>{s=r.status;j=s==200||s==409?await r.json()"
       ":r.headers.get('Retry-After');bz=0;if(s==200){q.shift();L.s(+j.ev);L.f()&&+j.seq>L.q()&&L.y()}else if(s=="
       "409)x.u||x.r?dr():(L.s(+j.ev),x.r=1,x.b=bd(x));else if(s==404)return location.reload();else if(s==429)ret"
-      "urn setTimeout(pu,1e3*(+j||1));else if(s==503)throw 0;else q.shift();pu()}).catch(()=>{bz=0;x.u=1;++x.n<3"
-      "?setTimeout(pu,W*x.n):(dr(),pu())})},fl=e=>{var f={},y,n;for(y of e.attributes)/^data-lv-f-/.test(n=y.nam"
-      "e)&&(f[n.slice(10).replace(/-/g,'_')]=y.value);for(y of e.querySelectorAll('input,select,textarea,button'"
-      "))/^u-[a-z][a-z0-9_]{0,31}$/.test(n=y.name)&&n!='u-_csrf'&&(!/^(checkbox|radio)$/.test(y.type)||y.checked"
-      ")&&(f[n.slice(2)]=y.value);return f};for(let n of['click','change','submit'])R.addEventListener(n,e=>{n=="
-      "'submit'&&e.preventDefault();var el=e.target.closest('[data-lv-'+n+']');if(el&&R.contains(el)){q.length>7"
-      "&&(q.splice(1,1),L.y());q.push({a:el.getAttribute('data-lv-'+n),f:fl(el),id:Array.from(crypto.getRandomVa"
-      "lues(new Uint8Array(8)),x=>(x+256).toString(16).slice(1)).join(''),n:0});pu()}});setInterval(()=>L.f()&&!"
-      "document.hidden&&fetch(L.b+'/render?inst='+L.n+'&after='+L.q(),{redirect:'error'}).then(r=>r.status==200&"
-      "&r.json()).then(j=>j&&L.r(j)).catch(()=>0),15e3)})()")))
+      "urn bz=1,setTimeout(()=>(bz=0,pu()),1e3*(+j||1));else if(s==503)throw 0;else q.shift();pu()}).catch(()=>{"
+      "x.u=1;++x.n<3?(bz=1,setTimeout(()=>(bz=0,pu()),W*x.n)):(bz=0,dr(),pu())})},fl=e=>{var f={},y,n;for(y of e"
+      ".attributes)/^data-lv-f-/.test(n=y.name)&&(f[n.slice(10).replace(/-/g,'_')]=y.value);for(y of e.querySele"
+      "ctorAll('input,select,textarea,button'))/^u-[a-z][a-z0-9_]{0,31}$/.test(n=y.name)&&n!='u-_csrf'&&(!/^(che"
+      "ckbox|radio)$/.test(y.type)||y.checked)&&(f[n.slice(2)]=y.value);return f};for(let n of['click','change',"
+      "'submit'])R.addEventListener(n,e=>{n=='submit'&&e.preventDefault();var el=e.target.closest('[data-lv-'+n+"
+      "']');if(el&&R.contains(el)){q.length>7&&(q.splice(1,1),L.y());q.push({a:el.getAttribute('data-lv-'+n),f:f"
+      "l(el),id:Array.from(crypto.getRandomValues(new Uint8Array(8)),x=>(x+256).toString(16).slice(1)).join(''),"
+      "n:0});pu()}});setInterval(()=>L.f()&&!document.hidden&&fetch(L.b+'/render?inst='+L.n+'&after='+L.q(),{red"
+      "irect:'error'}).then(r=>r.status==200&&r.json()).then(j=>j&&L.r(j)).catch(()=>0),15e3)})()")))
