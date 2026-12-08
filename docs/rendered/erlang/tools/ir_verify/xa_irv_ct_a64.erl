@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/1, xca_entry_pub_loop/2]).
+-export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/2, xca_entry_pub_loop/2]).
 
 %% Value of operand register r where 31 encodes xzr.
 % -spec xca_rz(any(), integer()) -> any().
@@ -413,9 +413,9 @@ xca_step_alu(C, St, Ins, Idx) ->
         false -> xca_wz(St, D, R, xcb_fresh(Idx))
     end,
     case (Op =:= 'subs-r') of
-        true -> Va0 = case (N =:= 31) of
+        true -> Va0 = case ((N =:= 31) orelse (D =:= N)) of
             true -> nil;
-            false -> xcb_vn(St1, N)
+            false -> xcb_vn(St, N)
         end,
         NeedVn = ((not (N =:= 31)) andalso (not (D =:= N)) andalso (Va0 =:= nil orelse Va0 =:= [])),
         Va = case al_truthy(NeedVn) of
@@ -486,7 +486,10 @@ xca_step_addi(C, St, Ins, Idx) ->
     case al_truthy(Fl) of
         true ->
             Rn = al_nth(2, Ins),
-            Va0 = xcb_vn(St1, Rn),
+            Va0 = case ((Rn =:= 31) orelse (D =:= Rn)) of
+                true -> nil;
+                false -> xcb_vn(St, Rn)
+            end,
             NeedVn = case al_truthy(SubP) of
                 true ->
                     ((not (Rn =:= 31)) andalso (not (D =:= Rn)) andalso (Va0 =:= nil orelse Va0 =:= []));
@@ -1813,13 +1816,12 @@ xca_simd_op_p(Op) ->
             end
     end.
 
-%% Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-%% x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-%% and flags public.
-% -spec xca_entry_state(list()) -> any().
-xca_entry_state(Avs) ->
+%% Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+%% parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+% -spec xca_entry_state(list(), any()) -> any().
+xca_entry_state(Avs, Ps) ->
     Regs = xca_entry_pub_loop(0, #{}),
-    Regs2 = xcb_bind_arg_regs(Regs, [0, 1, 2, 3, 4, 5, 6, 7], Avs),
+    Regs2 = xcb_bind_typed_args(Regs, [0, 1, 2, 3, 4, 5, 6, 7], [32, 33, 34, 35, 36, 37, 38, 39], Ps, Avs),
     al_vec([
         al_put(al_put(al_put(Regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
         al_vec([nil, nil, nil]),

@@ -136,13 +136,14 @@
        "(def- leak-sub1 ((k str)) -> i64 (if (eq (sub k 0 1) (sub \"A\" 0 1)) 1 0))\n"
        "(def- leak-sub-clamp ((k str)) -> i64 (if (eq (sub k 0 32) (sub \"A\" 0 1)) 1 0))\n"
        "(def- leak-sub-digest ((k str)) -> str (sub (sub (bytes-sha512 k) 0 32) 31 40))\n"
+       "(def- leak-mixed-f64 ((x f64) (k i64)) -> i64 (if (fx< k 5) (fx+ k 1) (fx- k 7)))\n"
        "(def- ok-sub-digest ((k str)) -> str (sub (sub (bytes-keccak-sponge k 72 6 64) 0 32) 4 8))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
        "         (print (leak-early-eq \"ab\" \"ab\" 0 2)) (print (leak-arg7 1 2 3 4 5 6 7 8))\n"
        "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) (print (leak-vlist 3)) (print (leak-sub1 \"A\"))\n"
-       "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (ok-sub-digest \"A\")) 0))\n"))
+       "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (leak-mixed-f64 1.0 3)) (print (ok-sub-digest \"A\")) 0))\n"))
 
 ;; x86-64 coalesced bounds window: r14 <u len << 3 and r14 - 96 >= 0 (test/js), then past a label a store of the
 ;; secret at lane r14 + off and a branch on the reloaded length word (PASS only for offsets inside the window).
@@ -368,7 +369,10 @@
           "non-CT-summarized function rt_b_str")
     (list "sub-neg-keeps-rs"
           "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (p1 i64) (l.sub (i 0) s)) (= (p2 i64) (l.sub (i 0) p1)) (= (r val) (call.rt (sym rt_b_str) p2)) (ret r))))"
-          "non-CT-summarized function rt_b_str")))
+          "non-CT-summarized function rt_b_str")
+    (list "neg-objrel-not-pub-meta"
+          "(air-module m (func f ((s val ((kind string)))) -> (i64) (block entry ((s val ((kind string)))) (= (v i64) (l.load (type i64) s (i -18))) (= (c b1) (l.ne v (i 0))) (br c (b1) (b2))) (block b1 () (ret (i 1))) (block b2 () (ret (i 0)))))"
+          "secret branch condition")))
 
 ;; Synthetic post-RA AArch64 MIR dump of one function xfn_t with the given instruction text and jump-table manifest.
 (def- a64-dump-jt ((insts str) (jtbls str)) -> str
@@ -391,6 +395,12 @@
     (list "a64-window-store" (a64-win "88") "")
     (list "a64-window-below" (a64-win "104") "cbz on secret register x1")
     (list "a64-secret-bcond" "(cmp-i 0 5) (bcond \"gt\" 1) (lbl 1) (ret)" "b.gt on secret NZCV flags (secret branch)")
+    (list "a64-subs-i-rd-eq-rn-no-launder"
+          "(subs-i 1 1 1) (bcond \"lo\" 1) (ret) (lbl 1) (cmp-i 1 10) (bcond \"lt\" 2) (ret) (lbl 2) (and-r 2 0 1) (ubfm 3 2 16 63) (cbnz 3 3) (lbl 3) (ret)"
+          "cbnz on secret register x3")
+    (list "a64-subs-r-rd-eq-rn-no-launder"
+          "(movz 4 1 0) (subs-r 1 1 4) (bcond \"lo\" 1) (ret) (lbl 1) (cmp-i 1 10) (bcond \"lt\" 2) (ret) (lbl 2) (and-r 2 0 1) (ubfm 3 2 16 63) (cbnz 3 3) (lbl 3) (ret)"
+          "cbnz on secret register x3")
     (list "a64-secret-cbz" "(cbz 0 1) (lbl 1) (ret)" "cbz on secret register x0 (secret branch)")
     (list "a64-secret-tbnz" "(tbnz 0 3 1) (lbl 1) (ret)" "tbnz on secret register x0 (secret branch)")
     (list "a64-public-cbz" "(cbz 1 1) (lbl 1) (ret)" "")
@@ -924,7 +934,8 @@
                       (list "leak-arg9:9" "secret branch")
                       (list "leak-vlist:0x" "secret list content passed to rt_b_i64_vec_from_list")
                       (list "leak-sub1:0s" "possible 1-byte result") (list "leak-sub-clamp:0s" "possible 1-byte result")
-                      (list "leak-sub-digest:0s" "possible 1-byte result")))
+                      (list "leak-sub-digest:0s" "possible 1-byte result")
+                      (list "leak-mixed-f64:1x" "secret branch")))
          (pass (list "ok-sub-digest:0s"))
          (r (run-verify ivf (ct-args (append pass (map-firsts cases))
                                      (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
