@@ -4304,7 +4304,7 @@ function xaDumpAirM4bImageTo(forms, elfPath, dumpPath, o2) {
     userIrs,
     initArgs
   ];
-  const smir = xaM4bFmtUserMirIrs(userIrs, jtblM, cons("(\n", null));
+  const smir = xaM4bFmtUserMirIrs(userIrs, lfuncs, fnLblMap, jtblM, xaCmodXcmdata(modf), cons("(\n", null));
   const dump = xaCat5(
     xaCat5(
       "(",

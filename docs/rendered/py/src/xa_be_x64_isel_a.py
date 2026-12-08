@@ -482,19 +482,22 @@ def xa_be_x64_clo_self_pairs(vids, loc_map, live_m, acc):
 
 # Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 def xa_be_x64_emit_entry_params(air_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st):
-    params = xa_air_fn_params(air_fn)
-    live_m = xa_be_x64_fr_live_m(fr)
-    sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None)
-    clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None)
-    reg_pairs = xa_append_fast(nth(0, sp), clo_pairs)
-    extras = nth(1, sp)
-    has_extra_p = nth(2, sp)
-    movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
-    if (pairp(movs) and al_eq(head(movs), sym("err"))):
-        raise RuntimeError(("Entry parcopy error: " + nth(1, movs)))
+    if al_truthy(xa_air_int_fn_v2_p(air_fn)):
+        return xa_be_x64_emit_entry_params_v2(air_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st)
     else:
-        st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st)
-        return xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
+        params = xa_air_fn_params(air_fn)
+        live_m = xa_be_x64_fr_live_m(fr)
+        sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None)
+        clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None)
+        reg_pairs = xa_append_fast(nth(0, sp), clo_pairs)
+        extras = nth(1, sp)
+        has_extra_p = nth(2, sp)
+        movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
+        if (pairp(movs) and al_eq(head(movs), sym("err"))):
+            raise RuntimeError(("Entry parcopy error: " + nth(1, movs)))
+        else:
+            st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st)
+            return xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
 
 # Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 def xa_be_x64_mul_lea_sc(imm):
@@ -2385,18 +2388,12 @@ def xa_be_x64_emit_csp_restores_in(cold_p, saves, fr, st):
 # (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 def xa_be_x64_lower_inst_op_c(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, dsts, data_map, loc_map, vmap, fr, valtbl, has_d0, d0, d0_ty, d0_xloc):
     saves = xa_be_x64_csp_saves(ctx, ipos)
-    return xa_be_x64_emit_csp_restores_in(None, saves, fr, xa_be_x64_lower_call_op(
-        ins,
-        ctx,
-        xa_be_x64_emit_csp_saves_in(None, saves, fr, st),
-        opstr,
-        args,
-        dsts,
-        data_map,
-        loc_map,
-        vmap,
-        fr,
-        valtbl
+    st0 = xa_be_x64_emit_csp_saves_in(None, saves, fr, st)
+    return xa_be_x64_emit_csp_restores_in(None, saves, fr, (
+        xa_be_x64_lower_abi_call(ins, ctx, st0, args, dsts, data_map, loc_map, vmap, fr, valtbl)
+        if ((al_equal(opstr, "call") or al_equal(opstr, "call.u")) and
+            (not (xa_air_int_abi_attr(ins) is None)))
+        else xa_be_x64_lower_call_op(ins, ctx, st0, opstr, args, dsts, data_map, loc_map, vmap, fr, valtbl)
     ))
 
 # Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.

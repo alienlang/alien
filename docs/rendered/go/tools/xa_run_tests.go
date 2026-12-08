@@ -3426,6 +3426,30 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"w13b-layout-sites",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"w13bsite",
+				xrtAlnScript(repo, "tests/compiler/w13b_layout_sites_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"w13b-mv-f64-abi",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"w13bmv",
+				xrtAlnScript(repo, "tests/multi_target/w13b_mv_f64_abi_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"p12-typefacts",
 			"",
 			[]any{

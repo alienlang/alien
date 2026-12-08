@@ -2702,7 +2702,7 @@
          (err-roots (xa-air-m4b-tmpl-err-roots (xa-air-rt-shake-core-roots) nil))
          (ctx (vec 'rt-air-ctx elf-bytes tbl3 (at parts 2) (at parts 3) (at parts 4) (at parts 5)
                 bclo-refs-f nil rtdata udata bsssize raw-items (xa-air-rt-shake-core-roots) err-roots nil (nth 2 sstf) user-irs init-args))
-         (smir (xa-m4b-fmt-user-mir-irs user-irs jtbl-m (cons "(\n" nil)))
+         (smir (xa-m4b-fmt-user-mir-irs user-irs lfuncs fn-lbl-map jtbl-m (xa-cmod-xcmdata modf) (cons "(\n" nil)))
          (dump (xa-cat5
                  (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2 " \"air-m4b-o2\"" " \"air-m4b\"")
                    "\n" (xa-air-print-mod hmod))

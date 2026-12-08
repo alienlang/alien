@@ -1374,20 +1374,34 @@
           (xa-m4b-fn-jtbls (cdr insts) jtbl-m (put seen lbl t) (cons (get jtbl-m lbl) acc)))
         (xa-m4b-fn-jtbls (cdr insts) jtbl-m seen acc)))))
 
-;; Format exact streamed user IR lists `user-irs` as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls)`.
-(def xa-m4b-fmt-user-mir-irs (irs jtbl-m acc)
+;; Build `fn-lbl -> normalized-insts` map across streamed `user-irs` for 1-to-1 `lfuncs`-ordered `--image` dumps.
+(def- xa-m4b-irs-by-lbl (irs acc)
   (if (null irs)
-    (xa-join-rev (cons ")\n" acc))
+    acc
     (let* ((ninsts (xa-norm-insts (car irs)))
            (flbl (if (and (pairp ninsts) (pairp (car ninsts)) (fx= (car (car ninsts)) 0) (stringp (nth 1 (car ninsts))))
-                   (nth 1 (car ninsts)) ""))
-           (ngc (xa-m4b-ir-max-gc-slots ninsts 0))
-           (jts (xa-m4b-fn-jtbls ninsts jtbl-m (map) nil)))
-      (xa-m4b-fmt-user-mir-irs (cdr irs) jtbl-m
-        (if (equal flbl "")
+                   (nth 1 (car ninsts)) "")))
+      (xa-m4b-irs-by-lbl (cdr irs) (if (equal flbl "") acc (put acc flbl ninsts))))))
+
+;; Tail loop formatting `lfuncs` in AIR-L order using `ir-m` (`fn-lbl -> ninsts`) and `jtbl-m` with `(ev 1 ...)` evidence.
+(def- xa-m4b-fmt-lfuncs-mir (lfuncs fn-lbl-map ir-m jtbl-m mdata acc)
+  (if (null lfuncs)
+    (xa-join-rev (cons ")\n" acc))
+    (let* ((afn (car lfuncs))
+           (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+           (ninsts (if (has ir-m flbl) (get ir-m flbl) nil)))
+      (xa-m4b-fmt-lfuncs-mir (cdr lfuncs) fn-lbl-map ir-m jtbl-m mdata
+        (if (null ninsts)
           acc
-          (cons (xa-cat5 "(" (xa-ir-sexp-esc flbl) (xa-cat3 " " (str ngc) " 0 nil\n")
-                  (xa-ir-sexp-list ninsts) (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jts) ")\n")) acc))))))
+          (let* ((ngc (xa-m4b-ir-max-gc-slots ninsts 0))
+                 (jts (xa-m4b-fn-jtbls ninsts jtbl-m (map) nil))
+                 (ev-s (xa-be-x64-tier2-dump-ev-data afn ninsts mdata)))
+            (cons (xa-cat5 "(" (xa-ir-sexp-esc flbl) (xa-cat3 " " (str ngc) " 0 nil\n")
+                    (xa-ir-sexp-list ninsts) (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jts) ev-s ")\n")) acc)))))))
+
+;; Format exact streamed user IR lists `user-irs` in `lfuncs` order as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls ev)`.
+(def xa-m4b-fmt-user-mir-irs (irs lfuncs fn-lbl-map jtbl-m mdata acc)
+  (xa-m4b-fmt-lfuncs-mir lfuncs fn-lbl-map (xa-m4b-irs-by-lbl irs (map)) jtbl-m mdata acc))
 
 ;; Record one code edge `(kd . tnm)` from `snm` into `em` if `lbl` resolves to a tiled code item in `items-v`.
 (def- xa-m4b-add-ir-edge (snm kd lbl items-v nitems tbl em)
