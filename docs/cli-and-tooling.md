@@ -46,7 +46,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | Target | What it does |
 |---|---|
 | `make all` | Builds `build/alien-compiler` (Stage-2 == Stage-3 fixed point: the compiler compiles itself twice and both outputs are byte-identical, proving deterministic self-hosting, where Stage 1 is built by the C Stage-0 VM, Stage 2 by Stage 1, and Stage 3 by Stage 2), all 15 native tools (`build/alien*`), and incrementally re-renders any changed `.aln` source files into [`docs/rendered/`](rendered/) (pass `NO_RENDER=1` to skip rendering). |
-| `make render-src` | Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding [`xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang}/` via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4` default). |
+| `make render-src` | Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding [`xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang,cpp,swift,kotlin}/` (all 9 languages) via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4` default; override languages with `$RENDER_LANGS` or `--langs`). |
 | `make compiler` | Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
 | `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. |
 | `make tools` | Builds all 15 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`. |
@@ -647,12 +647,12 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`, all 10 
 
 ### Incremental `docs/rendered/` Multi-Language Views (`make render-src`)
 
-[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang}/` synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `tools/render/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
+[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang,cpp,swift,kotlin}/` (all 9 languages by default, overridable via `$RENDER_LANGS` or `--langs`) synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `tools/render/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
 
 ```bash
-make render-src                                            # incremental rerender (RENDER_JOBS=4)
-PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --force -j 8             # force all 6 languages
-PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --langs "py go erlang"    # render a subset
+make render-src                                            # incremental rerender (RENDER_JOBS=4, all 9 languages)
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --force -j 8             # force all 9 languages
+PATH="$PWD/build:$PATH" ./tools/scripts/render-src.aln --langs "py go erlang"    # render a subset (or set $RENDER_LANGS)
 NO_RENDER=1 make all                                       # skip docs/rendered/ during build
 ```
 

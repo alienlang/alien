@@ -28,7 +28,8 @@
           "Options:"
           "  -j, --jobs <N>         Parallel render workers (default: 4, or $RENDER_JOBS)"
           "  --langs \"<list>\"       Space/comma-separated target list from:"
-          "                         py js ts rust go erlang cpp swift kotlin (default: py js ts rust go erlang)"
+          "                         py js ts rust go erlang cpp swift kotlin"
+          "                         (default: py js ts rust go erlang cpp swift kotlin, or $RENDER_LANGS)"
           "  --out-dir <dir>        Output root directory (default: docs/rendered, or $OUT_DIR)"
           "  --stamp-dir <dir>      Incremental stamp cache directory"
           "                         (default: .build_cache/render-stamps, or $STAMP_DIR)"
@@ -192,7 +193,7 @@
 (def rs-parse-args (args env-map)
   (rs-parse-args-loop args
     (map "jobs" (rs-env-or env-map "RENDER_JOBS" "4")
-         "langs" "py js ts rust go erlang"
+         "langs" (rs-env-or env-map "RENDER_LANGS" "py js ts rust go erlang cpp swift kotlin")
          "out-dir" (rs-env-or env-map "OUT_DIR" "docs/rendered")
          "stamp-dir" (rs-env-or env-map "STAMP_DIR" ".build_cache/render-stamps")
          "render-bin" (rs-env-or env-map "RENDER_BIN" "build/alien-render")
@@ -1145,7 +1146,7 @@
 (def- rs-lang-weight (lang)
   (cond
     ((equal lang "go") 10)
-    ((or (equal lang "erlang") (equal lang "cpp")) 2)
+    ((or (equal lang "erlang") (equal lang "cpp") (equal lang "swift") (equal lang "kotlin")) 2)
     (t 1)))
 
 ;; Appends one task descriptor #(weight fidx src lang lflag out-path cache-entry cache-read src-sha) per language for a validated source job.
@@ -1539,7 +1540,7 @@
 ;; Validates parsed CLI options and dispatches the incremental source rendering pipeline.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (env-map (rs-getenv-many (list "OUT_DIR" "STAMP_DIR" "RENDER_BIN" "RENDER_JOBS"
+         (env-map (rs-getenv-many (list "OUT_DIR" "STAMP_DIR" "RENDER_BIN" "RENDER_JOBS" "RENDER_LANGS"
                                         "ALIEN_DERIVED_CACHE" "ALIEN_NO_DERIVED_CACHE" "ALIEN_SCRIPT_NO_CACHE")))
          (parsed (rs-parse-args args env-map)))
     (if (not (cli/ok-p parsed))
