@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 64 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 65 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -870,31 +870,20 @@ func xacElfZerosP(s string, off int64, rem int64) bool {
 	}
 }
 
-// Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
-// local
-func xacElfFf8P(s string, off int64, rem int64) bool {
-	if (rem <= 0) {
-		return true
-	} else if (!(alAt(s, off) == 255)) {
-		return nil
-	} else {
-		return xacElfFf8P(s, alWrap((off + 1)), alWrap((rem - 1)))
-	}
-}
-
-// Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
+// Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+// slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+// split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
 // local
 func xacElfSemiMatchP(seg string, pos int64) bool {
 	return ((pos >= 80) &&
-		(alWrap((pos + 344)) <= alLen(seg)) &&
-		alTruthy(xacElfZerosP(seg, alWrap((pos - 80)), 80)) &&
+		(alWrap((pos + 336)) <= alLen(seg)) &&
 		(xacElfU32(seg, pos) == 33554432) &&
 		(xacElfU32(seg, alWrap((pos + 4))) == 0) &&
-		alTruthy(xacElfZerosP(seg, alWrap((pos + 8)), 24)) &&
 		(xacElfU32(seg, alWrap((pos + 32))) == 2) &&
 		(xacElfU32(seg, alWrap((pos + 36))) == 0) &&
-		alTruthy(xacElfZerosP(seg, alWrap((pos + 40)), 296)) &&
-		alTruthy(xacElfFf8P(seg, alWrap((pos + 336)), 8)))
+		alTruthy(xacElfZerosP(seg, alWrap((pos - 80)), 80)) &&
+		alTruthy(xacElfZerosP(seg, alWrap((pos + 8)), 24)) &&
+		alTruthy(xacElfZerosP(seg, alWrap((pos + 40)), 296)))
 }
 
 // Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
@@ -913,14 +902,28 @@ func xacElfFindSemiLoop(seg string, pos int64, lim int64, found int64) int64 {
 	}
 }
 
-// Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
+// Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
 // local
 func xacElfFindSemi(seg string, isA64 bool) int64 {
 	fast := func() any { if alTruthy(isA64) { return 1040 }; return 456 }()
 	if alTruthy(xacElfSemiMatchP(seg, fast)) {
 		return fast
 	} else {
-		return xacElfFindSemiLoop(seg, 80, alWrap((alLen(seg) - 344)), -1)
+		return xacElfFindSemiLoop(seg, 80, alWrap((alLen(seg) - 336)), -1)
+	}
+}
+
+// Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+// file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+// local
+// !caps: !fs
+func xacElfSemiSeg(fd int64, rwOff int64, rwSz int64, isA64 bool) string {
+	head := fdPread(fd, func() any { if (rwSz > 4096) { return 4096 }; return rwSz }(), rwOff)
+	if ((rwSz <= 4096) ||
+		alTruthy(xacElfSemiMatchP(head, func() any { if alTruthy(isA64) { return 1040 }; return 456 }()))) {
+		return head
+	} else {
+		return fdPread(fd, func() any { if (rwSz > 268435456) { return 268435456 }; return rwSz }(), rwOff)
 	}
 }
 
@@ -1011,9 +1014,7 @@ func xacPatchElfGcSizeFd(fd int64, gcszS string) XacResult[string] {
 			} else {
 				rwOff := alHead(rw)
 				rwSz := alTail(rw)
-				scanSz := func() any { if (rwSz > 4096) { return 4096 }; return rwSz }()
-				seg := fdPread(fd, scanSz, rwOff)
-				semiRel := xacElfFindSemi(seg, isA64)
+				semiRel := xacElfFindSemi(xacElfSemiSeg(fd, rwOff, rwSz, isA64), isA64)
 				if (semiRel < 0) {
 					return alCons(nil, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
 				} else {

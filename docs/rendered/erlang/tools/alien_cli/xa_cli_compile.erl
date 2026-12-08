@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 154 fns, 0 structs | 64 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 65 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
@@ -821,43 +821,29 @@ xac_elf_zeros_p(S, Off, Rem) ->
         end
     end.
 
-%% Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
-% local
-% -spec xac_elf_ff8_p(string(), integer(), integer()) -> boolean().
-xac_elf_ff8_p(S, Off, Rem) ->
-    case (Rem =< 0) of
-        true -> true;
-        false -> case (not (al_at(S, Off) =:= 255)) of
-            true -> nil;
-            false -> xac_elf_ff8_p(S, al_wrap((Off + 1)), al_wrap((Rem - 1)))
-        end
-    end.
-
-%% Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
+%% Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+%% slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+%% split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
 % local
 % -spec xac_elf_semi_match_p(string(), integer()) -> boolean().
 xac_elf_semi_match_p(Seg, Pos) ->
     case (Pos >= 80) of
         true ->
-            case (al_wrap((Pos + 344)) =< al_len(Seg)) of
+            case (al_wrap((Pos + 336)) =< al_len(Seg)) of
                 true ->
-                    case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos - 80)), 80)) of
+                    case (xac_elf_u32(Seg, Pos) =:= 33554432) of
                         true ->
-                            case (xac_elf_u32(Seg, Pos) =:= 33554432) of
+                            case (xac_elf_u32(Seg, al_wrap((Pos + 4))) =:= 0) of
                                 true ->
-                                    case (xac_elf_u32(Seg, al_wrap((Pos + 4))) =:= 0) of
+                                    case (xac_elf_u32(Seg, al_wrap((Pos + 32))) =:= 2) of
                                         true ->
-                                            case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos + 8)), 24)) of
+                                            case (xac_elf_u32(Seg, al_wrap((Pos + 36))) =:= 0) of
                                                 true ->
-                                                    case (xac_elf_u32(Seg, al_wrap((Pos + 32))) =:= 2) of
+                                                    case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos - 80)), 80)) of
                                                         true ->
-                                                            case (xac_elf_u32(Seg, al_wrap((Pos + 36))) =:= 0) of
+                                                            case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos + 8)), 24)) of
                                                                 true ->
-                                                                    case al_truthy(xac_elf_zeros_p(Seg, al_wrap((Pos + 40)), 296)) of
-                                                                        true ->
-                                                                            xac_elf_ff8_p(Seg, al_wrap((Pos + 336)), 8);
-                                                                        false -> nil
-                                                                    end;
+                                                                    xac_elf_zeros_p(Seg, al_wrap((Pos + 40)), 296);
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -890,7 +876,7 @@ xac_elf_find_semi_loop(Seg, Pos, Lim, Found) ->
         end
     end.
 
-%% Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
+%% Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
 % local
 % -spec xac_elf_find_semi(string(), boolean()) -> integer().
 xac_elf_find_semi(Seg, IsA64) ->
@@ -900,7 +886,41 @@ xac_elf_find_semi(Seg, IsA64) ->
     end,
     case al_truthy(xac_elf_semi_match_p(Seg, Fast)) of
         true -> Fast;
-        false -> xac_elf_find_semi_loop(Seg, 80, al_wrap((al_len(Seg) - 344)), -1)
+        false -> xac_elf_find_semi_loop(Seg, 80, al_wrap((al_len(Seg) - 336)), -1)
+    end.
+
+%% Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+%% file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+% local
+% !caps: !fs
+% -spec xac_elf_semi_seg(integer(), integer(), integer(), boolean()) -> string().
+xac_elf_semi_seg(Fd, RwOff, RwSz, IsA64) ->
+    Head = fd_pread(
+        Fd,
+        case (RwSz > 4096) of
+            true -> 4096;
+            false -> RwSz
+        end,
+        RwOff
+    ),
+    case ((RwSz =< 4096) orelse
+        al_truthy(xac_elf_semi_match_p(
+            Head,
+            case al_truthy(IsA64) of
+                true -> 1040;
+                false -> 456
+            end
+        ))) of
+        true -> Head;
+        false ->
+            fd_pread(
+                Fd,
+                case (RwSz > 268435456) of
+                    true -> 268435456;
+                    false -> RwSz
+                end,
+                RwOff
+            )
     end.
 
 %% Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
@@ -1004,12 +1024,7 @@ xac_patch_elf_gc_size_fd(Fd, GcszS) ->
                         false ->
                             RwOff = al_car(Rw),
                             RwSz = al_cdr(Rw),
-                            ScanSz = case (RwSz > 4096) of
-                                true -> 4096;
-                                false -> RwSz
-                            end,
-                            Seg = fd_pread(Fd, ScanSz, RwOff),
-                            SemiRel = xac_elf_find_semi(Seg, IsA64),
+                            SemiRel = xac_elf_find_semi(xac_elf_semi_seg(Fd, RwOff, RwSz, IsA64), IsA64),
                             case (SemiRel < 0) of
                                 true -> al_cons(nil, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image");
                                 false ->

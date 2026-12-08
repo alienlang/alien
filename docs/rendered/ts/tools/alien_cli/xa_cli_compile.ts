@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 154 fns, 0 structs | 64 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 65 effectful]
 // effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -703,42 +703,30 @@ function xacElfZerosP(s: string, off: bigint, rem: bigint): boolean {
   }
 }
 
-/** Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF. */
-// local
-function xacElfFf8P(s: string, off: bigint, rem: bigint): boolean {
-  if ((rem <= 0n)) {
-    return true;
-  } else if ((!(al_at(s, off) === 255n))) {
-    return null;
-  } else {
-    return xacElfFf8P(s, al_wrap((off + 1n)), al_wrap((rem - 1n)));
-  }
-}
-
-/** Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD. */
+/**
+ * Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+ * slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+ * split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
+ */
 // local
 function xacElfSemiMatchP(seg: string, pos: bigint): boolean {
   return (
     (pos >= 80n)
       ? (
-        (al_wrap((pos + 344n)) <= al_len(seg))
+        (al_wrap((pos + 336n)) <= al_len(seg))
           ? (
-            al_truthy(xacElfZerosP(seg, al_wrap((pos - 80n)), 80n))
+            (xacElfU32(seg, pos) === 33554432n)
               ? (
-                (xacElfU32(seg, pos) === 33554432n)
+                (xacElfU32(seg, al_wrap((pos + 4n))) === 0n)
                   ? (
-                    (xacElfU32(seg, al_wrap((pos + 4n))) === 0n)
+                    (xacElfU32(seg, al_wrap((pos + 32n))) === 2n)
                       ? (
-                        al_truthy(xacElfZerosP(seg, al_wrap((pos + 8n)), 24n))
+                        (xacElfU32(seg, al_wrap((pos + 36n))) === 0n)
                           ? (
-                            (xacElfU32(seg, al_wrap((pos + 32n))) === 2n)
+                            al_truthy(xacElfZerosP(seg, al_wrap((pos - 80n)), 80n))
                               ? (
-                                (xacElfU32(seg, al_wrap((pos + 36n))) === 0n)
-                                  ? (
-                                    al_truthy(xacElfZerosP(seg, al_wrap((pos + 40n)), 296n))
-                                      ? xacElfFf8P(seg, al_wrap((pos + 336n)), 8n)
-                                      : null
-                                  )
+                                al_truthy(xacElfZerosP(seg, al_wrap((pos + 8n)), 24n))
+                                  ? xacElfZerosP(seg, al_wrap((pos + 40n)), 296n)
                                   : null
                               )
                               : null
@@ -773,14 +761,29 @@ function xacElfFindSemiLoop(seg: string, pos: bigint, lim: bigint, found: bigint
   }
 }
 
-/** Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan). */
+/** Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan). */
 // local
 function xacElfFindSemi(seg: string, isA64: boolean): bigint {
   const fast = (al_truthy(isA64) ? 1040n : 456n);
   if (al_truthy(xacElfSemiMatchP(seg, fast))) {
     return fast;
   } else {
-    return xacElfFindSemiLoop(seg, 80n, al_wrap((al_len(seg) - 344n)), -1n);
+    return xacElfFindSemiLoop(seg, 80n, al_wrap((al_len(seg) - 336n)), -1n);
+  }
+}
+
+/**
+ * Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+ * file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+ */
+// local
+/** @caps !fs */
+function xacElfSemiSeg(fd: bigint, rwOff: bigint, rwSz: bigint, isA64: boolean): string {
+  const head_2 = fdPread(fd, ((rwSz > 4096n) ? 4096n : rwSz), rwOff);
+  if (((rwSz <= 4096n) || al_truthy(xacElfSemiMatchP(head_2, (al_truthy(isA64) ? 1040n : 456n))))) {
+    return head_2;
+  } else {
+    return fdPread(fd, ((rwSz > 268435456n) ? 268435456n : rwSz), rwOff);
   }
 }
 
@@ -865,9 +868,7 @@ function xacPatchElfGcSizeFd(fd: bigint, gcszS: string): XacResult<string> {
       } else {
         const rwOff = head(rw);
         const rwSz = tail(rw);
-        const scanSz = ((rwSz > 4096n) ? 4096n : rwSz);
-        const seg = fdPread(fd, scanSz, rwOff);
-        const semiRel = xacElfFindSemi(seg, isA64);
+        const semiRel = xacElfFindSemi(xacElfSemiSeg(fd, rwOff, rwSz, isA64), isA64);
         if ((semiRel < 0n)) {
           return cons(null, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image");
         } else {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 64 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 65 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -643,17 +643,9 @@ def xac_elf_zeros_p(s: str, off: int, rem: int) -> bool:
     else:
         return xac_elf_zeros_p(s, al_wrap((off + 1)), al_wrap((rem - 1)))
 
-# Return true when `rem` consecutive bytes of `s` starting at `off` are all 0xFF.
-# local
-def xac_elf_ff8_p(s: str, off: int, rem: int) -> bool:
-    if (rem <= 0):
-        return True
-    elif (not al_num_eq(al_at(s, off), 255)):
-        return None
-    else:
-        return xac_elf_ff8_p(s, al_wrap((off + 1)), al_wrap((rem - 1)))
-
-# Match the exact 424-byte runtime global scalar layout centered at `rt_semi_size` (`33554432`) in RW PT_LOAD.
+# Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+# slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+# split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
 # local
 def xac_elf_semi_match_p(seg: str, pos: int) -> bool:
     return (
@@ -664,30 +656,26 @@ def xac_elf_semi_match_p(seg: str, pos: int) -> bool:
                         (
                             (
                                 (
-                                    (
-                                        xac_elf_ff8_p(seg, al_wrap((pos + 336)), 8)
-                                        if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos + 40)), 296))
-                                        else None
-                                    )
-                                    if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 36))), 0)
+                                    xac_elf_zeros_p(seg, al_wrap((pos + 40)), 296)
+                                    if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos + 8)), 24))
                                     else None
                                 )
-                                if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 32))), 2)
+                                if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos - 80)), 80))
                                 else None
                             )
-                            if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos + 8)), 24))
+                            if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 36))), 0)
                             else None
                         )
-                        if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 4))), 0)
+                        if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 32))), 2)
                         else None
                     )
-                    if al_num_eq(xac_elf_u32(seg, pos), 33554432)
+                    if al_num_eq(xac_elf_u32(seg, al_wrap((pos + 4))), 0)
                     else None
                 )
-                if al_truthy(xac_elf_zeros_p(seg, al_wrap((pos - 80)), 80))
+                if al_num_eq(xac_elf_u32(seg, pos), 33554432)
                 else None
             )
-            if (al_wrap((pos + 344)) <= al_len(seg))
+            if (al_wrap((pos + 336)) <= al_len(seg))
             else None
         )
         if (pos >= 80)
@@ -707,14 +695,26 @@ def xac_elf_find_semi_loop(seg: str, pos: int, lim: int, found: int) -> int:
     else:
         return xac_elf_find_semi_loop(seg, al_wrap((pos + 8)), lim, found)
 
-# Locate `rt_semi_size` within the RW PT_LOAD prefix (fast path at canonical offset, else unique scan).
+# Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
 # local
 def xac_elf_find_semi(seg: str, is_a64: bool) -> int:
     fast = (1040 if al_truthy(is_a64) else 456)
     if al_truthy(xac_elf_semi_match_p(seg, fast)):
         return fast
     else:
-        return xac_elf_find_semi_loop(seg, 80, al_wrap((al_len(seg) - 344)), -1)
+        return xac_elf_find_semi_loop(seg, 80, al_wrap((al_len(seg) - 336)), -1)
+
+# Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+# file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+# local
+# !caps: !fs
+def xac_elf_semi_seg(fd: int, rw_off: int, rw_sz: int, is_a64: bool) -> str:
+    head_2 = fd_pread(fd, (4096 if (rw_sz > 4096) else rw_sz), rw_off)
+    if ((rw_sz <= 4096) or
+        al_truthy(xac_elf_semi_match_p(head_2, (1040 if al_truthy(is_a64) else 456)))):
+        return head_2
+    else:
+        return fd_pread(fd, (268435456 if (rw_sz > 268435456) else rw_sz), rw_off)
 
 # Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
 # local
@@ -802,9 +802,7 @@ def xac_patch_elf_gc_size_fd(fd: int, gcsz_s: str) -> XacResult[str]:
             else:
                 rw_off = head(rw)
                 rw_sz = tail(rw)
-                scan_sz = (4096 if (rw_sz > 4096) else rw_sz)
-                seg = fd_pread(fd, scan_sz, rw_off)
-                semi_rel = xac_elf_find_semi(seg, is_a64)
+                semi_rel = xac_elf_find_semi(xac_elf_semi_seg(fd, rw_off, rw_sz, is_a64), is_a64)
                 if (semi_rel < 0):
                     return cons(None, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
                 else:
