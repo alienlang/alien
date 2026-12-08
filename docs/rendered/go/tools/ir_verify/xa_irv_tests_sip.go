@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 14 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 18 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -941,6 +941,712 @@ func xavRunVscrUnitTests() any {
 		return alValues(nil, alCat("vscr unit failed: unframed end overlap check missed: ", unfErr))
 	} else {
 		return alValues(true, nil)
+	}
+}
+
+// Negatives (R159) on catch-handler lanes: x1..x7 are dead at a handler (whatever this function, the thrower or the
+// unwinder left there) and x10 holds the live outer record after rt_unwind_return; only the verified multi-value
+// receive (entry marker == x29 and entry count > lane, the marker and count unchanged since entry, the lane untouched
+// and the other csel source plain) revives a lane.
+// local
+func xavA64NegR159Cases() []any {
+	un := "store through unknown-offset frame/TC pointer x"
+	es := "forbidden store escaping TC/frame/stack pointer to memory"
+	return []any{
+		[]any{
+			"a64-neg-r159-lane-x1-link",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15901",
+				[]any{[]any{alSym("ldr-x"), 1, 29, 0}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 4096, 0}, []any{alSym("str-x"), 0, 1, 8}},
+			),
+			alCat("xfn_r15901@38: ", un, "1"),
+		},
+		[]any{
+			"a64-neg-r159-lane-x3-trap",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15902",
+				[]any{[]any{alSym("ldr-x"), 3, 29, 0}, []any{alSym("cbz"), 4, "rt_prim_oob"}},
+				[]any{[]any{alSym("movz"), 0, 4096, 0}, []any{alSym("str-x"), 0, 3, 8}},
+			),
+			alCat("xfn_r15902@38: ", un, "3"),
+		},
+		[]any{
+			"a64-neg-r159-lane-x7-tc",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15903",
+				[]any{[]any{alSym("mov-rr"), 7, 28}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 7, 496}},
+			),
+			alCat("xfn_r15903@38: ", un, "7"),
+		},
+		[]any{
+			"a64-neg-r159-lane-x1-outer-record",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15904",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 1, 24}},
+			),
+			alCat("xfn_r15904@37: ", un, "1"),
+		},
+		[]any{
+			"a64-neg-r159-lane-x2-popped-record",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15905",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 2, 24}},
+			),
+			alCat("xfn_r15905@37: ", un, "2"),
+		},
+		[]any{
+			"a64-neg-r159-x10-prev-link",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15906",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 10, 24}},
+			),
+			alCat("xfn_r15906@37: ", un, "10"),
+		},
+		[]any{
+			"a64-neg-r159-lane-clean-pre-throw",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15907",
+				[]any{[]any{alSym("movz"), 3, 5, 0}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 3, 0}},
+			),
+			alCat("xfn_r15907@38: ", un, "3"),
+		},
+		[]any{
+			"a64-neg-r159-lane-stored",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15908",
+				[]any{[]any{alSym("movz"), 5, 7, 0}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("str-x"), 5, 0, 0}},
+			),
+			alCat("xfn_r15908@37: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-marker-stored",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15909",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					[]any{
+						[]any{alSym("str-x"), 29, 28, 224},
+						[]any{alSym("movz"), 17, 8, 0},
+						[]any{alSym("str-x"), 17, 28, 216},
+					},
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("csel"), 1, 1, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 1, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15909@45: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-nzcv0",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15910",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					nil,
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 0, "eq"},
+						[]any{alSym("csel"), 1, 1, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 1, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15910@42: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-lane-above-count",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15911",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					nil,
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("csel"), 2, 2, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 2, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15911@42: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-flags-clobbered",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15912",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					nil,
+					[]any{
+						[]any{alSym("cmp-i"), 0, 0},
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("csel"), 1, 1, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 1, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15912@43: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-flags-subs",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15932",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					nil,
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("subs-i"), 12, 12, 0},
+						[]any{alSym("csel"), 1, 1, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 1, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15932@43: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-count-forged",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15913",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("ldr-x"), 16, 28, 224},
+					[]any{alSym("movz"), 17, 8, 0},
+					[]any{alSym("cmp-r"), 16, 29},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("str-x"), 31, 28, 224},
+					[]any{alSym("str-x"), 1, 0, 0},
+				},
+			),
+			alCat("xfn_r15913@43: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-marker-forged",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15914",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("ldr-x"), 16, 28, 216},
+					[]any{alSym("ldr-x"), 17, 28, 216},
+					[]any{alSym("cmp-r"), 16, 29},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("str-x"), 31, 28, 224},
+					[]any{alSym("str-x"), 1, 0, 0},
+				},
+			),
+			alCat("xfn_r15914@43: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-count-unchecked-marker",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15915",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("ldr-x"), 17, 28, 216},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("cmp-i"), 17, 1},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("str-x"), 31, 28, 224},
+					[]any{alSym("str-x"), 1, 0, 0},
+				},
+			),
+			alCat("xfn_r15915@41: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-marker-mismatch-edge",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15916",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("ldr-x"), 16, 28, 224},
+					[]any{alSym("cmp-r"), 16, 29},
+					[]any{alSym("bcond"), "eq", ".Lk"},
+					[]any{alSym("ldr-x"), 17, 28, 216},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("cmp-i"), 17, 1},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("str-x"), 1, 0, 0},
+					[]any{alSym("lbl"), ".Lk"},
+					[]any{alSym("str-x"), 31, 28, 224},
+				},
+			),
+			alCat("xfn_r15916@43: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-mkok-other-flags",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15933",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("cmp-i"), 0, 0},
+					[]any{alSym("bcond"), "ne", ".Lk"},
+					[]any{alSym("ldr-x"), 17, 28, 216},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("cmp-i"), 17, 1},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("str-x"), 1, 0, 0},
+					[]any{alSym("lbl"), ".Lk"},
+					[]any{alSym("str-x"), 31, 28, 224},
+				},
+			),
+			alCat("xfn_r15933@42: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-lane-overwritten",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15917",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					[]any{[]any{alSym("add-i"), 1, 29, 0}},
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("csel"), 1, 1, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 1, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15917@43: ", es),
+		},
+		[]any{
+			"a64-neg-r159-recv-else-pointer",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15918",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					nil,
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("csel"), 1, 1, 29, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("str-x"), 1, 0, 0},
+					},
+				),
+			),
+			alCat("xfn_r15918@42: ", es),
+		},
+	}
+}
+
+// Negatives (R159) on deliveries and trap edges: x0 handed to rt_unwind_return (branch, call or conditional branch) and
+// x0..x7 at an inline catch unwind tail may not be frame, stack, TC or catch pointers, a trap edge carries this
+// function's own x0 (an address, the handler label the catch-enter sequence leaves there, or a forged closure word),
+// static addresses in x8..x27 and the FP/SIMD registers stay tainted across the unwind, and a dead lane is no closure.
+// local
+func xavA64NegR159CasesB() []any {
+	un := "store through unknown-offset frame/TC pointer x"
+	sa := "forbidden store through static code/data label address x"
+	dv := "catch-return value x0 is a frame/stack/TC pointer"
+	cc := "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+	return []any{
+		[]any{
+			"a64-neg-r159-deliver-b",
+			true,
+			xavA64Dump(
+				"xfn_r15919",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r15919"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("add-i"), 0, 31, 0},
+					[]any{alSym("b"), "rt_unwind_return"},
+				},
+			),
+			alCat("xfn_r15919@4: ", dv),
+		},
+		[]any{
+			"a64-neg-r159-deliver-bl",
+			true,
+			xavA64Dump(
+				"xfn_r15920",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r15920"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("mov-rr"), 0, 28},
+					[]any{alSym("bl"), "rt_unwind_return"},
+					[]any{alSym("brk"), 0},
+				},
+			),
+			alCat("xfn_r15920@4: ", dv),
+		},
+		[]any{
+			"a64-neg-r159-deliver-cbz",
+			true,
+			xavA64Dump(
+				"xfn_r15921",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r15921"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("add-i"), 0, 29, 0},
+					[]any{alSym("cbz"), 4, "rt_unwind_return"},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			alCat("xfn_r15921@4: ", dv),
+		},
+		[]any{
+			"a64-neg-r159-deliver-tail-lane",
+			true,
+			xavA64Dump(
+				"xfn_r15922",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r15922"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("movz"), 0, 1, 0},
+					[]any{alSym("add-i"), 3, 29, 0},
+					[]any{alSym("ldr-x"), 9, 28, 208},
+					[]any{alSym("cbz"), 9, "rt_unwind_return"},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("str-x"), 16, 28, 216},
+					[]any{alSym("ldr-x"), 16, 9, 8},
+					[]any{alSym("str-x"), 16, 28, 224},
+					[]any{alSym("ldr-x"), 16, 9, 0},
+					[]any{alSym("str-x"), 16, 28, 208},
+					[]any{alSym("ldp-off"), 29, 16, 9, 1},
+					[]any{alSym("mov-rr"), 31, 16},
+					[]any{alSym("ldr-x"), 16, 9, 24},
+					[]any{alSym("br"), 16},
+				},
+			),
+			"xfn_r15922@13: catch unwind tail delivers a frame/stack/TC pointer in x3",
+		},
+		[]any{
+			"a64-neg-r159-trap-call-x0-label",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15934",
+				[]any{[]any{alSym("adr-lbl"), 0, ".Lj"}, []any{alSym("bl"), "rt_unwind_return"}},
+				[]any{[]any{alSym("movz"), 1, 0, 0}, []any{alSym("str-x"), 1, 0, 0}},
+			),
+			alCat("xfn_r15934@38: ", sa, "0"),
+		},
+		[]any{
+			"a64-neg-r159-trap-x0-frame",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15923",
+				[]any{
+					[]any{alSym("add-i"), 0, 29, 0},
+					[]any{alSym("cbz"), 4, "rt_prim_oob"},
+					[]any{alSym("movz"), 0, 0, 0},
+				},
+				[]any{[]any{alSym("movz"), 1, 0, 0}, []any{alSym("str-x"), 1, 0, 8}},
+			),
+			alCat("xfn_r15923@39: ", un, "0"),
+		},
+		[]any{
+			"a64-neg-r159-trap-x0-handler-label",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15924",
+				[]any{[]any{alSym("cbz"), 4, "rt_prim_oob"}},
+				[]any{[]any{alSym("movz"), 1, 0, 0}, []any{alSym("str-x"), 1, 0, 0}},
+			),
+			alCat("xfn_r15924@37: ", sa, "0"),
+		},
+		[]any{
+			"a64-neg-r159-sa-x11-call",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15925",
+				[]any{[]any{alSym("adr-lbl"), 11, ".Lj"}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 11, 0}},
+			),
+			alCat("xfn_r15925@38: ", sa, "11"),
+		},
+		[]any{
+			"a64-neg-r159-sa-x17-trap",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15926",
+				[]any{[]any{alSym("adr-lbl"), 17, ".Lj"}, []any{alSym("cbz"), 4, "rt_prim_oob"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 17, 0}},
+			),
+			alCat("xfn_r15926@38: ", sa, "17"),
+		},
+		[]any{
+			"a64-neg-r159-sa-x10-trap",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15927",
+				[]any{[]any{alSym("adr-lbl"), 10, ".Lj"}, []any{alSym("b"), "rt_prim_oob"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 10, 0}},
+			),
+			alCat("xfn_r15927@38: ", sa, "10"),
+		},
+		[]any{
+			"a64-neg-r159-sa-x8-call",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15928",
+				[]any{[]any{alSym("adr-lbl"), 8, ".Lj"}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 0, 0, 0}, []any{alSym("str-x"), 0, 8, 0}},
+			),
+			alCat("xfn_r15928@38: ", sa, "8"),
+		},
+		[]any{
+			"a64-neg-r159-sa-d0-call",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15929",
+				[]any{
+					[]any{alSym("adr-lbl"), 11, ".Lj"},
+					[]any{alSym("fmov-dx"), 0, 11},
+					[]any{alSym("bl"), "rt_b_car"},
+				},
+				[]any{
+					[]any{alSym("fmov-xd"), 12, 0},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("str-x"), 0, 12, 0},
+				},
+			),
+			alCat("xfn_r15929@40: ", sa, "12"),
+		},
+		[]any{
+			"a64-neg-r159-lane-forged-closure",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15930",
+				[]any{
+					[]any{alSym("movz"), 3, 4, 0},
+					[]any{alSym("movk"), 3, 4096, 1},
+					[]any{alSym("bl"), "rt_b_car"},
+				},
+				[]any{
+					[]any{alSym("mov-rr"), 0, 3},
+					[]any{alSym("movz"), 1, 0, 0},
+					[]any{alSym("bl"), "rt_call_clo"},
+				},
+			),
+			alCat("xfn_r15930@40: ", cc),
+		},
+		[]any{
+			"a64-neg-r159-trap-x0-forged-closure",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r15931",
+				[]any{
+					[]any{alSym("movz"), 0, 4, 0},
+					[]any{alSym("movk"), 0, 4096, 1},
+					[]any{alSym("cbz"), 4, "rt_prim_oob"},
+					[]any{alSym("movz"), 0, 0, 0},
+				},
+				[]any{[]any{alSym("movz"), 1, 0, 0}, []any{alSym("bl"), "rt_call_clo"}},
+			),
+			alCat("xfn_r15931@40: ", cc),
+		},
+	}
+}
+
+// The compiled multi-value receive head (load the count and the marker, compare the marker with x29, load the tagged nil)
+// after `pre`, followed by the lane selects `lanes`.
+// local
+func xavA64R159Recv(pre []any, lanes []any) []any {
+	return append(
+		pre,
+		append(
+			[]any{
+				[]any{alSym("ldp-off"), 17, 16, 28, 27},
+				[]any{alSym("cmp-r"), 16, 29},
+				[]any{alSym("movz"), 16, 7, 0},
+			},
+			lanes,
+		),
+	)
+}
+
+// Positives (R159): compiled multi-value receives revive the lanes they check (the cascade with skipped lanes and a
+// csel into another register, the branching form for nine or more values) as plain values a handler may also dispatch
+// as closures, pre-throw pointers in lanes and x10 stay harmless when the receive replaces them, and checked deliveries
+// (nil to rt_unwind_return, clean mv tail lanes) pass.
+// local
+func xavA64R159PosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-r159-recv-skipped-lanes",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r159p1",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("ldp-off"), 17, 16, 28, 27},
+					[]any{alSym("cmp-r"), 16, 29},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+					[]any{alSym("ccmp-i"), 17, 2, 4, "gt"},
+					[]any{alSym("ccmp-i"), 17, 3, 4, "gt"},
+					[]any{alSym("csel"), 3, 3, 16, "gt"},
+					[]any{alSym("ccmp-i"), 17, 4, 4, "gt"},
+					[]any{alSym("ccmp-i"), 17, 5, 4, "gt"},
+					[]any{alSym("ccmp-i"), 17, 6, 4, "gt"},
+					[]any{alSym("ccmp-i"), 17, 7, 4, "gt"},
+					[]any{alSym("csel"), 20, 7, 16, "gt"},
+					[]any{alSym("str-x"), 31, 28, 224},
+					[]any{alSym("stp-off"), 3, 20, 0, 0},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-r159-recv-branching",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r159p2",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				[]any{
+					[]any{alSym("ldr-x"), 16, 28, 224},
+					[]any{alSym("cmp-r"), 16, 29},
+					[]any{alSym("bcond"), "ne", ".Lsng"},
+					[]any{alSym("ldr-x"), 17, 28, 216},
+					[]any{alSym("stur-x"), 17, 29, -64},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("cmp-i"), 17, 1},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("cmp-i"), 17, 2},
+					[]any{alSym("csel"), 2, 2, 16, "gt"},
+					[]any{alSym("stp-off"), 1, 2, 0, 0},
+					[]any{alSym("b"), ".Ldn"},
+					[]any{alSym("lbl"), ".Lsng"},
+					[]any{alSym("movz"), 3, 7, 0},
+					[]any{alSym("stp-off"), 3, 3, 0, 0},
+					[]any{alSym("lbl"), ".Ldn"},
+					[]any{alSym("str-x"), 31, 28, 224},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-r159-recv-replaces-ptrs",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r159p3",
+				[]any{
+					[]any{alSym("ldr-x"), 3, 29, 0},
+					[]any{alSym("add-i"), 10, 29, 0},
+					[]any{alSym("bl"), "rt_b_car"},
+				},
+				[]any{
+					[]any{alSym("ldp-off"), 17, 16, 28, 27},
+					[]any{alSym("cmp-r"), 16, 29},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+					[]any{alSym("csel"), 1, 1, 16, "gt"},
+					[]any{alSym("ccmp-i"), 17, 2, 4, "gt"},
+					[]any{alSym("csel"), 2, 2, 16, "gt"},
+					[]any{alSym("str-x"), 31, 28, 224},
+					[]any{alSym("mov-rr"), 3, 0},
+					[]any{alSym("stp-off"), 1, 2, 3, 0},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-r159-deliver-nil",
+			true,
+			xavA64Dump(
+				"xfn_r159p4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r159p4"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("str-x"), 31, 28, 224},
+					[]any{alSym("b"), "rt_unwind_return"},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-r159-deliver-tail",
+			true,
+			xavA64Dump(
+				"xfn_r159p5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r159p5"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("movz"), 0, 1, 0},
+					[]any{alSym("movz"), 1, 2, 0},
+					[]any{alSym("ldr-x"), 9, 28, 208},
+					[]any{alSym("cbz"), 9, "rt_unwind_return"},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("str-x"), 16, 28, 216},
+					[]any{alSym("ldr-x"), 16, 9, 8},
+					[]any{alSym("str-x"), 16, 28, 224},
+					[]any{alSym("ldr-x"), 16, 9, 0},
+					[]any{alSym("str-x"), 16, 28, 208},
+					[]any{alSym("ldp-off"), 29, 16, 9, 1},
+					[]any{alSym("mov-rr"), 31, 16},
+					[]any{alSym("ldr-x"), 16, 9, 24},
+					[]any{alSym("br"), 16},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-r159-recv-closure",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r159p7",
+				[]any{[]any{alSym("bl"), "rt_b_car"}},
+				xavA64R159Recv(
+					nil,
+					[]any{
+						[]any{alSym("ccmp-i"), 17, 1, 4, "eq"},
+						[]any{alSym("csel"), 1, 1, 16, "gt"},
+						[]any{alSym("str-x"), 31, 28, 224},
+						[]any{alSym("mov-rr"), 0, 1},
+						[]any{alSym("movz"), 1, 0, 0},
+						[]any{alSym("bl"), "rt_call_clo"},
+					},
+				),
+			),
+		},
+		[]any{
+			"a64-pos-r159-sa-overwritten",
+			true,
+			xavA64W6CatchFn(
+				"xfn_r159p6",
+				[]any{[]any{alSym("adr-lbl"), 11, ".Lj"}, []any{alSym("bl"), "rt_b_car"}},
+				[]any{[]any{alSym("movz"), 11, 0, 0}, []any{alSym("str-x"), 0, 31, 0}},
+			),
+		},
 	}
 }
 

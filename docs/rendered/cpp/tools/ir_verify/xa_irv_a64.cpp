@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 152 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 151 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1496,12 +1496,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Construct a 31-slot AArch64 abstract state vector:
+/// Construct a 32-slot AArch64 abstract state vector:
 ///   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 ///   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 ///   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
 ///   20:flags 21:x9-save-sp (0 when unsaved, else exact negative sp-off of saved x9)
-///   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted)
+///   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted, bit 4
+///      a spilled dead scratch register, xav-a64-dead-spill-p)
 ///   24:tcf (TC words written here: bit 1 forged / not eligible, bit 2 static-address tainted)
 ///   25:sa-m (GPRs holding or derived from a static label address)
 ///   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
@@ -1511,10 +1512,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
 ///      hold it minus a positive immediate)
 ///   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
 ///      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9), bit 58 EN (x9
-///      still holds the closure an x9 reader was entered with, xav-a64-env-en-p))
+///      still holds the closure an x9 reader was entered with, xav-a64-env-en-p)) 31:hdlv (xav-a64-hdlv-post)
 ///   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 // local
-[[nodiscard]] std::vector<AlVal> xav_a64_mk_st(int64_t sp_off, auto framed, auto fp_saved, int64_t fp_off, int64_t cs_dirty, XaiIntIntMap cs_saves, XaiIntIntMap ubnds, int64_t um, XaiIntIntMap hp_pre, int64_t hp_cand, int64_t hp_rem, int64_t clo_m, int64_t clofn_m, XaiIntIntMap consts, XaiIntIntMap tc_ptrs, XaiIntIntMap stk_ptrs, int64_t unk_m, int64_t ctop_m, int64_t ccand_m, int64_t crec_m, int64_t flags, int64_t x9_save_sp, int64_t elig_m, XaiIntIntMap eslots, XaiIntIntMap tcf, int64_t sa_m, auto hstk, int64_t ftop_m, int64_t fsa_m, int64_t fuel_m, int64_t env_w) {
+[[nodiscard]] std::vector<AlVal> xav_a64_mk_st(int64_t sp_off, auto framed, auto fp_saved, int64_t fp_off, int64_t cs_dirty, XaiIntIntMap cs_saves, XaiIntIntMap ubnds, int64_t um, XaiIntIntMap hp_pre, int64_t hp_cand, int64_t hp_rem, int64_t clo_m, int64_t clofn_m, XaiIntIntMap consts, XaiIntIntMap tc_ptrs, XaiIntIntMap stk_ptrs, int64_t unk_m, int64_t ctop_m, int64_t ccand_m, int64_t crec_m, int64_t flags, int64_t x9_save_sp, int64_t elig_m, XaiIntIntMap eslots, XaiIntIntMap tcf, int64_t sa_m, auto hstk, int64_t ftop_m, int64_t fsa_m, int64_t fuel_m, int64_t env_w, int64_t hdlv) {
   return std::vector<AlVal>{
     sp_off,
     framed,
@@ -1547,6 +1548,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     fsa_m,
     fuel_m,
     env_w,
+    hdlv,
   };
 }
 
@@ -1582,6 +1584,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     AlMap{},
     int64_t{0},
     nullptr,
+    int64_t{0},
     int64_t{0},
     int64_t{0},
     int64_t{0},
@@ -1732,6 +1735,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (al_at_c<28>(a) == al_at_c<28>(b)) &&
     (al_at_c<29>(a) == al_at_c<29>(b)) &&
     (al_at_c<30>(a) == al_at_c<30>(b)) &&
+    (al_at_c<31>(a) == al_at_c<31>(b)) &&
     xav_a64_imap_eq_p(al_at_c<23>(a), al_at_c<23>(b)) &&
     xav_a64_imap_eq_p(al_at_c<24>(a), al_at_c<24>(b)) &&
     xav_a64_imap_eq_p(al_at_c<5>(a), al_at_c<5>(b)) &&
@@ -1783,7 +1787,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   return al_map_fold([=](XaiIntIntMap m, int64_t k, [[maybe_unused]] auto _v) -> XaiIntIntMap {
     const auto va = al_map_get_or(a, k, int64_t{0});
     const auto vb = al_map_get_or(b, k, int64_t{0});
-    const auto v = (((va & vb) & and_m) | ((va | vb) & (and_m ^ int64_t{3})));
+    const auto v = (((va & vb) & and_m) | ((va | vb) & (and_m ^ int64_t{7})));
     if (v == int64_t{0}) {
       if (al_has(m, k)) {
         return al_del(m, k);
@@ -1959,7 +1963,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (al_at_c<27>(a) & al_at_c<27>(b)),
       (al_at_c<28>(a) | al_at_c<28>(b)),
       (al_at_c<29>(a) & al_at_c<29>(b)),
-      (al_at_c<30>(a) & al_at_c<30>(b))
+      (al_at_c<30>(a) & al_at_c<30>(b)),
+      xav_a64_hdlv_merge(a, b)
     ), "");
   }
 }
@@ -2078,7 +2083,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
   return (xav_bit(int64_t{28}) | (xav_bit(int64_t{29}) | (al_at_c<16>(st) | (al_at_c<17>(st) | (al_at_c<18>(st) | (al_at_c<19>(st) | (xav_a64_map_bitmask(al_at_c<14>(st)) | xav_a64_map_bitmask(al_at_c<15>(st)))))))));
 }
 
-/// Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory.
+/// Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory (a dead
+/// scratch register may only be spilled whole to an own stack word, xav-a64-dead-spill-p).
 // local
 [[nodiscard]] std::string xav_a64_check_ptr_escape(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t base, int64_t lo, std::string fn_name, int64_t idx) {
   const auto op = al_head(ins);
@@ -2135,6 +2141,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (((lo == int64_t{0}) && (!((al_at_c<17>(st) & xav_bit(xav_i1(ins))) == int64_t{0}))) ||
         ((lo == int64_t{8}) && (xav_i1(ins) == int64_t{29})) ||
         ((lo == int64_t{16}) && al_has(al_at_c<15>(st), xav_i1(ins))))) {
+      return "";
+    } else if (al_truthy(xav_a64_dead_spill_p(ins, st))) {
       return "";
     } else if (al_eq(op, al_sym("stp-off")) &&
       al_truthy(is_crec) &&
@@ -2977,8 +2985,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks), plus the code
 /// address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks; an
-/// x9 reader's own entry gets the self marker). `movk` only updates a non-negative constant: on a far-negative marker
-/// its 48-bit field mask would drop the high bits and turn a code address into a small exact constant (W9-3).
+/// x9 reader's own entry gets the self marker). `movz`/`movn`/`movk` keep an exact 48-bit sign-extended word exact
+/// (xav-a64-put-k48); a `movk` on a far-negative marker would drop its high bits and turn a code address into a small
+/// exact constant (W9-3), so it untracks the register.
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_step_consts(std::vector<AlVal> ins, XaiIntIntMap consts, int64_t wmask, XaiStrSet fn_entries, bool strict_p, std::string fn_name) {
   const auto op = al_head(ins);
@@ -2991,26 +3000,31 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (!(xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p) == int64_t{0}))) {
     const auto mk = xav_a64_code_addr_mark(xav_i2(ins), fn_entries, strict_p);
     return al_put(consts, xav_i1(ins), al_if(((mk == xav_a64_env_entry_mark()) && al_equal(xav_i2(ins), fn_name)), [&]() { return xav_a64_self_entry_mark(); }, [&]() { return mk; }));
-  } else if (al_eq(op, al_sym("movz")) && (xav_i1(ins) < int64_t{31})) {
-    const auto rd = xav_i1(ins);
-    const auto imm = xav_i2(ins);
-    const auto hw = xav_i3(ins);
-    if (hw <= int64_t{2}) {
-      return al_put(consts, rd, al_shl(imm, al_fx_mul(hw, int64_t{16})));
-    } else {
-      return al_del(consts, rd);
-    }
+  } else if ((al_eq(op, al_sym("movz")) || al_eq(op, al_sym("movn"))) && (xav_i1(ins) < int64_t{31})) {
+    return xav_a64_put_k48(
+      consts,
+      xav_i1(ins),
+      xav_a64_movw_lo(op, xav_i2(ins), xav_i3(ins)),
+      xav_a64_movw_hi(op, xav_i2(ins), xav_i3(ins))
+    );
   } else if (al_eq(op, al_sym("movk")) &&
     (xav_i1(ins) < int64_t{31}) &&
     al_has(consts, xav_i1(ins)) &&
-    (xav_i3(ins) <= int64_t{2}) &&
-    (al_get(consts, xav_i1(ins)) >= int64_t{0})) {
+    al_truthy(xav_a64_k48_p(al_get(consts, xav_i1(ins))))) {
     const auto rd = xav_i1(ins);
-    const auto imm = xav_i2(ins);
-    const auto sh = al_fx_mul(xav_i3(ins), int64_t{16});
     const auto old = al_get(consts, rd);
-    const auto cleared = (old & (al_shl(int64_t{65535}, sh) ^ int64_t{281474976710655LL}));
-    return al_put(consts, rd, (cleared | al_shl(imm, sh)));
+    const auto hw = xav_i3(ins);
+    const auto lo = (old & int64_t{281474976710655LL});
+    if (hw <= int64_t{2}) {
+      return xav_a64_put_k48(
+        consts,
+        rd,
+        ((lo & (al_shl(int64_t{65535}, al_fx_mul(hw, int64_t{16})) ^ int64_t{281474976710655LL})) | al_shl(xav_i2(ins), al_fx_mul(hw, int64_t{16}))),
+        ((old < int64_t{0}) ? int64_t{65535} : int64_t{0})
+      );
+    } else {
+      return xav_a64_put_k48(consts, rd, lo, xav_i2(ins));
+    }
   } else if (al_eq(op, al_sym("mov-rr")) &&
     (xav_i1(ins) < int64_t{31}) &&
     (xav_i2(ins) < int64_t{31}) &&
@@ -3471,14 +3485,20 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// `m` without every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
+/// `m` with every key below `lim` released (stack words under sp, which a callee, the unwinder or a signal frame may
+/// overwrite): such a word loses its eligibility (bit 1) but keeps its static-address (bit 2) and dead scratch (bit 4)
+/// taint, since lowering sp again exposes the same bytes; a key left with no bit is dropped.
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_del_below(XaiIntIntMap m, int64_t lim) {
-  return al_map_fold([=](XaiIntIntMap acc, int64_t k, [[maybe_unused]] auto _v) -> XaiIntIntMap {
-    if (k < lim) {
-      return al_del(acc, k);
-    } else {
+  return al_map_fold([=](XaiIntIntMap acc, int64_t k, int64_t v) -> XaiIntIntMap {
+    if (k >= lim) {
       return acc;
+    } else if ((v & int64_t{6}) == int64_t{0}) {
+      return al_del(acc, k);
+    } else if ((v & int64_t{1}) == int64_t{0}) {
+      return acc;
+    } else {
+      return al_put(acc, k, (v & int64_t{6}));
     }
   }, m, m);
 }
@@ -3854,7 +3874,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Re-mark each 8-byte word in `[w, ehi)` overwritten by a store spanning `[elo, ehi)` (`m` has the overlapped keys
 /// removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
 /// `src` takes its eligibility and taint, a whole FP/SIMD word only `dsa`, and a partial write is never eligible and keeps
-/// the old taint plus `dsa`. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC) bit 1 forged; bit 2 tainted.
+/// the old taint plus `dsa` and the old stack-word bit 4. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC)
+/// bit 1 forged; bit 2 tainted; bit 4 a spilled dead scratch register (marked by xav-a64-step-post).
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_word_mark_loop(std::vector<AlVal> ins, XaiIntIntMap m, XaiIntIntMap old, int64_t w, int64_t elo, int64_t ehi, int64_t em, int64_t sa, bool dsa, bool es_p) {
   if (w >= ehi) {
@@ -3878,7 +3899,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         );
       }
     }();
-    const auto v = ((al_eq(e, es_p) ? int64_t{1} : int64_t{0}) | (al_truthy(s) ? int64_t{2} : int64_t{0}));
+    const auto v = (((al_eq(e, es_p) ? int64_t{1} : int64_t{0}) | (al_truthy(s) ? int64_t{2} : int64_t{0})) | al_if(al_truthy(whole), [&]() { return int64_t{0}; }, [&]() { return (al_map_get_or(old, w, int64_t{0}) & int64_t{4}); }));
     return xav_a64_word_mark_loop(
       ins,
       al_if((v == int64_t{0}), [&]() { return m; }, [&]() { return al_put(m, w, v); }),
@@ -3906,8 +3927,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Advance the eligible stack-slot set `eslots` and the forged TC-word set `tcf` across one store, call or sp change:
-/// stores re-mark every word they overlap (xav-a64-word-mark-loop), calls drop the stack words below sp (the callee's
-/// frame) and raising sp drops the words it releases.
+/// stores re-mark every word they overlap (xav-a64-word-mark-loop), while a call (the callee's frame) and raising sp
+/// release the stack words below sp (xav-a64-del-below: no longer eligible, still tainted).
 // local
 [[nodiscard]] std::tuple<XaiIntIntMap, XaiIntIntMap> xav_a64_step_words(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t nsp) {
   const auto op = al_head(ins);
@@ -4312,38 +4333,43 @@ inline std::string al_read_file(const std::string&) { return {}; }
         const auto [clo_m, clofn_m, nelig] = xav_a64_step_clo(ins, st, wmask, nconsts);
         const auto [neslots, ntcf] = xav_a64_step_words(ins, st, nsp);
         const auto [f2, nx9s] = xav_a64_step_x9_save(ins, st, wmask, nsp, f1);
-        return std::make_tuple(true, xav_a64_mk_st(
-          nsp,
-          nfr,
-          nfps,
-          nfpo,
-          ndirty,
-          nsaves,
-          nub,
-          num,
-          nhp_pre,
-          hp_cand,
-          nhp_rem,
-          clo_m,
-          clofn_m,
-          nconsts,
-          ntc,
-          nstk,
-          nunk,
-          nctop,
-          nccand,
-          ncrec,
-          f2,
-          nx9s,
-          nelig,
-          neslots,
-          ntcf,
-          xav_a64_step_sa(ins, st, wmask),
-          al_at_c<26>(st),
-          xav_a64_step_ftop(ins, st, wmask),
-          xav_a64_step_fsa(ins, st),
-          xav_a64_step_fuel(ins, st, wmask),
-          xav_a64_step_env(ins, st, wmask, clofn_m)
+        return std::make_tuple(true, xav_a64_step_post(
+          ins,
+          st,
+          xav_a64_mk_st(
+            nsp,
+            nfr,
+            nfps,
+            nfpo,
+            ndirty,
+            nsaves,
+            nub,
+            num,
+            nhp_pre,
+            hp_cand,
+            nhp_rem,
+            clo_m,
+            clofn_m,
+            nconsts,
+            ntc,
+            nstk,
+            nunk,
+            nctop,
+            nccand,
+            ncrec,
+            f2,
+            nx9s,
+            nelig,
+            neslots,
+            ntcf,
+            xav_a64_step_sa(ins, st, wmask),
+            al_at_c<26>(st),
+            xav_a64_step_ftop(ins, st, wmask),
+            xav_a64_step_fsa(ins, st),
+            xav_a64_step_fuel(ins, st, wmask),
+            xav_a64_step_env(ins, st, wmask, clofn_m),
+            al_at_c<31>(st)
+          )
         ), "");
       }
     }
@@ -4413,7 +4439,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Clone an AArch64 31-slot abstract state vector for an edge refinement.
+/// Clone an AArch64 32-slot abstract state vector for an edge refinement.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_st_clone(std::vector<AlVal> st) {
   return std::vector<AlVal>{
@@ -4448,6 +4474,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_at_c<28>(st),
     al_at_c<29>(st),
     al_at_c<30>(st),
+    al_at_c<31>(st),
   };
 }
 
@@ -4603,28 +4630,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Return the length of the exact atomic `h.catch-ret` unwind tail ending block `[s, e)`, or 0: the 5-instruction
-/// `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`, or the 4-instruction form whose first two
-/// loads the AArch64 peephole fused into `ldp-off 29 16 9 1` (the same two words [x9 + 8] and [x9 + 16]), which the
-/// multi-value catch-return path emits after publishing its values.
-// local
-[[nodiscard]] int64_t xav_a64_catch_unwind_len(std::vector<AlVal> imap, int64_t s, int64_t e) {
-  if (!((al_fx_sub(e, s) >= int64_t{4}) &&
-    al_equal(al_at(imap, al_fx_sub(e, int64_t{3})), sexp(al_sym("mov-rr"), int64_t{31}, int64_t{16})) &&
-    al_equal(al_at(imap, al_fx_sub(e, int64_t{2})), sexp(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{24})) &&
-    al_equal(al_at(imap, al_fx_sub(e, int64_t{1})), sexp(al_sym("br"), int64_t{16})))) {
-    return int64_t{0};
-  } else if ((al_fx_sub(e, s) >= int64_t{5}) &&
-    al_equal(al_at(imap, al_fx_sub(e, int64_t{5})), sexp(al_sym("ldr-x"), int64_t{29}, int64_t{9}, int64_t{8})) &&
-    al_equal(al_at(imap, al_fx_sub(e, int64_t{4})), sexp(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{16}))) {
-    return int64_t{5};
-  } else if (al_equal(al_at(imap, al_fx_sub(e, int64_t{4})), sexp(al_sym("ldp-off"), int64_t{29}, int64_t{16}, int64_t{9}, int64_t{1}))) {
-    return int64_t{4};
-  } else {
-    return int64_t{0};
-  }
-}
-
 /// Resolve every slot target in a jump-table manifest to its local block index, rejecting any non-local/undefined slot.
 // local
 [[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_jtbl_targets(std::vector<AlVal> slots, XaiStrIntMap l2b, std::vector<AlVal> st, std::string tlbl, std::string fn_name, int64_t idx, std::vector<AlVal> acc) {
@@ -4754,14 +4759,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
     }()));
 }
 
-/// Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
-/// unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-/// never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
-/// record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
-/// are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
-/// stack, a dead frame or an sp above the record's.
+/// Build the CFG edge from a potential throw point in state `st` (a call, or with `trap-p` a trap branch) to the
+/// innermost own catch handler of stack `h`: the unwinder pops the record and lands with the record's sp and x29, every
+/// callee-saved register dirty (skipped frames never restore them). It restores nothing else: x0 is the delivered value
+/// (on a trap edge this function's own x0), every x1..x25 is an unknown-offset pointer (the lanes x1..x7 dead until a
+/// verified multi-value receive revives them, x9/x10 the popped record and its prev link, x19..x25 and the caller-saved
+/// scratch what the thrower or the unwinder left; xav-a64-hdl-unk-m, xav-a64-hdl-hdlv), and pre-throw pointers and
+/// static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-sa-m), like the stack words below the record's sp
+/// (released by xav-a64-del-below). Fails on an unknown stack, a dead frame or an sp above the record's.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_unwind_edges(std::vector<AlVal> st, auto h, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_unwind_edges(std::vector<AlVal> st, auto h, std::string fn_name, int64_t idx, bool trap_p) {
   if (al_eq(h, al_sym("unk"))) {
     return std::make_tuple(false, {}, al_cat(fn_name, "@", al_str(idx), ": potential throw with an unknown catch handler stack"));
   } else if (!xav_a64_hstk_live_p(h)) {
@@ -4801,21 +4808,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
           AlMap{},
           al_put(AlMap{}, int64_t{28}, int64_t{0}),
           AlMap{},
-          (int64_t{66584576} | (int64_t{512} | (xav_a64_all_ptr_mask(st) & int64_t{268435200}))),
+          xav_a64_hdl_unk_m(st, trap_p),
           int64_t{0},
           int64_t{0},
           int64_t{0},
           int64_t{0},
           int64_t{0},
-          int64_t{255},
+          xav_a64_hdl_elig_m(st, trap_p),
           al_if((al_len(al_at_c<23>(st)) == int64_t{0}), [&]() { return al_at_c<23>(st); }, [&]() { return xav_a64_del_below(al_at_c<23>(st), hsp); }),
           al_at_c<24>(st),
-          ((al_at_c<25>(st) & int64_t{66584576}) | int64_t{65536}),
+          xav_a64_hdl_sa_m(st, trap_p),
           al_cons(al_sym("h"), al_tail(al_tail(h))),
           int64_t{0},
-          (al_at_c<28>(st) & int64_t{65280}),
+          al_at_c<28>(st),
           int64_t{0},
-          int64_t{0}
+          int64_t{0},
+          xav_a64_hdl_hdlv(st)
         )),
       }, "");
     }
@@ -4824,13 +4832,20 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
 /// pushes `(handler-block sp fp)`, the compiler pop idiom pops, any other catch-top store makes an installed stack
-/// unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler.
+/// unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
+/// call of rt_unwind_return, which delivers this function's own x0).
 // local
 [[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, std::vector<AlVal>> xav_a64_catch_step(std::vector<AlVal> ins, std::vector<AlVal> st, std::vector<AlVal> nst, std::vector<AlVal> imap, int64_t s, int64_t k, int64_t i, XaiStrIntMap l2b, std::string fn_name) {
   const auto op = al_head(ins);
   const auto h = al_at_c<26>(st);
   if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
-    const auto [ok, edges, err] = xav_a64_unwind_edges(st, h, fn_name, i);
+    const auto [ok, edges, err] = xav_a64_unwind_edges(
+      st,
+      h,
+      fn_name,
+      i,
+      (al_eq(op, al_sym("bl")) && al_equal(xav_i1(ins), "rt_unwind_return"))
+    );
     return std::make_tuple(al_truthy(ok), nst, err, edges);
   } else if (!(xav_a64_top_store_p(ins, st))) {
     return std::make_tuple(true, nst, "", {});
@@ -4902,7 +4917,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     }
   }();
   if (al_is_str(tgt) && xav_a64_trap_lbl_p(tgt)) {
-    return xav_a64_unwind_edges(st, al_at_c<26>(st), fn_name, idx);
+    return xav_a64_trap_unwind_edges(st, tgt, fn_name, idx);
   } else {
     return std::make_tuple(true, {}, "");
   }
@@ -5008,7 +5023,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else {
       const auto tgt = al_if((al_eq(op0, al_sym("tbz")) || al_eq(op0, al_sym("tbnz"))), [&]() { return xav_i3(ins0); }, [&]() { return xav_i2(ins0); });
       const auto tk = xav_lbl_key(tgt);
-      const auto [st_t, st_f] = xav_a64_refine_branch(imap, s, e, st);
+      const auto [st_t, st_f] = xav_a64_refine_branch_mv(imap, s, e, st);
       if (al_has(l2b, tk)) {
         return std::make_tuple(true, std::vector<AlVal>{
           al_cons(al_get(l2b, tk), st_t),
@@ -5206,11 +5221,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         );
       }
     } else if (al_truthy(is_catch_tail)) {
-      if (!((!((al_at_c<20>(st1) & int64_t{2}) == int64_t{0})) &&
-        (!((al_at_c<17>(st1) & xav_bit(int64_t{9})) == int64_t{0})))) {
-        return std::make_tuple(false, al_cat(fn_name, "@", al_str(al_fx_sub(e, tail_n)), ": catch unwind tail without verified non-null catch-top in x9"));
-      } else if (xav_a64_hstk_live_p(al_at_c<26>(st1))) {
-        return std::make_tuple(false, al_cat(fn_name, "@", al_str(al_fx_sub(e, tail_n)), ": catch unwind tail with own catch record still installed"));
+      if (!(al_equal(xav_a64_catch_tail_err(st1), ""))) {
+        return std::make_tuple(false, al_cat(fn_name, "@", al_str(al_fx_sub(e, tail_n)), ": ", xav_a64_catch_tail_err(st1)));
       } else {
         const auto [okp, nim, nwl, ep] = xav_a64_push_edges_env(
           xedges,

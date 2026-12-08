@@ -3859,10 +3859,10 @@ private func xavA64NegW7FuelCases() -> [Any] {
                     ["stp-pre", 29, 30, 31, -2],
                     ["mov-rr", 29, 31],
                     ["sub-i", 31, 31, 32],
-                    ["ldr-x", 16, 28, 328],
-                    ["subs-i", 16, 16, 1],
+                    ["ldr-x", 12, 28, 328],
+                    ["subs-i", 12, 12, 1],
                     ["bl", "rt_b_cons"],
-                    ["str-x", 16, 28, 328],
+                    ["str-x", 12, 28, 328],
                     ["mov-rr", 31, 29],
                     ["ldp-post", 29, 30, 31, 2],
                     ["ret"]
@@ -8171,7 +8171,25 @@ func xavRunA64Selftest(_ comp: String, _ td: String, _ rtA: [Any], _ verbose: An
                                                                                                     xavA64IsrX9NegCases(),
                                                                                                     append(
                                                                                                         xavA64NegFrameLinkCases(),
-                                                                                                        append(xavA64NegTcLinkCases(), append(xavA64NegR141cCases(), xavA64NegVscrCases()))
+                                                                                                        append(
+                                                                                                            xavA64NegTcLinkCases(),
+                                                                                                            append(
+                                                                                                                xavA64NegR141cCases(),
+                                                                                                                append(
+                                                                                                                    xavA64NegVscrCases(),
+                                                                                                                    append(
+                                                                                                                        xavA64NegR159Cases(),
+                                                                                                                        append(
+                                                                                                                            xavA64NegR159CasesB(),
+                                                                                                                            append(
+                                                                                                                                xavA64NegR159bCases(),
+                                                                                                                                append(xavA64NegR159bCasesB(), append(xavA64NegR159cCases(), xavA64NegR159cCasesB()))
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )
@@ -8215,7 +8233,16 @@ func xavRunA64Selftest(_ comp: String, _ td: String, _ rtA: [Any], _ verbose: An
                                     xavA64W93PosCases(),
                                     append(
                                         xavA64IsrX9PosCases(),
-                                        append(xavA64FrameLinkPosCases(), append(xavA64TcLinkPosCases(), xavA64R141cPosCases()))
+                                        append(
+                                            xavA64FrameLinkPosCases(),
+                                            append(
+                                                xavA64TcLinkPosCases(),
+                                                append(
+                                                    xavA64R141cPosCases(),
+                                                    append(xavA64R159PosCases(), append(xavA64R159bPosCases(), xavA64R159cPosCases()))
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             )
