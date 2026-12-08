@@ -456,6 +456,9 @@
          (acr-o2 (list
                    (mk-acr-job env dir "mvc_p2a_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_stream_test" "-O2" nil)
+                   (mk-alien-job env "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)" 'ret42 "42"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "256"))
+                     (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_stream_test.aln" "--run" "main-mbox"))
                    (mk-acr-job env dir "mvc_w6_telemetry_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_fullstack_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_universal_test" "-O2" nil)

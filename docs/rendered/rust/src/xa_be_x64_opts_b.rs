@@ -609,7 +609,7 @@ pub fn xa_be_x64_rcs_check(xs: Val, cs_off_m: Val, has_call: Val) -> Val {
         let ins = head(xs);
         let op = head(ins);
         match op {
-            53 | 60 | 103 | 104 => {
+            53 | 60 | 103 | 104 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 235 | 236 | 237 => {
                 cons(None, None)
             }
             9 | 59 => {

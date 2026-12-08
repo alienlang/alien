@@ -680,7 +680,23 @@ func xavGenFpxOps(acc []any) []any {
 	__th_10 := xavGenCross(223, []any{r, r, []any{0, 3, 7}}, __th_9)
 	__th_11 := xavGenCross(224, rr, __th_10)
 	__th_12 := xavGenCross(225, rr, __th_11)
-	return xavGenCross(226, []any{r, r, []any{0}}, __th_12)
+	__th_13 := xavGenCross(226, []any{r, r, []any{0}}, __th_12)
+	__th_14 := xavGenCross(235, []any{[]any{0, 3, 7, 8, 11, 15}}, __th_13)
+	__th_15 := xavGenCross(236, []any{[]any{0, 3, 7, 8, 11, 15}}, __th_14)
+	return append(
+		[]any{
+			[]any{227},
+			[]any{228},
+			[]any{229},
+			[]any{230},
+			[]any{231},
+			[]any{232},
+			[]any{233},
+			[]any{234},
+			[]any{237},
+		},
+		__th_15,
+	)
 }
 
 // Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

@@ -1452,6 +1452,35 @@ function xavInstRwMasks(ins) {
     {
       return [2n, 5n, 0n, 0n];
     }
+    case 227n:
+    case 228n:
+    case 229n:
+    {
+      return [4n, 1n, 0n, 0n];
+    }
+    case 230n:
+    case 231n:
+    case 232n:
+    {
+      return [5n, 0n, 0n, 0n];
+    }
+    case 233n:
+    {
+      return [2n, 5n, 0n, 0n];
+    }
+    case 234n:
+    {
+      return [7n, 0n, 0n, 0n];
+    }
+    case 235n:
+    case 236n:
+    {
+      return [0n, xavBitm(xavI1(ins)), 0n, 0n];
+    }
+    case 237n:
+    {
+      return [0n, 0n, 0n, 0n];
+    }
     case 108n:
     case 109n:
     case 123n:
@@ -2017,11 +2046,16 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 207n:
     case 139n:
     case 183n:
+    case 235n:
+    case 236n:
     {
       const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
     }
     case 53n:
+    case 227n:
+    case 228n:
+    case 229n:
     {
       return [xavVkSet(vk, 0n, 2n), rslots, xavNfxClr(nfx, 0n)];
     }
@@ -2076,6 +2110,7 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 65n:
     case 66n:
     case 68n:
+    case 233n:
     {
       return [xavVkSet(xavVkSet(vk, 0n, 2n), 2n, 2n), rslots, xavNfxClr(xavNfxClr(nfx, 0n), 2n)];
     }
@@ -2711,6 +2746,11 @@ function xavGprWriteSuperset(ins) {
     case 224n:
     case 225n:
     case 226n:
+    case 230n:
+    case 231n:
+    case 232n:
+    case 234n:
+    case 237n:
     {
       return 0n;
     }

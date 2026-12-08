@@ -3303,7 +3303,8 @@ xa_air_v_typing_misc_op_p(Opstr) ->
         (Opstr =:= "l.hl.set") orelse
         (Opstr =:= "l.sym.addr") orelse
         (Opstr =:= "l.alloca") orelse
-        (Opstr =:= "l.icache.flush")).
+        (Opstr =:= "l.icache.flush") orelse
+        (Opstr =:= "l.isa")).
 
 %% Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -3458,7 +3459,10 @@ xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnN
                                                 true -> E2_1;
                                                 false -> xa_air_v_push_err(E2_1, FnName, BlkName, Src, "l.icache.flush arg1 must have type i64")
                                             end;
-                                            false -> Errs
+                                            false -> case (Opstr =:= "l.isa") of
+                                                true -> xa_air_v_check_isa_inst(Inst, Valtbl, FnName, BlkName, Errs);
+                                                false -> Errs
+                                            end
                                         end
                                     end
                                 end

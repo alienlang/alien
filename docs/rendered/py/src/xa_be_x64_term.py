@@ -3521,12 +3521,12 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 226) or
+            (op > 237) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..226 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..237 at #" + str(idx)), errs)
         elif al_num_eq(op, 191):
             if ((tail(ins) is None) or
                 ((tail(tail(ins)) is None) and
@@ -3732,6 +3732,18 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return errs
         else:
             return cons(("invalid reg operand at #" + str(idx)), errs)
+    elif (al_num_eq(op, 235) or al_num_eq(op, 236)):
+        if (al_truthy(xa_proper_list_p(ins)) and
+            al_num_eq(xa_list_len(ins), 2) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins)))):
+            return errs
+        else:
+            return cons(("invalid rdrand/rdseed operand at #" + str(idx)), errs)
+    elif (((op >= 227) and (op <= 234)) or al_num_eq(op, 237)):
+        if (al_truthy(xa_proper_list_p(ins)) and al_num_eq(xa_list_len(ins), 1)):
+            return errs
+        else:
+            return cons(("unexpected operand on 0-arg ISA op at #" + str(idx)), errs)
     elif ((op >= 215) and (op <= 226)):
         if (al_truthy(xa_proper_list_p(ins)) and
             al_num_eq(xa_list_len(ins), (lambda __xar_k: (4 if al_equal(__xar_k, 215) or al_equal(__xar_k, 216) or al_equal(__xar_k, 221) or al_equal(__xar_k, 223) or al_equal(__xar_k, 226) else 3))(op)) and

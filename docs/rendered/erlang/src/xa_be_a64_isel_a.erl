@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_call_stage_args/8, xa_be_a64_call_recv/7, xa_be_a64_tier2_max_insts/5, xa_be_a64_tier2_max_blks/5, xa_be_a64_tier2_out_bytes/1, xa_be_a64_ir_has_tier2_in_p/1, xa_be_a64_tier2_in_p/1, xa_be_a64_entry_split_v2/11, xa_be_a64_load_tier2_params/3, xa_be_a64_emit_entry_params_v2/8, xa_be_a64_split_call_args_lay/11, xa_be_a64_store_tier2_args/6, xa_be_a64_emit_abi_args_setup/10, xa_be_a64_raw_mv_gpr_pairs/4, xa_be_a64_emit_recv_raw_mv/6, xa_be_a64_t2_scan_entry/5, xa_be_a64_t2_scan_calls/4, xa_be_a64_tier2_dump_ev/2]).
+-export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_call_stage_args/8, xa_be_a64_call_recv/7, xa_be_a64_tier2_max_insts/5, xa_be_a64_tier2_max_blks/5, xa_be_a64_tier2_out_bytes/1, xa_be_a64_ir_has_tier2_in_p/1, xa_be_a64_tier2_in_p/1, xa_be_a64_entry_split_v2/11, xa_be_a64_load_tier2_params/3, xa_be_a64_emit_entry_params_v2/8, xa_be_a64_split_call_args_lay/11, xa_be_a64_store_tier2_args/6, xa_be_a64_emit_abi_args_setup/10, xa_be_a64_raw_mv_gpr_pairs/4, xa_be_a64_emit_recv_raw_mv/6, xa_be_a64_t2_scan_entry/5, xa_be_a64_t2_scan_calls/4, xa_be_a64_tier2_dump_ev/2, xa_be_a64_lower_isa/8]).
 
 %% Save callee-saved root GPRs into counted GC slots, pairing adjacent slots into `stp-off` when in simm7 range.
 xa_be_a64_save_regs_onto_gc(Regs, Idx, St) ->
@@ -4750,6 +4750,143 @@ xa_be_a64_tier2_dump_ev(Afn, IrList) ->
     end,
     AfnSec = ("(air-fn " ++ (xa_ir_sexp_esc(xa_air_fn_name(Afn)) ++ ") ")),
     (AfnSec ++ xa_be_t2_fmt_section(Afn, Tgt, Ob, Ec, Cs)).
+
+%% Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+% local
+xa_be_a64_isa_dst_xloc(Dsts, I, LocMap, Vmap, Fr) ->
+    xa_be_a64_vreg_loc(xa_air_v_dst_name(al_nth(I, Dsts)), LocMap, Vmap, Fr).
+
+%% Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+% local
+xa_be_a64_lower_isa_smccc(Op, Dsts, Args, LocMap, Vmap, Fr, DataMap, St) ->
+    D0 = xa_be_a64_isa_dst_xloc(Dsts, 0, LocMap, Vmap, Fr),
+    D1 = xa_be_a64_isa_dst_xloc(Dsts, 1, LocMap, Vmap, Fr),
+    D2 = xa_be_a64_isa_dst_xloc(Dsts, 2, LocMap, Vmap, Fr),
+    D3 = xa_be_a64_isa_dst_xloc(Dsts, 3, LocMap, Vmap, Fr),
+    T0 = xa_be_a64_fr_tmp0(Fr),
+    T1 = xa_be_a64_fr_tmp1(Fr),
+    T2 = xa_be_a64_fr_tmp2(Fr),
+    T3 = xa_be_a64_fr_tmp3(Fr),
+    _Th1 = St,
+    _Th2 = xa_be_a64_load_op_gpr(al_nth(0, Args), 16, LocMap, Vmap, Fr, nil, DataMap, _Th1),
+    _Th3 = xa_be_a64_emit_store_off(x, 16, 29, T0, 17, _Th2),
+    _Th4 = xa_be_a64_load_op_gpr(al_nth(1, Args), 16, LocMap, Vmap, Fr, nil, DataMap, _Th3),
+    _Th5 = xa_be_a64_emit_store_off(x, 16, 29, T1, 17, _Th4),
+    _Th6 = xa_be_a64_load_op_gpr(al_nth(2, Args), 16, LocMap, Vmap, Fr, nil, DataMap, _Th5),
+    _Th7 = xa_be_a64_emit_store_off(x, 16, 29, T2, 17, _Th6),
+    _Th8 = xa_be_a64_load_op_gpr(al_nth(3, Args), 16, LocMap, Vmap, Fr, nil, DataMap, _Th7),
+    _Th9 = xa_be_a64_emit_store_off(x, 16, 29, T3, 17, _Th8),
+    _Th10 = xa_be_a64_emit_load_off(x, 0, 29, T0, 17, _Th9),
+    _Th11 = xa_be_a64_emit_load_off(x, 1, 29, T1, 17, _Th10),
+    _Th12 = xa_be_a64_emit_load_off(x, 2, 29, T2, 17, _Th11),
+    _Th13 = xa_be_a64_emit_load_off(x, 3, 29, T3, 17, _Th12),
+    _Th14 = xa_be_a64_emit([Op, 0], _Th13),
+    _Th15 = xa_be_a64_emit_store_off(x, 0, 29, T0, 17, _Th14),
+    _Th16 = xa_be_a64_emit_store_off(x, 1, 29, T1, 17, _Th15),
+    _Th17 = xa_be_a64_emit_store_off(x, 2, 29, T2, 17, _Th16),
+    _Th18 = xa_be_a64_emit_store_off(x, 3, 29, T3, 17, _Th17),
+    _Th19 = xa_be_a64_emit_load_off(x, 16, 29, T0, 17, _Th18),
+    _Th20 = xa_be_a64_store_gpr(D0, 16, _Th19),
+    _Th21 = xa_be_a64_emit_load_off(x, 16, 29, T1, 17, _Th20),
+    _Th22 = xa_be_a64_store_gpr(D1, 16, _Th21),
+    _Th23 = xa_be_a64_emit_load_off(x, 16, 29, T2, 17, _Th22),
+    _Th24 = xa_be_a64_store_gpr(D2, 16, _Th23),
+    _Th25 = xa_be_a64_emit_load_off(x, 16, 29, T3, 17, _Th24),
+    xa_be_a64_store_gpr(D3, 16, _Th25).
+
+%% Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+%% cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+xa_be_a64_lower_isa(Ins, Dsts, Args, LocMap, Vmap, Fr, DataMap, St) ->
+    Attrs = xa_air_inst_attrs(Ins),
+    Ka = xa_air_v_get_attr(Attrs, "isa"),
+    Kind = case ((not (Ka =:= nil orelse Ka =:= [])) andalso is_list(al_cdr(Ka))) of
+        true -> al_cdr(Ka);
+        false -> ""
+    end,
+    case (Kind =:= "a64-mrs") of
+        true -> Sa = xa_air_v_get_attr(Attrs, "sysreg"),
+        Sname = case ((not (Sa =:= nil orelse Sa =:= [])) andalso is_list(al_cdr(Sa))) of
+            true -> al_cdr(Sa);
+            false -> ""
+        end,
+        Sinfo = xa_air_a64_sysreg_info(Sname),
+        _Ok = case ((not (Sinfo =:= nil orelse Sinfo =:= [])) andalso (not (al_nth(1, Sinfo) =:= "wo"))) of
+            true -> true;
+            false -> error(("xa_be_a64: disallowed mrs sysreg " ++ Sname))
+        end,
+        D0 = xa_be_a64_isa_dst_xloc(Dsts, 0, LocMap, Vmap, Fr),
+        _Th1 = St,
+        _Th2 = xa_be_a64_emit(['mrs-sysreg', 16, al_nth(0, Sinfo)], _Th1),
+        xa_be_a64_store_gpr(D0, 16, _Th2);
+        false -> case (Kind =:= "a64-msr") of
+            true -> Sa_1 = xa_air_v_get_attr(Attrs, "sysreg"),
+            Sname_1 = case ((not (Sa_1 =:= nil orelse Sa_1 =:= [])) andalso is_list(al_cdr(Sa_1))) of
+                true -> al_cdr(Sa_1);
+                false -> ""
+            end,
+            Sinfo_1 = xa_air_a64_sysreg_info(Sname_1),
+            _Ok_1 = case ((not (Sinfo_1 =:= nil orelse Sinfo_1 =:= [])) andalso (not (al_nth(1, Sinfo_1) =:= "ro"))) of
+                true -> true;
+                false -> error(("xa_be_a64: disallowed msr sysreg " ++ Sname_1))
+            end,
+            _Th1_1 = St,
+            _Th2_1 = xa_be_a64_load_op_gpr(al_nth(0, Args), 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
+            xa_be_a64_emit(['msr-sysreg', 16, al_nth(0, Sinfo_1)], _Th2_1);
+            false -> case ((Kind =:= "a64-rndr") orelse (Kind =:= "a64-rndrrs")) of
+                true -> D0_1 = xa_be_a64_isa_dst_xloc(Dsts, 0, LocMap, Vmap, Fr),
+                D1 = xa_be_a64_isa_dst_xloc(Dsts, 1, LocMap, Vmap, Fr),
+                Enc = case (Kind =:= "a64-rndr") of
+                    true -> 22816;
+                    false -> 22817
+                end,
+                _Th1_2 = St,
+                _Th2_2 = xa_be_a64_emit(['mrs-sysreg', 16, Enc], _Th1_2),
+                _Th3 = xa_be_a64_emit([cset, 17, "ne"], _Th2_2),
+                _Th4 = xa_be_a64_store_gpr(D0_1, 16, _Th3),
+                xa_be_a64_store_gpr(D1, 17, _Th4);
+                false -> case (Kind =:= "a64-hvc0") of
+                    true -> xa_be_a64_lower_isa_smccc(hvc, Dsts, Args, LocMap, Vmap, Fr, DataMap, St);
+                    false -> case (Kind =:= "a64-smc0") of
+                        true -> xa_be_a64_lower_isa_smccc(smc, Dsts, Args, LocMap, Vmap, Fr, DataMap, St);
+                        false -> case (Kind =:= "a64-wfi") of
+                            true -> xa_be_a64_emit([wfi], St);
+                            false -> case (Kind =:= "a64-dsb-sy") of
+                                true -> xa_be_a64_emit(['dsb-sy'], St);
+                                false -> case (Kind =:= "a64-dsb-ish") of
+                                    true -> xa_be_a64_emit(['dsb-ish'], St);
+                                    false -> case (Kind =:= "a64-dsb-ishst") of
+                                        true -> xa_be_a64_emit(['dsb-ishst'], St);
+                                        false -> case (Kind =:= "a64-isb") of
+                                            true -> xa_be_a64_emit([isb], St);
+                                            false -> case ((Kind =:= "a64-dc-cvac") orelse
+                                                (Kind =:= "a64-dc-civac") orelse
+                                                (Kind =:= "a64-dc-ivac") orelse
+                                                (Kind =:= "a64-ic-ivau")) of
+                                                true -> Mop = case (Kind =:= "a64-dc-cvac") of
+                                                    true -> 'dc-cvac';
+                                                    false -> case (Kind =:= "a64-dc-civac") of
+                                                        true -> 'dc-civac';
+                                                        false -> case (Kind =:= "a64-dc-ivac") of
+                                                            true -> 'dc-ivac';
+                                                            false -> 'ic-ivau'
+                                                        end
+                                                    end
+                                                end,
+                                                _Th1_3 = St,
+                                                _Th2_3 = xa_be_a64_load_op_gpr(al_nth(0, Args), 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                                                xa_be_a64_emit([Mop, 16], _Th2_3);
+                                                false -> error(("xa_be_a64: unsupported or wrong-arch l.isa kind: " ++ Kind))
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
 
 %% Alien semantics helpers
 

@@ -2112,7 +2112,7 @@ xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-ripr operand")
         end;
-        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138; AlCase_3 =:= 207 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
+        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 235; AlCase_3 =:= 236 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid unary reg operand in op " ++ al_str(Op))
         end;
@@ -2120,7 +2120,7 @@ xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid push-i imm32")
         end;
-        AlCase_4 when AlCase_4 =:= 21; AlCase_4 =:= 50; AlCase_4 =:= 51; AlCase_4 =:= 52; AlCase_4 =:= 53; AlCase_4 =:= 54; AlCase_4 =:= 55; AlCase_4 =:= 68; AlCase_4 =:= 75; AlCase_4 =:= 103; AlCase_4 =:= 104; AlCase_4 =:= 105 -> case (Alen =:= 1) of
+        AlCase_4 when AlCase_4 =:= 21; AlCase_4 =:= 50; AlCase_4 =:= 51; AlCase_4 =:= 52; AlCase_4 =:= 53; AlCase_4 =:= 54; AlCase_4 =:= 55; AlCase_4 =:= 68; AlCase_4 =:= 75; AlCase_4 =:= 103; AlCase_4 =:= 104; AlCase_4 =:= 105; AlCase_4 =:= 227; AlCase_4 =:= 228; AlCase_4 =:= 229; AlCase_4 =:= 230; AlCase_4 =:= 231; AlCase_4 =:= 232; AlCase_4 =:= 233; AlCase_4 =:= 234; AlCase_4 =:= 237 -> case (Alen =:= 1) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operands on 0-arg op " ++ al_str(Op))
         end;

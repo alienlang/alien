@@ -2976,6 +2976,13 @@ function xaBeA64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs) {
           : xaBeA64MirBuildDefsLoop(defVids, 0n, vrepM, true, null, 0n, null, null, 0n, 0n, null, null)
       );
       return xaAirRaMkMinst(opstr, uses, defs, ["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0n);
+    } else if (((c2 === 105n) && al_equal(opstr, "l.isa"))) {
+      const ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa");
+      const kind = (((!(ka === null)) && stringp(tail(ka))) ? tail(ka) : "");
+      const clobbers = ((al_equal(kind, "a64-hvc0") || al_equal(kind, "a64-smc0")) ? cons("flags", allCallerClobs) : ((al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs")) ? ["flags"] : null));
+      const uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null);
+      const defs = xaBeA64MirPlainDefs(defVids, vrepM);
+      return xaAirRaMkMinst(opstr, uses, defs, clobbers, 0n);
     } else {
       const uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null);
       const defs = xaBeA64MirPlainDefs(defVids, vrepM);

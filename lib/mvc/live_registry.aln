@@ -507,7 +507,8 @@
                  (filter-revoked-waiters (cdr ws) sid uid min-ep acc))
           (filter-revoked-waiters (cdr ws) sid uid min-ep (cons w acc))))))
 
-  ;; Cancel any joined reserve waiters matching a revocation across keys ks before retiring them.
+  ;; Cancel any joined reserve waiters matching a revocation across keys ks before retiring them (callers pass the
+  ;; matched keys plus every retiring key, since a waiter joins an entry whose own binding may not match).
   (def- cancel-revoked-reserves ((st CoreSt) (ks (list str)) (sid str) (uid i64) (min-ep i64)) -> CoreSt (!actors !try)
     (if (null ks) st
       (let ((e (get (corest-entries st) (car ks))))
@@ -688,10 +689,10 @@
           ((LrFence ref key req dl reply) (on-fence st ref key req dl reply))
           ((LrRevokeSid ref sid dl reply)
            (let ((ks (match-keys (entries-of st) sid -1 0 nil)))
-             (on-revoke (cancel-revoked-reserves st ks sid -1 0) ks ref dl reply)))
+             (on-revoke (cancel-revoked-reserves st (append ks (corest-retiring st)) sid -1 0) ks ref dl reply)))
           ((LrRevokeUid ref uid mep dl reply)
            (let ((ks (match-keys (entries-of st) "" uid mep nil)))
-             (on-revoke (cancel-revoked-reserves st ks "" uid mep) ks ref dl reply)))
+             (on-revoke (cancel-revoked-reserves st (append ks (corest-retiring st)) "" uid mep) ks ref dl reply)))
           ((LrDrain ref dl reply) (on-revoke (corest-with-draining st t) (map-keys (corest-entries st)) ref dl reply))
           ((LrStats ref reply) (tell reply (LrStatsIs ref (stats-of st))) st)
           ((LrDone key gen ref) (on-done st key gen ref))

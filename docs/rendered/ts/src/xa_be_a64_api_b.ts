@@ -2681,8 +2681,10 @@ function xaBeA64IpraInsMask(ins: unknown, own: unknown, lblM: unknown): unknown 
     case sym("dmb-osh"):
     case sym("dmb-oshld"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("cmp-r"):

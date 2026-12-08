@@ -3399,11 +3399,11 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         flags = (257 if al_truthy(cold_alloc_p) else (1 if al_truthy(alloc_p) else 0))
         con = xa_be_x64_mir_l_constraints(opstr, c2)
         ukind = (con & 7)
-        clobbers = (["rax", "rcx"] if al_truthy(cold_alloc_p) else (all_caller_clobs if (al_truthy(alloc_p) or al_truthy(wb_p) or al_truthy(memset_p)) else (["rax", "rcx", "rdx"] if (al_num_eq(c2, 99) and
+        clobbers = (["rax", "rcx"] if al_truthy(cold_alloc_p) else (all_caller_clobs if (al_truthy(alloc_p) or al_truthy(wb_p) or al_truthy(memset_p)) else (["rax", "rcx", "rdx", "flags"] if (al_num_eq(c2, 105) and al_equal(opstr, "l.isa")) else (["rax", "rcx", "rdx"] if (al_num_eq(c2, 99) and
             al_equal(opstr, "l.cpu.has") and
             (not al_truthy(xa_be_x64_cpu_has_flag_p(raw_args)))) else (["rax", "rdx"] if (al_num_eq(ukind, 1) or al_num_eq(con, 16)) else (["rcx"] if (al_num_eq(ukind, 2) and
             pairp(tail(raw_args)) and
-            (not al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i")))) else (["rax"] if al_num_eq(ukind, 3) else (["rdi", "rsi", "rdx", "rcx"] if al_num_eq(ukind, 4) else (["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] if al_num_eq(ukind, 5) else None))))))))
+            (not al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i")))) else (["rax"] if al_num_eq(ukind, 3) else (["rdi", "rsi", "rdx", "rcx"] if al_num_eq(ukind, 4) else (["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] if al_num_eq(ukind, 5) else None)))))))))
         uses = (
             (
                 xa_be_x64_mir_add_uses_nofixed_int(raw_args, vmap, None)

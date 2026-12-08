@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 262 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 269 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1833,6 +1833,8 @@ export function xaAirOpInfoLFl(op: unknown): unknown {
     return ["l", "op", 1n, 1n, 0n, 1024n];
   } else if (al_equal(op, "l.icache.flush")) {
     return ["l", "op", 2n, 2n, 128n, 1024n];
+  } else if (al_equal(op, "l.isa")) {
+    return ["l", "op", 0n, 4n, 131n, 1552n];
   } else if (al_equal(op, "l.le")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "l.lt")) {
@@ -4211,5 +4213,220 @@ export function xaAirFfiNogcP(nm: unknown): unknown {
       )
     )
   );
+}
+
+/** Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown. */
+export function xaAirIsaInfo(kind: unknown): unknown {
+  if ((al_equal(kind, "x64-in8") ||
+    al_equal(kind, "x64-in16") ||
+    al_equal(kind, "x64-in32") ||
+    al_equal(kind, "x64-rdmsr"))) {
+    return ["x64", 1n, 1n, null];
+  } else if ((al_equal(kind, "x64-out8") ||
+    al_equal(kind, "x64-out16") ||
+    al_equal(kind, "x64-out32") ||
+    al_equal(kind, "x64-wrmsr"))) {
+    return ["x64", 2n, 0n, null];
+  } else if (al_equal(kind, "x64-cpuid")) {
+    return ["x64", 2n, 4n, null];
+  } else if (al_equal(kind, "x64-rdtsc")) {
+    return ["x64", 0n, 1n, null];
+  } else if ((al_equal(kind, "x64-rdrand") || al_equal(kind, "x64-rdseed"))) {
+    return ["x64", 0n, 2n, null];
+  } else if (al_equal(kind, "x64-hlt")) {
+    return ["x64", 0n, 0n, null];
+  } else if (al_equal(kind, "a64-mrs")) {
+    return ["a64", 0n, 1n, "r"];
+  } else if (al_equal(kind, "a64-msr")) {
+    return ["a64", 1n, 0n, "w"];
+  } else if ((al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs"))) {
+    return ["a64", 0n, 2n, null];
+  } else if ((al_equal(kind, "a64-hvc0") || al_equal(kind, "a64-smc0"))) {
+    return ["a64", 4n, 4n, null];
+  } else if ((al_equal(kind, "a64-wfi") ||
+    al_equal(kind, "a64-dsb-sy") ||
+    al_equal(kind, "a64-dsb-ish") ||
+    al_equal(kind, "a64-dsb-ishst") ||
+    al_equal(kind, "a64-isb"))) {
+    return ["a64", 0n, 0n, null];
+  } else if ((al_equal(kind, "a64-dc-cvac") ||
+    al_equal(kind, "a64-dc-civac") ||
+    al_equal(kind, "a64-dc-ivac") ||
+    al_equal(kind, "a64-ic-ivau"))) {
+    return ["a64", 1n, 0n, null];
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursively compares two strings of equal length ASCII case-insensitively. */
+// local
+function xaAirAsciiEqCiLoop(a: unknown, b: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ca = al_at(a, i);
+    const cb = al_at(b, i);
+    const ua = (((ca >= 97n) && (ca <= 122n)) ? al_wrap((ca - 32n)) : ca);
+    const ub = (((cb >= 97n) && (cb <= 122n)) ? al_wrap((cb - 32n)) : cb);
+    if ((ua === ub)) {
+      return xaAirAsciiEqCiLoop(a, b, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when string `a` equals ASCII uppercase string `b` case-insensitively. */
+// local
+function xaAirAsciiEqCi(a: unknown, b: unknown): unknown {
+  return (
+    stringp(a)
+      ? ((al_len(a) === al_len(b)) ? xaAirAsciiEqCiLoop(a, b, 0n, al_len(b)) : null)
+      : null
+  );
+}
+
+/** Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil. */
+export function xaAirA64SysregInfo(name: unknown): unknown {
+  if (al_truthy(xaAirAsciiEqCi(name, "CNTVCT_EL0"))) {
+    return [24322n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTFRQ_EL0"))) {
+    return [24320n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTV_CTL_EL0"))) {
+    return [24345n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTV_CVAL_EL0"))) {
+    return [24346n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTV_TVAL_EL0"))) {
+    return [24344n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "MPIDR_EL1"))) {
+    return [16389n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1"))) {
+    return [16432n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "RNDR"))) {
+    return [22816n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "RNDRRS"))) {
+    return [22817n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_PMR_EL1"))) {
+    return [16944n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IAR0_EL1"))) {
+    return [17984n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_EOIR0_EL1"))) {
+    return [17985n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1"))) {
+    return [17986n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_BPR0_EL1"))) {
+    return [17987n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_DIR_EL1"))) {
+    return [18009n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_RPR_EL1"))) {
+    return [18011n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_SGI1R_EL1"))) {
+    return [18013n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1"))) {
+    return [18014n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_SGI0R_EL1"))) {
+    return [18015n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IAR1_EL1"))) {
+    return [18016n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_EOIR1_EL1"))) {
+    return [18017n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1"))) {
+    return [18018n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_BPR1_EL1"))) {
+    return [18019n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_CTLR_EL1"))) {
+    return [18020n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_SRE_EL1"))) {
+    return [18021n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1"))) {
+    return [18022n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1"))) {
+    return [18023n, "rw"];
+  } else {
+    return null;
+  }
+}
+
+/** Checks that every operand in `args` has type `i64` for `l.isa`. */
+// local
+function xaAirVCheckIsaArgs(args: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((args === null)) {
+    return errs;
+  } else {
+    const ty = xaAirVOpType(head(args), valtbl);
+    const e1 = (
+      ((!(ty === null)) && al_truthy(xaAirVTypeIsP(ty, "i64")))
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64")
+    );
+    return xaAirVCheckIsaArgs(tail(args), valtbl, fnName, blkName, src, e1);
+  }
+}
+
+/** Checks that every destination in `dsts` has type `i64` for `l.isa`. */
+// local
+function xaAirVCheckIsaDsts(dsts: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((dsts === null)) {
+    return errs;
+  } else {
+    const ty = xaAirVDstType(head(dsts));
+    const e1 = (
+      al_truthy(xaAirVTypeIsP(ty, "i64"))
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64")
+    );
+    return xaAirVCheckIsaDsts(tail(dsts), fnName, blkName, src, e1);
+  }
+}
+
+/** Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist). */
+export function xaAirVCheckIsaInst(inst: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, errs: unknown): unknown {
+  const attrs = xaAirInstAttrs(inst);
+  const args = xaAirInstArgs(inst);
+  const dsts = xaAirInstDsts(inst);
+  const src = xaAirInstSrc(inst);
+  const ka = xaAirVGetAttr(attrs, "isa");
+  const kind = (((!(ka === null)) && stringp(tail(ka))) ? tail(ka) : null);
+  const info = ((kind === null) ? null : xaAirIsaInfo(kind));
+  if ((info === null)) {
+    return xaAirVPushErr(errs, fnName, blkName, src, "l.isa requires valid (attr isa ...) kind");
+  } else {
+    const nargs = nth(1n, info);
+    const ndsts = nth(2n, info);
+    const sdir = nth(3n, info);
+    const e1 = (
+      (xaListLen(args) === nargs)
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, ("l.isa wrong arg count for " + kind))
+    );
+    const e2 = (
+      (xaListLen(dsts) === ndsts)
+        ? e1
+        : xaAirVPushErr(e1, fnName, blkName, src, ("l.isa wrong dst count for " + kind))
+    );
+    const e3 = xaAirVCheckIsaArgs(args, valtbl, fnName, blkName, src, e2);
+    const e4 = xaAirVCheckIsaDsts(dsts, fnName, blkName, src, e3);
+    const sa = xaAirVGetAttr(attrs, "sysreg");
+    if ((sdir === null)) {
+      if ((sa === null)) {
+        return e4;
+      } else {
+        return xaAirVPushErr(e4, fnName, blkName, src, ("l.isa unexpected sysreg attr for " + kind));
+      }
+    } else {
+      const sname = (((!(sa === null)) && stringp(tail(sa))) ? tail(sa) : null);
+      const sinfo = ((sname === null) ? null : xaAirA64SysregInfo(sname));
+      if ((sinfo === null)) {
+        return xaAirVPushErr(e4, fnName, blkName, src, "l.isa unknown or disallowed AArch64 sysreg");
+      } else if ((al_equal(sdir, "r") && al_equal(nth(1n, sinfo), "wo"))) {
+        return xaAirVPushErr(e4, fnName, blkName, src, ("l.isa cannot read write-only sysreg " + sname));
+      } else if ((al_equal(sdir, "w") && al_equal(nth(1n, sinfo), "ro"))) {
+        return xaAirVPushErr(e4, fnName, blkName, src, ("l.isa cannot write read-only sysreg " + sname));
+      } else {
+        return e4;
+      }
+    }
+  }
 }
 

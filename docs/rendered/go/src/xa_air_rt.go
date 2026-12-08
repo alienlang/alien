@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1986,10 +1986,14 @@ func xaAirRtSPutW(w any, off any, mode any, ptr any, len_2 any, idx any, val any
 
 // Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 // Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-// offset only needs to test `base & mask`.
+// offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 func xaAirRtSMmioChecked(w any, mode any, len_2 any, base any, idx any, val any, st any) any {
 	mask := func() any {
-		if (w == 4) {
+		if (w == 1) {
+			return 0
+		} else if (w == 2) {
+			return 1
+		} else if (w == 4) {
 			return 3
 		} else if (w == 8) {
 			return 7
@@ -1998,24 +2002,77 @@ func xaAirRtSMmioChecked(w any, mode any, len_2 any, base any, idx any, val any,
 		}
 	}()
 	nativeP := func() any { if alTruthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) { return func() any { panic("Alien-S: MMIO is not supported on wasm32") }() }; return true }()
-	idxAl := (alEq(xaAirVOpTag(idx), alSym("imm-i")) && (alMod(xaAirVOpArg1(idx), w) == 0))
-	low := func() any {
-		if alTruthy(idxAl) {
-			return xaAirRtEmit1("ma_", "i64", "l.and", []any{base, []any{alSym("imm-i"), mask}}, st)
+	vmax := func() any {
+		if (w == 1) {
+			return 255
+		} else if (w == 2) {
+			return 65535
+		} else if (w == 4) {
+			return 4294967295
 		} else {
-			bits := xaAirRtEmit1("mo_", "i64", "l.or", []any{base, idx}, st)
-			return xaAirRtEmit1(
-				"ma_",
-				"i64",
-				"l.and",
-				[]any{alHead(alHead(bits)), []any{alSym("imm-i"), mask}},
-				alTail(bits),
-			)
+			return -1
 		}
 	}()
-	checks := alCons([]any{"l.ne", alHead(alHead(low)), []any{alSym("imm-i"), 0}}, xaAirRtSIdxSpecs(mode, len_2, idx, w))
-	checks_2 := func() any { if (alTruthy(val) && (w == 4) && (!(alTruthy(xaAirRtSImmFitsP(val, 4294967295))))) { return xaAppendFast(checks, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), 4294967295}}}) }; return checks }()
-	return xaAirRtSGuarded(checks_2, alTail(low))
+	bchecks := xaAirRtSIdxSpecs(mode, len_2, idx, w)
+	vchecks := func() any { if (alTruthy(val) && (vmax >= 0) && (!(alTruthy(xaAirRtSImmFitsP(val, vmax))))) { return xaAppendFast(bchecks, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), vmax}}}) }; return bchecks }()
+	if (mask == 0) {
+		if (vchecks == nil) {
+			return st
+		} else {
+			return xaAirRtSGuarded(vchecks, st)
+		}
+	} else {
+		idxAl := (alEq(xaAirVOpTag(idx), alSym("imm-i")) && (alMod(xaAirVOpArg1(idx), w) == 0))
+		low := func() any {
+			if alTruthy(idxAl) {
+				return xaAirRtEmit1("ma_", "i64", "l.and", []any{base, []any{alSym("imm-i"), mask}}, st)
+			} else {
+				bits := xaAirRtEmit1("mo_", "i64", "l.or", []any{base, idx}, st)
+				return xaAirRtEmit1(
+					"ma_",
+					"i64",
+					"l.and",
+					[]any{alHead(alHead(bits)), []any{alSym("imm-i"), mask}},
+					alTail(bits),
+				)
+			}
+		}()
+		return xaAirRtSGuarded(
+			alCons([]any{"l.ne", alHead(alHead(low)), []any{alSym("imm-i"), 0}}, vchecks),
+			alTail(low),
+		)
+	}
+}
+
+// Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+// local
+func xaAirRtIsaAttrs(kind any, sysreg any, st any) any {
+	info := xaAirIsaInfo(kind)
+	_ok := func() any { if (info == nil) { return func() any { panic(alCat("xa-air-rt: unknown ISA intrinsic ", kind)) }() }; return true }()
+	arch := nth(0, info)
+	chain := xaAirRtTargetChain(xaAirRtStTarget(st))
+	_tgt := func() any {
+		if alEqual(arch, "x64") {
+			if alTruthy(xaAirRtInListP("x86-64", chain)) {
+				return true
+			} else {
+				panic(alCat("Alien-S: x86-64 ISA intrinsic ", kind, " is not supported on this target"))
+			}
+		} else if alEqual(arch, "a64") {
+			if alTruthy(xaAirRtInListP("aarch64", chain)) {
+				return true
+			} else {
+				panic(alCat("Alien-S: AArch64 ISA intrinsic ", kind, " is not supported on this target"))
+			}
+		} else {
+			panic(alCat("Alien-S: unsupported ISA arch for ", kind))
+		}
+	}()
+	if (sysreg == nil) {
+		return []any{[]any{"isa", kind}}
+	} else {
+		return []any{[]any{"isa", kind}, []any{"sysreg", sysreg}}
+	}
 }
 
 // Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
@@ -2185,6 +2242,19 @@ func xaAirRtSCallLeaf(callee any, vals any, st any) any {
 	)
 }
 
+// Emits a volatile load after rejecting wasm32 targets.
+// local
+func xaAirRtEmitLoadVol(mty any, vals any, st any) any {
+	_chk := func() any { if alTruthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) { return func() any { panic("Alien-S: MMIO is not supported on wasm32") }() }; return true }()
+	return xaAirRtEmit1(
+		"lv_",
+		mty,
+		"l.load.vol",
+		[]any{[]any{alSym("imm-type"), mty}, alHead(nth(0, vals)), alHead(nth(1, vals))},
+		st,
+	)
+}
+
 // Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 	if alEqual(kind, alSym("unop")) {
@@ -2282,13 +2352,9 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 			st,
 		)
 	} else if alEqual(kind, alSym("load-vol")) {
-		return xaAirRtEmit1(
-			"lv_",
-			extra,
-			"l.load.vol",
-			[]any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))},
-			st,
-		)
+		return xaAirRtEmitLoadVol(extra, vals, st)
+	} else if alEqual(kind, alSym("isa-expr")) {
+		return xaAirRtEmit1Attrs("is_", "i64", "l.isa", xaAirRtCollectOps(vals, nil), extra, st)
 	} else if alEqual(kind, alSym("xadd")) {
 		return xaAirRtEmit1Attrs(
 			"xa_",
@@ -2605,6 +2671,8 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		return xaAirRtEmit0("l.memset", xaAirRtCollectOps(vals, nil), st)
 	} else if alEqual(kind, alSym("icache-flush")) {
 		return xaAirRtEmit0("l.icache.flush", xaAirRtCollectOps(vals, nil), st)
+	} else if alEqual(kind, alSym("isa-void")) {
+		return xaAirRtEmit0Attrs("l.isa", xaAirRtCollectOps(vals, nil), extra, st)
 	} else if alEqual(kind, alSym("let-mv")) {
 		bs := nth(0, extra)
 		aop := nth(1, extra)
@@ -3625,6 +3693,13 @@ func xaAirRtStepExprMem(hd any, form any, kstk any, st any) any {
 	} else if alEqual(hd, "load-vol") {
 		mty := xaAirRtParseTy(nth(1, form))
 		return xaAirRtEvalArgs(alSym("load-vol"), mty, []any{nth(2, form), nth(3, form)}, nil, kstk, st)
+	} else if alEqual(hd, "isa") {
+		kind := nth(1, form)
+		hasSr := alEqual(kind, "a64-mrs")
+		sr := func() any { if alTruthy(hasSr) { return nth(2, form) }; return nil }()
+		aforms := func() any { if alTruthy(hasSr) { return alTail(alTail(alTail(form))) }; return alTail(alTail(form)) }()
+		attrs := xaAirRtIsaAttrs(kind, sr, st)
+		return xaAirRtEvalArgs(alSym("isa-expr"), attrs, aforms, nil, kstk, st)
 	} else if alEqual(hd, "xadd") {
 		mty := xaAirRtParseTy(nth(1, form))
 		return xaAirRtEvalArgs(
@@ -3915,6 +3990,17 @@ func xaAirRtStepStmt(form any, kstk any, st any) any {
 				)
 			} else if alEqual(ehd, "call-clo") {
 				return xaAirRtEvalArgs(alSym("let-mv-clo"), []any{bs}, alTail(expr), true, kstk1, st)
+			} else if alEqual(ehd, "isa") {
+				kind := nth(1, expr)
+				attrs := xaAirRtIsaAttrs(kind, nil, st)
+				return xaAirRtEvalArgs(
+					alSym("let-mv"),
+					[]any{bs, "l.isa", nil, attrs},
+					alTail(alTail(expr)),
+					true,
+					kstk1,
+					st,
+				)
 			} else {
 				panic(alCat("xa-air-rt: unsupported let-mv expr ", func() any { if stringp(ehd) { return ehd }; return formatSexp(expr) }()))
 			}
@@ -4188,6 +4274,13 @@ func xaAirRtStepStmtMem(hd any, form any, kstk any, st any) any {
 		return xaAirRtApplyKUnit(kstk, xaAirRtEmit0Attrs("l.fence", nil, []any{[]any{"ord", ord}}, st))
 	} else if alEqual(hd, "spin-hint") {
 		return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("l.spin-hint", nil, st))
+	} else if alEqual(hd, "isa-void") {
+		kind := nth(1, form)
+		hasSr := alEqual(kind, "a64-msr")
+		sr := func() any { if alTruthy(hasSr) { return nth(2, form) }; return nil }()
+		aforms := func() any { if alTruthy(hasSr) { return alTail(alTail(alTail(form))) }; return alTail(alTail(form)) }()
+		attrs := xaAirRtIsaAttrs(kind, sr, st)
+		return xaAirRtEvalArgs(alSym("isa-void"), attrs, aforms, true, kstk, st)
 	} else if alEqual(hd, "storex") {
 		mty := xaAirRtParseTy(nth(1, form))
 		sc := nth(4, form)

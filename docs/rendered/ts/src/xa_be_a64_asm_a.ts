@@ -1265,6 +1265,7 @@ export function xaBeA64PeepKillsGprP(ins: unknown, d: unknown): unknown {
     case sym("mrs-cntvct"):
     case sym("mrs-tpidr"):
     case sym("mrs-ctr-el0"):
+    case sym("mrs-sysreg"):
     case sym("fmov-xd"):
     case sym("fmov-xs"):
     case sym("fcvtzs-xd"):
@@ -3648,6 +3649,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("mrs-cntvct"):
     case sym("mrs-tpidr"):
     case sym("mrs-ctr-el0"):
+    case sym("mrs-sysreg"):
     case sym("stlxr-x"):
     case sym("stlxr-w"):
     case sym("stlxr-h"):
@@ -3728,6 +3730,8 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     }
     case sym("bl"):
     case sym("blr"):
+    case sym("hvc"):
+    case sym("smc"):
     {
       if (al_truthy(esc)) {
         return (fpd | 262143n);
@@ -3784,13 +3788,19 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("dc-cvau"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
     case sym("ic-ivau"):
     case sym("msr-tpidr"):
+    case sym("msr-sysreg"):
     case sym("cmp-r"):
     case sym("cmp-r-lsl"):
     case sym("cmp-r-lsr"):
@@ -4068,6 +4078,7 @@ export function xaBeA64PeepFpdEscapeP(ins: unknown, fpd: unknown): unknown {
     }
     case sym("adr-str-x"):
     case sym("msr-tpidr"):
+    case sym("msr-sysreg"):
     {
       return xaBeA64PeepFpdSrcP(nth(1n, ins), fpd);
     }
@@ -4240,6 +4251,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("mrs-cntvct"):
       case sym("mrs-tpidr"):
       case sym("mrs-ctr-el0"):
+      case sym("mrs-sysreg"):
       case sym("ldr-x"):
       case sym("ldur-x"):
       case sym("ldr-w"):
@@ -4285,6 +4297,8 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("bl"):
       case sym("blr"):
       case sym("svc"):
+      case sym("hvc"):
+      case sym("smc"):
       case sym("str-d"):
       case sym("stur-d"):
       case sym("str-s"):
@@ -4312,11 +4326,16 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("dmb-ishld"):
       case sym("dmb-ish"):
       case sym("dsb-ish"):
+      case sym("dsb-ishst"):
       case sym("dsb-sy"):
       case sym("isb"):
+      case sym("wfi"):
       case sym("yield"):
       case sym("clrex"):
       case sym("dc-cvau"):
+      case sym("dc-cvac"):
+      case sym("dc-civac"):
+      case sym("dc-ivac"):
       case sym("ic-ivau"):
       case sym("cmp-r"):
       case sym("cmp-r-lsl"):
@@ -4595,6 +4614,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       }
       case sym("adr-str-x"):
       case sym("msr-tpidr"):
+      case sym("msr-sysreg"):
       {
         if ((head(tail(ins)) === 29n)) {
           return true;

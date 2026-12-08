@@ -1700,10 +1700,19 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
         )
     )
     sys_p = al_equal(opstr, "l.sys")
+    isa_p = al_equal(opstr, "l.isa")
+    isa_kind = (
+        (
+            lambda ka:
+                (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else "")
+        )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa"))
+        if al_truthy(isa_p)
+        else ""
+    )
     clobbers = (append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) if al_truthy(ext_call_p) else (xa_air_ra_tgt_all_caller(target) if (al_truthy(call_p) or
         al_truthy(arena_exit_p) or
         al_truthy(safepoint_p) or
-        al_truthy(arena_enter_p)) else (["r10", "flags"] if al_truthy(in_nurs_p) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))))
+        al_truthy(arena_enter_p)) else (["r10", "flags"] if al_truthy(in_nurs_p) else (["rax", "rcx", "rdx", "flags"] if (al_truthy(x64_p) and al_truthy(isa_p)) else (cons("flags", xa_air_ra_tgt_all_caller(target)) if (al_truthy(isa_p) and (al_equal(isa_kind, "a64-hvc0") or al_equal(isa_kind, "a64-smc0"))) else (cons("flags", xa_air_ra_tgt_scratch(target)) if (al_truthy(isa_p) and (al_equal(isa_kind, "a64-rndr") or al_equal(isa_kind, "a64-rndrrs"))) else (xa_air_ra_tgt_scratch(target) if al_truthy(isa_p) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))))))))
     uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None)
     tied0_ok = (
         (

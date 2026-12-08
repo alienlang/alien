@@ -8,6 +8,7 @@
 
 (import result :as res)
 (import acr_h3 :as h3)
+(import acr_h3_qpack :as qp)
 (import web.html :as html)
 (import web.types :as wt)
 (import web.router :as wr)
@@ -267,6 +268,71 @@
 ;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
 (def- repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
   (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
+
+;; Interim 1xx cap (8 ok, 9+ rejected in parser & scanner), linear control-stream walk, and dynamic QPACK trailers.
+(def- test-interim-ctl-dyn-trailers () -> i64
+  (let* ((i103 (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (eight (bytes-concat (repeat-pieces i103 8 nil)))
+         (nine (cat eight i103))
+         (eleven (cat nine i103 i103))
+         (sh (message-head t))
+         (data (h3/h3-encode-frame (h3/H3Data "ok")))
+         (trl (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trail" "yes"))))))
+         (settings (h3/h3-encode-frame (h3/H3Settings nil)))
+         (unk (h3/h3-encode-frame (h3/H3Unknown 33 "")))
+         (prio (h3/h3-encode-frame (h3/H3Unknown 984832 "u=3")))
+         (u2048 (bytes-concat (repeat-pieces unk 2048 nil)))
+         (p2048 (bytes-concat (repeat-pieces prio 2048 nil)))
+         (enc0 (need "qpack enc" (qp/qpack-table-new-encoder 4096 4096 16)))
+         (er1 (qp/qpack-encode-section-stream enc0 0 (list (cons ":status" "200")) t))
+         (er2 (qp/qpack-encode-section-stream (qp/qpackencres-tbl er1) 0 (list (cons "x-dyn-trailer" "val-ric")) t))
+         (er3 (qp/qpack-encode-section-stream (qp/qpackencres-tbl er2) 0 (list (cons ":status" "200") (cons "x-bad" "1")) t))
+         (enc-wire (cat (qp/qpack-enc-set-cap 4096) (qp/qpackencres-enc-insts er1)
+                        (qp/qpackencres-enc-insts er2) (qp/qpackencres-enc-insts er3)))
+         (dec-res (qp/qpack-apply-encoder-stream (qp/qpack-table-new 4096 16) enc-wire))
+         (dec1 (qp/qpackstreamres-tbl dec-res))
+         (dyn-dec (lambda ((blk str)) -> (? (list (pair str str)))
+                    (let ((r (qp/qpack-decode-section-dyn dec1 blk)))
+                      (if (fx= (qp/qpackdecres-status r) 0) (qp/qpackdecres-fields r) nil))))
+         (dyn-ok-wire (cat (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er1)))
+                           (h3/h3-encode-frame (h3/H3Data "dyn"))
+                           (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er2)))))
+         (dyn-bad-wire (cat (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er1)))
+                            (h3/h3-encode-frame (h3/H3Data "dyn"))
+                            (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er3))))))
+    ;; C2-M1: interim 1xx cap = 8 in parser and scanner
+    (check "H3 parser accepts 8 interim 1xx + final + DATA" (equal (body-of (h3/h3-parse-response (cat eight sh data) nil)) "ok"))
+    (check "H3 parser accepts 8 interim 1xx + final + DATA + trailers"
+      (equal (body-of (h3/h3-parse-response (cat eight sh data trl) nil)) "ok"))
+    (check "H3 parser accepts 8 interim 1xx + final + trailers (no DATA)"
+      (let ((r (h3/h3-parse-response (cat eight sh trl) nil))) (and (not (null r)) (fx= (h3/h3response-status r) 200))))
+    (check "H3 parser rejects 9th interim 1xx + final + DATA" (null (h3/h3-parse-response (cat nine sh data) nil)))
+    (check "H3 parser rejects 9th interim 1xx + final (no DATA)" (null (h3/h3-parse-response (cat nine sh) nil)))
+    (check "H3 scanner accepts 8 interim 1xx + final + DATA" (fx= (h3/h3-scan-data-bytes (list (cat eight sh data))) 2))
+    (check "H3 scanner accepts 8 interim 1xx + final + DATA + trailers"
+      (fx= (h3/h3-scan-data-bytes (list (cat eight sh data trl))) 2))
+    (check "H3 scanner accepts 8 interim 1xx + final + trailers (no DATA)"
+      (fx= (h3/h3-scan-data-bytes (list (cat eight sh trl))) 0))
+    (check "H3 scanner rejects 9 interim 1xx + final + DATA" (fx= (h3/h3-scan-data-bytes (list (cat nine sh data))) -2))
+    (check "H3 scanner rejects 11 interim 1xx flood before FIN" (fx= (h3/h3-scan-data-bytes (list eleven)) -2))
+    (check "H3 scanner rejects duplicate trailers after DATA" (fx= (h3/h3-scan-data-bytes (list (cat sh data trl trl))) -2))
+    ;; C2-L1 / C3-M1: control stream offset walk ignores > 1,025 unknown / RFC 9218 PRIORITY_UPDATE frames
+    (check "H3 control ignores 2,048 unknown frames in linear time"
+      (fx= (h3/h3-control-check (cat settings u2048)) 0))
+    (check "H3 control ignores 2,048 RFC 9218 PRIORITY_UPDATE frames"
+      (fx= (h3/h3-control-check (cat settings p2048)) 0))
+    (check "H3 control keeps GOAWAY after 4,096 unknown and PRIORITY_UPDATE frames"
+      (fx= (h3/h3-control-check (cat settings u2048 p2048 (h3/h3-encode-frame (h3/H3Goaway 4)))) 0))
+    (check "H3 control still rejects PRIORITY_UPDATE before SETTINGS with H3_MISSING_SETTINGS"
+      (fx= (h3/h3-control-check (cat prio settings)) 266))
+    ;; C2-L2: dynamic QPACK trailers (RIC > 0) decode via the active decoder
+    (check "QPACK dynamic trailer uses RIC > 0" (and (fx= (qp/qpackstreamres-err dec-res) 0) (fx> (qp/qpackencres-ric er2) 0)))
+    (check "Static-only parser rejects dynamic QPACK trailer" (null (h3/h3-parse-response dyn-ok-wire nil)))
+    (check "Dynamic QPACK parser accepts dynamic QPACK trailer"
+      (equal (body-of (h3/h3-parse-response-with dyn-ok-wire nil dyn-dec)) "dyn"))
+    (check "Dynamic QPACK parser still rejects pseudo-header in dynamic trailer"
+      (null (h3/h3-parse-response-with dyn-bad-wire nil dyn-dec)))
+    19))
 
 ;; ---------------------------------------------------------------------------
 ;; Live HTTP/3 over UDP loopback
@@ -660,5 +726,7 @@
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
          (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (run-gate-timeout-leak))))))
-    (print (cat "PASS h3_server_test: units=" (str (fx+ units (fx+ (test-small-data) (test-frame-budget)))) " live-requests=" (str reqs)))
+    (print (cat "PASS h3_server_test: units="
+                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (test-interim-ctl-dyn-trailers)))))
+                " live-requests=" (str reqs)))
     0))

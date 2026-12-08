@@ -64,9 +64,9 @@
 
   ;; Lane bookkeeping of one record: the record, the highest dequeued call-seq with its stored answer, the quiesce
   ;; set (writers sent SubRevoked or removed by a revoke, not yet acknowledged), a pending LsTombstone reply and
-  ;; deadline, and the tombstone order used by on-demand reclaim.
+  ;; deadline, the tombstone order used by on-demand reclaim and the registering session PID (probed for orphans).
   (struct LaneRec (rec ms/StreamLiveRecord) (cseq i64) (ans sym) (quiesce (list i64)) (tcs i64)
-    (treply (? (pid ms/StreamReply))) (tdl i64) (torder i64))
+    (treply (? (pid ms/StreamReply))) (tdl i64) (torder i64) (spid (? (pid ms/StreamReply))))
 
   ;; One lv: subscriber: uncredited queued frames and bytes, resync-sent and revoked-sent flags, writer PID, channel.
   (struct LiveSub (frames i64) (bytes i64) (resync bool) (revoked bool) (pid (pid ms/StreamSubEvent)) (channel str))
@@ -329,18 +329,33 @@
           (lane-reclaim ls (cdr ks) (car ks) (lanerec-torder lr))
           (lane-reclaim ls (cdr ks) best bo)))))
 
-  ;; LsRegister: insert an 'active record for lv:<mount>:<inst>:... unless the channel already has one or every
-  ;; one of the live-max-records slots holds an 'active or 'retiring record (the oldest 'tombstoned one is reclaimed).
-  (def- lane-register ((ls LaneSt) (cs i64) (ch str) (rec ms/StreamLiveRecord) (reply (pid ms/StreamReply))) -> LaneSt (!actors !try)
+  ;; True iff the session PID that registered lr has exited (a record registered without one is never orphaned).
+  (def- lane-orphan-p ((lr LaneRec)) -> bool !actors
+    (let ((p (lanerec-spid lr))) (if (null p) nil (not (__acr_rt_pid_alive p)))))
+
+  ;; Lane with every 'active record of ks whose registering session exited retired and settled: a session that died
+  ;; before (or instead of) its LsTombstone, or whose tombstone overtook its LsRegister, never pins a slot.
+  (def- lane-orphans ((ls LaneSt) (ks (list str))) -> LaneSt (!io !actors !try)
+    (if (null ks) ls
+      (let ((lr (active-rec ls (car ks))))
+        (lane-orphans (if (and (not (null lr)) (lane-orphan-p lr)) (lane-settle (lane-retire ls (car ks) lr) (car ks)) ls) (cdr ks)))))
+
+  ;; LsRegister: insert an 'active record for lv:<mount>:<inst>:..., owned by the registering PID reply, unless the
+  ;; ledger revokes its (uid, epoch, sid), the channel already has one, or every one of the live-max-records slots
+  ;; holds an 'active or 'retiring record after orphans are retired (the oldest 'tombstoned one is reclaimed).
+  (def- lane-register ((ls LaneSt) (cs i64) (ch str) (rec ms/StreamLiveRecord) (reply (pid ms/StreamReply))) -> LaneSt (!io !actors !try)
     (let* ((shape (and (lv-p ch) (mt/stream-channel-valid-p ch) (fx>= (ms/streamliverecord-active-seq rec) 0)
                        (fx> (len (ms/streamliverecord-inst rec)) 0) (fx>= (ms/streamliverecord-uid rec) 0)
-                       (string-eq-at ch 3 (cat (ms/streamliverecord-mount rec) ":" (ms/streamliverecord-inst rec) ":"))))
-           (ls1 (if (and shape (fx>= (len (lanest-recs ls)) (ms/streambrokeropts-live-max-records (lanest-o ls))))
-                  (lane-reclaim ls (map-keys (lanest-recs ls)) "" (lanest-torder ls)) ls))
+                       (string-eq-at ch 3 (cat (ms/streamliverecord-mount rec) ":" (ms/streamliverecord-inst rec) ":"))
+                       (not (lane-revoked-p (lanest-b ls) (ms/streamliverecord-uid rec) (ms/streamliverecord-auth-epoch rec)
+                              (ms/streamliverecord-sid rec)))))
+           (full (fx>= (len (lanest-recs ls)) (ms/streambrokeropts-live-max-records (lanest-o ls))))
+           (ls0 (if (and shape full) (lane-orphans ls (map-keys (lanest-recs ls))) ls))
+           (ls1 (if (and shape full) (lane-reclaim ls0 (map-keys (lanest-recs ls0)) "" (lanest-torder ls0)) ls0))
            (ok (and shape (not (has (lanest-recs ls1) ch))
                     (fx< (len (lanest-recs ls1)) (ms/streambrokeropts-live-max-records (lanest-o ls))))))
       (safe-tell reply (ms/LsRegisterAck cs ch ok))
-      (if ok (lr-put ls1 ch (make-lanerec (ms/streamliverecord-with-state rec 'active) cs 'ok nil 0 nil 0 0)) ls1)))
+      (if ok (lr-put ls1 ch (make-lanerec (ms/streamliverecord-with-state rec 'active) cs 'ok nil 0 nil 0 0 reply)) ls1)))
 
   ;; Lane with each subscriber of ids sent SubRevoked at most once (revoked-sent set only on success), removed from
   ;; fan-out and kept in its record's quiesce set until its StreamLiveRevokedAck, detach or death (or dropped at once
@@ -379,7 +394,7 @@
              (let ((was (eq (ms/streamliverecord-state rec) 'tombstoned)))
                (lr-put (if was ls1 (lanest-with-torder ls1 (fx+ (lanest-torder ls1) 1))) ch
                  (make-lanerec (ms/streamliverecord-with-state rec 'tombstoned) (lanerec-cseq lr) 'quiesced nil 0 nil 0
-                   (if was (lanerec-torder lr) (lanest-torder ls1))))))
+                   (if was (lanerec-torder lr) (lanest-torder ls1)) (lanerec-spid lr)))))
             (late
              (if (null rp) nil (safe-tell rp (ms/LsTombstoneAck (lanerec-tcs lr) ch (ms/streamliverecord-inst rec) 'timeout)))
              (lr-put ls1 ch (lanerec-with-treply (lanerec-with-ans lr 'timeout) nil)))
@@ -530,7 +545,7 @@
   (def- ops-on-p ((ops (list mt/StreamOp)) (ch str)) -> bool
     (cond ((null ops) t) ((equal (mt/streamop-channel (car ops)) ch) (ops-on-p (cdr ops) ch)) (t nil)))
 
-  ;; Shell clock estimate in Unix seconds: the latest now-u seen in a mint plus the monotonic time since.
+  ;; Shell clock estimate in Unix seconds: the latest now-u seen in a mint, attach or prune plus the monotonic time since.
   (def- lane-now-u ((ls LaneSt)) -> i64 !io
     (fx+ (lanest-now-u ls) (fx/ (fx- (net/acr-monotonic-ns) (lanest-now-u-ns ls)) 1000000000)))
 
@@ -579,10 +594,20 @@
            (m (ms/brokerst-led-sid b)))
       (if (fx= (len m) 0) ls (lanest-with-b ls (ms/brokerst-with-led-sid b (prune-sids (map-keys m) now-u m))))))
 
-  ;; The 1 s maintenance tick: expired grants and revoked sids purged, idle lv: state pruned,
-  ;; quiesce sets checked for dead writers, failed SubResync sends retried and the forward counts re-sent.
-  (def- lane-tick ((ls LaneSt)) -> LaneSt (!io !actors !try)
-    (let* ((now-u (lane-now-u ls))
+  ;; Lane whose shell clock is advanced to now-u (seen at monotonic now) when that is ahead of its estimate.
+  (def- lane-clock ((ls LaneSt) (now-u i64) (now i64)) -> LaneSt !io
+    (if (fx> now-u (lane-now-u ls)) (lanest-with-now-u-ns (lanest-with-now-u ls now-u) now) ls))
+
+  ;; A StreamPrune forwarded by the broker: the shell clock advanced, then expired revoked-sid rows pruned at once
+  ;; (so led-sid stays bounded even before any live mint has set the clock).
+  (def- lane-prune-at ((ls LaneSt) (now-u i64) (now i64)) -> LaneSt !io
+    (let ((ls1 (lane-clock ls now-u now))) (lane-prune-sids ls1 (lane-now-u ls1))))
+
+  ;; The 1 s maintenance tick: orphaned 'active records retired, expired grants and revoked sids purged, idle lv:
+  ;; state pruned, quiesce sets checked for dead writers, failed SubResync sends retried and the forward counts re-sent.
+  (def- lane-tick ((ls0 LaneSt)) -> LaneSt (!io !actors !try)
+    (let* ((ls (lane-orphans ls0 (map-keys (lanest-recs ls0))))
+           (now-u (lane-now-u ls))
            (ls1 (lane-prune-sids (lane-purge-grants ls now-u) now-u))
            (ls2 (lane-prune-loop (lane-prune-loop ls1 (map-keys (ms/brokerst-chans (lanest-b ls1)))) (map-keys (lanest-recs ls1))))
            (ls3 (lane-renotify (lane-settle-all ls2 (map-keys (lanest-recs ls2))) (map-keys (lanest-lsubs ls2)))))
@@ -599,10 +624,11 @@
     (let ((ls1 (if (null (lanest-waits ls)) ls (lane-waits ls (lanest-waits ls) nil))))
       (if (fx>= (net/acr-monotonic-ns) (lanest-tick-ns ls1)) (lane-tick ls1) ls1)))
 
-  ;; Lane answer to a forwarded lv: attach (RepAttachLive carries the lane PID the writer then talks to).
+  ;; Lane answer to a forwarded lv: attach (RepAttachLive carries the lane PID the writer then talks to); the shell
+  ;; clock first advances to the request's now-unix.
   (def- lane-on-attach ((ls LaneSt) (ref i64) (rq ms/StreamAttachReq) (p (pid ms/StreamSubEvent)) (reply (pid ms/StreamReply)))
-      -> LaneSt (!actors !try)
-    (let* ((r (lane-attach ls rq p)) ((me (pid ms/StreamCmd)) (self)))
+      -> LaneSt (!io !actors !try)
+    (let* ((r (lane-attach (lane-clock ls (ms/streamattachreq-now-unix rq) (net/acr-monotonic-ns)) rq p)) ((me (pid ms/StreamCmd)) (self)))
       (match (cdr r)
         ((res/Ok id) (safe-tell reply (ms/RepAttachLive ref (res/Ok id) me)))
         ((res/Err e) (safe-tell reply (ms/RepAttach ref (res/Err e)))))
@@ -631,8 +657,8 @@
               (safe-tell reply (if (null lr) (ms/LiveLaneAck ch -1 'gone) (ms/LiveLaneAck ch (lanerec-cseq lr) (lanerec-ans lr))))
               (lane-loop (lane-after ls1))))
            ((ms/StreamMintLive cs g tenant seq now-u dl reply)
-            (lane-loop (lane-after (lane-mint (if (fx> now-u (lane-now-u ls1)) (lanest-with-now-u-ns (lanest-with-now-u ls1 now-u) now) ls1)
-                                     cs g tenant seq now-u dl reply))))
+            (lane-loop (lane-after (lane-mint (lane-clock ls1 now-u now) cs g tenant seq now-u dl reply))))
+           ((ms/StreamPrune now-u) (lane-loop (lane-after (lane-prune-at ls1 now-u now))))
            ((ms/StreamPublishLive cs ch ops dl reply) (lane-loop (lane-after (lane-pub ls1 cs ch ops dl reply))))
            ((ms/StreamSweepLive cs ch w reply)
             (let* ((lr (active-rec ls1 ch)) (ls2 (if (null lr) ls1 (lane-reanchor ls1 ch lr w))))
@@ -785,7 +811,7 @@
   (def- ms-left ((deadline-ns i64)) -> i64 !io (max-i 0 (fx/ (fx- deadline-ns (net/acr-monotonic-ns)) 1000000)))
 
   ;; LsRegister ch rec as call cs: 'ok, 'refused (also when the lane cannot be sent to), or 'timeout (then probe
-  ;; with stream-live-probe).
+  ;; with stream-live-probe). The record is owned by the calling actor: once it exits, the lane retires the record.
   (def stream-live-register ((lane ms/StreamLiveLane) (cs i64) (ch str) (rec ms/StreamLiveRecord) (deadline-ns i64)) -> sym (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
