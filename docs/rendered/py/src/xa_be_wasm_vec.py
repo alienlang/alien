@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 18 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 19 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9,6 +9,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 class AlienError(RuntimeError): pass
 def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -275,4 +276,33 @@ def xa_be_wasm_sdot_fixture_cli():
         )
     )
     return 0
+
+# Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+# Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
+def xa_be_wasm_mem_plan(image_pages, wasi, mc):
+    raw_max = xa_be_wasm_o(mc, "max-pages")
+    max_pages = (raw_max if numberp(raw_max) else xa_be_wasm_max_pages())
+    _mchk = (
+        raise_err(("xa-be-wasm: invalid max-pages " + str(max_pages) + " (expected 1..65536)"))
+        if ((max_pages < 1) or (max_pages > 65536))
+        else True
+    )
+    imp_mem = al_bool((not (xa_be_wasm_o(mc, "import-memory") is None)))
+    _ichk = (
+        raise_err("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)")
+        if (al_truthy(imp_mem) and al_truthy(wasi))
+        else True
+    )
+    raw_min = xa_be_wasm_o(mc, "min-pages")
+    min_pages = (raw_min if numberp(raw_min) else (max_pages if (max_pages < 128) else 128))
+    _nchk = (
+        raise_err(("xa-be-wasm: min-pages (" + str(min_pages) + ") exceeds max-pages (" + str(max_pages) + ")"))
+        if ((min_pages < 1) or (min_pages > max_pages))
+        else True
+    )
+    init_pages = (image_pages if (image_pages > min_pages) else min_pages)
+    if (image_pages >= max_pages):
+        raise RuntimeError(("xa-be-wasm: static image (" + str(image_pages) + " pages) meets or exceeds wasm32 memory maximum (" + str(max_pages) + " pages)"))
+    else:
+        return [init_pages, max_pages, imp_mem]
 

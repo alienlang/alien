@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 141 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2056,9 +2056,19 @@ func xaObjCliParse(av any, opts any) any {
 	}
 }
 
-// Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
-// --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
-// five, minimal pages unless set).
+// Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
+func xaObjCliWasmPages(raw any, flag any) any {
+	n := func() any { if ((alLen(raw) == 0) || (alLen(raw) > 5) || (!(alEqual(stringFind(raw, ":", 0), -1)))) { return nil }; return xaParseUintUntil(alCat(raw, ":"), 0, alWrap((alLen(raw) + 1)), 58, 0, nil) }()
+	if ((n == nil) || (n < 1) || (n > 65536)) {
+		panic(alCat(flag, " expects a page count from 1 to 65536, got: ", raw))
+	} else {
+		return n
+	}
+}
+
+// Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+// --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+// and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 func xaObjCliWasmOpt(a any, rest any, opts any) any {
 	wo := func() any {
 		m := alGet(opts, "wasm")
@@ -2069,14 +2079,10 @@ func xaObjCliWasmOpt(a any, rest any, opts any) any {
 		}
 	}()
 	k := alSub(a, 7, alLen(a))
-	if alEqual(k, "min-pages") {
+	if (alEqual(k, "min-pages") || alEqual(k, "max-pages")) {
 		raw := func() any { if (rest == nil) { return "" }; return alHead(rest) }()
-		n := func() any { if ((alLen(raw) == 0) || (alLen(raw) > 4) || (!(alEqual(stringFind(raw, ":", 0), -1)))) { return nil }; return xaParseUintUntil(alCat(raw, ":"), 0, alWrap((alLen(raw) + 1)), 58, 0, nil) }()
-		if ((n == nil) || (n < 1) || (n > 4095)) {
-			panic(alCat("--wasm-min-pages expects a page count from 1 to 4095, got: ", raw))
-		} else {
-			return xaObjCliParse(alTail(rest), alPut(opts, "wasm", alPut(wo, "min-pages", n)))
-		}
+		n := xaObjCliWasmPages(raw, a)
+		return xaObjCliParse(alTail(rest), alPut(opts, "wasm", alPut(wo, k, n)))
 	} else if alEqual(k, "embedded") {
 		return xaObjCliParse(
 			rest,
@@ -2093,7 +2099,8 @@ func xaObjCliWasmOpt(a any, rest any, opts any) any {
 		alEqual(k, "no-simd") ||
 		alEqual(k, "no-tail-call") ||
 		alEqual(k, "compact") ||
-		alEqual(k, "strip")) {
+		alEqual(k, "strip") ||
+		alEqual(k, "import-memory")) {
 		return xaObjCliParse(rest, alPut(opts, "wasm", alPut(wo, k, true)))
 	} else {
 		panic(alCat("xa-compile-air-obj-cli: unknown option: ", a))
@@ -2159,6 +2166,27 @@ func xaCompileAirObjCli() any {
 	td0 := xaTgtLookup(alGet(opts, "target"))
 	wo := alGet(opts, "wasm")
 	_wchk := func() any { if ((wo == nil) || (pairp(td0) && alTruthy(xaTgtWasmP(td0)))) { return true }; return func() any { panic(alCat("Target error: --wasm-* flags require a wasm32 target, got ", alStr(alGet(opts, "target")))) }() }()
+	_ichk := func() any { if ((!(wo == nil)) && alTruthy(alGet(wo, "import-memory")) && alTruthy(xaTgtWasiP(td0))) { return func() any { panic("Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi") }() }; return true }()
+	_mchk := func() any {
+		if ((!(wo == nil)) && numberp(alGet(wo, "min-pages"))) {
+			mn := alGet(wo, "min-pages")
+			mx := func() any {
+				m := alGet(wo, "max-pages")
+				if numberp(m) {
+					return m
+				} else {
+					return xaBeWasmMaxPages()
+				}
+			}()
+			if (mn > mx) {
+				panic(alCat("--wasm-min-pages (", alStr(mn), ") exceeds --wasm-max-pages (", alStr(mx), ")"))
+			} else {
+				return true
+			}
+		} else {
+			return true
+		}
+	}()
 	td := func() any { if (wo == nil) { return td0 }; return xaAppendFast(td0, []any{wo}) }()
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")

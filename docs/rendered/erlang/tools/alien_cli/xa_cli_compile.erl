@@ -3412,21 +3412,25 @@ xac_validate_obj_outputs(Opts, Compiler) ->
         false -> case (al_truthy(xac_wasm_flags_p(Opts)) andalso
             (not (al_truthy(xac_wasm_target_p(Opts)) andalso (not (OutObj =:= nil orelse OutObj =:= []))))) of
             true -> "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>";
-            false -> case (not al_null(xac_soname_err(Opts))) of
-                true -> xac_soname_err(Opts);
-                false -> case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
-                    (not (Primary =:= nil orelse Primary =:= [])) andalso
-                    ((Hdr =:= Primary) orelse al_truthy(xac_output_alias_p(Hdr, Primary)))) of
-                    true -> "--emit-header path aliases the primary build output";
-                    false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
+            false -> case (al_truthy(maps:get("wasm-import-memory", Opts, nil)) andalso
+                (not (maps:get("target", Opts, nil) =:= "wasm32-unknown-unknown"))) of
+                true -> "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)";
+                false -> case (not al_null(xac_soname_err(Opts))) of
+                    true -> xac_soname_err(Opts);
+                    false -> case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
                         (not (Primary =:= nil orelse Primary =:= [])) andalso
-                        ((Mm =:= Primary) orelse al_truthy(xac_output_alias_p(Mm, Primary)))) of
-                        true -> "--emit-modulemap path aliases the primary build output";
+                        ((Hdr =:= Primary) orelse al_truthy(xac_output_alias_p(Hdr, Primary)))) of
+                        true -> "--emit-header path aliases the primary build output";
                         false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
-                            (not (Hdr =:= nil orelse Hdr =:= [])) andalso
-                            ((Mm =:= Hdr) orelse al_truthy(xac_output_alias_p(Mm, Hdr)))) of
-                            true -> "--emit-modulemap path aliases the --emit-header path";
-                            false -> nil
+                            (not (Primary =:= nil orelse Primary =:= [])) andalso
+                            ((Mm =:= Primary) orelse al_truthy(xac_output_alias_p(Mm, Primary)))) of
+                            true -> "--emit-modulemap path aliases the primary build output";
+                            false -> case ((not (Mm =:= nil orelse Mm =:= [])) andalso
+                                (not (Hdr =:= nil orelse Hdr =:= [])) andalso
+                                ((Mm =:= Hdr) orelse al_truthy(xac_output_alias_p(Mm, Hdr)))) of
+                                true -> "--emit-modulemap path aliases the --emit-header path";
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -3993,7 +3997,7 @@ xac_skip_str_bytes(S, Idx, N) ->
             end
     end.
 
-%% Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+%% Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
 %% --wasm-min-pages after it still overrides its page floor.
 % -spec xac_push_wasm_flags(xac_opts(), xac_strlist()) -> xac_strlist().
 xac_push_wasm_flags(Opts, Rev) ->
@@ -4003,7 +4007,9 @@ xac_push_wasm_flags(Opts, Rev) ->
     R3 = xac_push_opt_flag(R2, "--wasm-no-tail-call", maps:get("wasm-no-tail-call", Opts, nil)),
     R4 = xac_push_opt_flag(R3, "--wasm-compact", maps:get("wasm-compact", Opts, nil)),
     R5 = xac_push_opt_flag(R4, "--wasm-strip", maps:get("wasm-strip", Opts, nil)),
-    xac_push_opt_kv(R5, "--wasm-min-pages", maps:get("wasm-min-pages", Opts, nil)).
+    R6 = xac_push_opt_flag(R5, "--wasm-import-memory", maps:get("wasm-import-memory", Opts, nil)),
+    R7 = xac_push_opt_kv(R6, "--wasm-min-pages", maps:get("wasm-min-pages", Opts, nil)),
+    xac_push_opt_kv(R7, "--wasm-max-pages", maps:get("wasm-max-pages", Opts, nil)).
 
 %% Alien semantics helpers
 

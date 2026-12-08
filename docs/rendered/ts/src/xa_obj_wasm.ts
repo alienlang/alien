@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 155 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -455,6 +455,33 @@ export function xaObjWasmEncImports(is: unknown, acc: unknown): unknown {
   }
 }
 
+/** Validate non-shared linear memory limits (1 <= mn <= mx <= 65536). */
+export function xaObjWasmCheckMemLimits(mn: unknown, mx: unknown): unknown {
+  if (((!numberp(mn)) || (mn < 1n))) {
+    throw new Error(("xa-obj-wasm: invalid memory min pages " + al_str(mn)));
+  } else if (((!numberp(mx)) || (mx < mn) || (mx > 65536n))) {
+    throw new Error(("xa-obj-wasm: invalid memory max pages " + al_str(mx) + " (min " + al_str(mn) + ")"));
+  } else {
+    return true;
+  }
+}
+
+/** Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max). */
+export function xaObjWasmEncMemImport(mi: unknown, acc: unknown): unknown {
+  const md = nth(0n, mi);
+  const fl = nth(1n, mi);
+  const mn = nth(2n, mi);
+  const mx = nth(3n, mi);
+  if (((!stringp(md)) || (al_len(md) === 0n))) {
+    throw new Error("xa-obj-wasm: mem-import module must be a non-empty string");
+  } else if (((!stringp(fl)) || (al_len(fl) === 0n))) {
+    throw new Error("xa-obj-wasm: mem-import field must be a non-empty string");
+  } else {
+    xaObjWasmCheckMemLimits(mn, mx);
+    return xaObjWasmLimits(mn, mx, cons(2n, xaObjWasmName(fl, xaObjWasmName(md, acc))));
+  }
+}
+
 /** Encode the function section (type index per defined function). */
 export function xaObjWasmEncFuncsec(fs: unknown, acc: unknown): unknown {
   if ((fs === null)) {
@@ -622,15 +649,35 @@ export function xaObjWasmEmit(spec: unknown): unknown {
   const funcs = xaObjWasmSpecGet(spec, sym("funcs"));
   const table = xaObjWasmSpecGet(spec, sym("table"));
   const memory = xaObjWasmSpecGet(spec, sym("memory"));
+  const memImport = xaObjWasmSpecGet(spec, sym("mem-import"));
+  const _ = (
+    ((!(memory === null)) && (!(memImport === null)))
+      ? (() => { throw new Error("xa-obj-wasm: cannot both import and define linear memory"); })()
+      : true
+  );
+  const __2 = ((memory === null) ? true : xaObjWasmCheckMemLimits(nth(0n, memory), nth(1n, memory)));
+  const impCnt = al_wrap((xaObjWasmLen(imports) + ((memImport === null) ? 0n : 1n)));
+  const impBody = (
+    (impCnt === 0n)
+      ? null
+      : (() => {
+        const b0 = xaObjWasmEncImports(imports, xaObjWasmUleb(impCnt, null));
+        if ((memImport === null)) {
+          return b0;
+        } else {
+          return xaObjWasmEncMemImport(memImport, b0);
+        }
+      })()
+  );
   const tags = xaObjWasmSpecGet(spec, sym("tags"));
   const globals = xaObjWasmSpecGet(spec, sym("globals"));
   const exports = xaObjWasmSpecGet(spec, sym("exports"));
-  const _ = xaObjWasmCheckExports(exports, new Map());
+  const __3 = xaObjWasmCheckExports(exports, new Map());
   const start = xaObjWasmSpecGet(spec, sym("start"));
   const elems = xaObjWasmSpecGet(spec, sym("elems"));
   const datas = xaObjWasmSpecGet(spec, sym("datas"));
   const names = xaObjWasmSpecGet(spec, sym("names"));
-  const __2 = (
+  const __4 = (
     (xaObjWasmLen(names) > al_wrap((xaObjWasmLen(imports) + xaObjWasmLen(funcs))))
       ? (() => { throw new Error("wasm name section: function index out of range"); })()
       : true
@@ -638,7 +685,7 @@ export function xaObjWasmEmit(spec: unknown): unknown {
   const customs = xaObjWasmSpecGet(spec, sym("customs"));
   const a0 = xaObjWasmBs([0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n], null);
   const a1 = xaObjWasmSection(1n, xaObjWasmEncTypes(types, xaObjWasmUleb(xaObjWasmLen(types), null)), al_bool((!(types === null))), a0);
-  const a2 = xaObjWasmSection(2n, xaObjWasmEncImports(imports, xaObjWasmUleb(xaObjWasmLen(imports), null)), al_bool((!(imports === null))), a1);
+  const a2 = xaObjWasmSection(2n, impBody, al_bool((impCnt > 0n)), a1);
   const a3 = xaObjWasmSection(3n, xaObjWasmEncFuncsec(funcs, xaObjWasmUleb(xaObjWasmLen(funcs), null)), al_bool((!(funcs === null))), a2);
   const a4 = xaObjWasmSection(4n, ((table === null) ? null : xaObjWasmLimits(nth(0n, table), nth(1n, table), [112n, 1n])), al_bool((!(table === null))), a3);
   const a5 = xaObjWasmSection(5n, ((memory === null) ? null : xaObjWasmLimits(nth(0n, memory), nth(1n, memory), [1n])), al_bool((!(memory === null))), a4);
@@ -1763,12 +1810,114 @@ export function xaObjWasmPpCopySelftest(): unknown {
   ], null);
 }
 
+/** Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages). */
+export function xaObjWasmMemImportSelftest(): unknown {
+  const onlyMem = xaObjWasmEmit([cons(sym("mem-import"), ["env", "memory", 16n, 4096n])]);
+  const withFn = xaObjWasmEmit([
+    cons(sym("types"), [[null, null]]),
+    cons(sym("imports"), [["env", "p", 0n]]),
+    cons(sym("mem-import"), ["env", "memory", 64n, 32768n])
+  ]);
+  const bigDef = xaObjWasmEmit([cons(sym("memory"), [16n, 65536n])]);
+  return xaObjWasmPpCheck([
+    [
+      "mem-import-only",
+      onlyMem,
+      [
+        0n,
+        97n,
+        115n,
+        109n,
+        1n,
+        0n,
+        0n,
+        0n,
+        2n,
+        17n,
+        1n,
+        3n,
+        101n,
+        110n,
+        118n,
+        6n,
+        109n,
+        101n,
+        109n,
+        111n,
+        114n,
+        121n,
+        2n,
+        1n,
+        16n,
+        128n,
+        32n
+      ]
+    ],
+    [
+      "mem-import-with-fn",
+      withFn,
+      [
+        0n,
+        97n,
+        115n,
+        109n,
+        1n,
+        0n,
+        0n,
+        0n,
+        1n,
+        4n,
+        1n,
+        96n,
+        0n,
+        0n,
+        2n,
+        26n,
+        2n,
+        3n,
+        101n,
+        110n,
+        118n,
+        1n,
+        112n,
+        0n,
+        0n,
+        3n,
+        101n,
+        110n,
+        118n,
+        6n,
+        109n,
+        101n,
+        109n,
+        111n,
+        114n,
+        121n,
+        2n,
+        1n,
+        64n,
+        128n,
+        128n,
+        2n
+      ]
+    ],
+    [
+      "mem-def-65536",
+      bigDef,
+      [0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n, 5n, 6n, 1n, 1n, 16n, 128n, 128n, 4n]
+    ]
+  ], null);
+}
+
 /** CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes. */
 /** @caps !io */
 export function xaObjWasmPpSelftestCli(): unknown {
-  const bad = xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest());
+  const bad = xaAppendFast(
+    xaObjWasmPpSelftest(),
+    xaAppendFast(xaObjWasmPpCopySelftest(), xaObjWasmMemImportSelftest())
+  );
   if ((bad === null)) {
-    print("[PASS] wasm body post-pass self-test (35 cases)");
+    print("[PASS] wasm body post-pass self-test (38 cases)");
     return 0n;
   } else {
     throw new Error(("wasm body post-pass self-test failed: " + formatSexp(bad)));

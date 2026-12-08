@@ -3092,6 +3092,9 @@ func xacValidateObjOutputs(opts XacOpts, compiler string) any {
 		return e6
 	} else if (alTruthy(xacWasmFlagsP(opts)) && (!(alTruthy(xacWasmTargetP(opts)) && (!(outObj == nil))))) {
 		return "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>"
+	} else if (alTruthy(alGet(opts, "wasm-import-memory")) &&
+		(!(alEqual(alGet(opts, "target"), "wasm32-unknown-unknown")))) {
+		return "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)"
 	} else if (!(xacSonameErr(opts) == nil)) {
 		return xacSonameErr(opts)
 	} else if ((!(hdr == nil)) &&
@@ -3653,7 +3656,7 @@ func xacSkipStrBytes(s string, idx int64, n int64) int64 {
 	}
 }
 
-// Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+// Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
 // --wasm-min-pages after it still overrides its page floor.
 func xacPushWasmFlags(opts XacOpts, rev XacStrlist) XacStrlist {
 	r0 := xacPushOptFlag(rev, "--wasm-embedded", alGet(opts, "wasm-embedded"))
@@ -3662,6 +3665,8 @@ func xacPushWasmFlags(opts XacOpts, rev XacStrlist) XacStrlist {
 	r3 := xacPushOptFlag(r2, "--wasm-no-tail-call", alGet(opts, "wasm-no-tail-call"))
 	r4 := xacPushOptFlag(r3, "--wasm-compact", alGet(opts, "wasm-compact"))
 	r5 := xacPushOptFlag(r4, "--wasm-strip", alGet(opts, "wasm-strip"))
-	return xacPushOptKv(r5, "--wasm-min-pages", alGet(opts, "wasm-min-pages"))
+	r6 := xacPushOptFlag(r5, "--wasm-import-memory", alGet(opts, "wasm-import-memory"))
+	r7 := xacPushOptKv(r6, "--wasm-min-pages", alGet(opts, "wasm-min-pages"))
+	return xacPushOptKv(r7, "--wasm-max-pages", alGet(opts, "wasm-max-pages"))
 }
 

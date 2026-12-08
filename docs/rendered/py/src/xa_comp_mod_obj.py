@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 141 fns, 0 structs | 14 effectful]
+# [Alien pure view (python) | 142 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1524,30 +1524,36 @@ def xa_obj_cli_parse(av, opts):
         else:
             return xa_dwarf_obj_cli_opt(a, rest, opts)
 
-# Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
-# --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
-# five, minimal pages unless set).
+# Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
+def xa_obj_cli_wasm_pages(raw, flag):
+    n = (
+        None
+        if (al_num_eq(al_len(raw), 0) or (al_len(raw) > 5) or (not al_equal(string_find(raw, ":", 0), -1)))
+        else xa_parse_uint_until((raw + ":"), 0, al_wrap((al_len(raw) + 1)), 58, 0, None)
+    )
+    if ((n is None) or (n < 1) or (n > 65536)):
+        raise RuntimeError((flag + " expects a page count from 1 to 65536, got: " + raw))
+    else:
+        return n
+
+# Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+# --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+# and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 def xa_obj_cli_wasm_opt(a, rest, opts):
     wo = (lambda m: ({} if (m is None) else m))(opts.get("wasm"))
     k = al_sub(a, 7, al_len(a))
-    if al_equal(k, "min-pages"):
+    if (al_equal(k, "min-pages") or al_equal(k, "max-pages")):
         raw = ("" if (rest is None) else head(rest))
-        n = (
-            None
-            if (al_num_eq(al_len(raw), 0) or (al_len(raw) > 4) or (not al_equal(string_find(raw, ":", 0), -1)))
-            else xa_parse_uint_until((raw + ":"), 0, al_wrap((al_len(raw) + 1)), 58, 0, None)
-        )
-        if ((n is None) or (n < 1) or (n > 4095)):
-            raise RuntimeError(("--wasm-min-pages expects a page count from 1 to 4095, got: " + raw))
-        else:
-            return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "min-pages", n)))
+        n = xa_obj_cli_wasm_pages(raw, a)
+        return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, k, n)))
     elif al_equal(k, "embedded"):
         return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "no-tail-call", True), "compact", True), "strip", True)))
     elif (al_equal(k, "no-eh") or
         al_equal(k, "no-simd") or
         al_equal(k, "no-tail-call") or
         al_equal(k, "compact") or
-        al_equal(k, "strip")):
+        al_equal(k, "strip") or
+        al_equal(k, "import-memory")):
         return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(wo, k, True)))
     else:
         raise RuntimeError(("xa-compile-air-obj-cli: unknown option: " + a))
@@ -1597,6 +1603,23 @@ def xa_compile_air_obj_cli():
         True
         if ((wo is None) or (pairp(td0) and al_truthy(xa_tgt_wasm_p(td0))))
         else raise_err(("Target error: --wasm-* flags require a wasm32 target, got " + str(opts.get("target"))))
+    )
+    _ichk = (
+        raise_err("Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi")
+        if ((not (wo is None)) and al_truthy(wo.get("import-memory")) and al_truthy(xa_tgt_wasi_p(td0)))
+        else True
+    )
+    _mchk = (
+        (
+            lambda mn, mx:
+                (
+                    raise_err(("--wasm-min-pages (" + str(mn) + ") exceeds --wasm-max-pages (" + str(mx) + ")"))
+                    if (mn > mx)
+                    else True
+                )
+        )(wo.get("min-pages"), (lambda m: (m if numberp(m) else xa_be_wasm_max_pages()))(wo.get("max-pages")))
+        if ((not (wo is None)) and numberp(wo.get("min-pages")))
+        else True
     )
     td = (td0 if (wo is None) else xa_append_fast(td0, [wo]))
     lib_p = al_bool((not (opts.get("lib") is None)))

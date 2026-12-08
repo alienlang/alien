@@ -77,7 +77,7 @@ pub fn xa_be_wasm_ffi_size(mc: Val) -> Val {
     }
 }
 
-/// Maximum linear memory pages (256 MiB ceiling).
+/// Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 pub fn xa_be_wasm_max_pages() -> Val {
     4096
 }
@@ -2574,8 +2574,9 @@ pub fn xa_be_wasm_thunk_ret(rvt: Val, acc: Val) -> Val {
     }
 }
 
-/// The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-/// instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+/// The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+/// instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+/// Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 /// Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 pub fn xa_be_wasm_rt_ffi_routines() -> Val {
     vec![
@@ -3291,7 +3292,7 @@ pub fn xa_be_wasm_ffi_pvts(ps: Val, acc: Val) -> Val {
 }
 
 /// Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-/// ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+/// ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 pub fn xa_be_wasm_o(mc: Val, k: Val) -> Val {
     let o = mc.get("wo");
     if o.is_none() {
@@ -4188,15 +4189,10 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let imp_r = xa_be_wasm_import_types(imports, mc5, None);
     let mc6 = tail(imp_r);
     let image_pages = al_div(mmap_base, 65536);
-    let min_pages = {
-        let n = xa_be_wasm_o(mc6, "min-pages");
-        if numberp(n) {
-            n
-        } else {
-            128
-        }
-    };
-    let init_pages = (if (image_pages > min_pages) { image_pages } else { min_pages });
+    let mplan = xa_be_wasm_mem_plan(image_pages, wasi, mc6);
+    let init_pages = nth(0, mplan);
+    let max_pages = nth(1, mplan);
+    let imp_mem = nth(2, mplan);
     let nthunk = mc6.get("nthunk");
     let gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None);
     let exports0 = cons(vec!["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None));
@@ -4214,7 +4210,11 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         cons(sym("imports"), nth(1, types)),
         cons(sym("funcs"), nth(2, types)),
         cons(sym("table"), vec![al_wrap((nthunk + 1)), al_wrap((nthunk + 1))]),
-        cons(sym("memory"), vec![init_pages, xa_be_wasm_max_pages()]),
+        cons(sym("memory"), (if al_truthy(&(imp_mem)) { None } else { vec![init_pages, max_pages] })),
+        cons(
+            sym("mem-import"),
+            (if al_truthy(&(imp_mem)) { vec!["env", "memory", init_pages, max_pages] } else { None })
+        ),
         cons(
             sym("tags"),
             if al_truthy(&(xa_be_wasm_o(mc6, "no-eh"))) {
@@ -4240,11 +4240,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             }
         )
     ];
-    if (init_pages >= xa_be_wasm_max_pages()) {
-        panic!("{}", "xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling");
-    } else {
-        xa_obj_wasm_emit(spec)
-    }
+    xa_obj_wasm_emit(spec)
 }
 
 /// Encoder import entries with interned type indices.

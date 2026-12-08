@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 18 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 19 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -53,6 +53,32 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -346,5 +372,32 @@ func xaBeWasmSdotFixtureCli() any {
 		func() any { if alTruthy(nth(2, args)) { return xaBeWasmFpxFixtureBytes(src) }; return xaBeWasmSdotFixtureBytes(src) }(),
 	)
 	return 0
+}
+
+// Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+// Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
+func xaBeWasmMemPlan(imagePages any, wasi any, mc any) any {
+	rawMax := xaBeWasmO(mc, "max-pages")
+	maxPages := func() any { if numberp(rawMax) { return rawMax }; return xaBeWasmMaxPages() }()
+	_mchk := func() any { if ((maxPages < 1) || (maxPages > 65536)) { return func() any { panic(alCat("xa-be-wasm: invalid max-pages ", alStr(maxPages), " (expected 1..65536)")) }() }; return true }()
+	impMem := (!(xaBeWasmO(mc, "import-memory") == nil))
+	_ichk := func() any { if (alTruthy(impMem) && alTruthy(wasi)) { return func() any { panic("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)") }() }; return true }()
+	rawMin := xaBeWasmO(mc, "min-pages")
+	minPages := func() any {
+		if numberp(rawMin) {
+			return rawMin
+		} else if (maxPages < 128) {
+			return maxPages
+		} else {
+			return 128
+		}
+	}()
+	_nchk := func() any { if ((minPages < 1) || (minPages > maxPages)) { return func() any { panic(alCat("xa-be-wasm: min-pages (", alStr(minPages), ") exceeds max-pages (", alStr(maxPages), ")")) }() }; return true }()
+	initPages := func() any { if (imagePages > minPages) { return imagePages }; return minPages }()
+	if (imagePages >= maxPages) {
+		panic(alCat("xa-be-wasm: static image (", alStr(imagePages), " pages) meets or exceeds wasm32 memory maximum (", alStr(maxPages), " pages)"))
+	} else {
+		return []any{initPages, maxPages, impMem}
+	}
 }
 

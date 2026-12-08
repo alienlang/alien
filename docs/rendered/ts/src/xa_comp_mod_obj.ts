@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 141 fns, 0 structs | 14 effectful]
+// [Alien pure view (ts) | 142 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1708,10 +1708,24 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
   }
 }
 
+/** Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value. */
+export function xaObjCliWasmPages(raw: unknown, flag: unknown): unknown {
+  const n = (
+    ((al_len(raw) === 0n) || (al_len(raw) > 5n) || (!(al_equal(stringFind(raw, ":", 0n), -1n))))
+      ? null
+      : xaParseUintUntil((raw + ":"), 0n, al_wrap((al_len(raw) + 1n)), 58n, 0n, null)
+  );
+  if (((n === null) || (n < 1n) || (n > 65536n))) {
+    throw new Error((flag + " expects a page count from 1 to 65536, got: " + raw));
+  } else {
+    return n;
+  }
+}
+
 /**
- * Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
- * --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
- * five, minimal pages unless set).
+ * Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+ * --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+ * and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
  */
 export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unknown {
   const wo = (() => {
@@ -1723,18 +1737,10 @@ export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unkno
     }
   })();
   const k = al_sub(a, 7n, al_len(a));
-  if (al_equal(k, "min-pages")) {
+  if ((al_equal(k, "min-pages") || al_equal(k, "max-pages"))) {
     const raw = ((rest === null) ? "" : head(rest));
-    const n = (
-      ((al_len(raw) === 0n) || (al_len(raw) > 4n) || (!(al_equal(stringFind(raw, ":", 0n), -1n))))
-        ? null
-        : xaParseUintUntil((raw + ":"), 0n, al_wrap((al_len(raw) + 1n)), 58n, 0n, null)
-    );
-    if (((n === null) || (n < 1n) || (n > 4095n))) {
-      throw new Error(("--wasm-min-pages expects a page count from 1 to 4095, got: " + raw));
-    } else {
-      return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, "min-pages", n)));
-    }
+    const n = xaObjCliWasmPages(raw, a);
+    return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, k, n)));
   } else if (al_equal(k, "embedded")) {
     return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
       const n = (wo.get("min-pages") ?? null);
@@ -1748,7 +1754,8 @@ export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unkno
     al_equal(k, "no-simd") ||
     al_equal(k, "no-tail-call") ||
     al_equal(k, "compact") ||
-    al_equal(k, "strip"))) {
+    al_equal(k, "strip") ||
+    al_equal(k, "import-memory"))) {
     return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(wo, k, true)));
   } else {
     throw new Error(("xa-compile-air-obj-cli: unknown option: " + a));
@@ -1807,6 +1814,31 @@ export function xaCompileAirObjCli(): unknown {
     ((wo === null) || (pairp(td0) && al_truthy(xaTgtWasmP(td0))))
       ? true
       : (() => { throw new Error(("Target error: --wasm-* flags require a wasm32 target, got " + al_str((opts.get("target") ?? null)))); })()
+  );
+  const _ichk = (
+    ((!(wo === null)) && al_truthy((wo.get("import-memory") ?? null)) && al_truthy(xaTgtWasiP(td0)))
+      ? (() => { throw new Error("Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi"); })()
+      : true
+  );
+  const _mchk = (
+    ((!(wo === null)) && numberp((wo.get("min-pages") ?? null)))
+      ? (() => {
+        const mn = (wo.get("min-pages") ?? null);
+        const mx = (() => {
+          const m = (wo.get("max-pages") ?? null);
+          if (numberp(m)) {
+            return m;
+          } else {
+            return xaBeWasmMaxPages();
+          }
+        })();
+        if ((mn > mx)) {
+          throw new Error(("--wasm-min-pages (" + al_str(mn) + ") exceeds --wasm-max-pages (" + al_str(mx) + ")"));
+        } else {
+          return true;
+        }
+      })()
+      : true
   );
   const td = ((wo === null) ? td0 : xaAppendFast(td0, [wo]));
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
