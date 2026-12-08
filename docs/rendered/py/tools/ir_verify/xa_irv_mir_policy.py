@@ -2152,9 +2152,10 @@ def xav_amir_clob_slots_p(rslots: XaiRslotsMap, slot: int, hi: int) -> bool:
 def xav_amir_clob_range_p(rslots: XaiRslotsMap, roff: int, w: int) -> bool:
     return xav_amir_clob_slots_p(rslots, (roff & -8), al_wrap((roff + w)))
 
-# While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
-# reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
-# or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+# While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
+# may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
+# vector load, wider SIMD, atomic, SIB, `pop` or `rep movs` access, or a load through a frame address of unknown offset,
+# could rebuild the dead value unmarked.
 def xav_amir_clob_slot_err(ins: list[Any], mkind: int, base: int, disp: int, width: int, rsp: int, framed: bool, fpm: XaiFpMap, rslots: XaiRslotsMap) -> str:
     op = head(ins)
     if (not al_truthy(framed)):
@@ -2186,7 +2187,7 @@ def xav_amir_clob_slot_err(ins: list[Any], mkind: int, base: int, disp: int, wid
             roff = al_wrap((al_wrap((be + disp)) + 8))
             if (not al_truthy(xav_amir_clob_range_p(rslots, roff, width))):
                 return ""
-            elif ((al_num_eq(op, 2) or al_num_eq(op, 3) or al_num_eq(op, 142)) and
+            elif ((al_num_eq(op, 2) or al_num_eq(op, 3) or al_num_eq(op, 142) or al_num_eq(op, 96)) and
                 al_num_eq(width, 8) and
                 al_num_eq((roff & 7), 0)):
                 return ""

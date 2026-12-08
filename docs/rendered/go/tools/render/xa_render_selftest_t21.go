@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 13 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 14 fns, 0 structs | 7 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -389,6 +389,77 @@ func xarT21bChkSymCmt(td any) bool {
 	return (alTruthy(txtOk) && alTruthy(jsOk) && alTruthy(gfOk) && alTruthy(cppOk) && alTruthy(rsOk))
 }
 
+// Verify record-field key comments containing overlapping `/*`/`*/` (such as `:p/*/q`, `:/*/*/`, `:/**/*/`, `:*/*`)
+// use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
+// local
+// !caps: (!io !fs !exec)
+func xarT21bChkRecCmt(td any) bool {
+	src := alCat("(def rec-cmt ((r (record (|:p/*/q| i64) (|:/*/*/| i64) (|:/**/*/| i64) (|:*/*| i64)))) -> i64 10)\n", "(def run-bor () -> i64 10)\n")
+	forms := alTail(xarParseLisp(src))
+	rs := xarStMRs(src, forms, "rust", nil)
+	goS := xarStMRs(src, forms, "go", nil)
+	cpp := xarStMRs(src, forms, "cpp", nil)
+	sw := xarStMRs(src, forms, "swift", nil)
+	kt := xarStMRs(src, forms, "kotlin", nil)
+	unitOk := (alEqual(xarCppSanitizeComment(":p/*/q", true), ":p/ * /q") &&
+		alEqual(xarCppSanitizeComment(":/*/*/", true), ":/ * / * /") &&
+		alEqual(xarCppSanitizeComment(":/**/*/", true), ":/ ** / * /") &&
+		alEqual(xarCppSanitizeComment(":*/*", true), ":* / *"))
+	txtOk := alAnd(
+		unitOk,
+		func() any {
+			return alAnd(
+				xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64"),
+				func() any {
+					return alAnd(
+						xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64"),
+						func() any {
+							return alAnd(
+								xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t"),
+								func() any {
+									return alAnd(
+										xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64"),
+										func() any {
+											return alAnd(
+												xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long"),
+												func() any {
+													return ((!(alTruthy(xarStrContainsP(rs, ":p/ */q")))) &&
+														(!(alTruthy(xarStrContainsP(goS, ":p/ */q")))) &&
+														(!(alTruthy(xarStrContainsP(cpp, ":p/ */q")))) &&
+														(!(alTruthy(xarStrContainsP(sw, ":p/ */q")))) &&
+														(!(alTruthy(xarStrContainsP(kt, ":p/ */q")))))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	fGo := xarPathJoin(td, "t21b_reccmt.go")
+	_wg := writeFile(fGo, goS)
+	gfOk := func() any {
+		ok, _ := xarValidateGo(fGo)
+		return ok
+	}()
+	_ug := xarSafeUnlink(fGo)
+	cppOk := xarT21bRunCpp(td, cpp, "10")
+	rsPre := "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n"
+	rsOk := xarT18StRunRust(
+		td,
+		"t21b_reccmt",
+		rsPre,
+		rs,
+		"fn main() { println!(\"{}\", run_bor()); }\n",
+		"10",
+	)
+	return (alTruthy(txtOk) && alTruthy(gfOk) && alTruthy(cppOk) && alTruthy(rsOk))
+}
+
 // Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 // local
 // !caps: (!io !fs !exec)
@@ -557,13 +628,19 @@ func xarStT18cBorrows(td any) bool {
 	)
 	nestOk := xarT21bChkCppNested(td)
 	scmtOk := xarT21bChkSymCmt(td)
+	rcmtOk := xarT21bChkRecCmt(td)
 	ok := alAnd(
 		pOk,
 		func() any {
 			return alAnd(
 				sOk,
 				func() any {
-					return alAnd(tcOk, func() any { return alAnd(nestOk, func() any { return scmtOk }) })
+					return alAnd(
+						tcOk,
+						func() any {
+							return alAnd(nestOk, func() any { return alAnd(scmtOk, func() any { return rcmtOk }) })
+						},
+					)
 				},
 			)
 		},
@@ -571,7 +648,7 @@ func xarStT18cBorrows(td any) bool {
 	return xarStReport(
 		"t21b-borrow-views (9 views + compact + live toolchains)",
 		ok,
-		func() any { if alTruthy(ok) { return "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt sanitize, and live toolchains OK" }; return alCat("primary=", alStr(pOk), " secondary=", alStr(sOk), " toolchains=", alStr(tcOk), " cpp-nested=", alStr(nestOk), " sym-cmt=", alStr(scmtOk)) }(),
+		func() any { if alTruthy(ok) { return "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt/rec-cmt sanitize, and live toolchains OK" }; return alCat("primary=", alStr(pOk), " secondary=", alStr(sOk), " toolchains=", alStr(tcOk), " cpp-nested=", alStr(nestOk), " sym-cmt=", alStr(scmtOk), " rec-cmt=", alStr(rcmtOk)) }(),
 	)
 }
 

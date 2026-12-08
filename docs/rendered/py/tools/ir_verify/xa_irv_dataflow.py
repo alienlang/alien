@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 92 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 93 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1965,6 +1965,12 @@ def xav_zero_guard_shape(imap: XaiInstVec, s: int, i0: int) -> tuple[int, str, b
         al_truthy(xav_i32_ok_p(nth(2, ins1))) and
         al_num_eq((nth(2, ins1) & 7), 0)):
         return (nth(1, ins1), cc0, True)
+    elif (al_num_eq(op1, 31) and
+        numberp(nth(1, ins1)) and
+        numberp(nth(2, ins1)) and
+        (not f64p(nth(2, ins1))) and
+        al_truthy(xav_i32_ok_p(nth(2, ins1)))):
+        return (nth(1, ins1), cc0, None)
     elif (al_num_eq(op1, 141) and numberp(nth(1, ins1)) and (al_wrap((i0 - 2)) >= s)):
         ins2 = al_at(imap, al_wrap((i0 - 2)))
         r = nth(1, ins1)
@@ -2010,4 +2016,38 @@ def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fal
                 vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, {}), 16)
                 v1 = al_map_get_or(vids, r, r)
                 return (z_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
+
+# Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+# comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+def xav_nonnil_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int) -> tuple[int, int]:
+    i0 = al_wrap((e - 1))
+    if ((i0 < al_wrap((s + 1))) or
+        (not (al_num_eq(head(al_at(imap, i0)), 5) or al_num_eq(head(al_at(imap, i0)), 6)))):
+        return (-1, -1)
+    else:
+        ins0 = al_at(imap, i0)
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
+        cc = nth(1, ins0)
+        tgt = nth(2, ins0)
+        r = (
+            nth(1, ins1)
+            if (al_num_eq(head(ins1), 10) and
+                numberp(nth(1, ins1)) and
+                numberp(nth(2, ins1)) and
+                (not f64p(nth(2, ins1))) and
+                al_truthy(xav_i32_ok_p(nth(2, ins1))))
+            else -1
+        )
+        if ((r < 0) or (r >= 16)):
+            return (-1, -1)
+        else:
+            imm = nth(2, ins1)
+            tk = xav_lbl_key(tgt)
+            t_blk = (l2b.get(tk) if ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))) else -1)
+            f_blk = (fall_blk if (al_truthy(xav_trap_label_p(tgt)) or (t_blk >= 0)) else -1)
+            nn_blk = ((f_blk if al_num_eq(imm, 7) else t_blk) if al_equal(cc, "e") else ((t_blk if al_num_eq(imm, 7) else f_blk) if al_equal(cc, "ne") else ((f_blk if (imm > 7) else t_blk) if al_equal(cc, "l") else ((f_blk if (imm >= 7) else t_blk) if al_equal(cc, "le") else ((t_blk if (imm >= 7) else f_blk) if al_equal(cc, "g") else ((t_blk if (imm > 7) else f_blk) if al_equal(cc, "ge") else -1))))))
+            if (nn_blk < 0):
+                return (-1, -1)
+            else:
+                return (nn_blk, r)
 
