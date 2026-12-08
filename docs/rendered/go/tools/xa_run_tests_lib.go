@@ -289,9 +289,9 @@ func xrtFmtCheckBenchFiles() []string {
 	}
 }
 
-// Test sources and existing check descriptors formatter manifest, part 1.
+// Test source formatter manifest, part 1 (plain repository-relative paths only).
 // local
-func xrtFmtCheckTestFilesA() []any {
+func xrtFmtCheckTestFilesA() []string {
 	return []any{
 		"tests/turbo_cycle_test.aln",
 		"tests/turbo_cycle_edge_test.aln",
@@ -401,14 +401,9 @@ func xrtFmtCheckTestFilesA() []any {
 		"tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
 		"tests/compiler/p13_simd_lane_emul_test.aln",
 		"tests/compiler/x64_sib_vec_test.aln",
-		[]any{"p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil},
-		[]any{"p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil},
-		[]any{
-			"p12-compile-speed-inliner",
-			"tests/compiler/p12_compile_speed_inliner_test.aln",
-			"run",
-			nil,
-		},
+		"tests/compiler/p12_typefacts_debug_compat_test.aln",
+		"tests/compiler/p12_scalar_fp_los_test.aln",
+		"tests/compiler/p12_compile_speed_inliner_test.aln",
 		"tests/multi_target/p10_a64_codegen_w2_test.aln",
 		"tests/multi_target/p10_mt_apple_android_ml_test.aln",
 		"tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -529,9 +524,9 @@ func xrtFmtCheckTestFilesA() []any {
 	}
 }
 
-// Test sources and existing check descriptors formatter manifest, part 2.
+// Test source formatter manifest, part 2 (plain repository-relative paths only).
 // local
-func xrtFmtCheckTestFilesB() []any {
+func xrtFmtCheckTestFilesB() []string {
 	return []any{
 		"tests/datetime_test.aln",
 		"tests/datetime_cron_time.aln",
@@ -794,9 +789,9 @@ func xrtFmtCheckTestFilesB() []any {
 	}
 }
 
-// Test sources and existing check descriptors formatter manifest, part 3.
+// Test source formatter manifest, part 3 (plain repository-relative paths only).
 // local
-func xrtFmtCheckTestFilesC() []any {
+func xrtFmtCheckTestFilesC() []string {
 	return []any{
 		"tests/html5_test.aln",
 		"tests/html5_hostile_test.aln",
@@ -826,8 +821,8 @@ func xrtFmtCheckTestFilesC() []any {
 	}
 }
 
-// Formatter manifest for test sources and existing check descriptors, in the runner's original order.
-func xrtFmtCheckTestFiles() []any {
+// Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
+func xrtFmtCheckTestFiles() []string {
 	return append(xrtFmtCheckTestFilesA(), append(xrtFmtCheckTestFilesB(), xrtFmtCheckTestFilesC()))
 }
 
@@ -889,6 +884,9 @@ func xrtWave1LibJobsA() []XrtLibJobSpec {
 		pkgJob("lib-git-test", []any{"git"}),
 		pkgJob("lib-flatbuffers-test", []any{"flatbuffers"}),
 		pkgJob("lib-cheb-test", []any{"cheb"}),
+		pkgJob("lib-nurbs-test", []any{"nurbs"}),
+		pkgJob("lib-optics-ray-test", []any{"optics_ray"}),
+		pkgJob("lib-vector-test", []any{"vector"}),
 	}
 }
 

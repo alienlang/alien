@@ -1264,9 +1264,10 @@
         (xrt-aln-script repo-root "bench/verify/run_verify.aln" (list "--summary-selftest"))))))
 
 ;; Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
-(def xrt-run-verify-cmd ((repo-root str) (need-cd bool) (script-path str) (extra-args xrt-str-list)) -> xrt-cmd-res (!fs-ro !exec)
+;; extra-env pairs are appended after PATH, e.g. UPDATE_BENCH_DOCS=0 so gate runs never rewrite tracked results or docs.
+(def xrt-run-verify-cmd ((repo-root str) (need-cd bool) (script-path str) (extra-args xrt-str-list) extra-env) -> xrt-cmd-res (!fs-ro !exec)
   (let ((aln-abs (sh/path-join repo-root "bench/verify/run_verify.aln"))
-        (envp (list (cons "PATH" script-path))))
+        (envp (cons (cons "PATH" script-path) extra-env)))
     (if (not (sh/file-p aln-abs))
       (vec 1 "" "[FAIL] bench/verify/run_verify.aln: file not found\n")
       (xrt-exec-in-repo repo-root need-cd envp
@@ -1458,7 +1459,7 @@
                 ((eq kind 'verify-selftest)
                  (xrt-verify-summary-selftest (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'verify-cmd)
-                 (xrt-run-verify-cmd (at pay 0) (at pay 1) (at pay 2) (at pay 3)))
+                 (xrt-run-verify-cmd (at pay 0) (at pay 1) (at pay 2) (at pay 3) (at pay 4)))
                 ((eq kind 'tcp-check)
                  (xrt-tcp-check (at pay 0) (at pay 1) (at pay 2) (at pay 3) (at pay 4)))
                 ((eq kind 'ex-remote-jit)
@@ -1663,6 +1664,9 @@
       (equal label "alien-opt --self-test")
       (equal label "alien-render --self-test")
       (equal label "alien-verify --self-test")
+      (equal label "run_sanitizers_test")
+      (equal label "fuzz_opt_parity (bounded)")
+      (equal label "p12-typefacts")
       (equal label "example: remote_jit_tcp.aln")
       (equal label "example: macros_demo.aln")
       (equal label "example: tcp_actors.aln")))
@@ -1736,18 +1740,26 @@
       nil
       (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
 
-;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). The
+;; stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
 (def xrt-fmt-check-files (repo-root) !fs-ro
   (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
          (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
          (tool-shard-fs (xrt-tool-shard-files repo-root))
+         (tool-main-fs (list "tools/cli/xa_compiler_main.aln" "tools/mvc/alien_mvc.aln" "tools/ml/alien_serve.aln"
+                             "tools/os_lean_extract.aln"))
          (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
          (ml-fs (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil))
+         (pillar-fs (append (xrt-list-matching-files repo-root "lib/db" "" ".aln" nil)
+                            (xrt-list-matching-files repo-root "lib/mvc" "" ".aln" nil)
+                            (xrt-list-matching-files repo-root "lib/web" "" ".aln" nil)
+                            (xrt-list-matching-files repo-root "lib/browser" "" ".aln" nil)
+                            (xrt-list-matching-files repo-root "lib/touch" "" ".aln" nil)))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (exp-manifest/xrt-fmt-check-test-files)))
-    (append src-fs tool-fs tool-shard-fs lib-fs ml-fs ex-fs bench-fs script-fs test-fs)))
+    (append src-fs tool-fs tool-shard-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
 
 ;; Turn pure library rows into ordinary runner command jobs, keeping submission order.
 (def- xrt-lib-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) (acc (list xrt-job))) -> (list xrt-job)
@@ -1841,6 +1853,12 @@
       (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/p13_simd_lane_emul_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-sib-vec" ""
       (vec repo need-cd "x64sibvec" (xrt-aln-script repo "tests/compiler/x64_sib_vec_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-typefacts" ""
+      (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""
+      (vec repo need-cd "p12sfl" (xrt-aln-script repo "tests/compiler/p12_scalar_fp_los_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-compile-speed-inliner" ""
+      (vec repo need-cd "p12csi" (xrt-aln-script repo "tests/compiler/p12_compile_speed_inliner_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "mt6-licm-remat" ""
       (vec repo need-cd "mt6lr" (xrt-aln-script repo "tests/compiler/mt6_licm_remat_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p8-struct-inline" ""
@@ -1862,7 +1880,8 @@
     (xrt-mk-job 'temp-cmd "r16-bce-window-airl" ""
       (vec repo need-cd "r16bw" (xrt-aln-script repo "tests/compiler/r16_bce_window_airl_test.aln" nil) env-s))))
 
-;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
+;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
+;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
   (list
     (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
@@ -1880,10 +1899,16 @@
     (xrt-cmd-job "alien-opt --self-test" "" (list "build/alien-opt" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-render --self-test" "" (list "build/alien-render" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien --reader-self-test" "" (list "build/alien" "--reader-self-test") env-s wd nil)
-    (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test") env-s wd nil)
+    (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test" "--jobs" "4") env-s wd nil)
     (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
     (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
+    (xrt-cmd-job "run_sanitizers_test" "" (xrt-aln-script repo "tests/run_sanitizers_test.aln" nil) env-s wd 600)
+    (xrt-cmd-job "fuzz_opt_parity (bounded)" ""
+      (xrt-aln-script repo "tests/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
+    (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)
+    (xrt-cmd-job "render_iteration_gif --check" ""
+      (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "sync-doc-links --check" "" (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "update-bench-docs --check" "" (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) env-s wd nil)))
 
@@ -1931,14 +1956,20 @@
   (let ((r (sys-exec (list "/usr/bin/uname" "-sm") "")))
     (and (fx= (car r) 0) (equal (cadr r) "Darwin arm64\n"))))
 
-;; Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
-(def- xrt-darwin-test-body ((st xrt-state) cfg) -> xrt-state (!io !fs !exec !try)
+;; Run the native phases, the host-independent tool self-tests, and source hygiene instead of executing Linux ELF
+;; test drivers; the lean and ir-verify logs feed the same verified log reuse as the Linux suite.
+(def- xrt-darwin-test-body ((st xrt-state) cfg (lean-log str) (irv-log str)) -> xrt-state (!io !fs !exec !try)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (envp (list (cons "PATH" (get cfg "script-path")))))
     (xrt-run-serial-list st
       (list
         (xrt-cmd-job "alien-test (native Mach-O phases)" "" (list "build/alien-test") envp wd nil)
+        (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test" "--jobs" "4") envp wd nil)
+        (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") envp wd nil)
+        (xrt-cmd-job "alien-lean --self-test" lean-log (list "build/alien-lean" "--self-test" "--jobs" "4") envp wd nil)
+        (xrt-cmd-job "check-test-hygiene" ""
+          (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) envp wd nil)
         (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd))
         (xrt-cmd-job "sync-doc-links --check" ""
           (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)
@@ -1976,7 +2007,7 @@
 ;; Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
 (def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
   (if (xrt-darwin-arm64-p)
-    (xrt-darwin-test-body st cfg)
+    (xrt-darwin-test-body st cfg lean-log irv-log)
     (xrt-do-linux-test-body st cfg jobs lean-log irv-log)))
 
 ;; Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
@@ -2110,11 +2141,12 @@
     (if (not (fx= drc 0))
       drc
       (let* ((job (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
-                    (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") nil)))
+                    (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") nil nil)))
              (st (xrt-run-serial-step (xrt-new-state nil) job)))
         (car (xrt-summary st))))))
 
-;; Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary.
+;; Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
+;; gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
 (def xrt-cmd-all (cfg jobs) (!io !fs !exec !actors !try)
   (let ((drc (xrt-ensure-deps cfg)))
     (if (not (fx= drc 0))
@@ -2135,7 +2167,8 @@
                            (append vargs1 (list "--ir-verify-log" irv-log))
                            vargs1))
                  (vjob (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
-                         (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") vargs2)))
+                         (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") vargs2
+                              (list (cons "UPDATE_BENCH_DOCS" "0")))))
                  (st3 (xrt-run-serial-step st2 vjob)))
             (progn
               (sh/rm-rf vdir)

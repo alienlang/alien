@@ -289,9 +289,9 @@ export namespace xa_run_tests_lib {
     ];
   }
 
-  /** Test sources and existing check descriptors formatter manifest, part 1. */
+  /** Test source formatter manifest, part 1 (plain repository-relative paths only). */
   // local
-  function xrtFmtCheckTestFilesA(): readonly unknown[] {
+  function xrtFmtCheckTestFilesA(): readonly string[] {
     return [
       "tests/turbo_cycle_test.aln",
       "tests/turbo_cycle_edge_test.aln",
@@ -401,9 +401,9 @@ export namespace xa_run_tests_lib {
       "tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
       "tests/compiler/p13_simd_lane_emul_test.aln",
       "tests/compiler/x64_sib_vec_test.aln",
-      ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", null],
-      ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", null],
-      ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", null],
+      "tests/compiler/p12_typefacts_debug_compat_test.aln",
+      "tests/compiler/p12_scalar_fp_los_test.aln",
+      "tests/compiler/p12_compile_speed_inliner_test.aln",
       "tests/multi_target/p10_a64_codegen_w2_test.aln",
       "tests/multi_target/p10_mt_apple_android_ml_test.aln",
       "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -524,9 +524,9 @@ export namespace xa_run_tests_lib {
     ];
   }
 
-  /** Test sources and existing check descriptors formatter manifest, part 2. */
+  /** Test source formatter manifest, part 2 (plain repository-relative paths only). */
   // local
-  function xrtFmtCheckTestFilesB(): readonly unknown[] {
+  function xrtFmtCheckTestFilesB(): readonly string[] {
     return [
       "tests/datetime_test.aln",
       "tests/datetime_cron_time.aln",
@@ -789,9 +789,9 @@ export namespace xa_run_tests_lib {
     ];
   }
 
-  /** Test sources and existing check descriptors formatter manifest, part 3. */
+  /** Test source formatter manifest, part 3 (plain repository-relative paths only). */
   // local
-  function xrtFmtCheckTestFilesC(): readonly unknown[] {
+  function xrtFmtCheckTestFilesC(): readonly string[] {
     return [
       "tests/html5_test.aln",
       "tests/html5_hostile_test.aln",
@@ -821,8 +821,8 @@ export namespace xa_run_tests_lib {
     ];
   }
 
-  /** Formatter manifest for test sources and existing check descriptors, in the runner's original order. */
-  export function xrtFmtCheckTestFiles(): readonly unknown[] {
+  /** Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt. */
+  export function xrtFmtCheckTestFiles(): readonly string[] {
     return append(xrtFmtCheckTestFilesA(), append(xrtFmtCheckTestFilesB(), xrtFmtCheckTestFilesC()));
   }
 
@@ -883,7 +883,10 @@ export namespace xa_run_tests_lib {
       pkgJob("lib-sqlite-test", ["sqlite"]),
       pkgJob("lib-git-test", ["git"]),
       pkgJob("lib-flatbuffers-test", ["flatbuffers"]),
-      pkgJob("lib-cheb-test", ["cheb"])
+      pkgJob("lib-cheb-test", ["cheb"]),
+      pkgJob("lib-nurbs-test", ["nurbs"]),
+      pkgJob("lib-optics-ray-test", ["optics_ray"]),
+      pkgJob("lib-vector-test", ["vector"])
     ];
   }
 

@@ -787,15 +787,15 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
 
-# Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison.
+# Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison, so the full alien-test
+# run (which includes Phase 0) passes --skip-bootstrap.
 .PHONY: test-darwin-full
 test-darwin-full:
 	@for t in "$(CC)" "$(DARWIN_CC)" cmp shasum; do \
 		command -v "$$t" >/dev/null || { echo "test-darwin-full: $$t not found" >&2; exit 1; }; done
 	$(MAKE) bootstrap
-	build/alien-test --only 0
 	$(MAKE) render-src
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test --skip-bootstrap
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 else
@@ -1150,9 +1150,13 @@ air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-r
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
 
-# Run the consolidated full verification gate (test + examples + verify + stage0-smoke, zero duplicate runs)
+# Run the consolidated full verification gate (test + examples + verify + stage0-smoke, zero duplicate runs): the W7
+# vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave lean/ir-verify logs,
+# in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), then the domain Lean proof gates.
 check: all stage0-smoke
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all

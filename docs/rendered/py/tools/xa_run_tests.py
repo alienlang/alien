@@ -1779,10 +1779,11 @@ def xrt_verify_summary_selftest(repo_root: str, need_cd: bool, script_path: str)
         return xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", ["--summary-selftest"]))
 
 # Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
+# extra-env pairs are appended after PATH, e.g. UPDATE_BENCH_DOCS=0 so gate runs never rewrite tracked results or docs.
 # !caps: (!fs-ro !exec)
-def xrt_run_verify_cmd(repo_root: str, need_cd: bool, script_path: str, extra_args: XrtStrList) -> XrtCmdRes:
+def xrt_run_verify_cmd(repo_root: str, need_cd: bool, script_path: str, extra_args: XrtStrList, extra_env) -> XrtCmdRes:
     aln_abs = sh.path_join(repo_root, "bench/verify/run_verify.aln")
-    envp = [cons("PATH", script_path)]
+    envp = cons(cons("PATH", script_path), extra_env)
     if (not al_truthy(sh.file_p(aln_abs))):
         return [1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]
     else:
@@ -1985,7 +1986,7 @@ def xrt_exec_job(job: XrtJob) -> XrtJobRes:
                         )
                     )
                 ))))))
-    )(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("cmd")) else (xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("temp-cmd")) else (xrt_dup_defs_check(pay) if al_eq(kind, sym("dup-defs")) else (xrt_stage0_map_check(pay) if al_eq(kind, sym("stage0-map")) else (xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("stage0-vm")) else (xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("assemble-atomicity")) else (xrt_fmt_check_batched(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), "", "", 0) if al_eq(kind, sym("fmt-check")) else (xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("verify-selftest")) else (xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("verify-cmd")) else (xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("tcp-check")) else (xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-remote-jit")) else (xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-tcp-actors")) else [1, "", ("alien-runner: unknown job kind: " + str(kind))]))))))))))))
+    )(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("cmd")) else (xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("temp-cmd")) else (xrt_dup_defs_check(pay) if al_eq(kind, sym("dup-defs")) else (xrt_stage0_map_check(pay) if al_eq(kind, sym("stage0-map")) else (xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("stage0-vm")) else (xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("assemble-atomicity")) else (xrt_fmt_check_batched(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), "", "", 0) if al_eq(kind, sym("fmt-check")) else (xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("verify-selftest")) else (xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("verify-cmd")) else (xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("tcp-check")) else (xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-remote-jit")) else (xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-tcp-actors")) else [1, "", ("alien-runner: unknown job kind: " + str(kind))]))))))))))))
     t1 = sys_time_ns()
     ms = (al_div((t1 - t0), 1000000) if (t1 > t0) else 0)
     return [al_at(res, 0), al_at(res, 1), al_at(res, 2), ms]
@@ -2237,8 +2238,17 @@ def xrt_heavy_job_p(label: str) -> bool:
                                                                 (
                                                                     al_equal(label, "alien-verify --self-test") or
                                                                     (
-                                                                        al_equal(label, "example: remote_jit_tcp.aln") or
-                                                                        (al_equal(label, "example: macros_demo.aln") or al_equal(label, "example: tcp_actors.aln"))
+                                                                        al_equal(label, "run_sanitizers_test") or
+                                                                        (
+                                                                            al_equal(label, "fuzz_opt_parity (bounded)") or
+                                                                            (
+                                                                                al_equal(label, "p12-typefacts") or
+                                                                                (
+                                                                                    al_equal(label, "example: remote_jit_tcp.aln") or
+                                                                                    (al_equal(label, "example: macros_demo.aln") or al_equal(label, "example: tcp_actors.aln"))
+                                                                                )
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -2334,19 +2344,45 @@ def xrt_tool_shard_files(repo_root):
     else:
         return xrt_tool_shard_files_loop(repo_root, tools_abs, s.sort_strings(sys_readdir(tools_abs)), None)
 
-# Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+# Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). The
+# stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
 # !caps: !fs-ro
 def xrt_fmt_check_files(repo_root):
     src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln")
     tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
     tool_shard_fs = xrt_tool_shard_files(repo_root)
+    tool_main_fs = [
+        "tools/cli/xa_compiler_main.aln",
+        "tools/mvc/alien_mvc.aln",
+        "tools/ml/alien_serve.aln",
+        "tools/os_lean_extract.aln"
+    ]
     lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
     ml_fs = xrt_list_matching_files(repo_root, "lib/ml", "", ".aln", None)
+    pillar_fs = append(
+        xrt_list_matching_files(repo_root, "lib/db", "", ".aln", None),
+        xrt_list_matching_files(repo_root, "lib/mvc", "", ".aln", None),
+        xrt_list_matching_files(repo_root, "lib/web", "", ".aln", None),
+        xrt_list_matching_files(repo_root, "lib/browser", "", ".aln", None),
+        xrt_list_matching_files(repo_root, "lib/touch", "", ".aln", None)
+    )
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = exp_manifest.xrt_fmt_check_bench_files()
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = exp_manifest.xrt_fmt_check_test_files()
-    return append(src_fs, tool_fs, tool_shard_fs, lib_fs, ml_fs, ex_fs, bench_fs, script_fs, test_fs)
+    return append(
+        src_fs,
+        tool_fs,
+        tool_shard_fs,
+        tool_main_fs,
+        lib_fs,
+        ml_fs,
+        pillar_fs,
+        ex_fs,
+        bench_fs,
+        script_fs,
+        test_fs
+    )
 
 # Turn pure library rows into ordinary runner command jobs, keeping submission order.
 # local
@@ -2499,6 +2535,27 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/compiler/x64_sib_vec_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p12-typefacts", "", [
+            repo,
+            need_cd,
+            "p12tf",
+            xrt_aln_script(repo, "tests/compiler/p12_typefacts_debug_compat_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p12-scalar-fp-los", "", [
+            repo,
+            need_cd,
+            "p12sfl",
+            xrt_aln_script(repo, "tests/compiler/p12_scalar_fp_los_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p12-compile-speed-inliner", "", [
+            repo,
+            need_cd,
+            "p12csi",
+            xrt_aln_script(repo, "tests/compiler/p12_compile_speed_inliner_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "mt6-licm-remat", "", [
             repo,
             need_cd,
@@ -2553,7 +2610,8 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
         ])
     ]
 
-# Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
+# Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
+# deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
 # local
 def xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, irv_log, fmt_files):
     return [
@@ -2580,10 +2638,14 @@ def xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, ir
         xrt_cmd_job("alien-opt --self-test", "", ["build/alien-opt", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-render --self-test", "", ["build/alien-render", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien --reader-self-test", "", ["build/alien", "--reader-self-test"], env_s, wd, None),
-        xrt_cmd_job("alien-ir-verify --self-test", irv_log, ["build/alien-ir-verify", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-ir-verify --self-test", irv_log, ["build/alien-ir-verify", "--self-test", "--jobs", "4"], env_s, wd, None),
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], env_s, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [fmt_files, env_s, wd]),
+        xrt_cmd_job("run_sanitizers_test", "", xrt_aln_script(repo, "tests/run_sanitizers_test.aln", None), env_s, wd, 600),
+        xrt_cmd_job("fuzz_opt_parity (bounded)", "", xrt_aln_script(repo, "tests/fuzz_opt_parity.aln", ["--per-area", "2", "--batch", "2"]), env_s, wd, 300),
+        xrt_cmd_job("check-test-hygiene", "", xrt_aln_script(repo, "tools/scripts/check-test-hygiene.aln", None), env_s, wd, None),
+        xrt_cmd_job("render_iteration_gif --check", "", xrt_aln_script(repo, "bench/touch/render_iteration_gif.aln", ["--check"]), env_s, wd, None),
         xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None),
         xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), env_s, wd, None)
     ]
@@ -2651,15 +2713,20 @@ def xrt_darwin_arm64_p() -> bool:
     r = sys_exec(["/usr/bin/uname", "-sm"], "")
     return (al_bool(al_num_eq(head(r), 0)) and al_equal(head(tail(r)), "Darwin arm64\n"))
 
-# Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+# Run the native phases, the host-independent tool self-tests, and source hygiene instead of executing Linux ELF
+# test drivers; the lean and ir-verify logs feed the same verified log reuse as the Linux suite.
 # local
 # !caps: (!io !fs !exec !try)
-def xrt_darwin_test_body(st: XrtState, cfg) -> XrtState:
+def xrt_darwin_test_body(st: XrtState, cfg, lean_log: str, irv_log: str) -> XrtState:
     repo = cfg.get("repo")
     wd = (repo if al_truthy(cfg.get("need-cd")) else None)
     envp = [cons("PATH", cfg.get("script-path"))]
     return xrt_run_serial_list(st, [
         xrt_cmd_job("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, None),
+        xrt_cmd_job("alien-ir-verify --self-test", irv_log, ["build/alien-ir-verify", "--self-test", "--jobs", "4"], envp, wd, None),
+        xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envp, wd, None),
+        xrt_cmd_job("alien-lean --self-test", lean_log, ["build/alien-lean", "--self-test", "--jobs", "4"], envp, wd, None),
+        xrt_cmd_job("check-test-hygiene", "", xrt_aln_script(repo, "tools/scripts/check-test-hygiene.aln", None), envp, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [xrt_fmt_check_files(repo), envp, wd]),
         xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, None),
         xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envp, wd, None)
@@ -2700,7 +2767,7 @@ def xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log):
 # !caps: (!io !fs !exec !actors !try)
 def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
     if al_truthy(xrt_darwin_arm64_p()):
-        return xrt_darwin_test_body(st, cfg)
+        return xrt_darwin_test_body(st, cfg, lean_log, irv_log)
     else:
         return xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log)
 
@@ -2895,11 +2962,12 @@ def xrt_cmd_verify(cfg):
     if (not al_num_eq(drc, 0)):
         return drc
     else:
-        job = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), None])
+        job = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), None, None])
         st = xrt_run_serial_step(xrt_new_state(None), job)
         return head(xrt_summary(st))
 
-# Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary.
+# Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
+# gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
 # !caps: (!io !fs !exec !actors !try)
 def xrt_cmd_all(cfg, jobs):
     drc = xrt_ensure_deps(cfg)
@@ -2921,7 +2989,13 @@ def xrt_cmd_all(cfg, jobs):
                 if al_truthy(xrt_irv_log_reusable_p(irv_log))
                 else vargs1
             )
-            vjob = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vargs2])
+            vjob = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", [
+                cfg.get("repo"),
+                cfg.get("need-cd"),
+                cfg.get("script-path"),
+                vargs2,
+                [cons("UPDATE_BENCH_DOCS", "0")]
+            ])
             st3 = xrt_run_serial_step(st2, vjob)
             sh.rm_rf(vdir)
             return head(xrt_summary(st3))
