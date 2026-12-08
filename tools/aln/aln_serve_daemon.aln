@@ -311,8 +311,11 @@
          (h (enginest-h es))
          (_a (send (enginest-watchdog es) (list 'arm (enginest-seq es) timeout-ms)))
          (r (xa-try (lambda () (progn (proc-write h (cat verb " " sq " " args "\n")) (read-reply h sq 0))))))
-    (send (enginest-watchdog es) (list 'disarm (enginest-seq es)))
-    (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (send (enginest-watchdog es) (list 'disarm (enginest-seq es) (self)))
+    ;; Do not let the caller reap the child while a queued watchdog kill could still use its PID.
+    (recv-match
+      ((list 'disarmed seq) :when (equal seq (enginest-seq es))
+       (if (eq (at r 0) 'ok) (at r 1) nil)))))
 
 ;; Marks the engine down once: reports it, kills it if it is still running and reaps it.
 (def- engine-down ((es EngineSt) (reason str)) -> EngineSt (!io !actors !exec !try)
@@ -329,12 +332,14 @@
 (def- watchdog-loop ((pid i64) (stats pid)) -> bool (!io !actors !exec !try)
   (recv-match
     ((list 'arm seq ms) (watchdog-wait pid stats seq ms))
-    ((list 'disarm _) (watchdog-loop pid stats))))
+    ((list 'disarm seq from)
+     (progn (send from (list 'disarmed seq)) (watchdog-loop pid stats)))))
 
 ;; Watchdog armed state: kills the engine when its call outlives the deadline, which unblocks the engine actor.
 (def- watchdog-wait ((pid i64) (stats pid) (seq i64) (ms i64)) -> bool (!io !actors !exec !try)
   (recv-match
-    ((list 'disarm s) :when (equal s seq) (watchdog-loop pid stats))
+    ((list 'disarm s from) :when (equal s seq)
+     (progn (send from (list 'disarmed seq)) (watchdog-loop pid stats)))
     ((:after ms)
      (progn
        (send stats (list 'ev-down "unresponsive"))
@@ -698,7 +703,7 @@
     (list "model" 'multi-str nil nil "Register model NAME=PATH (repeatable; the only paths the server ever loads)")
     (list "port" 'int nil 8080 "TCP port (0 picks a free port; the bound address is printed as LISTENING host:port)")
     (list "bind" 'str nil "loopback" "Listen address: loopback (127.0.0.1, default) or any (0.0.0.0, needs a nonzero --port)")
-    (list "device" 'str nil "cpu" "Inference device: cpu or cuda")
+    (list "backend" 'str nil "cpu" "Inference backend: cpu or cuda")
     (list "threads" 'int nil 0 "CPU runtime worker threads (0 keeps the runtime default)")
     (list "engine" 'str nil nil "Engine executable (default: aln_serve_engine next to this binary)")
     (list "max-batch-rows" 'pos-int nil 64 "Most rows merged into one engine batch (and accepted per request)")
@@ -762,7 +767,7 @@
       ((or (fx< port 0) (fx> port 65535)) (cons 'err "--port must be 0..65535"))
       ((not (member bind (list "loopback" "any"))) (cons 'err "--bind must be loopback or any"))
       ((and (equal bind "any") (fx= port 0)) (cons 'err "--bind any needs a nonzero --port"))
-      ((not (member (get o "device") (list "cpu" "cuda"))) (cons 'err "--device must be cpu or cuda"))
+      ((not (member (get o "backend") (list "cpu" "cuda"))) (cons 'err "--backend must be cpu or cuda"))
       ((fx< (get o "threads") 0) (cons 'err "--threads must be >= 0"))
       ((fx> (get o "max-batch-rows") 65536) (cons 'err "--max-batch-rows must be 1..65536"))
       ((fx> (get o "max-queue-rows") 1048576) (cons 'err "--max-queue-rows must be 1..1048576"))
@@ -774,7 +779,7 @@
       ((or (null engine) (not (no-ctl-p engine 0)) (not (sh/exec-p engine)))
        (cons 'err "engine executable not found (pass --engine PATH)"))
       (t
-       (cons 'ok (make-servecfg port (equal bind "any") (get o "device") (get o "threads") engine models
+       (cons 'ok (make-servecfg port (equal bind "any") (get o "backend") (get o "threads") engine models
                                 (get o "max-batch-rows") (get o "max-batch-delay-ms") (get o "max-queue-rows")
                                 (get o "request-timeout-ms") (get o "reload-timeout-ms") (get o "engine-timeout-ms")
                                 (not (null (get o "allow-remote-reload"))) (get o "max-body-bytes")))))))
