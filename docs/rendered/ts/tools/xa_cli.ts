@@ -164,6 +164,7 @@ export function xacCompilerModules(): XacStrlist {
     "xa_be_a64_selftest_b.aln",
     "xa_be_wasm.aln",
     "xa_be_wasm_isel.aln",
+    "xa_be_wasm_vec.aln",
     "xa_comp_mac.aln",
     "xa_comp_mac_struct.aln",
     "xa_comp_newtype.aln",

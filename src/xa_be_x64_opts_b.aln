@@ -302,7 +302,7 @@
   (let ((pos-prof (xa-be-x64-fr-pos-after-prof fr))
         (top-used (xa-be-x64-fr-top-used fr)))
     (if (or (xa-be-x64-fr-frameless-p fr)
-            (fx< (xa-be-x64-fr-alloca-base fr) 0)
+            (fx< (xa-be-x64-fr-alloca-base fr) 0) (fx> (xa-be-x64-fr-tier2-out-bytes fr) 0)
             (null pos-prof) (null top-used))
       ir-list
       (let* ((old-raw-sub (xa-be-x64-fr-raw-sub fr))
@@ -551,6 +551,7 @@
     (let* ((ins (car xs))
            (op (car ins)))
       (cond
+        ((and (not seen-pro) (xa-be-x64-tier2-in-p xs)) nil)
         ((equal ins '(22 4 11)) (xa-be-x64-rcs-can-strip-frame-p (cdr xs) seen-pro))
         ((and (not seen-pro) (equal ins '(18 5)) (pairp (cdr xs)) (equal (nth 1 xs) '(1 5 4))
               (pairp (cdr (cdr xs))) (equal (nth 2 xs) '(20 0)))
@@ -2621,7 +2622,7 @@
          (is-rt-fn (and (stringp fname) (fx>= (len fname) 3) (string-eq-at fname 0 "rt_")))
          (single-ret-p (and noguard-p (xa-be-x64-single-ret-fn-p air-fn)))
          (ir1 (if single-ret-p (xa-be-x64-post-peep-raw-opts ir (and no-tc-p (not is-rt-fn)) t) ir)))
-    (if (or (null ir1) (not noguard-p) has-fp-get-p
+    (if (or (null ir1) (not noguard-p) has-fp-get-p (fx> (xa-be-x64-fr-tier2-out-bytes fr) 0) (xa-be-x64-tier2-in-p air-fn)
             (xa-be-x64-fr-counted-p fr) (xa-be-x64-fr-frameless-p fr)
             (not no-tc-p))
       ir1

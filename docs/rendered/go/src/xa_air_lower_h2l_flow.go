@@ -5654,8 +5654,11 @@ func xaAirH2lFnsLoop(fns any, dataMap any, acc any) any {
 // Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
 // lowered functions.
 func xaAirH2lMod(hmod any) any {
-	dataMap := xaAirH2lBuildDataKinds(xaAirModData(hmod), map[any]any{})
-	fns1 := xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, nil)
+	wcr := xaAirWproofCertifyFns(
+		xaAirModFuncs(hmod),
+		xaAirH2lBuildDataKinds(xaAirModData(hmod), map[any]any{}),
+	)
+	fns1 := xaAirH2lFnsLoop(alHead(wcr), alTail(wcr), nil)
 	privP := xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged")
 	fns := xaAirLFixEffectsOpts(fns1, privP)
 	return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)))

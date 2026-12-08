@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2752,5 +2752,27 @@ pub fn xa_be_x64_vsf_insts(insts: Val, i: Val, n: Val, fm: Val, acc: Val) -> Val
             xa_be_x64_vsf_insts(insts, al_wrap((i + 1)), n, fm, cons(ins, acc))
         }
     }
+}
+
+/// Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+/// rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+pub fn xa_be_x64_tier2_out_bytes(x: Val) -> Val {
+    0
+}
+
+/// True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+pub fn xa_be_x64_tier2_in_p(x: Val) -> Val {
+    None
+}
+
+/// Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+pub fn xa_be_x64_mir_dump_root() -> Val {
+    "xa-air-mir-dump"
+}
+
+/// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
+/// `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+pub fn xa_be_x64_tier2_dump_ev(afn: Val, ninsts: Val) -> Val {
+    ""
 }
 

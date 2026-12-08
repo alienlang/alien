@@ -1780,6 +1780,7 @@ function xrtCompilerModules() {
     "src/xa_be_a64_selftest_b.aln",
     "src/xa_be_wasm.aln",
     "src/xa_be_wasm_isel.aln",
+    "src/xa_be_wasm_vec.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
     "src/xa_comp_newtype.aln",
@@ -2924,6 +2925,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
     ]),
     xrtMkJob(sym("temp-cmd"), "x64-sib-vec", "", [repo, needCd, "x64sibvec", xrtAlnScript(repo, "tests/compiler/x64_sib_vec_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "avx2-v4f64", "", [repo, needCd, "avx2v4f64", xrtAlnScript(repo, "tests/compiler/avx2_v4f64_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13-x64-edge-table", "", [
+      repo,
+      needCd,
+      "w13edge",
+      xrtAlnScript(repo, "tests/compiler/w13_x64_edge_table_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "p12-typefacts", "", [
       repo,
       needCd,

@@ -1613,9 +1613,9 @@ pub fn xa_air_ra_vid_rep(vregs: Val, vid: Val) -> Val {
 }
 
 /// Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-/// argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-/// A parameter whose representation is unknown stops the mapping (no guesses past it).
-pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, gidx: Val, fidx: Val, m: Val) -> Val {
+/// argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+/// entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, lay: Val, gidx: Val, fidx: Val, m: Val) -> Val {
     if params.is_none() {
         m
     } else {
@@ -1627,8 +1627,12 @@ pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, gidx: Val, fi
             let rk = xa_air_ra_rep_kind(rep);
             let fp_p = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
             let args = xa_air_ra_tgt_args(target);
-            let reg = (if al_truthy(&(fp_p)) { (if (fidx < 8) { nth(fidx, xa_air_ra_tgt_fp(target)) } else { None }) } else { (if (gidx < xa_list_len(args)) { nth(gidx, args) } else { None }) });
-            xa_air_ra_param_prefs(tail(params), vregs, target, (if al_truthy(&(fp_p)) { gidx } else { al_wrap((gidx + 1)) }), (if al_truthy(&(fp_p)) { al_wrap((fidx + 1)) } else { fidx }), (if reg.is_none() { m } else { map_put(m, vid, reg) }))
+            let reg = (if al_truthy(&(fp_p)) { if al_truthy(&(xa_air_int_fp_arg_reg_p(lay, fidx))) {
+                nth(fidx, xa_air_ra_tgt_fp(target))
+            } else {
+                None
+            } } else { (if (gidx < xa_list_len(args)) { nth(gidx, args) } else { None }) });
+            xa_air_ra_param_prefs(tail(params), vregs, target, lay, (if al_truthy(&(fp_p)) { gidx } else { al_wrap((gidx + 1)) }), (if al_truthy(&(fp_p)) { al_wrap((fidx + 1)) } else { fidx }), (if reg.is_none() { m } else { map_put(m, vid, reg) }))
         }
     }
 }
@@ -1656,7 +1660,7 @@ pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
     let pref_m = if params.is_none() {
         None
     } else {
-        xa_air_ra_param_prefs(params, mfn[2], target, 0, 0, HashMap::new())
+        xa_air_ra_param_prefs(params, mfn[2], target, xa_air_int_fn_layout(mfn, target), 0, 0, HashMap::new())
     };
     if (pref_m.is_none() || (pref_m.len() == 0)) {
         ivs

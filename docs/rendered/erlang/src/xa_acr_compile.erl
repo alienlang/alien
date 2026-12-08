@@ -599,7 +599,10 @@ xa_acr_front_opts(Forms, O2P, PreemptP, JitMsg, CapsStr, Contracts, Dbg) ->
             end,
             TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
             NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
-            ParP = (al_null(xa_cmod_sandbox_p(Cmod0)) andalso al_null(xa_cmod_caps(Cmod0)) andalso (NF0 >= 160)),
+            ParP = (al_null(xa_cmod_sandbox_p(Cmod0)) andalso
+                al_null(xa_cmod_caps(Cmod0)) andalso
+                (NF0 >= 160) andalso
+                al_null(xa_air_wproof_module_proposals_p(Cmod0))),
             Lw = xa_acr_c_front_lower(Cmod0, TopFn, xa_air_build_fn_lbl_map(Cmod0, TopFn), ParP),
             Cmod0b = al_nth(1, Lw),
             Lmod = al_nth(3, Lw),

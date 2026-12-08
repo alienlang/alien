@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 19 effectful]
+// [Alien pure view (go) | 187 fns, 0 structs | 19 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2941,7 +2941,7 @@ func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any,
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	sb := xaCmodSandboxP(cmod0)
 	verifyP := alOr(sb, func() any { return (!(xaCmodCaps(cmod0) == nil)) })
-	parP := ((sb == nil) && (verifyP == nil) && (nF0 >= 160))
+	parP := ((sb == nil) && (verifyP == nil) && (nF0 >= 160) && (xaAirWproofModuleProposalsP(cmod0) == nil))
 	resPr := func() any {
 		if alTruthy(parP) {
 			sr := xaAirLScanCmod(cmod0, topFn, nil)
@@ -3858,9 +3858,10 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0)
 	cmod0b := xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
-	dataKinds := xaAirH2lBuildDataKinds(modData, map[any]any{})
+	wcr := xaAirWproofCertifyFns(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
+	dataKinds := alTail(wcr)
 	cmodp := xaAirPreinternDataLoop(modData, cmod0b)
-	fSp := xaAirSplitTopFn(hfuncs, topFn, xaCmodXcmfuns(cmodp), nil, nil)
+	fSp := xaAirSplitTopFn(alHead(wcr), topFn, xaCmodXcmfuns(cmodp), nil, nil)
 	uHfns := alHead(fSp)
 	topHfns := alTail(fSp)
 	hjit := xaAirM4bHfuncsJitP(hfuncs)
@@ -4281,7 +4282,13 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 	sb := xaCmodSandboxP(cmod0)
 	noInl := xaAirM4bNoInlineP(cmod0, prof)
 	inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (sb == nil)) })
-	parFusedP := ((sb == nil) && (nF0 >= 64))
+	wpP := alAnd(
+		(sb == nil),
+		func() any {
+			return alAnd((nF0 >= 64), func() any { return xaAirWproofModuleProposalsP(cmod0) })
+		},
+	)
+	parFusedP := ((sb == nil) && (nF0 >= 64) && (wpP == nil))
 	if alTruthy(parFusedP) {
 		sr := xaAirLScanCmod(cmod0, topFn, nil)
 		fnLblMap0 := xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn))
@@ -4458,12 +4465,23 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 				)
 			}
 		}
+	} else if alTruthy(wpP) {
+		return xaAirM4bWproofRoute(cmod0, topFn, prof, chk)
 	} else {
 		_c := xaAirRunDeferredChk(chk)
 		lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
 		return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod)
 	}
+}
+
+// Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
+// chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
+func xaAirM4bWproofRoute(cmod any, topFn any, prof any, chk any) any {
+	sr := xaAirLScanCmod(cmod, topFn, nil)
+	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
+	hd := xaAirM4bLowerDefsPar(nth(1, alTail(sr)), sigs, topFn, xaAirLCmodPureCloP(cmod, true))
+	return xaAirM4bFinishHmodPar(cmod, topFn, prof, alHead(hd), alTail(hd), chk)
 }
 
 // Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.

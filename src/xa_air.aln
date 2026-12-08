@@ -806,15 +806,48 @@
           (let ((k (nth 1 f))) (and (numberp k) (null (f64p k)) (>= k 0) (<= k 1048576))))
          ((and (equal hd "len-class") (equal n 2))
           (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+         ((and (equal hd "len-lin") (fx>= n 2) (fx<= n 6)) (xa-air-fact-len-lin-ok-p (nth 1 f) (cdr (cdr f))))
+         ((and (equal hd "shape") (equal n 2))
+          (and (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
          (t nil))))
     (t nil)))
+
+;; True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+(def xa-air-fact-len-lin-term-ok-p (tm)
+  (and (pairp tm) (xa-air-proper-list-p tm) (fx= (xa-list-len tm) 2)
+       (let ((c (nth 0 tm)) (p (nth 1 tm)))
+         (and (numberp c) (null (f64p c)) (>= c 1) (<= c 65536) (stringp p) (fx> (len p) 0)))))
+
+;; Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+;; 0..4 well-formed peer terms.
+(def xa-air-fact-len-lin-ok-p (k terms)
+  (and (numberp k) (null (f64p k)) (< k 1099511627776) (> k -1099511627776)
+       (or (pairp terms) (>= k 0))
+       (fx<= (xa-list-len terms) 4)
+       (xa-air-fact-len-lin-terms-ok-p terms)))
+
+;; True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+(def xa-air-fact-len-lin-terms-ok-p (terms)
+  (cond
+    ((null terms) t)
+    ((not (pairp terms)) nil)
+    ((xa-air-fact-len-lin-term-ok-p (car terms)) (xa-air-fact-len-lin-terms-ok-p (cdr terms)))
+    (t nil)))
+
+;; True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+;; such facts must be dropped or renamed whenever their carrier is copied out of that function.
+(def xa-air-fact-peer-p (f)
+  (and (pairp f) (xa-air-fact-valid-p f)
+       (or (equal (car f) "len-of")
+           (and (equal (car f) "len-lin") (pairp (cdr (cdr f)))))))
 
 ;; Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 (def xa-air-fact-dyn-p (f)
   (cond
     ((not (xa-air-fact-valid-p f)) nil)
     ((stringp f) (or (equal f "fix") (equal f "nonzero")))
-    ((or (equal (car f) "len-is") (equal (car f) "len-class")) nil)
+    ((or (equal (car f) "len-is") (equal (car f) "len-class") (equal (car f) "len-lin")) nil)
+    ((equal (car f) "shape") t)
     (t t)))
 
 ;;; ============================================================================
@@ -957,6 +990,8 @@
     ((equal op "l.fsqrt")        '("l" "op" 1 1 0   0))
     ((equal op "l.fma")          '("l" "op" 3 3 0   0))
     ((equal op "l.fmsub")        '("l" "op" 3 3 0   0))
+    ((equal op "l.f16.widen")    '("l" "op" 1 1 0   0))
+    ((equal op "l.f16.narrow")   '("l" "op" 1 1 0   0))
     ((equal op "l.fcmp")         '("l" "op" 2 3 0   0))
     ((equal op "l.fmin")         '("l" "op" 2 2 0   0))
     ((equal op "l.fmax")         '("l" "op" 2 2 0   0))
@@ -1061,6 +1096,7 @@
 ;; double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
 ;; `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 ;; lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+;; `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
 (def xa-air-op-info-v (op)
   (cond
     ((equal op "v.load")      '("l" "op" 3 3 1 16))
@@ -1076,6 +1112,9 @@
     ((equal op "v.and")       '("l" "op" 2 2 0 0))
     ((equal op "v.xor")       '("l" "op" 2 2 0 0))
     ((equal op "v.fma")       '("l" "op" 3 3 0 0))
+    ((equal op "v.sdot")      '("l" "op" 3 3 0 0))
+    ((equal op "v.f16.widen") '("l" "op" 2 2 0 0))
+    ((equal op "v.f16.narrow") '("l" "op" 2 2 0 0))
     ((equal op "v.broadcast") '("l" "op" 1 2 0 0))
     ((equal op "v.cmpeq")     '("l" "op" 2 2 0 0))
     ((equal op "v.cmpgt")     '("l" "op" 2 2 0 0))
@@ -1462,6 +1501,45 @@
 ;; Tests whether a type is a structured (vec elem lanes) SIMD vector type.
 (def xa-air-v-vec-type-p (ty)
   (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
+
+;; True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D.
+(def xa-air-v-typing-w13-op-p (opstr) -> bool
+  (or (equal opstr "v.sdot") (equal opstr "v.f16.widen") (equal opstr "v.f16.narrow")
+      (equal opstr "l.f16.widen") (equal opstr "l.f16.narrow")))
+
+;; True when `ty` is exactly the vector type `(vec EL N)`.
+(def xa-air-v-vec-shape-p (ty (el str) (n i64)) -> bool
+  (and (xa-air-v-vec-type-p ty) (equal (str (nth 1 ty)) el) (equal (nth 2 ty) n)))
+
+;; Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+;; the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+(def xa-air-v-check-inst-typing-w13 (inst valtbl fn-name blk-name errs)
+  (let* ((opstr (str (xa-air-inst-op inst)))
+         (args (xa-air-inst-args inst))
+         (dsts (xa-air-inst-dsts inst))
+         (src (xa-air-inst-src inst))
+         (d0ty (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-type (car dsts)) nil))
+         (nargs (xa-list-len args))
+         (t0 (if (fx>= nargs 1) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+         (t1 (if (fx>= nargs 2) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+         (t2 (if (fx>= nargs 3) (xa-air-v-op-type (nth 2 args) valtbl) nil))
+         (ok (cond
+               ((equal opstr "v.sdot")
+                (and (fx= nargs 3) (xa-air-v-vec-shape-p d0ty "i32" 4) (xa-air-v-vec-shape-p t0 "i32" 4)
+                     (or (and (xa-air-v-vec-shape-p t1 "i16" 8) (xa-air-v-vec-shape-p t2 "i16" 8))
+                         (and (xa-air-v-vec-shape-p t1 "i8" 16) (xa-air-v-vec-shape-p t2 "i8" 16)))))
+               ((equal opstr "v.f16.widen")
+                (let ((h (nth 1 args)))
+                  (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "f32" 4) (xa-air-v-vec-shape-p t0 "i16" 8)
+                       (eq (xa-air-v-op-tag h) 'imm-i)
+                       (or (equal (xa-air-v-op-arg1 h) 0) (equal (xa-air-v-op-arg1 h) 1)))))
+               ((equal opstr "v.f16.narrow")
+                (and (fx= nargs 2) (xa-air-v-vec-shape-p d0ty "i16" 8) (xa-air-v-vec-shape-p t0 "f32" 4)
+                     (xa-air-v-vec-shape-p t1 "f32" 4)))
+               ((equal opstr "l.f16.widen")
+                (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "f32") (xa-air-v-type-is-p t0 "i64")))
+               (t (and (fx= nargs 1) (xa-air-v-type-is-p d0ty "i64") (xa-air-v-type-is-p t0 "f32"))))))
+    (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " has invalid operand or result types")))))
 
 ;; Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 (def xa-air-v-extract-part-bytes-ok-p (vty)

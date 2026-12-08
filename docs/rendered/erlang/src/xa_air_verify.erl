@@ -4017,50 +4017,53 @@ xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, 
                                 true -> xa_air_v_check_inst_typing_vec_b(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
                                 false -> case al_truthy(xa_air_v_typing_misc_op_p(Opstr)) of
                                     true -> xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
-                                    false -> case ((Opstr =:= "l.tc.load") orelse (Opstr =:= "l.tc.store")) of
-                                        true -> xa_air_v_check_tc_op(
-                                            Opstr,
-                                            xa_air_inst_args(Inst),
-                                            xa_air_inst_dsts(Inst),
-                                            Valtbl,
-                                            PrivP,
-                                            FnName,
-                                            BlkName,
-                                            xa_air_inst_src(Inst),
-                                            Errs
-                                        );
-                                        false -> case al_truthy(xa_air_v_extra_typing_op_p(Opstr)) of
-                                            true -> case al_truthy(xa_air_v_extra_typing_p(
+                                    false -> case al_truthy(xa_air_v_typing_w13_op_p(Opstr)) of
+                                        true -> xa_air_v_check_inst_typing_w13(Inst, Valtbl, FnName, BlkName, Errs);
+                                        false -> case ((Opstr =:= "l.tc.load") orelse (Opstr =:= "l.tc.store")) of
+                                            true -> xa_air_v_check_tc_op(
                                                 Opstr,
                                                 xa_air_inst_args(Inst),
                                                 xa_air_inst_dsts(Inst),
                                                 Valtbl,
-                                                DataMap,
-                                                FnMap
-                                            )) of
-                                                true ->
-                                                    case al_truthy(xa_air_v_any_call_op_p(Opstr)) of
-                                                        true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
-                                                        false -> Errs
-                                                    end;
-                                                false ->
-                                                    xa_air_v_push_err(
+                                                PrivP,
+                                                FnName,
+                                                BlkName,
+                                                xa_air_inst_src(Inst),
+                                                Errs
+                                            );
+                                            false -> case al_truthy(xa_air_v_extra_typing_op_p(Opstr)) of
+                                                true -> case al_truthy(xa_air_v_extra_typing_p(
+                                                    Opstr,
+                                                    xa_air_inst_args(Inst),
+                                                    xa_air_inst_dsts(Inst),
+                                                    Valtbl,
+                                                    DataMap,
+                                                    FnMap
+                                                )) of
+                                                    true ->
+                                                        case al_truthy(xa_air_v_any_call_op_p(Opstr)) of
+                                                            true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
+                                                            false -> Errs
+                                                        end;
+                                                    false ->
+                                                        xa_air_v_push_err(
+                                                            Errs,
+                                                            FnName,
+                                                            BlkName,
+                                                            xa_air_inst_src(Inst),
+                                                            ("Invalid operands or destinations for " ++ Opstr)
+                                                        )
+                                                end;
+                                                false -> case al_truthy(xa_air_v_typing_sys_op_p(Opstr)) of
+                                                    true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
+                                                    false -> xa_air_v_push_err(
                                                         Errs,
                                                         FnName,
                                                         BlkName,
                                                         xa_air_inst_src(Inst),
-                                                        ("Invalid operands or destinations for " ++ Opstr)
+                                                        ("No typing rule for AIR opcode " ++ Opstr)
                                                     )
-                                            end;
-                                            false -> case al_truthy(xa_air_v_typing_sys_op_p(Opstr)) of
-                                                true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
-                                                false -> xa_air_v_push_err(
-                                                    Errs,
-                                                    FnName,
-                                                    BlkName,
-                                                    xa_air_inst_src(Inst),
-                                                    ("No typing rule for AIR opcode " ++ Opstr)
-                                                )
+                                                end
                                             end
                                         end
                                     end

@@ -19,12 +19,13 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Options vec (11 slots):
+/// Options vec (12 slots):
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+/// 11:fp-contract ("", "off" or "fast")
 /// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 fn xal_default_cli_opts() -> Vec<Val> {
-    vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None]
+    vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, ""]
 }
 
 /// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
@@ -44,6 +45,12 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
             xal_parse_cli(rem, map_put(opts, 6, true))
         } else if (flag == "--verify-ir") {
             xal_parse_cli(rem, map_put(opts, 10, true))
+        } else if ((flag == "--fp-contract=fast") || (flag == "--fp-contract=off")) {
+            if (opts.len() < 12) {
+                (None, "Internal error: --fp-contract requires a 12-slot options vector")
+            } else {
+                xal_parse_cli(rem, map_put(opts, 11, (&flag[14..flag.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+            }
         } else if (flag == "--strict-types") {
             if (al_at(opts, 9) == "notc") {
                 (None, "CLI error: --strict-types cannot be combined with --no-typecheck")

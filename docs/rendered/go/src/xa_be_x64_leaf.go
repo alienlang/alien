@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3222,5 +3222,27 @@ func xaBeX64VsfInsts(insts any, i any, n any, fm any, acc any) any {
 			return xaBeX64VsfInsts(insts, alWrap((i + 1)), n, fm, alCons(ins, acc))
 		}
 	}
+}
+
+// Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+// rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+func xaBeX64Tier2OutBytes(x any) any {
+	return 0
+}
+
+// True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+func xaBeX64Tier2InP(x any) any {
+	return nil
+}
+
+// Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+func xaBeX64MirDumpRoot() any {
+	return "xa-air-mir-dump"
+}
+
+// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
+// `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+func xaBeX64Tier2DumpEv(afn any, ninsts any) any {
+	return ""
 }
 

@@ -37,6 +37,12 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
 function al_list_head_or(xs, d) { // head of list or default
   if (xs === null || xs === undefined) return d;
   if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
@@ -46,7 +52,7 @@ function al_list_head_or(xs, d) { // head of list or default
 /** Return the single-line CLI usage string for alien-link. */
 /** @returns {string} */
 function xalUsageLine() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -110,7 +116,7 @@ function xaCliMain() {
       const workers = al_at(opts, 4n);
       const bssSz = al_at(opts, 5n);
       const asJson = al_at(opts, 6n);
-      const mode = xalCompilerBuildMode(al_at(opts, 9n), al_at(opts, 10n));
+      const mode = xalCompilerBuildMode(al_at(opts, 9n), al_at(opts, 10n), al_vec_get_or(opts, 11n, ""));
       const target = al_at(opts, 8n);
       if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
         print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");

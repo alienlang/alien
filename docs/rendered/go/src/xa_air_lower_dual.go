@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -595,7 +595,7 @@ func xaAirLDualSigs(ks any, fs any) any {
 }
 
 // Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
-// its worker, so the worker's code directly follows the wrapper's.
+// its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
 func xaAirLDualSplit(defs any, rdefs any, duals any, cmod any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
@@ -607,7 +607,7 @@ func xaAirLDualSplit(defs any, rdefs any, duals any, cmod any, acc any) any {
 			alTail(rdefs),
 			duals,
 			cmod,
-			func() any { if (stringp(nth(0, d)) && alTruthy(xaSbHasP(nth(0, d), duals))) { return alCons(alCons(xaAirLDualWname(nth(0, d)), alTail(nd)), alCons(xaAirLDualWrapper(d, cmod), acc)) }; return alCons(nd, acc) }(),
+			func() any { if (stringp(nth(0, d)) && alTruthy(xaSbHasP(nth(0, d), duals))) { return alCons(xaAirLWorkerDropGuards(alCons(xaAirLDualWname(nth(0, d)), alTail(nd))), alCons(xaAirLDualWrapper(d, cmod), acc)) }; return alCons(nd, acc) }(),
 		)
 	}
 }
@@ -1375,5 +1375,216 @@ func xaAirLDualPushLast(forms any, stk any) any {
 	} else {
 		return stk
 	}
+}
+
+// GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+func xaAirIntGprArgCount(target any) any {
+	if (vecp(target) && alEqual(xaAirRaTgtName(target), "aarch64")) {
+		return 8
+	} else {
+		return 6
+	}
+}
+
+// FP argument registers the direct conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+// all of them when it has fewer (6 on Win64).
+func xaAirIntFpArgCount(target any) any {
+	n := xaListLen(xaAirRaTgtFp(target))
+	if (n < 8) {
+		return n
+	} else {
+		return 8
+	}
+}
+
+// Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps`, onto `acc` (reversed).
+func xaAirIntArgEntries(reps any, target any, gidx any, fidx any, eidx any, acc any) any {
+	if (reps == nil) {
+		return acc
+	} else {
+		rk := xaAirRaRepKind(xaAirRaNormRep(alHead(reps)))
+		fpP := (alEq(rk, alSym("fp")) || alEq(rk, alSym("simd")))
+		if (alTruthy(fpP) && (fidx < xaAirIntFpArgCount(target))) {
+			return xaAirIntArgEntries(
+				alTail(reps),
+				target,
+				gidx,
+				alWrap((fidx + 1)),
+				eidx,
+				alCons([]any{alSym("fp"), nth(fidx, xaAirRaTgtFp(target))}, acc),
+			)
+		} else if alTruthy(fpP) {
+			return xaAirIntArgEntries(
+				alTail(reps),
+				target,
+				gidx,
+				alWrap((fidx + 1)),
+				alWrap((eidx + func() any { if alEq(rk, alSym("simd")) { return 2 }; return 1 }())),
+				alCons([]any{alSym("extra"), eidx, rk}, acc),
+			)
+		} else if (gidx < xaAirIntGprArgCount(target)) {
+			return xaAirIntArgEntries(
+				alTail(reps),
+				target,
+				alWrap((gidx + 1)),
+				fidx,
+				eidx,
+				alCons([]any{alSym("gpr"), gidx}, acc),
+			)
+		} else {
+			return xaAirIntArgEntries(
+				alTail(reps),
+				target,
+				alWrap((gidx + 1)),
+				fidx,
+				alWrap((eidx + 1)),
+				alCons([]any{alSym("extra"), eidx, alSym("gpr")}, acc),
+			)
+		}
+	}
+}
+
+// Result entries `(gpr R)`, `(fp REG)` or `(mv-root K)` of the ordered result reps `reps`, onto `acc` (reversed).
+func xaAirIntRetEntries(reps any, target any, gidx any, fidx any, acc any) any {
+	if (reps == nil) {
+		return acc
+	} else {
+		rk := xaAirRaRepKind(xaAirRaNormRep(alHead(reps)))
+		fpP := (alEq(rk, alSym("fp")) || alEq(rk, alSym("simd")))
+		trets := xaAirRaTgtRets(target)
+		if alTruthy(fpP) {
+			return xaAirIntRetEntries(
+				alTail(reps),
+				target,
+				gidx,
+				alWrap((fidx + 1)),
+				alCons(func() any { if (fidx < xaAirIntFpArgCount(target)) { return []any{alSym("fp"), nth(fidx, xaAirRaTgtFp(target))} }; return []any{alSym("fp-overflow"), fidx} }(), acc),
+			)
+		} else if (gidx < xaListLen(trets)) {
+			return xaAirIntRetEntries(
+				alTail(reps),
+				target,
+				alWrap((gidx + 1)),
+				fidx,
+				alCons([]any{alSym("gpr"), nth(gidx, trets)}, acc),
+			)
+		} else {
+			return xaAirIntRetEntries(
+				alTail(reps),
+				target,
+				alWrap((gidx + 1)),
+				fidx,
+				alCons([]any{alSym("mv-root"), alWrap((gidx - xaListLen(trets)))}, acc),
+			)
+		}
+	}
+}
+
+// Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+// `raw-f64-v2`, `raw-mv`); the stub ignores `conv` and returns today's layout for every convention.
+func xaAirIntArgLayout(target any, conv any, preps any, rreps any) any {
+	return []any{
+		xaAirListToVec(reverse(xaAirIntArgEntries(preps, target, 0, 0, 0, nil))),
+		xaAirListToVec(reverse(xaAirIntRetEntries(rreps, target, 0, 0, nil))),
+		[]any{8, 0, 8},
+	}
+}
+
+// Argument entry of position `pos` in layout `lay`.
+func xaAirIntArgSlot(lay any, pos any) any {
+	return alVecRef(nth(0, lay), pos)
+}
+
+// Result entry of position `pos` in layout `lay`.
+func xaAirIntRetSlot(lay any, pos any) any {
+	return alVecRef(nth(1, lay), pos)
+}
+
+// True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule).
+func xaAirIntFpArgRegP(lay any, fidx any) bool {
+	return (fidx < func() any { if (lay == nil) { return 8 }; return nth(0, nth(2, lay)) }())
+}
+
+// True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule).
+func xaAirIntFpRetRegP(lay any, fidx any) bool {
+	return (fidx < func() any { if (lay == nil) { return 8 }; return nth(2, nth(2, lay)) }())
+}
+
+// Layout a call-side consumer derives from the call instruction `ins` alone (its reserved `(abi ...)` clause), or nil
+// for today's convention. No instruction carries the clause until W13-B, so the stub always answers nil.
+func xaAirIntCallLayout(ins any, target any) any {
+	return nil
+}
+
+// Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed).
+func xaAirIntParamTypes(params any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		pty := xaAirVParamType(alHead(params))
+		return xaAirIntParamTypes(
+			alTail(params),
+			alCons(func() any { if (pty == nil) { return "val" }; return pty }(), acc),
+		)
+	}
+}
+
+// Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+func xaAirIntMfnParamReps(vregs any, params any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		rep := xaAirRaVidRep(vregs, alHead(params))
+		return xaAirIntMfnParamReps(
+			vregs,
+			alTail(params),
+			alCons(func() any { if (rep == nil) { return "val" }; return rep }(), acc),
+		)
+	}
+}
+
+// Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+// parameters) under `target`, read by entry, return and RA-preference consumers; nil without a function or target.
+// The stub derives today's legacy layout, so every consumer keeps its current registers.
+func xaAirIntFnLayout(fn any, target any) any {
+	if (!vecp(target)) {
+		return nil
+	} else if (pairp(fn) && alEq(alHead(fn), alSym("air-fn"))) {
+		return xaAirIntArgLayout(
+			target,
+			alSym("legacy"),
+			reverse(xaAirIntParamTypes(xaAirFnParams(fn), nil)),
+			xaAirFnRets(fn),
+		)
+	} else if (vecp(fn) && (alLen(fn) > 3) && alEq(alVecRef(fn, 0), alSym("ra-mfn"))) {
+		blks := alVecRef(fn, 3)
+		return xaAirIntArgLayout(
+			target,
+			alSym("legacy"),
+			func() any { if (alLen(blks) > 0) { return reverse(xaAirIntMfnParamReps(alVecRef(fn, 2), alVecRef(alVecRef(blks, 0), 3), nil)) }; return nil }(),
+			nil,
+		)
+	} else {
+		return nil
+	}
+}
+
+// Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+// the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+func xaAirIntTermLayout(tm any, tmOp any, fnLay any, target any) any {
+	if alEqual(tmOp, "ret") {
+		return fnLay
+	} else if (alEqual(tmOp, "tailcall") || alEqual(tmOp, "tailcall.u")) {
+		return xaAirIntCallLayout(tm, target)
+	} else {
+		return nil
+	}
+}
+
+// XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+// finalized guard-eliding worker of the AIR-L module `lmod` (ordered params and rets with rep, class and location, and
+// the dropped guards), called through xa-xao-abi-desc-emit. No worker exists yet, so `obj` is returned unchanged.
+func xaAirDualAbiDesc(cmod any, lmod any, xao7P any, obj any) any {
+	return obj
 }
 

@@ -29,6 +29,11 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_list_head_or(xs, d):  # head of list or default when empty
     if xs is None: return d
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
@@ -36,7 +41,7 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrlist) -> bool:
@@ -96,7 +101,7 @@ def xa_cli_main() -> int:
             workers = al_at(opts, 4)
             bss_sz = al_at(opts, 5)
             as_json = al_at(opts, 6)
-            mode = xal_compiler_build_mode(al_at(opts, 9), al_at(opts, 10))
+            mode = xal_compiler_build_mode(al_at(opts, 9), al_at(opts, 10), al_vec_get_or(opts, 11, ""))
             target = al_at(opts, 8)
             if (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")

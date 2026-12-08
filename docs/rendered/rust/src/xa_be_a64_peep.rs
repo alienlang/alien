@@ -807,6 +807,7 @@ pub fn xa_be_a64_elide_pure_leaf_frame(ir: Val, no_tc_p: Val, noguard_p: Val, co
         al_truthy(&(noguard_p)) &&
         (!al_truthy(&(counted_p))) &&
         (!al_truthy(&(has_fp))) &&
+        (!al_truthy(&(xa_be_a64_tier2_in_p(ir)))) &&
         al_truthy(&(xa_be_a64_pure_leaf_scan(ir, 0)))) {
         xa_be_a64_pure_leaf_strip(ir, None)
     } else {

@@ -1272,14 +1272,19 @@
             (t (values t (car (at pr 1)) nil))))))))
 
 ;; Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
-;; (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
+;; (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model. A
+;; `-v2` root (xav-mir-dump-root-info) must carry the evidence element on every entry, which is then stripped.
 (def xcb-split-dump (form)
-  (cond
-    ((not (pairp form)) (values nil nil nil "dump root must be a list" "x64"))
-    ((equal (xav-air-id (car form)) "air-module") (values t form nil nil "x64"))
-    ((and (equal (xav-air-id (car form)) "xa-air-mir-dump") (fx= (xav-list-len form) 5)) (values t (nth 3 form) (nth 4 form) nil "x64"))
-    ((and (equal (xav-air-id (car form)) "xa-air-a64-mir-dump") (fx= (xav-list-len form) 5)) (values t (nth 3 form) (nth 4 form) nil "a64"))
-    (t (values nil nil nil "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)" "x64"))))
+  (let ((ri (if (pairp form) (xav-mir-dump-root-info (car form)) nil)))
+    (cond
+      ((not (pairp form)) (values nil nil nil "dump root must be a list" "x64"))
+      ((equal (xav-air-id (car form)) "air-module") (values t form nil nil "x64"))
+      ((and (pairp ri) (xav-mir-dump-len-ok-p ri form))
+       (let ((ee (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form))))
+         (if (null ee)
+           (values t (nth 3 form) (xav-mir-dump-strip-ev-fns (nth 4 form)) nil (nth 0 ri))
+           (values nil nil nil ee (nth 0 ri)))))
+      (t (values nil nil nil "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)" "x64")))))
 
 ;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
 ;; stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved

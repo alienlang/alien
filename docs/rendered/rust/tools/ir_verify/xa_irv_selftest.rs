@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 0 structs | 26 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -5528,6 +5528,27 @@ fn xav_st_shape_errors(rt_tbls: Vec<Val>) -> Option<String> {
         "empty AIR/MIR dump was not rejected"
     } else if okv.is_none() {
         errv
+    } else {
+        xav_st_v2_dump_err(rt_tbls)
+    }
+}
+
+/// Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
+/// form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+// local
+fn xav_st_v2_dump_err(rt_tbls: Vec<Val>) -> Option<String> {
+    let c = head(xav_sh_unit_cases());
+    let ent = vec!["xfn_p", nth(1, c), 80, true, nth(2, c), None];
+    let eve = vec!["xfn_p", nth(1, c), 80, true, nth(2, c), None, vec![sym("ev"), 1, sym("sec")]];
+    let good = vec![sym("xa-air-mir-dump-v2"), "v2", None, None, vec![eve], vec![sym("rt-air-v1")]];
+    let bad = vec![sym("xa-air-mir-dump-v2"), "v2", None, None, vec![ent], vec![sym("rt-air-v1")]];
+    let (ok1, m1, _a1, _f1, _i1) = xav_verify_air_form_rt(good, rt_tbls);
+    let (ok2, m2, _a2, _f2, _i2) = xav_verify_air_form_rt(bad, rt_tbls);
+    if ok1.is_none() {
+        concat("6-element -v2 x86-64 MIR dump was rejected: ", m1)
+    } else if (al_truthy(&(ok2)) ||
+        (!(al_truthy(&(xav_str_contains_p(m2, "lacks its (ev 1 ...) evidence element")))))) {
+        "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
     } else {
         None
     }

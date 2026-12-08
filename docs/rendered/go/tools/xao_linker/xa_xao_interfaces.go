@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 251 fns, 0 structs | 48 effectful]
+// [Alien pure view (go) | 252 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -696,11 +696,12 @@ func xalXao6MissingErrP(outS string, errS string) bool {
 }
 
 // Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+// `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
 // !caps: (!io !fs !exec)
-func xalCompileOneXaoExec(cmd XalStrlist, tmpXao1 string, verifyIr bool) any {
+func xalCompileOneXaoExec(cmd XalStrlist, tmpXao1 string, dd XalStrlist) any {
 	tail := append(
 		[]any{"--raw", "--out", tmpXao1},
-		func() any { if alTruthy(verifyIr) { return []any{"--", "--verify-ir"} }; return nil }(),
+		func() any { if (dd == nil) { return nil }; return alCons("--", dd) }(),
 	)
 	x6Cmd := xalXao6Cmd(cmd)
 	if (x6Cmd == nil) {
@@ -725,12 +726,12 @@ func xalCompileOneXaoNt(cmd XalStrlist, outXao2 string, label string, cacheDir s
 	return xalCompileOneXaoMode(cmd, outXao2, label, cacheDir, tag, key, ts, nil)
 }
 
-// Compile and authenticate a cache object under the job's explicit verification mode.
+// Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
 // local
 // !caps: (!io !fs !exec)
-func xalCompileOneXaoMode(cmd XalStrlist, outXao2 string, label string, cacheDir string, tag string, key string, ts string, verifyIr bool) any {
+func xalCompileOneXaoMode(cmd XalStrlist, outXao2 string, label string, cacheDir string, tag string, key string, ts string, dd XalStrlist) any {
 	tmpXao1 := xalPathJoin(cacheDir, alCat(".tmp_x1_", tag, "_", ts, ".xao"))
-	res := xalCompileOneXaoExec(cmd, tmpXao1, verifyIr)
+	res := xalCompileOneXaoExec(cmd, tmpXao1, dd)
 	rc := alHead(res)
 	outS := alHead(alTail(res))
 	errS := nth(2, res)
@@ -963,12 +964,14 @@ func xalExecMexpJobNt(job []any, ts string) any {
 	}
 }
 
-// Encode verification in the compiler build mode used by both cache keys and worker jobs.
-func xalCompilerBuildMode(tcMode string, verifyIr bool) string {
-	if alTruthy(verifyIr) {
-		return alCat(tcMode, "+verify-ir")
+// Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+// `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+func xalCompilerBuildMode(tcMode string, verifyIr bool, fpc string) string {
+	m := func() any { if alTruthy(verifyIr) { return alCat(tcMode, "+verify-ir") }; return tcMode }()
+	if alEqual(fpc, "fast") {
+		return alCat(m, "+fp-contract=fast")
 	} else {
-		return tcMode
+		return m
 	}
 }
 
@@ -977,15 +980,24 @@ func xalVerifyIrModeP(mode string) bool {
 	return (stringFind(mode, "+verify-ir", 0) >= 0)
 }
 
-// Recover the typecheck mode from an internally constructed compiler build mode.
+// Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
 // local
 func xalBuildTcMode(mode string) string {
-	i := stringFind(mode, "+verify-ir", 0)
+	i := stringFind(mode, "+", 0)
 	if (i < 0) {
 		return mode
 	} else {
 		return alSub(mode, 0, i)
 	}
+}
+
+// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+// local
+func xalBuildDdFlags(mode string) XalStrlist {
+	return append(
+		func() any { if alTruthy(xalVerifyIrModeP(mode)) { return []any{"--verify-ir"} }; return nil }(),
+		func() any { if (stringFind(mode, "+fp-contract=fast", 0) >= 0) { return []any{"--fp-contract=fast"} }; return nil }(),
+	)
 }
 
 // Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -1006,7 +1018,7 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 			label,
 			alAt(job, 7),
 			ts,
-			alVecGetOr(job, 8, nil),
+			func() any { if alTruthy(alVecGetOr(job, 8, nil)) { return []any{"--verify-ir"} }; return nil }(),
 		)
 	} else {
 		srcPath := alAt(job, 2)
@@ -1089,7 +1101,7 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 				tag,
 				alAt(job, 7),
 				ts,
-				xalVerifyIrModeP(mode),
+				xalBuildDdFlags(mode),
 			)
 			sysUnlink(extTmp)
 			sysUnlink(srcTmp)
@@ -3019,10 +3031,13 @@ func xalXifParseLoop(text string, pos int64, n int64, seenT bool, trigs XalStrli
 	}
 }
 
-// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
-func xalXifParse(text string) (any, any) {
+// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+// W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
+func xalXifParse(text string) any {
 	if (!(alTruthy(stringEqAt(text, 0, "XIF1\n")))) {
-		return nil, "Invalid interface header"
+		return alValues(nil, "Invalid interface header")
+	} else if (!alTruthy(xaXaoAbiEntryCheck(text))) {
+		return alValues(nil, "Invalid interface abi-entry record")
 	} else {
 		return xalXifParseLoop(text, 5, alLen(text), nil, nil, nil, nil)
 	}

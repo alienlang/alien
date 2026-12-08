@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -18,6 +18,102 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+/// `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+pub fn xav_mir_dump_root_info(root: Val) -> Val {
+    let id = xav_air_id(root);
+    if (id == "xa-air-mir-dump") {
+        vec!["x64", 1]
+    } else if (id == "xa-air-mir-dump-v2") {
+        vec!["x64", 2]
+    } else if (id == "xa-air-a64-mir-dump") {
+        vec!["a64", 1]
+    } else if (id == "xa-air-a64-mir-dump-v2") {
+        vec!["a64", 2]
+    } else {
+        None
+    }
+}
+
+/// True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design).
+pub fn xav_mir_ev_elem_p(x: Val) -> bool {
+    (pairp(x) && ((xav_list_len(x) >= 2) && ((xav_air_id(head(x)) == "ev") && (nth(1, x) == 1))))
+}
+
+/// MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+/// elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+pub fn xav_mir_dump_strip_ev(fe: Val) -> Val {
+    if (pairp(fe) && (xav_list_len(fe) == 7) && al_truthy(&(xav_mir_ev_elem_p(nth(6, fe))))) {
+        vec![nth(0, fe), nth(1, fe), nth(2, fe), nth(3, fe), nth(4, fe), nth(5, fe)]
+    } else {
+        fe
+    }
+}
+
+/// Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+/// list is returned as is so the callers' shape checks still see it.
+pub fn xav_mir_dump_strip_ev_fns(fents: Val) -> Val {
+    if (pairp(fents) && (xav_list_len(fents) >= 0)) {
+        xav_mir_dump_strip_ev_loop(fents, None)
+    } else {
+        fents
+    }
+}
+
+/// Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list.
+// local
+fn xav_mir_dump_strip_ev_loop(fents: Val, acc: Val) -> Val {
+    if pairp(fents) {
+        xav_mir_dump_strip_ev_loop(tail(fents), cons(xav_mir_dump_strip_ev(head(fents)), acc))
+    } else {
+        reverse(acc)
+    }
+}
+
+/// First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+/// carry none and always pass.
+pub fn xav_mir_dump_ev_err(version: Val, fents: Val) -> Option<String> {
+    if (!(version == 2)) {
+        None
+    } else if (!pairp(fents)) {
+        None
+    } else if (!(pairp(head(fents)) &&
+        (xav_list_len(head(fents)) == 7) &&
+        al_truthy(&(xav_mir_ev_elem_p(nth(6, head(fents))))))) {
+        concat("-v2 MIR dump entry lacks its (ev 1 ...) evidence element: ", (if (pairp(head(fents)) && stringp(head(head(fents)))) { head(head(fents)) } else { "?" }))
+    } else {
+        xav_mir_dump_ev_err(version, tail(fents))
+    }
+}
+
+/// `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+/// ("x64" or "a64"), else nil.
+pub fn xav_mir_dump_root_of(form: Val, arch: String) -> Val {
+    let ri = (if pairp(form) { xav_mir_dump_root_info(head(form)) } else { None });
+    if (pairp(ri) && (head(ri) == arch)) {
+        ri
+    } else {
+        None
+    }
+}
+
+/// True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
+/// `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+pub fn xav_mir_dump_len_ok_p(ri: Val, form: Val) -> bool {
+    let n = xav_list_len(form);
+    ((n == 5) || (pairp(ri) && ((nth(1, ri) == 2) && (n == 6))))
+}
+
+/// `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
+pub fn xav_mir_dump_form_ev_err(form: Val, arch: String) -> Option<String> {
+    let ri = xav_mir_dump_root_of(form, arch);
+    if pairp(ri) {
+        xav_mir_dump_ev_err(nth(1, ri), nth(4, form))
+    } else {
+        None
+    }
+}
 
 /// True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 /// `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the

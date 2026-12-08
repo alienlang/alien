@@ -565,7 +565,13 @@ pub fn xa_acr_front_opts(forms: Val, o2_p: Val, preempt_p: Val, jit_msg: Val, ca
         let cmod0 = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(cmod01) } else { cmod01 });
         let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
         let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
-        let par_p = (xa_cmod_sandbox_p(cmod0).is_none() && (xa_cmod_caps(cmod0).is_none() && (n_f0 >= 160)));
+        let par_p = (
+            xa_cmod_sandbox_p(cmod0).is_none() &&
+            (
+                xa_cmod_caps(cmod0).is_none() &&
+                ((n_f0 >= 160) && xa_air_wproof_module_proposals_p(cmod0).is_none())
+            )
+        );
         let lw = xa_acr_c_front_lower(cmod0, top_fn, xa_air_build_fn_lbl_map(cmod0, top_fn), par_p);
         let cmod0b = nth(1, lw);
         let lmod = nth(3, lw);

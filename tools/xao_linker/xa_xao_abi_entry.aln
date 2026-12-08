@@ -1,0 +1,72 @@
+;;; tools/xao_linker/xa_xao_abi_entry.aln -- XIF1 `abi-entry` link checks for guard-eliding workers (W13-C shard;
+;;; W13-0 stub). Track W13-C replaces the stubs with the Section 7.4 rules of docs/AIR-PARETO-W13-DESIGN.md: the
+;;; importer record and provider descriptor match, the pinned owner of every `__air_w_<h16>_<name>` alias, and the
+;;; direct-call shape of every relocation against it (one linear decode of x86-64 `.text`, AArch64 `CALL26` / `JUMP26`).
+;;; The whole link check runs here (xa-xao-abi-entry-verify-links, called by xal-verify-abi-rels) with every object, the
+;;; target and the alias owners at hand. No object or interface carries such a record or alias before W13-B/C, so the
+;;; stubs accept every relocation they see.
+
+;; Vet the `abi-entry` records of one XIF1 interface text before it is parsed; the stub accepts every interface.
+(def xa-xao-abi-entry-check ((text str)) -> bool t)
+
+;; True when the relocation against worker alias `sym` in linked object `obj` (index `oi`) is a checked direct call
+;; or jump backed by a matching importer record and provider descriptor, given every linked object `iobjs`, the target
+;; (`is-a64`) and the alias owners `owners` (alias -> defining object index); the stub accepts it.
+(def xa-xao-abi-entry-rel-ok-p ((sym str) (oi i64) (obj vec) (iobjs (list xal-IdxObjPair)) (is-a64 bool)
+                                (owners xal-IntMap)) -> bool
+  t)
+
+;; `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
+;; `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+(def xa-xao-abi-entry-owners-bin ((bin str) (pos i64) (n i64) (oi i64) (owners xal-IntMap)) -> vec
+  (if (fx>= pos n)
+    (vec owners nil)
+    (let* ((slen (xal-read-u32-at bin (fx+ pos 4)))
+           (s0 (fx+ pos 8))
+           (sym (xal-read-slice-at bin s0 slen "def sym"))
+           (w-p (string-eq-at sym 0 "__air_w_"))
+           (prev (if w-p (get owners sym) nil)))
+      (cond
+        ((not w-p) (xa-xao-abi-entry-owners-bin bin (fx+ s0 slen) n oi owners))
+        ((and (not (null prev)) (not (fx= prev oi)))
+         (vec owners (cat "Link error: guard-eliding worker alias " sym " is defined twice or by a foreign object")))
+        (t (xa-xao-abi-entry-owners-bin bin (fx+ s0 slen) n oi (put owners sym oi)))))))
+
+;; `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
+;; (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+(def xa-xao-abi-entry-owners ((iobjs (list xal-IdxObjPair)) (owners xal-IntMap)) -> vec
+  (if (null iobjs)
+    (vec owners nil)
+    (let ((oi (car (car iobjs)))
+          (obj (cdr (car iobjs))))
+      (if (or (at obj 2) (not (xal-obj-has-local-pfx (at obj 0))))
+        (xa-xao-abi-entry-owners (cdr iobjs) owners)
+        (let* ((r1 (xa-xao-abi-entry-owners-bin (at obj 7) 0 (len (at obj 7)) oi owners))
+               (r2 (if (at r1 1) r1 (xa-xao-abi-entry-owners-bin (at obj 15) 0 (len (at obj 15)) oi (at r1 0)))))
+          (if (at r2 1) r2 (xa-xao-abi-entry-owners (cdr iobjs) (at r2 0))))))))
+
+;; First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
+;; worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
+(def xa-xao-abi-entry-obj-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj vec) (ctx vec)) -> any
+  (if (fx>= pos n)
+    nil
+    (bind (sym npos) (xal-read-str-at rbin pos)
+      (if (and (string-eq-at sym 0 "__air_w_")
+               (not (xa-xao-abi-entry-rel-ok-p sym oi obj (at ctx 0) (at ctx 1) (at ctx 2))))
+        (cat "Link error: relocation against guard-eliding worker alias " sym " in " (str (at obj 0))
+             " is not a checked direct call")
+        (xa-xao-abi-entry-obj-rels rbin npos n oi obj ctx)))))
+
+;; First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
+(def xa-xao-abi-entry-rels-loop ((xs (list xal-IdxObjPair)) (ctx vec)) -> any
+  (if (null xs)
+    nil
+    (let* ((obj (cdr (car xs)))
+           (err (xa-xao-abi-entry-obj-rels (at obj 13) 0 (len (at obj 13)) (car (car xs)) obj ctx)))
+      (if err err (xa-xao-abi-entry-rels-loop (cdr xs) ctx)))))
+
+;; Full `abi-entry` link check over every linked object `iobjs` for the target `is-a64`: pin each worker alias to one
+;; defining object, then check every relocation against one; returns the first diagnostic or nil.
+(def xa-xao-abi-entry-verify-links ((iobjs (list xal-IdxObjPair)) (is-a64 bool)) -> any
+  (let ((ow (xa-xao-abi-entry-owners iobjs (map))))
+    (if (at ow 1) (at ow 1) (xa-xao-abi-entry-rels-loop iobjs (vec iobjs is-a64 (at ow 0))))))

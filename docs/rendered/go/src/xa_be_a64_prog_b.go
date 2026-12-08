@@ -1219,7 +1219,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	sb := xaCmodSandboxP(cmod0)
 	bcloTbl := xaAirRtBcloTable()
-	if ((verifyIr == nil) && (sb == nil) && (nF0 >= 64)) {
+	if ((verifyIr == nil) && (sb == nil) && (nF0 >= 64) && (xaAirWproofModuleProposalsP(cmod0) == nil)) {
 		sr := xaAirLScanCmod(cmod0, topFn, nil)
 		if alTruthy(xaAirErrP(sr)) {
 			panic(alTail(sr))

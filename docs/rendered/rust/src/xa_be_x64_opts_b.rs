@@ -570,6 +570,7 @@ pub fn xa_be_x64_trim_frame(ir_list: Val, fr: Val) -> Val {
     let top_used = xa_be_x64_fr_top_used(fr);
     if (al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
         (xa_be_x64_fr_alloca_base(fr) < 0) ||
+        (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
         pos_prof.is_none() ||
         top_used.is_none()) {
         ir_list
@@ -1020,7 +1021,9 @@ pub fn xa_be_x64_rcs_can_strip_frame_p(xs: Val, seen_pro: Val) -> Val {
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if (ins == vec![22, 4, 11]) {
+        if ((!al_truthy(&(seen_pro))) && al_truthy(&(xa_be_x64_tier2_in_p(xs)))) {
+            None
+        } else if (ins == vec![22, 4, 11]) {
             xa_be_x64_rcs_can_strip_frame_p(tail(xs), seen_pro)
         } else if ((!al_truthy(&(seen_pro))) &&
             (ins == vec![18, 5]) &&
@@ -4476,6 +4479,8 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
     if (ir1.is_none() ||
         (!al_truthy(&(noguard_p))) ||
         al_truthy(&(has_fp_get_p)) ||
+        (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
+        al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
         al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
         al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
         (!al_truthy(&(no_tc_p)))) {

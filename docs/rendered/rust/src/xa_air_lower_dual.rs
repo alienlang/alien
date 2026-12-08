@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,6 +14,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// True when dual entries may be built: not for an `.xao` unit (other units call its names directly), the sandbox (its
@@ -396,7 +397,7 @@ pub fn xa_air_l_dual_sigs(ks: Val, fs: Val) -> Val {
 }
 
 /// Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
-/// its worker, so the worker's code directly follows the wrapper's.
+/// its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
 pub fn xa_air_l_dual_split(defs: Val, rdefs: Val, duals: Val, cmod: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
@@ -404,7 +405,10 @@ pub fn xa_air_l_dual_split(defs: Val, rdefs: Val, duals: Val, cmod: Val, acc: Va
         let d = head(defs);
         let nd = head(rdefs);
         xa_air_l_dual_split(tail(defs), tail(rdefs), duals, cmod, if (stringp(nth(0, d)) && al_truthy(&(xa_sb_has_p(nth(0, d), duals)))) {
-            cons(cons(xa_air_l_dual_wname(nth(0, d)), tail(nd)), cons(xa_air_l_dual_wrapper(d, cmod), acc))
+            cons(
+                xa_air_l_worker_drop_guards(cons(xa_air_l_dual_wname(nth(0, d)), tail(nd))),
+                cons(xa_air_l_dual_wrapper(d, cmod), acc)
+            )
         } else {
             cons(nd, acc)
         })
@@ -1099,5 +1103,164 @@ pub fn xa_air_l_dual_push_last(forms: Val, stk: Val) -> Val {
     } else {
         stk
     }
+}
+
+/// GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+pub fn xa_air_int_gpr_arg_count(target: Val) -> Val {
+    if (vecp(target) && (xa_air_ra_tgt_name(target) == "aarch64")) {
+        8
+    } else {
+        6
+    }
+}
+
+/// FP argument registers the direct conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+/// all of them when it has fewer (6 on Win64).
+pub fn xa_air_int_fp_arg_count(target: Val) -> Val {
+    let n = xa_list_len(xa_air_ra_tgt_fp(target));
+    if (n < 8) {
+        n
+    } else {
+        8
+    }
+}
+
+/// Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps`, onto `acc` (reversed).
+pub fn xa_air_int_arg_entries(reps: Val, target: Val, gidx: Val, fidx: Val, eidx: Val, acc: Val) -> Val {
+    if reps.is_none() {
+        acc
+    } else {
+        let rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(head(reps)));
+        let fp_p = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+        if (al_truthy(&(fp_p)) && (fidx < xa_air_int_fp_arg_count(target))) {
+            xa_air_int_arg_entries(tail(reps), target, gidx, al_wrap((fidx + 1)), eidx, cons(vec![sym("fp"), nth(fidx, xa_air_ra_tgt_fp(target))], acc))
+        } else if al_truthy(&(fp_p)) {
+            xa_air_int_arg_entries(tail(reps), target, gidx, al_wrap((fidx + 1)), al_wrap((eidx + (if al_eq(rk, sym("simd")) { 2 } else { 1 }))), cons(vec![sym("extra"), eidx, rk], acc))
+        } else if (gidx < xa_air_int_gpr_arg_count(target)) {
+            xa_air_int_arg_entries(tail(reps), target, al_wrap((gidx + 1)), fidx, eidx, cons(vec![sym("gpr"), gidx], acc))
+        } else {
+            xa_air_int_arg_entries(tail(reps), target, al_wrap((gidx + 1)), fidx, al_wrap((eidx + 1)), cons(vec![sym("extra"), eidx, sym("gpr")], acc))
+        }
+    }
+}
+
+/// Result entries `(gpr R)`, `(fp REG)` or `(mv-root K)` of the ordered result reps `reps`, onto `acc` (reversed).
+pub fn xa_air_int_ret_entries(reps: Val, target: Val, gidx: Val, fidx: Val, acc: Val) -> Val {
+    if reps.is_none() {
+        acc
+    } else {
+        let rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(head(reps)));
+        let fp_p = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+        let trets = xa_air_ra_tgt_rets(target);
+        if al_truthy(&(fp_p)) {
+            xa_air_int_ret_entries(tail(reps), target, gidx, al_wrap((fidx + 1)), cons(
+                if (fidx < xa_air_int_fp_arg_count(target)) {
+                    vec![sym("fp"), nth(fidx, xa_air_ra_tgt_fp(target))]
+                } else {
+                    vec![sym("fp-overflow"), fidx]
+                },
+                acc
+            ))
+        } else if (gidx < xa_list_len(trets)) {
+            xa_air_int_ret_entries(tail(reps), target, al_wrap((gidx + 1)), fidx, cons(vec![sym("gpr"), nth(gidx, trets)], acc))
+        } else {
+            xa_air_int_ret_entries(tail(reps), target, al_wrap((gidx + 1)), fidx, cons(vec![sym("mv-root"), al_wrap((gidx - xa_list_len(trets)))], acc))
+        }
+    }
+}
+
+/// Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+/// `raw-f64-v2`, `raw-mv`); the stub ignores `conv` and returns today's layout for every convention.
+pub fn xa_air_int_arg_layout(target: Val, conv: Val, preps: Val, rreps: Val) -> Val {
+    vec![
+        xa_air_list_to_vec(reverse(xa_air_int_arg_entries(preps, target, 0, 0, 0, None))),
+        xa_air_list_to_vec(reverse(xa_air_int_ret_entries(rreps, target, 0, 0, None))),
+        vec![8, 0, 8]
+    ]
+}
+
+/// Argument entry of position `pos` in layout `lay`.
+pub fn xa_air_int_arg_slot(lay: Val, pos: Val) -> Val {
+    al_vec_ref(nth(0, lay), pos)
+}
+
+/// Result entry of position `pos` in layout `lay`.
+pub fn xa_air_int_ret_slot(lay: Val, pos: Val) -> Val {
+    al_vec_ref(nth(1, lay), pos)
+}
+
+/// True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule).
+pub fn xa_air_int_fp_arg_reg_p(lay: Val, fidx: Val) -> bool {
+    (fidx < (if lay.is_none() { 8 } else { nth(0, nth(2, lay)) }))
+}
+
+/// True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule).
+pub fn xa_air_int_fp_ret_reg_p(lay: Val, fidx: Val) -> bool {
+    (fidx < (if lay.is_none() { 8 } else { nth(2, nth(2, lay)) }))
+}
+
+/// Layout a call-side consumer derives from the call instruction `ins` alone (its reserved `(abi ...)` clause), or nil
+/// for today's convention. No instruction carries the clause until W13-B, so the stub always answers nil.
+pub fn xa_air_int_call_layout(ins: Val, target: Val) -> Val {
+    None
+}
+
+/// Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed).
+pub fn xa_air_int_param_types(params: Val, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let pty = xa_air_v_param_type(head(params));
+        xa_air_int_param_types(tail(params), cons((if pty.is_none() { "val" } else { pty }), acc))
+    }
+}
+
+/// Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+pub fn xa_air_int_mfn_param_reps(vregs: Val, params: Val, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let rep = xa_air_ra_vid_rep(vregs, head(params));
+        xa_air_int_mfn_param_reps(vregs, tail(params), cons((if rep.is_none() { "val" } else { rep }), acc))
+    }
+}
+
+/// Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+/// parameters) under `target`, read by entry, return and RA-preference consumers; nil without a function or target.
+/// The stub derives today's legacy layout, so every consumer keeps its current registers.
+pub fn xa_air_int_fn_layout(fn_: Val, target: Val) -> Val {
+    if (!vecp(target)) {
+        None
+    } else if (pairp(fn_) && al_eq(head(fn_), sym("air-fn"))) {
+        xa_air_int_arg_layout(target, sym("legacy"), reverse(xa_air_int_param_types(xa_air_fn_params(fn_), None)), xa_air_fn_rets(fn_))
+    } else if (vecp(fn_) && (fn_.len() > 3) && al_eq(fn_[0], sym("ra-mfn"))) {
+        let blks = fn_[3];
+        xa_air_int_arg_layout(target, sym("legacy"), if (blks.len() > 0) {
+            reverse(xa_air_int_mfn_param_reps(fn_[2], blks[0][3], None))
+        } else {
+            None
+        }, None)
+    } else {
+        None
+    }
+}
+
+/// Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+/// the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+pub fn xa_air_int_term_layout(tm: Val, tm_op: Val, fn_lay: Val, target: Val) -> Val {
+    if (tm_op == "ret") {
+        fn_lay
+    } else if ((tm_op == "tailcall") || (tm_op == "tailcall.u")) {
+        xa_air_int_call_layout(tm, target)
+    } else {
+        None
+    }
+}
+
+/// XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+/// finalized guard-eliding worker of the AIR-L module `lmod` (ordered params and rets with rep, class and location, and
+/// the dropped guards), called through xa-xao-abi-desc-emit. No worker exists yet, so `obj` is returned unchanged.
+pub fn xa_air_dual_abi_desc(cmod: Val, lmod: Val, xao7_p: Val, obj: Val) -> Val {
+    obj
 }
 

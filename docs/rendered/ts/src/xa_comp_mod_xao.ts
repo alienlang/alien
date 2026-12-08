@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 7 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2498,7 +2498,7 @@ export function xaXaoUnpackExtforms(extforms: unknown): unknown {
     const _ok1 = xaXaoChkExtalist(head(extforms));
     const rawItems = head(tail(extforms));
     const _ok2 = xaXaoChkIfitems(rawItems);
-    const items = xaNteItems(rawItems);
+    const items = xaXaoAbiEntryStaleRebuild(xaNteItems(rawItems));
     const _t18 = xaTrefChkItemsT18(items, null, null);
     return cons(head(extforms), items);
   } else {
@@ -2683,7 +2683,7 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
+  const mod0 = xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid));
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
   const _ffi = xaFfiValidateMod(mod1a);
@@ -2770,11 +2770,11 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
   const ca = xaBeA64X86dataToA64Loop(reverse(c5), null);
   const cres = (al_truthy(xao7P) ? xaBeA64EncDataXaoBin(ca) : xaBeA64EncDataXao(ca));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao7P)) {
-    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, true, userTextEnd);
-  } else {
-    return xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
-  }
+  return xaXaoAbiDescEmit(mod5, lmod, xao7P, (
+    al_truthy(xao7P)
+      ? xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, true, userTextEnd)
+      : xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
+  ));
 }
 
 /** Compile one AArch64 module into `XAO1` text format. */
@@ -2863,5 +2863,98 @@ export function xaCompileXaoA64(forms: unknown, objid: unknown, extforms: unknow
 export function xaCompileXao7A64(forms: unknown, objid: unknown, extforms: unknown): unknown {
   const u = xaXaoUnpackExtforms(extforms);
   return xaCompileXao7A64Core(forms, objid, head(u), null, tail(u));
+}
+
+/**
+ * `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+ * Stage-0, where sys-argv is unavailable).
+ */
+/** @caps (!io !try) */
+export function xaCliFpContract(): unknown {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return xaCliFpContractLoop(xaObjCliAfterDd(tail(al_at(r, 1n))), null);
+  } else {
+    return null;
+  }
+}
+
+/** Last `--fp-contract=` value among the delimited driver flags `av`, or `v`. */
+export function xaCliFpContractLoop(av: unknown, v: unknown): unknown {
+  if ((av === null)) {
+    return v;
+  } else if (al_equal(head(av), "--fp-contract=fast")) {
+    return xaCliFpContractLoop(tail(av), "fast");
+  } else if (al_equal(head(av), "--fp-contract=off")) {
+    return xaCliFpContractLoop(tail(av), "off");
+  } else {
+    return xaCliFpContractLoop(tail(av), v);
+  }
+}
+
+/**
+ * Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+ * and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+ * build-mode suffix, which keys the XAO cache).
+ */
+export function xaXaoFpContractKey(mode: unknown): unknown {
+  if (al_equal(mode, "fast")) {
+    return "fp-contract=fast";
+  } else {
+    return "";
+  }
+}
+
+/**
+ * XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+ * xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+ */
+/** @caps (!io !try) */
+export function xaXaoCmodFpContract(cmod: unknown): unknown {
+  const k = xaXaoFpContractKey(xaCliFpContract());
+  if (al_equal(k, "")) {
+    return cmod;
+  } else {
+    return xaCmodSetCflags(cmod, xaXaoCflagsPut11(xaCmodCflags(cmod), 0n, k, null));
+  }
+}
+
+/** Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped). */
+export function xaXaoCflagsPut11(cf: unknown, i: unknown, k: unknown, acc: unknown): unknown {
+  if ((i === 11n)) {
+    return reverse(cons(k, acc));
+  } else {
+    return xaXaoCflagsPut11((pairp(cf) ? tail(cf) : null), al_wrap((i + 1n)), k, cons((pairp(cf) ? head(cf) : null), acc));
+  }
+}
+
+/** Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off). */
+export function xaCmodFpContractKey(cmod: unknown): unknown {
+  const k = xaNthSafe(11n, xaCmodCflags(cmod));
+  if (stringp(k)) {
+    return k;
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+ * finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+ */
+export function xaXaoAbiDescEmit(cmod: unknown, lmod: unknown, xao7P: unknown, obj: unknown): unknown {
+  return xaAirDualAbiDesc(cmod, lmod, xao7P, obj);
+}
+
+/**
+ * Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+ * XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+ */
+export function xaXaoAbiEntryStaleRebuild(items: unknown): unknown {
+  return xaXifAbiEntryStaleItems(items);
 }
 

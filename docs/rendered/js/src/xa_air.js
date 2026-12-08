@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 262 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1485,6 +1485,10 @@ function xaAirFactValidP(f) {
       );
     } else if ((al_equal(hd, "len-class") && al_equal(n, 2n))) {
       return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
+    } else if ((al_equal(hd, "len-lin") && (n >= 2n) && (n <= 6n))) {
+      return xaAirFactLenLinOkP(nth(1n, f), tail(tail(f)));
+    } else if ((al_equal(hd, "shape") && al_equal(n, 2n))) {
+      return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
     } else {
       return null;
     }
@@ -1493,14 +1497,100 @@ function xaAirFactValidP(f) {
   }
 }
 
+/** True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`. */
+function xaAirFactLenLinTermOkP(tm) {
+  return (
+    pairp(tm)
+      ? (
+        al_truthy(xaAirProperListP(tm))
+          ? (
+            (xaListLen(tm) === 2n)
+              ? (() => {
+                const c = nth(0n, tm);
+                const p = nth(1n, tm);
+                return (
+                  numberp(c) &&
+                  (
+                    al_bool((f64p(c) === null)) &&
+                    (al_bool((c >= 1n)) && (al_bool((c <= 65536n)) && (stringp(p) && al_bool((al_len(p) > 0n)))))
+                  )
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+ * 0..4 well-formed peer terms.
+ */
+function xaAirFactLenLinOkP(k, terms) {
+  return (
+    numberp(k)
+      ? (
+        (f64p(k) === null)
+          ? (
+            (k < 1099511627776n)
+              ? (
+                (k > -1099511627776n)
+                  ? (
+                    (pairp(terms) || (k >= 0n))
+                      ? ((xaListLen(terms) <= 4n) ? xaAirFactLenLinTermsOkP(terms) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`. */
+function xaAirFactLenLinTermsOkP(terms) {
+  if ((terms === null)) {
+    return true;
+  } else if ((!pairp(terms))) {
+    return null;
+  } else if (al_truthy(xaAirFactLenLinTermOkP(head(terms)))) {
+    return xaAirFactLenLinTermsOkP(tail(terms));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+ * such facts must be dropped or renamed whenever their carrier is copied out of that function.
+ */
+function xaAirFactPeerP(f) {
+  return (
+    pairp(f)
+      ? (
+        al_truthy(xaAirFactValidP(f))
+          ? (al_equal(head(f), "len-of") || (al_equal(head(f), "len-lin") && pairp(tail(tail(f)))))
+          : null
+      )
+      : null
+  );
+}
+
 /** Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata. */
 function xaAirFactDynP(f) {
   if ((!al_truthy(xaAirFactValidP(f)))) {
     return null;
   } else if (stringp(f)) {
     return (al_equal(f, "fix") || al_equal(f, "nonzero"));
-  } else if ((al_equal(head(f), "len-is") || al_equal(head(f), "len-class"))) {
+  } else if ((al_equal(head(f), "len-is") || al_equal(head(f), "len-class") || al_equal(head(f), "len-lin"))) {
     return null;
+  } else if (al_equal(head(f), "shape")) {
+    return true;
   } else {
     return true;
   }
@@ -1743,6 +1833,10 @@ function xaAirOpInfoLFl(op) {
     return ["l", "op", 3n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fmsub")) {
     return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "l.f16.widen")) {
+    return ["l", "op", 1n, 1n, 0n, 0n];
+  } else if (al_equal(op, "l.f16.narrow")) {
+    return ["l", "op", 1n, 1n, 0n, 0n];
   } else if (al_equal(op, "l.fcmp")) {
     return ["l", "op", 2n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fmin")) {
@@ -1936,6 +2030,7 @@ function xaAirOpInfoL(op) {
  * double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
  * `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
  * lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+ * `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
  */
 function xaAirOpInfoV(op) {
   if (al_equal(op, "v.load")) {
@@ -1964,6 +2059,12 @@ function xaAirOpInfoV(op) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.fma")) {
     return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "v.sdot")) {
+    return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "v.f16.widen")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.f16.narrow")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.broadcast")) {
     return ["l", "op", 1n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.cmpeq")) {
@@ -2594,6 +2695,102 @@ function xaAirVFloatTypeP(ty) {
 /** Tests whether a type is a structured (vec elem lanes) SIMD vector type. */
 function xaAirVVecTypeP(ty) {
   return (pairp(ty) && (al_equal(head(ty), sym("vec")) && (pairp(tail(ty)) && pairp(tail(tail(ty))))));
+}
+
+/** True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D. */
+/** @returns {boolean} */
+function xaAirVTypingW13OpP(opstr) {
+  return (
+    al_equal(opstr, "v.sdot") ||
+    (
+      al_equal(opstr, "v.f16.widen") ||
+      (
+        al_equal(opstr, "v.f16.narrow") ||
+        (al_equal(opstr, "l.f16.widen") || al_equal(opstr, "l.f16.narrow"))
+      )
+    )
+  );
+}
+
+/** True when `ty` is exactly the vector type `(vec EL N)`. */
+/** @param {string} el @param {bigint} n @returns {boolean} */
+function xaAirVVecShapeP(ty, el, n) {
+  return (
+    al_truthy(xaAirVVecTypeP(ty))
+      ? (al_equal(al_str(nth(1n, ty)), el) && al_equal(nth(2n, ty), n))
+      : null
+  );
+}
+
+/**
+ * Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+ * the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+ */
+function xaAirVCheckInstTypingW13(inst, valtbl, fnName, blkName, errs) {
+  const opstr = al_str(xaAirInstOp(inst));
+  const args = xaAirInstArgs(inst);
+  const dsts = xaAirInstDsts(inst);
+  const src = xaAirInstSrc(inst);
+  const d0ty = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstType(head(dsts)) : null);
+  const nargs = xaListLen(args);
+  const t0 = ((nargs >= 1n) ? xaAirVOpType(nth(0n, args), valtbl) : null);
+  const t1 = ((nargs >= 2n) ? xaAirVOpType(nth(1n, args), valtbl) : null);
+  const t2 = ((nargs >= 3n) ? xaAirVOpType(nth(2n, args), valtbl) : null);
+  const ok = (al_equal(opstr, "v.sdot") ? (
+    (nargs === 3n)
+      ? (
+        al_truthy(xaAirVVecShapeP(d0ty, "i32", 4n))
+          ? (
+            al_truthy(xaAirVVecShapeP(t0, "i32", 4n))
+              ? al_or(
+                (al_truthy(xaAirVVecShapeP(t1, "i16", 8n)) ? xaAirVVecShapeP(t2, "i16", 8n) : null),
+                () => (al_truthy(xaAirVVecShapeP(t1, "i8", 16n)) ? xaAirVVecShapeP(t2, "i8", 16n) : null)
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  ) : (al_equal(opstr, "v.f16.widen") ? (() => {
+    const h = nth(1n, args);
+    return (
+      (nargs === 2n)
+        ? (
+          al_truthy(xaAirVVecShapeP(d0ty, "f32", 4n))
+            ? (
+              al_truthy(xaAirVVecShapeP(t0, "i16", 8n))
+                ? (
+                  al_eq(xaAirVOpTag(h), sym("imm-i")) &&
+                  (al_equal(xaAirVOpArg1(h), 0n) || al_equal(xaAirVOpArg1(h), 1n))
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  })() : (al_equal(opstr, "v.f16.narrow") ? (
+    (nargs === 2n)
+      ? (
+        al_truthy(xaAirVVecShapeP(d0ty, "i16", 8n))
+          ? (al_truthy(xaAirVVecShapeP(t0, "f32", 4n)) ? xaAirVVecShapeP(t1, "f32", 4n) : null)
+          : null
+      )
+      : null
+  ) : (al_equal(opstr, "l.f16.widen") ? (
+    (nargs === 1n)
+      ? (al_truthy(xaAirVTypeIsP(d0ty, "f32")) ? xaAirVTypeIsP(t0, "i64") : null)
+      : null
+  ) : (
+    (nargs === 1n)
+      ? (al_truthy(xaAirVTypeIsP(d0ty, "i64")) ? xaAirVTypeIsP(t0, "f32") : null)
+      : null
+  )))));
+  if (al_truthy(ok)) {
+    return errs;
+  } else {
+    return xaAirVPushErr(errs, fnName, blkName, src, (opstr + " has invalid operand or result types"));
+  }
 }
 
 /** Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit). */

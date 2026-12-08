@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -136,6 +136,15 @@ def xa_list_len(xs: list[Any]) -> int:
 def xa_op_id_bad(op: str) -> int:
     raise RuntimeError(("Unknown IR opcode: " + op))
 
+# True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
+# name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
+def xa_x64_mir_w13_reserved_p(op) -> bool:
+    return (numberp(op) and (al_bool((op >= 215)) and al_bool((op <= 226))))
+
+# Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
+def xa_x64_mir_w13_reserved_err(op):
+    raise RuntimeError(("Unsupported x86-64 MIR opcode (reserved for W13-D): " + str(op)))
+
 # Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 def xa_op_id_a(op: str) -> int:
     if al_equal(op, "add-ri"):
@@ -189,6 +198,8 @@ def xa_op_id_c(op: str) -> int:
         return 116
     elif al_equal(op, "cvtsd2ss-xx"):
         return 117
+    elif al_equal(op, "cmpps-xxi"):
+        return 223
     else:
         return xa_op_id_bad(op)
 
@@ -352,6 +363,18 @@ def xa_op_id_p(op: str) -> int:
         return 157
     elif al_equal(op, "pxor-xx"):
         return 168
+    elif al_equal(op, "pmaddwd-xx"):
+        return 217
+    elif al_equal(op, "punpcklbw-xx"):
+        return 218
+    elif al_equal(op, "punpckhbw-xx"):
+        return 219
+    elif al_equal(op, "psraw-xi"):
+        return 220
+    elif al_equal(op, "packssdw-xx"):
+        return 222
+    elif al_equal(op, "pandn-xx"):
+        return 224
     else:
         return xa_op_id_bad(op)
 
@@ -395,6 +418,8 @@ def xa_op_id_s(op: str) -> int:
         return 159
     elif al_equal(op, "sha256msg2-xx"):
         return 160
+    elif al_equal(op, "shufps-xxi"):
+        return 221
     else:
         return xa_op_id_bad(op)
 
@@ -426,6 +451,14 @@ def xa_op_id_v(op: str) -> int:
         return 213
     elif al_equal(op, "vsqrtpd-yy"):
         return 214
+    elif al_equal(op, "vfnmadd231sd-xxx"):
+        return 215
+    elif al_equal(op, "vfnmadd231ss-xxx"):
+        return 216
+    elif al_equal(op, "vcvtph2ps-xx"):
+        return 225
+    elif al_equal(op, "vcvtps2ph-xxi"):
+        return 226
     else:
         return xa_op_id_v2(op)
 
@@ -3614,6 +3647,8 @@ def xa_gas_inst_high(op, ins):
         return xa_gas_xidx("  movss ", "dword ptr ", ins)
     elif al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
         return xa_gas_vsib(ins)
+    elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
+        return xa_x64_mir_w13_reserved_err(op)
     elif al_equal(__xar_case_k, 191):
         if pairp(tail(ins)):
             return ("  .skip " + str(nth(1, ins)) + ", 0x90\n")

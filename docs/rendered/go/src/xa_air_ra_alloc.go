@@ -1907,9 +1907,9 @@ func xaAirRaVidRep(vregs any, vid any) any {
 }
 
 // Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-// argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-// A parameter whose representation is unknown stops the mapping (no guesses past it).
-func xaAirRaParamPrefs(params any, vregs any, target any, gidx any, fidx any, m any) any {
+// argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+// entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+func xaAirRaParamPrefs(params any, vregs any, target any, lay any, gidx any, fidx any, m any) any {
 	if (params == nil) {
 		return m
 	} else {
@@ -1923,7 +1923,7 @@ func xaAirRaParamPrefs(params any, vregs any, target any, gidx any, fidx any, m 
 			args := xaAirRaTgtArgs(target)
 			reg := func() any {
 				if alTruthy(fpP) {
-					if (fidx < 8) {
+					if alTruthy(xaAirIntFpArgRegP(lay, fidx)) {
 						return nth(fidx, xaAirRaTgtFp(target))
 					} else {
 						return nil
@@ -1938,6 +1938,7 @@ func xaAirRaParamPrefs(params any, vregs any, target any, gidx any, fidx any, m 
 				alTail(params),
 				vregs,
 				target,
+				lay,
 				func() any { if alTruthy(fpP) { return gidx }; return alWrap((gidx + 1)) }(),
 				func() any { if alTruthy(fpP) { return alWrap((fidx + 1)) }; return fidx }(),
 				func() any { if (reg == nil) { return m }; return alPut(m, vid, reg) }(),
@@ -1966,7 +1967,21 @@ func xaAirRaAddPrefs(ivs any, prefM any, left any, acc any) any {
 func xaAirRaPreferEntryParams(ivs any, mfn any, target any) any {
 	blks := alVecRef(mfn, 3)
 	params := func() any { if (alLen(blks) > 0) { return alVecRef(alVecRef(blks, 0), 3) }; return nil }()
-	prefM := func() any { if (params == nil) { return nil }; return xaAirRaParamPrefs(params, alVecRef(mfn, 2), target, 0, 0, map[any]any{}) }()
+	prefM := func() any {
+		if (params == nil) {
+			return nil
+		} else {
+			return xaAirRaParamPrefs(
+				params,
+				alVecRef(mfn, 2),
+				target,
+				xaAirIntFnLayout(mfn, target),
+				0,
+				0,
+				map[any]any{},
+			)
+		}
+	}()
 	if ((prefM == nil) || (alLen(prefM) == 0)) {
 		return ivs
 	} else {

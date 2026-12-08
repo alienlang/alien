@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 32 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2370,8 +2370,12 @@ pub fn xa_air_opt_hl_merge_loop(res_vec: Val, idx: Val, n: Val, acc_rev: Val) ->
     }
 }
 
-/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-pub fn xa_air_opt_hl_fns(fns: Val, data_kinds: Val) -> Val {
+/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+/// module-wide W13-C certifier runs first, before any split.
+pub fn xa_air_opt_hl_fns(fns0: Val, data_kinds0: Val) -> Val {
+    let wcr = xa_air_wproof_certify_fns(fns0, data_kinds0);
+    let fns = head(wcr);
+    let data_kinds = tail(wcr);
     let n = xa_list_len(fns);
     if (n >= 24) {
         let nw = 8;
@@ -2865,7 +2869,7 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 tot_bytes.to_string(),
                 (if al_truthy(&(noguard_p)) { " t\n" } else { " nil\n" }),
                 xa_ir_sexp_list(ninsts),
-                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), xa_be_x64_tier2_dump_ev(afn, ninsts), ")\n")
             );
             xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, facts, xa_be_x64_ipra_record(ipra, afn, ir_list), cons(entry, acc))
         }
@@ -2903,7 +2907,13 @@ pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
     };
     let smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, facts, (if al_truthy(&(production_p)) { xa_be_x64_ipra_init(lfuncs, nhr) } else { None }), cons("(\n", None));
     let mode_str = (if al_truthy(&(m4b_p)) { (if al_truthy(&(o2)) { "\"air-m4b-o2\"" } else { "\"air-m4b\"" }) } else { (if al_truthy(&(o2)) { "\"air-o2\"" } else { "\"air\"" }) });
-    xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", concat(smir, ")\n"))
+    xa_cat5(
+        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, concat("\n", sh)),
+        "\n",
+        sl,
+        "\n",
+        xa_cat3(smir, xa_be_x64_mir_dump_rt_air(lmod), ")\n")
+    )
 }
 
 /// Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
@@ -2992,7 +3002,7 @@ pub fn xa_dump_air_a64_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 tot_bytes.to_string(),
                 (if al_truthy(&(noguard_p)) { " t\n" } else { " nil\n" }),
                 xa_dump_air_a64_insts(ir_list),
-                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), xa_be_a64_mir_dump_ev(afn, ir_list), ")\n")
             );
             xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
         }
@@ -3019,7 +3029,13 @@ pub fn xa_dump_air_a64_mir_sexp_core(forms: Val, o2: Val) -> Val {
     let sl = xa_air_print_mod(lmod);
     let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), cons("(\n", None));
     let mode_str = (if al_truthy(&(o2)) { "\"a64-o2\"" } else { "\"a64\"" });
-    xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", concat(smir, ")\n"))
+    xa_cat5(
+        xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, concat("\n", sh)),
+        "\n",
+        sl,
+        "\n",
+        concat(smir, ")\n")
+    )
 }
 
 /// Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
@@ -3062,8 +3078,430 @@ pub fn xa_dump_air_a64_s_mir_to(s_forms: Val, out_path: Val) -> Val {
     let lfuncs = xa_air_mod_funcs(lmod);
     let fn_lbl_map = xa_dump_air_a64_s_lbls(routines, HashMap::new());
     let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, HashMap::new(), xa_cmod_new(), xa_air_ra_target_a64(), None, None, cons("(\n", None));
-    let src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n");
+    let src = xa_cat3(xa_be_a64_mir_dump_head("a64-alien-s", None, lmod), smir, ")\n");
     let _ = write_file(out_path, src);
     "OK"
+}
+
+/// AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+/// selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+pub fn xa_w13_st_src(variant: Val) -> Val {
+    concat("(air-module w13st (attrs privileged)\n", "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n", "    (attrs (effects read write) noguard", xa_w13_st_fn_attrs(variant), ")\n", "    (block b0 ((p ptr) (h i64) (x f32))\n", "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n", "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n", "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n", if (variant == 3) {
+        "      (= (d (vec i32 4)) (v.sdot acc a b))\n"
+    } else {
+        "      (= (d (vec i32 4)) (v.sdot acc a a))\n"
+    }, "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n", "      (= (n (vec i16 8)) (v.f16.narrow w w))\n", "      (v.store (type (vec i32 4)) p (i 48) d)\n", "      (v.store (type (vec i16 8)) p (i 64) n)\n", "      (= (s f32) (l.f16.widen h))\n", "      (= (r i64) (l.f16.narrow s)", xa_w13_st_ret_line(variant), ")\n", "      (ret r))))\n")
+}
+
+/// Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+/// 8: `wproof-body`), else none.
+pub fn xa_w13_st_fn_attrs(variant: Val) -> Val {
+    if (variant == 2) {
+        " h-final"
+    } else if (variant == 6) {
+        " (h-final)"
+    } else if (variant == 7) {
+        " fpre"
+    } else if (variant == 8) {
+        " wproof-body"
+    } else {
+        ""
+    }
+}
+
+/// Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+pub fn xa_w13_st_ret_line(variant: Val) -> Val {
+    if (variant == 1) {
+        " (abi (raw-mv))"
+    } else if (variant == 4) {
+        " (attr wproof (1))"
+    } else if (variant == 5) {
+        " (attr fma3 t)"
+    } else {
+        ""
+    }
+}
+
+/// Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+pub fn xa_w13_st_reject_checks(cases: Val, bad: Val) -> Val {
+    if cases.is_none() {
+        bad
+    } else {
+        let c = head(cases);
+        let p = xa_air_parse_str(xa_w13_st_src(nth(0, c)));
+        xa_w13_st_reject_checks(tail(cases), if (al_truthy(&(xa_air_err_p(p))) && al_truthy(&(xa_w13_st_has_p(tail(p).to_string(), nth(1, c))))) {
+            bad
+        } else {
+            cons(nth(2, c), bad)
+        })
+    }
+}
+
+/// Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+pub fn xa_w13_st_air_checks(bad: Val) -> Val {
+    let ops = vec![
+        cons("v.sdot", 3),
+        cons("v.f16.widen", 2),
+        cons("v.f16.narrow", 2),
+        cons("l.f16.widen", 1),
+        cons("l.f16.narrow", 1)
+    ];
+    let b0 = (if al_truthy(&(xa_w13_st_ops_ok_p(ops))) { bad } else { cons(sym("op-table"), bad) });
+    let good = vec![vec!["len-lin", 3], vec!["len-lin", -4, vec![2, "n"], vec![1, "m"]], vec!["shape", "pt"]];
+    let badf = vec![
+        vec!["len-lin", -1],
+        vec!["len-lin", 1099511627776],
+        vec!["len-lin", 0, vec![0, "n"]],
+        vec!["len-lin", 0, vec![1, "a"], vec![1, "b"], vec![1, "c"], vec![1, "d"], vec![1, "e"]],
+        vec!["shape", ""]
+    ];
+    let b1 = if (al_truthy(&(xa_w13_st_all_p(good, true))) && al_truthy(&(xa_w13_st_all_p(badf, None)))) {
+        b0
+    } else {
+        cons(sym("fact-schema"), b0)
+    };
+    let b2 = if (al_truthy(&(xa_air_fact_dyn_p(vec!["shape", "pt"]))) &&
+            (!(al_truthy(&(xa_air_fact_dyn_p(vec!["len-lin", 3]))))) &&
+            al_truthy(&(xa_air_fact_peer_p(vec!["len-lin", 0, vec![1, "n"]]))) &&
+            (!(al_truthy(&(xa_air_fact_peer_p(vec!["len-lin", 3])))))) {
+        b1
+    } else {
+        cons(sym("fact-dyn-peer"), b1)
+    };
+    let p0 = xa_air_parse_str(xa_w13_st_src(0));
+    let b3 = if (al_truthy(&(head(p0))) && al_truthy(&(head(xa_air_verify_mod_opts(tail(p0), true))))) {
+        b2
+    } else {
+        cons(sym("clean-fixture"), b2)
+    };
+    let b5 = xa_w13_st_reject_checks(vec![
+        vec![1, "reserved (abi ...) clause", sym("abi-clause")],
+        vec![2, "reserved (h-final ...) clause", sym("h-final")],
+        vec![4, "reserved attr key wproof", sym("attr-wproof")],
+        vec![5, "reserved attr key fma3", sym("attr-fma3")],
+        vec![6, "reserved (h-final ...) clause", sym("h-final-list")],
+        vec![7, "reserved (fpre ...) clause", sym("fpre-atom")],
+        vec![8, "reserved (wproof-body ...) clause", sym("wproof-body-atom")]
+    ], b3);
+    let p3 = xa_air_parse_str(xa_w13_st_src(3));
+    if (al_truthy(&(head(p3))) && (!(al_truthy(&(head(xa_air_verify_mod_opts(tail(p3), true))))))) {
+        b5
+    } else {
+        cons(sym("sdot-typing"), b5)
+    }
+}
+
+/// True when every reserved op of `ops` has its op-table arity.
+pub fn xa_w13_st_ops_ok_p(ops: Val) -> Val {
+    if ops.is_none() {
+        true
+    } else if al_truthy(&({
+        let oi = xa_air_op_info(head(head(ops)));
+        (pairp(oi) && (nth(2, oi) == tail(head(ops))))
+    })) {
+        xa_w13_st_ops_ok_p(tail(ops))
+    } else {
+        None
+    }
+}
+
+/// True when every fact of `fs` has validity `want`.
+pub fn xa_w13_st_all_p(fs: Val, want: Val) -> Val {
+    if fs.is_none() {
+        true
+    } else if al_eq((!xa_air_fact_valid_p(head(fs)).is_none()), want) {
+        xa_w13_st_all_p(tail(fs), want)
+    } else {
+        None
+    }
+}
+
+/// True when `s` contains `needle`.
+pub fn xa_w13_st_has_p(s: String, needle: String) -> bool {
+    (string_find(s, needle, 0) >= 0)
+}
+
+/// True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+// !caps: (!try)
+pub fn xa_w13_st_raises_p(f: Val, needle: String) -> Val {
+    let r = xa_try(f);
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        xa_w13_st_has_p((al_at(r, 1)).to_string(), needle)
+    } else {
+        None
+    }
+}
+
+/// Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+// !caps: (!io !try)
+pub fn xa_w13_st_be_checks(bad: Val) -> Val {
+    let lmod = tail(xa_air_parse_str(xa_w13_st_src(0)));
+    let b0 = if al_truthy(&(xa_w13_st_raises_p((|| {
+            xa_be_x64_compile_mod_opts(lmod, HashMap::new(), xa_cmod_new(), None, true)
+        }), "Unsupported AIR-L instruction"))) {
+        bad
+    } else {
+        cons(sym("x64-reject"), bad)
+    };
+    let b1 = if al_truthy(&(xa_w13_st_raises_p((|| {
+            xa_be_a64_compile_mod_opts(lmod, HashMap::new(), xa_cmod_new(), None, true)
+        }), "Unsupported AIR-L instruction"))) {
+        b0
+    } else {
+        cons(sym("a64-reject"), b0)
+    };
+    let b2 = if ((xa_op_id("vfnmadd231sd-xxx") == 215) &&
+            (xa_op_id("pmaddwd-xx") == 217) &&
+            (xa_op_id("shufps-xxi") == 221) &&
+            (xa_op_id("cmpps-xxi") == 223) &&
+            (xa_op_id("vcvtps2ph-xxi") == 226)) {
+        b1
+    } else {
+        cons(sym("mir-names"), b1)
+    };
+    let b3 = if (al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_inst_size(vec![217, 0, 1], 0)
+            }), "reserved for W13-D"))) &&
+            al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_enc_inst_raw(vec![226, 0, 1, 0], 0, HashMap::new(), None)
+            }), "reserved for W13-D"))) &&
+            al_truthy(&(xa_w13_st_raises_p((|| {
+                xa_gas_inst(vec![215, 0, 1, 2])
+            }), "reserved for W13-D")))) {
+        b2
+    } else {
+        cons(sym("mir-reject"), b2)
+    };
+    xa_w13_st_hook_checks(xa_w13_st_layout_checks(b3))
+}
+
+/// Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+pub fn xa_w13_st_layout_checks(bad: Val) -> Val {
+    let a64 = xa_air_ra_target_a64();
+    let x64 = xa_air_ra_target_x64();
+    let reps = vec![
+        "val",
+        "f64",
+        "i64",
+        "simd",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "simd",
+        "f64",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val"
+    ];
+    let la = xa_air_int_arg_layout(a64, sym("legacy"), reps, vec!["val", "f64", "i64"]);
+    let lx = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), reps, vec!["val", "val", "val", "val", "val", "f64"]);
+    let ok = if (xa_air_int_arg_slot(la, 0) == vec![sym("gpr"), 0]) {
+        if (xa_air_int_arg_slot(la, 1) == vec![sym("fp"), "d0"]) {
+            if (xa_air_int_arg_slot(la, 3) == vec![sym("fp"), "d1"]) {
+                if (xa_air_int_arg_slot(la, 9) == vec![sym("fp"), "d7"]) {
+                    if (xa_air_int_arg_slot(la, 10) == vec![sym("extra"), 0, sym("simd")]) {
+                        if (xa_air_int_arg_slot(la, 11) == vec![sym("extra"), 2, sym("fp")]) {
+                            if (xa_air_int_arg_slot(la, 17) == vec![sym("gpr"), 7]) {
+                                if (xa_air_int_arg_slot(la, 18) == vec![sym("extra"), 3, sym("gpr")]) {
+                                    if (xa_air_int_arg_slot(lx, 16) == vec![sym("extra"), 3, sym("gpr")]) {
+                                        if (xa_air_int_arg_slot(lx, 18) == vec![sym("extra"), 5, sym("gpr")]) {
+                                            if (xa_air_int_ret_slot(la, 1) == vec![sym("fp"), "d0"]) {
+                                                if (xa_air_int_ret_slot(la, 2) == vec![sym("gpr"), "x1"]) {
+                                                    if (xa_air_int_ret_slot(lx, 4) == vec![sym("mv-root"), 0]) {
+                                                        if (xa_air_int_ret_slot(lx, 5) == vec![sym("fp"), "xmm0"]) {
+                                                            if al_truthy(&(xa_air_int_fp_arg_reg_p(None, 7))) {
+                                                                if (!(al_truthy(&(xa_air_int_fp_arg_reg_p(None, 8))))) {
+                                                                    if al_truthy(&(xa_air_int_fp_arg_reg_p(la, 7))) {
+                                                                        (
+                                                                            (!(al_truthy(&(xa_air_int_fp_ret_reg_p(la, 8))))) &&
+                                                                            (xa_air_int_call_layout(None, a64)).is_none()
+                                                                        )
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        bad
+    } else {
+        cons(sym("legacy-layout"), bad)
+    }
+}
+
+/// Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+/// slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+// !caps: (!io !try)
+pub fn xa_w13_st_hook_checks(bad: Val) -> Val {
+    let a64 = xa_air_ra_target_a64();
+    let fn_ = head(xa_air_mod_funcs(tail(xa_air_parse_str(xa_w13_st_src(0)))));
+    let fl = xa_air_int_fn_layout(fn_, a64);
+    let w7 = xa_air_int_arg_layout(
+        xa_air_ra_target_win64(),
+        sym("legacy"),
+        vec!["f64", "f64", "f64", "f64", "f64", "f64", "f64"],
+        None
+    );
+    let fr26 = xa_air_list_to_vec(cons(sym("x64-frame"), xa_w13_st_nils(25, None)));
+    let frs = xa_be_x64_fr_with_scratch(fr26, xa_air_ra_target_x64());
+    let ok = (
+        (xa_air_int_arg_slot(fl, 0) == vec![sym("gpr"), 0]) &&
+        (
+            (xa_air_int_arg_slot(fl, 2) == vec![sym("fp"), "d0"]) &&
+            (
+                (xa_air_int_ret_slot(fl, 0) == vec![sym("gpr"), "x0"]) &&
+                (
+                    (xa_air_int_fn_layout(fn_, None)).is_none() &&
+                    (
+                        al_eq(xa_air_int_term_layout(None, "ret", fl, a64), fl) &&
+                        (
+                            (xa_air_int_term_layout(None, "tailcall.rt", fl, a64)).is_none() &&
+                            (
+                                (xa_air_int_arg_slot(w7, 5) == vec![sym("fp"), "xmm5"]) &&
+                                (
+                                    (xa_air_int_arg_slot(w7, 6) == vec![sym("extra"), 0, sym("fp")]) &&
+                                    (
+                                        (xa_be_x64_fr_tier2_out_bytes(fr26) == 0) &&
+                                        (
+                                            (frs.len() == 29) &&
+                                            (
+                                                (frs[27] == 0) &&
+                                                (
+                                                    (xa_be_a64_fr_tier2_out_bytes(fr26) == 0) &&
+                                                    (
+                                                        (xa_cmod_fp_contract_key(xa_xao_cmod_fp_contract(xa_cmod_new())) == "") &&
+                                                        (
+                                                            (xa_nth_safe(11, xa_xao_cflags_put11(vec![1, 2], 0, "fp-contract=fast", None)) == "fp-contract=fast") &&
+                                                            (
+                                                                (xa_xao_abi_desc_emit(None, None, true, "obj") == "obj") &&
+                                                                (xa_xao_abi_entry_stale_rebuild(vec![1, 2]) == vec![1, 2])
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    xa_w13_st_cflags_checks((if al_truthy(&(ok)) { bad } else { cons(sym("hook-plumbing"), bad) }))
+}
+
+/// Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+/// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+pub fn xa_w13_st_cflags_checks(bad: Val) -> Val {
+    let fk = "fp-contract=fast";
+    let cf = xa_xao_cflags_put11(None, 0, fk, None);
+    let mf = xa_cmod_set_cflags(xa_cmod_new(), cf);
+    let ok = (
+        (xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, sym("f64"), mf)) == fk) &&
+        (
+            (xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", vec![None, None], mf)) == fk) &&
+            (
+                (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, true, None))) == fk) &&
+                (
+                    (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, true))) == fk) &&
+                    (
+                        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, vec![None]))) == fk) &&
+                        (
+                            (xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))) == fk) &&
+                            (
+                                (xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)) == fk) &&
+                                (
+                                    (xa_list_len(xa_cflags_with_tc(None, true, None)) == 7) &&
+                                    (xa_list_len(xa_cflags_drop_strict(vec![1, 2])) == 8)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    if al_truthy(&(ok)) {
+        bad
+    } else {
+        cons(sym("cflags-slot11"), bad)
+    }
+}
+
+/// `acc` with `n` nil elements prepended.
+pub fn xa_w13_st_nils(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_w13_st_nils(al_wrap((n - 1)), cons(None, acc))
+    }
+}
+
+/// W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
+/// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
+/// reproduces today's conventions. Returns t or raises with the failing labels.
+// !caps: (!io !try)
+pub fn xa_w13_scaffold_selftest() -> Val {
+    let bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None));
+    if bad.is_none() {
+        true
+    } else {
+        panic!("{}", concat("W13-0 scaffold selftest failed: ", format_sexp(reverse(bad))));
+    }
 }
 

@@ -72,6 +72,7 @@
     ((41 43 45 188 190) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
     ((42 44 187) (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     ((196 197 210 211) (xa-xidx-size ins))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-x64-mir-w13-reserved-err (car ins)))
     ((46 47) 8)
     (48 (len (nth 1 ins)))
     (49 (nth 1 ins))
@@ -444,6 +445,7 @@
     (197 (xa-enc-pfx-xidx-raw 243 16 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
     ;; SIB vector moves: (210 x base idx disp sc kind) load / (211 base idx x disp sc kind) store, xa-enc-vsib-raw.
     ((210 211) (xa-enc-vsib-raw ins acc))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-x64-mir-w13-reserved-err op))
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))

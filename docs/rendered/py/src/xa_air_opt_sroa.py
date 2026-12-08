@@ -3402,17 +3402,21 @@ def xa_air_opt_h_fn_dk(fn, dk):
     return xa_air_opt_h_fn_dk_lit(fn, dk, None)
 
 # `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
-# `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits).
+# `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+# already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
 def xa_air_opt_h_fn_dk_lit(fn, dk, literals):
-    h1 = xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(fn, dk), literals)
-    if (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(h1), "loop-opt"))):
-        return h1
+    if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "h-final")):
+        return fn
     else:
-        t1 = xa_air_sroa_tt_clean(h1)
-        if al_eq(t1, h1):
+        h1 = xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(fn, dk), literals)
+        if (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(h1), "loop-opt"))):
             return h1
         else:
-            return xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(t1, dk), literals)
+            t1 = xa_air_sroa_tt_clean(h1)
+            if al_eq(t1, h1):
+                return h1
+            else:
+                return xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(t1, dk), literals)
 
 # Self-test fixture functions, part 1: a raw struct read through a join, its cold slow path and its header check (all
 # replaced), the same struct returned (kept), the same struct in a function without `loop-opt` (untouched), and a

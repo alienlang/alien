@@ -127,6 +127,7 @@
         "src/xa_be_a64_selftest_b.aln"
         "src/xa_be_wasm.aln"
         "src/xa_be_wasm_isel.aln"
+        "src/xa_be_wasm_vec.aln"
         "src/xa_comp_mac.aln"
         "src/xa_comp_mac_struct.aln"
         "src/xa_comp_newtype.aln"

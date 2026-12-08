@@ -459,7 +459,7 @@ function xaBeX64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, t
     const targs = xaAirRaTgtArgs(target);
     const tfp = xaAirRaTgtFp(target);
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         return xaBeX64EntryParamSplit(tail(params), gidx, al_wrap((fidx + 1n)), eidx, locMap, vmap, liveM, target, ((loc === null) ? regPairs : cons(cons(loc, nth(fidx, tfp)), regPairs)), extras);
       } else {
         const nextEidx = al_wrap((eidx + (al_truthy(simdP) ? 2n : 1n)));
@@ -2680,7 +2680,7 @@ function xaBeX64SplitCallArgs(args, gidx, fidx, eidx, vmap, valtbl, locMap, regP
     const targs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
     const tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         const dstReg = nth(fidx, tfp);
         if (al_eq(tag, sym("var"))) {
           const loc0 = (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op))) ?? null);

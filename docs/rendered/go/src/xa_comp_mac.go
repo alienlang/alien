@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1986,6 +1986,15 @@ func xaBuiltinInfoUnder(name any) any {
 	} else {
 		return nil
 	}
+}
+
+// Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
+// runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
+func xaW13FpBuiltinReservedP(nm any) bool {
+	return (alEqual(nm, "f64-fma") ||
+		alEqual(nm, "f32-fma") ||
+		alEqual(nm, "f16-bits->f32") ||
+		alEqual(nm, "f32->f16-bits"))
 }
 
 // First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
