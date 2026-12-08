@@ -1224,9 +1224,11 @@
   (def- double-span ((s str) (need i64)) -> str
     (if (>= (len s) need) (sub s 0 need) (double-span (cat s s) need)))
 
-  ;; Copy span into rows [y, y1) at column x0.
+  ;; Copy span into rows [y, y1) at column x0 in ONE `u8-vec-copy-str-2d` call.
   (def- copy-rows! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (span str)) -> !u8-vec
-    (if (>= y y1) buf (copy-rows! (u8-vec-copy-str buf (* (+ (* y w) x0) 4) span) w (+ y 1) y1 x0 span)))
+    (if (or (fx>= y y1) (fx<= (len span) 0))
+      buf
+      (u8-vec-copy-str-2d buf (fxshl (fx+ (fx* y w) x0) 2) (fxshl w 2) (fx- y1 y) span)))
 
   ;; Alpha-blend n pixels from byte offset off.
   (def- blend-px! ((buf !u8-vec) (off i64) (n i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
