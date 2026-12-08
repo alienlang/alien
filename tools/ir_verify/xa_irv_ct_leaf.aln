@@ -63,6 +63,7 @@
     ((and (fx= (xcl-k a) 5) (fx= (xcl-k b) 5))
      (xcl-spv (xcl-min (xcl-splo a) (xcl-splo b)) (xcl-max (xcl-sphi a) (xcl-sphi b))))
     ((or (xcl-stk-p a) (xcl-stk-p b)) 4)
+    ((or (fx= a 0) (fx= b 0) (fx= a 3) (fx= b 3)) 0)
     ((and (fx= (xcl-k a) 1) (fx= (xcl-k b) 1))
      (if (or (fx< (xcl-ub a) 0) (fx< (xcl-ub b) 0)) 1 (xcl-pv (xcl-max (xcl-ub a) (xcl-ub b)))))
     (t 1)))
@@ -72,9 +73,10 @@
   (let ((j (xcl-join old new)))
     (cond ((fx= j old) old) ((fx= (xcl-k j) 5) 4) ((fx= (xcl-k j) 1) 1) (t j))))
 
-;; Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped.
+;; Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
+;; M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
 (def xcl-norm ((v i64)) -> i64
-  (cond ((fx= v 2) 2) ((xcl-stk-p v) 4) (t 1)))
+  (cond ((fx= v 2) 2) ((xcl-stk-p v) 4) ((or (fx= v 3) (fx= v 0)) 0) (t 1)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Machine state
@@ -172,7 +174,8 @@
          (if (or (fx< u 0) (fx> u 1000000) (fx> (fx- (xcl-sphi bv) (xcl-splo bv)) 1000000)) (vec 1 0 0)
            (vec 0 (fx+ (xcl-splo bv) d) (fx+ (fx+ (xcl-sphi bv) d) (fx* u (at mem 5)))))))
       ((fx= bv 4) (vec 1 0 0))
-      ((or (fx= bv 3) (fx= xv 3)) (vec 2 d d))
+      ((or (fx= bv 0) (fx= xv 0) (and (fx= bv 3) (fx>= x 0)) (fx= xv 3)) (vec 6 0 0))
+      ((and (fx= bv 3) (fx< x 0)) (vec 2 d d))
       (t (vec 3 0 0)))))
 
 ;; Join of cells c..ce starting from acc.
@@ -261,6 +264,7 @@
       ((xcl-stk-p v) (cons st "stack pointer stored outside the frame"))
       ((and (fx= v 2) (fx= k 2)) (cons st "secret stored into the public context struct"))
       ((and (fx= v 2) (fx= k 4)) (cons st "secret stored to pc-relative global memory"))
+      ((and (fx= v 2) (fx= k 6)) (cons st "secret stored through a pointer that may alias context or global memory"))
       ((fx= k 5) (cons st "secret-indexed memory access"))
       (t (cons st nil)))))
 
@@ -315,12 +319,13 @@
   (let ((mem (at ins 4)))
     (if (and (not (null mem)) (fx= (at mem 4) 2) (fx= (at (xcl-ea st mem) 0) 5)) "secret-indexed memory access" nil)))
 
-;; Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates.
+;; Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0.
 (def xcl-addi-v ((v i64) (imm i64)) -> i64
   (cond
     ((fx= (xcl-k v) 5) (xcl-spv (fx+ (xcl-splo v) imm) (fx+ (xcl-sphi v) imm)))
     ((fx= v 2) 2)
     ((xcl-stk-p v) 4)
+    ((or (fx= v 3) (fx= v 0)) 0)
     ((and (fx>= imm 0) (fx>= (xcl-ub v) 0)) (xcl-pv (fx+ (xcl-ub v) imm)))
     (t 1)))
 
@@ -328,20 +333,19 @@
 (def xcl-add2-v ((a i64) (b i64)) -> i64
   (cond
     ((or (fx= a 2) (fx= b 2)) 2)
-    ((or (fx= a 3) (fx= b 3)) 3)
     ((and (fx= (xcl-k a) 5) (fx>= (xcl-ub b) 0)) (xcl-spv (xcl-splo a) (fx+ (xcl-sphi a) (xcl-ub b))))
     ((and (fx= (xcl-k b) 5) (fx>= (xcl-ub a) 0)) (xcl-spv (xcl-splo b) (fx+ (xcl-sphi b) (xcl-ub a))))
     ((and (fx>= (xcl-ub a) 0) (fx>= (xcl-ub b) 0)) (xcl-pv (fx+ (xcl-ub a) (xcl-ub b))))
     (t (xcl-norm (xcl-join a b)))))
 
-;; Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
+;; Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join).
 (def xcl-lea-v (st mem) -> i64
   (let* ((b (at mem 0)) (x (at mem 1)) (d (at mem 2))
          (bv (if (fx>= b 0) (xcl-rv st b) 1))
          (xv (if (fx>= x 0) (xcl-rv st x) (xcl-pv 0))))
     (cond
       ((or (fx= bv 2) (fx= xv 2)) 2)
-      ((or (fx= b -2) (fx= bv 3) (fx= xv 3)) 3)
+      ((fx= b -2) 0)
       ((and (fx= (xcl-k bv) 5) (fx>= (xcl-ub xv) 0))
        (xcl-spv (fx+ (xcl-splo bv) d) (fx+ (fx+ (xcl-sphi bv) d) (fx* (xcl-ub xv) (at mem 5)))))
       (t (xcl-norm (xcl-join bv xv))))))
@@ -369,6 +373,7 @@
                    (xcl-store st
                      (cond
                        ((xcl-stk-p dv) (vec 1 0 0))
+                       ((fx= dv 0) (vec 6 0 0))
                        ((fx= dv 3) (vec 2 0 0))
                        (t (vec 3 0 0)))
                      1
@@ -405,7 +410,9 @@
        (cond
          ((fx<= op 10) (xcl-step-stack st ins op av))
          ((fx= op 11) (xcl-finish st ins (xcl-addi-v (xcl-rv st (car (at ins 3))) (at ins 9)) av e0))
-         ((fx= op 12) (xcl-finish st ins (xcl-lea-v st (at ins 4)) av e0))
+         ((fx= op 12)
+          (let ((lv (xcl-lea-v st (at ins 4))))
+            (xcl-finish st ins (if (null (at ins 3)) lv (xcl-join (xcl-jkeys st (at ins 3) -1) lv)) av e0)))
          ((fx= op 13)
           (xcl-finish st ins (xcl-norm gv) av (if (fx= gv 2) (cons "bit scan of a secret operand" e0) e0)))
          ((fx= op 16)
@@ -933,8 +940,9 @@
           ((fx= b 141)
            (cond
              ((fx= (at mr 1) 3) (xcl-bad n "lea with a register operand"))
+             ((or (fx= w 8) (fx= (at (at mr 4) 0) -2))
+              (xcl-ins n 12 (list gk) (if (fx= w 2) (list gk) nil) (xcl-memw (at mr 4) 0 0) -1 "lea"))
              ((fx= w 2) (xcl-ins n 0 (list gk) (cons gk (xcl-mregs (at mr 4))) nil -1 "lea"))
-             ((fx= w 8) (xcl-ins n 12 (list gk) nil (xcl-memw (at mr 4) 0 0) -1 "lea"))
              (t (xcl-ins n 0 (list gk) (xcl-mregs (at mr 4)) nil -1 "lea"))))
           ((not (fx= (fxand (at mr 2) 7) 0)) (xcl-bad n "unmodeled C6/C7"))
           ((and (fx= (at mr 1) 3) (fx< w 4)) (xcl-ins n 0 ek ek nil -1 "mov"))

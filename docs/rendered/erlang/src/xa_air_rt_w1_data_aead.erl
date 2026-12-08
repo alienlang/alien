@@ -1982,7 +1982,11 @@ xa_air_rt_w1d_keccak_builtins() ->
                         ['==', [call, "rt_w1d_keccak_params_ok", r, d], 0],
                         [progn, ['call-void', "rt_fatal_str", [data, "rt_d_keccak_bad"]], [ret, [nil]]]
                     ],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 4, [shr, n, 5]]]],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        ['call-void', "rt_w1d_sb_charge", ['*', 4, ['+', [udiv, n, r], 2]]]
+                    ],
                     [
                         'let*',
                         [[out, val, [call, "rt_str_alloc", 200]], [op, i64, ['+', ['-', ['val->i64', out], 2], 16]]],
@@ -2028,7 +2032,7 @@ xa_air_rt_w1d_keccak_builtins() ->
                     [
                         'if',
                         ['==', ['tc-load', sandbox], 2],
-                        ['call-void', "rt_w1d_sb_charge", ['+', 4, [shr, ['+', n, o], 5]]]
+                        ['call-void', "rt_w1d_sb_charge", ['*', 4, ['+', ['+', [udiv, n, r], 2], [udiv, o, r]]]]
                     ],
                     [
                         'let*',
@@ -2384,7 +2388,7 @@ xa_air_rt_w1d_keccak4_builtins() ->
                     [
                         'if',
                         ['==', ['tc-load', sandbox], 2],
-                        ['call-void', "rt_w1d_sb_charge", ['+', 16, [shr, ['+', n4, [shl, o, 2]], 5]]]
+                        ['call-void', "rt_w1d_sb_charge", ['*', 16, ['+', ['+', [udiv, [shr, n4, 2], r], 2], [udiv, o, r]]]]
                     ],
                     [
                         'let*',

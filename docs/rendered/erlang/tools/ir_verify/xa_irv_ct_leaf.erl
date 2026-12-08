@@ -72,12 +72,15 @@ xcl_join(A, B) ->
                 true -> xcl_spv(xcl_min(xcl_splo(A), xcl_splo(B)), xcl_max(xcl_sphi(A), xcl_sphi(B)));
                 false -> case (al_truthy(xcl_stk_p(A)) orelse al_truthy(xcl_stk_p(B))) of
                     true -> 4;
-                    false -> case ((xcl_k(A) =:= 1) andalso (xcl_k(B) =:= 1)) of
-                        true -> case ((xcl_ub(A) < 0) orelse (xcl_ub(B) < 0)) of
-                            true -> 1;
-                            false -> xcl_pv(xcl_max(xcl_ub(A), xcl_ub(B)))
-                        end;
-                        false -> 1
+                    false -> case ((A =:= 0) orelse (B =:= 0) orelse (A =:= 3) orelse (B =:= 3)) of
+                        true -> 0;
+                        false -> case ((xcl_k(A) =:= 1) andalso (xcl_k(B) =:= 1)) of
+                            true -> case ((xcl_ub(A) < 0) orelse (xcl_ub(B) < 0)) of
+                                true -> 1;
+                                false -> xcl_pv(xcl_max(xcl_ub(A), xcl_ub(B)))
+                            end;
+                            false -> 1
+                        end
                     end
                 end
             end
@@ -99,14 +102,18 @@ xcl_widen(Old, New) ->
         end
     end.
 
-%% Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped.
+%% Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
+%% M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
 % -spec xcl_norm(integer()) -> integer().
 xcl_norm(V) ->
     case (V =:= 2) of
         true -> 2;
         false -> case al_truthy(xcl_stk_p(V)) of
             true -> 4;
-            false -> 1
+            false -> case ((V =:= 3) orelse (V =:= 0)) of
+                true -> 0;
+                false -> 1
+            end
         end
     end.
 
@@ -307,9 +314,12 @@ xcl_ea(St, Mem) ->
                     end;
                     false -> case (Bv =:= 4) of
                         true -> al_vec([1, 0, 0]);
-                        false -> case ((Bv =:= 3) orelse (Xv =:= 3)) of
-                            true -> al_vec([2, D, D]);
-                            false -> al_vec([3, 0, 0])
+                        false -> case ((Bv =:= 0) orelse (Xv =:= 0) orelse ((Bv =:= 3) andalso (X >= 0)) orelse (Xv =:= 3)) of
+                            true -> al_vec([6, 0, 0]);
+                            false -> case ((Bv =:= 3) andalso (X < 0)) of
+                                true -> al_vec([2, D, D]);
+                                false -> al_vec([3, 0, 0])
+                            end
                         end
                     end
                 end
@@ -484,9 +494,12 @@ end);
                     true -> al_cons(St, "secret stored into the public context struct");
                     false -> case ((V =:= 2) andalso (K =:= 4)) of
                         true -> al_cons(St, "secret stored to pc-relative global memory");
-                        false -> case (K =:= 5) of
-                            true -> al_cons(St, "secret-indexed memory access");
-                            false -> [St]
+                        false -> case ((V =:= 2) andalso (K =:= 6)) of
+                            true -> al_cons(St, "secret stored through a pointer that may alias context or global memory");
+                            false -> case (K =:= 5) of
+                                true -> al_cons(St, "secret-indexed memory access");
+                                false -> [St]
+                            end
                         end
                     end
                 end
@@ -614,7 +627,7 @@ xcl_saddr_err(St, Ins) ->
         false -> nil
     end.
 
-%% Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates.
+%% Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0.
 % -spec xcl_addi_v(integer(), integer()) -> integer().
 xcl_addi_v(V, Imm) ->
     case (xcl_k(V) =:= 5) of
@@ -623,9 +636,12 @@ xcl_addi_v(V, Imm) ->
             true -> 2;
             false -> case al_truthy(xcl_stk_p(V)) of
                 true -> 4;
-                false -> case ((Imm >= 0) andalso (xcl_ub(V) >= 0)) of
-                    true -> xcl_pv(al_wrap((xcl_ub(V) + Imm)));
-                    false -> 1
+                false -> case ((V =:= 3) orelse (V =:= 0)) of
+                    true -> 0;
+                    false -> case ((Imm >= 0) andalso (xcl_ub(V) >= 0)) of
+                        true -> xcl_pv(al_wrap((xcl_ub(V) + Imm)));
+                        false -> 1
+                    end
                 end
             end
         end
@@ -636,22 +652,19 @@ xcl_addi_v(V, Imm) ->
 xcl_add2_v(A, B) ->
     case ((A =:= 2) orelse (B =:= 2)) of
         true -> 2;
-        false -> case ((A =:= 3) orelse (B =:= 3)) of
-            true -> 3;
-            false -> case ((xcl_k(A) =:= 5) andalso (xcl_ub(B) >= 0)) of
-                true -> xcl_spv(xcl_splo(A), al_wrap((xcl_sphi(A) + xcl_ub(B))));
-                false -> case ((xcl_k(B) =:= 5) andalso (xcl_ub(A) >= 0)) of
-                    true -> xcl_spv(xcl_splo(B), al_wrap((xcl_sphi(B) + xcl_ub(A))));
-                    false -> case ((xcl_ub(A) >= 0) andalso (xcl_ub(B) >= 0)) of
-                        true -> xcl_pv(al_wrap((xcl_ub(A) + xcl_ub(B))));
-                        false -> xcl_norm(xcl_join(A, B))
-                    end
+        false -> case ((xcl_k(A) =:= 5) andalso (xcl_ub(B) >= 0)) of
+            true -> xcl_spv(xcl_splo(A), al_wrap((xcl_sphi(A) + xcl_ub(B))));
+            false -> case ((xcl_k(B) =:= 5) andalso (xcl_ub(A) >= 0)) of
+                true -> xcl_spv(xcl_splo(B), al_wrap((xcl_sphi(B) + xcl_ub(A))));
+                false -> case ((xcl_ub(A) >= 0) andalso (xcl_ub(B) >= 0)) of
+                    true -> xcl_pv(al_wrap((xcl_ub(A) + xcl_ub(B))));
+                    false -> xcl_norm(xcl_join(A, B))
                 end
             end
         end
     end.
 
-%% Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
+%% Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join).
 % -spec xcl_lea_v(any(), any()) -> integer().
 xcl_lea_v(St, Mem) ->
     B = al_at(Mem, 0),
@@ -667,8 +680,8 @@ xcl_lea_v(St, Mem) ->
     end,
     case ((Bv =:= 2) orelse (Xv =:= 2)) of
         true -> 2;
-        false -> case ((B =:= -2) orelse (Bv =:= 3) orelse (Xv =:= 3)) of
-            true -> 3;
+        false -> case (B =:= -2) of
+            true -> 0;
             false -> case ((xcl_k(Bv) =:= 5) andalso (xcl_ub(Xv) >= 0)) of
                 true -> xcl_spv(
                     al_wrap((xcl_splo(Bv) + D)),
@@ -715,9 +728,12 @@ xcl_step_stack(St, Ins, Op, Av) ->
                             St,
                             case al_truthy(xcl_stk_p(Dv)) of
                                 true -> al_vec([1, 0, 0]);
-                                false -> case (Dv =:= 3) of
-                                    true -> al_vec([2, 0, 0]);
-                                    false -> al_vec([3, 0, 0])
+                                false -> case (Dv =:= 0) of
+                                    true -> al_vec([6, 0, 0]);
+                                    false -> case (Dv =:= 3) of
+                                        true -> al_vec([2, 0, 0]);
+                                        false -> al_vec([3, 0, 0])
+                                    end
                                 end
                             end,
                             1,
@@ -794,7 +810,17 @@ xcl_step(St, Ins, Av) ->
                 false -> case (Op =:= 11) of
                     true -> xcl_finish(St, Ins, xcl_addi_v(xcl_rv(St, al_car(al_at(Ins, 3))), al_at(Ins, 9)), Av, E0);
                     false -> case (Op =:= 12) of
-                        true -> xcl_finish(St, Ins, xcl_lea_v(St, al_at(Ins, 4)), Av, E0);
+                        true -> Lv_1 = xcl_lea_v(St, al_at(Ins, 4)),
+                        xcl_finish(
+                            St,
+                            Ins,
+                            case al_null(al_at(Ins, 3)) of
+                                true -> Lv_1;
+                                false -> xcl_join(xcl_jkeys(St, al_at(Ins, 3), -1), Lv_1)
+                            end,
+                            Av,
+                            E0
+                        );
                         false -> case (Op =:= 13) of
                             true -> xcl_finish(
                                 St,
@@ -2274,10 +2300,21 @@ xcl_x86_movs(Code, P0, Q, End, Pf, Rex, B) ->
                                             false -> case (B =:= 141) of
                                                 true -> case (al_at(Mr, 1) =:= 3) of
                                                     true -> xcl_bad(N, "lea with a register operand");
-                                                    false -> case (W =:= 2) of
-                                                        true -> xcl_ins(N, 0, [Gk], al_cons(Gk, xcl_mregs(al_at(Mr, 4))), nil, -1, "lea");
-                                                        false -> case (W =:= 8) of
-                                                            true -> xcl_ins(N, 12, [Gk], nil, xcl_memw(al_at(Mr, 4), 0, 0), -1, "lea");
+                                                    false -> case ((W =:= 8) orelse (al_at(al_at(Mr, 4), 0) =:= -2)) of
+                                                        true -> xcl_ins(
+                                                            N,
+                                                            12,
+                                                            [Gk],
+                                                            case (W =:= 2) of
+                                                                true -> [Gk];
+                                                                false -> nil
+                                                            end,
+                                                            xcl_memw(al_at(Mr, 4), 0, 0),
+                                                            -1,
+                                                            "lea"
+                                                        );
+                                                        false -> case (W =:= 2) of
+                                                            true -> xcl_ins(N, 0, [Gk], al_cons(Gk, xcl_mregs(al_at(Mr, 4))), nil, -1, "lea");
                                                             false -> xcl_ins(N, 0, [Gk], xcl_mregs(al_at(Mr, 4)), nil, -1, "lea")
                                                         end
                                                     end
