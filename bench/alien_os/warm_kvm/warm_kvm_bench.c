@@ -1319,8 +1319,10 @@ static void read_public_kernel_version(char out[64]) {
         ++i;
     }
     rel[i] = '\0';
-    if (i == 0u) snprintf(out, 64u, "%s", uts.sysname);
-    else snprintf(out, 64u, "%s %s", uts.sysname, rel);
+    /* Bounded precisions (63 and 23 + 1 + 39 bytes) fit out[64], so GCC's -Werror=format-truncation (on under
+     * -Wall, which the boot test's -Werror build of this file enables) never rejects it. */
+    if (i == 0u) snprintf(out, 64u, "%.63s", uts.sysname);
+    else snprintf(out, 64u, "%.23s %.39s", uts.sysname, rel);
 }
 
 static void read_cpu_info(char model_out[128], int *nested_virt_out) {
