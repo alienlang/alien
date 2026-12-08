@@ -520,6 +520,27 @@ export function xcbStore(c: XaiCfgMap, st: unknown, b: bigint, ix: bigint, disp:
   } else if ((!(so === null))) {
     return [xctViol(c1, (xcbWhere(c, idx) + ": indexed stack store (unmodeled, fail closed)")), st];
   } else {
+    const tcP = al_or(xcaTcP(base), () => ((ix >= 0n) ? xcaTcP(xcbReg(st, ix)) : null));
+    const tco = ((al_truthy(tcP) && (ix < 0n)) ? xcaTcOff(base, disp) : null);
+    const fixOk = (
+      (!(tco === null))
+        ? (
+          (w === 8n)
+            ? al_or(
+              xctTcFixSlotP(tco, v),
+              () => (al_truthy(xctTcValSlotP(tco)) ? al_bool((!al_truthy(xctS(v)))) : null)
+            )
+            : null
+        )
+        : null
+    );
+    const c1b = (
+      (al_truthy(tcP) &&
+        (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c1, v))) &&
+        (!al_truthy(fixOk)))
+        ? xctViol(c1, (xcbWhere(c, idx) + ": secret store into the thread control block"))
+        : c1
+    );
     const ids = xctBaseIds(base);
     const unk = xavListAnyP(
       ((id: string): boolean => {
@@ -528,18 +549,24 @@ export function xcbStore(c: XaiCfgMap, st: unknown, b: bigint, ix: bigint, disp:
       ids
     );
     const c2 = xctHeapStore(
-      c1,
+      c1b,
       ids,
       xctOrelW(xctObjrel(base, disp, al_bool((ix >= 0n)), xcbIdxNnP(st, ix)), w),
       ((ix < 0n) ? w : 0n),
       v,
-      xctStoreTaint(c1, v),
+      xctStoreTaint(c1b, v),
       ((w === 8n) ? xctFx(v) : null)
     );
+    const c3 = (
+      (!(tco === null))
+        ? mapPut(c2, "gs", mapPut((c2.get("gs") ?? null), tco, xctJoin(((c2.get("gs") ?? null).get(tco) ?? null), v)))
+        : c2
+    );
+    const st1 = (((!(tco === null)) && (w === 8n)) ? xcbTcPathStore(st, tco, v) : (al_truthy(tcP) ? xcbDropTc(st) : st));
     if (al_truthy(unk)) {
-      return xcbUnkStore(c2, st, v);
+      return xcbUnkStore(c3, st1, v);
     } else {
-      return [c2, st];
+      return [c3, st1];
     }
   }
 }
@@ -1294,8 +1321,12 @@ export function xcbDropTc(st: unknown): unknown {
 export function xcbStepGlobal(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
   const op = nth(0n, ins);
   if ((op === 70n)) {
-    const [c1, v] = xcbTcPathLoad(c, st, nth(2n, ins), xcbWhere(c, idx));
-    return [c1, xcbSetVn(st, nth(1n, ins), v, xcbFresh(idx)), 0n, null];
+    if ((nth(2n, ins) === 0n)) {
+      return [c, xcbSetVn(st, nth(1n, ins), (al_truthy((c.get("unkst") ?? null)) ? xcaTcRegionJoin(c, xcaTcAv()) : xcaTcAv()), xcbFresh(idx)), 0n, null];
+    } else {
+      const [c1, v] = xcbTcPathLoad(c, st, nth(2n, ins), xcbWhere(c, idx));
+      return [c1, xcbSetVn(st, nth(1n, ins), xcaTcRegionJoin(c1, v), xcbFresh(idx)), 0n, null];
+    }
   } else if ((op === 71n)) {
     const v = xcbReg(st, nth(2n, ins));
     const c1 = (

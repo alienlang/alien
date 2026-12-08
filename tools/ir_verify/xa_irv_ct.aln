@@ -274,11 +274,23 @@
            (values c1 (xcb-stack-store st off w v)))))
       ((not (null so)) (values (xct-viol c1 (cat (xcb-where c idx) ": indexed stack store (unmodeled, fail closed)")) st))
       (t
-       (let* ((ids (xct-base-ids base))
+       (let* ((tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix)))))
+              (tco (if (and tc-p (fx< ix 0)) (xca-tc-off base disp) nil))
+              (fix-ok (and (not (null tco)) (fx= w 8)
+                           (or (xct-tc-fix-slot-p tco v) (and (xct-tc-val-slot-p tco) (not (xct-s v))))))
+              (c1b (if (and tc-p (or (xct-s v) (xct-store-taint c1 v)) (not fix-ok))
+                     (xct-viol c1 (cat (xcb-where c idx) ": secret store into the thread control block"))
+                     c1))
+              (ids (xct-base-ids base))
               (unk (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids))
-              (c2 (xct-heap-store c1 ids (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w) (if (fx< ix 0) w 0)
-                                  v (xct-store-taint c1 v) (and (fx= w 8) (xct-fx v)))))
-         (if unk (xcb-unk-store c2 st v) (values c2 st)))))))
+              (c2 (xct-heap-store c1b ids (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w) (if (fx< ix 0) w 0)
+                                  v (xct-store-taint c1b v) (and (fx= w 8) (xct-fx v))))
+              (c3 (if (not (null tco)) (put c2 "gs" (put (get c2 "gs") tco (xct-join (get (get c2 "gs") tco) v))) c2))
+              (st1 (cond
+                     ((and (not (null tco)) (fx= w 8)) (xcb-tc-path-store st tco v))
+                     (tc-p (xcb-drop-tc st))
+                     (t st))))
+         (if unk (xcb-unk-store c3 st1 v) (values c3 st1)))))))
 
 ;; A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
 ;; any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
@@ -732,8 +744,10 @@
   (let ((op (nth 0 ins)))
     (cond
       ((fx= op 70)
-       (bind (c1 v) (xcb-tc-path-load c st (nth 2 ins) (xcb-where c idx))
-         (values c1 (xcb-set-vn st (nth 1 ins) v (xcb-fresh idx)) 0 nil)))
+       (if (fx= (nth 2 ins) 0)
+         (values c (xcb-set-vn st (nth 1 ins) (if (get c "unkst") (xca-tc-region-join c (xca-tc-av)) (xca-tc-av)) (xcb-fresh idx)) 0 nil)
+         (bind (c1 v) (xcb-tc-path-load c st (nth 2 ins) (xcb-where c idx))
+           (values c1 (xcb-set-vn st (nth 1 ins) (xca-tc-region-join c1 v) (xcb-fresh idx)) 0 nil))))
       ((fx= op 71)
        (let* ((v (xcb-reg st (nth 2 ins)))
               (c1 (if (and (xct-s v) (not (xct-tc-fix-slot-p (nth 1 ins) v)))
