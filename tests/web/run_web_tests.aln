@@ -65,9 +65,11 @@
 (def- pure-jobs ((root str)) -> (list web-job)
   (append (w7-pure-jobs root (list "w7_http_cond_pure_test" "w7_compress_pure_test"
                                  "w7_compress_req_pure_test" "w7_static_conformance_test"
-                                 "w8_brotli_pure_test" "w8_compress_stream_pure_test"))
+                                 "w8_brotli_pure_test" "w8_compress_stream_pure_test"
+                                 "w8_client_pure_test"))
     (list (gc64k-pure-job root "w8_brotli_pure_test" "PASS w8_brotli_pure_test")
         (gc64k-pure-job root "w8_compress_stream_pure_test" "PASS w8_compress_stream_pure_test")
+        (gc64k-pure-job root "w8_client_pure_test" "PASS w8_client_pure_test")
         (pure-job root "pure_web_test" "42")
         (pure-job root "auth_test" "0")
         (pure-job root "otel_test" "0")
@@ -101,6 +103,12 @@
         (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
         (acr-job root "w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
         (aln-job-opt root "w8_pool_ex_acr_test" "-O1" (list "--acr") "main" "PASS w8_pool_ex_acr_test" nil 120)
+        (aln-job root "w8_client_acr_test" (list "--acr") "main" "PASS w8_client_acr_test"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job-opt root "w8_client_acr_test" "-O1" (list "--acr") "main" "PASS w8_client_acr_test"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job root "w8_client_acr_test" (list "--acr") "main-no-env" "0"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "0")) 120)
         (acr-job root "w7_cache_ratelimit_acr_test" "main" "0")
         (aln-job-opt root "w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
         (acr-job root "ws_devhost_test" "main" "0")
