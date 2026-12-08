@@ -57,6 +57,13 @@
 ;;;      a callee consumed no longer read or write as public data; a mutating helper writing through a TCB pointer is
 ;;;      a TCB store. A stack-limit compare, a self-pointer reload, and strings and bump objects after a consumption
 ;;;      keep their precision.
+;;;  11. --ct-check Level B field-held builders and TCB pointers at unknown offsets (x86-64 and AArch64 MIR): a builder
+;;;      stashed in a field of an rt_alloc or inline bump object is retired there when `rt_fbip_strbuf_to_str` consumes
+;;;      it (here or in a callee), so a secret written through the result or the builder's reused tail no longer reads
+;;;      or prunes as public; an indexed or computed TCB load is top and such a store is unattributed, so neither reads
+;;;      a secret stack slot nor rewrites a field or stack slot unseen; a runtime helper reads through a TCB pointer as
+;;;      secret and writes through it as an unattributed store. An unrelated field pointer after a consumption and an
+;;;      exact x28 load after a public indexed store keep their precision.
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -431,7 +438,7 @@
     (list
       (list "Level B x86-64 TCB pointer reloaded from [gs:[0] + 0] and xor-laundered stores rsp over gs:[0]"
             (irvr-x64 "(18 7) (70 3 0) (2 0 3 0) (27 0 12) (27 0 12) (3 0 0 4) (70 3 0) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)")
-            "xfn_t:0" "stack address stored into the thread control block")
+            "xfn_t:0" "TCB self-pointer word [0, 8) read after a store that may have overwritten it")
       (list "Level B x86-64 self-pointer word reassembled from gs:[-4] and gs:[4]"
             (irvr-x64 (cat "(18 7) (70 0 -4) (35 0 32) (70 1 4) (34 1 32) (25 0 1) (27 0 12) (27 0 12) (3 0 0 4) (70 3 0) (2 0 3 0) "
                            "(28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)"))
@@ -509,6 +516,92 @@
                                 "(14 12 12 32) (4 1 0) (3 0 8 1) (2 1 0 8) (10 1 0) (5 \"e\" 2) (28 14 14) (5 \"e\" 3) (0 3) (0 2) (4 0 0) (21)")
                            (cat mk " (21)"))
             "xfn_t:0" ""))))
+
+;; Lane 11 CT cases (each passed before): a builder stashed in a field of an rt_alloc or inline bump object and consumed
+;; by `rt_fbip_strbuf_to_str` (here or in a callee) is retired in that field too, so a secret written through the result
+;; or the builder's reused tail no longer reads or prunes as public; a TCB pointer at an unknown offset (indexed or
+;; computed) neither reads a stack slot nor rewrites a field or stack slot unseen; and a runtime helper reading through
+;; a TCB pointer reads secret and one writing through it is an unattributed store. Twins that must pass: an unrelated
+;; field pointer stays exact after a consumption, and an exact x28 load after a public indexed store stays public.
+(def- irvr-fld-tcb-cases () -> (list (list str))
+  (let ((bx (cat "(1 14 7) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 7 64) (9 \"rt_b_strbuf_new\") (1 15 0) (1 7 15) (4 6 65) "
+                 "(9 \"rt_fbip_strbuf_push_byte\") (3 13 16 15) (1 7 15)"))
+        (ba (cat "(mov-rr 19 0) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 20 0) (movz 0 64 0) (bl \"rt_b_strbuf_new\") (mov-rr 21 0) "
+                 "(movz 1 65 0) (bl \"rt_fbip_strbuf_push_byte\") (str-x 21 20 16) (mov-rr 0 21) (bl \"rt_fbip_strbuf_to_str\")"))
+        (br "(28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)")
+        (pr "(5 \"e\" 1) (28 14 14) (5 \"e\" 2) (0 2) (0 1) (4 0 0) (21)")
+        (ab "(cbz 1 1) (lbl 1) (movz 0 0 0) (ret)")
+        (sec "jcc e on secret RFLAGS"))
+    (list
+      (list "Level B x86-64 secret written through the in-place string read back through an rt_alloc field"
+            (irvr-x64 (cat bx " (9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (2 3 13 16) (2 1 3 19) " br)) "xfn_t:0" sec)
+      (list "Level B AArch64 secret written through the in-place string read back through an rt_alloc field"
+            (irvr-a64 (cat ba " (stur-x 19 0 14) (ldr-x 3 20 16) (ldur-x 1 3 19) " ab)) "xfn_t:0" "cbz on secret register x1")
+      (list "Level B x86-64 reused tail of a field-stashed builder prunes a secret branch"
+            (irvr-x64 (cat bx " (9 \"rt_fbip_strbuf_to_str\") (1 0 12) (14 12 12 24) (4 1 0) (3 0 8 1) (2 3 13 16) (4 1 1) (3 3 35 1) "
+                           "(2 1 0 8) (10 1 0) " pr))
+            "xfn_t:0" sec)
+      (list "Level B AArch64 reused tail of a field-stashed builder reads a secret"
+            (irvr-a64 (cat ba " (mov-rr 22 27) (add-i 27 27 24) (movz 1 0 0) (str-x 1 22 8) (ldr-x 3 20 16) (stur-x 19 3 35) "
+                           "(ldr-x 1 22 8) " ab))
+            "xfn_t:0" "cbz on secret register x1")
+      (list "Level B x86-64 caller reads a field-stashed builder its callee consumed"
+            (irvr-x64-call (cat bx " (9 \"xfn_c\") (2 3 13 16) (2 1 3 19) " br) "(9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (21)")
+            "xfn_t:0" sec)
+      (list "Level B x86-64 secret written through the in-place string read back through an inline bump field"
+            (irvr-x64 (cat "(1 14 7) (1 13 12) (14 12 12 32) (4 7 64) (9 \"rt_b_strbuf_new\") (1 15 0) (1 7 15) (4 6 65) "
+                           "(9 \"rt_fbip_strbuf_push_byte\") (3 13 16 15) (1 7 15) (9 \"rt_fbip_strbuf_to_str\") (3 0 14 14) (2 3 13 16) "
+                           "(2 1 3 19) " br))
+            "xfn_t:0" sec)
+      (list "Level B x86-64 computed TCB load reads a secret stack slot"
+            (irvr-x64 "(18 7) (70 3 0) (4 1 0) (3 3 216 1) (23 3 6) (2 0 3 0) (28 0 0) (5 \"e\" 1) (0 1) (19 1) (4 0 0) (21)")
+            "xfn_t:0" sec)
+      (list "Level B x86-64 indexed TCB load below the block"
+            (irvr-x64 "(70 3 0) (4 1 0) (3 3 216 1) (44 0 3 1 -8) (28 0 0) (5 \"e\" 1) (0 1) (4 0 0) (21)") "xfn_t:0" sec)
+      (list "Level B AArch64 indexed x28 load reads a secret stack slot"
+            (irvr-a64 (cat "(sub-i 31 31 16) (str-x 0 31 0) (movz 2 216 0) (str-rx 31 28 2 0) (ldr-rx 3 28 1 0) (cbz 3 1) (lbl 1) "
+                           "(add-i 31 31 16) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x3")
+      (list "Level B x86-64 computed TCB store rewrites a field slot"
+            (irvr-x64 (cat "(1 14 7) (1 15 6) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 1 0) (3 13 8 1) (70 3 0) (23 3 15) (4 1 1) (3 3 0 1) "
+                           "(2 0 13 8) (10 0 0) " pr))
+            "xfn_t:0" sec)
+      (list "Level B x86-64 computed TCB store rewrites a stack slot"
+            (irvr-x64 (cat "(1 14 7) (1 15 6) (4 1 0) (18 1) (70 3 0) (23 3 15) (4 1 1) (3 3 0 1) (19 0) (10 0 0) " pr)) "xfn_t:0" sec)
+      (list "Level B AArch64 indexed x28 store rewrites a field slot"
+            (irvr-a64 (cat "(mov-rr 19 0) (mov-rr 20 1) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 21 0) (movz 1 0 0) (str-x 1 21 8) "
+                           "(movz 1 1 0) (str-rx 1 28 20 0) (ldr-x 2 21 8) (cbz 2 1) (cbz 19 2) (lbl 2) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x19")
+      (list "Level B x86-64 runtime helper reads through a TCB pointer after a public TCB store"
+            (irvr-x64 (cat "(1 14 7) (34 14 3) (71 512 14) (70 3 0) (4 1 0) (3 3 216 1) (1 7 3) (11 7 496) (4 6 0) "
+                           "(9 \"rt_b_i64_vec_ref\") (28 0 0) (5 \"e\" 1) (0 1) (4 0 0) (21)"))
+            "xfn_t:0" "rt_b_i64_vec_ref on secret content")
+      (list "Level B AArch64 runtime helper reads through x28 after a public indexed store"
+            (irvr-a64 (cat "(ubfm 19 0 61 60) (str-x 19 28 512) (movz 2 216 0) (str-rx 31 28 2 0) (add-i 0 28 496) (movz 1 0 0) "
+                           "(bl \"rt_b_i64_vec_ref\") (cbz 0 1) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "rt_b_i64_vec_ref on secret content")
+      (list "Level B x86-64 runtime helper writing through a TCB pointer rewrites a stack slot"
+            (irvr-x64 (cat "(1 14 7) (4 1 0) (18 1) (70 3 0) (1 7 3) (11 7 496) (4 6 64) (4 2 8) (9 \"rt_b_i64_vec_set\") (19 0) (10 0 0) "
+                           pr))
+            "xfn_t:0" sec)
+      (list "Level B AArch64 runtime helper writing through x28 rewrites a field slot"
+            (irvr-a64 (cat "(mov-rr 19 0) (movz 0 64 0) (bl \"rt_alloc\") (mov-rr 21 0) (str-x 31 21 8) (add-i 0 28 496) (movz 1 64 0) "
+                           "(movz 2 8 0) (bl \"rt_b_i64_vec_set\") (ldr-x 3 21 8) (cbz 3 1) (cbz 19 2) (lbl 2) (lbl 1) (movz 0 0 0) (ret)"))
+            "xfn_t:0" "cbz on secret register x19")
+      (list "Level B x86-64 consumed builder leaves an unrelated field pointer exact"
+            (irvr-x64 (cat "(1 14 7) (4 7 64) (9 \"rt_alloc\") (1 13 0) (4 7 64) (9 \"rt_alloc\") (1 15 0) (4 1 0) (3 15 8 1) (3 13 16 15) "
+                           "(4 7 64) (9 \"rt_b_strbuf_new\") (1 7 0) (4 6 65) (9 \"rt_fbip_strbuf_push_byte\") (1 7 0) "
+                           "(9 \"rt_fbip_strbuf_to_str\") (2 3 13 16) (2 1 3 8) (10 1 0) " pr))
+            "xfn_t:0" "")
+      (list "Level B AArch64 exact x28 load after a public indexed store stays public"
+            (irvr-a64 "(movz 3 600 0) (str-rx 31 28 3 0) (ldr-x 2 28 40) (cbz 2 1) (lbl 1) (movz 0 0 0) (ret)") "xfn_t:0" ""))))
+
+;; Every CT case of lanes 1, 2 and 6 to 11, in lane order.
+(def- irvr-all-ct-cases () -> (list (list str))
+  (append (irvr-ct-cases)
+          (append (irvr-tcb-cases)
+                  (append (irvr-mem-cases)
+                          (append (irvr-gs-cases) (append (irvr-gs0-cases) (append (irvr-tcw-cases) (irvr-fld-tcb-cases))))))))
 
 ;; Run every CT case through `--air-file` in `tmp`; true when each verdict and reason matches.
 (def- irvr-ct-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !fs-ro !exec !try)
@@ -621,9 +714,7 @@
   (if (not (sh/exec-p "./build/alien-ir-verify"))
     (progn (print "[FAIL] irv_regress_test requires build/alien-ir-verify (run make)") 1)
     (let* ((tmp (sh/mktemp-dir "irv_regress"))
-           (r1 (irvr-ct-lane (append (irvr-ct-cases) (append (irvr-tcb-cases) (append (irvr-mem-cases) (append (irvr-gs-cases)
-                                                                                                                (append (irvr-gs0-cases) (irvr-tcw-cases))))))
-                             tmp 0))
+           (r1 (irvr-ct-lane (irvr-all-ct-cases) tmp 0))
            (r2 (irvr-file-lane (list "opus_r107_jtbl_index_copy" "t21c_append_ok" "t21c_push_ok" "t21c_sub_ok"
                                      "t21c_take_drop_tail_ok" "t24_papercuts_borrow_plain_ok")))
            (miss (irvr-clo-missing))
