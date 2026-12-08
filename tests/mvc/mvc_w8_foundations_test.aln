@@ -576,7 +576,7 @@
 
 ;; Mint live grant n at after_seq 0 on ch (call cs) and attach collector id through the broker.
 (def- live-att ((b ms/StreamBroker) (lane ms/StreamLiveLane) (ch str) (n i64) (cs i64) (spid (pid ms/StreamSubEvent)))
-    -> (res/Result i64 str) (!io !actors)
+    -> (res/Result i64 str) (!io !actors !try)
   (progn (msl/stream-grant-mint-live lane (grant n 7 1 "sid-live" ch 0) "t1" 0 1700000000 cs (dl2))
          (att b n 7 1 "sid-live" ch spid)))
 
@@ -711,7 +711,7 @@
   (string-eq-at ch 0 "lv:s8:"))
 
 ;; Register the session's record, mint a live grant at seq 0 and publish one batch (seq 1); JSON grant reply.
-(def- s8-arm ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !fs-ro)
+(def- s8-arm ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !fs-ro !try)
   (let* ((s (mt/mvcctx-session ctx)) (sid (mt/sessiondata-sid s)) (ch (s8-channel sid))
          (rec (ms/make-streamliverecord "s8" sid (sub ch 6 22) (mt/sessiondata-uid s) "t1" (mt/sessiondata-epoch s) 0 'active))
          (now-u (wt/reqenv-now-unix (mt/mvcctx-env ctx)))
@@ -725,7 +725,7 @@
       (ctrl/render-status 500 (cat "arm failed: " (str reg))))))
 
 ;; Publish the next op of the session's channel (seq read back from the lane).
-(def- s8-pub ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors)
+(def- s8-pub ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !try)
   (let* ((ch (s8-channel (mt/sessiondata-sid (mt/mvcctx-session ctx))))
          (info (ms/stream-broker-info lane ch 0)) (next (if (null info) 1 (fx+ (ms/streaminfo-broker-seq info) 1)))
          (pub (msl/stream-publish-live lane ch (list (op-at ch next)) (fx+ 100 next) (dl2))))
