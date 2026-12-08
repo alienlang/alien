@@ -389,9 +389,13 @@
 
 ;; Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
 ;; and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+;; The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+;; while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+;; helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 (def xct-rg-get ((c xai-cfg-map) (id str))
   (let ((r (get (get c "store") id)))
     (cond
+      ((equal id "tcb") (vec t t nil "obj"))
       ((not (null r)) r)
       ((equal id "const") (vec nil nil t "obj"))
       ((and (xav-str-starts-with-p id "g:")
@@ -645,17 +649,6 @@
 (def xct-tc-load-span ((c xai-cfg-map) (off i64) (w i64) (where str))
   (bind (c1 s rs) (xct-tc-load-span-loop c (xcb-span off w) where nil nil)
     (values c1 (xct-mk s 0 0 nil (fx<= w 4) (xct-span-rs rs off) nil))))
-
-;; True when the "tcb" region or sticky "unkst" carries secret taint, or any TCB slot in "gs" is secret, points to
-;; secret data or holds a frame address (xct-store-taint: a public pointer the value-slot rules let a store keep, or
-;; the multi-value marker): an indexed or computed TCB load may read any of them.
-(def xct-tc-any-secret-p ((c xai-cfg-map)) -> bool
-  (let ((r (get (get c "store") "tcb"))
-        (gs (get c "gs")))
-    (or (get c "unkst")
-        (and (not (null r)) (not (null (or (at r 0) (at r 1)))))
-        (xav-list-any-p (lambda (k) -> bool (let ((v (get gs k))) (and (not (null v)) (xct-store-taint c v))))
-                        (map-keys gs)))))
 
 ;; True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
 ;; interned symbol (xsym_*), a BigInt literal (xbig_*) or the runtime's frozen empty-string root (rt_val_empty_str).

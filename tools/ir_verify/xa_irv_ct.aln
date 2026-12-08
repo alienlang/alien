@@ -254,7 +254,9 @@
 
 ;; Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). A frame address in either register is a
 ;; stack access (an indexed one is top), and the regions an index register may point into join the base's
-;; (xcb-access-base), so a pointer difference in ix cannot read another region's data as the base's.
+;; (xcb-access-base), so a pointer difference in ix cannot read another region's data as the base's. A load through a
+;; TCB pointer at an unknown offset (indexed, or a computed base) may read any word, inside the block or not (a
+;; secret stack slot, the self-pointer word, a partial word), so it is fail-closed top and never reads "tcb".
 (def xcb-load ((c xai-cfg-map) st (b i64) (ix i64) (disp i64) (w i64) (signed-p bool) (idx i64))
   (let* ((c1 (xcb-addr-check c st b ix idx))
          (base (xcb-reg st b))
@@ -266,7 +268,7 @@
       ((and (not (null so)) (fx< ix 0)) (values c1 (xcb-stack-load st (fx+ so disp) w signed-p)))
       ((or (not (null so)) (and (fx>= ix 0) (not (null (xct-so ixv))))) (values c1 (xct-top)))
       ((not (null tco)) (xcb-tc-load-w c1 st tco w signed-p (xcb-where c idx)))
-      ((and tc-p (xct-tc-any-secret-p c1)) (values c1 (if (fx< w 8) (xcb-narrow (xct-top) w signed-p) (xct-top))))
+      (tc-p (values c1 (if (fx< w 8) (xcb-narrow (xct-top) w signed-p) (xct-top))))
       (t
        (let* ((ab (xcb-access-base base ixv))
               (orel (xct-orel-w (xct-objrel ab disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)))
@@ -319,7 +321,9 @@
            (let ((vn (xcb-vn st ix))) (and (not (null vn)) (has (at st 3) (cat "nn" vn)))))))
 
 ;; Store value v with width w bytes to [b + ix*scale + disp]: (values c st). Stack slots are tracked exactly;
-;; heap stores join into every possibly aliased region, the index register's included (xcb-access-base).
+;; heap stores join into every possibly aliased region, the index register's included (xcb-access-base). A store
+;; through a TCB pointer at an unknown offset (indexed, or a computed base) may land anywhere, outside the block too (a
+;; stack slot, any heap object's field slot), so besides the TCB sink check it is an unattributed store (xcb-unk-store).
 (def xcb-store ((c xai-cfg-map) st (b i64) (ix i64) (disp i64) (w i64) v (idx i64))
   (let* ((c1 (xcb-addr-check c st b ix idx))
          (base (xcb-reg st b))
@@ -338,13 +342,15 @@
               (tco (if (and tc-p (fx< ix 0)) (xca-tc-off base disp) nil))
               (c1b (if tc-p (xcb-tc-store-check c1 tco w v (xcb-where c idx)) c1))
               (ab (xcb-access-base base ixv))
-              (ids (xct-base-ids ab))
-              (unk (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids))
+              (ids0 (xct-base-ids ab))
+              (unk0 (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids0))
+              (tcu (and tc-p (null tco) (not unk0)))
+              (ids (if tcu (cons "unk" ids0) ids0))
               (c2 (xct-heap-store c1b ids (xct-orel-w (xct-objrel ab disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w) (if (fx< ix 0) w 0)
                                   v (xct-store-taint c1b v) (and (fx= w 8) (xct-fx v))))
               (c3 (if (not (null tco)) (xcb-tc-gs-store c2 tco w v) c2))
               (st1 (if tc-p (xcb-tc-store-path st tco w v) st)))
-         (if unk (xcb-unk-store c3 st1 v) (values c3 st1)))))))
+         (if (or unk0 tcu) (xcb-unk-store c3 st1 v) (values c3 st1)))))))
 
 ;; A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
 ;; any stack slot or thread-context word: join its taint into every tracked slot of this frame, forget the
@@ -778,11 +784,12 @@
 (def xct-tc-self-overlap-p ((off i64) (w i64)) -> bool
   (and (fx< off 8) (fx> (fx+ off w) 0)))
 
-;; TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown): no store may leave the
-;; 128 KiB block or overlap the self-pointer word; a stack address may only be the 8-byte multi-value marker at word
-;; 224 (the one frame address compiled code stores in the TCB: anywhere else a reload, or the runtime, would
-;; dereference it unseen); and a value that is secret or reaches secret data (xct-reach-taint) is a sink unless it is
-;; an exact 8-byte value-slot write of a tagged fixnum or of a public value, whose taint the slot keeps for every reader.
+;; TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown, which xcb-store also
+;; treats as an unattributed store): no store may leave the 128 KiB block or overlap the self-pointer word; a stack
+;; address may only be the 8-byte multi-value marker at word 224 (the one frame address compiled code stores in the
+;; TCB: anywhere else a reload, or the runtime, would dereference it unseen); and a value that is secret or reaches
+;; secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a tagged fixnum or of a
+;; public value, whose taint the slot keeps for every reader.
 (def xcb-tc-store-check ((c xai-cfg-map) tco (w i64) v (where str)) -> xai-cfg-map
   (let* ((c0 (if (and (not (null tco)) (not (xct-tc-in-block-p tco w)))
                (xct-viol c (cat where ": store outside the 128 KiB thread-context block (fail closed)"))
@@ -973,24 +980,27 @@
 
 ;; A runtime helper that writes through its first argument (xcb-rt-write-av) writes through a TCB pointer or an
 ;; unattributed pointer when that argument may be one: (values c st). A TCB pointer makes it a TCB store at an unknown
-;; offset (the sink check, and every path-tracked TCB word forgotten, "tcself" included); an unattributed one may
-;; alias any stack slot or TCB word as a store through it would (xcb-unk-store).
+;; offset (the sink check), and since the helper picks that offset (an index past the block reaches a stack slot or
+;; any object) also an unattributed store: every region's field slots are dropped and its bits joined (the "unk"
+;; region write) and every stack slot and TCB word ("tcself" included) widened (xcb-unk-store). An unattributed
+;; pointer may alias any stack slot or TCB word as a store through it would (xcb-unk-store).
 (def xcb-rt-unk-write ((c xai-cfg-map) st (name str) (args list) (where str))
   (let ((v (xcb-rt-write-av name args))
         (a0 (xct-arg args 0)))
-    (if (null v)
-      (values c st)
-      (let ((c1 (if (xca-tc-p a0) (xcb-tc-store-check c nil 8 v where) c))
-            (st1 (if (xca-tc-p a0) (xcb-drop-tc st) st)))
-        (if (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) (xct-base-ids a0))
-          (xcb-unk-store c1 st1 v)
-          (values c1 st1))))))
+    (cond
+      ((null v) (values c st))
+      ((xca-tc-p a0)
+       (let ((c1 (xcb-tc-store-check c nil 8 v where)))
+         (xcb-unk-store (xct-rg-write-loop c1 (list "unk") nil (xct-store-taint c1 v) nil) st v)))
+      ((xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) (xct-base-ids a0)) (xcb-unk-store c st v))
+      (t (values c st)))))
 
 ;; After `rt_fbip_strbuf_to_str` consumed its builder's block in place (xct-rt-sbstr): (values c st r). The block is
 ;; now the result string plus a tail the allocator may hand out again (and a collection may move or reuse it), so every
-;; pointer into the builder's regions this frame still holds is retired (xcb-dangle), the regions join "sbfree" so
-;; each caller retires its own frame's pointers too (xcb-user-call), and the result is the fresh string region alone.
-;; A builder that may be unattributed fails closed. Every other helper returns st and r unchanged.
+;; pointer into the builder's regions this frame still holds is retired (xcb-dangle), and so is every one a field slot
+;; holds (xcb-dangle-fld: an object any frame reaches), the regions join "sbfree" so each caller retires its own frame's
+;; pointers too (xcb-user-call), and the result is the fresh string region alone. A builder that may be unattributed
+;; fails closed. Every other helper returns st and r unchanged.
 (def xcb-rt-consume ((c xai-cfg-map) st (name str) (args list) r (site str) (where str))
   (if (not (equal name "rt_fbip_strbuf_to_str"))
     (values c st r)
@@ -998,9 +1008,10 @@
            (ids (xav-list-fold (lambda ((acc list) (id str)) -> list (if (or (equal id "unk") (equal id "tcb")) acc (cons id acc))) nil all))
            (rs (xav-list-fold (lambda (acc (id str)) (if (xav-list-any-p (lambda ((d str)) -> bool (equal d id)) ids) acc (put acc id t)))
                               (put (map) site t) (map-keys (xct-rs r)))))
-      (values (if (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) all)
-                (xct-viol c (cat where ": " name " consumes a builder of unattributed region (fail closed)"))
-                c)
+      (values (xcb-dangle-fld (if (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) all)
+                                (xct-viol c (cat where ": " name " consumes a builder of unattributed region (fail closed)"))
+                                c)
+                              ids)
               (xcb-sbfree-add (xcb-dangle st ids) ids)
               (xct-with-rs r rs nil)))))
 
@@ -1008,6 +1019,22 @@
 ;; the unattributed region, so a load through it reads secret and a store through it may reach anything.
 (def xcb-dangle (st (ids xai-str-list))
   (if (null ids) st (vec (xcb-dangle-map (at st 0) ids) (at st 1) (xcb-dangle-map (at st 2) ids) (at st 3))))
+
+;; Retire every pointer into regions ids that a live field slot holds (xcb-dangle-map over each tracked object of
+;; c["fld"]: rt_alloc, inline bump and entry struct objects), bumping "sver" when a slot changes so the rounds rerun
+;; every load that read it. The slots are flow-insensitive, so loads before the consumption see the retired value too.
+(def xcb-dangle-fld ((c xai-cfg-map) (ids xai-str-list)) -> xai-cfg-map
+  (if (null ids)
+    c
+    (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
+                     (if (not (xct-fld-live-p acc id))
+                       acc
+                       (let* ((m (get (get acc "fld") id))
+                              (m2 (xcb-dangle-map m ids)))
+                         (if (equal (xcb-ser-map m) (xcb-ser-map m2))
+                           acc
+                           (put (put acc "fld" (put (get acc "fld") id m2)) "sver" (fx+ (get-or acc "sver" 0) 1))))))
+                   c (map-keys (get c "fld")))))
 
 ;; xcb-dangle over one register or slot map ("sbfree" itself is kept); "unk" among ids matches every pointer.
 (def xcb-dangle-map ((m xct-amap) (ids xai-str-list)) -> xct-amap
