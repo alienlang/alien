@@ -66,6 +66,15 @@
      (xa-air-ipa-strip-clone-attrs (cdr attrs) acc))
     (t (xa-air-ipa-strip-clone-attrs (cdr attrs) (cons (car attrs) acc)))))
 
+;; Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+;; flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+;; sites keep their `(attr abi ...)` clause.
+(def xa-air-ipa-twin-attrs (attrs)
+  (let* ((a0 (xa-air-ipa-strip-clone-attrs attrs nil))
+         (a1 (if (xa-air-v-has-attr-p attrs "closed-world") (cons "closed-world" a0) a0))
+         (a2 (if (xa-air-v-has-attr-p attrs "raw-mv") (cons "raw-mv" a1) a1)))
+    (if (xa-air-v-has-attr-p attrs "raw-f64-v2") (cons "raw-f64-v2" a2) a2)))
+
 ;; Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
 ;; strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
 (def xa-air-ipa-clone-attrs (attrs caller-attrs own)
@@ -749,20 +758,18 @@
            (nfn (car r)))
       (xa-air-ipa-spec-hof-loop (cdr fs) orig (cdr r) (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
-;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
-;; then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
+;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 (def xa-air-ipa-spec-hof (funcs data-kinds)
   (let* ((fm (xa-air-sroa-fn-map funcs (map)))
          (st (list fm (map) (map) (map) 0 0 nil))
          (p1 (xa-air-ipa-spec-hof-loop funcs funcs st nil nil))
          (r1 (car p1))
-         (st1 (cdr p1))
-         (r2 (if (eq r1 funcs)
-               funcs
-               (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
-                      (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
-                 (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil))))))
-    (xa-air-w13b-promote-mod r2 data-kinds)))
+         (st1 (cdr p1)))
+    (if (eq r1 funcs)
+      funcs
+      (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
+             (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
+        (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
