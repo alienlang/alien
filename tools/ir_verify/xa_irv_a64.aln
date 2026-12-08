@@ -44,13 +44,13 @@
 ;;;     so it holds the current x29/sp. Each path tracks the function's own
 ;;;     installed handlers (hstk); every potential throw (call, trap branch) adds
 ;;;     a CFG edge to the innermost one with the unwind-entry state (record sp,
-;;;     all callee-saved dirty, only x0..x7 eligible), so handler blocks reached
-;;;     only by the unwinder are verified, and no ret / tail exit / inline unwind
-;;;     may leave the frame while an own record is installed. Code after a call to
-;;;     a noreturn trap or unwind label is unreachable and not stepped. A record is
-;;;     built only from the current catch top (ftop-m) + 32, and the TC initial
-;;;     frame only while the top is proven null, so a live record is never
-;;;     re-installed; every catch-top store voids older record pointers.
+;;;     all callee-saved dirty, x1..x7 dead until a verified multi-value receive),
+;;;     so handler blocks reached only by the unwinder are verified, and no ret /
+;;;     tail exit / inline unwind may leave the frame while an own record is
+;;;     installed. Code after a call to a noreturn trap or unwind label is not
+;;;     stepped. A record is built only from the current catch top (ftop-m) + 32,
+;;;     and the TC initial frame only while the top is proven null, so a live
+;;;     record is never re-installed; every catch-top store voids older records.
 ;;;   - Static labels: stores through a register derived from an adr-lbl or
 ;;;     adr-lbl-add address are rejected (jump tables, static closures, code and
 ;;;     literals); the taint (sa-m) follows the value through own stack slots,
@@ -608,7 +608,7 @@
 
 ;;; ---- A3: Abstract State (Stack, Callee-Saved, Heap/TC, Bounds, Closure/Catch Provenance) ----
 
-;; Construct a 31-slot AArch64 abstract state vector:
+;; Construct a 32-slot AArch64 abstract state vector:
 ;;   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 ;;   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 ;;   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
@@ -623,23 +623,23 @@
 ;;      hold it minus a positive immediate)
 ;;   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
 ;;      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9), bit 58 EN (x9
-;;      still holds the closure an x9 reader was entered with, xav-a64-env-en-p))
+;;      still holds the closure an x9 reader was entered with, xav-a64-env-en-p)) 31:hdlv (xav-a64-hdlv-post)
 ;;   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 (def- xav-a64-mk-st ((sp-off i64) framed fp-saved (fp-off i64) (cs-dirty i64) (cs-saves xai-int-int-map)
                      (ubnds xai-int-int-map) (um i64) (hp-pre xai-int-int-map) (hp-cand i64) (hp-rem i64)
                      (clo-m i64) (clofn-m i64) (consts xai-int-int-map) (tc-ptrs xai-int-int-map)
                      (stk-ptrs xai-int-int-map) (unk-m i64) (ctop-m i64) (ccand-m i64)
                      (crec-m i64) (flags i64) (x9-save-sp i64) (elig-m i64) (eslots xai-int-int-map)
-                     (tcf xai-int-int-map) (sa-m i64) hstk (ftop-m i64) (fsa-m i64) (fuel-m i64) (env-w i64)) -> vec
+                     (tcf xai-int-int-map) (sa-m i64) hstk (ftop-m i64) (fsa-m i64) (fuel-m i64) (env-w i64) (hdlv i64)) -> vec
   (vec sp-off framed fp-saved fp-off cs-dirty cs-saves ubnds um hp-pre hp-cand hp-rem
        clo-m clofn-m consts tc-ptrs stk-ptrs unk-m ctop-m ccand-m crec-m flags x9-save-sp elig-m eslots tcf sa-m hstk ftop-m fsa-m
-       fuel-m env-w))
+       fuel-m env-w hdlv))
 
 ;; Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0, only the
 ;; parameter registers x0..x7 closure-eligible).
 (def- xav-a64-entry-st () -> vec
   (xav-a64-mk-st 0 nil nil 0 0 (map) (map) 0 (map) 0 0 0 0 (map) (put (map) 28 0) (map) 0 0 0 0 0 0
-    255 (map) (map) 0 nil 0 0 0 0))
+    255 (map) (map) 0 nil 0 0 0 0 0))
 
 ;; True when catch-handler stack `h` may hold a record this function installed (or is unknown), so the frame must not
 ;; be left and a potential throw reaches one of its handlers.
@@ -732,6 +732,7 @@
        (fx= (at a 28) (at b 28))
        (fx= (at a 29) (at b 29))
        (fx= (at a 30) (at b 30))
+       (fx= (at a 31) (at b 31))
        (xav-a64-imap-eq-p (at a 23) (at b 23))
        (xav-a64-imap-eq-p (at a 24) (at b 24))
        (xav-a64-imap-eq-p (at a 5) (at b 5))
@@ -846,7 +847,8 @@
                        (fxand (at a 18) (at b 18))
                        ncrec nflags nx9s nelig neslots ntcf (fxor (at a 25) (at b 25))
                        (xav-a64-hstk-merge (at a 26) (at b 26)) (fxand (at a 27) (at b 27))
-                       (fxor (at a 28) (at b 28)) (fxand (at a 29) (at b 29)) (fxand (at a 30) (at b 30)))
+                       (fxor (at a 28) (at b 28)) (fxand (at a 29) (at b 29)) (fxand (at a 30) (at b 30))
+                       (fxand (at a 31) (at b 31)))
                      "")))))))))))
 
 ;;; ---- A4: Stack/Frame, Callee-Saved, Heap/TC & Indirect-Branch Transfer ----
@@ -2260,11 +2262,11 @@
                               (bind (neslots ntcf) (xav-a64-step-words ins st nsp)
                                 (bind (f2 nx9s) (xav-a64-step-x9-save ins st wmask nsp f1)
                                   (values t
-                                    (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre hp-cand nhp-rem
-                                      clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2 nx9s
+                                    (xav-a64-hdlv-post ins st (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
+                                      hp-cand nhp-rem clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2 nx9s
                                       nelig neslots ntcf (xav-a64-step-sa ins st wmask) (at st 26)
                                       (xav-a64-step-ftop ins st wmask) (xav-a64-step-fsa ins st)
-                                      (xav-a64-step-fuel ins st wmask) (xav-a64-step-env ins st wmask clofn-m))
+                                      (xav-a64-step-fuel ins st wmask) (xav-a64-step-env ins st wmask clofn-m) (at st 31)))
                                     ""))))))))))))))))))
 
 ;;; ---- A5: CFG Construction, Edge Refinements, Jump-Table Validation & Worklist Solver ----
@@ -2304,12 +2306,12 @@
         (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins)))))
           (xav-a64-precheck-loop imap (fx+ i 1) n is-trap-bl fn-name))))))
 
-;; Clone an AArch64 31-slot abstract state vector for an edge refinement.
+;; Clone an AArch64 32-slot abstract state vector for an edge refinement.
 (def- xav-a64-st-clone ((st vec)) -> vec
   (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
        (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) (at st 12) (at st 13)
        (at st 14) (at st 15) (at st 16) (at st 17) (at st 18) (at st 19) (at st 20) (at st 21)
-       (at st 22) (at st 23) (at st 24) (at st 25) (at st 26) (at st 27) (at st 28) (at st 29) (at st 30)))
+       (at st 22) (at st 23) (at st 24) (at st 25) (at st 26) (at st 27) (at st 28) (at st 29) (at st 30) (at st 31)))
 
 ;; Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
 (def- xav-a64-st-with-ubnd ((st vec) (r i64) (u i64)) -> vec
@@ -2485,13 +2487,14 @@
                 (equal (at imap (fx- i 1)) (list 'ldr-x r r 0))
                 (equal (at imap (fx- i 2)) (list 'ldr-x r 28 208)))))))
 
-;; Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
-;; unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-;; never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
-;; record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
-;; are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
-;; stack, a dead frame or an sp above the record's.
-(def- xav-a64-unwind-edges ((st vec) h (fn-name str) (idx i64)) -> (values bool list str)
+;; Build the CFG edge from a potential throw point in state `st` (a call, or with `trap-p` a trap branch) to the
+;; innermost own catch handler of stack `h`: the unwinder pops the record and lands with the record's sp and x29, every
+;; callee-saved register dirty (skipped frames never restore them). It restores nothing else: x0 is the delivered value
+;; (on a trap edge this function's own x0), the lanes x1..x7 are dead until a verified multi-value receive revives them
+;; (xav-a64-hdlv-post), x9/x10 hold the popped record and its prev link, x19..x25 what the thrower left, and pre-throw
+;; pointers and static addresses (FP/SIMD ones too) stay tainted (xav-a64-hdl-unk-m, xav-a64-hdl-sa-m). Fails on an
+;; unknown stack, a dead frame or an sp above the record's.
+(def- xav-a64-unwind-edges ((st vec) h (fn-name str) (idx i64) (trap-p bool)) -> (values bool list str)
   (cond
     ((eq h 'unk) (values nil nil (cat fn-name "@" (str idx) ": potential throw with an unknown catch handler stack")))
     ((not (xav-a64-hstk-live-p h)) (values t nil ""))
@@ -2506,24 +2509,25 @@
                    (xav-a64-mk-st hsp t t hfp 32767
                      (xav-a64-inval-cs-slots (map-keys (at st 5)) (at st 5) -1099511627776 hsp -1 -1)
                      (map) 0 (map) 0 0 0 0 (map) (put (map) 28 0) (map)
-                     (fxor 66584576 (fxor 512 (fxand (xav-a64-all-ptr-mask st) 268435200))) 0 0 0 0 0 255
+                     (xav-a64-hdl-unk-m st trap-p) 0 0 0 0 0 (xav-a64-hdl-elig-m st trap-p)
                      (if (fx= (map-len (at st 23)) 0)
                        (at st 23)
                        (xav-a64-del-below (at st 23) hsp))
-                     (at st 24) (fxor (fxand (at st 25) 66584576) 65536) (cons 'h (cdr (cdr h))) 0 (fxand (at st 28) 65280)
-                     0 0)))
+                     (at st 24) (xav-a64-hdl-sa-m st trap-p) (cons 'h (cdr (cdr h))) 0 (at st 28)
+                     0 0 510)))
            ""))))))
 
 ;; Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
 ;; pushes `(handler-block sp fp)`, the compiler pop idiom pops, any other catch-top store makes an installed stack
-;; unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler.
+;; unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
+;; call of rt_unwind_return, which delivers this function's own x0).
 (def- xav-a64-catch-step ((ins list) (st vec) (nst vec) (imap vec) (s i64) (k i64) (i i64) (l2b xai-str-int-map)
                           (fn-name str)) -> (values bool vec str list)
   (let ((op (car ins))
         (h (at st 26)))
     (cond
       ((or (eq op 'bl) (eq op 'blr))
-       (bind (ok edges err) (xav-a64-unwind-edges st h fn-name i)
+       (bind (ok edges err) (xav-a64-unwind-edges st h fn-name i (and (eq op 'bl) (equal (xav-i1 ins) "rt_unwind_return")))
          (values ok nst err edges)))
       ((not (xav-a64-top-store-p ins st)) (values t nst "" nil))
       ((and (fx>= k 0) (fx= i (fx+ k 5)))
@@ -2573,7 +2577,7 @@
                 ((tbz tbnz) (xav-i3 ins0))
                 (else nil))))
     (if (and (stringp tgt) (xav-a64-trap-lbl-p tgt))
-      (xav-a64-unwind-edges st (at st 26) fn-name idx)
+      (xav-a64-trap-unwind-edges st tgt fn-name idx)
       (values t nil ""))))
 
 ;; Step all non-terminator instructions in block `[s, lim)`, returning `(values ok st err extra-edges dead)` where the
@@ -2632,7 +2636,7 @@
          (values nil nil (cat fn-name "@" (str i0) ": conditional branch falls off end of function"))
          (let* ((tgt (if (or (eq op0 'tbz) (eq op0 'tbnz)) (xav-i3 ins0) (xav-i2 ins0)))
                 (tk (xav-lbl-key tgt)))
-           (bind (st-t st-f) (xav-a64-refine-branch imap s e st)
+           (bind (st-t st-f) (xav-a64-refine-branch-mv imap s e st)
              (cond
                ((has l2b tk) (values t (list (cons (get l2b tk) st-t) (cons (fx+ b 1) st-f)) ""))
                ((xav-a64-local-lbl-p tgt)
@@ -2755,11 +2759,8 @@
                   fn-name (fx+ steps 1) max-steps t2-in-b))))
            (is-catch-tail
             (cond
-              ((not (and (not (fx= (fxand (at st1 20) 2) 0)) (not (fx= (fxand (at st1 17) (xav-bit 9)) 0))))
-               (values nil (cat fn-name "@" (str (fx- e tail-n))
-                                ": catch unwind tail without verified non-null catch-top in x9")))
-              ((xav-a64-hstk-live-p (at st1 26))
-               (values nil (cat fn-name "@" (str (fx- e tail-n)) ": catch unwind tail with own catch record still installed")))
+              ((not (equal (xav-a64-catch-tail-err st1) ""))
+               (values nil (cat fn-name "@" (str (fx- e tail-n)) ": " (xav-a64-catch-tail-err st1))))
               (t
                (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1))
                  (if (not okp)
