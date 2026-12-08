@@ -466,6 +466,11 @@
 (def- inputs-of ((g str)) -> (list str)
   (group-files g (suite-inputs)))
 
+;; The one file of a single-file group; a group with any other count is an error.
+(def- input-of ((g str)) -> str
+  (let ((fs (inputs-of g)))
+    (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g " must list exactly one file"))))))
+
 ;; Look a group up in the table.
 (def- group-files ((g str) (t0 (list (pair str (list str))))) -> (list str)
   (cond
@@ -496,20 +501,29 @@
       ((equal (cdr h) "arm64") (list "-mcpu=generic" march))
       (t nil))))
 
-;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, and dotprod when the
-;; CPU reports DotProd (from /proc/cpuinfo or sysctl, independent of ampk_cpu.c).
-(def- native-tiers () -> (list str) (!io !fs-ro !exec)
+;; DotProd on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when the probe is
+;; unavailable (Apple: /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd, by absolute path because bare names
+;; resolve only in /usr/bin, /bin and /usr/local/bin; Linux: the asimddp flag of /proc/cpuinfo).
+(def- host-dotprod () -> i64 (!io !fs-ro !exec)
   (let ((h (host-os-arch)))
     (cond
       ((equal (cdr h) "aarch64")
-       (if (and (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " asimddp"))
-         (list "scalar" "neon" "dotprod")
-         (list "scalar" "neon")))
+       (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " asimddp") 1 0) -1))
       ((equal (cdr h) "arm64")
-       (if (equal (s/trim (at (sh/exec-cmd (list "sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "") 1)) "1")
-         (list "scalar" "neon" "dotprod")
-         (list "scalar" "neon")))
-      (t (list "scalar")))))
+       (if (not (sh/exec-p "/usr/sbin/sysctl"))
+         -1
+         (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "")))
+           (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
+      (t 0))))
+
+;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, and dotprod when
+;; host-dotprod reports DotProd.
+(def- native-tiers () -> (list str) (!io !fs-ro !exec)
+  (let ((h (host-os-arch)))
+    (cond
+      ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) (list "scalar"))
+      ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
+      (t (list "scalar" "neon")))))
 
 ;; The baseline executor units every harness links (the AArch64 tier units compile to nothing elsewhere).
 (def- kernel-srcs () -> (list str)
@@ -586,10 +600,10 @@
     (if (not (eq (car san) 'ok))
       (skip (cat "bit-exact kernels ASan+UBSan: " (str (cdr san))))
       (let ((bin (cat dir "/harness-asan-ubsan")))
-        (run-built "scalar tier ASan+UBSan"
-                   (build-harness (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
-                                                  "-fno-sanitize-recover=all") dir bin)
-                   (list bin) vec-path nil)))))
+        (run-native-tiers "ASan+UBSan"
+                          (build-harness (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
+                                                         "-fno-sanitize-recover=all") dir bin)
+                          bin vec-path (native-tiers))))))
 
 ;; Run the harness once with trapping UBSan, which needs no sanitizer runtime, when clang is present.
 (def- run-ubsan-trap ((dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
@@ -597,9 +611,9 @@
     (if (null cl)
       (skip "bit-exact kernels trapping UBSan: clang not found")
       (let ((bin (cat dir "/harness-ubsan-trap")))
-        (run-built "scalar tier trapping UBSan"
-                   (build-harness cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir bin)
-                   (list bin) vec-path nil)))))
+        (run-native-tiers "trapping UBSan"
+                          (build-harness cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir bin)
+                          bin vec-path (native-tiers))))))
 
 ;; Malformed vector files with the reason each must be rejected (harness exit status 2).
 (def- bad-vectors () -> (list (pair str str))
@@ -632,7 +646,7 @@
 ;; A file whose valid-looking tokens hide NUL bytes (written by sh's printf) must be rejected with status 2.
 (def- run-nul-negative ((bin str) (dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((path (cat dir "/bad-nul.txt"))
-         (w (sh/exec-cmd (list "sh" "-c" (cat "printf 'COUNT\\000x 1\\nH2F\\000y 3c00 3f800000\\000z\\n' > '" (cat path "'"))) ""))
+         (w (sh/exec-cmd (list "sh" "-c" "printf 'COUNT\\000x 1\\nH2F\\000y 3c00 3f800000\\000z\\n' > \"$1\"" "sh" path) ""))
          (r (if (fx= (at w 0) 0) (sh/exec-cmd (list bin path) "") w)))
     (cond
       ((not (fx= (at w 0) 0)) (print-err (cat "[FAIL] could not write the NUL vector file: " (at w 2))) 1)
@@ -645,21 +659,26 @@
     (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
 
 ;; Compile one AArch64 unit with its own architecture flag into obj: the result #(rc out err).
-(def- a64-obj ((cl str) (march str) (extra (list str)) (opt str) (src str) (obj str)) -> (vec any) (!io !exec)
-  (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" march "-ffreestanding" "-fno-stack-protector" opt)
-                                                     (append extra (list "-c" src "-o" obj))))) ""))
+(def- a64-obj ((cl str) (march str) (extra (list str)) (flags (list str)) (src str) (obj str)) -> (vec any) (!io !exec)
+  (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" march "-ffreestanding" "-fno-stack-protector")
+                                                     (append flags (append extra (list "-c" src "-o" obj)))))) ""))
 
 ;; Build the freestanding AArch64 harness at opt (static, no libc; qemu runs it): the compile result. The
 ;; FP wrapper adds -frounding-math and the DotProd unit its own -march, as in Section 7.1.
 (def- build-a64 ((cl str) (lld str) (opt str) (bin str)) -> (vec any) (!io !exec)
+  (build-a64-with cl lld (list opt) bin))
+
+;; build-a64 with extra compile flags (an optimization level first, then for example trapping UBSan, which
+;; needs no runtime in a freestanding build).
+(def- build-a64-with ((cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !exec)
   (let* ((fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
-         (c1 (a64-obj cl "-march=armv8-a" (list "-frounding-math") opt "ext/ml_mobile/ampk_fenv.c" fenv))
-         (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil opt "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1)))
+         (c1 (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags "ext/ml_mobile/ampk_fenv.c" fenv))
+         (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1)))
     (if (not (fx= (at c2 0) 0))
       c2
-      (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
-                                    "-fno-stack-protector" opt "-nostdlib" "-static" (cat "--ld-path=" lld))
+      (sh/exec-cmd (cons cl (append (base-flags) (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
+                                    "-fno-stack-protector") (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld))))
                                     (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list dp fenv "-o" bin))))))
                    ""))))
 
@@ -687,8 +706,12 @@
            (fx+ (fx+ (run-a64-opts cl lld qemu opts dir vec-path)
                      (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") (list qemu "-cpu" "max" bin) vec-path
                                     (a64-tiers) (list "--hostile")))
-                (fx+ (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu" "cortex-a53" bin)
-                                    vec-path (list "scalar" "neon") nil)
+                (fx+ (fx+ (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu" "cortex-a53" bin)
+                                         vec-path (list "scalar" "neon") nil)
+                          (let ((ub (cat dir "/harness-a64-ubsan")))
+                            (run-a64-tiers "clang trapping UBSan" (build-a64-with cl lld (list "-O1" "-fsanitize=undefined"
+                                                                                               "-fsanitize-trap=undefined") ub)
+                                           (list qemu "-cpu" "max" ub) vec-path (a64-tiers) nil)))
                      (run-a64-tiers "clang-O2 on cortex-a76 (DotProd, no I8MM)" (vec 0 "" "") (list qemu "-cpu" "cortex-a76" bin)
                                     vec-path (list "dotprod") nil))))))))
 
@@ -708,8 +731,8 @@
 
 ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
 (def- wasm-srcs () -> (list str)
-  (append (kernel-srcs) (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c"
-                              (car (inputs-of "harness-wasm")) (car (cdr (inputs-of "harness-wasm"))))))
+  (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c")
+                                (inputs-of "harness-wasm"))))
 
 ;; Compile each source for wasm32 at opt into dir; returns (objects . first failing result or nil).
 (def- wasm-objs ((cl str) (opt str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !exec)
@@ -759,7 +782,7 @@
   (if (null engines)
     0
     (fx+ (run-built (cat "scalar tier wasm32 " (cat label (cat " under " (sh/basename (car engines))))) c
-                    (list (car engines) (car (inputs-of "wasm-driver")) wasm) vec-path nil)
+                    (list (car engines) (input-of "wasm-driver") wasm) vec-path nil)
          (run-engines label c (cdr engines) wasm vec-path))))
 
 ;; The native -O2 harness of the first available compiler, rerun with a hostile caller environment for every
@@ -767,9 +790,11 @@
 (def- run-hostile-native ((dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
         (tiers (native-tiers)))
-    (fx+ (if (and (has-tier tiers "neon") (not (has-tier tiers "dotprod")))
-           (skip "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)")
-           0)
+    (fx+ (cond
+           ((not (has-tier tiers "neon")) 0)
+           ((fx= (host-dotprod) -1) (skip "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
+           ((fx= (host-dotprod) 0) (skip "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
+           (t 0))
          (if (null cc)
            (skip "bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found")
            (run-hostile-tiers (sh/basename cc) (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2"))) vec-path tiers)))))

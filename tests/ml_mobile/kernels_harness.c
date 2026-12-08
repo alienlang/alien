@@ -18,7 +18,10 @@
 
 static float g_x[MAX_FLOATS];
 static float g_y[MAX_FLOATS];
-static uint8_t g_got[MAX_BLOCKS * AMPK_A8_32_BYTES];
+/* Quantization output, with GUARD_BYTES after each record's logical end that no kernel may touch. */
+#define GUARD_BYTES 64u
+#define GUARD_FILL 0xA5u
+static uint8_t g_got[MAX_BLOCKS * AMPK_A8_32_BYTES + GUARD_BYTES];
 static uint8_t g_want[MAX_BLOCKS * AMPK_A8_32_BYTES];
 static uint8_t g_w[MAX_BLOCKS * AMPK_Q8_0_BYTES];
 static uint8_t g_a[MAX_BLOCKS * AMPK_A8_32_BYTES];
@@ -161,7 +164,14 @@ static int run_qa8(cursor *c, const ampk_tier *tier, long idx) {
     } else if (!streq(payload, "-")) {
         return 0;
     }
+    for (size_t i = 0; i < GUARD_BYTES; i++) g_got[nbytes + i] = GUARD_FILL;
     int rc = tier->quant_a8_32(g_x, k, g_got);
+    for (size_t i = 0; i < GUARD_BYTES; i++) {
+        if (g_got[nbytes + i] != GUARD_FILL) {
+            report("QA8 wrote past its output (guard byte offset)", idx, (uint32_t)i, GUARD_FILL);
+            break;
+        }
+    }
     if ((uint32_t)rc != want_status) {
         report("QA8 status", idx, (uint32_t)rc, want_status);
     } else if (rc == AMPK_OK) {

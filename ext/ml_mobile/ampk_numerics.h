@@ -50,12 +50,18 @@
 #pragma GCC optimize("fp-contract=off")
 #endif
 
-/* Error codes shared by the kernels; the public API (ampk.h) uses the same values. */
+/* Error codes shared by the executor units; the public API (ampk.h) uses the same values. */
 enum {
     AMPK_OK = 0,
     AMPK_ERR_ARG = 1,
+    AMPK_ERR_FORMAT = 2,
+    AMPK_ERR_MEMORY = 3,
+    AMPK_ERR_UNSUPPORTED = 4,
     AMPK_ERR_NONFINITE = 5,
-    AMPK_ERR_RANGE = 6
+    AMPK_ERR_RANGE = 6,
+    AMPK_ERR_MAP = 7,
+    AMPK_ERR_BACKEND = 8,
+    AMPK_ERR_MASKED = 9
 };
 
 /* Bytes of one A8_32 activation block: f16 d, i16 s (the exact quant sum), i8 q[32]. */
