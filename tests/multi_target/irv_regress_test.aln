@@ -14,9 +14,11 @@
 ;;;   4. First-class Wave-T21 vector builtins (`vec-append`, `vec-push`, `vec-sub`, `vec-take`, `vec-drop`,
 ;;;      `vec-tail`) verify on x86-64 and AArch64, and every builtin closure of xa-air-rt-bclo-table is in the
 ;;;      verifier's h.clo.new list (a structural drift audit over the three source files).
-;;;   5. A false rejection of ordinary programs: an `i64-ctz` / `i64-clz` result the register allocator puts in r10
+;;;   5. Two false rejections of ordinary programs: an `i64-ctz` / `i64-clz` result the register allocator puts in r10
 ;;;      (`bsf r10, rax; cmove r10, r11`) no longer marks its function as reading r10 as a closure environment ("root
-;;;      entrypoint reads r10").
+;;;      entrypoint reads r10"), and a `vec-len` that may see a raw struct (a newtype over a vector) kept in a
+;;;      callee-saved register across an allocating call is a provable fixnum, not an R1 violation
+;;;      (tests/regress/t24_papercuts_borrow_plain_ok.aln in lane 3).
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -205,7 +207,7 @@
     (let* ((tmp (sh/mktemp-dir "irv_regress"))
            (r1 (irvr-ct-lane (irvr-ct-cases) tmp 0))
            (r2 (irvr-file-lane (list "opus_r107_jtbl_index_copy" "t21c_append_ok" "t21c_push_ok" "t21c_sub_ok"
-                                     "t21c_take_drop_tail_ok")))
+                                     "t21c_take_drop_tail_ok" "t24_papercuts_borrow_plain_ok")))
            (miss (irvr-clo-missing))
            (r3 (irvr-check (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
