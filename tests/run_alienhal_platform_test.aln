@@ -334,7 +334,7 @@
 (def- build-dmar () -> str
   (let* ((p0 (strbuf-to-str (pzeros (pb (pb (strbuf-new 12) 38) 1) 10)))
          (p1 (strbuf-to-str (pb (pb (pb (pb (pu16le (pb (pb (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 24) 0) 24) 1) 0) 0) 4275634176)
-               1) 8) 0) 0) 0) 1) 0)))
+               3) 8) 0) 1) 0) 31) 0)))
          (p2 (strbuf-to-str (pb (pb (pb (pb (pu16le (pb (pb (pu64le (pu64le (pu16le (pu16le (pu16le (pu16le (strbuf-new 32) 1) 32) 0) 0)
                2046820352) 2046885887) 1) 8) 0) 0) 0) 20) 0))))
     (build-sdt "DMAR" 1 (cat p0 p1 p2))))
@@ -747,6 +747,17 @@
            (nv (fxand s2 255)))
       (fuzz-bytes (set-byte s idx nv) s2 (fx- k 1)))))
 
+;; True when all FDT nodes satisfy structural invariants (parent < id, cell bounds 0..4).
+(def- fuzz-fdt-nodes-ok-p ((nodes (vec fdt/FdtNode)) (i i64)) -> bool
+  (if (fx>= i (len nodes))
+    t
+    (let* ((nd (at nodes i)) (pid (fdt/fdtnode-parent nd))
+           (ac (fdt/fdtnode-addr-cells nd)) (sc (fdt/fdtnode-size-cells nd)))
+      (if (and (if (fx= i 0) (fx= pid -1) (and (fx>= pid 0) (fx< pid i)))
+               (fx>= ac 0) (fx<= ac 4) (fx>= sc 0) (fx<= sc 4))
+        (fuzz-fdt-nodes-ok-p nodes (fx+ i 1))
+        nil))))
+
 ;; Fuzz FDT parser over n deterministic mutations of the C.3 fixture; any Ok must satisfy full invariants.
 (def- fuzz-fdt-loop ((base str) (i i64) (n i64) (seed i64) (st (pair i64 i64))) -> (pair i64 i64) !io
   (if (fx>= i n)
@@ -762,36 +773,60 @@
                          (s-lo (fdt/fdtheader-off-dt-struct h))
                          (s-hi (fx+ s-lo (fdt/fdtheader-size-dt-struct h)))
                          (t-lo (fdt/fdtheader-off-dt-strings h))
-                         (t-hi (fx+ t-lo (fdt/fdtheader-size-dt-strings h))))
-                    (and (fx= (fdt/fdtheader-version h) 17)
+                         (t-hi (fx+ t-lo (fdt/fdtheader-size-dt-strings h)))
+                         (rv (fdt/fdtheader-off-mem-rsvmap h)))
+                    (and (fx= (byte mut 0) 208) (fx= (byte mut 1) 13)
+                         (fx= (byte mut 2) 254) (fx= (byte mut 3) 237)
+                         (fx= (fdt/fdtheader-version h) 17)
+                         (fx<= (fdt/fdtheader-last-comp-version h) 17)
                          (fx<= (fdt/fdtheader-totalsize h) (len mut))
+                         (fx>= s-lo 40) (fx= (fxand s-lo 3) 0)
+                         (fx>= rv 40) (fx= (fxand rv 7) 0)
                          (fx<= (fdt/fdttree-prop-count tree) 4096)
                          (fx>= (len nodes) 1) (fx<= (len nodes) 4096)
                          (equal (fdt/fdtnode-path (at nodes 0)) "/")
-                         (or (fx<= s-hi t-lo) (fx<= t-hi s-lo))))))))
+                         (or (fx<= s-hi t-lo) (fx<= t-hi s-lo))
+                         (fuzz-fdt-nodes-ok-p nodes 0)))))))
       (fuzz-fdt-loop base (fx+ i 1) n seed2
         (if ok (cons (fx+ (car st) 1) (cdr st))
           (chk st nil (cat "fuzz-fdt invariant failed at iter " (str i))))))))
 
+;; Validate structural postconditions on an accepted ACPI mutation result.
+(def- fuzz-acpi-ok-p ((kind i64) (mut str) (v any)) -> bool
+  (cond
+    ((fx= kind 0)
+     (and (fx>= (len mut) 20) (acpi/acpi-checksum-ok-p mut 0 20) (equal (sub mut 0 8) "RSD PTR ")))
+    ((fx= kind 1)
+     (and (fx>= (len mut) 44) (acpi/acpi-checksum-ok-p mut 0 (len mut)) (equal (sub mut 0 4) "APIC")
+          (fx>= (len (acpi/acpimadt-entries v)) 0)))
+    ((fx= kind 2)
+     (and (fx>= (len mut) 48) (acpi/acpi-checksum-ok-p mut 0 (len mut)) (equal (sub mut 0 4) "DMAR")
+          (fx<= (acpi/acpidmar-host-addr-width v) 64)))
+    ((fx= kind 3)
+     (let ((pm1a (acpi/acpifadt-pm1a-cnt-blk v)) (pm1b (acpi/acpifadt-pm1b-cnt-blk v))
+           (plen (acpi/acpifadt-pm1-cnt-len v)))
+       (and (fx>= (len mut) 116) (acpi/acpi-checksum-ok-p mut 0 (len mut)) (equal (sub mut 0 4) "FACP")
+            (or (fx= pm1a 0) (and (fx>= plen 2) (fx<= pm1a 65535) (fx<= plen (fx- 65536 pm1a))))
+            (or (fx= pm1b 0) (and (fx>= plen 2) (fx<= pm1b 65535) (fx<= plen (fx- 65536 pm1b)))))))
+    (t
+     (and (fx>= (len mut) 44) (acpi/acpi-checksum-ok-p mut 0 (len mut)) (equal (sub mut 0 4) "MCFG")
+          (fx= (fxand (fx- (len mut) 44) 15) 0)))))
+
 ;; Fuzz ACPI parsers over n deterministic mutations; repair-chk repairs checksum to exercise substructures.
-(def- fuzz-acpi-loop ((base str) (parse-fn (fn (str) (res/Result any str))) (is-rsdp bool) (repair-chk bool)
+(def- fuzz-acpi-loop ((base str) (parse-fn (fn (str) (res/Result any str))) (kind i64) (repair-chk bool)
                       (i i64) (n i64) (seed i64) (st (pair i64 i64))) -> (pair i64 i64) !io
   (if (fx>= i n)
     st
     (let* ((mp (fuzz-mutate base seed (fx+ 1 (fxmod seed 4))))
            (mut0 (car mp)) (seed2 (cdr mp))
-           (mut (if (and repair-chk (not is-rsdp) (fx>= (len mut0) 36))
+           (mut (if (and repair-chk (not (fx= kind 0)) (fx>= (len mut0) 36))
                   (fix-checksum mut0 9 (len mut0))
                   mut0))
            (r (parse-fn mut))
            (ok (match r
                  ((res/Err _e) (err-with-token-p r))
-                 ((res/Ok _v)
-                  (if is-rsdp
-                    (and (fx>= (len mut) 20) (acpi/acpi-checksum-ok-p mut 0 20))
-                    (and (fx>= (len mut) 36)
-                         (acpi/acpi-checksum-ok-p mut 0 (len mut))))))))
-      (fuzz-acpi-loop base parse-fn is-rsdp repair-chk (fx+ i 1) n seed2
+                 ((res/Ok v) (fuzz-acpi-ok-p kind mut v)))))
+      (fuzz-acpi-loop base parse-fn kind repair-chk (fx+ i 1) n seed2
         (if ok (cons (fx+ (car st) 1) (cdr st))
           (chk st nil (cat "fuzz-acpi invariant failed at iter " (str i))))))))
 
@@ -800,12 +835,12 @@
   (let* ((c3 (build-c3-dtb))
          (c4 (hex-to-bytes "525344205054522056414c49454e200200000000240000000000fe0700000000d7000000"))
          (s1 (fuzz-fdt-loop c3 0 500 1337 st))
-         (s2 (fuzz-acpi-loop c4 acpi/acpi-parse-rsdp t nil 0 250 2026 s1))
-         (s3 (fuzz-acpi-loop (build-madt) acpi/acpi-parse-madt nil nil 0 100 3037 s2))
-         (s4 (fuzz-acpi-loop (build-madt) acpi/acpi-parse-madt nil t 0 150 3137 s3))
-         (s5 (fuzz-acpi-loop (build-dmar) acpi/acpi-parse-dmar nil t 0 150 4049 s4))
-         (s6 (fuzz-acpi-loop (build-fadt 256 t) acpi/acpi-parse-fadt nil t 0 150 5051 s5))
-         (s7 (fuzz-acpi-loop (build-mcfg) acpi/acpi-parse-mcfg nil t 0 100 6061 s6)))
+         (s2 (fuzz-acpi-loop c4 acpi/acpi-parse-rsdp 0 nil 0 250 2026 s1))
+         (s3 (fuzz-acpi-loop (build-madt) acpi/acpi-parse-madt 1 nil 0 100 3037 s2))
+         (s4 (fuzz-acpi-loop (build-madt) acpi/acpi-parse-madt 1 t 0 150 3137 s3))
+         (s5 (fuzz-acpi-loop (build-dmar) acpi/acpi-parse-dmar 2 t 0 150 4049 s4))
+         (s6 (fuzz-acpi-loop (build-fadt 256 t) acpi/acpi-parse-fadt 3 t 0 150 5051 s5))
+         (s7 (fuzz-acpi-loop (build-mcfg) acpi/acpi-parse-mcfg 4 t 0 100 6061 s6)))
     s7))
 
 ;; ---------------------------------------------------------------------------
@@ -1169,6 +1204,161 @@
                   "reg: N-M4/O-L8 FADT PM1 bounds/rev-gating/aperture-disagree and O-M7 SPCR negatives")))
     s8))
 
+;; Verify round-2 FDT regressions: empty ranges cell-format mismatch (P1/P2), PCI bridge empty ranges (P3),
+;; tagged reg phys.hi (P5), zero-size range upper bound (N-L1), and zero-length ranges entry (O-L3).
+(def- test-fdt-r2-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")))
+         ;; P1: root ac=2,sc=2; /pcie ac=3,sc=2 empty ranges; /pcie/dev PCI IO reg -> rejected
+         (p1-dtb (build-dtb z16
+                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
+                         0 (u32be-str 2)) 15 (u32be-str 2))
+                       1) "pcie") 0 (u32be-str 3)) 15 (u32be-str 2)) 27 "")
+                     1) "dev") 34 (u32s-be (vec 16777216 0 4096 0 16))) 2) 2) 2) 9)) rstr))
+         (s1 (match (fdt/fdt-parse p1-dtb)
+               ((res/Err e) (chk st nil (cat "r2-p1 parse: " e)))
+               ((res/Ok tr)
+                (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie/dev") (at (fdt/fdttree-nodes tr) 0))))
+                  (chk st (and (err-with-token-p (fdt/fdt-node-reg-translated tr nd))
+                               (err-with-token-p (fdt/fdt-translate-pci-addr tr nd 1 (fdt/make-fdtrange 4096 16))))
+                       "r2-O-M1 P1: empty ranges on 3-cell PCI under 2-cell root rejected")))))
+         ;; P2: root ac=1,sc=1; /bus ac=2,sc=1 empty ranges; /bus/dev reg=<1 0 0x1000> -> rejected
+         (p2-dtb (build-dtb z16
+                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
+                         0 (u32be-str 1)) 15 (u32be-str 1))
+                       1) "bus") 0 (u32be-str 2)) 15 (u32be-str 1)) 27 "")
+                     1) "dev") 34 (u32s-be (vec 1 0 4096))) 2) 2) 2) 9)) rstr))
+         (s2 (match (fdt/fdt-parse p2-dtb)
+               ((res/Err e) (chk s1 nil (cat "r2-p2 parse: " e)))
+               ((res/Ok tr)
+                (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/bus/dev") (at (fdt/fdttree-nodes tr) 0))))
+                  (chk s1 (err-with-token-p (fdt/fdt-node-reg-translated tr nd))
+                       "r2-O-M1 P2: empty ranges on 2-cell bus under 1-cell root rejected")))))
+         ;; P3: PCI-to-PCI bridge with empty ranges (both 3-cell) under host bridge with MMIO window
+         (p3-dtb (build-dtb z16
+                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be (pu32be
+                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                       (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                         (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 384) 1) "")
+                           0 (u32be-str 2)) 15 (u32be-str 2))
+                         1) "pcie") 0 (u32be-str 3)) 15 (u32be-str 2))
+                         27 (u32s-be (vec 33554432 0 1073741824 0 1073741824 0 268435456)))
+                       1) "bridge") 0 (u32be-str 3)) 15 (u32be-str 2)) 27 "")
+                     1) "dev") 34 (u32s-be (vec 33554432 0 1073745920 0 4096))) 2) 2) 2) 2) 9)) rstr))
+         (s3 (match (fdt/fdt-parse p3-dtb)
+               ((res/Err e) (chk s2 nil (cat "r2-p3 parse: " e)))
+               ((res/Ok tr)
+                (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie/bridge/dev") (at (fdt/fdttree-nodes tr) 0))))
+                  (match (fdt/fdt-node-reg-translated tr nd)
+                    ((res/Err e) (chk s2 nil (cat "r2-p3 translate: " e)))
+                    ((res/Ok rs)
+                     (chk s2 (and (fx= (len rs) 1) (fx= (fdt/fdtrange-base (at rs 0)) 1073745920)
+                                  (err-with-token-p (fdt/fdt-translate-pci-addr tr nd 1
+                                                      (fdt/make-fdtrange 1073745920 16))))
+                          "r2-O-M1 P3: PCI-to-PCI bridge empty ranges preserves space (MMIO ok, IO rejected)")))))))
+         ;; P5: fdt-node-reg-tagged preserves phys.hi on 3-cell bus
+         (p5-dtb (build-dtb z16
+                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
+                         0 (u32be-str 2)) 15 (u32be-str 1))
+                       1) "pcie") 0 (u32be-str 3)) 15 (u32be-str 1))
+                     1) "dev") 34 (u32s-be (vec 1 0 4096 16 0 0 4096 16))) 2) 2) 2) 9)) rstr))
+         (s4 (match (fdt/fdt-parse p5-dtb)
+               ((res/Err e) (chk s3 nil (cat "r2-p5 parse: " e)))
+               ((res/Ok tr)
+                (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/pcie/dev") (at (fdt/fdttree-nodes tr) 0))))
+                  (match (fdt/fdt-node-reg-tagged tr nd)
+                    ((res/Err e) (chk s3 nil (cat "r2-p5 tagged: " e)))
+                    ((res/Ok rs)
+                     (chk s3 (and (fx= (len rs) 2) (fx= (car (at rs 0)) 1) (fx= (car (at rs 1)) 0))
+                          "r2-O-L1 P5: fdt-node-reg-tagged preserves distinct phys.hi")))))))
+         ;; N-L1 & O-L3: adjacent ranges boundary for zero-size range & zero-length ranges entry rejected
+         (adj-dtb (build-dtb z16
+                    (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                      (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
+                          0 (u32be-str 1)) 15 (u32be-str 1))
+                        1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
+                        27 (u32s-be (vec 0 268435456 4096 4096 536870912 4096)))
+                      1) "d") 34 (u32s-be (vec 0 16))) 2) 2) 2) 9)) rstr))
+         (zlen-dtb (build-dtb z16
+                     (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                       (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                         (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
+                           0 (u32be-str 1)) 15 (u32be-str 1))
+                         1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
+                         27 (u32s-be (vec 0 268435456 0)))
+                       1) "d") 34 (u32s-be (vec 0 0))) 2) 2) 2) 9)) rstr))
+         (s5 (match (fdt/fdt-parse adj-dtb)
+               ((res/Err e) (chk s4 nil (cat "r2-nl1 parse: " e)))
+               ((res/Ok tr)
+                (let ((nd (res/option-unwrap-or (fdt/fdt-node-by-path tr "/soc/d") (at (fdt/fdttree-nodes tr) 0))))
+                  (chk s4 (and (match (fdt/fdt-translate-addr tr nd (fdt/make-fdtrange 4096 0))
+                                 ((res/Ok r) (fx= (fdt/fdtrange-base r) 536870912))
+                                 ((res/Err _e) nil))
+                               (err-with-token-p (fdt/fdt-translate-addr tr nd (fdt/make-fdtrange 8192 0)))
+                               (match (fdt/fdt-parse zlen-dtb)
+                                 ((res/Ok tz)
+                                  (let ((nz (res/option-unwrap-or (fdt/fdt-node-by-path tz "/soc/d")
+                                              (at (fdt/fdttree-nodes tz) 0))))
+                                    (err-with-token-p (fdt/fdt-translate-addr tz nz (fdt/make-fdtrange 0 0)))))
+                                 ((res/Err _e) nil)))
+                       "r2-N-L1/O-L3: half-open cend boundary & zero-length ranges entry rejected"))))))
+    s5))
+
+;; Verify round-2 ACPI DMAR regressions (O-L2): SATC scopes, include-all scopes & ordering, dup DRHD base,
+;; DRHD register-set size alignment, and overlapping RMRRs.
+(def- test-acpi-r2-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((dmar-hdr (strbuf-to-str (pzeros (pb (pb (strbuf-new 12) 38) 1) 10)))
+         ;; SATC (type 5) with bad scope (type 77, len 3) rejected; valid scope accepted
+         (satc-bad (build-sdt "DMAR" 1 (cat dmar-hdr (strbuf-to-str
+                     (pb (pb (pb (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 5) 11) 0) 0) 0) 77) 3) 0)))))
+         (satc-ok (build-sdt "DMAR" 1 (cat dmar-hdr (strbuf-to-str
+                    (pb (pb (pb (pb (pu16le (pb (pb (pu16le (pb (pb (pu16le (pu16le
+                      (strbuf-new 16) 5) 16) 0) 0) 0) 1) 8) 0) 0) 0) 1) 0)))))
+         ;; Include-all DRHD with PCI endpoint scope (type 1) rejected; with IOAPIC scope (type 3) accepted
+         (drhd-all-ep (build-sdt "DMAR" 1 (cat dmar-hdr (strbuf-to-str
+                        (pb (pb (pb (pb (pu16le (pb (pb (pu64le (pu16le (pb (pb (pu16le (pu16le
+                          (strbuf-new 24) 0) 24) 1) 0) 0) 4275634176) 1) 8) 0) 0) 0) 1) 0)))))
+         (drhd-all-ioapic (build-sdt "DMAR" 1 (cat dmar-hdr (strbuf-to-str
+                            (pb (pb (pb (pb (pu16le (pb (pb (pu64le (pu16le (pb (pb (pu16le (pu16le
+                              (strbuf-new 24) 0) 24) 1) 0) 0) 4275634176) 3) 8) 0) 1) 0) 31) 0)))))
+         ;; Include-all DRHD followed by another DRHD in same segment rejected
+         (drhd-all (strbuf-to-str (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 1) 0) 0) 4275634176)))
+         (drhd-2 (strbuf-to-str (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 0) 0) 4275638272)))
+         (dmar-order (build-sdt "DMAR" 1 (cat dmar-hdr drhd-all drhd-2)))
+         ;; Duplicate DRHD base across two non-include-all DRHDs rejected
+         (drhd-dup1 (strbuf-to-str (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 0) 0) 4275634176)))
+         (dmar-dup-base (build-sdt "DMAR" 1 (cat dmar-hdr drhd-dup1 drhd-dup1)))
+         ;; DRHD with invalid size=13 or size=2 (16 KiB) with 4 KiB-only aligned base rejected
+         (drhd-badsz (build-sdt "DMAR" 1 (cat dmar-hdr (strbuf-to-str
+                       (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 13) 0) 4275634176)))))
+         (drhd-misal (build-sdt "DMAR" 1 (cat dmar-hdr (strbuf-to-str
+                       (pu64le (pu16le (pb (pb (pu16le (pu16le (strbuf-new 16) 0) 16) 0) 2) 0) 4275638272)))))
+         ;; Overlapping RMRRs rejected
+         (rmrr-a (strbuf-to-str (pb (pb (pb (pb (pu16le (pb (pb (pu64le (pu64le
+                   (pu16le (pu16le (pu16le (pu16le (strbuf-new 32) 1) 32) 0) 0) 2046820352) 2046885887)
+                   1) 8) 0) 0) 0) 20) 0)))
+         (rmrr-b (strbuf-to-str (pb (pb (pb (pb (pu16le (pb (pb (pu64le (pu64le
+                   (pu16le (pu16le (pu16le (pu16le (strbuf-new 32) 1) 32) 0) 0) 2046853120) 2046918655)
+                   1) 8) 0) 0) 0) 21) 0)))
+         (dmar-ov-rmrr (build-sdt "DMAR" 1 (cat dmar-hdr rmrr-a rmrr-b))))
+    (chk st (and (err-with-token-p (acpi/acpi-parse-dmar satc-bad))
+                 (res/ok-p (acpi/acpi-parse-dmar satc-ok))
+                 (err-with-token-p (acpi/acpi-parse-dmar drhd-all-ep))
+                 (res/ok-p (acpi/acpi-parse-dmar drhd-all-ioapic))
+                 (err-with-token-p (acpi/acpi-parse-dmar dmar-order))
+                 (err-with-token-p (acpi/acpi-parse-dmar dmar-dup-base))
+                 (err-with-token-p (acpi/acpi-parse-dmar drhd-badsz))
+                 (err-with-token-p (acpi/acpi-parse-dmar drhd-misal))
+                 (err-with-token-p (acpi/acpi-parse-dmar dmar-ov-rmrr)))
+         "r2-O-L2: DMAR SATC scopes, include-all scopes/order, dup DRHD base, size align & RMRR overlap")))
+
 ;; ---------------------------------------------------------------------------
 ;; 10. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1181,12 +1371,14 @@
          (s3 (test-fdt-adversarial s2))
          (s4 (test-fdt-regressions s3))
          (s5 (test-fdt-irq-and-std-regressions s4))
-         (s6 (test-acpi-c4 s5))
-         (s7 (test-acpi-tables s6))
-         (s8 (test-acpi-adversarial s7))
-         (s9 (test-acpi-regressions s8))
-         (s10 (test-fuzz s9))
-         (passed (car s10))
-         (failed (cdr s10)))
+         (s6 (test-fdt-r2-regressions s5))
+         (s7 (test-acpi-c4 s6))
+         (s8 (test-acpi-tables s7))
+         (s9 (test-acpi-adversarial s8))
+         (s10 (test-acpi-regressions s9))
+         (s11 (test-acpi-r2-regressions s10))
+         (s12 (test-fuzz s11))
+         (passed (car s12))
+         (failed (cdr s12)))
     (print (cat "[ahal-5-fw-parsers] passed=" (str passed) " failed=" (str failed)))
     (if (fx= failed 0) 0 1)))
