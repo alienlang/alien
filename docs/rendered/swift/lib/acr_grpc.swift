@@ -572,6 +572,7 @@ enum AcrGrpc {
         let progressAt: Int64
         let activity: Int64
         let rxProgress: Int64
+        let bufBytes: Int64
         let watchers: [Any /* pid<GsWatchMsg> */: Int64]
         let idle: [Any /* pid<GsWatchMsg> */]
     }
@@ -917,7 +918,7 @@ enum AcrGrpc {
         return true
     }
 
-    /// Forget stream sid: cancel its handler watcher and release any waiting emit or pull.
+    /// Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
     // !caps: (!actors !e)
     private static func gsDrop(_ st: GsConn, _ sid: Int64) -> GsConn {
         let ss = st.streams
@@ -926,13 +927,14 @@ enum AcrGrpc {
         } else {
             let s = ss[sid]
             let w = s.watcher
+            let nbuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes)
             if w == nil {
             } else {
                 send(w, GsWatchMsg.gswatchcancel(sid))
             }
             gsAck(s.waiter, nil)
             gsAckPull(s.`in`.waiter, Gs.grpcrecverr(1, "stream cancelled"))
-            return gsconnWithStreams(st, ss.filter { $0.key != sid })
+            return gsconnWithBufBytes(gsconnWithStreams(st, ss.filter { $0.key != sid }), nbuf)
         }
     }
 
@@ -1203,10 +1205,19 @@ enum AcrGrpc {
             if !(Gs.mqEmptyP(mq) != nil) {
                 let pr = Gs.mqPop(mq)
                 let m = pr.0
+                let newHeld = Gs.grpcInBuffered(`in`.buf, pr.1)
+                let nbuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes) + newHeld
                 if m != nil {
                     gsAckPull(w, Gs.grpcrecvmsg(m))
                 }
-                return gsCreditStreamIn(gsPut(st, sid, gsstreamWithIn(s, gsinstateWithMsgs(`in`, pr.1))), sid)
+                return gsCreditStreamIn(
+                    gsPut(
+                        gsconnWithBufBytes(st, nbuf),
+                        sid,
+                        gsstreamWithRecvBytes(gsstreamWithIn(s, gsinstateWithMsgs(`in`, pr.1)), newHeld)
+                    ),
+                    sid
+                )
             } else if err != nil {
                 gsAckPull(w, Gs.grpcrecverr(err.0, err.1))
                 return st
@@ -1714,14 +1725,17 @@ enum AcrGrpc {
         return gsDrop(gsTrailersOnly(st, sid, 13, "malformed grpc request frame: " + e, [:]), sid)
     }
 
-    /// Dispatch a stream whose request is complete; only a started handler counts as idle-budget progress,
-    /// so malformed or empty requests cannot keep a connection alive.
+    /// Dispatch a stream whose request is complete; releases buffered request bytes before running the
+    /// handler. Only a started handler counts as idle-budget progress.
     // !caps: (!io !actors !e !try)
     private static func gsDispatch(_ st: GsConn, _ sid: Int64, _ s: GsStream) -> GsConn {
-        if gsExpiredP(s, Net.acrMonotonicNs()) {
-            return gsExpire(st, sid, s)
+        let nbuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes)
+        let s0 = gsstreamWithRecvBytes(gsstreamWithChunks(s, nil), 0)
+        let st0 = gsPut(gsconnWithBufBytes(st, nbuf), sid, s0)
+        if gsExpiredP(s0, Net.acrMonotonicNs()) {
+            return gsExpire(st0, sid, s0)
         } else {
-            return gsDispatchBody(st, sid, gsstreamWithChunks(s, nil), bytesConcat(reverse(s.chunks)))
+            return gsDispatchBody(st0, sid, s0, bytesConcat(reverse(s.chunks)))
         }
     }
 
@@ -1854,39 +1868,53 @@ enum AcrGrpc {
     }
 
     /// Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
-    /// waking a pull waiter or failing on framing error.
+    /// enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
     // !caps: (!actors !e)
     private static func gsOnDataStream(_ st: GsConn, _ sid: Int64, _ s: GsStream, _ data: String, _ n: Int64, _ es: Bool, _ atNs: Int64) -> GsConn {
         let `in` = s.`in`
-        let fr = Gs.grpcFeedFrames(`in`.buf, data, st.opts.maxRecv, es)
-        let ferr = Gs.grpcfeedresErr(fr)
-        let mq1 = Gs.mqPushList(`in`.msgs, Gs.grpcfeedresMsgs(fr))
         let pw = `in`.waiter
-        let deliverMsg = (pw != nil && !(Gs.mqEmptyP(mq1) != nil))
-        let deliverErr = (!(deliverMsg != nil) && pw != nil && ferr != nil)
-        let deliverEof = (!(deliverMsg != nil) && !(deliverErr != nil) && pw != nil && es)
-        let popRes = (deliverMsg != nil ? Gs.mqPop(mq1) : (nil, mq1))
-        let popM = popRes.0
-        let in1 = GsInState(active: true, buf: Gs.grpcfeedresBuf(fr), msgs: popRes.1, err: (`in`.err == nil ? ferr : `in`.err), waiter: ((deliverMsg != nil || deliverErr != nil || deliverEof != nil) ? nil : pw))
-        let s1 = gsstreamWithIn(gsstreamWithRxAt(gsstreamWithRemoteClosed(gsstreamWithUnacked(gsstreamWithRecvWin(s, s.recvWin - n), s.unacked + n), es), (Int64(data.count) > 0 ? atNs : s.rxAt)), in1)
-        let st1 = gsCreditStreamIn(gsPut(gsRxCredit(st, Int64(data.count)), sid, s1), sid)
-        if (deliverMsg != nil && pw != nil && popM != nil) {
-            gsAckPull(pw, Gs.grpcrecvmsg(popM))
-        } else if (deliverErr != nil && pw != nil && ferr != nil) {
-            gsAckPull(pw, Gs.grpcrecverr(ferr.0, ferr.1))
-        } else if (deliverEof != nil && pw != nil) {
-            gsAckPull(pw, Gs.grpcrecveof())
+        let baseBuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes)
+        if (pw == nil && (st.bufBytes + Int64(data.count)) > Gs.grpcMaxConnBuf()) {
+            return gsReset(st, sid, 11)
         } else {
-        }
-        if ferr != nil {
-            return gsOnFinish(st1, sid, ferr.0, ferr.1, "", nil, [:])
-        } else {
-            return st1
+            let fr = Gs.grpcFeedFrames(`in`.buf, data, st.opts.maxRecv, es)
+            let ferr = Gs.grpcfeedresErr(fr)
+            let mq1 = Gs.mqPushList(`in`.msgs, Gs.grpcfeedresMsgs(fr))
+            let deliverMsg = (pw != nil && !(Gs.mqEmptyP(mq1) != nil))
+            let deliverErr = (!(deliverMsg != nil) && pw != nil && ferr != nil)
+            let deliverEof = (!(deliverMsg != nil) && !(deliverErr != nil) && pw != nil && es)
+            let popRes = (deliverMsg != nil ? Gs.mqPop(mq1) : (nil, mq1))
+            let popM = popRes.0
+            let newHeld = Gs.grpcInBuffered(Gs.grpcfeedresBuf(fr), popRes.1)
+            let nbuf = baseBuf + newHeld
+            if nbuf > Gs.grpcMaxConnBuf() {
+                return gsReset(st, sid, 11)
+            } else {
+                let in1 = GsInState(active: true, buf: Gs.grpcfeedresBuf(fr), msgs: popRes.1, err: (`in`.err == nil ? ferr : `in`.err), waiter: ((deliverMsg != nil || deliverErr != nil || deliverEof != nil) ? nil : pw))
+                let s1 = gsstreamWithIn(gsstreamWithRxAt(gsstreamWithRemoteClosed(gsstreamWithUnacked(gsstreamWithRecvWin(gsstreamWithRecvBytes(s, newHeld), s.recvWin - n), s.unacked + n), es), (Int64(data.count) > 0 ? atNs : s.rxAt)), in1)
+                let st1 = gsCreditStreamIn(
+                    gsPut(gsRxCredit(gsconnWithBufBytes(st, nbuf), Int64(data.count)), sid, s1),
+                    sid
+                )
+                if (deliverMsg != nil && pw != nil && popM != nil) {
+                    gsAckPull(pw, Gs.grpcrecvmsg(popM))
+                } else if (deliverErr != nil && pw != nil && ferr != nil) {
+                    gsAckPull(pw, Gs.grpcrecverr(ferr.0, ferr.1))
+                } else if (deliverEof != nil && pw != nil) {
+                    gsAckPull(pw, Gs.grpcrecveof())
+                } else {
+                }
+                if ferr != nil {
+                    return gsOnFinish(st1, sid, ferr.0, ferr.1, "", nil, [:])
+                } else {
+                    return st1
+                }
+            }
         }
     }
 
-    /// Handle DATA: enforce connection and stream receive windows, the request size bound and stream
-    /// state, buffer the body (or decode incrementally for streaming input), and dispatch on END_STREAM.
+    /// Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
+    /// buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
     // !caps: (!io !actors !e !try)
     private static func gsOnData(_ st: GsConn, _ frame: H2.H2frame, _ atNs: Int64) -> GsConn? {
         let sid = H2.h2frameStreamId(frame)
@@ -1913,17 +1941,21 @@ enum AcrGrpc {
             } else {
                 let s = ss[sid]
                 let data = Gc.stripData(flags, payload)
-                let total = s.recvBytes + Int64(data.count)
+                let dlen = Int64(data.count)
+                let total = s.recvBytes + dlen
+                let nbuf = st0.bufBytes + dlen
                 if total > (st0.opts.maxRecv + 5) {
                     return gsReject(st0, sid, es, 8, "request exceeds max receive message size")
+                } else if nbuf > Gs.grpcMaxConnBuf() {
+                    return gsReset(st0, sid, 11)
                 } else {
                     let un = s.unacked + n
                     let credit = (!(es != nil) && un >= (gsStreamWindow() / 4))
-                    let s1 = gsstreamWithRxAt(gsstreamWithRemoteClosed(gsstreamWithUnacked(gsstreamWithRecvWin(gsstreamWithRecvBytes(gsstreamWithChunks(s, (Int64(data.count) > 0 ? (data, s.chunks) : s.chunks)), total), (s.recvWin - n) + ((credit != nil ? un : 0))), (credit != nil ? 0 : un)), es), (Int64(data.count) > 0 ? atNs : s.rxAt))
+                    let s1 = gsstreamWithRxAt(gsstreamWithRemoteClosed(gsstreamWithUnacked(gsstreamWithRecvWin(gsstreamWithRecvBytes(gsstreamWithChunks(s, (dlen > 0 ? (data, s.chunks) : s.chunks)), total), (s.recvWin - n) + ((credit != nil ? un : 0))), (credit != nil ? 0 : un)), es), (dlen > 0 ? atNs : s.rxAt))
                     let st1 = gsPut(
                         gsRxCredit(
-                            (credit != nil ? gsPush(st0, H2.acrH2FrameWindowUpdate(sid, un)) : st0),
-                            Int64(data.count)
+                            gsconnWithBufBytes((credit != nil ? gsPush(st0, H2.acrH2FrameWindowUpdate(sid, un)) : st0), nbuf),
+                            dlen
                         ),
                         sid,
                         s1
@@ -2415,7 +2447,7 @@ enum AcrGrpc {
             nil
         )
         let `init` = H2.acrH2FrameSettings([(3, opts.maxStreams), (4, gsStreamWindow()), (6, 65536)]) + H2.acrH2FrameWindowUpdate(0, gsConnWindow() - 65535)
-        let st = GsConn(tr: tr, dec: H2.acrH2HpackNew(4096), enc: H2.acrH2HpackNew(4096), streams: [:], lastSid: 0, contSid: 0, contChunks: nil, contEs: nil, connRecvWin: gsConnWindow(), connUnacked: 0, connSendWin: 65535, peerInitWin: 65535, peerMaxFrame: 16384, gotSettings: nil, goawayIn: nil, wbuf: [`init`], wbytes: Int64(`init`.count), routesDispatch: dispatch, routesPaths: paths, opts: opts, peerCert: peerCert, prefaceUntil: until, contAt: 0, progressAt: now, activity: 0, rxProgress: 0, watchers: [:], idle: nil)
+        let st = GsConn(tr: tr, dec: H2.acrH2HpackNew(4096), enc: H2.acrH2HpackNew(4096), streams: [:], lastSid: 0, contSid: 0, contChunks: nil, contEs: nil, connRecvWin: gsConnWindow(), connUnacked: 0, connSendWin: 65535, peerInitWin: 65535, peerMaxFrame: 16384, gotSettings: nil, goawayIn: nil, wbuf: [`init`], wbytes: Int64(`init`.count), routesDispatch: dispatch, routesPaths: paths, opts: opts, peerCert: peerCert, prefaceUntil: until, contAt: 0, progressAt: now, activity: 0, rxProgress: 0, bufBytes: 0, watchers: [:], idle: nil)
         monitor(reader)
         return gsLoop(st, reader, 0, 0)
     }

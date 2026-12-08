@@ -3580,15 +3580,24 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
         } else {
             return ("invalid adr-str-x operand at #" + String(idx), errs)
         }
-    case "br", "blr", "msr-tpidr", "mrs-tpidr", "mrs-cntvct", "dc-cvau", "ic-ivau", "mrs-ctr-el0":
+    case "br", "blr", "msr-tpidr", "mrs-tpidr", "mrs-cntvct", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "mrs-ctr-el0":
         if xaBeA64ChkReg31P(nth(1, ins)) != nil {
             return errs
         } else {
             return ("invalid single-reg operand at #" + String(idx), errs)
         }
-    case "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-sy", "isb", "yield", "clrex":
+    case "mrs-sysreg", "msr-sysreg":
+        if (xaBeA64ChkReg31P(nth(1, ins)) != nil &&
+            xaBeA64ChkFxP(nth(2, ins)) != nil &&
+            nth(2, ins) >= 0 &&
+            nth(2, ins) <= 32767) {
+            return errs
+        } else {
+            return ("invalid sysreg operand at #" + String(idx), errs)
+        }
+    case "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex":
         return errs
-    case "svc", "brk":
+    case "svc", "hvc", "smc", "brk":
         if (xaBeA64ChkFxP(nth(1, ins)) != nil && nth(1, ins) >= 0 && nth(1, ins) <= 65535) {
             return errs
         } else {

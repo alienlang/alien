@@ -365,6 +365,11 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -1338,7 +1343,28 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   );
   [[maybe_unused]] const auto _x_th_11 = xav_gen_cross(int64_t{224}, rr, _x_th_10);
   [[maybe_unused]] const auto _x_th_12 = xav_gen_cross(int64_t{225}, rr, _x_th_11);
-  return xav_gen_cross(int64_t{226}, std::vector<AlVal>{r, r, sexp(int64_t{0})}, _x_th_12);
+  [[maybe_unused]] const auto _x_th_13 = xav_gen_cross(int64_t{226}, std::vector<AlVal>{r, r, sexp(int64_t{0})}, _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = xav_gen_cross(
+    int64_t{235},
+    std::vector<AlVal>{sexp(int64_t{0}, int64_t{3}, int64_t{7}, int64_t{8}, int64_t{11}, int64_t{15})},
+    _x_th_13
+  );
+  [[maybe_unused]] const auto _x_th_15 = xav_gen_cross(
+    int64_t{236},
+    std::vector<AlVal>{sexp(int64_t{0}, int64_t{3}, int64_t{7}, int64_t{8}, int64_t{11}, int64_t{15})},
+    _x_th_14
+  );
+  return al_append(sexp(
+    sexp(int64_t{227}),
+    sexp(int64_t{228}),
+    sexp(int64_t{229}),
+    sexp(int64_t{230}),
+    sexp(int64_t{231}),
+    sexp(int64_t{232}),
+    sexp(int64_t{233}),
+    sexp(int64_t{234}),
+    sexp(int64_t{237})
+  ), _x_th_15);
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

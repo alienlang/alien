@@ -2665,6 +2665,19 @@ template <typename A = AlVal>
     al_equal(opstr, "h.fx.div") ||
     al_equal(opstr, "h.fx.mod"));
   const auto sys_p = al_equal(opstr, "l.sys");
+  const auto isa_p = al_equal(opstr, "l.isa");
+  const auto isa_kind = [&]() -> AlVal {
+    if (al_truthy(isa_p)) {
+      const auto ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa");
+      if ((!al_is_null(ka)) && al_is_str(al_tail(ka))) {
+        return al_tail(ka);
+      } else {
+        return "";
+      }
+    } else {
+      return "";
+    }
+  }();
   const auto clobbers = [&]() -> AlVal {
     if (al_truthy(ext_call_p)) {
       return al_append(xa_air_ra_tgt_all_caller(al_narrow<std::vector<AlVal>>(target)), xa_air_ra_tgt_root(al_narrow<std::vector<AlVal>>(target)));
@@ -2675,6 +2688,14 @@ template <typename A = AlVal>
       return xa_air_ra_tgt_all_caller(al_narrow<std::vector<AlVal>>(target));
     } else if (al_truthy(in_nurs_p)) {
       return al_list("r10", "flags");
+    } else if (al_truthy(x64_p) && al_truthy(isa_p)) {
+      return al_list("rax", "rcx", "rdx", "flags");
+    } else if (al_truthy(isa_p) && (al_equal(isa_kind, "a64-hvc0") || al_equal(isa_kind, "a64-smc0"))) {
+      return al_cons("flags", xa_air_ra_tgt_all_caller(al_narrow<std::vector<AlVal>>(target)));
+    } else if (al_truthy(isa_p) && (al_equal(isa_kind, "a64-rndr") || al_equal(isa_kind, "a64-rndrrs"))) {
+      return al_cons("flags", xa_air_ra_tgt_scratch(al_narrow<std::vector<AlVal>>(target)));
+    } else if (al_truthy(isa_p)) {
+      return xa_air_ra_tgt_scratch(al_narrow<std::vector<AlVal>>(target));
     } else if (al_truthy(x64_p) && al_truthy(sys_p)) {
       return al_list("rax", "rcx", "r11");
     } else if (al_truthy(sys_p)) {

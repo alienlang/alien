@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 110 fns, 17 structs | 70 effectful]
+// [Alien pure view (cpp) | 109 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -387,13 +387,6 @@ template <typename T> inline bool al_is_vec(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
   else { (void)x; return false; }
 }
-template <typename T> inline bool al_is_str(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
-  else if constexpr (requires { x.is_str(); }) return x.is_str();
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
-  else { (void)x; return false; }
-}
 template <typename T> inline bool al_is_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
@@ -547,13 +540,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
-}
-template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {
-  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
-    std::string out; bool first = true;
-    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }
-    return out;
-  } else { (void)xs; (void)sep; return {}; }
 }
 inline std::string al_sha256(const std::string&) { return std::string(32, '\0'); }
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
@@ -982,6 +968,7 @@ struct HttpPoolRespEx;
 [[nodiscard]] PoolSt release_h1_core(PoolSt st, std::string origin, std::optional<IdleConn> conn);
 [[nodiscard]] std::string fresh_ticket_or_empty(std::string ticket);
 [[nodiscard]] std::optional<HttpPoolResp> run_h2_on_slot(HttpPool pool, std::string origin, bool tls_p, std::string host, std::string auth, int64_t port, std::string method, std::string path, std::unordered_map<std::string, std::string> headers, std::string body, int64_t deadline_ns, int64_t cap, std::unordered_map<AlSym, std::string> topts, int64_t slot_id, h2::H2client cli, bool reused, bool resumed, bool can_retry, AlPid<PoolReply> me, int64_t tok);
+[[nodiscard]] hc::Httpreadex exchange_ex(hp::Dlsrc src, std::string wire, std::string method, int64_t dl, int64_t mh, int64_t mb);
 
 /// Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
 [[nodiscard]] HttpPoolOpts http_pool_default_opts() {
@@ -2419,55 +2406,32 @@ template <typename M = AlVal>
   }
 }
 
-/// Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
+/// Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
 // local
-[[nodiscard]] std::unordered_map<std::string, std::string> flatten_resp_headers(hp::Httpheaders hdrs, std::vector<std::string> ks, std::unordered_map<std::string, std::string> acc) {
-  if (al_list_empty(ks)) {
+[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_to_map(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::string> acc) {
+  if (al_list_empty(hl)) {
     return acc;
   } else {
-    const auto k = al_head(ks);
-    const auto v = al_get(hdrs, k);
-    const auto sv = [&]() -> AlVal {
-      if (al_is_str(v)) {
-        return v;
-      } else if (al_is_pair(v)) {
-        return al_string_join(v, ", ");
-      } else {
-        return "";
-      }
-    }();
-    return flatten_resp_headers(hdrs, al_tail(ks), al_put(acc, k, sv));
+    const auto k = hp::http_ascii_lower(al_head(al_head(hl)));
+    const auto v = al_tail(al_head(hl));
+    return ex_headers_to_map(
+      al_tail(hl),
+      al_put(acc, k, al_if(al_has(acc, k), [&]() { return al_cat(al_get(acc, k), ", ", v); }, [&]() { return v; }))
+    );
   }
 }
 
-/// Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
+/// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 // local
-[[nodiscard]] HttpPoolResp resp_map_to_struct(hc::Httpclientresp m, bool reused, bool resumed) {
-  const auto status = al_get(m, al_sym(":status"));
-  const auto hdrs0 = al_get(m, al_sym(":headers"));
-  const auto hdrs = flatten_resp_headers(hdrs0, al_map_keys(hdrs0), {});
-  const auto body = al_get(m, al_sym(":body"));
-  return make_httppoolresp(status, hdrs, body, reused, resumed, "http/1.1");
-}
-
-/// True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
-// local
-[[nodiscard]] bool tls_resp_keep_alive_p(hc::Httpclientresp m, std::string rest_buf, std::string method) {
-  const auto status = al_get(m, al_sym(":status"));
-  const auto ver = al_get(m, al_sym(":version"));
-  const auto hdrs = al_get(m, al_sym(":headers"));
-  const auto has_cl = al_has(hdrs, "content-length");
-  const auto has_te = al_has(hdrs, "transfer-encoding");
-  const auto no_body = ((status == int64_t{101}) ||
-    (status == int64_t{204}) ||
-    (status == int64_t{304}) ||
-    al_equal(method, "HEAD") ||
-    al_equal(method, "CONNECT"));
-  return ((!al_truthy(no_body)) &&
-    (al_truthy(has_cl) || al_truthy(has_te)) &&
-    (al_len(rest_buf) == int64_t{0}) &&
-    (!(al_truthy(has_te) && al_equal(ver, "HTTP/1.0"))) &&
-    al_truthy(hp::http_should_keep_alive_p(ver, hdrs)));
+[[nodiscard]] HttpPoolResp resp_ex_to_struct(hc::Httprespex rp, bool reused, bool resumed) {
+  return make_httppoolresp(
+    hc::httprespex_status(rp),
+    ex_headers_to_map(hc::httprespex_header_list(rp), {}),
+    hc::httprespex_body(rp),
+    reused,
+    resumed,
+    "http/1.1"
+  );
 }
 
 /// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
@@ -2630,51 +2594,37 @@ template <typename M = AlVal>
 }
 
 /// Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-/// Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+/// Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 // local
 // effects: !io
 [[nodiscard]] std::tuple<std::optional<HttpPoolResp>, bool, bool> exchange_http(int64_t fd, std::string host, int64_t port, std::string method, std::string path, std::unordered_map<std::string, std::string> headers, std::string body, int64_t deadline_ns, int64_t cap, bool reused) {
-  const auto w_ms = ms_left(deadline_ns);
-  if (w_ms <= int64_t{0}) {
+  if (ms_left(deadline_ns) <= int64_t{0}) {
     return std::make_tuple(std::nullopt, false, false);
   } else {
     const auto wire = hc::format_http_request_wire(host, port, method, path, headers, body, true);
-    const auto nw = net::acr_tcp_write_opt(fd, wire, w_ms);
-    if (al_is_null(nw) || (!(nw == al_len(wire)))) {
-      return std::make_tuple(std::nullopt, false, (reused && (ms_left(deadline_ns) > int64_t{5})));
+    const auto r = exchange_ex(hp::dlfd(fd), wire, method, deadline_ns, int64_t{65536}, cap);
+    const auto rp = hc::httpreadex_resp(r);
+    const auto tg = hc::httpreadex_tag(r);
+    if (!al_is_null(rp)) {
+      return std::make_tuple(
+        resp_ex_to_struct(rp, reused, false),
+        al_truthy(hc::httprespex_keep_alive(rp)),
+        false
+      );
     } else {
-      const auto r_ms = ms_left(deadline_ns);
-      if (r_ms <= int64_t{0}) {
-        return std::make_tuple(std::nullopt, false, false);
-      } else {
-        const auto first = net::acr_tcp_read_opt(fd, int64_t{4096}, r_ms);
-        if ((!al_is_null(first)) && (al_len(first) == int64_t{0})) {
-          return std::make_tuple(std::nullopt, false, reused);
-        } else if (al_is_null(first)) {
-          return std::make_tuple(std::nullopt, false, (reused && (ms_left(deadline_ns) > int64_t{5})));
-        } else {
-          const auto rem2 = ms_left(deadline_ns);
-          const auto res_2 = hc::read_http_response_cap(
-            fd,
-            first,
-            method,
-            al_if((rem2 > int64_t{0}), [&]() { return rem2; }, [&]() { return int64_t{1}; }),
-            int64_t{16},
-            cap
-          );
-          const auto rm = al_head(res_2);
-          if (al_is_null(rm)) {
-            return std::make_tuple(std::nullopt, false, false);
-          } else {
-            return std::make_tuple(resp_map_to_struct(rm, reused, false), al_truthy(al_tail(res_2)), false);
-          }
-        }
-      }
+      return std::make_tuple(
+        std::nullopt,
+        false,
+        (reused &&
+          (al_eq(tg, al_sym("closed")) ||
+            (al_eq(tg, al_sym("reset0")) && (ms_left(deadline_ns) > int64_t{5}))))
+      );
     }
   }
 }
 
 /// Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+/// Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 // local
 // effects: !io
 [[nodiscard]] std::tuple<std::optional<HttpPoolResp>, bool, tls::Tlsconnection, std::string, bool> exchange_https(tls::Tlsconnection conn, std::string host, int64_t port, std::string method, std::string path, std::unordered_map<std::string, std::string> headers, std::string body, int64_t deadline_ns, int64_t cap, bool reused, bool resumed) {
@@ -2682,68 +2632,35 @@ template <typename M = AlVal>
     return std::make_tuple(std::nullopt, false, conn, "", false);
   } else {
     const auto wire = hc::format_http_request_wire(host, port, method, path, headers, body, true);
-    const auto c2 = tls::acr_tls_write(conn, wire);
-    if (al_is_null(c2)) {
+    const auto r = exchange_ex(hp::dltls(conn), wire, method, deadline_ns, int64_t{65536}, cap);
+    const auto rp = hc::httpreadex_resp(r);
+    const auto tg = hc::httpreadex_tag(r);
+    const auto c3 = [&]() -> AlVal {
+      (void)(hc::httpreadex_src(r));
+      if (false) {
+        return c;
+      }
+      return conn;
+    }();
+    const auto tkt = tls::acr_tls_take_ticket(c3);
+    if (!al_is_null(rp)) {
+      return std::make_tuple(
+        resp_ex_to_struct(rp, reused, resumed),
+        al_truthy(hc::httprespex_keep_alive(rp)),
+        c3,
+        tkt,
+        false
+      );
+    } else {
       return std::make_tuple(
         std::nullopt,
         false,
-        conn,
-        "",
-        (reused && (ms_left(deadline_ns) > int64_t{5}))
+        c3,
+        tkt,
+        (reused &&
+          (al_eq(tg, al_sym("closed")) ||
+            (al_eq(tg, al_sym("reset0")) && (ms_left(deadline_ns) > int64_t{5}))))
       );
-    } else {
-      const auto r_ms = ms_left(deadline_ns);
-      if (r_ms <= int64_t{0}) {
-        return std::make_tuple(std::nullopt, false, c2, "", false);
-      } else {
-        const auto rd = tls::acr_tls_read(c2, r_ms);
-        if (al_is_null(rd)) {
-          return std::make_tuple(
-            std::nullopt,
-            false,
-            c2,
-            "",
-            (reused && (ms_left(deadline_ns) > int64_t{5}))
-          );
-        } else if (al_eq(al_tail(rd), al_sym("eof")) ||
-          (al_is_str(al_tail(rd)) && (al_len(al_tail(rd)) == int64_t{0}))) {
-          return std::make_tuple(
-            std::nullopt,
-            false,
-            al_head(rd),
-            tls::acr_tls_take_ticket(al_head(rd)),
-            reused
-          );
-        } else if (!al_is_str(al_tail(rd))) {
-          return std::make_tuple(
-            std::nullopt,
-            false,
-            al_head(rd),
-            tls::acr_tls_take_ticket(al_head(rd)),
-            false
-          );
-        } else {
-          const auto rem2 = ms_left(deadline_ns);
-          const auto rr = hc::tls_read_http_response_cap(
-            al_head(rd),
-            al_tail(rd),
-            method,
-            al_if((rem2 > int64_t{0}), [&]() { return rem2; }, [&]() { return int64_t{1}; }),
-            int64_t{16},
-            cap
-          );
-          const auto c3 = al_at_c<3>(rr);
-          const auto rm = al_at_c<1>(rr);
-          const auto tkt = tls::acr_tls_take_ticket(c3);
-          if ((!(al_eq(al_at_c<0>(rr), al_sym("ok")))) || al_is_null(rm)) {
-            return std::make_tuple(std::nullopt, false, c3, tkt, false);
-          } else {
-            const auto ka = (tls_resp_keep_alive_p(rm, al_at_c<2>(rr), method) &&
-              (al_len(tls::acr_tls_read_ahead(c3)) == int64_t{0}));
-            return std::make_tuple(resp_map_to_struct(rm, reused, resumed), al_truthy(ka), c3, tkt, false);
-          }
-        }
-      }
     }
   }
 }

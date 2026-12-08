@@ -755,6 +755,13 @@ fun xaOpId(op: Any?): Long {
                         return xaOpIdBad(op)
                     }
                 }
+                104L -> {
+                    if (op == "hlt") {
+                        return 237L
+                    } else {
+                        return xaOpIdBad(op)
+                    }
+                }
                 105L -> {
                     when {
                         op == "imul-rr" -> {
@@ -768,6 +775,15 @@ fun xaOpId(op: Any?): Long {
                         }
                         op == "imul-rri" -> {
                             return 77L
+                        }
+                        op == "in-al-dx" -> {
+                            return 227L
+                        }
+                        op == "in-ax-dx" -> {
+                            return 228L
+                        }
+                        op == "in-eax-dx" -> {
+                            return 229L
                         }
                         else -> {
                             return xaOpIdBad(op)
@@ -848,6 +864,15 @@ fun xaOpId(op: Any?): Long {
                         op == "or-ri" -> {
                             return 32L
                         }
+                        op == "out-dx-al" -> {
+                            return 230L
+                        }
+                        op == "out-dx-ax" -> {
+                            return 231L
+                        }
+                        op == "out-dx-eax" -> {
+                            return 232L
+                        }
                         else -> {
                             return xaOpIdBad(op)
                         }
@@ -892,6 +917,15 @@ fun xaOpId(op: Any?): Long {
                         op == "rdgsbase" -> {
                             return 177L
                         }
+                        op == "rdmsr" -> {
+                            return 233L
+                        }
+                        op == "rdrand-r" -> {
+                            return 235L
+                        }
+                        op == "rdseed-r" -> {
+                            return 236L
+                        }
                         else -> {
                             return xaOpIdBad(op)
                         }
@@ -933,10 +967,16 @@ fun xaOpId(op: Any?): Long {
                     return xaOpIdV(op)
                 }
                 119L -> {
-                    if (op == "wrgsbase") {
-                        return 178L
-                    } else {
-                        return xaOpIdBad(op)
+                    when {
+                        op == "wrgsbase" -> {
+                            return 178L
+                        }
+                        op == "wrmsr" -> {
+                            return 234L
+                        }
+                        else -> {
+                            return xaOpIdBad(op)
+                        }
                     }
                 }
                 120L -> {
@@ -3792,13 +3832,13 @@ fun xaGcdMemop(ins: Any?): Any? {
 // Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 fun xaGcdRegpos(op: Any?): Any? {
     when (op) {
-        0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L, 142L, 150L, 186L -> {
+        0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 52L, 53L, 54L, 55L, 68L, 75L, 103L, 104L, 105L, 142L, 150L, 186L, 227L, 228L, 229L, 230L, 231L, 232L, 233L, 234L, 237L -> {
             return null
         }
         1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L, 78L, 189L, 139L, 163L -> {
             return listOf(1L, 2L)
         }
-        4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 15L, 16L, 18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 70L, 80L, 84L, 93L, 132L, 137L, 183L, 138L, 207L, 141L, 177L, 178L -> {
+        4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 15L, 16L, 18L, 19L, 57L, 58L, 59L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 70L, 80L, 84L, 93L, 132L, 137L, 183L, 138L, 207L, 141L, 177L, 178L, 235L, 236L -> {
             return listOf(1L)
         }
         2L, 14L, 38L, 135L, 143L -> {
@@ -5351,6 +5391,39 @@ private fun xaGasInstHigh(op: Any?, ins: Any?): Any? {
         }
         215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
             return xaGasFpx(op, ins)
+        }
+        227L -> {
+            return "  in al, dx\n"
+        }
+        228L -> {
+            return "  in ax, dx\n"
+        }
+        229L -> {
+            return "  in eax, dx\n"
+        }
+        230L -> {
+            return "  out dx, al\n"
+        }
+        231L -> {
+            return "  out dx, ax\n"
+        }
+        232L -> {
+            return "  out dx, eax\n"
+        }
+        233L -> {
+            return "  rdmsr\n"
+        }
+        234L -> {
+            return "  wrmsr\n"
+        }
+        235L -> {
+            return xaCat3("  rdrand ", xaRegName(nth(1L, ins)), "\n")
+        }
+        236L -> {
+            return xaCat3("  rdseed ", xaRegName(nth(1L, ins)), "\n")
+        }
+        237L -> {
+            return "  hlt\n"
         }
         191L -> {
             if (pairp(ins.second)) {

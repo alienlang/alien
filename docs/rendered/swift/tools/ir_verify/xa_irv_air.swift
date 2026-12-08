@@ -1379,6 +1379,7 @@ func xavAirOpRows() -> [Any] {
         ["l.hl.set", 1, 1, true],
         ["l.i64.to.ptr", 1, 1, true],
         ["l.icache.flush", 2, 2, true],
+        ["l.isa", 0, 4, true],
         ["l.le", 2, 2, nil],
         ["l.lt", 2, 2, nil],
         ["l.load", 3, 3, nil],

@@ -2966,6 +2966,26 @@ private fun xaBeA64MirInstOp(ins: Any?, opstr: Any?, c0: Any?, vmap: Any?, vrepM
                     val defs = if (defVids == null) null else xaBeA64MirBuildDefsLoop(defVids, 0L, vrepM, true, null, 0L, null, null, 0L, 0L, null, null)
                     return xaAirRaMkMinst(opstr, uses, defs, listOf("x0", "x1", "x2", "x3", "x4", "x5", "x8"), 0L)
                 }
+                (c2 == 105L && opstr == "l.isa") -> {
+                    val ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+                    val kind = if (ka != null && stringp(ka.second)) ka.second else ""
+                    val clobbers = run {
+                        when {
+                            (kind == "a64-hvc0" || kind == "a64-smc0") -> {
+                                Pair("flags", allCallerClobs)
+                            }
+                            (kind == "a64-rndr" || kind == "a64-rndrrs") -> {
+                                listOf("flags")
+                            }
+                            else -> {
+                                null
+                            }
+                        }
+                    }
+                    val uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null)
+                    val defs = xaBeA64MirPlainDefs(defVids, vrepM)
+                    return xaAirRaMkMinst(opstr, uses, defs, clobbers, 0L)
+                }
                 else -> {
                     val uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, null)
                     val defs = xaBeA64MirPlainDefs(defVids, vrepM)

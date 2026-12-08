@@ -968,7 +968,7 @@ func xaBeA64PeepLeadingLblP(_ xs: Any?, _ targetLbl: Any?) -> Any? {
 func xaBeA64PeepKillsGprP(_ ins: Any?, _ d: Any?) -> Any? {
     let op = ins.0
     switch op {
-    case "movz", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s":
+    case "movz", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "mrs-sysreg", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s":
         return nth(1, ins) == d
     case "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "ldur-x", "ldr-x", "ldur-w", "ldr-w", "ldursw-x", "ldrsw-x", "ldur-h", "ldr-h", "ldursh-x", "ldrsh-x", "ldur-b", "ldr-b", "ldursb-x", "ldrsb-x":
         return (nth(1, ins) == d && !(nth(2, ins) == d))
@@ -2184,7 +2184,7 @@ func xaBeA64PeepFpdStep(_ ins: Any?, _ fpd: Any?, _ env: Any?, _ ssm: Any?) -> A
                 xaBeA64PeepFpdSrcP(nth(4, ins), fpd) != nil),
             fpd
         )
-    case "movz", "movn", "adr-lbl", "adr-lbl-add", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b":
+    case "movz", "movn", "adr-lbl", "adr-lbl-add", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "mrs-sysreg", "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b":
         return xaBeA64PeepFpdSet(nth(1, ins), nil, fpd)
     case "adr-str-x":
         return xaBeA64PeepFpdSet(nth(2, ins), nil, fpd)
@@ -2194,7 +2194,7 @@ func xaBeA64PeepFpdStep(_ ins: Any?, _ fpd: Any?, _ env: Any?, _ ssm: Any?) -> A
         return xaBeA64PeepFpdSet(nth(2, ins), esc, fpd)
     case "ldp-off", "ldp-post":
         return xaBeA64PeepFpdSet(nth(2, ins), esc, xaBeA64PeepFpdSet(nth(1, ins), esc, fpd))
-    case "bl", "blr":
+    case "bl", "blr", "hvc", "smc":
         if esc != nil {
             return fpd | 262143
         } else {
@@ -2202,7 +2202,7 @@ func xaBeA64PeepFpdStep(_ ins: Any?, _ fpd: Any?, _ env: Any?, _ ssm: Any?) -> A
         }
     case "svc":
         return xaBeA64PeepFpdSet(0, esc, fpd)
-    case "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "stlr-x", "stlr-w", "stlr-h", "stlr-b", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stp-off", "stp-pre", "stp-d-off", "stp-q-off", "bcond", "bcond-far", "cbz", "cbz-far", "cbnz", "cbnz-far", "tbz", "tbz-far", "tbnz", "tbnz-far", "nop", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "dc-cvau", "ic-ivau", "msr-tpidr", "cmp-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-r-asr63", "cmp-i", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "cmp-sp", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fmov-dx", "scvtf-dx", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fmov-sx", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "ldr-d", "ldur-d", "ldr-s", "ldur-s", "ldr-q", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "align8", "align16", "align32", "zeros", "bytes", "u64", "u64-lbl", "addr":
+    case "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "stlr-x", "stlr-w", "stlr-h", "stlr-b", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stp-off", "stp-pre", "stp-d-off", "stp-q-off", "bcond", "bcond-far", "cbz", "cbz-far", "cbnz", "cbnz-far", "tbz", "tbz-far", "tbnz", "tbnz-far", "nop", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "msr-tpidr", "msr-sysreg", "cmp-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-r-asr63", "cmp-i", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "cmp-sp", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fmov-dx", "scvtf-dx", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fmov-sx", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "ldr-d", "ldur-d", "ldr-s", "ldur-s", "ldr-q", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "align8", "align16", "align32", "zeros", "bytes", "u64", "u64-lbl", "addr":
         return fpd
     default:
         return 536870911
@@ -2249,7 +2249,7 @@ func xaBeA64PeepFpdEscapeP(_ ins: Any?, _ fpd: Any?) -> Any? {
         return (!(nth(1, ins) == 29 && nth(2, ins) == 30 && nth(3, ins) == 31) &&
             (xaBeA64PeepFpdEscDataP(nth(1, ins), nth(3, ins), fpd) != nil ||
                 xaBeA64PeepFpdEscDataP(nth(2, ins), nth(3, ins), fpd) != nil))
-    case "adr-str-x", "msr-tpidr":
+    case "adr-str-x", "msr-tpidr", "msr-sysreg":
         return xaBeA64PeepFpdSrcP(nth(1, ins), fpd)
     case "fmov-dx", "fmov-sx", "scvtf-dx":
         return xaBeA64PeepFpdSrcP(nth(2, ins), fpd)
@@ -2364,7 +2364,7 @@ private func xaBeA64PeepFpdMayDeriveP(_ xs: Any?, _ ssm: Any?) -> Any? {
         let ins = xs.0
         let op = ins.0
         switch op {
-        case "lbl", "b", "b-far", "br", "ret", "brk", "movz", "movn", "movk", "adr-lbl", "adr-lbl-add", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldar-x", "ldar-w", "ldar-h", "ldar-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "adr-ldr-x", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "ldp-off", "ldp-post", "bl", "blr", "svc", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "str-rd", "str-rs", "str-rq", "stp-d-off", "stp-q-off", "bcond", "bcond-far", "cbz", "cbz-far", "cbnz", "cbnz-far", "tbz", "tbz-far", "tbnz", "tbnz-far", "nop", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "dc-cvau", "ic-ivau", "cmp-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-r-asr63", "cmp-i", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "cmp-sp", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "ldr-d", "ldur-d", "ldr-s", "ldur-s", "ldr-q", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "align8", "align16", "align32", "zeros", "bytes", "u64", "u64-lbl", "addr":
+        case "lbl", "b", "b-far", "br", "ret", "brk", "movz", "movn", "movk", "adr-lbl", "adr-lbl-add", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "mrs-sysreg", "ldr-x", "ldur-x", "ldr-w", "ldur-w", "ldrsw-x", "ldursw-x", "ldr-h", "ldur-h", "ldrsh-x", "ldursh-x", "ldr-b", "ldur-b", "ldrsb-x", "ldursb-x", "ldar-x", "ldar-w", "ldar-h", "ldar-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "adr-ldr-x", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "ldp-off", "ldp-post", "bl", "blr", "svc", "hvc", "smc", "str-d", "stur-d", "str-s", "stur-s", "str-q", "stur-q", "str-rd", "str-rs", "str-rq", "stp-d-off", "stp-q-off", "bcond", "bcond-far", "cbz", "cbz-far", "cbnz", "cbnz-far", "tbz", "tbz-far", "tbnz", "tbnz-far", "nop", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "cmp-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-r-asr63", "cmp-i", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "cmp-sp", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "ldr-d", "ldur-d", "ldr-s", "ldur-s", "ldr-q", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "align8", "align16", "align32", "zeros", "bytes", "u64", "u64-lbl", "addr":
             return xaBeA64PeepFpdMayDeriveP(xs.1, ssm)
         case "mov-rr", "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm":
             if (nth(2, ins) == 29 && cadr(ins) < 29 && xaBeA64PeepFpdAlu1P(ins, op, 0, ssm) != nil) {
@@ -2410,7 +2410,7 @@ private func xaBeA64PeepFpdMayDeriveP(_ xs: Any?, _ ssm: Any?) -> Any? {
             } else {
                 return xaBeA64PeepFpdMayDeriveP(xs.1, ssm)
             }
-        case "adr-str-x", "msr-tpidr":
+        case "adr-str-x", "msr-tpidr", "msr-sysreg":
             if cadr(ins) == 29 {
                 return true
             } else {

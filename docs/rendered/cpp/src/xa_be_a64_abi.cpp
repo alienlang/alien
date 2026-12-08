@@ -3712,6 +3712,21 @@ inline std::string al_string_downcase(std::string s) {
         sexp("x0", "x1", "x2", "x3", "x4", "x5", "x8"),
         int64_t{0}
       );
+    } else if ((c2 == int64_t{105}) && al_equal(opstr, "l.isa")) {
+      const auto ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa");
+      const auto kind = al_if(((!al_is_null(ka)) && al_is_str(al_tail(ka))), [&]() { return al_tail(ka); }, [&]() { return ""; });
+      const auto clobbers = [&]() -> AlVal {
+        if (al_equal(kind, "a64-hvc0") || al_equal(kind, "a64-smc0")) {
+          return al_cons("flags", all_caller_clobs);
+        } else if (al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs")) {
+          return sexp("flags");
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, nullptr);
+      const auto defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);
+      return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, int64_t{0});
     } else {
       const auto uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, nullptr);
       const auto defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);

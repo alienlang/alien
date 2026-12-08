@@ -4907,6 +4907,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             data_map,
             st
           );
+        } else if (al_equal(opstr, "l.isa")) {
+          return xa_be_a64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st);
         } else if (al_equal(opstr, "l.icache.flush")) {
           const auto ldc_r = xa_be_a64_new_lbl(".La_icdc_", st);
           const auto ldc = al_head(ldc_r);

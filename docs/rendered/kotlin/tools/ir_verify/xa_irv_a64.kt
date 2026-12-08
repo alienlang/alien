@@ -52,7 +52,7 @@ private fun xavA64CcP(cc: Any?): Boolean {
 // Return true when `op` is a forbidden privileged, exception, system-register, PAC/BTI, or cache-maintenance mnemonic.
 fun xavA64PrivOpP(op: Any?): Boolean {
     when (op) {
-        "svc", "hvc", "smc", "eret", "msr", "mrs", "msr-tpidr", "mrs-tpidr", "mrs-ctr-el0", "mrs-cntvct", "dc-cvau", "dc-zva", "dc-civac", "dc-cvac", "ic-ivau", "ic-iallu", "sys", "sysl", "at", "tlbi", "paciasp", "autiasp", "pacibsp", "autibsp", "pacia", "autia", "pacib", "autib", "bti", "retaa", "retab", "braa", "brab", "blraa", "blrab", "xpaclri" -> {
+        "svc", "hvc", "smc", "eret", "wfi", "msr", "mrs", "msr-tpidr", "mrs-tpidr", "mrs-ctr-el0", "mrs-cntvct", "mrs-sysreg", "msr-sysreg", "dc-cvau", "dc-zva", "dc-civac", "dc-cvac", "dc-ivac", "ic-ivau", "ic-iallu", "sys", "sysl", "at", "tlbi", "paciasp", "autiasp", "pacibsp", "autibsp", "pacia", "autia", "pacib", "autib", "bti", "retaa", "retab", "braa", "brab", "blraa", "blrab", "xpaclri" -> {
             return true
         }
         else -> {
@@ -566,7 +566,7 @@ private fun xavA64ChkInstG2(ins: List<Any?>, fnName: String, idx: Long, op: Any?
                 return fnName + "@" + idx.toString() + ": invalid indirect branch operand"
             }
         }
-        "ret", "nop", "dmb-ish", "dmb-ishld", "dmb-oshld", "dmb-osh", "dsb-ish", "dsb-sy", "isb", "yield", "clrex" -> {
+        "ret", "nop", "dmb-ish", "dmb-ishld", "dmb-oshld", "dmb-osh", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "yield", "clrex" -> {
             if (n == 1L) {
                 return ""
             } else {
@@ -703,6 +703,9 @@ fun xavA64CheckInstOp(ins: Any?, fnName: String, idx: Long, prevTrapBl: Boolean)
     when {
         !pairp(ins) -> {
             return fnName + "@" + idx.toString() + ": non-list AArch64 instruction"
+        }
+        xavA64D4aPrivOpP(ins.first) != null -> {
+            return xavA64ChkD4aOp(ins, fnName, idx)
         }
         xavA64PrivOpP(ins.first) -> {
             return fnName + "@" + idx.toString() + ": forbidden privileged/system instruction: " + ins.first.toString()
@@ -926,11 +929,14 @@ private fun xavA64GprWriteMask(ins: List<Any?>): Long {
         "stp-off", "stur-x", "str-x", "lbl", "bcond", "cmp-i", "b", "cmp-r" -> {
             return 0L
         }
-        "cbz", "cbnz", "tbz", "tbnz", "br", "ret", "nop", "align32", "dmb-ish", "dmb-ishld", "dmb-oshld", "dmb-osh", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "brk", "cmp-sp", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "str-w", "str-h", "str-b", "str-d", "str-s", "str-q", "stur-w", "stur-h", "stur-b", "stur-d", "stur-s", "stur-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stp-d-off", "stp-q-off", "stlr-x", "stlr-w", "stlr-h", "stlr-b", "ldr-d", "ldr-s", "ldr-q", "ldur-d", "ldur-s", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fmov-dx", "scvtf-dx", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fmov-sx", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1" -> {
+        "cbz", "cbnz", "tbz", "tbnz", "br", "ret", "nop", "align32", "dmb-ish", "dmb-ishld", "dmb-oshld", "dmb-osh", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "brk", "msr-sysreg", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "cmp-sp", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "str-w", "str-h", "str-b", "str-d", "str-s", "str-q", "stur-w", "stur-h", "stur-b", "stur-d", "stur-s", "stur-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stp-d-off", "stp-q-off", "stlr-x", "stlr-w", "stlr-h", "stlr-b", "ldr-d", "ldr-s", "ldr-q", "ldur-d", "ldur-s", "ldur-q", "ldr-rd", "ldr-rs", "ldr-rq", "ldp-d-off", "ldp-q-off", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fmov-dx", "scvtf-dx", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fmov-sx", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-gpr", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1" -> {
             return 0L
         }
         "bl", "blr" -> {
             return 262143L or xavBit(30L)
+        }
+        "hvc", "smc" -> {
+            return 262143L
         }
         "stp-pre" -> {
             val rb = xavI3(ins)
@@ -1019,13 +1025,16 @@ private fun xavA64GprValReadMask(ins: List<Any?>): Long {
         "stp-off" -> {
             return xavA64RegBit(xavI1(ins), null) or xavA64RegBit(xavI2(ins), null)
         }
-        "stur-x", "str-x" -> {
+        "stur-x", "str-x", "msr-sysreg", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau" -> {
             return xavA64RegBit(xavI1(ins), null)
         }
         "cmp-i" -> {
             return xavA64RegBit(xavI1(ins), true)
         }
-        "ret", "nop", "align32", "dmb-ish", "dmb-ishld", "dmb-oshld", "dmb-osh", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "brk", "movn", "cset", "adr-lbl", "adr-ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldr-d", "ldr-s", "ldr-q", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldur-d", "ldur-s", "ldur-q", "ldp-post", "ldp-d-off", "ldp-q-off", "ldar-x", "ldar-w", "ldar-h", "ldar-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "ldr-rd", "ldr-rs", "ldr-rq", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fmov-xd", "fcvtzs-xd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fmov-xs", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1" -> {
+        "hvc", "smc" -> {
+            return 15L
+        }
+        "ret", "nop", "align32", "dmb-ish", "dmb-ishld", "dmb-oshld", "dmb-osh", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "brk", "movn", "cset", "mrs-sysreg", "adr-lbl", "adr-ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldr-d", "ldr-s", "ldr-q", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldur-d", "ldur-s", "ldur-q", "ldp-post", "ldp-d-off", "ldp-q-off", "ldar-x", "ldar-w", "ldar-h", "ldar-b", "ldaxr-x", "ldaxr-w", "ldaxr-h", "ldaxr-b", "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "ldr-rd", "ldr-rs", "ldr-rq", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fmov-xd", "fcvtzs-xd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fmov-xs", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "cnt-8b", "addv-8b", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-addp-d", "v-faddp-d", "v-dup-elt", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1" -> {
             return 0L
         }
         "movk" -> {
@@ -5153,7 +5162,7 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
                         return listOf(true, "OK", nfH + nfL, 0L, 0L)
                     }
                     else -> {
-                        val dup = xavA64DupEntryErr(mirFns, emptyMap(), (strictP != null && mode == "a64-alien-s"))
+                        val dup = xavA64DupEntryErr(mirFns, emptyMap(), mode == "a64-alien-s")
                         if (dup != null) {
                             return listOf(null, "[" + mode + " A64-MIR] " + dup, nfH + nfL, 0L, 0L)
                         } else {

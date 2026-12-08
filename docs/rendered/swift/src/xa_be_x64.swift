@@ -3529,6 +3529,8 @@ private func xaBeX64MirInstOp(_ ins: Any?, _ opstr: Any?, _ c0: Any?, _ vmap: An
                 return ["rax", "rcx"]
             } else if (allocP != nil || wbP != nil || memsetP != nil) {
                 return allCallerClobs
+            } else if (c2 == 105 && opstr == "l.isa") {
+                return ["rax", "rcx", "rdx", "flags"]
             } else if (c2 == 99 && opstr == "l.cpu.has" && !(xaBeX64CpuHasFlagP(rawArgs) != nil)) {
                 return ["rax", "rcx", "rdx"]
             } else if (ukind == 1 || con == 16) {

@@ -1980,6 +1980,19 @@ fun xaAirRaBridgeInst(ins: Any?, vmap: Any?, vrepM: Any?, target: Any?): Any? {
         opstr == "h.fx.div" ||
         opstr == "h.fx.mod")
     val sysP = opstr == "l.sys"
+    val isaP = opstr == "l.isa"
+    val isaKind = run {
+        if (isaP != null) {
+            val ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+            if (ka != null && stringp(ka.second)) {
+                ka.second
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    }
     val clobbers = run {
         when {
             extCallP != null -> {
@@ -1990,6 +2003,18 @@ fun xaAirRaBridgeInst(ins: Any?, vmap: Any?, vrepM: Any?, target: Any?): Any? {
             }
             inNursP != null -> {
                 listOf("r10", "flags")
+            }
+            (x64P != null && isaP != null) -> {
+                listOf("rax", "rcx", "rdx", "flags")
+            }
+            (isaP != null && (isaKind == "a64-hvc0" || isaKind == "a64-smc0")) -> {
+                Pair("flags", xaAirRaTgtAllCaller(target))
+            }
+            (isaP != null && (isaKind == "a64-rndr" || isaKind == "a64-rndrrs")) -> {
+                Pair("flags", xaAirRaTgtScratch(target))
+            }
+            isaP != null -> {
+                xaAirRaTgtScratch(target)
             }
             (x64P != null && sysP != null) -> {
                 listOf("rax", "rcx", "r11")
