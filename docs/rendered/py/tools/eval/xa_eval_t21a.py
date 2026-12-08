@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1513,23 +1513,78 @@ def xae_t21n_with_ty(h: str, i: int, args, env, ctx):
 # specializations first) and the map of pre-stamped inherited default method bodies (nil when nothing applies).
 def xae_t21n_rewrite(forms, smap):
     nl = al_map_get_or(smap, sym("__nt_names"), None)
-    if (not (pairp(nl) and al_truthy(xae_has_trait_p(forms)))):
+    if (not (al_truthy(xae_has_trait_p(forms)) and (pairp(nl) or al_truthy(xae_t21n_need_p(forms))))):
         return [forms, None]
     else:
         t15 = xae_t15_collect_prog_ctx(forms, smap)
+        heads = xae_t21n_name_set(nl, (map_put({}, "?", True) if al_truthy(xae_t21n_opt_impls_p(forms)) else {}))
         cx = [
             t15,
-            xae_t21n_name_set(nl, {}),
+            heads,
             xae_t21n_gens(al_at(t15, 4), map_keys(al_at(t15, 4)), {}),
             xae_t21n_bimpls(forms, {}),
             {},
-            {}
+            {},
+            None
         ]
         out = xae_t21n_top_forms(forms, cx, None)
         dfl = xae_t21n_dflts(forms, cx, {})
         roots = xae_t21n_scan([out, xae_t21n_map_vals(dfl, map_keys(dfl), None)], {})
         specs = xae_t21n_specs(roots, 1, cx, {}, None)
         return [append(specs, out), (None if al_num_eq(al_len(dfl), 0) else dfl)]
+
+# True when a top-level form needs this pass even without newtypes: a parameterized impl (its methods are templates
+# the compiler checks abstractly) or a definition with a generic header.
+def xae_t21n_need_p(forms) -> bool:
+    if (not pairp(forms)):
+        return None
+    elif al_truthy((
+        lambda f:
+            (
+                al_or(
+                    (xae_t15_impl_par_form_p(tail(f)) if al_equal(xae_top_head(f), "impl") else None),
+                    lambda: (
+                        (pairp(tail(f)) and (pairp(head(tail(f))) and pairp(tail(head(tail(f))))))
+                        if al_truthy(xae_impl_def_head_p(head(f)))
+                        else None
+                    )
+                )
+                if pairp(f)
+                else None
+            )
+    )(xae_unwrap_mod_top(head(forms)))):
+        return True
+    else:
+        return xae_t21n_need_p(tail(forms))
+
+# True when a top-level parameterized impl targets the option constructor, `(impl (...) (Trait (? a)) ...)`: run-time
+# dispatch keys on the value, which never shows its option type, so calls at `(? T)` must resolve statically.
+def xae_t21n_opt_impls_p(forms) -> bool:
+    if (not pairp(forms)):
+        return None
+    elif al_truthy((
+        lambda f:
+            (
+                lambda args:
+                    (
+                        lambda hdr:
+                            (
+                                lambda tg:
+                                    (
+                                        pairp(tg) and
+                                        (symbolp(head(tg)) and (al_bool((not (head(tg) is None))) and al_equal(str(head(tg)), "?")))
+                                    )
+                            )((head(tail(hdr)) if (pairp(hdr) and pairp(tail(hdr)) and (tail(tail(hdr)) is None)) else None))
+                    )((
+                            head(tail(args))
+                            if (al_equal(xae_top_head(f), "impl") and al_truthy(xae_t15_impl_par_form_p(args)))
+                            else None
+                        ))
+            )((tail(f) if pairp(f) else None))
+    )(xae_unwrap_mod_top(head(forms)))):
+        return True
+    else:
+        return xae_t21n_opt_impls_p(tail(forms))
 
 # Set of declared newtype names.
 def xae_t21n_name_set(xs, acc):
@@ -1610,14 +1665,21 @@ def xae_t21n_top_forms(forms, cx, acc):
     else:
         return xae_t21n_top_forms(tail(forms), cx, cons(xae_t21n_top(head(forms), cx), acc))
 
-# Rewrites one top-level form; declarations other than definitions and impls are kept verbatim.
+# Rewrites one top-level form; declarations other than definitions and impls are kept verbatim. A parameterized impl's
+# methods are rewritten under the impl's abstract context (xae-t21n-impl-cx).
 def xae_t21n_top(f, cx):
     h = xae_top_head(f)
     if al_truthy(xae_impl_def_head_p((head(f) if pairp(f) else None))):
         return xae_t21n_def(f, cx)
     elif (al_equal(h, "impl") and al_truthy(xae_proper_list_p(f)) and pairp(tail(f))):
         if al_truthy(xae_t15_impl_par_form_p(tail(f))):
-            return cons(head(f), cons(head(tail(f)), cons(nth(2, f), xae_t21n_items(tail(tail(tail(f))), cx, None))))
+            return cons(
+                head(f),
+                cons(
+                    head(tail(f)),
+                    cons(nth(2, f), xae_t21n_items(tail(tail(tail(f))), xae_t21n_impl_cx(f, cx), None))
+                )
+            )
         else:
             return cons(head(f), cons(head(tail(f)), xae_t21n_items(tail(tail(f)), cx, None)))
     elif (al_equal(h, "__xa_mod_top") and
@@ -1652,8 +1714,8 @@ def xae_t21n_items(items, cx, acc):
         ))
 
 # Rewrites one `(def name params [-> ret] ...)`: the body, effect clause and contracts are walked under the typed
-# parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs), while the header,
-# parameter list and return type stay verbatim.
+# parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs, or for a template its
+# abstract context, xae-t21n-def-abs), while the header, parameter list and return type stay verbatim.
 def xae_t21n_def(f, cx0):
     if (not (al_truthy(xae_proper_list_p(f)) and (xae_proper_list_len_loop(f, 0) >= 3))):
         return f
@@ -1664,7 +1726,8 @@ def xae_t21n_def(f, cx0):
             al_at(cx0, 2),
             al_at(cx0, 3),
             al_at(cx0, 4),
-            (xae_t21n_open_tvs(tail(head(tail(f))), {}) if pairp(head(tail(f))) else {})
+            (xae_t21n_open_tvs(tail(head(tail(f))), {}) if pairp(head(tail(f))) else {}),
+            xae_t21n_def_abs(head(tail(f)), cx0)
         ]
         ps = nth(2, f)
         env = xae_t21n_param_env(ps, {}, cx)
@@ -1683,6 +1746,158 @@ def xae_t21n_def(f, cx0):
                 )
             )
         )
+
+# Abstract context (context slot 6) of a definition with header `hdr`: none inside a specialization (its types are
+# concrete), a constrained generic's own (xae-t21n-abs-ctx), else, for a method of a parameterized impl, the impl's
+# context renamed after the method's template `__xat_bimpl_<trait>_<ctor>_<method>` (xae-t21n-impl-cx).
+def xae_t21n_def_abs(hdr, cx):
+    a = al_at(cx, 6)
+    if (al_len(al_at(cx, 4)) > 0):
+        return None
+    elif pairp(hdr):
+        if (symbolp(head(hdr)) and
+            (not (head(hdr) is None)) and
+            al_num_eq(al_len(xae_t21n_open_tvs(tail(hdr), {})), 0)):
+            return xae_t21n_abs_ctx(string_downcase(str(head(hdr))), tail(hdr), cx)
+        else:
+            return None
+    elif ((not (a is None)) and symbolp(hdr) and (not (hdr is None))):
+        return [
+            (al_at(a, 0) + xae_xat_sanitize(xae_base_name(string_downcase(str(hdr))))),
+            al_at(a, 1),
+            al_at(a, 2)
+        ]
+    else:
+        return None
+
+# Context under which the methods of parameterized impl `f` are rewritten: every type variable of the impl is
+# abstract, bounded by the impl's own constraints, and the context name is the template prefix of its methods.
+def xae_t21n_impl_cx(f, cx):
+    hdr = nth(2, f)
+    tg = (head(tail(hdr)) if (pairp(hdr) and pairp(tail(hdr)) and (tail(tail(hdr)) is None)) else None)
+    pfx = (
+        ("__xat_bimpl_" + xae_xat_sanitize(string_downcase(str(head(hdr)))) + "_" + xae_xat_sanitize(string_downcase(str(head(tg)))) + "_")
+        if (pairp(hdr) and
+            symbolp(head(hdr)) and
+            (not (head(hdr) is None)) and
+            pairp(tg) and
+            symbolp(head(tg)) and
+            (not (head(tg) is None)))
+        else None
+    )
+    return [
+        al_at(cx, 0),
+        al_at(cx, 1),
+        al_at(cx, 2),
+        al_at(cx, 3),
+        al_at(cx, 4),
+        al_at(cx, 5),
+        (None if (pfx is None) else xae_t21n_abs_ctx(pfx, head(tail(f)), cx))
+    ]
+
+# Abstract context `#(name bounds facts)` of the template `name` over type-parameter list `xs`: `bounds` maps each
+# type variable (effect parameters skipped) to the supertrait closure of its inline and unary `:where` traits, and
+# `facts` keys each other unary `:where` constraint `(Trait T)` (closed the same way) as `trait|t`.
+def xae_t21n_abs_ctx(name: str, xs, cx):
+    bs, ws = xae_t21n_abs_tps(xs, {})
+    bs2, fs = xae_t21n_abs_where(ws, bs, None)
+    return [name, xae_t21n_abs_close(map_keys(bs2), bs2, cx, {}), xae_t21n_fact_close(fs, cx, None)]
+
+# Raw bounds of the type parameters before `:where` in `xs`: `(values bounds where-tail)`.
+def xae_t21n_abs_tps(xs, bs):
+    if (not pairp(xs)):
+        return (bs, None)
+    elif (symbolp(head(xs)) and
+        (not (head(xs) is None)) and
+        al_equal(string_downcase(str(head(xs))), ":where")):
+        return (bs, tail(xs))
+    elif (symbolp(head(xs)) and (not (head(xs) is None)) and (not al_truthy(xae_sym_bang_p(head(xs))))):
+        v = string_downcase(str(head(xs)))
+        return xae_t21n_abs_tps(tail(xs), map_put(bs, v, al_map_get_or(bs, v, None)))
+    elif (pairp(head(xs)) and symbolp(head(head(xs))) and (not (head(head(xs)) is None))):
+        v = string_downcase(str(head(head(xs))))
+        return xae_t21n_abs_tps(tail(xs), map_put(bs, v, append(xae_t21n_tr_names(tail(head(xs)), None), al_map_get_or(bs, v, None))))
+    else:
+        return xae_t21n_abs_tps(tail(xs), bs)
+
+# Adds the unary trait constraints `(Trait T)` of `:where` tail `ws`: onto the bounds of a type variable `T`, else as
+# a `(trait . T)` fact; equality and multi-parameter constraints are skipped. Returns `(values bounds facts)`.
+def xae_t21n_abs_where(ws, bs, fs):
+    if (not pairp(ws)):
+        return (bs, fs)
+    else:
+        w = head(ws)
+        ta = (
+            xae_t18b_strip_eff_args(tail(w))
+            if (pairp(w) and
+                al_truthy(xae_proper_list_p(w)) and
+                symbolp(head(w)) and
+                (not (head(w) is None)) and
+                (not al_equal(str(head(w)), "=")))
+            else None
+        )
+        tn = (xae_t21n_tr_name(head(w)) if (pairp(ta) and (tail(ta) is None)) else "")
+        ty = (None if al_equal(tn, "") else xae_t21n_norm(head(ta)))
+        if al_equal(tn, ""):
+            return xae_t21n_abs_where(tail(ws), bs, fs)
+        elif (symbolp(ty) and (not (ty is None)) and (str(ty) in bs)):
+            return xae_t21n_abs_where(tail(ws), map_put(bs, str(ty), cons(tn, bs.get(str(ty)))), fs)
+        else:
+            return xae_t21n_abs_where(tail(ws), bs, cons(cons(tn, ty), fs))
+
+# Lowercase name of one trait entry of a constraint (a symbol or lowercase string), or "" for an effect or a malformed
+# entry.
+def xae_t21n_tr_name(x) -> str:
+    if stringp(x):
+        if al_truthy(xae_str_pfx_p(x, "!")):
+            return ""
+        else:
+            return x
+    elif (symbolp(x) and (not (x is None)) and (not al_truthy(xae_sym_bang_p(x)))):
+        return string_downcase(str(x))
+    else:
+        return ""
+
+# Trait names of the entries `trs` (effects and malformed entries dropped), onto `acc`.
+def xae_t21n_tr_names(trs, acc):
+    if (not pairp(trs)):
+        return acc
+    elif al_equal(xae_t21n_tr_name(head(trs)), ""):
+        return xae_t21n_tr_names(tail(trs), acc)
+    else:
+        return xae_t21n_tr_names(tail(trs), cons(xae_t21n_tr_name(head(trs)), acc))
+
+# Bounds map with each trait list of the keys `ks` replaced by its supertrait closure (xae-t21n-tr-closure).
+def xae_t21n_abs_close(ks, bs, cx, acc):
+    if (not pairp(ks)):
+        return acc
+    else:
+        return xae_t21n_abs_close(tail(ks), bs, cx, map_put(acc, head(ks), xae_t21n_tr_closure(bs.get(head(ks)), cx, None)))
+
+# Every trait of `trs` and every supertrait of each, onto `acc`.
+def xae_t21n_tr_closure(trs, cx, acc):
+    if (not pairp(trs)):
+        return acc
+    else:
+        return xae_t21n_tr_closure(tail(trs), cx, cons(head(trs), append(xae_t21n_all_sups(head(trs), cx), acc)))
+
+# `trait|type` keys of the `(trait . type)` facts `fs` under the supertrait closure of each trait.
+def xae_t21n_fact_close(fs, cx, acc):
+    if (not pairp(fs)):
+        return acc
+    else:
+        return xae_t21n_fact_close(tail(fs), cx, xae_t21n_fact_keys(xae_t21n_tr_closure([head(head(fs))], cx, None), tail(head(fs)), acc))
+
+# `trait|type` key of each trait of `trs` at type `ty`, onto `acc`.
+def xae_t21n_fact_keys(trs, ty, acc):
+    if (not pairp(trs)):
+        return acc
+    else:
+        return xae_t21n_fact_keys(tail(trs), ty, cons(xae_t21n_fact_key(head(trs), ty), acc))
+
+# Key of constraint `(tn ty)` among an abstract context's facts.
+def xae_t21n_fact_key(tn: str, ty) -> str:
+    return (tn + "|" + string_downcase(xae_format_sexp(ty)))
 
 # Type variables of an unconstrained generic header's parameter list `(tp ...)` (effect parameters skipped) as a set
 # of lowercase names; an empty map when any parameter carries a constraint or a `:where` clause follows (a constrained
@@ -1958,10 +2173,14 @@ def xae_t21n_conc_impl_p(tnm: str, k: str, entries) -> bool:
         return xae_t21n_conc_impl_p(tnm, k, tail(entries))
 
 # Callee symbol of trait method `m` of `tnm` at static receiver type `d`: the newtype's impl closure (a missing impl
-# is the compiler's type error), a parameterized impl of a generic newtype, a specialization of a parameterized impl
-# whose binding mentions a newtype, or nil to keep run-time dispatch. A structured `d` that mentions a newtype is first
-# checked as the compiler checks the call (xae-t21n-chk-call), since the erased value can no longer show its elements.
+# is the compiler's type error), a specialization of a parameterized impl whose binding mentions an erased head or
+# whose constructor is one (a generic newtype or `?`, so even an inherited default method body resolves at the
+# receiver's type), that impl's closure when the method has no template, or nil to keep run-time dispatch. A
+# structured `d` that mentions an erased head is first checked as the compiler checks the call (xae-t21n-chk-call),
+# since the erased value can no longer show its elements, and one inside a template as the compiler's check copy
+# does (xae-t21n-chk-entail).
 def xae_t21n_disp(tnm: str, m: str, d, cx):
+    _ab = (xae_t21n_chk_entail(tnm, d, cx) if al_truthy(xae_t21n_abs_ment_p(d, cx)) else True)
     if (symbolp(d) and (not (d is None)) and (str(d) in al_at(cx, 1))):
         if al_truthy(xae_t21n_conc_impl_p(tnm, str(d), al_map_get_or(al_at(al_at(cx, 0), 2), tnm, None))):
             return xae_impl_fn_sym(tnm, str(d), m)
@@ -1978,7 +2197,8 @@ def xae_t21n_disp(tnm: str, m: str, d, cx):
             bl = xae_t21n_binds_list(al_at(bi, 0), b, None)
             if ((not al_truthy(ok)) or (bl is None)):
                 return None
-            elif (al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))) and (not (xae_t21n_bdef(bi, tnm, m, cx) is None))):
+            elif ((al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))) or (hn in al_at(cx, 1))) and
+                (not (xae_t21n_bdef(bi, tnm, m, cx) is None))):
                 return string_to_symbol(xae_t21n_spec_name("b", (tnm + " " + hn + " " + m), bl))
             elif (hn in al_at(cx, 1)):
                 return xae_impl_fn_sym(tnm, hn, m)
@@ -1987,9 +2207,10 @@ def xae_t21n_disp(tnm: str, m: str, d, cx):
     else:
         return None
 
-# True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions a declared
-# newtype (erased at run time, so a run-time element check cannot see it), has a shape the checks judge
-# (xae-t21n-known-ty-p) and is no `dyn` type (a call on one dispatches through its vtable).
+# True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions an erased head
+# (a run-time element check cannot see it) or a type variable of the enclosing unconstrained generic (which implements
+# nothing, as in the compiler), has a shape the checks judge (xae-t21n-known-ty-p) and is no `dyn` type (a call on one
+# dispatches through its vtable).
 def xae_t21n_chk_p(d, tn: str, cx) -> bool:
     return (
         (
@@ -1998,7 +2219,7 @@ def xae_t21n_chk_p(d, tn: str, cx) -> bool:
                 if al_truthy(xae_t21n_known_ty_p(d, tn, cx))
                 else None
             )
-            if al_truthy(xae_t21n_ment_p(d, al_at(cx, 1)))
+            if al_truthy(al_or(xae_t21n_ment_p(d, al_at(cx, 1)), lambda: xae_t21n_open_p(d, al_at(cx, 5))))
             else None
         )
         if (not (d is None))
@@ -2122,28 +2343,33 @@ def xae_t21n_dist_tps_p(xs, tpset, seen) -> bool:
         )
 
 # True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm` (type-parameter
-# name to normalized type) at depth `d` (xae-t21n-impl-ok-p): each inline `(tp Trait ...)` and, after `:where`, each
-# constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
-# constraints are left to the impl's own checks). With `raise-p` a failing trait raises the compiler's element
-# diagnostic (xae-t21n-no-impl) instead.
+# name to normalized type) at depth `d` (xae-t21n-impl-ok-p, through xae-t21n-cs-walk). With `raise-p` a failing trait
+# raises the compiler's element diagnostic (xae-t21n-no-impl) instead.
 def xae_t21n_cs_ok_p(cs, bm, cx, d: int, raise_p: bool) -> bool:
+    return xae_t21n_cs_walk(cs, bm, (lambda trs, bt: xae_t21n_trs_ok_p(trs, bt, cx, d, raise_p)))
+
+# Walks a parameterized impl's raw constraint list `cs` at binding `bm` (type-parameter name to normalized type),
+# calling `chk` with each trait list and the type it constrains: each inline `(tp Trait ...)` and, after `:where`,
+# each constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
+# constraints are left to the impl's own checks). True when every call is.
+def xae_t21n_cs_walk(cs, bm, chk) -> bool:
     if (not pairp(cs)):
         return True
     elif (symbolp(head(cs)) and
         (not (head(cs) is None)) and
         al_equal(string_downcase(str(head(cs))), ":where")):
-        return xae_t21n_wcs_ok_p(tail(cs), bm, cx, d, raise_p)
+        return xae_t21n_wcs_walk(tail(cs), bm, chk)
     elif (pairp(head(cs)) and symbolp(head(head(cs))) and (not (head(head(cs)) is None))):
         return (
-            xae_t21n_cs_ok_p(tail(cs), bm, cx, d, raise_p)
-            if al_truthy(xae_t21n_trs_ok_p(tail(head(cs)), al_map_get_or(bm, string_downcase(str(head(head(cs)))), None), cx, d, raise_p))
+            xae_t21n_cs_walk(tail(cs), bm, chk)
+            if al_truthy(chk(tail(head(cs)), al_map_get_or(bm, string_downcase(str(head(head(cs)))), None)))
             else None
         )
     else:
-        return xae_t21n_cs_ok_p(tail(cs), bm, cx, d, raise_p)
+        return xae_t21n_cs_walk(tail(cs), bm, chk)
 
-# xae-t21n-cs-ok-p over the constraints `ws` of a `:where` tail.
-def xae_t21n_wcs_ok_p(ws, bm, cx, d: int, raise_p: bool) -> bool:
+# xae-t21n-cs-walk over the constraints `ws` of a `:where` tail.
+def xae_t21n_wcs_walk(ws, bm, chk) -> bool:
     if (not pairp(ws)):
         return True
     else:
@@ -2158,27 +2384,24 @@ def xae_t21n_wcs_ok_p(ws, bm, cx, d: int, raise_p: bool) -> bool:
             else None
         )
         return (
-            xae_t21n_wcs_ok_p(tail(ws), bm, cx, d, raise_p)
+            xae_t21n_wcs_walk(tail(ws), bm, chk)
             if al_truthy((
                 True
                 if (not (pairp(ta) and (tail(ta) is None)))
-                else xae_t21n_trs_ok_p([head(w)], xae_t21n_norm(xae_t15_subst_many(head(ta), bm)), cx, d, raise_p)
+                else chk([head(w)], xae_t21n_norm(xae_t15_subst_many(head(ta), bm)))
             ))
             else None
         )
 
-# True when every trait named in `trs` (symbols or lowercase strings; effect names skipped) has an impl at bound type
-# `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element diagnostic.
+# True when every trait named in `trs` (symbols or lowercase strings; effect names skipped, xae-t21n-tr-name) has an
+# impl at bound type `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element
+# diagnostic.
 def xae_t21n_trs_ok_p(trs, bt, cx, d: int, raise_p: bool) -> bool:
     if (not pairp(trs)):
         return True
     else:
-        tn = (head(trs) if stringp(head(trs)) else (string_downcase(str(head(trs))) if (symbolp(head(trs)) and
-            (not (head(trs) is None)) and
-            (not al_truthy(xae_sym_bang_p(head(trs))))) else ""))
-        if (al_equal(tn, "") or
-            al_truthy(xae_str_pfx_p(tn, "!")) or
-            al_truthy(xae_t21n_impl_ok_p(tn, bt, cx, d))):
+        tn = xae_t21n_tr_name(head(trs))
+        if (al_equal(tn, "") or al_truthy(xae_t21n_impl_ok_p(tn, bt, cx, d))):
             return xae_t21n_trs_ok_p(tail(trs), bt, cx, d, raise_p)
         elif al_truthy(raise_p):
             return xae_t21n_no_impl(bt, tn)
@@ -2280,6 +2503,117 @@ def xae_t21n_chk_calls(trs, d, cx) -> bool:
             if al_truthy(xae_t21n_chk_call(head(trs), d, cx))
             else None
         )
+
+# True when static type `d` mentions a type variable of the template being rewritten (context slot 6).
+def xae_t21n_abs_ment_p(d, cx) -> bool:
+    return (xae_t21n_open_p(d, al_at(al_at(cx, 6), 1)) if (not (al_at(cx, 6) is None)) else None)
+
+# Checks a call of a method of trait `tn` at receiver `d` over the template's own type variables as the compiler's
+# check copy does: a type variable must carry `tn` among its bounds (`xa-tr-rw-method-1`), and a constructor type needs
+# a parameterized impl of its constructor (or, as in xae-t21n-chk-call, a concrete impl at it) whose element
+# constraints are entailed at the types it binds (`xa-tr-rw-bmethod`, xae-t21n-ent-trs). Raises the compiler's error.
+def xae_t21n_chk_entail(tn: str, d, cx) -> bool:
+    if symbolp(d):
+        return xae_t21n_ent_trs([tn], d, cx)
+    elif (not (symbolp(head(d)) and (not (head(d) is None)) and al_truthy(xae_proper_list_p(d)))):
+        return True
+    elif al_truthy(xae_t21n_conc_impl_p(tn, str(head(d)), al_map_get_or(al_at(al_at(cx, 0), 2), tn, None))):
+        return True
+    else:
+        bi = (al_at(cx, 3)).get((tn + "|" + str(head(d))))
+        if (bi is None):
+            return xae_t21n_no_impl(d, tn)
+        else:
+            ok, bm = xae_t21n_tg_bind(bi, d, cx)
+            if al_truthy(ok):
+                return xae_t21n_cs_walk(al_at(bi, 4), bm, (lambda trs, bt: xae_t21n_ent_trs(trs, bt, cx)))
+            else:
+                return xae_t21n_no_impl(d, tn)
+
+# Entailment of the traits `trs` at type `bt` inside a template, as the compiler's `xa-tr-chk-entail` judges an element
+# binding there: a type variable of the template must carry each trait among its bounds, a named type must implement
+# it (xae-t21n-impl-ok-p) and a constructor type needs a parameterized impl of it over its constructor (whose own
+# element constraints are checked where an instance is built). Raises the compiler's error for the first that fails.
+def xae_t21n_ent_trs(trs, bt, cx) -> bool:
+    if (not pairp(trs)):
+        return True
+    else:
+        tn = xae_t21n_tr_name(head(trs))
+        bs = al_at(al_at(cx, 6), 1)
+        return (
+            xae_t21n_ent_trs(tail(trs), bt, cx)
+            if al_truthy((True if al_equal(tn, "") else (al_or(
+                xae_eff_member_p(tn, bs.get(str(bt))),
+                lambda: xae_raise(("Type error: type parameter " + str(bt) + " lacks required trait constraint " + tn))
+            ) if (symbolp(bt) and (not (bt is None)) and (str(bt) in bs)) else (al_or(xae_t21n_impl_ok_p(tn, bt, cx, 0), lambda: xae_t21n_no_impl(bt, tn)) if (symbolp(bt) and (not (bt is None))) else ((True if ((tn + "|" + str(head(bt))) in al_at(cx, 3)) else xae_t21n_no_impl(bt, tn)) if (pairp(bt) and symbolp(head(bt)) and (not (head(bt) is None))) else True)))))
+            else None
+        )
+
+# xae-t21n-ent-trs at a constrained generic's binding `bt` when it mentions a type variable of the template; a closed
+# binding is checked when the call runs.
+def xae_t21n_ent_open(trs, bt, cx) -> bool:
+    return (
+        True
+        if (not al_truthy(xae_t21n_open_p(bt, al_at(al_at(cx, 6), 1))))
+        else xae_t21n_ent_trs(trs, bt, cx)
+    )
+
+# Checks a `pack-dyn` for trait `tn` at receiver `d` over the template's own type variables, as the compiler's
+# `xa-trmp-chk-entailed` does: the constraint `(tn d)` must be entailed (xae-t21n-entailed-p).
+def xae_t21n_chk_entailed(tn: str, d, cx) -> bool:
+    return al_or(
+        xae_t21n_entailed_p(tn, d, cx, 0),
+        lambda: xae_raise(("Type error: constraint (" + tn + " " + string_downcase(xae_format_sexp(xae_t21n_disp_ty(d))) + ") is not entailed in " + al_at(al_at(cx, 6), 0)))
+    )
+
+# Entailment of constraint `(tn ty)` inside the template being rewritten, as the compiler's `xa-trmp-entailed-p`
+# decides it: an in-scope `:where` fact or a type variable's bounds, a closed type through its impls
+# (xae-t21n-impl-ok-p), or an open constructor type through the parameterized impl of its constructor whose element
+# constraints are entailed in turn (at most 16 levels deep, the compiler's depth cap).
+def xae_t21n_entailed_p(tn: str, ty, cx, d: int) -> bool:
+    bs = al_at(al_at(cx, 6), 1)
+    if (d > 16):
+        return None
+    elif al_truthy(xae_eff_member_p(xae_t21n_fact_key(tn, ty), al_at(al_at(cx, 6), 2))):
+        return True
+    elif (symbolp(ty) and (not (ty is None)) and (str(ty) in bs)):
+        return xae_eff_member_p(tn, bs.get(str(ty)))
+    elif (not al_truthy(xae_t21n_open_p(ty, bs))):
+        return xae_t21n_impl_ok_p(tn, ty, cx, 0)
+    elif (pairp(ty) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None)) and
+        al_truthy(xae_proper_list_p(ty))):
+        bi = (al_at(cx, 3)).get((tn + "|" + str(head(ty))))
+        return (
+            (
+                lambda ok, bm:
+                    (
+                        xae_t21n_cs_walk(al_at(bi, 4), bm, (lambda trs, bt: xae_t21n_ent_all_p(trs, bt, cx, al_wrap((d + 1)))))
+                        if al_truthy(ok)
+                        else None
+                    )
+            )(*(xae_t21n_tg_bind(bi, ty, cx)))
+            if (not (bi is None))
+            else None
+        )
+    else:
+        return None
+
+# xae-t21n-entailed-p of every trait of `trs` at type `bt` (effects skipped).
+def xae_t21n_ent_all_p(trs, bt, cx, d: int) -> bool:
+    return (
+        True
+        if (not pairp(trs))
+        else (
+            lambda tn:
+                (
+                    xae_t21n_ent_all_p(tail(trs), bt, cx, d)
+                    if al_truthy((True if al_equal(tn, "") else xae_t21n_entailed_p(tn, bt, cx, d)))
+                    else None
+                )
+        )(xae_t21n_tr_name(head(trs)))
+    )
 
 # Rejects a `pack-dyn` (dyn spec `sp`) whose receiver `d` mentions a type variable of the enclosing unconstrained
 # generic with the compiler's diagnostic (`xa-trdyn-bad-recv-p`), unless it may pack through the one generic instance
@@ -2412,8 +2746,15 @@ def xae_t21n_gcall(h: str, e, args, env, cx):
     return cons((head(e) if (g is None) else g), sargs)
 
 # Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
-# give mentions a newtype (nil otherwise, or when the argument count differs from the signature). Such a binding is
-# first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation.
+# give mentions an erased head (nil otherwise, or when the argument count differs from the signature). The binding is
+# matched argument by argument (xae-t21n-gmatch: an unknown or mismatched argument binds nothing but leaves the others,
+# and an `any` argument binds `any`, as the compiler infers it). When it, or the argument types alone, mention an
+# erased head (`(? str)` or `(Id str)` at a parameter `(? b)` or `(Id b)`, which cannot show the `str` it binds at run
+# time), every bound parameter is checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler
+# checks the instantiation; inside a template, a binding over the template's own type variables must be entailed by
+# their bounds (xae-t21n-ent-open), as in the compiler's check copy. Only a complete binding that mentions an erased
+# head specializes (its header keeps the constraints of the parameters still dispatched at run time,
+# xae-t21n-ghdr-tps); otherwise the template's run-time dispatch sees the elements.
 def xae_t21n_gspec(h: str, atys, cx):
     sig = (al_at(cx, 2)).get(h)
     tps = al_at(sig, 1)
@@ -2421,26 +2762,148 @@ def xae_t21n_gspec(h: str, atys, cx):
     if (not al_num_eq(xae_proper_list_len_loop(atys, 0), xae_proper_list_len_loop(ptys, 0))):
         return None
     else:
-        ok, b = xae_t15_match_ty_list(ptys, atys, xae_tparam_set(tps, {}), al_at(al_at(cx, 0), 0), {})
+        ok, b = xae_t21n_gmatch(ptys, atys, xae_tparam_set(tps, {}), al_at(al_at(cx, 0), 0), True, {})
         bl = (xae_t21n_binds_list(tps, b, None) if al_truthy(ok) else None)
-        if ((not (bl is None)) and al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1)))):
-            xae_t21n_gen_cs_chk(al_at(sig, 6), al_at(sig, 4), b, cx)
-            return string_to_symbol(xae_t21n_spec_name("g", h, bl))
+        bc = xae_t21n_fill_unbound(tps, b)
+        _ab = (
+            xae_t21n_gcs_walk(al_at(sig, 6), al_at(sig, 4), bc, (lambda trs, bt: xae_t21n_ent_open(trs, bt, cx)))
+            if (not (al_at(cx, 6) is None))
+            else True
+        )
+        if (al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))) or al_truthy(xae_t21n_ment_p(atys, al_at(cx, 1)))):
+            xae_t21n_gen_cs_chk(al_at(sig, 6), al_at(sig, 4), bc, cx)
+            if al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))):
+                return string_to_symbol(xae_t21n_spec_name("g", h, bl))
+            else:
+                return None
         else:
             return None
 
-# Checks a constrained generic's constraints at binding `b` (type-parameter name to normalized type) as the compiler's
-# `xa-tr-chk-impls` does: every trait of each `(tp trait ...)` entry of `cns` (inline and unary `:where` constraints,
-# lowercase), then each other `:where` trait constraint on one type in `wcons` with the binding substituted, raising
-# the compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p).
+# Binding `b` with each type parameter of `tps` it leaves unbound mapped to the unknown type `__xae_b_unbound`, which
+# every check skips: a `:where` constraint substituted with it keeps no bare parameter name, which could otherwise
+# read as a type variable of the caller.
+def xae_t21n_fill_unbound(tps, b):
+    if (not pairp(tps)):
+        return b
+    elif (head(tps) in b):
+        return xae_t21n_fill_unbound(tail(tps), b)
+    else:
+        return xae_t21n_fill_unbound(tail(tps), map_put(b, head(tps), sym("__xae_b_unbound")))
+
+# Binding of a constrained generic's type parameters `tpset` from its parameter types `ps` and argument types `as`,
+# matched pair by pair (xae-t21n-gmatch-1) so one unknown (nil) or mismatched argument binds nothing and drops no other
+# argument's binding. Returns `(values ok binding)`, `ok` when every pair matched.
+def xae_t21n_gmatch(ps, as_, tpset, smap, ok: bool, b):
+    if (not pairp(ps)):
+        return (ok, b)
+    else:
+        ok1, b1 = xae_t21n_gmatch_1(head(ps), head(as_), tpset, smap, b)
+        return xae_t21n_gmatch(tail(ps), tail(as_), tpset, smap, (ok1 if al_truthy(ok) else None), (b1 if al_truthy(ok1) else b))
+
+# xae-t15-match-ty of parameter type `p` at argument type `a`, except where `any` meets a type parameter, which
+# binds as the compiler's inference does (the first argument type reaching it wins): an unbound one met at a type
+# mentioning `any` (`any`, `(? any)`, or `any` inside `(Id any)` or `(pair (Id i64) any)`) binds that type, and a bound
+# one keeps its binding at a later type consistent with it when either mentions `any` (xae-t21n-gcons-p; the pattern
+# matcher would compare them as plain types, or leave `any` unbound and skip its constraints). Any other parameter type
+# is matched with such bindings substituted and `(? any)` read as `any`, so `(? c)` at `c := any` accepts an `i64`.
+# A failed pair keeps `b`.
+def xae_t21n_gmatch_1(p, a, tpset, smap, b):
+    pn = xae_t21n_norm(xae_t21n_unalias(p, smap, 0))
+    if (not (al_truthy(xae_t21n_any_p(a)) or al_truthy(xae_t21n_anyb_p(pn, b)))):
+        return xae_t15_match_ty(p, a, tpset, smap, b)
+    elif (symbolp(pn) and (not (pn is None)) and (str(pn) in tpset)):
+        if (str(pn) in b):
+            return (xae_t21n_gcons_p(b.get(str(pn)), a, smap), b)
+        else:
+            return (True, map_put(b, str(pn), a))
+    elif (pairp(pn) and
+        pairp(a) and
+        al_truthy(xae_proper_list_p(pn)) and
+        al_truthy(xae_proper_list_p(a)) and
+        symbolp(head(pn)) and
+        (not (head(pn) is None)) and
+        al_eq(head(pn), head(a)) and
+        al_num_eq(al_len(pn), al_len(a)) and
+        (not (str(head(pn)) in tpset)) and
+        (xae_t15_lookup_assoc(str(head(pn)), smap) is None) and
+        (not al_truthy(xae_t15_record_form_p(pn)))):
+        ok1, b1 = xae_t21n_gmatch(tail(pn), tail(a), tpset, smap, True, b)
+        return (ok1, (b1 if al_truthy(ok1) else b))
+    else:
+        ps = xae_t21n_unopt(xae_t21n_anysub(pn, b))
+        return xae_t15_match_ty((p if al_equal(ps, pn) else ps), a, tpset, smap, b)
+
+# True when normalized type `ty` mentions a type parameter that binding `b` binds to a type mentioning `any`.
+def xae_t21n_anyb_p(ty, b) -> bool:
+    if (symbolp(ty) and (not (ty is None))):
+        return xae_t21n_any_p(al_map_get_or(b, str(ty), None))
+    elif pairp(ty):
+        return al_or(xae_t21n_anyb_p(head(ty), b), lambda: xae_t21n_anyb_p(tail(ty), b))
+    else:
+        return None
+
+# Normalized type `ty` with each type parameter that binding `b` binds to a type mentioning `any` replaced by it.
+def xae_t21n_anysub(ty, b):
+    if (symbolp(ty) and
+        (not (ty is None)) and
+        al_truthy(xae_t21n_any_p(al_map_get_or(b, str(ty), None)))):
+        return b.get(str(ty))
+    elif pairp(ty):
+        return cons(xae_t21n_anysub(head(ty), b), xae_t21n_anysub(tail(ty), b))
+    else:
+        return ty
+
+# Gradual consistency of argument type `a` with binding `bt`, as compiled code's argument check reads them: `any` and
+# `(? any)` (a nullable `any`) match any type at any depth, so `(f u (? any) 2)` and `(f u 2 (? any))` both run.
+def xae_t21n_gcons_p(bt, a, smap) -> bool:
+    ok, _b = xae_t15_match_ty(xae_t21n_unopt(bt), xae_t21n_unopt(a), {}, smap, {})
+    return ok
+
+# Normalized type `ty` with every `(? any)` inside it read as `any`.
+def xae_t21n_unopt(ty):
+    if (not (pairp(ty) and al_truthy(xae_proper_list_p(ty)))):
+        return ty
+    elif (symbolp(head(ty)) and
+        al_equal(str(head(ty)), "?") and
+        al_num_eq(al_len(ty), 2) and
+        al_eq(xae_t21n_unopt(head(tail(ty))), sym("any"))):
+        return sym("any")
+    else:
+        return xae_t21n_unopt_list(ty, None)
+
+# Maps `xae-t21n-unopt` over a list of types.
+def xae_t21n_unopt_list(xs, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    else:
+        return xae_t21n_unopt_list(tail(xs), cons(xae_t21n_unopt(head(xs)), acc))
+
+# True when normalized type `ty` mentions the type `any`.
+def xae_t21n_any_p(ty) -> bool:
+    if (symbolp(ty) and (not (ty is None))):
+        return al_eq(ty, sym("any"))
+    elif pairp(ty):
+        return al_or(xae_t21n_any_p(head(ty)), lambda: xae_t21n_any_p(tail(ty)))
+    else:
+        return None
+
+# Checks a constrained generic's constraints at binding `b` as the compiler's `xa-tr-chk-impls` does, raising the
+# compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p, through xae-t21n-gcs-walk).
 def xae_t21n_gen_cs_chk(cns, wcons, b, cx) -> bool:
+    return xae_t21n_gcs_walk(cns, wcons, b, (lambda trs, bt: xae_t21n_trs_ok_p(trs, bt, cx, 0, True)))
+
+# Walks a constrained generic's constraints at binding `b` (type-parameter name to normalized type), calling `chk` with
+# each trait list and the type it constrains: each `(tp trait ...)` entry of `cns` (inline and unary `:where`
+# constraints, lowercase), then each `:where` trait constraint on one type in `wcons` with the binding substituted.
+# True when every call is.
+def xae_t21n_gcs_walk(cns, wcons, b, chk) -> bool:
     if pairp(cns):
         return (
-            xae_t21n_gen_cs_chk(tail(cns), wcons, b, cx)
+            xae_t21n_gcs_walk(tail(cns), wcons, b, chk)
             if al_truthy((
                 True
                 if (not pairp(head(cns)))
-                else xae_t21n_trs_ok_p(tail(head(cns)), al_map_get_or(b, str(head(head(cns))), None), cx, 0, True)
+                else chk(tail(head(cns)), al_map_get_or(b, str(head(head(cns))), None))
             ))
             else None
         )
@@ -2460,19 +2923,20 @@ def xae_t21n_gen_cs_chk(cns, wcons, b, cx) -> bool:
             )
     )(head(wcons))):
         return (
-            xae_t21n_gen_cs_chk(None, tail(wcons), b, cx)
-            if al_truthy(xae_t21n_trs_ok_p([al_at(head(wcons), 1)], xae_t21n_norm(xae_t15_subst_many(head(xae_t18b_strip_eff_args(al_at(head(wcons), 2))), b)), cx, 0, True))
+            xae_t21n_gcs_walk(None, tail(wcons), b, chk)
+            if al_truthy(chk([al_at(head(wcons), 1)], xae_t21n_norm(xae_t15_subst_many(head(xae_t18b_strip_eff_args(al_at(head(wcons), 2))), b))))
             else None
         )
     else:
-        return xae_t21n_gen_cs_chk(None, tail(wcons), b, cx)
+        return xae_t21n_gcs_walk(None, tail(wcons), b, chk)
 
-# Rewrites `(pack-dyn spec expr)`: a newtype operand with its own impl (or a generic newtype's parameterized impl)
-# gets the unforgeable impl-key marker, so its vtable is built from that impl instead of the base type's. An operand
-# whose parameterized impl binds a newtype (`(Box UserId)`, `(list UserId)`) instead gets the marker list
-# `(key-marker spec ...)` of the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's
-# monomorphized vtable does. An operand type that mentions a newtype is checked first as the compiler checks the
-# pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically verified instantiation.
+# Rewrites `(pack-dyn spec expr)`: an operand whose parameterized impl binds an erased head (`(Box UserId)`,
+# `(list UserId)`) or has one as its constructor (`(Id i64)`, `(? i64)`) gets the marker list `(key-marker spec ...)` of
+# the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's monomorphized vtable does;
+# any other newtype or erased-constructor operand with its own impl gets the unforgeable impl-key marker, so its vtable
+# is built from that impl instead of the base type's. An operand type that mentions an erased head is checked first as
+# the compiler checks the pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically
+# verified instantiation, and one inside a template must be entailed there (xae-t21n-chk-entailed).
 def xae_t21n_pack(e, args, env, cx):
     if (not (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None))):
         return cons(head(e), xae_t21n_exs(args, env, cx, None))
@@ -2480,6 +2944,11 @@ def xae_t21n_pack(e, args, env, cx):
         sx = xae_t21n_ex(head(tail(args)), env, cx)
         sp = xae_t18b_try_parse_dyn_spec(head(args))
         d = (None if (sp is None) else xae_t21n_ty(head(tail(args)), env, cx))
+        _ab = (
+            xae_t21n_chk_entailed(al_at(sp, 0), d, cx)
+            if ((not (sp is None)) and al_truthy(xae_t21n_abs_ment_p(d, cx)))
+            else True
+        )
         _ck = (
             (
                 xae_t21n_chk_pack(al_at(sp, 0), d, cx)
@@ -2490,15 +2959,11 @@ def xae_t21n_pack(e, args, env, cx):
             else True
         )
         k = ("" if (sp is None) else xae_t21n_pack_key(al_at(sp, 0), d, cx))
-        ss = (
-            xae_t21n_pack_specs(al_at(sp, 0), d, cx)
-            if (al_equal(k, "") and (not (sp is None)) and pairp(d))
-            else None
-        )
-        if (not al_equal(k, "")):
-            return [head(e), head(args), sx, string_to_symbol((xae_t21n_key_pfx() + k))]
-        elif pairp(ss):
+        ss = (xae_t21n_pack_specs(al_at(sp, 0), d, cx) if ((not (sp is None)) and pairp(d)) else None)
+        if pairp(ss):
             return [head(e), head(args), sx, cons(string_to_symbol((xae_t21n_key_pfx() + str(head(d)))), ss)]
+        elif (not al_equal(k, "")):
+            return [head(e), head(args), sx, string_to_symbol((xae_t21n_key_pfx() + k))]
         else:
             return [head(e), head(args), sx]
 
@@ -2520,8 +2985,9 @@ def xae_t21n_pack_key(tnm: str, d, cx) -> str:
         return ""
 
 # Specializations the vtable of a `pack-dyn` at static type `d` = `(ctor arg ...)` calls: for trait `tnm` and each of
-# its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions a newtype, one per method
-# with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps run-time resolution.
+# its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions an erased head (or whose
+# constructor is one), one per method with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps
+# its impl-key marker or run-time resolution.
 def xae_t21n_pack_specs(tnm: str, d, cx):
     if (not (symbolp(head(d)) and (not (head(d) is None)))):
         return None
@@ -2529,9 +2995,16 @@ def xae_t21n_pack_specs(tnm: str, d, cx):
         return xae_t21n_pack_tr_specs([tnm], d, cx, {}, None)
 
 # Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
-# A trait's binding `bl` emits them only when closed, mentioning no type variable of the enclosing unconstrained
-# generic, or when its impl constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a
-# specialized slot, so every one must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+# A trait's binding `bl` (xae-t21n-tg-bind, so a parameter at an `any` argument binds `any` as for a direct call)
+# emits them only when closed, mentioning no type variable of the enclosing unconstrained generic (slot 5) and none of
+# the enclosing template (slot 6) outside an erased head, or when its impl constrains no element:
+# `xae-t18b-build-thunks` skips the run-time element check of a specialized slot, so every one must name a statically
+# verified instantiation (xae-t21n-pack-cs-ok-p). A template's `(pack-dyn W x)` for an `x` of type `(? b)` therefore
+# keeps the impl-key marker, whose run-time check sees the element `b` stands for; an erased `(? (Id b))` element
+# cannot be seen and is resolved statically (entailed by the template's bounds, xae-t21n-chk-entailed). A binding that
+# mixes both, `((Id a) b)` for an `x` of type `(pair (Id a) b)`, specializes (the erased element must dispatch at
+# `(Id a)`) and adds a check marker naming the impl parameters bound to such bare template variables
+# (xae-t21n-bare-tps), whose elements the specialized slots still check at run time (xae-t21n-pack-slot-chk).
 def xae_t21n_pack_tr_specs(trs, d, cx, vis, acc):
     if (not pairp(trs)):
         return reverse(acc)
@@ -2548,18 +3021,92 @@ def xae_t21n_pack_tr_specs(trs, d, cx, vis, acc):
             else (
                 lambda ok, b:
                     (xae_t21n_binds_list(al_at(bi, 0), b, None) if al_truthy(ok) else None)
-            )(*(xae_t15_match_ty_list(al_at(bi, 1), [d], al_at(bi, 3), al_at(al_at(cx, 0), 0), {})))
+            )(*(xae_t21n_tg_bind(bi, d, cx)))
         )
         return xae_t21n_pack_tr_specs(append((None if (tr is None) else xae_t21n_sup_names(al_at(tr, 3), None)), tail(trs)), d, cx, map_put(vis, tn, True), (
-            xae_t21n_pack_m_specs(al_at(tr, 2), bi, tn, hn, bl, cx, acc)
+            (
+                lambda ms, cps:
+                    (
+                        ms
+                        if (al_eq(ms, acc) or (not pairp(cps)))
+                        else cons(string_to_symbol(xae_t21n_spec_name("c", (tn + " " + hn), cps)), ms)
+                    )
+            )(xae_t21n_pack_m_specs(al_at(tr, 2), bi, tn, hn, bl, cx, acc), (
+                    None
+                    if al_truthy(xae_t21n_cs_free_p(al_at(bi, 4)))
+                    else xae_t21n_bare_tps(al_at(bi, 0), bl, cx, None)
+                ))
             if ((not (tr is None)) and
                 (not (bl is None)) and
-                al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))) and
-                ((not al_truthy(xae_t21n_open_p(bl, al_at(cx, 5)))) or
+                (al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))) or (hn in al_at(cx, 1))) and
+                ((not (al_truthy(xae_t21n_open_p(bl, al_at(cx, 5))) or
+                        (al_truthy(xae_t21n_abs_ment_p(bl, cx)) and (not al_truthy(xae_t21n_ment_p(bl, al_at(cx, 1))))))) or
                     al_truthy(xae_t21n_cs_free_p(al_at(bi, 4)))) and
                 al_truthy(xae_t21n_pack_cs_ok_p(al_at(bi, 4), xae_t21n_zip(al_at(bi, 0), bl, {}), cx)))
             else acc
         ))
+
+# Names of the impl parameters `tps` whose binding in `bl` mentions a type variable of the enclosing template (slot 6)
+# and no erased head, so a run-time element check sees exactly the value it stands for.
+def xae_t21n_bare_tps(tps, bl, cx, acc):
+    if (not (pairp(tps) and pairp(bl))):
+        return reverse(acc)
+    else:
+        return xae_t21n_bare_tps(tail(tps), tail(bl), cx, (
+            cons(string_downcase(str(head(tps))), acc)
+            if (al_truthy(xae_t21n_abs_ment_p(head(bl), cx)) and
+                (not al_truthy(xae_t21n_ment_p(head(bl), al_at(cx, 1)))))
+            else acc
+        ))
+
+# Prefix of the check markers among a `pack-dyn` operand's specializations (kind "c", never generated as a definition).
+def xae_t21n_chk_pfx() -> str:
+    return (xae_t21n_spec_pfx() + "c:")
+
+# Run-time element check of a specialized `pack-dyn` vtable slot (called by `xae-t18b-build-thunks`): when `specs`
+# holds the check marker of trait `otr`'s parameterized impl under key `key` (xae-t21n-pack-tr-specs), the impl's
+# element constraints at the parameters it names are checked at value `v` as xae-trait-par-chk checks them, every other
+# position (an erased element, verified statically) being skipped. True when there is no such marker.
+def xae_t21n_pack_slot_chk(specs, otr: str, key: str, v, smap) -> bool:
+    if (not pairp(specs)):
+        return True
+    elif (not al_truthy(xae_str_pfx_p(str(head(specs)), xae_t21n_chk_pfx()))):
+        return xae_t21n_pack_slot_chk(tail(specs), otr, key, v, smap)
+    else:
+        pr = xae_t21n_spec_parse(str(head(specs)))
+        par = smap.get(xae_impl_par_key(otr, key))
+        if (not al_equal(al_at(pr, 1), (otr + " " + key))):
+            return xae_t21n_pack_slot_chk(tail(specs), otr, key, v, smap)
+        elif (par is None):
+            return True
+        else:
+            return xae_t21n_par_chk_at(al_at(par, 0), v, al_at(par, 1), xae_t21n_trs_only(al_at(par, 1), al_at(par, 2), al_at(pr, 2), None), otr, key, smap)
+
+# The per-position trait lists `trss` of a parameterized impl's element constraints with every position not named in
+# `ps` emptied (no check there).
+def xae_t21n_trs_only(names, trss, ps, acc):
+    if (not (pairp(names) and pairp(trss))):
+        return reverse(acc)
+    else:
+        return xae_t21n_trs_only(tail(names), tail(trss), ps, cons((head(trss) if al_truthy(xae_t21n_str_mem_p(head(names), ps)) else None), acc))
+
+# True when string `s` is an element of the list of strings `xs`.
+def xae_t21n_str_mem_p(s: str, xs) -> bool:
+    return ((True if al_equal(s, head(xs)) else xae_t21n_str_mem_p(s, tail(xs))) if pairp(xs) else None)
+
+# xae-trait-par-chk's descriptor walk of value `v` for an impl of constructor kind `kind` at positions `names` with
+# trait lists `trss`, without its supertrait pass (each supertrait's slot is checked on its own).
+def xae_t21n_par_chk_at(kind: str, v, names, trss, tr: str, key: str, smap) -> bool:
+    if al_equal(kind, "list"):
+        return xae_trait_desc_chk(v, cons(sym("list"), 0), names, trss, tr, key, smap)
+    elif (al_equal(kind, "vec") or al_equal(kind, "pvec")):
+        return xae_trait_desc_chk(v, cons(sym("vec"), 0), names, trss, tr, key, smap)
+    elif al_equal(kind, "?"):
+        return xae_trait_desc_chk(v, cons(sym("opt"), 0), names, trss, tr, key, smap)
+    elif al_equal(kind, "pair"):
+        return xae_trait_desc_chk(v, cons(sym("pair"), cons(0, 1)), names, trss, tr, key, smap)
+    else:
+        return xae_trait_user_par_chk(v, key, names, trss, tr, smap)
 
 # True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm`: the inline
 # `(tp Trait ...)` entries and the `:where` constraints, each bound type checked to any depth (newtype or not,
@@ -2675,7 +3222,8 @@ def xae_t21n_spec_parse(s: str):
         head(parse_lisp(al_sub(s, al_wrap((b + 1)), al_len(s))))
     ]
 
-# Collects into set `acc` every specialization name referenced in the work list `stk` of form trees.
+# Collects into set `acc` every specialization name referenced in the work list `stk` of form trees (check markers,
+# xae-t21n-chk-pfx, name no definition).
 def xae_t21n_scan(stk, acc):
     if (stk is None):
         return acc
@@ -2684,7 +3232,10 @@ def xae_t21n_scan(stk, acc):
         rem = tail(stk)
         if pairp(x):
             return xae_t21n_scan(cons(head(x), cons(tail(x), rem)), acc)
-        elif (symbolp(x) and (not (x is None)) and al_truthy(xae_str_pfx_p(str(x), xae_t21n_spec_pfx()))):
+        elif (symbolp(x) and
+            (not (x is None)) and
+            al_truthy(xae_str_pfx_p(str(x), xae_t21n_spec_pfx())) and
+            (not al_truthy(xae_str_pfx_p(str(x), xae_t21n_chk_pfx())))):
             return xae_t21n_scan(rem, map_put(acc, str(x), True))
         else:
             return xae_t21n_scan(rem, acc)
@@ -2724,8 +3275,11 @@ def xae_t21n_zip(tps, bl, acc):
     else:
         return xae_t21n_zip(tail(tps), tail(bl), map_put(acc, string_downcase(str(head(tps))), head(bl)))
 
-# Type-parameter and effect-parameter names of a generic header's parameter list (constraints and `:where` dropped).
-def xae_t21n_hdr_tps(xs, acc):
+# Header parameters of a `"g"` specialization at binding `bm`: the generic's type and effect parameters `xs`, each
+# inline constraint `(tp Trait ...)` kept for a parameter bound to a type that mentions no erased head (its calls
+# still dispatch at run time, so the entry check and the definition audit need it) and dropped for one bound at an
+# erased head (the specialization resolves its trait calls statically); `:where` and what follows are dropped.
+def xae_t21n_ghdr_tps(xs, bm, cx, acc):
     if (not pairp(xs)):
         return reverse(acc)
     elif (symbolp(head(xs)) and
@@ -2733,11 +3287,18 @@ def xae_t21n_hdr_tps(xs, acc):
         al_equal(string_downcase(str(head(xs))), ":where")):
         return reverse(acc)
     elif (symbolp(head(xs)) and (not (head(xs) is None))):
-        return xae_t21n_hdr_tps(tail(xs), cons(head(xs), acc))
+        return xae_t21n_ghdr_tps(tail(xs), bm, cx, cons(head(xs), acc))
     elif (pairp(head(xs)) and symbolp(head(head(xs))) and (not (head(head(xs)) is None))):
-        return xae_t21n_hdr_tps(tail(xs), cons(head(head(xs)), acc))
+        return xae_t21n_ghdr_tps(tail(xs), bm, cx, cons(
+            (
+                head(head(xs))
+                if al_truthy(xae_t21n_ment_p(al_map_get_or(bm, string_downcase(str(head(head(xs)))), None), al_at(cx, 1)))
+                else head(xs)
+            ),
+            acc
+        ))
     else:
-        return xae_t21n_hdr_tps(tail(xs), acc)
+        return xae_t21n_ghdr_tps(tail(xs), bm, cx, acc)
 
 # Splits `"<trait> <ctor> <method>"` at its spaces.
 def xae_t21n_split3(s: str):
@@ -2745,18 +3306,55 @@ def xae_t21n_split3(s: str):
     j = string_find(s, " ", al_wrap((i + 1)))
     return [al_sub(s, 0, i), al_sub(s, al_wrap((i + 1)), j), al_sub(s, al_wrap((j + 1)), al_len(s))]
 
-# Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding.
+# Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding (renamed
+# apart from the template's own type parameters, xae-t21n-uncap).
 def xae_t21n_gen(name: str, cx):
     pr = xae_t21n_spec_parse(name)
     bl = al_at(pr, 2)
     if al_equal(al_at(pr, 0), "g"):
         sig = (al_at(cx, 2)).get(al_at(pr, 1))
         f = al_at(sig, 5)
-        return xae_t21n_spec_def(string_to_symbol(name), xae_t21n_hdr_tps(tail(head(tail(f))), None), f, [al_at(cx, 0), al_at(cx, 1), al_at(cx, 2), al_at(cx, 3), xae_t21n_zip(al_at(sig, 1), bl, {}), {}])
+        return xae_t21n_spec_def(string_to_symbol(name), xae_t21n_ghdr_tps(tail(head(tail(f))), xae_t21n_zip(al_at(sig, 1), bl, {}), cx, None), f, [
+            al_at(cx, 0),
+            al_at(cx, 1),
+            al_at(cx, 2),
+            al_at(cx, 3),
+            xae_t21n_zip(al_at(sig, 1), xae_t21n_uncap(bl, xae_t21n_low_set(al_at(sig, 1), {})), {}),
+            {},
+            None
+        ])
     else:
         ps = xae_t21n_split3(al_at(pr, 1))
         bi = (al_at(cx, 3)).get((head(ps) + "|" + head(tail(ps))))
-        return xae_t21n_spec_def(string_to_symbol(name), xae_t21n_syms(al_at(bi, 0), None), xae_t21n_bdef(bi, head(ps), nth(2, ps), cx), [al_at(cx, 0), al_at(cx, 1), al_at(cx, 2), al_at(cx, 3), xae_t21n_zip(al_at(bi, 0), bl, {}), {}])
+        return xae_t21n_spec_def(string_to_symbol(name), xae_t21n_syms(al_at(bi, 0), None), xae_t21n_bdef(bi, head(ps), nth(2, ps), cx), [
+            al_at(cx, 0),
+            al_at(cx, 1),
+            al_at(cx, 2),
+            al_at(cx, 3),
+            xae_t21n_zip(al_at(bi, 0), xae_t21n_uncap(bl, xae_t21n_low_set(al_at(bi, 0), {})), {}),
+            {},
+            None
+        ])
+
+# Type binding `ty` with every symbol in set `ks` (the specialized template's own type parameters) renamed apart as
+# `__xae_b_tv:<name>`. Such a symbol is a type variable of the template whose body asked for the specialization (the
+# binding is open over it), and the body's environment holds its types already substituted (xae-t21n-decl-ty) while
+# xae-t21n-ty substitutes again: `a` bound to `(? a)` would grow `(? (? a))` without end. The renamed variable stays
+# an unknown type, left to run-time dispatch as before.
+def xae_t21n_uncap(ty, ks):
+    if (symbolp(ty) and (not (ty is None)) and (string_downcase(str(ty)) in ks)):
+        return string_to_symbol(("__xae_b_tv:" + string_downcase(str(ty))))
+    elif pairp(ty):
+        return cons(xae_t21n_uncap(head(ty), ks), xae_t21n_uncap(tail(ty), ks))
+    else:
+        return ty
+
+# Set of the lowercase names of `xs` (symbols or strings).
+def xae_t21n_low_set(xs, acc):
+    if (not pairp(xs)):
+        return acc
+    else:
+        return xae_t21n_low_set(tail(xs), map_put(acc, string_downcase(str(head(xs))), True))
 
 # Symbols of a list of names.
 def xae_t21n_syms(xs, acc):
@@ -2832,7 +3430,7 @@ def xae_t21n_dflt_ms(ds, tnm: str, tp: str, tg, items, cx, acc):
                                     )((tail(tail_2) if (pairp(tail_2) and al_truthy(xae_trait_cap_form_p(head(tail_2)))) else tail_2))
                             )((tail(tail(after)) if (pairp(after) and pairp(tail(after))) else None))
                     )(tail(tail(tail(d))))
-            )([al_at(cx, 0), al_at(cx, 1), al_at(cx, 2), al_at(cx, 3), map_put({}, tp, tg), {}])
+            )([al_at(cx, 0), al_at(cx, 1), al_at(cx, 2), al_at(cx, 3), map_put({}, tp, tg), {}, None])
         ))
 
 # Default method clause an impl inherits: `xae-trait-default-form`, with the body pre-stamped by T21A.6 when the impl

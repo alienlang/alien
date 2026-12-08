@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 230 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 229 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -521,7 +521,6 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] bool xae_t15_list_has_uniq_p(auto xs);
 [[nodiscard]] AlVal xae_t15_find_assoc(auto assocs, std::string nm);
 [[nodiscard]] AlVal xae_t15_chk_all_assocs_bound(auto assocs, auto bmap, std::string tname, std::string key);
-[[nodiscard]] std::tuple<AlVal, AlVal> xae_t15_par_ctor(std::string ctor, auto smap);
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_t15_parse_ctor_vars(auto args, auto tpset, std::string tname, auto seen, auto acc);
 [[nodiscard]] bool xae_t15_chk_overlap_loop(auto entries, auto pats, std::string key, std::string tname);
 [[nodiscard]] AlVal xae_t15_subst_many_list(auto xs, auto submap, auto acc);
@@ -2351,7 +2350,7 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
     if (xae_t15_record_head_p(ctor)) {
       return xae_raise("Impl error: a structural record type cannot be an impl target; wrap it in a struct");
     } else {
-      const auto [kind, arity] = xae_t15_par_ctor(ctor, smap);
+      const auto [kind, arity] = xae_impl_par_ctor(ctor, smap);
       if (al_equal(kind, "")) {
         return xae_raise(al_cat("Impl error: invalid target type ", xae_format_sexp(p), " for trait ", tname));
       } else if (!(xae_proper_list_len_loop(al_tail(p), int64_t{0}) == arity)) {
@@ -2363,16 +2362,6 @@ inline AlVal al_parse_lisp(const std::string&) { return {}; }
     }
   } else {
     return xae_raise(al_cat("Impl error: invalid target type ", xae_format_sexp(p), " for trait ", tname));
-  }
-}
-
-/// Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT).
-// local
-[[nodiscard]] std::tuple<AlVal, AlVal> xae_t15_par_ctor(std::string ctor, auto smap) {
-  if (al_equal(ctor, "pvec") || al_equal(ctor, "?")) {
-    return std::make_tuple(ctor, int64_t{1});
-  } else {
-    return xae_impl_par_ctor(ctor, smap);
   }
 }
 

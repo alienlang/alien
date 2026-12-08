@@ -2499,10 +2499,11 @@ function xaeT18bZeroList(k, acc) {
  * Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
  * a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
  * whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
- * generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
- * after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
- * binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
- * (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+ * generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+ * the positions bound to bare template variables): the static pass emits the specialization list only after checking
+ * every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+ * an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+ * base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
  */
 // local
 /** @param {string} tname @param {string} okey */
@@ -2519,7 +2520,11 @@ function xaeT18bBuildThunks(slots, tname, selfVal, smap, genv, okey, ospecs, acc
     if ((rkey === null)) {
       return xaeRaise(("Type error: type " + xaeTraitValTyname(selfVal, smap) + " does not implement trait " + otr));
     } else {
-      const _pc = ((sfn === null) ? xaeTraitParChk(otr, rkey, selfVal, smap) : true);
+      const _pc = (
+        (sfn === null)
+          ? xaeTraitParChk(otr, rkey, selfVal, smap)
+          : xaeT21nPackSlotChk(ospecs, otr, rkey, selfVal, smap)
+      );
       const callee = ((sfn === null) ? xaeImplFnSym(otr, rkey, mnm) : sfn);
       const fn = (xaeGenvBindings(genv).get(callee) ?? null);
       if ((!al_truthy(functionp(fn)))) {

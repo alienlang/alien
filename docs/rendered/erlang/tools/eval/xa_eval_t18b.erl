@@ -2688,10 +2688,11 @@ xae_t18b_zero_list(K, Acc) ->
 %% Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
 %% a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
 %% whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
-%% generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
-%% after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
-%% binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
-%% (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+%% generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+%% the positions bound to bare template variables): the static pass emits the specialization list only after checking
+%% every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+%% an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+%% base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 % local
 % -spec xae_t18b_build_thunks(any(), string(), any(), any(), any(), string(), any(), any()) -> any().
 xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap, Genv, Okey, Ospecs, Acc) ->
@@ -2715,7 +2716,7 @@ xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap, Genv, Okey, Ospecs, Acc) ->
                 false ->
                     _Pc = case (Sfn =:= nil orelse Sfn =:= []) of
                         true -> xae_trait_par_chk(Otr, Rkey, SelfVal, Smap);
-                        false -> true
+                        false -> xae_t21n_pack_slot_chk(Ospecs, Otr, Rkey, SelfVal, Smap)
                     end,
                     Callee = case (Sfn =:= nil orelse Sfn =:= []) of
                         true -> xae_impl_fn_sym(Otr, Rkey, Mnm);

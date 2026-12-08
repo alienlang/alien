@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 258 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 259 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -429,13 +429,16 @@ function xaTrTyIdent(ty) {
  * z-encoded name may not, so two types of different nesting could in principle share a component;
  * `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
  * which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
- * and the empty closed record `(record)` reads `record`. nil for a non-type shape.
+ * and the empty closed record `(record)` reads `record`. An argument no component spells gets one anyway
+ * (`xa-tr-ty-arg-comp`), so `(list (fn (i64) i64))` reads `list_fn_z28i64z29_i64`. Every `(struct X)` reference is
+ * read as `X` first, as `xa-tr-ty-key` reads it, so an alias-expanded `(fn ((struct Pt) i64) i64)` and the written
+ * `(fn (Pt i64) i64)` share one component. nil for a non-type shape.
  */
 function xaTrTyComp(ty) {
-  return xaTrTyComp1(xaTrRecCanon(ty));
+  return xaTrTyComp1(xaTrUnstruct(xaTrRecCanon(ty), null));
 }
 
-/** Worker of `xa-tr-ty-comp` over an already canonical type expression. */
+/** Worker of `xa-tr-ty-comp` over an already canonical type expression with no `(struct X)` reference. */
 function xaTrTyComp1(ty) {
   const nm = xaTrTyname(ty);
   if ((!(nm === null))) {
@@ -453,18 +456,37 @@ function xaTrTyComp1(ty) {
   }
 }
 
-/** Appends one `_<component>` per type argument of a constructor application, nil when any argument has none. */
+/** Appends one `_<component>` per type argument of a constructor application (`xa-tr-ty-arg-comp`). */
 function xaTrTyCompArgs(xs, acc) {
   if ((xs === null)) {
     return acc;
   } else if (((pairp(xs) === null) || (acc === null))) {
     return null;
   } else {
-    return xaTrTyCompArgs(tail(xs), xaTrTyCompJoin(acc, xaTrTyComp1(head(xs))));
+    return xaTrTyCompArgs(tail(xs), xaTrTyCompJoin(acc, xaTrTyArgComp(head(xs))));
   }
 }
 
-/** Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument. */
+/**
+ * Component of one constructor argument: its own (`xa-tr-ty-comp-1`), else the z-encoding of its printed form (`()`
+ * for nil) for a shape no component spells, such as a `fn` type's parameter list `(i64)`, `()` or
+ * `((list i64) str)`, a pure `()` effect set or a literal vector length. Printing is injective under the One Reader
+ * rule and the encoding holds no `_`, so no two such arguments share a component; a printed form can still meet a type
+ * name (`(i64)` and a struct named `|(i64)|`) or a `_` join, which the owner-key checks above and in
+ * `xa-trdyn-thunk` reject.
+ */
+function xaTrTyArgComp(x) {
+  const c = xaTrTyComp1(x);
+  if ((!(c === null))) {
+    return c;
+  } else if ((x === null)) {
+    return xaTrZenc("()");
+  } else {
+    return xaTrZenc(formatSexp(x));
+  }
+}
+
+/** Joins one more mangled component onto a constructor's; a nil component (none since `xa-tr-ty-arg-comp`) propagates. */
 function xaTrTyCompJoin(acc, c) {
   if ((c === null)) {
     return null;
