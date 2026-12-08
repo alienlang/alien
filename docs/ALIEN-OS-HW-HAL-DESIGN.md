@@ -980,15 +980,19 @@ Round-18 LOW findings stay in the review record.
   (DevOk (value DevValue) (diag i64)) (DevErrClean (token str) (diag i64))
   (DevErrReset (token str) (diag i64)) (DevErrIndeterminate (token str) (diag i64)))
 
-;; BusOp (Section 3.3): win 0..5; off 0..2^52 - 1 aligned to width; width 1, 2, 4, 8 bytes; tag 0..65535;
-;; lo, hi the 32-bit halves of a raw value (hi = 0 below width 8); Fence kind 1 store-release, 2 load-acquire,
-;; 3 full; WaitEvent kind 1 IRQ, 2 COMPLETION, 3 POLL with a relative budget of 1..2^32 - 1 us; DelayUs
-;; 1..1,000,000 us; DmaSync iova + len <= 2^52 - 1, len >= 1, dir 1 TO-DEVICE, 2 FROM-DEVICE, 3 BIDIR.
+;; BusOp (Section 3.3): win 0..5 (a register window the adapter mapped; on x86-64 a window may be a port-I/O
+;; window, such as 0xCF9 or PM1 control, run by the PIO leaves); off 0..2^52 - 1 aligned to width; width 1, 2, 4,
+;; 8 bytes; tag 0..65535; lo, hi the 32-bit halves of a raw value (hi = 0 below width 8); Fence kind 1
+;; store-release, 2 load-acquire, 3 full; WaitEvent kind 1 IRQ, 2 COMPLETION, 3 POLL with a relative budget of
+;; 1..2^32 - 1 us; DelayUs 1..1,000,000 us; DmaSync iova + len <= 2^52 - 1, len >= 1, dir 1 TO-DEVICE,
+;; 2 FROM-DEVICE, 3 BIDIR; FwCall one SMCCC call (PSCI SYSTEM_RESET, SYSTEM_OFF, CPU_ON) through conduit 1 HVC
+;; or 2 SMC, fid 0..2^32 - 1, arguments 0..2^52 - 1, its x0 result returned as EvRead of tag.
 (data BusOp
   (MmioRd (win i64) (off i64) (width i64) (tag i64))
   (MmioWr (win i64) (off i64) (width i64) (lo i64) (hi i64))
   (Fence (kind i64)) (WaitEvent (kind i64) (deadline-us i64)) (DelayUs (us i64))
-  (DmaSync (iova i64) (len i64) (dir i64)))
+  (DmaSync (iova i64) (len i64) (dir i64))
+  (FwCall (conduit i64) (fid i64) (x1 i64) (x2 i64) (x3 i64) (tag i64)))
 
 ;; DevEvent: start, read result (tag, lo, hi), interrupt (vector 0..2047), expired wait of kind 1..3,
 ;; completion (id 0..2^52 - 1, status 0..2^32 - 1), fault seen by the adapter (cause 1 quarantine latch,
@@ -1020,7 +1024,8 @@ Round-18 LOW findings stay in the review record.
 (struct SensorOps                  ;; Section 5.6
   (sensor-id i64) (kind i64) (led-class i64) (flags i64)
   (power-on-begin (fn (i64 i64) DrvState)) (power-off-begin (fn (i64) DrvState))
-  (capture-begin (fn (i64) DrvState)) (led-readback-begin (fn () DrvState)) (step (fn (DrvState DevEvent) DrvStep)))
+  (capture-begin (fn (i64) DrvState)) (led-set-begin (fn (i64) DrvState)) (led-readback-begin (fn () DrvState))
+  (step (fn (DrvState DevEvent) DrvStep)))
 
 ;; LinkBackend (Sections 7.8, 13.1): the networking design's static frame-driver module, not a record.
 ;; rx-prefix 0, rx-span 1,514; quals bit 1 pre-DMA oversize drop, 2 completion after emission, 4 certified
@@ -1029,7 +1034,14 @@ Round-18 LOW findings stay in the review record.
 ```
 
 - **Record encodings**: `FlashChip.media` `1` SPI-NOR, `2` SPI-NAND; `part-flags` bits `1` `reprog_ok`, `2` `erase_no_rev`, `4` `erase_monotone`, `8` `unlimited_partial_program`; a NOR part above 16 MiB needs `addr-bytes = 4` and declared 4-byte opcodes. `ClockSource.kind` `1` TSC, `2` ARM-GENERIC, `3` HPET, `4` ACPI-PM, `5` HOST-MONO, `6` RTC, `7` HOST-WALL, with `quality-cap` `0` for monotonic sources and `1` (`2` only for `HOST-WALL`) for wall sources. `WatchdogOps.kind` `1` SBSA, `2` SP805, `3` BCM2835-PM, `4` I6300ESB, `5` HOST-WORKER, timeouts inside `1,000..600,000` ms. `PlatformOps.arch` `1` x86-64, `2` aarch64, `3` wasm32; `reset-methods` bits `1` PSCI, `2` FADT `RESET_REG`, `4` `0xCF9`, `8` triple fault, `16` VMM port; `off-methods` bits `1` PSCI, `2` `SLEEP_CONTROL_REG`, `4` PM1 control, `8` VMM port (ACPI power-off needs `slp-typa`). `SensorOps` follows `SensorSpec` (`kind`, `led-class`, `flags`).
-- **Core registry** (`lib/os_hal_core.aln`): isolation-group states `0 DETACHED`, `1 RUNNING`, `2 DRAINING`, `3 QUARANTINING`, `4 FENCED` (teardown complete behind a qualified barrier; only respawn leaves it), `5 DEAD` (no barrier or a timeout: frames stay pinned until platform reset); one fence owner per group; quarantine causes `1` IOMMU fault, `2` device fatal, `3` watchdog miss, `4` interrupt storm, `5` ring invariant, `6` planned (only through the planned fence), `7` BAR moved, `8` unmatched completion. Deriving a child slot is admitted by Root 6 against the live parent. Installation authorizes with Roots 1 and 2 plus Root 3 (MMIO), Root 4 (vector) or Root 5 (IOVA, with `dev-dma-freeze(dom, gen)` marking that generation's caller-private frames frozen), and for a kind 3 alias the kernel NIC slot and the live driver generation; a non-kernel domain drives at most one group (`V4c`), and retired vectors are never rebound; refusals use `ERR_ARG`, `ERR_STATE`, `ERR_DEV_FAULT`, `ERR_REVOKED`, `ERR_STALE`, `ERR_PRINCIPAL`, `ERR_RIGHTS`, `ERR_KIND`, `ERR_RO` and `ERR_LIMIT`. Frames of a swept slot are released only after every CPU-alias shootdown of the slot and the group's qualified IOMMU barrier, in either order.
+- **Core registry** (`lib/os_hal_core.aln`):
+  - Isolation-group states `0 DETACHED`, `1 RUNNING`, `2 DRAINING`, `3 QUARANTINING`, `4 FENCED` (teardown complete behind a qualified barrier; only respawn leaves it), `5 DEAD` (no barrier or a timeout: frames stay pinned until platform reset); one fence owner per group; quarantine causes `1` IOMMU fault, `2` device fatal, `3` watchdog miss, `4` interrupt storm, `5` ring invariant, `6` planned (only through the planned fence), `7` BAR moved, `8` unmatched completion.
+  - Teardown runs in acknowledged phases (Sections 5.4, 7.7): a fault fence stops the driver and requests the interrupt clear (`PH-IRQ`); a planned fence first unmaps the driver's MMIO with a TLB shootdown, stops it and issues the configuration readback (`PH-READBACK`), runs the normal class shutdown only after a qualified readback (`PH-SHUTDOWN`), and takes the forced path otherwise. `cleared` and the single deferred EOI are published only when the worker acknowledges the completed remapping clear and handler drain, which then sweeps, clears bus mastering and aborts the context (`PH-SWEPT`). Respawn keeps the group `FENCED` and non-admitting (`PH-ENABLING`) until the fresh context of the new attachment generation is acknowledged.
+  - Reservations are registry tickets bound to the attachment generation: the transducer driver and the completion both name the ticket, so draining runs only admitted work and an old attachment's completion is `ERR_STALE`. The power latch holds the live request ticket for the rest of the boot; drain and the planned fence name it.
+  - `V4c`: a non-kernel slot is held by the live generation of the domain driving its device's attached group, and the kernel NIC DMA authority is never derived. Deriving a child slot is admitted by Root 6 against the live parent. Installation authorizes with Roots 1 and 2 plus Root 3 (MMIO), Root 4 (vector) or Root 5 (IOVA, with `dev-dma-freeze(dom, gen)` marking that generation's caller-private frames frozen); a kind 3 alias needs the kernel's durable NIC DMA slot with `MAP`, the live driver generation and an installed ring mapping of the same slot epoch and length. Each bound vector gets a fresh physical vector of the designated CPU's 16 lowest-class vectors; a device vector is bound at most once, and a retired physical vector is never reassigned before platform reset (`ERR_LIMIT` once the budget is spent). Refusals use `ERR_ARG`, `ERR_STATE`, `ERR_DEV_FAULT`, `ERR_REVOKED`, `ERR_STALE`, `ERR_PRINCIPAL`, `ERR_RIGHTS`, `ERR_KIND`, `ERR_RO` and `ERR_LIMIT`.
+  - Every sweep that clears IOVAs issues one IOTLB invalidation ticket; a completion releases only retirements of its group whose ticket it covers, and their IOVA ranges stay reserved until then (forever when unqualified). Frames of a swept slot are released only after every CPU-alias shootdown of the slot, the covering qualified barrier and, for frames a teardown swept, the successful teardown, in any order.
+  - `hal-trap-reply` builds the successful `os-trap` reply of a transition, so burns, latches and a losing detector's cause survive a `DevErrIndeterminate`.
+- **Manifests** (`tests/run_os_hal_modularity_test.aln`): each row carries its roots, system modules, deny list, artifacts (the `T3-Wasm` host bridge), linked-symbol rules (`-` forbids a symbol pattern inside allowed modules too, such as raw-flash program and erase or the Stage-1-only operations; `+` requires one) and targets. Exact board rows select within `T0` and `T1` (x86-64 or AArch64 with PSCI, SPI-NOR or SPI-NAND, DTB and GICv3) and deny the alternatives; implementation status lives in a separate pending table, so a missing module that is not pending, or a pending one that exists, fails. `build_hal.aln` audits both the native and the `wasm32-web` probe artifacts and reports their sizes as synthetic import probes.
 
 ## Appendix B: Canonical Wire Layouts
 
