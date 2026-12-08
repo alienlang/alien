@@ -497,6 +497,43 @@ def test_zero_copy_eager_pool_and_slice_scatter() -> None:
     f_out.add_(5.0)
     assert torch.equal(f_src, torch.ones(8, device=dev, dtype=torch.float32))
 
+    # 8. Broadcasted / rank-mismatched slice_scatter rejected by AlienOperatorSupport (no OOB GPU read)
+    def fn_bcast_sscat(base: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        return torch.ops.aten.slice_scatter.default(base, src, 1, 0, 3, 1)
+
+    c_bcast_sscat = torch.compile(fn_bcast_sscat, backend="alien", options={"enable_cgraph": False})
+    bc_base = torch.arange(24, device=dev, dtype=torch.float32).reshape(4, 6)
+    bc_src = torch.tensor([[10.0, 20.0, 30.0]], device=dev, dtype=torch.float32)
+    bcast_raised = False
+    try:
+        c_bcast_sscat(bc_base, bc_src)
+    except RuntimeError:
+        bcast_raised = True
+    assert bcast_raised, "broadcasted slice_scatter must fail cleanly via eager fallback without OOB GPU read"
+
+    # 9. Direct eager output aliasing a resident REF_HANDLE (h:) falls back to temp + D2D copy across 2-op plan
+    h_a_buf = torch.randn(32, 32, device=dev, dtype=torch.float32)
+    h_b_buf = torch.randn(32, 32, device=dev, dtype=torch.float32)
+    h_out2_buf = torch.empty(32, 32, device=dev, dtype=torch.float32)
+    ref_op0 = h_b_buf + h_b_buf
+    ref_op1 = ref_op0 + h_a_buf
+    h_a = sess.wrap_cuda(h_a_buf)
+    # op0 writes output 0 (aliased to h:A); op1 reads h:A after op0. Direct-output on op0 would clobber h:A!
+    h_plan = sess.compile_plan(f"INPUTS 1;OUTPUTS 2 0 1;NOPS 2;EW_BINARY add p:0 p:0;EW_BINARY add r:0 h:{h_a}")
+    try:
+        h_in = (RtDlPtrArg * 1)()
+        h_in[0] = RtDlPtrArg(h_b_buf.data_ptr(), h_b_buf.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0)
+        h_out = (RtDlPtrArg * 2)()
+        h_out[0] = RtDlPtrArg(h_a_buf.data_ptr(), h_a_buf.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0)
+        h_out[1] = RtDlPtrArg(h_out2_buf.data_ptr(), h_out2_buf.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0)
+        sess.run_plan_ptrs(h_plan, torch._C._cuda_getCurrentRawStream(0), h_in, 1, h_out, 2, RT_DLPACK_RUN_NO_CGRAPH)
+        torch.cuda.synchronize()
+        assert (h_a_buf - ref_op0).abs().max().item() < 1e-5
+        assert (h_out2_buf - ref_op1).abs().max().item() < 1e-5
+    finally:
+        sess.free_plan(h_plan)
+        sess.free_handle(h_a)
+
     print("[PASS] test_zero_copy_eager_pool_and_slice_scatter")
 
 

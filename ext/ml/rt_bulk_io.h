@@ -2402,7 +2402,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     /* Committed to the direct zero-copy path. Stamp input use epochs to match handle_plan_run. */
     uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
     for (uint64_t i = 0; i < ni; ++i) in_slots[i]->last_use_epoch = ep;
-    if (pl->cg_async_pending && pl->cg_async_stream != st->cu.stream && !rt_plan_async_join(st, pl)) {
+    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, st->cu.stream)) {
         rt_bulk_fused_fail(st, fd, id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
         return true;
     }
@@ -2420,7 +2420,11 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     bool d2h_q = false;
     CUresult drc = launched ? rt_bulk_dma_d2h_ptrs(st, &ob, src_ptrs, dst, st->cu.stream, &d2h_q) : CUDA_SUCCESS;
     if (launched && drc == CUDA_SUCCESS && rt_cuda_sync(st) == CUDA_SUCCESS) {
-        if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) pl->cg_async_pending = false;
+        if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) {
+            pl->cg_async_pending = false;
+            pl->cg_async_stream = NULL;
+            pl->cg_async_ev_recorded = false;
+        }
         pl->cg_replays++;
         rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
         rt_bulk_fused_reply(fd, id, &ob);
