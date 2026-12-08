@@ -294,7 +294,8 @@
       (431 "HTTP/1.1 431 Request Header Fields Too Large\r\n")
       (500 "HTTP/1.1 500 Internal Server Error\r\n")
       (503 "HTTP/1.1 503 Service Unavailable\r\n")
-      (else (cat "HTTP/1.1 " (str code) " " (status-reason code) "\r\n"))))
+      (else (let ((c (if (and (fx>= code 100) (fx<= code 999)) code 200)))
+              (cat "HTTP/1.1 " (str c) " " (status-reason c) "\r\n")))))
 
   ;; ---------------------------------------------------------------------------
   ;; HTTP/1.1 Header & Framing Parser
