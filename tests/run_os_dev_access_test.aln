@@ -7,18 +7,30 @@
 ;;;      exhaustive small-domain checks (Roots 9, 8, 26, 25 and 24).
 ;;;   2. Root 1 (os-dev-chain-alive) parity with AlienFS os-acc-chain-alive (lib/os_access.aln) over an
 ;;;      exhaustive small domain.
-;;;   3. With `lean` (failing closed under `--require-lean`): the exact Lean 4.36.0 version token, then
+;;;   3. Profiles and certificate: both demo profiles pass the row-level validators V1..V12 and one targeted
+;;;      mutation per rule group fails closed; aosh1_demo_t3hw (1,222 B) and aosh1_demo_t1enc (486 B) match the
+;;;      Appendix C.1 digests; the demo key and media IDs are their stated sha256 derivations; the emitted
+;;;      bench/verify/os/AlienOsDevCert.lean is byte-fresh.
+;;;   4. DevOutcome ABI (lib/os_dev.aln): the os_sys registry entries, the Root 23 projection table, the
+;;;      command-free rule, payload validation, and the trusted adapter through os-trap (a malformed payload
+;;;      keeps kst' as DevErrIndeterminate; a burned slot and a quarantine latch persist).
+;;;   5. With `lean` (failing closed under `--require-lean`): the exact Lean 4.36.0 version token, then
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` on every HW-HAL module (0-drift re-extraction,
 ;;;      parsed required theorem inventory, strict local-only imports, 100% #print axioms), then negative
 ;;;      mutations: extraction drift, a deleted headline theorem, a forbidden Std import, incompatible CLI
 ;;;      flags, and three semantic root mutations (an unremapped untrusted MSI, a unit certified below
 ;;;      cert_from, a time downgrade) that must each break their theorem, and a weakened H5 that must break
-;;;      its statement-type obligation.
+;;;      its statement-type obligation, and a certificate row mutation that must break its manifest theorem.
 
 (import str :as s)
 (import sh :as sh)
 (import os_dev_access :as d)
 (import os_access :as acc)
+(import result :as res)
+(import os_dev_profiles :as prof)
+(import os_dev_cert :as cert)
+(import os_sys :as sys)
+(import os_dev :as od)
 
 
 (def- MAXV () -> i64 4503599627370495)
@@ -521,6 +533,166 @@
     (print (cat "PARITY chain cases=" (str (at r 1)) " violations=" (str (at r 0))))
     (at r 0)))
 
+;; 4. Profiles, validator, AOSH1 vectors and certificate freshness (Section 4.6, Appendix C.1).
+(def- aosp1-t3 () -> (map i64 bool) (put (put (put (put (put (put (map) 3 nil) 5 nil) 6 nil) 14 nil) 40 t) 41 t))
+(def- aosp1-t1 () -> (map i64 bool) (put (map) 6 nil))
+
+;; A copy of p with one row list replaced.
+(def- with-grants ((p prof/HalProfile) (gs (list prof/DevGrantSpec))) -> prof/HalProfile
+  (prof/make-halprofile gs (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+(def- with-brokers ((p prof/HalProfile) (bs (list prof/BrokerGrantSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) bs (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+(def- with-rngs ((p prof/HalProfile) (rs (list prof/EntropySourceSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) rs
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+(def- with-wdts ((p prof/HalProfile) (ws (list prof/WdtClientSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        ws (prof/halprofile-parts p) (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+(def- with-parts ((p prof/HalProfile) (xs (list prof/StorePartSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) xs (prof/halprofile-consts p) (prof/halprofile-sensors p)))
+(def- with-consts ((p prof/HalProfile) (cs (list prof/PlatConstSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) cs (prof/halprofile-sensors p)))
+(def- with-sensors ((p prof/HalProfile) (xs (list prof/SensorSpec))) -> prof/HalProfile
+  (prof/make-halprofile (prof/halprofile-grants p) (prof/halprofile-brokers p) (prof/halprofile-times p) (prof/halprofile-rngs p)
+                        (prof/halprofile-wdts p) (prof/halprofile-parts p) (prof/halprofile-consts p) xs))
+
+;; A T3 MMIO grant for dom 40 with the given grant-id, flags and BDF selector.
+(def- g40 ((gid i64) (fl i64) (mb i64)) -> prof/DevGrantSpec
+  (prof/make-devgrantspec 40 gid t 0 1 0 "" 67586 mb 3 0 0 8192 0 0 0 fl))
+
+;; True iff validation of p fails closed with an ERR_ARG naming rule tag.
+(def- rejects-p ((p prof/HalProfile) (m (map i64 bool)) (present bool) (tag str)) -> bool
+  (let ((r (prof/os-dev-prof-validate p m present)))
+    (and (res/err-p r) (s/starts-with (res/err-err r) (cat "ERR_ARG: " tag " ")))))
+
+;; Every rule group rejects one targeted mutation of a demo profile.
+(def- test-validator-negatives () -> bool !io
+  (let* ((t3 (prof/os-dev-prof-demo-t3hw)) (t1 (prof/os-dev-prof-demo-t1enc)) (m3 (aosp1-t3)) (m1 (aosp1-t1))
+         (gs (prof/halprofile-grants t3)) (ok t)
+         (ok (chk (rejects-p (with-grants t3 (cons (car (cdr gs)) (cons (car gs) (cdr (cdr gs))))) m3 t "V1") "V1 unsorted grants" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (prof/make-devgrantspec 15 1 t 0 1 0 "" 67586 4294967328 3 0 0 8192 0 0 0 14) gs)) m3 t "V2")
+                  "V2 refused registry ID 15" ok))
+         (ok (chk (rejects-p t3 m3 nil "V2") "V2 rows beyond kernel and os_init without AOSP1" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (g40 1 2 4294967328) (cdr gs))) m3 t "V3") "V3 untrusted grant without UNTRUSTED|NO-ATS" ok))
+         (ok (chk (rejects-p (with-consts t3 (list (prof/make-platconstspec 1 1796601600000))) m3 t "V3")
+                  "V3 DMA grant without DMA_RESET_QUALIFIED" ok))
+         (ok (chk (rejects-p (with-brokers t3 (append (prof/halprofile-brokers t3) (list (prof/make-brokergrantspec 40 2 1 4 65536)))) m3 t "V4")
+                  "V4 driver-role domain with an RNG broker grant" ok))
+         (ok (chk (rejects-p (with-brokers t1 (list (prof/make-brokergrantspec 2 4 3 1 0) (prof/make-brokergrantspec 6 1 7 1 0)
+                                                   (prof/make-brokergrantspec 6 2 1 0 65536))) m1 t "V5")
+                  "V5 time SET to an app domain" ok))
+         (ok (chk (rejects-p (with-rngs t1 (list (prof/make-entropysourcespec 1 4 1 2000 11 177 512) (prof/make-entropysourcespec 2 6 2 0 0 0 0))) m1 t "V6")
+                  "V6 raw TRNG with the SP 800-90B APT cutoff while RNG_APT_STANDARD = 0" ok))
+         (ok (chk (rejects-p (with-parts t3 (list (prof/make-storepartspec 1 40 1 1 (prof/os-dev-prof-demo-media-nvme) 1049088 268435456 4096 512 512 3 1 0 0 0 0))) m3 t "V7")
+                  "V7 misaligned partition" ok))
+         (ok (chk (rejects-p (with-consts t3 (append (prof/halprofile-consts t3) (list (prof/make-platconstspec 17 0)))) m3 t "V8")
+                  "V8 unknown constant key" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (g40 1 14 32) (cdr gs))) m3 t "V9") "V9 PCI grant without the BDF present bit" ok))
+         (ok (chk (rejects-p (with-grants t3 (cons (g40 1 15 4294967328) (cdr gs))) m3 t "V10") "V10 ONESHOT on a boot grant" ok))
+         (ok (chk (rejects-p (with-wdts t3 (list (car (prof/halprofile-wdts t3)))) m3 t "V11") "V11 driver-role domain without its watchdog row" ok))
+         (ok (chk (rejects-p (with-sensors t3 (list (prof/make-sensorspec 1 6 1 1 1 0))) m3 t "V12") "V12 sensor outside the media domain" ok))
+         (ok (chk (res/ok-p (prof/os-dev-prof-validate
+                              (with-consts (with-rngs t1 (list (prof/make-entropysourcespec 1 4 1 2000 11 177 512) (prof/make-entropysourcespec 2 6 2 0 0 0 0)))
+                                           (append (prof/halprofile-consts t1) (list (prof/make-platconstspec 15 1))))
+                              m1 t))
+                  "V6 RNG_APT_STANDARD = 1 admits the SP 800-90B cutoff 177" ok)))
+    ok))
+
+;; Demo digests, wire lengths, demo constants, cutoff table and byte-exact certificate freshness.
+(def- test-profiles-and-cert ((root str)) -> bool (!io !fs)
+  (let* ((t3 (prof/os-dev-prof-demo-t3hw)) (t1 (prof/os-dev-prof-demo-t1enc))
+         (b3 (cert/os-dev-cert-aosh1-bytes t3 (aosp1-t3) t)) (b1 (cert/os-dev-cert-aosh1-bytes t1 (aosp1-t1) t))
+         (h3 (cert/os-dev-cert-aosh1-hex t3 (aosp1-t3) t)) (h1 (cert/os-dev-cert-aosh1-hex t1 (aosp1-t1) t))
+         (ok t)
+         (ok (chk (and (res/ok-p b3) (fx= (len (res/ok-val b3)) 1222)
+                       (equal (res/ok-val h3) "763f8c3ec6ea57796c3d411e390c5e76771a85d34e529b4ba90fead7778ddef4"))
+                  "aosh1_demo_t3hw: 1,222 B and the Appendix C.1 digest" ok))
+         (ok (chk (and (res/ok-p b1) (fx= (len (res/ok-val b1)) 486)
+                       (equal (res/ok-val h1) "812f116f04ee48e5352a0d4034c87a3b99329526015591064540b8f4b653cf72"))
+                  "aosh1_demo_t1enc: 486 B and the Appendix C.1 digest" ok))
+         (ok (chk (and (equal (prof/os-dev-prof-demo-key) (sha256 "AOSH1-DEMO-ROUGHTIME-KEY-V1"))
+                       (equal (prof/os-dev-prof-demo-media-nvme) (sub (sha256 "AOSH1-DEMO-NVME-NGUID-V1") 0 16))
+                       (equal (prof/os-dev-prof-demo-media-nor) (sub (sha256 "AOSH1-DEMO-SPINOR-UID-V1") 0 16)))
+                  "demo key K, M_nvme and M_nor are the stated sha256 derivations" ok))
+         (ok (chk (and (fx= (prof/os-dev-prof-rct-cutoff 2000) 11) (fx= (prof/os-dev-prof-apt-cutoff 2000 nil) 178)
+                       (fx= (prof/os-dev-prof-apt-cutoff 2000 t) 177) (fx= (prof/os-dev-prof-apt-cutoff 2500 nil) -1)
+                       (fx= (prof/os-dev-prof-rct-cutoff 1000) 21) (fx= (prof/os-dev-prof-apt-cutoff 1000 nil) 590))
+                  "SP 800-90B cutoff table (H = 2: RCT 11, APT 178 / standard 177; fractional credit refused)" ok))
+         (emitted (cert/os-dev-cert-emit-lean t3 (res/ok-val h3) t1 (res/ok-val h1)))
+         (checked (read-file (sh/path-join root "bench/verify/os/AlienOsDevCert.lean")))
+         (ok (chk (equal emitted checked) "AlienOsDevCert.lean matches live os-dev-cert-emit-lean byte-for-byte" ok)))
+    (and ok (test-validator-negatives))))
+
+;; 5. DevOutcome ABI, Root 23 projection, the trusted adapter and broker encodings (lib/os_dev.aln, Section 4.2).
+;; A stub driver: dev_mmio_map succeeds, dev_dma_map returns a malformed payload after a state change,
+;; dev_dma_unmap fails pre-validation, dev_reset reports DevErrIndeterminate after burning and latching.
+(def- stub-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+  (cond ((equal op "dev_mmio_map") (vec (cat kst "+mapped") t (vec 0 "" "map#1" 0)))
+        ((equal op "dev_dma_map") (vec (cat kst "+burned") t (vec 9 "bogus")))
+        ((equal op "dev_dma_unmap") (sys/os-fail kst "ERR_RIGHTS" "slot lacks MAP"))
+        ((equal op "dev_reset") (vec (cat kst "+burned+latched") t (vec 3 "ERR_DEV_FAULT" nil 0)))
+        (t (sys/os-fail kst "ERR_NOSYS" (cat "unknown op " op)))))
+(def- stub-drain ((kst any)) -> (vec any) (vec kst (vec)))
+
+;; True iff outcome o has exactly tag, token and diag (and value v).
+(def- outcome-is-p ((o (vec any)) (tag i64) (tok str) (v any) (diag i64)) -> bool
+  (and (od/os-dev-outcome-valid-p o) (fx= (od/os-dev-outcome-tag o) tag) (equal (od/os-dev-outcome-token o) tok)
+       (equal (od/os-dev-outcome-value o) v) (fx= (od/os-dev-outcome-diag o) diag)))
+
+;; Registry entries and the Root 23 projection table.
+(def- test-os-dev-projection () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (sys/os-err-known-p "ERR_DEV_FAULT") (sys/os-err-known-p "ERR_DEV_TIMEOUT")) "os_sys registers ERR_DEV_FAULT and ERR_DEV_TIMEOUT" ok))
+         (ok (chk (and (sys/os-op-known-p "dev_mmio_map") (sys/os-op-known-p "dev_dma_map") (sys/os-op-known-p "dev_dma_unmap")
+                       (sys/os-op-known-p "dev_dma_lend") (sys/os-op-known-p "dev_reset") (fx= (len (od/os-dev-service-names)) 5))
+                  "os_sys registers the five dev_* services" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 0 nil nil "" 42 0) 0 "" 42 0) "Root 23 0 -> DevOk" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 1 nil nil "" 42 0) 1 "ERR_DEV_TIMEOUT" nil 0) "Root 23 1 -> DevErrClean ERR_DEV_TIMEOUT" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 1 nil t "" nil 0) 2 "ERR_DEV_TIMEOUT" nil 0) "Root 23 1 after a burn -> DevErrReset" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 1 nil nil "ERR_QUOTA" nil 0) 1 "ERR_QUOTA" nil 0) "Root 23 1 keeps the refusal code" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 2 nil nil "" nil 5) 3 "ERR_DEV_FAULT" nil 5) "Root 23 2 mutation -> DevErrIndeterminate" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 2 t nil "" nil 5) 1 "ERR_DEV_FAULT" nil 2) "Root 23 2 read -> DevErrClean, class in diag" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 3 t nil "" nil 0) 1 "ERR_DEV_FAULT" nil 3) "Root 23 3 read -> DevErrClean, ECC class in diag" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 3 nil nil "" nil 0) 3 "ERR_STATE" nil 0) "Root 23 3 on a mutation is a wrapper bug" ok))
+         (ok (chk (outcome-is-p (od/os-dev-project-root23 -1 nil nil "" nil 0) 3 "ERR_STATE" nil 0) "Root 23 -1 -> DevErrIndeterminate ERR_STATE" ok))
+         (ok (chk (outcome-is-p (od/os-dev-commandfree-outcome t t "" 7) 0 "" 7 0) "command-free success -> DevOk" ok))
+         (ok (chk (outcome-is-p (od/os-dev-commandfree-outcome nil nil "ERR_STATE" nil) 1 "ERR_STATE" nil 0) "command-free failure before the burn -> DevErrClean" ok))
+         (ok (chk (outcome-is-p (od/os-dev-commandfree-outcome nil t "ERR_STATE" nil) 2 "ERR_STATE" nil 0) "command-free failure after the burn -> DevErrReset" ok))
+         (ok (chk (not (or (od/os-dev-outcome-valid-p (vec 0 "" nil)) (od/os-dev-outcome-valid-p (vec 4 "ERR_STATE" nil 0))
+                           (od/os-dev-outcome-valid-p (vec 0 "ERR_STATE" nil 0)) (od/os-dev-outcome-valid-p (vec 1 "ERR_STATE" 5 0))
+                           (od/os-dev-outcome-valid-p (vec 1 "ERR_BOGUS" nil 0)) (od/os-dev-outcome-valid-p (vec 1 "" nil 0))))
+                  "malformed payloads are rejected" ok)))
+    ok))
+
+;; The trusted adapter through os-trap, and the broker encodings.
+(def- test-os-dev-adapter () -> bool !io
+  (let* ((drv (sys/make-osdriver "stub" 0 stub-trap stub-drain))
+         (pr (sys/make-principal 1 "blk_drv" 1))
+         (r-map (od/os-dev-mmio-map drv "k0" pr 3 0 8192 3))
+         (r-bad (od/os-dev-dma-map drv "k0" pr 4 "f1@0" 268435456 4096 3))
+         (r-unm (od/os-dev-dma-unmap drv "k0" pr 4 268435456 4096))
+         (r-lend (od/os-dev-dma-lend drv "k0" pr 4 "f2@0" 268435456 4096 1))
+         (r-rst (od/os-dev-reset drv "k0" pr 3))
+         (tcap (od/make-brokercap 1 7 1 0)) (rcap (od/make-brokercap 2 1 0 1048576)) (pcap (od/make-brokercap 4 3 1 0))
+         (ok t)
+         (ok (chk (and (equal (at r-map 0) "k0+mapped") (outcome-is-p (at r-map 1) 0 "" "map#1" 0)) "adapter passes a valid DevOk" ok))
+         (ok (chk (and (equal (at r-bad 0) "k0+burned") (outcome-is-p (at r-bad 1) 3 "ERR_STATE" nil 0))
+                  "a malformed payload keeps kst' and becomes DevErrIndeterminate ERR_STATE" ok))
+         (ok (chk (and (equal (at r-unm 0) "k0") (outcome-is-p (at r-unm 1) 1 "ERR_RIGHTS" nil 0))
+                  "a failed trap keeps kst and becomes DevErrClean with its code" ok))
+         (ok (chk (and (equal (at r-lend 0) "k0") (outcome-is-p (at r-lend 1) 1 "ERR_NOSYS" nil 0)) "a driver without the service answers ERR_NOSYS" ok))
+         (ok (chk (and (equal (at r-rst 0) "k0+burned+latched") (outcome-is-p (at r-rst 1) 3 "ERR_DEV_FAULT" nil 0))
+                  "a burned slot and a quarantine latch persist after DevErrIndeterminate" ok))
+         (ok (chk (and (od/os-dev-broker-op-ok-p tcap 4) (od/os-dev-broker-needs-oneshot-p tcap 4) (not (od/os-dev-broker-needs-oneshot-p tcap 1))
+                       (od/os-dev-broker-op-ok-p rcap 1) (not (od/os-dev-broker-op-ok-p rcap 2)) (not (od/os-dev-broker-op-ok-p rcap 3))
+                       (od/os-dev-broker-needs-oneshot-p pcap 2) (not (od/os-dev-broker-consent-op-p 2 1)))
+                  "broker op masks and the consent rule (SET, AUTHORIZE, REBOOT, POWEROFF)" ok)))
+    ok))
+
 ;; 3. Lean gate. True iff `lean --version` declares the exact version token 4.36.0.
 (def- exact-lean-4360-p ((out str)) -> bool
   (or (s/contains out "version 4.36.0,")
@@ -610,6 +782,7 @@
                  "(aFxWrap __xal_var_src_45_q) >= (aFxWrap __xal_var_cur_45_q)"
                  "(aFxWrap __xal_var_src_45_q) >= (aFxWrap 0)"))
          (weak (weakened-obligations-run root lean-bin tdir))
+         (crt (cert-mutation-run root lean-bin tdir))
          (ok t)
          (ok (chk (and (fx= (at r-pre 0) 0) (fx= (at msi 0) 0) (fx= (at blank 0) 0) (fx= (at down 0) 0)
                        (at msi 1) (at blank 1) (at down 1))
@@ -621,8 +794,26 @@
          (ok (chk (and (not (fx= (at down 2) 0)) (sorry-report-p (at down 3) "H10_time_no_downgrade"))
                   "neg-7: accepting a time downgrade breaks H10_time_no_downgrade" ok))
          (ok (chk (and (at weak 0) (not (fx= (at weak 1) 0)) (s/contains (at weak 2) "Obl_H5_dma_frame_confinement"))
-                  "neg-8: weakening H5_dma_frame_confinement breaks OsDevAccessObligations on Obl_H5" ok)))
+                  "neg-8: weakening H5_dma_frame_confinement breaks OsDevAccessObligations on Obl_H5" ok))
+         (ok (chk (and (at crt 0) (fx= (at crt 1) 0) (not (fx= (at crt 2) 0))
+                       (s/contains (at crt 3) "'AlienOsDevCert.manifest_untrusted_drivers_flagged' depends on axioms: [propext, sorryAx]"))
+                  "neg-9: the unmutated certificate passes; dropping UNTRUSTED|NO-ATS from a row breaks manifest_untrusted_drivers_flagged" ok)))
     ok))
+
+;; Recompile the real safety module into tdir, check the real certificate (positive control), then a copy
+;; whose first T3 grant lost its UNTRUSTED|NO-ATS flags: (setup-ok positive-rc negative-rc negative-output).
+(def- cert-mutation-run ((root str) (lean-bin str) (tdir str)) -> (vec any) (!io !fs !exec !try)
+  (let* ((r-saf (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   "-o" (sh/path-join tdir "OsDevAccessSafety.olean")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")) ""))
+         (raw (read-file (sh/path-join root "bench/verify/os/AlienOsDevCert.lean")))
+         (from "{ dom_id := 40, untrusted := true, cap_kind := 0, dev_class := 1, op_mask := 3, flags := 14 }")
+         (p-crt (sh/path-join tdir "AlienOsDevCert.lean"))
+         (_ (write-file p-crt raw))
+         (r-pos (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-crt) ""))
+         (_ (write-file p-crt (s/replace-all raw from "{ dom_id := 40, untrusted := true, cap_kind := 0, dev_class := 1, op_mask := 3, flags := 2 }")))
+         (r-neg (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir p-crt) "")))
+    (vec (and (fx= (at r-saf 0) 0) (s/contains raw from)) (at r-pos 0) (at r-neg 0) (cat (at r-neg 1) (at r-neg 2)))))
 
 ;; Weaken H5 (drop its lease conjunct) in a copy of OsDevAccessSafety compiled into tdir against the real
 ;; extraction, then compile the real OsDevAccessObligations against it: (setup-ok rc output).
@@ -666,7 +857,7 @@
                       (s-ok (if g-ok (test-lean-negatives-semantic root lean-bin tdir) nil))
                       (_ (sh/rm-rf tdir)))
                  (if (and g-ok s-ok)
-                   (progn (print "[OK] verify-alienhal all 8 negative mutation tests passed") 1)
+                   (progn (print "[OK] verify-alienhal all 9 negative mutation tests passed") 1)
                    -1))))))))))
 
 ;; Assert condition is true; prints [FAIL] and returns nil on failure.
@@ -685,14 +876,16 @@
          (fz (run-fuzz 4000))
          (ex (run-exhaustive))
          (cp (run-chain-parity))
+         (pc (test-profiles-and-cert root))
+         (dv (and (test-os-dev-projection) (test-os-dev-adapter)))
          (_ (print (cat "WITNESS_FAILURES=" (str wf) " FUZZ_VIOLATIONS=" (str fz)
                         " EXHAUSTIVE_VIOLATIONS=" (str ex) " PARITY_VIOLATIONS=" (str cp))))
-         (rt-ok (and (fx= wf 0) (fx= fz 0) (fx= ex 0) (fx= cp 0)))
-         (lg (if rt-ok (test-lean-gate root req-lean (list "OsDevAccessExtracted.lean" "OsDevAccessSafety.lean" "OsDevAccessObligations.lean")) -1)))
+         (rt-ok (and (fx= wf 0) (fx= fz 0) (fx= ex 0) (fx= cp 0) pc dv))
+         (lg (if rt-ok (test-lean-gate root req-lean (list "OsDevAccessExtracted.lean" "OsDevAccessSafety.lean" "OsDevAccessObligations.lean" "AlienOsDevCert.lean")) -1)))
     (if (and rt-ok (fx>= lg 0))
       (progn
         (print (if (fx= lg 1)
-                 "[PASS] run_os_dev_access_test: 28 roots, 116 witnesses, mutation, exhaustive & chain parity checks, H1..H27 Lean 4.36.0 gate OK"
+                 "[PASS] run_os_dev_access_test: 28 roots, 116 witnesses, mutation, exhaustive & chain parity, V1..V12 validator, AOSH1 vectors, cert, DevOutcome ABI & Lean 4.36.0 gate OK"
                  "[PASS] run_os_dev_access_test: runtime checks OK (Lean gate SKIPPED)"))
         0)
       1)))

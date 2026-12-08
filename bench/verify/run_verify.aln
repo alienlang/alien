@@ -3566,7 +3566,8 @@
     (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
          (rv-os-dev-access-roots))
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
-    (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)))
+    (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)
+    (vec "AlienOsDevCert" 'proof "bench/verify/os/AlienOsDevCert.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -8410,6 +8411,15 @@
 (def rv-alienhal-obligations-required ()
   (rv-prefix-names "OsDevAccessObligations.Obl_" (rv-alienhal-safety-stems)))
 
+;; Required qualified theorem names for AlienOsDevCert.lean (the certified properties of Section 4.6).
+(def rv-alienhal-cert-required ()
+  (rv-prefix-names "AlienOsDevCert."
+    (list "manifest_untrusted_drivers_flagged" "manifest_no_admin_to_untrusted" "manifest_driver_role_exclusive"
+          "manifest_files_zero_device_grants" "manifest_alienpic_zero_device_grants"
+          "manifest_browser_zero_device_grants" "manifest_dynamic_template_untrusted_coarse"
+          "manifest_power_router_oneshot" "manifest_writable_store_media_pinned"
+          "manifest_dma_requires_reset_qualification" "manifest_aosh1_digests_pinned")))
+
 ;; Strict per-module local-only import allowlist for HW-HAL proof files (rejects Std, crypto, etc.).
 (def rv-alienhal-allowed-imports (label)
   (cond
@@ -8460,6 +8470,7 @@
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
     ((equal label "OsDevAccessSafety.lean") (rv-prefix-names "OsDevAccessSafety." (rv-alienhal-safety-stems)))
     ((equal label "OsDevAccessObligations.lean") (rv-alienhal-obligations-required))
+    ((equal label "AlienOsDevCert.lean") (rv-alienhal-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).

@@ -128,6 +128,8 @@ Every failure string is `CODE: detail` with one registry code. `(os-err-code s)`
 | `ERR_NOSYS` | Op not implemented by this driver profile (section 9.4). |
 | `ERR_KIND` | Handle kind does not fit the request. |
 | `ERR_CORRUPT` | On-media checksum, AEAD tag, wire framing, policy floor, or manifest integrity check failed. |
+| `ERR_DEV_FAULT` | Device-reported failure, bus or IOMMU fault, or quarantine ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Section 4.2). |
+| `ERR_DEV_TIMEOUT` | A bounded device wait expired (HW-HAL design Section 4.2). |
 
 ### 3.3 Exact 52-bit Counters & Length Bounds
 
@@ -286,6 +288,7 @@ Typed wrapper `sys-<name>`; positional arguments. Rights are checked on the name
 - **VFS & memory**: `fs_read slot path`, `fs_stat slot path` (`{rev, size}`), `fs_write slot path data boot expected_rev create`, `fs_list slot path`, `frame_read handle`, `dom_info slot`.
 - **Staged IPC**: `ipc_reserve_move slot handle dst`, `ipc_commit_detach xfer`, `ipc_abort_move xfer`, `ipc_release_frame handle`.
 - **Lifecycle & service**: `domain_begin_crash dom`, `domain_begin_recovery dom`, `domain_finish_respawn dom`, `domain_fail dom`, `latch_ro`, `reboot boot_id` (service only), `snapshot slot table after` (service only).
+- **Device (HW-HAL Tier-2)**: `dev_mmio_map slot map_off map_len perm`, `dev_dma_map slot frame iova len perm`, `dev_dma_unmap slot iova len`, `dev_dma_lend slot frame iova len perm` (kernel-side lender only), `dev_reset slot`. Each returns a `DevOutcome` payload `(tag error_token value diag)`; typed wrappers live in `lib/os_dev.aln`, and drivers without these services answer `ERR_NOSYS` ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Sections 4.2 and 7.3).
 
 ### 5.3 Slots, Validity, Derivation & One-Shot Caps
 
