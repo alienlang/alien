@@ -1399,7 +1399,7 @@
             (ret (+ base off))))))
    ))
 
-;; Emit stock clock dispatch and its compiler-visible builtin override. Keep all other targets on their old paths.
+;; Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 (def- xa-air-rt-pal-vdso-clock ()
   '(
     ;; Cache misses as well as hits. Contending callers (including a fork child) need not wait for the probe.
@@ -1413,6 +1413,38 @@
           (store-rel i64 (i64->ptr entry) 0 (if (== fn 0) -2 fn))
           (ret fn))))
 
+    ;; Fill the 16-byte timespec at ts_i for clock clk (0 realtime, 1 monotonic). Return 0 or a negative errno.
+    ;; Zero-libc Linux tries the cached vDSO entry first; a missing entry or nonzero vDSO result takes the syscall.
+    ;; libc-linked --lib and C-main objects call libc clock_gettime, which reads the vDSO itself: no probe syscalls.
+    (routine "rt_pal_vdso_gettime" ((clk i64) (ts_i i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static (tailcall "rt_pal_vdso_gettime_raw" clk ts_i))
+        (linux-glibc
+          (if (== (sext i64 (trunc i32 (call-ext-raw "clock_gettime" 0 clk ts_i))) 0) (ret 0))
+          (ret (sys clock_gettime clk ts_i)))
+        (linux (tailcall "rt_pal_vdso_gettime_raw" clk ts_i))
+        (portable
+          (ret (sys clock_gettime clk ts_i)))))
+
+    ;; Kernel-only Linux reader behind rt_pal_vdso_gettime: cached vDSO entry, else the clock_gettime syscall.
+    (routine "rt_pal_vdso_gettime_raw" ((clk i64) (ts_i i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (linux
+          ;; ts_i is a pinned stack address, not a moving-heap pointer, across the C call.
+          (let* ((clo i64 (val->i64 (data "rt_vdso_clock_clo")))
+                 (entry i64 (+ clo 8))
+                 (fn i64 (load-acq i64 (i64->ptr entry) 0)))
+            (if (== fn 0) (set! fn (call "rt_pal_vdso_probe" entry)))
+            (if (and (> fn 0)
+                     (== (sext i64 (trunc i32 (val->i64
+                           (call-clo (i64->val (or clo 4)) (i64->val clk) (i64->val ts_i))))) 0))
+              (ret 0))
+            (ret (sys clock_gettime clk ts_i))))
+        (portable
+          (ret (sys clock_gettime clk ts_i)))))
+
     ;; The PAL wave overrides the core/W1 routine in the merged runtime.
     (routine "rt_b_sys_time_ns" () -> (val)
       (call-void "rt_w1s_chk_cap" 1)
@@ -1420,18 +1452,10 @@
         (impl
           (apple (set! tot (call "rt_pal_clock_ns")))
           (linux
-            ;; This is a pinned stack address, not a moving-heap pointer, across the C call.
-            (let* ((ts-i i64 (ptr->i64 (alloca 16)))
-                   (clo i64 (val->i64 (data "rt_vdso_clock_clo")))
-                   (entry i64 (+ clo 8))
-                   (fn i64 (load-acq i64 (i64->ptr entry) 0)))
-              (if (== fn 0) (set! fn (call "rt_pal_vdso_probe" entry)))
-              (if (or (<= fn 0)
-                      (!= (sext i64 (trunc i32 (val->i64
-                            (call-clo (i64->val (or clo 4)) (i64->val 1) (i64->val ts-i))))) 0))
-                (if (!= (sys clock_gettime 1 ts-i) 0) (ret (fix-word 0))))
-              (let* ((ts ptr (i64->ptr ts-i))
-                     (sec i64 (load i64 ts 0)) (ns i64 (load i64 ts 8)))
+            ;; A pinned stack address held as i64, not a ptr live across the helper's safepoint (AIR rule P1).
+            (let ((ts-i i64 (ptr->i64 (alloca 16))))
+              (if (!= (call "rt_pal_vdso_gettime" 1 ts-i) 0) (ret (fix-word 0)))
+              (let ((sec i64 (load i64 (i64->ptr ts-i) 0)) (ns i64 (load i64 (i64->ptr ts-i) 8)))
                 (if (or (u> sec 9223372036) (u>= ns 1000000000)
                         (and (== sec 9223372036) (> ns 854775807)))
                   (ret (fix-word 0)))
@@ -1443,6 +1467,18 @@
         (if (and (>= tot 0) (== (sar (shl tot 3) 3) tot))
           (ret (fix-word (shl tot 3))))
         (ret (call-rt "rt_u64_to_val" tot))))
+
+    ;; sys-wall-seconds overrides the W1 routine the same way: CLOCK_REALTIME Unix seconds, or -1 on error or overflow.
+    (routine "rt_b_sys_wall_seconds" () -> (val)
+      (call-void "rt_w1s_chk_cap" 1)
+      (let ((ts-i i64 (ptr->i64 (alloca 16))))
+        (store i64 (i64->ptr ts-i) 0 0)
+        (store i64 (i64->ptr ts-i) 8 0)
+        (if (< (call "rt_pal_vdso_gettime" 0 ts-i) 0) (ret (fix-word -8)))
+        (let ((sec i64 (load i64 (i64->ptr ts-i) 0)))
+          (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec))
+            (ret (fix-word (shl sec 3))))
+          (ret (fix-word -8)))))
    ))
 
 ;; Bridge Linux memory, open, RNG, clock, and futex calls to native APIs.

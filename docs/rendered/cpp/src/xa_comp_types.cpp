@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -450,6 +450,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
+[[nodiscard]] AlVal xa_typ_pred_refine_nt(auto c, auto tgt);
 [[nodiscard]] AlVal xa_typ_env_shadow(auto syms, auto env);
 [[nodiscard]] AlVal xa_typ_never_nil_all_p(auto ms);
 [[nodiscard]] AlVal xa_typ_eval(auto expr, auto env, auto kstk, auto state);
@@ -681,11 +682,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
 /// `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 /// A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
-/// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+/// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+/// its erased base (`xa-typ-pred-refine-nt`).
 [[nodiscard]] AlVal xa_typ_pred_refine_one(auto tp, auto tgt) {
   if (al_truthy(xa_sym_lit_p(tgt)) ||
     (al_is_pair(tgt) && al_eq(al_head(tgt), al_sym("sym-not")))) {
     return xa_sym_mono_refine(tp, tgt);
+  } else if (al_truthy(xa_nt_code_p(tp))) {
+    return xa_typ_pred_refine_nt(tp, tgt);
+  } else if (al_truthy(xa_typ_is_opt_p(tp)) && al_truthy(xa_nt_code_p(xa_typ_opt_inner(tp)))) {
+    return xa_typ_pred_refine_nt(xa_typ_opt_inner(tp), tgt);
   } else if (al_equal(tgt, "f64")) {
     if (al_equal(tp, int64_t{1}) ||
       (al_is_str(tp) &&
@@ -715,6 +721,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return int64_t{1};
     } else if (al_truthy(xa_str_in(tp, "int", "num", "opt:int", "opt:num", "any", "__err__"))) {
       return int64_t{1};
+    } else {
+      return al_sym("dead");
+    }
+  }
+}
+
+/// Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+/// predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+/// stays itself (never the bare scalar, which would drop its identity) when its representation class
+/// (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+/// only when the class cannot.
+[[nodiscard]] AlVal xa_typ_pred_refine_nt(auto c, auto tgt) {
+  const auto cls = xa_nt_code_cls(c);
+  if (al_equal(cls, "o")) {
+    return c;
+  } else if (al_equal(tgt, "f64")) {
+    if (al_equal(cls, "f")) {
+      return c;
+    } else {
+      return al_sym("dead");
+    }
+  } else {
+    if (al_equal(cls, "i")) {
+      return c;
     } else {
       return al_sym("dead");
     }
