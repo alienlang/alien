@@ -13,9 +13,14 @@ export class AlienWebPhysics {
   startSpring(nodeId, propKind, fmt, pos, vel, target, stiffness = 320, damping = 28, onValue = null) {
     if (!this.w.am_wasm_anim_start_spring) return 0;
     const h = this.w.am_wasm_anim_start_spring(nodeId, propKind, fmt, pos, vel, target, stiffness, damping) >>> 0;
-    if (h && onValue) {
-      this._cbs.set(`${nodeId}:${propKind}`, onValue);
-      this._schedule();
+    if (h) {
+      const slot = h & 0xFFFF;
+      if (onValue) {
+        this._cbs.set(slot, onValue);
+        this._schedule();
+      } else {
+        this._cbs.delete(slot);
+      }
     }
     return h;
   }
@@ -25,7 +30,10 @@ export class AlienWebPhysics {
   }
 
   cancel(handle) {
-    return !!this.w.am_wasm_anim_cancel?.(handle >>> 0);
+    const h = handle >>> 0;
+    const ok = !!this.w.am_wasm_anim_cancel?.(h);
+    if (ok) this._cbs.delete(h & 0xFFFF);
+    return ok;
   }
 
   activeCount() {
@@ -34,16 +42,19 @@ export class AlienWebPhysics {
 
   tick(dtUs) {
     if (!this.w.am_wasm_anim_tick) return 0;
-    const n = this.w.am_wasm_anim_tick(dtUs >>> 0) >>> 0;
+    const dt = Number.isFinite(dtUs) && dtUs > 0 ? Math.min(0xFFFFFFFF, Math.trunc(dtUs)) : 0;
+    const n = this.w.am_wasm_anim_tick(dt) >>> 0;
     if (n > 0) {
       const dv = new DataView(this.w.memory.buffer, this.w.am_wasm_anim_out_ptr() >>> 0, n * 12);
+      const batch = new Array(n);
       for (let i = 0; i < n; i++) {
         const o = i * 12;
-        const nid = dv.getUint32(o, true);
-        const pk = dv.getUint8(o + 4);
-        const settled = dv.getUint8(o + 6) !== 0;
-        const val = dv.getInt32(o + 8, true);
-        const cb = this._cbs.get(`${nid}:${pk}`);
+        batch[i] = [dv.getUint8(o + 7), dv.getInt32(o + 8, true), dv.getUint8(o + 6) !== 0];
+      }
+      for (let i = 0; i < n; i++) {
+        const [slot, val, settled] = batch[i];
+        const cb = this._cbs.get(slot);
+        if (settled) this._cbs.delete(slot);
         if (cb) cb(val, settled);
       }
     }
@@ -54,10 +65,13 @@ export class AlienWebPhysics {
     if (this._pending) return;
     const step = (ts) => {
       this._pending = 0;
-      const dtUs = this._lastTs && ts > this._lastTs
-        ? Math.max(1000, Math.min(33333, Math.round((ts - this._lastTs) * 1000)))
-        : 8333;
-      this._lastTs = ts;
+      let dtUs = 8333;
+      if (Number.isFinite(ts)) {
+        if (this._lastTs && ts > this._lastTs) {
+          dtUs = Math.max(1000, Math.min(33333, Math.round((ts - this._lastTs) * 1000)));
+        }
+        this._lastTs = ts;
+      }
       this.tick(dtUs);
       if (this.activeCount() > 0) {
         this._pending = this._raf(step);

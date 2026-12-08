@@ -82,29 +82,67 @@
   (def devtools-frame-budget-x10 ((step-us i64)) -> i64
     (if (<= step-us 0) 0 (/ (* step-us 1000) (DEV-BUDGET-120HZ-US))))
 
-  (def- join-sep ((xs (list str)) (sep str) (acc str)) -> str
+  ;; Lowercase hex nibble byte for JSON \u00XX control escapes.
+  (def- hex-byte ((n i64)) -> i64
+    (if (< n 10) (+ 48 n) (+ 87 n)))
+
+  ;; Join strings with separator in linear time via !strbuf (preserves empty elements).
+  (def- join-sep-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
     (if (null xs)
-      acc
-      (join-sep (cdr xs) sep (if (equal acc "") (car xs) (cat acc sep (car xs))))))
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-sep-go (cdr xs) sep nil s2))))
 
-  (def- esc-loop ((txt str) (i i64) (n i64) (acc (list str))) -> str
+  (def- join-sep ((xs (list str)) (sep str)) -> str
+    (join-sep-go xs sep t (strbuf-new 64)))
+
+  ;; Linear-time strict RFC 8259 + inline-<script>-safe JSON string escaper (escapes '"', '\', '<', controls < 32, U+2028/2029).
+  (def- esc-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (>= i n)
-      (join-sep (reverse acc) "" "")
-      (let* ((b (byte txt i))
-             (ch (cond
-                   ((= b 34) "\\\"")
-                   ((= b 92) "\\\\")
-                   ((= b 60) "\\u003c")
-                   ((= b 10) "\\n")
-                   ((= b 13) "\\r")
-                   ((= b 9) "\\t")
-                   ((< b 32) " ")
-                   (t (sub txt i (+ i 1))))))
-        (esc-loop txt (+ i 1) n (cons ch acc)))))
+      (strbuf-to-str sb)
+      (let ((b (byte txt i)))
+        (cond
+          ((= b 34) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((= b 92) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((= b 60) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\u003c")))
+          ((= b 10) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((= b 13) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((= b 9) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((< b 32)
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr b 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-byte (fxand b 15)))))
+             (esc-loop txt (+ i 1) n s3)))
+          ((and (= b 226) (< (+ i 2) n) (= (byte txt (+ i 1)) 128)
+                (or (= (byte txt (+ i 2)) 168) (= (byte txt (+ i 2)) 169)))
+           (esc-loop txt (+ i 3) n
+             (strbuf-push-str! sb (if (= (byte txt (+ i 2)) 168) "\\u2028" "\\u2029"))))
+          (t (esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
 
-  ;; Escape arbitrary UTF-8 string for strict JSON string literal inclusion.
+  ;; Escape arbitrary UTF-8 string for strict JSON string literal inclusion (inline <script> safe).
   (def devtools-json-escape ((txt str)) -> str
-    (esc-loop txt 0 (len txt) nil))
+    (esc-loop txt 0 (len txt) (strbuf-new (+ (len txt) 16))))
+
+  ;; Escape string for Alien source string literals & single-line header comments (keeps '<' verbatim, blocks control breakouts).
+  (def- aln-esc-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte txt i)))
+        (cond
+          ((= b 34) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((= b 92) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((= b 10) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((= b 13) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((= b 9) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (< b 32) (= b 127)) (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  (def- clamp-depth ((d i64)) -> i64
+    (cond
+      ((< d 0) 0)
+      ((> d 64) 64)
+      (t d)))
 
   (def- jstr ((txt str)) -> str
     (cat "\"" (devtools-json-escape txt) "\""))
@@ -118,7 +156,7 @@
 
   (def- widgets-json ((ws (list DevWidgetBox)) (acc (list str))) -> str
     (if (null ws)
-      (cat "[" (join-sep (reverse acc) "," "") "]")
+      (cat "[" (join-sep (reverse acc) ",") "]")
       (let ((w (car ws)))
         (widgets-json (cdr ws)
                       (cons (cat "{\"id\":" (str (devwidgetbox-node-id w))
@@ -128,12 +166,12 @@
                                  ",\"y\":" (str (devwidgetbox-y-q4 w))
                                  ",\"w\":" (str (devwidgetbox-w-q4 w))
                                  ",\"h\":" (str (devwidgetbox-h-q4 w))
-                                 ",\"depth\":" (str (devwidgetbox-depth w)) "}")
+                                 ",\"depth\":" (str (clamp-depth (devwidgetbox-depth w))) "}")
                             acc)))))
 
   (def- frames-json ((fs (list DevFrameSample)) (acc (list str))) -> str
     (if (null fs)
-      (cat "[" (join-sep (reverse acc) "," "") "]")
+      (cat "[" (join-sep (reverse acc) ",") "]")
       (let ((f (car fs)))
         (frames-json (cdr fs)
                      (cons (cat "{\"seq\":" (str (devframesample-seq f))
@@ -146,7 +184,7 @@
 
   (def- diffs-json ((ds (list DevStateDiff)) (acc (list str))) -> str
     (if (null ds)
-      (cat "[" (join-sep (reverse acc) "," "") "]")
+      (cat "[" (join-sep (reverse acc) ",") "]")
       (let ((d (car ds)))
         (diffs-json (cdr ds)
                     (cons (cat "{\"field\":" (jstr (devstatediff-field d))
@@ -157,7 +195,7 @@
 
   (def- tape-json ((ts (list DevTapeTurn)) (n i64) (acc (list str))) -> str
     (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
-      (cat "[" (join-sep (reverse acc) "," "") "]")
+      (cat "[" (join-sep (reverse acc) ",") "]")
       (let ((t1 (car ts)))
         (tape-json (cdr ts) (+ n 1)
                    (cons (cat "{\"turn\":" (str (devtapeturn-turn-idx t1))
@@ -181,7 +219,7 @@
 
   (def- tape-turn-lines ((ts (list DevTapeTurn)) (n i64) (acc (list str))) -> str
     (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
-      (join-sep (reverse acc) "\n" "")
+      (join-sep (reverse acc) "\n")
       (let ((t1 (car ts)))
         (tape-turn-lines (cdr ts) (+ n 1)
                          (cons (cat "      (list " (str (devtapeturn-ev-kind t1)) " "
@@ -193,7 +231,7 @@
 
   ;; Export recorded AmDevTape turns as a deterministic pure-Alien regression test snippet.
   (def devtools-export-tape-test ((app-name str) (turns (list DevTapeTurn))) -> str
-    (let ((safe-app (devtools-json-escape app-name))
+    (let ((safe-app (aln-esc-loop app-name 0 (len app-name) (strbuf-new (+ (len app-name) 8))))
           (body (if (null turns) "  nil" (cat "  (list\n" (tape-turn-lines turns 0 nil) ")"))))
       (cat ";;; Auto-exported AlienTouch AmDevTape regression test for " safe-app "\n"
            "(def tape-regression-turns () -> (list (list i64))\n"
@@ -204,7 +242,7 @@
            "    0))\n")))
 
   ;; Emit a self-contained zero-CDN responsive HTML/CSS/JS AlienTouch DevTools companion page.
-  ;; Every JSON string already escapes '<' as \u003c, neutralizing </script> and <!-- breakouts.
+  ;; Every JSON string already escapes '<' as \u003c and U+2028/2029, neutralizing </script> and <!-- breakouts.
   (def devtools-inspector-html ((snap DevSnapshot)) -> str
     (let ((j (devtools-snapshot-json snap))
           (reg (jstr (devtools-export-tape-test (devsnapshot-app snap) (devsnapshot-tape snap)))))
@@ -228,14 +266,14 @@
            "<button onclick=\"tab('tape',this)\">AmDevTape Scrubber</button></nav>"
            "<main id=\"view\"></main>"
            "<script>const SNAP=" j ";const REG_ALN=" reg ";"
-           "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
+           "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
            "document.getElementById('hdr').textContent=SNAP.app+' · seq #'+SNAP.seq+' · 120 Hz (8.33 ms)';"
            "let cur='tree',tIdx=Math.max(0,SNAP.tape.length-1);"
            "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
-           "function scrub(v){tIdx=Number(v);render();}"
+           "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,Math.trunc(Number(v)||0)));render();}"
            "function render(){const v=document.getElementById('view');if(cur==='tree'){"
            "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox Bounds ('+SNAP.widgets.length+')</h3>'+"
-           "SNAP.widgets.map(w=>'<div class=row><span>'+'&nbsp;'.repeat(Math.max(0,w.depth)*2)+'#'+w.id+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
+           "SNAP.widgets.map(w=>'<div class=row><span>'+'&nbsp;'.repeat(Math.min(32,Math.max(0,Math.trunc(Number(w.depth)||0)))*2)+'#'+w.id+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
            "'<span>('+(w.x/16).toFixed(1)+','+(w.y/16).toFixed(1)+') '+(w.w/16).toFixed(1)+'x'+(w.h/16).toFixed(1)+'pt</span></div>').join('')+'</div>';"
            "}else if(cur==='perf'){"
            "v.innerHTML='<div class=card><h3>120 Hz Frame &amp; am_anim Physics Telemetry</h3>'+"

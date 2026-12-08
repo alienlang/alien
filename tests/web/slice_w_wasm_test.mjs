@@ -779,6 +779,20 @@ try {
     for (let t = 0; t < 240 && !settled; t++) phys.tick(8333);
     assert(settled && lastVal === 512, `Wasm32 120 Hz spring settles cleanly to target 2.0 (got ${lastVal})`);
     assert.equal(phys.activeCount(), 0);
+    assert.equal(phys._cbs.size, 0, 'settled spring cleans up callback map');
+    // Negative/NaN dtUs must clamp to 0 (never wrap -1 >>> 0 = 60s jump) and same-(node,prop) slots stay isolated.
+    let c1 = 0, c2 = 0, s1 = false, s2 = false;
+    const hA = phys.startSpring(9, 23, 1, 0.0, 0.0, 1.0, 300.0, 26.0, () => { c1++; });
+    const hB = phys.startSpring(9, 23, 1, 0.0, 0.0, 2.0, 300.0, 26.0, (v, done) => { c2++; if (done) s2 = true; });
+    assert(hA !== 0 && hB !== 0 && hA !== hB, 'distinct handles for same (node, prop)');
+    phys.tick(-1);
+    phys.tick(Number.NaN);
+    assert.equal(phys.activeCount(), 2, 'negative/NaN dtUs does not jump 60s or settle springs');
+    assert.equal(phys.cancel(hA), true);
+    assert.equal(phys._cbs.size, 1, 'cancel cleans up callback map');
+    for (let t = 0; t < 240 && !s2; t++) phys.tick(8333);
+    assert(s2 && !s1 && c1 > 0 && c2 > c1, 'isolated per-slot callbacks without collision');
+    assert.equal(phys._cbs.size, 0, 'all callbacks removed after settle');
     exerciseProfileEvents(instance.exports, LEGACY);
     if (dev) assert.deepEqual(first, firstRelease);
     else {

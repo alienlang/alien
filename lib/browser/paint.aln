@@ -1292,7 +1292,7 @@
            (ny (fx/ (fx+ h-px 255) 256))
            (tot (fx* nx ny))
            (lut (ga/make-glyph3x5-lut)))
-      (if (fx<= tot 0)
+      (if (or (fx<= w-px 0) (fx<= h-px 0) (fx<= nx 0) (fx<= ny 0) (fx<= tot 0))
         (make-tilegrid 0 0 (vec) lut 0 "" (vec) -1 (vec) -1 -1 (vec) -1 "" "" "" nil)
         (let* ((cmds (validatedframe-cmds frame))
                (bks (rev-buckets (tile-bin-cmds cmds (make-empty-buckets tot nil) nx ny tot) 0 tot))
