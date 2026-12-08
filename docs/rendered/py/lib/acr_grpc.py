@@ -545,11 +545,11 @@ class AcrGrpc__GsReadNext:
 
 AcrGrpc__GsReadAck = AcrGrpc__GsReadNext
 
-# Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+# Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
 @dataclass(frozen=True)
 class AcrGrpc__GsInState:
     active: bool
-    buf: str
+    buf: gs.Grpcinput
     msgs: gs.Msgqueue
     err: tuple[int, str] | None
     waiter: tuple[Pid[AcrGrpc__GsAck], int] | None
@@ -1835,7 +1835,7 @@ def acr_grpc__gs_open_stream(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[st
             None,
             acr_grpc__gs_deadline(st, hs, at_ns),
             at_ns,
-            acr_grpc__make_gsinstate(stream_in, "", gs.mq_empty(), None, None)
+            acr_grpc__make_gsinstate(stream_in, gs.grpc_input_empty(), gs.mq_empty(), None, None)
         )
         st1 = acr_grpc__gs_put(st, sid, s)
         if al_truthy(acr_grpc__gs_expired_p(s, net.acr_monotonic_ns())):

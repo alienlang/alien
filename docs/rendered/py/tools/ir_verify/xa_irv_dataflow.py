@@ -98,12 +98,19 @@ def xav_fpm_del_mask_loop(fpm: XaiFpMap, mask: int, r: int) -> XaiFpMap:
         f2 = (map_del(f1, al_wrap((r + 16))) if (al_wrap((r + 16)) in f1) else f1)
         return xav_fpm_del_mask_loop(f2, (mask >> 1), al_wrap((r + 1)))
 
-# Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+# Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+# set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 def xav_fpm_del_mask(fpm: XaiFpMap, mask: int) -> XaiFpMap:
     if (al_num_eq(mask, 0) or al_num_eq(al_len(fpm), 0)):
         return fpm
     else:
-        return xav_fpm_del_mask_loop(fpm, mask, 0)
+        ret_rdi_fp = al_bool((not al_num_eq((mask & 65536), 0)))
+        be = (al_map_get_or(fpm, 7, None) if al_truthy(ret_rdi_fp) else None)
+        f1 = xav_fpm_del_mask_loop(fpm, (mask & 65535), 0)
+        if (al_truthy(ret_rdi_fp) and (not (be is None))):
+            return map_put(f1, 0, be)
+        else:
+            return f1
 
 # Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a frame address of unknown offset ('raw), dropping
 # any catch-record provenance it carried.

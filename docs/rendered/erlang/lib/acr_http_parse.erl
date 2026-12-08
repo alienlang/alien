@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 126 fns, 4 structs | 35 effectful]
+% [Alien pure view (erlang) | 128 fns, 4 structs | 37 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
 -export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
 
 %% -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
@@ -1699,14 +1699,11 @@ dl_left_ms(DlNs) ->
         false -> al_wrap(al_div(al_wrap((Rem + 999999)), 1000000))
     end.
 
-%% One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
-%% trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
-%% read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
-%% at any w, and only a slice that ran out with time still left is retried.
+%% Plain socket reads may resume after a one-second slice, but early failures are terminal.
 % local
 % !caps: !io
-% -spec dl_read(dlsrc(), integer(), integer()) -> {atom(), dlsrc(), string()}.
-dl_read(S, Want, Dl) ->
+% -spec dl_read_fd(dlsrc(), integer(), integer(), integer()) -> {atom(), dlsrc(), string()}.
+dl_read_fd(S, Fd, Want, Dl) ->
     Left = dl_left_ms(Dl),
     W = case (Left > 1000) of
         true -> 1000;
@@ -1719,33 +1716,32 @@ dl_read(S, Want, Dl) ->
     T0 = acr_net:acr_monotonic_ns(),
     R = case (Left =< 0) of
         true -> nil;
-        false ->
-            case S of
-                {dlfd, Fd} -> C = acr_net:acr_tcp_read_opt(Fd, Want, W),
-                case (C =:= nil orelse C =:= []) of
-                    true -> nil;
-                    false -> al_cons(S, C)
-                end;
-                {dltls, C_1} -> Rd = tls_read_chunk(C_1, W),
-                case (Rd =:= nil orelse Rd =:= []) of
-                    true -> nil;
-                    false -> al_cons({dltls, al_car(Rd)}, al_cdr(Rd))
-                end;
-                _ -> nil
-            end
+        false -> acr_net:acr_tcp_read_opt(Fd, Want, W)
     end,
     case (not (R =:= nil orelse R =:= [])) of
-        true -> al_vec([ok, al_car(R), al_cdr(R)]);
+        true -> al_vec([ok, S, R]);
         false -> case (Left =< 0) of
             true -> al_vec([timeout, S, ""]);
             false -> case (al_wrap((acr_net:acr_monotonic_ns() - T0)) < al_wrap((al_wrap((W - Slack)) * 1000000))) of
                 true -> al_vec([err, S, ""]);
                 false -> case (dl_left_ms(Dl) =< 0) of
                     true -> al_vec([timeout, S, ""]);
-                    false -> dl_read(S, Want, Dl)
+                    false -> dl_read_fd(S, Fd, Want, Dl)
                 end
             end
         end
+    end.
+
+%% A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+% local
+% !caps: !io
+% -spec dl_read(dlsrc(), integer(), integer()) -> {atom(), dlsrc(), string()}.
+dl_read(S, Want, Dl) ->
+    case S of
+        {dlfd, Fd} -> dl_read_fd(S, Fd, Want, Dl);
+        {dltls, C} -> R = tls_read_chunk_dl(C, Dl),
+        al_vec([al_at(R, 0), {dltls, al_at(R, 1)}, al_at(R, 2)]);
+        _ -> nil
     end.
 
 %% DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
@@ -1916,6 +1912,12 @@ trailers_dl(S, Buf, Dl, N) ->
         end
     end.
 
+%% Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+% !caps: !io
+% -spec read_chunked_trailers_dl(dlsrc(), string(), integer()) -> dlres().
+read_chunked_trailers_dl(S, Buf, Dl) ->
+    trailers_dl(S, Buf, Dl, 64).
+
 %% Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
 % local
 % !caps: !io
@@ -1934,7 +1936,7 @@ read_chunked_dl_bounded(S, Buf, MaxBody, Dl, Total, Budget, Parts) ->
                 false -> case (Elen > ExtLeft) of
                     true -> make_dlres(bad, "chunk extensions too large", "", S1);
                     false -> case (Sz =:= 0) of
-                        true -> Tr = trailers_dl(S1, dlres_rest(Lr), Dl, 64),
+                        true -> Tr = read_chunked_trailers_dl(S1, dlres_rest(Lr), Dl),
                         case (dlres_tag(Tr) =:= ok) of
                             true -> make_dlres(ok, dl_join(Parts), dlres_rest(Tr), dlres_src(Tr));
                             false -> Tr

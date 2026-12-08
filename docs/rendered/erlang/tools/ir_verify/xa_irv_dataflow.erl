@@ -81,12 +81,23 @@ xav_fpm_del_mask_loop(Fpm, Mask, R) ->
         end
     end.
 
-%% Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+%% Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+%% set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 % -spec xav_fpm_del_mask(xai_fp_map(), integer()) -> xai_fp_map().
 xav_fpm_del_mask(Fpm, Mask) ->
     case ((Mask =:= 0) orelse (al_len(Fpm) =:= 0)) of
         true -> Fpm;
-        false -> xav_fpm_del_mask_loop(Fpm, Mask, 0)
+        false ->
+            RetRdiFp = (not ((Mask band 65536) =:= 0)),
+            Be = case al_truthy(RetRdiFp) of
+                true -> al_map_get_or(Fpm, 7, nil);
+                false -> nil
+            end,
+            F1 = xav_fpm_del_mask_loop(Fpm, (Mask band 65535), 0),
+            case (al_truthy(RetRdiFp) andalso (not (Be =:= nil orelse Be =:= []))) of
+                true -> al_put(F1, 0, Be);
+                false -> F1
+            end
     end.
 
 %% Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a frame address of unknown offset ('raw), dropping

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 108 fns, 20 structs | 67 effectful]
+// [Alien pure view (ts) | 112 fns, 21 structs | 67 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -77,7 +77,7 @@ import * as gc from "./acr_grpc_codec";
 import * as gt from "./acr_grpc_tls";
 
 export namespace acr_grpc_stream {
-  // export: grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcfeedres, make-grpcfeedres, grpcfeedres-buf, grpcfeedres-msgs, grpcfeedres-err, grpc-feed-frames, grpc-msgs-bytes, msgqueue, make-msgqueue, msgqueue-front, msgqueue-back, msgqueue-count, msgqueue-bytes, mq-empty, mq-empty-p, mq-push-one, mq-push-list, mq-pop, mq-peek, mq-to-list, mq-pressure-bytes, mq-max-queued-msgs, grpc-tls-link, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-status-name-impl, grpc-code-impl, gs-decode-frame-impl, gs-write-loop-impl, tls-opts-ok-impl, gs-hs-ms-impl, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcclient, make-grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpc-connect-impl, grpc-connect-tls-impl, grpc-call-raw-impl, grpc-call-stream-impl, grpc-call-impl, grpc-rekey-impl, grpc-close-impl, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, gsmgrmsg, gsmgraccept, gsmgracceptordone, gsmgrstop, gspoolmsg, gshsdone, gsacceptack, gsacceptacked, gsmgrreply, gsmgrstopped, gs-tcp-accept-loop, gs-tls-accept-loop
+  // export: grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcfeedres, grpcfeedres-buf, grpcfeedres-msgs, grpcfeedres-err, grpcinput, grpc-input-empty, grpc-input-pending-p, grpc-feed-frames, grpc-msgs-bytes, msgqueue, make-msgqueue, msgqueue-front, msgqueue-back, msgqueue-count, msgqueue-bytes, mq-empty, mq-empty-p, mq-push-one, mq-push-list, mq-pop, mq-peek, mq-to-list, mq-pressure-bytes, mq-max-queued-msgs, grpc-tls-link, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-status-name-impl, grpc-code-impl, gs-decode-frame-impl, gs-write-loop-impl, tls-opts-ok-impl, gs-hs-ms-impl, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcclient, make-grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpc-connect-impl, grpc-connect-tls-impl, grpc-call-raw-impl, grpc-call-stream-impl, grpc-call-impl, grpc-rekey-impl, grpc-close-impl, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, gsmgrmsg, gsmgraccept, gsmgracceptordone, gsmgrstop, gspoolmsg, gshsdone, gsacceptack, gsacceptacked, gsmgrreply, gsmgrstopped, gs-tcp-accept-loop, gs-tls-accept-loop
 
   /**
    * An established TLS 1.3 ALPN h2 link: actor-backed H2 transport, writer control handle,
@@ -254,9 +254,19 @@ export namespace acr_grpc_stream {
   export function GrpcRecvEof(): GrpcRecvItem { return { tag: "GrpcRecvEof" }; }
   export function GrpcRecvErr(code: bigint, detail: string): GrpcRecvItem { return { tag: "GrpcRecvErr", code, detail }; }
 
+  /** Unfinished gRPC message. The prefix is at most four bytes; payload fragments are compacted in batches. */
+  export interface GrpcInput {
+    readonly prefix: string;
+    readonly size: bigint;
+    readonly buffered: bigint;
+    readonly blocks: readonly string[];
+    readonly tail: readonly string[];
+    readonly tailBytes: bigint;
+  }
+
   /** Result of feeding one DATA chunk into an incremental 5-byte gRPC frame decoder. */
   export interface GrpcFeedRes {
-    readonly buf: string;
+    readonly buf: GrpcInput;
     readonly msgs: readonly string[];
     readonly err: [bigint, string] | null;
   }
@@ -368,33 +378,104 @@ export namespace acr_grpc_stream {
     return 4096n;
   }
 
-  /** Extract complete uncompressed gRPC frames from buf starting at off, enforcing max-recv. */
+  /** Start at a message boundary with no retained bytes. */
+  export function grpcInputEmpty(): GrpcInput {
+    return makeGrpcinput("", -1n, 0n, null, null, 0n);
+  }
+
+  /** True for an unfinished prefix or payload (including a parsed prefix with no payload yet). */
+  export function grpcInputPendingP(in_: GrpcInput): boolean {
+    return (al_bool((grpcinputSize(in_) >= 0n)) || al_bool((al_len(grpcinputPrefix(in_)) > 0n)));
+  }
+
+  /**
+   * Keep small fragments until 4 KiB is available, then compact once. Each stored block is at least
+   * 4 KiB and each unmerged fragment is nonempty, bounding list overhead even on one-byte DATA.
+   */
   // local
-  function feedLoop(buf: string, off: bigint, n: bigint, maxRecv: bigint, acc: readonly string[]): GrpcFeedRes {
-    if ((al_wrap((n - off)) < 5n)) {
-      return makeGrpcfeedres(((off === 0n) ? buf : al_sub(buf, off, n)), reverse(acc), null);
+  function inputPush(in_: GrpcInput, piece: string): GrpcInput {
+    const tail_2 = grpcinputTail(in_);
+    const blocks = grpcinputBlocks(in_);
+    const pending = al_wrap((grpcinputTailBytes(in_) + al_len(piece)));
+    const total = al_wrap((grpcinputBuffered(in_) + al_len(piece)));
+    const size = grpcinputSize(in_);
+    if ((pending < 4096n)) {
+      return makeGrpcinput("", size, total, blocks, cons(piece, tail_2), pending);
     } else {
-      const comp = al_at(buf, off);
-      const mlen = gc.rdU32(buf, al_wrap((off + 1n)));
-      if ((!(comp === 0n))) {
-        return makeGrpcfeedres("", reverse(acc), cons(13n, "compressed message without grpc-encoding"));
-      } else if ((mlen > maxRecv)) {
-        return makeGrpcfeedres("", reverse(acc), cons(8n, "message exceeds max receive message size"));
-      } else if ((al_wrap((n - al_wrap((off + 5n)))) < mlen)) {
-        return makeGrpcfeedres(((off === 0n) ? buf : al_sub(buf, off, n)), reverse(acc), null);
+      const block = ((tail_2 === null) ? piece : bytesConcat(reverse(cons(piece, tail_2))));
+      return makeGrpcinput("", size, total, cons(block, blocks), null, 0n);
+    }
+  }
+
+  /** Flatten an entire payload once. Unfragmented messages need only the final slice. */
+  // local
+  function inputFinish(in_: GrpcInput, last: string): string {
+    const blocks = grpcinputBlocks(in_);
+    const tail_2 = grpcinputTail(in_);
+    if (((blocks === null) && (tail_2 === null))) {
+      return last;
+    } else {
+      return bytesConcat(append(reverse(blocks), reverse(cons(last, tail_2))));
+    }
+  }
+
+  /** Parse each five-byte prefix once and walk new DATA by offset, retaining only unfinished payload segments. */
+  // local
+  function feedLoop(in_: GrpcInput, chunk: string, off: bigint, maxRecv: bigint, acc: readonly string[]): GrpcFeedRes {
+    const size = grpcinputSize(in_);
+    const avail = al_wrap((al_len(chunk) - off));
+    if ((avail === 0n)) {
+      return makeGrpcfeedres(in_, reverse(acc), null);
+    } else if ((size < 0n)) {
+      const prefix = grpcinputPrefix(in_);
+      const need = al_wrap((5n - al_len(prefix)));
+      if ((avail < need)) {
+        return makeGrpcfeedres(
+          makeGrpcinput((prefix + al_sub(chunk, off, al_len(chunk))), -1n, 0n, null, null, 0n),
+          reverse(acc),
+          null
+        );
       } else {
-        const end = al_wrap((al_wrap((off + 5n)) + mlen));
-        return feedLoop(buf, end, n, maxRecv, cons(al_sub(buf, al_wrap((off + 5n)), end), acc));
+        const end = al_wrap((off + need));
+        const buf = ((need === 5n) ? chunk : (prefix + al_sub(chunk, off, end)));
+        const start = ((need === 5n) ? off : 0n);
+        const mlen = gc.rdU32(buf, al_wrap((start + 1n)));
+        if ((!(al_at(buf, start) === 0n))) {
+          return makeGrpcfeedres(
+            grpcInputEmpty(),
+            reverse(acc),
+            cons(13n, "compressed message without grpc-encoding")
+          );
+        } else if ((mlen > maxRecv)) {
+          return makeGrpcfeedres(
+            grpcInputEmpty(),
+            reverse(acc),
+            cons(8n, "message exceeds max receive message size")
+          );
+        } else if ((mlen === 0n)) {
+          return feedLoop(grpcInputEmpty(), chunk, end, maxRecv, cons("", acc));
+        } else {
+          return feedLoop(makeGrpcinput("", mlen, 0n, null, null, 0n), chunk, end, maxRecv, acc);
+        }
+      }
+    } else {
+      const need = al_wrap((size - grpcinputBuffered(in_)));
+      if ((avail < need)) {
+        return makeGrpcfeedres(inputPush(in_, al_sub(chunk, off, al_len(chunk))), reverse(acc), null);
+      } else {
+        const end = al_wrap((off + need));
+        return feedLoop(grpcInputEmpty(), chunk, end, maxRecv, cons(inputFinish(in_, al_sub(chunk, off, end)), acc));
       }
     }
   }
 
-  /** Append chunk to leftover buf, decode every complete frame, and flag truncated trailers on END_STREAM. */
-  export function grpcFeedFrames(buf: string, chunk: string, maxRecv: bigint, es: boolean): GrpcFeedRes {
-    const combined = ((al_len(buf) === 0n) ? chunk : ((al_len(chunk) === 0n) ? buf : (buf + chunk)));
-    const r = feedLoop(combined, 0n, al_len(combined), maxRecv, null);
-    if (((grpcfeedresErr(r) === null) && al_truthy(es) && (al_len(grpcfeedresBuf(r)) > 0n))) {
-      return makeGrpcfeedres("", grpcfeedresMsgs(r), cons(13n, "truncated grpc message frame"));
+  /** Decode all complete messages and reject an unfinished prefix or payload on END_STREAM. */
+  export function grpcFeedFrames(buf: GrpcInput, chunk: string, maxRecv: bigint, es: boolean): GrpcFeedRes {
+    const r = feedLoop(buf, chunk, 0n, maxRecv, null);
+    if (((grpcfeedresErr(r) === null) &&
+      al_truthy(es) &&
+      al_truthy(grpcInputPendingP(grpcfeedresBuf(r))))) {
+      return makeGrpcfeedres(grpcInputEmpty(), grpcfeedresMsgs(r), cons(13n, "truncated grpc message frame"));
     } else {
       return r;
     }
@@ -857,7 +938,7 @@ export namespace acr_grpc_stream {
     readonly httpStatus: bigint;
     readonly headers: ReadonlyMap<string, string>;
     readonly trailers: ReadonlyMap<string, string>;
-    readonly inBuf: string;
+    readonly inBuf: GrpcInput;
     readonly inMsgs: MsgQueue;
     readonly done: boolean;
     readonly status: bigint;
@@ -1210,7 +1291,7 @@ export namespace acr_grpc_stream {
         0n,
         new Map(),
         new Map(),
-        "",
+        grpcInputEmpty(),
         mqEmpty(),
         null,
         0n,
@@ -1466,7 +1547,11 @@ export namespace acr_grpc_stream {
         } else {
           const pr = gcParseRespHdrs(pairs, 0n, new Map());
           const trl = gc.mdDecode(pr[1]);
-          const fr = ((al_len(gcstreamInBuf(s)) > 0n) ? cons(13n, "truncated grpc response frame") : null);
+          const fr = (
+            al_truthy(grpcInputPendingP(gcstreamInBuf(s)))
+              ? cons(13n, "truncated grpc response frame")
+              : null
+          );
           const stMsg = ((!(fr === null)) ? fr : gcResolveStatus(gcstreamHttpStatus(s), gcstreamHeaders(s), trl, null));
           return gcCompleteStream(st1, sid, stMsg[0], stMsg[1], trl);
         }

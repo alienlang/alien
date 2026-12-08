@@ -921,7 +921,9 @@ func xavA64TargetPolicyErr(tgt any, fnEntries XaiStrSet, strictP bool, fnName st
 	} else if alTruthy(xavA64DataLblP(tgt)) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden transfer to data/closure label: ", tgt)
 	} else if alTruthy(xavStrStartsWithP(tgt, "rt_")) {
-		if (!alTruthy(xavAmirRtCallableP(tgt))) {
+		if (xavAmirVecScratchSize(tgt) > 0) {
+			return alCat(fnName, "@", alStr(idx), ": x86-64-only scratch helper on AArch64: ", tgt)
+		} else if (!alTruthy(xavAmirRtCallableP(tgt))) {
 			return alCat(fnName, "@", alStr(idx), ": non-user-callable runtime routine: ", tgt)
 		} else if (alTruthy(strictP) && (!alTruthy(xavAmirRtStrictUnprivP(tgt)))) {
 			return alCat(fnName, "@", alStr(idx), ": forbidden effectful runtime routine under --strict-unpriv: ", tgt)
@@ -961,7 +963,7 @@ func xavA64AdrPolicyErr(lbl any, fnEntries XaiStrSet, localLbls XaiStrSet, stric
 	} else if (alTruthy(xavStrStartsWithP(lbl, "rt_")) &&
 		(!(alTruthy(xavStrStartsWithP(lbl, "rt_clo_")))) &&
 		(!(alTruthy(xavStrStartsWithP(lbl, "rt_acr_clo_")))) &&
-		(!alTruthy(xavAmirRtCallableP(lbl)))) {
+		((!alTruthy(xavAmirRtCallableP(lbl))) || (xavAmirVecScratchSize(lbl) > 0))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of runtime data or internal label: ", lbl)
 	} else if (alTruthy(strictP) && (!alTruthy(xavAmirCloStrictUnprivP(lbl)))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: ", lbl)
