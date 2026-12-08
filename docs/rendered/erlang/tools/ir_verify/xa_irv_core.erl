@@ -2112,7 +2112,7 @@ xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-ripr operand")
         end;
-        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 235; AlCase_3 =:= 236 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
+        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138; AlCase_3 =:= 207; AlCase_3 =:= 235; AlCase_3 =:= 236; AlCase_3 =:= 238 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid unary reg operand in op " ++ al_str(Op))
         end;

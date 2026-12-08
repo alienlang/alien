@@ -1230,12 +1230,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{237}) ||
+      (op > int64_t{238}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..237: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..238: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1676,11 +1676,12 @@ template <typename V = AlVal>
             }
           }
           case int64_t{207}:
+          case int64_t{238}:
           {
             if ((alen == int64_t{2}) && al_truthy(xav_reg_ok_p(xav_i1(ins)))) {
               return nullptr;
             } else {
-              return al_cat(fn_name, "@", al_str(idx), ": invalid bswap64 operand");
+              return al_cat(fn_name, "@", al_str(idx), ": invalid unary reg operand in op ", al_str(op));
             }
           }
           default: break;
@@ -2774,7 +2775,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{237}) ||
+      (op > int64_t{238}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||

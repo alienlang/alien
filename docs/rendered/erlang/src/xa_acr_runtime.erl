@@ -871,7 +871,7 @@ xa_acr_rt_nursery_routines() ->
         [
             routine,
             "rt_acr_nursery_grow",
-            [[ns, i64], [size, i64], [large, i64], [surv, i64]],
+            [[ns, i64], [size, i64], [want, i64], [surv, i64]],
             '->',
             [i64],
             [attrs, noguard],
@@ -881,7 +881,8 @@ xa_acr_rt_nursery_routines() ->
                     [tc, i64, ['tc-load', base]],
                     [policy, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_max"]], 0]],
                     [cap, i64, ['if', ['<', policy, 0], ['-', 0, policy], policy]],
-                    [base_size, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_bytes"]], 0]]
+                    [base_size, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_bytes"]], 0]],
+                    [sb, i64, ['tc-load', sandbox]]
                 ],
                 [
                     'if',
@@ -891,55 +892,96 @@ xa_acr_rt_nursery_routines() ->
                         ['==', ns, 0],
                         ['u<', size, base_size],
                         ['u>=', size, cap],
-                        ['u<', ['tc-load', 'gc-bytes-alloc'], [shl, size, 2]],
-                        ['!=', ['tc-load', sandbox], 0],
+                        ['and', ['==', want, 0], ['u<', ['tc-load', 'gc-bytes-alloc'], [shl, size, 2]]],
+                        ['and', ['!=', sb, 0], ['!=', sb, 3]],
                         ['==', [load, i64, ['i64->ptr', tc], 122896], 0]
                     ],
                     [ret, 0]
                 ],
                 [
                     'let*',
-                    [
-                        [target, i64, ['if', ['u<', [shl, size, 1], cap], [shl, size, 1], cap]],
-                        [act, i64, [load, i64, ['i64->ptr', tc], 122888]],
-                        [stk, i64, ['if', ['==', act, 0], 0, [load, i64, ['i64->ptr', act], 40]]]
-                    ],
-                    ['if', ['==', stk, 0], [ret, 0]],
+                    [[need2, i64, [shl, want, 1]], [target, i64, [shl, size, 1]]],
+                    [while, ['and', ['u<', target, need2], ['u<', target, cap]], ['set!', target, [shl, target, 1]]],
+                    ['if', ['u>', target, cap], ['set!', target, cap]],
                     [
                         'let*',
                         [
-                            [cns, i64, ['+', ['+', stk, [load, i64, ['i64->ptr', act], 48]], 3456]],
-                            [held, i64, ['if', ['==', ns, cns], 0, size]],
+                            [act, i64, [load, i64, ['i64->ptr', tc], 122888]],
+                            [stk, i64, ['if', ['==', act, 0], 0, [load, i64, ['i64->ptr', act], 40]]]
+                        ],
+                        ['if', ['==', stk, 0], [ret, 0]],
+                        [
+                            'let*',
                             [
-                                next,
-                                i64,
+                                [cns, i64, ['+', ['+', stk, [load, i64, ['i64->ptr', act], 48]], 3456]],
+                                [held, i64, ['if', ['==', ns, cns], 0, size]],
+                                [
+                                    next,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['<', policy, 0],
+                                        [
+                                            'if',
+                                            ['!=', want, 0],
+                                            [call, "rt_acr_nursery_auto_want", target, held],
+                                            ['if', ['u>', target, 65536], [call, "rt_acr_nursery_auto", target, held, surv, size], target]
+                                        ],
+                                        target
+                                    ]
+                                ]
+                            ],
+                            ['if', ['u>=', size, next], [ret, 0]],
+                            [
+                                'let',
+                                [[mem, i64, [sys, mmap, 0, next, 3, 34, -1, 0]]],
+                                ['if', ['or', ['<=', mem, 0], ['u>', mem, -4096]], [ret, 0]],
                                 [
                                     'if',
-                                    ['and', ['<', policy, 0], ['u>', target, 65536], ['==', large, 0]],
-                                    [call, "rt_acr_nursery_auto", target, held, surv, size],
-                                    target
-                                ]
+                                    ['==', ns, cns],
+                                    ['call-void', "rt_acr_madvise_inward", ns, ['+', ns, size]],
+                                    ['sys-void', munmap, ns, size]
+                                ],
+                                [xadd, i64, ['i64->ptr', ['sym-addr', "acr_nur_grown"]], 0, ['-', next, held]],
+                                ['tc-store', 'nursery-start', mem],
+                                ['tc-store', 'nursery-end', ['+', mem, next]],
+                                ['tc-store', 'nursery-size', next],
+                                [ret, mem]
                             ]
-                        ],
-                        ['if', ['u>=', size, next], [ret, 0]],
-                        [
-                            'let',
-                            [[mem, i64, [sys, mmap, 0, next, 3, 34, -1, 0]]],
-                            ['if', ['or', ['<=', mem, 0], ['u>', mem, -4096]], [ret, 0]],
-                            [
-                                'if',
-                                ['==', ns, cns],
-                                ['call-void', "rt_acr_madvise_inward", ns, ['+', ns, size]],
-                                ['sys-void', munmap, ns, size]
-                            ],
-                            [xadd, i64, ['i64->ptr', ['sym-addr', "acr_nur_grown"]], 0, ['-', next, held]],
-                            ['tc-store', 'nursery-start', mem],
-                            ['tc-store', 'nursery-end', ['+', mem, next]],
-                            ['tc-store', 'nursery-size', next],
-                            [ret, mem]
                         ]
                     ]
                 ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nursery_auto_want",
+            [[target, i64], [held, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [live, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0]],
+                    [grown, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_grown"]], 0]],
+                    [bud, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_budget"]], 0]]
+                ],
+                [
+                    'if',
+                    ['or', ['u<=', ['*', live, target], 4194304], ['<=', ['+', ['-', grown, held], target], bud]],
+                    [ret, target]
+                ],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['u>', target, 65536],
+                        ['or', ['u<=', ['*', live, 65536], 4194304], ['<=', ['+', ['-', grown, held], 65536], bud]]
+                    ],
+                    [ret, 65536]
+                ],
+                [ret, 0]
             ]
         ],
         [
@@ -3747,6 +3789,7 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_old_pool_drain", nil, nil],
         ["rt_acr_gc_run", nil, nil],
         ["rt_acr_nursery_grow", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_nursery_auto_want", ["i64", "i64"], ["i64"]],
         ["rt_acr_nursery_auto", ["i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_nursery_unspill", ["i64", "i64"], nil],
         ["rt_acr_auxv_ehdr", nil, ["i64"]],

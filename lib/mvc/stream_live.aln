@@ -353,7 +353,7 @@
   ;; ledger revokes its (uid, epoch, sid), the channel already has one, or every one of the live-max-records slots
   ;; holds an 'active or 'retiring record after orphans are retired (the oldest 'tombstoned one is reclaimed).
   (def- lane-register ((ls LaneSt) (cs i64) (ch str) (rec ms/StreamLiveRecord) (reply (pid ms/StreamReply))) -> LaneSt (!io !actors !try)
-    (let* ((shape (and (lv-p ch) (mt/stream-channel-valid-p ch) (fx>= (ms/streamliverecord-active-seq rec) 0)
+    (let* ((shape (and (__acr_rt_pid_alive reply) (lv-p ch) (mt/stream-channel-valid-p ch) (fx>= (ms/streamliverecord-active-seq rec) 0)
                        (fx> (len (ms/streamliverecord-inst rec)) 0) (fx>= (ms/streamliverecord-uid rec) 0)
                        (string-eq-at ch 3 (cat (ms/streamliverecord-mount rec) ":" (ms/streamliverecord-inst rec) ":"))
                        (not (lane-revoked-p (lanest-b ls) (ms/streamliverecord-uid rec) (ms/streamliverecord-auth-epoch rec)
@@ -608,10 +608,12 @@
   (def- lane-clock ((ls LaneSt) (now-u i64) (now i64)) -> LaneSt !io
     (if (fx> now-u (lane-now-u ls)) (lanest-with-now-u-ns (lanest-with-now-u ls now-u) now) ls))
 
-  ;; A StreamPrune forwarded by the broker: the shell clock advanced, then expired revoked-sid rows pruned at once
-  ;; (so led-sid stays bounded even before any live mint has set the clock).
+  ;; A StreamPrune forwarded by the broker: the shell clock advanced, then expired live grants and revoked-sid rows
+  ;; pruned at once (matching on-prune and lane-tick, so grant caps and led-sid stay bounded before the next 1 s tick).
   (def- lane-prune-at ((ls LaneSt) (now-u i64) (now i64)) -> LaneSt !io
-    (let ((ls1 (lane-clock ls now-u now))) (lane-prune-sids ls1 (lane-now-u ls1))))
+    (let* ((ls1 (lane-clock ls now-u now))
+           (u (lane-now-u ls1)))
+      (lane-prune-sids (lane-purge-grants ls1 u) u)))
 
   ;; The 1 s maintenance tick: orphaned 'active records retired, expired grants and revoked sids purged, idle lv:
   ;; state pruned, quiesce sets checked for dead writers, failed SubResync sends retried and the forward counts re-sent.
