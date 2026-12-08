@@ -37,6 +37,7 @@
 (import mvc.stream_live :as msl)
 (import mvc.test_acr :as http)
 (import mvc.live_core :as lc)
+(import mvc.live_diff :as ld)
 (import mvc.live_registry :as lr)
 (import mvc.live :as live)
 
@@ -78,11 +79,19 @@
 (def- titles ((i i64) (n i64) (acc (list str))) -> (list str)
   (if (fx>= i n) (reverse acc) (titles (fx+ i 1) n (cons (cat "b" (str (fx+ i 1000))) acc))))
 
-;; :handle: add appends a title, bulk appends n, fail is a 422.
+;; xs with element idx replaced by v (unchanged if idx is out of range).
+(def- replace-at ((xs (list str)) (idx i64) (v str) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= idx 0) (append (reverse acc) (cons v (cdr xs))))
+    (t (replace-at (cdr xs) (fx- idx 1) v (cons (car xs) acc)))))
+
+;; :handle: add appends a title, bulk appends n, set replaces item idx in place, fail is a 422.
 (def- board-handle ((_rc lc/LiveReqCtx) (s Board) (ev BoardLiveEv)) -> (res/Result Board str)
   (match ev
     ((BoardLiveAdd title) (res/Ok (make-board (append (board-items s) (list title)))))
     ((BoardLiveBulk n) (res/Ok (make-board (append (board-items s) (titles (len (board-items s)) (fx+ (len (board-items s)) n) nil)))))
+    ((BoardLiveSet idx title) (res/Ok (make-board (replace-at (board-items s) idx title nil))))
     ((BoardLiveFail) (res/Err "refused"))))
 
 ;; Escaped text body.
@@ -107,7 +116,7 @@
   (:state Board)
   (:tenant board-tenant)
   (:init board-init)
-  (:events (add ((title (str 100)))) (bulk ((n (i64 1 64)))) (fail ()))
+  (:events (add ((title (str 100)))) (bulk ((n (i64 1 64)))) (set ((idx (i64 0 511)) (title (str 100)))) (fail ()))
   (:handle board-handle)
   (:render board-render))
 
@@ -245,6 +254,7 @@
         (chk "a 64-op batch reaches a keeping-up tab with no gap" (and (equal (http/httpreply-body e2) "{\"ev\":2,\"seq\":65}")
                                                                       (fx= (count-of f2 "event: live-patch" 0 0) 64) (not (has-p f2 "mvc-resync"))))))
     (test-fences h c base inst)
+    (test-incremental-diff port)
     (test-tabs-and-prune port (lr/liveregistry-lane (cdr hr)))
     (test-render-raise port)
     (test-init-raise-and-params port)
@@ -272,6 +282,80 @@
     (chk "a nil tenant answers 403 after the fence" (fx= (http/httpreply-status lost) 403))
     (chk "a tenant switch retires the binding (404)" (and (not (equal inst3 inst2)) (fx= (http/httpreply-status switch) 404)))
     (chk "the switched-away incarnation stays gone" (fx= (http/httpreply-status gone) 404))))
+
+;; From-scratch LiveSnap of Board b (reference oracle bypassing live-snapshot-from).
+(def- board-ref-snap ((b Board)) -> lc/LiveSnap
+  (match (lc/live-snapshot (board-render b) (boardlive-schema) 65536)
+    ((res/Ok sn) sn)
+    ((res/Err _) (error "FAIL: board-ref-snap"))))
+
+;; Index of the start of the line containing index i in s.
+(def- line-start ((s str) (i i64)) -> i64
+  (cond ((fx<= i 0) 0) ((fx= (byte s (fx- i 1)) 10) i) (t (line-start s (fx- i 1)))))
+
+;; SSE data JSON string on the line in raw containing needle, or "".
+(def- sse-data-line ((raw str) (needle str)) -> str
+  (let ((i (string-find raw needle 0)))
+    (if (fx< i 0) ""
+      (let* ((ls (line-start raw i)) (e (string-find raw "\n" i)))
+        (if (or (not (string-eq-at raw ls "data: ")) (fx< e 0)) "" (sub raw (fx+ ls 6) e))))))
+
+;; Assert SSE patch frame for seq matches the single PatchReplace op from from-scratch diff prev -> next.
+(def- chk-replace-frame ((label str) (raw str) (seq i64) (prev lc/LiveSnap) (next lc/LiveSnap)) -> bool
+  (let* ((ops (ld/live-patch-ops (ld/live-diff-snaps prev next)))
+         (line (sse-data-line raw (cat "\"seq\":" (str seq) ",")))
+         (p (if (fx> (len line) 0) (json/parse-unique line) (cons nil ""))))
+    (match ops
+      ((cons (lc/PatchReplace k f) nil)
+       (chk label
+         (and (car p)
+              (equal (json/get-str (cdr p) "a" "") "replace")
+              (equal (json/get-str (cdr p) "t" "") (lc/live-target k))
+              (equal (json/get-str (cdr p) "h" "") (html/safehtml-fragment-bytes f)))))
+      (_ (chk label nil)))))
+
+;; Multi-event incremental diffs over a real ACR session with 25 slots (24 unchanged + 1 changed per event):
+;; every SSE patch frame and the final /render snapshot are byte-identical to from-scratch live-snapshot + diff.
+(def- test-incremental-diff ((port i64)) -> bool (!io !actors !try)
+  (let* ((pg (mount port 86 nil)) (c (http/httpreply-client pg)) (pc (page-cfg (http/httpreply-body pg)))
+         (base (car pc)) (inst (car (cdr pc))) (ch (car (cdr (cdr pc)))) (fd (attach c base inst ch 0))
+         (b1 (make-board (titles 0 25 nil)))
+         (b2 (make-board (replace-at (board-items b1) 12 "edited-12" nil)))
+         (b3 (make-board (replace-at (board-items b2) 0 "edited-0" nil)))
+         (b4 (make-board (replace-at (board-items b3) 24 "edited-24" nil)))
+         (b6 (make-board (replace-at (board-items b4) 12 "edited-12-again" nil)))
+         (s1 (board-ref-snap b1)) (s2 (board-ref-snap b2)) (s3 (board-ref-snap b3))
+         (s4 (board-ref-snap b4)) (s6 (board-ref-snap b6)))
+    (if (null fd) (chk "inc-diff: SSE attach" nil)
+      (let* ((e1 (event c base inst (aid 61) 1 "bulk" (list (cons "n" "25")) nil))
+             (f1 (read-until-has fd "" "\"seq\":25," 40))
+             (e2 (event c base inst (aid 62) 2 "set" (list (cons "idx" "12") (cons "title" "edited-12")) nil))
+             (f2 (read-until-has fd "" "\"seq\":26," 4))
+             (e3 (event c base inst (aid 63) 3 "set" (list (cons "idx" "0") (cons "title" "edited-0")) nil))
+             (f3 (read-until-has fd "" "\"seq\":27," 4))
+             (e4 (event c base inst (aid 64) 4 "set" (list (cons "idx" "24") (cons "title" "edited-24")) nil))
+             (f4 (read-until-has fd "" "\"seq\":28," 4))
+             (e5 (event c base inst (aid 65) 5 "set" (list (cons "idx" "12") (cons "title" "edited-12")) nil))
+             (e6 (event c base inst (aid 66) 6 "set" (list (cons "idx" "12") (cons "title" "edited-12-again")) nil))
+             (f6 (read-until-has fd "" "\"seq\":29," 4))
+             (rnd (http/http-request c "GET" (cat base "/render?inst=" inst) (list (cons "Sec-Fetch-Site" "same-origin")) ""))
+             (rj (cdr (json/parse-unique (http/httpreply-body rnd)))))
+        (net/acr-tcp-close fd)
+        (chk "inc-diff: 25-slot seed committed" (and (fx= (http/httpreply-status e1) 200) (equal (http/httpreply-body e1) "{\"ev\":1,\"seq\":25}") (has-p f1 "\"seq\":25,")))
+        (chk "inc-diff: single-slot edits advance seq by 1" (and (equal (http/httpreply-body e2) "{\"ev\":2,\"seq\":26}") (equal (http/httpreply-body e3) "{\"ev\":3,\"seq\":27}") (equal (http/httpreply-body e4) "{\"ev\":4,\"seq\":28}")))
+        (chk "inc-diff: no-op edit keeps seq unchanged" (and (fx= (http/httpreply-status e5) 200) (equal (http/httpreply-body e5) "{\"ev\":5,\"seq\":28}")))
+        (chk "inc-diff: edit after no-op advances seq to 29" (and (fx= (http/httpreply-status e6) 200) (equal (http/httpreply-body e6) "{\"ev\":6,\"seq\":29}")))
+        (chk "inc-diff: each single-slot edit emits exactly one live-patch frame and no resync"
+             (and (fx= (count-of f2 "event: live-patch" 0 0) 1) (fx= (count-of f3 "event: live-patch" 0 0) 1)
+                  (fx= (count-of f4 "event: live-patch" 0 0) 1) (fx= (count-of f6 "event: live-patch" 0 0) 1)
+                  (not (has-p f2 "mvc-resync")) (not (has-p f6 "mvc-resync"))))
+        (chk-replace-frame "inc-diff: mid slot patch byte-identical to from-scratch diff" f2 26 s1 s2)
+        (chk-replace-frame "inc-diff: head slot patch byte-identical to from-scratch diff" f3 27 s2 s3)
+        (chk-replace-frame "inc-diff: tail slot patch byte-identical to from-scratch diff" f4 28 s3 s4)
+        (chk-replace-frame "inc-diff: post-noop patch byte-identical to from-scratch diff" f6 29 s4 s6)
+        (chk "inc-diff: final /render snapshot byte-identical to from-scratch live-snapshot"
+             (and (fx= (http/httpreply-status rnd) 200) (fx= (json/get-int rj "seq" -1) 29) (fx= (json/get-int rj "ev" -1) 6)
+                  (equal (json/get-str rj "h" "") (lc/livesnap-html s6))))))))
 
 ;; GET <base>/render?inst=..&after=q.
 (def- render-after ((c http/MvcHttpClient) (base str) (inst str) (q i64)) -> http/HttpReply !io
