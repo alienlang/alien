@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -173,35 +173,55 @@ pub fn xcl_set_args(st: Val, args: Val) -> Val {
     }
 }
 
-/// Pointwise join (widening when w) of the frame cells of b into map acc over keys ks.
+/// Pointwise join (widening when w) of frame cells over keys ks.
+/// Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
 pub fn xcl_cjoin_keys(ks: Val, acc: Val, a: Val, b: Val, w: bool) -> Val {
     if ks.is_none() {
         acc
     } else {
         let c = head(ks);
-        let x = al_map_get_or(a, c, 1);
-        let y = al_map_get_or(b, c, 1);
-        xcl_cjoin_keys(tail(ks), map_put(acc, c, (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) })), a, b, w)
+        let ha = a.contains_key(c);
+        let hb = b.contains_key(c);
+        if (al_truthy(&(ha)) && al_truthy(&(hb))) {
+            let x = a.get(c);
+            let y = b.get(c);
+            xcl_cjoin_keys(tail(ks), map_put(acc, c, (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) })), a, b, w)
+        } else if ((al_truthy(&(ha)) && (a.get(c) == 2)) || (al_truthy(&(hb)) && (b.get(c) == 2))) {
+            xcl_cjoin_keys(tail(ks), map_put(acc, c, 2), a, b, w)
+        } else {
+            xcl_cjoin_keys(tail(ks), acc, a, b, w)
+        }
     }
 }
 
-/// Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal).
+/// Pointwise join of register keys i..80 into the i64-vec acc.
 pub fn xcl_rjoin(acc: Val, ra: Val, rb: Val, i: i64, w: bool) -> Val {
-    if (i > 84) {
+    if (i > 80) {
         acc
     } else {
         let x = al_vec_ref(ra, i);
         let y = al_vec_ref(rb, i);
-        let v = (if (x == y) { x } else { (if (i >= 81) { -1 } else { (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) }) }) });
+        let v = (if (x == y) { x } else { (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) }) });
         xcl_rjoin((if (v == x) { acc } else { i64_vec_set(acc, i, v) }), ra, rb, al_wrap((i + 1)), w)
     }
 }
 
-/// Join of two states (widening when w).
+/// Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 pub fn xcl_sjoin(a: Val, b: Val, w: bool) -> Val {
-    let r = xcl_rjoin(al_at(a, 0), al_at(a, 0), al_at(b, 0), 0, w);
+    let ra = al_at(a, 0);
+    let rb = al_at(b, 0);
+    let r0 = xcl_rjoin(ra, ra, rb, 0, w);
+    let cmp_ok = ((ra[81] == rb[81]) && ((ra[82] == rb[82]) && (ra[83] == rb[83])));
+    let r1 = if al_truthy(&(cmp_ok)) {
+        r0
+    } else {
+        i64_vec_set(i64_vec_set(i64_vec_set(r0, 81, -1), 82, -1), 83, 0)
+    };
+    let va = ra[84];
+    let vb = rb[84];
+    let r2 = (if (va >= vb) { r1 } else { i64_vec_set(r1, 84, vb) });
     let cs = xcl_cjoin_keys(map_keys(al_at(b, 1)), xcl_cjoin_keys(map_keys(al_at(a, 1)), HashMap::new(), al_at(a, 1), al_at(b, 1), w), al_at(a, 1), al_at(b, 1), w);
-    vec![(if (r[81] == -1) { i64_vec_set(r, 81, -1) } else { r }), cs]
+    vec![r2, cs]
 }
 
 /// True when register vectors agree on keys i..84.
@@ -215,11 +235,11 @@ pub fn xcl_req(ra: Val, rb: Val, i: i64) -> bool {
     }
 }
 
-/// True when every cell of map a has the same value in b.
+/// True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
 pub fn xcl_ceq(ks: Val, a: Val, b: Val) -> bool {
     if ks.is_none() {
         true
-    } else if (al_map_get_or(a, head(ks), 1) == al_map_get_or(b, head(ks), 1)) {
+    } else if (al_map_get_or(a, head(ks), -1) == al_map_get_or(b, head(ks), -1)) {
         xcl_ceq(tail(ks), a, b)
     } else {
         None
@@ -2448,8 +2468,51 @@ pub fn xcl_find_symtab(s: String, shoff: i64, i: i64, n: i64) -> i64 {
     }
 }
 
+/// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+pub fn xcl_ptload_ok(s: String, phoff: i64, phent: i64, phnum: i64, i: i64, va: i64, sz: i64, foff: i64, hits: i64) -> bool {
+    if (i >= phnum) {
+        (hits == 1)
+    } else {
+        let p = al_wrap((phoff + al_wrap((i * phent))));
+        let pt = bytes_u32_at(s, p);
+        if (!(pt == 1)) {
+            xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
+        } else {
+            let pf = bytes_u32_at(s, al_wrap((p + 4)));
+            let po = bytes_u64_at(s, al_wrap((p + 8)));
+            let pv = bytes_u64_at(s, al_wrap((p + 16)));
+            let pfsz = bytes_u64_at(s, al_wrap((p + 32)));
+            let pmsz = bytes_u64_at(s, al_wrap((p + 40)));
+            let end = al_wrap((va + sz));
+            let pve = al_wrap((pv + pmsz));
+            let pfe = al_wrap((po + pfsz));
+            if ((po < 0) ||
+                (pv < 0) ||
+                (pfsz < 0) ||
+                (pmsz < 0) ||
+                (pfsz > pmsz) ||
+                (pve < pv) ||
+                (pfe < po) ||
+                (pfe > s.len())) {
+                None
+            } else if ((end <= pv) || (va >= pve)) {
+                xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
+            } else if ((!((pf & 1) == 0)) &&
+                (va >= 0) &&
+                (end >= va) &&
+                (va >= pv) &&
+                (end <= al_wrap((pv + pfsz))) &&
+                (al_wrap((po + al_wrap((va - pv)))) == foff)) {
+                xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, al_wrap((hits + 1)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
-pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, i: i64, n: i64, acc: Val) -> Val {
+pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, phoff: i64, phent: i64, phnum: i64, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2459,22 +2522,34 @@ pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, i: i64, n
         let sz = bytes_u64_at(s, al_wrap((e + 16)));
         let ok = (((al_at(s, al_wrap((e + 4))) & 15) == 2) && ((shndx > 0) && (shndx < shnum)));
         let sh = (if al_truthy(&(ok)) { xcl_shdr(s, shoff, shndx) } else { None });
+        let foff = (if al_truthy(&(ok)) { al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))) } else { 0 });
         let good = if al_truthy(&(ok)) {
-            (
-                (!((al_at(sh, 1) & 4) == 0)) &&
-                (
-                    (val >= al_at(sh, 2)) &&
-                    (
-                        (al_wrap((val + sz)) <= al_wrap((al_at(sh, 2) + al_at(sh, 4)))) &&
-                        (al_wrap((al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))) + sz)) <= s.len())
-                    )
-                )
-            )
+            if (!((al_at(sh, 1) & 4) == 0)) {
+                if (sz > 0) {
+                    if (val >= al_at(sh, 2)) {
+                        if (al_wrap((val + sz)) <= al_wrap((al_at(sh, 2) + al_at(sh, 4)))) {
+                            if (al_wrap((foff + sz)) <= s.len()) {
+                                (if (phnum == 0) { true } else { xcl_ptload_ok(s, phoff, phent, phnum, 0, val, sz, foff, 0) })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        xcl_syms(s, shoff, shnum, so, stro, al_wrap((i + 1)), n, if al_truthy(&(good)) {
-            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), vec![al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))), val, sz])
+        xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, if al_truthy(&(good)) {
+            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), vec![foff, val, sz])
         } else {
             acc
         })
@@ -2489,12 +2564,22 @@ pub fn xcl_elf(s: String) -> Val {
         (!(al_at(s, 5) == 1))) {
         "not an ELF64 little-endian file"
     } else {
+        let etype = bytes_u16_at(s, 16);
         let mach = bytes_u16_at(s, 18);
+        let phoff = bytes_u64_at(s, 32);
+        let phent = bytes_u16_at(s, 54);
+        let phnum = bytes_u16_at(s, 56);
         let shoff = bytes_u64_at(s, 40);
         let shnum = bytes_u16_at(s, 60);
         let arch = (if (mach == 62) { "x86-64" } else { (if (mach == 183) { "aarch64" } else { None }) });
         if arch.is_none() {
             "unsupported ELF machine (expected x86-64 or AArch64)"
+        } else if ((!(etype == 1)) &&
+            ((phnum == 0) ||
+                (phent < 56) ||
+                (phoff < 0) ||
+                (al_wrap((phnum * phent)) > al_wrap((s.len() - phoff))))) {
+            "missing or truncated ELF program headers"
         } else if (shnum == 0) {
             "no section headers and no .symtab (build the binary with -g)"
         } else if (al_wrap((shoff + al_wrap((shnum * 64)))) > s.len()) {
@@ -2511,7 +2596,7 @@ pub fn xcl_elf(s: String) -> Val {
                 } else {
                     vec![
                         arch,
-                        xcl_syms(s, shoff, shnum, al_at(sh, 3), al_at(xcl_shdr(s, shoff, lk), 3), 0, al_wrap(al_div(al_at(sh, 4), 24)), HashMap::new())
+                        xcl_syms(s, shoff, shnum, al_at(sh, 3), al_at(xcl_shdr(s, shoff, lk), 3), phoff, phent, (if (etype == 1) { 0 } else { phnum }), 0, al_wrap(al_div(al_at(sh, 4), 24)), HashMap::new())
                     ]
                 }
             }
