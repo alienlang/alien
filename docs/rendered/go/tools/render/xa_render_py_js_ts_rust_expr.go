@@ -721,6 +721,12 @@ func xarHelperNames() any {
 		"al_map_fold",
 		"al_vec_get_or",
 		"al_list_head_or",
+		"al_f64_fma",
+		"al_f32_fma",
+		"al_f16_widen",
+		"al_f16_narrow",
+		"al_soft_fma",
+		"al_round_f32",
 		"al_div",
 		"al_mod",
 		"al_wrap",
@@ -862,7 +868,7 @@ func xarRenderPrelude(body any, lang any) any {
 				return xarPreludeRust(used)
 			}
 		}()
-		return alCat(t15Pre, t21Pre, cmt, "Alien semantics helpers used below\n", code)
+		return alCat(t15Pre, t21Pre, cmt, "Alien semantics helpers used below\n", code, xarPjtrFpxPrelude(used, lang))
 	}
 }
 
@@ -2344,6 +2350,8 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		vals := func() any { if (alEqual(lang, "rust") && alTruthy(xarT15PjtrRustWhereFnP(hn, env, stbl))) { return xarRustCoerceTraitStrArgs(args, vals1, stbl, nil) }; return vals1 }()
 		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
 		return alCat(fn, "(", stringJoin(vals, ", "), ")")
+	} else if alTruthy(xarFpxBuiltinP(hn)) {
+		return xarPjtrMCallList(xarFpxHelper(hn, n, lang), args, env, stbl, lang)
 	} else if alEqual(hn, "quote") {
 		if pairp(args) {
 			return xarRenderQuote(alHead(args), lang)

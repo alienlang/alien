@@ -3203,7 +3203,7 @@ pub fn xav_amir_has_guard_p(insts: Vec<Val>, min_frame: Val) -> bool {
 /// Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 /// label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 // local
-fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
+fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
     let flen = (if pairp(fent) { xav_list_len(fent) } else { -1 });
     if (!((flen == 5) || (flen == 6))) {
         "malformed AIR MIR function entry"
@@ -3232,7 +3232,8 @@ fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: 
                 (if ll.is_none() { HashMap::new() } else { ll }),
                 fn_entries,
                 code_lbls,
-                strict_p
+                strict_p,
+                allow_fpx
             )
         }
     }
@@ -3416,7 +3417,7 @@ fn xav_amir_pre_insts(insts: Val, idx: i64, fname: String, code_lbls: XaiStrSet,
     } else {
         let ins = head(insts);
         let alen = (if pairp(ins) { xav_list_len(ins) } else { -1 });
-        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 214))) {
+        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 226))) {
             (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..214): ", ins.to_string()), code_lbls, owners, dup_err, ll)
         } else if ((!(al_eq(head(ins), 0))) || (alen < 2)) {
             xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
@@ -3535,6 +3536,8 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
     } else if (xav_air_id(head(form)) == "air-module") {
         let (ok, msg, nf) = xav_air_verify_mod(form);
         (ok, msg, nf, 0, 0)
+    } else if (pairp(xav_mir_dump_root_of(form, "x64")) && (xav_list_len(form) == 6)) {
+        (None, "rt-air-v1 requires linked-image verification with --image", 0, 0, 0)
     } else if pairp(xav_mir_dump_root_of(form, "x64")) {
         let (serr, code_lbls, dup_err, llmaps) = xav_amir_dump_pre(form);
         if (!serr.is_none()) {
@@ -3564,10 +3567,11 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
                 } else {
                     let fn_entries = xav_amir_collect_entries(mir_fns, HashMap::new());
                     let strict_p = xav_rt_strict_unpriv_p(rt_tbls);
+                    let allow_fpx = xav_rt_image_fpx_p(rt_tbls);
                     let (b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext) = if (mir_fns.is_none() || (!dup_err.is_none())) {
     (None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
 } else {
-    xav_amir_compute_interproc(mir_fns, llmaps, vec![fn_entries, code_lbls, strict_p])
+    xav_amir_compute_interproc(mir_fns, llmaps, vec![fn_entries, code_lbls, strict_p, allow_fpx])
 };
                     let mir_nhr = if ((!mir_fns.is_none()) && dup_err.is_none() && b_err.is_none()) {
                         xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls), icache)

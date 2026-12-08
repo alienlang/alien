@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3400,11 +3400,203 @@ fn xa_be_a64_post_peep(ir: Val, call_use_m: Val, single_ret_p: Val) -> Val {
     }
 }
 
+/// Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
+// local
+fn xa_be_a64_fmls_lane(is: Val, i: Val, k: Val, ety: Val, dst: Val, off: Val, uses: Val) -> Val {
+    let ia = al_vec_ref(is, i);
+    let ib = al_vec_ref(is, al_wrap((i + 1)));
+    let ic = al_vec_ref(is, al_wrap((i + 2)));
+    let f = al_vec_ref(is, al_wrap((i + 3)));
+    let st = al_vec_ref(is, al_wrap((i + 4)));
+    let a = xa_be_a64_fmls_extract(ia, k, ety, uses);
+    let b = xa_be_a64_fmls_extract(ib, k, ety, uses);
+    let c = xa_be_a64_fmls_extract(ic, k, ety, uses);
+    let sd = xa_be_a64_fmls_single_dst(f, ety, uses);
+    let delta = al_wrap((k * (if (ety == "f64") { 8 } else { 4 })));
+    if (al_truthy(&(a)) &&
+        al_truthy(&(b)) &&
+        al_truthy(&(c)) &&
+        al_truthy(&(sd)) &&
+        (xa_air_inst_op(f) == "l.fmsub") &&
+        (xa_air_inst_args(f) == vec![tail(a), tail(b), tail(c)]) &&
+        (xa_air_inst_op(st) == "l.storex") &&
+        xa_air_inst_attrs(st).is_none() &&
+        (xa_air_inst_args(st) == vec![vec![sym("imm-type"), ety], dst, off, vec![sym("imm-i"), 1], vec![sym("imm-i"), delta], sd])) {
+        vec![head(a), head(b), head(c)]
+    } else {
+        None
+    }
+}
+
+/// Match one scalar destination consumed exactly once, so deleting or retyping it cannot affect another use.
+// local
+fn xa_be_a64_fmls_single_dst(ins: Val, ety: Val, uses: Val) -> Val {
+    let ds = xa_air_inst_dsts(ins);
+    let nm = xa_air_v_dst_name(head(ds));
+    if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_type(head(ds)) == ety) && (uses.get(nm) == 1)) {
+        vec![sym("var"), nm]
+    } else {
+        None
+    }
+}
+
+/// Match a lane extraction precisely; using bitcasts or a different lane number is not equivalent.
+// local
+fn xa_be_a64_fmls_extract(ins: Val, k: Val, ety: Val, uses: Val) -> Val {
+    if (xa_air_inst_op(ins) == "v.extract") {
+        let as_ = xa_air_inst_args(ins);
+        let v = nth(1, as_);
+        let d = xa_be_a64_fmls_single_dst(ins, ety, uses);
+        if (al_truthy(&(d)) &&
+            al_eq(xa_air_v_op_tag(v), sym("var")) &&
+            (as_ == vec![vec![sym("imm-type"), ety], v, vec![sym("imm-i"), k]])) {
+            cons(v, d)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Require the same ordered inputs, base and offset for all contiguous lane stores.
+// local
+fn xa_be_a64_fmls_lanes_p(is: Val, i: Val, k: Val, n: Val, ety: Val, dst: Val, off: Val, uses: Val, args: Val) -> Val {
+    if (k == n) {
+        true
+    } else {
+        if (xa_be_a64_fmls_lane(is, i, k, ety, dst, off, uses) == args) {
+            xa_be_a64_fmls_lanes_p(is, al_wrap((i + 5)), al_wrap((k + 1)), n, ety, dst, off, uses, args)
+        } else {
+            None
+        }
+    }
+}
+
+/// Keep the portable AIR scalarized. AArch64 can combine exactly 16 bytes into FMLS + STR Q on an Alien vector.
+// local
+fn xa_be_a64_fmls_group(is: Val, i: Val, vt: Val, uses: Val) -> Val {
+    let f = al_vec_ref(is, al_wrap((i + 3)));
+    let st = al_vec_ref(is, al_wrap((i + 4)));
+    let sa = xa_air_inst_args(st);
+    let ety = xa_air_v_dst_type(head(xa_air_inst_dsts(f)));
+    let n = (if (ety == "f64") { 2 } else { (if (ety == "f32") { 4 } else { 0 }) });
+    let ty = vec![sym("vec"), ety, n];
+    let dst = nth(1, sa);
+    let off = nth(2, sa);
+    let as_ = if ((n > 0) &&
+            (al_wrap((i + al_wrap((n * 5)))) <= is.len()) &&
+            al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(dst, vt), "val"))) &&
+            al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(off, vt), "i64")))) {
+        xa_be_a64_fmls_lane(is, i, 0, ety, dst, off, uses)
+    } else {
+        None
+    };
+    if (al_truthy(&(as_)) &&
+        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(0, as_), vt), ty))) &&
+        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(1, as_), vt), ty))) &&
+        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(2, as_), vt), ty))) &&
+        al_truthy(&(xa_be_a64_fmls_lanes_p(is, al_wrap((i + 5)), 1, n, ety, dst, off, uses, as_)))) {
+        let nm = xa_air_v_dst_name(head(xa_air_inst_dsts(f)));
+        let op = xa_air_mk_inst(vec![vec![nm, ty]], "v.a64.fmls", as_, None, xa_air_inst_src(f), None);
+        let ss = xa_air_mk_inst(
+            None,
+            "v.store",
+            vec![vec![sym("imm-type"), ty], dst, off, vec![sym("var"), nm]],
+            None,
+            None,
+            None
+        );
+        vec![al_wrap((n * 5)), op, ss]
+    } else {
+        None
+    }
+}
+
+/// Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction.
+// local
+fn xa_be_a64_fmls_candidate_p(is: Val, i: Val) -> Val {
+    (
+        (al_wrap((i + 10)) <= is.len()) &&
+        (
+            (xa_air_inst_op(al_vec_ref(is, i)) == "v.extract") &&
+            (xa_air_inst_op(al_vec_ref(is, al_wrap((i + 3)))) == "l.fmsub")
+        )
+    )
+}
+
+/// Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate.
+// local
+fn xa_be_a64_fmls_walk(bs: Val, b: Val, i: Val, vt: Val, uses: Val, changed: Val) -> Val {
+    if (b == bs.len()) {
+        if al_truthy(&(changed)) {
+            bs
+        } else {
+            None
+        }
+    } else {
+        let blk = al_vec_ref(bs, b);
+        let is = xa_air_blk_insts(blk);
+        if (i == is.len()) {
+            xa_be_a64_fmls_walk(bs, al_wrap((b + 1)), 0, vt, uses, changed)
+        } else if (!(al_truthy(&(xa_be_a64_fmls_candidate_p(is, i))))) {
+            xa_be_a64_fmls_walk(bs, b, al_wrap((i + 1)), vt, uses, changed)
+        } else {
+            let um = if al_truthy(&(uses)) {
+                uses
+            } else {
+                xa_air_opt_count_uses_blks(bs, 0, bs.len(), HashMap::new())
+            };
+            let r = xa_be_a64_fmls_group(is, i, vt, um);
+            if r.is_none() {
+                xa_be_a64_fmls_walk(bs, b, al_wrap((i + 1)), vt, um, changed)
+            } else {
+                let out = xa_be_a64_fmls_replace(is, i, r);
+                let bb = xa_air_mk_blk(
+                    b,
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    out,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                );
+                xa_be_a64_fmls_walk(vec_set(bs, b, bb), b, al_wrap((i + 2)), vt, um, true)
+            }
+        }
+    }
+}
+
+/// Replace the verified run and retain the surrounding instruction order.
+// local
+fn xa_be_a64_fmls_replace(is: Val, i: Val, r: Val) -> Val {
+    xa_air_list_to_vec(
+        xa_rev_prepend(
+            xa_air_opt_vec_to_rev_list(is, 0, i, None),
+            cons(
+                nth(1, r),
+                cons(nth(2, r), reverse(xa_air_opt_vec_to_rev_list(is, al_wrap((i + head(r))), is.len(), None)))
+            )
+        )
+    )
+}
+
+/// Run the combine before allocation so all three packed inputs and any spilled result get correct live ranges.
+// local
+fn xa_be_a64_fmls_combine(fn_: Val) -> Val {
+    let bs = xa_air_fn_blocks(fn_);
+    let out = xa_be_a64_fmls_walk(bs, 0, 0, xa_air_fn_valtbl(fn_), None, None);
+    if al_truthy(&(out)) {
+        xa_air_opt_rebuild_fn_bi(fn_, out, xa_air_fn_blkidx(fn_))
+    } else {
+        fn_
+    }
+}
+
 /// MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
 /// after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
 /// vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 pub fn xa_be_a64_ra_remat_nhr_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, nhr_m: Val, ipra_m: Val) -> Val {
-    let air_fn0 = xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00));
+    let air_fn0 = xa_be_a64_fmls_combine(xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00)));
     let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
     let mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m), air_fn, ipra_m);
     let ra0 = if al_truthy(&(fast_ra_p)) {

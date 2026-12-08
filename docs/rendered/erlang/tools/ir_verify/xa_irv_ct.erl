@@ -1773,19 +1773,24 @@ xcb_step_simd(C, St, Ins, Idx) ->
                         (Op =:= 173) orelse
                         (Op =:= 112) orelse
                         (Op =:= 133) orelse
-                        (Op =:= 214)) of
+                        (Op =:= 214) orelse
+                        (Op =:= 225) orelse
+                        (Op =:= 226)) of
                         true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
-                        false -> case al_truthy(xcb_fma_p(Op)) of
-                            true -> [
-                                xcb_reg(St, D),
-                                xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))),
-                                xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
-                            ];
-                            false -> case al_truthy(Three) of
-                                true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))];
-                                false -> case (Op =:= 158) of
-                                    true -> [D, xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, 16)];
-                                    false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))]
+                        false -> case (Op =:= 220) of
+                            true -> [xcb_reg(St, D)];
+                            false -> case al_truthy(xcb_fma_p(Op)) of
+                                true -> [
+                                    xcb_reg(St, D),
+                                    xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))),
+                                    xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
+                                ];
+                                false -> case al_truthy(Three) of
+                                    true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))];
+                                    false -> case (Op =:= 158) of
+                                        true -> [D, xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, 16)];
+                                        false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))]
+                                    end
                                 end
                             end
                         end
@@ -1866,6 +1871,11 @@ xcb_simd_float_p(Op) ->
             212,
             213,
             214,
+            215,
+            216,
+            223,
+            225,
+            226,
             184,
             185
         ]
@@ -1874,7 +1884,7 @@ xcb_simd_float_p(Op) ->
 %% Fused multiply-add forms, which also read their destination.
 % -spec xcb_fma_p(integer()) -> boolean().
 xcb_fma_p(Op) ->
-    xav_list_any_p(fun(X) -> (X =:= Op) end, [110, 125, 161, 162, 175, 176]).
+    xav_list_any_p(fun(X) -> (X =:= Op) end, [110, 125, 161, 162, 175, 176, 215, 216]).
 
 %% Three-operand AVX forms (dst, src1, src2).
 % -spec xcb_simd_three_p(integer()) -> boolean().
@@ -1930,7 +1940,14 @@ xcb_simd_op_p(Op) ->
                             199,
                             204,
                             205,
-                            206
+                            206,
+                            217,
+                            218,
+                            219,
+                            220,
+                            221,
+                            222,
+                            224
                         ]
                     )
             end
@@ -2984,13 +3001,18 @@ xcb_split_dump(Form) ->
         true -> {values, nil, nil, nil, "dump root must be a list", "x64"};
         false -> case (xav_air_id(al_car(Form)) =:= "air-module") of
             true -> {values, true, Form, nil, nil, "x64"};
-            false -> case ((is_list(Ri) andalso Ri =/= []) andalso al_truthy(xav_mir_dump_len_ok_p(Ri, Form))) of
-                true -> Ee = xav_mir_dump_ev_err(al_nth(1, Ri), al_nth(4, Form)),
-                case (Ee =:= nil orelse Ee =:= []) of
-                    true -> {values, true, al_nth(3, Form), xav_mir_dump_strip_ev_fns(al_nth(4, Form)), nil, al_nth(0, Ri)};
-                    false -> {values, nil, nil, nil, Ee, al_nth(0, Ri)}
-                end;
-                false -> {values, nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64"}
+            false -> case ((is_list(Ri) andalso Ri =/= []) andalso
+                (al_car(Ri) =:= "x64") andalso
+                (xav_list_len(Form) =:= 6)) of
+                true -> {values, nil, nil, nil, "rt-air-v1 requires linked-image verification with --image", "x64"};
+                false -> case ((is_list(Ri) andalso Ri =/= []) andalso al_truthy(xav_mir_dump_len_ok_p(Ri, Form))) of
+                    true -> Ee = xav_mir_dump_ev_err(al_nth(1, Ri), al_nth(4, Form)),
+                    case (Ee =:= nil orelse Ee =:= []) of
+                        true -> {values, true, al_nth(3, Form), xav_mir_dump_strip_ev_fns(al_nth(4, Form)), nil, al_nth(0, Ri)};
+                        false -> {values, nil, nil, nil, Ee, al_nth(0, Ri)}
+                    end;
+                    false -> {values, nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64"}
+                end
             end
         end
     end.

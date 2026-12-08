@@ -1644,7 +1644,7 @@ def xa_be_wasm_ssync_skip(blks, infos, n, across, bparams):
         outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, {})
         return xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, outs, {})
 
-# Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+# Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 def xa_be_wasm_rt_helper_routines():
     return [
         [
@@ -1730,65 +1730,6 @@ def xa_be_wasm_rt_helper_routines():
                 [sym("if"), [sym("<"), sym("a"), 0], [sym("set!"), sym("h"), [sym("-"), sym("h"), sym("b")]]],
                 [sym("if"), [sym("<"), sym("b"), 0], [sym("set!"), sym("h"), [sym("-"), sym("h"), sym("a")]]],
                 [sym("ret"), sym("h")]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_wasm_fma",
-            [[sym("a"), sym("f64")], [sym("b"), sym("f64")], [sym("c"), sym("f64")]],
-            sym("->"),
-            [sym("f64")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let*"),
-                [
-                    [sym("p"), sym("f64"), [sym("fmul"), sym("a"), sym("b")]],
-                    [sym("sa"), sym("f64"), [sym("fmul"), sym("a"), [sym("f"), 134217729.0]]],
-                    [sym("ah"), sym("f64"), [sym("fsub"), sym("sa"), [sym("fsub"), sym("sa"), sym("a")]]],
-                    [sym("al"), sym("f64"), [sym("fsub"), sym("a"), sym("ah")]],
-                    [sym("sb"), sym("f64"), [sym("fmul"), sym("b"), [sym("f"), 134217729.0]]],
-                    [sym("bh"), sym("f64"), [sym("fsub"), sym("sb"), [sym("fsub"), sym("sb"), sym("b")]]],
-                    [sym("bl"), sym("f64"), [sym("fsub"), sym("b"), sym("bh")]],
-                    [
-                        sym("e"),
-                        sym("f64"),
-                        [
-                            sym("fadd"),
-                            [
-                                sym("fadd"),
-                                [
-                                    sym("fadd"),
-                                    [sym("fsub"), [sym("fmul"), sym("ah"), sym("bh")], sym("p")],
-                                    [sym("fmul"), sym("ah"), sym("bl")]
-                                ],
-                                [sym("fmul"), sym("al"), sym("bh")]
-                            ],
-                            [sym("fmul"), sym("al"), sym("bl")]
-                        ]
-                    ],
-                    [sym("s"), sym("f64"), [sym("fadd"), sym("p"), sym("c")]],
-                    [sym("bb"), sym("f64"), [sym("fsub"), sym("s"), sym("p")]],
-                    [
-                        sym("err"),
-                        sym("f64"),
-                        [
-                            sym("fadd"),
-                            [sym("fsub"), sym("p"), [sym("fsub"), sym("s"), sym("bb")]],
-                            [sym("fsub"), sym("c"), sym("bb")]
-                        ]
-                    ],
-                    [sym("r"), sym("f64"), [sym("fadd"), sym("s"), [sym("fadd"), sym("e"), sym("err")]]]
-                ],
-                [
-                    sym("if"),
-                    [sym("f=="), [sym("fsub"), sym("r"), sym("r")], [sym("f"), 0.0]],
-                    [
-                        sym("if"),
-                        [sym("f=="), [sym("fsub"), sym("e"), sym("e")], [sym("f"), 0.0]],
-                        [sym("ret"), sym("r")]
-                    ]
-                ],
-                [sym("ret"), [sym("fadd"), [sym("fmul"), sym("a"), sym("b")], sym("c")]]
             ]
         ],
         [
@@ -4366,7 +4307,7 @@ def xa_be_wasm_simd_fn(fn, ty, np, mc):
     fx = xa_be_wasm_mk_fx(fn, None, None, None, mc)
     r = xa_be_wasm_emit_body(fn, fx, mc)
     pp = xa_obj_wasm_pp_body(reverse(head(r)), np, reverse(fx.get("ltypes")), [126], 0)
-    return [ty, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 3, {}), nth(3, pp), None)]
+    return [ty, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 4, {}), nth(3, pp), None)]
 
 # Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
 def xa_be_wasm_simd_copy_encode(fs, cases, i, mc, bodies, exports):
@@ -4378,8 +4319,8 @@ def xa_be_wasm_simd_copy_encode(fs, cases, i, mc, bodies, exports):
     else:
         return xa_be_wasm_simd_copy_encode(tail(fs), tail(cases), al_wrap((i + 1)), mc, cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies), cons([str(head(head(cases))), 0, i], exports))
 
-# Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-# host.fma (rt_wasm_fma, function 1).
+# Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+# These host stubs exercise lane assembly, not the precision of the production soft helpers.
 def xa_be_wasm_simd_fixture_bytes():
     parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture())
     m = (raise_err(tail(parsed)) if al_truthy(xa_air_err_p(parsed)) else tail(parsed))
@@ -4389,17 +4330,24 @@ def xa_be_wasm_simd_fixture_bytes():
         if al_truthy(head(check))
         else raise_err(xa_air_drv_join_errs(nth(1, check), ""))
     )
-    infos = map_put(map_put(map_put({}, "rt_wasm_fma", [1]), "rt_wasm_oob_trap", [0]), "__wasm_chk16_off", [2])
+    infos = map_put(map_put(map_put(map_put({}, "rt_fma_soft_f64", [1]), "rt_fma_soft_f32", [2]), "rt_wasm_oob_trap", [0]), "__wasm_chk16_off", [3])
     mc = map_put(map_put({}, "nogc", {}), "fns", infos)
     chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc))
-    copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 4, mc, [xa_be_wasm_simd_fn(head(fs), 0, 0, mc), [3, None, reverse(chk)]], [["simd_run", 0, 3], ["memory", 2, 0]])
+    copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 5, mc, [xa_be_wasm_simd_fn(head(fs), 0, 0, mc), [3, None, reverse(chk)]], [["simd_run", 0, 4], ["memory", 2, 0]])
     return xa_obj_wasm_emit(
         [
             cons(
                 sym("types"),
-                [[None, [126]], [[124, 124, 124], [124]], [None, None], [[126, 126], [127]], [[126], [126]]]
+                [
+                    [None, [126]],
+                    [[124, 124, 124], [124]],
+                    [None, None],
+                    [[126, 126], [127]],
+                    [[126], [126]],
+                    [[125, 125, 125], [125]]
+                ]
             ),
-            cons(sym("imports"), [["host", "trap", 2], ["host", "fma", 1]]),
+            cons(sym("imports"), [["host", "trap", 2], ["host", "fma", 1], ["host", "fma", 5]]),
             cons(sym("funcs"), head(copies)),
             cons(sym("memory"), [1, 1]),
             cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0, {})),

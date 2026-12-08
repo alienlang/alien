@@ -111,13 +111,15 @@ def xav_mir_dump_root_of(form, arch: str) -> Any:
     else:
         return None
 
-# True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
-# `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+# Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject.
 def xav_mir_dump_len_ok_p(ri, form) -> bool:
     n = xav_list_len(form)
     return (
         al_bool(al_num_eq(n, 5)) or
-        (pairp(ri) and (al_equal(nth(1, ri), 2) and al_bool(al_num_eq(n, 6))))
+        (
+            pairp(ri) and
+            (al_equal(head(ri), "x64") and (al_equal(nth(1, ri), 2) and al_bool(al_num_eq(n, 6))))
+        )
     )
 
 # `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
@@ -243,7 +245,11 @@ def xav_amir_rrip_raw_lbl_p(lbl, code_lbls: XaiStrSet) -> bool:
             (
                 True
                 if al_equal(lbl, "rt_has_avx2_fma")
-                else (True if al_equal(lbl, "rt_has_fsgsbase") else xav_str_starts_with_p(lbl, "xpc_"))
+                else (
+                    True
+                    if al_equal(lbl, "rt_has_f16c")
+                    else (True if al_equal(lbl, "rt_has_fsgsbase") else xav_str_starts_with_p(lbl, "xpc_"))
+                )
             )
             if (not ((not (code_lbls is None)) and (lbl in code_lbls)))
             else None
@@ -808,7 +814,7 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
 # minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 # SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 # probe 182); label ops route to `xav-amir-check-inst-labels`.
-def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
+def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
     else:
@@ -816,12 +822,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 214) or
+            (op > 226) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..214: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..226: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -848,6 +854,17 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid vpmovsxdq-ym operand in op 171")
+            elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
+                return al_or(
+                    xav_check_fpx_inst(ins, fn_name, idx, op, alen),
+                    lambda: (
+                        None
+                        if al_truthy(allow_fpx)
+                        else (fn_name + "@" + str(idx) + ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
+                    )
+                )
+            elif al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224):
+                return xav_check_fpx_inst(ins, fn_name, idx, op, alen)
             elif al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213):
                 if (al_num_eq(alen, 4) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
@@ -1199,15 +1216,15 @@ def xav_amir_check_inst_labels[V](ins: list[Any], fn_name: str, idx: int, local_
         return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
 
 # Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-def xav_amir_check_bounds_loop[V](insts: list[Any], idx: int, fn_name: str, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
+def xav_amir_check_bounds_loop[V](insts: list[Any], idx: int, fn_name: str, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool):
     if (insts is None):
         return None
     else:
-        e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p)
+        e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
         if (not (e is None)):
             return e
         else:
-            return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p)
+            return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
 
 # RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 # (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
@@ -2023,7 +2040,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 214) or
+            (op > 226) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or

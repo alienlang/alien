@@ -94,6 +94,10 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     } else if (name == "bits->f64") {
         vec![1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"]
+    } else if (name == "f16-bits->f32") {
+        vec![1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"]
+    } else if (name == "f32->f16-bits") {
+        vec![1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"]
     } else if (name == "i64-popcnt") {
         vec![1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     } else if (name == "i64-ctz") {
@@ -208,7 +212,11 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         "str"
     } else if ((argc == 1) && (hn == "f64->bits")) {
         "int"
-    } else if ((argc == 1) && (hn == "bits->f64")) {
+    } else if ((argc == 1) && al_truthy(&(xa_str_in(hn, "bits->f64", "f16-bits->f32")))) {
+        "f64"
+    } else if ((argc == 1) && (hn == "f32->f16-bits")) {
+        1
+    } else if ((argc == 3) && al_truthy(&(xa_str_in(hn, "f64-fma", "f32-fma")))) {
         "f64"
     } else if al_truthy(&(xa_word_keccak_p(hn, argc))) {
         "str"
@@ -252,7 +260,7 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         }
     } else if ((argc == 4) && al_truthy(&(xa_word_aead4_p(hn)))) {
         "str"
-    } else if ((argc == 1) && (hn == "bits->f64")) {
+    } else if ((argc == 1) && al_truthy(&(xa_str_in(hn, "bits->f64", "f16-bits->f32")))) {
         "int"
     } else if al_truthy(&(xa_word_keccak_p(hn, argc))) {
         if (idx == 0) {

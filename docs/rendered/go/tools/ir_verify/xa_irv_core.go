@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 112 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -2104,6 +2104,62 @@ func xavI64OkP(x any) bool {
 		(x <= alBigInt("18446744073709551615")))
 }
 
+// Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+func xavCheckFpxInst(ins any, fnName string, idx int64, op int64, alen int64) *string {
+	s := xavI2(ins)
+	u := xavI3(ins)
+	ok := alAnd(
+		xavRegOkP(xavI1(ins)),
+		func() any {
+			return func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 215, 216:
+					return alAnd(
+						(alen == 4),
+						func() any {
+							return alAnd(xavRegOkP(s), func() any { return xavRegOkP(u) })
+						},
+					)
+				case 220:
+					return alAnd(
+						(alen == 3),
+						func() any {
+							return alAnd(fixnump(s), func() any { return ((s >= 0) && (s <= 255)) })
+						},
+					)
+				case 221, 223:
+					return alAnd(
+						(alen == 4),
+						func() any {
+							return alAnd(
+								xavRegOkP(s),
+								func() any {
+									return alAnd(fixnump(u), func() any { return ((u >= 0) && (u <= 255)) })
+								},
+							)
+						},
+					)
+				case 226:
+					return alAnd(
+						(alen == 4),
+						func() any {
+							return alAnd(xavRegOkP(s), func() any { return alAnd(fixnump(u), func() any { return (u == 0) }) })
+						},
+					)
+				default:
+					return alAnd((alen == 3), func() any { return xavRegOkP(s) })
+				}
+			}()
+		},
+	)
+	if alTruthy(ok) {
+		return nil
+	} else {
+		return alCat(fnName, "@", alStr(idx), ": invalid numeric SIMD operand in op ", alStr(op))
+	}
+}
+
 // Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 func xavLblOperandOkP(x any) bool {
 	return ((stringp(x) && (alLen(x) > 0)) || numberp(x))
@@ -3011,7 +3067,7 @@ func xavX64LowerEdgeNonEdges() []any {
 
 // RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 func xavX64LowerEdgeDataSyms() []any {
-	return []any{"rt_has_fsgsbase", "rt_has_avx2_fma"}
+	return []any{"rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"}
 }
 
 // True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.

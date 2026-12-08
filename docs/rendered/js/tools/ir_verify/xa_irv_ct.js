@@ -1470,11 +1470,13 @@ function xcbStepSimd(c, st, ins, idx) {
     (op === 173n) ||
     (op === 112n) ||
     (op === 133n) ||
-    (op === 214n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : (al_truthy(xcbFmaP(op)) ? [
+    (op === 214n) ||
+    (op === 225n) ||
+    (op === 226n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : ((op === 220n) ? [xcbReg(st, d)] : (al_truthy(xcbFmaP(op)) ? [
     xcbReg(st, d),
     xcbReg(st, al_wrap((16n + nth(2n, ins)))),
     xcbReg(st, al_wrap((16n + nth(3n, ins))))
-  ] : (al_truthy(three) ? [xcbReg(st, al_wrap((16n + nth(2n, ins)))), xcbReg(st, al_wrap((16n + nth(3n, ins))))] : ((op === 158n) ? [d, xcbReg(st, al_wrap((16n + nth(2n, ins)))), xcbReg(st, 16n)] : [xcbReg(st, d), xcbReg(st, al_wrap((16n + nth(2n, ins))))]))))))));
+  ] : (al_truthy(three) ? [xcbReg(st, al_wrap((16n + nth(2n, ins)))), xcbReg(st, al_wrap((16n + nth(3n, ins))))] : ((op === 158n) ? [d, xcbReg(st, al_wrap((16n + nth(2n, ins)))), xcbReg(st, 16n)] : [xcbReg(st, d), xcbReg(st, al_wrap((16n + nth(2n, ins))))])))))))));
   const avs2 = xavListFold(
     ((acc, v) => {
       if (numberp(v)) {
@@ -1550,6 +1552,11 @@ function xcbSimdFloatP(op) {
       212n,
       213n,
       214n,
+      215n,
+      216n,
+      223n,
+      225n,
+      226n,
       184n,
       185n
     ]
@@ -1563,7 +1570,7 @@ function xcbFmaP(op) {
     ((x) => {
       return al_bool((x === op));
     }),
-    [110n, 125n, 161n, 162n, 175n, 176n]
+    [110n, 125n, 161n, 162n, 175n, 176n, 215n, 216n]
   );
 }
 
@@ -1643,7 +1650,14 @@ function xcbSimdOpP(op) {
           199n,
           204n,
           205n,
-          206n
+          206n,
+          217n,
+          218n,
+          219n,
+          220n,
+          221n,
+          222n,
+          224n
         ]
       )
     )
@@ -2649,6 +2663,8 @@ function xcbSplitDump(form) {
     return [null, null, null, "dump root must be a list", "x64"];
   } else if (al_equal(xavAirId(head(form)), "air-module")) {
     return [true, form, null, null, "x64"];
+  } else if ((pairp(ri) && al_equal(head(ri), "x64") && (xavListLen(form) === 6n))) {
+    return [null, null, null, "rt-air-v1 requires linked-image verification with --image", "x64"];
   } else if ((pairp(ri) && al_truthy(xavMirDumpLenOkP(ri, form)))) {
     const ee = xavMirDumpEvErr(nth(1n, ri), nth(4n, form));
     if ((ee === null)) {

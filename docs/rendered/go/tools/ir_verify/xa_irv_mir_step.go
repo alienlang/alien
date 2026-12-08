@@ -3892,7 +3892,7 @@ func xavAmirHasGuardP(insts []any, minFrame any) bool {
 // Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 // label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 // local
-func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
+func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, allowFpx bool) any {
 	flen := func() any { if pairp(fent) { return xavListLen(fent) }; return -1 }()
 	if (!((flen == 5) || (flen == 6))) {
 		return "malformed AIR MIR function entry"
@@ -3918,6 +3918,7 @@ func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSe
 				fnEntries,
 				codeLbls,
 				strictP,
+				allowFpx,
 			)
 		}
 	}
@@ -4144,7 +4145,7 @@ func xavAmirPreInsts(insts any, idx int64, fname string, codeLbls XaiStrSet, own
 	} else {
 		ins := alHead(insts)
 		alen := func() any { if pairp(ins) { return xavListLen(ins) }; return -1 }()
-		if (!((alen > 0) && numberp(alHead(ins)) && (alHead(ins) >= 0) && (alHead(ins) <= 214))) {
+		if (!((alen > 0) && numberp(alHead(ins)) && (alHead(ins) >= 0) && (alHead(ins) <= 226))) {
 			return alValues(alCat(fname, "@", alStr(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..214): ", alStr(ins)), codeLbls, owners, dupErr, ll)
 		} else if ((!(alEq(alHead(ins), 0))) || (alen < 2)) {
 			return xavAmirPreInsts(alTail(insts), alWrap((idx + 1)), fname, codeLbls, owners, dupErr, ll)
@@ -4271,6 +4272,8 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
 		ok, msg, nf := xavAirVerifyMod(form)
 		return alValues(ok, msg, nf, 0, 0)
+	} else if (pairp(xavMirDumpRootOf(form, "x64")) && (xavListLen(form) == 6)) {
+		return alValues(nil, "rt-air-v1 requires linked-image verification with --image", 0, 0, 0)
 	} else if pairp(xavMirDumpRootOf(form, "x64")) {
 		serr, codeLbls, dupErr, llmaps := xavAmirDumpPre(form)
 		if (!(serr == nil)) {
@@ -4292,7 +4295,8 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 				} else {
 					fnEntries := xavAmirCollectEntries(mirFns, map[any]any{})
 					strictP := xavRtStrictUnprivP(rtTbls)
-					bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return alValues(nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}) }; return xavAmirComputeInterproc(mirFns, llmaps, []any{fnEntries, codeLbls, strictP}) }()
+					allowFpx := xavRtImageFpxP(rtTbls)
+					bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return alValues(nil, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}) }; return xavAmirComputeInterproc(mirFns, llmaps, []any{fnEntries, codeLbls, strictP, allowFpx}) }()
 					mirNhr := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeNhrSet(mirFns, nth(0, rtTbls), icache) }; return map[any]any{} }()
 					mirIpra := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeIpra(mirFns, mirNhr, icache) }; return map[any]any{} }()
 					dumpNoTc := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirDumpNoTcP(mirFns) }; return nil }()

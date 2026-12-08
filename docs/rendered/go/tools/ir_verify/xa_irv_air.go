@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -355,14 +355,22 @@ func xavAirFnHasAllocEffP(attrs any) bool {
 	}
 }
 
-// Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
+// Parse type forms, preserving lane type and count for vector operations with mixed shapes.
 func xavAirTypeStr(ty any) string {
-	if symbolp(ty) {
-		return alStr(ty)
-	} else if stringp(ty) {
-		return stringDowncase(ty)
-	} else if (pairp(ty) && (alEqual(xavAirId(alHead(ty)), "v") || alEqual(xavAirId(alHead(ty)), "vec"))) {
-		return "vec"
+	if (symbolp(ty) || stringp(ty)) {
+		s := func() any { if symbolp(ty) { return alStr(ty) }; return stringDowncase(ty) }()
+		if alTruthy(xavAirVecTyP(s)) {
+			return "unknown"
+		} else {
+			return s
+		}
+	} else if (pairp(ty) &&
+		(xavListLen(ty) == 3) &&
+		(alEqual(xavAirId(alHead(ty)), "v") || alEqual(xavAirId(alHead(ty)), "vec")) &&
+		alTruthy(xavAirTyInP(xavAirId(nth(1, ty)), "scalar")) &&
+		alTruthy(fixnump(nth(2, ty))) &&
+		(nth(2, ty) > 0)) {
+		return alCat("vec:", xavAirId(nth(1, ty)), ":", alStr(nth(2, ty)))
 	} else {
 		return "unknown"
 	}
@@ -1693,6 +1701,11 @@ func xavAirOpRows() []any {
 		[]any{"v.max", 2, 2, nil},
 		[]any{"v.div", 2, 2, nil},
 		[]any{"v.sqrt", 1, 1, nil},
+		[]any{"v.sdot", 3, 3, nil},
+		[]any{"v.f16.widen", 2, 2, nil},
+		[]any{"v.f16.narrow", 2, 2, nil},
+		[]any{"l.f16.widen", 1, 1, nil},
+		[]any{"l.f16.narrow", 1, 1, nil},
 		[]any{"v.or", 2, 2, nil},
 		[]any{"v.and", 2, 2, nil},
 		[]any{"v.xor", 2, 2, nil},
@@ -2258,8 +2271,13 @@ func xavAirVarOpndP(x any) bool {
 	return (symbolp(x) && (!(x == nil)) && (!(alEq(x, true))))
 }
 
-// Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
-// (v ELEM LANES) SIMD type to.
+// Recognize canonical lane-typed vectors, excluding malformed vector type forms.
+// local
+func xavAirVecTyP(ty any) bool {
+	return (stringp(ty) && alTruthy(xavStrStartsWithP(ty, "vec:")))
+}
+
+// Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
 func xavAirValidTyP(ty any) bool {
 	return (stringp(ty) &&
 		(alEqual(ty, "val") ||
@@ -2271,7 +2289,7 @@ func xavAirValidTyP(ty any) bool {
 			alEqual(ty, "b1") ||
 			alEqual(ty, "f64") ||
 			alEqual(ty, "f32") ||
-			alEqual(ty, "vec")))
+			alTruthy(xavAirVecTyP(ty))))
 }
 
 // Unboxed raw integer types i8..i64 (xa-air-v-raw-int-type-p).
@@ -2300,6 +2318,8 @@ func xavAirBitcastBytes(ty any) int64 {
 func xavAirTyInP(ty any, cls string) bool {
 	if (!stringp(ty)) {
 		return nil
+	} else if alEqual(cls, "vec") {
+		return xavAirVecTyP(ty)
 	} else if alEqual(cls, "raw-int") {
 		return xavAirRawIntTyP(ty)
 	} else if alEqual(cls, "float") {
@@ -2682,7 +2702,7 @@ func xavAirMemValueErr(dsts XaiStrPairList, op string, mty string, rem any, valT
 	if alTruthy(xavAirMemLoadOpP(op)) {
 		if (!(pairp(dsts) && (alTail(dsts) == nil))) {
 			return alCat(op, " requires exactly 1 destination")
-		} else if (alEqual(op, "v.load") && (!(alEqual(d0, "vec")))) {
+		} else if (alEqual(op, "v.load") && (!alTruthy(xavAirVecTyP(d0)))) {
 			return "v.load must produce a vec destination"
 		} else if (!(alEqual(d0, mty))) {
 			return alCat(op, " destination type ", xavAirTyName(d0), " mismatches (type ", mty, ")")
@@ -2726,7 +2746,7 @@ func xavAirMemValueErr(dsts XaiStrPairList, op string, mty string, rem any, valT
 			xavAirNoDstErr(dsts, op),
 			func() any {
 				return alOr(
-					func() any { if alEqual(mty, "vec") { return nil }; return "v.store (type T) must be a vector type" }(),
+					func() any { if alTruthy(xavAirVecTyP(mty)) { return nil }; return "v.store (type T) must be a vector type" }(),
 					func() any {
 						return xavAirOpndInErr(xavAirNthOpnd(rem, 2), "vec", valTy, "v.store value")
 					},
@@ -3331,8 +3351,66 @@ func xavAirHTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 	}
 }
 
-// Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
-// operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
+// Check the mixed-shape signed dot and binary16 forms without relying on a compiler-side type check.
+// local
+func xavAirFpxTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrMap) *string {
+	a := xavAirNthOpnd(args, 0)
+	b := xavAirNthOpnd(args, 1)
+	ty := xavAirOpndTy(b, valTy)
+	if alEqual(op, "l.f16.widen") {
+		return alOr(xavAirDst1Err(dsts, "f32", op), func() any { return xavAirOpndInErr(a, "i64", valTy, op) })
+	} else if alEqual(op, "l.f16.narrow") {
+		return alOr(xavAirDst1Err(dsts, "i64", op), func() any { return xavAirOpndInErr(a, "f32", valTy, op) })
+	} else if alEqual(op, "v.f16.widen") {
+		return alOr(
+			xavAirDst1Err(dsts, "vec:f32:4", op),
+			func() any {
+				return alOr(
+					xavAirOpndInErr(a, "vec:i16:8", valTy, op),
+					func() any {
+						return func() any {
+							if (alTruthy(xavAirIntImmP(b)) &&
+								(xavListLen(b) == 2) &&
+								(alEqual(nth(1, b), 0) || alEqual(nth(1, b), 1))) {
+								return nil
+							} else {
+								return "v.f16.widen requires an (i 0) or (i 1) half selector"
+							}
+						}()
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "v.f16.narrow") {
+		return alOr(
+			xavAirDst1Err(dsts, "vec:i16:8", op),
+			func() any {
+				return xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0)
+			},
+		)
+	} else {
+		return alOr(
+			xavAirDst1Err(dsts, "vec:i32:4", op),
+			func() any {
+				return alOr(
+					xavAirOpndInErr(a, "vec:i32:4", valTy, op),
+					func() any {
+						return func() any {
+							if ((alEqual(ty, "vec:i16:8") || alEqual(ty, "vec:i8:16")) &&
+								alEqual(ty, xavAirOpndTy(xavAirNthOpnd(args, 2), valTy))) {
+								return nil
+							} else {
+								return "v.sdot requires matching i8x16 or i16x8 operands"
+							}
+						}()
+					},
+				)
+			},
+		)
+	}
+}
+
+// Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrMap) *string {
 	mty := xavAirLeadTy(args)
 	rem := xavAirAfterTy(args)
@@ -3378,7 +3456,7 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 			},
 		)
 	} else if alEqual(op, "v.extract") {
-		if (!(stringp(mty) && (alEqual(mty, "vec") || alTruthy(xavAirTyInP(mty, "scalar"))))) {
+		if (!(stringp(mty) && (alTruthy(xavAirVecTyP(mty)) || alTruthy(xavAirTyInP(mty, "scalar"))))) {
 			return "v.extract needs a leading lane or vector (type T)"
 		} else if (!(pairp(dsts) && (alTail(dsts) == nil) && alEqual(d0, mty))) {
 			return "v.extract needs one destination of its (type T)"
@@ -3593,6 +3671,12 @@ func xavAirOpTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStr
 				return xavAirCloNewErr(args, valTy, sigm, bclos)
 			},
 		)
+	} else if (alEqual(op, "v.sdot") ||
+		alEqual(op, "v.f16.widen") ||
+		alEqual(op, "v.f16.narrow") ||
+		alEqual(op, "l.f16.widen") ||
+		alEqual(op, "l.f16.narrow")) {
+		return xavAirFpxTypingErr(dsts, op, args, valTy)
 	} else if alTruthy(xavAirOpFamilyP(op, "v.")) {
 		return xavAirVTypingErr(dsts, op, args, valTy)
 	} else if alTruthy(xavAirOpFamilyP(op, "h.")) {

@@ -2071,6 +2071,21 @@ def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
                 )
             )
         )
+    elif al_equal(opstr, "v.fma"):
+        return (
+            al_bool((not pairp(tail(tail(args))))) or
+            (
+                al_bool((xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0)) or
+                (
+                    al_bool((xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0)) or
+                    (
+                        al_bool((xa_be_x64_ra_op_xmm(nth(2, args), vmap, loc_map) < 0)) or
+                        al_bool((not (al_equal(nth(0, xa_be_x64_vec_info(d0_ty)), "f64") or
+                            al_equal(nth(0, xa_be_x64_vec_info(d0_ty)), "f32"))))
+                    )
+                )
+            )
+        )
     elif al_equal(opstr, "v.sqrt"):
         return (al_bool((not pairp(rem))) or al_bool((xa_be_x64_ra_op_xmm(head(rem), vmap, loc_map) < 0)))
     elif al_equal(opstr, "v.broadcast"):

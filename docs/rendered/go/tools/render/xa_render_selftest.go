@@ -1,6 +1,8 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 69 effectful]
-// effects: sys-exec=19
+// [Alien pure view (go) | 93 fns, 0 structs | 70 effectful]
+// effects: sys-exec=20
 package alien
+
+import alMath "math"
 
 // Alien semantics helpers used below
 type AlSym string
@@ -205,6 +207,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alInf(sign float64) float64 { var z float64; return sign / z }
+func alNegZero() float64 { var z float64; return -z }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -219,6 +222,18 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alF16Narrow(x float64) int64 {
+	bits := alMath.Float32bits(float32(x))
+	sign, exp, frac := (bits>>16)&0x8000, (bits>>23)&255, bits&0x7fffff
+	if exp == 255 && frac != 0 { return 0x7e00 }
+	if exp >= 143 { return int64(sign | 0x7c00) }
+	if exp < 102 { return int64(sign) }
+	var base, shift, mant uint32 = 0, 126 - exp, frac | 0x800000
+	if exp >= 113 { base, shift, mant = (exp-112)<<10, 13, frac }
+	// Add half minus one, plus the retained bit for ties-to-even.
+	rounded := (mant + ((1<<(shift-1))-1) + ((mant>>shift)&1)) >> shift
+	return int64(sign | (base + rounded))
+}
 
 // Assert that none of `needles` appear in pre-bound haystack `h`.
 // macro
@@ -2317,7 +2332,11 @@ func xarStFloatLiterals(td any) any {
 		xarStMRender(
 			forms,
 			py("py")(js("js"), ts("ts"), rs("rust")),
-			xarStFloatCheck(td, py, js, ts, rs),
+			func() any {
+				litsOk := xarStFloatCheck(td, py, js, ts, rs)
+				builtinsOk := xarStFpxCheck(td)
+				return alAnd(litsOk, func() any { return builtinsOk })
+			}(),
 		),
 	)
 }
@@ -2400,7 +2419,103 @@ func xarStFloatCheck(td any, py any, js any, ts any, rs any) any {
 	)
 }
 
-// JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+// Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
+// local
+// !caps: (!io !fs !exec)
+func xarStFpxCheck(td any) any {
+	return xarWithParsed(
+		"float-builtins",
+		forms,
+		alCat("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n", "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n", "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n", "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n", "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+		xarStMRender(
+			forms,
+			py("py")(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go_("go")),
+			func() any {
+				txtOk := alAnd(
+					xarHasAll(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)"),
+					func() any {
+						return alAnd(
+							xarHasAll(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n"),
+							func() any {
+								return alAnd(
+									xarHasAll(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()"),
+									func() any {
+										return alAnd(
+											xarHasAll(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)"),
+											func() any {
+												return xarHasAll(
+													go_,
+													"import alMath \"math\"",
+													"alMath.FMA",
+													"alMath.Nextafter",
+													"alMath.Float32bits",
+													"alF16Narrow(alNegZero())",
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+				nodeb := xarWhichCached("node", td)
+				pyb := xarWhichCached("python3", td)
+				jsOk, jsDet := xarExecExpect(
+				"node",
+				nodeb,
+				[]any{nodeb, "-"},
+				alCat(js, "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n", "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n", "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n", "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"),
+				"true",
+				"float-builtins node execution",
+				xarPathJoin(td, "fpx.js"),
+			)
+				pyOk, pyDet := xarExecExpect(
+				"python3",
+				pyb,
+				[]any{pyb, "-"},
+				alCat(py, "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n", "assert math.copysign(1, widen_half(0x18000)) == -1\n", "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n", "print('ok')\n"),
+				"ok",
+				"float-builtins python execution",
+				xarPathJoin(td, "fpx.py"),
+			)
+				pyFma := func() any {
+					if alEqual(pyb, "") {
+						return ""
+					} else {
+						probe := sysExec([]any{pyb, "-c", "from math import fma"}, "")
+						if (alHead(probe) == 0) {
+							return pyb
+						} else {
+							return ""
+						}
+					}
+				}()
+				dfmaOk := xarExecExpectOk(
+					"Python 3.13+ with math.fma",
+					pyFma,
+					[]any{pyFma, "-"},
+					alCat(py, "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"),
+					"ok",
+					"float-builtins Python f64-fma execution",
+					xarPathJoin(td, "fpx-f64.py"),
+				)
+				return xarStReport(
+					"float-builtins",
+					alAnd(
+						txtOk,
+						func() any {
+							return alAnd(jsOk, func() any { return alAnd(pyOk, func() any { return dfmaOk }) })
+						},
+					),
+					alCat("mappings=", xarStMTf(txtOk), "; Python=", pyDet, "; Node=", jsDet),
+				)
+			}(),
+		),
+	)
+}
+
+// JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 // and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 // !caps: (!io !fs !exec)
 func xarStJsInts(td any) any {

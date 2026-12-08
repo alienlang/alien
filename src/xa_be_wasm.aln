@@ -1056,7 +1056,7 @@
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs
 ;;; ============================================================================
 
-;; Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+;; Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 (def xa-be-wasm-rt-helper-routines ()
   '(
     (routine "rt_wasm_bswap64" ((x i64)) -> (i64)
@@ -1084,26 +1084,6 @@
         (if (< a 0) (set! h (- h b)))
         (if (< b 0) (set! h (- h a)))
         (ret h)))
-
-    ;; Fused multiply-add via Dekker TwoProduct + TwoSum (exact product error, single final rounding of the
-    ;; compensated sum); non-finite or overflowing intermediates fall back to a*b+c.
-    (routine "rt_wasm_fma" ((a f64) (b f64) (c f64)) -> (f64)
-      (attrs noguard)
-      (let* ((p f64 (fmul a b))
-             (sa f64 (fmul a (f 134217729.0)))
-             (ah f64 (fsub sa (fsub sa a)))
-             (al f64 (fsub a ah))
-             (sb f64 (fmul b (f 134217729.0)))
-             (bh f64 (fsub sb (fsub sb b)))
-             (bl f64 (fsub b bh))
-             (e f64 (fadd (fadd (fadd (fsub (fmul ah bh) p) (fmul ah bl)) (fmul al bh)) (fmul al bl)))
-             (s f64 (fadd p c))
-             (bb f64 (fsub s p))
-             (err f64 (fadd (fsub p (fsub s bb)) (fsub c bb)))
-             (r f64 (fadd s (fadd e err))))
-        (if (f== (fsub r r) (f 0.0))
-          (if (f== (fsub e e) (f 0.0)) (ret r)))
-        (ret (fadd (fmul a b) c))))
 
     ;; Fill [p+8, p+align8(n)) with v; for heap-pointer fills outside the nursery (or inside an arena) record barriers.
     (routine "rt_wasm_alloc_fill" ((p i64) (n i64) (v i64) (wbs i64) (valp i64)) -> ()
@@ -2931,7 +2911,7 @@
   (let* ((fx (xa-be-wasm-mk-fx fn nil nil nil mc))
          (r (xa-be-wasm-emit-body fn fx mc))
          (pp (xa-obj-wasm-pp-body (reverse (car r)) np (reverse (get fx "ltypes")) (list 126) 0)))
-    (list ty (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (xa-obj-wasm-pp-imp-map 0 3 (map)) (nth 3 pp) nil))))
+    (list ty (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (xa-obj-wasm-pp-imp-map 0 4 (map)) (nth 3 pp) nil))))
 
 ;; Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
 (def xa-be-wasm-simd-copy-encode (fs cases i mc bodies exports)
@@ -2942,23 +2922,23 @@
       (cons (xa-be-wasm-simd-fn (car fs) 4 1 mc) bodies)
       (cons (list (str (car (car cases))) 0 i) exports))))
 
-;; Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-;; host.fma (rt_wasm_fma, function 1).
+;; Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+;; These host stubs exercise lane assembly, not the precision of the production soft helpers.
 (def xa-be-wasm-simd-fixture-bytes ()
   (let* ((parsed (xa-air-parse-mod (xa-be-wasm-simd-fixture)))
          (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
          (check (xa-air-verify-mod-opts m t))
          (fs (if (car check) (xa-air-mod-funcs m) (error (xa-air-drv-join-errs (nth 1 check) ""))))
-         (infos (put (put (put (map) "rt_wasm_fma" (list 1)) "rt_wasm_oob_trap" (list 0)) "__wasm_chk16_off" (list 2)))
+         (infos (put (put (put (put (map) "rt_fma_soft_f64" '(1)) "rt_fma_soft_f32" '(2))
+                     "rt_wasm_oob_trap" '(0)) "__wasm_chk16_off" '(3)))
          (mc (put (put (map) "nogc" (map)) "fns" infos))
          (chk (nth 1 (xa-be-wasm-stub-body "__wasm_chk16_off" mc)))
-         (copies (xa-be-wasm-simd-copy-encode (cdr fs) (xa-be-wasm-simd-copy-cases) 4 mc
+         (copies (xa-be-wasm-simd-copy-encode (cdr fs) (xa-be-wasm-simd-copy-cases) 5 mc
                    (list (xa-be-wasm-simd-fn (car fs) 0 0 mc) (list 3 nil (reverse chk)))
-                   (list (list "simd_run" 0 3) (list "memory" 2 0)))))
+                   (list (list "simd_run" 0 4) (list "memory" 2 0)))))
     (xa-obj-wasm-emit
-      (list (cons 'types (list (list nil (list 126)) (list (list 124 124 124) (list 124)) (list nil nil)
-                              (list (list 126 126) (list 127)) (list (list 126) (list 126))))
-            (cons 'imports (list (list "host" "trap" 2) (list "host" "fma" 1)))
+      (list (cons 'types '((nil (126)) ((124 124 124) (124)) (nil nil) ((126 126) (127)) ((126) (126)) ((125 125 125) (125))))
+            (cons 'imports '(("host" "trap" 2) ("host" "fma" 1) ("host" "fma" 5)))
             (cons 'funcs (car copies))
             (cons 'memory (list 1 1))
             (cons 'globals (xa-be-wasm-globals 61440 0 0 (map)))

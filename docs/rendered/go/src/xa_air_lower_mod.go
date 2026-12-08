@@ -4206,12 +4206,14 @@ func xaAirLRccHead(e any) any {
 	}
 }
 
-// 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+// Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 // (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 // builtins).
 func xaAirLRccF64OpClass(hn any, fnSigs any) any {
 	if alTruthy(xaSbHasP(hn, fnSigs)) {
 		return 0
+	} else if (alEqual(hn, "f64-fma") || alEqual(hn, "f32-fma")) {
+		return 3
 	} else if (alEqual(hn, "f64+") ||
 		alEqual(hn, "f64-") ||
 		alEqual(hn, "f64*") ||
@@ -4248,7 +4250,9 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 			rg := nth(3, xaSbGetVal(hn, fnSigs))
 			return (pairp(rg) && (alTail(rg) == nil) && alEqual(alHead(rg), "f64"))
 		} else {
-			return (alEqual(hn, "f64+") ||
+			return (alEqual(hn, "f64-fma") ||
+				alEqual(hn, "f32-fma") ||
+				alEqual(hn, "f64+") ||
 				alEqual(hn, "f64-") ||
 				alEqual(hn, "f64*") ||
 				alEqual(hn, "f64/") ||
@@ -4349,6 +4353,8 @@ func xaAirLRccPushF64Args(args any, cls any, fpar any, fnSigs any, stk any) any 
 		a := alHead(args)
 		b := alHead(alTail(args))
 		return alCons(alCons(b, func() any { if alTruthy(xaAirLRccKnownF64TailsP([]any{a}, fpar, fnSigs)) { return alSym("f64") }; return alSym("none") }()), alCons(alCons(a, func() any { if alTruthy(xaAirLRccKnownF64TailsP([]any{b}, fpar, fnSigs)) { return alSym("f64") }; return alSym("none") }()), stk))
+	} else if ((cls == 3) && (xaListLen(args) == 3)) {
+		return xaAirLRccPushNoneCtx(args, alSym("f64"), stk)
 	} else if ((cls == 1) && pairp(args) && (alTail(args) == nil)) {
 		return alCons(alCons(alHead(args), alSym("f64")), stk)
 	} else {
@@ -5260,17 +5266,21 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 // Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 // else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 func xaAirLLoopOptApply(sd any, cmod any) any {
-	if (!alTruthy(xaCmodO2P(cmod))) {
-		return sd
+	lo := alAnd(
+		xaCmodO2P(cmod),
+		func() any {
+			return func() any { if alTruthy(xaCmodAcrPreemptP(cmod)) { return alSym("acr-preempt") }; return true }()
+		},
+	)
+	fast := alEqual(xaCmodFpContractKey(cmod), "fp-contract=fast")
+	if (alTruthy(lo) || alTruthy(fast)) {
+		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(
+			nth(1, sd),
+			func() any { if alTruthy(fast) { return alCons(alSym("fp-contract-fast"), lo) }; return lo }(),
+			nil,
+		), alTail(alTail(sd))))
 	} else {
-		tag := func() any {
-			if alTruthy(xaCmodAcrPreemptP(cmod)) {
-				return alSym("acr-preempt")
-			} else {
-				return true
-			}
-		}()
-		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(nth(1, sd), tag, nil), alTail(alTail(sd))))
+		return sd
 	}
 }
 

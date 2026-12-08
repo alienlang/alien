@@ -3196,12 +3196,14 @@ def xa_air_l_rcc_head(e):
     else:
         return None
 
-# 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+# Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 # (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 # builtins).
 def xa_air_l_rcc_f64_op_class(hn, fn_sigs):
     if al_truthy(xa_sb_has_p(hn, fn_sigs)):
         return 0
+    elif (al_equal(hn, "f64-fma") or al_equal(hn, "f32-fma")):
+        return 3
     elif (al_equal(hn, "f64+") or
         al_equal(hn, "f64-") or
         al_equal(hn, "f64*") or
@@ -3237,30 +3239,36 @@ def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
             return (pairp(rg) and (al_bool((tail(rg) is None)) and al_equal(head(rg), "f64")))
         else:
             return (
-                al_equal(hn, "f64+") or
+                al_equal(hn, "f64-fma") or
                 (
-                    al_equal(hn, "f64-") or
+                    al_equal(hn, "f32-fma") or
                     (
-                        al_equal(hn, "f64*") or
+                        al_equal(hn, "f64+") or
                         (
-                            al_equal(hn, "f64/") or
+                            al_equal(hn, "f64-") or
                             (
-                                al_equal(hn, "f64sqrt") or
+                                al_equal(hn, "f64*") or
                                 (
-                                    al_equal(hn, "f64") or
+                                    al_equal(hn, "f64/") or
                                     (
-                                        al_equal(hn, "f64-vec-ref") or
+                                        al_equal(hn, "f64sqrt") or
                                         (
-                                            al_equal(hn, "f32-vec-ref") or
+                                            al_equal(hn, "f64") or
                                             (
-                                                al_equal(hn, "f64-vec-dot") or
+                                                al_equal(hn, "f64-vec-ref") or
                                                 (
-                                                    al_equal(hn, "ffi-read-f64") or
+                                                    al_equal(hn, "f32-vec-ref") or
                                                     (
-                                                        al_equal(hn, "ffi-read-f32") or
+                                                        al_equal(hn, "f64-vec-dot") or
                                                         (
-                                                            al_equal(hn, "ffi-f64-dot-ptr") or
-                                                            (al_equal(hn, "f32-vec-dot") or al_equal(hn, "f32-vec-dot-at"))
+                                                            al_equal(hn, "ffi-read-f64") or
+                                                            (
+                                                                al_equal(hn, "ffi-read-f32") or
+                                                                (
+                                                                    al_equal(hn, "ffi-f64-dot-ptr") or
+                                                                    (al_equal(hn, "f32-vec-dot") or al_equal(hn, "f32-vec-dot-at"))
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -3356,6 +3364,8 @@ def xa_air_l_rcc_push_f64_args(args, cls, fpar, fn_sigs, stk):
                 stk
             )
         )
+    elif (al_num_eq(cls, 3) and al_num_eq(xa_list_len(args), 3)):
+        return xa_air_l_rcc_push_none_ctx(args, sym("f64"), stk)
     elif (al_num_eq(cls, 1) and pairp(args) and (tail(args) is None)):
         return cons(cons(head(args), sym("f64")), stk)
     else:
@@ -4032,11 +4042,22 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
 # Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 # else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 def xa_air_l_loop_opt_apply(sd, cmod):
-    if (not al_truthy(xa_cmod_o2_p(cmod))):
-        return sd
+    lo = (
+        (sym("acr-preempt") if al_truthy(xa_cmod_acr_preempt_p(cmod)) else True)
+        if al_truthy(xa_cmod_o2_p(cmod))
+        else None
+    )
+    fast = al_equal(xa_cmod_fp_contract_key(cmod), "fp-contract=fast")
+    if (al_truthy(lo) or al_truthy(fast)):
+        return cons(
+            nth(0, sd),
+            cons(
+                xa_air_l_loop_opt_defs(nth(1, sd), (cons(sym("fp-contract-fast"), lo) if al_truthy(fast) else lo), None),
+                tail(tail(sd))
+            )
+        )
     else:
-        tag = (sym("acr-preempt") if al_truthy(xa_cmod_acr_preempt_p(cmod)) else True)
-        return cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
+        return sd
 
 # Tail-recursive definition loop of xa-air-l-loop-opt-apply.
 def xa_air_l_loop_opt_defs(defs, tag, acc):

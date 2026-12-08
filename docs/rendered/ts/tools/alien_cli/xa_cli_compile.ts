@@ -998,8 +998,11 @@ export function xacFastEligibleP(opts: XacOpts): boolean {
                 (
                   al_bool(((opts.get("verify-ir") ?? null) === null)) &&
                   (
-                    al_bool(((opts.get("profile") ?? null) === null)) &&
-                    al_bool(((opts.get("debug-info") ?? null) === null))
+                    al_bool((!(al_equal((opts.get("fp-contract") ?? null), "fast")))) &&
+                    (
+                      al_bool(((opts.get("profile") ?? null) === null)) &&
+                      al_bool(((opts.get("debug-info") ?? null) === null))
+                    )
                   )
                 )
               )
@@ -1304,11 +1307,13 @@ export function xacStockObjCompileArgv(opts: XacOpts, compiler: string, objPath:
   );
   const lseF = xacA64LseFlag(opts);
   const r10a = xacPushWasmFlags(opts, ((!(lseF === null)) ? cons(lseF, r10) : r10));
+  const fpc = (opts.get("fp-contract") ?? null);
+  const r10b = ((fpc === null) ? r10a : cons(("--fp-contract=" + fpc), r10a));
   const man = (opts.get("manifest") ?? null);
   const r11 = (
     (!(man === null))
-      ? xacPushOptKv(r10a, "--aln-manifest", man)
-      : xacPushOptKv(r10a, "--file", (opts.get("file") ?? null))
+      ? xacPushOptKv(r10b, "--aln-manifest", man)
+      : xacPushOptKv(r10b, "--file", (opts.get("file") ?? null))
   );
   return reverse(xacDebugObjFlags((opts.get("debug-parts") ?? null), r11));
 }

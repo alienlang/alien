@@ -1125,6 +1125,7 @@ func xacFastEligibleP(opts XacOpts) bool {
 		(alGet(opts, "xao-cache") == nil) &&
 		(alGet(opts, "gc-size") == nil) &&
 		(alGet(opts, "verify-ir") == nil) &&
+		(!(alEqual(alGet(opts, "fp-contract"), "fast"))) &&
 		(alGet(opts, "profile") == nil) &&
 		(alGet(opts, "debug-info") == nil))
 }
@@ -1415,8 +1416,10 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 		opts,
 		func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }(),
 	)
+	fpc := alGet(opts, "fp-contract")
+	r10b := func() any { if (fpc == nil) { return r10a }; return alCons(alCat("--fp-contract=", fpc), r10a) }()
 	man := alGet(opts, "manifest")
-	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10a, "--aln-manifest", man) }; return xacPushOptKv(r10a, "--file", alGet(opts, "file")) }()
+	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10b, "--aln-manifest", man) }; return xacPushOptKv(r10b, "--file", alGet(opts, "file")) }()
 	return reverse(xacDebugObjFlags(alGet(opts, "debug-parts"), r11))
 }
 

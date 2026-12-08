@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 140 fns, 0 structs | 14 effectful]
+// [Alien pure view (ts) | 141 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -439,11 +439,28 @@ export function xaObjPickEntryLbl(fnLblMap: unknown): unknown {
  * builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
  */
 // local
-function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, nogc: unknown, nhrCtx: unknown, acc: unknown): unknown {
+function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, nogc: unknown, nhrCtx: unknown, fpre: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, td, nogc, nhrCtx);
+    const res = (
+      al_truthy(fpre)
+        ? xaBeX64CompileFnLegalized(
+          xaBeX64LegalizeFpx(head(funcs), fpre, true),
+          fnLblMap,
+          dataMap,
+          cmod,
+          null,
+          checkP,
+          raTgt,
+          null,
+          td,
+          nogc,
+          nhrCtx,
+          null
+        )
+        : xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, td, nogc, nhrCtx)
+    );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -453,7 +470,7 @@ function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: un
       if (al_truthy(e)) {
         throw new Error(e);
       } else {
-        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, checkP, nogc, nhrCtx, cons(ir, acc));
+        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, checkP, nogc, nhrCtx, fpre, cons(ir, acc));
       }
     }
   }
@@ -466,7 +483,12 @@ export function xaObjX64CompileFnsTd(funcs: unknown, fnLblMap: unknown, dataMap:
 
 /** Compile x86-64 user functions with optional backend IR checks. */
 export function xaObjX64CompileFnsTdIr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, acc: unknown): unknown {
-  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), acc);
+  return xaObjX64CompileFnsTdLoop(funcs, xaBeX64FpxLabelMap(fnLblMap), dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), null, acc);
+}
+
+/** Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset. */
+export function xaObjX64CompileRtTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown): unknown {
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), xaBeX64FpxPreconds(head(xaAirRtFullModAndLblMap(td))), null);
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */
@@ -937,7 +959,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
   const pswap = xaObjX64AndroidPthreadSwap(((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null), xaAirModFuncs(rtMod));
-  const rr = xaObjX64CompileFnsTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, null);
+  const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc);
   const cmod3 = head(rr);
   const rtIrs = tail(rr);
   const ipr = xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P);
@@ -1375,7 +1397,7 @@ export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath
 /** @caps (!io !try !jit) */
 export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, allowStash: unknown): unknown {
   const mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP());
-  const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
+  const cmod0 = xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash));
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
@@ -1668,6 +1690,8 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(rest, mapPut(opts, "contracts", true));
     } else if (al_equal(a, "--verify-ir")) {
       return xaObjCliParse(rest, mapPut(opts, "verify-ir", true));
+    } else if ((al_equal(a, "--fp-contract=fast") || al_equal(a, "--fp-contract=off"))) {
+      return xaObjCliParse(rest, opts);
     } else if (al_equal(a, "--eval-host")) {
       return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
     } else if ((al_equal(a, "--a64-lse") || al_equal(a, "--no-a64-lse"))) {

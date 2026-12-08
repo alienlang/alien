@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 247 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 249 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4053,8 +4053,29 @@ function xaBeX64CompileFnRaSvTdNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
   return xaBeX64CompileFnRaSvTdIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, null);
 }
 
-/** xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil). */
+/** Attach internal proof metadata once per module compilation, never under a user function's string key. */
+function xaBeX64FpxLabelMap(labels) {
+  const m = ((labels === null) ? new Map() : labels);
+  if (m.has(sym("xa-fpx-preconditions"))) {
+    return m;
+  } else {
+    return mapPut(m, sym("xa-fpx-preconditions"), xaBeX64FpxUserTable());
+  }
+}
+
+/** Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key. */
 function xaBeX64CompileFnRaSvTdIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, ipraM) {
+  const rt = (al_truthy(fnLblMap) ? (fnLblMap.get(sym("xa-fpx-runtime-preconditions")) ?? null) : null);
+  const p = (
+    al_truthy(rt)
+      ? rt
+      : (al_truthy(fnLblMap) ? (fnLblMap.get(sym("xa-fpx-preconditions")) ?? null) : null)
+  );
+  return xaBeX64CompileFnLegalized(xaBeX64LegalizeFpx(airLFn0, p, al_bool((!(rt === null)))), fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, ipraM);
+}
+
+/** Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first. */
+function xaBeX64CompileFnLegalized(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, ipraM) {
   const fn0Name = xaAirFnName(airLFn0);
   const nhrTag = (pairp(nhrCtx) ? head(nhrCtx) : nhrCtx);
   const nhrTgt = (pairp(nhrCtx) ? tail(nhrCtx) : null);
@@ -4272,7 +4293,7 @@ function xaBeX64IpraAlign(ipra, fn, ir) {
 /** Compute the GC and no-heap-regs facts once for all functions supplied to the module backend. */
 function xaBeX64CompileModLoopTgtSv(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, acc) {
   const nhrCtx = xaBeX64MkNhrCtx(funcs, target);
-  return xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), nhrCtx, (al_truthy(fastRaP) ? null : xaBeX64IpraInit(funcs, nhrCtx)), acc);
+  return xaBeX64CompileModLoopFacts(funcs, xaBeX64FpxLabelMap(fnLblMap), dataMap, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), nhrCtx, (al_truthy(fastRaP) ? null : xaBeX64IpraInit(funcs, nhrCtx)), acc);
 }
 
 /** Compile every function in an AIR-L module sequentially using a hoisted target descriptor. */
@@ -4334,9 +4355,14 @@ function xaBeX64NogcFixtureCli() {
 /** Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary. */
 function xaBeX64EmitAirRawElf(forms) {
   const pr = xaAirParseMod(head(forms));
+  const unit = (
+    (al_truthy(head(pr)) && al_truthy(nth(3n, forms)))
+      ? xaAirRtLinkFixture(tail(pr))
+      : cons(tail(pr), new Map())
+  );
   const cr = (
     al_truthy(head(pr))
-      ? xaBeX64CompileModOpts(tail(pr), new Map(), xaCmodNew(), null, true)
+      ? xaBeX64CompileModOpts(head(unit), tail(unit), xaCmodNew(), null, true)
       : xaAirErr(("parse: " + al_str(tail(pr))))
   );
   if (al_truthy(xaAirErrP(cr))) {

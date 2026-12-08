@@ -2443,12 +2443,20 @@ xa_be_x64_wide_inst_bad_p(Ins, Valtbl, Vmap, LocMap) ->
                                 (xa_be_x64_ra_op_xmm(al_nth(0, Args), Vmap, LocMap) < 0) orelse
                                 (xa_be_x64_ra_op_xmm(al_nth(1, Args), Vmap, LocMap) < 0) orelse
                                 al_null(xa_be_x64_v_binop_opc(Opstr, al_nth(0, xa_be_x64_vec_info(D0Ty)), 32)));
-                            false -> case (Opstr =:= "v.sqrt") of
-                                true -> ((not (is_list(Rem) andalso Rem =/= [])) orelse
-                                    (xa_be_x64_ra_op_xmm(al_car(Rem), Vmap, LocMap) < 0));
-                                false -> case (Opstr =:= "v.broadcast") of
-                                    true -> xa_be_x64_wide_bcast_bad_p(Rem, D0Ty, Vmap, LocMap);
-                                    false -> true
+                            false -> case (Opstr =:= "v.fma") of
+                                true -> ((not al_pairp(al_cdr(al_cdr(Args)))) orelse
+                                    (xa_be_x64_ra_op_xmm(al_nth(0, Args), Vmap, LocMap) < 0) orelse
+                                    (xa_be_x64_ra_op_xmm(al_nth(1, Args), Vmap, LocMap) < 0) orelse
+                                    (xa_be_x64_ra_op_xmm(al_nth(2, Args), Vmap, LocMap) < 0) orelse
+                                    (not ((al_nth(0, xa_be_x64_vec_info(D0Ty)) =:= "f64") orelse
+                                        (al_nth(0, xa_be_x64_vec_info(D0Ty)) =:= "f32"))));
+                                false -> case (Opstr =:= "v.sqrt") of
+                                    true -> ((not (is_list(Rem) andalso Rem =/= [])) orelse
+                                        (xa_be_x64_ra_op_xmm(al_car(Rem), Vmap, LocMap) < 0));
+                                    false -> case (Opstr =:= "v.broadcast") of
+                                        true -> xa_be_x64_wide_bcast_bad_p(Rem, D0Ty, Vmap, LocMap);
+                                        false -> true
+                                    end
                                 end
                             end
                         end

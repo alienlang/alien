@@ -1513,7 +1513,11 @@ xav_amir_interproc_init(Fents, Llmaps, Bx, Masks, Cfgs, Mvmap, Edges, Icache, Xr
                 end,
                 al_nth(0, Bx),
                 al_nth(1, Bx),
-                al_nth(2, Bx)
+                al_nth(2, Bx),
+                case (xav_list_len(Bx) >= 4) of
+                    true -> al_nth(3, Bx);
+                    false -> nil
+                end
             ),
             case (not (Berr =:= nil orelse Berr =:= [])) of
                 true -> {values, Berr, Masks, Cfgs, Mvmap, Edges, Icache, Xrefs};

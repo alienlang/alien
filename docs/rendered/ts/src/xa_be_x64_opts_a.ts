@@ -518,6 +518,18 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return live;
     }
@@ -627,6 +639,18 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 212n:
       case 213n:
       case 214n:
+      case 215n:
+      case 216n:
+      case 217n:
+      case 218n:
+      case 219n:
+      case 220n:
+      case 221n:
+      case 222n:
+      case 223n:
+      case 224n:
+      case 225n:
+      case 226n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -4479,6 +4503,18 @@ export function xaBeX64LeaCse(xs: unknown, ref: unknown, lm: unknown, acc: unkno
         case 212n:
         case 213n:
         case 214n:
+        case 215n:
+        case 216n:
+        case 217n:
+        case 218n:
+        case 219n:
+        case 220n:
+        case 221n:
+        case 222n:
+        case 223n:
+        case 224n:
+        case 225n:
+        case 226n:
         {
           return true;
         }
@@ -5059,6 +5095,18 @@ function xaBeX64FcsWriteCsMask(ins: unknown): unknown {
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return 0n;
     }

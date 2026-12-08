@@ -99,6 +99,10 @@ function xaWordBuiltinInfo(name) {
     return [1n, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
   } else if (al_equal(name, "bits->f64")) {
     return [1n, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
+  } else if (al_equal(name, "f16-bits->f32")) {
+    return [1n, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"];
+  } else if (al_equal(name, "f32->f16-bits")) {
+    return [1n, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"];
   } else if (al_equal(name, "i64-popcnt")) {
     return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
   } else if (al_equal(name, "i64-ctz")) {
@@ -221,7 +225,11 @@ function xaWordRetType(hn, argc) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "f64->bits"))) {
     return "int";
-  } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
+  } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "bits->f64", "f16-bits->f32")))) {
+    return "f64";
+  } else if ((al_equal(argc, 1n) && al_equal(hn, "f32->f16-bits"))) {
+    return 1n;
+  } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "f64-fma", "f32-fma")))) {
     return "f64";
   } else if (al_truthy(xaWordKeccakP(hn, argc))) {
     return "str";
@@ -267,7 +275,7 @@ function xaWordArgType(hn, argc, idx) {
     }
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordAead4P(hn)))) {
     return "str";
-  } else if ((al_equal(argc, 1n) && al_equal(hn, "bits->f64"))) {
+  } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "bits->f64", "f16-bits->f32")))) {
     return "int";
   } else if (al_truthy(xaWordKeccakP(hn, argc))) {
     if (al_equal(idx, 0n)) {

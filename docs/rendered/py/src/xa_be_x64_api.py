@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 249 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3213,8 +3213,26 @@ def xa_be_x64_ra_remat_core(air_fn00, fast_ra_p, check_p, target, nogc_fns, ipra
 def xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx):
     return xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, None)
 
-# xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+# Attach internal proof metadata once per module compilation, never under a user function's string key.
+def xa_be_x64_fpx_label_map(labels):
+    m = ({} if (labels is None) else labels)
+    if (sym("xa-fpx-preconditions") in m):
+        return m
+    else:
+        return map_put(m, sym("xa-fpx-preconditions"), xa_be_x64_fpx_user_table())
+
+# Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 def xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m):
+    rt = (fn_lbl_map.get(sym("xa-fpx-runtime-preconditions")) if al_truthy(fn_lbl_map) else None)
+    p = (
+        rt
+        if al_truthy(rt)
+        else (fn_lbl_map.get(sym("xa-fpx-preconditions")) if al_truthy(fn_lbl_map) else None)
+    )
+    return xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, al_bool((not (rt is None)))), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
+
+# Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+def xa_be_x64_compile_fn_legalized(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m):
     fn0_name = xa_air_fn_name(air_l_fn0)
     nhr_tag = (head(nhr_ctx) if pairp(nhr_ctx) else nhr_ctx)
     nhr_tgt = (tail(nhr_ctx) if pairp(nhr_ctx) else None)
@@ -3411,7 +3429,7 @@ def xa_be_x64_ipra_align(ipra, fn, ir):
 # Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 def xa_be_x64_compile_mod_loop_tgt_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, acc):
     nhr_ctx = xa_be_x64_mk_nhr_ctx(funcs, target)
-    return xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (None if al_truthy(fast_ra_p) else xa_be_x64_ipra_init(funcs, nhr_ctx)), acc)
+    return xa_be_x64_compile_mod_loop_facts(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (None if al_truthy(fast_ra_p) else xa_be_x64_ipra_init(funcs, nhr_ctx)), acc)
 
 # Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
 def xa_be_x64_compile_mod_loop_tgt(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, acc):
@@ -3462,8 +3480,13 @@ def xa_be_x64_nogc_fixture_cli():
 # Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 def xa_be_x64_emit_air_raw_elf(forms):
     pr = xa_air_parse_mod(head(forms))
+    unit = (
+        xa_air_rt_link_fixture(tail(pr))
+        if (al_truthy(head(pr)) and al_truthy(nth(3, forms)))
+        else cons(tail(pr), {})
+    )
     cr = (
-        xa_be_x64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), None, True)
+        xa_be_x64_compile_mod_opts(head(unit), tail(unit), xa_cmod_new(), None, True)
         if al_truthy(head(pr))
         else xa_air_err(("parse: " + str(tail(pr))))
     )

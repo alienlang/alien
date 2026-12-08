@@ -3627,8 +3627,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 214n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..214 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 226n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..226 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -3849,6 +3849,55 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
       return errs;
     } else {
       return cons(("invalid reg operand at #" + al_str(idx)), errs);
+    }
+  } else if (((op >= 215n) && (op <= 226n))) {
+    if ((al_truthy(xaProperListP(ins)) &&
+      (xaListLen(ins) === (() => {
+        switch (op) {
+          case 215n:
+          case 216n:
+          case 221n:
+          case 223n:
+          case 226n:
+          {
+            return 4n;
+          }
+          default:
+          {
+            return 3n;
+          }
+        }
+      })()) &&
+      (!(f64p(nth(1n, ins)))) &&
+      al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+      ((op === 220n) || ((!(f64p(nth(2n, ins)))) && al_truthy(xaBeX64ChkRegP(nth(2n, ins))))) &&
+      al_truthy((() => {
+        switch (op) {
+          case 215n:
+          case 216n:
+          {
+            return ((!(f64p(nth(3n, ins)))) ? xaBeX64ChkRegP(nth(3n, ins)) : null);
+          }
+          case 220n:
+          case 221n:
+          case 223n:
+          {
+            const imm = nth(((op === 220n) ? 2n : 3n), ins);
+            return (numberp(imm) && (al_bool((!f64p(imm))) && (al_bool((imm >= 0n)) && al_bool((imm <= 255n)))));
+          }
+          case 226n:
+          {
+            return al_equal(nth(3n, ins), 0n);
+          }
+          default:
+          {
+            return true;
+          }
+        }
+      })()))) {
+      return errs;
+    } else {
+      return cons(("invalid FMA/dot/FP16 operand at #" + al_str(idx)), errs);
     }
   } else if (((op === 155n) || (op === 157n))) {
     if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&

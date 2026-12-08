@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 245 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_align32_pad/1, xa_align32_op_pad/2, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_fence_raw/2, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_ror64_raw/3, xa_enc_bswap32_raw/2, xa_enc_bswap64_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_tzcnt_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_xidx_size/1, xa_enc_pfx_xidx_raw/8, xa_chk_sib_idx/2, xa_enc_sib_tail_raw/6, xa_enc_vsib_raw/2, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_code_off/0, xa_elf_air_jit_code_off/0, xa_elf_hdr_pad/2, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_has_align32_p/1, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_chunks_to_hex_safe_loop/3, xa_chunks_to_hex_safe/1, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
+-export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_align32_pad/1, xa_align32_op_pad/2, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_fence_raw/2, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_ror64_raw/3, xa_enc_bswap32_raw/2, xa_enc_bswap64_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_tzcnt_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_fpx_raw/3, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_xidx_size/1, xa_enc_pfx_xidx_raw/8, xa_chk_sib_idx/2, xa_enc_sib_tail_raw/6, xa_enc_vsib_raw/2, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_code_off/0, xa_elf_air_jit_code_off/0, xa_elf_hdr_pad/2, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_has_align32_p/1, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_chunks_to_hex_safe_loop/3, xa_chunks_to_hex_safe/1, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
 
 %% Verifies a signed 32-bit relocation fits in `i32`, formatting the label name only on overflow to keep the hot path allocation-free.
 % local
@@ -114,16 +114,25 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
         AlCase_10 when AlCase_10 =:= 41; AlCase_10 =:= 43; AlCase_10 =:= 45; AlCase_10 =:= 188; AlCase_10 =:= 190 -> al_wrap((2 + xa_idx_disp_tail_len(al_nth(1, Ins), xa_idx_disp(Ins))));
         AlCase_11 when AlCase_11 =:= 42; AlCase_11 =:= 44; AlCase_11 =:= 187 -> al_wrap((2 + xa_idx_disp_tail_len(al_nth(2, Ins), xa_idx_disp(Ins))));
         AlCase_12 when AlCase_12 =:= 196; AlCase_12 =:= 197; AlCase_12 =:= 210; AlCase_12 =:= 211 -> xa_xidx_size(Ins);
-        AlCase_13 when AlCase_13 =:= 215; AlCase_13 =:= 216; AlCase_13 =:= 217; AlCase_13 =:= 218; AlCase_13 =:= 219; AlCase_13 =:= 220; AlCase_13 =:= 221; AlCase_13 =:= 222; AlCase_13 =:= 223; AlCase_13 =:= 224; AlCase_13 =:= 225; AlCase_13 =:= 226 -> xa_x64_mir_w13_reserved_err(al_car(Ins));
-        AlCase_14 when AlCase_14 =:= 46; AlCase_14 =:= 47 -> 8;
+        AlCase_13 when AlCase_13 =:= 215; AlCase_13 =:= 216; AlCase_13 =:= 225 -> 5;
+        226 -> 6;
+        AlCase_14 when AlCase_14 =:= 217; AlCase_14 =:= 218; AlCase_14 =:= 219; AlCase_14 =:= 222; AlCase_14 =:= 224; AlCase_14 =:= 221; AlCase_14 =:= 223 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+            true -> 5;
+            false -> 4
+        end;
+        220 -> case (al_nth(1, Ins) >= 8) of
+            true -> 6;
+            false -> 5
+        end;
+        AlCase_15 when AlCase_15 =:= 46; AlCase_15 =:= 47 -> 8;
         48 -> al_len(al_nth(1, Ins));
         49 -> al_nth(1, Ins);
         50 -> xa_align8_pad(Pos);
         51 -> xa_align16_pad(Pos);
         191 -> xa_align32_op_pad(Ins, Pos);
-        AlCase_15 when AlCase_15 =:= 59; AlCase_15 =:= 60 -> al_wrap((2 + xa_reg_hi(al_nth(1, Ins))));
-        AlCase_16 when AlCase_16 =:= 70; AlCase_16 =:= 71 -> 9;
-        AlCase_17 when AlCase_17 =:= 72; AlCase_17 =:= 74 -> al_wrap((4 + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
+        AlCase_16 when AlCase_16 =:= 59; AlCase_16 =:= 60 -> al_wrap((2 + xa_reg_hi(al_nth(1, Ins))));
+        AlCase_17 when AlCase_17 =:= 70; AlCase_17 =:= 71 -> 9;
+        AlCase_18 when AlCase_18 =:= 72; AlCase_18 =:= 74 -> al_wrap((4 + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
         73 -> al_wrap((3 + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
         77 -> xa_imm8_or32_size(al_nth(3, Ins));
         81 -> Tl = xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins)),
@@ -131,7 +140,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> al_wrap((4 + Tl));
             false -> al_wrap((3 + Tl))
         end;
-        AlCase_18 when AlCase_18 =:= 82; AlCase_18 =:= 83; AlCase_18 =:= 85; AlCase_18 =:= 86; AlCase_18 =:= 87; AlCase_18 =:= 88; AlCase_18 =:= 89; AlCase_18 =:= 90; AlCase_18 =:= 91; AlCase_18 =:= 94; AlCase_18 =:= 99; AlCase_18 =:= 100; AlCase_18 =:= 101; AlCase_18 =:= 102; AlCase_18 =:= 116; AlCase_18 =:= 117; AlCase_18 =:= 118; AlCase_18 =:= 119 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_19 when AlCase_19 =:= 82; AlCase_19 =:= 83; AlCase_19 =:= 85; AlCase_19 =:= 86; AlCase_19 =:= 87; AlCase_19 =:= 88; AlCase_19 =:= 89; AlCase_19 =:= 90; AlCase_19 =:= 91; AlCase_19 =:= 94; AlCase_19 =:= 99; AlCase_19 =:= 100; AlCase_19 =:= 101; AlCase_19 =:= 102; AlCase_19 =:= 116; AlCase_19 =:= 117; AlCase_19 =:= 118; AlCase_19 =:= 119 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
         end;
@@ -139,21 +148,21 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 5;
             false -> 4
         end;
-        AlCase_19 when AlCase_19 =:= 95; AlCase_19 =:= 97; AlCase_19 =:= 114 -> Tl_1 = xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins)),
+        AlCase_20 when AlCase_20 =:= 95; AlCase_20 =:= 97; AlCase_20 =:= 114 -> Tl_1 = xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins)),
         case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> al_wrap((4 + Tl_1));
             false -> al_wrap((3 + Tl_1))
         end;
-        AlCase_20 when AlCase_20 =:= 96; AlCase_20 =:= 98; AlCase_20 =:= 115 -> Tl_2 = xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins)),
+        AlCase_21 when AlCase_21 =:= 96; AlCase_21 =:= 98; AlCase_21 =:= 115 -> Tl_2 = xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins)),
         case ((al_nth(1, Ins) >= 8) orelse (al_nth(3, Ins) >= 8)) of
             true -> al_wrap((4 + Tl_2));
             false -> al_wrap((3 + Tl_2))
         end;
         103 -> 2;
-        AlCase_21 when AlCase_21 =:= 104; AlCase_21 =:= 105; AlCase_21 =:= 186 -> 3;
-        AlCase_22 when AlCase_22 =:= 106; AlCase_22 =:= 111; AlCase_22 =:= 121; AlCase_22 =:= 126; AlCase_22 =:= 127; AlCase_22 =:= 134 -> al_wrap((4 + xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins))));
-        AlCase_23 when AlCase_23 =:= 107; AlCase_23 =:= 122; AlCase_23 =:= 128 -> al_wrap((4 + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
-        AlCase_24 when AlCase_24 =:= 108; AlCase_24 =:= 109; AlCase_24 =:= 110; AlCase_24 =:= 113; AlCase_24 =:= 123; AlCase_24 =:= 124; AlCase_24 =:= 125; AlCase_24 =:= 129; AlCase_24 =:= 130; AlCase_24 =:= 131; AlCase_24 =:= 132; AlCase_24 =:= 133; AlCase_24 =:= 161; AlCase_24 =:= 162 -> 5;
+        AlCase_22 when AlCase_22 =:= 104; AlCase_22 =:= 105; AlCase_22 =:= 186 -> 3;
+        AlCase_23 when AlCase_23 =:= 106; AlCase_23 =:= 111; AlCase_23 =:= 121; AlCase_23 =:= 126; AlCase_23 =:= 127; AlCase_23 =:= 134 -> al_wrap((4 + xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins))));
+        AlCase_24 when AlCase_24 =:= 107; AlCase_24 =:= 122; AlCase_24 =:= 128 -> al_wrap((4 + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
+        AlCase_25 when AlCase_25 =:= 108; AlCase_25 =:= 109; AlCase_25 =:= 110; AlCase_25 =:= 113; AlCase_25 =:= 123; AlCase_25 =:= 124; AlCase_25 =:= 125; AlCase_25 =:= 129; AlCase_25 =:= 130; AlCase_25 =:= 131; AlCase_25 =:= 132; AlCase_25 =:= 133; AlCase_25 =:= 161; AlCase_25 =:= 162 -> 5;
         112 -> 6;
         120 -> al_wrap((2 + xa_idx_disp_tail_len(al_nth(2, Ins), xa_idx_disp(Ins))));
         140 -> case (al_nth(2, Ins) >= 4) of
@@ -181,7 +190,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> al_wrap((4 + Tl_3));
             false -> al_wrap((3 + Tl_3))
         end;
-        AlCase_25 when AlCase_25 =:= 152; AlCase_25 =:= 153; AlCase_25 =:= 154; AlCase_25 =:= 158; AlCase_25 =:= 159; AlCase_25 =:= 160; AlCase_25 =:= 179; AlCase_25 =:= 181; AlCase_25 =:= 184; AlCase_25 =:= 185; AlCase_25 =:= 192; AlCase_25 =:= 193; AlCase_25 =:= 194; AlCase_25 =:= 195; AlCase_25 =:= 199; AlCase_25 =:= 201; AlCase_25 =:= 203; AlCase_25 =:= 204; AlCase_25 =:= 205; AlCase_25 =:= 206; AlCase_25 =:= 208; AlCase_25 =:= 209 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_26 when AlCase_26 =:= 152; AlCase_26 =:= 153; AlCase_26 =:= 154; AlCase_26 =:= 158; AlCase_26 =:= 159; AlCase_26 =:= 160; AlCase_26 =:= 179; AlCase_26 =:= 181; AlCase_26 =:= 184; AlCase_26 =:= 185; AlCase_26 =:= 192; AlCase_26 =:= 193; AlCase_26 =:= 194; AlCase_26 =:= 195; AlCase_26 =:= 199; AlCase_26 =:= 201; AlCase_26 =:= 203; AlCase_26 =:= 204; AlCase_26 =:= 205; AlCase_26 =:= 206; AlCase_26 =:= 208; AlCase_26 =:= 209 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
         end;
@@ -189,17 +198,17 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 9;
             false -> 8
         end;
-        AlCase_26 when AlCase_26 =:= 164; AlCase_26 =:= 165; AlCase_26 =:= 166; AlCase_26 =:= 167; AlCase_26 =:= 172; AlCase_26 =:= 173; AlCase_26 =:= 174; AlCase_26 =:= 175; AlCase_26 =:= 176; AlCase_26 =:= 177; AlCase_26 =:= 178; AlCase_26 =:= 212; AlCase_26 =:= 213; AlCase_26 =:= 214 -> 5;
+        AlCase_27 when AlCase_27 =:= 164; AlCase_27 =:= 165; AlCase_27 =:= 166; AlCase_27 =:= 167; AlCase_27 =:= 172; AlCase_27 =:= 173; AlCase_27 =:= 174; AlCase_27 =:= 175; AlCase_27 =:= 176; AlCase_27 =:= 177; AlCase_27 =:= 178; AlCase_27 =:= 212; AlCase_27 =:= 213; AlCase_27 =:= 214 -> 5;
         168 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
         end;
-        AlCase_27 when AlCase_27 =:= 169; AlCase_27 =:= 170; AlCase_27 =:= 198; AlCase_27 =:= 200; AlCase_27 =:= 202 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_28 when AlCase_28 =:= 169; AlCase_28 =:= 170; AlCase_28 =:= 198; AlCase_28 =:= 200; AlCase_28 =:= 202 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 4;
             false -> 3
         end;
         171 -> al_wrap((4 + xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins))));
-        AlCase_28 when AlCase_28 =:= 155; AlCase_28 =:= 156 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_29 when AlCase_29 =:= 155; AlCase_29 =:= 156 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 6;
             false -> 5
         end;
@@ -211,7 +220,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 3;
             false -> 2
         end;
-        AlCase_29 when AlCase_29 =:= 1; AlCase_29 =:= 22; AlCase_29 =:= 23; AlCase_29 =:= 24; AlCase_29 =:= 25; AlCase_29 =:= 26; AlCase_29 =:= 27; AlCase_29 =:= 28; AlCase_29 =:= 29; AlCase_29 =:= 30; AlCase_29 =:= 55; AlCase_29 =:= 56; AlCase_29 =:= 57; AlCase_29 =:= 58; AlCase_29 =:= 61; AlCase_29 =:= 62; AlCase_29 =:= 63; AlCase_29 =:= 64; AlCase_29 =:= 65; AlCase_29 =:= 66; AlCase_29 =:= 67; AlCase_29 =:= 182 -> 3;
+        AlCase_30 when AlCase_30 =:= 1; AlCase_30 =:= 22; AlCase_30 =:= 23; AlCase_30 =:= 24; AlCase_30 =:= 25; AlCase_30 =:= 26; AlCase_30 =:= 27; AlCase_30 =:= 28; AlCase_30 =:= 29; AlCase_30 =:= 30; AlCase_30 =:= 55; AlCase_30 =:= 56; AlCase_30 =:= 57; AlCase_30 =:= 58; AlCase_30 =:= 61; AlCase_30 =:= 62; AlCase_30 =:= 63; AlCase_30 =:= 64; AlCase_30 =:= 65; AlCase_30 =:= 66; AlCase_30 =:= 67; AlCase_30 =:= 182 -> 3;
         _ -> xa_x64_mir_unknown_err(al_car(Ins))
     end.
 
@@ -525,7 +534,20 @@ xa_enc_inst_raw_mid(Ins, Vaddr, Lbls, Acc) ->
         107 -> xa_enc_vex_ymem_raw(1, 17, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         108 -> xa_enc_vex_yyy_raw(1, 0, 88, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         109 -> xa_enc_vex_yyy_raw(1, 0, 89, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
-        110 -> xa_enc_vex_yyy_raw(2, 1, 184, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        110 -> xa_enc_vex_rrr_pp_raw(
+            2,
+            1,
+            1,
+            case (al_nth(4, Ins) =:= 0) of
+                true -> 0;
+                false -> 1
+            end,
+            184,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            Acc
+        );
         111 -> xa_enc_vex_ymem_raw(2, 25, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         112 -> xa_enc_vextractf128_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         113 -> xa_enc_vex_yyy_raw(1, 0, 239, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
@@ -549,7 +571,20 @@ xa_enc_inst_raw_mid(Ins, Vaddr, Lbls, Acc) ->
         122 -> xa_enc_vex_ymem_pp_raw(1, 0, 17, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         123 -> xa_enc_vex_yyy_pp_raw(1, 0, 0, 88, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         124 -> xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
-        125 -> xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        125 -> xa_enc_vex_rrr_pp_raw(
+            2,
+            1,
+            0,
+            case (al_nth(4, Ins) =:= 0) of
+                true -> 0;
+                false -> 1
+            end,
+            184,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            Acc
+        );
         126 -> xa_enc_vex_ymem_pp_raw(2, 1, 24, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         127 -> xa_enc_vex_ymem_pp_raw(1, 2, 111, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         128 -> xa_enc_vex_ymem_pp_raw(1, 2, 127, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
@@ -685,7 +720,7 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
             Acc
         );
         AlCase_1 when AlCase_1 =:= 210; AlCase_1 =:= 211 -> xa_enc_vsib_raw(Ins, Acc);
-        AlCase_2 when AlCase_2 =:= 215; AlCase_2 =:= 216; AlCase_2 =:= 217; AlCase_2 =:= 218; AlCase_2 =:= 219; AlCase_2 =:= 220; AlCase_2 =:= 221; AlCase_2 =:= 222; AlCase_2 =:= 223; AlCase_2 =:= 224; AlCase_2 =:= 225; AlCase_2 =:= 226 -> xa_x64_mir_w13_reserved_err(Op);
+        AlCase_2 when AlCase_2 =:= 215; AlCase_2 =:= 216; AlCase_2 =:= 217; AlCase_2 =:= 218; AlCase_2 =:= 219; AlCase_2 =:= 220; AlCase_2 =:= 221; AlCase_2 =:= 222; AlCase_2 =:= 223; AlCase_2 =:= 224; AlCase_2 =:= 225; AlCase_2 =:= 226 -> xa_enc_fpx_raw(Op, Ins, Acc);
         189 -> xa_enc_tzcnt_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
         191 -> xa_push_nops_raw(xa_align32_op_pad(Ins, Vaddr), Acc);
         190 -> xa_enc_idxop_disp_raw(
@@ -1098,6 +1133,66 @@ xa_enc_vex_yy_pp_raw(M5, Pp, Opc, Dst, Src, Acc) ->
     B2 = xa_vex_b2_pp(0, 0, 1, Pp),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
     al_cons(xa_pk5(196, B1, B2, Opc, Mrm), Acc).
+
+%% Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+xa_enc_fpx_raw(Op, Ins, Acc) ->
+    D = xa_chk_reg16(al_nth(1, Ins), "fpx"),
+    S = al_nth(2, Ins),
+    U = al_nth(3, Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 215; AlCase_1 =:= 216 -> xa_enc_vex_rrr_pp_raw(
+            2,
+            1,
+            case (Op =:= 215) of
+                true -> 1;
+                false -> 0
+            end,
+            0,
+            189,
+            D,
+            xa_chk_reg16(S, "vfnmadd231"),
+            xa_chk_reg16(U, "vfnmadd231"),
+            Acc
+        );
+        AlCase_2 when AlCase_2 =:= 217; AlCase_2 =:= 218; AlCase_2 =:= 219; AlCase_2 =:= 222; AlCase_2 =:= 224 -> xa_enc_xx_raw(
+            102,
+            case Op of
+                217 -> 245;
+                218 -> 96;
+                219 -> 104;
+                222 -> 107;
+                _ -> 223
+            end,
+            D,
+            S,
+            Acc
+        );
+        220 -> Imm = xa_chk_u8(S, "psraw"),
+        M = xa_modrm(3, 4, xa_reg_lo(D)),
+        case (D >= 8) of
+            true -> al_cons(xa_pk6(102, 65, 15, 113, M, Imm), Acc);
+            false -> al_cons(xa_pk5(102, 15, 113, M, Imm), Acc)
+        end;
+        AlCase_3 when AlCase_3 =:= 221; AlCase_3 =:= 223 -> R = xa_chk_reg16(S, "shufps/cmpps"),
+        Imm_1 = xa_chk_u8(U, "shufps/cmpps"),
+        Opc = case (Op =:= 221) of
+            true -> 198;
+            false -> 194
+        end,
+        M_1 = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(R)),
+        case ((D >= 8) orelse (R >= 8)) of
+            true -> al_cons(xa_pk5(xa_rex(0, xa_reg_hi(D), 0, xa_reg_hi(R)), 15, Opc, M_1, Imm_1), Acc);
+            false -> al_cons(xa_pk4(15, Opc, M_1, Imm_1), Acc)
+        end;
+        225 -> xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 19, D, 0, xa_chk_reg16(S, "vcvtph2ps"), Acc);
+        _ -> R_1 = xa_chk_reg16(S, "vcvtps2ph"),
+        B1 = xa_vex_b1(xa_reg_hi(R_1), xa_reg_hi(D), 3),
+        M_2 = xa_modrm(3, xa_reg_lo(R_1), xa_reg_lo(D)),
+        case (U =:= 0) of
+            true -> al_cons(xa_pk6(196, B1, 121, 29, M_2, 0), Acc);
+            false -> error("vcvtps2ph requires the RNE immediate 0")
+        end
+    end.
 
 %% Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
 xa_enc_vextractf128_raw(Xdst, Ysrc, Imm8, Acc) ->

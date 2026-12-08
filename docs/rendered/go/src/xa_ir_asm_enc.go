@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 246 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -308,8 +308,22 @@ func xaInstSize(ins any, pos any) any {
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
 	case 196, 197, 210, 211:
 		return xaXidxSize(ins)
-	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
-		return xaX64MirW13ReservedErr(alHead(ins))
+	case 215, 216, 225:
+		return 5
+	case 226:
+		return 6
+	case 217, 218, 219, 222, 224, 221, 223:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 5
+		} else {
+			return 4
+		}
+	case 220:
+		if (nth(1, ins) >= 8) {
+			return 6
+		} else {
+			return 5
+		}
 	case 46, 47:
 		return 8
 	case 48:
@@ -875,7 +889,17 @@ func xaEncInstRawMid(ins any, vaddr any, lbls any, acc any) any {
 	case 109:
 		return xaEncVexYyyRaw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 110:
-		return xaEncVexYyyRaw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+		return xaEncVexRrrPpRaw(
+			2,
+			1,
+			1,
+			func() any { if alEqual(nth(4, ins), 0) { return 0 }; return 1 }(),
+			184,
+			nth(1, ins),
+			nth(2, ins),
+			nth(3, ins),
+			acc,
+		)
 	case 111:
 		return xaEncVexYmemRaw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 112:
@@ -905,7 +929,17 @@ func xaEncInstRawMid(ins any, vaddr any, lbls any, acc any) any {
 	case 124:
 		return xaEncVexYyyPpRaw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 125:
-		return xaEncVexYyyPpRaw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+		return xaEncVexRrrPpRaw(
+			2,
+			1,
+			0,
+			func() any { if alEqual(nth(4, ins), 0) { return 0 }; return 1 }(),
+			184,
+			nth(1, ins),
+			nth(2, ins),
+			nth(3, ins),
+			acc,
+		)
 	case 126:
 		return xaEncVexYmemPpRaw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 127:
@@ -1082,7 +1116,7 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 	case 210, 211:
 		return xaEncVsibRaw(ins, acc)
 	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
-		return xaX64MirW13ReservedErr(op)
+		return xaEncFpxRaw(op, ins, acc)
 	case 189:
 		return xaEncTzcntRaw(nth(1, ins), nth(2, ins), acc)
 	case 191:
@@ -1567,6 +1601,79 @@ func xaEncVexYyPpRaw(m5 any, pp any, opc any, dst any, src any, acc any) any {
 	b2 := xaVexB2Pp(0, 0, 1, pp)
 	mrm := xaModrm(3, xaRegLo(dst), xaRegLo(src))
 	return alCons(xaPk5(196, b1, b2, opc, mrm), acc)
+}
+
+// Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+func xaEncFpxRaw(op any, ins any, acc any) any {
+	d := xaChkReg16(nth(1, ins), "fpx")
+	s := nth(2, ins)
+	u := nth(3, ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 215, 216:
+		return xaEncVexRrrPpRaw(
+			2,
+			1,
+			func() any { if (op == 215) { return 1 }; return 0 }(),
+			0,
+			189,
+			d,
+			xaChkReg16(s, "vfnmadd231"),
+			xaChkReg16(u, "vfnmadd231"),
+			acc,
+		)
+	case 217, 218, 219, 222, 224:
+		return xaEncXxRaw(
+			102,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 217:
+					return 245
+				case 218:
+					return 96
+				case 219:
+					return 104
+				case 222:
+					return 107
+				default:
+					return 223
+				}
+			}(),
+			d,
+			s,
+			acc,
+		)
+	case 220:
+		imm := xaChkU8(s, "psraw")
+		m := xaModrm(3, 4, xaRegLo(d))
+		if (d >= 8) {
+			return alCons(xaPk6(102, 65, 15, 113, m, imm), acc)
+		} else {
+			return alCons(xaPk5(102, 15, 113, m, imm), acc)
+		}
+	case 221, 223:
+		r := xaChkReg16(s, "shufps/cmpps")
+		imm := xaChkU8(u, "shufps/cmpps")
+		opc := func() any { if (op == 221) { return 198 }; return 194 }()
+		m := xaModrm(3, xaRegLo(d), xaRegLo(r))
+		if ((d >= 8) || (r >= 8)) {
+			return alCons(xaPk5(xaRex(0, xaRegHi(d), 0, xaRegHi(r)), 15, opc, m, imm), acc)
+		} else {
+			return alCons(xaPk4(15, opc, m, imm), acc)
+		}
+	case 225:
+		return xaEncVexRrrPpRaw(2, 1, 0, 0, 19, d, 0, xaChkReg16(s, "vcvtph2ps"), acc)
+	default:
+		r := xaChkReg16(s, "vcvtps2ph")
+		b1 := xaVexB1(xaRegHi(r), xaRegHi(d), 3)
+		m := xaModrm(3, xaRegLo(r), xaRegLo(d))
+		if alEqual(u, 0) {
+			return alCons(xaPk6(196, b1, 121, 29, m, 0), acc)
+		} else {
+			panic("vcvtps2ph requires the RNE immediate 0")
+		}
+	}
 }
 
 // Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).

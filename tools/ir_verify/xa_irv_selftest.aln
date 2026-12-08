@@ -1590,7 +1590,7 @@
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
-    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..214: 182")
+    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..226: 182")
     (cons "air-mir-neg-w10-nhr-unsaved-r12" "xfn_w10_677@5: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-w10-nhr-wrong-slot" "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
     (cons "air-mir-neg-w10-nhr-dirty-r12-ret" "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg")
@@ -2242,21 +2242,24 @@
           ((null okv) errv)
           (t (xav-st-v2-dump-err rt-tbls)))))))
 
-;; Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
-;; form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+;; Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
 (def- xav-st-v2-dump-err ((rt-tbls list)) -> (? str)
   (let* ((c (car (xav-sh-unit-cases)))
          (ent (list "xfn_p" (nth 1 c) 80 t (nth 2 c) nil))
          (eve (list "xfn_p" (nth 1 c) 80 t (nth 2 c) nil (list 'ev 1 'sec)))
-         (good (list 'xa-air-mir-dump-v2 "v2" nil nil (list eve) (list 'rt-air-v1)))
-         (bad (list 'xa-air-mir-dump-v2 "v2" nil nil (list ent) (list 'rt-air-v1))))
+         (good (list 'xa-air-mir-dump-v2 "v2" nil nil (list eve)))
+         (bad (list 'xa-air-mir-dump-v2 "v2" nil nil (list ent)))
+         (img (append good '((rt-air-v1)))))
     (bind (ok1 m1 _a1 _f1 _i1) (xav-verify-air-form-rt good rt-tbls)
       (bind (ok2 m2 _a2 _f2 _i2) (xav-verify-air-form-rt bad rt-tbls)
-        (cond
-          ((null ok1) (cat "6-element -v2 x86-64 MIR dump was rejected: " m1))
-          ((or ok2 (not (xav-str-contains-p m2 "lacks its (ev 1 ...) evidence element")))
-           "-v2 x86-64 MIR dump entry without (ev ...) was not rejected")
-          (t nil))))))
+        (bind (ok3 m3 _a3 _f3 _i3) (xav-verify-air-form-rt img rt-tbls)
+          (cond
+            ((null ok1) (cat "-v2 x86-64 MIR dump was rejected: " m1))
+            ((or ok2 (not (xav-str-contains-p m2 "lacks its (ev 1 ...) evidence element")))
+             "-v2 x86-64 MIR dump entry without (ev ...) was not rejected")
+            ((or ok3 (not (xav-str-contains-p m3 "requires linked-image verification")))
+             "dump-only verifier ignored the rt-air-v1 extension")
+            (t nil)))))))
 
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
@@ -2939,6 +2942,8 @@
                                      ((not (get rmap "sip")) (values nil "ELF/MIR binding self-test: missing worker result"))
                                      ((not (at (get rmap "sip") 0))
                                       (values nil (cat "ELF/MIR binding self-test: " (at (get rmap "sip") 1))))
+                                     ((not (equal (xav-fpre-decoder-unit-tests) ""))
+                                      (values nil (cat "fpre decoder hardening unit failed: " (xav-fpre-decoder-unit-tests))))
                                      (t (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
                                           (cat "targets=5x2+6xO2 air_fns=" (str af)
                                                " mir_fns=" (str mf)

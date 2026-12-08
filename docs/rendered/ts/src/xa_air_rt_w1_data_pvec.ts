@@ -1559,14 +1559,23 @@ function xaAirRtW1dPvecPart06(): unknown {
                     [sym("shl"), sym("start"), 3n]
                   ]
                 ]
+              ],
+              [
+                sym("avx"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n]
               ]
             ],
             [
               sym("if"),
-              [sym("or"), [sym("=="), sym("has_avx"), 0n], [sym("<"), sym("m"), 4n]],
-              [sym("tailcall"), "rt_w1x_f64_dot_sse", sym("ca"), sym("cb"), sym("m")]
+              [sym("!="), sym("avx"), 0n],
+              [
+                sym("if"),
+                [sym(">="), sym("m"), 4n],
+                [sym("tailcall"), "rt_w1x_f64_dot_avx", sym("ca"), sym("cb"), sym("m")]
+              ]
             ],
-            [sym("tailcall"), "rt_w1x_f64_dot_avx", sym("ca"), sym("cb"), sym("m")]
+            [sym("tailcall"), "rt_w1x_f64_dot_sse", sym("ca"), sym("cb"), sym("m")]
           ]
         ],
         [
@@ -2614,17 +2623,25 @@ function xaAirRtW1dPvecPart08(): unknown {
           sym("x86-64"),
           [
             sym("if"),
-            [sym(">"), sym("nf"), 0n],
             [
-              sym("tailcall"),
-              "rt_w1x_f64_axpy_avx",
-              sym("dp"),
-              sym("px"),
-              sym("py"),
-              sym("nf"),
-              sym("nu"),
-              sym("sc"),
-              sym("res")
+              sym("!="),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
+              0n
+            ],
+            [
+              sym("if"),
+              [sym(">"), sym("nf"), 0n],
+              [
+                sym("tailcall"),
+                "rt_w1x_f64_axpy_avx",
+                sym("dp"),
+                sym("px"),
+                sym("py"),
+                sym("nf"),
+                sym("nu"),
+                sym("sc"),
+                sym("res")
+              ]
             ]
           ],
           [
@@ -2633,7 +2650,7 @@ function xaAirRtW1dPvecPart08(): unknown {
             sym("dp"),
             sym("px"),
             sym("py"),
-            sym("nu"),
+            [sym("+"), [sym("shl"), sym("nf"), 2n], sym("nu")],
             sym("sc"),
             sym("res")
           ]
@@ -3767,19 +3784,28 @@ function xaAirRtW1dPvecPart12(): unknown {
                   [sym("+"), [sym("-"), [sym("val->i64"), sym("b")], 5n], 16n],
                   [sym("shl"), sym("start"), 2n]
                 ]
+              ],
+              [
+                sym("avx"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n]
               ]
             ],
             [
               sym("if"),
-              [sym("and"), [sym("!="), sym("has_avx"), 0n], [sym(">="), sym("m"), 8n]],
+              [sym("!="), sym("avx"), 0n],
               [
-                sym("progn"),
+                sym("if"),
+                [sym(">="), sym("m"), 8n],
                 [
-                  sym("if"),
-                  [sym("!="), sym("dot"), 0n],
-                  [sym("tailcall"), "rt_w1x_f32_dot_avx", sym("ca"), sym("cb"), sym("m")]
-                ],
-                [sym("tailcall"), "rt_w1x_f32_sum_avx", sym("ca"), sym("m")]
+                  sym("progn"),
+                  [
+                    sym("if"),
+                    [sym("!="), sym("dot"), 0n],
+                    [sym("tailcall"), "rt_w1x_f32_dot_avx", sym("ca"), sym("cb"), sym("m")]
+                  ],
+                  [sym("tailcall"), "rt_w1x_f32_sum_avx", sym("ca"), sym("m")]
+                ]
               ]
             ],
             [

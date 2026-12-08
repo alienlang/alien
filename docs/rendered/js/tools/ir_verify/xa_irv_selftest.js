@@ -3891,7 +3891,7 @@ function xavAirNegExpectedGroup06() {
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..214: 182"),
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..226: 182"),
     cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     cons(
       "air-mir-neg-w10-nhr-wrong-slot",
@@ -5616,24 +5616,25 @@ function xavStShapeErrors(rtTbls) {
   }
 }
 
-/**
- * Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
- * form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
- */
+/** Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension. */
 // local
 /** @param {readonly unknown[]} rtTbls @returns {(string | null)} */
 function xavStV2DumpErr(rtTbls) {
   const c = head(xavShUnitCases());
   const ent = ["xfn_p", nth(1n, c), 80n, true, nth(2n, c), null];
   const eve = ["xfn_p", nth(1n, c), 80n, true, nth(2n, c), null, [sym("ev"), 1n, sym("sec")]];
-  const good = [sym("xa-air-mir-dump-v2"), "v2", null, null, [eve], [sym("rt-air-v1")]];
-  const bad = [sym("xa-air-mir-dump-v2"), "v2", null, null, [ent], [sym("rt-air-v1")]];
+  const good = [sym("xa-air-mir-dump-v2"), "v2", null, null, [eve]];
+  const bad = [sym("xa-air-mir-dump-v2"), "v2", null, null, [ent]];
+  const img = append(good, [[sym("rt-air-v1")]]);
   const [ok1, m1, _a1, _f1, _i1] = xavVerifyAirFormRt(good, rtTbls);
   const [ok2, m2, _a2, _f2, _i2] = xavVerifyAirFormRt(bad, rtTbls);
+  const [ok3, m3, _a3, _f3, _i3] = xavVerifyAirFormRt(img, rtTbls);
   if ((ok1 === null)) {
-    return ("6-element -v2 x86-64 MIR dump was rejected: " + m1);
+    return ("-v2 x86-64 MIR dump was rejected: " + m1);
   } else if ((al_truthy(ok2) || (!(al_truthy(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element")))))) {
     return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected";
+  } else if ((al_truthy(ok3) || (!(al_truthy(xavStrContainsP(m3, "requires linked-image verification")))))) {
+    return "dump-only verifier ignored the rt-air-v1 extension";
   } else {
     return null;
   }
@@ -6846,6 +6847,8 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
                   return [null, "ELF/MIR binding self-test: missing worker result"];
                 } else if ((!(al_truthy(al_at((rmap.get("sip") ?? null), 0n))))) {
                   return [null, ("ELF/MIR binding self-test: " + al_at((rmap.get("sip") ?? null), 1n))];
+                } else if ((!(al_equal(xavFpreDecoderUnitTests(), "")))) {
+                  return [null, ("fpre decoder hardening unit failed: " + xavFpreDecoderUnitTests())];
                 } else {
                   return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1n) + " elf_mir_binding=OK"));
                 }
