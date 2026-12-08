@@ -117,7 +117,7 @@
            "reconciler preserves verified endpoint order on the wire")))
 
 ;; Public theorem count the gate must report for lib/touch/verify_touch_theorems.lean, so a deleted proof fails.
-(def- min-touch-theorems () -> i64 77)
+(def- min-touch-theorems () -> i64 101)
 
 ;; Require both agreement lemmas and every public lazy-window safety proof to stay declared in the Lean model.
 (def- require-mobile-decls ((names (list str)) (src str)) -> i64
@@ -179,7 +179,22 @@
             "offline_sync_seq_monotone_post_enqueue"
             "offline_sync_ack_prefix_idempotent" "offline_sync_ack_prefix_convergent"
             "offline_sync_cursor_replay_converges" "offline_sync_ack_prefix_bounded"
-            "am_ev_pinch_pan_clamp_idempotent" "am_ev_pinch_scale_clamp_idempotent")
+            "am_ev_pinch_pan_clamp_idempotent" "am_ev_pinch_scale_clamp_idempotent"
+            "amdp_patch_slot_updates_target_preserves_others" "amdp_empty_delta_exact_identity"
+            "amdp_code_offsets_monotone_and_nonoverlap" "amdp_code_stream_length_conservation"
+            "amdp_header_bounds_no_oob_no_u32_wrap" "amdp_delta_composition_equiv"
+            "amdp_disjoint_patches_commute"
+            "auto_migrate_lookup_permutation_invariant" "auto_migrate_surviving_field_reordered_preserved"
+            "auto_migrate_added_field_gets_default_no_side_effect"
+            "auto_migrate_removed_fields_dropped_and_cap_preserved"
+            "auto_migrate_preserved_plus_defaulted_eq_length"
+            "auto_migrate_identical_schema_hash_identity"
+            "auto_migrate_type_mismatch_falls_back_to_default"
+            "dev_tape_record_preserves_bounds" "dev_tape_record_rejects_overflow"
+            "dev_tape_turns_monotone_and_slices_disjoint" "dev_tape_replay_deterministic"
+            "dev_tape_replay_mid_trap_aborts_suffix" "dev_tape_atomic_rollback_on_trap"
+            "inc_unchanged_hashes_empty_dirty_set" "inc_multifile_unchanged_hashes_zero_dirty"
+            "inc_single_form_edit_dirty_set_exact" "inc_untouched_defs_preserve_pool_and_fn_indices")
       (read-file "lib/touch/verify_touch_theorems.lean"))))
 
 ;; Stop before spawning subprocesses when a required gate dependency is absent.
