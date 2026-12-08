@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to both expected (vec i64 3), got (vec i64)
