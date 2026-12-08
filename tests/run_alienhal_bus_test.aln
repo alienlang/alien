@@ -1,0 +1,631 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alienhal_bus_test.aln -- Embedded bus and read-only raw-flash model-first verification suite
+;;;
+;;; Verifies all ahal-3 control-plane transducers against deterministic models in lib/os_hal_sim_bus.aln:
+;;;   1. UART (PL011, MMIO 16550 width-1 and width-4): init, TX, RX, readbacks, timeouts, faults, hal-drive.
+;;;   2. GPIO (PL061, BCM2835 bank0/bank1): config, read, write, individual pin grants, refusals.
+;;;   3. SPI (PL022, DesignWare, BCM2835): init, full-duplex xfer, explicit CS control, cs-hold, timeouts.
+;;;   4. I2C (DesignWare, BCM2835 BSC): init, write, read, write-read, NACK, bounded clock stretching, refusals.
+;;;   5. DMA without IOMMU: descriptor checks, bounce exclusivity, clean/invalidate ordering, copy, abort.
+;;;   6. SPI-NOR (read-only v1): JEDEC ID, SFDP, >16 MiB 4-byte-opcode rule, 3B/4B reads, FlashChip, 0 mut ops.
+;;;   7. SPI-NAND (read-only v1): JEDEC ID, volatile ECC enable, 4 ECC classes, multi-page reads, BBM, 0 mut ops.
+;;;   8. MMIO contract negative probes (width, RO write, missing readback before wait).
+;;;   9. Deterministic fuzz across all 7 transducers and hal-drive quarantine latches.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 6.1-6.4, 7.1, 11).
+
+(import result :as res)
+(import os_hal_types :as ht)
+(import os_hal_core :as core)
+(import os_hal_uart :as uart)
+(import os_hal_gpio :as gpio)
+(import os_hal_spi :as spi)
+(import os_hal_i2c :as i2c)
+(import os_hal_dma :as dma)
+(import os_hal_spinor :as nor)
+(import os_hal_spinand :as nand)
+(import os_hal_sim_bus :as sim)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; One named check.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failures of checks cs, printing each failing name.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs) fails)
+    ((cdr (car cs)) (tally sect (cdr cs) fails))
+    (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Run one section, print its summary and return (vec checks fails).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; True iff bus recorded zero MMIO width, permission and readback violations.
+(def- mmio-clean-p ((bus sim/SimBus)) -> bool
+  (let ((m (sim/simbus-mmio bus)))
+    (and (fx= (sim/simmmio-width-errs m) 0)
+         (fx= (sim/simmmio-rw-errs m) 0)
+         (fx= (sim/simmmio-rb-errs m) 0))))
+
+;; True iff outcome is DevOk.
+(def- ok-p ((o ht/DevOutcome)) -> bool
+  (and (core/hal-outcome-valid-p o) (fx= (ht/dev-outcome-tag o) 0)))
+
+;; True iff outcome has error tag tg and exact error token tok.
+(def- err-p ((o ht/DevOutcome) (tg i64) (tok str)) -> bool
+  (and (core/hal-outcome-valid-p o)
+       (fx= (ht/dev-outcome-tag o) tg)
+       (equal (ht/dev-outcome-token o) tok)))
+
+;; Extract DvInt value or -1.
+(def- dv-int ((o ht/DevOutcome)) -> i64
+  (match (ht/dev-outcome-value o) ((ht/DvInt x) x) (_ -1)))
+
+;; Extract DvBytes value or "".
+(def- dv-bytes ((o ht/DevOutcome)) -> str
+  (match (ht/dev-outcome-value o) ((ht/DvBytes s) s) (_ "")))
+
+;; Build a deterministic byte pattern of length n starting at seed.
+(def- pattern-bytes ((n i64) (seed i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (pattern-bytes (fx- n 1) (fxand (fx+ (fx* seed 31) 17) 255) (cat acc (bytes-byte seed)))))
+
+;; Repeat byte b n times.
+(def- rep-byte ((b i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-byte b (fx- n 1) (cat acc (bytes-byte b)))))
+
+;; Build a HalReg with one RUNNING device dev (class cls) in group 1 and one active reservation ticket.
+(def- make-live-reg ((dev i64) (cls i64)) -> (vec any)
+  (let* ((g0 (core/hal-reg-empty 1 100 1 1 1))
+         (g1 (core/halres-reg (core/hal-add-device g0 dev cls 1)))
+         (g2 (core/halres-reg (core/hal-attach g1 1 1 1)))
+         (r3 (core/hal-reserve g2 1))
+         (tk (core/halact-a (car (core/halres-acts r3)))))
+    (vec (core/halres-reg r3) tk)))
+
+;; ---------------------------------------------------------------------------
+;; 1. UART (PL011 + MMIO 16550 width-1 and width-4)
+;; ---------------------------------------------------------------------------
+
+;; UART test section.
+(def- test-uart () -> (list (pair str bool))
+  (let* ((c-pl (uart/make-uartcfg (uart/UART-KIND-PL011) 0 4 24000000 115200 100 16))
+         (c-16-1 (uart/make-uartcfg (uart/UART-KIND-16550) 1 1 1843200 115200 100 16))
+         (c-16-4 (uart/make-uartcfg (uart/UART-KIND-16550) 2 4 1843200 115200 100 16))
+         (c-bad (uart/make-uartcfg (uart/UART-KIND-PL011) 0 1 24000000 115200 100 16))
+         (r-init-pl (sim/sim-run uart/uart-step (uart/uart-init-begin c-pl) (sim/sim-uart-pl011 0 "" 0) 64))
+         (r-tx-pl (sim/sim-run uart/uart-step (uart/uart-tx-begin c-pl "Alien") (sim/sim-uart-pl011 0 "" 2) 128))
+         (r-rx-pl (sim/sim-run uart/uart-step (uart/uart-rx-begin c-pl 4) (sim/sim-uart-pl011 0 "HAL!" 0) 128))
+         (r-init-1 (sim/sim-run uart/uart-step (uart/uart-init-begin c-16-1) (sim/sim-uart-16550 1 1 "" 0) 64))
+         (r-tx-1 (sim/sim-run uart/uart-step (uart/uart-tx-begin c-16-1 "OK1") (sim/sim-uart-16550 1 1 "" 1) 128))
+         (r-rx-1 (sim/sim-run uart/uart-step (uart/uart-rx-begin c-16-1 3) (sim/sim-uart-16550 1 1 "XYZ" 0) 128))
+         (r-init-4 (sim/sim-run uart/uart-step (uart/uart-init-begin c-16-4) (sim/sim-uart-16550 2 4 "" 0) 64))
+         (r-tx-4 (sim/sim-run uart/uart-step (uart/uart-tx-begin c-16-4 "W4!") (sim/sim-uart-16550 2 4 "" 0) 128))
+         (r-to-tx (sim/sim-run uart/uart-step (uart/uart-tx-begin (uart/make-uartcfg 1 0 4 24000000 115200 50 3) "A")
+                               (sim/sim-uart-pl011 0 "" 50) 64))
+         (r-to-rx (sim/sim-run uart/uart-step (uart/uart-rx-begin (uart/make-uartcfg 1 0 4 24000000 115200 50 3) 2)
+                               (sim/sim-uart-pl011 0 "" 0) 64))
+         (r-flt-tx (sim/sim-run uart/uart-step (uart/uart-tx-begin c-pl "AB")
+                                (sim/sim-with-fault-at (sim/sim-uart-pl011 0 "" 0) 4) 64))
+         (r-flt-rx (sim/sim-run uart/uart-step (uart/uart-rx-begin c-pl 2)
+                                (sim/sim-with-fault-at (sim/sim-uart-pl011 0 "AB" 0) 2) 64))
+         (r-bad (sim/sim-run uart/uart-step (uart/uart-tx-begin c-bad "A") (sim/sim-uart-pl011 0 "" 0) 16))
+         (r-empty (sim/sim-run uart/uart-step (uart/uart-tx-begin c-pl "") (sim/sim-uart-pl011 0 "" 0) 16))
+         (lv (make-live-reg 10 9))
+         (r-chk (sim/sim-run-checked (at lv 0) 10 (at lv 1) uart/uart-step (uart/uart-tx-begin c-pl "HI")
+                                     (sim/sim-uart-pl011 0 "" 0) 64))
+         (gq (core/halres-reg (core/hal-enter-quarantine (at lv 0) 1 99 (core/CAUSE-DEVICE-FATAL))))
+         (r-q (sim/sim-run-checked gq 10 (at lv 1) uart/uart-step (uart/uart-tx-begin c-pl "HI")
+                                   (sim/sim-uart-pl011 0 "" 0) 64)))
+    (list (ck "PL011 init ok + mmio clean" (and (ok-p (sim/simrunres-out r-init-pl)) (mmio-clean-p (sim/simrunres-bus r-init-pl))))
+          (ck "PL011 TX bytes + len + mmio clean"
+              (and (ok-p (sim/simrunres-out r-tx-pl)) (fx= (dv-int (sim/simrunres-out r-tx-pl)) 5)
+                   (equal (sim/simbus-tx-buf (sim/simrunres-bus r-tx-pl)) "Alien")
+                   (mmio-clean-p (sim/simrunres-bus r-tx-pl))))
+          (ck "PL011 RX bytes + mmio clean"
+              (and (ok-p (sim/simrunres-out r-rx-pl)) (equal (dv-bytes (sim/simrunres-out r-rx-pl)) "HAL!")
+                   (mmio-clean-p (sim/simrunres-bus r-rx-pl))))
+          (ck "16550 w1 init + TX + RX"
+              (and (ok-p (sim/simrunres-out r-init-1)) (mmio-clean-p (sim/simrunres-bus r-init-1))
+                   (ok-p (sim/simrunres-out r-tx-1)) (equal (sim/simbus-tx-buf (sim/simrunres-bus r-tx-1)) "OK1")
+                   (ok-p (sim/simrunres-out r-rx-1)) (equal (dv-bytes (sim/simrunres-out r-rx-1)) "XYZ")
+                   (mmio-clean-p (sim/simrunres-bus r-tx-1)) (mmio-clean-p (sim/simrunres-bus r-rx-1))))
+          (ck "16550 w4 init + TX"
+              (and (ok-p (sim/simrunres-out r-init-4)) (mmio-clean-p (sim/simrunres-bus r-init-4))
+                   (ok-p (sim/simrunres-out r-tx-4)) (equal (sim/simbus-tx-buf (sim/simrunres-bus r-tx-4)) "W4!")
+                   (mmio-clean-p (sim/simrunres-bus r-tx-4))))
+          (ck "PL011 TX timeout before byte 0 is DevErrClean" (err-p (sim/simrunres-out r-to-tx) 1 "ERR_DEV_TIMEOUT"))
+          (ck "PL011 RX timeout is DevErrClean" (err-p (sim/simrunres-out r-to-rx) 1 "ERR_DEV_TIMEOUT"))
+          (ck "PL011 TX fault after byte 0 is DevErrIndeterminate" (err-p (sim/simrunres-out r-flt-tx) 3 "ERR_DEV_FAULT"))
+          (ck "PL011 RX fault is DevErrClean" (err-p (sim/simrunres-out r-flt-rx) 1 "ERR_DEV_FAULT"))
+          (ck "bad width cfg refused with 0 ops" (and (err-p (sim/simrunres-out r-bad) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-bad) 0)))
+          (ck "empty TX refused with 0 ops" (and (err-p (sim/simrunres-out r-empty) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-empty) 0)))
+          (ck "hal-drive live ticket ok" (and (ok-p (sim/simrunres-out r-chk)) (equal (sim/simbus-tx-buf (sim/simrunres-bus r-chk)) "HI")))
+          (ck "hal-drive quarantined group injects EvFault" (err-p (sim/simrunres-out r-q) 1 "ERR_DEV_FAULT"))
+          (ck "uart reg tables non-empty" (and (fx= (length (uart/uart-reg-table 1 4)) 8) (fx= (length (uart/uart-reg-table 2 1)) 6))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. GPIO (PL061 + BCM2835)
+;; ---------------------------------------------------------------------------
+
+;; GPIO test section.
+(def- test-gpio () -> (list (pair str bool))
+  (let* ((c-pl (gpio/make-gpiocfg (gpio/GPIO-KIND-PL061) 0 10 0))
+         (c-bcm (gpio/make-gpiocfg (gpio/GPIO-KIND-BCM2835) 1 16 4))
+         (r-cfg-pl (sim/sim-run gpio/gpio-step (gpio/gpio-config-begin c-pl 3 1) (sim/sim-gpio-pl061 0 2) 32))
+         (r-rd-pl (sim/sim-run gpio/gpio-step (gpio/gpio-read-begin c-pl 1) (sim/sim-gpio-pl061 0 2) 32))
+         (r-wr-pl (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-pl 3 1) (sim/sim-gpio-pl061 0 0) 32))
+         (r-deny-pl (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-pl 2 1) (sim/sim-gpio-pl061 0 0) 32))
+         (r-cfg-b0 (sim/sim-run gpio/gpio-step (gpio/gpio-config-begin c-bcm 4 1) (sim/sim-gpio-bcm2835 1 0 0) 32))
+         (r-wr-b0 (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-bcm 4 1) (sim/sim-gpio-bcm2835 1 0 0) 32))
+         (r-cfg-b1 (sim/sim-run gpio/gpio-step (gpio/gpio-config-begin c-bcm 34 1) (sim/sim-gpio-bcm2835 1 0 4) 32))
+         (r-rd-b1 (sim/sim-run gpio/gpio-step (gpio/gpio-read-begin c-bcm 34) (sim/sim-gpio-bcm2835 1 0 4) 32))
+         (r-clr-b1 (sim/sim-run gpio/gpio-step (gpio/gpio-write-begin c-bcm 34 0) (sim/sim-gpio-bcm2835 1 0 4) 32))
+         (r-deny-b (sim/sim-run gpio/gpio-step (gpio/gpio-read-begin c-bcm 5) (sim/sim-gpio-bcm2835 1 0 0) 32))
+         (r-oob (sim/sim-run gpio/gpio-step (gpio/gpio-read-begin c-pl 8) (sim/sim-gpio-pl061 0 0) 32)))
+    (list (ck "PL061 config out + mmio clean" (and (ok-p (sim/simrunres-out r-cfg-pl)) (mmio-clean-p (sim/simrunres-bus r-cfg-pl))))
+          (ck "PL061 read high pin" (and (ok-p (sim/simrunres-out r-rd-pl)) (fx= (dv-int (sim/simrunres-out r-rd-pl)) 1)))
+          (ck "PL061 write + readback" (and (ok-p (sim/simrunres-out r-wr-pl)) (fx= (dv-int (sim/simrunres-out r-wr-pl)) 1)
+                                            (mmio-clean-p (sim/simrunres-bus r-wr-pl))))
+          (ck "PL061 ungranted pin ERR_RIGHTS 0 ops" (and (err-p (sim/simrunres-out r-deny-pl) 1 "ERR_RIGHTS") (fx= (sim/simrunres-ops-run r-deny-pl) 0)))
+          (ck "BCM2835 bank0 config + write"
+              (and (ok-p (sim/simrunres-out r-cfg-b0)) (mmio-clean-p (sim/simrunres-bus r-cfg-b0))
+                   (ok-p (sim/simrunres-out r-wr-b0)) (fx= (dv-int (sim/simrunres-out r-wr-b0)) 1)))
+          (ck "BCM2835 bank1 config + read + clear"
+              (and (ok-p (sim/simrunres-out r-cfg-b1)) (fx= (dv-int (sim/simrunres-out r-rd-b1)) 1)
+                   (ok-p (sim/simrunres-out r-clr-b1)) (fx= (dv-int (sim/simrunres-out r-clr-b1)) 0)
+                   (mmio-clean-p (sim/simrunres-bus r-clr-b1))))
+          (ck "BCM2835 ungranted pin ERR_RIGHTS 0 ops" (and (err-p (sim/simrunres-out r-deny-b) 1 "ERR_RIGHTS") (fx= (sim/simrunres-ops-run r-deny-b) 0)))
+          (ck "PL061 OOB pin ERR_ARG 0 ops" (and (err-p (sim/simrunres-out r-oob) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-oob) 0)))
+          (ck "gpio reg tables non-empty" (and (fx= (length (gpio/gpio-reg-table 1)) 13) (fx= (length (gpio/gpio-reg-table 2)) 12))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. SPI (PL022, DesignWare, BCM2835)
+;; ---------------------------------------------------------------------------
+
+;; SPI test section.
+(def- test-spi () -> (list (pair str bool))
+  (let* ((c1 (spi/make-spicfg (spi/SPI-KIND-PL022) 0 0 0 8 50 16))
+         (c2 (spi/make-spicfg (spi/SPI-KIND-DW) 1 3 1 16 50 16))
+         (c3 (spi/make-spicfg (spi/SPI-KIND-BCM2835) 2 1 0 32 50 16))
+         (r-i1 (sim/sim-run spi/spi-step (spi/spi-init-begin c1) (sim/sim-spi-loopback 1 0 0) 64))
+         (r-i2 (sim/sim-run spi/spi-step (spi/spi-init-begin c2) (sim/sim-spi-loopback 2 1 0) 64))
+         (r-i3 (sim/sim-run spi/spi-step (spi/spi-init-begin c3) (sim/sim-spi-loopback 3 2 0) 64))
+         (r-x1 (sim/sim-run spi/spi-step (spi/spi-xfer-begin c1 "SPI1" nil) (sim/sim-spi-loopback 1 0 1) 128))
+         (r-x2 (sim/sim-run spi/spi-step (spi/spi-xfer-begin c2 "DW!!" nil) (sim/sim-spi-loopback 2 1 0) 128))
+         (r-x3 (sim/sim-run spi/spi-step (spi/spi-xfer-begin c3 "BCM0" t) (sim/sim-spi-loopback 3 2 0) 128))
+         (r-cs1 (sim/sim-run spi/spi-step (spi/spi-cs-begin c1 t) (sim/sim-spi-loopback 1 0 0) 32))
+         (r-cs0 (sim/sim-run spi/spi-step (spi/spi-cs-begin c1 nil) (sim/simrunres-bus r-cs1) 32))
+         (r-to (sim/sim-run spi/spi-step (spi/spi-xfer-begin (spi/make-spicfg 1 0 0 0 8 50 2) "A" nil)
+                            (sim/sim-spi-loopback 1 0 50) 64))
+         (r-bad (sim/sim-run spi/spi-step (spi/spi-xfer-begin (spi/make-spicfg 1 0 0 0 7 50 16) "A" nil)
+                             (sim/sim-spi-loopback 1 0 0) 16)))
+    (list (ck "PL022 init + loopback + CS released"
+              (and (ok-p (sim/simrunres-out r-i1)) (ok-p (sim/simrunres-out r-x1))
+                   (equal (dv-bytes (sim/simrunres-out r-x1)) "SPI1")
+                   (not (sim/simbus-cs-on (sim/simrunres-bus r-x1)))
+                   (mmio-clean-p (sim/simrunres-bus r-i1)) (mmio-clean-p (sim/simrunres-bus r-x1))))
+          (ck "DesignWare init + loopback + CS released"
+              (and (ok-p (sim/simrunres-out r-i2)) (ok-p (sim/simrunres-out r-x2))
+                   (equal (dv-bytes (sim/simrunres-out r-x2)) "DW!!")
+                   (not (sim/simbus-cs-on (sim/simrunres-bus r-x2)))
+                   (mmio-clean-p (sim/simrunres-bus r-i2)) (mmio-clean-p (sim/simrunres-bus r-x2))))
+          (ck "BCM2835 init + loopback + cs-hold kept"
+              (and (ok-p (sim/simrunres-out r-i3)) (ok-p (sim/simrunres-out r-x3))
+                   (equal (dv-bytes (sim/simrunres-out r-x3)) "BCM0")
+                   (sim/simbus-cs-on (sim/simrunres-bus r-x3))
+                   (mmio-clean-p (sim/simrunres-bus r-i3)) (mmio-clean-p (sim/simrunres-bus r-x3))))
+          (ck "explicit CS assert + deassert"
+              (and (ok-p (sim/simrunres-out r-cs1)) (sim/simbus-cs-on (sim/simrunres-bus r-cs1))
+                   (ok-p (sim/simrunres-out r-cs0)) (not (sim/simbus-cs-on (sim/simrunres-bus r-cs0)))))
+          (ck "SPI busy timeout before byte 0 is DevErrClean" (err-p (sim/simrunres-out r-to) 1 "ERR_DEV_TIMEOUT"))
+          (ck "odd clk-div refused with 0 ops" (and (err-p (sim/simrunres-out r-bad) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-bad) 0)))
+          (ck "spi reg tables non-empty"
+              (and (fx= (length (spi/spi-reg-table 1)) 8) (fx= (length (spi/spi-reg-table 2)) 7)
+                   (fx= (length (spi/spi-reg-table 3)) 3))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. I2C (DesignWare + BCM2835 BSC)
+;; ---------------------------------------------------------------------------
+
+;; I2C test section.
+(def- test-i2c () -> (list (pair str bool))
+  (let* ((slaves (put (map) 80 "ABCDEFGH"))
+         (c-dw (i2c/make-i2ccfg (i2c/I2C-KIND-DW) 0 50000000 100000 5000 50 16))
+         (c-bcm (i2c/make-i2ccfg (i2c/I2C-KIND-BCM2835) 1 150000000 400000 5000 50 16))
+         (r-idw (sim/sim-run i2c/i2c-step (i2c/i2c-init-begin c-dw) (sim/sim-i2c 1 0 slaves nil 0) 64))
+         (r-wdw (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-dw 80 "hi") (sim/sim-i2c 1 0 slaves nil 0) 128))
+         (r-rdw (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-dw 80 4) (sim/sim-i2c 1 0 slaves nil 0) 128))
+         (r-wrdw (sim/sim-run i2c/i2c-step (i2c/i2c-write-read-begin c-dw 80 (bytes-byte 2) 3) (sim/sim-i2c 1 0 slaves nil 0) 128))
+         (r-ibcm (sim/sim-run i2c/i2c-step (i2c/i2c-init-begin c-bcm) (sim/sim-i2c 2 1 slaves nil 0) 64))
+         (r-wbcm (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 80 "ok") (sim/sim-i2c 2 1 slaves nil 0) 128))
+         (r-rbcm (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-bcm 80 4) (sim/sim-i2c 2 1 slaves nil 0) 128))
+         (r-wrbcm (sim/sim-run i2c/i2c-step (i2c/i2c-write-read-begin c-bcm 80 (bytes-byte 3) 3) (sim/sim-i2c 2 1 slaves nil 0) 128))
+         (r-nack-r (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-dw 80 2) (sim/sim-i2c 1 0 slaves t 0) 64))
+         (r-nack-w (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 80 "X") (sim/sim-i2c 2 1 slaves t 0) 64))
+         (r-clkt (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-bcm 80 2) (sim/sim-i2c 2 1 slaves nil 5) 64))
+         (r-st-dw (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin (i2c/make-i2ccfg 1 0 50000000 100000 5000 50 3) 80 2)
+                               (sim/sim-i2c 1 0 slaves nil 50) 64))
+         (r-res0 (sim/sim-run i2c/i2c-step (i2c/i2c-read-begin c-dw 7 2) (sim/sim-i2c 1 0 slaves nil 0) 16))
+         (r-res1 (sim/sim-run i2c/i2c-step (i2c/i2c-write-begin c-bcm 120 "A") (sim/sim-i2c 2 1 slaves nil 0) 16)))
+    (list (ck "DW init + write + read + write-read"
+              (and (ok-p (sim/simrunres-out r-idw)) (mmio-clean-p (sim/simrunres-bus r-idw))
+                   (ok-p (sim/simrunres-out r-wdw)) (equal (sim/simbus-tx-buf (sim/simrunres-bus r-wdw)) "hi")
+                   (ok-p (sim/simrunres-out r-rdw)) (equal (dv-bytes (sim/simrunres-out r-rdw)) "ABCD")
+                   (ok-p (sim/simrunres-out r-wrdw)) (equal (dv-bytes (sim/simrunres-out r-wrdw)) "CDE")
+                   (mmio-clean-p (sim/simrunres-bus r-wrdw))))
+          (ck "BCM2835 init + write + read + write-read"
+              (and (ok-p (sim/simrunres-out r-ibcm)) (mmio-clean-p (sim/simrunres-bus r-ibcm))
+                   (ok-p (sim/simrunres-out r-wbcm)) (equal (sim/simbus-tx-buf (sim/simrunres-bus r-wbcm)) "ok")
+                   (ok-p (sim/simrunres-out r-rbcm)) (equal (dv-bytes (sim/simrunres-out r-rbcm)) "ABCD")
+                   (ok-p (sim/simrunres-out r-wrbcm)) (equal (dv-bytes (sim/simrunres-out r-wrbcm)) "DEF")
+                   (mmio-clean-p (sim/simrunres-bus r-wrbcm))))
+          (ck "I2C read NACK is DevErrClean" (err-p (sim/simrunres-out r-nack-r) 1 "ERR_DEV_FAULT"))
+          (ck "I2C write NACK is DevErrIndeterminate" (err-p (sim/simrunres-out r-nack-w) 3 "ERR_DEV_FAULT"))
+          (ck "BCM2835 CLKT stretch timeout" (err-p (sim/simrunres-out r-clkt) 1 "ERR_DEV_TIMEOUT"))
+          (ck "DW bounded stretch poll timeout" (err-p (sim/simrunres-out r-st-dw) 1 "ERR_DEV_TIMEOUT"))
+          (ck "reserved addr 0x07 refused 0 ops" (and (err-p (sim/simrunres-out r-res0) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-res0) 0)))
+          (ck "reserved addr 0x78 refused 0 ops" (and (err-p (sim/simrunres-out r-res1) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-res1) 0)))
+          (ck "i2c reg tables non-empty" (and (fx= (length (i2c/i2c-reg-table 1)) 11) (fx= (length (i2c/i2c-reg-table 2)) 7))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. DMA without IOMMU (Section 6.1)
+;; ---------------------------------------------------------------------------
+
+;; True iff sync-log contains a DmaSync of dir with started = st and done = dn.
+(def- has-sync-p ((log (list (vec i64))) (dir i64) (st i64) (dn i64)) -> bool
+  (cond
+    ((null log) nil)
+    ((and (fx= (at (car log) 0) 1) (fx= (at (car log) 3) dir)
+          (fx= (at (car log) 4) st) (fx= (at (car log) 5) dn))
+     t)
+    (t (has-sync-p (cdr log) dir st dn))))
+
+;; DMA test section.
+(def- test-dma () -> (list (pair str bool))
+  (let* ((b1 (dma/make-dmarange 1048576 4096))
+         (b2 (dma/make-dmarange 1052672 4096))
+         (ktxt (dma/make-dmarange 65536 65536))
+         (fifo 268435456)
+         (cfg (dma/make-dmacfg 0 64 4096 50 16 (list b1 b2) (list fifo) (list ktxt)))
+         (cfg-unaligned (dma/make-dmacfg 0 64 4096 50 16 (list (dma/make-dmarange 1048580 4096)) (list fifo) (list ktxt)))
+         (cfg-overlap (dma/make-dmacfg 0 64 4096 50 16 (list b1 (dma/make-dmarange 1050624 4096)) (list fifo) (list ktxt)))
+         (cfg-ktxt (dma/make-dmacfg 0 64 4096 50 16 (list (dma/make-dmarange 65536 4096)) (list fifo) (list ktxt)))
+         (mem0 (put (put (map) 1048576 "DMA-PAYLOAD-1234") fifo "FROM-FIFO-BYTES!"))
+         (d-to (dma/make-dmadesc 1048576 fifo 16 (ht/DMA-TO-DEVICE)))
+         (d-from (dma/make-dmadesc fifo 1052672 16 (ht/DMA-FROM-DEVICE)))
+         (d-bi (dma/make-dmadesc 1048576 1052672 16 (ht/DMA-BIDIR)))
+         (d-bad-dst (dma/make-dmadesc 1048576 65536 16 (ht/DMA-TO-DEVICE)))
+         (d-bad-ov (dma/make-dmadesc 1048576 1048580 16 (ht/DMA-BIDIR)))
+         (r-to (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-to) (sim/sim-dma 0 mem0 1 nil) 64))
+         (r-from (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-from) (sim/sim-dma 0 mem0 1 nil) 64))
+         (r-bi (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-bi) (sim/sim-dma 0 mem0 1 nil) 64))
+         (r-err (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-to) (sim/sim-dma 0 mem0 0 t) 64))
+         (r-to-tm (sim/sim-run dma/dma-step (dma/dma-xfer-begin (dma/make-dmacfg 0 64 4096 50 2 (list b1) (list fifo) (list ktxt)) d-to)
+                               (sim/sim-dma 0 mem0 50 nil) 64))
+         (r-ab (sim/sim-run dma/dma-step (dma/dma-abort-begin cfg) (sim/sim-dma 0 mem0 0 nil) 32))
+         (r-ref (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg d-bad-dst) (sim/sim-dma 0 mem0 0 nil) 16))
+         (log-to (sim/simdmastate-sync-log (sim/simbus-dma (sim/simrunres-bus r-to))))
+         (log-from (sim/simdmastate-sync-log (sim/simbus-dma (sim/simrunres-bus r-from))))
+         (log-bi (sim/simdmastate-sync-log (sim/simbus-dma (sim/simrunres-bus r-bi)))))
+    (list (ck "unaligned bounce cfg refused" (not (dma/dma-cfg-ok-p cfg-unaligned)))
+          (ck "overlapping non-exclusive bounces refused" (not (dma/dma-cfg-ok-p cfg-overlap)))
+          (ck "bounce overlapping kernel text refused" (not (dma/dma-cfg-ok-p cfg-ktxt)))
+          (ck "bad dst refused ERR_RIGHTS 0 ops" (and (err-p (sim/simrunres-out r-ref) 1 "ERR_RIGHTS") (fx= (sim/simrunres-ops-run r-ref) 0)))
+          (ck "overlapping BIDIR src/dst refused ERR_ARG" (match (dma/dma-desc-ok-p cfg d-bad-ov) ((res/Err tok) (equal tok "ERR_ARG")) (_ nil)))
+          (ck "DMA-TO-DEVICE clean before start + ok + mmio clean"
+              (and (ok-p (sim/simrunres-out r-to)) (fx= (dv-int (sim/simrunres-out r-to)) 16)
+                   (has-sync-p log-to (ht/DMA-TO-DEVICE) 0 0)
+                   (mmio-clean-p (sim/simrunres-bus r-to))))
+          (ck "DMA-FROM-DEVICE invalidate before AND after + copied"
+              (and (ok-p (sim/simrunres-out r-from)) (mmio-clean-p (sim/simrunres-bus r-from))
+                   (has-sync-p log-from (ht/DMA-FROM-DEVICE) 0 0)
+                   (has-sync-p log-from (ht/DMA-FROM-DEVICE) 1 1)
+                   (equal (get-or (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r-from))) 1052672 "") "FROM-FIFO-BYTES!")))
+          (ck "DMA-BIDIR clean+inv before, inv after + copied"
+              (and (ok-p (sim/simrunres-out r-bi)) (mmio-clean-p (sim/simrunres-bus r-bi))
+                   (has-sync-p log-bi (ht/DMA-TO-DEVICE) 0 0)
+                   (has-sync-p log-bi (ht/DMA-FROM-DEVICE) 0 0)
+                   (has-sync-p log-bi (ht/DMA-FROM-DEVICE) 1 1)
+                   (equal (get-or (sim/simdmastate-mem (sim/simbus-dma (sim/simrunres-bus r-bi))) 1052672 "") "DMA-PAYLOAD-1234")))
+          (ck "DMA channel error is DevErrIndeterminate" (err-p (sim/simrunres-out r-err) 3 "ERR_DEV_FAULT"))
+          (ck "DMA poll timeout is DevErrIndeterminate" (err-p (sim/simrunres-out r-to-tm) 3 "ERR_DEV_TIMEOUT"))
+          (ck "DMA abort ok + mmio clean" (and (ok-p (sim/simrunres-out r-ab)) (mmio-clean-p (sim/simrunres-bus r-ab))))
+          (ck "dma reg table non-empty" (fx= (length (dma/dma-reg-table)) 8)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. SPI-NOR (read-only v1, Section 6.2 & 6.3)
+;; ---------------------------------------------------------------------------
+
+;; SPI-NOR test section.
+(def- test-spinor () -> (list (pair str bool))
+  (let* ((scfg (spi/make-spicfg (spi/SPI-KIND-PL022) 0 0 0 8 50 16))
+         (uid "0123456789ABCDEF")
+         (pat (pattern-bytes 600 42 ""))
+         (p16 (match (nor/spinor-lookup-part 15679512) ((res/Some p) p) (_ (nor/make-spinorpart 0 0 0 0 0 nil 0 0))))
+         (p32 (match (nor/spinor-lookup-part 15679513) ((res/Some p) p) (_ (nor/make-spinorpart 0 0 0 0 0 nil 0 0))))
+         (p32-no4b (nor/make-spinorpart 15679513 33554432 4096 256 3 nil 15 50000))
+         (sfdp16 (sim/sim-make-sfdp 16777216 nil))
+         (sfdp32 (sim/sim-make-sfdp 33554432 t))
+         (sfdp32-no4b (sim/sim-make-sfdp 33554432 nil))
+         (r-id16 (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg)
+                              (sim/sim-spi-nor 1 0 15679512 sfdp16 uid pat 0) 2048))
+         (r-id32 (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg)
+                              (sim/sim-spi-nor 1 0 15679513 sfdp32 uid pat 0) 2048))
+         (r-id-no4b (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg)
+                                 (sim/sim-spi-nor 1 0 15679513 sfdp32-no4b uid pat 0) 2048))
+         (r-id-unk (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg)
+                                (sim/sim-spi-nor 1 0 1118481 sfdp16 uid pat 0) 256))
+         (r-id-bad (sim/sim-run nor/spinor-step (nor/spinor-id-begin scfg)
+                                (sim/sim-spi-nor 1 0 15679512 "BAD!" uid pat 0) 2048))
+         (r-sr (sim/sim-run nor/spinor-step (nor/spinor-status-begin scfg)
+                            (sim/sim-spi-nor 1 0 15679512 sfdp16 uid pat 1) 128))
+         (r-rd3 (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg p16 17 300)
+                             (sim/sim-spi-nor 1 0 15679512 sfdp16 uid pat 2) 4096))
+         (r-rd4 (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg p32 100 300)
+                             (sim/sim-spi-nor 1 0 15679513 sfdp32 uid pat 0) 4096))
+         (r-no4b-rd (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg p32-no4b 0 16)
+                                 (sim/sim-spi-nor 1 0 15679513 sfdp32 uid pat 0) 64))
+         (r-oob (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg p16 16777210 16)
+                             (sim/sim-spi-nor 1 0 15679512 sfdp16 uid pat 0) 64))
+         (r-wip-to (sim/sim-run nor/spinor-step (nor/spinor-read-begin (spi/make-spicfg 1 0 0 0 8 50 2) p16 0 16)
+                                (sim/sim-spi-nor 1 0 15679512 sfdp16 uid pat 50) 256))
+         (fc-res (nor/spinor-make-flashchip scfg p32 uid))
+         (fc-wired (match fc-res
+                     ((res/Ok fc)
+                      (let* ((lv (make-live-reg 20 2))
+                             (wr (core/hal-wire-flash (at lv 0) 20 fc)))
+                        (and (core/hal-flash-ok-p fc) (core/halres-ok wr))))
+                     (_ nil)))
+         (neg-bus (sim/simrunres-bus (sim/sim-run spi/spi-step (spi/spi-xfer-begin scfg (bytes-byte 6) nil)
+                                                  (sim/sim-spi-nor 1 0 15679512 sfdp16 uid pat 0) 64))))
+    (list (ck "NOR 16 MiB ID+SFDP+UID ok, 0 mut ops"
+              (and (ok-p (sim/simrunres-out r-id16))
+                   (equal (dv-bytes (sim/simrunres-out r-id16)) (cat (bytes-u32 15679512) uid))
+                   (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-id16))) 0)
+                   (mmio-clean-p (sim/simrunres-bus r-id16))))
+          (ck "NOR 32 MiB ID+SFDP+4BAIT ok, 0 mut ops"
+              (and (ok-p (sim/simrunres-out r-id32))
+                   (equal (dv-bytes (sim/simrunres-out r-id32)) (cat (bytes-u32 15679513) uid))
+                   (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-id32))) 0)))
+          (ck "SFDP >16 MiB without 4B opcodes refused ERR_KIND"
+              (match (nor/spinor-parse-sfdp sfdp32-no4b) ((res/Err tok) (equal tok "ERR_KIND")) (_ nil)))
+          (ck "NOR discovery >16 MiB without 4B opcodes refused ERR_KIND" (err-p (sim/simrunres-out r-id-no4b) 1 "ERR_KIND"))
+          (ck "NOR read >16 MiB without 4B opcodes refused 0 ops"
+              (and (err-p (sim/simrunres-out r-no4b-rd) 1 "ERR_KIND") (fx= (sim/simrunres-ops-run r-no4b-rd) 0)))
+          (ck "NOR unknown JEDEC ID refused ERR_KIND" (err-p (sim/simrunres-out r-id-unk) 1 "ERR_KIND"))
+          (ck "NOR corrupt SFDP refused ERR_CORRUPT" (err-p (sim/simrunres-out r-id-bad) 1 "ERR_CORRUPT"))
+          (ck "NOR RDSR reads WIP=1" (and (ok-p (sim/simrunres-out r-sr)) (fx= (dv-int (sim/simrunres-out r-sr)) 1)))
+          (ck "NOR 3B multi-chunk read + WIP poll + 0 mut ops"
+              (and (ok-p (sim/simrunres-out r-rd3)) (equal (dv-bytes (sim/simrunres-out r-rd3)) (sub pat 17 317))
+                   (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-rd3))) 0)
+                   (mmio-clean-p (sim/simrunres-bus r-rd3))))
+          (ck "NOR 4B multi-chunk read + 0 mut ops"
+              (and (ok-p (sim/simrunres-out r-rd4)) (equal (dv-bytes (sim/simrunres-out r-rd4)) (sub pat 100 400))
+                   (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-rd4))) 0)))
+          (ck "NOR OOB read refused ERR_ARG 0 ops" (and (err-p (sim/simrunres-out r-oob) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-oob) 0)))
+          (ck "NOR WIP poll timeout ERR_DEV_TIMEOUT" (err-p (sim/simrunres-out r-wip-to) 1 "ERR_DEV_TIMEOUT"))
+          (ck "NOR FlashChip passes hal-flash-ok-p and hal-wire-flash" fc-wired)
+          (ck "NOR model detects forbidden WREN opcode (negative probe)"
+              (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-bus)) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. SPI-NAND (read-only v1, Section 6.2 & 6.4)
+;; ---------------------------------------------------------------------------
+
+;; SPI-NAND test section.
+(def- test-spinand () -> (list (pair str bool))
+  (let* ((scfg (spi/make-spicfg (spi/SPI-KIND-DW) 1 0 0 8 50 16))
+         (uid "FEDCBA9876543210")
+         (pw (match (nand/spinand-lookup-part 15706657) ((res/Some p) p) (_ (nand/make-spinandpart 0 0 0 0 0 0 0 nil 0))))
+         (pm (match (nand/spinand-lookup-part 2892800) ((res/Some p) p) (_ (nand/make-spinandpart 0 0 0 0 0 0 0 nil 0))))
+         (pg0 (cat (pattern-bytes 2048 11 "") (rep-byte 255 64 "")))
+         (pg1 (cat (pattern-bytes 2048 77 "") (rep-byte 255 64 "")))
+         (pg64-bad (cat (pattern-bytes 2048 99 "") (cat (bytes-byte 0) (rep-byte 255 63 ""))))
+         (pages (put (put (put (map) 0 pg0) 1 pg1) 64 pg64-bad))
+         (ecc-ok (put (put (put (map) 0 0) 1 16) 64 0))
+         (ecc-ref (put (put (map) 0 48) 1 0))
+         (ecc-unc (put (put (map) 0 0) 1 32))
+         (r-id (sim/sim-run nand/spinand-step (nand/spinand-id-begin scfg)
+                            (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 0 0) 1024))
+         (r-id-unk (sim/sim-run nand/spinand-step (nand/spinand-id-begin scfg)
+                                (sim/sim-spi-nand 2 1 1118481 2048 64 pages ecc-ok 0 0) 256))
+         (r-gf (sim/sim-run nand/spinand-step (nand/spinand-get-feature-begin scfg (nand/SPINAND-REG-CFG))
+                            (sim/simrunres-bus r-id) 256))
+         (r-gf-bad (sim/sim-run nand/spinand-step (nand/spinand-get-feature-begin scfg 1)
+                                (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 0) 64))
+         (r-p0 (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg pw 0 10 300)
+                            (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 1) 4096))
+         (r-p1 (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg pw 1 0 64)
+                            (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 0) 2048))
+         (r-pref (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg pw 0 0 64)
+                              (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ref 16 0) 2048))
+         (r-punc (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg pw 1 0 64)
+                              (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-unc 16 0) 2048))
+         (r-rng (sim/sim-run nand/spinand-step (nand/spinand-read-range-begin scfg pw 2000 100)
+                             (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 0) 4096))
+         (r-rng-u (sim/sim-run nand/spinand-step (nand/spinand-read-range-begin scfg pw 2000 100)
+                               (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-unc 16 0) 4096))
+         (r-bbm0 (sim/sim-run nand/spinand-step (nand/spinand-read-bbm-begin scfg pw 0)
+                              (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 0) 1024))
+         (r-bbm1 (sim/sim-run nand/spinand-step (nand/spinand-read-bbm-begin scfg pw 1)
+                              (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 0) 1024))
+         (r-oip-to (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin (spi/make-spicfg 2 1 0 0 8 50 2) pw 0 0 16)
+                                (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 50) 512))
+         (fc-wired (match (nand/spinand-make-flashchip scfg pw uid)
+                     ((res/Ok fc)
+                      (let* ((lv (make-live-reg 21 2))
+                             (wr (core/hal-wire-flash (at lv 0) 21 fc)))
+                        (and (core/hal-flash-ok-p fc) (core/halres-ok wr))))
+                     (_ nil)))
+         (neg-prot (sim/simrunres-bus (sim/sim-run spi/spi-step (spi/spi-xfer-begin scfg (cat (bytes-byte 31) (bytes-byte 160) (bytes-byte 0)) nil)
+                                                   (sim/sim-spi-nand 2 1 15706657 2048 64 pages ecc-ok 16 0) 128))))
+    (list (ck "NAND ID + volatile ECC enable on 0xB0, 0 forbidden ops"
+              (and (ok-p (sim/simrunres-out r-id)) (fx= (dv-int (sim/simrunres-out r-id)) 15706657)
+                   (fx= (sim/simspislave-cfg (sim/simbus-slave (sim/simrunres-bus r-id))) 16)
+                   (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-id))) 0)
+                   (mmio-clean-p (sim/simrunres-bus r-id))))
+          (ck "NAND unknown JEDEC ID refused ERR_KIND" (err-p (sim/simrunres-out r-id-unk) 1 "ERR_KIND"))
+          (ck "NAND get-feature confirms ECC_EN=1" (and (ok-p (sim/simrunres-out r-gf)) (fx= (dv-int (sim/simrunres-out r-gf)) 16)))
+          (ck "NAND invalid feature reg refused 0 ops" (and (err-p (sim/simrunres-out r-gf-bad) 1 "ERR_ARG") (fx= (sim/simrunres-ops-run r-gf-bad) 0)))
+          (ck "NAND page read ECC clean (diag 0) + OIP poll"
+              (and (ok-p (sim/simrunres-out r-p0)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r-p0)) 0)
+                   (equal (dv-bytes (sim/simrunres-out r-p0)) (sub pg0 10 310))
+                   (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r-p0))) 0)))
+          (ck "NAND page read ECC corrected (diag 1)"
+              (and (ok-p (sim/simrunres-out r-p1)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r-p1)) 1)
+                   (equal (dv-bytes (sim/simrunres-out r-p1)) (sub pg1 0 64))))
+          (ck "NAND page read ECC refresh (diag 2)"
+              (and (ok-p (sim/simrunres-out r-pref)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r-pref)) 2)))
+          (ck "NAND page read ECC uncorrectable is DevErrClean ERR_DEV_FAULT diag 3"
+              (and (err-p (sim/simrunres-out r-punc) 1 "ERR_DEV_FAULT")
+                   (fx= (ht/dev-outcome-diag (sim/simrunres-out r-punc)) 3)))
+          (ck "Micron 3-bit ECC classification covers all 4 classes"
+              (and (fx= (nand/spinand-classify-ecc pm 0) 0) (fx= (nand/spinand-classify-ecc pm 16) 1)
+                   (fx= (nand/spinand-classify-ecc pm 80) 2) (fx= (nand/spinand-classify-ecc pm 32) 3)))
+          (ck "NAND multi-page range read propagates worst ECC=1"
+              (and (ok-p (sim/simrunres-out r-rng)) (fx= (ht/dev-outcome-diag (sim/simrunres-out r-rng)) 1)
+                   (equal (dv-bytes (sim/simrunres-out r-rng)) (cat (sub pg0 2000 2048) (sub pg1 0 52)))))
+          (ck "NAND multi-page range read fails if second page uncorrectable"
+              (and (err-p (sim/simrunres-out r-rng-u) 1 "ERR_DEV_FAULT")
+                   (fx= (ht/dev-outcome-diag (sim/simrunres-out r-rng-u)) 3)))
+          (ck "NAND BBM good block=0, bad block=1"
+              (and (ok-p (sim/simrunres-out r-bbm0)) (fx= (dv-int (sim/simrunres-out r-bbm0)) 0)
+                   (ok-p (sim/simrunres-out r-bbm1)) (fx= (dv-int (sim/simrunres-out r-bbm1)) 1)))
+          (ck "NAND OIP timeout ERR_DEV_TIMEOUT" (err-p (sim/simrunres-out r-oip-to) 1 "ERR_DEV_TIMEOUT"))
+          (ck "NAND FlashChip passes hal-flash-ok-p and hal-wire-flash" fc-wired)
+          (ck "NAND model detects forbidden 0x1F 0xA0 protection write"
+              (fx> (sim/simspislave-forbidden-ops (sim/simbus-slave neg-prot)) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. MMIO contract negative probes (Section 7.1)
+;; ---------------------------------------------------------------------------
+
+;; Verify sim-exec-op flags width mismatches, RO writes and missing readbacks before waits.
+(def- test-mmio-probes () -> (list (pair str bool))
+  (let* ((b0 (sim/sim-uart-pl011 0 "" 0))
+         (b-w (at (sim/sim-exec-op b0 (ht/MmioRd 0 24 1 1)) 0))
+         (b-ro (at (sim/sim-exec-op b0 (ht/MmioWr 0 24 4 1 0)) 0))
+         (b-wr (at (sim/sim-exec-op b0 (ht/MmioWr 0 48 4 769 0)) 0))
+         (b-rb-miss (at (sim/sim-exec-op b-wr (ht/WaitEvent (ht/WAIT-POLL) 10)) 0))
+         (b-rb-ok1 (at (sim/sim-exec-op b-wr (ht/MmioRd 0 48 4 1)) 0))
+         (b-rb-ok2 (at (sim/sim-exec-op b-rb-ok1 (ht/WaitEvent (ht/WAIT-POLL) 10)) 0)))
+    (list (ck "wrong width caught (width-errs = 1)" (fx= (sim/simmmio-width-errs (sim/simbus-mmio b-w)) 1))
+          (ck "write to RO register caught (rw-errs = 1)" (fx= (sim/simmmio-rw-errs (sim/simbus-mmio b-ro)) 1))
+          (ck "WaitEvent without readback caught (rb-errs = 1)" (fx= (sim/simmmio-rb-errs (sim/simbus-mmio b-rb-miss)) 1))
+          (ck "readback before WaitEvent clears pending-rb (rb-errs = 0)" (fx= (sim/simmmio-rb-errs (sim/simbus-mmio b-rb-ok2)) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Deterministic fuzz across all 7 transducers
+;; ---------------------------------------------------------------------------
+
+;; Linear congruential generator step (31-bit deterministic state).
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Run one deterministic fuzz trial; returns true iff outcome valid, MMIO clean and 0 forbidden flash ops.
+(def- fuzz-one ((seed i64)) -> bool
+  (let* ((s1 (lcg seed))
+         (s2 (lcg s1))
+         (s3 (lcg s2))
+         (which (fx- s1 (fx* (fx/ s1 7) 7)))
+         (flt (if (fx= (fxand s2 7) 0) (fx+ 1 (fxand s3 7)) 0))
+         (busy (fxand s2 3)))
+    (cond
+      ((fx= which 0)
+       (let* ((k (if (fx= (fxand s3 1) 0) 1 2))
+              (rw
+                (cond
+                  ((fx= k 1) 4)
+                  ((fx= (fxand s3 2) 0) 1)
+                  (t 4)))
+              (cfg (uart/make-uartcfg k 0 rw 24000000 115200 50 8))
+              (bus (sim/sim-with-fault-at (if (fx= k 1) (sim/sim-uart-pl011 0 "ABCD" busy) (sim/sim-uart-16550 0 rw "ABCD" busy)) flt))
+              (st (if (fx= (fxand s2 8) 0) (uart/uart-tx-begin cfg "XY") (uart/uart-rx-begin cfg 2)))
+              (r (sim/sim-run uart/uart-step st bus 128)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r)))))
+      ((fx= which 1)
+       (let* ((k (if (fx= (fxand s3 1) 0) 1 2))
+              (pin (fxand s2 7))
+              (cfg (gpio/make-gpiocfg k 0 (fxand s3 255) 0))
+              (bus (if (fx= k 1) (sim/sim-gpio-pl061 0 170) (sim/sim-gpio-bcm2835 0 170 0)))
+              (st (if (fx= (fxand s2 16) 0) (gpio/gpio-write-begin cfg pin (fxand s3 1)) (gpio/gpio-read-begin cfg pin)))
+              (r (sim/sim-run gpio/gpio-step st bus 64)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r)))))
+      ((fx= which 2)
+       (let* ((k (fx+ 1 (fx- s3 (fx* (fx/ s3 3) 3))))
+              (cfg (spi/make-spicfg k 0 (fxand s2 3) 0 8 50 8))
+              (bus (sim/sim-with-fault-at (sim/sim-spi-loopback k 0 busy) flt))
+              (r (sim/sim-run spi/spi-step (spi/spi-xfer-begin cfg "AB" nil) bus 128)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r)))))
+      ((fx= which 3)
+       (let* ((k (if (fx= (fxand s3 1) 0) 1 2))
+              (cfg (i2c/make-i2ccfg k 0 50000000 100000 5000 50 8))
+              (addr (fx+ 6 (fxand s2 127)))
+              (bus (sim/sim-with-fault-at (sim/sim-i2c k 0 (put (map) addr "1234") (fx= (fxand s3 4) 4) busy) flt))
+              (st (if (fx= (fxand s2 8) 0) (i2c/i2c-read-begin cfg addr 2) (i2c/i2c-write-begin cfg addr "Z")))
+              (r (sim/sim-run i2c/i2c-step st bus 128)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r)))))
+      ((fx= which 4)
+       (let* ((b1 (dma/make-dmarange 1048576 4096)) (b2 (dma/make-dmarange 1052672 4096))
+              (cfg (dma/make-dmacfg 0 64 4096 50 8 (list b1 b2) (list 268435456) (list (dma/make-dmarange 65536 4096))))
+              (dir (fx+ 1 (fx- s3 (fx* (fx/ s3 3) 3))))
+              (desc (cond ((fx= dir 1) (dma/make-dmadesc 1048576 268435456 32 1))
+                          ((fx= dir 2) (dma/make-dmadesc 268435456 1052672 32 2))
+                          (t (dma/make-dmadesc 1048576 1052672 32 3))))
+              (bus (sim/sim-dma 0 (put (map) 1048576 "0123456789ABCDEF0123456789ABCDEF") busy (fx= (fxand s2 16) 16)))
+              (r (sim/sim-run dma/dma-step (dma/dma-xfer-begin cfg desc) bus 64)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r)))))
+      ((fx= which 5)
+       (let* ((scfg (spi/make-spicfg 1 0 0 0 8 50 8))
+              (p16 (nor/make-spinorpart 15679512 16777216 4096 256 3 nil 15 50000))
+              (bus (sim/sim-with-fault-at (sim/sim-spi-nor 1 0 15679512 (sim/sim-make-sfdp 16777216 nil) "0123456789ABCDEF" "HELLO-NOR-FLASH!" busy) flt))
+              (r (sim/sim-run nor/spinor-step (nor/spinor-read-begin scfg p16 (fxand s2 7) 4) bus 512)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r))
+              (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r))) 0))))
+      (t
+       (let* ((scfg (spi/make-spicfg 2 1 0 0 8 50 8))
+              (pw (nand/make-spinandpart 15706657 134217728 131072 2048 64 1 0 nil 50000))
+              (pg0 (cat "HELLO-NAND-PAGE!" (rep-byte 255 2096 "")))
+              (ecc (put (map) 0 (fxshl (fxand s3 3) 4)))
+              (bus (sim/sim-with-fault-at (sim/sim-spi-nand 2 1 15706657 2048 64 (put (map) 0 pg0) ecc 16 busy) flt))
+              (r (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin scfg pw 0 0 8) bus 512)))
+         (and (core/hal-outcome-valid-p (sim/simrunres-out r)) (mmio-clean-p (sim/simrunres-bus r))
+              (fx= (sim/simspislave-forbidden-ops (sim/simbus-slave (sim/simrunres-bus r))) 0)))))))
+
+;; Run n deterministic fuzz trials.
+(def- fuzz-loop ((i i64) (n i64) (seed i64) (ok-n i64)) -> i64
+  (if (fx>= i n) ok-n (fuzz-loop (fx+ i 1) n (lcg seed) (if (fuzz-one seed) (fx+ ok-n 1) ok-n))))
+
+;; Deterministic fuzz section (210 trials across all 7 transducers).
+(def- test-fuzz () -> (list (pair str bool))
+  (let ((passed (fuzz-loop 0 210 314159 0)))
+    (list (ck "210 deterministic fuzz trials valid + mmio clean + 0 forbidden flash ops" (fx= passed 210)))))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all bus and read-only raw-flash sections and exit non-zero on any failure.
+(def xa-cli-main () -> i64 !io
+  (let* ((s1 (section "UART (PL011, 16550 w1/w4)" (test-uart)))
+         (s2 (section "GPIO (PL061, BCM2835)" (test-gpio)))
+         (s3 (section "SPI (PL022, DesignWare, BCM2835)" (test-spi)))
+         (s4 (section "I2C (DesignWare, BCM2835 BSC)" (test-i2c)))
+         (s5 (section "DMA without IOMMU" (test-dma)))
+         (s6 (section "SPI-NOR (read-only v1)" (test-spinor)))
+         (s7 (section "SPI-NAND (read-only v1)" (test-spinand)))
+         (s8 (section "MMIO contract negative probes" (test-mmio-probes)))
+         (s9 (section "Deterministic fuzz" (test-fuzz)))
+         (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0) (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0) (at s9 0))))))))))
+         (fails (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1) (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1) (at s9 1)))))))))))
+    (print (cat "OS_HAL_BUS_CHECKS=" (str tot) " FAILURES=" (str fails)))
+    (if (fx= fails 0)
+      (progn (print (cat "[PASS] run_alienhal_bus_test: " (str tot) " checks")) 0)
+      (progn (print-err (cat "[FAIL] run_alienhal_bus_test: " (str fails) " failures")) 1))))
