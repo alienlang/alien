@@ -39,7 +39,8 @@ tiling. It supports byte-aligned dtypes, scalar tensors, and empty tensors.
 Conversion preserves data bytes and normalizes manifest serialization and dtype
 spelling; it does not preserve input whitespace or arbitrary JSON field order.
 Payloads are streamed in bounded chunks and neither conversion overwrites an
-existing file. Do not modify input or output paths during a conversion.
+existing file. Headers and split manifests are limited to 64 MiB, the runtime
+string limit. Do not modify input or output paths during a conversion.
 `verify` prints both FNV-1a-32 checksums and the maximum absolute byte difference
 where both files have a byte. Length is checked separately, so a file with only
 extra trailing bytes still fails. Status is 0 for identical files, 1 for a
@@ -64,7 +65,8 @@ Latency is normalized to milliseconds. Speedup uses the baseline latency ratio,
 the throughput ratio if latency is unavailable, or an explicit speedup value.
 Parity is required by default, and an applicable gate without a metric fails.
 Status 1 means the reports were written but at least one row failed a gate;
-status 2 indicates malformed input, invalid usage, or an output error. See the
+status 2 indicates malformed input, invalid usage, an output error, or an
+internal error. The Markdown report escapes untrusted strings. See the
 schema comment in `aln_scorecard_report.aln` for aliases and all gate fields.
 
 ## Recommender runner
@@ -77,7 +79,8 @@ build/aln/aln_recsys_runner --mode=sweep --batches=8,16 --dtypes=bf16,fp8 \
 
 Use `--engine` to select the executable. Benchmark modes require a supported
 GPU and the engine's normal runtime libraries. Each benchmark checks the child
-exit status, requested dtype, the shape and finiteness of its telemetry,
-and any supplied thresholds. The default rejects BF16 fallback for an FP8
-request. Use `--allow-fp8-fallback` to opt in; the report flags the fallback and
-records BF16 as the effective dtype. Run `--help` for all options.
+exit status, requested dtype, the shape, finiteness, and nesting depth (at
+most 64 levels) of its telemetry, and any supplied thresholds. The default
+rejects BF16 fallback for an FP8 request. Use `--allow-fp8-fallback` to opt in;
+the report flags the fallback and records BF16 as the effective dtype. Run
+`--help` for all options.

@@ -14,7 +14,7 @@ for tool in "$ckpt" "$score" "$runner" "$engine"; do
         exit 1
     fi
 done
-for tool in awk cat chmod cmp grep ln mktemp rm timeout; do
+for tool in awk cat chmod cmp grep ln mktemp rm timeout truncate; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '[FAIL] native tools require %s\n' "$tool" >&2
         exit 1
@@ -101,6 +101,11 @@ timeout 30 "$ckpt" to-safetensors "$tmp/many.json" "$tmp/empty.bin" "$tmp/many.s
 timeout 30 "$ckpt" from-safetensors "$tmp/many.safetensors" "$tmp/many-out.json" "$tmp/many-out.bin"
 grep -Fq '"name":"t4095"' "$tmp/many-out.json"
 cmp "$tmp/empty.bin" "$tmp/many-out.bin"
+# A header beyond the 64 MiB runtime string limit fails with an explicit message, not a read error.
+printf '\010\000\000\004\000\000\000\000' > "$tmp/huge-header.safetensors"
+truncate -s 67108880 "$tmp/huge-header.safetensors"
+expect_status 2 "$ckpt" inspect "$tmp/huge-header.safetensors" > /dev/null 2> "$tmp/huge-header.err"
+grep -Fq '64 MiB' "$tmp/huge-header.err"
 printf '[PASS] checkpoint round trip, independent frame, and rejection cases\n'
 
 # Read both repeated and positional input paths, normalize units, and apply gates.
@@ -137,6 +142,21 @@ timeout 30 "$score" "$tmp/card-omitted.json" --quiet
 printf '%s\n' '{"rows":[{"id":"parity-conflict","p50_ms":1,"parity":{"ok":true},"parity_ok":false},{"id":"latency-conflict","p50_ms":1,"p95_ms":1,"latency":{"p95_ms":50},"parity_ok":true}]}' > "$tmp/card-conflict.json"
 expect_status 1 "$score" "$tmp/card-conflict.json" "--out-json=$tmp/conflict.json" > /dev/null
 grep -Eq '"failed_rows"[[:space:]]*:[[:space:]]*2' "$tmp/conflict.json"
+# An unrepresentable max_errors gate is malformed input (status 2), never an uncaught crash.
+printf '%s\n' '{"gates":{"max_errors":100000000000000000000},"rows":[{"id":"a","p50_ms":1,"parity_ok":true}]}' > "$tmp/card-bigint.json"
+expect_status 2 "$score" "$tmp/card-bigint.json" "--out-json=$tmp/bigint.json" > /dev/null 2> "$tmp/bigint.err"
+grep -Fq 'gate_out_of_range:max_errors' "$tmp/bigint.err"
+[ ! -e "$tmp/bigint.json" ] || fail 'wrote a report for an invalid gate'
+# A positive microsecond latency that underflows to 0 ms after scaling is non-positive.
+printf '%s\n' '{"rows":[{"id":"zero","p50_us":5e-324,"qps":100,"parity_ok":true}]}' > "$tmp/card-zero.json"
+expect_status 1 "$score" "$tmp/card-zero.json" "--out-json=$tmp/zero.json" > /dev/null
+grep -Fq 'non_positive:p50_us' "$tmp/zero.json"
+# Untrusted strings render as literal Markdown: no raw HTML, live links, or code-span breakout.
+printf '%s\n' '{"title":"T <script>x</script> [l](javascript:x)","rows":[{"id":"a` <img src=x> `b","p50_ms":1,"qps":5,"parity_ok":true,"status":"<b>bad</b>"}]}' > "$tmp/card-md.json"
+expect_status 1 "$score" "$tmp/card-md.json" "--out-md=$tmp/md.md" > /dev/null
+! grep -Eq '(^|[^\\])<(script|b)>' "$tmp/md.md" || fail 'raw HTML in Markdown report'
+! grep -Eq '(^|[^\\])\]\(javascript' "$tmp/md.md" || fail 'live link in Markdown report'
+! grep -Fq 'a` <img' "$tmp/md.md" || fail 'row id escaped its code span'
 printf '[PASS] scorecard multi-file aggregation and failure gating\n'
 
 # Real native engine CPU checks (not a GPU run).
@@ -171,5 +191,22 @@ expect_status 1 "$runner" "--engine=$fake" --mode=serve --dtypes=fp8 --json > "$
 grep -Eq '"checks_failed"[[:space:]]*:[[:space:]]*1' "$tmp/unsupported-fp8.json"
 expect_status 1 "$runner" "--engine=$fake" --mode=train --batches=9 --json > "$tmp/child-failure.json"
 grep -Eq '"exit_code"[[:space:]]*:[[:space:]]*7' "$tmp/child-failure.json"
+# Telemetry nested deeper than the report can embed fails its check instead of crashing the encoder.
+deepjson="$tmp/deep-telemetry.json"
+awk 'BEGIN {printf "{\"compile_startup_ms\":20,\"steady_step_ms\":1.1,\"p50_ms\":1,\"p95_ms\":1.5,\"qps_global\":1500,\"peak_hbm_gb\":0.5,\"cpu_util_cores\":1,\"per_task_loss\":[0.1,0.2,0.3],\"per_task_ne\":[null,0.9,1.0],\"per_task_cal\":[null,0.9,1.0],\"per_task_ctr\":[0.1,0.2,0.3],\"fp8_active\":false,\"world_size\":1,\"extra\":"; for (i=0;i<126;i++) printf "["; for (i=0;i<126;i++) printf "]"; print "}"}' > "$deepjson"
+deepfake="$tmp/deep engine"
+cat > "$deepfake" <<DEEP
+#!/bin/sh
+for arg do
+    case "\$arg" in
+        --out-json=*) out=\${arg#--out-json=} ;;
+    esac
+done
+cat '$deepjson' > "\${out:?missing --out-json}"
+DEEP
+chmod +x "$deepfake"
+expect_status 1 "$runner" "--engine=$deepfake" --mode=serve --json > "$tmp/deep.out"
+grep -Fq 'telemetry JSON nesting exceeds 64 levels' "$tmp/deep.out"
+grep -Eq '"checks_failed"[[:space:]]*:[[:space:]]*1' "$tmp/deep.out"
 printf '[PASS] recommender sweep, threshold gate, and child exit status\n'
 printf '[PASS] all native Alien ML tools\n'
