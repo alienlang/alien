@@ -663,6 +663,36 @@ pub fn xcl_unit_cases() -> Val {
             "rt_aead_aes128_gcm_hw"
         ],
         vec![
+            "x86-64",
+            "4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 7408 48c7042400000000 488b0424 4885c0 7400 4883c410 c3",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 7416 48c7042400000000 488b0424 4885c0 7400 4883c410 c3 48c7042401000000 ebe8",
+            true,
+            ""
+        ],
+        vec![
+            "aarch64",
+            "ff4300d1 610000b4 ff0300f9 02000014 01000014 e20340f9 220000b4 ff430091 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 740d f30f6f07 f30f7f0424 660fefc0 eb00 4883c410 c3",
+            None,
+            "stack cells hold secret"
+        ],
+        vec![
             "aarch64",
             "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6",
             None,
