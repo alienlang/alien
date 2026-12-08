@@ -24,6 +24,66 @@
   (def aml-encode-bin-v2 ((doc ast/AmlDoc) (risk-tier i64)) -> (res/Result str str)
     (enc/aml-encode-bin-v2 doc risk-tier))
 
+  ;; Compile-time slicing-by-8 IEEE 802.3 CRC-32 lookup table (zero runtime table allocation).
+  (defmacro aml-crc-table ()
+    (let* ((bits (lambda (self c n)
+                   (if (= n 0) c
+                     (self self (fxxor (fxshr c 1) (if (= (fxand c 1) 0) 0 3988292384)) (- n 1)))))
+           (rows (lambda (self i acc)
+                   (if (= i 2048) (bytes-concat (reverse acc))
+                     (self self (+ i 1)
+                           (cons (bytes-u32 (bits bits (fxand i 255) (* 8 (+ 1 (fxshr i 8))))) acc))))))
+      (rows rows 0 nil)))
+
+  ;; Inline read-only CRC-32 table lookup.
+  (defmacro aml-crc-entry (tbl row octet)
+    `(bytes-u32-at ,tbl (fx+ ,row (fxshl ,octet 2))))
+
+  ;; Four slicing-by-8 CRC-32 lookups for one 32-bit little-endian word.
+  (defmacro aml-crc-four (tbl word row)
+    `(let ((x# ,word))
+       (fxxor (fxxor (aml-crc-entry ,tbl ,(+ row 3072) (fxand x# 255))
+                     (aml-crc-entry ,tbl ,(+ row 2048) (fxand (fxshr x# 8) 255)))
+              (fxxor (aml-crc-entry ,tbl ,(+ row 1024) (fxand (fxshr x# 16) 255))
+                     (aml-crc-entry ,tbl ,row (fxshr x# 24))))))
+
+  ;; Byte-at-a-time CRC-32 tail over s[i..end) without final complement.
+  (def- crc32-range-tail ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
+    (if (fx>= i end)
+      c
+      (crc32-range-tail tbl s (fx+ i 1) end
+        (fxxor (aml-crc-entry tbl 0 (fxand (fxxor c (byte s i)) 255)) (fxshr c 8)))))
+
+  ;; Slicing-by-8 CRC-32 loop over s[i..end) without allocating any substring.
+  (def- crc32-range-loop ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
+    (if (fx> (fx+ i 8) end)
+      (crc32-range-tail tbl s i end c)
+      (let ((a (fxxor c (bytes-u32-at s i))) (b (bytes-u32-at s (fx+ i 4))))
+        (crc32-range-loop tbl s (fx+ i 8) end (fxxor (aml-crc-four tbl a 4096) (aml-crc-four tbl b 0))))))
+
+  ;; Zero-copy IEEE CRC-32 of AMLB buffer skipping the 4-byte CRC field at [16..20).
+  (def- aml-crc32-header-body ((buf str) (n i64)) -> i64
+    (let* ((tbl (aml-crc-table))
+           (c1 (crc32-range-loop tbl buf 0 16 4294967295))
+           (c2 (crc32-range-loop tbl buf 20 n c1)))
+      (fxxor c2 4294967295)))
+
+  ;; Fast local unsigned byte-order less-than comparison (avoids cross-module calls in hot STRS loop).
+  (def- bytes-lt-go? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      (t
+       (let ((ba (byte a i)) (bb (byte b i)))
+         (cond
+           ((fx< ba bb) t)
+           ((fx> ba bb) nil)
+           (t (bytes-lt-go? a b (fx+ i 1) na nb)))))))
+
+  (def- bytes-lt? ((a str) (b str)) -> bool
+    (bytes-lt-go? a b 0 (len a) (len b)))
+
   ;; Canonical unsigned LEB128 varint reader (1..5 bytes, value in [0..4294967295]).
   ;; Fail-closed: rejects truncated varints, >5 bytes, overflow >= 2^32 (5th byte > 15),
   ;; and non-canonical overlong encodings (final byte == 0 when shift > 0)!
@@ -78,7 +138,7 @@
                ((fx= sc 1) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
                ((and (fx= sc 2) (not (uc/utf8-valid? s))) (res/Err "ERR_UTF8: invalid UTF-8 in STRS v2"))
                ((and (fx= sc 2) (str-has-nul? s 0 sl)) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
-               ((and has-prev (not (enc/aml-bytes-lt? prev s)))
+               ((and has-prev (not (bytes-lt? prev s)))
                 (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
                (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t (cons s acc))))))))
       (t
@@ -94,7 +154,7 @@
                   ((fx= sc 1) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
                   ((and (fx= sc 2) (not (uc/utf8-valid? s))) (res/Err "ERR_UTF8: invalid UTF-8 in STRS v2"))
                   ((and (fx= sc 2) (str-has-nul? s 0 sl)) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
-                  ((and has-prev (not (enc/aml-bytes-lt? prev s)))
+                  ((and has-prev (not (bytes-lt? prev s)))
                    (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
                   (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t (cons s acc))))))))))))
 
@@ -235,15 +295,16 @@
                                           (t (res/Ok (make-v2ext fl aid aa ab (v2propsres-props pr)
                                                        (v2propsres-has-media pr) (car isp) (cdr isp)))))))))))))))))))))))))))
 
-  ;; Strict allowlist of pure static Tier-0 node kinds guaranteed audit-free (zero URLs/SVG/embeds/bindings).
-  ;; Any future or unknown kind automatically falls back to full sv/aml-sec-audit!
-  (def- kind-pure-tier0-safe? ((k i64)) -> bool
+  ;; Strict allowlist of node kinds guaranteed audit-free in sec_validate/audit-node
+  ;; (excludes NK-LINK, NK-IMG, NK-SVG, NK-EMBED; includes reactive bindings whose expr_id is already verified).
+  (def- kind-audit-free? ((k i64)) -> bool
     (or (and (fx>= k (ast/NK-PAGE)) (fx<= k (ast/NK-BR)))
         (fx= k (ast/NK-TEXT))
-        (and (fx>= k (ast/NK-FLOW)) (fx<= k (ast/NK-SELECT)))))
+        (and (fx>= k (ast/NK-FLOW)) (fx<= k (ast/NK-SELECT)))
+        (and (fx>= k (ast/NK-BIND-TEXT)) (fx<= k (ast/NK-FOR-EACH)))))
 
   (def- kind-needs-audit? ((k i64)) -> bool
-    (not (kind-pure-tier0-safe? k)))
+    (not (kind-audit-free? k)))
 
   ;; Fast-path NODE v2 decoder when `has-ext == nil` (zero V2Ext allocation & inline 1-byte uvarints!).
   (def- decode-node-v2-simple ((buf str) (pos i64) (end i64) (k i64) (has-kids bool)
@@ -290,16 +351,41 @@
                    p2 cnt1 um1 mp1 hs1)))
         ((and (fx< p2 end) (fx< (byte buf p2) 128))
          (let ((cc (byte buf p2)) (p3 (fx+ p2 1)))
-           (if (or (fx= cc 0) (fx> cc (fx- nc-max cnt1)))
-             (res/Err "ERR_BINARY: invalid NODE v2 child_count")
-             (match (decode-kids-v2 buf p3 end cc (fx+ depth 1) max-d cnt1 nc-max
-                      styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1 nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok kr)
-                (res/Ok (make-v2noderes
-                          (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil (v2kidsres-kids kr))
-                          (v2kidsres-pos kr) (v2kidsres-cnt kr)
-                          (v2kidsres-umask kr) (v2kidsres-umap kr) (v2kidsres-has-subres kr))))))))
+           (cond
+             ((or (fx= cc 0) (fx> cc (fx- nc-max cnt1)))
+              (res/Err "ERR_BINARY: invalid NODE v2 child_count"))
+             ((fx= cc 1)
+              (match (decode-node-v2 buf p3 end (fx+ depth 1) max-d cnt1 nc-max
+                       styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok nr1)
+                 (res/Ok (make-v2noderes
+                           (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil (list (v2noderes-node nr1)))
+                           (v2noderes-pos nr1) (v2noderes-cnt nr1)
+                           (v2noderes-umask nr1) (v2noderes-umap nr1) (v2noderes-has-subres nr1))))))
+             ((fx= cc 2)
+              (match (decode-node-v2 buf p3 end (fx+ depth 1) max-d cnt1 nc-max
+                       styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok nr1)
+                 (match (decode-node-v2 buf (v2noderes-pos nr1) end (fx+ depth 1) max-d (v2noderes-cnt nr1) nc-max
+                          styl-cnt ep-cnt h-cnt e-cnt strs (v2noderes-umask nr1) (v2noderes-umap nr1) (v2noderes-has-subres nr1))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok nr2)
+                    (res/Ok (make-v2noderes
+                              (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil
+                                (list (v2noderes-node nr1) (v2noderes-node nr2)))
+                              (v2noderes-pos nr2) (v2noderes-cnt nr2)
+                              (v2noderes-umask nr2) (v2noderes-umap nr2) (v2noderes-has-subres nr2))))))))
+             (t
+              (match (decode-kids-v2 buf p3 end cc (fx+ depth 1) max-d cnt1 nc-max
+                       styl-cnt ep-cnt h-cnt e-cnt strs um1 mp1 hs1 nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok kr)
+                 (res/Ok (make-v2noderes
+                           (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil (v2kidsres-kids kr))
+                           (v2kidsres-pos kr) (v2kidsres-cnt kr)
+                           (v2kidsres-umask kr) (v2kidsres-umap kr) (v2kidsres-has-subres kr)))))))))
         (t
          (match (read-uvarint buf p2 end)
            ((res/Err e) (res/Err e))
@@ -325,17 +411,27 @@
       ((fx>= cnt nc-max) (res/Err "ERR_LIMIT: NODE v2 decoded node count exceeds declared count"))
       ((fx>= pos end) (res/Err "ERR_BINARY: truncated NODE v2 tag"))
       (t
-       (let* ((tag (byte buf pos))
-              (k (fxand tag 63))
-              (has-kids (not (fx= (fxand tag 64) 0)))
-              (has-ext (not (fx= (fxand tag 128) 0))))
-         (cond
-           ((fx>= k (ast/NK-COUNT)) (res/Err "ERR_BINARY: unknown NODE v2 kind"))
-           ((not has-ext)
-            (decode-node-v2-simple buf (fx+ pos 1) end k has-kids depth max-d cnt nc-max
-              styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs))
-           (t
-            (decode-node-v2-general buf pos end depth max-d cnt nc-max styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs)))))))
+       (let ((tag (byte buf pos)))
+         (if (and (fx= tag 34) (fx<= styl-cnt 60) (fx< (fx+ pos 2) end)
+                  (fx< (byte buf (fx+ pos 1)) 128) (fx< (byte buf (fx+ pos 2)) 128))
+           ;; Ultra-fast inline leaf NK-TEXT path (tag=34, 1-byte sid, 1-byte str_id, <=60 styles).
+           (let ((sid (byte buf (fx+ pos 1))) (str-id (byte buf (fx+ pos 2))))
+             (cond
+               ((fx>= sid styl-cnt) (res/Err "ERR_BINARY: NODE v2 style_id out of bounds"))
+               ((fx>= str-id (len strs)) (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds"))
+               (t (res/Ok (make-v2noderes
+                            (ast/make-amlnode 34 0 sid (ast/SENTINEL-ACTION-NONE) (at strs str-id) 0 0 nil nil)
+                            (fx+ pos 3) (fx+ cnt 1) (fxor umask (fxshl 1 sid)) umap hs)))))
+           (let* ((k (fxand tag 63))
+                  (has-kids (not (fx= (fxand tag 64) 0)))
+                  (has-ext (not (fx= (fxand tag 128) 0))))
+             (cond
+               ((fx>= k (ast/NK-COUNT)) (res/Err "ERR_BINARY: unknown NODE v2 kind"))
+               ((not has-ext)
+                (decode-node-v2-simple buf (fx+ pos 1) end k has-kids depth max-d cnt nc-max
+                  styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs))
+               (t
+                (decode-node-v2-general buf pos end depth max-d cnt nc-max styl-cnt ep-cnt h-cnt e-cnt strs umask umap hs)))))))))
 
   (def- decode-node-v2-general ((buf str) (pos i64) (end i64) (depth i64) (max-d i64) (cnt i64) (nc-max i64)
                                 (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64) (strs (vec str))
@@ -901,8 +997,8 @@
              ((or (not (= rsv1 0)) (not (= rsv2 0))) (res/Err "ERR_BINARY: nonzero reserved header bytes"))
              (t
               ;; Anti-differential parsing: verify full-file CRC-32 & directory BEFORE interpreting any section!
-              (let ((crc-got (z/crc32-update (z/crc32 (sub buf 0 16)) (sub buf 20 n))))
-                (if (not (= crc-got crc-exp))
+              (let ((crc-got (aml-crc32-header-body buf n)))
+                (if (not (fx= crc-got crc-exp))
                   (res/Err "ERR_BINARY: CRC-32 mismatch")
                   (let ((tags (if (= flags 1) (vec "CAPS" "META" "STRS" "STYL" "NODE" "ACTN")
                                 (vec "CAPS" "META" "STRS" "STYL" "NODE"))))
@@ -975,9 +1071,9 @@
       ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Fused single-pass .amlb decode + 4-gate security audit!
-  ;; On pure Tier-0 AMLB v2 payloads with zero capabilities, zero ACTN, and zero subresources/links,
-  ;; emits the exact SecReport inline without a redundant second 1,000-node AST walk; falls back to
-  ;; full sv/aml-sec-audit on ANY capability/code/subresource/v1/opaque case (100% semantically identical!).
+  ;; On pure Tier-0 and Tier-1 AMLB v2 payloads with zero capabilities and zero subresources/links
+  ;; (ACTN bytecode already verified by decode-actn-sec with allow-eff=nil), emits the exact SecReport
+  ;; inline without a redundant second AST walk; falls back to full sv/aml-sec-audit otherwise!
   (def aml-decode-bin-audited ((buf str) (orig u/Origin) (apol sv/AuditPolicy))
       -> (res/Result (pair ast/AmlDoc sv/SecReport) str)
     (match (aml-decode-bin-core buf (sv/auditpolicy-limits apol))
@@ -986,24 +1082,23 @@
        (let* ((doc (car pr))
               (has-sub (cdr pr))
               (caps (ast/amldoc-caps doc))
-              ;; Allowlist fast-tier0 ONLY for pure static Tier-0 v2 docs on non-opaque HTTPS/AML origins
-              ;; under standard non-negative max_allowed_caps (any other policy/scheme/kind runs full sv/aml-sec-audit!).
               (sid (u/origin-scheme-id orig))
-              (fast-tier0 (and (not has-sub)
-                                 (null (ast/amldoc-actn doc))
-                                 (fx= (ast/amldoc-declared-tier doc) 0)
-                                 (fx= (ast/capmanifest-cap-mask caps) 0)
-                                 (fx= (ast/capmanifest-storage-quota caps) 0)
-                                 (null (ast/capmanifest-net-origins caps))
-                                 (null (ast/capmanifest-img-origins caps))
-                                 (null (ast/capmanifest-embed-origins caps))
-                                 (null (ast/capmanifest-embed-policies caps))
-                                 (fx>= (sv/auditpolicy-max-allowed-caps apol) 0)
-                                 (not (u/origin-opaque orig))
-                                 (or (fx= sid 1) (fx= sid 3)))))
-         (if fast-tier0
+              (tier (if (null (ast/amldoc-actn doc)) 0 1))
+              (decl (ast/amldoc-declared-tier doc))
+              (fast-pure (and (not has-sub)
+                              (or (fx< decl 0) (fx= decl tier))
+                              (fx= (ast/capmanifest-cap-mask caps) 0)
+                              (fx= (ast/capmanifest-storage-quota caps) 0)
+                              (null (ast/capmanifest-net-origins caps))
+                              (null (ast/capmanifest-img-origins caps))
+                              (null (ast/capmanifest-embed-origins caps))
+                              (null (ast/capmanifest-embed-policies caps))
+                              (fx>= (sv/auditpolicy-max-allowed-caps apol) 0)
+                              (not (u/origin-opaque orig))
+                              (or (fx= sid 1) (fx= sid 3)))))
+         (if fast-pure
            (let ((rp (sv/make-resolvedpolicy (u/origin-to-str orig) 0 0 nil nil nil)))
-             (res/Ok (cons doc (sv/make-secreport t 0 0 t rp nil))))
+             (res/Ok (cons doc (sv/make-secreport t tier 0 t rp nil))))
            (res/Ok (cons doc (sv/aml-sec-audit doc orig apol))))))))
 
   ;; Decode an .amlb binary slab with default BrowserLimits.

@@ -6,8 +6,13 @@
 ;;;   - `browser_render_html_png`: Legacy HTML5+CSS4 or Safe Reader Mode (Tier 0) -> PNG
 ;;;   - `browser_audit_url_json`: live sec_url SSRF/IPv6/Punycode URL audit -> JSON
 ;;;   - `browser_os_status_json`: live 20-domain AlienOS browser boot + DRAIN_SLOT recycle probe -> JSON
+;;;   - Stateful HiDPI exports (`browser_load_font`, `browser_render_web_rgba`, `browser_web_{scroll_rgba,
+;;;     click_json,hover_json,meta_json}`, `browser_render_aml_hidpi_rgba`, `browser_aml_hidpi_click_json`):
+;;;     TrueType fonts + GlyphAtlases and the cached WebPage live in the GC-rooted `ffi-state-set` slot, so
+;;;     scroll/hover/click repaint without re-parsing; frames are native-DPR RGBA (<= 2560x1600).
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib \
 ;;;          --file examples/alien_browser/browser_wasm.aln --out-obj alien_browser.wasm
+;;;        build/alien-run examples/alien_browser/strip_wasm.aln alien_browser.wasm web/alien_browser.wasm
 
 (import result :as res)
 (import json :as json)
@@ -34,6 +39,9 @@
 (import browser.browser_shell :as sh)
 (import browser.net_cache :as nc)
 (import browser.cors :as cors)
+(import ttf :as ttf)
+(import browser.web_engine :as we)
+(import browser.devtools :as dt)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -159,7 +167,7 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":203}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":261}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -185,7 +193,7 @@
   (cond
     ((fx>= ty ny) buf)
     ((fx>= tx nx) (overlay-dirty-tiles! buf w h mask 0 (fx+ ty 1) nx ny idx))
-    ((fx= (fxand (fxshr mask idx) 1) 0)
+    ((or (fx>= idx 30) (fx= (fxand (fxshr mask idx) 1) 0))
      (overlay-dirty-tiles! buf w h mask (fx+ tx 1) ty nx ny (fx+ idx 1)))
     (t
      (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
@@ -486,3 +494,322 @@
 
 (export-c "browser_cors_sri_json" browser-cors-sri-json
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Stateful HiDPI TrueType real-browser exports (fonts + cached WebPage in the GC-rooted FFI state slot)
+;; ---------------------------------------------------------------------------
+
+;; Persistent browser state kept in `ffi-state-set`: 3 TrueType font slots (0=sans, 1=bold, 2=mono) with
+;; pre-warmed GlyphAtlases, the cached WebPage (so scroll/hover/click never re-parse), and the page theme.
+(struct BwState
+  (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+  (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+  (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+  (page (? we/WebPage))
+  (dark bool)
+  (loads i64))
+
+;; Empty state used before the first font load or page render.
+(def- bw-empty () -> BwState
+  (make-bwstate nil nil nil nil nil nil nil t 0))
+
+;; Current GC-rooted state, initialized lazily (never allocated inside `with-arena`).
+(def- bw-state () -> BwState !ffi
+  (let ((st (ffi-state-get)))
+    (if (null st) (bw-empty) st)))
+
+;; Copy of `st` with a new cached page, theme flag, and bumped load counter.
+(def- bw-with-page ((st BwState) (pg we/WebPage) (dark bool) (bump i64)) -> BwState
+  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-f2 st) (bwstate-a2 st)
+    pg dark (fx+ (bwstate-loads st) bump)))
+
+;; Copy of `st` with font slot `slot` replaced by `(font, atlas)`.
+(def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas)) -> BwState
+  (make-bwstate (if (fx= slot 0) font (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st))
+    (if (fx= slot 1) font (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st))
+    (if (fx= slot 2) font (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st))
+    (bwstate-page st) (bwstate-dark st) (bwstate-loads st)))
+
+;; Number of loaded TrueType font slots (0..3).
+(def- bw-fonts-loaded ((st BwState)) -> i64
+  (fx+ (if (null (bwstate-f0 st)) 0 1) (fx+ (if (null (bwstate-f1 st)) 0 1) (if (null (bwstate-f2 st)) 0 1))))
+
+;; Crisp ASCII pixel sizes pre-warmed per font: CSS 14..28 px at 1x/2x DPR plus heading sizes.
+(def- warm-sizes () -> (list i64) (list 14 16 20 24 28 32 36 40 48 56 60))
+
+;; Largest accepted HTML/TTF payload from the host (4 MiB).
+(def- max-doc-bytes () -> i64 4194304)
+
+;; Clamp `v` into `[lo, hi]`.
+(def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Effective DPR in Q4 (x16): clamped to [0.5x, 3x] and lowered so the physical frame fits 2560x1600.
+;; The host mirrors this formula to size its <canvas> (see `physDims` in web/browser_demo.mjs).
+(def- eff-dpr-q4 ((vw i64) (vh i64) (dpr-q4 i64)) -> i64
+  (let* ((d0 (clampi dpr-q4 16 48))
+         (dw (fx/ (fx* 2560 16) (clampi vw 1 4096)))
+         (dh (fx/ (fx* 1600 16) (clampi vh 1 4096)))
+         (d1 (if (fx< dw d0) dw d0))
+         (d2 (if (fx< dh d1) dh d1)))
+    (if (fx< d2 8) 8 d2)))
+
+;; Physical frame dimensions `(w . h)` for CSS viewport `(vw, vh)` at Q4 DPR `dq`, clamped to 2560x1600.
+(def- phys-dims ((vw i64) (vh i64) (dq i64)) -> (pair i64 i64)
+  (cons (clampi (fx/ (fx* (clampi vw 1 4096) dq) 16) 1 2560)
+        (clampi (fx/ (fx* (clampi vh 1 4096) dq) 16) 1 1600)))
+
+;; Common web typography punctuation (en/em dash, curly quotes, bullet, ellipsis, (c), middle dot, arrows),
+;; built from UTF-8 bytes so the source stays ASCII-only.
+(def- extra-punct-str () -> str
+  (let ((u (u8-vec-from-list (list 226 128 147 226 128 148 226 128 152 226 128 153 226 128 156
+                                   226 128 157 226 128 162 226 128 166 194 169 194 183
+                                   226 134 144 226 134 146))))
+    (bytes-from-tvec u 0 (u8-vec-len u))))
+
+;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, pre-warm a GlyphAtlas at crisp ASCII + punctuation sizes,
+;; and persist both in the FFI state slot. Returns 0 on OK, -1 on bad arguments, -2 when the TTF is rejected.
+(def browser-load-font ((slot i64) (ptr any) (n i64)) -> i64 !ffi
+  (cond
+    ((or (fx< slot 0) (fx> slot 2) (fx< n 12) (fx> n (max-doc-bytes)) (ffi-ptr-null? ptr)) -1)
+    (t
+     (match (ttf/ttf-parse (ffi-read-str ptr n))
+       ((res/Err _) -2)
+       ((res/Ok font)
+        (let ((atlas (ga/glyph-atlas-warm-sizes (ga/glyph-atlas-new) font (warm-sizes) (extra-punct-str)
+                       (lim/browser-default-limits))))
+          (ffi-state-set (bw-with-font (bw-state) slot font atlas))
+          0))))))
+
+;; Paint the cached page at `(scroll-y, dq)` into a fresh physical RGBA frame and copy it to the host buffer.
+;; Uses the `-1 - needed` resize protocol; the frame lives in a scratch arena and never reaches the state slot.
+(def- paint-page-out ((st BwState) (pg we/WebPage) (vw i64) (vh i64) (dpr-q4 i64) (scroll-y i64)
+                      (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
+         (wh (phys-dims vw vh dq))
+         (pw (car wh))
+         (ph (cdr wh))
+         (need (fx* (fx* pw ph) 4)))
+    (cond
+      ((or (ffi-ptr-null? out-buf) (fx< out-cap need)) (fx- -1 need))
+      (t
+       (with-arena
+         (let* (((b0 !u8-vec) (r/buf-make pw ph))
+                ((b1 !u8-vec) (we/web-paint-page! b0 pw ph dq (clampi scroll-y 0 1073741824) pg
+                                (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
+                                (bwstate-f2 st) (bwstate-a2 st))))
+           (if (fx= (u8-vec-len b1) need)
+             (progn (ffi-write-bytes out-buf out-cap b1) need)
+             -1)))))))
+
+;; Lay out a page (HTML+CSS+JS) with the loaded fonts at CSS viewport `(vw, vh)`.
+(def- load-page ((st BwState) (url str) (html str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
+  (we/web-load-page url html (clampi vw 1 4096) (clampi vh 1 4096) dark
+    (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-f2 st) (bwstate-a2 st)
+    (lim/browser-default-limits)))
+
+;; Load an HTML page (parse + CSS + sandboxed JS + layout), cache the resulting WebPage in the state slot,
+;; and paint a native-DPR physical RGBA frame (`(vw*dpr_q4)/16 x (vh*dpr_q4)/16`, <= 2560x1600).
+(def browser-render-web-rgba ((url-ptr any) (url-len i64) (html-ptr any) (html-len i64) (vw i64) (vh i64)
+                              (dpr-q4 i64) (scroll-y i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
+         (fx< html-len 0) (fx> html-len (max-doc-bytes)) (fx< out-cap 0)
+         (fx< vw 1) (fx< vh 1)) -1)
+    ((and (fx> html-len 0) (ffi-ptr-null? html-ptr)) -1)
+    (t
+     (let* ((url (ffi-read-str url-ptr url-len))
+            (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
+            (dk (not (fx= dark 0)))
+            (st0 (bw-state))
+            (pg (load-page st0 url html vw vh dk))
+            (st1 (bw-with-page st0 pg dk 1)))
+       (ffi-state-set st1)
+       (paint-page-out st1 pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
+
+;; Return the cached page, re-laying it out from its raw HTML when the CSS viewport changed (resize).
+(def- page-for-viewport ((st BwState) (vw i64) (vh i64)) -> (? we/WebPage) !ffi
+  (let ((pg (bwstate-page st)))
+    (cond
+      ((null pg) nil)
+      ((and (fx= (we/webpage-vw pg) (clampi vw 200 4096)) (fx= (we/webpage-vh pg) (clampi vh 1 4096))) pg)
+      (t
+       (let ((pg1 (we/web-relayout-page pg (clampi vw 1 4096) (clampi vh 1 4096) (bwstate-dark st)
+                    (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
+                    (bwstate-f2 st) (bwstate-a2 st) (lim/browser-default-limits))))
+         (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
+         pg1)))))
+
+;; Repaint the cached WebPage at a new scroll offset without re-parsing HTML/CSS/JS. Returns -1 when no page.
+(def browser-web-scroll-rgba ((scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< out-cap 0) (fx< vw 1) (fx< vh 1))
+    -1
+    (let* ((st (bw-state))
+           (pg (page-for-viewport st vw vh)))
+      (if (null pg) -1 (paint-page-out (bw-state) pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
+
+;; Dispatch a click (CSS px) on the cached page: follows links, runs sandboxed JS handlers, and commits the
+;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h}`.
+(def browser-web-click-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((st (bw-state))
+         (pg (bwstate-page st)))
+    (cond
+      ((fx< out-cap 0) -1)
+      ((null pg) (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap))
+      (t
+       (let* ((r (we/web-click-page pg (clampi x-px -65536 65536) (clampi y-px -65536 65536) (clampi scroll-y 0 1073741824)
+                   (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
+                   (bwstate-f2 st) (bwstate-a2 st) (lim/browser-default-limits)))
+              (pg1 (at r 0))
+              (changed (at r 3)))
+         (if changed (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0)) nil)
+         (write-out (cat "{\"ok\":true,\"nav_url\":" (json/quote-str (at r 1))
+                         ",\"hit_id\":" (json/quote-str (at r 2))
+                         ",\"changed\":" (if changed "true" "false")
+                         ",\"title\":" (json/quote-str (we/webpage-title pg1))
+                         ",\"content_h\":" (str (we/webpage-content-h pg1)) "}")
+                    out-buf out-cap))))))
+
+;; Hit-test a hover position (CSS px) on the cached page -> JSON `{href, interactive}` (read-only).
+(def browser-web-hover-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((pg (bwstate-page (bw-state))))
+    (cond
+      ((fx< out-cap 0) -1)
+      ((null pg) (write-out "{\"href\":\"\",\"interactive\":false}" out-buf out-cap))
+      (t
+       (with-arena
+         (let ((h (we/web-hover-url pg (clampi x-px -65536 65536) (clampi y-px -65536 65536) (clampi scroll-y 0 1073741824))))
+           (write-out (cat "{\"href\":" (json/quote-str (car h))
+                           ",\"interactive\":" (if (cdr h) "true" "false") "}")
+                      out-buf out-cap)))))))
+
+;; Join console log lines into a JSON string array.
+(def- logs-json ((xs (list str)) (first bool) (acc str)) -> str
+  (if (null xs)
+    (cat acc "]")
+    (logs-json (cdr xs) nil (cat acc (if first "" ",") (json/quote-str (car xs))))))
+
+;; Report cached-page metadata plus the read-only DevTools inspector summary as JSON.
+(def browser-web-meta-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let* ((st (bw-state))
+           (pg (bwstate-page st))
+           (nf (str (bw-fonts-loaded st))))
+      (if (null pg)
+        (write-out (cat "{\"ok\":false,\"fonts_loaded\":" nf ",\"loads\":" (str (bwstate-loads st)) "}")
+                   out-buf out-cap)
+        (with-arena
+          (let ((rep (dt/devtools-inspect-page pg nil)))
+            (write-out (cat "{\"ok\":true,\"title\":" (json/quote-str (we/webpage-title pg))
+                            ",\"url\":" (json/quote-str (we/webpage-url pg))
+                            ",\"content_h\":" (str (we/webpage-content-h pg))
+                            ",\"boxes\":" (str (len (we/webpage-boxes pg)))
+                            ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg))
+                            ",\"scripts_skipped\":" (str (we/webpage-scripts-skipped pg))
+                            ",\"ignored_tags\":" (str (we/webpage-ignored-tags pg))
+                            ",\"console_logs\":" (logs-json (dt/devtoolsreport-console-logs rep) t "[")
+                            ",\"fonts_loaded\":" nf
+                            ",\"loads\":" (str (bwstate-loads st))
+                            ",\"devtools\":" (dt/devtools-summary-json rep) "}")
+                       out-buf out-cap)))))))
+
+;; Load an `.aml` session at physical resolution with the sans TrueType font, restoring counter and scroll.
+(def- aml-hidpi-session ((src str) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont))
+                         (state-n i64) (scroll-phys i64)) -> (? sess/BrowserSession)
+  (let ((s0 (sess/session-set-font (sess/session-new pw ph bg (sv/audit-default-policy)) font)))
+    (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
+      ((res/Err _) nil)
+      ((res/Ok s1)
+       (let ((s2 (if (fx= state-n 0) s1
+                   (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1)))))
+         (if (fx<= scroll-phys 0)
+           s2
+           (match (sess/session-scroll s2 scroll-phys) ((res/Ok x) x) ((res/Err _) s2))))))))
+
+;; Composite a loaded HiDPI AML session frame (+ optional dirty-tile overlay) and copy it to the host buffer.
+(def- aml-paint-out ((s sess/BrowserSession) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
+                     (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((fr (sess/browsersession-frame s)))
+    (if (null fr)
+      -1
+      (let* (((b0 !u8-vec) (r/buf-make pw ph))
+             ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font atlas
+                             (sess/browsersession-bitmaps s) (lim/browser-default-limits)))
+             ((b2 !u8-vec) (if (fx> dirty-mask 0)
+                             (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
+                               (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0)
+                             b1)))
+        (ffi-write-bytes out-buf out-cap b2)
+        (fx* (fx* pw ph) 4)))))
+
+;; Render an interactive `.aml` page at native HiDPI physical resolution (crisp TrueType text when fonts
+;; are loaded), with optional 256x256 dirty-tile highlights. Raw RGBA, `-1 - needed` resize protocol.
+(def browser-render-aml-hidpi-rgba ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
+                                    (dpr-q4 i64) (dark i64) (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
+    (t
+     (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
+            (wh (phys-dims vw vh dq))
+            (pw (car wh))
+            (ph (cdr wh))
+            (need (fx* (fx* pw ph) 4))
+            (font (bwstate-f0 (bw-state))))
+       (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
+         (fx- -1 need)
+         (with-arena
+           (let* ((src (ffi-read-str src-ptr src-len))
+                  (bg (ga/themepalette-bg (if (fx= dark 0) (ga/theme-light) (ga/theme-dark))))
+                  (s3 (aml-hidpi-session src pw ph bg font state-n
+                        (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16))))
+             (if (null s3) -1 (aml-paint-out s3 pw ph bg font (bwstate-a0 (bw-state)) dirty-mask out-buf out-cap)))))))))
+
+;; Dispatch a click (CSS px) on the same native-HiDPI AML layout that `browser_render_aml_hidpi_rgba`
+;; paints, so hit targets line up 1:1 with the visible frame. Returns JSON `{ok, state_n, nav_url}`.
+(def browser-aml-hidpi-click-json ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
+                                   (dpr-q4 i64) (x-px i64) (y-px i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
+    (t
+     (with-arena
+       (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
+              (wh (phys-dims vw vh dq))
+              (src (ffi-read-str src-ptr src-len))
+              (s0 (aml-hidpi-session src (car wh) (cdr wh) 0 (bwstate-f0 (bw-state)) state-n
+                    (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16))))
+         (if (null s0)
+           (write-out "{\"ok\":false,\"error\":\"AML load failed\"}" out-buf out-cap)
+           (match (sess/session-click s0 (fx/ (fx* (clampi x-px -65536 65536) dq) 16) (fx/ (fx* (clampi y-px -65536 65536) dq) 16))
+             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+             ((res/Ok s1)
+              (write-out (cat "{\"ok\":true,\"state_n\":" (str (session-state-i64 s1))
+                              ",\"nav_url\":" (json/quote-str (sess/browsersession-last-nav-url s1)) "}")
+                         out-buf out-cap)))))))))
+
+(export-c "browser_load_font" browser-load-font
+  ((slot i64) (ptr c-ptr) (n i64)) -> i64)
+
+(export-c "browser_render_web_rgba" browser-render-web-rgba
+  ((url-ptr c-ptr) (url-len i64) (html-ptr c-ptr) (html-len i64) (vw i64) (vh i64) (dpr-q4 i64)
+   (scroll-y i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_scroll_rgba" browser-web-scroll-rgba
+  ((scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_click_json" browser-web-click-json
+  ((x-px i64) (y-px i64) (scroll-y i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_hover_json" browser-web-hover-json
+  ((x-px i64) (y-px i64) (scroll-y i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_meta_json" browser-web-meta-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_render_aml_hidpi_rgba" browser-render-aml-hidpi-rgba
+  ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (dark i64)
+   (dirty-mask i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_aml_hidpi_click_json" browser-aml-hidpi-click-json
+  ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64)
+   (x-px i64) (y-px i64) (out-buf c-ptr) (out-cap i64)) -> i64)
