@@ -930,7 +930,7 @@
     ((if-some when-some) (xae-t18-eval-some-d (string-downcase (str hd)) args lenv genv d))
     ((if-match when-match) (xae-t18-eval-ifmatch-d (string-downcase (str hd)) args lenv genv d))
     (module (xae-raise "Module error: module must be at top level"))
-    (import (xae-raise "Module error: import must be at top level"))
+    (import (xae-raise "Module error: (import ...) is only allowed at top level or inside (module ...)"))
     (__xa_vec_lit (values (apply vec args) genv))
     ((__xae_b_vec __xae_b_vecp __xae_b_vec-len __xae_b_vec-ref __xae_b_vec-set
       __xae_b_plain-vec-p __xae_b_raw-f64-struct-p __xae_b_raw-i64-struct-p
