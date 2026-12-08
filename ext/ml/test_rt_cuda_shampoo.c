@@ -98,6 +98,15 @@ static void test_adam(rt_cuda_shampoo_t *cu) {
         CHECK(rt_cpu_adam_clippy_step(w, NULL, grad, m, v, NULL, N, RT_SHAMPOO_F16, &o) == RT_SHAMPOO_INVALID);
         o.step = 0;
         CHECK(rt_cpu_adam_clippy_step(w, NULL, grad, m, v, NULL, N, RT_SHAMPOO_F32, &o) == RT_SHAMPOO_INVALID);
+        /* Finite gradient overflow (Inf/Inf = NaN) and NaN gradients must propagate NaN, never fabricate +-limit. */
+        float nw = 1.0f, ng = 1e38f, nm = 0.0f, nv = 0.0f, nvmax = 0.0f;
+        uint16_t nsh = 0;
+        rt_adam_clippy_options_t no = {0.1f, 0.9f, 0.999f, 1e-8f, 0.01f, 10.0f, 0.1f, 0.01f, 1};
+        OK(rt_cpu_adam_clippy_step(&nw, &nsh, &ng, &nm, &nv, &nvmax, 1, RT_SHAMPOO_F32, &no));
+        CHECK(isnan(nw) && nsh == 0x7fffu);
+        nw = 1.0f; ng = NAN; nm = 0.0f; nv = 0.0f; nvmax = 0.5f; no.grad_scale = 1.0f;
+        OK(rt_cpu_adam_clippy_step(&nw, &nsh, &ng, &nm, &nv, &nvmax, 1, RT_SHAMPOO_F32, &no));
+        CHECK(isnan(nw) && isnan(nvmax) && nsh == 0x7fffu);
     }
 }
 
@@ -205,6 +214,12 @@ static void test_roots(rt_cuda_shampoo_t *cu) {
         a = 81;
         OK(rt_cpu_shampoo_inv_root_f32(&x, &a, 1, 4, 1));
         CHECK(x == 1.f / 3.f);
+        /* Match rt_shampoo_gpu_root initial symmetrization on slightly asymmetric inputs. */
+        float asym[4] = {1.0f, 0.05f, 0.0f, 1.0f}, sym[4] = {1.0f, 0.025f, 0.025f, 1.0f};
+        float out_a[4], out_s[4];
+        OK(rt_cpu_shampoo_inv_root_f32(out_a, asym, 2, 2, 0));
+        OK(rt_cpu_shampoo_inv_root_f32(out_s, sym, 2, 2, 0));
+        for (unsigned i = 0; i < 4; ++i) CHECK(fabsf(out_a[i] - out_s[i]) < 1e-6f);
     }
 }
 
