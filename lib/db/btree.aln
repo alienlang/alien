@@ -7,7 +7,7 @@
     OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk
     OrdTree OrdEmpty OrdNode
     ord-empty ord-size ord-height ord-insert ord-insert-i64 ord-append-asc ord-delete ord-contains
-    ord-range ord-range-desc ord-eq-pks ord-to-list
+    ord-range ord-range-after ord-range-desc ord-eq-pks ord-to-list
     IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode
     iord-empty iord-size iord-insert iord-delete iord-top-desc iord-range-desc)
 
@@ -268,6 +268,21 @@
   ;; Return primary keys in [lo, hi] in ascending (val, pk) order (limit < 0 returns all).
   (def ord-range ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
     (reverse (cdr (range-asc-loop tr lo hi limit nil))))
+
+  ;; Ascending (val, pk) walk of [lo, hi] keeping only keys strictly after `after`, bounded by rem (< 0 = all).
+  (def- range-after-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (after OrdKey) (rem i64) (acc (list i64))) -> (pair i64 (list i64))
+    (match tr
+      (OrdEmpty (cons rem acc))
+      ((OrdNode _ _ k l r)
+       (let* ((chi (dbt/dbval-compare (ordkey-val k) hi)) (lft (and (fx> (cmp-ordkey k after) 0) (fx>= (dbt/dbval-compare (ordkey-val k) lo) 0)))
+              (s1 (if (and lft (not (fx= rem 0))) (range-after-loop l lo hi after rem acc) (cons rem acc)))
+              (take (and lft (fx<= chi 0) (not (fx= (car s1) 0))))
+              (rem2 (if (and take (fx> (car s1) 0)) (fx- (car s1) 1) (car s1))) (acc2 (if take (cons (ordkey-pk k) (cdr s1)) (cdr s1))))
+         (if (and (not (fx= rem2 0)) (fx<= chi 0)) (range-after-loop r lo hi after rem2 acc2) (cons rem2 acc2))))))
+
+  ;; Keyset page: primary keys in [lo, hi] strictly after (after-val, after-pk) in ascending (val, pk) order.
+  (def ord-range-after ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (av dbt/DbVal) (apk i64) (limit i64)) -> (list i64)
+    (reverse (cdr (range-after-loop tr lo hi (make-ordkey av apk) limit nil))))
 
   ;; Collect primary keys with lo <= val <= hi in descending val (ascending pk tie-break) order.
   (def- range-desc-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (rem i64) (acc (list i64)))

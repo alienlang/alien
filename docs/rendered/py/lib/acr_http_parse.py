@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 110 fns, 2 structs | 22 effectful]
+# [Alien pure view (python) | 122 fns, 4 structs | 32 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -53,7 +53,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_parse
 
-# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
 
 import acr_net as net
 
@@ -1505,6 +1505,237 @@ def acr_http_parse__tls_read_until_eof_loop(conn: tls.Tlsconnection, max_body: i
                 return AcrHttpParse__TlsBufTooLarge(c1, "body too large")
             else:
                 return acr_http_parse__tls_read_until_eof_loop(c1, max_body, timeout_ms, al_wrap((total + al_len(d1))), cons(d1, chunks))
+
+# A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read.
+@dataclass(frozen=True)
+class AcrHttpParse__DlFd:
+    fd: int
+
+@dataclass(frozen=True)
+class AcrHttpParse__DlTls:
+    conn: tls.Tlsconnection
+
+AcrHttpParse__DlSrc = AcrHttpParse__DlFd | AcrHttpParse__DlTls
+
+# -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+# 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+@dataclass(frozen=True)
+class AcrHttpParse__DlRes:
+    tag: str
+    data: str
+    rest: str
+    src: AcrHttpParse__DlSrc
+
+# Milliseconds left before the monotonic deadline dl-ns (0 once it passed).
+# !caps: !io
+def acr_http_parse__dl_left_ms(dl_ns: int) -> int:
+    rem = al_wrap((dl_ns - net.acr_monotonic_ns()))
+    if (rem <= 0):
+        return 0
+    else:
+        return al_wrap((al_wrap((rem + 999999)) // 1000000))
+
+# One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
+# trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
+# read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
+# at any w, and only a slice that ran out with time still left is retried.
+# local
+# !caps: !io
+def acr_http_parse__dl_read(s: AcrHttpParse__DlSrc, want: int, dl: int) -> tuple[str, AcrHttpParse__DlSrc, str]:
+    left = acr_http_parse__dl_left_ms(dl)
+    w = (1000 if (left > 1000) else left)
+    slack = (al_wrap((al_wrap((w + 1)) // 2)) if (w < 40) else 20)
+    t0 = net.acr_monotonic_ns()
+    r: tuple[AcrHttpParse__DlSrc, str] | None = (
+        None
+        if (left <= 0)
+        else (lambda __xar_m: (
+            (lambda fd: (lambda c: (None if (c is None) else cons(s, c)))(net.acr_tcp_read_opt(fd, want, w)))(__xar_m.fd)
+            if isinstance(__xar_m, AcrHttpParse__DlFd)
+            else (
+                (lambda c: (
+                    lambda rd:
+                        (None if (rd is None) else cons(AcrHttpParse__DlTls(head(rd)), tail(rd)))
+                )(tls_read_chunk(c, w)))(__xar_m.conn)
+                if isinstance(__xar_m, AcrHttpParse__DlTls)
+                else None
+            )
+        ))(s)
+    )
+    if (not (r is None)):
+        return [sym("ok"), head(r), tail(r)]
+    elif (left <= 0):
+        return [sym("timeout"), s, ""]
+    elif (al_wrap((net.acr_monotonic_ns() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000))):
+        return [sym("err"), s, ""]
+    elif (acr_http_parse__dl_left_ms(dl) <= 0):
+        return [sym("timeout"), s, ""]
+    else:
+        return acr_http_parse__dl_read(s, want, dl)
+
+# DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
+# local
+def acr_http_parse__dl_fail(rd: tuple[str, AcrHttpParse__DlSrc, str], err_tag: str) -> AcrHttpParse__DlRes:
+    return acr_http_parse__make_dlres(
+        (sym("timeout") if al_eq(al_at(rd, 0), sym("timeout")) else err_tag),
+        "read failed",
+        "",
+        al_at(rd, 1)
+    )
+
+# Joined reversed pieces.
+# local
+def acr_http_parse__dl_join(parts: list[str]) -> str:
+    if (tail(parts) is None):
+        if (parts is None):
+            return ""
+        else:
+            return head(parts)
+    else:
+        return bytes_concat(reverse(parts))
+
+# Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+# 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+# !caps: !io
+def acr_http_parse__read_header_range_dl(s: AcrHttpParse__DlSrc, buf: str, delim: str, cap: int, dl: int) -> AcrHttpParse__DlRes:
+    k = string_find(buf, delim, 0)
+    if (k > cap):
+        return acr_http_parse__make_dlres(sym("too-large"), "head too large", "", s)
+    elif (k >= 0):
+        return acr_http_parse__make_dlres(
+            sym("ok"),
+            al_sub(buf, 0, k),
+            al_sub(buf, al_wrap((k + al_len(delim))), al_len(buf)),
+            s
+        )
+    elif (al_len(buf) >= al_wrap((cap + al_len(delim)))):
+        return acr_http_parse__make_dlres(sym("too-large"), "head too large", "", s)
+    else:
+        return acr_http_parse__delim_dl_loop(s, (None if al_equal(buf, "") else [buf]), al_len(buf), tls_tail(buf, al_wrap((al_len(delim) - 1))), delim, cap, dl)
+
+# Gather loop of read-header-range-dl: searches only each new read and the tail before it.
+# local
+# !caps: !io
+def acr_http_parse__delim_dl_loop(s: AcrHttpParse__DlSrc, parts: list[str], total: int, tail_2: str, delim: str, cap: int, dl: int) -> AcrHttpParse__DlRes:
+    rd = acr_http_parse__dl_read(s, 4096, dl)
+    if (not al_eq(al_at(rd, 0), sym("ok"))):
+        return acr_http_parse__dl_fail(rd, (sym("err") if al_num_eq(total, 0) else sym("err-partial")))
+    elif al_num_eq(al_len(al_at(rd, 2)), 0):
+        return acr_http_parse__make_dlres(
+            (sym("eof") if al_num_eq(total, 0) else sym("eof-partial")),
+            "eof",
+            "",
+            al_at(rd, 1)
+        )
+    else:
+        d = al_at(rd, 2)
+        probe = (tail_2 + d)
+        k = string_find(probe, delim, 0)
+        n = al_wrap((total + al_len(d)))
+        if (k >= 0):
+            return acr_http_parse__read_header_range_dl(al_at(rd, 1), acr_http_parse__dl_join(cons(d, parts)), delim, cap, dl)
+        elif (n >= al_wrap((cap + al_len(delim)))):
+            return acr_http_parse__make_dlres(sym("too-large"), "head too large", "", al_at(rd, 1))
+        else:
+            return acr_http_parse__delim_dl_loop(al_at(rd, 1), cons(d, parts), n, tls_tail(probe, al_wrap((al_len(delim) - 1))), delim, cap, dl)
+
+# Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+# !caps: !io
+def acr_http_parse__read_exact_loop_dl(s: AcrHttpParse__DlSrc, buf: str, want: int, dl: int) -> AcrHttpParse__DlRes:
+    if (al_len(buf) >= want):
+        return acr_http_parse__make_dlres(sym("ok"), al_sub(buf, 0, want), al_sub(buf, want, al_len(buf)), s)
+    else:
+        return acr_http_parse__exact_dl_loop(s, [buf], al_len(buf), want, dl)
+
+# Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
+# local
+# !caps: !io
+def acr_http_parse__exact_dl_loop(s: AcrHttpParse__DlSrc, parts: list[str], got: int, want: int, dl: int) -> AcrHttpParse__DlRes:
+    if (got >= want):
+        return acr_http_parse__read_exact_loop_dl(s, acr_http_parse__dl_join(parts), want, dl)
+    else:
+        rd = acr_http_parse__dl_read(s, (al_wrap((want - got)) if (al_wrap((want - got)) < 16384) else 16384), dl)
+        if (not al_eq(al_at(rd, 0), sym("ok"))):
+            return acr_http_parse__dl_fail(rd, sym("err-partial"))
+        elif al_num_eq(al_len(al_at(rd, 2)), 0):
+            return acr_http_parse__make_dlres(sym("eof-partial"), "eof in body", "", al_at(rd, 1))
+        else:
+            return acr_http_parse__exact_dl_loop(al_at(rd, 1), cons(al_at(rd, 2), parts), al_wrap((got + al_len(al_at(rd, 2)))), want, dl)
+
+# One CRLF-terminated line of at most max-line bytes before dl.
+# !caps: !io
+def acr_http_parse__read_line_crlf_dl(s: AcrHttpParse__DlSrc, buf: str, max_line: int, dl: int) -> AcrHttpParse__DlRes:
+    r = acr_http_parse__read_header_range_dl(s, buf, "\r\n", max_line, dl)
+    if al_eq(acr_http_parse__dlres_tag(r), sym("too-large")):
+        return acr_http_parse__make_dlres(sym("bad"), "line too long", "", acr_http_parse__dlres_src(r))
+    else:
+        return r
+
+# Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines).
+# local
+# !caps: !io
+def acr_http_parse__trailers_dl(s: AcrHttpParse__DlSrc, buf: str, dl: int, n: int) -> AcrHttpParse__DlRes:
+    lr = acr_http_parse__read_line_crlf_dl(s, buf, 8192, dl)
+    if (not al_eq(acr_http_parse__dlres_tag(lr), sym("ok"))):
+        return lr
+    elif al_num_eq(al_len(acr_http_parse__dlres_data(lr)), 0):
+        return acr_http_parse__make_dlres(
+            sym("ok"),
+            "",
+            acr_http_parse__dlres_rest(lr),
+            acr_http_parse__dlres_src(lr)
+        )
+    elif ((n <= 0) or (not al_truthy(acr_http_parse__trailer_line_ok_p(acr_http_parse__dlres_data(lr))))):
+        return acr_http_parse__make_dlres(sym("bad"), "invalid trailer line", "", acr_http_parse__dlres_src(lr))
+    else:
+        return acr_http_parse__trailers_dl(acr_http_parse__dlres_src(lr), acr_http_parse__dlres_rest(lr), dl, al_wrap((n - 1)))
+
+# Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+# !caps: !io
+def acr_http_parse__read_chunked_loop_dl(s: AcrHttpParse__DlSrc, buf: str, max_body: int, dl: int, total: int, parts: list[str]) -> AcrHttpParse__DlRes:
+    lr = acr_http_parse__read_line_crlf_dl(s, buf, 1024, dl)
+    if (not al_eq(acr_http_parse__dlres_tag(lr), sym("ok"))):
+        return lr
+    else:
+        sz = acr_http_parse__parse_hex_int(acr_http_parse__dlres_data(lr))
+        s1 = acr_http_parse__dlres_src(lr)
+        if (sz < 0):
+            return acr_http_parse__make_dlres(sym("bad"), "invalid chunk size", "", s1)
+        elif al_num_eq(sz, 0):
+            tr = acr_http_parse__trailers_dl(s1, acr_http_parse__dlres_rest(lr), dl, 64)
+            if al_eq(acr_http_parse__dlres_tag(tr), sym("ok")):
+                return acr_http_parse__make_dlres(
+                    sym("ok"),
+                    acr_http_parse__dl_join(parts),
+                    acr_http_parse__dlres_rest(tr),
+                    acr_http_parse__dlres_src(tr)
+                )
+            else:
+                return tr
+        elif (sz > al_wrap((max_body - total))):
+            return acr_http_parse__make_dlres(sym("too-large"), "chunked body too large", "", s1)
+        else:
+            br = acr_http_parse__read_exact_loop_dl(s1, acr_http_parse__dlres_rest(lr), al_wrap((sz + 2)), dl)
+            if (not al_eq(acr_http_parse__dlres_tag(br), sym("ok"))):
+                return br
+            elif (not al_truthy(string_eq_at(acr_http_parse__dlres_data(br), sz, "\r\n"))):
+                return acr_http_parse__make_dlres(sym("bad"), "missing chunk CRLF", "", acr_http_parse__dlres_src(br))
+            else:
+                return acr_http_parse__read_chunked_loop_dl(acr_http_parse__dlres_src(br), acr_http_parse__dlres_rest(br), max_body, dl, al_wrap((total + sz)), cons(al_sub(acr_http_parse__dlres_data(br), 0, sz), parts))
+
+# Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
+# !caps: !io
+def acr_http_parse__read_until_eof_dl(s: AcrHttpParse__DlSrc, parts: list[str], total: int, max_body: int, dl: int) -> AcrHttpParse__DlRes:
+    if (total > max_body):
+        return acr_http_parse__make_dlres(sym("too-large"), "body too large", "", s)
+    else:
+        rd = acr_http_parse__dl_read(s, 16384, dl)
+        if (not al_eq(al_at(rd, 0), sym("ok"))):
+            return acr_http_parse__dl_fail(rd, sym("err-partial"))
+        elif al_num_eq(al_len(al_at(rd, 2)), 0):
+            return acr_http_parse__make_dlres(sym("ok"), acr_http_parse__dl_join(parts), "", al_at(rd, 1))
+        else:
+            return acr_http_parse__read_until_eof_dl(al_at(rd, 1), cons(al_at(rd, 2), parts), al_wrap((total + al_len(al_at(rd, 2)))), max_body, dl)
 
 # Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
 # local

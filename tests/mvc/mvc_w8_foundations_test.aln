@@ -1,0 +1,805 @@
+;;; tests/mvc/mvc_w8_foundations_test.aln -- Wave 8 shared foundations (W8.0 spikes S-4 and S-8)
+;;; Covers: the SubIndexRangeAfter keyset read (btree, store and repository arms, existing reads unchanged),
+;;; OpAssertNotExpired under the Writer test clock in ordinary, grouped and pinned batches (2^50 overflow guard),
+;;; the S-4 user-epoch table invariants and atomic mixed batches, <n>-pk-auto-p and <n>-changeset-update-only,
+;;; stream-broker-enable-live-ns! (pre-enable purge, second-call refusal, option validation, default-broker
+;;; golden parity, pre-enable lv: grants freeing their quota, NUL-delimited ALIEN_ACR_MAX_MBOX parsing), the live lane
+;;; (records, live grants, whole-batch publishes and credits, the aggregate credit after a Case D attach, the batch byte
+;;; cap, quiescent tombstones),
+;;; mvc-serve-prod-wrapped (boot context and Err rollback) and the minimal S-8 H1 BootCell SSE fixture that reads a
+;;; live-patch frame from a real GET /mvc/stream socket.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_foundations_test.aln --run main
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_foundations_test.aln --run main
+;;; main returns 42 when every check passes (each failing check raises "FAIL: <label>").
+
+(import result :as res)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import json :as json)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.btree :as bt)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.proxy :as proxy)
+(import web.unified :as unified)
+(import mvc.core :as core)
+(import mvc.changeset :as chg)
+(import mvc.schema :as sc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.types :as mt)
+(import mvc.router :as routes)
+(import mvc.controller :as ctrl)
+(import mvc.stream :as ms)
+(import mvc.stream_live :as msl)
+(import mvc.app :as app)
+(import mvc.app_unified :as appu)
+(import mvc.transport_core :as trc)
+(import mvc.telemetry_core :as tc)
+(import mvc.prod :as prod)
+(import mvc.test_acr :as http)
+
+;; Caller-free marker table: sequence pk, an ordered owner index, Unix-seconds expiry and a validated label.
+(sc/defschema Marker
+  (:table-id 40)
+  (:pk id i64 :auto t :expose t)
+  (:col owner i64 :permit (create) :expose t :index :ordered)
+  (:col expires-at i64 :permit (create update) :expose t :validate ((range 0 4000000000)))
+  (:col label str :permit (create update) :expose t :validate ((length 1 8))))
+
+;; Caller-keyed table (no :auto) for the <n>-pk-auto-p contrast.
+(sc/defschema Tag
+  (:table-id 41)
+  (:pk code i64 :expose t)
+  (:col name str :permit (create) :expose t))
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap an Ok or fail with the label and the error text.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; Sleep ms milliseconds cooperatively.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Keyset read: bt/ord-range-after, st/db-index-range-after and SubIndexRangeAfter
+;; ---------------------------------------------------------------------------
+
+;; Tree holding (DbInt (i mod 7), i) for i in [i, n).
+(def- fill-tree ((tr bt/OrdTree) (i i64) (n i64)) -> bt/OrdTree
+  (if (fx>= i n) tr (fill-tree (bt/ord-insert tr (dbt/DbInt (fxmod i 7)) i) (fx+ i 1) n)))
+
+;; Reference keyset page: keys of ks inside [lo, hi] strictly after (av, apk), first limit of them.
+(def- ref-after ((ks (list bt/OrdKey)) (lo i64) (hi i64) (av i64) (apk i64) (limit i64) (acc (list i64))) -> (list i64)
+  (if (or (null ks) (fx= limit 0)) (reverse acc)
+    (let* ((k (car ks)) (v (match (bt/ordkey-val k) ((dbt/DbInt x) x) (_ -1))) (p (bt/ordkey-pk k))
+           (in (and (fx>= v lo) (fx<= v hi) (or (fx> v av) (and (fx= v av) (fx> p apk))))))
+      (ref-after (cdr ks) lo hi av apk (if in (fx- limit 1) limit) (if in (cons p acc) acc)))))
+
+;; Every (lo, hi, after-val, after-pk, limit) combination of a small grid agrees with the reference scan.
+(def- after-grid ((tr bt/OrdTree) (ks (list bt/OrdKey)) (i i64)) -> bool
+  (if (fx>= i 600) t
+    (let* ((lo (fxmod i 4)) (hi (fx+ lo (fxmod (fx/ i 4) 5))) (av (fxmod (fx/ i 20) 7)) (apk (fxmod (fx* i 13) 90))
+           (lim (fx+ 1 (fxmod i 9)))
+           (got (bt/ord-range-after tr (dbt/DbInt lo) (dbt/DbInt hi) (dbt/DbInt av) apk lim)))
+      (and (chk (cat "ord-range-after grid " (str i)) (equal got (ref-after ks lo hi av apk lim nil)))
+           (after-grid tr ks (fx+ i 1))))))
+
+;; Pure B-tree keyset scan: grid against a reference, the unlimited form and the existing ord-range unchanged.
+(def- test-btree-after () -> bool
+  (let* ((tr (fill-tree (bt/ord-empty) 1 80)) (ks (bt/ord-to-list tr)))
+    (and (after-grid tr ks 0)
+         (chk "ord-range-after unlimited" (equal (bt/ord-range-after tr (dbt/DbInt 2) (dbt/DbInt 3) (dbt/DbInt 2) 40 -1)
+                                                 (ref-after ks 2 3 2 40 -1 nil)))
+         (chk "ord-range-after empty tree" (null (bt/ord-range-after (bt/ord-empty) (dbt/DbInt 0) (dbt/DbInt 9) (dbt/DbInt 0) 0 5)))
+         (chk "ord-range unchanged" (equal (bt/ord-range tr (dbt/DbInt 3) (dbt/DbInt 3) 3) (list 3 10 17))))))
+
+;; Open a test-clock repository holding the system tables and the Marker and Tag tables at Writer time now-ms.
+(def- open-repo ((now-ms i64)) -> mdl/MvcRepo (!io !actors !fs !fs-ro !try)
+  (let* ((d0 (must "disk-db-create" (res/result-map-err (mig/disk-db-create "" "w8-foundations" (mig/DurableMemory) 100000)
+                                       (lambda ((e dbt/DbErr)) -> str (dbt/db-err-msg e)))))
+         (ready (mig/mvc-ensure-system-tables! d0))
+         (_ok (must "system tables" (res/result-map-err (cdr ready) (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e)))))
+         (migs (list (mig/make-migrationdef 1 "markers" (crypto/sha256-hex "w8:markers:1")
+                       (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (marker-schema))))
+                     (mig/make-migrationdef 2 "tags" (crypto/sha256-hex "w8:tags:1")
+                       (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (tag-schema))))))
+         (up (mig/migrate-up! (car ready) migs 1700000000))
+         (_m (must "migrate" (res/result-map-err (cdr up) (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e))))))
+    (must "repo start" (res/result-map-err
+                         (mdl/mvc-repo-start-cfg (car up) (list (mdl/make-tablemeta (marker-schema) (marker-unique-cols) nil))
+                           (mdl/make-mvcrepocfg 1 nil nil 0 t now-ms))
+                         (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e))))))
+
+;; Insert one marker, returning its allocated pk.
+(def- put-marker ((repo mdl/MvcRepo) (owner i64) (exp i64) (label str)) -> i64 (!io !actors)
+  (let ((w (must "put marker" (res/result-map-err
+                                (mdl/repo-write-batch-sync repo nil
+                                  (list (mdl/OpPutRow (marker-table-id) (marker->dbrow (make-marker 0 owner exp label 1)) (marker-table-id))))
+                                (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e))))))
+    (car (mdl/writebatchresult-allocated-ids w))))
+
+;; Primary keys of a ValRows reply.
+(def- val-pks ((v mdl/ReadSubVal)) -> (list i64)
+  (match v ((mdl/ValRows rs) (rows-pks rs nil)) (_ (list -1))))
+
+;; Primary keys of rows in order.
+(def- rows-pks ((rs (list dbt/DbRow)) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (rows-pks (cdr rs) (cons (dbt/dbrow-pk (car rs)) acc))))
+
+;; Insert one marker per owner of os (expiring far in the future), returning their pks in order.
+(def- put-owners ((repo mdl/MvcRepo) (os (list i64)) (acc (list i64))) -> (list i64) (!io !actors)
+  (if (null os) (reverse acc) (put-owners repo (cdr os) (cons (put-marker repo (car os) 1800000000 "a") acc))))
+
+;; One compound read on the repository, failing on error.
+(def- read1 ((repo mdl/MvcRepo) (op mdl/ReadSubOp)) -> mdl/ReadSubVal (!io !actors)
+  (car (must "compound read" (res/result-map-err (mdl/repo-compound-read-writer repo (list op))
+                               (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e))))))
+
+;; Repository keyset reads over owners (5 5 5 7 7 9): pages, bounds, the 1..200 clamp, and unchanged neighbors.
+(def- test-repo-after ((repo mdl/MvcRepo)) -> (list i64) (!io !actors)
+  (let* ((pks (put-owners repo (list 5 5 5 7 7 9) nil))
+         (tid (marker-table-id)) (ix "marker_owner")
+         (p1 (val-pks (read1 repo (mdl/SubIndexRangeAfter tid ix (dbt/DbInt 0) (dbt/DbInt 100) (dbt/DbInt 5) (at-list pks 1) 2))))
+         (p2 (val-pks (read1 repo (mdl/SubIndexRangeAfter tid ix (dbt/DbInt 0) (dbt/DbInt 100) (dbt/DbInt 7) (at-list pks 3) 10))))
+         (p3 (val-pks (read1 repo (mdl/SubIndexRangeAfter tid ix (dbt/DbInt 6) (dbt/DbInt 8) (dbt/DbInt 5) 0 10))))
+         (p4 (val-pks (read1 repo (mdl/SubIndexRangeAfter tid ix (dbt/DbInt 0) (dbt/DbInt 100) (dbt/DbInt 0) 0 0))))
+         (asc (val-pks (read1 repo (mdl/SubIndexRangeAsc tid ix (dbt/DbInt 0) (dbt/DbInt 100) 10))))
+         (desc (val-pks (read1 repo (mdl/SubIndexRangeDesc tid ix (dbt/DbInt 0) (dbt/DbInt 100) 10)))))
+    (chk "after (5, pk2) limit 2" (equal p1 (list (at-list pks 2) (at-list pks 3))))
+    (chk "after (7, pk4)" (equal p2 (list (at-list pks 4) (at-list pks 5))))
+    (chk "after with bounds [6, 8]" (equal p3 (list (at-list pks 3) (at-list pks 4))))
+    (chk "after limit 0 clamps to 1" (equal p4 (list (at-list pks 0))))
+    (chk "SubIndexRangeAsc unchanged" (equal asc pks))
+    (chk "SubIndexRangeDesc unchanged" (equal desc (reverse pks)))
+    (let ((late (put-marker repo 5 1800000000 "b")))
+      (chk "after sees a later write (never cached)"
+        (equal (val-pks (read1 repo (mdl/SubIndexRangeAfter tid ix (dbt/DbInt 5) (dbt/DbInt 5) (dbt/DbInt 5) (at-list pks 2) 10)))
+               (list late))))
+    pks))
+
+;; The element at index i of xs.
+(def- at-list ((xs (list i64)) (i i64)) -> i64
+  (if (fx<= i 0) (car xs) (at-list (cdr xs) (fx- i 1))))
+
+;; ---------------------------------------------------------------------------
+;; 2. OpAssertNotExpired (Writer-side expiry) and the S-4 user-epoch invariants
+;; ---------------------------------------------------------------------------
+
+;; Index of column name in the table's schema columns (-1 when absent), through repo-table-info.
+(def- col-index ((repo mdl/MvcRepo) (tid i64) (name str)) -> i64 (!io !actors)
+  (let* ((info (must "repo-table-info" (res/result-map-err (mdl/repo-table-info repo tid)
+                                         (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e)))))
+         (schema (mdl/repotableinfo-schema info)))
+    (if (null schema) -1 (col-index-loop (dbt/tableschema-cols schema) name 0))))
+
+;; Position of name in cols from i.
+(def- col-index-loop ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+  (cond ((null cols) -1) ((equal (dbt/coldef-name (car cols)) name) i) (t (col-index-loop (cdr cols) name (fx+ i 1)))))
+
+;; True iff r failed with an error message containing needle.
+(def- (err-has-p a) ((r (res/Result a core/RepoErr)) (needle str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (has-p (core/repo-err-msg e) needle))))
+
+;; True iff r succeeded.
+(def- (ok-p a) ((r (res/Result a core/RepoErr))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Label of marker pk as stored.
+(def- label-of ((repo mdl/MvcRepo) (pk i64)) -> str (!io !actors)
+  (match (mdl/repo-get repo (marker-table-id) pk)
+    ((res/Ok r) (if (null r) "<absent>" (match (dbrow->marker r) ((res/Ok m) (marker-label m)) ((res/Err _) "<bad>"))))
+    ((res/Err _) "<err>")))
+
+;; Relabel op for pk with expiry exp.
+(def- relabel ((pk i64) (owner i64) (exp i64) (label str) (ver i64)) -> mdl/RepoWriteOp
+  (mdl/OpPutRow (marker-table-id) (marker->dbrow (make-marker pk owner exp label ver)) 0))
+
+;; Writer of n concurrent async batches (grouped commits), each asserting pk then relabeling it; counts successes.
+(def- grouped-asserts ((repo mdl/MvcRepo) (pk i64) (ci i64) (n i64)) -> i64 (!io !actors)
+  (let (((me (pid IntMsg)) (self)))
+    (spawn-batches repo me pk ci n)
+    (collect-ints n 0)))
+
+;; One grouped writer's outcome (1 committed, 0 refused).
+(data IntMsg (IntV (v i64)))
+
+;; Spawn n writers reporting 1 on success and 0 on failure to parent.
+(def- spawn-batches ((repo mdl/MvcRepo) (parent (pid IntMsg)) (pk i64) (ci i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t
+    (progn
+      (spawn (lambda () -> bool
+               (let ((r (mdl/repo-write-batch repo nil (list (mdl/OpAssertNotExpired (marker-table-id) pk ci)
+                                                             (relabel pk 1 1700000100 (cat "g" (str n)) 1)))))
+                 (send parent (IntV (if (ok-p r) 1 0)))
+                 t)) nil)
+      (spawn-batches repo parent pk ci (fx- n 1)))))
+
+;; Sum n integers from the mailbox.
+(def- collect-ints ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc (recv-match ((IntV x) (collect-ints (fx- n 1) (fx+ acc x))) ((:after 10000) acc))))
+
+;; Writer-side expiry: refused once the test clock passes 1000 * expires-at, in ordinary, grouped and pinned batches,
+;; with the batch's other ops not applied; values above 2^50, negative, missing rows and non-integer columns fail.
+(def- test-assert-not-expired ((repo mdl/MvcRepo)) -> bool (!io !actors)
+  (let* ((tid (marker-table-id)) (ci (col-index repo tid "expires-at")) (li (col-index repo tid "label"))
+         (pk (put-marker repo 1 1700000100 "fresh"))
+         (_c0 (must "clock" (res/result-map-err (mdl/repo-set-test-clock-ms! repo 1700000100000) (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e)))))
+         (ok1 (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid pk ci) (relabel pk 1 1700000100 "ok1" 1))))
+         (l1 (label-of repo pk))
+         (_c1 (mdl/repo-set-test-clock-ms! repo 1700000100001))
+         (bad1 (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid pk ci) (relabel pk 1 1700000100 "bad1" 1))))
+         (bad2 (mdl/repo-write-batch-sync repo nil (list (relabel pk 1 1700000100 "bad2" 1) (mdl/OpAssertNotExpired tid pk ci))))
+         (grp-bad (grouped-asserts repo pk ci 8))
+         (_c2 (mdl/repo-set-test-clock-ms! repo 1700000000000))
+         (grp-ok (grouped-asserts repo pk ci 8))
+         (cur-ver (fx+ 0 1))
+         (pin (mdl/make-rowprecondition tid pk cur-ver -1 (dbt/DbNull)))
+         (pin-ok (mdl/repo-write-batch-pinned repo nil (list pin) (list (mdl/OpAssertNotExpired tid pk ci) (relabel pk 1 1700000100 "pin1" 1))))
+         (_c3 (mdl/repo-set-test-clock-ms! repo 1700000200000))
+         (pin-bad (mdl/repo-write-batch-pinned repo nil nil (list (mdl/OpAssertNotExpired tid pk ci) (relabel pk 1 1700000100 "pin2" 1))))
+         (pin-bad2 (mdl/repo-write-batch-pinned repo nil nil (list (relabel pk 1 1700000100 "pin3" 1) (mdl/OpAssertNotExpired tid pk ci))))
+         (big (put-marker repo 2 1125899906842625 "big"))
+         (edge (put-marker repo 2 1125899906842624 "edge"))
+         (neg (put-marker repo 2 -1 "neg")))
+    (chk "expires-at index via repo-table-info" (and (fx= ci 2) (fx= li 3)))
+    (chk "ordinary: not expired commits" (and (ok-p ok1) (equal l1 "ok1")))
+    (chk "ordinary: expired refused (op first)" (err-has-p bad1 "expired pk="))
+    (chk "ordinary: expired refused (op last)" (err-has-p bad2 "expired pk="))
+    (chk "grouped: every expired batch refused" (fx= grp-bad 0))
+    (chk "grouped: every live batch commits" (fx= grp-ok 8))
+    (chk "pinned: not expired commits" (ok-p pin-ok))
+    (chk "pinned: expired refused (op first and last)" (and (err-has-p pin-bad "expired pk=") (err-has-p pin-bad2 "expired pk=")))
+    (chk "refused batches wrote nothing" (equal (label-of repo pk) "pin1"))
+    (mdl/repo-set-test-clock-ms! repo 1)
+    (chk "v above 2^50 refused before multiplying"
+      (err-has-p (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid big ci))) "expired pk="))
+    (chk "v = 2^50 accepted" (ok-p (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid edge ci)))))
+    (chk "negative v refused" (err-has-p (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid neg ci))) "expired pk="))
+    (chk "missing row refused" (err-has-p (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid 999999 ci))) "expired pk=999999"))
+    (chk "non-integer column refused" (err-has-p (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid edge li))) "expired pk="))
+    (chk "out-of-range column refused" (err-has-p (mdl/repo-write-batch-sync repo nil (list (mdl/OpAssertNotExpired tid edge 99))) "expired pk="))))
+
+;; S-4: the user-epoch table's epoch and role columns are reachable through repo-table-info; OpSetUserRole commits
+;; under an absent-row precondition (and not twice); OpRevokeSid / OpSetUserRole combine atomically with row ops.
+(def- test-s4 ((repo mdl/MvcRepo)) -> bool (!io !actors)
+  (let* ((et (mig/MVC-TBL-USER-EPOCHS)) (eci (col-index repo et "epoch")) (rci (col-index repo et "role"))
+         (absent (mdl/make-rowprecondition et 501 0 -1 (dbt/DbNull)))
+         (r1 (mdl/repo-write-batch-sync repo (list absent) (list (mdl/OpSetUserRole 501 "member"))))
+         (r2 (mdl/repo-write-batch-sync repo (list absent) (list (mdl/OpSetUserRole 501 "operator"))))
+         (role (match (mdl/repo-get repo et 501)
+                 ((res/Ok r) (if (null r) "" (match (at (dbt/dbrow-vals r) rci) ((dbt/DbText s) s) (_ ""))))
+                 ((res/Err _) "")))
+         (m1 (put-marker repo 3 1800000000 "keep")) (m2 (put-marker repo 3 1800000000 "drop"))
+         (ab (mdl/repo-write-batch-sync repo nil
+               (list (mdl/OpRevokeSid "w8-sid-revoked" 1900000000) (mdl/OpSetUserRole 502 "member")
+                     (relabel m1 3 1800000000 "atomic" 1) (mdl/OpDelRow (marker-table-id) m2))))
+         (auth (mdl/repo-check-session-auth repo 502 1 "w8-sid-revoked" 1700000000))
+         (bad (mdl/repo-write-batch-sync repo (list (mdl/make-rowprecondition (marker-table-id) 888888 -1 -1 (dbt/DbNull)))
+                (list (mdl/OpRevokeSid "w8-sid-never" 1900000000) (mdl/OpSetUserRole 503 "member") (relabel m1 3 1800000000 "never" 1))))
+         (auth2 (mdl/repo-check-session-auth repo 502 1 "w8-sid-never" 1700000000)))
+    (chk "S-4 epoch and role column indices" (and (fx= eci 1) (fx= rci 2)))
+    (chk "S-4 OpSetUserRole under an absent-row precondition" (and (ok-p r1) (not (ok-p r2)) (equal role "member")))
+    (chk "S-4 OpRevokeSid + OpSetUserRole + OpPutRow + OpDelRow commit atomically"
+      (and (ok-p ab) (equal (label-of repo m1) "atomic") (equal (label-of repo m2) "<absent>") (err-has-p auth "revoked")))
+    (chk "S-4 a failed precondition applies none of the batch"
+      (and (not (ok-p bad)) (equal (label-of repo m1) "atomic") (ok-p auth2)
+           (match (mdl/repo-get repo et 503) ((res/Ok r) (null r)) ((res/Err _) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. defschema additions: <n>-pk-auto-p and <n>-changeset-update-only
+;; ---------------------------------------------------------------------------
+
+;; Permitted update params from pairs (fails on a permit error).
+(def- permit-update ((ps (list (pair str str)))) -> core/PermittedParams
+  (match (marker-permit-update (core/rawparams-from-pairs ps))
+    ((res/Ok p) p)
+    ((res/Err e) (error (cat "FAIL: permit " (core/param-err-msg e))))))
+
+;; pk-auto-p mirrors :auto; update-only validates and assigns exactly the listed columns; the full update is unchanged.
+(def- test-schema () -> bool
+  (let* ((old (make-marker 9 1 100 "" 4))
+         (p (permit-update (list (cons "expires-at" "200") (cons "label" "far-too-long-label"))))
+         (only-exp (marker-changeset-update-only old p (list "expires-at")))
+         (only-label (marker-changeset-update-only old p (list "label")))
+         (full (marker-changeset-update old p))
+         (none (marker-changeset-update-only old p nil))
+         (bad-exp (marker-changeset-update-only old (permit-update (list (cons "expires-at" "x"))) (list "expires-at"))))
+    (chk "pk-auto-p of an :auto t table" (marker-pk-auto-p))
+    (chk "pk-auto-p of a caller-keyed table" (not (tag-pk-auto-p)))
+    (chk "update-only skips unlisted validators and columns"
+      (and (chg/cs-valid-p only-exp) (fx= (marker-expires-at (chg/cs-data only-exp)) 200)
+           (equal (marker-label (chg/cs-data only-exp)) "") (fx= (chg/cs-expected-ver only-exp) 4)))
+    (chk "update-only validates listed columns" (and (not (chg/cs-valid-p only-label)) (chg/cs-has-error-p only-label "label" "length")))
+    (chk "update-only keeps unlisted values" (fx= (marker-expires-at (chg/cs-data only-label)) 100))
+    (chk "update-only type-checks listed columns" (not (chg/cs-valid-p bad-exp)))
+    (chk "update-only with no columns is a valid no-op" (and (chg/cs-valid-p none) (equal (chg/cs-data none) old)))
+    (chk "changeset-update still validates every column" (not (chg/cs-valid-p full)))
+    (chk "schema symbols list the new names"
+      (and (not (null (member "marker-pk-auto-p" (sc/mvc__schema-symbols "marker" (list "id")))))
+           (not (null (member "marker-changeset-update-only" (sc/mvc__schema-symbols "marker" (list "id")))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live-ns broker: default parity, enablement purge, validation and the live lane
+;; ---------------------------------------------------------------------------
+
+;; Event forwarded by a collector actor to the test process.
+(data CollMsg (CollEv (id i64) (ev ms/StreamSubEvent)))
+
+;; Subscriber stand-in forwarding every event to parent; exits on SubRevoked (unless stubborn) or SubStop.
+(def- collector ((id i64) (parent (pid CollMsg)) (stubborn bool)) -> bool !actors
+  (recv-match
+    ((ms/SubOp op) (send parent (CollEv id (ms/SubOp op))) (collector id parent stubborn))
+    ((ms/SubResync m) (send parent (CollEv id (ms/SubResync m))) (collector id parent stubborn))
+    ((ms/SubRevoked) (send parent (CollEv id (ms/SubRevoked))) (if stubborn (collector id parent stubborn) t))
+    ((ms/SubStop) (send parent (CollEv id (ms/SubStop))) t)
+    ((:after 30000) t)))
+
+;; Spawn a collector forwarding to the caller.
+(def- spawn-coll ((id i64) (stubborn bool)) -> (pid ms/StreamSubEvent) !actors
+  (let (((me (pid CollMsg)) (self)))
+    (spawn (lambda () (collector id me stubborn)) nil)))
+
+;; "op:<seq>", "resync:<min>", "revoked", "stop" or "none" for the next event of collector id within ms.
+(def- next-ev ((id i64) (ms i64)) -> str !actors
+  (recv-match
+    ((CollEv c ev) :when (fx= c id)
+     (match ev
+       ((ms/SubOp op) (cat "op:" (str (mt/streamop-seq op))))
+       ((ms/SubResync m) (cat "resync:" (str m)))
+       ((ms/SubRevoked) "revoked")
+       ((ms/SubStop) "stop")))
+    ((:after ms) "none")))
+
+;; Events of collector id until "none", joined by spaces.
+(def- drain-evs ((id i64) (acc str)) -> str !actors
+  (let ((e (next-ev id 300))) (if (equal e "none") acc (drain-evs id (if (equal acc "") e (cat acc " " e))))))
+
+;; Materialized <li> fragment with escaped text.
+(def- frag ((txt str)) -> html/SafeHtmlFragment
+  (must "frag" (html/safehtml-to-fragment (html/html-sb-finish (html/html-sb-close (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'li) txt))))))
+
+;; Validated append op on channel ch at seq.
+(def- op-at ((ch str) (seq i64)) -> mt/StreamOp
+  (must "op" (mt/stream-op-make ch seq (mt/StreamAppend) "u-lv-list" (frag (cat "item " (str seq))))))
+
+;; Ops lo..hi on ch in order.
+(def- ops-range ((ch str) (lo i64) (hi i64) (acc (list mt/StreamOp))) -> (list mt/StreamOp)
+  (if (fx> lo hi) (reverse acc) (ops-range ch (fx+ lo 1) hi (cons (op-at ch lo) acc))))
+
+;; 20-byte base64url grant token tagged by n.
+(def- tok ((n i64)) -> str (cat "w8-grant-token-" (str (fx+ 100000 n))))
+
+;; Grant n for (uid, epoch, sid) on ch at after.
+(def- grant ((n i64) (uid i64) (ep i64) (sid str) (ch str) (after i64)) -> ms/StreamAttachGrant
+  (must "grant" (ms/stream-grant-make (tok n) uid ep sid ch after 1700000000 60)))
+
+;; Attach spid with grant n under (uid, ep, sid) to ch through the broker.
+(def- att ((brk ms/StreamBroker) (n i64) (uid i64) (ep i64) (sid str) (ch str) (spid (pid ms/StreamSubEvent)))
+    -> (res/Result i64 str) (!io !actors)
+  (ms/stream-attach brk (ms/make-streamattachreq (tok n) uid ep sid ch 1700000000) spid))
+
+;; True iff r is Ok.
+(def- att-ok-p ((r (res/Result i64 str))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; A default broker keeps today's bytes and decisions for every channel, lv: included; attrs ops are never fanned out.
+(def- test-default-broker () -> bool (!io !actors !try)
+  (let* ((b (ms/stream-broker-start 4 16)) (ch "lv:app:legacy") (c1 (spawn-coll 1 nil))
+         (minted (ms/stream-grant-mint b (grant 1 7 1 "sid-a" ch 0) 1700000000))
+         (a1 (att b 1 7 1 "sid-a" ch c1))
+         (_p (ms/stream-publish b (op-at ch 1)))
+         (e1 (next-ev 1 2000))
+         (attrs-plain (mt/stream-op-make "plain" 1 (mt/StreamSetAttrs) "u-x" (frag "x")))
+         (attrs-lv (must "attrs op" (mt/stream-op-make ch 2 (mt/StreamSetAttrs) "u-lv-list" (frag "a"))))
+         (_p2 (ms/stream-publish b attrs-lv))
+         (e2 (next-ev 1 300))
+         (info (ms/stream-broker-info b ch 0))
+         (op (op-at "board" 3)) (lop (op-at ch 4)) (b0 (ms/stream-op->sse-bytes lop 5)))
+    (chk "default broker has no live lane" (null (ms/stream-broker-live-lane b)))
+    (chk "default broker: app lv: channel minted, attached and fanned out" (and minted (att-ok-p a1) (equal e1 "op:1")))
+    (chk "attrs only on lv: channels" (match attrs-plain ((res/Ok _) nil) ((res/Err e) (has-p e "lv:"))))
+    (chk "default broker never fans out attrs" (and (equal e2 "none") (not (null info)) (fx= (ms/streaminfo-broker-seq info) 1)))
+    (chk "attrs wire name" (equal (ms/stream-action-name (mt/StreamSetAttrs)) "attrs"))
+    (chk "-ex equals the 2-argument encoder off live-ns"
+      (and (equal (ms/stream-op->sse-bytes-ex op 5 nil) (ms/stream-op->sse-bytes op 5))
+           (equal (ms/stream-op->sse-bytes-ex op 5 t) (ms/stream-op->sse-bytes op 5))
+           (equal (ms/stream-op->sse-bytes-ex lop 5 nil) b0) (string-eq-at b0 0 "event: mvc-op\nid: 5-4\n")))
+    (chk "-ex renames only the event of an lv: op on live-ns"
+      (equal (ms/stream-op->sse-bytes-ex lop 5 t) (cat "event: live-patch" (sub b0 13 (len b0)))))
+    (ms/stream-broker-stop b)
+    t))
+
+;; Option validation: defaults (lane estimate 299,264) accepted; frame, ring and window floors and the mailbox half refused.
+(def- test-opts () -> bool
+  (let ((o (msl/stream-broker-opts-live-default)) (ok-p (lambda ((r (res/Result bool str))) -> bool (match r ((res/Ok _) t) (_ nil)))))
+    (chk "default options accepted" (funcall ok-p (msl/stream-broker-opts-validate o 1000000)))
+    (chk "default lane estimate" (fx= (msl/stream-broker-opts-lane-estimate o) 299264))
+    (chk "live-sub-queue-frames < 72 refused"
+      (not (funcall ok-p (msl/stream-broker-opts-validate (ms/streambrokeropts-with-live-sub-queue-frames o 71) 1000000))))
+    (chk "live-ring-cap < 72 refused" (not (funcall ok-p (msl/stream-broker-opts-validate (ms/streambrokeropts-with-live-ring-cap o 71) 1000000))))
+    (chk "live-revoke-window < 16 refused" (not (funcall ok-p (msl/stream-broker-opts-validate (ms/streambrokeropts-with-live-revoke-window o 15) 1000000))))
+    (chk "live-max-records > 65536 refused" (not (funcall ok-p (msl/stream-broker-opts-validate (ms/streambrokeropts-with-live-max-records o 65537) 1000000))))
+    (chk "estimate above half the mailbox refused" (not (funcall ok-p (msl/stream-broker-opts-validate o 500000))))))
+
+;; Enablement: generic lv: grants, subscribers and channels purged in one message (non-lv untouched); a purged grant
+;; never attaches; a second call and invalid options are refused; stream-broker-start-opts enables at once.
+(def- test-enable () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16)) (c2 (spawn-coll 2 nil)) (c3 (spawn-coll 3 nil))
+         (_g1 (ms/stream-grant-mint b (grant 11 7 1 "sid-old" "lv:old:aaaa" 0) 1700000000))
+         (_g2 (ms/stream-grant-mint b (grant 12 7 1 "sid-old" "lv:old:bbbb" 0) 1700000000))
+         (_g3 (ms/stream-grant-mint b (grant 13 7 1 "sid-old" "plain" 0) 1700000000))
+         (a2 (att b 12 7 1 "sid-old" "lv:old:bbbb" c2)) (a3 (att b 13 7 1 "sid-old" "plain" c3))
+         (pre-rv (ms/stream-revoke b 0 0 "sid-pre" 1900000000))
+         (bad (msl/stream-broker-enable-live-ns! b (ms/streambrokeropts-with-live-ring-cap (msl/stream-broker-opts-live-default) 10)))
+         (lane0 (ms/stream-broker-live-lane b))
+         (en (msl/stream-broker-enable-live-ns! b (msl/stream-broker-opts-live-default)))
+         (e2 (next-ev 2 2000))
+         (stale (att b 11 7 1 "sid-old" "lv:old:aaaa" (spawn-coll 4 nil)))
+         (_p (ms/stream-publish b (op-at "plain" 1)))
+         (e3 (next-ev 3 2000))
+         (again (msl/stream-broker-enable-live-ns! b (msl/stream-broker-opts-live-default)))
+         (b2 (must "start-opts" (msl/stream-broker-start-opts 4 16 (msl/stream-broker-opts-live-default))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: no lane") l)))
+         (pch "lv:pre:0123456789abcdef:cccc")
+         (preg (msl/stream-live-register lane 1 pch (ms/make-streamliverecord "pre" "sid-pre" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (pmint (msl/stream-grant-mint-live lane (grant 16 7 1 "sid-pre" pch 0) "t1" 0 1700000000 2 (dl2))))
+    (chk "pre-enable generic lv: and plain attaches" (and (att-ok-p a2) (att-ok-p a3)))
+    (chk "invalid options refused and leave a default broker" (and (match bad ((res/Err _) t) (_ nil)) (null lane0)))
+    (chk "enable accepted once" (match en ((res/Ok _) t) (_ nil)))
+    (chk "enable purges lv: subscribers with SubRevoked" (equal e2 "revoked"))
+    (chk "a purged lv: grant never attaches" (not (att-ok-p stale)))
+    (chk "non-lv subscribers unaffected" (equal e3 "op:1"))
+    (chk "second enable refused" (match again ((res/Err _) t) (_ nil)))
+    (chk "live-ns broker has a lane" (not (null (ms/stream-broker-live-lane b))))
+    (chk "generic mint refuses lv: on a live-ns broker" (not (ms/stream-grant-mint b (grant 14 7 1 "sid-old" "lv:old:cccc" 0) 1700000000)))
+    (chk "generic mint keeps non-lv channels" (ms/stream-grant-mint b (grant 15 7 1 "sid-old" "plain" 0) 1700000000))
+    (chk "stream-broker-start-opts enables live-ns" (not (null (ms/stream-broker-live-lane b2))))
+    (chk "the lane inherits the broker's revocation ledger" (and pre-rv (eq preg 'ok) (not pmint)))
+    (ms/stream-broker-stop b)
+    (ms/stream-broker-stop b2)
+    t))
+
+;; Fixture live channel lv:m1:<inst>:<tag> and its record for (uid 7, sid-live, epoch 1, tenant t1).
+(def- live-ch () -> str "lv:m1:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaaa")
+
+;; Active record of live-ch.
+(def- live-rec () -> ms/StreamLiveRecord
+  (ms/make-streamliverecord "m1" "sid-live" "0123456789abcdef" 7 "t1" 1 0 'active))
+
+;; Absolute deadline 2 s from now.
+(def- dl2 () -> i64 !io (fx+ (net/acr-monotonic-ns) 2000000000))
+
+;; Count "op:<n>" entries of a drained event string and whether a resync appears.
+(def- count-ops ((s str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s "op:" i))) (if (fx< j 0) n (count-ops s (fx+ j 3) (fx+ n 1)))))
+
+;; Records, live grants, whole-batch publishes and replay, the ahead-of-broker resync, frame credits, the subscriber
+;; cap, a revoke whose stubborn writer stays in the quiesce set, quiescent tombstones and the cumulative probe.
+(def- test-lane () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (o (ms/make-streambrokeropts t 72 262144 33554432 4 1024 72 524288 33554432 300 1024 256))
+         (_e (must "enable" (msl/stream-broker-enable-live-ns! b o)))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: no lane") l)))
+         (ch (live-ch))
+         (r1 (msl/stream-live-register lane 1 ch (live-rec) (dl2)))
+         (r2 (msl/stream-live-register lane 2 ch (live-rec) (dl2)))
+         (r3 (msl/stream-live-register lane 1 "lv:zz:0123456789abcdef:bbbb" (live-rec) (dl2)))
+         (m-bad (msl/stream-grant-mint-live lane (grant 21 7 1 "sid-live" ch 0) "t2" 0 1700000000 3 (dl2)))
+         (m-ok (msl/stream-grant-mint-live lane (grant 22 7 1 "sid-live" ch 0) "t1" 0 1700000000 4 (dl2)))
+         (p1 (msl/stream-publish-live lane ch (ops-range ch 1 3 nil) 5 (dl2)))
+         (a1 (att b 22 7 1 "sid-live" ch (spawn-coll 21 nil)))
+         (ev-a (drain-evs 21 ""))
+         (p2 (msl/stream-publish-live lane ch (ops-range ch 4 5 nil) 6 (dl2)))
+         (ev-a2 (drain-evs 21 ""))
+         (pr (msl/stream-live-probe lane ch 6 (dl2)))
+         (p-bad (msl/stream-publish-live lane ch (list (op-at "lv:other:x" 6)) 7 (dl2)))
+         (_m2 (msl/stream-grant-mint-live lane (grant 23 7 1 "sid-live" ch 99) "t1" 5 1700000000 8 (dl2)))
+         (a2 (att b 23 7 1 "sid-live" ch (spawn-coll 22 nil)))
+         (ev-b (drain-evs 22 "")))
+    (chk "LsRegister ok, duplicate and malformed refused" (and (eq r1 'ok) (eq r2 'refused) (eq r3 'refused)))
+    (chk "mint-live needs the record's tenant" (and (not m-bad) m-ok))
+    (chk "publish-live applied and Case C replay" (and (eq p1 'applied) (att-ok-p a1) (equal ev-a "op:1 op:2 op:3")))
+    (chk "a whole batch fans out" (and (eq p2 'applied) (equal ev-a2 "op:4 op:5")))
+    (chk "probe answers the stored cumulative call" (and (not (null pr)) (fx= (car pr) 6) (eq (cdr pr) 'applied)))
+    (chk "a batch on another channel is dropped" (eq p-bad 'dropped))
+    (chk "after_seq above the broker resyncs" (and (att-ok-p a2) (equal ev-b "resync:5")))
+    (test-lane-credits b lane ch)))
+
+;; Frame credits (a non-crediting subscriber takes a 64-op batch, then is gapped once for the next whole batch),
+;; the per-channel cap, then revocation and quiescent retirement with a stubborn writer.
+(def- test-lane-credits ((b ms/StreamBroker) (lane ms/StreamLiveLane) (ch str)) -> bool (!io !actors !try)
+  (let* ((_m (msl/stream-grant-mint-live lane (grant 24 7 1 "sid-live" ch 5) "t1" 5 1700000000 9 (dl2)))
+         (a3 (att b 24 7 1 "sid-live" ch (spawn-coll 23 nil)))
+         (_m4 (msl/stream-grant-mint-live lane (grant 25 7 1 "sid-live" ch 5) "t1" 5 1700000000 10 (dl2)))
+         (sp (spawn-coll 24 t))
+         (a4 (att b 25 7 1 "sid-live" ch sp))
+         (_m5 (msl/stream-grant-mint-live lane (grant 26 7 1 "sid-live" ch 5) "t1" 5 1700000000 11 (dl2)))
+         (a5 (att b 26 7 1 "sid-live" ch (spawn-coll 25 nil)))
+         (p64 (msl/stream-publish-live lane ch (ops-range ch 6 69 nil) 12 (dl2)))
+         (ev1 (drain-evs 23 ""))
+         (p64b (msl/stream-publish-live lane ch (ops-range ch 70 133 nil) 13 (dl2)))
+         (ev2 (drain-evs 23 ""))
+         (_d (drain-evs 24 "")) (_d1 (drain-evs 21 "")) (_d2 (drain-evs 22 ""))
+         (rv (ms/stream-revoke b 7 2 nil 0))
+         (ev-s (drain-evs 24 ""))
+         (t1 (msl/stream-live-tombstone lane 14 ch "0123456789abcdef" (dl2)))
+         (p-ret (msl/stream-publish-live lane ch (list (op-at ch 134)) 15 (dl2)))
+         (m-ret (msl/stream-grant-mint-live lane (grant 27 7 1 "sid-live" ch 133) "t1" 133 1700000000 16 (dl2)))
+         (id4 (match a4 ((res/Ok id) id) ((res/Err _) -1)))
+         (_ack (send lane (ms/StreamLiveRevokedAck id4)))
+         (t2 (msl/stream-live-tombstone lane 17 ch "0123456789abcdef" (dl2)))
+         (pr (msl/stream-live-probe lane ch 17 (dl2))))
+    (chk "subscriber cap: 4 per channel" (and (att-ok-p a3) (att-ok-p a4) (not (att-ok-p a5))))
+    (chk "64-op batch within frame credits" (and (eq p64 'applied) (fx= (count-ops ev1 0 0) 64)))
+    (chk "next whole batch over credits gaps once, never a prefix" (and (eq p64b 'applied) (equal ev2 "resync:133")))
+    (chk "stream-revoke reaches lv: writers through the lane" (and rv (equal ev-s "revoked")))
+    (chk "tombstone waits for the stubborn writer kept from the revoke" (eq t1 'timeout))
+    (chk "a retiring record refuses publish and mint" (and (eq p-ret 'dropped) (not m-ret)))
+    (chk "acknowledged writer lets the retry quiesce" (eq t2 'quiesced))
+    (chk "probe after retirement" (and (not (null pr)) (fx= (car pr) 17) (eq (cdr pr) 'quiesced)))
+    (send sp (ms/SubStop))
+    (ms/stream-broker-stop b)
+    t))
+
+;; Pre-enable generic lv: grants (keyed by token id, not channel) are purged at enablement: four of them fill the
+;; principal's grant quota of a max-per 1, max-global 2 broker, and enabling live-ns frees it for a plain grant.
+(def- test-purge-grants () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 1 2))
+         (pre (and (ms/stream-grant-mint b (grant 31 7 1 "sid-1" "lv:q:aaaa" 0) 1700000000)
+                   (ms/stream-grant-mint b (grant 32 7 1 "sid-1" "lv:q:bbbb" 0) 1700000000)
+                   (ms/stream-grant-mint b (grant 33 7 1 "sid-1" "lv:q:cccc" 0) 1700000000)
+                   (ms/stream-grant-mint b (grant 34 7 1 "sid-1" "lv:q:dddd" 0) 1700000000)))
+         (full (ms/stream-grant-mint b (grant 35 7 1 "sid-1" "plain" 0) 1700000000))
+         (en (msl/stream-broker-enable-live-ns! b (msl/stream-broker-opts-live-default)))
+         (post (ms/stream-grant-mint b (grant 36 7 1 "sid-1" "plain" 0) 1700000000)))
+    (chk "four pre-enable lv: grants fill the principal's grant quota" (and pre (not full)))
+    (chk "enable purges pre-enable lv: grants and frees their quota" (and (match en ((res/Ok _) t) (_ nil)) post))
+    (ms/stream-broker-stop b)
+    t))
+
+;; s repeated until it holds at least n bytes.
+(def- fill-str ((s str) (n i64)) -> str (if (fx>= (len s) n) s (fill-str (cat s s) n)))
+
+;; Append op on ch at seq whose fragment carries n text bytes.
+(def- big-op ((ch str) (seq i64) (n i64)) -> mt/StreamOp
+  (must "big op" (mt/stream-op-make ch seq (mt/StreamAppend) "u-lv-list" (frag (sub (fill-str "x" n) 0 n)))))
+
+;; Mint live grant n at after_seq 0 on ch (call cs) and attach collector id through the broker.
+(def- live-att ((b ms/StreamBroker) (lane ms/StreamLiveLane) (ch str) (n i64) (cs i64) (spid (pid ms/StreamSubEvent)))
+    -> (res/Result i64 str) (!io !actors)
+  (progn (msl/stream-grant-mint-live lane (grant n 7 1 "sid-live" ch 0) "t1" 0 1700000000 cs (dl2))
+         (att b n 7 1 "sid-live" ch spid)))
+
+;; Aggregate credit: two non-crediting subscribers hold ~400 KiB of a 512 KiB live-queue-bytes; a Case D attach over
+;; the aggregate (resync) then gone must not return bytes it never charged, so the next attach still resyncs; a
+;; batch over STREAM-LIVE-MAX-BYTES is dropped before it reaches the ring.
+(def- test-lane-qbytes () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16))
+         (_e (must "enable" (msl/stream-broker-enable-live-ns! b (ms/make-streambrokeropts t 72 262144 33554432 4 1024 72 524288 524288 1000 1024 256))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: no lane") l)))
+         (ch "lv:m2:0123456789abcdef:cccccccccccccccccccccccc")
+         (reg (msl/stream-live-register lane 1 ch (ms/make-streamliverecord "m2" "sid-live" "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)))
+         (a1 (live-att b lane ch 41 2 (spawn-coll 41 nil))) (a2 (live-att b lane ch 42 3 (spawn-coll 42 nil)))
+         (p (msl/stream-publish-live lane ch (list (big-op ch 1 50000) (big-op ch 2 50000) (big-op ch 3 50000) (big-op ch 4 50000)) 4 (dl2)))
+         (e1 (drain-evs 41 "")) (e2 (drain-evs 42 ""))
+         (s3 (spawn-coll 43 nil)) (a3 (live-att b lane ch 43 5 s3)) (e3 (next-ev 43 2000))
+         (_stop (send s3 (ms/SubStop))) (_d3 (drain-evs 43 ""))
+         (a4 (live-att b lane ch 44 6 (spawn-coll 44 nil))) (e4 (next-ev 44 2000))
+         (big (msl/stream-publish-live lane ch (list (big-op ch 5 140000) (big-op ch 6 140000)) 7 (dl2)))
+         (info (ms/stream-broker-info lane ch 0)))
+    (chk "qbytes fixture: two subscribers take the 4-op batch"
+      (and (eq reg 'ok) (att-ok-p a1) (att-ok-p a2) (eq p 'applied) (equal e1 "op:1 op:2 op:3 op:4") (equal e2 "op:1 op:2 op:3 op:4")))
+    (chk "Case D attach over the aggregate credit resyncs" (and (att-ok-p a3) (equal e3 "resync:4")))
+    (chk "a gone Case D subscriber leaves the aggregate credit intact" (and (att-ok-p a4) (equal e4 "resync:4")))
+    (chk "a batch over STREAM-LIVE-MAX-BYTES is dropped before the ring"
+      (and (eq big 'dropped) (not (null info)) (fx= (ms/streaminfo-broker-seq info) 4)))
+    (ms/stream-broker-stop b)
+    t))
+
+;; ALIEN_ACR_MAX_MBOX is matched only at a NUL-delimited entry start (first match wins); a malformed value fails closed.
+(def- test-env-mbox () -> bool
+  (let ((z (bytes-byte 0)) (f (lambda ((s str)) -> i64 (msl/stream-live-env-max-mbox s))))
+    (chk "absent ALIEN_ACR_MAX_MBOX defaults" (and (fx= (funcall f "") 1000000) (fx= (funcall f (cat "A=1" z "B=2")) 1000000)))
+    (chk "ALIEN_ACR_MAX_MBOX at an entry start"
+      (and (fx= (funcall f "ALIEN_ACR_MAX_MBOX=4096") 4096) (fx= (funcall f (cat "A=1" z "ALIEN_ACR_MAX_MBOX=4096" z "B=2")) 4096)))
+    (chk "suffix-colliding names and values ignored"
+      (and (fx= (funcall f (cat "FOO_ALIEN_ACR_MAX_MBOX=10" z)) 1000000) (fx= (funcall f (cat "X=ALIEN_ACR_MAX_MBOX=10" z)) 1000000)))
+    (chk "first ALIEN_ACR_MAX_MBOX wins" (fx= (funcall f (cat "ALIEN_ACR_MAX_MBOX=7" z "ALIEN_ACR_MAX_MBOX=9")) 7))
+    (chk "malformed ALIEN_ACR_MAX_MBOX fails closed"
+      (and (fx< (funcall f (cat "ALIEN_ACR_MAX_MBOX=12x" z)) 0) (fx< (funcall f "ALIEN_ACR_MAX_MBOX=") 0)
+           (fx< (funcall f "ALIEN_ACR_MAX_MBOX=0") 0) (fx< (funcall f "ALIEN_ACR_MAX_MBOX=-5") 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. mvc-serve-prod-wrapped (post-boot action context and Err rollback)
+;; ---------------------------------------------------------------------------
+
+;; Message recording one stop-hook call.
+(data StopLog (StopSeen (ctx str)))
+
+;; Route table of the prod and S-8 fixtures: "/" home, "/live/arm" and "/live/pub" ('session, html).
+(def- fixture-docs () -> (list core/RouteDoc)
+  (list (core/make-routedoc "GET" "/" "w8/home" 'session 'html "home")
+        (core/make-routedoc "GET" "/live/arm" "w8/arm" 'session 'html "arm")
+        (core/make-routedoc "GET" "/live/pub" "w8/pub" 'session 'html "pub")))
+
+;; Built fixture routes.
+(def- fixture-routes () -> routes/MvcRoutes
+  (must "routes" (res/result-map-err (routes/mvc__build-routes (fixture-docs) (routes/mvc__bearer-scopes nil)) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
+
+;; Cleartext unified prod config on an ephemeral loopback port (optional telemetry).
+(def- prod-cfg ((tel (? tc/TelemetryCfg))) -> prod/MvcProdCfg
+  (let* ((ucfg (unified/unified-default-cleartext-cfg 0))
+         (tcfg (appu/mvc-transport-unified ucfg (unified/make-unifiedmvcopts nil t nil t) 500 (trc/ShutdownNone)))
+         (acfg (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "w8-foundations-secret-32-bytes!!" nil "w8-f" nil 1 1 nil nil
+                 nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil)))
+    (prod/mvcprodcfg-with-enable-os-signals
+      (prod/mvc-prod-default-cfg acfg tcfg tel (prod/mvc-prod-route-docs (fixture-docs)) (proxy/trusted-proxy-empty-cfg)) nil)))
+
+;; Contexts the stop hook saw, until silence.
+(def- stop-calls ((acc (list str))) -> (list str) !actors
+  (recv-match ((StopSeen c) (stop-calls (cons c acc))) ((:after 300) (reverse acc))))
+
+;; The action closes over the boot's context; drain-stop runs stop with it; a boot Err (telemetry configured) returns
+;; that Err after stopping the wrapper's TelemetryHandle, and stop sees only the initial context, once.
+(def- test-prod-wrapped () -> bool (!io !actors !try !fs-ro !fs)
+  (let* (((me (pid StopLog)) (self))
+         (h (must "prod-wrapped boot"
+              (prod/mvc-serve-prod-wrapped (prod-cfg nil) (app/mvc-ext-none) (fixture-routes) "init"
+                (lambda ((rt app/MvcRuntimeHandle)) -> (res/Result str str)
+                  (res/Ok (if (null (app/mvc-runtime-broker rt)) "ctx-booted" "ctx-booted-broker")))
+                (lambda ((c str) (_svc app/MvcServices) (_id i64) (_ctx mt/MvcCtx)) -> mt/MvcResp (ctrl/render-status 200 c))
+                (lambda ((c str) (_dl i64)) -> bool (progn (send me (StopSeen c)) t)) app/mvc-no-jobs)))
+         (port (prod/mvc-prod-port (car h)))
+         (r (http/http-request (http/http-client port) "GET" "/" nil ""))
+         (_out (prod/mvc-prod-drain-stop (car h) 2000))
+         (calls (stop-calls nil))
+         (t0 (net/acr-monotonic-ns))
+         (bad (prod/mvc-serve-prod-wrapped (prod-cfg (tc/telemetry-default-cfg "w8-f" (tc/MetricsAuthLoopbackOnly)))
+                (app/mvc-ext-none) (fixture-routes) "init"
+                (lambda ((_rt app/MvcRuntimeHandle)) -> (res/Result str str) (res/Err "w8: boot refused"))
+                (lambda ((c str) (_svc app/MvcServices) (_id i64) (_ctx mt/MvcCtx)) -> mt/MvcResp (ctrl/render-status 200 c))
+                (lambda ((c str) (_dl i64)) -> bool (progn (send me (StopSeen c)) t)) app/mvc-no-jobs))
+         (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (calls2 (stop-calls nil)))
+    (chk "prod-wrapped returns the boot context" (equal (cdr h) "ctx-booted"))
+    (chk "prod-wrapped action closes over the boot context" (and (fx= (http/httpreply-status r) 200) (equal (http/httpreply-body r) "ctx-booted")))
+    (chk "prod-wrapped stop hook sees the boot context" (equal calls (list "ctx-booted")))
+    (chk "prod-wrapped boot Err returned" (match bad ((res/Err e) (equal e "w8: boot refused")) (_ nil)))
+    (chk "prod-wrapped boot Err stops only the initial context, once" (equal calls2 (list "init")))
+    (chk "prod-wrapped boot Err rollback is bounded" (fx< ms 10000))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 6. S-8: minimal H1 BootCell fixture with a real GET /mvc/stream live-patch frame
+;; ---------------------------------------------------------------------------
+
+;; BootCell protocol: BootReady carries plain fixture data (the live lane PID), never a closure or key.
+(data CellMsg (BootReady (lane ms/StreamLiveLane)) (CellGet (reply (pid CellReply))) (CellStop))
+
+;; BootCell reply.
+(data CellReply (CellIs (lane (? ms/StreamLiveLane))))
+
+;; One-slot BootCell actor.
+(def- cell-loop ((lane (? ms/StreamLiveLane))) -> bool !actors
+  (recv-match
+    ((BootReady l) (cell-loop l))
+    ((CellGet r) (send r (CellIs lane)) (cell-loop lane))
+    ((CellStop) t)))
+
+;; The cell's lane, nil before BootReady (or when the cell is gone).
+(def- cell-lane ((cell (pid CellMsg))) -> (? ms/StreamLiveLane) !actors
+  (let (((me (pid CellReply)) (self)))
+    (send cell (CellGet me))
+    (recv-match ((CellIs l) l) ((:after 2000) nil))))
+
+;; Fixture channel of a session: lv:s8:<16 hex>:<24 hex> derived from its sid.
+(def- s8-channel ((sid str)) -> str
+  (cat "lv:s8:" (sub (crypto/sha256-hex (cat "inst:" sid)) 0 16) ":" (sub (crypto/sha256-hex (cat "tag:" sid)) 0 24)))
+
+;; Pure stream policy: only fixture lv:s8: channels.
+(def- s8-authz ((_svc app/MvcServices) (_s mt/SessionData) (ch str)) -> bool
+  (string-eq-at ch 0 "lv:s8:"))
+
+;; Register the session's record, mint a live grant at seq 0 and publish one batch (seq 1); JSON grant reply.
+(def- s8-arm ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !fs-ro)
+  (let* ((s (mt/mvcctx-session ctx)) (sid (mt/sessiondata-sid s)) (ch (s8-channel sid))
+         (rec (ms/make-streamliverecord "s8" sid (sub ch 6 22) (mt/sessiondata-uid s) "t1" (mt/sessiondata-epoch s) 0 'active))
+         (now-u (wt/reqenv-now-unix (mt/mvcctx-env ctx)))
+         (g (must "s8 grant" (ms/stream-grant-make (crypto/base64url-nopad-encode (sys-random-bytes 18)) (mt/sessiondata-uid s)
+                               (mt/sessiondata-epoch s) sid ch 0 now-u 60)))
+         (reg (msl/stream-live-register lane 1 ch rec (dl2)))
+         (minted (and (eq reg 'ok) (msl/stream-grant-mint-live lane g "t1" 0 now-u 2 (dl2))))
+         (pub (if minted (msl/stream-publish-live lane ch (list (op-at ch 1)) 3 (dl2)) 'skipped)))
+    (if (eq pub 'applied)
+      (ctrl/render-json 200 (ms/stream-grant-json g))
+      (ctrl/render-status 500 (cat "arm failed: " (str reg))))))
+
+;; Publish the next op of the session's channel (seq read back from the lane).
+(def- s8-pub ((lane ms/StreamLiveLane) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors)
+  (let* ((ch (s8-channel (mt/sessiondata-sid (mt/mvcctx-session ctx))))
+         (info (ms/stream-broker-info lane ch 0)) (next (if (null info) 1 (fx+ (ms/streaminfo-broker-seq info) 1)))
+         (pub (msl/stream-publish-live lane ch (list (op-at ch next)) (fx+ 100 next) (dl2))))
+    (ctrl/render-status (if (eq pub 'applied) 200 500) (str next))))
+
+;; The S-8 action: "/" renders the CSRF script; live routes answer 503 with Retry-After: 1 until BootReady.
+(def- s8-action ((cell (pid CellMsg)) (_svc app/MvcServices) (id i64) (ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !try !fs-ro !fs)
+  (let ((lane (if (fx= id 0) nil (cell-lane cell))))
+    (cond
+      ((fx= id 0)
+       (ctrl/render-page ctx (html/html-sb-finish (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mt/ctx-csrf ctx))))))
+      ((null lane) (mt/mvc-resp-of (wt/resp-with-header (wt/resp-text 503 "booting") "Retry-After" "1")))
+      ((fx= id 1) (s8-arm lane ctx))
+      (t (s8-pub lane ctx)))))
+
+;; Bytes read from fd appended to acc until they contain needle (at most n more SSE frames of 3 s each).
+(def- read-until-has ((fd i64) (acc str) (needle str) (n i64)) -> str !io
+  (if (or (has-p acc needle) (fx<= n 0)) acc (read-until-has fd (cat acc (http/http-read-until fd "\n\n" 3000)) needle (fx- n 1))))
+
+;; H1 host with a pre-boot BootCell: 503 before BootReady, enable live-ns on the returned handle, a generic lv: grant
+;; refused, then a live grant, a real GET /mvc/stream attach and live-patch frames read from the socket.
+(def- test-s8 () -> bool (!io !actors !try !fs-ro !fs)
+  (let* (((cell (pid CellMsg)) (spawn (lambda () -> bool (cell-loop nil)) nil))
+         (scfg (app/make-mvcstreamcfg 4 16 s8-authz (lambda ((_c str)) -> (list mdl/ReadSubOp) nil)
+                 (lambda ((_c str) (_v (list mdl/ReadSubVal))) -> (? html/SafeHtmlFragment) nil)))
+         (h (must "s8 boot" (app/mvc-serve-routes (http/test-app-cfg nil nil scfg) (res/Ok (fixture-routes))
+                              (lambda ((svc app/MvcServices) (id i64) (ctx mt/MvcCtx)) -> mt/MvcResp (s8-action cell svc id ctx))
+                              app/mvc-no-jobs)))
+         (c0 (http/httpreply-client (http/http-request (http/http-client (app/mvc-app-port h)) "GET" "/" nil "")))
+         (early (http/http-request c0 "GET" "/live/arm" nil ""))
+         (brk (let ((bb (app/mvc-app-broker h))) (if (null bb) (error "FAIL: s8 no broker") bb)))
+         (en (msl/stream-broker-enable-live-ns! brk (msl/stream-broker-opts-live-default)))
+         (lane (ms/stream-broker-live-lane brk))
+         (_ready (if (null lane) nil (send cell (BootReady lane))))
+         (generic (http/http-request c0 "POST" "/mvc/stream/grant"
+                    (list (cons "Content-Type" "application/json") (cons "Origin" (app/mvc-app-origin h))
+                          (cons "Sec-Fetch-Site" "same-origin") (cons "X-CSRF-Token" (http/mvchttpclient-csrf c0)))
+                    (cat "{\"channel\":" (json/quote-str "lv:s8:0123456789abcdef:aaaaaaaaaaaaaaaaaaaaaaaa") ",\"after_seq\":0}")))
+         (arm (http/http-request c0 "GET" "/live/arm" nil ""))
+         (obj (cdr (json/parse-unique (http/httpreply-body arm))))
+         (url (cat "/mvc/stream?grant=" (json/get-str obj "grant" "") "&channel=" (json/get-str obj "channel" "")))
+         (fd (http/http-open c0 "GET" url (list (cons "Sec-Fetch-Site" "same-origin")) "")))
+    (chk "s8 live route answers 503 with Retry-After before BootReady"
+      (and (fx= (http/httpreply-status early) 503) (equal (http/http-header early "Retry-After") "1")))
+    (chk "s8 enable live-ns on the returned handle" (and (match en ((res/Ok _) t) (_ nil)) (not (null lane))))
+    (chk "s8 generic grant cannot mint an lv: channel" (fx= (http/httpreply-status generic) 503))
+    (chk "s8 arm registers, mints and publishes" (fx= (http/httpreply-status arm) 200))
+    (if (null fd) (chk "s8 open GET /mvc/stream" nil)
+      (let* ((head (http/http-read-until fd "\r\n\r\n" 3000)) (f1 (read-until-has fd head "\"seq\":1" 3))
+             (pub (http/http-request c0 "GET" "/live/pub" nil "")) (f2 (read-until-has fd "" "\"seq\":2" 3)))
+        (net/acr-tcp-close fd)
+        (chk "s8 SSE attach over loopback" (and (string-eq-at head 0 "HTTP/1.1 200 ") (has-p head "text/event-stream")))
+        (chk "s8 live-patch frame replayed from the socket" (and (has-p f1 "event: live-patch\n") (has-p f1 "\"seq\":1") (has-p f1 "item 1")))
+        (chk "s8 live publish after attach" (and (fx= (http/httpreply-status pub) 200) (has-p f2 "event: live-patch\n") (has-p f2 "\"seq\":2")))))
+    (send cell (CellStop))
+    (chk "s8 host drains" (app/mvc-drain-stop h 5000))))
+
+;; Run every section; 42 on success.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (test-btree-after)
+  (let ((repo (open-repo 1700000000000)))
+    (test-repo-after repo)
+    (test-assert-not-expired repo)
+    (test-s4 repo)
+    (mdl/mvc-repo-stop repo))
+  (test-schema)
+  (test-default-broker)
+  (test-opts)
+  (test-enable)
+  (test-purge-grants)
+  (test-env-mbox)
+  (test-lane)
+  (test-lane-qbytes)
+  (test-prod-wrapped)
+  (test-s8)
+  (print "ALL MVC W8 FOUNDATIONS TESTS PASSED!")
+  42)

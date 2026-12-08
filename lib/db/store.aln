@@ -20,7 +20,7 @@
     db-empty-snap db-empty-engine db-create-table db-table-by-id db-table-by-name
     db-snap-get db-snap-put db-snap-put-direct db-snap-bulk-put-rows db-load-sorted-checkpoint-rows
     db-snap-del db-snap-count db-snap-all-rows
-    db-index-eq db-index-range db-index-range-desc db-pk-range db-ordered-index-from-ints
+    db-index-eq db-index-range db-index-range-after db-index-range-desc db-pk-range db-ordered-index-from-ints
     db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
     db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del db-txn-overwrite-batch
     db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired
@@ -720,6 +720,11 @@
           (if (null tr)
             nil
             (fetch-pks-loop (tabledata-rows td) (bt/ord-range tr lo hi limit) nil))))))
+
+  ;; Keyset page of an ordered secondary index: rows in [lo, hi] strictly after (av, apk) in (val, pk) order.
+  (def db-index-range-after ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (av dbt/DbVal) (apk i64) (limit i64)) -> (list dbt/DbRow)
+    (let ((td (table-by-id-opt snap tid)))
+      (if (null td) nil (let ((tr (get (tabledata-ord-idxs td) idx-name))) (if (null tr) nil (fetch-pks-loop (tabledata-rows td) (bt/ord-range-after tr lo hi av apk limit) nil))))))
 
   ;; Execute a descending ordered range scan [lo, hi] on an ordered secondary index (limit < 0 = all).
   (def db-index-range-desc ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))

@@ -21,7 +21,7 @@
     check-one-precond-pub stage-put-row-pub stage-fast-put-pub
     resolve-uniques-pub snap-verify-fk-index-pub snap-check-session-auth-pub
     txn-insert-job-pub txn-bump-stream-watermark-pub txn-revoke-sid-pub txn-bump-user-epoch-pub
-    txn-set-user-role-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
+    txn-set-user-role-pub txn-assert-not-expired-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
     txn-job-fail-or-retry-pub txn-cron-tick-pub txn-next-blob-gen-pub txn-publish-blob-pub
     dec-opt-pub dec-list-pub dec-groups-pub dec-map-pub collect-pks-pub
     pack-groups-pub! unpack-groups-pub
@@ -985,6 +985,18 @@
            (ep (match old ((res/Err _) 1) ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1))))))
       (res/result-map (st/db-txn-put tx ep-tid (dbt/make-dbrow uid (vec (dbt/DbInt uid) (dbt/DbInt ep) (dbt/DbText role))))
         (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 ep)))))
+
+  ;; Writer-side expiry check that writes nothing: tx unchanged iff row pk of tid exists and its DbInt column ci holds
+  ;; Unix seconds v with 0 <= v <= 2^50 (checked before 1000 * v) and t-ms <= 1000 * v; else DbErrConflict "expired pk=".
+  (def txn-assert-not-expired-pub ((tx st/DbTxn) (tid i64) (pk i64) (ci i64) (t-ms i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((got (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk))
+           (v (match got
+                ((res/Err _) -1)
+                ((res/Ok row) (let ((vs (dbt/dbrow-vals row)))
+                                (if (or (fx< ci 0) (fx>= ci (len vs))) -1 (match (at vs ci) ((dbt/DbInt x) x) (_ -1))))))))
+      (if (and (fx>= v 0) (fx<= v 1125899906842624) (fx<= t-ms (fx* 1000 v)))
+        (res/Ok tx)
+        (res/Err (dbt/DbErrConflict (cat "expired pk=" (str pk)))))))
 
   ;; Delete up to lim (clamped 1..500) expired revoked-SID rows with abs-exp < now-unix.
   (def txn-prune-revoked-sids-pub ((tx st/DbTxn) (rev-tid i64) (now-unix i64) (lim i64))

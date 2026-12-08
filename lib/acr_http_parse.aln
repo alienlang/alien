@@ -47,7 +47,9 @@
           http-head-framing-ok-p
           http-parse-headers
           http-read-exact-body
-          http-read-chunked)
+          http-read-chunked
+          DlSrc DlFd DlTls DlRes make-dlres dlres-tag dlres-data dlres-rest dlres-src dl-left-ms
+          read-header-range-dl read-exact-loop-dl read-line-crlf-dl read-chunked-loop-dl read-until-eof-dl)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_http_tls_buf)
@@ -982,6 +984,129 @@
              (if (fx> (len d1) (fx- max-body total))
                (TlsBufTooLarge c1 "body too large")
                (tls-read-until-eof-loop c1 max-body timeout-ms (fx+ total (len d1)) (cons d1 chunks)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deadline-Aware Typed Readers (-dl) over plain sockets and TLS 1.3 (one absolute deadline per exchange)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read.
+  (data DlSrc (DlFd (fd i64)) (DlTls (conn tls/TLSConnection)))
+
+  ;; -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+  ;; 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+  (struct DlRes (tag sym) (data str) (rest str) (src DlSrc))
+
+  ;; Milliseconds left before the monotonic deadline dl-ns (0 once it passed).
+  (def dl-left-ms ((dl-ns i64)) -> i64 !io
+    (let ((rem (fx- dl-ns (net/acr-monotonic-ns)))) (if (fx<= rem 0) 0 (fx/ (fx+ rem 999999) 1000000))))
+
+  ;; One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
+  ;; trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
+  ;; read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
+  ;; at any w, and only a slice that ran out with time still left is retried.
+  (def- dl-read ((s DlSrc) (want i64) (dl i64)) -> (tuple sym DlSrc str) !io
+    (let* ((left (dl-left-ms dl)) (w (if (fx> left 1000) 1000 left)) (slack (if (fx< w 40) (fx/ (fx+ w 1) 2) 20))
+           (t0 (net/acr-monotonic-ns))
+           ((r (? (pair DlSrc str)))
+            (if (fx<= left 0) nil
+              (match s
+                ((DlFd fd) (let ((c (net/acr-tcp-read-opt fd want w))) (if (null c) nil (cons s c))))
+                ((DlTls c) (let ((rd (tls-read-chunk c w))) (if (null rd) nil (cons (DlTls (car rd)) (cdr rd)))))))))
+      (cond
+        ((not (null r)) (vec 'ok (car r) (cdr r)))
+        ((fx<= left 0) (vec 'timeout s ""))
+        ((fx< (fx- (net/acr-monotonic-ns) t0) (fx* (fx- w slack) 1000000)) (vec 'err s ""))
+        ((fx<= (dl-left-ms dl) 0) (vec 'timeout s ""))
+        (t (dl-read s want dl)))))
+
+  ;; DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
+  (def- dl-fail ((rd (tuple sym DlSrc str)) (err-tag sym)) -> DlRes
+    (make-dlres (if (eq (at rd 0) 'timeout) 'timeout err-tag) "read failed" "" (at rd 1)))
+
+  ;; Joined reversed pieces.
+  (def- dl-join ((parts (list str))) -> str (if (null (cdr parts)) (if (null parts) "" (car parts)) (bytes-concat (reverse parts))))
+
+  ;; Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+  ;; 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+  (def read-header-range-dl ((s DlSrc) (buf str) (delim str) (cap i64) (dl i64)) -> DlRes !io
+    (let ((k (string-find buf delim 0)))
+      (cond
+        ((fx> k cap) (make-dlres 'too-large "head too large" "" s))
+        ((fx>= k 0) (make-dlres 'ok (sub buf 0 k) (sub buf (fx+ k (len delim)) (len buf)) s))
+        ((fx>= (len buf) (fx+ cap (len delim))) (make-dlres 'too-large "head too large" "" s))
+        (t (delim-dl-loop s (if (equal buf "") nil (list buf)) (len buf) (tls-tail buf (fx- (len delim) 1)) delim cap dl)))))
+
+  ;; Gather loop of read-header-range-dl: searches only each new read and the tail before it.
+  (def- delim-dl-loop ((s DlSrc) (parts (list str)) (total i64) (tail str) (delim str) (cap i64) (dl i64)) -> DlRes !io
+    (let ((rd (dl-read s 4096 dl)))
+      (cond
+        ((not (eq (at rd 0) 'ok)) (dl-fail rd (if (fx= total 0) 'err 'err-partial)))
+        ((fx= (len (at rd 2)) 0) (make-dlres (if (fx= total 0) 'eof 'eof-partial) "eof" "" (at rd 1)))
+        (t
+         (let* ((d (at rd 2)) (probe (cat tail d)) (k (string-find probe delim 0)) (n (fx+ total (len d))))
+           (cond
+             ((fx>= k 0) (read-header-range-dl (at rd 1) (dl-join (cons d parts)) delim cap dl))
+             ((fx>= n (fx+ cap (len delim))) (make-dlres 'too-large "head too large" "" (at rd 1)))
+             (t (delim-dl-loop (at rd 1) (cons d parts) n (tls-tail probe (fx- (len delim) 1)) delim cap dl))))))))
+
+  ;; Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+  (def read-exact-loop-dl ((s DlSrc) (buf str) (want i64) (dl i64)) -> DlRes !io
+    (if (fx>= (len buf) want)
+      (make-dlres 'ok (sub buf 0 want) (sub buf want (len buf)) s)
+      (exact-dl-loop s (list buf) (len buf) want dl)))
+
+  ;; Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying).
+  (def- exact-dl-loop ((s DlSrc) (parts (list str)) (got i64) (want i64) (dl i64)) -> DlRes !io
+    (if (fx>= got want)
+      (read-exact-loop-dl s (dl-join parts) want dl)
+      (let ((rd (dl-read s (if (fx< (fx- want got) 16384) (fx- want got) 16384) dl)))
+        (cond
+          ((not (eq (at rd 0) 'ok)) (dl-fail rd 'err-partial))
+          ((fx= (len (at rd 2)) 0) (make-dlres 'eof-partial "eof in body" "" (at rd 1)))
+          (t (exact-dl-loop (at rd 1) (cons (at rd 2) parts) (fx+ got (len (at rd 2))) want dl))))))
+
+  ;; One CRLF-terminated line of at most max-line bytes before dl.
+  (def read-line-crlf-dl ((s DlSrc) (buf str) (max-line i64) (dl i64)) -> DlRes !io
+    (let ((r (read-header-range-dl s buf "\r\n" max-line dl)))
+      (if (eq (dlres-tag r) 'too-large) (make-dlres 'bad "line too long" "" (dlres-src r)) r)))
+
+  ;; Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines).
+  (def- trailers-dl ((s DlSrc) (buf str) (dl i64) (n i64)) -> DlRes !io
+    (let ((lr (read-line-crlf-dl s buf 8192 dl)))
+      (cond
+        ((not (eq (dlres-tag lr) 'ok)) lr)
+        ((fx= (len (dlres-data lr)) 0) (make-dlres 'ok "" (dlres-rest lr) (dlres-src lr)))
+        ((or (fx<= n 0) (not (trailer-line-ok-p (dlres-data lr)))) (make-dlres 'bad "invalid trailer line" "" (dlres-src lr)))
+        (t (trailers-dl (dlres-src lr) (dlres-rest lr) dl (fx- n 1))))))
+
+  ;; Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing).
+  (def read-chunked-loop-dl ((s DlSrc) (buf str) (max-body i64) (dl i64) (total i64) (parts (list str))) -> DlRes !io
+    (let ((lr (read-line-crlf-dl s buf 1024 dl)))
+      (if (not (eq (dlres-tag lr) 'ok)) lr
+        (let ((sz (parse-hex-int (dlres-data lr))) (s1 (dlres-src lr)))
+          (cond
+            ((fx< sz 0) (make-dlres 'bad "invalid chunk size" "" s1))
+            ((fx= sz 0)
+             (let ((tr (trailers-dl s1 (dlres-rest lr) dl 64)))
+               (if (eq (dlres-tag tr) 'ok) (make-dlres 'ok (dl-join parts) (dlres-rest tr) (dlres-src tr)) tr)))
+            ((fx> sz (fx- max-body total)) (make-dlres 'too-large "chunked body too large" "" s1))
+            (t
+             (let ((br (read-exact-loop-dl s1 (dlres-rest lr) (fx+ sz 2) dl)))
+               (cond
+                 ((not (eq (dlres-tag br) 'ok)) br)
+                 ((not (string-eq-at (dlres-data br) sz "\r\n")) (make-dlres 'bad "missing chunk CRLF" "" (dlres-src br)))
+                 (t (read-chunked-loop-dl (dlres-src br) (dlres-rest br) max-body dl (fx+ total sz)
+                      (cons (sub (dlres-data br) 0 sz) parts)))))))))))
+
+  ;; Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl.
+  (def read-until-eof-dl ((s DlSrc) (parts (list str)) (total i64) (max-body i64) (dl i64)) -> DlRes !io
+    (if (fx> total max-body)
+      (make-dlres 'too-large "body too large" "" s)
+      (let ((rd (dl-read s 16384 dl)))
+        (cond
+          ((not (eq (at rd 0) 'ok)) (dl-fail rd 'err-partial))
+          ((fx= (len (at rd 2)) 0) (make-dlres 'ok (dl-join parts) "" (at rd 1)))
+          (t (read-until-eof-dl (at rd 1) (cons (at rd 2) parts) (fx+ total (len (at rd 2))) max-body dl))))))
 
   ;; Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
   (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
