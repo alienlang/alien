@@ -768,12 +768,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 211) ||
+            (op > 214) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..211: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..214: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -788,7 +788,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": forbidden wrgsbase: the GS base is the thread-context pointer")
                     }
                 }
-                164 | 165 | 166 | 167 | 168 | 169 | 170 | 173 => {
+                164 | 165 | 166 | 167 | 168 | 169 | 170 | 173 | 214 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
@@ -807,7 +807,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid vpmovsxdq-ym operand in op 171")
                     }
                 }
-                172 | 174 | 175 | 176 => {
+                172 | 174 | 175 | 176 | 212 | 213 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -2012,7 +2012,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 211) ||
+            (op > 214) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||

@@ -961,11 +961,18 @@
     (let ((need (xa-be-x64-inst-stage-need (xa-air-v-inst-at insts i))))
       (xa-be-x64-blk-max-stage insts (fx+ i 1) n (xa-be-x64-max2 mx need)))))
 
+;; True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
+;; so no fixed-register clobbers and no rbx save slot).
+(def xa-be-x64-cpu-has-flag-p (args)
+  (and (pairp args) (pairp (car args)) (stringp (xa-air-v-op-arg1 (car args)))
+       (equal (string-downcase (xa-air-v-op-arg1 (car args))) "avx2-fma")))
+
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
     (or (equal op "l.bswap") (equal op "l.rotr32")
-        (equal op "l.cpu.has") (equal op "l.fence") (equal op "l.sys")
+        (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins))))
+        (equal op "l.fence") (equal op "l.sys")
         (equal op "l.xchg") (equal op "l.xadd") (equal op "l.cas")
         (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fsqrt")
         (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
@@ -2156,7 +2163,7 @@
                 (cond
                   (cold-alloc-p '("rax" "rcx"))
                   ((or alloc-p wb-p memset-p) all-caller-clobs)
-                  ((and (fx= c2 99) (equal opstr "l.cpu.has")) '("rax" "rcx" "rdx"))
+                  ((and (fx= c2 99) (equal opstr "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p raw-args))) '("rax" "rcx" "rdx"))
                   ((or (fx= ukind 1) (fx= con 16)) '("rax" "rdx"))
                   ((and (fx= ukind 2) (pairp (cdr raw-args))
                         (not (eq (xa-air-v-op-tag (cadr raw-args)) 'imm-i))) '("rcx"))

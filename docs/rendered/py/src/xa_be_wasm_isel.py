@@ -3858,10 +3858,12 @@ def xa_be_wasm_emit_body(fn, fx, mc):
     a2 = (xa_obj_wasm_end(head(r)) if al_truthy(back) else head(r))
     return cons(xa_obj_wasm_unreachable(a2), tail(r))
 
-# Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+# Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
+# AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
 # --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
-def xa_be_wasm_compile_fn(fn0, dm, flm, rt_p, mc):
+def xa_be_wasm_compile_fn(fn00, dm, flm, rt_p, mc):
     ns = xa_be_wasm_o(mc, "no-simd")
+    fn0 = xa_air_opt_lv_avx2_strip_fn(fn00)
     fn = (xa_be_wasm_nosimd_fn(fn0) if al_truthy(ns) else fn0)
     nm = xa_air_fn_name(fn)
     pv = xa_be_wasm_param_vts(xa_air_fn_params(fn), None)

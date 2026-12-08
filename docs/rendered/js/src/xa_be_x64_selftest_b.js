@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 77 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -2573,5 +2574,294 @@ function xaBeX64VsibSelftest() {
   } else {
     throw new Error("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression");
   }
+}
+
+/**
+ * AIR fixture of the 256-bit `f64` lowerings the dual-width loop vectorizer emits: loads, broadcasts of a parameter and
+ * of an immediate, `v.sub`, `v.div`, `v.sqrt`, `v.mul`, a store, `v.zeroupper`, and the `avx2-fma` CPU select.
+ */
+// local
+function xaBeX64StAvx2Src() {
+  return "(air-module avx2_ops (attrs privileged)\n     (func t_v4 ((p ptr) (k f64)) -> (i64)\n       (attrs (effects read write sync) noguard)\n       (block b0 ((p ptr) (k f64))\n         (= (h b1) (l.cpu.has (sym avx2-fma)))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))\n         (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))\n         (= (c (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (d (vec f64 4)) (v.broadcast (type (vec f64 4)) (f 0.5)))\n         (= (e (vec f64 4)) (v.sub a b))\n         (= (f (vec f64 4)) (v.div e c))\n         (= (g (vec f64 4)) (v.sqrt f))\n         (= (q (vec f64 4)) (v.mul g d))\n         (v.store (type (vec f64 4)) p (i 64) q)\n         (v.zeroupper)\n         (= (r i64) (l.zext (type i64) h))\n         (ret r))))";
+}
+
+/** True when some IR list of `irs` contains opcode `op`. */
+// local
+/** @param {bigint} op */
+function xaBeX64StIrsOpP(irs, op) {
+  if ((irs === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64IrHasOpP(head(irs), op))) {
+    return true;
+  } else {
+    return xaBeX64StIrsOpP(tail(irs), op);
+  }
+}
+
+/** True when IR list `ir` loads the cached `rt_has_avx2_fma` flag into a GPR (`(16 r "rt_has_avx2_fma")`). */
+// local
+function xaBeX64StAvx2FlagP(ir) {
+  if ((ir === null)) {
+    return null;
+  } else if ((pairp(head(ir)) && (head(head(ir)) === 16n) && al_equal(nth(2n, head(ir)), "rt_has_avx2_fma"))) {
+    return true;
+  } else {
+    return xaBeX64StAvx2FlagP(tail(ir));
+  }
+}
+
+/**
+ * Golden encodings `(ins . hex)` of the 256-bit `vsubpd` / `vdivpd` (VEX.256 66 0F 5C / 5E) and `vsqrtpd` (51) forms,
+ * low and high registers (VEX ~R / ~X / ~B), each equal to the GNU as encoding of the same instruction.
+ */
+// local
+function xaBeX64StAvx2Golden() {
+  return [
+    cons([212n, 0n, 1n, 2n], "c4e1755cc2"),
+    cons([212n, 8n, 9n, 10n], "c441355cc2"),
+    cons([213n, 15n, 0n, 15n], "c4417d5eff"),
+    cons([213n, 3n, 12n, 4n], "c4e11d5edc"),
+    cons([214n, 0n, 1n], "c4e17d51c1"),
+    cons([214n, 12n, 9n], "c4417d51e1"),
+    cons([214n, 2n, 15n], "c4c17d51d7")
+  ];
+}
+
+/** The loop self-test fixtures of xa-air-opt-lv-st-ms-src after the loop pass (dual-width `f64` rewrites), or nil. */
+// local
+function xaBeX64StAvx2LoopMod() {
+  const pr = xaAirParseStr(("(air-module lv_st (attrs privileged)\n" + (xaAirOptLvStMsSrc() + ")\n")));
+  if (al_truthy(head(pr))) {
+    return xaAirOptLoopMod(tail(pr));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
+ * spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
+ * outside the signed 32-bit range.
+ */
+// local
+function xaBeX64StAvx2Forms() {
+  return [
+    cons([0n, -1n, true, sym("imm-i"), 8n, 0n], sym("imm")),
+    cons([-1n, -1n, true, sym("imm-i"), 8n, 0n], sym("imm-r11")),
+    cons([-1n, -1n, null, sym("imm-i"), 8n, 0n], null),
+    cons([0n, 1n, true, sym("var"), null, 0n], sym("sib")),
+    cons([0n, 4n, true, sym("var"), null, 0n], sym("sib-swap")),
+    cons([4n, 4n, true, sym("var"), null, 0n], null),
+    cons([-1n, 1n, true, sym("var"), null, 0n], sym("b11")),
+    cons([-1n, 4n, true, sym("var"), null, 0n], sym("b11-swap")),
+    cons([-1n, 1n, null, sym("var"), null, 0n], null),
+    cons([0n, -1n, true, sym("var"), null, 0n], sym("o11")),
+    cons([-1n, -1n, true, sym("var"), null, 0n], null),
+    cons([0n, 1n, true, sym("var"), null, 2147483648n], null),
+    cons([0n, -1n, true, sym("imm-i"), 2147483648n, 0n], null),
+    cons([0n, 1n, true, sym("imm-f"), null, 0n], null)
+  ];
+}
+
+/** True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form. */
+// local
+function xaBeX64StAvx2FormsOk(cs) {
+  if ((cs === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const a = head(head(cs));
+    return al_eq(xaBeX64VMemForm(nth(0n, a), nth(1n, a), nth(2n, a), nth(3n, a), nth(4n, a), nth(5n, a)), tail(head(cs)));
+  })())) {
+    return xaBeX64StAvx2FormsOk(tail(cs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * AIR fixture for the synthetic-allocation checks of xa-be-x64-st-avx2-unlowered: a 256-bit load, `f64` broadcast, add
+ * and store, a 128-bit load and a 256-bit `i64` broadcast.
+ */
+// local
+function xaBeX64StAvx2AllocSrc() {
+  return "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (ret))))";
+}
+
+/** Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order. */
+// local
+/** @param {bigint} i */
+function xaBeX64StAvx2Vmap(ns, i, m) {
+  if ((ns === null)) {
+    return m;
+  } else {
+    return xaBeX64StAvx2Vmap(tail(ns), al_wrap((i + 1n)), mapPut(m, head(ns), i));
+  }
+}
+
+/**
+ * Location map (vreg id -> location) of the fixture's values p q o k a b c h n (ids 0..8) from `locs`, nil entries
+ * left unallocated.
+ */
+// local
+/** @param {bigint} i */
+function xaBeX64StAvx2Locs(locs, i, m) {
+  if ((locs === null)) {
+    return m;
+  } else if ((head(locs) === null)) {
+    return xaBeX64StAvx2Locs(tail(locs), al_wrap((i + 1n)), m);
+  } else {
+    return xaBeX64StAvx2Locs(tail(locs), al_wrap((i + 1n)), mapPut(m, i, head(locs)));
+  }
+}
+
+/**
+ * Which fixture instructions (indexes 0..5) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+ * of booleans.
+ */
+// local
+function xaBeX64StAvx2Bad(insts, valtbl, vmap, locs) {
+  const lm = xaBeX64StAvx2Locs(locs, 0n, new Map());
+  return [
+    xaBeX64WideInstBadP(al_vec_ref(insts, 0n), valtbl, vmap, lm),
+    xaBeX64WideInstBadP(al_vec_ref(insts, 1n), valtbl, vmap, lm),
+    xaBeX64WideInstBadP(al_vec_ref(insts, 2n), valtbl, vmap, lm),
+    xaBeX64WideInstBadP(al_vec_ref(insts, 3n), valtbl, vmap, lm),
+    xaBeX64WideInstBadP(al_vec_ref(insts, 4n), valtbl, vmap, lm),
+    xaBeX64WideInstBadP(al_vec_ref(insts, 5n), valtbl, vmap, lm)
+  ];
+}
+
+/**
+ * Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
+ * registers only the integer broadcast (no dual-width arm emits one) is reported; a load whose base and offset both
+ * sit in stack slots is reported while one spilled address operand (loaded into r11) is not; a spilled 256-bit result
+ * or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the failure list.
+ */
+// local
+function xaBeX64StAvx2Unlowered() {
+  const pr = xaAirParseStr(xaBeX64StAvx2AllocSrc());
+  const fn = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
+  const insts = ((fn === null) ? null : xaAirBlkInsts(al_vec_ref(xaAirFnBlocks(fn), 0n)));
+  const vt = ((fn === null) ? null : xaAirFnValtbl(fn));
+  const vm = xaBeX64StAvx2Vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n"], 0n, new Map());
+  const rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
+  const sl0 = [sym("raw-slot"), 0n];
+  const sl1 = [sym("raw-slot"), 1n];
+  const sl2 = [sym("raw-slot"), 2n, sym("simd")];
+  if ((insts === null)) {
+    return [sym("avx2-alloc-parse")];
+  } else {
+    const __th_1 = null;
+    const __th_2 = cons(
+      (al_truthy(xaBeX64StAvx2FormsOk(xaBeX64StAvx2Forms())) ? null : [sym("avx2-mem-forms")]),
+      __th_1
+    );
+    const __th_3 = cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, rs), [null, null, null, null, null, true])
+          ? null
+          : [sym("avx2-alloc-regs")]
+      ),
+      __th_2
+    );
+    const __th_4 = cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]), [true, null, null, null, null, true])
+          ? null
+          : [sym("avx2-alloc-both-spilled")]
+      ),
+      __th_3
+    );
+    const __th_5 = cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]), [null, null, null, null, null, true])
+          ? null
+          : [sym("avx2-alloc-base-spilled")]
+      ),
+      __th_4
+    );
+    return cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, ["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", null, "xmm4", "xmm5"]), [true, null, true, true, null, true])
+          ? null
+          : [sym("avx2-alloc-vector-spilled")]
+      ),
+      __th_5
+    );
+  }
+}
+
+/**
+ * AVX2 dual-width regression checks (part of xa-be-x64-simd-selftest): golden 212 / 213 / 214 encodings, the checked
+ * 256-bit lowering of every op the vectorizer emits (the `avx2-fma` select as one flag load), the fallback test on
+ * synthetic allocations (xa-be-x64-st-avx2-unlowered), and a vectorized dual-width loop module that keeps its 256-bit
+ * arm under the full allocator and, under the fast allocator (no spill-free proof), compiles with every select sent to
+ * its 128-bit arm. Returns the failure list (nil when all pass).
+ */
+function xaBeX64Avx2DualSelftest() {
+  const pr = xaAirParseStr(xaBeX64StAvx2Src());
+  const res = (
+    al_truthy(head(pr))
+      ? xaBeX64CompileModFullOpts(tail(pr), new Map(), xaCmodNew(), null, true, true, true)
+      : xaAirErr("parse")
+  );
+  const ir = (al_truthy(xaAirErrP(res)) ? null : nth(0n, nth(0n, tail(res))));
+  const lm = xaBeX64StAvx2LoopMod();
+  const full = (
+    (lm === null)
+      ? xaAirErr("loop")
+      : xaBeX64CompileModFullOpts(lm, new Map(), xaCmodNew(), null, true, true, true)
+  );
+  const fast = (
+    (lm === null)
+      ? xaAirErr("loop")
+      : xaBeX64CompileModFullOpts(lm, new Map(), xaCmodNew(), true, true, true, true)
+  );
+  const firs = (al_truthy(xaAirErrP(full)) ? null : nth(0n, tail(full)));
+  const sirs = (al_truthy(xaAirErrP(fast)) ? null : nth(0n, tail(fast)));
+  const __th_1 = xaBeX64StAvx2Unlowered();
+  const __th_2 = cons(
+    (al_truthy(xaBeX64StVsibGoldenOk(xaBeX64StAvx2Golden())) ? null : [sym("avx2-golden")]),
+    __th_1
+  );
+  const __th_3 = cons((al_truthy(xaAirErrP(res)) ? [sym("avx2-ops"), tail(res)] : null), __th_2);
+  const __th_4 = cons(
+    (
+      (al_truthy(xaBeX64IrHasOpP(ir, 212n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 213n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 214n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 165n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 109n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 105n)) &&
+        al_truthy(xaBeX64StAvx2FlagP(ir)))
+        ? null
+        : [sym("avx2-lowering"), ir]
+    ),
+    __th_3
+  );
+  const __th_5 = cons((al_truthy(xaAirErrP(full)) ? [sym("avx2-loop-full"), tail(full)] : null), __th_4);
+  const __th_6 = cons((al_truthy(xaAirErrP(fast)) ? [sym("avx2-loop-fast"), tail(fast)] : null), __th_5);
+  const __th_7 = cons(
+    (
+      (al_truthy(xaBeX64StIrsOpP(firs, 105n)) &&
+        al_truthy(xaBeX64StIrsOpP(firs, 108n)) &&
+        al_truthy(xaBeX64StIrsOpP(firs, 109n)))
+        ? null
+        : [sym("avx2-loop-ymm")]
+    ),
+    __th_6
+  );
+  return cons(
+    (
+      ((sirs === null) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 105n)) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 108n)) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 109n)) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 212n)))
+        ? [sym("avx2-loop-fast-strip")]
+        : null
+    ),
+    __th_7
+  );
 }
 

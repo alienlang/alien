@@ -641,12 +641,22 @@ func xaBeX64EmitCpuidBit(leaf any, subleaf any, regId any, mask any, needXgetbv 
 	return xaBeX64StoreGpr(d0Xloc, 11, st3)
 }
 
-// Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt).
+// Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt) by CPUID,
+// and `avx2-fma` (the vectorizer's 256-bit arm select) as one load of the cached startup flag `rt_has_avx2_fma` (AVX2 +
+// FMA + OS-enabled YMM state, see m4b_detect_cpu_features), which clobbers no register beyond the destination.
 func xaBeX64EmitCpuHas(d0Xloc any, args any, fr any, st any) any {
 	a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
 	raw := func() any { if ((!(a0 == nil)) && stringp(xaAirVOpArg1(a0))) { return stringDowncase(xaAirVOpArg1(a0)) }; return "" }()
 	dg := xaBeX64OpGprId(d0Xloc)
-	if alEqual(raw, "sse2") {
+	if alEqual(raw, "avx2-fma") {
+		if (dg >= 0) {
+			return xaBeX64Emit([]any{16, dg, "rt_has_avx2_fma"}, st)
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{16, 11, "rt_has_avx2_fma"}, __th_1)
+			return xaBeX64StoreGpr(d0Xloc, 11, __th_2)
+		}
+	} else if alEqual(raw, "sse2") {
 		return xaBeX64EmitCpuidBit(1, 0, 2, 67108864, nil, d0Xloc, fr, st)
 	} else if alEqual(raw, "sse4.2") {
 		return xaBeX64EmitCpuidBit(1, 0, 1, 1048576, nil, d0Xloc, fr, st)
@@ -2353,6 +2363,12 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 			} else {
 				return nil
 			}
+		} else if alEqual(opstr, "v.sub") {
+			if alEqual(ety, "f64") {
+				return 212
+			} else {
+				return nil
+			}
 		} else if alEqual(opstr, "v.mul") {
 			if alEqual(ety, "f64") {
 				return 109
@@ -2360,6 +2376,12 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 				return 124
 			} else if alEqual(ety, "i32") {
 				return 130
+			} else {
+				return nil
+			}
+		} else if alEqual(opstr, "v.div") {
+			if alEqual(ety, "f64") {
+				return 213
 			} else {
 				return nil
 			}
@@ -2517,9 +2539,16 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 	} else if ((tb == 32) && (alEqual(ety, "f64") || alEqual(ety, "f32"))) {
 		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
 		opc := func() any { if alEqual(ety, "f64") { return 165 }; return 166 }()
+		sl := func() any { if alEq(tag, alSym("var")) { return xaBeX64VregLoc(xaAirVOpArg1(srcOp), locMap, vmap, fr) }; return nil }()
 		if (sx >= 0) {
 			return xaBeX64Emit([]any{opc, dx, sx}, st)
+		} else if (alEqual(ety, "f64") && pairp(sl) && alEq(alHead(sl), alSym("mem"))) {
+			return xaBeX64Emit([]any{111, dx, 5, alTail(sl)}, st)
 		} else if alEq(tag, alSym("var")) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, nil, __th_1)
+			return xaBeX64Emit([]any{opc, dx, dx}, __th_2)
+		} else if (alEqual(ety, "f64") && alEq(tag, alSym("imm-f"))) {
 			__th_1 := st
 			__th_2 := xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, nil, __th_1)
 			return xaBeX64Emit([]any{opc, dx, dx}, __th_2)

@@ -642,8 +642,23 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	__th_34 := xavGenCross(174, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_33)
 	__th_35 := xavGenCross(175, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_34)
 	__th_36 := xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_35)
-	__th_37 := xavGenCross(177, []any{regs16}, __th_36)
-	return xavGenCross(178, []any{regs16}, __th_37)
+	__th_37 := xavGenCross(212, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_36)
+	__th_38 := xavGenCross(213, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_37)
+	__th_39 := xavGenRrOps(
+		[]any{214},
+		[]any{
+			alCons(0, 1),
+			alCons(0, 7),
+			alCons(7, 8),
+			alCons(8, 12),
+			alCons(12, 15),
+			alCons(15, 0),
+			alCons(9, 9),
+		},
+		__th_38,
+	)
+	__th_40 := xavGenCross(177, []any{regs16}, __th_39)
+	return xavGenCross(178, []any{regs16}, __th_40)
 }
 
 // Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

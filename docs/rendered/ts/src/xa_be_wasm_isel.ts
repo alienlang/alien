@@ -4035,11 +4035,13 @@ export function xaBeWasmEmitBody(fn: unknown, fx: unknown, mc: unknown): unknown
 }
 
 /**
- * Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+ * Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
+ * AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
  * --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
  */
-export function xaBeWasmCompileFn(fn0: unknown, dm: unknown, flm: unknown, rtP: unknown, mc: unknown): unknown {
+export function xaBeWasmCompileFn(fn00: unknown, dm: unknown, flm: unknown, rtP: unknown, mc: unknown): unknown {
   const ns = xaBeWasmO(mc, "no-simd");
+  const fn0 = xaAirOptLvAvx2StripFn(fn00);
   const fn = (al_truthy(ns) ? xaBeWasmNosimdFn(fn0) : fn0);
   const nm = xaAirFnName(fn);
   const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);

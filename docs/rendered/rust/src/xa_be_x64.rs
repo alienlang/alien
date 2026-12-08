@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1990,6 +1990,21 @@ pub fn xa_be_x64_blk_max_stage(insts: Val, i: Val, n: Val, mx: Val) -> Val {
     }
 }
 
+/// True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
+/// so no fixed-register clobbers and no rbx save slot).
+pub fn xa_be_x64_cpu_has_flag_p(args: Val) -> Val {
+    (
+        pairp(args) &&
+        (
+            pairp(head(args)) &&
+            (
+                stringp(xa_air_v_op_arg1(head(args))) &&
+                (string_downcase(xa_air_v_op_arg1(head(args))) == "avx2-fma")
+            )
+        )
+    )
+}
+
 /// Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 pub fn xa_be_x64_inst_may_use_tmp_p(ins: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
@@ -1998,7 +2013,7 @@ pub fn xa_be_x64_inst_may_use_tmp_p(ins: Val) -> Val {
         (
             (op == "l.rotr32") ||
             (
-                (op == "l.cpu.has") ||
+                ((op == "l.cpu.has") && (!al_truthy(&(xa_be_x64_cpu_has_flag_p(xa_air_inst_args(ins)))))) ||
                 (
                     (op == "l.fence") ||
                     (
@@ -3791,7 +3806,7 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let flags = (if al_truthy(&(cold_alloc_p)) { 257 } else { (if al_truthy(&(alloc_p)) { 1 } else { 0 }) });
         let con = xa_be_x64_mir_l_constraints(opstr, c2);
         let ukind = (con & 7);
-        let clobbers = (if al_truthy(&(cold_alloc_p)) { vec!["rax", "rcx"] } else { (if (al_truthy(&(alloc_p)) || al_truthy(&(wb_p)) || al_truthy(&(memset_p))) { all_caller_clobs } else { (if ((c2 == 99) && (opstr == "l.cpu.has")) { vec!["rax", "rcx", "rdx"] } else { (if ((ukind == 1) || (con == 16)) { vec!["rax", "rdx"] } else { (if ((ukind == 2) &&
+        let clobbers = (if al_truthy(&(cold_alloc_p)) { vec!["rax", "rcx"] } else { (if (al_truthy(&(alloc_p)) || al_truthy(&(wb_p)) || al_truthy(&(memset_p))) { all_caller_clobs } else { (if ((c2 == 99) && (opstr == "l.cpu.has") && (!al_truthy(&(xa_be_x64_cpu_has_flag_p(raw_args))))) { vec!["rax", "rcx", "rdx"] } else { (if ((ukind == 1) || (con == 16)) { vec!["rax", "rdx"] } else { (if ((ukind == 2) &&
             pairp(tail(raw_args)) &&
             (!(al_eq(xa_air_v_op_tag(head(tail(raw_args))), sym("imm-i"))))) { vec!["rcx"] } else { (if (ukind == 3) { vec!["rax"] } else { (if (ukind == 4) { vec!["rdi", "rsi", "rdx", "rcx"] } else { (if (ukind == 5) { vec!["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] } else { None }) }) }) }) }) }) }) });
         let uses = if (ukind == 0) {

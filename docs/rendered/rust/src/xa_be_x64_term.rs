@@ -3646,8 +3646,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 211) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..211 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 214) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..214 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -3856,7 +3856,8 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 195) ||
         ((op >= 198) && (op <= 206)) ||
         (op == 208) ||
-        (op == 209)) {
+        (op == 209) ||
+        (op == 214)) {
         if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins))))) {
             errs
@@ -4066,7 +4067,9 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 172) ||
         (op == 174) ||
         (op == 175) ||
-        (op == 176)) {
+        (op == 176) ||
+        (op == 212) ||
+        (op == 213)) {
         if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(3, ins))))) {

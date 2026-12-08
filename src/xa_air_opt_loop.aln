@@ -1879,12 +1879,12 @@
      (xa-air-opt-loop-wdisp-names blocks (fx+ b 1) nb (put m (xa-air-blk-name (vec-ref blocks b)) t)))
     (t (xa-air-opt-loop-wdisp-names blocks (fx+ b 1) nb m))))
 
-;; True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-;; the ownership probe), so it can go once nothing uses that result.
+;; True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+;; ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 (def xa-air-opt-loop-dead-op-p (ins)
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
          (k (xa-air-opt-licm-op-class op)))
-    (or (eq k 'pure) (eq k 'load) (eq k 'tc-load)
+    (or (eq k 'pure) (eq k 'load) (eq k 'tc-load) (equal op "l.cpu.has")
         (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
         (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
         (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_vec_writable")))))
@@ -2844,7 +2844,8 @@
               "loop-step0-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_nested" "l.ult") 1) "loop-nested-len-prop-bce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_rev" "l.ult") 1) "loop-affine-rev-bce")
-            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 1) "loop-vec-fsub")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 2) (xa-air-opt-lv-st-dual-ok m "lp_fsub" 2 1))
+              "loop-vec-fsub")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "acr-preempt" "v.sub") "loop-acr-nomap")

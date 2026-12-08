@@ -141,7 +141,8 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_profj_esc_bs", "string", "\\\\"],
         vec![sym("data"), "rt_d_profj_ufffd", "string", "\\ufffd"],
         vec![sym("data"), "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="],
-        vec![sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="]
+        vec![sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="],
+        vec![sym("data"), "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2="]
     ]
 }
 
