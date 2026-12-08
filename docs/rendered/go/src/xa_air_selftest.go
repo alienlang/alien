@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4987,6 +4987,204 @@ func xaAirM4aTailcallStage(errs any) any {
 	return xaAirM4aCheckPassAll(good, nil, xaAirM4aCheckRejectMsg(bad, nil, errs))
 }
 
+// Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+// frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+// of a printing function, a declared !dyn and a call out of the module still charge their callers.
+func xaAirM4aEffCapsStage(errs any) any {
+	e := "(attrs (effects read write alloc move hp trap div) (caps io))"
+	pr := "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))"
+	gp := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) ", pr, " (ret x)))")
+	gq := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) (ret x)))")
+	gm := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))")
+	gmp := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) ", pr, " (= (r val) (call (sym f) x)) (ret r)))")
+	f := alCat("(func f ((x val)) -> (val) ", e, " (block entry ((x val)) (tailcall (sym g) x)))")
+	m0 := "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () "
+	cf := alCat(m0, "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))")
+	cg := alCat(m0, "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))")
+	fd := "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))"
+	fx := alCat("(func f ((x val)) -> (val) ", e, " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))")
+	return xaAirM4aCheckPassAll(
+		[]any{
+			[]any{"effcap-overdeclared-call", alCat("(air-module m ", gq, " ", f, " ", cf, ")")},
+			[]any{"effcap-overdeclared-closure", alCat("(air-module m ", gq, " ", cg, ")")},
+			[]any{"effcap-overdeclared-mutual", alCat("(air-module m ", gm, " ", f, " ", cf, ")")},
+		},
+		nil,
+		xaAirM4aCheckRejectMsg(
+			[]any{
+				[]any{
+					"effcap-transitive-print",
+					alCat("(air-module m ", gp, " ", f, " ", cf, ")"),
+					"tailcall f: requires 1",
+				},
+				[]any{
+					"effcap-closure-print",
+					alCat("(air-module m ", gp, " ", cg, ")"),
+					"h.clo.new g: requires 1",
+				},
+				[]any{
+					"effcap-mutual-print",
+					alCat("(air-module m ", gmp, " ", f, " ", cf, ")"),
+					"tailcall f: requires 1",
+				},
+				[]any{
+					"effcap-declared-dyn",
+					alCat("(air-module m ", fd, " ", cf, ")"),
+					"tailcall f: requires 256",
+				},
+				[]any{
+					"effcap-outside-call",
+					alCat("(air-module m ", fx, " ", cf, ")"),
+					"tailcall f: requires 1",
+				},
+			},
+			nil,
+			errs,
+		),
+	)
+}
+
+// Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig).
+func xaAirM4aVerifyExt(src any, ext any) any {
+	pr := xaAirParseStr(src)
+	if alTruthy(alHead(pr)) {
+		return xaAirVerifyModExtOpts(alTail(pr), nil, ext)
+	} else {
+		return []any{nil, []any{"parse failed"}}
+	}
+}
+
+// Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+// decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+// caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+// sibling (dyn Trait) thunk charges nothing.
+func xaAirM4aEffCapsCloStage(errs any) any {
+	e := "(attrs (effects read write alloc move hp trap div) (caps"
+	xp := alCat(" ((a val) (b val)) -> (val) ", e, " exec)) (block entry ((a val) (b val)) (ret a)))")
+	dp := alCat("(func __xa_b_print ((x val)) -> (val) ", e, ")) (block entry ((x val)) (ret x)))")
+	m2 := alCat("(func main ((a val) (b val)) -> (val) ", e, ")) (block entry ((a val) (b val)) ", "(= (c val) (h.clo.new (sym ")
+	m2e := ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))"
+	g0 := alCat("(func g ((x val)) -> (val) ", e, ")) (block entry ((x val)) (ret x)))")
+	gq := alCat("(func g ((x val)) -> (val) ", e, " io)) (block entry ((x val)) (ret x)))")
+	m0 := alCat("(func main () -> (val) ", e, ")) (block entry () (= (c val) (h.clo.new (sym ")
+	cn := "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))"
+	mn := alCat("(func main () -> (val) ", e, " net)) (block entry () ", cn)
+	mk := alCat("(func mk () -> (val) ", e, " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))")
+	mkn := alCat("(func mk () -> (val) ", e, " net)) (block entry () ", cn)
+	mm := alCat("(func main () -> (val) ", e, ")) (block entry () (= (r val) (call (sym mk))) (ret r)))")
+	sigs := xaSbPut("__xat_dyn_t_u", []any{0, 1, 1}, xaSbPut("sib_io", []any{0, 1, 1}, map[any]any{}))
+	vt := xaAirM4aVerifyExt(
+		alCat("(air-module m (func mk () -> (val) ", e, ")) (block entry () (= (c val) ", "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) ", mm, ")"),
+		sigs,
+	)
+	vs := xaAirM4aVerifyExt(
+		alCat("(air-module m (func mk () -> (val) ", e, " io)) (block entry () (= (c val) ", "(h.clo.new (sym sib_io))) (ret c))) ", mm, ")"),
+		sigs,
+	)
+	e1 := func() any {
+		if (!alTruthy(alHead(vt))) {
+			return alCons(alCat("effcap-ext-dyn-thunk: expected pass, got ", alStr(nth(1, vt))), errs)
+		} else if (alTruthy(alHead(vs)) || (!(alTruthy(xaAirM4aErrsHaveP(nth(1, vs), "call mk: requires 1"))))) {
+			return alCons(alCat("effcap-ext-sibling: expected call mk: requires 1, got ", alStr(nth(1, vs))), errs)
+		} else {
+			return errs
+		}
+	}()
+	return xaAirM4aCheckPassAll(
+		[]any{
+			[]any{"effcap-clo-attr-held", alCat("(air-module m ", g0, " ", mn, ")")},
+			[]any{"effcap-clo-attr-forgiven", alCat("(air-module m ", gq, " ", mk, " ", mm, ")")},
+		},
+		nil,
+		xaAirM4aCheckRejectMsg(
+			[]any{
+				[]any{
+					"effcap-alias-decoy-exec",
+					alCat("(air-module m (func __xa_b_sys-exec", xp, " ", m2, "__xa_b_sys-exec", m2e, ")"),
+					"h.clo.new: requires exec",
+				},
+				[]any{
+					"effcap-acr-decoy-exec",
+					alCat("(air-module m (func __acr_b_sys_exec", xp, " ", m2, "__acr_b_sys_exec", m2e, ")"),
+					"h.clo.new: requires exec",
+				},
+				[]any{
+					"effcap-alias-decoy-print",
+					alCat("(air-module m ", dp, " ", m0, "__xa_b_print)) (cap io)) (ret c)))", ")"),
+					"h.clo.new: requires io",
+				},
+				[]any{
+					"effcap-clo-attr-excess",
+					alCat("(air-module m ", g0, " ", m0, "g)) (cap net)) (ret c))))"),
+					"h.clo.new: requires net",
+				},
+				[]any{
+					"effcap-clo-attr-unknown",
+					alCat("(air-module m ", g0, " ", m0, "g)) (attr caps bogus)) (ret c))))"),
+					"Unknown capability bogus",
+				},
+				[]any{
+					"effcap-clo-attr-unknown-forgiven",
+					alCat("(air-module m ", gq, " ", m0, "g)) (cap io) (attr caps bogus)) (ret c))))"),
+					"Unknown capability bogus",
+				},
+				[]any{
+					"effcap-clo-attr-beyond-target",
+					alCat("(air-module m ", gq, " ", m0, "g)) (attr caps 9)) (ret c))))"),
+					"h.clo.new: requires (9)",
+				},
+				[]any{
+					"effcap-clo-attr-charged",
+					alCat("(air-module m ", g0, " ", mkn, " ", mm, ")"),
+					"call mk: requires 8",
+				},
+			},
+			nil,
+			e1,
+		),
+	)
+}
+
+// AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size.
+func xaAirM4aAirFill(i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirM4aAirFill(
+			alWrap((i + 1)),
+			n,
+			alCat(acc, " (func f_", alStr(i), " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) ", "(caps)) (block entry ((x val)) (ret x)))"),
+		)
+	}
+}
+
+// The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+// masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+func xaAirM4aEffCapsParStage(errs any) any {
+	e := "(attrs (effects read write alloc move hp trap div) (caps"
+	fill := xaAirM4aAirFill(0, xaAcrPgMinFns(), "")
+	main := alCat("(func main () -> (val) ", e, ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))")
+	pq := xaAirParseStr(alCat("(air-module m", fill, " (func g ((x val)) -> (val) ", e, " io)) (block entry ((x val)) ", "(ret x))) ", main, ")"))
+	pp := xaAirParseStr(alCat("(air-module m", fill, " (func g ((x val)) -> (val) ", e, " io)) (block entry ((x val)) ", "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) ", main, ")"))
+	ok := alAnd(
+		alHead(pq),
+		func() any {
+			return alAnd(alHead(pp), func() any { return xaAcrPgP(xaAirModFuncs(alTail(pq))) })
+		},
+	)
+	vq := func() any { if alTruthy(ok) { return xaAcrVerifyModPar(alTail(pq), nil) }; return nil }()
+	vp := func() any { if alTruthy(ok) { return xaAcrVerifyModPar(alTail(pp), nil) }; return nil }()
+	if (!alTruthy(ok)) {
+		return alCons("effcap-par: parity modules did not parse at the parallel size", errs)
+	} else if (!(alEqual(vq, []any{true, nil}) && alEqual(vq, xaAirVerifyModOpts(alTail(pq), nil)))) {
+		return alCons(alCat("effcap-par-overdeclared: expected (t nil), got ", alStr(vq)), errs)
+	} else if (!((alHead(vp) == nil) && alEqual(vp, xaAirVerifyModOpts(alTail(pp), nil)))) {
+		return alCons(alCat("effcap-par-print: parallel and sequential results differ: ", alStr(vp)), errs)
+	} else {
+		return errs
+	}
+}
+
 // End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 // and tail-call return signatures.
 func xaAirM4aSelftest() any {
@@ -5012,7 +5210,7 @@ func xaAirM4aSelftest() any {
 		nil,
 	)
 	e8 := xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))))
-	e9 := xaAirM4aTailcallStage(xaAirM4aMmioStage(e8))
+	e9 := xaAirM4aEffCapsParStage(xaAirM4aEffCapsCloStage(xaAirM4aEffCapsStage(xaAirM4aTailcallStage(xaAirM4aMmioStage(e8)))))
 	if (e9 == nil) {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {

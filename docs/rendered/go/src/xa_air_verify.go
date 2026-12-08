@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3158,12 +3158,6 @@ func xaAirVOperandsTypedP(args any, ty any, valtbl any, dataMap any) any {
 	}
 }
 
-// Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
-// local
-func xaAirVExternCloSig(name any, fnMap any) any {
-	return xaSbGetVal(name, xaSbGetVal(alSym("xa-verify-extern-sigs"), fnMap))
-}
-
 // Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 // local
 func xaAirVAcrCloTargetP(name any) any {
@@ -3229,7 +3223,7 @@ func xaAirVBoxedCloTargetP(args any, fnMap any) any {
 		return nil
 	} else {
 		alias := stringEqAt(name, 0, "__xa_b_")
-		fn := func() any { if alTruthy(alias) { return nil }; return xaSbGetVal(name, fnMap) }()
+		fn := xaAirVCloLocal(name, fnMap)
 		if (fn == nil) {
 			return alAnd(
 				(alTail(args) == nil),
@@ -3238,7 +3232,7 @@ func xaAirVBoxedCloTargetP(args any, fnMap any) any {
 						xaAirVAcrCloTargetP(name),
 						func() any {
 							return alOr(
-								((alias == nil) && (!(xaAirVExternCloSig(name, fnMap) == nil))),
+								(!(xaAirVCloExt(name, fnMap) == nil)),
 								func() any {
 									return func() any {
 										bi := xaBuiltinInfo(func() any { if alTruthy(alias) { return alSub(name, 7, alLen(name)) }; return name }())
@@ -4785,10 +4779,67 @@ func xaAirVCheckAttrCaps(attrs any, allowed any, fnName any, blkName any, src an
 	}
 }
 
-// True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
-// and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
-func xaAirVDynThunkP(nm any) any {
-	return (stringp(nm) && (alLen(nm) > 10) && alEqual(alSub(nm, 0, 10), "__xat_dyn_"))
+// `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+// target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+// no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+func xaAirVEffAdd(acc any, op any, args any, attrs any, fnMap any) any {
+	if alEq(acc, alSym("unk")) {
+		return acc
+	} else {
+		opstr := alStr(op)
+		cn := xaAirVCalleeName(args)
+		dep := xaAirVEffDep(opstr, args, fnMap)
+		pa := xaAirVGetAttr(attrs, "pure")
+		am := xaAirVCapMinus(xaAirVAttrsReqMask(attrs, 0), xaAirVCloDeclMask(opstr, args, fnMap))
+		ext := func() any { if (alEqual(opstr, "h.clo.new") && (!alTruthy(xaAirVDynThunkP(cn)))) { return xaAirVCloExt(cn, fnMap) }; return nil }()
+		if ((dep == nil) && alTruthy(xaAirVCallOpP(opstr)) && stringp(cn)) {
+			return alSym("unk")
+		} else {
+			return alCons(((alHead(acc) | xaAirVReqMask(xaAirVOpExtraCap(xaAirOpInfo(op)), 0)) | ((am | xaAirVReqMask(func() any { if (ext == nil) { return nil }; return nth(2, ext) }(), 0)) | func() any {
+				if ((alEqual(opstr, "call.clo") || alEqual(opstr, "tailcall.clo") || alEqual(opstr, "h.mv.call")) &&
+					((pa == nil) || (alTail(pa) == nil))) {
+					return 256
+				} else {
+					return 0
+				}
+			}())), func() any { if (dep == nil) { return alTail(acc) }; return alCons(dep, alTail(acc)) }())
+		}
+	}
+}
+
+// `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+func xaAirVEffInsts(insts any, i any, n any, fnMap any, acc any) any {
+	if (alEq(acc, alSym("unk")) || (i >= n)) {
+		return acc
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		return xaAirVEffInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			fnMap,
+			xaAirVEffAdd(acc, xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnMap),
+		)
+	}
+}
+
+// `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+func xaAirVEffBlks(blocks any, b any, nb any, fnMap any, acc any) any {
+	if (alEq(acc, alSym("unk")) || (b >= nb)) {
+		return acc
+	} else {
+		blk := xaAirVBlkAt(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		a1 := xaAirVEffInsts(insts, 0, xaAirVNinsts(insts), fnMap, acc)
+		tm := xaAirBlkTerm(blk)
+		return xaAirVEffBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			fnMap,
+			func() any { if (tm == nil) { return a1 }; return xaAirVEffAdd(a1, xaAirTermOp(tm), xaAirTermArgs(tm), xaAirTermAttrs(tm), fnMap) }(),
+		)
+	}
 }
 
 // Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
@@ -4828,7 +4879,16 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 			return e0
 		} else {
 			ea := xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0)
-			cr := xaAirVCheckAttrCaps(attrs, fnCaps, fnName, blkName, src, opstr, ea, nil)
+			cr := xaAirVCheckAttrCaps(
+				attrs,
+				xaAirVAttrAllowed(opstr, args, fnCaps, fnMap),
+				fnName,
+				blkName,
+				src,
+				opstr,
+				ea,
+				nil,
+			)
 			hasCap := alHead(cr)
 			eb := alTail(cr)
 			ec := func() any {
@@ -4853,11 +4913,11 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 				}
 			} else if alEqual(opstr, "h.clo.new") {
 				cname := xaAirVCalleeName(args)
-				local := func() any { if alTruthy(cname) { return xaSbGetVal(cname, fnMap) }; return nil }()
-				ext := func() any { if (alTruthy(cname) && (local == nil)) { return xaAirVExternCloSig(cname, fnMap) }; return nil }()
+				local := xaAirVCloLocal(cname, fnMap)
+				ext := xaAirVCloExt(cname, fnMap)
 				if ((alTruthy(local) || alTruthy(ext)) && (!alTruthy(xaAirVDynThunkP(cname)))) {
 					return xaAirVCheckCapAllowed(
-						func() any { if alTruthy(local) { return xaAirFnCaps(local) }; return nth(2, ext) }(),
+						func() any { if alTruthy(local) { return xaAirVFnEffCaps(cname, local, fnMap) }; return nth(2, ext) }(),
 						fnCaps,
 						fnName,
 						blkName,
@@ -4898,7 +4958,7 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 					return e1
 				} else {
 					return xaAirVCheckCapAllowed(
-						xaAirFnCaps(callee),
+						xaAirVFnEffCaps(cname, callee, fnMap),
 						fnCaps,
 						fnName,
 						blkName,
@@ -5354,7 +5414,8 @@ func xaAirVerifyModExtOpts(mod any, allowPrivP any, extSigs any) any {
 	dataMap := alHead(dmRes)
 	e0 := alTail(dmRes)
 	fmRes := xaAirVBuildFnMap(funcs, map[any]any{}, e0)
-	fnMap := func() any { if alTruthy(extSigs) { return alPut(alHead(fmRes), alSym("xa-verify-extern-sigs"), extSigs) }; return alHead(fmRes) }()
+	fnMap0 := func() any { if alTruthy(extSigs) { return alPut(alHead(fmRes), alSym("xa-verify-extern-sigs"), extSigs) }; return alHead(fmRes) }()
+	fnMap := xaAirVAttachEffCaps(funcs, fnMap0, modPrivP)
 	e1 := alTail(fmRes)
 	e1b := xaAirVCheckAllEntryAliases(funcs, fnMap, map[any]any{}, e1)
 	e2 := xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b)

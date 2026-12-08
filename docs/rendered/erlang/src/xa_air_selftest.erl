@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_neg_unpriv_cases/0, xa_air_m4a_neg_priv_cases_a/0, xa_air_m4a_neg_priv_cases_b/0, xa_air_m4a_neg_priv_cases/0, xa_air_m4a_bad_data_parse_cases/0, xa_air_m4a_r1_neg_cases_a/0, xa_air_m4a_r1_neg_cases_b/0, xa_air_m4a_r1_neg_cases/0, xa_air_m4a_r1_pos_cases/0, xa_air_m4a_ow_neg_cases/0, xa_air_m4a_ow_pos_cases/0, xa_air_m4a_priv_src/0, xa_air_m4a_priv_stage/1, xa_air_m4a_unpriv_stage/1, xa_air_m4a_priv_neg_stage/1, xa_air_m4a_data_stage/1, xa_air_m4a_r1_stage/1, xa_air_m4a_ow_stage/1, xa_air_m4a_mmio_stage/1, xa_air_m4a_tailcall_stage/1, xa_air_m4a_selftest/0]).
+-export([xa_air_v_stack_arena_depth/2, xa_air_v_stack_catch_frame/1, xa_air_v_stack_catch_arena_depth/1, xa_air_v_check_late_catch_vars/8, xa_air_v_check_late_handler_blk/6, xa_air_v_check_late_handler_insts/9, xa_air_v_push_unvisited/3, xa_air_v_check_late_handler_wl/9, xa_air_v_check_late_handler_reach/8, xa_air_v_step_region_insts/13, xa_air_v_prop_rstack_targets/9, xa_air_v_prop_rstack_handlers/7, xa_air_v_region_depth_loop/9, xa_air_v_kill_arena_above/4, xa_air_v_add_arena_dsts/4, xa_air_v_check_killed_vars/7, xa_air_v_step_arena_insts/13, xa_air_v_merge_arena_vals_loop/4, xa_air_v_arena_vals_eq_loop/3, xa_air_v_arena_vals_eq_p/3, xa_air_v_arena_edge_params/7, xa_air_v_prop_arena_edges/10, xa_air_v_prop_arena_handlers/8, xa_air_v_arena_df_loop/8, xa_air_v_arena_emit_blks/10, xa_air_v_check_unreach_regions/9, xa_air_v_check_regions_cfg/5, xa_air_v_check_regions_ext/4, xa_air_v_check_regions/3, xa_air_v_args_any_in_map_p/2, xa_air_v_inst_defines_heap_ptr_p/2, xa_air_v_heap_ptr_insts/5, xa_air_v_heap_ptr_edge_params/4, xa_air_v_heap_ptr_prop_edges/4, xa_air_v_heap_ptr_fixpoint/6, xa_air_v_compute_heap_ptrs/2, xa_air_v_wb_op_p/1, xa_air_v_wb_val_ops/2, xa_air_v_any_op_is_val_p/2, xa_air_v_check_wb_inst/8, xa_air_v_args_have_young_fact_p/1, xa_air_v_check_young_dsts/11, xa_air_v_step_young_insts/12, xa_air_v_young_edge_params/4, xa_air_v_young_meet_in/6, xa_air_v_blk_has_catch_call_p/3, xa_air_v_young_df_loop/12, xa_air_v_check_young_blk_params/6, xa_air_v_young_emit_blks/11, xa_air_v_check_young_and_wb/10, xa_air_v_check_p1_vars/7, xa_air_v_check_p1_call_ptrs/8, xa_air_v_poison_all/3, xa_air_v_add_ptr_dsts/2, xa_air_v_poison_ptr_dsts/2, xa_air_v_p1_mem_key/0, xa_air_v_p1_stores_ptr_p/3, xa_air_v_step_p1_insts/15, xa_air_v_p1_edge_params/6, xa_air_v_p1_prop_edges/9, xa_air_v_p1_prop_handlers/8, xa_air_v_p1_df_loop/10, xa_air_v_tailcall_safepoint_p/3, xa_air_v_p1_emit_blks/13, xa_air_v_hdr_kind_tag/1, xa_air_v_hdr_kind_valid_p/1, xa_air_v_hdr_kind_has_val_p/1, xa_air_v_hdr_kind_size_ok_p/2, xa_air_v_hdr_kind_priv_alloc_p/1, xa_air_v_hdr_kind_no_fill_p/1, xa_air_v_hdr_range_hits_val_p/4, xa_air_v_write_base_op/2, xa_air_v_seq_offs/3, xa_air_v_req_init_offsets/1, xa_air_v_check_req_offs/8, xa_air_v_emit_untagged_errs/7, xa_air_v_check_alloc_imm_args/9, xa_air_v_check_untagged_store/11, xa_air_v_step_alloc_insts/14, xa_air_v_alloc_merge_wmap_loop/4, xa_air_v_alloc_wmap_eq_p/2, xa_air_v_alloc_merge_one/2, xa_air_v_alloc_merge_loop/4, xa_air_v_alloc_eq_loop/3, xa_air_v_alloc_eq_p/3, xa_air_v_alloc_edge_params/4, xa_air_v_alloc_prop_edges/7, xa_air_v_alloc_df_loop/11, xa_air_v_alloc_exit_term_p/1, xa_air_v_alloc_emit_blks/13, xa_air_v_seed_ptr_params/3, xa_air_v_check_p1_and_alloc_ext/10, xa_air_v_check_p1_and_alloc/7, xa_air_v_var_consumed_p/4, xa_air_v_check_consumed_vars/9, xa_air_v_inc_use_vars/4, xa_air_v_count_uses_insts/6, xa_air_v_count_fn_uses/5, xa_air_v_step_consume_insts/14, xa_air_v_consume_edge_params/6, xa_air_v_consume_prop/8, xa_air_v_consume_prop_handlers/7, xa_air_v_consume_df_loop/8, xa_air_v_consume_emit_blks/11, xa_air_v_check_consume_uses/6, xa_air_v_check_consume/5, xa_air_m4a_check_tc_slots/2, xa_air_m4a_check_reject_all/3, xa_air_m4a_check_pass_all/3, xa_air_m4a_check_parse_reject/2, xa_air_m4a_errs_have_p/2, xa_air_m4a_check_reject_msg/3, xa_air_m4a_ptr_mem_errs/1, xa_air_m4a_neg_unpriv_cases/0, xa_air_m4a_neg_priv_cases_a/0, xa_air_m4a_neg_priv_cases_b/0, xa_air_m4a_neg_priv_cases/0, xa_air_m4a_bad_data_parse_cases/0, xa_air_m4a_r1_neg_cases_a/0, xa_air_m4a_r1_neg_cases_b/0, xa_air_m4a_r1_neg_cases/0, xa_air_m4a_r1_pos_cases/0, xa_air_m4a_ow_neg_cases/0, xa_air_m4a_ow_pos_cases/0, xa_air_m4a_priv_src/0, xa_air_m4a_priv_stage/1, xa_air_m4a_unpriv_stage/1, xa_air_m4a_priv_neg_stage/1, xa_air_m4a_data_stage/1, xa_air_m4a_r1_stage/1, xa_air_m4a_ow_stage/1, xa_air_m4a_mmio_stage/1, xa_air_m4a_tailcall_stage/1, xa_air_m4a_eff_caps_stage/1, xa_air_m4a_verify_ext/2, xa_air_m4a_eff_caps_clo_stage/1, xa_air_m4a_air_fill/3, xa_air_m4a_eff_caps_par_stage/1, xa_air_m4a_selftest/0]).
 
 %% Counts the number of active arena frames currently nested on a LIFO region stack.
 xa_air_v_stack_arena_depth(Rstk, Acc) ->
@@ -5050,6 +5050,195 @@ xa_air_m4a_tailcall_stage(Errs) ->
     ],
     xa_air_m4a_check_pass_all(Good, nil, xa_air_m4a_check_reject_msg(Bad, nil, Errs)).
 
+%% Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+%% frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+%% of a printing function, a declared !dyn and a call out of the module still charge their callers.
+xa_air_m4a_eff_caps_stage(Errs) ->
+    E = "(attrs (effects read write alloc move hp trap div) (caps io))",
+    Pr = "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))",
+    Gp = ("(func g ((x val)) -> (val) " ++ E ++ " (block entry ((x val)) " ++ Pr ++ " (ret x)))"),
+    Gq = ("(func g ((x val)) -> (val) " ++ E ++ " (block entry ((x val)) (ret x)))"),
+    Gm = ("(func g ((x val)) -> (val) " ++ E ++ " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))"),
+    Gmp = ("(func g ((x val)) -> (val) " ++ E ++ " (block entry ((x val)) " ++ Pr ++ " (= (r val) (call (sym f) x)) (ret r)))"),
+    F = ("(func f ((x val)) -> (val) " ++ E ++ " (block entry ((x val)) (tailcall (sym g) x)))"),
+    M0 = "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () ",
+    Cf = (M0 ++ "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))"),
+    Cg = (M0 ++ "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))"),
+    Fd = "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))",
+    Fx = ("(func f ((x val)) -> (val) " ++ E ++ " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))"),
+    xa_air_m4a_check_pass_all(
+        [
+            ["effcap-overdeclared-call", ("(air-module m " ++ Gq ++ " " ++ F ++ " " ++ Cf ++ ")")],
+            ["effcap-overdeclared-closure", ("(air-module m " ++ Gq ++ " " ++ Cg ++ ")")],
+            ["effcap-overdeclared-mutual", ("(air-module m " ++ Gm ++ " " ++ F ++ " " ++ Cf ++ ")")]
+        ],
+        nil,
+        xa_air_m4a_check_reject_msg(
+            [
+                [
+                    "effcap-transitive-print",
+                    ("(air-module m " ++ Gp ++ " " ++ F ++ " " ++ Cf ++ ")"),
+                    "tailcall f: requires 1"
+                ],
+                ["effcap-closure-print", ("(air-module m " ++ Gp ++ " " ++ Cg ++ ")"), "h.clo.new g: requires 1"],
+                [
+                    "effcap-mutual-print",
+                    ("(air-module m " ++ Gmp ++ " " ++ F ++ " " ++ Cf ++ ")"),
+                    "tailcall f: requires 1"
+                ],
+                ["effcap-declared-dyn", ("(air-module m " ++ Fd ++ " " ++ Cf ++ ")"), "tailcall f: requires 256"],
+                ["effcap-outside-call", ("(air-module m " ++ Fx ++ " " ++ Cf ++ ")"), "tailcall f: requires 1"]
+            ],
+            nil,
+            Errs
+        )
+    ).
+
+%% Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig).
+xa_air_m4a_verify_ext(Src, Ext) ->
+    Pr = xa_air_parse_str(Src),
+    case al_truthy(al_car(Pr)) of
+        true -> xa_air_verify_mod_ext_opts(al_cdr(Pr), nil, Ext);
+        false -> [nil, ["parse failed"]]
+    end.
+
+%% Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+%% decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+%% caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+%% sibling (dyn Trait) thunk charges nothing.
+xa_air_m4a_eff_caps_clo_stage(Errs) ->
+    E = "(attrs (effects read write alloc move hp trap div) (caps",
+    Xp = (" ((a val) (b val)) -> (val) " ++ E ++ " exec)) (block entry ((a val) (b val)) (ret a)))"),
+    Dp = ("(func __xa_b_print ((x val)) -> (val) " ++ E ++ ")) (block entry ((x val)) (ret x)))"),
+    M2 = ("(func main ((a val) (b val)) -> (val) " ++ E ++ ")) (block entry ((a val) (b val)) " ++ "(= (c val) (h.clo.new (sym "),
+    M2e = ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))",
+    G0 = ("(func g ((x val)) -> (val) " ++ E ++ ")) (block entry ((x val)) (ret x)))"),
+    Gq = ("(func g ((x val)) -> (val) " ++ E ++ " io)) (block entry ((x val)) (ret x)))"),
+    M0 = ("(func main () -> (val) " ++ E ++ ")) (block entry () (= (c val) (h.clo.new (sym "),
+    Cn = "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))",
+    Mn = ("(func main () -> (val) " ++ E ++ " net)) (block entry () " ++ Cn),
+    Mk = ("(func mk () -> (val) " ++ E ++ " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))"),
+    Mkn = ("(func mk () -> (val) " ++ E ++ " net)) (block entry () " ++ Cn),
+    Mm = ("(func main () -> (val) " ++ E ++ ")) (block entry () (= (r val) (call (sym mk))) (ret r)))"),
+    Sigs = xa_sb_put("__xat_dyn_t_u", [0, 1, 1], xa_sb_put("sib_io", [0, 1, 1], #{})),
+    Vt = xa_air_m4a_verify_ext(
+        ("(air-module m (func mk () -> (val) " ++ E ++ ")) (block entry () (= (c val) " ++ "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) " ++ Mm ++ ")"),
+        Sigs
+    ),
+    Vs = xa_air_m4a_verify_ext(
+        ("(air-module m (func mk () -> (val) " ++ E ++ " io)) (block entry () (= (c val) " ++ "(h.clo.new (sym sib_io))) (ret c))) " ++ Mm ++ ")"),
+        Sigs
+    ),
+    E1 = case (not al_truthy(al_car(Vt))) of
+        true -> al_cons(("effcap-ext-dyn-thunk: expected pass, got " ++ al_str(al_nth(1, Vt))), Errs);
+        false -> case (al_truthy(al_car(Vs)) orelse
+            (not al_truthy(xa_air_m4a_errs_have_p(al_nth(1, Vs), "call mk: requires 1")))) of
+            true -> al_cons(("effcap-ext-sibling: expected call mk: requires 1, got " ++ al_str(al_nth(1, Vs))), Errs);
+            false -> Errs
+        end
+    end,
+    xa_air_m4a_check_pass_all(
+        [
+            ["effcap-clo-attr-held", ("(air-module m " ++ G0 ++ " " ++ Mn ++ ")")],
+            ["effcap-clo-attr-forgiven", ("(air-module m " ++ Gq ++ " " ++ Mk ++ " " ++ Mm ++ ")")]
+        ],
+        nil,
+        xa_air_m4a_check_reject_msg(
+            [
+                [
+                    "effcap-alias-decoy-exec",
+                    ("(air-module m (func __xa_b_sys-exec" ++ Xp ++ " " ++ M2 ++ "__xa_b_sys-exec" ++ M2e ++ ")"),
+                    "h.clo.new: requires exec"
+                ],
+                [
+                    "effcap-acr-decoy-exec",
+                    ("(air-module m (func __acr_b_sys_exec" ++ Xp ++ " " ++ M2 ++ "__acr_b_sys_exec" ++ M2e ++ ")"),
+                    "h.clo.new: requires exec"
+                ],
+                [
+                    "effcap-alias-decoy-print",
+                    ("(air-module m " ++ Dp ++ " " ++ M0 ++ "__xa_b_print)) (cap io)) (ret c)))" ++ ")"),
+                    "h.clo.new: requires io"
+                ],
+                [
+                    "effcap-clo-attr-excess",
+                    ("(air-module m " ++ G0 ++ " " ++ M0 ++ "g)) (cap net)) (ret c))))"),
+                    "h.clo.new: requires net"
+                ],
+                [
+                    "effcap-clo-attr-unknown",
+                    ("(air-module m " ++ G0 ++ " " ++ M0 ++ "g)) (attr caps bogus)) (ret c))))"),
+                    "Unknown capability bogus"
+                ],
+                [
+                    "effcap-clo-attr-unknown-forgiven",
+                    ("(air-module m " ++ Gq ++ " " ++ M0 ++ "g)) (cap io) (attr caps bogus)) (ret c))))"),
+                    "Unknown capability bogus"
+                ],
+                [
+                    "effcap-clo-attr-beyond-target",
+                    ("(air-module m " ++ Gq ++ " " ++ M0 ++ "g)) (attr caps 9)) (ret c))))"),
+                    "h.clo.new: requires (9)"
+                ],
+                [
+                    "effcap-clo-attr-charged",
+                    ("(air-module m " ++ G0 ++ " " ++ Mkn ++ " " ++ Mm ++ ")"),
+                    "call mk: requires 8"
+                ]
+            ],
+            nil,
+            E1
+        )
+    ).
+
+%% AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size.
+xa_air_m4a_air_fill(I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_air_m4a_air_fill(
+                al_wrap((I + 1)),
+                N,
+                (Acc ++ " (func f_" ++ al_str(I) ++ " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) " ++ "(caps)) (block entry ((x val)) (ret x)))")
+            )
+    end.
+
+%% The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+%% masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+xa_air_m4a_eff_caps_par_stage(Errs) ->
+    E = "(attrs (effects read write alloc move hp trap div) (caps",
+    Fill = xa_air_m4a_air_fill(0, xa_acr_pg_min_fns(), ""),
+    Main = ("(func main () -> (val) " ++ E ++ ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))"),
+    Pq = xa_air_parse_str(("(air-module m" ++ Fill ++ " (func g ((x val)) -> (val) " ++ E ++ " io)) (block entry ((x val)) " ++ "(ret x))) " ++ Main ++ ")")),
+    Pp = xa_air_parse_str(("(air-module m" ++ Fill ++ " (func g ((x val)) -> (val) " ++ E ++ " io)) (block entry ((x val)) " ++ "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) " ++ Main ++ ")")),
+    Ok = case al_truthy(al_car(Pq)) of
+        true ->
+            case al_truthy(al_car(Pp)) of
+                true ->
+                    xa_acr_pg_p(xa_air_mod_funcs(al_cdr(Pq)));
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Vq = case al_truthy(Ok) of
+        true -> xa_acr_verify_mod_par(al_cdr(Pq), nil);
+        false -> nil
+    end,
+    Vp = case al_truthy(Ok) of
+        true -> xa_acr_verify_mod_par(al_cdr(Pp), nil);
+        false -> nil
+    end,
+    case (not al_truthy(Ok)) of
+        true -> al_cons("effcap-par: parity modules did not parse at the parallel size", Errs);
+        false -> case (not ((Vq =:= [true, nil]) andalso (Vq =:= xa_air_verify_mod_opts(al_cdr(Pq), nil)))) of
+            true -> al_cons(("effcap-par-overdeclared: expected (t nil), got " ++ al_str(Vq)), Errs);
+            false -> case (not (al_null(al_car(Vp)) andalso (Vp =:= xa_air_verify_mod_opts(al_cdr(Pp), nil)))) of
+                true -> al_cons(("effcap-par-print: parallel and sequential results differ: " ++ al_str(Vp)), Errs);
+                false -> Errs
+            end
+        end
+    end.
+
 %% End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 %% and tail-call return signatures.
 xa_air_m4a_selftest() ->
@@ -5075,7 +5264,7 @@ xa_air_m4a_selftest() ->
         nil
     ),
     E8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(E0)))))),
-    E9 = xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(E8)),
+    E9 = xa_air_m4a_eff_caps_par_stage(xa_air_m4a_eff_caps_clo_stage(xa_air_m4a_eff_caps_stage(xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(E8))))),
     case (E9 =:= nil orelse E9 =:= []) of
         true -> [true, "xa-air-m4a-selftest"];
         false -> [nil, "xa-air-m4a-selftest", lists:reverse(E9)]
