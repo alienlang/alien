@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -135,8 +135,8 @@ function xarT18ClearTypeKeys(acc, name) {
 }
 
 /**
- * Keep raw aliases, newtypes, and nominal declarations available before target erasure; a parameterized `data`,
- * `struct`, or `newtype` header `(Box a)` is indexed under its constructor name so typed matches stay accurate.
+ * Keep raw aliases, newtypes, and nominal declarations available before target erasure; parameterized `data`
+ * and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
  */
 // local
 /** @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
@@ -147,8 +147,15 @@ function xarT18Aliases(forms, acc) {
     const f = head(forms);
     const h = (pairp(f) ? head(f) : null);
     const raw = (pairp(f) ? head(tail(f)) : null);
-    const name = ((pairp(raw) && (!(al_eq(h, sym("type")))) && symbolp(head(raw))) ? head(raw) : raw);
-    return xarT18Aliases(tail(forms), ((al_eq(h, sym("type")) && symbolp(name) && pairp(tail(tail(f)))) ? mapPut(xarT18ClearTypeKeys(acc, name), name, nth(2n, f)) : ((al_eq(h, sym("type")) && pairp(raw) && symbolp(head(raw))) ? xarT18ClearTypeKeys(acc, head(raw)) : ((al_eq(h, sym("newtype")) && symbolp(name) && pairp(tail(tail(f)))) ? mapPut(xarT18ClearTypeKeys(acc, name), ("newtype:" + al_str(name)), nth(2n, f)) : (((al_eq(h, sym("data")) || al_eq(h, sym("deftype"))) && symbolp(name)) ? xarT18Variants(tail(tail(f)), name, xarT18ClearTypeKeys(acc, name), null) : (((al_eq(h, sym("struct")) || al_eq(h, sym("defstruct"))) && symbolp(name)) ? mapPut(xarT18ClearTypeKeys(acc, name), ("struct:" + al_str(name)), true) : acc))))));
+    const name = (
+      (pairp(raw) &&
+        (!(al_eq(h, sym("type")))) &&
+        (!(al_eq(h, sym("newtype")))) &&
+        symbolp(head(raw)))
+        ? head(raw)
+        : raw
+    );
+    return xarT18Aliases(tail(forms), ((al_eq(h, sym("type")) && symbolp(name) && pairp(tail(tail(f)))) ? mapPut(xarT18ClearTypeKeys(acc, name), name, nth(2n, f)) : ((al_eq(h, sym("type")) && pairp(raw) && symbolp(head(raw))) ? xarT18ClearTypeKeys(acc, head(raw)) : ((al_eq(h, sym("newtype")) && symbolp(name) && pairp(tail(tail(f)))) ? mapPut(xarT18ClearTypeKeys(acc, name), ("newtype:" + al_str(name)), nth(2n, f)) : ((al_eq(h, sym("newtype")) && pairp(raw) && symbolp(head(raw))) ? xarT18ClearTypeKeys(acc, head(raw)) : (((al_eq(h, sym("data")) || al_eq(h, sym("deftype"))) && symbolp(name)) ? xarT18Variants(tail(tail(f)), name, xarT18ClearTypeKeys(acc, name), null) : (((al_eq(h, sym("struct")) || al_eq(h, sym("defstruct"))) && symbolp(name)) ? mapPut(xarT18ClearTypeKeys(acc, name), ("struct:" + al_str(name)), true) : acc)))))));
   }
 }
 
@@ -342,7 +349,7 @@ function xarT18RecordType(fs, v, aliases, seen, lang, checks, counts) {
   }
 }
 
-/** True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice`. */
+/** True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice` and `bool`/`boolean`. */
 // local
 /** @param {string} nm @returns {boolean} */
 function xarT18StrDisjointPrimP(nm) {
@@ -365,40 +372,34 @@ function xarT18StrDisjointPrimP(nm) {
                   (
                     al_equal(nm, "number") ||
                     (
-                      al_equal(nm, "bool") ||
+                      al_equal(nm, "sym") ||
                       (
-                        al_equal(nm, "boolean") ||
+                        al_equal(nm, "symbol") ||
                         (
-                          al_equal(nm, "sym") ||
+                          al_equal(nm, "i64-vec") ||
                           (
-                            al_equal(nm, "symbol") ||
+                            al_equal(nm, "f64-vec") ||
                             (
-                              al_equal(nm, "i64-vec") ||
+                              al_equal(nm, "f32-vec") ||
                               (
-                                al_equal(nm, "f64-vec") ||
+                                al_equal(nm, "i32-vec") ||
                                 (
-                                  al_equal(nm, "f32-vec") ||
+                                  al_equal(nm, "u8-vec") ||
                                   (
-                                    al_equal(nm, "i32-vec") ||
+                                    al_equal(nm, "map") ||
                                     (
-                                      al_equal(nm, "u8-vec") ||
+                                      al_equal(nm, "vec") ||
                                       (
-                                        al_equal(nm, "map") ||
+                                        al_equal(nm, "vector") ||
                                         (
-                                          al_equal(nm, "vec") ||
+                                          al_equal(nm, "pvec") ||
                                           (
-                                            al_equal(nm, "vector") ||
+                                            al_equal(nm, "list") ||
                                             (
-                                              al_equal(nm, "pvec") ||
+                                              al_equal(nm, "pair") ||
                                               (
-                                                al_equal(nm, "list") ||
-                                                (
-                                                  al_equal(nm, "pair") ||
-                                                  (
-                                                    al_equal(nm, "tuple") ||
-                                                    (al_equal(nm, "fn") || (al_equal(nm, "pid") || al_equal(nm, "future")))
-                                                  )
-                                                )
+                                                al_equal(nm, "tuple") ||
+                                                (al_equal(nm, "fn") || (al_equal(nm, "pid") || al_equal(nm, "future")))
                                               )
                                             )
                                           )
@@ -608,12 +609,16 @@ function xarT18Narrow(ty, v) {
   }
 }
 
-/** Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin when sound. */
+/** Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin only on plain binders. */
 // local
 /** @param {ReadonlyMap<unknown, unknown>} aliases @param {string} lang */
 function xarT18NarrowFor(pat, ty, v, aliases, lang) {
   const base = xarT18BaseType(ty, aliases, 24n);
-  if (((!(al_eq(pat, true))) && al_truthy(xarT18SkSymDisjointP(base, v, aliases, lang)))) {
+  if ((symbolp(pat) &&
+    (!(pat === null)) &&
+    (!(al_eq(pat, true))) &&
+    (!(al_eq(pat, sym("_")))) &&
+    al_truthy(xarT18SkSymDisjointP(base, v, aliases, lang)))) {
     return xarT18Op(sym("__xar_t18_sym_as"), v);
   } else {
     return xarT18Narrow(ty, v);
@@ -1398,11 +1403,11 @@ function xarT18WalkBindings(bs, index, used, lang, sequential) {
   }
 }
 
-/** Clear outer type declarations shadowed by a generic function's type parameters. */
+/** Clear outer type declarations shadowed by a generic function, trait, or parameterized impl's type parameters. */
 // local
 /** @param {ReadonlyMap<unknown, unknown>} index @returns {ReadonlyMap<unknown, unknown>} */
 function xarT18ClearTparams(tps, index) {
-  if ((!pairp(tps))) {
+  if (((!pairp(tps)) || al_eq(head(tps), sym(":where")))) {
     return index;
   } else {
     const tp = head(tps);
@@ -1415,16 +1420,104 @@ function xarT18ClearTparams(tps, index) {
   }
 }
 
-/** The clause head is a pattern, not an expression; only guard and body are walked here. */
+/** Clear outer value-type bindings shadowed by a list of match sub-patterns, including dotted tails. */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} index @param {ReadonlyMap<unknown, unknown>} used @param {string} lang */
-function xarT18WalkClauses(cs, index, used, lang) {
+/** @param {ReadonlyMap<unknown, unknown>} index @returns {ReadonlyMap<unknown, unknown>} */
+function xarT18ClearPatList(ps, index) {
+  if ((ps === null)) {
+    return index;
+  } else if (pairp(ps)) {
+    return xarT18ClearPatList(tail(ps), xarT18ClearPatBinders(head(ps), index));
+  } else {
+    return xarT18ClearPatBinders(ps, index);
+  }
+}
+
+/** Clear outer value-type bindings shadowed by `(record ...)` pattern fields (puns, required, and optional). */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} index @returns {ReadonlyMap<unknown, unknown>} */
+function xarT18ClearRecBinders(fs, index) {
+  if ((!pairp(fs))) {
+    return index;
+  } else {
+    const f = head(fs);
+    return xarT18ClearRecBinders(tail(fs), (al_eq(f, sym("&open")) ? index : ((symbolp(f) && (al_len(al_str(f)) > 1n) && al_truthy(stringEqAt(al_str(f), 0n, ":"))) ? xarT18ClearPatBinders(stringToSymbol(al_sub(al_str(f), 1n, al_len(al_str(f)))), index) : (pairp(f) ? (() => {
+      const n = xarProperListLen(f);
+      const k = head(f);
+      const ks = (symbolp(k) ? al_str(k) : "");
+      const opt = (pairp(tail(f)) && al_eq(head(tail(f)), sym(":opt")));
+      if (((n === 1n) && (al_len(ks) > 1n) && al_truthy(stringEqAt(ks, 0n, ":")))) {
+        return xarT18ClearPatBinders(stringToSymbol(al_sub(ks, 1n, al_len(ks))), index);
+      } else if ((al_truthy(opt) && pairp(tail(tail(f))))) {
+        return xarT18ClearPatBinders(nth(2n, f), index);
+      } else if (((!al_truthy(opt)) && pairp(tail(f)))) {
+        return xarT18ClearPatBinders(head(tail(f)), index);
+      } else {
+        return index;
+      }
+    })() : index))));
+  }
+}
+
+/** Clear outer value-type bindings shadowed by any variable binder introduced in match pattern `pat`. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} index @returns {ReadonlyMap<unknown, unknown>} */
+function xarT18ClearPatBinders(pat, index) {
+  if (((pat === null) || al_eq(pat, true) || numberp(pat) || f64p(pat) || stringp(pat))) {
+    return index;
+  } else if (symbolp(pat)) {
+    const s = al_str(pat);
+    if ((al_equal(s, "_") ||
+      al_equal(s, "else") ||
+      al_equal(s, "nil") ||
+      al_equal(s, "t") ||
+      al_equal(s, "&rest") ||
+      al_equal(s, "&open") ||
+      al_truthy(stringEqAt(s, 0n, ":")))) {
+      return index;
+    } else {
+      return mapPut(index, ("value:" + s), null);
+    }
+  } else if ((!pairp(pat))) {
+    return index;
+  } else if (symbolp(head(pat))) {
+    const h = head(pat);
+    if ((al_eq(h, sym("quote")) || al_eq(h, sym("quasiquote")))) {
+      return index;
+    } else if (al_eq(h, sym(":"))) {
+      if (pairp(tail(pat))) {
+        return xarT18ClearPatBinders(head(tail(pat)), index);
+      } else {
+        return index;
+      }
+    } else if (al_eq(h, sym("record"))) {
+      return xarT18ClearRecBinders(tail(pat), index);
+    } else {
+      return xarT18ClearPatList(tail(pat), index);
+    }
+  } else {
+    return xarT18ClearPatList(pat, index);
+  }
+}
+
+/** Walk match/case/recv-match clauses; clear pattern binders before guard/body except for datum `case`. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} index @param {ReadonlyMap<unknown, unknown>} used @param {string} lang @param {boolean} bindP */
+function xarT18WalkClauses(cs, index, used, lang, bindP) {
   if ((!pairp(cs))) {
     return cs;
   } else {
+    const c = head(cs);
     return cons(
-      (pairp(head(cs)) ? cons(caar(cs), xarT18WalkList(tail(head(cs)), index, used, lang)) : head(cs)),
-      xarT18WalkClauses(tail(cs), index, used, lang)
+      (
+        pairp(c)
+          ? (() => {
+            const inner = (al_truthy(bindP) ? xarT18ClearPatBinders(head(c), index) : index);
+            return cons(head(c), xarT18WalkList(tail(c), inner, used, lang));
+          })()
+          : c
+      ),
+      xarT18WalkClauses(tail(cs), index, used, lang, bindP)
     );
   }
 }
@@ -1475,12 +1568,25 @@ function xarT18Walk(e, index, used, lang) {
       xarT18CheckThread(tail(tail(e)));
       return xarT18WalkList(e, index, used, lang);
     } else if (al_eq(h, sym("recv-match"))) {
-      return cons(h, xarT18WalkClauses(tail(e), index, used, lang));
-    } else if ((al_eq(h, sym("match")) || al_eq(h, sym("case")))) {
-      return xarT18List2(h, xarT18Walk(head(tail(e)), index, used, lang), xarT18WalkClauses(tail(tail(e)), index, used, lang));
+      return cons(h, xarT18WalkClauses(tail(e), index, used, lang, true));
+    } else if (al_eq(h, sym("match"))) {
+      return xarT18List2(h, xarT18Walk(head(tail(e)), index, used, lang), xarT18WalkClauses(tail(tail(e)), index, used, lang, true));
+    } else if (al_eq(h, sym("case"))) {
+      return xarT18List2(h, xarT18Walk(head(tail(e)), index, used, lang), xarT18WalkClauses(tail(tail(e)), index, used, lang, null));
     } else if (al_eq(h, sym("module"))) {
       const inside = xarT18Aliases(tail(tail(e)), index);
       return xarT18List2(h, head(tail(e)), xarT18WalkList(tail(tail(e)), inside, used, lang));
+    } else if (al_eq(h, sym("impl"))) {
+      if (al_truthy(xarT15ParamImplP(e))) {
+        const scoped = xarT18ClearTparams(xarImplCons(e), index);
+        return xarT18List3(h, head(tail(e)), nth(2n, e), xarT18WalkList(tail(tail(tail(e))), scoped, used, lang));
+      } else {
+        return xarT18List2(h, head(tail(e)), xarT18WalkList(tail(tail(e)), index, used, lang));
+      }
+    } else if (al_eq(h, sym("trait"))) {
+      const hdr = head(tail(e));
+      const scoped = (pairp(hdr) ? xarT18ClearTparams(tail(hdr), index) : index);
+      return xarT18List2(h, hdr, xarT18WalkList(tail(tail(e)), scoped, used, lang));
     } else if ((al_eq(h, sym("type")) ||
       al_eq(h, sym("struct")) ||
       al_eq(h, sym("defstruct")) ||

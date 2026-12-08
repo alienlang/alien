@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 143 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -540,6 +540,7 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
 [[nodiscard]] AlVal xar_t18_owner(auto pat, AlMap index);
 [[nodiscard]] AlVal xar_t18_nonnil_type(auto ty, AlMap index);
 [[nodiscard]] AlVal xar_t18_arith_type(auto es, AlMap index, auto seen);
+[[nodiscard]] AlMap xar_t18_clear_pat_binders(auto pat, AlMap index);
 [[nodiscard]] AlVal xar_t18_walk(auto e, AlMap index, AlMap used, std::string lang);
 [[nodiscard]] AlVal xar_t18_exact_parts(auto xs, auto env, auto stbl, std::string lang, auto acc);
 [[nodiscard]] bool xar_t18_marker_tree_p(auto e);
@@ -622,8 +623,8 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
   return al_del(al_del(al_del(al_del(acc, name), al_cat("newtype:", ns)), al_cat("struct:", ns)), al_cat("data:", ns));
 }
 
-/// Keep raw aliases, newtypes, and nominal declarations available before target erasure; a parameterized `data`,
-/// `struct`, or `newtype` header `(Box a)` is indexed under its constructor name so typed matches stay accurate.
+/// Keep raw aliases, newtypes, and nominal declarations available before target erasure; parameterized `data`
+/// and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
 // local
 [[nodiscard]] AlMap xar_t18_aliases(auto forms, AlMap acc) {
   if (!al_is_pair(forms)) {
@@ -632,7 +633,16 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
     const auto f = al_head(forms);
     const auto h = al_if(al_is_pair(f), [&]() { return al_head(f); }, [&]() { return nullptr; });
     const auto raw = al_if(al_is_pair(f), [&]() { return al_head(al_tail(f)); }, [&]() { return nullptr; });
-    const auto name = al_if((al_is_pair(raw) && (!(al_eq(h, al_sym("type")))) && al_is_sym(al_head(raw))), [&]() { return al_head(raw); }, [&]() { return raw; });
+    const auto name = [&]() -> AlVal {
+      if (al_is_pair(raw) &&
+        (!(al_eq(h, al_sym("type")))) &&
+        (!(al_eq(h, al_sym("newtype")))) &&
+        al_is_sym(al_head(raw))) {
+        return al_head(raw);
+      } else {
+        return raw;
+      }
+    }();
     return xar_t18_aliases(
       al_tail(forms),
       [&]() -> AlVal {
@@ -642,6 +652,8 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
           return xar_t18_clear_type_keys(acc, al_head(raw));
         } else if (al_eq(h, al_sym("newtype")) && al_is_sym(name) && al_is_pair(al_tail(al_tail(f)))) {
           return al_put(xar_t18_clear_type_keys(acc, name), al_cat("newtype:", al_str(name)), al_nth(int64_t{2}, f));
+        } else if (al_eq(h, al_sym("newtype")) && al_is_pair(raw) && al_is_sym(al_head(raw))) {
+          return xar_t18_clear_type_keys(acc, al_head(raw));
         } else if ((al_eq(h, al_sym("data")) || al_eq(h, al_sym("deftype"))) && al_is_sym(name)) {
           return xar_t18_variants(al_tail(al_tail(f)), name, xar_t18_clear_type_keys(acc, name), nullptr);
         } else if ((al_eq(h, al_sym("struct")) || al_eq(h, al_sym("defstruct"))) && al_is_sym(name)) {
@@ -870,7 +882,7 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
   }
 }
 
-/// True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice`.
+/// True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice` and `bool`/`boolean`.
 // local
 [[nodiscard]] bool xar_t18_str_disjoint_prim_p(std::string nm) {
   return (al_equal(nm, "nil") ||
@@ -882,8 +894,6 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
     al_equal(nm, "f32") ||
     al_equal(nm, "num") ||
     al_equal(nm, "number") ||
-    al_equal(nm, "bool") ||
-    al_equal(nm, "boolean") ||
     al_equal(nm, "sym") ||
     al_equal(nm, "symbol") ||
     al_equal(nm, "i64-vec") ||
@@ -1071,11 +1081,15 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
   }
 }
 
-/// Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin when sound.
+/// Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin only on plain binders.
 // local
 [[nodiscard]] AlVal xar_t18_narrow_for(auto pat, auto ty, auto v, AlMap aliases, std::string lang) {
   const auto base = xar_t18_base_type(ty, aliases, int64_t{24});
-  if ((!(al_eq(pat, true))) && xar_t18_sk_sym_disjoint_p(base, v, aliases, lang)) {
+  if (al_is_sym(pat) &&
+    (!al_is_null(pat)) &&
+    (!(al_eq(pat, true))) &&
+    (!(al_eq(pat, al_sym("_")))) &&
+    xar_t18_sk_sym_disjoint_p(base, v, aliases, lang)) {
     return xar_t18_op(al_sym("__xar_t18_sym_as"), {v});
   } else {
     return xar_t18_narrow(ty, v);
@@ -2083,10 +2097,10 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
   }
 }
 
-/// Clear outer type declarations shadowed by a generic function's type parameters.
+/// Clear outer type declarations shadowed by a generic function, trait, or parameterized impl's type parameters.
 // local
 [[nodiscard]] AlMap xar_t18_clear_tparams(auto tps, AlMap index) {
-  if (!al_is_pair(tps)) {
+  if ((!al_is_pair(tps)) || al_eq(al_head(tps), al_sym(":where"))) {
     return index;
   } else {
     const auto tp = al_head(tps);
@@ -2098,13 +2112,114 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
   }
 }
 
-/// The clause head is a pattern, not an expression; only guard and body are walked here.
+/// Clear outer value-type bindings shadowed by a list of match sub-patterns, including dotted tails.
 // local
-[[nodiscard]] AlVal xar_t18_walk_clauses(auto cs, AlMap index, AlMap used, std::string lang) {
+[[nodiscard]] AlMap xar_t18_clear_pat_list(auto ps, AlMap index) {
+  if (al_is_null(ps)) {
+    return index;
+  } else if (al_is_pair(ps)) {
+    return xar_t18_clear_pat_list(al_tail(ps), xar_t18_clear_pat_binders(al_head(ps), index));
+  } else {
+    return xar_t18_clear_pat_binders(ps, index);
+  }
+}
+
+/// Clear outer value-type bindings shadowed by `(record ...)` pattern fields (puns, required, and optional).
+// local
+[[nodiscard]] AlMap xar_t18_clear_rec_binders(auto fs, AlMap index) {
+  if (!al_is_pair(fs)) {
+    return index;
+  } else {
+    const auto f = al_head(fs);
+    return xar_t18_clear_rec_binders(
+      al_tail(fs),
+      [&]() -> AlVal {
+        if (al_eq(f, al_sym("&open"))) {
+          return index;
+        } else if (al_is_sym(f) &&
+          (al_len(al_str(f)) > int64_t{1}) &&
+          al_string_eq_at(al_str(f), int64_t{0}, ":")) {
+          return xar_t18_clear_pat_binders(
+            al_sym(al_sub(al_str(f), int64_t{1}, al_len(al_str(f)))),
+            index
+          );
+        } else if (al_is_pair(f)) {
+          const auto n = xar_proper_list_len(f);
+          const auto k = al_head(f);
+          const auto ks = al_if(al_is_sym(k), [&]() { return al_str(k); }, [&]() { return ""; });
+          const auto opt = (al_is_pair(al_tail(f)) && al_eq(al_head(al_tail(f)), al_sym(":opt")));
+          if ((n == int64_t{1}) && (al_len(ks) > int64_t{1}) && al_string_eq_at(ks, int64_t{0}, ":")) {
+            return xar_t18_clear_pat_binders(al_sym(al_sub(ks, int64_t{1}, al_len(ks))), index);
+          } else if (al_truthy(opt) && al_is_pair(al_tail(al_tail(f)))) {
+            return xar_t18_clear_pat_binders(al_nth(int64_t{2}, f), index);
+          } else if ((!al_truthy(opt)) && al_is_pair(al_tail(f))) {
+            return xar_t18_clear_pat_binders(al_head(al_tail(f)), index);
+          } else {
+            return index;
+          }
+        } else {
+          return index;
+        }
+      }()
+    );
+  }
+}
+
+/// Clear outer value-type bindings shadowed by any variable binder introduced in match pattern `pat`.
+// local
+[[nodiscard]] AlMap xar_t18_clear_pat_binders(auto pat, AlMap index) {
+  if (al_is_null(pat) || al_eq(pat, true) || al_is_int(pat) || al_is_f64(pat) || al_is_str(pat)) {
+    return index;
+  } else if (al_is_sym(pat)) {
+    const auto s = al_str(pat);
+    if (al_equal(s, "_") ||
+      al_equal(s, "else") ||
+      al_equal(s, "nil") ||
+      al_equal(s, "t") ||
+      al_equal(s, "&rest") ||
+      al_equal(s, "&open") ||
+      al_string_eq_at(s, int64_t{0}, ":")) {
+      return index;
+    } else {
+      return al_put(index, al_cat("value:", s), nullptr);
+    }
+  } else if (!al_is_pair(pat)) {
+    return index;
+  } else if (al_is_sym(al_head(pat))) {
+    const auto h = al_head(pat);
+    if (al_eq(h, al_sym("quote")) || al_eq(h, al_sym("quasiquote"))) {
+      return index;
+    } else if (al_eq(h, al_sym(":"))) {
+      if (al_is_pair(al_tail(pat))) {
+        return xar_t18_clear_pat_binders(al_head(al_tail(pat)), index);
+      } else {
+        return index;
+      }
+    } else if (al_eq(h, al_sym("record"))) {
+      return xar_t18_clear_rec_binders(al_tail(pat), index);
+    } else {
+      return xar_t18_clear_pat_list(al_tail(pat), index);
+    }
+  } else {
+    return xar_t18_clear_pat_list(pat, index);
+  }
+}
+
+/// Walk match/case/recv-match clauses; clear pattern binders before guard/body except for datum `case`.
+// local
+[[nodiscard]] AlVal xar_t18_walk_clauses(auto cs, AlMap index, AlMap used, std::string lang, bool bind_p) {
   if (!al_is_pair(cs)) {
     return cs;
   } else {
-    return al_cons(al_if(al_is_pair(al_head(cs)), [&]() { return al_cons(al_head(al_head(cs)), xar_t18_walk_list(al_tail(al_head(cs)), index, used, lang)); }, [&]() { return al_head(cs); }), xar_t18_walk_clauses(al_tail(cs), index, used, lang));
+    const auto c = al_head(cs);
+    return al_cons([&]() -> AlVal {
+      if (al_is_pair(c)) {
+        const auto inner = al_if(bind_p, [&]() { return xar_t18_clear_pat_binders(al_head(c), index); }, [&]() { return index; });
+        return al_cons(al_head(c), xar_t18_walk_list(al_tail(c), inner, used, lang));
+      } else {
+        return c;
+      }
+    }(), xar_t18_walk_clauses(al_tail(cs), index, used, lang, bind_p));
   }
 }
 
@@ -2153,12 +2268,18 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
       (void)(xar_t18_check_thread(al_tail(al_tail(e))));
       return xar_t18_walk_list(e, index, used, lang);
     } else if (al_eq(h, al_sym("recv-match"))) {
-      return al_cons(h, xar_t18_walk_clauses(al_tail(e), index, used, lang));
-    } else if (al_eq(h, al_sym("match")) || al_eq(h, al_sym("case"))) {
+      return al_cons(h, xar_t18_walk_clauses(al_tail(e), index, used, lang, true));
+    } else if (al_eq(h, al_sym("match"))) {
       return xar_t18_list2(
         h,
         xar_t18_walk(al_head(al_tail(e)), index, used, lang),
-        xar_t18_walk_clauses(al_tail(al_tail(e)), index, used, lang)
+        xar_t18_walk_clauses(al_tail(al_tail(e)), index, used, lang, true)
+      );
+    } else if (al_eq(h, al_sym("case"))) {
+      return xar_t18_list2(
+        h,
+        xar_t18_walk(al_head(al_tail(e)), index, used, lang),
+        xar_t18_walk_clauses(al_tail(al_tail(e)), index, used, lang, false)
       );
     } else if (al_eq(h, al_sym("module"))) {
       const auto inside = xar_t18_aliases(al_tail(al_tail(e)), index);
@@ -2167,6 +2288,26 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
         al_head(al_tail(e)),
         xar_t18_walk_list(al_tail(al_tail(e)), inside, used, lang)
       );
+    } else if (al_eq(h, al_sym("impl"))) {
+      if (al_truthy(xar_t15_param_impl_p(e))) {
+        const auto scoped = xar_t18_clear_tparams(xar_impl_cons(e), index);
+        return xar_t18_list3(
+          h,
+          al_head(al_tail(e)),
+          al_nth(int64_t{2}, e),
+          xar_t18_walk_list(al_tail(al_tail(al_tail(e))), scoped, used, lang)
+        );
+      } else {
+        return xar_t18_list2(
+          h,
+          al_head(al_tail(e)),
+          xar_t18_walk_list(al_tail(al_tail(e)), index, used, lang)
+        );
+      }
+    } else if (al_eq(h, al_sym("trait"))) {
+      const auto hdr = al_head(al_tail(e));
+      const auto scoped = al_if(al_is_pair(hdr), [&]() { return xar_t18_clear_tparams(al_tail(hdr), index); }, [&]() { return index; });
+      return xar_t18_list2(h, hdr, xar_t18_walk_list(al_tail(al_tail(e)), scoped, used, lang));
     } else if (al_eq(h, al_sym("type")) ||
       al_eq(h, al_sym("struct")) ||
       al_eq(h, al_sym("defstruct")) ||

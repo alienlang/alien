@@ -25,9 +25,10 @@ Each language subdirectory mirrors the modular source layout (`src/` excluding a
 `make all` automatically re-renders any changed `.aln` source files via `./tools/scripts/render-src.aln` (pass `NO_RENDER=1` to skip). You can also invoke it directly:
 
 ```bash
-make render-src                              # incremental update (changed files only, -j 4)
+make render-src                                    # incremental update (changed files only, -j 4)
+RENDER_LANGS="py go" make render-src               # render selected languages via $RENDER_LANGS
 ./tools/scripts/render-src.aln --force -j 8        # force full regeneration
-./tools/scripts/render-src.aln --langs "py go"     # render selected languages only
+./tools/scripts/render-src.aln --langs "py go"     # render selected languages directly
 ```
 
 See [CLI & Tooling: Human Code-Review Rendering](../cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) for details.
