@@ -175,6 +175,8 @@
       (ck "mode_psk open" pt pt-psk)
       (ckb "mode_psk reject wrong psk" (str-err? (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) (flip psk 0 0) psk-id)))
       (ckb "mode_psk reject empty psk" (str-err? (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) "" psk-id)))
+      (ckb "mode_psk reject short (<32B) psk" (match (hpke/hpke-setup-psk-s s (hpke/hpkekp-pk kpr) info (sub psk 0 31) psk-id ikm-e) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "mode_auth_psk reject short (<32B) psk" (match (hpke/hpke-setup-auth-psk-s s (hpke/hpkekp-pk kpr) info "short" psk-id (hpke/hpkekp-sk kps) ikm-e) ((res/Ok _v) nil) ((res/Err _e) t)))
       (ck "mode_auth pkS" "06a0dd46aa0b78166e1141a7164a9312c13917acf225ac061a0c48461eeef820" (he (hpke/hpkekp-pk kps)))
       (ck "mode_auth ct0" "ceab9be69e889374decff0916c7fed3cea5b26592f583a08086c11d1b6e08fe1417a0e52ea26ad27f9527e58ed" (he (hpke/hpkeseal-ct so-auth)))
       (ck "mode_auth open" pt pt-auth)
@@ -205,6 +207,8 @@
          (exp-r (ok-ctx "exp setupR" (hpke/hpke-setup-base-r s-exp (hpke/hpkesetup-enc exp-setup) (hpke/hpkekp-sk kpr) "exp-only"))))
     (->> tl
       (ckb "seq advances to 2" (fx= (hpke/hpkectx-seq (car s1)) 2))
+      (ckb "max-seq may only be tightened" (match (hpke/hpke-ctx-with-max-seq cs0 3) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "max-seq allows further tightening" (match (hpke/hpke-ctx-with-max-seq cs0 1) ((res/Ok _v) t) ((res/Err _e) nil)))
       (ckb "sender fail-closed on seq overflow" (match s2-res ((res/Ok _v) nil) ((res/Err _e) t)))
       (ckb "receiver rejects out-of-order" (match bad-order ((res/Ok _v) nil) ((res/Err _e) t)))
       (ck "receiver recovers seq 0" "m0" (cdr r0))

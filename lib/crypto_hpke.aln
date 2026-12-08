@@ -563,6 +563,8 @@
     (cond
       ((not (and (fx= (len key) 16) (fx= (len nonce) 12)))
        (res/Err "aes128-gcm: requires 16-byte key and 12-byte nonce"))
+      ((fx> (len pt) 67108848)
+       (res/Err "aes128-gcm: plaintext exceeds 64 MiB runtime output cap"))
       ((fx> (len pt) (aes-gcm-max-pt-len))
        (res/Err "aes128-gcm: plaintext exceeds SP 800-38D limit"))
       (t
@@ -599,6 +601,8 @@
     (cond
       ((not (and (fx= (len key) 32) (fx= (len nonce) 12)))
        (res/Err "aes256-gcm: requires 32-byte key and 12-byte nonce"))
+      ((fx> (len pt) 67108848)
+       (res/Err "aes256-gcm: plaintext exceeds 64 MiB runtime output cap"))
       ((fx> (len pt) (aes-gcm-max-pt-len))
        (res/Err "aes256-gcm: plaintext exceeds SP 800-38D limit"))
       (t
@@ -836,7 +840,7 @@
         ((fx= aead 65535) 0)
         (t -1))))
 
-  ;; RFC 9180 Section 5.1 VerifyPSKInputs(mode, psk, psk_id).
+  ;; RFC 9180 Section 5.1 / 9.5 VerifyPSKInputs(mode, psk, psk_id): requires >= 32-byte PSK in PSK modes.
   (def- verify-psk-inputs ((mode i64) (psk str) (psk-id str)) -> (res/Result bool str)
     (let ((got-psk (fx> (len psk) 0))
           (got-id (fx> (len psk-id) 0))
@@ -845,6 +849,7 @@
         ((not (equal got-psk got-id)) (res/Err "hpke: psk and psk_id must both be empty or both non-empty"))
         ((and (not needs-psk) got-psk) (res/Err "hpke: psk supplied for non-PSK mode"))
         ((and needs-psk (not got-psk)) (res/Err "hpke: PSK mode requires non-empty psk and psk_id"))
+        ((and needs-psk (fx< (len psk) 32)) (res/Err "hpke: PSK must be at least 32 bytes (RFC 9180 Section 9.5)"))
         (t (res/Ok t)))))
 
   ;; RFC 9180 Section 5.1 KeySchedule(role, mode, suite, shared_secret, info, psk, psk_id).
@@ -898,11 +903,15 @@
 
   ;; Return a copy of ctx with a tighter exclusive max-seq ceiling (0 <= limit <= 2^59 - 1).
   (def hpke-ctx-with-max-seq ((ctx HpkeContext) (limit i64)) -> (res/Result HpkeContext str)
-    (if (or (fx< limit 0) (fx> limit (default-max-seq)))
-      (res/Err "hpke: max-seq limit out of range")
-      (res/Ok (make-hpkecontext (hpkecontext-role ctx) (hpkecontext-suite ctx) (hpkecontext-key ctx)
-                                (hpkecontext-base-nonce ctx) (hpkecontext-seq ctx) limit
-                                (hpkecontext-exporter-secret ctx)))))
+    (cond
+      ((or (fx< limit 0) (fx> limit (default-max-seq)))
+       (res/Err "hpke: max-seq limit out of range"))
+      ((fx> limit (hpkecontext-max-seq ctx))
+       (res/Err "hpke: max-seq may only be tightened"))
+      (t
+       (res/Ok (make-hpkecontext (hpkecontext-role ctx) (hpkecontext-suite ctx) (hpkecontext-key ctx)
+                                 (hpkecontext-base-nonce ctx) (hpkecontext-seq ctx) limit
+                                 (hpkecontext-exporter-secret ctx))))))
 
   ;; RFC 9180 Section 5.2 ContextS.Seal(aad, pt): fails closed if seq >= max-seq, returns (next-ctx . ct).
   ;; Callers MUST use the returned next-ctx for subsequent messages and MUST NOT reuse ctx (nonce reuse).
