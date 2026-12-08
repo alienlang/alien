@@ -1,17 +1,21 @@
 ;;; lib/browser/decode.aln -- Pure isolated media & font decode domain for AlienBrowser.
 ;;; Decodes PNG, JPEG, GIF, lossless WebP, BMP, and sanitized inline SVG into verified
-;;; compositor BitmapAssets, and parses TrueType (.ttf) fonts under strict BrowserLimits.
+;;; compositor BitmapAssets, parses TrueType (.ttf) fonts, and decodes bounded HTTP Content-Encoding
+;;; bodies (identity, gzip, deflate, RFC 8878 zstd, RFC 7932 Brotli) under strict BrowserLimits.
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §4.4.
 
 (module browser.decode
   (export decode-sniff-image-format
           decode-image-bytes
           decode-font-bytes
-          decode-content-encoding)
+          decode-content-encoding
+          decode-brotli-bytes)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import deflate :as z)
   (import zstd :as zs)
+  (import brotli :as br)
   (import image :as img)
   (import image_codec :as ic)
   (import png :as png)
@@ -145,7 +149,45 @@
       (trim-enc-hi s lo (fx- hi 1))
       hi))
 
-  ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), and RFC 8878 zstd.
+  ;; Brotli sliding-window ceiling (4 MiB): streams declaring a larger WBITS window fail closed.
+  (def- BROTLI-MAX-WINDOW () -> i64 4194304)
+
+  ;; Map every BrotliOutcome variant to a fail-closed Result, re-checking output & ratio caps via Lean-verified `sec-brotli-budget-ok`.
+  (def- brotli-outcome-result ((o br/BrotliOutcome) (raw-len i64) (max-out i64)) -> (res/Result str str)
+    (match o
+      ((br/BrotliOk out)
+       (let* ((rl (cond ((fx< raw-len 0) 0) ((fx> raw-len 100000000) 100000000) (t raw-len)))
+              (ol (len out))
+              (mo (cond ((fx< max-out 0) 0) ((fx> max-out 67108864) 67108864) (t max-out))))
+         (if (or (fx> ol max-out) (not (fx= (vs/sec-brotli-budget-ok rl (if (fx> ol 100000000) 100000000 ol) mo 22) 1)))
+           (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget")
+           (res/Ok out))))
+      ((br/BrotliOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))
+      ((br/BrotliWindowLimit) (res/Err "ERR_DECOMPRESS_BOMB: br window limit"))
+      ((br/BrotliWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: br work budget"))
+      ((br/BrotliUnsupported why) (res/Err (cat "ERR_BROTLI: unsupported stream feature " why)))
+      ((br/BrotliCorrupt why) (res/Err (cat "ERR_BROTLI: corrupt stream " why)))
+      ((br/BrotliTrailing) (res/Err "ERR_BROTLI: trailing bytes after final meta-block"))))
+
+  ;; Pre-decompression Brotli output ceiling matching Lean-verified `sec-brotli-budget-ok`:
+  ;; min(max-out, 64 MiB, max(256 KiB, 20 * raw-len)) so a bomb never allocates beyond its ratio budget.
+  (def- brotli-pre-cap ((raw-len i64) (max-out i64)) -> i64
+    (let* ((mo (if (fx> max-out 67108864) 67108864 max-out))
+           (r20 (if (fx> raw-len 3355443) 67108864 (fx* raw-len 20)))
+           (rcap (if (fx> r20 262144) r20 262144)))
+      (if (fx< mo rcap) mo rcap)))
+
+  ;; Decode one RFC 7932 Brotli body with at most `max-out` output bytes (ratio-capped pre-decode) and 4 MiB window cap.
+  ;; Fails closed with ERR_BROTLI on dictionary self-check failure, corrupt, unsupported, or trailing input.
+  (def decode-brotli-bytes ((raw str) (max-out i64)) -> (res/Result str str)
+    (if (fx< max-out 0)
+      (res/Err "ERR_BROTLI: negative output budget")
+      (let ((eff (brotli-pre-cap (len raw) max-out)))
+        (match (br/brotli-dict-load)
+          ((res/Err e) (res/Err (cat "ERR_BROTLI: static dictionary self-check failed " e)))
+          ((res/Ok d) (brotli-outcome-result (br/brotli-decompress-limits d raw eff (BROTLI-MAX-WINDOW)) (len raw) eff))))))
+
+  ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), RFC 8878 zstd, and RFC 7932 br.
   ;; Enforces input cap, overflow-safe inflation ratio cap (`max_decompress_ratio`), output byte ceiling, and
   ;; zstd window/sequence work budgets (fail-closed against decompression bombs and stacked/unknown encodings).
   (def decode-content-encoding ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
@@ -182,4 +224,5 @@
                ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " e)))
                ((res/Ok out)
                 (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget") (res/Ok out)))))
+            ((equal enc "br") (decode-brotli-bytes raw-body eff-max))
             (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc)))))))))
