@@ -311,6 +311,31 @@
        42"
       "Type error: pack-dyn needs a statically known receiver type for trait source; annotate the operand"
       (xae-make-env))
+    ;; Builtin-call and quoted-literal operands resolve the receiver the compiler's `xa-tr-builtin-ty` gives them
+    ;; (a macro template typically splices `(+ ,e 1)`), and a mixed `+` still fails closed in both engines.
+    (xae-assert-run "t18b-pack-dyn-builtin-operand-receivers"
+      "(trait (Get a) (get-v ((x a)) -> str))
+       (impl (Get i64) (def get-v ((x i64)) -> str (cat \"i\" (str x))))
+       (impl (Get bool) (def get-v ((x bool)) -> str (if x \"T\" \"F\")))
+       (impl (Get str) (def get-v ((x str)) -> str (cat \"s\" x)))
+       (impl (Get f64) (def get-v ((x f64)) -> str \"f\"))
+       (impl ((a Get)) (Get (list a)) (def get-v ((x (list a))) -> str (cat \"L\" (str (len x)))))
+       (def use ((d (dyn Get))) -> str (get-v d))
+       (defmacro pk1 (e) `(pack-dyn Get (+ ,e 1)))
+       (def f ((n i64) (g f64)) -> (list str)
+         (list (use (pk1 n)) (use (pack-dyn Get (< n 2))) (use (pack-dyn Get (format-sexp n)))
+               (use (pack-dyn Get (- g 1.0))) (use (pack-dyn Get 2.5)) (use (pack-dyn Get (list n n)))
+               (use (pack-dyn Get '7)) (use (pack-dyn Get (fx/ n 2)))))
+       (f 5 3.0)"
+      (list "i6" "F" "s5" "f" "f" "L2" "i7" "i2")
+      (xae-make-env))
+    (xae-assert-err-msg "t18b-pack-dyn-mixed-arith-operand"
+      "(trait (Get a) (get-v ((x a)) -> i64))
+       (impl (Get i64) (def get-v ((x i64)) -> i64 x))
+       (def f ((n i64) (g f64)) (pack-dyn Get (+ n g)))
+       42"
+      "Type error: pack-dyn needs a statically known receiver type for trait get; annotate the operand"
+      (xae-make-env))
     (xae-assert-err-msg "t18b-pack-dyn-covariant-mismatch-dead-def"
       "(trait (Source s !e) (rk ((x s)) -> i64 !e))
        (struct Disk (v i64))
