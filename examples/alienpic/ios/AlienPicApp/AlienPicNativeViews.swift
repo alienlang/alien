@@ -92,13 +92,32 @@ struct AlienPicWorldCardView: View {
     }
 }
 
-/// Registers AlienPic's SwiftUI native view and standard native effects on an AMUIKitViewController.
+/// Compact status strip & hydration emitter for AlienPic's touch.bridge.db.v1 bridge.
+struct AlienPicDbBridgeView: View {
+    @ObservedObject var box: AMSwiftUIConfigBox
+    var body: some View {
+        let tx = (try? JSONSerialization.jsonObject(with: Data(box.config.utf8)) as? [String: String])?["tx"] ?? "0"
+        HStack {
+            Text("AlienDB · tx #\(tx) · touch.bridge.db.v1")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.teal)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
+/// Registers AlienPic's SwiftUI native views and standard/DB native effects on an AMUIKitViewController.
 @objc(AlienPicNativeBridge)
 public final class AlienPicNativeBridge: NSObject {
     @objc public static func register(on hostController: AMUIKitViewController) {
         hostController.registerStandardNativeEffects()
         AMSwiftUIBridge.register(on: hostController, kind: "alienpic.world_card") { box in
             AlienPicWorldCardView(box: box)
+        }
+        AMSwiftUIBridge.register(on: hostController, kind: "alienpic.db_bridge") { box in
+            AlienPicDbBridgeView(box: box)
         }
     }
 }
