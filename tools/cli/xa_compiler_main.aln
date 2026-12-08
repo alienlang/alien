@@ -91,6 +91,7 @@
         (cons "xa-peephole-o2" 1)
         (cons "xa-peep-op-modifies-reg-p" 2)
         (cons "xa-air-verify-mod-opts" 2)
+        (cons "xa-be-x64-final-ir-err" 3)
         (cons "xa-nte-valid-meta-p" 1)))
 
 ;; Find the entry named `name`, or nil when `--call` names a function outside the table.
@@ -337,6 +338,7 @@
     ((equal name "xa-peephole-o2") (xa-peephole-o2 (nth 0 xs)))
     ((equal name "xa-peep-op-modifies-reg-p") (xa-peep-op-modifies-reg-p (nth 0 xs) (nth 1 xs)))
     ((equal name "xa-air-verify-mod-opts") (xa-air-verify-mod-opts (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-be-x64-final-ir-err") (xa-be-x64-final-ir-err (nth 0 xs) (nth 1 xs) (nth 2 xs)))
     ((equal name "xa-nte-valid-meta-p") (xa-nte-valid-meta-p (nth 0 xs)))
     (t (error (cat "alien-compiler: no dispatch for " name)))))
 
