@@ -177,15 +177,12 @@ pub fn xar_cpp_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block:
         } else if ((cc == 63) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 63)) {
             xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("? ", xar_cge_flush(s, seg, i, acc)))
         } else if (al_truthy(&(is_block)) &&
-            (cc == 42) &&
             (al_wrap((i + 1)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 47)) {
-            xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", xar_cge_flush(s, seg, i, acc)))
-        } else if (al_truthy(&(is_block)) &&
-            (cc == 47) &&
-            (al_wrap((i + 1)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 42)) {
-            xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("/ *", xar_cge_flush(s, seg, i, acc)))
+            al_truthy(&({
+                let d = al_at(s, al_wrap((i + 1)));
+                (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+            }))) {
+            xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
         } else if ((cc == 226) &&
             (al_wrap((i + 2)) < n) &&
             (al_at(s, al_wrap((i + 1))) == 128) &&

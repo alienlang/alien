@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 93 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2365,6 +2365,12 @@ fn xav_zero_guard_shape(imap: XaiInstVec, s: i64, i0: i64) -> (i64, String, bool
         al_truthy(&(xav_i32_ok_p(nth(2, ins1)))) &&
         ((nth(2, ins1) & 7) == 0)) {
         (nth(1, ins1), cc0, true)
+    } else if ((op1 == 31) &&
+        numberp(nth(1, ins1)) &&
+        numberp(nth(2, ins1)) &&
+        (!(f64p(nth(2, ins1)))) &&
+        al_truthy(&(xav_i32_ok_p(nth(2, ins1))))) {
+        (nth(1, ins1), cc0, None)
     } else if ((op1 == 141) && numberp(nth(1, ins1)) && (al_wrap((i0 - 2)) >= s)) {
         let ins2 = al_at(imap, al_wrap((i0 - 2)));
         let r = nth(1, ins1);
@@ -2411,6 +2417,43 @@ pub fn xav_zero_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, 
                 let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
                 let v1 = al_map_get_or(vids, r, r);
                 (z_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
+            }
+        }
+    }
+}
+
+/// Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+/// comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+pub fn xav_nonnil_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> (i64, i64) {
+    let i0 = al_wrap((e - 1));
+    if ((i0 < al_wrap((s + 1))) || (!((head(al_at(imap, i0)) == 5) || (head(al_at(imap, i0)) == 6)))) {
+        (-1, -1)
+    } else {
+        let ins0 = al_at(imap, i0);
+        let ins1 = al_at(imap, al_wrap((i0 - 1)));
+        let cc = nth(1, ins0);
+        let tgt = nth(2, ins0);
+        let r = if ((head(ins1) == 10) &&
+                numberp(nth(1, ins1)) &&
+                numberp(nth(2, ins1)) &&
+                (!(f64p(nth(2, ins1)))) &&
+                al_truthy(&(xav_i32_ok_p(nth(2, ins1))))) {
+            nth(1, ins1)
+        } else {
+            -1
+        };
+        if ((r < 0) || (r >= 16)) {
+            (-1, -1)
+        } else {
+            let imm = nth(2, ins1);
+            let tk = xav_lbl_key(tgt);
+            let t_blk = (if (l2b.contains_key(tk) && (!(l2b.get(tk) == fall_blk))) { l2b.get(tk) } else { -1 });
+            let f_blk = (if (al_truthy(&(xav_trap_label_p(tgt))) || (t_blk >= 0)) { fall_blk } else { -1 });
+            let nn_blk = (if (cc == "e") { (if (imm == 7) { f_blk } else { t_blk }) } else { (if (cc == "ne") { (if (imm == 7) { t_blk } else { f_blk }) } else { (if (cc == "l") { (if (imm > 7) { f_blk } else { t_blk }) } else { (if (cc == "le") { (if (imm >= 7) { f_blk } else { t_blk }) } else { (if (cc == "g") { (if (imm >= 7) { t_blk } else { f_blk }) } else { (if (cc == "ge") { (if (imm > 7) { t_blk } else { f_blk }) } else { -1 }) }) }) }) }) });
+            if (nn_blk < 0) {
+                (-1, -1)
+            } else {
+                (nn_blk, r)
             }
         }
     }

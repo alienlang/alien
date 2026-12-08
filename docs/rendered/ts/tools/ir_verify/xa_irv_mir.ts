@@ -3932,12 +3932,16 @@ function xavAmirUpdateVkindB(ins: readonly unknown[], prevIns: unknown, prevVk: 
       const be = xavFpBaseEa(base, rsp, framed, fpm);
       if ((al_truthy(framed) && numberp(be))) {
         const roff = al_wrap((al_wrap((be + off)) + 8n));
-        const r1 = xavAmirTaintStoreRange(roff, al_wrap((roff + width)), rslots);
-        return [vk, (
-          (!al_truthy(xavCdK57P(cd)))
-            ? r1
-            : xavAmirAdrStoreRange(xavAlignDown8(roff), al_wrap((roff + width)), r1)
-        ), nfx];
+        if (((op === 96n) && ((roff & 7n) === 0n) && (roff <= -16n))) {
+          return [vk, xavRsPut(rslots, roff, (al_truthy(xavCdK57P(cd)) ? sym("adr") : true)), nfx];
+        } else {
+          const r1 = xavAmirTaintStoreRange(roff, al_wrap((roff + width)), rslots);
+          return [vk, (
+            (!al_truthy(xavCdK57P(cd)))
+              ? r1
+              : xavAmirAdrStoreRange(xavAlignDown8(roff), al_wrap((roff + width)), r1)
+          ), nfx];
+        }
       } else {
         return [vk, rslots, nfx];
       }

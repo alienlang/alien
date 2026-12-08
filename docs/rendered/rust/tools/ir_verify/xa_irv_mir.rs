@@ -3470,12 +3470,16 @@ fn xav_amir_update_vkind_b(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux:
             let be = xav_fp_base_ea(base, rsp, framed, fpm);
             if (al_truthy(&(framed)) && numberp(be)) {
                 let roff = al_wrap((al_wrap((be + off)) + 8));
-                let r1 = xav_amir_taint_store_range(roff, al_wrap((roff + width)), rslots);
-                (vk, if (!al_truthy(&(xav_cd_k57_p(cd)))) {
-                    r1
+                if ((op == 96) && ((roff & 7) == 0) && (roff <= -16)) {
+                    (vk, xav_rs_put(rslots, roff, (if al_truthy(&(xav_cd_k57_p(cd))) { sym("adr") } else { true })), nfx)
                 } else {
-                    xav_amir_adr_store_range(xav_align_down_8(roff), al_wrap((roff + width)), r1)
-                }, nfx)
+                    let r1 = xav_amir_taint_store_range(roff, al_wrap((roff + width)), rslots);
+                    (vk, if (!al_truthy(&(xav_cd_k57_p(cd)))) {
+                        r1
+                    } else {
+                        xav_amir_adr_store_range(xav_align_down_8(roff), al_wrap((roff + width)), r1)
+                    }, nfx)
+                }
             } else {
                 (vk, rslots, nfx)
             }

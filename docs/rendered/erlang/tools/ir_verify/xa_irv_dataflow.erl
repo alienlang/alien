@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 92 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 93 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_eqi_sim_loop/7, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6]).
+-export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_eqi_sim_loop/7, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5]).
 
 %% Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
 %% unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
@@ -2373,21 +2373,28 @@ xav_zero_guard_shape(Imap, S, I0) ->
             al_truthy(xav_i32_ok_p(al_nth(2, Ins1))) andalso
             ((al_nth(2, Ins1) band 7) =:= 0)) of
             true -> {values, al_nth(1, Ins1), Cc0, true};
-            false -> case ((Op1 =:= 141) andalso is_number(al_nth(1, Ins1)) andalso (al_wrap((I0 - 2)) >= S)) of
-                true -> Ins2 = al_at(Imap, al_wrap((I0 - 2))),
-                R = al_nth(1, Ins1),
-                case (not ((al_car(Ins2) =:= 140) andalso is_list(al_nth(1, Ins2)) andalso (al_nth(2, Ins2) =:= R))) of
-                    true -> {values, -1, "", nil};
-                    false -> case (Cc0 =:= al_nth(1, Ins2)) of
-                        true -> {values, R, "ne", nil};
-                        false -> case (((Cc0 =:= "e") andalso (al_nth(1, Ins2) =:= "ne")) orelse
-                            ((Cc0 =:= "ne") andalso (al_nth(1, Ins2) =:= "e"))) of
-                            true -> {values, R, "e", nil};
-                            false -> {values, -1, "", nil}
+            false -> case ((Op1 =:= 31) andalso
+                is_number(al_nth(1, Ins1)) andalso
+                is_number(al_nth(2, Ins1)) andalso
+                (not is_float(al_nth(2, Ins1))) andalso
+                al_truthy(xav_i32_ok_p(al_nth(2, Ins1)))) of
+                true -> {values, al_nth(1, Ins1), Cc0, nil};
+                false -> case ((Op1 =:= 141) andalso is_number(al_nth(1, Ins1)) andalso (al_wrap((I0 - 2)) >= S)) of
+                    true -> Ins2 = al_at(Imap, al_wrap((I0 - 2))),
+                    R = al_nth(1, Ins1),
+                    case (not ((al_car(Ins2) =:= 140) andalso is_list(al_nth(1, Ins2)) andalso (al_nth(2, Ins2) =:= R))) of
+                        true -> {values, -1, "", nil};
+                        false -> case (Cc0 =:= al_nth(1, Ins2)) of
+                            true -> {values, R, "ne", nil};
+                            false -> case (((Cc0 =:= "e") andalso (al_nth(1, Ins2) =:= "ne")) orelse
+                                ((Cc0 =:= "ne") andalso (al_nth(1, Ins2) =:= "e"))) of
+                                true -> {values, R, "e", nil};
+                                false -> {values, -1, "", nil}
+                            end
                         end
-                    end
-                end;
-                false -> {values, -1, "", nil}
+                    end;
+                    false -> {values, -1, "", nil}
+                end
             end
         end
     end.
@@ -2432,6 +2439,84 @@ xav_zero_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
                             V1 = al_map_get_or(Vids, R, R),
                             {values, ZBlk, xav_vid_match_mask_loop(Vids, V1, V1, 0, 0)}
                         end
+                    end
+            end
+    end.
+
+%% Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+%% comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+% -spec xav_nonnil_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer()) -> {integer(), integer()}.
+xav_nonnil_guard_edge(Imap, S, E, L2b, FallBlk) ->
+    I0 = al_wrap((E - 1)),
+    case ((I0 < al_wrap((S + 1))) orelse
+        (not ((al_car(al_at(Imap, I0)) =:= 5) orelse (al_car(al_at(Imap, I0)) =:= 6)))) of
+        true -> {values, -1, -1};
+        false ->
+            Ins0 = al_at(Imap, I0),
+            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+            Cc = al_nth(1, Ins0),
+            Tgt = al_nth(2, Ins0),
+            R = case ((al_car(Ins1) =:= 10) andalso
+                is_number(al_nth(1, Ins1)) andalso
+                is_number(al_nth(2, Ins1)) andalso
+                (not is_float(al_nth(2, Ins1))) andalso
+                al_truthy(xav_i32_ok_p(al_nth(2, Ins1)))) of
+                true -> al_nth(1, Ins1);
+                false -> -1
+            end,
+            case ((R < 0) orelse (R >= 16)) of
+                true -> {values, -1, -1};
+                false ->
+                    Imm = al_nth(2, Ins1),
+                    Tk = xav_lbl_key(Tgt),
+                    TBlk = case (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk))) of
+                        true -> maps:get(Tk, L2b, nil);
+                        false -> -1
+                    end,
+                    FBlk = case (al_truthy(xav_trap_label_p(Tgt)) orelse (TBlk >= 0)) of
+                        true -> FallBlk;
+                        false -> -1
+                    end,
+                    NnBlk = case (Cc =:= "e") of
+                        true -> case (Imm =:= 7) of
+                            true -> FBlk;
+                            false -> TBlk
+                        end;
+                        false -> case (Cc =:= "ne") of
+                            true -> case (Imm =:= 7) of
+                                true -> TBlk;
+                                false -> FBlk
+                            end;
+                            false -> case (Cc =:= "l") of
+                                true -> case (Imm > 7) of
+                                    true -> FBlk;
+                                    false -> TBlk
+                                end;
+                                false -> case (Cc =:= "le") of
+                                    true -> case (Imm >= 7) of
+                                        true -> FBlk;
+                                        false -> TBlk
+                                    end;
+                                    false -> case (Cc =:= "g") of
+                                        true -> case (Imm >= 7) of
+                                            true -> TBlk;
+                                            false -> FBlk
+                                        end;
+                                        false -> case (Cc =:= "ge") of
+                                            true -> case (Imm > 7) of
+                                                true -> TBlk;
+                                                false -> FBlk
+                                            end;
+                                            false -> -1
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end,
+                    case (NnBlk < 0) of
+                        true -> {values, -1, -1};
+                        false -> {values, NnBlk, R}
                     end
             end
     end.

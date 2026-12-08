@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 93 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2988,6 +2988,12 @@ function xavZeroGuardShape(imap: XaiInstVec, s: bigint, i0: bigint): [bigint, st
     al_truthy(xavI32OkP(nth(2n, ins1))) &&
     ((nth(2n, ins1) & 7n) === 0n))) {
     return [nth(1n, ins1), cc0, true];
+  } else if (((op1 === 31n) &&
+    numberp(nth(1n, ins1)) &&
+    numberp(nth(2n, ins1)) &&
+    (!(f64p(nth(2n, ins1)))) &&
+    al_truthy(xavI32OkP(nth(2n, ins1))))) {
+    return [nth(1n, ins1), cc0, null];
   } else if (((op1 === 141n) && numberp(nth(1n, ins1)) && (al_wrap((i0 - 2n)) >= s))) {
     const ins2 = al_at(imap, al_wrap((i0 - 2n)));
     const r = nth(1n, ins1);
@@ -3038,6 +3044,46 @@ export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: Xa
         const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 1n)), xavEqToVids(eq0, 0n, new Map()), 16n);
         const v1 = al_map_get_or(vids, r, r);
         return [zBlk, xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n)];
+      }
+    }
+  }
+}
+
+/**
+ * Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+ * comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+ */
+export function xavNonnilGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fallBlk: bigint): [bigint, bigint] {
+  const i0 = al_wrap((e - 1n));
+  if (((i0 < al_wrap((s + 1n))) ||
+    (!((head(al_at(imap, i0)) === 5n) || (head(al_at(imap, i0)) === 6n))))) {
+    return [-1n, -1n];
+  } else {
+    const ins0 = al_at(imap, i0);
+    const ins1 = al_at(imap, al_wrap((i0 - 1n)));
+    const cc = nth(1n, ins0);
+    const tgt = nth(2n, ins0);
+    const r = (
+      ((head(ins1) === 10n) &&
+        numberp(nth(1n, ins1)) &&
+        numberp(nth(2n, ins1)) &&
+        (!(f64p(nth(2n, ins1)))) &&
+        al_truthy(xavI32OkP(nth(2n, ins1))))
+        ? nth(1n, ins1)
+        : -1n
+    );
+    if (((r < 0n) || (r >= 16n))) {
+      return [-1n, -1n];
+    } else {
+      const imm = nth(2n, ins1);
+      const tk = xavLblKey(tgt);
+      const tBlk = ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))) ? (l2b.get(tk) ?? null) : -1n);
+      const fBlk = ((al_truthy(xavTrapLabelP(tgt)) || (tBlk >= 0n)) ? fallBlk : -1n);
+      const nnBlk = (al_equal(cc, "e") ? ((imm === 7n) ? fBlk : tBlk) : (al_equal(cc, "ne") ? ((imm === 7n) ? tBlk : fBlk) : (al_equal(cc, "l") ? ((imm > 7n) ? fBlk : tBlk) : (al_equal(cc, "le") ? ((imm >= 7n) ? fBlk : tBlk) : (al_equal(cc, "g") ? ((imm >= 7n) ? tBlk : fBlk) : (al_equal(cc, "ge") ? ((imm > 7n) ? tBlk : fBlk) : -1n))))));
+      if ((nnBlk < 0n)) {
+        return [-1n, -1n];
+      } else {
+        return [nnBlk, r];
       }
     }
   }

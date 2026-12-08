@@ -2639,6 +2639,7 @@ function xavInstNeedsUbndP(ins: readonly unknown[], op: bigint): boolean {
 // local
 function xavInstNeedsPtr60P(ins: readonly unknown[], op: bigint): boolean {
   switch (op) {
+    case 10n:
     case 17n:
     case 26n:
     case 72n:

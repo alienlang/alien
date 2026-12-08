@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 76 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3313,6 +3313,47 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int
 	}
 }
 
+// Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+// local
+func xavAmirClearNonnilEdges(edges XaiEdgeList, nnBlk int64, r int64, acc XaiEdgeList) XaiEdgeList {
+	if (edges == nil) {
+		return reverse(acc)
+	} else {
+		e := alHead(edges)
+		sb := alHead(e)
+		st := alTail(e)
+		cd := alAt(st, 13)
+		nfx := alAt(st, 9)
+		if ((sb == nnBlk) &&
+			alTruthy(xavCdNp60P(cd)) &&
+			alTruthy(xavNfxP(nfx, r)) &&
+			((xavCdPtr60(cd) & xavBitm(r)) == 0)) {
+			st1 := xavAmirStCfiOf(
+				xavAmirMkSt(
+					alAt(st, 0),
+					alAt(st, 1),
+					alAt(st, 2),
+					alAt(st, 3),
+					alAt(st, 4),
+					alAt(st, 5),
+					alAt(st, 6),
+					alAt(st, 7),
+					alAt(st, 8),
+					xavNfxClr(nfx, r),
+					alAt(st, 10),
+					alAt(st, 11),
+					alAt(st, 12),
+					cd,
+				),
+				st,
+			)
+			return xavAmirClearNonnilEdges(alTail(edges), nnBlk, r, alCons(alCons(sb, st1), acc))
+		} else {
+			return xavAmirClearNonnilEdges(alTail(edges), nnBlk, r, alCons(e, acc))
+		}
+	}
+}
+
 // Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
 // then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
 func xavAmirCemptyBlk(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, st XaiAmirSt) int64 {
@@ -3518,6 +3559,7 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 	}
 }()
 			ubBlk, ubReg, ubLim, ubCopy := func() any { if alTruthy(needUbnd) { return xavUbndBranchEdge(imap, s, e, l2b, nb1) }; return alValues(-1, -1, 0, -1) }()
+			nnBlk, nnReg := xavNonnilGuardEdge(imap, s, e, l2b, nb1)
 			return true, []any{
 				s,
 				e,
@@ -3552,6 +3594,8 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 					}(),
 				),
 				ubCopy,
+				nnBlk,
+				nnReg,
 			}
 		}
 	}
@@ -3633,7 +3677,7 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 				return alValues(nil, errB)
 			} else {
 				nb1 := alWrap((b + 1))
-				fxEdges := xavAmirMakeEdgesFx(
+				fxEdges0 := xavAmirMakeEdgesFx(
 					succs,
 					outSt,
 					nb1,
@@ -3646,6 +3690,7 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 					alAt(desc, 16),
 					nil,
 				)
+				fxEdges := func() any { if (alAt(desc, 19) < 0) { return fxEdges0 }; return xavAmirClearNonnilEdges(fxEdges0, alAt(desc, 19), alAt(desc, 20), nil) }()
 				ubBlk := alAt(desc, 12)
 				ubEdges1 := func() any { if (ubBlk < 0) { return fxEdges }; return xavUbndMarkEdges(fxEdges, ubBlk, alAt(desc, 13), alAt(desc, 14), nil) }()
 				ubEdges0 := func() any { if ((ubBlk < 0) || (alAt(desc, 18) < 0)) { return ubEdges1 }; return xavUbndMarkEdges(ubEdges1, ubBlk, alAt(desc, 18), alAt(desc, 14), nil) }()

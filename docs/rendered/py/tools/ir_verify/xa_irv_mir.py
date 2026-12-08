@@ -3102,12 +3102,15 @@ def xav_amir_update_vkind_b(ins: list[Any], prev_ins, prev_vk: int, prev_aux: in
         be = xav_fp_base_ea(base, rsp, framed, fpm)
         if (al_truthy(framed) and numberp(be)):
             roff = al_wrap((al_wrap((be + off)) + 8))
-            r1 = xav_amir_taint_store_range(roff, al_wrap((roff + width)), rslots)
-            return (vk, (
-                r1
-                if (not al_truthy(xav_cd_k57_p(cd)))
-                else xav_amir_adr_store_range(xav_align_down_8(roff), al_wrap((roff + width)), r1)
-            ), nfx)
+            if (al_num_eq(op, 96) and al_num_eq((roff & 7), 0) and (roff <= -16)):
+                return (vk, xav_rs_put(rslots, roff, (sym("adr") if al_truthy(xav_cd_k57_p(cd)) else True)), nfx)
+            else:
+                r1 = xav_amir_taint_store_range(roff, al_wrap((roff + width)), rslots)
+                return (vk, (
+                    r1
+                    if (not al_truthy(xav_cd_k57_p(cd)))
+                    else xav_amir_adr_store_range(xav_align_down_8(roff), al_wrap((roff + width)), r1)
+                ), nfx)
         else:
             return (vk, rslots, nfx)
     else:

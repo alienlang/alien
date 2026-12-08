@@ -2462,9 +2462,10 @@ fn xav_amir_clob_range_p(rslots: XaiRslotsMap, roff: i64, w: i64) -> bool {
     xav_amir_clob_slots_p(rslots, (roff & -8), al_wrap((roff + w)))
 }
 
-/// While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
-/// reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
-/// or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+/// While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
+/// may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
+/// vector load, wider SIMD, atomic, SIB, `pop` or `rep movs` access, or a load through a frame address of unknown offset,
+/// could rebuild the dead value unmarked.
 pub fn xav_amir_clob_slot_err(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, width: i64, rsp: i64, framed: bool, fpm: XaiFpMap, rslots: XaiRslotsMap) -> String {
     let op = head(ins);
     if (!al_truthy(&(framed))) {
@@ -2499,7 +2500,7 @@ pub fn xav_amir_clob_slot_err(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, w
             let roff = al_wrap((al_wrap((be + disp)) + 8));
             if (!(al_truthy(&(xav_amir_clob_range_p(rslots, roff, width))))) {
                 ""
-            } else if (((op == 2) || (op == 3) || (op == 142)) && (width == 8) && ((roff & 7) == 0)) {
+            } else if (((op == 2) || (op == 3) || (op == 142) || (op == 96)) && (width == 8) && ((roff & 7) == 0)) {
                 ""
             } else {
                 "partial, vector or atomic access to a call-clobbered spill slot"

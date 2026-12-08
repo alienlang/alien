@@ -3382,11 +3382,23 @@ xav_amir_update_vkind_b(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, Has
         case (al_truthy(Framed) andalso is_number(Be_1)) of
             true ->
                 Roff_1 = al_wrap((al_wrap((Be_1 + Off_1)) + 8)),
-                R1 = xav_amir_taint_store_range(Roff_1, al_wrap((Roff_1 + Width)), Rslots),
-                {values, Vk, case (not al_truthy(xav_cd_k57_p(Cd))) of
+                case ((Op =:= 96) andalso ((Roff_1 band 7) =:= 0) andalso (Roff_1 =< -16)) of
+                    true ->
+                        {values, Vk, xav_rs_put(
+    Rslots,
+    Roff_1,
+    case al_truthy(xav_cd_k57_p(Cd)) of
+        true -> adr;
+        false -> true
+    end
+), Nfx};
+                    false ->
+                        R1 = xav_amir_taint_store_range(Roff_1, al_wrap((Roff_1 + Width)), Rslots),
+                        {values, Vk, case (not al_truthy(xav_cd_k57_p(Cd))) of
     true -> R1;
     false -> xav_amir_adr_store_range(xav_align_down_8(Roff_1), al_wrap((Roff_1 + Width)), R1)
-end, Nfx};
+end, Nfx}
+                end;
             false -> {values, Vk, Rslots, Nfx}
         end;
         _ -> xav_update_vkind(

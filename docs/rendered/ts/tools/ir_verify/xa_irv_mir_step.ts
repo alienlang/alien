@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 75 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 76 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2659,6 +2659,47 @@ export function xavAmirMakeEdgesFx(succs: XaiIntList, st: XaiAmirSt, fallBlk: bi
   }
 }
 
+/** Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven. */
+// local
+function xavAmirClearNonnilEdges(edges: XaiEdgeList, nnBlk: bigint, r: bigint, acc: XaiEdgeList): XaiEdgeList {
+  if ((edges === null)) {
+    return reverse(acc);
+  } else {
+    const e = head(edges);
+    const sb = head(e);
+    const st = tail(e);
+    const cd = al_at(st, 13n);
+    const nfx = al_at(st, 9n);
+    if (((sb === nnBlk) &&
+      al_truthy(xavCdNp60P(cd)) &&
+      al_truthy(xavNfxP(nfx, r)) &&
+      ((xavCdPtr60(cd) & xavBitm(r)) === 0n))) {
+      const st1 = xavAmirStCfiOf(
+        xavAmirMkSt(
+          al_at(st, 0n),
+          al_at(st, 1n),
+          al_at(st, 2n),
+          al_at(st, 3n),
+          al_at(st, 4n),
+          al_at(st, 5n),
+          al_at(st, 6n),
+          al_at(st, 7n),
+          al_at(st, 8n),
+          xavNfxClr(nfx, r),
+          al_at(st, 10n),
+          al_at(st, 11n),
+          al_at(st, 12n),
+          cd
+        ),
+        st
+      );
+      return xavAmirClearNonnilEdges(tail(edges), nnBlk, r, cons(cons(sb, st1), acc));
+    } else {
+      return xavAmirClearNonnilEdges(tail(edges), nnBlk, r, cons(e, acc));
+    }
+  }
+}
+
 /**
  * Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
  * then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
@@ -2850,6 +2891,7 @@ function xavAmirBlkDesc(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec
   }
 })();
       const [ubBlk, ubReg, ubLim, ubCopy] = (al_truthy(needUbnd) ? xavUbndBranchEdge(imap, s, e, l2b, nb1) : [-1n, -1n, 0n, -1n]);
+      const [nnBlk, nnReg] = xavNonnilGuardEdge(imap, s, e, l2b, nb1);
       return [true, [
         s,
         e,
@@ -2883,7 +2925,9 @@ function xavAmirBlkDesc(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec
             }
           })()
         ),
-        ubCopy
+        ubCopy,
+        nnBlk,
+        nnReg
       ]];
     }
   }
@@ -2931,7 +2975,12 @@ export function xavAmirWlLoop(wl: XaiIntList, nb: bigint, bmap: XaiBlkVec, imap:
         return [null, errB];
       } else {
         const nb1 = al_wrap((b + 1n));
-        const fxEdges = xavAmirMakeEdgesFx(succs, outSt, nb1, al_at(desc, 7n), al_at(desc, 8n), al_at(desc, 11n), al_at(desc, 9n), al_at(desc, 10n), al_at(desc, 15n), al_at(desc, 16n), null);
+        const fxEdges0 = xavAmirMakeEdgesFx(succs, outSt, nb1, al_at(desc, 7n), al_at(desc, 8n), al_at(desc, 11n), al_at(desc, 9n), al_at(desc, 10n), al_at(desc, 15n), al_at(desc, 16n), null);
+        const fxEdges = (
+          (al_at(desc, 19n) < 0n)
+            ? fxEdges0
+            : xavAmirClearNonnilEdges(fxEdges0, al_at(desc, 19n), al_at(desc, 20n), null)
+        );
         const ubBlk = al_at(desc, 12n);
         const ubEdges1 = (
           (ubBlk < 0n)
