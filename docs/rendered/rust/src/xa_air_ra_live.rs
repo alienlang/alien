@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -2445,6 +2446,18 @@ pub fn xa_air_ra_csp_insts(minsts: Val, i: Val, n: Val, blk_start: Val, acc: Val
         } else {
             cons(al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), acc)
         })
+    }
+}
+
+/// Whether `val` spills may take GC slots: only when the frame is counted anyway, exactly the frame finalizer's test
+/// minus its own GC-slot term. Cold safepoints are left out: a GC-capable one already sets the MIR has-safepoint flag,
+/// and a nogc one keeps the frame uncounted, so a GC-slot spill there would force a counted frame on an `r12`/`r13`
+/// unlocked no-heap-regs function.
+pub fn xa_air_ra_allow_gc_spill_p(mfn: Val, catch_p: Val, sps: Val) -> Val {
+    if (!mfn[4].is_none()) {
+        true
+    } else {
+        al_or((if al_truthy(&(catch_p)) { (!mfn[5].is_none()) } else { None }), || (!sps.is_none()))
     }
 }
 
