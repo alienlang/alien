@@ -4,13 +4,15 @@
 ;;;   1. `alien-compiler --call xa-air-opt-selftest` (the SROA unit fixtures: replaced and kept records, verifier clean).
 ;;;   2. Differential runs of the corpus (local, same-module helper, cross-module constructor + consumer, nested
 ;;;      `seg` of two imported `pt`s, pair, `Option`/`Result`-style ADTs, raw f64 struct, mixed struct, tuple and
-;;;      cross-module `clamp` hot loops, plus records that escape: returned, printed, stored in a vector, passed to an
-;;;      unknown closure, compared by `eq`, updated with `vec-set`, merged at a join, carried as a loop pair, and wrong
-;;;      values passed to inlined public helpers through `xa-try`): x86-64 -O1/-O2 (also under a 64 KiB GC heap),
+;;;      cross-module `clamp` hot loops, two constructor results merged at a join (an acyclic phi group), plus records
+;;;      that escape: returned, printed, stored in a vector, passed to an unknown closure, compared by `eq`, updated with
+;;;      `vec-set`, carried as a loop pair, and wrong values passed to inlined public helpers through `xa-try`): x86-64
+;;;      -O1/-O2 (also under a 64 KiB GC heap),
 ;;;      AArch64 -O1/-O2 under qemu-aarch64 and alien-eval must print the expected values and errors.
 ;;;   3. Heap bytes: each SROA hot loop allocates nothing per iteration at -O2 on x86-64 and AArch64 (the
 ;;;      `ALLOC_BYTES` of `--gc-stats` for 1000 and 101000 iterations agree), while -O1 still allocates.
-;;;   4. `alien --emit-air-l -O2`: the hot loops hold no allocation and no call, escaping functions keep theirs;
+;;;   4. `alien --emit-air-l -O2`: the hot loops and the join merge hold no allocation and no call, escaping functions
+;;;      keep theirs;
 ;;;      `alien-ir-verify` on that dump and on the corpus must pass.
 ;;;   5. wasm32 (`--target wasm32-unknown-unknown --lib`, -O1 and -O2) run under node returns the native checksum.
 ;;;   6. Optional (P9_BENCH=1): wall time, instructions (`perf stat`, when present) and heap bytes of a 50M-iteration
@@ -100,7 +102,7 @@
 (def- hot-names () -> (list str)
   (list "local" "helper" "xmod" "nested" "pair" "opt" "res" "tag" "tup" "clamp"))
 
-;; Escaping records: each keeps its allocation and its exact semantics.
+;; Escaping records (each keeps its allocation and its exact semantics) and a join merge of two records (scalarized).
 (def- esc-src () -> str
   (cat
     "(def- e-ret ((i i64)) -> g/pt (let ((p (mk i 2))) p))\n"
@@ -278,8 +280,11 @@
       (report nil "emit-air-l" (cat (at r 1) (at r 2)))
       (let* ((air (read-file out))
              (bad (bad-ir-hots air (hot-names) nil))
-             (lost (lost-esc air (list "e-ret" "e-call" "e-eq" "e-mut" "e-merge" "e-acc" "e-cdr-chain") nil)))
-        (fx+ (fx+ (fx+ (report (null bad) "ir: -O2 hot loops hold no allocation and no call" (format-sexp bad))
+             (lost (lost-esc air (list "e-ret" "e-call" "e-eq" "e-mut" "e-acc" "e-cdr-chain") nil))
+             (mft (func-text air "e-merge")))
+        (fx+ (fx+ (fx+ (fx+ (report (null bad) "ir: -O2 hot loops hold no allocation and no call" (format-sexp bad))
+                            (report (and (fx> (len mft) 0) (not (allocs-or-calls mft)))
+                                    "ir: -O2 records merged at a join are scalarized (e-merge)" (s/trunc mft 600 "...")))
                        (report (null lost) "ir: escaping records keep their allocation" (format-sexp lost)))
                   (let ((ft (func-text air "h-f64")))
                     (report (and (fx> (len ft) 0) (not (s/contains ft "(l.alloc (i 40)")) (not (s/contains ft "(call (sym ")))
