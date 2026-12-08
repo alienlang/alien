@@ -1473,16 +1473,19 @@ func xaObjCompactBssSyms(sorted any, bssSz any, refM any, prevEnd any, newOff an
 	}
 }
 
-// Prune unreferenced standalone runtime `.bss` buffers from an ObjBundle before ELF64, Mach-O, or PE/COFF emission.
-// Fails closed (returning `bundle` unchanged) if `xa_bss_base` is referenced, any global lies in `.bss`, or any
-// non-runtime `.bss` layout is present.
+// Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+// emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+// is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
 func xaObjPruneBssBundle(bundle any) any {
 	bssSz := xaObjBBss(bundle)
 	trelocs := xaObjBTrelocs(bundle)
 	drelocs := xaObjBDrelocs(bundle)
 	localDefs := xaObjBLocals(bundle)
 	globalDefs := xaObjBGlobals(bundle)
-	if ((!numberp(bssSz)) || (bssSz <= 0) || alTruthy(xaObjHasBssGlobalP(globalDefs))) {
+	if ((!alTruthy(xaObjBLibP(bundle))) ||
+		(!numberp(bssSz)) ||
+		(bssSz <= 0) ||
+		alTruthy(xaObjHasBssGlobalP(globalDefs))) {
 		return bundle
 	} else {
 		refM := xaObjBssDrelocRefs(drelocs, xaObjBssTrelocRefs(trelocs, map[any]any{}))
