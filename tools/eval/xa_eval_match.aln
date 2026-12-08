@@ -1599,6 +1599,7 @@
       (let* ((_mscw (if (fx> (len scope) 0) (xae-mod-chk-scope-binds expanded1 scope) t))
              (stripped (if (or hasm (fx> (len privmap) 0)) (xae-mh-strip-loop expanded1 nil) expanded1))
              (_gcol (if (or hasm (fx> (len privmap) 0)) (xae-mod-chk-gen-collisions stripped (map)) t))
+             (_tpd (xae-chk-top-progn-decls stripped (xae-top-def-names stripped (map))))
              (expanded-pre (if (or hasm (fx> (len privmap) 0)) (xae-mod-enforce-privs-loop stripped privmap t authcounts2 nil) expanded1))
              (_pv1 (if hasmac (xae-prevalidate expanded-pre) t))
              (expanded (if hasmac (xae-t21a-desugar-forms expanded-pre) expanded-pre))
