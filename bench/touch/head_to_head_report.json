@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 77,
+    "theorems_verified": 101,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "77/77 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "101/101 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -777,5 +777,70 @@
       }
     },
     "live_daemon_save_to_socket_us": 981.9
+  },
+  "wave11_app_shootout_and_engines": {
+    "report_path": "bench/touch/app_shootout_report.json",
+    "ios_26_m1_alien_vs_swiftui": {
+      "ttff_speedup": 1.14,
+      "peak_memory_reduction_pct": 22.7,
+      "frame_p50_speedup": 3.34,
+      "frame_p99_speedup": 1.34,
+      "frame_max_speedup": 1.44,
+      "jank_120hz_pct_alien_vs_swiftui": "0.00% vs 0.83%",
+      "reload_speedup_cold_vs_swiftui": 1407.5,
+      "reload_speedup_warm_vs_swiftui": 3926.3
+    },
+    "android_15_alien_vs_native": {
+      "ttff_speedup": 3.64,
+      "peak_pss_reduction_pct": 37.9,
+      "amdp_reload_speedup": 4613.4
+    },
+    "wave11_subsystems": {
+      "anim_120hz_physics": {
+        "module": "ext/touch/core/am_anim.{h,c} + lib/touch/anim.aln",
+        "engine_struct_bytes": 7192,
+        "libc_symbols": 0,
+        "slot_1_p50_us": 0.194,
+        "slot_16_p50_us": 2.424,
+        "slot_64_p50_us": 9.995,
+        "slot_64_budget_120hz_pct": 0.1538
+      },
+      "multi_file_incremental": {
+        "module": "lib/touch/inc_compile.aln",
+        "ten_module_30fn_median_edit_us": 14.6,
+        "scaling_25k_loc_1fn_edit_ms": 0.462
+      },
+      "browser_playground_wasm32": {
+        "module": "examples/alienpic/playground/touch_compiler_wasm.aln + alien_touch_vm_dev.wasm",
+        "cold_compile_ms": 262.5,
+        "noop_hash_skip_ms": 3.3,
+        "fast_1fn_amdp_ms": 27.96,
+        "fast_amdp_bytes": 176,
+        "wasm_apply_delta_exact": true,
+        "gh_pages_url": "https://yariv.github.io/alien/playground/"
+      },
+      "consumer_ui_primitives_and_a11y": {
+        "module": "lib/touch/primitives.aln + ext/touch/core/am_primitives.{h,c}",
+        "grid_and_masonry_items_verified": 10000,
+        "alien_vs_c11_parity_rows": 33,
+        "gesture_reducer_air_allocs": 0
+      },
+      "lean4_formal_verification": {
+        "module": "lib/touch/verify_touch_theorems.lean",
+        "theorems_verified": 101,
+        "sorry_count": 0,
+        "init_only": true
+      },
+      "companion_pillar_bridges": {
+        "module": "lib/touch/bridges.aln",
+        "kinds": [
+          "touch.bridge.ml.v1",
+          "touch.bridge.audio.v1",
+          "touch.bridge.media.v1",
+          "touch.bridge.db.v1"
+        ],
+        "core_slab_bloat_bytes": 0
+      }
+    }
   }
 }
