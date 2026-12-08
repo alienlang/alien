@@ -653,9 +653,14 @@
 
 ;; Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 ;; the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-;; receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+;; receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+;; nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. Returns `(name . state)`.
 (def xa-trdyn-thunk (ent c dt nm binds ctx st)
   (let* ((comp (xa-trmp-tuple-comp (list c) nil))
+         (_c (if (null comp)
+               (error (cat "Type error: type " (cat (xa-tr-ty-show (xa-trdyn-unmark c))
+                 (cat " cannot instantiate trait " (xa-tr-trait-disp (car ent) ctx)))))
+               t))
          (name (xa-trdyn-thunk-name nm (car ent) comp (nth 0 (cdr ent))))
          (key (cat "dth:" name)))
     (if (xa-sb-has-p key (nth 0 st))
