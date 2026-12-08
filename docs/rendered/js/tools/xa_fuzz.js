@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 166 fns, 0 structs | 50 effectful]
+// [Alien pure view (js) | 167 fns, 0 structs | 51 effectful]
 // effects: sys-exec=13, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3431,6 +3431,7 @@ function xafPrintHelp() {
   print("  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)");
   print("  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)");
   print("  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)");
+  print("  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)");
   print("  --self-test           Run deterministic curated + random + batch JIT fuzz suite");
   print("  --help, -h            Show this help message");
   return 0n;
@@ -3539,9 +3540,10 @@ function xafDefaultCfg() {
   const m_13 = mapPut(m_12, "lean", null);
   const m_14 = mapPut(m_13, "lean-bin", null);
   const m_15 = mapPut(m_14, "lean-oracle", null);
-  const m_16 = mapPut(m_15, "self-test", null);
-  const m_17 = mapPut(m_16, "help", null);
-  return m_17;
+  const m_16 = mapPut(m_15, "keep-workspace", null);
+  const m_17 = mapPut(m_16, "self-test", null);
+  const m_18 = mapPut(m_17, "help", null);
+  return m_18;
 }
 
 /**
@@ -3612,6 +3614,8 @@ function xafParseArgsLoop(args, cfg) {
       return xafParseArgsLoop(rem, mapPut(cfg, "ir-verify-mode", sym("off")));
     } else if (al_equal(a, "--lean-oracle")) {
       return xafParseArgsLoop(rem, mapPut(cfg, "lean-oracle", true));
+    } else if (al_equal(a, "--keep-workspace")) {
+      return xafParseArgsLoop(rem, mapPut(cfg, "keep-workspace", true));
     } else if (al_equal(a, "--self-test")) {
       return xafParseArgsLoop(rem, mapPut(cfg, "self-test", true));
     } else {
@@ -3687,14 +3691,16 @@ function xafMktempDir() {
   }
 }
 
-/** Remove the temporary fuzz workspace on pass, or preserve it on failure so failing reproducers stay on disk. */
-/** @param {(string | null)} td @param {unknown} t0 @param {unknown} okP @param {string} msg @caps (!io !exec) @returns {bigint} */
-function xafCleanupAndExit(td, t0, okP, msg) {
+/** Remove the temporary fuzz workspace unless keep-work is set on failure, then print the final pass/fail banner. */
+// local
+/** @param {(string | null)} td @param {unknown} t0 @param {unknown} okP @param {string} msg @param {boolean} keepWork @caps (!io !exec) @returns {bigint} */
+function xafCleanupAndExitOpt(td, t0, okP, msg, keepWork) {
   const ms = xafMsSince(t0);
+  const preserve = ((!al_truthy(okP)) ? keepWork : null);
+  if (((!al_truthy(preserve)) && (!(td === null)) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n))) {
+    sysExec(["/bin/rm", "-rf", "--", td], "");
+  }
   if (al_truthy(okP)) {
-    if (((!(td === null)) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n))) {
-      sysExec(["/bin/rm", "-rf", "--", td], "");
-    }
     if (stringp(okP)) {
       print(("FUZZ PASSED WITH SKIPPED CHECKS (" + okP + ") (" + al_str(ms) + " ms): " + msg));
     } else {
@@ -3703,17 +3709,23 @@ function xafCleanupAndExit(td, t0, okP, msg) {
     return 0n;
   } else {
     print(("FUZZ FAIL (" + al_str(ms) + " ms): " + msg));
-    if (((!(td === null)) && (al_len(td) > 0n))) {
+    if ((al_truthy(preserve) && (!(td === null)) && (al_len(td) > 0n))) {
       print(("  reproducer workspace preserved at: " + td));
     }
     return 1n;
   }
 }
 
+/** Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default). */
+/** @param {(string | null)} td @param {unknown} t0 @param {unknown} okP @param {string} msg @caps (!io !fs-ro !exec !try) @returns {bigint} */
+function xafCleanupAndExit(td, t0, okP, msg) {
+  return xafCleanupAndExitOpt(td, t0, okP, msg, al_equal(xafGetenv("ALIEN_FUZZ_KEEP_WORK"), "1"));
+}
+
 /** Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary. */
 // local
-/** @param {string} td @param {unknown} t0 @param {XafzCfg} cfg @param {boolean} selfTest @param {bigint} count @param {bigint} jitN @param {boolean} expLeanOracle @param {boolean} leanSkip @param {string} leanSkipWhy @param {boolean} irSkip @param {unknown} skipBanner @param {readonly unknown[]} rv @caps (!io !exec) @returns {bigint} */
-function xafFinishRun(td, t0, cfg, selfTest, count, jitN, expLeanOracle, leanSkip, leanSkipWhy, irSkip, skipBanner, rv) {
+/** @param {string} td @param {unknown} t0 @param {XafzCfg} cfg @param {boolean} selfTest @param {bigint} count @param {bigint} jitN @param {boolean} expLeanOracle @param {boolean} leanSkip @param {string} leanSkipWhy @param {boolean} irSkip @param {unknown} skipBanner @param {boolean} keepWork @param {readonly unknown[]} rv @caps (!io !exec) @returns {bigint} */
+function xafFinishRun(td, t0, cfg, selfTest, count, jitN, expLeanOracle, leanSkip, leanSkipWhy, irSkip, skipBanner, keepWork, rv) {
   const runErr = al_at(rv, 0n);
   const leanC1 = al_at(rv, 1n);
   const irC1 = al_at(rv, 2n);
@@ -3723,15 +3735,15 @@ function xafFinishRun(td, t0, cfg, selfTest, count, jitN, expLeanOracle, leanSki
   const irSk = al_at(rv, 6n);
   const seedS = al_str((cfg.get("seed") ?? null));
   if ((!(runErr === null))) {
-    return xafCleanupAndExit(td, t0, null, (runErr + " (seed=" + seedS + ")"));
+    return xafCleanupAndExitOpt(td, t0, null, (runErr + " (seed=" + seedS + ")"), keepWork);
   } else if ((al_truthy(expLeanOracle) && (leanC1 <= 0n))) {
-    return xafCleanupAndExit(td, t0, null, ("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=" + seedS + " count=" + al_str(count) + ")"));
+    return xafCleanupAndExitOpt(td, t0, null, ("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=" + seedS + " count=" + al_str(count) + ")"), keepWork);
   } else {
     const curN = (al_truthy(selfTest) ? xafListLen(xafCuratedCases()) : 0n);
     const tot = al_wrap((al_wrap((curN + count)) + jitN));
     const irSkNote = ("alien-ir-verify skipped " + al_str(irSk) + " sub-check(s)");
     const banner = ((irSk > 0n) ? (stringp(skipBanner) ? (skipBanner + "; " + irSkNote) : irSkNote) : skipBanner);
-    return xafCleanupAndExit(td, t0, banner, ("cases=" + al_str(tot) + " curated=" + al_str(curN) + " random=" + al_str(count) + " seed=" + seedS + " lean_oracles=" + al_str(leanC1) + (al_truthy(leanSkip) ? ("(SKIPPED: " + leanSkipWhy + ")") : "") + " air_eval=" + al_str(airC1) + " ir_verified=" + al_str(irC1) + (al_truthy(irSkip) ? "(SKIPPED: alien-ir-verify not found)" : "") + " ir_skips=" + al_str(irSk) + " jit_batch=" + al_str(jitN) + " tier2_seccomp=" + al_str(t2N) + " jit_eval=" + al_str(jeN) + " mismatches=0 crashes=0"));
+    return xafCleanupAndExitOpt(td, t0, banner, ("cases=" + al_str(tot) + " curated=" + al_str(curN) + " random=" + al_str(count) + " seed=" + seedS + " lean_oracles=" + al_str(leanC1) + (al_truthy(leanSkip) ? ("(SKIPPED: " + leanSkipWhy + ")") : "") + " air_eval=" + al_str(airC1) + " ir_verified=" + al_str(irC1) + (al_truthy(irSkip) ? "(SKIPPED: alien-ir-verify not found)" : "") + " ir_skips=" + al_str(irSk) + " jit_batch=" + al_str(jitN) + " tier2_seccomp=" + al_str(t2N) + " jit_eval=" + al_str(jeN) + " mismatches=0 crashes=0"), keepWork);
   }
 }
 
@@ -3841,6 +3853,10 @@ function xaCliMain() {
           const cfg1 = mapPut(cfg0, "lean-bin", leanBin);
           const cfg2 = mapPut(cfg1, "lean-oracle", wantLean);
           const cfg = mapPut(cfg2, "ir-verify", wantIr);
+          const keepWork = (
+            al_bool((!((cfg0.get("keep-workspace") ?? null) === null))) ||
+            al_equal(xafGetenv("ALIEN_FUZZ_KEEP_WORK"), "1")
+          );
           const tdRes = xafMktempDir();
           if ((head(tdRes) === null)) {
             print(("alien-fuzz: " + tail(tdRes)));
@@ -3858,9 +3874,9 @@ function xaCliMain() {
               })
             );
             if ((!(vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))))) {
-              return xafCleanupAndExit(td, t0, null, ("fuzz runtime error: " + al_str(al_vec_get_or(tr, 1n, null)) + " (seed=" + al_str((cfg.get("seed") ?? null)) + ")"));
+              return xafCleanupAndExitOpt(td, t0, null, ("fuzz runtime error: " + al_str(al_vec_get_or(tr, 1n, null)) + " (seed=" + al_str((cfg.get("seed") ?? null)) + ")"), keepWork);
             } else {
-              return xafFinishRun(td, t0, cfg, selfTest, count, jitN, expLeanOracle, leanSkip, leanSkipWhy, irSkip, skipBanner, al_at(tr, 1n));
+              return xafFinishRun(td, t0, cfg, selfTest, count, jitN, expLeanOracle, leanSkip, leanSkipWhy, irSkip, skipBanner, keepWork, al_at(tr, 1n));
             }
           }
         }
