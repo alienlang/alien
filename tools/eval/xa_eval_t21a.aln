@@ -388,7 +388,7 @@
 (def- xae-t21a-base-affine-p (ty tpset smap (depth i64)) -> bool
   (if (fx> depth 32)
     nil
-    (let* ((ex (xae-t21a-ta-exp ty tpset (map) nil smap 0))
+    (let* ((ex (xae-t21a-unwrap-nt (xae-t21a-ta-exp ty tpset (map) nil smap 0) tpset smap))
            (hd (cond
                  ((and (symbolp ex) (not (null ex))) ex)
                  ((and (pairp ex) (symbolp (car ex)) (not (null (car ex)))) (car ex))
@@ -403,10 +403,19 @@
            (xae-t21a-base-affine-p (at rec 1) (xae-tparam-set (at rec 0) (map)) smap (fx+ depth 1))))
         (t nil)))))
 
+;; The nominal `N` for a `(struct N)` the alias expansion wrote for newtype `N`, unless the header parameters `tpset`
+;; shadow `N`, as the compiler's `xa-ta-unwrap-nt` gives it back at every use site; any other type is unchanged.
+(def- xae-t21a-unwrap-nt (ty tpset smap)
+  (if (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "struct") (pairp (cdr ty))
+           (null (cddr ty)) (symbolp (cadr ty)) (not (null (cadr ty))))
+    (let ((s (string-downcase (str (cadr ty)))))
+      (if (and (has smap (sym (cat "__nt_base:" s))) (not (has tpset s))) (cadr ty) ty))
+    ty))
+
 ;; Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
 ;; (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
-;; body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
-;; newtype directly stands for its carrier struct, not for the newtype's chain.
+;; body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes the capture-free `(struct Name)`, which
+;; `xae-t21a-unwrap-nt` turns back into a newtype, so an alias that names a newtype stands for that newtype.
 (def- xae-t21a-ta-exp (ty tpset sub (inbody bool) smap (depth i64))
   (cond
     ((fx> depth 32) ty)
@@ -781,12 +790,56 @@
 
 ;; Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
 ;; a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
-;; name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+;; name to the helper while its checker would type the call with the other definition. Every extern-c binding is then
+;; checked against all defined functions (`xae-t21a-chk-externs`). `smap` is the finalized prescan.
 (def xae-t21a-chk-helper-redefs (forms smap) -> bool
-  (let ((nms (get-or smap '__nt_names nil)))
-    (if (null nms)
+  (let* ((nms (get-or smap '__nt_names nil))
+         (hm (if (null nms) (map) (xae-t21a-helper-map (reverse nms) smap (map) (map))))
+         (_h (if (null nms) t (xae-t21a-chk-defs forms hm smap))))
+    (xae-t21a-chk-externs forms hm smap)))
+
+;; Raises the compiler's `--out-obj` diagnostic for the first extern-c binding (source order) whose name a top-level
+;; definition also takes, as FFI validation finds it among the defined functions: a `def`, a struct, ADT or newtype
+;; helper (`hm`), or a public function of the embedded stdlib.
+(def- xae-t21a-chk-externs (forms hm smap) -> bool
+  (let ((ext (at (xae-t21a-top-names forms smap (vec nil hm) nil) 0)))
+    (if (null ext)
       t
-      (xae-t21a-chk-defs forms (xae-t21a-helper-map (reverse nms) smap (map) (map)) smap))))
+      (xae-t21a-chk-extern-hits (reverse ext) (at (xae-t21a-top-names forms smap (vec nil hm) t) 1)))))
+
+;; Folds top-level `forms` (module wrappers removed, `progn` bodies spliced) into `#(externs defined)`: the extern-c
+;; binding names, newest first, and (only when `defs-p`) the set of every other defined function name.
+(def- xae-t21a-top-names (forms smap acc (defs-p bool))
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hn (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))) (string-downcase (str (car f))) "")))
+      (cond
+        ((and (equal hn "__xa_mod_top") (pairp (cddr f))) (xae-t21a-top-names (cons (nth 2 f) (cdr forms)) smap acc defs-p))
+        ((and (equal hn "progn") (xae-proper-list-p f)) (xae-t21a-top-names (append (cdr f) (cdr forms)) smap acc defs-p))
+        ((and (equal hn "extern-c") (symbolp (cadr f)) (not (null (cadr f))))
+         (xae-t21a-top-names (cdr forms) smap (vec (cons (cadr f) (at acc 0)) (at acc 1)) defs-p))
+        ((not defs-p) (xae-t21a-top-names (cdr forms) smap acc defs-p))
+        (t (xae-t21a-top-names (cdr forms) smap
+             (vec (at acc 0) (xae-t21a-put-names (xae-t21a-form-names hn f smap) (at acc 1))) defs-p))))))
+
+;; Adds each name of `names` to set `m`.
+(def- xae-t21a-put-names (names m)
+  (if (not (pairp names)) m (xae-t21a-put-names (cdr names) (put m (car names) t))))
+
+;; Raises for the first extern-c binding of `exts` named like a member of `defs` or a public stdlib function.
+(def- xae-t21a-chk-extern-hits (exts defs) -> bool
+  (cond
+    ((not (pairp exts)) t)
+    ((let ((low (string-downcase (str (car exts))))) (or (has defs low) (xae-t21a-std-fn-p low)))
+     (xae-raise (cat "FFI error: extern-c binding " (str (car exts)) " collides with a defined function")))
+    (t (xae-t21a-chk-extern-hits (cdr exts) defs))))
+
+;; True for a public function the compiler's embedded stdlib defines in every unit (the `src/xa_stdlib_embed.aln`
+;; defuns without an `xa-` prefix), which FFI validation counts among the defined functions.
+(def- xae-t21a-std-fn-p ((low str)) -> bool
+  (xae-t21a-str-in-p low (list "pvec-empty" "pvecp" "pvec-len" "pvec-ref" "pvec-set" "pvec-push" "map-get-or" "get-or"
+                               "vec-get-or" "pvec-get-or" "list-head-or" "try-parse-lisp")))
 
 ;; Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
 ;; helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
