@@ -1490,8 +1490,11 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-[[nodiscard]] AlVal xa_mpat_pc_nominal(auto p, auto v, auto sdx, auto rem, auto steps, auto gid, auto ctx) {
+/// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+/// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+/// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+/// newtype over the nominal); a struct's fields then read that narrowed value.
+[[nodiscard]] AlVal xa_mpat_pc_nominal(auto p, auto v, auto sdx, auto apri, auto rem, auto steps, auto gid, auto ctx) {
   const auto stbl = al_nth(int64_t{3}, ctx);
   const auto hn = xa_mpat_hn(p);
   const auto args = al_tail(p);
@@ -1533,7 +1536,9 @@ inline std::string al_string_downcase(std::string s) {
               al_sym("__xa_mty"),
               al_sym(al_nth(int64_t{0}, vrec)),
               nullptr,
-              al_sym("variant")
+              al_sym("variant"),
+              al_sym(hn),
+              apri
             )
           ),
           hn,
@@ -1541,7 +1546,15 @@ inline std::string al_string_downcase(std::string s) {
           nullptr
         );
       } else {
-        return xa_mpat_vref_reads(nf, int64_t{1}, sdx, nullptr);
+        return xa_mpat_vref_reads(
+          nf,
+          int64_t{1},
+          xa_mpat_mark(
+            sdx,
+            al_list(al_sym("__xa_mty"), al_sym(hn), nullptr, al_sym("struct"), al_sym(hn), apri)
+          ),
+          nullptr
+        );
       }
     }();
     const auto r = xa_mpat_pc_slots(args, int64_t{1}, v, sdx, rds, sds, nullptr, steps1, al_tail(gp));
@@ -2116,7 +2129,16 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(hn, "or")) {
     throw std::runtime_error(al_str("Match error: internal: or pattern reached the probe compiler"));
   } else {
-    const auto r = xa_mpat_pc_nominal(p, v, sdx, rem, steps, gid, ctx);
+    const auto r = xa_mpat_pc_nominal(
+      p,
+      v,
+      sdx,
+      al_if(al_truthy(top), [&]() { return al_nth(int64_t{1}, ctx); }, [&]() { return nullptr; }),
+      rem,
+      steps,
+      gid,
+      ctx
+    );
     return al_list(al_nth(int64_t{0}, r), al_nth(int64_t{1}, r), outs, al_nth(int64_t{2}, r));
   }
 }

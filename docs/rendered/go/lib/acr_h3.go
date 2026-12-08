@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 15 structs | 57 effectful]
+// [Alien pure view (go) | 158 fns, 16 structs | 57 effectful]
 // effects: spawn=8
 package acr_h3
 
@@ -208,7 +208,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // import acr_net as net
 
@@ -2057,6 +2057,20 @@ func makeH3qpackblk(reply AlPid[H3Ack], tag int64, sid int64, blk string, ric in
 	return H3QpackBlk{Reply: reply, Tag: tag, Sid: sid, Blk: blk, Ric: ric}
 }
 
+// Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+// per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+type H3QpackEncState struct {
+	Tbl qp.Qpacktable
+	Chunks []string
+	Bytes int64
+	Need int64
+	Err int64
+}
+
+func makeH3qpackencstate(tbl qp.Qpacktable, chunks []string, bytes int64, need int64, err int64) H3QpackEncState {
+	return H3QpackEncState{Tbl: tbl, Chunks: chunks, Bytes: bytes, Need: need, Err: err}
+}
+
 // Per-connection QPACK state owned by server-conn or client-ctl.
 type H3QpackCtx struct {
 	LocalCap int64
@@ -2066,13 +2080,15 @@ type H3QpackCtx struct {
 	DecAcked int64
 	EncTbl qp.Qpacktable
 	DecTbl qp.Qpacktable
-	EncBuf string
+	EncChunks []string
+	EncBytes int64
+	EncNeed int64
 	DecBuf string
 	Blocked []H3QpackBlk
 }
 
-func makeH3qpackctx(localCap int64, localBlk int64, encSid int64, decSid int64, decAcked int64, encTbl qp.Qpacktable, decTbl qp.Qpacktable, encBuf string, decBuf string, blocked []H3QpackBlk) H3QpackCtx {
-	return H3QpackCtx{LocalCap: localCap, LocalBlk: localBlk, EncSid: encSid, DecSid: decSid, DecAcked: decAcked, EncTbl: encTbl, DecTbl: decTbl, EncBuf: encBuf, DecBuf: decBuf, Blocked: blocked}
+func makeH3qpackctx(localCap int64, localBlk int64, encSid int64, decSid int64, decAcked int64, encTbl qp.Qpacktable, decTbl qp.Qpacktable, encChunks []string, encBytes int64, encNeed int64, decBuf string, blocked []H3QpackBlk) H3QpackCtx {
+	return H3QpackCtx{LocalCap: localCap, LocalBlk: localBlk, EncSid: encSid, DecSid: decSid, DecAcked: decAcked, EncTbl: encTbl, DecTbl: decTbl, EncChunks: encChunks, EncBytes: encBytes, EncNeed: encNeed, DecBuf: decBuf, Blocked: blocked}
 }
 
 // Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
@@ -2086,7 +2102,9 @@ func h3QpackNew(localCap int64, localBlk int64, encSid int64, decSid int64) H3Qp
 		0,
 		qp.qpackTableNew(0, 0),
 		qp.qpackTableNew(localCap, localBlk),
-		"",
+		nil,
+		0,
+		0,
 		"",
 		nil,
 	)
@@ -2180,24 +2198,103 @@ func h3QpackUnblock(c q.Quicconn, decSid int64, dt qp.Qpacktable, ws []H3QpackBl
 	}
 }
 
-// Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-// Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+// Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+// local
+func h3QpackEncCap(dt qp.Qpacktable) int64 {
+	return alWrap((qp.qpacktableCap(dt) + 32))
+}
+
+// Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+// local
+func h3QpackEncStore(dt qp.Qpacktable, rest string) H3QpackEncState {
+	rlen := alLen(rest)
+	if (rlen == 0) {
+		return makeH3qpackencstate(dt, nil, 0, 0, 0)
+	} else {
+		need := qp.qpackEncStreamNeed(dt, rest)
+		if ((need < 0) || (rlen > h3QpackEncCap(dt))) {
+			return makeH3qpackencstate(dt, nil, 0, 0, 513)
+		} else {
+			return makeH3qpackencstate(dt, []any{rest}, rlen, need, 0)
+		}
+	}
+}
+
+// Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+// local
+func h3QpackEncStep(st H3QpackEncState, chunk string) H3QpackEncState {
+	clen := alLen(chunk)
+	if (h3qpackencstateErr(st) > 0) {
+		return st
+	} else if (clen == 0) {
+		return st
+	} else {
+		dt0 := h3qpackencstateTbl(st)
+		prev := h3qpackencstateChunks(st)
+		chunks1 := alCons(chunk, prev)
+		nbytes := alWrap((h3qpackencstateBytes(st) + clen))
+		need := h3qpackencstateNeed(st)
+		if ((need > 0) && (nbytes < need)) {
+			if (nbytes > h3QpackEncCap(dt0)) {
+				return makeH3qpackencstate(dt0, nil, 0, 0, 513)
+			} else {
+				return makeH3qpackencstate(dt0, chunks1, nbytes, need, 0)
+			}
+		} else {
+			buf := func() any { if (prev == nil) { return chunk }; return bytesConcat(reverse(chunks1)) }()
+			r := qp.qpackApplyEncoderStream(dt0, buf)
+			if (qp.qpackstreamresErr(r) > 0) {
+				return makeH3qpackencstate(dt0, nil, 0, 0, qp.qpackstreamresErr(r))
+			} else {
+				return h3QpackEncStore(qp.qpackstreamresTbl(r), qp.qpackstreamresRest(r))
+			}
+		}
+	}
+}
+
+// Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+// local
+func h3QpackEncCheckLoop(st H3QpackEncState, chunks []string, n int64) struct{ Head int64; Tail struct{ Head int64; Tail int64 } } {
+	if (h3qpackencstateErr(st) > 0) {
+		return struct{ Head int64; Tail struct{ Head int64; Tail int64 } }{Head: h3qpackencstateErr(st), Tail: alCons(qp.qpacktableInsertCount(h3qpackencstateTbl(st)), n)}
+	} else if (chunks == nil) {
+		return struct{ Head int64; Tail struct{ Head int64; Tail int64 } }{Head: 0, Tail: alCons(qp.qpacktableInsertCount(h3qpackencstateTbl(st)), n)}
+	} else {
+		return h3QpackEncCheckLoop(h3QpackEncStep(st, alHead(chunks)), alTail(chunks), alWrap((n + 1)))
+	}
+}
+
+// Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+// returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+func h3QpackEncCheck(maxCap int64, chunks []string) struct{ Head int64; Tail struct{ Head int64; Tail int64 } } {
+	return h3QpackEncCheckLoop(makeH3qpackencstate(qp.qpackTableNew(maxCap, 16), nil, 0, 0, 0), chunks, 0)
+}
+
+// Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+// waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
 // local
 // !caps: (!io !actors)
 func h3QpackOnEnc(c q.Quicconn, qctx H3QpackCtx, chunk string) H3QpackCtx {
-	buf := func() any { if (alLen(h3qpackctxEncBuf(qctx)) == 0) { return chunk }; return alCat(h3qpackctxEncBuf(qctx), chunk) }()
-	r := qp.qpackApplyEncoderStream(h3qpackctxDecTbl(qctx), buf)
-	if (qp.qpackstreamresErr(r) > 0) {
-		q.quicClose(c, qp.qpackstreamresErr(r), "QPACK encoder stream error")
-		return qctx
+	dt0 := h3qpackctxDecTbl(qctx)
+	st0 := makeH3qpackencstate(
+		dt0,
+		h3qpackctxEncChunks(qctx),
+		h3qpackctxEncBytes(qctx),
+		h3qpackctxEncNeed(qctx),
+		0,
+	)
+	st1 := h3QpackEncStep(st0, chunk)
+	if (h3qpackencstateErr(st1) > 0) {
+		q.quicClose(c, h3qpackencstateErr(st1), "QPACK encoder stream error")
+		return h3qpackctxWithEncNeed(h3qpackctxWithEncBytes(h3qpackctxWithEncChunks(qctx, nil), 0), 0)
 	} else {
-		dt2 := qp.qpackstreamresTbl(r)
+		dt2 := h3qpackencstateTbl(st1)
 		ds := h3qpackctxDecSid(qctx)
 		dack0 := h3qpackctxDecAcked(qctx)
-		ub := func() any { if (h3qpackctxBlocked(qctx) == nil) { return alCons(nil, dack0) }; return h3QpackUnblock(c, ds, dt2, h3qpackctxBlocked(qctx), nil, dack0) }()
+		nic := qp.qpacktableInsertCount(dt2)
+		ub := func() any { if ((h3qpackctxBlocked(qctx) == nil) || (nic == qp.qpacktableInsertCount(dt0))) { return alCons(h3qpackctxBlocked(qctx), dack0) }; return h3QpackUnblock(c, ds, dt2, h3qpackctxBlocked(qctx), nil, dack0) }()
 		rem := alHead(ub)
 		dack1 := alTail(ub)
-		nic := qp.qpacktableInsertCount(dt2)
 		dack2 := func() any {
 			if ((nic > dack1) && (ds >= 0)) {
 				q.quicStreamSend(c, ds, qp.qpackEncIcInc(alWrap((nic - dack1))), nil)
@@ -2208,7 +2305,13 @@ func h3QpackOnEnc(c q.Quicconn, qctx H3QpackCtx, chunk string) H3QpackCtx {
 		}()
 		return h3qpackctxWithDecAcked(
 			h3qpackctxWithBlocked(
-				h3qpackctxWithEncBuf(h3qpackctxWithDecTbl(qctx, dt2), qp.qpackstreamresRest(r)),
+				h3qpackctxWithEncNeed(
+					h3qpackctxWithEncBytes(
+						h3qpackctxWithEncChunks(h3qpackctxWithDecTbl(qctx, dt2), h3qpackencstateChunks(st1)),
+						h3qpackencstateBytes(st1),
+					),
+					h3qpackencstateNeed(st1),
+				),
 				rem,
 			),
 			dack2,

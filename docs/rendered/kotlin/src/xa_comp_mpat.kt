@@ -975,8 +975,11 @@ fun xaMpatRevItems(stk0: Any?, stk: Any?): Any? {
     }
 }
 
-// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-fun xaMpatPcNominal(p: Any?, v: Any?, sdx: Any?, rem: Any?, steps: Any?, gid: Any?, ctx: Any?): Any? {
+// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+// newtype over the nominal); a struct's fields then read that narrowed value.
+fun xaMpatPcNominal(p: Any?, v: Any?, sdx: Any?, apri: Any?, rem: Any?, steps: Any?, gid: Any?, ctx: Any?): Any? {
     val stbl = nth(3L, ctx)
     val hn = xaMpatHn(p)
     val args = p.second
@@ -1009,13 +1012,24 @@ fun xaMpatPcNominal(p: Any?, v: Any?, sdx: Any?, rem: Any?, steps: Any?, gid: An
                     nf,
                     1L,
                     gp.first,
-                    xaMpatMark(sdx, listOf("__xa_mty", stringToSymbol(nth(0L, vrec)), null, "variant")),
+                    xaMpatMark(
+                        sdx,
+                        listOf("__xa_mty", stringToSymbol(nth(0L, vrec)), null, "variant", stringToSymbol(hn), apri)
+                    ),
                     hn,
                     stbl,
                     null
                 )
             } else {
-                xaMpatVrefReads(nf, 1L, sdx, null)
+                xaMpatVrefReads(
+                    nf,
+                    1L,
+                    xaMpatMark(
+                        sdx,
+                        listOf("__xa_mty", stringToSymbol(hn), null, "struct", stringToSymbol(hn), apri)
+                    ),
+                    null
+                )
             }
         }
         val r = xaMpatPcSlots(args, 1L, v, sdx, rds, sds, null, steps1, gp.second)
@@ -1532,7 +1546,7 @@ fun xaMpatPcPat(it: Any?, rem: Any?, steps: Any?, outs: Any?, gid: Any?, ctx: An
             error("Match error: internal: or pattern reached the probe compiler")
         }
         else -> {
-            val r = xaMpatPcNominal(p, v, sdx, rem, steps, gid, ctx)
+            val r = xaMpatPcNominal(p, v, sdx, if (top != null) nth(1L, ctx) else null, rem, steps, gid, ctx)
             return listOf(nth(0L, r), nth(1L, r), outs, nth(2L, r))
         }
     }
