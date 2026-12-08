@@ -161,20 +161,70 @@
     ((and (fx= (byte t0 i) 42) (fx= (byte t0 (fx+ i 1)) 47)) (cons (fx+ i 2) nl))
     (t (skip-block t0 (fx+ i 1) n (if (fx= (byte t0 i) 10) (fx+ nl 1) nl)))))
 
+;; Whether scanning ln from i leaves the scanner inside a /* ... */ block comment (skipping strings and //).
+(def- line-block-cmt ((ln str) (i i64) (n i64) (in-cmt bool) (q i64)) -> bool
+  (cond
+    ((fx>= i n) in-cmt)
+    (in-cmt
+     (if (and (fx< (fx+ i 1) n) (fx= (byte ln i) 42) (fx= (byte ln (fx+ i 1)) 47))
+       (line-block-cmt ln (fx+ i 2) n nil 0)
+       (line-block-cmt ln (fx+ i 1) n t 0)))
+    ((fx> q 0)
+     (let ((c (byte ln i)))
+       (cond ((fx= c 92) (line-block-cmt ln (fx+ i 2) n nil q))
+             ((fx= c q) (line-block-cmt ln (fx+ i 1) n nil 0))
+             (t (line-block-cmt ln (fx+ i 1) n nil q)))))
+    ((or (fx= (byte ln i) 34) (fx= (byte ln i) 39)) (line-block-cmt ln (fx+ i 1) n nil (byte ln i)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte ln i) 47) (fx= (byte ln (fx+ i 1)) 47)) nil)
+    ((and (fx< (fx+ i 1) n) (fx= (byte ln i) 47) (fx= (byte ln (fx+ i 1)) 42)) (line-block-cmt ln (fx+ i 2) n t 0))
+    (t (line-block-cmt ln (fx+ i 1) n nil 0))))
+
+;; The text after any leading /* ... */ comments that close on the same line (a directive may follow them).
+(def- skip-lead-cmts ((tl str)) -> str
+  (if (s/starts-with tl "/*")
+    (let ((e (string-find tl "*/" 2)))
+      (if (fx< e 0) tl (skip-lead-cmts (s/trim (sub tl (fx+ e 2) (len tl))))))
+    tl))
+
+;; Whether a line ends with a backslash inside a string or character literal (outside comments), so the next
+;; physical line continues that literal and cannot start a directive.
+(def- line-str-cont ((ln str) (i i64) (n i64) (in-cmt bool) (q i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    (in-cmt
+     (if (and (fx< (fx+ i 1) n) (fx= (byte ln i) 42) (fx= (byte ln (fx+ i 1)) 47))
+       (line-str-cont ln (fx+ i 2) n nil 0)
+       (line-str-cont ln (fx+ i 1) n t 0)))
+    ((fx> q 0)
+     (let ((c (byte ln i)))
+       (cond ((and (fx= c 92) (fx= (fx+ i 1) n)) t)
+             ((fx= c 92) (line-str-cont ln (fx+ i 2) n nil q))
+             ((fx= c q) (line-str-cont ln (fx+ i 1) n nil 0))
+             (t (line-str-cont ln (fx+ i 1) n nil q)))))
+    ((or (fx= (byte ln i) 34) (fx= (byte ln i) 39)) (line-str-cont ln (fx+ i 1) n nil (byte ln i)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte ln i) 47) (fx= (byte ln (fx+ i 1)) 47)) nil)
+    ((and (fx< (fx+ i 1) n) (fx= (byte ln i) 47) (fx= (byte ln (fx+ i 1)) 42)) (line-str-cont ln (fx+ i 2) n t 0))
+    (t (line-str-cont ln (fx+ i 1) n nil 0))))
+
 ;; The lines of C text with every preprocessor directive (and its backslash continuations) and every #if 0
 ;; branch blanked, so line numbers stay put and code the compiler never sees cannot unbalance the brace scan.
-;; skip is the #if nesting inside a dead #if 0 branch (0 when live); cont marks a continued directive.
-(def- blank-pp ((lines (list str)) (skip i64) (cont bool) (acc (list str))) -> (list str)
+;; skip is the #if nesting inside a dead #if 0 branch (0 when live); cont marks a continued directive; sc marks a
+;; line that continues a string or character literal (never a directive); in-cmt tracks /* ... */ comments on
+;; every line, directive and dead lines included, so a #if 0 inside a comment is never treated as a directive.
+(def- blank-pp ((lines (list str)) (skip i64) (cont bool) (sc bool) (in-cmt bool) (acc (list str))) -> (list str)
   (if (null lines)
     (reverse acc)
     (let* ((ln (car lines))
-           (tl (s/trim ln))
-           (dir (s/starts-with tl "#"))
-           (word (if dir (s/trim (cut-comment (sub tl 1 (len tl)))) ""))
-           (opens (or (s/starts-with word "if")))
-           (next-cont (and (or cont dir) (s/ends-with ln "\\"))))
+           (tl (if in-cmt (s/trim ln) (skip-lead-cmts (s/trim ln))))
+           (hash (cond ((s/starts-with tl "#") 1) ((s/starts-with tl "%:") 2) (t 0)))
+           (dir (and (not in-cmt) (not cont) (not sc) (fx> hash 0)))
+           (word (if dir (s/trim (cut-comment (sub tl hash (len tl)))) ""))
+           (opens (s/starts-with word "if"))
+           (next-cont (and (or cont dir) (s/ends-with ln "\\")))
+           (next-sc (and (not next-cont) (line-str-cont ln 0 (len ln) in-cmt 0)))
+           (next-cmt (line-block-cmt ln 0 (len ln) in-cmt 0)))
       (cond
-        (cont (blank-pp (cdr lines) skip next-cont (cons "" acc)))
+        (cont (blank-pp (cdr lines) skip next-cont nil next-cmt (cons "" acc)))
         ((fx> skip 0)
          (blank-pp (cdr lines)
                    (cond
@@ -182,11 +232,11 @@
                      ((and dir (s/starts-with word "endif")) (fx- skip 1))
                      ((and dir (fx= skip 1) (or (s/starts-with word "else") (s/starts-with word "elif"))) 0)
                      (t skip))
-                   next-cont (cons "" acc)))
+                   next-cont next-sc next-cmt (cons "" acc)))
         ((and dir (equal word "if 0"))
-         (blank-pp (cdr lines) 1 next-cont (cons "" acc)))
-        (dir (blank-pp (cdr lines) 0 next-cont (cons "" acc)))
-        (t (blank-pp (cdr lines) 0 nil (cons ln acc)))))))
+         (blank-pp (cdr lines) 1 next-cont nil next-cmt (cons "" acc)))
+        (dir (blank-pp (cdr lines) 0 next-cont nil next-cmt (cons "" acc)))
+        (t (blank-pp (cdr lines) 0 nil next-sc next-cmt (cons ln acc)))))))
 
 ;; A directive's text with block comments replaced by a space and a // comment cut, so only a provably false #if 0
 ;; counts as dead code (#if 0 || 1 and #if 0 /* note */ || 1 stay live).
@@ -237,12 +287,25 @@
 ;; The longest C function of a source as (lines . first line), or (-1 . line) when its braces do not balance
 ;; once preprocessor lines and #if 0 branches are blanked.
 (def- c-measure ((text str)) -> (pair i64 i64)
-  (let ((clean (string-join (blank-pp (s/split-lines text) 0 nil nil) "\n")))
+  (let ((clean (string-join (blank-pp (s/split-lines text) 0 nil nil nil nil) "\n")))
     (c-longest clean 0 (len clean) 1 0 0 -1 -1 (cons 0 0))))
 
-;; True when the text at i (just past a "(") begins a definition form: def, def-, defun or defmacro.
+;; True when the token starting at i (just past a "(") is one of def, def-, defun, defun-local or defmacro in any
+;; case (symbols fold ASCII case), ended by any reader delimiter.
 (def- def-head-p ((t0 str) (i i64) (n i64)) -> bool
-  (and (fx< (fx+ i 3) n) (fx= (byte t0 i) 100) (fx= (byte t0 (fx+ i 1)) 101) (fx= (byte t0 (fx+ i 2)) 102)))
+  (let* ((e (token-end t0 i n))
+         (w (string-downcase (sub t0 i e))))
+    (and (fx< e n)
+         (or (equal w "def") (equal w "def-") (equal w "defun") (equal w "defun-local") (equal w "defmacro")))))
+
+;; Index of the first reader delimiter (whitespace, a paren, ;, " or ') at or after i.
+(def- token-end ((t0 str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((c (byte t0 i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 40) (fx= c 41) (fx= c 59) (fx= c 34) (fx= c 39))
+        i
+        (token-end t0 (fx+ i 1) n)))))
 
 ;; The longest Alien definition as (lines . first line): a (def...) form at any depth that is not inside another
 ;; definition (so module- and impl-nested methods count), counted from its first to its last line. Strings, comments, |symbols| and #\ characters are
@@ -310,7 +373,23 @@
          (unbalanced (c-measure "int f(void) {\n    if (1) {\n    return 0;\n}\n"))
          (live (c-measure (cat "#if 0 || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
          (live2 (c-measure (cat "#if 0 /* note */ || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
-         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150) (fx> (car live2) 150))))
+         (cmt-if0 (c-measure (cat "/* comment mentioning:\n#if 0\n*/\nstatic int h(int x)\n{\n"
+                                  (cat (filler 149 "    x += " ";\n") "    return x;\n}\n"))))
+         (non-def (aln-longest (cat "(default-call\n" (cat (filler 152 "  " "\n") ")\n")) 0
+                               (len (cat "(default-call\n" (cat (filler 152 "  " "\n") ")\n"))) 1 0 -1 -1 (cons 0 0)))
+         (fn149 (cat "static int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n")))
+         (dir-cmt (c-measure (cat "#define ZZ_X 1 /* opened on a directive line\n#if 0\n*/\n" fn149)))
+         (cmt-endif (c-measure (cat "#if 0\n/**/ #endif\n" fn149)))
+         (digraph (c-measure (cat "#if 0\n%:endif\n" fn149)))
+         (splice (c-measure (cat "const char *zz_s = \"a\\\n#if 0 // \";\n" fn149)))
+         (paren-src (cat "(DEF(big a) ((x a)) -> a\n  (progn\n" (cat (filler 150 "    " "\n") "    x))\n")))
+         (paren-def (aln-longest paren-src 0 (len paren-src) 1 0 -1 -1 (cons 0 0)))
+         (semi-src (cat "(def-;c\n  big ((x i64)) -> i64\n  (progn\n" (cat (filler 150 "    " "\n") "    x))\n")))
+         (semi-def (aln-longest semi-src 0 (len semi-src) 1 0 -1 -1 (cons 0 0)))
+         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150)
+                  (fx> (car live2) 150) (fx> (car cmt-if0) 150) (fx= (car non-def) 0) (fx> (car dir-cmt) 150)
+                  (fx> (car cmt-endif) 150) (fx> (car digraph) 150) (fx> (car splice) 150)
+                  (fx> (car paren-def) 150) (fx> (car semi-def) 150))))
     (if ok
       (progn (print (cat "[PASS] size canaries: a C function with a two-line signature and a dead #if 0 brace (" (cat (str (car cl))
                          (cat " lines), a function under a live #if 0 || 1, and an impl-nested method (" (cat (str (car al))
