@@ -27,14 +27,7 @@ unavailable:
 }
 
 static CUresult dw_cuda_module(DwCuda *cu) {
-    /* Adjacent source sections avoid a single oversized C string literal. */
-    char ptx[sizeof(dw_ptx_header) + sizeof(dw_ptx_dense) + sizeof(dw_ptx_hash) + sizeof(dw_ptx_uhm) - 3];
-    char *p = ptx;
-    memcpy(p, dw_ptx_header, sizeof(dw_ptx_header) - 1); p += sizeof(dw_ptx_header) - 1;
-    memcpy(p, dw_ptx_dense, sizeof(dw_ptx_dense) - 1); p += sizeof(dw_ptx_dense) - 1;
-    memcpy(p, dw_ptx_hash, sizeof(dw_ptx_hash) - 1); p += sizeof(dw_ptx_hash) - 1;
-    memcpy(p, dw_ptx_uhm, sizeof(dw_ptx_uhm));
-    CUresult rc = cu->cuModuleLoadDataEx(&cu->module, ptx, 0, NULL, NULL);
+    CUresult rc = cu->cuModuleLoadDataEx(&cu->module, dw_stream_ptx, 0, NULL, NULL);
     if (!rc) rc = cu->cuModuleGetFunction(&cu->dense, cu->module, "dw_stream_dense_preproc_bf16");
     if (!rc) rc = cu->cuModuleGetFunction(&cu->hash, cu->module, "dw_stream_jagged_hash_mod");
     if (!rc) rc = cu->cuModuleGetFunction(&cu->uhm, cu->module, "dw_stream_uhm_trunc_pad");
