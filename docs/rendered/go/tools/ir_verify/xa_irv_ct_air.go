@@ -933,12 +933,16 @@ func xctViol(c XaiCfgMap, msg string) XaiCfgMap {
 	}
 }
 
-// Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+// Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+// and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
 func xctRgGet(c XaiCfgMap, id string) any {
 	r := alGet(alGet(c, "store"), id)
 	if (!(r == nil)) {
 		return r
-	} else if (alEqual(id, "const") || alTruthy(xavStrStartsWithP(id, "g:"))) {
+	} else if alEqual(id, "const") {
+		return []any{nil, nil, true, "obj"}
+	} else if (alTruthy(xavStrStartsWithP(id, "g:")) &&
+		(alTruthy(xctConstCellP(alSub(id, 2, alLen(id)))) || (!(alTruthy(alGet(c, "unkst")))))) {
 		return []any{nil, nil, true, "obj"}
 	} else {
 		return []any{true, true, nil, "obj"}
@@ -1157,7 +1161,12 @@ func xctRgJoinLoop(c XaiCfgMap, ids XaiStrList, objrel any, s any, fx any) XaiCf
 		}()
 		c2 := func() any {
 			if alEqual(id, "unk") {
-				return xctRgWriteAll(c1, mapKeys(alGet(c1, "store")), s, fx)
+				cu := xctRgWriteAll(c1, mapKeys(alGet(c1, "store")), s, fx)
+				if (alTruthy(s) && (!(alTruthy(alGet(cu, "unkst"))))) {
+					return alPut(alPut(cu, "unkst", true), "sver", alWrap((alMapGetOr(cu, "sver", 0) + 1)))
+				} else {
+					return cu
+				}
 			} else if (k == 0) {
 				return xctRgPut(c1, id, s, nil, true, alAt(r, 3))
 			} else if (k == 1) {
