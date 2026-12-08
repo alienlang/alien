@@ -1110,6 +1110,14 @@
      (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
     (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
 
+;; Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+(def- xa-acr-x64-shani-tramp-ir (t2 rt-mod opt-fns user-lfuncs)
+  (let* ((refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
+                 (xa-air-rt-shake-scan-mod-fns opt-fns
+                   (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))))
+         (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2)))
+    (if (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs))) (xa-air-m4b-tramp-shani-only-ir t2b) t2b)))
+
 ;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 ;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 ;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -1213,7 +1221,8 @@
                   (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
-                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse (xa-air-m4b-tramp-shani-ir t2)) nil nil) (cdr pswap)) rt-mod))
+                  (t3 (xa-acr-x64-shani-tramp-ir t2 rt-mod opt-fns user-lfuncs))
+                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
                   (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))

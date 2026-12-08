@@ -874,15 +874,13 @@ xa_obj_a64_irs_rt_refs(Irs, Seen, Acc) ->
             xa_obj_a64_irs_rt_refs(al_cdr(Irs), al_car(R), al_cdr(R))
     end.
 
-%% True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
+%% Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission.
 % local
-xa_obj_x64_shani_needed_p(Lmod, RtMod) ->
-    Refs = xa_air_rt_shake_scan_mod_fns(
+xa_obj_x64_rt_refs(Lmod, RtMod) ->
+    xa_air_rt_shake_scan_mod_fns(
         xa_air_mod_funcs(RtMod),
         xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil)
-    ),
-    ((not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) orelse
-        (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", Refs)))).
+    ).
 
 %% Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
 % local
@@ -1006,9 +1004,17 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
             false -> nil
         end
     ),
-    T3 = case (al_truthy(UsesJitP) orelse al_truthy(xa_obj_x64_shani_needed_p(Lmod, RtMod))) of
-        true -> xa_air_m4b_tramp_shani_ir(T2);
+    TRefs = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> xa_obj_x64_rt_refs(Lmod, RtMod)
+    end,
+    T2b = case (al_truthy(UsesJitP) orelse (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", TRefs)))) of
+        true -> xa_rt_crc32c_hw_onto(T2);
         false -> T2
+    end,
+    T3 = case (al_truthy(UsesJitP) orelse (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", TRefs)))) of
+        true -> xa_air_m4b_tramp_shani_only_ir(T2b);
+        false -> T2b
     end,
     Cstubs = case (LinkMode =:= nil orelse LinkMode =:= []) of
         true -> nil;

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2355,12 +2355,12 @@ func xaAirM4bTrampParSbIrC(acc any) any {
 	)
 }
 
-// Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+// Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 // Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 // before return so no hash state or message words survive.
-func xaAirM4bTrampShaniIr(acc any) any {
+func xaAirM4bTrampShaniOnlyIr(acc any) any {
 	return xaAsm(
-		xaRtCrc32cHwOnto(acc),
+		acc,
 		label("rt_sha256_blocks_shani"),
 		cmpRi(2, 0),
 		jcc("le", ".Lm4b_shani_ret"),
@@ -2404,6 +2404,11 @@ func xaAirM4bTrampShaniIr(acc any) any {
 	)
 }
 
+// Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+func xaAirM4bTrampShaniIr(acc any) any {
+	return xaAirM4bTrampShaniOnlyIr(xaRtCrc32cHwOnto(acc))
+}
+
 // Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 func xaAirM4bTrampolineIrOpts(cliMainP any) any {
 	a0 := xaAirM4bTrampStartPrefixIr(nil)
@@ -2421,7 +2426,7 @@ func xaAirM4bTrampolineIrOpts(cliMainP any) any {
 			__th_2 := xaAirM4bTrampCloIr(__th_1)
 			__th_3 := xaAirM4bTrampTryUnwindIr(__th_2)
 			__th_4 := xaAirM4bTrampParSbIr(__th_3)
-			return xaAirM4bTrampShaniIr(__th_4)
+			return xaRtCrc32cHwOnto(__th_4)
 		}(),
 	)
 }

@@ -539,12 +539,10 @@
     (let ((r (xa-obj-a64-ir-rt-refs (car irs) seen acc)))
       (xa-obj-a64-irs-rt-refs (cdr irs) (car r) (cdr r)))))
 
-;; True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
-(def- xa-obj-x64-shani-needed-p (lmod rt-mod)
-  (let ((refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
-                (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))))
-    (or (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs)))
-        (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))))))
+;; Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission.
+(def- xa-obj-x64-rt-refs (lmod rt-mod)
+  (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
+    (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
 
 ;; Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
 (def- xa-obj-x64-compact-stubs (alts rt-fns acc)
@@ -614,9 +612,13 @@
          (t0 (xa-air-m4b-tramp-clo-ir-opts nil tc-r15-p))
          (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p (or lib-p has-ffi)))
          (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 tc-r15-p (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))))
-         (t3 (if (or uses-jit-p (xa-obj-x64-shani-needed-p lmod rt-mod))
-               (xa-air-m4b-tramp-shani-ir t2)
-               t2))
+         (t-refs (if uses-jit-p nil (xa-obj-x64-rt-refs lmod rt-mod)))
+         (t2b (if (or uses-jit-p (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" t-refs))))
+                (xa-rt-crc32c-hw-onto t2)
+                t2))
+         (t3 (if (or uses-jit-p (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" t-refs))))
+               (xa-air-m4b-tramp-shani-only-ir t2b)
+               t2b))
          (cstubs (if (null link-mode) nil (xa-obj-x64-compact-stubs (xa-air-rt-compact-all-alts) (xa-air-mod-funcs rt-mod) nil)))
          (tramp-ir0 (xa-append-fast (reverse t3) (xa-append-fast cstubs (cdr pswap))))
          (tramp-ir (if (and (not win64-p) (xa-rt-ffi-bmi2-needed-p-fns (xa-air-mod-funcs rt-mod)))
