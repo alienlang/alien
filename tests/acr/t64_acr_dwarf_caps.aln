@@ -483,12 +483,14 @@
         (chk t1 (cat "--acr without --check-contracts leaves contracts inert [" tag "]")
           (and (fx= (at x2 0) 0) (equal (s/trim (at x2 1)) "(42 -2 6 5 -2)\ncrasher=normal")) (both x2))))))
 
-;; Flag combinations that stay rejected: --trace, --xao-cache, and --acr --lib objects with --caps / -g.
+;; Flag combinations that stay rejected: --trace, -g with --xao-cache, --acr-rt-qos with --xao-cache, and --acr --lib objects with --caps / -g.
 (def- fail-closed ((tly Tally) (ctx Ctx)) -> Tally (!io !fs !exec)
   (let* ((src (wp ctx "act.aln"))
          (cases (list (cons (list "--trace" "worker-sum" "--bin" (wp ctx "fc0")) "--acr does not support --trace")
                       (cons (list "-g" "--xao-cache" (wp ctx "xao") "--bin" (wp ctx "fc1"))
-                            "--acr cannot be combined with --xao-cache")
+                            "-g is not supported with --xao-cache")
+                      (cons (list "--acr-rt-qos" "--xao-cache" (wp ctx "xao") "--bin" (wp ctx "fc1b"))
+                            "--acr-rt-qos cannot be combined with --xao-cache")
                       (cons (list "--lib" "--caps" "none" "--out-obj" (wp ctx "fc2.o"))
                             "does not support --caps (other than all), --check-contracts or -g")
                       (cons (list "--lib" "-g" "--out-obj" (wp ctx "fc3.o"))

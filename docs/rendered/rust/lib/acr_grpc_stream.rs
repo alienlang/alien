@@ -373,9 +373,9 @@ pub mod acr_grpc_stream {
         16777216
     }
 
-    /// Total unread request bytes held in a streaming input buffer and its decoded message queue.
+    /// Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
     pub fn grpc_in_buffered(buf: GrpcInput, mq: MsgQueue) -> i64 {
-        al_wrap((al_wrap((grpcinput_prefix(buf).len() + grpcinput_buffered(buf))) + msgqueue_bytes(mq)))
+        al_wrap((al_wrap((grpcinput_prefix(buf).len() + grpcinput_buffered(buf))) + al_wrap((msgqueue_bytes(mq) + al_wrap((msgqueue_count(mq) * 64))))))
     }
 
     /// Subtract released bytes from a connection buffer counter, clamping at zero.

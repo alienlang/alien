@@ -3753,14 +3753,14 @@ fn xav_a64_x9_live_in_p(cfg: Vec<Val>, env: XaiStrSet, live: XaiIntSet, k: i64) 
 /// and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 /// xav-a64-verify-fn instead of indexing the function twice.
 // local
-fn xav_a64_x9_cfg(fe: Val) -> Vec<Val> {
+fn xav_a64_x9_cfg(fe: Val, strict_p: bool) -> Vec<Val> {
     if (!(pairp(fe) && (xav_list_len(fe) >= 5) && stringp(nth(0, fe)) && pairp(nth(4, fe)))) {
         None
     } else {
         let insts = nth(4, fe);
         let imap = apply(vec, insts);
         let n = imap.len();
-        if (!(xav_a64_precheck_loop(imap, 0, n, None, nth(0, fe)) == "")) {
+        if (!(xav_a64_precheck_loop(imap, 0, n, None, nth(0, fe), strict_p) == "")) {
             None
         } else {
             let ix = xav_a64_index_loop(insts, 0, 0, 0, None, None, HashMap::new(), HashMap::new());
@@ -3854,26 +3854,26 @@ fn xav_a64_env_round(cfgs: Vec<Val>, env: XaiStrSet, fresh: Val, added: XaiStrSe
 /// walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 /// dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 /// (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-pub fn xav_a64_env_cfgs(fents: Val, env: XaiStrSet) -> (Vec<Val>, XaiStrSet, XaiStrSet) {
-    xav_a64_env_cfgs_loop((if pairp(fents) { fents } else { None }), None, env, HashMap::new())
+pub fn xav_a64_env_cfgs(fents: Val, env: XaiStrSet, strict_p: bool) -> (Vec<Val>, XaiStrSet, XaiStrSet) {
+    xav_a64_env_cfgs_loop((if pairp(fents) { fents } else { None }), None, env, HashMap::new(), strict_p)
 }
 
 /// Loop of xav-a64-env-cfgs over the remaining entries `fents`.
 // local
-fn xav_a64_env_cfgs_loop(fents: Vec<Val>, cfgs: Vec<Val>, env: XaiStrSet, added: XaiStrSet) -> (Vec<Val>, XaiStrSet, XaiStrSet) {
+fn xav_a64_env_cfgs_loop(fents: Vec<Val>, cfgs: Vec<Val>, env: XaiStrSet, added: XaiStrSet, strict_p: bool) -> (Vec<Val>, XaiStrSet, XaiStrSet) {
     if (!pairp(fents)) {
         (cfgs, env, added)
     } else {
         let fe = head(fents);
         let nm = (if pairp(fe) { head(fe) } else { None });
-        let cfg = xav_a64_x9_cfg(fe);
+        let cfg = xav_a64_x9_cfg(fe, strict_p);
         if (pairp(cfg) &&
             stringp(nm) &&
             (!(al_truthy(&(xav_a64_env_fn_p(nm, env))))) &&
             al_truthy(&(xav_a64_x9_live_in_p(cfg, env, HashMap::new(), al_wrap((nth(2, cfg) + 2)))))) {
-            xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), map_put(env, concat("\n", nm), true), map_put(added, nm, true))
+            xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), map_put(env, concat("\n", nm), true), map_put(added, nm, true), strict_p)
         } else {
-            xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), env, added)
+            xav_a64_env_cfgs_loop(tail(fents), cons(cons(nm, cfg), cfgs), env, added, strict_p)
         }
     }
 }

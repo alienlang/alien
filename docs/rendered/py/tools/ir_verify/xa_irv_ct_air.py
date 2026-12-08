@@ -1084,11 +1084,12 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_keccak_sponge") or
         al_equal(name, "rt_b_bytes_sha512") or
         al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_bytes_sha1") or
         al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x") or
         al_equal(name, "rt_b_bytes_keccak_xof4x")):
         return "keccak"
-    elif al_equal(name, "rt_b_hmac_sha256"):
+    elif (al_equal(name, "rt_b_hmac_sha256") or al_equal(name, "rt_b_bytes_hmac_sha1")):
         return "hmac"
     elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):
         return "blake2b"
@@ -1376,6 +1377,7 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
         al_equal(name, "rt_b_bytes_sha512") or
         al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_bytes_sha1") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
     c2 = (
@@ -1392,9 +1394,9 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
     cs, cfx = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, True)
     return (xct_rg_put((xct_viol(c3, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c3), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 
-# CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-# key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-# `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+# CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+# pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+# hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     k = xct_base_ids(xct_arg(args, 0))
     m = xct_base_ids(xct_arg(args, 1))
@@ -1405,7 +1407,8 @@ def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str)
     mc, mcfx = xct_rg_read_loop(c1, m, 16, None, True)
     c2 = (xct_viol(c1, (where + ": secret key length passed to " + name)) if al_truthy(ks) else c1)
     c3 = (xct_viol(c2, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c2)
-    return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, 32, True)))
+    dlen = (20 if al_equal(name, "rt_b_bytes_hmac_sha1") else 32)
+    return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, dlen, True)))
 
 # CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
 # (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
@@ -1442,9 +1445,11 @@ def xct_rt_blake2b(c: XaiCfgMap, name: str, args: list[Any], site: str, where: s
     cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
     return (xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 
-# Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+# Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 def xct_hash_ln(name: str, a3):
-    if al_equal(name, "rt_b_sha256"):
+    if al_equal(name, "rt_b_bytes_sha1"):
+        return map_put({}, 20, True)
+    elif al_equal(name, "rt_b_sha256"):
         return map_put({}, 32, True)
     elif al_equal(name, "rt_b_bytes_sha512"):
         return map_put({}, 64, True)
