@@ -1277,16 +1277,13 @@ func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 		alEqual(op, "l.srem") ||
 		alEqual(op, "l.urem")) {
 		return alCons("rt_div_zero", acc)
-	} else if alTruthy(xaStrIn(
-		op,
-		"l.fma",
-		"l.fmsub",
-		"v.fma",
-		"l.f16.widen",
-		"l.f16.narrow",
-		"v.f16.widen",
-		"v.f16.narrow",
-	)) {
+	} else if (alEqual(op, "l.fma") ||
+		alEqual(op, "l.fmsub") ||
+		alEqual(op, "v.fma") ||
+		alEqual(op, "l.f16.widen") ||
+		alEqual(op, "l.f16.narrow") ||
+		alEqual(op, "v.f16.widen") ||
+		alEqual(op, "v.f16.narrow")) {
 		ty := nth(1, alHead(xaAirInstDsts(ins)))
 		lane := func() any { if pairp(ty) { return alStr(nth(1, ty)) }; return ty }()
 		lanes := func() any { if pairp(ty) { return nth(2, ty) }; return 1 }()

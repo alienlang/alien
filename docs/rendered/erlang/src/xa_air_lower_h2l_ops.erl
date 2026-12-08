@@ -3548,7 +3548,7 @@ xa_air_h2l_fpx_narrow(Op, Orig, Kmap, Dst, St) ->
 % local
 xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Cname, Blop, Cpred) ->
     case (al_truthy(Dst) andalso
-        al_truthy(xa_str_in(Cname, "rt_b_f64_fma", "rt_b_f32_fma")) andalso
+        ((Cname =:= "rt_b_f64_fma") orelse (Cname =:= "rt_b_f32_fma")) andalso
         (xa_list_len(Args) =:= 4)) of
         true -> xa_air_h2l_fpx_fma((Cname =:= "rt_b_f32_fma"), Args, OrigArgs, Kmap, Dst, Facts, Attrs, St0);
         false -> case (al_truthy(Dst) andalso (Cname =:= "rt_b_f16_bits_to_f32") andalso (xa_list_len(Args) =:= 2)) of

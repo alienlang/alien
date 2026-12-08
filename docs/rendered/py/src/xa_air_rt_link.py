@@ -1096,16 +1096,13 @@ def xa_air_rt_shake_fn_refs_inst(ins, acc):
         al_equal(op, "l.srem") or
         al_equal(op, "l.urem")):
         return cons("rt_div_zero", acc)
-    elif al_truthy(xa_str_in(
-        op,
-        "l.fma",
-        "l.fmsub",
-        "v.fma",
-        "l.f16.widen",
-        "l.f16.narrow",
-        "v.f16.widen",
-        "v.f16.narrow"
-    )):
+    elif (al_equal(op, "l.fma") or
+        al_equal(op, "l.fmsub") or
+        al_equal(op, "v.fma") or
+        al_equal(op, "l.f16.widen") or
+        al_equal(op, "l.f16.narrow") or
+        al_equal(op, "v.f16.widen") or
+        al_equal(op, "v.f16.narrow")):
         ty = nth(1, head(xa_air_inst_dsts(ins)))
         lane = (str(nth(1, ty)) if pairp(ty) else ty)
         lanes = (nth(2, ty) if pairp(ty) else 1)
