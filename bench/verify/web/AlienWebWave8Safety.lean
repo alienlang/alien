@@ -4592,7 +4592,7 @@ theorem first_fault_wins (lim : Limits) (s : BrotliStream) (f : Fault) : limitsV
   have hbud : ¬ (0 ≥ workCap lim s - 1) := by unfold workCap; omega
   simp only [hlv, hho, hng, hbud, Bool.not_true, Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte] at hff
   have hhdr : StepRel lim (initCfg lim s) ⟨s, s.blocks, [], [], 1, workCap lim s - 1, 0, 0, 0, none, true⟩ :=
-    .headerOkStep _ rfl rfl hlv hho hle (by simp [initCfg, workCap])
+    .headerOkStep _ rfl rfl hlv hho hle (by dsimp only [initCfg]; omega)
   have hblk := scanBlockList_rel lim s (workCap lim s - 1) s.blocks [] 1 0 0 0 1
   simp only [List.length_nil] at hblk
   cases hsc : scanBlockList lim (workCap lim s - 1) s.blocks 0 1 0 0 0 1 with
@@ -4618,7 +4618,7 @@ theorem output_overflow_detected (lim : Limits) (s : BrotliStream) (k : Nat) : l
 theorem trailing_rejected (lim : Limits) (s : BrotliStream) (p : Nat) : limitsValid lim s → validThrough lim s p → p < s.length → decode lim s = .trailing := by
   intro hlv ⟨hho, hwin, hpad, hce, o', w', a', sc', e', p', hsc, hwk⟩ hlt
   have hhdr : StepRel lim (initCfg lim s) ⟨s, s.blocks, [], [], 1, workCap lim s - 1, 0, 0, 0, none, true⟩ :=
-    .headerOkStep _ rfl rfl hlv hho hwin (by simp [initCfg, workCap])
+    .headerOkStep _ rfl rfl hlv hho hwin (by dsimp only [initCfg, workCap]; omega)
   have hblk := scanBlockList_rel lim s (workCap lim s - 1) s.blocks [] 1 0 0 0 1
   simp only [List.length_nil] at hblk; rw [hsc] at hblk
   rcases hblk with ⟨out', _, hs1⟩
@@ -4886,8 +4886,9 @@ theorem sidecar_size_bound (bs out : List UInt8) : streamRun (pieces65535 bs) = 
   · cases h
   · cases h
     rcases splitChunkAux_props 65535 (by decide) bs.length bs (Nat.le_refl _) with ⟨hlen, _, hflat⟩
-    have hne_len : ((pieces65535 bs).filter (fun c => !c.isEmpty)).length ≤ (bs.length + 65534) / 65535 :=
-      Nat.le_trans (List.length_filter_le _ _) hlen
+    have hne_len : ((pieces65535 bs).filter (fun c => !c.isEmpty)).length ≤ (bs.length + 65534) / 65535 := by
+      have hk : bs.length + 65535 - 1 = bs.length + 65534 := by omega
+      rw [hk] at hlen; exact Nat.le_trans (List.length_filter_le _ _) hlen
     have hne_flat : ((pieces65535 bs).filter (fun c => !c.isEmpty)).flatten = bs := by
       rw [flatten_filter_nonempty]; exact hflat
     have hbody_le : (encodeBlocks (pieces65535 bs)).length ≤ bs.length + 5 * ((bs.length + 65534) / 65535) + 2 := by

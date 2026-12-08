@@ -20,7 +20,9 @@
   (import web.types :as wt)
   (import web.html :as html)
   (import web.compress_core :as cc)
+  (import web.mw :as mw)
   (import mvc.core :as core)
+  (import mvc.changeset :as chg)
   (import mvc.types :as mt)
   (import mvc.migrate :as mig)
   (import mvc.model :as mdl)
@@ -353,9 +355,15 @@
                  ((not (ac/admin-scope-ok-p t0 s)) (res/Err (fail ctx 403)))
                  (t (res/Ok (cons reg t0)))))))))
 
-  ;; Early refusal of a mutation before the step-up call (403, 404, 500), or nil to proceed.
+  ;; True iff the framework CSRF check ran on ctx (its raw or effective method is unsafe, the mvc.controller rule), so a
+  ;; mutation bound to a GET, HEAD or OPTIONS route answers 405 instead of acting on an unchecked request.
+  (def- csrf-checked-p ((ctx mt/MvcCtx)) -> bool
+    (not (and (mw/csrf-safe-method-p (wt/webreq-method (mt/mvcctx-req ctx))) (mw/csrf-safe-method-p (mt/mvcctx-effective-method ctx)))))
+
+  ;; Early refusal of a mutation before the step-up call (403, 404, 500, then 405 for a request the CSRF check never
+  ;; saw), or nil to proceed.
   (def admin-pre-gate ((reg-r (res/Result ac/AdminRegistry str)) (ctx mt/MvcCtx) (s ac/TenantScope)) -> (? mt/MvcResp)
-    (match (table-ctx reg-r ctx s) ((res/Err r) r) ((res/Ok _) nil)))
+    (match (table-ctx reg-r ctx s) ((res/Err r) r) ((res/Ok _) (if (csrf-checked-p ctx) nil (fail ctx 405)))))
 
   ;; GET <base>: the registered tables (names only).
   (def admin-index ((_svc app/MvcServices) (reg-r (res/Result ac/AdminRegistry str)) (base str) (ctx mt/MvcCtx) (s ac/TenantScope))
@@ -474,10 +482,18 @@
   (def- show-dl ((b html/SafeHtmlBuilder) (cs (list (pair str str)))) -> html/SafeHtmlBuilder
     (if (null cs) (html/html-sb-close b) (show-dl (html/html-sb-leaf (html/html-sb-leaf b 'dt (car (car cs))) 'dd (cdr (car cs))) (cdr cs))))
 
-  ;; Edit inputs (label and text input per :edit cell).
+  ;; Edit inputs: a label and a text input per :edit cell, or a textarea when the value holds a CR or LF, which a text
+  ;; input strips on submit (so a save of any other field would silently rewrite this one). The textarea body starts
+  ;; with the LF the HTML parser drops after <textarea>, so a value's own leading newline survives the round trip.
   (def- edit-inputs ((b html/SafeHtmlBuilder) (cs (list (pair str str)))) -> html/SafeHtmlBuilder
     (if (null cs) b
-      (edit-inputs (html/html-sb-form-input (html/html-sb-form-label b (car (car cs)) (car (car cs))) "text" (car (car cs)) (cdr (car cs)) t) (cdr cs))))
+      (let* ((k (car (car cs))) (v (cdr (car cs))) (b1 (html/html-sb-form-label b k k)))
+        (edit-inputs (if (line-break-p v) (html/html-sb-form-textarea b1 k (cat "\n" v)) (html/html-sb-form-input b1 "text" k v t))
+          (cdr cs)))))
+
+  ;; True iff s holds a CR or LF byte.
+  (def- line-break-p ((s str)) -> bool
+    (or (fx>= (bytes-find-byte s 0 10) 0) (fx>= (bytes-find-byte s 0 13) 0)))
 
   ;; GET <base>/:table/:id/edit: CSRF forms carrying _if_match for the :edit columns and for delete (405 read-only).
   (def admin-edit-form ((svc app/MvcServices) (reg-r (res/Result ac/AdminRegistry str)) (base str) (ctx mt/MvcCtx) (s ac/TenantScope))
@@ -536,24 +552,30 @@
               (priv (wt/resp-json 200 (if (equal tag "") "{\"ok\":true}" (cat "{\"ok\":true,\"etag\":" (json/quote-str (etag tag)) "}"))))
               (mt/mvc-resp-of (sess/session-cache-private (mt/mvcresp-web (ctrl/redirect-to path)))))))))))
 
-  ;; 422 with fixed validation texts only.
+  ;; 422 with fixed validation texts only; JSON is the canonical mvc.changeset document {"errors":{"field":[...]}}, one
+  ;; member per field even when several validators of one field failed (never a repeated object key).
   (def- invalid-resp ((ctx mt/MvcCtx) (es (list (pair str str)))) -> mt/MvcResp
-    (if (json-p ctx) (priv (wt/resp-json 422 (cat "{\"errors\":" (cells-json es) "}")))
+    (if (json-p ctx) (priv (wt/resp-json 422 (chg/cs-errors->json (errors-cs es (chg/cs-new 'admin 'update 0 0)))))
       (page-done 422 (html/html-sb-close (err-items (html/html-sb-open (page-open "validation failed") 'ul) es)))))
+
+  ;; Fixed (field . text) pairs folded in order into a changeset as its errors.
+  (def- errors-cs ((es (list (pair str str))) (cs (core/Changeset i64))) -> (core/Changeset i64)
+    (if (null es) cs (errors-cs (cdr es) (chg/cs-add-error cs (car (car es)) "admin" (cdr (car es))))))
 
   ;; <li> per fixed error text.
   (def- err-items ((b html/SafeHtmlBuilder) (es (list (pair str str)))) -> html/SafeHtmlBuilder
     (if (null es) b (err-items (html/html-sb-leaf b 'li (cdr (car es))) (cdr es))))
 
-  ;; Shared mutation path: a refused step-up is 403 before the pk parse and any Writer read (§5.9 step 3 before step
-  ;; 4), then the authoritative row read, the pure planner and the pinned batch.
+  ;; Shared mutation path: a request the CSRF check never saw is 405 and a refused step-up 403, both before the pk parse
+  ;; and any Writer read (§5.9 step 3 before step 4), then the authoritative row read, the pure planner and the batch.
   (def- mutate ((kind sym) (svc app/MvcServices) (reg-r (res/Result ac/AdminRegistry str)) (base str) (ctx mt/MvcCtx) (s ac/TenantScope)
                 (su ac/AdminStepUp) (edit (fn (i64 dbt/DbRow core/RawParams (list str)) ac/AdminEdit !pure))) -> mt/MvcResp (!io !actors)
     (match (table-ctx reg-r ctx s)
       ((res/Err r) r)
       ((res/Ok rt)
-       (if (match su ((ac/StepUpRefused) t) (_ nil)) (fail ctx 403)
-         (mutate-row kind svc base ctx s su edit (car rt) (cdr rt))))))
+       (cond ((not (csrf-checked-p ctx)) (fail ctx 405))
+             ((match su ((ac/StepUpRefused) t) (_ nil)) (fail ctx 403))
+             (t (mutate-row kind svc base ctx s su edit (car rt) (cdr rt)))))))
 
   ;; Mutation after the gate, scope and step-up: pk parse (404), authoritative row read (503), planner, pinned batch.
   (def- mutate-row ((kind sym) (svc app/MvcServices) (base str) (ctx mt/MvcCtx) (s ac/TenantScope) (su ac/AdminStepUp)
@@ -616,7 +638,12 @@
           ((eq k ':tenant-col)
            (if (and (= (len o) 2) (symbolp (nth 1 o))) (parse-table-opts nm (cdr opts) (put acc k (str (nth 1 o))))
              (adm-err ":tenant-col takes one column")))
-          (t (parse-table-opts nm (cdr opts) (put acc k (col-names (cdr o) (str k)))))))))
+          (t (let* ((cs (col-names (cdr o) (str k))) (dup (first-dup-of cs)))
+               (if (null dup) (parse-table-opts nm (cdr opts) (put acc k cs)) (adm-err (cat "duplicate column " dup " in " (str k))))))))))
+
+  ;; First element of xs that occurs again later in xs, or nil.
+  (def- first-dup-of (xs)
+    (cond ((null xs) nil) ((member (car xs) (cdr xs)) (car xs)) (t (first-dup-of (cdr xs)))))
 
   ;; Parse (:table N opts...).
   (def- parse-table (cl)
@@ -718,12 +745,40 @@
   (def- base-of (cfg)
     (let ((b (get cfg ':base)))
       (cond ((null b) "/admin")
-            ((and (stringp (car b)) (string-eq-at (car b) 0 "/") (> (len (car b)) 1) (not (= (byte (car b) (- (len (car b)) 1)) 47))) (car b))
-            (t (adm-err ":base must be an absolute path without a trailing slash")))))
+            ((and (null (cdr b)) (stringp (car b)) (string-eq-at (car b) 0 "/") (> (len (car b)) 1) (not (= (byte (car b) (- (len (car b)) 1)) 47))) (car b))
+            (t (adm-err "(:base p) takes one absolute path without a trailing slash")))))
 
-  ;; Full expansion of (defadmin Name clauses...).
+  ;; True iff clause value v is exactly one plain (non-keyword) symbol.
+  (def- one-sym-p (v) (and (pairp v) (null (cdr v)) (plain-syms-p v)))
+
+  ;; Name symbols of parsed tables.
+  (def- table-syms (ts) (if (null ts) nil (cons (car (car ts)) (table-syms (cdr ts)))))
+
+  ;; True iff a (:deps ...) value is one (d DepType) binding whose d avoids the expansion's reserved mvc_ names.
+  (def- deps-ok-p (deps)
+    (and (pairp deps) (null (cdr deps)) (pairp (car deps)) (= (len (car deps)) 2) (one-sym-p (list (car (car deps))))
+         (not (string-eq-at (str (car (car deps))) 0 "mvc_"))))
+
+  ;; "" when every single-valued clause holds exactly one well-formed value and no table repeats, else the diagnostic
+  ;; (an empty (:scope) would otherwise expand to TenantGlobal for every operator, and extra values would be ignored).
+  (def- clause-error (cfg tables)
+    (let ((dup (first-dup-of (table-syms tables))))
+      (cond
+        ((and (has cfg ':scope) (not (one-sym-p (get cfg ':scope)))) "(:scope fn) and (:tenant fn) take one function")
+        ((and (has cfg ':role) (not (one-sym-p (get cfg ':role)))) "(:role r) takes one role symbol")
+        ((and (has cfg ':services) (not (one-sym-p (get cfg ':services)))) ":services takes one accessor")
+        ((and (has cfg ':deps) (not (deps-ok-p (get cfg ':deps)))) "(:deps (d DepType)) takes one binding whose d does not start with mvc_")
+        ((not (null dup)) (cat "duplicate (:table " (str dup) ")"))
+        (t ""))))
+
+  ;; Full expansion of (defadmin Name clauses...): the clause shapes first, then the console.
   (def- expand-admin (name clauses)
-    (let* ((n (str name)) (cfg (parse-clauses clauses (map))) (tables (get-or cfg ':table nil))
+    (let* ((cfg (parse-clauses clauses (map))) (e (clause-error cfg (get-or cfg ':table nil))))
+      (if (equal e "") (expand-checked name cfg) (adm-err e))))
+
+  ;; Expansion of a clause map that passed clause-error.
+  (def- expand-checked (name cfg)
+    (let* ((n (str name)) (tables (get-or cfg ':table nil))
            (deps (get cfg ':deps)) (dpair (if (null deps) '(mvc_adm_s mvc.app/MvcServices) (car deps)))
            (d (car dpair)) (dtype (nth 1 dpair)) (sv (get cfg ':services))
            (svc (cond ((not (null sv)) (if (symbolp (car sv)) (list (car sv) d) (adm-err ":services takes one accessor"))) ((null deps) d)
@@ -733,7 +788,7 @@
       (cond
         ((not (and (pairp dpair) (= (len dpair) 2) (symbolp d))) (adm-err "(:deps (d DepType)) takes one binding"))
         ((null tables) (adm-err "at least one (:table ...) is required"))
-        ((not (and (pairp atid) (fixnump (car atid)) (>= (car atid) 10))) (adm-err "(:audit-table-id N) with N >= 10 is required"))
+        ((not (and (pairp atid) (null (cdr atid)) (fixnump (car atid)) (>= (car atid) 10))) (adm-err "(:audit-table-id N) with N >= 10 is required"))
         ((and (not (has cfg ':scope)) (tenant-table-p tables)) (adm-err "a :tenant-col table needs (:scope fn)"))
         ((and (not (has cfg ':step-up)) (edit-table-p tables))
          (adm-err "a console with :edit columns needs (:step-up fn accessor ...) or the explicit (:step-up :none)"))
