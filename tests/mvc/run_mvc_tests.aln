@@ -19,7 +19,9 @@
                "(def deny ((ctx m/MvcCtx)) -> m/MvcBeforeOutcome (m/mvc-halt (c/render-status 403 \"Denied\")))\n"))
         (action "(:action destroy ((ctx m/MvcCtx)) -> m/MvcResp (c/render-status 200 \"OK\"))")
         (app "(import mvc.app :as app)\n(app/defapp Boot (:routes routes dispatch) ")
-        (schema "(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) "))
+        (schema "(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64) (:col title str :permit (create) ")
+        (admin (cat "(import mvc.admin :as a)\n(import mvc.schema :as s)\n(s/defschema Entry (:table-id 10) (:pk id i64 :auto t :expose t)"
+                    " (:col title str :permit (create update) :expose t))\n(a/defadmin Probe (:audit-table-id 90) ")))
     (list
       (vec "defview disallowed tag" "(import mvc.view :as v)\n(v/defview probe () (:script \"text\"))"
            "mvc-html: disallowed tag")
@@ -46,7 +48,11 @@
       (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
       (vec "defapp :secret with :secret-env"
            (cat app "(:secret \"0123456789abcdef0123456789abcdef\") (:secret-env \"ALIEN_MVC_SECRET\"))")
-           "defapp: :secret and :secret-env are mutually exclusive"))))
+           "defapp: :secret and :secret-env are mutually exclusive")
+      (vec "defadmin mutable console without :step-up" (cat admin "(:table Entry (:list title) (:edit title) (:global)))")
+           "defadmin: a console with :edit columns needs (:step-up fn accessor ...) or the explicit (:step-up :none)")
+      (vec "defadmin :step-up :none with arguments" (cat admin "(:step-up :none x) (:table Entry (:edit title) (:global)))")
+           "defadmin: :step-up takes a function and static accessors"))))
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
@@ -370,6 +376,9 @@
                     (mk-alien-job env "mvc_warehouse_os_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln" "--run" "main"))
                     (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O2")
+                    (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O2")
+                    (mk-alien-job env "mvc_w8_admin_pure_test.aln -O2 GC64K" 'ret42 "42" nil
+                      (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" "tests/mvc/mvc_w8_admin_pure_test.aln" "--run" "main"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
@@ -383,12 +392,13 @@
                       (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O1")
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil
                         (list "-O1" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
                         (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
          (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
-         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core") nil)
+         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core" "admin_core") nil)
                         (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
                                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
                                       "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
@@ -409,7 +419,8 @@
                    (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O2" nil)
                    (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)))
+                   (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)))
          (acr-o1 (if fast nil
                    (list
                      (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
@@ -419,7 +430,8 @@
                      (mk-acr-job env dir "mvc_cache_repo_acr_test" "-O1" nil)
                      (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil))))
+                     (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil))))
          (ap-jobs (list
                     (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))
