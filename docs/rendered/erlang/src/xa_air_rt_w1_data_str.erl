@@ -2147,7 +2147,18 @@ xa_air_rt_w1d_crypto_part_02() ->
                     [store, i32, op, 20, [bswap32, [load, i32, st, 20]]],
                     [store, i32, op, 24, [bswap32, [load, i32, st, 24]]],
                     [store, i32, op, 28, [bswap32, [load, i32, st, 28]]]
-                ]
+                ],
+                [
+                    'let',
+                    [[base, i64, ['ptr->i64', scratch]], [wi, i64, 0]],
+                    [
+                        while,
+                        ['<', wi, 96],
+                        ['store-rel', i64, ['i64->ptr', ['+', base, wi]], 0, 0],
+                        ['set!', wi, ['+', wi, 8]]
+                    ]
+                ],
+                [fence]
             ]
         ],
         [

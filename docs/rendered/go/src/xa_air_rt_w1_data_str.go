@@ -4615,6 +4615,26 @@ func xaAirRtW1dCryptoPart02() any {
 						[]any{alSym("bswap32"), []any{alSym("load"), alSym("i32"), alSym("st"), 28}},
 					},
 				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("base"), alSym("i64"), []any{alSym("ptr->i64"), alSym("scratch")}},
+						[]any{alSym("wi"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("wi"), 96},
+						[]any{
+							alSym("store-rel"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("base"), alSym("wi")}},
+							0,
+							0,
+						},
+						[]any{alSym("set!"), alSym("wi"), []any{alSym("+"), alSym("wi"), 8}},
+					},
+				},
+				[]any{alSym("fence")},
 			},
 		},
 		[]any{
