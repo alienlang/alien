@@ -38,7 +38,7 @@
 ;; 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
 ;; every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
 (def xav-fp-mask ((fpm xai-fp-map)) -> i64
-  (if (fx= (map-len fpm) 0) 48 (xav-fp-mask-loop fpm 0 48)))
+  (if (xav-fpm-bare-p fpm) 48 (xav-fp-mask-loop fpm 0 48)))
 
 ;; Accumulate into `acc` the bit of every register from `r` up to 15 that `fpm` tracks as frame-derived.
 (def xav-fp-mask-loop ((fpm xai-fp-map) (r i64) (acc i64)) -> i64
@@ -48,7 +48,7 @@
 
 ;; Delete a single register `r`'s frame (`r`) and TC (`r+16`) provenance from `fpm` in O(1) without looping.
 (def xav-fpm-del-reg ((fpm xai-fp-map) (r i64)) -> xai-fp-map
-  (if (fx= (map-len fpm) 0)
+  (if (xav-fpm-bare-p fpm)
     fpm
     (let ((f1 (if (has fpm r) (del fpm r) fpm)))
       (if (has f1 (fx+ r 16)) (del f1 (fx+ r 16)) f1))))
@@ -67,7 +67,7 @@
 ;; Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
 ;; set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 (def xav-fpm-del-mask ((fpm xai-fp-map) (mask i64)) -> xai-fp-map
-  (if (or (fx= mask 0) (fx= (map-len fpm) 0))
+  (if (or (fx= mask 0) (xav-fpm-bare-p fpm))
     fpm
     (let* ((ret-rdi-fp (not (fx= (fxand mask 65536) 0)))
            (be (if ret-rdi-fp (get-or fpm 7 nil) nil))
@@ -87,13 +87,13 @@
 ;; offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
 ;; record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
 (def xav-fpm-tc-prov ((fpm xai-fp-map) (r i64))
-  (if (fx= (map-len fpm) 0) nil (get-or fpm (fx+ r 16) nil)))
+  (if (xav-fpm-bare-p fpm) nil (get-or fpm (fx+ r 16) nil)))
 
 ;; Exact catch-record kind of register `r`: the kind of a TC pointer at offset 0 from its base, else nil ('raw and
 ;; offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
 ;; exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
 (def xav-fpm-tc-kind ((fpm xai-fp-map) (r i64))
-  (if (fx= (map-len fpm) 0)
+  (if (xav-fpm-bare-p fpm)
     nil
     (let ((p (get-or fpm (fx+ r 16) nil)))
       (if (and (pairp p) (equal (cdr p) 0)) (car p) nil))))
@@ -147,7 +147,7 @@
 ;; True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
 (def xav-tc-any-p ((fpm xai-fp-map) (mask i64) (r i64)) -> bool
   (cond
-    ((or (fx>= r 16) (fx= (fxshr mask r) 0) (fx= (map-len fpm) 0)) nil)
+    ((or (fx>= r 16) (fx= (fxshr mask r) 0) (xav-fpm-bare-p fpm)) nil)
     ((and (not (fx= (fxand mask (xav-bit r)) 0)) (has fpm (fx+ r 16))) t)
     (t (xav-tc-any-p fpm mask (fx+ r 1)))))
 
@@ -393,7 +393,7 @@
 ;; still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 ;; unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 (def xav-fpm-catch-changed ((fpm xai-fp-map)) -> xai-fp-map
-  (if (fx= (map-len fpm) 0) fpm (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts fpm) 0)))
+  (if (xav-fpm-bare-p fpm) fpm (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts fpm) 0)))
 
 ;; Turn the catch-record provenance ('ctop, 'cslot, 'cprev) of every register from `r` up to 15 into 'raw.
 (def xav-fpm-catch-changed-loop ((fpm xai-fp-map) (r i64)) -> xai-fp-map
@@ -402,6 +402,85 @@
     (let ((p (get-or fpm (fx+ r 16) nil)))
       (xav-fpm-catch-changed-loop (if (and (pairp p) (not (eq (car p) 'tcb))) (put fpm (fx+ r 16) 'raw) fpm)
         (fx+ r 1)))))
+
+;; Allocated but unwritten stack bytes of a function (fpm key 40, xav-amir-us-step): an ascending list of disjoint,
+;; non-adjacent entry_rsp-relative byte ranges `(lo . hi)`, nil when empty, so equal sets are `equal` lists.
+(def xav-fpm-us ((fpm xai-fp-map))
+  (if (fx= (map-len fpm) 0) nil (get-or fpm 40 nil)))
+
+;; `fpm` with its uninitialized stack byte set (key 40) replaced by `u`; the key is absent when `u` is empty.
+(def xav-fpm-us-put ((fpm xai-fp-map) u) -> xai-fp-map
+  (cond
+    ((not (null u)) (put fpm 40 u))
+    ((has fpm 40) (del fpm 40))
+    (t fpm)))
+
+;; True when `fpm` holds at most the unwritten stack byte set (key 40), which no provenance, label, catch or
+;; no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact for it.
+(def xav-fpm-bare-p ((fpm xai-fp-map)) -> bool
+  (let ((n (map-len fpm))) (or (fx= n 0) (and (fx= n 1) (has fpm 40)))))
+
+;; The reversed range list `acc` prepended onto `tail`.
+(def- xav-us-revapp (acc tail)
+  (if (null acc) tail (xav-us-revapp (cdr acc) (cons (car acc) tail))))
+
+;; Byte range set `u` with `[a, b)` added, overlapping and adjacent ranges coalesced; `acc` holds the kept ranges
+;; below `a`, reversed.
+(def xav-us-add (u (a i64) (b i64) acc)
+  (cond
+    ((fx>= a b) (xav-us-revapp acc u))
+    ((null u) (xav-us-revapp acc (list (cons a b))))
+    ((fx< (cdr (car u)) a) (xav-us-add (cdr u) a b (cons (car u) acc)))
+    ((fx< b (car (car u))) (xav-us-revapp acc (cons (cons a b) u)))
+    (t (xav-us-add (cdr u) (if (fx< (car (car u)) a) (car (car u)) a) (if (fx> (cdr (car u)) b) (cdr (car u)) b)
+         acc))))
+
+;; Byte range set `u` with `[a, b)` removed; `acc` holds the kept ranges below `a`, reversed.
+(def xav-us-sub (u (a i64) (b i64) acc)
+  (cond
+    ((or (null u) (fx>= a b)) (xav-us-revapp acc u))
+    ((fx<= (cdr (car u)) a) (xav-us-sub (cdr u) a b (cons (car u) acc)))
+    ((fx<= b (car (car u))) (xav-us-revapp acc u))
+    (t (let* ((lo (car (car u)))
+              (hi (cdr (car u)))
+              (acc1 (if (fx< lo a) (cons (cons lo a) acc) acc)))
+         (if (fx< b hi)
+           (xav-us-revapp acc1 (cons (cons b hi) (cdr u)))
+           (xav-us-sub (cdr u) a b acc1))))))
+
+;; Byte range set `u` without `[a, b)`, `u` itself (no allocation) when the two do not meet.
+(def xav-us-cut (u (a i64) (b i64))
+  (if (xav-us-hit-p u a b) (xav-us-sub u a b nil) u))
+
+;; True when byte range set `u` meets the non-empty byte range `[a, b)`.
+(def xav-us-hit-p (u (a i64) (b i64)) -> bool
+  (fx>= (xav-us-first-hit u a b) 0))
+
+;; Offset from `a` of the first byte of `[a, b)` in byte range set `u`, or -1 when none is.
+(def xav-us-first-hit (u (a i64) (b i64)) -> i64
+  (cond
+    ((or (null u) (fx>= a b) (fx<= b (car (car u)))) -1)
+    ((fx< a (cdr (car u))) (if (fx> (car (car u)) a) (fx- (car (car u)) a) 0))
+    (t (xav-us-first-hit (cdr u) a b))))
+
+;; Byte range set `u` without its bytes below `r`: the bytes an rsp increase to `r` frees.
+(def xav-us-drop-below (u (r i64))
+  (cond
+    ((null u) nil)
+    ((fx<= (cdr (car u)) r) (xav-us-drop-below (cdr u) r))
+    ((fx< (car (car u)) r) (cons (cons r (cdr (car u))) (cdr u)))
+    (t u)))
+
+;; Union of byte range sets `u` and `v`, the CFG join of fpm key 40: a byte left unwritten on some path stays so.
+(def xav-us-union (u v)
+  (cond
+    ((null v) u)
+    ((or (null u) (equal u v)) v)
+    (t (xav-us-union-loop u v))))
+
+;; Loop of xav-us-union adding the ranges of `v` one by one.
+(def- xav-us-union-loop (u v)
+  (if (null v) u (xav-us-union-loop (xav-us-add u (car (car v)) (cdr (car v)) nil) (cdr v))))
 
 ;; Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 (def- xav-fpm-merge-left ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map)) -> xai-fp-map
@@ -413,6 +492,8 @@
                  ((or (fx= k 36) (fx= k 37) (fx= k 39))
                   (let ((m (fxor va (get-or b k 0))))
                     (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
+                 ((fx= k 40)
+                  (let ((m (xav-us-union va (get-or b k nil)))) (if (equal m va) a (put a k m))))
                  ((and (has b k) (equal va (get b k))) a)
                  ((fx>= k 32) (del a k))
                  ((eq va 'raw) a)
@@ -429,6 +510,7 @@
         (let ((acc1 (cond
                       ((or (fx= k 36) (fx= k 37) (fx= k 39))
                        (let ((vb (get b k))) (if (fx= vb 0) acc (put acc k vb))))
+                      ((fx= k 40) (put acc k (get b k)))
                       ((fx>= k 32) acc)
                       (t (put acc k 'raw)))))
           (xav-fpm-merge-right (cdr ks) orig-a b acc1))))))
