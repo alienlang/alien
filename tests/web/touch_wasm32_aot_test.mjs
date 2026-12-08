@@ -402,7 +402,51 @@ async function runAdversarial() {
     assert.ok(fired, "fuel_zero: am_rt_* hook never fired, injection did not happen");
     assert.deepEqual(aot.p1, vm.p1, "fuel_zero: initial frame must match the VM");
     assert.deepEqual(aot.p2, { status: AM_ERR_FUEL, patch: null }, "fuel_zero: next entry must trap");
-    return count + 1;
+
+    // Wave 14E: Layout v2 dynamic pack-layout-flags + 18-arg make-style parity
+    // across Direct Wasm32 AOT and AMBC VM (LTR wrap -> RTL wrap + out-of-range fail-closed).
+    const mkLv2Src = (nextBad) => [
+      "(struct State (rtl i64) (bad i64))",
+      "(def init () -> State (make-State 0 0))",
+      "(def update ((s State) (ev Event)) -> (pair State (list Effect))",
+      "  (case (ev-kind ev)",
+      `    (2 (cons (make-State (if (= (State-rtl s) 0) 1 0) ${nextBad}) nil))`,
+      "    (t (cons s nil))))",
+      "(def box-item ((k i64) (w i64) (h i64)) -> VNode",
+      "  (v-node 0 k nil nil nil",
+      "    (make-style w h 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil))",
+      "(def view ((s State)) -> VNode",
+      "  (let* ((wmode (if (= (State-bad s) 0) 1 (State-bad s)))",
+      "         (fl (pack-layout-flags wmode 0 (State-rtl s))))",
+      "    (v-node 2 1 nil (vec (make-bind 2 1))",
+      "      (vec (box-item 10 1600 480) (box-item 11 1600 480) (box-item 12 1600 480))",
+      "      (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 fl)",
+      "      nil)))",
+    ].join("\n");
+    const compileLv2 = (nm, bad) => {
+      const pfx = path.join(dir, nm);
+      fs.writeFileSync(`${pfx}.aln`, mkLv2Src(bad));
+      for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+        const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${pfx}.aln`, `${pfx}.${ext}`], { encoding: "utf8" });
+        assert.equal(r.status, 0, `${tool} ${nm} failed: ${r.stderr}`);
+      }
+      return pfx;
+    };
+    const lv2OkPfx = compileLv2("layout_v2_dyn", 0);
+    const lv2Vm = await runVm(lv2OkPfx, AM_PROFILE_UI_V1);
+    const lv2Aot = await runAot(lv2OkPfx, AM_PROFILE_UI_V1);
+    assert.equal(lv2Vm.p1.status, AM_STATUS_PATCH_PENDING, "layout_v2_dyn: VM LTR must succeed");
+    assert.equal(lv2Vm.p2.status, AM_STATUS_PATCH_PENDING, "layout_v2_dyn: VM RTL tap must succeed");
+    assert.deepEqual(lv2Aot.p1, lv2Vm.p1, "layout_v2_dyn: Direct Wasm32 AOT LTR patch must match VM byte-for-byte");
+    assert.deepEqual(lv2Aot.p2, lv2Vm.p2, "layout_v2_dyn: Direct Wasm32 AOT RTL patch must match VM byte-for-byte");
+    // Out-of-range dynamic pack-layout-flags (wmode=3) must fail closed in both VM and Direct AOT!
+    const lv2BadPfx = compileLv2("layout_v2_bad", 3);
+    const lv2BadVm = await runVm(lv2BadPfx, AM_PROFILE_UI_V1);
+    const lv2BadAot = await runAot(lv2BadPfx, AM_PROFILE_UI_V1);
+    assert.deepEqual(lv2BadVm.p2, { status: AM_ERR_INVALID, patch: null }, "layout_v2_bad: VM must reject out-of-range dynamic pack-layout-flags");
+    assert.deepEqual(lv2BadAot.p2, { status: AM_ERR_INVALID, patch: null }, "layout_v2_bad: Direct AOT must reject out-of-range dynamic pack-layout-flags");
+
+    return count + 3;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
