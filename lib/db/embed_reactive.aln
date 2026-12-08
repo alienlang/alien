@@ -28,322 +28,53 @@
 ;;; and close(NULL) is a no-op. C callers should check alien_last_error() immediately
 ;;; after a call: an ABI or runtime fault can return the same zero value as a
 ;;; successful no-op, and the next export can reset the error.
+;;;
+;;; This module is the C-ABI facade: the implementation lives in db.embed_reactive_core,
+;;; which static --out-elf and --acr programs (where export-c is unavailable) import directly.
 
 (module db.embed_reactive
   (export react-open react-close react-subscribe-table react-unsubscribe react-put-i64 react-del
           react-poll-dirty react-result-i64 react-result-aux react-version
           react-revision react-dirty-mask)
 
-  ;; Header byte offsets: revision=0, dirty mask=8, active subscription count=16.
-  ;; Subscription offsets: table ID=0, next ID=8, kind=16, arg1=24, arg2=32,
-  ;; live low/aux=40/48, published low/aux=56/64, live/published version=72/80.
-  ;; Table offsets: row count=0, subscription head=8, pending count=16, dense
-  ;; (key,value) rows starting at 24. All fields are aligned 8-byte integers.
-
-  ;; Bounds the mask to 32 bits and indexes the fixed table directory.
-  (def- tables () -> i64 32)
-
-  ;; Bounds the per-handle, 1-based subscription directory.
-  (def- subscriptions () -> i64 64)
-
-  ;; Bounds the dense row array within each table record.
-  (def- rows () -> i64 256)
-
-  ;; Computes the subscription record's byte offset from a validated ID.
-  (def- sub-offset ((id i64)) -> i64
-    (fx+ 24 (fx* (fx- id 1) 88)))
-
-  ;; Computes the table record's byte offset (or the buffer size at table count).
-  (def- table-offset ((id i64)) -> i64
-    (fx+ (sub-offset (fx+ (subscriptions) 1))
-         (fx* id (fx+ 24 (fx* (rows) 16)))))
-
-  ;; Computes the row byte offset within the handle's dense table allocation.
-  (def- row-offset ((table i64) (index i64)) -> i64
-    (fx+ (fx+ table 24) (fx* index 16)))
+  (import db.embed_reactive_core :as core)
 
   ;; Opens an independent database using zero-filled, nonmoving native storage.
-  (def react-open () -> int !ffi
-    (ffi-alloc-buf (table-offset (tables))))
+  (def react-open () -> int !ffi (core/react-open))
 
   ;; Releases the whole handle, including all subscriptions, in one operation.
-  (def react-close ((h int)) -> i64 !ffi
-    (if (not (ffi-ptr-null? h)) (ffi-free-buf h (table-offset (tables))) nil)
-    0)
-
-  ;; Enforces the C word range for direct Alien calls with arbitrary-precision ints.
-  (def- signed-word? ((x int)) -> bool
-    (or (fixnump x) (and (>= x -9223372036854775808) (<= x 9223372036854775807))))
-
-  ;; Rejects NULL handles and table IDs outside the fixed directory.
-  (def- table-ok? ((h int) (id i64)) -> bool
-    (and (not (ffi-ptr-null? h)) (fx>= id 0) (fx< id (tables))))
-
-  ;; Rejects invalid or unsubscribed IDs before any access to a subscription record.
-  (def- sub-ok? ((h int) (id i64)) -> bool !ffi
-    (and (not (ffi-ptr-null? h)) (fx> id 0) (fx<= id (subscriptions))
-         (fx> (meta h (fx+ (sub-offset id) 16)) 0)))
-
-  ;; Loads a bounded metadata word; row keys, values and low result words use int.
-  (def- meta ((h int) (off i64)) -> i64 !ffi
-    (let ((x (ffi-read-i64 h off)))
-      (if (fixnump x) x (error "reactive handle metadata out of range"))))
-
-  ;; Finds a key's row index or returns -1 without reading unused slots.
-  (def- find-row ((h int) (table i64) (pk int) (i i64) (n i64)) -> i64 !ffi
-    (cond
-      ((fx>= i n) -1)
-      ((= pk (ffi-read-i64 h (row-offset table i))) i)
-      (t (find-row h table pk (fx+ i 1) n))))
-
-  ;; Converts a matching value to its count or sum contribution.
-  (def- contribution ((kind i64) (a int) (b int) (value int)) -> int
-    (if (and (<= a value) (<= value b)) (if (fx= kind 2) 1 value) 0))
-
-  ;; Computes an initial range aggregate with exact integer arithmetic.
-  (def- aggregate ((h int) (off i64) (n i64) (kind i64) (a int) (b int) (acc int)) -> int !ffi
-    (if (fx= n 0) acc
-      (aggregate h (fx+ off 16) (fx- n 1) kind a b
-                 (+ acc (contribution kind a b (ffi-read-i64 h off))))))
-
-  ;; Splits an exact sum into two signed storage words, preserving the low bits.
-  (def- split-sum ((n int)) -> (values int i64)
-    (cond
-      ((and (>= n 0) (<= n 9223372036854775807)) (values n 0))
-      ((and (< n 0) (>= n -9223372036854775808)) (values n -1))
-      (t (let* ((r (mod n 18446744073709551616))
-                (q (/ n 18446744073709551616)))
-           ;; At most 256 signed 64-bit rows, so the high word is a fixnum.
-           (values (if (> r 9223372036854775807) (- r 18446744073709551616) r)
-                   (if (fixnump q) q (error "reactive sum out of range")))))))
-
-  ;; Reconstructs an exact sum for incremental updates to a single row.
-  (def- join-sum ((lo int) (hi i64)) -> int
-    (if (if (< lo 0) (fx= hi -1) (fx= hi 0)) lo
-      (+ lo (* (+ hi (if (< lo 0) 1 0)) 18446744073709551616))))
-
-  ;; Evaluates a newly registered query against the current table contents.
-  (def- initial-result ((h int) (table i64) (kind i64) (a int) (b int)) -> (values int i64) !ffi
-    (let ((n (meta h table)))
-      (if (fx= kind 1)
-        (let ((i (find-row h table a 0 n)))
-          (if (fx< i 0) (values 0 0) (values (ffi-read-i64 h (fx+ (row-offset table i) 8)) 1)))
-        (let ((total (aggregate h (fx+ (row-offset table 0) 8) n kind a b 0)))
-          (if (fx= kind 3) (split-sum total) (values total 0))))))
-
-  ;; Finds the lowest unused 1-based subscription slot (kind == 0), or -2 when all 64 slots are active.
-  (def- find-free-sub ((h int) (id i64)) -> i64 !ffi
-    (cond
-      ((fx> id (subscriptions)) -2)
-      ((fx= (meta h (fx+ (sub-offset id) 16)) 0) id)
-      (t (find-free-sub h (fx+ id 1)))))
-
-  ;; Links a fully initialized subscription into slot id and publishes its initial snapshot.
-  (def- add-sub ((h int) (id i64) (tid i64) (kind i64) (a int) (b int)) -> i64 !ffi
-    (let* ((table (table-offset tid))
-           (off (sub-offset id))
-           (head (meta h (fx+ table 8)))
-           (active (meta h 16)))
-      (bind (value aux) (initial-result h table kind a b)
-        (ffi-write-i64 h off tid)
-        (ffi-write-i64 h (fx+ off 8) head)
-        (ffi-write-i64 h (fx+ off 16) kind)
-        (ffi-write-i64 h (fx+ off 24) a)
-        (ffi-write-i64 h (fx+ off 32) b)
-        (ffi-write-i64 h (fx+ off 40) value)
-        (ffi-write-i64 h (fx+ off 48) aux)
-        (ffi-write-i64 h (fx+ off 56) value)
-        (ffi-write-i64 h (fx+ off 64) aux)
-        (ffi-write-i64 h (fx+ off 72) 0)
-        (ffi-write-i64 h (fx+ off 80) 0)
-        (ffi-write-i64 h (fx+ table 8) id)
-        (ffi-write-i64 h 16 (fx+ active 1))
-        id)))
+  (def react-close ((h int)) -> i64 !ffi (core/react-close h))
 
   ;; Registers one table query in the lowest free slot without changing revision or dirtiness.
   (def react-subscribe-table ((h int) (tid i64) (kind i64) (a int) (b int)) -> i64 !ffi
-    (if (and (table-ok? h tid) (fx>= kind 1) (fx<= kind 3)
-             (signed-word? a) (signed-word? b) (or (fx= kind 1) (<= a b)))
-      (let ((slot (find-free-sub h 1)))
-        (if (fx< slot 0) -2 (add-sub h slot tid kind a b)))
-      -1))
+    (core/react-subscribe-table h tid kind a b))
 
-  ;; Walks a table's subscription chain to unlink target id from its predecessor.
-  (def- unlink-sub ((h int) (prev-next-off i64) (cur i64) (target i64) (next i64)) -> i64 !ffi
-    (cond
-      ((fx= cur 0) 0)
-      ((fx= cur target) (ffi-write-i64 h prev-next-off next) 1)
-      (t (let ((cur-next-off (fx+ (sub-offset cur) 8)))
-           (unlink-sub h cur-next-off (meta h cur-next-off) target next)))))
-
-  ;; Removes an active subscription, updates table pending/dirty metadata, and frees its slot for reuse.
-  (def react-unsubscribe ((h int) (id i64)) -> i64 !ffi
-    (if (not (sub-ok? h id)) -1
-      (let* ((off (sub-offset id))
-             (tid (meta h off))
-             (table (table-offset tid))
-             (next (meta h (fx+ off 8)))
-             (was-dirty (not (fx= (meta h (fx+ off 72)) (meta h (fx+ off 80)))))
-             (active (meta h 16)))
-        (unlink-sub h (fx+ table 8) (meta h (fx+ table 8)) id next)
-        (if was-dirty
-          (let* ((pending-off (fx+ table 16))
-                 (pending (fx- (meta h pending-off) 1))
-                 (mask (meta h 8))
-                 (new-mask (if (fx= pending 0) (fxxor mask (fxshl 1 tid)) mask)))
-            (ffi-write-i64 h pending-off pending)
-            (ffi-write-i64 h 8 new-mask)
-            0)
-          0)
-        (ffi-write-i64 h (fx+ off 8) 0)
-        (ffi-write-i64 h (fx+ off 16) 0)
-        (ffi-write-i64 h 16 (fx- active 1))
-        1)))
-
-  ;; A staged write set contains only results that really changed. It has no
-  ;; foreign pointers and is discarded before returning to the host.
-  (struct Update (off i64) (version i64) (low int) (aux i64))
-
-  ;; Computes the new result from a single row delta, leaving unrelated results alone.
-  (def- next-result ((h int) (off i64) (pk int) (old (? int)) (new (? int))
-                    (low int) (aux i64)) -> (values int i64) !ffi
-    (let ((kind (meta h (fx+ off 16)))
-          (a (ffi-read-i64 h (fx+ off 24))))
-      (if (fx= kind 1)
-        (cond
-          ((not (= a pk)) (values low aux))
-          ((null new) (values 0 0))
-          (t (values new 1)))
-        (let* ((b (ffi-read-i64 h (fx+ off 32)))
-               (before (if (null old) 0 (contribution kind a b old)))
-               (after (if (null new) 0 (contribution kind a b new))))
-          (cond
-            ((= before after) (values low aux))
-            ((fx= kind 2) (values (+ low (- after before)) 0))
-            (t (split-sum (+ (join-sum low aux) (- after before)))))))))
-
-  ;; Traverses only the touched table's subscriptions; prepares all arithmetic and
-  ;; allocations before committing any row, result, version or dirty metadata.
-  (def- stage-updates ((h int) (id i64) (pk int) (old (? int)) (new (? int))
-                       (updates (list Update)) (pending i64)) -> (values (list Update) i64) !ffi
-    (if (fx= id 0) (values updates pending)
-      (let* ((off (sub-offset id))
-             (next (meta h (fx+ off 8)))
-             (low (ffi-read-i64 h (fx+ off 40)))
-             (aux (meta h (fx+ off 48))))
-        (bind (new-low new-aux) (next-result h off pk old new low aux)
-          (if (and (= low new-low) (fx= aux new-aux))
-            (stage-updates h next pk old new updates pending)
-            (let* ((version (meta h (fx+ off 72)))
-                   (fresh (fx= version (meta h (fx+ off 80)))))
-              (stage-updates h next pk old new
-                             (cons (make-update off (fx+ version 1) new-low new-aux) updates)
-                             (if fresh (fx+ pending 1) pending))))))))
-
-  ;; Applies the staged subscription writes without allocating or reading new data.
-  (def- apply-updates ((h int) (updates (list Update))) -> i64 !ffi
-    (if (null updates) 0
-      (let* ((u (car updates))
-             (off (update-off u)))
-        (ffi-write-i64 h (fx+ off 40) (update-low u))
-        (ffi-write-i64 h (fx+ off 48) (update-aux u))
-        (ffi-write-i64 h (fx+ off 72) (update-version u))
-        (apply-updates h (cdr updates)))))
-
-  ;; Replaces one dense row. Delete supplies the old last row as its replacement.
-  (def- write-row ((h int) (off i64) (pk int) (value int)) -> i64 !ffi
-    (ffi-write-i64 h off pk)
-    (ffi-write-i64 h (fx+ off 8) value)
-    0)
-
-  ;; Publishes one serial commit after validation and staging, with no allocating
-  ;; computations between the first foreign write and the final revision store.
-  (def- commit ((h int) (tid i64) (i i64) (n i64) (pk int) (old (? int)) (new (? int))) -> i64 !ffi
-    (let ((rev (meta h 0)))
-      (if (fx= rev 1152921504606846975) -3
-        (let* ((table (table-offset tid))
-               (new-n (cond ((null new) (fx- n 1)) ((null old) (fx+ n 1)) (t n)))
-               (last (row-offset table (fx- n 1)))
-               (move (and (null new) (fx< i new-n)))
-               (write-pk (if move (ffi-read-i64 h last) pk))
-               (write-value (if (null new) (if move (ffi-read-i64 h (fx+ last 8)) 0) new)))
-          (bind (updates pending) (stage-updates h (meta h (fx+ table 8)) pk old new nil
-                                                (meta h (fx+ table 16)))
-            (let* ((mask (meta h 8))
-                   ;; OR keeps an already pending table dirty across later commits.
-                   (new-mask (if (fx> pending 0) (fxor mask (fxshl 1 tid)) mask)))
-              (if (or move (not (null new))) (write-row h (row-offset table i) write-pk write-value) 0)
-              (ffi-write-i64 h table new-n)
-              (apply-updates h updates)
-              (ffi-write-i64 h (fx+ table 16) pending)
-              (ffi-write-i64 h 8 new-mask)
-              (ffi-write-i64 h 0 (fx+ rev 1))
-              1))))))
+  ;; Removes an active subscription and frees its slot for reuse.
+  (def react-unsubscribe ((h int) (id i64)) -> i64 !ffi (core/react-unsubscribe h id))
 
   ;; Upserts a signed 64-bit value, leaving identical writes entirely untouched.
-  (def react-put-i64 ((h int) (tid i64) (pk int) (value int)) -> i64 !ffi
-    (if (not (and (table-ok? h tid) (signed-word? pk) (signed-word? value))) -1
-      (let* ((table (table-offset tid))
-             (n (meta h table))
-             (i (find-row h table pk 0 n)))
-        (if (fx< i 0)
-          (if (fx>= n (rows)) -2 (commit h tid n n pk nil value))
-          (let ((old (ffi-read-i64 h (fx+ (row-offset table i) 8))))
-            (if (= old value) 0 (commit h tid i n pk old value)))))))
+  (def react-put-i64 ((h int) (tid i64) (pk int) (value int)) -> i64 !ffi (core/react-put-i64 h tid pk value))
 
   ;; Deletes a key if present, keeping the remaining dense row array gap-free.
-  (def react-del ((h int) (tid i64) (pk int)) -> i64 !ffi
-    (if (not (and (table-ok? h tid) (signed-word? pk))) -1
-      (let* ((table (table-offset tid))
-             (n (meta h table))
-             (i (find-row h table pk 0 n)))
-        (if (fx< i 0) 0
-          (commit h tid i n pk (ffi-read-i64 h (fx+ (row-offset table i) 8)) nil)))))
-
-  ;; Publishes the latest result, acknowledging only this subscription's version.
-  (def- poll-updated ((h int) (off i64) (version i64)) -> i64 !ffi
-    (let* ((tid (meta h off))
-           (pending-off (fx+ (table-offset tid) 16))
-           (pending (fx- (meta h pending-off) 1))
-           (mask (meta h 8))
-           (new-mask (if (fx= pending 0) (fxxor mask (fxshl 1 tid)) mask))
-           (low (ffi-read-i64 h (fx+ off 40)))
-           (aux (meta h (fx+ off 48)))
-           (changed (or (not (= low (ffi-read-i64 h (fx+ off 56))))
-                        (not (fx= aux (meta h (fx+ off 64)))))))
-      (ffi-write-i64 h (fx+ off 56) low)
-      (ffi-write-i64 h (fx+ off 64) aux)
-      (ffi-write-i64 h (fx+ off 80) version)
-      (ffi-write-i64 h pending-off pending)
-      (ffi-write-i64 h 8 new-mask)
-      (if changed 1 0)))
+  (def react-del ((h int) (tid i64) (pk int)) -> i64 !ffi (core/react-del h tid pk))
 
   ;; Returns 1 only for a net result change since subscribe or the last poll.
-  (def react-poll-dirty ((h int) (id i64)) -> i64 !ffi
-    (if (not (sub-ok? h id)) -1
-      (let* ((off (sub-offset id))
-             (version (meta h (fx+ off 72))))
-        (if (fx= version (meta h (fx+ off 80))) 0 (poll-updated h off version)))))
+  (def react-poll-dirty ((h int) (id i64)) -> i64 !ffi (core/react-poll-dirty h id))
 
   ;; Returns the primary word from the last published query snapshot.
-  (def react-result-i64 ((h int) (id i64)) -> int !ffi
-    (if (sub-ok? h id) (ffi-read-i64 h (fx+ (sub-offset id) 56)) 0))
+  (def react-result-i64 ((h int) (id i64)) -> int !ffi (core/react-result-i64 h id))
 
   ;; Returns lookup presence or the high sum word from the published snapshot.
-  (def react-result-aux ((h int) (id i64)) -> i64 !ffi
-    (if (sub-ok? h id) (meta h (fx+ (sub-offset id) 64)) 0))
+  (def react-result-aux ((h int) (id i64)) -> i64 !ffi (core/react-result-aux h id))
 
   ;; Reports the live result version, independent of polling.
-  (def react-version ((h int) (id i64)) -> i64 !ffi
-    (if (sub-ok? h id) (meta h (fx+ (sub-offset id) 72)) -1))
+  (def react-version ((h int) (id i64)) -> i64 !ffi (core/react-version h id))
 
   ;; Reports the number of successful, non-no-op row mutations on this handle.
-  (def react-revision ((h int)) -> i64 !ffi
-    (if (ffi-ptr-null? h) -1 (meta h 0)))
+  (def react-revision ((h int)) -> i64 !ffi (core/react-revision h))
 
   ;; Reports tables with pending subscription versions without consuming them.
-  (def react-dirty-mask ((h int)) -> i64 !ffi
-    (if (ffi-ptr-null? h) -1 (meta h 8)))
+  (def react-dirty-mask ((h int)) -> i64 !ffi (core/react-dirty-mask h))
 
   (export-c "alndb_react_open" react-open () -> c-ptr)
   (export-c "alndb_react_close" react-close ((handle c-ptr)) -> void)
