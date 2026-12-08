@@ -438,7 +438,9 @@ def xcl_a64_simd(w: int):
         o = xcl_ab(w, 12, 5)
         return xcl_a4([rd], (
             [rd, rn]
-            if (al_num_eq(o, 3) or (al_truthy(member(o, [18, 20, 22])) and al_num_eq(xcl_ab(w, 30, 1), 1)))
+            if (al_num_eq(o, 3) or
+                al_num_eq(o, 6) or
+                (al_truthy(member(o, [18, 20, 22])) and al_num_eq(xcl_ab(w, 30, 1), 1)))
             else [rn]
         ), "simd 2-misc")
     elif al_num_eq((w & 2671643648), 238028800):

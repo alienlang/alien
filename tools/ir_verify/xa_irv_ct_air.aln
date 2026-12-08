@@ -604,6 +604,30 @@
                (xct-mk nil 7 0 nil t nil nil)))
       (t (values c (xct-pub))))))
 
+;; Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
+;; Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
+;; and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
+(def xct-tc-load-span-loop ((c xai-cfg-map) (slots list) (where str) acc)
+  (if (null slots)
+    (values c acc)
+    (bind (c1 v) (xct-tc-load c (car slots) where)
+      (xct-tc-load-span-loop c1 (cdr slots) where (if (null acc) v (xct-join acc v))))))
+
+(def xct-tc-load-span ((c xai-cfg-map) (off i64) (w i64) (where str))
+  (if (and (fx= (fxand off 7) 0) (fx= w 8))
+    (xct-tc-load c off where)
+    (bind (c1 v) (xct-tc-load-span-loop c (xcb-span off w) where nil)
+      (values c1 (xct-mk (xct-s v) 0 0 nil (fx<= w 4) nil nil)))))
+
+;; True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
+(def xct-tc-any-secret-p ((c xai-cfg-map)) -> bool
+  (let ((r (get (get c "store") "tcb"))
+        (gs (get c "gs")))
+    (or (get c "unkst")
+        (and (not (null r)) (not (null (or (at r 0) (at r 1)))))
+        (xav-list-any-p (lambda (k) -> bool (let ((v (get gs k))) (and (not (null v)) (not (null (xct-s v))))))
+                        (map-keys gs)))))
+
 ;; True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
 ;; interned symbol (xsym_*), a BigInt literal (xbig_*) or the runtime's frozen empty-string root (rt_val_empty_str).
 ;; The value it holds points into constant data, which no code writes (the Level B counterpart of a Level A h.const).
@@ -1633,7 +1657,8 @@
       ((equal op "l.select") (xct-eval-select c dst args))
       ((or (equal op "l.alloc") (equal op "l.alloc.fill")) (xct-eval-alloc c op dst args))
       ((xct-float-op-p op) (xct-eval-float c op dsts args))
-      ((or (equal op "l.tc.load") (equal op "l.cycles") (equal op "l.cpu.has")) (xct-def-dsts c dsts (xct-pub)))
+      ((equal op "l.tc.load") (xct-def-dsts c dsts (if (get c "unkst") (xct-top) (xct-pub))))
+      ((or (equal op "l.cycles") (equal op "l.cpu.has")) (xct-def-dsts c dsts (xct-pub)))
       ((or (equal op "l.fence") (equal op "l.spin-hint")) c)
       ((equal op "l.tc.store") (xct-eval-tcstore c args))
       ((or (equal op "l.memcpy") (equal op "l.memset")) (xct-eval-mem c op args))
@@ -1663,10 +1688,10 @@
          (xct-def c1 (car (nth 1 dsts)) (xct-const 0))))
       (t (xct-def-dsts c dsts (xct-data avs))))))
 
-;; A secret store into the thread control block would make later runtime decisions secret: fail closed.
+;; A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed.
 (def xct-eval-tcstore ((c xai-cfg-map) (args list))
   (let ((v (xct-opnd c (xct-last args))))
-    (if (and (not (null v)) (xct-s v)) (xct-viol c (cat (xct-where c) ": secret store into the thread control block")) c)))
+    (if (and (not (null v)) (xct-store-taint c v)) (xct-viol c (cat (xct-where c) ": secret store into the thread control block")) c)))
 
 ;; memcpy/memset: a secret length or pointer is a sink; contents flow into the destination regions.
 (def xct-eval-mem ((c xai-cfg-map) (op str) (args list))

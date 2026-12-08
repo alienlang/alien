@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -346,15 +346,32 @@ def xcb_narrow(v, w: int, signed_p: bool):
     else:
         return xct_zext(v, al_wrap((w * 8)))
 
+# Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
+# unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+def xcb_tc_load_w(c: XaiCfgMap, st, off: int, w: int, signed_p: bool, where: str):
+    if (al_num_eq((off & 7), 0) and al_num_eq(w, 8)):
+        c1, v0 = xcb_tc_path_load(c, st, off, where)
+        return (c1, xca_tc_region_join(c1, v0))
+    else:
+        c1, v0 = xct_tc_load_span(c, off, w, where)
+        v1 = xca_tc_region_join(c1, v0)
+        return (c1, (xcb_narrow(v1, w, signed_p) if (w < 8) else v1))
+
 # Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
 def xcb_load(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, signed_p: bool, idx: int):
     c1 = xcb_addr_check(c, st, b, ix, idx)
     base = xcb_reg(st, b)
     so = xct_so(base)
+    tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(xcb_reg(st, ix)) if (ix >= 0) else None))
+    tco = (xca_tc_off(base, disp) if (al_truthy(tc_p) and (ix < 0)) else None)
     if ((not (so is None)) and (ix < 0)):
         return (c1, xcb_stack_load(st, al_wrap((so + disp)), w, signed_p))
     elif (not (so is None)):
         return (c1, xct_top())
+    elif (not (tco is None)):
+        return xcb_tc_load_w(c1, st, tco, w, signed_p, xcb_where(c, idx))
+    elif (al_truthy(tc_p) and al_truthy(xct_tc_any_secret_p(c1))):
+        return (c1, (xcb_narrow(xct_top(), w, signed_p) if (w < 8) else xct_top()))
     else:
         orel = xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w)
         s, fx = xct_rg_read_word(c1, xct_base_ids(base), orel, (w if (ix < 0) else 0))
@@ -456,11 +473,15 @@ def xcb_store(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, v, idx: int)
             (xct_fx(v) if al_num_eq(w, 8) else None)
         )
         c3 = (
-            map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v)))
+            xav_list_fold(
+                (lambda acc, s: map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))),
+                c2,
+                xcb_span(tco, w)
+            )
             if (not (tco is None))
             else c2
         )
-        st1 = (xcb_tc_path_store(st, tco, v) if ((not (tco is None)) and al_num_eq(w, 8)) else (xcb_drop_tc(st) if al_truthy(tc_p) else st))
+        st1 = (xcb_tc_path_store(st, tco, v) if ((not (tco is None)) and al_num_eq((tco & 7), 0) and al_num_eq(w, 8)) else (xcb_drop_tc(st) if al_truthy(tc_p) else st))
         if al_truthy(unk):
             return xcb_unk_store(c3, st1, v)
         else:
@@ -1113,16 +1134,26 @@ def xcb_step_global(c: XaiCfgMap, st, ins, idx: int):
         if al_num_eq(nth(2, ins), 0):
             return (c, xcb_set_vn(st, nth(1, ins), (xca_tc_region_join(c, xca_tc_av()) if al_truthy(c.get("unkst")) else xca_tc_av()), xcb_fresh(idx)), 0, None)
         else:
-            c1, v = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx))
-            return (c1, xcb_set_vn(st, nth(1, ins), xca_tc_region_join(c1, v), xcb_fresh(idx)), 0, None)
+            c1, v = xcb_tc_load_w(c, st, nth(2, ins), 8, None, xcb_where(c, idx))
+            return (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
     elif al_num_eq(op, 71):
+        off = nth(1, ins)
         v = xcb_reg(st, nth(2, ins))
+        fix_ok = al_or(
+            xct_tc_fix_slot_p(off, v),
+            lambda: (al_bool((not al_truthy(xct_s(v)))) if al_truthy(xct_tc_val_slot_p(off)) else None)
+        )
         c1 = (
             xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-            if (al_truthy(xct_s(v)) and (not al_truthy(xct_tc_fix_slot_p(nth(1, ins), v))))
+            if ((al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))) and (not al_truthy(fix_ok)))
             else c
         )
-        return (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), v))), xcb_tc_path_store(st, nth(1, ins), v), 0, None)
+        c2 = xav_list_fold(
+            (lambda acc, s: map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))),
+            c1,
+            xcb_span(off, 8)
+        )
+        return (c2, (xcb_tc_path_store(st, off, v) if al_num_eq((off & 7), 0) else xcb_drop_tc(st)), 0, None)
     elif al_num_eq(op, 150):
         return (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), xcb_tc_path_store(st, nth(1, ins), xct_const(nth(2, ins))), 0, None)
     elif al_num_eq(op, 15):

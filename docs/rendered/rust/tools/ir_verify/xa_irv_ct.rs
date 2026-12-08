@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -394,15 +394,34 @@ pub fn xcb_narrow(v: Val, w: i64, signed_p: bool) -> Val {
     }
 }
 
+/// Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
+/// unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+pub fn xcb_tc_load_w(c: XaiCfgMap, st: Val, off: i64, w: i64, signed_p: bool, where_: String) -> Val {
+    if (((off & 7) == 0) && (w == 8)) {
+        let (c1, v0) = xcb_tc_path_load(c, st, off, where_);
+        (c1, xca_tc_region_join(c1, v0))
+    } else {
+        let (c1, v0) = xct_tc_load_span(c, off, w, where_);
+        let v1 = xca_tc_region_join(c1, v0);
+        (c1, (if (w < 8) { xcb_narrow(v1, w, signed_p) } else { v1 }))
+    }
+}
+
 /// Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
 pub fn xcb_load(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, signed_p: bool, idx: i64) -> Val {
     let c1 = xcb_addr_check(c, st, b, ix, idx);
     let base = xcb_reg(st, b);
     let so = xct_so(base);
+    let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
+    let tco = (if (al_truthy(&(tc_p)) && (ix < 0)) { xca_tc_off(base, disp) } else { None });
     if ((!so.is_none()) && (ix < 0)) {
         (c1, xcb_stack_load(st, al_wrap((so + disp)), w, signed_p))
     } else if (!so.is_none()) {
         (c1, xct_top())
+    } else if (!tco.is_none()) {
+        xcb_tc_load_w(c1, st, tco, w, signed_p, xcb_where(c, idx))
+    } else if (al_truthy(&(tc_p)) && al_truthy(&(xct_tc_any_secret_p(c1)))) {
+        (c1, (if (w < 8) { xcb_narrow(xct_top(), w, signed_p) } else { xct_top() }))
     } else {
         let orel = xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w);
         let (s, fx) = xct_rg_read_word(c1, xct_base_ids(base), orel, (if (ix < 0) { w } else { 0 }));
@@ -530,11 +549,17 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
             (if (w == 8) { xct_fx(v) } else { None })
         );
         let c3 = if (!tco.is_none()) {
-            map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v)))
+            xav_list_fold(
+                (|acc: XaiCfgMap, s: i64| -> XaiCfgMap {
+                    map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))
+                }),
+                c2,
+                xcb_span(tco, w)
+            )
         } else {
             c2
         };
-        let st1 = (if ((!tco.is_none()) && (w == 8)) { xcb_tc_path_store(st, tco, v) } else { (if al_truthy(&(tc_p)) { xcb_drop_tc(st) } else { st }) });
+        let st1 = (if ((!tco.is_none()) && ((tco & 7) == 0) && (w == 8)) { xcb_tc_path_store(st, tco, v) } else { (if al_truthy(&(tc_p)) { xcb_drop_tc(st) } else { st }) });
         if al_truthy(&(unk)) {
             xcb_unk_store(c3, st1, v)
         } else {
@@ -1262,17 +1287,29 @@ pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         if (nth(2, ins) == 0) {
             (c, xcb_set_vn(st, nth(1, ins), (if al_truthy(&(c.get("unkst"))) { xca_tc_region_join(c, xca_tc_av()) } else { xca_tc_av() }), xcb_fresh(idx)), 0, None)
         } else {
-            let (c1, v) = xcb_tc_path_load(c, st, nth(2, ins), xcb_where(c, idx));
-            (c1, xcb_set_vn(st, nth(1, ins), xca_tc_region_join(c1, v), xcb_fresh(idx)), 0, None)
+            let (c1, v) = xcb_tc_load_w(c, st, nth(2, ins), 8, None, xcb_where(c, idx));
+            (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
         }
     } else if (op == 71) {
+        let off = nth(1, ins);
         let v = xcb_reg(st, nth(2, ins));
-        let c1 = if (al_truthy(&(xct_s(v))) && (!(al_truthy(&(xct_tc_fix_slot_p(nth(1, ins), v)))))) {
+        let fix_ok = al_or(
+            xct_tc_fix_slot_p(off, v),
+            || (if al_truthy(&(xct_tc_val_slot_p(off))) { (!al_truthy(&(xct_s(v)))) } else { None })
+        );
+        let c1 = if ((al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v)))) && (!al_truthy(&(fix_ok)))) {
             xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
         } else {
             c
         };
-        (map_put(c1, "gs", map_put(c1.get("gs"), nth(1, ins), xct_join(c1.get("gs").get(nth(1, ins)), v))), xcb_tc_path_store(st, nth(1, ins), v), 0, None)
+        let c2 = xav_list_fold(
+            (|acc: XaiCfgMap, s: i64| -> XaiCfgMap {
+                map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))
+            }),
+            c1,
+            xcb_span(off, 8)
+        );
+        (c2, (if ((off & 7) == 0) { xcb_tc_path_store(st, off, v) } else { xcb_drop_tc(st) }), 0, None)
     } else if (op == 150) {
         (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), xcb_tc_path_store(st, nth(1, ins), xct_const(nth(2, ins))), 0, None)
     } else if (op == 15) {
