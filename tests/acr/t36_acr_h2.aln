@@ -1083,6 +1083,9 @@
               (fake-write fd (cat s (h2/acr-h2-encode-frame 5 4 1 (cat (raw-be32 2) (hblk (rq "GET" "/pushed")))))))
              ((eq kind 'clen-mismatch)
               (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200") (cons "content-length" "5"))) (dfr 1 1 "abc"))))
+             ((or (eq kind 'body-head) (eq kind 'body-204) (eq kind 'body-304))
+              (let ((status (cond ((eq kind 'body-204) "204") ((eq kind 'body-304) "304") (t "200"))))
+                (fake-write fd (cat s (hfr 1 4 (list (cons ":status" status) (cons "content-length" "3"))) (dfr 1 1 "abc")))))
              (t nil))
        (send parent (FakeRep 'term (fake-wait-term fd (fakerd-rest r) 200)))))))
 
@@ -1135,7 +1138,7 @@
     (check (cat label ": connect") (not (null cli)))
     (if (null cli)
       nil
-      (let ((r (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 5000)))
+      (let ((r (h2/acr-h2-request-timeout cli (if (eq kind 'body-head) "HEAD" "GET") "/" (map) "" 5000)))
         (match r
           ((h2/H2Err d)
            (check (cat label ": " d) (and (not (equal d "request timeout")) (not (equal d "connection closed")))))
@@ -1158,6 +1161,9 @@
     (expect-cli-err 'ping-first "M11 non-SETTINGS first server frame rejected" 701 me)
     (expect-cli-err 'push "M11 PUSH_PROMISE with ENABLE_PUSH=0 rejected" 701 me)
     (expect-cli-err 'clen-mismatch "H2 client content-length mismatch rejected" 301 me)
+    (expect-cli-err 'body-head "H2 rejects DATA on HEAD despite matching content-length" 301 me)
+    (expect-cli-err 'body-204 "H2 rejects DATA on 204 despite matching content-length" 301 me)
+    (expect-cli-err 'body-304 "H2 rejects DATA on 304 despite matching content-length" 301 me)
     ;; HIGH #2 / MEDIUM #16: trailers kept apart, content-length kept, set-cookie values preserved.
     (let ((cli (fake-client 'trailers-ok me)))
       (if (null cli)

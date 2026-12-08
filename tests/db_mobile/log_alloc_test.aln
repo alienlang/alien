@@ -7,6 +7,7 @@
 ;;; frame (an allocating skip adds about 8 MB here). The counter is deterministic, unlike an out-of-memory test.
 ;;; Prints 0 on success, else a nonzero failure code.
 
+(import prof :as pf)
 (import sh :as sh)
 (import str :as s)
 
@@ -33,13 +34,10 @@
       (cat "    (if (scans log 100000 " (str k) ") 0 1)))"))
     "\n"))
 
-;; The ALLOC_BYTES value of one --gc-stats line, or -1.
+;; The ALLOC_BYTES counter of one --gc-stats line (parsed by lib/prof.aln), or -1.
 (def- alloc-of ((ln str)) -> i64
-  (let ((at-key (s/index-of ln "ALLOC_BYTES=")))
-    (if (fx< at-key 0)
-      -1
-      (let* ((rest (sub ln (fx+ at-key 12) (len ln))) (sp (s/index-of rest " ")))
-        (or (s/parse-uint (if (fx< sp 0) rest (sub rest 0 sp))) -1)))))
+  (let ((kv (assoc "ALLOC_BYTES" (pf/parse-gc-stats ln))))
+    (if (null kv) -1 (cdr kv))))
 
 ;; The --gc-stats lines of a run, in order.
 (def- gc-lines ((lines (list str)) (acc (list str))) -> (list str)

@@ -11,7 +11,10 @@
 ;;; review regressions: pinned consume of a read incarnation (ABA), enroll-only kept by a role change at factor-count 0,
 ;;; step 0 before Batch A, recovery codes only after Batch A committed, unsuspend inside Batch A (a regressed assertion
 ;;; never unsuspends), lockout step 5 no-refund retry and its fences, counter shard CAS retry, sid revocation over a
-;;; foreign owner tag, exact enroll-only routes and boot validation.
+;;; foreign owner tag, exact enroll-only routes and boot validation; red-team regressions: GET /auth/session recovering
+;;; a logged-out anonymous cookie, begin admission answering while a stalled on-revoke hook runs inside st-repair, a
+;;; prompt stop and per-uid deduplicated MtRepair, defadmin gated by auth-assurance-guard, the cleared CSRF token of
+;;; a signup context and defauth over a dependency named ctx.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_auth_acr_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_auth_acr_test.aln --run main
@@ -30,6 +33,8 @@
 (import web.unified :as unified)
 (import mvc.core :as core)
 (import mvc.types :as mvc)
+(import mvc.schema :as sc)
+(import mvc.admin :as adm)
 (import mvc.model :as mdl)
 (import mvc.migrate :as mig)
 (import mvc.router :as routes)
@@ -53,6 +58,23 @@
 ;; The generated auth controller.
 (af/defauth AuthCtrl (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
 
+;; defauth over a dependency named ctx (B-L3): the generated actions bind mvc_auth_ctx, so ctx stays the dependency.
+(af/defauth CtxAuthCtrl (:deps (ctx AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
+
+;; A read-only global table for the assurance-guarded admin console.
+(sc/defschema Note
+  (:table-id 960)
+  (:pk id i64 :auto t :expose t)
+  (:col title str :permit (create) :expose t))
+
+;; An operator console gated by Track D's assurance guard (B-M3: its (!io !actors !try) row fits defadmin's actions).
+(adm/defadmin AuthAdmin
+  (:deps (d AppDeps))
+  (:services appdeps-svc)
+  (:guard af/auth-assurance-guard appdeps-auth)
+  (:audit-table-id 961)
+  (:table Note (:list title) (:global)))
+
 ;; Integer body parameter k (0 when absent).
 (def- int-param ((ctx mvc/MvcCtx) (k str)) -> i64
   (match (core/rawparams-get-scalar (mvc/mvcctx-body-params ctx) k)
@@ -67,7 +89,9 @@
     (af/auth-stepup-with-password (appdeps-auth d) (appdeps-svc d) ctx (or (mvc/ctx-user-id ctx) 0)))
   (:action signup ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (match (af/auth-account-created! (appdeps-auth d) (appdeps-svc d) ctx (int-param ctx "uid"))
-      ((res/Ok c2) (mvc/make-mvcresp (wt/resp-json 200 "{\"ok\":true,\"rotated\":true}") (mvc/mvcctx-session c2) (mvc/FlashNone)))
+      ((res/Ok c2) (mvc/make-mvcresp (wt/resp-json 200 (cat "{\"ok\":true,\"rotated\":true,\"csrf\":" (json/quote-str (mvc/ctx-csrf c2))
+                                                          ",\"user\":" (if (null (mvc/mvcctx-user c2)) "0" "1") "}"))
+                     (mvc/mvcctx-session c2) (mvc/FlashNone)))
       ((res/Err e) (ctrl/render-status 401 e))))
   (:action secret ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (match (af/auth-assurance-guard (appdeps-auth d) (appdeps-svc d) ctx)
@@ -102,7 +126,9 @@
   (:post "/signup" (AppCtrl signup) :as signup :format :json)
   (:get "/app/secret" (AppCtrl secret) :as secret :format :json)
   (:get "/auth/session-export" (AppCtrl secret) :as session-export :format :json)
-  (:post "/app/role" (AppCtrl role) :as role :format :json))
+  (:post "/app/role" (AppCtrl role) :as role :format :json)
+  (:get "/auth/session-ctx" (CtxAuthCtrl session) :as auth-session-ctx :format :json)
+  (:get "/admin" (AuthAdmin index) :as admin-home))
 
 ;; Fail loudly with a descriptive message if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool
@@ -323,7 +349,7 @@
 ;; lib/web/alien_passkey.js is byte-equal to passkey-client-js, within 2,048 bytes, with no eval or innerHTML.
 (def- test-asset () -> bool (!fs-ro !try)
   (let ((js (af/passkey-client-js)) (file (match (res/from-try (xa-try (lambda () (read-file "lib/web/alien_passkey.js")))) ((res/Ok b) (if (stringp b) (str b) "")) (_ ""))))
-    (and (equal js file) (fx<= (len js) 2048) (not (has-p js "eval")) (not (has-p js "innerHTML")) (not (has-p js "Function("))
+    (and (equal js file) (fx<= (len js) 2048) (not (has-p js "eval")) (has-p js "if(r.userHandle&&r.userHandle.byteLength)") (not (has-p js "innerHTML")) (not (has-p js "Function("))
          (fx= (len (af/auth-compress-routes)) 1) (equal (af/auth-log-redact "/auth/oidc/x/callback" "code=c&state=s") "/auth/oidc/x/callback"))))
 
 ;; Step-up, TOTP enrollment under assurance 2, MFA completion, replay and recovery single use.
@@ -453,14 +479,20 @@
          (r1 (as/st-revoke-sid s 0 (mvc/sessiondata-sid anon) (fx+ now 3600) 0))
          (rot2 (as/st-rotate s anon ent now 7 1 nil nil (ac/make-factor 'password "" nil nil) nil (mf/plan-empty) (as/LkNone)))
          (b (browser e)) (lo (post e b "/auth/logout" "{}"))
-         (stale (post e b "/login" "{\"uid\":\"7\"}")))
+         (stale (post e b "/login" "{\"uid\":\"7\"}"))
+         (g (call e (br-c b) "GET" "/auth/session" nil ""))
+         (rec (make-br (http/httpreply-client g) (jget (http/httpreply-body g) "csrf")))
+         (again (post e rec "/login" "{\"uid\":\"7\"}")))
     (chk "logout of an authenticated sid commits" (match r0 ((res/Ok _) t) (_ nil)))
     (chk "a rotation after its sid's logout answers 401" (match rot ((res/Err st) (fx= st 401)) (_ nil)))
     (chk "logout of a slotless anonymous sid writes its slot" (match r1 ((res/Ok _) t) (_ nil)))
     (chk "a login rotation of a logged-out anonymous sid answers 401" (match rot2 ((res/Err st) (fx= st 401)) (_ nil)))
     (chk "anonymous logout over HTTP" (fx= (st lo) 200))
     (chk (cat "password login on the logged-out anonymous sid is refused (framework 403 or fence 401): " (bd stale))
-      (and (or (fx= (st stale) 401) (fx= (st stale) 403)) (not (has-p (bd stale) "rotated"))))))
+      (and (or (fx= (st stale) 401) (fx= (st stale) 403)) (not (has-p (bd stale) "rotated"))))
+    (chk (cat "GET /auth/session replaces a logged-out anonymous cookie: " (http/httpreply-body g))
+      (and (fx= (http/httpreply-status g) 200) (not (null (http/http-header g "set-cookie"))) (fx= (len (br-csrf rec)) 86)))
+    (chk (cat "the recovered session's CSRF token works (no stranded client): " (bd again)) (fx= (st again) 200))))
 
 ;; Enroll-only under require-mfa: signup rotates once with the grace row, the guard refuses until enrollment.
 (def- test-enroll-only ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
@@ -468,6 +500,8 @@
          (u21 (uid-of e (car su)))
          (g1 (call e (br-c (car su)) "GET" "/app/secret" nil ""))
          (g1b (call e (br-c (car su)) "GET" "/auth/session-export" nil ""))
+         (ga (call e (br-c (car su)) "GET" "/admin" nil ""))
+         (gx (call e (br-c (car su)) "GET" "/auth/session-ctx" nil ""))
          (tb (post e (car su) "/auth/totp/enroll/begin" "{}"))
          (secret (must "b32" (wa/base32-decode (jget (bd tb) "secret"))))
          (tc (post e (car tb) "/auth/totp/enroll/confirm" (cat "{\"code\":\"" (totp-now e secret) "\"}")))
@@ -475,6 +509,12 @@
     (chk (cat "signup under require-mfa: " (bd su)) (and (fx= (st su) 200) (fx= u21 21)))
     (chk (cat "guard refuses under enroll-only: " (http/httpreply-body g1)) (and (fx= (http/httpreply-status g1) 403) (has-p (http/httpreply-body g1) "mfa_enrollment_required")))
     (chk "enroll-only routes match exactly (no prefix)" (fx= (http/httpreply-status g1b) 403))
+    (chk (cat "signup returns a context without the stale CSRF token or a user: " (bd su))
+      (and (has-p (bd su) "\"csrf\":\"\"") (has-p (bd su) "\"user\":0")))
+    (chk (cat "defadmin runs auth-assurance-guard (enroll-only 403): " (http/httpreply-body ga))
+      (and (fx= (http/httpreply-status ga) 403) (has-p (http/httpreply-body ga) "mfa_enrollment_required")))
+    (chk (cat "defauth over a dependency named ctx: " (http/httpreply-body gx))
+      (and (fx= (http/httpreply-status gx) 200) (has-p (http/httpreply-body gx) "\"uid\":21")))
     (chk (cat "enrollment through the grace row: " (bd tc)) (fx= (st tc) 200))
     (chk "the enrolled session is admitted" (fx= (http/httpreply-status g2) 200))))
 
@@ -521,6 +561,75 @@
     (af/auth-flows-stop svc2 2000)
     (chk "row 33 repaired despite 32 failing rows ahead of it" (and (not (null u33)) (fx= (mf/dv-int u33 (mf/UC-DIRTY)) 0)))
     (chk "a failing row stays dirty" (and (not (null u1)) (fx> (mf/dv-int u1 (mf/UC-DIRTY)) 0)))))
+
+;; Revocation hook calls seen by a test (uid per call).
+(data HookSeen (HookCalled (uid i64)))
+
+;; A revocation hook reporting every call's uid to me and answering, after stall-ms, ok = nil (users stay dirty).
+(def- slow-hook-loop ((me (pid HookSeen)) (stall-ms i64)) -> bool (!actors !try)
+  (recv-match
+    ((as/AuthRevoke ref uid _ _ _ reply)
+     (progn (xa-try (lambda () (send me (HookCalled uid))))
+            (if (fx> stall-ms 0) (recv-match ((:after stall-ms) t)) t)
+            (xa-try (lambda () (send reply (as/HookAck ref nil))))
+            (slow-hook-loop me stall-ms)))))
+
+;; Calls for uid among the HookCalled messages received within wait-ms of each other (all others dropped).
+(def- count-seen ((uid i64) (n i64) (wait-ms i64)) -> i64 !actors
+  (recv-match ((HookCalled u) (count-seen uid (if (fx= u uid) (fx+ n 1) n) wait-ms)) ((:after wait-ms) n)))
+
+;; Monotonic milliseconds.
+(def- mono-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+;; B-H3: begin admission is its own actor, so a begin is admitted at once while a 1.5 s on-revoke hook stalls the
+;; maintenance actor inside st-repair (the shared actor answered 503 after 200 ms), and a stop is drained between two
+;; row repairs instead of after the whole pass.
+(def- test-admit-stall ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e)))
+         (_w (seed-dirty repo 2000 5000 3))
+         ((me (pid HookSeen)) (self))
+         ((hook (pid as/AuthRevokeMsg)) (spawn (lambda () (slow-hook-loop me 1500)) nil))
+         (cfg (af/auth-cfg-add-revoke-hook (env-acfg e) hook))
+         (svc2 (must "stalled svc" (af/auth-flows-start cfg (env-keys e) repo (self))))
+         (e2 (make-env (env-h e) cfg (env-keys e) svc2))
+         (b (browser e2))
+         (_p (recv-match ((:after 400) t)))
+         (t0 (mono-ms))
+         (gb (post e2 b "/auth/passkey/login/begin" "{}"))
+         (dt (fx- (mono-ms) t0))
+         (calls (count-calls 0))
+         (t1 (mono-ms))
+         (stopped (af/auth-flows-stop svc2 4000))
+         (dt-stop (fx- (mono-ms) t1)))
+    (chk (cat "a begin is admitted while a hook stalls st-repair: " (str (st gb)) " in " (str dt) " ms")
+      (and (fx= (st gb) 200) (fx< dt 1000)))
+    (chk (cat "the stalling hook was running when the begin arrived: " (str calls)) (fx>= calls 1))
+    (chk (cat "the maintenance actor stops between two row repairs: " (str dt-stop) " ms") (and stopped (fx< dt-stop 3500)))
+    (fx>= (count-calls 0) 0)))
+
+;; HookCalled messages already received (none waited for).
+(def- count-calls ((n i64)) -> i64 !actors
+  (recv-match ((HookCalled _) (count-calls (fx+ n 1))) ((:after 0) n)))
+
+;; B-H3: a flood of MtRepair for one dirty uid runs at most a few repairs (one per uid per second), not one per
+;; message.
+(def- test-repair-dedupe ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e)))
+         (_w (seed-dirty repo 2100 6000 1))
+         ((me (pid HookSeen)) (self))
+         ((hook (pid as/AuthRevokeMsg)) (spawn (lambda () (slow-hook-loop me 0)) nil))
+         (s0 (af/authrt-store rt))
+         (s (as/make-authstore repo 900 (as/authstore-keys s0) (as/authstore-caps s0) "member" (list hook)))
+         (m (as/maint-start s (self)))
+         (_f (repair-flood m 2100 50))
+         (n (count-seen 2100 0 1500))
+         (stopped (as/maint-stop m 3000)))
+    (chk (cat "50 MtRepair for one uid run 1..4 repairs: " (str n)) (and (fx>= n 1) (fx<= n 4)))
+    (chk "the maintenance actor stops" stopped)))
+
+;; Send n MtRepair uid.
+(def- repair-flood ((m (pid as/MaintMsg)) (uid i64) (n i64)) -> bool (!actors !try)
+  (if (fx<= n 0) t (progn (as/maint-repair m uid) (repair-flood m uid (fx- n 1)))))
 
 ;; Poll (100 ms steps, at most n) until auth_user row uid has dirty-gen 0; repair passes run on the 5 s tick.
 (def- wait-clean ((repo mdl/MvcRepo) (uid i64) (n i64)) -> bool (!io !actors)
@@ -860,6 +969,8 @@
       (test-revoke-collision e rt)
       (test-cfg e)
       (test-repair e)
+      (test-admit-stall e)
+      (test-repair-dedupe e rt)
       (test-writer-expiry (env-keys e))
       (chk "app stops" (shutdown e))))
   (let ((e2 (boot t)))

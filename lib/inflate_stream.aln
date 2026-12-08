@@ -154,30 +154,39 @@
               ((tb1 !i32-vec) (fill-stride tb0 (fx+ off sr) (fxshl 1 sl) (fx+ off (fxshl 1 sb)) (fxor (fxshl sym 5) sl))))
          (fill-sub cnt sorted l max-b rbits (fx+ pos 1) (fx- rem-l 1) (fx+ code 1) pfx off sb noff1 tb1)))))
 
-  ;; Build a canonical Huffman table from lens[off..off+n); allows empty/1-sym distance tables when allow-single=t.
-  (def- build-huff ((lens i32-vec) (off i64) (n i64) (rbits i64) (max-b i64) (allow-single bool))
-    -> (res/Result i32-vec str)
+  ;; Validate the canonical tree and size its lookup before allocating it. Only distance trees may be empty.
+  (def- plan-huff ((lens i32-vec) (off i64) (n i64) (rbits i64) (max-b i64) (kind sym))
+    -> (res/Result (pair i32-vec i64) str)
     (let* ((cnt (count-lens lens off 0 n (i32-vec-make 16 0)))
            (nz (fx- n (i32-vec-ref cnt 0)))
            (space (kraft-space cnt 1 max-b (fxshl 1 max-b))))
       (cond
         ((fx< space 0) (res/Err "deflate: oversubscribed Huffman tree"))
-        ((and (fx= nz 0) allow-single) (res/Ok (i32-vec-make 0 0)))
+        ((and (fx= nz 0) (eq kind 'distance)) (res/Ok (cons cnt 0)))
         ((fx= nz 0) (res/Err "deflate: empty Huffman tree"))
-        ((and (fx> space 0) (not (and allow-single (fx= nz 1) (fx= (i32-vec-ref cnt 1) 1))))
+        ((and (fx> space 0) (not (and (not (eq kind 'complete)) (fx= nz 1) (fx= (i32-vec-ref cnt 1) 1))))
          (res/Err "deflate: incomplete Huffman tree"))
         (t
-         (let* ((ssz (if (or (fx>= rbits max-b) (fx> space 0)) 0 (sub-size cnt (fx+ rbits 1) max-b rbits 0 0)))
-                (tsz (fx+ (fxshl 1 rbits) ssz))
-                ((offs !i32-vec) (len-offs cnt 1 max-b 0 (i32-vec-make 16 0)))
-                (sorted (sort-syms lens off 0 n offs (i32-vec-make n 0)))
-                ((tb0 !i32-vec) (fill-root-all cnt sorted 1 rbits 0 0 (i32-vec-make tsz 0)))
-                ((tb1 !i32-vec)
-                 (if (fx= ssz 0) tb0
-                   (fill-sub cnt sorted (fx+ rbits 1) max-b rbits (root-end-pos cnt 1 rbits 0)
-                             (i32-vec-ref cnt (fx+ rbits 1)) (fxshl (root-end-code cnt 1 rbits 0) 1)
-                             -1 0 0 (fxshl 1 rbits) tb0))))
-           (res/Ok tb1))))))
+         (let ((ssz (if (or (fx>= rbits max-b) (fx> space 0)) 0 (sub-size cnt (fx+ rbits 1) max-b rbits 0 0))))
+           (res/Ok (cons cnt (fx+ (fxshl 1 rbits) ssz))))))))
+
+  ;; Materialize a validated, budgeted lookup table using the exact size computed by plan-huff.
+  (def- fill-huff ((lens i32-vec) (off i64) (n i64) (rbits i64) (max-b i64) (plan (pair i32-vec i64))) -> i32-vec
+    (let ((cnt (car plan)) (tsz (cdr plan)))
+      (if (fx= tsz 0) (i32-vec-make 0 0)
+        (let* (((offs !i32-vec) (len-offs cnt 1 max-b 0 (i32-vec-make 16 0)))
+               (sorted (sort-syms lens off 0 n offs (i32-vec-make n 0)))
+               ((tb !i32-vec) (fill-root-all cnt sorted 1 rbits 0 0 (i32-vec-make tsz 0))))
+          (if (fx= tsz (fxshl 1 rbits)) tb
+            (fill-sub cnt sorted (fx+ rbits 1) max-b rbits (root-end-pos cnt 1 rbits 0)
+                      (i32-vec-ref cnt (fx+ rbits 1)) (fxshl (root-end-code cnt 1 rbits 0) 1)
+                      -1 0 0 (fxshl 1 rbits) tb))))))
+
+  ;; Build a fixed or code-length tree, which must be complete and has no second-level tables.
+  (def- build-huff ((lens i32-vec) (n i64) (rbits i64)) -> (res/Result i32-vec str)
+    (match (plan-huff lens 0 n rbits rbits 'complete)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok plan) (res/Ok (fill-huff lens 0 n rbits rbits plan)))))
 
   ;; Populate RFC 1951 fixed literal/length (288) or distance (32) code lengths.
   (def- fixed-lens-loop ((v !i32-vec) (i i64) (n i64) (dist bool)) -> !i32-vec
@@ -188,7 +197,7 @@
   ;; Build RFC 1951 fixed literal/length (9-bit root) or distance (5-bit root) lookup table.
   (def- make-fixed-table ((dist bool)) -> i32-vec
     (let ((lens (fixed-lens-loop (i32-vec-make (if dist 32 288) 0) 0 (if dist 32 288) dist)))
-      (match (build-huff lens 0 (if dist 32 288) (if dist 5 9) (if dist 5 9) nil)
+      (match (build-huff lens (if dist 32 288) (if dist 5 9))
         ((res/Ok tb) tb)
         ((res/Err _) (i32-vec-make 0 0)))))
 
@@ -479,7 +488,7 @@
               (step-loop st1 inp off pos end (fxshr bb 3) (fx- bc 3) max-chunk emitted out)))))
         ((fx< work 128) (fail-step st (df/DeflateWorkBudget)))
         (t
-         (match (build-huff (inflatest-cl-lens st) 0 19 7 7 nil)
+         (match (build-huff (inflatest-cl-lens st) 19 7)
            ((res/Err msg) (fail-step st (df/DeflateCorrupt msg)))
            ((res/Ok cltb)
             (let ((st1 (make-inflatest 4 0 0 (inflatest-win st) (inflatest-total-out st) (inflatest-max-out st)
@@ -504,16 +513,16 @@
         (let ((sl (inflatest-sym-lens st)) (hlit (inflatest-hlit st)) (hdist (inflatest-hdist st)))
           (if (fx= (i32-vec-ref sl 256) 0)
             (fail-step st (df/DeflateCorrupt "deflate: missing end-of-block symbol"))
-            (match (build-huff sl 0 hlit 9 15 nil)
+            (match (plan-huff sl 0 hlit 9 15 'literal)
               ((res/Err msg) (fail-step st (df/DeflateCorrupt msg)))
-              ((res/Ok lt)
-               (match (build-huff sl hlit hdist 9 15 t)
+              ((res/Ok lp)
+               (match (plan-huff sl hlit hdist 9 15 'distance)
                  ((res/Err msg) (fail-step st (df/DeflateCorrupt msg)))
-                 ((res/Ok dt)
-                  (let ((cost (fx+ (i32-vec-len lt) (i32-vec-len dt))))
-                    (if (fx< work cost)
+                 ((res/Ok dp)
+                  (let ((left (fx- work (fx+ (cdr lp) (cdr dp)))))
+                    (if (fx< left 0)
                       (fail-step st (df/DeflateWorkBudget))
-                      (step-loop (with-tables st lt dt (fx- work cost))
+                      (step-loop (with-tables st (fill-huff sl 0 hlit 9 15 lp) (fill-huff sl hlit hdist 9 15 dp) left)
                                  inp off pos end bb bc max-chunk emitted out)))))))))
         (let ((pk (peek-huff (inflatest-cl-tb st) 7 bb bc)))
           (cond

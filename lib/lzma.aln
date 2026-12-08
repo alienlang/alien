@@ -12,8 +12,28 @@
   (import lzma_symbol :as sym)
   (import lzma_chunks :as c)
 
-  ;; Source and boundaries of a validated range payload, plus the decoded output contract.
-  (struct Segment (input str) (end i64) (goal i64) (cap i64) (alone bool) (props m/Props) (stop i64))
+  ;; Source and boundaries of a validated range payload, plus the decoded output contract. While the history ring is
+  ;; smaller than its window, cap stops output where the ring ends and limit keeps the real output limit.
+  (struct Segment (input str) (end i64) (goal i64) (cap i64) (alone bool) (props m/Props) (stop i64)
+    (limit i64) (window i64))
+
+  ;; History follows the decoded bytes instead of the declared dictionary. Until the ring reaches the window it has
+  ;; never wrapped (position p sits at index p), so a doubling copy keeps every byte in place.
+  (def- reserve ((ring !u8-vec) (need i64) (win i64)) -> !u8-vec
+    (let ((size (len ring)))
+      (if (or (fx<= need size) (fx>= size win)) ring
+        (let ((grown (b/min-size win (if (fx> need (fx+ size size)) need (fx+ size size)))))
+          (u8-vec-blit-2d (u8-vec-make grown 0) 0 0 ring 0 0 size 1)))))
+
+  ;; First history allocation: the window, capped at 32 bytes per payload byte (at least 64 KiB, at most 16 MiB), so a
+  ;; tiny stream claiming a 64 MiB window cannot force that allocation; reserve grows it as decoded output needs.
+  (def- first-ring ((win i64) (payload i64)) -> !u8-vec
+    (u8-vec-make (b/min-size win (if (fx< payload 2048) 65536 (b/min-size 16777216 (fx* payload 32)))) 0))
+
+  ;; Output cap while the ring still grows (off is output length minus history position): where the ring ends, so the
+  ;; existing per-symbol cap check doubles as the growth trigger and the hot loop stays unchanged.
+  (def- ring-cap ((size i64) (win i64) (limit i64) (off i64)) -> i64
+    (if (fx< size win) (b/min-size limit (fx+ size off)) limit))
 
   ;; Fetches a validated history byte relative to the most recent dictionary reset.
   (defmacro previous (ring p d)
@@ -49,7 +69,8 @@
   ;; Completes one verified segment, continuing at the next LZMA2 chunk without copying the model or history.
   (def- complete ((seg Segment) (dp i64) (v !i32-vec) (ring !u8-vec) (dst !strbuf)) -> out/Emit
     (if (segment-alone seg) (out/Decoded (strbuf-to-str dst) (segment-end seg))
-      (chunks (segment-input seg) (segment-end seg) (segment-stop seg) dp (segment-props seg) v ring dst)))
+      (chunks (segment-input seg) (segment-end seg) (segment-stop seg) dp (segment-props seg) (segment-window seg)
+              v ring dst)))
 
   ;; Reads one symbol at a time. No write or history lookup precedes its full bounds check.
   (def- range-loop ((seg Segment) (dp i64) (v !i32-vec) (ring !u8-vec) (dst !strbuf)) -> out/Emit
@@ -87,23 +108,35 @@
            (complete seg dp v ring dst)
            (out/Invalid "lzma: invalid end marker")))
         ((or (fx> (fx+ n size) (segment-cap seg)) (and (fx>= goal 0) (fx> (fx+ n size) goal)))
-         (out/Invalid "lzma: output exceeds limit or declared size"))
+         (cap-hit seg dp v ring dst))
         ((fx= k 0) (let ((j (fxmod dp (len ring))))
                      (range-loop seg (fx+ dp 1) v (u8-vec-set ring j value) (strbuf-push-byte! dst value))))
         ((fx> d span) (out/Invalid "lzma: match outside dictionary history"))
         (t (range-loop seg (fx+ dp k) v (copy-match dp k d ring) (strbuf-push-backref! dst d k))))))
 
+  ;; Cold path of a decoded symbol that crosses the output cap: a real limit or goal overflow fails as before; at the
+  ;; end of a growing ring it enlarges the ring, then retries the same symbol under the new cap.
+  (def- cap-hit ((seg Segment) (dp i64) (v !i32-vec) (ring !u8-vec) (dst !strbuf)) -> out/Emit
+    (let* ((n (strbuf-len dst)) (goal (segment-goal seg)) (k (at v 9)) (size (if (fx= k 0) 1 k))
+           (span (if (fx< dp (len ring)) dp (len ring))) (win (segment-window seg)))
+      (if (or (fx>= (segment-cap seg) (segment-limit seg)) (and (fx>= goal 0) (fx> (fx+ n size) goal)))
+        (out/Invalid "lzma: output exceeds limit or declared size")
+        (let* (((ring !u8-vec) (reserve ring (fx+ dp size) win))
+               (cap (ring-cap (len ring) win (segment-limit seg) (fx- n dp))))
+          (output-symbol (segment-with-cap seg cap) dp n goal span v ring dst)))))
+
   ;; Begins a validated compressed LZMA2 chunk with the required range, state and dictionary resets.
-  (def- compressed ((s str) (ch c/Chunk) (stop i64) (dp i64) (props m/Props)
+  (def- compressed ((s str) (ch c/Chunk) (stop i64) (dp i64) (props m/Props) (win i64)
                      (v !i32-vec) (ring !u8-vec) (dst !strbuf)) -> out/Emit
-    (let* ((ctl (c/chunk-control ch)) (start (if (fx>= ctl 224) 0 dp))
-           (goal (fx+ (strbuf-len dst) (c/chunk-size ch))) (end (c/chunk-end ch))
+    (let* ((ctl (c/chunk-control ch)) (start (if (fx>= ctl 224) 0 dp)) (n0 (strbuf-len dst))
+           (goal (fx+ n0 (c/chunk-size ch))) (end (c/chunk-end ch))
            ((v !i32-vec) (if (fx>= ctl 160) (r/reset props) v))
            ((v !i32-vec) (r/begin s (c/chunk-payload ch) end v)))
-      (range-loop (make-segment s end goal goal nil props stop) start v ring dst)))
+      (range-loop (make-segment s end goal (ring-cap (len ring) win goal (fx- n0 start)) nil props stop goal win)
+                  start v ring dst)))
 
   ;; Chunk sizes, properties and reset ordering were checked by the no-allocation preflight.
-  (def- chunks ((s str) (p i64) (stop i64) (dp i64) (props m/Props) (v !i32-vec)
+  (def- chunks ((s str) (p i64) (stop i64) (dp i64) (props m/Props) (win i64) (v !i32-vec)
                  (ring !u8-vec) (dst !strbuf)) -> out/Emit
     (match (c/read-chunk s p stop)
       ((res/None) (out/Invalid "lzma2: invalid chunk"))
@@ -111,13 +144,13 @@
        (let ((ctl (c/chunk-control ch)) (q (c/chunk-payload ch)) (end (c/chunk-end ch)))
          (cond ((fx= ctl 0) (out/Decoded (strbuf-to-str dst) end))
                ((fx< ctl 128)
-                (let ((start (if (fx= ctl 1) 0 dp)))
-                  (chunks s end stop (fx+ start (c/chunk-size ch)) props v (copy-raw s q end start ring)
+                (let* ((start (if (fx= ctl 1) 0 dp)) (next (fx+ start (c/chunk-size ch))))
+                  (chunks s end stop next props win v (copy-raw s q end start (reserve ring next win))
                           (strbuf-push-slice! dst s q end))))
-               ((fx< ctl 192) (compressed s ch stop dp props v ring dst))
+               ((fx< ctl 192) (compressed s ch stop dp props win v ring dst))
                (t (match (m/properties (c/chunk-props ch))
                     ((res/None) (out/Invalid "lzma2: invalid properties"))
-                    ((res/Some prop) (compressed s ch stop dp prop v ring dst)))))))))
+                    ((res/Some prop) (compressed s ch stop dp prop win v ring dst)))))))))
 
   ;; Reads one LZMA2 block inside a container boundary, leaving the cursor just after its end marker.
   (def decode-block ((s str) (p i64) (end i64) (dict i64) (cap i64)) -> out/Emit
@@ -126,8 +159,9 @@
       ((res/Ok sz)
        (let ((n (cdr sz)) (q (car sz)))
          (if (fx= n 0) (out/Decoded "" q)
-           (chunks s p q 0 (m/make-props 3 0 2 93) (i32-vec-make 16 0)
-                   (u8-vec-make (b/min-size dict n) 0) (strbuf-new (b/min-size n 65536))))))))
+           (let ((win (b/min-size dict n)))
+             (chunks s p q 0 (m/make-props 3 0 2 93) win (i32-vec-make 16 0) (first-ring win (fx- q p))
+                     (strbuf-new (b/min-size n 65536)))))))))
 
   ;; Limits raw LZMA2 output and requires the end marker to terminate the supplied input.
   (def lzma2-decode-opts ((s str) (prop i64) (lim lim/CodecLimits)) -> (res/Result str str)
@@ -161,9 +195,11 @@
                           ((res/Some prop)
                            (if (fx= n 0)
                              (if (r/empty-alone? s 13) (res/Ok "") (res/Err "lzma: invalid empty payload"))
-                             (let (((v !i32-vec) (r/begin s 13 end (r/reset prop))))
-                               (match (range-loop (make-segment s end n cap t prop end) 0 v
-                                                  (u8-vec-make (b/min-size dict cap) 0) (strbuf-new 0))
+                             (let* (((v !i32-vec) (r/begin s 13 end (r/reset prop))) (win (b/min-size dict cap))
+                                    ((ring !u8-vec) (first-ring win (fx- end 13)))
+                                    (soft (ring-cap (len ring) win cap 0)))
+                               (match (range-loop (make-segment s end n soft t prop end cap win) 0 v ring
+                                                  (strbuf-new 0))
                                  ((out/Invalid err) (res/Err err))
                                  ((out/Decoded data _) (res/Ok data)))))))))))))
 

@@ -2,7 +2,7 @@
 ;;; Consumes acr_net + acr_http read-only (zero custom cryptography) and enforces pure policy gates from
 ;;; browser.net + browser.sec_url: DNS-rebind IP pinning (validating every resolved IP against
 ;;; UrlPolicy before connecting), per-hop redirect validation (max 5 hops, no HTTPS->HTTP downgrade),
-;;; canonical AlienBrowser Accept negotiation, and bounded whole-buffer decompression.
+;;; canonical AlienBrowser Accept negotiation, and bounded whole-buffer decompression (br, gzip, deflate).
 ;;; Compile callers with: build/alien --acr --lib-dir lib ...
 
 (module browser.net_live
@@ -32,6 +32,7 @@
   (import acr_quic :as quic)
   (import acr_ws :as ws)
   (import deflate :as z)
+  (import brotli :as br)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -145,7 +146,40 @@
   (def- trim-ce-hi ((s str) (lo i64) (hi i64)) -> i64
     (if (and (> hi lo) (let ((b (byte s (- hi 1)))) (or (= b 32) (= b 9)))) (trim-ce-hi s lo (- hi 1)) hi))
 
-  ;; Bounded gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
+  ;; Map every RFC 7932 BrotliOutcome to a fail-closed Result, re-checking the output ceiling on success.
+  (def- live-brotli-result ((o br/BrotliOutcome) (max-out i64)) -> (res/Result str str)
+    (match o
+      ((br/BrotliOk out)
+       (if (> (len out) max-out) (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget") (res/Ok out)))
+      ((br/BrotliOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))
+      ((br/BrotliWindowLimit) (res/Err "ERR_DECOMPRESS_BOMB: br window limit"))
+      ((br/BrotliWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: br work budget"))
+      ((br/BrotliUnsupported why) (res/Err (cat "ERR_BROTLI: unsupported stream feature " why)))
+      ((br/BrotliCorrupt why) (res/Err (cat "ERR_BROTLI: corrupt stream " why)))
+      ((br/BrotliTrailing) (res/Err "ERR_BROTLI: trailing bytes after final meta-block"))))
+
+  ;; Decode a live `Content-Encoding: br` body under Lean-verified `sec-brotli-budget-ok` pre-decode cap and 4 MiB window.
+  (def- live-brotli-decode ((raw-body str) (eff-max i64)) -> (res/Result str str)
+    (let* ((rl (len raw-body))
+           (mo
+             (cond
+               ((> eff-max 67108864) 67108864)
+               ((< eff-max 0) 0)
+               (t eff-max)))
+           (r20 (if (> rl 3355443) 67108864 (* rl 20)))
+           (rcap (if (> r20 262144) r20 262144))
+           (eff (if (< mo rcap) mo rcap)))
+      (match (br/brotli-dict-load)
+        ((res/Err e) (res/Err (cat "ERR_BROTLI: static dictionary self-check failed " e)))
+        ((res/Ok d)
+         (match (live-brotli-result (br/brotli-decompress-limits d raw-body eff 4194304) eff)
+           ((res/Err e) (res/Err e))
+           ((res/Ok out)
+            (if (= (vs/sec-brotli-budget-ok (if (> rl 100000000) 100000000 rl) (if (> (len out) 100000000) 100000000 (len out)) eff 22) 1)
+              (res/Ok out)
+              (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))))))))
+
+  ;; Bounded br/gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
   ;; Full RFC 8878 zstd decompression lives in the isolated pure decode domain (`browser.decode/decode-content-encoding`).
   (def- live-decompress-bounded ((encoding str) (raw-body str) (l lim/BrowserLimits)) -> (res/Result str str)
     (let* ((max-resp (lim/browserlimits-max-response-bytes l))
@@ -162,6 +196,7 @@
                (eff-max (if (< with-floor max-resp) with-floor max-resp)))
           (cond
             ((or (= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
+            ((equal enc "br") (live-brotli-decode raw-body eff-max))
             ((equal enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
             ((equal enc "deflate")
              (match (z/zlib-decompress-limit raw-body eff-max)
@@ -314,7 +349,7 @@
               (let* ((cond-h (nc/http-cache-conditional-headers cache top-origin canon cache-acc))
                     (ck (nc/cookie-jar-build-header-at jar top-origin su now-ms))
                     (base-h (list (cons "accept" acc)
-                                  (cons "accept-encoding" "gzip, deflate")
+                                  (cons "accept-encoding" "br, gzip, deflate")
                                   (cons "referrer-policy" "no-referrer")
                                   (cons "user-agent" "AlienBrowser/7.0")))
                     (h1 (append cond-h base-h))
@@ -438,7 +473,7 @@
        (if (= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
          (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
          (let ((hdrs (list (cons "accept" (live-accept-header))
-                           (cons "accept-encoding" "gzip, deflate")
+                           (cons "accept-encoding" "br, gzip, deflate")
                            (cons "referrer-policy" "no-referrer")
                            (cons "user-agent" "AlienBrowser/4.0"))))
            (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
@@ -519,7 +554,7 @@
                                           (cat (u/safeurl-path su) "?" (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (req-hdrs (map "accept" (live-accept-header)
-                                             "accept-encoding" "gzip, deflate"
+                                             "accept-encoding" "br, gzip, deflate"
                                              "referrer-policy" "no-referrer"
                                              "user-agent" "AlienBrowser/4.0"))
                               (resp (h2/acr-h2-request-timeout cl "GET" req-path req-hdrs "" timeout-ms))
@@ -639,7 +674,7 @@
                                           (cat (u/safeurl-path su) "?" (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (base-hdrs (map "accept" (live-accept-header)
-                                              "accept-encoding" "gzip, deflate"
+                                              "accept-encoding" "br, gzip, deflate"
                                               "referrer-policy" "no-referrer"
                                               "user-agent" "AlienBrowser/7.0"))
                               (req-hdrs (if (equal proto "http")
@@ -677,7 +712,7 @@
        (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
          (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
          (let ((hdrs (list (cons "accept" (live-accept-header))
-                           (cons "accept-encoding" "gzip, deflate")
+                           (cons "accept-encoding" "br, gzip, deflate")
                            (cons "referrer-policy" "no-referrer")
                            (cons "user-agent" "AlienBrowser/7.0"))))
            (fetch-hop-loop-tls su hdrs 0 upol (lim/browser-clamp-limits limits) tls-opts timeout-ms
@@ -685,7 +720,7 @@
 
   ;; Execute a site-partitioned, DNS-rebind IP-pinned pooled HTTP/HTTPS/H2C/H2 fetch over ACR Wave 13E
   ;; `acr_http_pool/http-pool-request-pinned` with mandatory TLS pin/CA trust, explicit SNI/:authority,
-  ;; partition-key isolation, gzip/deflate bounded decode, and transport-level max-response-bytes caps.
+  ;; partition-key isolation, br/gzip/deflate bounded decode, and transport-level max-response-bytes caps.
   (def net-live-fetch-pooled-tls ((sp SitePool) (top-origin u/Origin) (raw-url str) (proto str)
                                   (extra-hdrs (map str str)) (tls-opts (map sym str))
                                   (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
@@ -725,7 +760,7 @@
                             (dial (hpool/make-httppooldial pinned-ip auth (u/origin-to-str top-origin)
                                     (if is-tls? tls-opts (map)) max-b))
                             (h0 (put (put (put (put extra-hdrs "accept" (live-accept-header))
-                                            "accept-encoding" "gzip, deflate")
+                                            "accept-encoding" "br, gzip, deflate")
                                        "referrer-policy" "no-referrer")
                                   "user-agent" "AlienBrowser/7.0"))
                             (presp (hpool/http-pool-request-pinned pool1 proto dial (u/safeurl-port su)

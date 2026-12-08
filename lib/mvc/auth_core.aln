@@ -355,7 +355,8 @@
         ((or (null cdj) (null ao) (null sig)) (res/Err "webauthn: response fields"))
         ((and get-p (has r "userHandle") (not (json/json-null-p (get r "userHandle"))) (null (b64u uh-raw)))
          (res/Err "webauthn: userHandle"))
-        (t (res/Ok (make-wamsg raw cdj ao sig (if (and get-p (not (null uh-raw))) (b64u uh-raw) nil)))))))
+        ;; An empty userHandle (a 0-byte ArrayBuffer from a non-discoverable credential) is absent, never a handle.
+        (t (res/Ok (make-wamsg raw cdj ao sig (if (and get-p (not (null uh-raw)) (fx> (len uh-raw) 0)) (b64u uh-raw) nil)))))))
 
   ;; Check clientDataJSON (step 2): <= 4 KiB, unique members, exact type and origin, crossOrigin absent or false,
   ;; topOrigin absent; returns the decoded challenge bytes.

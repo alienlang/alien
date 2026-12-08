@@ -239,6 +239,19 @@
          (chk "inflate_stream output limit" (equal res-outlim (res/Err (df/DeflateOutputLimit))))
          (chk "inflate_stream work limit" (equal res-worklim (res/Err (df/DeflateWorkBudget)))))))
 
+;; Dynamic empty blocks may have a lone 1-bit EOB, with either no distance code or one unused code.
+(def- test-dynamic-eob-only () -> bool
+  (let* ((base (cat (bytes-u32 84000773) (bytes-u32 0) (bytes-byte 160) (bytes-byte 255) (bytes-byte 175)))
+         (empty-dist (cat base (bytes-byte 3)))
+         (one-dist (cat base (bytes-byte 11))))
+    (and (chk "one-shot accepts dynamic EOB-only block" (equal (df/deflate-decompress empty-dist) (res/Ok "")))
+         (chk "streaming accepts EOB-only block with empty distance tree"
+           (equal (inflate-split-loop (is/inflate-stream-new 0 919 1) empty-dist 0 1 1 (strbuf-new 0)) (res/Ok (cons "" 12))))
+         (chk "short of the combined table-build charge"
+           (equal (inflate-split-loop (is/inflate-stream-new 0 1429 1) one-dist 0 12 1 (strbuf-new 0)) (res/Err (df/DeflateWorkBudget))))
+         (chk "exact budget for both tables and the final EOB"
+           (equal (inflate-split-loop (is/inflate-stream-new 0 1431 1) one-dist 0 1 1 (strbuf-new 0)) (res/Ok (cons "" 12)))))))
+
 ;; Independent E4 chained 64 KiB SHA-256 reference computation for bs.
 (def- ref-e4-loop ((bs str) (off i64) (n i64) (h str) (chunks i64)) -> str
   (if (fx>= off n)
@@ -434,6 +447,7 @@
            (test-h1-symbol-boundaries)
            (test-m4-sweeps-and-4mib)
            (test-inflate-stream)
+           (test-dynamic-eob-only)
            (test-e4-digest)
            (test-stream-decide))
     "PASS w8_compress_stream_pure_test"
