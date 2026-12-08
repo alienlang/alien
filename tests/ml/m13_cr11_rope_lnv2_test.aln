@@ -214,10 +214,14 @@
 ;; Gate 1: --caps none + fail-closed + ptxas -v (sm_80/86/90/100)
 ;; ---------------------------------------------------------------------------
 
-;; Finds ptxas in PATH or standard CUDA toolkit directories.
+;; Finds ptxas via ALIEN_ML_PTXAS, PTXAS, PATH, or standard CUDA toolkit directories.
 (def- find-ptxas () -> (? str) (!fs-ro !exec)
-  (let ((p (sh/which "ptxas")))
-    (cond ((not (null p)) p)
+  (let ((env1 (sh/getenv "ALIEN_ML_PTXAS"))
+        (env2 (sh/getenv "PTXAS"))
+        (p (sh/which "ptxas")))
+    (cond ((and (stringp env1) (fx> (len env1) 0) (sh/exec-p env1)) env1)
+          ((and (stringp env2) (fx> (len env2) 0) (sh/exec-p env2)) env2)
+          ((not (null p)) p)
           ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
           ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
           (t nil))))
@@ -370,7 +374,9 @@
   (let ((ptxas (find-ptxas))
         (ks (append (rope-cert-list) (lnv2-cert-list))))
     (cert-kernels! ptxas dir ks)
-    (print (cat "[PASS] Gate 1c: all " (str (length ks)) " kernels certified 0-stack/0-spill/0-warn on sm_80/86/90/100"))
+    (if (null ptxas)
+      (print (cat "[SKIP] Gate 1c: ptxas not found (emitted " (str (length ks)) " PTX kernels without sm_80/86/90/100 certification)"))
+      (print (cat "[PASS] Gate 1c: all " (str (length ks)) " kernels certified 0-stack/0-spill/0-warn on sm_80/86/90/100")))
     t))
 
 ;; ---------------------------------------------------------------------------

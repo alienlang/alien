@@ -177,8 +177,21 @@
             (print (cat "[PASS] ptxas " label ": 0 stack, 0 spill, 0 warnings across sm_80/86/90"))))
         t))))
 
+;; Finds ptxas binary via ALIEN_ML_PTXAS, PTXAS, PATH, or standard CUDA toolkit directories.
+(def- find-ptxas () -> (? str) (!io !fs-ro !exec !try)
+  (let ((env1 (sh/getenv "ALIEN_ML_PTXAS"))
+        (env2 (sh/getenv "PTXAS"))
+        (p (sh/which "ptxas")))
+    (cond
+      ((and (stringp env1) (fx> (len env1) 0) (sh/exec-p env1)) env1)
+      ((and (stringp env2) (fx> (len env2) 0) (sh/exec-p env2)) env2)
+      ((not (null p)) p)
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t nil))))
+
 ;; Gate 1: pure bf16_lower / cuda_fuse_lower checks and ptxas certification of paired-u32 kernels.
-(def- gate1-pure! ((dir str)) -> bool (!io !fs !exec !try)
+(def- gate1-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (check "prec-ok-p" (and (bl/prec-ok-p 'f32) (bl/prec-ok-p 'bf16) (bl/prec-ok-p 'f16)
                           (bl/prec-ok-p 'bf16-pure) (bl/prec-ok-p 'f16-pure)
                           (bl/prec-ok-p 'bf16-legacy) (bl/prec-ok-p 'f16-legacy)
@@ -201,8 +214,7 @@
     (check "mtml-pack towers.0.w shape" (equal (ten/tensor-shape (get pk "towers.0.w")) '(2 8 12)))
     (check "mtml-pack towers.1.w shape" (equal (ten/tensor-shape (get pk "towers.1.w")) '(2 1 8))))
   ;; Certify 5 representative paired-u32 16-bit kernels via ptxas -v.
-  (let* ((pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
-         (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas")))
+  (let* ((ptxas (find-ptxas))
          (xh (bl/t-to-bf16 (ten/tensor-from-f32-list '(16 32) (synth-f64s 512 2 nil))))
          (b32 (ten/tensor-from-f32-list '(32) (synth-f64s 32 3 nil)))
          (k-epi (bl/t-to-bf16 (ops/t-relu (ops/t-add (bl/t-to-f32 xh) b32))))
@@ -220,8 +232,10 @@
     (certify-plan! ptxas dir "f16_bias_silu_res" k-f16 (list k-f16))
     (certify-plan! ptxas dir "bf16_relu_bwd" k-bwd (list k-bwd))
     (certify-plan! ptxas dir "bf16_transpose_view" k-tr (list k-tr))
-    (certify-plan! ptxas dir "bf16_multi_stored" k-multi (list k-multi mid)))
-  (print "[PASS] Gate 1: pure checks + ptxas 0-stack/0-spill/0-warning certification")
+    (certify-plan! ptxas dir "bf16_multi_stored" k-multi (list k-multi mid))
+    (if (null ptxas)
+      (print "[SKIP] Gate 1 ptxas certification: ptxas not found (pure checks passed without ptxas)")
+      (print "[PASS] Gate 1: pure checks + ptxas 0-stack/0-spill/0-warning certification")))
   t)
 
 ;; ---------------------------------------------------------------------------
