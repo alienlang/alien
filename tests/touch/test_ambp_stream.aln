@@ -48,6 +48,8 @@
          (bad-cont (feed-all r0 (list (s/make-ambschunk 1 7 42 0 2 10 100))))
          ;; Post-completion extra chunk -> sticky abort
          (bad-extra (s/ambs-reader-feed ok-r (s/make-ambschunk 0 7 42 0 1 1 8)))
+         ;; Chunk 0 larger than the 64-byte buffer -> atomic abort with no frame field bound
+         (oom0 (s/ambs-reader-feed (s/ambs-reader-init 64) (s/make-ambschunk 3 7 42 0 2 10 100)))
          ;; AOT line map lookup
          (lm (list (s/make-aotlineentry 1 0 0 10 4)
                    (s/make-aotlineentry 1 32 0 14 8)
@@ -67,6 +69,12 @@
                 " rst=" (if (s/ambs-reader-aborted? bad-rst) "1" "0")
                 " cont=" (if (s/ambs-reader-aborted? bad-cont) "1" "0")
                 " extra=" (if (s/ambs-reader-aborted? bad-extra) "1" "0")))
+    (print (cat "OOM0 rc=-7 st=" (if (s/ambsreader-started oom0) "1" "0")
+                " ep=" (str (s/ambsreader-view-epoch oom0)) " sq=" (str (s/ambsreader-frame-seq oom0))
+                " tot=" (str (s/ambsreader-total-chunks oom0)) " exp=" (str (s/ambsreader-expected-idx oom0))
+                " rst=" (if (s/ambsreader-full-reset oom0) "1" "0") " used=" (str (s/ambsreader-dst-used oom0))
+                " ops=" (str (s/ambsreader-total-ops oom0)) " comp=" (if (s/ambsreader-complete oom0) "1" "0")
+                " ab=" (if (s/ambsreader-aborted oom0) "1" "0")))
     (print (cat "LM " (fmt-hit l1) " " (fmt-hit l2) " " (fmt-hit l3) " " (fmt-hit l4)))
     0))
 
