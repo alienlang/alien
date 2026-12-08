@@ -121,14 +121,31 @@
     (check "fc f32 'mh" (raises-p (lambda () (fa/fa32-fwd-ptx 64 64 'mh nil))))
     (check "fc bad bwd mode" (raises-p (lambda () (fa/fa16-bwd-ptx 'bf16 64 64 'ol))))
     (check "fc emb-ln D=33" (raises-p (lambda () (fa/emb-ln-fwd-ptx 'bf16 64 33 'dt t))))
+    (check "fc emb-ln bad outs" (raises-p (lambda () (fa/emb-ln-fwd-ptx 'bf16 64 64 'bogus t))))
     (check "fc colsum i32" (raises-p (lambda () (fa/colsum-ptx 'i32))))
+    (check "fc pack-qkv bad dt"
+           (and (raises-p (lambda () (fa/pack-qkv-ptx 'f64 'bf16)))
+                (raises-p (lambda () (fa/pack-qkv-ptx 'f32 'i32)))))
     (check "fc emb-ln f32 'dt" (and (raises-p (lambda () (fa/emb-ln-fwd-ptx 'f32 64 64 'dt t))) (raises-p (lambda () (fa/emb-ln-fwd-ptx 'f32 64 64 'both nil)))))
     (check "fc session S=65" (not (pf/session-cfg-ok-p c-bad)))
     (check "fc session S=65 kernels" (raises-p (lambda () (pf/session-flash-kernels c-bad))))
     (check "fc session missing kernel" (raises-p (lambda () (pf/session-flash-plan-compile! c-ok (map) (map)))))
     (check "fc session legacy prec" (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16-legacy nil 8 16 64 10 4 8))))
-    (check "fc 32-bit index range" (and (fa/fa-index-ok-p 32768 768 512) (not (fa/fa-index-ok-p 6000000 768 0))))
-    (check "fc session index range" (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 100000 64 256 10 4 8))))
+    (check "fc 32-bit index range"
+           (and (fa/fa-index-ok-p 32768 768 512) (not (fa/fa-index-ok-p 6000000 768 0))
+                (fa/fa-index-ok-p 99999 42950 10245) (not (fa/fa-index-ok-p 99999 42950 10246))
+                (not (fa/fa-index-ok-p 1073741824 1073741824 0))
+                (not (fa/fa-index-ok-p 2147483648 1073741824 0))
+                (not (fa/fa-index-ok-p 4294967296 0 0))))
+    (check "fc session index range"
+           (and (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 100000 64 256 10 4 8)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 nil 72057594037927936 64 64 10 4 8)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 nil 10000 16 64 10 500000 8)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 10000 16 64 10 4 500000)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 nil 8 16 64 10 100000 50000)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 8388607 1 32 20000 16 512)))
+                (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 8386559 1 32 20000 16 512))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 1 1 32 1 4294967263 1)))))
     (print "[PASS] Gate 1b: unsupported S / D / dtype / mode / bias / session plans rejected fail-closed")
     t))
 
@@ -212,6 +229,15 @@
   (check "sdpa 32-bit index range" (sdpa-none-p (sdpa-shaped ls 300000 64 256) 'bf16 77))
   (check "sdpa kid=0" (sdpa-none-p ls 'bf16 0))
   (check "sdpa kid<0" (sdpa-none-p ls 'bf16 -3))
+  (check "sdpa bad scale"
+         (and (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 0.0 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 -0.0625 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 1.0e-50 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 (f64/ 0.0 0.0) (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 (f64/ 1.0 0.0) (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)))
+  (check "sdpa huge reg no wrap"
+         (equal (pf/plan-renumber-ref "r:99999999999999999999" (lambda ((x i64)) -> i64 (fx+ x 1)))
+                "r:99999999999999999999"))
   (check "sdpa handle write"
          (sdpa-none-p (with-line ls 10 "KERNEL_LAUNCH 12 512 1 1 32 1 1 0 6 r:f32:r:7 w:f32:r:9 w:f32:h:44 s:i64:512 s:i64:64 s:i64:1") 'bf16 77))
   (check "sdpa parameter write"
@@ -236,12 +262,36 @@
 (def- writes-handle-p ((ts (list str))) -> bool
   (cond ((null ts) nil) ((and (s/starts-with (car ts) "w:") (s/contains (car ts) ":h:")) t) (t (writes-handle-p (cdr ts)))))
 
-;; Structure of the fused session plans (kernel sets, outputs, register-only writes).
+;; True when every KERNEL_LAUNCH line keeps gridDim.y <= 65535 (CUDA hardware ceiling).
+(def- grid-y-ok-p ((ls (list str))) -> bool
+  (cond ((null ls) t)
+        ((not (s/starts-with (car ls) "KERNEL_LAUNCH ")) (grid-y-ok-p (cdr ls)))
+        (t (let* ((ts (s/split-ws (car ls))) (gy (s/parse-int-strict (at ts 3))))
+             (and (not (null gy)) (fx>= gy 1) (fx<= gy 65535) (grid-y-ok-p (cdr ls)))))))
+
+;; Structure of the fused session plans (kernel sets, outputs, register-only writes, PTX hygiene, gridDim.y bounds).
 (def- plan-structure! () -> bool (!io !try)
   (check "session-dt" (and (eq (pf/session-dt 'bf16-pure) 'bf16) (eq (pf/session-dt 'f16) 'f16) (eq (pf/session-dt 'f32) 'f32)))
   (plan-structure-one! (pf/make-sesscfg 'bf16 nil 512 64 256 20000 16 512) 3 1)
   (plan-structure-one! (pf/make-sesscfg 'f16 t 512 64 256 20000 16 512) 11 13)
   (plan-structure-one! (pf/make-sesscfg 'f32 t 512 64 256 20000 16 512) 10 13)
+  (let* ((c-big (pf/make-sesscfg 'bf16 t 70000 64 32 100 4 16))
+         (ks (pf/session-flash-kernels c-big))
+         (p (pf/session-flash-plan-compile! c-big (fake-kids ks 1 (map)) (fake-refs (pf/session-input-keys c-big) 0 (map)))))
+    (check "colsum-tree gridDim.y <= 65535 on 4.48M rows" (grid-y-ok-p (pf/sessplan-lines p))))
+  (let ((f32-ml (fa/fa-ptx-module (list (fa/fa32-fwd-ptx 64 256 'ml t))))
+        (f32-mx (fa/fa-ptx-module (list (fa/fa32-fwd-ptx 33 64 'mx t))))
+        (div-ptx (fa/fa-ptx-module (list (fa/pack-qkv-ptx 'f32 'bf16) (fa/res-mean-concat-ptx 'bf16 1 t)
+                                         (fa/bce-ptx) (fa/head-bwd-ptx) (fa/pool-bwd-ptx))))
+        (cs-ptx (fa/fa-ptx-module (list (fa/colsum-ptx 'f32)))))
+    (check "f32-pool ml uses un-clobbered %p14" (and (s/contains f32-ml "setp.lt.u32 %p14, %r0, 64;")
+                                                     (s/contains f32-ml "@%p14 st.global.f32 [%rd60+0], %f20;")
+                                                     (not (s/contains f32-ml "setp.lt.u32 %p8, %r0, 64;"))))
+    (check "f32-pool mx uses un-clobbered %p14" (and (s/contains f32-mx "setp.lt.u32 %p14, %r0, 64;")
+                                                     (s/contains f32-mx "@%p14 st.global.f32 [%rd60+0], %f20;")))
+    (check "zero divergent bra.uni in elementwise/bce/res kernels" (fx= 0 (count-sub div-ptx "bra.uni" 0 0)))
+    (check "colsum-ptx uses divergent bra for Lc_end" (and (s/contains cs-ptx "@%p1 bra Lc_end;")
+                                                           (not (s/contains cs-ptx "@%p1 bra.uni Lc_end;")))))
   (print "[PASS] Gate 1d: fused Session plans (infer / train, bf16 / f16 / f32) write plan registers only")
   t)
 

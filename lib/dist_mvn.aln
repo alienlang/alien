@@ -1444,10 +1444,10 @@
             (f64> (f64* (f64* 0.5 df) (log1p-u ratio)) 0.5))))))
 
   ;; Plackett's Student-t bivariate CDF anchored at the cancellation-free Frechet bound (hoists sqrt(df), 0 B alloc!).
-  (def- integrate-student-angle ((x f64) (y f64) (rho f64) (df f64) (low f64) (high f64)) -> f64
+  (def- integrate-student-angle ((x f64) (y f64) (rho f64) (df f64) (sc0 f64) (low f64) (high f64)) -> f64
     (let* ((a (f64* 0.5 x)) (b (f64* 0.5 y)) (sum (f64+ a b)) (diff (f64- a b))
            (positive (f64> rho 0.0)) (width (half-acos (ab rho)))
-           (sc0 (f64sqrt df)) (nhdf (f64* -0.5 df)))
+           (nhdf (f64* -0.5 df)))
       (if (stud-pos-low? x y rho df)
         (let* ((v2 (stud-interval diff sum sc0 nhdf width 0.78539816339744830962 (peak-beta diff sum) 0.0))
                (v1 (stud-interval sum diff sc0 nhdf 0.0 0.78539816339744830962 (peak-beta sum diff) (ab v2))))
@@ -1467,9 +1467,10 @@
         (t (let* ((normal (f64= df 0.0)) (lo (f64/ -1.0 0.0))
                   (u (if normal (f64+ 0.0 (s/norm-cdf (f64* 1.0 x))) (student-mass lo x df)))
                   (v (if normal (f64+ 0.0 (s/norm-cdf (f64* 1.0 y))) (student-mass lo y df)))
+                  (sc0 (if normal 1.0 (f64sqrt df)))
                   (low (frechet-low x y normal df)) (high (mn u v))
                   (p (if normal (integrate-normal-angle x y rho u v low high)
-                       (integrate-student-angle x y rho df low high))))
+                       (integrate-student-angle x y rho df sc0 low high))))
              (if (and (fin? p) (fin? u) (fin? v)) (r/Ok (clmp p low high))
                (r/Err "dist: bivariate probability is not representable")))))))
 
