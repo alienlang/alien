@@ -85,7 +85,13 @@ static const AmSlabConfig *tier_config(uint32_t tier) {
 }
 
 static size_t tier_pages(uint32_t tier) {
-    static const uint8_t pages[] = {24, 59, 112};
+    /* AOT-only slab plan drops vm_regs (128 KiB), verify_scratch, both VM bc/
+     * consts buffers, slot 1's strs/str_arena and fwd_code[1], shrinking each
+     * tier's AmApp footprint by ~272 KiB (WIDGET 908 KB -> 629 KB, COMPACT
+     * 3,086 KB -> 2,086 KB, FEED 6,441 KB -> 5,130 KB). Each tier reserves
+     * enough extra 64 KiB pages for __heap_base + AMEV/AMMR buffers above the
+     * slab. Pre-AOT-diet baseline was {24, 59, 112} (1.5 / 3.7 / 7.0 MiB). */
+    static const uint8_t pages[] = {22, 46, 94};
     return pages[tier];
 }
 
