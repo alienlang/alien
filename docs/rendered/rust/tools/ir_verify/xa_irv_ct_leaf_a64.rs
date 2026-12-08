@@ -130,7 +130,7 @@ pub fn xcl_a64_dpi(w: i64) -> Val {
     let k = xcl_ab(w, 23, 3);
     let s = (xcl_ab(w, 29, 1) == 1);
     if (k < 2) {
-        xcl_pub(4, xcl_az(rd), -1, "adr")
+        xcl_ins(4, 12, xcl_az(rd), None, vec![-2, -1, 0, 0, 0, 1], -1, "adr")
     } else if (k == 2) {
         let imm = al_wrap((xcl_ab(w, 10, 12) << ((if (xcl_ab(w, 22, 1) == 1) { 12 } else { 0 }) & 63)));
         let sub = (xcl_ab(w, 30, 1) == 1);

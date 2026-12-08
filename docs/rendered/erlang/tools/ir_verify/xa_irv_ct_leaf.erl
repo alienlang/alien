@@ -70,7 +70,7 @@ xcl_join(A, B) ->
             true -> 2;
             false -> case ((xcl_k(A) =:= 5) andalso (xcl_k(B) =:= 5)) of
                 true -> xcl_spv(xcl_min(xcl_splo(A), xcl_splo(B)), xcl_max(xcl_sphi(A), xcl_sphi(B)));
-                false -> case (al_truthy(xcl_stk_p(A)) orelse al_truthy(xcl_stk_p(B))) of
+                false -> case (al_truthy(xcl_stk_p(A)) orelse al_truthy(xcl_stk_p(B)) orelse (A =:= 7) orelse (B =:= 7)) of
                     true -> 4;
                     false -> case ((A =:= 0) orelse (B =:= 0) orelse (A =:= 3) orelse (B =:= 3)) of
                         true -> 0;
@@ -102,13 +102,13 @@ xcl_widen(Old, New) ->
         end
     end.
 
-%% Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
-%% M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+%% Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+%% context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
 % -spec xcl_norm(integer()) -> integer().
 xcl_norm(V) ->
     case (V =:= 2) of
         true -> 2;
-        false -> case al_truthy(xcl_stk_p(V)) of
+        false -> case (al_truthy(xcl_stk_p(V)) orelse (V =:= 7)) of
             true -> 4;
             false -> case ((V =:= 3) orelse (V =:= 0)) of
                 true -> 0;
@@ -297,7 +297,7 @@ xcl_ea(St, Mem) ->
     end,
     case ((Bv =:= 2) orelse (Xv =:= 2)) of
         true -> al_vec([5, 0, 0]);
-        false -> case (B =:= -2) of
+        false -> case ((B =:= -2) orelse ((B =:= -1) andalso (X =:= -1))) of
             true -> al_vec([4, 0, 0]);
             false -> case al_truthy(xcl_stk_p(Xv)) of
                 true -> al_vec([1, 0, 0]);
@@ -496,9 +496,12 @@ end);
                         true -> al_cons(St, "secret stored to pc-relative global memory");
                         false -> case ((V =:= 2) andalso (K =:= 6)) of
                             true -> al_cons(St, "secret stored through a pointer that may alias context or global memory");
-                            false -> case (K =:= 5) of
-                                true -> al_cons(St, "secret-indexed memory access");
-                                false -> [St]
+                            false -> case (((V =:= 3) orelse (V =:= 0)) andalso ((K =:= 2) orelse (K =:= 4) orelse (K =:= 6))) of
+                                true -> al_cons(St, "context/global pointer stored into public-read memory");
+                                false -> case (K =:= 5) of
+                                    true -> al_cons(St, "secret-indexed memory access");
+                                    false -> [St]
+                                end
                             end
                         end
                     end
@@ -2510,9 +2513,9 @@ xcl_x86_0f(Code, P0, Q, End, Addr, Pf, Rex) ->
                 false -> case (B =:= 58) of
                     true -> xcl_x86_0f3a(Code, P0, al_wrap((Q + 1)), End, Pf, Rex);
                     false -> case (B =:= 162) of
-                        true -> xcl_pub(N1, [0, 1, 2, 3], -1, "cpuid");
+                        true -> xcl_ins(N1, 0, [0, 1, 2, 3], [0, 1], nil, -1, "cpuid");
                         false -> case ((B =:= 1) andalso (al_wrap((Q + 1)) < End) andalso (al_at(Code, al_wrap((Q + 1))) =:= 208)) of
-                            true -> xcl_pub(al_wrap((N1 + 1)), [0, 2], -1, "xgetbv");
+                            true -> xcl_ins(al_wrap((N1 + 1)), 0, [0, 2], [1], nil, -1, "xgetbv");
                             false -> case ((B >= 128) andalso (B < 144)) of
                                 true -> case (al_wrap((Q + 5)) > End) of
                                     true -> xcl_bad(0, "truncated");
@@ -3435,21 +3438,27 @@ xcl_syms(S, Shoff, Shnum, So, Stro, Phoff, Phent, Phnum, I, N, Acc) ->
                     end;
                 false -> nil
             end,
-            Nm = case al_truthy(Good) of
+            Nm = case al_truthy(Ok) of
                 true -> xcl_cstr(S, al_wrap((Stro + bytes_u32_at(S, E))));
                 false -> ""
             end,
             Rec = case al_truthy(Good) of
                 true -> al_vec([Foff, Val, Sz]);
-                false -> nil
+                false -> bad
             end,
-            Prev = case al_truthy(Good) of
+            Prev = case al_truthy(Ok) of
                 true -> maps:get(Nm, Acc, nil);
                 false -> nil
             end,
-            NextV = case ((Prev =:= nil orelse Prev =:= []) orelse (Prev =:= Rec)) of
-                true -> Rec;
-                false -> dup
+            NextV = case (not al_truthy(Good)) of
+                true -> bad;
+                false -> case (Prev =:= bad) of
+                    true -> bad;
+                    false -> case ((Prev =:= nil orelse Prev =:= []) orelse (Prev =:= Rec)) of
+                        true -> Rec;
+                        false -> dup
+                    end
+                end
             end,
             xcl_syms(
                 S,
@@ -3462,7 +3471,7 @@ xcl_syms(S, Shoff, Shnum, So, Stro, Phoff, Phent, Phnum, I, N, Acc) ->
                 Phnum,
                 al_wrap((I + 1)),
                 N,
-                case al_truthy(Good) of
+                case (al_truthy(Ok) andalso (al_len(Nm) > 0)) of
                     true -> al_put(Acc, Nm, NextV);
                     false -> Acc
                 end
@@ -3571,23 +3580,27 @@ xcl_run_syms(S, Arch, Syms, Names, Req, Ok, Cnt) ->
                 false -> case (E =:= dup) of
                     true -> print(("CT-LEAF FAIL " ++ Arch ++ " " ++ Nm ++ ": duplicate executable symbol definitions")),
                     xcl_run_syms(S, Arch, Syms, al_cdr(Names), Req, nil, al_wrap((Cnt + 1)));
-                    false -> Pol = begin
-                        P = xcl_policy(Arch, Nm),
-                        case (P =:= nil orelse P =:= []) of
-                            true -> al_vec([2, 0]);
-                            false -> P
-                        end
-                    end,
-                    R = xcl_audit(S, al_at(E, 0), al_at(E, 2), al_at(E, 1), Arch, Nm, Pol),
-                    xcl_run_syms(
-                        S,
-                        Arch,
-                        Syms,
-                        al_cdr(Names),
-                        Req,
-                        case al_truthy(xcl_report(Arch, Nm, R, al_at(E, 2))) of true -> Ok; false -> nil end,
-                        al_wrap((Cnt + 1))
-                    )
+                    false -> case (E =:= bad) of
+                        true -> print(("CT-LEAF FAIL " ++ Arch ++ " " ++ Nm ++ ": symbol failed executable PT_LOAD/section validation")),
+                        xcl_run_syms(S, Arch, Syms, al_cdr(Names), Req, nil, al_wrap((Cnt + 1)));
+                        false -> Pol = begin
+                            P = xcl_policy(Arch, Nm),
+                            case (P =:= nil orelse P =:= []) of
+                                true -> al_vec([2, 0]);
+                                false -> P
+                            end
+                        end,
+                        R = xcl_audit(S, al_at(E, 0), al_at(E, 2), al_at(E, 1), Arch, Nm, Pol),
+                        xcl_run_syms(
+                            S,
+                            Arch,
+                            Syms,
+                            al_cdr(Names),
+                            Req,
+                            case al_truthy(xcl_report(Arch, Nm, R, al_at(E, 2))) of true -> Ok; false -> nil end,
+                            al_wrap((Cnt + 1))
+                        )
+                    end
                 end
             end
     end.
