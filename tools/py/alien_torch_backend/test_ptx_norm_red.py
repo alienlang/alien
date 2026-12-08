@@ -296,6 +296,33 @@ def test_reductions_cat_scopy(sess, dev, stream) -> None:
             [("in", 0), ("out", 0), ("s", f"s:i64:{v.numel()}")],
         )()
         assert torch.equal(yo.view_as(ref), ref)
+
+    # 3b. Strided copy with broadcast dim where u32 magic has add_flag=True (e.g. 7, 19) & negative strides
+    for dt_s, td in (("bf16", torch.bfloat16), ("f32", torch.float32)):
+        base = torch.randn(4, 1, 16, device=dev, dtype=td)
+        v_bc = base.expand(4, 7, 16)
+        ref_bc = v_bc.contiguous()
+        kn, kp = ptx_norm_red.emit_strided_copy_ptx(dt_s, tuple(v_bc.shape), tuple(v_bc.stride()), 0)
+        assert "sub.u32 %r_tmp, %r_rem, %r_rem" not in kp, "u32 div_only self-aliasing bug!"
+        gx = max(1, min(16384, (v_bc.numel() + 255) // 256))
+        (yo,) = _make_runner(
+            sess, dev, stream, kn, kp, gx, 1, 256,
+            [(base.contiguous(), dt_s)], [(v_bc.numel(), dt_s, td)],
+            [("in", 0), ("out", 0), ("s", f"s:i64:{v_bc.numel()}")],
+        )()
+        assert torch.equal(yo.view_as(ref_bc), ref_bc), f"broadcast dim=7 strided copy mismatch ({dt_s})"
+
+        # Negative stride (flip): no negative .u64 immediates in PTX
+        kn_neg, kp_neg = ptx_norm_red.emit_strided_copy_ptx(dt_s, (8, 8), (-8, 1), 56)
+        assert "mad.lo.u64 %rd_src, %rd_c, -" not in kp_neg, "negative u64 immediate in strided copy PTX!"
+        src_fl = torch.randn(8, 8, device=dev, dtype=td)
+        ref_fl = src_fl.flip(0).contiguous()
+        (yo_fl,) = _make_runner(
+            sess, dev, stream, kn_neg, kp_neg, 1, 1, 256,
+            [(src_fl, dt_s)], [(64, dt_s, td)],
+            [("in", 0), ("out", 0), ("s", "s:i64:64")],
+        )()
+        assert torch.equal(yo_fl.view_as(ref_fl), ref_fl), f"negative stride strided copy mismatch ({dt_s})"
     print("[PASS] test_reductions_cat_scopy")
 
 
@@ -322,6 +349,20 @@ def test_rt_cuda_kernels_half_cast_and_strided(sess, dev) -> None:
         finally:
             sess.exec_cmd(f"PLAN_FREE {pid}")
         assert torch.equal(out, x), f"half cast roundtrip failed n={n}"
+
+    # 1b. Unaligned (2-byte aligned) BF16 slice copy & cast must never trigger CUDA_ERROR_MISALIGNED_ADDRESS
+    x_un = torch.randn(513, device=dev, dtype=torch.bfloat16)
+    x_sl = x_un[1:]  # data_ptr % 16 == 2
+    out_sl = torch.empty(512, device=dev, dtype=torch.bfloat16)
+    pid_cp = sess.create_plan("INPUTS 1;OUTPUTS 1 0;NOPS 1;CAST bf16 p:0")
+    in_u = (RtDlPtrArg * 1)(RtDlPtrArg(x_sl.data_ptr(), 512, TORCH_TO_RT_DTYPE[torch.bfloat16], 0))
+    out_u = (RtDlPtrArg * 1)(RtDlPtrArg(out_sl.data_ptr(), 512, TORCH_TO_RT_DTYPE[torch.bfloat16], 0))
+    try:
+        sess.run_plan_ptrs(pid_cp, stream, in_u, 1, out_u, 1, RT_DLPACK_RUN_NO_CGRAPH)
+        torch.cuda.synchronize()
+    finally:
+        sess.exec_cmd(f"PLAN_FREE {pid_cp}")
+    assert torch.equal(out_sl, x_sl), "unaligned bf16->bf16 copy mismatch"
 
     # 2. Direct rt_cuda_half_copy_strided (COPY_STRIDED on non-uniform bf16 CUDA slot):
     #    bit-exact check on rank-1 contiguous (fn_copy_u16), rank-2 vec8 128-bit, rank-2 odd scalar, rank-2 neg outer stride vec8!
