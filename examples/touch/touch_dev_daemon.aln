@@ -14,6 +14,7 @@
 (import sh :as sh)
 (import str :as s)
 (import touch.inc_compile :as ic)
+(import touch.devtools :as dt)
 
 (def- AMDV-FULL () -> i64 1)
 (def- AMDV-DELTA () -> i64 2)
@@ -120,21 +121,32 @@
                     (t (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta replay next-w))))))))))
       (t (daemon-loop proc app-path sess seq once prefer-delta replay nil)))))
 
+(def- write-inspect-html ((out-path str) (app-path str) (seq i64) (compile-us i64) (wire-bytes i64) (mode-str str)) -> i64 (!fs !try)
+  (if (equal out-path "")
+    0
+    (let* ((snap (dt/make-devsnapshot app-path seq
+                                      (list (dt/make-devwidgetbox 1 "ROOT" "app" 0 0 6240 13504 0))
+                                      (list (dt/make-devframesample seq compile-us 0 wire-bytes mode-str))
+                                      nil nil))
+           (html (dt/devtools-inspector-html snap)))
+      (if (sh/write-atomic out-path html 420) 0 1))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((argv (sys-argv)))
     (if (or (null argv) (null (cdr argv)) (has-flag argv "--help"))
       (progn
-        (print "usage: touch_dev_daemon APP.aln --port PORT --tool PATH [--delta] [--replay] [--once]")
+        (print "usage: touch_dev_daemon APP.aln --port PORT --tool PATH [--delta] [--replay] [--once] [--inspect OUT.html]")
         (if (has-flag argv "--help") 0 2))
       (let* ((app-path (cadr argv))
              (port (arg-val argv "--port" "8765"))
              (tool (arg-val argv "--tool" ""))
+             (inspect-out (arg-val argv "--inspect" ""))
              (once (has-flag argv "--once"))
              (prefer-delta (has-flag argv "--delta"))
              (replay (has-flag argv "--replay"))
              (src0 (sh/read-file-or app-path "")))
-        (if (or (equal tool "") (equal src0 ""))
-          (progn (print-err "touch_dev_daemon: missing readable APP.aln or --tool path") 2)
+        (if (equal src0 "")
+          (progn (print-err "touch_dev_daemon: missing readable APP.aln") 2)
           (let* ((t0 (sys-time-ns))
                  (init-r (ic/inc-init src0))
                  (cold-us (/ (- (sys-time-ns) t0) 1000)))
@@ -142,16 +154,28 @@
               ((ic/IncErr c m)
                (progn (print-err (cat "initial compile failed (" (str c) "): " m)) 1))
               ((ic/IncOk sess0 ambc0 _ _)
-               (let* ((proc (proc-spawn (list tool "push-hub" port "--watch" app-path)))
-                      (ready (proc-read-line proc)))
-                 (if (or (null ready) (not (s/starts-with ready "LISTEN ")))
-                   (progn (print-err "push-hub failed to start") (xa-try (lambda () (proc-write proc "Q\n"))) (proc-wait proc) 1)
-                   (progn
-                     (print (cat "[dev] ready " ready " cold_us=" (str cold-us)
-                                 " ambc_bytes=" (str (len ambc0)) " app=" app-path
-                                 (if replay " replay=on" "")))
-                     (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta replay nil)))
-                       ;; The hub may already be gone (EOF): a failed Q write must not turn a clean stop into a crash.
-                       (xa-try (lambda () (proc-write proc "Q\n")))
-                       (proc-wait proc)
-                       rc))))))))))))
+               (let ((wrc (write-inspect-html inspect-out app-path 0 cold-us (len ambc0) "cold")))
+                 (cond
+                   ((not (= wrc 0))
+                    (progn (print-err (cat "touch_dev_daemon: failed writing inspect snapshot: " inspect-out)) 1))
+                   ((and (equal tool "") (not (equal inspect-out "")))
+                    (progn
+                      (print (cat "[dev] inspect snapshot written: " inspect-out
+                                  " cold_us=" (str cold-us) " ambc_bytes=" (str (len ambc0))))
+                      0))
+                   ((equal tool "")
+                    (progn (print-err "touch_dev_daemon: missing --tool path") 2))
+                   (t
+                    (let* ((proc (proc-spawn (list tool "push-hub" port "--watch" app-path)))
+                           (ready (proc-read-line proc)))
+                      (if (or (null ready) (not (s/starts-with ready "LISTEN ")))
+                        (progn (print-err "push-hub failed to start") (xa-try (lambda () (proc-write proc "Q\n"))) (proc-wait proc) 1)
+                        (progn
+                          (print (cat "[dev] ready " ready " cold_us=" (str cold-us)
+                                      " ambc_bytes=" (str (len ambc0)) " app=" app-path
+                                      (if replay " replay=on" "")))
+                          (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta replay nil)))
+                            ;; The hub may already be gone (EOF): a failed Q write must not turn a clean stop into a crash.
+                            (xa-try (lambda () (proc-write proc "Q\n")))
+                            (proc-wait proc)
+                            rc)))))))))))))))
