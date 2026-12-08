@@ -1815,7 +1815,6 @@ def xa_acr_st_fill_forms(i, n, acc):
 # !caps: (!jit !io !try)
 def xa_acr_st_front_run(forms, o2_p, fast_p):
     cmod0 = xa_air_prep_cmod_opts(forms, "all", True, None, True, o2_p, None, None, True)
-    _bchk = xa_borp_acr_reject(cmod0)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     lm = xa_air_build_fn_lbl_map(cmod0, top_fn)
     if al_truthy(fast_p):

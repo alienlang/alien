@@ -6773,7 +6773,7 @@ function xaAcrRtCoreCapCopy(): unknown {
                         [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16n]],
                         0n
                       ],
-                      [sym("ret"), -1n]
+                      [sym("ret"), -3n]
                     ]
                   ]
                 ]
@@ -6934,7 +6934,7 @@ function xaAcrRtCoreCapCopy(): unknown {
                           [sym("call"), "rt_w1s_fut_weak_reg_tc", sym("dst_tc"), sym("dst"), sym("pend2"), 0n],
                           0n
                         ],
-                        [sym("ret"), -1n],
+                        [sym("ret"), -3n],
                         [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pend2"), 56n]], 0n, 1n]
                       ]
                     ]
@@ -7042,11 +7042,11 @@ function xaAcrRtCoreCapCopy(): unknown {
               ],
               [
                 sym("if"),
-                [sym("=="), sym("ncw"), -1n],
+                [sym("or"), [sym("=="), sym("ncw"), -1n], [sym("=="), sym("ncw"), -3n]],
                 [
                   sym("progn"),
                   [sym("call-void"), "rt_acr_cap_release", sym("blk"), sym("pgz")],
-                  [sym("ret"), [null], -1n, 0n, 0n]
+                  [sym("ret"), [null], sym("ncw"), 0n, 0n]
                 ]
               ],
               [sym("if"), [sym("=="), sym("ncw"), -2n], [sym("set!"), sym("ovf"), 1n]],
@@ -7152,11 +7152,11 @@ function xaAcrRtCoreCapCopy(): unknown {
                           ],
                           [
                             sym("if"),
-                            [sym("=="), sym("nv"), -1n],
+                            [sym("or"), [sym("=="), sym("nv"), -1n], [sym("=="), sym("nv"), -3n]],
                             [
                               sym("progn"),
                               [sym("call-void"), "rt_acr_cap_release", sym("blk"), sym("pgz")],
-                              [sym("ret"), [null], -1n, 0n, 0n]
+                              [sym("ret"), [null], sym("nv"), 0n, 0n]
                             ]
                           ],
                           [

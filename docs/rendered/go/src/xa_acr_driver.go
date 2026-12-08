@@ -2543,7 +2543,6 @@ func xaAcrStFillForms(i any, n any, acc any) any {
 // !caps: (!jit !io !try)
 func xaAcrStFrontRun(forms any, o2P any, fastP any) any {
 	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
-	_bchk := xaBorpAcrReject(cmod0)
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	lm := xaAirBuildFnLblMap(cmod0, topFn)
 	if alTruthy(fastP) {

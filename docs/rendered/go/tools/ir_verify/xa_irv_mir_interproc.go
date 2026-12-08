@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3520,8 +3520,8 @@ func xavA64X9BlkEff(imap []any, i int64, e int64, env XaiStrSet, x10e bool, entr
 }
 
 // CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
-// targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
-// function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+// targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+// leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
 // local
 func xavA64X9Succs(imap []any, bmap []any, b int64, nb int64, l2b XaiStrIntMap, addr []any, jt []any) []any {
 	ins := alAt(imap, alWrap((alTail(alAt(bmap, b)) - 1)))
@@ -3551,7 +3551,7 @@ func xavA64X9Succs(imap []any, bmap []any, b int64, nb int64, l2b XaiStrIntMap, 
 			case alSym("bcond"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"):
 				return append(tb, fall)
 			case alSym("br"):
-				return jt
+				return xavA64BrArms(imap, alHead(alAt(bmap, b)), alWrap((alTail(alAt(bmap, b)) - 1)), jt)
 			case alSym("ret"), alSym("brk"):
 				return nil
 			default:
@@ -3561,32 +3561,54 @@ func xavA64X9Succs(imap []any, bmap []any, b int64, nb int64, l2b XaiStrIntMap, 
 	)
 }
 
-// Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+// Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+// dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+// T's own arms, and any other `br` keeps every arm of every table.
 // local
-func xavA64JtBlks(jtbls any, l2b XaiStrIntMap, acc []any) []any {
-	if (!pairp(jtbls)) {
-		return acc
+func xavA64BrArms(imap []any, s int64, i0 int64, jt []any) []any {
+	r := xavI1(alAt(imap, i0))
+	if (!alTruthy(fixnump(r))) {
+		return alAt(jt, 0)
 	} else {
+		isJt, tlbl, _ := xavA64MatchJtblBr(imap, s, i0, r)
+		if (alTruthy(isJt) && alHas(alAt(jt, 1), tlbl)) {
+			return alNarrow[[]any](alGet(alAt(jt, 1), tlbl))
+		} else {
+			return alAt(jt, 0)
+		}
+	}
+}
+
+// Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+// every table and `by` each table label's own (the union over repeated metadata entries of one label).
+// local
+func xavA64JtBlks(jtbls any, l2b XaiStrIntMap, all []any, by any) []any {
+	if (!pairp(jtbls)) {
+		return []any{all, by}
+	} else {
+		tb := alHead(jtbls)
+		bs := func() any {
+			if pairp(tb) {
+				return xavListFold(
+					func(a []any, l any) []any {
+						if alHas(l2b, xavLblKey(l)) {
+							return alCons(alGet(l2b, xavLblKey(l)), a)
+						} else {
+							return a
+						}
+					},
+					nil,
+					alTail(tb),
+				)
+			} else {
+				return nil
+			}
+		}()
 		return xavA64JtBlks(
 			alTail(jtbls),
 			l2b,
-			func() any {
-				if pairp(alHead(jtbls)) {
-					return xavListFold(
-						func(a []any, l any) []any {
-							if alHas(l2b, xavLblKey(l)) {
-								return alCons(alGet(l2b, xavLblKey(l)), a)
-							} else {
-								return a
-							}
-						},
-						acc,
-						alTail(alHead(jtbls)),
-					)
-				} else {
-					return acc
-				}
-			}(),
+			append(bs, all),
+			func() any { if (pairp(tb) && stringp(alHead(tb))) { return alPut(by, alHead(tb), append(bs, alMapGetOr(by, alHead(tb), nil))) }; return by }(),
 		)
 	}
 }
@@ -3675,6 +3697,7 @@ func xavA64X9Cfg(fe any) []any {
 					func() any { if (xavListLen(fe) >= 6) { return nth(5, fe) }; return nil }(),
 					l2b,
 					nil,
+					map[any]any{},
 				),
 				tgts,
 				nth(2, ix),

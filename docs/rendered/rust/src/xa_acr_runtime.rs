@@ -2493,7 +2493,7 @@ fn xa_acr_rt_abi_spawn_publish() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("<"), sym("cap_b"), 0],
+                        vec![sym("and"), vec![sym("<"), sym("cap_b"), 0], vec![sym("!="), sym("cap_b"), -3]],
                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_cap_err"]],
                         vec![sym("call-void"), "rt_gc_oom"]
                     ],

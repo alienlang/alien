@@ -81,8 +81,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
     - **48x-66x** faster PK lookups than `sql.js`
     - **8.7x-13.2x** faster WAL reloads
   - Live Zero-ETL HTAP (**53.4x** faster than rebuild)
-  - **396** public Lean 4 proofs (**30** on extracted code)
-  - **12,600** chaos trials
+  - **396** public proofs (**30** on extracted code)
+  - **12,100** chaos trials
 
 <br>
 
@@ -381,7 +381,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 73 modules, 46,409 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules, 38,683 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -404,9 +404,9 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
     - **30** theorems over real `alien-lean`-extracted library code, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
     - **10** `--verify` contracts
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
-  - **12,600** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
-  - **4,700+** fuzz seeds
-  - **71** CI test suites (`make test-db`)
+  - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
+  - **4,000+** fuzz seeds
+  - **62** CI test suites (`make test-db`)
 - **Engine capabilities:**
   - Cost-based `aql_opt` query optimizer
   - Live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild across 8 shards)
@@ -414,12 +414,12 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Copy-on-write `branch` forks with time travel and 3-way merge
   - Encrypted backups via ChaCha20-Poly1305 or AES-256-GCM-SIV (**~150 MB/s**)
   - HNSW/SQ8 vector search, BM25 full-text, and `JSONB`/GIN indexing
-  - Live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`)
+  - Exactly-once multi-shard change streams (**130 µs** p50)
 - **Built for anything from mobile apps to web-scale services:**
   - **Mobile & browser core (27-module lite profile, crash-safe browser Wasm WAL):**
     - **84.25 KiB** gzip `wasm32` via native `--wasm-strip` (zero JS glue)
     - **190.8 KiB** gzip arm64 C-ABI
-  - **Opt-in extensions:** **46** modular extensions (`embed_wasm_wal`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
+  - **Opt-in extensions:** **36** modular extensions (`embed_wasm_wal`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**10.2x-15.2x** on 8 shards), distributed joins, and live change streams.
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service (on-disk `pager_schema` rows, live reactive stats, encrypted backups) and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
@@ -525,7 +525,7 @@ $$;
 
 **Deep links:** [60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [Schema & Query DSL](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-dbdsl) ·
 [MVCC & Durability](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-dbstorage-dbwal) ·
-[Distributed Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-dbacr_shard-dbacr_raft_tcp) ·
+[Distributed Clusters](docs/ALIEN-DB-GUIDE.md#7-distributed-clusters-multi-process-alnr-tcp-raft--change-streams-dbacr_dist_alnr-dbacr_raft_tcp) ·
 [AlienQL Engine](docs/ALIEN-DB-GUIDE.md#8-alienql-aql-query-engine-distributed-aql--sql-rendering) · [Embedded Mobile C-ABI](docs/ALIEN-DB-GUIDE.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) ·
 [Full DB Benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)
 
@@ -1050,25 +1050,24 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
-  - **153 us** full-fidelity 720p page render (**6,536 FPS**: **1.73x** C11 `-O3`, **1.93x** Rust `-O3`, **8.69x** Bun JSC, **10.7x** Node V8)
-  - **349 us** cold page load (**3.38x** faster than HTML5+CSS4)
-  - **12.4x** faster AML document parsing than HTML5+CSS4
-  - Incremental dirty-tile repaints and binary live DOM/state patches over WebSockets, HTTP/3, and SSE
-  - **35 us** hardware-isolated 20-domain multi-tab recycling (**3.5x-14.6x** faster than Bun, C `fork`, Rust, and Node)
-  - Compiled Legacy JS beating Node V8 & Bun JSC
-- **Multi-tab shell, web security & partitioned storage:**
-  - Pure 8-slot AlienOS multi-tab shell with monotonic generation counters and full slot drain on close, crash, or cross-origin navigation.
-  - Hard-clipped anti-spoofing omnibox, Fetch CORS/preflight, CORP, W3C SRI `sha256`, CSP3, A11y focus, Find-in-Page, Safe Reader Mode, and partitioned `(top-site, frame-origin)` storage.
-- **AML-native, Typography/Unicode & bounded Legacy Web:**
-  - Dual document tiers: S-expression `.aml`, compact binary `.amlb` v2, and fail-closed HTML5 + CSS4 (`flex-wrap`, `sticky`, `@media`, safe forms), dual-servable from AlienWeb and AlienMVC.
-  - UTF-8 TrueType anti-aliased text with Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, fuel-metered Legacy JS, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
-- **Formally verified, fuzz-hardened & portable Wasm32:**
-  - **203** public Lean 4.36.0 `0 sorry` theorems ([`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **290** security assertions
-  - **2.5M** fuzz trials
-  - **20-page** offline corpus
-  - **15** E2E gates
-  - **`555 KiB`** (`218 KiB` gz) Ultra-Slim Core zero-import `wasm32-web` profile (3 stripped profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
+  - **147 us** full-fidelity 720p page render (**6,803 FPS**: **1.51x** C11 `-O3`, **1.90x** Rust `-O3`, **8.99x** Bun JSC, **11.0x** Node V8)
+  - **12 us** dirty-tile repaint (**2.50x-17.8x** faster)
+  - **278 us** cold `.amlb` v2 first frame (**5.92x** faster than HTML5+CSS4)
+  - **28.0x** faster AML parse+audit (`51 us`) and **46 us** 2D Grid layout
+  - **3.36 ms** live QUIC HTTP/3 fetch-to-pixel
+  - **32 us** hardware-isolated 20-domain multi-tab recycling (**3.88x-15.9x** faster than Bun, C `fork`, Rust, and Node)
+  - Compiled Legacy JS (`250 ns` `JBC`) and sandboxed `AMLV1` (`155 ns`) both beating Node V8 & Bun JSC
+- **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
+  - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, `margin: 0 auto`, shadows, gradients, `opacity`) + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) that gracefully ignores unknown tags, CSS, and unsupported syntax while enforcing strict security boundaries.
+  - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
+  - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
+- **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
+  - **261** public Lean 4.36.0 `0 sorry` theorems (`18` extracted from `verify_sec.aln` + `243` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **366** security assertions
+  - **3.0M** fuzz trials
+  - **30-page** offline corpus
+  - **16** E2E gates
+  - [Live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and **`566 KiB`** (`228 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>

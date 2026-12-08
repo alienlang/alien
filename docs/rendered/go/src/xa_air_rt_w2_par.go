@@ -3224,7 +3224,7 @@ func xaAirRtW2pActorPart02() any {
 												},
 												0,
 											},
-											[]any{alSym("ret"), -1},
+											[]any{alSym("ret"), -3},
 										},
 									},
 								},
@@ -3382,7 +3382,7 @@ func xaAirRtW2pActorPart02() any {
 													[]any{alSym("call"), "rt_w1s_fut_weak_reg_tc", alSym("dst_tc"), alSym("dst"), alSym("pend2"), 0},
 													0,
 												},
-												[]any{alSym("ret"), -1},
+												[]any{alSym("ret"), -3},
 												[]any{
 													alSym("xadd"),
 													alSym("i64"),
@@ -3524,7 +3524,7 @@ func xaAirRtW2pActorPart03() any {
 					[]any{
 						alSym("if"),
 						[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
-						[]any{alSym("ret"), []any{nil}, -1, 0, 0},
+						[]any{alSym("ret"), []any{nil}, -3, 0, 0},
 					},
 					[]any{
 						alSym("let*"),
@@ -3556,11 +3556,11 @@ func xaAirRtW2pActorPart03() any {
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), alSym("ncw"), -1},
+								[]any{alSym("or"), []any{alSym("=="), alSym("ncw"), -1}, []any{alSym("=="), alSym("ncw"), -3}},
 								[]any{
 									alSym("progn"),
 									[]any{alSym("sys-void"), alSym("munmap"), alSym("m"), alSym("tot_map")},
-									[]any{alSym("ret"), []any{nil}, -1, 0, 0},
+									[]any{alSym("ret"), []any{nil}, alSym("ncw"), 0, 0},
 								},
 							},
 							[]any{
@@ -3672,11 +3672,11 @@ func xaAirRtW2pActorPart03() any {
 													},
 													[]any{
 														alSym("if"),
-														[]any{alSym("=="), alSym("nv"), -1},
+														[]any{alSym("or"), []any{alSym("=="), alSym("nv"), -1}, []any{alSym("=="), alSym("nv"), -3}},
 														[]any{
 															alSym("progn"),
 															[]any{alSym("sys-void"), alSym("munmap"), alSym("m"), alSym("tot_map")},
-															[]any{alSym("ret"), []any{nil}, -1, 0, 0},
+															[]any{alSym("ret"), []any{nil}, alSym("nv"), 0, 0},
 														},
 													},
 													[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0, alSym("nv")},
@@ -4413,7 +4413,12 @@ func xaAirRtW2pSpawnApplePiece() any {
 							},
 							[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
 							[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("amsg")},
-							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_msg_err"}},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("cap_b"), -3},
+								[]any{alSym("call-void"), "rt_gc_oom"},
+								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_msg_err"}},
+							},
 							[]any{alSym("ret"), []any{nil}},
 						},
 					},
@@ -4725,7 +4730,12 @@ func xaAirRtW2pSpawnPortablePiece() any {
 								[]any{alSym("sys-void"), alSym("munmap"), alSym("tc"), 131072},
 								[]any{alSym("sys-void"), alSym("munmap"), alSym("stk"), 2097152},
 								[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("amsg")},
-								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_msg_err"}},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("cap_b"), -3},
+									[]any{alSym("call-void"), "rt_gc_oom"},
+									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_msg_err"}},
+								},
 								[]any{alSym("ret"), []any{nil}},
 							},
 						},

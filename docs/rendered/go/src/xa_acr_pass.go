@@ -1932,7 +1932,6 @@ func xaAcrVerifyModPar(mod any, allowPrivP any) any {
 // insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 // Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 func xaAcrAuditAndRewriteMod(lmod any, cmod0b any, bcloRefs0 any, preemptP any) any {
-	_bchk := func() any { if (cmod0b == nil) { return true }; return xaBorpAcrReject(cmod0b) }()
 	_d0 := xaAcrPAuditSexpStk([]any{xaAirModData(lmod)}, "lmod-data")
 	_d1 := func() any { if (cmod0b == nil) { return true }; return xaAcrPAuditSexpStk([]any{xaCmodXcmdata(cmod0b)}, "cmod-data") }()
 	_d2 := func() any { if (cmod0b == nil) { return true }; return xaAcrPAuditSexpStk([]any{xaCmodXcmquos(cmod0b)}, "cmod-quotes") }()
@@ -2297,7 +2296,6 @@ func xaAcrFrSeq(cmod0 any, topFn any, fnLblMap0 any, parP any, preemptP any, jit
 // !caps: (!jit !io !try)
 func xaAcrFront(forms any, o2P any, preemptP any, jitMsg any) any {
 	cmod00 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
-	_bchk := xaBorpAcrReject(cmod00)
 	cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod00) }; return cmod00 }()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))

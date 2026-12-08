@@ -8,6 +8,31 @@
     student-t-cdf student-t-ppf chi2-cdf chi2-ppf gamma-cdf gamma-ppf beta-cdf beta-ppf
     poisson-pmf poisson-cdf binomial-pmf binomial-cdf student-tail chi2-tail normal-tail)
 
+  ;; Expands ascending polynomial coefficients into a left-nested typed Horner chain.
+  (defmacro horner (x &rest cs)
+    (let ((go (lambda (self co)
+                (if (null (cdr co)) (car co) `(f64+ (f64* ,(self self (cdr co)) ,x) ,(car co))))))
+      (go go cs)))
+
+  ;; Exact Taylor polynomial for log Gamma(1 + u) on |u| <= 0.25 without cancellation at the zero x = 1.
+  (def- lg-near1 ((u f64)) -> f64
+    (f64* u (horner u -0.5772156649015329 0.8224670334241132 -0.40068563438653143 0.27058080842778454
+              -0.20738555102867398 0.1695571769974082 -0.1440498967688461 0.12550966952474304
+              -0.11133426586956469 0.1000994575127818 -0.09095401714582904 0.083353840546109
+              -0.0769325164113522 0.07143294629536133 -0.06666870588242046 0.06250095514121304
+              -0.058823978658684585 0.055555767627403614 -0.05263167937961666 0.05000004769810169
+              -0.047619070330142226 0.04545455629320467 -0.04347826605304026 0.04166666915034121
+              -0.04000000119214014 0.03846153903467518 -0.037037037312989324)))
+
+  ;; Exact Taylor polynomial for log Gamma(2 + u) on |u| <= 0.25 without cancellation at the zero x = 2.
+  (def- lg-near2 ((u f64)) -> f64
+    (f64* u (horner u 0.42278433509846713 0.3224670334241132 -0.0673523010531981 0.020580808427784546
+              -0.007385551028673986 0.0028905103307415234 -0.001192753911703261 0.0005096695247430425
+              -0.00022315475845357939 9.945751278180853e-05 -4.492623673813314e-05 2.050721277567069e-05
+              -9.439488275268397e-06 4.374866789907488e-06 -2.039215753801366e-06 9.55141213040742e-07
+              -4.492469198764566e-07 2.1207184805554665e-07 -1.0043224823968099e-07 4.7698101693639804e-08
+              -2.2711094608943164e-08)))
+
   ;; Evaluates the g=7 Lanczos series for x >= 1/2.
   (def- lanczos ((x f64)) -> f64
     (let* ((z (f64- x 1.0))
@@ -23,11 +48,15 @@
       (f64+ (f64- (f64* (f64- x 0.5) (m/log t0)) t0)
             (f64+ 0.91893853320467274178 (m/log a7)))))
 
-  ;; Avoids reflection and its tiny sine for small positive arguments.
+  ;; Avoids reflection and cancellation near x = 0, x = 1, and x = 2.
   (def- lg-pos ((x f64)) -> f64
-    (if (f64< x 0.5) (f64- (lanczos (f64+ x 1.0)) (m/log x)) (lanczos x)))
+    (cond
+      ((f64< x 0.5) (f64- (if (f64< x 0.25) (lg-near1 x) (lanczos (f64+ x 1.0))) (m/log x)))
+      ((and (ieee/f64-ge x 0.75) (ieee/f64-le x 1.25)) (lg-near1 (f64- x 1.0)))
+      ((and (ieee/f64-ge x 1.75) (ieee/f64-le x 2.25)) (lg-near2 (f64- x 2.0)))
+      (t (lanczos x))))
 
-  ;; Computes log |Gamma(x)| by reflection after reducing the argument modulo 1.
+  ;; Computes log |Gamma(x)| by reflection after reducing the argument modulo 1, avoiding subnormal sin(pi*dist).
   (def lgamma ((x f64)) -> (res/Result f64 str)
     (cond
       ((not (n/finite? x)) (res/Err "lgamma: non-finite input"))
@@ -36,9 +65,10 @@
                 (frac (f64- pos (ieee/f64-floor pos)))
                 (dist (n/min-f frac (f64- 1.0 frac))))
            (if (f64= dist 0.0) (res/Err "lgamma: pole at nonpositive integer")
-             (n/finite-result
-               (f64- (f64- 1.1447298858494001741 (m/log (m/sin (f64* 3.1415926535897932385 dist))))
-                     (lg-pos (f64+ 1.0 pos)))))))))
+             (let ((log-csc (if (f64< dist 1.0e-8)
+                              (f64- (f64* 1.6449340668482264 (f64* dist dist)) (m/log dist))
+                              (f64- 1.1447298858494001741 (m/log (m/sin (f64* 3.1415926535897932385 dist)))))))
+               (n/finite-result (f64- log-csc (lg-pos (f64+ 1.0 pos))))))))))
 
   ;; Accumulates the incomplete-gamma power series with its first term factored out.
   (def- gamma-series ((a f64) (x f64) (j i64) (term f64) (sum f64)) -> f64
@@ -233,9 +263,35 @@
   (def erf ((x f64)) -> (res/Result f64 str)
     (if (n/finite? x) (n/finite-result (m/erf x)) (res/Err "erf: non-finite input")))
 
-  ;; Computes positive-axis erfc directly, preserving a small right tail.
+  ;; Computes scaled erfcx(x) = exp(x^2) * erfc(x) for x >= 0.5 using rational minimax approximations.
+  (def- erfcx-pos ((x f64)) -> f64
+    (if (f64< x 4.0)
+      (f64/ (horner x 0.999999999993401 1.6708737004411147 1.3973553824311757 0.7212968600630232 0.24477847494859467
+              0.05433339975471231 0.0073219914945896174 0.0004668487473350498 1.6466568823391594e-11)
+            (horner x 1.0 2.7992528674247326 3.5559740023593562 2.686783749208641 1.3262610436873459
+              0.44034093879632297 0.09671775149551298 0.012977855698080397 0.0008274693414753849))
+      (let* ((u (f64/ (f64/ 1.0 x) x))
+             (p (horner u -7.847186205381824e-20 -0.49999999999999983 -14.731548274781986 -146.751150341276
+                  -591.3368232520692 -891.6439828167802 -340.3681604459449))
+             (q (horner u 1.0 30.963096549563666 336.19694550702707 1583.9824526723826
+                  3245.8512459788417 2518.2492763974533 485.288231353844)))
+        (f64* (f64/ 0.5641895835477563 x) (f64+ 1.0 (f64/ p q))))))
+
+  ;; Evaluates c0 * erfcx(t0) * exp(-scale * x^2) keeping the exact Veltkamp square tail without premature underflow.
+  (def- erfc-scaled-tail ((x f64) (t0 f64) (scale f64) (c0 f64)) -> f64
+    (let* ((a (f64* 134217729.0 x)) (h (f64- a (f64- a x))) (l (f64- x h))
+           (s (f64* x x))
+           (se (f64+ (f64+ (f64- (f64* h h) s) (f64* (f64* 2.0 h) l)) (f64* l l)))
+           (e1 (m/exp (f64* (f64* -0.5 scale) s)))
+           (et (m/exp (f64* (f64- 0.0 scale) se))))
+      (f64* e1 (f64* (f64* (f64* c0 (erfcx-pos t0)) et) e1))))
+
+  ;; Computes positive-axis erfc directly with exact square splitting, preserving deep and subnormal tails.
   (def- erfc-pos ((x f64)) -> f64
-    (if (f64> x 28.0) 0.0 (gamma-tail 0.5 (n/square x) t)))
+    (cond
+      ((f64< x 0.5) (f64- 1.0 (m/erf x)))
+      ((f64> x 27.3) 0.0)
+      (t (erfc-scaled-tail x x 1.0 1.0))))
 
   ;; Computes erfc with reflection on the negative axis.
   (def erfc ((x f64)) -> (res/Result f64 str)
@@ -251,9 +307,12 @@
   (def normal-pdf ((x f64)) -> (res/Result f64 str)
     (if (n/finite? x) (n/finite-result (normal-density x)) (res/Err "normal-pdf: non-finite input")))
 
-  ;; Returns the one-sided standard-normal upper tail for nonnegative x (internal kernel).
+  ;; Returns the one-sided standard-normal upper tail for nonnegative x, keeping exact -x^2/2 exponent bits.
   (def normal-tail ((x f64)) -> f64
-    (f64* 0.5 (erfc-pos (f64* x 0.7071067811865475244))))
+    (cond
+      ((f64< x 0.7071067811865476) (f64* 0.5 (f64- 1.0 (m/erf (f64* x 0.7071067811865476)))))
+      ((f64> x 38.6) 0.0)
+      (t (erfc-scaled-tail x (f64* x 0.7071067811865476) 0.5 0.5))))
 
   ;; Returns the standard-normal CDF, keeping the small lower tail on the negative axis.
   (def normal-cdf ((x f64)) -> (res/Result f64 str)

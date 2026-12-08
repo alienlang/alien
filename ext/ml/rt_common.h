@@ -846,6 +846,15 @@ typedef struct {
     uint64_t free_epoch;
 } CudaPoolEntry;
 
+/* CR11-W5: every device block rt_cuda_alloc_dev hands out while a plan's own CUDA Graph capture is
+ * open, so zero-copy pointer patching can prove a captured output buffer had exactly one owner. */
+typedef struct {
+    CUdeviceptr *ptrs;
+    size_t *bytes;
+    int n, cap;
+    bool active, overflow;
+} RtCgAllocLog;
+
 #define RT_MAX_CGRAPHS 258
 
 typedef struct {
@@ -1092,6 +1101,27 @@ typedef struct {
     CudaPoolEntry cu_pool[RT_MAX_POOL];
     int cu_pool_len;
     size_t cu_pool_bytes;
+    /* CR11-W5: cap on idle cu_pool bytes (0 = unbounded; ALIEN_ML_CU_POOL_MAX_MB, CU_POOL_CAP or
+     * rt_ctx_set_pool_cap_mb) and reclaim telemetry: trims run, bytes and blocks they freed, and
+     * out-of-memory flushes of the whole pool before an allocation retry. */
+    size_t cu_pool_cap_bytes;
+    uint64_t cu_pool_trims;
+    uint64_t cu_pool_trimmed_bytes;
+    uint64_t cu_pool_evictions;
+    uint64_t cu_pool_oom_flushes;
+    /* Frees left before cap enforcement retries after a failed stream join (a busy comm stream). */
+    int cu_pool_cap_backoff;
+    /* Joins every stream and pending replay before pooled blocks go back to the driver (set by
+     * rt_cuda_init to rt_cu_pool_join; NULL leaves rt_cuda_retry_oom without a flush). */
+    bool (*cu_pool_join_fn)(void *st);
+    RtCgAllocLog cg_alloc_log;
+    /* CR11-W5: session totals of zero-copy CUDA Graph pointer patching (rt_cuda_cg_patch.h). */
+    uint64_t cg_patch_hits;
+    uint64_t cg_patch_fallbacks;
+    uint64_t cg_d2d_bytes_saved;
+    uint64_t cg_patch_node_sets;
+    uint64_t cg_patch_plans;
+    uint64_t cg_patch_rejects;
     /* External-input guard: a block allocated before CGRAPH_BEGIN and FREEd mid-capture is
      * parked here (not in cu_pool, where a later capture-time allocation could alias memory
      * the captured work reads on every replay) and drained right after the capture ends. */
@@ -1337,10 +1367,15 @@ static inline bool rt_dlpack_pool_sync(RtState *st) {
 
 static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {
     if (r != RT_CUDA_ERROR_OUT_OF_MEMORY || st->cu.is_capturing || st->cu_pool_len == 0) return r;
-    if (!rt_dlpack_pool_sync(st)) return r;
+    /* CR11-W5: a pooled block may still be read by queued work on any stream: join first. */
+    if (st->poisoned || !rt_dlpack_pool_sync(st)) return r;
+    if (!st->cu_pool_join_fn || !st->cu_pool_join_fn(st)) return r;
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].dev_ptr) (void)st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
     }
+    st->cu_pool_oom_flushes++; /* CR11-W5 */
+    st->cu_pool_trimmed_bytes += st->cu_pool_bytes;
+    st->cu_pool_evictions += (uint64_t)st->cu_pool_len;
     st->cu_pool_len = 0;
     st->cu_pool_bytes = 0;
     return st->cu.cuMemAlloc_v2(p, alloc);
