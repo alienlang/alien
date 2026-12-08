@@ -40,11 +40,11 @@
 
 ;; Group 5: step kinds and kernel region queries.
 (def- t-kernel () -> bool
-  (let ((k (ir/make-kernel "k" 128 1 2 (list 44100 48000) 6 16 4
+  (let ((k (ir/make-kernel "k" 128 1 2 (list 44100 48000) 6 16 4 t 1000000
                            (list (ir/make-region "s" (ir/EF32) 2 4 (ir/KState) "n")
                                  (ir/make-region "w" (ir/EF32) 4 4 (ir/KConst) "")
                                  (ir/make-region "p" (ir/EF32) 1 4 (ir/KParam) ""))
-                           (list (ir/make-step "n" (ir/SKBlock 480) nil)))))
+                           (list (ir/make-step "n" (ir/SKBlock 480) 1 0 nil)))))
     (and (equal (ir/stepkind-name (ir/SKBlock 480)) "block 480")
       (equal (ir/stepkind-name (ir/SKEvent)) "event")
       (if-some (r (ir/kernel-find-region k "w"))
