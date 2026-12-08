@@ -726,7 +726,7 @@
                         "")))
     (vec (at r 0) (at r 1))))
 
-;; Artifact audit fixture (codex M4): forbidden code inside an allowed module fails the build driver on native and
+;; Artifact audit fixture (review A M4): forbidden code inside an allowed module fails the build driver on native and
 ;; wasm32-web artifacts, a profile that builds natively but not for wasm32-web fails while the empty wasm probe
 ;; builds, and the same tree with a read-only module passes.
 (def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
@@ -800,7 +800,7 @@
        (git-in git dir (list "mv" "lib/crypto_fixture.aln" "lib/hal_fixture.aln"))
        (or staged (git-in git dir (list "commit" "-q" "-m" "move")))))
 
-;; Rename fixtures (codex M5, neon L1): a committed and a staged move out of a crypto path both count as hits.
+;; Rename fixtures (review A M5, C L1): a committed and a staged move out of a crypto path both count as hits.
 (def- test-crypto-renames ((git str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
   (let ((d1 (sh/mktemp-dir "alien-hal-git")) (d2 (sh/mktemp-dir "alien-hal-git")))
     (if (or (null d1) (null d2)) (list (ck "scratch dirs" nil))
