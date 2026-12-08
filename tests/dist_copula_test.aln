@@ -267,7 +267,7 @@
       (bits (close "t -50,-50 rho=0 df=10" t-zero 8.585619561526e-16 1e-27)) ":"
       (bits (close "t -50,-50 rho=-0.5 df=10" t-neg 1.623559606452e-17 1e-28)))))
 
-;; Verifies tail-peak, moderate-input, subnormal, orthant, and Cauchy/Student-t cancellation seals.
+;; Verifies tail-peak, moderate-input, subnormal, orthant, near-antipodal Frechet, and extreme-quantile Student-t seals.
 (def review-elliptical-seals () -> str
   (let ((tp1 (ok (d/dist-elliptical-cdf2 -34.78171588135353 18.343440664247268 -0.22112378603001703 0.0)))
         (tp2 (ok (d/dist-elliptical-cdf2 -20.0 8.0 -1e-8 0.0)))
@@ -289,7 +289,20 @@
         (tp100 (ok (d/dist-elliptical-cdf2 -87.43269432092558 -92.91101009365586 0.13680536537267085 100.0)))
         (tp1m (ok (d/dist-elliptical-cdf2 -10.0 -10.0 0.5 1000000.0)))
         (tc1 (ok (c/dist-copula-cdf 'student-t 1e-300 0.5 -0.99 1.0)))
-        (tc2 (ok (c/dist-copula-cdf 'student-t 1e-300 1e-300 -0.99 1.0))))
+        (tc2 (ok (c/dist-copula-cdf 'student-t 1e-300 1e-300 -0.99 1.0)))
+        (an1 (ok (d/dist-elliptical-cdf2 -1.0 1.00000001 -0.999999999999 0.0)))
+        (an2 (ok (d/dist-elliptical-cdf2 -5.0 5.00000001 -0.999999999999 0.0)))
+        (at1 (ok (d/dist-elliptical-cdf2 -1.0 1.00000001 -0.999999999999 3.0)))
+        (at2 (ok (d/dist-elliptical-cdf2 -5.0 5.00000001 -0.999999999999 3.0)))
+        (at3 (ok (d/dist-elliptical-cdf2 0.0 1e-8 -0.999999999999 3.0)))
+        (th1 (ok (d/dist-elliptical-cdf2 -1e155 2e155 -0.5 1.0)))
+        (th2 (ok (d/dist-elliptical-cdf2 2e155 -1e155 -0.5 1.0)))
+        (tk1 (ok (d/dist-elliptical-cdf2 -1e300 -1e300 -0.999999999999 0.5)))
+        (tk2 (ok (d/dist-elliptical-cdf2 -1e300 -2e300 -0.999999999999 0.5)))
+        (td1 (ok (d/dist-elliptical-cdf2 -35.0 35.15 -0.999999999999 1e5)))
+        (td2 (ok (d/dist-elliptical-cdf2 -35.0 35.15 -0.5 1e5)))
+        (td3 (ok (d/dist-elliptical-cdf2 -30.0 30.15 -0.5 1e6)))
+        (td4 (ok (d/dist-elliptical-cdf2 -30.0 30.3 -0.5 300.0))))
     (cat "ELLIP_SEALS_OK:"
       (bits (close "tail peak -34.78,18.34" tp1 2.2986328610117023e-265 1e-277)) ":"
       (bits (close "tail -20,8 rho=-1e-8" tp2 2.7536241186062323e-89 1e-101)) ":"
@@ -311,7 +324,20 @@
       (bits (close "t pos tail df=100" tp100 4.028952448728399e-111 1e-123)) ":"
       (bits (close "t pos tail df=1e6" tp1m 4.437227290173841e-32 1e-44)) ":"
       (bits (close "cauchy copula 1e-300,0.5" tc1 5.0e-303 1e-313)) ":"
-      (bits (close "cauchy copula 1e-300,1e-300" tc2 2.5031328369998356e-303 1e-314)))))
+      (bits (close "cauchy copula 1e-300,1e-300" tc2 2.5031328369998356e-303 1e-314)) ":"
+      (bits (close "antipodal norm -1,1+1e-8" an1 1.3772911817355595e-7 1e-20)) ":"
+      (bits (close "antipodal norm -5,5+1e-8" an2 8.462369323685472e-13 1e-25)) ":"
+      (bits (close "antipodal t3 -1,1+1e-8" at1 1.4722801545720324e-7 1e-20)) ":"
+      (bits (close "antipodal t3 -5,5+1e-8" at2 7.914718720848561e-9 1e-21)) ":"
+      (bits (close "antipodal t3 0,1e-8" at3 2.2691997944220933e-7 1e-20)) ":"
+      (bits (close "huge t1 -1e155,2e155" th1 2.1740969540139424e-156 1e-168)) ":"
+      (bits (close "huge t1 2e155,-1e155" th2 2.1740969540139424e-156 1e-168)) ":"
+      (bits (close "t0.5 -1e300,-1e300 rho~-1" tk1 1.0610153499918683e-160 1e-172)) ":"
+      (bits (close "t0.5 -1e300,-2e300 rho~-1" tk2 8.663154055801899e-161 1e-173)) ":"
+      (bits (close "t1e5 -35,35.15 rho~-1" td1 4.650077997711331e-267 1e-278)) ":"
+      (bits (close "t1e5 -35,35.15 rho=-0.5" td2 4.675833169799531e-267 1e-278)) ":"
+      (bits (close "t1e6 -30,30.15 rho=-0.5" td3 6.010047116831719e-198 1e-209)) ":"
+      (bits (close "t300 -30,30.3 rho=-0.5" td4 1.3031072100489278e-92 1e-103)))))
 
 ;; Returns a compact, exactly reproducible transcript with real numerical bits.
 (def main () -> str
