@@ -99,7 +99,10 @@ static inline uint16_t rt_shampoo_narrow(float f, rt_shampoo_dtype_t dtype) {
     uint16_t sign = (uint16_t)((n >> 16) & 0x8000);
     int exp = (int)(abs >> 23) - 127;
     uint32_t frac = n & UINT32_C(0x7fffff);
-    if (exp > 15) return (uint16_t)(sign | (exp == 128 && frac ? 0x7fff : 0x7c00));
+    /* NaN narrows to the canonical 0x7fff, as cvt.rn.f16.f32 does on the device and the BF16
+     * path does here; keeping the sign made CPU and CUDA sparse Adagrad disagree on -NaN. */
+    if (exp == 128 && frac) return UINT16_C(0x7fff);
+    if (exp > 15) return (uint16_t)(sign | 0x7c00);
     if (exp < -25) return sign;
     if (exp < -14) return (uint16_t)(sign | rt_shampoo_rshift_rne(frac | UINT32_C(0x800000),
                                                                (unsigned)(-exp - 1)));
