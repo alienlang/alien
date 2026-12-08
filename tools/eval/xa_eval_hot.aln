@@ -763,7 +763,7 @@
 
 ;; Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 ;; name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-;; under `__xae_ffi:<name>`.
+;; under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 (def- xae-eval-extern-c (args genv)
   (if (not (and (pairp args) (symbolp (car args)) (pairp (cdr args)) (stringp (cadr args))))
     (xae-raise "FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
@@ -780,6 +780,7 @@
                    t
                    (xae-raise (cat "FFI error: duplicate extern-c binding " (str aname)
                                    " with a different C symbol or signature"))))
+           (_nth (xae-t21a-chk-extern-name aname (xae-genv-structs genv)))
            (msg (cat "FFI error: cannot execute extern-c function '" (str aname)
                      "' (\"" csym "\") in alien-eval interpreter (compile with --out-obj)"))
            (clo (xae-make-clo-tr (list '_ffi_args) (list (list 'error msg))

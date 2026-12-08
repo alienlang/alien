@@ -383,25 +383,59 @@
                            (string-join (xae-t21a-cycle-slice path nxt) " -> "))))
           (t (xae-t21a-check-one-cycle nxt (append path (list nxt)) smap)))))))
 
-;; True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype).
+;; True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype), following newtype chains with the
+;; type aliases of each base expanded as the compiler expands them before it collects newtype bases.
 (def- xae-t21a-base-affine-p (ty tpset smap (depth i64)) -> bool
+  (if (fx> depth 32)
+    nil
+    (let* ((ex (xae-t21a-ta-exp ty tpset (map) nil smap 0))
+           (hd (cond
+                 ((and (symbolp ex) (not (null ex))) ex)
+                 ((and (pairp ex) (symbolp (car ex)) (not (null (car ex)))) (car ex))
+                 (t nil)))
+           (s (if (null hd) "" (string-downcase (str hd)))))
+      (cond
+        ((null hd) nil)
+        ((xae-sym-bang-p hd) t)
+        ((and (symbolp ex) (has tpset s)) nil)
+        ((has smap (sym (cat "__nt_base:" s)))
+         (let ((rec (get smap (sym (cat "__nt_base:" s)))))
+           (xae-t21a-base-affine-p (at rec 1) (xae-tparam-set (at rec 0) (map)) smap (fx+ depth 1))))
+        (t nil)))))
+
+;; Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
+;; (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
+;; body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
+;; newtype directly stands for its carrier struct, not for the newtype's chain.
+(def- xae-t21a-ta-exp (ty tpset sub (inbody bool) smap (depth i64))
   (cond
-    ((fx> depth 32) nil)
+    ((fx> depth 32) ty)
     ((and (symbolp ty) (not (null ty)))
-     (or (xae-sym-bang-p ty)
-         (let ((s (string-downcase (str ty))))
-           (if (has tpset s)
-             nil
-             (let ((rec (get smap (sym (cat "__nt_base:" s)))))
-               (if (null rec) nil
-                 (xae-t21a-base-affine-p (at rec 1) (xae-tparam-set (at rec 0) (map)) smap (fx+ depth 1))))))))
-    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
-     (or (xae-sym-bang-p (car ty))
-       (let* ((hs (string-downcase (str (car ty))))
-              (rec (get smap (sym (cat "__nt_base:" hs)))))
-         (if (null rec) nil
-           (xae-t21a-base-affine-p (at rec 1) (xae-tparam-set (at rec 0) (map)) smap (fx+ depth 1))))))
-    (t nil)))
+     (let* ((s (string-downcase (str ty)))
+            (ar (if (or (has sub s) (has tpset s)) nil (xae-lookup-alias s smap))))
+       (cond
+         ((has sub s) (get sub s))
+         ((has tpset s) ty)
+         ((and (not (null ar)) (null (at ar 0))) (xae-t21a-ta-exp (at ar 1) (map) (map) t smap (fx+ depth 1)))
+         ((and inbody (null ar) (equal (xae-lookup-tdecl-arity s smap) 0)) (list 'struct ty))
+         (t ty))))
+    ((and (pairp ty) (xae-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))
+     (let ((hs (string-downcase (str (car ty)))))
+       (if (or (equal hs "struct") (equal hs "quote"))
+         ty
+         (let ((ar (xae-lookup-alias hs smap))
+               (args (xae-t21a-ta-exp-list (cdr ty) tpset sub inbody smap depth nil)))
+           (if (and (not (null ar)) (fx= (xae-proper-list-len-loop (at ar 0) 0) (xae-proper-list-len-loop args 0)))
+             (xae-t21a-ta-exp (at ar 1) (map) (xae-t15r-zip-map (at ar 0) args (map)) t smap (fx+ depth 1))
+             (cons (car ty) args))))))
+    (t ty)))
+
+;; Each element of type list `ts` expanded by `xae-t21a-ta-exp`, in order.
+(def- xae-t21a-ta-exp-list (ts tpset sub (inbody bool) smap (depth i64) acc)
+  (if (not (pairp ts))
+    (reverse acc)
+    (xae-t21a-ta-exp-list (cdr ts) tpset sub inbody smap depth
+      (cons (xae-t21a-ta-exp (car ts) tpset sub inbody smap (fx+ depth 1)) acc))))
 
 ;; Compute and memoize the erased runtime descriptor `__nt_erased:<nm>` for one newtype (after cycle checks).
 (def- xae-t21a-erase-one ((nm str) smap)
@@ -649,18 +683,22 @@
 (def- xae-t21a-helper-clash ((h str) (nm str))
   (xae-raise (cat "newtype: helper " h " of newtype " nm " collides with another definition of " h " in this unit")))
 
-;; Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype generates raises.
+;; Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype or an earlier helper
+;; of `nm` itself generates raises (`(newtype Make i64 make)` names its constructor and accessor `make-make`).
 (def- xae-t21a-helper-put (hs (nm str) hm)
   (cond
     ((not (pairp hs)) hm)
-    ((and (has hm (car hs)) (not (equal (get hm (car hs)) nm))) (xae-t21a-helper-clash (car hs) nm))
+    ((has hm (car hs)) (xae-t21a-helper-clash (car hs) nm))
     (t (xae-t21a-helper-put (cdr hs) nm (put hm (car hs) nm)))))
 
-;; Helper map of the newtype names `nms` in declaration order (a repeated name is the same newtype).
-(def- xae-t21a-helper-map (nms smap hm)
-  (if (not (pairp nms))
-    hm
-    (xae-t21a-helper-map (cdr nms) smap (xae-t21a-helper-put (xae-t21a-helper-names (car nms) smap) (car nms) hm))))
+;; Helper map of the newtype names `nms` in declaration order; a repeated name (`seen`) is skipped, so a redeclared
+;; newtype is the duplicate type evaluation reports.
+(def- xae-t21a-helper-map (nms smap hm seen)
+  (cond
+    ((not (pairp nms)) hm)
+    ((has seen (car nms)) (xae-t21a-helper-map (cdr nms) smap hm seen))
+    (t (xae-t21a-helper-map (cdr nms) smap (xae-t21a-helper-put (xae-t21a-helper-names (car nms) smap) (car nms) hm)
+         (put seen (car nms) t)))))
 
 ;; Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none.
 (def- xae-t21a-spec-name (spec) -> str
@@ -748,4 +786,19 @@
   (let ((nms (get-or smap '__nt_names nil)))
     (if (null nms)
       t
-      (xae-t21a-chk-defs forms (xae-t21a-helper-map (reverse nms) smap (map)) smap))))
+      (xae-t21a-chk-defs forms (xae-t21a-helper-map (reverse nms) smap (map) (map)) smap))))
+
+;; Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
+;; helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
+(def xae-t21a-chk-extern-name (aname smap) -> bool
+  (if (xae-t21a-helper-of-p (string-downcase (str aname)) (get-or smap '__nt_names nil) smap)
+    (xae-raise (cat "FFI error: extern-c binding " (str aname) " collides with a defined function"))
+    t))
+
+;; True when lowercase name `h` is a generated helper of one of the newtype names `nms`.
+(def- xae-t21a-helper-of-p ((h str) nms smap) -> bool
+  (and (pairp nms) (or (xae-t21a-str-in-p h (xae-t21a-helper-names (car nms) smap)) (xae-t21a-helper-of-p h (cdr nms) smap))))
+
+;; True when string `s` is an element of list `xs`.
+(def- xae-t21a-str-in-p ((s str) xs) -> bool
+  (and (pairp xs) (or (equal (car xs) s) (xae-t21a-str-in-p s (cdr xs)))))
