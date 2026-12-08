@@ -1787,21 +1787,55 @@
     (bind (ok1 b1) (xae-t21n-gmatch-1 (car ps) (car as) tpset smap b)
       (xae-t21n-gmatch (cdr ps) (cdr as) tpset smap (and ok ok1) (if ok1 b1 b)))))
 
-;; xae-t15-match-ty of parameter type `p` at argument type `a`, except that a type parameter met at `any` (also inside
-;; `(? any)`, `(Id any)` or `(pair (Id i64) any)`) binds `any` unless already bound, as the compiler's inference does
-;; (the pattern matcher leaves it unbound, which would skip its constraints). A failing pair keeps binding `b`.
+;; xae-t15-match-ty of parameter type `p` at argument type `a`, except where `any` meets a type parameter, which
+;; binds as the compiler's inference does (the first argument type reaching it wins): an unbound one met at a type
+;; mentioning `any` (`any`, `(? any)`, or `any` inside `(Id any)` or `(pair (Id i64) any)`) binds that type, and a bound
+;; one keeps its binding at a later type consistent with it when either mentions `any` (xae-t21n-gcons-p; the pattern
+;; matcher would compare them as plain types, or leave `any` unbound and skip its constraints). Any other parameter type
+;; is matched with such bindings substituted and `(? any)` read as `any`, so `(? c)` at `c := any` accepts an `i64`.
+;; A failed pair keeps `b`.
 (def xae-t21n-gmatch-1 (p a tpset smap b)
-  (if (not (xae-t21n-any-p a))
-    (xae-t15-match-ty p a tpset smap b)
-    (let ((pn (xae-t21n-norm (xae-t21n-unalias p smap 0))))
-      (cond
-        ((and (symbolp pn) (not (null pn)) (has tpset (str pn)) (eq a 'any))
-         (values t (if (has b (str pn)) b (put b (str pn) 'any))))
-        ((and (pairp pn) (pairp a) (xae-proper-list-p pn) (xae-proper-list-p a) (symbolp (car pn)) (not (null (car pn)))
-              (eq (car pn) (car a)) (fx= (len pn) (len a)) (not (has tpset (str (car pn))))
-              (null (xae-t15-lookup-assoc (str (car pn)) smap)) (not (xae-t15-record-form-p pn)))
-         (bind (ok1 b1) (xae-t21n-gmatch (cdr pn) (cdr a) tpset smap t b) (values ok1 (if ok1 b1 b))))
-        (t (xae-t15-match-ty p a tpset smap b))))))
+  (let ((pn (xae-t21n-norm (xae-t21n-unalias p smap 0))))
+    (cond
+      ((not (or (xae-t21n-any-p a) (xae-t21n-anyb-p pn b))) (xae-t15-match-ty p a tpset smap b))
+      ((and (symbolp pn) (not (null pn)) (has tpset (str pn)))
+       (if (has b (str pn)) (values (xae-t21n-gcons-p (get b (str pn)) a smap) b) (values t (put b (str pn) a))))
+      ((and (pairp pn) (pairp a) (xae-proper-list-p pn) (xae-proper-list-p a) (symbolp (car pn)) (not (null (car pn)))
+            (eq (car pn) (car a)) (fx= (len pn) (len a)) (not (has tpset (str (car pn))))
+            (null (xae-t15-lookup-assoc (str (car pn)) smap)) (not (xae-t15-record-form-p pn)))
+       (bind (ok1 b1) (xae-t21n-gmatch (cdr pn) (cdr a) tpset smap t b) (values ok1 (if ok1 b1 b))))
+      (t (let ((ps (xae-t21n-unopt (xae-t21n-anysub pn b))))
+           (xae-t15-match-ty (if (equal ps pn) p ps) a tpset smap b))))))
+
+;; True when normalized type `ty` mentions a type parameter that binding `b` binds to a type mentioning `any`.
+(def xae-t21n-anyb-p (ty b) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (xae-t21n-any-p (get-or b (str ty) nil)))
+    ((pairp ty) (or (xae-t21n-anyb-p (car ty) b) (xae-t21n-anyb-p (cdr ty) b)))
+    (t nil)))
+
+;; Normalized type `ty` with each type parameter that binding `b` binds to a type mentioning `any` replaced by it.
+(def xae-t21n-anysub (ty b)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (xae-t21n-any-p (get-or b (str ty) nil))) (get b (str ty)))
+    ((pairp ty) (cons (xae-t21n-anysub (car ty) b) (xae-t21n-anysub (cdr ty) b)))
+    (t ty)))
+
+;; Gradual consistency of argument type `a` with binding `bt`, as compiled code's argument check reads them: `any` and
+;; `(? any)` (a nullable `any`) match any type at any depth, so `(f u (? any) 2)` and `(f u 2 (? any))` both run.
+(def xae-t21n-gcons-p (bt a smap) -> bool
+  (bind (ok _b) (xae-t15-match-ty (xae-t21n-unopt bt) (xae-t21n-unopt a) (map) smap (map)) ok))
+
+;; Normalized type `ty` with every `(? any)` inside it read as `any`.
+(def xae-t21n-unopt (ty)
+  (cond
+    ((not (and (pairp ty) (xae-proper-list-p ty))) ty)
+    ((and (symbolp (car ty)) (equal (str (car ty)) "?") (fx= (len ty) 2) (eq (xae-t21n-unopt (cadr ty)) 'any)) 'any)
+    (t (xae-t21n-unopt-list ty nil))))
+
+;; Maps `xae-t21n-unopt` over a list of types.
+(def xae-t21n-unopt-list (xs acc)
+  (if (not (pairp xs)) (reverse acc) (xae-t21n-unopt-list (cdr xs) (cons (xae-t21n-unopt (car xs)) acc))))
 
 ;; True when normalized type `ty` mentions the type `any`.
 (def xae-t21n-any-p (ty) -> bool
