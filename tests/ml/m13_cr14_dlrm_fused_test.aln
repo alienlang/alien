@@ -5,6 +5,10 @@
 ;;;   * Fail-closed dtype / shape / 32-bit index / launch-args / pack-params / missing-kernel / missing-ref checks.
 ;;;   * ptxas -v: all 39 kernel variants across f32 / bf16 / f16 have 0 stack, 0 spill, and 0 warnings
 ;;;     on sm_80 / sm_86 / sm_90 / sm_100 ([SKIP] without ptxas or arch).
+;;;   * Gate 1d: every kernel loads its slice lengths and traps fail-closed (documented element counts,
+;;;     blockDim 256, 32-bit counts, scalar bounds) before its first global access, every vector
+;;;     access base is alignment-tested (element-aligned buffers take the scalar path), and the
+;;;     bias + ReLU keeps NaN (max.NaN.f32).
 ;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * Standalone FP64 parity (<= 1e-6 for f32) for dlrm-dot-interact-concat, dlrm-bias-relu-inplace,
 ;;;     and dlrm-skinny-out across f32 / bf16 / f16, odd & edge shapes (B in {1,7,33,130},
@@ -281,6 +285,163 @@
         (ptxas-arch! ptxas dir "sm_100" specs)
         (print (cat "[PASS] Gate 1c: ptxas -v clean (0 stack, 0 spill, 0 warnings) for "
                     (str (length specs)) " kernels across sm_80/86/90/100"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1d: fail-closed launch guards + vector alignment fallback (structural, GPU-free)
+;; ---------------------------------------------------------------------------
+
+;; Index of the first line of ls containing needle (counting from i), or -1.
+(def- line-index ((ls (list str)) (needle str) (i i64)) -> i64
+  (cond ((null ls) -1)
+        ((s/contains (car ls) needle) i)
+        (t (line-index (cdr ls) needle (fx+ i 1)))))
+
+;; Index of the first global memory access or barrier of ls (counting from i), or -1.
+(def- first-global ((ls (list str)) (i i64)) -> i64
+  (cond ((null ls) -1)
+        ((or (s/contains (car ls) "ld.global") (s/contains (car ls) "st.global") (s/contains (car ls) "atom.global")
+             (s/contains (car ls) "bar.sync"))
+         i)
+        (t (first-global (cdr ls) (fx+ i 1)))))
+
+;; Destination register of instruction line l ("  op %reg, ...").
+(def- reg-of ((l str)) -> str
+  (sub l (s/index-of l "%") (s/index-of l ",")))
+
+;; Register -> name map of the parameter loads: %rdK -> <x> for p_<x>_len, %rK -> <y> for the u32 p_<y>.
+(def- param-regs ((ls (list str)) (m (map str str))) -> (map str str)
+  (if (null ls)
+    m
+    (let ((l (car ls)))
+      (param-regs (cdr ls)
+                  (cond ((and (s/starts-with l "  ld.param.u64 %rd") (s/ends-with l "_len];"))
+                         (put m (reg-of l) (sub l (fx+ (s/index-of l "[p_") 3) (fx- (len l) 6))))
+                        ((s/starts-with l "  ld.param.u32 %r")
+                         (put m (reg-of l) (sub l (fx+ (s/index-of l "[p_") 3) (fx- (len l) 2))))
+                        (t m))))))
+
+;; Name of guard operand o: a parameter register's name, else o itself (an immediate such as "1").
+(def- pname ((regs (map str str)) (o str)) -> str
+  (map-get-or regs o o))
+
+;; (slice . sorted factor names) of every length compare of the launch guard: a product starts at mul.wide.u32 /
+;; cvt.u64.u32 / mov.u64 into %rd24, grows by cvt.u64.u32 %rd25 factors, and each setp.lt.u64 %p29, <len>, %rd24
+;; compares one slice length against it.
+(def- guard-needs ((ls (list str)) (regs (map str str)) (cur (list str)) (acc (list any))) -> (list any)
+  (if (null ls)
+    (reverse acc)
+    (let* ((l (car ls)) (tl (cdr ls)) (arg (sub l (fx+ (s/index-of l ", ") 2) (fx- (len l) 1))))
+      (cond
+        ((s/starts-with l "  mul.wide.u32 %rd24, ")
+         (let ((ab (s/split-str arg ", "))) (guard-needs tl regs (list (pname regs (car ab)) (pname regs (cadr ab))) acc)))
+        ((or (s/starts-with l "  cvt.u64.u32 %rd24, ") (s/starts-with l "  mov.u64 %rd24, "))
+         (guard-needs tl regs (list (pname regs arg)) acc))
+        ((s/starts-with l "  cvt.u64.u32 %rd25, ") (guard-needs tl regs (cons (pname regs arg) cur) acc))
+        ((and (s/starts-with l "  setp.lt.u64 %p29, ") (s/ends-with l ", %rd24;"))
+         (guard-needs tl regs cur (cons (cons (pname regs (sub l 20 (s/index-of l ", %rd24"))) (s/sort-strings cur)) acc)))
+        (t (guard-needs tl regs cur acc))))))
+
+;; Element-count factors (u32 parameter names, or "1") of every slice of DLRM kernel nm, from the documented layouts.
+(def- dl-guard-spec ((nm str)) -> (list any)
+  (cond
+    ((s/contains nm "bias_relu") (list (cons "y" (list "m" "n")) (cons "bias" (list "n"))))
+    ((s/contains nm "skinny_out")
+     (list (cons "x" (list "b" "k")) (cons "w" (list "k")) (cons "bias" (list "1")) (cons "out" (list "b"))))
+    (t (list (cons "dense" (list "b" "d")) (cons "sparse" (list "b" "d" "t")) (cons "out" (list "b" "out_stride"))))))
+
+;; Extra scalar-bound compares each DLRM kernel's guard must contain (the host-side *-args-ok-p limits).
+(def- dl-guard-bounds ((nm str)) -> (list str)
+  (cond
+    ((s/contains nm "dot_interact")
+     (list "setp.gt.u32 %p29, %r80, 2147483647;" "setp.gt.u32 %p29, %r81, 4096;" "setp.gt.u32 %p29, %r82, 4096;"
+           "setp.gt.u32 %p29, %r83, 2147483647;" "setp.lt.u64 %p29, %rd25, %rd27;"))
+    ((s/contains nm "bias_relu")
+     (list "setp.gt.u32 %p29, %r80, 2147483647;" "setp.gt.u32 %p29, %r81, 2147483647;"
+           "setp.ne.u32 %p7, %r0, 0;" "setp.gt.u32 %p9, %r0, 4194303;" "setp.gt.u32 %p9, %r0, 16777215;"))
+    (t (list "setp.gt.u32 %p29, %r80, 2147483647;" "setp.gt.u32 %p29, %r81, 2147483647;"))))
+
+;; Value of string key k in association list al, or nil.
+(def- assoc-str ((k str) (al (list any))) -> any
+  (cond ((null al) nil) ((equal (car (car al)) k) (cdr (car al))) (t (assoc-str k (cdr al)))))
+
+;; Checks that every declared slice of entry nm has exactly its documented guard demand.
+(def- check-needs ((nm str) (spec (list any)) (needs (list any))) -> bool
+  (if (null spec)
+    (check (cat nm " guard compares only declared slices") (fx= (length needs) (length (dl-guard-spec nm))))
+    (let* ((x (car (car spec))) (got (assoc-str x needs)) (want (s/sort-strings (cdr (car spec)))))
+      (check (cat nm " guard needs " x " = " (format-sexp got) ", documented " (format-sexp want)) (equal got want))
+      (check-needs nm (cdr spec) needs))))
+
+;; Base register addressed by the vector access after rev (its preceding lines, nearest first): the operand of the
+;; nearest "add.u64 <ar>, <ar>, <base>" step of address register ar.
+(def- vec-base ((rev (list str)) (ar str)) -> str
+  (let ((pfx (cat "  add.u64 " ar ", " ar ", ")))
+    (cond ((null rev) "")
+          ((s/starts-with (car rev) pfx) (sub (car rev) (len pfx) (fx- (len (car rev)) 1)))
+          (t (vec-base (cdr rev) ar)))))
+
+;; Checks that every global vector access of ls (v4.f32 needs a 16-byte, v2.u32 an 8-byte base) has its base
+;; alignment-tested in kernel all, so an element-aligned buffer takes the scalar path; returns the access count.
+(def- check-vec-bases ((nm str) (ls (list str)) (rev (list str)) (all (list str))) -> i64
+  (if (null ls)
+    0
+    (let* ((l (car ls))
+           (v4 (and (s/contains l ".global") (s/contains l ".v4.f32")))
+           (v2 (and (s/contains l ".global") (s/contains l ".v2.u32")))
+           (n (if (or v4 v2)
+                (let* ((base (vec-base rev (if (s/contains l "[%rd28]") "%rd28" "%rd29")))
+                       (want (cat "  and.b64 %rd26, " base ", " (if v4 "15" "7") ";")))
+                  (check (cat nm ": vector base " base " alignment-tested") (fx>= (line-index all want 0) 0))
+                  1)
+                0)))
+      (fx+ n (check-vec-bases nm (cdr ls) (cons l rev) all)))))
+
+;; Checks a list of required guard lines in kernel ls.
+(def- check-lines ((nm str) (ls (list str)) (want (list str))) -> bool
+  (if (null want) t
+    (progn (check (cat nm " guard line " (car want)) (fx>= (line-index ls (car want) 0) 0))
+           (check-lines nm ls (cdr want)))))
+
+;; Checks one kernel module: lengths loaded and compared against the documented layout, blockDim / 32-bit / scalar
+;; bounds, the trap before the first global access or barrier, and every vector base alignment-tested; returns the
+;; kernel's vector access count.
+(def- check-guard-kernel ((ptx str)) -> i64
+  (let* ((ls (s/split-lines ptx))
+         (hdr (car (filter-hdr ls)))
+         (nm (sub hdr 16 (s/index-of hdr "(")))
+         (trap-i (line-index ls "  @%p28 trap;" 0)))
+    (check-needs nm (dl-guard-spec nm) (guard-needs ls (param-regs ls (map)) nil nil))
+    (check-lines nm ls (append (list "  setp.ne.u32 %p28, %r92, 256;" "  setp.gt.u64 %p29, %rd24, 4294967295;")
+                               (dl-guard-bounds nm)))
+    (check (cat nm " traps before its first global access") (and (fx>= trap-i 0) (fx< trap-i (first-global ls 0))))
+    (check (cat nm " ReLU keeps NaN (max.NaN.f32, no max.f32)")
+           (or (not (s/contains nm "bias_relu"))
+               (and (fx>= (line-index ls "max.NaN.f32" 0) 0) (fx< (line-index ls "max.f32" 0) 0))))
+    (check-vec-bases nm ls nil ls)))
+
+;; Lines of ls that start an entry.
+(def- filter-hdr ((ls (list str))) -> (list str)
+  (cond ((null ls) nil)
+        ((s/starts-with (car ls) ".visible .entry ") (cons (car ls) (filter-hdr (cdr ls))))
+        (t (filter-hdr (cdr ls)))))
+
+;; Sums check-guard-kernel over ks.
+(def- sum-guard-kernels ((ks (list dl/DlrmKSpec)) (acc i64)) -> i64
+  (if (null ks) acc (sum-guard-kernels (cdr ks) (fx+ acc (check-guard-kernel (dl/dlrmkspec-ptx (car ks)))))))
+
+;; Verifies every DLRM kernel traps fail-closed (slice lengths, blockDim, 32-bit counts, scalar bounds) before it
+;; touches global memory, alignment-tests every vector-accessed base, and that the host predicates match.
+(def- gate1-guards! () -> bool !io
+  (let* ((specs (all-ptx-specs))
+         (nv (sum-guard-kernels specs 0)))
+    (check (cat "vector accesses found: " (str nv)) (fx> nv 0))
+    (check "dot-interact out_stride >= 2^31 rejected (padding loop bound)"
+           (not (dl/dlrm-dot-interact-concat-args-ok-p 1 1 1 2147483648)))
+    (check "hidden dim >= 2^31 rejected (bias-relu launch bound)"
+           (not (dl/dlrm-cfg-ok-p (dl/make-dlrmfusedcfg 'f32 1 1 '(2147483648 1) 1 1 '(32 1) 'sum nil nil))))
+    (print (cat "[PASS] Gate 1d: fail-closed launch guards in " (str (length specs)) " kernels, " (str nv)
+                " vector accesses alignment-tested"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -822,7 +983,8 @@
   (let* ((dir (sh/mktemp-dir "alien-cr14-w3"))
          (_g1a (gate1-caps!))
          (_g1b (gate1-fail-closed!))
-         (_g1c (gate1-ptxas! dir)))
+         (_g1c (gate1-ptxas! dir))
+         (_g1d (gate1-guards!)))
     (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
       (let* ((bin (daemon-bin))
