@@ -1283,16 +1283,17 @@ xa_obj_compact_bss_syms(Sorted, BssSz, RefM, PrevEnd, NewOff, Acc) ->
             end
     end.
 
-%% Prune unreferenced standalone runtime `.bss` buffers from an ObjBundle before ELF64, Mach-O, or PE/COFF emission.
-%% Fails closed (returning `bundle` unchanged) if `xa_bss_base` is referenced, any global lies in `.bss`, or any
-%% non-runtime `.bss` layout is present.
+%% Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+%% emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+%% is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
 xa_obj_prune_bss_bundle(Bundle) ->
     BssSz = xa_obj_b_bss(Bundle),
     Trelocs = xa_obj_b_trelocs(Bundle),
     Drelocs = xa_obj_b_drelocs(Bundle),
     LocalDefs = xa_obj_b_locals(Bundle),
     GlobalDefs = xa_obj_b_globals(Bundle),
-    case ((not is_number(BssSz)) orelse
+    case ((not al_truthy(xa_obj_b_lib_p(Bundle))) orelse
+        (not is_number(BssSz)) orelse
         (BssSz =< 0) orelse
         al_truthy(xa_obj_has_bss_global_p(GlobalDefs))) of
         true -> Bundle;
