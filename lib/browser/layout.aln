@@ -589,23 +589,33 @@
                                 (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
     (let* ((c (car (ast/amlnode-children nd)))
            (csid (ast/amlnode-style-id c))
-           (leaf? (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
-                       (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
-                       (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0)))
-           (s1 (if leaf? nil (layout-node-at c lc x0 y0 avail-w (fx+ nid 1))))
-           (b1 (if (null s1)
-                 (text-leaf-box c (ast/NK-TEXT) (at (lctx-styles lc) csid) (lctx-env lc) x0 y0 avail-w (fx+ nid 1))
-                 (boxstep-box s1)))
-           (next-id (if (null s1) (fx+ nid 2) (boxstep-next-id s1)))
-           (bh (rectq4-h (layoutbox-rect b1)))
            (fs (effective-font-size-q4 k st))
            (line-h (qadd fs (fx/ fs 3)))
-           (txt (ast/amlnode-text nd))
-           (final-h (if (fx> line-h bh) line-h bh)))
-      (make-boxstep
-        (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil (ast/amlnode-action-id nd)
-          (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h)
-        next-id)))
+           (txt (ast/amlnode-text nd)))
+      (if (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
+               (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
+               (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0))
+        (let* ((cst (at (lctx-styles lc) csid))
+               (cfs (let ((f (ast/computedstyle-font-size-q4 cst))) (if (fx<= f 0) 256 f)))
+               (cline-h (qadd cfs (fx/ cfs 3)))
+               (disp (ast/amlnode-text c))
+               (lines (wrap-text-lines disp avail-w cfs (layoutenv-font (lctx-env lc))))
+               (bh (if (or (null lines) (null (cdr lines))) cline-h (fx* (len lines) cline-h)))
+               (b1 (make-layoutbox (fx+ nid 1) (ast/NK-TEXT) (make-rectq4 x0 y0 avail-w bh) cst disp lines
+                     (ast/amlnode-action-id c) "" nil bh))
+               (final-h (if (fx> line-h bh) line-h bh)))
+          (make-boxstep
+            (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil (ast/amlnode-action-id nd)
+              (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h)
+            (fx+ nid 2)))
+        (let* ((s1 (layout-node-at c lc x0 y0 avail-w (fx+ nid 1)))
+               (b1 (boxstep-box s1))
+               (bh (rectq4-h (layoutbox-rect b1)))
+               (final-h (if (fx> line-h bh) line-h bh)))
+          (make-boxstep
+            (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil (ast/amlnode-action-id nd)
+              (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h)
+            (boxstep-next-id s1))))))
 
   ;; Layout a single AmlNode at (x0, y0) within avail-w, returning BoxStep.
   ;; Includes O(1) bitmask fast paths for plain-style NK-TEXT leaves and 1-child flow containers.

@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 38-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 42-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -12,10 +12,11 @@
 ;;;  18. CSP Level 3 + DownloadLedger Quarantine Page (multi-policy intersection + ELF/exe blocked)
 ;;;  19. Origin-Partitioned Storage + ALST1 Snapshot + AlienOS VFS Confinement Page
 ;;;  20. Multi-Tab BrowserShell Workspace w/ Isolated Crash Recovery & Chrome+Viewport PNG Composite
-;;;  21..38. V8/V8.1 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
+;;;  21..42. V8/V8.1 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
 ;;;          messy modern ES2024/custom-elements, tech docs, RTL+CJK+Latin-1, 50+ link news edition, forms+a11y, dark FX,
 ;;;          HN 40-item table, Wikipedia 32-CSS, GitHub README/code, MDN reference, Substack longform, E-Commerce Grid,
-;;;          SVG/badge dashboard, and 375px mobile responsive article)
+;;;          SVG/badge dashboard, 375px mobile responsive article, Wikipedia infobox+footnotes, HN nested comment thread,
+;;;          interactive filterable JS data table, and dark-mode developer docs with <pre><code> & <aside>)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -228,7 +229,8 @@
          (p (run-v8-corpus-26-30 p lims))
          (p (run-v81-corpus-31-32 p lims))
          (p (run-v81-corpus-33-35 p lims))
-         (p (run-v81-corpus-36-38 p lims)))
+         (p (run-v81-corpus-36-38 p lims))
+         (p (run-v81-corpus-39-42 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -800,4 +802,102 @@
                     (buf-nonblank? mb1 0 (u8-vec-len mb1) (u8-vec-ref mb1 0) (u8-vec-ref mb1 1) (u8-vec-ref mb1 2))
                     (cdr hv38)))
          (p (check ok38 "38-mobile-375px-viewport-responsive-article" p)))
+    p))
+
+;; V8.1 Wave 3 real-world corpus pages 39..42 (Wikipedia infobox+footnotes, HN nested comments, JS filterable table, dark dev docs).
+(def- run-v81-corpus-39-42 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 39. Wikipedia-style infobox + numbered footnotes & references list
+         (h39 (cat "<!doctype html><html><head><title>Formal Verification - Encyclopedia</title><style>"
+                   "body{background:#fff;color:#202122;font-family:sans-serif;padding:16px}"
+                   ".infobox{background:#f8f9fa;border:1px solid #a2a9b1;padding:8px;margin-bottom:12px}"
+                   ".infobox th{background:#eaecf0;padding:4px 8px}.infobox td{padding:4px 8px}"
+                   ".fn{font-size:12px;color:#54595d;border-top:1px solid #a2a9b1;margin-top:16px;padding-top:8px}"
+                   "a{color:#0645ad}</style></head><body><h1>Formal Verification</h1>"
+                   "<table class=\"infobox\"><tr><th colspan=\"2\">Formal Verification</th></tr>"
+                   "<tr><td><b>Field</b></td><td>Computer Science</td></tr>"
+                   "<tr><td><b>Proof Assistant</b></td><td><a href=\"/wiki/Lean_4\">Lean 4</a></td></tr>"
+                   "<tr><td><b>Soundness</b></td><td>0 sorry, 0 custom axioms</td></tr></table>"
+                   "<p>Formal verification proves correctness of algorithms with respect to a specification<sup><a href=\"#fn1\">[1]</a></sup> "
+                   "using mechanized theorem provers<sup><a href=\"#fn2\">[2]</a></sup>.</p>"
+                   "<div class=\"fn\"><h2>References</h2><ol>"
+                   "<li id=\"fn1\">Hoare, C. A. R. (1969). <a href=\"/wiki/Hoare_logic\">An Axiomatic Basis</a>.</li>"
+                   "<li id=\"fn2\">de Moura, L. (2021). <a href=\"/wiki/Lean_4\">The Lean 4 Theorem Prover</a>.</li>"
+                   "</ol></div></body></html>"))
+         (r39 (v8-corpus-run "https://en.wiki.alien.dev/wiki/Formal_verification" h39 nil lims))
+         (bs39 (we/webpage-boxes (car r39)))
+         (ok39 (and (cdr r39)
+                    (equal (we/webpage-title (car r39)) "Formal Verification - Encyclopedia")
+                    (boxes-have-text? bs39 0 (len bs39) "References")
+                    (>= (boxes-link-count bs39 0 (len bs39) 0) 5)))
+         (p (check ok39 "39-wikipedia-infobox-and-footnotes" p0))
+
+         ;; 40. Hacker News nested comment thread (4 nesting levels + author/reply links)
+         (h40 (cat "<!doctype html><html><head><title>Ask Alien: Zero-Sorry Browsers | HN</title><style>"
+                   "body{background:#f6f6ef;color:#000;font-family:sans-serif;padding:12px}"
+                   ".hdr{background:#ff6600;padding:4px 8px;font-weight:bold;margin-bottom:10px}"
+                   ".c0{margin:8px 0}.c1{margin:6px 0 6px 24px}.c2{margin:6px 0 6px 48px}.c3{margin:6px 0 6px 72px}"
+                   ".meta{color:#828282;font-size:12px}pre{background:#eaeae0;padding:6px;font-size:12px}</style></head><body>"
+                   "<div class=\"hdr\">Hacker News | <a href=\"/newest\">new</a> | <a href=\"/threads\">threads</a></div>"
+                   "<h2>Show HN: AlienBrowser with 320 Lean 4 Proofs</h2>"
+                   "<div class=\"c0\"><div class=\"meta\"><a href=\"/user?id=alice\">alice</a> 2h ago</div><p>How does the shared CSS var() budget stop k^8 bombs?</p>"
+                   "<div class=\"c1\"><div class=\"meta\"><a href=\"/user?id=bob\">bob</a> 1h ago</div><p>It threads a single integer budget rem &lt;= 32 across every branch:</p>"
+                   "<pre><code>cssVarStep rem = some (rem - 1)</code></pre>"
+                   "<div class=\"c2\"><div class=\"meta\"><a href=\"/user?id=carol\">carol</a> 40m ago</div><p>And the Lean proof covers arbitrary branching trees!</p>"
+                   "<div class=\"c3\"><div class=\"meta\"><a href=\"/user?id=dave\">dave</a> 15m ago</div><p>Verified with zero sorry and zero custom axioms. <a href=\"/reply?id=4\">reply</a></p>"
+                   "</div></div></div></div></body></html>"))
+         (r40 (v8-corpus-run "https://news.ycombinator.alien.dev/item?id=40" h40 nil lims))
+         (bs40 (we/webpage-boxes (car r40)))
+         (ok40 (and (cdr r40)
+                    (equal (we/webpage-title (car r40)) "Ask Alien: Zero-Sorry Browsers | HN")
+                    (boxes-have-text? bs40 0 (len bs40) "arbitrary branching")
+                    (>= (boxes-link-count bs40 0 (len bs40) 0) 6)))
+         (p (check ok40 "40-hacker-news-nested-comment-thread" p))
+
+         ;; 41. Interactive filterable data table with JS filter button
+         (h41 (cat "<!doctype html><html><head><title>Metrics Table</title><style>"
+                   "body{background:#fff;color:#111;font-family:sans-serif;padding:16px}"
+                   "table{width:100%;border-collapse:collapse;margin-top:10px}"
+                   "th,td{border:1px solid #ccc;padding:6px 10px}th{background:#f0f2f5}"
+                   "button{background:#0969da;color:#fff;padding:6px 12px;border-radius:6px}"
+                   "</style></head><body><h1>Build Metrics</h1>"
+                   "<button id=\"flt\" onclick=\"shown = 2; document.getElementById('status').textContent = 'Filtered: ' + shown + ' passing';\">Filter Passing</button>"
+                   "<p id=\"status\">Showing: 3 total</p>"
+                   "<table><tr><th>Target</th><th>Status</th><th>Latency</th></tr>"
+                   "<tr><td>x86-64</td><td>PASS</td><td>0.24ms</td></tr>"
+                   "<tr><td>AArch64</td><td>PASS</td><td>0.31ms</td></tr>"
+                   "<tr><td>Legacy</td><td>SKIP</td><td>0.00ms</td></tr></table>"
+                   "<script>var shown = 3;</script></body></html>"))
+         (r41 (v8-corpus-run "https://ci.alien.dev/metrics" h41 nil lims))
+         (pg41 (car r41))
+         (bs41 (we/webpage-boxes pg41))
+         (btn41 (boxes-find-id bs41 0 (len bs41) "flt"))
+         (ck41 (if (null btn41) (vec pg41 "" "" nil)
+                 (we/web-click-page pg41 (+ (we/webbox-x btn41) 4) (+ (we/webbox-y btn41) 4) 0 nil nil nil nil nil nil lims)))
+         (bs41b (we/webpage-boxes (at ck41 0)))
+         (ok41 (and (cdr r41) (at ck41 3)
+                    (boxes-have-text? bs41 0 (len bs41) "Showing: 3 total")
+                    (boxes-have-text? bs41b 0 (len bs41b) "Filtered: 2 passing")))
+         (p (check ok41 "41-interactive-filterable-data-table-js" p))
+
+         ;; 42. Dark-mode developer docs with <pre><code> & <aside>
+         (h42 (cat "<!doctype html><html><head><title>AlienBrowser API Docs</title><style>"
+                   "body{background:#0d1117;color:#c9d1d9;font-family:sans-serif;padding:16px}"
+                   "aside{background:#161b22;border:1px solid #30363d;padding:12px;border-radius:8px;margin-bottom:14px}"
+                   "pre{background:#161b22;border-left:3px solid #58a6ff;padding:10px;border-radius:4px}"
+                   "code{font-family:monospace;color:#79c0ff}a{color:#58a6ff}"
+                   "</style></head><body><aside><h3>Navigation</h3><ul>"
+                   "<li><a href=\"/docs/scroll\">HiDPI Strip Scroll</a></li>"
+                   "<li><a href=\"/docs/verify\">Lean 4 Verification</a></li></ul></aside>"
+                   "<main><h1>HiDPI Strip-Scroll API</h1>"
+                   "<p>Downward scroll aligns the repaint strip start row <code>r0</code> to DPR unit <code>u</code>:</p>"
+                   "<pre><code>(sec-hidpi-strip-r0 2160 33 2) ;; =&gt; 2126</code></pre>"
+                   "<p>See <a href=\"/docs/wasm\">Wasm32 Export Guide</a> for RGBA buffer sizing.</p></main></body></html>"))
+         (r42 (v8-corpus-run "https://docs.alien.dev/browser/api" h42 t lims))
+         (bs42 (we/webpage-boxes (car r42)))
+         (ok42 (and (cdr r42)
+                    (equal (we/webpage-title (car r42)) "AlienBrowser API Docs")
+                    (boxes-have-text? bs42 0 (len bs42) "HiDPI Strip-Scroll API")
+                    (boxes-have-text? bs42 0 (len bs42) "sec-hidpi-strip-r0")
+                    (>= (boxes-link-count bs42 0 (len bs42) 0) 3)))
+         (p (check ok42 "42-dark-mode-dev-docs-pre-code-aside" p)))
     p))

@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 4,500,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 5,000,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -18,6 +18,9 @@
 ;;;   - 1,000,000 V8.1 Wave 2 trials: Bloom filter differential check (0 false negatives vs naive selector matcher),
 ;;;     strip-scroll & viewport/DPR clamp bounds, legacy_html table/colspan, js_builtins lexer/string-method,
 ;;;     and .amlb v2 bit-flip parser fuzzing!
+;;;   - 500,000 V8.1 Wave 3 trials: CSS nested var() bombs + calc() overflow safety, quirks vs standards mode
+;;;     CSS selector differential, JBC try-scalar-dom vs js-exec-source differential (0..200 iters, tight vs loose fuel),
+;;;     and u-aligned HiDPI strip-scroll + AMLV1 rollback invariants!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -881,11 +884,15 @@
                        (fx= (vs/sec-strip-scroll-bounds-ok wpx h dy 0 dy) 1)
                        (fx= (vs/sec-strip-scroll-bounds-ok wpx h h 0 h) 0))
                   (fx= (vs/sec-strip-scroll-bounds-ok wpx h dy sy dy) 0)))
-         (vk (fxmod (fxshr r1 6) 4))
-         (is-https (fxmod (fxshr r2 3) 2))
-         (is-cern (fxmod (fxshr r2 5) 2))
-         (ol-res (vs/sec-origin-lock-ok vk is-https 0 is-cern))
-         (ol-ok (if (and (fx= vk 2) (fx= is-cern 0)) (fx= ol-res 0) (or (fx= ol-res 0) (fx= ol-res 1)))))
+         (vk (fxmod (fxshr r1 6) 5))
+         (host-exact (fxmod (fxshr r2 3) 2))
+         (via-wiki (fxmod (fxshr r1 9) 2))
+         (allow-http (fxmod (fxshr r2 5) 2))
+         (ol-res (vs/sec-origin-lock-ok vk host-exact via-wiki allow-http))
+         (ol-exp (if (or (and (fx= vk 1) (or (fx= host-exact 1) (fx= via-wiki 1)))
+                         (and (fx= vk 2) (fx= host-exact 1) (fx= allow-http 1)))
+                   1 0))
+         (ol-ok (fx= ol-res ol-exp)))
     (and vp-ok sc-ok ol-ok)))
 
 ;; Arm 2 of Phase 12: legacy_html table/colspan & entity fuzzer.
@@ -965,6 +972,123 @@
         (fuzz-v81-w2-loop (fx+ i 1) n r2 seed-v2 rw0 lims)
         (cons (fx+ 3500000 (fx+ i 1)) r2)))))
 
+;; Arm 0 of Phase 13: Randomized CSS nested var() bombs + calc() arithmetic overflow safety.
+(def- fuzz-w3-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((rem (fxmod r1 33))
+         (rem-next (vs/sec-css-var-budget-step rem))
+         (var-ok (if (fx= rem 0) (fx= rem-next -1) (and (fx>= rem-next 0) (fx< rem-next rem) (fx= rem-next (fx- rem 1)))))
+         (a (fx- (fxmod r1 20000000) 10000000))
+         (b (fx- (fxmod r2 20000000) 10000000))
+         (cadd (vs/sec-css-calc-clamp (fx+ a b)))
+         (csub (vs/sec-css-calc-clamp (fx- a b)))
+         (calc-ok (and (fx>= cadd -1048576) (fx<= cadd 1048576)
+                       (fx>= csub -1048576) (fx<= csub 1048576)
+                       (fx>= (fx* cadd 16) -16777216) (fx<= (fx* cadd 16) 16777216)
+                       (fx>= (fx* csub 16) -16777216) (fx<= (fx* csub 16) 16777216))))
+    (cond
+      ((not (and var-ok calc-ok)) nil)
+      ((fx= (fxmod i 2000) 0)
+       (let* ((mode (fxmod (fxshr r1 3) 2))
+              (h (if (fx= mode 0)
+                   (cat "<style>:root{--a:var(--b)var(--b)var(--b);--b:var(--c)var(--c)var(--c);--c:var(--d)var(--d)var(--d);--d:#00ff00}"
+                        "p{color:var(--a);margin-left:calc(" (str a) "px + " (str b) "px)}</style><p>W3Var</p>")
+                   (cat "<style>div{width:calc(" (str a) "px - " (str b) "px);padding:calc(" (str b) "px + 10px)}</style><div>W3Calc</div>")))
+              (pg (we/web-load-page "https://w3var.test/" h 640 360 nil nil nil nil nil nil nil lims)))
+         (fx<= (len (we/webpage-boxes pg)) 4096)))
+      (t t))))
+
+;; Arm 1 of Phase 13: Randomized quirks-mode vs standards-mode CSS selector matching differential.
+(def- fuzz-w3-arm1 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((sb (fx- (fxmod r1 100000) 50000))
+         (sa (fx- (fxmod r2 100000) 50000))
+         (st (fx- (fxmod (fxshr r1 4) 7) 3))
+         (cm (vs/sec-amlv1-commit-state sb sa st))
+         (tx-ok (if (fx= st 0) (fx= cm sa) (fx= cm sb))))
+    (cond
+      ((not tx-ok) nil)
+      ((fx= (fxmod i 2000) 1)
+       (let* ((pick (fxmod (fxshr r2 2) 3))
+              (cls-sel (cond ((fx= pick 0) ".Nav") ((fx= pick 1) ".HeroBox") (t ".CardItem")))
+              (cls-dom (cond ((fx= pick 0) "nav") ((fx= pick 1) "herobox") (t "carditem")))
+              (body (cat "<style>" cls-sel " a{color:#ff0000}</style><div class=\"" cls-dom "\"><a href=\"/x\">QDiff</a></div>"))
+              (pg-q (we/web-load-page "https://quirk.test/" body 640 360 nil nil nil nil nil nil nil lims))
+              (pg-s (we/web-load-page "https://std.test/" (cat "<!doctype html>" body) 640 360 nil nil nil nil nil nil nil lims))
+              (fg-q (fuzz-find-fg (we/webpage-boxes pg-q) 0 (len (we/webpage-boxes pg-q)) "QDiff"))
+              (fg-s (fuzz-find-fg (we/webpage-boxes pg-s) 0 (len (we/webpage-boxes pg-s)) "QDiff")))
+         (and (fx= fg-q 4278190335) (not (fx= fg-s 4278190335)))))
+      (t t))))
+
+;; Arm 2 of Phase 13: Randomized JBC try-scalar-dom vs js-exec-source differential (0..200 iters, tight vs loose fuel).
+(def- fuzz-w3-arm2 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((k (fxmod r1 201))
+         (used (fx+ (fx* 4 k) 7))
+         (rem (fxmod r2 1200))
+         (fres (vs/sec-jbc-scalar-dom-fuel-ok rem k))
+         (kernel-ok (if (fx<= rem used) (fx= fres -1) (and (fx>= fres 1) (fx= fres (fx- rem used))))))
+    (cond
+      ((not kernel-ok) nil)
+      ((fx= (fxmod i 2000) 2)
+       (let* ((src (cat "var s = 0; for (var i = 0; i < " (str k) "; i = i + 1) { s = s + 1; } document.getElementById('cnt').textContent = s;"))
+              (tight-mode (and (fx= (fxmod (fxshr r2 4) 2) 0) (fx>= k 25)))
+              (fuel-lim (if tight-mode used 100000))
+              (flims (if tight-mode
+                       (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                         1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                         fuel-lim 4000 fuel-lim 512 65536 500 8 32 4000 4 4 262144)
+                       lims))
+              (rdom (js/js-realm-new (map "cnt" (js/make-jsdomnode "cnt" "p" "0" (map) nil))))
+              (r-fast (jc/js-exec-fast src rdom flims))
+              (r-ast (js/js-exec-source src rdom flims)))
+         (if tight-mode
+           (and (match r-fast ((res/Err _) t) ((res/Ok _) nil))
+                (match r-ast ((res/Err _) t) ((res/Ok _) nil)))
+           (match r-fast
+             ((res/Err _) nil)
+             ((res/Ok pf)
+              (match r-ast
+                ((res/Err _) nil)
+                ((res/Ok pa)
+                 (let ((tf (js/jsdomnode-text (get-or (js/jsrealm-dom (cdr pf)) "cnt" (js/make-jsdomnode "cnt" "p" "" (map) nil))))
+                       (ta (js/jsdomnode-text (get-or (js/jsrealm-dom (cdr pa)) "cnt" (js/make-jsdomnode "cnt" "p" "" (map) nil)))))
+                   (and (equal tf ta) (equal tf (str k)))))))))))
+      (t t))))
+
+;; Arm 3 of Phase 13: Randomized u-aligned HiDPI strip-scroll bounds (pw, ph, dq, dr, u).
+(def- fuzz-w3-arm3 ((r1 i64) (r2 i64)) -> bool
+  (let* ((dq (fx+ 16 (fxmod r1 33)))
+         (u (fx+ 1 (fxmod (fxshr r1 5) 16)))
+         (pw (vs/sec-wasm-viewport-dim-clamp (fx+ 200 (fxmod r1 2000)) 200 4096 dq))
+         (ph (fx+ 2 (fxmod r2 2160)))
+         (dr (fx+ 1 (fxmod (fxshr r2 4) (fx- ph 1))))
+         (e (fx- ph dr))
+         (r0 (vs/sec-hidpi-strip-r0 ph dr u))
+         (rep-h (fx- ph r0)))
+    (and (fx>= r0 0)
+         (fx<= r0 e)
+         (fx= (fx+ e dr) ph)
+         (fx= (fxmod r0 u) 0)
+         (fx< (fx- e r0) u)
+         (fx>= rep-h dr)
+         (fx<= rep-h ph)
+         (fx= (vs/sec-strip-scroll-bounds-ok pw ph dr e dr) 1))))
+
+;; Phase 13: 500,000 V8.1 Wave 3 adversarial & differential trials (CSS var()/calc(), quirks diff, JBC scalar-dom diff, HiDPI strip-scroll).
+(def fuzz-v81-w3-loop ((i i64) (n i64) (rng i64) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-w3-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-w3-arm1 i r1 r2 lims))
+               ((fx= arm 2) (fuzz-w3-arm2 i r1 r2 lims))
+               (t (fuzz-w3-arm3 r1 r2)))))
+      (if ok
+        (fuzz-v81-w3-loop (fx+ i 1) n r2 lims)
+        (cons (fx+ 4500000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1021,11 +1145,12 @@
          (p9 (if (= (car p8) 0) (fuzz-v7-loop 0 500000 (cdr p8) orig orig-b r0 lims) p8))
          (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 500000 (cdr p9) seed-pg seed-wasm seed-html seed-css lims) p9))
          (p11 (if (= (car p10) 0) (fuzz-v81-loop 0 500000 (cdr p10) seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims) p10))
-         (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11)))
-    (if (= (car p12) 0)
+         (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11))
+         (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12)))
+    (if (= (car p13) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 4500000/4500000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2, seed="
+        (print (cat "[PASS] test_browser_fuzz: 5000000/5000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p12)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p13)) " (seed=" (str seed) ")")))))
