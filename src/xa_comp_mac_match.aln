@@ -975,7 +975,7 @@
     ((null rt) nil)
     ((symbolp rt)
      (let ((s (string-downcase (str rt))))
-       (if (or (xa-all-tparams-has-p s stbl nil) (xa-mac-fn-tparam-p s stbl))
+       (if (or (xa-all-tparams-type-p s stbl nil) (xa-mac-fn-tparam-p s stbl))
          nil
          (let ((d (xa-sb-get-val (cat "__data_type:" s) stbl)))
            (if (null d) nil (cons d nil))))))
