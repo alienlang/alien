@@ -2705,6 +2705,35 @@
                (cat "(air-module m " g-f64 " (func f ((x f64)) -> (f64) " eff " (block entry ((x f64)) (tailcall (sym g) x))))")))))
     (xa-air-m4a-check-pass-all good nil (xa-air-m4a-check-reject-msg bad nil errs))))
 
+;; Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+;; frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+;; of a printing function, a declared !dyn and a call out of the module still charge their callers.
+(def xa-air-m4a-eff-caps-stage (errs)
+  (let* ((e "(attrs (effects read write alloc move hp trap div) (caps io))")
+         (pr "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))")
+         (gp (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) " pr " (ret x)))"))
+         (gq (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) (ret x)))"))
+         (gm (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))"))
+         (gmp (cat "(func g ((x val)) -> (val) " e " (block entry ((x val)) " pr " (= (r val) (call (sym f) x)) (ret r)))"))
+         (f (cat "(func f ((x val)) -> (val) " e " (block entry ((x val)) (tailcall (sym g) x)))"))
+         (m0 "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () ")
+         (cf (cat m0 "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))"))
+         (cg (cat m0 "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))"))
+         (fd "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))")
+         (fx (cat "(func f ((x val)) -> (val) " e " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))")))
+    (xa-air-m4a-check-pass-all
+      (list (list "effcap-overdeclared-call" (cat "(air-module m " gq " " f " " cf ")"))
+            (list "effcap-overdeclared-closure" (cat "(air-module m " gq " " cg ")"))
+            (list "effcap-overdeclared-mutual" (cat "(air-module m " gm " " f " " cf ")")))
+      nil
+      (xa-air-m4a-check-reject-msg
+        (list (list "effcap-transitive-print" (cat "(air-module m " gp " " f " " cf ")") "tailcall f: requires 1")
+              (list "effcap-closure-print" (cat "(air-module m " gp " " cg ")") "h.clo.new g: requires 1")
+              (list "effcap-mutual-print" (cat "(air-module m " gmp " " f " " cf ")") "tailcall f: requires 1")
+              (list "effcap-declared-dyn" (cat "(air-module m " fd " " cf ")") "tailcall f: requires 256")
+              (list "effcap-outside-call" (cat "(air-module m " fx " " cf ")") "tailcall f: requires 1"))
+        nil errs))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 ;; and tail-call return signatures.
 (def xa-air-m4a-selftest ()
@@ -2717,5 +2746,5 @@
                      (list "efw" 66560))
                nil))
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
-         (e9 (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))
+         (e9 (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8)))))
     (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))

@@ -507,7 +507,25 @@
               (and (verify-expect-reject comp "xa-air-verify-str" vb1-air
                      "H3 verifier did not reject stripped caps")
                    (verify-expect-reject comp "xa-air-verify-str" vb2-air
-                     "H3 verifier did not reject !dyn-only caps on !io closure"))))))))))
+                     "H3 verifier did not reject !dyn-only caps on !io closure")
+                   (check-h3-overdeclared w comp alien))))))))))
+
+;; H3 over-declaration: a pure caller may call or pass a function declaring an !io it never uses (the frontend charges
+;; a caller what its callees use), so the AIR verifier behind --emit-air-l, --verify-ir and wasm32 must accept it too.
+(def check-h3-overdeclared (w comp alien) (!io !fs !exec)
+  (let* ((src (sh/path-join w "h3_overdecl.aln"))
+         (_w (write-file src (cat "(def f ((x i64)) -> i64 !io x)\n(def g ((h (fn (i64) i64))) -> i64 (funcall h 1))\n"
+                                  "(def run () -> i64 (+ (f 1234566) (g f)))\n")))
+         (base (list alien "--compiler" comp "--file" src))
+         (rl (sh/exec-cmd (append base (list "--emit-air-l" "--out" (sh/path-join w "h3_overdecl.air"))) ""))
+         (rv (sh/exec-cmd (append base (list "--verify-ir" "--run" "run")) ""))
+         (rw (sh/exec-cmd (append base (list "--target" "wasm32-wasi" "--out-obj" (sh/path-join w "h3_overdecl.wasm"))) "")))
+    (cond
+      ((not (fx= (at rl 0) 0)) (progn (print (cat "FAIL: H3 over-declared --emit-air-l: " (at rl 2))) nil))
+      ((not (and (fx= (at rv 0) 0) (s/contains (cat "\n" (at rv 1)) "\n1234567\n")))
+       (progn (print (cat "FAIL: H3 over-declared --verify-ir: " (at rv 1) (at rv 2))) nil))
+      ((not (fx= (at rw 0) 0)) (progn (print (cat "FAIL: H3 over-declared wasm32: " (at rw 2))) nil))
+      (t t))))
 
 ;; Verify Audit 6d (H4+M2): AIR-L host-load shortcuts (vec-ref, str byte, map get) and raw-struct equal.
 (def check-audit-h4-m2 (w comp alien eval-bin) (!io !fs !exec)
