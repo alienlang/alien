@@ -1756,10 +1756,6 @@
      (xa-air-v-operands-typed-p (cdr args) ty valtbl data-map))
     (t nil)))
 
-;; Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
-(def- xa-air-v-extern-clo-sig (name fn-map)
-  (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map)))
-
 ;; Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 (def- xa-air-v-acr-clo-target-p (name)
   (and (string-eq-at name 0 "__acr_b_")
@@ -1786,11 +1782,11 @@
     (if (not (stringp name))
       nil
       (let* ((alias (string-eq-at name 0 "__xa_b_"))
-             (fn (if alias nil (xa-sb-get-val name fn-map))))
+             (fn (xa-air-v-clo-local name fn-map)))
         (if (null fn)
           (and (null (cdr args))
             (or (xa-air-v-acr-clo-target-p name)
-                (and (null alias) (not (null (xa-air-v-extern-clo-sig name fn-map))))
+                (not (null (xa-air-v-clo-ext name fn-map)))
                 (let ((bi (xa-builtin-info (if alias (sub name 7 (len name)) name))))
                   (and (pairp bi) (not (null (nth 2 bi)))))))
           t)))))
@@ -2583,27 +2579,22 @@
         (t
          (xa-air-v-check-attr-caps (cdr attrs) allowed fn-name blk-name src opstr errs has-cap))))))
 
-;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
-;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
-(def xa-air-v-dyn-thunk-p (nm)
-  (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
-
 ;; `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
-;; target counted as a dependency instead of by its caps), or 'unk once a direct call leaves the module.
+;; target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+;; no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
 (def xa-air-v-eff-add (acc op args attrs fn-map)
   (if (eq acc 'unk)
     acc
     (let* ((opstr (str op))
            (cn (xa-air-v-callee-name args))
            (dep (xa-air-v-eff-dep opstr args fn-map))
-           (clo (equal opstr "h.clo.new"))
            (pa (xa-air-v-get-attr attrs "pure"))
-           (ext (if (and clo (null dep) (stringp cn)) (xa-air-v-extern-clo-sig cn fn-map) nil)))
+           (am (xa-air-v-cap-minus (xa-air-v-attrs-req-mask attrs 0) (xa-air-v-clo-decl-mask opstr args fn-map)))
+           (ext (if (and (equal opstr "h.clo.new") (not (xa-air-v-dyn-thunk-p cn))) (xa-air-v-clo-ext cn fn-map) nil)))
       (if (and (null dep) (xa-air-v-call-op-p opstr) (stringp cn))
         'unk
         (cons (fxor (fxor (car acc) (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0))
-                    (fxor (fxor (if (and clo dep) 0 (xa-air-v-attrs-req-mask attrs 0))
-                                (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
+                    (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
                           (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))
                                    (or (null pa) (null (cdr pa))))
                             256 0)))
@@ -2648,9 +2639,8 @@
          (e1 (if priv-p
                e0
                (let* ((ea (xa-air-v-check-cap-allowed extra-cap fn-caps fn-name blk-name src opstr e0))
-                      (eff-clo (and (equal opstr "h.clo.new") (not (null (xa-sb-get-val 'xa-verify-eff-caps fn-map)))
-                                    (not (null (xa-air-v-eff-dep opstr args fn-map)))))
-                      (cr (xa-air-v-check-attr-caps (if eff-clo nil attrs) fn-caps fn-name blk-name src opstr ea nil))
+                      (cr (xa-air-v-check-attr-caps attrs (xa-air-v-attr-allowed opstr args fn-caps fn-map)
+                            fn-name blk-name src opstr ea nil))
                       (has-cap (car cr))
                       (eb (cdr cr))
                       (ec (if (and (equal opstr "l.sys") (null has-cap))
@@ -2665,8 +2655,8 @@
                         (xa-air-v-check-cap-allowed "dyn" fn-caps fn-name blk-name src opstr ec))))
                    ((equal opstr "h.clo.new")
                     (let* ((cname (xa-air-v-callee-name args))
-                           (local (if cname (xa-sb-get-val cname fn-map) nil))
-                           (ext (if (and cname (null local)) (xa-air-v-extern-clo-sig cname fn-map) nil)))
+                           (local (xa-air-v-clo-local cname fn-map))
+                           (ext (xa-air-v-clo-ext cname fn-map)))
                       (if (and (or local ext) (not (xa-air-v-dyn-thunk-p cname)))
                         (xa-air-v-check-cap-allowed (if local (xa-air-v-fn-eff-caps cname local fn-map) (nth 2 ext)) fn-caps
                           fn-name blk-name src (xa-cat3 opstr " " cname) ec)
@@ -2963,7 +2953,7 @@
          (e0 (cdr dm-res))
          (fm-res (xa-air-v-build-fn-map funcs (map) e0))
          (fn-map0 (if ext-sigs (put (car fm-res) 'xa-verify-extern-sigs ext-sigs) (car fm-res)))
-         (fn-map (if mod-priv-p fn-map0 (put fn-map0 'xa-verify-eff-caps (xa-air-v-eff-caps-map funcs fn-map0))))
+         (fn-map (xa-air-v-attach-eff-caps funcs fn-map0 mod-priv-p))
          (e1 (cdr fm-res))
          (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) e1))
          (e2 (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b))
