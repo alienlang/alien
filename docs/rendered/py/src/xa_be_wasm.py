@@ -92,7 +92,7 @@ def xa_be_wasm_ffi_size(mc):
     else:
         return 4194304
 
-# Maximum linear memory pages (256 MiB ceiling).
+# Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 def xa_be_wasm_max_pages():
     return 4096
 
@@ -2226,8 +2226,9 @@ def xa_be_wasm_thunk_ret(rvt, acc):
     else:
         return xa_be_wasm_conv(rvt, 126, acc)
 
-# The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-# instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+# The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+# instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+# Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 # Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 def xa_be_wasm_rt_ffi_routines():
     return [
@@ -2882,7 +2883,7 @@ def xa_be_wasm_ffi_pvts(ps, acc):
         return xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(tail(head(ps))), acc))
 
 # Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-# ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+# ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 def xa_be_wasm_o(mc, k):
     o = mc.get("wo")
     if (o is None):
@@ -3717,8 +3718,10 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
     imp_r = xa_be_wasm_import_types(imports, mc5, None)
     mc6 = tail(imp_r)
     image_pages = al_div(mmap_base, 65536)
-    min_pages = (lambda n: (n if numberp(n) else 128))(xa_be_wasm_o(mc6, "min-pages"))
-    init_pages = (image_pages if (image_pages > min_pages) else min_pages)
+    mplan = xa_be_wasm_mem_plan(image_pages, wasi, mc6)
+    init_pages = nth(0, mplan)
+    max_pages = nth(1, mplan)
+    imp_mem = nth(2, mplan)
     nthunk = mc6.get("nthunk")
     gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None)
     exports0 = cons(["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None))
@@ -3736,7 +3739,8 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
         cons(sym("imports"), nth(1, types)),
         cons(sym("funcs"), nth(2, types)),
         cons(sym("table"), [al_wrap((nthunk + 1)), al_wrap((nthunk + 1))]),
-        cons(sym("memory"), [init_pages, xa_be_wasm_max_pages()]),
+        cons(sym("memory"), (None if al_truthy(imp_mem) else [init_pages, max_pages])),
+        cons(sym("mem-import"), (["env", "memory", init_pages, max_pages] if al_truthy(imp_mem) else None)),
         cons(
             sym("tags"),
             (
@@ -3762,10 +3766,7 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
             )
         )
     ]
-    if (init_pages >= xa_be_wasm_max_pages()):
-        raise RuntimeError("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
-    else:
-        return xa_obj_wasm_emit(spec)
+    return xa_obj_wasm_emit(spec)
 
 # Encoder import entries with interned type indices.
 def xa_be_wasm_import_types(imps, mc, acc):

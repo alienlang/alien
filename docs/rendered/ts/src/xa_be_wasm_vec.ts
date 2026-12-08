@@ -1,9 +1,11 @@
-// [Alien pure view (ts) | 18 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 19 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -280,5 +282,38 @@ export function xaBeWasmSdotFixtureCli(): unknown {
     (al_truthy(nth(2n, args)) ? xaBeWasmFpxFixtureBytes(src) : xaBeWasmSdotFixtureBytes(src))
   );
   return 0n;
+}
+
+/**
+ * Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+ * Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
+ */
+export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, mc: unknown): unknown {
+  const rawMax = xaBeWasmO(mc, "max-pages");
+  const maxPages = (numberp(rawMax) ? rawMax : xaBeWasmMaxPages());
+  const _mchk = (
+    ((maxPages < 1n) || (maxPages > 65536n))
+      ? (() => { throw new Error(("xa-be-wasm: invalid max-pages " + al_str(maxPages) + " (expected 1..65536)")); })()
+      : true
+  );
+  const impMem = al_bool((!(xaBeWasmO(mc, "import-memory") === null)));
+  const _ichk = (
+    (al_truthy(impMem) && al_truthy(wasi))
+      ? (() => { throw new Error("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)"); })()
+      : true
+  );
+  const rawMin = xaBeWasmO(mc, "min-pages");
+  const minPages = (numberp(rawMin) ? rawMin : ((maxPages < 128n) ? maxPages : 128n));
+  const _nchk = (
+    ((minPages < 1n) || (minPages > maxPages))
+      ? (() => { throw new Error(("xa-be-wasm: min-pages (" + al_str(minPages) + ") exceeds max-pages (" + al_str(maxPages) + ")")); })()
+      : true
+  );
+  const initPages = ((imagePages > minPages) ? imagePages : minPages);
+  if ((imagePages >= maxPages)) {
+    throw new Error(("xa-be-wasm: static image (" + al_str(imagePages) + " pages) meets or exceeds wasm32 memory maximum (" + al_str(maxPages) + " pages)"));
+  } else {
+    return [initPages, maxPages, impMem];
+  }
 }
 
