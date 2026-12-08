@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4063,12 +4063,7 @@ pub fn xav_amir_pair_fpm(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap) -> XaiFpMa
         fpm
     } else if ((op == 141) && al_eq(head(prev_ins), 140) && (nth(2, prev_ins) == nth(1, ins))) {
         xav_fpm_del_mask(fpm, xav_bit(nth(1, ins)))
-    } else if ((op == 76) &&
-        (nth(1, ins) == "e") &&
-        (al_eq(head(prev_ins), 78) || al_eq(head(prev_ins), 139)) &&
-        (nth(1, prev_ins) == nth(2, ins)) &&
-        (!(nth(2, prev_ins) == nth(1, prev_ins))) &&
-        (!(nth(3, ins) == nth(2, ins)))) {
+    } else if al_truthy(&(xav_amir_bsx_cmove_p(ins, prev_ins))) {
         let d = nth(2, ins);
         let s = nth(2, prev_ins);
         let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
@@ -4399,6 +4394,29 @@ pub fn xav_amir_setcc_zext_p(ins: Vec<Val>, prev_ins: Val) -> bool {
     (
         (head(ins) == 141) &&
         (pairp(prev_ins) && (al_eq(head(prev_ins), 140) && (nth(2, prev_ins) == nth(1, ins))))
+    )
+}
+
+/// True when `ins` is `cmove d, t` (76 "e") right after `bsf`/`bsr d, s` (78 / 139) `prev-ins` with `s` and `t` both
+/// distinct from `d`: a zero source, the only case where bsf/bsr keep `d`, sets ZF and the cmove then takes `t`, so the
+/// pair reads `s` and `t` and fully defines `d` (the clz/ctz lowering, any allocatable `d` including r10). `cmovne`,
+/// `s == d` (bsf/bsr then read `d` as its source) and `t == d` all let the old `d` survive.
+pub fn xav_amir_bsx_cmove_p(ins: Vec<Val>, prev_ins: Val) -> bool {
+    (
+        (head(ins) == 76) &&
+        (
+            (nth(1, ins) == "e") &&
+            (
+                pairp(prev_ins) &&
+                (
+                    (al_eq(head(prev_ins), 78) || al_eq(head(prev_ins), 139)) &&
+                    (
+                        (nth(1, prev_ins) == nth(2, ins)) &&
+                        ((!(nth(2, prev_ins) == nth(1, prev_ins))) && (!(nth(3, ins) == nth(2, ins))))
+                    )
+                )
+            )
+        )
     )
 }
 

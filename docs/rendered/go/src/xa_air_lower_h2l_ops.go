@@ -1482,7 +1482,10 @@ func xaAirH2lEmitNumberp(xOp any, dst any, st any) any {
 }
 
 // Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-// 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+// 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+// header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+// `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+// `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any) any {
 	if alTruthy(knownVecNew) {
 		lr := xaAirH2lEmitFresh(
@@ -1561,13 +1564,7 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 			[]any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), 8}},
 			alTail(szr),
 		)
-		fwr0 := xaAirH2lEmitFreshAttrs(
-			"val",
-			"l.fix.word",
-			[]any{[]any{alSym("var"), alHead(sub8)}},
-			[]any{[]any{"tag0", true}},
-			alTail(sub8),
-		)
+		fwr0 := xaAirH2lEmitFresh("val", "l.fix.word", []any{[]any{alSym("var"), alHead(sub8)}}, alTail(sub8))
 		st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr0)}, src), alTail(fwr0))
 		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st5)
 	} else {
@@ -1649,13 +1646,7 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 			[]any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), 8}},
 			alTail(szr),
 		)
-		fwr0 := xaAirH2lEmitFreshAttrs(
-			"val",
-			"l.fix.word",
-			[]any{[]any{alSym("var"), alHead(sub8)}},
-			[]any{[]any{"tag0", true}},
-			alTail(sub8),
-		)
+		fwr0 := xaAirH2lEmitFresh("val", "l.fix.word", []any{[]any{alSym("var"), alHead(sub8)}}, alTail(sub8))
 		st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr0)}, src), alTail(fwr0))
 		st4 := xaAirH2lOpenBlk(fblk, nil, nil, st3)
 		lr := xaAirH2lEmitFresh(

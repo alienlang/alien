@@ -2710,6 +2710,10 @@ pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: i64, f
 }
 
 /// Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+/// Sound because every non-nil non-fixnum producer sets `cd.ptr60` under `np60`, except on registers of address
+/// provenance (an `adr` register stepped by `add/sub/or/xor r, 0` or `lea d, [b+0]` drops ptr60 but keeps nfx, and a
+/// copy into rsp/rbp leaves cd unchanged); those are raw anyway, and the R2-03 deny filter (xav-fx-vk-mask) keeps the
+/// refinement off them so the argument holds locally rather than through that invariant.
 // local
 fn xav_amir_clear_nonnil_edges(edges: XaiEdgeList, nn_blk: i64, r: i64, acc: XaiEdgeList) -> XaiEdgeList {
     if edges.is_none() {
@@ -2723,7 +2727,8 @@ fn xav_amir_clear_nonnil_edges(edges: XaiEdgeList, nn_blk: i64, r: i64, acc: Xai
         if ((sb == nn_blk) &&
             al_truthy(&(xav_cd_np60_p(cd))) &&
             al_truthy(&(xav_nfx_p(nfx, r))) &&
-            ((xav_cd_ptr60(cd) & xav_bitm(r)) == 0)) {
+            ((xav_cd_ptr60(cd) & xav_bitm(r)) == 0) &&
+            (!(xav_fx_vk_mask(xav_bitm(r), st) == 0))) {
             let st1 = xav_amir_st_cfi_of(
                 xav_amir_mk_st(
                     al_at(st, 0),

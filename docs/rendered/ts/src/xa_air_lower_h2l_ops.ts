@@ -1060,7 +1060,10 @@ export function xaAirH2lEmitNumberp(xOp: unknown, dst: unknown, st: unknown): un
 
 /**
  * Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
- * 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+ * 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+ * header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+ * `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+ * `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
  */
 export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unknown, knownVec: unknown, st: unknown): unknown {
   if (al_truthy(knownVecNew)) {
@@ -1087,13 +1090,7 @@ export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unkn
     const hdrr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), -5n]], st4);
     const szr = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(hdrr)], [sym("imm-i"), 8n]], tail(hdrr));
     const sub8 = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(szr)], [sym("imm-i"), 8n]], tail(szr));
-    const fwr0 = xaAirH2lEmitFreshAttrs(
-      "val",
-      "l.fix.word",
-      [[sym("var"), head(sub8)]],
-      [["tag0", true]],
-      tail(sub8)
-    );
+    const fwr0 = xaAirH2lEmitFresh("val", "l.fix.word", [[sym("var"), head(sub8)]], tail(sub8));
     const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr0)], src), tail(fwr0));
     return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st5);
   } else {
@@ -1130,13 +1127,7 @@ export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unkn
     const st2d = xaAirH2lOpenBlk(rblk, null, null, st2c);
     const szr = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(hdrr)], [sym("imm-i"), 8n]], st2d);
     const sub8 = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(szr)], [sym("imm-i"), 8n]], tail(szr));
-    const fwr0 = xaAirH2lEmitFreshAttrs(
-      "val",
-      "l.fix.word",
-      [[sym("var"), head(sub8)]],
-      [["tag0", true]],
-      tail(sub8)
-    );
+    const fwr0 = xaAirH2lEmitFresh("val", "l.fix.word", [[sym("var"), head(sub8)]], tail(sub8));
     const st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr0)], src), tail(fwr0));
     const st4 = xaAirH2lOpenBlk(fblk, null, null, st3);
     const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]], st4);

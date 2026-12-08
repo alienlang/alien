@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4708,12 +4708,7 @@ function xavAmirPairFpm(ins, prevIns, fpm) {
     return fpm;
   } else if (((op === 141n) && al_eq(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins)))) {
     return xavFpmDelMask(fpm, xavBit(nth(1n, ins)));
-  } else if (((op === 76n) &&
-    al_equal(nth(1n, ins), "e") &&
-    (al_eq(head(prevIns), 78n) || al_eq(head(prevIns), 139n)) &&
-    al_equal(nth(1n, prevIns), nth(2n, ins)) &&
-    (!(al_equal(nth(2n, prevIns), nth(1n, prevIns)))) &&
-    (!(al_equal(nth(3n, ins), nth(2n, ins)))))) {
+  } else if (al_truthy(xavAmirBsxCmoveP(ins, prevIns))) {
     const d = nth(2n, ins);
     const s = nth(2n, prevIns);
     const f0 = xavFpmDelMask(fpm, xavBit(d));
@@ -5094,6 +5089,35 @@ function xavAmirSetccZextP(ins, prevIns) {
   return (
     al_bool((head(ins) === 141n)) &&
     (pairp(prevIns) && (al_eq(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins))))
+  );
+}
+
+/**
+ * True when `ins` is `cmove d, t` (76 "e") right after `bsf`/`bsr d, s` (78 / 139) `prev-ins` with `s` and `t` both
+ * distinct from `d`: a zero source, the only case where bsf/bsr keep `d`, sets ZF and the cmove then takes `t`, so the
+ * pair reads `s` and `t` and fully defines `d` (the clz/ctz lowering, any allocatable `d` including r10). `cmovne`,
+ * `s == d` (bsf/bsr then read `d` as its source) and `t == d` all let the old `d` survive.
+ */
+/** @param {readonly unknown[]} ins @returns {boolean} */
+function xavAmirBsxCmoveP(ins, prevIns) {
+  return (
+    al_bool((head(ins) === 76n)) &&
+    (
+      al_equal(nth(1n, ins), "e") &&
+      (
+        pairp(prevIns) &&
+        (
+          (al_eq(head(prevIns), 78n) || al_eq(head(prevIns), 139n)) &&
+          (
+            al_equal(nth(1n, prevIns), nth(2n, ins)) &&
+            (
+              al_bool((!(al_equal(nth(2n, prevIns), nth(1n, prevIns))))) &&
+              al_bool((!(al_equal(nth(3n, ins), nth(2n, ins)))))
+            )
+          )
+        )
+      )
+    )
   );
 }
 

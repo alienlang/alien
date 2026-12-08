@@ -720,9 +720,10 @@ fn xav_amir_isr_slot_ok_p(imap: XaiInstVec, i: i64, n: i64, save_idx: i64, slot:
 
 /// Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 /// `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
-/// block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
-/// writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue callee-save
-/// restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+/// block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
+/// implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
+/// cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue
+/// callee-save restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 /// rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 /// them as values after the call.
 // local
@@ -791,6 +792,15 @@ fn xav_amir_blk_arg_sum(imap: XaiInstVec, idx: i64, end: i64, l2b: XaiStrIntMap,
                 if ((al_wrap((idx + 1)) < end) &&
                     al_truthy(&(xav_amir_setcc_zext_p(al_at(imap, al_wrap((idx + 1))), ins)))) {
                     xav_amir_blk_arg_sum(imap, al_wrap((idx + 2)), end, l2b, is_jtbl, trap_succ, entry_p, used, (defd | (xav_bitm(xav_i2(ins)) & 53199)), callees)
+                } else {
+                    xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, used, defd, callees, avail)
+                }
+            }
+            78 | 139 => {
+                if ((al_wrap((idx + 1)) < end) &&
+                    al_truthy(&(xav_amir_bsx_cmove_p(al_at(imap, al_wrap((idx + 1))), ins)))) {
+                    let rm = (xav_bitm(xav_i2(ins)) | xav_bitm(nth(3, al_at(imap, al_wrap((idx + 1))))));
+                    xav_amir_blk_arg_sum(imap, al_wrap((idx + 2)), end, l2b, is_jtbl, trap_succ, entry_p, (used | (rm & avail)), (defd | (xav_bitm(xav_i1(ins)) & 53199)), callees)
                 } else {
                     xav_amir_blk_arg_plain(imap, ins, op, idx, end, l2b, is_jtbl, trap_succ, entry_p, used, defd, callees, avail)
                 }
