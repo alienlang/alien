@@ -526,7 +526,8 @@ export namespace acr_http_parse {
       }
       default:
       {
-        return ("HTTP/1.1 " + al_str(code) + " " + statusReason(code) + "\r\n");
+        const c = (((code >= 100n) && (code <= 999n)) ? code : 200n);
+        return ("HTTP/1.1 " + al_str(c) + " " + statusReason(c) + "\r\n");
       }
     }
   }

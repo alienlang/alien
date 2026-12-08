@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -849,49 +849,106 @@ func xaeT21aCheckOneCycle(nm string, path XaeStrList, smap any) bool {
 	}
 }
 
-// True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype).
+// True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype), following newtype chains with the
+// type aliases of each base expanded as the compiler expands them before it collects newtype bases.
 // local
 func xaeT21aBaseAffineP(ty any, tpset any, smap any, depth int64) bool {
 	if (depth > 32) {
 		return nil
-	} else if (symbolp(ty) && (!(ty == nil))) {
-		return (alTruthy(xaeSymBangP(ty)) ||
-			alTruthy(func() any {
-				s := stringDowncase(alStr(ty))
-				if alHas(tpset, s) {
-					return nil
-				} else {
-					rec := alGet(smap, alSym(alCat("__nt_base:", s)))
-					if (rec == nil) {
-						return nil
-					} else {
-						return xaeT21aBaseAffineP(
-							alAt(rec, 1),
-							xaeTparamSet(alAt(rec, 0), map[any]any{}),
-							smap,
-							alWrap((depth + 1)),
-						)
-					}
-				}
-			}()))
-	} else if (pairp(ty) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
-		return (alTruthy(xaeSymBangP(alHead(ty))) ||
-			alTruthy(func() any {
-				hs := stringDowncase(alStr(alHead(ty)))
-				rec := alGet(smap, alSym(alCat("__nt_base:", hs)))
-				if (rec == nil) {
-					return nil
-				} else {
-					return xaeT21aBaseAffineP(
-						alAt(rec, 1),
-						xaeTparamSet(alAt(rec, 0), map[any]any{}),
-						smap,
-						alWrap((depth + 1)),
-					)
-				}
-			}()))
 	} else {
-		return nil
+		ex := xaeT21aTaExp(ty, tpset, map[any]any{}, nil, smap, 0)
+		hd := func() any {
+			if (symbolp(ex) && (!(ex == nil))) {
+				return ex
+			} else if (pairp(ex) && symbolp(alHead(ex)) && (!(alHead(ex) == nil))) {
+				return alHead(ex)
+			} else {
+				return nil
+			}
+		}()
+		s := func() any { if (hd == nil) { return "" }; return stringDowncase(alStr(hd)) }()
+		if (hd == nil) {
+			return nil
+		} else if alTruthy(xaeSymBangP(hd)) {
+			return true
+		} else if (symbolp(ex) && alHas(tpset, s)) {
+			return nil
+		} else if alHas(smap, alSym(alCat("__nt_base:", s))) {
+			rec := alGet(smap, alSym(alCat("__nt_base:", s)))
+			return xaeT21aBaseAffineP(
+				alAt(rec, 1),
+				xaeTparamSet(alAt(rec, 0), map[any]any{}),
+				smap,
+				alWrap((depth + 1)),
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
+// (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
+// body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
+// newtype directly stands for its carrier struct, not for the newtype's chain.
+// local
+func xaeT21aTaExp(ty any, tpset any, sub any, inbody bool, smap any, depth int64) any {
+	if (depth > 32) {
+		return ty
+	} else if (symbolp(ty) && (!(ty == nil))) {
+		s := stringDowncase(alStr(ty))
+		ar := func() any { if (alHas(sub, s) || alHas(tpset, s)) { return nil }; return xaeLookupAlias(s, smap) }()
+		if alHas(sub, s) {
+			return alGet(sub, s)
+		} else if alHas(tpset, s) {
+			return ty
+		} else if ((!(ar == nil)) && (alAt(ar, 0) == nil)) {
+			return xaeT21aTaExp(alAt(ar, 1), map[any]any{}, map[any]any{}, true, smap, alWrap((depth + 1)))
+		} else if (alTruthy(inbody) && (ar == nil) && alEqual(xaeLookupTdeclArity(s, smap), 0)) {
+			return []any{alSym("struct"), ty}
+		} else {
+			return ty
+		}
+	} else if (pairp(ty) && alTruthy(xaeProperListP(ty)) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+		hs := stringDowncase(alStr(alHead(ty)))
+		if (alEqual(hs, "struct") || alEqual(hs, "quote")) {
+			return ty
+		} else {
+			ar := xaeLookupAlias(hs, smap)
+			args := xaeT21aTaExpList(alTail(ty), tpset, sub, inbody, smap, depth, nil)
+			if ((!(ar == nil)) && (xaeProperListLenLoop(alAt(ar, 0), 0) == xaeProperListLenLoop(args, 0))) {
+				return xaeT21aTaExp(
+					alAt(ar, 1),
+					map[any]any{},
+					xaeT15rZipMap(alAt(ar, 0), args, map[any]any{}),
+					true,
+					smap,
+					alWrap((depth + 1)),
+				)
+			} else {
+				return alCons(alHead(ty), args)
+			}
+		}
+	} else {
+		return ty
+	}
+}
+
+// Each element of type list `ts` expanded by `xae-t21a-ta-exp`, in order.
+// local
+func xaeT21aTaExpList(ts any, tpset any, sub any, inbody bool, smap any, depth int64, acc any) any {
+	if (!pairp(ts)) {
+		return reverse(acc)
+	} else {
+		return xaeT21aTaExpList(
+			alTail(ts),
+			tpset,
+			sub,
+			inbody,
+			smap,
+			depth,
+			alCons(xaeT21aTaExp(alHead(ts), tpset, sub, inbody, smap, alWrap((depth + 1))), acc),
+		)
 	}
 }
 
@@ -1243,5 +1300,239 @@ func xaeT21aEvalNewtype(args any, genv any) (any, any) {
 		}
 	}()
 	return sname, g5
+}
+
+// Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
+// newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
+// local
+func xaeT21aHelperNames(nm string, smap any) any {
+	rec := alGet(smap, alSym(alCat("__nt_base:", nm)))
+	if (rec == nil) {
+		return nil
+	} else {
+		fstr := stringDowncase(alStr(alAt(rec, 2)))
+		mp := xaeSplitModPrefix(nm)
+		tl := []any{alCat(nm, "-", fstr), alCat(nm, "-with-", fstr)}
+		return alCons(alCat(alHead(mp), "make-", alTail(mp)), func() any { if alTruthy(alGet(smap, alSym(alCat("__nt_affine:", nm)))) { return tl }; return alCons(alCat(nm, "-p"), tl) }())
+	}
+}
+
+// Raises the helper collision diagnostic the compiler raises for generated name `h` of newtype `nm`.
+// local
+func xaeT21aHelperClash(h string, nm string) any {
+	return xaeRaise(alCat("newtype: helper ", h, " of newtype ", nm, " collides with another definition of ", h, " in this unit"))
+}
+
+// Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype or an earlier helper
+// of `nm` itself generates raises (`(newtype Make i64 make)` names its constructor and accessor `make-make`).
+// local
+func xaeT21aHelperPut(hs any, nm string, hm any) any {
+	if (!pairp(hs)) {
+		return hm
+	} else if alHas(hm, alHead(hs)) {
+		return xaeT21aHelperClash(alHead(hs), nm)
+	} else {
+		return xaeT21aHelperPut(alTail(hs), nm, alPut(hm, alHead(hs), nm))
+	}
+}
+
+// Helper map of the newtype names `nms` in declaration order; a repeated name (`seen`) is skipped, so a redeclared
+// newtype is the duplicate type evaluation reports.
+// local
+func xaeT21aHelperMap(nms any, smap any, hm any, seen any) any {
+	if (!pairp(nms)) {
+		return hm
+	} else if alHas(seen, alHead(nms)) {
+		return xaeT21aHelperMap(alTail(nms), smap, hm, seen)
+	} else {
+		return xaeT21aHelperMap(
+			alTail(nms),
+			smap,
+			xaeT21aHelperPut(xaeT21aHelperNames(alHead(nms), smap), alHead(nms), hm),
+			alPut(seen, alHead(nms), true),
+		)
+	}
+}
+
+// Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none.
+// local
+func xaeT21aSpecName(spec any) string {
+	x := func() any { if pairp(spec) { return alHead(spec) }; return spec }()
+	if (symbolp(x) && (!(x == nil))) {
+		return stringDowncase(alStr(x))
+	} else {
+		return ""
+	}
+}
+
+// Accessor `<s>-<f>` and updater `<s>-with-<f>` names of struct fields `fields`, newest first onto `acc`.
+// local
+func xaeT21aFieldNames(s string, fields any, acc any) any {
+	if (!pairp(fields)) {
+		return acc
+	} else {
+		fnm := xaeT21aSpecName(alHead(fields))
+		return xaeT21aFieldNames(
+			s,
+			alTail(fields),
+			func() any { if alEqual(fnm, "") { return acc }; return alCons(alCat(s, "-with-", fnm), alCons(alCat(s, "-", fnm), acc)) }(),
+		)
+	}
+}
+
+// Constructor `<v>`, predicate `<v>-p` and accessor `<v>-<field>` names of ADT variants `vars`, newest first onto `acc`.
+// local
+func xaeT21aVariantNames(vars any, acc any) any {
+	if (!pairp(vars)) {
+		return acc
+	} else {
+		v := alHead(vars)
+		vn := xaeT21aSpecName(v)
+		return xaeT21aVariantNames(
+			alTail(vars),
+			func() any {
+				if alEqual(vn, "") {
+					return acc
+				} else {
+					return xaeT21aVfieldNames(
+						vn,
+						func() any { if pairp(v) { return alTail(v) }; return nil }(),
+						alCons(alCat(vn, "-p"), alCons(vn, acc)),
+					)
+				}
+			}(),
+		)
+	}
+}
+
+// Accessor names `<v>-<field>` of one variant's fields, newest first onto `acc`.
+// local
+func xaeT21aVfieldNames(v string, fields any, acc any) any {
+	if (!pairp(fields)) {
+		return acc
+	} else {
+		fnm := xaeT21aSpecName(alHead(fields))
+		return xaeT21aVfieldNames(
+			v,
+			alTail(fields),
+			func() any { if alEqual(fnm, "") { return acc }; return alCons(alCat(v, "-", fnm), acc) }(),
+		)
+	}
+}
+
+// Helper names a struct or data declaration `f` (head `hn`) binds, in the compiler's emission order (struct: `make-<s>`,
+// `<s>-p`, then each field's accessor and updater; data: `<t>-p`, then each variant's constructor, predicate and
+// accessors), its fields read as `xae-eval-defstruct` reads them (`xae-defstruct-raw-fields` under the header's type
+// parameters); nil for a malformed header or a type named like a newtype, whose redeclaration evaluation reports.
+// local
+func xaeT21aDeclNames(hn string, f any, smap any) any {
+	hdr := alHead(alTail(f))
+	h := xaeDefHdrName(hdr)
+	nm := func() any { if (h == nil) { return "" }; return stringDowncase(alStr(h)) }()
+	if (alEqual(nm, "") || (!(alGet(smap, alSym(alCat("__nt_base:", nm))) == nil))) {
+		return nil
+	} else if alEqual(hn, "data") {
+		return reverse(xaeT21aVariantNames(alTail(alTail(f)), []any{alCat(nm, "-p")}))
+	} else {
+		mp := xaeSplitModPrefix(nm)
+		tps := func() any { if pairp(hdr) { return xaeCollectSymStrs(alTail(hdr), nil) }; return nil }()
+		return reverse(
+			xaeT21aFieldNames(
+				nm,
+				xaeDefstructRawFields(alTail(alTail(f)), xaeTparamSet(tps, map[any]any{}), smap),
+				[]any{alCat(nm, "-p"), alCat(alHead(mp), "make-", alTail(mp))},
+			),
+		)
+	}
+}
+
+// Global names top-level form `f` (head `hn`) binds other than newtype helpers: a `def` family name, or the helpers
+// of a struct or ADT declaration.
+// local
+func xaeT21aFormNames(hn string, f any, smap any) any {
+	if (alEqual(hn, "def") ||
+		alEqual(hn, "def-") ||
+		alEqual(hn, "defun") ||
+		alEqual(hn, "defun-local")) {
+		nm := xaeDefHdrName(alHead(alTail(f)))
+		if (nm == nil) {
+			return nil
+		} else {
+			return []any{stringDowncase(alStr(nm))}
+		}
+	} else if alTruthy(xaeT21aCarrierP(f)) {
+		return nil
+	} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
+		return xaeT21aDeclNames(hn, f, smap)
+	} else {
+		return nil
+	}
+}
+
+// Raises when one of `names` is a generated helper of map `hm`.
+// local
+func xaeT21aChkNames(names any, hm any) bool {
+	if (!pairp(names)) {
+		return true
+	} else if alHas(hm, alHead(names)) {
+		return xaeT21aHelperClash(alHead(names), alGet(hm, alHead(names)))
+	} else {
+		return xaeT21aChkNames(alTail(names), hm)
+	}
+}
+
+// Checks every top-level form of `forms` (module wrappers removed, `progn` bodies spliced) against helper map `hm`.
+// local
+func xaeT21aChkDefs(forms any, hm any, smap any) bool {
+	if (!pairp(forms)) {
+		return true
+	} else {
+		f := alHead(forms)
+		hn := func() any { if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f))) { return stringDowncase(alStr(alHead(f))) }; return "" }()
+		if (alEqual(hn, "__xa_mod_top") && pairp(alTail(alTail(f)))) {
+			return xaeT21aChkDefs(alCons(nth(2, f), alTail(forms)), hm, smap)
+		} else if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f))) {
+			return xaeT21aChkDefs(append(alTail(f), alTail(forms)), hm, smap)
+		} else {
+			_c := xaeT21aChkNames(xaeT21aFormNames(hn, f, smap), hm)
+			return xaeT21aChkDefs(alTail(forms), hm, smap)
+		}
+	}
+}
+
+// Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
+// a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
+// name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+func xaeT21aChkHelperRedefs(forms any, smap any) bool {
+	nms := alMapGetOr(smap, alSym("__nt_names"), nil)
+	if (nms == nil) {
+		return true
+	} else {
+		return xaeT21aChkDefs(forms, xaeT21aHelperMap(reverse(nms), smap, map[any]any{}, map[any]any{}), smap)
+	}
+}
+
+// Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
+// helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
+func xaeT21aChkExternName(aname any, smap any) bool {
+	if alTruthy(xaeT21aHelperOfP(stringDowncase(alStr(aname)), alMapGetOr(smap, alSym("__nt_names"), nil), smap)) {
+		return xaeRaise(alCat("FFI error: extern-c binding ", alStr(aname), " collides with a defined function"))
+	} else {
+		return true
+	}
+}
+
+// True when lowercase name `h` is a generated helper of one of the newtype names `nms`.
+// local
+func xaeT21aHelperOfP(h string, nms any, smap any) bool {
+	return (pairp(nms) &&
+		(alTruthy(xaeT21aStrInP(h, xaeT21aHelperNames(alHead(nms), smap))) ||
+			alTruthy(xaeT21aHelperOfP(h, alTail(nms), smap))))
+}
+
+// True when string `s` is an element of list `xs`.
+// local
+func xaeT21aStrInP(s string, xs any) bool {
+	return (pairp(xs) && (alEqual(alHead(xs), s) || alTruthy(xaeT21aStrInP(s, alTail(xs)))))
 }
 
