@@ -510,11 +510,16 @@ static int rec_finalize(Rec *R, bool full, bool *need_reset) {
     AmApp *app = R->app;
     *need_reset = false;
     uint32_t N = R->nh->node_count;
+    uint32_t old_n = (R->ob != NULL) ? R->oh->node_count : 0U;
     size_t po_bytes = 4U * ((size_t)N + 1U);
-    /* Reserve worst-case v_children + am_lis_moves scratch (<= 36*N + 128 B)
-     * plus 8 B arena alignment slack so keeping pre_order live through step 4
-     * can never cause an OOM that would have succeeded without the cache. */
-    size_t lis_reserve = 36U * (size_t)N + 136U;
+    /* Reserve worst-case v_children + am_lis_moves scratch:
+     *   rank: 4*(O->child_count+1) <= 4*(old_n+1)
+     *   opos/tk/out_k/out_ti: 16*cn <= 16*N
+     *   scr: 4*AM_LIS_SCRATCH(cn) = 40*cn + 32 <= 40*N + 32
+     * plus alignment slack across 6 allocations (also covers rec_sort_ids
+     * tmp <= 4*(N+1)+8). Full resets skip both LIS and radix sort, so keeping
+     * pre_order live can never cause an OOM that would have succeeded without it. */
+    size_t lis_reserve = full ? 0U : (56U * (size_t)N + 4U * (size_t)old_n + 136U);
     size_t po_avail = R->app->scratch.cap - R->app->scratch.used;
     R->pre_order = (po_bytes <= po_avail && lis_reserve <= po_avail - po_bytes)
         ? (uint32_t *)am_arena_alloc_raw(&R->app->scratch, po_bytes)
@@ -1104,6 +1109,7 @@ int am_reconcile_emit(AmApp *app) {
         return AM_ERR_FRAME_LIMIT;
     }
 
+    size_t finalize_mark = app->scratch.used;
     AmPw w;
     bool full = want_full;
     if (!full) {
@@ -1119,6 +1125,10 @@ int am_reconcile_emit(AmApp *app) {
         }
     }
     if (full) {
+        /* Release any pre_order cached by the incremental attempt so retry-to-full
+         * never leaks scratch bytes ahead of rec_finalize(true) / rec_sort_ids. */
+        app->scratch.used = finalize_mark;
+        R.pre_order = NULL;
         if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
         if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
         am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
@@ -1188,9 +1198,9 @@ int am_reconcile_recovery(AmApp *app) {
     Rec R;
     rec_setup(&R, app, NULL, dst);
     size_t po_bytes = 4U * ((size_t)sh->node_count + 1U);
-    size_t lis_reserve = 36U * (size_t)sh->node_count + 136U;
     size_t po_avail = app->scratch.cap - app->scratch.used;
-    R.pre_order = (po_bytes <= po_avail && lis_reserve <= po_avail - po_bytes)
+    /* Recovery always runs full=true (no LIS or radix sort in rec_emit). */
+    R.pre_order = (po_bytes <= po_avail)
         ? (uint32_t *)am_arena_alloc_raw(&app->scratch, po_bytes)
         : NULL;
     RenumArg ra;
