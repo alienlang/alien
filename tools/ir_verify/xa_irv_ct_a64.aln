@@ -334,7 +334,7 @@
          (a (xca-rz st rn))
          (b (xca-rz st rm))
          (acc (if (or (eq op 'madd) (eq op 'msub)) (xca-rz st (nth 4 ins)) nil))
-         (div (or (eq op 'sdiv) (eq op 'udiv)))
+         (div (or (eq op 'sdiv) (eq op 'udiv) (eq op 'udiv32)))
          (vsh (or (eq op 'lslv) (eq op 'lsrv) (eq op 'asrv) (eq op 'rorv) (eq op 'rorv32)))
          (c1 (cond
                ((and div (or (xct-s a) (xct-s b)))
@@ -858,7 +858,7 @@
 
 ;; Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 (def xca-mul-op-p (op) -> bool
-  (case op ((mul madd msub smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx) t) (else nil)))
+  (case op ((mul madd msub smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx) t) (else nil)))
 
 ;; Compare/test mnemonics handled by xca-step-cmp.
 (def xca-cmp-op-p (op) -> bool

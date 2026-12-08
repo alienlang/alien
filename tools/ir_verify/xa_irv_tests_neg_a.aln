@@ -2663,4 +2663,8 @@
     ;; 1042. D4a R2 MEDIUM-1: rdrand (235) writes raw entropy to dst; storing it in GC-root slot across rt_b_cons is R1
     (xav-amir-neg "air-mir-neg-d4a-rdrand-raw-root" "xfn_d4a_3" 1 t
       (list 0 "xfn_d4a_3") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
-      (list 4 0 8) (list 235 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))))
+      (list 4 0 8) (list 235 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1043. div-r32 (238) writes raw quotient/rem to rax/rdx; storing rax in GC-root slot across rt_b_cons is R1
+    (xav-amir-neg "air-mir-neg-div32-raw-root" "xfn_div32_1" 1 t
+      (list 0 "xfn_div32_1") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
+      (list 4 0 8) (list 163 2 2) (list 238 11) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))))
