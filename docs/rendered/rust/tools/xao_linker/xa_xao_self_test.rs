@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -416,18 +416,21 @@ pub fn xal_run_self_test_sigs() -> Option<String> {
                 || al_or(
                     xal_run_self_test_xif_closure(),
                     || al_or(
-                        xal_st_sigs_privacy(),
+                        xal_st_sig_overrides(),
                         || al_or(
-                            xal_st_sigs_cache(),
+                            xal_st_sigs_privacy(),
                             || al_or(
-                                xal_st_sigs_unique(),
+                                xal_st_sigs_cache(),
                                 || al_or(
-                                    xal_st_sigs_effects(),
+                                    xal_st_sigs_unique(),
                                     || al_or(
-                                        xal_run_self_test_t14_tgen(),
+                                        xal_st_sigs_effects(),
                                         || al_or(
-                                            xal_run_self_test_t15(),
-                                            || al_or(xal_st_ref_marks(), || al_or(xal_run_self_test_xu(), || xal_run_self_test_t18()))
+                                            xal_run_self_test_t14_tgen(),
+                                            || al_or(
+                                                xal_run_self_test_t15(),
+                                                || al_or(xal_st_ref_marks(), || al_or(xal_run_self_test_xu(), || xal_run_self_test_t18()))
+                                            )
                                         )
                                     )
                                 )
@@ -1093,6 +1096,59 @@ pub fn xal_run_self_test_t11_types() -> Val {
         } else {
             "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free"
         }
+    }
+}
+
+/// A generated helper a unit publishes over a stdlib name (`get-or` of `(newtype Get i64 or)`) joins the override set,
+/// while module-qualified and non-stdlib names do not, and its own arity replaces the stdlib's with the stdlib's masks
+/// dropped, unless a scanned top-level `def` (`sovr`) already supplied it.
+// local
+fn xal_st_sig_overrides() -> Option<String> {
+    let imap = map_put(map_put(HashMap::new(), 0, vec![
+        None,
+        None,
+        vec![
+            vec!["get-or", 1, "(def get-or ((__xa_sv get)) -> i64 nil)"],
+            vec!["mk", 1, "(def mk ((n i64)) -> get nil)"]
+        ]
+    ]), 1, vec![None, None, vec![vec!["m/vec-get-or", 3, "(def m/vec-get-or (v i d) nil)"]]]);
+    let std = map_put(map_put(HashMap::new(), "get-or", 3), "vec-get-or", 3);
+    let ovr = xal_sig_stdlib_overrides(0, 2, imap, std, HashMap::new());
+    let smap = al_at(xal_xif_context(imap, 2, ovr), 2);
+    let cm = map_put(map_put(HashMap::new(), "get-or", 2), xal_t18c_bor_key("get-or"), 1);
+    let (g1, u1, c1) = xal_sig_override_sigs(
+    map_keys(smap),
+    smap,
+    ovr,
+    HashMap::new(),
+    std,
+    map_put(HashMap::new(), "get-or", 1),
+    cm
+);
+    let (g2, _u2, c2) = xal_sig_override_sigs(
+    map_keys(smap),
+    smap,
+    ovr,
+    map_put(HashMap::new(), "get-or", true),
+    std,
+    HashMap::new(),
+    cm
+);
+    if (!(ovr.contains_key("get-or") &&
+        (!ovr.contains_key("mk")) &&
+        (!ovr.contains_key("vec-get-or")) &&
+        (!ovr.contains_key("m/vec-get-or")))) {
+        "Self-test failed: XIF1 signature stdlib-override set wrong"
+    } else if (!((g1.get("get-or") == 1) &&
+        (g1.get("vec-get-or") == 3) &&
+        (!u1.contains_key("get-or")) &&
+        (!c1.contains_key("get-or")) &&
+        (!c1.contains_key(xal_t18c_bor_key("get-or"))))) {
+        "Self-test failed: a helper over a stdlib name kept the stdlib arity or masks"
+    } else if (!((g2.get("get-or") == 3) && c2.contains_key("get-or"))) {
+        "Self-test failed: a scanned def over a stdlib name lost its own signature"
+    } else {
+        None
     }
 }
 

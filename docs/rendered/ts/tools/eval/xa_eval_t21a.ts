@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 69 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 75 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -731,7 +731,7 @@ function xaeT21aBaseAffineP(ty: unknown, tpset: unknown, smap: unknown, depth: b
   if ((depth > 32n)) {
     return null;
   } else {
-    const ex = xaeT21aTaExp(ty, tpset, new Map(), null, smap, 0n);
+    const ex = xaeT21aUnwrapNt(xaeT21aTaExp(ty, tpset, new Map(), null, smap, 0n), tpset, smap);
     const hd = ((symbolp(ex) && (!(ex === null))) ? ex : ((pairp(ex) && symbolp(head(ex)) && (!(head(ex) === null))) ? head(ex) : null));
     const s = ((hd === null) ? "" : stringDowncase(al_str(hd)));
     if ((hd === null)) {
@@ -750,10 +750,34 @@ function xaeT21aBaseAffineP(ty: unknown, tpset: unknown, smap: unknown, depth: b
 }
 
 /**
+ * The nominal `N` for a `(struct N)` the alias expansion wrote for newtype `N`, unless the header parameters `tpset`
+ * shadow `N`, as the compiler's `xa-ta-unwrap-nt` gives it back at every use site; any other type is unchanged.
+ */
+// local
+function xaeT21aUnwrapNt(ty: unknown, tpset: unknown, smap: unknown): unknown {
+  if ((pairp(ty) &&
+    symbolp(head(ty)) &&
+    al_equal(stringDowncase(al_str(head(ty))), "struct") &&
+    pairp(tail(ty)) &&
+    (tail(tail(ty)) === null) &&
+    symbolp(head(tail(ty))) &&
+    (!(head(tail(ty)) === null)))) {
+    const s = stringDowncase(al_str(head(tail(ty))));
+    if ((smap.has(stringToSymbol(("__nt_base:" + s))) && (!tpset.has(s)))) {
+      return head(tail(ty));
+    } else {
+      return ty;
+    }
+  } else {
+    return ty;
+  }
+}
+
+/**
  * Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
  * (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
- * body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
- * newtype directly stands for its carrier struct, not for the newtype's chain.
+ * body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes the capture-free `(struct Name)`, which
+ * `xae-t21a-unwrap-nt` turns back into a newtype, so an alias that names a newtype stands for that newtype.
  */
 // local
 function xaeT21aTaExp(ty: unknown, tpset: unknown, sub: unknown, inbody: boolean, smap: unknown, depth: bigint): unknown {
@@ -1388,15 +1412,105 @@ function xaeT21aChkDefs(forms: unknown, hm: unknown, smap: unknown): boolean {
 /**
  * Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
  * a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
- * name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+ * name to the helper while its checker would type the call with the other definition. Every extern-c binding is then
+ * checked against all defined functions (`xae-t21a-chk-externs`). `smap` is the finalized prescan.
  */
 export function xaeT21aChkHelperRedefs(forms: unknown, smap: unknown): boolean {
   const nms = al_map_get_or(smap, sym("__nt_names"), null);
-  if ((nms === null)) {
+  const hm = ((nms === null) ? new Map() : xaeT21aHelperMap(reverse(nms), smap, new Map(), new Map()));
+  const _h = ((nms === null) ? true : xaeT21aChkDefs(forms, hm, smap));
+  return xaeT21aChkExterns(forms, hm, smap);
+}
+
+/**
+ * Raises the compiler's `--out-obj` diagnostic for the first extern-c binding (source order) whose name a top-level
+ * definition also takes, as FFI validation finds it among the defined functions: a `def`, a struct, ADT or newtype
+ * helper (`hm`), or a public function of the embedded stdlib.
+ */
+// local
+function xaeT21aChkExterns(forms: unknown, hm: unknown, smap: unknown): boolean {
+  const ext = al_at(xaeT21aTopNames(forms, smap, [null, hm], null), 0n);
+  if ((ext === null)) {
     return true;
   } else {
-    return xaeT21aChkDefs(forms, xaeT21aHelperMap(reverse(nms), smap, new Map(), new Map()), smap);
+    return xaeT21aChkExternHits(reverse(ext), al_at(xaeT21aTopNames(forms, smap, [null, hm], true), 1n));
   }
+}
+
+/**
+ * Folds top-level `forms` (module wrappers removed, `progn` bodies spliced) into `#(externs defined)`: the extern-c
+ * binding names, newest first, and (only when `defs-p`) the set of every other defined function name.
+ */
+// local
+function xaeT21aTopNames(forms: unknown, smap: unknown, acc: unknown, defsP: boolean): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const hn = (
+      (pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f)))
+        ? stringDowncase(al_str(head(f)))
+        : ""
+    );
+    if ((al_equal(hn, "__xa_mod_top") && pairp(tail(tail(f))))) {
+      return xaeT21aTopNames(cons(nth(2n, f), tail(forms)), smap, acc, defsP);
+    } else if ((al_equal(hn, "progn") && al_truthy(xaeProperListP(f)))) {
+      return xaeT21aTopNames(append(tail(f), tail(forms)), smap, acc, defsP);
+    } else if ((al_equal(hn, "extern-c") && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))) {
+      return xaeT21aTopNames(tail(forms), smap, [cons(head(tail(f)), al_at(acc, 0n)), al_at(acc, 1n)], defsP);
+    } else if ((!al_truthy(defsP))) {
+      return xaeT21aTopNames(tail(forms), smap, acc, defsP);
+    } else {
+      return xaeT21aTopNames(tail(forms), smap, [al_at(acc, 0n), xaeT21aPutNames(xaeT21aFormNames(hn, f, smap), al_at(acc, 1n))], defsP);
+    }
+  }
+}
+
+/** Adds each name of `names` to set `m`. */
+// local
+function xaeT21aPutNames(names: unknown, m: unknown): unknown {
+  if ((!pairp(names))) {
+    return m;
+  } else {
+    return xaeT21aPutNames(tail(names), mapPut(m, head(names), true));
+  }
+}
+
+/** Raises for the first extern-c binding of `exts` named like a member of `defs` or a public stdlib function. */
+// local
+function xaeT21aChkExternHits(exts: unknown, defs: unknown): boolean {
+  if ((!pairp(exts))) {
+    return true;
+  } else if (al_truthy((() => {
+    const low = stringDowncase(al_str(head(exts)));
+    return (defs.has(low) ? true : xaeT21aStdFnP(low));
+  })())) {
+    return xaeRaise(("FFI error: extern-c binding " + al_str(head(exts)) + " collides with a defined function"));
+  } else {
+    return xaeT21aChkExternHits(tail(exts), defs);
+  }
+}
+
+/**
+ * True for a public function the compiler's embedded stdlib defines in every unit (the `src/xa_stdlib_embed.aln`
+ * defuns without an `xa-` prefix), which FFI validation counts among the defined functions.
+ */
+// local
+function xaeT21aStdFnP(low: string): boolean {
+  return xaeT21aStrInP(low, [
+    "pvec-empty",
+    "pvecp",
+    "pvec-len",
+    "pvec-ref",
+    "pvec-set",
+    "pvec-push",
+    "map-get-or",
+    "get-or",
+    "vec-get-or",
+    "pvec-get-or",
+    "list-head-or",
+    "try-parse-lisp"
+  ]);
 }
 
 /**

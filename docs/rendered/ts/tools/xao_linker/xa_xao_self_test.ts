@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 44 fns, 0 structs | 10 effectful]
+// [Alien pure view (ts) | 45 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -514,18 +514,21 @@ export function xalRunSelfTestSigs(): string | null {
         () => al_or(
           xalRunSelfTestXifClosure(),
           () => al_or(
-            xalStSigsPrivacy(),
+            xalStSigOverrides(),
             () => al_or(
-              xalStSigsCache(),
+              xalStSigsPrivacy(),
               () => al_or(
-                xalStSigsUnique(),
+                xalStSigsCache(),
                 () => al_or(
-                  xalStSigsEffects(),
+                  xalStSigsUnique(),
                   () => al_or(
-                    xalRunSelfTestT14Tgen(),
+                    xalStSigsEffects(),
                     () => al_or(
-                      xalRunSelfTestT15(),
-                      () => al_or(xalStRefMarks(), () => al_or(xalRunSelfTestXu(), () => xalRunSelfTestT18()))
+                      xalRunSelfTestT14Tgen(),
+                      () => al_or(
+                        xalRunSelfTestT15(),
+                        () => al_or(xalStRefMarks(), () => al_or(xalRunSelfTestXu(), () => xalRunSelfTestT18()))
+                      )
                     )
                   )
                 )
@@ -1199,6 +1202,45 @@ export function xalRunSelfTestT11Types(): unknown {
     } else {
       return "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free";
     }
+  }
+}
+
+/**
+ * A generated helper a unit publishes over a stdlib name (`get-or` of `(newtype Get i64 or)`) joins the override set,
+ * while module-qualified and non-stdlib names do not, and its own arity replaces the stdlib's with the stdlib's masks
+ * dropped, unless a scanned top-level `def` (`sovr`) already supplied it.
+ */
+// local
+function xalStSigOverrides(): string | null {
+  const imap = mapPut(mapPut(new Map(), 0n, [
+    null,
+    null,
+    [
+      ["get-or", 1n, "(def get-or ((__xa_sv get)) -> i64 nil)"],
+      ["mk", 1n, "(def mk ((n i64)) -> get nil)"]
+    ]
+  ]), 1n, [null, null, [["m/vec-get-or", 3n, "(def m/vec-get-or (v i d) nil)"]]]);
+  const std = mapPut(mapPut(new Map(), "get-or", 3n), "vec-get-or", 3n);
+  const ovr = xalSigStdlibOverrides(0n, 2n, imap, std, new Map());
+  const smap = al_at(xalXifContext(imap, 2n, ovr), 2n);
+  const cm = mapPut(mapPut(new Map(), "get-or", 2n), xalT18cBorKey("get-or"), 1n);
+  const [g1, u1, c1] = xalSigOverrideSigs(mapKeys(smap), smap, ovr, new Map(), std, mapPut(new Map(), "get-or", 1n), cm);
+  const [g2, _u2, c2] = xalSigOverrideSigs(mapKeys(smap), smap, ovr, mapPut(new Map(), "get-or", true), std, new Map(), cm);
+  if ((!(ovr.has("get-or") &&
+    (!ovr.has("mk")) &&
+    (!ovr.has("vec-get-or")) &&
+    (!ovr.has("m/vec-get-or"))))) {
+    return "Self-test failed: XIF1 signature stdlib-override set wrong";
+  } else if ((!(((g1.get("get-or") ?? null) === 1n) &&
+    ((g1.get("vec-get-or") ?? null) === 3n) &&
+    (!u1.has("get-or")) &&
+    (!c1.has("get-or")) &&
+    (!c1.has(xalT18cBorKey("get-or")))))) {
+    return "Self-test failed: a helper over a stdlib name kept the stdlib arity or masks";
+  } else if ((!(((g2.get("get-or") ?? null) === 3n) && c2.has("get-or")))) {
+    return "Self-test failed: a scanned def over a stdlib name lost its own signature";
+  } else {
+    return null;
   }
 }
 

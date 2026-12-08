@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -658,27 +658,32 @@ func xalRunSelfTestSigs() *string {
 								xalRunSelfTestXifClosure(),
 								func() any {
 									return alOr(
-										xalStSigsPrivacy(),
+										xalStSigOverrides(),
 										func() any {
 											return alOr(
-												xalStSigsCache(),
+												xalStSigsPrivacy(),
 												func() any {
 													return alOr(
-														xalStSigsUnique(),
+														xalStSigsCache(),
 														func() any {
 															return alOr(
-																xalStSigsEffects(),
+																xalStSigsUnique(),
 																func() any {
 																	return alOr(
-																		xalRunSelfTestT14Tgen(),
+																		xalStSigsEffects(),
 																		func() any {
 																			return alOr(
-																				xalRunSelfTestT15(),
+																				xalRunSelfTestT14Tgen(),
 																				func() any {
 																					return alOr(
-																						xalStRefMarks(),
+																						xalRunSelfTestT15(),
 																						func() any {
-																							return alOr(xalRunSelfTestXu(), func() any { return xalRunSelfTestT18() })
+																							return alOr(
+																								xalStRefMarks(),
+																								func() any {
+																									return alOr(xalRunSelfTestXu(), func() any { return xalRunSelfTestT18() })
+																								},
+																							)
 																						},
 																					)
 																				},
@@ -1453,6 +1458,59 @@ func xalRunSelfTestT11Types() any {
 		} else {
 			return "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free"
 		}
+	}
+}
+
+// A generated helper a unit publishes over a stdlib name (`get-or` of `(newtype Get i64 or)`) joins the override set,
+// while module-qualified and non-stdlib names do not, and its own arity replaces the stdlib's with the stdlib's masks
+// dropped, unless a scanned top-level `def` (`sovr`) already supplied it.
+// local
+func xalStSigOverrides() *string {
+	imap := alPut(alPut(map[any]any{}, 0, []any{
+		nil,
+		nil,
+		[]any{
+			[]any{"get-or", 1, "(def get-or ((__xa_sv get)) -> i64 nil)"},
+			[]any{"mk", 1, "(def mk ((n i64)) -> get nil)"},
+		},
+	}), 1, []any{nil, nil, []any{[]any{"m/vec-get-or", 3, "(def m/vec-get-or (v i d) nil)"}}})
+	std := alPut(alPut(map[any]any{}, "get-or", 3), "vec-get-or", 3)
+	ovr := xalSigStdlibOverrides(0, 2, imap, std, map[any]any{})
+	smap := alAt(xalXifContext(imap, 2, ovr), 2)
+	cm := alPut(alPut(map[any]any{}, "get-or", 2), xalT18cBorKey("get-or"), 1)
+	g1, u1, c1 := xalSigOverrideSigs(
+	mapKeys(smap),
+	smap,
+	ovr,
+	map[any]any{},
+	std,
+	alPut(map[any]any{}, "get-or", 1),
+	cm,
+)
+	g2, _, c2 := xalSigOverrideSigs(
+	mapKeys(smap),
+	smap,
+	ovr,
+	alPut(map[any]any{}, "get-or", true),
+	std,
+	map[any]any{},
+	cm,
+)
+	if (!(alHas(ovr, "get-or") &&
+		(!(alHas(ovr, "mk"))) &&
+		(!(alHas(ovr, "vec-get-or"))) &&
+		(!(alHas(ovr, "m/vec-get-or"))))) {
+		return "Self-test failed: XIF1 signature stdlib-override set wrong"
+	} else if (!((alGet(g1, "get-or") == 1) &&
+		(alGet(g1, "vec-get-or") == 3) &&
+		(!(alHas(u1, "get-or"))) &&
+		(!(alHas(c1, "get-or"))) &&
+		(!(alHas(c1, xalT18cBorKey("get-or")))))) {
+		return "Self-test failed: a helper over a stdlib name kept the stdlib arity or masks"
+	} else if (!((alGet(g2, "get-or") == 3) && alHas(c2, "get-or"))) {
+		return "Self-test failed: a scanned def over a stdlib name lost its own signature"
+	} else {
+		return nil
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3468,9 +3468,15 @@ func xaTaCollectSdLoop(forms any, acc any) any {
 					nth(1, f),
 					func() any { if alEqual(hn, "data") { return "Data error" }; return "Struct error" }(),
 				)
-				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(0, hinfo), nth(1, hinfo), acc))
+				return xaTaCollectSdLoop(
+					alTail(forms),
+					xaTaSdMarkNt(nth(0, hinfo), xaNtCarrierP(f), xaAvlPut(nth(0, hinfo), nth(1, hinfo), acc)),
+				)
 			} else if alTruthy(xaNtMetaFormP(f)) {
-				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(1, f), nth(2, f), acc))
+				return xaTaCollectSdLoop(
+					alTail(forms),
+					xaTaSdMarkNt(nth(1, f), true, xaAvlPut(nth(1, f), nth(2, f), acc)),
+				)
 			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
 				nt := func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }()
 				return xaTaCollectSdLoop(alTail(forms), xaAvlPut(nth(1, f), nt, acc))
@@ -3480,6 +3486,16 @@ func xaTaCollectSdLoop(forms any, acc any) any {
 		} else {
 			return xaTaCollectSdLoop(alTail(forms), acc)
 		}
+	}
+}
+
+// Adds newtype name `nm` (when `nt-p`, for a carrier struct or a newtype record) to the reserved ` ?nts` name set of
+// `sdmap`, which tells `xa-ta-rw-type` a newtype from a declared struct; `xa-ta-put-decls` skips the key.
+func xaTaSdMarkNt(nm any, ntP any, sdmap any) any {
+	if alTruthy(ntP) {
+		return xaAvlPut(" ?nts", xaAvlPut(nm, true, xaSbGetVal(" ?nts", sdmap)), sdmap)
+	} else {
+		return sdmap
 	}
 }
 
@@ -3940,7 +3956,48 @@ func xaTaChkSize(etgt any, lim any) any {
 func xaTaRwType(texpr any, submap any, sdmap any, tamap any, tlim any) any {
 	et := xaTaExpEval(texpr, submap, nil, sdmap, tamap, nil, (0 - tlim))
 	_n := xaTaChkSize(et, tlim)
-	return et
+	nts := xaSbGetVal(" ?nts", sdmap)
+	if (nts == nil) {
+		return et
+	} else {
+		return xaTaUnwrapNt(et, submap, nts)
+	}
+}
+
+// Gives back the nominal `N` for every `(struct N)` reference the expansion wrote for a newtype `N` of the name set
+// `nts`, unless a type variable of `submap` shadows `N` (there the reference keeps the newtype apart from the variable):
+// an alias naming a newtype stands for the newtype, as the bare name does, and not for its carrier struct.
+func xaTaUnwrapNt(ty any, submap any, nts any) any {
+	if (pairp(ty) == nil) {
+		return ty
+	} else if (symbolp(alHead(ty)) && alEqual(alStr(alHead(ty)), "quote")) {
+		return ty
+	} else if (symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "struct") &&
+		pairp(alTail(ty)) &&
+		(alTail(alTail(ty)) == nil) &&
+		symbolp(nth(1, ty)) &&
+		(!(nth(1, ty) == nil))) {
+		low := stringDowncase(alStr(nth(1, ty)))
+		if (alTruthy(xaSbHasP(low, nts)) && (xaAvlGet(low, submap) == nil)) {
+			return nth(1, ty)
+		} else {
+			return ty
+		}
+	} else {
+		return xaTaUnwrapNtList(ty, submap, nts, nil)
+	}
+}
+
+// Spine walk of `xa-ta-unwrap-nt`, preserving a dotted tail.
+func xaTaUnwrapNtList(xs any, submap any, nts any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(xs) == nil) {
+		return xaRevPrepend(acc, xs)
+	} else {
+		return xaTaUnwrapNtList(alTail(xs), submap, nts, alCons(xaTaUnwrapNt(alHead(xs), submap, nts), acc))
+	}
 }
 
 // Validates a fully expanded type-alias target expression against declared types and the alias's own `tpset`.
@@ -4612,6 +4669,8 @@ func xaTaRwDataVars(vars any, submap any, sdmap any, tamap any, tlim any, acc an
 func xaTaPutDecls(ks any, src any, ista any, stbl any) any {
 	if (ks == nil) {
 		return stbl
+	} else if alEqual(alHead(ks), " ?nts") {
+		return xaTaPutDecls(alTail(ks), src, ista, stbl)
 	} else {
 		k := alHead(ks)
 		v := alTail(xaAvlGet(k, src))

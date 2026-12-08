@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 45 fns, 0 structs | 10 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -436,20 +436,23 @@ def xal_run_self_test_sigs() -> str | None:
                 lambda: al_or(
                     xal_run_self_test_xif_closure(),
                     lambda: al_or(
-                        xal_st_sigs_privacy(),
+                        xal_st_sig_overrides(),
                         lambda: al_or(
-                            xal_st_sigs_cache(),
+                            xal_st_sigs_privacy(),
                             lambda: al_or(
-                                xal_st_sigs_unique(),
+                                xal_st_sigs_cache(),
                                 lambda: al_or(
-                                    xal_st_sigs_effects(),
+                                    xal_st_sigs_unique(),
                                     lambda: al_or(
-                                        xal_run_self_test_t14_tgen(),
+                                        xal_st_sigs_effects(),
                                         lambda: al_or(
-                                            xal_run_self_test_t15(),
+                                            xal_run_self_test_t14_tgen(),
                                             lambda: al_or(
-                                                xal_st_ref_marks(),
-                                                lambda: al_or(xal_run_self_test_xu(), lambda: xal_run_self_test_t18())
+                                                xal_run_self_test_t15(),
+                                                lambda: al_or(
+                                                    xal_st_ref_marks(),
+                                                    lambda: al_or(xal_run_self_test_xu(), lambda: xal_run_self_test_t18())
+                                                )
                                             )
                                         )
                                     )
@@ -1088,6 +1091,41 @@ def xal_run_self_test_t11_types():
             return None
         else:
             return "Self-test failed: xal-iface-header-key treated a T11 trait unit as interface-free"
+
+# A generated helper a unit publishes over a stdlib name (`get-or` of `(newtype Get i64 or)`) joins the override set,
+# while module-qualified and non-stdlib names do not, and its own arity replaces the stdlib's with the stdlib's masks
+# dropped, unless a scanned top-level `def` (`sovr`) already supplied it.
+# local
+def xal_st_sig_overrides() -> str | None:
+    imap = map_put(map_put({}, 0, [
+        None,
+        None,
+        [
+            ["get-or", 1, "(def get-or ((__xa_sv get)) -> i64 nil)"],
+            ["mk", 1, "(def mk ((n i64)) -> get nil)"]
+        ]
+    ]), 1, [None, None, [["m/vec-get-or", 3, "(def m/vec-get-or (v i d) nil)"]]])
+    std = map_put(map_put({}, "get-or", 3), "vec-get-or", 3)
+    ovr = xal_sig_stdlib_overrides(0, 2, imap, std, {})
+    smap = al_at(xal_xif_context(imap, 2, ovr), 2)
+    cm = map_put(map_put({}, "get-or", 2), xal_t18c_bor_key("get-or"), 1)
+    g1, u1, c1 = xal_sig_override_sigs(map_keys(smap), smap, ovr, {}, std, map_put({}, "get-or", 1), cm)
+    g2, _u2, c2 = xal_sig_override_sigs(map_keys(smap), smap, ovr, map_put({}, "get-or", True), std, {}, cm)
+    if (not (("get-or" in ovr) and
+        (not ("mk" in ovr)) and
+        (not ("vec-get-or" in ovr)) and
+        (not ("m/vec-get-or" in ovr)))):
+        return "Self-test failed: XIF1 signature stdlib-override set wrong"
+    elif (not (al_num_eq(g1.get("get-or"), 1) and
+        al_num_eq(g1.get("vec-get-or"), 3) and
+        (not ("get-or" in u1)) and
+        (not ("get-or" in c1)) and
+        (not (xal_t18c_bor_key("get-or") in c1)))):
+        return "Self-test failed: a helper over a stdlib name kept the stdlib arity or masks"
+    elif (not (al_num_eq(g2.get("get-or"), 3) and ("get-or" in c2))):
+        return "Self-test failed: a scanned def over a stdlib name lost its own signature"
+    else:
+        return None
 
 # Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 # pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips

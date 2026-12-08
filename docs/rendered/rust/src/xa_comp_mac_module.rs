@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3091,9 +3091,9 @@ pub fn xa_ta_collect_sd_loop(forms: Val, acc: Val) -> Val {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), (if (hn == "data") { "Data error" } else { "Struct error" }));
-                xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(0, hinfo), nth(1, hinfo), acc))
+                xa_ta_collect_sd_loop(tail(forms), xa_ta_sd_mark_nt(nth(0, hinfo), xa_nt_carrier_p(f), xa_avl_put(nth(0, hinfo), nth(1, hinfo), acc)))
             } else if al_truthy(&(xa_nt_meta_form_p(f))) {
-                xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nth(2, f), acc))
+                xa_ta_collect_sd_loop(tail(forms), xa_ta_sd_mark_nt(nth(1, f), true, xa_avl_put(nth(1, f), nth(2, f), acc)))
             } else if ((hn == "__xa_struct_meta") || (hn == "__xa_data_meta")) {
                 let nt = (if (pairp(tail(tail(tail(tail(f))))) && numberp(nth(4, f))) { nth(4, f) } else { 0 });
                 xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nt, acc))
@@ -3103,6 +3103,16 @@ pub fn xa_ta_collect_sd_loop(forms: Val, acc: Val) -> Val {
         } else {
             xa_ta_collect_sd_loop(tail(forms), acc)
         }
+    }
+}
+
+/// Adds newtype name `nm` (when `nt-p`, for a carrier struct or a newtype record) to the reserved ` ?nts` name set of
+/// `sdmap`, which tells `xa-ta-rw-type` a newtype from a declared struct; `xa-ta-put-decls` skips the key.
+pub fn xa_ta_sd_mark_nt(nm: Val, nt_p: Val, sdmap: Val) -> Val {
+    if al_truthy(&(nt_p)) {
+        xa_avl_put(" ?nts", xa_avl_put(nm, true, xa_sb_get_val(" ?nts", sdmap)), sdmap)
+    } else {
+        sdmap
     }
 }
 
@@ -3473,7 +3483,48 @@ pub fn xa_ta_chk_size(etgt: Val, lim: Val) -> Val {
 pub fn xa_ta_rw_type(texpr: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val) -> Val {
     let et = xa_ta_exp_eval(texpr, submap, None, sdmap, tamap, None, (0 - tlim));
     let _n = xa_ta_chk_size(et, tlim);
-    et
+    let nts = xa_sb_get_val(" ?nts", sdmap);
+    if nts.is_none() {
+        et
+    } else {
+        xa_ta_unwrap_nt(et, submap, nts)
+    }
+}
+
+/// Gives back the nominal `N` for every `(struct N)` reference the expansion wrote for a newtype `N` of the name set
+/// `nts`, unless a type variable of `submap` shadows `N` (there the reference keeps the newtype apart from the variable):
+/// an alias naming a newtype stands for the newtype, as the bare name does, and not for its carrier struct.
+pub fn xa_ta_unwrap_nt(ty: Val, submap: Val, nts: Val) -> Val {
+    if pairp(ty).is_none() {
+        ty
+    } else if (symbolp(head(ty)) && (head(ty).to_string() == "quote")) {
+        ty
+    } else if (symbolp(head(ty)) &&
+        (string_downcase(head(ty).to_string()) == "struct") &&
+        pairp(tail(ty)) &&
+        tail(tail(ty)).is_none() &&
+        symbolp(nth(1, ty)) &&
+        (!(nth(1, ty)).is_none())) {
+        let low = string_downcase((nth(1, ty)).to_string());
+        if (al_truthy(&(xa_sb_has_p(low, nts))) && (xa_avl_get(low, submap)).is_none()) {
+            nth(1, ty)
+        } else {
+            ty
+        }
+    } else {
+        xa_ta_unwrap_nt_list(ty, submap, nts, None)
+    }
+}
+
+/// Spine walk of `xa-ta-unwrap-nt`, preserving a dotted tail.
+pub fn xa_ta_unwrap_nt_list(xs: Val, submap: Val, nts: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs).is_none() {
+        xa_rev_prepend(acc, xs)
+    } else {
+        xa_ta_unwrap_nt_list(tail(xs), submap, nts, cons(xa_ta_unwrap_nt(head(xs), submap, nts), acc))
+    }
 }
 
 /// Validates a fully expanded type-alias target expression against declared types and the alias's own `tpset`.
@@ -4029,6 +4080,8 @@ pub fn xa_ta_rw_data_vars(vars: Val, submap: Val, sdmap: Val, tamap: Val, tlim: 
 pub fn xa_ta_put_decls(ks: Val, src: Val, ista: Val, stbl: Val) -> Val {
     if ks.is_none() {
         stbl
+    } else if (head(ks) == " ?nts") {
+        xa_ta_put_decls(tail(ks), src, ista, stbl)
     } else {
         let k = head(ks);
         let v = tail(xa_avl_get(k, src));

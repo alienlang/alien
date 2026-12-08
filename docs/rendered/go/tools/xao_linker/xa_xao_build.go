@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 54 effectful]
+// [Alien pure view (go) | 141 fns, 0 structs | 54 effectful]
 // effects: sys-exec=8, spawn=2
 package alien
 
@@ -182,6 +182,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alRecv() any { return nil }
 func alValues(xs ...any) []any { return xs }
 
@@ -2372,14 +2379,26 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 					nw,
 				),
 			),
+			sovr(xalStdlibOverrides(sums, gmap0, map[any]any{})),
 			ictx(
 				xalXifWithPins(
-					xalXifContext(imap, nUser, xalStdlibOverrides(sums, gmap0, map[any]any{})),
+					xalXifContext(imap, nUser, xalSigStdlibOverrides(0, nUser, imap, gmap0, sovr)),
 					xalDbasePins(imap0, nUser),
 				),
 			),
-			gmap(xalXifSeedGmap(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), gmap1)),
-			cmap2(xalXifSeedImplCaps(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), cmap)),
+			func() any {
+				_, _, _ = xalSigOverrideSigs(
+				mapKeys(alAt(ictx, 2)),
+				alAt(ictx, 2),
+				alAt(ictx, 4),
+				sovr,
+				xalXifSeedGmap(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), gmap1),
+				umap,
+				cmap,
+			)
+				return nil
+			}(),
+			cmap2(xalXifSeedImplCaps(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), cmap1)),
 			raws0(
 				func() any {
 					m0 := func() any { if alTruthy(rtRaw) { return alPut(map[any]any{}, rtX2, rtRaw) }; return map[any]any{} }()
@@ -2397,7 +2416,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 				hashes,
 				sizes,
 				sums,
-				[]any{compilerBin, compKey, cacheDir, gmap, umap, cmap2, secret, ictx, alCons(target, tcMode)},
+				[]any{compilerBin, compKey, cacheDir, gmap, umap2, cmap2, secret, ictx, alCons(target, tcMode)},
 				raws0,
 			)
 				return nil
@@ -3305,6 +3324,62 @@ func xalXifSeedImplCaps(names XalStrlist, smap XalVecmap, cmap XalIntmap) XalInt
 				}
 			}(),
 		)
+	}
+}
+
+// Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+// generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+// time like a top-level `def`, but only the `def` reaches the source scan's override set.
+func xalSigStdlibOverrides(i int64, n int64, imap XalIdxvecmap, std XalIntmap, acc XalStrset) XalStrset {
+	if (i >= n) {
+		return acc
+	} else {
+		return xalSigStdlibOverrides(
+			alWrap((i + 1)),
+			n,
+			imap,
+			std,
+			xalSigOverridesOf(alAt(alGet(imap, i), 2), std, acc),
+		)
+	}
+}
+
+// One unit's signature loop of `xal-sig-stdlib-overrides`.
+func xalSigOverridesOf(sigs XalVeclist, std XalIntmap, acc XalStrset) XalStrset {
+	if (sigs == nil) {
+		return acc
+	} else {
+		low := stringDowncase(alAt(alHead(sigs), 0))
+		return xalSigOverridesOf(
+			alTail(sigs),
+			std,
+			func() any { if alHas(std, low) { return alPut(acc, low, true) }; return acc }(),
+		)
+	}
+}
+
+// Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+// own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+// so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+func xalSigOverrideSigs(names XalStrlist, smap XalVecmap, ovr XalStrset, sovr XalStrset, gmap XalIntmap, umap XalIntmap, cmap XalIntmap) (any, any, any) {
+	if (names == nil) {
+		return gmap, umap, cmap
+	} else {
+		nm := alHead(names)
+		low := stringDowncase(nm)
+		if (alHas(ovr, low) && (!(alHas(sovr, low)))) {
+			return xalSigOverrideSigs(
+				alTail(names),
+				smap,
+				ovr,
+				sovr,
+				alPut(gmap, nm, alAt(alGet(smap, nm), 1)),
+				func() any { if alHas(umap, nm) { return alDel(umap, nm) }; return umap }(),
+				xalT18cDelBor(func() any { if alHas(cmap, nm) { return alDel(cmap, nm) }; return cmap }(), nm),
+			)
+		} else {
+			return xalSigOverrideSigs(alTail(names), smap, ovr, sovr, gmap, umap, cmap)
+		}
 	}
 }
 
