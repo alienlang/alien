@@ -2126,6 +2126,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     sexp("l.hl.set", int64_t{1}, int64_t{1}, true),
     sexp("l.i64.to.ptr", int64_t{1}, int64_t{1}, true),
     sexp("l.icache.flush", int64_t{2}, int64_t{2}, true),
+    sexp("l.isa", int64_t{0}, int64_t{4}, true),
     sexp("l.le", int64_t{2}, int64_t{2}, nullptr),
     sexp("l.lt", int64_t{2}, int64_t{2}, nullptr),
     sexp("l.load", int64_t{3}, int64_t{3}, nullptr),

@@ -606,7 +606,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     ),
     al_list(
       "a64-neg-priv-hvc",
-      nullptr,
+      true,
       xav_a64_dump(
         "xfn_a64n2",
         sexp(
@@ -615,11 +615,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("ret"))
         )
       ),
-      "forbidden privileged/system instruction: hvc"
+      "forbidden privileged/system instruction under --strict-unpriv: hvc"
     ),
     al_list(
       "a64-neg-priv-smc",
-      nullptr,
+      true,
       xav_a64_dump(
         "xfn_a64n3",
         sexp(
@@ -628,7 +628,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("ret"))
         )
       ),
-      "forbidden privileged/system instruction: smc"
+      "forbidden privileged/system instruction under --strict-unpriv: smc"
     ),
     al_list(
       "a64-neg-priv-msr-tpidr",
@@ -720,6 +720,45 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
         )
       ),
       "unvalidated indirect call blr x0"
+    ),
+    al_list(
+      "a64-neg-d4a-mrs-disallowed-sysreg",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64n11",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64n11"),
+          sexp(al_sym("mrs-sysreg"), int64_t{0}, int64_t{16512}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "disallowed mrs-sysreg encoding: 16512"
+    ),
+    al_list(
+      "a64-neg-d4a-msr-readonly-sysreg",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64n12",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64n12"),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{22816}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "disallowed msr-sysreg encoding: 22816"
+    ),
+    al_list(
+      "a64-neg-d4a-msr-from-x28",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64n13",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64n13"),
+          sexp(al_sym("msr-sysreg"), int64_t{28}, int64_t{24345}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden msr-sysreg from x28"
     ),
   };
 }
@@ -1500,7 +1539,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     ),
     al_list(
       "a64-neg-m3-dc-civac",
-      nullptr,
+      true,
       xav_a64_dump(
         "xfn_a64m3g",
         sexp(
@@ -1509,7 +1548,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
           sexp(al_sym("ret"))
         )
       ),
-      "forbidden privileged/system instruction: dc-civac"
+      "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
     ),
     al_list(
       "a64-neg-m3-mrs-cntvct",

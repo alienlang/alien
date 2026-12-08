@@ -538,6 +538,12 @@ func xaOpId(_ op: Any?) -> Int64 {
             } else {
                 return xaOpIdBad(op)
             }
+        case 104:
+            if op == "hlt" {
+                return 237
+            } else {
+                return xaOpIdBad(op)
+            }
         case 105:
             if op == "imul-rr" {
                 return 37
@@ -547,6 +553,12 @@ func xaOpId(_ op: Any?) -> Int64 {
                 return 66
             } else if op == "imul-rri" {
                 return 77
+            } else if op == "in-al-dx" {
+                return 227
+            } else if op == "in-ax-dx" {
+                return 228
+            } else if op == "in-eax-dx" {
+                return 229
             } else {
                 return xaOpIdBad(op)
             }
@@ -597,6 +609,12 @@ func xaOpId(_ op: Any?) -> Int64 {
                 return 25
             } else if op == "or-ri" {
                 return 32
+            } else if op == "out-dx-al" {
+                return 230
+            } else if op == "out-dx-ax" {
+                return 231
+            } else if op == "out-dx-eax" {
+                return 232
             } else {
                 return xaOpIdBad(op)
             }
@@ -625,6 +643,12 @@ func xaOpId(_ op: Any?) -> Int64 {
                 return 183
             } else if op == "rdgsbase" {
                 return 177
+            } else if op == "rdmsr" {
+                return 233
+            } else if op == "rdrand-r" {
+                return 235
+            } else if op == "rdseed-r" {
+                return 236
             } else {
                 return xaOpIdBad(op)
             }
@@ -653,6 +677,8 @@ func xaOpId(_ op: Any?) -> Int64 {
         case 119:
             if op == "wrgsbase" {
                 return 178
+            } else if op == "wrmsr" {
+                return 234
             } else {
                 return xaOpIdBad(op)
             }
@@ -3008,11 +3034,11 @@ func xaGcdMemop(_ ins: Any?) -> Any? {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 func xaGcdRegpos(_ op: Any?) -> Any? {
     switch op {
-    case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186:
+    case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186, 227, 228, 229, 230, 231, 232, 233, 234, 237:
         return nil
     case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163:
         return [1, 2]
-    case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178:
+    case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
         return [1]
     case 2, 14, 38, 135, 143:
         return [1]
@@ -4218,6 +4244,28 @@ private func xaGasInstHigh(_ op: Any?, _ ins: Any?) -> Any? {
         return xaGasVsib(ins)
     case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
         return xaGasFpx(op, ins)
+    case 227:
+        return "  in al, dx\n"
+    case 228:
+        return "  in ax, dx\n"
+    case 229:
+        return "  in eax, dx\n"
+    case 230:
+        return "  out dx, al\n"
+    case 231:
+        return "  out dx, ax\n"
+    case 232:
+        return "  out dx, eax\n"
+    case 233:
+        return "  rdmsr\n"
+    case 234:
+        return "  wrmsr\n"
+    case 235:
+        return xaCat3("  rdrand ", xaRegName(nth(1, ins)), "\n")
+    case 236:
+        return xaCat3("  rdseed ", xaRegName(nth(1, ins)), "\n")
+    case 237:
+        return "  hlt\n"
     case 191:
         if pairp(ins.1) {
             return "  .skip " + String(nth(1, ins)) + ", 0x90\n"

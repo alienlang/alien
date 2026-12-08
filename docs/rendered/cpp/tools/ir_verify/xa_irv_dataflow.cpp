@@ -1833,6 +1833,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
       {
         return std::make_tuple(int64_t{2}, int64_t{5}, int64_t{0}, int64_t{0});
       }
+      case int64_t{227}:
+      case int64_t{228}:
+      case int64_t{229}:
+      {
+        return std::make_tuple(int64_t{4}, int64_t{1}, int64_t{0}, int64_t{0});
+      }
+      case int64_t{230}:
+      case int64_t{231}:
+      case int64_t{232}:
+      {
+        return std::make_tuple(int64_t{5}, int64_t{0}, int64_t{0}, int64_t{0});
+      }
+      case int64_t{233}:
+      {
+        return std::make_tuple(int64_t{2}, int64_t{5}, int64_t{0}, int64_t{0});
+      }
+      case int64_t{234}:
+      {
+        return std::make_tuple(int64_t{7}, int64_t{0}, int64_t{0}, int64_t{0});
+      }
+      case int64_t{235}:
+      case int64_t{236}:
+      {
+        return std::make_tuple(int64_t{0}, xav_bitm(xav_i1(ins)), int64_t{0}, int64_t{0});
+      }
+      case int64_t{237}:
+      {
+        return std::make_tuple(int64_t{0}, int64_t{0}, int64_t{0}, int64_t{0});
+      }
       case int64_t{108}:
       case int64_t{109}:
       case int64_t{123}:
@@ -2390,11 +2419,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{207}:
       case int64_t{139}:
       case int64_t{183}:
+      case int64_t{235}:
+      case int64_t{236}:
       {
         const auto d = xav_i1(ins);
         return std::make_tuple(xav_vk_set(vk, d, int64_t{2}), rslots, xav_nfx_clr(nfx, d));
       }
       case int64_t{53}:
+      case int64_t{227}:
+      case int64_t{228}:
+      case int64_t{229}:
       {
         return std::make_tuple(xav_vk_set(vk, int64_t{0}, int64_t{2}), rslots, xav_nfx_clr(nfx, int64_t{0}));
       }
@@ -2452,6 +2486,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{65}:
       case int64_t{66}:
       case int64_t{68}:
+      case int64_t{233}:
       {
         return std::make_tuple(xav_vk_set(xav_vk_set(vk, int64_t{0}, int64_t{2}), int64_t{2}, int64_t{2}), rslots, xav_nfx_clr(xav_nfx_clr(nfx, int64_t{0}), int64_t{2}));
       }
@@ -3262,6 +3297,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{224}:
       case int64_t{225}:
       case int64_t{226}:
+      case int64_t{230}:
+      case int64_t{231}:
+      case int64_t{232}:
+      case int64_t{234}:
+      case int64_t{237}:
       {
         return int64_t{0};
       }

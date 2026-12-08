@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 110 fns, 17 structs | 70 effectful]
+# [Alien pure view (python) | 109 fns, 17 structs | 70 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1546,57 +1546,26 @@ def acr_http_pool__pool_coord_loop(st: AcrHttpPool__PoolSt) -> str:
                 case [_xa_m0, p, _] if _xa_m0 == sym("down"):
                     return acr_http_pool__pool_coord_loop(acr_http_pool__coord_holder_down(st0, p, net.acr_monotonic_ns()))
 
-# Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
+# Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
 # local
-def acr_http_pool__flatten_resp_headers(hdrs: hp.Httpheaders, ks: list[str], acc: dict[str, str]) -> dict[str, str]:
-    if (ks is None):
+def acr_http_pool__ex_headers_to_map(hl: list[tuple[str, str]], acc: dict[str, str]) -> dict[str, str]:
+    if (hl is None):
         return acc
     else:
-        k = head(ks)
-        v = hdrs.get(k)
-        sv = (v if stringp(v) else (string_join(v, ", ") if pairp(v) else ""))
-        return acr_http_pool__flatten_resp_headers(hdrs, tail(ks), map_put(acc, k, sv))
+        k = hp.http_ascii_lower(head(head(hl)))
+        v = tail(head(hl))
+        return acr_http_pool__ex_headers_to_map(tail(hl), map_put(acc, k, ((acc.get(k) + ", " + v) if (k in acc) else v)))
 
-# Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
+# Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 # local
-def acr_http_pool__resp_map_to_struct(m: hc.Httpclientresp, reused: bool, resumed: bool) -> AcrHttpPool__HttpPoolResp:
-    status = m.get(sym(":status"))
-    hdrs0 = m.get(sym(":headers"))
-    hdrs = acr_http_pool__flatten_resp_headers(hdrs0, map_keys(hdrs0), {})
-    body = m.get(sym(":body"))
-    return acr_http_pool__make_httppoolresp(status, hdrs, body, reused, resumed, "http/1.1")
-
-# True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
-# local
-def acr_http_pool__tls_resp_keep_alive_p(m: hc.Httpclientresp, rest_buf: str, method: str) -> bool:
-    status = m.get(sym(":status"))
-    ver = m.get(sym(":version"))
-    hdrs = m.get(sym(":headers"))
-    has_cl = al_bool(("content-length" in hdrs))
-    has_te = al_bool(("transfer-encoding" in hdrs))
-    no_body = (
-        al_bool(al_num_eq(status, 101)) or
-        (
-            al_bool(al_num_eq(status, 204)) or
-            (al_bool(al_num_eq(status, 304)) or (al_equal(method, "HEAD") or al_equal(method, "CONNECT")))
-        )
-    )
-    return (
-        (
-            (
-                (
-                    hp.http_should_keep_alive_p(ver, hdrs)
-                    if (not (al_truthy(has_te) and al_equal(ver, "HTTP/1.0")))
-                    else None
-                )
-                if al_num_eq(al_len(rest_buf), 0)
-                else None
-            )
-            if al_truthy((has_cl if al_truthy(has_cl) else has_te))
-            else None
-        )
-        if (not al_truthy(no_body))
-        else None
+def acr_http_pool__resp_ex_to_struct(rp: hc.Httprespex, reused: bool, resumed: bool) -> AcrHttpPool__HttpPoolResp:
+    return acr_http_pool__make_httppoolresp(
+        hc.httprespex_status(rp),
+        acr_http_pool__ex_headers_to_map(hc.httprespex_header_list(rp), {}),
+        hc.httprespex_body(rp),
+        reused,
+        resumed,
+        "http/1.1"
     )
 
 # Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
@@ -1717,38 +1686,35 @@ def acr_http_pool__open_h1(coord: Pid[AcrHttpPool__PoolCmd], origin: str, holder
                     return src
 
 # Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-# Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+# Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 # local
 # !caps: !io
 def acr_http_pool__exchange_http(fd: int, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, reused: bool) -> tuple[AcrHttpPool__HttpPoolResp | None, bool, bool]:
-    w_ms = acr_http_pool__ms_left(deadline_ns)
-    if (w_ms <= 0):
+    if (acr_http_pool__ms_left(deadline_ns) <= 0):
         return [None, None, None]
     else:
         wire = hc.format_http_request_wire(host, port, method, path, headers, body, True)
-        nw = net.acr_tcp_write_opt(fd, wire, w_ms)
-        if ((nw is None) or (not al_num_eq(nw, al_len(wire)))):
-            return [None, None, (al_bool((acr_http_pool__ms_left(deadline_ns) > 5)) if al_truthy(reused) else None)]
+        r = acr_http_pool__exchange_ex(hp.dlfd(fd), wire, method, deadline_ns, 65536, cap)
+        rp = hc.httpreadex_resp(r)
+        tg = hc.httpreadex_tag(r)
+        if (not (rp is None)):
+            return [acr_http_pool__resp_ex_to_struct(rp, reused, None), hc.httprespex_keep_alive(rp), None]
         else:
-            r_ms = acr_http_pool__ms_left(deadline_ns)
-            if (r_ms <= 0):
-                return [None, None, None]
-            else:
-                first = net.acr_tcp_read_opt(fd, 4096, r_ms)
-                if ((not (first is None)) and al_num_eq(al_len(first), 0)):
-                    return [None, None, reused]
-                elif (first is None):
-                    return [None, None, (al_bool((acr_http_pool__ms_left(deadline_ns) > 5)) if al_truthy(reused) else None)]
-                else:
-                    rem2 = acr_http_pool__ms_left(deadline_ns)
-                    res_2 = hc.read_http_response_cap(fd, first, method, (rem2 if (rem2 > 0) else 1), 16, cap)
-                    rm = head(res_2)
-                    if (rm is None):
-                        return [None, None, None]
-                    else:
-                        return [acr_http_pool__resp_map_to_struct(rm, reused, None), tail(res_2), None]
+            return [
+                None,
+                None,
+                (
+                    (
+                        al_eq(tg, sym("closed")) or
+                        (al_eq(tg, sym("reset0")) and al_bool((acr_http_pool__ms_left(deadline_ns) > 5)))
+                    )
+                    if al_truthy(reused)
+                    else None
+                )
+            ]
 
 # Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+# Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 # local
 # !caps: !io
 def acr_http_pool__exchange_https(conn: tls.Tlsconnection, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, reused: bool, resumed: bool) -> tuple[AcrHttpPool__HttpPoolResp | None, bool, tls.Tlsconnection, str, bool]:
@@ -1756,48 +1722,28 @@ def acr_http_pool__exchange_https(conn: tls.Tlsconnection, host: str, port: int,
         return [None, None, conn, "", None]
     else:
         wire = hc.format_http_request_wire(host, port, method, path, headers, body, True)
-        c2 = tls.acr_tls_write(conn, wire)
-        if (c2 is None):
+        r = acr_http_pool__exchange_ex(hp.dltls(conn), wire, method, deadline_ns, 65536, cap)
+        rp = hc.httpreadex_resp(r)
+        tg = hc.httpreadex_tag(r)
+        c3 = (lambda __xar_m: (c if False else conn))(hc.httpreadex_src(r))
+        tkt = tls.acr_tls_take_ticket(c3)
+        if (not (rp is None)):
+            return [acr_http_pool__resp_ex_to_struct(rp, reused, resumed), hc.httprespex_keep_alive(rp), c3, tkt, None]
+        else:
             return [
                 None,
                 None,
-                conn,
-                "",
-                (al_bool((acr_http_pool__ms_left(deadline_ns) > 5)) if al_truthy(reused) else None)
+                c3,
+                tkt,
+                (
+                    (
+                        al_eq(tg, sym("closed")) or
+                        (al_eq(tg, sym("reset0")) and al_bool((acr_http_pool__ms_left(deadline_ns) > 5)))
+                    )
+                    if al_truthy(reused)
+                    else None
+                )
             ]
-        else:
-            r_ms = acr_http_pool__ms_left(deadline_ns)
-            if (r_ms <= 0):
-                return [None, None, c2, "", None]
-            else:
-                rd = tls.acr_tls_read(c2, r_ms)
-                if (rd is None):
-                    return [
-                        None,
-                        None,
-                        c2,
-                        "",
-                        (al_bool((acr_http_pool__ms_left(deadline_ns) > 5)) if al_truthy(reused) else None)
-                    ]
-                elif (al_eq(tail(rd), sym("eof")) or (stringp(tail(rd)) and al_num_eq(al_len(tail(rd)), 0))):
-                    return [None, None, head(rd), tls.acr_tls_take_ticket(head(rd)), reused]
-                elif (not stringp(tail(rd))):
-                    return [None, None, head(rd), tls.acr_tls_take_ticket(head(rd)), None]
-                else:
-                    rem2 = acr_http_pool__ms_left(deadline_ns)
-                    rr = hc.tls_read_http_response_cap(head(rd), tail(rd), method, (rem2 if (rem2 > 0) else 1), 16, cap)
-                    c3 = al_at(rr, 3)
-                    rm = al_at(rr, 1)
-                    tkt = tls.acr_tls_take_ticket(c3)
-                    if ((not al_eq(al_at(rr, 0), sym("ok"))) or (rm is None)):
-                        return [None, None, c3, tkt, None]
-                    else:
-                        ka = (
-                            al_bool(al_num_eq(al_len(tls.acr_tls_read_ahead(c3)), 0))
-                            if al_truthy(acr_http_pool__tls_resp_keep_alive_p(rm, al_at(rr, 2), method))
-                            else None
-                        )
-                        return [acr_http_pool__resp_map_to_struct(rm, reused, resumed), ka, c3, tkt, None]
 
 # Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
 # local

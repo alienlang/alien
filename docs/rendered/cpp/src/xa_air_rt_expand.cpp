@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 210 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -471,6 +471,12 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_rt_s_emit_if_fused(auto c, auto then_s, auto else_s, auto has_else);
 [[nodiscard]] AlVal xa_air_rt_s_has_continue_p(auto wl);
 [[nodiscard]] AlVal xa_air_rt_s_emit_versioned(auto lens, auto slow, auto fast, auto fs, auto depth, auto assigned);
+[[nodiscard]] AlVal xa_air_rt_s_isa_expr_p(auto op);
+[[nodiscard]] AlVal xa_air_rt_s_isa_stmt_p(auto op);
+[[nodiscard]] AlVal xa_air_rt_s_isa_mv_p(auto op);
+[[nodiscard]] AlVal xa_air_rt_s_expand_isa_expr(auto x, auto env, auto fs);
+[[nodiscard]] AlVal xa_air_rt_s_expand_isa_stmt(auto x, auto env, auto fs);
+[[nodiscard]] AlVal xa_air_rt_s_expand_let_mv(auto x, auto env, auto fs, auto brk);
 
 /// Returns true if form x is a proper list of exact length n.
 [[nodiscard]] AlVal xa_air_rt_s_form_p(auto x, auto n) {
@@ -1285,6 +1291,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
               al_sym("put-u16!"),
               al_sym("put-u32!"),
               al_sym("put-u64!"),
+              al_sym("mmio-load-u8"),
+              al_sym("mmio-load-u16"),
+              al_sym("mmio-load-u32"),
+              al_sym("mmio-load-u64"),
+              al_sym("mmio-put-u8!"),
+              al_sym("mmio-put-u16!"),
+              al_sym("mmio-put-u32!"),
+              al_sym("mmio-put-u64!"),
               al_sym("atomic-load-acq-u64"),
               al_sym("atomic-store-rel-u64!"),
               al_sym("atomic-cas-u64!"),
@@ -2293,9 +2307,19 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           );
         }
       }());
-    } else if ((al_eq(op, al_sym("mmio-load-u32")) || al_eq(op, al_sym("mmio-load-u64"))) &&
+    } else if (al_truthy(xa_air_rt_in_list_p(
+        op,
+        sexp(
+          al_sym("mmio-load-u8"),
+          al_sym("mmio-load-u16"),
+          al_sym("mmio-load-u32"),
+          al_sym("mmio-load-u64")
+        )
+      )) &&
       al_truthy(xa_air_rt_s_form_p(x, int64_t{3}))) {
       return al_cons(al_sym("i64"), xa_air_rt_s_mmio_form(x, env, fs, nullptr));
+    } else if (al_truthy(xa_air_rt_s_isa_expr_p(op))) {
+      return al_cons(al_sym("i64"), xa_air_rt_s_expand_isa_expr(x, env, fs));
     } else if ((al_eq(op, al_sym("atomic-load-acq-u64")) && al_truthy(xa_air_rt_s_form_p(x, int64_t{3}))) ||
       (al_eq(op, al_sym("atomic-xadd-u64!")) && al_truthy(xa_air_rt_s_form_p(x, int64_t{4}))) ||
       (al_eq(op, al_sym("atomic-cas-u64!")) && al_truthy(xa_air_rt_s_form_p(x, int64_t{5})))) {
@@ -2796,17 +2820,18 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+/// Records proven natural base alignment (`2`, `4`, or `8` bytes) for slice `sl` only when `idx` is an integer literal
 /// divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
 [[nodiscard]] AlVal xa_air_rt_s_add_mmio_align(auto sl, auto idx, auto w, auto fs) {
-  if (al_is_int(idx) && (!al_is_f64(idx)) && (al_mod(idx, w) == int64_t{0})) {
+  if ((w >= int64_t{2}) && al_is_int(idx) && (!al_is_f64(idx)) && (al_mod(idx, w) == int64_t{0})) {
     const auto n = al_str(al_nth(int64_t{1}, sl));
     const auto z = xa_air_rt_s_zero();
-    const auto fs1 = xa_air_rt_s_fact_add(fs, al_cat("xa-s-al4-", n), z, int64_t{0});
+    const auto fs1 = xa_air_rt_s_fact_add(fs, al_cat("xa-s-al2-", n), z, int64_t{0});
+    const auto fs2 = al_if((w >= int64_t{4}), [&]() { return xa_air_rt_s_fact_add(fs1, al_cat("xa-s-al4-", n), z, int64_t{0}); }, [&]() { return fs1; });
     if (w == int64_t{8}) {
-      return xa_air_rt_s_fact_add(fs1, al_cat("xa-s-al8-", n), z, int64_t{0});
+      return xa_air_rt_s_fact_add(fs2, al_cat("xa-s-al8-", n), z, int64_t{0});
     } else {
-      return fs1;
+      return fs2;
     }
   } else {
     return fs;
@@ -2815,20 +2840,33 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset.
 [[nodiscard]] AlVal xa_air_rt_s_mmio_aligned_p(auto sl, auto idx, auto w, auto fs) {
-  return al_and(
-    al_is_int(idx),
+  return al_or(
+    (w == int64_t{1}),
     [&]() -> AlVal {
       return al_and(
-        (!al_is_f64(idx)),
+        al_is_int(idx),
         [&]() -> AlVal {
           return al_and(
-            (al_mod(idx, w) == int64_t{0}),
+            (!al_is_f64(idx)),
             [&]() -> AlVal {
-              return xa_air_rt_s_direct_p(
-                fs,
-                al_cat(((w == int64_t{8}) ? "xa-s-al8-" : "xa-s-al4-"), al_str(al_nth(int64_t{1}, sl))),
-                xa_air_rt_s_zero(),
-                int64_t{0}
+              return al_and(
+                (al_mod(idx, w) == int64_t{0}),
+                [&]() -> AlVal {
+                  return xa_air_rt_s_direct_p(
+                    fs,
+                    al_cat([&]() -> AlVal {
+                      if (w == int64_t{8}) {
+                        return "xa-s-al8-";
+                      } else if (w == int64_t{4}) {
+                        return "xa-s-al4-";
+                      } else {
+                        return "xa-s-al2-";
+                      }
+                    }(), al_str(al_nth(int64_t{1}, sl))),
+                    xa_air_rt_s_zero(),
+                    int64_t{0}
+                  );
+                }
               );
             }
           );
@@ -2852,6 +2890,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return al_list(al_nth(int64_t{1}, e), al_nth(int64_t{2}, e), int64_t{4}, int64_t{4});
     } else if (al_eq(op, al_sym("load-u64"))) {
       return al_list(al_nth(int64_t{1}, e), al_nth(int64_t{2}, e), int64_t{8}, int64_t{8});
+    } else if (al_eq(op, al_sym("mmio-load-u8"))) {
+      return al_list(al_nth(int64_t{1}, e), al_nth(int64_t{2}, e), int64_t{1}, int64_t{1});
+    } else if (al_eq(op, al_sym("mmio-load-u16"))) {
+      return al_list(al_nth(int64_t{1}, e), al_nth(int64_t{2}, e), int64_t{2}, int64_t{2});
     } else if (al_eq(op, al_sym("mmio-load-u32"))) {
       return al_list(al_nth(int64_t{1}, e), al_nth(int64_t{2}, e), int64_t{4}, int64_t{4});
     } else if (al_eq(op, al_sym("mmio-load-u64"))) {
@@ -2919,7 +2961,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         fs
       );
       const auto fs2 = [&]() -> AlVal {
-        if (al_eq(op, al_sym("mmio-load-u32"))) {
+        if (al_eq(op, al_sym("mmio-load-u16"))) {
+          return xa_air_rt_s_add_mmio_align(sl, al_nth(int64_t{1}, span), int64_t{2}, fs1);
+        } else if (al_eq(op, al_sym("mmio-load-u32"))) {
           return xa_air_rt_s_add_mmio_align(sl, al_nth(int64_t{1}, span), int64_t{4}, fs1);
         } else if (al_eq(op, al_sym("mmio-load-u64")) ||
           al_eq(op, al_sym("atomic-load-acq-u64")) ||
@@ -3158,7 +3202,17 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 [[nodiscard]] AlVal xa_air_rt_s_mmio_form(auto x, auto env, auto fs, auto write_p) {
   const auto op = al_head(x);
-  const auto w = ((al_eq(op, al_sym("mmio-load-u32")) || al_eq(op, al_sym("mmio-put-u32!"))) ? int64_t{4} : int64_t{8});
+  const auto w = [&]() -> AlVal {
+    if (al_eq(op, al_sym("mmio-load-u8")) || al_eq(op, al_sym("mmio-put-u8!"))) {
+      return int64_t{1};
+    } else if (al_eq(op, al_sym("mmio-load-u16")) || al_eq(op, al_sym("mmio-put-u16!"))) {
+      return int64_t{2};
+    } else if (al_eq(op, al_sym("mmio-load-u32")) || al_eq(op, al_sym("mmio-put-u32!"))) {
+      return int64_t{4};
+    } else {
+      return int64_t{8};
+    }
+  }();
   const auto sl = al_if(al_truthy(write_p), [&]() { return xa_air_rt_s_mut_slice(al_nth(int64_t{1}, x), env); }, [&]() { return xa_air_rt_s_slice(al_nth(int64_t{1}, x), env); });
   const auto mode = xa_air_rt_s_check_mode(al_nth(int64_t{2}, x), sl, w, env, fs);
   const auto idx = xa_air_rt_s_expr(al_nth(int64_t{2}, x), al_sym("i64"), env, fs);
@@ -3178,7 +3232,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return al_list(
         al_sym("zext"),
         al_sym("i64"),
-        al_list(al_sym("load-vol"), al_sym("i32"), al_head(sl), idx)
+        al_list(al_sym("load-vol"), xa_air_rt_s_mem_sym(w), al_head(sl), idx)
       );
     }
   } else {
@@ -3301,9 +3355,27 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         nullptr,
         brk
       );
-    } else if ((al_eq(op, al_sym("mmio-put-u32!")) || al_eq(op, al_sym("mmio-put-u64!"))) &&
+    } else if (al_truthy(xa_air_rt_in_list_p(
+        op,
+        sexp(
+          al_sym("mmio-put-u8!"),
+          al_sym("mmio-put-u16!"),
+          al_sym("mmio-put-u32!"),
+          al_sym("mmio-put-u64!")
+        )
+      )) &&
       (n == int64_t{4})) {
-      const auto w = (al_eq(op, al_sym("mmio-put-u32!")) ? int64_t{4} : int64_t{8});
+      const auto w = [&]() -> AlVal {
+        if (al_eq(op, al_sym("mmio-put-u8!"))) {
+          return int64_t{1};
+        } else if (al_eq(op, al_sym("mmio-put-u16!"))) {
+          return int64_t{2};
+        } else if (al_eq(op, al_sym("mmio-put-u32!"))) {
+          return int64_t{4};
+        } else {
+          return int64_t{8};
+        }
+      }();
       const auto sl = xa_air_rt_s_mut_slice(al_nth(int64_t{1}, x), env);
       return al_list(
         xa_air_rt_s_mmio_form(x, env, fs, true),
@@ -3316,6 +3388,12 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         nullptr,
         brk
       );
+    } else if (al_truthy(xa_air_rt_s_isa_stmt_p(op))) {
+      return al_list(xa_air_rt_s_expand_isa_stmt(x, env, fs), fs, nullptr, brk);
+    } else if (al_eq(op, al_sym("let-mv")) &&
+      (n >= int64_t{4}) &&
+      al_truthy(xa_air_proper_list_p(al_nth(int64_t{1}, x)))) {
+      return xa_air_rt_s_expand_let_mv(x, env, fs, brk);
     } else if (((al_eq(op, al_sym("atomic-store-rel-u64!")) || al_eq(op, al_sym("atomic-xadd-u64!"))) &&
         (n == int64_t{4})) ||
       (al_eq(op, al_sym("atomic-cas-u64!")) && (n == int64_t{5}))) {
@@ -4046,13 +4124,46 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           al_sym("call-leaf"),
           al_sym("quote"),
           al_sym("quasiquote"),
+          al_sym("let-mv"),
+          al_sym("mmio-load-u8"),
+          al_sym("mmio-load-u16"),
           al_sym("mmio-load-u32"),
           al_sym("mmio-load-u64"),
+          al_sym("mmio-put-u8!"),
+          al_sym("mmio-put-u16!"),
           al_sym("mmio-put-u32!"),
           al_sym("mmio-put-u64!"),
           al_sym("fence-acq"),
           al_sym("fence-rel"),
-          al_sym("fence-seq")
+          al_sym("fence-seq"),
+          al_sym("x64-in8"),
+          al_sym("x64-in16"),
+          al_sym("x64-in32"),
+          al_sym("x64-out8!"),
+          al_sym("x64-out16!"),
+          al_sym("x64-out32!"),
+          al_sym("x64-rdmsr"),
+          al_sym("x64-wrmsr!"),
+          al_sym("x64-cpuid"),
+          al_sym("x64-rdtsc"),
+          al_sym("x64-rdrand"),
+          al_sym("x64-rdseed"),
+          al_sym("x64-hlt"),
+          al_sym("a64-mrs"),
+          al_sym("a64-msr!"),
+          al_sym("a64-rndr"),
+          al_sym("a64-rndrrs"),
+          al_sym("a64-hvc0"),
+          al_sym("a64-smc0"),
+          al_sym("a64-wfi"),
+          al_sym("a64-dc-cvac"),
+          al_sym("a64-dc-civac"),
+          al_sym("a64-dc-ivac"),
+          al_sym("a64-ic-ivau"),
+          al_sym("a64-dsb-sy"),
+          al_sym("a64-dsb-ish"),
+          al_sym("a64-dsb-ishst"),
+          al_sym("a64-isb")
         )
       ))) {
         return nullptr;
@@ -4721,19 +4832,89 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Identifies the Typed Alien-S operations that introduce hardware I/O or atomic synchronization.
+/// Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
 [[nodiscard]] AlVal xa_air_rt_s_io_op_p(auto op) {
-  return (al_eq(op, al_sym("fence-acq")) ||
-    al_eq(op, al_sym("fence-rel")) ||
-    al_eq(op, al_sym("fence-seq")) ||
-    al_eq(op, al_sym("mmio-load-u32")) ||
-    al_eq(op, al_sym("mmio-load-u64")) ||
-    al_eq(op, al_sym("mmio-put-u32!")) ||
-    al_eq(op, al_sym("mmio-put-u64!")) ||
-    al_eq(op, al_sym("atomic-load-acq-u64")) ||
-    al_eq(op, al_sym("atomic-store-rel-u64!")) ||
-    al_eq(op, al_sym("atomic-cas-u64!")) ||
-    al_eq(op, al_sym("atomic-xadd-u64!")));
+  return al_or(
+    al_eq(op, al_sym("fence-acq")),
+    [&]() -> AlVal {
+      return al_or(
+        al_eq(op, al_sym("fence-rel")),
+        [&]() -> AlVal {
+          return al_or(
+            al_eq(op, al_sym("fence-seq")),
+            [&]() -> AlVal {
+              return al_or(
+                al_eq(op, al_sym("mmio-load-u8")),
+                [&]() -> AlVal {
+                  return al_or(
+                    al_eq(op, al_sym("mmio-load-u16")),
+                    [&]() -> AlVal {
+                      return al_or(
+                        al_eq(op, al_sym("mmio-load-u32")),
+                        [&]() -> AlVal {
+                          return al_or(
+                            al_eq(op, al_sym("mmio-load-u64")),
+                            [&]() -> AlVal {
+                              return al_or(
+                                al_eq(op, al_sym("mmio-put-u8!")),
+                                [&]() -> AlVal {
+                                  return al_or(
+                                    al_eq(op, al_sym("mmio-put-u16!")),
+                                    [&]() -> AlVal {
+                                      return al_or(
+                                        al_eq(op, al_sym("mmio-put-u32!")),
+                                        [&]() -> AlVal {
+                                          return al_or(
+                                            al_eq(op, al_sym("mmio-put-u64!")),
+                                            [&]() -> AlVal {
+                                              return al_or(
+                                                al_eq(op, al_sym("atomic-load-acq-u64")),
+                                                [&]() -> AlVal {
+                                                  return al_or(
+                                                    al_eq(op, al_sym("atomic-store-rel-u64!")),
+                                                    [&]() -> AlVal {
+                                                      return al_or(
+                                                        al_eq(op, al_sym("atomic-cas-u64!")),
+                                                        [&]() -> AlVal {
+                                                          return al_or(
+                                                            al_eq(op, al_sym("atomic-xadd-u64!")),
+                                                            [&]() -> AlVal {
+                                                              return al_or(
+                                                                xa_air_rt_s_isa_expr_p(op),
+                                                                [&]() -> AlVal {
+                                                                  return al_or(xa_air_rt_s_isa_stmt_p(op), [&]() -> AlVal { return xa_air_rt_s_isa_mv_p(op); });
+                                                                }
+                                                              );
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Pushes let initializers, not bindings themselves: a variable name is not an operator.
@@ -4767,6 +4948,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           callees,
           sync
         );
+      } else if (al_eq(op, al_sym("let-mv")) && al_is_pair(args) && al_is_pair(al_tail(args))) {
+        return xa_air_rt_s_collect_deps(xa_append_fast(al_tail(args), rest), callees, sync);
       } else if (al_eq(op, al_sym("call-leaf")) && al_is_pair(args) && al_is_sym(al_head(args))) {
         const auto nm = al_str(al_head(args));
         const auto cs = al_if(al_truthy(xa_air_rt_in_list_p(nm, callees)), [&]() { return callees; }, [&]() { return al_cons(nm, callees); });
@@ -5231,5 +5414,277 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       xa_air_rt_s_hoist_while(fast, assigned, depth)
     );
   }
+}
+
+/// True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
+[[nodiscard]] AlVal xa_air_rt_s_isa_expr_p(auto op) {
+  return xa_air_rt_in_list_p(
+    op,
+    sexp(
+      al_sym("x64-in8"),
+      al_sym("x64-in16"),
+      al_sym("x64-in32"),
+      al_sym("x64-rdmsr"),
+      al_sym("x64-rdtsc"),
+      al_sym("a64-mrs")
+    )
+  );
+}
+
+/// True when `op` is a void Typed Alien-S ISA statement intrinsic.
+[[nodiscard]] AlVal xa_air_rt_s_isa_stmt_p(auto op) {
+  return xa_air_rt_in_list_p(
+    op,
+    sexp(
+      al_sym("x64-out8!"),
+      al_sym("x64-out16!"),
+      al_sym("x64-out32!"),
+      al_sym("x64-wrmsr!"),
+      al_sym("x64-hlt"),
+      al_sym("a64-msr!"),
+      al_sym("a64-wfi"),
+      al_sym("a64-dc-cvac"),
+      al_sym("a64-dc-civac"),
+      al_sym("a64-dc-ivac"),
+      al_sym("a64-ic-ivau"),
+      al_sym("a64-dsb-sy"),
+      al_sym("a64-dsb-ish"),
+      al_sym("a64-dsb-ishst"),
+      al_sym("a64-isb")
+    )
+  );
+}
+
+/// True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
+[[nodiscard]] AlVal xa_air_rt_s_isa_mv_p(auto op) {
+  return xa_air_rt_in_list_p(
+    op,
+    sexp(
+      al_sym("x64-cpuid"),
+      al_sym("x64-rdrand"),
+      al_sym("x64-rdseed"),
+      al_sym("a64-rndr"),
+      al_sym("a64-rndrrs"),
+      al_sym("a64-hvc0"),
+      al_sym("a64-smc0")
+    )
+  );
+}
+
+/// Validates an allowlisted AArch64 system register symbol for read (`"r"`) or write (`"w"`) access.
+// local
+[[nodiscard]] AlVal xa_air_rt_s_chk_sysreg(auto sym, auto dir) {
+  const auto ok_sym = [&]() -> AlVal {
+    if (al_is_sym(sym) && (!al_is_null(sym))) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str("Alien-S: a64-mrs/a64-msr! expects a system register symbol"));
+    }
+  }();
+  const auto nm = al_str(sym);
+  const auto info = xa_air_a64_sysreg_info(nm);
+  if (al_is_null(info)) {
+    throw std::runtime_error(al_str(al_cat("Alien-S: disallowed or unknown AArch64 sysreg ", nm)));
+  } else if (al_equal(dir, "r") && al_equal(al_nth(int64_t{1}, info), "wo")) {
+    throw std::runtime_error(al_str(al_cat("Alien-S: cannot read write-only AArch64 sysreg ", nm)));
+  } else if (al_equal(dir, "w") && al_equal(al_nth(int64_t{1}, info), "ro")) {
+    throw std::runtime_error(al_str(al_cat("Alien-S: cannot write read-only AArch64 sysreg ", nm)));
+  } else {
+    return nm;
+  }
+}
+
+/// Expands a list of `i64` ISA arguments left-to-right.
+// local
+[[nodiscard]] AlVal xa_air_rt_s_isa_args(auto xs, auto env, auto fs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_rt_s_isa_args(
+      al_tail(xs),
+      env,
+      fs,
+      al_cons(xa_air_rt_s_expr(al_head(xs), al_sym("i64"), env, fs), acc)
+    );
+  }
+}
+
+/// Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
+[[nodiscard]] AlVal xa_air_rt_s_expand_isa_expr(auto x, auto env, auto fs) {
+  const auto op = al_head(x);
+  const auto n = xa_list_len(x);
+  if (al_eq(op, al_sym("a64-mrs")) && (n == int64_t{2})) {
+    return al_list(al_sym("isa"), "a64-mrs", xa_air_rt_s_chk_sysreg(al_nth(int64_t{1}, x), "r"));
+  } else if (al_eq(op, al_sym("x64-rdtsc")) && (n == int64_t{1})) {
+    return al_list(al_sym("isa"), "x64-rdtsc");
+  } else if (al_truthy(xa_air_rt_in_list_p(
+      op,
+      sexp(al_sym("x64-in8"), al_sym("x64-in16"), al_sym("x64-in32"), al_sym("x64-rdmsr"))
+    )) &&
+    (n == int64_t{2})) {
+    return al_list(
+      al_sym("isa"),
+      al_str(op),
+      xa_air_rt_s_expr(al_nth(int64_t{1}, x), al_sym("i64"), env, fs)
+    );
+  } else {
+    throw std::runtime_error(al_str(al_cat("Alien-S: wrong operand count for ISA intrinsic ", al_str(op))));
+  }
+}
+
+/// Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
+[[nodiscard]] AlVal xa_air_rt_s_expand_isa_stmt(auto x, auto env, auto fs) {
+  const auto op = al_head(x);
+  const auto n = xa_list_len(x);
+  if (al_eq(op, al_sym("a64-msr!")) && (n == int64_t{3})) {
+    return al_list(
+      al_sym("isa-void"),
+      "a64-msr",
+      xa_air_rt_s_chk_sysreg(al_nth(int64_t{1}, x), "w"),
+      xa_air_rt_s_expr(al_nth(int64_t{2}, x), al_sym("i64"), env, fs)
+    );
+  } else if (al_truthy(xa_air_rt_in_list_p(
+      op,
+      sexp(
+        al_sym("x64-hlt"),
+        al_sym("a64-wfi"),
+        al_sym("a64-dsb-sy"),
+        al_sym("a64-dsb-ish"),
+        al_sym("a64-dsb-ishst"),
+        al_sym("a64-isb")
+      )
+    )) &&
+    (n == int64_t{1})) {
+    return al_list(al_sym("isa-void"), al_str(op));
+  } else if (al_truthy(xa_air_rt_in_list_p(
+      op,
+      sexp(
+        al_sym("a64-dc-cvac"),
+        al_sym("a64-dc-civac"),
+        al_sym("a64-dc-ivac"),
+        al_sym("a64-ic-ivau")
+      )
+    )) &&
+    (n == int64_t{2})) {
+    return al_list(
+      al_sym("isa-void"),
+      al_str(op),
+      xa_air_rt_s_expr(al_nth(int64_t{1}, x), al_sym("i64"), env, fs)
+    );
+  } else if (al_truthy(xa_air_rt_in_list_p(
+      op,
+      sexp(
+        al_sym("x64-out8!"),
+        al_sym("x64-out16!"),
+        al_sym("x64-out32!"),
+        al_sym("x64-wrmsr!")
+      )
+    )) &&
+    (n == int64_t{3})) {
+    const auto kind = [&]() -> AlVal {
+      if (al_eq(op, al_sym("x64-out8!"))) {
+        return "x64-out8";
+      } else if (al_eq(op, al_sym("x64-out16!"))) {
+        return "x64-out16";
+      } else if (al_eq(op, al_sym("x64-out32!"))) {
+        return "x64-out32";
+      } else {
+        return "x64-wrmsr";
+      }
+    }();
+    return al_list(
+      al_sym("isa-void"),
+      kind,
+      xa_air_rt_s_expr(al_nth(int64_t{1}, x), al_sym("i64"), env, fs),
+      xa_air_rt_s_expr(al_nth(int64_t{2}, x), al_sym("i64"), env, fs)
+    );
+  } else {
+    throw std::runtime_error(al_str(al_cat("Alien-S: wrong operand count for ISA statement ", al_str(op))));
+  }
+}
+
+/// Validates `(let-mv ((name i64) ...) ...)` binding slots, returning `(bindings body-env facts names)`.
+// local
+[[nodiscard]] AlVal xa_air_rt_s_mv_binds(auto bs, auto env, auto fs, auto seen, auto acc, auto names) {
+  if (al_is_null(bs)) {
+    return al_list(al_reverse(acc), env, fs, names);
+  } else {
+    const auto b = al_head(bs);
+    [[maybe_unused]] const auto _ok = [&]() -> AlVal {
+      if (al_truthy(xa_air_rt_s_form_p(b, int64_t{2})) &&
+        al_eq(al_nth(int64_t{1}, b), al_sym("i64"))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str("Alien-S: let-mv binding must be (name i64)"));
+      }
+    }();
+    const auto nm = xa_air_rt_s_name(al_head(b));
+    [[maybe_unused]] const auto _dup = [&]() -> AlVal {
+      if (al_is_null(xa_sb_get(nm, seen))) {
+        return true;
+      } else {
+        throw std::runtime_error(al_str(al_cat("Alien-S: duplicate let-mv binding ", nm)));
+      }
+    }();
+    return xa_air_rt_s_mv_binds(
+      al_tail(bs),
+      xa_sb_put(nm, al_sym("i64"), env),
+      xa_air_rt_s_elim(fs, nm),
+      xa_sb_put(nm, true, seen),
+      al_cons(al_list(al_head(b), al_sym("i64")), acc),
+      al_cons(nm, names)
+    );
+  }
+}
+
+/// Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
+[[nodiscard]] AlVal xa_air_rt_s_expand_let_mv(auto x, auto env, auto fs, auto brk) {
+  const auto bs_raw = al_nth(int64_t{1}, x);
+  const auto mve = al_nth(int64_t{2}, x);
+  const auto body = al_tail(al_tail(al_tail(x)));
+  [[maybe_unused]] const auto _ok = [&]() -> AlVal {
+    if (al_is_pair(mve) &&
+      al_truthy(xa_air_proper_list_p(mve)) &&
+      al_truthy(xa_air_rt_s_isa_mv_p(al_head(mve)))) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str("Alien-S: let-mv expects a multi-value ISA intrinsic"));
+    }
+  }();
+  const auto kind = al_str(al_head(mve));
+  const auto info = xa_air_isa_info(kind);
+  const auto nargs = al_nth(int64_t{1}, info);
+  const auto ndsts = al_nth(int64_t{2}, info);
+  [[maybe_unused]] const auto _aok = [&]() -> AlVal {
+    if (xa_list_len(al_tail(mve)) == nargs) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str(al_cat("Alien-S: wrong operand count for ", kind)));
+    }
+  }();
+  [[maybe_unused]] const auto _dok = [&]() -> AlVal {
+    if (xa_list_len(bs_raw) == ndsts) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str(al_cat("Alien-S: wrong let-mv binding count for ", kind)));
+    }
+  }();
+  const auto eargs = xa_air_rt_s_isa_args(al_tail(mve), env, fs, nullptr);
+  const auto b = xa_air_rt_s_mv_binds(bs_raw, env, fs, AlMap{}, nullptr, nullptr);
+  const auto r = xa_air_rt_s_stmts(
+    body,
+    al_nth(int64_t{1}, b),
+    al_nth(int64_t{2}, b),
+    brk,
+    nullptr,
+    nullptr
+  );
+  const auto names = al_nth(int64_t{3}, b);
+  return al_list(
+    al_cons(al_sym("let-mv"), al_cons(al_nth(int64_t{0}, b), al_cons(al_cons(al_sym("isa"), al_cons(kind, eargs)), al_nth(int64_t{0}, r)))),
+    xa_air_rt_s_elim_all(al_nth(int64_t{1}, r), names),
+    al_nth(int64_t{2}, r),
+    xa_air_rt_s_brk_elim(al_nth(int64_t{3}, r), brk, names, nullptr)
+  );
 }
 

@@ -3906,10 +3906,10 @@ fun xaBeA64PeepBlUse(lbl: Any?, blUse: Any?, trapLive: Any?, callUseM: Any?): An
 fun xaBeA64PeepLiveUd(ins: Any?, blUse: Any?, trapLive: Any?, callUseM: Any?): Any? {
     val op = ins.first
     when (op) {
-        "lbl", "b", "b-far", "bcond", "bcond-far", "ret", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "nop", "align8", "align16", "align32", "brk", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "cnt-8b", "addv-8b", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-addp-d", "v-faddp-d", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-dup-elt" -> {
+        "lbl", "b", "b-far", "bcond", "bcond-far", "ret", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "nop", "align8", "align16", "align32", "brk", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "cnt-8b", "addv-8b", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-addp-d", "v-faddp-d", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-rev32", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-dup-elt" -> {
             return 0L
         }
-        "movz", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s" -> {
+        "movz", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "mrs-cntvct", "mrs-tpidr", "mrs-ctr-el0", "mrs-sysreg", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s" -> {
             return xaBeA64PeepGbit(cadr(ins)) shl 29L
         }
         "movk" -> {
@@ -3930,7 +3930,7 @@ fun xaBeA64PeepLiveUd(ins: Any?, blUse: Any?, trapLive: Any?, callUseM: Any?): A
         "madd", "msub" -> {
             return (xaBeA64PeepGbit(nth(2L, ins)) or (xaBeA64PeepGbit(nth(3L, ins)) or xaBeA64PeepGbit(nth(4L, ins)))) or (xaBeA64PeepGbit(cadr(ins)) shl 29L)
         }
-        "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "ccmp-i", "tst-bm", "tst-bm0", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "dc-cvau", "ic-ivau", "msr-tpidr", "br" -> {
+        "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "ccmp-i", "tst-bm", "tst-bm0", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "msr-tpidr", "msr-sysreg", "br" -> {
             return xaBeA64PeepGbit(cadr(ins))
         }
         "cmp-r", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "stlr-x", "stlr-w", "stlr-h", "stlr-b" -> {

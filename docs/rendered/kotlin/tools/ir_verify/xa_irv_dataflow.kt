@@ -1223,6 +1223,24 @@ fun xavInstRwMasks(ins: Any?): Any? {
         104L -> {
             return listOf(2L, 5L, 0L, 0L)
         }
+        227L, 228L, 229L -> {
+            return listOf(4L, 1L, 0L, 0L)
+        }
+        230L, 231L, 232L -> {
+            return listOf(5L, 0L, 0L, 0L)
+        }
+        233L -> {
+            return listOf(2L, 5L, 0L, 0L)
+        }
+        234L -> {
+            return listOf(7L, 0L, 0L, 0L)
+        }
+        235L, 236L -> {
+            return listOf(0L, xavBitm(xavI1(ins)), 0L, 0L)
+        }
+        237L -> {
+            return listOf(0L, 0L, 0L, 0L)
+        }
         108L, 109L, 123L, 124L, 129L, 130L, 131L, 212L, 213L -> {
             return listOf(0L, 0L, xavBitm(xavI2(ins)) or xavBitm(xavI3(ins)), xavBitm(xavI1(ins)))
         }
@@ -1658,11 +1676,11 @@ fun xavRtNonfxRetP(tgt: Any?): Any? {
 fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, rsp: Long, framed: Boolean, nslots: Long, vk: Long, rslots: XaiRslotsMap, r10Alloc: Boolean, nfx: Long, codeLbls: XaiStrSet, fpm: XaiFpMap): Any? {
     val op = ins.first
     when (op) {
-        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 183L -> {
+        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 183L, 235L, 236L -> {
             val d = xavI1(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
-        53L -> {
+        53L, 227L, 228L, 229L -> {
             return Triple(xavVkSet(vk, 0L, 2L), rslots, xavNfxClr(nfx, 0L))
         }
         35L, 36L -> {
@@ -1720,7 +1738,7 @@ fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, 
         52L -> {
             return Triple(xavVkSet(vk, 2L, 2L), rslots, xavNfxClr(nfx, 2L))
         }
-        65L, 66L, 68L -> {
+        65L, 66L, 68L, 233L -> {
             return Triple(xavVkSet(xavVkSet(vk, 0L, 2L), 2L, 2L), rslots, xavNfxClr(xavNfxClr(nfx, 0L), 2L))
         }
         77L -> {
@@ -2276,7 +2294,7 @@ fun xavGprWriteSuperset(ins: List<Any?>): Long {
         19L -> {
             return xavBitm(xavI1(ins)) or 16L
         }
-        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 60L, 71L, 75L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 136L, 142L, 144L, 150L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
+        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 60L, 71L, 75L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 136L, 142L, 144L, 150L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 230L, 231L, 232L, 234L, 237L -> {
             return 0L
         }
         else -> {

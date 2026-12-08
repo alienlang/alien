@@ -1251,6 +1251,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{60}:
         case int64_t{103}:
         case int64_t{104}:
+        case int64_t{227}:
+        case int64_t{228}:
+        case int64_t{229}:
+        case int64_t{230}:
+        case int64_t{231}:
+        case int64_t{232}:
+        case int64_t{233}:
+        case int64_t{234}:
+        case int64_t{235}:
+        case int64_t{236}:
+        case int64_t{237}:
         {
           return al_cons(nullptr, nullptr);
         }

@@ -1893,6 +1893,19 @@ func xaAirRaBridgeInst(_ ins: Any?, _ vmap: Any?, _ vrepM: Any?, _ target: Any?)
         opstr == "h.fx.div" ||
         opstr == "h.fx.mod")
     let sysP = opstr == "l.sys"
+    let isaP = opstr == "l.isa"
+    let isaKind = ({
+        if isaP != nil {
+            let ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+            if (ka != nil && stringp(ka.1)) {
+                return ka.1
+            } else {
+                return ""
+            }
+        } else {
+            return ""
+        }
+    }())
     let clobbers = ({
         if extCallP != nil {
             return append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target))
@@ -1900,6 +1913,14 @@ func xaAirRaBridgeInst(_ ins: Any?, _ vmap: Any?, _ vrepM: Any?, _ target: Any?)
             return xaAirRaTgtAllCaller(target)
         } else if inNursP != nil {
             return ["r10", "flags"]
+        } else if (x64P != nil && isaP != nil) {
+            return ["rax", "rcx", "rdx", "flags"]
+        } else if (isaP != nil && (isaKind == "a64-hvc0" || isaKind == "a64-smc0")) {
+            return ("flags", xaAirRaTgtAllCaller(target))
+        } else if (isaP != nil && (isaKind == "a64-rndr" || isaKind == "a64-rndrrs")) {
+            return ("flags", xaAirRaTgtScratch(target))
+        } else if isaP != nil {
+            return xaAirRaTgtScratch(target)
         } else if (x64P != nil && sysP != nil) {
             return ["rax", "rcx", "r11"]
         } else if sysP != nil {

@@ -4058,6 +4058,9 @@ private fun xaBeX64MirInstOp(ins: Any?, opstr: Any?, c0: Any?, vmap: Any?, vrepM
                     (allocP != null || wbP != null || memsetP != null) -> {
                         allCallerClobs
                     }
+                    (c2 == 105L && opstr == "l.isa") -> {
+                        listOf("rax", "rcx", "rdx", "flags")
+                    }
                     (c2 == 99L && opstr == "l.cpu.has" && !(xaBeX64CpuHasFlagP(rawArgs) != null)) -> {
                         listOf("rax", "rcx", "rdx")
                     }

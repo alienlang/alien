@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 110 fns, 17 structs | 70 effectful]
+% [Alien pure view (erlang) | 109 fns, 17 structs | 70 effectful]
 % effects: spawn=4
 -module(acr_http_pool).
 -export([http_pool_default_opts/0, http_pool_new/1, http_pool_request_opts/10, http_pool_dial/4, http_pool_dial_error/4, http_pool_request_pinned/9, http_pool_request/8, http_pool_stats/1, http_pool_close/1, http_pool_req_opts_default/1, http_pool_request_pinned_ex/9]).
@@ -1580,66 +1580,36 @@ pool_coord_loop(St) ->
             end
     end.
 
-%% Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
+%% Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
 % local
-% -spec flatten_resp_headers(acr_http_parse:httpheaders(), list(string()), #{string() => string()}) -> #{string() => string()}.
-flatten_resp_headers(Hdrs, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec ex_headers_to_map(list({string(), string()}), #{string() => string()}) -> #{string() => string()}.
+ex_headers_to_map(Hl, Acc) ->
+    case (Hl =:= nil orelse Hl =:= []) of
         true -> Acc;
         false ->
-            K = al_car(Ks),
-            V = maps:get(K, Hdrs, nil),
-            Sv = case is_list(V) of
-                true -> V;
-                false -> case (is_list(V) andalso V =/= []) of
-                    true -> string_join(V, ", ");
-                    false -> ""
-                end
-            end,
-            flatten_resp_headers(Hdrs, al_cdr(Ks), al_put(Acc, K, Sv))
+            K = acr_http_parse:http_ascii_lower(al_car(al_car(Hl))),
+            V = al_cdr(al_car(Hl)),
+            ex_headers_to_map(
+                al_cdr(Hl),
+                al_put(Acc, K, case maps:is_key(K, Acc) of
+                    true -> (maps:get(K, Acc, nil) ++ ", " ++ V);
+                    false -> V
+                end)
+            )
     end.
 
-%% Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
+%% Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 % local
-% -spec resp_map_to_struct(acr_http_client:httpclientresp(), boolean(), boolean()) -> httppoolresp().
-resp_map_to_struct(M, Reused, Resumed) ->
-    Status = maps:get(':status', M, nil),
-    Hdrs0 = maps:get(':headers', M, nil),
-    Hdrs = flatten_resp_headers(Hdrs0, maps:keys(Hdrs0), #{}),
-    Body = maps:get(':body', M, nil),
-    make_httppoolresp(Status, Hdrs, Body, Reused, Resumed, "http/1.1").
-
-%% True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
-% local
-% -spec tls_resp_keep_alive_p(acr_http_client:httpclientresp(), string(), string()) -> boolean().
-tls_resp_keep_alive_p(M, RestBuf, Method) ->
-    Status = maps:get(':status', M, nil),
-    Ver = maps:get(':version', M, nil),
-    Hdrs = maps:get(':headers', M, nil),
-    HasCl = maps:is_key("content-length", Hdrs),
-    HasTe = maps:is_key("transfer-encoding", Hdrs),
-    NoBody = ((Status =:= 101) orelse
-        (Status =:= 204) orelse
-        (Status =:= 304) orelse
-        (Method =:= "HEAD") orelse
-        (Method =:= "CONNECT")),
-    case (not al_truthy(NoBody)) of
-        true ->
-            case (al_truthy(HasCl) orelse al_truthy(HasTe)) of
-                true ->
-                    case (al_len(RestBuf) =:= 0) of
-                        true ->
-                            case (not (al_truthy(HasTe) andalso (Ver =:= "HTTP/1.0"))) of
-                                true ->
-                                    acr_http_parse:http_should_keep_alive_p(Ver, Hdrs);
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
+% -spec resp_ex_to_struct(acr_http_client:httprespex(), boolean(), boolean()) -> httppoolresp().
+resp_ex_to_struct(Rp, Reused, Resumed) ->
+    make_httppoolresp(
+        acr_http_client:httprespex_status(Rp),
+        ex_headers_to_map(acr_http_client:httprespex_header_list(Rp), #{}),
+        acr_http_client:httprespex_body(Rp),
+        Reused,
+        Resumed,
+        "http/1.1"
+    ).
 
 %% Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
 % local
@@ -1788,53 +1758,35 @@ open_h1(Coord, Origin, Holder, Tok, Host, Port, Topts, Dl) ->
     end.
 
 %% Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-%% Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+%% Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 % local
 % !caps: !io
 % -spec exchange_http(integer(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), boolean()) -> {httppoolresp() | nil, boolean(), boolean()}.
 exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, Reused) ->
-    WMs = ms_left(DeadlineNs),
-    case (WMs =< 0) of
+    case (ms_left(DeadlineNs) =< 0) of
         true -> al_vec([nil, nil, nil]);
         false ->
             Wire = acr_http_client:format_http_request_wire(Host, Port, Method, Path, Headers, Body, true),
-            Nw = acr_net:acr_tcp_write_opt(Fd, Wire, WMs),
-            case ((Nw =:= nil orelse Nw =:= []) orelse (not (Nw =:= al_len(Wire)))) of
-                true -> al_vec([nil, nil, case al_truthy(Reused) of true -> (ms_left(DeadlineNs) > 5); false -> nil end]);
+            R = exchange_ex(acr_http_parse:dlfd(Fd), Wire, Method, DeadlineNs, 65536, Cap),
+            Rp = acr_http_client:httpreadex_resp(R),
+            Tg = acr_http_client:httpreadex_tag(R),
+            case (not (Rp =:= nil orelse Rp =:= [])) of
+                true -> al_vec([resp_ex_to_struct(Rp, Reused, nil), acr_http_client:httprespex_keep_alive(Rp), nil]);
                 false ->
-                    RMs = ms_left(DeadlineNs),
-                    case (RMs =< 0) of
-                        true -> al_vec([nil, nil, nil]);
-                        false ->
-                            First = acr_net:acr_tcp_read_opt(Fd, 4096, RMs),
-                            case ((not (First =:= nil orelse First =:= [])) andalso (al_len(First) =:= 0)) of
-                                true -> al_vec([nil, nil, Reused]);
-                                false -> case (First =:= nil orelse First =:= []) of
-                                    true -> al_vec([nil, nil, case al_truthy(Reused) of true -> (ms_left(DeadlineNs) > 5); false -> nil end]);
-                                    false -> Rem2 = ms_left(DeadlineNs),
-                                    Res = acr_http_client:read_http_response_cap(
-                                        Fd,
-                                        First,
-                                        Method,
-                                        case (Rem2 > 0) of
-                                            true -> Rem2;
-                                            false -> 1
-                                        end,
-                                        16,
-                                        Cap
-                                    ),
-                                    Rm = al_car(Res),
-                                    case (Rm =:= nil orelse Rm =:= []) of
-                                        true -> al_vec([nil, nil, nil]);
-                                        false -> al_vec([resp_map_to_struct(Rm, Reused, nil), al_cdr(Res), nil])
-                                    end
-                                end
-                            end
-                    end
+                    al_vec([
+                        nil,
+                        nil,
+                        case al_truthy(Reused) of
+                            true ->
+                                ((Tg =:= closed) orelse ((Tg =:= reset0) andalso (ms_left(DeadlineNs) > 5)));
+                            false -> nil
+                        end
+                    ])
             end
     end.
 
 %% Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+%% Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 % local
 % !caps: !io
 % -spec exchange_https(acr_tls:tlsconnection(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), boolean(), boolean()) -> {httppoolresp() | nil, boolean(), acr_tls:tlsconnection(), string(), boolean()}.
@@ -1843,63 +1795,35 @@ exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, R
         true -> al_vec([nil, nil, Conn, "", nil]);
         false ->
             Wire = acr_http_client:format_http_request_wire(Host, Port, Method, Path, Headers, Body, true),
-            C2 = acr_tls:acr_tls_write(Conn, Wire),
-            case (C2 =:= nil orelse C2 =:= []) of
+            R = exchange_ex(acr_http_parse:dltls(Conn), Wire, Method, DeadlineNs, 65536, Cap),
+            Rp = acr_http_client:httpreadex_resp(R),
+            Tg = acr_http_client:httpreadex_tag(R),
+            C3 = case acr_http_client:httpreadex_src(R) of
+                _ -> c;
+                _ -> Conn
+            end,
+            Tkt = acr_tls:acr_tls_take_ticket(C3),
+            case (not (Rp =:= nil orelse Rp =:= [])) of
                 true ->
+                    al_vec([
+                        resp_ex_to_struct(Rp, Reused, Resumed),
+                        acr_http_client:httprespex_keep_alive(Rp),
+                        C3,
+                        Tkt,
+                        nil
+                    ]);
+                false ->
                     al_vec([
                         nil,
                         nil,
-                        Conn,
-                        "",
-                        case al_truthy(Reused) of true -> (ms_left(DeadlineNs) > 5); false -> nil end
-                    ]);
-                false ->
-                    RMs = ms_left(DeadlineNs),
-                    case (RMs =< 0) of
-                        true -> al_vec([nil, nil, C2, "", nil]);
-                        false ->
-                            Rd = acr_tls:acr_tls_read(C2, RMs),
-                            case (Rd =:= nil orelse Rd =:= []) of
-                                true -> al_vec([
-                                    nil,
-                                    nil,
-                                    C2,
-                                    "",
-                                    case al_truthy(Reused) of true -> (ms_left(DeadlineNs) > 5); false -> nil end
-                                ]);
-                                false -> case ((al_cdr(Rd) =:= eof) orelse (is_list(al_cdr(Rd)) andalso (al_len(al_cdr(Rd)) =:= 0))) of
-                                    true -> al_vec([nil, nil, al_car(Rd), acr_tls:acr_tls_take_ticket(al_car(Rd)), Reused]);
-                                    false -> case (not is_list(al_cdr(Rd))) of
-                                        true -> al_vec([nil, nil, al_car(Rd), acr_tls:acr_tls_take_ticket(al_car(Rd)), nil]);
-                                        false -> Rem2 = ms_left(DeadlineNs),
-                                        Rr = acr_http_client:tls_read_http_response_cap(
-                                            al_car(Rd),
-                                            al_cdr(Rd),
-                                            Method,
-                                            case (Rem2 > 0) of
-                                                true -> Rem2;
-                                                false -> 1
-                                            end,
-                                            16,
-                                            Cap
-                                        ),
-                                        C3 = al_at(Rr, 3),
-                                        Rm = al_at(Rr, 1),
-                                        Tkt = acr_tls:acr_tls_take_ticket(C3),
-                                        case ((not (al_at(Rr, 0) =:= ok)) orelse (Rm =:= nil orelse Rm =:= [])) of
-                                            true -> al_vec([nil, nil, C3, Tkt, nil]);
-                                            false ->
-                                                Ka = case al_truthy(tls_resp_keep_alive_p(Rm, al_at(Rr, 2), Method)) of
-                                                    true ->
-                                                        (al_len(acr_tls:acr_tls_read_ahead(C3)) =:= 0);
-                                                    false -> nil
-                                                end,
-                                                al_vec([resp_map_to_struct(Rm, Reused, Resumed), Ka, C3, Tkt, nil])
-                                        end
-                                    end
-                                end
-                            end
-                    end
+                        C3,
+                        Tkt,
+                        case al_truthy(Reused) of
+                            true ->
+                                ((Tg =:= closed) orelse ((Tg =:= reset0) andalso (ms_left(DeadlineNs) > 5)));
+                            false -> nil
+                        end
+                    ])
             end
     end.
 

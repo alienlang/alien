@@ -3872,7 +3872,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(opstr, "l.hl.set") ||
     al_equal(opstr, "l.sym.addr") ||
     al_equal(opstr, "l.alloca") ||
-    al_equal(opstr, "l.icache.flush"));
+    al_equal(opstr, "l.icache.flush") ||
+    al_equal(opstr, "l.isa"));
 }
 
 /// Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
@@ -3980,6 +3981,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.icache.flush arg1 must have type i64");
     }
+  } else if (al_equal(opstr, "l.isa")) {
+    return xa_air_v_check_isa_inst(inst, valtbl, fn_name, blk_name, errs);
   } else {
     return errs;
   }

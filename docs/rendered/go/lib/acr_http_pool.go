@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 110 fns, 17 structs | 70 effectful]
+// [Alien pure view (go) | 109 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 package acr_http_pool
 
@@ -2023,55 +2023,32 @@ func poolCoordLoop(st PoolSt) AlSym {
 	}
 }
 
-// Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
+// Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
 // local
-func flattenRespHeaders(hdrs hp.Httpheaders, ks []string, acc map[string]string) map[string]string {
-	if (ks == nil) {
+func exHeadersToMap(hl []struct{ Head string; Tail string }, acc map[string]string) map[string]string {
+	if (hl == nil) {
 		return acc
 	} else {
-		k := alHead(ks)
-		v := alGet(hdrs, k)
-		sv := func() any {
-			if stringp(v) {
-				return v
-			} else if pairp(v) {
-				return stringJoin(v, ", ")
-			} else {
-				return ""
-			}
-		}()
-		return flattenRespHeaders(hdrs, alTail(ks), alPut(acc, k, sv))
+		k := hp.httpAsciiLower(alHead(alHead(hl)))
+		v := alTail(alHead(hl))
+		return exHeadersToMap(
+			alTail(hl),
+			alPut(acc, k, func() any { if alHas(acc, k) { return alCat(acc[k], ", ", v) }; return v }()),
+		)
 	}
 }
 
-// Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
+// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 // local
-func respMapToStruct(m hc.Httpclientresp, reused bool, resumed bool) HttpPoolResp {
-	status := alGet(m, alSym(":status"))
-	hdrs0 := alGet(m, alSym(":headers"))
-	hdrs := flattenRespHeaders(hdrs0, mapKeys(hdrs0), map[any]any{})
-	body := alGet(m, alSym(":body"))
-	return makeHttppoolresp(status, hdrs, body, reused, resumed, "http/1.1")
-}
-
-// True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
-// local
-func tlsRespKeepAliveP(m hc.Httpclientresp, restBuf string, method string) bool {
-	status := alGet(m, alSym(":status"))
-	ver := alGet(m, alSym(":version"))
-	hdrs := alGet(m, alSym(":headers"))
-	hasCl := alHas(hdrs, "content-length")
-	hasTe := alHas(hdrs, "transfer-encoding")
-	noBody := ((status == 101) ||
-		(status == 204) ||
-		(status == 304) ||
-		alEqual(method, "HEAD") ||
-		alEqual(method, "CONNECT"))
-	return ((!alTruthy(noBody)) &&
-		(alTruthy(hasCl) || alTruthy(hasTe)) &&
-		(alLen(restBuf) == 0) &&
-		(!(alTruthy(hasTe) && alEqual(ver, "HTTP/1.0"))) &&
-		alTruthy(hp.httpShouldKeepAliveP(ver, hdrs)))
+func respExToStruct(rp hc.Httprespex, reused bool, resumed bool) HttpPoolResp {
+	return makeHttppoolresp(
+		hc.httprespexStatus(rp),
+		exHeadersToMap(hc.httprespexHeaderList(rp), map[any]any{}),
+		hc.httprespexBody(rp),
+		reused,
+		resumed,
+		"http/1.1",
+	)
 }
 
 // Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
@@ -2240,51 +2217,36 @@ func openH1(coord AlPid[PoolCmd], origin string, holder AlPid[PoolReply], tok in
 }
 
 // Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-// Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+// Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 // local
 // !caps: !io
 func exchangeHttp(fd int64, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, reused bool) []any {
-	wMs := msLeft(deadlineNs)
-	if (wMs <= 0) {
+	if (msLeft(deadlineNs) <= 0) {
 		return []any{nil, nil, nil}
 	} else {
 		wire := hc.formatHttpRequestWire(host, port, method, path, headers, body, true)
-		nw := net.acrTcpWriteOpt(fd, wire, wMs)
-		if ((nw == nil) || (!(nw == alLen(wire)))) {
-			return []any{nil, nil, alAnd(reused, func() any { return (msLeft(deadlineNs) > 5) })}
+		r := exchangeEx(hp.dlfd(fd), wire, method, deadlineNs, 65536, cap_2)
+		rp := hc.httpreadexResp(r)
+		tg := hc.httpreadexTag(r)
+		if (!(rp == nil)) {
+			return []any{respExToStruct(rp, reused, nil), hc.httprespexKeepAlive(rp), nil}
 		} else {
-			rMs := msLeft(deadlineNs)
-			if (rMs <= 0) {
-				return []any{nil, nil, nil}
-			} else {
-				first := net.acrTcpReadOpt(fd, 4096, rMs)
-				if ((!(first == nil)) && (alLen(first) == 0)) {
-					return []any{nil, nil, reused}
-				} else if (first == nil) {
-					return []any{nil, nil, alAnd(reused, func() any { return (msLeft(deadlineNs) > 5) })}
-				} else {
-					rem2 := msLeft(deadlineNs)
-					res_2 := hc.readHttpResponseCap(
-						fd,
-						first,
-						method,
-						func() any { if (rem2 > 0) { return rem2 }; return 1 }(),
-						16,
-						cap_2,
-					)
-					rm := alHead(res_2)
-					if (rm == nil) {
-						return []any{nil, nil, nil}
-					} else {
-						return []any{respMapToStruct(rm, reused, nil), alTail(res_2), nil}
-					}
-				}
+			return []any{
+				nil,
+				nil,
+				alAnd(
+					reused,
+					func() any {
+						return (alEq(tg, alSym("closed")) || (alEq(tg, alSym("reset0")) && (msLeft(deadlineNs) > 5)))
+					},
+				),
 			}
 		}
 	}
 }
 
 // Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+// Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
 // local
 // !caps: !io
 func exchangeHttps(conn tls.Tlsconnection, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, reused bool, resumed bool) []any {
@@ -2292,46 +2254,31 @@ func exchangeHttps(conn tls.Tlsconnection, host string, port int64, method strin
 		return []any{nil, nil, conn, "", nil}
 	} else {
 		wire := hc.formatHttpRequestWire(host, port, method, path, headers, body, true)
-		c2 := tls.acrTlsWrite(conn, wire)
-		if (c2 == nil) {
-			return []any{nil, nil, conn, "", alAnd(reused, func() any { return (msLeft(deadlineNs) > 5) })}
+		r := exchangeEx(hp.dltls(conn), wire, method, deadlineNs, 65536, cap_2)
+		rp := hc.httpreadexResp(r)
+		tg := hc.httpreadexTag(r)
+		c3 := func() any {
+			_ = hc.httpreadexSrc(r)
+			if false {
+				return c
+			}
+			return conn
+		}()
+		tkt := tls.acrTlsTakeTicket(c3)
+		if (!(rp == nil)) {
+			return []any{respExToStruct(rp, reused, resumed), hc.httprespexKeepAlive(rp), c3, tkt, nil}
 		} else {
-			rMs := msLeft(deadlineNs)
-			if (rMs <= 0) {
-				return []any{nil, nil, c2, "", nil}
-			} else {
-				rd := tls.acrTlsRead(c2, rMs)
-				if (rd == nil) {
-					return []any{nil, nil, c2, "", alAnd(reused, func() any { return (msLeft(deadlineNs) > 5) })}
-				} else if (alEq(alTail(rd), alSym("eof")) || (stringp(alTail(rd)) && (alLen(alTail(rd)) == 0))) {
-					return []any{nil, nil, alHead(rd), tls.acrTlsTakeTicket(alHead(rd)), reused}
-				} else if (!stringp(alTail(rd))) {
-					return []any{nil, nil, alHead(rd), tls.acrTlsTakeTicket(alHead(rd)), nil}
-				} else {
-					rem2 := msLeft(deadlineNs)
-					rr := hc.tlsReadHttpResponseCap(
-						alHead(rd),
-						alTail(rd),
-						method,
-						func() any { if (rem2 > 0) { return rem2 }; return 1 }(),
-						16,
-						cap_2,
-					)
-					c3 := alAt(rr, 3)
-					rm := alAt(rr, 1)
-					tkt := tls.acrTlsTakeTicket(c3)
-					if ((!(alEq(alAt(rr, 0), alSym("ok")))) || (rm == nil)) {
-						return []any{nil, nil, c3, tkt, nil}
-					} else {
-						ka := alAnd(
-							tlsRespKeepAliveP(rm, alAt(rr, 2), method),
-							func() any {
-								return (alLen(tls.acrTlsReadAhead(c3)) == 0)
-							},
-						)
-						return []any{respMapToStruct(rm, reused, resumed), ka, c3, tkt, nil}
-					}
-				}
+			return []any{
+				nil,
+				nil,
+				c3,
+				tkt,
+				alAnd(
+					reused,
+					func() any {
+						return (alEq(tg, alSym("closed")) || (alEq(tg, alSym("reset0")) && (msLeft(deadlineNs) > 5)))
+					},
+				),
 			}
 		}
 	}

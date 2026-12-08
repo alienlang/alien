@@ -1024,6 +1024,18 @@ func xavInstRwMasks(_ ins: Any?) -> Any? {
         return (3, 15, 0, 0)
     case 104:
         return (2, 5, 0, 0)
+    case 227, 228, 229:
+        return (4, 1, 0, 0)
+    case 230, 231, 232:
+        return (5, 0, 0, 0)
+    case 233:
+        return (2, 5, 0, 0)
+    case 234:
+        return (7, 0, 0, 0)
+    case 235, 236:
+        return (0, xavBitm(xavI1(ins)), 0, 0)
+    case 237:
+        return (0, 0, 0, 0)
     case 108, 109, 123, 124, 129, 130, 131, 212, 213:
         return (0, 0, xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)), xavBitm(xavI1(ins)))
     case 110, 125, 161, 162, 215, 216:
@@ -1376,10 +1388,10 @@ func xavRtNonfxRetP(_ tgt: Any?) -> Any? {
 func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: Int64, _ rsp: Int64, _ framed: Bool, _ nslots: Int64, _ vk: Int64, _ rslots: XaiRslotsMap, _ r10Alloc: Bool, _ nfx: Int64, _ codeLbls: XaiStrSet, _ fpm: XaiFpMap) -> Any? {
     let op = ins.0
     switch op {
-    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183:
+    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236:
         let d = xavI1(ins)
         return (xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-    case 53:
+    case 53, 227, 228, 229:
         return (xavVkSet(vk, 0, 2), rslots, xavNfxClr(nfx, 0))
     case 35, 36:
         let dst = xavI1(ins)
@@ -1422,7 +1434,7 @@ func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: I
         return (xavVkSet(vk, dst, k), rslots, nnfx)
     case 52:
         return (xavVkSet(vk, 2, 2), rslots, xavNfxClr(nfx, 2))
-    case 65, 66, 68:
+    case 65, 66, 68, 233:
         return (xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
     case 77:
         let dst = xavI1(ins)
@@ -1889,7 +1901,7 @@ func xavGprWriteSuperset(_ ins: [Any]) -> Int64 {
         return 16
     case 19:
         return xavBitm(xavI1(ins)) | 16
-    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237:
         return 0
     default:
         let (_r, wm, _xr, _xw) = xavAmirRwMasks(ins)

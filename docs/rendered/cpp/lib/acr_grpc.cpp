@@ -1001,12 +1001,13 @@ struct GsConn {
   int64_t progress_at;
   int64_t activity;
   int64_t rx_progress;
+  int64_t buf_bytes;
   std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers;
   std::vector<AlPid<GsWatchMsg>> idle;
 };
 
-[[nodiscard]] inline GsConn make_gsconn(h2::H2transport tr, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GsStream> streams, int64_t last_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, bool got_settings, bool goaway_in, std::vector<std::string> wbuf, int64_t wbytes, GsDisp routes_dispatch, std::unordered_map<std::string, int64_t> routes_paths, GrpcServerOpts opts, std::string peer_cert, int64_t preface_until, int64_t cont_at, int64_t progress_at, int64_t activity, int64_t rx_progress, std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers, std::vector<AlPid<GsWatchMsg>> idle) {
-  return GsConn{std::move(tr), std::move(dec), std::move(enc), std::move(streams), std::move(last_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(got_settings), std::move(goaway_in), std::move(wbuf), std::move(wbytes), std::move(routes_dispatch), std::move(routes_paths), std::move(opts), std::move(peer_cert), std::move(preface_until), std::move(cont_at), std::move(progress_at), std::move(activity), std::move(rx_progress), std::move(watchers), std::move(idle)};
+[[nodiscard]] inline GsConn make_gsconn(h2::H2transport tr, h2::Hpackctx dec, h2::Hpackctx enc, std::unordered_map<int64_t, GsStream> streams, int64_t last_sid, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_recv_win, int64_t conn_unacked, int64_t conn_send_win, int64_t peer_init_win, int64_t peer_max_frame, bool got_settings, bool goaway_in, std::vector<std::string> wbuf, int64_t wbytes, GsDisp routes_dispatch, std::unordered_map<std::string, int64_t> routes_paths, GrpcServerOpts opts, std::string peer_cert, int64_t preface_until, int64_t cont_at, int64_t progress_at, int64_t activity, int64_t rx_progress, int64_t buf_bytes, std::unordered_map<AlPid<GsWatchMsg>, int64_t> watchers, std::vector<AlPid<GsWatchMsg>> idle) {
+  return GsConn{std::move(tr), std::move(dec), std::move(enc), std::move(streams), std::move(last_sid), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_recv_win), std::move(conn_unacked), std::move(conn_send_win), std::move(peer_init_win), std::move(peer_max_frame), std::move(got_settings), std::move(goaway_in), std::move(wbuf), std::move(wbytes), std::move(routes_dispatch), std::move(routes_paths), std::move(opts), std::move(peer_cert), std::move(preface_until), std::move(cont_at), std::move(progress_at), std::move(activity), std::move(rx_progress), std::move(buf_bytes), std::move(watchers), std::move(idle)};
 }
 
 /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1776,7 +1777,7 @@ struct GsMgr;
   return true;
 }
 
-/// Forget stream sid: cancel its handler watcher and release any waiting emit or pull.
+/// Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
 // local
 // effects: (!actors !e)
 [[nodiscard]] GsConn gs_drop(GsConn st, int64_t sid) {
@@ -1786,6 +1787,7 @@ struct GsMgr;
   } else {
     const auto s = al_get(ss, sid);
     const auto w = s.watcher;
+    const auto nbuf = gs::grpc_buf_sub(st.buf_bytes, s.recv_bytes);
     if (al_is_null(w)) {
       (void)(nullptr);
     } else {
@@ -1793,7 +1795,7 @@ struct GsMgr;
     }
     (void)(gs_ack(s.waiter, false));
     (void)(gs_ack_pull(s.in.waiter, gs::grpcrecverr(int64_t{1}, "stream cancelled")));
-    return gsconn_with_streams(st, al_del(ss, sid));
+    return gsconn_with_buf_bytes(gsconn_with_streams(st, al_del(ss, sid)), nbuf);
   }
 }
 
@@ -2161,11 +2163,20 @@ struct GsMgr;
     if (!al_truthy(gs::mq_empty_p(mq))) {
       const auto pr = gs::mq_pop(mq);
       const auto m = al_head(pr);
+      const auto new_held = gs::grpc_in_buffered(in.buf, al_tail(pr));
+      const auto nbuf = al_fx_add(gs::grpc_buf_sub(st.buf_bytes, s.recv_bytes), new_held);
       if (!al_is_null(m)) {
         (void)(gs_ack_pull(w, gs::grpcrecvmsg(m)));
       }
       return gs_credit_stream_in(
-        gs_put(st, sid, gsstream_with_in(s, gsinstate_with_msgs(in, al_tail(pr)))),
+        gs_put(
+          gsconn_with_buf_bytes(st, nbuf),
+          sid,
+          gsstream_with_recv_bytes(
+            gsstream_with_in(s, gsinstate_with_msgs(in, al_tail(pr))),
+            new_held
+          )
+        ),
         sid
       );
     } else if (!al_is_null(err)) {
@@ -2847,20 +2858,18 @@ struct GsMgr;
   return {};
 }
 
-/// Dispatch a stream whose request is complete; only a started handler counts as idle-budget progress,
-/// so malformed or empty requests cannot keep a connection alive.
+/// Dispatch a stream whose request is complete; releases buffered request bytes before running the
+/// handler. Only a started handler counts as idle-budget progress.
 // local
 // effects: (!io !actors !e !try)
 [[nodiscard]] GsConn gs_dispatch(GsConn st, int64_t sid, GsStream s) {
-  if (gs_expired_p(s, net::acr_monotonic_ns())) {
-    return gs_expire(st, sid, s);
+  const auto nbuf = gs::grpc_buf_sub(st.buf_bytes, s.recv_bytes);
+  const auto s0 = gsstream_with_recv_bytes(gsstream_with_chunks(s, nullptr), int64_t{0});
+  const auto st0 = gs_put(gsconn_with_buf_bytes(st, nbuf), sid, s0);
+  if (gs_expired_p(s0, net::acr_monotonic_ns())) {
+    return gs_expire(st0, sid, s0);
   } else {
-    return gs_dispatch_body(
-      st,
-      sid,
-      gsstream_with_chunks(s, nullptr),
-      al_bytes_concat(al_reverse(s.chunks))
-    );
+    return gs_dispatch_body(st0, sid, s0, al_bytes_concat(al_reverse(s.chunks)));
   }
 }
 
@@ -3085,69 +3094,83 @@ struct GsMgr;
 }
 
 /// Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
-/// waking a pull waiter or failing on framing error.
+/// enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
 // local
 // effects: (!actors !e)
 [[nodiscard]] GsConn gs_on_data_stream(GsConn st, int64_t sid, GsStream s, std::string data, int64_t n, bool es, int64_t at_ns) {
   const auto in = s.in;
-  const auto fr = gs::grpc_feed_frames(in.buf, data, st.opts.max_recv, es);
-  const auto ferr = gs::grpcfeedres_err(fr);
-  const auto mq1 = gs::mq_push_list(in.msgs, gs::grpcfeedres_msgs(fr));
   const auto pw = in.waiter;
-  const auto deliver_msg = ((!al_is_null(pw)) && (!al_truthy(gs::mq_empty_p(mq1))));
-  const auto deliver_err = ((!al_truthy(deliver_msg)) && (!al_is_null(pw)) && (!al_is_null(ferr)));
-  const auto deliver_eof = al_and(
-    (!al_truthy(deliver_msg)),
-    [&]() -> AlVal {
-      return al_and(
-        (!al_truthy(deliver_err)),
-        [&]() -> AlVal {
-          return al_and((!al_is_null(pw)), [&]() -> AlVal { return es; });
-        }
+  const auto base_buf = gs::grpc_buf_sub(st.buf_bytes, s.recv_bytes);
+  if (al_is_null(pw) && (al_fx_add(st.buf_bytes, al_len(data)) > gs::grpc_max_conn_buf())) {
+    return gs_reset(st, sid, int64_t{11});
+  } else {
+    const auto fr = gs::grpc_feed_frames(in.buf, data, st.opts.max_recv, es);
+    const auto ferr = gs::grpcfeedres_err(fr);
+    const auto mq1 = gs::mq_push_list(in.msgs, gs::grpcfeedres_msgs(fr));
+    const auto deliver_msg = ((!al_is_null(pw)) && (!al_truthy(gs::mq_empty_p(mq1))));
+    const auto deliver_err = ((!al_truthy(deliver_msg)) && (!al_is_null(pw)) && (!al_is_null(ferr)));
+    const auto deliver_eof = al_and(
+      (!al_truthy(deliver_msg)),
+      [&]() -> AlVal {
+        return al_and(
+          (!al_truthy(deliver_err)),
+          [&]() -> AlVal {
+            return al_and((!al_is_null(pw)), [&]() -> AlVal { return es; });
+          }
+        );
+      }
+    );
+    const auto pop_res = al_if(al_truthy(deliver_msg), [&]() { return gs::mq_pop(mq1); }, [&]() { return al_cons(nullptr, mq1); });
+    const auto pop_m = al_head(pop_res);
+    const auto new_held = gs::grpc_in_buffered(gs::grpcfeedres_buf(fr), al_tail(pop_res));
+    const auto nbuf = al_fx_add(base_buf, new_held);
+    if (nbuf > gs::grpc_max_conn_buf()) {
+      return gs_reset(st, sid, int64_t{11});
+    } else {
+      const auto in1 = make_gsinstate(
+        true,
+        gs::grpcfeedres_buf(fr),
+        al_tail(pop_res),
+        al_if(al_is_null(in.err), [&]() { return ferr; }, [&]() { return in.err; }),
+        al_if((al_truthy(deliver_msg) || al_truthy(deliver_err) || al_truthy(deliver_eof)), [&]() { return nullptr; }, [&]() { return pw; })
       );
-    }
-  );
-  const auto pop_res = al_if(al_truthy(deliver_msg), [&]() { return gs::mq_pop(mq1); }, [&]() { return al_cons(nullptr, mq1); });
-  const auto pop_m = al_head(pop_res);
-  const auto in1 = make_gsinstate(
-    true,
-    gs::grpcfeedres_buf(fr),
-    al_tail(pop_res),
-    al_if(al_is_null(in.err), [&]() { return ferr; }, [&]() { return in.err; }),
-    al_if((al_truthy(deliver_msg) || al_truthy(deliver_err) || al_truthy(deliver_eof)), [&]() { return nullptr; }, [&]() { return pw; })
-  );
-  const auto s1 = gsstream_with_in(
-    gsstream_with_rx_at(
-      gsstream_with_remote_closed(
-        gsstream_with_unacked(
-          gsstream_with_recv_win(s, al_fx_sub(s.recv_win, n)),
-          al_fx_add(s.unacked, n)
+      const auto s1 = gsstream_with_in(
+        gsstream_with_rx_at(
+          gsstream_with_remote_closed(
+            gsstream_with_unacked(
+              gsstream_with_recv_win(gsstream_with_recv_bytes(s, new_held), al_fx_sub(s.recv_win, n)),
+              al_fx_add(s.unacked, n)
+            ),
+            es
+          ),
+          al_if((al_len(data) > int64_t{0}), [&]() { return at_ns; }, [&]() { return s.rx_at; })
         ),
-        es
-      ),
-      al_if((al_len(data) > int64_t{0}), [&]() { return at_ns; }, [&]() { return s.rx_at; })
-    ),
-    in1
-  );
-  const auto st1 = gs_credit_stream_in(gs_put(gs_rx_credit(st, al_len(data)), sid, s1), sid);
-  if (al_truthy(deliver_msg) && (!al_is_null(pw)) && (!al_is_null(pop_m))) {
-    (void)(gs_ack_pull(pw, gs::grpcrecvmsg(pop_m)));
-  } else if (al_truthy(deliver_err) && (!al_is_null(pw)) && (!al_is_null(ferr))) {
-    (void)(gs_ack_pull(pw, gs::grpcrecverr(al_head(ferr), al_tail(ferr))));
-  } else if (al_truthy(deliver_eof) && (!al_is_null(pw))) {
-    (void)(gs_ack_pull(pw, gs::grpcrecveof()));
-  } else {
-    (void)(nullptr);
-  }
-  if (!al_is_null(ferr)) {
-    return gs_on_finish(st1, sid, al_head(ferr), al_tail(ferr), "", false, {});
-  } else {
-    return st1;
+        in1
+      );
+      const auto st1 = gs_credit_stream_in(
+        gs_put(gs_rx_credit(gsconn_with_buf_bytes(st, nbuf), al_len(data)), sid, s1),
+        sid
+      );
+      if (al_truthy(deliver_msg) && (!al_is_null(pw)) && (!al_is_null(pop_m))) {
+        (void)(gs_ack_pull(pw, gs::grpcrecvmsg(pop_m)));
+      } else if (al_truthy(deliver_err) && (!al_is_null(pw)) && (!al_is_null(ferr))) {
+        (void)(gs_ack_pull(pw, gs::grpcrecverr(al_head(ferr), al_tail(ferr))));
+      } else if (al_truthy(deliver_eof) && (!al_is_null(pw))) {
+        (void)(gs_ack_pull(pw, gs::grpcrecveof()));
+      } else {
+        (void)(nullptr);
+      }
+      if (!al_is_null(ferr)) {
+        return gs_on_finish(st1, sid, al_head(ferr), al_tail(ferr), "", false, {});
+      } else {
+        return st1;
+      }
+    }
   }
 }
 
-/// Handle DATA: enforce connection and stream receive windows, the request size bound and stream
-/// state, buffer the body (or decode incrementally for streaming input), and dispatch on END_STREAM.
+/// Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
+/// buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
 // local
 // effects: (!io !actors !e !try)
 [[nodiscard]] std::optional<GsConn> gs_on_data(GsConn st, h2::H2frame frame, int64_t at_ns) {
@@ -3183,7 +3206,9 @@ struct GsMgr;
     } else {
       const auto s = al_get(ss, sid);
       const auto data = gc::strip_data(flags, payload);
-      const auto total = al_fx_add(s.recv_bytes, al_len(data));
+      const auto dlen = al_len(data);
+      const auto total = al_fx_add(s.recv_bytes, dlen);
+      const auto nbuf = al_fx_add(st0.buf_bytes, dlen);
       if (total > al_fx_add(st0.opts.max_recv, int64_t{5})) {
         return gs_reject(
           st0,
@@ -3192,6 +3217,8 @@ struct GsMgr;
           int64_t{8},
           "request exceeds max receive message size"
         );
+      } else if (nbuf > gs::grpc_max_conn_buf()) {
+        return gs_reset(st0, sid, int64_t{11});
       } else {
         const auto un = al_fx_add(s.unacked, n);
         const auto credit = ((!al_truthy(es)) && (un >= al_fx_div(gs_stream_window(), int64_t{4})));
@@ -3202,7 +3229,7 @@ struct GsMgr;
                 gsstream_with_recv_bytes(
                   gsstream_with_chunks(
                     s,
-                    al_if((al_len(data) > int64_t{0}), [&]() { return al_cons(data, s.chunks); }, [&]() { return s.chunks; })
+                    al_if((dlen > int64_t{0}), [&]() { return al_cons(data, s.chunks); }, [&]() { return s.chunks; })
                   ),
                   total
                 ),
@@ -3212,12 +3239,15 @@ struct GsMgr;
             ),
             es
           ),
-          al_if((al_len(data) > int64_t{0}), [&]() { return at_ns; }, [&]() { return s.rx_at; })
+          al_if((dlen > int64_t{0}), [&]() { return at_ns; }, [&]() { return s.rx_at; })
         );
         const auto st1 = gs_put(
           gs_rx_credit(
-            al_if(al_truthy(credit), [&]() { return gs_push(st0, h2::acr_h2_frame_window_update(sid, un)); }, [&]() { return st0; }),
-            al_len(data)
+            gsconn_with_buf_bytes(
+              al_if(al_truthy(credit), [&]() { return gs_push(st0, h2::acr_h2_frame_window_update(sid, un)); }, [&]() { return st0; }),
+              nbuf
+            ),
+            dlen
           ),
           sid,
           s1
@@ -3821,6 +3851,7 @@ struct GsMgr;
     until,
     int64_t{0},
     now,
+    int64_t{0},
     int64_t{0},
     int64_t{0},
     AlMap{},

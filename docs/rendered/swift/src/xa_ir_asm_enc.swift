@@ -103,7 +103,7 @@ func xaInstSize(_ ins: Any?, _ pos: Any?) -> Any? {
         return xaMovriSize(nth(1, ins), nth(2, ins))
     case 5:
         return 6
-    case 6, 8, 52, 53, 54, 68, 75:
+    case 6, 8, 52, 53, 54, 68, 75, 228, 231, 233, 234:
         return 2
     case 7, 9, 69, 79, 80, 92, 93:
         return 5
@@ -117,11 +117,11 @@ func xaInstSize(_ ins: Any?, _ pos: Any?) -> Any? {
         return 1 + xaRegHi(nth(1, ins))
     case 20:
         return xaPushiSize(nth(1, ins))
-    case 21:
+    case 21, 227, 229, 230, 232, 237:
         return 1
     case 34, 35, 36:
         return xaShiftriSize(nth(2, ins))
-    case 37, 76, 78, 139:
+    case 37, 76, 78, 139, 235, 236:
         return 4
     case 189:
         return 5
@@ -934,6 +934,30 @@ private func xaEncInstRawHigh(_ ins: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: A
         return xaEncVsibRaw(ins, acc)
     case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
         return xaEncFpxRaw(op, ins, acc)
+    case 227:
+        return (xaPk1(236), acc)
+    case 228:
+        return (xaPk2(102, 237), acc)
+    case 229:
+        return (xaPk1(237), acc)
+    case 230:
+        return (xaPk1(238), acc)
+    case 231:
+        return (xaPk2(102, 239), acc)
+    case 232:
+        return (xaPk1(239), acc)
+    case 233:
+        return (xaPk2(15, 50), acc)
+    case 234:
+        return (xaPk2(15, 48), acc)
+    case 235:
+        let r = xaChkReg16(nth(1, ins), "rdrand")
+        return (xaPk4(72 | xaRegHi(r), 15, 199, 240 | (r & 7)), acc)
+    case 236:
+        let r = xaChkReg16(nth(1, ins), "rdseed")
+        return (xaPk4(72 | xaRegHi(r), 15, 199, 248 | (r & 7)), acc)
+    case 237:
+        return (xaPk1(244), acc)
     case 189:
         return xaEncTzcntRaw(nth(1, ins), nth(2, ins), acc)
     case 191:

@@ -1101,6 +1101,14 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
             return xa_op_id_bad(al_narrow<std::string>(op));
           }
         }
+        case int64_t{104}:
+        {
+          if (al_equal(op, "hlt")) {
+            return int64_t{237};
+          } else {
+            return xa_op_id_bad(al_narrow<std::string>(op));
+          }
+        }
         case int64_t{105}:
         {
           if (al_equal(op, "imul-rr")) {
@@ -1111,6 +1119,12 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
             return int64_t{66};
           } else if (al_equal(op, "imul-rri")) {
             return int64_t{77};
+          } else if (al_equal(op, "in-al-dx")) {
+            return int64_t{227};
+          } else if (al_equal(op, "in-ax-dx")) {
+            return int64_t{228};
+          } else if (al_equal(op, "in-eax-dx")) {
+            return int64_t{229};
           } else {
             return xa_op_id_bad(al_narrow<std::string>(op));
           }
@@ -1171,6 +1185,12 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
             return int64_t{25};
           } else if (al_equal(op, "or-ri")) {
             return int64_t{32};
+          } else if (al_equal(op, "out-dx-al")) {
+            return int64_t{230};
+          } else if (al_equal(op, "out-dx-ax")) {
+            return int64_t{231};
+          } else if (al_equal(op, "out-dx-eax")) {
+            return int64_t{232};
           } else {
             return xa_op_id_bad(al_narrow<std::string>(op));
           }
@@ -1205,6 +1225,12 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
             return int64_t{183};
           } else if (al_equal(op, "rdgsbase")) {
             return int64_t{177};
+          } else if (al_equal(op, "rdmsr")) {
+            return int64_t{233};
+          } else if (al_equal(op, "rdrand-r")) {
+            return int64_t{235};
+          } else if (al_equal(op, "rdseed-r")) {
+            return int64_t{236};
           } else {
             return xa_op_id_bad(al_narrow<std::string>(op));
           }
@@ -1243,6 +1269,8 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         {
           if (al_equal(op, "wrgsbase")) {
             return int64_t{178};
+          } else if (al_equal(op, "wrmsr")) {
+            return int64_t{234};
           } else {
             return xa_op_id_bad(al_narrow<std::string>(op));
           }
@@ -4649,6 +4677,15 @@ template <typename A = AlVal>
       case int64_t{142}:
       case int64_t{150}:
       case int64_t{186}:
+      case int64_t{227}:
+      case int64_t{228}:
+      case int64_t{229}:
+      case int64_t{230}:
+      case int64_t{231}:
+      case int64_t{232}:
+      case int64_t{233}:
+      case int64_t{234}:
+      case int64_t{237}:
       {
         return nullptr;
       }
@@ -4711,6 +4748,8 @@ template <typename A = AlVal>
       case int64_t{141}:
       case int64_t{177}:
       case int64_t{178}:
+      case int64_t{235}:
+      case int64_t{236}:
       {
         return sexp(int64_t{1});
       }
@@ -6997,6 +7036,50 @@ template <typename A = AlVal>
       case int64_t{226}:
       {
         return xa_gas_fpx(op, ins);
+      }
+      case int64_t{227}:
+      {
+        return "  in al, dx\n";
+      }
+      case int64_t{228}:
+      {
+        return "  in ax, dx\n";
+      }
+      case int64_t{229}:
+      {
+        return "  in eax, dx\n";
+      }
+      case int64_t{230}:
+      {
+        return "  out dx, al\n";
+      }
+      case int64_t{231}:
+      {
+        return "  out dx, ax\n";
+      }
+      case int64_t{232}:
+      {
+        return "  out dx, eax\n";
+      }
+      case int64_t{233}:
+      {
+        return "  rdmsr\n";
+      }
+      case int64_t{234}:
+      {
+        return "  wrmsr\n";
+      }
+      case int64_t{235}:
+      {
+        return xa_cat3("  rdrand ", xa_reg_name(al_nth(int64_t{1}, ins)), "\n");
+      }
+      case int64_t{236}:
+      {
+        return xa_cat3("  rdseed ", xa_reg_name(al_nth(int64_t{1}, ins)), "\n");
+      }
+      case int64_t{237}:
+      {
+        return "  hlt\n";
       }
       case int64_t{191}:
       {

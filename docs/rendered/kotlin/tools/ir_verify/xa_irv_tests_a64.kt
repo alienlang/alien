@@ -258,15 +258,15 @@ private fun xavA64NegPrivCases(): List<Any?> {
         ),
         listOf(
             "a64-neg-priv-hvc",
-            null,
+            true,
             xavA64Dump("xfn_a64n2", listOf(listOf("lbl", "xfn_a64n2"), listOf("hvc", 0L), listOf("ret"))),
-            "forbidden privileged/system instruction: hvc"
+            "forbidden privileged/system instruction under --strict-unpriv: hvc"
         ),
         listOf(
             "a64-neg-priv-smc",
-            null,
+            true,
             xavA64Dump("xfn_a64n3", listOf(listOf("lbl", "xfn_a64n3"), listOf("smc", 0L), listOf("ret"))),
-            "forbidden privileged/system instruction: smc"
+            "forbidden privileged/system instruction under --strict-unpriv: smc"
         ),
         listOf(
             "a64-neg-priv-msr-tpidr",
@@ -332,6 +332,33 @@ private fun xavA64NegPrivCases(): List<Any?> {
                 )
             ),
             "unvalidated indirect call blr x0"
+        ),
+        listOf(
+            "a64-neg-d4a-mrs-disallowed-sysreg",
+            null,
+            xavA64Dump(
+                "xfn_a64n11",
+                listOf(listOf("lbl", "xfn_a64n11"), listOf("mrs-sysreg", 0L, 16512L), listOf("ret"))
+            ),
+            "disallowed mrs-sysreg encoding: 16512"
+        ),
+        listOf(
+            "a64-neg-d4a-msr-readonly-sysreg",
+            null,
+            xavA64Dump(
+                "xfn_a64n12",
+                listOf(listOf("lbl", "xfn_a64n12"), listOf("msr-sysreg", 0L, 22816L), listOf("ret"))
+            ),
+            "disallowed msr-sysreg encoding: 22816"
+        ),
+        listOf(
+            "a64-neg-d4a-msr-from-x28",
+            null,
+            xavA64Dump(
+                "xfn_a64n13",
+                listOf(listOf("lbl", "xfn_a64n13"), listOf("msr-sysreg", 28L, 24345L), listOf("ret"))
+            ),
+            "forbidden msr-sysreg from x28"
         )
     )
 }
@@ -1035,12 +1062,12 @@ private fun xavA64NegHardeningCases(): List<Any?> {
         ),
         listOf(
             "a64-neg-m3-dc-civac",
-            null,
+            true,
             xavA64Dump(
                 "xfn_a64m3g",
                 listOf(listOf("lbl", "xfn_a64m3g"), listOf("dc-civac", 0L), listOf("ret"))
             ),
-            "forbidden privileged/system instruction: dc-civac"
+            "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
         ),
         listOf(
             "a64-neg-m3-mrs-cntvct",

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 110 fns, 17 structs | 70 effectful]
+// [Alien pure view (ts) | 109 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1551,56 +1551,28 @@ export namespace acr_http_pool {
     }
   }
 
-  /** Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str). */
+  /** Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ". */
   // local
-  function flattenRespHeaders(hdrs: hp.Httpheaders, ks: readonly string[], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
-    if ((ks === null)) {
+  function exHeadersToMap(hl: readonly [string, string][], acc: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+    if ((hl === null)) {
       return acc;
     } else {
-      const k = head(ks);
-      const v = (hdrs.get(k) ?? null);
-      const sv = (stringp(v) ? v : (pairp(v) ? stringJoin(v, ", ") : ""));
-      return flattenRespHeaders(hdrs, tail(ks), mapPut(acc, k, sv));
+      const k = hp.httpAsciiLower(head(hl)[0]);
+      const v = head(hl)[1];
+      return exHeadersToMap(tail(hl), mapPut(acc, k, (acc.has(k) ? ((acc.get(k) ?? null) + ", " + v) : v)));
     }
   }
 
-  /** Extract strongly-typed HttpPoolResp fields from an acr_http_client response record. */
+  /** Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record. */
   // local
-  function respMapToStruct(m: hc.Httpclientresp, reused: boolean, resumed: boolean): HttpPoolResp {
-    const status = (m.get(sym(":status")) ?? null);
-    const hdrs0 = (m.get(sym(":headers")) ?? null);
-    const hdrs = flattenRespHeaders(hdrs0, mapKeys(hdrs0), new Map());
-    const body = (m.get(sym(":body")) ?? null);
-    return makeHttppoolresp(status, hdrs, body, reused, resumed, "http/1.1");
-  }
-
-  /** True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112. */
-  // local
-  function tlsRespKeepAliveP(m: hc.Httpclientresp, restBuf: string, method: string): boolean {
-    const status = (m.get(sym(":status")) ?? null);
-    const ver = (m.get(sym(":version")) ?? null);
-    const hdrs = (m.get(sym(":headers")) ?? null);
-    const hasCl = al_bool(hdrs.has("content-length"));
-    const hasTe = al_bool(hdrs.has("transfer-encoding"));
-    const noBody = (
-      al_bool((status === 101n)) ||
-      (
-        al_bool((status === 204n)) ||
-        (al_bool((status === 304n)) || (al_equal(method, "HEAD") || al_equal(method, "CONNECT")))
-      )
-    );
-    return (
-      (!al_truthy(noBody))
-        ? (
-          al_truthy((al_truthy(hasCl) ? hasCl : hasTe))
-            ? (
-              (al_len(restBuf) === 0n)
-                ? ((!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0"))) ? hp.httpShouldKeepAliveP(ver, hdrs) : null)
-                : null
-            )
-            : null
-        )
-        : null
+  function respExToStruct(rp: hc.Httprespex, reused: boolean, resumed: boolean): HttpPoolResp {
+    return makeHttppoolresp(
+      hc.httprespexStatus(rp),
+      exHeadersToMap(hc.httprespexHeaderList(rp), new Map()),
+      hc.httprespexBody(rp),
+      reused,
+      resumed,
+      "http/1.1"
     );
   }
 
@@ -1765,45 +1737,38 @@ export namespace acr_http_pool {
 
   /**
    * Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-   * Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+   * Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
    */
   // local
   /** @caps !io */
   function exchangeHttp(fd: bigint, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<string, string>, body: string, deadlineNs: bigint, cap: bigint, reused: boolean): [HttpPoolResp | null, boolean, boolean] {
-    const wMs = msLeft(deadlineNs);
-    if ((wMs <= 0n)) {
+    if ((msLeft(deadlineNs) <= 0n)) {
       return [null, null, null];
     } else {
       const wire = hc.formatHttpRequestWire(host, port, method, path, headers, body, true);
-      const nw = net.acrTcpWriteOpt(fd, wire, wMs);
-      if (((nw === null) || (!(nw === al_len(wire))))) {
-        return [null, null, (al_truthy(reused) ? al_bool((msLeft(deadlineNs) > 5n)) : null)];
+      const r = exchangeEx(hp.dlfd(fd), wire, method, deadlineNs, 65536n, cap);
+      const rp = hc.httpreadexResp(r);
+      const tg = hc.httpreadexTag(r);
+      if ((!(rp === null))) {
+        return [respExToStruct(rp, reused, null), hc.httprespexKeepAlive(rp), null];
       } else {
-        const rMs = msLeft(deadlineNs);
-        if ((rMs <= 0n)) {
-          return [null, null, null];
-        } else {
-          const first = net.acrTcpReadOpt(fd, 4096n, rMs);
-          if (((!(first === null)) && (al_len(first) === 0n))) {
-            return [null, null, reused];
-          } else if ((first === null)) {
-            return [null, null, (al_truthy(reused) ? al_bool((msLeft(deadlineNs) > 5n)) : null)];
-          } else {
-            const rem2 = msLeft(deadlineNs);
-            const res_2 = hc.readHttpResponseCap(fd, first, method, ((rem2 > 0n) ? rem2 : 1n), 16n, cap);
-            const rm = head(res_2);
-            if ((rm === null)) {
-              return [null, null, null];
-            } else {
-              return [respMapToStruct(rm, reused, null), tail(res_2), null];
-            }
-          }
-        }
+        return [
+          null,
+          null,
+          (
+            al_truthy(reused)
+              ? (al_eq(tg, sym("closed")) || (al_eq(tg, sym("reset0")) && al_bool((msLeft(deadlineNs) > 5n))))
+              : null
+          )
+        ];
       }
     }
   }
 
-  /** Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof). */
+  /**
+   * Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+   * Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
+   */
   // local
   /** @caps !io */
   function exchangeHttps(conn: tls.Tlsconnection, host: string, port: bigint, method: string, path: string, headers: ReadonlyMap<string, string>, body: string, deadlineNs: bigint, cap: bigint, reused: boolean, resumed: boolean): [HttpPoolResp | null, boolean, tls.Tlsconnection, string, boolean] {
@@ -1811,39 +1776,31 @@ export namespace acr_http_pool {
       return [null, null, conn, "", null];
     } else {
       const wire = hc.formatHttpRequestWire(host, port, method, path, headers, body, true);
-      const c2 = tls.acrTlsWrite(conn, wire);
-      if ((c2 === null)) {
-        return [null, null, conn, "", (al_truthy(reused) ? al_bool((msLeft(deadlineNs) > 5n)) : null)];
-      } else {
-        const rMs = msLeft(deadlineNs);
-        if ((rMs <= 0n)) {
-          return [null, null, c2, "", null];
-        } else {
-          const rd = tls.acrTlsRead(c2, rMs);
-          if ((rd === null)) {
-            return [null, null, c2, "", (al_truthy(reused) ? al_bool((msLeft(deadlineNs) > 5n)) : null)];
-          } else if ((al_eq(tail(rd), sym("eof")) || (stringp(tail(rd)) && (al_len(tail(rd)) === 0n)))) {
-            return [null, null, head(rd), tls.acrTlsTakeTicket(head(rd)), reused];
-          } else if ((!stringp(tail(rd)))) {
-            return [null, null, head(rd), tls.acrTlsTakeTicket(head(rd)), null];
-          } else {
-            const rem2 = msLeft(deadlineNs);
-            const rr = hc.tlsReadHttpResponseCap(head(rd), tail(rd), method, ((rem2 > 0n) ? rem2 : 1n), 16n, cap);
-            const c3 = al_at(rr, 3n);
-            const rm = al_at(rr, 1n);
-            const tkt = tls.acrTlsTakeTicket(c3);
-            if (((!(al_eq(al_at(rr, 0n), sym("ok")))) || (rm === null))) {
-              return [null, null, c3, tkt, null];
-            } else {
-              const ka = (
-                al_truthy(tlsRespKeepAliveP(rm, al_at(rr, 2n), method))
-                  ? al_bool((al_len(tls.acrTlsReadAhead(c3)) === 0n))
-                  : null
-              );
-              return [respMapToStruct(rm, reused, resumed), ka, c3, tkt, null];
-            }
-          }
+      const r = exchangeEx(hp.dltls(conn), wire, method, deadlineNs, 65536n, cap);
+      const rp = hc.httpreadexResp(r);
+      const tg = hc.httpreadexTag(r);
+      const c3 = (() => {
+        const __xar_m = hc.httpreadexSrc(r);
+        if (false) {
+          return c;
         }
+        return conn;
+      })();
+      const tkt = tls.acrTlsTakeTicket(c3);
+      if ((!(rp === null))) {
+        return [respExToStruct(rp, reused, resumed), hc.httprespexKeepAlive(rp), c3, tkt, null];
+      } else {
+        return [
+          null,
+          null,
+          c3,
+          tkt,
+          (
+            al_truthy(reused)
+              ? (al_eq(tg, sym("closed")) || (al_eq(tg, sym("reset0")) && al_bool((msLeft(deadlineNs) > 5n))))
+              : null
+          )
+        ];
       }
     }
   }

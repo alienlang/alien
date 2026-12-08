@@ -3538,7 +3538,8 @@ fun xaBeWasmOpSupportedP(op: Any?): Any? {
             xaAirOpInfo(op) != null &&
             !(op == "l.alloca.dyn") &&
             !(op == "l.load.vol") &&
-            !(op == "l.store.vol")))
+            !(op == "l.store.vol") &&
+            !(op == "l.isa")))
 }
 
 // Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.

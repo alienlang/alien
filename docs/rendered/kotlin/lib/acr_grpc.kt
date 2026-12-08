@@ -560,6 +560,7 @@ object AcrGrpc {
         val progressAt: Long,
         val activity: Long,
         val rxProgress: Long,
+        val bufBytes: Long,
         val watchers: Map<Any? /* pid<GsWatchMsg> */, Long>,
         val idle: List<Any? /* pid<GsWatchMsg> */>
     )
@@ -919,7 +920,7 @@ object AcrGrpc {
         return true
     }
 
-    // Forget stream sid: cancel its handler watcher and release any waiting emit or pull.
+    // Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
     // !caps: (!actors !e)
     private fun gsDrop(st: GsConn, sid: Long): GsConn {
         val ss = st.streams
@@ -928,6 +929,7 @@ object AcrGrpc {
         } else {
             val s = ss[sid]
             val w = s.watcher
+            val nbuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes)
             if (w == null) {
                 null
             } else {
@@ -935,7 +937,7 @@ object AcrGrpc {
             }
             gsAck(s.waiter, null)
             gsAckPull(s.`in`.waiter, Gs.grpcrecverr(1L, "stream cancelled"))
-            return st.copy(streams = (ss - sid))
+            return (st.copy(streams = (ss - sid))).copy(bufBytes = nbuf)
         }
     }
 
@@ -1236,10 +1238,19 @@ object AcrGrpc {
                 !(Gs.mqEmptyP(mq) != null) -> {
                     val pr = Gs.mqPop(mq)
                     val m = pr.first
+                    val newHeld = Gs.grpcInBuffered(`in`.buf, pr.second)
+                    val nbuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes) + newHeld
                     if (m != null) {
                         gsAckPull(w, Gs.grpcrecvmsg(m))
                     }
-                    return gsCreditStreamIn(gsPut(st, sid, s.copy(`in` = `in`.copy(msgs = pr.second))), sid)
+                    return gsCreditStreamIn(
+                        gsPut(
+                            st.copy(bufBytes = nbuf),
+                            sid,
+                            (s.copy(`in` = `in`.copy(msgs = pr.second))).copy(recvBytes = newHeld)
+                        ),
+                        sid
+                    )
                 }
                 err != null -> {
                     gsAckPull(w, Gs.grpcrecverr(err.first, err.second))
@@ -1824,14 +1835,17 @@ object AcrGrpc {
         }
     }
 
-    // Dispatch a stream whose request is complete; only a started handler counts as idle-budget progress,
-    // so malformed or empty requests cannot keep a connection alive.
+    // Dispatch a stream whose request is complete; releases buffered request bytes before running the
+    // handler. Only a started handler counts as idle-budget progress.
     // !caps: (!io !actors !e !try)
     private fun gsDispatch(st: GsConn, sid: Long, s: GsStream): GsConn {
-        if (gsExpiredP(s, Net.acrMonotonicNs())) {
-            return gsExpire(st, sid, s)
+        val nbuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes)
+        val s0 = (s.copy(chunks = null)).copy(recvBytes = 0L)
+        val st0 = gsPut(st.copy(bufBytes = nbuf), sid, s0)
+        if (gsExpiredP(s0, Net.acrMonotonicNs())) {
+            return gsExpire(st0, sid, s0)
         } else {
-            return gsDispatchBody(st, sid, s.copy(chunks = null), bytesConcat(reverse(s.chunks)))
+            return gsDispatchBody(st0, sid, s0, bytesConcat(reverse(s.chunks)))
         }
     }
 
@@ -1986,45 +2000,56 @@ object AcrGrpc {
     }
 
     // Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
-    // waking a pull waiter or failing on framing error.
+    // enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
     // !caps: (!actors !e)
     private fun gsOnDataStream(st: GsConn, sid: Long, s: GsStream, data: String, n: Long, es: Boolean, atNs: Long): GsConn {
         val `in` = s.`in`
-        val fr = Gs.grpcFeedFrames(`in`.buf, data, st.opts.maxRecv, es)
-        val ferr = Gs.grpcfeedresErr(fr)
-        val mq1 = Gs.mqPushList(`in`.msgs, Gs.grpcfeedresMsgs(fr))
         val pw = `in`.waiter
-        val deliverMsg = (pw != null && !(Gs.mqEmptyP(mq1) != null))
-        val deliverErr = (!(deliverMsg != null) && pw != null && ferr != null)
-        val deliverEof = (!(deliverMsg != null) && !(deliverErr != null) && pw != null && es)
-        val popRes = if (deliverMsg != null) Gs.mqPop(mq1) else Pair(null, mq1)
-        val popM = popRes.first
-        val in1 = GsInState(true, Gs.grpcfeedresBuf(fr), popRes.second, if (`in`.err == null) ferr else `in`.err, if (deliverMsg != null || deliverErr != null || deliverEof != null) null else pw)
-        val s1 = (s.copy(recvWin = s.recvWin - n)).copy(unacked = s.unacked + n).copy(remoteClosed = es).copy(rxAt = if (data.length > 0L) atNs else s.rxAt).copy(`in` = in1)
-        val st1 = gsCreditStreamIn(gsPut(gsRxCredit(st, data.length), sid, s1), sid)
-        when {
-            (deliverMsg != null && pw != null && popM != null) -> {
-                gsAckPull(pw, Gs.grpcrecvmsg(popM))
-            }
-            (deliverErr != null && pw != null && ferr != null) -> {
-                gsAckPull(pw, Gs.grpcrecverr(ferr.first, ferr.second))
-            }
-            (deliverEof != null && pw != null) -> {
-                gsAckPull(pw, Gs.grpcrecveof())
-            }
-            else -> {
-                null
-            }
-        }
-        if (ferr != null) {
-            return gsOnFinish(st1, sid, ferr.first, ferr.second, "", null, emptyMap())
+        val baseBuf = Gs.grpcBufSub(st.bufBytes, s.recvBytes)
+        if (pw == null && (st.bufBytes + data.length) > Gs.grpcMaxConnBuf()) {
+            return gsReset(st, sid, 11L)
         } else {
-            return st1
+            val fr = Gs.grpcFeedFrames(`in`.buf, data, st.opts.maxRecv, es)
+            val ferr = Gs.grpcfeedresErr(fr)
+            val mq1 = Gs.mqPushList(`in`.msgs, Gs.grpcfeedresMsgs(fr))
+            val deliverMsg = (pw != null && !(Gs.mqEmptyP(mq1) != null))
+            val deliverErr = (!(deliverMsg != null) && pw != null && ferr != null)
+            val deliverEof = (!(deliverMsg != null) && !(deliverErr != null) && pw != null && es)
+            val popRes = if (deliverMsg != null) Gs.mqPop(mq1) else Pair(null, mq1)
+            val popM = popRes.first
+            val newHeld = Gs.grpcInBuffered(Gs.grpcfeedresBuf(fr), popRes.second)
+            val nbuf = baseBuf + newHeld
+            if (nbuf > Gs.grpcMaxConnBuf()) {
+                return gsReset(st, sid, 11L)
+            } else {
+                val in1 = GsInState(true, Gs.grpcfeedresBuf(fr), popRes.second, if (`in`.err == null) ferr else `in`.err, if (deliverMsg != null || deliverErr != null || deliverEof != null) null else pw)
+                val s1 = (s.copy(recvBytes = newHeld)).copy(recvWin = s.recvWin - n).copy(unacked = s.unacked + n).copy(remoteClosed = es).copy(rxAt = if (data.length > 0L) atNs else s.rxAt).copy(`in` = in1)
+                val st1 = gsCreditStreamIn(gsPut(gsRxCredit(st.copy(bufBytes = nbuf), data.length), sid, s1), sid)
+                when {
+                    (deliverMsg != null && pw != null && popM != null) -> {
+                        gsAckPull(pw, Gs.grpcrecvmsg(popM))
+                    }
+                    (deliverErr != null && pw != null && ferr != null) -> {
+                        gsAckPull(pw, Gs.grpcrecverr(ferr.first, ferr.second))
+                    }
+                    (deliverEof != null && pw != null) -> {
+                        gsAckPull(pw, Gs.grpcrecveof())
+                    }
+                    else -> {
+                        null
+                    }
+                }
+                if (ferr != null) {
+                    return gsOnFinish(st1, sid, ferr.first, ferr.second, "", null, emptyMap())
+                } else {
+                    return st1
+                }
+            }
         }
     }
 
-    // Handle DATA: enforce connection and stream receive windows, the request size bound and stream
-    // state, buffer the body (or decode incrementally for streaming input), and dispatch on END_STREAM.
+    // Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
+    // buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
     // !caps: (!io !actors !e !try)
     private fun gsOnData(st: GsConn, frame: H2.H2frame, atNs: Long): GsConn? {
         val sid = H2.h2frameStreamId(frame)
@@ -2057,25 +2082,33 @@ object AcrGrpc {
                 else -> {
                     val s = ss[sid]
                     val data = Gc.stripData(flags, payload)
-                    val total = s.recvBytes + data.size
-                    if (total > (st0.opts.maxRecv + 5L)) {
-                        return gsReject(st0, sid, es, 8L, "request exceeds max receive message size")
-                    } else {
-                        val un = s.unacked + n
-                        val credit = (!(es != null) && un >= (gsStreamWindow() / 4L))
-                        val s1 = (s.copy(chunks = if (data.size > 0L) Pair(data, s.chunks) else s.chunks)).copy(recvBytes = total).copy(recvWin = (s.recvWin - n) + (if (credit != null) un else 0L)).copy(unacked = if (credit != null) 0L else un).copy(remoteClosed = es).copy(rxAt = if (data.size > 0L) atNs else s.rxAt)
-                        val st1 = gsPut(
-                            gsRxCredit(
-                                if (credit != null) gsPush(st0, H2.acrH2FrameWindowUpdate(sid, un)) else st0,
-                                data.size
-                            ),
-                            sid,
-                            s1
-                        )
-                        if (es != null) {
-                            return gsDispatch(st1, sid, s1)
-                        } else {
-                            return st1
+                    val dlen = data.size
+                    val total = s.recvBytes + dlen
+                    val nbuf = st0.bufBytes + dlen
+                    when {
+                        total > (st0.opts.maxRecv + 5L) -> {
+                            return gsReject(st0, sid, es, 8L, "request exceeds max receive message size")
+                        }
+                        nbuf > Gs.grpcMaxConnBuf() -> {
+                            return gsReset(st0, sid, 11L)
+                        }
+                        else -> {
+                            val un = s.unacked + n
+                            val credit = (!(es != null) && un >= (gsStreamWindow() / 4L))
+                            val s1 = (s.copy(chunks = if (dlen > 0L) Pair(data, s.chunks) else s.chunks)).copy(recvBytes = total).copy(recvWin = (s.recvWin - n) + (if (credit != null) un else 0L)).copy(unacked = if (credit != null) 0L else un).copy(remoteClosed = es).copy(rxAt = if (dlen > 0L) atNs else s.rxAt)
+                            val st1 = gsPut(
+                                gsRxCredit(
+                                    (if (credit != null) gsPush(st0, H2.acrH2FrameWindowUpdate(sid, un)) else st0).copy(bufBytes = nbuf),
+                                    dlen
+                                ),
+                                sid,
+                                s1
+                            )
+                            if (es != null) {
+                                return gsDispatch(st1, sid, s1)
+                            } else {
+                                return st1
+                            }
                         }
                     }
                 }
@@ -2636,7 +2669,7 @@ object AcrGrpc {
             null
         )
         val init = H2.acrH2FrameSettings(listOf(Pair(3L, opts.maxStreams), Pair(4L, gsStreamWindow()), Pair(6L, 65536L))) + H2.acrH2FrameWindowUpdate(0L, gsConnWindow() - 65535L)
-        val st = GsConn(tr, H2.acrH2HpackNew(4096L), H2.acrH2HpackNew(4096L), emptyMap(), 0L, 0L, null, null, gsConnWindow(), 0L, 65535L, 65535L, 16384L, null, null, listOf(init), init.length, dispatch, paths, opts, peerCert, until, 0L, now, 0L, 0L, emptyMap(), null)
+        val st = GsConn(tr, H2.acrH2HpackNew(4096L), H2.acrH2HpackNew(4096L), emptyMap(), 0L, 0L, null, null, gsConnWindow(), 0L, 65535L, 65535L, 16384L, null, null, listOf(init), init.length, dispatch, paths, opts, peerCert, until, 0L, now, 0L, 0L, 0L, emptyMap(), null)
         monitor(reader)
         return gsLoop(st, reader, 0L, 0L)
     }

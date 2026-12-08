@@ -3543,6 +3543,9 @@ fun xaBeX64LowerInstOp(ins: Any?, ipos: Any?, airFn: Any?, ctx: List<Any?>, st: 
                         opstr == "l.icache.flush" -> {
                             return st
                         }
+                        opstr == "l.isa" -> {
+                            return xaBeX64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st)
+                        }
                         else -> {
                             error("Unsupported AIR-L instruction in xa_be_x64: " + opstr)
                         }

@@ -122,7 +122,7 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
         5L -> {
             return 6L
         }
-        6L, 8L, 52L, 53L, 54L, 68L, 75L -> {
+        6L, 8L, 52L, 53L, 54L, 68L, 75L, 228L, 231L, 233L, 234L -> {
             return 2L
         }
         7L, 9L, 69L, 79L, 80L, 92L, 93L -> {
@@ -143,13 +143,13 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
         20L -> {
             return xaPushiSize(nth(1L, ins))
         }
-        21L -> {
+        21L, 227L, 229L, 230L, 232L, 237L -> {
             return 1L
         }
         34L, 35L, 36L -> {
             return xaShiftriSize(nth(2L, ins))
         }
-        37L, 76L, 78L, 139L -> {
+        37L, 76L, 78L, 139L, 235L, 236L -> {
             return 4L
         }
         189L -> {
@@ -1274,6 +1274,41 @@ private fun xaEncInstRawHigh(ins: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any
         }
         215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L -> {
             return xaEncFpxRaw(op, ins, acc)
+        }
+        227L -> {
+            return Pair(xaPk1(236L), acc)
+        }
+        228L -> {
+            return Pair(xaPk2(102L, 237L), acc)
+        }
+        229L -> {
+            return Pair(xaPk1(237L), acc)
+        }
+        230L -> {
+            return Pair(xaPk1(238L), acc)
+        }
+        231L -> {
+            return Pair(xaPk2(102L, 239L), acc)
+        }
+        232L -> {
+            return Pair(xaPk1(239L), acc)
+        }
+        233L -> {
+            return Pair(xaPk2(15L, 50L), acc)
+        }
+        234L -> {
+            return Pair(xaPk2(15L, 48L), acc)
+        }
+        235L -> {
+            val r = xaChkReg16(nth(1L, ins), "rdrand")
+            return Pair(xaPk4(72L or xaRegHi(r), 15L, 199L, 240L or (r and 7L)), acc)
+        }
+        236L -> {
+            val r = xaChkReg16(nth(1L, ins), "rdseed")
+            return Pair(xaPk4(72L or xaRegHi(r), 15L, 199L, 248L or (r and 7L)), acc)
+        }
+        237L -> {
+            return Pair(xaPk1(244L), acc)
         }
         189L -> {
             return xaEncTzcntRaw(nth(1L, ins), nth(2L, ins), acc)
