@@ -605,7 +605,7 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 | **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4) | **206 us** (`35 us` parse, `33 us` layout) | - | - | - | - | **6.20x faster** cold frame & **32.8x faster** parse vs Legacy (`1,278 us`) |
 | **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB) | **3.29 ms** (`3.08 ms` H3 + `207 us` frame) | - | - | - | - | Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame |
 | **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile) | **1 us** layout / **9 us** E2E | - | - | - | - | **111,111 live DOM+pixel updates/sec** |
-| **Stripped Zero-Import Wasm32 Profiles** | **4.07 MiB** Full / **1.04 MiB** Slim / **534 KiB** Core | - | - | - | - | `0` Wasm imports (`30` Full exports; `220 KiB` gz Core; `8.5 ms` cold 3-TTF boot; `0.00 MB` soak drift) |
+| **Stripped Zero-Import Wasm32 Profiles** | **4.18 MiB** Full / **1.04 MiB** Slim / **534 KiB** Core | - | - | - | - | `0` Wasm imports (`35` Full exports; `220 KiB` gz Core; `8.5 ms` cold 3-TTF boot; `0.00 MB` soak drift) |
 
 
 ## 9. Additional A/B Harnesses

@@ -54,12 +54,12 @@
     "cold_h3_to_720p_first_pixel_us": 3290
   },
   "wasm32_bytes": {
-    "full_raw": 4271910,
-    "full_gzip": 1703432,
-    "slim_raw": 1088418,
-    "slim_gzip": 430483,
-    "core_raw": 546472,
-    "core_gzip": 225487,
+    "full_raw": 4382031,
+    "full_gzip": 1748002,
+    "slim_raw": 1086293,
+    "slim_gzip": 428534,
+    "core_raw": 546389,
+    "core_gzip": 225433,
     "fonts_ofl_ttf_gzip": 51988,
     "boot_3ttf_ms": 8.5,
     "soak_100nav_500scroll_drift_mb": 0.0

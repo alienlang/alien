@@ -29,7 +29,9 @@
           os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put
           os-browser-grant-clipboard os-browser-consume-clipboard
           os-browser-derive-file-oneshot os-browser-staged-check
-          os-browser-storage-save-vfs os-browser-storage-load-vfs)
+          os-browser-storage-save-vfs os-browser-storage-load-vfs
+          os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok
+          os-browser-aosn1-zone-ok)
 
   (import result :as res)
   (import json :as json)
@@ -37,6 +39,10 @@
   (import os_ref :as r)
   (import os_ref_life :as life)
   (import os_vfs :as vfs)
+  (import os_ui_access :as ui)
+  (import os_ui_profiles :as uip)
+  (import os_net_access :as ona)
+  (import os_net_url :as onu)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -246,25 +252,117 @@
       (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
       (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))
 
-  ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota BEFORE invoking os-alloc-frame!
+  ;; Strip optional IPv6 brackets and ASCII-lowercase a host string for AOSN1 checks.
+  (def- aosn1-norm-host ((s str)) -> str
+    (let* ((n (len s))
+           (inner (if (and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
+                    (sub s 1 (fx- n 1))
+                    s)))
+      (bytes-ascii-downcase inner)))
+
+  ;; True when host is a standard loopback hostname allowed only when allow-loopback is set.
+  (def- aosn1-loopback-name-p ((h str)) -> bool
+    (or (equal h "localhost") (equal h "localhost.localdomain")
+        (equal h "ip6-localhost") (equal h "ip6-loopback")))
+
+  ;; Verify an isolated browser tab surface against AlienOS Desktop Shell AOSD1 Roots 5 & 6:
+  ;; enforces KIND-SUB, LAYER-APP, HOLDER-UNTRUSTED, c_in_mask = 0, active non-quarantined cap,
+  ;; monotonic frame sequence, AOSD1 profile framebuffer ceiling, and UI egress sink admission.
+  (def os-browser-aosd1-tab-surface-ok ((kind i64) (layer i64) (holder i64) (c-in-mask i64)
+                                        (cap-active i64) (quarantined i64)
+                                        (boot-id i64) (dom-id i64) (gen i64)
+                                        (frame-seq i64) (last-seq i64) (frame-bytes i64)
+                                        (now-ms i64) (lease-exp i64)) -> bool
+    (let* ((params (uip/os-ui-prof-demo-params))
+           (max-fb (fx* 4 (fx* (uip/uiprofparams-screen-w params) (uip/uiprofparams-screen-h params)))))
+      (and (fx= (vs/sec-aosd1-tab-sub-ok kind c-in-mask holder quarantined) 1)
+           (fx= layer (ui/LAYER-APP))
+           (fx= holder (ui/HOLDER-UNTRUSTED))
+           (fx= cap-active 1)
+           (ui/os-ui-layer-allowed-core kind layer holder quarantined)
+           (ui/os-ui-commit-allowed-core
+             cap-active 0 1
+             boot-id boot-id dom-id dom-id gen gen 1 1 1 1
+             (ui/CAP-SURFACE) 1 kind layer holder
+             frame-seq last-seq frame-bytes max-fb
+             2 0 0 2
+             quarantined now-ms lease-exp))))
+
+  ;; Verify an AlienOS Desktop Shell AOSD1 media capability (CAP-CAMERA / CAP-MIC / CAP-SPEAKER)
+  ;; held by HOLDER-MEDIA against Roots 3 & 4 (lease freshness, active unrevoked lifecycle, non-quarantined).
+  (def os-browser-aosd1-media-cap-ok ((cap-kind i64) (holder i64) (cap-active i64) (tgt-dead i64)
+                                      (anc-alive i64) (quarantined i64)
+                                      (boot-id i64) (owner-dom i64) (caller-dom i64)
+                                      (cap-gen i64) (caller-gen i64)
+                                      (now-ms i64) (lease-exp i64)) -> bool
+    (and (or (fx= cap-kind (ui/CAP-CAMERA))
+             (fx= cap-kind (ui/CAP-MIC))
+             (fx= cap-kind (ui/CAP-SPEAKER)))
+         (fx= holder (ui/HOLDER-MEDIA))
+         (fx= quarantined 0)
+         (ui/os-ui-lease-ok now-ms lease-exp)
+         (ui/os-ui-lifecycle-ok cap-active tgt-dead anc-alive
+                                boot-id boot-id owner-dom caller-dom
+                                cap-gen caller-gen 1 1 1 1)))
+
+  ;; Gate browser tab egress host/IP against AlienNet AOSN1 IPv4/IPv6 zone classification and denylists.
+  ;; Permits external zone 3 and canonical public DNS names (plus zone 1 loopback when allow-loopback is true);
+  ;; fails closed on metadata, link-local, LAN/ULA, GUA-denied, and special-use hosts.
+  (def os-browser-aosn1-zone-ok ((host str) (allow-loopback bool)) -> bool
+    (let ((h (aosn1-norm-host host)))
+      (if (fx= (len h) 0)
+        nil
+        (match (onu/os-net-parse-ipv4 h)
+          ((res/Ok os)
+           (let ((a (at os 0)) (b (at os 1)) (c (at os 2)) (d (at os 3)))
+             (if (ona/os-net-v4-deny-p a b c d)
+               nil
+               (let* ((z (ona/os-net-zone-v4 a b c d))
+                      (vz (cond ((fx= z 3) 0) ((fx= z 2) 1) ((fx= z 1) 2) (t 3))))
+                 (fx= (vs/sec-aosn1-zone-ok vz 0 (if allow-loopback 1 0) 0) 1)))))
+          ((res/Err _)
+           (match (onu/os-net-parse-ipv6-canonical h)
+             ((res/Ok hs)
+              (let ((h0 (at hs 0)) (h1 (at hs 1)) (h2 (at hs 2)) (h3 (at hs 3))
+                    (h4 (at hs 4)) (h5 (at hs 5)) (h6 (at hs 6)) (h7 (at hs 7)))
+                (if (ona/os-net-v6-gua-deny-p h0 h1)
+                  nil
+                  (let* ((z (ona/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7))
+                         (vz (cond ((fx= z 3) 0) ((fx= z 2) 1) ((fx= z 1) 2) (t 3))))
+                    (fx= (vs/sec-aosn1-zone-ok vz 0 (if allow-loopback 1 0) 0) 1)))))
+             ((res/Err _)
+              (if (onu/os-net-special-use-name-p h)
+                (and allow-loopback (aosn1-loopback-name-p h))
+                (onu/os-net-canonical-dns-name-p h)))))))))
+
+  ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota AND AOSD1 tab surface commit policy
+  ;; BEFORE invoking os-alloc-frame!
   (def os-browser-alloc-frame ((bs BrowserOsState) (dom str) (label str) (data str))
       -> (res/Result (pair BrowserOsState str) str)
     (let* ((kst (browserosstate-kst bs))
            (cur (get-or (browserosstate-inflight bs) dom 0))
-           (is-untrusted (not (null (member dom (pool-slots))))))
-      (if (and is-untrusted (>= cur 8))
-        (res/Err "ERR_QUOTA: untrusted domain exceeded 8 in-flight frame quota")
-        (let* ((p (r/ref-principal-of kst dom))
-               (tr (life/ref-trap kst p "mem_alloc_pages" (vec 1 label data))))
-          (if (not (at tr 1))
-            (res/Err (str (at tr 2)))
-            (let* ((kst1 (at tr 0))
-                   (h (let ((hs (at tr 2))) (if (and (vecp hs) (fx> (len hs) 0)) (str (at hs 0)) (str hs))))
-                   (inf1 (put (browserosstate-inflight bs) dom (+ cur 1)))
-                   (bs1 (make-browserosstate kst1 (browserosstate-policies bs) inf1 (browserosstate-retired bs)
-                          (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
-                          (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
-              (res/Ok (cons bs1 h))))))))
+           (is-untrusted (not (null (member dom (pool-slots)))))
+           (p (r/ref-principal-of kst dom))
+           (pgen (let ((g (y/principal-gen p))) (if (fx>= g 1) g 1)))
+           (fbytes (if (fx> (len data) 0) (len data) 1)))
+      (cond
+        ((and is-untrusted (>= cur 8))
+         (res/Err "ERR_QUOTA: untrusted domain exceeded 8 in-flight frame quota"))
+        ((and is-untrusted
+              (not (os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                     1 0 1 5 pgen (fx+ cur 1) cur fbytes 1 0)))
+         (res/Err "ERR_AOSD1_SURFACE: tab surface commit denied by AlienOS Desktop Shell policy"))
+        (t
+         (let ((tr (life/ref-trap kst p "mem_alloc_pages" (vec 1 label data))))
+           (if (not (at tr 1))
+             (res/Err (str (at tr 2)))
+             (let* ((kst1 (at tr 0))
+                    (h (let ((hs (at tr 2))) (if (and (vecp hs) (fx> (len hs) 0)) (str (at hs 0)) (str hs))))
+                    (inf1 (put (browserosstate-inflight bs) dom (+ cur 1)))
+                    (bs1 (make-browserosstate kst1 (browserosstate-policies bs) inf1 (browserosstate-retired bs)
+                           (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                           (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
+               (res/Ok (cons bs1 h)))))))))
 
   ;; Trusted adapter frame release: calls mem_unmap and reconciles per-principal quota atomically.
   (def os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
@@ -450,6 +548,14 @@
          (res/Err "ERR_ADMIT: img_origins without CAP_IMG_ALLOWLIST"))
         ((and (not (null (caprequest-embed-origins req))) (= (fxand cm (lim/CAP-EMBED)) 0))
          (res/Err "ERR_ADMIT: embed_origins without CAP_EMBED"))
+        ((and (not (u/origin-opaque (navresult-final-origin nav)))
+              (not (equal (u/origin-scheme (navresult-final-origin nav)) "aml"))
+              (fx> (len (u/origin-host (navresult-final-origin nav))) 0)
+              (not (os-browser-aosn1-zone-ok (u/origin-host (navresult-final-origin nav)) (u/urlpolicy-allow-loopback upol))))
+         (res/Err "ERR_AOSN1_ZONE: navigation origin host/IP denied by AlienNet zone policy"))
+        ((not (os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                1 0 1 5 1 1 0 4096 1 0))
+         (res/Err "ERR_AOSD1_SURFACE: tab surface policy rejected by AlienOS Desktop Shell"))
         (t
          (match (os-browser-recycle-slot bs slot)
            ((res/Err e) (res/Err e))
@@ -497,23 +603,25 @@
          (match (u/sec-url-parse target-url upol)
            ((res/Err e) (res/Err e))
            ((res/Ok su)
-             (match (u/sec-url-check-subresource (tabpolicy-origin tp) su upol)
-               ((res/Err e) (res/Err e))
-               ((res/Ok _)
-                 (let* ((same? (u/origin-same? (u/safeurl-origin su) (tabpolicy-origin tp)))
-                        (cm (tabpolicy-cap-mask tp))
-                        (cap-ok (cond
-                                  (is-img (not (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0)))
-                                  (same? (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0)))
-                                  (t (not (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0)))))
-                        (orig-s (u/origin-to-str (u/safeurl-origin su)))
-                        (allowed (if is-img (tabpolicy-img-origins tp) (tabpolicy-net-origins tp))))
-                   (cond
-                     ((not cap-ok)
-                      (res/Err "ERR_CAP_DENIED: runtime request lacks required CAP_NET_SAME_ORIGIN/ALLOWLIST bit"))
-                     ((sv/origin-in-list? orig-s allowed) (res/Ok su))
-                     (t
-                      (res/Err "ERR_CAP_DENIED: runtime target origin outside TabPolicy allowlist"))))))))))))
+            (if (not (os-browser-aosn1-zone-ok (u/safeurl-host su) (u/urlpolicy-allow-loopback upol)))
+              (res/Err "ERR_AOSN1_ZONE: target host/IP denied by AlienNet zone policy")
+              (match (u/sec-url-check-subresource (tabpolicy-origin tp) su upol)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                  (let* ((same? (u/origin-same? (u/safeurl-origin su) (tabpolicy-origin tp)))
+                         (cm (tabpolicy-cap-mask tp))
+                         (cap-ok (cond
+                                   (is-img (not (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0)))
+                                   (same? (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0)))
+                                   (t (not (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0)))))
+                         (orig-s (u/origin-to-str (u/safeurl-origin su)))
+                         (allowed (if is-img (tabpolicy-img-origins tp) (tabpolicy-net-origins tp))))
+                    (cond
+                      ((not cap-ok)
+                       (res/Err "ERR_CAP_DENIED: runtime request lacks required CAP_NET_SAME_ORIGIN/ALLOWLIST bit"))
+                      ((sv/origin-in-list? orig-s allowed) (res/Ok su))
+                      (t
+                       (res/Err "ERR_CAP_DENIED: runtime target origin outside TabPolicy allowlist")))))))))))))
 
   ;; Authoritative runtime per-origin storage quota check (collapses all quota failures to indistinguishable ERR_QUOTA).
   (def os-browser-check-storage-put ((bs BrowserOsState) (slot str) (gen i64) (nav-token i64) (nbytes i64))

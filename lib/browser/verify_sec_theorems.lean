@@ -4933,4 +4933,334 @@ theorem tab_slot_close_clamp_valid (tabCount slot : Int)
   simp only [decide_eq_true_eq]
   split <;> omega
 
+/-! ### Part 17: V10 OS-Integrated Security Kernels (Zstd, AOSN1, AOSD1, Audio PCM, PDF, localStorage) -/
+
+/-- Zstd decompression bomb, window (`<= 8 MiB`), sequence (`<= 2M`), and ratio guard matching `sec-zstd-budget-ok`. -/
+def zstdBudgetOk (rawLen outLen winBytes seqCnt : Int) : Bool :=
+  let cap := if rawLen * 20 > 262144 then rawLen * 20 else 262144
+  decide (0 ≤ rawLen ∧ 0 ≤ outLen ∧ outLen ≤ 67108864 ∧ outLen ≤ cap ∧
+          0 ≤ winBytes ∧ winBytes ≤ 8388608 ∧ 0 ≤ seqCnt ∧ seqCnt ≤ 2000000)
+
+/-- Theorem 317 (Zstd Sound Ceiling): any admitted Zstd decode satisfies the 64 MiB output ceiling,
+    8 MiB window cap, 2M sequence cap, and `max(256 KiB, 20x)` expansion bound. -/
+theorem zstd_budget_sound_ceiling (rawLen outLen winBytes seqCnt : Int)
+    (hok : zstdBudgetOk rawLen outLen winBytes seqCnt = true) :
+    0 ≤ rawLen ∧ 0 ≤ outLen ∧ outLen ≤ 67108864 ∧
+    0 ≤ winBytes ∧ winBytes ≤ 8388608 ∧ 0 ≤ seqCnt ∧ seqCnt ≤ 2000000 ∧
+    (outLen ≤ 262144 ∨ outLen ≤ rawLen * 20) := by
+  unfold zstdBudgetOk at hok
+  dsimp only at hok
+  simp only [decide_eq_true_eq] at hok
+  split at hok <;> omega
+
+/-- Theorem 318 (Zstd Bomb Ratio & Oversize Rejection): outputs above 64 MiB, outputs exceeding both
+    256 KiB and 20x raw length, or negative lengths fail closed. -/
+theorem zstd_bomb_ratio_and_oversize_rejected (rawLen outLen winBytes seqCnt : Int)
+    (hbad : rawLen < 0 ∨ outLen < 0 ∨ outLen > 67108864 ∨ (outLen > 262144 ∧ outLen > rawLen * 20)) :
+    zstdBudgetOk rawLen outLen winBytes seqCnt = false := by
+  unfold zstdBudgetOk
+  dsimp only
+  simp only [decide_eq_false_iff_not]
+  split <;> omega
+
+/-- Theorem 319 (Zstd Window & Sequence Cap Rejection): windows above 8 MiB or sequence counts above
+    2,000,000 (or negative values) fail closed. -/
+theorem zstd_window_and_seq_cap_rejected (rawLen outLen winBytes seqCnt : Int)
+    (hbad : winBytes < 0 ∨ winBytes > 8388608 ∨ seqCnt < 0 ∨ seqCnt > 2000000) :
+    zstdBudgetOk rawLen outLen winBytes seqCnt = false := by
+  unfold zstdBudgetOk
+  dsimp only
+  simp only [decide_eq_false_iff_not]
+  split <;> omega
+
+/-- Theorem 320 (Zstd Budget Monotonicity): shrinking valid non-negative output, window, and sequence
+    counts preserves admission. -/
+theorem zstd_budget_monotone_out_win_seq (rawLen out1 out2 win1 win2 seq1 seq2 : Int)
+    (ho0 : 0 ≤ out1) (hole : out1 ≤ out2)
+    (hw0 : 0 ≤ win1) (hwle : win1 ≤ win2)
+    (hs0 : 0 ≤ seq1) (hsle : seq1 ≤ seq2)
+    (hok : zstdBudgetOk rawLen out2 win2 seq2 = true) :
+    zstdBudgetOk rawLen out1 win1 seq1 = true := by
+  unfold zstdBudgetOk at *
+  dsimp only at *
+  simp only [decide_eq_true_eq] at *
+  split at hok <;> simp_all <;> omega
+
+/-- Theorem 321 (Zstd-to-Brotli Non-Escalation Composition): any admitted Zstd decode with a valid
+    Brotli window (`0 <= winBits <= 22`) also satisfies the 64 MiB Brotli ceiling. -/
+theorem zstd_budget_composes_with_brotli_window (rawLen outLen winBytes seqCnt winBits : Int)
+    (hw : 0 ≤ winBits ∧ winBits ≤ 22)
+    (hok : zstdBudgetOk rawLen outLen winBytes seqCnt = true) :
+    brotliBudgetOk rawLen outLen 67108864 winBits = true := by
+  unfold zstdBudgetOk at hok
+  unfold brotliBudgetOk
+  dsimp only at hok ⊢
+  simp only [decide_eq_true_eq] at hok ⊢
+  split at hok <;> simp_all <;> omega
+
+/-- AOSN1 network zone SSRF and cloud-metadata confinement predicate matching `sec-aosn1-zone-ok`.
+    Zones: 0=public, 1=lan, 2=loopback, >=3=denied/reserved. -/
+def aosn1ZoneOk (zone allowLan isLoopback isMeta : Int) : Bool :=
+  decide (isMeta = 0 ∧ 0 ≤ zone ∧
+          (zone = 0 ∨ (zone = 1 ∧ allowLan = 1) ∨ (zone = 2 ∧ isLoopback = 1)))
+
+/-- Theorem 322 (AOSN1 Cloud-Metadata Unconditional Denial): any cloud-metadata target (`isMeta != 0`)
+    is rejected regardless of zone, LAN policy, or loopback flag. -/
+theorem aosn1_metadata_unconditionally_denied (zone allowLan isLoopback isMeta : Int)
+    (hmeta : isMeta ≠ 0) :
+    aosn1ZoneOk zone allowLan isLoopback isMeta = false := by
+  unfold aosn1ZoneOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 323 (AOSN1 Reserved & Negative Zone Denial): negative zones or reserved zones (`>= 3`)
+    unconditionally fail closed. -/
+theorem aosn1_reserved_and_negative_zone_denied (zone allowLan isLoopback isMeta : Int)
+    (hbad : zone < 0 ∨ zone ≥ 3) :
+    aosn1ZoneOk zone allowLan isLoopback isMeta = false := by
+  unfold aosn1ZoneOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 324 (AOSN1 Default-Policy Non-Escalation): with `allowLan = 0` and `isLoopback = 0`,
+    only public internet destinations (`zone = 0`) can ever be admitted. -/
+theorem aosn1_lan_and_loopback_non_escalation (zone isMeta : Int)
+    (hok : aosn1ZoneOk zone 0 0 isMeta = true) :
+    zone = 0 ∧ isMeta = 0 := by
+  unfold aosn1ZoneOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 325 (AOSN1 Policy Monotonicity): tightening binary LAN/loopback permissions never admits
+    a destination that the looser policy rejected. -/
+theorem aosn1_zone_monotone_policy (zone lan1 lan2 lb1 lb2 isMeta : Int)
+    (hlan : 0 ≤ lan1 ∧ lan1 ≤ lan2 ∧ lan2 ≤ 1)
+    (hlb : 0 ≤ lb1 ∧ lb1 ≤ lb2 ∧ lb2 ≤ 1)
+    (hok : aosn1ZoneOk zone lan1 lb1 isMeta = true) :
+    aosn1ZoneOk zone lan2 lb2 isMeta = true := by
+  unfold aosn1ZoneOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 326 (AOSN1 + Form URL Composition): an admitted AOSN1 zone paired with an admitted form
+    URL guarantees non-metadata routing, bounded zone (`0 <= zone <= 2`), HTTP/HTTPS scheme, and
+    bounded URL length (`1 <= urlLen <= 4096`). -/
+theorem aosn1_zone_sound_and_form_url_compose (zone allowLan isLoopback isMeta schemeCode urlLen : Int)
+    (hz : aosn1ZoneOk zone allowLan isLoopback isMeta = true)
+    (hf : formUrlOk schemeCode urlLen = true) :
+    isMeta = 0 ∧ 0 ≤ zone ∧ zone ≤ 2 ∧
+    (schemeCode = 1 ∨ schemeCode = 2) ∧ 1 ≤ urlLen ∧ urlLen ≤ 4096 := by
+  unfold aosn1ZoneOk at hz
+  unfold formUrlOk at hf
+  simp only [decide_eq_true_eq] at hz hf
+  omega
+
+/-- AOSD1 tab sub-surface confinement predicate matching `sec-aosd1-tab-sub-ok`. -/
+def aosd1TabSubOk (kind inMask holder quarantined : Int) : Bool :=
+  decide (kind = 1 ∧ inMask = 0 ∧ (holder = 3 ∨ holder = 4) ∧ quarantined = 0)
+
+/-- Theorem 327 (AOSD1 Tab Sub-Surface Sound Confinement): every admitted tab surface is `KIND-SUB`
+    (1), holds zero direct input mask (`c_in_mask = 0`), has holder in `{3, 4}`, and is unquarantined. -/
+theorem aosd1_tab_sub_sound_confinement (kind inMask holder quarantined : Int)
+    (hok : aosd1TabSubOk kind inMask holder quarantined = true) :
+    kind = 1 ∧ inMask = 0 ∧ (holder = 3 ∨ holder = 4) ∧ quarantined = 0 := by
+  unfold aosd1TabSubOk at hok
+  simp only [decide_eq_true_eq] at hok
+  exact hok
+
+/-- Theorem 328 (AOSD1 Zero Input Mask Non-Escalation): any non-zero `c_in_mask` is unconditionally
+    rejected so a tab surface can never claim raw compositor input authority. -/
+theorem aosd1_tab_sub_nonzero_input_mask_denied (kind inMask holder quarantined : Int)
+    (hmask : inMask ≠ 0) :
+    aosd1TabSubOk kind inMask holder quarantined = false := by
+  unfold aosd1TabSubOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 329 (AOSD1 Fail-Closed Boundary): non-subsurface kinds, unauthorized holders, or
+    quarantined surfaces unconditionally fail closed. -/
+theorem aosd1_tab_sub_quarantined_or_bad_kind_denied (kind inMask holder quarantined : Int)
+    (hbad : kind ≠ 1 ∨ (holder ≠ 3 ∧ holder ≠ 4) ∨ quarantined ≠ 0) :
+    aosd1TabSubOk kind inMask holder quarantined = false := by
+  unfold aosd1TabSubOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 330 (AOSD1 Quarantine Monotonicity): setting `quarantined = 1` unconditionally revokes
+    sub-surface admission regardless of kind, input mask, or holder. -/
+theorem aosd1_tab_sub_quarantine_monotone (kind inMask holder : Int) :
+    aosd1TabSubOk kind inMask holder 1 = false := by
+  unfold aosd1TabSubOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 331 (AOSD1 + Frame Quarantine Composition): a quarantined tab surface cannot be admitted
+    by AOSD1 and its quarantined frame (state 6) cannot be received (`op = 3`) by the compositor. -/
+theorem aosd1_tab_sub_composes_with_frame_quarantine (kind inMask holder ownerGen callerGen : Int) :
+    aosd1TabSubOk kind inMask holder 1 = false ∧ frameStep 6 ownerGen callerGen 3 < 0 := by
+  refine ⟨aosd1_tab_sub_quarantine_monotone kind inMask holder, ?_⟩
+  exact frame_quarantined_never_published ownerGen callerGen 3 (Or.inr (Or.inr (Or.inl rfl)))
+
+/-- Audio PCM decoder bounds predicate matching `sec-audio-pcm-ok`. -/
+def audioPcmOk (rate channels frames maxFrames : Int) : Bool :=
+  decide (8000 ≤ rate ∧ rate ≤ 96000 ∧ 1 ≤ channels ∧ channels ≤ 2 ∧
+          0 ≤ maxFrames ∧ maxFrames ≤ 4800000 ∧ 0 ≤ frames ∧ frames ≤ maxFrames)
+
+/-- Theorem 332 (Audio PCM Sound Sample & Byte Ceiling): every admitted PCM stream has valid sample
+    rate `[8000, 96000]`, at most `9,600,000` samples, and at most `19,200,000` 16-bit PCM bytes. -/
+theorem audio_pcm_sound_sample_and_byte_ceiling (rate channels frames maxFrames : Int)
+    (hok : audioPcmOk rate channels frames maxFrames = true) :
+    8000 ≤ rate ∧ rate ≤ 96000 ∧
+    0 ≤ frames * channels ∧ frames * channels ≤ 9600000 ∧ frames * channels * 2 ≤ 19200000 := by
+  unfold audioPcmOk at hok
+  simp only [decide_eq_true_eq] at hok
+  rcases hok with ⟨hr1, hr2, hc1, hc2, _, hm2, hf1, hfm⟩
+  have hch : channels = 1 ∨ channels = 2 := by omega
+  rcases hch with rfl | rfl <;> omega
+
+/-- Theorem 333 (Audio PCM Rate & Channel Fail-Closed): sample rates outside `[8000, 96000]` or
+    channel counts outside `{1, 2}` fail closed. -/
+theorem audio_pcm_bad_rate_or_channels_rejected (rate channels frames maxFrames : Int)
+    (hbad : rate < 8000 ∨ rate > 96000 ∨ channels < 1 ∨ channels > 2) :
+    audioPcmOk rate channels frames maxFrames = false := by
+  unfold audioPcmOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 334 (Audio PCM Frame Overflow & Negative Rejection): negative frame counts, frames
+    exceeding `maxFrames`, or `maxFrames > 4,800,000` fail closed. -/
+theorem audio_pcm_frame_overflow_and_negative_rejected (rate channels frames maxFrames : Int)
+    (hbad : frames < 0 ∨ frames > maxFrames ∨ maxFrames < 0 ∨ maxFrames > 4800000) :
+    audioPcmOk rate channels frames maxFrames = false := by
+  unfold audioPcmOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 335 (Audio PCM Monotonicity): shrinking non-negative frame count or widening `maxFrames`
+    within `4,800,000` preserves admission. -/
+theorem audio_pcm_monotone_frames_and_max (rate channels f1 f2 m1 m2 : Int)
+    (hf0 : 0 ≤ f1) (hfle : f1 ≤ f2) (hmle : m1 ≤ m2) (hmcap : m2 ≤ 4800000)
+    (hok : audioPcmOk rate channels f2 m1 = true) :
+    audioPcmOk rate channels f1 m2 = true := by
+  unfold audioPcmOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 336 (Audio PCM Downmix Non-Escalation): downmixing stereo (`channels = 2`) to mono
+    (`channels = 1`) preserves admission and never increases sample count. -/
+theorem audio_pcm_channel_downmix_non_escalation (rate frames maxFrames : Int)
+    (hok : audioPcmOk rate 2 frames maxFrames = true) :
+    audioPcmOk rate 1 frames maxFrames = true ∧ frames * 1 ≤ frames * 2 := by
+  unfold audioPcmOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- PDF page and byte budget predicate matching `sec-pdf-page-budget-ok`. -/
+def pdfPageBudgetOk (pages bytes maxPages maxBytes : Int) : Bool :=
+  decide (1 ≤ maxPages ∧ maxPages ≤ 32 ∧ 1 ≤ pages ∧ pages ≤ maxPages ∧
+          1 ≤ maxBytes ∧ maxBytes ≤ 4194304 ∧ 0 ≤ bytes ∧ bytes ≤ maxBytes)
+
+/-- Theorem 337 (PDF Page & Byte Sound Ceiling): every admitted PDF has `1 <= pages <= 32` and
+    `0 <= bytes <= 4,194,304` (4 MiB). -/
+theorem pdf_page_budget_sound_ceiling (pages bytes maxPages maxBytes : Int)
+    (hok : pdfPageBudgetOk pages bytes maxPages maxBytes = true) :
+    1 ≤ pages ∧ pages ≤ 32 ∧ 0 ≤ bytes ∧ bytes ≤ 4194304 := by
+  unfold pdfPageBudgetOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 338 (PDF Overflow & Zero Rejection): zero/negative pages, pages above `maxPages`,
+    negative bytes, bytes above `maxBytes`, or caps above `(32, 4 MiB)` fail closed. -/
+theorem pdf_page_budget_overflow_and_zero_rejected (pages bytes maxPages maxBytes : Int)
+    (hbad : pages ≤ 0 ∨ pages > maxPages ∨ maxPages ≤ 0 ∨ maxPages > 32 ∨
+            bytes < 0 ∨ bytes > maxBytes ∨ maxBytes ≤ 0 ∨ maxBytes > 4194304) :
+    pdfPageBudgetOk pages bytes maxPages maxBytes = false := by
+  unfold pdfPageBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 339 (PDF Budget Monotonicity): fewer pages (`>= 1`) and fewer bytes (`>= 0`) preserve
+    PDF admission. -/
+theorem pdf_page_budget_monotone_bytes_and_pages (p1 p2 b1 b2 maxPages maxBytes : Int)
+    (hp1 : 1 ≤ p1) (hple : p1 ≤ p2) (hb0 : 0 ≤ b1) (hble : b1 ≤ b2)
+    (hok : pdfPageBudgetOk p2 b2 maxPages maxBytes = true) :
+    pdfPageBudgetOk p1 b1 maxPages maxBytes = true := by
+  unfold pdfPageBudgetOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 340 (PDF Ceiling Non-Escalation): attempting to raise `maxPages > 32` or
+    `maxBytes > 4194304` cannot escalate the PDF budget and always fails closed. -/
+theorem pdf_page_budget_ceiling_non_escalation (pages bytes maxPages maxBytes : Int)
+    (hesc : maxPages > 32 ∨ maxBytes > 4194304) :
+    pdfPageBudgetOk pages bytes maxPages maxBytes = false := by
+  unfold pdfPageBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 341 (PDF + Embedded Image RGBA Composition): an admitted PDF combined with an admitted
+    embedded image keeps total raw PDF + decoded RGBA allocation `<= 20 MiB` (`20,971,520` bytes). -/
+theorem pdf_page_budget_composes_with_img_rgba_cap (pages bytes maxPages maxBytes w h maxDim : Int)
+    (hpdf : pdfPageBudgetOk pages bytes maxPages maxBytes = true)
+    (himg : imgDimClampOk w h maxDim = true) :
+    bytes + w * h * 4 ≤ 20971520 := by
+  have hp := pdf_page_budget_sound_ceiling pages bytes maxPages maxBytes hpdf
+  have hi := img_dim_clamp_rgba_overflow_free w h maxDim himg
+  omega
+
+/-- Origin-isolated localStorage write quota predicate matching `sec-storage-origin-ok`. -/
+def storageOriginOk (sameOrigin curKeys curBytes addBytes : Int) : Bool :=
+  decide (sameOrigin = 1 ∧ 0 ≤ curKeys ∧ curKeys < 64 ∧
+          0 ≤ curBytes ∧ 0 ≤ addBytes ∧ addBytes ≤ 4096 ∧ curBytes + addBytes ≤ 65536)
+
+/-- Theorem 342 (localStorage Cross-Origin Unconditional Denial): any cross-origin write
+    (`sameOrigin != 1`) is unconditionally rejected regardless of available quota. -/
+theorem storage_origin_cross_origin_denied (sameOrigin curKeys curBytes addBytes : Int)
+    (hcross : sameOrigin ≠ 1) :
+    storageOriginOk sameOrigin curKeys curBytes addBytes = false := by
+  unfold storageOriginOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 343 (localStorage Quota & Negative Fail-Closed): key count `>= 64`, value `> 4 KiB`,
+    cumulative bytes `> 64 KiB`, or any negative argument fails closed. -/
+theorem storage_origin_quota_and_negative_rejected (sameOrigin curKeys curBytes addBytes : Int)
+    (hbad : curKeys < 0 ∨ curKeys ≥ 64 ∨ curBytes < 0 ∨ addBytes < 0 ∨
+            addBytes > 4096 ∨ curBytes + addBytes > 65536) :
+    storageOriginOk sameOrigin curKeys curBytes addBytes = false := by
+  unfold storageOriginOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 344 (localStorage Step Preserves Quota Ceiling): every admitted write preserves
+    `curKeys + 1 <= 64`, `addBytes <= 4096`, and `curBytes + addBytes <= 65536`. -/
+theorem storage_origin_step_preserves_ceiling (sameOrigin curKeys curBytes addBytes : Int)
+    (hok : storageOriginOk sameOrigin curKeys curBytes addBytes = true) :
+    sameOrigin = 1 ∧ curKeys + 1 ≤ 64 ∧ addBytes ≤ 4096 ∧ curBytes + addBytes ≤ 65536 := by
+  unfold storageOriginOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 345 (localStorage Usage Monotonicity): lower non-negative key count, current usage,
+    or write size preserves admission. -/
+theorem storage_origin_monotone_usage (sameOrigin k1 k2 b1 b2 a1 a2 : Int)
+    (hk0 : 0 ≤ k1) (hkle : k1 ≤ k2)
+    (hb0 : 0 ≤ b1) (hble : b1 ≤ b2)
+    (ha0 : 0 ≤ a1) (hale : a1 ≤ a2)
+    (hok : storageOriginOk sameOrigin k2 b2 a2 = true) :
+    storageOriginOk sameOrigin k1 b1 a1 = true := by
+  unfold storageOriginOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 346 (localStorage + Tab Slot Composition): an admitted storage write from a valid
+    multi-tab slot guarantees same-origin confinement, slot `< 16`, and post-write total `<= 64 KiB`. -/
+theorem storage_origin_composes_with_tab_slot (sameOrigin curKeys curBytes addBytes tabCount slot : Int)
+    (hs : storageOriginOk sameOrigin curKeys curBytes addBytes = true)
+    (ht : tabSlotOk tabCount slot = true) :
+    sameOrigin = 1 ∧ 0 ≤ slot ∧ slot < 16 ∧ curBytes + addBytes ≤ 65536 := by
+  have h1 := storage_origin_step_preserves_ceiling sameOrigin curKeys curBytes addBytes hs
+  have h2 := tab_slot_implies_in_bounds tabCount slot ht
+  omega
+
 end AlienBrowserSec

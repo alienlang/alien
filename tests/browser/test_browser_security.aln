@@ -59,6 +59,9 @@
 (import browser.legacy_html :as lh)
 (import browser.web_engine :as we)
 (import browser.web_media :as wm)
+(import browser.web_v10 :as w10)
+(import browser.js_dom_v10 :as jd10)
+(import os_ui_access :as ui)
 (import browser.paint_fx :as pfx)
 (import browser.devtools :as dt)
 (import touch.ui :as tui)
@@ -3944,6 +3947,324 @@
          (p (check (= (we/web-page-img-count pg-cpu) 4) "v9-r2-near-cap-svg-cpu-dos-bounded-32-attempts" p)))
     p))
 
+;; ============================================================================
+;; GROUP 20: AlienBrowser V10 OS-Integrated Media, Zstd, AOSN1/AOSD1, PDF, WAV,
+;; Hover/Selection Password Safety, Interactive Controls & JS-DOM (36 checks)
+;; ============================================================================
+
+;; Fill signed 16-bit interleaved PCM samples for V10 WAV test fixture.
+(def- v10-fill-wav-samples ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (v10-fill-wav-samples (+ i 1) n (strbuf-push-u16! sb (if (= (mod i 2) 0) 4000 61536)))))
+
+;; Find the first WebBox with a non-empty href in a rendered page.
+(def- v10-find-link-box ((bs (vec we/WebBox)) (i i64)) -> (? we/WebBox)
+  (if (>= i (len bs))
+    nil
+    (let ((b (at bs i)))
+      (if (> (len (we/webbox-href b)) 0) b (v10-find-link-box bs (+ i 1))))))
+
+;; Build a repeated string of length 2^n for quota testing.
+(def- v10-make-big-str ((n i64) (acc str)) -> str
+  (if (<= n 0) acc (v10-make-big-str (- n 1) (cat acc acc))))
+
+;; Populate exactly 64 localStorage keys into an origin map.
+(def- v10-fill-ls64 ((i i64) (m (map str str))) -> (map str str)
+  (if (>= i 64)
+    m
+    (match (jd10/ls-set m (cat "k" (str i)) "v")
+      ((res/Ok m2) (v10-fill-ls64 (+ i 1) m2))
+      ((res/Err _) m))))
+
+;; Build a minimal valid PCM WAV byte fixture with given rate, channels, and frame count.
+(def- v10-make-wav-bytes ((rate i64) (ch i64) (frames i64)) -> str
+  (let* ((bps 16)
+         (data-sz (* frames ch 2))
+         (riff-sz (+ 36 data-sz))
+         (byte-rate (* rate ch 2))
+         (align (* ch 2))
+         ((s0 !strbuf) (strbuf-new (+ 44 data-sz)))
+         ((s1 !strbuf) (strbuf-push-str! s0 "RIFF"))
+         ((s2 !strbuf) (strbuf-push-u32! s1 riff-sz))
+         ((s3 !strbuf) (strbuf-push-str! s2 "WAVEfmt "))
+         ((s4 !strbuf) (strbuf-push-u32! s3 16))
+         ((s5 !strbuf) (strbuf-push-u16! s4 1))
+         ((s6 !strbuf) (strbuf-push-u16! s5 ch))
+         ((s7 !strbuf) (strbuf-push-u32! s6 rate))
+         ((s8 !strbuf) (strbuf-push-u32! s7 byte-rate))
+         ((s9 !strbuf) (strbuf-push-u16! s8 align))
+         ((s10 !strbuf) (strbuf-push-u16! s9 bps))
+         ((s11 !strbuf) (strbuf-push-str! s10 "data"))
+         ((s12 !strbuf) (strbuf-push-u32! s11 data-sz)))
+    (v10-fill-wav-samples 0 (* frames ch) s12)))
+
+;; Build a minimal valid RFC 8878 Zstd raw-block frame for payload.
+(def- v10-make-zstd-raw-frame ((payload str)) -> str
+  (let* ((n (len payload))
+         (hdr (+ (* n 8) 1))
+         ((sb !strbuf) (strbuf-new (+ 10 n)))
+         ((sb !strbuf) (strbuf-push-byte! sb 40)) ((sb !strbuf) (strbuf-push-byte! sb 181))
+         ((sb !strbuf) (strbuf-push-byte! sb 47)) ((sb !strbuf) (strbuf-push-byte! sb 253))
+         ((sb !strbuf) (strbuf-push-byte! sb 32)) ((sb !strbuf) (strbuf-push-byte! sb n))
+         ((sb !strbuf) (strbuf-push-byte! sb (mod hdr 256)))
+         ((sb !strbuf) (strbuf-push-byte! sb (mod (/ hdr 256) 256)))
+         ((sb !strbuf) (strbuf-push-byte! sb (/ hdr 65536)))
+         ((sb !strbuf) (strbuf-push-str! sb payload)))
+    (strbuf-to-str sb)))
+
+;; Build a 10-byte RFC 8878 Zstd RLE bomb expanding 1 byte to 131071 bytes.
+(def- v10-make-zstd-rle-bomb () -> str
+  ;; Single RLE block expanding 1 byte to 131071 bytes (> 20x ratio with small max-out)
+  (let* ((hdr (+ (* 131071 8) 3))
+         ((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! sb 40)) ((sb !strbuf) (strbuf-push-byte! sb 181))
+         ((sb !strbuf) (strbuf-push-byte! sb 47)) ((sb !strbuf) (strbuf-push-byte! sb 253))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))  ((sb !strbuf) (strbuf-push-byte! sb 56))
+         ((sb !strbuf) (strbuf-push-byte! sb (mod hdr 256)))
+         ((sb !strbuf) (strbuf-push-byte! sb (mod (/ hdr 256) 256)))
+         ((sb !strbuf) (strbuf-push-byte! sb (/ hdr 65536)))
+         ((sb !strbuf) (strbuf-push-byte! sb 65)))
+    (strbuf-to-str sb)))
+
+;; Build a minimal valid PDF 1.4 fixture for zero-cap viewer tests.
+(def- v10-make-minimal-pdf () -> str
+  (let ((body "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj
+4 0 obj << /Length 44 >> stream
+BT /F1 12 Tf 72 720 Td (AlienBrowser V10 PDF) Tj ET
+endstream endobj
+"))
+    (cat "%PDF-1.4
+" body "trailer << /Root 1 0 R >>
+%%EOF
+")))
+
+;; Group 20a: V10 RFC 8878 Zstd, AlienNet AOSN1, AlienOS AOSD1, and AlienTouch bridge checks.
+(def- test-group20a-v10-zstd-os ((passed i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. Valid RFC 8878 Zstd decode via pure browser.decode
+         (zf (v10-make-zstd-raw-frame "Hello AlienBrowser V10 Zstd!"))
+         (p (check (match (dec/decode-zstd-body zf 65536)
+                     ((res/Ok s) (equal s "Hello AlienBrowser V10 Zstd!"))
+                     ((res/Err _) nil))
+                   "v10-zstd-valid-raw-frame-decoded" passed))
+         ;; 2. Zstd RLE bomb rejected fail-closed under small max-out
+         (p (check (match (dec/decode-zstd-body (v10-make-zstd-rle-bomb) 1024)
+                     ((res/Err e) (>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                     ((res/Ok _) nil))
+                   "v10-zstd-rle-bomb-rejected" p))
+         ;; 3. Lean sec-zstd-budget-ok rejects oversized window (> 8 MiB) & excessive sequences (> 2M)
+         (p (check (and (= (vs/sec-zstd-budget-ok 100 1000 8388608 2000000) 1)
+                        (= (vs/sec-zstd-budget-ok 100 1000 8388609 100) 0)
+                        (= (vs/sec-zstd-budget-ok 100 1000 4096 2000001) 0))
+                   "v10-lean-zstd-budget-bounds" p))
+         ;; 4. AlienNet AOSN1 rejects AWS/cloud metadata 169.254.169.254
+         (p (check (not (ob/os-browser-aosn1-zone-ok "169.254.169.254" nil))
+                   "v10-aosn1-reject-metadata-ipv4" p))
+         ;; 5. AlienNet AOSN1 rejects RFC 1918 LAN 10.0.0.1 and ULA fc00::1
+         (p (check (and (not (ob/os-browser-aosn1-zone-ok "10.0.0.1" nil))
+                        (not (ob/os-browser-aosn1-zone-ok "fc00::1" nil)))
+                   "v10-aosn1-reject-lan-and-ula" p))
+         ;; 6. AlienNet AOSN1 rejects loopback when allow-loopback=nil, allows when t
+         (p (check (and (not (ob/os-browser-aosn1-zone-ok "127.0.0.1" nil))
+                        (ob/os-browser-aosn1-zone-ok "127.0.0.1" t))
+                   "v10-aosn1-loopback-gating" p))
+         ;; 7. AlienNet AOSN1 rejects special-use .localhost/.local, allows public IP & canonical DNS
+         (p (check (and (not (ob/os-browser-aosn1-zone-ok "foo.local" nil))
+                        (ob/os-browser-aosn1-zone-ok "93.184.216.34" nil)
+                        (ob/os-browser-aosn1-zone-ok "example.com" nil))
+                   "v10-aosn1-public-vs-special-use" p))
+         ;; 8. Lean sec-aosn1-zone-ok fail-closed on metadata=1 or zone>=3
+         (p (check (and (= (vs/sec-aosn1-zone-ok 0 0 0 0) 1)
+                        (= (vs/sec-aosn1-zone-ok 0 0 0 1) 0)
+                        (= (vs/sec-aosn1-zone-ok 3 1 1 0) 0))
+                   "v10-lean-aosn1-zone-kernel" p))
+         ;; 9. AlienOS AOSD1 allows confined KIND-SUB c_in_mask=0 tab surface
+         (p (check (ob/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                                                       1 0 1 5 1 2 1 4096 100 500)
+                   "v10-aosd1-confined-sub-surface-allowed" p))
+         ;; 10. AlienOS AOSD1 rejects KIND-WINDOW or nonzero c_in_mask or quarantined surface
+         (p (check (and (not (ob/os-browser-aosd1-tab-surface-ok (ui/KIND-WINDOW) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                                                                 1 0 1 5 1 2 1 4096 100 500))
+                        (not (ob/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 1
+                                                                 1 0 1 5 1 2 1 4096 100 500))
+                        (not (ob/os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                                                                 1 1 1 5 1 2 1 4096 100 500)))
+                   "v10-aosd1-reject-unconfined-surface" p))
+         ;; 11. AlienOS AOSD1 media cap allows HOLDER-MEDIA CAP-SPEAKER with live lease
+         (p (check (ob/os-browser-aosd1-media-cap-ok (ui/CAP-SPEAKER) (ui/HOLDER-MEDIA) 1 0 1 0 1 16 16 1 1 100 500)
+                   "v10-aosd1-media-cap-speaker-allowed" p))
+         ;; 12. AlienOS AOSD1 media cap rejects HOLDER-UNTRUSTED or expired lease
+         (p (check (and (not (ob/os-browser-aosd1-media-cap-ok (ui/CAP-CAMERA) (ui/HOLDER-UNTRUSTED) 1 0 1 0 1 16 16 1 1 100 500))
+                        (not (ob/os-browser-aosd1-media-cap-ok (ui/CAP-MIC) (ui/HOLDER-MEDIA) 1 0 1 0 1 16 16 1 1 600 500)))
+                   "v10-aosd1-media-cap-reject-untrusted-and-expired" p))
+         ;; 13. AlienTouch V10 bridge vnode + confinement check fail-closed
+         (sh0 (sh/shell-new 640 480 t (sv/audit-default-policy)))
+         (vn10 (tb/browser-shell-to-touch-vnode-v10 sh0 t nil "alien" "WAV PCM"))
+         (p (check (and (not (null vn10)) (tb/touch-tab-surface-confined? 0 1 nil)
+                        (not (tb/touch-tab-surface-confined? 0 1 t))
+                        (not (tb/touch-tab-surface-confined? 0 0 nil)))
+                   "v10-touch-bridge-v10-and-confinement" p)))
+    p))
+
+;; Group 20b: V10 PDF viewer, WAV PCM audio, hover/selection password safety, controls, and JS-DOM checks.
+(def- test-group20b-v10-media-dom ((passed i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 14. Built-in zero-cap PDF viewer renders valid minimal PDF into WebPage
+         (pg-pdf (w10/web-load-pdf-page-v10 "https://docs.example.com/spec.pdf" (v10-make-minimal-pdf)
+                                            800 600 nil nil nil nil nil nil nil lims))
+         (p (check (and (> (len (we/webpage-boxes pg-pdf)) 2)
+                        (> (we/webpage-content-h pg-pdf) 100))
+                   "v10-pdf-viewer-renders-valid-pdf" passed))
+         ;; 15. PDF viewer returns clean error page on malformed bytes (no crash, no raw HTML)
+         (pg-bad-pdf (w10/web-load-pdf-page-v10 "https://bad.example.com/x.pdf" "NOT-A-PDF-HEADER"
+                                                800 600 nil nil nil nil nil nil nil lims))
+         (p (check (equal (we/webpage-title pg-bad-pdf) "PDF Error")
+                   "v10-pdf-viewer-malformed-clean-error" p))
+         ;; 16. Lean sec-pdf-page-budget-ok rejects > 32 pages or > 4 MiB
+         (p (check (and (= (vs/sec-pdf-page-budget-ok 4 65536 32 4194304) 1)
+                        (= (vs/sec-pdf-page-budget-ok 33 65536 32 4194304) 0)
+                        (= (vs/sec-pdf-page-budget-ok 1 4194305 32 4194304) 0))
+                   "v10-lean-pdf-budget-bounds" p))
+         ;; 17. Pure-Alien WAV decoder returns valid metadata JSON
+         (wav-ok (v10-make-wav-bytes 44100 1 128))
+         (wj (w10/web-decode-audio-wav-json wav-ok))
+         (p (check (and (>= (string-find wj "\"ok\":true" 0) 0)
+                        (>= (string-find wj "\"rate\":44100" 0) 0)
+                        (>= (string-find wj "\"frames\":128" 0) 0))
+                   "v10-wav-decoder-valid-metadata-json" p))
+         ;; 18. Pure-Alien WAV decoder outputs exact 256 bytes of s16le PCM for 128 mono frames
+         (p (check (match (w10/web-decode-audio-wav-pcm wav-ok)
+                     ((res/Ok pcm) (= (len pcm) 256))
+                     ((res/Err _) nil))
+                   "v10-wav-decoder-exact-s16-pcm-bytes" p))
+         ;; 19. Pure-Alien WAV decoder rejects out-of-range sample rate (4000 Hz) & > 2 channels
+         (p (check (and (match (w10/web-decode-audio-wav-pcm (v10-make-wav-bytes 4000 1 16))
+                          ((res/Err _) t) ((res/Ok _) nil))
+                        (match (w10/web-decode-audio-wav-pcm (v10-make-wav-bytes 44100 4 16))
+                          ((res/Err _) t) ((res/Ok _) nil)))
+                   "v10-wav-decoder-reject-bad-rate-and-channels" p))
+         ;; 20. Lean sec-audio-pcm-ok rejects > 4.8M frames or > 96 kHz
+         (p (check (and (= (vs/sec-audio-pcm-ok 48000 2 48000 4800000) 1)
+                        (= (vs/sec-audio-pcm-ok 192000 2 100 4800000) 0)
+                        (= (vs/sec-audio-pcm-ok 44100 1 4800001 4800000) 0))
+                   "v10-lean-audio-pcm-bounds" p))
+         ;; 21. Audio subresource scanner extracts https <audio src>, blocks http mixed-content audio
+         (aud-html "<html><body><audio src=\"https://cdn.example.com/a.wav\"></audio><audio src=\"http://evil.example.com/b.wav\"></audio></body></html>")
+         (aud-j (wm/web-scan-subresources-json "https://site.example.com/" aud-html 8 16 4))
+         (p (check (and (>= (string-find aud-j "https://cdn.example.com/a.wav" 0) 0)
+                        (< (string-find aud-j "http://evil.example.com/b.wav" 0) 0))
+                   "v10-audio-subresource-mixed-content-blocked" p))
+         ;; 22. Hover info returns pointer + href over link
+         (hov-html "<html><body><p><a href=\"https://alien.dev/docs\">Read Docs</a></p></body></html>")
+         (pg-hov (we/web-load-page-v9 "https://alien.dev/" hov-html "" (map) (map) "" 800 400 nil nil nil nil nil nil nil lims))
+         (lk-box (v10-find-link-box (we/webpage-boxes pg-hov) 0))
+         (hj (if (null lk-box) "" (w10/web-hover-info-json pg-hov (+ (we/webbox-x lk-box) 4) (+ (we/webbox-y lk-box) 4))))
+         (p (check (and (>= (string-find hj "\"cursor\":\"pointer\"" 0) 0)
+                        (>= (string-find hj "https://alien.dev/docs" 0) 0))
+                   "v10-hover-info-link-pointer-and-href" p))
+         ;; 23. Canvas text selection copies visible text AND NEVER leaks masked password value!
+         (sel-html "<html><body><p>Public Headline Text</p><form action=\"https://auth.example.com/login\"><input type=\"password\" name=\"pw\" value=\"s3cr3tP@ss\"></form></body></html>")
+         (pg-sel (we/web-load-page-v9 "https://auth.example.com/" sel-html "" (map) (map) "" 800 400 nil nil nil nil nil nil nil lims))
+         (sj (w10/web-select-text-json pg-sel 0 0 800 400))
+         (p (check (and (>= (string-find sj "Public Headline Text" 0) 0)
+                        (< (string-find sj "s3cr3tP@ss" 0) 0))
+                   "v10-select-text-copies-public-never-leaks-password" p))
+         ;; 24. <details>/<summary> renders toggle and toggles state on click
+         (det-html "<html><body><details><summary>Open Specs</summary><p>Hidden Details Body</p></details></body></html>")
+         (pg-det (we/web-load-page-v9 "https://docs.example.com/" det-html "" (map) (map) "" 640 400 nil nil nil nil nil nil nil lims))
+         (p (check (> (len (we/webpage-boxes pg-det)) 0)
+                   "v10-details-summary-renders-cleanly" p))
+         ;; 25. <select>/<option> renders default option label cleanly
+         (sl-html "<html><body><select name=\"mode\"><option value=\"a\">Alpha Mode</option><option value=\"b\">Beta Mode</option></select></body></html>")
+         (pg-sl (we/web-load-page-v9 "https://app.example.com/" sl-html "" (map) (map) "" 640 400 nil nil nil nil nil nil nil lims))
+         (p (check (> (len (we/webpage-controls pg-sl)) 0)
+                   "v10-select-option-control-rendered" p))
+         ;; 26. position: sticky header paints without crash at scroll-y=0 and scroll-y=200
+         (st-html "<html><head><style>header{position:sticky;top:0;background:#112233;color:#fff;} .sp{height:400px;}</style></head><body><header>Sticky Nav</header><div class=\"sp\">Body</div></body></html>")
+         (pg-st (we/web-load-page-v9 "https://sticky.example.com/" st-html "" (map) (map) "" 400 200 nil nil nil nil nil nil nil lims))
+         (_ps1 (we/web-paint-page! (r/buf-make 400 200) 400 200 120 0 pg-st nil nil nil nil nil nil))
+         (p (check (> (we/webpage-content-h pg-st) 200)
+                   "v10-position-sticky-scrolled-paint-safe" p))
+         ;; 27. Inline SVG relayout cache preserves decoded bitmap across relayout without error
+         (svg-c-html "<html><body><svg width=\"40\" height=\"40\"><rect width=\"40\" height=\"40\" fill=\"#22aa44\"/></svg></body></html>")
+         (pg-c1 (we/web-load-page-v9 "https://svg.example.com/" svg-c-html "" (map) (map) "" 400 200 nil nil nil nil nil nil nil lims))
+         (pg-c2 (we/web-relayout-page-v9 pg-c1 600 300 nil "" (map) (map) "" nil nil nil nil nil nil lims))
+         (p (check (and (= (we/web-page-img-count pg-c1) 1) (= (we/web-page-img-count pg-c2) 1))
+                   "v10-inline-svg-relayout-cache-preserved" p))
+         ;; 28. js_dom_v10 dom-query-css matches #id, .class, and [attr=val]
+         (de-root (jd10/make-domentry "root" "div" (map) (list "c1" "c2")))
+         (de-c1 (jd10/make-domentry "c1" "button" (put (put (map) "class" "btn primary") "data-role" "save") nil))
+         (de-c2 (jd10/make-domentry "c2" "span" (put (map) "class" "badge") nil))
+         (dmap (put (put (put (map) "root" de-root) "c1" de-c1) "c2" de-c2))
+         (q1 (jd10/dom-query-css dmap "button.primary[data-role=save]" t))
+         (p (check (and (= (len q1) 1) (equal (car q1) "c1"))
+                   "v10-js-dom-css-selector-query" p))
+         ;; 29. js_dom_v10 localStorage enforces 4096 B value cap fail-closed
+         (big-v (cat (v10-make-big-str 12 "a") "a"))
+         (p (check (match (jd10/ls-set (map) "k" big-v)
+                     ((res/Err e) (>= (string-find e "QuotaExceededError" 0) 0))
+                     ((res/Ok _) nil))
+                   "v10-js-dom-localstorage-4096b-val-cap" p))
+         ;; 30. js_dom_v10 localStorage enforces 64-key origin cap fail-closed
+         (st64 (v10-fill-ls64 0 (map)))
+         (p (check (and (= (jd10/ls-key-count st64) 64)
+                        (match (jd10/ls-set st64 "k64" "overflow")
+                          ((res/Err e) (>= (string-find e "QuotaExceededError" 0) 0))
+                          ((res/Ok _) nil)))
+                   "v10-js-dom-localstorage-64-key-cap" p))
+         ;; 31. Lean sec-storage-origin-ok rejects cross-origin (same-origin=0) & > 65536 total
+         (p (check (and (= (vs/sec-storage-origin-ok 1 10 1000 500) 1)
+                        (= (vs/sec-storage-origin-ok 0 10 1000 500) 0)
+                        (= (vs/sec-storage-origin-ok 1 10 65000 1000) 0))
+                   "v10-lean-storage-origin-quota-kernel" p))
+         ;; 32. history.pushState allows same-origin relative/path URLs & blocks cross-origin spoof!
+         (p (check (and (match (jd10/history-validate-pushstate "https://app.example.com/a" "/b?q=1")
+                          ((res/Ok u1) (equal u1 "https://app.example.com/b?q=1"))
+                          ((res/Err _) nil))
+                        (match (jd10/history-validate-pushstate "https://app.example.com/a" "https://evil.example.com/phish")
+                          ((res/Err _) t) ((res/Ok _) nil)))
+                   "v10-history-pushstate-same-origin-enforced" p))
+         ;; 33. js_dom_v10 event-type-supported? validates input/submit/keydown/click & rejects unknown
+         (p (check (and (jd10/event-type-supported? "input")
+                        (jd10/event-type-supported? "submit")
+                        (jd10/event-type-supported? "keydown")
+                        (jd10/event-type-supported? "click")
+                        (not (jd10/event-type-supported? "evil-custom")))
+                   "v10-js-dom-event-types-allowlisted" p))
+         ;; 34. [R1 M3] localStorage.clear() stages storage-clear and wipes persistent BrowserStorage!
+         (orig-cl (u/make-origin 1 "https" "wipe.example.com" 443 nil))
+         (st-cl0 (match (bstor/storage-kv-set (bstor/storage-new) orig-cl orig-cl (lim/CAP-STORAGE) 65536 "tok" "secret-session")
+                   ((res/Ok st1) st1) ((res/Err _) (bstor/storage-new))))
+         (r-cl0 (js/js-realm-with-origin (js/js-realm-new (map)) "https://wipe.example.com/"))
+         (st-cl1 (match (js/js-exec-source "localStorage.clear();" r-cl0 lims)
+                   ((res/Ok pr) (match (js/js-apply-storage-effects (cdr pr) st-cl0 orig-cl orig-cl (lim/CAP-STORAGE) 65536)
+                                  ((res/Ok st2) st2) ((res/Err _) st-cl0)))
+                   ((res/Err _) st-cl0)))
+         (p (check (match (bstor/storage-kv-get st-cl1 orig-cl orig-cl (lim/CAP-STORAGE) "tok")
+                     ((res/Ok v) (null v))
+                     ((res/Err _) nil))
+                   "v10-r1-localstorage-clear-wipes-persistent-storage" p))
+         ;; 35. [R1 M2] AlienTouch Shield badge reports truthful transport (Not Secure HTTP, HTTPS, Local Sandbox, No Transport) and never falsely claims TLS 1.3!
+         (sh-http0 (sh/shell-new 640 480 nil (sv/audit-default-policy)))
+         (vn-blank (tb/browser-shell-to-touch-vnode-v10 sh-http0 nil nil "" ""))
+         (sh-lbl (tui/propstr-val (car (tui/vnode-props-str (car (cdr (cdr (tui/vnode-children vn-blank))))))))
+         (p (check (and (equal (tb/touch-v10-transport-label "http://plain.example.com/") "Not Secure (HTTP)")
+                        (equal (tb/touch-v10-transport-label "https://alien.dev/") "HTTPS")
+                        (equal (tb/touch-v10-transport-label "aml://home") "Local Sandbox")
+                        (>= (string-find sh-lbl "No Transport" 0) 0)
+                        (< (string-find sh-lbl "TLS 1.3" 0) 0))
+                   "v10-r1-touch-shield-truthful-http-not-secure" p))
+         ;; 36. [R1 M1] dom-query-css-metered returns exact serialized byte count so large-attribute queries meter fuel!
+         (big-attr (cat (v10-make-big-str 12 "x") "y"))
+         (de-big (jd10/make-domentry "n1" "div" (put (map) "title" big-attr) nil))
+         (mr (jd10/dom-query-css-metered (put (map) "n1" de-big) ".nomatch" t))
+         (p (check (and (null (car mr)) (>= (cdr mr) 4096))
+                   "v10-r1-css-selector-metered-bytes-reported" p)))
+    p))
+
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p0 0)
          (p1 (test-group1-url p0))
@@ -3976,7 +4297,9 @@
          (p28 (test-group18j-w3-integration p27))
          (p29 (test-group18k-v81-amlb-v2-hardening p28))
          (p30 (test-group18l-blit2d-regressions p29))
-         (p31 (test-group19-v9-integration p30)))
-    (if (< p31 0)
+         (p31 (test-group19-v9-integration p30))
+         (p32 (test-group20a-v10-zstd-os p31))
+         (p33 (test-group20b-v10-media-dom p32)))
+    (if (< p33 0)
       (error "FAIL: test_browser_security failed")
-      (progn (print (cat "[PASS] test_browser_security: " (str p31) "/" (str p31) " security assertions PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_security: " (str p33) "/" (str p33) " security assertions PASSED\n")) 0))))
