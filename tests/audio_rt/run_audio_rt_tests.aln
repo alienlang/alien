@@ -214,7 +214,9 @@
 ;; redefined definition, a theorem hidden behind a comment, Init-only breaches with a tab and behind a comment, an
 ;; indented `variable`, a string literal that hides a comment marker, a definition declared after a tactic on the
 ;; same line (it would shadow `min` in later statements), a weakened theorem behind a `/--/` copy of its statement
-;; (`doc-fake-copy`), and a one-byte edit must each be rejected or seen as stale.
+;; (`doc-fake-copy`), a `/-/- -/` comment-desync hidden `def`, char/comment/operator/numeral token-gluing bypasses
+;; (`'a'def`, `'a'/- -/def`, `!sorry`, `1def`), an Init-only `assert_not_exists` command, and a one-byte edit must
+;; each be rejected or seen as stale.
 (def- gate-negatives ((model str) (contract str)) -> bool !io
   (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
          (recupd (replace-once model "contents { r with mem := writes r.N r.mem r.P xs } = contents r"
@@ -229,10 +231,22 @@
                                 "theorem pad : True := by\n  let _x := \"/-\"\n  trivial\n-- -/\ntheorem split_invariant "))
          (midshadow (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
                                   "  congr 2\n  omega def min (a b : Nat) : Nat := a\n\n/-- The protocol state"))
-         (docfake (doc-fake-copy model)))
+         (docfake (doc-fake-copy model))
+         (opdesync (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                 "  congr 2\n  omega\n\n/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n\n/-- The protocol state"))
+         (chardef (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'def hidden_char_def (n : Nat) : Nat := n\n"))
+         (charcmt (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"))
+         (bangsorry (replace-once model "  exact bmod_of_inR x h\n" "  have _ : Bool := !sorry\n  exact bmod_of_inR x h\n"))
+         (numdef (replace-once model "  exact bmod_of_inR x h\n"
+                               "  exact (fun (_ : Nat) => bmod_of_inR x h) 1def hidden_num_def (n : Nat) : Nat := n\n"))
+         (initcmd (replace-once model "  exact bmod_of_inR x h\n"
+                                "  exact bmod_of_inR x h assert_not_exists NonExistentFoo\n")))
     (cond
       ((or (equal weak "") (equal recupd "") (equal gone "") (equal redef "") (equal hidden "") (equal varhide "")
-           (equal strhide "") (equal midshadow "") (equal docfake ""))
+           (equal strhide "") (equal midshadow "") (equal docfake "") (equal opdesync "") (equal chardef "")
+           (equal charcmt "") (equal bangsorry "") (equal numdef "") (equal initcmd ""))
        (gate-fail "negative test setup: a mutation target is missing from the model"))
       ((not (model-rejected-p weak contract)) (gate-fail "a weakened group_atomic statement was accepted"))
       ((not (model-rejected-p recupd contract)) (gate-fail "a weakened writes_invisible statement was accepted"))
@@ -245,10 +259,16 @@
       ((not (model-rejected-p strhide contract)) (gate-fail "a string literal hiding a comment marker was accepted"))
       ((not (model-rejected-p midshadow contract)) (gate-fail "a definition declared after a tactic on the same line was accepted"))
       ((not (model-rejected-p docfake contract)) (gate-fail "a weakened ring_protocol behind a /--/ copy of its statement was accepted"))
+      ((not (model-rejected-p opdesync contract)) (gate-fail "a def behind /-/- -/ comment opener desync was accepted"))
+      ((not (model-rejected-p chardef contract)) (gate-fail "a def glued to a char literal ('a'def) was accepted"))
+      ((not (model-rejected-p charcmt contract)) (gate-fail "a def separated from a char literal by a block comment ('a'/- -/def) was accepted"))
+      ((not (model-rejected-p bangsorry contract)) (gate-fail "an operator-prefixed !sorry was accepted"))
+      ((not (model-rejected-p numdef contract)) (gate-fail "a def glued to a numeral (1def) was accepted"))
+      ((not (model-rejected-p initcmd contract)) (gate-fail "an Init command (assert_not_exists) was accepted"))
       ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
        (gate-fail "the freshness check cannot see a one-byte model edit"))
       (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
-                            " required theorems present, statement contract unchanged; 12 model negatives rejected"))
+                            " required theorems present, statement contract unchanged; 18 model negatives rejected"))
                 t)))))
 
 ;; True when run_verify rejected a copy for the expected reason.

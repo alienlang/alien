@@ -12,23 +12,160 @@
   (def- starts-with ((text str) (prefix str)) -> bool
     (and (fx>= (len text) (len prefix)) (equal (sub text 0 (len prefix)) prefix)))
 
+  ;; True for an ASCII letter or `_`, which can start an ASCII Lean identifier or keyword.
+  (def- ident-start-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; True for an ASCII decimal digit.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True for an ASCII hexadecimal digit.
+  (def- hex-p ((b i64)) -> bool
+    (or (digit-p b) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
+
   ;; True for a byte that can continue a Lean identifier (letters, digits, `_`, `'`, `!`, `?`).
   (def- ident-byte-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63)))
+    (or (ident-start-p b) (digit-p b) (fx= b 39) (fx= b 33) (fx= b 63)))
 
-  ;; True when the occurrence of word at i is a whole word: no identifier byte touches it on either side.
-  (def- whole-word-at-p ((text str) (word str) (i i64)) -> bool
-    (let ((e (fx+ i (len word))))
-      (and (or (fx= i 0) (not (ident-byte-p (byte text (fx- i 1)))))
-           (or (fx>= e (len text)) (not (ident-byte-p (byte text e)))))))
+  ;; True when byte i of s is a UTF-8 continuation byte in [lo, hi].
+  (def- utf8-cont-p ((s str) (i i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i (len s)) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
 
-  ;; True when word occurs in text as a whole word, searching from position i.
-  (def- contains-word-from ((text str) (word str) (i i64)) -> bool
-    (let ((hit (string-find text word i)))
-      (cond ((fx< hit 0) nil)
-            ((whole-word-at-p text word hit) t)
-            (t (contains-word-from text word (fx+ hit 1))))))
+  ;; RFC 3629 UTF-8 byte length (1..4) of the codepoint at s[i..), or 0 when invalid or at end.
+  (def- utf8-char-len ((s str) (i i64)) -> i64
+    (if (fx>= i (len s))
+      0
+      (let ((c (byte s i)))
+        (cond
+          ((fx< c 128) 1)
+          ((and (fx>= c 194) (fx<= c 223)) (if (utf8-cont-p s (fx+ i 1) 128 191) 2 0))
+          ((fx= c 224) (if (and (utf8-cont-p s (fx+ i 1) 160 191) (utf8-cont-p s (fx+ i 2) 128 191)) 3 0))
+          ((fx= c 237) (if (and (utf8-cont-p s (fx+ i 1) 128 159) (utf8-cont-p s (fx+ i 2) 128 191)) 3 0))
+          ((and (fx>= c 225) (fx<= c 239))
+           (if (and (utf8-cont-p s (fx+ i 1) 128 191) (utf8-cont-p s (fx+ i 2) 128 191)) 3 0))
+          ((fx= c 240)
+           (if (and (utf8-cont-p s (fx+ i 1) 144 191) (utf8-cont-p s (fx+ i 2) 128 191)
+                    (utf8-cont-p s (fx+ i 3) 128 191)) 4 0))
+          ((fx= c 244)
+           (if (and (utf8-cont-p s (fx+ i 1) 128 143) (utf8-cont-p s (fx+ i 2) 128 191)
+                    (utf8-cont-p s (fx+ i 3) 128 191)) 4 0))
+          ((and (fx>= c 241) (fx<= c 243))
+           (if (and (utf8-cont-p s (fx+ i 1) 128 191) (utf8-cont-p s (fx+ i 2) 128 191)
+                    (utf8-cont-p s (fx+ i 3) 128 191)) 4 0))
+          (t 0)))))
+
+  ;; True when byte b is a digit of numeral radix kind (2, 8, 10 or 16).
+  (def- radix-digit-p ((b i64) (kind i64)) -> bool
+    (cond ((fx= kind 2) (or (fx= b 48) (fx= b 49)))
+          ((fx= kind 8) (and (fx>= b 48) (fx<= b 55)))
+          ((fx= kind 16) (hex-p b))
+          (t (digit-p b))))
+
+  ;; End of Lean 4.36.0 `takeDigitsFn` from i (`_` separators allowed before a digit), or -1 on lexical error.
+  (def- take-digits ((s str) (i i64) (n i64) (kind i64) (need bool)) -> i64
+    (cond ((and (fx< i n) (fx= (byte s i) 95)) (take-digits s (fx+ i 1) n kind t))
+          ((and (fx< i n) (radix-digit-p (byte s i) kind)) (take-digits s (fx+ i 1) n kind nil))
+          (need -1)
+          (t i)))
+
+  ;; End of Lean 4.36.0 optional scientific exponent from p, or -1 on lexical error.
+  (def- sci-exp ((s str) (p i64) (n i64) (bare-dot bool)) -> i64
+    (cond
+      ((fx< p 0) -1)
+      ((fx>= p n) p)
+      ((or (fx= (byte s p) 101) (fx= (byte s p) 69))
+       (let* ((q (fx+ p 1))
+              (q2 (if (and (fx< q n) (or (fx= (byte s q) 43) (fx= (byte s q) 45))) (fx+ q 1) q)))
+         (if (and (fx< q2 n) (digit-p (byte s q2))) (take-digits s q2 n 10 nil) -1)))
+      ((and bare-dot (ident-start-p (byte s p))) -1)
+      (t p)))
+
+  ;; End of Lean 4.36.0 decimal fraction/exponent tail after integer digits ending at d, or -1 on lexical error.
+  (def- decimal-tail ((s str) (d i64) (n i64)) -> i64
+    (cond
+      ((fx< d 0) -1)
+      ((fx>= d n) d)
+      ((and (fx= (byte s d) 46) (fx< (fx+ d 1) n) (fx= (byte s (fx+ d 1)) 46)) d)
+      ((fx= (byte s d) 46)
+       (if (and (fx< (fx+ d 1) n) (digit-p (byte s (fx+ d 1))))
+         (sci-exp s (take-digits s (fx+ d 1) n 10 nil) n nil)
+         (sci-exp s (fx+ d 1) n t)))
+      ((or (fx= (byte s d) 101) (fx= (byte s d) 69)) (sci-exp s d n nil))
+      (t d)))
+
+  ;; End of a Lean 4.36.0 numeric literal starting at digit i (`0b`/`0o`/`0x`, `_` separators, `.frac`, `e` exp), or -1.
+  (def- lean-numeral-end ((s str) (i i64) (n i64)) -> i64
+    (let ((c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (cond
+        ((and (fx= (byte s i) 48) (or (fx= c1 98) (fx= c1 66))) (take-digits s (fx+ i 2) n 2 t))
+        ((and (fx= (byte s i) 48) (or (fx= c1 111) (fx= c1 79))) (take-digits s (fx+ i 2) n 8 t))
+        ((and (fx= (byte s i) 48) (or (fx= c1 120) (fx= c1 88))) (take-digits s (fx+ i 2) n 16 t))
+        (t (decimal-tail s (take-digits s (fx+ i 1) n 10 nil) n)))))
+
+  ;; Advance past a run of ASCII decimal digits from i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (scan-digits s (fx+ i 1) n) i))
+
+  ;; End of the numeral starting at digit i, falling back to plain digits on malformed literals so following tokens scan.
+  (def- scan-lean-numeral ((s str) (i i64) (n i64)) -> i64
+    (let ((e (lean-numeral-end s i n))) (if (fx> e i) e (scan-digits s (fx+ i 1) n))))
+
+  ;; True when byte b is a direct Lean 4 char escape (`\\`, `\"`, `\'`, `\r`, `\n`, `\t`).
+  (def- quotable-p ((b i64)) -> bool
+    (or (fx= b 92) (fx= b 34) (fx= b 39) (fx= b 114) (fx= b 110) (fx= b 116)))
+
+  ;; Match a Lean 4 char literal at pos (where byte is `'`), returning one past the closing `'`, or -1.
+  (def- match-char-lit ((s str) (pos i64) (n i64)) -> i64
+    (let ((p1 (fx+ pos 1)))
+      (if (fx>= p1 n)
+        -1
+        (let ((c1 (byte s p1)))
+          (cond
+            ((fx= c1 92)
+             (if (fx>= (fx+ p1 1) n)
+               -1
+               (let ((c2 (byte s (fx+ p1 1))))
+                 (cond
+                   ((and (fx= c2 120) (fx<= (fx+ p1 5) n) (hex-p (byte s (fx+ p1 2)))
+                         (hex-p (byte s (fx+ p1 3))) (fx= (byte s (fx+ p1 4)) 39))
+                    (fx+ p1 5))
+                   ((and (fx= c2 117) (fx<= (fx+ p1 7) n) (hex-p (byte s (fx+ p1 2)))
+                         (hex-p (byte s (fx+ p1 3))) (hex-p (byte s (fx+ p1 4)))
+                         (hex-p (byte s (fx+ p1 5))) (fx= (byte s (fx+ p1 6)) 39))
+                    (fx+ p1 7))
+                   ((and (quotable-p c2) (fx< (fx+ p1 2) n) (fx= (byte s (fx+ p1 2)) 39)) (fx+ p1 3))
+                   (t -1)))))
+            ((fx= c1 39) -1)
+            (t
+             (let ((ul (utf8-char-len s p1)))
+               (if (and (fx> ul 0) (fx< (fx+ p1 ul) n) (fx= (byte s (fx+ p1 ul)) 39))
+                 (fx+ p1 (fx+ ul 1))
+                 -1))))))))
+
+  ;; End of an identifier continuation run from i.
+  (def- scan-ident-cont ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident-byte-p (byte s i))) (scan-ident-cont s (fx+ i 1) n) i))
+
+  ;; Left-to-right Lean 4.36.0 token scan collecting every ASCII-started identifier token (skipping char literals and
+  ;; numeric literals so `'a'def`, `!sorry`, and `1def` always emit `def` and `sorry` as standalone tokens).
+  (def- scan-ident-tokens ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((ident-start-p c)
+           (let ((e (scan-ident-cont s (fx+ i 1) n)))
+             (scan-ident-tokens s e n (cons (sub s i e) acc))))
+          ((digit-p c) (scan-ident-tokens s (scan-lean-numeral s i n) n acc))
+          ((fx= c 39)
+           (let ((ce (match-char-lit s i n)))
+             (scan-ident-tokens s (if (fx> ce 0) ce (fx+ i 1)) n acc)))
+          (t (scan-ident-tokens s (fx+ i 1) n acc))))))
+
+  ;; All ASCII-started identifier tokens in Lean code text.
+  (def- code-tokens ((text str)) -> (list str)
+    (scan-ident-tokens text 0 (len text) nil))
 
   ;; True for a space, tab or carriage-return byte.
   (def- blank-byte-p ((b i64)) -> bool
@@ -97,21 +234,25 @@
          "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
          "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
 
-  ;; The bytes of the comment opener `/-` at o outside a comment: 3 for a doc comment `/--` or a module doc `/-!`,
-  ;; whose body Lean starts after the third byte (so `/--/` does not close), else 2.
+  ;; Bytes consumed by a top-level `/-` opener at o: Lean 4.36.0's `whitespace` lexer consumes `/-` and the
+  ;; immediately following UTF-8 character before entering `finishCommentBlock 1` (closing `/--/`, `/-/- -/` and
+  ;; `/-/-/` alike). When `/-` ends the line, the newline is that character, so 2 bytes advance to depth 1.
   (def- opener-len ((line str) (o i64)) -> i64
-    (if (and (fx< (fx+ o 2) (len line)) (or (fx= (byte line (fx+ o 2)) 45) (fx= (byte line (fx+ o 2)) 33))) 3 2))
+    (if (fx< (fx+ o 2) (len line))
+      (let ((ul (utf8-char-len line (fx+ o 2)))) (fx+ 2 (if (fx> ul 0) ul 1)))
+      2))
 
   ;; The code of one line outside comments, given the block-comment depth it starts at: the code and the depth at
-  ;; the line's end. `--` starts a line comment; `/-` (docstrings included) opens a block comment and `-/` closes
-  ;; one, nested as in Lean (outside a comment, `/--` and `/-!` open as one token: `opener-len`).
+  ;; the line's end. `--` starts a line comment; `/-` (docstrings included) opens a block comment (consuming the next
+  ;; UTF-8 character via `opener-len`) and `-/` closes one, nested as in Lean. Closing depth 1 emits a separator space
+  ;; so tokens across a stripped block comment (`'a'/- -/def`, `omega/- -/def`) can never glue together.
   (def- code-scan ((line str) (i i64) (depth i64) (acc str)) -> (pair str i64)
     (if (fx> depth 0)
       (let* ((o (string-find line "/-" i))
              (c (string-find line "-/" i)))
         (cond ((and (fx< o 0) (fx< c 0)) (cons acc depth))
               ((and (fx>= o 0) (or (fx< c 0) (fx< o c))) (code-scan line (fx+ o 2) (fx+ depth 1) acc))
-              (t (code-scan line (fx+ c 2) (fx- depth 1) acc))))
+              (t (code-scan line (fx+ c 2) (fx- depth 1) (if (fx= depth 1) (cat acc " ") acc)))))
       (let* ((d (string-find line "--" i))
              (o (string-find line "/-" i)))
         (cond ((and (fx< d 0) (fx< o 0)) (cons (cat acc (sub line i (len line))) 0))
@@ -159,8 +300,8 @@
 
   ;; Words no certificate source may contain in its code (comments are not code). Together with the forbidden
   ;; characters and the layout rule that a declaration keyword starts only a top-level line, they exclude every
-  ;; command but the four declaration forms, and every modifier and attribute: the list includes the other Lean
-  ;; 4.36.0 commands that need no forbidden character (`coinductive`, `unif_hint`, `with_weak_namespace`, ...).
+  ;; command but the four declaration forms, and every modifier and attribute, matching `rv-forbidden-command-word-p`
+  ;; in `bench/verify/run_verify.aln` across all Lean 4.36.0 Init commands.
   (def- forbidden-tokens () -> (list str)
     (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
           "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
@@ -169,19 +310,26 @@
           "infixl" "infixr" "prefix" "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd"
           "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"
           "coinductive" "unif_hint" "with_weak_namespace" "end_local_scope" "seal" "unseal" "init_quot"
-          "aux_def" "reprove" "add_decl_doc" "gen_injective_theorems" "unlock_limits"))
+          "aux_def" "reprove" "add_decl_doc" "gen_injective_theorems" "unlock_limits"
+          "declare_bitwise_int_theorems" "declare_bitwise_uint_theorems" "declare_decidable_int_quantifiers"
+          "declare_decidable_uint_quantifiers" "declare_int_theorems" "declare_uint_theorems"
+          "simproc_pattern" "builtin_simproc_pattern" "cbv_simproc_pattern" "builtin_cbv_simproc_pattern"
+          "grind_pattern" "grind_annotated" "init_grind_norm" "reset_grind_attrs" "norm_cast_add_elim"
+          "register_sym_simp" "register_sym_dsimp" "register_tactic_tag" "register_try" "register_try?"
+          "register_error_explanation" "set_library_suggestions" "assert_not_exists" "assert_not_imported"
+          "deprecated_module" "deprecated_syntax" "docs_to_verso" "recommended_spelling"))
 
   ;; Characters no certificate source may contain in its code: string literals (which could hide comment
   ;; markers from the scans), guillemet identifiers, attributes, commands, and quotations.
   (def- forbidden-chars () -> (list str)
     (list "\"" "«" "»" "@[" "#" "`"))
 
-  ;; The forbidden words that occur in code, as violation messages.
-  (def- token-violations ((code str) (toks (list str)) (acc (list str))) -> (list str)
+  ;; The forbidden words that occur in scanned code tokens, as violation messages.
+  (def- token-violations ((code-toks (list str)) (toks (list str)) (acc (list str))) -> (list str)
     (cond ((null toks) (reverse acc))
-          ((contains-word-from code (car toks) 0)
-           (token-violations code (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
-          (t (token-violations code (cdr toks) acc))))
+          ((not (null (member (car toks) code-toks)))
+           (token-violations code-toks (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
+          (t (token-violations code-toks (cdr toks) acc))))
 
   ;; The forbidden characters that occur in code, as violation messages.
   (def- char-violations ((code str) (cs (list str)) (acc (list str))) -> (list str)
@@ -195,8 +343,7 @@
   (def- decl-line-p ((line str)) -> bool
     (let ((k (cond ((starts-with line "def ") 4) ((starts-with line "structure ") 10)
                    ((starts-with line "inductive ") 10) ((starts-with line "theorem ") 8) (t -1))))
-      (and (fx> k 0) (fx< k (len line))
-           (let ((b (byte line k))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95))))))
+      (and (fx> k 0) (fx< k (len line)) (ident-start-p (byte line k)))))
 
   ;; True when an indented code line starts a declaration, which would hide it from the theorem and contract scans.
   (def- hidden-decl-p ((line str)) -> bool
@@ -216,11 +363,11 @@
           ((starts-with line "theorem ") (sub line 8 (len line)))
           (t (sub line 10 (len line)))))
 
-  ;; The first of words that occurs in text as a whole word, or "".
-  (def- first-word-in ((text str) (words (list str))) -> str
+  ;; The first of words that occurs in scanned identifier tokens, or "".
+  (def- first-word-in ((toks (list str)) (words (list str))) -> str
     (cond ((null words) "")
-          ((contains-word-from text (car words) 0) (car words))
-          (t (first-word-in text (cdr words)))))
+          ((not (null (member (car words) toks))) (car words))
+          (t (first-word-in toks (cdr words)))))
 
   ;; The code lines between the namespace lines that break the layout rules: every top-level line declares one
   ;; name, no indented line starts a declaration, and no declaration keyword occurs anywhere else in a line.
@@ -230,7 +377,7 @@
            (layout-violations (cdr lines) (cons (cat "an unexpected top-level line: " (car lines)) acc)))
           ((hidden-decl-p (car lines))
            (layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
-          ((not (equal (first-word-in (after-decl-keyword (car lines)) (decl-keywords)) ""))
+          ((not (equal (first-word-in (code-tokens (after-decl-keyword (car lines))) (decl-keywords)) ""))
            (layout-violations (cdr lines)
                               (cons (cat "a declaration keyword that does not start a line: " (trim-left (car lines))) acc)))
           (t (layout-violations (cdr lines) acc))))
@@ -259,19 +406,21 @@
   (def cert-source-violations ((text str)) -> (list str)
     (let* ((lines (code-lines text))
            (code (join-code lines ""))
+           (code-toks (code-tokens code))
            (ne (nonblank lines nil))
+           (inner-toks (code-tokens (join-code (inner ne) "")))
            (ns (cat "namespace " (cert-namespace)))
            (en (cat "end " (cert-namespace)))
            (v-depth (if (fx= (final-depth (split-lines text) 0) 0) nil (list "an unterminated block comment")))
            (v-ns (if (and (not (null ne)) (equal (car ne) ns) (equal (car (reverse ne)) en)
-                          (not (contains-word-from (join-code (inner ne) "") "namespace" 0))
-                          (not (contains-word-from (join-code (inner ne) "") "end" 0)))
+                          (null (member "namespace" inner-toks))
+                          (null (member "end" inner-toks)))
                    nil
                    (list (cat "the code must be one '" ns "' ... '" en "' block")))))
       (append v-depth
               (append v-ns
                       (append (layout-violations (inner ne) nil)
-                              (append (token-violations code (forbidden-tokens) nil)
+                              (append (token-violations code-toks (forbidden-tokens) nil)
                                       (char-violations code (forbidden-chars) nil)))))))
 
   ;; The required theorems that names lacks, in order.
