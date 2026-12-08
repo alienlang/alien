@@ -22,7 +22,8 @@
           compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf!
           compositor-paint-rgba compositor-paint-rgba-with-bitmaps
           compositor-paint-dirty-tiles!
-          compositor-paint-png compositor-paint-png-with-bitmaps)
+          compositor-paint-png compositor-paint-png-with-bitmaps
+          paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
 
   (import result :as res)
   (import raster :as r)
@@ -33,6 +34,7 @@
   (import browser.layout :as lay)
   (import browser.glyph_atlas :as ga)
   (import browser.paint_band :as pb)
+  (import browser.paint_fx :as fx)
 
   ;; HitRegion interactive kind codes.
   (def HIT-ACTION () -> i64 0)
@@ -126,18 +128,35 @@
                 (b1 (+ (at ev 2) bn)))
            (make-glyphcache e1 o1 b1 (glyphcache-max-entries gc) (glyphcache-max-bytes gc)))))))
 
-  ;; Q4 coordinate saturated into the verified envelope [-2^29, 2^29 - 1] (`verify_sec` clamp-q4), so geometry a tab
-  ;; submits anywhere in the 61-bit fixnum range never wraps in later Q4 or pixel arithmetic.
+  ;; Re-export pure visual effects from browser.paint_fx.
+  (def paint-alpha-rect! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                          (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64) (opacity i64)) -> !u8-vec
+    (fx/paint-alpha-rect! buf w h clip x0 y0 x1 y1 rgba opacity))
+
+  (def paint-linear-gradient! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                               (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                               (rgba0 i64) (rgba1 i64) (vertical? bool)) -> !u8-vec
+    (fx/paint-linear-gradient! buf w h clip x0 y0 x1 y1 rgba0 rgba1 vertical?))
+
+  (def paint-box-shadow! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                          (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
+                          (dx i64) (dy i64) (blur-px i64) (spread-px i64) (rgba i64)) -> !u8-vec
+    (fx/paint-box-shadow! buf w h clip x0 y0 x1 y1 rad dx dy blur-px spread-px rgba))
+
+  (def paint-rounded-rect-aa! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                               (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
+                               (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec
+    (fx/paint-rounded-rect-aa! buf w h clip x0 y0 x1 y1 rad fill-rgba stroke-rgba))
+
+  ;; Inline Q4 saturation helpers (avoids cross-module calls in hot per-command loops).
   (def- q4c ((v i64)) -> i64
     (cond ((fx< v -536870912) -536870912) ((fx> v 536870911) 536870911) (t v)))
-
-  ;; Far edge v + d of a Q4 span (x + w or y + h) saturated into the envelope without fixnum wrap: only operands of
-  ;; one sign can overflow, and then either one past the envelope already decides the saturated result.
   (def- q4-end ((v i64) (d i64)) -> i64
     (cond
       ((and (fx>= v 0) (fx>= d 0)) (if (or (fx> v 536870911) (fx> d 536870911)) 536870911 (q4c (fx+ v d))))
       ((and (fx< v 0) (fx< d 0)) (if (or (fx< v -536870912) (fx< d -536870912)) -536870912 (q4c (fx+ v d))))
       (t (q4c (fx+ v d)))))
+  (def- cliprect-intersect ((a r/ClipRect) (b r/ClipRect)) -> r/ClipRect (fx/cliprect-intersect a b))
 
   ;; Root compositor clip of a frame viewport (saturated like every submitted rect) inside the w x h canvas.
   (def- vp-root-clip ((vp lay/RectQ4) (w-px i64) (h-px i64)) -> r/ClipRect
@@ -382,79 +401,28 @@
               (res/Err "ERR_LIMIT: tab exceeds max_total_decoded_image_bytes"))
              (t (res/Ok (make-bitmapasset asset-id owner-dom owner-gen w h rgba)))))))))
 
-  ;; Compute FNV-1a 32-bit hash over all 4 bytes of a 32-bit word (so R, G, B, A and full geometry all contribute).
-  (def- fnv-byte ((h i64) (b i64)) -> i64
-    (fxand (* (fxxor h (fxand b 255)) 16777619) 4294967295))
-
-  (def- fnv-u32 ((h i64) (v i64)) -> i64
-    (fnv-byte (fnv-byte (fnv-byte (fnv-byte h v) (fxshr v 8)) (fxshr v 16)) (fxshr v 24)))
-
-  (def- fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) h (fnv-str (fnv-byte h (byte s i)) s (fx+ i 1) n)))
-
-  ;; Single-pass O(N) 256x256 tile dirty-detection hashing using an affine !i64-vec:
-  ;; visits each DisplayCmd ONCE and updates only the overlapping [tx0..tx1] x [ty0..ty1] tiles!
-  (def- clamp-tile ((v i64) (hi i64)) -> i64
-    (cond
-      ((fx< v 0) 0)
-      ((fx>= v hi) (fx- hi 1))
-      (t v)))
-
-  (def- hash-tile-span! ((hs !i64-vec) (nx i64) (ty i64) (ty1 i64) (tx0 i64) (tx i64) (tx1 i64) (mix i64)) -> !i64-vec
-    (cond
-      ((fx> ty ty1) hs)
-      ((fx> tx tx1) (hash-tile-span! hs nx (fx+ ty 1) ty1 tx0 tx0 tx1 mix))
-      (t
-       (let* ((idx (fx+ (fx* ty nx) tx))
-              (h1 (fnv-u32 (at hs idx) mix))
-              ((hs1 !i64-vec) (i64-vec-set hs idx h1)))
-         (hash-tile-span! hs1 nx ty ty1 tx0 (fx+ tx 1) tx1 mix)))))
-
-  (def- hash-rect-tiles! ((hs !i64-vec) (nx i64) (ny i64) (rc lay/RectQ4) (mix i64)) -> !i64-vec
-    (let* ((rx0 (q4c (lay/rectq4-x rc))) (ry0 (q4c (lay/rectq4-y rc)))
-           (rx1 (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc))) (ry1 (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc))))
-      (if (or (fx<= (lay/rectq4-w rc) 0) (fx<= (lay/rectq4-h rc) 0)
-              (fx>= rx0 (fxshl nx 12)) (fx>= ry0 (fxshl ny 12)) (fx<= rx1 0) (fx<= ry1 0))
-        hs
-        (let ((tx0 (clamp-tile (fxshr rx0 12) nx))
-              (ty0 (clamp-tile (fxshr ry0 12) ny))
-              (tx1 (clamp-tile (fxshr (fx- rx1 1) 12) nx))
-              (ty1 (clamp-tile (fxshr (fx- ry1 1) 12) ny)))
-          (hash-tile-span! hs nx ty0 ty1 tx0 tx0 tx1 mix)))))
-
-  (def- hash-all-tiles! ((hs !i64-vec) (i i64) (total i64) (mix i64)) -> !i64-vec
-    (if (fx>= i total)
-      hs
-      (let* ((h1 (fnv-u32 (at hs i) mix))
-             ((hs1 !i64-vec) (i64-vec-set hs i h1)))
-        (hash-all-tiles! hs1 (fx+ i 1) total mix))))
-
+  ;; Single-pass O(N) 256x256 tile dirty-detection hashing delegating FNV mixing to browser.paint_fx.
   (def- tile-hash-cmds-pass! ((cmds (list DisplayCmd)) (hs !i64-vec) (nx i64) (ny i64) (total i64)) -> !i64-vec
     (if (null cmds)
       hs
       (let (((hs1 !i64-vec)
               (match (car cmds)
                 ((DFillRect rc rgba)
-                 (hash-rect-tiles! hs nx ny rc
-                   (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 1 (lay/rectq4-x rc)) (lay/rectq4-y rc))
+                 (fx/hash-rect-tiles! hs nx ny rc
+                   (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 1 (lay/rectq4-x rc)) (lay/rectq4-y rc))
                      (lay/rectq4-w rc)) (lay/rectq4-h rc)) rgba)))
                 ((DFillRoundedRect rc rad rgba)
-                 (hash-rect-tiles! hs nx ny rc
-                   (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 2 (lay/rectq4-x rc)) (lay/rectq4-y rc))
+                 (fx/hash-rect-tiles! hs nx ny rc
+                   (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 2 (lay/rectq4-x rc)) (lay/rectq4-y rc))
                      (lay/rectq4-w rc)) (lay/rectq4-h rc)) rad) rgba)))
                 ((DStrokeRect rc bw rgba)
-                 (hash-rect-tiles! hs nx ny rc
-                   (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 3 (lay/rectq4-x rc)) (lay/rectq4-y rc))
+                 (fx/hash-rect-tiles! hs nx ny rc
+                   (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 3 (lay/rectq4-x rc)) (lay/rectq4-y rc))
                      (lay/rectq4-w rc)) (lay/rectq4-h rc)) bw) rgba)))
                 ((DDrawText x0 y0 fs0 rgba s)
                   (let* ((x (q4c x0)) (y (q4c y0)) (fs (q4c fs0))
                          (fsp (fxshr (fx+ fs 15) 4))
-                         (sc
-                           (let ((s0 (fx/ fsp 6)))
-                             (cond
-                               ((fx< s0 1) 1)
-                               ((fx> s0 6) 6)
-                               (t s0))))
+                         (sc (let ((s0 (fx/ fsp 6))) (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0))))
                          (cw-q4 (let ((g (fx* sc 64))) (if (fx> g fs) g fs)))
                          (ch-q4 (let ((g (fx* sc 80))) (if (fx> g fs) g fs)))
                          (desc-q4 (fxshr ch-q4 1))
@@ -462,26 +430,23 @@
                     (if (or (fx>= x (fxshl nx 12)) (fx<= (fx+ x est-w) 0)
                             (fx< (fx+ y desc-q4) 0) (fx>= (fx- y ch-q4) (fxshl ny 12)))
                       hs
-                      (let ((tx0 (clamp-tile (fxshr x 12) nx))
-                            (tx1 (clamp-tile (fxshr (fx+ x est-w) 12) nx))
-                            (ty0 (clamp-tile (fxshr (fx- y ch-q4) 12) ny))
-                            (ty1 (clamp-tile (fxshr (fx+ y desc-q4) 12) ny))
-                            (mix (fnv-str (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 4 x0) y0) fs0) rgba) s 0 (len s))))
-                        (hash-tile-span! hs nx ty0 ty1 tx0 tx0 tx1 mix)))))
+                      (let ((tx0 (fx/clamp-tile (fxshr x 12) nx))
+                            (tx1 (fx/clamp-tile (fxshr (fx+ x est-w) 12) nx))
+                            (ty0 (fx/clamp-tile (fxshr (fx- y ch-q4) 12) ny))
+                            (ty1 (fx/clamp-tile (fxshr (fx+ y desc-q4) 12) ny))
+                            (mix (fx/fnv-str (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 4 x0) y0) fs0) rgba) s 0 (len s))))
+                        (fx/hash-tile-span! hs nx ty0 ty1 tx0 tx0 tx1 mix)))))
                 ((DDrawBitmap rc aid)
-                 (hash-rect-tiles! hs nx ny rc
-                   (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 5 (lay/rectq4-x rc)) (lay/rectq4-y rc))
+                 (fx/hash-rect-tiles! hs nx ny rc
+                   (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 5 (lay/rectq4-x rc)) (lay/rectq4-y rc))
                      (lay/rectq4-w rc)) (lay/rectq4-h rc)) aid)))
                 ((DPushClip rc)
-                 (hash-all-tiles! hs 0 total
-                   (fnv-u32 (fnv-u32 (fnv-u32 (fnv-u32 6 (lay/rectq4-x rc)) (lay/rectq4-y rc))
+                 (fx/hash-all-tiles! hs 0 total
+                   (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 (fx/fnv-u32 6 (lay/rectq4-x rc)) (lay/rectq4-y rc))
                      (lay/rectq4-w rc)) (lay/rectq4-h rc))))
-                ((DPopClip) (hash-all-tiles! hs 0 total 7))
+                ((DPopClip) (fx/hash-all-tiles! hs 0 total 7))
                 (_ hs))))
         (tile-hash-cmds-pass! (cdr cmds) hs1 nx ny total))))
-
-  (def- i64vec-to-vec ((v i64-vec) (i i64) (n i64) (acc (list i64))) -> (vec i64)
-    (if (fx>= i n) (apply vec (reverse acc)) (i64vec-to-vec v (fx+ i 1) n (cons (at v i) acc))))
 
   (def compositor-tile-hashes ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> (vec i64)
     (let* ((nx (if (fx<= w-px 0) 0 (fx/ (fx+ w-px 255) 256)))
@@ -491,138 +456,9 @@
         (vec)
         (let* (((h0 !i64-vec) (i64-vec-make tot 2166136261))
                ((h1 !i64-vec) (tile-hash-cmds-pass! (validatedframe-cmds frame) h0 nx ny tot)))
-          (i64vec-to-vec h1 0 tot nil)))))
-
-  ;; Unpack u32 0xRRGGBBAA into raster Color.
-  (def- unpack-color ((c i64)) -> r/Color
-    (r/rgba (fxand (fxshr c 24) 255) (fxand (fxshr c 16) 255) (fxand (fxshr c 8) 255) (fxand c 255)))
-
-  ;; Build an exact (rw * 4)-byte opaque RGBA row string in O(log rw) via exponential doubling for native memcpy blits!
-  (def- double-span ((s str) (need i64)) -> str
-    (if (fx>= (len s) need)
-      (sub s 0 need)
-      (double-span (cat s s) need)))
-
-  (def- make-rgba-span ((rw i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> str
-    (let* ((sb (strbuf-new 4))
-           (s1 (strbuf-push-byte! sb rr))
-           (s2 (strbuf-push-byte! s1 gg))
-           (s3 (strbuf-push-byte! s2 bb))
-           (s4 (strbuf-push-byte! s3 aa)))
-      (double-span (strbuf-to-str s4) (fxshl rw 2))))
-
-  ;; Bulk-fill contiguous byte range [off, off + total-bytes) using 64 KiB memcpy chunks via u8-vec-copy-str!
-  (def- bulk-copy-chunks! ((buf !u8-vec) (off i64) (rem i64) (chunk str) (clen i64)) -> !u8-vec
-    (cond
-      ((fx<= rem 0) buf)
-      ((fx>= rem clen)
-       (let (((b1 !u8-vec) (u8-vec-copy-str buf off chunk)))
-         (bulk-copy-chunks! b1 (fx+ off clen) (fx- rem clen) chunk clen)))
-      (t (u8-vec-copy-str buf off (sub chunk 0 rem)))))
-
-  (def- fill-full-buf-opaque! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
-    (let* ((total (fxshl (fx* w h) 2))
-           (cpx (if (fx< (fx* w h) 16384) (fx* w h) 16384))
-           (chunk (make-rgba-span cpx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-                    (fxand (fxshr rgba 8) 255) 255)))
-      (bulk-copy-chunks! buf 0 total chunk (len chunk))))
-
-  ;; 4x-unrolled opaque row blit loop using native u8-vec-copy-str (memcpy) per scanline!
-  (def- fill-rect-rows-copy! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (span str)) -> !u8-vec
-    (let ((stride (fxshl w 2)))
-      (cond
-        ((fx<= (fx+ y 4) y1)
-         (let* ((o0 (fxshl (fx+ (fx* y w) x0) 2))
-                ((b1 !u8-vec) (u8-vec-copy-str buf o0 span))
-                ((b2 !u8-vec) (u8-vec-copy-str b1 (fx+ o0 stride) span))
-                ((b3 !u8-vec) (u8-vec-copy-str b2 (fx+ o0 (fxshl stride 1)) span))
-                ((b4 !u8-vec) (u8-vec-copy-str b3 (fx+ o0 (fx* stride 3)) span)))
-           (fill-rect-rows-copy! b4 w (fx+ y 4) y1 x0 span)))
-        ((fx< y y1)
-         (let (((b1 !u8-vec) (u8-vec-copy-str buf (fxshl (fx+ (fx* y w) x0) 2) span)))
-           (fill-rect-rows-copy! b1 w (fx+ y 1) y1 x0 span)))
-        (t buf))))
-
-  ;; Pack span cache key `(rgba << 16) | rw` (fits cleanly in positive 48-bit fixnum for rw <= 16384).
-  (def- span-key ((rgba i64) (rw i64)) -> i64
-    (fxor (fxshl rgba 16) (fxand rw 65535)))
-
-  ;; Pack rounded-rect cap-vector cache key `(rgba << 20) | ((rad & 15) << 16) | (rw & 65535)`.
-  (def- rrect-key ((rgba i64) (rw i64) (rad i64)) -> i64
-    (fxor (fxshl rgba 20) (fxor (fxshl (fxand rad 15) 16) (fxand rw 65535))))
-
-  ;; Fast exact corner inset for rounded rectangles (zero integer division for common radii <= 8).
-  (def- rrect-inset ((rad i64) (row i64)) -> i64
-    (let ((dy (fx- rad row)))
-      (cond
-        ((fx= rad 6)
-         (cond ((fx= row 0) 6) ((fx= row 1) 3) ((fx= row 2) 2) ((fx= row 3) 1) ((fx= row 4) 1) (t 0)))
-        ((fx= rad 4)
-         (cond ((fx= row 0) 4) ((fx= row 1) 2) ((fx= row 2) 1) (t 0)))
-        ((fx= rad 8)
-         (cond ((fx= row 0) 8) ((fx= row 1) 5) ((fx= row 2) 3) ((fx= row 3) 2)
-               ((fx= row 4) 2) ((fx= row 5) 1) ((fx= row 6) 1) (t 0)))
-        (t (fx- rad (isqrt (fx- (fx* rad rad) (fx* dy dy))))))))
-
-  ;; Build cached (rad+1)-entry vector `(body-span, cap0..cap{rad-1})` once per unique unclipped opaque (rgba, rw, rad).
-  (def- build-rrect-caps-loop ((rw i64) (rad i64) (row i64) (rr i64) (gg i64) (bb i64)
-                               (acc (list str))) -> (vec str)
-    (if (fx>= row rad)
-      (apply vec (reverse acc))
-      (let* ((ins (rrect-inset rad row))
-             (cw (fx- rw (fxshl ins 1)))
-             (sp (if (fx> cw 0) (make-rgba-span cw rr gg bb 255) "")))
-        (build-rrect-caps-loop rw rad (fx+ row 1) rr gg bb (cons sp acc)))))
-
-  (def- build-rrect-spans ((rw i64) (rad i64) (rgba i64)) -> (vec str)
-    (let* ((rr (fxand (fxshr rgba 24) 255))
-           (gg (fxand (fxshr rgba 16) 255))
-           (bb (fxand (fxshr rgba 8) 255))
-           (body (make-rgba-span rw rr gg bb 255)))
-      (build-rrect-caps-loop rw rad 0 rr gg bb (list body))))
-
-  ;; Per-frame zero-hashmap register cache threaded through paint-cmds-buf!.
-  ;; Tracks 1-slot rect/border span, 1-slot rrect cap vector, 1-slot text spans, exact (p8fg, p8bg) pat8,
-  ;; and exact interior solid-bg rect `(bx0..bx1, by0..by1, brgba)` for pixel-identical PAT8 text blits!
-  (struct PaintReg
-    (sk i64) (ssp str)
-    (rrk i64) (rrv (vec str))
-    (tk i64) (tsp1 str) (tsp2 str) (tsp3 str)
-    (p8fg i64) (p8bg i64) (pat8 (vec str))
-    (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (brgba i64))
-
-  (def- paintreg-empty () -> PaintReg
-    (make-paintreg -1 "" -1 (vec) -1 "" "" "" -1 -1 (vec) 0 0 0 0 0))
-
-  (def- paintreg-clear-bg ((pr PaintReg)) -> PaintReg
-    (if (fx= (paintreg-brgba pr) 0)
-      pr
-      (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-        (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-        (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr) 0 0 0 0 0)))
-
-  (def- paintreg-set-bg ((pr PaintReg) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> PaintReg
-    (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-      (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-      (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr) x0 y0 x1 y1 rgba))
-
-  ;; Lookup or build opaque span in 1-slot register cache (O(1), zero hash map!).
-  (def- lookup-span-reg ((pr PaintReg) (rgba i64) (rw i64)) -> (pair str PaintReg)
-    (let ((k (span-key rgba rw)))
-      (if (and (fx<= rw 16384) (fx= k (paintreg-sk pr)))
-        (cons (paintreg-ssp pr) pr)
-        (let ((sp (make-rgba-span rw (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-                    (fxand (fxshr rgba 8) 255) 255)))
-          (if (fx<= rw 16384)
-            (cons sp (make-paintreg k sp (paintreg-rrk pr) (paintreg-rrv pr)
-                       (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-                       (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr)
-                       (paintreg-bx0 pr) (paintreg-by0 pr) (paintreg-bx1 pr) (paintreg-by1 pr) (paintreg-brgba pr)))
-            (cons sp pr))))))
+          (fx/i64vec-to-vec h1 0 tot nil)))))
 
   ;; Spatial 256x256 tile command index built once per ValidatedFrame for O(tile_cmds) dirty-tile repaint.
-  ;; Caches the 128-entry Glyph3x5 LUT and pre-warmed immutable scanline color spans (zero pixel caching)
-  ;; so incremental dirty-tile repaints allocate zero spans while re-rasterizing every dirty pixel & glyph.
   (struct TileGrid
     (nx i64)
     (ny i64)
@@ -635,423 +471,22 @@
     (p8-bg-val (vec str))
     (p8-card-fg i64)
     (p8-card-bg i64)
-    (p8-card-val (vec str)))
+    (p8-card-val (vec str))
+    (tk i64)
+    (tsp1 str)
+    (tsp2 str)
+    (tsp3 str))
 
-  ;; Fast in-place clipped RGBA rectangle fill directly on affine !u8-vec (native memcpy for opaque spans!).
-  (def- fill-row-px! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
-    (cond
-      ((fx<= rem 0) buf)
-      ((fx= aa 255)
-       (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
-              ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
-              ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-         (fill-row-px! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa)))
-      (t
-       (let* ((inv (fx- 255 aa))
-              (dr (at buf off))
-              (dg (at buf (fx+ off 1)))
-              (db (at buf (fx+ off 2)))
-              (nr (fxshr (fx+ (fx* rr aa) (fx* dr inv)) 8))
-              (ng (fxshr (fx+ (fx* gg aa) (fx* dg inv)) 8))
-              (nb (fxshr (fx+ (fx* bb aa) (fx* db inv)) 8))
-              ((b1 !u8-vec) (u8-vec-set buf off nr))
-              ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng))
-              ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-         (fill-row-px! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa)))))
-
-  (def- fill-rect-rows! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (rw i64)
-                         (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
-    (if (fx>= y y1)
-      buf
-      (let* ((row-off (fxshl (fx+ (fx* y w) x0) 2))
-             ((b1 !u8-vec) (fill-row-px! buf row-off rw rr gg bb aa)))
-        (fill-rect-rows! b1 w (fx+ y 1) y1 x0 rw rr gg bb aa))))
-
-  ;; Replacing (non-blending) clear of an arbitrary clipped rectangle [rx0..rx1) x [ry0..ry1) with exact RGBA bytes
-  ;; (properly clears alpha=0 and translucent backgrounds without leaking stale pixels from prior frames!).
-  (def- clear-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
-                         (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
-    (let* ((cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
-           (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
-           (x0 (if (fx> rx0 cx0) rx0 cx0)) (y0 (if (fx> ry0 cy0) ry0 cy0))
-           (x1 (if (fx< rx1 cx1) rx1 cx1)) (y1 (if (fx< ry1 cy1) ry1 cy1))
-           (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
-           (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
-      (if (or (fx>= x0c x1c) (fx>= y0c y1c))
-        buf
-        (let* ((rw (fx- x1c x0c))
-               (rr (fxand (fxshr rgba 24) 255))
-               (gg (fxand (fxshr rgba 16) 255))
-               (bb (fxand (fxshr rgba 8) 255))
-               (aa (fxand rgba 255)))
-          (if (and (fx= x0c 0) (fx= rw w) (fx> (fx- y1c y0c) 16))
-            (let* ((pxs (fx* (fx- y1c y0c) w))
-                   (cpx (if (fx< pxs 16384) pxs 16384))
-                   (chunk (make-rgba-span cpx rr gg bb aa)))
-              (bulk-copy-chunks! buf (fxshl (fx* y0c w) 2) (fxshl pxs 2) chunk (len chunk)))
-            (fill-rect-rows-copy! buf w y0c y1c x0c (make-rgba-span rw rr gg bb aa)))))))
-
-  ;; Clipped in-place rectangle fill using a pre-resolved opaque span when available (zero map lookup!).
-  (def- fill-rect-buf-span! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sp str)
-                             (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
-    (let ((aa (fxand rgba 255)))
-      (if (fx= aa 0)
-        buf
-        (let* ((cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
-               (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
-               (x0 (if (fx> rx0 cx0) rx0 cx0)) (y0 (if (fx> ry0 cy0) ry0 cy0))
-               (x1 (if (fx< rx1 cx1) rx1 cx1)) (y1 (if (fx< ry1 cy1) ry1 cy1))
-               (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
-               (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
-          (if (or (fx>= x0c x1c) (fx>= y0c y1c))
-            buf
-            (let ((rw (fx- x1c x0c))
-                  (rr (fxand (fxshr rgba 24) 255))
-                  (gg (fxand (fxshr rgba 16) 255))
-                  (bb (fxand (fxshr rgba 8) 255)))
-              (if (and (fx= aa 255) (fx>= rw 8))
-                (if (and (fx= x0c 0) (fx= rw w) (fx> (fx- y1c y0c) 16))
-                  (let* ((pxs (fx* (fx- y1c y0c) w))
-                         (cpx (if (fx< pxs 16384) pxs 16384))
-                         (chunk (make-rgba-span cpx rr gg bb 255)))
-                    (bulk-copy-chunks! buf (fxshl (fx* y0c w) 2) (fxshl pxs 2) chunk (len chunk)))
-                  (let ((use-sp (if (fx= (len sp) (fxshl rw 2)) sp (make-rgba-span rw rr gg bb 255))))
-                    (fill-rect-rows-copy! buf w y0c y1c x0c use-sp)))
-                (fill-rect-rows! buf w y0c y1c x0c rw rr gg bb aa))))))))
-
-  ;; Clipped in-place rectangle fill (uncached convenience wrapper).
-  (def- fill-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
-                        (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
-    (fill-rect-buf-span! buf w h clip "" rx0 ry0 rx1 ry1 rgba))
-
-  ;; Fast inline 1px opaque vertical line loop (zero alpha/bounds/memcpy-call overhead per row!).
-  (def- fill-vline-opaque! ((buf !u8-vec) (off i64) (stride i64) (rem i64)
-                            (rr i64) (gg i64) (bb i64)) -> !u8-vec
-    (if (fx<= rem 0)
-      buf
-      (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
-             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-        (fill-vline-opaque! b4 (fx+ off stride) stride (fx- rem 1) rr gg bb))))
-
-  ;; Fast in-place 4-edge axis-aligned border stroke (pre-culled ONCE against clip, reuses register span + inline 1px vlines!).
-  (def- stroke-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sp str)
-                          (x0 i64) (y0 i64) (x1 i64) (y1 i64) (bw i64) (rgba i64)) -> !u8-vec
-    (let* ((aa (fxand rgba 255))
-           (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
-           (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
-           (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
-           (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1)))
-           (t0 (if (fx< bw 1) 1 bw)))
-      (cond
-        ((or (fx= aa 0) (fx>= x0 x1) (fx>= y0 y1)
-             (fx>= x0 cx1) (fx<= x1 cx0) (fx>= y0 cy1) (fx<= y1 cy0))
-         buf)
-        ((and (fx= t0 1) (fx= aa 255))
-         (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1))
-                (aw (fx- ax1 ax0))
-                (rr (fxand (fxshr rgba 24) 255)) (gg (fxand (fxshr rgba 16) 255)) (bb (fxand (fxshr rgba 8) 255))
-                (use-sp (if (fx>= aw 2)
-                          (if (fx= (len sp) (fxshl aw 2)) sp (make-rgba-span aw rr gg bb 255))
-                          ""))
-                (vy0 (let ((v (fx+ y0 1))) (if (fx> v cy0) v cy0)))
-                (vy1 (let ((v (fx- y1 1))) (if (fx< v cy1) v cy1)))
-                (vh (fx- vy1 vy0))
-                (stride (fxshl w 2))
-                ((b1 !u8-vec) (if (and (fx>= y0 cy0) (fx< y0 cy1) (fx>= aw 2))
-                                (u8-vec-copy-str buf (fxshl (fx+ (fx* y0 w) ax0) 2) use-sp)
-                                (fill-rect-buf-span! buf w h clip "" x0 y0 x1 (fx+ y0 1) rgba)))
-                ((b2 !u8-vec) (if (and (fx>= (fx- y1 1) cy0) (fx< (fx- y1 1) cy1) (fx>= aw 2))
-                                (u8-vec-copy-str b1 (fxshl (fx+ (fx* (fx- y1 1) w) ax0) 2) use-sp)
-                                (fill-rect-buf-span! b1 w h clip "" x0 (fx- y1 1) x1 y1 rgba)))
-                ((b3 !u8-vec) (if (and (fx> vh 0) (fx>= x0 cx0) (fx< x0 cx1))
-                                (fill-vline-opaque! b2 (fxshl (fx+ (fx* vy0 w) x0) 2) stride vh rr gg bb)
-                                b2)))
-           (if (and (fx> vh 0) (fx>= (fx- x1 1) cx0) (fx< (fx- x1 1) cx1))
-             (fill-vline-opaque! b3 (fxshl (fx+ (fx* vy0 w) (fx- x1 1)) 2) stride vh rr gg bb)
-             b3)))
-        (t
-         ;; Bands are clamped to the rect: a border wider than half the box fills it but never paints outside it
-         ;; (TileGrid bins and tile hashes cover only the rect, so dirty tiles must match a full repaint) and
-         ;; never blends one pixel twice.
-         (let* ((ty1 (if (fx< (fx+ y0 t0) y1) (fx+ y0 t0) y1))
-                (by0 (let ((v (fx- y1 t0))) (if (fx> v ty1) v ty1)))
-                (lx1 (if (fx< (fx+ x0 t0) x1) (fx+ x0 t0) x1))
-                (rx0 (let ((v (fx- x1 t0))) (if (fx> v lx1) v lx1)))
-                ((b1 !u8-vec) (fill-rect-buf-span! buf w h clip "" x0 y0 x1 ty1 rgba))
-                ((b2 !u8-vec) (fill-rect-buf-span! b1 w h clip "" x0 by0 x1 y1 rgba))
-                ((b3 !u8-vec) (fill-rect-buf-span! b2 w h clip "" x0 ty1 lx1 by0 rgba)))
-           (fill-rect-buf-span! b3 w h clip "" rx0 ty1 x1 by0 rgba))))))
-
-  ;; Integer floor square root for fast exact rounded-rectangle corner insets (zero Bezier overhead).
-  (def- isqrt-loop ((n i64) (x i64)) -> i64
-    (if (<= x 0)
-      0
-      (let ((nxt (fxshr (+ x (/ n x)) 1)))
-        (if (>= nxt x) x (isqrt-loop n nxt)))))
-
-  (def- isqrt ((n i64)) -> i64
-    (cond ((<= n 0) 0) ((< n 4) 1) (t (isqrt-loop n (fxshr n 1)))))
-
-  ;; Ultra-fast unclipped interior rounded-rect cap loop reusing cached (rad+1)-entry cap vector (ZERO allocations/maps!).
-  (def- fill-rrect-caps-fast! ((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (rrv (vec str))
-                               (x0 i64) (y0 i64) (y1 i64) (rad i64) (row i64)) -> !u8-vec
-    (cond
-      ((and (fx= row 0) (fx= rad 6) (fx>= y0 cy0) (fx<= y1 cy1))
-       ;; Unrolled fast path for completely vertically-visible rad=6 cards (zero recursion/bounds/inset branches!).
-       (let* ((s0 (at rrv 1)) (s1 (at rrv 2)) (s2 (at rrv 3)) (s3 (at rrv 4)) (s4 (at rrv 5)) (s5 (at rrv 6))
-              (stride (fxshl w 2))
-              (top0 (fxshl (fx+ (fx* y0 w) x0) 2))
-              (bot0 (fxshl (fx+ (fx* (fx- y1 1) w) x0) 2))
-              ((b0 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str buf (fx+ top0 24) s0) (fx+ bot0 24) s0))
-              (t1 (fx+ top0 stride)) (bt1 (fx- bot0 stride))
-              ((b1 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str b0 (fx+ t1 12) s1) (fx+ bt1 12) s1))
-              (t2 (fx+ t1 stride)) (bt2 (fx- bt1 stride))
-              ((b2 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str b1 (fx+ t2 8) s2) (fx+ bt2 8) s2))
-              (t3 (fx+ t2 stride)) (bt3 (fx- bt2 stride))
-              ((b3 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str b2 (fx+ t3 4) s3) (fx+ bt3 4) s3))
-              (t4 (fx+ t3 stride)) (bt4 (fx- bt3 stride))
-              ((b4 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str b3 (fx+ t4 4) s4) (fx+ bt4 4) s4))
-              (t5 (fx+ t4 stride)) (bt5 (fx- bt4 stride)))
-         (u8-vec-copy-str (u8-vec-copy-str b4 t5 s5) bt5 s5)))
-      ((fx>= row rad) buf)
-      (t
-       (let* ((ty (fx+ y0 row))
-              (by (fx- (fx- y1 1) row))
-              (t-vis? (and (fx>= ty cy0) (fx< ty cy1)))
-              (b-vis? (and (fx>= by cy0) (fx< by cy1))))
-         (if (and (not t-vis?) (not b-vis?))
-           (fill-rrect-caps-fast! buf w cy0 cy1 rrv x0 y0 y1 rad (fx+ row 1))
-           (let* ((ins (rrect-inset rad row))
-                  (sp (at rrv (fx+ row 1)))
-                  (lx0 (fx+ x0 ins))
-                  ((b1 !u8-vec) (if (and t-vis? (fx> (len sp) 0))
-                                  (u8-vec-copy-str buf (fxshl (fx+ (fx* ty w) lx0) 2) sp)
-                                  buf))
-                  ((b2 !u8-vec) (if (and b-vis? (fx> (len sp) 0))
-                                  (u8-vec-copy-str b1 (fxshl (fx+ (fx* by w) lx0) 2) sp)
-                                  b1)))
-             (fill-rrect-caps-fast! b2 w cy0 cy1 rrv x0 y0 y1 rad (fx+ row 1))))))))
-
-  ;; Clipped fallback rounded-rectangle cap rows [row, hi) reusing one prebuilt clipped body span (zero per-row alloc!).
-  (def- fill-rrect-cap-rows! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (base-sp str)
-                              (x0 i64) (x1 i64) (y0 i64) (y1 i64) (rad i64) (row i64) (hi i64)
-                              (rgba i64)) -> !u8-vec
-    (if (fx>= row hi)
-      buf
-      (let* ((ty (fx+ y0 row))
-             (by (fx- (fx- y1 1) row))
-             (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
-             (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1)))
-             (t-vis? (and (fx>= ty cy0) (fx< ty cy1)))
-             (b-vis? (and (fx>= by cy0) (fx< by cy1))))
-        (if (and (not t-vis?) (not b-vis?))
-          (fill-rrect-cap-rows! buf w h clip base-sp x0 x1 y0 y1 rad (fx+ row 1) hi rgba)
-          (let* ((inset (rrect-inset rad row))
-                 (lx0 (fx+ x0 inset))
-                 (lx1 (fx- x1 inset))
-                 (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
-                 (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
-                 (ax0 (if (fx> lx0 cx0) lx0 cx0))
-                 (ax1 (if (fx< lx1 cx1) lx1 cx1))
-                 (aw (fx- ax1 ax0))
-                 (ab (fxshl aw 2)))
-            (if (and (fx> aw 0) (fx>= (len base-sp) ab))
-              (let* ((sp (if (fx= (len base-sp) ab) base-sp (sub base-sp 0 ab)))
-                     ((b1 !u8-vec) (if t-vis? (u8-vec-copy-str buf (fxshl (fx+ (fx* ty w) ax0) 2) sp) buf))
-                     ((b2 !u8-vec) (if b-vis? (u8-vec-copy-str b1 (fxshl (fx+ (fx* by w) ax0) 2) sp) b1)))
-                (fill-rrect-cap-rows! b2 w h clip base-sp x0 x1 y0 y1 rad (fx+ row 1) hi rgba))
-              (let* (((b1 !u8-vec) (if t-vis? (fill-rect-buf-span! buf w h clip "" lx0 ty lx1 (fx+ ty 1) rgba) buf))
-                     ((b2 !u8-vec) (if b-vis? (fill-rect-buf-span! b1 w h clip "" lx0 by lx1 (fx+ by 1) rgba) b1)))
-                (fill-rrect-cap-rows! b2 w h clip base-sp x0 x1 y0 y1 rad (fx+ row 1) hi rgba))))))))
-
-  ;; Clamp v into [lo, hi].
-  (def- clamp-px ((v i64) (lo i64) (hi i64)) -> i64
-    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
-
-  ;; Fallback cap rows whose top scanline y0 + row or bottom scanline y1 - 1 - row lies in [cy0, cy1): the two row
-  ;; windows hold at most cy1 - cy0 rows each and are walked as one range when they touch (always, for nonempty
-  ;; windows and rad <= (y1 - y0) / 2), so a radius of any size costs O(visible rows), not O(rad) (16.7M at the
-  ;; envelope).
-  (def- fill-rrect-vis-caps! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (base-sp str) (x0 i64) (x1 i64)
-                              (y0 i64) (y1 i64) (cy0 i64) (cy1 i64) (rad i64) (rgba i64)) -> !u8-vec
-    (let ((t-lo (clamp-px (fx- cy0 y0) 0 rad)) (t-hi (clamp-px (fx- cy1 y0) 0 rad))
-          (b-lo (clamp-px (fx- y1 cy1) 0 rad)) (b-hi (clamp-px (fx- y1 cy0) 0 rad)))
-      (cond
-        ((fx>= t-lo t-hi) (fill-rrect-cap-rows! buf w h clip base-sp x0 x1 y0 y1 rad b-lo b-hi rgba))
-        ((or (fx>= b-lo b-hi) (fx> b-lo t-hi) (fx> t-lo b-hi))
-         (let (((b1 !u8-vec) (fill-rrect-cap-rows! buf w h clip base-sp x0 x1 y0 y1 rad t-lo t-hi rgba)))
-           (fill-rrect-cap-rows! b1 w h clip base-sp x0 x1 y0 y1 rad b-lo b-hi rgba)))
-        (t (fill-rrect-cap-rows! buf w h clip base-sp x0 x1 y0 y1 rad (if (fx< t-lo b-lo) t-lo b-lo)
-             (if (fx> t-hi b-hi) t-hi b-hi) rgba)))))
-
-  ;; Clipped rounded-rect rasterizer: uses zero-alloc cached rrv when unclipped horizontally & opaque, and reuses a
-  ;; single clipped body span when straddling tile edges; the fallback visits only cap rows on visible scanlines.
-  (def- fill-rrect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (rrv (vec str))
-                         (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (rgba i64)) -> !u8-vec
-    (let* ((rw (fx- x1 x0))
-           (rh (fx- y1 y0))
-           (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
-           (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
-           (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
-           (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
-      (cond
-        ((or (fx<= rw 0) (fx<= rh 0) (fx>= x0 cx1) (fx<= x1 cx0) (fx>= y0 cy1) (fx<= y1 cy0)) buf)
-        ((fx<= rad 0) (fill-rect-buf-span! buf w h clip "" x0 y0 x1 y1 rgba))
-        ((and (fx= (fxand rgba 255) 255) (fx>= x0 cx0) (fx<= x1 cx1) (fx= (len rrv) (fx+ rad 1)))
-         (let* ((by0 (let ((v (fx+ y0 rad))) (if (fx> v cy0) v cy0)))
-                (by1 (let ((v (fx- y1 rad))) (if (fx< v cy1) v cy1)))
-                ((b1 !u8-vec) (if (fx< by0 by1) (fill-rect-rows-copy! buf w by0 by1 x0 (at rrv 0)) buf)))
-           (fill-rrect-caps-fast! b1 w cy0 cy1 rrv x0 y0 y1 rad 0)))
-        (t
-         (let* ((ax0 (if (fx> x0 cx0) x0 cx0))
-                (ax1 (if (fx< x1 cx1) x1 cx1))
-                (aw (fx- ax1 ax0))
-                (base-sp (if (and (fx= (fxand rgba 255) 255) (fx>= aw 2))
-                           (make-rgba-span aw (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-                             (fxand (fxshr rgba 8) 255) 255)
-                           ""))
-                ((b1 !u8-vec) (fill-rect-buf-span! buf w h clip base-sp x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba)))
-           (fill-rrect-vis-caps! b1 w h clip base-sp x0 x1 y0 y1 cy0 cy1 rad rgba))))))
-
-  ;; Intersect two raster ClipRects (enforces nested DPushClip can NEVER escape parent/root compositor clip!).
-  (def- cliprect-intersect ((a r/ClipRect) (b r/ClipRect)) -> r/ClipRect
-    (let* ((x0 (if (fx> (r/cliprect-x0 a) (r/cliprect-x0 b)) (r/cliprect-x0 a) (r/cliprect-x0 b)))
-           (y0 (if (fx> (r/cliprect-y0 a) (r/cliprect-y0 b)) (r/cliprect-y0 a) (r/cliprect-y0 b)))
-           (x1 (if (fx< (r/cliprect-x1 a) (r/cliprect-x1 b)) (r/cliprect-x1 a) (r/cliprect-x1 b)))
-           (y1 (if (fx< (r/cliprect-y1 a) (r/cliprect-y1 b)) (r/cliprect-y1 a) (r/cliprect-y1 b))))
-      (if (or (fx>= x0 x1) (fx>= y0 y1))
-        (r/clip-rect 0 0 0 0)
-        (r/clip-rect x0 y0 x1 y1))))
-
-  ;; Fast clipped RGBA bitmap blit for DDrawBitmap (nearest-neighbor inside clipped destination rect).
-  (def- blit-row! ((buf !u8-vec) (w i64) (dst-y i64) (x i64) (x1 i64) (rx0 i64) (rw i64)
-                   (src u8-vec) (sw i64) (src-y i64)) -> !u8-vec
-    (if (fx>= x x1)
-      buf
-      (let* ((sx (if (fx<= rw 0) 0 (fx/ (fx* (fx- x rx0) sw) rw)))
-             (sxc
-               (cond
-                 ((fx< sx 0) 0)
-                 ((fx>= sx sw) (fx- sw 1))
-                 (t sx)))
-             (soff (fxshl (fx+ (fx* src-y sw) sxc) 2))
-             (doff (fxshl (fx+ (fx* dst-y w) x) 2))
-             (aa (at src (fx+ soff 3))))
-        (if (fx= aa 0)
-          (blit-row! buf w dst-y (fx+ x 1) x1 rx0 rw src sw src-y)
-          (let* ((sr (at src soff)) (sg (at src (fx+ soff 1))) (sb (at src (fx+ soff 2)))
-                 ((b1 !u8-vec) (u8-vec-set buf doff sr))
-                 ((b2 !u8-vec) (u8-vec-set b1 (fx+ doff 1) sg))
-                 ((b3 !u8-vec) (u8-vec-set b2 (fx+ doff 2) sb))
-                 ((b4 !u8-vec) (u8-vec-set b3 (fx+ doff 3) 255)))
-            (blit-row! b4 w dst-y (fx+ x 1) x1 rx0 rw src sw src-y))))))
-
-  (def- blit-bitmap-rows! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (x1 i64)
-                           (rx0 i64) (ry0 i64) (rw i64) (rh i64) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec
-    (if (fx>= y y1)
-      buf
-      (let* ((sy (if (fx<= rh 0) 0 (fx/ (fx* (fx- y ry0) sh) rh)))
-             (syc
-               (cond
-                 ((fx< sy 0) 0)
-                 ((fx>= sy sh) (fx- sh 1))
-                 (t sy)))
-             ((b1 !u8-vec) (blit-row! buf w y x0 x1 rx0 rw src sw syc)))
-        (blit-bitmap-rows! b1 w (fx+ y 1) y1 x0 x1 rx0 ry0 rw rh src sw sh))))
-
+  ;; Delegate BitmapAsset blitting to pure browser.paint_fx/blit-bitmap-raw!.
   (def- blit-bitmap-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (rc lay/RectQ4) (bm BitmapAsset)) -> !u8-vec
-    (let* ((rx0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (ry0 (fxshr (q4c (lay/rectq4-y rc)) 4))
-           (rx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-           (ry1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-           (x0 (if (fx> rx0 (r/cliprect-x0 clip)) rx0 (r/cliprect-x0 clip)))
-           (y0 (if (fx> ry0 (r/cliprect-y0 clip)) ry0 (r/cliprect-y0 clip)))
-           (x1 (if (fx< rx1 (r/cliprect-x1 clip)) rx1 (r/cliprect-x1 clip)))
-           (y1 (if (fx< ry1 (r/cliprect-y1 clip)) ry1 (r/cliprect-y1 clip)))
-           (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
-           (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
-      (if (or (fx>= x0c x1c) (fx>= y0c y1c))
-        buf
-        (blit-bitmap-rows! buf w y0c y1c x0c x1c rx0 ry0 (fx- rx1 rx0) (fx- ry1 ry0)
-                           (bitmapasset-rgba bm) (bitmapasset-w bm) (bitmapasset-h bm)))))
-
-  ;; Pure register-cache transition helper for DFillRoundedRect: returns `(pair rrv next-PaintReg)`.
-  (def- prep-rrect-reg ((pr PaintReg) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
-                        (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (rad i64) (rgba i64)) -> (pair (vec str) PaintReg)
-    (let* ((rw (fx- x1 x0))
-           (aa (fxand rgba 255))
-           (use-fast (and (fx= aa 255) (fx> rad 0) (fx<= rad 15) (fx<= rw 16384)
-                          (fx>= x0 cx0) (fx<= x1 cx1)))
-           (rk (if use-fast (rrect-key rgba rw rad) -2))
-           (rrv (cond
-                  ((not use-fast) (vec))
-                  ((fx= rk (paintreg-rrk pr)) (paintreg-rrv pr))
-                  (t (build-rrect-spans rw rad rgba))))
-           (pr0 (if (and use-fast (not (fx= rk (paintreg-rrk pr))))
-                  (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) rk rrv
-                    (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-                    (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr) 0 0 0 0 0)
-                  pr))
-           (in-x0 (fx+ x0 rad)) (in-x1 (fx- x1 rad))
-           (in-y0 (fx+ y0 1)) (in-y1 (fx- y1 1))
-           (pr1 (if (and (fx= aa 255) (fx< in-x0 in-x1) (fx< in-y0 in-y1))
-                  (paintreg-set-bg pr0 (if (fx> in-x0 cx0) in-x0 cx0)
-                    (if (fx> in-y0 cy0) in-y0 cy0)
-                    (if (fx< in-x1 cx1) in-x1 cx1)
-                    (if (fx< in-y1 cy1) in-y1 cy1) rgba)
-                  (paintreg-clear-bg pr0))))
-      (cons rrv pr1)))
-
-  ;; Pure register-cache transition helper for DStrokeRect: returns `(pair span next-PaintReg)`.
-  (def- prep-stroke-reg ((pr PaintReg) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
-                         (cx0 i64) (cx1 i64) (bwp i64) (rgba i64)) -> (pair str PaintReg)
-    (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1))
-           (aw (fx- ax1 ax0))
-           (sp-pair (if (and (fx= bwp 1) (fx= (fxand rgba 255) 255) (fx>= aw 2))
-                      (lookup-span-reg pr rgba aw)
-                      (cons "" pr)))
-           (pr0 (cdr sp-pair))
-           (outer-rim? (and (not (fx= (paintreg-brgba pr0) 0))
-                            (fx<= (fx+ x0 bwp) (paintreg-bx0 pr0))
-                            (fx>= (fx- x1 bwp) (paintreg-bx1 pr0))
-                            (fx<= (fx+ y0 bwp) (paintreg-by0 pr0))
-                            (fx>= (fx- y1 bwp) (paintreg-by1 pr0))))
-           (pr1 (if outer-rim? pr0 (paintreg-clear-bg pr0))))
-      (cons (car sp-pair) pr1)))
-
-  ;; Pure register-cache update for PAT8 solid-bg sc=2 text: exact `(p8fg, p8bg)` comparison (zero XOR collision!)
-  ;; and advances `by0` past `next-by0` so overlapping/same-line text never erases prior glyphs (Neon R1 M6+M8 fixes!).
-  (def- prep-pat8-reg ((pr PaintReg) (rgba i64) (bg i64) (next-by0 i64)) -> PaintReg
-    (let* ((hit? (and (fx= rgba (paintreg-p8fg pr)) (fx= bg (paintreg-p8bg pr))))
-           (p8 (if hit? (paintreg-pat8 pr) (ga/make-text-pat8-sc2 rgba bg)))
-           (nby0 (if (fx> next-by0 (paintreg-by0 pr)) next-by0 (paintreg-by0 pr))))
-      (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-        (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-        rgba bg p8 (paintreg-bx0 pr) nby0 (paintreg-bx1 pr) (paintreg-by1 pr) bg)))
-
-  ;; Pure register-cache update for general 3x5 text spans (advances `by0` past drawn band to protect solid-bg invariant!).
-  (def- prep-text-spans-reg ((pr PaintReg) (s1 i64) (rgba i64) (next-by0 i64)) -> PaintReg
-    (let* ((nk (fxor (fxshl rgba 4) s1))
-           (nby0 (if (fx> next-by0 (paintreg-by0 pr)) next-by0 (paintreg-by0 pr))))
-      (if (fx= nk (paintreg-tk pr))
-        (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-          (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
-          (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr)
-          (paintreg-bx0 pr) nby0 (paintreg-bx1 pr) (paintreg-by1 pr) (paintreg-brgba pr))
-        (let ((sps (if (fx= (fxand rgba 255) 255) (ga/make-text-spans s1 rgba) (vec "" "" ""))))
-          (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-            nk (at sps 0) (at sps 1) (at sps 2) (paintreg-p8fg pr) (paintreg-p8bg pr) (paintreg-pat8 pr)
-            (paintreg-bx0 pr) nby0 (paintreg-bx1 pr) (paintreg-by1 pr) (paintreg-brgba pr))))))
+    (fx/blit-bitmap-raw! buf w h clip rc (bitmapasset-rgba bm) (bitmapasset-w bm) (bitmapasset-h bm)))
 
   ;; In-place zero-copy DisplayList rasterizer over affine !u8-vec RGBA buffer (strict ancestor clip intersection!).
   ;; Uses register-resident PaintReg cache (zero prewarm pass, zero hash-map lookups!) + PAT8 solid-bg sc=2 text!
   (def- paint-cmds-buf! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64)
                          (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas)) (lut i64-vec)
                          (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
-                         (clip-stk (list r/ClipRect)) (pr PaintReg)) -> !u8-vec
+                         (clip-stk (list r/ClipRect)) (pr fx/PaintReg)) -> !u8-vec
     (if (null cmds)
       buf
       (let* ((cur-clip (car clip-stk))
@@ -1070,10 +505,10 @@
                           (aw (fx- ax1 ax0)) (aa (fxand rgba 255))
                           (sp-pair (if (and (fx= aa 255) (fx>= aw 8)
                                             (not (and (fx= ax0 0) (fx= aw w) (fx> (fx- ay1 ay0) 16))))
-                                     (lookup-span-reg pr rgba aw) (cons "" pr)))
-                          (pr1 (if (fx= aa 255) (paintreg-set-bg (cdr sp-pair) ax0 ay0 ax1 ay1 rgba)
-                                 (paintreg-clear-bg (cdr sp-pair))))
-                          ((b1 !u8-vec) (fill-rect-buf-span! buf w h cur-clip (car sp-pair) x0 y0 x1 y1 rgba)))
+                                     (fx/lookup-span-reg pr rgba aw) (cons "" pr)))
+                          (pr1 (if (fx= aa 255) (fx/paintreg-set-bg (cdr sp-pair) ax0 ay0 ax1 ay1 rgba)
+                                 (fx/paintreg-clear-bg (cdr sp-pair))))
+                          ((b1 !u8-vec) (fx/fill-rect-buf-span! buf w h cur-clip (car sp-pair) x0 y0 x1 y1 rgba)))
                      (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk pr1)))))))
           ((DFillRoundedRect rc rad0 rgba)
            (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
@@ -1086,8 +521,8 @@
                           (rp (fxshr (fx+ (q4c rad0) 8) 4))
                           (rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
                           (rad (cond ((fx> rp rcap) rcap) ((fx< rp 0) 0) (t rp)))
-                          (rr-pair (prep-rrect-reg pr x0 y0 x1 y1 cx0 cy0 cx1 cy1 rad rgba))
-                          ((b1 !u8-vec) (fill-rrect-buf! buf w h cur-clip (car rr-pair) x0 y0 x1 y1 rad rgba)))
+                          (rr-pair (fx/prep-rrect-reg pr x0 y0 x1 y1 cx0 cy0 cx1 cy1 rad rgba))
+                          ((b1 !u8-vec) (fx/fill-rrect-buf! buf w h cur-clip (car rr-pair) x0 y0 x1 y1 rad rgba)))
                      (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (cdr rr-pair))))))))
           ((DStrokeRect rc bw rgba)
            (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
@@ -1097,8 +532,8 @@
                  (if (or (fx>= x0 cx1) (fx<= x1 cx0))
                    (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
                    (let* ((bwp (let ((v (fxshr (fx+ (q4c bw) 15) 4))) (if (fx< v 1) 1 v)))
-                          (st-pair (prep-stroke-reg pr x0 y0 x1 y1 cx0 cx1 bwp rgba))
-                          ((b1 !u8-vec) (stroke-rect-buf! buf w h cur-clip (car st-pair) x0 y0 x1 y1 bwp rgba)))
+                          (st-pair (fx/prep-stroke-reg pr x0 y0 x1 y1 cx0 cx1 bwp rgba))
+                          ((b1 !u8-vec) (fx/stroke-rect-buf! buf w h cur-clip (car st-pair) x0 y0 x1 y1 bwp rgba)))
                      (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (cdr st-pair))))))))
           ((DDrawText x y fs rgba txt)
            (let* ((yp (fxshr y 4)) (fsp (fxshr (fx+ (q4c fs) 15) 4)) (xp (fxshr x 4)) (tlen (len txt))
@@ -1108,44 +543,44 @@
                ((or (fx= tlen 0) (fx< yp (fx- cy0 gh)) (fx> (fx- yp gh) cy1) (fx>= (fx- xp 4) cx1))
                 (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr))
                ((null font)
-                (let* ((y0 (fx- yp (fx* s1 5))) (tw (fx* tlen (fx* s1 4))) (bg (paintreg-brgba pr)))
+                (let* ((y0 (fx- yp (fx* s1 5))) (tw (fx* tlen (fx* s1 4))) (bg (fx/paintreg-brgba pr)))
                   (cond
                     ((fx<= (fx+ xp tw) cx0)
                      (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr))
                     ((and (fx= s1 2) (fx= (fxand rgba 255) 255) (not (fx= bg 0))
-                          (fx>= xp (paintreg-bx0 pr)) (fx<= (fx+ xp tw) (paintreg-bx1 pr))
-                          (fx>= y0 (paintreg-by0 pr)) (fx<= (fx+ y0 10) (paintreg-by1 pr))
+                          (fx>= xp (fx/paintreg-bx0 pr)) (fx<= (fx+ xp tw) (fx/paintreg-bx1 pr))
+                          (fx>= y0 (fx/paintreg-by0 pr)) (fx<= (fx+ y0 10) (fx/paintreg-by1 pr))
                           (fx>= xp cx0) (fx<= (fx+ xp tw) cx1) (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))
-                     (let* ((pr1 (prep-pat8-reg pr rgba bg (fx+ y0 10)))
-                            ((b1 !u8-vec) (ga/draw-text-pat8-sc2! buf w lut (paintreg-pat8 pr1) txt xp y0)))
+                     (let* ((pr1 (fx/prep-pat8-reg pr rgba bg (fx+ y0 10)))
+                            ((b1 !u8-vec) (ga/draw-text-pat8-sc2! buf w lut (fx/paintreg-pat8 pr1) txt xp y0)))
                        (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk pr1)))
                     (t
-                     (let* ((pr1 (prep-text-spans-reg pr s1 rgba (fx+ y0 (fx* s1 5))))
+                     (let* ((pr1 (fx/prep-text-spans-reg pr s1 rgba (fx+ y0 (fx* s1 5))))
                             ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h cur-clip lut txt xp y0 s1 rgba
-                                            (paintreg-tsp1 pr1) (paintreg-tsp2 pr1) (paintreg-tsp3 pr1))))
+                                            (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1) (fx/paintreg-tsp3 pr1))))
                        (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk pr1))))))
                ((not (null atlas))
                 (let (((b1 !u8-vec) (ga/glyph-atlas-draw-text! buf w h cur-clip atlas font fsp txt x y rgba)))
-                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (paintreg-clear-bg pr))))
+                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (fx/paintreg-clear-bg pr))))
                (t
                 (let (((b1 !u8-vec) (ttf/ttf-draw-text-buf buf w h cur-clip rlim font txt
                                       (f64/ (f64 x) 16.0) (f64/ (f64 y) 16.0) (f64/ (f64 fs) 16.0)
-                                      (r/paint-solid (unpack-color rgba)))))
-                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (paintreg-clear-bg pr)))))))
+                                      (r/paint-solid (fx/unpack-color rgba)))))
+                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (fx/paintreg-clear-bg pr)))))))
           ((DDrawBitmap rc aid)
            (if (has bitmaps aid)
              (let (((b1 !u8-vec) (blit-bitmap-buf! buf w h cur-clip rc (get bitmaps aid))))
-               (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (paintreg-clear-bg pr)))
+               (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (fx/paintreg-clear-bg pr)))
              (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)))
           ((DPushClip rc)
            (let* ((cr-raw (r/clip-rect (fxshr (q4c (lay/rectq4-x rc)) 4) (fxshr (q4c (lay/rectq4-y rc)) 4)
                                        (fxshr (fx+ (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 15) 4)
                                        (fxshr (fx+ (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 15) 4)))
                   (cr (cliprect-intersect cur-clip cr-raw)))
-             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps (cons cr clip-stk) (paintreg-clear-bg pr))))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps (cons cr clip-stk) (fx/paintreg-clear-bg pr))))
           ((DPopClip)
            (let ((rst (if (null (cdr clip-stk)) clip-stk (cdr clip-stk))))
-             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps rst (paintreg-clear-bg pr))))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps rst (fx/paintreg-clear-bg pr))))
           (_ (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr))))))
 
   ;; True when the first DisplayCmd is an opaque DFillRect covering the entire (w-px x h-px) viewport.
@@ -1237,8 +672,8 @@
              (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds))))
         (_ (make-bandscan (reverse spans) (reverse texts) has-bdr bdr cmds)))))
 
-  ;; Pre-warm PAT64 (64-entry 2-char pair) register for a band's text list (pure, zero `!u8-vec` inside pair).
-  (def- warm-band-text-pr ((ts (list BandText)) (fill i64) (pr PaintReg)) -> PaintReg
+  ;; Pre-warm PAT64 (64-entry 2-char pair) register for a band's text list.
+  (def- warm-band-text-pr ((ts (list BandText)) (fill i64) (pr fx/PaintReg)) -> fx/PaintReg
     (if (null ts)
       pr
       (let* ((t0 (car ts))
@@ -1247,17 +682,15 @@
              (rgba (bandtext-rgba t0)))
         (cond
           ((and (fx= s1 2) (fx= (fxand rgba 255) 255) (fx= (fxand fill 255) 255))
-           (if (and (fx= rgba (paintreg-p8fg pr)) (fx= fill (paintreg-p8bg pr)) (fx= (len (paintreg-pat8 pr)) 72))
+           (if (and (fx= rgba (fx/paintreg-p8fg pr)) (fx= fill (fx/paintreg-p8bg pr)) (fx= (len (fx/paintreg-pat8 pr)) 72))
              pr
              (let ((p64 (ga/make-text-pat64-sc2 rgba fill)))
-               (make-paintreg (paintreg-sk pr) (paintreg-ssp pr) (paintreg-rrk pr) (paintreg-rrv pr)
-                 (paintreg-tk pr) (paintreg-tsp1 pr) (paintreg-tsp2 pr) (paintreg-tsp3 pr)
+               (fx/make-paintreg (fx/paintreg-sk pr) (fx/paintreg-ssp pr) (fx/paintreg-rrk pr) (fx/paintreg-rrv pr)
+                 (fx/paintreg-tk pr) (fx/paintreg-tsp1 pr) (fx/paintreg-tsp2 pr) (fx/paintreg-tsp3 pr)
                  rgba fill p64 0 0 0 0 0))))
           (t (warm-band-text-pr (cdr ts) fill pr))))))
 
   ;; Blit all collected band interior text runs onto the L2-hot band (strict clip + per-card monotonic by0 guard).
-  ;; Uses 2-char-paired `draw-text-pat64-sc2-range!` for the prefix strictly inside both card fill `[bx0..bx1)` and
-  ;; clip `[cx0..cx1)`, falling back to `draw-text-fast-spans-buf!` with exact `(tk == (rgba << 4) | s1)` validated spans.
   (def- draw-band-texts! ((ts (list BandText)) (buf !u8-vec) (w i64) (h i64)
                           (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (lut i64-vec) (fill i64)
                           (p8fg i64) (p8bg i64) (pat64 (vec str)) (tk i64) (tsp1 str) (tsp2 str) (tsp3 str)
@@ -1342,7 +775,7 @@
                             (bg i64) (bg4 str) (bg1 str)
                             (cleared-y i64) (bg-by0 i64) (tpl (? pb/BandTemplate))
                             (lut i64-vec) (bitmaps (map i64 BitmapAsset))
-                            (bp8fg i64) (bp8 (vec str)) (pr PaintReg)) -> !u8-vec
+                            (bp8fg i64) (bp8 (vec str)) (pr fx/PaintReg)) -> !u8-vec
     (if (null cmds)
       (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)
       (match (car cmds)
@@ -1373,18 +806,18 @@
                         ((b2 !u8-vec) (pb/blit-band-template! b1 w cy0 cy1 y0 y1 use-tpl))
                         (pr1 (warm-band-text-pr texts fill pr))
                         ((b3 !u8-vec) (draw-band-texts! texts b2 w h cx0 cy0 cx1 cy1 lut fill
-                                        (paintreg-p8fg pr1) (paintreg-p8bg pr1) (paintreg-pat8 pr1)
-                                        (paintreg-tk pr1) (paintreg-tsp1 pr1) (paintreg-tsp2 pr1)
-                                        (paintreg-tsp3 pr1) -999999 0))
+                                        (fx/paintreg-p8fg pr1) (fx/paintreg-p8bg pr1) (fx/paintreg-pat8 pr1)
+                                        (fx/paintreg-tk pr1) (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1)
+                                        (fx/paintreg-tsp3 pr1) -999999 0))
                         (new-cy (if (fx< y1 cy1) y1 cy1)))
                    (paint-banded-loop! (bandscan-rest scan) b3 w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
                      new-cy new-cy use-tpl lut bitmaps bp8fg bp8 pr1))
                  (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
                    (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
-                     (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty))))))))
+                     (list (r/clip-rect cx0 cy0 cx1 cy1)) (fx/paintreg-empty))))))))
         ((DDrawText x y fs rgba txt)
          (let ((yp (fxshr (q4c y) 4)))
-           (if (fx<= yp cy0)
+           (if (or (fx<= yp cy0) (fx>= (fx- yp 30) cy1))
              (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
                cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
              (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (tlen (len txt))
@@ -1402,23 +835,27 @@
                      ((fx>= y0 bg-by0)
                       (let* ((flush-to (let ((v (if (fx> yp cleared-y) yp cleared-y))) (if (fx< v cy1) v cy1)))
                              ((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y flush-to bg4 bg1))
-                             (use-p64? (and (fx= s1 2) (fx= (fxand rgba 255) 255)
-                                            (fx>= xp cx0) (fx<= (fx+ xp tw) cx1)
-                                            (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)))
-                             (bg-hit? (and use-p64? (fx= rgba bp8fg) (fx= (len bp8) 72)))
+                             (bg-hit? (and (fx= s1 2) (fx= (fxand rgba 255) 255)
+                                           (fx= rgba bp8fg) (fx= (len bp8) 72)
+                                           (fx>= xp cx0) (fx<= (fx+ xp tw) cx1)
+                                           (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)))
+                             (use-p64? (or bg-hit?
+                                           (and (fx= s1 2) (fx= (fxand rgba 255) 255) (fx>= tlen 40)
+                                                (fx>= xp cx0) (fx<= (fx+ xp tw) cx1)
+                                                (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))))
                              (use-bp8 (if use-p64? (if bg-hit? bp8 (ga/make-text-pat64-sc2 rgba bg)) bp8))
                              (use-bfg (if use-p64? rgba bp8fg))
-                             (pr1 (if use-p64? pr (prep-text-spans-reg pr s1 rgba yp)))
+                             (pr1 (if use-p64? pr (fx/prep-text-spans-reg pr s1 rgba yp)))
                              ((b2 !u8-vec) (if use-p64?
                                              (ga/draw-text-pat64-sc2! b1 w lut use-bp8 txt xp y0)
                                              (ga/draw-text-fast-spans-buf! b1 w h (r/clip-rect cx0 cy0 cx1 cy1) lut txt xp y0 s1 rgba
-                                               (paintreg-tsp1 pr1) (paintreg-tsp2 pr1) (paintreg-tsp3 pr1)))))
+                                               (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1) (fx/paintreg-tsp3 pr1)))))
                         (paint-banded-loop! (cdr cmds) b2 w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
                           flush-to yp tpl lut bitmaps use-bfg use-bp8 pr1)))
                      (t
                       (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
                         (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
-                          (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty)))))))))))
+                          (list (r/clip-rect cx0 cy0 cx1 cy1)) (fx/paintreg-empty)))))))))))
         ((DStrokeRect rc _ _)
          (let ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
            (if (or (fx>= y0 cy1) (fx<= y1 cy0))
@@ -1426,18 +863,18 @@
                cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
              (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
                (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
-                 (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty))))))
+                 (list (r/clip-rect cx0 cy0 cx1 cy1)) (fx/paintreg-empty))))))
         (_
          (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
            (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
-             (list (r/clip-rect cx0 cy0 cx1 cy1)) (paintreg-empty)))))))
+             (list (r/clip-rect cx0 cy0 cx1 cy1)) (fx/paintreg-empty)))))))
 
   ;; Entry point for zero-overdraw banded rasterization over `[cx0..cx1) x [cy0..cy1)` with optional pre-warmed spans.
   (def- paint-banded-fast-warm! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
                                  (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (bg i64) (lut i64-vec)
                                  (bitmaps (map i64 BitmapAsset))
                                  (cached-bg1 str) (cached-tpl (? pb/BandTemplate))
-                                 (bp8fg i64) (bp8 (vec str)) (init-pr PaintReg)) -> !u8-vec
+                                 (bp8fg i64) (bp8 (vec str)) (init-pr fx/PaintReg)) -> !u8-vec
     (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
       buf
       (let* ((cw (fx- cx1 cx0))
@@ -1451,7 +888,7 @@
   (def- paint-banded-fast! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
                             (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (bg i64) (lut i64-vec)
                             (bitmaps (map i64 BitmapAsset))) -> !u8-vec
-    (paint-banded-fast-warm! cmds buf w h max-px cx0 cy0 cx1 cy1 bg lut bitmaps "" nil -1 (vec) (paintreg-empty)))
+    (paint-banded-fast-warm! cmds buf w h max-px cx0 cy0 cx1 cy1 bg lut bitmaps "" nil -1 (vec) (fx/paintreg-empty)))
 
   ;; Extract background color from the first full-viewport opaque DFillRect if present.
   (def- first-cmd-vp-bg ((cmds (list DisplayCmd)) (w-px i64) (h-px i64)) -> i64
@@ -1486,33 +923,42 @@
                (lut (ga/make-glyph3x5-lut))
                ((b1 !u8-vec) (if (and root-is-full? (first-cmd-covers-vp? cmds w-px h-px))
                                buf
-                               (clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
-          (paint-cmds-buf! cmds b1 w-px h-px font nil lut rlim bitmaps (list root-clip) (paintreg-empty))))))
+                               (fx/clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
+          (paint-cmds-buf! cmds b1 w-px h-px font nil lut rlim bitmaps (list root-clip) (fx/paintreg-empty))))))
+
+  ;; Clamp max-viewport-pixels directly to [1, 8294400] without allocating a 33-field BrowserLimits struct.
+  (def- clamp-max-vp-px ((limits lim/BrowserLimits)) -> i64
+    (let ((v (lim/browserlimits-max-viewport-pixels limits)))
+      (cond ((fx< v 1) 1) ((fx> v 8294400) 8294400) (t v))))
 
   ;; Zero-allocation swapchain paint with optional pre-warmed TrueType GlyphAtlas.
   (def compositor-paint-into-buf-atlas! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                          (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
                                          (bitmaps (map i64 BitmapAsset)) (limits lim/BrowserLimits)) -> !u8-vec
-    (let ((l (lim/browser-clamp-limits limits)))
+    (let ((max-px (clamp-max-vp-px limits)))
       (if (or (fx<= w-px 0) (fx<= h-px 0)
-              (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
+              (not (lim/budget-pixel-ok? w-px h-px max-px))
               (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
         buf
         (let* ((vp (validatedframe-viewport frame))
                (cmds (validatedframe-cmds frame))
-               (root-clip (vp-root-clip vp w-px h-px))
-               (root-is-full? (and (fx= (r/cliprect-x0 root-clip) 0) (fx= (r/cliprect-y0 root-clip) 0)
-                                   (fx= (r/cliprect-x1 root-clip) w-px) (fx= (r/cliprect-y1 root-clip) h-px)))
-               (lut (ga/make-glyph3x5-lut))
+               (vx0 (fxshr (q4c (lay/rectq4-x vp)) 4)) (vy0 (fxshr (q4c (lay/rectq4-y vp)) 4))
+               (vx1 (fxshr (fx+ (q4-end (lay/rectq4-x vp) (lay/rectq4-w vp)) 15) 4))
+               (vy1 (fxshr (fx+ (q4-end (lay/rectq4-y vp) (lay/rectq4-h vp)) 15) 4))
+               (rcx0 (if (fx> vx0 0) vx0 0)) (rcy0 (if (fx> vy0 0) vy0 0))
+               (rcx1 (if (fx< vx1 w-px) vx1 w-px)) (rcy1 (if (fx< vy1 h-px) vy1 h-px))
+               (root-is-full? (and (fx= rcx0 0) (fx= rcy0 0) (fx= rcx1 w-px) (fx= rcy1 h-px)))
                (vp-bg (if root-is-full? (first-cmd-vp-bg cmds w-px h-px) 0)))
           (if (and (null font) (null atlas) (not (fx= vp-bg 0)))
-            (paint-banded-fast! (cdr cmds) buf w-px h-px (lim/browserlimits-max-viewport-pixels l)
-              0 0 w-px h-px vp-bg lut bitmaps)
-            (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
+            (paint-banded-fast! (cdr cmds) buf w-px h-px max-px
+              0 0 w-px h-px vp-bg (i64-vec-make 0 0) bitmaps)
+            (let* ((root-clip (if (or (fx>= rcx0 rcx1) (fx>= rcy0 rcy1)) (r/clip-rect 0 0 0 0) (r/clip-rect rcx0 rcy0 rcx1 rcy1)))
+                   (lut (ga/make-glyph3x5-lut))
+                   (rlim (r/raster-limits w-px h-px max-px 65536 262144))
                    ((b1 !u8-vec) (if (not (fx= vp-bg 0))
                                    buf
-                                   (clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
-              (paint-cmds-buf! cmds b1 w-px h-px font atlas lut rlim bitmaps (list root-clip) (paintreg-empty))))))))
+                                   (fx/clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
+              (paint-cmds-buf! cmds b1 w-px h-px font atlas lut rlim bitmaps (list root-clip) (fx/paintreg-empty))))))))
 
   ;; Paint overlay DisplayCmds directly on top of an existing rendered `!u8-vec` WITHOUT clearing prior pixels
   ;; (used for widget overlays and translucent dirty-tile heatmap highlights -- Neon H5 fix!).
@@ -1529,7 +975,7 @@
                (root-clip (vp-root-clip vp w-px h-px))
                (lut (ga/make-glyph3x5-lut)))
           (paint-cmds-buf! (validatedframe-cmds frame) buf w-px h-px font nil lut
-            rlim bitmaps (list root-clip) (paintreg-empty))))))
+            rlim bitmaps (list root-clip) (fx/paintreg-empty))))))
 
   ;; Zero-allocation swapchain paint directly into an existing affine !u8-vec framebuffer.
   ;; Enforces viewport pixel budget and buffer byte-length bounds before any write (H2 fix).
@@ -1580,45 +1026,29 @@
       bks
       (tile-bin-all (vec-set bks i (cons cmd (at bks i))) cmd (fx+ i 1) tot)))
 
+  ;; Bin a rectangle-bounded DisplayCmd into all overlapping 256x256 tile buckets.
+  (def- tile-bin-rc ((bks (vec (list DisplayCmd))) (c DisplayCmd) (rc lay/RectQ4) (nx i64) (ny i64)) -> (vec (list DisplayCmd))
+    (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (y0 (fxshr (q4c (lay/rectq4-y rc)) 4))
+           (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+           (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
+           (tx0 (let ((t0 (fxshr x0 8))) (if (fx< t0 0) 0 t0)))
+           (ty0 (let ((t0 (fxshr y0 8))) (if (fx< t0 0) 0 t0)))
+           (tx1 (let ((t1 (fxshr (fx- x1 1) 8))) (if (fx>= t1 nx) (fx- nx 1) t1)))
+           (ty1 (let ((t1 (fxshr (fx- y1 1) 8))) (if (fx>= t1 ny) (fx- ny 1) t1))))
+      (if (or (fx>= x0 x1) (fx>= y0 y1) (fx> tx0 tx1) (fx> ty0 ty1))
+        bks
+        (tile-bin-rect bks c nx tx0 ty0 tx0 tx1 ty1))))
+
   (def- tile-bin-cmds ((cmds (list DisplayCmd)) (bks (vec (list DisplayCmd))) (nx i64) (ny i64) (tot i64))
       -> (vec (list DisplayCmd))
     (if (null cmds)
       bks
       (let ((c (car cmds)))
         (match c
-          ((DFillRect rc _)
-           (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (y0 (fxshr (q4c (lay/rectq4-y rc)) 4))
-                  (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  (tx0 (let ((t0 (fxshr x0 8))) (if (fx< t0 0) 0 t0)))
-                  (ty0 (let ((t0 (fxshr y0 8))) (if (fx< t0 0) 0 t0)))
-                  (tx1 (let ((t1 (fxshr (fx- x1 1) 8))) (if (fx>= t1 nx) (fx- nx 1) t1)))
-                  (ty1 (let ((t1 (fxshr (fx- y1 1) 8))) (if (fx>= t1 ny) (fx- ny 1) t1))))
-             (if (or (fx>= x0 x1) (fx>= y0 y1) (fx> tx0 tx1) (fx> ty0 ty1))
-               (tile-bin-cmds (cdr cmds) bks nx ny tot)
-               (tile-bin-cmds (cdr cmds) (tile-bin-rect bks c nx tx0 ty0 tx0 tx1 ty1) nx ny tot))))
-          ((DFillRoundedRect rc _ _)
-           (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (y0 (fxshr (q4c (lay/rectq4-y rc)) 4))
-                  (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  (tx0 (let ((t0 (fxshr x0 8))) (if (fx< t0 0) 0 t0)))
-                  (ty0 (let ((t0 (fxshr y0 8))) (if (fx< t0 0) 0 t0)))
-                  (tx1 (let ((t1 (fxshr (fx- x1 1) 8))) (if (fx>= t1 nx) (fx- nx 1) t1)))
-                  (ty1 (let ((t1 (fxshr (fx- y1 1) 8))) (if (fx>= t1 ny) (fx- ny 1) t1))))
-             (if (or (fx>= x0 x1) (fx>= y0 y1) (fx> tx0 tx1) (fx> ty0 ty1))
-               (tile-bin-cmds (cdr cmds) bks nx ny tot)
-               (tile-bin-cmds (cdr cmds) (tile-bin-rect bks c nx tx0 ty0 tx0 tx1 ty1) nx ny tot))))
-          ((DStrokeRect rc _ _)
-           (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (y0 (fxshr (q4c (lay/rectq4-y rc)) 4))
-                  (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  (tx0 (let ((t0 (fxshr x0 8))) (if (fx< t0 0) 0 t0)))
-                  (ty0 (let ((t0 (fxshr y0 8))) (if (fx< t0 0) 0 t0)))
-                  (tx1 (let ((t1 (fxshr (fx- x1 1) 8))) (if (fx>= t1 nx) (fx- nx 1) t1)))
-                  (ty1 (let ((t1 (fxshr (fx- y1 1) 8))) (if (fx>= t1 ny) (fx- ny 1) t1))))
-             (if (or (fx>= x0 x1) (fx>= y0 y1) (fx> tx0 tx1) (fx> ty0 ty1))
-               (tile-bin-cmds (cdr cmds) bks nx ny tot)
-               (tile-bin-cmds (cdr cmds) (tile-bin-rect bks c nx tx0 ty0 tx0 tx1 ty1) nx ny tot))))
+          ((DFillRect rc _) (tile-bin-cmds (cdr cmds) (tile-bin-rc bks c rc nx ny) nx ny tot))
+          ((DFillRoundedRect rc _ _) (tile-bin-cmds (cdr cmds) (tile-bin-rc bks c rc nx ny) nx ny tot))
+          ((DStrokeRect rc _ _) (tile-bin-cmds (cdr cmds) (tile-bin-rc bks c rc nx ny) nx ny tot))
+          ((DDrawBitmap rc _) (tile-bin-cmds (cdr cmds) (tile-bin-rc bks c rc nx ny) nx ny tot))
           ((DDrawText x y fs _ txt)
            (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4))
                   (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
@@ -1634,17 +1064,6 @@
                   (tx1 (let ((t1 (fxshr (fx- x1 1) 8))) (if (fx>= t1 nx) (fx- nx 1) t1)))
                   (ty1 (let ((t1 (fxshr (fx- y1 1) 8))) (if (fx>= t1 ny) (fx- ny 1) t1))))
              (if (or (fx= (len txt) 0) (fx> tx0 tx1) (fx> ty0 ty1))
-               (tile-bin-cmds (cdr cmds) bks nx ny tot)
-               (tile-bin-cmds (cdr cmds) (tile-bin-rect bks c nx tx0 ty0 tx0 tx1 ty1) nx ny tot))))
-          ((DDrawBitmap rc _)
-           (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (y0 (fxshr (q4c (lay/rectq4-y rc)) 4))
-                  (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                  (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                  (tx0 (let ((t0 (fxshr x0 8))) (if (fx< t0 0) 0 t0)))
-                  (ty0 (let ((t0 (fxshr y0 8))) (if (fx< t0 0) 0 t0)))
-                  (tx1 (let ((t1 (fxshr (fx- x1 1) 8))) (if (fx>= t1 nx) (fx- nx 1) t1)))
-                  (ty1 (let ((t1 (fxshr (fx- y1 1) 8))) (if (fx>= t1 ny) (fx- ny 1) t1))))
-             (if (or (fx>= x0 x1) (fx>= y0 y1) (fx> tx0 tx1) (fx> ty0 ty1))
                (tile-bin-cmds (cdr cmds) bks nx ny tot)
                (tile-bin-cmds (cdr cmds) (tile-bin-rect bks c nx tx0 ty0 tx0 tx1 ty1) nx ny tot))))
           ((DPushClip _) (tile-bin-cmds (cdr cmds) (tile-bin-all bks c 0 tot) nx ny tot))
@@ -1719,7 +1138,7 @@
            (tot (fx* nx ny))
            (lut (ga/make-glyph3x5-lut)))
       (if (fx<= tot 0)
-        (make-tilegrid 0 0 (vec) lut 0 "" (vec) -1 (vec) -1 -1 (vec))
+        (make-tilegrid 0 0 (vec) lut 0 "" (vec) -1 (vec) -1 -1 (vec) -1 "" "" "")
         (let* ((cmds (validatedframe-cmds frame))
                (bks (rev-buckets (tile-bin-cmds cmds (make-empty-buckets tot nil) nx ny tot) 0 tot))
                (bg (first-cmd-vp-bg cmds w-px h-px))
@@ -1728,96 +1147,108 @@
                (pc (find-pat8-colors cmds 0 0))
                (pfg (car pc)) (pcb (cdr pc))
                (p8bg (if (and (not (fx= bg 0)) (not (fx= pfg 0))) (ga/make-text-pat64-sc2 pfg bg) (vec)))
-               (p8card (if (and (not (fx= pcb 0)) (not (fx= pfg 0))) (ga/make-text-pat64-sc2 pfg pcb) (vec))))
+               (p8card (if (and (not (fx= pcb 0)) (not (fx= pfg 0))) (ga/make-text-pat64-sc2 pfg pcb) (vec)))
+               (sc2-sps (if (not (fx= pfg 0)) (ga/make-text-spans 2 pfg) (vec "" "" "")))
+               (sc2-tk (if (not (fx= pfg 0)) (fxor (fxshl pfg 4) 2) -1)))
           (make-tilegrid nx ny bks lut bg tbg1 tpls
             (if (fx= (len p8bg) 72) pfg -1) p8bg
-            (if (fx= (len p8card) 72) pfg -1) (if (fx= (len p8card) 72) pcb -1) p8card)))))
+            (if (fx= (len p8card) 72) pfg -1) (if (fx= (len p8card) 72) pcb -1) p8card
+            sc2-tk (at sc2-sps 0) (at sc2-sps 1) (at sc2-sps 2))))))
 
-  ;; Incremental dirty-tile repaint over an existing affine !u8-vec backbuffer: skips every 256x256 tile
-  ;; whose FNV-1a tile hash matches prev-hashes, painting ONLY dirty tiles via zero-overdraw banded blitting.
+  ;; Tight register-only loop skipping clean tiles where prev[idx] == next[idx]; returns first dirty idx or tot.
+  (def- find-next-dirty ((prev (vec i64)) (next (vec i64)) (idx i64) (tot i64)) -> i64
+    (cond
+      ((fx>= idx tot) tot)
+      ((and (fx< idx (len prev)) (fx< idx (len next)) (fx= (at prev idx) (at next idx)))
+       (find-next-dirty prev next (fx+ idx 1) tot))
+      (t idx)))
+
+  ;; Incremental dirty-tile repaint over an existing affine !u8-vec backbuffer: skips clean tiles in registers
+  ;; and paints ONLY dirty 256x256 tiles via zero-overdraw banded blitting.
   (def- dirty-tile-loop! ((buf !u8-vec) (cmds (list DisplayCmd)) (tgrid (? TileGrid))
                           (w i64) (h i64) (max-px i64) (bg-rgba i64) (vp-bg i64)
                           (font (? ttf/TtfFont)) (lut i64-vec) (bitmaps (map i64 BitmapAsset))
                           (rcx0 i64) (rcy0 i64) (rcx1 i64) (rcy1 i64) (prev (vec i64)) (next (vec i64))
-                          (tx i64) (ty i64) (nx i64) (ny i64) (idx i64)) -> !u8-vec
-    (cond
-      ((fx>= ty ny) buf)
-      ((fx>= tx nx)
-       (dirty-tile-loop! buf cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
-                         0 (fx+ ty 1) nx ny idx))
-      (t
-       (let ((same? (and (fx< idx (len prev)) (fx< idx (len next)) (fx= (at prev idx) (at next idx)))))
-         (if same?
-           (dirty-tile-loop! buf cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
-                             (fx+ tx 1) ty nx ny (fx+ idx 1))
-           (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
-                  (x1 (if (fx< (fx+ x0 256) w) (fx+ x0 256) w))
-                  (y1 (if (fx< (fx+ y0 256) h) (fx+ y0 256) h))
-                  (tcx0 (if (fx> x0 rcx0) x0 rcx0)) (tcy0 (if (fx> y0 rcy0) y0 rcy0))
-                  (tcx1 (if (fx< x1 rcx1) x1 rcx1)) (tcy1 (if (fx< y1 rcy1) y1 rcy1))
-                  (tile-cmds (if (and (not (null tgrid)) (fx< idx (len (tilegrid-buckets tgrid))))
-                               (at (tilegrid-buckets tgrid) idx)
-                               cmds))
-                  (tile-bg (if (and (null font) (not (fx= vp-bg 0)) (not (null tile-cmds)))
-                             (first-cmd-vp-bg tile-cmds w h)
-                             0))
-                  ((b2 !u8-vec) (if (not (fx= tile-bg 0))
-                                  (let* ((c-bg1 (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
-                                                  (tilegrid-tile-bg1 tgrid) ""))
-                                         (c-tpl (if (and (not (null tgrid)) (fx< idx (len (tilegrid-tpls tgrid))))
-                                                  (at (tilegrid-tpls tgrid) idx) nil))
-                                         (bp8fg (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
-                                                  (tilegrid-p8-bg-fg tgrid) -1))
-                                         (bp8 (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
-                                                (tilegrid-p8-bg-val tgrid) (vec)))
-                                         (init-pr (if (and (not (null tgrid)) (fx= (len (tilegrid-p8-card-val tgrid)) 72))
-                                                    (make-paintreg -1 "" -1 (vec) -1 "" "" ""
-                                                      (tilegrid-p8-card-fg tgrid) (tilegrid-p8-card-bg tgrid)
-                                                      (tilegrid-p8-card-val tgrid) 0 0 0 0 0)
-                                                    (paintreg-empty))))
-                                    (paint-banded-fast-warm! (cdr tile-cmds) buf w h max-px tcx0 tcy0 tcx1 tcy1
-                                      tile-bg lut bitmaps c-bg1 c-tpl bp8fg bp8 init-pr))
-                                  (let* ((tclip (r/clip-rect tcx0 tcy0 tcx1 tcy1))
-                                         ((b1 !u8-vec) (if (not (fx= vp-bg 0))
-                                                         buf
-                                                         (clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba))))
-                                    (paint-cmds-buf! tile-cmds b1 w h font nil lut (make-rlim w h max-px) bitmaps
-                                      (list tclip) (paintreg-empty))))))
-             (dirty-tile-loop! b2 cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
-                               (fx+ tx 1) ty nx ny (fx+ idx 1))))))))
+                          (nx i64) (tot i64) (idx0 i64)) -> !u8-vec
+    (let ((idx (find-next-dirty prev next idx0 tot)))
+      (if (fx>= idx tot)
+        buf
+        (let* ((ty (fx/ idx nx))
+               (tx (fx- idx (fx* ty nx)))
+               (x0 (fxshl tx 8)) (y0 (fxshl ty 8))
+               (x1 (if (fx< (fx+ x0 256) w) (fx+ x0 256) w))
+               (y1 (if (fx< (fx+ y0 256) h) (fx+ y0 256) h))
+               (tcx0 (if (fx> x0 rcx0) x0 rcx0)) (tcy0 (if (fx> y0 rcy0) y0 rcy0))
+               (tcx1 (if (fx< x1 rcx1) x1 rcx1)) (tcy1 (if (fx< y1 rcy1) y1 rcy1))
+               (tile-cmds (if (and (not (null tgrid)) (fx< idx (len (tilegrid-buckets tgrid))))
+                            (at (tilegrid-buckets tgrid) idx)
+                            cmds))
+               (tile-bg (if (and (null font) (not (fx= vp-bg 0)) (not (null tile-cmds)))
+                          (first-cmd-vp-bg tile-cmds w h)
+                          0))
+               ((b2 !u8-vec) (if (not (fx= tile-bg 0))
+                               (let* ((c-bg1 (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
+                                               (tilegrid-tile-bg1 tgrid) ""))
+                                      (c-tpl (if (and (not (null tgrid)) (fx< idx (len (tilegrid-tpls tgrid))))
+                                               (at (tilegrid-tpls tgrid) idx) nil))
+                                      (bp8fg (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
+                                               (tilegrid-p8-bg-fg tgrid) -1))
+                                      (bp8 (if (and (not (null tgrid)) (fx= tile-bg (tilegrid-bg-rgba tgrid)))
+                                             (tilegrid-p8-bg-val tgrid) (vec)))
+                                      (init-pr (if (and (not (null tgrid)) (fx= (len (tilegrid-p8-card-val tgrid)) 72))
+                                                 (fx/make-paintreg -1 "" -1 (vec)
+                                                   (tilegrid-tk tgrid) (tilegrid-tsp1 tgrid)
+                                                   (tilegrid-tsp2 tgrid) (tilegrid-tsp3 tgrid)
+                                                   (tilegrid-p8-card-fg tgrid) (tilegrid-p8-card-bg tgrid)
+                                                   (tilegrid-p8-card-val tgrid) 0 0 0 0 0)
+                                                 (fx/paintreg-empty))))
+                                 (paint-banded-fast-warm! (cdr tile-cmds) buf w h max-px tcx0 tcy0 tcx1 tcy1
+                                   tile-bg lut bitmaps c-bg1 c-tpl bp8fg bp8 init-pr))
+                               (let* ((tclip (r/clip-rect tcx0 tcy0 tcx1 tcy1))
+                                      ((b1 !u8-vec) (if (not (fx= vp-bg 0))
+                                                      buf
+                                                      (fx/clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba))))
+                                 (paint-cmds-buf! tile-cmds b1 w h font nil lut (make-rlim w h max-px) bitmaps
+                                   (list tclip) (fx/paintreg-empty))))))
+          (dirty-tile-loop! b2 cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
+            nx tot (fx+ idx 1))))))
 
-  ;; Fast dirty-tile repaint using pre-built spatial TileGrid (O(tile_cmds) per dirty tile, zero LUT/span alloc).
+  ;; Fast dirty-tile repaint using pre-built spatial TileGrid (O(tile_cmds) per dirty tile, zero LUT/span/clip alloc).
   (def compositor-paint-dirty-tiles-indexed! ((buf !u8-vec) (frame ValidatedFrame) (tgrid TileGrid)
                                               (prev-hashes (vec i64)) (next-hashes (vec i64))
                                               (w-px i64) (h-px i64) (bg-rgba i64)
                                               (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                               (limits lim/BrowserLimits)) -> !u8-vec
-    (let* ((l (lim/browser-clamp-limits limits))
-           (max-px (lim/browserlimits-max-viewport-pixels l)))
+    (let ((max-px (clamp-max-vp-px limits)))
       (if (or (fx<= w-px 0) (fx<= h-px 0)
               (not (lim/budget-pixel-ok? w-px h-px max-px))
               (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
         buf
         (let* ((vp (validatedframe-viewport frame))
                (cmds (validatedframe-cmds frame))
-               (root-clip (vp-root-clip vp w-px h-px))
-               (rcx0 (r/cliprect-x0 root-clip)) (rcy0 (r/cliprect-y0 root-clip))
-               (rcx1 (r/cliprect-x1 root-clip)) (rcy1 (r/cliprect-y1 root-clip))
-               (root-is-full? (and (fx= rcx0 0) (fx= rcy0 0) (fx= rcx1 w-px) (fx= rcy1 h-px)))
+               (vx0 (fxshr (q4c (lay/rectq4-x vp)) 4)) (vy0 (fxshr (q4c (lay/rectq4-y vp)) 4))
+               (vx1 (fxshr (fx+ (q4-end (lay/rectq4-x vp) (lay/rectq4-w vp)) 15) 4))
+               (vy1 (fxshr (fx+ (q4-end (lay/rectq4-y vp) (lay/rectq4-h vp)) 15) 4))
+               (rcx0 (if (fx> vx0 0) vx0 0)) (rcy0 (if (fx> vy0 0) vy0 0))
+               (rcx1 (if (fx< vx1 w-px) vx1 w-px)) (rcy1 (if (fx< vy1 h-px) vy1 h-px))
+               (empty-vp? (or (fx>= rcx0 rcx1) (fx>= rcy0 rcy1)))
+               (cx0 (if empty-vp? 0 rcx0)) (cy0 (if empty-vp? 0 rcy0))
+               (cx1 (if empty-vp? 0 rcx1)) (cy1 (if empty-vp? 0 rcy1))
+               (root-is-full? (and (fx= cx0 0) (fx= cy0 0) (fx= cx1 w-px) (fx= cy1 h-px)))
                (vp-bg (if root-is-full? (first-cmd-vp-bg cmds w-px h-px) 0))
                (nx (fx/ (fx+ w-px 255) 256))
                (ny (fx/ (fx+ h-px 255) 256))
                (use-grid (if (and (fx= (tilegrid-nx tgrid) nx) (fx= (tilegrid-ny tgrid) ny)) tgrid nil))
                (gl (tilegrid-lut tgrid))
-               (lut (if (fx= (i64-vec-len gl) 128) gl (ga/make-glyph3x5-lut))))
+               (lut (if (fx= (i64-vec-len gl) 128) gl (i64-vec-make 0 0))))
           (dirty-tile-loop! buf cmds use-grid w-px h-px max-px bg-rgba vp-bg font lut bitmaps
-                            rcx0 rcy0 rcx1 rcy1 prev-hashes next-hashes 0 0 nx ny 0)))))
+                            cx0 cy0 cx1 cy1 prev-hashes next-hashes nx (fx* nx ny) 0)))))
 
   (def compositor-paint-dirty-tiles! ((buf !u8-vec) (frame ValidatedFrame) (prev-hashes (vec i64))
                                       (next-hashes (vec i64)) (w-px i64) (h-px i64) (bg-rgba i64)
                                       (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                       (limits lim/BrowserLimits)) -> !u8-vec
-    (compositor-paint-dirty-tiles-indexed! buf frame (make-tilegrid 0 0 (vec) (i64-vec-make 0 0) 0 "" (vec) -1 (vec) -1 -1 (vec))
+    (compositor-paint-dirty-tiles-indexed! buf frame (make-tilegrid 0 0 (vec) (i64-vec-make 0 0) 0 "" (vec) -1 (vec) -1 -1 (vec) -1 "" "" "")
       prev-hashes next-hashes w-px h-px bg-rgba font bitmaps limits))
 
   ;; Rasterize a ValidatedFrame with registered bitmaps directly to PNG bytes.
