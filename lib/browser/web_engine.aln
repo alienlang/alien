@@ -40,14 +40,16 @@
     (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str)) (js-state (map str str))
     (raw-html str))
 
-  ;; The three optional TrueType faces and their glyph atlases.
+  ;; The three optional TrueType faces, their glyph atlases, and precomputed 128-entry ASCII advance tables (at 1000px).
   (struct Fonts (sans (? ttf/TtfFont)) (asans (? ga/GlyphAtlas)) (bold (? ttf/TtfFont)) (abold (? ga/GlyphAtlas))
-    (mono (? ttf/TtfFont)) (amono (? ga/GlyphAtlas)))
+    (mono (? ttf/TtfFont)) (amono (? ga/GlyphAtlas))
+    (adv-sans (? i64-vec)) (adv-bold (? i64-vec)) (adv-mono (? i64-vec)))
 
-  ;; Immutable layout environment: fonts, theme, URL base/policy, cascade inputs, DOM keys and script overrides.
-  (struct Env (fonts Fonts) (dark bool) (base (? u/SafeUrl)) (upol u/UrlPolicy) (hdoc (? h5/HtmlDoc))
-    (sheet css/CssSheet) (buckets ws/RuleBuckets) (has-rules bool) (keys (map i64 str)) (has-keys bool)
-    (over (map str str)) (has-over bool) (sov (map str (list css/CssDecl))) (clickable (map str bool))
+  ;; Immutable layout environment: fonts, theme, URL base/policy (with cached origin/no-frag prefixes), cascade inputs,
+  ;; DOM keys and script overrides.
+  (struct Env (fonts Fonts) (dark bool) (base (? u/SafeUrl)) (base-orig str) (base-nofrag str) (upol u/UrlPolicy)
+    (hdoc (? h5/HtmlDoc)) (sheet css/CssSheet) (buckets ws/RuleBuckets) (has-rules bool) (keys (map i64 str))
+    (has-keys bool) (over (map str str)) (has-over bool) (sov (map str (list css/CssDecl))) (clickable (map str bool))
     (has-clk bool) (lims lim/BrowserLimits) (vw i64))
 
   ;; Layout accumulator: boxes (reversed), box count, deepest y and ignored-tag count.
@@ -84,66 +86,188 @@
   (def- atlas-has? ((at0 ga/GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> bool
     (and (> (len txt) 0) (not (null (ga/glyph-atlas-lookup at0 (ttf/ttf-glyph-id font (byte txt 0)) px)))))
 
-  ;; Width in CSS px of txt in font slot at px: cached atlas advances (kerning-aware) when warm, exact TrueType
-  ;; metrics otherwise, and a proportional 0.55 em estimate (0.6 em mono) without fonts.
+  ;; Build a 128-entry ASCII advance table (scaled at 1000px) once per loaded TrueType face.
+  (def- fill-adv-go ((fp ttf/TtfFont) (c i64) (v !i64-vec)) -> i64-vec
+    (if (fx>= c 127)
+      v
+      (let ((w (int (f64+ (ttf/ttf-measure-text fp (bytes-byte c) 1000.0) 0.5))))
+        (fill-adv-go fp (fx+ c 1) (i64-vec-set v c w)))))
+
+  ;; Precomputed 128-entry ASCII advance table for fp, or nil when no TrueType font is loaded.
+  (def- build-adv-table ((fp (? ttf/TtfFont))) -> (? i64-vec)
+    (if (null fp) nil (fill-adv-go fp 32 (i64-vec-make 128 0))))
+
+  ;; Construct Fonts with precomputed ASCII advance tables for all loaded TrueType slots.
+  (def- make-fonts-adv ((fs (? ttf/TtfFont)) (as (? ga/GlyphAtlas)) (fb (? ttf/TtfFont)) (ab (? ga/GlyphAtlas))
+                        (fm (? ttf/TtfFont)) (am (? ga/GlyphAtlas))) -> Fonts
+    (make-fonts fs as fb ab fm am (build-adv-table fs) (build-adv-table fb) (build-adv-table fm)))
+
+  ;; Precomputed ASCII advance table matching `font-of`.
+  (def- adv-of ((f Fonts) (slot i64)) -> (? i64-vec)
+    (cond ((and (= slot 1) (not (null (fonts-bold f)))) (fonts-adv-bold f))
+          ((and (= slot 2) (not (null (fonts-mono f)))) (fonts-adv-mono f))
+          (t (fonts-adv-sans f))))
+
+  ;; Sum 1000px-scaled ASCII advances over s[i, e); returns -1 if any byte >= 128 requires full TrueType measurement.
+  (def- measure-adv-go ((adv i64-vec) (s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e)
+      acc
+      (let ((b (byte s i)))
+        (if (fx>= b 128) -1 (measure-adv-go adv s (fx+ i 1) e (fx+ acc (at adv b)))))))
+
+  ;; Zero-alloc width in CSS px of slice s[a, e) in font slot at px: O(len) integer sum from precomputed ASCII
+  ;; advance table when a TrueType face is loaded, exact TrueType fallback on non-ASCII, and proportional estimate
+  ;; without fonts.
+  (def- measure-slice ((f Fonts) (slot i64) (px i64) (s str) (a i64) (e i64)) -> i64
+    (let ((adv (adv-of f slot)))
+      (if (null adv)
+        (fx/ (fx* (fx* (ws/utf8-len s a e 0) px) (if (fx= slot 2) 60 55)) 100)
+        (let ((sum (measure-adv-go adv s a e 0)))
+          (if (fx>= sum 0)
+            (fx/ (fx+ (fx* sum px) 500) 1000)
+            (let ((fp (font-of f slot)) (ap (atlas-of f slot)) (txt (sub s a e)))
+              (cond
+                ((null fp) (fx/ (fx* (fx* (ws/utf8-len txt 0 (len txt) 0) px) (if (fx= slot 2) 60 55)) 100))
+                ((and (not (null ap)) (atlas-has? ap fp px txt)) (/ (+ (ga/glyph-atlas-measure-q4 ap fp px txt) 8) 16))
+                (t (int (f64+ (ttf/ttf-measure-text fp txt (f64 px)) 0.5))))))))))
+
+  ;; Width in CSS px of txt in font slot at px.
   (def- measure ((f Fonts) (slot i64) (px i64) (txt str)) -> i64
-    (let ((fp (font-of f slot)) (ap (atlas-of f slot)))
-      (cond
-        ((null fp) (/ (* (ws/utf8-len txt 0 (len txt) 0) px (if (= slot 2) 60 55)) 100))
-        ((and (not (null ap)) (atlas-has? ap fp px txt)) (/ (+ (ga/glyph-atlas-measure-q4 ap fp px txt) 8) 16))
-        (t (int (f64+ (ttf/ttf-measure-text fp txt (f64 px)) 0.5))))))
+    (measure-slice f slot px txt 0 (len txt)))
 
   ;; --- Inline formatting: atoms, line breaking and text runs ---
 
-  ;; Text atom of word w in style st.
-  (def- word-atom ((env Env) (st ws/Sty) (w str)) -> Atom
-    (let* ((fl (ws/sty-flags st))
-           (tx (if (not (= (fxand fl 16) 0)) (bytes-ascii-upcase w) w))
-           (slot (ws/slot-of st))
-           (px (ws/sty-fs st)))
-      (make-atom 0 tx (measure (env-fonts env) slot px tx) (ws/line-h st) slot px (ws/sty-fg st) (ws/sg st "ibg" 0)
-                 (not (= (fxand fl 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0)))
+  ;; Streaming inline line-builder state: reversed chunk atoms on current line, current width/height, optional
+  ;; pending collapsible space atom, current y, and box accumulator.
+  (struct LineState (runs (list Atom)) (lw i64) (lh i64) (sp (? Atom)) (y i64) (acc Acc))
+
+  ;; Extract collapsed text slice txt[la, le) with optional ASCII uppercasing.
+  (def- chunk-text ((txt str) (la i64) (le i64) (up bool)) -> str
+    (let ((s0 (ws/nbsp-fix (if (clean-line-ws? txt la le) (sub txt la le) (collapse-ws-go txt la le nil (strbuf-new (fx- le la)))))))
+      (if up (bytes-ascii-upcase s0) s0)))
+
+  ;; Build one chunk Atom for txt[la, le) of width cw in style st.
+  (def- make-chunk-atom ((txt str) (la i64) (le i64) (cw i64) (st ws/Sty) (slot i64) (px i64) (lh i64) (up bool)) -> Atom
+    (make-atom 0 (chunk-text txt la le up) cw lh slot px (ws/sty-fg st) (ws/sg st "ibg" 0)
+               (not (= (fxand (ws/sty-flags st) 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0))
 
   ;; Collapsible space atom in style st.
   (def- space-atom ((env Env) (st ws/Sty)) -> Atom
     (let ((slot (ws/slot-of st)) (px (ws/sty-fs st)))
-      (make-atom 1 " " (ws/imax 1 (measure (env-fonts env) slot px " ")) (ws/line-h st) slot px (ws/sty-fg st)
+      (make-atom 1 " " (ws/imax 1 (measure-slice (env-fonts env) slot px " " 0 1)) (ws/line-h st) slot px (ws/sty-fg st)
                  (ws/sg st "ibg" 0) (not (= (fxand (ws/sty-flags st) 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0)))
 
-  ;; Atoms of a text node: collapsed words and spaces, or preserved lines with breaks inside pre.
-  (def- text-atoms ((env Env) (txt str) (st ws/Sty) (acc (list Atom))) -> (list Atom)
-    (if (not (= (fxand (ws/sty-flags st) 8) 0))
-      (pre-lines env txt 0 (len txt) st acc)
-      (let* ((n (len txt))
-             (a0 (ws/trim-l txt 0 n)))
-        (if (fx>= a0 n)
-          (if (fx> n 0) (cons (space-atom env st) acc) acc)
-          (let* ((ws (ws/words-go txt a0 n nil))
-                 (lead (fx> a0 0))
-                 (trail (ws/ws? (byte txt (fx- n 1))))
-                 (sp0 (space-atom env st))
-                 (a1 (if lead (cons sp0 acc) acc)))
-            (words-atoms (env-fonts env) ws sp0 (not (= (fxand (ws/sty-flags st) 16) 0)) trail a1))))))
+  ;; Flush the current streaming line to Acc and reset for the next line.
+  (def- stream-flush ((ls LineState) (x i64) (w i64) (align i64) (op i64)) -> LineState
+    (let ((runs (linestate-runs ls)))
+      (if (null runs)
+        (make-linestate nil 0 0 nil (linestate-y ls) (linestate-acc ls))
+        (let* ((lw (linestate-lw ls)) (lh (linestate-lh ls)) (y (linestate-y ls))
+               (off (cond ((= align 1) (ws/imax 0 (/ (- w lw) 2))) ((= align 2) (ws/imax 0 (- w lw))) (t 0)))
+               (a1 (emit-line (reverse runs) (+ x off) y lh op (linestate-acc ls))))
+          (make-linestate nil 0 0 nil (+ y lh) a1)))))
 
-  ;; Word atoms separated by spaces, reusing hoisted style attributes from sp0 (zero per-word map lookups).
-  (def- words-atoms ((f Fonts) (ws (list str)) (sp0 Atom) (up bool) (trail bool) (acc (list Atom))) -> (list Atom)
-    (if (null ws)
-      acc
-      (let* ((w0 (car ws)) (tx (if up (bytes-ascii-upcase w0) w0))
-             (slot (atom-slot sp0)) (px (atom-px sp0))
-             (wa (make-atom 0 tx (measure f slot px tx) (atom-h sp0) slot px (atom-fg sp0) (atom-bg sp0)
-                            (atom-ul sp0) (atom-href sp0) (atom-click sp0) 0 0))
-             (a1 (cons wa acc)))
-        (words-atoms f (cdr ws) sp0 up trail (if (or (not (null (cdr ws))) trail) (cons sp0 a1) a1)))))
+  ;; Append one non-space Atom a onto LineState, flushing first if it would overflow w.
+  (def- stream-push-atom ((ls LineState) (a Atom) (x i64) (w i64) (align i64) (op i64)) -> LineState
+    (let* ((runs (linestate-runs ls))
+           (sp (linestate-sp ls))
+           (sw (if (null sp) 0 (atom-w sp)))
+           (aw (atom-w a)))
+      (if (and (not (null runs)) (fx> (fx+ (linestate-lw ls) (fx+ sw aw)) w))
+        (let ((fl (stream-flush ls x w align op)))
+          (make-linestate (list a) aw (atom-h a) nil (linestate-y fl) (linestate-acc fl)))
+        (let* ((r1 (if (null sp) runs (cons sp runs)))
+               (lw1 (fx+ (linestate-lw ls) (fx+ sw aw)))
+               (lh1 (ws/imax (if (null sp) (linestate-lh ls) (ws/imax (linestate-lh ls) (atom-h sp))) (atom-h a))))
+          (make-linestate (cons a r1) lw1 lh1 nil (linestate-y ls) (linestate-acc ls))))))
 
-  ;; Preformatted text: each source line becomes one atom followed by a break (tabs expand to 4 spaces).
-  (def- pre-lines ((env Env) (txt str) (i i64) (n i64) (st ws/Sty) (acc (list Atom))) -> (list Atom)
+  ;; Stream words from txt[i, n) into LineState, coalescing all consecutive words that fit on the current line into
+  ;; a single chunk Atom (eliminates per-word Atom structs, words-go lists, and take-run-sb merges).
+  (def- stream-words-go ((f Fonts) (txt str) (i i64) (n i64) (st ws/Sty) (slot i64) (px i64) (slh i64) (spw i64)
+                         (up bool) (x i64) (w i64) (align i64) (op i64)
+                         (ca i64) (ce i64) (cw i64) (ls LineState)) -> LineState
+    (let ((a (ws/trim-l txt i n)))
+      (if (fx>= a n)
+        (if (fx< ca 0)
+          ls
+          (let ((ch (make-chunk-atom txt ca ce cw st slot px slh up)))
+            (make-linestate (cons ch (linestate-runs ls)) (fx+ (linestate-lw ls) cw)
+                            (ws/imax (linestate-lh ls) slh) nil (linestate-y ls) (linestate-acc ls))))
+        (let* ((e (ws/word-end txt a n))
+               (ww (cond
+                     (up (let ((u (ws/nbsp-fix (bytes-ascii-upcase (sub txt a e)))))
+                           (measure-slice f slot px u 0 (len u))))
+                     ((fx>= (bytes-find-byte-in txt a e 194) 0)
+                      (let ((u (ws/nbsp-fix (sub txt a e)))) (measure-slice f slot px u 0 (len u))))
+                     (t (measure-slice f slot px txt a e)))))
+          (cond
+            ((fx< ca 0)
+             (let* ((runs (linestate-runs ls))
+                    (sp (linestate-sp ls))
+                    (sw (if (null sp) 0 (atom-w sp))))
+               (if (and (not (null runs)) (fx> (fx+ (linestate-lw ls) (fx+ sw ww)) w))
+                 (let ((fl (stream-flush ls x w align op)))
+                   (stream-words-go f txt e n st slot px slh spw up x w align op a e ww fl))
+                 (let* ((r1 (if (null sp) runs (cons sp runs)))
+                        (lw1 (fx+ (linestate-lw ls) sw))
+                        (lh1 (if (null sp) (linestate-lh ls) (ws/imax (linestate-lh ls) (atom-h sp))))
+                        (ls1 (make-linestate r1 lw1 lh1 nil (linestate-y ls) (linestate-acc ls))))
+                   (stream-words-go f txt e n st slot px slh spw up x w align op a e ww ls1)))))
+            ((fx> (fx+ (linestate-lw ls) (fx+ cw (fx+ spw ww))) w)
+             (let* ((ch (make-chunk-atom txt ca ce cw st slot px slh up))
+                    (ls1 (make-linestate (cons ch (linestate-runs ls)) (fx+ (linestate-lw ls) cw)
+                                         (ws/imax (linestate-lh ls) slh) nil (linestate-y ls) (linestate-acc ls)))
+                    (fl (stream-flush ls1 x w align op)))
+               (stream-words-go f txt e n st slot px slh spw up x w align op a e ww fl)))
+            (t (stream-words-go f txt e n st slot px slh spw up x w align op ca e (fx+ cw (fx+ spw ww)) ls)))))))
+
+  ;; Stream preformatted lines (preserving newlines, expanding tabs to 4 spaces) into LineState.
+  (def- stream-pre ((env Env) (txt str) (i i64) (n i64) (st ws/Sty) (x i64) (w i64) (align i64) (op i64) (ls LineState)) -> LineState
     (if (>= i n)
-      acc
+      ls
       (let* ((e (let ((k (bytes-find-byte txt i 10))) (if (< k 0) n k)))
-             (ln (ws/tabs-out (sub txt i e)))
-             (a1 (if (= (len ln) 0) acc (cons (word-atom env st ln) acc))))
-        (pre-lines env txt (+ e 1) n st (if (< e n) (cons (make-atom 2 "" 0 (ws/line-h st) 0 0 0 0 nil "" "" 0 0) a1) a1)))))
+             (ln0 (ws/tabs-out (sub txt i e)))
+             (fl (ws/sty-flags st))
+             (ln (if (not (= (fxand fl 16) 0)) (bytes-ascii-upcase ln0) ln0))
+             (slot (ws/slot-of st)) (px (ws/sty-fs st)) (slh (ws/line-h st))
+             (ls1 (if (= (len ln) 0) ls
+                    (stream-push-atom ls
+                      (make-atom 0 ln (measure (env-fonts env) slot px ln) slh slot px (ws/sty-fg st) (ws/sg st "ibg" 0)
+                                 (not (= (fxand fl 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0)
+                      x w align op)))
+             (ls2 (if (< e n)
+                    (if (null (linestate-runs ls1))
+                      (make-linestate nil 0 0 nil (+ (linestate-y ls1) slh) (linestate-acc ls1))
+                      (stream-flush ls1 x w align op))
+                    ls1)))
+        (stream-pre env txt (+ e 1) n st x w align op ls2))))
+
+  ;; Stream a `#text` node into LineState (collapsing whitespace runs into spaces in normal flow).
+  (def- stream-text ((env Env) (txt0 str) (st ws/Sty) (x i64) (w i64) (align i64) (op i64) (ls LineState)) -> LineState
+    (let ((fl (ws/sty-flags st)))
+      (if (not (= (fxand fl 8) 0))
+        (stream-pre env txt0 0 (len txt0) st x w align op ls)
+        (let* ((txt txt0)
+               (n (len txt))
+               (a0 (ws/trim-l txt 0 n)))
+          (if (fx>= a0 n)
+            (if (and (fx> n 0) (not (null (linestate-runs ls))) (null (linestate-sp ls)))
+              (make-linestate (linestate-runs ls) (linestate-lw ls) (linestate-lh ls) (space-atom env st)
+                              (linestate-y ls) (linestate-acc ls))
+              ls)
+            (let* ((lead (fx> a0 0))
+                   (trail (ws/ws? (byte txt (fx- n 1))))
+                   (ls0 (if (and lead (not (null (linestate-runs ls))) (null (linestate-sp ls)))
+                          (make-linestate (linestate-runs ls) (linestate-lw ls) (linestate-lh ls) (space-atom env st)
+                                          (linestate-y ls) (linestate-acc ls))
+                          ls))
+                   (f (env-fonts env)) (slot (ws/slot-of st)) (px (ws/sty-fs st)) (slh (ws/line-h st))
+                   (spw (ws/imax 1 (measure-slice f slot px " " 0 1)))
+                   (ls1 (stream-words-go f txt a0 n st slot px slh spw (not (= (fxand fl 16) 0)) x w align op -1 -1 0 ls0)))
+              (if trail
+                (make-linestate (linestate-runs ls1) (linestate-lw ls1) (linestate-lh ls1) (space-atom env st)
+                                (linestate-y ls1) (linestate-acc ls1))
+                ls1)))))))
 
   ;; Inline-block atom for button, input, textarea, select and img elements.
   (def- widget-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty)) -> (? Atom)
@@ -187,23 +311,58 @@
           (and (fx>= n 8) (equal (sub raw 0 8) "https://"))
           (and (fx>= n 7) (equal (sub raw 0 7) "http://")))))
 
-  ;; Resolved, safe href of an anchor ("" for missing or script/data/file URLs).
+  ;; Extract origin prefix (`scheme://host[:port]`) from a validated canonical URL, or "".
+  (def- extract-base-origin ((canon str)) -> str
+    (let ((sc (string-find canon "://" 0)))
+      (if (fx< sc 0)
+        ""
+        (let ((sl (bytes-find-byte canon (fx+ sc 3) 47)))
+          (if (fx< sl 0) canon (sub canon 0 sl))))))
+
+  ;; Extract canonical URL without `#fragment` suffix.
+  (def- extract-base-nofrag ((canon str)) -> str
+    (let ((h (bytes-find-byte canon 0 35))) (if (fx< h 0) canon (sub canon 0 h))))
+
+  ;; True when s[i, n) contains only safe printable ASCII relative-URL bytes (no control chars, quotes, backslashes,
+  ;; or `/./` / `/../` dot-segments when check-dot is true).
+  (def- clean-rel-bytes? ((s str) (i i64) (n i64) (check-dot bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 33) (fx> b 126) (fx= b 92) (fx= b 34) (fx= b 60) (fx= b 62)
+               (fx= b 96) (fx= b 123) (fx= b 125) (fx= b 94) (fx= b 124))
+           nil)
+          ((and check-dot (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46)) nil)
+          (t (clean-rel-bytes? s (fx+ i 1) n check-dot))))))
+
+  ;; Resolved, safe href of an anchor ("" for missing or script/data/file URLs); clean origin-relative `/path` and
+  ;; `#frag` links fast-path against the already-validated base URL without re-running full RFC-3986 parsing.
   (def- resolve-href ((env Env) (raw0 str)) -> str
     (let* ((raw (ws/trim raw0)) (n (len raw)))
       (if (= n 0)
         ""
-        (let* ((unsafe (if (safe-href-prefix? raw n)
-                         nil
-                         (let ((lo (bytes-ascii-downcase raw)))
-                           (or (ws/has-sub? lo "javascript:") (ws/has-sub? lo "vbscript:")
-                               (and (>= (len lo) 5) (equal (sub lo 0 5) "data:"))
-                               (and (>= (len lo) 5) (equal (sub lo 0 5) "file:")))))))
-          (if unsafe
-            ""
-            (let ((pol (env-upol env)) (base (env-base env)))
-              (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
-                ((res/Ok su) (u/safeurl-canonical su))
-                ((res/Err _) ""))))))))
+        (let ((b0 (byte raw 0)) (base (env-base env)))
+          (cond
+            ((and (not (null base)) (fx<= n 2048) (fx= b0 47) (or (fx= n 1) (not (fx= (byte raw 1) 47)))
+                  (fx> (len (env-base-orig env)) 0) (clean-rel-bytes? raw 0 n t))
+             (cat (env-base-orig env) raw))
+            ((and (not (null base)) (fx<= n 2048) (fx= b0 35)
+                  (fx> (len (env-base-nofrag env)) 0) (clean-rel-bytes? raw 0 n nil))
+             (cat (env-base-nofrag env) raw))
+            (t
+             (let* ((unsafe (if (safe-href-prefix? raw n)
+                              nil
+                              (let ((lo (bytes-ascii-downcase raw)))
+                                (or (ws/has-sub? lo "javascript:") (ws/has-sub? lo "vbscript:")
+                                    (and (>= (len lo) 5) (equal (sub lo 0 5) "data:"))
+                                    (and (>= (len lo) 5) (equal (sub lo 0 5) "file:")))))))
+               (if unsafe
+                 ""
+                 (let ((pol (env-upol env)))
+                   (match (if (null base) (u/sec-url-parse raw pol) (u/sec-url-resolve base raw pol))
+                     ((res/Ok su) (u/safeurl-canonical su))
+                     ((res/Err _) "")))))))))))
 
   ;; DOM key (element id, or synthetic `__n<node>` handle) of an element, "" when it has none.
   (def- key-of ((env Env) (nd lh/LegacyNode)) -> str
@@ -225,31 +384,33 @@
                               (lh/legacynode-children nd1) (lh/legacynode-dom-id nd1))
           nd1))))
 
-  ;; Inline atoms of (node . style) items, descending into inline elements (block elements inside inline content
-  ;; become line breaks around their content). Link and click targets travel in each item's style.
-  (def- collect-atoms ((env Env) (items (list (pair lh/LegacyNode ws/Sty))) (acc (list Atom))) -> (list Atom)
+  ;; Stream (node . style) items directly into LineState, descending into inline elements without building an
+  ;; intermediate flat word-atom list.
+  (def- stream-items ((env Env) (items (list (pair lh/LegacyNode ws/Sty))) (x i64) (w i64) (align i64) (op i64) (ls LineState)) -> LineState
     (if (null items)
-      acc
+      ls
       (let* ((nd (car (car items))) (st (cdr (car items))) (tg (lh/legacynode-tag nd)))
-        (collect-atoms env (cdr items)
+        (stream-items env (cdr items) x w align op
           (cond
-            ((equal tg "#text") (text-atoms env (lh/legacynode-text nd) st acc))
-            ((equal tg "br") (cons (make-atom 2 "" 0 (ws/line-h st) 0 0 0 0 nil "" "" 0 0) acc))
+            ((equal tg "#text") (stream-text env (lh/legacynode-text nd) st x w align op ls))
+            ((equal tg "br")
+             (if (null (linestate-runs ls))
+               (make-linestate nil 0 0 nil (+ (linestate-y ls) (ws/line-h st)) (linestate-acc ls))
+               (stream-flush ls x w align op)))
             ((or (equal tg "img") (equal tg "button") (equal tg "input") (equal tg "textarea") (equal tg "select"))
-             (let ((wa (widget-atom env nd st))) (if (null wa) acc (cons wa acc))))
-            (t (elem-atoms env nd st acc)))))))
+             (let ((wa (widget-atom env nd st))) (if (null wa) ls (stream-push-atom ls wa x w align op))))
+            (t (stream-elem env nd st x w align op ls)))))))
 
-  ;; Atoms of an inline (or unknown) element's children, with its inline background for text runs.
-  (def- elem-atoms ((env Env) (nd lh/LegacyNode) (st ws/Sty) (acc (list Atom))) -> (list Atom)
+  ;; Stream an inline (or unknown) element's children into LineState, preserving inline background for text runs.
+  (def- stream-elem ((env Env) (nd lh/LegacyNode) (st ws/Sty) (x i64) (w i64) (align i64) (op i64) (ls LineState)) -> LineState
     (let* ((disp (ws/sty-disp st))
            (bg (ws/sg st "bg" 0))
            (st2 (if (and (= disp 1) (not (= bg 0))) (ws/sp st "ibg" bg) st))
            (blk (not (or (= disp 1) (= disp 5))))
-           (brk (make-atom 2 "" 0 0 0 0 0 0 nil "" "" 0 0))
            (kids (child-items env (lh/legacynode-children nd) st2 nil 0))
-           (a1 (if blk (cons brk acc) acc))
-           (a2 (collect-atoms env kids a1)))
-      (if blk (cons brk a2) a2)))
+           (ls1 (if blk (stream-flush ls x w align op) ls))
+           (ls2 (stream-items env kids x w align op ls1)))
+      (if blk (stream-flush ls2 x w align op) ls2)))
 
   ;; True when two text atoms render as one run.
   (def- same-run? ((a Atom) (b Atom)) -> bool
@@ -272,7 +433,7 @@
           (let* ((rn (take-run as (atom-text a) (atom-w a)))
                  (txt (car (car rn))) (w (cdr (car rn))))
             (emit-line (cdr rn) (+ x w) y lh op
-              (if (and (= (len (ws/trim txt)) 0) (= (atom-bg a) 0))
+              (if (and (fx>= (ws/trim-l txt 0 (len txt)) (len txt)) (= (atom-bg a) 0))
                 acc
                 (push-box acc (if (equal (atom-href a) "") 1 2) x y w lh (atom-bg a) (atom-fg a) 0 0 (if (= (atom-bg a) 0) 0 3)
                           (atom-slot a) (atom-px a) txt (atom-href a) (atom-click a) (atom-ul a) nil op))))
@@ -296,43 +457,74 @@
         (take-run-sb (cdr as) s1 w1)
         (cons (cons (strbuf-to-str s1) w1) (cdr as)))))
 
-  ;; Atoms without leading spaces.
-  (def- drop-spaces ((as (list Atom))) -> (list Atom)
-    (if (and (not (null as)) (= (atom-kind (car as)) 1)) (drop-spaces (cdr as)) as))
+  ;; Collapse runs of HTML whitespace inside txt[a, e) into single spaces via !strbuf (called only when non-single-space
+  ;; whitespace appears inside a line slice).
+  (def- collapse-ws-go ((s str) (i i64) (e i64) (in-ws bool) (sb !strbuf)) -> str
+    (if (fx>= i e)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (ws/ws? b)
+          (collapse-ws-go s (fx+ i 1) e t (if in-ws sb (strbuf-push-byte! sb 32)))
+          (collapse-ws-go s (fx+ i 1) e nil (strbuf-push-byte! sb b))))))
 
-  ;; Total width of atoms.
-  (def- atoms-w ((as (list Atom)) (acc i64)) -> i64 (if (null as) acc (atoms-w (cdr as) (+ acc (atom-w (car as))))))
-
-  ;; Tallest atom height.
-  (def- atoms-h ((as (list Atom)) (acc i64)) -> i64 (if (null as) acc (atoms-h (cdr as) (ws/imax acc (atom-h (car as))))))
-
-  ;; Flush the reversed line atoms at y: aligned within width w; returns (acc . next y).
-  (def- flush-line ((rev (list Atom)) (x i64) (y i64) (w i64) (align i64) (op i64) (acc Acc)) -> (pair Acc i64)
-    (let* ((as (reverse (drop-spaces rev))) (lw (atoms-w as 0)) (lh (atoms-h as 0))
-           (off (cond ((= align 1) (ws/imax 0 (/ (- w lw) 2))) ((= align 2) (ws/imax 0 (- w lw))) (t 0))))
-      (if (null as) (cons acc y) (cons (emit-line as (+ x off) y lh op acc) (+ y lh)))))
-
-  ;; Greedy line breaking of atoms into width w (spaces collapse; a word wider than the line gets its own line).
-  (def- place-atoms ((as (list Atom)) (x i64) (y i64) (w i64) (align i64) (op i64) (acc Acc) (line (list Atom)) (lw i64)) -> (pair Acc i64)
-    (if (null as)
-      (flush-line line x y w align op acc)
-      (let ((a (car as)) (k (atom-kind (car as))))
+  ;; Zero-alloc check whether txt[la, le) has only single ASCII spaces (32) between words (inlined byte check).
+  (def- clean-line-ws? ((s str) (i i64) (e i64)) -> bool
+    (if (fx>= i e)
+      t
+      (let ((b (byte s i)))
         (cond
-          ((= k 1)
-           (if (or (null line) (= (atom-kind (car line)) 1)) (place-atoms (cdr as) x y w align op acc line lw)
-             (place-atoms (cdr as) x y w align op acc (cons a line) (+ lw (atom-w a)))))
-          ((= k 2)
-           (let ((fl (flush-line line x y w align op acc)))
-             (place-atoms (cdr as) x (if (and (null line) (> (atom-h a) 0)) (+ (cdr fl) (atom-h a)) (cdr fl)) w align op (car fl) nil 0)))
-          ((and (> (+ lw (atom-w a)) w) (not (null line)))
-           (let ((fl (flush-line line x y w align op acc)))
-             (place-atoms (cdr as) x (cdr fl) w align op (car fl) (list a) (atom-w a))))
-          (t (place-atoms (cdr as) x y w align op acc (cons a line) (+ lw (atom-w a))))))))
+          ((fx> b 32) (clean-line-ws? s (fx+ i 1) e))
+          ((fx= b 32)
+           (if (and (fx< (fx+ i 1) e) (fx<= (byte s (fx+ i 1)) 32) (ws/ws? (byte s (fx+ i 1))))
+             nil
+             (clean-line-ws? s (fx+ i 1) e)))
+          ((or (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)) nil)
+          (t (clean-line-ws? s (fx+ i 1) e))))))
+
+  ;; Emit one wrapped plain-text line txt[la, le) with width lw directly as a WebBox (zero Atom allocation).
+  (def- emit-plain-line ((txt str) (la i64) (le i64) (lw i64) (st ws/Sty) (x i64) (y i64) (w i64) (lh i64) (acc Acc)) -> Acc
+    (let* ((al (ws/sty-align st))
+           (off (cond ((= al 1) (ws/imax 0 (/ (- w lw) 2))) ((= al 2) (ws/imax 0 (- w lw))) (t 0)))
+           (s0 (ws/nbsp-fix (if (clean-line-ws? txt la le) (sub txt la le) (collapse-ws-go txt la le nil (strbuf-new (fx- le la))))))
+           (href (ws/sty-href st))
+           (ibg (ws/sg st "ibg" 0)))
+      (push-box acc (if (equal href "") 1 2) (+ x off) y lw lh ibg (ws/sty-fg st) 0 0 (if (= ibg 0) 0 3)
+                (ws/slot-of st) (ws/sty-fs st) s0 href (ws/sty-click st)
+                (not (= (fxand (ws/sty-flags st) 4) 0)) nil (ws/sty-op st))))
+
+  ;; Direct zero-Atom line-wrapping loop for a single plain `#text` node (non-pre, non-upper).
+  (def- wrap-plain-go ((f Fonts) (txt str) (i i64) (n i64) (st ws/Sty) (slot i64) (px i64) (lh i64) (spw i64)
+                       (x i64) (y i64) (w i64) (la i64) (le i64) (lw i64) (acc Acc)) -> (pair Acc i64)
+    (let ((a (ws/trim-l txt i n)))
+      (if (fx>= a n)
+        (if (fx< la 0) (cons acc y) (cons (emit-plain-line txt la le lw st x y w lh acc) (+ y lh)))
+        (let* ((e (ws/word-end txt a n))
+               (ww (if (fx>= (bytes-find-byte-in txt a e 194) 0)
+                     (let ((u (ws/nbsp-fix (sub txt a e)))) (measure-slice f slot px u 0 (len u)))
+                     (measure-slice f slot px txt a e))))
+          (cond
+            ((fx< la 0) (wrap-plain-go f txt e n st slot px lh spw x y w a e ww acc))
+            ((fx> (fx+ lw (fx+ spw ww)) w)
+             (let ((a1 (emit-plain-line txt la le lw st x y w lh acc)))
+               (wrap-plain-go f txt e n st slot px lh spw x (+ y lh) w a e ww a1)))
+            (t (wrap-plain-go f txt e n st slot px lh spw x y w la e (fx+ lw (fx+ spw ww)) acc)))))))
 
   ;; Lay out an inline run (items share the block's formatting context) at y within width w: (acc . bottom y).
+  ;; Fast-paths a single plain `#text` node directly to WebBoxes, and streams mixed inline runs chunk-by-chunk.
   (def- lay-inline ((env Env) (items (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty) (x i64) (y i64) (w i64) (acc Acc)) -> (pair Acc i64)
-    (let ((as (reverse (collect-atoms env items nil))))
-      (place-atoms as x y (ws/imax 8 w) (ws/sty-align st) (ws/sty-op st) acc nil 0)))
+    (let ((w1 (ws/imax 8 w)))
+      (if (and (not (null items)) (null (cdr items)) (equal (lh/legacynode-tag (car (car items))) "#text")
+               (= (fxand (ws/sty-flags (cdr (car items))) 24) 0))
+        (let* ((tst (cdr (car items)))
+               (txt (lh/legacynode-text (car (car items))))
+               (slot (ws/slot-of tst)) (px (ws/sty-fs tst)) (lh (ws/line-h tst))
+               (f (env-fonts env))
+               (spw (ws/imax 1 (measure-slice f slot px " " 0 1))))
+          (wrap-plain-go f txt 0 (len txt) tst slot px lh spw x y w1 -1 -1 0 acc))
+        (let* ((al (ws/sty-align st)) (op (ws/sty-op st))
+               (ls1 (stream-items env items x w1 al op (make-linestate nil 0 0 nil y acc)))
+               (fl (stream-flush ls1 x w1 al op)))
+          (cons (linestate-acc fl) (linestate-y fl))))))
 
   ;; --- Block formatting: flow, blocks, flex rows, grids, tables and list markers ---
 
@@ -358,12 +550,12 @@
   (def- inline-item? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (or (equal (lh/legacynode-tag (car it)) "#text") (= (ws/sty-disp (cdr it)) 1) (= (ws/sty-disp (cdr it)) 5)))
 
-  ;; True when an inline run has visible content (not only collapsible whitespace).
+  ;; True when an inline run has visible content (not only collapsible whitespace; zero allocation).
   (def- run-visible? ((run (list (pair lh/LegacyNode ws/Sty)))) -> bool
     (cond
       ((null run) nil)
       ((not (equal (lh/legacynode-tag (car (car run))) "#text")) t)
-      ((> (len (ws/trim (lh/legacynode-text (car (car run))))) 0) t)
+      ((let ((t0 (lh/legacynode-text (car (car run))))) (fx< (ws/trim-l t0 0 (len t0)) (len t0))) t)
       ((not (= (fxand (ws/sty-flags (cdr (car run))) 8) 0)) t)
       (t (run-visible? (cdr run)))))
 
@@ -456,7 +648,8 @@
            (a1 (if (or (not (= bg 0)) (> bw 0) sh)
                  (push-box a0 0 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 "" "" "" nil sh op) a0))
            (a2 (if (> (ws/sg st "bl" 0) 0) (push-box a1 0 x0 y (ws/sg st "bl" 0) h (ws/sg st "blc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a1))
-           (a3 (if (> (ws/sg st "bb" 0) 0) (push-box a2 5 x0 (- (+ y h) (ws/sg st "bb" 0)) w (ws/sg st "bb" 0) 0 0 (ws/sg st "bbc" (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a2))
+           (a2b (if (> (ws/sg st "br" 0) 0) (push-box a2 0 (- (+ x0 w) (ws/sg st "br" 0)) y (ws/sg st "br" 0) h (ws/sg st "brc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a2))
+           (a3 (if (> (ws/sg st "bb" 0) 0) (push-box a2b 5 x0 (- (+ y h) (ws/sg st "bb" 0)) w (ws/sg st "bb" 0) 0 0 (ws/sg st "bbc" (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a2b))
            (a4 (if (> (ws/sg st "bt" 0) 0) (push-box a3 5 x0 y w (ws/sg st "bt" 0) 0 0 (ws/sg st "btc" (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a3))
            (a5 (if (equal tg "hr") (push-box a4 5 x0 y w 1 0 0 (if (> bw 0) (ws/sg st "bc" (ws/c-bdr d)) (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a4)))
       (if (and (= (ws/sty-disp st) 6) (> (ws/sty-list-ty st) 0))
@@ -558,14 +751,21 @@
   (def- prefs-of ((env Env) (its (list (pair lh/LegacyNode ws/Sty))) (cw i64) (acc (list i64))) -> (list i64)
     (if (null its) (reverse acc) (prefs-of env (cdr its) cw (cons (ws/imax 16 (intrinsic env (car its) cw)) acc))))
 
-  ;; One flex line: justify-content offsets/spacing and align-items centering.
+  ;; One flex line: justify-content offsets/spacing (start/center/space-between/flex-end/space-around/space-evenly)
+  ;; and align-items centering.
   (def- flex-line ((env Env) (its (list (pair lh/LegacyNode ws/Sty))) (prefs (list i64)) (st ws/Sty) (x i64) (y i64) (cw i64) (acc Acc))
       -> (pair Acc i64)
     (let* ((n (len its)) (gap (ws/sg st "gap" 0)) (ws0 (flex-widths its prefs cw gap))
            (free (ws/imax 0 (- cw (+ (ws/sum-i ws0 0) (* gap (- n 1))))))
            (jc (ws/sg st "jc" 0))
-           (xs (cond ((= jc 1) (/ free 2)) ((= jc 3) free) (t 0)))
-           (g2 (if (and (= jc 2) (> n 1)) (+ gap (/ free (- n 1))) gap))
+           (xs (cond ((= jc 1) (/ free 2)) ((= jc 3) free)
+                     ((and (= jc 4) (> n 0)) (/ free (* n 2)))
+                     ((and (= jc 5) (> n 0)) (/ free (+ n 1)))
+                     (t 0)))
+           (g2 (cond ((and (= jc 2) (> n 1)) (+ gap (/ free (- n 1))))
+                     ((and (= jc 4) (> n 0)) (+ gap (/ free n)))
+                     ((and (= jc 5) (> n 0)) (+ gap (/ free (+ n 1))))
+                     (t gap)))
            (rh (if (and (= (ws/sg st "ai" 0) 1) (< (ws/sg st "cdepth" 0) 3)) (row-heights env its ws0 nil 0) (cons nil 0))))
       (flex-place env its ws0 (car rh) (+ x xs) y g2 (cdr rh) acc y)))
 
@@ -931,10 +1131,13 @@
            (buckets (if has-rs (ws/bucketize-rules (css/css-compile-sheet-selectors sheet)) (ws/empty-rulebuckets)))
            (pol (u/make-urlpolicy t nil nil 524288))
            (base (match (u/sec-url-parse (ws/trim base-url) pol) ((res/Ok su) su) ((res/Err _) nil)))
+           (base-canon (if (null base) "" (u/safeurl-canonical base)))
+           (base-orig (if (null base) "" (extract-base-origin base-canon)))
+           (base-nofrag (if (null base) "" (extract-base-nofrag base-canon)))
            (sov (if has-ov (ws/style-index over (map-keys over) (map)) (map)))
-           (env (make-env fonts dark base pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw))
+           (env (make-env fonts dark base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw))
            (light? (and dark (author-light? env root)))
-           (env (if light? (make-env fonts nil base pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw) env))
+           (env (if light? (make-env fonts nil base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw) env))
            (bg (canvas-bg env root))
            (rs (ws/root-style (env-dark env)))
            (lf (lay-flow env (child-items env (lh/legacynode-children root) rs nil 0) rs 0 0 vw (make-acc nil 0 0 0) nil 0))
@@ -953,7 +1156,7 @@
                       (font-bold (? ttf/TtfFont)) (atlas-bold (? ga/GlyphAtlas))
                       (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                       (limits lim/BrowserLimits)) -> WebPage
-    (build base-url raw-html vw vh dark (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits nil ""))
+    (build base-url raw-html vw vh dark (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits nil ""))
 
   ;; True when (x, y) lies inside box b.
   (def- inside? ((b WebBox) (x i64) (y i64)) -> bool
@@ -983,7 +1186,7 @@
             ((not (equal (webbox-href b) "")) (vec pg (webbox-href b) did nil))
             ((and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))
              (vec (build (webpage-url pg) (webpage-raw-html pg) (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
-                         (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
+                         (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
                   "" did t))
             (t (vec pg "" did nil)))))))
 
@@ -995,7 +1198,7 @@
                           (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                           (limits lim/BrowserLimits)) -> WebPage
     (build (webpage-url pg) (webpage-raw-html pg) vw vh dark
-           (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg ""))
+           (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg ""))
 
   ;; Dark-theme flag remembered in the page state.
   (def- webpage-bg-dark-flag ((pg WebPage)) -> i64
@@ -1108,9 +1311,12 @@
       (if (or (null fp) (and (not (null ap0)) (atlas-has-all? ap fp (pick-px ap fp px txt) txt 0 (len txt))))
         f
         (let ((a2 (ga/glyph-atlas-warm-text ap fp txt px (lim/browser-default-limits))))
-          (cond ((= eslot 1) (make-fonts (fonts-sans f) (fonts-asans f) (fonts-bold f) a2 (fonts-mono f) (fonts-amono f)))
-                ((= eslot 2) (make-fonts (fonts-sans f) (fonts-asans f) (fonts-bold f) (fonts-abold f) (fonts-mono f) a2))
-                (t (make-fonts (fonts-sans f) a2 (fonts-bold f) (fonts-abold f) (fonts-mono f) (fonts-amono f))))))))
+          (cond ((= eslot 1) (make-fonts (fonts-sans f) (fonts-asans f) (fonts-bold f) a2 (fonts-mono f) (fonts-amono f)
+                                         (fonts-adv-sans f) (fonts-adv-bold f) (fonts-adv-mono f)))
+                ((= eslot 2) (make-fonts (fonts-sans f) (fonts-asans f) (fonts-bold f) (fonts-abold f) (fonts-mono f) a2
+                                         (fonts-adv-sans f) (fonts-adv-bold f) (fonts-adv-mono f)))
+                (t (make-fonts (fonts-sans f) a2 (fonts-bold f) (fonts-abold f) (fonts-mono f) (fonts-amono f)
+                               (fonts-adv-sans f) (fonts-adv-bold f) (fonts-adv-mono f))))))))
 
   ;; True when the atlas already holds the glyph of every code point of txt[i, n) at px.
   (def- atlas-has-all? ((at0 ga/GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str) (i i64) (n i64)) -> bool
@@ -1219,7 +1425,7 @@
              (vh (/ (* h 16) q))
              (s0 scroll-y) (s1 (+ scroll-y vh))
              (bs (webpage-boxes pg))
-             (f0 (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono))
+             (f0 (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono nil nil nil))
              (has-ttf (or (not (null font-sans)) (not (null font-bold)) (not (null font-mono))))
              (f (if has-ttf (warm-fonts f0 bs 0 (len bs) q s0 s1) f0))
              ((b1 !u8-vec) (fill-rect! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg)))))

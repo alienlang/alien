@@ -18,7 +18,9 @@
           sec-bipc-hdr-ok sec-wasm-slice-bounds-ok sec-grid-span-clamp
           sec-json-depth-ok sec-js-fail-budget-ok sec-alpha-channel-ok
           sec-wasm-viewport-dim-clamp sec-strip-scroll-bounds-ok
-          sec-js-str-cap-ok sec-js-fuel-step sec-origin-lock-ok)
+          sec-js-str-cap-ok sec-js-fuel-step sec-origin-lock-ok
+          sec-css-var-budget-step sec-hidpi-strip-r0 sec-jbc-scalar-dom-fuel-ok
+          sec-css-calc-clamp sec-amlv1-commit-state)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -415,4 +417,55 @@
     (cond
       ((and (= scheme 1) (or (= host-exact 1) (= via-wiki-rest 1))) 1)
       ((and (= scheme 2) (= host-exact 1) (= allow-http-host 1)) 1)
-      (t 0))))
+      (t 0)))
+
+  ;; CSS var() shared substitution budget step: strictly decreases remaining budget [0, 32]
+  ;; by 1 on each substitution, or returns -1 when exhausted (bounds k^8 expansion bombs to <= 32).
+  (def sec-css-var-budget-step ((rem i64)) -> i64
+    (requires (and (<= 0 rem) (<= rem 32)))
+    (ensures (or (and (= result -1) (= rem 0))
+                 (and (<= 0 result) (< result rem) (= result (- rem 1)))))
+    (if (<= rem 0) -1 (- rem 1)))
+
+  ;; u-aligned downward strip-scroll repaint start row: given 0 < dr < ph and unit u in [1, 48],
+  ;; computes r0 = ((ph - dr) / u) * u, keeping repaint range [r0, ph) strictly inside [0, ph].
+  (def sec-hidpi-strip-r0 ((ph i64) (dr i64) (u i64)) -> i64
+    (requires (and (<= 1 ph) (<= ph 4096)
+                   (<= 1 dr) (< dr ph)
+                   (<= 1 u) (<= u 48)))
+    (ensures (and (<= 0 result) (<= result (- ph dr)) (<= result ph)))
+    (let* ((e (- ph dr))
+           (r0 (* (/ e u) u)))
+      (cond
+        ((< r0 0) 0)
+        ((> r0 e) e)
+        (t r0))))
+
+  ;; JBC try-scalar-dom fuel equivalence guard: deducts 4*k + 7 ticks for k >= 0 loop iterations,
+  ;; requiring strictly positive remaining fuel (>= 1) to match generic VM HALT fuel > 0 check.
+  (def sec-jbc-scalar-dom-fuel-ok ((rem i64) (k i64)) -> i64
+    (requires (and (<= 0 rem) (<= rem 100000000)
+                   (<= 0 k) (<= k 1000000)))
+    (ensures (or (and (= result -1) (<= rem (+ (* 4 k) 7)))
+                 (and (<= 1 result) (= result (- rem (+ (* 4 k) 7))) (< result rem))))
+    (let ((used (+ (* 4 k) 7)))
+      (if (<= rem used) -1 (- rem used))))
+
+  ;; CSS calc(a +/- b) pixel clamp into [-1048576, 1048576] so Q4 scaling (* 16) never overflows.
+  (def sec-css-calc-clamp ((val i64)) -> i64
+    (requires (and (<= -1000000000 val) (<= val 1000000000)))
+    (ensures (and (<= -1048576 result) (<= result 1048576)
+                  (<= -16777216 (* result 16)) (<= (* result 16) 16777216)))
+    (cond
+      ((< val -1048576) -1048576)
+      ((> val 1048576) 1048576)
+      (t val)))
+
+  ;; AMLV1 transactional commit/rollback selector: any non-zero error status preserves state-before.
+  (def sec-amlv1-commit-state ((state-before i64) (state-after i64) (status i64)) -> i64
+    (requires (and (<= -1000000000 state-before) (<= state-before 1000000000)
+                   (<= -1000000000 state-after) (<= state-after 1000000000)
+                   (<= -1000 status) (<= status 1000)))
+    (ensures (and (or (= status 0) (= result state-before))
+                  (or (not (= status 0)) (= result state-after))))
+    (if (= status 0) state-after state-before)))
