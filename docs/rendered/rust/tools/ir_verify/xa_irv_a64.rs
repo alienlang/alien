@@ -384,7 +384,7 @@ fn xav_a64_chk_inst_g1(ins: Vec<Val>, fn_name: String, idx: i64, op: Val) -> Str
         } else {
             concat(fn_name, "@", idx.to_string(), ": invalid stlxr operand")
         }
-    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su1") || __xar_case_k == sym("v-smull-h8") || __xar_case_k == sym("v-smull2-h8") || __xar_case_k == sym("v-smull-s4") || __xar_case_k == sym("v-smull2-s4") || __xar_case_k == sym("v-addp-s4") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su1") || __xar_case_k == sym("v-smull-h8") || __xar_case_k == sym("v-smull2-h8") || __xar_case_k == sym("v-smull-s4") || __xar_case_k == sym("v-smull2-s4") || __xar_case_k == sym("v-addp-s4") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
         if ((n == 4) &&
             al_truthy(&(xav_a64_reg31_p(xav_i1(ins)))) &&
             al_truthy(&(xav_a64_reg31_p(xav_i2(ins)))) &&
@@ -822,11 +822,11 @@ fn xav_a64_chk_inst_g2(ins: Vec<Val>, fn_name: String, idx: i64, op: Val, n: i64
 }
 
 /// Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-pub fn xav_a64_check_inst_op(ins: Val, fn_name: String, idx: i64, prev_trap_bl: bool) -> String {
+pub fn xav_a64_check_inst_op(ins: Val, fn_name: String, idx: i64, prev_trap_bl: bool, strict_p: bool) -> String {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": non-list AArch64 instruction")
     } else if al_truthy(&(xav_a64_d4a_priv_op_p(head(ins)))) {
-        xav_a64_chk_d4a_op(ins, fn_name, idx)
+        xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p)
     } else if al_truthy(&(xav_a64_priv_op_p(head(ins)))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction: ", head(ins).to_string())
     } else if (al_eq(head(ins), sym("brk")) && (!al_truthy(&(prev_trap_bl)))) {
@@ -1170,7 +1170,7 @@ fn xav_a64_gpr_val_read_mask(ins: Vec<Val>) -> i64 {
         xav_a64_reg_bit(xav_i2(ins), None)
     } else if __xar_case_k == sym("v-dup-gpr") {
         xav_a64_reg_bit(xav_i3(ins), None)
-    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
+    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
         (xav_a64_reg_bit(xav_i2(ins), None) | xav_a64_reg_bit(xav_i3(ins), None))
     } else if __xar_case_k == sym("madd") || __xar_case_k == sym("msub") {
         (xav_a64_reg_bit(xav_i2(ins), None) | (xav_a64_reg_bit(xav_i3(ins), None) | xav_a64_reg_bit(xav_i4(ins), None)))
@@ -3999,14 +3999,14 @@ fn xav_a64_index_loop(insts: Vec<Val>, idx: i64, cur_s: i64, nb: i64, prev_term:
     }
 }
 
-/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels).
+/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
 // local
-fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_name: String) -> String {
+fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_name: String, strict_p: bool) -> String {
     if (i >= n) {
         ""
     } else {
         let ins = al_at(imap, i);
-        let e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl);
+        let e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p);
         if (!(e == "")) {
             e
         } else {
@@ -4015,7 +4015,7 @@ fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_
             } else {
                 None
             };
-            xav_a64_precheck_loop(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name)
+            xav_a64_precheck_loop(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name, strict_p)
         }
     }
 }
@@ -4824,7 +4824,7 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
             if (!(pairp(entry_ins) && al_eq(head(entry_ins), sym("lbl")) && (nth(1, entry_ins) == fn_name))) {
                 (None, concat(fn_name, ": AArch64 function must start with (lbl \"", fn_name, "\")"), 0)
             } else {
-                let pe = (if pairp(cfg) { "" } else { xav_a64_precheck_loop(imap, 0, n, None, fn_name) });
+                let pe = (if pairp(cfg) { "" } else { xav_a64_precheck_loop(imap, 0, n, None, fn_name, strict_p) });
                 if (!(pe == "")) {
                     (None, pe, 0)
                 } else {
@@ -4920,7 +4920,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                 if (!dup.is_none()) {
                     (None, concat("[", mode, " A64-MIR] ", dup), al_wrap((nf_h + nf_l)), 0, 0)
                 } else {
-                    let (cfgs, env1, added) = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, HashMap::new()));
+                    let (cfgs, env1, added) = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, HashMap::new()), strict_p);
                     let entries = (if (added.len() == 0) { env1 } else { xav_a64_env_fix_rounds(cfgs, env1, added, 63) });
                     let roots = xav_a64_alloc_roots(
                         cfgs,

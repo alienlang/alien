@@ -4481,14 +4481,14 @@ function xavA64X9LiveInP(cfg: readonly unknown[], env: XaiStrSet, live: XaiIntSe
  * xav-a64-verify-fn instead of indexing the function twice.
  */
 // local
-function xavA64X9Cfg(fe: unknown): readonly unknown[] {
+function xavA64X9Cfg(fe: unknown, strictP: boolean): readonly unknown[] {
   if ((!(pairp(fe) && (xavListLen(fe) >= 5n) && stringp(nth(0n, fe)) && pairp(nth(4n, fe))))) {
     return null;
   } else {
     const insts = nth(4n, fe);
     const imap = vec(...insts);
     const n = al_len(imap);
-    if ((!(al_equal(xavA64PrecheckLoop(imap, 0n, n, null, nth(0n, fe)), "")))) {
+    if ((!(al_equal(xavA64PrecheckLoop(imap, 0n, n, null, nth(0n, fe), strictP), "")))) {
       return null;
     } else {
       const ix = xavA64IndexLoop(insts, 0n, 0n, 0n, null, null, new Map(), new Map());
@@ -4598,26 +4598,26 @@ function xavA64EnvRound(cfgs: readonly unknown[], env: XaiStrSet, fresh: unknown
  * dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
  * (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
  */
-export function xavA64EnvCfgs(fents: unknown, env: XaiStrSet): [readonly unknown[], XaiStrSet, XaiStrSet] {
-  return xavA64EnvCfgsLoop((pairp(fents) ? fents : null), null, env, new Map());
+export function xavA64EnvCfgs(fents: unknown, env: XaiStrSet, strictP: boolean): [readonly unknown[], XaiStrSet, XaiStrSet] {
+  return xavA64EnvCfgsLoop((pairp(fents) ? fents : null), null, env, new Map(), strictP);
 }
 
 /** Loop of xav-a64-env-cfgs over the remaining entries `fents`. */
 // local
-function xavA64EnvCfgsLoop(fents: readonly unknown[], cfgs: readonly unknown[], env: XaiStrSet, added: XaiStrSet): [readonly unknown[], XaiStrSet, XaiStrSet] {
+function xavA64EnvCfgsLoop(fents: readonly unknown[], cfgs: readonly unknown[], env: XaiStrSet, added: XaiStrSet, strictP: boolean): [readonly unknown[], XaiStrSet, XaiStrSet] {
   if ((!pairp(fents))) {
     return [cfgs, env, added];
   } else {
     const fe = head(fents);
     const nm = (pairp(fe) ? head(fe) : null);
-    const cfg = xavA64X9Cfg(fe);
+    const cfg = xavA64X9Cfg(fe, strictP);
     if ((pairp(cfg) &&
       stringp(nm) &&
       (!(al_truthy(xavA64EnvFnP(nm, env)))) &&
       al_truthy(xavA64X9LiveInP(cfg, env, new Map(), al_wrap((nth(2n, cfg) + 2n)))))) {
-      return xavA64EnvCfgsLoop(tail(fents), cons(cons(nm, cfg), cfgs), mapPut(env, ("\n" + nm), true), mapPut(added, nm, true));
+      return xavA64EnvCfgsLoop(tail(fents), cons(cons(nm, cfg), cfgs), mapPut(env, ("\n" + nm), true), mapPut(added, nm, true), strictP);
     } else {
-      return xavA64EnvCfgsLoop(tail(fents), cons(cons(nm, cfg), cfgs), env, added);
+      return xavA64EnvCfgsLoop(tail(fents), cons(cons(nm, cfg), cfgs), env, added, strictP);
     }
   }
 }
