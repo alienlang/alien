@@ -265,9 +265,9 @@ func xavAmirTgTarget(imap XaiInstVec, i int64, rem int64) any {
 // through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
 // `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
 // guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), across a label the scanned
-// path alone enters (xav-amir-lbl-pred-idx), or a reload of the frame slot `clo` was reloaded from
-// (xav-amir-clo-slot-scan). Anything else (no guard, no branch, another register, a call, or a label another path may
-// enter on the way) fails closed to all six (966).
+// path alone enters (xav-amir-lbl-pred-idx), or via the frame slot `clo` was reloaded from (xav-amir-clo-slot-scan).
+// Anything else (no guard, no branch, another register, a call, or a label another path may enter on the way) fails
+// closed to all six (966).
 // local
 func xavAmirCloArityMask(imap XaiInstVec, i int64, treg int64) int64 {
 	return xavAmirCloTgtScan(imap, i, 24, treg)
@@ -474,7 +474,7 @@ func xavAmirCloChkScan(imap XaiInstVec, i int64, rem int64, nx int64, clo int64,
 			alEqual(xavI1(ins), clo) &&
 			alEqual(xavI2(ins), 5) &&
 			alTruthy(fixnump(xavI3(ins)))) {
-			return xavAmirCloSlotScan(imap, alWrap((i - 1)), alWrap((rem - 1)), xavI3(ins))
+			return xavAmirCloSlotScan(imap, alWrap((i - 1)), alWrap((rem - 1)), xavI3(ins), -1, 0)
 		} else {
 			return 966
 		}
@@ -509,30 +509,64 @@ func xavAmirMayWriteSlotP(ins []any, off int64) bool {
 		}()))
 }
 
-// Look backward for the arity guard of the closure held in frame slot `[rbp + off]`: a guard whose arity load
-// `(2 r y 12)` follows the reload `(2 y 5 off)` of the same slot proves `K` while nothing between it and the dispatch's
-// own reload may write the slot (xav-amir-may-write-slot-p); a call or label fails closed (966).
+// Look backward for the arity guard of the closure held in frame slot `[rbp + off]` while nothing between the guard
+// or save and the dispatch's reload may write the slot (xav-amir-may-write-slot-p); a call, label or non-fallthrough
+// transfer fails closed (966). Accepts a guard on a reload `(2 y 5 off)` of the same slot (directly or with
+// intervening non-clobbering instructions), a save-then-check pattern where `(3 5 off x)` saved `x` before an arity
+// guard on `x` (tracked as pending `px`/`pk`, killed on any write to `px`, and followed back through plain `mov`
+// copies), or a guard-then-save where `(3 5 off y)` is reached with no pending guard (handing off straight-line to
+// xav-amir-clo-chk-scan on `y`).
 // local
-func xavAmirCloSlotScan(imap XaiInstVec, i int64, rem int64, off int64) int64 {
-	if ((i < 3) || (rem < 0)) {
+func xavAmirCloSlotScan(imap XaiInstVec, i int64, rem int64, off int64, px int64, pk int64) int64 {
+	if ((i < 0) || (rem < 0) || ((px < 0) && (i < 2))) {
 		return 966
 	} else {
 		ins := alAt(imap, i)
 		op := alHead(ins)
+		w := xavGprWriteSuperset(ins)
 		g := xavAmirCloGuardAt(imap, i)
-		sl := alAt(imap, alWrap((i - 3)))
-		if ((op == 0) || (op == 9) || (op == 59)) {
+		if ((op == 0) || (op == 9) || (op == 59) || alTruthy(xavAmirNoFallP(ins))) {
 			return 966
+		} else if ((px >= 0) &&
+			(((op == 3) && alEqual(xavI1(ins), 5) && alEqual(xavI2(ins), off) && alEqual(xavI3(ins), px)) ||
+				((op == 2) && alEqual(xavI1(ins), px) && alEqual(xavI2(ins), 5) && alEqual(xavI3(ins), off)))) {
+			return xavAmirArityMask(pk)
 		} else if (pairp(g) &&
-			(alHead(sl) == 2) &&
-			alEqual(xavI1(sl), alHead(g)) &&
-			alEqual(xavI2(sl), 5) &&
-			alEqual(xavI3(sl), off)) {
-			return xavAmirArityMask(alTail(g))
+			(!(alEqual(alHead(g), 5))) &&
+			(!(alTruthy(xavAmirMayWriteSlotP(alAt(imap, alWrap((i - 2))), off))))) {
+			if ((i >= 3) &&
+				(alHead(alAt(imap, alWrap((i - 3)))) == 2) &&
+				alEqual(xavI1(alAt(imap, alWrap((i - 3)))), alHead(g)) &&
+				alEqual(xavI2(alAt(imap, alWrap((i - 3)))), 5) &&
+				alEqual(xavI3(alAt(imap, alWrap((i - 3)))), off)) {
+				return xavAmirArityMask(alTail(g))
+			} else {
+				return xavAmirCloSlotScan(imap, alWrap((i - 3)), alWrap((rem - 3)), off, alHead(g), alTail(g))
+			}
+		} else if ((px < 0) &&
+			(op == 3) &&
+			alEqual(xavI1(ins), 5) &&
+			alEqual(xavI2(ins), off) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(!(alEqual(xavI3(ins), 5)))) {
+			return xavAmirCloChkScan(imap, alWrap((i - 1)), alWrap((rem - 1)), 0, xavI3(ins), -1, 0)
 		} else if alTruthy(xavAmirMayWriteSlotP(ins, off)) {
 			return 966
+		} else if ((px >= 0) &&
+			(op == 1) &&
+			alEqual(xavI1(ins), px) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			(!(alEqual(xavI2(ins), 5)))) {
+			return xavAmirCloSlotScan(imap, alWrap((i - 1)), alWrap((rem - 1)), off, xavI2(ins), pk)
 		} else {
-			return xavAmirCloSlotScan(imap, alWrap((i - 1)), alWrap((rem - 1)), off)
+			return xavAmirCloSlotScan(
+				imap,
+				alWrap((i - 1)),
+				alWrap((rem - 1)),
+				off,
+				func() any { if ((px >= 0) && (!((w & xavBitm(px)) == 0))) { return -1 }; return px }(),
+				pk,
+			)
 		}
 	}
 }

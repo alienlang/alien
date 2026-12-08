@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -120,6 +120,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -2238,15 +2245,173 @@ func xavImplIdiomW(imap XaiInstVec, lo int64, idx int64, f int64) int64 {
 	}
 }
 
-// Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
-// (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
-// touches before a completed fixnum test adds one), returning `(values vids impl)`.
-func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIntIntMap, nid int64, impl []any) (any, any) {
+// True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
+// local
+func xavSlotEqPureOpP(op int64) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206:
+		return true
+	default:
+		return nil
+	}
+}
+
+// Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
+// local
+func xavSlotEqKillMask(slots XaiIntIntMap, wm int64) XaiIntIntMap {
+	if (alLen(slots) == 0) {
+		return slots
+	} else if (!((wm & 32) == 0)) {
+		return map[any]any{}
+	} else {
+		keep := ((wm ^ 65535) & 65535)
+		return alMapFold(func(acc XaiIntIntMap, k int64, rm int64) XaiIntIntMap {
+			nrm := (rm & keep)
+			if (nrm == rm) {
+				return acc
+			} else if (nrm == 0) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, nrm))
+			}
+		}, slots, slots)
+	}
+}
+
+// Update tracked rbp-slot equalities across `mov d, s` (resetting if `d` is rbp).
+// local
+func xavSlotEqCopy(slots XaiIntIntMap, d int64, s int64) XaiIntIntMap {
+	if (d == 5) {
+		return map[any]any{}
+	} else if ((d == s) || (alLen(slots) == 0)) {
+		return slots
+	} else {
+		db := xavBitm(d)
+		sb := xavBitm(s)
+		ndb := ((xavBitm(d) ^ 65535) & 65535)
+		return alMapFold(func(acc XaiIntIntMap, k int64, rm int64) XaiIntIntMap {
+			nrm := func() any { if (!((rm & sb) == 0)) { return (rm | db) }; return (rm & ndb) }()
+			if (nrm == rm) {
+				return acc
+			} else if (nrm == 0) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, nrm))
+			}
+		}, slots, slots)
+	}
+}
+
+// Advance tracked rbp-slot equalities across one instruction `ins` with pre-step copy `vids` (fail-closed on any store
+// other than an exact aligned `[rbp+disp]` qword store or any non-pure opcode).
+// local
+func xavSlotEqStep(ins []any, vids XaiIntIntMap, slots XaiIntIntMap) XaiIntIntMap {
+	op := alHead(ins)
+	if (op == 1) {
+		return xavSlotEqCopy(slots, xavI1(ins), xavI2(ins))
+	} else if (op == 3) {
+		b := xavI1(ins)
+		disp := xavI2(ins)
+		r := xavI3(ins)
+		if (alEqual(b, 5) &&
+			numberp(disp) &&
+			(disp <= -16) &&
+			((disp & 7) == 0) &&
+			alTruthy(fixnump(r)) &&
+			(r >= 0) &&
+			(r < 16) &&
+			(!(r == 4)) &&
+			(!(r == 5))) {
+			vr := alMapGetOr(vids, r, r)
+			rm := (xavVidMatchMaskLoop(vids, vr, vr, 0, 0) & 65487)
+			if (rm == 0) {
+				return alNarrow[XaiIntIntMap](alDel(slots, disp))
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(slots, disp, rm))
+			}
+		} else {
+			return map[any]any{}
+		}
+	} else if (op == 2) {
+		d := xavI1(ins)
+		b := xavI2(ins)
+		disp := xavI3(ins)
+		if alEqual(d, 5) {
+			return map[any]any{}
+		} else {
+			s1 := xavSlotEqKillMask(slots, xavBitm(d))
+			if (alEqual(b, 5) &&
+				numberp(disp) &&
+				(disp <= -16) &&
+				((disp & 7) == 0) &&
+				alTruthy(fixnump(d)) &&
+				(d >= 0) &&
+				(d < 16) &&
+				(!(d == 4))) {
+				return alNarrow[XaiIntIntMap](alPut(s1, disp, (alMapGetOr(s1, disp, 0) | xavBitm(d))))
+			} else {
+				return s1
+			}
+		}
+	} else if alTruthy(xavSlotEqPureOpP(op)) {
+		wm := xavGprWriteSuperset(ins)
+		if (wm == 0) {
+			return slots
+		} else if (wm == 65535) {
+			return map[any]any{}
+		} else {
+			return xavSlotEqKillMask(slots, wm)
+		}
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Meet (intersection) of two rbp-slot equality maps at a CFG join.
+// local
+func xavSlotEqMeet(a XaiIntIntMap, b XaiIntIntMap) XaiIntIntMap {
+	if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
+	} else if alEq(a, b) {
+		return a
+	} else {
+		return alMapFold(func(acc XaiIntIntMap, k int64, rm int64) XaiIntIntMap {
+			nrm := (rm & alMapGetOr(b, k, 0))
+			if (nrm == 0) {
+				return acc
+			} else {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, nrm))
+			}
+		}, map[any]any{}, a)
+	}
+}
+
+// Collect rbp slot offsets in `slots` whose equal-GPR bitmask intersects `mask`.
+func xavSlotEqMatchList(slots XaiIntIntMap, mask int64) XaiIntList {
+	if ((mask == 0) || (alLen(slots) == 0)) {
+		return nil
+	} else {
+		return alMapFold(func(acc XaiIntList, k int64, rm int64) XaiIntList {
+			if ((rm & mask) == 0) {
+				return acc
+			} else {
+				return alCons(k, acc)
+			}
+		}, nil, slots)
+	}
+}
+
+// Forward-simulate copy vids, implications, and rbp-slot equalities together over `[idx, limit)` of the block range
+// starting at `lo` (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the
+// implications it touches before a completed fixnum test adds one), returning `(values vids impl slots)`.
+func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIntIntMap, nid int64, impl []any, slots XaiIntIntMap) (any, any, any) {
 	if (idx >= limit) {
-		return vids, impl
+		return vids, impl, slots
 	} else {
 		ins := alAt(imap, idx)
 		op := alHead(ins)
+		slots2 := xavSlotEqStep(ins, vids, slots)
 		if (op == 1) {
 			d := xavI1(ins)
 			s := xavI2(ins)
@@ -2258,15 +2423,16 @@ func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIn
 				func() any { if (d == s) { return vids }; return alPut(vids, d, alMapGetOr(vids, s, s)) }(),
 				nid,
 				func() any { if (impl == nil) { return impl }; return xavImplKill(impl, xavBitm(d), nil) }(),
+				slots2,
 			)
 		} else if ((alLen(vids) == 0) && (impl == nil) && (!(op == 141))) {
-			return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, nil)
+			return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, nil, slots2)
 		} else {
 			wm := xavGprWriteSuperset(ins)
 			if (wm == 0) {
-				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, impl)
+				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, vids, nid, impl, slots2)
 			} else if (wm == 65535) {
-				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, map[any]any{}, 16, nil)
+				return xavEqiSimLoop(imap, lo, alWrap((idx + 1)), limit, map[any]any{}, 16, nil, slots2)
 			} else {
 				v2, nid2 := func() any { if (alLen(vids) == 0) { return alValues(vids, nid) }; return xavVidKillMask(vids, wm, 0, nid) }()
 				k := func() any { if (impl == nil) { return impl }; return xavImplKill(impl, wm, nil) }()
@@ -2279,30 +2445,54 @@ func xavEqiSimLoop(imap XaiInstVec, lo int64, idx int64, limit int64, vids XaiIn
 					v2,
 					nid2,
 					func() any { if (w < 0) { return k }; return xavImplAdd(k, xavI1(ins), w, nil) }(),
+					slots2,
 				)
 			}
 		}
 	}
 }
 
-// Entry facts of the must pre-pass: the identity copy partition paired with no implications.
-func xavEqiIdentity() []any {
-	return alCons(xavEqIdentity(), nil)
+// Forward-simulate `(vids, slots)` over `[s, limit)` from block-entry `(eq0, slots0)` for closure-guard matching.
+func xavSlotEqSim(imap XaiInstVec, s int64, limit int64, eq0 any, slots0 XaiIntIntMap) (any, any) {
+	vids, _, slots := xavEqiSimLoop(imap, s, s, limit, xavEqToVids(eq0, 0, map[any]any{}), 16, nil, slots0)
+	return vids, slots
 }
 
-// Meet of pre-pass facts `(partition . implications)` at a CFG join.
+// Entry facts of the must pre-pass: the identity copy partition, no implications, and no rbp-slot equalities.
+func xavEqiIdentity() []any {
+	return []any{xavEqIdentity(), nil, map[any]any{}}
+}
+
+// Meet of pre-pass facts `(partition impl slots)` at a CFG join.
 func xavEqiMeet(a []any, b []any) []any {
 	if alEqual(a, b) {
 		return a
 	} else {
-		return alCons(xavEqMeet(alHead(a), alHead(b)), xavImplMeet(alTail(a), alTail(b), nil))
+		return []any{
+			xavEqMeet(nth(0, a), nth(0, b)),
+			xavImplMeet(nth(1, a), nth(1, b), nil),
+			xavSlotEqMeet(nth(2, a), nth(2, b)),
+		}
 	}
 }
 
 // Exit facts of block `[s, e)` entered with pre-pass facts `st`.
 func xavEqiTransfer(imap XaiInstVec, s int64, e int64, st []any) []any {
-	vids, impl := xavEqiSimLoop(imap, s, s, e, xavEqToVids(alHead(st), 0, map[any]any{}), 16, alTail(st))
-	return alCons(func() any { if (alLen(vids) == 0) { return xavEqIdentity() }; return xavEqCanon(vids, 0, map[any]any{}, nil) }(), impl)
+	vids, impl, slots := xavEqiSimLoop(
+	imap,
+	s,
+	s,
+	e,
+	xavEqToVids(nth(0, st), 0, map[any]any{}),
+	16,
+	nth(1, st),
+	nth(2, st),
+)
+	return []any{
+		func() any { if (alLen(vids) == 0) { return xavEqIdentity() }; return xavEqCanon(vids, 0, map[any]any{}, nil) }(),
+		impl,
+		slots,
+	}
 }
 
 // Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
@@ -2345,7 +2535,7 @@ func xavImplGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 			if (blk < 0) {
 				return -1, 0
 			} else {
-				_, impl := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0)
+				_, impl, _ := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0, map[any]any{})
 				w := xavImplGet(impl, f)
 				if (w < 0) {
 					return -1, 0
