@@ -9,12 +9,25 @@
   (export TouchBridgeSummary make-touchbridgesummary touchbridgesummary-p
           touchbridgesummary-vnodes touchbridgesummary-buttons touchbridgesummary-inputs
           touchbridgesummary-images touchbridgesummary-max-depth touchbridgesummary-zero-ambient
-          aml-style-to-touch aml-doc-to-touch-vnode aml-doc-touch-summary)
+          TouchEvent TouchTap TouchTextInput TouchToggle TouchScroll
+          TouchBridgeSession make-touchbridgesession touchbridgesession-p
+          touchbridgesession-doc touchbridgesession-vm-state touchbridgesession-limits
+          touchbridgesession-vnode touchbridgesession-summary
+          touchbridgesession-scroll-y-q4 touchbridgesession-rev
+          TouchDispatchResult make-touchdispatchresult touchdispatchresult-p
+          touchdispatchresult-session touchdispatchresult-vnode touchdispatchresult-dirty
+          touchdispatchresult-summary touchdispatchresult-effects
+          aml-style-to-touch aml-doc-to-touch-vnode aml-doc-to-touch-vnode-with-state
+          aml-doc-touch-summary
+          touch-bridge-new touch-bridge-from-session touch-bridge-dispatch)
 
   (import result :as res)
   (import touch.ui :as tui)
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
+  (import browser.aml_vm :as vm)
+  (import browser.sec_validate :as sv)
+  (import browser.session :as sess)
 
   ;; Structural & capability summary of a lowered AlienTouch VNode tree.
   (struct TouchBridgeSummary
@@ -24,6 +37,31 @@
     (images i64)
     (max-depth i64)
     (zero-ambient bool))
+
+  ;; Native AlienTouch UI events dispatched back into AMLV1 reactive state.
+  (data TouchEvent
+    (TouchTap (handler-id i64))
+    (TouchTextInput (handler-id i64) (text str))
+    (TouchToggle (handler-id i64) (checked bool))
+    (TouchScroll (delta-y-q4 i64)))
+
+  ;; Live bidirectional AML <-> AlienTouch session holding doc, AMLV1 state, and latest VNode tree.
+  (struct TouchBridgeSession
+    (doc ast/AmlDoc)
+    (vm-state (? vm/VmState))
+    (limits lim/BrowserLimits)
+    (vnode tui/VNode)
+    (summary TouchBridgeSummary)
+    (scroll-y-q4 i64)
+    (rev i64))
+
+  ;; Result of dispatching one TouchEvent through TouchBridgeSession.
+  (struct TouchDispatchResult
+    (session TouchBridgeSession)
+    (vnode tui/VNode)
+    (dirty bool)
+    (summary TouchBridgeSummary)
+    (effects (list vm/AmlEffect)))
 
   ;; Convert an AML Q4 ComputedStyle into an AlienTouch Style (preserving exact Q4 geometry & padding).
   (def aml-style-to-touch ((cs ast/ComputedStyle)) -> tui/Style
@@ -38,30 +76,85 @@
            (g (ast/computedstyle-gap-q4 cs)))
       (if (fx> g 0) (tui/style-with-gap s4 g) s4)))
 
-  (def- lookup-style ((styles (vec ast/ComputedStyle)) (sid i64)) -> tui/Style
+  ;; Look up raw ComputedStyle by style ID, falling back to default-computed-style.
+  (def- lookup-cstyle ((styles (vec ast/ComputedStyle)) (sid i64)) -> ast/ComputedStyle
     (if (and (fx>= sid 0) (fx< sid (len styles)))
-      (aml-style-to-touch (at styles sid))
-      (tui/default-style)))
+      (at styles sid)
+      (ast/default-computed-style)))
+
+  ;; Resolve dynamic text for NK-BIND-TEXT against AMLV1 VmState, or fall back to static text.
+  (def- resolve-bind-text ((nd ast/AmlNode) (actn (? ast/AmlActn)) (vst (? vm/VmState))
+                           (lims lim/BrowserLimits)) -> str
+    (if (or (null actn) (null vst))
+      (ast/amlnode-text nd)
+      (match (vm/aml-vm-eval-expr actn vst (ast/amlnode-aux-a nd) lims)
+        ((res/Err _) (ast/amlnode-text nd))
+        ((res/Ok v)
+         (match v
+           ((vm/VStr s) s)
+           ((vm/VI64 x) (str x))
+           ((vm/VBool b) (if b "true" "false"))
+           (_ (ast/amlnode-text nd)))))))
+
+  ;; Find optional integer prop by key ID on an AmlNode (returns fallback when absent).
+  (def- find-prop-i64 ((ps (list ast/AmlProp)) (kid i64) (fallback i64)) -> i64
+    (cond
+      ((null ps) fallback)
+      ((and (fx= (ast/amlprop-key-id (car ps)) kid) (fx= (ast/amlprop-val-kind (car ps)) (ast/VK-I64-Q4))) (ast/amlprop-val-i (car ps)))
+      (t (find-prop-i64 (cdr ps) kid fallback))))
+
+  ;; Resolve clamped column count [1..16] for an NK-GRID container.
+  (def- resolve-grid-cols ((cs ast/ComputedStyle) (nd ast/AmlNode)) -> i64
+    (let* ((gc (ast/computedstyle-grid-cols cs))
+           (c0 (if (fx> gc 0) gc (find-prop-i64 (ast/amlnode-props nd) (ast/PK-COLS-SPEC) 2))))
+      (cond ((fx< c0 1) 1) ((fx> c0 16) 16) (t c0))))
 
   ;; Accumulator carrying lowered VNode plus monotonic next-key & remaining-node budget (zero 59-bit key overflow!).
   (struct LowerNodeRes (node tui/VNode) (next-key i64) (rem i64))
   (struct LowerKidsRes (nodes (list tui/VNode)) (next-key i64) (rem i64))
 
-  (def- lower-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (next-key i64)
-                        (depth i64) (max-d i64) (rem i64) (acc (list tui/VNode))) -> LowerKidsRes
+  ;; Split up to `n` VNodes from the front of `xs` for one grid row.
+  (def- take-row ((xs (list tui/VNode)) (n i64) (acc (list tui/VNode))) -> (pair (list tui/VNode) (list tui/VNode))
+    (if (or (null xs) (fx<= n 0))
+      (cons (reverse acc) xs)
+      (take-row (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Group lowered grid children into horizontal `v-hstack` rows of `cols` items each under budget `rem`.
+  (def- group-grid-rows ((xs (list tui/VNode)) (cols i64) (row-st tui/Style) (nk i64) (rem i64)
+                         (acc (list tui/VNode))) -> LowerKidsRes
+    (if (or (null xs) (fx<= rem 0))
+      (make-lowerkidsres (reverse acc) nk rem)
+      (let* ((sp (take-row xs cols nil))
+             (row-nd (tui/v-hstack nk row-st (car sp))))
+        (group-grid-rows (cdr sp) cols row-st (fx+ nk 1) (fx- rem 1) (cons row-nd acc)))))
+
+  ;; Lower a list of AmlNode children sequentially, threading monotonic keys and node budget.
+  (def- lower-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle))
+                        (actn (? ast/AmlActn)) (vst (? vm/VmState)) (lims lim/BrowserLimits)
+                        (next-key i64) (depth i64) (max-d i64) (rem i64)
+                        (acc (list tui/VNode))) -> LowerKidsRes
     (if (or (null cs) (fx<= rem 0))
       (make-lowerkidsres (reverse acc) next-key rem)
-      (let ((r (lower-node (car cs) styles next-key depth max-d rem)))
-        (lower-children (cdr cs) styles (lowernoderes-next-key r) depth max-d
+      (let ((r (lower-node (car cs) styles actn vst lims next-key depth max-d rem)))
+        (lower-children (cdr cs) styles actn vst lims (lowernoderes-next-key r) depth max-d
           (lowernoderes-rem r) (cons (lowernoderes-node r) acc)))))
 
+  ;; True when node kind `k` is a text/inline leaf tag that lowers to `v-text` when childless.
+  (def- text-leaf-kind? ((k i64)) -> bool
+    (or (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-P)) (fx= k (ast/NK-SPAN))
+        (fx= k (ast/NK-STRONG)) (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE))
+        (fx= k (ast/NK-PRE)) (fx= k (ast/NK-LINK))
+        (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6)))))
+
   ;; Lower one AmlNode into an AlienTouch VNode under strict max-depth and remaining-node budgets.
-  ;; Assigns strictly monotonic unique positive keys in [1 .. max_nodes] (Neon R1 M9 fix!).
-  (def- lower-node ((nd ast/AmlNode) (styles (vec ast/ComputedStyle)) (next-key i64)
-                    (depth i64) (max-d i64) (rem i64)) -> LowerNodeRes
+  ;; Assigns strictly monotonic unique positive keys in [1 .. max_nodes] and groups NK-GRID into v-vstack/v-hstack rows.
+  (def- lower-node ((nd ast/AmlNode) (styles (vec ast/ComputedStyle))
+                    (actn (? ast/AmlActn)) (vst (? vm/VmState)) (lims lim/BrowserLimits)
+                    (next-key i64) (depth i64) (max-d i64) (rem i64)) -> LowerNodeRes
     (let* ((key next-key)
            (nk1 (fx+ next-key 1))
-           (st (lookup-style styles (ast/amlnode-style-id nd)))
+           (cs (lookup-cstyle styles (ast/amlnode-style-id nd)))
+           (st (aml-style-to-touch cs))
            (k (ast/amlnode-kind nd))
            (txt (ast/amlnode-text nd))
            (aid (ast/amlnode-action-id nd))
@@ -70,10 +163,9 @@
       (cond
         ((or (fx>= depth max-d) (fx<= rem1 0))
          (make-lowernoderes (tui/v-text key st txt) nk1 0))
-        ((or (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-P)) (fx= k (ast/NK-SPAN))
-             (fx= k (ast/NK-STRONG)) (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE))
-             (fx= k (ast/NK-PRE)) (fx= k (ast/NK-LINK)) (fx= k (ast/NK-BIND-TEXT))
-             (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6))))
+        ((fx= k (ast/NK-BIND-TEXT))
+         (make-lowernoderes (tui/v-text key st (resolve-bind-text nd actn vst lims)) nk1 rem1))
+        ((and (text-leaf-kind? k) (null (ast/amlnode-children nd)))
          (make-lowernoderes (tui/v-text key st txt) nk1 rem1))
         ((fx= k (ast/NK-BTN))
          (make-lowernoderes (tui/v-button key st (if (fx> (len txt) 0) txt "Button") handler) nk1 rem1))
@@ -84,13 +176,22 @@
         ((fx= k (ast/NK-IMG))
          (make-lowernoderes (tui/v-image key st txt) nk1 rem1))
         (t
-         (let* ((cp (lower-children (ast/amlnode-children nd) styles nk1
+         (let* ((cp (lower-children (ast/amlnode-children nd) styles actn vst lims nk1
                       (fx+ depth 1) max-d rem1 nil))
                 (kids (lowerkidsres-nodes cp))
                 (nk2 (lowerkidsres-next-key cp))
                 (rem2 (lowerkidsres-rem cp)))
            (cond
-             ((or (fx= k (ast/NK-HSTACK)) (fx= k (ast/NK-GRID)))
+             ((fx= k (ast/NK-GRID))
+              (if (null kids)
+                (make-lowernoderes (tui/v-vstack key st nil) nk2 rem2)
+                (let* ((cols (resolve-grid-cols cs nd))
+                       (gap (ast/computedstyle-gap-q4 cs))
+                       (row-st (if (fx> gap 0) (tui/style-with-gap (tui/default-style) gap) (tui/default-style)))
+                       (gr (group-grid-rows kids cols row-st nk2 rem2 nil)))
+                  (make-lowernoderes (tui/v-vstack key st (lowerkidsres-nodes gr))
+                    (lowerkidsres-next-key gr) (lowerkidsres-rem gr)))))
+             ((fx= k (ast/NK-HSTACK))
               (make-lowernoderes (tui/v-hstack key st kids) nk2 rem2))
              ((fx= k (ast/NK-ZSTACK))
               (make-lowernoderes (tui/v-zstack key st kids) nk2 rem2))
@@ -100,14 +201,22 @@
               (make-lowernoderes (tui/v-box key st kids) nk2 rem2))
              (t (make-lowernoderes (tui/v-vstack key st kids) nk2 rem2))))))))
 
-  ;; Compile a verified AmlDoc into a native AlienTouch VNode tree under BrowserLimits.
-  (def aml-doc-to-touch-vnode ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> (res/Result tui/VNode str)
+  ;; Compile a verified AmlDoc with explicit AMLV1 VmState into a native AlienTouch VNode tree.
+  (def aml-doc-to-touch-vnode-with-state ((doc ast/AmlDoc) (vst (? vm/VmState))
+                                          (limits lim/BrowserLimits)) -> (res/Result tui/VNode str)
     (let* ((l (lim/browser-clamp-limits limits))
            (max-d (lim/browserlimits-max-depth l))
            (max-n (lim/browserlimits-max-nodes l)))
       (if (or (fx<= max-d 0) (fx<= max-n 0))
         (res/Err "ERR_TOUCH_LIMIT: invalid depth or node budget")
-        (res/Ok (lowernoderes-node (lower-node (ast/amldoc-root doc) (ast/amldoc-styles doc) 1 0 max-d max-n))))))
+        (res/Ok (lowernoderes-node (lower-node (ast/amldoc-root doc) (ast/amldoc-styles doc)
+                                     (ast/amldoc-actn doc) vst l 1 0 max-d max-n))))))
+
+  ;; Compile a verified AmlDoc into a native AlienTouch VNode tree under BrowserLimits.
+  (def aml-doc-to-touch-vnode ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> (res/Result tui/VNode str)
+    (let* ((actn (ast/amldoc-actn doc))
+           (vst0 (if (null actn) nil (vm/aml-vm-init-state actn))))
+      (aml-doc-to-touch-vnode-with-state doc vst0 limits)))
 
   ;; Collect structural metrics & zero-ambient-authority attestation over a lowered AmlDoc,
   ;; using identical depth=0 start & max-nodes budget as lower-node (Opus R2 LOW fix!).
@@ -131,9 +240,87 @@
       (let ((r (count-summary (car cs) depth max-d rem vn bt inp img md)))
         (count-summary-kids (cdr cs) depth max-d (at r 5) (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))))
 
+  ;; Compute structural & zero-ambient-authority summary of an AmlDoc under BrowserLimits.
   (def aml-doc-touch-summary ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> TouchBridgeSummary
     (let* ((l (lim/browser-clamp-limits limits))
            (r (count-summary (ast/amldoc-root doc) 0 (lim/browserlimits-max-depth l)
                 (lim/browserlimits-max-nodes l) 0 0 0 0 0))
            (zero-amb (fx= (ast/capmanifest-cap-mask (ast/amldoc-caps doc)) 0)))
-      (make-touchbridgesummary (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) zero-amb))))
+      (make-touchbridgesummary (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) zero-amb)))
+
+  ;; Create a new bidirectional TouchBridgeSession from a verified AmlDoc under BrowserLimits.
+  (def touch-bridge-new ((doc ast/AmlDoc) (limits lim/BrowserLimits)) -> (res/Result TouchBridgeSession str)
+    (let* ((l (lim/browser-clamp-limits limits))
+           (actn (ast/amldoc-actn doc))
+           (vst0 (if (null actn) nil (vm/aml-vm-init-state actn))))
+      (match (aml-doc-to-touch-vnode-with-state doc vst0 l)
+        ((res/Err e) (res/Err e))
+        ((res/Ok vn)
+         (let ((sum (aml-doc-touch-summary doc l)))
+           (res/Ok (make-touchbridgesession doc vst0 l vn sum 0 1)))))))
+
+  ;; Construct a TouchBridgeSession directly from an active BrowserSession's doc, VmState, and scroll offset.
+  (def touch-bridge-from-session ((bsess sess/BrowserSession)) -> (res/Result TouchBridgeSession str)
+    (let ((doc (sess/browsersession-doc bsess)))
+      (if (null doc)
+        (res/Err "ERR_TOUCH_EMPTY: BrowserSession has no loaded document")
+        (let* ((l (lim/browser-clamp-limits (sv/auditpolicy-limits (sess/browsersession-policy bsess))))
+               (vst (sess/browsersession-vm-state bsess)))
+          (match (aml-doc-to-touch-vnode-with-state doc vst l)
+            ((res/Err e) (res/Err e))
+            ((res/Ok vn)
+             (let ((sum (aml-doc-touch-summary doc l)))
+               (res/Ok (make-touchbridgesession doc vst l vn sum
+                         (sess/browsersession-scroll-y-q4 bsess) 1)))))))))
+
+  ;; Run one AMLV1 action handler from a TouchEvent, re-lower the VNode tree, and return TouchDispatchResult.
+  (def- dispatch-aml-action ((ts TouchBridgeSession) (handler-id i64) (arg vm/VmVal))
+      -> (res/Result TouchDispatchResult str)
+    (let* ((doc (touchbridgesession-doc ts))
+           (actn (ast/amldoc-actn doc))
+           (vst (touchbridgesession-vm-state ts))
+           (lims (touchbridgesession-limits ts)))
+      (cond
+        ((fx<= handler-id 0)
+         (res/Ok (make-touchdispatchresult ts (touchbridgesession-vnode ts) nil
+                   (touchbridgesession-summary ts) nil)))
+        ((or (null actn) (null vst))
+         (res/Err "ERR_TOUCH_ACTION: document has no reactive AMLV1 state"))
+        (t
+         (match (vm/aml-vm-run-handler actn vst (fx- handler-id 1) arg nil lims)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ro)
+            (let ((vst1 (vm/vmrunok-state ro)))
+              (match (aml-doc-to-touch-vnode-with-state doc vst1 lims)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vn1)
+                 (let* ((sum1 (aml-doc-touch-summary doc lims))
+                        (ts1 (make-touchbridgesession doc vst1 lims vn1 sum1
+                               (touchbridgesession-scroll-y-q4 ts)
+                               (fx+ (touchbridgesession-rev ts) 1))))
+                   (res/Ok (make-touchdispatchresult ts1 vn1 t sum1 (vm/vmrunok-effects ro)))))))))))))
+
+  ;; Dispatch a native AlienTouch UI event (`TouchTap`, `TouchTextInput`, `TouchToggle`, `TouchScroll`)
+  ;; back into AMLV1 / TouchBridgeSession under strict BrowserLimits.
+  (def touch-bridge-dispatch ((ts TouchBridgeSession) (ev TouchEvent))
+      -> (res/Result TouchDispatchResult str)
+    (match ev
+      ((TouchTap hid) (dispatch-aml-action ts hid (vm/VI64 0)))
+      ((TouchTextInput hid txt)
+       (if (fx> (len txt) 65536)
+         (res/Err "ERR_TOUCH_INPUT: text payload exceeds 65536 bytes")
+         (dispatch-aml-action ts hid (vm/VStr txt))))
+      ((TouchToggle hid chk) (dispatch-aml-action ts hid (vm/VBool chk)))
+      ((TouchScroll dy)
+       (let* ((old-y (touchbridgesession-scroll-y-q4 ts))
+              (raw-y (fx+ old-y dy))
+              (new-y (cond ((fx< raw-y 0) 0) ((fx> raw-y 1073741824) 1073741824) (t raw-y)))
+              (dirty (not (fx= new-y old-y)))
+              (ts1 (if dirty
+                     (make-touchbridgesession (touchbridgesession-doc ts)
+                       (touchbridgesession-vm-state ts) (touchbridgesession-limits ts)
+                       (touchbridgesession-vnode ts) (touchbridgesession-summary ts)
+                       new-y (fx+ (touchbridgesession-rev ts) 1))
+                     ts)))
+         (res/Ok (make-touchdispatchresult ts1 (touchbridgesession-vnode ts1) dirty
+                   (touchbridgesession-summary ts1) nil)))))))
