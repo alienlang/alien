@@ -3567,7 +3567,26 @@
          (rv-os-boot-access-roots))
     (vec "OsBootAccessSafety" 'proof "bench/verify/os/OsBootAccessSafety.lean" nil nil)
     (vec "OsBootAccessObligations" 'proof "bench/verify/os/OsBootAccessObligations.lean" nil nil)
-    (vec "AlienOsBootCert" 'proof "bench/verify/os/AlienOsBootCert.lean" nil nil)))
+    (vec "AlienOsBootCert" 'proof "bench/verify/os/AlienOsBootCert.lean" nil nil)
+    (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
+         (rv-os-dev-access-roots))
+    (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
+    (vec "OsDevAccessObligations" 'proof "bench/verify/os/OsDevAccessObligations.lean" nil nil)
+    (vec "AlienOsDevCert" 'proof "bench/verify/os/AlienOsDevCert.lean" nil nil)))
+
+;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
+;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
+(def rv-os-dev-access-roots ()
+  (cat "os_dev_access/os-dev-chain-alive,os_dev_access/os-dev-lifecycle-ok,os_dev_access/os-dev-mmio-map-ok,"
+       "os_dev_access/os-dev-irq-allowed-core,os_dev_access/os-dev-dma-map-allowed-core,"
+       "os_dev_access/os-dev-derive-allowed-core,os_dev_access/os-dev-blk-range-ok,"
+       "os_dev_access/os-dev-input-route-ok,os_dev_access/os-time-sample-ok,os_dev_access/os-time-merge-lo,"
+       "os_dev_access/os-time-merge-hi,os_dev_access/os-time-lo-at,os_dev_access/os-time-hi-at,"
+       "os_dev_access/os-time-cert-ok,os_dev_access/os-rng-rct-next,os_dev_access/os-rng-apt-next,"
+       "os_dev_access/os-rng-release-ok,os_dev_access/os-wdt-client-alive,os_dev_access/os-wdt-pet-ok,"
+       "os_dev_access/os-power-admit-ok,os_dev_access/os-power-commit-ok,os_dev_access/os-flash-op-ok,"
+       "os_dev_access/os-flash-outcome,os_dev_access/os-ej-blank-cert,os_dev_access/os-ej-cert-next,"
+       "os_dev_access/os-otp-advance-ok,os_dev_access/os-sensor-on-ok,os_dev_access/os-consent-ok"))
 
 ;; alien-lean roots of OsAccessExtracted: the 17 pure Proven Access decision roots in lib/os_access.aln.
 (def rv-os-access-roots ()
@@ -8437,6 +8456,61 @@
           "v1_system_launch_witness" "v1_untrusted_without_policy_denied" "v1_keystore_device_seal_witness"
           "v1_keystore_reset_requires_kernel")))
 
+;; Required HW-HAL safety theorem stems checked in OsDevAccessSafety.lean (and, prefixed Obl_, in
+;; OsDevAccessObligations.lean): the 27 universal statements H1..H27 of the HW-HAL design Section 4.5.
+(def rv-alienhal-safety-stems ()
+  (list "H1_dev_lifecycle_deny" "H2_chain_alive_exact" "H3_mmio_map_confinement" "H4_irq_remap_required"
+        "H5_dma_frame_confinement" "H6_dma_provenance" "H7_dev_derive_monotonic" "H8_blk_range_confinement"
+        "H9_input_trusted_path" "H10_time_no_downgrade" "H11_time_merge_sound" "H12_time_widen_sound"
+        "H13_cert_conservative" "H14_rct_exact" "H15_apt_exact" "H16_rng_release_gate" "H17_wdt_alive_exact"
+        "H18_wdt_no_zombie_pet" "H19_power_admit" "H20_power_commit" "H21_flash_discipline"
+        "H22_outcome_classification" "H23_blank_cert_conservative" "H24_journal_step" "H25_otp_monotone"
+        "H26_sensor_indicator" "H27_consent_bound"))
+
+;; Required qualified theorem names for OsDevAccessObligations.lean: the 27 statement-type obligations and
+;; the 116 Appendix C.7 witnesses, so deleting or renaming a witness fails closed.
+(def rv-alienhal-obligations-required ()
+  (append (rv-prefix-names "OsDevAccessObligations.Obl_" (rv-alienhal-safety-stems))
+          (rv-prefix-names "OsDevAccessObligations.Obl_W_" (rv-alienhal-witness-stems))))
+
+;; The 116 witness theorem stems of OsDevAccessObligations.lean (one per Appendix C.7 tuple).
+(def rv-alienhal-witness-stems ()
+  (list
+       "chain_pos" "chain_" "life_pos" "life_q" "mmio_pos" "mmio_msix" "mmio_lease" "mmio_winend" "mmio_winend_pos"
+       "irq_pos" "irq_noir" "dma_pos" "dma_hwm2" "dma_kind1" "dma_kind2_pos" "der_pos" "der_reset" "der_oneshot"
+       "der_class" "der_lease" "der_trusted_pos" "der_irq_untrusted_pos" "der_irq_untrusted_noir" "blk_pos"
+       "blk_over" "in_pos" "in_app" "in_sak_pos" "in_sak_unauth" "in_unauth" "in_boot_kbd" "in_desk_nofocus"
+       "in_nodesk_pos" "in_nodesk_nofocus" "in_nodesk_sak_nofocus" "in_boot_sak" "in_boot_ptr" "time_pos" "time_noq"
+       "time_q0_pos" "time_q0_bad" "lo_at" "hi_at" "lo_at_floor" "lo_at_max" "hi_at_max" "mlo_up" "mlo_eq" "mlo_down"
+       "mhi_eq" "mhi_down" "cert_pos" "cert_q1" "rct_pos" "rct_fail" "rct_reset" "apt_pos" "apt_fail_last" "apt_done"
+       "rel_pos" "rel_gen" "alive_pos" "alive_late" "pet_pos" "pet_trial" "pet_trial_stall" "admit_pos"
+       "admit_nobind" "commit_pos" "commit_nofs" "commit_force" "flash_pos" "flash_uncert" "flash_xpage"
+       "flash_inval" "flash_inval_cert" "flash_erase_pos" "flash_erase_ro" "flash_read_pos" "out_not_issued"
+       "out_untrusted" "out_ok" "out_ecc" "out_invalid" "blank_pos" "blank_below" "blank_open0" "rep_prog" "rep_back"
+       "rep_intent" "rep_intent_args" "rep_intent_range" "rep_done" "rep_done_orphan" "rep_intent_bad" "rep_bad"
+       "rep_bad_pending" "rep_units_max" "otp_pos" "otp_back" "otp_neg_cur" "sen_pos" "sen_dark" "sen_led0_pos"
+       "sen_led0_noui" "sen_led2_pos" "sen_expired" "sen_epoch" "sen_sess" "con_pos" "con_expired" "con_locked"
+       "con_consumer" "con_epoch" "con_minter" "con_nobind"))
+
+;; Required qualified theorem names for AlienOsDevCert.lean (the certified properties of Section 4.6).
+(def rv-alienhal-cert-required ()
+  (rv-prefix-names "AlienOsDevCert."
+    (list "manifest_untrusted_drivers_flagged" "manifest_no_admin_to_untrusted" "manifest_driver_role_exclusive"
+          "manifest_files_zero_device_grants" "manifest_alienpic_zero_device_grants"
+          "manifest_browser_zero_device_grants" "manifest_dynamic_template_untrusted_coarse"
+          "manifest_power_router_oneshot" "manifest_writable_store_media_pinned"
+          "manifest_dma_requires_reset_qualification" "manifest_aosh1_digests_pinned")))
+
+;; Strict per-module local-only import allowlist for HW-HAL proof files (rejects Std, crypto, etc.).
+(def rv-alienhal-allowed-imports (label)
+  (cond
+    ((equal label "OsDevAccessExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsDevAccessSafety.lean") (list "Init" "AlienPrelude" "OsDevAccessExtracted"))
+    ((equal label "OsDevAccessObligations.lean")
+     (list "Init" "AlienPrelude" "OsDevAccessExtracted" "OsDevAccessSafety"))
+    ((equal label "AlienOsDevCert.lean") (list "Init" "AlienPrelude" "OsDevAccessExtracted" "OsDevAccessSafety"))
+    (t nil)))
+
 ;; Strict per-module local-only import allowlist for AlienFS and AlienOS boot proof files (rejects Std, crypto, etc.).
 (def rv-alienfs-allowed-imports (label)
   (cond
@@ -8451,9 +8525,12 @@
     ((equal label "AlienOsBootCert.lean") (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
     (t nil)))
 
-;; The proof family named in an import-allowlist rejection (AlienOS boot modules or AlienFS modules).
+;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL or AlienFS modules).
 (def rv-os-proof-family (label)
-  (if (or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot" "AlienFS"))
+  (cond
+    ((or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot")
+    ((or (s/starts-with label "OsDev") (s/starts-with label "AlienOsDev")) "HW-HAL")
+    (t "AlienFS")))
 
 ;; First import in names not in allowed, or nil.
 (def rv-first-disallowed-import (names allowed)
@@ -8462,9 +8539,10 @@
     ((null (member (car names) allowed)) (car names))
     (t (rv-first-disallowed-import (cdr names) allowed))))
 
-;; Enforce strict per-module import allowlist on the parsed import list of AlienFS modules.
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS and HW-HAL modules.
 (def rv-check-module-imports (raw label)
-  (let ((allowed (rv-alienfs-allowed-imports label)))
+  (let* ((fs (rv-alienfs-allowed-imports label))
+         (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
     (if (null allowed)
       (cons 'ok nil)
       (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
@@ -8491,6 +8569,9 @@
      (rv-prefix-names "OsBootAccessObligations.Obl_"
                       (append (rv-alienboot-safety-stems) (rv-alienboot-branch-stems) (rv-alienboot-witness-stems))))
     ((equal label "AlienOsBootCert.lean") (rv-alienboot-cert-required))
+    ((equal label "OsDevAccessSafety.lean") (rv-prefix-names "OsDevAccessSafety." (rv-alienhal-safety-stems)))
+    ((equal label "OsDevAccessObligations.lean") (rv-alienhal-obligations-required))
+    ((equal label "AlienOsDevCert.lean") (rv-alienhal-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8589,9 +8670,10 @@
     (cond
       ((not (eq (car r) 'ok)) r)
       ((not (equal (cdr r) raw))
-       (let ((cmd (if (s/starts-with (at entry 2) "bench/verify/os/")
-                    "./bench/verify/run_verify.aln --alienfs-extract"
-                    "make crypto-extract")))
+       (let ((cmd (cond
+                    ((s/starts-with (at entry 2) "bench/verify/os/OsDev") "./bench/verify/run_verify.aln --alienhal-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
+                    (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
                          (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
       (t (cons 'ok nil)))))
@@ -8891,6 +8973,7 @@
        (rv-run-crypto-extraction-check root (get opts "check-crypto-extraction")))
       ((get opts "crypto-extract") (rv-run-extract-prefix root (rv-crypto-modules) ""))
       ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
+      ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
       (t 1))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
@@ -8908,6 +8991,7 @@
                         (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
                              "(OsAccessExtracted.lean from lib/os_access.aln, OsBootAccessExtracted.lean from "
                              "lib/os_boot_access.aln)"))
+                  (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
@@ -8958,11 +9042,17 @@
            ((and (get opts "alienfs-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienhal-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "alienhal-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
-                (get opts "crypto-extract") (get opts "alienfs-extract") (not (null acr-file)))
+                (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract") (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
