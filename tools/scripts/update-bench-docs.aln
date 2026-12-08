@@ -44,14 +44,19 @@
 ;; ===========================================================================
 
 ;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text, failing closed on
-;; missing, duplicate, misordered, or nested markers and on a generated body that itself contains a BENCH marker.
-(def- replace-marker-block (text name body path-str)
+;; missing (unless optional-p is t and both START and END are absent), duplicate, misordered, or nested markers.
+(def- replace-marker-block (text name body path-str optional-p)
   (let* ((start-tag (cat "<!-- BENCH:" name ":START -->"))
          (end-tag (cat "<!-- BENCH:" name ":END -->"))
-         (st-pos (string-find text start-tag 0)))
+         (st-pos (string-find text start-tag 0))
+         (any-end (string-find text end-tag 0)))
     (cond
+      ((and optional-p (fx< st-pos 0) (fx< any-end 0))
+       (cons 'ok text))
       ((fx>= (string-find body "<!-- BENCH:" 0) 0)
        (cons 'err (cat path-str ": generated " name " block contains a BENCH marker comment")))
+      ((and (fx< st-pos 0) (fx>= any-end 0))
+       (cons 'err (cat path-str ": stray " end-tag " without " start-tag)))
       ((fx< st-pos 0)
        (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
       (t
@@ -62,7 +67,7 @@
             (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
            ((fx>= (string-find text start-tag after-start) 0)
             (cons 'err (cat path-str ": duplicate marker block " start-tag)))
-           ((fx< (string-find text end-tag 0) st-pos)
+           ((fx< any-end st-pos)
             (cons 'err (cat path-str ": stray " end-tag " before " start-tag)))
            ((fx>= (string-find text end-tag (fx+ en-pos (len end-tag))) 0)
             (cons 'err (cat path-str ": duplicate marker block " end-tag)))
@@ -74,12 +79,14 @@
                    start-tag "\n" body "\n" end-tag
                    (sub text (fx+ en-pos (len end-tag)) (len text)))))))))))
 
-;; Applies a sequence of marker block replacements to Markdown text, stopping on first error.
+;; Applies a sequence of marker block specs (string for required, (name . t) for optional) to Markdown text.
 (def- apply-marker-blocks (text bnames blocks path-str)
   (if (null bnames)
     (cons 'ok text)
-    (let* ((bn (car bnames))
-           (r (replace-marker-block text bn (get blocks bn) path-str)))
+    (let* ((spec (car bnames))
+           (opt (pairp spec))
+           (bn (if opt (car spec) spec))
+           (r (replace-marker-block text bn (get blocks bn) path-str opt)))
       (if (not (eq (car r) 'ok))
         r
         (apply-marker-blocks (cdr r) (cdr bnames) blocks path-str)))))
@@ -569,8 +576,9 @@
                     (let* ((md-targets
                              (list
                                (cons (sh/path-join root "README.md")
-                                     (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
-                                           "HIGHLIGHTS_CONC"
+                                     (list (cons "HIGHLIGHTS_SPEED" t)
+                                           (cons "HIGHLIGHTS_TOKENS" t)
+                                           (cons "HIGHLIGHTS_CONC" t)
                                            "HEADLINE_TABLE"))
                                (cons (sh/path-join root "docs/benchmarks.md")
                                      (list "STEADY_SUMMARY" "STEADY_TABLE"
