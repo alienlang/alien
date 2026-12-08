@@ -7,9 +7,14 @@
 ;; trusting a pure callback) lose its parameter types through an exact type pattern binder in `match` or `if-match`
 ;; (`fn`, a bare container, `(or fn str)`, `(record (:f any))`, a struct read as `vec`, a nested pattern), through the
 ;; `#(ok val)` vector of `xa-try`, or through `catch-return` / `return-val`; and `spawn` checks a refined parameter of
-;; the spawned function in every mode, against `any`, a bare list, a pair chain or a raw `i64`. Each case compiles one
-;; program with ./build/alien and must fail with the diagnostic named beside it (lib/rational's RatLimits included,
-;; which forged 10^12 before); the accepted cases must build and print their value.
+;; the spawned function in every mode, against `any`, a bare list, a pair chain or a raw `i64`. A fold result joined with
+;; an unknown or disagreeing side keeps the obligation (a predicate narrows its two-sided union member by member), a
+;; predicate on a newtype reads its erased base and keeps the newtype (never its bare kind, nor bottom while a base
+;; value can pass), and a predicate-refined type parameter whose instance owes an obligation is neither called nor read
+;; as `any` (`vec-sub` and the other vector builtins, `get`, the `-or` readers, `pvec-ref`, `force`, `assoc`, `member`,
+;; `map-keys`, `pmap`, an `apply` spread). Each case compiles one program with ./build/alien (with `--strict-types` for
+;; the `st_` cases, which passed it before) and must fail with the diagnostic named beside it (lib/rational's RatLimits
+;; included, which forged 10^12 before); the accepted cases must build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
 (def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
@@ -18,6 +23,18 @@
          (_w (write-file fp src))
          (r (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache" "--lib-dir" "lib"
                         "--file" fp "--bin" bp) ""))
+         (comb (cat (cadr r) (nth 2 r)))
+         (_u1 (xa-try (lambda () (sys-unlink fp))))
+         (_u2 (xa-try (lambda () (sys-unlink bp)))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find comb want 0) 0))))
+
+;; `tf-expect` compiling with `--strict-types`.
+(def- tf-expect-st ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
+  (let* ((fp (cat dir (cat "/" (cat tag ".aln"))))
+         (bp (cat dir (cat "/" (cat tag ".bin"))))
+         (_w (write-file fp src))
+         (r (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache" "--lib-dir" "lib"
+                        "--strict-types" "--file" fp "--bin" bp) ""))
          (comb (cat (cadr r) (nth 2 r)))
          (_u1 (xa-try (lambda () (sys-unlink fp))))
          (_u2 (xa-try (lambda () (sys-unlink bp)))))
@@ -215,6 +232,236 @@
           "(def main () (!actors) (let* ((args (list (self) 3 \"ab\")) (_ (spawn w args))) (recv)))\n")
         "5"))))
 
+;; The `(tag source want)` cases of a fold whose result joins a function taking `Port` (or trusting a pure callback)
+;; with an unknown or disagreeing side: `map-fold` and `pfold` widened it to `any`, or made a two-sided union that
+;; `functionp`, `vecp`, `pairp`, `mapp`, `pvecp`, `futurep` or a struct predicate narrowed to the bare kind; an `if`
+;; join with `any` kept a function returning a `Port` from the unknown side.
+(def- tf-fold-cases ((m18 str)) -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (g (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n" "(def- imp ((n i64)) -> i64 (!io) (print n) n)\n"))
+        (bad "argument to funcall expected port, got i64"))
+    (list
+      (list "fold_mf_fn"
+        (cat p "(def main () -> i64 (let ((f (map-fold (lambda (acc k v) use) 0 (map \"a\" 1)))) (if (functionp f) (funcall f -5) 0)))\n") bad)
+      (list "fold_mf_vec"
+        (cat p "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (vec use)) 0 (map \"a\" 1)))) (if (vecp v) (funcall (vec-ref v 0) -5) 0)))\n")
+        bad)
+      (list "fold_mf_struct"
+        (cat p (cat "(struct H (f (fn (Port) i64)))\n"
+                 "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (make-h use)) 0 (map \"a\" 1)))) (if (vecp v) (funcall (vec-ref v 1) -5) 0)))\n"))
+        bad)
+      (list "fold_mf_list"
+        (cat p "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (list use)) 0 (map \"a\" 1)))) (if (pairp v) (funcall (car v) -5) 0)))\n")
+        bad)
+      (list "fold_mf_map"
+        (cat p "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (map \"k\" use)) 0 (map \"a\" 1)))) (if (mapp v) (funcall (get v \"k\") -5) 0)))\n")
+        bad)
+      (list "fold_mf_pvec"
+        (cat p "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (pvec-push (pvec-empty) use)) 0 (map \"a\" 1)))) (if (pvecp v) (funcall (pvec-ref v 0) -5) 0)))\n")
+        bad)
+      (list "fold_mf_future"
+        (cat p "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (future use)) 0 (map \"a\" 1)))) (if (futurep v) (funcall (force v) -5) 0)))\n")
+        bad)
+      (list "fold_mf_any_init"
+        (cat p "(def- forge ((init any)) -> i64 (let ((f (map-fold (lambda (acc k v) use) init (map \"a\" 1)))) (funcall f -5)))\n")
+        "Type error in forge: argument to funcall expected port, got i64")
+      (list "fold_mf_pure_cb"
+        (cat g "(def main () -> i64 (!io !dyn) (let ((f (map-fold (lambda (acc k v) g) 0 (map \"a\" 1)))) (if (functionp f) (funcall f imp) 0)))\n")
+        "function effect !io exceeds expected ()")
+      (list "fold_pf_fn"
+        (cat p "(def main () -> i64 (!actors) (let ((f (pfold (lambda ((n i64)) -> (fn (Port) i64) use) (lambda (a b) b) 0 (list 1)))) (if (functionp f) (funcall f -5) 0)))\n")
+        bad)
+      (list "fold_pf_any_init"
+        (cat p "(def- forge ((init any)) -> i64 (!actors) (let ((f (pfold (lambda ((n i64)) -> (fn (Port) i64) use) (lambda (a b) b) init (list 1)))) (funcall f -5)))\n")
+        "Type error in forge: argument to funcall expected port, got i64")
+      (list "fold_struct_pred"
+        (cat p (cat "(struct H2 (f fn) (g i64))\n"
+                 "(def main () -> i64 (let ((r (map-fold (lambda (acc k v) (vec (quote __struct_h2) use 1)) 0 (map \"a\" 1)))) (if (h2-p r) (funcall (h2-f r) -5) 0)))\n"))
+        "argument to h2-f expected struct:h2")
+      (list "if_any_fn_ret"
+        (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n(def- use2 ((p Port)) -> Port p)\n"
+          "(def- forge ((x any) (c bool)) -> i64 (!dyn) (let ((g (if c x use2))) (port-val (funcall g (make-port 5)))))\n")
+        m18))))
+
+;; The `(tag source want)` cases of a predicate on a newtype: `fixnump`, `integerp` or `f64p` on a newtype over that base
+;; narrowed it to bottom (or the mono checker took the branch for dead), forging a `Port` or another newtype from it,
+;; and `functionp` or `pairp` on a newtype over a function or list narrowed it to the bare kind.
+(def- tf-nt-pred-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (fake "(newtype Fake i64)\n")
+        (uo "(newtype UserId i64)\n(newtype OrderId i64)\n(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n")
+        (bad "argument to use expected port, got fake"))
+    (list
+      (list "nt_fixnump" (cat p (cat fake "(def main () -> i64 (let ((x (make-fake -5))) (if (fixnump x) (use x) 0)))\n")) bad)
+      (list "nt_integerp" (cat p (cat fake "(def main () -> i64 (let ((x (make-fake -5))) (if (integerp x) (use x) 0)))\n")) bad)
+      (list "nt_opt" (cat p (cat fake "(def- f ((x (? Fake))) -> i64 (if (fixnump x) (use x) 0))\n")) "Type error in f: argument to use expected port, got fake")
+      (list "nt_userid_orderid" (cat uo "(def main () -> i64 (let ((u (make-userid 42))) (if (fixnump u) (take-order u) 0)))\n")
+        "argument to take-order expected orderid, got userid")
+      (list "nt_userid_param" (cat uo "(def- f ((u UserId)) -> i64 (if (integerp u) (take-order u) 0))\n")
+        "Type error in f: argument to take-order expected orderid, got userid")
+      (list "nt_userid_plus" "(newtype UserId i64)\n(def main () -> i64 (let ((u (make-userid 42))) (if (fixnump u) (+ u 1) 0)))\n"
+        "argument to + expected numeric, got userid")
+      (list "nt_meters_seconds"
+        "(newtype Meters f64)\n(newtype Seconds f64)\n(def- take-s ((s Seconds)) -> f64 (seconds-val s))\n(def main () -> f64 (let ((m (make-meters 3.5))) (if (f64p m) (take-s m) 0.0)))\n"
+        "argument to take-s expected seconds, got meters")
+      (list "nt_usefn" (cat p "(newtype UseFn (fn (Port) i64))\n(def main () -> i64 (let ((f (make-usefn use))) (if (functionp f) (funcall f -5) 0)))\n")
+        "cannot call non-function funcall of type usefn")
+      (list "nt_wrap" (cat p "(newtype (Wrap a) a)\n(def main () -> i64 (let ((f (make-wrap use))) (if (functionp f) (funcall f -5) 0)))\n")
+        "cannot call non-function funcall of type (wrap (fn (port) i64))")
+      (list "nt_uselist" (cat p "(newtype UseList (list (fn (Port) i64)))\n(def main () -> i64 (let ((xs (make-uselist (list use)))) (if (pairp xs) (funcall (car xs) -5) 0)))\n")
+        "car cannot take newtype uselist")
+      (list "nt_usepvec" (cat p "(newtype UsePvec (pvec (fn (Port) i64)))\n(def main () -> i64 (let ((v (make-usepvec (pvec-push (pvec-empty) use)))) (if (pvecp v) (funcall (pvec-ref v 0) -5) 0)))\n")
+        "argument to pvec-ref expected (pvec ?), got usepvec")
+      (list "nt_pure_cb"
+        (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n(def- imp ((n i64)) -> i64 (!io) (print n) n)\n"
+          "(newtype UseG (fn ((fn (i64) i64 !pure)) i64))\n(def main () -> i64 (!io !dyn) (let ((f (make-useg g))) (if (functionp f) (funcall f imp) 0)))\n")
+        "cannot call non-function funcall of type useg"))))
+
+;; The `(tag source want)` cases of a predicate-refined type parameter `("tp" a kind)` of a generic instantiated with a
+;; type owing an obligation: `vec-sub` (and the other vector builtins) erased it to a bare `vec`, calling it or reading
+;; an element through `get`, a `-or` reader, `pvec-ref`, `force`, `assoc`, `member`, `map-keys`, `pmap` or an `apply`
+;; spread skipped the check `vec-ref` makes, and a bare `vec` / `fn` / `(vec any)` / `(? fn)` slot took it whole.
+(def- tf-tp-cases ((m18 str)) -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (hd "(def (sneak a) ((x a)) -> i64 ")
+        (el " cannot type an element of a, which holds a value owing an effect obligation")
+        (cl " cannot call functionp-refined type parameter of type a, whose instance owes an effect obligation"))
+    (list
+      (list "tp_vec_sub" (cat p (cat hd "(if (vecp x) (funcall (vec-ref (vec-sub x 0 1) 0) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n")) (cat "vec-sub" el))
+      (list "tp_vec_take" (cat p (cat hd "(if (vecp x) (funcall (vec-ref (vec-take x 1) 0) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n")) (cat "vec-take" el))
+      (list "tp_vec_tail" (cat p (cat hd "(if (vecp x) (funcall (vec-ref (vec-tail x) 0) -5) 0))\n(def main () -> i64 (sneak (vec use use)))\n")) (cat "vec-tail" el))
+      (list "tp_vec_push" (cat p (cat hd "(if (vecp x) (funcall (vec-ref (vec-push x 1) 0) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n")) (cat "vec-push" el))
+      (list "tp_vec_append" (cat p (cat hd "(if (vecp x) (funcall (vec-ref (vec-append x x) 0) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n")) (cat "vec-append" el))
+      (list "tp_funcall" (cat p (cat hd "(if (functionp x) (funcall x -5) 0))\n(def main () -> i64 (sneak use))\n")) (cat "funcall" cl))
+      (list "tp_funcall_thunk"
+        (cat p (cat "(def- mk () -> (fn (Port) i64) use)\n" (cat hd "(if (functionp x) (funcall (funcall x) -5) 0))\n(def main () -> i64 (sneak mk))\n")))
+        (cat "funcall" cl))
+      (list "tp_apply" (cat p (cat hd "(if (functionp x) (apply x (list -5)) 0))\n(def main () -> i64 (sneak use))\n")) (cat "apply" cl))
+      (list "tp_spawn"
+        (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n(def- worker ((parent pid) (p Port)) -> nil (!actors) (send parent (port-val p)))\n"
+          "(def (sneak a) ((x a)) -> i64 (!actors !dyn) (if (functionp x) (let* ((_ (spawn x (list (self) -5)))) (recv)) 0))\n(def main () (!actors !dyn) (sneak worker))\n")
+        (cat "spawn" cl))
+      (list "tp_apply_arg"
+        (cat p (cat "(def- evil ((f any)) -> i64 (funcall f -5))\n" (cat hd "(if (functionp x) (apply x (list use)) 0))\n(def main () (sneak evil))\n")))
+        m18)
+      (list "tp_get" (cat p (cat hd "(if (mapp x) (funcall (get x \"a\") -5) 0))\n(def main () -> i64 (sneak (map \"a\" use)))\n")) (cat "get" el))
+      (list "tp_get_or" (cat p (cat hd "(if (mapp x) (funcall (get-or x \"a\" nil) -5) 0))\n(def main () -> i64 (sneak (map \"a\" use)))\n")) (cat "get-or" el))
+      (list "tp_map_get_or" (cat p (cat hd "(if (mapp x) (funcall (map-get-or x \"a\" nil) -5) 0))\n(def main () -> i64 (sneak (map \"a\" use)))\n")) (cat "map-get-or" el))
+      (list "tp_map_keys" (cat p (cat hd "(if (mapp x) (funcall (car (map-keys x)) -5) 0))\n(def main () -> i64 (sneak (map use 1)))\n"))
+        "argument to map-keys expected (map ? ?), got a")
+      (list "tp_pvec_ref" (cat p (cat hd "(if (pvecp x) (funcall (pvec-ref x 0) -5) 0))\n(def main () -> i64 (sneak (pvec-push (pvec-empty) use)))\n"))
+        "argument to pvec-ref expected (pvec ?), got a")
+      (list "tp_pvec_get_or" (cat p (cat hd "(if (pvecp x) (funcall (pvec-get-or x 0 nil) -5) 0))\n(def main () -> i64 (sneak (pvec-push (pvec-empty) use)))\n"))
+        "argument to pvec-get-or expected (pvec ?), got a")
+      (list "tp_vec_get_or" (cat p (cat hd "(if (vecp x) (funcall (vec-get-or x 0 nil) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n"))
+        "argument to vec-get-or expected (vec ?), got a")
+      (list "tp_list_head_or" (cat p (cat hd "(if (pairp x) (funcall (list-head-or x nil) -5) 0))\n(def main () -> i64 (sneak (list use)))\n"))
+        "argument to list-head-or expected (list ?), got a")
+      (list "tp_force" (cat p (cat hd "(if (futurep x) (funcall (force x) -5) 0))\n(def main () -> i64 (sneak (future use)))\n")) (cat "force" el))
+      (list "tp_assoc" (cat p (cat hd "(if (pairp x) (funcall (cdr (assoc 1 x)) -5) 0))\n(def main () -> i64 (sneak (list (cons 1 use))))\n")) (cat "assoc" el))
+      (list "tp_member" (cat p (cat hd "(if (pairp x) (funcall (car (cdr (member 1 x))) -5) 0))\n(def main () -> i64 (sneak (list 1 use)))\n")) (cat "member" el))
+      (list "tp_pmap"
+        (cat p "(def (sneak a) ((x a)) -> i64 (!actors) (if (pairp x) (car (pmap (lambda (g) (funcall g -5)) x)) 0))\n(def main () -> i64 (!actors) (sneak (list use)))\n")
+        (cat "pmap" el))
+      (list "tp_apply_spread" (cat p (cat hd "(if (pairp x) (funcall (car (apply list x)) -5) 0))\n(def main () -> i64 (sneak (list use)))\n")) (cat "apply" el))
+      (list "tp_bare_vec"
+        (cat p (cat "(def- sink ((v vec)) -> i64 (funcall (vec-ref v 0) -5))\n" (cat hd "(if (vecp x) (sink x) 0))\n(def main () -> i64 (sneak (vec use)))\n")))
+        "argument to sink expected vec, got a")
+      (list "tp_vec_any"
+        (cat p (cat "(def- sink ((v (vec any))) -> i64 (funcall (vec-ref v 0) -5))\n" (cat hd "(if (vecp x) (sink x) 0))\n(def main () -> i64 (sneak (vec use)))\n")))
+        "argument to sink expected (vec any), got a")
+      (list "tp_bare_fn"
+        (cat p (cat "(def- sink ((f fn)) -> i64 (funcall f -5))\n" (cat hd "(if (functionp x) (sink x) 0))\n(def main () -> i64 (sneak use))\n")))
+        "argument to sink expected fn, got a")
+      (list "tp_opt_fn"
+        (cat p (cat "(def- sink ((f (? fn))) -> i64 (if (null f) 0 (funcall f -5)))\n" (cat hd "(if (functionp x) (sink x) 0))\n(def main () -> i64 (sneak use))\n")))
+        "argument to sink expected (? fn), got a")
+      (list "tp_ret_vec" (cat p "(def (sneak a) ((x a)) -> vec (if (vecp x) x (vec)))\n(def main () -> i64 (funcall (vec-ref (sneak (vec use)) 0) -5))\n")
+        "return expected vec, got a")
+      (list "tp_let_vec" (cat p (cat hd "(if (vecp x) (let (((v vec) x)) (funcall (vec-ref v 0) -5)) 0))\n(def main () -> i64 (sneak (vec use)))\n"))
+        "let binding expected vec, got a")
+      (list "tp_generic_pass"
+        (cat p (cat "(def (inner b) ((y b)) -> i64 (if (functionp y) (funcall y -5) 0))\n" (cat hd "(if (functionp x) (inner x) 0))\n(def main () -> i64 (sneak use))\n")))
+        "funcall cannot call functionp-refined type parameter of type b"))))
+
+;; The `--strict-types` compiles of the fold, newtype and type-parameter forgeries that passed it before (`tf-expect-st`).
+(def- tf-strict-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (bad "argument to funcall expected port, got i64"))
+    (list
+      (list "st_fold_mf_fn"
+        (cat p "(def main () -> i64 (let ((f (map-fold (lambda (acc k v) use) 0 (map \"a\" 1)))) (if (functionp f) (funcall f -5) 0)))\n") bad)
+      (list "st_fold_mf_vec"
+        (cat p "(def main () -> i64 (let ((v (map-fold (lambda (acc k v) (vec use)) 0 (map \"a\" 1)))) (if (vecp v) (funcall (vec-ref v 0) -5) 0)))\n")
+        bad)
+      (list "st_fold_pf_fn"
+        (cat p "(def main () -> i64 (!actors) (let ((f (pfold (lambda ((n i64)) -> (fn (Port) i64) use) (lambda (a b) b) 0 (list 1)))) (if (functionp f) (funcall f -5) 0)))\n")
+        bad)
+      (list "st_nt_fixnump"
+        (cat p "(newtype Fake i64)\n(def main () -> i64 (let ((x (make-fake -5))) (if (fixnump x) (use x) 0)))\n")
+        "argument to use expected port, got fake")
+      (list "st_nt_userid_orderid"
+        "(newtype UserId i64)\n(newtype OrderId i64)\n(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n(def main () -> i64 (let ((u (make-userid 42))) (if (fixnump u) (take-order u) 0)))\n"
+        "argument to take-order expected orderid, got userid")
+      (list "st_nt_usefn"
+        (cat p "(newtype UseFn (fn (Port) i64))\n(def main () -> i64 (let ((f (make-usefn use))) (if (functionp f) (funcall f -5) 0)))\n")
+        "cannot call non-function funcall of type usefn")
+      (list "st_tp_vec_sub"
+        (cat p "(def (sneak a) ((x a)) -> i64 (if (vecp x) (funcall (vec-ref (vec-sub x 0 1) 0) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n")
+        "cannot call non-function funcall of type <a#vx#e>"))))
+
+;; The lib/rational RatLimits forgeries of the fold, newtype and type-parameter channels.
+(def- tf-rat-r127-cases () -> (list (list str))
+  (let ((q (cat "(import rational :as q)\n" "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n")))
+    (list
+      (list "rat_fold_mf"
+        (cat q "(def main () -> i64 (let ((f (map-fold (lambda (acc k v) use) 0 (map \"a\" 1)))) (if (functionp f) (funcall f 1000000000000) 0)))\n")
+        "argument to funcall expected rational/ratlimits, got i64")
+      (list "rat_nt_fixnump"
+        (cat q "(newtype Fake i64)\n(def main () -> i64 (let ((x (make-fake 1000000000000))) (if (fixnump x) (use x) 0)))\n")
+        "argument to use expected rational/ratlimits, got fake")
+      (list "rat_tp_vec_sub"
+        (cat q "(def (sneak a) ((x a)) -> i64 (if (vecp x) (funcall (vec-ref (vec-sub x 0 1) 0) 1000000000000) 0))\n(def main () -> i64 (sneak (vec use)))\n")
+        "vec-sub cannot type an element of a")
+      (list "rat_tp_funcall"
+        (cat q "(def (sneak a) ((x a)) -> i64 (if (functionp x) (funcall x 1000000000000) 0))\n(def main () -> i64 (sneak use))\n")
+        "funcall cannot call functionp-refined type parameter of type a"))))
+
+;; The `(tag source printed)` programs these seals keep accepting: a fold's function result narrowed by `functionp` to
+;; its precise type, a fold with an unknown initial value, a newtype over a function unwrapped after `functionp`, a
+;; nullable newtype tested with `integerp`, `vec-sub` and `funcall` on refined type parameters whose instance owes
+;; nothing, and an `if` join with `any` keeping a function taking a `Port`.
+(def- tf-ok-r127-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n")))
+    (list
+      (list "ok_fold_fn" (cat p "(def main () -> i64 (let ((f (map-fold (lambda (acc k v) use) 0 (map \"a\" 1)))) (if (functionp f) (funcall f (make-port 7)) 0)))\n") "7")
+      (list "ok_fold_any_init"
+        (cat p "(def- forge ((init any)) -> i64 (let ((f (map-fold (lambda (acc k v) use) init (map \"a\" 1)))) (funcall f (make-port 9))))\n(def main () -> i64 (forge 0))\n")
+        "9")
+      (list "ok_nt_usefn"
+        (cat p "(newtype UseFn (fn (Port) i64))\n(def main () -> i64 (let ((f (make-usefn use))) (if (functionp f) (funcall (usefn-val f) (make-port 3)) 0)))\n")
+        "3")
+      (list "ok_nt_opt"
+        "(newtype UserId i64)\n(def- f ((x (? UserId))) -> i64 (if (integerp x) (userid-val x) -1))\n(def main () -> i64 (+ (f (make-userid 5)) (f nil)))\n"
+        "4")
+      (list "ok_tp_vec_sub" "(def (f a) ((x a)) -> i64 (if (vecp x) (vec-len (vec-sub x 0 1)) 0))\n(def main () -> i64 (f (vec 1 2)))\n" "1")
+      (list "ok_tp_funcall" "(def (app a) ((x a)) -> i64 (if (functionp x) (funcall x 5) 0))\n(def main () -> i64 (app (lambda ((n i64)) -> i64 (+ n 1))))\n" "6")
+      (list "ok_tp_bare_vec" "(def- sink ((v vec)) -> i64 (vec-len v))\n(def (f a) ((x a)) -> i64 (if (vecp x) (sink x) 0))\n(def main () -> i64 (f (vec 1 2 3)))\n" "3")
+      (list "ok_tp_bare_fn"
+        "(def- sink ((g fn)) -> i64 (funcall g 5))\n(def (f a) ((x a)) -> i64 (if (functionp x) (sink x) 0))\n(def main () -> i64 (f (lambda ((n i64)) -> i64 (+ n 1))))\n"
+        "6")
+      (list "ok_if_any_join"
+        (cat p "(def- pick ((x any) (c bool)) -> i64 (let ((g (if c x use))) (funcall g (make-port 4))))\n(def main () -> i64 (pick nil nil))\n")
+        "4"))))
+
+;; Runs every case of `cs` with `--strict-types`, prepending one boolean per case onto `acc` (results in reverse case
+;; order).
+(def- tf-run-all-st ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
+  (if (null cs)
+    acc
+    (let ((c (car cs)))
+      (tf-run-all-st dir (cdr cs) (cons (tf-expect-st dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
+
 ;; Runs every accepted case of `cs`, prepending one boolean per case onto `acc` (results in reverse case order).
 (def- tf-accept-all ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
   (if (null cs)
@@ -229,7 +476,8 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases, then the accepted ones; every element of the result is t.
+;; Runs the Port and RatLimits cases, then the accepted ones, then the R127 cases (default, `--strict-types`, accepted);
+;; every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
@@ -237,6 +485,10 @@
          (cs (append (append (tf-port-cases m18) (tf-rat-cases))
                (append (append (tf-match-cases m18) (tf-escape-cases m18)) (append (tf-spawn-cases m18) (tf-rat-channel-cases)))))
          (rej (tf-run-all dir cs nil))
-         (res (reverse (tf-accept-all dir (tf-ok-cases) rej)))
+         (acc (tf-accept-all dir (tf-ok-cases) rej))
+         (cs2 (append (append (tf-fold-cases m18) (tf-nt-pred-cases)) (append (tf-tp-cases m18) (tf-rat-r127-cases))))
+         (rej2 (tf-run-all dir cs2 acc))
+         (st2 (tf-run-all-st dir (tf-strict-cases) rej2))
+         (res (reverse (tf-accept-all dir (tf-ok-r127-cases) st2)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))
