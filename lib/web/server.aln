@@ -602,10 +602,11 @@
           ((wt/RespAssetId _) (check-resp-hdrs hs nil nil 0 0))
           (_ (check-resp-hdrs hs t nil 0 0))))))
 
-  ;; check-response plus the HEAD-only rule of RespHeadLen: a declared HEAD length on any other method would frame a
-  ;; Content-Length with no body bytes and desynchronize the connection, so it fails closed.
+  ;; check-response plus body-variant framing rules: RespAssetId requires the manifest sendfile path and cannot be
+  ;; serialized as flat H1 bytes, and RespHeadLen is only valid for HEAD requests.
   (def- check-response-for ((resp wt/WebResp) (is-head bool)) -> (? str)
     (match (wt/webresp-body resp)
+      ((wt/RespAssetId _) "RespAssetId requires manifest asset streaming and cannot be serialized as H1 bytes")
       ((wt/RespHeadLen _) (if is-head (check-response resp) "RespHeadLen requires a HEAD request"))
       (_ (check-response resp))))
 
@@ -683,18 +684,21 @@
   (def- resp-hdr-cache ((resp wt/WebResp) (hc HdrCache)) -> (? HdrCache)
     (match resp
       ((wt/WebResp st hs _ body raw-html)
-       (match hc
-         ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo peer _)
-          (if (and (pairp hs) (eq hs chs) (fx= st cst)
-                   (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
-            hc
-            (let ((a (body-allows-html-p body raw-html))
-                  (n (body-needs-ct-p body)))
-              (cond
-                ((not (wt/resp-status-final-p st)) nil)
-                ((not (null (check-resp-hdrs hs a n 0 0))) nil)
-                (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo peer
-                     (early-hints-block st hs)))))))))))
+       (match body
+         ((wt/RespAssetId _) nil)
+         (_
+          (match hc
+            ((HdrCache chs cst _ jmax c-html c-ct _ hm0 hm1 memo peer _)
+             (if (and (pairp hs) (eq hs chs) (fx= st cst)
+                      (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
+               hc
+               (let ((a (body-allows-html-p body raw-html))
+                     (n (body-needs-ct-p body)))
+                 (cond
+                   ((not (wt/resp-status-final-p st)) nil)
+                   ((not (null (check-resp-hdrs hs a n 0 0))) nil)
+                   (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n (wt/resp-status-bodyless-p st) hm0 hm1 memo peer
+                        (early-hints-block st hs)))))))))))))
 
   ;; Append a validated head prefix and the authoritative Content-Length / Connection framing to the batch
   ;; (no Content-Length for a bodyless status).

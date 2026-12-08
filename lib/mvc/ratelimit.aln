@@ -14,7 +14,7 @@
     mvc-rate-test-kill-supervisor! mvc-rate-test-kill-gate! mvc-rate-test-stall-shard!
     mvc-rate-test-actor-alive-p mvc-rate-test-shard-checks mvc-rate-test-shard-peak-mbox
     mvc-rate-test-gate-active-stats mvc-rate-test-slot-ctl-stats mvc-rate-test-reply-alive-p
-    mvc-rate-test-slot-call-pid)
+    mvc-rate-test-slot-call-pid mvc-rate-test-bind-fail-no-leak)
 
   (import result :as res)
   (import web.ratelimit_core :as rlc)
@@ -410,6 +410,43 @@
             ((slot-both-alive-p st1 idx) (cons idx st1))
             (t (gate-pop-live-slot (gate-retire-slot st1 idx))))))))
 
+  ;; Recycle slot idx back to the free pool if both halves are still alive and unretired, else permanently retire it.
+  (def- gate-requeue-or-retire ((st MvcGateState) (idx i64)) -> MvcGateState (!actors !try)
+    (cond
+      ((has (mvcgatestate-retired st) idx) st)
+      ((slot-both-alive-p st idx)
+       (make-mvcgatestate (mvcgatestate-actors st) (ca/iq-push (mvcgatestate-pool st) idx)
+         (mvcgatestate-active st) (mvcgatestate-retired st) (mvcgatestate-live-shards st)
+         (mvcgatestate-next-bind st) (mvcgatestate-peak-active st)))
+      (t (gate-retire-slot st idx))))
+
+  ;; Bind popped slot idx for caller: if sending MvcRateBind to ctl-p fails, deny caller and requeue/retire idx
+  ;; without inserting idx into active or arming call-p.
+  (def- gate-bind-slot ((st1 MvcGateState) (idx i64) (ref i64) (now i64) (d-clamped i64)
+                        (caller (pid app/MvcRateReply))) -> MvcGateState (!actors !try)
+    (let* ((a (mvcgatestate-actors st1))
+           (tmo (mvcgateactors-call-tmo-ms a))
+           (b (mvcgatestate-next-bind st1))
+           (bd (fx+ now (fx* tmo 1000000)))
+           (call-p (at (mvcgateactors-calls a) idx))
+           (ctl-p (at (mvcgateactors-ctls a) idx)))
+      (if (not (and (pid-alive-p ctl-p) (safe-send ctl-p (app/MvcRateBind b caller d-clamped bd))))
+        (progn
+          (safe-send caller (app/MvcRateDenied ref))
+          (gate-requeue-or-retire st1 idx))
+        (let* ((act1 (put (mvcgatestate-active st1) idx b))
+               (pk0 (mvcgatestate-peak-active st1))
+               (pk1 (if (fx> (len act1) pk0) (len act1) pk0))
+               (st2 (make-mvcgatestate a (mvcgatestate-pool st1) act1
+                      (mvcgatestate-retired st1) (mvcgatestate-live-shards st1) (fx+ b 1) pk1)))
+          (if (not (safe-send call-p (app/MvcRateArm b caller bd)))
+            (progn (safe-send ctl-p (app/MvcRateUnbind b)) (safe-send caller (app/MvcRateDenied ref)) st2)
+            (progn
+              (if (not (safe-send caller (app/MvcRateBound ref b call-p ctl-p d-clamped)))
+                (safe-send ctl-p (app/MvcRateUnbind b))
+                nil)
+              st2))))))
+
   ;; Handle one fixed-size MvcRateAsk ticket in amortized O(1).
   (def- gate-handle-ask ((st MvcGateState) (ref i64) (d i64) (caller (pid app/MvcRateReply)))
       -> MvcGateState (!io !actors !try)
@@ -423,23 +460,7 @@
         (let* ((pop (gate-pop-live-slot st)) (idx (car pop)) (st1 (cdr pop)))
           (if (null idx)
             (progn (safe-send caller (app/MvcRateDenied ref)) st1)
-            (let* ((b (mvcgatestate-next-bind st1))
-                   (bd (fx+ now (fx* tmo 1000000)))
-                   (call-p (at (mvcgateactors-calls a) idx))
-                   (ctl-p (at (mvcgateactors-ctls a) idx))
-                   (act1 (put (mvcgatestate-active st1) idx b))
-                   (pk0 (mvcgatestate-peak-active st1))
-                   (pk1 (if (fx> (len act1) pk0) (len act1) pk0))
-                   (st2 (make-mvcgatestate a (mvcgatestate-pool st1) act1
-                          (mvcgatestate-retired st1) (mvcgatestate-live-shards st1) (fx+ b 1) pk1)))
-              (safe-send ctl-p (app/MvcRateBind b caller d-clamped bd))
-              (if (not (safe-send call-p (app/MvcRateArm b caller bd)))
-                (progn (safe-send ctl-p (app/MvcRateUnbind b)) (safe-send caller (app/MvcRateDenied ref)) st2)
-                (progn
-                  (if (not (safe-send caller (app/MvcRateBound ref b call-p ctl-p d-clamped)))
-                    (safe-send ctl-p (app/MvcRateUnbind b))
-                    nil)
-                  st2))))))))
+            (gate-bind-slot st1 idx ref now d-clamped caller))))))
 
   ;; Handle MvcRateFree: validate active bind-id, then probe BOTH slot halves before recycling to tail of pool.
   (def- gate-handle-free ((st MvcGateState) (idx i64) (b i64)) -> MvcGateState (!actors !try)
@@ -450,13 +471,7 @@
                (st1 (make-mvcgatestate (mvcgatestate-actors st) (mvcgatestate-pool st) ab1
                       (mvcgatestate-retired st) (mvcgatestate-live-shards st)
                       (mvcgatestate-next-bind st) (mvcgatestate-peak-active st))))
-          (cond
-            ((has (mvcgatestate-retired st1) idx) st1)
-            ((slot-both-alive-p st1 idx)
-             (make-mvcgatestate (mvcgatestate-actors st1) (ca/iq-push (mvcgatestate-pool st1) idx)
-               ab1 (mvcgatestate-retired st1) (mvcgatestate-live-shards st1)
-               (mvcgatestate-next-bind st1) (mvcgatestate-peak-active st1)))
-            (t (gate-retire-slot st1 idx)))))))
+          (gate-requeue-or-retire st1 idx)))))
 
   ;; Main MVC rate-gate actor event loop (amortized O(1), never waits).
   (def- gate-loop ((st MvcGateState)) -> bool (!io !actors !try)
@@ -716,4 +731,51 @@
   ;; Return slot-call pid idx for killed-caller burst and filter testing.
   (def mvc-rate-test-slot-call-pid ((h MvcRateGateHandle) (idx i64)) -> (? (pid app/MvcRateMsg))
     (let ((cs (mvcrategatehandle-slot-calls h)))
-      (if (or (fx< idx 0) (fx>= idx (len cs))) nil (at cs idx)))))
+      (if (or (fx< idx 0) (fx>= idx (len cs))) nil (at cs idx))))
+
+  ;; Wait up to 200 ms for a dummy test actor to exit.
+  (def- await-msg-dead ((p (pid app/MvcRateMsg)) (rem i64)) -> bool (!io !actors)
+    (cond
+      ((not (pid-alive-p p)) t)
+      ((fx<= rem 0) nil)
+      (t (recv-match ((:after 5) (await-msg-dead p (fx- rem 1)))))))
+
+  ;; Deterministic test hook for B-M2: when sending MvcRateBind to ctl-p fails, caller receives MvcRateDenied,
+  ;; active stays empty, call-p is never armed, dead ctl-p retires slot, and live halves recycle via gate-requeue-or-retire.
+  (def mvc-rate-test-bind-fail-no-leak () -> bool (!io !actors !try)
+    (let* (((probe (pid sym)) (self))
+           ((call-p (pid app/MvcRateMsg))
+            (spawn (lambda () -> bool
+                     (recv-match
+                       ((app/MvcRateArm _ _ _) (send probe 'armed) t)
+                       ((app/MvcRateStop _) (send probe 'stopped) t)
+                       ((:after 500) (send probe 'timeout) t))) nil))
+           ((ctl-dead (pid app/MvcRateMsg)) (spawn (lambda () -> bool t) nil))
+           ((sh-p (pid MvcShardMsg)) (spawn (lambda () -> bool (recv-match ((MvcShardStop) t) ((:after 500) t))) nil))
+           ((sup-p (pid MvcSupMsg)) (spawn (lambda () -> bool (recv-match ((MvcSupStop) t) ((:after 500) t))) nil))
+           (_dead (await-msg-dead ctl-dead 40))
+           ((caller (pid app/MvcRateReply)) (self))
+           (now (net/acr-monotonic-ns))
+           (st0 (make-mvcgatestate (make-mvcgateactors 50 (vec sh-p) (vec call-p) (vec ctl-dead) sup-p)
+                  (ca/make-intqueue nil nil) (map) (map) 1 1 0))
+           (st1 (gate-bind-slot st0 0 777 now (fx+ now 50000000) caller))
+           (got-denied (recv-match ((app/MvcRateDenied r) (fx= r 777)) ((:after 200) nil)))
+           (call-ev (recv-match (s :when (symbolp s) s) ((:after 200) 'none)))
+           ((call2 (pid app/MvcRateMsg)) (spawn (lambda () -> bool (recv-match ((app/MvcRateStop _) t) ((:after 500) t))) nil))
+           ((ctl2 (pid app/MvcRateMsg)) (spawn (lambda () -> bool (recv-match ((app/MvcRateStop _) t) ((:after 500) t))) nil))
+           (st-live0 (make-mvcgatestate (make-mvcgateactors 50 (vec sh-p) (vec call2) (vec ctl2) sup-p)
+                       (ca/make-intqueue nil nil) (map) (map) 1 1 0))
+           (st-live1 (gate-requeue-or-retire st-live0 0))
+           (popped (ca/iq-pop (mvcgatestate-pool st-live1))))
+      (safe-send call2 (app/MvcRateStop 0))
+      (safe-send ctl2 (app/MvcRateStop 0))
+      (safe-send sh-p (MvcShardStop))
+      (safe-send sup-p (MvcSupStop))
+      (and _dead
+        got-denied
+        (eq call-ev 'stopped)
+        (fx= (len (mvcgatestate-active st1)) 0)
+        (has (mvcgatestate-retired st1) 0)
+        (not (has (mvcgatestate-retired st-live1) 0))
+        (not (null popped))
+        (fx= (car popped) 0)))))
