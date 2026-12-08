@@ -2218,7 +2218,10 @@ xal_xif_valid_meta_p(M) ->
                                                                                                             true -> xal_xif_valid_meta2_p(H, M, F);
                                                                                                             false -> case al_truthy(xal_xu_head_p(H)) of
                                                                                                                 true -> xal_xu_valid_p(H, M, F);
-                                                                                                                false -> nil
+                                                                                                                false -> case (H =:= "abi-entry") of
+                                                                                                                    true -> xa_xao_abi_entry_form_ok_p(F);
+                                                                                                                    false -> nil
+                                                                                                                end
                                                                                                             end
                                                                                                         end
                                                                                                     end

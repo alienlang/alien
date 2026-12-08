@@ -3354,6 +3354,30 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"w13c-wproof-airl",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"w13cwp",
+				xrtAlnScript(repo, "tests/compiler/w13c_wproof_airl_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"w13c-abi-entry",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"w13cae",
+				xrtAlnScript(repo, "tests/compiler/w13c_abi_entry_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"p12-typefacts",
 			"",
 			[]any{

@@ -5849,7 +5849,8 @@ pub fn xa_air_verify_mod_opts(mod_: Val, allow_priv_p: Val) -> Val {
     xa_air_verify_mod_ext_opts(mod_, allow_priv_p, None)
 }
 
-/// Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys.
+/// Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+/// backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
 pub fn xa_air_verify_mod_ext_opts(mod_: Val, allow_priv_p: Val, ext_sigs: Val) -> Val {
     let funcs = xa_air_mod_funcs(mod_);
     let mod_attrs = xa_air_mod_attrs(mod_);
@@ -5872,7 +5873,10 @@ pub fn xa_air_verify_mod_ext_opts(mod_: Val, allow_priv_p: Val, ext_sigs: Val) -
     let fn_map = xa_air_v_attach_eff_caps(funcs, fn_map0, mod_priv_p);
     let e1 = tail(fm_res);
     let e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, HashMap::new(), e1);
-    let e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b);
+    let e2 = xa_air_wproof_verify_mod(
+        funcs,
+        xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)
+    );
     let errs = reverse(e2);
     vec![errs.is_none(), errs]
 }

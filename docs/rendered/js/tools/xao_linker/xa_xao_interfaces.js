@@ -2250,6 +2250,8 @@ function xalXifValidMetaP(m) {
                               return xalXifValidMeta2P(h, m, f);
                             } else if (al_truthy(xalXuHeadP(h))) {
                               return xalXuValidP(h, m, f);
+                            } else if (al_equal(h, "abi-entry")) {
+                              return xaXaoAbiEntryFormOkP(f);
                             } else {
                               return null;
                             }
