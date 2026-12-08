@@ -4,8 +4,9 @@
  *   2. Multi-Line Flexbox Wrapping (NOWRAP / WRAP / WRAP_REVERSE + align-content + justify-content)
  *   3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring
  *
- * Strictly freestanding C11: 0 malloc, 0 libc, 0 static mutable globals.
- * Caller owns all buffers; zero impact on AM_SLAB_WIDGET or Wasm32 stack.
+ * Strictly freestanding C11: 0 malloc, 0 libc, 0 static mutable globals, 0 AM_SLAB_WIDGET bytes.
+ * Callers own the Fenwick buffers; am_flex_wrap_layout keeps its AM_FLEX_WRAP_MAX_ITEMS-item
+ * scratch (about 20 KiB) on the C stack.
  */
 #ifndef ALIEN_TOUCH_AM_LAYOUT_V2_H
 #define ALIEN_TOUCH_AM_LAYOUT_V2_H
@@ -57,12 +58,16 @@ int64_t am_varlist_total_height(const AmVarList *vl);
  * such that prefix(idx) <= y_q4 (returns 0 if y_q4 <= 0, count if y_q4 >= total). */
 uint32_t am_varlist_find_offset(const AmVarList *vl, int64_t y_q4);
 
-/* Computes visible row window [first_idx, end_idx) with overscan clamped to AM_MAX_LAZY_ROWS. */
+/* Computes the row window [first_idx, end_idx): every row intersecting the viewport is kept, and the
+ * overscan spends only the row budget those rows leave under AM_MAX_LAZY_ROWS, top first (as
+ * am_lazy_compute_window). Returns AM_ERR_VIEWPORT_ROWS, with an empty window, when the visible rows
+ * alone exceed AM_MAX_LAZY_ROWS. */
 int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
                       uint32_t overscan, AmVarListWindow *out);
 
 /* Scroll-anchor preservation: keeps anchor item at identical screen offset
- * (anchor_new_y - new_scroll == anchor_old_y - old_scroll) clamped to [0, max_scroll]. */
+ * (anchor_new_y - new_scroll == anchor_old_y - old_scroll) clamped to [0, max_scroll]. Exact for
+ * inputs of magnitude <= 2^61; any int64 input is well defined and lands in [0, max_scroll]. */
 int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4,
                                  int64_t anchor_new_y_q4, int64_t total_h_q4,
                                  int64_t viewport_h_q4);
@@ -122,6 +127,11 @@ typedef struct {
     uint32_t line_count;
 } AmFlexWrapResult;
 
+/* Lays out n <= AM_FLEX_WRAP_MAX_ITEMS items (else AM_ERR_OOM) in flex lines. Lengths, gaps and container
+ * sizes are clamped to the TOUCH 4.1 envelope [0, AM_Q4_COORD_MAX] and grow/shrink to
+ * [0, AM_FLEX_WEIGHT_MAX]; lines break on the hypothetical main size, then each line is sized by
+ * am_flex_resolve and its items placed exactly where am_flex_positions puts them (the integer
+ * remainder of space-between/around/evenly goes one unit per gap). */
 int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
                         const AmFlexWrapItem *items, uint32_t n,
                         AmFlexWrapRect *out_rects,
@@ -156,6 +166,7 @@ void am_insets_logical_to_physical(uint8_t dir,
                                    int64_t top_q4, int64_t bottom_q4,
                                    AmPhysicalInsets *out);
 
+/* container_w - x - w: exact whenever representable, two's-complement wrapping (never UB) otherwise. */
 int64_t am_layout_mirror_rtl_x(int64_t container_w, int64_t x, int64_t w);
 
 void am_layout_mirror_rtl(int64_t container_w, AmLayoutRect *rects, uint32_t n);
