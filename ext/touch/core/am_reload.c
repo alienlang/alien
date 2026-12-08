@@ -1441,6 +1441,11 @@ static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
         const uint8_t *buf = tape->ev_buf + tape->ev_off[i];
         uint32_t blen = tape->ev_len[i];
         AmEvHdr h;
+        /* Each recorded turn ran live under its own am_turn_begin budget, so replay
+         * grants every turn a fresh one: many cheap turns must not exhaust a single
+         * turn's fuel and blame a turn whose update is fine. */
+        app->ctx.fuel = AM_MAX_FUEL_INSTR;
+        app->ctx.work = AM_MAX_WORK_UNITS;
         rc = am_amev_decode_profile((uint32_t)app->profile, buf, blen, &h,
                                     app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
         if (rc != AM_OK) { failed = (int32_t)i; break; }
