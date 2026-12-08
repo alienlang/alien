@@ -4050,12 +4050,13 @@ def xa_air_opt_h_term_folded_p(old, new, b: int, nb: int):
     else:
         return xa_air_opt_h_term_folded_p(old, new, al_wrap((b + 1)), nb)
 
-# Applies the per-function AIR-H optimization pipeline across a module's function list.
-def xa_air_opt_h_fns_loop(fns, literals, acc):
+# Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+# forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+def xa_air_opt_h_fns_loop(fns, literals, dk, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(head(fns)), literals), acc))
+        return xa_air_opt_h_fns_loop(tail(fns), literals, dk, cons(xa_air_opt_h_fn_dk_lit(head(fns), dk, literals), acc))
 
 # Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
 # round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
@@ -4067,7 +4068,7 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
         kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {})
         literals = kinds.get(sym("literal-vecs"))
         hmod1 = (hmod if al_truthy(no_inline_p) else xa_air_opt_h_inline_mod(hmod))
-        fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, None)
+        fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), {}), None)
         hmod2 = (
             hmod1
             if al_truthy(no_inline_p)
@@ -4076,7 +4077,7 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
         fns2 = (
             fns1
             if al_truthy(no_inline_p)
-            else xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, None)
+            else xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), {}), None)
         )
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged")
         fns = xa_air_l_fix_effects_opts(fns2, priv_p)

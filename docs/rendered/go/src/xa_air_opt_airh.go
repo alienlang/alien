@@ -5309,15 +5309,17 @@ func xaAirOptHTermFoldedP(old any, new_2 any, b int64, nb int64) any {
 	}
 }
 
-// Applies the per-function AIR-H optimization pipeline across a module's function list.
-func xaAirOptHFnsLoop(fns any, literals any, acc any) any {
+// Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+// forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+func xaAirOptHFnsLoop(fns any, literals any, dk any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
 		return xaAirOptHFnsLoop(
 			alTail(fns),
 			literals,
-			alCons(xaAirOptHFnWithLiterals(xaAirOptSroaFn(alHead(fns)), literals), acc),
+			dk,
+			alCons(xaAirOptHFnDkLit(alHead(fns), dk, literals), acc),
 		)
 	}
 }
@@ -5332,9 +5334,25 @@ func xaAirOptHModOpts(hmod any, noInlineP any) any {
 		kinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
 		literals := alGet(kinds, alSym("literal-vecs"))
 		hmod1 := func() any { if alTruthy(noInlineP) { return hmod }; return xaAirOptHInlineMod(hmod) }()
-		fns1 := xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, nil)
+		fns1 := xaAirOptHFnsLoop(
+			xaAirModFuncs(hmod1),
+			literals,
+			xaAirH2lBuildDataKinds(xaAirModData(hmod1), map[any]any{}),
+			nil,
+		)
 		hmod2 := func() any { if alTruthy(noInlineP) { return hmod1 }; return xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1))) }()
-		fns2 := func() any { if alTruthy(noInlineP) { return fns1 }; return xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, nil) }()
+		fns2 := func() any {
+			if alTruthy(noInlineP) {
+				return fns1
+			} else {
+				return xaAirOptHFnsLoop(
+					xaAirModFuncs(hmod2),
+					literals,
+					xaAirH2lBuildDataKinds(xaAirModData(hmod2), map[any]any{}),
+					nil,
+				)
+			}
+		}()
 		privP := xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged")
 		fns := xaAirLFixEffectsOpts(fns2, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)))
