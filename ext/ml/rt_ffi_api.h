@@ -456,7 +456,12 @@ extern "C" {
 #define RT_FFI_SHAMPOO_MAX_BLOCK      1024u
 #define RT_FFI_SHAMPOO_MAX_ITERATIONS 64u
 
-/* AdamClippy V3 step options (fixed 40-byte ABI, field-aligned with rt_adam_clippy_options_t). */
+/* AdamClippy V3 flags (0 = elementwise clipping, 1 = tensorwise relative clipping). */
+#define RT_FFI_ADAM_CLIPPY_FLAG_NONE       0u
+#define RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE (1u << 0)
+
+/* AdamClippy step options (fixed 40-byte ABI, field-aligned with rt_adam_clippy_options_t).
+ * Supports 0 <= beta1 < 1 and 0 <= beta2 <= 1 (beta2 == 1.0 uses cumulative v = v + g*g, bc2 = 1.0). */
 typedef struct {
     float lr;
     float beta1;
@@ -468,6 +473,21 @@ typedef struct {
     float gamma2;
     uint64_t step; /* 1-based step index (>= 1); betas must stay fixed across steps. */
 } RtFfiAdamClippyOpts;
+
+/* Extended AdamClippy V3 step options (fixed 48-byte ABI: 40-byte base + flags + reserved). */
+typedef struct {
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    float grad_scale;
+    float gamma1;
+    float gamma2;
+    uint64_t step;     /* 1-based step index (>= 1); betas must stay fixed across steps. */
+    uint32_t flags;    /* RT_FFI_ADAM_CLIPPY_FLAG_* bitmask (0 = elementwise, 1 = tensorwise). */
+    uint32_t reserved; /* Must be 0. */
+} RtFfiAdamClippyV3Opts;
 
 /* Distributed Shampoo step options (fixed 28-byte ABI). */
 typedef struct {
@@ -483,6 +503,10 @@ typedef struct {
 RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *st, uint64_t weights_h, uint64_t shadow_h,
                                                  uint64_t grad_h, uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
                                                  const RtFfiAdamClippyOpts *opts);
+
+RT_FFI_API int32_t alien_ml_ffi_adam_clippy_v3_step(RtFfiState *st, uint64_t weights_h, uint64_t shadow_h,
+                                                    uint64_t grad_h, uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
+                                                    const RtFfiAdamClippyV3Opts *opts);
 
 RT_FFI_API int32_t alien_ml_ffi_shampoo_create(RtFfiState *st, uint32_t rows, uint32_t cols, uint32_t block,
                                                uint32_t rank, uint32_t world, uint64_t *out_shampoo_h);
