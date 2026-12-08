@@ -1283,6 +1283,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sexp("bytes_chacha20_poly1305_open", int64_t{4}),
       sexp("bytes_sha512", int64_t{1}),
       sexp("bytes_sha384", int64_t{1}),
+      sexp("bytes_sha1", int64_t{1}),
+      sexp("bytes_hmac_sha1", int64_t{2}),
       sexp("bytes_blake2b", int64_t{3}),
       sexp("bytes_blake2b_param", int64_t{5}),
       sexp("bytes_keccak_f1600", int64_t{1}),

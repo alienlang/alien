@@ -1306,8 +1306,67 @@ fn xa_air_rt_w2s_guard_part_05() -> Val {
                                 sym("if"),
                                 vec![sym("!="), vec![sym("call"), "rt_w2s_large_old_p", sym("sz")], 0],
                                 vec![
-                                    sym("let"),
-                                    vec![vec![sym("sbm"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
+                                    sym("let*"),
+                                    vec![
+                                        vec![sym("sbm"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]],
+                                        vec![
+                                            sym("ac"),
+                                            sym("i64"),
+                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122992]], 0]
+                                        ],
+                                        vec![sym("nsz0"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("and"),
+                                            vec![
+                                                sym("!="),
+                                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122888]], 0],
+                                                0
+                                            ],
+                                            vec![sym("!="), sym("ac"), 0],
+                                            vec![sym("u<"), sym("nsz0"), sym("ac")],
+                                            vec![sym("u<="), sym("sz"), 131072],
+                                            vec![sym("u<="), vec![sym("shl"), sym("sz"), 1], sym("ac")],
+                                            vec![
+                                                sym("=="),
+                                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122904]], 0],
+                                                0
+                                            ],
+                                            vec![sym("or"), vec![sym("=="), sym("sbm"), 0], vec![sym("=="), sym("sbm"), 3]]
+                                        ],
+                                        vec![
+                                            sym("progn"),
+                                            vec![
+                                                sym("store"),
+                                                sym("i64"),
+                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 123000]],
+                                                0,
+                                                sym("sz")
+                                            ],
+                                            vec![sym("call-void"), "rt_gc_entry"],
+                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 123000]], 0, 0],
+                                            vec![
+                                                sym("let*"),
+                                                vec![
+                                                    vec![sym("cg"), sym("i64"), vec![sym("hp-get")]],
+                                                    vec![sym("lg"), sym("i64"), vec![sym("hl-get")]],
+                                                    vec![sym("ng"), sym("i64"), vec![sym("+"), sym("cg"), sym("sz")]]
+                                                ],
+                                                vec![
+                                                    sym("if"),
+                                                    vec![
+                                                        sym("and"),
+                                                        vec![sym("u>="), sym("ng"), sym("cg")],
+                                                        vec![sym("u<="), sym("ng"), sym("lg")],
+                                                        vec![sym("u<="), sym("sz"), vec![sym("shr"), vec![sym("tc-load"), sym("nursery-size")], 1]]
+                                                    ],
+                                                    vec![sym("progn"), vec![sym("hp-set"), sym("ng")], vec![sym("ret"), sym("cg")]]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
                                     vec![
                                         sym("if"),
                                         vec![sym("=="), sym("sbm"), 2],

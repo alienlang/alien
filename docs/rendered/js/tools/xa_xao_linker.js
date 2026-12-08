@@ -52,7 +52,7 @@ function al_list_head_or(xs, d) { // head of list or default
 /** Return the single-line CLI usage string for alien-link. */
 /** @returns {string} */
 function xalUsageLine() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -116,7 +116,13 @@ function xaCliMain() {
       const workers = al_at(opts, 4n);
       const bssSz = al_at(opts, 5n);
       const asJson = al_at(opts, 6n);
-      const mode = xalCompilerBuildMode(al_at(opts, 9n), al_at(opts, 10n), al_vec_get_or(opts, 11n, ""));
+      const mode = xalCompilerBuildModeEx(
+        al_at(opts, 9n),
+        al_at(opts, 10n),
+        al_vec_get_or(opts, 11n, ""),
+        al_vec_get_or(opts, 12n, null),
+        al_vec_get_or(opts, 13n, "")
+      );
       const target = al_at(opts, 8n);
       if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
         print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
