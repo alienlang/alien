@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 117 fns, 21 structs | 69 effectful]
+// [Alien pure view (ts) | 118 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -956,6 +956,7 @@ export namespace acr_grpc_stream {
     readonly unacked: bigint;
     readonly headersDone: boolean;
     readonly httpStatus: bigint;
+    readonly interim: bigint;
     readonly headers: ReadonlyMap<string, string>;
     readonly trailers: ReadonlyMap<string, string>;
     readonly inBuf: GrpcInput;
@@ -989,6 +990,8 @@ export namespace acr_grpc_stream {
     readonly peerMaxFrame: bigint;
     readonly peerMaxStreams: bigint;
     readonly goawayIn: boolean;
+    readonly gotSettings: boolean;
+    readonly ctlRecv: bigint;
     readonly maxRecv: bigint;
     readonly maxSend: bigint;
     readonly wbuf: readonly string[];
@@ -1309,6 +1312,7 @@ export namespace acr_grpc_stream {
         0n,
         null,
         0n,
+        0n,
         new Map(),
         new Map(),
         grpcInputEmpty(),
@@ -1536,14 +1540,29 @@ export namespace acr_grpc_stream {
     }
   }
 
-  /** Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams. */
+  /**
+   * Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+   * and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
+   */
   // local
   /** @caps (!io !actors !try) */
   function gcFatal(st: GcConn, code: bigint, detail: string): GcConn | null {
     const st1 = gcPush(st, h2.acrH2FrameGoaway(0n, code, detail));
     gcFlush(st1);
-    gcShutdown(st1, detail);
+    gcClosedLoop(gcShutdown(st1, detail));
     return null;
+  }
+
+  /** Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames. */
+  // local
+  /** @caps (!io !actors !try) */
+  function gcCtlReserve(st: GcConn): GcConn | null {
+    const nrecv = al_wrap((gcconnCtlRecv(st) + 1n));
+    if ((nrecv > h2.acrH2MaxCtlFrames())) {
+      return gcFatal(st, 11n, "control frame flood");
+    } else {
+      return gcconnWithCtlRecv(st, nrecv);
+    }
   }
 
   /** Process a complete decoded HEADERS/CONTINUATION block for client stream sid. */
@@ -1566,10 +1585,12 @@ export namespace acr_grpc_stream {
           const hst = pr[0];
           const hdrs = gc.mdDecode(pr[1]);
           if (((hst >= 100n) && (hst < 200n))) {
-            if (al_truthy(es)) {
-              return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "END_STREAM on informational response", new Map());
+            if ((al_truthy(es) || (hst === 101n))) {
+              return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "invalid informational response", new Map());
+            } else if ((gcstreamInterim(s) >= 8n)) {
+              return gcCompleteStream(gcPush(st1, h2.acrH2FrameRstStream(sid, 11n)), sid, 13n, "too many interim responses", new Map());
             } else {
-              return st1;
+              return gcPut(st1, sid, gcstreamWithInterim(s, al_wrap((gcstreamInterim(s) + 1n))));
             }
           } else if (al_truthy(es)) {
             const stMsg = gcResolveStatus(hst, hdrs, new Map(), true);
@@ -1792,6 +1813,8 @@ export namespace acr_grpc_stream {
           return gcFinishHeaders(gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, 0n), null), null), sid, bytesConcat(reverse(chunks)), gcconnContEs(st));
         }
       }
+    } else if (((!al_truthy(gcconnGotSettings(st))) && (!((ftype === 4n) && ((flags & 1n) === 0n))))) {
+      return gcFatal(st, 1n, "first server frame must be SETTINGS");
     } else if ((ftype === 0n)) {
       return gcOnData(st, frame);
     } else if ((ftype === 1n)) {
@@ -1811,17 +1834,29 @@ export namespace acr_grpc_stream {
         return st;
       } else {
         const r = gcSettingsLoop(st, payload, 0n);
-        if ((r[0] === 0n)) {
-          return gcDrain(gcPush(r[1], h2.acrH2FrameSettingsAck()));
-        } else {
+        if ((!(r[0] === 0n))) {
           return gcFatal(st, r[0], "invalid SETTINGS");
+        } else {
+          const st1 = gcCtlReserve(gcconnWithGotSettings(r[1], true));
+          if ((st1 === null)) {
+            return null;
+          } else {
+            return gcDrain(gcPush(st1, h2.acrH2FrameSettingsAck()));
+          }
         }
       }
+    } else if ((ftype === 5n)) {
+      return gcFatal(st, 1n, "PUSH_PROMISE received with ENABLE_PUSH=0");
     } else if ((ftype === 6n)) {
-      if (((flags & 1n) === 0n)) {
-        return gcPush(st, h2.acrH2FramePing(payload, true));
-      } else {
+      if ((!((flags & 1n) === 0n))) {
         return st;
+      } else {
+        const st1 = gcCtlReserve(st);
+        if ((st1 === null)) {
+          return null;
+        } else {
+          return gcPush(st1, h2.acrH2FramePing(payload, true));
+        }
       }
     } else if ((ftype === 7n)) {
       const lsid = (gc.rdU32(payload, 0n) & 2147483647n);
@@ -2144,6 +2179,8 @@ export namespace acr_grpc_stream {
             16384n,
             100n,
             null,
+            null,
+            0n,
             mr,
             ms,
             null
