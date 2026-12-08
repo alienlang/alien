@@ -241,6 +241,25 @@ then record one batch completion event after the final consumer. Wait for that e
 freeing the slot, and release any wrapped handles before freeing their storage. The pure module does not
 allocate device memory, submit CUDA work or manage events.
 
+### Live ALDW Batch Streaming
+
+The [native streaming C API](../ext/ml/rt_dw_stream.h) reads ALDW v1 batches from regular files,
+POSIX byte streams, or borrowed memory. A shard is a sequence of little-endian batch frames. Each
+frame has raw, RLE, or fixed-bit-width column chunks; ALDW uses Nimble-style encodings but does
+not read ALNNMB1 or Parquet files directly.
+
+- Configure fixed tensor dimensions and maximum frame and ID counts before starting. The reader
+  fills three preallocated host slots without allocating per batch. The CUDA backend pins the
+  slots and uses a dedicated stream for transfers and fused preprocessing.
+- Poll acquire until it returns a 256-byte-aligned slab lease. CUDA acquire adds a dependency to
+  the caller's compute stream without synchronizing the host. The slab exposes BF16 dense values,
+  table-major CSR offsets and hashed IDs, recent UHM IDs with zero padding, labels, and weights
+  as `RtDlPtrArg` entries. Release on the same stream after submitting the last use.
+- CUDA uses the caller's current context on an `sm_80` or newer device. The CPU backend exposes
+  the same slab layout with host pointers. Run `make test-dw-stream` to validate both paths; the
+  test reports a skip for live CUDA if no supported device is available. Set
+  `RT_DW_REQUIRE_CUDA=1` to make that skip fail the test on a CUDA test host.
+
 ### Zero-ETL AlienDB & Alien-ML Integration
 
 - **From AlienDB (`db`)**:
