@@ -11,6 +11,8 @@
 ;;; 5. Group commits at exactly 64 MiB and 64 MiB + 1 byte both commit (one chunk, then two), a group commit past the cap
 ;;;    also commits through the append-file path, and an automatic checkpoint of a snapshot past the string cap is a
 ;;;    checkpoint error instead of a raise after the commit was acknowledged.
+;;; 6. pager_schema: a failed schema.aps rename (renameat EIO) must fail the open and unlink schema.aps.tmp, so no
+;;;    stale temporary file is left beside the table (like pager_vacuum's pager.db.vac cleanup).
 ;;; Permission-based cases print [SKIP] when permission bits are not enforced (root). The strace cases (renameat EIO,
 ;;; fdatasync EIO, openat EACCES on wal.2, each aimed at one path with -P) print [SKIP] when strace is missing, cannot
 ;;; trace, or this binary is not x86-64 (under qemu-user strace would trace the emulator).
@@ -20,6 +22,7 @@
 (import db.store :as st)
 (import db.wal :as wal)
 (import db.storage :as stor)
+(import db.pager_schema :as ps)
 (import sh :as sh)
 
 ;; One transaction body as the storage commit entrypoints take it.
@@ -515,6 +518,18 @@
          (re (r44-reopen-check dir (stor/DurableWalBuffered) "walopen roll" 2 (list 1) nil)))
     (if (and failed re) "R44_WALOPEN_ROLL_OK" (cat "FAIL walopen roll: " (r44-open-kind o)))))
 
+;; Strace child (renameat EIO on schema.aps): creating a new pager_schema table must fail with PS-ERR-IO and leave
+;; neither schema.aps nor the temporary schema.aps.tmp behind. Before the fix the temporary file was left in place.
+(def r44-child-schema-rename ((dir str)) -> str (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open dir (list (ps/make-pcol "v" 'i64)) 64 0))
+         (err (i64-vec-ref s0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-close s0))
+         (tmp-gone (null (sys-stat (cat dir "/schema.aps.tmp"))))
+         (aps-gone (null (sys-stat (cat dir "/schema.aps")))))
+    (if (and (fx= err (ps/PS-ERR-IO)) tmp-gone aps-gone)
+      "R44_SCHEMA_RENAME_OK"
+      (cat "FAIL schema rename: err=" (str err) " tmp-gone=" (str tmp-gone) " aps-gone=" (str aps-gone)))))
+
 ;; True when this test binary is an x86-64 ELF (e_machine 62).
 (def- r44-x86-64-p () -> bool (!io !fs-ro !try)
   (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
@@ -530,7 +545,7 @@
          (out (cat (nth 1 r) (nth 2 r))))
     (r44-chk (cat child ": " out) (and (fx= (car r) 0) (fx>= (string-find out tag 0) 0)))))
 
-;; Runs the four strace cases, or reports them skipped when strace cannot run them here.
+;; Runs the five strace cases, or reports them skipped when strace cannot run them here.
 (def- r44-strace-cases ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let ((strace (sh/which "strace")))
     (if (or (null strace) (not (r44-x86-64-p))
@@ -547,8 +562,11 @@
              (c (r44-traced sp (cat root "/walopen-ckpt") "wal.2.adbw" "openat" "EACCES" 2
                             "r44-child-walopen-ckpt" "R44_WALOPEN_CKPT_OK"))
              (d (and (r44-chk "walopen roll: setup" torn-ok)
-                     (r44-traced sp roll "wal.2.adbw" "openat" "EACCES" 2 "r44-child-walopen-roll" "R44_WALOPEN_ROLL_OK"))))
-        (and a b c d)))))
+                     (r44-traced sp roll "wal.2.adbw" "openat" "EACCES" 2 "r44-child-walopen-roll" "R44_WALOPEN_ROLL_OK")))
+             (sdir (cat root "/schema-rename"))
+             (_m (sys-mkdir sdir))
+             (e (r44-traced sp sdir "schema.aps" "renameat" "EIO" 1 "r44-child-schema-rename" "R44_SCHEMA_RENAME_OK")))
+        (and a b c d e)))))
 
 ;; Runs every case in a private scratch directory that is always removed, returning the pass tag or raising.
 (def main () -> str (!io !fs !fs-ro !try !exec)

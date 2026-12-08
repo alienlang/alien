@@ -210,7 +210,7 @@ Wave 12 splits the modules (74 today) into two profiles. Nothing outside the cor
   - Featherweight core-only `wasm32` AQL library (`DbSnap`, B+Tree, `ColSegment`, packed `alndb_put_batch`, reactive views) with zero vector/FTS bloat (`89.75 KiB` gzip stripped release, under a 100 KiB budget).
 - **`lib/db/embed_wasm.aln`** (`Pure (--caps none, --lib)`)
   - Full multimodal AlienQL (AQL) `wasm32` / ARM64 edge library (`alndb-wasm-*` exports): `db.store` (`DbSnap`), ordered B+Tree secondary index, `ColSegment`, HNSW / flat recall, BM25, and incremental reactive views.
-- **[`db.wasm_release`](../lib/db/wasm_release.aln)** (opt-in, `Pure (--caps none)`, build time only)
+- **[`db.wasm_release`](../bench/db/bench_lite_sizes_w12.aln)** (opt-in, `Pure (--caps none)`, build time only)
   - `strip-debug-sections` copies a Wasm version 1 module and drops only the `name`, `producers` and `sourceMappingURL` custom sections, keeping imports, exports and executable sections byte for byte ([section 9](#stripped-release-wasm--wasm-wal-persistence-dbwasm_release-wave-14)).
 - **[`db.backup_enc`](../lib/db/backup_enc.aln)** (opt-in, `Pure (--caps none)`, native, mobile and `wasm32`)
   - `ADBE` v1 authenticated encrypted backups over `lib/crypto.aln` and `lib/crypto_safe.aln`: Suite 1 ChaCha20-Poly1305 and Suite 2 RFC 8452 AES-256-GCM-SIV, both keyed by HKDF-SHA256 ([section 8](#opt-in-encrypted-backups-dbbackup_enc-adbe-v1-wave-14)).
