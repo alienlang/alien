@@ -1274,8 +1274,8 @@
            (mnm (at rec 0)))
       (if (or (has tbl (sym mnm)) (fx< (len rec) 8) (not (vecp (at rec 7))))
         (xae-impl-fill-defaults (cdr ms) tname ty tysym tp btp genv tbl)
-        (let ((clo (xae-impl-build-method (xae-trait-default-form rec tp tysym) rec tname ty tysym tp
-                     (put btp tp t) genv)))
+        (let ((clo (xae-impl-build-method (xae-t21n-default-form rec tp tysym tname ty (xae-genv-structs genv)) rec tname ty
+                     tysym tp (put btp tp t) genv)))
           (xae-impl-fill-defaults (cdr ms) tname ty tysym tp btp
             (xae-env-define-global (sym (xae-xat-impl-name tname ty mnm)) clo
               (xae-env-define-global (xae-impl-fn-sym tname ty mnm) clo genv))
