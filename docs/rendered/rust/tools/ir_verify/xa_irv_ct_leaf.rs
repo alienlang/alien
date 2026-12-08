@@ -1811,6 +1811,8 @@ pub fn xcl_x86_1b(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
         } else {
             xcl_ins(n1, 9, vec![(al_wrap((b - 88)) | bx)], None, None, -1, "pop")
         }
+    } else if ((!((pf & 1) == 0)) && (((b >= 112) && (b < 128)) || (b == 195) || (b == 233) || (b == 235))) {
+        xcl_bad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
     } else if ((b >= 112) && (b < 128)) {
         if (al_wrap((q + 1)) >= end) {
             xcl_bad(0, "truncated")
@@ -1900,6 +1902,8 @@ pub fn xcl_x86_0f(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
             xcl_ins(n1, 0, vec![0, 1, 2, 3], vec![0, 1], None, -1, "cpuid")
         } else if ((b == 1) && (al_wrap((q + 1)) < end) && (al_at(code, al_wrap((q + 1))) == 208)) {
             xcl_ins(al_wrap((n1 + 1)), 0, vec![0, 2], vec![1], None, -1, "xgetbv")
+        } else if ((b >= 128) && (b < 144) && (!((pf & 1) == 0))) {
+            xcl_bad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
         } else if ((b >= 128) && (b < 144)) {
             if (al_wrap((q + 5)) > end) {
                 xcl_bad(0, "truncated")

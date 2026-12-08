@@ -1557,6 +1557,9 @@ def xcl_x86_1b(code: str, p0: int, q: int, end: int, addr: int, pf: int, rex: in
             return xcl_bad(n1, "16-bit pop")
         else:
             return xcl_ins(n1, 9, [(al_wrap((b - 88)) | bx)], None, None, -1, "pop")
+    elif ((not al_num_eq((pf & 1), 0)) and
+        (((b >= 112) and (b < 128)) or al_num_eq(b, 195) or al_num_eq(b, 233) or al_num_eq(b, 235))):
+        return xcl_bad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
     elif ((b >= 112) and (b < 128)):
         if (al_wrap((q + 1)) >= end):
             return xcl_bad(0, "truncated")
@@ -1638,6 +1641,8 @@ def xcl_x86_0f(code: str, p0: int, q: int, end: int, addr: int, pf: int, rex: in
             return xcl_ins(n1, 0, [0, 1, 2, 3], [0, 1], None, -1, "cpuid")
         elif (al_num_eq(b, 1) and (al_wrap((q + 1)) < end) and al_num_eq(al_at(code, al_wrap((q + 1))), 208)):
             return xcl_ins(al_wrap((n1 + 1)), 0, [0, 2], [1], None, -1, "xgetbv")
+        elif ((b >= 128) and (b < 144) and (not al_num_eq((pf & 1), 0))):
+            return xcl_bad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
         elif ((b >= 128) and (b < 144)):
             if (al_wrap((q + 5)) > end):
                 return xcl_bad(0, "truncated")
