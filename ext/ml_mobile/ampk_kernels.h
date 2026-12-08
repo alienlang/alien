@@ -39,6 +39,15 @@ extern const ampk_tier ampk_tier_scalar;
 #if defined(__aarch64__)
 extern const ampk_tier ampk_tier_neon;
 extern const ampk_tier ampk_tier_dotprod;
+
+int ampk_quant_a8_32_neon(const float *x, size_t k, uint8_t *out);
+float ampk_dot_q8_0_a8_32_neon(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_0_a8_32_neon(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_f32_neon(const float *x, const float *y, size_t n);
+int ampk_quant_a8_32_dotprod(const float *x, size_t k, uint8_t *out);
+float ampk_dot_q8_0_a8_32_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_q4_0_a8_32_dotprod(const uint8_t *w, const uint8_t *a, size_t nb);
+float ampk_dot_f32_dotprod(const float *x, const float *y, size_t n);
 #endif
 
 /* The compiled-in tier with this name, or a null pointer (ampk_tiers.c). */
