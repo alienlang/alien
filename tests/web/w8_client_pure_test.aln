@@ -132,10 +132,29 @@
     (chk "multi-loc-refuse"
       (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/a") (cons "location" "/b")))
         ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "multiple-location")) (_ nil)))
-    ;; HTTPS -> HTTP downgrade refused even when allow-http-for-test is true.
+    ;; HTTPS -> HTTP downgrade refused even when allow-http-for-test is true (including with #fragment).
     (chk "downgrade-refused"
       (match (cc/client-redirect-next p h0 302 (list (cons "Location" "http://a.example/plain")))
         ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "downgrade")) (_ nil)))
+    (chk "downgrade-frag-refused"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "http://a.example/plain#sec")))
+        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "downgrade")) (_ nil)))
+    ;; RFC 9110 10.2.2: valid #fragment in Location is stripped before target emission; malformed/userinfo fragments fail.
+    (chk "frag-same-origin-stripped"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after#sec")))
+        ((cc/RedirectFollow hf) (equal (whc/webhookurl-target (cc/clienthopreq-url hf)) "/after")) (_ nil)))
+    (chk "frag-only-keeps-target"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "#top")))
+        ((cc/RedirectFollow hf) (equal (whc/webhookurl-target (cc/clienthopreq-url hf)) "/start")) (_ nil)))
+    (chk "frag-bad-space-refused"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after#bad frag")))
+        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
+    (chk "frag-crlf-refused"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after#a\r\nb")))
+        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
+    (chk "frag-userinfo-refused"
+      (match (cc/client-redirect-next p h0 302 (list (cons "Location" "https://user@a.example/after#sec")))
+        ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "bad-location")) (_ nil)))
     ;; Same-origin 302 after POST rewrites to GET, drops body and all body headers, keeps auth and cred-scope.
     (match (cc/client-redirect-next p h0 302 (list (cons "Location" "/after")))
       ((cc/RedirectFollow h1)
@@ -147,9 +166,10 @@
        (chk "same-302-drops-ce" (not (hdr-has (cc/clienthopreq-headers h1) "content-encoding")))
        (chk "same-302-drops-cd" (not (hdr-has (cc/clienthopreq-headers h1) "content-digest")))
        (chk "same-302-drops-expect" (not (hdr-has (cc/clienthopreq-headers h1) "expect")))
-       ;; Cross-origin hop 2 from h1 strips auth, cookie, tracestate, x-custom AND sensitive user-agent, keeps accept.
-       (match (cc/client-redirect-next p h1 302 (list (cons "Location" "https://b.example/final")))
+       ;; Cross-origin hop 2 from h1 with #fragment strips fragment and sensitive headers, keeps accept.
+       (match (cc/client-redirect-next p h1 302 (list (cons "Location" "https://b.example/final#anchor")))
          ((cc/RedirectFollow h2)
+          (chk "cross-frag-stripped" (equal (whc/webhookurl-target (cc/clienthopreq-url h2)) "/final"))
           (chk "cross-keeps-accept" (hdr-has-kv (cc/clienthopreq-headers h2) "accept" "application/json"))
           (chk "cross-drops-auth" (not (hdr-has (cc/clienthopreq-headers h2) "authorization")))
           (chk "cross-drops-cookie" (not (hdr-has (cc/clienthopreq-headers h2) "cookie")))
