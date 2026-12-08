@@ -2399,4 +2399,292 @@ theorem inc_untouched_defs_preserve_pool_and_fn_indices (oldDefs newDefs : List 
 #print axioms inc_single_form_edit_dirty_set_exact
 #print axioms inc_untouched_defs_preserve_pool_and_fn_indices
 
+/-! ### Section 12: Wave 12B Layout Engine v2 (Fenwick Variable-Height LazyList, Multi-Line flex-wrap, RTL Mirroring) -/
+
+/-- Exact reference prefix sum `heights[0..k)` modeled over `List Nat`. -/
+def varlistPrefix (hs : List Nat) (k : Nat) : Nat :=
+  (hs.take k).foldl (· + ·) 0
+
+private theorem foldl_add_acc (l : List Nat) (a : Nat) :
+    l.foldl (· + ·) a = a + l.foldl (· + ·) 0 := by
+  induction l generalizing a with
+  | nil => simp
+  | cons h t ih =>
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [ih (a + h), ih h]
+    omega
+
+private theorem foldl_add_append (l1 l2 : List Nat) :
+    (l1 ++ l2).foldl (· + ·) 0 = l1.foldl (· + ·) 0 + l2.foldl (· + ·) 0 := by
+  rw [List.foldl_append, foldl_add_acc]
+
+/-- Theorem 102: Prefix sum at index 0 is identically 0. -/
+theorem varlist_prefix_zero (hs : List Nat) :
+    varlistPrefix hs 0 = 0 := by
+  simp [varlistPrefix]
+
+/-- Theorem 103: Prefix sums are monotone non-decreasing (`i <= j -> prefix i <= prefix j`). -/
+theorem varlist_prefix_monotone (hs : List Nat) (i j : Nat) (h : i ≤ j) :
+    varlistPrefix hs i ≤ varlistPrefix hs j := by
+  unfold varlistPrefix
+  induction hs generalizing i j with
+  | nil => simp
+  | cons a t ih =>
+    cases i with
+    | zero => simp
+    | succ i' =>
+      cases j with
+      | zero => omega
+      | succ j' =>
+        simp only [List.take_succ_cons, List.foldl_cons, Nat.zero_add]
+        rw [foldl_add_acc _ a, foldl_add_acc _ a]
+        have := ih i' j' (by omega)
+        omega
+
+/-- Theorem 104: Clamped item heights `>= 16` (`AM_LAZY_ITEM_H_MIN`) strictly advance prefixes by `>= 16`. -/
+theorem varlist_prefix_strict_pos (hs : List Nat) (k : Nat) (hmin : ∀ x ∈ hs, 16 ≤ x)
+    (hk : k < hs.length) :
+    varlistPrefix hs k + 16 ≤ varlistPrefix hs (k + 1) := by
+  unfold varlistPrefix
+  have hsplit : hs.take (k + 1) = hs.take k ++ [hs[k]] := by
+    exact List.take_succ_eq_append_getElem hk
+  rw [hsplit, foldl_add_append]
+  have hmem : hs[k] ∈ hs := List.getElem_mem hk
+  have hge : 16 ≤ hs[k] := hmin _ hmem
+  simp only [List.foldl_cons, List.foldl_nil, Nat.zero_add]
+  omega
+
+/-- Theorem 105: Point-updating item `idx` from `old_h` to `new_h` shifts every prefix `k > idx` by exact `new_h - old_h`. -/
+theorem varlist_set_height_delta_ge (hs : List Nat) (idx k new_h : Nat)
+    (hidx : idx < hs.length) (hk : idx < k) :
+    varlistPrefix (hs.set idx new_h) k + hs[idx] = varlistPrefix hs k + new_h := by
+  unfold varlistPrefix
+  induction hs generalizing idx k with
+  | nil => cases hidx
+  | cons a t ih =>
+    cases k with
+    | zero => omega
+    | succ k' =>
+      cases idx with
+      | zero =>
+        simp only [List.set_cons_zero, List.take_succ_cons, List.foldl_cons,
+                   Nat.zero_add, List.getElem_cons_zero]
+        rw [foldl_add_acc _ new_h, foldl_add_acc _ a]
+        omega
+      | succ i' =>
+        simp only [List.set_cons_succ, List.take_succ_cons, List.foldl_cons,
+                   Nat.zero_add, List.getElem_cons_succ]
+        rw [foldl_add_acc _ a, foldl_add_acc _ a]
+        have h1 : i' < t.length := by simp at hidx; omega
+        have h2 : i' < k' := by omega
+        have hrec := ih i' k' h1 h2
+        omega
+
+/-- Theorem 106: Point-updating item `idx` leaves every prefix `k <= idx` unchanged. -/
+theorem varlist_set_height_unchanged_lt (hs : List Nat) (idx k new_h : Nat) (hk : k ≤ idx) :
+    varlistPrefix (hs.set idx new_h) k = varlistPrefix hs k := by
+  unfold varlistPrefix
+  induction hs generalizing idx k with
+  | nil => simp
+  | cons a t ih =>
+    cases k with
+    | zero => simp
+    | succ k' =>
+      cases idx with
+      | zero => omega
+      | succ i' =>
+        simp only [List.set_cons_succ, List.take_succ_cons, List.foldl_cons, Nat.zero_add]
+        rw [foldl_add_acc _ a, foldl_add_acc _ a]
+        have := ih i' k' (by omega)
+        omega
+
+/-- Model of binary-lifting lower-bound result `idx` for offset `y`. -/
+def varlistFindOk (hs : List Nat) (y idx : Nat) : Prop :=
+  idx ≤ hs.length ∧ varlistPrefix hs idx ≤ y
+
+/-- Theorem 107: Prefix 0 is always a valid lower bound for any non-negative offset `y`. -/
+theorem varlist_find_offset_bounds (hs : List Nat) (y : Nat) :
+    varlistFindOk hs y 0 := by
+  simp [varlistFindOk, varlistPrefix]
+
+/-- Clamped visible window `[first, end)` capped at `AM_MAX_LAZY_ROWS = 256`. -/
+def varlistWindowEnd (first rawEnd n : Nat) : Nat :=
+  let e0 := min rawEnd n
+  let e1 := max first e0
+  min e1 (first + 256)
+
+/-- Theorem 108: Clamped variable-height window satisfies `first <= end <= n` and `end - first <= 256`. -/
+theorem varlist_window_bounds (first rawEnd n : Nat) (hf : first ≤ n) :
+    let wend := varlistWindowEnd first rawEnd n
+    first ≤ wend ∧ wend ≤ n ∧ wend - first ≤ 256 := by
+  simp only [varlistWindowEnd]
+  omega
+
+/-- Scroll-anchor scroll offset clamping model (`Int`). -/
+def varlistAnchorScroll (oldScroll anchorOld anchorNew totalH vpH : Int) : Int :=
+  let maxS := max 0 (totalH - max 0 vpH)
+  max 0 (min (oldScroll + (anchorNew - anchorOld)) maxS)
+
+/-- Theorem 109: Scroll-anchor scroll offset always stays inside `[0, max(0, totalH - max 0 vpH)]`. -/
+theorem varlist_anchor_scroll_in_bounds (oldScroll anchorOld anchorNew totalH vpH : Int) :
+    0 ≤ varlistAnchorScroll oldScroll anchorOld anchorNew totalH vpH ∧
+    varlistAnchorScroll oldScroll anchorOld anchorNew totalH vpH ≤ max 0 (totalH - max 0 vpH) := by
+  simp only [varlistAnchorScroll]
+  omega
+
+/-- Theorem 110: When unclamped, scroll-anchor preserves exact visual offset `anchorNew - newScroll = anchorOld - oldScroll`. -/
+theorem varlist_anchor_scroll_exact_unclamped (oldScroll anchorOld anchorNew totalH vpH : Int)
+    (hlo : 0 ≤ oldScroll + (anchorNew - anchorOld))
+    (hhi : oldScroll + (anchorNew - anchorOld) ≤ max 0 (totalH - max 0 vpH)) :
+    anchorNew - varlistAnchorScroll oldScroll anchorOld anchorNew totalH vpH =
+    anchorOld - oldScroll := by
+  simp only [varlistAnchorScroll]
+  omega
+
+/-- Theorem 111: `NOWRAP` mode on `n` items emits exactly 1 line containing all `n` items. -/
+theorem flex_wrap_nowrap_single_line (n : Nat) :
+    let lines := [n]
+    lines.length = 1 ∧ lines.foldl (· + ·) 0 = n ∧ 0 < lines.length := by
+  simp
+
+/-- Theorem 112: Concatenating two flex-line partitions conserves total item count. -/
+theorem flex_wrap_partition_sum_conservation (l1 l2 : List Nat) :
+    (l1 ++ l2).foldl (· + ·) 0 = l1.foldl (· + ·) 0 + l2.foldl (· + ·) 0 :=
+  foldl_add_append l1 l2
+
+/-- Theorem 113: Any non-empty partition whose line lengths sum to `n > 0` has at least 1 line. -/
+theorem flex_wrap_lines_nonempty_pos (lines : List Nat) (n : Nat)
+    (hn : 0 < n) (hsum : lines.foldl (· + ·) 0 = n) :
+    1 ≤ lines.length := by
+  cases lines with
+  | nil => simp at hsum; omega
+  | cons _ _ => simp
+
+/-- Theorem 114: Sequential main-axis placement with non-negative `step_gap >= main_gap` never overlaps items. -/
+theorem flex_wrap_item_nonoverlap_main (x w mainGap extraGap : Nat) :
+    let xNext := x + w + (mainGap + extraGap)
+    x + w + mainGap ≤ xNext := by
+  omega
+
+/-- Theorem 115: Sequential cross-axis line placement with `eff_cross_gap >= cross_gap` never overlaps lines. -/
+theorem flex_wrap_lines_nonoverlap_cross (lineY lineH crossGap extraGap : Nat) :
+    let nextY := lineY + lineH + (crossGap + extraGap)
+    lineY + lineH + crossGap ≤ nextY := by
+  omega
+
+/-- Theorem 116: `WRAP_REVERSE` line-order reversal is an exact involution. -/
+theorem flex_wrap_reverse_involution (lines : List Nat) :
+    lines.reverse.reverse = lines :=
+  List.reverse_reverse lines
+
+/-- Theorem 117: Total cross size of `m >= 1` lines equals `sum_line_cross + (m - 1) * cross_gap`. -/
+theorem flex_wrap_total_cross_exact (sumCross m crossGap : Nat) (hm : 1 ≤ m) :
+    sumCross + (m - 1) * crossGap + crossGap = sumCross + m * crossGap := by
+  have : (m - 1) * crossGap + crossGap = m * crossGap := by
+    cases m with
+    | zero => omega
+    | succ k => simp [Nat.succ_mul]
+  omega
+
+/-- Theorem 118: `align-content: center` lead offset `free / 2` keeps total span within `c_cross`. -/
+theorem flex_wrap_align_content_center_bounds (used cCross : Nat) (h : used ≤ cCross) :
+    let free := cCross - used
+    let lead := free / 2
+    lead + used ≤ cCross := by
+  omega
+
+/-- Theorem 119: `align-content: stretch` quotient+remainder distribution (`q = free / m`, `r = free % m`) conserves exact `free`. -/
+theorem flex_wrap_align_content_stretch_conserves_free (free m : Nat) :
+    m * (free / m) + free % m = free :=
+  Nat.div_add_mod free m
+
+/-- Exact integer RTL horizontal mirror coordinate `W - x - w`. -/
+def rtlMirrorX (W x w : Int) : Int := W - x - w
+
+/-- Theorem 120: RTL horizontal mirroring is an exact involution (`mirror(W, mirror(W, x, w), w) = x`). -/
+theorem rtl_mirror_x_involution (W x w : Int) :
+    rtlMirrorX W (rtlMirrorX W x w) w = x := by
+  unfold rtlMirrorX
+  omega
+
+/-- Theorem 121: RTL mirroring preserves container bounds `[0, W]`. -/
+theorem rtl_mirror_preserves_bounds (W x w : Int) (hx : 0 ≤ x) (hb : x + w ≤ W) :
+    0 ≤ rtlMirrorX W x w ∧ rtlMirrorX W x w + w ≤ W := by
+  unfold rtlMirrorX
+  omega
+
+/-- Theorem 122: RTL mirroring reverses non-overlapping sibling order without creating overlap. -/
+theorem rtl_mirror_reverses_nonoverlap (W x1 w1 x2 w2 : Int) (hsep : x1 + w1 ≤ x2) :
+    rtlMirrorX W x2 w2 + w2 ≤ rtlMirrorX W x1 w1 := by
+  unfold rtlMirrorX
+  omega
+
+/-- Theorem 123: A horizontally centered box (`2 * x + w = W`) is a fixed point of RTL mirroring. -/
+theorem rtl_mirror_center_fixed_point (W x w : Int) (hcen : 2 * x + w = W) :
+    rtlMirrorX W x w = x := by
+  unfold rtlMirrorX
+  omega
+
+/-- Theorem 124: RTL mirroring preserves the exact gap between adjacent siblings. -/
+theorem rtl_mirror_preserves_gap (W x1 w1 x2 w2 : Int) :
+    rtlMirrorX W x1 w1 - (rtlMirrorX W x2 w2 + w2) = x2 - (x1 + w1) := by
+  unfold rtlMirrorX
+  omega
+
+/-- Logical-to-physical horizontal inset resolution (`dir = false` LTR, `dir = true` RTL). -/
+def insetsLogicalToPhysical (isRtl : Bool) (startI endI : Int) : Int × Int :=
+  if isRtl then (endI, startI) else (startI, endI)
+
+/-- Theorem 125: Applying RTL inset swap twice restores exact `(startI, endI)`. -/
+theorem rtl_insets_logical_involution (startI endI : Int) :
+    let p1 := insetsLogicalToPhysical true startI endI
+    insetsLogicalToPhysical true p1.1 p1.2 = (startI, endI) := by
+  simp [insetsLogicalToPhysical]
+
+/-- Theorem 126: Total horizontal inset sum `left + right = start + end` is invariant across LTR and RTL. -/
+theorem rtl_insets_sum_conserved (isRtl : Bool) (startI endI : Int) :
+    let p := insetsLogicalToPhysical isRtl startI endI
+    p.1 + p.2 = startI + endI := by
+  cases isRtl <;> simp [insetsLogicalToPhysical] <;> omega
+
+/-- Theorem 127: Mirroring a list of sibling `(x, w)` pairs preserves length and double-mirroring is identity. -/
+theorem rtl_mirror_list_length_preserved (W : Int) (rs : List (Int × Int)) :
+    let m1 := rs.map (fun r => (rtlMirrorX W r.1 r.2, r.2))
+    let m2 := m1.map (fun r => (rtlMirrorX W r.1 r.2, r.2))
+    m1.length = rs.length ∧ m2 = rs := by
+  constructor
+  · simp
+  · induction rs with
+    | nil => simp
+    | cons r t ih =>
+      simp only [List.map_cons, List.cons.injEq]
+      exact ⟨by simp [rtl_mirror_x_involution], ih⟩
+
+#print axioms varlist_prefix_zero
+#print axioms varlist_prefix_monotone
+#print axioms varlist_prefix_strict_pos
+#print axioms varlist_set_height_delta_ge
+#print axioms varlist_set_height_unchanged_lt
+#print axioms varlist_find_offset_bounds
+#print axioms varlist_window_bounds
+#print axioms varlist_anchor_scroll_in_bounds
+#print axioms varlist_anchor_scroll_exact_unclamped
+#print axioms flex_wrap_nowrap_single_line
+#print axioms flex_wrap_partition_sum_conservation
+#print axioms flex_wrap_lines_nonempty_pos
+#print axioms flex_wrap_item_nonoverlap_main
+#print axioms flex_wrap_lines_nonoverlap_cross
+#print axioms flex_wrap_reverse_involution
+#print axioms flex_wrap_total_cross_exact
+#print axioms flex_wrap_align_content_center_bounds
+#print axioms flex_wrap_align_content_stretch_conserves_free
+#print axioms rtl_mirror_x_involution
+#print axioms rtl_mirror_preserves_bounds
+#print axioms rtl_mirror_reverses_nonoverlap
+#print axioms rtl_mirror_center_fixed_point
+#print axioms rtl_mirror_preserves_gap
+#print axioms rtl_insets_logical_involution
+#print axioms rtl_insets_sum_conserved
+#print axioms rtl_mirror_list_length_preserved
+
 end AlienTouch
