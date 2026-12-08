@@ -9,8 +9,8 @@
 ;;;      extracted by one self-contained C11 translation unit per header, so their PTX is audited too.
 ;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 13 pure foundational ML modules,
 ;;;      plus a `--strict-types` external caller of ml.featprep dense fitting.
-;;;   4. `-Wall -Wextra -Werror` builds and CPU self-tests of the standalone ALDW streaming, Shampoo
-;;;      and RecSys e2e C ABI harnesses (their live CUDA parts run only where a GPU is present).
+;;;   4. `-Wall -Wextra -Werror` builds and CPU self-tests of the standalone ALDW streaming, Shampoo,
+;;;      RecSys e2e and jagged BMM/attention C ABI harnesses (live CUDA parts run only with a GPU).
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
 
@@ -144,6 +144,18 @@
                                                                     (list "RT_A_PTX"))))
                             0)
                         'ok)))
+  (assert-true "standalone extractor includes its header before any libc header"
+               (let ((src (build-standalone-dumper-c-src "rt_x_ptx.h" (list "RT_A_PTX"))))
+                 (and (fx= (string-find src "#include \"rt_x_ptx.h\"\n" 0) 0)
+                      (fx> (string-find src "#include <stdio.h>" 0) 0))))
+  (assert-true "runtime extractor includes only alien_ml_rt.c"
+               (let ((incs (local-includes-lines (s/split-lines (build-dumper-c-src nil)) nil)))
+                 (and (fx= (length incs) 1) (equal (car incs) "alien_ml_rt.c"))))
+  (assert-true "PTX extractors link libm, libdl and pthread"
+               (let ((cmd (extractor-cc-cmd "cc" "x.c" "x")))
+                 (and (not (null (member "-lm" cmd)))
+                      (not (null (member "-ldl" cmd)))
+                      (not (null (member "-lpthread" cmd))))))
   (let* ((entries (sys-readdir "lib/ml"))
          (cnt (scan-ml-hygiene-loop "lib/ml" entries 0)))
     (assert-true "lib/ml has >= 75 .aln modules" (fx>= cnt 75))
@@ -323,16 +335,17 @@
        "          }\n"
        "}\n\n"))
 
-;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c plus standalone PTX headers
-;; and writes every embedded and generated PTX module.
+;; Return the C11 compile-and-link command shared by every PTX extractor, so the runtime and
+;; standalone extractors always link the same libm, libdl and pthread set.
+(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str)) -> (list str)
+  (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path "-lm" "-ldl" "-lpthread"))
+
+;; Build the C11 extractor source that includes only ext/ml/alien_ml_rt.c and writes every embedded
+;; and generated PTX module of its include closure; standalone headers get their own extractors.
 (def- build-dumper-c-src ((syms (list str))) -> str
   (cat "#define main alien_ml_rt_disabled_main\n"
        "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n"
-       "#include \"rt_cuda_shampoo_ptx.h\"\n"
-       "#include \"rt_dw_stream_ptx.h\"\n"
-       "#include \"rt_recsys_e2e_ptx.h\"\n"
-       "#include \"rt_recsys_e2e_fp8.h\"\n\n"
+       "#undef main\n\n"
        "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
        (dump-if-ptx-body-c-src)
        (decode-variants-c-src)
@@ -364,10 +377,11 @@
        "  printf(\"%s\\n\", name);\n"
        "}\n\n"))
 
-;; Build the C11 extractor for one standalone header, which must compile on its own.
+;; Build the C11 extractor for one standalone header, which must compile on its own. The header comes
+;; first so its own feature-test macros (such as `_GNU_SOURCE`) apply before any libc header.
 (def- build-standalone-dumper-c-src ((header str) (syms (list str))) -> str
-  (cat "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "#include \"" header "\"\n\n"
+  (cat "#include \"" header "\"\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n"
        "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
        (dump-if-ptx-body-c-src)
        "int main(int argc, char **argv) {\n"
@@ -387,7 +401,7 @@
            (c-path (sh/path-join td (cat "dump_" stem ".c")))
            (bin-path (sh/path-join td (cat "dump_" stem)))
            (_w (sh/write-atomic c-path (build-standalone-dumper-c-src header (cdr (car groups))) 384))
-           (comp (sh/exec-cmd (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path) "")))
+           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path) "")))
       (if (not (fx= (at comp 0) 0))
         (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
                     "alien_ml_rt.c include closure must be self-contained): " (at comp 2)))
@@ -600,7 +614,7 @@
                     (let* ((c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
                            (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
-                           (comp (sh/exec-cmd (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path "-lm" "-ldl" "-lpthread") "")))
+                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path) "")))
                       (if (not (fx= (at comp 0) 0))
                         (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
                         nil)
@@ -703,12 +717,13 @@
 ;; Gate 4: CPU self-tests of the standalone ext/ml C ABIs whose PTX Gate 2 extracts standalone
 ;; ---------------------------------------------------------------------------
 
-;; Return the (label source run-arg) C harnesses of the standalone ALDW streaming, Shampoo and
-;; RecSys e2e ABIs. No other suite builds or runs them; each skips its live CUDA part without a GPU.
+;; Return the (label source run-arg) C harnesses of the standalone ALDW streaming, Shampoo, RecSys e2e
+;; and jagged BMM/attention ABIs. No other suite runs them; each skips its live CUDA part without a GPU.
 (def- standalone-c-harnesses () -> (list (list str))
   (list (list "dw_stream" "ext/ml/test_rt_dw_stream.c" "")
         (list "shampoo" "ext/ml/test_rt_cuda_shampoo.c" "")
-        (list "recsys_e2e" "ext/ml/alien_recsys_e2e.c" "--self-test-cpu")))
+        (list "recsys_e2e" "ext/ml/alien_recsys_e2e.c" "--self-test-cpu")
+        (list "jagged_bmm_attn" "ext/ml/test_rt_cuda_jagged_bmm_attn.c" "")))
 
 ;; Build one harness into td with the ml-runtime warning flags and run it, raising on any failure.
 (def- run-c-harness ((cc str) (td str) (h (list str))) -> bool (!fs !exec !try)
