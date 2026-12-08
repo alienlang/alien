@@ -934,7 +934,7 @@ $(DB_MOBILE_JOBS_GUARD)
 endif
 test-db-mobile: build/alien-compiler build/alien build/alien-run
 	$(DB_MOBILE_JOBS_GUARD)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(DB_MOBILE_TEST_JOBS)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(strip $(DB_MOBILE_TEST_JOBS))
 
 # Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/ALIEN-AUDIO-DSP-DESIGN.md). Without lean the
 # Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
