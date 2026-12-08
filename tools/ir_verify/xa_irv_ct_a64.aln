@@ -130,7 +130,7 @@
 ;; Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 ;; lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 (def xca-keep-rs (r a)
-  (let ((rs (if (null (xct-so a)) (xct-rs a) (xct-rs-add-unk (xct-rs a)))))
+  (let ((rs (xct-mem-rs a)))
     (if (null rs) r (xct-with-po (xct-with-rs r rs nil) nil))))
 
 ;; movz / movn / movk rd, imm, lsl #16*hw.
@@ -155,12 +155,13 @@
 ;;; Integer data processing
 ;;; ---------------------------------------------------------------------------
 
-;; Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+;; Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+;; shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 (def xca-shift-av (av (kind str) (k i64))
   (cond
     ((fx= k 0) av)
-    ((and (xct-known-p av) (equal kind "lsl") (fx< (fx+ k 16) 60)) (xct-with-rs (xct-const (fxshl (xct-ko av) k)) (xct-rs av) nil))
-    ((and (xct-known-p av) (not (equal kind "lsl"))) (xct-with-rs (xct-const (fxshr (xct-ko av) k)) (xct-rs av) nil))
+    ((and (xct-known-p av) (equal kind "lsl") (fx< (fx+ k 16) 60)) (xct-with-rs (xct-const (fxshl (xct-ko av) k)) (xct-mem-rs av) nil))
+    ((and (xct-known-p av) (not (equal kind "lsl"))) (xct-with-rs (xct-const (fxshr (xct-ko av) k)) (xct-mem-rs av) nil))
     ((equal kind "lsl") (xct-shl-k av k))
     ((equal kind "lsr") (xct-with-nn (xct-shr-k av k nil)))
     (t (xct-shr-k av k t))))
@@ -286,11 +287,12 @@
          (st1 (xca-wz st d r nvn)))
     (values c (if (and (fx= lsl-k 3) (xct-fx a) (not (null vn)) (not (fx= d 31))) (xcb-set-sh3 st1 nvn vn) st1) 0 nil)))
 
-;; Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+;; Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+;; loses its offset (xct-mem-rs).
 (def xca-ubfx (a (w i64))
   (let ((r (cond
              ((fx<= w 16) (xct-and a (xct-const (fx- (fxshl 1 w) 1))))
-             (t (xct-mk (xct-s a) (xct-kz a) (xct-ko a) nil (fx<= w 60) (xct-rs a) nil)))))
+             (t (xct-mk (xct-s a) (xct-kz a) (xct-ko a) nil (fx<= w 60) (xct-mem-rs a) nil)))))
     (xct-with-nn r)))
 
 ;; Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
@@ -501,8 +503,9 @@
       (t (bind (c2 av) (xcb-load c st b ix disp w signed-p idx)
            (values c2 (if (fx= dst 31) st (xcb-set-vn st dst av vn)) 0 nil))))))
 
-;; An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
-;; stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+;; An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+;; (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+;; stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 (def xca-tc-region-join ((c xai-cfg-map) v)
   (let ((r (get (get c "store") "tcb")))
     (if (or (get c "unkst") (and (not (null r)) (not (null (or (at r 0) (at r 1))))))
@@ -513,25 +516,21 @@
 (def xca-tc-p (b) -> bool
   (let ((rs (xct-rs b))) (and (not (null rs)) (has rs "tcb"))))
 
-;; Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-;; block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-;; of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-;; slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+;; Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+;; (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+;; secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+;; value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+;; as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+;; and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
 (def xca-st ((c xai-cfg-map) st (idx i64) (b i64) (ix i64) (disp i64) (w i64) v)
   (let* ((base (xcb-reg st b))
          (tco (if (fx< ix 0) (xca-tc-off base disp) nil))
          (tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix)))))
-         (fix-ok (and (not (null tco)) (fx= w 8) (or (xct-tc-fix-slot-p tco v) (and (xct-tc-val-slot-p tco) (not (xct-s v))))))
-         (c1 (if (and tc-p (or (xct-s v) (xct-store-taint c v)) (not fix-ok))
-               (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
-               c)))
+         (c1 (if tc-p (xcb-tc-store-check c tco w v (xcb-where c idx)) c)))
     (cond
       ((not (null tco))
-       (let* ((c2 (xcb-addr-check c1 st b ix idx))
-              (c3 (xav-list-fold (lambda ((acc xai-cfg-map) (s i64)) -> xai-cfg-map
-                                   (put acc "gs" (put (get acc "gs") s (xct-join (get (get acc "gs") s) v))))
-                                 c2 (xcb-span tco w))))
-         (values c3 (if (and (fx= (fxand tco 7) 0) (fx= w 8)) (xcb-tc-path-store st tco v) (xcb-drop-tc st)) 0 nil)))
+       (let ((c2 (xcb-addr-check c1 st b ix idx)))
+         (values (xcb-tc-gs-store c2 tco w v) (xcb-tc-store-path st tco w v) 0 nil)))
       (t (bind (c2 st2) (xcb-store c1 st b ix disp w v idx) (values c2 (if tc-p (xcb-drop-tc st2) st2) 0 nil))))))
 
 ;; Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset
@@ -681,11 +680,16 @@
 
 ;; Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 (def xca-rt-call ((c xai-cfg-map) st (name str) (idx i64))
-  (bind (c2 r handled) (xct-rt-apply c name (xca-arg-avs st) (cat (get c "fn") "@" (str idx)) (xcb-where c idx))
-    (cond
-      ((not handled) (values (xct-viol c2 (cat (xcb-where c idx) ": call to unaudited runtime helper " name " (fail closed)")) nil))
-      ((null r) (values c2 nil))
-      (t (values c2 (xcb-drop-tc (xcb-set-flags (xcb-set (xcb-set (xca-clobber st 0) 0 r) 30 (xct-pub)) t nil)))))))
+  (let ((where (xcb-where c idx))
+        (args (xca-arg-avs st))
+        (site (cat (get c "fn") "@" (str idx))))
+    (bind (c2 r handled) (xct-rt-apply c name args site where)
+      (cond
+        ((not handled) (values (xct-viol c2 (cat where ": call to unaudited runtime helper " name " (fail closed)")) nil))
+        ((null r) (values c2 nil))
+        (t (bind (c3 st3) (xcb-rt-unk-write c2 (xca-clobber st 0) name args where)
+             (bind (c4 st4 r4) (xcb-rt-consume c3 st3 name args r site where)
+               (values c4 (xcb-drop-tc-words (xcb-set-flags (xcb-set (xcb-set st4 0 r4) 30 (xct-pub)) t nil))))))))))
 
 ;; bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 (def xca-step-call ((c xai-cfg-map) st ins (idx i64))
@@ -802,8 +806,17 @@
 ;;; Dispatcher and entry state
 ;;; ---------------------------------------------------------------------------
 
-;; Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
+;; Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+;; does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+;; writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 (def xca-step ((c xai-cfg-map) st ins (idx i64))
+  (bind (c2 st2 ctl tgt) (xca-step-op c st ins idx)
+    (if (or (null st2) (xct-same-p (xcb-reg st 28) (xcb-reg st2 28)))
+      (values c2 st2 ctl tgt)
+      (values (xct-viol c2 (cat (xcb-where c idx) ": write to the TCB register x28 (fail closed)")) st2 ctl tgt))))
+
+;; Per-opcode dispatch of xca-step.
+(def xca-step-op ((c xai-cfg-map) st ins (idx i64))
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
       ((not (symbolp op)) (values (xct-viol c (cat (xcb-where c idx) ": malformed AArch64 MIR instruction")) st 3 nil))
@@ -874,11 +887,14 @@
         (else nil))))
 
 ;; Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
-;; parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+;; parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+;; "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
 (def xca-entry-state ((avs list) ps)
   (let* ((regs (xca-entry-pub-loop 0 (map)))
          (regs2 (xcb-bind-typed-args regs (list 0 1 2 3 4 5 6 7) (list 32 33 34 35 36 37 38 39) ps avs)))
-    (vec (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
+    (vec (put (put (put (put (put regs2 27 (xct-hp-entry-av)) 28 (xca-tc-av)) 31 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av))
+              "sbfree" (xcb-sbfree0))
+         (vec nil nil nil) (map) (map))))
 
 ;; Public values for register keys k..63.
 (def xca-entry-pub-loop ((k i64) (m xct-amap)) -> xct-amap

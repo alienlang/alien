@@ -121,8 +121,8 @@
       ((fx= (fxand w 534773760) 444596224) (xcl-a4 (xcl-az rd) (cons 80 (xav-append-fast (xcl-az rn) (xcl-az rm))) "csel"))
       (t (xcl-a64-dpr2 w rd rn rm)))))
 
-;; Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-;; 3-source multiplies.
+;; Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+;; pointer authentication fails closed), 3-source multiplies.
 (def xcl-a64-dpr2 ((w i64) (rd i64) (rn i64) (rm i64))
   (cond
     ((fx= (fxand w 1608515584) 448790528)
@@ -134,6 +134,9 @@
     ((fx= (fxand w 1608515584) 1522532352)
      (let ((o (xcl-ab w 10 6)))
        (cond
+         ;; A nonzero opcode2 (bits 20..16) is the pointer-authentication family (PACIA/AUTIA/PACDA/..., which also read
+         ;; Xd), and S = 1 is unallocated: neither is rbit/rev/clz/cls.
+         ((or (not (fx= (xcl-ab w 16 5) 0)) (fx= (xcl-ab w 29 1) 1)) (xcl-bad 4 "unmodeled 1-source (pointer authentication)"))
          ((fx<= o 3) (xcl-a4 (xcl-az rd) (xcl-az rn) "rbit/rev"))
          ((fx<= o 5) (xcl-ins 4 13 (xcl-az rd) (xcl-az rn) nil -1 "clz/cls"))
          (t (xcl-bad 4 "unmodeled 1-source")))))
@@ -229,6 +232,7 @@
        (xcl-bad 4 "fsqrt (variable latency)"))
       ((fx= (fxand w 2671643648) 236980224)
        (let ((o (xcl-ab w 12 5)))
+         ;; suqadd/usqadd (3) and sadalp/uadalp (6) accumulate into vd; xtn2/sqxtn2/fcvtn2 (Q = 1) keep its low half.
          (xcl-a4 (list rd) (if (or (fx= o 3) (fx= o 6) (and (member o '(18 20 22)) (fx= (xcl-ab w 30 1) 1))) (list rd rn) (list rn)) "simd 2-misc")))
       ((fx= (fxand w 2671643648) 238028800) (xcl-a4 (list rd) (list rn) "simd across"))
       ((fx= (fxand w 2682291200) 234882048) (xcl-a64-copy w rd rn))
@@ -246,14 +250,15 @@
       (t (xcl-bad 4 (cat "unmodeled SIMD/FP word 0x" (xcl-hex w)))))))
 
 ;; Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-;; saba/uaba and fmla also read the destination.
+;; saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 (def xcl-a64-3same ((w i64) (rd i64) (rn i64) (rm i64))
   (let ((o (xcl-ab w 11 5)) (u (xcl-ab w 29 1)) (sz (xcl-ab w 22 2)))
     (cond
       ((and (fx= o 31) (fx= u 1) (fx< sz 2)) (xcl-bad 4 "fdiv (variable-latency divide)"))
       ((and (fx= o 3) (fx= u 1) (fx= sz 0) (fx= rn rm)) (xcl-pub 4 (list rd) 0 "eor zero"))
       ((and (fx= o 3) (fx= u 0) (fx= sz 2) (fx= rn rm)) (xcl-ins 4 1 (list rd) (list rn) nil -1 "mov"))
-      ((or (and (fx= o 3) (fx= u 1) (fx> sz 0)) (fx= o 15) (fx= o 18) (fx= o 25)) (xcl-a4 (list rd) (list rd rn rm) "simd 3-same acc"))
+      ((or (and (fx= o 3) (fx= u 1) (fx> sz 0)) (fx= o 15) (fx= o 18) (fx= o 25) (and (fx= o 29) (fx= u 0)))
+       (xcl-a4 (list rd) (list rd rn rm) "simd 3-same acc"))
       (t (xcl-a4 (list rd) (list rn rm) "simd 3-same")))))
 
 ;; Advanced SIMD copy: dup (element / general), ins (general / element), smov, umov.
@@ -372,7 +377,21 @@
     (list "aarch64" "ff4300d1 0000c03d e003803d 00e4006f e1030011 2000803d ff430091 c0035fd6" nil "missing zeroization")
     (list "x86-64" "4883ec20 4889642410 4889642418 488b442414 f30f6f07 f30f7f0424 660fefc0 f30f7f00 4883c420 c3" nil "missing zeroization")
     (list "aarch64" "ff8300d1 e1030091 e10b00f9 e2434039 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6" nil "missing zeroization")
-    (list "aarch64" "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6" nil "missing zeroization")))
+    (list "aarch64" "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6" nil "missing zeroization")
+    ;; PACIA / AUTIA x0, x2 transform x0 in place: decoded as rbit / clz of x2 they laundered the secret x0.
+    (list "aarch64" "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6" nil "pointer authentication")
+    (list "aarch64" "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6" nil "pointer authentication")
+    ;; SADALP and FMLAL / FMLSL accumulate into vd, so the secret v0 survives them (a later wipe passes).
+    (list "aarch64" "0000c03d 01e4006f 2068204e 01e4006f c0035fd6" nil "secret left in v0")
+    (list "aarch64" "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6" t "")
+    (list "aarch64" "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6" nil "secret left in v0")
+    (list "aarch64" "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6" nil "secret left in v0")
+    ;; 66-prefixed jcc rel32 is 5 bytes on AMD (rel16), so `00 00` (add [rax], al through the secret rax) would run.
+    (list "x86-64" "488b07 31c9 660f8500000000 c3" nil "operand-size prefixed")
+    (list "x86-64" "66eb00 c3" nil "operand-size prefixed")
+    (list "x86-64" "66c3" nil "operand-size prefixed")
+    (list "x86-64" "f3c3" t "")
+    (list "x86-64" "31c9 480f8500000000 c3" t "")))
 
 ;; True when some message of errs contains needle.
 (def xcl-errs-has (errs (needle str)) -> bool
