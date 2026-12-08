@@ -5,11 +5,11 @@
 (module browser.css_parse
   (export CssDecl make-cssdecl cssdecl-p cssdecl-prop cssdecl-val cssdecl-important
           CssRule make-cssrule cssrule-p cssrule-selector cssrule-specificity cssrule-decls cssrule-order
-          CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found
+          CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index
           CompiledRule make-compiledrule compiledrule-rule compiledrule-sel
           css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-specificity-of
           css-color-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var
-          css-rule-bucket-key css-cascade-decls-for-html-node css-cascade-decls-for-elem
+          css-rule-bucket-key css-index-rules css-cascade-decls-for-html-node css-cascade-decls-for-elem
           css-compile-sheet-selectors
           css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node)
 
@@ -34,10 +34,12 @@
     (decls (list CssDecl))
     (order i64))
 
-  ;; Parsed stylesheet plus every url(...) / @import URL encountered (for security mediation!).
+  ;; Parsed stylesheet, every url(...) / @import URL encountered (for security mediation), and a fast
+  ;; bucketed rule index keyed by #id, .class, t:tag and * universal rules for O(1) candidate lookup.
   (struct CssSheet
     (rules (list CssRule))
-    (urls-found (list str)))
+    (urls-found (list str))
+    (index (map str (list CssRule))))
 
   ;; CssRule paired with an optional pre-compiled Selectors Level 4 CssSelector for fast matching.
   (struct CompiledRule
@@ -386,8 +388,8 @@
                  (vn (len vl))
                  (imp (and (>= vn 10) (equal (sub vl (- vn 10) vn) "!important")))
                  (val (if imp (trim (sub v0 0 (- vn 10))) v0))
-                 (us (extract-all-urls val)))
-            (parse-decls-loop (cdr items) (cons (make-cssdecl prop val imp) decls) (append (reverse us) urls)))))))
+                 (us (if (fx< (find-b val 0 (len val) 40) 0) nil (extract-all-urls val))))
+            (parse-decls-loop (cdr items) (cons (make-cssdecl prop val imp) decls) (if (null us) urls (append (reverse us) urls))))))))
 
   ;; Declarations and URLs of an inline `style="..."` attribute, comments stripped first as for a stylesheet.
   (def css-parse-inline-decls ((raw str)) -> (pair (list CssDecl) (list str))
@@ -453,6 +455,11 @@
           (if (> acc 1000000) acc (read-dec-px s (+ i 1) n (+ (* acc 10) (- b 48))))
           acc))))
 
+  ;; Build a CssSheet with its fast bucketed rule index populated once at parse time.
+  (def- finish-sheet ((rules-rev (list CssRule)) (urls-rev (list str))) -> CssSheet
+    (let ((rs (reverse rules-rev)))
+      (make-csssheet rs (reverse urls-rev) (css-index-rules rs))))
+
   ;; Main stylesheet parser loop with work/rule caps and @media/@import handling.
   ;; forg t (forgiving mode) truncates at the nesting and rule caps, closes unterminated blocks at the end of the
   ;; sheet, and reads @layer / @supports blocks transparently instead of failing.
@@ -460,10 +467,10 @@
                            (rules (list CssRule)) (urls (list str)) (depth i64) (forg bool)) -> (res/Result CssSheet str)
     (let ((i (trim-l s i0 n)))
       (cond
-        ((>= i n) (res/Ok (make-csssheet (reverse rules) (reverse urls))))
+        ((>= i n) (res/Ok (finish-sheet rules urls)))
         ((or (> depth 8) (>= ord max-rules))
          (if forg
-           (res/Ok (make-csssheet (reverse rules) (reverse urls)))
+           (res/Ok (finish-sheet rules urls))
            (res/Err (if (> depth 8) "ERR_LIMIT: @media nesting exceeds depth 8" "ERR_LIMIT: CSS rules exceed max_styles"))))
         ((= (byte s i) 64)
          ;; @-rule (@media, @import, @font-face): a statement ends at its first `;` and a block rule opens at its first
@@ -471,7 +478,7 @@
          ;; (`@import url(x)` with no `;`) still reports its URLs.
          (let ((lb (find-unquoted s i n 123 59)))
            (cond
-             ((< lb 0) (res/Ok (make-csssheet (reverse rules) (reverse (append (reverse (extract-all-urls (sub s i n))) urls)))))
+             ((< lb 0) (res/Ok (finish-sheet rules (append (reverse (extract-all-urls (sub s i n))) urls))))
              ((= (byte s lb) 59)
               (let ((us (extract-all-urls (sub s i lb))))
                 (parse-sheet-loop s (+ lb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg)))
@@ -501,7 +508,7 @@
         (t
          (let ((lb (find-unquoted s i n 123 123)))
            (if (< lb 0)
-             (res/Ok (make-csssheet (reverse rules) (reverse urls)))
+             (res/Ok (finish-sheet rules urls))
              (let ((rb0 (find-matching-brace s (+ lb 1) n 1)))
                (if (and (< rb0 0) (not forg))
                  (res/Err "ERR_CSS: unclosed ruleset block")
@@ -511,7 +518,7 @@
                         (dp (parse-decls-loop (split-top body 59) nil nil))
                         (ar (add-sel-rules (split-top sel-raw 44) (car dp) ord rules)))
                    (parse-sheet-loop s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar)
-                                     (append (reverse (cdr dp)) urls) depth forg))))))))))
+                                     (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls)) depth forg))))))))))
 
   ;; Parse a CSS stylesheet string with BrowserLimits and viewport/theme env.
   (def css-parse-stylesheet ((raw str) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
@@ -533,7 +540,7 @@
            (clean (strip-css-comments raw)))
       (match (parse-sheet-loop clean 0 (len clean) vw-px dark 0 (* (lim/browserlimits-max-styles l) 4) nil nil 0 t)
         ((res/Ok sh) sh)
-        ((res/Err _) (make-csssheet nil nil)))))
+        ((res/Err _) (make-csssheet nil nil (map))))))
 
   ;; Check whether a single compound selector matches (tag, id, class-list).
   (def- str-in-list? ((x str) (xs (list str))) -> bool
@@ -799,19 +806,55 @@
     (let ((sp (split-imp-rev ds nil nil)))
       (cons (reverse (car sp)) (reverse (cdr sp)))))
 
+  ;; Bucket index of rules keyed by lowercase rightmost-compound bucket (`#id`, `.class`, `t:tag`, `*`).
+  (def- index-rules-go ((rs (list CssRule)) (acc (map str (list CssRule)))) -> (map str (list CssRule))
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (k (css-rule-bucket-key (bytes-ascii-downcase (cssrule-selector r)))))
+        (index-rules-go (cdr rs) (put acc k (cons r (get-or acc k nil)))))))
+
+  ;; Build a fast bucketed rule index for O(1) candidate lookup by id, class, tag and universal rules.
+  (def css-index-rules ((rs (list CssRule))) -> (map str (list CssRule))
+    (index-rules-go rs (map)))
+
+  ;; Prepend list xs onto acc without allocating when xs is empty.
+  (def- prepend-rules ((xs (list CssRule)) (acc (list CssRule))) -> (list CssRule)
+    (if (null xs) acc (prepend-rules (cdr xs) (cons (car xs) acc))))
+
+  ;; Append class-bucket candidate rules for each class in cls (skipping empty buckets).
+  (def- elem-cls-cands ((idx (map str (list CssRule))) (cls (list str)) (acc (list CssRule))) -> (list CssRule)
+    (if (null cls)
+      acc
+      (elem-cls-cands idx (cdr cls)
+        (prepend-rules (get-or idx (cat "." (bytes-ascii-downcase (car cls))) nil) acc))))
+
+  ;; Candidate rules from the stylesheet's bucket index for (tag, id-val, classes) plus universal `*` rules.
+  (def- elem-candidates ((sheet CssSheet) (tag str) (id-val str) (classes (list str))) -> (list CssRule)
+    (let* ((idx (csssheet-index sheet))
+           (c0 (get-or idx "*" nil))
+           (c1 (prepend-rules (get-or idx (cat "t:" (bytes-ascii-downcase tag)) nil) c0))
+           (c2 (if (= (len id-val) 0) c1 (prepend-rules (get-or idx (cat "#" (bytes-ascii-downcase id-val)) nil) c1))))
+      (elem-cls-cands idx classes c2)))
+
   ;; Resolve final ComputedStyle + display:none boolean for an element sorted by (important, specificity, order).
   (def css-resolve-style-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits))
       -> (res/Result (pair ast/ComputedStyle bool) str)
-    (let ((l (lim/browser-clamp-limits limits)))
-      (match (collect-matched-rules (csssheet-rules sheet) tag id-val classes 0
-                                    (lim/browserlimits-max-selector-work l) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok sorted-rules)
-         (let* ((pr (flatten-rule-decls sorted-rules nil nil))
-                (isp (split-imp inline-decls))
-                (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
-           (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))))))
+    (if (null (csssheet-rules sheet))
+      (let* ((isp (split-imp inline-decls))
+             (all-decls (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
+        (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))
+      (let ((l (lim/browser-clamp-limits limits))
+            (cands (elem-candidates sheet tag id-val classes)))
+        (match (collect-matched-rules cands tag id-val classes 0
+                                      (lim/browserlimits-max-selector-work l) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sorted-rules)
+           (let* ((pr (flatten-rule-decls sorted-rules nil nil))
+                  (isp (split-imp inline-decls))
+                  (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
+             (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil))))))))
 
   ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4, sorted by
   ;; `rule-before?` (acc holds the matches reversed).
@@ -1040,24 +1083,33 @@
   ;; work budget keeps only the inline declarations.
   (def css-cascade-decls-for-html-node ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                                         (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
-    (let* ((l (lim/browser-clamp-limits limits))
-           (sorted (match (collect-matched-h5 crs doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
-                     ((res/Ok xs) xs)
-                     ((res/Err _) nil)))
-           (pr (flatten-rule-decls sorted nil nil))
-           (isp (split-imp inline-decls)))
-      (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
+    (if (null crs)
+      (if (null inline-decls)
+        nil
+        (let ((isp (split-imp inline-decls))) (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
+      (let* ((l (lim/browser-clamp-limits limits))
+             (sorted (match (collect-matched-h5 crs doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
+                       ((res/Ok xs) xs)
+                       ((res/Err _) nil)))
+             (pr (flatten-rule-decls sorted nil nil))
+             (isp (split-imp inline-decls)))
+        (append (car pr) (append (car isp) (append (cdr pr) (cdr isp)))))))
 
-  ;; Cascade-ordered declarations for an element described by (tag, id, classes) using the simple compound matcher
-  ;; (`css-selector-matches-elem?`), for elements whose classes changed after parsing. Never fails: an exhausted
-  ;; selector work budget keeps only the inline declarations.
+  ;; Cascade-ordered declarations for an element described by (tag, id, classes) using the bucketed rule index
+  ;; and simple compound matcher (`css-selector-matches-elem?`), for elements whose classes changed after parsing.
+  ;; Never fails: an exhausted selector work budget keeps only the inline declarations.
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
-    (let* ((l (lim/browser-clamp-limits limits))
-           (sorted (match (collect-matched-rules (csssheet-rules sheet) tag id-val classes 0
-                                                 (lim/browserlimits-max-selector-work l) nil)
-                     ((res/Ok xs) xs)
-                     ((res/Err _) nil)))
-           (pr (flatten-rule-decls sorted nil nil))
-           (isp (split-imp inline-decls)))
-      (append (car pr) (append (car isp) (append (cdr pr) (cdr isp)))))))
+    (if (null (csssheet-rules sheet))
+      (if (null inline-decls)
+        nil
+        (let ((isp (split-imp inline-decls))) (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
+      (let* ((l (lim/browser-clamp-limits limits))
+             (cands (elem-candidates sheet tag id-val classes))
+             (sorted (match (collect-matched-rules cands tag id-val classes 0
+                                                   (lim/browserlimits-max-selector-work l) nil)
+                       ((res/Ok xs) xs)
+                       ((res/Err _) nil)))
+             (pr (flatten-rule-decls sorted nil nil))
+             (isp (split-imp inline-decls)))
+        (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))))

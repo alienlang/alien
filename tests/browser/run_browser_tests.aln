@@ -3,15 +3,15 @@
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`)
 ;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 12 theorems, 0 sorry)
 ;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 243 theorems, 0 sorry -> 261 total theorems, 0 sorry)
-;;;   4. 350 adversarial security & V8 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
+;;;   4. 400 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
-;;;   5. 3,000,000-trial deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (24-export Full w/ V8 Real-Web TTF HiDPI + Slim + <600 KiB Core) E2E in Node.js
+;;;   5. 3,500,000-trial deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
+;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (24-export Full w/ V8 Real-Web TTF HiDPI + 15-reload/20-scroll Wasm32 stability soak + Slim + <600 KiB Core) E2E in Node.js
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
-;;;  10. 30-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
+;;;  10. 32-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
 ;;;  11. Responsive Browser SVGs --check + AlienOS Tier-1 `app-browser` + AlienTouch Bridge E2E (`os_shell_browser_demo.aln` + `touch_browser_demo.aln`)
 ;;;  12. Live `--acr` loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E (`examples/alien_browser/h3_ws_demo.aln`)
 ;;;  13. Live `--acr` loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E (`examples/alien_browser/amlp1_live_demo.aln`)
@@ -53,7 +53,7 @@
          (f2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 243 theorems, 0 sorry -> 261 total theorems, 0 sorry)"
                "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean"
                require-lean))
-         (f3 (run-cmd "4. Adversarial security & V8 suite (366 assertions) + regression guards (test_browser_security/regress/r106/net_live.aln)"
+         (f3 (run-cmd "4. Adversarial security & V8.1 suite (412 assertions) + regression guards (test_browser_security/regress/r106/net_live.aln)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     tmp "/tsec --call main && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
@@ -62,11 +62,11 @@
                     tmp "/tr106 --call main && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
                     tmp "/tnet --call main")))
-         (f4 (run-cmd "5. Deterministic 3,000,000-trial hostile + differential fuzz gate"
+         (f4 (run-cmd "5. Deterministic 3,500,000-trial hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     tmp "/tfuzz --gc-size 67108864 --call main")))
          (f5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser 3 stripped profiles (24-export Full w/ V8 Real-Web TTF HiDPI + Slim + <600 KiB Core, 0 imports) in Node.js"
+               (run-cmd "6. Live wasm32-web AlienBrowser 3 stripped profiles (24-export Full w/ V8 Real-Web TTF HiDPI + 15-reload/20-scroll soak + Slim + <600 KiB Core, 0 imports) in Node.js"
                  (cat "./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
                       tmp "/ab_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_slim.aln --out-obj "
                       tmp "/ab_slim_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_core.aln --out-obj "
@@ -117,6 +117,13 @@
                       "const wn1=Number(e.browser_web_hover_json(20n,20n,0n,jop,4096n));const whv=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,jop,wn1)));a.strictEqual(typeof whv.interactive,\"boolean\");"
                       "const wn2=Number(e.browser_web_click_json(20n,20n,0n,jop,4096n));const wck=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,jop,wn2)));a.strictEqual(wck.ok,true);"
                       "e.alien_wasm_free(jop,4096);"
+                      "const sw=400,sh=300,scap=sw*sh*4,sop=e.alien_wasm_alloc(scap);let peakMem=e.memory.buffer.byteLength,mem3=0;"
+                      "for(let ri=0;ri<15;ri++){const su=TE.encode(\"https://soak.alien.dev/p\"+ri),shm=TE.encode(\"<!doctype html><html><head><title>Soak \"+ri+\"</title></head><body><h1>Reload #\"+ri+\"</h1><p><a href=\\\"/n\\\" >Link</a></p></body></html>\");"
+                      "const sup=e.alien_wasm_alloc(su.length),shp=e.alien_wasm_alloc(shm.length);new Uint8Array(e.memory.buffer,sup,su.length).set(su);new Uint8Array(e.memory.buffer,shp,shm.length).set(shm);"
+                      "a.strictEqual(Number(e.browser_render_web_rgba(sup,BigInt(su.length),shp,BigInt(shm.length),BigInt(sw),BigInt(sh),16n,0n,0n,sop,BigInt(scap))),scap);"
+                      "e.alien_wasm_free(sup,su.length);e.alien_wasm_free(shp,shm.length);if(ri===2)mem3=e.memory.buffer.byteLength;if(e.memory.buffer.byteLength>peakMem)peakMem=e.memory.buffer.byteLength;}"
+                      "for(let si=0;si<20;si++){a.strictEqual(Number(e.browser_web_scroll_rgba(BigInt(si*16),BigInt(sw),BigInt(sh),16n,sop,BigInt(scap))),scap);if(e.memory.buffer.byteLength>peakMem)peakMem=e.memory.buffer.byteLength;}"
+                      "const memEnd=e.memory.buffer.byteLength;a(memEnd<=mem3+4*1048576,\"wasm soak leak: \"+mem3+\"->\"+memEnd);a(peakMem<96*1048576,\"wasm soak peak>96MB: \"+peakMem);e.alien_wasm_free(sop,scap);console.log(\"[SOAK] wasm32 15-reload + 20-scroll @ 400x300 OK, peak_linear_mem_mb=\"+(peakMem/1048576).toFixed(2));"
                       "const slimBytes=fs.readFileSync(\"" tmp "/ab_slim.wasm\");a(slimBytes.length<1258291);"
                       "const sm=new WebAssembly.Module(slimBytes);a.strictEqual(WebAssembly.Module.imports(sm).length,0);"
                       "const si=await WebAssembly.instantiate(sm,imp);const se=si.exports;"
@@ -135,7 +142,7 @@
          (f8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin "
                     tmp "/ab_h2 && " tmp "/ab_h2 --call main")))
-         (f9 (run-cmd "10. 30-Page Real-World Offline Web & AML Corpus (V1..V8: real-web, CSS Grid, JS, RTL/CJK, flex-wrap, sticky, @media, forms, AMLP1, CSP3, VFS, shell)"
+         (f9 (run-cmd "10. 32-Page Real-World Offline Web & AML Corpus (V1..V8.1: real-web, HN 40-item table, Wikipedia 32-CSS, CSS Grid, JS, RTL/CJK, flex-wrap, sticky, @media, forms, AMLP1, CSP3, VFS, shell)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
                     tmp "/tcorp && " tmp "/tcorp --call main")))
          (f10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
