@@ -125,8 +125,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
   - **iOS 26:**
-    - **0.13 ms** touch-to-frame (**63x** under the **8.33 ms** 120 Hz budget, `0.71 ms` max), **0.00%** 120 Hz jank (**3.34x** faster p50, **1.49x** faster zero-VM AOT cold start at **119.5 ms**, **60.6%** less peak RAM at **19.4 MiB** vs Apple SwiftUI)
-    - **2.1 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) live **104 B** `AMDP` delta edits (**13.3 ms** in full 60 FPS video capture, **224x-3,926x** vs `swiftc`) with preserved 2.4x pinch-zoom & likes
+    - **0.15 ms** touch-to-frame (**56x** under the **8.33 ms** 120 Hz budget, `0.60 ms` max), **0.00%** 120 Hz jank (**3.34x** faster p50, **1.49x** faster zero-VM AOT cold start at **119.5 ms**, **60.6%** less peak RAM at **19.4 MiB** vs Apple SwiftUI)
+    - **2.1 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) live **104 B** `AMDP` delta edits (**9.1 ms** in full 60 FPS video capture, **333x-3,971x** vs `swiftc`) with preserved 2.4x pinch-zoom & likes
   - **Android 15:**
     - **0.28 ms** touch-to-frame (**30x** under the **8.33 ms** 120 Hz budget), **3.64x** faster cold start (`203 ms` vs `738 ms`), **37.9%** less peak RAM (`56.1` vs `90.3 MiB`), and **89.8 KB** zero-VM ARM64 `.so` (`171.3 KB` with embedded `AlienPic` AOT)
     - **4,613x** faster live **104 B** `AMDP` delta push edits (**1.3 ms** total vs `5.91 s` Android SDK, **0.46 ms** incremental compile even at **25k LOC**, **0.015 ms** across 10 modules) with structural `State` migration & **135** Lean 4 proofs
@@ -646,9 +646,9 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 - **Sub-millisecond 120 Hz frames & in-the-zone stateful live edits:**
   - **iOS 26 (`AlienPic`, iPhone 17 Pro):**
-    - **0.13 ms** gesture p50 (**63x** under the **8.33 ms** 120 Hz budget, `0.71 ms` max)
-    - **0.24 ms** 10K scroll frame time
-    - **13.3 ms** live **104 B** `AMDP v1` TCP push edit (**224x** faster than warm `swiftc` at `2.98 s`)
+    - **0.15 ms** gesture p50 (**56x** under the **8.33 ms** 120 Hz budget, `0.60 ms` max)
+    - **0.29 ms** 10K scroll frame time (`6.33 ms` max across 128 live frames)
+    - **9.1 ms** (`9.07 ms`) live **104 B** `AMDP v1` TCP push edit (**333x** faster than warm `swiftc` at `3.02 s`)
   - **Android 15 (`AlienPic`, SDK 35):**
     - **0.28 ms** gesture p50 (**30x** under the **8.33 ms** 120 Hz budget)
     - **0.45 ms** 10K scroll frame time
