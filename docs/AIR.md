@@ -306,6 +306,13 @@ Read-only borrows of outer `!T` owners and `&T` parameters inside pure `par-let`
 - **I6 (Sequential path)**: Single-branch, sandbox, and JIT fallbacks execute on the caller's heap where GC updates both caller bindings and closure-environment roots.
 - **I7 (No reordering across the join)**: `rt_b_par_run` carries `read write alloc` effects, preventing AIR passes from hoisting or sinking container reads/writes across the join.
 
+Under `--acr`, `par-let` lowers to the same `rt_b_par_run` call, which the ACR pass renames to `rt_acr_par_run` (`src/xa_acr_par.aln`) after the AIR optimizations ran on it, so I7 still holds. Branches 2 to n run as green-actor futures and branch 1 runs inline on the caller's heap, under these invariants instead of I1 to I4:
+
+- **A1 (Private deep copies)**: `rt_acr_future` copies each spawned thunk's capture graph before branch 1 starts (`rt_acr_copy_capture` into one pooled block, else the memoized graph copy `rt_w2p_copy_capture`). Every object in the caller's nursery `[nursery-start, hp)`, which holds every open `with-arena` frame, or old space `[old-start, old-bump)`, which holds `rt_w2s_alloc_old_large` blocks and a green actor's own capture block, is copied with all its pointer fields (the GC's subtag rules; `strbuf` and packed vectors are pointer-free and copied whole). Only permanent data, refcounted shared binaries (registered with the child) and futures (marked shared) are referenced in place, and a mutable cell is refused (`Task value holds a mutable cell`). A collection, arena reset or unwind on the caller therefore never reaches a running branch, and dynamically nested `par-let` copies from the branch's own heap the same way.
+- **A2 (Read-only source)**: The copy writes nothing into the caller's objects except a pending future's shared flag, so a borrowed `!T` keeps its region and `rt_fbip_*` (I5) updates it in place after the join.
+- **A3 (Unwind safety)**: When branch 1 raises, the error propagates without forcing branches 2 to n; they finish on their copies and their refcounted future cells are released by the workers and the GC. A later branch's error is raised by its `force` in branch order, as in stock.
+- **A4 (Soft OOM)**: When the copy space or a shared-binary or future registration table cannot be mapped (the copy routines return -3), `rt_acr_par_spawn_green` releases the child's registrations, reports a soft failure and the branch becomes a lazy future evaluated on the caller's heap at the join, with the same result.
+
 ### 5.2 AIR-L (portable machine)
 
 Integer (all on `i64` unless typed):

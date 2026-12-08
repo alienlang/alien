@@ -321,7 +321,6 @@
   (if (and (equal caps-str "all") (null contracts) (null dbg))
     (xa-acr-front forms o2-p preempt-p jit-msg)
     (let* ((cmod00 (xa-air-prep-cmod-opts forms caps-str t nil t o2-p contracts nil t))
-           (_bchk (xa-borp-acr-reject cmod00))
            (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
            (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
            (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))

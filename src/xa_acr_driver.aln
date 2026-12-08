@@ -1377,7 +1377,6 @@
 ;; Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them.
 (def- xa-acr-st-front-run (forms o2-p fast-p) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
-         (_bchk (xa-borp-acr-reject cmod0))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (lm (xa-air-build-fn-lbl-map cmod0 top-fn)))
     (if fast-p
