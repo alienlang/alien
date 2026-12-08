@@ -17,12 +17,21 @@
 #define G_DMA_BLKQ (G_DMA + 0x0000ull)   /* 1 KiB virtqueue regions */
 #define G_DMA_NETRX (G_DMA + 0x0400ull)
 #define G_DMA_NETTX (G_DMA + 0x0800ull)
+#define G_DMA_GPUQ (G_DMA + 0x0c00ull)
+#define G_DMA_INPQ (G_DMA + 0x1000ull)
+#define G_DMA_GPU_CMD (G_DMA + 0x1400ull)
+#define G_DMA_GPU_RESP (G_DMA + 0x1800ull)
+#define G_DMA_INP_EVT (G_DMA + 0x1c00ull)
 #define G_DMA_STAGE (G_DMA + 0x10000ull) /* kernel ELF staging buffer */
 #define G_DMA_STAGE_LEN 0x40000ull
+#define G_DMA_GPU_FB (G_DMA + 0x50000ull)  /* 320x200x4 = 256,000 B client/scanout FB */
+#define G_DMA_GPU_OVL (G_DMA + 0x90000ull) /* 320x32x4 = 40,960 B kernel trusted overlay band */
 #define G_DMA_USER (G_DMA + 0x100000ull) /* pinned frames handed to domains */
 #define G_DMA_USER_FRAMES 768u
 #define G_VNET_MMIO 0xd0000000ull
 #define G_VBLK_MMIO 0xd0001000ull
+#define G_VGPU_MMIO 0xd0002000ull
+#define G_VINP_MMIO 0xd0003000ull
 #define G_VDEV_MMIO_SIZE 0x200ull
 #define G_IOAPIC 0xfec00000ull
 #define G_LAPIC 0xfee00000ull
@@ -30,6 +39,8 @@
 #define G_SHUTDOWN_NMI 0x2002
 #define GSI_BLK 16
 #define GSI_NET 17
+#define GSI_GPU 18
+#define GSI_INP 19
 
 #define MAX_CPUS 4
 #define VEC_TIMER 0x30
@@ -37,8 +48,33 @@
 #define VEC_KICK 0x41
 #define VEC_BLK 0x50
 #define VEC_NET 0x51
+#define VEC_GPU 0x52
+#define VEC_INP 0x53
 #define VEC_SYSCALL 0x80 /* pseudo vector recorded in SYSCALL frames */
 #define VEC_SPURIOUS 0xff
+
+/* ---- VirtIO-GPU 2D (320x200 ARGB8888, rows 168..199 reserved for kernel trusted overlay) ---- */
+#define VGPU_W 320u
+#define VGPU_H 200u
+#define VGPU_CLIENT_H 168u
+#define VGPU_OVL_H (VGPU_H - VGPU_CLIENT_H)
+#define VGPU_RES_CLIENT 1u
+#define VGPU_RES_OVERLAY 2u
+#define VGPU_CMD_GET_DISPLAY_INFO 0x0100u
+#define VGPU_CMD_RESOURCE_CREATE_2D 0x0101u
+#define VGPU_CMD_SET_SCANOUT 0x0103u
+#define VGPU_CMD_RESOURCE_FLUSH 0x0104u
+#define VGPU_CMD_TRANSFER_TO_HOST_2D 0x0105u
+#define VGPU_CMD_RESOURCE_ATTACH_BACKING 0x0106u
+#define VGPU_RESP_OK_NODATA 0x1100u
+#define VGPU_RESP_OK_DISPLAY_INFO 0x1101u
+#define VGPU_RESP_ERR_INVALID_PARAMETER 0x1203u
+#define VGPU_FMT_B8G8R8A8_UNORM 1u
+
+/* ---- 32-slot capability flags (virtio_gpu_input.aln) ---- */
+#define CAP32_LEN 1024
+#define CAP32_FLAG_LIVE 1u
+#define CAP32_FLAG_ONESHOT 2u
 
 /* ---- Virtqueue region (kernel_emit.aln vq_* leaves): 8 entries per queue ---- */
 #define VQ_N 8

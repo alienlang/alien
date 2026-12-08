@@ -7,7 +7,7 @@
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_6(void);
 extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void), isr_13(void);
 extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_20(void);
-extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_80(void), isr_81(void), isr_255(void);
+extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_80(void), isr_81(void), isr_82(void), isr_83(void), isr_255(void);
 extern void isr_other(void), syscall_entry(void);
 extern void fpu_save_area(void *area, int xsave), fpu_restore_area(void *area, int xsave);
 extern u8 __kernel_text_start[], __kernel_text_end[], __kernel_ro_end[], __alien_leaves_vma[], __alien_leaves_end[];
@@ -273,6 +273,8 @@ static void idt_init(void) {
     set_gate(VEC_KICK, isr_65, 0);
     set_gate(VEC_BLK, isr_80, 0);
     set_gate(VEC_NET, isr_81, 0);
+    set_gate(VEC_GPU, isr_82, 0);
+    set_gate(VEC_INP, isr_83, 0);
     set_gate(VEC_SPURIOUS, isr_255, 0);
 }
 /* Expected 4 KiB kernel PTE (address | flags) for physical page `pa` below 6 MiB. */
@@ -584,7 +586,7 @@ void trap_dispatch(u64 *f) {
         record_cpu_prot(&percpu[c]);
         lapic_eoi(LAPIC, LAPIC_LEN);
         if (__atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 0);
-    } else if (vec == VEC_BLK || vec == VEC_NET) dev_irq(vec == VEC_NET);
+    } else if (vec == VEC_BLK || vec == VEC_NET || vec == VEC_GPU || vec == VEC_INP) dev_irq((unsigned)(vec - VEC_BLK));
     else if (vec == VEC_SPURIOUS) {
     } else if (vec < 32 && (f[F_CS] & 3) == 3) domain_fault(f, vec);
     else kernel_trap(f);

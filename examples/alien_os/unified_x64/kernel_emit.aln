@@ -358,7 +358,7 @@
   (let ((forms (xa-sn-subst-list
                  (append (xa-uk-s1-src (xa-os-s-kernel-mod-src) nil) (xa-sn-sched-src) (xa-sn-smp-src)
                          (xa-uk-upt-src) (xa-uk-elf-src) (xa-uk-cap-src) (xa-uk-vq-src) (xa-uk-vdev-src)
-                         (xa-uk-io-src))
+                         (xa-uk-io-src) (xa-uk-gpu-input-src))
                  (append (xa-sn-consts) (xa-uk-consts)) nil)))
     (xa-sn-splice-list forms forms nil)))
 
