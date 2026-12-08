@@ -885,14 +885,14 @@ def xa_trmp_reg_impl(info, trec, ctx):
     if (ivars is None):
         ident = xa_trmp_tuple_ident(targets)
         return xa_avl_put(
-            ("ab:" + (tlow + ("|" + ident))),
+            ("ab:" + xa_tr_k2(tlow, ident)),
             nth(6, info),
             xa_tr_reg_impl_methods(
                 nth(2, trec),
                 tlow,
                 ident,
                 nth(7, info),
-                xa_avl_put(("i:" + (tlow + ("|" + ident))), tydisp, ctx1)
+                xa_avl_put(("i:" + xa_tr_k2(tlow, ident)), tydisp, ctx1)
             )
         )
     else:
@@ -908,7 +908,7 @@ def xa_trmp_reg_pimpl(info, ctx):
     p0 = head(pats)
     if ((tail(pats) is None) and al_eq(head(p0), sym("k")) and al_truthy(nth(7, info))):
         return xa_avl_put(
-            ("p:" + (tlow + ("|" + nth(1, p0)))),
+            ("p:" + xa_tr_k2(tlow, nth(1, p0))),
             [nth(5, info), tail(tail(p0)), head(nth(3, info)), nth(4, info), nth(6, info)],
             ctx1
         )
@@ -970,7 +970,7 @@ def xa_trmp_close_loop(work, ctx, seen, acc, n):
 
 # Key of one constraint: its trait and the structural keys of its arguments.
 def xa_trmp_con_key(c):
-    return (head(c) + ("|" + format_sexp(xa_trmp_keys(tail(c), None))))
+    return xa_tr_k2(head(c), format_sexp(xa_trmp_keys(tail(c), None)))
 
 # The supertrait constraints one constraint's arguments induce through a trait's index maps.
 def xa_trmp_super_insts(sm, args, acc):
@@ -1020,7 +1020,7 @@ def xa_trmp_super_ok_p(slow, req, info, ctx):
     if (nth(5, info) is None):
         return xa_trmp_has_impl_p(slow, req, ctx, 0)
     elif (al_truthy(xa_trmp_closed_tuple_p(req)) and
-        al_truthy(xa_sb_has_p(("i:" + (slow + ("|" + xa_trmp_tuple_ident(req)))), ctx))):
+        al_truthy(xa_sb_has_p(("i:" + xa_tr_k2(slow, xa_trmp_tuple_ident(req))), ctx))):
         return True
     else:
         pm = xa_trmp_match_pimpl(req, xa_trmp_pp_of(slow, ctx))
@@ -1733,7 +1733,7 @@ def xa_trmp_entailed_p1(tlow, tys, tps, ctx, d):
 # constraints is entailed in turn at the type arguments it binds.
 def xa_trmp_entail_unary(tlow, ty, tps, ctx, d):
     head_2 = (xa_tr_ty_head(ty) if (pairp(ty) and al_truthy(xa_proper_list_p(ty))) else None)
-    pr = (None if (head_2 is None) else xa_avl_get(("p:" + (tlow + ("|" + head_2))), ctx))
+    pr = (None if (head_2 is None) else xa_avl_get(("p:" + xa_tr_k2(tlow, head_2)), ctx))
     pm = (xa_trmp_match_pimpl([ty], xa_trmp_pp_of(tlow, ctx)) if (pr is None) else None)
     if (not (pr is None)):
         return (
@@ -1900,7 +1900,7 @@ def xa_trmp_stub_call(mrec, ptys, rty, args):
 # parameterized impl (element constraints and supertrait obligations checked per instance).
 def xa_trmp_rw_conc(hn, args, tlow, tdisp, trec, tuple_2, rty, ctx, st):
     ident = xa_trmp_tuple_ident(tuple_2)
-    im = (None if (ident is None) else xa_avl_get(("im:" + (tlow + ("|" + (ident + ("|" + hn))))), ctx))
+    im = (None if (ident is None) else xa_avl_get(("im:" + xa_tr_k3(tlow, ident, hn)), ctx))
     pm = (None if al_truthy(im) else xa_trmp_match_pimpl(tuple_2, xa_trmp_pp_of(tlow, ctx)))
     if (not (im is None)):
         return [cons(string_to_symbol(tail(im)), args), rty, st]
@@ -1942,7 +1942,7 @@ def xa_trmp_has_impl_p(tlow, tys, ctx, d):
         return (xa_tr_has_impl_p(tlow, head(tys), ctx, d) if (tail(tys) is None) else None)
     elif (d > xa_tr_depth_cap()):
         return None
-    elif al_truthy(xa_sb_has_p(("i:" + (tlow + ("|" + xa_trmp_tuple_ident(tys)))), ctx)):
+    elif al_truthy(xa_sb_has_p(("i:" + xa_tr_k2(tlow, xa_trmp_tuple_ident(tys))), ctx)):
         return True
     else:
         pm = xa_trmp_match_pimpl(tys, xa_trmp_pp_of(tlow, ctx))
@@ -2963,14 +2963,14 @@ def xa_trmp_seed_impl2(f, ctx):
     else:
         ident = xa_trmp_tuple_ident(tys)
         return xa_avl_put(
-            ("ab:" + (tlow + ("|" + ident))),
+            ("ab:" + xa_tr_k2(tlow, ident)),
             binds,
             xa_tr_reg_impl_methods(
                 nth(2, trec),
                 tlow,
                 ident,
                 xa_trmp_tuple_comp(tys, None),
-                xa_avl_put(("i:" + (tlow + ("|" + ident))), tydisp, ctx1)
+                xa_avl_put(("i:" + xa_tr_k2(tlow, ident)), tydisp, ctx1)
             )
         )
 
@@ -3036,7 +3036,7 @@ def xa_trmp_chk_seeded_defaults(dl, seen, tdisp, tlow, ctx):
         return True
     elif (al_truthy(xa_sb_has_p(head(dl), seen)) or
         al_truthy(xa_trxu_tdef_known_p(tlow, head(dl), ctx)) or
-        al_truthy(xa_sb_has_p(("tdn:" + (tlow + ("|" + xa_tr_base_name(head(dl))))), ctx))):
+        al_truthy(xa_sb_has_p(("tdn:" + xa_tr_k2(tlow, xa_tr_base_name(head(dl)))), ctx))):
         return xa_trmp_chk_seeded_defaults(tail(dl), seen, tdisp, tlow, ctx)
     else:
         raise RuntimeError(("Impl error: default method " + (head(dl) + (" of trait " + (tdisp + " is defined in another unit; define it in this impl")))))

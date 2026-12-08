@@ -2566,14 +2566,16 @@ pub fn xae_b_force(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+/// Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+/// is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+/// enclosing definition's pending typed tail return (that is the result vector).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_pmap_vec_loop(fn_: Val, v: Val, i: Val, n: Val, genv: Val, acc: Val) -> Val {
     if (i >= n) {
         (apply(vec, reverse(acc)), genv)
     } else {
-        let (val, ng) = xae_apply_task(fn_, vec![al_at(v, i)], genv);
-        xae_pmap_vec_loop(fn_, v, al_wrap((i + 1)), n, ng, cons(xae_single(val), acc))
+        let (val, ng) = xae_apply_task_nt(fn_, vec![al_at(v, i)], genv);
+        xae_pmap_vec_loop(fn_, v, al_wrap((i + 1)), n, ng, cons(val, acc))
     }
 }
 
@@ -2592,12 +2594,13 @@ pub fn xae_b_pmap_vec(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Evaluates one pfold element by applying fn then combine under the task barrier.
+/// Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+/// `-> T` checks its own result rather than joining the caller's pending typed tail return.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_pfold_step(fn_: Val, combine: Val, el: Val, acc: Val, genv: Val) -> Val {
-    let (mapped, ng1) = xae_apply_task(fn_, vec![el], genv);
-    let (nacc, ng2) = xae_apply_task(combine, vec![acc, xae_single(mapped)], ng1);
-    (xae_single(nacc), ng2)
+    let (mapped, ng1) = xae_apply_task_nt(fn_, vec![el], genv);
+    let (nacc, ng2) = xae_apply_task_nt(combine, vec![acc, mapped], ng1);
+    (nacc, ng2)
 }
 
 /// Folds a proper list left-to-right with xae-pfold-step under the task barrier.
@@ -2665,8 +2668,8 @@ pub fn xae_pfold_chunks(fn_: Val, combine: Val, init: Val, coll: Val, kind: Val,
         if (j == 0) {
             xae_pfold_chunks(fn_, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
         } else {
-            let (nt, g2) = xae_apply_task(combine, vec![total, xae_single(r)], g1);
-            xae_pfold_chunks(fn_, combine, init, coll, kind, n, k, (j + 1), hi, xae_single(nt), g2)
+            let (nt, g2) = xae_apply_task_nt(combine, vec![total, xae_single(r)], g1);
+            xae_pfold_chunks(fn_, combine, init, coll, kind, n, k, (j + 1), hi, nt, g2)
         }
     }
 }

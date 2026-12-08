@@ -1107,14 +1107,14 @@ func xaTrmpRegImpl(info any, trec any, ctx any) any {
 	if (ivars == nil) {
 		ident := xaTrmpTupleIdent(targets)
 		return xaAvlPut(
-			alCat("ab:", alCat(tlow, alCat("|", ident))),
+			alCat("ab:", xaTrK2(tlow, ident)),
 			nth(6, info),
 			xaTrRegImplMethods(
 				nth(2, trec),
 				tlow,
 				ident,
 				nth(7, info),
-				xaAvlPut(alCat("i:", alCat(tlow, alCat("|", ident))), tydisp, ctx1),
+				xaAvlPut(alCat("i:", xaTrK2(tlow, ident)), tydisp, ctx1),
 			),
 		)
 	} else {
@@ -1136,7 +1136,7 @@ func xaTrmpRegPimpl(info any, ctx any) any {
 	p0 := alHead(pats)
 	if ((alTail(pats) == nil) && alEq(alHead(p0), alSym("k")) && alTruthy(nth(7, info))) {
 		return xaAvlPut(
-			alCat("p:", alCat(tlow, alCat("|", nth(1, p0)))),
+			alCat("p:", xaTrK2(tlow, nth(1, p0))),
 			[]any{nth(5, info), alTail(alTail(p0)), alHead(nth(3, info)), nth(4, info), nth(6, info)},
 			ctx1,
 		)
@@ -1222,7 +1222,7 @@ func xaTrmpCloseLoop(work any, ctx any, seen any, acc any, n any) any {
 
 // Key of one constraint: its trait and the structural keys of its arguments.
 func xaTrmpConKey(c any) any {
-	return alCat(alHead(c), alCat("|", formatSexp(xaTrmpKeys(alTail(c), nil))))
+	return xaTrK2(alHead(c), formatSexp(xaTrmpKeys(alTail(c), nil)))
 }
 
 // The supertrait constraints one constraint's arguments induce through a trait's index maps.
@@ -1286,7 +1286,7 @@ func xaTrmpSuperOkP(slow any, req any, info any, ctx any) any {
 	if (nth(5, info) == nil) {
 		return xaTrmpHasImplP(slow, req, ctx, 0)
 	} else if (alTruthy(xaTrmpClosedTupleP(req)) &&
-		alTruthy(xaSbHasP(alCat("i:", alCat(slow, alCat("|", xaTrmpTupleIdent(req)))), ctx))) {
+		alTruthy(xaSbHasP(alCat("i:", xaTrK2(slow, xaTrmpTupleIdent(req))), ctx))) {
 		return true
 	} else {
 		pm := xaTrmpMatchPimpl(req, xaTrmpPpOf(slow, ctx))
@@ -2269,7 +2269,7 @@ func xaTrmpEntailedP1(tlow any, tys any, tps any, ctx any, d any) any {
 // constraints is entailed in turn at the type arguments it binds.
 func xaTrmpEntailUnary(tlow any, ty any, tps any, ctx any, d any) any {
 	head := func() any { if (pairp(ty) && alTruthy(xaProperListP(ty))) { return xaTrTyHead(ty) }; return nil }()
-	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", head))), ctx) }()
+	pr := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", xaTrK2(tlow, head)), ctx) }()
 	pm := func() any { if (pr == nil) { return xaTrmpMatchPimpl([]any{ty}, xaTrmpPpOf(tlow, ctx)) }; return nil }()
 	if (!(pr == nil)) {
 		return alAnd(
@@ -2477,7 +2477,7 @@ func xaTrmpStubCall(mrec any, ptys any, rty any, args any) any {
 // parameterized impl (element constraints and supertrait obligations checked per instance).
 func xaTrmpRwConc(hn any, args any, tlow any, tdisp any, trec any, tuple any, rty any, ctx any, st any) any {
 	ident := xaTrmpTupleIdent(tuple)
-	im := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("im:", alCat(tlow, alCat("|", alCat(ident, alCat("|", hn))))), ctx) }()
+	im := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("im:", xaTrK3(tlow, ident, hn)), ctx) }()
 	pm := func() any { if alTruthy(im) { return nil }; return xaTrmpMatchPimpl(tuple, xaTrmpPpOf(tlow, ctx)) }()
 	if (!(im == nil)) {
 		return []any{alCons(alSym(alTail(im)), args), rty, st}
@@ -2527,7 +2527,7 @@ func xaTrmpHasImplP(tlow any, tys any, ctx any, d any) any {
 		return alAnd((alTail(tys) == nil), func() any { return xaTrHasImplP(tlow, alHead(tys), ctx, d) })
 	} else if (d > xaTrDepthCap()) {
 		return nil
-	} else if alTruthy(xaSbHasP(alCat("i:", alCat(tlow, alCat("|", xaTrmpTupleIdent(tys)))), ctx)) {
+	} else if alTruthy(xaSbHasP(alCat("i:", xaTrK2(tlow, xaTrmpTupleIdent(tys))), ctx)) {
 		return true
 	} else {
 		pm := xaTrmpMatchPimpl(tys, xaTrmpPpOf(tlow, ctx))
@@ -3833,14 +3833,14 @@ func xaTrmpSeedImpl2(f any, ctx any) any {
 	} else {
 		ident := xaTrmpTupleIdent(tys)
 		return xaAvlPut(
-			alCat("ab:", alCat(tlow, alCat("|", ident))),
+			alCat("ab:", xaTrK2(tlow, ident)),
 			binds,
 			xaTrRegImplMethods(
 				nth(2, trec),
 				tlow,
 				ident,
 				xaTrmpTupleComp(tys, nil),
-				xaAvlPut(alCat("i:", alCat(tlow, alCat("|", ident))), tydisp, ctx1),
+				xaAvlPut(alCat("i:", xaTrK2(tlow, ident)), tydisp, ctx1),
 			),
 		)
 	}
@@ -3921,7 +3921,7 @@ func xaTrmpChkSeededDefaults(dl any, seen any, tdisp any, tlow any, ctx any) any
 		return true
 	} else if (alTruthy(xaSbHasP(alHead(dl), seen)) ||
 		alTruthy(xaTrxuTdefKnownP(tlow, alHead(dl), ctx)) ||
-		alTruthy(xaSbHasP(alCat("tdn:", alCat(tlow, alCat("|", xaTrBaseName(alHead(dl))))), ctx))) {
+		alTruthy(xaSbHasP(alCat("tdn:", xaTrK2(tlow, xaTrBaseName(alHead(dl)))), ctx))) {
 		return xaTrmpChkSeededDefaults(alTail(dl), seen, tdisp, tlow, ctx)
 	} else {
 		panic(alCat("Impl error: default method ", alCat(alHead(dl), alCat(" of trait ", alCat(tdisp, " is defined in another unit; define it in this impl")))))

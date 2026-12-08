@@ -781,7 +781,7 @@ def xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag():
         [sym("lbl"), "r6_tco"],
         [sym("stp-pre"), 29, 30, 31, -2],
         [sym("mov-rr"), 29, 31],
-        [sym("bl"), "rt_str_range_to_sym"],
+        [sym("bl"), "rt_b_cons"],
         [sym("str-x"), 31, 28, 224],
         [sym("ldur-x"), 19, 29, -16],
         [sym("mov-rr"), 31, 29],
@@ -804,7 +804,8 @@ def xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag():
         tco_out
     ]
 
-# Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+# Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+# caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 # local
 def xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco):
     tco_esc_ir = [
@@ -812,13 +813,24 @@ def xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco):
         [sym("stp-pre"), 29, 30, 31, -2],
         [sym("mov-rr"), 29, 31],
         [sym("add-i"), 0, 29, 16],
-        [sym("bl"), "rt_str_range_to_sym"],
+        [sym("bl"), "rt_b_cons"],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ]
+    tco_raise_ir = [
+        [sym("lbl"), "r6_tco_raise"],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("bl"), "rt_b_vec_ref"],
+        [sym("str-x"), 31, 28, 224],
+        [sym("ldur-x"), 19, 29, -16],
         [sym("mov-rr"), 31, 29],
         [sym("ldp-post"), 29, 30, 31, 2],
         [sym("ret")]
     ]
     tco_esc_out = xa_be_a64_peep_sibling_tco(tco_esc_ir, fr_tco, None, None)
-    return tco_esc_out
+    return xa_append_fast(tco_esc_out, xa_be_a64_peep_sibling_tco(tco_raise_ir, fr_tco, None, None))
 
 # Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
 # Evaluates bindings `cc-ok-ir` through `ok-adv` in order and returns the list (ok-kt ok-tag ok-rng ok-rng2 ok-rng-bad ok-madd ok-sink ok-mv ok-tco ok-cc ok-adv) consumed by later checks.
@@ -967,11 +979,19 @@ def xa_be_a64_r6_codegen_selftest_cold_call_shrink_wrap(kt_out, tag_out, rng_out
     )
     ok_tco = (
         (
-            xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("bl"), "rt_str_range_to_sym"])
+            (
+                (
+                    al_bool((not al_truthy(xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("b"), "rt_b_vec_ref"]))))
+                    if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("bl"), "rt_b_vec_ref"]))
+                    else None
+                )
+                if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_esc_out, [sym("bl"), "rt_b_cons"]))
+                else None
+            )
             if (not al_truthy(xa_be_a64_ir_has_op_p(tco_out, sym("bl"))))
             else None
         )
-        if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_out, [sym("b"), "rt_str_range_to_sym"]))
+        if al_truthy(xa_be_a64_ir_has_exact_op_p(tco_out, [sym("b"), "rt_b_cons"]))
         else None
     )
     ok_cc = (

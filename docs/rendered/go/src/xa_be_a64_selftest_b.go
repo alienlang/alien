@@ -1006,7 +1006,7 @@ func xaBeA64R6CodegenSelftestBranchSensitiveConstTag() any {
 		[]any{alSym("lbl"), "r6_tco"},
 		[]any{alSym("stp-pre"), 29, 30, 31, -2},
 		[]any{alSym("mov-rr"), 29, 31},
-		[]any{alSym("bl"), "rt_str_range_to_sym"},
+		[]any{alSym("bl"), "rt_b_cons"},
 		[]any{alSym("str-x"), 31, 28, 224},
 		[]any{alSym("ldur-x"), 19, 29, -16},
 		[]any{alSym("mov-rr"), 31, 29},
@@ -1030,7 +1030,8 @@ func xaBeA64R6CodegenSelftestBranchSensitiveConstTag() any {
 	}
 }
 
-// Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+// Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+// caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 // local
 func xaBeA64R6CodegenSelftestTcoEscOut(frTco any) any {
 	tcoEscIr := []any{
@@ -1038,13 +1039,24 @@ func xaBeA64R6CodegenSelftestTcoEscOut(frTco any) any {
 		[]any{alSym("stp-pre"), 29, 30, 31, -2},
 		[]any{alSym("mov-rr"), 29, 31},
 		[]any{alSym("add-i"), 0, 29, 16},
-		[]any{alSym("bl"), "rt_str_range_to_sym"},
+		[]any{alSym("bl"), "rt_b_cons"},
+		[]any{alSym("mov-rr"), 31, 29},
+		[]any{alSym("ldp-post"), 29, 30, 31, 2},
+		[]any{alSym("ret")},
+	}
+	tcoRaiseIr := []any{
+		[]any{alSym("lbl"), "r6_tco_raise"},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("bl"), "rt_b_vec_ref"},
+		[]any{alSym("str-x"), 31, 28, 224},
+		[]any{alSym("ldur-x"), 19, 29, -16},
 		[]any{alSym("mov-rr"), 31, 29},
 		[]any{alSym("ldp-post"), 29, 30, 31, 2},
 		[]any{alSym("ret")},
 	}
 	tcoEscOut := xaBeA64PeepSiblingTco(tcoEscIr, frTco, nil, nil)
-	return tcoEscOut
+	return xaAppendFast(tcoEscOut, xaBeA64PeepSiblingTco(tcoRaiseIr, frTco, nil, nil))
 }
 
 // Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
@@ -1204,12 +1216,22 @@ func xaBeA64R6CodegenSelftestColdCallShrinkWrap(ktOut any, tagOut any, rngOut an
 		(xaBeA64IrCountOpLoop(mvBwdOut, alSym("str-x"), 0) == 1) &&
 		(xaBeA64IrCountOpLoop(mvKeepOut, alSym("str-x"), 0) == 1))
 	okTco := alAnd(
-		xaBeA64IrHasExactOpP(tcoOut, []any{alSym("b"), "rt_str_range_to_sym"}),
+		xaBeA64IrHasExactOpP(tcoOut, []any{alSym("b"), "rt_b_cons"}),
 		func() any {
 			return alAnd(
 				(!(alTruthy(xaBeA64IrHasOpP(tcoOut, alSym("bl"))))),
 				func() any {
-					return xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("bl"), "rt_str_range_to_sym"})
+					return alAnd(
+						xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("bl"), "rt_b_cons"}),
+						func() any {
+							return alAnd(
+								xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("bl"), "rt_b_vec_ref"}),
+								func() any {
+									return (!(alTruthy(xaBeA64IrHasExactOpP(tcoEscOut, []any{alSym("b"), "rt_b_vec_ref"}))))
+								},
+							)
+						},
+					)
 				},
 			)
 		},

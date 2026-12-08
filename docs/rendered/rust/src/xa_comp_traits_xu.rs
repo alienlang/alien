@@ -337,30 +337,18 @@ pub fn xa_trxu_pp_recs(tlow: Val, recs: Val, acc: Val) -> Val {
     }
 }
 
-/// Adds one Wave-T11 `p:<trait>|<ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
+/// Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
 pub fn xa_trxu_p_rec(k: Val, rec: Val, ctx: Val, acc: Val) -> Val {
-    let bar = string_find(k, "|", 0);
-    let tlow = if (bar > 2) {
-        (&k[2..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    } else {
-        ""
-    };
+    let parts = xa_tr_k2_split(k, 2);
+    let tlow = (if parts.is_none() { "" } else { head(parts) });
     let trec = xa_trmp_trec(tlow, ctx);
-    if ((bar < 0) ||
+    if (parts.is_none() ||
         trec.is_none() ||
         al_truthy(&(xa_trmp_mp_trec_p(trec))) ||
         (pairp(nth(2, rec))).is_none()) {
         acc
     } else {
-        cons(
-            vec![
-                tlow,
-                xa_tr_zenc((&k[(bar + 1)..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-                vec![nth(2, rec)],
-                nth(0, rec)
-            ],
-            acc
-        )
+        cons(vec![tlow, xa_tr_zenc(tail(parts)), vec![nth(2, rec)], nth(0, rec)], acc)
     }
 }
 
@@ -532,7 +520,7 @@ pub fn xa_trxu_plan_xu(forms: Val, dtab: Val, privmap: Val, ctx: Val, ts: Val, f
 /// Seeds one sibling default-method record into Pass A's trait table: `td:<trait>|<method>` -> `(template owner)`,
 /// or for a refusal `tdn:<trait>|<method>` -> reason, read by `xa-trxu-inherit-x`.
 pub fn xa_trxu_seed_tdef(f: Val, ctx: Val) -> Val {
-    let k = concat(nth(1, f), concat("|", nth(2, f)));
+    let k = xa_tr_k2(nth(1, f), nth(2, f));
     if (xa_trxu_head(f) == "__xa_tdef_meta") {
         xa_avl_put(concat("td:", k), vec![xa_trxu_tdef_name(nth(1, f), nth(2, f)), nth(3, f)], ctx)
     } else {
@@ -545,7 +533,7 @@ pub fn xa_trxu_seed_tdef(f: Val, ctx: Val) -> Val {
 /// own parameters, so Pass B instantiates the template at the impl's types and every instance is checked like local
 /// code. A refused default and a defaulted method no record covers are errors.
 pub fn xa_trxu_inherit_x(mrec: Val, tlow: Val, tp: Val, tdisp: Val, tycomp: Val, tydisp: Val, tysym: Val, hps: Val, ctx: Val) -> Val {
-    let k = concat(tlow, concat("|", xa_tr_base_name(nth(0, mrec))));
+    let k = xa_tr_k2(tlow, xa_tr_base_name(nth(0, mrec)));
     let hit = xa_avl_get(concat("td:", k), ctx);
     let nh = (if hit.is_none() { xa_avl_get(concat("tdn:", k), ctx) } else { None });
     if al_truthy(&(hit)) {
@@ -582,7 +570,7 @@ pub fn xa_trxu_param_syms(ps: Val, acc: Val) -> Val {
 
 /// Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record.
 pub fn xa_trxu_tdef_known_p(tlow: Val, m: Val, ctx: Val) -> Val {
-    xa_sb_has_p(concat("td:", concat(tlow, concat("|", xa_tr_base_name(m)))), ctx)
+    xa_sb_has_p(concat("td:", xa_tr_k2(tlow, xa_tr_base_name(m))), ctx)
 }
 
 /// Rewrites a list of Wave-T14/T18E records into the Wave-T14 import shape `(__xa_tgen_meta <name> t <def> <links>
@@ -620,7 +608,7 @@ pub fn xa_trxu_seed_b(recs: Val, ctx: Val) -> Val {
     } else {
         let r = head(recs);
         let h = xa_trxu_head(r);
-        xa_trxu_seed_b(tail(recs), (if (h == "__xa_pimpl_meta") { xa_trxu_owners(nth(6, r), nth(5, r), xa_trxu_seed_pimpl(r, ctx)) } else { (if (h == "__xa_pimpl_none") { xa_avl_put(concat("pn:", concat(nth(1, r), concat("|", nth(2, r)))), nth(3, r), ctx) } else { (if ((h == "__xa_tdef_meta") && ((nth(3, r)).len() > 0)) { xa_avl_put(concat("io:", xa_tgx_def_name(nth(4, r))), nth(3, r), ctx) } else { ctx }) }) }))
+        xa_trxu_seed_b(tail(recs), (if (h == "__xa_pimpl_meta") { xa_trxu_owners(nth(6, r), nth(5, r), xa_trxu_seed_pimpl(r, ctx)) } else { (if (h == "__xa_pimpl_none") { xa_avl_put(concat("pn:", xa_tr_k2(nth(1, r), nth(2, r))), nth(3, r), ctx) } else { (if ((h == "__xa_tdef_meta") && ((nth(3, r)).len() > 0)) { xa_avl_put(concat("io:", xa_tgx_def_name(nth(4, r))), nth(3, r), ctx) } else { ctx }) }) }))
     }
 }
 
@@ -650,7 +638,7 @@ pub fn xa_trxu_seed_pimpl(r: Val, ctx: Val) -> Val {
 pub fn xa_trxu_seed_p1(tlow: Val, targets: Val, ivars: Val, ctx: Val) -> Val {
     let tysym = head(targets);
     let chead = xa_tr_ty_head(tysym);
-    let pkey = concat("p:", concat(tlow, concat("|", (if chead.is_none() { "" } else { chead }))));
+    let pkey = concat("p:", xa_tr_k2(tlow, (if chead.is_none() { "" } else { chead })));
     if (chead.is_none() ||
         pairp(tysym).is_none() ||
         xa_trxu_sym_list_p(tail(tysym)).is_none() ||
@@ -759,7 +747,7 @@ pub fn xa_trxu_split_pp(recs: Val, comp: Val, hit: Val, acc: Val) -> Val {
 
 /// The refusal reason a sibling recorded for its parameterized impl of a trait at a component, or nil.
 pub fn xa_trxu_pimpl_refusal(tlow: Val, comp: Val, ctx: Val) -> Val {
-    let h = xa_avl_get(concat("pn:", concat(tlow, concat("|", comp))), ctx);
+    let h = xa_avl_get(concat("pn:", xa_tr_k2(tlow, comp)), ctx);
     if h.is_none() {
         None
     } else {
