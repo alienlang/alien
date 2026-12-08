@@ -918,7 +918,7 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
     wrapf_ord = xal_topo_sort(wrapf, cg)
     cg_noself = xal_build_noself_cg_loop(mutf, cg, {})
     mutf_ord = xal_topo_sort(mutf, cg_noself)
-    s_pre = (xal_emit_prelude_import(mod_name) if al_truthy(use_pre) else xal_emit_prelude(mod_name))
+    s_pre = (xal_emit_prelude_open(mod_name) if al_eq(use_pre, sym("open")) else (xal_emit_prelude_import(mod_name) if al_truthy(use_pre) else xal_emit_prelude(mod_name)))
     s_types = xal_emit_type_decls_loop(tdecls_ord, xal_tenv_smap(tenv), xal_tenv_dmap(tenv), None)
     nonf_res = xal_emit_nonfuel_defuns_loop(nonf_ord, nf, {}, tenv, cg, None)
     if (al_at(nonf_res, 0) is None):
