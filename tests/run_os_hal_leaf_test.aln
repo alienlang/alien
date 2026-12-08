@@ -6,9 +6,10 @@
 ;;;   2. Unprivileged MMIO/fence/BusOp/watchdog leaves (15 fns): zero-safepoint AIR, exact volatile
 ;;;      readback order, SBSA 32-bit WCV_LO/WCV_HI + fence-seq, and alien-ir-verify --strict-unpriv on x86-64
 ;;;      and AArch64.
-;;;   3. Privileged x86-64 (20 fns) and AArch64 (20 fns) leaves: xa-air-verify-mod-opts (allow-priv PASS,
+;;;   3. Privileged x86-64 (20 fns) and AArch64 (21 fns) leaves: xa-air-verify-mod-opts (allow-priv PASS,
 ;;;      non-priv REJECT), zero-safepoint AIR, serialized rdtsc and outer-shareable coherent DMA barrier,
-;;;      cross-arch and wasm32 lowering rejection, alien-ir-verify --air-file PASS, and --strict-unpriv REJECT.
+;;;      cross-arch and wasm32 lowering rejection, alien-ir-verify --air-file PASS, --strict-unpriv REJECT,
+;;;      and live trace-instrumented hal_a64_dma_sync line-walk verification with stride/dir-swap mutations.
 ;;;   4. Live native ELF execution against in-memory register slices on x86-64 and AArch64 (under
 ;;;      qemu-aarch64, [SKIP] if absent): exact widths 1/2/4/8, readback order, BusOp MMIO range/alignment
 ;;;      error returns, direct-leaf alignment/bounds/value traps, all 3 MMIO watchdogs (SBSA, SP805, BCM2835-PM;
@@ -127,27 +128,34 @@
                       (match ev-bad-rd-ok ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
                       (match ev-bad-wt ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
                       (match ev-neg99 ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))))
-         ;; M1/M2/L2 pure DMA window packer, line-plan and watchdog support checks.
+         ;; Pure DMA geometry packer, HalDmaWin packer, and watchdog support checks.
          (dw-ok (lf/hal-dma-win-pack 4096 0 4294934528 65536 t 64 64))
-         (lp-nz (lf/hal-dma-line-plan 4160 128 2 4096 65536 256 64))
-         (lp-to (lf/hal-dma-line-plan 4112 64 1 4096 65536 256 64))
-         (ok-aux (and (res/ok-p dw-ok)
+         (g-64 (lf/hal-a64-pack-geom 64 64))
+         (g-32-64 (lf/hal-a64-pack-geom 32 64))
+         (g-16-4k (lf/hal-a64-pack-geom 16 4096))
+         (ok-aux (and (match g-64 ((res/Ok v) (fx= v 4194368)) (_ nil))
+                      (match g-32-64 ((res/Ok v) (fx= v 4194336)) (_ nil))
+                      (match g-16-4k ((res/Ok v) (fx= v 268435472)) (_ nil))
+                      (res/err-p (lf/hal-a64-pack-geom 64 32))
+                      (res/err-p (lf/hal-a64-pack-geom 8 64))
+                      (res/err-p (lf/hal-a64-pack-geom 4096 4096))
+                      (res/err-p (lf/hal-a64-pack-geom 48 64))
+                      (res/err-p (lf/hal-a64-pack-geom 32 96))
+                      (res/err-p (lf/hal-a64-pack-geom 64 8192))
+                      (res/ok-p dw-ok)
                       (fx= (len (res/result-unwrap-or dw-ok "")) (lf/DMA-WIN-BYTES))
-                      (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 t 0 64))
+                      (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 t 32 64))
                       (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 64 64))
-                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 32 64))
-                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 128 64))
-                      (res/err-p (lf/hal-dma-win-pack 4096 4112 0 65536 nil 64 64))
-                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65504 nil 64 64))
-                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 t 32 64))
-                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 48 48))
+                      (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 32 64))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 64 32))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 t 64 32))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4128 0 65536 nil 32 64))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65504 nil 32 64))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 48 64))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 32 96))
                       (res/err-p (lf/hal-dma-win-pack 4096 0 0 65536 t 64 64))
                       (res/err-p (lf/hal-dma-win-pack 4096 4294967232 4294967295 128 t 64 64))
                       (res/err-p (lf/hal-dma-win-pack 4503599627370490 4096 0 16 t 64 64))
-                      (match lp-nz ((res/Ok v) (and (fx= (at v 0) 65600) (fx= (at v 1) 65664) (fx= (at v 2) 2))) (_ nil))
-                      (match lp-to ((res/Ok v) (and (fx= (at v 0) 65536) (fx= (at v 1) 65600) (fx= (at v 2) 2))) (_ nil))
-                      (res/err-p (lf/hal-dma-line-plan 4112 64 2 4096 65536 256 64))
-                      (res/err-p (lf/hal-dma-line-plan 4096 64 1 4096 65552 256 64))
                       (res/ok-p (lf/hal-wdt-leaf-supported (lf/WDT-KIND-SBSA)))
                       (res/ok-p (lf/hal-wdt-leaf-supported (lf/WDT-KIND-SP805)))
                       (res/ok-p (lf/hal-wdt-leaf-supported (lf/WDT-KIND-BCM)))
@@ -354,107 +362,222 @@
       (if (!= (field-get HalBusOpPkt res_lo pkt 0) 305419896) (return 9))
       (return 42))))
 
-;; Typed Alien-S user-space-safe live harness for privileged AArch64 leaves (CNTVCT, DMA window, FwCall checks).
-(def- priv-a64-live-src () -> list
-  '((def hl_priv_a64_short ((short_win (slice u8 mut))) -> i64
-      (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 short_win 64) -1) (return 1))
-      (if (!= (call-leaf hal_a64_fw_call short_win) -1) (return 2))
-      (return 0))
-    (def hl_priv_a64_live ((regs (slice u8 mut)) (pkt (slice u8 mut)) (dma_win (slice u8 mut))) -> i64
-      (let* ((dma_buf_va i64 (field-get HalDmaWin va_base dma_win 0))
-             (frq i64 (a64-mrs CNTFRQ_EL0))
-             (want_ticks i64 (shr (umulh (+ (* 5 frq) 999999) 4835703278458516699) 18)))
-        (a64-isb)
-        (let ((c0 i64 (a64-mrs CNTVCT_EL0)))
-          (if (!= (call-leaf hal_a64_delay_us 5) 0) (return 1))
-          (if (u< (- (a64-mrs CNTVCT_EL0) c0) want_ticks) (return 28)))
-        (if (!= (call-leaf hal_a64_delay_us 0) -1) (return 2))
-        (if (!= (call-leaf hal_a64_delay_us 1000001) -1) (return 3))
-        ;; Coherent high-half VA, strict coherent in {0, 1}, coherent line_sz, bounds and wrap checks.
+;; Typed Alien-S live DMA-window and hal_busop_exec_a64_dma checks for AArch64 (plat_geom = dmin | own<<16).
+(def- priv-a64-dma-live-src () -> list
+  '((def hl_priv_a64_dma_live ((pkt (slice u8 mut)) (dma_win (slice u8 mut))) -> i64
+      (let ((dma_buf_va i64 (field-get HalDmaWin va_base dma_win 0))
+            (g64 i64 4194368)
+            (g32_64 i64 4194336))
+        ;; Coherent high-half VA, strict coherent in {0, 1}, plat_geom validation, bounds and wrap checks.
         (field-put! HalDmaWin iova_base dma_win 0 4096)
         (field-put! HalDmaWin va_base dma_win 0 -140737488355328)
         (field-put! HalDmaWin win_len dma_win 0 4096)
         (field-put! HalDmaWin coherent dma_win 0 1)
-        (field-put! HalDmaWin line_sz dma_win 0 64)
         (field-put! HalDmaWin hw_dmin_line dma_win 0 64)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) 0) (return 4))
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 2 dma_win 64) 0) (return 5))
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 3 dma_win 64) 0) (return 6))
-        (field-put! HalDmaWin line_sz dma_win 0 0)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) 0) (return 29))
-        (field-put! HalDmaWin line_sz dma_win 0 32)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 30))
-        (field-put! HalDmaWin line_sz dma_win 0 64)
+        (field-put! HalDmaWin own_granule dma_win 0 64)
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g64) 0) (return 4))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 2 dma_win g64) 0) (return 5))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 3 dma_win g64) 0) (return 6))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win (+ g64 4294967296)) -1) (return 29))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win -1) -1) (return 30))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 2097216) -1) (return 33))
         (field-put! HalDmaWin coherent dma_win 0 2)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 31))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g64) -1) (return 31))
         (field-put! HalDmaWin coherent dma_win 0 -1)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 32))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g64) -1) (return 32))
         (field-put! HalDmaWin coherent dma_win 0 1)
-        (if (!= (call-leaf hal_a64_dma_sync 4032 64 1 dma_win 64) -1) (return 13))
-        (if (!= (call-leaf hal_a64_dma_sync 8192 64 1 dma_win 64) -1) (return 14))
-        (if (!= (call-leaf hal_a64_dma_sync 8160 64 1 dma_win 64) -1) (return 15))
+        (if (!= (call-leaf hal_a64_dma_sync 4032 64 1 dma_win g64) -1) (return 13))
+        (if (!= (call-leaf hal_a64_dma_sync 8192 64 1 dma_win g64) -1) (return 14))
+        (if (!= (call-leaf hal_a64_dma_sync 8160 64 1 dma_win g64) -1) (return 15))
         (field-put! HalDmaWin va_base dma_win 0 0)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 16))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g64) -1) (return 16))
         (field-put! HalDmaWin va_base dma_win 0 -64)
         (field-put! HalDmaWin win_len dma_win 0 128)
-        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 17))
-        ;; Non-coherent DMA: geometry binding (undersized/oversized), window line-ownership, nonzero offset.
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g64) -1) (return 17))
+        ;; Non-coherent DMA with separate dmin_line=32, own_granule=64: geometry binding + ownership alignment.
         (let ((aligned_va i64 (bit-and (+ dma_buf_va 63) (bit-not 63))))
           (field-put! HalDmaWin iova_base dma_win 0 4096)
           (field-put! HalDmaWin va_base dma_win 0 aligned_va)
           (field-put! HalDmaWin win_len dma_win 0 192)
           (field-put! HalDmaWin coherent dma_win 0 0)
-          (field-put! HalDmaWin hw_dmin_line dma_win 0 64)
-          (field-put! HalDmaWin line_sz dma_win 0 32)
-          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 7))
-          (field-put! HalDmaWin line_sz dma_win 0 128)
-          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 33))
-          (field-put! HalDmaWin line_sz dma_win 0 64)
-          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 32) -1) (return 34))
-          (field-put! HalDmaWin va_base dma_win 0 (+ aligned_va 16))
-          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 35))
+          (field-put! HalDmaWin hw_dmin_line dma_win 0 32)
+          (field-put! HalDmaWin own_granule dma_win 0 32)
+          ;; Descriptor says (32, 32), trusted plat_geom says (64, 64) -> MUST fail on BOTH direct leaf and BusOp!
+          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g64) -1) (return 7))
+          (field-put! HalBusOpPkt kind pkt 0 5)
+          (field-put! HalBusOpPkt a0 pkt 0 4096)
+          (field-put! HalBusOpPkt a1 pkt 0 64)
+          (field-put! HalBusOpPkt a2 pkt 0 1)
+          (if (!= (call-leaf hal_busop_exec_a64_dma pkt dma_win g64) -1) (return 34))
+          ;; Set descriptor to (32, 64) and test own_granule=64 enforcement on window and dir 2/3 spans.
+          (field-put! HalDmaWin own_granule dma_win 0 64)
+          (field-put! HalDmaWin va_base dma_win 0 (+ aligned_va 32))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g32_64) -1) (return 35))
           (field-put! HalDmaWin va_base dma_win 0 aligned_va)
           (field-put! HalDmaWin win_len dma_win 0 160)
-          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win 64) -1) (return 36))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win g32_64) -1) (return 36))
           (field-put! HalDmaWin win_len dma_win 0 192)
-          (if (!= (call-leaf hal_a64_dma_sync 4112 64 2 dma_win 64) -1) (return 18))
-          (if (!= (call-leaf hal_a64_dma_sync 4096 32 2 dma_win 64) -1) (return 19))
-          (if (!= (call-leaf hal_a64_dma_sync 4112 64 3 dma_win 64) -1) (return 20))
-          (if (!= (call-leaf hal_a64_dma_sync 4096 32 3 dma_win 64) -1) (return 21))
-          (if (!= (call-leaf hal_a64_dma_sync 4096 128 1 dma_win 64) 0) (return 22))
-          (if (!= (call-leaf hal_a64_dma_sync 4160 64 1 dma_win 64) 0) (return 37))
-          (if (!= (call-leaf hal_a64_dma_sync 4112 32 1 dma_win 64) 0) (return 38))
-          (if (!= (call-leaf hal_a64_dma_sync 4160 64 3 dma_win 64) 0) (return 23)))
-        ;; FwCall validation paths (invalid fid, invalid conduit) without executing hvc/smc.
-        (field-put! HalBusOpPkt kind pkt 0 6)
-        (field-put! HalBusOpPkt a0 pkt 0 0)
-        (field-put! HalBusOpPkt a1 pkt 0 1)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 24))
-        (field-put! HalBusOpPkt a0 pkt 0 1)
-        (field-put! HalBusOpPkt a1 pkt 0 -1)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 25))
-        (field-put! HalBusOpPkt a1 pkt 0 4294967296)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 26))
-        ;; BusOp executor: DelayUs, DmaSync (nonzero offset via HalDmaWin), MmioWr, MmioRd.
-        (field-put! HalBusOpPkt kind pkt 0 4)
-        (field-put! HalBusOpPkt a0 pkt 0 2)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 0) (return 8))
-        (field-put! HalBusOpPkt kind pkt 0 5)
-        (field-put! HalBusOpPkt a0 pkt 0 4160)
-        (field-put! HalBusOpPkt a1 pkt 0 64)
-        (field-put! HalBusOpPkt a2 pkt 0 3)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 0) (return 9))
-        (field-put! HalBusOpPkt a0 pkt 0 16384)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 27))
-        (field-put! HalBusOpPkt kind pkt 0 1)
-        (field-put! HalBusOpPkt a0 pkt 0 8)
-        (field-put! HalBusOpPkt a1 pkt 0 4)
-        (field-put! HalBusOpPkt a2 pkt 0 305419896)
-        (field-put! HalBusOpPkt a3 pkt 0 0)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 0) (return 10))
-        (field-put! HalBusOpPkt kind pkt 0 0)
-        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 1) (return 11))
-        (if (!= (field-get HalBusOpPkt res_lo pkt 0) 305419896) (return 12))
+          (if (!= (call-leaf hal_a64_dma_sync 4128 64 2 dma_win g32_64) -1) (return 18))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 96 2 dma_win g32_64) -1) (return 19))
+          (if (!= (call-leaf hal_a64_dma_sync 4128 64 3 dma_win g32_64) -1) (return 20))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 96 3 dma_win g32_64) -1) (return 21))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 128 1 dma_win g32_64) 0) (return 22))
+          (if (!= (call-leaf hal_a64_dma_sync 4144 80 1 dma_win g32_64) 0) (return 37))
+          (if (!= (call-leaf hal_a64_dma_sync 4160 128 3 dma_win g32_64) 0) (return 23))
+          ;; hal_busop_exec_a64_dma: non-kind-5 refused, (32,64) alignment enforced, valid sync succeeds, OOB fails.
+          (field-put! HalBusOpPkt kind pkt 0 0)
+          (if (!= (call-leaf hal_busop_exec_a64_dma pkt dma_win g32_64) -1) (return 38))
+          (field-put! HalBusOpPkt kind pkt 0 5)
+          (field-put! HalBusOpPkt a0 pkt 0 4128)
+          (field-put! HalBusOpPkt a1 pkt 0 64)
+          (field-put! HalBusOpPkt a2 pkt 0 3)
+          (if (!= (call-leaf hal_busop_exec_a64_dma pkt dma_win g32_64) -1) (return 39))
+          (field-put! HalBusOpPkt a0 pkt 0 4160)
+          (field-put! HalBusOpPkt a1 pkt 0 128)
+          (field-put! HalBusOpPkt a2 pkt 0 3)
+          (if (!= (call-leaf hal_busop_exec_a64_dma pkt dma_win g32_64) 0) (return 9))
+          (field-put! HalBusOpPkt a0 pkt 0 16384)
+          (if (!= (call-leaf hal_busop_exec_a64_dma pkt dma_win g32_64) -1) (return 27)))
+        (return 0)))))
+
+;; Typed Alien-S user-space-safe live harness for privileged AArch64 leaves (CNTVCT, DMA, FwCall, split BusOp).
+(def- priv-a64-live-src () -> list
+  (append (priv-a64-dma-live-src)
+    '((def hl_priv_a64_short ((short_pkt (slice u8 mut)) (short_win (slice u8 mut))) -> i64
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 short_win 4194368) -1) (return 1))
+        (if (!= (call-leaf hal_busop_exec_a64_dma short_pkt short_win 4194368) -1) (return 2))
+        (if (!= (call-leaf hal_a64_fw_call short_pkt) -1) (return 3))
+        (return 0))
+      (def hl_priv_a64_live ((regs (slice u8 mut)) (pkt (slice u8 mut)) (dma_win (slice u8 mut))) -> i64
+        (let* ((frq i64 (a64-mrs CNTFRQ_EL0))
+               (want_ticks i64 (shr (umulh (+ (* 5 frq) 999999) 4835703278458516699) 18)))
+          (a64-isb)
+          (let ((c0 i64 (a64-mrs CNTVCT_EL0)))
+            (if (!= (call-leaf hal_a64_delay_us 5) 0) (return 1))
+            (if (u< (- (a64-mrs CNTVCT_EL0) c0) want_ticks) (return 28)))
+          (if (!= (call-leaf hal_a64_delay_us 0) -1) (return 2))
+          (if (!= (call-leaf hal_a64_delay_us 1000001) -1) (return 3))
+          (let ((drc i64 (call-leaf hl_priv_a64_dma_live pkt dma_win)))
+            (if (!= drc 0) (return drc)))
+          ;; hal_busop_exec_a64 refuses kind=5 (DmaSync) with -2 so DMA always uses hal_busop_exec_a64_dma.
+          (field-put! HalBusOpPkt kind pkt 0 5)
+          (field-put! HalBusOpPkt a0 pkt 0 4160)
+          (field-put! HalBusOpPkt a1 pkt 0 64)
+          (field-put! HalBusOpPkt a2 pkt 0 3)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) -2) (return 40))
+          ;; FwCall validation paths (invalid fid, invalid conduit) without executing hvc/smc.
+          (field-put! HalBusOpPkt kind pkt 0 6)
+          (field-put! HalBusOpPkt a0 pkt 0 0)
+          (field-put! HalBusOpPkt a1 pkt 0 1)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) -1) (return 24))
+          (field-put! HalBusOpPkt a0 pkt 0 1)
+          (field-put! HalBusOpPkt a1 pkt 0 -1)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) -1) (return 25))
+          (field-put! HalBusOpPkt a1 pkt 0 4294967296)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) -1) (return 26))
+          ;; BusOp executor: DelayUs, MmioWr, MmioRd.
+          (field-put! HalBusOpPkt kind pkt 0 4)
+          (field-put! HalBusOpPkt a0 pkt 0 2)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) 0) (return 8))
+          (field-put! HalBusOpPkt kind pkt 0 1)
+          (field-put! HalBusOpPkt a0 pkt 0 8)
+          (field-put! HalBusOpPkt a1 pkt 0 4)
+          (field-put! HalBusOpPkt a2 pkt 0 305419896)
+          (field-put! HalBusOpPkt a3 pkt 0 0)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) 0) (return 10))
+          (field-put! HalBusOpPkt kind pkt 0 0)
+          (if (!= (call-leaf hal_busop_exec_a64 regs pkt) 1) (return 11))
+          (if (!= (field-get HalBusOpPkt res_lo pkt 0) 305419896) (return 12))
+          (return 42))))))
+
+;; Typed Alien-S live trace harness for instrumented hal_a64_dma_sync (exact op/address sequence + barrier).
+;; Buffer layout: bytes 0..47 = HalDmaWin, bytes 48..55 = trace count, bytes 56+16*k = (op_code, addr).
+(def- dma-trace-harness-src () -> list
+  '((def hl_trace_rec ((buf (slice u8 mut)) (op i64) (addr i64)) -> i64
+      (let* ((cnt i64 (load-u64 buf 48))
+             (off i64 (+ 56 (* cnt 16))))
+        (if (<= (+ off 16) (len buf))
+          (progn
+            (put-u64! buf off op)
+            (put-u64! buf (+ off 8) addr)
+            (put-u64! buf 48 (+ cnt 1))))
+        (return 0)))
+    (def hl_trace_chk ((buf (slice u8)) (idx i64) (want_op i64) (want_addr i64)) -> i64
+      (let ((off i64 (+ 56 (* idx 16))))
+        (if (and (= (load-u64 buf off) want_op) (= (load-u64 buf (+ off 8)) want_addr))
+          (return 1)
+          (return 0))))
+    (def hl_dma_trace_run ((buf (slice u8 mut))) -> i64
+      (let ((g64 i64 4194368)
+            (g32_64 i64 4194336))
+        ;; Case 1: dir=1 (cvac), dmin=64, own=64, nonzero unaligned off=80, nbytes=160 -> 3 lines + dsb-sy.
+        (field-put! HalDmaWin iova_base buf 0 4096)
+        (field-put! HalDmaWin va_base buf 0 65536)
+        (field-put! HalDmaWin win_len buf 0 512)
+        (field-put! HalDmaWin coherent buf 0 0)
+        (field-put! HalDmaWin hw_dmin_line buf 0 64)
+        (field-put! HalDmaWin own_granule buf 0 64)
+        (put-u64! buf 48 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4176 160 1 buf g64) 0) (return 1))
+        (if (or (!= (load-u64 buf 48) 4)
+                (= (call-leaf hl_trace_chk buf 0 1 65600) 0)
+                (= (call-leaf hl_trace_chk buf 1 1 65664) 0)
+                (= (call-leaf hl_trace_chk buf 2 1 65728) 0)
+                (= (call-leaf hl_trace_chk buf 3 9 0) 0))
+          (return 2))
+        ;; Case 2: dir=2 (ivac), dmin=64, own=64, nonzero off=64, nbytes=192 -> 3 lines + dsb-sy.
+        (put-u64! buf 48 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4160 192 2 buf g64) 0) (return 3))
+        (if (or (!= (load-u64 buf 48) 4)
+                (= (call-leaf hl_trace_chk buf 0 2 65600) 0)
+                (= (call-leaf hl_trace_chk buf 1 2 65664) 0)
+                (= (call-leaf hl_trace_chk buf 2 2 65728) 0)
+                (= (call-leaf hl_trace_chk buf 3 9 0) 0))
+          (return 4))
+        ;; Case 3: dir=3 (civac), dmin=64, own=64, nonzero off=128, nbytes=192 -> 3 lines + dsb-sy.
+        (put-u64! buf 48 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4224 192 3 buf g64) 0) (return 5))
+        (if (or (!= (load-u64 buf 48) 4)
+                (= (call-leaf hl_trace_chk buf 0 3 65664) 0)
+                (= (call-leaf hl_trace_chk buf 1 3 65728) 0)
+                (= (call-leaf hl_trace_chk buf 2 3 65792) 0)
+                (= (call-leaf hl_trace_chk buf 3 9 0) 0))
+          (return 6))
+        ;; Case 4: dmin=32, own=64: reject 32-aligned dir=2/3 (0 ops), accept 64-aligned dir=2 stepping by 32!
+        (field-put! HalDmaWin hw_dmin_line buf 0 32)
+        (field-put! HalDmaWin own_granule buf 0 64)
+        (put-u64! buf 48 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4128 64 2 buf g32_64) -1) (return 7))
+        (if (!= (load-u64 buf 48) 0) (return 8))
+        (if (!= (call-leaf hal_a64_dma_sync 4160 128 2 buf g32_64) 0) (return 9))
+        (if (or (!= (load-u64 buf 48) 5)
+                (= (call-leaf hl_trace_chk buf 0 2 65600) 0)
+                (= (call-leaf hl_trace_chk buf 1 2 65632) 0)
+                (= (call-leaf hl_trace_chk buf 2 2 65664) 0)
+                (= (call-leaf hl_trace_chk buf 3 2 65696) 0)
+                (= (call-leaf hl_trace_chk buf 4 9 0) 0))
+          (return 10))
+        ;; Case 4b: dir=1 (cvac) at unaligned off=48, nbytes=80 with dmin=32 -> 3 lines stepping by 32 + dsb-sy.
+        (put-u64! buf 48 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4144 80 1 buf g32_64) 0) (return 11))
+        (if (or (!= (load-u64 buf 48) 4)
+                (= (call-leaf hl_trace_chk buf 0 1 65568) 0)
+                (= (call-leaf hl_trace_chk buf 1 1 65600) 0)
+                (= (call-leaf hl_trace_chk buf 2 1 65632) 0)
+                (= (call-leaf hl_trace_chk buf 3 9 0) 0))
+          (return 12))
+        ;; Case 5: high-half kernel VA (-140737488355328), dir=3, dmin=64, own=64 -> 3 lines + dsb-sy.
+        (field-put! HalDmaWin va_base buf 0 -140737488355328)
+        (field-put! HalDmaWin hw_dmin_line buf 0 64)
+        (field-put! HalDmaWin own_granule buf 0 64)
+        (put-u64! buf 48 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4160 192 3 buf g64) 0) (return 13))
+        (if (or (!= (load-u64 buf 48) 4)
+                (= (call-leaf hl_trace_chk buf 0 3 -140737488355264) 0)
+                (= (call-leaf hl_trace_chk buf 1 3 -140737488355200) 0)
+                (= (call-leaf hl_trace_chk buf 2 3 -140737488355136) 0)
+                (= (call-leaf hl_trace_chk buf 3 9 0) 0))
+          (return 14))
         (return 42)))))
 
 ;; Driver AIR semantic-inspection, safepoint-check, and S-expression mutation helpers.
@@ -523,8 +646,8 @@
     "(def xa-hl-check-no-sp (tag m)\n"
     "  (let* ((fns (xa-air-mod-funcs m)) (fm (xa-hl-fn-map fns nil))) (xa-hl-no-sp-fns tag fns fm)))\n"
     "(def xa-hl-mut-tree (x old-s new-s)\n"
-    "  (cond ((pairp x) (cons (xa-hl-mut-tree (car x) old-s new-s) (xa-hl-mut-tree (cdr x) old-s new-s)))\n"
-    "        ((equal x old-s) new-s)\n"
+    "  (cond ((equal x old-s) new-s)\n"
+    "        ((pairp x) (cons (xa-hl-mut-tree (car x) old-s new-s) (xa-hl-mut-tree (cdr x) old-s new-s)))\n"
     "        (t x)))\n"
     "(def xa-hl-mut-fn (forms fnm old-s new-s)\n"
     "  (if (null forms) nil\n"
@@ -584,20 +707,29 @@
     "                                (\"l.isa\" \"a64-dc-cvac\") (\"l.isa\" \"a64-dc-ivac\") (\"l.isa\" \"a64-dc-civac\")\n"
     "                                (\"l.isa\" \"a64-dsb-sy\")))\n"
     "      (cat \"a64 dma isas: \" (str isas)))))\n"
-    "(def xa-hl-expect-mut-fail (tag forms tgt chk) !try\n"
-    "  (let ((r (xa-try (lambda ()\n"
-    "                     (let* ((rs (xa-air-rt-s-expand-mod forms))\n"
-    "                            (m (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs tgt)))))\n"
-    "                       (funcall chk m))))))\n"
-    "    (xa-hl-assert (not (eq (at r 0) 'ok)) (cat \"mutation \" tag \" unexpectedly passed\"))))\n"
+    "(def xa-hl-expect-mut-fail (tag forms tgt chk want-err) !try\n"
+    "  (let* ((rs (xa-air-rt-s-expand-mod forms))\n"
+    "         (m (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs tgt))))\n"
+    "         (r (xa-try (lambda () (funcall chk m))))\n"
+    "         (want (cat \"HAL-LEAF FAIL: \" want-err)))\n"
+    "    (xa-hl-assert (not (eq (at r 0) 'ok)) (cat \"mutation \" tag \" unexpectedly passed\"))\n"
+    "    (xa-hl-assert (fx>= (string-find (str (at r 1)) want 0) 0)\n"
+    "      (cat \"mutation \" tag \" wrong diag: expected \" want \" got \" (str (at r 1))))))\n"
+    "(def xa-hl-mut-pairs (x pairs)\n"
+    "  (if (null pairs) x\n"
+    "    (xa-hl-mut-pairs (xa-hl-mut-tree x (car (car pairs)) (car (cdr (car pairs)))) (cdr pairs))))\n"
     "(def xa-hl-check-mutations () !try\n"
-    "  (xa-hl-expect-mut-fail \"a-ivac-to-cvac\" (xa-hl-mut-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" 'a64-dc-ivac 'a64-dc-cvac) \"aarch64\" xa-hl-check-a64-sem)\n"
-    "  (xa-hl-expect-mut-fail \"b-civac-to-cvac\" (xa-hl-mut-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" 'a64-dc-civac 'a64-dc-cvac) \"aarch64\" xa-hl-check-a64-sem)\n"
-    "  (xa-hl-expect-mut-fail \"c-sbsa-pet-fence\" (xa-hl-mut-fn (xa-hl-mmio-src) \"hal_wdt_sbsa_pet\" 'fence-seq 'fence-acq) \"x86-64\" xa-hl-check-mmio-sem)\n"
-    "  (xa-hl-expect-mut-fail \"d-drop-dsb-sy\" (xa-hl-drop-in-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" '(a64-dsb-sy)) \"aarch64\" xa-hl-check-a64-sem)\n"
-    "  (xa-hl-expect-mut-fail \"e-drop-sbsa-arm-fence\" (xa-hl-drop-in-fn (xa-hl-mmio-src) \"hal_wdt_sbsa_arm\" '(fence-seq)) \"x86-64\" xa-hl-check-mmio-sem)\n"
-    "  (xa-hl-expect-mut-fail \"f-rdtsc-fence-rel\" (xa-hl-mut-fn (xa-hl-x64-src) \"hal_x64_delay_us\" 'fence-acq 'fence-rel) \"x86-64\" xa-hl-check-x64-sem)\n"
-    "  (xa-hl-expect-mut-fail \"g-dc-to-dsb\" (xa-hl-mut-fn (xa-hl-mut-fn (xa-hl-mut-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" 'a64-dc-cvac 'a64-dsb-sy) \"hal_a64_dma_sync\" 'a64-dc-ivac 'a64-dsb-sy) \"hal_a64_dma_sync\" 'a64-dc-civac 'a64-dsb-sy) \"aarch64\" xa-hl-check-a64-sem))\n"
+    "  (xa-hl-expect-mut-fail \"a-ivac-to-cvac\" (xa-hl-mut-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" 'a64-dc-ivac 'a64-dc-cvac) \"aarch64\" xa-hl-check-a64-sem \"a64 dma isas:\")\n"
+    "  (xa-hl-expect-mut-fail \"b-civac-to-cvac\" (xa-hl-mut-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" 'a64-dc-civac 'a64-dc-cvac) \"aarch64\" xa-hl-check-a64-sem \"a64 dma isas:\")\n"
+    "  (xa-hl-expect-mut-fail \"c-sbsa-pet-fence\" (xa-hl-mut-fn (xa-hl-mmio-src) \"hal_wdt_sbsa_pet\" 'fence-seq 'fence-acq) \"x86-64\" xa-hl-check-mmio-sem \"sbsa_pet sem:\")\n"
+    "  (xa-hl-expect-mut-fail \"d-drop-dsb-sy\" (xa-hl-drop-in-fn (xa-hl-a64-src) \"hal_a64_dma_sync\" '(a64-dsb-sy)) \"aarch64\" xa-hl-check-a64-sem \"a64 dma isas:\")\n"
+    "  (xa-hl-expect-mut-fail \"e-drop-sbsa-arm-fence\" (xa-hl-drop-in-fn (xa-hl-mmio-src) \"hal_wdt_sbsa_arm\" '(fence-seq)) \"x86-64\" xa-hl-check-mmio-sem \"sbsa_arm sem:\")\n"
+    "  (xa-hl-expect-mut-fail \"f-rdtsc-fence-rel\" (xa-hl-mut-fn (xa-hl-x64-src) \"hal_x64_delay_us\" 'fence-acq 'fence-rel) \"x86-64\" xa-hl-check-x64-sem \"x64_delay sem:\")\n"
+    "  (let ((g-src (xa-hl-mut-pairs (xa-hl-a64-src)\n"
+    "                 '(((a64-dc-cvac cur) (a64-dsb-sy)) ((a64-dc-ivac cur) (a64-dsb-sy))\n"
+    "                   ((a64-dc-civac cur) (a64-dsb-sy)) ((a64-dc-cvac last_line) (a64-dsb-sy))\n"
+    "                   ((a64-dc-ivac last_line) (a64-dsb-sy)) ((a64-dc-civac last_line) (a64-dsb-sy))))))\n"
+    "    (xa-hl-expect-mut-fail \"g-dc-to-dsb\" g-src \"aarch64\" xa-hl-check-a64-sem \"a64 dma isas:\")))\n"
     "(def xa-hl-check-and-dump (dir) (!fs-rw !try)\n"
     "  (xa-os-s-dump-target-mirs (xa-hl-mmio-src) (cat dir \"/hl_mmio\"))\n"
     "  (let* ((rm (xa-air-rt-s-expand-mod (xa-hl-mmio-src)))\n"
@@ -717,7 +849,8 @@
     "                   (let* ((res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
     "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
     "                          (ent (list (list 'lbl \"_start\") (list 'movz 28 0 0)\n"
-    "                                     (list 'adr-lbl 0 \"hl_dma_win\") (list 'movz 1 16 0)\n"
+    "                                     (list 'adr-lbl 0 \"hl_pkt\") (list 'movz 1 16 0)\n"
+    "                                     (list 'adr-lbl 2 \"hl_dma_win\") (list 'movz 3 16 0)\n"
     "                                     (list 'bl \"hl_priv_a64_short\")\n"
     "                                     (list 'cbnz 0 \"_fail\")\n"
     "                                     (list 'adr-lbl 4 \"hl_dma_win\") (list 'adr-lbl 6 \"hl_dma_buf\")\n"
@@ -732,8 +865,53 @@
     "                     (xa-be-a64-emit-elf (append ent ir trap) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))\n"
     "    (xa-write-elf-raw out packed) \"ok\"))\n"))
 
+;; Driver ELF-emitter source for live trace-instrumented hal_a64_dma_sync (and stride/dir-swap mutants).
+(def- driver-emit-trace-src () -> str
+  (cat
+    "(def xa-hl-find-form (forms hd nm)\n"
+    "  (cond ((null forms) (error (cat \"missing form \" (str nm))))\n"
+    "        ((and (pairp (car forms)) (equal (car (car forms)) hd) (equal (car (cdr (car forms))) nm)) (car forms))\n"
+    "        (t (xa-hl-find-form (cdr forms) hd nm))))\n"
+    "(def xa-hl-trace-mod (mode)\n"
+    "  (let* ((lay (xa-hl-find-form (xa-hl-a64-src) 'struct-layout 'HalDmaWin))\n"
+    "         (fn0 (xa-hl-find-form (xa-hl-a64-src) 'def 'hal_a64_dma_sync))\n"
+    "         (fn1 (cond ((equal mode \"mut-stride\")\n"
+    "                     (xa-hl-mut-tree fn0 '(set! cur (+ cur dmin_line)) '(set! cur (+ cur (+ dmin_line dmin_line)))))\n"
+    "                    ((equal mode \"mut-dir23\")\n"
+    "                     (xa-hl-mut-pairs fn0\n"
+    "                       '(((a64-dc-ivac cur) (a64-dc-civac-tmp cur))\n"
+    "                         ((a64-dc-civac cur) (a64-dc-ivac cur))\n"
+    "                         ((a64-dc-civac-tmp cur) (a64-dc-civac cur))\n"
+    "                         ((a64-dc-ivac last_line) (a64-dc-civac-tmp last_line))\n"
+    "                         ((a64-dc-civac last_line) (a64-dc-ivac last_line))\n"
+    "                         ((a64-dc-civac-tmp last_line) (a64-dc-civac last_line)))))\n"
+    "                    (t fn0)))\n"
+    "         (fn2 (xa-hl-mut-pairs fn1\n"
+    "                '(((dma_win (slice u8)) (dma_win (slice u8 mut)))\n"
+    "                  ((a64-dc-cvac cur) (if (!= (call-leaf hl_trace_rec dma_win 1 cur) 0) (return -9)))\n"
+    "                  ((a64-dc-ivac cur) (if (!= (call-leaf hl_trace_rec dma_win 2 cur) 0) (return -9)))\n"
+    "                  ((a64-dc-civac cur) (if (!= (call-leaf hl_trace_rec dma_win 3 cur) 0) (return -9)))\n"
+    "                  ((a64-dc-cvac last_line) (if (!= (call-leaf hl_trace_rec dma_win 1 last_line) 0) (return -9)))\n"
+    "                  ((a64-dc-ivac last_line) (if (!= (call-leaf hl_trace_rec dma_win 2 last_line) 0) (return -9)))\n"
+    "                  ((a64-dc-civac last_line) (if (!= (call-leaf hl_trace_rec dma_win 3 last_line) 0) (return -9)))\n"
+    "                  ((a64-dsb-sy) (if (!= (call-leaf hl_trace_rec dma_win 9 0) 0) (return -9)))))))\n"
+    "    (cons lay (cons fn2 (xa-hl-trace-src)))))\n"
+    "(def xa-hl-emit-dma-trace (mode out) !fs-rw\n"
+    "  (let* ((rs (xa-air-rt-s-expand-mod (xa-hl-trace-mod mode)))\n"
+    "         (m (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs \"x86-64\"))))\n"
+    "         (labels (xa-os-s-build-labels rs (map)))\n"
+    "         (data (list (list 51) (list 0 \"hl_tbuf\") (list 49 512)))\n"
+    "         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
+    "         (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
+    "         (ent (reverse (xa-asm nil (label \"_start\")\n"
+    "                (lea-rip 7 \"hl_tbuf\") (mov-ri 6 512)\n"
+    "                (call \"hl_dma_trace_run\") (mov-rr 7 0) (mov-ri 0 60) (syscall))))\n"
+    "         (trap (reverse (xa-asm nil (label \"rt_prim_oob\") (mov-ri 7 99) (mov-ri 0 60) (syscall))))\n"
+    "         (packed (xa-emit-elf-packed (append ent ir trap) data 0)))\n"
+    "    (xa-write-elf-raw out packed) \"ok\"))\n"))
+
 ;; Combine compiler-driver quoted leaf sources with AIR/MIR checkers and ELF emitters.
-(def- driver-extra-src ((mmio-s str) (x64-s str) (a64-s str) (e2e-s str) (trap-s str) (px64-s str) (pa64-s str)) -> str
+(def- driver-extra-src ((mmio-s str) (x64-s str) (a64-s str) (e2e-s str) (trap-s str) (px64-s str) (pa64-s str) (trace-s str)) -> str
   (cat
     "\n(def xa-hl-mmio-src () '" mmio-s ")\n"
     "(def xa-hl-x64-src () '" x64-s ")\n"
@@ -742,10 +920,12 @@
     "(def xa-hl-trap-src () '" trap-s ")\n"
     "(def xa-hl-px64-src () '" px64-s ")\n"
     "(def xa-hl-pa64-src () '" pa64-s ")\n"
+    "(def xa-hl-trace-src () '" trace-s ")\n"
     (driver-air-helpers-src)
     (driver-check-src)
     (driver-emit-e2e-trap-src)
-    (driver-emit-priv-src)))
+    (driver-emit-priv-src)
+    (driver-emit-trace-src)))
 
 ;; Invoke an exported function on the compiled driver and require `"ok"`.
 (def- run-driver-ok ((st-bin str) (fn-name str) (args-str str)) -> bool (!fs-ro !io !exec)
@@ -857,6 +1037,22 @@
          (run-trap-list trap runner arch (trap-cases))
          (run-elf priv runner "" (cat arch " priv counter/BusOp live") 42))))
 
+;; Execute live trace-instrumented hal_a64_dma_sync plus doubled-stride and dir-2/dir-3-swap mutant checks.
+(def- run-dma-trace-checks ((st-bin str) (work str)) -> bool (!fs-ro !io !exec)
+  (let ((ok-elf (cat work "/hl_dma_trace_ok.elf"))
+        (m1-elf (cat work "/hl_dma_trace_stride.elf"))
+        (m2-elf (cat work "/hl_dma_trace_dir23.elf")))
+    (if (and (run-driver-ok st-bin "xa-hl-emit-dma-trace" (cat "(\"ok\" " (format-sexp ok-elf) ")"))
+             (run-driver-ok st-bin "xa-hl-emit-dma-trace" (cat "(\"mut-stride\" " (format-sexp m1-elf) ")"))
+             (run-driver-ok st-bin "xa-hl-emit-dma-trace" (cat "(\"mut-dir23\" " (format-sexp m2-elf) ")"))
+             (run-elf ok-elf nil "" "DMA trace live (dir 1/2/3, 32/64 geom, high-half VA)" 42))
+      (let ((r1 (at (sh/exec-timeout 30 nil (list m1-elf) "") 0))
+            (r2 (at (sh/exec-timeout 30 nil (list m2-elf) "") 0)))
+        (if (and (not (fx= r1 42)) (not (fx= r2 42)))
+          (progn (print (cat "[OK] DMA trace live + mutants killed (stride rc=" (str r1) ", dir23 rc=" (str r2) ")")) t)
+          (progn (print-err (cat "FAIL: DMA trace mutant survived (stride rc=" (str r1) ", dir23 rc=" (str r2) ")")) nil)))
+      nil)))
+
 ;; Emit AArch64 ELFs without executing when qemu-aarch64 is unavailable on the host.
 (def- run-a64-emit-only ((st-bin str) (work str)) -> bool (!fs-ro !io !exec)
   (and (run-driver-ok st-bin "xa-hl-emit-e2e" (cat "(\"aarch64\" " (format-sexp (cat work "/hl_e2e_aarch64.elf")) ")"))
@@ -887,11 +1083,12 @@
               (trap-s (format-sexp (append (lf/hal-leaf-mmio-src) (trap-probe-harness-src))))
               (px64-s (format-sexp (append (lf/hal-leaf-x64-full-src) (priv-x64-live-src))))
               (pa64-s (format-sexp (append (lf/hal-leaf-a64-full-src) (priv-a64-live-src))))
+              (trace-s (format-sexp (dma-trace-harness-src)))
               (src-path (cat work "/driver.aln"))
               (st-bin (cat work "/driver.elf"))
               (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                             (read-file "tests/alien_s_os_selftest.aln") "\n"
-                                            (driver-extra-src mmio-s x64-s a64-s e2e-s trap-s px64-s pa64-s))))
+                                            (driver-extra-src mmio-s x64-s a64-s e2e-s trap-s px64-s pa64-s trace-s))))
               (_ (write-file src-path combined))
               (build-r (sh/exec-timeout 180 nil
                          (list comp "--call" "xa-compile-air-m4b-elf-packed"
@@ -904,16 +1101,17 @@
                                (verify-strict-mir verifier (cat work "/hl_mmio_a64.mir") 15)
                                (verify-priv-mir verifier (cat work "/hl_priv_x64.mir") 20
                                  "forbidden privileged ISA op under --strict-unpriv:")
-                               (verify-priv-mir verifier (cat work "/hl_priv_a64.mir") 20
+                               (verify-priv-mir verifier (cat work "/hl_priv_a64.mir") 21
                                  "forbidden privileged/system instruction under --strict-unpriv:")))
-                  (ok-x64 (and ok-mir (run-arch-exec st-bin work "x86-64" nil)))
-                  (ok-a64 (cond ((not ok-mir) nil)
+                  (ok-trace (and ok-mir (run-dma-trace-checks st-bin work)))
+                  (ok-x64 (and ok-trace (run-arch-exec st-bin work "x86-64" nil)))
+                  (ok-a64 (cond ((not ok-trace) nil)
                                 ((null qemu)
                                  (if (run-a64-emit-only st-bin work)
                                    (progn (print "[SKIP] os_hal_leaf aarch64 execution: qemu-aarch64 not found") t)
                                    nil))
                                 (t (run-arch-exec st-bin work "aarch64" qemu)))))
              (if own-work (sh/rm-rf work))
-             (cond ((not (and ok-mir ok-x64 ok-a64)) 1)
-                   ((null qemu) (progn (print "[PASS] run_os_hal_leaf_test: x86-64 exec + AArch64 codegen/MIR") 0))
-                   (t (progn (print "[PASS] run_os_hal_leaf_test: x86-64 + AArch64 (MMIO 15/15 strict-unpriv, priv 20/20)") 0))))))))))
+             (cond ((not (and ok-mir ok-trace ok-x64 ok-a64)) 1)
+                   ((null qemu) (progn (print "[PASS] run_os_hal_leaf_test: x86-64 exec + DMA trace + AArch64 codegen/MIR") 0))
+                   (t (progn (print "[PASS] run_os_hal_leaf_test: x86-64 + AArch64 (MMIO 15/15 strict-unpriv, x64 priv 20/20, a64 priv 21/21)") 0))))))))))
