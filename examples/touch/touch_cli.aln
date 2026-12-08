@@ -1,4 +1,5 @@
 #!/usr/bin/env alien-run
+(import touch.fe :as fe)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import touch.aot_arm64 :as arm64)
@@ -557,7 +558,8 @@
       (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
            (let ((tool (cat dir "/transport")))
              (if (not (run (append (list cc "-Iext/touch/ios") (cflags nil) (core)
-                                  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_reload.c"
+                                  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_layout_v2.c"
+                                        "ext/touch/core/am_primitives.c" "ext/touch/core/am_reload.c"
                                         "ext/touch/ios/am_ios_reconciler.c"
                                         "ext/touch/ios/AMUIKitMockRuntime.c" "examples/touch/touch_dev_posix.c" "-o" tool)))) 1
                (let* ((bridge (proc-spawn (list tool "bridge" (str port) path)))
@@ -603,6 +605,128 @@
                  (not (and (has opts "--host-bin") (has opts "--key"))))
           (dev path opts p) (usage 2))))))
 
+;; Wave 14C: Pure static A11y linter walking MIR MEMkVNode forms (0 B release binary impact).
+(def- prop-has-nonempty-label? ((e fe/MirExpr)) -> bool
+  (match e
+    ((fe/MEPrim op args)
+     (cond
+       ((and (equal op "cons") (= (len args) 2))
+        (match (car args)
+          ((fe/MEInt pid)
+           (if (or (= pid 100) (= pid 103))
+             (match (cadr args)
+               ((fe/MEStr s) (> (len s) 0))
+               (_ t))
+             nil))
+          (_ nil)))
+       ((equal op "vec") (props-have-label-list? args))
+       (t nil)))
+    (_ nil)))
+
+(def- props-have-label-list? ((xs (list fe/MirExpr))) -> bool
+  (cond
+    ((null xs) nil)
+    ((prop-has-nonempty-label? (car xs)) t)
+    (t (props-have-label-list? (cdr xs)))))
+
+(def- binds-have-tap? ((e fe/MirExpr)) -> bool
+  (match e
+    ((fe/MEPrim op args)
+     (cond
+       ((and (equal op "cons") (= (len args) 2))
+        (match (car args) ((fe/MEInt ek) (= ek 2)) (_ nil)))
+       ((equal op "vec") (binds-have-tap-list? args))
+       (t nil)))
+    (_ nil)))
+
+(def- binds-have-tap-list? ((xs (list fe/MirExpr))) -> bool
+  (cond
+    ((null xs) nil)
+    ((binds-have-tap? (car xs)) t)
+    (t (binds-have-tap-list? (cdr xs)))))
+
+;; Return static explicit height in q4 if make-style supplies a positive integer constant, else -1.
+(def- style-static-height-q4 ((e fe/MirExpr)) -> i64
+  (match e
+    ((fe/MEPrim op args)
+     (if (and (equal op "vec") (>= (len args) 2))
+       (match (cadr args) ((fe/MEInt h) h) (_ -1))
+       -1))
+    (_ -1)))
+
+(def- lint-vnode ((fn-nm str) (kind i64) (props fe/MirExpr) (binds fe/MirExpr) (style fe/MirExpr)
+                  (acc (list str))) -> (list str)
+  (let* ((interactive (or (= kind 5) (= kind 6) (= kind 10)))
+         (tap-img (and (= kind 7) (binds-have-tap? binds)))
+         (h-q4 (style-static-height-q4 style))
+         (a1 (if (and (or interactive tap-img) (not (prop-has-nonempty-label? props)))
+               (cons (cat fn-nm ": interactive VNode kind=" (str kind) " missing non-empty text or a11y label") acc)
+               acc))
+         (a2 (if (and interactive (> h-q4 0) (< h-q4 704))
+               (cons (cat fn-nm ": tap target height " (str h-q4) " q4 (< 704 q4 / 44 pt minimum)") a1)
+               a1)))
+    a2))
+
+(def- lint-expr-list ((fn-nm str) (es (list fe/MirExpr)) (acc (list str))) -> (list str)
+  (if (null es) acc (lint-expr-list fn-nm (cdr es) (lint-expr fn-nm (car es) acc))))
+
+(def- lint-binds ((fn-nm str) (bs (list fe/MirBind)) (acc (list str))) -> (list str)
+  (if (null bs) acc (lint-binds fn-nm (cdr bs) (lint-expr fn-nm (fe/mirbind-val (car bs)) acc))))
+
+(def- lint-case-arms ((fn-nm str) (arms (list fe/MirCaseArm)) (acc (list str))) -> (list str)
+  (if (null arms) acc (lint-case-arms fn-nm (cdr arms) (lint-expr fn-nm (fe/mircasearm-body (car arms)) acc))))
+
+(def- lint-match-arms ((fn-nm str) (arms (list fe/MirMatchArm)) (acc (list str))) -> (list str)
+  (if (null arms) acc (lint-match-arms fn-nm (cdr arms) (lint-expr fn-nm (fe/mirmatcharm-body (car arms)) acc))))
+
+(def- lint-expr ((fn-nm str) (e fe/MirExpr) (acc (list str))) -> (list str)
+  (match e
+    ((fe/MEMkVNode kind key props binds children style extra)
+     (let ((a0 (lint-vnode fn-nm kind props binds style acc)))
+       (lint-expr-list fn-nm (list key props binds children style extra) a0)))
+    ((fe/MELet bs body) (lint-expr fn-nm body (lint-binds fn-nm bs acc)))
+    ((fe/MEIf c t1 e1) (lint-expr-list fn-nm (list c t1 e1) acc))
+    ((fe/MECase sc arms def-e) (lint-expr fn-nm def-e (lint-case-arms fn-nm arms (lint-expr fn-nm sc acc))))
+    ((fe/MEMatch sc arms) (lint-match-arms fn-nm arms (lint-expr fn-nm sc acc)))
+    ((fe/MEAnd es) (lint-expr-list fn-nm es acc))
+    ((fe/MEOr es) (lint-expr-list fn-nm es acc))
+    ((fe/MENot a) (lint-expr fn-nm a acc))
+    ((fe/MEProgn es) (lint-expr-list fn-nm es acc))
+    ((fe/MEBinOp _ l r) (lint-expr-list fn-nm (list l r) acc))
+    ((fe/MEStrOp _ args) (lint-expr-list fn-nm args acc))
+    ((fe/MEPrim _ args) (lint-expr-list fn-nm args acc))
+    ((fe/MEMkStruct _ _ args) (lint-expr-list fn-nm args acc))
+    ((fe/MEStructGet obj _ _) (lint-expr fn-nm obj acc))
+    ((fe/MEStructPred obj _ _) (lint-expr fn-nm obj acc))
+    ((fe/MECall _ _ args _ _) (lint-expr-list fn-nm args acc))
+    (_ acc)))
+
+(def- lint-fns ((fns (list fe/MirFn)) (acc (list str))) -> (list str)
+  (if (null fns)
+    (reverse acc)
+    (let ((f (car fns)))
+      (lint-fns (cdr fns) (lint-expr (fe/mirfn-name f) (fe/mirfn-body f) acc)))))
+
+(def- print-findings ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat "  [A11Y] " (car xs))) (print-findings (cdr xs)))))
+
+(def- a11y-lint-command ((args (list str))) -> i64 (!io !fs-ro)
+  (let* ((strict (and (not (null args)) (equal (car args) "--strict")))
+         (rest (if strict (cdr args) args)))
+    (if (not (= (len rest) 1))
+      (usage 2)
+      (let* ((path (car rest))
+             (r (fe/fe-compile (read-file path))))
+        (if (fe/fe-err? r)
+          (fail (cat "a11y-lint: compile failed: " (fe/fe-err-msg r)))
+          (let ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r)) nil)))
+            (if (null findings)
+              (progn (print (cat "[PASS] a11y-lint " path ": 0 accessibility issues")) 0)
+              (progn
+                (print (cat "[A11Y-LINT] " path ": " (str (len findings)) " finding(s):"))
+                (print-findings findings)
+                (if strict 1 0)))))))))
+
 ;; One opt-in entrypoint; never load the mobile profile into the stock compiler CLI.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
@@ -613,4 +737,5 @@
       ((equal (car args) "dev") (dev-command (cadr args) (cddr args)))
       ((equal (car args) "build") (build-command (cadr args) (cddr args)))
       ((equal (car args) "symbolicate") (symbolicate-command (cdr args)))
+      ((equal (car args) "a11y-lint") (a11y-lint-command (cdr args)))
       (t (usage 2)))))
