@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1095,8 +1095,14 @@ pub fn xct_ptr_av(id: String, kind: String) -> Val {
 
 /// The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 /// allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+/// Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 pub fn xct_hp_av() -> Val {
     xct_ptr_av("hp", "obj")
+}
+
+/// The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+pub fn xct_hp_entry_av() -> Val {
+    xct_with_po(xct_hp_av(), 0)
 }
 
 /// Register the "hp" region as initially public (an unknown region would read as fully secret).
@@ -1112,9 +1118,15 @@ pub fn xct_hp_reg_p(v: Val) -> bool {
     )
 }
 
+/// True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+pub fn xct_hp_fresh_p(v: Val) -> bool {
+    (if al_truthy(&(xct_hp_reg_p(v))) { (xct_po(v) == 0) } else { None })
+}
+
 /// Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 /// pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-/// "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+/// "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+/// take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 pub fn xct_hp_copy(c: XaiCfgMap, idx: i64) -> Val {
     let site = concat("hp@", c.get("fn"), "@", idx.to_string());
     (xct_fld_init(xct_rg_put(c, site, None, None, true, "obj"), site, HashMap::new()), xct_with_po(xct_mk(None, 0, 0, None, None, map_put(HashMap::new(), site, true), None), 0))
@@ -2989,6 +3001,8 @@ pub fn xct_eval_call(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -
 }
 
 /// Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+/// A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+/// stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val {
     let name = xct_sym_name(head(args));
     let avs = xct_opnds(c, tail(args));
@@ -3001,22 +3015,30 @@ pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val
         xct_call_fn(c, name, avs)
     } else {
         let (c2, r, handled) = xct_rt_apply(c, name, avs, concat(c.get("fn"), "@", dst), where_);
-        if ((!al_truthy(&(handled))) &&
-            al_truthy(&(xav_list_any_p(
-                (|v| -> bool {
-                    xct_reach_secret_p(c2, v)
-                }),
-                avs
-            )))) {
+        if al_truthy(&(handled)) {
+            (c2, r)
+        } else if al_truthy(&(xav_list_any_p(
+            (|v| -> bool {
+                xct_reach_secret_p(c2, v)
+            }),
+            avs
+        ))) {
             (xct_viol(c2, concat(where_, ": call to non-CT-summarized function ", name, " with secret input")), r)
         } else {
-            (c2, r)
+            (xav_list_fold(
+                (|acc: XaiCfgMap, id: String| -> XaiCfgMap {
+                    xct_fld_kill(acc, id)
+                }),
+                c2,
+                map_keys(c2.get("fld"))
+            ), r)
         }
     }
 }
 
 /// Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-/// not yet computed).
+/// not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+/// value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 pub fn xct_edge(c: XaiCfgMap, bname: String, argforms: Vec<Val>, extra: Vec<Val>) -> XaiCfgMap {
     let b = (al_at(c.get("pf"), 3)).get(bname);
     let avs = xct_opnds(c, argforms);
@@ -3042,7 +3064,18 @@ pub fn xct_edge(c: XaiCfgMap, bname: String, argforms: Vec<Val>, extra: Vec<Val>
             extra
         ));
         let nn = xct_param_nn(cx, al_at(b, 1), argforms, avs, None);
-        let c1 = xct_bind_params(xct_edge_facts(c, bname, append(extra, nn), ps), al_at(b, 1), avs);
+        let ex = xav_list_fold(
+            (|acc: Vec<Val>, k: String| -> Vec<Val> {
+                if al_truthy(&(xct_fact_redef_p(ps, k))) {
+                    acc
+                } else {
+                    cons(k, acc)
+                }
+            }),
+            None,
+            extra
+        );
+        let c1 = xct_bind_params(xct_edge_facts(c, bname, append(ex, nn), ps), al_at(b, 1), avs);
         let reach = c1.get("reach");
         if reach.contains_key(bname) {
             c1

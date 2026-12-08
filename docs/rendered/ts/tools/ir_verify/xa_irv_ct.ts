@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 133 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 135 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -862,8 +862,8 @@ export function xcbStepFlagUse(c: XaiCfgMap, st: unknown, ins: unknown, idx: big
 export function xcbStepMov(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
   const op = nth(0n, ins);
   if (((op === 1n) && (nth(2n, ins) === 12n) && al_truthy(xctHpRegP(xcbReg(st, 12n))))) {
-    const [c2, av] = xctHpCopy(c, idx);
-    return [c2, xcbSetVn(st, nth(1n, ins), av, xcbFresh(idx)), 0n, null];
+    const [c2, st2] = xcbHpCopy(c, st, nth(1n, ins), 12n, idx);
+    return [c2, st2, 0n, null];
   } else if ((op === 1n)) {
     return [c, xcbSetVn(st, nth(1n, ins), xcbReg(st, nth(2n, ins)), xcbVn(st, nth(2n, ins))), 0n, null];
   } else if ((op === 4n)) {
@@ -894,6 +894,68 @@ export function xcbStepMov(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
     return [c, xcbSet(st, nth(2n, ins), xctMk(xctS(xcbReg(st, nth(3n, ins))), 0n, 0n, null, al_bool((nth(1n, ins) <= 32n)), null, null)), 0n, null];
   } else {
     return [c, xcbSet(st, nth(1n, ins), xctData([xcbReg(st, nth(2n, ins))])), 0n, null];
+  }
+}
+
+/**
+ * Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+ * starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+ * the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+ * "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+ * value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+ */
+export function xcbHpCopy(c: XaiCfgMap, st: unknown, d: bigint, hp: bigint, idx: bigint): unknown {
+  const v = xcbReg(st, hp);
+  const vn = xcbVn(st, hp);
+  if ((!al_truthy(xctHpFreshP(v)))) {
+    return [c, xcbSetVn(st, d, xctWithPo(v, null), vn)];
+  } else {
+    const [c2, av] = xctHpCopy(c, idx);
+    const st1 = xcbSetVn(xcbSetVn(st, d, av, xcbFresh(idx)), hp, xctWithPo(v, null), vn);
+    return [c2, [al_at(st1, 0n), al_at(st1, 1n), al_at(st1, 2n), mapPut(al_at(st1, 3n), "hpc", vn)]];
+  }
+}
+
+/**
+ * Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+ * h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+ * and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+ * field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+ * left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+ */
+export function xcbHpFreshNorm(c: XaiCfgMap, st0: unknown, st: unknown, ins: unknown, idx: bigint): unknown {
+  const a64P = al_equal((c.get("arch") ?? null), "a64");
+  const hp = (al_truthy(a64P) ? 27n : 12n);
+  const v0 = ((al_at(st0, 0n)).get(hp) ?? null);
+  const v = ((st === null) ? null : ((al_at(st, 0n)).get(hp) ?? null));
+  if (((v === null) || (!al_truthy(xctHpRegP(v))))) {
+    return st;
+  } else if ((al_eq(v, v0) ||
+    al_truthy((al_truthy(a64P) ? al_eq(head(ins), sym("bl")) : al_equal(head(ins), 9n))))) {
+    if ((xcbVn(st, hp) === null)) {
+      return xcbSetVn(st, hp, v, ("c" + al_str(idx)));
+    } else {
+      return st;
+    }
+  } else {
+    const vn = xcbVn(st, hp);
+    const o = ((vn === null) ? null : ((al_at(st, 3n)).get(("o" + al_str(vn))) ?? null));
+    const src = ((pairp(o) && (tail(o) > 0n)) ? head(o) : null);
+    const fresh = (
+      (!(src === null))
+        ? (
+          al_equal(src, ((al_at(st, 3n)).get("hpc") ?? null))
+            ? true
+            : ((!(v0 === null)) ? (al_truthy(xctHpFreshP(v0)) ? al_equal(src, xcbVn(st0, hp)) : null) : null)
+        )
+        : null
+    );
+    const st2 = xcbSetVn(st, hp, xctWithPo(v, (al_truthy(fresh) ? 0n : null)), ((vn === null) ? ("c" + al_str(idx)) : vn));
+    if (al_truthy(fresh)) {
+      return [al_at(st2, 0n), al_at(st2, 1n), al_at(st2, 2n), mapDel(al_at(st2, 3n), "hpc")];
+    } else {
+      return st2;
+    }
   }
 }
 
@@ -1931,11 +1993,12 @@ export function xcbWalk(c: XaiCfgMap, st: unknown, i: bigint, start: bigint): Xa
       xcbEntryVns(start, 0n, al_map_get_or(c, "nregs", 32n), new Map())
     ], i, start);
   } else {
-    const [c2, st2, ctl, tgt] = (
+    const [c2, st1, ctl, tgt] = (
   al_equal((c.get("arch") ?? null), "a64")
     ? xcaStep(c, st, al_at(iv, i), i)
     : xcbStep(c, st, al_at(iv, i), i)
 );
+    const st2 = xcbHpFreshNorm(c, st, st1, al_at(iv, i), i);
     if ((ctl === 0n)) {
       return xcbWalk(c2, st2, al_wrap((i + 1n)), start);
     } else if ((ctl === 1n)) {
@@ -2121,7 +2184,7 @@ export function xcbEntryState(avs: readonly unknown[]): unknown {
   const argr = [7n, 6n, 2n, 1n, 8n, 9n];
   const regs2 = xcbBindArgRegs(regs, argr, avs);
   return [
-    mapPut(mapPut(regs2, 12n, xctHpAv()), 4n, xctMk(null, 0n, 0n, null, null, null, 0n)),
+    mapPut(mapPut(regs2, 12n, xctHpEntryAv()), 4n, xctMk(null, 0n, 0n, null, null, null, 0n)),
     [null, null, null],
     new Map(),
     new Map()
