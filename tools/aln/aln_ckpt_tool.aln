@@ -12,6 +12,10 @@
 (def- ck-natural ((x any)) -> i64
   (if (ck-natural? x) x (error "invalid nonnegative tensor size or offset")))
 
+;; Caps a header or manifest at the 64 MiB runtime string limit, so a larger text fails with this message
+;; instead of an opaque read error.
+(def- ck-max-text () -> i64 67108864)
+
 ;; Maps safetensors byte-aligned dtypes to their on-disk widths.
 (def- ck-width ((dtype str)) -> i64
   (cond
@@ -148,7 +152,7 @@
          (header (j/encode (ck-safe-object (at layout 0) seed)))
          (pad (fxand (fx- 0 (len header)) 7))
          (n (fx+ (len header) pad)))
-    (if (fx> n 100000000) (error "safetensors header exceeds size limit")
+    (if (fx> n (ck-max-text)) (error "safetensors header exceeds the 64 MiB limit")
       (cat (bytes-u64 n) header (sub "       " 0 pad)))))
 
 ;; Fills a preallocated flat vector in payload order without a variadic call.
@@ -191,16 +195,18 @@
   (let* ((total (ck-natural (fd-size fd)))
          (n (ck-natural (bytes-u64-at (ck-read fd 8 0) 0)))
          (pos (fx+ n 8)))
-    (if (or (fx< n 2) (fx> n 100000000) (fx> pos total))
-      (error "invalid safetensors header length")
-      (let* ((header (ck-read fd n 8))
-             (layout (if (fx= (byte header 0) 123) (ck-parse header t) (error "safetensors header must start with '{'"))))
-        (if (fx= (at layout 1) (fx- total pos)) (cons pos layout) (error "invalid safetensors payload length"))))))
+    (cond
+      ((fx> n (ck-max-text)) (error "safetensors header exceeds the 64 MiB limit"))
+      ((or (fx< n 2) (fx> pos total)) (error "invalid safetensors header length"))
+      (t
+       (let* ((header (ck-read fd n 8))
+              (layout (if (fx= (byte header 0) 123) (ck-parse header t) (error "safetensors header must start with '{'"))))
+         (if (fx= (at layout 1) (fx- total pos)) (cons pos layout) (error "invalid safetensors payload length")))))))
 
 ;; Reads bounded split manifest JSON without mapping the weights.
 (def- ck-read-split ((fd i64)) -> (vec any) !fs-ro
   (let ((n (ck-natural (fd-size fd))))
-    (if (fx> n 100000000) (error "split manifest exceeds size limit") (ck-parse (ck-read fd n 0) nil))))
+    (if (fx> n (ck-max-text)) (error "split manifest exceeds the 64 MiB limit") (ck-parse (ck-read fd n 0) nil))))
 
 ;; Copies a verified-size payload in bounded chunks, including embedded zeros.
 (def- ck-copy ((src i64) (dst i64) (a i64) (b i64) (left i64)) -> bool (!fs !fs-ro)
@@ -249,7 +255,7 @@
   (let* ((src (ck-open-input safe)) (r (ck-read-safe src))
          (layout (cdr r)) (head (ck-split-header layout)))
     (cond
-      ((fx> (len head) 100000000) (error "split manifest exceeds size limit"))
+      ((fx> (len head) (ck-max-text)) (error "split manifest exceeds the 64 MiB limit"))
       ((not (null (sys-lstat manifest))) (error (cat "cannot create new file: " manifest)))
       (t
         (ck-output weights src (car r) (at layout 1) "")

@@ -119,6 +119,23 @@
 (def- list-to-vec ((xs (list any))) -> (vec any)
   (fill-vec-loop (vec-make (len xs) nil) xs 0))
 
+;; Bounds decoded JSON nesting to left levels so telemetry embedded under cases[i].metrics stays encodable.
+(def- json-depth-ok? ((v any) (left i64)) -> bool
+  (cond
+    ((vecp v) (and (fx> left 0) (json-vec-depth-ok? v 0 (fx- left 1))))
+    ((mapp v) (and (fx> left 0) (json-map-depth-ok? v (map-keys v) (fx- left 1))))
+    (t t)))
+
+;; Checks every element of a decoded JSON array within the remaining nesting budget.
+(def- json-vec-depth-ok? ((v (vec any)) (i i64) (left i64)) -> bool
+  (or (fx>= i (len v))
+      (and (json-depth-ok? (at v i) left) (json-vec-depth-ok? v (fx+ i 1) left))))
+
+;; Checks every member value of a decoded JSON object within the remaining nesting budget.
+(def- json-map-depth-ok? ((m (map any any)) (ks (list any)) (left i64)) -> bool
+  (or (null ks)
+      (and (json-depth-ok? (get m (car ks)) left) (json-map-depth-ok? m (cdr ks) left))))
+
 ;; ---------------------------------------------------------------------------
 ;; Pure CLI specification and configuration validation
 ;; ---------------------------------------------------------------------------
@@ -838,13 +855,17 @@
               (make-caseresult sc rc wall-ms nil
                 (list "engine exited 0 but did not write --out-json telemetry file") nil)
               (let ((dec (json/decode raw-json)))
-                (if (eq (car dec) 'err)
-                  (make-caseresult sc rc wall-ms nil
-                    (list (cat "invalid telemetry JSON: " (str (cdr dec)))) nil)
-                  (let* ((metrics (cdr dec))
-                         (errs (validate-telemetry metrics sc (runnercfg-world-size cfg)
-                                                   (runnercfg-thresholds cfg))))
-                    (make-caseresult sc rc wall-ms (null errs) errs metrics)))))))))))
+                (cond
+                  ((eq (car dec) 'err)
+                   (make-caseresult sc rc wall-ms nil
+                     (list (cat "invalid telemetry JSON: " (str (cdr dec)))) nil))
+                  ((not (json-depth-ok? (cdr dec) 64))
+                   (make-caseresult sc rc wall-ms nil (list "telemetry JSON nesting exceeds 64 levels") nil))
+                  (t
+                   (let* ((metrics (cdr dec))
+                          (errs (validate-telemetry metrics sc (runnercfg-world-size cfg)
+                                                    (runnercfg-thresholds cfg))))
+                     (make-caseresult sc rc wall-ms (null errs) errs metrics))))))))))))
 
 ;; Executes all requested sweep cases sequentially and preserves their original order.
 (def- run-all-cases! ((engine str) (cfg RunnerCfg) (cases (list SweepCase)) (acc (list CaseResult)))
@@ -928,8 +949,14 @@
                  (emitted (emit-output! cfg cr rs passed rep)))
             (if (and passed emitted) 0 1)))))))
 
-;; Standalone CLI entrypoint returning POSIX exit status (0 pass, 1 failure, 2 CLI error).
+;; Standalone CLI entrypoint returning POSIX exit status (0 pass, 1 failure, 2 CLI or internal error).
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((r (xa-try (lambda () (run-cli)))))
+    (if (eq (at r 0) 'ok) (at r 1)
+      (progn (print-err (cat "aln_recsys_runner: " (str (at r 1)))) 2))))
+
+;; Parses arguments and runs the configured checks, returning 0 on pass, 1 on failure, or 2 on a CLI error.
+(def- run-cli () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((specs (cli-specs))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (cond
