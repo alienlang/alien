@@ -94,6 +94,30 @@ theorem aFxAndInt_bounds {a b : Int} (ha0 : 0 <= a) (ha1 : a <= 4503599627370495
 theorem bit_or_iff (x : Int) : (x = 0 \/ x = 1) <-> (0 <= x /\ x <= 1) := by
   omega
 
+/-- For a power-of-two page size p (Root 22's pow2-p), masking with p - 1 is the remainder mod p. -/
+theorem mask_eq_mod {off p : Int} (ho0 : 0 <= off) (ho1 : off <= 4503599627370495)
+    (hp0 : 1 <= p) (hp1 : p <= 4503599627370495) (hpow : aFxAndInt p (p - 1) = 0) :
+    aFxAndInt off (p - 1) = off % p := by
+  have hH : aFxHalf = 1152921504606846976 := rfl
+  have e1 := aFxAndInt_small_eq (a := p) (b := p - 1) (by omega) (by rw [hH]; omega) (by omega) (by rw [hH]; omega)
+  have e2 := aFxAndInt_small_eq (a := off) (b := p - 1) (by omega) (by rw [hH]; omega) (by omega) (by rw [hH]; omega)
+  have hsub : (p - 1).toNat = p.toNat - 1 := by omega
+  rw [e1, hsub] at hpow
+  rw [e2, hsub]
+  have hnat : p.toNat &&& (p.toNat - 1) = 0 := by
+    have h0 := hpow
+    simp only [Int.ofNat_eq_natCast] at h0
+    exact Int.ofNat_inj.mp h0
+  have hpw : p.toNat.isPowerOfTwo := (Nat.and_sub_one_eq_zero_iff_isPowerOfTwo (by omega)).mp hnat
+  obtain ⟨k, hk⟩ := hpw
+  rw [hk, Nat.and_two_pow_sub_one_eq_mod]
+  have hp : p = ((2 ^ k : Nat) : Int) := by rw [<- hk]; exact (Int.toNat_of_nonneg (by omega)).symm
+  have ho : off = ((off.toNat : Nat) : Int) := (Int.toNat_of_nonneg ho0).symm
+  rw [hp]
+  conv => rhs; rw [ho]
+  simp only [Int.ofNat_eq_natCast]
+  exact Int.natCast_emod _ _
+
 theorem max2_spec {a b : Int} (ha : inFix61 a) (hb : inFix61 b) :
     (os_dev_access_max2_typed a b = a /\ b <= a) \/ (os_dev_access_max2_typed a b = b /\ a < b) := by
   simp only [os_dev_access_max2_typed, aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]
@@ -567,7 +591,7 @@ theorem H21_flash_discipline (op : Int) (off : Int) (len : Int) (erase_blk : Int
     os_dev_access_os_flash_op_ok_typed op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail quarantined read_only = true ->
       prog_unit <= ppage /\ ppage <= erase_blk /\ 0 <= off /\ 1 <= len /\ off + len <= part_size /\
       (wp_lo = wp_hi \/ part_off + off + len <= wp_lo \/ wp_hi <= part_off + off) /\
-      ((op = 2 \/ op = 4) -> aFxAndInt off (ppage - 1) + len <= ppage) /\
+      ((op = 2 \/ op = 4) -> off % ppage + len <= ppage) /\
       (op = 2 -> blank_cert = 1 /\ in_erase = 0) /\
       (op = 4 -> in_erase = 1 /\ reprog_ok = 1 /\ erase_no_rev = 1) /\
       (Not (op = 1) -> power_fail = 0 /\ quarantined = 0 /\ read_only = 0) := by
@@ -595,6 +619,10 @@ theorem H21_flash_discipline (op : Int) (off : Int) (len : Int) (erase_blk : Int
       have hm := aFxAndInt_bounds (a := off) (b := ppage - 1) (by omega) (by omega) (by omega) (by omega)
       rw [e5 (by omega)]
       exact And.intro (aFxWrap_of_inFix61 (by unfold inFix61; omega)) (And.intro rfl hm)
+  have e7 : (0 <= off /\ off <= 4503599627370495 /\ 1 <= ppage /\ ppage <= 4503599627370495 /\
+      aFxAndInt ppage (aFxWrap (ppage - 1)) = 0) -> aFxAndInt off (ppage - 1) = off % ppage :=
+    fun hb => mask_eq_mod hb.1 hb.2.1 hb.2.2.1 hb.2.2.2.1
+      (by rw [<- e5 (And.intro hb.2.2.1 hb.2.2.2.1)]; exact hb.2.2.2.2)
   simp only [os_dev_access_os_flash_op_ok_typed, os_dev_access_nat_p_typed, os_dev_access_bit_p_typed, os_dev_access_in_p_typed, os_dev_access_pow2_p_typed, os_dev_access_flash_geom_ok_typed, dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.ite_eq_true_distrib, bit_or_iff, ge_iff_le, aFxSubInt, aFxAddInt, aFxWrap_idem, aFxWrap_aFxAndInt, aFxWrap_of_inFix61 h_op, aFxWrap_of_inFix61 h_off, aFxWrap_of_inFix61 h_len, aFxWrap_of_inFix61 h_erase_blk, aFxWrap_of_inFix61 h_prog_unit, aFxWrap_of_inFix61 h_ppage, aFxWrap_of_inFix61 h_part_size, aFxWrap_of_inFix61 h_part_off, aFxWrap_of_inFix61 h_wp_lo, aFxWrap_of_inFix61 h_wp_hi, aFxWrap_of_inFix61 h_blank_cert, aFxWrap_of_inFix61 h_reprog_ok, aFxWrap_of_inFix61 h_erase_no_rev, aFxWrap_of_inFix61 h_in_erase, aFxWrap_of_inFix61 h_power_fail, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_read_only, wl_0, wl_1, wl_2, wl_3, wl_4, wl_4096, wl_4503599627370495] -- S0
   repeat' split
   all_goals (intro _; omega)
@@ -709,6 +737,7 @@ end OsDevAccessSafety
 #print axioms OsDevAccessSafety.aFxAndInt_small_eq
 #print axioms OsDevAccessSafety.aFxAndInt_bounds
 #print axioms OsDevAccessSafety.bit_or_iff
+#print axioms OsDevAccessSafety.mask_eq_mod
 #print axioms OsDevAccessSafety.max2_spec
 #print axioms OsDevAccessSafety.min2_spec
 #print axioms OsDevAccessSafety.max2_inFix61
