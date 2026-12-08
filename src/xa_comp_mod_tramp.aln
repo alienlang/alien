@@ -2169,11 +2169,11 @@
     (pop 5)
     (ret)))
 
-;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 ;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 ;; before return so no hash state or message words survive.
-(def xa-air-m4b-tramp-shani-ir (acc)
-  (xa-asm (xa-rt-crc32c-hw-onto acc)
+(def xa-air-m4b-tramp-shani-only-ir (acc)
+  (xa-asm acc
     (label "rt_sha256_blocks_shani")
     (cmp-ri 2 0)
     (jcc "le" ".Lm4b_shani_ret")
@@ -2206,6 +2206,10 @@
     (label ".Lm4b_shani_ret")
     (ret)))
 
+;; Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+(def xa-air-m4b-tramp-shani-ir (acc)
+  (xa-air-m4b-tramp-shani-only-ir (xa-rt-crc32c-hw-onto acc)))
+
 ;; Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 (def xa-air-m4b-trampoline-ir-opts (cli-main-p)
   (let* ((a0 (xa-air-m4b-tramp-start-prefix-ir nil))
@@ -2219,7 +2223,7 @@
         xa-air-m4b-tramp-clo-ir
         xa-air-m4b-tramp-try-unwind-ir
         xa-air-m4b-tramp-par-sb-ir
-        xa-air-m4b-tramp-shani-ir))))
+        xa-rt-crc32c-hw-onto))))
 
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()
