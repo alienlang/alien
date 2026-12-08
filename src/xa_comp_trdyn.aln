@@ -13,7 +13,8 @@
 ;;; Pass A rewrites every `(dyn spec)` type to the nominal type of an unnameable metadata-only struct
 ;;; `" dyn:<trait>"` applied to the trait's effect arguments in header order (`(| dyn:source| !fs)`), so the
 ;;; checker's effect-parameterized struct machinery (variance included) types dyn values. A spec that binds
-;;; associated types gets its own struct, `" dyn:<trait>|<bindings>"`, with the bindings substituted.
+;;; associated types gets its own struct, `" dyn:<trait>|<bindings>"`, with the bindings substituted. A trait name
+;;; that spelling could not split back is length-prefixed instead, `" dyn:|<len>:<trait>..."` (`xa-trdyn-nom-name`).
 
 ;; Tests whether a datum is a list headed by the symbol named `nm` (case-insensitive).
 (def xa-trdyn-head-p (x nm)
@@ -35,11 +36,17 @@
 (def xa-trdyn-unref (ty)
   (if (and (xa-tr-struct-ref-p ty) (xa-trdyn-name-p (string-downcase (str (nth 1 ty))))) (nth 1 ty) ty))
 
-;; Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|(...)` binding suffix (a trait name may
-;; itself hold a `|`, as in `a|b`; a binding list always starts with `(`).
+;; Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+;; byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+;; and a binding list always starts with `(`).
 (def xa-trdyn-name-trait (nm)
-  (let ((bar (string-find nm "|(" 5)))
-    (if (< bar 0) (sub nm 5 (len nm)) (sub nm 5 bar))))
+  (if (and (> (len nm) 6) (equal (at nm 5) 124))
+    (let* ((c (string-find nm ":" 6))
+           (n (if (> c 6) (xa-tr-k-num nm 6 c 0) -1))
+           (e (+ c (+ 1 n))))
+      (if (or (< n 0) (> e (len nm))) (sub nm 5 (len nm)) (sub nm (+ c 1) e)))
+    (let ((bar (string-find nm "|(" 5)))
+      (if (< bar 0) (sub nm 5 (len nm)) (sub nm 5 bar)))))
 
 ;; Parses a dyn spec `T` or `(T E ... (= (A) Ty) ...)` into `(tlow effect-args bindings)`.
 (def xa-trdyn-spec-parse (spec)
@@ -107,9 +114,19 @@
     ((xa-tref-str-lt (car b) (car (car xs))) (xa-tr-rev-onto acc (cons b xs)))
     (t (xa-trdyn-ins-bind b (cdr xs) (cons (car xs) acc)))))
 
-;; Nominal struct name of a parsed spec.
+;; Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+;; trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+;; prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+;; dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 (def xa-trdyn-nom-name (tlow binds)
-  (cat " dyn:" (cat tlow (xa-trdyn-binds-key binds))))
+  (if (xa-trdyn-plain-trait-p tlow)
+    (cat " dyn:" (cat tlow (xa-trdyn-binds-key binds)))
+    (cat " dyn:|" (cat (xa-tr-klen tlow) (xa-trdyn-binds-key binds)))))
+
+;; Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+;; `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+(def xa-trdyn-plain-trait-p (tlow)
+  (and (> (len tlow) 0) (not (equal (at tlow 0) 124)) (< (string-find tlow "|(" 0) 0)))
 
 ;; The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
 (def xa-trdyn-nom-type (nm args)

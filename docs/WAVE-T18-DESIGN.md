@@ -919,9 +919,13 @@ carries the contracts). Unique (`!`) and borrow (`&`) annotations are already ba
 Layout and invariants of (c):
 
 - Slot 0 is the struct tag symbol `__struct_ dyn:<t>` (the trait's lowercase, module-qualified name after a space).
-  The space makes the type unnameable: `xa-chk-user-type-name` already delegates to `xa-rec-chk-decl-name`, which
-  rejects space-led type names for structs, data and aliases, and `xa-typ-vec-struct-spec` refuses a
-  `(vec '__struct_ dyn:... ...)` literal in user code (`Type error: dyn values are built only by pack-dyn`).
+  A spec that binds associated types appends `|<bindings>`. A trait name that this spelling could not split back
+  (empty, `|`-led, or holding `|(`, since a symbol may contain any byte) is written length-prefixed as `|<len>:<t>`,
+  so the nominal is injective in the trait and its bindings (`xa-trdyn-nom-name`); `alien-eval` writes the same tag
+  for an unbound spec. The space makes the type unnameable: `xa-chk-user-type-name` already delegates to
+  `xa-rec-chk-decl-name`, which rejects space-led type names for structs, data and aliases, and
+  `xa-typ-vec-struct-spec` refuses a `(vec '__struct_ dyn:... ...)` literal in user code (`Type error: dyn values are
+  built only by pack-dyn`).
 - The struct exists only as metadata: Pass A emits one internal `(__xa_struct_meta " dyn:<t>" ...)` record per unit
   and **no** `make-` constructor, `-p` predicate or accessor `defun`, so no user-visible or linkable symbol is
   generated; `xa-xif-pick` never selects it for XIF1, so two XAO units that both use `(dyn t)` never publish
