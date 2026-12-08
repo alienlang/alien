@@ -178,7 +178,7 @@
 (def- exec-section-p ((ln str)) -> bool
   (let ((t1 (s/trim ln)))
     (cond
-      ((equal t1 ".text") t)
+      ((or (equal t1 ".text") (s/starts-with t1 ".text ") (s/starts-with t1 ".text\t")) t)
       ((or (s/starts-with t1 ".previous") (s/starts-with t1 ".popsection")) t)
       ((not (or (s/starts-with t1 ".section") (s/starts-with t1 ".pushsection"))) nil)
       ((s/contains t1 "__TEXT,") (or (s/contains t1 "__TEXT,__text") (s/contains t1 "pure_instructions")))
@@ -368,7 +368,9 @@
                  ((s/contains (car tabs) ":") (cdr tabs))
                  (t nil)))
          (text (string-join rest " "))
-         (cmt (string-find text "//" 0)))
+         (c1 (string-find text "//" 0))
+         (c2 (string-find text ";" 0))
+         (cmt (cond ((and (fx>= c1 0) (or (fx< c2 0) (fx< c1 c2))) c1) (t c2))))
     (s/trim (if (fx< cmt 0) text (sub text 0 cmt)))))
 
 ;; The decoded instructions that must not appear in a shipped object of this host. On AArch64: fused
@@ -381,7 +383,7 @@
          (ops (if (pairp words) (s/split-char (s/trim (sub insn (len m) (len insn))) ",") nil)))
     (if arm
       (or (has-prefix-in m (a64-banned))
-          (has-word (list ".word" ".inst" ".long") m)
+          (has-word (list ".word" ".inst" ".long" "<unknown>" "udf") m)
           (and (not dotprod-unit) (has-prefix-in m (list "sdot" "udot")))
           (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot"))
           (starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
@@ -404,9 +406,15 @@
   (let ((r (sh/exec-cmd (list ar "t" lib) "")))
     (if (fx= (at r 0) 0) (s/sort-strings (nonblank (s/split-lines (at r 1)))) nil)))
 
-;; The non-blank lines.
+;; The non-blank lines, without archive symbol-table members (__.SYMDEF and __.SYMDEF SORTED from Apple's ar,
+;; / and // from System V and GNU archives), which are not objects.
 (def- nonblank ((ls (list str))) -> (list str)
-  (cond ((null ls) nil) ((equal (s/trim (car ls)) "") (nonblank (cdr ls))) (t (cons (s/trim (car ls)) (nonblank (cdr ls))))))
+  (if (null ls)
+    nil
+    (let ((t1 (s/trim (car ls))))
+      (if (or (equal t1 "") (s/starts-with t1 "__.SYMDEF") (equal t1 "/") (equal t1 "//"))
+        (nonblank (cdr ls))
+        (cons t1 (nonblank (cdr ls)))))))
 
 ;; The object names the archive must hold, one per unit, sorted.
 (def- expected-members () -> (list str)
@@ -745,6 +753,27 @@
 (def- x64-opts ((cc str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts) 0 (fx+ (x64-units cc (units) (car opts) dir) (x64-opts cc (cdr opts) dir))))
 
+;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
+;; empty unit for wasm32-unknown-unknown (Apple's clang has no WebAssembly target); nil when none does.
+(def- find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
+  (let* ((env (sh/getenv "WASM_CC"))
+         (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
+                        (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
+         (probe (cat dir "/wasm-probe.c")))
+    (write-file probe "int ampk_wasm_probe;\n")
+    (first-wasm-clang cands probe (cat probe ".o"))))
+
+;; A one-element list of a present path, else nil.
+(def- opt-list ((p (? str))) -> (list str)
+  (if (null p) nil (list p)))
+
+;; The first candidate that compiles the probe for wasm32.
+(def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
+  (cond
+    ((null cands) nil)
+    ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj) "") 0) 0) (car cands))
+    (t (first-wasm-clang (cdr cands) probe obj))))
+
 ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
 (def- find-wasm-ld () -> (? str) (!fs-ro !exec)
   (let ((env (sh/getenv "WASM_LD")))
@@ -753,9 +782,9 @@
 ;; The wasm32 build check: compile the units freestanding (no -frounding-math, which wasm32 rejects), then
 ;; link them with every kernel exported when wasm-ld is present. Returns the failure count.
 (def- run-wasm ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")))
+  (let ((cl (find-wasm-clang dir)))
     (if (null cl)
-      (skip "wasm32 build: clang not found")
+      (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
       (let* ((objs (wasm-objs (units) dir))
              (flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
              (c (wasm-compile cl flags (units) objs)))
@@ -1157,14 +1186,14 @@
 ;; The footprint gate: Linux AArch64 and wasm32 measured here, Apple and Android reported as skipped (their
 ;; SDKs are absent). Returns the failure count.
 (def- run-footprint ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (wld (find-wasm-ld)))
+  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (wld (find-wasm-ld)) (wcl (find-wasm-clang dir)))
     (fx+ (fx+ (skip "footprint apple and android: their Section 7.11 metrics are not implemented yet (they land with the mobile builds in Wave 2)")
               (cond
                 ((null cl) (skip "footprint linux-aarch64: clang not found"))
                 ((null lld) (skip "footprint linux-aarch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
                 (t (footprint-a64 cl lld dir))))
          (cond
-           ((or (null cl) (null wld)) (skip "footprint wasm32: clang or wasm-ld not found"))
+           ((or (null wcl) (null wld)) (skip "footprint wasm32: no wasm32 clang or wasm-ld"))
            (t (let* ((stripped (cat dir "/ampk-stripped.wasm"))
                      (l (sh/exec-cmd (append (list wld "--no-entry" "--strip-all" "--export=ampk_quant_a8_32_scalar"
                                                    "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
@@ -1219,7 +1248,8 @@
   (let* ((args (cdr (sys-argv)))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
-         (dir (if (null rest) "/tmp/ampk-builds" (car rest)))
+         (dir0 (if (null rest) "/tmp/ampk-builds" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (_ (sh/mkdir-p dir))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))
          (total (fx+ (fx+ (fx+ (fx+ (check-mk-flags (required-flags)) (check-unit-lists)) (run-shipped-audit dir))
