@@ -70,16 +70,30 @@
 (def- q5 () -> i64 (let ((v (catch-return (progn (return-val (make-port 34)) (make-port 35))))) (if (null v) 0 1)))
 ;; A fold whose result joins a function taking a refined parameter with a disagreeing or unknown side keeps that
 ;; parameter (narrowed by `functionp` member by member), a newtype tested with its base's predicate stays the newtype,
-;; `vec-sub` on a `vecp`-refined type parameter whose instance owes nothing stays accepted, and so does an `if` join of
-;; `any` with a function taking a refined parameter.
+;; `vec-sub` on a `vecp`-refined type parameter whose instance owes nothing stays accepted, and so does an `if` or fold
+;; join of `any` with a function taking a refined parameter that claims no effect (a `(fn (Port) i64)` parameter; a
+;; def's own definite effect is a claim the unknown side could forge, so that join is refused).
 (newtype UseFn (fn (Port) i64))
 (newtype Uid i64)
 (def- w1 () -> i64 (let ((f (map-fold (lambda (acc k v) q-use) 0 (map "a" 1)))) (if (functionp f) (funcall f (make-port 40)) 0)))
 (def- w2 () -> i64 (let ((f (make-usefn q-use))) (if (functionp f) (funcall (usefn-val f) (make-port 41)) 0)))
 (def- w3 ((x (? Uid))) -> i64 (if (integerp x) (uid-val x) -1))
 (def (w4 a) ((x a)) -> i64 (if (vecp x) (vec-len (vec-sub x 0 1)) 0))
-(def- w5 ((x any) (c bool)) -> i64 (let ((g (if c x q-use))) (funcall g (make-port 43))))
-(def- w6 ((init any)) -> i64 (let ((f (map-fold (lambda (acc k v) q-use) init (map "a" 1)))) (funcall f (make-port 44))))
+(def- w5 ((x any) (c bool) (h (fn (Port) i64))) -> i64 (let ((g (if c x h))) (funcall g (make-port 43))))
+(def- w6 ((init any) (h (fn (Port) i64))) -> i64 (let ((f (map-fold (lambda (acc k v) h) init (map "a" 1)))) (funcall f (make-port 44))))
+;; Record patterns type their fields from an inferred map, from both sides of a fold union and from a type parameter
+;; whose instance owes nothing; a newtype over a record is matched after its accessor (or by its own type pattern), and
+;; `vecp` keeps a newtype over a tuple, which its accessor then unwraps.
+(newtype PRec (record (:p Port)))
+(newtype PTup (tuple Port i64))
+(def- mk-k () -> sym (quote :f))
+(def- w7 () -> i64 (let ((m (put (make-map) (mk-k) q-use))) (match m ((record (:f g)) (funcall g (make-port 45))) (_ 0))))
+(def- w8 () -> i64
+  (let ((m (map-fold (lambda (acc k v) (map (quote :f) q-use)) 0 (map "a" 1)))) (match m ((record (:f g)) (funcall g (make-port 46))) (_ 0))))
+(def (w9 a) ((x a)) -> i64 (match x ((record (:n n)) n) (_ 0)))
+(def- w10 ((r PRec)) -> i64 (match (prec-val r) ((record (:p p)) (port-val p))))
+(def- w11 ((r PRec)) -> i64 (match r ((: q PRec) (port-val (get (prec-val q) (quote :p))))))
+(def- w12 ((v (or PTup str))) -> i64 (if (vecp v) (port-val (at (ptup-val v) 0)) 0))
 (def main ()
   (list
     (list (port-val (car (l1))) (port-val (car (l2))) (port-val (car (l3 nil))) (port-val (vec-ref (v1) 0))
@@ -97,4 +111,6 @@
       (match (p7 (map ':p (make-port 28) ':q 2)) ((record (:p q) &open) (port-val q))) (port-val (p8))
       (port-val (at (p9 (vec (make-port 29) 3)) 0)))
     (list (q1) (q2 q-use) (q2 5) (q3 (l1)) (apply q4 (list 1 (make-port 32))) (q5))
-    (list (w1) (w2) (+ (w3 (make-uid 43)) (w3 nil)) (w4 (vec (make-port 1) (make-port 2))) (w5 nil nil) (w6 0))))
+    (list (w1) (w2) (+ (w3 (make-uid 43)) (w3 nil)) (w4 (vec (make-port 1) (make-port 2))) (w5 nil nil q-use) (w6 0 q-use))
+    (list (w7) (w8) (w9 (map (quote :n) 47)) (w10 (make-prec (map (quote :p) (make-port 48))))
+      (w11 (make-prec (map (quote :p) (make-port 49)))) (w12 (make-ptup (vec (make-port 50) 1))) (w12 "s"))))

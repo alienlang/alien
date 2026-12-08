@@ -340,7 +340,7 @@
         ((and nt (xa-gtyp-adt-of-tag-p rm dstr)) nil)
         ((xa-gtyp-adt-of-tag-p m dstr)
          (if (null hit) (xa-gtyp-adt-tag-member-loop (cdr ms) dstr subst m st0) nil))
-        ((if nt (or (equal rm 1) (and (stringp rm) (xa-gtyp-adt-tag-other-safe-p rm))) (xa-gtyp-adt-tag-other-safe-p m))
+        ((if nt (xa-gtyp-adt-tag-other-safe-p (xa-mty-nt-base-str rm)) (xa-gtyp-adt-tag-other-safe-p m))
          (xa-gtyp-adt-tag-member-loop (cdr ms) dstr subst hit st0))
         (t nil)))))
 
@@ -438,29 +438,27 @@
 (def xa-gtyp-builtin-head-p (hs env state)
   (and (null (xa-sb-has-p hs (car env))) (null (xa-sb-has-p hs (vec-ref state 1)))))
 
-;; Maps a canonical union member type to the runtime kind name predicate narrowing reasons about, or `nil`
-;; when the member's runtime kind is not statically known (rigid type parameters, unification variables).
+;; Maps a canonical union member type to the runtime kind name predicate narrowing reasons about (a record is a
+;; `map`), or `nil` when the member's runtime kind is not statically known (rigid type parameters, unification variables).
 (def xa-gtyp-member-kind (m)
   (cond
     ((stringp m) (cond ((xa-typ-is-struct-p m) "struct") ((xa-sym-lit-p m) "sym") (t m)))
     ((null (pairp m)) nil)
     ((equal (car m) "fn") "fn")
     ((equal (car m) "vn") (nth 1 m))
+    ((xa-gtrec-term-p m) "map")
     ((or (equal (car m) "g") (equal (car m) "m") (equal (car m) "h"))
      (let ((c (nth 1 m)))
        (if (xa-str-in c "list" "vec" "pvec" "map" "pair" "future" "pid" "tuple") c "struct")))
     (t nil)))
 
 ;; `xa-gtyp-member-kind` as the runtime tests see a member: a newtype member (`xa-mty-nt-member-p`) has the kind of
-;; its erased base (resolved through `st0`; `nil` when the base is not known), since every test of the base passes
-;; the newtype's values exactly as it passes the base's own.
+;; its erased base (resolved through `st0`, a record base a `map` and a tuple a `tuple` by `xa-mty-nt-base-str`; `nil`
+;; when the base is not known), since every test of the base passes the newtype's values as it passes the base's own.
 (def xa-gtyp-member-kind-st (m st0)
   (if (xa-mty-nt-member-p m st0)
-    (let ((b (xa-mty-nt-rt-member m st0)))
-      (cond
-        ((equal b 1) "i64")
-        ((stringp b) (xa-gtyp-member-kind b))
-        (t nil)))
+    (let ((s (xa-mty-nt-base-str (xa-mty-nt-rt-member m st0))))
+      (if (null s) nil (xa-gtyp-member-kind s)))
     (xa-gtyp-member-kind m)))
 
 ;; Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
