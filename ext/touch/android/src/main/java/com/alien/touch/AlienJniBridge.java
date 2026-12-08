@@ -229,6 +229,9 @@ public final class AlienJniBridge {
                                                  long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeHotReloadDiff(long handle, byte[] ambc, byte[] optViewportAmev,
                                                      long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeHotReloadLive(long handle, byte[] ambc, byte[] optViewportAmev,
+                                                     int flags, long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeApplyDeltaAmdp(byte[] baseAmbc, byte[] amdp);
     public static native byte[]  nativeStep(long handle, byte[] amev, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeProvideMeasures(long handle, long token, byte[] ammr,
                                                        long[] outMeta, int[] outReceipts);
