@@ -1,0 +1,268 @@
+// [Alien pure view (ts) | 11 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/**
+ * True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
+ * `crec-m`).
+ */
+// local
+function xavA64UnkPtrRegP(r: bigint, st: readonly unknown[]): boolean {
+  return (
+    al_bool((r >= 0n)) &&
+    (
+      al_bool((r < 31n)) &&
+      al_bool((!(((al_at(st, 16n) | (al_at(st, 17n) | (al_at(st, 18n) | al_at(st, 19n)))) & xavBit(r)) === 0n)))
+    )
+  );
+}
+
+/** True when GPR `r` is the TC register x28 or an exact TC pointer (`tc-ptrs`). */
+// local
+function xavA64TcRegP(r: bigint, st: readonly unknown[]): boolean {
+  return (al_bool((r === 28n)) || al_bool((al_at(st, 14n)).has(r)));
+}
+
+/**
+ * True when register-offset address register `r` points into a frame (sp, x29 or an exact stack pointer) or the thread
+ * context (x28 or an exact TC pointer), or is an unknown-offset frame, TC or catch-record pointer: the word such a load
+ * reads is unknown, so it may hold a saved frame link or a private TC word.
+ */
+// local
+function xavA64FrameAddrRegP(r: bigint, st: readonly unknown[]): boolean {
+  return (
+    (r === 31n)
+      ? true
+      : (
+        (r === 29n)
+          ? true
+          : al_or(xavA64TcRegP(r, st), () => ((al_at(st, 15n)).has(r) ? true : xavA64UnkPtrRegP(r, st)))
+      )
+  );
+}
+
+/**
+ * True when TC bytes `[lo, hi)` lie inside one plain-data range of the thread context, which never holds an address:
+ * the GC counters [144, 176), extra-argc [200, 208), mv-count [216, 224), mv-roots [232, 264), the sandbox mode, fuel
+ * and memory budget [320, 344), the capability mask [496, 504), extra-args [512, 8704) and the arena depth
+ * [65496, 65504). Every other byte may hold a pointer: the TC base 0, the catch top 208, the multi-value marker 224
+ * (the caller's frame pointer), the xa-try / sandbox unwind record [344, 400) (the host x29, sp and catch address),
+ * the stack limit 504, the catch-record and arena stacks.
+ */
+// local
+function xavA64TcPlainSpanP(lo: bigint, hi: bigint): boolean {
+  return (
+    al_bool((lo < hi)) &&
+    (
+      (al_bool((lo >= 144n)) && al_bool((hi <= 176n))) ||
+      (
+        (al_bool((lo >= 200n)) && al_bool((hi <= 208n))) ||
+        (
+          (al_bool((lo >= 216n)) && al_bool((hi <= 224n))) ||
+          (
+            (al_bool((lo >= 232n)) && al_bool((hi <= 264n))) ||
+            (
+              (al_bool((lo >= 320n)) && al_bool((hi <= 344n))) ||
+              (
+                (al_bool((lo >= 496n)) && al_bool((hi <= 504n))) ||
+                (
+                  (al_bool((lo >= 512n)) && al_bool((hi <= 8704n))) ||
+                  (al_bool((lo >= 65496n)) && al_bool((hi <= 65504n)))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when immediate-offset load `ins` (GPR or FP/SIMD, single, pair or acquire) through a TC base at exact offset
+ * `toff` reads only plain-data TC bytes over its whole width (xav-a64-tc-plain-span-p).
+ */
+// local
+function xavA64TcPlainLoadP(ins: readonly unknown[], toff: bigint): boolean {
+  const lo = al_wrap((toff + xavA64LoadOff(ins)));
+  return xavA64TcPlainSpanP(lo, al_wrap((lo + xavA64LoadWidth(head(ins)))));
+}
+
+/**
+ * Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
+ * follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
+ * caller's frame at or above the entry sp, a stale word below sp, where a returned callee's frame record holds this
+ * function's x29, any word through x29 of an unframed function, the caller's frame record, or through an unknown-offset
+ * frame, TC or catch-record pointer, or a register-offset load with a frame base or index); 2 a private thread-context
+ * word (TC bytes outside the plain-data ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224]
+ * that holds the caller's frame pointer, or a register-offset load with an x28 or TC pointer base or index); 0 neither.
+ */
+// local
+function xavA64LinkLoadKind(ins: readonly unknown[], st: readonly unknown[]): bigint {
+  const op = head(ins);
+  const w = xavA64LoadWidth(op);
+  const di = xavA64DynIndex(ins);
+  if ((w === 0n)) {
+    return 0n;
+  } else if ((di >= 0n)) {
+    const b = xavI2(ins);
+    const ix = ((di < 31n) ? di : -1n);
+    if ((al_truthy(xavA64TcRegP(b, st)) || ((ix >= 0n) && al_truthy(xavA64TcRegP(ix, st))))) {
+      return 2n;
+    } else if ((al_truthy(xavA64FrameAddrRegP(b, st)) ||
+      ((ix >= 0n) && al_truthy(xavA64FrameAddrRegP(ix, st))))) {
+      return 1n;
+    } else {
+      return 0n;
+    }
+  } else {
+    const b = (
+      (al_eq(op, sym("ldp-off")) ||
+        al_eq(op, sym("ldp-post")) ||
+        al_eq(op, sym("ldp-d-off")) ||
+        al_eq(op, sym("ldp-q-off")))
+        ? xavI3(ins)
+        : xavI2(ins)
+    );
+    const off = xavA64LoadOff(ins);
+    const [isStk, boff] = xavA64StkBaseOff(b, st);
+    const [isTc, toff] = xavA64TcBaseOff(b, al_at(st, 14n));
+    if (al_truthy(isStk)) {
+      const lo = al_wrap((boff + off));
+      const hi = al_wrap((lo + w));
+      if (((hi > 0n) ||
+        (lo < al_at(st, 0n)) ||
+        (al_truthy(al_at(st, 2n)) && (lo < al_wrap((al_at(st, 3n) + 8n))) && (hi > al_at(st, 3n))))) {
+        return 1n;
+      } else {
+        return 0n;
+      }
+    } else if (al_truthy(isTc)) {
+      if (al_truthy(xavA64TcPlainLoadP(ins, toff))) {
+        return 0n;
+      } else {
+        return 2n;
+      }
+    } else if (((b === 29n) || al_truthy(xavA64UnkPtrRegP(b, st)))) {
+      return 1n;
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/**
+ * True when load `ins` may read a saved frame link or a private thread-context word (xav-a64-link-load-kind), a stack,
+ * frame or TC address that no register map follows.
+ */
+export function xavA64LinkLoadP(ins: readonly unknown[], st: readonly unknown[]): boolean {
+  return al_bool((!(xavA64LinkLoadKind(ins, st) === 0n)));
+}
+
+/**
+ * GPR mask (x0..x28) that the frame-link taint marks as unknown-offset frame pointers after `ins`, or 0: every GPR a
+ * load that may read a saved frame link or a private TC word (xav-a64-link-load-p) writes, so the loaded word can be
+ * neither written through, stored, moved into an FP/SIMD register nor returned.
+ */
+export function xavA64LinkTaintMask(ins: readonly unknown[], st: readonly unknown[], wmask: bigint): bigint {
+  if (((!((wmask & 536870911n) === 0n)) && al_truthy(xavA64LinkLoadP(ins, st)))) {
+    return (wmask & 536870911n);
+  } else {
+    return 0n;
+  }
+}
+
+/** True when `op` loads an FP/SIMD register (single, pair or register-offset). */
+// local
+function xavA64FpLoadOpP(op: unknown): boolean {
+  switch (op) {
+    case sym("ldr-d"):
+    case sym("ldur-d"):
+    case sym("ldr-s"):
+    case sym("ldur-s"):
+    case sym("ldr-q"):
+    case sym("ldur-q"):
+    case sym("ldr-rd"):
+    case sym("ldr-rs"):
+    case sym("ldr-rq"):
+    case sym("ldp-d-off"):
+    case sym("ldp-q-off"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
+ * is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
+ * (xav-a64-check-inst-policy). "" or why.
+ */
+export function xavA64InstPolicyErr(ins: readonly unknown[], st: readonly unknown[], fnEntries: XaiStrSet, localLbls: XaiStrSet, strictP: boolean, fnName: string, idx: bigint): string {
+  const k = (al_truthy(xavA64FpLoadOpP(head(ins))) ? xavA64LinkLoadKind(ins, st) : 0n);
+  if ((k === 1n)) {
+    return (fnName + "@" + al_str(idx) + ": saved frame link escapes into an FP/SIMD register");
+  } else if ((k === 2n)) {
+    return (fnName + "@" + al_str(idx) + ": private thread-context word escapes into an FP/SIMD register");
+  } else {
+    return xavA64CheckInstPolicy(ins, st, fnEntries, localLbls, strictP, fnName, idx);
+  }
+}
+
+/**
+ * Result check at a function exit `what`: at `ret` the result x0 may not hold a frame, stack, TC or catch-record pointer,
+ * which its caller would take as a plain value and could write through (its own frame record and saved x30 included).
+ * Tail branches pass x0..x7 as arguments, which no call checks (no arity is known here), and compiled code leaves dead
+ * catch-chain and stack addresses in x1..x17 at its exits. "" or why.
+ */
+export function xavA64ExitPtrErr(st: readonly unknown[], what: string): string {
+  if ((al_equal(what, "ret") && (!((1n & xavA64AllPtrMask(st)) === 0n)))) {
+    return (what + " returns a frame/stack/TC pointer in x0");
+  } else {
+    return "";
+  }
+}
+
