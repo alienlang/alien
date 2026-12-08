@@ -124,6 +124,11 @@ struct AmIosHost {
   AmAmbsHostGate ambs_gate;
   uint8_t *ambs_buf;
   bool ambs_gate_active;
+  /* Wave 14C: optional lazy variable-height LazyList (0 B in AM_SLAB_WIDGET). */
+  AmVarList varlist;
+  int32_t *varlist_heights;
+  int64_t *varlist_bit;
+  bool varlist_inited;
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   /* Dev-only AmDevTape (heap-owned, ~130 KiB, lazily allocated by
    * am_ios_host_tape_start, freed in destroy_now). tape_pending borrows the
@@ -1262,6 +1267,11 @@ static void destroy_now(AmIosHost *h) {
   ios_free(h->pending_scrolls);
   ios_free(h->decoded_ops);
   ios_free(h->ambs_buf);
+  ios_free(h->varlist_heights);
+  ios_free(h->varlist_bit);
+  h->varlist_heights = NULL;
+  h->varlist_bit = NULL;
+  h->varlist_inited = false;
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   ios_free(h->dev_tape);
 #endif
@@ -1566,6 +1576,82 @@ int am_ios_host_apply_ambs_chunk(AmIosHost *h, const uint8_t *chunk, size_t len,
   if (h->deferred_destroy)
     destroy_now(h);
   return rc;
+}
+
+int am_ios_host_varlist_init(AmIosHost *h, uint32_t count, int32_t default_h_q4) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (count == 0U || count > AM_VARLIST_MAX_ITEMS)
+    return AM_ERR_INVALID;
+  /* Allocate-before-free atomic re-init: prior valid list stays intact on OOM. */
+  int32_t *nh = (int32_t *)ios_calloc((size_t)count, sizeof(int32_t));
+  if (!nh)
+    return AM_ERR_OOM;
+  int64_t *nb = (int64_t *)ios_calloc((size_t)count + 1U, sizeof(int64_t));
+  if (!nb) {
+    ios_free(nh);
+    return AM_ERR_OOM;
+  }
+  AmVarList next;
+  am_memset(&next, 0, sizeof(next));
+  int rc = am_varlist_init(&next, nh, nb, count, count, NULL, default_h_q4);
+  if (rc != AM_OK) {
+    ios_free(nh);
+    ios_free(nb);
+    return rc;
+  }
+  ios_free(h->varlist_heights);
+  ios_free(h->varlist_bit);
+  h->varlist_heights = nh;
+  h->varlist_bit = nb;
+  h->varlist = next;
+  h->varlist_inited = true;
+  return AM_OK;
+}
+
+int am_ios_host_varlist_set_height_anchored(AmIosHost *h, uint32_t idx, int32_t new_h_q4,
+                                            uint32_t anchor_idx, int64_t old_scroll_q4,
+                                            int64_t viewport_h_q4, int64_t *out_delta,
+                                            int64_t *out_new_scroll) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->varlist_inited)
+    return AM_ERR_INVALID;
+  return am_varlist_set_height_anchored(&h->varlist, idx, new_h_q4, anchor_idx,
+                                        old_scroll_q4, viewport_h_q4,
+                                        out_delta, out_new_scroll);
+}
+
+int am_ios_host_varlist_window(const AmIosHost *h, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                               uint32_t overscan, AmVarListWindow *out) {
+  if (!out)
+    return AM_ERR_INVALID;
+  *out = (AmVarListWindow){0};
+  if (!h || !h->varlist_inited)
+    return AM_ERR_INVALID;
+  return am_varlist_window_checked(&h->varlist, scroll_y_q4, viewport_h_q4, overscan, out);
+}
+
+int am_ios_host_sticky_header(const AmPrimSection *sections, size_t count, int64_t scroll_y_q4,
+                              AmPrimPinned *out) {
+  if (!out)
+    return AM_ERR_INVALID;
+  if (scroll_y_q4 < -AM_VARLIST_COORD_MAX || scroll_y_q4 > AM_VARLIST_COORD_MAX)
+    return AM_ERR_INVALID;
+  if (count == 0U)
+    return 0;
+  if (!sections || count > 4096U)
+    return AM_ERR_INVALID;
+  for (size_t i = 0U; i < count; ++i) {
+    if (sections[i].top < -AM_VARLIST_COORD_MAX || sections[i].top > AM_VARLIST_COORD_MAX ||
+        sections[i].height < 0 || sections[i].height > AM_PRIM_MAX_EXTENT_Q4 ||
+        (i > 0U && sections[i].top < sections[i - 1U].top)) {
+      return AM_ERR_INVALID;
+    }
+  }
+  return am_prim_sticky_header(sections, count, scroll_y_q4, out) ? 1 : 0;
 }
 
 int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e,
