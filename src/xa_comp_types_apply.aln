@@ -69,9 +69,11 @@
                (let ((dyn5 (cdr ur2))) (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
                (cons (list "u" tinit tret) dyn4)))))))))
 
-;; Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
-;; `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
-;; `xa-gtyp-eval-apply-like`.
+;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
+;; `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and `spawn` route through `xa-gtyp-eval-apply-like` in
+;; every mode, so a spawned function's claiming parameters (a refined newtype, an effect contract) are checked as a
+;; direct call checks them; `xa-try` erases its thunk's result into the `any` slot of its `#(ok val)` vector, so the
+;; thunk is checked as an `any` argument (`xa-gtyp-chk-any-args`).
 (def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
     ((and (equal hn "map-fold") (equal argc 3))
@@ -83,8 +85,10 @@
      (cons (list "g" "vec" (list (car (xa-gtyp-apply-vec-elem args_orig arg_vals env state (car dyn))))) dyn))
     ((and (equal hn "apply") (pairp arg_vals))
      (xa-gtyp-eval-apply-like "apply" args_orig arg_vals env state dyn))
-    ((and (equal hn "spawn") (equal argc 2) (vec-ref state 10) (pairp arg_vals))
+    ((and (equal hn "spawn") (equal argc 2) (pairp arg_vals))
      (xa-gtyp-eval-apply-like "spawn" args_orig arg_vals env state dyn))
+    ((and (equal hn "xa-try") (equal argc 1))
+     (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) (xa-gtyp-chk-any-args hn arg_vals state dyn)))
     ((and (or (equal hn "pmap-vec") (equal hn "pmap")) (equal argc 2))
      (let* ((ctor (if (equal hn "pmap-vec") "vec" "list"))
             (gid (cdr dyn))
@@ -1179,6 +1183,15 @@
   (if (null args)
     (xa-gtyp-cont nil env kstk state dyn)
     (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
+
+;; Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
+;; `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
+;; unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
+;; trusting a pure callback never leaves through it.
+(def xa-gtyp-eval-escape (hn args env kstk state dyn)
+  (if (null args)
+    (xa-gtyp-cont nil env kstk state dyn)
+    (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 nil env hn)) kstk) state dyn)))
 
 ;; `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 ;; emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
