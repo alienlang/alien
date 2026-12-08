@@ -984,6 +984,7 @@ func xaBeX64RcsCanStripFrameP(_ xs: Any?, _ seenPro: Any?) -> Any? {
                 op == 64 ||
                 op == 65 ||
                 op == 66 ||
+                op == 238 ||
                 op == 67 ||
                 op == 80 ||
                 op == 84 ||

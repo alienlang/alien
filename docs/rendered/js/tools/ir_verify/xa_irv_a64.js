@@ -520,6 +520,7 @@ function xavA64ChkInstG1(ins, fnName, idx, op) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1249,12 +1250,12 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
 }
 
 /** Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality. */
-/** @param {string} fnName @param {bigint} idx @param {boolean} prevTrapBl @returns {string} */
-function xavA64CheckInstOp(ins, fnName, idx, prevTrapBl) {
+/** @param {string} fnName @param {bigint} idx @param {boolean} prevTrapBl @param {boolean} strictP @returns {string} */
+function xavA64CheckInstOp(ins, fnName, idx, prevTrapBl, strictP) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": non-list AArch64 instruction");
   } else if (al_truthy(xavA64D4aPrivOpP(head(ins)))) {
-    return xavA64ChkD4aOp(ins, fnName, idx);
+    return xavA64ChkD4aOp(ins, fnName, idx, strictP);
   } else if (al_truthy(xavA64PrivOpP(head(ins)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction: " + al_str(head(ins)));
   } else if ((al_eq(head(ins), sym("brk")) && (!al_truthy(prevTrapBl)))) {
@@ -2081,6 +2082,7 @@ function xavA64GprValReadMask(ins) {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -5740,20 +5742,20 @@ function xavA64IndexLoop(insts, idx, curS, nb, prevTerm, blksRev, l2b, llbls) {
   }
 }
 
-/** Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels). */
+/** Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`). */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {boolean} prevTrapBl @param {string} fnName @returns {string} */
-function xavA64PrecheckLoop(imap, i, n, prevTrapBl, fnName) {
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {boolean} prevTrapBl @param {string} fnName @param {boolean} strictP @returns {string} */
+function xavA64PrecheckLoop(imap, i, n, prevTrapBl, fnName, strictP) {
   if ((i >= n)) {
     return "";
   } else {
     const ins = al_at(imap, i);
-    const e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl);
+    const e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP);
     if ((!(al_equal(e, "")))) {
       return e;
     } else {
       const isTrapBl = (pairp(ins) ? (al_eq(head(ins), sym("bl")) ? xavA64TrapLblP(xavI1(ins)) : null) : null);
-      return xavA64PrecheckLoop(imap, al_wrap((i + 1n)), n, isTrapBl, fnName);
+      return xavA64PrecheckLoop(imap, al_wrap((i + 1n)), n, isTrapBl, fnName, strictP);
     }
   }
 }
@@ -6637,7 +6639,7 @@ function xavA64VerifyFnCfg(fent, fnEntries, strictP, cfg, lmod) {
       if ((!(pairp(entryIns) && al_eq(head(entryIns), sym("lbl")) && al_equal(nth(1n, entryIns), fnName)))) {
         return [null, (fnName + ": AArch64 function must start with (lbl \"" + fnName + "\")"), 0n];
       } else {
-        const pe = (pairp(cfg) ? "" : xavA64PrecheckLoop(imap, 0n, n, null, fnName));
+        const pe = (pairp(cfg) ? "" : xavA64PrecheckLoop(imap, 0n, n, null, fnName, strictP));
         if ((!(al_equal(pe, "")))) {
           return [null, pe, 0n];
         } else {
@@ -6725,7 +6727,7 @@ function xavA64VerifyFormRt(form, rtTbls) {
         if ((!(dup === null))) {
           return [null, ("[" + mode + " A64-MIR] " + dup), al_wrap((nfH + nfL)), 0n, 0n];
         } else {
-          const [cfgs, env1, added] = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, new Map()));
+          const [cfgs, env1, added] = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, new Map()), strictP);
           const entries = ((al_len(added) === 0n) ? env1 : xavA64EnvFixRounds(cfgs, env1, added, 63n));
           const roots = xavA64AllocRoots(
             cfgs,

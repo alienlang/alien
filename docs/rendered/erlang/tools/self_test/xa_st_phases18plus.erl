@@ -622,79 +622,69 @@ xat_check_p17d_multifile(CliBin, Comp, LinkerBin, Td) ->
             true -> "Phase17D --auto-xao did not create .alien_xao_cache";
             false -> case (not al_truthy(xat_stat_exists(xat_path_join(Proj, ".alien_xao_cache")))) of
                 true -> "Phase17D --auto-xao did not create proj/.alien_xao_cache";
-                false -> sys_mkdir(Gate),
-                write_file(
-                    Wrapper,
-                    string_join(
-                        [
-                            "#!/bin/sh",
-                            "set -eu",
-                            "touch \"$P17D_GATE/ready\"",
-                            "while [ ! -f \"$P17D_GATE/release\" ]; do sleep 0.05; done",
-                            "exec \"$P17D_LINKER\" \"$@\""
-                        ],
-                        "\n"
+                false -> _Mg = sys_mkdir(Gate),
+                _Wedit = write_file(BaseP, "(module base (export inc) (def inc (x) (+ x 2)))\n"),
+                case xat_checks(
+                    a__ok(
+                        CliBin("--compiler", Comp, "--xao-linker", LinkerBin, "--file", MainP, "--lib-dir", Libs, "--auto-xao", "--run", "app-main"),
+                        ExpEdit(),
+                        "Phase17D --auto-xao multi-file incremental edit"
+                    ),
+                    a__ok(
+                        CliBin("--compiler", Comp, "--xao-linker", LinkerBin, "--file", MainP, "--lib-dir", Libs, "--auto-xao", "-O2", "--run", "app-main"),
+                        ExpEdit(),
+                        "Phase17D --auto-xao -O2 multi-file"
                     )
-                ),
-                case xat_expect_ok_exact(
-                    [
-                        "/bin/sh",
-                        "-c",
-                        string_join(
-                            [
-                                "set -eu",
-                                "P17D_GATE=$1 P17D_LINKER=$2; export P17D_GATE P17D_LINKER",
-                                "base=$3 old_expected=$4 new_expected=$5; shift 5",
-                                "chmod 700 \"$P17D_GATE/linker\"",
-                                "\"$@\" --xao-linker \"$P17D_GATE/linker\" --bin \"$P17D_GATE/old\" > \"$P17D_GATE/old.log\" 2>&1 &",
-                                "old_pid=$!",
-                                "trap 'touch \"$P17D_GATE/release\"; wait \"$old_pid\" || :' EXIT",
-                                "n=0; until [ -f \"$P17D_GATE/ready\" ]; do",
-                                "  if ! kill -0 \"$old_pid\" 2>/dev/null || [ \"$n\" -ge 600 ]; then cat \"$P17D_GATE/old.log\" >&2; exit 1; fi",
-                                "  n=$((n + 1)); sleep 0.05",
-                                "done",
-                                "printf '%s\\n' '(module base (export inc) (def inc (x) (+ x 2)))' > \"$base\"",
-                                "\"$@\" --xao-linker \"$P17D_LINKER\" --bin \"$P17D_GATE/new\" >&2",
-                                "test \"$(\"$P17D_GATE/new\" --call app-main)\" = \"$new_expected\"",
-                                "touch \"$P17D_GATE/release\"",
-                                "if ! wait \"$old_pid\"; then cat \"$P17D_GATE/old.log\" >&2; exit 1; fi",
-                                "trap - EXIT",
-                                "test \"$(\"$P17D_GATE/old\" --call app-main)\" = \"$old_expected\"",
-                                "echo ok"
-                            ],
-                            "\n"
-                        ),
-                        "_",
-                        Gate,
-                        LinkerBin,
-                        BaseP,
-                        Exp,
-                        ExpEdit,
-                        CliBin,
-                        "--compiler",
-                        Comp,
-                        "--file",
-                        MainP,
-                        "--lib-dir",
-                        Libs,
-                        "--auto-xao"
-                    ],
-                    "ok",
-                    "Phase17D overlapping --auto-xao builds each run their own revision"
                 ) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
-                        xat_expect_ok_exact(
+                        case xat_expect_ok_exact(
                             [
                                 "/bin/sh",
                                 "-c",
-                                "set -eu; set -- \"$1\"/_bundle_*.aln; test \"$#\" = 2; for f do sum=$(/usr/bin/sha256sum < \"$f\"); test \"${f##*/}\" = \"_bundle_${sum%% *}.aln\"; done; echo ok",
+                                string_join(
+                                    [
+                                        "set -eu; d=$1; exp=$2; shift 2",
+                                        "\"$@\" --bin \"$d/p1\" > \"$d/p1.log\" 2>&1 & p1=$!",
+                                        "\"$@\" --bin \"$d/p2\" > \"$d/p2.log\" 2>&1 & p2=$!",
+                                        "wait \"$p1\" && wait \"$p2\"",
+                                        "test \"$(\"$d/p1\" --call app-main)\" = \"$exp\"",
+                                        "test \"$(\"$d/p2\" --call app-main)\" = \"$exp\"",
+                                        "echo ok"
+                                    ],
+                                    "\n"
+                                ),
                                 "_",
-                                xat_path_join(Proj, ".alien_xao_cache")
+                                Gate,
+                                ExpEdit,
+                                CliBin,
+                                "--compiler",
+                                Comp,
+                                "--xao-linker",
+                                LinkerBin,
+                                "--file",
+                                MainP,
+                                "--lib-dir",
+                                Libs,
+                                "--auto-xao"
                             ],
                             "ok",
-                            "Phase17D both content-addressed bundles match their filenames"
-                        )
+                            "Phase17D concurrent --auto-xao builds share cache cleanly"
+                        ) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                xat_expect_ok_exact(
+                                    [
+                                        "/bin/sh",
+                                        "-c",
+                                        "set -eu; c=$1; for f in \"$c\"/_bundle_*.aln; do if [ -e \"$f\" ]; then echo found_bundle; exit 1; fi; done; set -- \"$c\"/base_*.xao2; test \"$#\" -ge 2; echo ok",
+                                        "_",
+                                        xat_path_join(Proj, ".alien_xao_cache")
+                                    ],
+                                    "ok",
+                                    "Phase17D --auto-xao uses per-module .xao2 objects without _bundle concatenation"
+                                )
+                        end
                 end
             end
         end
@@ -839,9 +829,14 @@ xat_check_p17d_rejects(CliBin, Comp, Td) ->
             "Phase17D-rej-symlink-entrydir"
         ),
         a__fail(
-            CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "-O2", "--bin", BadOut),
+            CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "--shake", "--bin", BadOut),
+            ("does not support --shake")(),
+            "Phase17D-rej-autoxao-shake"
+        ),
+        a__fail(
+            CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "-O2", "--bin", BadOut),
             ("does not support -O2")(),
-            "Phase17D-rej-autoxao-o2"
+            "Phase17D-rej-autoxao-a64-o2"
         ),
         a__fail(
             CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "--trace", "*", "--bin", BadOut),
