@@ -75,7 +75,12 @@ static void check_blocks(const ampk_tier *t) {
 int hx_main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] == '-') {
         volatile float *x = hx_guarded(4);
-        if (x == 0) return 3;
+        if (x == 0) {
+            hx_puts(2, "[FAIL] guard canary: no guard page could be set up\n");
+            return 3;
+        }
+        x[0] = 1.0f;
+        hx_puts(1, "guard canary armed\n");
         float past = x[1]; /* faults: x[1] lies on the guard page */
         hx_puts(1, past == 0.0f ? "guard canary read zero\n" : "guard canary read a value\n");
         return 0;

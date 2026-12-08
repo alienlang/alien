@@ -172,17 +172,29 @@
     ((or (equal w (car mnems)) (s/starts-with w (cat (car mnems) "."))) t)
     (t (has-prefix-in w (cdr mnems)))))
 
-;; True when an assembler directive line switches to an executable section (.text, .text.*, __TEXT,__text).
+;; True when a section directive selects code: .text; an ELF .section whose flags string contains x (the name
+;; does not matter, so .section .hot,"ax" counts), or a .text* section with default flags; a Mach-O __TEXT section
+;; with the pure_instructions attribute, or __TEXT,__text; and, conservatively, .previous and .popsection.
 (def- exec-section-p ((ln str)) -> bool
   (let ((t1 (s/trim ln)))
-    (or (equal t1 ".text") (s/starts-with t1 ".section .text") (s/starts-with t1 ".section\t.text")
-        (s/starts-with t1 ".section __TEXT,__text") (s/starts-with t1 ".section\t__TEXT,__text"))))
+    (cond
+      ((equal t1 ".text") t)
+      ((or (s/starts-with t1 ".previous") (s/starts-with t1 ".popsection")) t)
+      ((not (or (s/starts-with t1 ".section") (s/starts-with t1 ".pushsection"))) nil)
+      ((s/contains t1 "__TEXT,") (or (s/contains t1 "__TEXT,__text") (s/contains t1 "pure_instructions")))
+      (t (let* ((rest (s/trim (sub t1 (if (s/starts-with t1 ".section") 8 12) (len t1))))
+                (fields (s/split-char rest ","))
+                (name (s/trim (car fields)))
+                (flags (if (pairp (cdr fields)) (s/trim (car (cdr fields))) "")))
+           (if (s/starts-with flags "\"")
+             (s/contains flags "x")
+             (or (s/starts-with name ".text") (s/starts-with name "\".text"))))))))
 
 ;; True when a line switches to any section (an executable one or data such as .rodata or __TEXT,__const).
 (def- section-switch-p ((ln str)) -> bool
   (let ((t1 (s/trim ln)))
-    (or (equal t1 ".text") (equal t1 ".data") (equal t1 ".bss") (s/starts-with t1 ".section") (s/starts-with t1 ".cstring")
-        (s/starts-with t1 ".const"))))
+    (or (equal t1 ".text") (equal t1 ".data") (equal t1 ".bss") (s/starts-with t1 ".section") (s/starts-with t1 ".pushsection")
+        (s/starts-with t1 ".popsection") (s/starts-with t1 ".previous") (s/starts-with t1 ".cstring") (s/starts-with t1 ".const"))))
 
 ;; Count raw encodings in executable sections: data directives (.word, .inst, .long and the like) emitted where
 ;; code runs, which no assembler audit can vet. Data sections may hold them.
@@ -375,7 +387,7 @@
           (starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
                                    "stadd" "stclr" "steor" "stset" "stsmax" "stsmin" "stumax" "stumin" "ldapr" "ldapur"
                                    "stlur" "frint32" "frint64" "fjcvtzs" "fcadd" "fcmla" "sqrdmlah" "sqrdmlsh" "bfcvt" "bfdot"
-                                   "bfmmla" "bfmlal" "ldraa" "ldrab" "retaa" "retab" "cfinv" "axflag" "xaflag"))
+                                   "bfmmla" "bfmlal" "ldraa" "ldrab" "retaa" "retab" "cfinv" "axflag" "xaflag" "crc32"))
           (fp16-insn-p m ops)
           (sve-operand-p ops))
       (or (s/starts-with m "vfmadd") (s/starts-with m "vfmsub") (s/starts-with m "vfnmadd") (s/starts-with m "vfnmsub")))))
@@ -539,9 +551,11 @@
 ;; Audit the objects make ml-mobile-runtime ships on this host, then rebuild them with -ffp-contract=fast
 ;; (and FMA allowed, under clang) to prove the decoded scan sees fused instructions. Returns the failure count.
 (def- run-shipped-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")) (ar (sh/sys-which "ar")))
+  (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")) (ar (sh/sys-which "ar"))
+        (cc (sh/which (car (s/split-ws (or (sh/getenv "CC") "cc"))))))
     (cond
       ((null mk) (skip "shipped-object audit: make not found"))
+      ((null cc) (skip "shipped-object audit: the C compiler make would use (CC or cc) was not found"))
       ((null od) (skip "shipped-object audit: objdump not found"))
       ((null ar) (skip "shipped-object audit: ar not found"))
       (t (let* ((arm (host-arm-p))
@@ -566,6 +580,32 @@
                    (print (cat "[PASS] shipped-object audit canary: a -ffp-contract=fast rebuild shows " (cat (str (car fast)) " fused instructions")))
                    0)
                   (t (print-err (cat "[FAIL] shipped-object audit canary: no fused instruction found " (cdr fast))) 1)))))))))
+
+;; An optional instruction planted with .inst in a custom executable section (crc32b in .hot) must fail the
+;; section-aware assembly audit and the decoded allowlist. Returns the failure count.
+(def- custom-section-canary ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/canary-hot.c"))
+         (_ (write-file src "__attribute__((section(\".hot\"))) int f(int a) { __asm__ volatile(\".inst 0x1ac04000\"); return a; }\n"))
+         (s-path (cat src ".s"))
+         (c (to-asm cl (list "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc") src s-path))
+         (raw (if (fx= (at c 0) 0) (count-raw-in-text (s/split-lines (read-file s-path)) nil) 0))
+         (od (find-a64-objdump (sh/sys-which "objdump")))
+         (obj (cat dir "/canary_hot.c.o"))
+         (b (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc" "-c" src "-o" obj) ""))
+         (allow-fails (if (or (null od) (not (fx= (at b 0) 0)))
+                        1
+                        (let* ((d (sh/exec-cmd (list (or od "") "-d" obj) ""))
+                               (sp (cat obj ".reasm.s"))
+                               (_ (write-file sp (cat ".text\n" (cat (string-join (reassemblable (s/split-lines (at d 1)) nil) "\n") "\n")))))
+                          (if (fx= (at (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a" "-c" "-x" "assembler" sp
+                                                          "-o" (cat obj ".reasm.o")) "") 0) 0)
+                            0
+                            1)))))
+    (if (and (fx> raw 0) (or (null od) (fx= allow-fails 1)))
+      (progn (print (cat "[PASS] ISA audit canary: crc32b planted in a custom executable section is flagged"
+                         (if (null od) " (decoded part skipped: no AArch64 disassembler)" " in assembly and by the decoded allowlist")))
+             0)
+      (progn (print-err (cat "[FAIL] ISA audit canary: crc32b in .hot passed (raw " (cat (str raw) ")"))) 1))))
 
 ;; Raw encodings of fmadd (.inst, and .word as a compiler emits it for inline assembly) in executable code must
 ;; fail the audit even though the assembler accepts them at baseline, while a .word table in .rodata passes; the
@@ -596,8 +636,9 @@
 (def- run-a64-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")))
     (if (null cl)
-      (skip "AArch64 ISA audit: clang not found")
-      (let* ((fails (fx+ (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir)) (audit-all cl (a64-targets) opts dir))
+      (skip "AArch64 ISA audit and decoded scan: clang not found")
+      (let* ((fails (fx+ (fx+ (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir)) (custom-section-canary cl dir))
+                               (audit-all cl (a64-targets) opts dir))
                          (cross-decoded-scan cl opts dir)))
              (gcc-fails (run-a64-gcc-audit cl opts dir)))
         (if (fx= (fails-of fails) 0)
@@ -786,15 +827,18 @@
       ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
       (t (list "scalar" "neon")))))
 
-;; The guard canary: guard_test --canary reads past a guarded buffer and must die (with core dumps off, so no
-;; core file lands in the checkout); a clean exit means guard pages do not work here. Returns the failure count.
+;; The guard canary: guard_test --canary sets up a guard page, prints "guard canary armed", then reads past the
+;; buffer and must die from SIGSEGV or SIGBUS (exit 139, 135 or 138; core dumps off, so no core file lands in the
+;; checkout). A setup failure, a clean exit or any other status fails. Returns the failure count.
 (def- guard-canary ((label str) (c (vec any)) (pre (list str))) -> i64 (!io !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] guard canary " (cat label (cat " compile: " (at c 2))))) 1)
-    (let ((r (sh/exec-cmd (append (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") (append pre (list "--canary"))) "")))
-      (if (or (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]"))
-        (progn (print-err (cat "[FAIL] guard canary " (cat label ": a read past a guarded buffer did not fault"))) 1)
-        (progn (print (cat "[PASS] guard canary " (cat label ": a read past a guarded buffer faults"))) 0)))))
+    (let* ((r (sh/exec-cmd (append (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") (append pre (list "--canary"))) ""))
+           (rc (at r 0)))
+      (if (and (s/contains (at r 1) "guard canary armed") (or (fx= rc 139) (fx= rc 135) (fx= rc 138)))
+        (progn (print (cat "[PASS] guard canary " (cat label (cat ": a read past a guarded buffer faults (exit " (cat (str rc) ")"))))) 0)
+        (progn (print-err (cat "[FAIL] guard canary " (cat label (cat ": no armed guard fault (exit " (cat (str rc) (cat ") " (at r 2)))))))
+               1)))))
 
 ;; One guard_test run per tier (argv prefix pre, the tier appended).
 (def- guard-tiers ((label str) (c (vec any)) (pre (list str)) (tiers (list str))) -> i64 (!io !exec)
@@ -828,7 +872,7 @@
 (def- fenv-native-cc ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/sys-which name)))
     (cond
-      ((null cc) (skip (cat "FP environment test " (cat name (cat ": " (cat name " not found"))))))
+      ((null cc) (skip (cat "FP environment, dispatch and guard tests " (cat name (cat ": " (cat name " not found"))))))
       ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
        (skip "native tests with gcc: gcc is clang here (Apple), already covered by the clang runs"))
       (t
@@ -910,9 +954,9 @@
 (def- run-a64-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
-      ((null cl) (skip "FP environment and dispatch tests AArch64: clang not found"))
-      ((null lld) (skip "FP environment and dispatch tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
-      ((null qemu) (skip "FP environment and dispatch tests AArch64: qemu-aarch64 not found"))
+      ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
+      ((null lld) (skip "FP environment, dispatch and guard tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
+      ((null qemu) (skip "FP environment, dispatch and guard tests AArch64: qemu-aarch64 not found"))
       (t (let* ((fbin (cat dir "/fenv-test-a64"))
                 (fc (build-a64-test cl lld (input-of "fenv-main") fbin))
                 (dbin (cat dir "/dispatch-test-a64"))
@@ -983,7 +1027,7 @@
       (let ((fails (cross-scan-opts cl od opts dir)))
         (if (fx= fails 0)
           (print (cat "[PASS] decoded scan of the AArch64 objects at " (cat (string-join opts " ")
-                      ": no denylisted instruction (fused multiply-add, estimate, LSE, RCpc, FP16, SVE, I8MM, FRINTTS, JSCVT, FCMA, RDM, BF16, PAuth, FlagM, raw encodings), DotProd only in its unit")))
+                      ": every decoded instruction reassembles with only its unit's features, no denylisted instruction or raw encoding, and the DotProd entry points use sdot")))
           nil)
         fails))))
 
@@ -995,12 +1039,94 @@
            (_ (sh/mkdir-p sub-dir))
            (built (cross-objs cl (car opts) (units) sub-dir))
            (r (if (fx= built 0) (scan-objs od sub-dir (with-o (sys-readdir sub-dir)) t 0) (cons 0 "a unit failed to compile")))
-           (bad (or (not (equal (cdr r) "")) (fx> (car r) 0))))
+           (bad (or (not (equal (cdr r) "")) (fx> (car r) 0)))
+           (allow (if (fx= built 0) (allowlist-units cl od sub-dir (units)) 0))
+           (dp (if (fx= built 0) (dotprod-uses-sdot od (cat sub-dir "/ampk_tier_dotprod.c.o")) 0)))
       (if bad
         (print-err (cat "[FAIL] decoded scan of the AArch64 objects " (cat (car opts) (cat ": " (if (equal (cdr r) "")
                         (cat (str (car r)) " forbidden instructions") (cdr r))))))
         nil)
-      (fx+ (if bad 1 0) (cross-scan-opts cl od (cdr opts) dir)))))
+      (fx+ (fx+ (if bad 1 0) (fx+ allow dp)) (cross-scan-opts cl od (cdr opts) dir)))))
+
+;; The branch-family and address mnemonics, all baseline, whose operands objdump prints as addresses and
+;; symbols the assembler cannot re-read; the allowlist reassembly skips them.
+(def- branch-like-p ((m str)) -> bool
+  (or (has-word (list "b" "bl" "br" "blr" "ret" "cbz" "cbnz" "tbz" "tbnz" "adr" "adrp") m) (s/starts-with m "b.")))
+
+;; The decoded instructions of an objdump listing as assembly text, branch-like lines and <symbol> comments
+;; removed, for reassembly.
+(def- reassemblable ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((insn (decode-insn (car lines)))
+           (lt (string-find insn "<" 0))
+           (text (s/trim (if (fx< lt 0) insn (sub insn 0 lt))))
+           (words (s/split-ws text)))
+      (if (or (null words) (branch-like-p (car words)))
+        (reassemblable (cdr lines) acc)
+        (reassemblable (cdr lines) (cons (cat "    " text) acc))))))
+
+;; The allowlist check of decoded objects: each unit's disassembly, reassembled with exactly baseline ARMv8-A plus
+;; the unit's features, must assemble (an optional instruction such as crc32b fails, whatever its mnemonic).
+;; Returns the failure count.
+(def- allowlist-units ((cl str) (od str) (dir str) (us (list (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null us)
+    0
+    (let* ((u (car us))
+           (obj (cat dir (cat "/" (cat (sh/basename (car u)) ".o"))))
+           (d (sh/exec-cmd (list od "-d" obj) ""))
+           (s-path (cat obj ".reasm.s"))
+           (_ (write-file s-path (cat ".text\n" (cat (string-join (reassemblable (s/split-lines (at d 1)) nil) "\n") "\n"))))
+           (r (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" "-mcpu=generic"
+                                 (if (equal (cdr u) "") "-march=armv8-a" (cat "-march=armv8-a+" (cdr u)))
+                                 "-c" "-x" "assembler" s-path "-o" (cat obj ".reasm.o")) ""))
+           (bad (or (not (fx= (at d 0) 0)) (not (fx= (at r 0) 0)))))
+      (if bad (print-err (cat "[FAIL] decoded allowlist " (cat (car u) (cat ": " (cat (at d 2) (at r 2)))))) nil)
+      (fx+ (if bad 1 0) (allowlist-units cl od dir (cdr us))))))
+
+;; The instruction lines of one function in an objdump listing (after its "<name>:" header).
+(def- function-lines ((lines (list str)) (name str) (in bool) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/ends-with (s/trim (car lines)) (cat "<" (cat name ">:"))) (function-lines (cdr lines) name t acc))
+    ((and in (s/ends-with (s/trim (car lines)) ">:")) (reverse acc))
+    (in (function-lines (cdr lines) name t (cons (car lines) acc)))
+    (t (function-lines (cdr lines) name nil acc))))
+
+;; The names a function calls with bl (the <name> after the target address), from its decoded lines.
+(def- bl-targets ((insns (list str))) -> (list str)
+  (if (null insns)
+    nil
+    (let* ((t1 (car insns)) (lt (string-find t1 "<" 0)) (gt (string-find t1 ">" 0)))
+      (if (and (s/starts-with t1 "bl ") (fx>= lt 0) (fx> gt lt))
+        (let ((nm (sub t1 (fx+ lt 1) gt))) (cons (if (s/contains nm "+") (sub nm 0 (string-find nm "+" 0)) nm) (bl-targets (cdr insns))))
+        (bl-targets (cdr insns))))))
+
+;; The sdot instructions of a function plus those of the functions it calls directly (an unoptimized build keeps
+;; the static inline block-sum helper out of line).
+(def- sdot-reach ((ls (list str)) (name str)) -> i64
+  (let ((own (map-decoded (function-lines ls name nil nil))))
+    (fx+ (count-insns own (list "sdot")) (sdot-callees ls (bl-targets own)))))
+
+;; The sdot count of each callee.
+(def- sdot-callees ((ls (list str)) (names (list str))) -> i64
+  (if (null names) 0 (fx+ (count-insns (map-decoded (function-lines ls (car names) nil nil)) (list "sdot")) (sdot-callees ls (cdr names)))))
+
+;; Each DotProd dot entry point reaches sdot (in itself or a function it calls), so a table slot pointing at
+;; baseline code or a kernel that lost its sdot path fails. Returns the failure count.
+(def- dotprod-uses-sdot ((od str) (obj str)) -> i64 (!io !exec)
+  (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
+         (ls (s/split-lines (at d 1)))
+         (q8 (sdot-reach ls "ampk_dot_q8_0_a8_32_dotprod"))
+         (q4 (sdot-reach ls "ampk_dot_q4_0_a8_32_dotprod")))
+    (if (and (fx> q8 0) (fx> q4 0))
+      0
+      (progn (print-err (cat "[FAIL] DotProd entry points without sdot (q8 " (cat (str q8) (cat ", q4 " (cat (str q4) ")")))))
+             1))))
+
+;; Decoded instruction texts of listing lines.
+(def- map-decoded ((ls (list str))) -> (list str)
+  (if (null ls) nil (cons (decode-insn (car ls)) (map-decoded (cdr ls)))))
 
 ;; Compile each unit for Linux AArch64 with its production flags at opt; returns the number that failed.
 (def- cross-objs ((cl str) (opt str) (us (list (pair str str))) (dir str)) -> i64 (!io !fs-ro !exec)

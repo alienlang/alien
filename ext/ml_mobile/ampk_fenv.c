@@ -106,3 +106,11 @@ void ampk_fenv_read(uint64_t *control, uint64_t *status) {
 #else
 #error "ampk_fenv.c supports AArch64, x86-64 and WebAssembly only"
 #endif
+
+int ampk_fenv_call(int (*fn)(void *ctx), void *ctx) {
+    ampk_fenv_saved env;
+    ampk_fenv_enter(&env);
+    int rc = fn(ctx);
+    ampk_fenv_leave(&env);
+    return rc;
+}

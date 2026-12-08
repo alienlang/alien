@@ -13,6 +13,53 @@
 (def- suite-ids () -> (list str)
   (list "manifest" "pure" "fmt" "size" "kernels" "builds"))
 
+;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
+;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
+;; drops a whole family (the AArch64 tests, say), fails. Skip lines name the families they stand for.
+(def- suite-markers ((id str)) -> (list (list str))
+  (cond
+    ((equal id "manifest") (list (list "ml_mobile manifest")))
+    ((equal id "pure") (list (list "strict pure build")))
+    ((equal id "fmt") (list (list "alien-fmt --check")))
+    ((equal id "size") (list (list "size canaries") (list "size:")))
+    ((equal id "kernels")
+     (list (list "harness rejects" "harness negative cases") (list "tier clang-o2" "bit-exact kernels clang")
+           (list "tier gcc-o2" "bit-exact kernels gcc") (list "asan+ubsan") (list "trapping ubsan")
+           (list "hostile caller environment") (list "aarch64") (list "wasm32") (list "bit-exact kernels:")))
+    ((equal id "builds")
+     (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
+           (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded") (list "kernel builds:")))
+    (t (list (list "no such suite")))))
+
+;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
+(def- result-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let ((t1 (s/trim (car lines))))
+      (result-lines (cdr lines) (if (or (s/starts-with t1 "[PASS") (s/starts-with t1 "[SKIP]")) (cons (ascii-lower t1) acc) acc)))))
+
+;; ASCII lowercase.
+(def- ascii-lower ((x str)) -> str (bytes-ascii-downcase x))
+
+;; Whether some line contains one of the alternatives.
+(def- family-reported ((lines (list str)) (alts (list str))) -> bool
+  (cond ((null alts) nil) ((any-contains lines (car alts)) t) (t (family-reported lines (cdr alts)))))
+
+;; Whether some line contains needle.
+(def- any-contains ((lines (list str)) (needle str)) -> bool
+  (cond ((null lines) nil) ((s/contains (car lines) needle) t) (t (any-contains (cdr lines) needle))))
+
+;; The families of suite id that its output (stdout and stderr) does not report.
+(def- missing-families ((id str) (output str)) -> (list str)
+  (missing-loop (result-lines (s/split-lines output) nil) (suite-markers id)))
+
+;; Families without a reporting line, by their first alternative.
+(def- missing-loop ((lines (list str)) (fams (list (list str)))) -> (list str)
+  (cond
+    ((null fams) nil)
+    ((family-reported lines (car fams)) (missing-loop lines (cdr fams)))
+    (t (cons (car (car fams)) (missing-loop lines (cdr fams))))))
+
 ;; The script that implements a child-script suite, or nil for the suites this runner runs in process.
 (def- suite-script ((id str)) -> (? str)
   (cond
@@ -134,13 +181,17 @@
         (dir (blank-pp (cdr lines) 0 next-cont (cons "" acc)))
         (t (blank-pp (cdr lines) 0 nil (cons ln acc)))))))
 
-;; A directive's text without a trailing // or /* comment, so only a provably false #if 0 counts as dead code
-;; (#if 0 || 1 stays live).
+;; A directive's text with block comments replaced by a space and a // comment cut, so only a provably false #if 0
+;; counts as dead code (#if 0 || 1 and #if 0 /* note */ || 1 stay live).
 (def- cut-comment ((w str)) -> str
   (let* ((a (string-find w "//" 0))
-         (b (string-find w "/*" 0))
-         (c (cond ((and (fx>= a 0) (or (fx< b 0) (fx< a b))) a) ((fx>= b 0) b) (t (len w)))))
-    (sub w 0 c)))
+         (b (string-find w "/*" 0)))
+    (cond
+      ((and (fx>= b 0) (or (fx< a 0) (fx< b a)))
+       (let ((e (string-find w "*/" (fx+ b 2))))
+         (if (fx< e 0) (sub w 0 b) (cut-comment (cat (sub w 0 b) (cat " " (sub w (fx+ e 2) (len w))))))))
+      ((fx>= a 0) (sub w 0 a))
+      (t w))))
 
 ;; The longest C function definition as (lines . first line): a depth-0 brace block opened right after a ")",
 ;; counted from the first line of its declaration (where the depth-0 statement began) to its closing "}".
@@ -251,7 +302,8 @@
          (al (aln-longest (read-file apath) 0 (len (read-file apath)) 1 0 -1 -1 (cons 0 0)))
          (unbalanced (c-measure "int f(void) {\n    if (1) {\n    return 0;\n}\n"))
          (live (c-measure (cat "#if 0 || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
-         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150))))
+         (live2 (c-measure (cat "#if 0 /* note */ || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
+         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150) (fx> (car live2) 150))))
     (if ok
       (progn (print (cat "[PASS] size canaries: a C function with a two-line signature and a dead #if 0 brace (" (cat (str (car cl))
                          (cat " lines), a function under a live #if 0 || 1, and an impl-nested method (" (cat (str (car al))
@@ -320,18 +372,26 @@
            (err (at r 3))
            (_ (print (cat "=== suite " (cat (at r 0) (cat " (rc=" (cat (str rc) (cat ", " (cat (str (at r 4)) " ms)"))))))))
            (seen2 (echo-lines (s/split-lines err) t (echo-lines (s/split-lines out) nil seen)))
-           (bad (or (not (fx= rc 0)) (s/contains out "[FAIL]") (s/contains err "[FAIL]"))))
+           (missing (missing-families (at r 0) (cat out (cat "\n" err))))
+           (bad (or (not (fx= rc 0)) (s/contains out "[FAIL]") (s/contains err "[FAIL]") (pairp missing))))
+      (if (pairp missing)
+        (print-err (cat "[FAIL] suite " (cat (at r 0) (cat " reported no result for: " (string-join missing ", ")))))
+        nil)
       (if bad (print-err (cat "[FAIL] suite " (at r 0))) nil)
       (report (cdr results) (if bad (fx+ fails 1) fails) seen2))))
 
 ;; Run every suite in parallel and print the summary; 0 when every suite passed.
-(def- run-all ((tier str) (jobs i64) (scratch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_ (sh/mkdir-p scratch))
+(def- run-all ((tier str) (jobs i64) (scratch0 str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((scratch (if (s/starts-with scratch0 "/") scratch0 (sh/path-join (sh/cwd) scratch0)))
+         (_ (sh/mkdir-p scratch))
+         (self-test (missing-families "builds" ""))
+         (_t (if (fx< (len self-test) 5) (print-err "[FAIL] ml_mobile: the result check accepts an empty suite output") nil))
          (ids (suite-ids))
          (results (sh/run-parallel jobs (suite-specs ids tier scratch)))
          (tally (report results 0 (map)))
          (skips (len (map-keys (cdr tally)))))
     (cond
+      ((fx< (len self-test) 5) 1)
       ((fx> (car tally) 0)
        (print-err (cat "[FAIL] ml_mobile: " (cat (str (car tally)) (cat " of " (cat (str (len ids)) " suites failed")))))
        1)

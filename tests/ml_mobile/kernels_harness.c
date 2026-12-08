@@ -34,16 +34,17 @@ static uint8_t g_got[MAX_BLOCKS * AMPK_A8_32_BYTES + GUARD_BYTES];
 static uint8_t g_want[MAX_BLOCKS * AMPK_A8_32_BYTES];
 static uint8_t *g_w, *g_a;
 
-/* Switch to guarded input buffers when the platform provides them. */
-static void use_guarded_inputs(void) {
+/* Switch to guarded input buffers; returns 0 when the platform cannot provide them. Only WebAssembly, whose
+ * linear memory has no guard pages, keeps the static buffers. */
+static int use_guarded_inputs(void) {
     float *x = hx_guarded(sizeof g_x_static), *y = hx_guarded(sizeof g_y_static);
     uint8_t *w = hx_guarded(sizeof g_w_static), *a = hx_guarded(sizeof g_a_static);
-    if (x != 0 && y != 0 && w != 0 && a != 0) {
-        g_xb = x;
-        g_yb = y;
-        g_wb = w;
-        g_ab = a;
-    }
+    if (x == 0 || y == 0 || w == 0 || a == 0) return 0;
+    g_xb = x;
+    g_yb = y;
+    g_wb = w;
+    g_ab = a;
+    return 1;
 }
 
 typedef struct {
@@ -272,11 +273,40 @@ static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long i
     return 0;
 }
 
+/* The record loop, run inside the FP-environment bracket (ampk_fenv_call). */
+typedef struct {
+    cursor *c;
+    const ampk_tier *tier;
+    long n;
+    int malformed;
+} run_ctx;
+
+static int run_records(void *ctx) {
+    run_ctx *rc = ctx;
+    if (rc->tier->quant_a8_32(g_x, 33, g_got) != AMPK_ERR_ARG) report("QA8 k = 33 status", 0, 0, AMPK_ERR_ARG);
+    const char *kind;
+    while ((kind = next_token(rc->c)) != 0) {
+        rc->n++;
+        if (!run_record(rc->c, rc->tier, kind, rc->n)) {
+            rc->malformed = 1;
+            break;
+        }
+    }
+    return 0;
+}
+
 /* Run a whole vector file: "COUNT n" first, then exactly n records. Returns 0, 1 (mismatch) or 2. */
 int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     const ampk_tier *tier = ampk_find_tier(tier_name);
     n_fail = 0;
-    use_guarded_inputs();
+#if defined(__wasm__)
+    (void)use_guarded_inputs();
+#else
+    if (!use_guarded_inputs()) {
+        hx_puts(2, "[FAIL] guard pages for the vector inputs could not be set up\n");
+        return 2;
+    }
+#endif
     g_x = g_xb;
     if (tier == 0) {
         hx_puts(2, "[FAIL] unknown or unavailable tier\n");
@@ -300,20 +330,10 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     if (hostile) hx_fenv_set(HX_HOSTILE_CONTROL, HX_HOSTILE_STATUS);
 #endif
     ampk_fenv_read(&c0, &s0);
-    ampk_fenv_saved env;
-    ampk_fenv_enter(&env);
-    if (tier->quant_a8_32(g_x, 33, g_got) != AMPK_ERR_ARG) report("QA8 k = 33 status", 0, 0, AMPK_ERR_ARG);
-    long n = 0;
-    const char *kind;
-    int malformed = 0;
-    while ((kind = next_token(&c)) != 0) {
-        n++;
-        if (!run_record(&c, tier, kind, n)) {
-            malformed = 1;
-            break;
-        }
-    }
-    ampk_fenv_leave(&env);
+    run_ctx rc = {&c, tier, 0, 0};
+    ampk_fenv_call(run_records, &rc);
+    long n = rc.n;
+    int malformed = rc.malformed;
     ampk_fenv_read(&c1, &s1);
 #if !defined(HX_NO_FENV)
     hx_fenv_set(HX_CONTRACT_CONTROL, 0);
