@@ -774,7 +774,7 @@
          (ap (xa-gtyp-apply-args ft0 (cdr arg-vals) rem-orig env state dyn)))
     (if (nth 3 ap)
       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
-      (let* ((dyn1 (xa-gtyp-chk-apply-claims (cdr arg-vals) rem-orig (nth 1 ft0) env state (nth 2 ap)))
+      (let* ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg-vals) rem-orig (nth 1 ft0) env state (nth 2 ap)))
              (npre (if (pairp (cdr arg-vals)) (- (xa-list-len (cdr arg-vals)) 1) 0))
              (av (xa-vlu-apply-unk-tail (nth 0 ap) npre (car dyn1) nil))
              (r (xa-gtyp-call-fn-type hn ft0 av (nth 1 ap) env state dyn1)))
