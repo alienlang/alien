@@ -62,12 +62,24 @@
         (and (or (f64< s 1.0e80) (f64= s 1.0e80)) (coordinates-ok-loop x (fx+ i 1) n)))))
 
   ;; Caps coordinates so distances, phases and squared distances stay representable (|v| <= 1e40 iff v*v <= 1e80).
-  ;; Since sum_i v_i^2 is monotone for v_i^2 >= 0 and propagates NaN/Inf, dot(x,x) <= 1e80 proves every lane in O(1) AVX2.
+  ;; Inlines 2- and 4-lane checks; for n >= 16, dot(x,x) <= 1e80 proves every lane in O(1) AVX2.
   (def- coordinates-ok? ((x f64-vec) (i i64) (n i64)) -> bool
-    (if (and (fx= i 0) (fx>= n 16))
-      (let ((ss (f64-vec-dot x x)))
-        (if (or (f64< ss 1.0e80) (f64= ss 1.0e80)) t (coordinates-ok-loop x 0 n)))
-      (coordinates-ok-loop x i n)))
+    (cond
+      ((and (fx= i 0) (fx= n 2))
+       (let* ((v0 (f64-vec-ref x 0)) (s0 (f64* v0 v0))
+              (v1 (f64-vec-ref x 1)) (s1 (f64* v1 v1)))
+         (and (or (f64< s0 1.0e80) (f64= s0 1.0e80)) (or (f64< s1 1.0e80) (f64= s1 1.0e80)))))
+      ((and (fx= i 0) (fx= n 4))
+       (let* ((v0 (f64-vec-ref x 0)) (s0 (f64* v0 v0))
+              (v1 (f64-vec-ref x 1)) (s1 (f64* v1 v1))
+              (v2 (f64-vec-ref x 2)) (s2 (f64* v2 v2))
+              (v3 (f64-vec-ref x 3)) (s3 (f64* v3 v3)))
+         (and (or (f64< s0 1.0e80) (f64= s0 1.0e80)) (or (f64< s1 1.0e80) (f64= s1 1.0e80))
+              (or (f64< s2 1.0e80) (f64= s2 1.0e80)) (or (f64< s3 1.0e80) (f64= s3 1.0e80)))))
+      ((and (fx= i 0) (fx>= n 16))
+       (let ((ss (f64-vec-dot x x)))
+         (if (or (f64< ss 1.0e80) (f64= ss 1.0e80)) t (coordinates-ok-loop x 0 n))))
+      (t (coordinates-ok-loop x i n))))
 
   ;; Validates a row-major feature buffer before any indexed access.
   (def gp-data-ok? ((lim GpLimits) (n int) (d int) (x f64-vec)) -> bool
@@ -284,11 +296,11 @@
                 (_t (bytes-f64-at (exp64-tab) (fxshl (fxand _ki 63) 3)))
                 (_ne (fx- 0 (fxshr _ki 6))))
            (if (fx<= _ne 127)
-             (f64* (f64* _p _t) (bytes-f64-at (pow2-neg-tab) (fxshl _ne 3)))
+             (f64* (f64* _p _t) (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _ne 127) 3)))
              (let* ((_q (fxshr _ne 4)) (_rm (fxand _ne 15))
-                    (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl _q 3)))
+                    (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _q 127) 3)))
                     (_s2 (f64* _s1 _s1)) (_s4 (f64* _s2 _s2)) (_s8 (f64* _s4 _s4)) (_s16 (f64* _s8 _s8))
-                    (_sr (bytes-f64-at (pow2-neg-tab) (fxshl _rm 3))))
+                    (_sr (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _rm 15) 3))))
                (f64* (f64* _p _t) (f64* _s16 _sr)))))
          (cond
            ((f64< _x -745.2) 0.0)
@@ -303,9 +315,9 @@
                    (_th (bytes-f64-at (exp64-tab) (fxshl (fxand _kih 63) 3)))
                    (_neh (fx- 0 (fxshr _kih 6)))
                    (_q (fxshr _neh 3)) (_rm (fxand _neh 7))
-                   (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl _q 3)))
+                   (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _q 127) 3)))
                    (_s2 (f64* _s1 _s1)) (_s4 (f64* _s2 _s2)) (_s8 (f64* _s4 _s4))
-                   (_sr (bytes-f64-at (pow2-neg-tab) (fxshl _rm 3)))
+                   (_sr (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _rm 7) 3)))
                    (_ehv (f64* (f64* _ph _th) (f64* _s8 _sr))))
               (f64* _ehv _ehv)))
            (t _x)))))
@@ -376,6 +388,26 @@
          (t (let ((v (expr-value b x y ix iy d (fx- param split))))
               (if mul (f64* (expr-value a x y ix iy d -1) v) v)))))))
 
+  ;; Zero-call #505-BCE 4D Matern-5/2 paired 2-row loop: reads ys[4j..4j+3] once for rows i and i+1 (store-first avoids XMM spills).
+  (def- gram-m52-rect-d4-row2 ((a f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+                               (b0 f64) (b1 f64) (b2 f64) (b3 f64) (ys f64-vec)
+                               (off0 i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j m) out
+      (let* ((iy (fxshl j 2))
+             (y0 (f64-vec-ref ys iy)) (y1 (f64-vec-ref ys (fx+ iy 1)))
+             (y2 (f64-vec-ref ys (fx+ iy 2))) (y3 (f64-vec-ref ys (fx+ iy 3)))
+             (ha0 (f64- a0 y0)) (ha1 (f64- a1 y1)) (ha2 (f64- a2 y2)) (ha3 (f64- a3 y3))
+             (hb0 (f64- b0 y0)) (hb1 (f64- b1 y1)) (hb2 (f64- b2 y2)) (hb3 (f64- b3 y3))
+             (sa (f64+ (f64+ (f64* ha0 ha0) (f64* ha1 ha1)) (f64+ (f64* ha2 ha2) (f64* ha3 ha3))))
+             (sb (f64+ (f64+ (f64* hb0 hb0) (f64* hb1 hb1)) (f64+ (f64* hb2 hb2) (f64* hb3 hb3))))
+             (ua (f64sqrt (f64* 5.0 sa)))
+             (va (f64* (f64* a (exp-neg-leaf (f64- 0.0 ua))) (f64+ (f64+ 1.0 ua) (f64* 1.6666666666666667 sa))))
+             (o0 (fx+ off0 j))
+             ((o1 !f64-vec) (f64-vec-set out o0 va))
+             (ub (f64sqrt (f64* 5.0 sb)))
+             (vb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 1.6666666666666667 sb)))))
+        (gram-m52-rect-d4-row2 a a0 a1 a2 a3 b0 b1 b2 b3 ys off0 (fx+ j 1) m (f64-vec-set o1 (fx+ o0 m) vb)))))
+
   ;; Zero-call #505-BCE 4D Matern-5/2 rectangular row loop K(xs[i], ys[0..m)) with inline exp-neg-leaf.
   (def- gram-m52-rect-d4-row ((a f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (ys f64-vec)
                               (off i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
@@ -388,15 +420,25 @@
              (v (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
         (gram-m52-rect-d4-row a x0 x1 x2 x3 ys off (fx+ j 1) m (f64-vec-set out (fx+ off j) v)))))
 
-  ;; Zero-call #505-BCE 4D Matern-5/2 rectangular Gram builder (hoists row i coordinates into registers).
+  ;; Zero-call #505-BCE 4D Matern-5/2 rectangular Gram builder using paired 2-row passes plus 1-row tail.
   (def- gram-m52-rect-d4 ((a f64) (xs f64-vec) (ys f64-vec) (n i64) (m i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out
-      (let ((ix (fxshl i 2)))
-        (gram-m52-rect-d4 a xs ys n m (fx+ i 1)
-          (gram-m52-rect-d4-row a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
-            (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3)) ys (fx* i m) 0 m out)))))
+    (cond
+      ((fx>= i n) out)
+      ((fx<= (fx+ i 2) n)
+       (let ((ix (fxshl i 2)))
+         (gram-m52-rect-d4 a xs ys n m (fx+ i 2)
+           (gram-m52-rect-d4-row2 a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
+             (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3))
+             (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ ix 5))
+             (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ ix 7))
+             ys (fx* i m) 0 m out))))
+      (t
+       (let ((ix (fxshl i 2)))
+         (gram-m52-rect-d4 a xs ys n m (fx+ i 1)
+           (gram-m52-rect-d4-row a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
+             (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3)) ys (fx* i m) 0 m out))))))
 
-  ;; Zero-call #505-BCE 8D Matern-5/2 auto-covariance row loop with inline exp-neg-leaf and affine j indices.
+  ;; Zero-call #505-BCE 8D Matern-5/2 auto-covariance row loop (hoists row i coords, writes symmetric pair).
   (def- gram-m52-self-d8-row ((a f64) (xs f64-vec) (ix i64) (n i64) (ri i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j i) (f64-vec-set out (fx+ ri i) a)
       (let* ((jx (fxshl j 3))
@@ -445,10 +487,31 @@
         (gram-leaf-self-row a shape kind xs ix n d i (fx+ j 1)
           (f64-vec-set (f64-vec-set out (fx+ (fx* i n) j) v) (fx+ (fx* j n) i) v)))))
 
+  ;; Zero-call #505-BCE 2D Matern-5/2 auto-covariance row loop with inline exp-neg-leaf.
+  (def- gram-m52-self-d2-row ((a f64) (x0 f64) (x1 f64) (xs f64-vec) (n i64) (ri i64) (i i64) (j i64)
+                              (out !f64-vec)) -> !f64-vec
+    (if (fx>= j i) (f64-vec-set out (fx+ ri i) a)
+      (let* ((jx (fxshl j 1))
+             (h0 (f64- x0 (f64-vec-ref xs jx)))
+             (h1 (f64- x1 (f64-vec-ref xs (fx+ jx 1))))
+             (s (f64+ (f64* h0 h0) (f64* h1 h1)))
+             (u (f64sqrt (f64* 5.0 s)))
+             (v (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
+        (gram-m52-self-d2-row a x0 x1 xs n ri i (fx+ j 1)
+          (f64-vec-set (f64-vec-set out (fx+ ri j) v) (fx+ (fx* j n) i) v)))))
+
+  ;; Zero-call 2D Matern-5/2 auto-covariance Gram builder.
+  (def- gram-m52-self-d2 ((a f64) (xs f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((ix (fxshl i 1)))
+        (gram-m52-self-d2 a xs n (fx+ i 1)
+          (gram-m52-self-d2-row a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1)) xs n (fx* i n) i 0 out)))))
+
   ;; Fast pre-scaled auto-covariance Gram builder for non-periodic leaf kernels.
   (def- gram-leaf-self ((a f64) (shape f64) (kind i64) (xs f64-vec) (n i64) (d i64) (i i64) (out !f64-vec)) -> f64-vec
     (cond
       ((and (fx= kind 3) (fx= d 8)) (gram-m52-self-d8 a xs n 0 out))
+      ((and (fx= kind 3) (fx= d 2)) (gram-m52-self-d2 a xs n 0 out))
       ((fx>= i n) out)
       (t
        (gram-leaf-self a shape kind xs n d (fx+ i 1)
@@ -527,7 +590,7 @@
       (gram lim k n x m y (fx+ p 0))
       (r/Err "gp: invalid derivative index")))
 
-  ;; Fast 2D isotropic Matern-5/2 paired query loop: evaluates two query rows against Y in one pass (halves Y loads).
+  ;; Fast 2D isotropic Matern-5/2 paired query loop: evaluates two query rows against Y in one pass (store-first avoids XMM spills).
   (def- row2-m52-iso-2d ((a f64) (iv2-5 f64) (x0a f64) (x1a f64) (x0b f64) (x1b f64) (y f64-vec)
                          (off0 i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j m) out
@@ -536,12 +599,13 @@
              (hb0 (f64- x0b y0)) (hb1 (f64- x1b y1))
              (sa (f64* iv2-5 (f64+ (f64* ha0 ha0) (f64* ha1 ha1))))
              (sb (f64* iv2-5 (f64+ (f64* hb0 hb0) (f64* hb1 hb1))))
-             (ua (f64sqrt sa)) (ub (f64sqrt sb))
+             (ua (f64sqrt sa))
              (ka (f64* (f64* a (exp-neg-leaf (f64- 0.0 ua))) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
-             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb))))
-             (o0 (fx+ off0 j)))
-        (row2-m52-iso-2d a iv2-5 x0a x1a x0b x1b y off0 (fx+ j 1) m
-          (f64-vec-set (f64-vec-set out o0 ka) (fx+ o0 m) kb)))))
+             (o0 (fx+ off0 j))
+             ((o1 !f64-vec) (f64-vec-set out o0 ka))
+             (ub (f64sqrt sb))
+             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb)))))
+        (row2-m52-iso-2d a iv2-5 x0a x1a x0b x1b y off0 (fx+ j 1) m (f64-vec-set o1 (fx+ o0 m) kb)))))
 
   ;; Fast 2D isotropic Matern-5/2 multi-row K(X, Y) without allocating a pre-scaled copy of Y (paired 2-row fast path).
   (def- rows-m52-iso-2d ((a f64) (iv2-5 f64) (x f64-vec) (y f64-vec) (i i64) (n i64) (m i64) (out !f64-vec)) -> f64-vec
@@ -556,17 +620,35 @@
            (rows-m52-iso-2d a iv2-5 x y (fx+ i 1) n m
              (row-m52-iso-2d a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1)) y (fx* i m) 0 m out))))))
 
+  ;; 2-column-unrolled #505-BCE 2D isotropic Matern-5/2 single-query row loop (store-first avoids XMM spills).
+  (def- row-m52-iso-2d-2 ((a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
+                          (off i64) (j i64) (m2 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j m2) out
+      (let* ((iy (fxshl j 1))
+             (ha0 (f64- x0 (f64-vec-ref y iy))) (ha1 (f64- x1 (f64-vec-ref y (fx+ iy 1))))
+             (sa (f64* iv2-5 (f64+ (f64* ha0 ha0) (f64* ha1 ha1))))
+             (ua (f64sqrt sa))
+             (ka (f64* (f64* a (exp-neg-leaf (f64- 0.0 ua))) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
+             (o0 (fx+ off j))
+             ((o1 !f64-vec) (f64-vec-set out o0 ka))
+             (hb0 (f64- x0 (f64-vec-ref y (fx+ iy 2)))) (hb1 (f64- x1 (f64-vec-ref y (fx+ iy 3))))
+             (sb (f64* iv2-5 (f64+ (f64* hb0 hb0) (f64* hb1 hb1))))
+             (ub (f64sqrt sb))
+             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb)))))
+        (row-m52-iso-2d-2 a iv2-5 x0 x1 y off (fx+ j 2) m2 (f64-vec-set o1 (fx+ o0 1) kb)))))
+
   ;; Fast 2D isotropic Matern-5/2 single-query row K(x, Y) writing into out[off..off+m).
-  ;; All y[2*j], y[2*j+1] and out[off+j] indices are affine in j for full #505 BCE + writable versioning.
   (def- row-m52-iso-2d ((a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
                          (off i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j m) out
-      (let* ((iy (fxshl j 1))
-             (h0 (f64- x0 (f64-vec-ref y iy))) (h1 (f64- x1 (f64-vec-ref y (fx+ iy 1))))
-             (s5 (f64* iv2-5 (f64+ (f64* h0 h0) (f64* h1 h1))))
-             (u (f64sqrt s5))
-             (kv (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s5)))))
-        (row-m52-iso-2d a iv2-5 x0 x1 y off (fx+ j 1) m (f64-vec-set out (fx+ off j) kv)))))
+    (let* ((m2 (fx+ j (fxand (fx- m j) -2)))
+           ((o1 !f64-vec) (row-m52-iso-2d-2 a iv2-5 x0 x1 y off j m2 out)))
+      (if (fx>= m2 m) o1
+        (let* ((iy (fxshl m2 1))
+               (h0 (f64- x0 (f64-vec-ref y iy))) (h1 (f64- x1 (f64-vec-ref y (fx+ iy 1))))
+               (s5 (f64* iv2-5 (f64+ (f64* h0 h0) (f64* h1 h1))))
+               (u (f64sqrt s5))
+               (kv (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s5)))))
+          (f64-vec-set o1 (fx+ off m2) kv)))))
 
   ;; Fast single-query row K(x, Y) without allocating a pre-scaled copy of Y.
   (def- row-leaf ((a f64) (shape f64) (kind i64) (v f64-vec) (q i64) (x f64-vec) (y f64-vec)
@@ -658,7 +740,7 @@
         (leaf-trace-row a shape kind q xs w ix ri d i (fx+ j 1)
           (leaf-pair-grad a shape wij kind q xs ix (fx* j d) d grad)))))
 
-  ;; Zero-call #505-BCE 8D ARD Matern-5/2 trace-gradient row loop (inline exp-neg-leaf, zero per-pair calls).
+  ;; Zero-call #505-BCE 8D ARD Matern-5/2 trace-gradient row loop (inline exp-neg-leaf, zero XMM register spills).
   (def- leaf-trace-m52-d8-row ((a f64) (xs f64-vec) (w f64-vec) (ix i64) (ri i64)
                                (i i64) (j i64) (grad !f64-vec)) -> !f64-vec
     (if (fx>= j i)
