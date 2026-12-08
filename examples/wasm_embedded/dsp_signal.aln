@@ -1,0 +1,30 @@
+;;; Freestanding embedded WebAssembly DSP & reactive signal module.
+;;; Compiles cleanly with:
+;;;   build/alien --target wasm32-unknown-unknown --lib -O2 --wasm-embedded \
+;;;     --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal.wasm
+
+;; Fixed-point exponential smoothing filter: (7 * prev + cur) / 8 (Q0 integer DSP).
+(def dsp-ema-step ((prev i64) (cur i64)) -> i64
+  (fxshr (fx+ (fx* prev 7) cur) 3))
+
+;; Deterministic ring-buffer fold (10k-sample embedded workload without heap allocation).
+(def- ring-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((sample (fxand (fx+ (fx* i 37) 13) 1023))
+           (next (fxand (fx+ (fx* acc 31) sample) 1073741823)))
+      (ring-loop (fx+ i 1) n next))))
+
+(def dsp-ring-fold ((seed i64) (n i64)) -> i64
+  (ring-loop 0 n seed))
+
+;; Clamp a 16-bit sensor reading to [lo, hi].
+(def dsp-clamp ((v i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< v lo) lo)
+    ((fx> v hi) hi)
+    (t v)))
+
+(export-c "dsp_ema_step" dsp-ema-step ((prev i64) (cur i64)) -> i64)
+(export-c "dsp_ring_fold" dsp-ring-fold ((seed i64) (n i64)) -> i64)
+(export-c "dsp_clamp" dsp-clamp ((v i64) (lo i64) (hi i64)) -> i64)

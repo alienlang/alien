@@ -5,10 +5,14 @@
 
 #define VBLK ((void *)(uintptr_t)G_VBLK_MMIO)
 #define VNET ((void *)(uintptr_t)G_VNET_MMIO)
+#define VGPU ((void *)(uintptr_t)G_VGPU_MMIO)
+#define VINP ((void *)(uintptr_t)G_VINP_MMIO)
 #define IOAPIC ((void *)(uintptr_t)G_IOAPIC)
 #define BLKQ ((u8 *)(uintptr_t)G_DMA_BLKQ)
 #define RXQ ((u8 *)(uintptr_t)G_DMA_NETRX)
 #define TXQ ((u8 *)(uintptr_t)G_DMA_NETTX)
+#define GPUQ ((u8 *)(uintptr_t)G_DMA_GPUQ)
+#define INPQ ((u8 *)(uintptr_t)G_DMA_INPQ)
 #define VDEV_LEN ((i64)G_VDEV_MMIO_SIZE)
 #define BUSY_KERNEL (-1)
 
@@ -18,13 +22,18 @@ struct irqline {
     volatile u64 pending;     /* interrupts not yet consumed by SYS_IRQ_WAIT */
     volatile int masked;      /* mask state last requested outside kernel reads (restored after them) */
 };
-static struct irqline lines[2] = {{GSI_BLK, VEC_BLK, -1, 0, 0}, {GSI_NET, VEC_NET, -1, 0, 1}};
-volatile u64 irq_count[2], irq_spurious;
+static struct irqline lines[4] = {
+    {GSI_BLK, VEC_BLK, -1, 0, 0},
+    {GSI_NET, VEC_NET, -1, 0, 1},
+    {GSI_GPU, VEC_GPU, -1, 0, 0},
+    {GSI_INP, VEC_INP, -1, 0, 0},
+};
+volatile u64 irq_count[4], irq_spurious;
 static volatile u32 dev_lock, io_lock;
 static volatile int blk_busy, rx_busy, tx_busy; /* 0 idle, BUSY_KERNEL, or owning domain + 1 */
-static volatile int blk_kdone;
+static volatile int blk_kdone, gpu_kdone, inp_kdone;
 static volatile unsigned blk_kcpu;
-static int blk_up, net_up;
+static int blk_up, net_up, gpu_up, inp_up;
 
 static void pin_mask(unsigned which, int masked) {
     spin_lock(&io_lock);
@@ -48,20 +57,39 @@ void dev_boot(void) {
     vq_reset(BLKQ, VQ_LEN);
     blk_up = vdev_init(VBLK, VDEV_LEN, 2, (i64)G_DMA_BLKQ, 1) == 0;
     net_up = net_bringup();
+    vq_reset(GPUQ, VQ_LEN);
+    gpu_up = vdev_init(VGPU, VDEV_LEN, 16, (i64)G_DMA_GPUQ, 1) == 0;
+    vq_reset(INPQ, VQ_LEN);
+    inp_up = vdev_init(VINP, VDEV_LEN, 18, (i64)G_DMA_INPQ, 1) == 0;
     /* Edge-triggered, active-high, fixed delivery to the BSP (physical APIC id 0). */
     if (ioapic_route(IOAPIC, 4096, GSI_BLK, VEC_BLK | (blk_up ? 0 : 0x10000), 0) != 0 ||
-        ioapic_route(IOAPIC, 4096, GSI_NET, VEC_NET | 0x10000, 0) != 0)
+        ioapic_route(IOAPIC, 4096, GSI_NET, VEC_NET | 0x10000, 0) != 0 ||
+        ioapic_route(IOAPIC, 4096, GSI_GPU, VEC_GPU | (gpu_up ? 0 : 0x10000), 0) != 0 ||
+        ioapic_route(IOAPIC, 4096, GSI_INP, VEC_INP | (inp_up ? 0 : 0x10000), 0) != 0)
         panic("ioapic_route");
 }
 int dev_blk_ok(void) { return blk_up; }
 int dev_net_ok(void) { return net_up; }
+int dev_gpu_ok(void) { return gpu_up; }
+int dev_inp_ok(void) { return inp_up; }
 
 /* Device interrupt: acknowledge the device, complete a kernel read (kicking the waiting CPU), or record the
  * interrupt for the registered domain, mask the pin until SYS_IRQ_ACK and wake the domain. */
 void dev_irq(unsigned which) {
-    i64 isr = vdev_isr(which ? VNET : VBLK, VDEV_LEN);
-    __atomic_add_fetch(&irq_count[which], 1, __ATOMIC_RELAXED);
+    void *mmio = which == 0 ? VBLK : which == 1 ? VNET : which == 2 ? VGPU : VINP;
+    i64 isr = vdev_isr(mmio, VDEV_LEN);
+    if (which < 4) __atomic_add_fetch(&irq_count[which], 1, __ATOMIC_RELAXED);
     if (isr == 0) __atomic_add_fetch(&irq_spurious, 1, __ATOMIC_RELAXED);
+    if (which == 2) {
+        if (isr != 0) __atomic_store_n(&gpu_kdone, 1, __ATOMIC_RELEASE);
+        lapic_eoi(LAPIC, LAPIC_LEN);
+        return;
+    }
+    if (which == 3) {
+        if (isr != 0) __atomic_store_n(&inp_kdone, 1, __ATOMIC_RELEASE);
+        lapic_eoi(LAPIC, LAPIC_LEN);
+        return;
+    }
     int kernel = which == 0 && blk_busy == BUSY_KERNEL;
     if (kernel) {
         __atomic_store_n(&blk_kdone, 1, __ATOMIC_RELEASE);
@@ -199,6 +227,214 @@ void cmd_irqs(void) {
     print("irqs");
     kv("blk", irq_count[0]);
     kv("net", irq_count[1]);
+    kv("gpu", irq_count[2]);
+    kv("inp", irq_count[3]);
     kv("isr_empty", irq_spurious); /* coalesced edges: the status was already acknowledged */
+    print("\n");
+}
+
+static inline u64 irq_save_disable(void) {
+    u64 flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    return flags;
+}
+static inline void irq_restore(u64 flags) {
+    if (flags & 0x200ull) __asm__ volatile("sti" ::: "memory");
+}
+
+static i64 gpu_cmd_sync(u32 cmd_len, u32 resp_len) {
+    u64 rflags = irq_save_disable();
+    __atomic_store_n(&gpu_kdone, 0, __ATOMIC_RELEASE);
+    if (vgpu_submit_cmd(GPUQ, VQ_LEN, (i64)G_DMA_GPU_CMD, (i64)cmd_len, (i64)G_DMA_GPU_RESP, (i64)resp_len) != 0) {
+        irq_restore(rflags);
+        return -1;
+    }
+    vdev_notify(VGPU, VDEV_LEN, 0);
+    u64 t0 = rdtsc();
+    while (!__atomic_load_n(&gpu_kdone, __ATOMIC_ACQUIRE)) {
+        if (rdtsc() - t0 > 500ull * tsc_khz) {
+            irq_restore(rflags);
+            return -3;
+        }
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+    }
+    i64 r = vgpu_poll_resp(GPUQ, VQ_LEN);
+    irq_restore(rflags);
+    if (r <= 0) return -2;
+    return (i64)g32((const u8 *)(uintptr_t)G_DMA_GPU_RESP, 0);
+}
+
+/* Exercises live VirtIO-GPU 2D (client scanout + kernel-only trusted overlay band), VirtIO-Input event
+ * reception, and 32-slot capability handle CAP_FLAG_ONESHOT single-use + replay rejection. */
+void cmd_gpuinput(void) {
+    if (!gpu_up || !inp_up) {
+        print("gpuinput result=fail reason=devices-down\n");
+        return;
+    }
+    u8 *cmd = (u8 *)(uintptr_t)G_DMA_GPU_CMD;
+    u8 *resp = (u8 *)(uintptr_t)G_DMA_GPU_RESP;
+    u8 *fb = (u8 *)(uintptr_t)G_DMA_GPU_FB;
+    u8 *ovl = (u8 *)(uintptr_t)G_DMA_GPU_OVL;
+    memset(fb, 0, (size_t)VGPU_W * VGPU_H * 4);
+    memset(ovl, 0, (size_t)VGPU_W * VGPU_OVL_H * 4);
+    /* Fill client region with teal (0xff106080) and spoof rows 168..199 with red (0xffff0000). */
+    for (u32 y = 0; y < VGPU_H; ++y) {
+        u32 px = y < VGPU_CLIENT_H ? 0xff106080u : 0xffff0000u;
+        for (u32 x = 0; x < VGPU_W; ++x) p32(fb, ((u64)y * VGPU_W + x) * 4, px);
+    }
+    /* Kernel-owned trusted overlay band (rows 168..199): solid green status indicator (0xff00c853). */
+    for (u32 i = 0; i < VGPU_W * VGPU_OVL_H; ++i) p32(ovl, (u64)i * 4, 0xff00c853u);
+
+    /* 1. GET_DISPLAY_INFO: reject undersized 48-byte resp, accept standard 408-byte virtio_gpu_resp_display_info */
+    memset(cmd, 0, 64);
+    memset(resp, 0, 408);
+    p32(cmd, 0, VGPU_CMD_GET_DISPLAY_INFO);
+    i64 r_info_short = gpu_cmd_sync(24, 48);
+    memset(resp, 0, 408);
+    i64 r_info = gpu_cmd_sync(24, 408);
+    u32 disp_w = g32(resp, 32), disp_h = g32(resp, 36);
+
+    /* 2. CREATE_2D + ATTACH_BACKING + SET_SCANOUT for client FB (res=1) */
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_CREATE_2D);
+    p32(cmd, 24, VGPU_RES_CLIENT);
+    p32(cmd, 28, VGPU_FMT_B8G8R8A8_UNORM);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_H);
+    i64 r_c1 = gpu_cmd_sync(40, 24);
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_ATTACH_BACKING);
+    p32(cmd, 24, VGPU_RES_CLIENT);
+    p32(cmd, 28, 1);
+    p64(cmd, 32, G_DMA_GPU_FB);
+    p32(cmd, 40, VGPU_W * VGPU_H * 4);
+    i64 r_a1 = gpu_cmd_sync(48, 24);
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_SET_SCANOUT);
+    p32(cmd, 24, 0); p32(cmd, 28, 0); p32(cmd, 32, VGPU_W); p32(cmd, 36, VGPU_H);
+    p32(cmd, 40, 0); p32(cmd, 44, VGPU_RES_CLIENT);
+    i64 r_s1 = gpu_cmd_sync(48, 24);
+
+    /* 3. Verify vgpu_rect_safe rejects client spoof rect touching overlay rows 168..199, accepts 0..167 */
+    i64 lim = (i64)VGPU_W | ((i64)VGPU_CLIENT_H << 16);
+    i64 rect_spoof = vgpu_rect_safe((i64)0 | ((i64)160 << 16), (i64)VGPU_W | ((i64)32 << 16), lim);
+    i64 rect_ok = vgpu_rect_safe(0, (i64)VGPU_W | ((i64)VGPU_CLIENT_H << 16), lim);
+
+    /* Transfer + flush only validated client rect [0, VGPU_CLIENT_H) */
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
+    p32(cmd, 24, 0); p32(cmd, 28, 0); p32(cmd, 32, VGPU_W); p32(cmd, 36, VGPU_CLIENT_H);
+    p64(cmd, 40, 0); p32(cmd, 48, VGPU_RES_CLIENT);
+    i64 r_t1 = gpu_cmd_sync(56, 24);
+
+    /* 4. CREATE_2D + ATTACH_BACKING + TRANSFER + FLUSH for kernel trusted overlay band (res=2) */
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_CREATE_2D);
+    p32(cmd, 24, VGPU_RES_OVERLAY);
+    p32(cmd, 28, VGPU_FMT_B8G8R8A8_UNORM);
+    p32(cmd, 32, VGPU_W);
+    p32(cmd, 36, VGPU_OVL_H);
+    i64 r_c2 = gpu_cmd_sync(40, 24);
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_ATTACH_BACKING);
+    p32(cmd, 24, VGPU_RES_OVERLAY);
+    p32(cmd, 28, 1);
+    p64(cmd, 32, G_DMA_GPU_OVL);
+    p32(cmd, 40, VGPU_W * VGPU_OVL_H * 4);
+    i64 r_a2 = gpu_cmd_sync(48, 24);
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
+    p32(cmd, 24, 0); p32(cmd, 28, 0); p32(cmd, 32, VGPU_W); p32(cmd, 36, VGPU_OVL_H);
+    p64(cmd, 40, 0); p32(cmd, 48, VGPU_RES_OVERLAY);
+    i64 r_t2 = gpu_cmd_sync(56, 24);
+
+    /* Also attempt a hostile full-screen client transfer covering overlay rows 168..199: the VMM must
+     * clamp client transfers strictly below VGPU_CLIENT_H so kernel overlay pixels remain intact. */
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_TRANSFER_TO_HOST_2D);
+    p32(cmd, 24, 0); p32(cmd, 28, 0); p32(cmd, 32, VGPU_W); p32(cmd, 36, VGPU_H);
+    p64(cmd, 40, 0); p32(cmd, 48, VGPU_RES_CLIENT);
+    i64 r_tspoof = gpu_cmd_sync(56, 24);
+
+    memset(cmd, 0, 64);
+    p32(cmd, 0, VGPU_CMD_RESOURCE_FLUSH);
+    p32(cmd, 24, 0); p32(cmd, 28, 0); p32(cmd, 32, VGPU_W); p32(cmd, 36, VGPU_H);
+    p32(cmd, 40, VGPU_RES_CLIENT);
+    i64 r_fl = gpu_cmd_sync(48, 24);
+
+    /* 5. Live VirtIO-Input event reception (interrupt-driven on GSI 19 / VEC_INP) */
+    u8 *evt = (u8 *)(uintptr_t)G_DMA_INP_EVT;
+    memset(evt, 0, 16);
+    u64 inp_rflags = irq_save_disable();
+    __atomic_store_n(&inp_kdone, 0, __ATOMIC_RELEASE);
+    i64 inp_post = vinp_post_event(INPQ, VQ_LEN, (i64)G_DMA_INP_EVT);
+    if (inp_post == 0) vdev_notify(VINP, VDEV_LEN, 0);
+    i64 inp_got = 0;
+    u64 t0 = rdtsc();
+    while (inp_post == 0 && !__atomic_load_n(&inp_kdone, __ATOMIC_ACQUIRE)) {
+        if (rdtsc() - t0 > 500ull * tsc_khz) break;
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+    }
+    if (inp_post == 0 && __atomic_load_n(&inp_kdone, __ATOMIC_ACQUIRE) && vinp_poll_event(INPQ, VQ_LEN) == 1)
+        inp_got = 1;
+    irq_restore(inp_rflags);
+    u16 ev_type = (u16)(evt[0] | ((u16)evt[1] << 8));
+    u16 ev_code = (u16)(evt[2] | ((u16)evt[3] << 8));
+    u32 ev_val = g32(evt, 4);
+
+    /* 6. 32-slot generation-bearing CapHandle: CAP_FLAG_ONESHOT single-use + replay + ABA remint denial */
+    static u8 cap32_tbl[CAP32_LEN];
+    memset(cap32_tbl, 0, sizeof cap32_tbl);
+    i64 h1 = cap32_mint(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, 24ll | ((i64)OBJ_CONSOLE << 32),
+                        (i64)AOS_R_USE | ((i64)(CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) << 32));
+    i64 cc_first = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h1, AOS_R_USE);
+    i64 cc_replay = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h1, AOS_R_USE);
+    /* Remint slot 24: replaying stale handle h1 must fail (ABA prevention); new handle h1b succeeds. */
+    i64 h1b = cap32_mint(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, 24ll | ((i64)OBJ_CONSOLE << 32),
+                         (i64)AOS_R_USE | ((i64)(CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) << 32));
+    i64 cc_aba_consume = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h1, AOS_R_USE);
+    i64 cc_h1b_ok = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h1b, AOS_R_USE);
+    /* Revoke + remint slot 25: replaying stale handle h2 must fail; new handle h2b succeeds. */
+    i64 h2 = cap32_mint(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, 25ll | ((i64)OBJ_CONSOLE << 32),
+                        (i64)AOS_R_USE | ((i64)CAP32_FLAG_LIVE << 32));
+    i64 cr2 = cap32_revoke_slot(cap32_tbl, CAP32_LEN, 25);
+    i64 cc_revoked = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h2, AOS_R_USE);
+    i64 h2b = cap32_mint(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, 25ll | ((i64)OBJ_CONSOLE << 32),
+                         (i64)AOS_R_USE | ((i64)CAP32_FLAG_LIVE << 32));
+    i64 cc_aba_revoke = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h2, AOS_R_USE);
+    i64 cc_h2b_ok = cap32_check_consume(cap32_tbl, CAP32_LEN, objs, OBJS_LEN, h2b, AOS_R_USE);
+
+    int ok = (r_info_short == (i64)VGPU_RESP_ERR_INVALID_PARAMETER) &&
+             (r_info == (i64)VGPU_RESP_OK_DISPLAY_INFO) && disp_w == VGPU_W && disp_h == VGPU_H &&
+             r_c1 == (i64)VGPU_RESP_OK_NODATA && r_a1 == (i64)VGPU_RESP_OK_NODATA &&
+             r_s1 == (i64)VGPU_RESP_OK_NODATA && r_t1 == (i64)VGPU_RESP_OK_NODATA &&
+             r_c2 == (i64)VGPU_RESP_OK_NODATA && r_a2 == (i64)VGPU_RESP_OK_NODATA &&
+             r_t2 == (i64)VGPU_RESP_OK_NODATA && r_tspoof == (i64)VGPU_RESP_OK_NODATA &&
+             r_fl == (i64)VGPU_RESP_OK_NODATA &&
+             rect_spoof == 0 && rect_ok == 1 && inp_got == 1 && irq_count[2] >= 11 && irq_count[3] >= 1 &&
+             h1 > 0 && h1b > 0 && h1 != h1b && cc_first == 1 && cc_replay == 0 &&
+             cc_aba_consume == 0 && cc_h1b_ok == 1 &&
+             h2 > 0 && h2b > 0 && h2 != h2b && cr2 == 0 && cc_revoked == 0 &&
+             cc_aba_revoke == 0 && cc_h2b_ok == 1;
+    print("gpuinput result=");
+    print(ok ? "ok" : "fail");
+    kv("w", disp_w);
+    kv("h", disp_h);
+    kv("rect_spoof", (u64)rect_spoof);
+    kv("rect_ok", (u64)rect_ok);
+    kv("ev_type", ev_type);
+    kv("ev_code", ev_code);
+    kv("ev_val", ev_val);
+    kv("oneshot_1", (u64)cc_first);
+    kv("oneshot_replay", (u64)cc_replay);
+    kv("aba_consume", (u64)cc_aba_consume);
+    kv("aba_revoke", (u64)cc_aba_revoke);
+    kv("revoked", (u64)cc_revoked);
+    kv("gpu_irqs", irq_count[2]);
+    kv("inp_irqs", irq_count[3]);
     print("\n");
 }
