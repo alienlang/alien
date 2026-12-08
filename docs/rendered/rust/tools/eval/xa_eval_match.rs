@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 222 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2764,6 +2764,33 @@ pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
         bytes_find_byte(s, i, b)
     } else {
         xae_raise("Index out of bounds")
+    }
+}
+
+/// Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+/// scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+pub fn xae_b_bytes_find_html_special(args: Val, genv: Val) -> Val {
+    xae_arity2(args, "bytes-find-html-special");
+    let s = xae_expect_str(head(args), "bytes-find-html-special");
+    let i = head(tail(args));
+    if (numberp(i) && al_truthy(&(xae_fix61p(i)))) {
+        xae_html_special_at(s, (if (i < 0) { 0 } else { i }), s.len())
+    } else {
+        xae_raise("Index out of bounds")
+    }
+}
+
+/// Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+pub fn xae_html_special_at(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        -1
+    } else {
+        let b = al_at(s, i);
+        if ((b == 34) || (b == 38) || (b == 39) || (b == 60) || (b == 62)) {
+            i
+        } else {
+            xae_html_special_at(s, al_wrap((i + 1)), n)
+        }
     }
 }
 

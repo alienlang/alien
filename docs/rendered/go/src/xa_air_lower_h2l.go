@@ -1524,6 +1524,7 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_i64_vec_count_distinct_sel") ||
 			alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 			alEqual(rtn, "rt_b_bytes_find_json_special") ||
+			alEqual(rtn, "rt_b_bytes_find_html_special") ||
 			alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
 			alEqual(rtn, "rt_b_strbuf_len") ||
 			alTruthy(xaAirH2lAtFixP(rtn, args, kindMap))) {

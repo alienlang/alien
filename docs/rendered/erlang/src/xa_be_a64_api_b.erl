@@ -4808,6 +4808,7 @@ xa_be_a64_ast_sv_builtin_p(Bn) ->
             (Bn =:= "bytes-skip-ws") orelse
             (Bn =:= "bytes-scan-atom") orelse
             (Bn =:= "bytes-find-byte") orelse
+            (Bn =:= "bytes-find-html-special") orelse
             (Bn =:= "str-range-to-sym") orelse
             (Bn =:= "str-range-to-str") orelse
             (Bn =:= "slice") orelse

@@ -697,6 +697,11 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
                             vec![sym("g"), sym("val")],
                             vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-blit-2d")]]
                         ],
+                        vec![
+                            sym("="),
+                            vec![sym("h"), sym("val")],
+                            vec![sym("h.clo.new"), vec![sym("sym"), sym("bytes-find-html-special")]]
+                        ],
                         vec![sym("ret"), sym("a")]
                     ]
                 ]

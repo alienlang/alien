@@ -1113,6 +1113,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_skip_ws") or
             al_equal(nm, "rt_b_bytes_find_non_ascii") or
             al_equal(nm, "rt_b_bytes_scan_atom") or
+            al_equal(nm, "rt_b_bytes_find_html_special") or
             al_equal(nm, "rt_b_bytes_aes128_ecb_block")):
             return 2
         elif (al_equal(nm, "rt_b_bytes_patch_u32") or

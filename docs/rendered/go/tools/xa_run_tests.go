@@ -3616,6 +3616,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"bytes-find-html-special",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"htmlspc",
+				xrtAlnScript(repo, "tests/compiler/bytes_find_html_special_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

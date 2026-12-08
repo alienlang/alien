@@ -407,6 +407,7 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
     al_equal(rtn, "rt_b_bytes_find_byte_in") ||
     al_equal(rtn, "rt_b_bytes_find_non_ascii") ||
+    al_equal(rtn, "rt_b_bytes_find_html_special") ||
     al_equal(rtn, "rt_ffi_read_u8") ||
     al_equal(rtn, "rt_ffi_read_i64_fx") ||
     al_equal(rtn, "rt_ffi_read_i32") ||

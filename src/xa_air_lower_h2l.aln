@@ -759,6 +759,7 @@
                 (equal rtn "rt_b_bytes_find_byte") (xa-word-rt-fix-p rtn)
                 (equal rtn "rt_b_bytes_crc32c") (equal rtn "rt_b_i64_vec_count_distinct_sel")
                 (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_json_special")
+                (equal rtn "rt_b_bytes_find_html_special")
                 (equal rtn "rt_b_bytes_skip_json_ws") (equal rtn "rt_b_strbuf_len")
                 (xa-air-h2l-at-fix-p rtn args kind-map))
             "fix")

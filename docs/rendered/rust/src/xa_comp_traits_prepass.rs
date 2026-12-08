@@ -2962,6 +2962,7 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
                         "bytes-scan-atom",
                         "bytes-find-byte",
                         "bytes-crc32c",
+                        "bytes-find-html-special",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",

@@ -956,7 +956,13 @@ function xaAirRtW1dData() {
                         simdAtomK,
                         cons(
                           bit32,
-                          cons(hmacConsts, cons(crc32cS8, cons(mask8Idx, xaAppendFast(strs, xaAirRtW1dAeadData()))))
+                          cons(
+                            hmacConsts,
+                            cons(
+                              crc32cS8,
+                              cons(mask8Idx, xaAppendFast(strs, xaAppendFast(xaAirRtW1dHtmlData(), xaAirRtW1dAeadData())))
+                            )
+                          )
                         )
                       )
                     )
@@ -9926,10 +9932,11 @@ function xaAirRtW1dRoutines() {
   const __th_7 = xaAppendFast(xaAirRtW1dU82dRoutines(), __th_6);
   const __th_8 = xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_7);
   const __th_9 = xaAppendFast(xaAirRtW1dBytesRoutines(), __th_8);
-  const __th_10 = xaAppendFast(xaAirRtW1dBeam(), __th_9);
-  const __th_11 = xaAppendFast(xaAirRtW1dRng(), __th_10);
-  const __th_12 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_11);
-  const __th_13 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_12);
-  return xaAppendFast(xaAirRtW1dAeadRoutines(), __th_13);
+  const __th_10 = xaAppendFast(xaAirRtW1dHtmlScanRoutines(), __th_9);
+  const __th_11 = xaAppendFast(xaAirRtW1dBeam(), __th_10);
+  const __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11);
+  const __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12);
+  const __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13);
+  return xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14);
 }
 

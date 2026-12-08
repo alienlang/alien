@@ -834,6 +834,7 @@ xav_air_mir_pos_group_03() ->
                     ['=', [e, val], ['h.clo.new', [sym, 'ffi-memcpy']]],
                     ['=', [f, val], ['h.clo.new', [sym, 'u8-vec-copy-str-2d']]],
                     ['=', [g, val], ['h.clo.new', [sym, 'u8-vec-blit-2d']]],
+                    ['=', [h, val], ['h.clo.new', [sym, 'bytes-find-html-special']]],
                     [ret, a]
                 ]
             ]

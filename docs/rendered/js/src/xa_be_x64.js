@@ -482,12 +482,15 @@ function xaBeX64RtNogcP(rtName) {
                 (
                   al_equal(rtName, "rt_b_bytes_skip_ws") ||
                   (
-                    al_equal(rtName, "rt_b_bytes_find_byte_in") ||
+                    al_equal(rtName, "rt_b_bytes_find_html_special") ||
                     (
-                      al_equal(rtName, "rt_b_bytes_scan_atom") ||
+                      al_equal(rtName, "rt_b_bytes_find_byte_in") ||
                       (
-                        al_equal(rtName, "rt_b_bytes_find_json_special") ||
-                        al_equal(rtName, "rt_b_bytes_skip_json_ws")
+                        al_equal(rtName, "rt_b_bytes_scan_atom") ||
+                        (
+                          al_equal(rtName, "rt_b_bytes_find_json_special") ||
+                          al_equal(rtName, "rt_b_bytes_skip_json_ws")
+                        )
                       )
                     )
                   )
@@ -807,6 +810,7 @@ function xaBeX64RtFixedArityBLo(rtName, c5) {
         al_equal(rtName, "rt_b_bytes_i64_at") ||
         al_equal(rtName, "rt_b_bytes_skip_ws") ||
         al_equal(rtName, "rt_b_bytes_find_non_ascii") ||
+        al_equal(rtName, "rt_b_bytes_find_html_special") ||
         al_equal(rtName, "rt_b_bytes_scan_atom"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_b_bytes_patch_u32") ||

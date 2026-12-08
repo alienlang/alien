@@ -1924,11 +1924,13 @@ func xalStNativePrimSrcs(ops []string, call bool, params string, acc []string) [
 
 // Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
 // position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
-// binding that reuses a primitive's name is still an ordinary variable.
+// binding that reuses a primitive's name is still an ordinary variable. A constrained generic returning a native byte
+// scan's i64 as its type variable fails in the T9C audit itself, with the trait error.
 // !caps: !io
 func xalStNativePrimReject() any {
 	ops := []any{
 		"bytes-find-non-ascii",
+		"bytes-find-html-special",
 		"u8-vec-copy-str",
 		"u8-vec-copy-str-2d",
 		"u8-vec-blit-2d",
@@ -1964,11 +1966,21 @@ func xalStNativePrimReject() any {
 	needle := "No Lean model for native primitive "
 	callRej := xalStAllRejectedWithP(calls, needle)
 	valRej := xalStAllRejectedWithP(append(values, alias), needle)
-	pass := alAnd(callRej, func() any { return alAnd(valRej, func() any { return goodOk }) })
+	sh := "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a "
+	t9cRej := xalStAllRejectedWithP(
+		[]any{alCat(sh, "(bytes-find-byte s 0 60))"), alCat(sh, "(bytes-find-html-special s 0))")},
+		"Trait error: return in constrained generic bad expected a, got i64",
+	)
+	pass := alAnd(
+		callRej,
+		func() any {
+			return alAnd(valRej, func() any { return alAnd(goodOk, func() any { return t9cRej }) })
+		},
+	)
 	return xalStReport(
 		"native-primitive-fail-closed",
 		pass,
-		func() any { if alTruthy(pass) { return "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted" }; return alCat("calls=", func() any { if alTruthy(callRej) { return "t" }; return "nil" }(), " values=", func() any { if alTruthy(valRej) { return "t" }; return "nil" }(), " good=", func() any { if alTruthy(goodOk) { return "t" }; return "nil" }()) }(),
+		func() any { if alTruthy(pass) { return alCat("15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; ", "i64 byte-scan results returned as a type variable fail the T9C audit") }; return alCat("calls=", func() any { if alTruthy(callRej) { return "t" }; return "nil" }(), " values=", func() any { if alTruthy(valRej) { return "t" }; return "nil" }(), " good=", func() any { if alTruthy(goodOk) { return "t" }; return "nil" }(), " t9c=", func() any { if alTruthy(t9cRej) { return "t" }; return "nil" }()) }(),
 	)
 }
 

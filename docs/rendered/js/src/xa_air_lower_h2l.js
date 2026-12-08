@@ -1382,6 +1382,7 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
       al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") ||
       al_equal(rtn, "rt_b_bytes_find_byte_in") ||
       al_equal(rtn, "rt_b_bytes_find_json_special") ||
+      al_equal(rtn, "rt_b_bytes_find_html_special") ||
       al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
       al_equal(rtn, "rt_b_strbuf_len") ||
       al_truthy(xaAirH2lAtFixP(rtn, args, kindMap)))) {
