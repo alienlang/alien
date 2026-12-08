@@ -948,7 +948,7 @@
 ;; (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 (def- xav-amir-check-ind-tgt ((treg i64) (fpm xai-fp-map) (dm i64) (fn-name str) (idx i64)) -> str
   (cond
-    ((and (fx= (map-len fpm) 0) (fx= dm 0)) "")
+    ((and (xav-fpm-bare-p fpm) (fx= dm 0)) "")
     ((has fpm (fx+ treg 16))
      (cat fn-name "@" (str idx) ": forbidden indirect transfer to thread-context pointer in " (xav-reg-name treg)))
     ((has fpm treg)
@@ -1065,7 +1065,7 @@
 (def xav-amir-call-prov-err ((op i64) tgt (st xai-amir-st) (rt-tbls list) (fn-name str) (idx i64)) -> str
   (let* ((fpm (at st 10))
          (dm (xav-cd-dead (at st 13)))
-         (clean (and (fx= (map-len fpm) 0) (fx= dm 0))))
+         (clean (and (xav-fpm-bare-p fpm) (fx= dm 0))))
     (cond
       ((or (fx= op 59) (fx= op 60))
        (cond
@@ -1117,7 +1117,7 @@
   (let* ((fpm (at st 10))
          (cd (at st 13))
          (dm (xav-cd-dead cd)))
-    (if (and (fx= (map-len fpm) 0) (fx= cd 0))
+    (if (and (xav-fpm-bare-p fpm) (fx= cd 0))
       ""
       (let* ((mvraw (xav-cd-mv cd))
              (mvk (fxand mvraw 7))

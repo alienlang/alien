@@ -615,6 +615,15 @@
     (chk "suffix-colliding names and values ignored"
       (and (fx= (funcall f (cat "FOO_ALIEN_ACR_MAX_MBOX=10" z)) 1000000) (fx= (funcall f (cat "X=ALIEN_ACR_MAX_MBOX=10" z)) 1000000)))
     (chk "first ALIEN_ACR_MAX_MBOX wins" (fx= (funcall f (cat "ALIEN_ACR_MAX_MBOX=7" z "ALIEN_ACR_MAX_MBOX=9")) 7))
+    (chk "ALIEN_ACR_MAX_MBOX above the runtime clamp reads as 100000000"
+      (and (fx= (funcall f "ALIEN_ACR_MAX_MBOX=100000000") 100000000) (fx= (funcall f "ALIEN_ACR_MAX_MBOX=300000000") 100000000)
+           (fx= (funcall f (cat "A=1" z "ALIEN_ACR_MAX_MBOX=99999999999999999")) 100000000)))
+    (chk "ALIEN_ACR_MAX_MBOX digit runs of any length saturate like the runtime"
+      (and (fx= (funcall f "ALIEN_ACR_MAX_MBOX=576460752303423490") 100000000)
+           (fx= (funcall f (cat "ALIEN_ACR_MAX_MBOX=1000000000000000000000000000000" z "B=2")) 100000000)
+           (fx= (funcall f "ALIEN_ACR_MAX_MBOX=0000000000000000000000100") 100)
+           (fx= (funcall f "ALIEN_ACR_MAX_MBOX=00000000000000000000000300000000") 100000000)
+           (fx< (funcall f "ALIEN_ACR_MAX_MBOX=0000000000000000000000000") 0)))
     (chk "malformed ALIEN_ACR_MAX_MBOX fails closed"
       (and (fx< (funcall f (cat "ALIEN_ACR_MAX_MBOX=12x" z)) 0) (fx< (funcall f "ALIEN_ACR_MAX_MBOX=") 0)
            (fx< (funcall f "ALIEN_ACR_MAX_MBOX=0") 0) (fx< (funcall f "ALIEN_ACR_MAX_MBOX=-5") 0)))))
