@@ -36658,7 +36658,10 @@
       (list (list 'var rv) (list 'var (car tvr)) (list 'var (car nvr))) nil (cdr nvr))))
 
 ;; Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-;; 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+;; 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+;; header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+;; `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+;; `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 (def xa-air-h2l-emit-vec-len (v-op dst known-vec-new known-vec st)
   (cond
     (known-vec-new
@@ -36685,7 +36688,7 @@
             (hdrr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v-op (list 'imm-i -5)) st4))
             (szr (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car hdrr)) (list 'imm-i 8)) (cdr hdrr)))
             (sub8 (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car szr)) (list 'imm-i 8)) (cdr szr)))
-            (fwr0 (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sub8))) (list (list "tag0" t)) (cdr sub8)))
+            (fwr0 (xa-air-h2l-emit-fresh "val" "l.fix.word" (list (list 'var (car sub8))) (cdr sub8)))
             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr0)) src) (cdr fwr0))))
        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st5)))
     (t
@@ -36722,7 +36725,7 @@
             (st2d (xa-air-h2l-open-blk rblk nil nil st2c))
             (szr (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car hdrr)) (list 'imm-i 8)) st2d))
             (sub8 (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car szr)) (list 'imm-i 8)) (cdr szr)))
-            (fwr0 (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sub8))) (list (list "tag0" t)) (cdr sub8)))
+            (fwr0 (xa-air-h2l-emit-fresh "val" "l.fix.word" (list (list 'var (car sub8))) (cdr sub8)))
             (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr0)) src) (cdr fwr0)))
             (st4 (xa-air-h2l-open-blk fblk nil nil st3))
             (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v-op (list 'imm-i 3)) st4))
