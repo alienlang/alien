@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 75 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 76 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2709,6 +2709,47 @@ pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: i64, f
     }
 }
 
+/// Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+// local
+fn xav_amir_clear_nonnil_edges(edges: XaiEdgeList, nn_blk: i64, r: i64, acc: XaiEdgeList) -> XaiEdgeList {
+    if edges.is_none() {
+        reverse(acc)
+    } else {
+        let e = head(edges);
+        let sb = head(e);
+        let st = tail(e);
+        let cd = al_at(st, 13);
+        let nfx = al_at(st, 9);
+        if ((sb == nn_blk) &&
+            al_truthy(&(xav_cd_np60_p(cd))) &&
+            al_truthy(&(xav_nfx_p(nfx, r))) &&
+            ((xav_cd_ptr60(cd) & xav_bitm(r)) == 0)) {
+            let st1 = xav_amir_st_cfi_of(
+                xav_amir_mk_st(
+                    al_at(st, 0),
+                    al_at(st, 1),
+                    al_at(st, 2),
+                    al_at(st, 3),
+                    al_at(st, 4),
+                    al_at(st, 5),
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    xav_nfx_clr(nfx, r),
+                    al_at(st, 10),
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    cd
+                ),
+                st
+            );
+            xav_amir_clear_nonnil_edges(tail(edges), nn_blk, r, cons(cons(sb, st1), acc))
+        } else {
+            xav_amir_clear_nonnil_edges(tail(edges), nn_blk, r, cons(e, acc))
+        }
+    }
+}
+
 /// Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
 /// then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
 pub fn xav_amir_cempty_blk(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, st: XaiAmirSt) -> i64 {
@@ -2898,6 +2939,7 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
 } else {
     (-1, -1, 0, -1)
 };
+            let (nn_blk, nn_reg) = xav_nonnil_guard_edge(imap, s, e, l2b, nb1);
             (true, vec![
                 s,
                 e,
@@ -2931,7 +2973,9 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
                         }
                     }
                 ),
-                ub_copy
+                ub_copy,
+                nn_blk,
+                nn_reg
             ])
         }
     }
@@ -2977,7 +3021,12 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiBlkVec, imap: XaiInstV
                 (None, err_b)
             } else {
                 let nb1 = al_wrap((b + 1));
-                let fx_edges = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None);
+                let fx_edges0 = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None);
+                let fx_edges = if (al_at(desc, 19) < 0) {
+                    fx_edges0
+                } else {
+                    xav_amir_clear_nonnil_edges(fx_edges0, al_at(desc, 19), al_at(desc, 20), None)
+                };
                 let ub_blk = al_at(desc, 12);
                 let ub_edges1 = if (ub_blk < 0) {
                     fx_edges

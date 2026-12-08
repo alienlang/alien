@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 13 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 14 fns, 0 structs | 7 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -377,6 +377,80 @@ function xarT21bChkSymCmt(td) {
   );
 }
 
+/**
+ * Verify record-field key comments containing overlapping `/ *`/`* /` (such as `:p/ * /q`, `:/ * / * /`, `:/ ** / * /`, `:* / *`)
+ * use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
+ */
+// local
+/** @caps (!io !fs !exec) @returns {boolean} */
+function xarT21bChkRecCmt(td) {
+  const src = ("(def rec-cmt ((r (record (|:p/*/q| i64) (|:/*/*/| i64) (|:/**/*/| i64) (|:*/*| i64)))) -> i64 10)\n" + "(def run-bor () -> i64 10)\n");
+  const forms = tail(xarParseLisp(src));
+  const rs = xarStMRs(src, forms, "rust", null);
+  const goS = xarStMRs(src, forms, "go", null);
+  const cpp = xarStMRs(src, forms, "cpp", null);
+  const sw = xarStMRs(src, forms, "swift", null);
+  const kt = xarStMRs(src, forms, "kotlin", null);
+  const unitOk = (
+    al_equal(xarCppSanitizeComment(":p/*/q", true), ":p/ * /q") &&
+    (
+      al_equal(xarCppSanitizeComment(":/*/*/", true), ":/ * / * /") &&
+      (
+        al_equal(xarCppSanitizeComment(":/**/*/", true), ":/ ** / * /") &&
+        al_equal(xarCppSanitizeComment(":*/*", true), ":* / *")
+      )
+    )
+  );
+  const txtOk = (
+    al_truthy(unitOk)
+      ? (
+        al_truthy(xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64"))
+          ? (
+            al_truthy(xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64"))
+              ? (
+                al_truthy(xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t"))
+                  ? (
+                    al_truthy(xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64"))
+                      ? (
+                        al_truthy(xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long"))
+                          ? (
+                            al_bool((!(al_truthy(xarStrContainsP(rs, ":p/ */q"))))) &&
+                            (
+                              al_bool((!(al_truthy(xarStrContainsP(goS, ":p/ */q"))))) &&
+                              (
+                                al_bool((!(al_truthy(xarStrContainsP(cpp, ":p/ */q"))))) &&
+                                (
+                                  al_bool((!(al_truthy(xarStrContainsP(sw, ":p/ */q"))))) &&
+                                  al_bool((!(al_truthy(xarStrContainsP(kt, ":p/ */q")))))
+                                )
+                              )
+                            )
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const fGo = xarPathJoin(td, "t21b_reccmt.go");
+  const _wg = writeFile(fGo, goS);
+  const gfOk = (() => {
+    const [ok, _e] = xarValidateGo(fGo);
+    return ok;
+  })();
+  const _ug = xarSafeUnlink(fGo);
+  const cppOk = xarT21bRunCpp(td, cpp, "10");
+  const rsPre = "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n";
+  const rsOk = xarT18StRunRust(td, "t21b_reccmt", rsPre, rs, "fn main() { println!(\"{}\", run_bor()); }\n", "10");
+  return (al_truthy(txtOk) ? (al_truthy(gfOk) ? (al_truthy(cppOk) ? rsOk : null) : null) : null);
+}
+
 /** Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`. */
 // local
 /** @param {string} sw @param {string} kt @caps (!io !fs !exec) @returns {boolean} */
@@ -528,9 +602,14 @@ function xarStT18cBorrows(td) {
   const tcOk = xarT21bCheckToolchains(td, xarStMRs(sl, fl, "py", null), xarStMRs(sl, fl, "js", null), xarStMRs(sl, fl, "ts", null), xarStMRs(sl, fl, "rust", null), xarStMRs(sl, fl, "cpp", null), xarStMRs(sl, fl, "go", null), xarStMRs(sl, fl, "erl", null), xarStMRs(sl, fl, "swift", null), xarStMRs(sl, fl, "kotlin", null));
   const nestOk = xarT21bChkCppNested(td);
   const scmtOk = xarT21bChkSymCmt(td);
+  const rcmtOk = xarT21bChkRecCmt(td);
   const ok = (
     al_truthy(pOk)
-      ? (al_truthy(sOk) ? (al_truthy(tcOk) ? (al_truthy(nestOk) ? scmtOk : null) : null) : null)
+      ? (
+        al_truthy(sOk)
+          ? (al_truthy(tcOk) ? (al_truthy(nestOk) ? (al_truthy(scmtOk) ? rcmtOk : null) : null) : null)
+          : null
+      )
       : null
   );
   return xarStReport(
@@ -538,8 +617,8 @@ function xarStT18cBorrows(td) {
     ok,
     (
       al_truthy(ok)
-        ? "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt sanitize, and live toolchains OK"
-        : ("primary=" + al_str(pOk) + " secondary=" + al_str(sOk) + " toolchains=" + al_str(tcOk) + " cpp-nested=" + al_str(nestOk) + " sym-cmt=" + al_str(scmtOk))
+        ? "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt/rec-cmt sanitize, and live toolchains OK"
+        : ("primary=" + al_str(pOk) + " secondary=" + al_str(sOk) + " toolchains=" + al_str(tcOk) + " cpp-nested=" + al_str(nestOk) + " sym-cmt=" + al_str(scmtOk) + " rec-cmt=" + al_str(rcmtOk))
     )
   );
 }

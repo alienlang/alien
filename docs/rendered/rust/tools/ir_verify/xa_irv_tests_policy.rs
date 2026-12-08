@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5273,6 +5273,437 @@ fn xav_pol_neg_isr_cases() -> Vec<Val> {
     )
 }
 
+/// Positive regressions for the three sound IR-verifier refinements: (a) `and r, imm; je` zero-equality refinement,
+/// (b) aligned 8-byte `movsd` store overwriting a `'clob` spill slot, and (c) signed `cmp r, imm; jcc` proving `r != 7`
+/// clearing nil-only `nfx` (when `cd.ptr60` is clear).
+// local
+fn xav_pol_pos_fp3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "fp3-pos-and-ri-je-zero",
+            true,
+            xav_pol_dump("xfn_fp3p1", 2, vec![
+                vec![0, "xfn_fp3p1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-movsd-overwrite-clob",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3p2a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3p2a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 32],
+                        vec![9, "xfn_fp3p2b"],
+                        vec![3, 5, -16, 6],
+                        vec![96, 5, -16, 0],
+                        vec![95, 1, 5, -16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3p2b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3p2b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-cmp-lea-extra-arg",
+            true,
+            xav_pol_dump("xfn_fp3p3", 0, vec![
+                vec![0, "xfn_fp3p3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 8],
+                vec![5, "l", 9],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
+    ]
+}
+
+/// Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed.
+// local
+fn xav_pol_neg_fp3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "fp3-neg-and-ri-wrong-polarity",
+            true,
+            xav_pol_dump("xfn_fp3n1", 2, vec![
+                vec![0, "xfn_fp3n1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "e", 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-and-ri-copy-not-refined",
+            true,
+            xav_pol_dump("xfn_fp3n2", 2, vec![
+                vec![0, "xfn_fp3n2"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![4, 2, 8],
+                vec![31, 2, 1],
+                vec![1, 6, 2],
+                vec![31, 6, 7],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 2],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-and-ri-retaddr-adr",
+            true,
+            xav_pol_dump("xfn_fp3n3", 2, vec![
+                vec![0, "xfn_fp3n3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![2, 0, 5, 8],
+                vec![31, 0, -8],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 0],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-load",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n4a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n4a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 32],
+                        vec![9, "xfn_fp3n4b"],
+                        vec![3, 5, -16, 6],
+                        vec![95, 0, 5, -16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n4b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n4b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-unaligned",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n5a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n5a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 32],
+                        vec![9, "xfn_fp3n5b"],
+                        vec![3, 5, -24, 6],
+                        vec![96, 5, -20, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n5b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n5b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-reload-gpr-root",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n6a",
+                    2,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n6a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 2],
+                        vec![18, 3],
+                        vec![20, 7],
+                        vec![12, 4, 64],
+                        vec![9, "xfn_fp3n6b"],
+                        vec![3, 5, -40, 6],
+                        vec![96, 5, -40, 0],
+                        vec![2, 0, 5, -40],
+                        vec![3, 5, -24, 0],
+                        vec![9, "rt_b_cons"],
+                        vec![2, 3, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n6b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n6b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-k57-adr",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n7a",
+                    2,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n7a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 2],
+                        vec![18, 3],
+                        vec![20, 7],
+                        vec![12, 4, 64],
+                        vec![9, "xfn_fp3n7b"],
+                        vec![3, 5, -40, 6],
+                        vec![2, 1, 5, 8],
+                        vec![79, 0, 1],
+                        vec![96, 5, -40, 0],
+                        vec![2, 0, 5, -40],
+                        vec![35, 0, 3],
+                        vec![34, 0, 3],
+                        vec![3, 5, -24, 0],
+                        vec![9, "rt_b_cons"],
+                        vec![2, 3, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n7b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n7b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-nonnil-heap-ptr-cmp8",
+            true,
+            xav_pol_dump("xfn_fp3n8", 0, vec![
+                vec![0, "xfn_fp3n8"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![9, "rt_b_cons"],
+                vec![10, 0, 8],
+                vec![5, "l", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-sym-ptr-cmp8",
+            true,
+            xav_pol_dump("xfn_fp3n9", 0, vec![
+                vec![0, "xfn_fp3n9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![16, 0, "xsym_1"],
+                vec![10, 0, 8],
+                vec![5, "l", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-wrong-bound-cmp7",
+            true,
+            xav_pol_dump("xfn_fp3n10", 0, vec![
+                vec![0, "xfn_fp3n10"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 0, 7],
+                vec![10, 0, 7],
+                vec![5, "l", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-wrong-polarity-jge",
+            true,
+            xav_pol_dump("xfn_fp3n11", 0, vec![
+                vec![0, "xfn_fp3n11"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 0, 7],
+                vec![10, 0, 8],
+                vec![5, "ge", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ]
+    ]
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
@@ -5287,7 +5718,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                     xav_pol_pos_arity_cases(),
                     append(
                         xav_pol_pos_clo_cases(),
-                        append(xav_pol_pos_s1_cases(), append(xav_pol_pos_jtbl_copy_cases(), xav_pol_pos_isr_cases()))
+                        append(
+                            xav_pol_pos_s1_cases(),
+                            append(xav_pol_pos_jtbl_copy_cases(), append(xav_pol_pos_isr_cases(), xav_pol_pos_fp3_cases()))
+                        )
                     )
                 )
             )
@@ -5311,7 +5745,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                     xav_pol_neg_s1_frame_cases(),
                                     append(
                                         xav_pol_neg_s1_nhr_cases(),
-                                        append(xav_pol_neg_s1_ipra_cases(), append(xav_pol_neg_s1_r2_cases(), xav_pol_neg_isr_cases()))
+                                        append(
+                                            xav_pol_neg_s1_ipra_cases(),
+                                            append(xav_pol_neg_s1_r2_cases(), append(xav_pol_neg_isr_cases(), xav_pol_neg_fp3_cases()))
+                                        )
                                     )
                                 )
                             )

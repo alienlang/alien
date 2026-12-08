@@ -183,70 +183,59 @@ xar_cpp_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
                             al_cons("? ", xar_cge_flush(S, Seg, I, Acc))
                         );
                         false -> case (al_truthy(IsBlock) andalso
-                            (Cc =:= 42) andalso
                             (al_wrap((I + 1)) < N) andalso
-                            (al_at(S, al_wrap((I + 1))) =:= 47)) of
+                            al_truthy(begin
+                                D = al_at(S, al_wrap((I + 1))),
+                                (((Cc =:= 42) andalso (D =:= 47)) orelse ((Cc =:= 47) andalso (D =:= 42)))
+                            end)) of
                             true -> xar_cpp_sanitize_comment_loop(
                                 S,
-                                al_wrap((I + 2)),
+                                al_wrap((I + 1)),
                                 N,
-                                al_wrap((I + 2)),
+                                al_wrap((I + 1)),
                                 IsBlock,
-                                al_cons("* /", xar_cge_flush(S, Seg, I, Acc))
+                                al_cons(" ", xar_cge_flush(S, Seg, al_wrap((I + 1)), Acc))
                             );
-                            false -> case (al_truthy(IsBlock) andalso
-                                (Cc =:= 47) andalso
-                                (al_wrap((I + 1)) < N) andalso
-                                (al_at(S, al_wrap((I + 1))) =:= 42)) of
+                            false -> case ((Cc =:= 226) andalso
+                                (al_wrap((I + 2)) < N) andalso
+                                (al_at(S, al_wrap((I + 1))) =:= 128) andalso
+                                ((al_at(S, al_wrap((I + 2))) =:= 168) orelse (al_at(S, al_wrap((I + 2))) =:= 169))) of
                                 true -> xar_cpp_sanitize_comment_loop(
                                     S,
-                                    al_wrap((I + 2)),
+                                    al_wrap((I + 3)),
                                     N,
-                                    al_wrap((I + 2)),
+                                    al_wrap((I + 3)),
                                     IsBlock,
-                                    al_cons("/ *", xar_cge_flush(S, Seg, I, Acc))
+                                    al_cons(" ", xar_cge_flush(S, Seg, I, Acc))
                                 );
-                                false -> case ((Cc =:= 226) andalso
-                                    (al_wrap((I + 2)) < N) andalso
-                                    (al_at(S, al_wrap((I + 1))) =:= 128) andalso
-                                    ((al_at(S, al_wrap((I + 2))) =:= 168) orelse (al_at(S, al_wrap((I + 2))) =:= 169))) of
-                                    true -> xar_cpp_sanitize_comment_loop(
-                                        S,
-                                        al_wrap((I + 3)),
-                                        N,
-                                        al_wrap((I + 3)),
-                                        IsBlock,
-                                        al_cons(" ", xar_cge_flush(S, Seg, I, Acc))
-                                    );
-                                    false -> case (Cc >= 128) of
-                                        true -> Bk = xar_cpp_bidi_len(S, I, N),
-                                        case (Bk > 0) of
-                                            true ->
-                                                xar_cpp_sanitize_comment_loop(
-                                                    S,
-                                                    al_wrap((I + Bk)),
-                                                    N,
-                                                    al_wrap((I + Bk)),
-                                                    IsBlock,
-                                                    al_cons("?", xar_cge_flush(S, Seg, I, Acc))
-                                                );
-                                            false ->
-                                                K = xar_utf8_seq_len(S, I, N),
-                                                case (K > 0) of
-                                                    true -> xar_cpp_sanitize_comment_loop(S, al_wrap((I + K)), N, Seg, IsBlock, Acc);
-                                                    false ->
-                                                        xar_cpp_sanitize_comment_loop(
-                                                            S,
-                                                            al_wrap((I + 1)),
-                                                            N,
-                                                            al_wrap((I + 1)),
-                                                            IsBlock,
-                                                            al_cons("?", xar_cge_flush(S, Seg, I, Acc))
-                                                        )
-                                                end
-                                        end;
-                                        false -> xar_cpp_sanitize_comment_loop(S, al_wrap((I + 1)), N, Seg, IsBlock, Acc)
-                                    end
+                                false -> case (Cc >= 128) of
+                                    true -> Bk = xar_cpp_bidi_len(S, I, N),
+                                    case (Bk > 0) of
+                                        true ->
+                                            xar_cpp_sanitize_comment_loop(
+                                                S,
+                                                al_wrap((I + Bk)),
+                                                N,
+                                                al_wrap((I + Bk)),
+                                                IsBlock,
+                                                al_cons("?", xar_cge_flush(S, Seg, I, Acc))
+                                            );
+                                        false ->
+                                            K = xar_utf8_seq_len(S, I, N),
+                                            case (K > 0) of
+                                                true -> xar_cpp_sanitize_comment_loop(S, al_wrap((I + K)), N, Seg, IsBlock, Acc);
+                                                false ->
+                                                    xar_cpp_sanitize_comment_loop(
+                                                        S,
+                                                        al_wrap((I + 1)),
+                                                        N,
+                                                        al_wrap((I + 1)),
+                                                        IsBlock,
+                                                        al_cons("?", xar_cge_flush(S, Seg, I, Acc))
+                                                    )
+                                            end
+                                    end;
+                                    false -> xar_cpp_sanitize_comment_loop(S, al_wrap((I + 1)), N, Seg, IsBlock, Acc)
                                 end
                             end
                         end
