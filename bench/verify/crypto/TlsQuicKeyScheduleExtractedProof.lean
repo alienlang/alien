@@ -22,6 +22,7 @@ set_option linter.unusedSectionVars false
 
 namespace TlsQuicKeyScheduleExtractedProof
 
+open AlienPrelude
 open TlsQuicKeyScheduleExtracted
 
 variable [AValModel]

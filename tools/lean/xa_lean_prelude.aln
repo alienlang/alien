@@ -2463,6 +2463,22 @@
       "namespace " mod-name "\n\n"
       (xal-emit-prelude-body))))
 
+;; Emits the standalone shared AlienPrelude.lean module compiled once and imported by extracted bridges.
+(def xal-emit-prelude-standalone () -> str
+  (cat (xal-emit-prelude "AlienPrelude") "\nend AlienPrelude\n"))
+
+;; Emits a proof-gate-compliant header importing AlienPrelude without `export` (valid under run_verify.aln).
+(def xal-emit-prelude-open (mod-name) -> str
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+      "import AlienPrelude\n\n"
+      "namespace " mod-name "\n\n"
+      "set_option linter.unusedVariables false\n"
+      "set_option linter.unusedSectionVars false\n\n"
+      "open AlienPrelude\n"
+      "variable [AValModel]\n\n")))
+
 ;; Returns the space-separated export list of all AlienPrelude declarations re-exported into each self-test namespace.
 (def xal-emit-prelude-exports ()
   (bytes-concat

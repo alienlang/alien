@@ -7,6 +7,7 @@ import PrivacySafety
 
 namespace AlienPicPrivacyCert
 
+open AlienPrelude
 open PrivacyPolicyExtracted
 
 -- Policy: alienpic_photo (table_id=10, owner_field=creator_id, sha256=b3a079d7f12289d061e86a906064141acfa82e5c6997561997b42d2e47e84b12)

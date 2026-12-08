@@ -33,6 +33,7 @@ import MlKemProofs
 
 namespace MlKemNttExtractedProof
 
+open AlienPrelude
 open MlKemNttExtracted
 open MlKemProofs (Q fxWrap fxAdd fxSub fxMul fxShr fxShl fxAnd fxXor toU fromU fxMontRed montRed fxFqmul
   fxBarrettRed barrettRed fxCompressD fxDecompressD compressD decompressD distQ roundQDivPow

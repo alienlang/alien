@@ -616,7 +616,10 @@
              (wrapf-ord (xal-topo-sort wrapf cg))
              (cg-noself (xal-build-noself-cg-loop mutf cg (map)))
              (mutf-ord (xal-topo-sort mutf cg-noself))
-             (s-pre (if use-pre (xal-emit-prelude-import mod-name) (xal-emit-prelude mod-name)))
+             (s-pre (cond
+                      ((eq use-pre 'open) (xal-emit-prelude-open mod-name))
+                      (use-pre (xal-emit-prelude-import mod-name))
+                      (t (xal-emit-prelude mod-name))))
              (s-types (xal-emit-type-decls-loop tdecls-ord (xal-tenv-smap tenv) (xal-tenv-dmap tenv) nil))
              (nonf-res (xal-emit-nonfuel-defuns-loop nonf-ord nf (map) tenv cg nil)))
         (if (null (at nonf-res 0))

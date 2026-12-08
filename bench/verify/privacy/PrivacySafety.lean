@@ -23,6 +23,7 @@ import PrivacyPolicyExtracted
 
 namespace PrivacySafety
 
+open AlienPrelude
 open PrivacyPolicyExtracted
 
 /-- Signed 61-bit fixnum range (`[-2^60, 2^60 - 1]`), matching Alien's `aIsFix` / `aIn61`. -/
