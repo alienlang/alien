@@ -5,7 +5,10 @@
 ;;; callback; a token endpoint 302 never followed (502); an unverified or non-authoritative email never linking; an
 ;;; anonymous email link and an anonymous account creation, each with exactly one rotation; an explicit link under a
 ;;; step-up marker; JWKS single flight under concurrent lookups and recovery after the fetcher is killed; an unknown
-;;; intent (stepup) refused at start; a link at factor-count 0 keeping enroll-only.
+;;; intent (stepup) refused at start; a link at factor-count 0 keeping enroll-only; red-team regressions: a callback
+;;; on a logged-out anonymous sid never reaching the token endpoint, the account hooks or Barrier B and GET
+;;; /auth/session recovering that cookie; AppCreateAccount receiving only verified authoritative emails; a 200 non-JWKS
+;;; body never cached as the JWKS document.
 ;;; Run with:
 ;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_oidc_acr_test.aln --run main
 ;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_oidc_acr_test.aln --run main
@@ -93,17 +96,26 @@
   (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":"
        (json/quote-str (b64 (must "idp pub" (crypto/ed25519-public-key (idp-seed))))) "}]}"))
 
-;; Counter protocol for JWKS fetches.
-(data IdpLog (JwksHit (path str)) (JwksCount (path str) (reply (pid Cnt))))
+;; Counter protocol for IdP hits per path and the emails AppCreateAccount received.
+(data IdpLog (JwksHit (path str)) (JwksCount (path str) (reply (pid Cnt))) (CreateSeen (email str)) (CreateLog (reply (pid Seen))))
 
 ;; Counter reply.
 (data Cnt (CntIs (n i64)))
 
-;; Count of JWKS hits per path.
-(def- counter-loop ((m (map str i64))) -> bool !actors
+;; Created-account log reply (newest first).
+(data Seen (SeenIs (emails (list str))))
+
+;; Count of IdP hits per path and the AppCreateAccount emails.
+(def- counter-loop ((m (map str i64)) (seen (list str))) -> bool !actors
   (recv-match
-    ((JwksHit p) (counter-loop (put m p (fx+ 1 (get-or m p 0)))))
-    ((JwksCount p r) (progn (send r (CntIs (get-or m p 0))) (counter-loop m)))))
+    ((JwksHit p) (counter-loop (put m p (fx+ 1 (get-or m p 0))) seen))
+    ((JwksCount p r) (progn (send r (CntIs (get-or m p 0))) (counter-loop m seen)))
+    ((CreateSeen em) (counter-loop m (cons em seen)))
+    ((CreateLog r) (progn (send r (SeenIs seen)) (counter-loop m seen)))))
+
+;; The emails AppCreateAccount received so far (newest first).
+(def- created ((c (pid IdpLog))) -> (list str) !actors
+  (let (((me (pid Seen)) (self))) (send c (CreateLog me)) (recv-match ((SeenIs xs) xs) ((:after 2000) (list "timeout")))))
 
 ;; JWKS hits for path so far.
 (def- jwks-hits ((c (pid IdpLog)) (p str)) -> i64 !actors
@@ -147,10 +159,11 @@
 (def- idp ((c (pid IdpLog)) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp !actors
   (let ((p (wt/webreq-path req)) (now (wt/reqenv-now-unix env)))
     (cond
-      ((equal p "/token") (token-resp req now))
+      ((equal p "/token") (progn (send c (JwksHit p)) (token-resp req now)))
       ((equal p "/token302") (wt/resp-with-header (wt/resp-text 302 "") "Location" (cat "http://" (wt/webreq-authority req) "/token")))
       ((equal p "/jwks") (progn (send c (JwksHit p)) (wt/resp-json 200 (jwks-json))))
       ((equal p "/jwks2") (progn (send c (JwksHit p)) (recv-match ((:after 300) t)) (wt/resp-json 200 (jwks-json))))
+      ((equal p "/jwks-html") (progn (send c (JwksHit p)) (wt/resp-text 200 "<html><body>502 Bad Gateway</body></html>")))
       ((equal p "/jwks-slow") (progn (send c (JwksHit p)) (recv-match ((:after 8000) t)) (wt/resp-json 200 (jwks-json))))
       (t (wt/resp-text 404 "not found")))))
 
@@ -164,11 +177,12 @@
 ;; Pure email-authority hook: authoritative for every address of tenant t1.
 (def- authority ((tenant str) (_iss str) (_email str)) -> bool (equal tenant "t1"))
 
-;; One provider id with its token and JWKS paths and pinned algorithms.
-(def- provider ((base str) (origin str) (id str) (token str) (jwks str) (algs (list str))) -> ao/OidcProvider
+;; One provider id with its token and JWKS paths and pinned algorithms (email authority per authority, or none).
+(def- provider ((base str) (origin str) (id str) (token str) (jwks str) (algs (list str)) (auth-p bool)) -> ao/OidcProvider
   (let ((d (must (cat "discovery " id) (oidc/oidc-parse-discovery-cfg (discovery base token jwks) (oidc/make-oidcprovidercfg base t))))
         (c (must "client" (oidc/oidc-client-cfg-build "aw8-client" (cat origin "/auth/oidc/" id "/callback") (list "openid" "email")))))
-    (ao/make-oidcprovider id d c (ao/ClientSecretBasic "aw8-secret") algs authority)))
+    (if auth-p (ao/make-oidcprovider id d c (ao/ClientSecretBasic "aw8-secret") algs authority)
+      (ao/make-oidcprovider id d c (ao/ClientSecretBasic "aw8-secret") algs nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. App fixture
@@ -180,13 +194,14 @@
 ;; A browser: cookie jar and the CSRF token.
 (struct Br (c http/MvcHttpClient) (csrf str))
 
-;; App account actor: owner@example.com belongs to uid 40; create-account allocates 50, 51, ...
-(def- accounts-loop ((next i64)) -> bool (!actors !try)
+;; App account actor: owner@example.com belongs to uid 40; create-account logs its email and allocates 50, 51, ...
+(def- accounts-loop ((c (pid IdpLog)) (next i64)) -> bool (!actors !try)
   (recv-match
     ((as/AppEmailOwner ref _ email _ reply)
-     (progn (xa-try (lambda () (send reply (as/HookUid ref (if (equal email "owner@example.com") 40 nil))))) (accounts-loop next)))
-    ((as/AppCreateAccount ref _ _ _ _ reply)
-     (progn (xa-try (lambda () (send reply (as/HookUid ref next)))) (accounts-loop (fx+ next 1))))))
+     (progn (xa-try (lambda () (send reply (as/HookUid ref (if (equal email "owner@example.com") 40 nil))))) (accounts-loop c next)))
+    ((as/AppCreateAccount ref _ _ email _ reply)
+     (progn (xa-try (lambda () (send c (CreateSeen email)))) (xa-try (lambda () (send reply (as/HookUid ref next))))
+            (accounts-loop c (fx+ next 1))))))
 
 ;; Hook actor acknowledging every revocation.
 (def- hook-loop () -> bool (!actors !try)
@@ -200,14 +215,16 @@
   (let* ((cfg (http/test-app-cfg (list (AuthTables-migration 1)) (AuthTables-table-metas) nil))
          (rts (must "routes" (res/result-map-err (app-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
          (h (must "boot" (app/mvc-boot-local cfg rts (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (ctrl/render-status 503 "booting")))))
-         ((counter (pid IdpLog)) (spawn (lambda () (counter-loop (map))) nil))
+         ((counter (pid IdpLog)) (spawn (lambda () (counter-loop (map) nil)) nil))
          (ws (must "idp" (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (idp counter req env)))))
          (port (srv/web-server-port ws)) (base (cat "http://127.0.0.1:" (str port))) (origin (app/mvc-app-origin h))
-         ((accts (pid as/AuthAppMsg)) (spawn (lambda () (accounts-loop 50)) nil))
+         ((accts (pid as/AuthAppMsg)) (spawn (lambda () (accounts-loop counter 50)) nil))
          ((hook (pid as/AuthRevokeMsg)) (spawn (lambda () (hook-loop)) nil))
-         (ps (list (provider base origin "idp" "/token" "/jwks" (list "EdDSA")) (provider base origin "idp302" "/token302" "/jwks" (list "EdDSA"))
-                   (provider base origin "idprs" "/token" "/jwks" (list "RS256")) (provider base origin "idp2" "/token" "/jwks2" (list "EdDSA"))
-                   (provider base origin "idpslow" "/token" "/jwks-slow" (list "EdDSA"))))
+         (ps (list (provider base origin "idp" "/token" "/jwks" (list "EdDSA") t) (provider base origin "idp302" "/token302" "/jwks" (list "EdDSA") t)
+                   (provider base origin "idprs" "/token" "/jwks" (list "RS256") t) (provider base origin "idp2" "/token" "/jwks2" (list "EdDSA") t)
+                   (provider base origin "idpslow" "/token" "/jwks-slow" (list "EdDSA") t)
+                   (provider base origin "idpna" "/token" "/jwks" (list "EdDSA") nil)
+                   (provider base origin "idphtml" "/token" "/jwks-html" (list "EdDSA") t)))
          (http0 (cc/client-cfg-default))
          (http1 (cc/make-clientcfg 0 0 200 1000 10000 16384 65536 1048576 (list port) t nil (cc/clientcfg-sensitive-headers http0) 5 30000 1 8 64
                   16777216 64 16 4 30000))
@@ -402,6 +419,69 @@
 (def- authsvc-jwks-or-fail ((s af/AuthSvc)) -> (pid as/JwksMsg)
   (let ((j (af/authsvc-jwks s))) (if (null j) (error "FAIL: no JWKS cache") j)))
 
+;; ---------------------------------------------------------------------------
+;; 4. Red-team regressions
+;; ---------------------------------------------------------------------------
+
+;; B-H1: a callback carrying a logged-out anonymous sid is refused before any side effect. The framework checks the
+;; anonymous sid's revocation on GET too and replaces the session, which holds no flow (400), so the token endpoint,
+;; AppCreateAccount and Barrier B on the email owner (uid 40) are never reached; GET /auth/session on that cookie
+;; recovers a fresh session whose CSRF token starts a new flow.
+(def- test-revoked-anon ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e)))
+         (f (start e (browser e) "idp" "login"))
+         (lo (post e (flow-b f) "/auth/logout" "{}"))
+         (tok0 (jwks-hits (env-counter e) "/token")) (cr0 (len (created (env-counter e))))
+         (ep0 (must "epoch 40" (mdl/repo-get repo (mig/MVC-TBL-USER-EPOCHS) 40)))
+         (cb (callback e f "idp" "sub-revoked" "owner@example.com" t "aw8-client" nil nil nil))
+         (tok1 (jwks-hits (env-counter e) "/token")) (cr1 (len (created (env-counter e))))
+         (ep1 (must "epoch 40 after" (mdl/repo-get repo (mig/MVC-TBL-USER-EPOCHS) 40)))
+         (g (call e (br-c (flow-b f)) "GET" "/auth/session" nil ""))
+         (b2 (make-br (http/httpreply-client g) (jget (http/httpreply-body g) "csrf")))
+         (f2 (start e b2 "idp" "login")))
+    (chk "start before the logout" (fx= (flow-status f) 303))
+    (chk (cat "anonymous logout: " (http/httpreply-body (cdr lo))) (fx= (st lo) 200))
+    (chk (cat "a callback on the revoked sid finds no flow (400): " (http/httpreply-body (cdr cb))) (fx= (st cb) 400))
+    (chk "the revoked callback is replaced by a fresh cookie" (not (null (http/http-header (cdr cb) "set-cookie"))))
+    (chk (cat "no token exchange for a revoked sid: " (str tok0) " -> " (str tok1)) (and (fx> tok0 0) (fx= tok1 tok0)))
+    (chk "no AppCreateAccount for a revoked sid" (fx= cr1 cr0))
+    (chk "no epoch bump of the email owner" (and (not (null ep0)) (not (null ep1)) (equal (mf/dv-int ep0 1) (mf/dv-int ep1 1))))
+    (chk (cat "GET /auth/session recovers a revoked cookie: " (http/httpreply-body g))
+      (and (fx= (http/httpreply-status g) 200) (not (null (http/http-header g "set-cookie"))) (fx= (len (br-csrf b2)) 86)))
+    (chk (cat "the recovered session starts a new flow: " (str (flow-status f2))) (fx= (flow-status f2) 303))))
+
+;; B-H2: AppCreateAccount sees only a verified email of an authoritative issuer; an unverified claim or a
+;; non-authoritative issuer creates the account with "".
+(def- test-create-email ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((f1 (start e (browser e) "idp" "login"))
+         (unv (callback e f1 "idp" "sub-unv-5" "unverified@example.com" nil "aw8-client" nil nil nil))
+         (s1 (created (env-counter e)))
+         (f2 (start e (browser e) "idpna" "login"))
+         (na (callback e f2 "idpna" "sub-na-5" "nonauth@example.com" t "aw8-client" nil nil nil))
+         (s2 (created (env-counter e)))
+         (f3 (start e (browser e) "idp" "login"))
+         (ver (callback e f3 "idp" "sub-ver-5" "fresh@example.com" t "aw8-client" nil nil nil))
+         (s3 (created (env-counter e))))
+    (chk (cat "unverified email: account created: " (http/httpreply-body (cdr unv))) (fx= (st unv) 303))
+    (chk (cat "an unverified email reaches AppCreateAccount as \"\": " (str s1)) (and (not (null s1)) (equal (car s1) "")))
+    (chk (cat "non-authoritative issuer: account created: " (http/httpreply-body (cdr na))) (fx= (st na) 303))
+    (chk (cat "a non-authoritative email reaches AppCreateAccount as \"\": " (str s2)) (and (not (null s2)) (equal (car s2) "")))
+    (chk (cat "verified authoritative email: account created: " (http/httpreply-body (cdr ver))) (fx= (st ver) 303))
+    (chk (cat "a verified authoritative email reaches AppCreateAccount: " (str s3)) (and (not (null s3)) (equal (car s3) "fresh@example.com")))))
+
+;; B-M4: a 200 body that is not a JWKS is never cached as the document (the old cache answered it to kid-less
+;; lookups for an hour) and the slot stays throttled without a document.
+(def- test-jwks-invalid ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((j (authsvc-jwks-or-fail (env-svc e)))
+         (d1 (as/jwks-get j "idphtml" nil 3000))
+         (_w (recv-match ((:after 300) t)))
+         (d2 (as/jwks-get j "idphtml" nil 3000))
+         (hits (jwks-hits (env-counter e) "/jwks-html")))
+    (chk "the error page was fetched" (fx>= hits 1))
+    (chk "a 200 non-JWKS body is not a document" (null d1))
+    (chk "a 200 non-JWKS body is never cached" (null d2))
+    (chk "the good JWKS is still served for its provider" (not (null (as/jwks-get j "idp" "k1" 3000))))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (let ((e (boot)))
@@ -410,6 +490,9 @@
     (test-email e)
     (test-link e)
     (test-jwks e)
+    (test-revoked-anon e)
+    (test-create-email e)
+    (test-jwks-invalid e)
     (af/auth-flows-stop (env-svc e) 2000)
     (srv/web-server-stop (env-idp e))
     (chk "app stops" (app/mvc-drain-stop (env-h e) 3000))
