@@ -1144,6 +1144,19 @@
     (xae-check-eval "sp234-future-memo"
       "(let ((f (future (vec 1 2)))) (eq (force f) (force f)))"
       t)
+    ;; A typed callee of pmap-vec / pfold in a typed definition's tail checks its own `-> T` per element (AOT parity),
+    ;; instead of joining the definition's pending return check on the whole result.
+    (xae-check-eval "typed-tail-pmapvec-pfold-own-ret"
+      "(def f1 ((xs (vec i64))) -> (vec i64) (pmap-vec (lambda ((x i64)) -> i64 (* x 2)) xs))
+       (def f2 ((xs (vec i64))) -> (vec i64) (let ((g (lambda ((x i64)) -> i64 (+ x 1)))) (pmap-vec g xs)))
+       (def f3 ((xs (vec i64))) -> list (pfold (lambda ((x i64)) -> i64 (* x 2)) (lambda (a b) (cons b a)) nil xs))
+       (def f4 ((xs (list i64))) -> str
+         (pfold (lambda ((x i64)) -> i64 x) (lambda ((a any) (b i64)) -> str (cat (str a) (str b))) \"\" xs))
+       (list (f1 #(1 2 3)) (f2 #(1 2)) (f3 #(1 2 3)) (f4 '(1 2)))"
+      (list (vec 2 4 6) (vec 2 3) (list 6 4 2) "12"))
+    (xae-check-error-msg "typed-tail-pmapvec-elem-ret-guard"
+      "(def f ((xs vec)) -> (vec i64) (pmap-vec (lambda ((x any)) -> i64 x) xs)) (f (vec 1 \"a\"))"
+      "Type error: expected i64, got string")
     (xae-check-error "sp234-future-send-reject"
       "(send (self) (future 42))")
     (xae-check-eval "sp234-future-spawn-capture"

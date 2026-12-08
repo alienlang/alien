@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A dyn nominal's trait name is recovered whole whatever bytes it holds: the compiler cut trait `|a\|(b|` at its
+;; `|(` (as if a binding list followed) and named `(dyn a)` in this diagnostic, where alien-eval names `(dyn a|(b)`.
+(trait (|a\|(b| x) (gm ((v x)) -> i64))
+(impl (|a\|(b| i64) (def gm ((v i64)) -> i64 v))
+(def classify ((x (or (dyn |a\|(b|) i64))) -> i64
+  (match x
+    ((: d (dyn |a\|(b|)) (gm d))
+    ((: n i64) n)))
+(def main () -> i64 (classify 2))
