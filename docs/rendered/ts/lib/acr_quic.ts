@@ -885,6 +885,7 @@ export namespace acr_quic {
     readonly rd: Pid<QMsg> | null;
     readonly ku: qtx.Qkeyup;
     readonly kuPrevExp: bigint;
+    readonly kuNextRx: QKeys;
     readonly gso: qtx.Qgso;
     readonly appGoaway: bigint;
   }
@@ -989,6 +990,7 @@ export namespace acr_quic {
       rd,
       qtx.kuEmpty(),
       -1n,
+      noKeys(),
       qtx.makeQgso(true, null, 0n, 0n),
       -1n
     );
@@ -1210,10 +1212,16 @@ export namespace acr_quic {
       const c4 = ((al_len(qtx.hsstepresC1(r)) > 0n) ? queueCrypto(c3, 1n, qtx.hsstepresC1(r)) : c3);
       const c5 = (
         (al_len(qtx.hsstepresApTx(r)) > 0n)
-          ? qconnWithKu(
-            installKeys(c4, 2n, quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)), quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r))),
-            qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r))
-          )
+          ? (() => {
+            const nxt = qtx.kuPrecomputeNextRx(cipher, qtx.hsstepresApRx(r));
+            return qconnWithKuNextRx(
+              qconnWithKu(
+                installKeys(c4, 2n, quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)), quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r))),
+                qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r))
+              ),
+              makeQkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
+            );
+          })()
           : c4
       );
       const c6 = ((al_truthy(qtx.hsstepresEst(r)) && (!al_truthy(qconnClient(c5)))) ? srvFinishEst(c5) : c5);
@@ -1955,7 +1963,11 @@ export namespace acr_quic {
     } else {
       const nrx = makeQkeys(qtx.kuopenresRxKey(res), qtx.kuopenresRxIv(res), qkeysHp(rx));
       const exp = al_wrap((now + al_wrap((3n * qtx.ptoDeadlineVal(0n, true, qconnCc(c), 2n)))));
-      const c1 = qconnWithKuPrevExp(qconnWithKu(cset(c, 2n, qspaceWithRx(sp, nrx)), ku2), exp);
+      const nxt = qtx.kuPrecomputeNextRx(qhsCipher(qconnHs(c)), qtx.qkeyupRxSec(ku2));
+      const c1 = qconnWithKuNextRx(
+        qconnWithKuPrevExp(qconnWithKu(cset(c, 2n, qspaceWithRx(sp, nrx)), ku2), exp),
+        makeQkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
+      );
       if (al_truthy(qtx.kuopenresRotateTx(res))) {
         return rotateTxKeys(c1);
       } else {
@@ -1984,7 +1996,8 @@ export namespace acr_quic {
     const c = expirePrevKu(c0, now);
     const sp = qconnSp2(c);
     const rx = qspaceRx(sp);
-    const res = qtx.kuUnprotect1rtt(
+    const nrxC = qconnKuNextRx(c);
+    const res = qtx.kuUnprotect1rttCached(
       qconnKu(c),
       qhsCipher(qconnHs(c)),
       pkt,
@@ -1993,7 +2006,10 @@ export namespace acr_quic {
       qkeysKey(rx),
       qkeysIv(rx),
       qkeysHp(rx),
-      qspaceLargestRx(sp)
+      qspaceLargestRx(sp),
+      qkeysHp(nrxC),
+      qkeysKey(nrxC),
+      qkeysIv(nrxC)
     );
     const st = qtx.kuopenresStatus(res);
     const ku2 = qtx.kuopenresKu(res);
@@ -2152,7 +2168,8 @@ export namespace acr_quic {
         const cEx = expirePrevKu(c, now);
         const sp2 = qconnSp2(cEx);
         const rx = qspaceRx(sp2);
-        const res = qtx.kuUnprotect1rtt(
+        const nrxC = qconnKuNextRx(cEx);
+        const res = qtx.kuUnprotect1rttCached(
           qconnKu(cEx),
           qhsCipher(qconnHs(cEx)),
           d,
@@ -2161,7 +2178,10 @@ export namespace acr_quic {
           qkeysKey(rx),
           qkeysIv(rx),
           qkeysHp(rx),
-          qspaceLargestRx(sp2)
+          qspaceLargestRx(sp2),
+          qkeysHp(nrxC),
+          qkeysKey(nrxC),
+          qkeysIv(nrxC)
         );
         const st = qtx.kuopenresStatus(res);
         const ku2 = qtx.kuopenresKu(res);
