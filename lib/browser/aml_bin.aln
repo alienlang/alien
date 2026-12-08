@@ -141,11 +141,11 @@
         ((fx< na n) 2)
         (t 0))))
 
-  ;; Decode STRS v2: uvarint(count) + [uvarint(len), raw UTF-8]* (strictly sorted, unique, valid UTF-8).
+  ;; Decode STRS v2: uvarint(count) + [uvarint(len), raw UTF-8]* (strictly sorted, unique, valid UTF-8, bounded by max_string_bytes).
   ;; `clean` means the whole entry region [pos..end) was pre-scanned free of NUL and high-bit bytes, so every
   ;; entry is plain ASCII with a 1-byte length and the per-entry ASCII/NUL scan (always code 0 then) is skipped.
   (def- decode-strs-v2-loop ((buf str) (pos i64) (end i64) (rem i64) (prev str) (has-prev bool)
-                             (clean bool) (acc (list str))) -> (res/Result (vec str) str)
+                             (clean bool) (cum-bytes i64) (max-bytes i64) (acc (list str))) -> (res/Result (vec str) str)
     (cond
       ((fx= rem 0)
        (if (not (fx= pos end))
@@ -153,8 +153,8 @@
          (res/Ok (apply vec (reverse acc)))))
       ((and (fx< pos end) (fx< (byte buf pos) 128))
        (let* ((sl (byte buf pos)) (p1 (fx+ pos 1)) (p2 (fx+ p1 sl)))
-         (if (fx> p2 end)
-           (res/Err "ERR_BINARY: STRS v2 entry truncated or > 64 KiB")
+         (if (or (fx> p2 end) (fx> sl (fx- max-bytes cum-bytes)))
+           (res/Err "ERR_LIMIT: STRS v2 entry truncated or exceeds max_string_bytes")
            (let* ((s (sub buf p1 p2))
                   (sc (if clean 0 (ascii-scan-code s 0 sl))))
              (cond
@@ -163,14 +163,14 @@
                ((and (fx= sc 2) (str-has-nul? s 0 sl)) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
                ((and has-prev (not (bytes-lt? prev s)))
                 (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
-               (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t clean (cons s acc))))))))
+               (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t clean (fx+ cum-bytes sl) max-bytes (cons s acc))))))))
       (t
        (match (read-uvarint buf pos end)
          ((res/Err e) (res/Err e))
          ((res/Ok lp)
           (let* ((sl (car lp)) (p1 (cdr lp)) (p2 (fx+ p1 sl)))
-            (if (or (fx> sl 65536) (fx> p2 end))
-              (res/Err "ERR_BINARY: STRS v2 entry truncated or > 64 KiB")
+            (if (or (fx> sl 65536) (fx> p2 end) (fx> sl (fx- max-bytes cum-bytes)))
+              (res/Err "ERR_LIMIT: STRS v2 entry truncated, > 64 KiB, or exceeds max_string_bytes")
               (let* ((s (sub buf p1 p2))
                      (sc (ascii-scan-code s 0 sl)))
                 (cond
@@ -179,7 +179,7 @@
                   ((and (fx= sc 2) (str-has-nul? s 0 sl)) (res/Err "ERR_BINARY: NUL byte in STRS v2"))
                   ((and has-prev (not (bytes-lt? prev s)))
                    (res/Err "ERR_BINARY: STRS v2 not strictly sorted and unique"))
-                  (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t clean (cons s acc))))))))))))
+                  (t (decode-strs-v2-loop buf p2 end (fx- rem 1) s t clean (fx+ cum-bytes sl) max-bytes (cons s acc))))))))))))
 
   (def- decode-strs-v2-sec ((buf str) (off i64) (slen i64) (lims lim/BrowserLimits)) -> (res/Result (vec str) str)
     (let ((end (fx+ off slen)))
@@ -187,11 +187,11 @@
         ((res/Err e) (res/Err e))
         ((res/Ok cp)
          (let ((cnt (car cp)) (p1 (cdr cp)))
-           (if (fx> cnt (lim/browserlimits-max-nodes lims))
-             (res/Err "ERR_LIMIT: STRS v2 count exceeds max_nodes")
+           (if (fx> cnt (lim/browserlimits-max-strings lims))
+             (res/Err "ERR_LIMIT: STRS v2 count exceeds max_strings")
              (decode-strs-v2-loop buf p1 end cnt "" nil
                                   (and (fx>= (bytes-find-non-ascii buf p1) end) (fx< (bytes-find-byte-in buf p1 end 0) 0))
-                                  nil)))))))
+                                  0 (lim/browserlimits-max-string-bytes lims) nil)))))))
 
   ;; Invariant NODE v2 decode context (buffer, section end, limits, table counts, string pool) passed as one arg.
   (struct V2Ctx (buf str) (end i64) (max-d i64) (nc-max i64) (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64)
@@ -220,7 +220,7 @@
     (has-media bool)
     (pos i64))
 
-  ;; Decode inline NODE v2 properties: [uvarint(kid), uvarint(vk), uvarint(va)]* with strict ascending key_id.
+  ;; Decode inline NODE v2 properties: [uvarint(kid), uvarint(vk), uvarint(va)]* with strict ascending key_id and schema val_kind.
   (def- decode-props-v2 ((buf str) (pos i64) (end i64) (rem i64) (prev-k i64) (strs (vec str))
                          (has-m bool) (acc (list ast/AmlProp))) -> (res/Result V2PropsRes str)
     (if (fx= rem 0)
@@ -229,14 +229,15 @@
         ((res/Err e) (res/Err e))
         ((res/Ok kp)
          (let ((kid (car kp)))
-           (if (or (fx> kid 14) (fx<= kid prev-k))
+           (if (or (fx> kid 13) (fx<= kid prev-k))
              (res/Err "ERR_BINARY: invalid or non-canonical PROPS v2 key_id")
              (match (read-uvarint buf (cdr kp) end)
                ((res/Err e) (res/Err e))
                ((res/Ok vkp)
                 (let ((vk (car vkp)))
-                  (if (fx> vk 4)
-                    (res/Err "ERR_BINARY: invalid PROPS v2 val_kind")
+                  ;; ast/prop-key-expected-val-kind as 2-bit table: STR-ID 0, 9..12; BOOL 4; else I64-Q4.
+                  (if (not (fx= vk (fxand (fxshr 22282753 (fxshl kid 1)) 3)))
+                    (res/Err "ERR_BINARY: invalid PROPS v2 val_kind for key_id")
                     (match (read-uvarint buf (cdr vkp) end)
                       ((res/Err e) (res/Err e))
                       ((res/Ok vap)
@@ -358,10 +359,9 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok strp)
                      (let ((str-id (car strp)) (p2 (cdr strp)))
-                       (if (and (not (fx= str-id (ast/SENTINEL-STR-NONE))) (fx>= str-id (len (v2ctx-strs cx))))
-                         (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds")
-                         (let ((txt (if (fx= str-id (ast/SENTINEL-STR-NONE)) "" (at (v2ctx-strs cx) str-id))))
-                           (finish-node-v2-simple cx p2 k has-kids sid txt depth cnt umask umap (or hs (kind-needs-audit? k)))))))))))))
+                       (if (fx>= str-id (len (v2ctx-strs cx)))
+                         (res/Err "ERR_BINARY: mandatory NODE v2 str_id missing or out of STRS bounds")
+                         (finish-node-v2-simple cx p2 k has-kids sid (at (v2ctx-strs cx) str-id) depth cnt umask umap (or hs (kind-needs-audit? k))))))))))))
         (decode-node-v2-general cx (fx- pos 1) depth cnt umask umap hs))))
 
   (def- finish-node-v2-simple ((cx V2Ctx) (p2 i64) (k i64) (has-kids bool) (sid i64) (txt str) (depth i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs1 bool)) -> (res/Result V2NodeRes str)
@@ -489,6 +489,8 @@
                             (res/Err "ERR_BINARY: action_id disallowed on non-interactive NODE v2 kind"))
                            ((and (not (fx= aid (ast/SENTINEL-ACTION-NONE))) (fx>= aid (v2ctx-h-cnt cx)))
                             (res/Err "ERR_BINARY: NODE v2 action_id out of handler_table bounds"))
+                           ((and mand-str? (fx= str-id (ast/SENTINEL-STR-NONE)))
+                            (res/Err "ERR_BINARY: mandatory NODE v2 str_id missing for kind"))
                            ((and (not (fx= str-id (ast/SENTINEL-STR-NONE))) (fx>= str-id (len (v2ctx-strs cx))))
                             (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds"))
                            ((and (fx= k (ast/NK-EMBED)) (or (fx>= aa (v2ctx-ep-cnt cx)) (not (fx= ab 0))))
