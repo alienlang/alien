@@ -182658,7 +182658,20 @@ NG U2 ^ !NG0 xA8w
           (xa-air-ok
             (list ir-list
                   new-cmod
-                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
+                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                        ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
+                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)))))))))
+
+;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+(def xa-be-x64-final-ir-err (fname ir meta)
+  (let* ((ca (xa-nth-safe 4 meta))
+         (chk (if (pairp ca)
+                (xa-be-x64-check-ir-full ir (nth 0 ca) (nth 1 ca) (nth 2 ca) (nth 3 ca))
+                (cons nil (list "no post-emission frame facts")))))
+    (if (car chk)
+      nil
+      (cat "Post-peephole IR check failed in " (cat fname (cat ": " (xa-be-x64-join-errs (cdr chk))))))))
 
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
 (def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
@@ -182699,7 +182712,8 @@ NG U2 ^ !NG0 xA8w
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
 
 ;; Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+;; caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 (def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
@@ -182709,9 +182723,14 @@ NG U2 ^ !NG0 xA8w
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
-               (cmod1 (nth 1 payload)))
-          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
-            nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc)))))))
+               (cmod1 (nth 1 payload))
+               (e (if check-p
+                    (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) (xa-peephole-for-mod fn-ir cmod1) (nth 2 payload))
+                    nil)))
+          (if e
+            (xa-air-err e)
+            (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
+              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
 
 ;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 ;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
@@ -317182,14 +317201,19 @@ NG U2 ^ !NG0 xA8w
       (let ((h2 (xa-sb-get "main" fn-lbl-map)))
         (if (not (null h2)) (car (cdr h2)) nil)))))
 
-;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+;; builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 (def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx acc)
   (if (null funcs) (cons cmod (reverse acc))
     (let ((res (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt td nogc nhr-ctx)))
       (if (xa-air-err-p res) (error (cdr res))
-        (let ((pl (cdr res)))
-          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td check-p nogc nhr-ctx
-            (cons (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)) acc)))))))
+        (let* ((pl (cdr res))
+               (ir (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)))
+               (e (if check-p (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) ir (nth 2 pl)) nil)))
+          (if e
+            (error e)
+            (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td check-p nogc nhr-ctx
+              (cons ir acc))))))))
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
   (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
