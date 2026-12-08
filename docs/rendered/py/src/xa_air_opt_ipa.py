@@ -773,11 +773,12 @@ def xa_air_ipa_get_lam_tgt(lname, lfn, nc: int, caller_attrs, st):
                 return cons(enm, st2)
 
 # Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-# Returns `(spec-name . st2)` or nil.
+# Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+# integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 def xa_air_ipa_get_hof_spec(hof, idx: int, lname, lfn, nc: int, an, caller_attrs, st):
     hname = xa_air_fn_name(hof)
     hcache = nth(2, st)
-    hkey = (hname + ("x01" + (str(idx) + ("x01" + (lname + ("x01" + str(nc)))))))
+    hkey = (str(idx) + (":" + (str(nc) + (":" + (str(al_len(hname)) + (":" + (hname + lname)))))))
     hit = hcache.get(hkey)
     if (not (hit is None)):
         return cons(hit, st)
