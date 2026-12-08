@@ -24,7 +24,8 @@
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str)
-  (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"))
+  (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
+        "f32_exact_test.aln"))
 
 ;; Declare CLI options for the audio_rt test runner.
 (def- art-options ()
