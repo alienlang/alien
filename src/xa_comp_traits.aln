@@ -1250,7 +1250,7 @@
   (if (null recs)
     ctx
     (let* ((m (nth 0 (car recs)))
-           (owner (cat tlow (cat "|" (cat tyident (cat "|" m)))))
+           (owner (xa-tr-k3 tlow tyident m))
            (mangled (xa-tr-impl-name-c tlow tycomp m))
            (ctx1 (xa-tr-chk-impl-name-uniq mangled owner ctx)))
       (xa-tr-reg-impl-methods (cdr recs) tlow tyident tycomp
@@ -1288,7 +1288,7 @@
                  (error (cat "Impl error: invalid target type " (cat tydisp (cat " for trait " (cat tdisp
                    "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)")))))))
          (tycomp (xa-tr-zenc tylow))
-         (ikey (cat "i:" (cat tlow (cat "|" tylow))))
+         (ikey (cat "i:" (xa-tr-k2 tlow tylow)))
          (_dup (if (xa-sb-has-p ikey ctx)
                  (error (cat "Impl error: duplicate impl of trait " (cat tdisp (cat " for " tydisp))))
                  t))
@@ -1401,7 +1401,7 @@
                 (error (cat "Impl error: target " (cat tydisp (cat " of trait " (cat tdisp
                   " must apply its constructor to each declared type parameter exactly once")))))))
          (_ca (xa-tr-chk-ctor chead (xa-list-len targs) tdisp tydisp ctx))
-         (pkey (cat "p:" (cat tlow (cat "|" chead))))
+         (pkey (cat "p:" (xa-tr-k2 tlow chead)))
          (_dup (if (xa-sb-has-p pkey ctx)
                  (error (cat "Impl error: overlapping impls of trait " (cat tdisp
                    (cat " for " (cat tydisp " and for an earlier target of the same constructor")))))
@@ -1629,8 +1629,8 @@
 (def xa-tr-has-any-impl-p (tlow ty ctx)
   (let ((ident (xa-tr-ty-ident ty))
         (head (xa-tr-ty-head ty)))
-    (or (and ident (xa-sb-has-p (cat "i:" (cat tlow (cat "|" ident))) ctx))
-      (and (pairp ty) head (xa-sb-has-p (cat "p:" (cat tlow (cat "|" head))) ctx)))))
+    (or (and ident (xa-sb-has-p (cat "i:" (xa-tr-k2 tlow ident)) ctx))
+      (and (pairp ty) head (xa-sb-has-p (cat "p:" (xa-tr-k2 tlow head)) ctx)))))
 
 ;; Fails closed when one impl's target type implements the trait but not every supertrait the trait requires.
 (def xa-tr-chk-super-list (ss rec ctx)
@@ -1658,9 +1658,9 @@
 (def xa-tr-psuper-ok-p (slow ty cps ctx)
   (let* ((ident (xa-tr-ty-ident ty))
          (head (if (and (pairp ty) (xa-proper-list-p ty)) (xa-tr-ty-head ty) nil))
-         (hit (if (null head) nil (xa-avl-get (cat "p:" (cat slow (cat "|" head))) ctx))))
+         (hit (if (null head) nil (xa-avl-get (cat "p:" (xa-tr-k2 slow head)) ctx))))
     (cond
-      ((and ident (xa-sb-has-p (cat "i:" (cat slow (cat "|" ident))) ctx)) t)
+      ((and ident (xa-sb-has-p (cat "i:" (xa-tr-k2 slow ident)) ctx)) t)
       ((null hit) nil)
       (t (xa-tr-entail-args (nth 0 (cdr hit)) (cdr ty) cps ctx)))))
 
@@ -1853,7 +1853,7 @@
       ctx
       (xa-trmp-seed-note-old f (cdr trhit)
         (xa-tr-reg-impl-methods (nth 2 (cdr trhit)) (nth 1 f) (nth 2 f) (xa-tr-zenc (nth 2 f))
-          (xa-avl-put (cat "i:" (cat (nth 1 f) (cat "|" (nth 2 f)))) (nth 2 f) ctx))))))
+          (xa-avl-put (cat "i:" (xa-tr-k2 (nth 1 f) (nth 2 f))) (nth 2 f) ctx))))))
 
 ;; Tests whether a metadata slot holds a non-empty string, the shape every name slot of a trait or impl record
 ;; must take before it may seed this unit's trait table.
@@ -2624,3 +2624,36 @@
     ((xa-sb-has-p (nth 0 (car ls)) seen) (xa-tgx-link-sig-one (cdr ls) seen acc))
     (t (xa-tgx-link-sig-one (cdr ls) (xa-avl-put (nth 0 (car ls)) t seen)
          (cons (list 'xif-sig (nth 0 (car ls)) (nth 1 (car ls)) (nth 5 (car ls))) acc)))))
+
+;;; ---- Injective trait-table keys -------------------------------------------------------------
+
+;; Key part `<len>:<s>`, whose byte-length prefix delimits `s` whatever bytes it holds.
+(def xa-tr-klen (s)
+  (cat (str (len s)) (cat ":" s)))
+
+;; Injective trait-table key of two components, `<len a>:<a>|<b>`. `|` is legal inside a symbol (`a|b` reads as one
+;; name), so the old `<a>|<b>` spelling let trait `a|b` at type `c` and trait `a` at type `b|c` share one key (a false
+;; duplicate impl, or one impl's method helper answering another impl's call); the length prefix rules that out.
+(def xa-tr-k2 (a b)
+  (cat (xa-tr-klen a) (cat "|" b)))
+
+;; Injective key of three components (`im:` method helpers, `normalize|` paths): `xa-tr-k2` nested on the last two.
+(def xa-tr-k3 (a b c)
+  (xa-tr-k2 a (xa-tr-k2 b c)))
+
+;; Decimal value of the bytes of `k` in [i, e), or -1 when one of them is not a digit.
+(def xa-tr-k-num (k i e acc)
+  (cond
+    ((>= i e) acc)
+    ((and (>= (at k i) 48) (<= (at k i) 57)) (xa-tr-k-num k (+ i 1) e (+ (* acc 10) (- (at k i) 48))))
+    (t -1)))
+
+;; Components `(a . b)` of the `xa-tr-k2` key that starts at byte `off` of `k` (after its table tag), or nil when the
+;; text there is not one.
+(def xa-tr-k2-split (k off)
+  (let* ((c (string-find k ":" off))
+         (n (if (> c off) (xa-tr-k-num k off c 0) -1))
+         (e (+ c (+ 1 n))))
+    (if (or (< n 0) (>= e (len k)) (not (equal (at k e) 124)))
+      nil
+      (cons (sub k (+ c 1) e) (sub k (+ e 1) (len k))))))

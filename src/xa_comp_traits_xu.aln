@@ -219,14 +219,14 @@
      (xa-trxu-pp-recs tlow (cdr recs) (cons (list tlow (nth 4 (car recs)) (nth 5 (car recs)) (nth 1 (car recs))) acc)))
     (t (xa-trxu-pp-recs tlow (cdr recs) acc))))
 
-;; Adds one Wave-T11 `p:<trait>|<ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
+;; Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
 (def xa-trxu-p-rec (k rec ctx acc)
-  (let* ((bar (string-find k "|" 0))
-         (tlow (if (> bar 2) (sub k 2 bar) ""))
+  (let* ((parts (xa-tr-k2-split k 2))
+         (tlow (if (null parts) "" (car parts)))
          (trec (xa-trmp-trec tlow ctx)))
-    (if (or (< bar 0) (null trec) (xa-trmp-mp-trec-p trec) (null (pairp (nth 2 rec))))
+    (if (or (null parts) (null trec) (xa-trmp-mp-trec-p trec) (null (pairp (nth 2 rec))))
       acc
-      (cons (list tlow (xa-tr-zenc (sub k (+ bar 1) (len k))) (list (nth 2 rec)) (nth 0 rec)) acc))))
+      (cons (list tlow (xa-tr-zenc (cdr parts)) (list (nth 2 rec)) (nth 0 rec)) acc))))
 
 ;; Lowercase, list-shaped impl variables `(("a" "ord") ...)` of a `((name . traits) ...)` declaration.
 (def xa-trxu-pub-ivars (ivs acc)
@@ -338,7 +338,7 @@
 ;; Seeds one sibling default-method record into Pass A's trait table: `td:<trait>|<method>` -> `(template owner)`,
 ;; or for a refusal `tdn:<trait>|<method>` -> reason, read by `xa-trxu-inherit-x`.
 (def xa-trxu-seed-tdef (f ctx)
-  (let ((k (cat (nth 1 f) (cat "|" (nth 2 f)))))
+  (let ((k (xa-tr-k2 (nth 1 f) (nth 2 f))))
     (if (equal (xa-trxu-head f) "__xa_tdef_meta")
       (xa-avl-put (cat "td:" k) (list (xa-trxu-tdef-name (nth 1 f) (nth 2 f)) (nth 3 f)) ctx)
       (xa-avl-put (cat "tdn:" k) (nth 3 f) ctx))))
@@ -348,7 +348,7 @@
 ;; own parameters, so Pass B instantiates the template at the impl's types and every instance is checked like local
 ;; code. A refused default and a defaulted method no record covers are errors.
 (def xa-trxu-inherit-x (mrec tlow tp tdisp tycomp tydisp tysym hps ctx)
-  (let* ((k (cat tlow (cat "|" (xa-tr-base-name (nth 0 mrec)))))
+  (let* ((k (xa-tr-k2 tlow (xa-tr-base-name (nth 0 mrec))))
          (hit (xa-avl-get (cat "td:" k) ctx))
          (nh (if (null hit) (xa-avl-get (cat "tdn:" k) ctx) nil)))
     (cond
@@ -368,7 +368,7 @@
 
 ;; Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record.
 (def xa-trxu-tdef-known-p (tlow m ctx)
-  (xa-sb-has-p (cat "td:" (cat tlow (cat "|" (xa-tr-base-name m)))) ctx))
+  (xa-sb-has-p (cat "td:" (xa-tr-k2 tlow (xa-tr-base-name m))) ctx))
 
 ;; Rewrites a list of Wave-T14/T18E records into the Wave-T14 import shape `(__xa_tgen_meta <name> t <def> <links>
 ;; <frees>)`, one per transported template (the link list rides on a group's first template); refusals are dropped
@@ -403,7 +403,7 @@
       (xa-trxu-seed-b (cdr recs)
         (cond
           ((equal h "__xa_pimpl_meta") (xa-trxu-owners (nth 6 r) (nth 5 r) (xa-trxu-seed-pimpl r ctx)))
-          ((equal h "__xa_pimpl_none") (xa-avl-put (cat "pn:" (cat (nth 1 r) (cat "|" (nth 2 r)))) (nth 3 r) ctx))
+          ((equal h "__xa_pimpl_none") (xa-avl-put (cat "pn:" (xa-tr-k2 (nth 1 r) (nth 2 r))) (nth 3 r) ctx))
           ((and (equal h "__xa_tdef_meta") (> (len (nth 3 r)) 0))
            (xa-avl-put (cat "io:" (xa-tgx-def-name (nth 4 r))) (nth 3 r) ctx))
           (t ctx))))))
@@ -427,7 +427,7 @@
 (def xa-trxu-seed-p1 (tlow targets ivars ctx)
   (let* ((tysym (car targets))
          (chead (xa-tr-ty-head tysym))
-         (pkey (cat "p:" (cat tlow (cat "|" (if (null chead) "" chead))))))
+         (pkey (cat "p:" (xa-tr-k2 tlow (if (null chead) "" chead)))))
     (cond
       ((or (null chead) (null (pairp tysym)) (null (xa-trxu-sym-list-p (cdr tysym)))
          (null (equal (xa-list-len (cdr tysym)) (xa-list-len ivars))))
@@ -507,7 +507,7 @@
 
 ;; The refusal reason a sibling recorded for its parameterized impl of a trait at a component, or nil.
 (def xa-trxu-pimpl-refusal (tlow comp ctx)
-  (let ((h (xa-avl-get (cat "pn:" (cat tlow (cat "|" comp))) ctx)))
+  (let ((h (xa-avl-get (cat "pn:" (xa-tr-k2 tlow comp)) ctx)))
     (if (null h) nil (cdr h))))
 
 ;; Error for an instantiation of a sibling parameterized impl its unit could not publish.

@@ -602,9 +602,9 @@
          (ctx1 (xa-avl-put " ?mpimpls" (cons info (xa-trmp-notes ctx)) (xa-trmp-note-ip tlow pats tydisp ctx))))
     (if (null ivars)
       (let ((ident (xa-trmp-tuple-ident targets)))
-        (xa-avl-put (cat "ab:" (cat tlow (cat "|" ident))) (nth 6 info)
+        (xa-avl-put (cat "ab:" (xa-tr-k2 tlow ident)) (nth 6 info)
           (xa-tr-reg-impl-methods (nth 2 trec) tlow ident (nth 7 info)
-            (xa-avl-put (cat "i:" (cat tlow (cat "|" ident))) tydisp ctx1))))
+            (xa-avl-put (cat "i:" (xa-tr-k2 tlow ident)) tydisp ctx1))))
       (xa-trmp-reg-pimpl info ctx1))))
 
 ;; Registers a parameterized Wave-T15 impl under `pp:<trait>` as `(patterns ivars tydisp binds comp targets)`.
@@ -616,7 +616,7 @@
          (ctx1 (xa-avl-put (cat "pp:" tlow) (cons rec (if (null old) nil (cdr old))) ctx))
          (p0 (car pats)))
     (if (and (null (cdr pats)) (eq (car p0) 'k) (nth 7 info))
-      (xa-avl-put (cat "p:" (cat tlow (cat "|" (nth 1 p0))))
+      (xa-avl-put (cat "p:" (xa-tr-k2 tlow (nth 1 p0)))
         (list (nth 5 info) (cdr (cdr p0)) (car (nth 3 info)) (nth 4 info) (nth 6 info)) ctx1)
       ctx1)))
 
@@ -665,7 +665,7 @@
 
 ;; Key of one constraint: its trait and the structural keys of its arguments.
 (def xa-trmp-con-key (c)
-  (cat (car c) (cat "|" (format-sexp (xa-trmp-keys (cdr c) nil)))))
+  (xa-tr-k2 (car c) (format-sexp (xa-trmp-keys (cdr c) nil))))
 
 ;; The supertrait constraints one constraint's arguments induce through a trait's index maps.
 (def xa-trmp-super-insts (sm args acc)
@@ -712,7 +712,7 @@
 (def xa-trmp-super-ok-p (slow req info ctx)
   (cond
     ((null (nth 5 info)) (xa-trmp-has-impl-p slow req ctx 0))
-    ((and (xa-trmp-closed-tuple-p req) (xa-sb-has-p (cat "i:" (cat slow (cat "|" (xa-trmp-tuple-ident req)))) ctx)) t)
+    ((and (xa-trmp-closed-tuple-p req) (xa-sb-has-p (cat "i:" (xa-tr-k2 slow (xa-trmp-tuple-ident req))) ctx)) t)
     (t
      (let ((pm (xa-trmp-match-pimpl req (xa-trmp-pp-of slow ctx))))
        (and pm (xa-trmp-entail-pcps (nth 1 (car pm)) (cdr pm) (nth 5 info) ctx))))))
@@ -1235,7 +1235,7 @@
 ;; constraints is entailed in turn at the type arguments it binds.
 (def xa-trmp-entail-unary (tlow ty tps ctx d)
   (let* ((head (if (and (pairp ty) (xa-proper-list-p ty)) (xa-tr-ty-head ty) nil))
-         (pr (if (null head) nil (xa-avl-get (cat "p:" (cat tlow (cat "|" head))) ctx)))
+         (pr (if (null head) nil (xa-avl-get (cat "p:" (xa-tr-k2 tlow head)) ctx)))
          (pm (if (null pr) (xa-trmp-match-pimpl (list ty) (xa-trmp-pp-of tlow ctx)) nil)))
     (cond
       ((not (null pr))
@@ -1357,7 +1357,7 @@
 ;; parameterized impl (element constraints and supertrait obligations checked per instance).
 (def xa-trmp-rw-conc (hn args tlow tdisp trec tuple rty ctx st)
   (let* ((ident (xa-trmp-tuple-ident tuple))
-         (im (if (null ident) nil (xa-avl-get (cat "im:" (cat tlow (cat "|" (cat ident (cat "|" hn))))) ctx)))
+         (im (if (null ident) nil (xa-avl-get (cat "im:" (xa-tr-k3 tlow ident hn)) ctx)))
          (pm (if im nil (xa-trmp-match-pimpl tuple (xa-trmp-pp-of tlow ctx)))))
     (cond
       ((not (null im)) (list (cons (sym (cdr im)) args) rty st))
@@ -1391,7 +1391,7 @@
       ((null trec) nil)
       ((null (xa-trmp-mp-trec-p trec)) (and (null (cdr tys)) (xa-tr-has-impl-p tlow (car tys) ctx d)))
       ((> d (xa-tr-depth-cap)) nil)
-      ((xa-sb-has-p (cat "i:" (cat tlow (cat "|" (xa-trmp-tuple-ident tys)))) ctx) t)
+      ((xa-sb-has-p (cat "i:" (xa-tr-k2 tlow (xa-trmp-tuple-ident tys))) ctx) t)
       (t
        (let ((pm (xa-trmp-match-pimpl tys (xa-trmp-pp-of tlow ctx))))
          (and pm (xa-tr-has-cps-p (nth 1 (car pm)) (xa-tr-env-tys (nth 1 (car pm)) (cdr pm) nil) ctx (+ d 1))))))))
@@ -2108,9 +2108,9 @@
        (xa-trmp-reg-pimpl (list tlow (nth 0 trec) pats tys tydisp (xa-trmp-seed-ivars (nth 4 f) nil) binds nil) ctx1))
       (t
        (let ((ident (xa-trmp-tuple-ident tys)))
-         (xa-avl-put (cat "ab:" (cat tlow (cat "|" ident))) binds
+         (xa-avl-put (cat "ab:" (xa-tr-k2 tlow ident)) binds
            (xa-tr-reg-impl-methods (nth 2 trec) tlow ident (xa-trmp-tuple-comp tys nil)
-             (xa-avl-put (cat "i:" (cat tlow (cat "|" ident))) tydisp ctx1))))))))
+             (xa-avl-put (cat "i:" (xa-tr-k2 tlow ident)) tydisp ctx1))))))))
 
 ;; Lowercase supertrait names of one `:super` spec: a bare name, an applied `(Eq a)` header, or a list of applied
 ;; headers `((Convert a b) (Convert b a))`, prepended to `acc` (interface triggers).
@@ -2159,7 +2159,7 @@
   (cond
     ((null (pairp dl)) t)
     ((or (xa-sb-has-p (car dl) seen) (xa-trxu-tdef-known-p tlow (car dl) ctx)
-       (xa-sb-has-p (cat "tdn:" (cat tlow (cat "|" (xa-tr-base-name (car dl))))) ctx))
+       (xa-sb-has-p (cat "tdn:" (xa-tr-k2 tlow (xa-tr-base-name (car dl)))) ctx))
      (xa-trmp-chk-seeded-defaults (cdr dl) seen tdisp tlow ctx))
     (t (error (cat "Impl error: default method " (cat (car dl) (cat " of trait " (cat tdisp
       " is defined in another unit; define it in this impl"))))))))
