@@ -313,13 +313,7 @@ def xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p):
     blk_spans = nth(13, scan)
     clob_map = xa_air_ra_build_clob_map(target, sp_list, call_list, clob_list)
     csps = xa_air_ra_csp_positions(order, blks, blk_spans, None)
-    allow_gc_p = (
-        al_bool((not (mfn[4] is None))) or
-        (
-            al_bool((not (mfn[5] is None))) or
-            (al_bool((not (sp_list is None))) or al_bool((not (csps is None))))
-        )
-    )
+    allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, True, sp_list)
     ares = xa_air_ra_fast_assign_safe(vregs, 0, al_len(vregs), target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, {}, 0, 0, {}, None, {})
     ivs = nth(4, ares)
     ivinfo = [

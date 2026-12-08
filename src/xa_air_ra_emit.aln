@@ -272,10 +272,7 @@
          (blk-spans (nth 13 scan))
          (clob-map (xa-air-ra-build-clob-map target sp-list call-list clob-list))
          (csps (xa-air-ra-csp-positions order blks blk-spans nil))
-         (allow-gc-p (or (not (null (vec-ref mfn 4)))
-                         (not (null (vec-ref mfn 5)))
-                         (not (null sp-list))
-                         (not (null csps))))
+         (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn t sp-list))
          (ares (xa-air-ra-fast-assign-safe
                  vregs 0 (vec-len vregs) target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
                  allow-gc-p (map) 0 0 (map) nil (map)))

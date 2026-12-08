@@ -3111,13 +3111,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
         ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target)
         sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
         clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo))
-        allow_gc_p = (
-            al_bool((not (mfn[4] is None))) or
-            (
-                al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))) or
-                al_bool((not (xa_air_ra_ivinfo_csps(ivinfo) is None)))
-            )
-        )
+        allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, None, xa_air_ra_ivinfo_safepoints(ivinfo))
         allow_raw_root_p = (
             al_bool((not al_truthy(allow_gc_p))) and
             al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
@@ -3138,16 +3132,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target)
             sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
             clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo))
-            allow_gc_p = (
-                al_bool((not (mfn[4] is None))) or
-                (
-                    al_bool((not (mfn[5] is None))) or
-                    (
-                        al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))) or
-                        al_bool((not (xa_air_ra_ivinfo_csps(ivinfo) is None)))
-                    )
-                )
-            )
+            allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, True, xa_air_ra_ivinfo_safepoints(ivinfo))
             allow_raw_root_p = (
                 al_bool((not al_truthy(allow_gc_p))) and
                 al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
