@@ -660,7 +660,7 @@ fun xcaStepMul(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val a = xcaRz(st, rn)
     val b = xcaRz(st, rm)
     val acc = if (op == "madd" || op == "msub") xcaRz(st, nth(4L, ins)) else null
-    val div = (op == "sdiv" || op == "udiv")
+    val div = (op == "sdiv" || op == "udiv" || op == "udiv32")
     val vsh = (op == "lslv" || op == "lsrv" || op == "asrv" || op == "rorv" || op == "rorv32")
     val c1 = run {
         when {
@@ -700,7 +700,7 @@ fun xcaStepMul(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             (vsh != null && xctKnownP(b) != null) -> {
                 xcaVshiftK(op, a, xctKo(b) and (if (op == "rorv32") 31L else 63L))
             }
-            (op == "rorv32" || xavStrStartsWithP(op.toString(), "crc32c") != null) -> {
+            (op == "udiv32" || op == "rorv32" || xavStrStartsWithP(op.toString(), "crc32c") != null) -> {
                 xctZext(xctData(listOf(a, b)), 32L)
             }
             else -> {
@@ -1923,7 +1923,7 @@ fun xcaAddiOpP(op: Any?): Boolean {
 // Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 fun xcaMulOpP(op: Any?): Boolean {
     when (op) {
-        "mul", "madd", "msub", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx" -> {
+        "mul", "madd", "msub", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx" -> {
             return true
         }
         else -> {
