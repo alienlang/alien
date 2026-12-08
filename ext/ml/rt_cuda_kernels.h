@@ -557,8 +557,9 @@ static bool rt_cu_pool_join_hook(void *st) {
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
     if (!rt_cgraph_reserve_owned(st)) return false;
-    if (!st->cu.is_capturing && st->dlpack_pool_ev_pending && st->dlpack_pool_stream != st->cu.stream) {
-        if (!rt_dlpack_pool_sync(st)) return false;
+    if (!st->cu.is_capturing && st->dlpack_pool_ev_pending &&
+        !(st->dlpack_eager_active && st->dlpack_eager_stream == st->cu.stream)) {
+        if (!rt_dlpack_pool_wait_stream(st, st->cu.stream)) return false;
     }
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].alloc_bytes == alloc) {
