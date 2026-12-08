@@ -19,8 +19,12 @@
 ;;;      parsed required theorem inventory, strict local-only imports, 100% #print axioms), then negative
 ;;;      mutations: extraction drift, a deleted headline theorem, a forbidden Std import, incompatible CLI
 ;;;      flags, and three semantic root mutations (an unremapped untrusted MSI, a unit certified below
-;;;      cert_from, a time downgrade) that must each break their theorem, and a weakened H5 that must break
-;;;      its statement-type obligation, and a certificate row mutation that must break its manifest theorem.
+;;;      cert_from, a time downgrade, a dropped power-of-two page check) that must each break their theorem,
+;;;      a weakened H5 that must break its statement-type obligation, a dropped witness that must fail the
+;;;      Obl_W inventory, and a certificate row mutation that must break its manifest theorem. The 116 witness
+;;;      theorems are pinned verbatim against the comment-stripped Obligations file, and the Obl_H statement
+;;;      section by digest.
+;;;   6. Section 11 item 2: argument-swap mutations and 52-bit / JS safe-integer boundaries.
 
 (import str :as s)
 (import sh :as sh)
@@ -590,8 +594,7 @@
               (exhaust "blank" d/os-ej-blank-cert th-blank
                        (vec (vec 0 1 2) (vec 0 1 2) (vec -1 0 1 2 3) (vec -1 0 5 8 9) (vec -1 0 5 8 9) (vec 0 1 8 32768 32769))))))
 ;; The 116 Appendix C.7 witness theorems pinned in bench/verify/os/OsDevAccessObligations.lean (name and
-;; proposition), generated from the same tuples as the runtime witnesses above.
-;; lint:allow-long-fn declarative witness table (one string per Appendix C.7 tuple)
+;; proposition), emitted by the generator of that file from the same Appendix C.7 tuples.
 (def- lean-witness-pins () -> (list str)
   (list
     "theorem Obl_W_chain_pos :\n    os_dev_access_os_dev_chain_alive_typed 2 31 31 0 0 0 0 0 0 = true := by decide"
@@ -846,6 +849,10 @@
                                                                (prof/make-devgrantspec 41 5 t 0 3 2 "vendor,usb-phy" 8192 0 3 0 0 4096 0 0 0 14))))
                               m3 t))
                   "V9 two DT instances with distinct register bases are distinct selectors" ok))
+         (ok (chk (rejects-p (with-grants t3 (append gs (list (prof/make-devgrantspec 41 4 t 0 3 2 "vendor,phy" 4096 0 3 0 0 4096 0 0 0 14)
+                                                              (prof/make-devgrantspec 41 5 t 0 9 2 "vendor,phy" 4096 0 3 0 0 4096 0 0 0 14))))
+                             m3 t "V9")
+                  "V9 one DT selector with conflicting device classes" ok))
          (ok (chk (res/ok-p (prof/os-dev-prof-validate
                               (with-grants t3 (cons (car gs) (cons (prof/make-devgrantspec 40 2 t 2 1 0 "" 67586 4294967328 8 0 0 0 17 0 0 30) (cdr (cdr gs)))))
                               m3 t))
@@ -910,23 +917,67 @@
          (ok (chk (equal emitted checked) "AlienOsDevCert.lean matches live os-dev-cert-emit-lean byte-for-byte" ok)))
     (and ok (test-validator-negatives) (test-validator-regressions) (test-lean-witness-pins root))))
 
-;; Every Appendix C.7 witness theorem is present verbatim (name and proposition) in the Obligations file.
-(def- pins-loop ((ps (list str)) (txt str) (ok bool)) -> bool !io
+;; Index of the first newline at or after i in src (or n).
+(def- skip-to-nl ((src str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (byte src i) 10) i) (t (skip-to-nl src (fx+ i 1) n))))
+
+;; Lean source with -- line comments and nested /- ... -/ block comments (docstrings included) removed.
+(def- strip-lean ((src str)) -> str
+  (strip-lean-loop src 0 (len src) 0 (strbuf-new (len src))))
+
+;; Scan loop of strip-lean at block-comment nesting depth depth.
+(def- strip-lean-loop ((src str) (i i64) (n i64) (depth i64) (sb !strbuf)) -> str
+  (cond ((fx>= i n) (strbuf-to-str sb))
+        ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+         (strip-lean-loop src (fx+ i 2) n (fx+ depth 1) sb))
+        ((and (fx> depth 0) (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
+         (strip-lean-loop src (fx+ i 2) n (fx- depth 1) sb))
+        ((fx> depth 0) (strip-lean-loop src (fx+ i 1) n depth sb))
+        ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
+         (strip-lean-loop src (skip-to-nl src i n) n depth sb))
+        (t (strip-lean-loop src (fx+ i 1) n depth (strbuf-push-byte! sb (byte src i))))))
+
+;; The comment-stripped statement-type section of OsDevAccessObligations.lean (Obl_H1 up to the first Obl_W).
+(def- obl-h-section ((txt str)) -> str
+  (let* ((st (strip-lean txt)) (a (string-find st "theorem Obl_H1_" 0)) (b (string-find st "theorem Obl_W_" 0)))
+    (if (and (fx>= a 0) (fx> b a)) (sub st a b) "")))
+
+;; True iff every pinned witness theorem occurs in the comment-stripped source st (quiet).
+(def- pins-all-p ((ps (list str)) (st str)) -> bool
+  (or (null ps) (and (s/contains st (car ps)) (pins-all-p (cdr ps) st))))
+
+;; Report each pinned witness theorem missing from the comment-stripped source st.
+(def- pins-loop ((ps (list str)) (st str) (ok bool)) -> bool !io
   (if (null ps)
     ok
-    (pins-loop (cdr ps) txt (chk (s/contains txt (car ps)) (cat "pinned witness missing or altered: " (sub (car ps) 0 60)) ok))))
+    (pins-loop (cdr ps) st (chk (s/contains st (car ps)) (cat "pinned witness missing or altered: " (sub (car ps) 0 60)) ok))))
+
+;; sha256 of the comment-stripped Obl_H1..Obl_H27 statement section, pinned so that weakening a theorem in both
+;; OsDevAccessSafety.lean and OsDevAccessObligations.lean together still fails.
+(def- obl-h-pin () -> str "835acfd27a848e817a5a8992bbb4ca394fa11e71e6afa36b17b953b146cc00d5")
 ;; Check every pinned witness theorem is present in OsDevAccessObligations.lean.
 (def- test-lean-witness-pins ((root str)) -> bool (!io !fs)
-  (let ((txt (read-file (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean"))))
-    (and (chk (fx= (len (lean-witness-pins)) 116) "116 pinned witness theorems" t)
-         (pins-loop (lean-witness-pins) txt t))))
+  (let* ((txt (read-file (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean")))
+         (pin (car (lean-witness-pins)))
+         (weak (s/replace-all txt pin (cat "/- " pin " -/\ntheorem Obl_W_chain_pos :\n    True := trivial")))
+         (ok t)
+         (ok (chk (fx= (len (lean-witness-pins)) 116) "116 pinned witness theorems" ok))
+         (ok (pins-loop (lean-witness-pins) (strip-lean txt) ok))
+         (ok (chk (and (s/contains txt pin) (not (pins-all-p (lean-witness-pins) (strip-lean weak))))
+                  "a weakened witness hidden behind a comment decoy of its pinned text fails the pin check" ok))
+         (ok (chk (equal (cert/os-dev-cert-bytes-to-hex (sha256 (obl-h-section txt))) (obl-h-pin))
+                  "the comment-stripped Obl_H statement section matches its pinned digest" ok)))
+    ok))
 
 ;; 5. DevOutcome ABI, Root 23 projection, the trusted adapter and broker encodings (lib/os_dev.aln, Section 4.2).
 ;; A stub driver: dev_mmio_map succeeds, dev_dma_map returns a malformed payload after a state change,
 ;; dev_dma_unmap fails pre-validation, dev_reset reports DevErrIndeterminate after burning and latching.
 (def- stub-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
   (cond ((equal op "dev_mmio_map") (vec (cat kst "+mapped") t (vec 0 "" "map#1" 0)))
-        ((equal op "dev_dma_map") (vec (cat kst "+burned") t (vec 9 "bogus")))
+        ((equal op "dev_dma_map")
+         (cond ((fx= (at args 0) 9) (vec (cat kst "+map9") t (vec 0 "" 5 0)))
+               ((fx= (at args 0) 10) (vec (cat kst "+map10") t (vec 0 "" (at args 2) 0)))
+               (t (vec (cat kst "+burned") t (vec 9 "bogus")))))
         ((equal op "dev_dma_unmap") (sys/os-fail kst "ERR_RIGHTS" "slot lacks MAP"))
         ((equal op "dev_reset") (vec (cat kst "+burned+latched") t (vec 3 "ERR_DEV_FAULT" nil 0)))
         ((equal op "dev_dma_lend") (if (fx= (at args 0) 7) (vec (cat kst "+lent") t (vec 0 "" "not-an-iova" 0))
@@ -985,6 +1036,11 @@
          (ok (chk (and (equal (at r-rst 0) "k0+burned+latched") (outcome-is-p (at r-rst 1) 3 "ERR_DEV_FAULT" nil 0))
                   "a burned slot and a quarantine latch persist after DevErrIndeterminate" ok))
          (r-lv (od/os-dev-dma-lend drv "k0" pr 7 "f3@0" 268435456 4096 1))
+         (r-m9 (od/os-dev-dma-map drv "k0" pr 9 "f9@0" 268435456 4096 3))
+         (r-m10 (od/os-dev-dma-map drv "k0" pr 10 "f10@0" 268435456 4096 3))
+         (ok (chk (and (equal (at r-m9 0) "k0+map9") (outcome-is-p (at r-m9 1) 3 "ERR_STATE" nil 0)
+                       (equal (at r-m10 0) "k0+map10") (outcome-is-p (at r-m10 1) 0 "" 268435456 0))
+                  "a DevOk IOVA must equal the requested IOVA" ok))
          (ok (chk (and (equal (at r-lv 0) "k0+lent") (outcome-is-p (at r-lv 1) 3 "ERR_STATE" nil 0))
                   "a DevOk whose value is not the service's typed value keeps kst' as DevErrIndeterminate" ok))
          (ok (chk (and (not (od/os-dev-broker-op-ok-p (od/make-brokercap 99 7 0 0) 1))

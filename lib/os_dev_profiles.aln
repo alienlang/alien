@@ -655,20 +655,23 @@
              (or (not (has aosp1 d)) (eq (get aosp1 d) u))
              (trust-loop (cdr gs) (put seen d u) aosp1)))))
 
-  ;; V9: every PCI grant of one dom and BDF names one instance (one selector kind, class code or ID, and
-  ;; device class). DT, ACPI and STATIC selectors carry their full identity in the row and are resolved by
-  ;; the boot minter.
+  ;; V9: grants of one dom and selector name one instance. PCI selectors key on the BDF (one selector kind,
+  ;; class code or ID and device class per BDF); DT and ACPI selectors on (compatible or HID, register base or
+  ;; UID) and STATIC selectors on (base, size), each with one device class.
   (def- bind-loop ((gs (list DevGrantSpec)) (seen (map str str))) -> bool
     (if (null gs)
       t
-      (let ((g (car gs)))
-        (if (fx> (devgrantspec-match-kind g) 1)
-          (bind-loop (cdr gs) seen)
-          (let ((key (cat (str (devgrantspec-dom-id g)) ":" (str (devgrantspec-match-b g))))
-                (inst (cat (str (devgrantspec-match-kind g)) ":" (str (devgrantspec-match-a g)) ":"
-                           (str (devgrantspec-dev-class g)))))
-            (and (or (not (has seen key)) (equal (get seen key) inst))
-                 (bind-loop (cdr gs) (put seen key inst))))))))
+      (let* ((g (car gs))
+             (mk (devgrantspec-match-kind g))
+             (key (if (fx<= mk 1)
+                    (cat (str (devgrantspec-dom-id g)) ":pci:" (str (devgrantspec-match-b g)))
+                    (cat (str (devgrantspec-dom-id g)) ":" (str mk) ":" (devgrantspec-match-str g) ":"
+                         (str (devgrantspec-match-a g)) ":" (str (devgrantspec-match-b g)))))
+             (inst (if (fx<= mk 1)
+                     (cat (str mk) ":" (str (devgrantspec-match-a g)) ":" (str (devgrantspec-dev-class g)))
+                     (str (devgrantspec-dev-class g)))))
+        (and (or (not (has seen key)) (equal (get seen key) inst))
+             (bind-loop (cdr gs) (put seen key inst))))))
 
   ;; True iff every domain d of the rows (d >= 2; the kernel and the template sentinel excluded) is in aosp1.
   (def- doms-in-p ((ds (list i64)) (aosp1 (map i64 bool))) -> bool
