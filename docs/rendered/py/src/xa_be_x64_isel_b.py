@@ -3154,6 +3154,8 @@ def xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx: list[Any], st, opstr, c0, c2
                 return xa_be_x64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
             elif al_equal(opstr, "l.icache.flush"):
                 return st
+            elif al_equal(opstr, "l.isa"):
+                return xa_be_x64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st)
             else:
                 raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
         elif al_equal(__xar_case_k, 98):

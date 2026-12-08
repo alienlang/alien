@@ -24,6 +24,7 @@
 (import os_ui_profiles :as prof)
 (import os_ui_cert :as cert)
 (import os_access_profiles :as afs)
+(import os_net_profiles :as netprof)
 
 ;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -377,6 +378,8 @@
          (ok (chk (corrupt-p p cs (with-owner rows 17 1)) "PHOTO-PICK owned by the decoder row refused" ok))
          (ok (chk (corrupt-p p cs (with-owner rows 6 1)) "a second APP PHOTO-PICK owner refused" ok))
          (ok (chk (corrupt-p p cs (with-owner rows 3 0)) "no PHOTO-PICK owner refused" ok))
+         (ok (chk (and (corrupt-p p cs (with-quota rows 17 1 0)) (corrupt-p p cs (with-quota rows 17 0 1)))
+                  "a surface or frame quota on the decoder row refused (Section 3.2 permanent confinement)" ok))
          (ok (chk (res/ok-p (prof/os-ui-prof-validate p (swap-row rows 5 (mk-row 5 "alien-browser" "AlienBrowser" 0 5 0 0 1)) cs
                                              (prof/os-ui-prof-demo-platform)))
                   "an unrequested camera permission without sinks validates" ok))
@@ -826,13 +829,55 @@
                (let* ((n-ok (test-lean-negatives ar ld rv root lean-bin tdir))
                       (m-ok (if n-ok (test-lean-mutations root lean-bin tdir) nil))
                       (_ (sh/rm-rf tdir)))
-                 (if (and n-ok m-ok)
+                 (if (and n-ok m-ok (aosn1-cross-cert-ok))
                    (progn (print "[OK] verify-os-ui: all 3 gate negatives and all 17 semantic mutations rejected")
-                          (print "[SKIP] manifest_zero_net_system_domains: AOSN1 cert unavailable")
-                          (print "[SKIP] manifest_no_derivable_netcap: AOSN1 cert unavailable")
                           (print "[SKIP] manifest_permanent_confinement (service-routing half): routing inventory lands with osh-3")
                           1)
                    -1))))))))))
+
+;; 2a. AOSN1 cross-certificates (Section 4.5), live now that the AlienNet certificate (AlienOsNetCert.lean, decoded
+;; from the canonical AOSN1 demo policies of lib/os_net_profiles.aln) is on main: no AOSN1 domain row for the
+;; desktop system domains 11, 14, 16, 17 and row 3 (`files`) has net_recv_ok = 0
+;; (manifest_zero_net_system_domains), and no AOSN1 grant except AlienBrowser's (domain 5) carries META-GRANT
+;; (bit 1, manifest_no_derivable_netcap), in every canonical demo policy.
+(def- aosn1-cross-cert-ok () -> bool !io
+  (let* ((ps (list (netprof/os-net-demo-policy-t1) (netprof/os-net-demo-policy-t3w) (netprof/os-net-demo-policy-t2h)))
+         (z (chk (aosn1-zero-net-ok ps) "manifest_zero_net_system_domains over every canonical AOSN1 policy" t))
+         (d (chk (aosn1-no-meta-grant-ok ps) "manifest_no_derivable_netcap over every canonical AOSN1 policy" t)))
+    (if (and z d)
+      (progn (print "[OK] manifest_zero_net_system_domains and manifest_no_derivable_netcap hold over the AOSN1 rows") t)
+      nil)))
+
+;; True when no policy of ps has a domain row for 11, 14, 16, or 17 and every row for domain 3 has net_recv_ok = 0.
+(def- aosn1-zero-net-ok ((ps (list netprof/NetPolicy))) -> bool
+  (cond
+    ((null ps) t)
+    ((aosn1-domains-ok (netprof/netpolicy-domains (car ps))) (aosn1-zero-net-ok (cdr ps)))
+    (t nil)))
+
+;; Row-level check behind aosn1-zero-net-ok.
+(def- aosn1-domains-ok ((ds (list netprof/NetDomainSpec))) -> bool
+  (if (null ds)
+    t
+    (let ((id (netprof/netdomainspec-dom-id (car ds))))
+      (and (not (or (fx= id 11) (fx= id 14) (fx= id 16) (fx= id 17)))
+           (or (not (fx= id 3)) (not (netprof/netdomainspec-net-recv-ok (car ds))))
+           (aosn1-domains-ok (cdr ds))))))
+
+;; True when no grant of any policy of ps, except AlienBrowser's (domain 5), carries META-GRANT (meta_mask bit 1).
+(def- aosn1-no-meta-grant-ok ((ps (list netprof/NetPolicy))) -> bool
+  (cond
+    ((null ps) t)
+    ((aosn1-grants-ok (netprof/netpolicy-grants (car ps))) (aosn1-no-meta-grant-ok (cdr ps)))
+    (t nil)))
+
+;; Row-level check behind aosn1-no-meta-grant-ok.
+(def- aosn1-grants-ok ((gs (list netprof/NetGrantSpec))) -> bool
+  (if (null gs)
+    t
+    (and (or (fx= (netprof/netgrantspec-dom-id (car gs)) 5)
+             (fx= (fxand (netprof/netgrantspec-meta-mask (car gs)) 1) 0))
+         (aosn1-grants-ok (cdr gs)))))
 
 ;; 2b. Byte-exact freshness of the checked-in AlienOsDesktopCert.lean against the live emitter.
 (def- test-cert-fresh ((root str)) -> bool (!io !fs-ro)

@@ -3640,8 +3640,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 226n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..226 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 237n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..237 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -3862,6 +3862,20 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
       return errs;
     } else {
       return cons(("invalid reg operand at #" + al_str(idx)), errs);
+    }
+  } else if (((op === 235n) || (op === 236n))) {
+    if ((al_truthy(xaProperListP(ins)) &&
+      (xaListLen(ins) === 2n) &&
+      al_truthy(xaBeX64ChkRegP(nth(1n, ins))))) {
+      return errs;
+    } else {
+      return cons(("invalid rdrand/rdseed operand at #" + al_str(idx)), errs);
+    }
+  } else if ((((op >= 227n) && (op <= 234n)) || (op === 237n))) {
+    if ((al_truthy(xaProperListP(ins)) && (xaListLen(ins) === 1n))) {
+      return errs;
+    } else {
+      return cons(("unexpected operand on 0-arg ISA op at #" + al_str(idx)), errs);
     }
   } else if (((op >= 215n) && (op <= 226n))) {
     if ((al_truthy(xaProperListP(ins)) &&

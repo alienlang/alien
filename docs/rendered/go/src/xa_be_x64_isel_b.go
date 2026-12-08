@@ -3591,6 +3591,8 @@ func xaBeX64LowerInstOp(ins any, ipos any, airFn any, ctx []any, st any, opstr a
 				return xaBeX64MoveOpToXloc(d0Xloc, alHead(args), locMap, vmap, fr, nil, dataMap, st)
 			} else if alEqual(opstr, "l.icache.flush") {
 				return st
+			} else if alEqual(opstr, "l.isa") {
+				return xaBeX64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st)
 			} else {
 				panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))
 			}

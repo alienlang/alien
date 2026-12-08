@@ -4000,6 +4000,9 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("mrs-tpidr"):
     case sym("mrs-cntvct"):
     case sym("dc-cvau"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
     case sym("ic-ivau"):
     case sym("mrs-ctr-el0"):
     {
@@ -4007,6 +4010,18 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
         return errs;
       } else {
         return cons(("invalid single-reg operand at #" + al_str(idx)), errs);
+      }
+    }
+    case sym("mrs-sysreg"):
+    case sym("msr-sysreg"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkFxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 32767n))) {
+        return errs;
+      } else {
+        return cons(("invalid sysreg operand at #" + al_str(idx)), errs);
       }
     }
     case sym("ret"):
@@ -4019,14 +4034,18 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     {
       return errs;
     }
     case sym("svc"):
+    case sym("hvc"):
+    case sym("smc"):
     case sym("brk"):
     {
       if ((al_truthy(xaBeA64ChkFxP(nth(1n, ins))) && (nth(1n, ins) >= 0n) && (nth(1n, ins) <= 65535n))) {

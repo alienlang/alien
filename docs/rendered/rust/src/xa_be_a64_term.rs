@@ -3742,15 +3742,24 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
         } else {
             cons(concat("invalid adr-str-x operand at #", idx.to_string()), errs)
         }
-    } else if __xar_case_k == sym("br") || __xar_case_k == sym("blr") || __xar_case_k == sym("msr-tpidr") || __xar_case_k == sym("mrs-tpidr") || __xar_case_k == sym("mrs-cntvct") || __xar_case_k == sym("dc-cvau") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("mrs-ctr-el0") {
+    } else if __xar_case_k == sym("br") || __xar_case_k == sym("blr") || __xar_case_k == sym("msr-tpidr") || __xar_case_k == sym("mrs-tpidr") || __xar_case_k == sym("mrs-cntvct") || __xar_case_k == sym("dc-cvau") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("mrs-ctr-el0") {
         if al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) {
             errs
         } else {
             cons(concat("invalid single-reg operand at #", idx.to_string()), errs)
         }
-    } else if __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") {
+    } else if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") {
+        if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xa_be_a64_chk_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 32767)) {
+            errs
+        } else {
+            cons(concat("invalid sysreg operand at #", idx.to_string()), errs)
+        }
+    } else if __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-ishst") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("wfi") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") {
         errs
-    } else if __xar_case_k == sym("svc") || __xar_case_k == sym("brk") {
+    } else if __xar_case_k == sym("svc") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("brk") {
         if (al_truthy(&(xa_be_a64_chk_fx_p(nth(1, ins)))) && (nth(1, ins) >= 0) && (nth(1, ins) <= 65535)) {
             errs
         } else {

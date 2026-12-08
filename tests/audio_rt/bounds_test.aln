@@ -81,7 +81,7 @@
 ;; A kernel with an 8-word state array, a 12-word ring-like state array, a 2-word parameter region, an
 ;; 8-entry table, an i16 table, and a region just past the 2^27-byte extent.
 (def- kern ((steps (list ir/Step))) -> ir/Kernel
-  (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4
+  (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4 t 1000000
                   (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
                         (ir/make-region "ring12" (ir/EF32) 12 16 (ir/KState) "n")
                         (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) "")
@@ -92,7 +92,7 @@
 
 ;; The number of bounds violations of one step of kind k with body b.
 (def- nv ((k ir/StepKind) (b (list ir/Stmt))) -> i64
-  (len (bd/kernel-bounds-violations (kern (list (ir/make-step "n" k b))))))
+  (len (bd/kernel-bounds-violations (kern (list (ir/make-step "n" k 1 1 b))))))
 
 ;; A load of type ty from region r at index e.
 (def- ld ((ty ir/Ty) (r str) (e ir/IExpr)) -> ir/Expr (ir/XLoad ty r e))

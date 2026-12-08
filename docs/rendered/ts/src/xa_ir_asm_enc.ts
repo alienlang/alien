@@ -194,6 +194,10 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 54n:
     case 68n:
     case 75n:
+    case 228n:
+    case 231n:
+    case 233n:
+    case 234n:
     {
       return 2n;
     }
@@ -236,6 +240,11 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
       return xaPushiSize(nth(1n, ins));
     }
     case 21n:
+    case 227n:
+    case 229n:
+    case 230n:
+    case 232n:
+    case 237n:
     {
       return 1n;
     }
@@ -249,6 +258,8 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 76n:
     case 78n:
     case 139n:
+    case 235n:
+    case 236n:
     {
       return 4n;
     }
@@ -1739,6 +1750,52 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 226n:
     {
       return xaEncFpxRaw(op, ins, acc);
+    }
+    case 227n:
+    {
+      return cons(xaPk1(236n), acc);
+    }
+    case 228n:
+    {
+      return cons(xaPk2(102n, 237n), acc);
+    }
+    case 229n:
+    {
+      return cons(xaPk1(237n), acc);
+    }
+    case 230n:
+    {
+      return cons(xaPk1(238n), acc);
+    }
+    case 231n:
+    {
+      return cons(xaPk2(102n, 239n), acc);
+    }
+    case 232n:
+    {
+      return cons(xaPk1(239n), acc);
+    }
+    case 233n:
+    {
+      return cons(xaPk2(15n, 50n), acc);
+    }
+    case 234n:
+    {
+      return cons(xaPk2(15n, 48n), acc);
+    }
+    case 235n:
+    {
+      const r = xaChkReg16(nth(1n, ins), "rdrand");
+      return cons(xaPk4((72n | xaRegHi(r)), 15n, 199n, (240n | (r & 7n))), acc);
+    }
+    case 236n:
+    {
+      const r = xaChkReg16(nth(1n, ins), "rdseed");
+      return cons(xaPk4((72n | xaRegHi(r)), 15n, 199n, (248n | (r & 7n))), acc);
+    }
+    case 237n:
+    {
+      return cons(xaPk1(244n), acc);
     }
     case 189n:
     {

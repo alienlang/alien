@@ -1,0 +1,133 @@
+;;; Pure interval-based CUDA workspace planning, with no daemon or GPU required.
+;;; Run with --caps none and --lib-dir lib.
+
+(import ml.cuda_mem_slots :as cmp)
+
+;; Assert cond-val is truthy, raising a contextual error otherwise.
+(def- assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Assert structural equality of expected and actual.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Check every pair that shares a slot using independent interval comparisons.
+(def- check-slot-pairs ((x cmp/TensorLifetime) (slot i64) (tail (list cmp/TensorLifetime))
+                        (slots (pvec i64)) (j i64)) -> bool
+  (if (null tail) t
+    (let ((y (car tail)))
+      (assert-true "closed lifetimes in a shared slot must not overlap"
+        (or (not (fx= slot (pvec-ref slots j)))
+            (< (cmp/tensorlifetime-last-use x) (cmp/tensorlifetime-first-use y))
+            (< (cmp/tensorlifetime-last-use y) (cmp/tensorlifetime-first-use x))))
+      (check-slot-pairs x slot (cdr tail) slots (fx+ j 1)))))
+
+;; Check slot coverage, byte capacity, and disjointness in original tensor order.
+(def- check-reuse-plan ((xs (list cmp/TensorLifetime)) (slots (pvec i64)) (sizes (pvec int)) (i i64)) -> bool
+  (if (null xs) (assert-eq "one assignment per tensor" i (pvec-len slots))
+    (let* ((x (car xs)) (slot (pvec-ref slots i)) (j (fx+ i 1)))
+      (assert-true "assigned slot in bounds" (and (fx>= slot 0) (fx< slot (pvec-len sizes))))
+      (assert-true "assigned slot fits tensor" (>= (pvec-ref sizes slot) (cmp/tensorlifetime-bytes x)))
+      (check-slot-pairs x slot (cdr xs) slots j)
+      (check-reuse-plan (cdr xs) slots sizes j))))
+
+;; Sum reported buffer capacities to check the aggregate independently.
+(def- sum-slot-bytes ((sizes (pvec int)) (i i64) (total int)) -> int
+  (if (fx= i (pvec-len sizes)) total (sum-slot-bytes sizes (fx+ i 1) (+ total (pvec-ref sizes i)))))
+
+;; Sum the dedicated baseline directly from the input lifetimes.
+(def- sum-tensor-bytes ((xs (list cmp/TensorLifetime)) (total int)) -> int
+  (if (null xs) total (sum-tensor-bytes (cdr xs) (+ total (cmp/tensorlifetime-bytes (car xs))))))
+
+;; Verify the aggregate report against the returned capacities and input sizes.
+(def- check-peaks ((xs (list cmp/TensorLifetime)) (plan cmp/ReusePlan)) -> bool
+  (assert-eq "peak before equals bytes requested" (sum-tensor-bytes xs 0) (cmp/reuseplan-peak-before plan))
+  (assert-eq "peak after equals slot capacities" (sum-slot-bytes (cmp/reuseplan-slot-bytes plan) 0 0)
+    (cmp/reuseplan-peak-after plan)))
+
+;; Generate a high-concurrency case whose descending ends exercise heap promotion.
+(def- overlapping-lifetimes ((i i64) (n i64) (acc (list cmp/TensorLifetime))) -> (list cmp/TensorLifetime)
+  (if (fx= i n) acc
+    (overlapping-lifetimes (fx+ i 1) n (cons (cmp/make-tensorlifetime 256 0 i) acc))))
+
+;; Require distinct slot IDs for lifetimes that all include operation zero.
+(def- check-unique-slots ((slots (pvec i64)) (i i64)) -> bool
+  (if (fx= i (pvec-len slots)) t
+    (progn
+      (assert-eq "overlapping lifetimes get a new slot" i (pvec-ref slots i))
+      (check-unique-slots slots (fx+ i 1)))))
+
+;; Generate a chain with producer/consumer overlap at each layer boundary.
+(def- sequential-lifetimes ((i i64) (acc (list cmp/TensorLifetime))) -> (list cmp/TensorLifetime)
+  (if (fx= i 0) acc
+    (sequential-lifetimes (fx- i 1) (cons (cmp/make-tensorlifetime 4096 (fx- i 1) i) acc))))
+
+;; Unwrap a plan without letting a bad fixture produce an unrelated type error.
+(def- require-plan ((p (? cmp/ReusePlan))) -> cmp/ReusePlan
+  (if (null p) (error "expected a valid reuse plan") p))
+
+;; Exercise unsorted and equal starts, capacity growth, empty/error cases, and deep chains.
+(def- test-lifetime-reuse () -> bool
+  (let* ((sample (list (cmp/make-tensorlifetime 16 3 5) (cmp/make-tensorlifetime 4 0 2)
+                       (cmp/make-tensorlifetime 32 2 3) (cmp/make-tensorlifetime 8 5 5)
+                       (cmp/make-tensorlifetime 2 5 5) (cmp/make-tensorlifetime 0 10 10)))
+         (p (require-plan (cmp/mem-plan-reuse-slots sample)))
+         (seq (sequential-lifetimes 128 nil))
+         (chain (require-plan (cmp/mem-plan-reuse-slots seq)))
+         (empty (require-plan (cmp/mem-plan-reuse-slots nil)))
+         (big (list (cmp/make-tensorlifetime 9223372036854775807 0 0)
+                    (cmp/make-tensorlifetime 9223372036854775807 0 0)))
+         (wide (require-plan (cmp/mem-plan-reuse-slots big)))
+         (overlap (overlapping-lifetimes 0 4096 nil))
+         (concurrent (require-plan (cmp/mem-plan-reuse-slots overlap))))
+    (check-peaks sample p)
+    (check-peaks seq chain)
+    (check-peaks nil empty)
+    (check-peaks big wide)
+    (check-peaks overlap concurrent)
+    (check-reuse-plan big (cmp/reuseplan-tensor-slots wide) (cmp/reuseplan-slot-bytes wide) 0)
+    (check-reuse-plan nil (cmp/reuseplan-tensor-slots empty) (cmp/reuseplan-slot-bytes empty) 0)
+    (assert-eq "empty arena has no slots" 0 (pvec-len (cmp/reuseplan-slot-bytes empty)))
+    (assert-eq "one slot per overlapping lifetime" 4096 (pvec-len (cmp/reuseplan-slot-bytes concurrent)))
+    (assert-eq "all overlapping lifetimes assigned" 4096 (pvec-len (cmp/reuseplan-tensor-slots concurrent)))
+    (check-unique-slots (cmp/reuseplan-tensor-slots concurrent) 0)
+    (check-reuse-plan sample (cmp/reuseplan-tensor-slots p) (cmp/reuseplan-slot-bytes p) 0)
+    (assert-eq "dedicated capacity" 62 (cmp/reuseplan-peak-before p))
+    (assert-eq "shared capacity" 50 (cmp/reuseplan-peak-after p))
+    (assert-eq "exact byte totals above signed 64-bit range" 18446744073709551614 (cmp/reuseplan-peak-after wide))
+    (check-reuse-plan seq (cmp/reuseplan-tensor-slots chain) (cmp/reuseplan-slot-bytes chain) 0)
+    (assert-eq "128 layers reserve exactly two buffers" 8192 (cmp/reuseplan-peak-after chain))
+    (assert-eq "128 layers dedicated capacity" 524288 (cmp/reuseplan-peak-before chain))
+    (assert-true "chain saves more than half its static workspace"
+      (< (* 2 (cmp/reuseplan-peak-after chain)) (cmp/reuseplan-peak-before chain)))
+    (assert-eq "empty arena" 0 (cmp/reuseplan-peak-after empty))
+    (assert-eq "negative bytes rejected" nil (cmp/mem-plan-reuse-slots (list (cmp/make-tensorlifetime -1 0 0))))
+    (assert-eq "negative start rejected" nil (cmp/mem-plan-reuse-slots (list (cmp/make-tensorlifetime 1 -1 0))))
+    (assert-eq "inverted lifetime rejected" nil (cmp/mem-plan-reuse-slots (list (cmp/make-tensorlifetime 1 2 1))))))
+
+;; Force two right-child choices when a reused root moves down a seven-slot heap.
+(def- test-heap-sift-down () -> bool
+  (let* ((xs (list (cmp/make-tensorlifetime 1 0 2) (cmp/make-tensorlifetime 1 0 7)
+                   (cmp/make-tensorlifetime 1 0 3) (cmp/make-tensorlifetime 1 0 8)
+                   (cmp/make-tensorlifetime 1 0 9) (cmp/make-tensorlifetime 1 0 6)
+                   (cmp/make-tensorlifetime 1 0 4) (cmp/make-tensorlifetime 1 3 99)
+                   (cmp/make-tensorlifetime 1 4 99) (cmp/make-tensorlifetime 1 5 99)))
+         (p (require-plan (cmp/mem-plan-reuse-slots xs)))
+         (slots (cmp/reuseplan-tensor-slots p))
+         (sizes (cmp/reuseplan-slot-bytes p)))
+    (assert-eq "overlap bound is seven slots" 7 (pvec-len sizes))
+    (assert-eq "second earliest slot reused next" 2 (pvec-ref slots 8))
+    (assert-eq "third earliest slot reused after that" 6 (pvec-ref slots 9))
+    (check-peaks xs p)
+    (check-reuse-plan xs slots sizes 0)))
+
+;; Return a success marker only after all lifetime planner checks pass.
+(def main () -> str
+  (test-lifetime-reuse)
+  (test-heap-sift-down)
+  "CUDA_MEM_PLAN_PASSED")

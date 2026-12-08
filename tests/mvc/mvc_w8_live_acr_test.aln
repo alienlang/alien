@@ -11,7 +11,8 @@
 ;;; converging through the after=Q render probe; render, grant and reattach after the idle channel was pruned with
 ;;; no resync; a request fence that timed out, a 65th joiner and their keys fenced again afterwards (no permanent
 ;;; 503); every data call refused 503 while draining; a crashed bound session retired on reload; and
-;;; live-registry-start validated against the broker's actual live-ns options.
+;;; live-registry-start validated against the broker's actual live-ns options; a revoked-epoch reserve joined to a
+;;; retiring current-epoch entry canceled by revoke-uid.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_live_acr_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_live_acr_test.aln --run main
@@ -828,6 +829,22 @@
     (ms/stream-broker-stop brk)
     t))
 
+;; A2-H2: a reserve at a revoked auth-epoch (5) joined to the retirement of a session at the current epoch (6) is
+;; canceled by revoke-uid(uid, 6) even though the retiring entry itself is not revoked, so finishing that retirement
+;; never resurrects a session at the revoked epoch.
+(def- test-r2-registry () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (brk (car br)) (reg (cdr br))
+         (g81 (bind-fake-ep reg 81 "s81" 6 400 t)) ((me (pid FenceLog)) (self))
+         (_j (spawn (lambda () -> bool (progn (send me (FenceAt 1 (status (reserve-ep reg 81 "s81" "t1" 5 300000)) (net/acr-monotonic-ns))) t)) nil))
+         (_w (sleep-ms 80)) (rv (lr/live-registry-revoke-uid! reg 81 6)) (logs (fence-logs 1 nil))
+         (_w2 (sleep-ms 700)) (st (lr/live-registry-stats reg)))
+    (chk "r2 revoke-uid acked over a retiring current-epoch entry" (and (fx> g81 0) rv))
+    (chk "r2 the joined revoked-epoch reserve is canceled 404" (fx= (log-status logs 1) 404))
+    (chk "r2 no session is resurrected once the retirement finishes" (and (not (null st)) (fx= (lr/livestats-sessions st) 0)))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop brk)
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-cfg)
@@ -842,5 +859,6 @@
   (test-attach-flood)
   (test-hardening)
   (test-hardening-extra)
+  (test-r2-registry)
   (print "ALL MVC W8 LIVE ACR TESTS PASSED!")
   42)
