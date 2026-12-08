@@ -17,11 +17,13 @@
 ;;;      non-witnessing caller, W1 constructors, stale length reads and W3 twin entries with and without a kill on the
 ;;;      way, and reserved `(wproof-body ...)` / `(wproof-calls ...)` attributes and clauses in input (parse errors).
 ;;;   3b. C3 `shape` fixtures: the exported 2-struct loop reaches its guard-free twin and its direct path drops at least
-;;;      25 x86-64 MIR instructions; a slot-0 replacement keeps the checked guard for that argument; and
+;;;      25 x86-64 MIR instructions; a slot-0 replacement keeps the checked guard for that argument; a caller whose
+;;;      `vecp` / `vec-len` / slot-0 guards also admit raw structs is no `shape` witness; and
 ;;;      `alien-air-eval --check-facts` checks parsed `len-lin` / `shape` claims end to end (`[SKIP]` without it).
 ;;;   4. The changed-after-certification stop (`wproof: <fn> changed after certification`), and stored vector counts
 ;;;      (`xa-air-wproof-vec-count` yields no length for a negative or out-of-range count word).
-;;;   5. 70- and 170-function modules (the module-wide route) at -O1 and -O2 agree with the expected values.
+;;;   5. 70- and 170-function modules (the module-wide route) at -O1 and -O2 agree with the expected values, and an
+;;;      `--acr -O2` build of the SCC fixture keeps its W3 twin calls (the ACR entry poll is no witness kill).
 ;;;   6. Measurements: in-loop `l.ult` counts of checked bodies versus twins, and the `lib/fvm_euler1d.aln` totals.
 ;;; Usage: [ALIEN=...] [COMPILER=...] [AIR_EVAL=...] [REGRESS_DIR=...] ./tests/compiler/w13c_wproof_airl_test.aln [work-dir]
 
@@ -354,7 +356,8 @@
     ((equal (car xs) name) i)
     (t (mir-index (cdr xs) name (fx+ i 1)))))
 
-;; Section 3b: the C3 `shape` fixtures (twin, wproof site, MIR drop >= 25, slot-0 replacement keeps its guard).
+;; Section 3b: the C3 `shape` fixtures (twin, wproof site, MIR drop >= 25, slot-0 replacement keeps its guard, and a
+;; caller whose `vecp` guard also admits raw structs is not retargeted on AIR-H).
 (def- check-shape ((alien str) (comp str) (rdir str) (work str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path rdir "w13c_shape_ok.aln"))
          (air (emit-airl alien (list "-O2") src (join-path work "shape.l")))
@@ -375,9 +378,12 @@
          (f3 (report (and (fx> (len fg) 0) (not (has-p fg "(0 w12 (shape"))) "shape: slot-0 replacement keeps its struct guard"
                (s/trunc fg 300 "...")))
          (f4 (report (and (has-p km "(1 w12 (len-lin 3))") (has-p km "(1 w12 (shape __struct_sc))"))
-               "shape + W1 h.vec.new len-lin facts survive AIR-L revalidation" (s/trunc km 300 "..."))))
+               "shape + W1 h.vec.new len-lin facts survive AIR-L revalidation" (s/trunc km 300 "...")))
+         (lc (func-text kair "lang-caller"))
+         (f5 (report (and (fx> (len lc) 0) (not (has-p lc "wproof"))) "shape: vecp / vec-len / slot-0 guards are no W2 witness"
+               (s/trunc lc 300 "..."))))
     (print (cat "[INFO] shape MIR: checked norm2=" (cat (str c0) (cat " twin=" (str c1)))))
-    (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
 
 ;; Section 3c: `alien-air-eval --check-facts` on parsed `len-lin` / `shape` claims (pass, fail and the rejected `cert`).
 (def- check-facts-eval ((ev str) (work str)) -> i64 (!io !fs !exec)
@@ -440,6 +446,19 @@
     (report (and (equal v1 want) (equal v2 want)) (cat "module-wide route with " (cat (str k) " fillers (-O1 == -O2)"))
       (cat v1 (cat " / " (cat v2 (at r2 2)))))))
 
+;; Section 5b: an `--acr -O2` build of the SCC fixture compiles and agrees with the expected values; the ACR pass
+;; inserts a preemption poll (`rt_acr_poll`) at every function entry and its verifier then re-derives each twin body's
+;; W3 `wproof` site, so the poll must not count as a witness kill.
+(def- check-acr ((alien str) (comp str) (rdir str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path rdir "w13c_scc_ok.aln"))
+         (bin (join-path work "w13c_scc_acr"))
+         (want (s/trim (read-file (join-path rdir "w13c_scc_ok.expected"))))
+         (rb (sh/exec-cmd (list "timeout" "600" alien "--acr" "--no-actor-fastpath" "-O2" "--compiler" comp "--lib-dir" "lib"
+                                "--file" src "--out-elf" bin) ""))
+         (rr (if (fx= (at rb 0) 0) (sh/exec-cmd (list "timeout" "120" bin "--call" "main") "") (vec 1 "" ""))))
+    (report (and (fx= (at rb 0) 0) (equal (last-line (at rr 1)) want)) "--acr -O2 build keeps the SCC fixture's W3 twin calls"
+      (s/trunc (cat (at rb 1) (cat (at rb 2) (at rr 1))) 300 "..."))))
+
 ;; Section 7: prints `l.ult` counts (checked versus twin) and the `lib/fvm_euler1d.aln` totals; never fails.
 (def- measure ((alien str) (work str)) -> i64 (!io !fs !exec)
   (let* ((u (read-file (join-path work "w13c_spmv_untyped_ok.aln.l")))
@@ -463,7 +482,7 @@
          (f2 (check-selftests comp work))
          (f3 (fx+ (check-h2l-all comp work (h2l-cases) 0) (check-stl-all comp (stl-cases) 0)))
          (f3b (fx+ (check-shape alien comp rdir work) (check-facts-eval (env-or "AIR_EVAL" "build/alien-air-eval") work)))
-         (f6 (fx+ (check-large alien rdir work 70) (check-large alien rdir work 170)))
+         (f6 (fx+ (check-large alien rdir work 70) (fx+ (check-large alien rdir work 170) (check-acr alien comp rdir work))))
          (_i (measure alien work))
          (fails (fx+ f1 (fx+ f1b (fx+ f2 (fx+ f3 (fx+ f3b f6)))))))
     (if (fx= fails 0)
