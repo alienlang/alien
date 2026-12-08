@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0]).
 
@@ -2779,7 +2779,7 @@ xa_be_x64_st_avx2_forms_ok(Cs) ->
 %% and store, a 128-bit load and a 256-bit `i64` broadcast.
 % local
 xa_be_x64_st_avx2_alloc_src() ->
-    "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (ret))))".
+    "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))".
 
 %% Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
 % local
@@ -2790,8 +2790,8 @@ xa_be_x64_st_avx2_vmap(Ns, I, M) ->
         false -> xa_be_x64_st_avx2_vmap(al_cdr(Ns), al_wrap((I + 1)), al_put(M, al_car(Ns), I))
     end.
 
-%% Location map (vreg id -> location) of the fixture's values p q o k a b c h n (ids 0..8) from `locs`, nil entries
-%% left unallocated.
+%% Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+%% entries left unallocated.
 % local
 % -spec xa_be_x64_st_avx2_locs(any(), integer(), any()) -> any().
 xa_be_x64_st_avx2_locs(Locs, I, M) ->
@@ -2803,24 +2803,35 @@ xa_be_x64_st_avx2_locs(Locs, I, M) ->
         end
     end.
 
-%% Which fixture instructions (indexes 0..5) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+%% Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
 %% of booleans.
 % local
 xa_be_x64_st_avx2_bad(Insts, Valtbl, Vmap, Locs) ->
-    Lm = xa_be_x64_st_avx2_locs(Locs, 0, #{}),
-    [
-        xa_be_x64_wide_inst_bad_p(al_at(Insts, 0), Valtbl, Vmap, Lm),
-        xa_be_x64_wide_inst_bad_p(al_at(Insts, 1), Valtbl, Vmap, Lm),
-        xa_be_x64_wide_inst_bad_p(al_at(Insts, 2), Valtbl, Vmap, Lm),
-        xa_be_x64_wide_inst_bad_p(al_at(Insts, 3), Valtbl, Vmap, Lm),
-        xa_be_x64_wide_inst_bad_p(al_at(Insts, 4), Valtbl, Vmap, Lm),
-        xa_be_x64_wide_inst_bad_p(al_at(Insts, 5), Valtbl, Vmap, Lm)
-    ].
+    xa_be_x64_st_avx2_bad_go(Insts, Valtbl, Vmap, xa_be_x64_st_avx2_locs(Locs, 0, #{}), 8, nil).
+
+%% Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+% local
+% -spec xa_be_x64_st_avx2_bad_go(any(), any(), any(), any(), integer(), any()) -> any().
+xa_be_x64_st_avx2_bad_go(Insts, Valtbl, Vmap, Lm, K, Acc) ->
+    case (K < 0) of
+        true -> Acc;
+        false ->
+            xa_be_x64_st_avx2_bad_go(
+                Insts,
+                Valtbl,
+                Vmap,
+                Lm,
+                al_wrap((K - 1)),
+                al_cons(xa_be_x64_wide_inst_bad_p(al_at(Insts, K), Valtbl, Vmap, Lm), Acc)
+            )
+    end.
 
 %% Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
-%% registers only the integer broadcast (no dual-width arm emits one) is reported; a load whose base and offset both
-%% sit in stack slots is reported while one spilled address operand (loaded into r11) is not; a spilled 256-bit result
-%% or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the failure list.
+%% registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+%% whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+%% not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+%% 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+%% failure list.
 % local
 xa_be_x64_st_avx2_unlowered() ->
     Pr = xa_air_parse_str(xa_be_x64_st_avx2_alloc_src()),
@@ -2836,8 +2847,8 @@ xa_be_x64_st_avx2_unlowered() ->
         true -> nil;
         false -> xa_air_fn_valtbl(Fn)
     end,
-    Vm = xa_be_x64_st_avx2_vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n"], 0, #{}),
-    Rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"],
+    Vm = xa_be_x64_st_avx2_vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"], 0, #{}),
+    Rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"],
     Sl0 = ['raw-slot', 0],
     Sl1 = ['raw-slot', 1],
     Sl2 = ['raw-slot', 2, simd],
@@ -2849,7 +2860,7 @@ xa_be_x64_st_avx2_unlowered() ->
     true -> nil;
     false -> ['avx2-mem-forms']
 end, _Th1),
-            _Th3 = al_cons(case (xa_be_x64_st_avx2_bad(Insts, Vt, Vm, Rs) =:= [nil, nil, nil, nil, nil, true]) of
+            _Th3 = al_cons(case (xa_be_x64_st_avx2_bad(Insts, Vt, Vm, Rs) =:= [nil, nil, nil, nil, nil, true, nil, nil, true]) of
     true -> nil;
     false -> ['avx2-alloc-regs']
 end, _Th2),
@@ -2857,8 +2868,8 @@ end, _Th2),
     Insts,
     Vt,
     Vm,
-    [Sl0, "rsi", Sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]
-) =:= [true, nil, nil, nil, nil, true]) of
+    [Sl0, "rsi", Sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]
+) =:= [true, nil, nil, nil, nil, true, nil, true, true]) of
     true -> nil;
     false -> ['avx2-alloc-both-spilled']
 end, _Th3),
@@ -2866,8 +2877,8 @@ end, _Th3),
     Insts,
     Vt,
     Vm,
-    [Sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]
-) =:= [nil, nil, nil, nil, nil, true]) of
+    [Sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]
+) =:= [nil, nil, nil, nil, nil, true, nil, nil, true]) of
     true -> nil;
     false -> ['avx2-alloc-base-spilled']
 end, _Th4),
@@ -2875,8 +2886,8 @@ end, _Th4),
     Insts,
     Vt,
     Vm,
-    ["rdi", "rsi", "rdx", "xmm0", Sl2, "xmm2", nil, "xmm4", "xmm5"]
-) =:= [true, nil, true, true, nil, true]) of
+    ["rdi", "rsi", "rdx", "xmm0", Sl2, "xmm2", nil, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]
+) =:= [true, nil, true, true, nil, true, nil, nil, true]) of
     true -> nil;
     false -> ['avx2-alloc-vector-spilled']
 end, _Th5)

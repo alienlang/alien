@@ -2079,40 +2079,48 @@
          (= (c (vec f64 4)) (v.add a b))
          (v.store (type (vec f64 4)) q o c)
          (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))
-         (= (n (vec i64 4)) (v.broadcast (type (vec i64 4)) o))
+         (= (n (vec f64 4)) (v.min a c))
+         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))
+         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))
+         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))
          (ret))))")
 
 ;; Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
 (def- xa-be-x64-st-avx2-vmap (ns (i i64) m)
   (if (null ns) m (xa-be-x64-st-avx2-vmap (cdr ns) (fx+ i 1) (put m (car ns) i))))
 
-;; Location map (vreg id -> location) of the fixture's values p q o k a b c h n (ids 0..8) from `locs`, nil entries
-;; left unallocated.
+;; Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+;; entries left unallocated.
 (def- xa-be-x64-st-avx2-locs (locs (i i64) m)
   (cond
     ((null locs) m)
     ((null (car locs)) (xa-be-x64-st-avx2-locs (cdr locs) (fx+ i 1) m))
     (t (xa-be-x64-st-avx2-locs (cdr locs) (fx+ i 1) (put m i (car locs))))))
 
-;; Which fixture instructions (indexes 0..5) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+;; Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
 ;; of booleans.
 (def- xa-be-x64-st-avx2-bad (insts valtbl vmap locs)
-  (let ((lm (xa-be-x64-st-avx2-locs locs 0 (map))))
-    (list (xa-be-x64-wide-inst-bad-p (vec-ref insts 0) valtbl vmap lm) (xa-be-x64-wide-inst-bad-p (vec-ref insts 1) valtbl vmap lm)
-          (xa-be-x64-wide-inst-bad-p (vec-ref insts 2) valtbl vmap lm) (xa-be-x64-wide-inst-bad-p (vec-ref insts 3) valtbl vmap lm)
-          (xa-be-x64-wide-inst-bad-p (vec-ref insts 4) valtbl vmap lm) (xa-be-x64-wide-inst-bad-p (vec-ref insts 5) valtbl vmap lm))))
+  (xa-be-x64-st-avx2-bad-go insts valtbl vmap (xa-be-x64-st-avx2-locs locs 0 (map)) 8 nil))
+
+;; Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+(def- xa-be-x64-st-avx2-bad-go (insts valtbl vmap lm (k i64) acc)
+  (if (fx< k 0)
+    acc
+    (xa-be-x64-st-avx2-bad-go insts valtbl vmap lm (fx- k 1) (cons (xa-be-x64-wide-inst-bad-p (vec-ref insts k) valtbl vmap lm) acc))))
 
 ;; Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
-;; registers only the integer broadcast (no dual-width arm emits one) is reported; a load whose base and offset both
-;; sit in stack slots is reported while one spilled address operand (loaded into r11) is not; a spilled 256-bit result
-;; or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the failure list.
+;; registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+;; whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+;; not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+;; 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+;; failure list.
 (def- xa-be-x64-st-avx2-unlowered ()
   (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-alloc-src)))
          (fn (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
          (insts (if (null fn) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) 0))))
          (vt (if (null fn) nil (xa-air-fn-valtbl fn)))
-         (vm (xa-be-x64-st-avx2-vmap (list "p" "q" "o" "k" "a" "b" "c" "h" "n") 0 (map)))
-         (rs (list "rdi" "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5"))
+         (vm (xa-be-x64-st-avx2-vmap (list "p" "q" "o" "k" "a" "b" "c" "h" "n" "m" "g" "e") 0 (map)))
+         (rs (list "rdi" "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
          (sl0 (list 'raw-slot 0))
          (sl1 (list 'raw-slot 1))
          (sl2 (list 'raw-slot 2 'simd)))
@@ -2120,17 +2128,20 @@
       (list 'avx2-alloc-parse)
       (->> nil
         (cons (if (xa-be-x64-st-avx2-forms-ok (xa-be-x64-st-avx2-forms)) nil (list 'avx2-mem-forms)))
-        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil t)) nil (list 'avx2-alloc-regs)))
-        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm (list sl0 "rsi" sl1 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5"))
-                         (list t nil nil nil nil t))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil t nil nil t)) nil (list 'avx2-alloc-regs)))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
+                           (list sl0 "rsi" sl1 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+                         (list t nil nil nil nil t nil t t))
                 nil
                 (list 'avx2-alloc-both-spilled)))
-        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm (list sl0 "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5"))
-                         (list nil nil nil nil nil t))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
+                           (list sl0 "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+                         (list nil nil nil nil nil t nil nil t))
                 nil
                 (list 'avx2-alloc-base-spilled)))
-        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm (list "rdi" "rsi" "rdx" "xmm0" sl2 "xmm2" nil "xmm4" "xmm5"))
-                         (list t nil t t nil t))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
+                           (list "rdi" "rsi" "rdx" "xmm0" sl2 "xmm2" nil "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+                         (list t nil t t nil t nil nil t))
                 nil
                 (list 'avx2-alloc-vector-spilled)))))))
 
