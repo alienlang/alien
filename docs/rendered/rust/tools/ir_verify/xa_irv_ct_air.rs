@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1264,6 +1264,8 @@ pub fn xct_rt_kind(name: String) -> Val {
         "keccak"
     } else if (name == "rt_b_hmac_sha256") {
         "hmac"
+    } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {
+        "blake2b"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if (name == "rt_alloc") {
@@ -1372,6 +1374,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_keccak(c, name, args, site, where_)
     } else if (kind == "hmac") {
         xct_rt_hmac(c, name, args, site, where_)
+    } else if (kind == "blake2b") {
+        xct_rt_blake2b(c, name, args, site, where_)
     } else if (kind == "strcopy") {
         xct_rt_strcopy(c, name, args, site, where_)
     } else if (kind == "vmake") {
@@ -1663,6 +1667,46 @@ pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, whe
         c2
     };
     (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), 32, true)))
+}
+
+/// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+/// (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+/// of data, key (and salt/personal for `-param`) join into the fresh digest string.
+pub fn xct_rt_blake2b(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let p5 = (name == "rt_b_bytes_blake2b_param");
+    let a3 = (if al_truthy(&(p5)) { xct_arg(args, 3) } else { None });
+    let a4 = (if al_truthy(&(p5)) { xct_arg(args, 4) } else { None });
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("data pointer passed to ", name), where_), a1, concat("output length passed to ", name), where_), a2, concat("key pointer passed to ", name), where_);
+    let c2 = if (!al_truthy(&(p5))) {
+        c1
+    } else {
+        xct_need_pub(xct_need_pub(c1, a3, concat("salt pointer passed to ", name), where_), a4, concat("personal pointer passed to ", name), where_)
+    };
+    let ids0 = xct_base_ids(a0);
+    let ids2 = xct_base_ids(a2);
+    let ids = if al_truthy(&(p5)) {
+        append(ids0, append(ids2, append(xct_base_ids(a3), xct_base_ids(a4))))
+    } else {
+        append(ids0, ids2)
+    };
+    let ln = if (al_truthy(&(xct_known_p(a1))) &&
+            ((xct_ko(a1) & 7) == 0) &&
+            ((xct_ko(a1) >> 3) >= 1) &&
+            ((xct_ko(a1) >> 3) <= 64)) {
+        map_put(HashMap::new(), (xct_ko(a1) >> 3), true)
+    } else {
+        None
+    };
+    let (ms, mfx) = xct_rg_read_meta(c2, ids);
+    let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
+    (xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c2
+    }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 }
 
 /// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).

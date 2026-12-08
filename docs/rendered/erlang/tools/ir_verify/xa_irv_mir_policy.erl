@@ -1101,7 +1101,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_to_i32_vec") orelse
                     (Nm =:= "rt_b_bytes_to_f32_vec") orelse
                     (Nm =:= "rt_b_bytes_crc32c") orelse
-                    (Nm =:= "rt_b_bytes_keccak_absorb")) of
+                    (Nm =:= "rt_b_bytes_keccak_absorb") orelse
+                    (Nm =:= "rt_b_bytes_blake2b")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
                         (Nm =:= "rt_b_bytes_xxh32") orelse
@@ -1111,12 +1112,19 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes128_gcm_open") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_seal") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_open") orelse
+                        (Nm =:= "rt_b_bytes_aes128_gcm_seal_iv") orelse
+                        (Nm =:= "rt_b_bytes_aes128_gcm_open_iv") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_seal_iv") orelse
+                        (Nm =:= "rt_b_bytes_aes256_gcm_open_iv") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_open") orelse
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
                         (Nm =:= "rt_b_bytes_keccak_xof4x")) of
                         true -> 4;
-                        false -> -1
+                        false -> case (Nm =:= "rt_b_bytes_blake2b_param") of
+                            true -> 5;
+                            false -> -1
+                        end
                     end
                 end
             end
