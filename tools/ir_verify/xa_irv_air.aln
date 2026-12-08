@@ -1033,7 +1033,8 @@
     "f64-vec-mask-dot" "f64-vec-mask-filter" "f64-vec-mul-add1" "f64-vec-scatter-add" "f64-vec-scatter-add2"
     "fd-mmap-read-f32-vec" "fd-mmap-read-i32-vec" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-hist"
     "i32-vec-mask-range" "i32-vec-pack-cond" "i64-vec-count-distinct-sel" "i64-vec-ecc" "i64-vec-hash-sum" "i64-vec-ntt"
-    "i64-vec-pqmul" "i64-vec-radix-part8" "u8-vec-adc-rows" "u8-vec-hamming-rows" "uring-close" "uring-open"
+    "i64-vec-pqmul" "i64-vec-radix-part8" "u8-vec-adc-rows" "u8-vec-blit-2d" "u8-vec-copy-str-2d" "u8-vec-hamming-rows"
+    "uring-close" "uring-open"
     "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take")
 )
 

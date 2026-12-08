@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 218 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 222 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3503,6 +3503,87 @@ function xaeBU8VecCopyStr(args, genv) {
     return xaeRaise("Index out of bounds");
   } else {
     return u8VecCopyStr(v, i, s);
+  }
+}
+
+/** Enforces an exact argument count for the wide byte-buffer builtins, returning args. */
+/** @param {bigint} n */
+function xaeArityExact(args, n, name) {
+  const got = xaeProperListLenLoop(args, 0n);
+  if ((got === n)) {
+    return args;
+  } else {
+    return xaeRaiseArity("function", n, got);
+  }
+}
+
+/**
+ * True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+ * runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+ * no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+ */
+/** @param {bigint} vlen @param {bigint} off @param {bigint} st @param {bigint} w @param {bigint} rows @returns {boolean} */
+function xaeSpan2dOk(vlen, off, st, w, rows) {
+  if ((off > vlen)) {
+    return null;
+  } else if (((rows === 0n) || (w === 0n))) {
+    return true;
+  } else if ((w > (vlen - off))) {
+    return null;
+  } else if (((rows === 1n) || (st === 0n))) {
+    return true;
+  } else {
+    return al_bool(((rows - 1n) <= al_wrap(al_div(((vlen - off) - w), st))));
+  }
+}
+
+/**
+ * Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+ * stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+ */
+function xaeBU8VecCopyStr2d(args, genv) {
+  xaeArityExact(args, 5n, "u8-vec-copy-str-2d");
+  const v = xaeExpectU8vec(head(args), "u8-vec-copy-str-2d");
+  const s = xaeExpectStr(nth(4n, args), "u8-vec-copy-str-2d");
+  const off = xaeExpectCidx(nth(1n, args), "u8-vec-copy-str-2d");
+  const st = xaeExpectCidx(nth(2n, args), "u8-vec-copy-str-2d");
+  const rows = xaeExpectCidx(nth(3n, args), "u8-vec-copy-str-2d");
+  if (((off < 0n) ||
+    (st < 0n) ||
+    (rows < 0n) ||
+    (!(al_truthy(xaeSpan2dOk(al_len(v), off, st, al_len(s), rows)))))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return u8VecCopyStr2d(v, off, st, rows, s);
+  }
+}
+
+/**
+ * Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+ * non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+ * it was before the call even when it is the destination itself.
+ */
+function xaeBU8VecBlit2d(args, genv) {
+  xaeArityExact(args, 8n, "u8-vec-blit-2d");
+  const d = xaeExpectU8vec(head(args), "u8-vec-blit-2d");
+  const s = xaeExpectU8vec(nth(3n, args), "u8-vec-blit-2d");
+  const doff = xaeExpectCidx(nth(1n, args), "u8-vec-blit-2d");
+  const dst = xaeExpectCidx(nth(2n, args), "u8-vec-blit-2d");
+  const soff = xaeExpectCidx(nth(4n, args), "u8-vec-blit-2d");
+  const sst = xaeExpectCidx(nth(5n, args), "u8-vec-blit-2d");
+  const w = xaeExpectCidx(nth(6n, args), "u8-vec-blit-2d");
+  const rows = xaeExpectCidx(nth(7n, args), "u8-vec-blit-2d");
+  if (((doff < 0n) ||
+    (dst < 0n) ||
+    (soff < 0n) ||
+    (sst < 0n) ||
+    (w < 0n) ||
+    (rows < 0n) ||
+    (!(al_truthy(xaeSpan2dOk(al_len(d), doff, dst, w, rows)))) ||
+    (!(al_truthy(xaeSpan2dOk(al_len(s), soff, sst, w, rows)))))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return u8VecBlit2d(d, doff, dst, s, soff, sst, w, rows);
   }
 }
 

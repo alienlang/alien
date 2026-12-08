@@ -2030,6 +2030,8 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "i64-vec-pqmul",
         "i64-vec-radix-part8",
         "u8-vec-adc-rows",
+        "u8-vec-blit-2d",
+        "u8-vec-copy-str-2d",
         "u8-vec-hamming-rows",
         "uring-close",
         "uring-open",

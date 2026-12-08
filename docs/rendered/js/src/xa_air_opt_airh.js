@@ -477,7 +477,11 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_i32_vec_mask_range") ||
     al_equal(rtn, "rt_b_u8_vec_copy_str") ||
     al_equal(rtn, "rt_fbip_u8_vec_copy_str") ||
-    al_equal(rtn, "rt_b_f64_vec_mask_filter"))) {
+    al_equal(rtn, "rt_b_f64_vec_mask_filter") ||
+    al_equal(rtn, "rt_b_u8_vec_copy_str_2d") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy_str_2d") ||
+    al_equal(rtn, "rt_b_u8_vec_blit_2d") ||
+    al_equal(rtn, "rt_fbip_u8_vec_blit_2d"))) {
     return ["kind", "u8-vec"];
   } else if ((al_equal(rtn, "rt_b_make_map") ||
     al_equal(rtn, "rt_b_map_put") ||

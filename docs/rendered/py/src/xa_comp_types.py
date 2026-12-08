@@ -1384,6 +1384,18 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return 1
         else:
             return "str"
+    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy-str-2d")):
+        if al_equal(idx, 0):
+            return "u8-vec"
+        elif al_equal(idx, 4):
+            return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-blit-2d")):
+        if (al_equal(idx, 0) or al_equal(idx, 3)):
+            return "u8-vec"
+        else:
+            return 1
     else:
         return None
 

@@ -1594,6 +1594,20 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             "str"
         }
+    } else if ((argc == 5) && (hn == "u8-vec-copy-str-2d")) {
+        if (idx == 0) {
+            "u8-vec"
+        } else if (idx == 4) {
+            "str"
+        } else {
+            1
+        }
+    } else if ((argc == 8) && (hn == "u8-vec-blit-2d")) {
+        if ((idx == 0) || (idx == 3)) {
+            "u8-vec"
+        } else {
+            1
+        }
     } else {
         None
     }

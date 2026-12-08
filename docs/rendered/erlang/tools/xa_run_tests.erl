@@ -3399,6 +3399,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 xrt_aln_script(Repo, "tests/compiler/r16_bce_window_airl_test.aln", nil),
                 EnvS
             ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "u8-vec-blit-2d",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "u8blit2d",
+                xrt_aln_script(Repo, "tests/compiler/u8_vec_blit_2d_test.aln", nil),
+                EnvS
+            ])
         )
     ].
 
