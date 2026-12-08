@@ -284,9 +284,18 @@ static bool rs_metrics_test(void) {
     }
     if (!rs_metrics(m, logits, (RsBatch){NULL, NULL, y, w}, RS_CLASSES, RS_OUTPUTS)) return false;
     RsValues click = rs_metric_values(&m[0]), soft = rs_metric_values(&m[1]), cls = rs_metric_values(&m[2]);
-    return rs_near(click.loss, log(2)) && rs_near(click.cal, 0.5) && rs_near(click.ctr, 1) && isnan(click.ne) &&
-           rs_near(soft.ne, 1) && rs_near(soft.loss, log(2)) && rs_near(soft.cal, 1) && rs_near(soft.ctr, 0.5) &&
-           rs_near(cls.loss, log(7)) && rs_near(cls.ne, 1) && rs_near(cls.cal, 1) && rs_near(cls.ctr, 1.0 / RS_CLASSES);
+    if (!(rs_near(click.loss, log(2)) && rs_near(click.cal, 0.5) && rs_near(click.ctr, 1) && isnan(click.ne) &&
+          rs_near(soft.ne, 1) && rs_near(soft.loss, log(2)) && rs_near(soft.cal, 1) && rs_near(soft.ctr, 0.5) &&
+          rs_near(cls.loss, log(7)) && rs_near(cls.ne, 1) && rs_near(cls.cal, 1) && rs_near(cls.ctr, 1.0 / RS_CLASSES)))
+        return false;
+
+    /* Match the loss-weighted constant prior for NE, not the observed CTR. */
+    memset(m, 0, sizeof(m));
+    y[RS_TASKS] = 0;
+    logits[0] = logits[RS_OUTPUTS] = (float)log(1.0 / 0.8432);
+    if (!rs_metrics(m, logits, (RsBatch){NULL, NULL, y, w}, 2, RS_OUTPUTS)) return false;
+    click = rs_metric_values(&m[0]);
+    return rs_near(click.ne, 1) && rs_near(click.ctr, 0.5);
 }
 
 static bool rs_plan_test(void) {
@@ -323,6 +332,13 @@ static bool rs_state_test(void) {
     if (ok) {
         rs_initialize(tensors, &c, &p);
         ok = rs_state_valid(tensors) && ((const float *)tensors[RS_CK_POWER].data)[0] == 1;
+        float *weight = tensors[RS_CK_DENSE + RS_WEIGHT].data;
+        float saved = *weight;
+        *weight = 0x1.fefffep127f; /* Largest FP32 weight that rounds to finite BF16. */
+        ok = ok && rs_state_valid(tensors);
+        *weight = 0x1.ffp127f;
+        ok = ok && !rs_state_valid(tensors);
+        *weight = saved;
         ((float *)tensors[RS_CK_EMBED_FP32].data)[0] = NAN;
         ok = ok && !rs_state_valid(tensors);
         c.dense_mean = 0.5f;

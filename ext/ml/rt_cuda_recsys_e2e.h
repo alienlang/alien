@@ -286,8 +286,9 @@ static bool rs_state_valid(const RsTensor *t) {
     }
     for (unsigned l = 0; l < RS_LAYERS; ++l) {
         const RsTensor *base = t + RS_CK_DENSE + l * RS_WEIGHT_FIELDS;
-        const float *v = base[RS_VAR].data, *vmax = base[RS_MAXVAR].data;
-        for (size_t i = 0; i < base[RS_VAR].bytes / 4; ++i) if (v[i] < 0 || vmax[i] < v[i]) return false;
+        const float *w = base[RS_WEIGHT].data, *v = base[RS_VAR].data, *vmax = base[RS_MAXVAR].data;
+        for (size_t i = 0; i < base[RS_VAR].bytes / 4; ++i)
+            if (v[i] < 0 || vmax[i] < v[i] || (rs_bf16(w[i]) & 0x7f80u) == 0x7f80u) return false;
     }
     return true;
 }
