@@ -355,11 +355,12 @@
   (def- untrusted-dom-p ((c VCtx) (d i64)) -> bool
     (or (and (has (vctx-aosp1 c) d) (get (vctx-aosp1 c) d)) (untrusted-loop (halprofile-grants (vctx-p c)) d)))
 
-  ;; True iff some grant has dom d and grant-id gid.
-  (def- grant-exists-p ((gs (list DevGrantSpec)) (d i64) (gid i64)) -> bool
+  ;; True iff some grant has dom d, grant-id gid and device class cls.
+  (def- grant-exists-p ((gs (list DevGrantSpec)) (d i64) (gid i64) (cls i64)) -> bool
     (and (not (null gs))
-         (or (and (fx= (devgrantspec-dom-id (car gs)) d) (fx= (devgrantspec-grant-id (car gs)) gid))
-             (grant-exists-p (cdr gs) d gid))))
+         (or (and (fx= (devgrantspec-dom-id (car gs)) d) (fx= (devgrantspec-grant-id (car gs)) gid)
+                  (fx= (devgrantspec-dev-class (car gs)) cls))
+             (grant-exists-p (cdr gs) d gid cls))))
 
   ;; True iff some grant of dom d exists.
   (def- dom-grant-p ((gs (list DevGrantSpec)) (d i64)) -> bool
@@ -406,9 +407,13 @@
                                     (not (fx= (devgrantspec-dom-id g) (DOM-NIC-DRV)))))
            (or (not kern) (fx= (fxand fl 12) 12)))))
 
-  ;; V9: PCI selectors pin a BDF with the present bit.
+  ;; V9: PCI selectors pin a BDF with the present bit, a 24-bit class code (PCI-CLASS) or a 32-bit
+  ;; vendor << 16 | device ID (PCI-ID).
   (def- pci-bdf-ok ((g DevGrantSpec)) -> bool
-    (or (fx> (devgrantspec-match-kind g) 1) (in-p (devgrantspec-match-b g) 4294967296 8589934591)))
+    (let ((mk (devgrantspec-match-kind g)))
+      (or (fx> mk 1)
+          (and (in-p (devgrantspec-match-b g) 4294967296 8589934591)
+               (fx<= (devgrantspec-match-a g) (if (fx= mk 0) 16777215 (U32)))))))
 
   ;; Grant rule codes: 1 V1 ranges, 2 V2 domain, 3 V3 row rules, 4 V9 BDF, 5 V10 no ONESHOT,
   ;; 6 V11 driver watchdog row, 7 kernel-only (no AOSP1).
@@ -567,10 +572,12 @@
             ((fx= role 3) (and raw (in-p a 1 16384) (in-p b 1 16384) (fx<= (fx* a b) blocks)))
             (t (and (fx= a 0) (fx= b 0))))))
 
-  ;; The physical identity of a partition's medium as the rows name it (domain, grant, namespace, media id).
+  ;; The identity of a partition's medium as the rows name it: an NVMe namespace by its controller grant and
+  ;; nsid (whatever media id the row claims), a raw-flash chip by its media id.
   (def- medium-key ((x StorePartSpec)) -> str
-    (cat (str (storepartspec-dom-id x)) ":" (str (storepartspec-grant-id x)) ":" (str (storepartspec-nsid x))
-         ":" (storepartspec-media-id x)))
+    (if (fx= (storepartspec-dom-id x) 1)
+      (cat "raw:" (storepartspec-media-id x))
+      (cat (str (storepartspec-dom-id x)) ":" (str (storepartspec-grant-id x)) ":" (str (storepartspec-nsid x)))))
 
   ;; True iff the extent of x avoids the (possibly empty) write-protected range of y.
   (def- outside-wp-p ((x StorePartSpec) (y StorePartSpec)) -> bool
@@ -584,7 +591,8 @@
     (or (null ys)
         (let ((y (car ys)))
           (and (or (not (equal (medium-key x) (medium-key y)))
-                   (and (or (fx<= (fx+ (storepartspec-offset x) (storepartspec-size x)) (storepartspec-offset y))
+                   (and (equal (storepartspec-media-id x) (storepartspec-media-id y))
+                        (or (fx<= (fx+ (storepartspec-offset x) (storepartspec-size x)) (storepartspec-offset y))
                             (fx<= (fx+ (storepartspec-offset y) (storepartspec-size y)) (storepartspec-offset x)))
                         (outside-wp-p x y) (outside-wp-p y x)
                         (not (and (fx= (storepartspec-role x) 1) (fx= (storepartspec-role y) 1)))
@@ -606,7 +614,7 @@
                      ((fx= rule 3) (and (part-v7-ok x)
                                         (or (fx= (storepartspec-dom-id x) 1)
                                             (grant-exists-p (halprofile-grants (vctx-p c)) (storepartspec-dom-id x)
-                                                            (storepartspec-grant-id x)))))
+                                                            (storepartspec-grant-id x) 1))))
                      ((fx= rule 4) (and (part-pair-loop x (cdr xs))
                                         (or (not (fx= (storepartspec-role x) 3))
                                             (store-on-p (halprofile-parts (vctx-p c)) (medium-key x)))))
@@ -639,7 +647,7 @@
                  (sensor-ranges-ok x)
                  (and (fx= (sensorspec-dom-id x) (DOM-MEDIA))
                       (within-p (sensorspec-flags x) (if (fx= (sensorspec-kind x) 2) 7 3))
-                      (grant-exists-p (halprofile-grants (vctx-p c)) (DOM-MEDIA) (sensorspec-grant-id x))))
+                      (grant-exists-p (halprofile-grants (vctx-p c)) (DOM-MEDIA) (sensorspec-grant-id x) 20)))
                (sensors-ok (cdr xs) rule c)))))
 
   ;; ---------------------------------------------------------------------------
@@ -655,8 +663,8 @@
              (or (not (has aosp1 d)) (eq (get aosp1 d) u))
              (trust-loop (cdr gs) (put seen d u) aosp1)))))
 
-  ;; V9: grants of one dom and selector name one instance. PCI selectors key on the BDF (one selector kind,
-  ;; class code or ID and device class per BDF); DT and ACPI selectors on (compatible or HID, register base or
+  ;; V9: grants of one dom and selector name one instance. PCI selectors key on the selector form and BDF (one
+  ;; class code or ID and device class per form at a BDF; agreement between the two forms is the resolver's); DT and ACPI selectors on (compatible or HID, register base or
   ;; UID) and STATIC selectors on (base, size), each with one device class.
   (def- bind-loop ((gs (list DevGrantSpec)) (seen (map str str))) -> bool
     (if (null gs)
@@ -664,11 +672,11 @@
       (let* ((g (car gs))
              (mk (devgrantspec-match-kind g))
              (key (if (fx<= mk 1)
-                    (cat (str (devgrantspec-dom-id g)) ":pci:" (str (devgrantspec-match-b g)))
+                    (cat (str (devgrantspec-dom-id g)) ":pci" (str mk) ":" (str (devgrantspec-match-b g)))
                     (cat (str (devgrantspec-dom-id g)) ":" (str mk) ":" (devgrantspec-match-str g) ":"
                          (str (devgrantspec-match-a g)) ":" (str (devgrantspec-match-b g)))))
              (inst (if (fx<= mk 1)
-                     (cat (str mk) ":" (str (devgrantspec-match-a g)) ":" (str (devgrantspec-dev-class g)))
+                     (cat (str (devgrantspec-match-a g)) ":" (str (devgrantspec-dev-class g)))
                      (str (devgrantspec-dev-class g)))))
         (and (or (not (has seen key)) (equal (get seen key) inst))
              (bind-loop (cdr gs) (put seen key inst))))))
