@@ -14,7 +14,8 @@ static uint32_t meta32(const ampk_prefix_info *pi, uint32_t off) {
     return ampk_le32(pi->meta + off);
 }
 
-/* The PLAN header: counts equal to META's, the reserved word zero and the exact length. */
+/* The PLAN header: counts equal to META's, the reserved word zero and the exact length (which the prefix check
+ * also requires of the descriptor, so a section shorter or longer than its descriptor fails here). */
 static int check_plan_header(const uint8_t *p, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
     if (len < 16) return reject(d, AMPK_CHK_PLAN_HEADER, 16);
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), no = ampk_le32(p + AMPK_P_OPS), nv = ampk_le32(p + AMPK_P_VIEWS);
@@ -38,22 +39,28 @@ static uint32_t kind_programs(uint32_t kind) {
     }
 }
 
-/* Program descriptors: kinds 1..4 each at most once, nonempty ranges that partition the ops in table order, and
- * exactly the model kind's program set. */
+/* Program descriptors (Appendix A.5): kinds 1..4 each at most once, nonempty op ranges inside the op table and
+ * disjoint from every earlier descriptor's (in any order), together covering every op (an op outside every program
+ * could not be checked against a program's allowlist), and exactly the model kind's program set. */
 static int check_programs(const uint8_t *p, const ampk_prefix_info *pi, ampk_diag *d) {
-    uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), no = ampk_le32(p + AMPK_P_OPS), next = 0, seen = 0;
+    uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), no = ampk_le32(p + AMPK_P_OPS), total = 0, seen = 0;
     for (uint32_t i = 0; i < np; i++) {
         const uint8_t *e = p + 16 + 16u * i;
         uint32_t k = ampk_le32(e + AMPK_PG_KIND), first = ampk_le32(e + AMPK_PG_FIRST), count = ampk_le32(e + AMPK_PG_COUNT);
         if (k < AMPK_PROG_STEP || k > AMPK_PROG_IMAGE_ENCODE || ampk_le32(e + AMPK_PG_RESERVED) != 0 || count == 0) {
             return reject(d, AMPK_CHK_PROGRAM, i);
         }
-        if (first != next || count > no - next) return reject(d, AMPK_CHK_PROGRAM_COVER, i);
+        if (first > no || count > no - first) return reject(d, AMPK_CHK_PROGRAM_COVER, i);
+        for (uint32_t j = 0; j < i; j++) {
+            const uint8_t *f = p + 16 + 16u * j;
+            uint32_t f0 = ampk_le32(f + AMPK_PG_FIRST), fc = ampk_le32(f + AMPK_PG_COUNT);
+            if (first < f0 + fc && f0 < first + count) return reject(d, AMPK_CHK_PROGRAM_COVER, i);
+        }
         if ((seen & (1u << (k - 1))) != 0) return reject(d, AMPK_CHK_PROGRAM_SET, k);
         seen |= 1u << (k - 1);
-        next += count;
+        total += count;
     }
-    if (next != no) return reject(d, AMPK_CHK_PROGRAM_COVER, np);
+    if (total != no) return reject(d, AMPK_CHK_PROGRAM_COVER, np);
     uint32_t want = kind_programs(meta32(pi, AMPK_M_MODEL_KIND));
     for (uint32_t k = 1; k <= 4; k++) {
         if (((seen ^ want) & (1u << (k - 1))) != 0) return reject(d, AMPK_CHK_PROGRAM_SET, k);
@@ -61,32 +68,56 @@ static int check_programs(const uint8_t *p, const ampk_prefix_info *pi, ampk_dia
     return AMPK_OK;
 }
 
+/* The logical row count (dimensions 1 to 3) and, for layout 0, the row size in bytes of tensor id. */
+static void tensor_rows(const uint8_t *ts, uint32_t id, uint64_t *rows, uint64_t *row_bytes) {
+    const uint8_t *e = ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id;
+    uint32_t dt = ampk_le16(e + 4);
+    uint64_t elems = dt == AMPK_DT_F32 || dt == AMPK_DT_F16 ? 1 : (dt == AMPK_DT_Q4_0 || dt == AMPK_DT_Q8_0 ? 32 : 256);
+    uint64_t bytes = dt == AMPK_DT_F32 ? 4 : dt == AMPK_DT_F16 ? 2 : dt == AMPK_DT_Q4_0 ? 18 : dt == AMPK_DT_Q8_0 ? 34 : dt == AMPK_DT_Q4_K ? 144 : 210;
+    *rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24) * ampk_le32(e + 28);
+    *row_bytes = ampk_le32(e + 16) / elems * bytes;
+}
+
+/* The byte geometry of view v (Section 6.2): a buffer view has 1 <= row bytes <= stride and an offset below 2^48;
+ * a view of a layout 1 to 3 tensor names the whole tensor (offset, stride and row bytes zero, the tensor's row
+ * count); a layout 0 view has stride and row bytes equal to the tensor's row size and a row range inside it. */
+static int view_bytes_ok(const uint8_t *v, const uint8_t *ts, int tensor, uint32_t id, uint32_t rows) {
+    uint32_t stride = ampk_le32(v + AMPK_V_STRIDE), rb = ampk_le32(v + AMPK_V_ROW_BYTES);
+    uint64_t off = ampk_le64(v + AMPK_V_OFFSET), trows, row_size;
+    if (!tensor) return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;
+    tensor_rows(ts, id, &trows, &row_size);
+    if (ampk_le16(ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF) {
+        return off == 0 && stride == 0 && rb == 0 && rows == trows;
+    }
+    return stride == row_size && rb == row_size && off % row_size == 0 && off / row_size <= trows && rows <= trows - off / row_size;
+}
+
 /* View records: reserved zero and a known row mode; the target a tensor below the tensor count or a buffer below
- * the buffer count; a constant row count exactly in constant mode; and the byte geometry: a view of a layout 1 to 3
- * tensor names the whole tensor (offset, stride and row bytes zero), every other view has 1 <= row bytes <= stride. */
+ * the buffer count; the row mode and count (a constant count exactly in constant mode, row mode n only in a
+ * package with a STEP program, tensor views in constant mode); and the byte geometry of view_bytes_ok. */
 static int check_views(const uint8_t *p, const uint8_t *ts, const ampk_prefix_info *pi, ampk_diag *d) {
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), nv = ampk_le32(p + AMPK_P_VIEWS);
     uint32_t nt = ampk_le32(ts), nbuf = meta32(pi, AMPK_M_BUFFER_COUNT);
+    int has_step = (kind_programs(meta32(pi, AMPK_M_MODEL_KIND)) & 1u) != 0;
     const uint8_t *v0 = p + 16 + 16u * np;
     for (uint32_t i = 0; i < nv; i++) {
         const uint8_t *v = v0 + 32u * i;
-        uint32_t target = ampk_le32(v + AMPK_V_TARGET), mode = ampk_le32(v + AMPK_V_MODE);
-        uint32_t stride = ampk_le32(v + AMPK_V_STRIDE), rb = ampk_le32(v + AMPK_V_ROW_BYTES), rows = ampk_le32(v + AMPK_V_ROWS);
+        uint32_t target = ampk_le32(v + AMPK_V_TARGET), mode = ampk_le32(v + AMPK_V_MODE), rows = ampk_le32(v + AMPK_V_ROWS);
         if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE) return reject(d, AMPK_CHK_VIEW, i);
         int tensor = (target & AMPK_VIEW_TENSOR) != 0;
         uint32_t id = target & ~AMPK_VIEW_TENSOR;
         if (tensor ? id >= nt : id >= nbuf) return reject(d, AMPK_CHK_VIEW_TARGET, i);
-        if (mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0) return reject(d, AMPK_CHK_VIEW_ROWS, i);
-        int whole = tensor && ampk_le16(ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF;
-        if (whole ? (stride != 0 || rb != 0 || ampk_le64(v + AMPK_V_OFFSET) != 0) : (rb == 0 || rb > stride)) {
-            return reject(d, AMPK_CHK_VIEW_BYTES, i);
+        if ((mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0) || (mode == AMPK_ROWS_N && !has_step) ||
+            (tensor && mode != AMPK_ROWS_CONST)) {
+            return reject(d, AMPK_CHK_VIEW_ROWS, i);
         }
+        if (!view_bytes_ok(v, ts, tensor, id, rows)) return reject(d, AMPK_CHK_VIEW_BYTES, i);
     }
     return AMPK_OK;
 }
 
-/* Op record framing: a known opcode, reserved bytes zero, at most six operands, each operand's view id below the
- * view count and every unused view slot zero. */
+/* Op record framing: a known opcode, reserved bytes zero, at most six operands, and each operand's view id below
+ * the view count (the view slots past the operand count are not read). */
 static int check_op_records(const uint8_t *p, ampk_diag *d) {
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), no = ampk_le32(p + AMPK_P_OPS), nv = ampk_le32(p + AMPK_P_VIEWS);
     const uint8_t *o0 = p + 16 + 16u * np + 32u * (uint64_t)nv;
@@ -99,13 +130,14 @@ static int check_op_records(const uint8_t *p, ampk_diag *d) {
         }
         for (uint32_t s = 0; s < AMPK_OP_SLOTS; s++) {
             uint32_t vid = ampk_le32(o + AMPK_O_VIEWS + 4u * s);
-            if (s < n ? vid >= nv : vid != 0) return reject(d, AMPK_CHK_OP_RECORD, i);
+            if (s < n && vid >= nv) return reject(d, AMPK_CHK_OP_RECORD, i);
         }
     }
     return AMPK_OK;
 }
 
-/* The MEMPLAN header: the static region and the counts equal to META's, reserved zero, the exact length. */
+/* The MEMPLAN header: the static region and the counts equal to META's, reserved zero and the exact length (as
+ * for PLAN, this also catches a section unlike its descriptor). */
 static int check_memplan_header(const uint8_t *m, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
     if (len < 16) return reject(d, AMPK_CHK_MEMPLAN_HEADER, 16);
     uint32_t nb = ampk_le16(m + AMPK_MP_BUFFERS), nr = ampk_le16(m + AMPK_MP_ROLES);
@@ -118,7 +150,8 @@ static int check_memplan_header(const uint8_t *m, uint64_t len, const ampk_prefi
 }
 
 /* Buffer entries (predicate 1): ids equal to the index, only the persistent flag, reserved zero, an alignment
- * exponent of 6..14, and a nonempty range inside the static region at an offset its alignment divides. */
+ * exponent of 6..14, and a range inside the static region (checked in subtraction form) at an offset its
+ * alignment divides. */
 static int check_buffers(const uint8_t *m, ampk_diag *d) {
     uint32_t nb = ampk_le16(m + AMPK_MP_BUFFERS);
     uint64_t region = ampk_le64(m + AMPK_MP_REGION);
@@ -131,7 +164,7 @@ static int check_buffers(const uint8_t *m, ampk_diag *d) {
             return reject(d, AMPK_CHK_BUFFER_FLAGS, i);
         }
         if (align < AMPK_BUF_ALIGN_MIN || align > AMPK_BUF_ALIGN_MAX) return reject(d, AMPK_CHK_BUFFER_ALIGN, i);
-        if (size == 0 || size > region || off > region - size || (off & (((uint64_t)1 << align) - 1)) != 0) {
+        if (size > region || off > region - size || (off & (((uint64_t)1 << align) - 1)) != 0) {
             return reject(d, AMPK_CHK_BUFFER_PLACE, i);
         }
     }
@@ -213,10 +246,10 @@ int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *me
                        const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *d) {
     d->check = AMPK_CHK_OK;
     d->where = 0;
-    if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_PLAN] < 0 || pi->idx[AMPK_SEC_MEMPLAN] < 0 ||
-        plan_len != pi->sec[pi->idx[AMPK_SEC_PLAN]].size || memplan_len != pi->sec[pi->idx[AMPK_SEC_MEMPLAN]].size ||
-        tensors_len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size) {
-        return AMPK_ERR_ARG;
+    if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_PLAN] < 0 || pi->idx[AMPK_SEC_MEMPLAN] < 0 || tensors_len < 16 ||
+        tensors_len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size ||
+        tensors_len != 16u + 64u * (uint64_t)ampk_le32(tensors) + 16u * (uint64_t)ampk_le32(tensors + 4)) {
+        return AMPK_ERR_ARG; /* not an accepted prefix and TENSORS section */
     }
     int rc;
     if ((rc = check_plan_header(plan, plan_len, pi, d)) != AMPK_OK) return rc;

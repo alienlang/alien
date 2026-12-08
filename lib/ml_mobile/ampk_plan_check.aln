@@ -30,6 +30,10 @@
   ;; A u32 field of the META fixed prefix (at 640 in the prefix).
   (def- meta32 ((p str) (off i64)) -> i64 (u32 p (fx+ 640 off)))
 
+  ;; The size the prefix's descriptor of the first section of kind declares, or -1.
+  (def- kind-size ((p str) (kind i64) (i i64) (count i64)) -> i64
+    (cond ((fx>= i count) -1) ((fx= (u32 p (fx+ 128 (fx* 32 i))) kind) (u64 p (fx+ 128 (fx+ (fx* 32 i) 16)))) (t (kind-size p kind (fx+ i 1) count))))
+
   ;; Whether the prefix's section table has a section of kind.
   (def- has-kind ((p str) (kind i64) (i i64) (count i64)) -> bool
     (cond ((fx>= i count) nil) ((fx= (u32 p (fx+ 128 (fx* 32 i))) kind) t) (t (has-kind p kind (fx+ i 1) count))))
@@ -38,7 +42,8 @@
   (def- first-failure ((thunks (list (fn () ac/Verdict)))) -> ac/Verdict
     (if (null thunks) (ok) (let ((v ((car thunks)))) (if (ok-p v) (first-failure (cdr thunks)) v))))
 
-  ;; The PLAN header: counts equal to META's, the reserved word zero and the exact length.
+  ;; The PLAN header: counts equal to META's, the reserved word zero and the exact length (which the prefix check
+  ;; also requires of the descriptor).
   (def- check-plan-header ((p str) (pl str)) -> ac/Verdict
     (if (fx< (len pl) 16)
       (bad 80 16)
@@ -55,16 +60,24 @@
   (def kind-programs ((kind i64)) -> i64
     (cond ((fx= kind 1) 1) ((fx= kind 2) 3) ((fx= kind 3) 4) ((fx= kind 4) 8) (t 0)))
 
-  ;; Program descriptors from i: kinds 1..4 each once, nonempty ranges that partition the ops in table order.
-  (def- programs-loop ((pl str) (i i64) (np i64) (no i64) (next i64) (seen i64) (want i64)) -> ac/Verdict
+  ;; Program descriptors from i: kinds 1..4 each once, nonempty op ranges inside the op table and disjoint from every
+  ;; earlier descriptor's (in any order), together covering every op.
+  (def- programs-loop ((pl str) (i i64) (np i64) (no i64) (total i64) (seen i64) (want i64)) -> ac/Verdict
     (if (fx>= i np)
-      (if (not (fx= next no)) (bad 82 np) (program-set seen want 1))
+      (if (not (fx= total no)) (bad 82 np) (program-set seen want 1))
       (let* ((e (fx+ 16 (fx* 16 i))) (k (u32 pl e)) (first (u32 pl (fx+ e 4))) (count (u32 pl (fx+ e 8))))
         (cond
           ((or (fx< k 1) (fx> k 4) (not (fx= (u32 pl (fx+ e 12)) 0)) (fx= count 0)) (bad 81 i))
-          ((or (not (fx= first next)) (fx> count (fx- no next))) (bad 82 i))
+          ((or (fx> first no) (fx> count (fx- no first)) (overlaps-earlier pl 0 i first count)) (bad 82 i))
           ((not (fx= (fxand seen (fxshl 1 (fx- k 1))) 0)) (bad 83 k))
-          (t (programs-loop pl (fx+ i 1) np no (fx+ next count) (fxor seen (fxshl 1 (fx- k 1))) want))))))
+          (t (programs-loop pl (fx+ i 1) np no (fx+ total count) (fxor seen (fxshl 1 (fx- k 1))) want))))))
+
+  ;; Whether [first, first + count) meets the op range of a descriptor j < i.
+  (def- overlaps-earlier ((pl str) (j i64) (i i64) (first i64) (count i64)) -> bool
+    (if (fx>= j i)
+      nil
+      (let* ((f (fx+ 16 (fx* 16 j))) (f0 (u32 pl (fx+ f 4))) (fc (u32 pl (fx+ f 8))))
+        (if (and (fx< first (fx+ f0 fc)) (fx< f0 (fx+ first count))) t (overlaps-earlier pl (fx+ j 1) i first count)))))
 
   ;; The program set equals the model kind's, checked from program kind k.
   (def- program-set ((seen i64) (want i64) (k i64)) -> ac/Verdict
@@ -73,26 +86,41 @@
       ((not (fx= (fxand (fxxor seen want) (fxshl 1 (fx- k 1))) 0)) (bad 83 k))
       (t (program-set seen want (fx+ k 1)))))
 
-  ;; View records from i (Section 6.2, Appendix A.5).
-  (def- views-loop ((pl str) (ts str) (i i64) (nv i64) (v0 i64) (nt i64) (nbuf i64)) -> ac/Verdict
+  ;; The (logical rows . layout 0 row bytes) of tensor id of the TENSORS bytes.
+  (def- tensor-rows ((ts str) (id i64)) -> (pair i64 i64)
+    (let* ((e (fx+ 16 (fx* 64 id))) (dt (u16 ts (fx+ e 4)))
+           (elems (cond ((or (fx= dt 0) (fx= dt 1)) 1) ((or (fx= dt 2) (fx= dt 8)) 32) (t 256)))
+           (bytes (cond ((fx= dt 0) 4) ((fx= dt 1) 2) ((fx= dt 2) 18) ((fx= dt 8) 34) ((fx= dt 12) 144) (t 210))))
+      (cons (fx* (u32 ts (fx+ e 20)) (fx* (u32 ts (fx+ e 24)) (u32 ts (fx+ e 28)))) (fx* (fx/ (u32 ts (fx+ e 16)) elems) bytes))))
+
+  ;; The byte geometry of the view at v (Section 6.2): a buffer view has 1 <= row bytes <= stride and an offset
+  ;; below 2^48; a layout 1 to 3 tensor view names the whole tensor; a layout 0 view has stride and row bytes equal
+  ;; to the tensor's row size and a row range inside it.
+  (def- view-bytes-ok ((pl str) (v i64) (ts str) (tensor bool) (id i64) (rows i64)) -> bool
+    (let ((stride (u32 pl (fx+ v 16))) (rb (u32 pl (fx+ v 20))) (off (u64 pl (fx+ v 8))))
+      (if (not tensor)
+        (and (not (fx= rb 0)) (fx<= rb stride) (fx< off 281474976710656))
+        (let* ((tr (tensor-rows ts id)) (trows (car tr)) (rs (cdr tr)))
+          (if (not (fx= (u16 ts (fx+ 16 (fx+ (fx* 64 id) 6))) 0))
+            (and (fx= off 0) (fx= stride 0) (fx= rb 0) (fx= rows trows))
+            (and (fx= stride rs) (fx= rb rs) (fx= (fxmod off rs) 0) (fx<= (fx/ off rs) trows) (fx<= rows (fx- trows (fx/ off rs)))))))))
+
+  ;; View records from i (Section 6.2, Appendix A.5): reserved and mode, target, row mode and count (row mode n only
+  ;; with a STEP program, tensor views constant), then the byte geometry.
+  (def- views-loop ((pl str) (ts str) (i i64) (nv i64) (v0 i64) (nt i64) (nbuf i64) (has-step bool)) -> ac/Verdict
     (if (fx>= i nv)
       (ok)
-      (let* ((v (fx+ v0 (fx* 32 i))) (target (u32 pl v)) (mode (u32 pl (fx+ v 4))) (stride (u32 pl (fx+ v 16)))
-             (rb (u32 pl (fx+ v 20))) (rows (u32 pl (fx+ v 24))) (tensor (not (fx= (fxand target 2147483648) 0)))
-             (id (fxand target 2147483647))
-             (whole (and tensor (fx< id nt) (not (fx= (u16 ts (fx+ 16 (fx+ (fx* 64 id) 6))) 0)))))
+      (let* ((v (fx+ v0 (fx* 32 i))) (target (u32 pl v)) (mode (u32 pl (fx+ v 4))) (rows (u32 pl (fx+ v 24)))
+             (tensor (not (fx= (fxand target 2147483648) 0))) (id (fxand target 2147483647)))
         (cond
           ((or (not (fx= (u32 pl (fx+ v 28)) 0)) (fx> mode 2)) (bad 84 i))
           ((if tensor (fx>= id nt) (fx>= id nbuf)) (bad 85 i))
-          ((if (fx= mode 0) (fx= rows 0) (not (fx= rows 0))) (bad 86 i))
-          ((if whole
-             (or (not (fx= stride 0)) (not (fx= rb 0)) (not (fx= (u32 pl (fx+ v 8)) 0)) (not (fx= (u32 pl (fx+ v 12)) 0)))
-             (or (fx= rb 0) (fx> rb stride)))
-           (bad 87 i))
-          (t (views-loop pl ts (fx+ i 1) nv v0 nt nbuf))))))
+          ((or (if (fx= mode 0) (fx= rows 0) (not (fx= rows 0))) (and (fx= mode 1) (not has-step)) (and tensor (not (fx= mode 0)))) (bad 86 i))
+          ((not (view-bytes-ok pl v ts tensor id rows)) (bad 87 i))
+          (t (views-loop pl ts (fx+ i 1) nv v0 nt nbuf has-step))))))
 
-  ;; Op records from i: a known opcode, reserved zero, at most six operands, used view ids below the view count and
-  ;; unused view slots zero.
+  ;; Op records from i: a known opcode, reserved zero, at most six operands, and each operand's view id below the
+  ;; view count (the slots past the operand count are not read).
   (def- ops-loop ((pl str) (i i64) (no i64) (o0 i64) (nv i64)) -> ac/Verdict
     (if (fx>= i no)
       (ok)
@@ -102,14 +130,14 @@
           (bad 88 i)
           (ops-loop pl (fx+ i 1) no o0 nv)))))
 
-  ;; Whether operand slots from s are valid: below n a view id under nv, at or above it zero.
+  ;; Whether the operand slots from s below n hold view ids under nv.
   (def- slots-ok ((pl str) (at0 i64) (s i64) (n i64) (nv i64)) -> bool
     (cond
-      ((fx>= s 6) t)
-      ((if (fx< s n) (fx>= (u32 pl (fx+ at0 (fx* 4 s))) nv) (not (fx= (u32 pl (fx+ at0 (fx* 4 s))) 0))) nil)
+      ((fx>= s n) t)
+      ((fx>= (u32 pl (fx+ at0 (fx* 4 s))) nv) nil)
       (t (slots-ok pl at0 (fx+ s 1) n nv))))
 
-  ;; The MEMPLAN header: the static region and the counts equal to META's, reserved zero, the exact length.
+  ;; The MEMPLAN header: the static region and the counts equal to META's, reserved zero and the exact length.
   (def- check-memplan-header ((p str) (mp str)) -> ac/Verdict
     (if (fx< (len mp) 16)
       (bad 100 16)
@@ -131,7 +159,7 @@
           ((not (fx= (u32 mp b) i)) (bad 101 i))
           ((or (not (fx= (fxand (u32 mp (fx+ b 4)) -2) 0)) (not (fx= (u32 mp (fx+ b 28)) 0))) (bad 102 i))
           ((or (fx< align 6) (fx> align 14)) (bad 103 i))
-          ((or (fx= size 0) (fx> size region) (fx> off (fx- region size)) (not (fx= (fxand off (fx- (fxshl 1 align) 1)) 0))) (bad 104 i))
+          ((or (fx> size region) (fx> off (fx- region size)) (not (fx= (fxand off (fx- (fxshl 1 align) 1)) 0))) (bad 104 i))
           (t (buffers-loop mp (fx+ i 1) nb region))))))
 
   ;; The roles a model kind binds (bit r for role r), plus TOKENIZER_SCRATCH for a text package with a TOKENIZER.
@@ -197,14 +225,21 @@
       ((and (not (fx= (fxand want (fxshl 1 r)) 0)) (fx= (fxand seen (fxshl 1 r)) 0)) (bad 110 r))
       (t (required-loop want seen (fx+ r 1)))))
 
-  ;; The PLAN and MEMPLAN checks of a package whose prefix (its first 1,152 bytes) and TENSORS section were accepted.
+  ;; The PLAN and MEMPLAN checks of a package whose prefix (its first 1,152 bytes) and TENSORS section were accepted;
+  ;; TENSORS bytes unlike the accepted section give status 1 (AMPK_ERR_ARG), as in the C validator.
   (def check-plan ((p str) (ts str) (pl str) (mp str)) -> ac/Verdict
     (let* ((count (u32 p 12)) (kind (meta32 p 0)))
-      (first-failure
+      (if (or (fx< (len ts) 16) (not (fx= (len ts) (kind-size p 2 0 count))) (not (fx= (len ts) (fx+ 16 (fx+ (fx* 64 (u32 ts 0)) (fx* 16 (u32 ts 4)))))))
+        (ac/make-verdict 1 0 0)
+        (check-plan-parts p ts pl mp count kind))))
+
+  ;; The checks of check-plan in order.
+  (def- check-plan-parts ((p str) (ts str) (pl str) (mp str) (count i64) (kind i64)) -> ac/Verdict
+    (first-failure
         (list (lambda () (check-plan-header p pl))
               (lambda () (programs-loop pl 0 (u32 pl 0) (u32 pl 4) 0 0 (kind-programs kind)))
-              (lambda () (views-loop pl ts 0 (u32 pl 8) (fx+ 16 (fx* 16 (u32 pl 0))) (u32 ts 0) (meta32 p 16)))
+              (lambda () (views-loop pl ts 0 (u32 pl 8) (fx+ 16 (fx* 16 (u32 pl 0))) (u32 ts 0) (meta32 p 16) (not (fx= (fxand (kind-programs kind) 1) 0))))
               (lambda () (ops-loop pl 0 (u32 pl 4) (fx+ 16 (fx+ (fx* 16 (u32 pl 0)) (fx* 32 (u32 pl 8)))) (u32 pl 8)))
               (lambda () (check-memplan-header p mp))
               (lambda () (buffers-loop mp 0 (u16 mp 8) (u64 mp 0)))
-              (lambda () (roles-loop p mp 0 (u16 mp 10) (u16 mp 8) (kind-roles kind (has-kind p 6 0 count)) 0 nil)))))))
+              (lambda () (roles-loop p mp 0 (u16 mp 10) (u16 mp 8) (kind-roles kind (has-kind p 6 0 count)) 0 nil))))))
