@@ -86,6 +86,11 @@
       ((equal name "sec-inspector") 11)
       ((equal name "app-studio") 12)
       ((equal name "alien-ai") 13)
+      ;; Desktop range (ratified domain-ID partition): 14 display (desktop TCB), 15 retired (never named or
+      ;; allocated), 16 media, 17 ui-decode; 18..31 reserved.
+      ((equal name "display") 14)
+      ((equal name "media") 16)
+      ((equal name "ui-decode") 17)
       (t 0)))
 
   ;; Map a stable numeric domain ID to its canonical domain name, or "" if unknown.
@@ -104,6 +109,10 @@
       ((fx= dom-id 11) "sec-inspector")
       ((fx= dom-id 12) "app-studio")
       ((fx= dom-id 13) "alien-ai")
+      ;; Desktop range: 15 is retired and stays unnamed; 18..31 are reserved.
+      ((fx= dom-id 14) "display")
+      ((fx= dom-id 16) "media")
+      ((fx= dom-id 17) "ui-decode")
       (t "")))
 
   ;; ---------------------------------------------------------------------------
