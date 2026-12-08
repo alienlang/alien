@@ -858,18 +858,6 @@
         (and (fx>= elo 512) (fx<= ehi 8704) (fx= (fxand elo 7) 0))
         (and (fx>= elo 8704) (fx<= ehi 8736) (fx= (fxand elo 7) 0)))))
 
-;; Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
-;; (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
-;; yields an internal pointer and must taint the loaded register into `unk-m`).
-(def- xav-a64-tc-plain-load-off-p ((off i64)) -> bool
-  (or (fx= off 144) (fx= off 152) (fx= off 160) (fx= off 168)
-      (fx= off 200) (fx= off 216)
-      (and (fx>= off 232) (fx<= off 256))
-      (and (fx>= off 320) (fx< off 400))
-      (fx= off 496)
-      (and (fx>= off 512) (fx< off 8704))
-      (fx= off 65496)))
-
 ;; Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`.
 (def- xav-a64-store-span ((ins list)) -> (values bool i64 i64 i64)
   (let ((op (car ins)))
@@ -947,7 +935,7 @@
           ((and (eq (car ins) 'stp-pre) (equal ins '(stp-pre 29 30 31 -2))) "")
           ((and (eq (car ins) 'stp-pre) (equal ins '(stp-pre 9 30 31 -2)) (not (fx= (fxand (at st 20) 2) 0))) "")
           ((and (eq op 'str-x) is-tc (fx= tc-off 224)
-                (or (has (at st 15) (xav-i1 ins)) (fx= (xav-i1 ins) 29)))
+                (or (has (at st 15) (xav-i1 ins)) (fx= (xav-i1 ins) 29) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
            "")
           ((and (eq op 'str-x) is-tc (fx= tc-off 208)
                 (or (not (fx= (fxand (fxor crec-m (at st 17)) (xav-bit (xav-i1 ins))) 0))
@@ -1610,6 +1598,7 @@
      (cat fn-name "@" (str idx) ": " what " with unrestored callee-saved register(s) mask=" (str (at st 4))))
     ((xav-a64-hstk-live-p (at st 26))
      (cat fn-name "@" (str idx) ": " what " with own catch record still installed"))
+    ((not (equal (xav-a64-exit-ptr-err st what) "")) (cat fn-name "@" (str idx) ": " (xav-a64-exit-ptr-err st what)))
     (t "")))
 
 ;; Advance exact `tc-ptrs`, `stk-ptrs` (unified entry-SP-relative, framed or unframed), `unk-m`, and catch-record
@@ -1648,11 +1637,10 @@
            ((and (not is-tc) (eq op 'ldr-x) (fx= (xav-i3 ins) 0) (fx< (xav-i2 ins) 31)
                  (not (fx= (fxand (fxor ctop-in crec-in) (xav-bit (xav-i2 ins))) 0)))
             (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))
-           ((not is-tc) (values tc0 stk0 unk0 ctop0 ccand0 crec0))
+           ((not is-tc) (values tc0 stk0 (fxor unk0 (xav-a64-link-taint-mask ins st wmask)) ctop0 ccand0 crec0))
            ((and (eq op 'ldr-x) (fx= (fx+ toff (xav-i3 ins)) 208))
             (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))
-           ((xav-a64-tc-plain-load-off-p (fx+ toff (xav-i3 ins)))
-            (values tc0 stk0 unk0 ctop0 ccand0 crec0))
+           ((xav-a64-tc-plain-load-p ins toff) (values tc0 stk0 unk0 ctop0 ccand0 crec0))
            (t (values tc0 stk0 (fxor unk0 rbit) ctop0 ccand0 crec0)))))
       ((and (or (eq op 'ldp-off) (eq op 'ldp-post))
             (or (fx= (xav-i3 ins) 28) (has tc-in (xav-i3 ins))))
@@ -1697,7 +1685,7 @@
       ((and (or (eq op 'add-r) (eq op 'sub-r) (eq op 'add-ext) (eq op 'sub-ext)) (fx> rbit 0))
        (let* ((rn (xav-i2 ins)) (rm (xav-i3 ins))
               (is-sub (or (eq op 'sub-r) (eq op 'sub-ext)))
-              (has-c (has consts rm))
+              (has-c (and (has consts rm) (fx>= (get consts rm) 0)))
               (delta (if has-c (if is-sub (fx- 0 (get consts rm)) (get consts rm)) 0))
               (pm (fxor (xav-a64-all-ptr-mask st) (if (or (eq op 'add-ext) (eq op 'sub-ext)) (xav-bit 31) 0)))
               (rm-ptr (and (fx< rm 31) (not (fx= (fxand pm (xav-bit rm)) 0)))))
@@ -1718,7 +1706,8 @@
       (t
        (let* ((pm (fxor (xav-a64-all-ptr-mask st) (xav-bit 31)))
               (reads-ptr (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) pm) 0))))
-         (values tc0 stk0 (if reads-ptr (fxor unk0 (fxand wmask 2147483647)) unk0) ctop0 ccand0 crec0))))))
+         (values tc0 stk0 (fxor unk0 (if reads-ptr (fxand wmask 2147483647) (xav-a64-link-taint-mask ins st wmask)))
+                 ctop0 ccand0 crec0))))))
 
 ;; Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
 ;; whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
@@ -2240,7 +2229,7 @@
       (values nil st e-st)
       (bind (e-res nhp-rem) (xav-a64-check-reserved-writes ins st wmask strict-p fn-name idx)
         (let ((e-pol (if (equal e-res "")
-                       (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx)
+                       (xav-a64-inst-policy-err ins st fn-entries local-lbls strict-p fn-name idx)
                        e-res)))
           (if (not (equal e-pol ""))
             (values nil st e-pol)
@@ -2492,7 +2481,9 @@
 
 ;; Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
 ;; unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-;; never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+;; never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
+;; record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
+;; are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
 ;; stack, a dead frame or an sp above the record's.
 (def- xav-a64-unwind-edges ((st vec) h (fn-name str) (idx i64)) -> (values bool list str)
   (cond
@@ -2508,11 +2499,13 @@
            (list (cons (car e)
                    (xav-a64-mk-st hsp t t hfp 32767
                      (xav-a64-inval-cs-slots (map-keys (at st 5)) (at st 5) -1099511627776 hsp -1 -1)
-                     (map) 0 (map) 0 0 0 0 (map) (put (map) 28 0) (map) 0 0 0 0 0 0 255
+                     (map) 0 (map) 0 0 0 0 (map) (put (map) 28 0) (map)
+                     (fxor 66584576 (fxor 512 (fxand (xav-a64-all-ptr-mask st) 268435200))) 0 0 0 0 0 255
                      (if (fx= (map-len (at st 23)) 0)
                        (at st 23)
                        (xav-a64-del-below (at st 23) hsp))
-                     (at st 24) (fxand (at st 25) 66584576) (cons 'h (cdr (cdr h))) 0 (fxand (at st 28) 65280) 0 0)))
+                     (at st 24) (fxor (fxand (at st 25) 66584576) 65536) (cons 'h (cdr (cdr h))) 0 (fxand (at st 28) 65280)
+                     0 0)))
            ""))))))
 
 ;; Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
