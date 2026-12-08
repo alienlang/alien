@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -2616,7 +2617,7 @@ fn xa_be_x64_st_avx2_forms_ok(cs: Val) -> Val {
 /// and store, a 128-bit load and a 256-bit `i64` broadcast.
 // local
 fn xa_be_x64_st_avx2_alloc_src() -> Val {
-    "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (ret))))"
+    "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))"
 }
 
 /// Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
@@ -2629,8 +2630,8 @@ fn xa_be_x64_st_avx2_vmap(ns: Val, i: i64, m: Val) -> Val {
     }
 }
 
-/// Location map (vreg id -> location) of the fixture's values p q o k a b c h n (ids 0..8) from `locs`, nil entries
-/// left unallocated.
+/// Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+/// entries left unallocated.
 // local
 fn xa_be_x64_st_avx2_locs(locs: Val, i: i64, m: Val) -> Val {
     if locs.is_none() {
@@ -2642,33 +2643,37 @@ fn xa_be_x64_st_avx2_locs(locs: Val, i: i64, m: Val) -> Val {
     }
 }
 
-/// Which fixture instructions (indexes 0..5) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+/// Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
 /// of booleans.
 // local
 fn xa_be_x64_st_avx2_bad(insts: Val, valtbl: Val, vmap: Val, locs: Val) -> Val {
-    let lm = xa_be_x64_st_avx2_locs(locs, 0, HashMap::new());
-    vec![
-        xa_be_x64_wide_inst_bad_p(insts[0], valtbl, vmap, lm),
-        xa_be_x64_wide_inst_bad_p(insts[1], valtbl, vmap, lm),
-        xa_be_x64_wide_inst_bad_p(insts[2], valtbl, vmap, lm),
-        xa_be_x64_wide_inst_bad_p(insts[3], valtbl, vmap, lm),
-        xa_be_x64_wide_inst_bad_p(insts[4], valtbl, vmap, lm),
-        xa_be_x64_wide_inst_bad_p(insts[5], valtbl, vmap, lm)
-    ]
+    xa_be_x64_st_avx2_bad_go(insts, valtbl, vmap, xa_be_x64_st_avx2_locs(locs, 0, HashMap::new()), 8, None)
+}
+
+/// Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+// local
+fn xa_be_x64_st_avx2_bad_go(insts: Val, valtbl: Val, vmap: Val, lm: Val, k: i64, acc: Val) -> Val {
+    if (k < 0) {
+        acc
+    } else {
+        xa_be_x64_st_avx2_bad_go(insts, valtbl, vmap, lm, al_wrap((k - 1)), cons(xa_be_x64_wide_inst_bad_p(al_vec_ref(insts, k), valtbl, vmap, lm), acc))
+    }
 }
 
 /// Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
-/// registers only the integer broadcast (no dual-width arm emits one) is reported; a load whose base and offset both
-/// sit in stack slots is reported while one spilled address operand (loaded into r11) is not; a spilled 256-bit result
-/// or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the failure list.
+/// registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+/// whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+/// not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+/// 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+/// failure list.
 // local
 fn xa_be_x64_st_avx2_unlowered() -> Val {
     let pr = xa_air_parse_str(xa_be_x64_st_avx2_alloc_src());
     let fn_ = (if al_truthy(&(head(pr))) { head(xa_air_mod_funcs(tail(pr))) } else { None });
     let insts = (if fn_.is_none() { None } else { xa_air_blk_insts(xa_air_fn_blocks(fn_)[0]) });
     let vt = (if fn_.is_none() { None } else { xa_air_fn_valtbl(fn_) });
-    let vm = xa_be_x64_st_avx2_vmap(vec!["p", "q", "o", "k", "a", "b", "c", "h", "n"], 0, HashMap::new());
-    let rs = vec!["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
+    let vm = xa_be_x64_st_avx2_vmap(vec!["p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"], 0, HashMap::new());
+    let rs = vec!["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"];
     let sl0 = vec![sym("raw-slot"), 0];
     let sl1 = vec![sym("raw-slot"), 1];
     let sl2 = vec![sym("raw-slot"), 2, sym("simd")];
@@ -2685,7 +2690,7 @@ fn xa_be_x64_st_avx2_unlowered() -> Val {
             __th_1
         );
         let __th_3 = cons(
-            if (xa_be_x64_st_avx2_bad(insts, vt, vm, rs) == vec![None, None, None, None, None, true]) {
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, rs) == vec![None, None, None, None, None, true, None, None, true]) {
                 None
             } else {
                 vec![sym("avx2-alloc-regs")]
@@ -2693,7 +2698,7 @@ fn xa_be_x64_st_avx2_unlowered() -> Val {
             __th_2
         );
         let __th_4 = cons(
-            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec![sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]) == vec![true, None, None, None, None, true]) {
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec![sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]) == vec![true, None, None, None, None, true, None, true, true]) {
                 None
             } else {
                 vec![sym("avx2-alloc-both-spilled")]
@@ -2701,7 +2706,7 @@ fn xa_be_x64_st_avx2_unlowered() -> Val {
             __th_3
         );
         let __th_5 = cons(
-            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec![sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]) == vec![None, None, None, None, None, true]) {
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec![sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]) == vec![None, None, None, None, None, true, None, None, true]) {
                 None
             } else {
                 vec![sym("avx2-alloc-base-spilled")]
@@ -2709,7 +2714,7 @@ fn xa_be_x64_st_avx2_unlowered() -> Val {
             __th_4
         );
         cons(
-            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec!["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", None, "xmm4", "xmm5"]) == vec![true, None, true, true, None, true]) {
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec!["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", None, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]) == vec![true, None, true, true, None, true, None, None, true]) {
                 None
             } else {
                 vec![sym("avx2-alloc-vector-spilled")]

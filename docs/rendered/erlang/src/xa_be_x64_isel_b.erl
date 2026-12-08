@@ -2522,8 +2522,9 @@ xa_be_x64_v_bytes(Vty) ->
         false -> 0
     end.
 
-%% Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
-%% for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+%% Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2; the bitwise `v.or` /
+%% integer-lane `v.xor` are vpor / vpxor for every lane width) and 2-address SSE2/SSE for 16-byte vectors; nil for a
+%% lane type without a native form (the lane-emulation lowering handles it).
 xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
     case (Tb =:= 32) of
         true -> case (Opstr =:= "v.add") of
@@ -2582,7 +2583,13 @@ xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
                                 end;
                                 false -> case (Opstr =:= "v.or") of
                                     true -> 174;
-                                    false -> nil
+                                    false -> case (Opstr =:= "v.xor") of
+                                        true -> case al_truthy(xa_be_x64_v_float_p(Ety)) of
+                                            true -> nil;
+                                            false -> 113
+                                        end;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -2709,8 +2716,10 @@ xa_be_x64_v_fast_fma(Args, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
 
 %% Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
 %% vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
-%% destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
-%% pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+%% destination register itself) and 32-byte i32/i64 splats `movq xmm, gpr` (a spilled scalar or literal through r11)
+%% then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
+%% 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
+%% (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
 xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
     Vi = xa_be_x64_vec_info(D0Ty),
     Ety = al_nth(0, Vi),
@@ -2765,17 +2774,21 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
                             _Th2_2 = xa_be_x64_emit([79, Dx, Sg], _Th1_2),
                             xa_be_x64_emit([133, Dx, Dx], _Th2_2)
                     end;
-                    false -> case ((Tb =:= 32) andalso (Ety =:= "i32")) of
+                    false -> case ((Tb =:= 32) andalso ((Ety =:= "i32") orelse (Ety =:= "i64"))) of
                         true -> Sg_1 = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
+                        Bop = case (Ety =:= "i32") of
+                            true -> 166;
+                            false -> 165
+                        end,
                         case (Sg_1 >= 0) of
                             true -> _Th1_3 = St,
                             _Th2_3 = xa_be_x64_emit([79, Dx, Sg_1], _Th1_3),
-                            xa_be_x64_emit([166, Dx, Dx], _Th2_3);
+                            xa_be_x64_emit([Bop, Dx, Dx], _Th2_3);
                             false -> case ((Tag =:= var) orelse (Tag =:= 'imm-i')) of
                                 true -> _Th1_4 = St,
                                 _Th2_4 = xa_be_x64_load_op_gpr(SrcOp, 11, LocMap, Vmap, Fr, nil, nil, _Th1_4),
                                 _Th3 = xa_be_x64_emit([79, Dx, 11], _Th2_4),
-                                xa_be_x64_emit([166, Dx, Dx], _Th3);
+                                xa_be_x64_emit([Bop, Dx, Dx], _Th3);
                                 false -> nil
                             end
                         end;

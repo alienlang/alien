@@ -2569,6 +2569,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/compiler/w13_x64_edge_table_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "avx2-wide-map", "", [
+            repo,
+            need_cd,
+            "avx2wide",
+            xrt_aln_script(repo, "tests/compiler/avx2_wide_map_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p12-typefacts", "", [
             repo,
             need_cd,

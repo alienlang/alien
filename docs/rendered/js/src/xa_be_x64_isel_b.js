@@ -2098,8 +2098,9 @@ function xaBeX64VBytes(vty) {
 }
 
 /**
- * Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
- * for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+ * Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2; the bitwise `v.or` /
+ * integer-lane `v.xor` are vpor / vpxor for every lane width) and 2-address SSE2/SSE for 16-byte vectors; nil for a
+ * lane type without a native form (the lane-emulation lowering handles it).
  */
 function xaBeX64VBinopOpc(opstr, ety, tb) {
   if ((tb === 32n)) {
@@ -2157,6 +2158,12 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
       }
     } else if (al_equal(opstr, "v.or")) {
       return 174n;
+    } else if (al_equal(opstr, "v.xor")) {
+      if (al_truthy(xaBeX64VFloatP(ety))) {
+        return null;
+      } else {
+        return 113n;
+      }
     } else {
       return null;
     }
@@ -2261,8 +2268,10 @@ function xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st) {
 /**
  * Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
  * vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
- * destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
- * pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+ * destination register itself) and 32-byte i32/i64 splats `movq xmm, gpr` (a spilled scalar or literal through r11)
+ * then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
+ * 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
+ * (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
  */
 function xaBeX64VFastBroadcast(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
   const vi = xaBeX64VecInfo(d0Ty);
@@ -2312,17 +2321,18 @@ function xaBeX64VFastBroadcast(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
       const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
       return xaBeX64Emit([133n, dx, dx], __th_2);
     }
-  } else if (((tb === 32n) && al_equal(ety, "i32"))) {
+  } else if (((tb === 32n) && (al_equal(ety, "i32") || al_equal(ety, "i64")))) {
     const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);
+    const bop = (al_equal(ety, "i32") ? 166n : 165n);
     if ((sg >= 0n)) {
       const __th_1 = st;
       const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
-      return xaBeX64Emit([166n, dx, dx], __th_2);
+      return xaBeX64Emit([bop, dx, dx], __th_2);
     } else if ((al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i")))) {
       const __th_1 = st;
       const __th_2 = xaBeX64LoadOpGpr(srcOp, 11n, locMap, vmap, fr, null, null, __th_1);
       const __th_3 = xaBeX64Emit([79n, dx, 11n], __th_2);
-      return xaBeX64Emit([166n, dx, dx], __th_3);
+      return xaBeX64Emit([bop, dx, dx], __th_3);
     } else {
       return null;
     }
