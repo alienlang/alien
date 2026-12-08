@@ -987,6 +987,7 @@ static void rt_etbe_shutdown(RtState *st);
 static void rt_async_ckpt_shutdown(RtState *st);
 static void rt_ep8t_shutdown(RtState *st);
 static void rt_nccl_opt_shutdown(RtState *st);
+static void rt_jba_shutdown(RtState *st);
 
 static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_globals) {
     if (release_globals) pq_cleanup();
@@ -1070,6 +1071,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_nccl_opt_shutdown(st);
     if (release_globals) rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
+    rt_jba_shutdown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
@@ -1259,6 +1261,7 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_ann.h"
 #include "rt_cuda_vision_vit.h"
 #include "rt_cuda_hstu_prefix.h"
+#include "rt_ffi_jagged.h"
 #include "rt_cuda_jagged_attn.h"
 #include "rt_cuda_llama4.h"
 #include "rt_cuda_kimi_fp8.h"
@@ -3803,6 +3806,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_rq_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_grammar_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_jba_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_jagged_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_whisper_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_tts_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);

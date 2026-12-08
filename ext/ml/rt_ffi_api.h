@@ -309,7 +309,8 @@ RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *st, const char *mode, uin
 /* Maximum simultaneous per-context in-process sessions created via alien_ml_ffi_gpu_create. */
 #define RT_FFI_MAX_CONTEXTS 64
 /* Maximum tensors per alien_ml_ffi_{upload,download}_multi* call. */
-#define RT_FFI_MULTI_MAX 1024
+/* Batched upload/download capacity; keep in sync with RT_PLAN_MAX_IO. */
+#define RT_FFI_MULTI_MAX 4096
 
 /* Creates an independent per-context in-process runtime (up to RT_FFI_MAX_CONTEXTS live at once).
  * backend: "cuda", "cpu", "vulkan", or "auto" (NULL = "auto").
@@ -402,6 +403,105 @@ RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *st, int32_t plan_id, co
                                              const void *const *in_host_ptrs, const uint64_t *in_nbytes, int32_t n_in,
                                              int64_t *out_handles, void *const *out_host_ptrs, const uint64_t *out_caps,
                                              uint64_t *out_nbytes, int32_t max_out, int32_t *out_n, uint32_t flags);
+
+#define RT_FFI_DW_AGAIN 2
+#define RT_FFI_DW_EOF 3
+#define RT_FFI_DW_TARGETS 6
+
+typedef struct {
+    uint64_t batch_size, d_dense, n_tables, n_uhm_seqs, uhm_max_len, n_task_labels;
+    uint64_t backend, repeat, sparse_offset_dtype;
+    uint64_t max_sparse_ids, max_uhm_ids, max_frame_bytes, hash_seed;
+} RtFfiDwConfig;
+
+typedef struct {
+    uint64_t sequence, sparse_ids;
+} RtFfiDwBatch;
+
+/* Open and start one regular-file ALDW stream per session. Backends: 0 uses
+ * the session's backend; 1 (CPU) and 2 (CUDA) must match it. The file must stay
+ * immutable through close; config and arrays are copied during this call.
+ * normalization holds d_dense means followed by d_dense inverse stddevs. */
+RT_FFI_API int32_t alien_ml_ffi_dw_open(RtFfiState *handle, const char *path, const RtFfiDwConfig *config,
+                                       const uint64_t *table_rows, uint64_t table_count,
+                                       const double *normalization, uint64_t normalization_count, uint64_t *out_stream);
+/* Poll and copy into six existing, distinct session tensors, in order: BF16
+ * dense, i32/i64 CSR offsets, i64 sparse IDs, i64 padded history, f32 labels,
+ * f32 weights. Zero is allowed only for a column with zero configured capacity.
+ * Targets must hold the configured maximum; only the actual prefix is written
+ * (batch.sparse_ids gives the sparse-ID length). CUDA copies run on the session
+ * compute stream; order any external use after that stream, as for other ops.
+ * AGAIN and EOF do not modify targets or *out. Validation errors do not consume
+ * a batch. A copy failure can consume a batch and partially write targets. */
+RT_FFI_API int32_t alien_ml_ffi_dw_next_batch(RtFfiState *handle, uint64_t stream, const uint64_t *targets,
+                                             uint64_t target_count, RtFfiDwBatch *out);
+/* Stop and drain before returning. Destroy also closes the session's stream.
+ * An unbindable CUDA context or an unreleased CUDA lease leaves it live for
+ * retry; a CUDA drain failure retires the stream but reports a CUDA error. */
+RT_FFI_API int32_t alien_ml_ffi_dw_close(RtFfiState *handle, uint64_t stream);
+
+#ifndef ALIEN_ML_RT_FFI_SHAMPOO_DECLS
+#define ALIEN_ML_RT_FFI_SHAMPOO_DECLS
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Shampoo grafting modes (match rt_shampoo_graft_t). */
+#define RT_FFI_SHAMPOO_GRAFT_ADAM    0u
+#define RT_FFI_SHAMPOO_GRAFT_RMSPROP 1u
+
+/* Shampoo block and root iteration limits (match rt_cuda_shampoo.h). */
+#define RT_FFI_SHAMPOO_DEFAULT_BLOCK  128u
+#define RT_FFI_SHAMPOO_MAX_BLOCK      1024u
+#define RT_FFI_SHAMPOO_MAX_ITERATIONS 64u
+
+/* AdamClippy V3 step options (fixed 40-byte ABI, field-aligned with rt_adam_clippy_options_t). */
+typedef struct {
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    float grad_scale;
+    float gamma1;
+    float gamma2;
+    uint64_t step; /* 1-based step index (>= 1); betas must stay fixed across steps. */
+} RtFfiAdamClippyOpts;
+
+/* Distributed Shampoo step options (fixed 28-byte ABI). */
+typedef struct {
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    uint32_t graft;           /* RT_FFI_SHAMPOO_GRAFT_ADAM (0) or RT_FFI_SHAMPOO_GRAFT_RMSPROP (1) */
+    uint32_t root_iterations; /* 0 = adaptive up to 64, else 1..64 */
+} RtFfiShampooOpts;
+
+RT_FFI_API int32_t alien_ml_ffi_adam_clippy_step(RtFfiState *st, uint64_t weights_h, uint64_t shadow_h,
+                                                 uint64_t grad_h, uint64_t m_h, uint64_t v_h, uint64_t v_max_h,
+                                                 const RtFfiAdamClippyOpts *opts);
+
+RT_FFI_API int32_t alien_ml_ffi_shampoo_create(RtFfiState *st, uint32_t rows, uint32_t cols, uint32_t block,
+                                               uint32_t rank, uint32_t world, uint64_t *out_shampoo_h);
+
+RT_FFI_API int32_t alien_ml_ffi_shampoo_step(RtFfiState *st, uint64_t shampoo_h, uint64_t weights_h, uint64_t grad_h,
+                                             const RtFfiShampooOpts *opts);
+
+RT_FFI_API int32_t alien_ml_ffi_shampoo_destroy(RtFfiState *st, uint64_t shampoo_h);
+
+RT_FFI_API int32_t alien_ml_ffi_rowwise_adagrad_step(RtFfiState *st, uint64_t weights_h, uint64_t acc_h,
+                                                     uint64_t indices_h, uint64_t grad_h,
+                                                     uint32_t rows, uint32_t cols, uint32_t count,
+                                                     float lr, float eps, float weight_decay);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ALIEN_ML_RT_FFI_SHAMPOO_DECLS */
 
 #ifdef __cplusplus
 }
