@@ -118,7 +118,7 @@ Every failure string is `CODE: detail` with one registry code. `(os-err-code s)`
 | `ERR_STATE` | Operation invalid in the current lifecycle, frame or transfer state. |
 | `ERR_MOVED` | Frame handle used after move, release, unmap, abort or reclamation (told only to the frame's owner or a tombstoned former owner, section 6.3). |
 | `ERR_PERM` | Not the owner, not the required principal, a handle not issued by the scheduler, or a frame handle the caller does not hold. |
-| `ERR_ENOENT` / `ERR_EXIST` | Missing file or directory; file exists on create, or file/directory conflict. |
+| `ERR_ENOENT` / `ERR_EXIST` | Missing file, directory, or DNS name; file exists on create, or file/directory conflict. |
 | `ERR_CAS` | `(boot_id, expected_rev)` precondition failed. |
 | `ERR_QUOTA` | Per-file, total byte, or file-count quota exceeded. |
 | `ERR_RO` | Immutable prefix or the `framed_ro` latch forbids the operation. |
@@ -132,6 +132,9 @@ Every failure string is `CODE: detail` with one registry code. `(os-err-code s)`
 | `ERR_ROLLBACK` | A floor, epoch or freshness record would move backwards, or a same-generation fork or an unauthorized successor was presented. |
 | `ERR_DEV_FAULT` | Device-reported failure, bus or IOMMU fault, or quarantine ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Section 4.2). |
 | `ERR_DEV_TIMEOUT` | A bounded device wait expired (HW-HAL design Section 4.2). |
+| `ERR_NET_RESET` | A network transport, TLS handshake, or interface reset or refused the connection ([AlienNet](ALIEN-OS-NETWORKING-DESIGN.md) Section 11). |
+| `ERR_NET_TIMEOUT` | A network resolution, connect, handshake, read, write, or persist deadline expired. |
+| `ERR_NET_PROTO` | A network peer or resolver violated a protocol or framing rule. |
 
 ### 3.3 Exact 52-bit Counters & Length Bounds
 
