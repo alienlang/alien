@@ -26,7 +26,7 @@
  *
  * All launch verbs are stream-ordered and CUDA-Graph capturable once DN_PREPARE has run.
  * RT_DN_PTX is generated from the CUDA C reference source in the `#if 0` block below
- * via `tools/scripts/verify_ptx_repro.py --write rt_cuda_deltanet` and checked by `make ptx-check`.
+ * via `tools/scripts/verify-ptx-repro.aln --write rt_cuda_deltanet` and checked by `make ptx-check`.
  */
 #ifndef ALIEN_ML_RT_CUDA_DELTANET_H
 #define ALIEN_ML_RT_CUDA_DELTANET_H
