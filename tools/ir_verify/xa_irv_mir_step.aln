@@ -855,7 +855,7 @@
            (t
             (let* ((poff (fx+ rsp 8))
                    (rtag (if (and framed (fx<= poff -16)) (xav-rs-get rslots poff) nil))
-                   (nfl (cond ((fx= r 5) (xav-flag-clr f4 2623))
+                   (nfl (cond ((fx= r 5) (xav-flag-clr f4 35391))
                               ((and is-cp-pop (not (fx= (xav-amir-cs-saved-bit r) 0)))
                                (xav-flag-clr (xav-flag-clr f4 (xav-amir-cs-saved-bit r)) 512))
                               (t (xav-flag-clr f4 512))))
@@ -898,16 +898,17 @@
          (gc-lo (fx* -8 (fx+ nslots 1)))
          (nhi (if (fx> (xav-hi flags) nslots) (xav-hi flags) nslots)))
     (cond
-      ;; mov rbp, rsp (1 5 4)
+      ;; mov rbp, rsp (1 5 4): rbp names this frame again, so flag 32768 (freed header) gives way to framed
       ((and (fx= op 1) (fx= (xav-i1 ins) 5) (fx= (xav-i2 ins) 4))
        (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
-                   rsp nslots (xav-flag-set f4 1) am1 b1 vk rslots soffs1 aux1 nfx fpm1 ubnds um cd1) nil))
-      ;; mov rsp, rbp (1 4 5)
+                   rsp nslots (xav-flag-clr (xav-flag-set f4 1) 32768) am1 b1 vk rslots soffs1 aux1 nfx fpm1 ubnds um
+                   cd1) nil))
+      ;; mov rsp, rbp (1 4 5): frees [rbp-8] while rbp still names this frame until `pop rbp` (flag 32768)
       ((and (fx= op 1) (fx= (xav-i1 ins) 4) (fx= (xav-i2 ins) 5))
        (if (not (and framed rbp-saved))
          (values nil st (cat fn-name "@" (str idx) ": illegal mov rsp, rbp"))
          (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
-                     -8 nslots (xav-flag-clr f4 2619) am1 b1 vk 0 nil aux1 nfx
+                     -8 nslots (xav-flag-set (xav-flag-clr f4 2619) 32768) am1 b1 vk 0 nil aux1 nfx
                      (xav-amir-nhr-teardown-fpm fpm1) ubnds um cd1) nil)))
       ;; sub rsp, k (12 4 k)
       ((and (fx= op 12) (fx= (xav-i1 ins) 4))
@@ -1006,6 +1007,24 @@
                 (xav-amir-st-cfi nst (fxor (at nst 14) fkeep) (at nst 15) (at nst 16)))
               nst)))))))
 
+;; "" or why call or trap transfer `op` to `tgt` (state `st` before it) may reach rt_restore_heap_regs, which reloads r12
+;; and r13 as the `[rbp-8]` word of every frame on the rbp chain names, while rbp names this frame but `[rbp-8]` is not
+;; its verified prologue word, so a word earlier code left there (a forged `0x5A5A5A__`) would hijack r12/r13. After
+;; `mov rbp, rsp` (rsp -8) until the prologue push-i, only a `call` of a trap may run: its own return address fills
+;; `[rbp-8]` (the compiler's trap frame `push rbp; mov rbp, rsp; call trap`). After `mov rsp, rbp` frees the word,
+;; nothing may until `pop rbp` (flag 32768).
+(def- xav-amir-fp-hdr-err ((st xai-amir-st) (op i64) tgt (fn-name str) (idx i64)) -> str
+  (let ((fl (at st 2)))
+    (cond
+      ((and (xav-flag-pm fl 1) (not (xav-flag-pm fl 2))
+            (not (and (fx= op 9) (fx= (at st 0) -8) (xav-trap-label-p tgt))))
+       (cat fn-name "@" (str idx) ": R4 violation: call/trap " (if (null tgt) "<indirect>" (str tgt))
+            " before the prologue push-i writes the frame header [rbp-8]"))
+      ((xav-flag-pm fl 32768)
+       (cat fn-name "@" (str idx) ": R4 violation: call/trap " (if (null tgt) "<indirect>" (str tgt))
+            " after mov rsp, rbp freed the frame header [rbp-8] that rbp still names"))
+      (t ""))))
+
 ;; Check whether a call or trap transfer to `tgt` is permitted while `r12`/`r13` is borrowed (`fpm[38]` or
 ;; `fpm[39] != 0`): framed `0x5A5A5A__` callers allow `rt_restore_heap_regs`-backed noreturn traps and `mir-nhr`
 ;; callees; unframed compact `push r12`/`r13` callers allow only trap-free `mir-nhr` callees (`tk == 0`), or
@@ -1079,6 +1098,8 @@
                            (if (null tgt) "<indirect>" tgt) " before declared r12/r13 save")))
       ((not (equal nhr-cerr ""))
        (values nil st nhr-cerr))
+      ((and (not is-gc-call) (not (equal (xav-amir-fp-hdr-err st op tgt fn-name idx) "")))
+       (values nil st (xav-amir-fp-hdr-err st op tgt fn-name idx)))
       ((and is-trap (not (equal perr ""))) (values nil st perr))
       (is-trap (values t (xav-amir-st-fin ins prev-ins st sw l2b code-lbls st) nil))
       ((and is-gc-call (not (and framed has-pushi)))
@@ -1136,7 +1157,8 @@
       (and (fx> (map-len fpm1) 0) (not (fx= (get-or fpm1 39 0) 0)))))
 
 ;; Shared trap-jump check for `jcc` (`op 5/6`) and `jmp` (`op 7/8`): verifies `rt_unwind_return` delivery,
-;; declared `r12`/`r13` saves, and `xav-amir-nhr-call-err` in a single evaluation. Returns `""` on pass or why.
+;; declared `r12`/`r13` saves, the frame header word (xav-amir-fp-hdr-err) and `xav-amir-nhr-call-err` in a single
+;; evaluation. Returns `""` on pass or why.
 (def- xav-amir-trap-jmp-err ((op i64) tgt (st xai-amir-st) (framed bool) (fpm xai-fp-map)
                              (rt-tbls list) (fn-name str) (idx i64)) -> str
   (cond
@@ -1144,6 +1166,8 @@
      (cat fn-name "@" (str idx) ": " (xav-amir-deliver-err st 1)))
     ((and (xav-trap-label-p tgt) (xav-amir-nhr-unsaved-decl-p fpm))
      (cat fn-name "@" (str idx) ": R4 violation: trap jump " (str tgt) " before declared r12/r13 save"))
+    ((and (xav-trap-label-p tgt) (not (equal (xav-amir-fp-hdr-err st op tgt fn-name idx) "")))
+     (xav-amir-fp-hdr-err st op tgt fn-name idx))
     ((xav-trap-label-p tgt)
      (xav-amir-nhr-call-err op tgt framed fpm t nil rt-tbls fn-name idx))
     (t "")))
@@ -1477,6 +1501,15 @@
     (xav-amir-skip-lbls imap (fx+ idx 1) end)
     idx))
 
+;; True when flag-only `cmp`/`test` `ins` (op 10, 13, 22 or 28) reads r12 or r13 in a mir-nhr function. It must then
+;; step through xav-amir-nhr-read-err: a chain of such compares and branches rebuilds all 64 bits of a caller's unsaved
+;; heap register in an untainted register.
+(def- xav-amir-nhr-flag-read-p ((ins list) (op i64) (rt-tbls list) (fn-name str)) -> bool
+  (and (let ((a (xav-i1 ins)))
+         (or (equal a 12) (equal a 13)
+             (and (or (fx= op 22) (fx= op 28)) (let ((b (xav-i2 ins))) (or (equal b 12) (equal b 13))))))
+       (let ((mnhr (xav-rt-tbl rt-tbls 5 nil))) (and (not (null mnhr)) (has mnhr fn-name)))))
+
 ;; Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting the catch edges of its throw points
 ;; into the handler of the innermost catch record this function installed (xav-amir-throw-edge).
 ;; `next-tail-k` is the MV count (`2..8`) of the block's sole fallthrough `xav-amir-catch-ret-tail-p` successor (or `0`
@@ -1561,9 +1594,12 @@
             (cur-vk (at st 5))
             (cur-aux (at st 8))
             (cur-nfx (at st 9)))
-       ;; Fast path: labels, nop/align, flag-only cmp/test, and local jcc/jmp outside GC prologue leave `st`, `lrip`, and `catch-edges` unchanged.
+       ;; Fast path: labels, nop/align, flag-only cmp/test, and local jcc/jmp outside GC prologue leave `st`, `lrip`,
+       ;; and `catch-edges` unchanged; a cmp/test of r12 or r13 in a mir-nhr function steps (xav-amir-nhr-flag-read-p).
        (if (and (not (xav-flag-pm (at st 2) 512))
-                (or (fx= op 0) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28) (fx= op 75) (fx= op 191)
+                (or (fx= op 0) (fx= op 75) (fx= op 191)
+                    (and (or (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28))
+                         (not (xav-amir-nhr-flag-read-p ins op rt-tbls fn-name)))
                     (and (or (fx= op 5) (fx= op 6)) (has l2b (xav-lbl-key (xav-i2 ins))))
                     (and (or (fx= op 7) (fx= op 8)) (has l2b (xav-lbl-key (xav-i1 ins))))))
          (xav-amir-exec-blk (fx+ idx 1) end imap st fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls catch-edges ins
