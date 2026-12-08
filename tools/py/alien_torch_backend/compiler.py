@@ -2514,7 +2514,16 @@ class _FastTritonKernelModule(torch.nn.Module):
         dyn_grid: Optional[List[Any]] = None,
     ) -> Any:
         if self._is_functional:
-            if self._inplace_keys and not self._has_tensor_bases and not tensor_bases:
+            if (
+                self._inplace_keys
+                and not self._has_tensor_bases
+                and not tensor_bases
+                and all(
+                    (k in self._inplace_keys)
+                    or (isinstance(kwargs.get(k), torch.Tensor) and kwargs[k].is_contiguous())
+                    for k in self._tensors_to_clone
+                )
+            ):
                 run_kw = {
                     k: (v if k in self._inplace_keys else (v.clone() if k in self._tensors_to_clone else v))
                     for k, v in kwargs.items()
@@ -2584,14 +2593,17 @@ class _FastTritonKernelModule(torch.nn.Module):
                     _, cfg_kw = hit
                     merged_meta = {**all_named, **cfg_kw}
                     g = grid_fn(merged_meta) if callable(grid_fn) else grid_fn
-                    self._kernel.fn[g](*pos_args, **rem_kw, **rem_const, **cfg_kw)
+                    merged_kw = {**rem_const, **rem_kw, **cfg_kw}
+                    self._kernel.fn[g](*pos_args, **merged_kw)
                 else:
                     self._kernel[grid_fn](*pos_args, **rem_kw, **rem_const)
                     best_cfg = self._kernel.cache.get(auto_key)
                     if best_cfg is not None and not getattr(best_cfg, "pre_hook", None):
                         try:
                             cfg_kw = dict(best_cfg.all_kwargs())
-                            self._cfg_cache[ckey] = (best_cfg, cfg_kw)
+                            pos_taken_names = {self._pos_plan[i][1] for i in range(n_pos_taken)}
+                            if not any(ck in pos_taken_names for ck in cfg_kw):
+                                self._cfg_cache[ckey] = (best_cfg, cfg_kw)
                         except Exception:
                             pass
             else:
