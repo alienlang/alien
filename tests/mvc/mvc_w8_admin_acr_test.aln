@@ -8,7 +8,8 @@
 ;;; row-pair noninterference, dense tenant-first pages, tenant-scoped /admin/_audit unaffected by many global
 ;;; entries, multi-page non-unique search, the projected cell bound, a refused step-up 403 before any pk parse or
 ;;; Writer read, no validator on read-only shows, the boot check (including a live-only unique index on a tenant
-;;; :edit column), and the finite mvc-boot-local and mvc-serve-unified-wrapped hosts.
+;;; :edit column), a mutation bound to a GET route (405, never acting without the CSRF check), a 422 whose field failed
+;;; two validators (one JSON member per field), and the finite mvc-boot-local and mvc-serve-unified-wrapped hosts.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_admin_acr_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_admin_acr_test.aln --run main
@@ -52,12 +53,12 @@
   (:col token str :permit (create update) :expose nil :secret t :validate ((required)) :default "")
   (:col updated-at i64 :permit (create) :expose t :default 0))
 
-;; Global plans: non-unique searchable name, editable unique code and price.
+;; Global plans: non-unique searchable name, editable unique code (two validators) and price.
 (sc/defschema Plan
   (:table-id 41)
   (:pk id i64 :auto t :expose t)
   (:col name str :permit (create) :expose t :index :ordered)
-  (:col code str :permit (create update) :expose t :validate ((length 1 16)))
+  (:col code str :permit (create update) :expose t :validate ((length 1 16) (format "^[A-Z0-9]+$")))
   (:col price i64 :permit (create update) :expose t :validate ((range 0 1000000)))
   (:col token str :permit (create) :expose nil :secret t :default "")
   (:unique-index code))
@@ -155,7 +156,8 @@
     (mvc/make-mvcresp (mvc/mvcresp-web (ctrl/redirect-to "/"))
       (mvc/make-sessiondata (mvc/sessiondata-sid s) uid ep (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil) (mvc/FlashNone))))
 
-;; Routes: home, login and the console under /admin (POST reaches update for JSON clients).
+;; Routes: home, login and the console under /admin (POST reaches update for JSON clients). The GET .../delete route
+;; deliberately misbinds destroy to a safe method, which the console must refuse with 405.
 (routes/defroutes app-routes ((d AppDeps))
   (:effects !io !actors)
   (:get "/" home)
@@ -168,7 +170,8 @@
     (:get "/:table/:id<i64>/edit" (AppAdmin edit))
     (:put "/:table/:id<i64>" (AppAdmin update))
     (:post "/:table/:id<i64>" (AppAdmin update) :as admin-post)
-    (:delete "/:table/:id<i64>" (AppAdmin destroy))))
+    (:delete "/:table/:id<i64>" (AppAdmin destroy))
+    (:get "/:table/:id<i64>/delete" (AppAdmin destroy) :as admin-get-delete)))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Helpers
@@ -397,6 +400,7 @@
     (st-is "repeated :edit field 400" (put-form h op path tag (list (cons "u-title" "a") (cons "u-title" "b")) nil) 400)
     (st-is "field on a delete 400" (post h op path (list (cons "u-_method" "DELETE") (cons "u-_if_match" tag) (cons "u-title" "a")) nil) 400)
     (chk "400 body of an unknown field is fixed" (equal (http/httpreply-body (put-form h op path tag (list (cons "u-zzz" "1")) nil)) "unknown field"))
+    (st-is "destroy bound to a GET route 405 despite a valid If-Match" (rq h op "GET" (cat path "/delete") (list (cons "If-Match" tag)) "") 405)
     (chk "refused requests wrote and audited nothing" (and (fx= (audit-count repo) a0) (doc-intact-p repo pk "mine" 1 1)))
     t))
 
@@ -541,6 +545,9 @@
          (_back (set-marker repo 12 4000000000))
          (ok (put-form h op path (im 41 pa 1) (list (cons "u-price" "15")) (jh))))
     (st-is "unique collision 409" dup 409)
+    (chk "a field failing two validators is one canonical JSON member"
+      (equal (bod (put-form h op path (im 41 pa 2) (list (cons "u-code" "lowercase-and-far-too-long")) (jh)))
+             "{\"errors\":{\"code\":[\"code has an invalid length\",\"code has an invalid format\"]}}"))
     (st-is "expired marker beats the unique collision (403)" exp-dup 403)
     (st-is "expired marker 403" exp-ok 403)
     (st-is "no step-up marker 403" none 403)
@@ -679,10 +686,16 @@
     (chk "views are non-empty" (fx> (len (car v1)) 10))
     (chk "responses for rows differing only in secrets are byte-identical" (equal v1 v2))))
 
-;; The generated edit form: CSRF forms for PUT and DELETE carrying _if_match, inputs for exactly the :edit columns.
+;; The generated edit form: CSRF forms for PUT and DELETE carrying _if_match, inputs for exactly the :edit columns,
+;; and a textarea (never a newline-stripping text input) for a multi-line :edit value.
 (def- test-form ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
-  (let* ((pk (put-doc repo 1 "form" (sentinel))) (op (login-as h 10)) (r (fetch h op (cat "/admin/doc/" (str pk) "/edit") nil)) (b (bod r)))
+  (let* ((pk (put-doc repo 1 "form" (sentinel))) (op (login-as h 10)) (r (fetch h op (cat "/admin/doc/" (str pk) "/edit") nil)) (b (bod r))
+         (ml (car (wr repo (list (mdl/OpPutRow (doc-table-id) (doc->dbrow (make-doc 0 1 "multi" "\nline1\r\nline2\n" (sentinel) 7 1)) (doc-table-id))))))
+         (mb (bod (fetch h op (cat "/admin/doc/" (str ml) "/edit") nil))))
     (st-is "edit form" r 200)
+    (chk "multi-line :edit value in a textarea with the parser-dropped leading LF"
+      (and (has-p mb "<textarea id=\"u-body\" name=\"u-body\">\n\nline1\r\nline2\n</textarea>") (has-p mb "name=\"u-title\" value=\"multi\"")
+           (not (has-p mb "name=\"u-body\" value="))))
     (chk "forms carry _if_match" (and (fx= (count-of b "name=\"u-_if_match\"" 0 0) 2) (has-p b (cat "&quot;40-" (str pk) "-1&quot;"))))
     (chk "forms carry _csrf and the method override" (and (fx= (count-of b "name=\"u-_csrf\"" 0 0) 2) (has-p b "value=\"PUT\"") (has-p b "value=\"DELETE\"")))
     (chk "inputs for exactly the :edit columns" (and (has-p b "name=\"u-title\"") (has-p b "name=\"u-body\"") (not (has-p b "u-token")) (not (has-p b "name=\"u-ws\""))))
