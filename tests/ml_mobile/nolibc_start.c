@@ -124,6 +124,11 @@ unsigned long hx_getauxval(unsigned long type) {
     return 0;
 }
 
+/* The libc entry ext/ml_mobile/ampk_cpu.c calls for CPU features on Linux. */
+unsigned long getauxval(unsigned long type) {
+    return hx_getauxval(type);
+}
+
 /* Called from _start with the initial stack pointer: argc, argv[], NULL, envp[], NULL, auxv[]. */
 void hx_cstart(long *sp);
 
