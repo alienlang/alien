@@ -129,6 +129,15 @@
           (strip-cred-hdrs (cdr hs) acc)
           (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
 
+  ;; Strip target-specific conditional validators (If-None-Match) on same-origin redirects (RFC 9110 §13.1.2).
+  (def- strip-cond-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((k (bytes-ascii-downcase (car (car hs)))))
+        (if (equal k "if-none-match")
+          (strip-cond-hdrs (cdr hs) acc)
+          (strip-cond-hdrs (cdr hs) (cons (car hs) acc))))))
+
   ;; Trim ASCII OWS (space/tab) around Content-Encoding token to match `browser.decode/decode-content-encoding`.
   (def- trim-ce-lo ((s str) (i i64) (n i64)) -> i64
     (if (and (< i n) (let ((b (byte s i))) (or (= b 32) (= b 9)))) (trim-ce-lo s (+ i 1) n) i))
@@ -239,7 +248,7 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok _)
                          (let* ((same? (u/origin-same? orig (u/safeurl-origin next-su)))
-                                (hdrs1 (if same? hdr-pairs (strip-cred-hdrs hdr-pairs nil)))
+                                (hdrs1 (if same? (strip-cond-hdrs hdr-pairs nil) (strip-cred-hdrs hdr-pairs nil)))
                                 (has-pin? (fx> (len (get-or tls-opts 'pin "")) 0)))
                            (cond
                              ((and check-sse? (not (null tab-orig))
