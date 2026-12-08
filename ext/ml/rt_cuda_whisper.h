@@ -31,7 +31,7 @@
  *   WHISPER_RANDN_F16 out seed mean std
  *
  * RT_WHISPER_PTX is generated from whisper_kernels.cu below via
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_whisper
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_whisper
  * (nvcc 12.8 -ptx -arch=sm_80 -std=c++17 -O3; verified 0 spills sm_80 & sm_90).
  * ------------------------------------------------------------------------- */
 
