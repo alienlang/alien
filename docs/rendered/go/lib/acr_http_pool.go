@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 14 structs | 50 effectful]
+// [Alien pure view (go) | 96 fns, 17 structs | 62 effectful]
 // effects: spawn=3
 package acr_http_pool
 
@@ -203,7 +203,9 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_pool
 
-// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close
+// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close, httppoolreqopts, make-httppoolreqopts, httppoolreqopts-p, httppoolreqopts-deadline-ns, httppoolreqopts-max-header-bytes, httppoolreqopts-max-response-bytes, httppoolreqopts-no-reuse, http-pool-req-opts-default, httppoolrespex, make-httppoolrespex, httppoolrespex-p, httppoolrespex-status, httppoolrespex-header-list, httppoolrespex-head-bytes, httppoolrespex-body, httppoolerr, poolerrinvalid, poolerrtrust, poolerrconnect, poolerrtlsorconnect, poolerrreset, poolerrtimeout, poolerrheadtoolarge, poolerrbodytoolarge, poolerrprotocol, poolerrclosed, http-pool-request-pinned-ex
+
+// import result as res
 
 // import acr_net as net
 
@@ -395,6 +397,19 @@ func nextTok(pool HttpPool) int64 {
 			return t0
 		}
 		panic("non-exhaustive")
+	}
+}
+
+// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
+// (no monitor): whether a local pid names a live actor.
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
 	}
 }
 
@@ -1523,9 +1538,9 @@ func h2ReleaseSlot(slots []H2Slot, slotId int64, health AlSym, closing bool, now
 // !caps: (!io !actors !try)
 func releaseH2Core(st PoolSt, origin string, slotId int64, health AlSym, now int64) PoolSt {
 	o := alMapGetOr(poolstOrigins(st), origin, emptyOrigin())
-	res := h2ReleaseSlot(originstH2Slots(o), slotId, health, poolstClosing(st), now, nil)
-	deadCli := alHead(res)
-	o1 := originstWithH2Slots(o, alTail(res))
+	res_2 := h2ReleaseSlot(originstH2Slots(o), slotId, health, poolstClosing(st), now, nil)
+	deadCli := alHead(res_2)
+	o1 := originstWithH2Slots(o, alTail(res_2))
 	if (!(deadCli == nil)) {
 		closeH2Async(deadCli)
 	}
@@ -1937,7 +1952,7 @@ func exchangeHttp(fd int64, host string, port int64, method string, path string,
 					return []any{nil, nil, alAnd(reused, func() any { return (msLeft(deadlineNs) > 5) })}
 				} else {
 					rem2 := msLeft(deadlineNs)
-					res := hc.readHttpResponseCap(
+					res_2 := hc.readHttpResponseCap(
 						fd,
 						first,
 						method,
@@ -1945,11 +1960,11 @@ func exchangeHttp(fd int64, host string, port int64, method string, path string,
 						16,
 						cap_2,
 					)
-					rm := alHead(res)
+					rm := alHead(res_2)
 					if (rm == nil) {
 						return []any{nil, nil, nil}
 					} else {
-						return []any{respMapToStruct(rm, reused, nil), alTail(res), nil}
+						return []any{respMapToStruct(rm, reused, nil), alTail(res_2), nil}
 					}
 				}
 			}
@@ -2658,8 +2673,8 @@ func h2RequestUntil(cli h2.H2client, method string, path string, headers map[str
 // !caps: (!io !fs-ro !actors !try)
 func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, auth string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, topts map[AlSym]string, slotId int64, cli h2.H2client, reused bool, resumed bool, canRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
 	coord := httppoolCoord(pool)
-	res := h2RequestUntil(cli, method, path, headers, body, deadlineNs)
-	_ = res
+	res_2 := h2RequestUntil(cli, method, path, headers, body, deadlineNs)
+	_ = res_2
 	if false {
 		safeSend(
 			coord,
@@ -3067,6 +3082,534 @@ func httpPoolClose(pool HttpPool) bool {
 		}()
 		send(httppoolTokGen(pool), TokStop{})
 		return ok
+	}
+}
+
+// Options of http-pool-request-pinned-ex: absolute monotonic deadline (net/acr-monotonic-ns), wire head cap
+// (1..1 MiB, cumulative over interim heads), body cap (0 keeps 16 MiB) and no-reuse (fresh, closed after use).
+type HttpPoolReqOpts struct {
+	DeadlineNs int64
+	MaxHeaderBytes int64
+	MaxResponseBytes int64
+	NoReuse bool
+}
+
+func makeHttppoolreqopts(deadlineNs int64, maxHeaderBytes int64, maxResponseBytes int64, noReuse bool) HttpPoolReqOpts {
+	return HttpPoolReqOpts{DeadlineNs: deadlineNs, MaxHeaderBytes: maxHeaderBytes, MaxResponseBytes: maxResponseBytes, NoReuse: noReuse}
+}
+
+// Typed pinned response: status, raw header lines in wire order, the final head's raw byte count and the body.
+type HttpPoolRespEx struct {
+	Status int64
+	HeaderList []struct{ Head string; Tail string }
+	HeadBytes int64
+	Body string
+}
+
+func makeHttppoolrespex(status int64, headerList []struct{ Head string; Tail string }, headBytes int64, body string) HttpPoolRespEx {
+	return HttpPoolRespEx{Status: status, HeaderList: headerList, HeadBytes: headBytes, Body: body}
+}
+
+// Typed pinned failure. PoolErrTrust is a pre-I/O TLS policy refusal; PoolErrTlsOrConnect is every nil of the
+// crypto-owned TLS connector (never retried); only plaintext dials report the retryable PoolErrConnect.
+type HttpPoolErr interface {
+	isHttpPoolErr()
+}
+
+type PoolErrInvalid struct {
+	Why string
+}
+
+func (PoolErrInvalid) isHttpPoolErr() {}
+
+type PoolErrTrust struct{}
+
+func (PoolErrTrust) isHttpPoolErr() {}
+
+type PoolErrConnect struct{}
+
+func (PoolErrConnect) isHttpPoolErr() {}
+
+type PoolErrTlsOrConnect struct{}
+
+func (PoolErrTlsOrConnect) isHttpPoolErr() {}
+
+type PoolErrReset struct{}
+
+func (PoolErrReset) isHttpPoolErr() {}
+
+type PoolErrTimeout struct{}
+
+func (PoolErrTimeout) isHttpPoolErr() {}
+
+type PoolErrHeadTooLarge struct{}
+
+func (PoolErrHeadTooLarge) isHttpPoolErr() {}
+
+type PoolErrBodyTooLarge struct{}
+
+func (PoolErrBodyTooLarge) isHttpPoolErr() {}
+
+type PoolErrProtocol struct {
+	Why string
+}
+
+func (PoolErrProtocol) isHttpPoolErr() {}
+
+type PoolErrClosed struct{}
+
+func (PoolErrClosed) isHttpPoolErr() {}
+
+// Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+// !caps: !io
+func httpPoolReqOptsDefault(timeoutMs int64) HttpPoolReqOpts {
+	return makeHttppoolreqopts(
+		alWrap((net.acrMonotonicNs() + alWrap((func() any { if (timeoutMs > 0) { return timeoutMs }; return 10000 }() * 1000000)))),
+		65536,
+		16777216,
+		nil,
+	)
+}
+
+// HttpPoolErr of a failed -ex read outcome.
+// local
+func readErr(r hc.Httpreadex) HttpPoolErr {
+	tg := hc.httpreadexTag(r)
+	if alEq(tg, alSym("timeout")) {
+		return PoolErrTimeout{}
+	} else if alEq(tg, alSym("head-too-large")) {
+		return PoolErrHeadTooLarge{}
+	} else if alEq(tg, alSym("body-too-large")) {
+		return PoolErrBodyTooLarge{}
+	} else if alEq(tg, alSym("closed")) {
+		return PoolErrClosed{}
+	} else if (alEq(tg, alSym("reset")) || alEq(tg, alSym("reset0"))) {
+		return PoolErrReset{}
+	} else {
+		return PoolErrProtocol{Why: hc.httpreadexWhy(r)}
+	}
+}
+
+// Write wire[i..] to fd in slices of at most 16 KiB, the deadline checked before each slice: t iff all were sent.
+// local
+// !caps: !io
+func writeSlicesDl(fd int64, wire string, i int64, dl int64) bool {
+	if (i >= alLen(wire)) {
+		return true
+	} else {
+		left := msLeft(dl)
+		j := func() any { if (alWrap((i + 16384)) < alLen(wire)) { return alWrap((i + 16384)) }; return alLen(wire) }()
+		nw := func() any { if (left <= 0) { return nil }; return net.acrTcpWriteOpt(fd, alSub(wire, i, j), left) }()
+		if ((!(nw == nil)) && (nw == alWrap((j - i)))) {
+			return writeSlicesDl(fd, wire, j, dl)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Outcome of a failed request write on src: 'reset0 (no response byte arrived) or 'timeout.
+// local
+// !caps: !io
+func writeFail(src hp.Dlsrc, dl int64) hc.Httpreadex {
+	return hc.makeHttpreadex(
+		func() any { if (msLeft(dl) <= 0) { return alSym("timeout") }; return alSym("reset0") }(),
+		"write failed",
+		nil,
+		"",
+		src,
+	)
+}
+
+// One request and response on src before dl.
+// local
+// !caps: !io
+func exchangeEx(src hp.Dlsrc, wire string, method string, dl int64, mh int64, mb int64) hc.Httpreadex {
+	_ = src
+	if false {
+		if alTruthy(writeSlicesDl(fd, wire, 0, dl)) {
+			return hc.readHttpResponseEx(src, "", method, dl, mh, mb)
+		} else {
+			return writeFail(src, dl)
+		}
+	}
+	if false {
+		c2 := func() any { if (msLeft(dl) <= 0) { return nil }; return tls.acrTlsWrite(c, wire) }()
+		if (c2 == nil) {
+			return writeFail(src, dl)
+		} else {
+			return hc.tlsReadHttpResponseEx(c2, "", method, dl, mh, mb)
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Close the connection of src (TLS close_notify best effort).
+// local
+// !caps: (!io !try)
+func closeSrc(src hp.Dlsrc) bool {
+	_ = src
+	if false {
+		return net.acrTcpClose(fd)
+	}
+	if false {
+		_ = xaTry(
+			func() bool {
+				return tls.acrTlsClose(c)
+			},
+		)
+		return true
+	}
+	panic("non-exhaustive")
+}
+
+// Return src to the idle set when keep, else close it, then release the checkout slot (with any TLS ticket).
+// local
+// !caps: (!io !actors !try)
+func releaseEx(coord AlPid[PoolCmd], origin string, src hp.Dlsrc, keep bool, connected bool, resumed bool, tkt string, idleNs int64, me AlPid[PoolReply], tok int64) bool {
+	exp := alWrap((net.acrMonotonicNs() + idleNs))
+	var ic *IdleConn = func() any {
+		if alTruthy(keep) {
+			_ = src
+			if false {
+				return IdleTcp{Fd: fd, ExpiresNs: exp}
+			}
+			if false {
+				return IdleTls{Conn: c, ExpiresNs: exp}
+			}
+			return nil
+		} else {
+			return nil
+		}
+	}()
+	if (ic == nil) {
+		closeSrc(src)
+	}
+	return sendReleaseH1(coord, origin, ic, connected, resumed, nil, tkt, me, tok)
+}
+
+// Typed result of a finished exchange, releasing its connection (pooled only when ok, keep-alive and reusable); a
+// no-reuse exchange stores no TLS session ticket, so no-reuse callers never share resumption state.
+// local
+// !caps: (!io !actors !try)
+func finishEx(coord AlPid[PoolCmd], origin string, r hc.Httpreadex, reuse bool, connected bool, resumed bool, tkt0 string, idleNs int64, me AlPid[PoolReply], tok int64) res.Result[HttpPoolRespEx, HttpPoolErr] {
+	src := hc.httpreadexSrc(r)
+	rp := hc.httpreadexResp(r)
+	tkt := func() any {
+		if (!alTruthy(reuse)) {
+			return ""
+		} else {
+			_ = src
+			if false {
+				t1 := tls.acrTlsTakeTicket(c)
+				if (alLen(t1) > 0) {
+					return t1
+				} else {
+					return tkt0
+				}
+			}
+			return tkt0
+		}
+	}()
+	releaseEx(
+		coord,
+		origin,
+		src,
+		alAnd(
+			reuse,
+			func() any {
+				return alAnd((!(rp == nil)), func() any { return hc.httprespexKeepAlive(rp) })
+			},
+		),
+		connected,
+		resumed,
+		tkt,
+		idleNs,
+		me,
+		tok,
+	)
+	if (rp == nil) {
+		return res.err(readErr(r))
+	} else {
+		return res.ok(
+			makeHttppoolrespex(
+				hc.httprespexStatus(rp),
+				hc.httprespexHeaderList(rp),
+				hc.httprespexHeadBytes(rp),
+				hc.httprespexBody(rp),
+			),
+		)
+	}
+}
+
+// Fresh connection and exchange: http dials under the deadline (nil is PoolErrConnect); https gives the TLS
+// connector min(remaining, 15 s) as 'timeout-ms, and every nil it returns is PoolErrTlsOrConnect. A no-reuse
+// request never offers a cached PSK ticket.
+// local
+// !caps: (!io !fs-ro !actors !try)
+func freshEx(coord AlPid[PoolCmd], origin string, httpsP bool, ip string, port int64, topts map[AlSym]string, tkt string, wire string, method string, o HttpPoolReqOpts, mb int64, idleNs int64, me AlPid[PoolReply], tok int64) res.Result[HttpPoolRespEx, HttpPoolErr] {
+	dl := httppoolreqoptsDeadlineNs(o)
+	ms := msLeft(dl)
+	mh := httppoolreqoptsMaxHeaderBytes(o)
+	var src *hp.Dlsrc = func() any {
+		if (ms <= 0) {
+			return nil
+		} else if (!alTruthy(httpsP)) {
+			fd := net.acrTcpConnectOpt(ip, port, ms)
+			if (fd == nil) {
+				return nil
+			} else {
+				return hp.dlfd(fd)
+			}
+		} else {
+			conn := hc.tlsConnectSafe(
+				ip,
+				port,
+				alMapGetOr(topts, alSym("sni"), ip),
+				alPut(buildTlsOpts(
+					topts,
+					nil,
+					func() any { if alTruthy(httppoolreqoptsNoReuse(o)) { return "" }; return tkt }(),
+					"http/1.1",
+				), alSym("timeout-ms"), alStr(func() any { if (ms < 15000) { return ms }; return 15000 }())),
+			)
+			if (conn == nil) {
+				return nil
+			} else {
+				return hp.dltls(conn)
+			}
+		}
+	}()
+	if (src == nil) {
+		sendReleaseH1(coord, origin, nil, nil, nil, nil, "", me, tok)
+		return res.err(
+			func() any {
+				if (ms <= 0) {
+					return PoolErrTimeout{}
+				} else if alTruthy(httpsP) {
+					return PoolErrTlsOrConnect{}
+				} else if (msLeft(dl) <= 0) {
+					return PoolErrTimeout{}
+				} else {
+					return PoolErrConnect{}
+				}
+			}(),
+		)
+	} else {
+		return finishEx(
+			coord,
+			origin,
+			exchangeEx(src, wire, method, dl, mh, mb),
+			(!alTruthy(httppoolreqoptsNoReuse(o))),
+			true,
+			func() any {
+				_ = src
+				if false {
+					return tls.acrTlsResumed(c)
+				}
+				return nil
+			}(),
+			"",
+			idleNs,
+			me,
+			tok,
+		)
+	}
+}
+
+// Exchange on a pooled connection; a 0-byte stale keep-alive EOF or reset of an idempotent request is retried once
+// on a fresh connection under the same deadline and checkout slot.
+// local
+// !caps: (!io !fs-ro !actors !try)
+func reusedEx(coord AlPid[PoolCmd], origin string, httpsP bool, ip string, port int64, topts map[AlSym]string, tkt string, src hp.Dlsrc, wire string, method string, o HttpPoolReqOpts, mb int64, idleNs int64, me AlPid[PoolReply], tok int64) res.Result[HttpPoolRespEx, HttpPoolErr] {
+	dl := httppoolreqoptsDeadlineNs(o)
+	r := exchangeEx(src, wire, method, dl, httppoolreqoptsMaxHeaderBytes(o), mb)
+	tg := hc.httpreadexTag(r)
+	if ((alEq(tg, alSym("closed")) || alEq(tg, alSym("reset0"))) &&
+		alTruthy(idempotentMethodP(method)) &&
+		(msLeft(dl) > 0)) {
+		closeSrc(hc.httpreadexSrc(r))
+		return freshEx(coord, origin, httpsP, ip, port, topts, tkt, wire, method, o, mb, idleNs, me, tok)
+	} else {
+		return finishEx(coord, origin, r, true, nil, nil, tkt, idleNs, me, tok)
+	}
+}
+
+// Checkout under the absolute deadline (a timed-out wait is withdrawn by token and a late grant fenced) and dispatch.
+// A closed pool (token allocator or coordinator gone) answers PoolErrClosed at once, before the deadline check.
+// local
+// !caps: (!io !fs-ro !actors !try)
+func pinnedExRun(pool HttpPool, origin string, httpsP bool, ip string, port int64, topts map[AlSym]string, wire string, method string, o HttpPoolReqOpts, mb int64) res.Result[HttpPoolRespEx, HttpPoolErr] {
+	coord := httppoolCoord(pool)
+	idleNs := alWrap((httppooloptsMaxIdleMs(httppoolOpts(pool)) * 1000000))
+	live := alAnd(__acr_rt_pid_alive(httppoolTokGen(pool)), func() any { return __acr_rt_pid_alive(coord) })
+	tok := func() any { if alTruthy(live) { return nextTok(pool) }; return -1 }()
+	wMs := msLeft(httppoolreqoptsDeadlineNs(o))
+	var me AlPid[PoolReply] = self()
+	if ((tok < 0) ||
+		(wMs <= 0) ||
+		(!(alTruthy(safeSend(coord, PoolCheckout{Origin: origin, H2P: nil, ReplyTo: me, Tok: tok}))))) {
+		return res.err(func() any { if ((tok < 0) || (wMs > 0)) { return PoolErrClosed{} }; return PoolErrTimeout{} }())
+	} else {
+		__xar_m := func() any {
+			__xar_msg := alRecvTimeout(wMs) // recv-match
+			if __xar_msg == nil {
+				safeSend(coord, PoolWaitCancel{Origin: origin, H2P: nil, ReplyTo: me, Tok: tok})
+				drainCancelH1(coord, origin, idleNs, me, tok)
+				return CheckoutDenied{Tok: tok, Reason: "checkout timeout"}
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(CheckoutTcp); ok {
+					t0 := __xar_v.Tok
+					_ = t0
+					fd := __xar_v.Fd
+					_ = fd
+					if (t0 == tok) {
+						return CheckoutTcp{Tok: t0, Fd: fd}
+					}
+				}
+				if __xar_v, ok := __xar_m.(CheckoutTls); ok {
+					t0 := __xar_v.Tok
+					_ = t0
+					c := __xar_v.Conn
+					_ = c
+					tkt := __xar_v.Ticket
+					_ = tkt
+					if (t0 == tok) {
+						return CheckoutTls{Tok: t0, Conn: c, Ticket: tkt}
+					}
+				}
+				if __xar_v, ok := __xar_m.(CheckoutFresh); ok {
+					t0 := __xar_v.Tok
+					_ = t0
+					tkt := __xar_v.Ticket
+					_ = tkt
+					if (t0 == tok) {
+						return CheckoutFresh{Tok: t0, Ticket: tkt}
+					}
+				}
+				if __xar_v, ok := __xar_m.(CheckoutDenied); ok {
+					t0 := __xar_v.Tok
+					_ = t0
+					r := __xar_v.Reason
+					_ = r
+					if (t0 == tok) {
+						return CheckoutDenied{Tok: t0, Reason: r}
+					}
+				}
+				return nil
+			}
+		}()
+		if __xar_v, ok := __xar_m.(CheckoutFresh); ok {
+			tkt := __xar_v.Ticket
+			_ = tkt
+			return freshEx(coord, origin, httpsP, ip, port, topts, tkt, wire, method, o, mb, idleNs, me, tok)
+		}
+		if __xar_v, ok := __xar_m.(CheckoutTcp); ok {
+			fd := __xar_v.Fd
+			_ = fd
+			return reusedEx(
+				coord,
+				origin,
+				httpsP,
+				ip,
+				port,
+				topts,
+				"",
+				hp.dlfd(fd),
+				wire,
+				method,
+				o,
+				mb,
+				idleNs,
+				me,
+				tok,
+			)
+		}
+		if __xar_v, ok := __xar_m.(CheckoutTls); ok {
+			c := __xar_v.Conn
+			_ = c
+			tkt := __xar_v.Ticket
+			_ = tkt
+			return reusedEx(
+				coord,
+				origin,
+				httpsP,
+				ip,
+				port,
+				topts,
+				tkt,
+				hp.dltls(c),
+				wire,
+				method,
+				o,
+				mb,
+				idleNs,
+				me,
+				tok,
+			)
+		}
+		if __xar_v, ok := __xar_m.(CheckoutDenied); ok {
+			r := __xar_v.Reason
+			_ = r
+			return res.err(func() any { if alEqual(r, "checkout timeout") { return PoolErrTimeout{} }; return PoolErrClosed{} }())
+		}
+		return res.err(PoolErrClosed{})
+	}
+}
+
+// http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
+// "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
+// writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+// With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
+// !caps: (!io !fs-ro !actors !try)
+func httpPoolRequestPinnedEx(pool HttpPool, scheme string, d HttpPoolDial, port int64, method string, path string, headers map[string]string, body string, o HttpPoolReqOpts) res.Result[HttpPoolRespEx, HttpPoolErr] {
+	code := httpPoolDialError(pool, scheme, d, port)
+	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
+	mh := httppoolreqoptsMaxHeaderBytes(o)
+	mb0 := httppoolreqoptsMaxResponseBytes(o)
+	cap0 := httppooldialMaxResponseBytes(d)
+	mb := func() any {
+		a := func() any { if (mb0 > 0) { return mb0 }; return 16777216 }()
+		if ((cap0 > 0) && (cap0 < a)) {
+			return cap0
+		} else {
+			return a
+		}
+	}()
+	if (alEqual(code, "ERR_POOL_SNI") ||
+		alEqual(code, "ERR_POOL_TLS_INSECURE") ||
+		alEqual(code, "ERR_POOL_TLS_TRUST")) {
+		return res.err(PoolErrTrust{})
+	} else if (!(alEqual(code, ""))) {
+		return res.err(PoolErrInvalid{Why: code})
+	} else if (!(alEqual(scheme, "http") || alEqual(scheme, "https"))) {
+		return res.err(PoolErrInvalid{Why: "ERR_POOL_SCHEME"})
+	} else if (!(alTruthy(hp.httpTokenRangeP(method, 0, alLen(method))) &&
+		(!(alEqual(method, "CONNECT"))) &&
+		alTruthy(hp.wireAtomP(reqPath)))) {
+		return res.err(PoolErrInvalid{Why: "ERR_POOL_REQUEST"})
+	} else if ((mh < 64) || (mh > 1048576) || (mb0 < 0) || (mb0 > 1073741824) || (mb > 1073741824)) {
+		return res.err(PoolErrInvalid{Why: "ERR_POOL_LIMIT"})
+	} else if (msLeft(httppoolreqoptsDeadlineNs(o)) <= 0) {
+		return res.err(PoolErrTimeout{})
+	} else {
+		auth := httppooldialAuthority(d)
+		ip := httppooldialDialIp(d)
+		to_2 := alDel(buildTlsOpts(httppooloptsTlsOpts(httppoolOpts(pool)), httppooldialTlsOpts(d), "", ""), alSym("session-ticket"))
+		topts := alPut(to_2, alSym("sni"), alHead(hc.httpAuthoritySplit(auth)))
+		nr := httppoolreqoptsNoReuse(o)
+		origin := alCat(dialOriginKey(scheme, ip, port, auth, httppooldialPartitionKey(d), topts, mb), func() any { if alTruthy(nr) { return "#no-reuse" }; return "#ex" }())
+		wire := hc.formatHttpRequestWire(
+			ip,
+			port,
+			method,
+			reqPath,
+			alPut(stripHostHeaders(headers, mapKeys(headers), map[any]any{}), "Host", auth),
+			body,
+			(!alTruthy(nr)),
+		)
+		return pinnedExRun(pool, origin, alEqual(scheme, "https"), ip, port, topts, wire, method, o, mb)
 	}
 }
 

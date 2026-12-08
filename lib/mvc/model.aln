@@ -12,12 +12,12 @@
     JobInsert make-jobinsert jobinsert-p jobinsert-queue jobinsert-job-name jobinsert-payload
     jobinsert-idempotency-key jobinsert-max-attempts jobinsert-run-at-unix-ms
     RepoWriteOp OpPutRow OpDelRow OpAllocSeq OpInsertOutboxJob OpBumpStreamWatermark OpRevokeSid
-    OpBumpUserEpoch OpSetUserRole OpPruneRevokedSids OpJobClaimNext OpJobRenewLease OpJobComplete
+    OpBumpUserEpoch OpSetUserRole OpAssertNotExpired OpPruneRevokedSids OpJobClaimNext OpJobRenewLease OpJobComplete
     OpJobFailOrRetry OpJobMoveToDlq OpJobRetryAt OpJobRetryAfter OpCronTick MVC-JOB-MAX-LEASE-MS
     next-blob-gen OpBlobPublish OpBlobRemove repo-compound-read-writer
     WriteBatchResult make-writebatchresult writebatchresult-p writebatchresult-tx-id writebatchresult-lsn
     writebatchresult-allocated-ids writebatchresult-claimed-job writebatchresult-dlq-moved writebatchresult-affected
-    ReadSubOp SubGet SubBatchGet SubPkScanAsc SubIndexEq SubIndexRangeAsc SubIndexRangeDesc SubCount SubPreloadByFk
+    ReadSubOp SubGet SubBatchGet SubPkScanAsc SubIndexEq SubIndexRangeAsc SubIndexRangeDesc SubIndexRangeAfter SubCount SubPreloadByFk
     ReadSubVal ValOptRow ValRows ValCount ValGroupedRows
     SessionAuthOk make-sessionauthok sessionauthok-p sessionauthok-uid sessionauthok-epoch sessionauthok-role
     StreamRevokeReq make-streamrevokereq streamrevokereq-p streamrevokereq-ref streamrevokereq-uid
@@ -78,6 +78,7 @@
     (OpRevokeSid (sid str) (abs-exp i64))
     (OpBumpUserEpoch (uid i64) (role str))
     (OpSetUserRole (uid i64) (role str))
+    (OpAssertNotExpired (table-id i64) (pk i64) (col-idx i64))
     (OpPruneRevokedSids (now-unix i64) (limit i64))
     (OpJobClaimNext (queue str) (lease-ms i64))
     (OpJobRenewLease (job-id i64) (expected-epoch i64) (lease-ms i64))
@@ -101,6 +102,7 @@
     (SubIndexEq (table-id i64) (idx-name str) (val dbt/DbVal) (limit i64))
     (SubIndexRangeAsc (table-id i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
     (SubIndexRangeDesc (table-id i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+    (SubIndexRangeAfter (table-id i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (after-val dbt/DbVal) (after-pk i64) (limit i64))
     (SubCount (table-id i64))
     (SubPreloadByFk (child-table-id i64) (fk-col-or-idx str) (parent-pks (list i64)) (per-parent-limit i64)))
 
@@ -231,6 +233,7 @@
       ((SubIndexEq tid ix val lim) (ValRows (rf/snap-take-rows (st/db-index-eq snap tid ix val) (clamp-limit lim))))
       ((SubIndexRangeAsc tid ix lo hi lim) (ValRows (st/db-index-range snap tid ix lo hi (clamp-limit lim))))
       ((SubIndexRangeDesc tid ix lo hi lim) (ValRows (st/db-index-range-desc snap tid ix lo hi (clamp-limit lim))))
+      ((SubIndexRangeAfter tid ix lo hi av apk lim) (ValRows (st/db-index-range-after snap tid ix lo hi av apk (clamp-limit lim))))
       ((SubCount tid) (ValCount (st/db-snap-count snap tid)))
       ((SubPreloadByFk ctid fk-spec pks lim)
        (let ((ix (rf/snap-resolve-fk-idx-name snap ctid fk-spec)))
@@ -316,6 +319,7 @@
       ((SubIndexEq tid ix val lim) (rf/read-cache-key-index-eq tid ix val (clamp-limit lim)))
       ((SubIndexRangeAsc tid ix lo hi lim) (rf/read-cache-key-index-range nil tid ix lo hi (clamp-limit lim)))
       ((SubIndexRangeDesc tid ix lo hi lim) (rf/read-cache-key-index-range t tid ix lo hi (clamp-limit lim)))
+      ((SubIndexRangeAfter _ _ _ _ _ _ _) "")
       ((SubCount tid) (rf/read-cache-key-count tid))
       ((SubPreloadByFk ctid fk-spec pks lim) (rf/read-cache-key-preload-fk ctid fk-spec pks (clamp-limit lim)))))
 
@@ -444,8 +448,8 @@
   (def- reserved-sys-table-p ((tid i64)) -> bool (and (fx>= tid 1) (fx<= tid 9)))
 
   ;; Dispatch one RepoWriteOp inside tx (enforcing system-table write guard and auto-PK collision check).
-  (def- exec-write-op ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (op RepoWriteOp) (now-ms i64))
-      -> (res/Result BatchAcc dbt/DbErr)
+  (def- exec-write-op ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (op RepoWriteOp) (now-ms i64) (clk WriterClock))
+      -> (res/Result BatchAcc dbt/DbErr) !io
     (let ((tx (batchacc-tx acc)) (ids (batchacc-ids acc)))
       (match op
         ((OpPutRow tid row0 alloc-seq)
@@ -484,15 +488,16 @@
         ((OpRevokeSid _ _) (exec-sys-op acc op))
         ((OpBumpUserEpoch _ _) (exec-sys-op acc op))
         ((OpSetUserRole _ _) (exec-sys-op acc op))
+        ((OpAssertNotExpired tid pk ci) (acc-tx acc (rf/txn-assert-not-expired-pub tx tid pk ci (writer-clock-sample clk)) 0))
         ((OpPruneRevokedSids _ _) (exec-sys-op acc op))
         (_ (exec-job-op acc op now-ms)))))
 
-  (def- exec-write-ops-loop ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (ops (list RepoWriteOp)) (now-ms i64))
-      -> (res/Result BatchAcc dbt/DbErr)
+  (def- exec-write-ops-loop ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (ops (list RepoWriteOp)) (now-ms i64) (clk WriterClock))
+      -> (res/Result BatchAcc dbt/DbErr) !io
     (if (null ops)
       (res/Ok acc)
-      (res/result-and-then (exec-write-op acc metas (car ops) now-ms)
-        (lambda ((acc2 BatchAcc)) -> (res/Result BatchAcc dbt/DbErr) (exec-write-ops-loop acc2 metas (cdr ops) now-ms)))))
+      (res/result-and-then (exec-write-op acc metas (car ops) now-ms clk)
+        (lambda ((acc2 BatchAcc)) -> (res/Result BatchAcc dbt/DbErr) (exec-write-ops-loop acc2 metas (cdr ops) now-ms clk)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Delta-Replicated Reader Actor (O(|ops|) Delta Sync + AmortizedLease)
@@ -693,6 +698,12 @@
     (burst-count i64) (last-write-ms i64) (behind-mask i64) (no-rev-pid (? (pid sym)))
     (leases (map i64 i64)) (next-lease i64))
 
+  ;; Writer clock threaded to exec-write-op so OpAssertNotExpired samples time when it executes (test-ms < 0: real time).
+  (struct WriterClock (offset-ms i64) (test-ms i64))
+  ;; The writer-now-ms formula over a WriterClock, read at the moment of the call.
+  (def- writer-clock-sample ((c WriterClock)) -> i64 !io
+    (if (fx>= (writerclock-test-ms c) 0) (writerclock-test-ms c) (fx+ (fx/ (net/acr-monotonic-ns) 1000000) (writerclock-offset-ms c))))
+
   ;; Authoritative Writer clock in milliseconds (monotonic + startup wall offset, or explicit test override).
   (def- writer-now-ms ((ws WriterState)) -> i64 !io
     (if (writerstate-test-clock-enabled ws)
@@ -825,7 +836,7 @@
                            (sync-mode sym) (rev-uid i64) (rev-sid (? str)) (rto (pid RepoReply))) -> WriterState (!fs !fs-ro !io !actors !try)
     (let ((ddb0 (writerstate-ddb ws))
           (metas (writerstate-metas ws))
-          (now-ms (writer-now-ms ws)))
+          (now-ms (writer-now-ms ws)) (clk (make-writerclock (writerstate-wall-offset-ms ws) (if (writerstate-test-clock-enabled ws) (writerstate-test-clock-ms ws) -1))))
       (cond
         ((or (writerstate-fenced ws) (mig/diskdb-fenced-p ddb0))
          (send rto (RepErr ref (core/RepoErrFenced "writer fenced until recovery")))
@@ -839,7 +850,7 @@
                   (lambda ((tx0 st/DbTxn)) -> (res/Result (pair st/DbTxn (pair WriteBatchResult (list st/TxnOp))) dbt/DbErr)
                     (res/result-and-then (check-preconds tx0 metas preconds)
                       (lambda ((_ bool)) -> (res/Result (pair st/DbTxn (pair WriteBatchResult (list st/TxnOp))) dbt/DbErr)
-                        (res/result-map (exec-write-ops-loop (make-batchacc tx0 nil nil 0 0) metas ops now-ms)
+                        (res/result-map (exec-write-ops-loop (make-batchacc tx0 nil nil 0 0) metas ops now-ms clk)
                           (lambda ((acc BatchAcc)) -> (pair st/DbTxn (pair WriteBatchResult (list st/TxnOp)))
                             (let* ((tx1 (batchacc-tx acc))
                                    (wres (make-writebatchresult 0 0 (reverse (batchacc-ids acc))
@@ -879,8 +890,8 @@
     (if (null us) (reverse acc) (unique-idx-names (cdr us) (cons (cdr (car us)) acc))))
 
   ;; Stage pinned batch ops: one pinned OpPutRow updates row-ver monotonically, optional trailing ops run normally.
-  (def- exec-pinned-ops ((tx st/DbTxn) (metas (map i64 ResolvedMeta)) (ops (list RepoWriteOp)) (now-ms i64)
-                         (ver i64)) -> (res/Result (pair BatchAcc i64) dbt/DbErr)
+  (def- exec-pinned-ops ((tx st/DbTxn) (metas (map i64 ResolvedMeta)) (ops (list RepoWriteOp)) (now-ms i64) (clk WriterClock)
+                         (ver i64)) -> (res/Result (pair BatchAcc i64) dbt/DbErr) !io
     (if (null ops)
       (res/Ok (cons (make-batchacc tx nil nil 0 0) ver))
       (match (car ops)
@@ -893,9 +904,9 @@
              (res/result-and-then (rf/stage-pinned-put tx tid row0 vidx us)
                (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (pair BatchAcc i64) dbt/DbErr)
                  (let ((acc1 (make-batchacc (car pr) nil nil 0 1)) (nv (cdr pr)))
-                   (res/result-map (exec-write-ops-loop acc1 metas (cdr ops) now-ms)
+                   (res/result-map (exec-write-ops-loop acc1 metas (cdr ops) now-ms clk)
                      (lambda ((acc2 BatchAcc)) -> (pair BatchAcc i64) (cons acc2 nv)))))))))
-        (_ (res/result-map (exec-write-ops-loop (make-batchacc tx nil nil 0 0) metas ops now-ms)
+        (_ (res/result-map (exec-write-ops-loop (make-batchacc tx nil nil 0 0) metas ops now-ms clk)
              (lambda ((acc2 BatchAcc)) -> (pair BatchAcc i64) (cons acc2 ver)))))))
 
   ;; Execute a dedicated pinned write batch outside group commit, mapping pin failures to DbErrPrecondFailed.
@@ -903,7 +914,7 @@
                                   (pins (list RowPrecondition)) (ops (list RepoWriteOp))
                                   (sync-mode sym) (rev-uid i64) (rev-sid (? str)) (rto (pid RepoReply)))
       -> WriterState (!fs !fs-ro !io !actors !try)
-    (let ((ddb0 (writerstate-ddb ws)) (metas (writerstate-metas ws)) (now-ms (writer-now-ms ws)))
+    (let ((ddb0 (writerstate-ddb ws)) (metas (writerstate-metas ws)) (now-ms (writer-now-ms ws)) (clk (make-writerclock (writerstate-wall-offset-ms ws) (if (writerstate-test-clock-enabled ws) (writerstate-test-clock-ms ws) -1))))
       (if (or (writerstate-fenced ws) (mig/diskdb-fenced-p ddb0))
         (progn (send rto (RepErr ref (core/RepoErrFenced "writer fenced until recovery"))) (writerstate-with-fenced ws t))
         (match (mig/disk-db-exec-txn-checked ddb0
@@ -912,7 +923,7 @@
                      (lambda ((_ bool)) -> (res/Result (pair st/DbTxn (tuple WriteBatchResult (list st/TxnOp) i64)) dbt/DbErr)
                        (res/result-and-then (check-preconds-ex tx0 metas pins t)
                          (lambda ((_ bool)) -> (res/Result (pair st/DbTxn (tuple WriteBatchResult (list st/TxnOp) i64)) dbt/DbErr)
-                           (res/result-map (exec-pinned-ops tx0 metas ops now-ms 0)
+                           (res/result-map (exec-pinned-ops tx0 metas ops now-ms clk 0)
                              (lambda ((pr (pair BatchAcc i64))) -> (pair st/DbTxn (tuple WriteBatchResult (list st/TxnOp) i64))
                                (let* ((acc (car pr)) (tx1 (batchacc-tx acc))
                                       (wres (make-writebatchresult 0 0 (reverse (batchacc-ids acc))
@@ -1057,9 +1068,9 @@
         (cons (GrpOk (qwrite-ref (car qs)) (qwrite-rto (car qs)) (list (car pks)) nil 0 1) acc))))
 
   ;; Stage each queued write batch against tx in order; buffers _mvc_seq increments across fast auto-PK inserts.
-  (def- group-stage-loop ((tx st/DbTxn) (metas (map i64 ResolvedMeta)) (qs (list QWrite)) (now-ms i64)
+  (def- group-stage-loop ((tx st/DbTxn) (metas (map i64 ResolvedMeta)) (qs (list QWrite)) (now-ms i64) (clk WriterClock)
                           (seqs (map i64 i64)) (ok-cnt i64) (acc (list GrpOut)))
-      -> (res/Result (tuple st/DbTxn i64 (list GrpOut)) dbt/DbErr)
+      -> (res/Result (tuple st/DbTxn i64 (list GrpOut)) dbt/DbErr) !io
     (if (null qs)
       (res/result-map (rf/flush-group-seqs tx (mig/MVC-TBL-SEQ) (map-keys seqs) seqs)
         (lambda ((txf st/DbTxn)) -> (tuple st/DbTxn i64 (list GrpOut)) (vec txf ok-cnt (reverse acc))))
@@ -1079,34 +1090,34 @@
                       (cur (rf/group-seq-cur tx (mig/MVC-TBL-SEQ) seqs tid)))
                  (match (rf/stage-unindexed-auto-puts tx tid cur rows-b)
                    ((res/Ok tup)
-                    (group-stage-loop (at tup 0) metas rest now-ms (put seqs tid (at tup 1))
+                    (group-stage-loop (at tup 0) metas rest now-ms clk (put seqs tid (at tup 1))
                       (fx+ ok-cnt (len qs-b)) (push-bulk-outs qs-b (at tup 2) acc)))
                    ((res/Err _)
                     (match (stage-fast-put tx metas seqs tid row0 sid)
                       ((res/Err e)
-                       (group-stage-loop tx metas (cdr qs) now-ms seqs ok-cnt
+                       (group-stage-loop tx metas (cdr qs) now-ms clk seqs ok-cnt
                          (cons (GrpErr (qwrite-ref q) (qwrite-rto q) (mig/db-err->repo-err e)) acc)))
                       ((res/Ok tup)
-                       (group-stage-loop (at tup 0) metas (cdr qs) now-ms (at tup 1) (fx+ ok-cnt 1)
+                       (group-stage-loop (at tup 0) metas (cdr qs) now-ms clk (at tup 1) (fx+ ok-cnt 1)
                          (cons (GrpOk (qwrite-ref q) (qwrite-rto q) (list (at tup 2)) nil 0 1) acc)))))))
                (match (stage-fast-put tx metas seqs tid row0 sid)
                  ((res/Err e)
-                  (group-stage-loop tx metas (cdr qs) now-ms seqs ok-cnt
+                  (group-stage-loop tx metas (cdr qs) now-ms clk seqs ok-cnt
                     (cons (GrpErr (qwrite-ref q) (qwrite-rto q) (mig/db-err->repo-err e)) acc)))
                  ((res/Ok tup)
-                  (group-stage-loop (at tup 0) metas (cdr qs) now-ms (at tup 1) (fx+ ok-cnt 1)
+                  (group-stage-loop (at tup 0) metas (cdr qs) now-ms clk (at tup 1) (fx+ ok-cnt 1)
                     (cons (GrpOk (qwrite-ref q) (qwrite-rto q) (list (at tup 2)) nil 0 1) acc))))))
             (_ (res/Err (dbt/DbErrConflict "bad fast op"))))
           (res/result-and-then (rf/flush-group-seqs tx (mig/MVC-TBL-SEQ) (map-keys seqs) seqs)
             (lambda ((tx0 st/DbTxn)) -> (res/Result (tuple st/DbTxn i64 (list GrpOut)) dbt/DbErr)
               (match (res/result-and-then (check-preconds tx0 metas pre)
                        (lambda ((_ bool)) -> (res/Result BatchAcc dbt/DbErr)
-                         (exec-write-ops-loop (make-batchacc tx0 nil nil 0 0) metas ops now-ms)))
+                         (exec-write-ops-loop (make-batchacc tx0 nil nil 0 0) metas ops now-ms clk)))
                 ((res/Err e)
-                 (group-stage-loop tx0 metas (cdr qs) now-ms (map) ok-cnt
+                 (group-stage-loop tx0 metas (cdr qs) now-ms clk (map) ok-cnt
                    (cons (GrpErr (qwrite-ref q) (qwrite-rto q) (mig/db-err->repo-err e)) acc)))
                 ((res/Ok bacc)
-                 (group-stage-loop (batchacc-tx bacc) metas (cdr qs) now-ms (map) (fx+ ok-cnt 1)
+                 (group-stage-loop (batchacc-tx bacc) metas (cdr qs) now-ms clk (map) (fx+ ok-cnt 1)
                    (cons (GrpOk (qwrite-ref q) (qwrite-rto q) (reverse (batchacc-ids bacc))
                            (batchacc-claimed bacc) (batchacc-dlq bacc) (batchacc-affected bacc)) acc))))))))))
 
@@ -1150,12 +1161,12 @@
         (writer-exec-batch ws (qwrite-ref q) (qwrite-pre q) (qwrite-ops q) 'async 0 nil (qwrite-rto q)))
       (let ((ddb0 (writerstate-ddb ws))
             (metas (writerstate-metas ws))
-            (now-ms (writer-now-ms ws)))
+            (now-ms (writer-now-ms ws)) (clk (make-writerclock (writerstate-wall-offset-ms ws) (if (writerstate-test-clock-enabled ws) (writerstate-test-clock-ms ws) -1))))
         (if (or (writerstate-fenced ws) (mig/diskdb-fenced-p ddb0))
           (progn (send-group-err qs (core/RepoErrFenced "writer fenced until recovery")) (writerstate-with-fenced ws t))
           (match (mig/disk-db-exec-txn-checked ddb0
                    (lambda ((tx0 st/DbTxn)) -> (res/Result (pair st/DbTxn (pair (list GrpOut) (list st/TxnOp))) dbt/DbErr)
-                     (res/result-and-then (group-stage-loop tx0 metas qs now-ms (map) 0 nil)
+                     (res/result-and-then (group-stage-loop tx0 metas qs now-ms clk (map) 0 nil)
                        (lambda ((st (tuple st/DbTxn i64 (list GrpOut)))) -> (res/Result (pair st/DbTxn (pair (list GrpOut) (list st/TxnOp))) dbt/DbErr)
                          (let ((tx1 (at st 0)) (okc (at st 1)) (outs (at st 2)))
                            (if (fx= okc 0)
