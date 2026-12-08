@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 170 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 210 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xae_t21a_ntbase_tag/0, xae_t21a_ntbase_p/1, xae_t21a_carrier_r2_p/1, xae_t21a_carrier_args_p/1, xae_t21a_carrier_p/1, xae_t21a_unwrap_carrier_r2/1, xae_t21a_prescan_carrier/4, xae_t21a_desugar_forms/1, xae_t21a_finalize_prescan/2, xae_t21a_sym_amp_p/1, xae_t21a_qual_nt_head_p/2, xae_t21a_erased_name/2, xae_t21a_validate_qual_sym/4, xae_t21a_validate_qual_app/7, xae_t21a_mod_rw_qual_sym/3, xae_t21a_extract_bind_lhs/2, xae_t21a_bang_nt_ok_p/2, xae_t21a_qual_nt_ok_p/3, xae_t21a_is_newtype_p/2, xae_t21a_type_pat_test/3, xae_t21a_eval_nt_ok_p/4, xae_t21a_eval_newtype/2, xae_t21a_chk_helper_redefs/2, xae_t21a_chk_extern_name/2, xae_t21n_spec_pfx/0, xae_t21n_key_pfx/0, xae_t21n_norm/1, xae_t21n_ment_p/2, xae_t21n_unalias/3, xae_t21n_unalias_list/4, xae_t21n_ty/3, xae_t21n_tys/4, xae_t21n_decl_ty/2, xae_t21n_helper_ty/4, xae_t21n_with_ty/5, xae_t21n_rewrite/2, xae_t21n_name_set/2, xae_t21n_map_vals/3, xae_t21n_gens/3, xae_t21n_cs_tps/2, xae_t21n_bimpls/2, xae_t21n_top_forms/3, xae_t21n_top/2, xae_t21n_items/3, xae_t21n_def/2, xae_t21n_open_tvs/2, xae_t21n_param_env/3, xae_t21n_ex/3, xae_t21n_exs/4, xae_t21n_form/5, xae_t21n_let_bnds/6, xae_t21n_cls/5, xae_t21n_some/4, xae_t21n_some_bnds/4, xae_t21n_some_env/2, xae_t21n_sp_method_p/2, xae_t21n_self_idx/3, xae_t21n_tcall/4, xae_t21n_conc_impl_p/3, xae_t21n_disp/4, xae_t21n_chk_p/3, xae_t21n_known_ty_p/3, xae_t21n_builtin_ty_p/1, xae_t21n_impl_ok_p/4, xae_t21n_tg_bind/3, xae_t21n_dist_tps_p/3, xae_t21n_cs_ok_p/5, xae_t21n_wcs_ok_p/5, xae_t21n_trs_ok_p/5, xae_t21n_no_impl/2, xae_t21n_disp_ty/1, xae_t21n_chk_call/3, xae_t21n_sups_ok_p/4, xae_t21n_all_sups/2, xae_t21n_sup_list/2, xae_t21n_sups_walk/4, xae_t21n_chk_pack/3, xae_t21n_chk_calls/3, xae_t21n_chk_open_pack/3, xae_t21n_free_impls_p/3, xae_t21n_cs_free_p/1, xae_t21n_open_p/2, xae_t21n_binds_list/3, xae_t21n_bdef/4, xae_t21n_item_def/2, xae_t21n_gcall/5, xae_t21n_gspec/3, xae_t21n_gen_cs_chk/4, xae_t21n_pack/4, xae_t21n_pack_key/3, xae_t21n_pack_specs/3, xae_t21n_pack_tr_specs/5, xae_t21n_pack_cs_ok_p/3, xae_t21n_sup_names/2, xae_t21n_pack_m_specs/7, xae_t21n_thr_name/0, xae_t21n_steps/5, xae_t21n_step_ty/4, xae_t21n_step_call/5, xae_t21n_spec_name/3, xae_t21n_spec_parse/1, xae_t21n_scan/2, xae_t21n_new_keys/3, xae_t21n_specs/5, xae_t21n_gen_all/3, xae_t21n_zip/3, xae_t21n_hdr_tps/2, xae_t21n_split3/1, xae_t21n_gen/2, xae_t21n_syms/2, xae_t21n_spec_def/4, xae_t21n_dflts/3, xae_t21n_dflt_ms/7, xae_t21n_default_form/6, xae_t21n_pack_okey/1, xae_t21n_key_sym_p/1, xae_t21n_spec_syms_p/1, xae_t21n_pack_ospecs/1, xae_t21n_pack_slot_fn/4]).
+-export([xae_t21a_ntbase_tag/0, xae_t21a_ntbase_p/1, xae_t21a_carrier_r2_p/1, xae_t21a_carrier_args_p/1, xae_t21a_carrier_p/1, xae_t21a_unwrap_carrier_r2/1, xae_t21a_prescan_carrier/4, xae_t21a_desugar_forms/1, xae_t21a_finalize_prescan/2, xae_t21a_sym_amp_p/1, xae_t21a_qual_nt_head_p/2, xae_t21a_erased_name/2, xae_t21a_validate_qual_sym/4, xae_t21a_validate_qual_app/7, xae_t21a_mod_rw_qual_sym/3, xae_t21a_extract_bind_lhs/2, xae_t21a_bang_nt_ok_p/2, xae_t21a_qual_nt_ok_p/3, xae_t21a_is_newtype_p/2, xae_t21a_type_pat_test/3, xae_t21a_eval_nt_ok_p/4, xae_t21a_eval_newtype/2, xae_t21a_chk_helper_redefs/2, xae_t21a_chk_extern_name/2, xae_t21n_spec_pfx/0, xae_t21n_key_pfx/0, xae_t21n_norm/1, xae_t21n_ment_p/2, xae_t21n_unalias/3, xae_t21n_unalias_list/4, xae_t21n_ty/3, xae_t21n_tys/4, xae_t21n_decl_ty/2, xae_t21n_helper_ty/4, xae_t21n_with_ty/5, xae_t21n_rewrite/2, xae_t21n_need_p/1, xae_t21n_opt_impls_p/1, xae_t21n_name_set/2, xae_t21n_map_vals/3, xae_t21n_gens/3, xae_t21n_cs_tps/2, xae_t21n_bimpls/2, xae_t21n_top_forms/3, xae_t21n_top/2, xae_t21n_items/3, xae_t21n_def/2, xae_t21n_def_abs/2, xae_t21n_impl_cx/2, xae_t21n_abs_ctx/3, xae_t21n_abs_tps/2, xae_t21n_abs_where/3, xae_t21n_tr_name/1, xae_t21n_tr_names/2, xae_t21n_abs_close/4, xae_t21n_tr_closure/3, xae_t21n_fact_close/3, xae_t21n_fact_keys/3, xae_t21n_fact_key/2, xae_t21n_open_tvs/2, xae_t21n_param_env/3, xae_t21n_ex/3, xae_t21n_exs/4, xae_t21n_form/5, xae_t21n_let_bnds/6, xae_t21n_cls/5, xae_t21n_some/4, xae_t21n_some_bnds/4, xae_t21n_some_env/2, xae_t21n_sp_method_p/2, xae_t21n_self_idx/3, xae_t21n_tcall/4, xae_t21n_conc_impl_p/3, xae_t21n_disp/4, xae_t21n_chk_p/3, xae_t21n_known_ty_p/3, xae_t21n_builtin_ty_p/1, xae_t21n_impl_ok_p/4, xae_t21n_tg_bind/3, xae_t21n_dist_tps_p/3, xae_t21n_cs_ok_p/5, xae_t21n_cs_walk/3, xae_t21n_wcs_walk/3, xae_t21n_trs_ok_p/5, xae_t21n_no_impl/2, xae_t21n_disp_ty/1, xae_t21n_chk_call/3, xae_t21n_sups_ok_p/4, xae_t21n_all_sups/2, xae_t21n_sup_list/2, xae_t21n_sups_walk/4, xae_t21n_chk_pack/3, xae_t21n_chk_calls/3, xae_t21n_abs_ment_p/2, xae_t21n_chk_entail/3, xae_t21n_ent_trs/3, xae_t21n_ent_open/3, xae_t21n_chk_entailed/3, xae_t21n_entailed_p/4, xae_t21n_ent_all_p/4, xae_t21n_chk_open_pack/3, xae_t21n_free_impls_p/3, xae_t21n_cs_free_p/1, xae_t21n_open_p/2, xae_t21n_binds_list/3, xae_t21n_bdef/4, xae_t21n_item_def/2, xae_t21n_gcall/5, xae_t21n_gspec/3, xae_t21n_fill_unbound/2, xae_t21n_gmatch/6, xae_t21n_gmatch_1/5, xae_t21n_anyb_p/2, xae_t21n_anysub/2, xae_t21n_gcons_p/3, xae_t21n_unopt/1, xae_t21n_unopt_list/2, xae_t21n_any_p/1, xae_t21n_gen_cs_chk/4, xae_t21n_gcs_walk/4, xae_t21n_pack/4, xae_t21n_pack_key/3, xae_t21n_pack_specs/3, xae_t21n_pack_tr_specs/5, xae_t21n_bare_tps/4, xae_t21n_chk_pfx/0, xae_t21n_pack_slot_chk/5, xae_t21n_trs_only/4, xae_t21n_str_mem_p/2, xae_t21n_par_chk_at/7, xae_t21n_pack_cs_ok_p/3, xae_t21n_sup_names/2, xae_t21n_pack_m_specs/7, xae_t21n_thr_name/0, xae_t21n_steps/5, xae_t21n_step_ty/4, xae_t21n_step_call/5, xae_t21n_spec_name/3, xae_t21n_spec_parse/1, xae_t21n_scan/2, xae_t21n_new_keys/3, xae_t21n_specs/5, xae_t21n_gen_all/3, xae_t21n_zip/3, xae_t21n_ghdr_tps/4, xae_t21n_split3/1, xae_t21n_gen/2, xae_t21n_uncap/2, xae_t21n_low_set/2, xae_t21n_syms/2, xae_t21n_spec_def/4, xae_t21n_dflts/3, xae_t21n_dflt_ms/7, xae_t21n_default_form/6, xae_t21n_pack_okey/1, xae_t21n_key_sym_p/1, xae_t21n_spec_syms_p/1, xae_t21n_pack_ospecs/1, xae_t21n_pack_slot_fn/4]).
 
 %% Unforgeable marker function tagging the base type of a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`.
 xae_t21a_ntbase_tag() ->
@@ -1804,17 +1804,26 @@ xae_t21n_with_ty(H, I, Args, Env, Ctx) ->
 %% specializations first) and the map of pre-stamped inherited default method bodies (nil when nothing applies).
 xae_t21n_rewrite(Forms, Smap) ->
     Nl = al_map_get_or(Smap, '__nt_names', nil),
-    case (not ((is_list(Nl) andalso Nl =/= []) andalso al_truthy(xae_has_trait_p(Forms)))) of
+    case (not (al_truthy(xae_has_trait_p(Forms)) andalso
+        ((is_list(Nl) andalso Nl =/= []) orelse al_truthy(xae_t21n_need_p(Forms))))) of
         true -> al_vec([Forms, nil]);
         false ->
             T15 = xae_t15_collect_prog_ctx(Forms, Smap),
+            Heads = xae_t21n_name_set(
+                Nl,
+                case al_truthy(xae_t21n_opt_impls_p(Forms)) of
+                    true -> al_put(#{}, "?", true);
+                    false -> #{}
+                end
+            ),
             Cx = al_vec([
                 T15,
-                xae_t21n_name_set(Nl, #{}),
+                Heads,
                 xae_t21n_gens(al_at(T15, 4), maps:keys(al_at(T15, 4)), #{}),
                 xae_t21n_bimpls(Forms, #{}),
                 #{},
-                #{}
+                #{},
+                nil
             ]),
             Out = xae_t21n_top_forms(Forms, Cx, nil),
             Dfl = xae_t21n_dflts(Forms, Cx, #{}),
@@ -1827,6 +1836,71 @@ xae_t21n_rewrite(Forms, Smap) ->
                     false -> Dfl
                 end
             ])
+    end.
+
+%% True when a top-level form needs this pass even without newtypes: a parameterized impl (its methods are templates
+%% the compiler checks abstractly) or a definition with a generic header.
+% -spec xae_t21n_need_p(any()) -> boolean().
+xae_t21n_need_p(Forms) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            F = xae_unwrap_mod_top(al_car(Forms)),
+            case (is_list(F) andalso F =/= []) of
+                true ->
+                    case case (xae_top_head(F) =:= "impl") of
+                        true ->
+                            xae_t15_impl_par_form_p(al_cdr(F));
+                        false -> nil
+                    end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(xae_impl_def_head_p(al_car(F))) of
+                                true ->
+                                    (al_pairp(al_cdr(F)) andalso
+                                        al_pairp(al_car(al_cdr(F))) andalso
+                                        al_pairp(al_cdr(al_car(al_cdr(F)))));
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xae_t21n_need_p(al_cdr(Forms))
+        end
+    end.
+
+%% True when a top-level parameterized impl targets the option constructor, `(impl (...) (Trait (? a)) ...)`: run-time
+%% dispatch keys on the value, which never shows its option type, so calls at `(? T)` must resolve statically.
+% -spec xae_t21n_opt_impls_p(any()) -> boolean().
+xae_t21n_opt_impls_p(Forms) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            F = xae_unwrap_mod_top(al_car(Forms)),
+            Args = case (is_list(F) andalso F =/= []) of
+                true -> al_cdr(F);
+                false -> nil
+            end,
+            Hdr = case ((xae_top_head(F) =:= "impl") andalso al_truthy(xae_t15_impl_par_form_p(Args))) of
+                true -> al_car(al_cdr(Args));
+                false -> nil
+            end,
+            Tg = case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                al_pairp(al_cdr(Hdr)) andalso
+                al_null(al_cdr(al_cdr(Hdr)))) of
+                true -> al_car(al_cdr(Hdr));
+                false -> nil
+            end,
+            ((is_list(Tg) andalso Tg =/= []) andalso
+                is_atom(al_car(Tg)) andalso
+                (not al_null(al_car(Tg))) andalso
+                (al_str(al_car(Tg)) =:= "?"))
+        end) of
+            true -> true;
+            false -> xae_t21n_opt_impls_p(al_cdr(Forms))
+        end
     end.
 
 %% Set of declared newtype names.
@@ -1928,7 +2002,8 @@ xae_t21n_top_forms(Forms, Cx, Acc) ->
         false -> xae_t21n_top_forms(al_cdr(Forms), Cx, al_cons(xae_t21n_top(al_car(Forms), Cx), Acc))
     end.
 
-%% Rewrites one top-level form; declarations other than definitions and impls are kept verbatim.
+%% Rewrites one top-level form; declarations other than definitions and impls are kept verbatim. A parameterized impl's
+%% methods are rewritten under the impl's abstract context (xae-t21n-impl-cx).
 xae_t21n_top(F, Cx) ->
     H = xae_top_head(F),
     case al_truthy(xae_impl_def_head_p(
@@ -1940,7 +2015,7 @@ xae_t21n_top(F, Cx) ->
         true -> xae_t21n_def(F, Cx);
         false -> case ((H =:= "impl") andalso al_truthy(xae_proper_list_p(F)) andalso al_pairp(al_cdr(F))) of
             true -> case al_truthy(xae_t15_impl_par_form_p(al_cdr(F))) of
-                true -> [al_car(F) | [al_car(al_cdr(F)) | al_cons(al_nth(2, F), xae_t21n_items(al_cdr(al_cdr(al_cdr(F))), Cx, nil))]];
+                true -> [al_car(F) | [al_car(al_cdr(F)) | al_cons(al_nth(2, F), xae_t21n_items(al_cdr(al_cdr(al_cdr(F))), xae_t21n_impl_cx(F, Cx), nil))]];
                 false -> [al_car(F) | al_cons(al_car(al_cdr(F)), xae_t21n_items(al_cdr(al_cdr(F)), Cx, nil))]
             end;
             false -> case ((H =:= "__xa_mod_top") andalso
@@ -1983,8 +2058,8 @@ xae_t21n_items(Items, Cx, Acc) ->
     end.
 
 %% Rewrites one `(def name params [-> ret] ...)`: the body, effect clause and contracts are walked under the typed
-%% parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs), while the header,
-%% parameter list and return type stay verbatim.
+%% parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs, or for a template its
+%% abstract context, xae-t21n-def-abs), while the header, parameter list and return type stay verbatim.
 xae_t21n_def(F, Cx0) ->
     case (not (al_truthy(xae_proper_list_p(F)) andalso (xae_proper_list_len_loop(F, 0) >= 3))) of
         true -> F;
@@ -1998,7 +2073,8 @@ xae_t21n_def(F, Cx0) ->
                 case al_pairp(al_car(al_cdr(F))) of
                     true -> xae_t21n_open_tvs(al_cdr(al_car(al_cdr(F))), #{});
                     false -> #{}
-                end
+                end,
+                xae_t21n_def_abs(al_car(al_cdr(F)), Cx0)
             ]),
             Ps = al_nth(2, F),
             Env = xae_t21n_param_env(Ps, #{}, Cx),
@@ -2008,6 +2084,213 @@ xae_t21n_def(F, Cx0) ->
     false -> xae_t21n_exs(After, Env, Cx, nil)
 end)]]
     end.
+
+%% Abstract context (context slot 6) of a definition with header `hdr`: none inside a specialization (its types are
+%% concrete), a constrained generic's own (xae-t21n-abs-ctx), else, for a method of a parameterized impl, the impl's
+%% context renamed after the method's template `__xat_bimpl_<trait>_<ctor>_<method>` (xae-t21n-impl-cx).
+xae_t21n_def_abs(Hdr, Cx) ->
+    A = al_at(Cx, 6),
+    case (al_len(al_at(Cx, 4)) > 0) of
+        true -> nil;
+        false -> case (is_list(Hdr) andalso Hdr =/= []) of
+            true -> case (is_atom(al_car(Hdr)) andalso
+                (not al_null(al_car(Hdr))) andalso
+                (al_len(xae_t21n_open_tvs(al_cdr(Hdr), #{})) =:= 0)) of
+                true -> xae_t21n_abs_ctx(string:lowercase(al_str(al_car(Hdr))), al_cdr(Hdr), Cx);
+                false -> nil
+            end;
+            false -> case ((not (A =:= nil orelse A =:= [])) andalso
+                is_atom(Hdr) andalso
+                (not (Hdr =:= nil orelse Hdr =:= []))) of
+                true -> al_vec([
+                    (al_at(A, 0) ++ xae_xat_sanitize(xae_base_name(string:lowercase(al_str(Hdr))))),
+                    al_at(A, 1),
+                    al_at(A, 2)
+                ]);
+                false -> nil
+            end
+        end
+    end.
+
+%% Context under which the methods of parameterized impl `f` are rewritten: every type variable of the impl is
+%% abstract, bounded by the impl's own constraints, and the context name is the template prefix of its methods.
+xae_t21n_impl_cx(F, Cx) ->
+    Hdr = al_nth(2, F),
+    Tg = case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        al_pairp(al_cdr(Hdr)) andalso
+        al_null(al_cdr(al_cdr(Hdr)))) of
+        true -> al_car(al_cdr(Hdr));
+        false -> nil
+    end,
+    Pfx = case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        is_atom(al_car(Hdr)) andalso
+        (not al_null(al_car(Hdr))) andalso
+        (is_list(Tg) andalso Tg =/= []) andalso
+        is_atom(al_car(Tg)) andalso
+        (not al_null(al_car(Tg)))) of
+        true -> ("__xat_bimpl_" ++ xae_xat_sanitize(string:lowercase(al_str(al_car(Hdr)))) ++ "_" ++ xae_xat_sanitize(string:lowercase(al_str(al_car(Tg)))) ++ "_");
+        false -> nil
+    end,
+    al_vec([
+        al_at(Cx, 0),
+        al_at(Cx, 1),
+        al_at(Cx, 2),
+        al_at(Cx, 3),
+        al_at(Cx, 4),
+        al_at(Cx, 5),
+        case (Pfx =:= nil orelse Pfx =:= []) of
+            true -> nil;
+            false -> xae_t21n_abs_ctx(Pfx, al_car(al_cdr(F)), Cx)
+        end
+    ]).
+
+%% Abstract context `#(name bounds facts)` of the template `name` over type-parameter list `xs`: `bounds` maps each
+%% type variable (effect parameters skipped) to the supertrait closure of its inline and unary `:where` traits, and
+%% `facts` keys each other unary `:where` constraint `(Trait T)` (closed the same way) as `trait|t`.
+% -spec xae_t21n_abs_ctx(string(), any(), any()) -> any().
+xae_t21n_abs_ctx(Name, Xs, Cx) ->
+    {values, Bs, Ws} = xae_t21n_abs_tps(Xs, #{}),
+    {values, Bs2, Fs} = xae_t21n_abs_where(Ws, Bs, nil),
+    al_vec([Name, xae_t21n_abs_close(maps:keys(Bs2), Bs2, Cx, #{}), xae_t21n_fact_close(Fs, Cx, nil)]).
+
+%% Raw bounds of the type parameters before `:where` in `xs`: `(values bounds where-tail)`.
+xae_t21n_abs_tps(Xs, Bs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> {values, Bs, nil};
+        false -> case (is_atom(al_car(Xs)) andalso
+            (not al_null(al_car(Xs))) andalso
+            (string:lowercase(al_str(al_car(Xs))) =:= ":where")) of
+            true -> {values, Bs, al_cdr(Xs)};
+            false -> case (is_atom(al_car(Xs)) andalso
+                (not al_null(al_car(Xs))) andalso
+                (not al_truthy(xae_sym_bang_p(al_car(Xs))))) of
+                true -> V = string:lowercase(al_str(al_car(Xs))),
+                xae_t21n_abs_tps(al_cdr(Xs), al_put(Bs, V, al_map_get_or(Bs, V, nil)));
+                false -> case (al_pairp(al_car(Xs)) andalso
+                    is_atom(al_car(al_car(Xs))) andalso
+                    (not al_null(al_car(al_car(Xs))))) of
+                    true -> V_1 = string:lowercase(al_str(al_car(al_car(Xs)))),
+                    xae_t21n_abs_tps(
+                        al_cdr(Xs),
+                        al_put(Bs, V_1, (xae_t21n_tr_names(al_cdr(al_car(Xs)), nil) ++ al_map_get_or(Bs, V_1, nil)))
+                    );
+                    false -> xae_t21n_abs_tps(al_cdr(Xs), Bs)
+                end
+            end
+        end
+    end.
+
+%% Adds the unary trait constraints `(Trait T)` of `:where` tail `ws`: onto the bounds of a type variable `T`, else as
+%% a `(trait . T)` fact; equality and multi-parameter constraints are skipped. Returns `(values bounds facts)`.
+xae_t21n_abs_where(Ws, Bs, Fs) ->
+    case (not (is_list(Ws) andalso Ws =/= [])) of
+        true -> {values, Bs, Fs};
+        false ->
+            W = al_car(Ws),
+            Ta = case ((is_list(W) andalso W =/= []) andalso
+                al_truthy(xae_proper_list_p(W)) andalso
+                is_atom(al_car(W)) andalso
+                (not al_null(al_car(W))) andalso
+                (not (al_str(al_car(W)) =:= "="))) of
+                true -> xae_t18b_strip_eff_args(al_cdr(W));
+                false -> nil
+            end,
+            Tn = case ((is_list(Ta) andalso Ta =/= []) andalso al_null(al_cdr(Ta))) of
+                true -> xae_t21n_tr_name(al_car(W));
+                false -> ""
+            end,
+            Ty = case (Tn =:= "") of
+                true -> nil;
+                false -> xae_t21n_norm(al_car(Ta))
+            end,
+            case (Tn =:= "") of
+                true -> xae_t21n_abs_where(al_cdr(Ws), Bs, Fs);
+                false -> case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= [])) andalso maps:is_key(al_str(Ty), Bs)) of
+                    true -> xae_t21n_abs_where(
+                        al_cdr(Ws),
+                        al_put(Bs, al_str(Ty), al_cons(Tn, maps:get(al_str(Ty), Bs, nil))),
+                        Fs
+                    );
+                    false -> xae_t21n_abs_where(al_cdr(Ws), Bs, al_cons(al_cons(Tn, Ty), Fs))
+                end
+            end
+    end.
+
+%% Lowercase name of one trait entry of a constraint (a symbol or lowercase string), or "" for an effect or a malformed
+%% entry.
+% -spec xae_t21n_tr_name(any()) -> string().
+xae_t21n_tr_name(X) ->
+    case is_list(X) of
+        true -> case al_truthy(xae_str_pfx_p(X, "!")) of
+            true -> "";
+            false -> X
+        end;
+        false -> case (is_atom(X) andalso
+            (not (X =:= nil orelse X =:= [])) andalso
+            (not al_truthy(xae_sym_bang_p(X)))) of
+            true -> string:lowercase(al_str(X));
+            false -> ""
+        end
+    end.
+
+%% Trait names of the entries `trs` (effects and malformed entries dropped), onto `acc`.
+xae_t21n_tr_names(Trs, Acc) ->
+    case (not (is_list(Trs) andalso Trs =/= [])) of
+        true -> Acc;
+        false -> case (xae_t21n_tr_name(al_car(Trs)) =:= "") of
+            true -> xae_t21n_tr_names(al_cdr(Trs), Acc);
+            false -> xae_t21n_tr_names(al_cdr(Trs), al_cons(xae_t21n_tr_name(al_car(Trs)), Acc))
+        end
+    end.
+
+%% Bounds map with each trait list of the keys `ks` replaced by its supertrait closure (xae-t21n-tr-closure).
+xae_t21n_abs_close(Ks, Bs, Cx, Acc) ->
+    case (not (is_list(Ks) andalso Ks =/= [])) of
+        true -> Acc;
+        false ->
+            xae_t21n_abs_close(
+                al_cdr(Ks),
+                Bs,
+                Cx,
+                al_put(Acc, al_car(Ks), xae_t21n_tr_closure(maps:get(al_car(Ks), Bs, nil), Cx, nil))
+            )
+    end.
+
+%% Every trait of `trs` and every supertrait of each, onto `acc`.
+xae_t21n_tr_closure(Trs, Cx, Acc) ->
+    case (not (is_list(Trs) andalso Trs =/= [])) of
+        true -> Acc;
+        false ->
+            xae_t21n_tr_closure(
+                al_cdr(Trs),
+                Cx,
+                al_cons(al_car(Trs), (xae_t21n_all_sups(al_car(Trs), Cx) ++ Acc))
+            )
+    end.
+
+%% `trait|type` keys of the `(trait . type)` facts `fs` under the supertrait closure of each trait.
+xae_t21n_fact_close(Fs, Cx, Acc) ->
+    case (not (is_list(Fs) andalso Fs =/= [])) of
+        true -> Acc;
+        false ->
+            xae_t21n_fact_close(
+                al_cdr(Fs),
+                Cx,
+                xae_t21n_fact_keys(xae_t21n_tr_closure([al_car(al_car(Fs))], Cx, nil), al_cdr(al_car(Fs)), Acc)
+            )
+    end.
+
+%% `trait|type` key of each trait of `trs` at type `ty`, onto `acc`.
+xae_t21n_fact_keys(Trs, Ty, Acc) ->
+    case (not (is_list(Trs) andalso Trs =/= [])) of
+        true -> Acc;
+        false -> xae_t21n_fact_keys(al_cdr(Trs), Ty, al_cons(xae_t21n_fact_key(al_car(Trs), Ty), Acc))
+    end.
+
+%% Key of constraint `(tn ty)` among an abstract context's facts.
+% -spec xae_t21n_fact_key(string(), any()) -> string().
+xae_t21n_fact_key(Tn, Ty) ->
+    (Tn ++ "|" ++ string:lowercase(xae_format_sexp(Ty))).
 
 %% Type variables of an unconstrained generic header's parameter list `(tp ...)` (effect parameters skipped) as a set
 %% of lowercase names; an empty map when any parameter carries a constraint or a `:where` clause follows (a constrained
@@ -2362,11 +2645,18 @@ xae_t21n_conc_impl_p(Tnm, K, Entries) ->
     end.
 
 %% Callee symbol of trait method `m` of `tnm` at static receiver type `d`: the newtype's impl closure (a missing impl
-%% is the compiler's type error), a parameterized impl of a generic newtype, a specialization of a parameterized impl
-%% whose binding mentions a newtype, or nil to keep run-time dispatch. A structured `d` that mentions a newtype is first
-%% checked as the compiler checks the call (xae-t21n-chk-call), since the erased value can no longer show its elements.
+%% is the compiler's type error), a specialization of a parameterized impl whose binding mentions an erased head or
+%% whose constructor is one (a generic newtype or `?`, so even an inherited default method body resolves at the
+%% receiver's type), that impl's closure when the method has no template, or nil to keep run-time dispatch. A
+%% structured `d` that mentions an erased head is first checked as the compiler checks the call (xae-t21n-chk-call),
+%% since the erased value can no longer show its elements, and one inside a template as the compiler's check copy
+%% does (xae-t21n-chk-entail).
 % -spec xae_t21n_disp(string(), string(), any(), any()) -> any().
 xae_t21n_disp(Tnm, M, D, Cx) ->
+    _Ab = case al_truthy(xae_t21n_abs_ment_p(D, Cx)) of
+        true -> xae_t21n_chk_entail(Tnm, D, Cx);
+        false -> true
+    end,
     case (is_atom(D) andalso
         (not (D =:= nil orelse D =:= [])) andalso
         maps:is_key(al_str(D), al_at(Cx, 1))) of
@@ -2388,7 +2678,7 @@ xae_t21n_disp(Tnm, M, D, Cx) ->
                     Bl = xae_t21n_binds_list(al_at(Bi, 0), B, nil),
                     case ((not al_truthy(Ok)) orelse (Bl =:= nil orelse Bl =:= [])) of
                         true -> nil;
-                        false -> case (al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))) andalso
+                        false -> case ((al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))) orelse maps:is_key(Hn, al_at(Cx, 1))) andalso
                             (not al_null(xae_t21n_bdef(Bi, Tnm, M, Cx)))) of
                             true -> al_sym(xae_t21n_spec_name("b", (Tnm ++ " " ++ Hn ++ " " ++ M), Bl));
                             false -> case maps:is_key(Hn, al_at(Cx, 1)) of
@@ -2402,14 +2692,15 @@ xae_t21n_disp(Tnm, M, D, Cx) ->
         end
     end.
 
-%% True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions a declared
-%% newtype (erased at run time, so a run-time element check cannot see it), has a shape the checks judge
-%% (xae-t21n-known-ty-p) and is no `dyn` type (a call on one dispatches through its vtable).
+%% True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions an erased head
+%% (a run-time element check cannot see it) or a type variable of the enclosing unconstrained generic (which implements
+%% nothing, as in the compiler), has a shape the checks judge (xae-t21n-known-ty-p) and is no `dyn` type (a call on one
+%% dispatches through its vtable).
 % -spec xae_t21n_chk_p(any(), string(), any()) -> boolean().
 xae_t21n_chk_p(D, Tn, Cx) ->
     case (not (D =:= nil orelse D =:= [])) of
         true ->
-            case al_truthy(xae_t21n_ment_p(D, al_at(Cx, 1))) of
+            case (al_truthy(xae_t21n_ment_p(D, al_at(Cx, 1))) orelse al_truthy(xae_t21n_open_p(D, al_at(Cx, 5)))) of
                 true ->
                     case al_truthy(xae_t21n_known_ty_p(D, Tn, Cx)) of
                         true ->
@@ -2571,40 +2862,40 @@ xae_t21n_dist_tps_p(Xs, Tpset, Seen) ->
     end.
 
 %% True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm` (type-parameter
-%% name to normalized type) at depth `d` (xae-t21n-impl-ok-p): each inline `(tp Trait ...)` and, after `:where`, each
-%% constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
-%% constraints are left to the impl's own checks). With `raise-p` a failing trait raises the compiler's element
-%% diagnostic (xae-t21n-no-impl) instead.
+%% name to normalized type) at depth `d` (xae-t21n-impl-ok-p, through xae-t21n-cs-walk). With `raise-p` a failing trait
+%% raises the compiler's element diagnostic (xae-t21n-no-impl) instead.
 % -spec xae_t21n_cs_ok_p(any(), any(), any(), integer(), boolean()) -> boolean().
 xae_t21n_cs_ok_p(Cs, Bm, Cx, D, RaiseP) ->
+    xae_t21n_cs_walk(Cs, Bm, fun(Trs, Bt) -> xae_t21n_trs_ok_p(Trs, Bt, Cx, D, RaiseP) end).
+
+%% Walks a parameterized impl's raw constraint list `cs` at binding `bm` (type-parameter name to normalized type),
+%% calling `chk` with each trait list and the type it constrains: each inline `(tp Trait ...)` and, after `:where`,
+%% each constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
+%% constraints are left to the impl's own checks). True when every call is.
+% -spec xae_t21n_cs_walk(any(), any(), any()) -> boolean().
+xae_t21n_cs_walk(Cs, Bm, Chk) ->
     case (not (is_list(Cs) andalso Cs =/= [])) of
         true -> true;
         false -> case (is_atom(al_car(Cs)) andalso
             (not al_null(al_car(Cs))) andalso
             (string:lowercase(al_str(al_car(Cs))) =:= ":where")) of
-            true -> xae_t21n_wcs_ok_p(al_cdr(Cs), Bm, Cx, D, RaiseP);
+            true -> xae_t21n_wcs_walk(al_cdr(Cs), Bm, Chk);
             false -> case (al_pairp(al_car(Cs)) andalso
                 is_atom(al_car(al_car(Cs))) andalso
                 (not al_null(al_car(al_car(Cs))))) of
-                true -> case al_truthy(xae_t21n_trs_ok_p(
-                    al_cdr(al_car(Cs)),
-                    al_map_get_or(Bm, string:lowercase(al_str(al_car(al_car(Cs)))), nil),
-                    Cx,
-                    D,
-                    RaiseP
-                )) of
+                true -> case al_truthy(Chk(al_cdr(al_car(Cs)), al_map_get_or(Bm, string:lowercase(al_str(al_car(al_car(Cs)))), nil))) of
                     true ->
-                        xae_t21n_cs_ok_p(al_cdr(Cs), Bm, Cx, D, RaiseP);
+                        xae_t21n_cs_walk(al_cdr(Cs), Bm, Chk);
                     false -> nil
                 end;
-                false -> xae_t21n_cs_ok_p(al_cdr(Cs), Bm, Cx, D, RaiseP)
+                false -> xae_t21n_cs_walk(al_cdr(Cs), Bm, Chk)
             end
         end
     end.
 
-%% xae-t21n-cs-ok-p over the constraints `ws` of a `:where` tail.
-% -spec xae_t21n_wcs_ok_p(any(), any(), any(), integer(), boolean()) -> boolean().
-xae_t21n_wcs_ok_p(Ws, Bm, Cx, D, RaiseP) ->
+%% xae-t21n-cs-walk over the constraints `ws` of a `:where` tail.
+% -spec xae_t21n_wcs_walk(any(), any(), any()) -> boolean().
+xae_t21n_wcs_walk(Ws, Bm, Chk) ->
     case (not (is_list(Ws) andalso Ws =/= [])) of
         true -> true;
         false ->
@@ -2618,32 +2909,23 @@ xae_t21n_wcs_ok_p(Ws, Bm, Cx, D, RaiseP) ->
                 false -> nil
             end,
             case ((not ((is_list(Ta) andalso Ta =/= []) andalso al_null(al_cdr(Ta)))) orelse
-                al_truthy(xae_t21n_trs_ok_p([al_car(W)], xae_t21n_norm(xae_t15_subst_many(al_car(Ta), Bm)), Cx, D, RaiseP))) of
+                al_truthy(Chk([al_car(W)], xae_t21n_norm(xae_t15_subst_many(al_car(Ta), Bm))))) of
                 true ->
-                    xae_t21n_wcs_ok_p(al_cdr(Ws), Bm, Cx, D, RaiseP);
+                    xae_t21n_wcs_walk(al_cdr(Ws), Bm, Chk);
                 false -> nil
             end
     end.
 
-%% True when every trait named in `trs` (symbols or lowercase strings; effect names skipped) has an impl at bound type
-%% `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element diagnostic.
+%% True when every trait named in `trs` (symbols or lowercase strings; effect names skipped, xae-t21n-tr-name) has an
+%% impl at bound type `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element
+%% diagnostic.
 % -spec xae_t21n_trs_ok_p(any(), any(), any(), integer(), boolean()) -> boolean().
 xae_t21n_trs_ok_p(Trs, Bt, Cx, D, RaiseP) ->
     case (not (is_list(Trs) andalso Trs =/= [])) of
         true -> true;
         false ->
-            Tn = case is_list(al_car(Trs)) of
-                true -> al_car(Trs);
-                false -> case (is_atom(al_car(Trs)) andalso
-                    (not al_null(al_car(Trs))) andalso
-                    (not al_truthy(xae_sym_bang_p(al_car(Trs))))) of
-                    true -> string:lowercase(al_str(al_car(Trs)));
-                    false -> ""
-                end
-            end,
-            case ((Tn =:= "") orelse
-                al_truthy(xae_str_pfx_p(Tn, "!")) orelse
-                al_truthy(xae_t21n_impl_ok_p(Tn, Bt, Cx, D))) of
+            Tn = xae_t21n_tr_name(al_car(Trs)),
+            case ((Tn =:= "") orelse al_truthy(xae_t21n_impl_ok_p(Tn, Bt, Cx, D))) of
                 true -> xae_t21n_trs_ok_p(al_cdr(Trs), Bt, Cx, D, RaiseP);
                 false -> case al_truthy(RaiseP) of
                     true -> xae_t21n_no_impl(Bt, Tn);
@@ -2770,6 +3052,162 @@ xae_t21n_chk_calls(Trs, D, Cx) ->
                 true ->
                     xae_t21n_chk_calls(al_cdr(Trs), D, Cx);
                 false -> nil
+            end
+    end.
+
+%% True when static type `d` mentions a type variable of the template being rewritten (context slot 6).
+% -spec xae_t21n_abs_ment_p(any(), any()) -> boolean().
+xae_t21n_abs_ment_p(D, Cx) ->
+    case (not al_null(al_at(Cx, 6))) of
+        true ->
+            xae_t21n_open_p(D, al_at(al_at(Cx, 6), 1));
+        false -> nil
+    end.
+
+%% Checks a call of a method of trait `tn` at receiver `d` over the template's own type variables as the compiler's
+%% check copy does: a type variable must carry `tn` among its bounds (`xa-tr-rw-method-1`), and a constructor type needs
+%% a parameterized impl of its constructor (or, as in xae-t21n-chk-call, a concrete impl at it) whose element
+%% constraints are entailed at the types it binds (`xa-tr-rw-bmethod`, xae-t21n-ent-trs). Raises the compiler's error.
+% -spec xae_t21n_chk_entail(string(), any(), any()) -> boolean().
+xae_t21n_chk_entail(Tn, D, Cx) ->
+    case is_atom(D) of
+        true -> xae_t21n_ent_trs([Tn], D, Cx);
+        false -> case (not (is_atom(al_car(D)) andalso (not al_null(al_car(D))) andalso al_truthy(xae_proper_list_p(D)))) of
+            true -> true;
+            false -> case al_truthy(xae_t21n_conc_impl_p(Tn, al_str(al_car(D)), al_map_get_or(al_at(al_at(Cx, 0), 2), Tn, nil))) of
+                true -> true;
+                false -> Bi = maps:get((Tn ++ "|" ++ al_str(al_car(D))), al_at(Cx, 3), nil),
+                case (Bi =:= nil orelse Bi =:= []) of
+                    true -> xae_t21n_no_impl(D, Tn);
+                    false ->
+                        {values, Ok, Bm} = xae_t21n_tg_bind(Bi, D, Cx),
+                        case al_truthy(Ok) of
+                            true -> xae_t21n_cs_walk(al_at(Bi, 4), Bm, fun(Trs, Bt) -> xae_t21n_ent_trs(Trs, Bt, Cx) end);
+                            false -> xae_t21n_no_impl(D, Tn)
+                        end
+                end
+            end
+        end
+    end.
+
+%% Entailment of the traits `trs` at type `bt` inside a template, as the compiler's `xa-tr-chk-entail` judges an element
+%% binding there: a type variable of the template must carry each trait among its bounds, a named type must implement
+%% it (xae-t21n-impl-ok-p) and a constructor type needs a parameterized impl of it over its constructor (whose own
+%% element constraints are checked where an instance is built). Raises the compiler's error for the first that fails.
+% -spec xae_t21n_ent_trs(any(), any(), any()) -> boolean().
+xae_t21n_ent_trs(Trs, Bt, Cx) ->
+    case (not (is_list(Trs) andalso Trs =/= [])) of
+        true -> true;
+        false ->
+            Tn = xae_t21n_tr_name(al_car(Trs)),
+            Bs = al_at(al_at(Cx, 6), 1),
+            case al_truthy(case (Tn =:= "") of
+                true -> true;
+                false -> case (is_atom(Bt) andalso (not (Bt =:= nil orelse Bt =:= [])) andalso maps:is_key(al_str(Bt), Bs)) of
+                    true -> case xae_eff_member_p(Tn, maps:get(al_str(Bt), Bs, nil)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xae_raise(("Type error: type parameter " ++ al_str(Bt) ++ " lacks required trait constraint " ++ Tn))
+                    end;
+                    false -> case (is_atom(Bt) andalso (not (Bt =:= nil orelse Bt =:= []))) of
+                        true -> case xae_t21n_impl_ok_p(Tn, Bt, Cx, 0) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                xae_t21n_no_impl(Bt, Tn)
+                        end;
+                        false -> case ((is_list(Bt) andalso Bt =/= []) andalso is_atom(al_car(Bt)) andalso (not al_null(al_car(Bt)))) of
+                            true -> case maps:is_key((Tn ++ "|" ++ al_str(al_car(Bt))), al_at(Cx, 3)) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xae_t21n_no_impl(Bt, Tn)
+                            end;
+                            false -> true
+                        end
+                    end
+                end
+            end) of
+                true ->
+                    xae_t21n_ent_trs(al_cdr(Trs), Bt, Cx);
+                false -> nil
+            end
+    end.
+
+%% xae-t21n-ent-trs at a constrained generic's binding `bt` when it mentions a type variable of the template; a closed
+%% binding is checked when the call runs.
+% -spec xae_t21n_ent_open(any(), any(), any()) -> boolean().
+xae_t21n_ent_open(Trs, Bt, Cx) ->
+    case (not al_truthy(xae_t21n_open_p(Bt, al_at(al_at(Cx, 6), 1)))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xae_t21n_ent_trs(Trs, Bt, Cx)
+    end.
+
+%% Checks a `pack-dyn` for trait `tn` at receiver `d` over the template's own type variables, as the compiler's
+%% `xa-trmp-chk-entailed` does: the constraint `(tn d)` must be entailed (xae-t21n-entailed-p).
+% -spec xae_t21n_chk_entailed(string(), any(), any()) -> boolean().
+xae_t21n_chk_entailed(Tn, D, Cx) ->
+    case xae_t21n_entailed_p(Tn, D, Cx, 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xae_raise(("Type error: constraint (" ++ Tn ++ " " ++ string:lowercase(xae_format_sexp(xae_t21n_disp_ty(D))) ++ ") is not entailed in " ++ al_at(al_at(Cx, 6), 0)))
+    end.
+
+%% Entailment of constraint `(tn ty)` inside the template being rewritten, as the compiler's `xa-trmp-entailed-p`
+%% decides it: an in-scope `:where` fact or a type variable's bounds, a closed type through its impls
+%% (xae-t21n-impl-ok-p), or an open constructor type through the parameterized impl of its constructor whose element
+%% constraints are entailed in turn (at most 16 levels deep, the compiler's depth cap).
+% -spec xae_t21n_entailed_p(string(), any(), any(), integer()) -> boolean().
+xae_t21n_entailed_p(Tn, Ty, Cx, D) ->
+    Bs = al_at(al_at(Cx, 6), 1),
+    case (D > 16) of
+        true -> nil;
+        false -> case al_truthy(xae_eff_member_p(xae_t21n_fact_key(Tn, Ty), al_at(al_at(Cx, 6), 2))) of
+            true -> true;
+            false -> case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= [])) andalso maps:is_key(al_str(Ty), Bs)) of
+                true -> xae_eff_member_p(Tn, maps:get(al_str(Ty), Bs, nil));
+                false -> case (not al_truthy(xae_t21n_open_p(Ty, Bs))) of
+                    true -> xae_t21n_impl_ok_p(Tn, Ty, Cx, 0);
+                    false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                        is_atom(al_car(Ty)) andalso
+                        (not al_null(al_car(Ty))) andalso
+                        al_truthy(xae_proper_list_p(Ty))) of
+                        true -> Bi = maps:get((Tn ++ "|" ++ al_str(al_car(Ty))), al_at(Cx, 3), nil),
+                        case (not (Bi =:= nil orelse Bi =:= [])) of
+                            true ->
+                                begin
+                                    {values, Ok, Bm} = xae_t21n_tg_bind(Bi, Ty, Cx),
+                                    case al_truthy(Ok) of
+                                        true ->
+                                            xae_t21n_cs_walk(
+                                                al_at(Bi, 4),
+                                                Bm,
+                                                fun(Trs, Bt) -> xae_t21n_ent_all_p(Trs, Bt, Cx, al_wrap((D + 1))) end
+                                            );
+                                        false -> nil
+                                    end
+                                end;
+                            false -> nil
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% xae-t21n-entailed-p of every trait of `trs` at type `bt` (effects skipped).
+% -spec xae_t21n_ent_all_p(any(), any(), any(), integer()) -> boolean().
+xae_t21n_ent_all_p(Trs, Bt, Cx, D) ->
+    case (not (is_list(Trs) andalso Trs =/= [])) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Tn = xae_t21n_tr_name(al_car(Trs)),
+                case ((Tn =:= "") orelse al_truthy(xae_t21n_entailed_p(Tn, Bt, Cx, D))) of
+                    true ->
+                        xae_t21n_ent_all_p(al_cdr(Trs), Bt, Cx, D);
+                    false -> nil
+                end
             end
     end.
 
@@ -2916,8 +3354,15 @@ xae_t21n_gcall(H, E, Args, Env, Cx) ->
 end, Sargs).
 
 %% Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
-%% give mentions a newtype (nil otherwise, or when the argument count differs from the signature). Such a binding is
-%% first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation.
+%% give mentions an erased head (nil otherwise, or when the argument count differs from the signature). The binding is
+%% matched argument by argument (xae-t21n-gmatch: an unknown or mismatched argument binds nothing but leaves the others,
+%% and an `any` argument binds `any`, as the compiler infers it). When it, or the argument types alone, mention an
+%% erased head (`(? str)` or `(Id str)` at a parameter `(? b)` or `(Id b)`, which cannot show the `str` it binds at run
+%% time), every bound parameter is checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler
+%% checks the instantiation; inside a template, a binding over the template's own type variables must be entailed by
+%% their bounds (xae-t21n-ent-open), as in the compiler's check copy. Only a complete binding that mentions an erased
+%% head specializes (its header keeps the constraints of the parameters still dispatched at run time,
+%% xae-t21n-ghdr-tps); otherwise the template's run-time dispatch sees the elements.
 % -spec xae_t21n_gspec(string(), any(), any()) -> any().
 xae_t21n_gspec(H, Atys, Cx) ->
     Sig = maps:get(H, al_at(Cx, 2), nil),
@@ -2926,36 +3371,201 @@ xae_t21n_gspec(H, Atys, Cx) ->
     case (not (xae_proper_list_len_loop(Atys, 0) =:= xae_proper_list_len_loop(Ptys, 0))) of
         true -> nil;
         false ->
-            {values, Ok, B} = xae_t15_match_ty_list(Ptys, Atys, xae_tparam_set(Tps, #{}), al_at(al_at(Cx, 0), 0), #{}),
+            {values, Ok, B} = xae_t21n_gmatch(Ptys, Atys, xae_tparam_set(Tps, #{}), al_at(al_at(Cx, 0), 0), true, #{}),
             Bl = case al_truthy(Ok) of
                 true -> xae_t21n_binds_list(Tps, B, nil);
                 false -> nil
             end,
-            case ((not (Bl =:= nil orelse Bl =:= [])) andalso al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1)))) of
+            Bc = xae_t21n_fill_unbound(Tps, B),
+            _Ab = case (not al_null(al_at(Cx, 6))) of
                 true ->
-                    xae_t21n_gen_cs_chk(al_at(Sig, 6), al_at(Sig, 4), B, Cx),
-                    al_sym(xae_t21n_spec_name("g", H, Bl));
+                    xae_t21n_gcs_walk(
+                        al_at(Sig, 6),
+                        al_at(Sig, 4),
+                        Bc,
+                        fun(Trs, Bt) -> xae_t21n_ent_open(Trs, Bt, Cx) end
+                    );
+                false -> true
+            end,
+            case (al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))) orelse
+                al_truthy(xae_t21n_ment_p(Atys, al_at(Cx, 1)))) of
+                true ->
+                    xae_t21n_gen_cs_chk(al_at(Sig, 6), al_at(Sig, 4), Bc, Cx),
+                    case al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))) of
+                        true -> al_sym(xae_t21n_spec_name("g", H, Bl));
+                        false -> nil
+                    end;
                 false -> nil
             end
     end.
 
-%% Checks a constrained generic's constraints at binding `b` (type-parameter name to normalized type) as the compiler's
-%% `xa-tr-chk-impls` does: every trait of each `(tp trait ...)` entry of `cns` (inline and unary `:where` constraints,
-%% lowercase), then each other `:where` trait constraint on one type in `wcons` with the binding substituted, raising
-%% the compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p).
+%% Binding `b` with each type parameter of `tps` it leaves unbound mapped to the unknown type `__xae_b_unbound`, which
+%% every check skips: a `:where` constraint substituted with it keeps no bare parameter name, which could otherwise
+%% read as a type variable of the caller.
+xae_t21n_fill_unbound(Tps, B) ->
+    case (not (is_list(Tps) andalso Tps =/= [])) of
+        true -> B;
+        false -> case maps:is_key(al_car(Tps), B) of
+            true -> xae_t21n_fill_unbound(al_cdr(Tps), B);
+            false -> xae_t21n_fill_unbound(al_cdr(Tps), al_put(B, al_car(Tps), '__xae_b_unbound'))
+        end
+    end.
+
+%% Binding of a constrained generic's type parameters `tpset` from its parameter types `ps` and argument types `as`,
+%% matched pair by pair (xae-t21n-gmatch-1) so one unknown (nil) or mismatched argument binds nothing and drops no other
+%% argument's binding. Returns `(values ok binding)`, `ok` when every pair matched.
+% -spec xae_t21n_gmatch(any(), any(), any(), any(), boolean(), any()) -> any().
+xae_t21n_gmatch(Ps, As, Tpset, Smap, Ok, B) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> {values, Ok, B};
+        false ->
+            {values, Ok1, B1} = xae_t21n_gmatch_1(al_car(Ps), al_car(As), Tpset, Smap, B),
+            xae_t21n_gmatch(
+                al_cdr(Ps),
+                al_cdr(As),
+                Tpset,
+                Smap,
+                case al_truthy(Ok) of true -> Ok1; false -> nil end,
+                case al_truthy(Ok1) of
+                    true -> B1;
+                    false -> B
+                end
+            )
+    end.
+
+%% xae-t15-match-ty of parameter type `p` at argument type `a`, except where `any` meets a type parameter, which
+%% binds as the compiler's inference does (the first argument type reaching it wins): an unbound one met at a type
+%% mentioning `any` (`any`, `(? any)`, or `any` inside `(Id any)` or `(pair (Id i64) any)`) binds that type, and a bound
+%% one keeps its binding at a later type consistent with it when either mentions `any` (xae-t21n-gcons-p; the pattern
+%% matcher would compare them as plain types, or leave `any` unbound and skip its constraints). Any other parameter type
+%% is matched with such bindings substituted and `(? any)` read as `any`, so `(? c)` at `c := any` accepts an `i64`.
+%% A failed pair keeps `b`.
+xae_t21n_gmatch_1(P, A, Tpset, Smap, B) ->
+    Pn = xae_t21n_norm(xae_t21n_unalias(P, Smap, 0)),
+    case (not (al_truthy(xae_t21n_any_p(A)) orelse al_truthy(xae_t21n_anyb_p(Pn, B)))) of
+        true -> xae_t15_match_ty(P, A, Tpset, Smap, B);
+        false -> case (is_atom(Pn) andalso (not (Pn =:= nil orelse Pn =:= [])) andalso maps:is_key(al_str(Pn), Tpset)) of
+            true -> case maps:is_key(al_str(Pn), B) of
+                true -> {values, xae_t21n_gcons_p(maps:get(al_str(Pn), B, nil), A, Smap), B};
+                false -> {values, true, al_put(B, al_str(Pn), A)}
+            end;
+            false -> case ((is_list(Pn) andalso Pn =/= []) andalso
+                (is_list(A) andalso A =/= []) andalso
+                al_truthy(xae_proper_list_p(Pn)) andalso
+                al_truthy(xae_proper_list_p(A)) andalso
+                is_atom(al_car(Pn)) andalso
+                (not al_null(al_car(Pn))) andalso
+                (al_car(Pn) =:= al_car(A)) andalso
+                (al_len(Pn) =:= al_len(A)) andalso
+                (not maps:is_key(al_str(al_car(Pn)), Tpset)) andalso
+                al_null(xae_t15_lookup_assoc(al_str(al_car(Pn)), Smap)) andalso
+                (not al_truthy(xae_t15_record_form_p(Pn)))) of
+                true -> {values, Ok1, B1} = xae_t21n_gmatch(al_cdr(Pn), al_cdr(A), Tpset, Smap, true, B),
+                {values, Ok1, case al_truthy(Ok1) of
+    true -> B1;
+    false -> B
+end};
+                false -> Ps = xae_t21n_unopt(xae_t21n_anysub(Pn, B)),
+                xae_t15_match_ty(
+                    case (Ps =:= Pn) of
+                        true -> P;
+                        false -> Ps
+                    end,
+                    A,
+                    Tpset,
+                    Smap,
+                    B
+                )
+            end
+        end
+    end.
+
+%% True when normalized type `ty` mentions a type parameter that binding `b` binds to a type mentioning `any`.
+% -spec xae_t21n_anyb_p(any(), any()) -> boolean().
+xae_t21n_anyb_p(Ty, B) ->
+    case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
+        true -> xae_t21n_any_p(al_map_get_or(B, al_str(Ty), nil));
+        false -> case (is_list(Ty) andalso Ty =/= []) of
+            true -> case xae_t21n_anyb_p(al_car(Ty), B) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xae_t21n_anyb_p(al_cdr(Ty), B)
+            end;
+            false -> nil
+        end
+    end.
+
+%% Normalized type `ty` with each type parameter that binding `b` binds to a type mentioning `any` replaced by it.
+xae_t21n_anysub(Ty, B) ->
+    case (is_atom(Ty) andalso
+        (not (Ty =:= nil orelse Ty =:= [])) andalso
+        al_truthy(xae_t21n_any_p(al_map_get_or(B, al_str(Ty), nil)))) of
+        true -> maps:get(al_str(Ty), B, nil);
+        false -> case (is_list(Ty) andalso Ty =/= []) of
+            true -> al_cons(xae_t21n_anysub(al_car(Ty), B), xae_t21n_anysub(al_cdr(Ty), B));
+            false -> Ty
+        end
+    end.
+
+%% Gradual consistency of argument type `a` with binding `bt`, as compiled code's argument check reads them: `any` and
+%% `(? any)` (a nullable `any`) match any type at any depth, so `(f u (? any) 2)` and `(f u 2 (? any))` both run.
+% -spec xae_t21n_gcons_p(any(), any(), any()) -> boolean().
+xae_t21n_gcons_p(Bt, A, Smap) ->
+    {values, Ok, _B} = xae_t15_match_ty(xae_t21n_unopt(Bt), xae_t21n_unopt(A), #{}, Smap, #{}),
+    Ok.
+
+%% Normalized type `ty` with every `(? any)` inside it read as `any`.
+xae_t21n_unopt(Ty) ->
+    case (not ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xae_proper_list_p(Ty)))) of
+        true -> Ty;
+        false -> case (is_atom(al_car(Ty)) andalso
+            (al_str(al_car(Ty)) =:= "?") andalso
+            (al_len(Ty) =:= 2) andalso
+            (xae_t21n_unopt(al_car(al_cdr(Ty))) =:= any)) of
+            true -> any;
+            false -> xae_t21n_unopt_list(Ty, nil)
+        end
+    end.
+
+%% Maps `xae-t21n-unopt` over a list of types.
+xae_t21n_unopt_list(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xae_t21n_unopt_list(al_cdr(Xs), al_cons(xae_t21n_unopt(al_car(Xs)), Acc))
+    end.
+
+%% True when normalized type `ty` mentions the type `any`.
+% -spec xae_t21n_any_p(any()) -> boolean().
+xae_t21n_any_p(Ty) ->
+    case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
+        true -> (Ty =:= any);
+        false -> case (is_list(Ty) andalso Ty =/= []) of
+            true -> case xae_t21n_any_p(al_car(Ty)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xae_t21n_any_p(al_cdr(Ty))
+            end;
+            false -> nil
+        end
+    end.
+
+%% Checks a constrained generic's constraints at binding `b` as the compiler's `xa-tr-chk-impls` does, raising the
+%% compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p, through xae-t21n-gcs-walk).
 % -spec xae_t21n_gen_cs_chk(any(), any(), any(), any()) -> boolean().
 xae_t21n_gen_cs_chk(Cns, Wcons, B, Cx) ->
+    xae_t21n_gcs_walk(Cns, Wcons, B, fun(Trs, Bt) -> xae_t21n_trs_ok_p(Trs, Bt, Cx, 0, true) end).
+
+%% Walks a constrained generic's constraints at binding `b` (type-parameter name to normalized type), calling `chk` with
+%% each trait list and the type it constrains: each `(tp trait ...)` entry of `cns` (inline and unary `:where`
+%% constraints, lowercase), then each `:where` trait constraint on one type in `wcons` with the binding substituted.
+%% True when every call is.
+% -spec xae_t21n_gcs_walk(any(), any(), any(), any()) -> boolean().
+xae_t21n_gcs_walk(Cns, Wcons, B, Chk) ->
     case (is_list(Cns) andalso Cns =/= []) of
         true -> case ((not al_pairp(al_car(Cns))) orelse
-            al_truthy(xae_t21n_trs_ok_p(
-                al_cdr(al_car(Cns)),
-                al_map_get_or(B, al_str(al_car(al_car(Cns))), nil),
-                Cx,
-                0,
-                true
-            ))) of
+            al_truthy(Chk(al_cdr(al_car(Cns)), al_map_get_or(B, al_str(al_car(al_car(Cns))), nil)))) of
             true ->
-                xae_t21n_gen_cs_chk(al_cdr(Cns), Wcons, B, Cx);
+                xae_t21n_gcs_walk(al_cdr(Cns), Wcons, B, Chk);
             false -> nil
         end;
         false -> case (not (is_list(Wcons) andalso Wcons =/= [])) of
@@ -2967,28 +3577,23 @@ xae_t21n_gen_cs_chk(Cns, Wcons, B, Cx) ->
                     al_pairp(xae_t18b_strip_eff_args(al_at(W, 2))) andalso
                     al_null(al_cdr(xae_t18b_strip_eff_args(al_at(W, 2)))))
             end) of
-                true -> case al_truthy(xae_t21n_trs_ok_p(
-                    [al_at(al_car(Wcons), 1)],
-                    xae_t21n_norm(xae_t15_subst_many(al_car(xae_t18b_strip_eff_args(al_at(al_car(Wcons), 2))), B)),
-                    Cx,
-                    0,
-                    true
-                )) of
+                true -> case al_truthy(Chk([al_at(al_car(Wcons), 1)], xae_t21n_norm(xae_t15_subst_many(al_car(xae_t18b_strip_eff_args(al_at(al_car(Wcons), 2))), B)))) of
                     true ->
-                        xae_t21n_gen_cs_chk(nil, al_cdr(Wcons), B, Cx);
+                        xae_t21n_gcs_walk(nil, al_cdr(Wcons), B, Chk);
                     false -> nil
                 end;
-                false -> xae_t21n_gen_cs_chk(nil, al_cdr(Wcons), B, Cx)
+                false -> xae_t21n_gcs_walk(nil, al_cdr(Wcons), B, Chk)
             end
         end
     end.
 
-%% Rewrites `(pack-dyn spec expr)`: a newtype operand with its own impl (or a generic newtype's parameterized impl)
-%% gets the unforgeable impl-key marker, so its vtable is built from that impl instead of the base type's. An operand
-%% whose parameterized impl binds a newtype (`(Box UserId)`, `(list UserId)`) instead gets the marker list
-%% `(key-marker spec ...)` of the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's
-%% monomorphized vtable does. An operand type that mentions a newtype is checked first as the compiler checks the
-%% pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically verified instantiation.
+%% Rewrites `(pack-dyn spec expr)`: an operand whose parameterized impl binds an erased head (`(Box UserId)`,
+%% `(list UserId)`) or has one as its constructor (`(Id i64)`, `(? i64)`) gets the marker list `(key-marker spec ...)` of
+%% the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's monomorphized vtable does;
+%% any other newtype or erased-constructor operand with its own impl gets the unforgeable impl-key marker, so its vtable
+%% is built from that impl instead of the base type's. An operand type that mentions an erased head is checked first as
+%% the compiler checks the pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically
+%% verified instantiation, and one inside a template must be entailed there (xae-t21n-chk-entailed).
 xae_t21n_pack(E, Args, Env, Cx) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso
         al_pairp(al_cdr(Args)) andalso
@@ -3000,6 +3605,10 @@ xae_t21n_pack(E, Args, Env, Cx) ->
             D = case (Sp =:= nil orelse Sp =:= []) of
                 true -> nil;
                 false -> xae_t21n_ty(al_car(al_cdr(Args)), Env, Cx)
+            end,
+            _Ab = case ((not (Sp =:= nil orelse Sp =:= [])) andalso al_truthy(xae_t21n_abs_ment_p(D, Cx))) of
+                true -> xae_t21n_chk_entailed(al_at(Sp, 0), D, Cx);
+                false -> true
             end,
             _Ck = case ((not (Sp =:= nil orelse Sp =:= [])) andalso al_truthy(xae_t21n_chk_p(D, al_at(Sp, 0), Cx))) of
                 true ->
@@ -3014,14 +3623,14 @@ xae_t21n_pack(E, Args, Env, Cx) ->
                 true -> "";
                 false -> xae_t21n_pack_key(al_at(Sp, 0), D, Cx)
             end,
-            Ss = case ((K =:= "") andalso (not (Sp =:= nil orelse Sp =:= [])) andalso (is_list(D) andalso D =/= [])) of
+            Ss = case ((not (Sp =:= nil orelse Sp =:= [])) andalso (is_list(D) andalso D =/= [])) of
                 true -> xae_t21n_pack_specs(al_at(Sp, 0), D, Cx);
                 false -> nil
             end,
-            case (not (K =:= "")) of
-                true -> [al_car(E), al_car(Args), Sx, al_sym((xae_t21n_key_pfx() ++ K))];
-                false -> case (is_list(Ss) andalso Ss =/= []) of
-                    true -> [al_car(E), al_car(Args), Sx, al_cons(al_sym((xae_t21n_key_pfx() ++ al_str(al_car(D)))), Ss)];
+            case (is_list(Ss) andalso Ss =/= []) of
+                true -> [al_car(E), al_car(Args), Sx, al_cons(al_sym((xae_t21n_key_pfx() ++ al_str(al_car(D)))), Ss)];
+                false -> case (not (K =:= "")) of
+                    true -> [al_car(E), al_car(Args), Sx, al_sym((xae_t21n_key_pfx() ++ K))];
                     false -> [al_car(E), al_car(Args), Sx]
                 end
             end
@@ -3047,8 +3656,9 @@ xae_t21n_pack_key(Tnm, D, Cx) ->
     end.
 
 %% Specializations the vtable of a `pack-dyn` at static type `d` = `(ctor arg ...)` calls: for trait `tnm` and each of
-%% its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions a newtype, one per method
-%% with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps run-time resolution.
+%% its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions an erased head (or whose
+%% constructor is one), one per method with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps
+%% its impl-key marker or run-time resolution.
 % -spec xae_t21n_pack_specs(string(), any(), any()) -> any().
 xae_t21n_pack_specs(Tnm, D, Cx) ->
     case (not (is_atom(al_car(D)) andalso (not al_null(al_car(D))))) of
@@ -3057,9 +3667,16 @@ xae_t21n_pack_specs(Tnm, D, Cx) ->
     end.
 
 %% Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
-%% A trait's binding `bl` emits them only when closed, mentioning no type variable of the enclosing unconstrained
-%% generic, or when its impl constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a
-%% specialized slot, so every one must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+%% A trait's binding `bl` (xae-t21n-tg-bind, so a parameter at an `any` argument binds `any` as for a direct call)
+%% emits them only when closed, mentioning no type variable of the enclosing unconstrained generic (slot 5) and none of
+%% the enclosing template (slot 6) outside an erased head, or when its impl constrains no element:
+%% `xae-t18b-build-thunks` skips the run-time element check of a specialized slot, so every one must name a statically
+%% verified instantiation (xae-t21n-pack-cs-ok-p). A template's `(pack-dyn W x)` for an `x` of type `(? b)` therefore
+%% keeps the impl-key marker, whose run-time check sees the element `b` stands for; an erased `(? (Id b))` element
+%% cannot be seen and is resolved statically (entailed by the template's bounds, xae-t21n-chk-entailed). A binding that
+%% mixes both, `((Id a) b)` for an `x` of type `(pair (Id a) b)`, specializes (the erased element must dispatch at
+%% `(Id a)`) and adds a check marker naming the impl parameters bound to such bare template variables
+%% (xae-t21n-bare-tps), whose elements the specialized slots still check at run time (xae-t21n-pack-slot-chk).
 xae_t21n_pack_tr_specs(Trs, D, Cx, Vis, Acc) ->
     case (not (is_list(Trs) andalso Trs =/= [])) of
         true -> lists:reverse(Acc);
@@ -3072,7 +3689,7 @@ xae_t21n_pack_tr_specs(Trs, D, Cx, Vis, Acc) ->
             Bl = case (Bi =:= nil orelse Bi =:= []) of
                 true -> nil;
                 false ->
-                    {values, Ok, B} = xae_t15_match_ty_list(al_at(Bi, 1), [D], al_at(Bi, 3), al_at(al_at(Cx, 0), 0), #{}),
+                    {values, Ok, B} = xae_t21n_tg_bind(Bi, D, Cx),
                     case al_truthy(Ok) of
                         true -> xae_t21n_binds_list(al_at(Bi, 0), B, nil);
                         false -> nil
@@ -3088,14 +3705,126 @@ xae_t21n_pack_tr_specs(Trs, D, Cx, Vis, Acc) ->
                 al_put(Vis, Tn, true),
                 case ((not (Tr =:= nil orelse Tr =:= [])) andalso
                     (not (Bl =:= nil orelse Bl =:= [])) andalso
-                    al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))) andalso
-                    ((not al_truthy(xae_t21n_open_p(Bl, al_at(Cx, 5)))) orelse
+                    (al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))) orelse maps:is_key(Hn, al_at(Cx, 1))) andalso
+                    ((not (al_truthy(xae_t21n_open_p(Bl, al_at(Cx, 5))) orelse
+                            (al_truthy(xae_t21n_abs_ment_p(Bl, Cx)) andalso
+                                (not al_truthy(xae_t21n_ment_p(Bl, al_at(Cx, 1))))))) orelse
                         al_truthy(xae_t21n_cs_free_p(al_at(Bi, 4)))) andalso
                     al_truthy(xae_t21n_pack_cs_ok_p(al_at(Bi, 4), xae_t21n_zip(al_at(Bi, 0), Bl, #{}), Cx))) of
-                    true -> xae_t21n_pack_m_specs(al_at(Tr, 2), Bi, Tn, Hn, Bl, Cx, Acc);
+                    true ->
+                        Ms = xae_t21n_pack_m_specs(al_at(Tr, 2), Bi, Tn, Hn, Bl, Cx, Acc),
+                        Cps = case al_truthy(xae_t21n_cs_free_p(al_at(Bi, 4))) of
+                            true -> nil;
+                            false -> xae_t21n_bare_tps(al_at(Bi, 0), Bl, Cx, nil)
+                        end,
+                        case ((Ms =:= Acc) orelse (not (is_list(Cps) andalso Cps =/= []))) of
+                            true -> Ms;
+                            false -> al_cons(al_sym(xae_t21n_spec_name("c", (Tn ++ " " ++ Hn), Cps)), Ms)
+                        end;
                     false -> Acc
                 end
             )
+        end
+    end.
+
+%% Names of the impl parameters `tps` whose binding in `bl` mentions a type variable of the enclosing template (slot 6)
+%% and no erased head, so a run-time element check sees exactly the value it stands for.
+xae_t21n_bare_tps(Tps, Bl, Cx, Acc) ->
+    case (not ((is_list(Tps) andalso Tps =/= []) andalso (is_list(Bl) andalso Bl =/= []))) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_t21n_bare_tps(
+                al_cdr(Tps),
+                al_cdr(Bl),
+                Cx,
+                case (al_truthy(xae_t21n_abs_ment_p(al_car(Bl), Cx)) andalso
+                    (not al_truthy(xae_t21n_ment_p(al_car(Bl), al_at(Cx, 1))))) of
+                    true -> al_cons(string:lowercase(al_str(al_car(Tps))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Prefix of the check markers among a `pack-dyn` operand's specializations (kind "c", never generated as a definition).
+% -spec xae_t21n_chk_pfx() -> string().
+xae_t21n_chk_pfx() ->
+    (xae_t21n_spec_pfx() ++ "c:").
+
+%% Run-time element check of a specialized `pack-dyn` vtable slot (called by `xae-t18b-build-thunks`): when `specs`
+%% holds the check marker of trait `otr`'s parameterized impl under key `key` (xae-t21n-pack-tr-specs), the impl's
+%% element constraints at the parameters it names are checked at value `v` as xae-trait-par-chk checks them, every other
+%% position (an erased element, verified statically) being skipped. True when there is no such marker.
+% -spec xae_t21n_pack_slot_chk(any(), string(), string(), any(), any()) -> boolean().
+xae_t21n_pack_slot_chk(Specs, Otr, Key, V, Smap) ->
+    case (not (is_list(Specs) andalso Specs =/= [])) of
+        true -> true;
+        false -> case (not al_truthy(xae_str_pfx_p(al_str(al_car(Specs)), xae_t21n_chk_pfx()))) of
+            true -> xae_t21n_pack_slot_chk(al_cdr(Specs), Otr, Key, V, Smap);
+            false -> Pr = xae_t21n_spec_parse(al_str(al_car(Specs))),
+            Par = maps:get(xae_impl_par_key(Otr, Key), Smap, nil),
+            case (not (al_at(Pr, 1) =:= (Otr ++ " " ++ Key))) of
+                true -> xae_t21n_pack_slot_chk(al_cdr(Specs), Otr, Key, V, Smap);
+                false -> case (Par =:= nil orelse Par =:= []) of
+                    true -> true;
+                    false -> xae_t21n_par_chk_at(
+                        al_at(Par, 0),
+                        V,
+                        al_at(Par, 1),
+                        xae_t21n_trs_only(al_at(Par, 1), al_at(Par, 2), al_at(Pr, 2), nil),
+                        Otr,
+                        Key,
+                        Smap
+                    )
+                end
+            end
+        end
+    end.
+
+%% The per-position trait lists `trss` of a parameterized impl's element constraints with every position not named in
+%% `ps` emptied (no check there).
+xae_t21n_trs_only(Names, Trss, Ps, Acc) ->
+    case (not ((is_list(Names) andalso Names =/= []) andalso (is_list(Trss) andalso Trss =/= []))) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_t21n_trs_only(
+                al_cdr(Names),
+                al_cdr(Trss),
+                Ps,
+                al_cons(case al_truthy(xae_t21n_str_mem_p(al_car(Names), Ps)) of
+                    true -> al_car(Trss);
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
+%% True when string `s` is an element of the list of strings `xs`.
+% -spec xae_t21n_str_mem_p(string(), any()) -> boolean().
+xae_t21n_str_mem_p(S, Xs) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true ->
+            case (S =:= al_car(Xs)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xae_t21n_str_mem_p(S, al_cdr(Xs))
+            end;
+        false -> nil
+    end.
+
+%% xae-trait-par-chk's descriptor walk of value `v` for an impl of constructor kind `kind` at positions `names` with
+%% trait lists `trss`, without its supertrait pass (each supertrait's slot is checked on its own).
+% -spec xae_t21n_par_chk_at(string(), any(), any(), any(), string(), string(), any()) -> boolean().
+xae_t21n_par_chk_at(Kind, V, Names, Trss, Tr, Key, Smap) ->
+    case (Kind =:= "list") of
+        true -> xae_trait_desc_chk(V, al_cons(list, 0), Names, Trss, Tr, Key, Smap);
+        false -> case ((Kind =:= "vec") orelse (Kind =:= "pvec")) of
+            true -> xae_trait_desc_chk(V, al_cons(vec, 0), Names, Trss, Tr, Key, Smap);
+            false -> case (Kind =:= "?") of
+                true -> xae_trait_desc_chk(V, al_cons(opt, 0), Names, Trss, Tr, Key, Smap);
+                false -> case (Kind =:= "pair") of
+                    true -> xae_trait_desc_chk(V, [pair | al_cons(0, 1)], Names, Trss, Tr, Key, Smap);
+                    false -> xae_trait_user_par_chk(V, Key, Names, Trss, Tr, Smap)
+                end
+            end
         end
     end.
 
@@ -3272,7 +4001,8 @@ xae_t21n_spec_parse(S) ->
         al_car(parse_lisp(al_sub(S, al_wrap((B + 1)), al_len(S))))
     ]).
 
-%% Collects into set `acc` every specialization name referenced in the work list `stk` of form trees.
+%% Collects into set `acc` every specialization name referenced in the work list `stk` of form trees (check markers,
+%% xae-t21n-chk-pfx, name no definition).
 xae_t21n_scan(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -3283,7 +4013,8 @@ xae_t21n_scan(Stk, Acc) ->
                 true -> xae_t21n_scan([al_car(X) | al_cons(al_cdr(X), Rem)], Acc);
                 false -> case (is_atom(X) andalso
                     (not (X =:= nil orelse X =:= [])) andalso
-                    al_truthy(xae_str_pfx_p(al_str(X), xae_t21n_spec_pfx()))) of
+                    al_truthy(xae_str_pfx_p(al_str(X), xae_t21n_spec_pfx())) andalso
+                    (not al_truthy(xae_str_pfx_p(al_str(X), xae_t21n_chk_pfx())))) of
                     true -> xae_t21n_scan(Rem, al_put(Acc, al_str(X), true));
                     false -> xae_t21n_scan(Rem, Acc)
                 end
@@ -3339,8 +4070,11 @@ xae_t21n_zip(Tps, Bl, Acc) ->
             )
     end.
 
-%% Type-parameter and effect-parameter names of a generic header's parameter list (constraints and `:where` dropped).
-xae_t21n_hdr_tps(Xs, Acc) ->
+%% Header parameters of a `"g"` specialization at binding `bm`: the generic's type and effect parameters `xs`, each
+%% inline constraint `(tp Trait ...)` kept for a parameter bound to a type that mentions no erased head (its calls
+%% still dispatch at run time, so the entry check and the definition audit need it) and dropped for one bound at an
+%% erased head (the specialization resolves its trait calls statically); `:where` and what follows are dropped.
+xae_t21n_ghdr_tps(Xs, Bm, Cx, Acc) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
         false -> case (is_atom(al_car(Xs)) andalso
@@ -3348,12 +4082,20 @@ xae_t21n_hdr_tps(Xs, Acc) ->
             (string:lowercase(al_str(al_car(Xs))) =:= ":where")) of
             true -> lists:reverse(Acc);
             false -> case (is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs)))) of
-                true -> xae_t21n_hdr_tps(al_cdr(Xs), al_cons(al_car(Xs), Acc));
+                true -> xae_t21n_ghdr_tps(al_cdr(Xs), Bm, Cx, al_cons(al_car(Xs), Acc));
                 false -> case (al_pairp(al_car(Xs)) andalso
                     is_atom(al_car(al_car(Xs))) andalso
                     (not al_null(al_car(al_car(Xs))))) of
-                    true -> xae_t21n_hdr_tps(al_cdr(Xs), al_cons(al_car(al_car(Xs)), Acc));
-                    false -> xae_t21n_hdr_tps(al_cdr(Xs), Acc)
+                    true -> xae_t21n_ghdr_tps(
+                        al_cdr(Xs),
+                        Bm,
+                        Cx,
+                        al_cons(case al_truthy(xae_t21n_ment_p(al_map_get_or(Bm, string:lowercase(al_str(al_car(al_car(Xs)))), nil), al_at(Cx, 1))) of
+                            true -> al_car(al_car(Xs));
+                            false -> al_car(Xs)
+                        end, Acc)
+                    );
+                    false -> xae_t21n_ghdr_tps(al_cdr(Xs), Bm, Cx, Acc)
                 end
             end
         end
@@ -3366,7 +4108,8 @@ xae_t21n_split3(S) ->
     J = string_find(S, " ", al_wrap((I + 1))),
     [al_sub(S, 0, I), al_sub(S, al_wrap((I + 1)), J), al_sub(S, al_wrap((J + 1)), al_len(S))].
 
-%% Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding.
+%% Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding (renamed
+%% apart from the template's own type parameters, xae-t21n-uncap).
 % -spec xae_t21n_gen(string(), any()) -> any().
 xae_t21n_gen(Name, Cx) ->
     Pr = xae_t21n_spec_parse(Name),
@@ -3377,15 +4120,16 @@ xae_t21n_gen(Name, Cx) ->
             F = al_at(Sig, 5),
             xae_t21n_spec_def(
                 al_sym(Name),
-                xae_t21n_hdr_tps(al_cdr(al_car(al_cdr(F))), nil),
+                xae_t21n_ghdr_tps(al_cdr(al_car(al_cdr(F))), xae_t21n_zip(al_at(Sig, 1), Bl, #{}), Cx, nil),
                 F,
                 al_vec([
                     al_at(Cx, 0),
                     al_at(Cx, 1),
                     al_at(Cx, 2),
                     al_at(Cx, 3),
-                    xae_t21n_zip(al_at(Sig, 1), Bl, #{}),
-                    #{}
+                    xae_t21n_zip(al_at(Sig, 1), xae_t21n_uncap(Bl, xae_t21n_low_set(al_at(Sig, 1), #{})), #{}),
+                    #{},
+                    nil
                 ])
             );
         false ->
@@ -3400,10 +4144,34 @@ xae_t21n_gen(Name, Cx) ->
                     al_at(Cx, 1),
                     al_at(Cx, 2),
                     al_at(Cx, 3),
-                    xae_t21n_zip(al_at(Bi, 0), Bl, #{}),
-                    #{}
+                    xae_t21n_zip(al_at(Bi, 0), xae_t21n_uncap(Bl, xae_t21n_low_set(al_at(Bi, 0), #{})), #{}),
+                    #{},
+                    nil
                 ])
             )
+    end.
+
+%% Type binding `ty` with every symbol in set `ks` (the specialized template's own type parameters) renamed apart as
+%% `__xae_b_tv:<name>`. Such a symbol is a type variable of the template whose body asked for the specialization (the
+%% binding is open over it), and the body's environment holds its types already substituted (xae-t21n-decl-ty) while
+%% xae-t21n-ty substitutes again: `a` bound to `(? a)` would grow `(? (? a))` without end. The renamed variable stays
+%% an unknown type, left to run-time dispatch as before.
+xae_t21n_uncap(Ty, Ks) ->
+    case (is_atom(Ty) andalso
+        (not (Ty =:= nil orelse Ty =:= [])) andalso
+        maps:is_key(string:lowercase(al_str(Ty)), Ks)) of
+        true -> al_sym(("__xae_b_tv:" ++ string:lowercase(al_str(Ty))));
+        false -> case (is_list(Ty) andalso Ty =/= []) of
+            true -> al_cons(xae_t21n_uncap(al_car(Ty), Ks), xae_t21n_uncap(al_cdr(Ty), Ks));
+            false -> Ty
+        end
+    end.
+
+%% Set of the lowercase names of `xs` (symbols or strings).
+xae_t21n_low_set(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false -> xae_t21n_low_set(al_cdr(Xs), al_put(Acc, string:lowercase(al_str(al_car(Xs))), true))
     end.
 
 %% Symbols of a list of names.
@@ -3503,7 +4271,7 @@ xae_t21n_dflt_ms(Ds, Tnm, Tp, Tg, Items, Cx, Acc) ->
                     (not al_pairp(al_cdr(al_cdr(D))))) of
                     true -> Acc;
                     false ->
-                        Cx2 = al_vec([al_at(Cx, 0), al_at(Cx, 1), al_at(Cx, 2), al_at(Cx, 3), al_put(#{}, Tp, Tg), #{}]),
+                        Cx2 = al_vec([al_at(Cx, 0), al_at(Cx, 1), al_at(Cx, 2), al_at(Cx, 3), al_put(#{}, Tp, Tg), #{}, nil]),
                         After = al_cdr(al_cdr(al_cdr(D))),
                         Tail = case ((is_list(After) andalso After =/= []) andalso al_pairp(al_cdr(After))) of
                             true -> al_cdr(al_cdr(After));

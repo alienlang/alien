@@ -1069,13 +1069,23 @@ func xaTrdynThunkPs(_ tys: Any?, _ i: Any?, _ acc: Any?) -> Any? {
 
 /// Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 /// the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-/// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+/// receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+/// nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+/// canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+/// join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+/// receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+/// `(name . state)`.
 func xaTrdynThunk(_ ent: Any?, _ c: Any?, _ dt: Any?, _ nm: Any?, _ binds: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let comp = xaTrmpTupleComp([c], nil)
+    let _c = (comp == nil ? fatalError("Type error: type " + xaTrTyShow(xaTrdynUnmark(c)) + " cannot instantiate trait " + xaTrTraitDisp(ent.0, ctx)) : true)
     let name = xaTrdynThunkName(nm, ent.0, comp, nth(0, ent.1))
     let key = "dth:" + name
-    if xaSbHasP(key, nth(0, st)) != nil {
+    let okey = xaTrTyKey(c)
+    let prev = xaAvlGet(key, nth(0, st))
+    if (prev != nil && prev.1 == okey) {
         return (name, st)
+    } else if prev != nil {
+        fatalError("Impl error: pack-dyn receivers " + prev.1 + " and " + okey + " both generate " + name + "; rename one so the generated names stay distinct")
     } else {
         let trec = xaTrmpTrec(ent.0, ctx)
         let sigma = xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(ent.0, [c], ctx, 0), nil)
@@ -1096,7 +1106,7 @@ func xaTrdynThunk(_ ent: Any?, _ c: Any?, _ dt: Any?, _ nm: Any?, _ binds: Any?,
         let s0 = nth(0, nth(1, r))
         let old = xaAvlGet(" ?dynths", s0)
         return (name, [
-            xaAvlPut(" ?dynths", (nth(0, r), (old == nil ? nil : old.1)), xaAvlPut(key, true, s0)),
+            xaAvlPut(" ?dynths", (nth(0, r), (old == nil ? nil : old.1)), xaAvlPut(key, okey, s0)),
             nth(1, nth(1, r)),
             nth(2, nth(1, r))
         ])
