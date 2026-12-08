@@ -339,13 +339,13 @@
          (if (not mut)
            (ready-session-context cfg-s ctx s user verified)
            (let ((form (if (form-kind-p (prebody-body-kind p)) (mvc/mvcctx-body-params ctx) (core/rawparams-empty))))
-             (match (sess/session-csrf-check-and-remask cfg-s s req form (mvc/mvcctx-entropy ctx) (prebody-origin-ok p))
+             (match (sess/session-csrf-verify cfg-s s req form (prebody-origin-ok p))
                ((res/Err e) (res/Err e))
-               ((res/Ok fresh-csrf)
+               ((res/Ok verified-csrf)
                 (let* ((env (with-env (mvc/mvcctx-env ctx) (mvc/mvcctx-entropy ctx)
                               (if (null user) "" (str (mvc/authuser-id user))) verified))
                        (ready (mvc/mvcctx-with-env (mvc/mvcctx-with-user (mvc/mvcctx-with-session ctx s) user) env)))
-                  (res/Ok (mvc/mvcctx-with-csrf-token ready fresh-csrf)))))))))))
+                  (res/Ok (mvc/mvcctx-with-verified-csrf ready verified-csrf)))))))))))
 
   ;; True iff hs contains any Content-Type header (zero-alloc length-12 scan for ReqEmpty Bearer fast path).
   (def- has-ct-hdr-p ((hs (list (pair str str)))) -> bool
