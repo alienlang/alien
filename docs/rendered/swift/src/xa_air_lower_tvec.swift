@@ -1342,7 +1342,7 @@ func xaAirWproofFitFacts(_ fs: Any?, _ fn: Any?, _ acc: Any?) -> Any? {
 /// Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 /// entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
 func xaAirWproofMkTwin(_ fn: Any?, _ efs: Any?) -> Any? {
-    let attrs = xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), nil)
+    let attrs = xaAirIpaTwinAttrs(xaAirFnAttrs(fn))
     return xaAirMkFn(
         xaAirWproofTwinName(xaAirFnName(fn)),
         xaAirFnParams(fn),

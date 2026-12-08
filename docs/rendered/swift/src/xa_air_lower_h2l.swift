@@ -765,9 +765,9 @@ func xaAirH2lCloseBlk(_ term: Any?, _ st: Any?) -> Any? {
         Int64(f64m.count) > 0 &&
         xaAirVHasAttrP(battrs, "cold") != nil &&
         xaAirH2lB3SinkTermP(term) != nil)
-    let rw = (b3P != nil ? xaAirH2lB3BoxAtSinkL(insts0, term, f64m) : (insts0, term))
-    let fblk = (hdr == nil ? [nil, nil, rw.0, rw.1, nil] : [hdr[0], hdr[1], rw.0, rw.1, battrs])
-    return xaAirH2lStAddFblk(st, fblk)
+    let rw = (b3P != nil ? xaAirH2lB3BoxAtSinkL(insts0, term, f64m, st) : [insts0, term, st])
+    let fblk = (hdr == nil ? [nil, nil, nth(0, rw), nth(1, rw), nil] : [hdr[0], hdr[1], nth(0, rw), nth(1, rw), battrs])
+    return xaAirH2lStAddFblk(nth(2, rw), fblk)
 }
 
 /// Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -2190,14 +2190,15 @@ func xaAirH2lB3SinkTermP(_ tm: Any?) -> Any? {
 }
 
 /// Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
-func xaAirH2lB3BoxArgsL(_ args: Any?, _ f64map: Any?, _ uid: Any?, _ pre: Any?, _ acc: Any?) -> Any? {
+func xaAirH2lB3BoxArgsL(_ args: Any?, _ f64map: Any?, _ st: Any?, _ pre: Any?, _ acc: Any?) -> Any? {
     if args == nil {
-        return [pre, reverse(acc), uid]
+        return [pre, reverse(acc), st]
     } else {
         let op = args.0
         if (xaAirVOpTag(op) == "var" && (f64map.index(forKey: xaAirVOpArg1(op)) != nil)) {
             let rawv = f64map[xaAirVOpArg1(op)]
-            let bnm = "__b3_lbox_" + String(uid)
+            let fr = xaAirH2lFreshVal(st)
+            let bnm = fr.0
             let bins = xaAirMkInst(
                 [[bnm, "val"]],
                 "call.rt",
@@ -2206,17 +2207,17 @@ func xaAirH2lB3BoxArgsL(_ args: Any?, _ f64map: Any?, _ uid: Any?, _ pre: Any?, 
                 nil,
                 nil
             )
-            return xaAirH2lB3BoxArgsL(args.1, f64map, uid + 1, (bins, pre), (["var", bnm], acc))
+            return xaAirH2lB3BoxArgsL(args.1, f64map, fr.1, (bins, pre), (["var", bnm], acc))
         } else {
-            return xaAirH2lB3BoxArgsL(args.1, f64map, uid, pre, (op, acc))
+            return xaAirH2lB3BoxArgsL(args.1, f64map, st, pre, (op, acc))
         }
     }
 }
 
 /// Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
-func xaAirH2lB3RwInstsL(_ insts: Any?, _ f64map: Any?, _ uid: Any?, _ acc: Any?) -> Any? {
+func xaAirH2lB3RwInstsL(_ insts: Any?, _ f64map: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if insts == nil {
-        return (reverse(acc), uid)
+        return (reverse(acc), st)
     } else {
         let ins = insts.0
         let op = String(xaAirInstOp(ins))
@@ -2226,9 +2227,9 @@ func xaAirH2lB3RwInstsL(_ insts: Any?, _ f64map: Any?, _ uid: Any?, _ acc: Any?)
             xaAirVOpTag(args.0) == "imm-sym" &&
             xaAirDualB3SinkP(String(xaAirVOpArg1(args.0))) != nil)
         if !(isSink != nil) {
-            return xaAirH2lB3RwInstsL(insts.1, f64map, uid, (ins, acc))
+            return xaAirH2lB3RwInstsL(insts.1, f64map, st, (ins, acc))
         } else {
-            let br = xaAirH2lB3BoxArgsL(args.1, f64map, uid, nil, nil)
+            let br = xaAirH2lB3BoxArgsL(args.1, f64map, st, nil, nil)
             let nins = xaAirMkInst(
                 xaAirInstDsts(ins),
                 xaAirInstOp(ins),
@@ -2244,8 +2245,8 @@ func xaAirH2lB3RwInstsL(_ insts: Any?, _ f64map: Any?, _ uid: Any?, _ acc: Any?)
 }
 
 /// Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
-func xaAirH2lB3BoxAtSinkL(_ insts: Any?, _ tm: Any?, _ f64map: Any?) -> Any? {
-    let ir = xaAirH2lB3RwInstsL(insts, f64map, 0, nil)
+func xaAirH2lB3BoxAtSinkL(_ insts: Any?, _ tm: Any?, _ f64map: Any?, _ st: Any?) -> Any? {
+    let ir = xaAirH2lB3RwInstsL(insts, f64map, st, nil)
     let top = String(xaAirTermOp(tm))
     let targs = xaAirTermArgs(tm)
     let isTsink = ((top == "tailcall.rt" &&
@@ -2254,12 +2255,12 @@ func xaAirH2lB3BoxAtSinkL(_ insts: Any?, _ tm: Any?, _ f64map: Any?) -> Any? {
             xaAirDualB3SinkP(String(xaAirVOpArg1(targs.0))) != nil) ||
         (top == "trap" && pairp(targs) && pairp(targs.1)))
     if !(isTsink != nil) {
-        return (ir.0, tm)
+        return [ir.0, tm, ir.1]
     } else {
         let br = xaAirH2lB3BoxArgsL(targs.1, f64map, ir.1, nil, nil)
         let ntm = xaAirMkTerm(xaAirTermOp(tm), (targs.0, nth(1, br)), xaAirTermSrc(tm), xaAirTermAttrs(tm))
         let ninsts = ((nth(0, br)) == nil ? ir.0 : xaAppendFast(ir.0, reverse(nth(0, br))))
-        return (ninsts, ntm)
+        return [ninsts, ntm, nth(2, br)]
     }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -384,7 +384,7 @@ def xa_air_w13b_mark_worker_sig(sig, kind):
     ]
 
 # Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
-# `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+# `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
 def xa_air_w13b_def_attrs(fname, fnsigs, attrs):
     sig = xa_sb_get_val(fname, fnsigs)
     if (pairp(sig) and (xa_list_len(sig) > 7) and al_eq(nth(6, sig), sym("w13b-worker"))):
@@ -471,12 +471,13 @@ def xa_air_l_dual_finish(defs, sqs, sr, dset, fn_sigs, cmod, tfn):
         None
     )
     win64_p = xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))
+    w13b_p = xa_air_w13b_mode_on_p(cmod)
     cwm = (
         xa_air_w13b_cw_workers(defs, cands0, esc, duals, fs, win64_p, {})
-        if ((not (cands0 is None)) and al_truthy(xa_air_w13b_mode_on_p(cmod)))
+        if ((not (cands0 is None)) and al_truthy(w13b_p))
         else {}
     )
-    fs1 = (fs if al_num_eq(al_len(duals), 0) else xa_air_l_dual_sigs(map_keys(duals), fs))
+    fs1 = (fs if al_num_eq(al_len(duals), 0) else xa_air_l_dual_sigs_opts(map_keys(duals), fs, w13b_p))
     defs1 = (rdefs if al_num_eq(al_len(duals), 0) else xa_air_l_dual_split(defs, rdefs, duals, cmod, None))
     fs2 = (fs1 if al_num_eq(al_len(cwm), 0) else xa_air_w13b_cw_sigs(map_keys(cwm), cwm, fs1))
     defs2 = (defs1 if al_num_eq(al_len(cwm), 0) else xa_air_w13b_cw_rename_defs(defs1, cwm, None))
@@ -517,19 +518,19 @@ def xa_air_l_dual_chosen(ks, fs, acc):
         return xa_air_l_dual_chosen(tail(ks), fs, (acc if (xa_air_l_rcc_of(head(ks), fs) is None) else xa_sb_put(head(ks), True, acc)))
 
 # Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
-# to the worker `W`, which carries `nm`'s representation.
-def xa_air_l_dual_sigs(ks, fs):
+# to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+def xa_air_l_dual_sigs_opts(ks, fs, w13b_p):
     if (ks is None):
         return fs
     else:
         nm = head(ks)
         sig = xa_sb_get_val(nm, fs)
         w = xa_air_l_dual_wname(nm)
-        return xa_air_l_dual_sigs(tail(ks), xa_sb_put(
+        return xa_air_l_dual_sigs_opts(tail(ks), xa_sb_put(
             nm,
             [nth(0, sig), nth(1, sig), nth(2, sig), nth(3, sig), nth(4, sig), None, sym("dual"), w],
-            xa_sb_put(w, xa_air_w13b_mark_worker_sig(sig, sym("dual")), fs)
-        ))
+            xa_sb_put(w, (xa_air_w13b_mark_worker_sig(sig, sym("dual")) if al_truthy(w13b_p) else sig), fs)
+        ), w13b_p)
 
 # Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
 # its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
@@ -1154,12 +1155,14 @@ def xa_air_l_dual_push_last(forms, stk):
     else:
         return stk
 
-# Raw `f64` parameter budget for dual-entry analysis: 6 on Win64 (unchanged), 32 (Tier 1 + Tier 2) elsewhere.
+# Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
 def xa_air_l_dual_fp_cap(cmod):
     if al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))):
         return 6
-    else:
+    elif al_truthy(xa_air_w13b_mode_on_p(cmod)):
         return 32
+    else:
+        return 8
 
 # Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
 def xa_air_l_dual_t1_cap(cmod):
@@ -1724,17 +1727,33 @@ def xa_air_w13b_fn_esc_attr_p(fn):
         )
     )
 
-# Record any symbol operands referencing module functions in `ops` into the escape map `esc` (skipping callee pos 0).
+# Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
+def xa_air_w13b_esc_flat_ops(ops, fm, esc):
+    if (ops is None):
+        return esc
+    else:
+        op = head(ops)
+        return xa_air_w13b_esc_flat_ops(tail(ops), fm, (
+            map_put(esc, str(xa_air_v_op_arg1(op)), True)
+            if (al_eq(xa_air_v_op_tag(op), sym("imm-sym")) and (str(xa_air_v_op_arg1(op)) in fm))
+            else esc
+        ))
+
+# Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
 def xa_air_w13b_esc_ops(ops, fm, esc):
     if (ops is None):
         return esc
     else:
         op = head(ops)
-        return xa_air_w13b_esc_ops(tail(ops), fm, (
-            map_put(esc, str(xa_air_v_op_arg1(op)), True)
-            if (al_eq(xa_air_v_op_tag(op), sym("imm-sym")) and (str(xa_air_v_op_arg1(op)) in fm))
-            else esc
-        ))
+        tag = xa_air_v_op_tag(op)
+        if (al_eq(tag, sym("imm-sym")) and (str(xa_air_v_op_arg1(op)) in fm)):
+            return xa_air_w13b_esc_ops(tail(ops), fm, map_put(esc, str(xa_air_v_op_arg1(op)), True))
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(op), fm, esc))
+        elif (al_eq(tag, sym("sw-arm")) and al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref"))):
+            return xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc))
+        else:
+            return xa_air_w13b_esc_ops(tail(ops), fm, esc)
 
 # Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
 # State `st` is `(esc nstail tedges bad-mv)`.
@@ -1830,7 +1849,7 @@ def xa_air_w13b_scan_blks(blks, b, nb, fname, fm, st):
         ted1 = (map_put(tedges, fname, cons(cname, prev_te)) if ((not (cname is None)) and (not al_equal(cname, fname))) else (map_put(tedges, fname, cons(sym("non-direct"), prev_te)) if (al_equal(top, "tailcall.clo") or al_equal(top, "tailcall.rt")) else tedges))
         has_catch = al_or(
             xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
-            lambda: al_equal(top, "h.catch.enter")
+            lambda: (al_equal(top, "h.catch.enter") or al_equal(top, "h.catch-ret"))
         )
         bad1 = (map_put(bad_mv, fname, True) if al_truthy(has_catch) else bad_mv)
         return xa_air_w13b_scan_blks(blks, al_wrap((b + 1)), nb, fname, fm, [esc2, nst1, ted1, bad1])
@@ -1889,7 +1908,7 @@ def xa_air_w13b_flat_ops_has_var_p(ops, vname):
     else:
         return xa_air_w13b_flat_ops_has_var_p(tail(ops), vname)
 
-# True when any operand (or block-ref arg list) in `ops` references SSA variable `vname`.
+# True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
 def xa_air_w13b_ops_has_var_p(ops, vname):
     if (ops is None):
         return None
@@ -1898,11 +1917,20 @@ def xa_air_w13b_ops_has_var_p(ops, vname):
         tag = xa_air_v_op_tag(op)
         if (al_eq(tag, sym("var")) and al_equal(xa_air_v_op_arg1(op), vname)):
             return True
-        elif (al_eq(tag, sym("bref")) and
+        elif (al_eq(tag, sym("blk-ref")) and
             al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(op), vname))):
+            return True
+        elif (al_eq(tag, sym("sw-arm")) and
+            al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref")) and
+            al_truthy(xa_air_w13b_flat_ops_has_var_p(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), vname))):
             return True
         else:
             return xa_air_w13b_ops_has_var_p(tail(ops), vname)
+
+# True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+def xa_air_w13b_param_f64_fact_p(p):
+    kf = xa_air_v_get_fact(xa_air_v_param_facts(p), "kind")
+    return (pairp(kf) and al_equal(str(tail(kf)), "f64"))
 
 # Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
 # `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
@@ -1913,7 +1941,9 @@ def xa_air_w13b_pick_f64_promos(params, idx, blks, nb, budget, acc, cnt):
         p = head(params)
         pnm = xa_air_v_param_name(p)
         pty = str(xa_air_v_param_type(p))
-        if (al_equal(pty, "val") and al_truthy(xa_air_w13b_param_only_unbox_p(blks, 0, nb, pnm, None))):
+        if (al_equal(pty, "val") and
+            al_truthy(xa_air_w13b_param_f64_fact_p(p)) and
+            al_truthy(xa_air_w13b_param_only_unbox_p(blks, 0, nb, pnm, None))):
             return xa_air_w13b_pick_f64_promos(tail(params), al_wrap((idx + 1)), blks, nb, al_wrap((budget - 1)), map_put(acc, idx, pnm), al_wrap((cnt + 1)))
         else:
             return xa_air_w13b_pick_f64_promos(tail(params), al_wrap((idx + 1)), blks, nb, budget, acc, cnt)
@@ -1943,12 +1973,13 @@ def xa_air_w13b_ends_with_p(nm, sfx):
         else None
     )
 
-# Closed-world worker kind of `fn`: requires the internal `"closed-world"` attribute (set ONLY by
-# `xa-air-w13b-cw-sigs` / `xa-air-l-dual-sigs`, never by user function names), then classifies `'rmv6`/`'rmv`/`'cwv2`/`'dual`.
+# Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+# `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
 def xa_air_w13b_worker_kind(fn):
-    if (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "closed-world"))):
-        return None
-    else:
+    attrs = xa_air_fn_attrs(fn)
+    ioa = xa_air_v_get_attr(attrs, "ipa-owner")
+    io = (tail(ioa) if (pairp(ioa) and stringp(tail(ioa))) else None)
+    if al_truthy(xa_air_v_has_attr_p(attrs, "closed-world")):
         nm = xa_air_fn_name(fn)
         if al_truthy(xa_air_w13b_ends_with_p(nm, "_rmv6")):
             return sym("rmv6")
@@ -1960,6 +1991,15 @@ def xa_air_w13b_worker_kind(fn):
             return sym("dual")
         else:
             return sym("rmv")
+    elif stringp(io):
+        if al_truthy(xa_air_w13b_ends_with_p(io, "_rmv6")):
+            return sym("rmv6")
+        elif al_truthy(xa_air_w13b_ends_with_p(io, "_rmv")):
+            return sym("rmv")
+        else:
+            return sym("ipa")
+    else:
+        return None
 
 # True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof.
 def xa_air_w13b_facts_fix_p(facts):
@@ -2087,7 +2127,7 @@ def xa_air_w13b_classify_fns(funcs, esc, nstail, bad_mv, v2m, rmvm):
                                 (head(pr) if (tail(pr) > 0) else None)
                         )(xa_air_w13b_pick_f64_promos(params, 0, blks, al_len(blks), al_wrap((cap - 8)), {}, 0))
                 )((15 if (nm in nstail) else 32))
-        )(xa_air_fn_blocks(fn)) if al_num_eq(nf64, 8) else None)))
+        )(xa_air_fn_blocks(fn)) if (al_num_eq(nf64, 8) and (not al_eq(wk, sym("ipa")))) else None)))
         rc = xa_air_w13b_ret_counts(rreps, 0, 0)
         k = xa_list_len(rreps)
         fp_lim = xa_be_x64_raw_mv_fp_limit(win64_p)
@@ -2189,7 +2229,7 @@ def xa_air_w13b_subst_flat_ops(ops, sub, acc):
             acc
         ))
 
-# Substitute SSA var names in operand list `ops` (including `bref` arg lists) using string map `sub`.
+# Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
 def xa_air_w13b_subst_ops(ops, sub, acc):
     if (ops is None):
         return reverse(acc)
@@ -2198,9 +2238,19 @@ def xa_air_w13b_subst_ops(ops, sub, acc):
         tag = xa_air_v_op_tag(op)
         if (al_eq(tag, sym("var")) and (xa_air_v_op_arg1(op) in sub)):
             return xa_air_w13b_subst_ops(tail(ops), sub, cons([sym("var"), sub.get(xa_air_v_op_arg1(op))], acc))
-        elif al_eq(tag, sym("bref")):
+        elif al_eq(tag, sym("blk-ref")):
             return xa_air_w13b_subst_ops(tail(ops), sub, cons(
-                [sym("bref"), xa_air_v_op_arg1(op), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(op), sub, None)],
+                [sym("blk-ref"), xa_air_v_op_arg1(op), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(op), sub, None)],
+                acc
+            ))
+        elif (al_eq(tag, sym("sw-arm")) and al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref"))):
+            br = xa_air_v_op_arg2(op)
+            return xa_air_w13b_subst_ops(tail(ops), sub, cons(
+                [
+                    sym("sw-arm"),
+                    xa_air_v_op_arg1(op),
+                    [sym("blk-ref"), xa_air_v_op_arg1(br), xa_air_w13b_subst_flat_ops(xa_air_v_op_arg2(br), sub, None)]
+                ],
                 acc
             ))
         else:
@@ -2247,6 +2297,36 @@ def xa_air_w13b_put_attr(attrs, k, v, acc):
         return xa_append_fast(reverse(acc), cons([k, v], tail(attrs)))
     else:
         return xa_air_w13b_put_attr(tail(attrs), k, v, cons(head(attrs), acc))
+
+# Drop any attribute `(k ...)` from attribute list `attrs`.
+def xa_air_w13b_drop_attr(attrs, k, acc):
+    if (attrs is None):
+        return reverse(acc)
+    elif (pairp(head(attrs)) and al_equal(str(head(head(attrs))), k)):
+        return xa_air_w13b_drop_attr(tail(attrs), k, acc)
+    else:
+        return xa_air_w13b_drop_attr(tail(attrs), k, cons(head(attrs), acc))
+
+# Drop bare symbol/string flag `flag` from function attributes `attrs`.
+def xa_air_w13b_drop_flag(attrs, flag, acc):
+    if (attrs is None):
+        return reverse(acc)
+    elif ((not pairp(head(attrs))) and al_equal(str(head(attrs)), flag)):
+        return xa_air_w13b_drop_flag(tail(attrs), flag, acc)
+    else:
+        return xa_air_w13b_drop_flag(tail(attrs), flag, cons(head(attrs), acc))
+
+# True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+def xa_air_w13b_any_tagged_p(funcs):
+    if (funcs is None):
+        return None
+    elif al_truthy((
+        lambda attrs:
+            al_or(xa_air_v_has_attr_p(attrs, "raw-f64-v2"), lambda: xa_air_v_has_attr_p(attrs, "raw-mv"))
+    )(xa_air_fn_attrs(head(funcs)))):
+        return True
+    else:
+        return xa_air_w13b_any_tagged_p(tail(funcs))
 
 # Add bare symbol/string flag `flag` to function attributes `attrs` if not already present.
 def xa_air_w13b_add_flag(attrs, flag):
@@ -2350,25 +2430,38 @@ def xa_air_w13b_verify_abi_site(site, args, dsts, fm):
                 else:
                     return None
 
+# Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+def xa_air_w13b_fresh_unbox(vt, uid):
+    nm = ("__w13b_u_" + str(uid))
+    if ((not (vt is None)) and (nm in vt)):
+        return xa_air_w13b_fresh_unbox(vt, al_wrap((uid + 1)))
+    else:
+        return cons(nm, al_wrap((uid + 1)))
+
 # Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
-def xa_air_w13b_unbox_call_args(cargs, idx, pm, vt, uid, pre, acc):
+# Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+def xa_air_w13b_unbox_call_args(cargs, idx, pm, pset, vt, uid, pre, acc):
     if (cargs is None):
         return [pre, reverse(acc), uid]
     else:
         arg = head(cargs)
         if (not (idx in pm)):
-            return xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, vt, uid, pre, cons(arg, acc))
+            return xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, pset, vt, uid, pre, cons(arg, acc))
         else:
-            aty = xa_air_v_op_type(arg, vt)
-            if al_equal(str(aty), "f64"):
-                return xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, vt, uid, pre, cons(arg, acc))
+            already_f64 = (
+                al_equal(str(xa_air_v_op_type(arg, vt)), "f64") or
+                (al_eq(xa_air_v_op_tag(arg), sym("var")) and al_bool((xa_air_v_op_arg1(arg) in pset)))
+            )
+            if al_truthy(already_f64):
+                return xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, pset, vt, uid, pre, cons(arg, acc))
             else:
-                unm = ("__w13b_u_" + str(uid))
+                fr = xa_air_w13b_fresh_unbox(vt, uid)
+                unm = head(fr)
                 uins = xa_air_mk_inst([[unm, "f64"]], "h.f64.unbox", [arg], None, None, None)
-                return xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, vt, al_wrap((uid + 1)), cons(uins, pre), cons([sym("var"), unm], acc))
+                return xa_air_w13b_unbox_call_args(tail(cargs), al_wrap((idx + 1)), pm, pset, vt, tail(fr), cons(uins, pre), cons([sym("var"), unm], acc))
 
 # Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
-# attach `(attr abi ...)` to direct calls targeting `abi-map` callees.
+# attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
 def xa_air_w13b_rw_insts(insts, i, n, pset, sub, promo_m, abi_m, vt, uid, acc):
     if (i >= n):
         return cons(xa_air_list_to_vec(reverse(acc)), uid)
@@ -2393,16 +2486,13 @@ def xa_air_w13b_rw_insts(insts, i, n, pset, sub, promo_m, abi_m, vt, uid, acc):
             pm = (None if (cname is None) else xa_air_w13b_mget(promo_m, cname))
             abiv = (None if (cname is None) else xa_air_w13b_mget(abi_m, cname))
             ur = (
-                xa_air_w13b_unbox_call_args(tail(args1), 0, pm, vt, uid, None, None)
+                xa_air_w13b_unbox_call_args(tail(args1), 0, pm, pset, vt, uid, None, None)
                 if ((not (pm is None)) and (not al_eq(pm, True)))
                 else [None, (tail(args1) if pairp(args1) else None), uid]
             )
             args2 = (cons(head(args1), nth(1, ur)) if ((not (pm is None)) and (not al_eq(pm, True))) else args1)
-            attrs1 = (
-                xa_air_inst_attrs(ins)
-                if (abiv is None)
-                else xa_air_w13b_put_attr(xa_air_inst_attrs(ins), "abi", abiv, None)
-            )
+            attrs0 = xa_air_inst_attrs(ins)
+            attrs1 = (xa_air_w13b_put_attr(attrs0, "abi", abiv, None) if (not (abiv is None)) else (xa_air_w13b_drop_attr(attrs0, "abi", None) if (al_truthy(is_call) and (not (xa_air_v_get_attr(attrs0, "abi") is None))) else attrs0))
             nins = xa_air_mk_inst(
                 dsts,
                 xa_air_inst_op(ins),
@@ -2447,16 +2537,13 @@ def xa_air_w13b_rw_blks(blks, b, nb, pset, sub, pm_self, promo_m, abi_m, vt, uid
         pm = (None if (cname is None) else xa_air_w13b_mget(promo_m, cname))
         abiv = (None if (cname is None) else xa_air_w13b_mget(abi_m, cname))
         ur = (
-            xa_air_w13b_unbox_call_args(tail(targs1), 0, pm, vt, tail(ir), None, None)
+            xa_air_w13b_unbox_call_args(tail(targs1), 0, pm, pset, vt, tail(ir), None, None)
             if ((not (pm is None)) and (not al_eq(pm, True)))
             else [None, (tail(targs1) if pairp(targs1) else None), tail(ir)]
         )
         targs2 = (cons(head(targs1), nth(1, ur)) if ((not (pm is None)) and (not al_eq(pm, True))) else targs1)
-        tattrs1 = (
-            xa_air_term_attrs(tm)
-            if (abiv is None)
-            else xa_air_w13b_put_attr(xa_air_term_attrs(tm), "abi", abiv, None)
-        )
+        tattrs0 = xa_air_term_attrs(tm)
+        tattrs1 = (xa_air_w13b_put_attr(tattrs0, "abi", abiv, None) if (not (abiv is None)) else (xa_air_w13b_drop_attr(tattrs0, "abi", None) if (al_truthy(is_tc) and (not (xa_air_v_get_attr(tattrs0, "abi") is None))) else tattrs0))
         ntm = xa_air_mk_term(xa_air_term_op(tm), targs2, xa_air_term_src(tm), tattrs1)
         ninsts = (
             head(ir)
@@ -2517,12 +2604,8 @@ def xa_air_w13b_rw_fns(funcs, v2m, rmvm, abi_m, acc):
             else xa_air_fn_params(fn)
         )
         a0 = xa_air_fn_attrs(fn)
-        a1 = (a0 if (v2e is None) else xa_air_w13b_add_flag(a0, "raw-f64-v2"))
-        a2 = (
-            a1
-            if (rmve is None)
-            else xa_air_w13b_add_flag(xa_air_w13b_add_flag(a1, "closed-world"), "raw-mv")
-        )
+        a1 = (xa_air_w13b_add_flag(a0, "raw-f64-v2") if (not (v2e is None)) else (xa_air_w13b_drop_flag(a0, "raw-f64-v2", None) if al_truthy(xa_air_v_has_attr_p(a0, "raw-f64-v2")) else a0))
+        a2 = (xa_air_w13b_add_flag(xa_air_w13b_add_flag(a1, "closed-world"), "raw-mv") if (not (rmve is None)) else (xa_air_w13b_drop_flag(a1, "raw-mv", None) if al_truthy(xa_air_v_has_attr_p(a1, "raw-mv")) else a1))
         fn1 = xa_air_mk_fn(
             nm,
             nparams,
@@ -2549,7 +2632,9 @@ def xa_air_w13b_promote_mod(funcs, data_kinds):
         cl = xa_air_w13b_classify_fns(funcs, nth(0, sc), nth(1, sc), nth(3, sc), {}, {})
         v2m = head(cl)
         rmvm = xa_air_w13b_rmv_fix(tail(cl), nth(2, sc), al_wrap((al_len(tail(cl)) + 2)))
-        if (al_num_eq(al_len(v2m), 0) and al_num_eq(al_len(rmvm), 0)):
+        if (al_num_eq(al_len(v2m), 0) and
+            al_num_eq(al_len(rmvm), 0) and
+            (not al_truthy(xa_air_w13b_any_tagged_p(funcs)))):
             return funcs
         else:
             abi_m = xa_air_w13b_build_abi_map(funcs, v2m, rmvm, {})

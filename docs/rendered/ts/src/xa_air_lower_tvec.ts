@@ -1630,7 +1630,7 @@ export function xaAirWproofFitFacts(fs: unknown, fn: unknown, acc: unknown): unk
  * entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
  */
 export function xaAirWproofMkTwin(fn: unknown, efs: unknown): unknown {
-  const attrs = xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), null);
+  const attrs = xaAirIpaTwinAttrs(xaAirFnAttrs(fn));
   return xaAirMkFn(
     xaAirWproofTwinName(xaAirFnName(fn)),
     xaAirFnParams(fn),
