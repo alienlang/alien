@@ -1,9 +1,9 @@
-;;; lib/db/chaos_disk.aln -- Deterministic ChaosDisk virtual filesystem for power-loss & torn-write DST
+;;; tests/db/fixtures/chaos_disk.aln -- Deterministic ChaosDisk virtual filesystem for power-loss & torn-write DST (test-only)
 ;;; 100% pure (--caps none --strict-types). Models separate volatile page-cache buffers, synced file
 ;;; bytes, and synced directory metadata, injecting power loss, byte/sector torn tails, unsynced
 ;;; rename rollbacks, mid-log bit-flips, and epoch-rollover crash cuts deterministically.
 
-(module db.chaos_disk
+(module fixtures.chaos_disk
   (export
     ChaosDisk make-chaosdisk chaosdisk-p chaosdisk-volatile chaosdisk-durable
     chaosdisk-dir-synced chaosdisk-rng-state chaosdisk-fail-next-io
