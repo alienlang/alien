@@ -699,23 +699,42 @@ typedef struct {
     uint32_t       type_count;
     uint32_t       preserved;
     uint32_t       defaulted;
+    uint16_t      *min_h;
 } Mig;
 
-static uint32_t mig_skip_name(const uint8_t *d, uint32_t pos) {
-    return pos + 2U + am_rd_u16(d + pos);
+#define MIG_H_INF 0xFFFFU
+
+static bool mig_skip_name(const Mig *m, uint32_t pos, uint32_t *out) {
+    if (pos > m->d_len || m->d_len - pos < 2U) return false;
+    uint16_t nl = am_rd_u16(m->d + pos);
+    pos += 2U;
+    if (nl > m->d_len - pos) return false;
+    *out = pos + nl;
+    return true;
 }
 
-static uint32_t mig_skip_texpr(const Mig *m, uint32_t pos) {
+static bool mig_skip_texpr(const Mig *m, uint32_t pos, uint32_t *out) {
+    uint32_t hops = 0;
     for (;;) {
+        if (pos >= m->d_len || ++hops > AM_AMST_MAX_DEPTH + 16U) return false;
         uint8_t t = m->d[pos++];
         if (t == AMR_SD_LIST || t == AMR_SD_VEC) continue;
-        if (t == AMR_SD_REF) { pos += 2U; return pos; }
-        return pos;
+        if (t == AMR_SD_REF) {
+            if (m->d_len - pos < 2U) return false;
+            pos += 2U;
+            *out = pos;
+            return true;
+        }
+        if (t <= AMR_SD_UTF8) {
+            *out = pos;
+            return true;
+        }
+        return false;
     }
 }
 
 static int mig_index(Mig *m) {
-    if (m->d_len < 2U) return AM_ERR_INVALID;
+    if (m->d == NULL || m->d_len < 2U) return AM_ERR_INVALID;
     uint32_t pos = 2U;
     m->type_count = am_rd_u16(m->d);
     m->types = NULL;
@@ -727,33 +746,39 @@ static int mig_index(Mig *m) {
         m->types[i] = pos;
         if (pos >= m->d_len) return AM_ERR_INVALID;
         uint8_t k = m->d[pos++];
-        pos = mig_skip_name(m->d, pos);
+        if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+        if (m->d_len - pos < 2U) return AM_ERR_INVALID;
         uint16_t cnt = am_rd_u16(m->d + pos);
         pos += 2U;
         if (k == AMR_SD_STRUCT) {
             for (uint32_t j = 0; j < cnt; ++j) {
-                pos = mig_skip_name(m->d, pos);
-                pos = mig_skip_texpr(m, pos);
+                if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+                if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
             }
         } else if (k == AMR_SD_ADT) {
             for (uint32_t j = 0; j < cnt; ++j) {
-                pos = mig_skip_name(m->d, pos);
+                if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+                if (m->d_len - pos < 2U) return AM_ERR_INVALID;
                 uint16_t fc = am_rd_u16(m->d + pos);
                 pos += 2U;
-                for (uint32_t x = 0; x < fc; ++x) pos = mig_skip_texpr(m, pos);
+                for (uint32_t x = 0; x < fc; ++x) {
+                    if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
+                }
             }
         } else {
             return AM_ERR_INVALID;
         }
     }
+    if (pos >= m->d_len) return AM_ERR_INVALID;
     return (int)pos;
 }
 
-static bool mig_name_eq(const uint8_t *d, uint32_t name_off,
+static bool mig_name_eq(const Mig *m, uint32_t name_off,
                         const uint8_t *s, uint32_t slen) {
-    uint16_t nl = am_rd_u16(d + name_off);
-    if (nl != slen) return false;
-    return am_memcmp(d + name_off + 2U, s, slen) == 0;
+    if (name_off > m->d_len || m->d_len - name_off < 2U) return false;
+    uint16_t nl = am_rd_u16(m->d + name_off);
+    if (nl != slen || nl > m->d_len - (name_off + 2U)) return false;
+    return am_memcmp(m->d + name_off + 2U, s, slen) == 0;
 }
 
 static AmVal *mig_amst_fields(const AmExecCtx *ctx, AmVal v, uint16_t ctor,
@@ -787,13 +812,16 @@ static bool mig_struct_find(const AmExecCtx *ctx, AmVal struct_val,
 
 static bool mig_adt_ctor(const Mig *m, uint32_t toff, uint32_t ctor_idx,
                          uint32_t *out_name_off, uint32_t *out_fc, uint32_t *out_foff) {
-    uint32_t pos = mig_skip_name(m->d, toff + 1U);
+    uint32_t pos = 0;
+    if (!mig_skip_name(m, toff + 1U, &pos)) return false;
+    if (m->d_len - pos < 2U) return false;
     uint16_t cc = am_rd_u16(m->d + pos);
     pos += 2U;
     if (ctor_idx >= cc) return false;
     for (uint32_t c = 0; c < cc; ++c) {
         uint32_t noff = pos;
-        pos = mig_skip_name(m->d, pos);
+        if (!mig_skip_name(m, pos, &pos)) return false;
+        if (m->d_len - pos < 2U) return false;
         uint16_t fc = am_rd_u16(m->d + pos);
         pos += 2U;
         if (c == ctor_idx) {
@@ -802,9 +830,150 @@ static bool mig_adt_ctor(const Mig *m, uint32_t toff, uint32_t ctor_idx,
             if (out_foff != NULL) *out_foff = pos;
             return true;
         }
-        for (uint32_t x = 0; x < fc; ++x) pos = mig_skip_texpr(m, pos);
+        for (uint32_t x = 0; x < fc; ++x) {
+            if (!mig_skip_texpr(m, pos, &pos)) return false;
+        }
     }
     return false;
+}
+
+/* Minimum finite default tree height for the type expression at `pos`, or
+ * MIG_H_INF when no finite default exists (scalars, lists, and vecs synthesize
+ * directly with height 0 without recursing into element types). */
+static uint16_t mig_texpr_min_h(const Mig *m, uint32_t pos) {
+    if (pos >= m->d_len) return MIG_H_INF;
+    uint8_t t = m->d[pos];
+    if (t == AMR_SD_REF) {
+        if (m->d_len - pos < 3U) return MIG_H_INF;
+        uint16_t idx = am_rd_u16(m->d + pos + 1U);
+        if (idx >= m->type_count || m->min_h == NULL) return MIG_H_INF;
+        return m->min_h[idx];
+    }
+    if (t <= AMR_SD_VEC) return 0U;
+    return MIG_H_INF;
+}
+
+/* Least-fixed-point pass computing minimum finite default tree height min_h[tid]
+ * across structs and mutually recursive ADTs (bounded by AM_AMST_MAX_DEPTH so
+ * every finite pick strictly descends in min_h and never cycles). */
+static int mig_compute_min_heights(Mig *m) {
+    if (m->type_count == 0U) return AM_OK;
+    m->min_h = (uint16_t *)am_arena_alloc_raw(m->ctx->arena, 2U * (size_t)m->type_count);
+    if (m->min_h == NULL) return AM_ERR_OOM;
+    for (uint32_t i = 0; i < m->type_count; ++i) m->min_h[i] = MIG_H_INF;
+    uint32_t max_rounds = m->type_count;
+    if (max_rounds > AM_AMST_MAX_DEPTH) max_rounds = AM_AMST_MAX_DEPTH;
+    for (uint32_t round = 0; round < max_rounds; ++round) {
+        bool changed = false;
+        for (uint32_t tid = 0; tid < m->type_count; ++tid) {
+            uint32_t pos = m->types[tid];
+            if (pos >= m->d_len) return AM_ERR_INVALID;
+            uint8_t k = m->d[pos++];
+            if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+            if (m->d_len - pos < 2U) return AM_ERR_INVALID;
+            uint16_t cnt = am_rd_u16(m->d + pos);
+            pos += 2U;
+            uint16_t best = MIG_H_INF;
+            if (k == AMR_SD_STRUCT) {
+                uint16_t max_f = 0U;
+                bool ok = true;
+                for (uint32_t j = 0; j < cnt; ++j) {
+                    if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+                    uint16_t fh = mig_texpr_min_h(m, pos);
+                    if (fh == MIG_H_INF) ok = false;
+                    else if (fh > max_f) max_f = fh;
+                    if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
+                }
+                if (ok && (uint32_t)max_f < AM_AMST_MAX_DEPTH) {
+                    best = (uint16_t)(max_f + 1U);
+                }
+            } else if (k == AMR_SD_ADT) {
+                for (uint32_t c = 0; c < cnt; ++c) {
+                    if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
+                    if (m->d_len - pos < 2U) return AM_ERR_INVALID;
+                    uint16_t fc = am_rd_u16(m->d + pos);
+                    pos += 2U;
+                    uint16_t max_f = 0U;
+                    bool ok = true;
+                    for (uint32_t x = 0; x < fc; ++x) {
+                        uint16_t fh = mig_texpr_min_h(m, pos);
+                        if (fh == MIG_H_INF) ok = false;
+                        else if (fh > max_f) max_f = fh;
+                        if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
+                    }
+                    if (ok && (uint32_t)max_f < AM_AMST_MAX_DEPTH) {
+                        uint16_t ch = (uint16_t)(max_f + 1U);
+                        if (ch < best) best = ch;
+                    }
+                }
+            } else {
+                return AM_ERR_INVALID;
+            }
+            if (best < m->min_h[tid]) {
+                m->min_h[tid] = best;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    return AM_OK;
+}
+
+/* Pick a terminating default constructor for the ADT at `toff`: among
+ * constructors whose fields all have a finite default tree (per precomputed
+ * `m->min_h`), choose the one with the minimum default tree height, breaking
+ * ties by fewest fields (so nullary beats scalar-bearing), then lowest
+ * constructor index. Fall back to constructor 0 only when no constructor has
+ * a finite default. */
+static bool mig_pick_adt_default_ctor(const Mig *m, uint32_t toff,
+                                      uint32_t *out_ctor, uint32_t *out_fc, uint32_t *out_foff) {
+    uint32_t pos = 0;
+    if (!mig_skip_name(m, toff + 1U, &pos)) return false;
+    if (m->d_len - pos < 2U) return false;
+    uint16_t cc = am_rd_u16(m->d + pos);
+    pos += 2U;
+    if (cc == 0U) return false;
+    uint32_t best_c = 0U, best_fc = 0U, best_foff = 0U;
+    uint16_t best_h = MIG_H_INF;
+    uint32_t best_tie_fc = 0xFFFFFFFFU;
+    bool have_best = false;
+    for (uint32_t c = 0; c < cc; ++c) {
+        if (!mig_skip_name(m, pos, &pos)) return false;
+        if (m->d_len - pos < 2U) return false;
+        uint16_t fc = am_rd_u16(m->d + pos);
+        pos += 2U;
+        uint32_t foff = pos;
+        uint16_t max_f = 0U;
+        bool ok = true;
+        for (uint32_t x = 0; x < fc; ++x) {
+            uint16_t fh = mig_texpr_min_h(m, pos);
+            if (fh == MIG_H_INF) ok = false;
+            else if (fh > max_f) max_f = fh;
+            if (!mig_skip_texpr(m, pos, &pos)) return false;
+        }
+        uint16_t ch = (ok && (uint32_t)max_f < AM_AMST_MAX_DEPTH)
+                          ? (uint16_t)(max_f + 1U)
+                          : MIG_H_INF;
+        if (!have_best) {
+            best_c = c;
+            best_fc = fc;
+            best_foff = foff;
+            best_h = ch;
+            best_tie_fc = (ch == MIG_H_INF) ? 0xFFFFFFFFU : (uint32_t)fc;
+            have_best = true;
+        } else if (ch != MIG_H_INF &&
+                   (ch < best_h || (ch == best_h && (uint32_t)fc < best_tie_fc))) {
+            best_c = c;
+            best_fc = fc;
+            best_foff = foff;
+            best_h = ch;
+            best_tie_fc = (uint32_t)fc;
+        }
+    }
+    *out_ctor = best_c;
+    *out_fc = best_fc;
+    *out_foff = best_foff;
+    return true;
 }
 
 static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
@@ -812,6 +981,7 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
 
 static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) {
     if (depth > AM_AMST_MAX_DEPTH) return AM_ERR_STATE_TOO_LARGE;
+    if (tpos >= m->d_len) return AM_ERR_INVALID;
     uint8_t t = m->d[tpos];
     int err = 0;
     switch (t) {
@@ -826,12 +996,16 @@ static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) 
         case AMR_SD_LIST: *out = AM_NIL; return AM_OK;
         case AMR_SD_VEC:  *out = am_rt_mk_vec(m->ctx, NULL, 0, &err); return err;
         case AMR_SD_REF: {
+            if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
             uint16_t idx = am_rd_u16(m->d + tpos + 1U);
             if (idx >= m->type_count) return AM_ERR_INVALID;
             uint32_t toff = m->types[idx];
+            if (toff >= m->d_len) return AM_ERR_INVALID;
             uint8_t k = m->d[toff];
             if (k == AMR_SD_STRUCT) {
-                uint32_t pos = mig_skip_name(m->d, toff + 1U);
+                uint32_t pos = 0;
+                if (!mig_skip_name(m, toff + 1U, &pos)) return AM_ERR_INVALID;
+                if (m->d_len - pos < 2U) return AM_ERR_INVALID;
                 uint16_t fc = am_rd_u16(m->d + pos);
                 pos += 2U;
                 AmVal *flds = NULL;
@@ -840,17 +1014,16 @@ static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) 
                     if (flds == NULL) return AM_ERR_OOM;
                 }
                 for (uint32_t i = 0; i < fc; ++i) {
-                    pos = mig_skip_name(m->d, pos);
+                    if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
                     int rc = mig_synth_default(m, pos, depth + 1U, &flds[i]);
                     if (rc != AM_OK) return rc;
-                    pos = mig_skip_texpr(m, pos);
+                    if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
                 }
                 *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), 0), flds, fc, &err);
                 return err;
             }
-            uint32_t name_off, fc, foff;
-            if (!mig_adt_ctor(m, toff, 0U, &name_off, &fc, &foff)) return AM_ERR_INVALID;
-            (void)name_off;
+            uint32_t ctor_idx = 0, fc = 0, foff = 0;
+            if (!mig_pick_adt_default_ctor(m, toff, &ctor_idx, &fc, &foff)) return AM_ERR_INVALID;
             AmVal *flds = NULL;
             if (fc != 0U) {
                 flds = (AmVal *)am_arena_alloc_raw(m->ctx->arena, 8U * (size_t)fc);
@@ -860,9 +1033,9 @@ static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) 
             for (uint32_t i = 0; i < fc; ++i) {
                 int rc = mig_synth_default(m, fpos, depth + 1U, &flds[i]);
                 if (rc != AM_OK) return rc;
-                fpos = mig_skip_texpr(m, fpos);
+                if (!mig_skip_texpr(m, fpos, &fpos)) return AM_ERR_INVALID;
             }
-            *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), 0U), flds, fc, &err);
+            *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), (uint16_t)ctor_idx), flds, fc, &err);
             return err;
         }
         default: return AM_ERR_INVALID;
@@ -872,6 +1045,7 @@ static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) 
 static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
                    uint32_t depth, AmVal *out) {
     if (depth > AM_AMST_MAX_DEPTH) return AM_ERR_STATE_TOO_LARGE;
+    if (tpos >= m->d_len) return AM_ERR_INVALID;
     uint8_t t = m->d[tpos];
     int err = 0;
     uint32_t fc;
@@ -973,33 +1147,40 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
             return AM_OK;
         }
         case AMR_SD_REF: {
+            if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
             uint16_t idx = am_rd_u16(m->d + tpos + 1U);
             if (idx >= m->type_count) return AM_ERR_INVALID;
             uint32_t toff = m->types[idx];
+            if (toff >= m->d_len) return AM_ERR_INVALID;
             uint8_t k = m->d[toff];
             if (k == AMR_SD_STRUCT) {
                 f = mig_amst_fields(m->ctx, old_amst, AM_AMST_CTOR_STRUCT, &fc);
                 const uint8_t *nm; uint32_t nml;
                 if (f == NULL || fc < 2U || !am_val_get_str(m->ctx, f[0], &nm, &nml) ||
-                    !mig_name_eq(m->d, toff + 1U, nm, nml)) {
+                    !mig_name_eq(m, toff + 1U, nm, nml)) {
                     m->defaulted++;
                     *out = def_val;
                     return AM_OK;
                 }
-                uint32_t pos = mig_skip_name(m->d, toff + 1U);
+                uint32_t pos = 0;
+                if (!mig_skip_name(m, toff + 1U, &pos)) return AM_ERR_INVALID;
+                if (m->d_len - pos < 2U) return AM_ERR_INVALID;
                 uint16_t new_fc = am_rd_u16(m->d + pos);
                 pos += 2U;
+                uint32_t want_tag = am_struct_tag((uint16_t)(idx + 1U), 0U);
                 AmStructObj *dso = (AmStructObj *)am_val_obj(m->ctx, def_val, AM_TAG_STRUCT);
-                AmVal *def_f = (dso != NULL && dso->field_count == new_fc) ? am_struct_fields(dso) : NULL;
+                AmVal *def_f = (dso != NULL && dso->type_tag == want_tag && dso->field_count == new_fc)
+                                   ? am_struct_fields(dso) : NULL;
                 AmVal *flds = NULL;
                 if (new_fc != 0U) {
                     flds = (AmVal *)am_arena_alloc_raw(m->ctx->arena, 8U * (size_t)new_fc);
                     if (flds == NULL) return AM_ERR_OOM;
                 }
                 for (uint32_t i = 0; i < new_fc; ++i) {
+                    if (m->d_len - pos < 2U) return AM_ERR_INVALID;
                     uint16_t fnl = am_rd_u16(m->d + pos);
                     const uint8_t *fnb = m->d + pos + 2U;
-                    pos = mig_skip_name(m->d, pos);
+                    if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
                     uint32_t ftpos = pos;
                     AmVal def_fv = AM_NIL;
                     if (def_f != NULL) {
@@ -1016,9 +1197,9 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
                         m->defaulted++;
                         flds[i] = def_fv;
                     }
-                    pos = mig_skip_texpr(m, pos);
+                    if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
                 }
-                *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), 0), flds, new_fc, &err);
+                *out = am_rt_mk_struct(m->ctx, want_tag, flds, new_fc, &err);
                 return err;
             }
             f = mig_amst_fields(m->ctx, old_amst, AM_AMST_CTOR_ADT, &fc);
@@ -1027,29 +1208,31 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
             AmVal *vals_elems; uint32_t vals_cn;
             if (f == NULL || fc < 3U ||
                 !am_val_get_str(m->ctx, f[0], &nm, &nml) ||
-                !mig_name_eq(m->d, toff + 1U, nm, nml) ||
+                !mig_name_eq(m, toff + 1U, nm, nml) ||
                 !am_val_get_str(m->ctx, f[1], &cnm, &cnml) ||
                 !am_val_get_vec(m->ctx, f[2], &vals_elems, &vals_cn)) {
                 m->defaulted++;
                 *out = def_val;
                 return AM_OK;
             }
-            uint32_t pos = mig_skip_name(m->d, toff + 1U);
+            uint32_t pos = 0;
+            if (!mig_skip_name(m, toff + 1U, &pos)) return AM_ERR_INVALID;
+            if (m->d_len - pos < 2U) return AM_ERR_INVALID;
             uint16_t cc = am_rd_u16(m->d + pos);
             uint32_t found = 0xFFFFFFFFU, name_off = 0, new_fc = 0, foff = 0;
             for (uint32_t c = 0; c < cc; ++c) {
                 if (!mig_adt_ctor(m, toff, c, &name_off, &new_fc, &foff)) return AM_ERR_INVALID;
-                if (mig_name_eq(m->d, name_off, cnm, cnml)) { found = c; break; }
+                if (mig_name_eq(m, name_off, cnm, cnml)) { found = c; break; }
             }
             if (found == 0xFFFFFFFFU || new_fc != vals_cn) {
                 m->defaulted++;
                 *out = def_val;
                 return AM_OK;
             }
+            uint32_t want_tag = am_struct_tag((uint16_t)(idx + 1U), (uint16_t)found);
             AmVal *def_f = NULL;
             AmStructObj *dso = (AmStructObj *)am_val_obj(m->ctx, def_val, AM_TAG_STRUCT);
-            if (dso != NULL && dso->field_count == new_fc &&
-                (dso->type_tag & 0xFFFFU) == found) {
+            if (dso != NULL && dso->type_tag == want_tag && dso->field_count == new_fc) {
                 def_f = am_struct_fields(dso);
             }
             AmVal *flds = NULL;
@@ -1068,10 +1251,9 @@ static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
                 }
                 int rc = mig_val(m, fpos, vals_elems[i], sub_def, depth + 1U, &flds[i]);
                 if (rc != AM_OK) return rc;
-                fpos = mig_skip_texpr(m, fpos);
+                if (!mig_skip_texpr(m, fpos, &fpos)) return AM_ERR_INVALID;
             }
-            *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), (uint16_t)found),
-                                   flds, new_fc, &err);
+            *out = am_rt_mk_struct(m->ctx, want_tag, flds, new_fc, &err);
             return err;
         }
         default: return AM_ERR_INVALID;
@@ -1087,6 +1269,8 @@ static int structural_migrate(AmApp *app, AmCodeSlot *ns, AmVal old_amst, AmVal 
     m.d_len = ns->desc_len;
     int root = mig_index(&m);
     if (root < 0) return root;
+    int hrc = mig_compute_min_heights(&m);
+    if (hrc != AM_OK) return hrc;
     int rc = mig_val(&m, (uint32_t)root, old_amst, def_val, 1U, out_state);
     if (rc != AM_OK) return rc;
     if (out_preserved != NULL) *out_preserved = m.preserved;
@@ -1414,9 +1598,11 @@ static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
     } else if (auto_mig) {
         AmVal amst = AM_NIL, def_st = AM_NIL;
         rc = am_amst_decode_amstval(&app->ctx, tape->ckpt_amst, tape->ckpt_len, &amst);
-        if (rc == AM_OK) rc = am_engine_init(app, ns, &def_st);
-        if (rc == AM_OK) rc = structural_migrate(app, ns, amst, def_st, &preserved, &defaulted, &st);
-        mode = AM_RELOAD_MODE_AUTO_MIGRATED;
+        if (rc == AM_OK) {
+            mode = AM_RELOAD_MODE_AUTO_MIGRATED;
+            rc = am_engine_init(app, ns, &def_st);
+            if (rc == AM_OK) rc = structural_migrate(app, ns, amst, def_st, &preserved, &defaulted, &st);
+        }
     } else {
         rc = AM_ERR_SCHEMA_MISMATCH;
     }
