@@ -1,0 +1,124 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-lang-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-lang-banner-light.svg">
+    <img src="assets/alien-lang-banner-light.svg" alt="Alien Documentation Writing Style Guide" width="440">
+  </picture>
+</p>
+
+# Alien Documentation & Writing Style Guide
+
+This is the living style guide for `README.md`, user guides (`docs/*.md`), benchmark visuals (`docs/assets/**`), and public documentation across the Alien repository.
+Every documentation agent must follow these rules and **update this guide whenever new writing, layout, or visual preferences are established**.
+
+## 1. Mission, Voice & Positioning
+
+- **Lead with the mission:** Unlock extreme performance and efficiency across the entire software stack while improving correctness and trust.
+- **Agent-first authoring, human-friendly review:**
+  - Frame Alien as enabling AI agents to write succinct, fast-compiling code without sacrificing readability for human reviewers (even improving it, because reviewers can view code in familiar rendered syntax such as TypeScript, Python, SQL, Swift, Kotlin, or Rust).
+  - Never say *"so humans never have to read Lisp"* or treat readability as an apology for S-expressions.
+- **Use respectful, practical positioning:**
+  - Write **"Alternative to"** (never **"Replaces"**) in stack summaries and pillar comparisons.
+  - Frame adoption for teams starting small and scaling up (e.g., *"Built for anything from mobile apps to web-scale services"*), avoiding niche enterprise jargon in top-level introductions.
+  - Drop generic "experimental" or legacy `exp` branding everywhere; state actual maturity honestly instead.
+- **Be candid about early-stage or hardening components:**
+  - Describe **AlienOS** and **AlienBrowser** honestly as early-stage efforts aiming to become the world's fastest, most secure OS and browser.
+  - Always pair built-in **Cryptography** claims with a concise disclaimer that it is new, still hardening, and not yet externally audited or FIPS 140-3 validated, with a link to [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md).
+- **Explain formal verification in plain English:**
+  - Never assume readers know Lean or what `0 sorry` means.
+  - Explain verification as effortless, machine-checked prevention of broad classes of bugs across every possible input, linking directly to [real bugs caught in this repo](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification).
+  - Whenever citing Lean theorem counts, distinguish **public (non-private)** from **total (including private helpers)** and keep exact counts synced with [`verification-and-security.md`](verification-and-security.md).
+
+## 2. Timelessness & Big-Picture Developer Metrics
+
+- **Keep `README.md` strictly timeless:**
+  - Never include Wave/Phase/Cycle numbers, commit hashes, or time-bound sprint updates in `README.md` prose (enforced mechanically by `[README-TIMELESS]` via `./tools/scripts/sync-doc-links.aln --check`).
+  - Fold the latest verified results directly into timeless headlines.
+- **Focus `README.md` on big-picture, end-to-end workloads developers care about:**
+  - Lead with whole-model LLM training and inference (single-GPU and multi-GPU Llama-3, FSDP/GPT pre-training, CPU LLM serving), real HTTP/1.1 and full-stack MVC throughput, durable TPCB and multi-shard cluster TPS, full 22-query TPC-H and 10B-row GPU analytics, 1,000-domain KVM boot, 720p full-page browser rendering, and 120 Hz real-app gesture/edit latency.
+  - Keep low-level micro-benchmarks (graph compilation latency, small GEMM/RMSNorm ops, synthetic ping-pong hops, nanosecond forks, Parquet footer reads, internal opcode names, internal `.aln` filenames) in deep subsystem guides and [`benchmarks.md`](benchmarks.md), not `README.md`.
+- **Use concrete comparisons, not win-rate ratios:**
+  - Write specific speed, throughput, latency, memory, or size comparisons (*"**6x faster**"*, *"**15x smaller native binary**"*, *"**5.8x lower RAM**"*) instead of win-rate ratios (*"wins 6/7"*).
+  - Always contextualize absolute numbers against a rival or real budget (*"**0.19 ms** gesture p50 (**44x** under the **8.33 ms** 120 Hz budget)"*, *"**153 us** 720p render (**10.7x** faster than Node V8)"*) and **bold** relevant metrics consistently.
+- **Keep comparisons honest and apples-to-apples:**
+  - **Native binary size:** Compare standalone native executables against native executables (C, Go, Rust); never plot VM bytecode (such as Erlang `.beam`) as a bar on a native binary chart. List VM-hosted runtimes separately below a divider.
+  - **Extreme scale gaps:** When one baseline is orders of magnitude slower than the rest, describe it verbally rather than distorting a linear chart.
+  - **Macro caching:** Keep a crisp 1-line note explaining that compile times are measured post-expansion (cached by content hash so benchmarks never reward bloated hand-unrolled code) and that comparison baselines do not define custom macros.
+  - **Honest tradeoffs:** Disclose ties and places where a rival leads (for example, whole-file mmap without WAL, or unfinished parity checks).
+  - **Freshness:** Re-run the owning benchmark suite in a quiet window and update `bench/**/results*.json`, SVGs, `README.md`, and `docs/benchmarks.md` whenever performance wins land (`AGENTS.md` Rule 13).
+
+## 3. Formatting, Scannability & Mobile-First Markdown
+
+- **One metric or fact per bullet line:**
+  - Break multi-metric sentences packed with commas, semicolons, or parentheticals onto separate bullets or sub-bullets (target `<= 150` visible characters per bullet line).
+  - *Avoid:* `474.6k req/s JSON API (2.21x Go, 3.66x Node), 574.8k RPC/s (4.1% faster than C, 1.17x Go), and 110.4k pages/s escaped SSR (1.23x C, 18.0x Go).`
+  - *Prefer:*
+    - `**474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)`
+    - `**574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)`
+    - `**110.4k pages/s** escaped SSR (**1.23x** C, **18.0x** Go)`
+- **Keep unrelated topics in separate bullets:** Never combine orthogonal claims (such as HTTP/1.1 throughput and static binary size) into one bullet.
+- **Zero Markdown tables in `README.md`:**
+  - GitHub strips custom CSS, so wide tables force horizontal scrolling on phones. Use nested bullets even inside `<details>` in `README.md` (enforced mechanically by `[README-TABLE]`).
+  - In `docs/*.md`, keep visible tables to at most 3 narrow columns; wrap dense 5+ column numeric matrices inside `<details>` directly beneath responsive `width="390"` Light/Dark SVG charts.
+- **Avoid prose em dashes (`U+2014`):** Use periods, commas, colons, parentheses, or shorter sentences in prose, headings, bullets, chart titles, and docblocks (Markdown tables may use an em dash only as an empty-cell placeholder).
+- **Add deep links everywhere:** Link every concrete capability, target list, proof inventory, caught-bug list, and benchmark claim directly to the exact owning file or `#anchor`.
+
+## 4. Canonical `README.md` & Guide Structure
+
+### Top of `README.md`
+
+1. **Hero lockup + concise intro:** Mission statement plus the agent-first / human-reviewer familiar-syntax framing.
+2. **Try It in Your Browser:**
+   - Lead with a short invitation (*"Before you dive in, check out our browser-based demos..."*).
+   - Every demo link MUST point directly to a live compiled WebAssembly binary on its own page (`https://yariv.github.io/alien/<demo>/`), never to a `README.md` file, with a compact `([source](...))` link and a 1-line blurb beside it.
+3. **The 8 Pillars at a Glance:**
+   - Insert vertical spacing (`<br>`) before each pillar's clickable Light/Dark `320x60` mini-banner linking directly to its section below (`<a href="#N-...">`).
+   - Follow each mini-banner with `**Alternative to:**` + explicit deep links to the section below and its guides, plus concise 1-metric-per-line highlights.
+
+### Uniform 8-Section Pattern (`## 1` through `## 8`)
+
+Every pillar section in `README.md` follows the exact same order with **zero repeated speed bullet blocks**:
+
+1. **Full Light/Dark horizontal banner (`width="440"`) + Section Heading (`## N. ...`).**
+2. **Intro paragraph:** 1–2 crisp sentences explaining what the pillar is and its mission.
+3. **Single concise bullet group:** What it does paired with its headline big-picture numbers (broken onto clean sub-bullets; no second speed list later in the section).
+   - In **§2 AlienDB**, place **Built for anything from mobile apps to web-scale services** as the final bullet right above the charts.
+4. **Visual showcase immediately following the bullets:**
+   - A uniform **2x2 Light/Dark SVG benchmark grid** (`<p align="center">` with 4 `width="390"` cards):
+     - **§1 Language:** 1 representative chart each for compile time, runtime, concurrency (HTTP/1.1), and built-in crypto.
+     - **§5 Alien-ML:** 4 whole-model GPU inference and multi-GPU training charts.
+   - Or in **§4 Mobile (AlienTouch)**, the combined live-capture GIF with a crisp horizontal divider between the stacked iOS and Android captures.
+   - Optional collapsible `<details>` breakdown sits directly under the visual grid.
+5. **`**Start here:**` + Code samples:**
+   - Show the **Alien** sample first, then complete, idiomatic **rendered target language** output (TypeScript, complete PostgreSQL SQL including functions, Python, Swift & Kotlin, PyTorch, SQL export, Rust).
+   - Keep code samples compact and readable: use flat monadic macros (`os-let`, `os-try`, `let-result`) to eliminate deeply nested indentation, and avoid shattering numeric/scalar argument lists across a dozen single-token lines.
+   - Every inline `.aln` snippet must compile cleanly or come verbatim from a tested example.
+6. **`**Deep links:**`**
+
+### Pillar User Guides (`docs/*.md`)
+
+- Open every pillar user guide with its matching Light/Dark horizontal design banner (`width="440"`).
+- Put architecture diagrams (such as `alien-os-arch`) in the owning design or user guide, not `README.md`.
+
+## 5. Visual Assets, Banners & SVG Chart Grids
+
+- **Banner wordmark spacing:** Put spaces between distinct English words (`ALIEN BROWSER`, `ALIEN TOUCH`, `ALIEN WEB`, `ALIEN LANGUAGE`), and keep compound product names compact (`ALIENDB`, `ALIENDW`, `ALIENOS`, `ALIEN-ML`).
+- **Uniform style & exact equal heights inside every SVG grid:**
+  - Every card in a 2-up or 2x2 grid MUST share the exact same visual system (`viewBox="0 0 386 H"`, `width="390"`, `rx="10"`, `16.5px` title at `y="29.0"`, `13.5px` subtitle/badge using middle-dot `·` rather than `|`, `14.5px` row labels, `11.0px rx="4"` bars or uniform paired bars, and matching Light/Dark `<picture>` palettes).
+  - Equalize card heights across every sibling grid (`0.0px` height and outer-border variance, with bottom badges aligned flush along the bottom edge).
+- **Mobile readability (iPhone 13 rendered-pixel floor):**
+  - On a `390px` phone (`358px` GitHub content width), verify `effective_px = font_size * min(1, 358 / viewBox_width)` meets **`>= 12.0px`** for badges/notes, **`>= 13.0px`** for row labels/body, and **`>= 15.0px`** for headings.
+  - Wrap long subtitles/badges onto 2 lines rather than shrinking fonts, and verify zero text overlap or clipping under wider fallback fonts (`DejaVu Sans`, `Liberation Sans`).
+- **Bar proportionality & truthful dynamic badges:**
+  - Linear bar widths must match plotted values exactly (`0.00px` error); never clamp tiny bars to an artificial visual floor that distorts ratios.
+  - Compute chart badges dynamically from live benchmark JSON (handling ties, losses, and missing fields honestly; never hardcode `#1` or win claims).
+- **Stacked GIF line break:** Keep a visible horizontal line break (`--gap 28`) between stacked iOS and Android captures in `docs/assets/touch-iteration-combined.gif`.
+
+## 6. Hygiene, Verification & Living Maintenance
+
+- **Public open-source boundary:** Never write employer-internal hostnames, local `/home/<user>/` or `/Users/<user>/` paths, internal URLs, internal model codenames, or internal agent/automation names in any tracked doc, script, SVG, or `AGENTS.md`.
+- **Required doc checks before every push:**
+  - `./tools/scripts/sync-doc-links.aln --check` (verifies all local links, `#anchors`, `#L<line>` source deep links, `[README-TABLE]`, `[README-TIMELESS]`, `[BENCH-MARKER]`, and `[STALE-PATH]`).
+  - `./tools/scripts/update-bench-docs.aln --check` (verifies all generated SVGs and `<!-- BENCH:*:START/END -->` blocks stay in sync).
+  - `docs/README.md` indexes every non-rendered `docs/*.md` file.
+- **Keep this guide current:** Whenever the project maintainer asks for a new documentation, tone, formatting, structure, or visual-style rule, update `docs/WRITING-STYLE-GUIDE.md` alongside the requested edit so future documentation work follows it automatically.
