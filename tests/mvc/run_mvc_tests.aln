@@ -44,6 +44,20 @@
       (vec "defschema rejects exposed secret" (cat schema ":expose t :secret t))") "defschema: :secret t conflicts with :expose t")
       (vec "defschema rejects :secret on primary key"
         "(import mvc.schema :as s) (s/defschema Entry (:table-id 10) (:pk id i64 :secret t))" "defschema: unknown option :secret")
+      (vec "defroutes duplicate :live mount id"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
+                "(r/defroutes probe ((deps i64)) (:live \"/a\" Todo) (:scope \"/x\" (:live \"/b\" Todo :as other)))")
+           "duplicate :live mount id todo")
+      (vec "defroutes :live outside a 'session scope"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
+                "(r/defroutes probe ((deps i64)) (:scope \"/api\" :auth :bearer (:live \"/b\" Todo)))")
+           ":live needs a 'session scope")
+      (vec "deflive unknown clause"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ())) (:bogus 1))"
+           "deflive: unknown or duplicate clause :bogus")
+      (vec "deflive duplicate clause"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ())) (:handle h) (:handle h))"
+           "deflive: unknown or duplicate clause :handle")
       (vec "defapp unknown key" (cat app "(:bogus 1))") "defapp: unknown clause :bogus")
       (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
       (vec "defapp :secret with :secret-env"
@@ -379,6 +393,9 @@
                     (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O2")
                     (mk-alien-job env "mvc_w8_admin_pure_test.aln -O2 GC64K" 'ret42 "42" nil
                       (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" "tests/mvc/mvc_w8_admin_pure_test.aln" "--run" "main"))
+                    (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O2")
+                    (mk-alien-job env "mvc_w8_live_pure_test.aln -O2 GC64K" 'ret42 "42" nil
+                      (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" "tests/mvc/mvc_w8_live_pure_test.aln" "--run" "main"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
@@ -393,12 +410,14 @@
                       (mk-suite-job env "mvc_w6_storage_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O1")
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil
                         (list "-O1" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
                         (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
          (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
-         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core" "admin_core") nil)
+         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core" "admin_core"
+                                                    "live_core" "live_diff") nil)
                         (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
                                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
                                       "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
@@ -420,7 +439,10 @@
                    (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w75_range_head_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w8_foundations_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)))
+                   (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_live_acr_test" "-O2" nil)
+                   (mk-alien-job env "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42" nil
+                     (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln" "--run" "main"))))
          (acr-o1 (if fast nil
                    (list
                      (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
@@ -431,7 +453,8 @@
                      (mk-acr-job env dir "fuzz_w7_mvc_adversarial_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil))))
+                     (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_live_acr_test" "-O1" nil))))
          (ap-jobs (list
                     (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))
