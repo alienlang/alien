@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 246 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 247 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4136,8 +4136,38 @@ export function xaBeX64CompileFnRaSvTdIpra(airLFn0: unknown, fnLblMap: unknown, 
     if ((head(chk) === null)) {
       return xaAirErr(("Post-emission IR check failed in " + (fname + (": " + xaBeX64JoinErrs(tail(chk))))));
     } else {
-      return xaAirOk([irList, newCmod, [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)]]);
+      return xaAirOk(
+        [
+          irList,
+          newCmod,
+          [
+            nVregs,
+            nGcSlots,
+            totBytes,
+            xaAirRaResMode(raRes),
+            (al_truthy(checkP) ? [xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard] : null)
+          ]
+        ]
+      );
     }
+  }
+}
+
+/**
+ * Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+ * the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+ */
+export function xaBeX64FinalIrErr(fname: unknown, ir: unknown, meta: unknown): unknown {
+  const ca = xaNthSafe(4n, meta);
+  const chk = (
+    pairp(ca)
+      ? xaBeX64CheckIrFull(ir, nth(0n, ca), nth(1n, ca), nth(2n, ca), nth(3n, ca))
+      : cons(null, ["no post-emission frame facts"])
+  );
+  if (al_truthy(head(chk))) {
+    return null;
+  } else {
+    return ("Post-peephole IR check failed in " + (fname + (": " + xaBeX64JoinErrs(tail(chk)))));
   }
 }
 
@@ -4201,7 +4231,8 @@ export function xaBeX64DataQuote(kind: unknown, lbl: unknown, payload: unknown, 
 
 /**
  * Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
- * the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+ * the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+ * caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
  */
 // local
 function xaBeX64CompileModLoopFacts(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nogcFns: unknown, nhrCtx: unknown, ipra: unknown, acc: unknown): unknown {
@@ -4215,7 +4246,16 @@ function xaBeX64CompileModLoopFacts(funcs: unknown, fnLblMap: unknown, dataMap: 
       const payload = tail(res);
       const fnIr = nth(0n, payload);
       const cmod1 = nth(1n, payload);
-      return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, xaBeX64IpraRecord(ipra, head(funcs), fnIr), cons(xaBeX64IpraAlign(ipra, head(funcs), fnIr), acc));
+      const e = (
+        al_truthy(checkP)
+          ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), xaPeepholeForMod(fnIr, cmod1), nth(2n, payload))
+          : null
+      );
+      if (al_truthy(e)) {
+        return xaAirErr(e);
+      } else {
+        return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, xaBeX64IpraRecord(ipra, head(funcs), fnIr), cons(xaBeX64IpraAlign(ipra, head(funcs), fnIr), acc));
+      }
     }
   }
 }
