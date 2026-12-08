@@ -3988,17 +3988,27 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
                 return Pair("invalid adr-str-x operand at #" + idx.toString(), errs)
             }
         }
-        "br", "blr", "msr-tpidr", "mrs-tpidr", "mrs-cntvct", "dc-cvau", "ic-ivau", "mrs-ctr-el0" -> {
+        "br", "blr", "msr-tpidr", "mrs-tpidr", "mrs-cntvct", "dc-cvau", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "mrs-ctr-el0" -> {
             if (xaBeA64ChkReg31P(nth(1L, ins)) != null) {
                 return errs
             } else {
                 return Pair("invalid single-reg operand at #" + idx.toString(), errs)
             }
         }
-        "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-sy", "isb", "yield", "clrex" -> {
+        "mrs-sysreg", "msr-sysreg" -> {
+            if (xaBeA64ChkReg31P(nth(1L, ins)) != null &&
+                xaBeA64ChkFxP(nth(2L, ins)) != null &&
+                nth(2L, ins) >= 0L &&
+                nth(2L, ins) <= 32767L) {
+                return errs
+            } else {
+                return Pair("invalid sysreg operand at #" + idx.toString(), errs)
+            }
+        }
+        "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex" -> {
             return errs
         }
-        "svc", "brk" -> {
+        "svc", "hvc", "smc", "brk" -> {
             if (xaBeA64ChkFxP(nth(1L, ins)) != null && nth(1L, ins) >= 0L && nth(1L, ins) <= 65535L) {
                 return errs
             } else {

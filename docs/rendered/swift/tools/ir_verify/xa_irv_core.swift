@@ -2056,7 +2056,7 @@ private func xavCheckInstOperands(_ ins: Any?, _ fnName: String, _ idx: Int64, _
         } else {
             return fnName + "@" + String(idx) + ": invalid mov-ripr operand"
         }
-    case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207:
+    case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207, 235, 236:
         if (alen == 2 && xavRegOkP(xavI1(ins))) {
             return nil
         } else {
@@ -2068,7 +2068,7 @@ private func xavCheckInstOperands(_ ins: Any?, _ fnName: String, _ idx: Int64, _
         } else {
             return fnName + "@" + String(idx) + ": invalid push-i imm32"
         }
-    case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105:
+    case 21, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 227, 228, 229, 230, 231, 232, 233, 234, 237:
         if alen == 1 {
             return nil
         } else {

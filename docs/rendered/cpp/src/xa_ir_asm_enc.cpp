@@ -523,6 +523,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_jcc_raw(auto cc, auto lbl, auto vaddr, auto lbls, auto acc);
 [[nodiscard]] AlVal xa_enc_movrr32_raw(auto dst, auto src, auto acc);
 [[nodiscard]] AlVal xa_enc_xorrr32_raw(auto dst, auto src, auto acc);
+[[nodiscard]] AlVal xa_chk_reg16(auto r, auto what);
 [[nodiscard]] AlVal xa_enc_ror32_raw(auto dst, auto cnt, auto acc);
 [[nodiscard]] AlVal xa_enc_ror64_raw(auto dst, auto cnt, auto acc);
 [[nodiscard]] AlVal xa_enc_bswap32_raw(auto dst, auto acc);
@@ -742,6 +743,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{54}:
       case int64_t{68}:
       case int64_t{75}:
+      case int64_t{228}:
+      case int64_t{231}:
+      case int64_t{233}:
+      case int64_t{234}:
       {
         return int64_t{2};
       }
@@ -784,6 +789,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_pushi_size(al_nth(int64_t{1}, ins));
       }
       case int64_t{21}:
+      case int64_t{227}:
+      case int64_t{229}:
+      case int64_t{230}:
+      case int64_t{232}:
+      case int64_t{237}:
       {
         return int64_t{1};
       }
@@ -797,6 +807,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{76}:
       case int64_t{78}:
       case int64_t{139}:
+      case int64_t{235}:
+      case int64_t{236}:
       {
         return int64_t{4};
       }
@@ -3148,6 +3160,62 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{226}:
       {
         return xa_enc_fpx_raw(op, ins, acc);
+      }
+      case int64_t{227}:
+      {
+        return al_cons(xa_pk1(int64_t{236}), acc);
+      }
+      case int64_t{228}:
+      {
+        return al_cons(xa_pk2(int64_t{102}, int64_t{237}), acc);
+      }
+      case int64_t{229}:
+      {
+        return al_cons(xa_pk1(int64_t{237}), acc);
+      }
+      case int64_t{230}:
+      {
+        return al_cons(xa_pk1(int64_t{238}), acc);
+      }
+      case int64_t{231}:
+      {
+        return al_cons(xa_pk2(int64_t{102}, int64_t{239}), acc);
+      }
+      case int64_t{232}:
+      {
+        return al_cons(xa_pk1(int64_t{239}), acc);
+      }
+      case int64_t{233}:
+      {
+        return al_cons(xa_pk2(int64_t{15}, int64_t{50}), acc);
+      }
+      case int64_t{234}:
+      {
+        return al_cons(xa_pk2(int64_t{15}, int64_t{48}), acc);
+      }
+      case int64_t{235}:
+      {
+        const auto r = xa_chk_reg16(al_nth(int64_t{1}, ins), "rdrand");
+        return al_cons(xa_pk4(
+          (int64_t{72} | xa_reg_hi(r)),
+          int64_t{15},
+          int64_t{199},
+          (int64_t{240} | (r & int64_t{7}))
+        ), acc);
+      }
+      case int64_t{236}:
+      {
+        const auto r = xa_chk_reg16(al_nth(int64_t{1}, ins), "rdseed");
+        return al_cons(xa_pk4(
+          (int64_t{72} | xa_reg_hi(r)),
+          int64_t{15},
+          int64_t{199},
+          (int64_t{248} | (r & int64_t{7}))
+        ), acc);
+      }
+      case int64_t{237}:
+      {
+        return al_cons(xa_pk1(int64_t{244}), acc);
       }
       case int64_t{189}:
       {

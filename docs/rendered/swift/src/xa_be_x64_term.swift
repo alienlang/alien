@@ -3529,8 +3529,8 @@ func xaBeX64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
         let op = ins.0
         if !numberp(op) {
             return ("non-integer opcode at #" + String(idx), errs)
-        } else if (op < 0 || op > 226 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return ("opcode out of range 0..226 at #" + String(idx), errs)
+        } else if (op < 0 || op > 237 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return ("opcode out of range 0..237 at #" + String(idx), errs)
         } else if op == 191 {
             if (ins.1 == nil ||
                 (ins.1.1 == nil &&
@@ -3740,6 +3740,18 @@ func xaBeX64ChkOneInstExt(_ ins: Any?, _ op: Any?, _ idx: Any?, _ errs: Any?) ->
             return errs
         } else {
             return ("invalid reg operand at #" + String(idx), errs)
+        }
+    } else if (op == 235 || op == 236) {
+        if (xaProperListP(ins) != nil && xaListLen(ins) == 2 && xaBeX64ChkRegP(nth(1, ins)) != nil) {
+            return errs
+        } else {
+            return ("invalid rdrand/rdseed operand at #" + String(idx), errs)
+        }
+    } else if ((op >= 227 && op <= 234) || op == 237) {
+        if (xaProperListP(ins) != nil && xaListLen(ins) == 1) {
+            return errs
+        } else {
+            return ("unexpected operand on 0-arg ISA op at #" + String(idx), errs)
         }
     } else if (op >= 215 && op <= 226) {
         if (xaProperListP(ins) != nil &&

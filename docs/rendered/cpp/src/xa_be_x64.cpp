@@ -4767,6 +4767,8 @@ template <typename A = AlVal>
         return sexp("rax", "rcx");
       } else if (al_truthy(alloc_p) || al_truthy(wb_p) || al_truthy(memset_p)) {
         return all_caller_clobs;
+      } else if ((c2 == int64_t{105}) && al_equal(opstr, "l.isa")) {
+        return sexp("rax", "rcx", "rdx", "flags");
       } else if ((c2 == int64_t{99}) &&
         al_equal(opstr, "l.cpu.has") &&
         (!al_truthy(xa_be_x64_cpu_has_flag_p(raw_args)))) {
