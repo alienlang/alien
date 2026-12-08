@@ -196,9 +196,16 @@
 
 ;; The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
 ;; (`xa-nt-gchk-refined-in`): the joined value may be the unknown one, so `(if c x use2)`, with `use2` taking and
-;; returning a `Port`, must not read `x`'s result as a `Port`.
+;; returning a `Port`, must not read `x`'s result as a `Port`. A `d` that also makes a positive effect claim or holds
+;; bottom (`xa-gtyp-eff-cast-bad-p`, a `(Router !pure)` field beside a `Port`-taking one) is refused: keeping it would
+;; cast the unknown side into that claim, and widening it to `any` would drop the obligation.
 (def xa-gtyp-join-any-keep (d subst)
-  (let ((_r (xa-nt-gchk-refined-in nil d (xa-sb-get-val " ?st0" subst) subst))) d))
+  (let ((_r (xa-nt-gchk-refined-in nil d (xa-sb-get-val " ?st0" subst) subst)))
+    (if (xa-gtyp-eff-cast-bad-p d subst)
+      (error
+        (cat "Type error: a value of type any cannot be joined with " (cat (xa-gtyp-fmt-eval d subst nil)
+          ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")))
+      d)))
 
 ;; Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
 ;; it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a

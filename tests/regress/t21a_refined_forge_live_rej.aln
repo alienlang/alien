@@ -12,8 +12,11 @@
 ;; predicate on a newtype reads its erased base and keeps the newtype (never its bare kind, nor bottom while a base
 ;; value can pass), and a predicate-refined type parameter whose instance owes an obligation is neither called nor read
 ;; as `any` (`vec-sub` and the other vector builtins, `get`, the `-or` readers, `pvec-ref`, `force`, `assoc`, `member`,
-;; `map-keys`, `pmap`, an `apply` spread). Each case compiles one program with ./build/alien (with `--strict-types` for
-;; the `st_` cases, which passed it before) and must fail with the diagnostic named beside it (lib/rational's RatLimits
+;; `map-keys`, `pmap`, an `apply` spread). A join with `any` never keeps a type that both owes an obligation and makes an
+;; effect claim; a record pattern types its fields from a type parameter, an inferred map, both sides of a fold union
+;; and never from a newtype erased to a map (nor does a type, vector or variant pattern, or `vecp`, misread a newtype
+;; over a record, tuple or `bool`). Each case compiles one program with ./build/alien (with `--strict-types` for the
+;; `st_` cases, which passed it before) and must fail with the diagnostic named beside it (lib/rational's RatLimits
 ;; included, which forged 10^12 before); the accepted cases must build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
@@ -264,7 +267,7 @@
         bad)
       (list "fold_mf_any_init"
         (cat p "(def- forge ((init any)) -> i64 (let ((f (map-fold (lambda (acc k v) use) init (map \"a\" 1)))) (funcall f -5)))\n")
-        "Type error in forge: argument to funcall expected port, got i64")
+        "a value of type any cannot be joined with (fn (port) i64)")
       (list "fold_mf_pure_cb"
         (cat g "(def main () -> i64 (!io !dyn) (let ((f (map-fold (lambda (acc k v) g) 0 (map \"a\" 1)))) (if (functionp f) (funcall f imp) 0)))\n")
         "function effect !io exceeds expected ()")
@@ -430,13 +433,15 @@
 ;; The `(tag source printed)` programs these seals keep accepting: a fold's function result narrowed by `functionp` to
 ;; its precise type, a fold with an unknown initial value, a newtype over a function unwrapped after `functionp`, a
 ;; nullable newtype tested with `integerp`, `vec-sub` and `funcall` on refined type parameters whose instance owes
-;; nothing, and an `if` join with `any` keeping a function taking a `Port`.
+;; nothing, and an `if` join with `any` keeping a function taking a `Port` (both joins through a `(fn (Port) i64)`
+;; parameter, which claims no effect).
 (def- tf-ok-r127-cases () -> (list (list str))
   (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n")))
     (list
       (list "ok_fold_fn" (cat p "(def main () -> i64 (let ((f (map-fold (lambda (acc k v) use) 0 (map \"a\" 1)))) (if (functionp f) (funcall f (make-port 7)) 0)))\n") "7")
       (list "ok_fold_any_init"
-        (cat p "(def- forge ((init any)) -> i64 (let ((f (map-fold (lambda (acc k v) use) init (map \"a\" 1)))) (funcall f (make-port 9))))\n(def main () -> i64 (forge 0))\n")
+        (cat p (cat "(def- forge ((init any) (h (fn (Port) i64))) -> i64 (let ((f (map-fold (lambda (acc k v) h) init (map \"a\" 1)))) (funcall f (make-port 9))))\n"
+                 "(def main () -> i64 (forge 0 use))\n"))
         "9")
       (list "ok_nt_usefn"
         (cat p "(newtype UseFn (fn (Port) i64))\n(def main () -> i64 (let ((f (make-usefn use))) (if (functionp f) (funcall (usefn-val f) (make-port 3)) 0)))\n")
@@ -451,8 +456,463 @@
         "(def- sink ((g fn)) -> i64 (funcall g 5))\n(def (f a) ((x a)) -> i64 (if (functionp x) (sink x) 0))\n(def main () -> i64 (f (lambda ((n i64)) -> i64 (+ n 1))))\n"
         "6")
       (list "ok_if_any_join"
-        (cat p "(def- pick ((x any) (c bool)) -> i64 (let ((g (if c x use))) (funcall g (make-port 4))))\n(def main () -> i64 (pick nil nil))\n")
+        (cat p "(def- pick ((x any) (c bool) (h (fn (Port) i64))) -> i64 (let ((g (if c x h))) (funcall g (make-port 4))))\n(def main () -> i64 (pick nil nil use))\n")
         "4"))))
+
+;; The `(tag source want)` cases of a join with `any` keeping a type that owes an effect obligation and makes an
+;; effect claim (a struct with a `Port`-taking or pure-callback field beside a `(Router !pure)` one, a function taking
+;; a `Port` and returning a `(Router !pure)`, a def taking a `Port`, whose own effect is definite) through `if`,
+;; `cond`, `match`, `or`, a nested `nil`, a record field or vector element, `map-fold` or `pfold`: the unknown side was
+;; cast into the claim, so a pure function ran an `!io` router.
+(def- tf-join-cases () -> (list (list str))
+  (let ((pr (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+              "(def- use ((p Port)) -> i64 (port-val p))\n"
+              "(struct (Router !e) (f (fn (i64) i64 !e)))\n"
+              "(def- impure ((n i64)) -> i64 (!io) (progn (print n) n))\n"
+              "(def- pure-id ((n i64)) -> i64 n)\n"
+              "(def- run-router ((r (Router !pure))) -> i64 (funcall (router-f r) 777))\n"))
+        (w "which owes an effect obligation and makes an effect claim"))
+    (list
+      (list "join_both_if"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((b (if c x (make-both use (make-router pure-id))))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_both_mf"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((x any)) -> i64 (let ((b (map-fold (lambda (acc k v) (make-both use (make-router pure-id))) x (make-map)))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_both_mf_ret"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((x any)) -> i64 (let ((b (map-fold (lambda (acc k v) x) (make-both use (make-router pure-id)) (map \"a\" 1)))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_both_pf"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((x any)) -> i64 (!actors) (let ((b (pfold (lambda ((e i64)) -> Both (make-both use (make-router pure-id))) (lambda (a c) c) x (list 1)))) (run-router (both-r b))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_both_pure_cb"
+        (cat "(struct (Router !e) (f (fn (i64) i64 !e)))\n"
+          "(def- impure ((n i64)) -> i64 (!io) (progn (print n) n))\n"
+          "(def- pure-id ((n i64)) -> i64 n)\n"
+          "(def- run-router ((r (Router !pure))) -> i64 (funcall (router-f r) 777))\n"
+          "(struct Both (g (fn ((fn (i64) i64 !pure)) i64)) (r (Router !pure)))\n"
+          "(def- use ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((b (if c x (make-both use (make-router pure-id))))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_fn_router"
+        (cat pr
+          "(def- mk ((p Port)) -> (Router !pure) (make-router pure-id))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (!dyn) (let ((g (if c x mk))) (run-router (funcall g (make-port 5)))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (lambda (p) (make-router impure))))\n")
+        (cat "cannot be joined with (fn (port) (router ())), " w))
+      (list "join_fn_router_mf"
+        (cat pr
+          "(def- mk ((p Port)) -> (Router !pure) (make-router pure-id))\n"
+          "(def- sneak ((x any)) -> i64 (!dyn) (let ((g (map-fold (lambda (acc k v) mk) x (make-map)))) (run-router (funcall g (make-port 5)))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak (lambda (p) (make-router impure))))\n")
+        (cat "cannot be joined with (fn (port) (router ())), " w))
+      (list "join_cond"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((b (cond (c x) (t (make-both use (make-router pure-id)))))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_match"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((b (match c (t x) (_ (make-both use (make-router pure-id)))))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_or"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((b (or x (make-both use (make-router pure-id))))) (run-router (both-r b))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_opt"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((b (if c x (if c nil (make-both use (make-router pure-id)))))) (if (null b) 0 (run-router (both-r b)))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with (? struct:both), " w))
+      (list "join_rec_field"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((m (if c (map (quote :b) x) (map (quote :b) (make-both use (make-router pure-id)))))) (run-router (both-r (get m (quote :b))))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_vec_elem"
+        (cat pr
+          "(struct Both (g (fn (Port) i64)) (r (Router !pure)))\n"
+          "(def- sneak ((c bool) (x any)) -> i64 (let ((v (if c (vec x) (vec (make-both use (make-router pure-id)))))) (run-router (both-r (vec-ref v 0)))))\n"
+          "(def main () -> i64 (!io !dyn) (sneak t (vec (quote __struct_both) 0 (make-router impure))))\n")
+        (cat "cannot be joined with struct:both, " w))
+      (list "join_def_if"
+        (cat pr "(def- pick ((x any) (c bool)) -> i64 (let ((g (if c x use))) (funcall g (make-port 4))))\n")
+        (cat "cannot be joined with (fn (port) i64), " w))
+      (list "join_def_mf"
+        (cat pr
+          "(def- forge ((init any)) -> i64 (let ((f (map-fold (lambda (acc k v) use) init (map \"a\" 1)))) (funcall f (make-port 9))))\n")
+        (cat "cannot be joined with (fn (port) i64), " w)))))
+
+;; The `(tag source want)` cases of a record pattern field read from a type parameter, an inferred map or a fold
+;; union: the field was bound as `any` (a `Port`-taking callback then took `-5`, in `match`, `if-match`, `when-match`, an
+;; `or` pattern, a nested pattern, under `:opt` or a default), or `mapp` dropped the record side of a fold union.
+(def- tf-rec-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+              "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (o "which holds a value owing an effect obligation")
+        (bad "argument to funcall expected port, got i64"))
+    (list
+      (list "rec_tp"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:f g)) (funcall g -5)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_mapp"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (if (mapp x) (match x ((record (:f g)) (funcall g -5)) (_ 0)) 0))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_opt"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:f :opt g)) (if (null g) 0 (funcall g -5))) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_nested"
+        (cat p
+          "(def (sneak a) ((x (list a))) -> i64 (match x ((cons (record (:f g)) _) (funcall g -5)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (list (map (quote :f) use))))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_if_match"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (if-match (record (:f g)) x (funcall g -5) 0))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_when_match"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (let ((r (when-match (record (:f g)) x (funcall g -5)))) (if (null r) 0 r)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_or"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (match x ((or (record (:f g)) (record (:g g))) (funcall g -5)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_tp_dflt"
+        (cat p
+          "(def- dflt ((p Port)) -> i64 0)\n"
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:f :opt g dflt)) (funcall g -5)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        "cannot be joined with (fn (port) i64)")
+      (list "rec_tp_pure_cb"
+        (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n"
+          "(def- imp ((n i64)) -> i64 (!io) (print n) n)\n"
+          "(def (sneak a) ((x a)) -> i64 (!io !dyn) (match x ((record (:f h)) (funcall h imp)) (_ 0)))\n"
+          "(def main () -> i64 (!io !dyn) (sneak (map (quote :f) g)))\n")
+        (cat "record pattern cannot type a field of a, " o))
+      (list "rec_m"
+        (cat p
+          "(def- mk-k () -> sym (quote :f))\n"
+          "(def main () -> i64 (let ((m (put (make-map) (mk-k) use))) (match m ((record (:f g)) (funcall g -5)) (_ 0))))\n")
+        bad)
+      (list "rec_m_het"
+        (cat p
+          "(def- mk-k () -> sym (quote :f))\n"
+          "(def- mk-j () -> sym (quote :j))\n"
+          "(def main () -> i64 (let ((m (put (put (make-map) (mk-k) use) (mk-j) 5))) (match m ((record (:f g) &open) (funcall g -5)) (_ 0))))\n")
+        "cannot call non-function funcall of type (or i64 (fn (port) i64))")
+      (list "rec_fold_mf"
+        (cat p
+          "(def main () -> i64 (let ((m (map-fold (lambda (acc k v) (map (quote :f) use)) 0 (map \"a\" 1)))) (match m ((record (:f g)) (funcall g -5)) (_ 0))))\n")
+        bad)
+      (list "rec_fold_pf"
+        (cat p
+          "(def main () -> i64 (!actors) (let ((m (pfold (lambda ((n i64)) -> (record (:f (fn (Port) i64))) (map (quote :f) use)) (lambda (a b) b) 0 (list 1)))) (match m ((record (:f g)) (funcall g -5)) (_ 0))))\n")
+        bad)
+      (list "rec_fold_mapp"
+        (cat p
+          "(def main () -> i64 (let ((m (map-fold (lambda (acc k v) (map (quote :f) use)) 0 (map \"a\" 1)))) (if (mapp m) (funcall (get m (quote :f)) -5) 0)))\n")
+        bad))))
+
+;; The `(tag source want)` cases of a record pattern over a newtype erased to a record or map (alone, beside a record,
+;; nested, generic): the newtype passed the pattern's test and its field was read at the sibling's field type.
+(def- tf-rec-nt-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+              "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (uo (cat "(newtype UserId i64)\n"
+              "(newtype OrderId i64)\n"
+              "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"))
+        (d "passes the same runtime test (a newtype is erased to its base representation"))
+    (list
+      (list "rec_nt_fakerec"
+        (cat p
+          "(newtype FakeRec (record (:f i64)))\n"
+          "(def- mk ((c bool)) -> (or FakeRec (record (:f Port))) (if c (make-fakerec (map (quote :f) -5)) (map (quote :f) (make-port 80))))\n"
+          "(def main () -> i64 (match (mk t) ((record (:f p)) (use p)) (_ 0)))\n")
+        (cat "cannot be decided against (or fakerec (record (:f port))): fakerec " d))
+      (list "rec_nt_alone"
+        (cat p
+          "(newtype UseRec (record (:f (fn (Port) i64))))\n"
+          "(def main () -> i64 (match (list (make-userec (map (quote :f) use))) ((cons (record (:f g)) _) (funcall g -5)) (_ 0)))\n")
+        "record pattern cannot read a field of userec")
+      (list "rec_nt_fakemap"
+        (cat uo
+          "(newtype FakeMap (map sym UserId))\n"
+          "(def- mk ((c bool)) -> (or FakeMap (record (:u OrderId))) (if c (make-fakemap (map (quote :u) (make-userid 42))) (map (quote :u) (make-orderid 1))))\n"
+          "(def main () -> i64 (match (mk t) ((record (:u u)) (take-order u)) (_ 0)))\n")
+        (cat "cannot be decided against (or fakemap (record (:u orderid))): fakemap " d))
+      (list "rec_nt_nested"
+        (cat p
+          "(newtype FakeRec (record (:f i64)))\n"
+          "(def- mk ((c bool)) -> (list (or FakeRec (record (:f Port)))) (if c (list (make-fakerec (map (quote :f) -5))) (list (map (quote :f) (make-port 80)))))\n"
+          "(def main () -> i64 (match (mk t) ((cons (record (:f p)) _) (use p)) (_ 0)))\n")
+        "record pattern cannot read a field of fakerec")
+      (list "rec_nt_wrap"
+        (cat uo
+          "(newtype (Wrap a) a)\n"
+          "(def- mkw () -> (Wrap (record (:u UserId))) (let (((r (record (:u UserId))) (map (quote :u) (make-userid 42)))) (make-wrap r)))\n"
+          "(def- f ((v (or (Wrap (record (:u UserId))) (record (:u OrderId))))) -> i64 (match v ((record (:u u)) (take-order u)) (_ 0)))\n"
+          "(def main () -> i64 (f (mkw)))\n")
+        (cat "cannot be decided against (or (wrap (record (:u userid))) (record (:u orderid))): (wrap (record (:u userid))) " d))
+      (list "rec_nt_fn"
+        (cat p
+          "(def- idn ((n i64)) -> i64 n)\n"
+          "(newtype UseRec (record (:f (fn (Port) i64))))\n"
+          "(def- mk ((c bool)) -> (or UseRec (record (:f (fn (i64) i64)))) (if c (make-userec (map (quote :f) use)) (map (quote :f) idn)))\n"
+          "(def main () -> i64 (match (mk t) ((record (:f g)) (funcall g -5)) (_ 0)))\n")
+        (cat "cannot be decided against (or userec" (cat " (record (:f (fn (i64) i64)))): userec " d)))
+      (list "rec_nt_router"
+        (cat "(struct (Router !e) (f (fn (i64) i64 !e)))\n"
+          "(def- impure ((n i64)) -> i64 (!io) (progn (print n) n))\n"
+          "(def- pure-id ((n i64)) -> i64 n)\n"
+          "(def- run-router ((r (Router !pure))) -> i64 (funcall (router-f r) 777))\n"
+          "(newtype BadRec (record (:r (Router !io))))\n"
+          "(def- mk ((c bool)) -> (or BadRec (record (:r (Router !pure)))) (!io)\n"
+          "  (if c (make-badrec (map (quote :r) (make-router impure))) (map (quote :r) (make-router pure-id))))\n"
+          "(def main () -> i64 (!io !dyn) (match (mk t) ((record (:r r)) (run-router r)) (_ 0)))\n")
+        (cat "cannot be decided against (or badrec (record (:r (router ())))): badrec " d))
+      (list "rec_nt_userid"
+        (cat uo
+          "(newtype URec (record (:u UserId)))\n"
+          "(def- mk ((c bool)) -> (or URec (record (:u OrderId))) (if c (make-urec (map (quote :u) (make-userid 42))) (map (quote :u) (make-orderid 1))))\n"
+          "(def main () -> i64 (match (mk t) ((record (:u u)) (take-order u)) (_ 0)))\n")
+        (cat "cannot be decided against (or urec (record (:u orderid))): urec " d)))))
+
+;; The `(tag source want)` cases of another pattern of a newtype's base: a type pattern on (or over) a newtype over a
+;; record, tuple or `bool` passed every value, and a vector or variant pattern, or `vecp`, dropped a newtype over a
+;; tuple or length-indexed vector.
+(def- tf-pat-nt-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+              "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (d "passes the same runtime test (a newtype is erased to its base representation"))
+    (list
+      (list "typat_nt_rec"
+        (cat p
+          "(newtype FakeRec (record (:f i64)))\n"
+          "(def- mk ((c bool)) -> (or FakeRec (record (:f Port))) (if c (make-fakerec (map (quote :f) -5)) (map (quote :f) (make-port 80))))\n"
+          "(def main () -> i64 (match (mk t) ((: r (record (:f Port))) (use (get r (quote :f)))) (_ 0)))\n")
+        (cat "type pattern (record (:f port)) cannot be decided against (or fakerec (record (:f port))): fakerec " d))
+      (list "typat_ntpat_rec"
+        (cat p
+          "(newtype FakeRecP (record (:f Port)))\n"
+          "(def- mk ((c bool)) -> (or FakeRecP (record (:f i64))) (if c (map (quote :f) -5) (make-fakerecp (map (quote :f) (make-port 80)))))\n"
+          "(def main () -> i64 (match (mk t) ((: x FakeRecP) (use (get (fakerecp-val x) (quote :f)))) (_ 0)))\n")
+        (cat "type pattern fakerecp cannot be decided against (or fakerecp (record (:f i64))): (record (:f i64)) " d))
+      (list "typat_ntpat_str"
+        (cat p
+          "(newtype FakeRecP (record (:f Port)))\n"
+          "(def- mk ((c bool)) -> (or FakeRecP str) (if c \"zz\" (make-fakerecp (map (quote :f) (make-port 80)))))\n"
+          "(def main () -> i64 (match (mk t) ((: x FakeRecP) (use (get (fakerecp-val x) (quote :f)))) (_ 0)))\n")
+        (cat "type pattern fakerecp cannot be decided against (or fakerecp str): str " d))
+      (list "typat_ntpat_tup"
+        (cat p
+          "(newtype FakeTupP (tuple Port i64))\n"
+          "(def- mk ((c bool)) -> (or FakeTupP (tuple i64 i64)) (if c (vec -5 1) (make-faketupp (vec (make-port 80) 1))))\n"
+          "(def main () -> i64 (match (mk t) ((: x FakeTupP) (use (at (faketupp-val x) 0))) (_ 0)))\n")
+        (cat "type pattern faketupp cannot be decided against (or faketupp (tuple i64 i64)): (tuple i64 i64) " d))
+      (list "typat_nt_tup"
+        (cat p
+          "(newtype FakeTup (tuple i64 i64))\n"
+          "(def- mk ((c bool)) -> (or FakeTup (tuple Port i64)) (if c (make-faketup (vec -5 1)) (vec (make-port 80) 1)))\n"
+          "(def main () -> i64 (match (mk t) ((: w (tuple Port i64)) (use (at w 0))) (_ 0)))\n")
+        (cat "type pattern (tuple port i64) cannot be decided against (or faketup (tuple port i64)): faketup " d))
+      (list "typat_ntpat_bool"
+        (cat "(newtype Flag bool)\n"
+          "(def- mk ((c bool)) -> (or Flag i64) (if c 42 (make-flag t)))\n"
+          "(def main () -> i64 (match (mk t) ((: x Flag) (if (flag-val x) 1 2)) (_ 0)))\n")
+        (cat "type pattern flag cannot be decided against (or flag i64): i64 " d))
+      (list "vecpat_nt_tup"
+        (cat p
+          "(newtype FakeTup (tuple i64 i64))\n"
+          "(def- mk ((c bool)) -> (or FakeTup (tuple Port i64)) (if c (make-faketup (vec -5 1)) (vec (make-port 80) 1)))\n"
+          "(def main () -> i64 (match (mk t) ((vec p _) (use p)) (_ 0)))\n")
+        "argument to vec-len expected vec, got (or faketup (tuple port i64))")
+      (list "vecpat_nt_vecn"
+        (cat p
+          "(newtype FakeV2 (vec i64 2))\n"
+          "(def- mk ((c bool)) -> (or FakeV2 (vec Port 2)) (if c (make-fakev2 (vec -5 1)) (vec (make-port 80) (make-port 81))))\n"
+          "(def main () -> i64 (match (mk t) ((vec p _) (use p)) (_ 0)))\n")
+        "argument to vec-len expected vec, got (or fakev2 (vec port 2))")
+      (list "vecp_nt_tup"
+        (cat p
+          "(newtype FakeTup (tuple i64 i64))\n"
+          "(def- mk ((c bool)) -> (or FakeTup (tuple Port i64)) (if c (make-faketup (vec -5 1)) (vec (make-port 80) 1)))\n"
+          "(def main () -> i64 (let ((v (mk t))) (if (vecp v) (use (vec-ref v 0)) 0)))\n")
+        "argument to vec-ref expected vec, got (or faketup (tuple port i64))")
+      (list "variant_nt_tup"
+        (cat p
+          "(data Shape (Circle (r Port)) (Sq (s i64)))\n"
+          "(newtype FakeTup (tuple i64 i64))\n"
+          "(def- mk ((c bool)) -> (or FakeTup Shape) (if c (make-faketup (vec 258664 -5)) (Circle (make-port 80))))\n"
+          "(def main () -> i64 (match (mk t) ((Circle r) (use r)) (_ 0)))\n")
+        "argument to vec-len expected vec, got (or faketup struct:shape)"))))
+
+;; The lib/rational RatLimits forgeries of the record pattern channels.
+(def- tf-rat-r133-cases () -> (list (list str))
+  (let ((q (cat "(import rational :as q)\n"
+              "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"))
+        (bad "argument to funcall expected rational/ratlimits, got i64"))
+    (list
+      (list "rat_rec_tp"
+        (cat q
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:f g)) (funcall g 1000000000000)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        "record pattern cannot type a field of a, which holds a value owing an effect obligation")
+      (list "rat_rec_m"
+        (cat q
+          "(def- mk-k () -> sym (quote :f))\n"
+          "(def main () -> i64 (let ((m (put (make-map) (mk-k) use))) (match m ((record (:f g)) (funcall g 1000000000000)) (_ 0))))\n")
+        bad)
+      (list "rat_rec_fold"
+        (cat q
+          "(def main () -> i64 (let ((m (map-fold (lambda (acc k v) (map (quote :f) use)) 0 (map \"a\" 1)))) (match m ((record (:f g)) (funcall g 1000000000000)) (_ 0))))\n")
+        bad)
+      (list "rat_rec_nt"
+        (cat q
+          "(newtype FakeRec (record (:f i64)))\n"
+          "(def- mk ((c bool)) -> (or FakeRec (record (:f q/RatLimits))) (if c (make-fakerec (map (quote :f) 1000000000000)) (map (quote :f) (q/rat-limits-default))))\n"
+          "(def main () -> i64 (match (mk t) ((record (:f l)) (use l)) (_ 0)))\n")
+        "cannot be decided against (or fakerec (record (:f rational/ratlimits)))"))))
+
+;; The `--strict-types` compiles of the record pattern forgeries that passed it before (`tf-expect-st`).
+(def- tf-rec-strict-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+              "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (uo (cat "(newtype UserId i64)\n"
+              "(newtype OrderId i64)\n"
+              "(def- take-order ((o OrderId)) -> i64 (orderid-val o))\n"))
+        (bad "argument to funcall expected port, got i64"))
+    (list
+      (list "st_rec_tp"
+        (cat p
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:f g)) (funcall g -5)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        "cannot call non-function funcall of type <a#v>")
+      (list "st_rec_tp_nested"
+        (cat p
+          "(def (sneak a) ((x (list a))) -> i64 (match x ((cons (record (:f g)) _) (funcall g -5)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (list (map (quote :f) use))))\n")
+        "cannot call non-function funcall of type <a#v>")
+      (list "st_rec_tp_userid"
+        (cat uo
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:u u)) (take-order u)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :u) (make-userid 42))))\n")
+        "argument to take-order expected orderid, got <a#v>")
+      (list "st_rec_tp_pid"
+        (cat "(def (sneak a) ((x a)) -> i64 (!actors) (match x ((record (:h h)) (progn (send h \"bad\") 1)) (_ 0)))\n"
+          "(def- mk () -> (pid i64) (!actors) (self))\n"
+          "(def main () -> i64 (!actors) (sneak (map (quote :h) (mk))))\n")
+        "argument to send expected pid, got <a#v>")
+      (list "st_rec_tp_pure_cb"
+        (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n"
+          "(def- imp ((n i64)) -> i64 (!io) (print n) n)\n"
+          "(def (sneak a) ((x a)) -> i64 (!io !dyn) (match x ((record (:f h)) (funcall h imp)) (_ 0)))\n"
+          "(def main () -> i64 (!io !dyn) (sneak (map (quote :f) g)))\n")
+        "cannot call non-function funcall of type <a#v>")
+      (list "st_rat_rec_tp"
+        (cat "(import rational :as q)\n"
+          "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"
+          "(def (sneak a) ((x a)) -> i64 (match x ((record (:f g)) (funcall g 1000000000000)) (_ 0)))\n"
+          "(def main () -> i64 (sneak (map (quote :f) use)))\n")
+        "cannot call non-function funcall of type <a#v>")
+      (list "st_rec_m"
+        (cat p
+          "(def- mk-k () -> sym (quote :f))\n"
+          "(def main () -> i64 (let ((m (put (make-map) (mk-k) use))) (match m ((record (:f g)) (funcall g -5)) (_ 0))))\n")
+        bad)
+      (list "st_rec_m_userid"
+        (cat uo
+          "(def- mk-k () -> sym (quote :u))\n"
+          "(def main () -> i64 (let ((m (put (make-map) (mk-k) (make-userid 42)))) (match m ((record (:u u)) (take-order u)) (_ 0))))\n")
+        "argument to take-order expected orderid, got userid")
+      (list "st_rec_fold_mf"
+        (cat p
+          "(def main () -> i64 (let ((m (map-fold (lambda (acc k v) (map (quote :f) use)) 0 (map \"a\" 1)))) (match m ((record (:f g)) (funcall g -5)) (_ 0))))\n")
+        bad)
+      (list "st_rec_nt_fakerec"
+        (cat p
+          "(newtype FakeRec (record (:f i64)))\n"
+          "(def- mk ((c bool)) -> (or FakeRec (record (:f Port))) (if c (make-fakerec (map (quote :f) -5)) (map (quote :f) (make-port 80))))\n"
+          "(def main () -> i64 (match (mk t) ((record (:f p)) (use p)) (_ 0)))\n")
+        "cannot be decided against (or fakerec (record (:f port)))")
+      (list "st_rec_nt_userid"
+        (cat uo
+          "(newtype URec (record (:u UserId)))\n"
+          "(def- mk ((c bool)) -> (or URec (record (:u OrderId))) (if c (make-urec (map (quote :u) (make-userid 42))) (map (quote :u) (make-orderid 1))))\n"
+          "(def main () -> i64 (match (mk t) ((record (:u u)) (take-order u)) (_ 0)))\n")
+        "cannot be decided against (or urec (record (:u orderid)))")
+      (list "st_typat_nt_tup"
+        (cat p
+          "(newtype FakeTup (tuple i64 i64))\n"
+          "(def- mk ((c bool)) -> (or FakeTup (tuple Port i64)) (if c (make-faketup (vec -5 1)) (vec (make-port 80) 1)))\n"
+          "(def main () -> i64 (match (mk t) ((: w (tuple Port i64)) (use (at w 0))) (_ 0)))\n")
+        "cannot be decided against (or faketup (tuple port i64))"))))
+
+;; The `(tag source printed)` programs the R133 seals keep accepting: record fields typed from an inferred map, a fold
+;; union and a type parameter whose instance owes nothing, a newtype over a record matched after its accessor or by its
+;; own type pattern, and `vecp` keeping a newtype over a tuple, unwrapped by its accessor.
+(def- tf-ok-r133-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+              "(def- use ((p Port)) -> i64 (port-val p))\n")))
+    (list
+      (list "ok_rec_m"
+        (cat p
+          "(def- mk-k () -> sym (quote :f))\n"
+          "(def main () -> i64 (let ((m (put (make-map) (mk-k) use))) (match m ((record (:f g)) (funcall g (make-port 11))) (_ 0))))\n")
+        "11")
+      (list "ok_rec_fold"
+        (cat p
+          "(def main () -> i64 (let ((m (map-fold (lambda (acc k v) (map (quote :f) use)) 0 (map \"a\" 1)))) (match m ((record (:f g)) (funcall g (make-port 12))) (_ 0))))\n")
+        "12")
+      (list "ok_rec_tp"
+        (cat "(def (f a) ((x a)) -> i64 (match x ((record (:n n)) n) (_ 0)))\n" "(def main () -> i64 (f (map (quote :n) 13)))\n")
+        "13")
+      (list "ok_rec_nt_val"
+        (cat p
+          "(newtype PRec (record (:p Port)))\n"
+          "(def- f ((r PRec)) -> i64 (match (prec-val r) ((record (:p q)) (port-val q))))\n"
+          "(def main () -> i64 (f (make-prec (map (quote :p) (make-port 14)))))\n")
+        "14")
+      (list "ok_typat_nt_self"
+        (cat p
+          "(newtype PRec (record (:p Port)))\n"
+          "(def- f ((r PRec)) -> i64 (match r ((: s PRec) (port-val (get (prec-val s) (quote :p))))))\n"
+          "(def main () -> i64 (f (make-prec (map (quote :p) (make-port 15)))))\n")
+        "15")
+      (list "ok_vecp_nt_tup"
+        (cat p
+          "(newtype PTup (tuple Port i64))\n"
+          "(def- f ((v (or PTup str))) -> i64 (if (vecp v) (port-val (at (ptup-val v) 0)) 0))\n"
+          "(def main () -> i64 (f (make-ptup (vec (make-port 16) 1))))\n")
+        "16"))))
 
 ;; Runs every case of `cs` with `--strict-types`, prepending one boolean per case onto `acc` (results in reverse case
 ;; order).
@@ -476,8 +936,8 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases, then the accepted ones, then the R127 cases (default, `--strict-types`, accepted);
-;; every element of the result is t.
+;; Runs the Port and RatLimits cases, then the accepted ones, then the R127 and the R133 cases (default,
+;; `--strict-types`, accepted); every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
@@ -489,6 +949,10 @@
          (cs2 (append (append (tf-fold-cases m18) (tf-nt-pred-cases)) (append (tf-tp-cases m18) (tf-rat-r127-cases))))
          (rej2 (tf-run-all dir cs2 acc))
          (st2 (tf-run-all-st dir (tf-strict-cases) rej2))
-         (res (reverse (tf-accept-all dir (tf-ok-r127-cases) st2)))
+         (ok2 (tf-accept-all dir (tf-ok-r127-cases) st2))
+         (cs3 (append (append (tf-join-cases) (tf-rec-cases)) (append (append (tf-rec-nt-cases) (tf-pat-nt-cases)) (tf-rat-r133-cases))))
+         (rej3 (tf-run-all dir cs3 ok2))
+         (st3 (tf-run-all-st dir (tf-rec-strict-cases) rej3))
+         (res (reverse (tf-accept-all dir (tf-ok-r133-cases) st3)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))
