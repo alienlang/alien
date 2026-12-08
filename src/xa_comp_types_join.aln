@@ -1744,7 +1744,7 @@
          (if (and (numberp idx) (>= idx 1))
            (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub rk 7 (len rk))) st0)))
              (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
-               (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
+               (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil) dyn1)
                (cons (xa-gtyp-norm-base (xa-typ-st-field rk idx st0)) dyn1)))
            (xa-gtyp-vecref-neg-chk hn t0 idx state (cons (if (vec-ref state 10) (xa-gtyp-tp-elem t0 "#e") nil) dyn1)))))
       ((and (equal hn "at") (equal (xa-gtyp-tp-ref-kind t0) "pair"))

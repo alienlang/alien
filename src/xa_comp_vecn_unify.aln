@@ -147,7 +147,7 @@
     (let* ((nm (car ks))
            (v (get tmap nm)))
       (xa-vlu-tmap-names-loop (cdr ks) tmap
-        (if (xa-vecn-len-var-p v) (xa-avl-put (xa-gtyp-uv-key (nth 1 v)) nm acc) acc)))))
+        (if (xa-vecn-len-var-p v) (xa-avl-put (xa-gtyp-uv-key (nth 1 v)) (xa-gtyp-lr-plain nm) acc) acc)))))
 
 ;; Merges `tmap` length display names into `subst`'s `" ?vlnames"` map when `tmap` is non-empty.
 (def xa-vlu-note-tmap-names (tmap subst)
