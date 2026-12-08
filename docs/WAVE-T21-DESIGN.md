@@ -1714,7 +1714,7 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
 |---|---|---|
 | `lib/acr_raft.aln`, `lib/acr_raft_store.aln` | 27 `(term i64)`, 22 `(node-id i64)`, 11 `(idx i64)`, 5 `(last-index i64)` | private `Term`, `NodeId`, `LogIndex` newtypes inside the modules; exported API unchanged |
 | `lib/acr_h2.aln`, `lib/acr_quic.aln`, `lib/acr_grpc.aln`, `lib/http2.aln` | 42, 34, 51 and 45 id parameters | private `StreamId` / `ConnId` newtypes |
-| `lib/db/store.aln`, `lib/db/acr_shard.aln`, `lib/db/acr_dist_aql.aln` | 38, 48 and 45 id parameters | private `PageId`, `TxnId`, `ShardId`; `(Id a)` where one helper serves several tables |
+| `lib/db/store.aln` (`acr_shard` and `acr_dist_aql` were removed in the AlienDB Tier-1 pruning) | 38 id parameters | private `PageId`, `TxnId`, `ShardId`; `(Id a)` where one helper serves several tables |
 | `lib/mvc/model.aln` | 70 id parameters | `(newtype (RowId a) i64)` for internal helpers |
 | `lib/os*.aln` | 24 `(slot str)` capability-slot parameters | private `CapSlot` newtypes |
 | `lib/nlp_ipm.aln` (93 borrow annotations), `lib/nlp_qp.aln` (80), `lib/sdp_core.aln` (70), `lib/sdp_ipm.aln` (64), `lib/fdtd_acoustic.aln` (52), `lib/fdtd_maxwell2d.aln` (50) | independent read-only reductions run sequentially | `par-let` over independent reductions reading shared vectors in place |
