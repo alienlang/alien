@@ -14,7 +14,7 @@
     stream-broker-opts-live-default stream-broker-opts-lane-estimate stream-broker-opts-validate
     stream-broker-enable-live-ns! stream-broker-start-opts
     stream-live-register stream-live-tombstone stream-grant-mint-live stream-publish-live stream-live-sweep
-    stream-live-probe stream-live-env-max-mbox)
+    stream-live-probe stream-live-env-max-mbox stream-grant-mint-live-ex stream-live-opts)
 
   (import result :as res)
   (import acr_net :as net)
@@ -538,6 +538,7 @@
                                                           (ms/brokerst-with-led-ep b (merge-max (map-keys ep) ep (ms/brokerst-led-ep b)))
                                                           (merge-max (map-keys sid) sid (ms/brokerst-led-sid b))))))))
            ((ms/StreamLiveRevokedAck id) (lane-loop (lane-after (lane-sub-done ls1 id))))
+           ((ms/StreamLiveOptsOf ref reply) (safe-tell reply (ms/RepOpts ref (lanest-o ls1))) (lane-loop (lane-after ls1)))
            ((ms/StreamDetach id caller)
             (let ((lsub (get (lanest-lsubs ls1) id)))
               (lane-loop (lane-after (if (and (not (null lsub)) (equal (livesub-pid lsub) caller)) (lane-sub-done ls1 id) ls1)))))
@@ -638,8 +639,7 @@
       ((res/Ok _)
        (let* (((lane (pid ms/StreamCmd)) (spawn (lambda () -> bool (lane-loop (lane-new o brk))) nil))
               (ref (net/acr-monotonic-ns)) ((rep (pid ms/StreamReply)) (self)))
-         (send brk (ms/StreamEnableLive ref lane o rep))
-         (if (recv-match ((ms/RepBool r v) :when (fx= r ref) v) ((:after 5000) nil))
+         (if (and (safe-tell brk (ms/StreamEnableLive ref lane o rep)) (recv-match ((ms/RepBool r v) :when (fx= r ref) v) ((:after 5000) nil)))
            (res/Ok t)
            (progn (safe-tell lane (ms/StreamStop)) (res/Err "stream: live-ns already enabled or broker unavailable")))))))
 
@@ -662,48 +662,63 @@
   ;; Milliseconds left until deadline-ns (at least 0).
   (def- ms-left ((deadline-ns i64)) -> i64 !io (max-i 0 (fx/ (fx- deadline-ns (net/acr-monotonic-ns)) 1000000)))
 
-  ;; LsRegister ch rec as call cs: 'ok, 'refused, or 'timeout (then probe with stream-live-probe).
-  (def stream-live-register ((lane ms/StreamLiveLane) (cs i64) (ch str) (rec ms/StreamLiveRecord) (deadline-ns i64)) -> sym (!io !actors)
+  ;; LsRegister ch rec as call cs: 'ok, 'refused (also when the lane cannot be sent to), or 'timeout (then probe
+  ;; with stream-live-probe).
+  (def stream-live-register ((lane ms/StreamLiveLane) (cs i64) (ch str) (rec ms/StreamLiveRecord) (deadline-ns i64)) -> sym (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
-      (send lane (ms/LsRegister cs ch rec rep))
-      (recv-match ((ms/LsRegisterAck c _ ok) :when (fx= c cs) (if ok 'ok 'refused)) ((:after (ms-left deadline-ns)) 'timeout))))
+      (if (not (safe-tell lane (ms/LsRegister cs ch rec rep))) 'refused
+        (recv-match ((ms/LsRegisterAck c _ ok) :when (fx= c cs) (if ok 'ok 'refused)) ((:after (ms-left deadline-ns)) 'timeout)))))
 
   ;; LsTombstone ch inst as call cs: 'quiesced, 'timeout (writers still quiescing; retry later), 'refused, or
-  ;; 'no-reply when nothing arrived before the deadline.
-  (def stream-live-tombstone ((lane ms/StreamLiveLane) (cs i64) (ch str) (inst str) (deadline-ns i64)) -> sym (!io !actors)
+  ;; 'no-reply when nothing arrived before the deadline or the lane cannot be sent to.
+  (def stream-live-tombstone ((lane ms/StreamLiveLane) (cs i64) (ch str) (inst str) (deadline-ns i64)) -> sym (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
-      (send lane (ms/LsTombstone cs ch inst rep))
-      (recv-match ((ms/LsTombstoneAck c _ _ st) :when (fx= c cs) st) ((:after (ms-left deadline-ns)) 'no-reply))))
+      (if (not (safe-tell lane (ms/LsTombstone cs ch inst rep))) 'no-reply
+        (recv-match ((ms/LsTombstoneAck c _ _ st) :when (fx= c cs) st) ((:after (ms-left deadline-ns)) 'no-reply)))))
 
-  ;; Mint live grant g (call ref) for tenant-id after re-anchoring its channel at max(broker seq, seq); t iff the
-  ;; channel's record is 'active and binds the grant's (uid, sid, epoch) and tenant-id.
-  (def stream-grant-mint-live ((lane ms/StreamLiveLane) (g ms/StreamAttachGrant) (tenant-id str) (seq i64) (now-u i64) (ref i64)
-                               (deadline-ns i64)) -> bool (!io !actors)
+  ;; Mint live grant g (call ref) for tenant-id after re-anchoring its channel at max(broker seq, seq): 'minted iff the
+  ;; channel's record is 'active and binds the grant's (uid, sid, epoch) and tenant-id, 'refused when it does not,
+  ;; 'timeout when no answer arrived before the deadline (the call may still be queued: probe it), and 'unsent when
+  ;; the lane cannot be sent to (no call is in flight).
+  (def stream-grant-mint-live-ex ((lane ms/StreamLiveLane) (g ms/StreamAttachGrant) (tenant-id str) (seq i64) (now-u i64) (ref i64)
+                                  (deadline-ns i64)) -> sym (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
-      (send lane (ms/StreamMintLive ref g tenant-id seq now-u deadline-ns rep))
-      (recv-match ((ms/StreamLiveMintAck c ok) :when (fx= c ref) ok) ((:after (ms-left deadline-ns)) nil))))
+      (if (not (safe-tell lane (ms/StreamMintLive ref g tenant-id seq now-u deadline-ns rep))) 'unsent
+        (recv-match ((ms/StreamLiveMintAck c ok) :when (fx= c ref) (if ok 'minted 'refused)) ((:after (ms-left deadline-ns)) 'timeout)))))
+
+  ;; stream-grant-mint-live-ex as a bool: t iff the grant was minted.
+  (def stream-grant-mint-live ((lane ms/StreamLiveLane) (g ms/StreamAttachGrant) (tenant-id str) (seq i64) (now-u i64) (ref i64)
+                               (deadline-ns i64)) -> bool (!io !actors !try)
+    (eq (stream-grant-mint-live-ex lane g tenant-id seq now-u ref deadline-ns) 'minted))
 
   ;; Publish one committed batch of 1..64 ops on ch as one lane message (call ref): 'applied, 'dropped (record not
-  ;; active, deadline passed or bad batch) or 'timeout.
-  (def stream-publish-live ((lane ms/StreamLiveLane) (ch str) (ops (list mt/StreamOp)) (ref i64) (deadline-ns i64)) -> sym (!io !actors)
+  ;; active, deadline passed, bad batch, or the lane cannot be sent to) or 'timeout.
+  (def stream-publish-live ((lane ms/StreamLiveLane) (ch str) (ops (list mt/StreamOp)) (ref i64) (deadline-ns i64)) -> sym (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
-      (send lane (ms/StreamPublishLive ref ch ops deadline-ns rep))
-      (recv-match ((ms/StreamLivePubAck c ok) :when (fx= c ref) (if ok 'applied 'dropped)) ((:after (ms-left deadline-ns)) 'timeout))))
+      (if (not (safe-tell lane (ms/StreamPublishLive ref ch ops deadline-ns rep))) 'dropped
+        (recv-match ((ms/StreamLivePubAck c ok) :when (fx= c ref) (if ok 'applied 'dropped)) ((:after (ms-left deadline-ns)) 'timeout)))))
 
-  ;; Lane watermark sweep of ch at w (call cs): 'swept, 'refused or 'timeout.
-  (def stream-live-sweep ((lane ms/StreamLiveLane) (cs i64) (ch str) (w i64) (deadline-ns i64)) -> sym (!io !actors)
+  ;; Lane watermark sweep of ch at w (call cs): 'swept, 'refused (also when the lane cannot be sent to) or 'timeout.
+  (def stream-live-sweep ((lane ms/StreamLiveLane) (cs i64) (ch str) (w i64) (deadline-ns i64)) -> sym (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
-      (send lane (ms/StreamSweepLive cs ch w rep))
-      (recv-match ((ms/LiveLaneAck _ c st) :when (fx= c cs) st) ((:after (ms-left deadline-ns)) 'timeout))))
+      (if (not (safe-tell lane (ms/StreamSweepLive cs ch w rep))) 'refused
+        (recv-match ((ms/LiveLaneAck _ c st) :when (fx= c cs) st) ((:after (ms-left deadline-ns)) 'timeout)))))
 
-  ;; LsLaneProbe: (highest dequeued call-seq . stored answer) of ch's record, (-1 . 'gone) once pruned, nil on timeout.
-  (def stream-live-probe ((lane ms/StreamLiveLane) (ch str) (cs i64) (deadline-ns i64)) -> (? (pair i64 sym)) (!io !actors)
+  ;; LsLaneProbe: (highest dequeued call-seq . stored answer) of ch's record, (-1 . 'gone) once pruned, nil on timeout
+  ;; or when the lane cannot be sent to.
+  (def stream-live-probe ((lane ms/StreamLiveLane) (ch str) (cs i64) (deadline-ns i64)) -> (? (pair i64 sym)) (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
-      (send lane (ms/LsLaneProbe ch cs rep))
-      (recv-match ((ms/LiveLaneAck c q st) :when (equal c ch) (cons q st)) ((:after (ms-left deadline-ns)) nil)))))
+      (if (not (safe-tell lane (ms/LsLaneProbe ch cs rep))) nil
+        (recv-match ((ms/LiveLaneAck c q st) :when (equal c ch) (cons q st)) ((:after (ms-left deadline-ns)) nil)))))
+
+  ;; The StreamBrokerOpts the live lane was enabled with (nil on timeout or when the lane cannot be sent to).
+  (def stream-live-opts ((lane ms/StreamLiveLane) (timeout-ms i64)) -> (? ms/StreamBrokerOpts) (!io !actors !try)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid ms/StreamReply)) (self)))
+      (if (not (safe-tell lane (ms/StreamLiveOptsOf ref rep))) nil
+        (recv-match ((ms/RepOpts r o) :when (fx= r ref) o) ((:after timeout-ms) nil))))))

@@ -104,6 +104,8 @@
         (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
         (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
         (acr-job root "w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
+        ;; Real-browser AlienLive checks; prints [SKIP] w8_browser_test: headless browser not found when none is on PATH.
+        (aln-job root "w8_browser_test" nil "main" "PASS w8_browser_test" nil 120)
         (aln-job-opt root "w8_pool_ex_acr_test" "-O1" (list "--acr") "main" "PASS w8_pool_ex_acr_test" nil 120)
         (aln-job root "w8_client_acr_test" (list "--acr") "main" "PASS w8_client_acr_test"
           (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)

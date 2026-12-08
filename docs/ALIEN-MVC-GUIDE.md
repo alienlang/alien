@@ -89,10 +89,11 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
   - **Modules (schema & web)**: [`changeset.aln`](../lib/mvc/changeset.aln), [`schema.aln`](../lib/mvc/schema.aln), [`types.aln`](../lib/mvc/types.aln), [`params.aln`](../lib/mvc/params.aln), [`view.aln`](../lib/mvc/view.aln)
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
   - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/admin_core.aln) (also `--target wasm32`)
+  - **Modules (AlienLive)**: [`live_core.aln`](../lib/mvc/live_core.aln), [`live_diff.aln`](../lib/mvc/live_diff.aln) (also `--target wasm32`)
   - **Effects / Caps**: `!pure` (`--caps none`)
   - **Responsibility**: `defschema`, validation, bounded request decoding, `defview`/`deflayout`, CSRF forms, HKDF/AEAD/CSRF codecs, `defroutes` + `BearerScopeTable`, `defcontroller` + `mvc-dispatch-pure`, socket-free test client
 - **Impure ACR & Storage Shell**
-  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
+  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
@@ -401,8 +402,55 @@ If a process pauses or drops the in-memory `stream-publish` call after committin
 A broker started by `stream-broker-start` behaves exactly as above for every channel, including app channels named `lv:*`. AlienLive switches the runtime's broker to **live-ns** once, before any live traffic, with [`mvc.stream_live`](../lib/mvc/stream_live.aln):
 
 - **Enablement**: `stream-broker-enable-live-ns! brk (stream-broker-opts-live-default)` validates `StreamBrokerOpts` (72-op rings, 4 subscribers per channel, 1,024 records, 72-frame / 512 KiB subscriber credits, attach and revoke windows of 1,024 and 256, a lane mailbox estimate of at most half of `ALIEN_ACR_MAX_MBOX`, read from `/proc/self/environ` at NUL-delimited entry boundaries and failing closed when malformed), purges every generic `lv:` grant, subscriber (sent `SubRevoked`) and channel in one broker message, and refuses a second call. `stream-broker-start-opts` starts and enables in one step.
-- **Live lane**: one dedicated actor owns all `lv:` state. Sessions register an active-incarnation record (`stream-live-register`), mint grants only through `stream-grant-mint-live` (record, tenant and binding checked; the generic `POST /mvc/stream/grant` can no longer mint an `lv:` channel), publish whole batches of up to 64 ops and 256 KiB framed (`stream-publish-live`) and retire with a quiescent `stream-live-tombstone` (`'quiesced` only after every writer acknowledged `SubRevoked` or died, `'timeout` otherwise). `stream-live-probe` returns the lane's cumulative, idempotent answer for a session's last call.
+- **Live lane**: one dedicated actor owns all `lv:` state. Sessions register an active-incarnation record (`stream-live-register`), mint grants only through `stream-grant-mint-live` (record, tenant and binding checked; the generic `POST /mvc/stream/grant` can no longer mint an `lv:` channel; `stream-grant-mint-live-ex` answers `'minted`, `'refused`, `'timeout` or `'unsent` so a session can tell a queued call from a refusal), publish whole batches of up to 64 ops and 256 KiB framed (`stream-publish-live`) and retire with a quiescent `stream-live-tombstone` (`'quiesced` only after every writer acknowledged `SubRevoked` or died, `'timeout` otherwise). `stream-live-probe` returns the lane's cumulative, idempotent answer for a session's last call. Every client call sends inside `xa-try`, so a dead or full lane is a refusal, never a crash, and `stream-live-opts` returns the options the lane was enabled with (`live-registry-start` validates against them).
 - **Frames**: `lv:` frames of a live-ns broker use `event: live-patch` (`stream-op->sse-bytes-ex`); the two-argument `stream-op->sse-bytes` and every other frame keep `event: mvc-op`. The `attrs` action (`StreamSetAttrs`) is valid only on `lv:` channels and is never fanned out by a default broker.
+
+### AlienLive: Server-Driven Reactive Views (`deflive`, `mvc.live`)
+
+AlienLive keeps a view's authoritative state on the server, in one session actor per `(uid, sid, mount)`, and sends the browser only minimal keyed patches made of server-rendered `SafeHtml` fragments as `event: live-patch` frames on a private, HMAC-tagged `lv:` channel of the live-ns broker above. It adds no bundler, no client framework and no new long-lived HTTP path. The complete, self-testing example is [`examples/mvc/alienmvc_live.aln`](../examples/mvc/alienmvc_live.aln):
+
+```bash
+build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_live.aln --run main
+# ALIENMVC LIVE EXAMPLE PASSED
+# 42
+```
+
+- **The view** (from the example): `:handle` and `:render` are pure; `:commit` is the single atomic side effect (one repository write batch), run only after the candidate render was validated and diffed. `deflive` generates the closed event ADT (`TodoLiveAdd`, `TodoLiveToggle`, `TodoLiveRemove`), the literal schema, a static decoder and `TodoLiveCtrl` with the `mount`, `event`, `render` and `grant` actions.
+
+```lisp
+(live/deflive TodoLive
+  (:deps (d AppDeps))
+  (:services appdeps-svc)
+  (:registry appdeps-live)
+  (:before require-login)
+  (:state TodoState)
+  (:max-state-bytes 32768 todo-state-bytes)
+  (:max-render-bytes 65536)
+  (:init todo-init)
+  (:events (add ((title (str 200))))
+           (toggle ((id (i64 1 9007199254740991))))
+           (remove ((id (i64 1 9007199254740991)))))
+  (:handle todo-handle)
+  (:commit todo-commit)
+  (:render todo-render))
+```
+
+- **The route clause**: `(:live "/seg" Name [:as helper])` inside `defroutes` (one literal segment) expands under the enclosing `:scope` to four `'session` rows: `GET <scope>/seg` (mount) and the JSON endpoints `POST <scope>/_live/<mount>/event`, `GET <scope>/_live/<mount>/render` and `POST <scope>/_live/<mount>/grant`. The mount id is the lowercase view name with `-` mapped to `_` (`todolive`); two clauses with one mount id, or a clause inside a non-`'session` scope such as `:auth :bearer`, are compile-time errors. A scope's `:prefix` only renames the helpers (`todo-path`, `todo-live-event-path`, ...).
+
+```lisp
+(rt/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
+  (:get "/" home :as home)
+  (:post "/login" login :as login)
+  (:scope "/app"
+    (:live "/todo" TodoLive :as todo)))
+```
+
+- **Clauses**: `(:deps (d T))` is the single controller dependency (default `((s app/MvcServices))`); `(:services f)` and `(:registry f)` are static accessors on it; `(:before f ...)` clauses are forwarded verbatim to `defcontroller`; `(:guard g a ...)` calls `(g (a d) ... svc ctx)` before every action and a halt **fences the mount first** (its response is sent only after the session retired quiescently, `503` with `Retry-After: 1` otherwise); `(:tenant f)` returns `(? str)` and `nil` fences the mount and answers `403`. Event fields are `(str N)` with `1 <= N <= 1024`, `(i64 lo hi)` within `+-(2^53 - 1)`, `bool` and `(enum "a" ...)`; at most 32 actions and 8 fields each. Each clause appears at most once except `:before`, and an unknown clause is refused at expansion. A raise in `:handle`, `:size`, `:render` or `:commit` answers `500` and retires the session (queued calls `404`, record tombstoned, `LrGone`).
+- **The grammar**: every tree is checked by `mvc.live_core/live-snapshot` against one closed HTML grammar shared with the browser: body tags, parent and child tags (`tr` only under table sections, `li` only under lists, explicit `tbody`, no `<table><tr>`), the HTML Standard's `p`-closing tags refused below an open `p` or heading even through phrasing elements, no nested `a`, `button` or `form`, `u-` names only on form controls, `for` only on `label`, `href` only on `a` and `src` only on `img`, no raw `data-lv-*`, `on*`, `style` or URL attributes elsewhere, and framework `u-lv-` ids only on regions and slots. Apps write `for "u-..."` themselves; the builder prefixes `id` and `name`.
+- **Events**: the browser sends `_lv_inst`, `_lv_aid`, `_lv_seq` and `_lv_a` with the fields; the controller checks the schema before any actor runs (`400`, `422`), the registry applies the per-session GCRA (`429`), and the session checks the incarnation (`404`), a 16-entry action-id replay cache (the original `200`) and `_lv_seq = ev + 1` (`409 {"ev":E}`). A retried action keeps its serialized body, so a lost reply never commits twice.
+- **Boot on the H1 socket host**: only `mvc-serve-routes` (and `mvc-serve*`) serves `GET /mvc/stream`, so AlienLive apps boot through `live/live-serve-routes cfg routes live-cfg dispatch`: it spawns a 1-slot `BootCell`, starts the host (routed requests answer `503` until `BootReady`), enables live-ns on the returned broker, starts the registry and confirms `BootReady`. `MvcAppCfg :streams` must be `(live/live-stream-cfg key ...)` (its pure `authz` recomputes the channel tag for the session) and `:assets` must include `(live/live-assets)` (`/static/alien_live.js`, `/static/alien_live_ev.js`). Derive the 32-byte key from the app secret under the `aw8/live-mac` label. Stop with `live/live-app-stop` (registry drain and stop, `BootStop`, transport drain).
+- **Capacity and retirement**: `live-cfg-default` admits 512 sessions (128 anonymous), 8 per principal and 256 per tenant within 64 MiB (anonymous load at most half of the slots and bytes, so a cookie-less flood cannot block a logged-in tenant). A binding change, a `nil` tenant, a guard halt, `live-registry-revoke-sid!` / `-uid!` (wire `live-revoke-hook` into logout), a drain or a crash retires a session quiescently: its broker record is tombstoned at once, `LsStop` proves no `:commit` runs again, and the registry answers `'fenced` only after every SSE writer acknowledged. Call `live-cfg-check-view` at boot for every view.
+- **Browser assets**: `alien_live.js` (`<= 4,096` bytes) parses fragments only in an inert `<template>` of `document.implementation.createHTMLDocument('')` and clones them through an allowlist walk over the same grammar (zero `eval`, `Function`, `DOMParser` or live `innerHTML`); `alien_live_ev.js` (`<= 2,048` bytes) holds the delegated `click` / `change` / `submit` listeners, field collection (`data-lv-f-*` and `u-` named controls, `u-_csrf` skipped), one event in flight with frozen retry bodies, and the fifth-tab `after=Q` render probe. Apps enforcing Trusted Types allow the policy `alien-live`.
 
 ---
 
@@ -587,6 +635,7 @@ Universal AlienMVC scales progressively without adding dependencies or boilerpla
 
 - **[`mvc.test_pure`](../lib/mvc/test_pure.aln)** (`--caps none --strict-types`): socket-free `MvcTestClient` with deterministic `MvcEntropy`, cookie jar, auto-CSRF extraction, and clock travel (`test-with-clock`) for fast unit testing of routes, auth, CSRF, validation, and redirects.
 - **[`mvc.test_acr`](../lib/mvc/test_acr.aln)** (`--acr --strict-types`): `MvcAcrTestEnv` + loopback `MvcHttpClient` over `DurableMemory` with fault-injection helpers (`test-inject-fence!`, `test-revoke-sid!`).
+- **AlienLive suites**: [`tests/mvc/mvc_w8_live_pure_test.aln`](../tests/mvc/mvc_w8_live_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, `--gc-size 65536`: grammar, grammar equality with `alien_live.js`, tree limits, the keyed diff under a DOM-equivalence oracle, schema and admission, channels, router rows) and [`tests/mvc/mvc_w8_live_acr_test.aln`](../tests/mvc/mvc_w8_live_acr_test.aln) (`--acr`, `-O2`, `-O1`: the H1 `BootCell` probe with a real `live-patch` frame, a 64-op batch, guard and tenant fences, lost acknowledgements and probe re-arm through a lossy lane, registry caps, joined fences, credits, GCRA, revocation, drain and an attach flood against `stream-revoke`); [`tests/web/w8_browser_test.aln`](../tests/web/w8_browser_test.aln) prints `[SKIP] w8_browser_test: headless browser not found` unless a headless browser is on `PATH`.
 
 ```lisp
 ;; Zero-socket pure controller + CSRF + session test using mvc.test_pure:
