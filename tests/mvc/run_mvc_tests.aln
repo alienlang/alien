@@ -58,6 +58,25 @@
       (vec "deflive duplicate clause"
            "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ())) (:handle h) (:handle h))"
            "deflive: unknown or duplicate clause :handle")
+      (vec "deflive empty events"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events) (:init i) (:handle h) (:render r))"
+           "deflive: (:events ...) needs 1..32 actions")
+      (vec "deflive malformed deps"
+           "(import mvc.live :as live)\n(live/deflive Probe (:deps bad) (:registry x) (:state S) (:events (a ())) (:init i) (:handle h) (:render r))"
+           "deflive: malformed :deps clause")
+      (vec "deflive camel-case ctor collision"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a_1 ()) (a1 ())) (:init i) (:handle h) (:render r))"
+           "deflive: invalid or duplicate action a1")
+      (vec "deflive case-folded ctor collision"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (ab ()) (a_b ())) (:init i) (:handle h) (:render r))"
+           "deflive: invalid or duplicate action a_b")
+      (vec "deflive field type extra arg"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ((x (str 10 20))))) (:init i) (:handle h) (:render r))"
+           "deflive: invalid field type")
+      (vec "defroutes :live nil view name"
+           (cat "(import mvc.router :as r)\n(import mvc.types :as m)\n(import mvc.controller :as c)\n"
+                "(r/defroutes probe ((deps i64)) (:live \"/a\" nil))")
+           "invalid :live declaration")
       (vec "defapp unknown key" (cat app "(:bogus 1))") "defapp: unknown clause :bogus")
       (vec "defapp duplicate key" (cat app "(:routes routes dispatch))") "defapp: duplicate clause :routes")
       (vec "defapp :secret with :secret-env"
