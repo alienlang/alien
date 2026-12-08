@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 79 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -246,6 +246,57 @@ function xavAmirXidxTaintP(fpm, rsp, framed, b, i) {
 }
 
 /**
+ * True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+ * frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+ * word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
+ * may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+ */
+// local
+/** @param {readonly unknown[]} ins @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {bigint} rsp @param {boolean} framed @param {boolean} rbpSaved @param {XaiFpMap} fpm @returns {boolean} */
+function xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm) {
+  if ((mkind === 6n)) {
+    return (
+      al_bool((!(xavFpBaseEa(base, rsp, framed, fpm) === null))) ||
+      al_bool((!(xavFpBaseEa(xavI3(ins), rsp, framed, fpm) === null)))
+    );
+  } else if ((!((mkind === 1n) || (mkind === 2n)))) {
+    return null;
+  } else {
+    const be = xavFpBaseEa(base, rsp, framed, fpm);
+    if ((be === null)) {
+      return null;
+    } else if ((!numberp(be))) {
+      return true;
+    } else {
+      const lo = al_wrap((be + disp));
+      return (
+        (al_wrap((lo + width)) > 8n)
+          ? true
+          : (al_truthy(rbpSaved) ? (al_bool((lo < 0n)) && al_bool((al_wrap((lo + width)) > -8n))) : null)
+      );
+    }
+  }
+}
+
+/**
+ * Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+ * may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+ * loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+ */
+// local
+/** @param {XaiFpMap} f @param {readonly unknown[]} ins @param {bigint} op @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {bigint} rsp @param {boolean} framed @param {boolean} rbpSaved @param {XaiFpMap} fpm @returns {XaiFpMap} */
+function xavAmirLinkTaintFpm(f, ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm) {
+  if ((((mkind === 1n) || ((mkind === 6n) && (!((op === 196n) || (op === 197n) || (op === 210n))))) &&
+    (!(xavI1(ins) === 4n)) &&
+    (!(xavI1(ins) === 5n)) &&
+    al_truthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm)))) {
+    return mapPut(f, xavI1(ins), sym("raw"));
+  } else {
+    return f;
+  }
+}
+
+/**
  * Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
  * post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
  * and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
@@ -420,6 +471,9 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
     (rbpOff < -8n) &&
     (rbpEnd > gcHi))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")];
+  } else if (((mkind === 2n) &&
+    al_truthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm)))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": saved frame link escapes into an XMM register")];
   } else {
     return xavAmirStepRegs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, isJtblLast, l2b, rtTbls, codeLbls, rmask, wmask, (mkind | (al_wrap((base << 4n)) | (al_wrap((width << 10n)) | (al_truthy(isUncountedCsSave) ? 65536n : 0n)))), disp, be, sw);
   }
@@ -976,7 +1030,7 @@ function xavAmirStepCs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, 
         ? xavAmirFxSlotLoad(aux0, ins, rsp, framed, rslots, fpm)
         : aux0
     );
-    const fpm1 = xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3);
+    const fpm1 = xavAmirLinkTaintFpm(xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3), ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm);
     const nhrSeed = (
       (nhrCs0 === nhrCs3)
         ? 0n

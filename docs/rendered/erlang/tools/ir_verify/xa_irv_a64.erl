@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -1425,24 +1425,6 @@ xav_a64_tc_store_span_ok_p(Elo, Ehi, StrictP) ->
         ((Elo >= 512) andalso (Ehi =< 8704) andalso ((Elo band 7) =:= 0)) orelse
         ((Elo >= 8704) andalso (Ehi =< 8736) andalso ((Elo band 7) =:= 0))).
 
-%% Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
-%% (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
-%% yields an internal pointer and must taint the loaded register into `unk-m`).
-% local
-% -spec xav_a64_tc_plain_load_off_p(integer()) -> boolean().
-xav_a64_tc_plain_load_off_p(Off) ->
-    ((Off =:= 144) orelse
-        (Off =:= 152) orelse
-        (Off =:= 160) orelse
-        (Off =:= 168) orelse
-        (Off =:= 200) orelse
-        (Off =:= 216) orelse
-        ((Off >= 232) andalso (Off =< 256)) orelse
-        ((Off >= 320) andalso (Off < 400)) orelse
-        (Off =:= 496) orelse
-        ((Off >= 512) andalso (Off < 8704)) orelse
-        (Off =:= 65496)).
-
 %% Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`.
 % local
 % -spec xav_a64_store_span(list()) -> {boolean(), integer(), integer(), integer()}.
@@ -1559,7 +1541,9 @@ end + Lo));
                     false -> case ((Op =:= 'str-x') andalso
                         al_truthy(IsTc) andalso
                         (TcOff =:= 224) andalso
-                        (maps:is_key(xav_i1(Ins), al_at(St, 15)) orelse (xav_i1(Ins) =:= 29))) of
+                        (maps:is_key(xav_i1(Ins), al_at(St, 15)) orelse
+                            (xav_i1(Ins) =:= 29) orelse
+                            al_truthy(xav_a64_unk_ptr_reg_p(xav_i1(Ins), St)))) of
                         true -> "";
                         false -> case ((Op =:= 'str-x') andalso
                             al_truthy(IsTc) andalso
@@ -2648,7 +2632,10 @@ xav_a64_check_exit(St, FnName, Idx, What) ->
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ What ++ " with unrestored callee-saved register(s) mask=" ++ al_str(al_at(St, 4)));
                 false -> case al_truthy(xav_a64_hstk_live_p(al_at(St, 26))) of
                     true -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ What ++ " with own catch record still installed");
-                    false -> ""
+                    false -> case (not (xav_a64_exit_ptr_err(St, What) =:= "")) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ xav_a64_exit_ptr_err(St, What));
+                        false -> ""
+                    end
                 end
             end
         end
@@ -2712,10 +2699,10 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
                 (not (((CtopIn bor CrecIn) band xav_bit(xav_i2(Ins))) =:= 0))) of
                 true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
                 false -> case (not al_truthy(IsTc)) of
-                    true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
+                    true -> {values, Tc0, Stk0, (Unk0 bor xav_a64_link_taint_mask(Ins, St, Wmask)), Ctop0, Ccand0, Crec0};
                     false -> case ((Op =:= 'ldr-x') andalso (al_wrap((Toff + xav_i3(Ins))) =:= 208)) of
                         true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
-                        false -> case al_truthy(xav_a64_tc_plain_load_off_p(al_wrap((Toff + xav_i3(Ins))))) of
+                        false -> case al_truthy(xav_a64_tc_plain_load_p(Ins, Toff)) of
                             true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
                             false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
                         end
@@ -2804,7 +2791,7 @@ end + Delta))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                                 true -> Rn_2 = xav_i2(Ins),
                                 Rm = xav_i3(Ins),
                                 IsSub = ((Op =:= 'sub-r') orelse (Op =:= 'sub-ext')),
-                                HasC = maps:is_key(Rm, Consts),
+                                HasC = (maps:is_key(Rm, Consts) andalso (maps:get(Rm, Consts, nil) >= 0)),
                                 Delta_1 = case al_truthy(HasC) of
                                     true ->
                                         case al_truthy(IsSub) of
@@ -2851,10 +2838,10 @@ end + Delta_1))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                                 end;
                                 false -> Pm_1 = (xav_a64_all_ptr_mask(St) bor xav_bit(31)),
                                 ReadsPtr = (not ((xav_a64_gpr_val_read_mask(Ins) band Pm_1) =:= 0)),
-                                {values, Tc0, Stk0, case al_truthy(ReadsPtr) of
-    true -> (Unk0 bor (Wmask band 2147483647));
-    false -> Unk0
-end, Ctop0, Ccand0, Crec0}
+                                {values, Tc0, Stk0, (Unk0 bor case al_truthy(ReadsPtr) of
+    true -> (Wmask band 2147483647);
+    false -> xav_a64_link_taint_mask(Ins, St, Wmask)
+end), Ctop0, Ccand0, Crec0}
                             end
                         end
                     end
@@ -3831,7 +3818,7 @@ xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, 
         false ->
             {values, ERes, NhpRem} = xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx),
             EPol = case (ERes =:= "") of
-                true -> xav_a64_check_inst_policy(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx);
+                true -> xav_a64_inst_policy_err(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx);
                 false -> ERes
             end,
             case (not (EPol =:= "")) of
@@ -4368,7 +4355,9 @@ xav_a64_catch_pop_at_p(Imap, S, I) ->
 
 %% Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
 %% unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-%% never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+%% never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
+%% record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
+%% are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
 %% stack, a dead frame or an sp above the record's.
 % local
 % -spec xav_a64_unwind_edges(list(), any(), string(), integer()) -> {boolean(), list(), string()}.
@@ -4404,7 +4393,7 @@ xav_a64_unwind_edges(St, H, FnName, Idx) ->
         #{},
         al_put(#{}, 28, 0),
         #{},
-        0,
+        (66584576 bor (512 bor (xav_a64_all_ptr_mask(St) band 268435200))),
         0,
         0,
         0,
@@ -4416,7 +4405,7 @@ xav_a64_unwind_edges(St, H, FnName, Idx) ->
             false -> xav_a64_del_below(al_at(St, 23), Hsp)
         end,
         al_at(St, 24),
-        (al_at(St, 25) band 66584576),
+        ((al_at(St, 25) band 66584576) bor 65536),
         al_cons(h, al_cdr(al_cdr(H))),
         0,
         (al_at(St, 28) band 65280),

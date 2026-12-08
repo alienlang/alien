@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -204,6 +204,51 @@ def xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: int, framed: bool, b: int, i: int)
         )
     )
 
+# True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+# frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+# word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
+# may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+# local
+def xav_amir_link_load_p(ins: list[Any], mkind: int, base: int, disp: int, width: int, rsp: int, framed: bool, rbp_saved: bool, fpm: XaiFpMap) -> bool:
+    if al_num_eq(mkind, 6):
+        return (
+            al_bool((not (xav_fp_base_ea(base, rsp, framed, fpm) is None))) or
+            al_bool((not (xav_fp_base_ea(xav_i3(ins), rsp, framed, fpm) is None)))
+        )
+    elif (not (al_num_eq(mkind, 1) or al_num_eq(mkind, 2))):
+        return None
+    else:
+        be = xav_fp_base_ea(base, rsp, framed, fpm)
+        if (be is None):
+            return None
+        elif (not numberp(be)):
+            return True
+        else:
+            lo = al_wrap((be + disp))
+            return (
+                True
+                if (al_wrap((lo + width)) > 8)
+                else (
+                    (al_bool((lo < 0)) and al_bool((al_wrap((lo + width)) > -8)))
+                    if al_truthy(rbp_saved)
+                    else None
+                )
+            )
+
+# Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+# may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+# loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+# local
+def xav_amir_link_taint_fpm(f: XaiFpMap, ins: list[Any], op: int, mkind: int, base: int, disp: int, width: int, rsp: int, framed: bool, rbp_saved: bool, fpm: XaiFpMap) -> XaiFpMap:
+    if ((al_num_eq(mkind, 1) or
+            (al_num_eq(mkind, 6) and (not (al_num_eq(op, 196) or al_num_eq(op, 197) or al_num_eq(op, 210))))) and
+        (not al_num_eq(xav_i1(ins), 4)) and
+        (not al_num_eq(xav_i1(ins), 5)) and
+        al_truthy(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm))):
+        return map_put(f, xav_i1(ins), sym("raw"))
+    else:
+        return f
+
 # Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 # post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 # and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
@@ -391,6 +436,9 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         (rbp_off < -8) and
         (rbp_end > gc_hi)):
         return (None, st, (fn_name + "@" + str(idx) + ": R2 violation: unboxed float/SIMD write overlaps GC-root slots"))
+    elif (al_num_eq(mkind, 2) and
+        al_truthy(xav_amir_link_load_p(ins, mkind, base, disp, width, rsp, framed, rbp_saved, fpm))):
+        return (None, st, (fn_name + "@" + str(idx) + ": saved frame link escapes into an XMM register"))
     else:
         return xav_amir_step_regs(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, is_jtbl_last, l2b, rt_tbls, code_lbls, rmask, wmask, (mkind | (al_wrap((base << 4)) | (al_wrap((width << 10)) | (65536 if al_truthy(is_uncounted_cs_save) else 0)))), disp, be, sw)
 
@@ -894,7 +942,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             if (al_num_eq(op, 2) and al_truthy(framed) and (not al_eq(rslots, 0)))
             else aux0
         )
-        fpm1 = xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3)
+        fpm1 = xav_amir_link_taint_fpm(xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, l2b, rmask, wmask, code_lbls, nhr_cs3), ins, op, mkind, base, disp, width, rsp, framed, rbp_saved, fpm)
         nhr_seed = (
             0
             if al_num_eq(nhr_cs0, nhr_cs3)

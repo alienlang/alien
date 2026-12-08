@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2661,44 +2661,6 @@ function xavA64TcStoreSpanOkP(elo, ehi, strictP) {
   );
 }
 
-/**
- * Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
- * (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
- * yields an internal pointer and must taint the loaded register into `unk-m`).
- */
-// local
-/** @param {bigint} off @returns {boolean} */
-function xavA64TcPlainLoadOffP(off) {
-  return (
-    al_bool((off === 144n)) ||
-    (
-      al_bool((off === 152n)) ||
-      (
-        al_bool((off === 160n)) ||
-        (
-          al_bool((off === 168n)) ||
-          (
-            al_bool((off === 200n)) ||
-            (
-              al_bool((off === 216n)) ||
-              (
-                (al_bool((off >= 232n)) && al_bool((off <= 256n))) ||
-                (
-                  (al_bool((off >= 320n)) && al_bool((off < 400n))) ||
-                  (
-                    al_bool((off === 496n)) ||
-                    ((al_bool((off >= 512n)) && al_bool((off < 8704n))) || al_bool((off === 65496n)))
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
-}
-
 /** Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`. */
 // local
 /** @param {readonly unknown[]} ins @returns {[boolean, bigint, bigint, bigint]} */
@@ -2939,7 +2901,9 @@ function xavA64CheckPtrEscape(ins, st, base, lo, fnName, idx) {
     } else if ((al_eq(op, sym("str-x")) &&
       al_truthy(isTc) &&
       (tcOff === 224n) &&
-      ((al_at(st, 15n)).has(xavI1(ins)) || (xavI1(ins) === 29n)))) {
+      ((al_at(st, 15n)).has(xavI1(ins)) ||
+        (xavI1(ins) === 29n) ||
+        al_truthy(xavA64UnkPtrRegP(xavI1(ins), st))))) {
       return "";
     } else if ((al_eq(op, sym("str-x")) &&
       al_truthy(isTc) &&
@@ -4316,6 +4280,8 @@ function xavA64CheckExit(st, fnName, idx, what) {
     return (fnName + "@" + al_str(idx) + ": " + what + " with unrestored callee-saved register(s) mask=" + al_str(al_at(st, 4n)));
   } else if (al_truthy(xavA64HstkLiveP(al_at(st, 26n)))) {
     return (fnName + "@" + al_str(idx) + ": " + what + " with own catch record still installed");
+  } else if ((!(al_equal(xavA64ExitPtrErr(st, what), "")))) {
+    return (fnName + "@" + al_str(idx) + ": " + xavA64ExitPtrErr(st, what));
   } else {
     return "";
   }
@@ -4375,10 +4341,10 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff) {
       (!(((ctopIn | crecIn) & xavBit(xavI2(ins))) === 0n)))) {
       return [tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0];
     } else if ((!al_truthy(isTc))) {
-      return [tc0, stk0, unk0, ctop0, ccand0, crec0];
+      return [tc0, stk0, (unk0 | xavA64LinkTaintMask(ins, st, wmask)), ctop0, ccand0, crec0];
     } else if ((al_eq(op, sym("ldr-x")) && (al_wrap((toff + xavI3(ins))) === 208n))) {
       return [tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0];
-    } else if (al_truthy(xavA64TcPlainLoadOffP(al_wrap((toff + xavI3(ins)))))) {
+    } else if (al_truthy(xavA64TcPlainLoadP(ins, toff))) {
       return [tc0, stk0, unk0, ctop0, ccand0, crec0];
     } else {
       return [tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0];
@@ -4449,7 +4415,7 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff) {
     const rn = xavI2(ins);
     const rm = xavI3(ins);
     const isSub = (al_eq(op, sym("sub-r")) || al_eq(op, sym("sub-ext")));
-    const hasC = al_bool(consts.has(rm));
+    const hasC = (al_bool(consts.has(rm)) && al_bool(((consts.get(rm) ?? null) >= 0n)));
     const delta = (
       al_truthy(hasC)
         ? (al_truthy(isSub) ? al_wrap((0n - (consts.get(rm) ?? null))) : (consts.get(rm) ?? null))
@@ -4481,7 +4447,7 @@ function xavA64StepPtrs(ins, st, wmask, framed, spOff, fpOff) {
   } else {
     const pm = (xavA64AllPtrMask(st) | xavBit(31n));
     const readsPtr = al_bool((!((xavA64GprValReadMask(ins) & pm) === 0n)));
-    return [tc0, stk0, (al_truthy(readsPtr) ? (unk0 | (wmask & 2147483647n)) : unk0), ctop0, ccand0, crec0];
+    return [tc0, stk0, (unk0 | (al_truthy(readsPtr) ? (wmask & 2147483647n) : xavA64LinkTaintMask(ins, st, wmask))), ctop0, ccand0, crec0];
   }
 }
 
@@ -5631,7 +5597,7 @@ function xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, idx, nex
     const [eRes, nhpRem] = xavA64CheckReservedWrites(ins, st, wmask, strictP, fnName, idx);
     const ePol = (
       al_equal(eRes, "")
-        ? xavA64CheckInstPolicy(ins, st, fnEntries, localLbls, strictP, fnName, idx)
+        ? xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx)
         : eRes
     );
     if ((!(al_equal(ePol, "")))) {
@@ -6105,7 +6071,9 @@ function xavA64CatchPopAtP(imap, s, i) {
 /**
  * Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
  * unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
- * never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+ * never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
+ * record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
+ * are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
  * stack, a dead frame or an sp above the record's.
  */
 // local
@@ -6128,7 +6096,7 @@ function xavA64UnwindEdges(st, h, fnName, idx) {
       return [true, [
         cons(
           head(e),
-          xavA64MkSt(hsp, true, true, hfp, 32767n, xavA64InvalCsSlots(mapKeys(al_at(st, 5n)), al_at(st, 5n), -1099511627776n, hsp, -1n, -1n), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), 0n, 0n, 0n, 0n, 0n, 0n, 255n, ((al_len(al_at(st, 23n)) === 0n) ? al_at(st, 23n) : xavA64DelBelow(al_at(st, 23n), hsp)), al_at(st, 24n), (al_at(st, 25n) & 66584576n), cons(sym("h"), tail(tail(h))), 0n, (al_at(st, 28n) & 65280n), 0n, 0n)
+          xavA64MkSt(hsp, true, true, hfp, 32767n, xavA64InvalCsSlots(mapKeys(al_at(st, 5n)), al_at(st, 5n), -1099511627776n, hsp, -1n, -1n), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), (66584576n | (512n | (xavA64AllPtrMask(st) & 268435200n))), 0n, 0n, 0n, 0n, 0n, 255n, ((al_len(al_at(st, 23n)) === 0n) ? al_at(st, 23n) : xavA64DelBelow(al_at(st, 23n), hsp)), al_at(st, 24n), ((al_at(st, 25n) & 66584576n) | 65536n), cons(sym("h"), tail(tail(h))), 0n, (al_at(st, 28n) & 65280n), 0n, 0n)
         )
       ], ""];
     }
