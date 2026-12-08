@@ -658,11 +658,12 @@
 
 ;; Scratch root under dir for the artifact audit: build/ points at this tree's binaries, lib/ holds the modules
 ;; the core closure needs plus a fake os_hal_spinor that os_hal_uart imports, exporting flash-erase (mode 1), a
-;; read-only flash-read (mode 0) or an !exec flash-read that builds natively but not for wasm32-web (mode 2), and
-;; manifest.aln a single native and wasm32-web profile with the T0 symbol rules.
+;; read-only flash-read (mode 0), an !exec flash-read that builds natively but not for wasm32-web (mode 2), or a
+;; manifest requiring a missing symbol from a sys module (mode 3).
 (def- scratch-root ((root str) (dir str) (mode i64)) -> bool (!fs !fs-ro !exec)
   (let* ((lib (sh/path-join dir "lib")) (fn (if (fx= mode 1) "flash-erase" "flash-read"))
-         (body (if (fx= mode 2) "-> i64 !exec (at (sys-exec (list \"true\") \"\") 0)" "-> i64 (fx+ x 1)")))
+         (body (if (fx= mode 2) "-> i64 !exec (at (sys-exec (list \"true\") \"\") 0)" "-> i64 (fx+ x 1)"))
+         (req (if (fx= mode 3) "\"+os_hal_types/no-such-symbol\" " "\"+os_hal_types/bus-op-valid-p\" ")))
     (and (sh/mkdir-p lib) (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build") (sh/path-join dir "build")) "") 0) 0)
          (copy-mods root lib (list "result" "str" "os_sys" "os_dev_access" "os_hal_types" "os_hal_core"))
          (put-file (sh/path-join lib "os_hal_spinor.aln")
@@ -673,7 +674,7 @@
          (put-file (sh/path-join dir "manifest.aln")
                    (cat "(def- hal-profiles () -> (list any)\n  '((\"T0S\" \"base\" \"\" \"scratch\" (\"os_dev_access\" \"os_hal_core\" \"os_hal_uart\" \"os_hal_spinor\")\n"
                         "     (\"result\" \"str\" \"os_sys\" \"os_hal_types\") (\"crypto*\") ()\n"
-                        "     (\"+os_hal_core/hal-drive\" \"-*flash-erase*\" \"-os_hal_spinor/*erase*\") (\"native\" \"wasm32-web\"))))\n")))))
+                        "     (\"+os_hal_core/hal-drive\" " req "\"-*flash-erase*\" \"-os_hal_spinor/*erase*\") (\"native\" \"wasm32-web\"))))\n")))))
 
 ;; Copy modules ms from root's lib into lib.
 (def- copy-mods ((root str) (lib str) (ms (list any))) -> bool (!fs !fs-ro !exec)
@@ -694,18 +695,21 @@
 ;; wasm32-web artifacts, a profile that builds natively but not for wasm32-web fails while the empty wasm probe
 ;; builds, and the same tree with a read-only module passes.
 (def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let ((d1 (sh/mktemp-dir "alien-hal-sym")) (d2 (sh/mktemp-dir "alien-hal-sym")) (d3 (sh/mktemp-dir "alien-hal-sym")))
-    (if (or (null d1) (null d2) (null d3)) (list (ck "scratch dirs" nil))
-      (let* ((ok (and (scratch-root root d1 1) (scratch-root root d2 0) (scratch-root root d3 2)))
-             (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3))
+  (let ((d1 (sh/mktemp-dir "alien-hal-sym")) (d2 (sh/mktemp-dir "alien-hal-sym"))
+        (d3 (sh/mktemp-dir "alien-hal-sym")) (d4 (sh/mktemp-dir "alien-hal-sym")))
+    (if (or (null d1) (null d2) (null d3) (null d4)) (list (ck "scratch dirs" nil))
+      (let* ((ok (and (scratch-root root d1 1) (scratch-root root d2 0) (scratch-root root d3 2) (scratch-root root d4 3)))
+             (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3)) (ms (scratch-build root d4))
              (wasm-ok (s/contains (at good 1) "[SYMS] T0S wasm32-web probe")))
-        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3)
+        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4)
         (if (not wasm-ok) (print "[SKIP] symbol audit fixture wasm32-web legs: toolchain cannot build wasm32-web"))
         (list (ck "scratch roots" ok)
               (ck "erase inside an allowed module fails" (and (not (fx= (at bad 0) 0)) (s/contains (at bad 1) "native probe linked symbols: forbidden os_hal_spinor/flash-erase")))
               (ck "wasm artifact audited too" (or (not wasm-ok) (s/contains (at bad 1) "wasm32-web probe linked symbols: forbidden os_hal_spinor/flash-erase")))
               (ck "read-only module passes" (and (fx= (at good 0) 0) (s/contains (at good 1) "violations: 0")))
-              (ck "wasm profile build failure fails" (or (not wasm-ok) (and (not (fx= (at wx 0) 0)) (s/contains (at wx 1) "[FAIL] T0S wasm32-web probe build")))))))))
+              (ck "wasm profile build failure fails" (or (not wasm-ok) (and (not (fx= (at wx 0) 0)) (s/contains (at wx 1) "[FAIL] T0S wasm32-web probe build"))))
+              (ck "missing +sys/symbol fails native" (and (not (fx= (at ms 0) 0)) (s/contains (at ms 1) "native probe linked symbols: missing os_hal_types/no-such-symbol")))
+              (ck "missing +sys/symbol fails wasm" (or (not wasm-ok) (s/contains (at ms 1) "wasm32-web probe linked symbols: missing os_hal_types/no-such-symbol"))))))))
 
 ;; True iff path p is crypto-owned (Hard Boundaries: CRYPTO_HITS = 0).
 (def- crypto-owned-p ((p str)) -> bool
