@@ -317,6 +317,31 @@
                                t))))
     (and b-ok r-ok)))
 
+;; Builds a mock CUDA .so wrapping ext/ml/mock_libcuda.c with cuStreamWaitEvent logging and runs --aba-mock.
+(def- run-aba-mock! ((cc str) (h-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((shim-src (sh/path-join tmp "mock_aba_cuda.c"))
+         (mock-so (sh/path-join tmp "mock_aba_cuda.so"))
+         (log-file (sh/path-join tmp "mock_aba_cuda.log"))
+         (code (cat "#include \"ext/ml/mock_libcuda.c\"\n"
+                    "CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {\n"
+                    "    (void)hStream; (void)Flags;\n"
+                    "    mock_log_call(\"cuStreamWaitEvent\");\n"
+                    "    return hEvent ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;\n"
+                    "}\n"))
+         (_w (write-file shim-src code))
+         (b-ok (run-step! "build mock_aba_cuda.so"
+                          (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-I." shim-src "-o" mock-so "-lm")
+                          nil "" nil))
+         (r-ok (and b-ok
+                    (run-step! "CUstream ABA cuStreamWaitEvent/cuEventSynchronize mock regression"
+                               (list h-bin "--aba-mock" log-file)
+                               (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
+                                     (cons "ALIEN_ML_ALLOW_MOCK" "1")
+                                     (cons "ALIEN_ML_CUDA_LIB" mock-so)
+                                     (cons "ALIEN_ML_MOCK_CUDA_LOG" log-file))
+                               "" t))))
+    (and b-ok r-ok)))
+
 ;; Main test orchestrator for M11 in-process zero-IPC GPU FFI certification.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m11-inproc-gpu-ffi"))
@@ -332,6 +357,7 @@
          (h-bin (nth 2 (cdr rel)))
          (env-ld (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))))
          (ok-hcpu (run-step! "release 16 hostile probes (CPU)" (list h-bin "--hostile" "--cpu") env-ld "" t))
+         (ok-aba (run-aba-mock! cc h-bin lib-dir tmp))
          (ok-san (run-sanitizers! san-cc tmp has-gpu))
          (ok-gpu (if (not has-gpu)
                    (progn (print "[SKIP] live GPU parity & bench: no GPU visible") t)
@@ -342,6 +368,6 @@
                                    (list h-bin "--bench" rt-bin) env-ld "" t))))
          (ok-aln (run-alien-driver! rt-bin lib-dir tmp (if has-gpu "cuda" "cpu"))))
     (sh/exec-cmd (list "rm" "-rf" tmp) "")
-    (check! "one or more M11 in-process GPU FFI gates failed" (and ok-hcpu ok-san ok-gpu ok-aln))
+    (check! "one or more M11 in-process GPU FFI gates failed" (and ok-hcpu ok-aba ok-san ok-gpu ok-aln))
     (print "M11_INPROC_GPU_FFI_ALL_TESTS_PASSED")
     0))
