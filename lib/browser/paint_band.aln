@@ -337,7 +337,7 @@
                         has-bdr nil 0 bg-sp fill-sp bdr-sp))
                (caps (build-caps-loop 0 ncap rad cx0 cx1 spans has-bdr bg-sp fill-sp bdr-sp body1 -1 "" nil))
                (contig? (and (fx= cx0 0) (fx= cx1 w)))
-               (body4 (if contig? (cat (cat body1 body1) (cat body1 body1)) "")))
+               (body4 (if contig? (let ((b2 (cat body1 body1))) (cat b2 b2)) "")))
           (make-bandtemplate cx0 cx1 w rad bg fill has-bdr bdr spans caps body1 body4)))))
 
   ;; Blit cap scanlines in vertical range [y..y-end), verifying exact scanline byte length.

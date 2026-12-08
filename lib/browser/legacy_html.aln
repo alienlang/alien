@@ -56,6 +56,31 @@
   (def- trim-r ((s str) (i i64)) -> i64 (if (and (> i 0) (hws? (byte s (- i 1)))) (trim-r s (- i 1)) i))
   (def- trim-ascii ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (>= a b) "" (sub s a b))))
 
+  ;; Return s unchanged if it has no ASCII uppercase bytes, else its ASCII-lowercased copy (avoids 30k+ copies).
+  (def- ascii-lo-fast-go ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) t)
+      (t (ascii-lo-fast-go s (fx+ i 1) n))))
+
+  (def- fast-downcase ((s str)) -> str
+    (if (ascii-lo-fast-go s 0 (len s)) (bytes-ascii-downcase s) s))
+
+  ;; True when attribute name k (already lowercase) carries an external URL for security mediation.
+  (def- url-attr? ((k str)) -> bool
+    (if (fx= (len k) 0)
+      nil
+      (let ((b0 (byte k 0)))
+        (cond
+          ((fx= b0 115) (or (equal k "src") (equal k "srcset")))
+          ((fx= b0 104) (equal k "href"))
+          ((fx= b0 97) (equal k "action"))
+          ((fx= b0 102) (equal k "formaction"))
+          ((fx= b0 120) (equal k "xlink:href"))
+          ((fx= b0 112) (equal k "poster"))
+          ((fx= b0 100) (equal k "data"))
+          (t nil)))))
+
   ;; Filter HTML attributes: strip on* inline handlers and <a ping>, record blocked sinks & external URLs (M10 fix).
   (def- filter-attrs-loop ((pairs (list (pair str str))) (tname str) (acc (map str str))
                            (blocked (list str)) (ext-urls (list str)))
@@ -63,21 +88,28 @@
     (if (null pairs)
       (vec acc blocked ext-urls)
       (let* ((kv (car pairs))
-             (k (bytes-ascii-downcase (car kv)))
+             (k (fast-downcase (car kv)))
              (v (cdr kv)))
         (cond
           ;; Strip inline on* event handler attributes (mediated security boundary).
-          ((and (>= (len k) 2) (= (byte k 0) 111) (= (byte k 1) 110))
+          ((and (fx>= (len k) 2) (fx= (byte k 0) 111) (fx= (byte k 1) 110))
            (filter-attrs-loop (cdr pairs) tname acc (cons (cat "blocked:attr:" k) blocked) ext-urls))
           ;; §7.3 mediation: strip <a ping>
           ((and (equal tname "a") (equal k "ping"))
            (filter-attrs-loop (cdr pairs) tname acc (cons "blocked:<a ping>" blocked) ext-urls))
           (t
-           (let ((eu1 (if (or (equal k "src") (equal k "href") (equal k "action") (equal k "formaction")
-                              (equal k "xlink:href") (equal k "srcset") (equal k "poster") (equal k "data"))
-                        (cons v ext-urls)
-                        ext-urls)))
+           (let ((eu1 (if (url-attr? k) (cons v ext-urls) ext-urls)))
              (filter-attrs-loop (cdr pairs) tname (put acc k v) blocked eu1)))))))
+
+  ;; True when a <script type="..."> attribute denotes executable JavaScript (empty/absent or standard JS MIME).
+  (def- script-is-js-type? ((ty0 str)) -> bool
+    (let ((ty (bytes-ascii-downcase (trim-ascii ty0))))
+      (or (= (len ty) 0) (equal ty "text/javascript") (equal ty "application/javascript")
+          (equal ty "module") (equal ty "text/ecmascript") (equal ty "application/ecmascript"))))
+
+  ;; Non-visual container tags whose subtrees are skipped in forgiving mode to avoid walking huge SVG/template trees.
+  (def- forgiving-skip-subtree? ((tname str)) -> bool
+    (or (equal tname "svg") (equal tname "noscript") (equal tname "template") (equal tname "iframe")))
 
   ;; Walk children of an html5 node with depth and node-count caps: strict mode (forg nil) fails closed, forgiving
   ;; mode (forg t) truncates cleanly by dropping the subtree past max_depth and every node past max_nodes.
@@ -103,7 +135,7 @@
                     (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc)
                     (walkacc-blocked acc) (walkacc-ext-urls acc) (walkacc-title acc))))))
            ((eq kind 'element)
-            (let* ((tname (bytes-ascii-downcase (h5/html-tag-name doc nid)))
+            (let* ((tname (fast-downcase (h5/html-tag-name doc nid)))
                    (af (filter-attrs-loop (h5/html-attrs doc nid) tname (map)
                          (walkacc-blocked acc) (walkacc-ext-urls acc)))
                    (attrs (at af 0))
@@ -123,10 +155,20 @@
                      (make-walkacc (walkacc-nodes acc) (+ (walkacc-cnt acc) 1)
                        (cons body (walkacc-styles acc)) (walkacc-scripts acc) b2 eu1 (walkacc-title acc)))))
                 ((equal tname "script")
-                 (let ((body (h5/html-text-content doc nid)))
+                 (let* ((skip-js (and forg
+                                      (or (> (len (trim-ascii (get-or attrs "src" ""))) 0)
+                                          (not (script-is-js-type? (get-or attrs "type" ""))))))
+                        (body (if skip-js "" (h5/html-text-content doc nid)))
+                        (sc1 (if (and forg (or skip-js (= (len (trim-ascii body)) 0)))
+                               (walkacc-scripts acc)
+                               (cons body (walkacc-scripts acc)))))
                    (walk-h5-children doc (cdr kids) depth lims forg
                      (make-walkacc (walkacc-nodes acc) (+ (walkacc-cnt acc) 1)
-                       (walkacc-styles acc) (cons body (walkacc-scripts acc)) b2 eu1 (walkacc-title acc)))))
+                       (walkacc-styles acc) sc1 b2 eu1 (walkacc-title acc)))))
+                ((and forg (forgiving-skip-subtree? tname))
+                 (walk-h5-children doc (cdr kids) depth lims forg
+                   (make-walkacc (cons (make-legacynode tname attrs "" nil nid) (walkacc-nodes acc))
+                     (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
                 ((equal tname "title")
                  (let* ((t0 (h5/html-text-content doc nid))
                         (t1 (if (= (len (walkacc-title acc)) 0) t0 (walkacc-title acc))))
@@ -225,39 +267,49 @@
       ((or (hws? (byte s i)) (= (byte s i) 38) (= (byte s i) 60)) -1)
       (t (ref-end s (+ i 1) n (+ k 1)))))
 
-  ;; Character-reference decoding loop of `legacy-decode-entities`.
+  ;; Character-reference decoding loop of `legacy-decode-entities` (bulk-copies literal spans between `&` bytes).
   (def- decode-ents-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (>= i n)
+    (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (if (not (= b 38))
-          (decode-ents-go s (+ i 1) n (strbuf-push-byte! sb b))
-          (let* ((e (ref-end s (+ i 1) n 0))
-                 (cp (if (< e 0) -1 (ref-cp s (+ i 1) e))))
-            (if (< cp 0)
-              (decode-ents-go s (+ i 1) n (strbuf-push-byte! sb b))
-              (decode-ents-go s (+ e 1) n (push-cp sb cp))))))))
+      (let ((amp (find-char s i n 38)))
+        (if (fx< amp 0)
+          (strbuf-to-str (strbuf-push-slice! sb s i n))
+          (let* (((sb1 !strbuf) (if (fx> amp i) (strbuf-push-slice! sb s i amp) sb))
+                 (e (ref-end s (fx+ amp 1) n 0))
+                 (cp (if (fx< e 0) -1 (ref-cp s (fx+ amp 1) e))))
+            (if (fx< cp 0)
+              (decode-ents-go s (fx+ amp 1) n (strbuf-push-byte! sb1 38))
+              (decode-ents-go s (fx+ e 1) n (push-cp sb1 cp))))))))
 
   ;; Decode common named (`&amp;`, `&nbsp;`, `&mdash;`, `&rarr;`, ...) and numeric (`&#39;`, `&#x41;`) HTML
   ;; character references in raw text; unknown or malformed references are kept verbatim (never fails).
   (def legacy-decode-entities ((s str)) -> str
-    (if (< (find-char s 0 (len s) 38) 0) s (decode-ents-go s 0 (len s) (strbuf-new (len s)))))
+    (if (fx< (find-char s 0 (len s) 38) 0) s (decode-ents-go s 0 (len s) (strbuf-new (len s)))))
 
-  ;; Crude bounded markup stripper for the forgiving fallback: drops `<...>` tags and the bodies of
-  ;; script/style blocks so a document the html5 parser rejects still yields readable text.
+  ;; Crude bounded markup stripper for the forgiving fallback: bulk-copies plain text between `<...>` tags and
+  ;; fast-skips comments plus script/style/svg/noscript/template/iframe bodies.
   (def- strip-tags-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (cond
-      ((>= i n) (strbuf-to-str sb))
-      ((= (byte s i) 60)
-       (let* ((gt (find-char s i n 62))
-              (e (if (< gt 0) n (+ gt 1)))
-              (tg (bytes-ascii-downcase (sub s i (if (< (+ i 7) n) (+ i 7) n))))
-              (skip-to (cond
-                         ((equal tg "<script") (find-sub-ci s "</script" e n))
-                         ((and (>= (len tg) 6) (equal (sub tg 0 6) "<style")) (find-sub-ci s "</style" e n))
-                         (t e))))
-         (strip-tags-go s (if (< skip-to 0) n skip-to) n (strbuf-push-byte! sb 32))))
-      (t (strip-tags-go s (+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((lt (find-char s i n 60)))
+        (if (fx< lt 0)
+          (strbuf-to-str (strbuf-push-slice! sb s i n))
+          (let* (((sb1 !strbuf) (if (fx> lt i) (strbuf-push-slice! sb s i lt) sb)))
+            (if (and (fx<= (fx+ lt 4) n) (equal (sub s lt (fx+ lt 4)) "<!--"))
+              (let ((ce (string-find s "-->" (fx+ lt 4))))
+                (strip-tags-go s (if (fx< ce 0) n (fx+ ce 3)) n sb1))
+              (let* ((gt (find-char s lt n 62))
+                     (e (if (fx< gt 0) n (fx+ gt 1)))
+                     (tg (bytes-ascii-downcase (sub s lt (imin (fx+ lt 10) n))))
+                     (skip-to (cond
+                                ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<script")) (find-sub-ci s "</script" e n))
+                                ((and (fx>= (len tg) 6) (equal (sub tg 0 6) "<style")) (find-sub-ci s "</style" e n))
+                                ((and (fx>= (len tg) 4) (equal (sub tg 0 4) "<svg")) (find-sub-ci s "</svg" e n))
+                                ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<noscript")) (find-sub-ci s "</noscript" e n))
+                                ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<template")) (find-sub-ci s "</template" e n))
+                                ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<iframe")) (find-sub-ci s "</iframe" e n))
+                                (t e))))
+                (strip-tags-go s (if (fx< skip-to 0) n skip-to) n (strbuf-push-byte! sb1 32)))))))))
 
   ;; First index >= i of the lowercase ASCII needle nd in s (ASCII case-insensitive), or -1.
   (def- find-sub-ci ((s str) (nd str) (i i64) (n i64)) -> i64
@@ -599,8 +651,16 @@
                        (res/Err "ERR_FORM_LIMIT: GET form URL exceeds 8192 bytes")
                        (res/Ok (make-legacyformrequest "GET" full-u "" ""))))))))))))))
 
+  ;; Linear-time string join using a growable string buffer (eliminates O(N^2) recursive cat).
+  (def- join-strs-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-strs-go (cdr xs) sep nil s2))))
+
   (def- join-strs ((xs (list str)) (sep str)) -> str
     (cond
       ((null xs) "")
       ((null (cdr xs)) (car xs))
-      (t (cat (car xs) sep (join-strs (cdr xs) sep))))))
+      (t (join-strs-go xs sep t (strbuf-new 256))))))

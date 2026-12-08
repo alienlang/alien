@@ -232,38 +232,35 @@
   (def build-display-list-with-bitmaps ((root lay/LayoutBox) (owned-bm (map i64 bool))) -> (list DisplayCmd)
     (reverse (emit-box-cmds root owned-bm nil)))
 
-  ;; Compute exact vertical ink bounds `(cons min-y max-y)` of a LayoutBox subtree including stroke overhang,
-  ;; wrapped text lines, AND all unclipped descendants (stops at overflow-clipped / NK-SCROLL containers!).
-  (def- box-own-ink-y ((bx lay/LayoutBox)) -> (pair i64 i64)
+  ;; Visibility flags of a LayoutBox subtree's vertical ink hull against rows `[vy0, vy1)`, counting stroke overhang,
+  ;; wrapped text lines and all unclipped descendants (stops at overflow-clipped / NK-SCROLL containers).
+  ;; Bit 0: some ink starts above vy1; bit 1: some ink ends below vy0. The hull meets the rows iff both bits are set,
+  ;; so the walk stops as soon as the mask reaches 3 and allocates nothing.
+  (def- box-ink-flags ((bx lay/LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
     (let* ((r (lay/layoutbox-rect bx))
            (st (lay/layoutbox-style bx))
            (bw (ast/computedstyle-border-w-q4 st))
-           (y0 (q4c (fx- (lay/rectq4-y r) bw)))
-           (y1-box (q4-end (lay/rectq4-y r) (fx+ (lay/rectq4-h r) bw)))
-           (lines (lay/layoutbox-lines bx)))
-      (if (null lines)
-        (cons y0 y1-box)
-        (let* ((fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
-               (lh (fx+ fs (fx/ fs 3)))
-               (y1-txt (q4-end (lay/rectq4-y r) (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
-          (cons y0 (if (fx> y1-txt y1-box) y1-txt y1-box))))))
+           (ry (lay/rectq4-y r))
+           (y0 (q4c (fx- ry bw)))
+           (y1-box (q4-end ry (fx+ (lay/rectq4-h r) bw)))
+           (lines (lay/layoutbox-lines bx))
+           (y1 (if (null lines)
+                 y1-box
+                 (let* ((fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
+                        (lh (fx+ fs (fx/ fs 3)))
+                        (y1-txt (q4-end ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
+                   (if (fx> y1-txt y1-box) y1-txt y1-box))))
+           (acc1 (fxor (fxor acc (if (fx< y0 vy1) 1 0)) (if (fx> y1 vy0) 2 0)))
+           (k (lay/layoutbox-kind bx)))
+      (if (or (fx= acc1 3) (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
+        acc1
+        (children-ink-flags (lay/layoutbox-children bx) vy0 vy1 acc1))))
 
-  (def- subtree-ink-y ((bx lay/LayoutBox)) -> (pair i64 i64)
-    (let* ((own (box-own-ink-y bx))
-           (st (lay/layoutbox-style bx))
-           (k (lay/layoutbox-kind bx))
-           (clip? (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))))
-      (if clip?
-        own
-        (children-ink-y (lay/layoutbox-children bx) (car own) (cdr own)))))
-
-  (def- children-ink-y ((cs (list lay/LayoutBox)) (lo i64) (hi i64)) -> (pair i64 i64)
-    (if (null cs)
-      (cons lo hi)
-      (let* ((ci (subtree-ink-y (car cs)))
-             (lo1 (if (fx< (car ci) lo) (car ci) lo))
-             (hi1 (if (fx> (cdr ci) hi) (cdr ci) hi)))
-        (children-ink-y (cdr cs) lo1 hi1))))
+  ;; Fold box-ink-flags over a child list, stopping early once both visibility bits are set.
+  (def- children-ink-flags ((cs (list lay/LayoutBox)) (vy0 i64) (vy1 i64) (acc i64)) -> i64
+    (if (or (null cs) (fx= acc 3))
+      acc
+      (children-ink-flags (cdr cs) vy0 vy1 (box-ink-flags (car cs) vy0 vy1 acc))))
 
   ;; Emit one box + its visible children recursively (100% pixel & hit-test identical to emit-box-cmds inside [vy0, vy1)).
   (def- emit-box-cmds-visible ((bx lay/LayoutBox) (owned-bm (map i64 bool))
@@ -306,8 +303,7 @@
     (if (null cs)
       acc
       (let* ((cb (car cs))
-             (ink (subtree-ink-y cb))
-             (offscreen (or (fx>= (car ink) vy1) (fx<= (cdr ink) vy0))))
+             (offscreen (not (fx= (box-ink-flags cb vy0 vy1 0) 3))))
         (emit-children-visible (cdr cs) owned-bm vy0 vy1
           (if offscreen acc (emit-box-cmds-visible cb owned-bm vy0 vy1 acc))))))
 
@@ -690,11 +686,85 @@
                  rgba fill p64 0 0 0 0 0))))
           (t (warm-band-text-pr (cdr ts) fill pr))))))
 
+  ;; Cached pre-rasterized sc=2 text run: 5 glyph scanlines of `(8 * len - 2)` px for (txt, fg, bg).
+  (struct RunEnt (txt str) (fg i64) (bg i64) (rows (vec str)))
+
+  ;; Find a cached text run matching exact text and colors, or nil.
+  (def- run-find ((rs (list RunEnt)) (txt str) (fg i64) (bg i64)) -> (? RunEnt)
+    (cond
+      ((null rs) nil)
+      ((let ((e (car rs)))
+         (and (fx= (runent-fg e) fg) (fx= (runent-bg e) bg)
+              (fx= (len (runent-txt e)) (len txt)) (equal (runent-txt e) txt)))
+       (car rs))
+      (t (run-find (cdr rs) txt fg bg))))
+
+  ;; Prefill the even scanlines 0, 2, 4, 6, 8 of a 10-row run scratch buffer with the solid bg span.
+  (def- fill-even-rows! ((v !u8-vec) (bgs str) (rb i64) (r i64)) -> !u8-vec
+    (if (fx>= r 10) v (fill-even-rows! (u8-vec-copy-str v (fx* r rb) bgs) bgs rb (fx+ r 2))))
+
+  ;; Rasterize txt once with the exact PAT64 sc=2 blitter onto a bg-filled scratch strip and keep its 5 glyph rows.
+  (def- build-run-ent ((txt str) (fg i64) (bg i64) (pat64 (vec str))) -> RunEnt
+    (let* ((n (len txt))
+           (rw (fx- (fxshl n 3) 2))
+           (rb (fxshl rw 2))
+           ((v0 !u8-vec) (u8-vec-make (fx* rb 10) 0))
+           ((v1 !u8-vec) (fill-even-rows! v0 (pb/make-solid-span rw bg) rb 0))
+           ((v u8-vec) (ga/draw-text-pat64-sc2-range! v1 rw (i64-vec-make 0 0) pat64 txt 0 n 0 0)))
+      (make-runent txt fg bg (vec (bytes-from-tvec v 0 rb) (bytes-from-tvec v (fx* rb 2) rb) (bytes-from-tvec v (fx* rb 4) rb)
+                                  (bytes-from-tvec v (fx* rb 6) rb) (bytes-from-tvec v (fx* rb 8) rb)))))
+
+  ;; True when band text bt lies fully inside its card interior and the clip as an sc=2 PAT64 run.
+  (def- run-eligible? ((bt BandText) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> bool
+    (let* ((xp (fxshr (q4c (bandtext-x bt)) 4))
+           (y0 (fx- (fxshr (q4c (bandtext-y bt)) 4) 10))
+           (fsp (fxshr (fx+ (q4c (bandtext-fs bt)) 15) 4))
+           (x1 (fx+ xp (fx- (fxshl (len (bandtext-txt bt)) 3) 2))))
+      (and (fx>= fsp 12) (fx<= fsp 17)
+           (fx>= xp cx0) (fx>= xp (bandtext-bx0 bt)) (fx<= x1 cx1) (fx<= x1 (bandtext-bx1 bt))
+           (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))))
+
+  ;; True when a later eligible band text repeats txt with the same color (worth caching as a run).
+  (def- has-dup-text-n? ((ts (list BandText)) (txt str) (rgba i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (rem i64))
+    -> bool
+    (cond
+      ((or (null ts) (fx<= rem 0)) nil)
+      ((let ((bt (car ts)))
+         (and (fx= (bandtext-rgba bt) rgba) (fx= (len (bandtext-txt bt)) (len txt))
+              (equal (bandtext-txt bt) txt) (run-eligible? bt cx0 cy0 cx1 cy1)))
+       t)
+      (t (has-dup-text-n? (cdr ts) txt rgba cx0 cy0 cx1 cy1 (fx- rem 1)))))
+
+  (def- has-dup-text? ((ts (list BandText)) (txt str) (rgba i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> bool
+    (has-dup-text-n? ts txt rgba cx0 cy0 cx1 cy1 64))
+
+  ;; Extend the per-paint run cache with texts that repeat inside this band (bounded to 8 entries; skipped for
+  ;; clips narrower than 512 px such as 256 px dirty tiles, where a band rarely holds two copies of a text).
+  (def- band-runs ((ts (list BandText)) (fill i64) (p8fg i64) (p8bg i64) (pat64 (vec str))
+                   (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (cache (list RunEnt))) -> (list RunEnt)
+    (if (or (null ts) (fx< (fx- cx1 cx0) 512) (not (fx= (len pat64) 72)) (not (fx= fill p8bg))
+            (not (fx= (fxand p8fg 255) 255)))
+      cache
+      (let* ((bt (car ts)) (txt (bandtext-txt bt)) (rgba (bandtext-rgba bt)))
+        (if (and (fx= rgba p8fg) (fx>= (len txt) 8) (run-eligible? bt cx0 cy0 cx1 cy1)
+                 (null (run-find cache txt rgba fill)) (fx< (len cache) 8)
+                 (has-dup-text? (cdr ts) txt rgba cx0 cy0 cx1 cy1))
+          (band-runs (cdr ts) fill p8fg p8bg pat64 cx0 cy0 cx1 cy1 (cons (build-run-ent txt rgba fill pat64) cache))
+          (band-runs (cdr ts) fill p8fg p8bg pat64 cx0 cy0 cx1 cy1 cache)))))
+
+  ;; Blit the 5 cached glyph rows of a text run, each duplicated onto 2 framebuffer rows (sc=2).
+  (def- draw-run-rows! ((buf !u8-vec) (base i64) (stride i64) (rows (vec str)) (r i64)) -> !u8-vec
+    (if (or (fx>= r 5) (fx>= r (len rows)))
+      buf
+      (let ((s (at rows r)))
+        (draw-run-rows! (u8-vec-copy-str (u8-vec-copy-str buf base s) (fx+ base stride) s)
+          (fx+ base (fxshl stride 1)) stride rows (fx+ r 1)))))
+
   ;; Blit all collected band interior text runs onto the L2-hot band (strict clip + per-card monotonic by0 guard).
   (def- draw-band-texts! ((ts (list BandText)) (buf !u8-vec) (w i64) (h i64)
                           (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (lut i64-vec) (fill i64)
                           (p8fg i64) (p8bg i64) (pat64 (vec str)) (tk i64) (tsp1 str) (tsp2 str) (tsp3 str)
-                          (last-bx0 i64) (card-by0 i64)) -> !u8-vec
+                          (last-bx0 i64) (card-by0 i64) (runs (list RunEnt))) -> !u8-vec
     (if (null ts)
       buf
       (let* ((bt (car ts))
@@ -713,10 +783,19 @@
              (cby1 (bandtext-by1 bt))
              (rgba (bandtext-rgba bt))
              (sc2-cached? (and (fx= tk (fxor (fxshl rgba 4) 2))
-                               (fx= (len tsp1) 8) (fx= (len tsp2) 16) (fx= (len tsp3) 24))))
+                               (fx= (len tsp1) 8) (fx= (len tsp2) 16) (fx= (len tsp3) 24)))
+             (rrows (if (or (null runs) (fx< tlen 8) (not (fx= s1 2)) (not (fx= rgba p8fg)) (not (fx= fill p8bg)))
+                      (vec)
+                      (let ((re (run-find runs txt rgba fill))) (if (null re) (vec) (runent-rows re))))))
         (cond
           ((or (fx= tlen 0) (fx>= xp cx1) (fx<= (fx+ xp tw) cx0) (fx>= y0 cy1) (fx<= yp cy0))
-           (draw-band-texts! (cdr ts) buf w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 cby0))
+           (draw-band-texts! (cdr ts) buf w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 cby0 runs))
+          ((and (fx= (len rrows) 5) (fx= (len pat64) 72) (fx>= bx0 last-bx0)
+                (fx>= y0 cby0) (fx<= (fx+ y0 10) cby1) (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1)
+                (fx>= xp bx0) (fx>= xp cx0) (fx<= (fx- (fx+ xp tw) 2) bx1) (fx<= (fx- (fx+ xp tw) 2) cx1))
+           (let* (((b1 !u8-vec) (draw-run-rows! buf (fxshl (fx+ (fx* y0 w) xp) 2) (fxshl w 2) rrows 0))
+                  (nby0 (let ((v (fx+ y0 10))) (if (fx> v cby0) v cby0))))
+             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
           ((and (fx= s1 2) (fx= rgba p8fg) (fx= fill p8bg) (fx= (len pat64) 72)
                 (fx>= y0 cby0) (fx<= (fx+ y0 10) cby1)
                 (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))
@@ -743,7 +822,7 @@
                                       (at sps 0) (at sps 1) (at sps 2)))
                                   b1))
                   (nby0 (let ((v (fx+ y0 10))) (if (fx> v cby0) v cby0))))
-             (draw-band-texts! (cdr ts) b2 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0)))
+             (draw-band-texts! (cdr ts) b2 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
           (t
            (let* ((sc-b (fxshl s1 2))
                   (use-cached? (and (fx= (fxand rgba 255) 255)
@@ -763,11 +842,29 @@
                   ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h (r/clip-rect cx0 cy0 cx1 cy1) lut txt xp y0 s1 rgba
                                   s1a s2a s3a))
                   (nby0 (let ((v (fx+ y0 (fx* s1 5)))) (if (fx> v cby0) v cby0))))
-             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0)))))))
+             (draw-band-texts! (cdr ts) b1 w h cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64 tk tsp1 tsp2 tsp3 bx0 nby0 runs)))))))
 
   ;; Lazy RasterLimits builder (allocated only if a fallback path requires ttf/raster).
   (def- make-rlim ((w i64) (h i64) (max-px i64)) -> r/RasterLimits
     (r/raster-limits w h max-px 65536 262144))
+
+  ;; True when a Q4 rect lies fully above or below the band clip rows `[cy0..cy1)` (banded-loop skip test).
+  (def- rect-off-rows? ((rc lay/RectQ4) (cy0 i64) (cy1 i64)) -> bool
+    (let* ((ry (lay/rectq4-y rc))
+           (y0 (fxshr (q4c ry) 4)))
+      (or (fx>= y0 cy1) (fx<= (fxshr (q4-end ry (lay/rectq4-h rc)) 4) cy0))))
+
+  ;; Tight skip over consecutive commands the banded loop would ignore as off-rows (same tests, no 21-arg recursion).
+  (def- skip-offscreen-cmds ((cmds (list DisplayCmd)) (cy0 i64) (cy1 i64)) -> (list DisplayCmd)
+    (if (null cmds)
+      cmds
+      (match (car cmds)
+        ((DFillRoundedRect rc _ _) (if (rect-off-rows? rc cy0 cy1) (skip-offscreen-cmds (cdr cmds) cy0 cy1) cmds))
+        ((DStrokeRect rc _ _) (if (rect-off-rows? rc cy0 cy1) (skip-offscreen-cmds (cdr cmds) cy0 cy1) cmds))
+        ((DDrawText _ y _ _ _)
+         (let ((yp (fxshr (q4c y) 4)))
+           (if (or (fx<= yp cy0) (fx>= (fx- yp 30) cy1)) (skip-offscreen-cmds (cdr cmds) cy0 cy1) cmds)))
+        (_ cmds))))
 
   ;; Zero-overdraw horizontal scanline-band fast path for full-viewport opaque-bg frames & dirty tiles.
   (def- paint-banded-loop! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
@@ -775,15 +872,15 @@
                             (bg i64) (bg4 str) (bg1 str)
                             (cleared-y i64) (bg-by0 i64) (tpl (? pb/BandTemplate))
                             (lut i64-vec) (bitmaps (map i64 BitmapAsset))
-                            (bp8fg i64) (bp8 (vec str)) (pr fx/PaintReg)) -> !u8-vec
+                            (bp8fg i64) (bp8 (vec str)) (pr fx/PaintReg) (runs (list RunEnt))) -> !u8-vec
     (if (null cmds)
       (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)
       (match (car cmds)
         ((DFillRoundedRect rc rad0 fill)
          (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
            (if (or (fx>= y0 cy1) (fx<= y1 cy0))
-             (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
+             (paint-banded-loop! (skip-offscreen-cmds (cdr cmds) cy0 cy1) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
              (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
                     (rw (fx- x1 x0)) (rh (fx- y1 y0))
                     (rp (fxshr (fx+ (q4c rad0) 8) 4))
@@ -805,33 +902,35 @@
                                    (pb/build-band-template w cx0 cx1 rad bg fill has-bdr bdr spans)))
                         ((b2 !u8-vec) (pb/blit-band-template! b1 w cy0 cy1 y0 y1 use-tpl))
                         (pr1 (warm-band-text-pr texts fill pr))
+                        (runs1 (band-runs texts fill (fx/paintreg-p8fg pr1) (fx/paintreg-p8bg pr1) (fx/paintreg-pat8 pr1)
+                                 cx0 cy0 cx1 cy1 runs))
                         ((b3 !u8-vec) (draw-band-texts! texts b2 w h cx0 cy0 cx1 cy1 lut fill
                                         (fx/paintreg-p8fg pr1) (fx/paintreg-p8bg pr1) (fx/paintreg-pat8 pr1)
                                         (fx/paintreg-tk pr1) (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1)
-                                        (fx/paintreg-tsp3 pr1) -999999 0))
+                                        (fx/paintreg-tsp3 pr1) -999999 0 runs1))
                         (new-cy (if (fx< y1 cy1) y1 cy1)))
                    (paint-banded-loop! (bandscan-rest scan) b3 w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-                     new-cy new-cy use-tpl lut bitmaps bp8fg bp8 pr1))
+                     new-cy new-cy use-tpl lut bitmaps bp8fg bp8 pr1 runs1))
                  (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
                    (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
                      (list (r/clip-rect cx0 cy0 cx1 cy1)) (fx/paintreg-empty))))))))
         ((DDrawText x y fs rgba txt)
          (let ((yp (fxshr (q4c y) 4)))
            (if (or (fx<= yp cy0) (fx>= (fx- yp 30) cy1))
-             (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
+             (paint-banded-loop! (skip-offscreen-cmds (cdr cmds) cy0 cy1) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
              (let* ((fsp (fxshr (fx+ (q4c fs) 15) 4)) (tlen (len txt))
                     (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
                     (y0 (fx- yp (fx* s1 5))))
                (if (or (fx= tlen 0) (fx>= y0 cy1))
                  (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-                   cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
+                   cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
                  (let* ((xp (fxshr (q4c x) 4))
                         (tw (fx* tlen (fx* s1 4))))
                    (cond
                      ((or (fx>= xp cx1) (fx<= (fx+ xp tw) cx0))
                       (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-                        cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr))
+                        cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs))
                      ((fx>= y0 bg-by0)
                       (let* ((flush-to (let ((v (if (fx> yp cleared-y) yp cleared-y))) (if (fx< v cy1) v cy1)))
                              ((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y flush-to bg4 bg1))
@@ -851,7 +950,7 @@
                                              (ga/draw-text-fast-spans-buf! b1 w h (r/clip-rect cx0 cy0 cx1 cy1) lut txt xp y0 s1 rgba
                                                (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1) (fx/paintreg-tsp3 pr1)))))
                         (paint-banded-loop! (cdr cmds) b2 w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-                          flush-to yp tpl lut bitmaps use-bfg use-bp8 pr1)))
+                          flush-to yp tpl lut bitmaps use-bfg use-bp8 pr1 runs)))
                      (t
                       (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
                         (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
@@ -859,8 +958,8 @@
         ((DStrokeRect rc _ _)
          (let ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
            (if (or (fx>= y0 cy1) (fx<= y1 cy0))
-             (paint-banded-loop! (cdr cmds) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr)
+             (paint-banded-loop! (skip-offscreen-cmds (cdr cmds) cy0 cy1) buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
+               cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
              (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
                (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps
                  (list (r/clip-rect cx0 cy0 cx1 cy1)) (fx/paintreg-empty))))))
@@ -880,9 +979,9 @@
       (let* ((cw (fx- cx1 cx0))
              (bg1 (if (fx= (len cached-bg1) (fxshl cw 2)) cached-bg1 (pb/make-solid-span cw bg)))
              (contig? (and (fx= cx0 0) (fx= cx1 w)))
-             (bg4 (if contig? (cat (cat bg1 bg1) (cat bg1 bg1)) "")))
+             (bg4 (if contig? (let ((b2 (cat bg1 bg1))) (cat b2 b2)) "")))
         (paint-banded-loop! cmds buf w h max-px cx0 cy0 cx1 cy1 bg bg4 bg1
-          cy0 cy0 cached-tpl lut bitmaps bp8fg bp8 init-pr))))
+          cy0 cy0 cached-tpl lut bitmaps bp8fg bp8 init-pr nil))))
 
   ;; Entry point for zero-overdraw banded rasterization over `[cx0..cx1) x [cy0..cy1)`.
   (def- paint-banded-fast! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)

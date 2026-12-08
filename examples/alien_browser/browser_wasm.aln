@@ -10,6 +10,12 @@
 ;;;     click_json,hover_json,meta_json}`, `browser_render_aml_hidpi_rgba`, `browser_aml_hidpi_click_json`):
 ;;;     TrueType fonts + GlyphAtlases and the cached WebPage live in the GC-rooted `ffi-state-set` slot, so
 ;;;     scroll/hover/click repaint without re-parsing; frames are native-DPR RGBA (<= 2560x1600).
+;;; Memory discipline (Wasm32 linear memory never shrinks and the module caps it at 256 MiB):
+;;;   - Frames are painted in ~1 MiB strips (each in a scoped arena) straight into the host buffer and mirrored in a
+;;;     raw `ffi-alloc-buf` back buffer, so a scroll shifts the previous frame and repaints only the exposed rows.
+;;;   - Glyphs are rasterized lazily at the exact physical sizes a page draws and kept in the state slot.
+;;;   - Navigations drop the old page and quiesce the nursery first, so page builds promote no temporaries.
+;;;   - No hot-path `with-arena` returns heap data: arena exits evacuate their result into the old generation.
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib \
 ;;;          --file examples/alien_browser/browser_wasm.aln --out-obj alien_browser.wasm
 ;;;        build/alien-run examples/alien_browser/strip_wasm.aln alien_browser.wasm web/alien_browser.wasm
@@ -499,43 +505,64 @@
 ;; Stateful HiDPI TrueType real-browser exports (fonts + cached WebPage in the GC-rooted FFI state slot)
 ;; ---------------------------------------------------------------------------
 
-;; Persistent browser state kept in `ffi-state-set`: 3 TrueType font slots (0=sans, 1=bold, 2=mono) with
-;; pre-warmed GlyphAtlases, the cached WebPage (so scroll/hover/click never re-parse), and the page theme.
+;; Persistent physical back buffer outside the GC heap (raw `ffi-alloc-buf`, reused across frames): `ptr`/`cap`
+;; describe the mapping and `(w, h, dq, scroll, gen)` the frame it holds (`gen = -1` when stale), so scrolling
+;; shifts the previous frame and repaints only the newly exposed rows.
+(struct BwFrame (ptr i64) (cap i64) (w i64) (h i64) (dq i64) (scroll i64) (gen i64))
+
+;; Persistent browser state kept in `ffi-state-set`: 3 TrueType font slots (0=sans, 1=bold, 2=mono), each with a
+;; lazily grown paint GlyphAtlas (`a*`, warmed on first use at the exact physical sizes a page draws) and a fixed
+;; layout-metrics atlas (`m*`, so layout never depends on paint history), the cached WebPage (so scroll/hover/click
+;; never re-parse), the page theme, the page generation `gen` and the back buffer.
 (struct BwState
-  (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
-  (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
-  (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+  (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (m0 (? ga/GlyphAtlas))
+  (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (m1 (? ga/GlyphAtlas))
+  (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (m2 (? ga/GlyphAtlas))
   (page (? we/WebPage))
   (dark bool)
-  (loads i64))
+  (loads i64)
+  (gen i64)
+  (fb BwFrame))
 
 ;; Empty state used before the first font load or page render.
 (def- bw-empty () -> BwState
-  (make-bwstate nil nil nil nil nil nil nil t 0))
+  (make-bwstate nil nil nil nil nil nil nil nil nil nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1)))
 
 ;; Current GC-rooted state, initialized lazily (never allocated inside `with-arena`).
 (def- bw-state () -> BwState !ffi
   (let ((st (ffi-state-get)))
     (if (null st) (bw-empty) st)))
 
-;; Copy of `st` with a new cached page, theme flag, and bumped load counter.
-(def- bw-with-page ((st BwState) (pg we/WebPage) (dark bool) (bump i64)) -> BwState
-  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-f2 st) (bwstate-a2 st)
-    pg dark (fx+ (bwstate-loads st) bump)))
+;; Copy of `st` with a new cached page (or none), theme flag, bumped load counter and a fresh page generation.
+(def- bw-with-page ((st BwState) (pg (? we/WebPage)) (dark bool) (bump i64)) -> BwState
+  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
+    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) pg dark (fx+ (bwstate-loads st) bump) (fx+ (bwstate-gen st) 1)
+    (bwstate-fb st)))
 
-;; Copy of `st` with font slot `slot` replaced by `(font, atlas)`.
-(def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas)) -> BwState
-  (make-bwstate (if (fx= slot 0) font (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st))
-    (if (fx= slot 1) font (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st))
-    (if (fx= slot 2) font (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st))
-    (bwstate-page st) (bwstate-dark st) (bwstate-loads st)))
+;; Copy of `st` with paint atlases `(a0, a1, a2)` and back buffer `fb`.
+(def- bw-with-paint ((st BwState) (a0 (? ga/GlyphAtlas)) (a1 (? ga/GlyphAtlas)) (a2 (? ga/GlyphAtlas)) (fb BwFrame)) -> BwState
+  (make-bwstate (bwstate-f0 st) a0 (bwstate-m0 st) (bwstate-f1 st) a1 (bwstate-m1 st)
+    (bwstate-f2 st) a2 (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb))
+
+;; Copy of `st` with font slot `slot` replaced by `(font, paint atlas, metrics atlas)`.
+(def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas) (mets ga/GlyphAtlas)) -> BwState
+  (make-bwstate (if (fx= slot 0) font (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st)) (if (fx= slot 0) mets (bwstate-m0 st))
+    (if (fx= slot 1) font (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st)) (if (fx= slot 1) mets (bwstate-m1 st))
+    (if (fx= slot 2) font (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st)) (if (fx= slot 2) mets (bwstate-m2 st))
+    (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st)))
 
 ;; Number of loaded TrueType font slots (0..3).
 (def- bw-fonts-loaded ((st BwState)) -> i64
   (fx+ (if (null (bwstate-f0 st)) 0 1) (fx+ (if (null (bwstate-f1 st)) 0 1) (if (null (bwstate-f2 st)) 0 1))))
 
-;; Crisp ASCII pixel sizes pre-warmed per font: CSS 14..28 px at 1x/2x DPR plus heading sizes.
+;; CSS and physical pixel sizes whose layout metrics are cached per font (cheap advance-only entries), so text
+;; measurement matches the fully pre-warmed atlas of earlier releases exactly.
 (def- warm-sizes () -> (list i64) (list 14 16 20 24 28 32 36 40 48 56 60))
+
+;; Core physical sizes rasterized at boot per slot (2x DPR body/link 14-16 px, 13 px code); every other size is
+;; rasterized lazily on first paint at its exact physical size and then kept in the state slot.
+(def- boot-sizes ((slot i64)) -> (list i64)
+  (if (fx= slot 2) (list 26) (list 28 32)))
 
 ;; Largest accepted HTML/TTF payload from the host (4 MiB).
 (def- max-doc-bytes () -> i64 4194304)
@@ -567,8 +594,8 @@
                                    226 134 144 226 134 146))))
     (bytes-from-tvec u 0 (u8-vec-len u))))
 
-;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, pre-warm a GlyphAtlas at crisp ASCII + punctuation sizes,
-;; and persist both in the FFI state slot. Returns 0 on OK, -1 on bad arguments, -2 when the TTF is rejected.
+;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, build its layout-metrics atlas and rasterize only the
+;; core boot sizes, then persist them in the FFI state slot. Returns 0 on OK, -1 on bad arguments, -2 when the TTF is rejected.
 (def browser-load-font ((slot i64) (ptr any) (n i64)) -> i64 !ffi
   (cond
     ((or (fx< slot 0) (fx> slot 2) (fx< n 12) (fx> n (max-doc-bytes)) (ffi-ptr-null? ptr)) -1)
@@ -576,40 +603,216 @@
      (match (ttf/ttf-parse (ffi-read-str ptr n))
        ((res/Err _) -2)
        ((res/Ok font)
-        (let ((atlas (ga/glyph-atlas-warm-sizes (ga/glyph-atlas-new) font (warm-sizes) (extra-punct-str)
-                       (lim/browser-default-limits))))
-          (ffi-state-set (bw-with-font (bw-state) slot font atlas))
+        (let* ((lims (lim/browser-default-limits))
+               (mets (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) font (warm-sizes) (extra-punct-str) lims))
+               (atlas (ga/glyph-atlas-warm-sizes (ga/glyph-atlas-new) font (boot-sizes slot) "" lims)))
+          (ffi-state-set (bw-with-font (bw-state) slot font atlas mets))
           0))))))
 
-;; Paint the cached page at `(scroll-y, dq)` into a fresh physical RGBA frame and copy it to the host buffer.
-;; Uses the `-1 - needed` resize protocol; the frame lives in a scratch arena and never reaches the state slot.
-(def- paint-page-out ((st BwState) (pg we/WebPage) (vw i64) (vh i64) (dpr-q4 i64) (scroll-y i64)
+;; Boxes of `bs[i, n)` that `web-paint-page!` would paint for CSS rows `[s0, s1)` (same 8 px cull margin and
+;; opacity test), in display order, prepended to `acc` in reverse.
+(def- vis-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (s0 i64) (s1 i64) (acc (list we/WebBox))) -> (list we/WebBox)
+  (if (fx>= i n)
+    acc
+    (let ((b (at bs i)))
+      (vis-boxes bs (fx+ i 1) n s0 s1 (if (box-visible? b s0 s1) (cons b acc) acc)))))
+
+;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)`, so each paint strip scans only on-screen boxes.
+(def- visible-page ((pg we/WebPage) (s0 i64) (s1 i64)) -> we/WebPage
+  (let ((bs (we/webpage-boxes pg)))
+    (we/make-webpage (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
+      (we/webpage-vw pg) (we/webpage-vh pg) (apply vec (reverse (vis-boxes bs 0 (len bs) s0 s1 nil)))
+      (we/webpage-scripts-ran pg) (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
+      (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg))))
+
+;; Effective font slot of a box (mirrors the page engine: bold and mono fall back to sans when not loaded).
+(def- eff-slot ((st BwState) (slot i64)) -> i64
+  (cond ((and (fx= slot 1) (not (null (bwstate-f1 st)))) 1) ((and (fx= slot 2) (not (null (bwstate-f2 st)))) 2) (t 0)))
+
+;; Warm `atl` for drawing `txt` with `font` at `px`, starting from an empty atlas when the slot has none.
+(def- ensure-atlas ((atl (? ga/GlyphAtlas)) (font (? ttf/TtfFont)) (px i64) (txt str) (lims lim/BrowserLimits))
+  -> (? ga/GlyphAtlas)
+  (if (null font)
+    atl
+    (ga/glyph-atlas-ensure-text (if (null atl) (ga/glyph-atlas-new) atl) font px txt lims)))
+
+;; True when box `b` is painted for CSS rows `[s0, s1)` (the page engine's 8 px cull margin and opacity test).
+(def- box-visible? ((b we/WebBox) (s0 i64) (s1 i64)) -> bool
+  (not (or (fx<= (fx+ (fx+ (we/webbox-y b) (we/webbox-h b)) 8) s0) (fx>= (fx- (we/webbox-y b) 8) s1)
+           (fx= (we/webbox-opacity b) 0))))
+
+;; Physical pixel size the page engine draws box `b` at for Q4 DPR `q` (clamped to [10, 72]).
+(def- box-px ((b we/WebBox) (q i64)) -> i64
+  (clampi (fx/ (fx+ (fx* (we/webbox-font-px b) q) 8) 16) 10 72))
+
+;; Paint atlas of effective slot `slot` and its font.
+(def- slot-atlas ((st BwState) (slot i64)) -> (? ga/GlyphAtlas)
+  (cond ((fx= slot 1) (bwstate-a1 st)) ((fx= slot 2) (bwstate-a2 st)) (t (bwstate-a0 st))))
+
+;; Font of effective slot `slot`.
+(def- slot-font ((st BwState) (slot i64)) -> (? ttf/TtfFont)
+  (cond ((fx= slot 1) (bwstate-f1 st)) ((fx= slot 2) (bwstate-f2 st)) (t (bwstate-f0 st))))
+
+;; True when some box of `bs[i, n)` visible in CSS rows `[s0, s1)` draws glyphs its paint atlas lacks at its
+;; physical size (an allocation-free scan, so steady-state frames skip warming entirely).
+(def- needs-warm? ((st BwState) (bs (vec we/WebBox)) (i i64) (n i64) (q i64) (s0 i64) (s1 i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((b (at bs i))
+           (txt (we/webbox-text b)))
+      (if (or (fx= (len txt) 0) (not (box-visible? b s0 s1)))
+        (needs-warm? st bs (fx+ i 1) n q s0 s1)
+        (let* ((slot (eff-slot st (we/webbox-font-slot b)))
+               (font (slot-font st slot))
+               (atl (slot-atlas st slot)))
+          (cond
+            ((null font) (needs-warm? st bs (fx+ i 1) n q s0 s1))
+            ((null atl) t)
+            ((ga/glyph-atlas-covers-text? atl font (box-px b q) txt) (needs-warm? st bs (fx+ i 1) n q s0 s1))
+            (t t)))))))
+
+;; Lazily rasterize every glyph the boxes of `bs[i, n)` visible in CSS rows `[s0, s1)` draw at their exact physical
+;; size (`q` = Q4 DPR), so painting never re-rasterizes and later frames allocate nothing.
+(def- warm-boxes ((st BwState) (bs (vec we/WebBox)) (i i64) (n i64) (q i64) (s0 i64) (s1 i64) (lims lim/BrowserLimits)
+                  (a0 (? ga/GlyphAtlas)) (a1 (? ga/GlyphAtlas)) (a2 (? ga/GlyphAtlas))) -> BwState
+  (if (fx>= i n)
+    (bw-with-paint st a0 a1 a2 (bwstate-fb st))
+    (let* ((b (at bs i))
+           (txt (we/webbox-text b))
+           (slot (eff-slot st (we/webbox-font-slot b)))
+           (px (box-px b q)))
+      (cond
+        ((or (fx= (len txt) 0) (not (box-visible? b s0 s1))) (warm-boxes st bs (fx+ i 1) n q s0 s1 lims a0 a1 a2))
+        ((fx= slot 1) (warm-boxes st bs (fx+ i 1) n q s0 s1 lims a0 (ensure-atlas a1 (bwstate-f1 st) px txt lims) a2))
+        ((fx= slot 2) (warm-boxes st bs (fx+ i 1) n q s0 s1 lims a0 a1 (ensure-atlas a2 (bwstate-f2 st) px txt lims)))
+        (t (warm-boxes st bs (fx+ i 1) n q s0 s1 lims (ensure-atlas a0 (bwstate-f0 st) px txt lims) a1 a2))))))
+
+;; Physical-row alignment unit for DPR `dq`: strip offsets that are multiples of it map to whole CSS px, so a
+;; strip painted at a shifted scroll is pixel-identical to the same rows of a full-frame paint.
+(def- row-unit ((dq i64)) -> i64
+  (cond ((fx= (fxand dq 15) 0) (fxshr dq 4)) ((fx= (fxand dq 7) 0) (fxshr dq 3)) ((fx= (fxand dq 3) 0) (fxshr dq 2))
+        ((fx= (fxand dq 1) 0) (fxshr dq 1)) (t dq)))
+
+;; Rows per paint strip: about 1 MiB of RGBA (fits the nursery, reclaimed in O(1) per strip), a multiple of `u`.
+(def- strip-rows ((pw i64) (u i64)) -> i64
+  (let ((r (fx/ 262144 (if (fx< pw 1) 1 pw))))
+    (if (fx< r u) u (fx* (fx/ r u) u))))
+
+;; Paint physical rows `[r, r1)` of the frame at CSS scroll `sy` in `srows`-row strips straight into `out`
+;; (`r` a multiple of the row unit). Each strip buffer lives in its own scoped arena. Returns 0, or -1 on a short write.
+(def- paint-strips ((st BwState) (pg we/WebPage) (pw i64) (dq i64) (sy i64) (r i64) (r1 i64) (srows i64)
+                    (out any)) -> i64 !ffi
+  (if (fx>= r r1)
+    0
+    (let* ((h (if (fx< (fx- r1 r) srows) (fx- r1 r) srows))
+           (nb (fx* (fx* pw h) 4))
+           (wrote (with-arena
+                    (let* (((b0 !u8-vec) (r/buf-make pw h))
+                           ((b1 !u8-vec) (we/web-paint-page! b0 pw h dq (fx+ sy (fx/ (fx* r 16) dq)) pg
+                                           (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
+                                           (bwstate-f2 st) (bwstate-a2 st))))
+                      (if (fx= (u8-vec-len b1) nb) (ffi-write-bytes (ffi-ptr-add out (fx* (fx* r pw) 4)) nb b1) -1)))))
+      (if (fx= wrote nb) (paint-strips st pg pw dq sy (fx+ r h) r1 srows out) -1))))
+
+;; Back buffer able to hold `need` bytes: the current mapping when large enough, else a fresh `ffi-alloc-buf`. The
+;; old mapping is released only after the new one exists (the caller commits the result to the state slot right
+;; away), so a failed or trapping allocation never leaves the state pointing at freed memory; a failed mapping keeps
+;; the old one, marked stale (frames then repaint in full).
+(def- ensure-fb ((fb BwFrame) (need i64)) -> BwFrame !ffi
+  (if (and (fx> (bwframe-ptr fb) 0) (fx>= (bwframe-cap fb) need))
+    fb
+    (let ((p (ffi-alloc-buf need)))
+      (if (fx> p 0)
+        (make-bwframe p need 0 0 0 0 -1)
+        (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) 0 0 0 0 -1)))))
+
+;; Rows `[r0, r1)` to repaint and the shift to apply to the cached frame: `(vec r0 r1 src-row dst-row nrows)`.
+;; A cached frame of the same page, size and DPR scrolled by a whole number of physical rows is shifted and only
+;; the exposed rows repaint; otherwise everything repaints (`nrows = 0`).
+(def- blit-plan ((fb BwFrame) (gen i64) (pw i64) (ph i64) (dq i64) (sy i64) (u i64)) -> (vec i64)
+  (let* ((d (fx- sy (bwframe-scroll fb)))
+         (ok (and (fx> (bwframe-ptr fb) 0) (fx>= (bwframe-cap fb) (fx* (fx* pw ph) 4)) (fx= (bwframe-gen fb) gen)
+                  (fx= (bwframe-w fb) pw) (fx= (bwframe-h fb) ph)
+                  (fx= (bwframe-dq fb) dq) (fx= (fxand (fx* d dq) 15) 0)))
+         (dr (fx/ (fx* d dq) 16)))
+    (cond
+      ((or (not ok) (fx>= dr ph) (fx<= dr (fx- 0 ph))) (vec 0 ph 0 0 0))
+      ((fx= dr 0) (vec ph ph 0 0 ph))
+      ((fx> dr 0) (let ((e (fx- ph dr))) (vec (fx* (fx/ e u) u) ph dr 0 e)))
+      (t (vec 0 (fx- 0 dr) 0 (fx- 0 dr) (fx+ ph dr))))))
+
+;; Warm the paint atlases for every box visible in CSS rows `[s0, s1)`. Returns `st` itself (after an
+;; allocation-free coverage scan) when nothing new has to be rasterized. Warming deliberately runs outside any
+;; arena: a `with-arena` returning heap data evacuates its whole region into the old generation.
+(def- warm-visible ((st BwState) (pg we/WebPage) (s0 i64) (s1 i64) (dq i64)) -> BwState
+  (let ((bs (we/webpage-boxes pg)))
+    (if (needs-warm? st bs 0 (len bs) dq s0 s1)
+      (warm-boxes st bs 0 (len bs) dq s0 s1 (lim/browser-default-limits) (bwstate-a0 st) (bwstate-a1 st) (bwstate-a2 st))
+      st)))
+
+;; Commit `st` with back buffer `fb` to the FFI state slot (outside any arena) and return it.
+(def- commit-fb ((st BwState) (fb BwFrame)) -> BwState !ffi
+  (ffi-state-set (bw-with-paint st (bwstate-a0 st) (bwstate-a1 st) (bwstate-a2 st) fb)))
+
+;; Paint the cached page at `(scroll-y, dq)` into the host buffer: glyphs warmed for the visible boxes first, the
+;; cached back-buffer frame shifted for a scroll, then only the stale rows painted strip by strip, and the result
+;; mirrored into the back buffer. Zero frame-sized GC allocations; `-1 - needed` resize protocol.
+(def- paint-page-out ((st0 BwState) (pg we/WebPage) (vw i64) (vh i64) (dpr-q4 i64) (scroll-y i64)
                       (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
          (wh (phys-dims vw vh dq))
          (pw (car wh))
          (ph (cdr wh))
-         (need (fx* (fx* pw ph) 4)))
-    (cond
-      ((or (ffi-ptr-null? out-buf) (fx< out-cap need)) (fx- -1 need))
-      (t
-       (with-arena
-         (let* (((b0 !u8-vec) (r/buf-make pw ph))
-                ((b1 !u8-vec) (we/web-paint-page! b0 pw ph dq (clampi scroll-y 0 1073741824) pg
-                                (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
-                                (bwstate-f2 st) (bwstate-a2 st))))
-           (if (fx= (u8-vec-len b1) need)
-             (progn (ffi-write-bytes out-buf out-cap b1) need)
-             -1)))))))
+         (need (fx* (fx* pw ph) 4))
+         (sy (clampi scroll-y 0 1073741824))
+         (u (row-unit dq)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
+      (fx- -1 need)
+      (let* ((fb0 (bwstate-fb st0))
+             (fb (ensure-fb fb0 need))
+             (st1 (if (eq fb fb0) st0 (commit-fb st0 fb)))
+             (_ (if (and (not (eq fb fb0)) (fx> (bwframe-ptr fb0) 0) (not (fx= (bwframe-ptr fb) (bwframe-ptr fb0))))
+                  (ffi-free-buf (bwframe-ptr fb0) (bwframe-cap fb0))
+                  nil))
+             (plan (blit-plan fb (bwstate-gen st1) pw ph dq sy u))
+             (r0 (at plan 0))
+             (r1 (at plan 1))
+             (s0 (fx+ sy (fx/ (fx* r0 16) dq)))
+             (s1 (fx+ (fx+ sy (fx/ (fx* r1 16) dq)) 1))
+             (st2 (commit-fb (warm-visible st1 pg s0 s1 dq) (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) 0 0 0 0 -1))))
+        (if (fx> (at plan 4) 0)
+          (ffi-copy-at out-buf (fx* (fx* (at plan 3) pw) 4) (bwframe-ptr fb) (fx* (fx* (at plan 2) pw) 4)
+            (fx* (fx* (at plan 4) pw) 4))
+          0)
+        (if (fx< (if (fx< r0 r1) (with-arena (paint-strips st2 (visible-page pg s0 s1) pw dq sy r0 r1 (strip-rows pw u) out-buf)) 0) 0)
+          -1
+          (progn
+            (if (and (fx> (bwframe-ptr fb) 0) (fx>= (bwframe-cap fb) need))
+              (progn
+                (if (fx< r0 r1) (ffi-copy-at (bwframe-ptr fb) 0 out-buf 0 need) 0)
+                (commit-fb st2 (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) pw ph dq sy (bwstate-gen st2))))
+              st2)
+            need))))))
 
-;; Lay out a page (HTML+CSS+JS) with the loaded fonts at CSS viewport `(vw, vh)`.
+;; Scratch reservation that sizes the young generation for one typical page build (the nursery grows once to 8 MiB).
+(def- nursery-reserve () -> i64 7864320)
+
+;; Move the next minor collection to a quiet point before a page build: inside a scoped arena (returning a scalar,
+;; so nothing is evacuated), reserve an uninitialized buffer of almost a whole nursery. When it does not fit, the
+;; collection runs now while only the GC-rooted state is live (the old page was already dropped), and the arena
+;; exit leaves an empty nursery, so the page build that follows completes without promoting its temporaries.
+(def- quiesce-nursery () -> i64
+  (with-arena (len (strbuf-to-str (strbuf-push-byte! (strbuf-new (nursery-reserve)) 1)))))
+
+;; Lay out a page (HTML+CSS+JS) with the loaded fonts and their layout-metrics atlases at CSS viewport `(vw, vh)`.
 (def- load-page ((st BwState) (url str) (html str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
   (we/web-load-page url html (clampi vw 1 4096) (clampi vh 1 4096) dark
-    (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-f2 st) (bwstate-a2 st)
+    (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
     (lim/browser-default-limits)))
 
 ;; Load an HTML page (parse + CSS + sandboxed JS + layout), cache the resulting WebPage in the state slot,
-;; and paint a native-DPR physical RGBA frame (`(vw*dpr_q4)/16 x (vh*dpr_q4)/16`, <= 2560x1600).
+;; and paint a native-DPR physical RGBA frame (`(vw*dpr_q4)/16 x (vh*dpr_q4)/16`, <= 2560x1600). The previous page
+;; is dropped from the state slot and the nursery quiesced before the new one is built, so navigations promote nothing.
 (def browser-render-web-rgba ((url-ptr any) (url-len i64) (html-ptr any) (html-len i64) (vw i64) (vh i64)
                               (dpr-q4 i64) (scroll-y i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -618,14 +821,25 @@
          (fx< vw 1) (fx< vh 1)) -1)
     ((and (fx> html-len 0) (ffi-ptr-null? html-ptr)) -1)
     (t
-     (let* ((url (ffi-read-str url-ptr url-len))
+     (let* ((st0 (ffi-state-set (bw-with-page (bw-state) nil (not (fx= dark 0)) 0)))
+            (_q (quiesce-nursery))
+            (url (ffi-read-str url-ptr url-len))
             (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
             (dk (not (fx= dark 0)))
-            (st0 (bw-state))
             (pg (load-page st0 url html vw vh dk))
-            (st1 (bw-with-page st0 pg dk 1)))
-       (ffi-state-set st1)
+            (st1 (ffi-state-set (bw-with-page st0 pg dk 1))))
        (paint-page-out st1 pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
+
+;; Re-lay out `pg` at CSS viewport `(vw, vh)` with the layout-metrics atlases, keeping its script state.
+(def- relayout-page ((st BwState) (pg we/WebPage) (vw i64) (vh i64)) -> we/WebPage
+  (we/web-relayout-page pg (clampi vw 1 4096) (clampi vh 1 4096) (bwstate-dark st)
+    (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
+    (lim/browser-default-limits)))
+
+;; Click result `(page nav-url hit-id changed?)` for CSS point `(x, y)` at scroll `sy` on `pg`.
+(def- click-page ((st BwState) (pg we/WebPage) (x i64) (y i64) (sy i64)) -> (tuple we/WebPage str str bool)
+  (we/web-click-page pg x y sy (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
+    (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits)))
 
 ;; Return the cached page, re-laying it out from its raw HTML when the CSS viewport changed (resize).
 (def- page-for-viewport ((st BwState) (vw i64) (vh i64)) -> (? we/WebPage) !ffi
@@ -634,9 +848,8 @@
       ((null pg) nil)
       ((and (fx= (we/webpage-vw pg) (clampi vw 200 4096)) (fx= (we/webpage-vh pg) (clampi vh 1 4096))) pg)
       (t
-       (let ((pg1 (we/web-relayout-page pg (clampi vw 1 4096) (clampi vh 1 4096) (bwstate-dark st)
-                    (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
-                    (bwstate-f2 st) (bwstate-a2 st) (lim/browser-default-limits))))
+       (let* ((_q (quiesce-nursery))
+              (pg1 (relayout-page st pg vw vh)))
          (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
          pg1)))))
 
@@ -657,9 +870,10 @@
       ((fx< out-cap 0) -1)
       ((null pg) (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap))
       (t
-       (let* ((r (we/web-click-page pg (clampi x-px -65536 65536) (clampi y-px -65536 65536) (clampi scroll-y 0 1073741824)
-                   (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
-                   (bwstate-f2 st) (bwstate-a2 st) (lim/browser-default-limits)))
+       (let* ((x (clampi x-px -65536 65536))
+              (y (clampi y-px -65536 65536))
+              (sy (clampi scroll-y 0 1073741824))
+              (r (click-page st pg x y sy))
               (pg1 (at r 0))
               (changed (at r 3)))
          (if changed (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0)) nil)
@@ -727,24 +941,131 @@
            s2
            (match (sess/session-scroll s2 scroll-phys) ((res/Ok x) x) ((res/Err _) s2))))))))
 
-;; Composite a loaded HiDPI AML session frame (+ optional dirty-tile overlay) and copy it to the host buffer.
+;; Warm the sans paint atlas for every text command of an AML display list at the pixel size the compositor
+;; draws it (`ceil(font-size-q4 / 16)`), so AML frames blit cached glyphs instead of re-rasterizing per frame.
+;; Compositor pixel size of an AML text command (`ceil(font-size-q4 / 16)`).
+(def- cmd-px ((fs i64)) -> i64 (fxshr (fx+ (clampi fs -536870912 536870911) 15) 4))
+
+;; True when some text command of an AML display list draws glyphs the sans paint atlas lacks (allocation-free).
+(def- cmds-need-warm? ((cmds (list pt/DisplayCmd)) (font ttf/TtfFont) (atl ga/GlyphAtlas)) -> bool
+  (cond
+    ((null cmds) nil)
+    ((match (car cmds)
+       ((pt/DDrawText _ _ fs _ txt) (not (ga/glyph-atlas-covers-text? atl font (cmd-px fs) txt)))
+       (_ nil))
+     t)
+    (t (cmds-need-warm? (cdr cmds) font atl))))
+
+;; Load the AML session for one HiDPI frame (physical `(pw, ph)`, scroll in CSS px scaled by `dq`).
+(def- aml-frame-session ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (dq i64) (pw i64) (ph i64)
+                         (dark i64) (font (? ttf/TtfFont))) -> (? sess/BrowserSession) !ffi
+  (aml-hidpi-session (ffi-read-str src-ptr src-len) pw ph (aml-bg dark) font state-n
+    (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16)))
+
+;; Page background of the AML HiDPI renderer for the dark flag.
+(def- aml-bg ((dark i64)) -> i64
+  (ga/themepalette-bg (if (fx= dark 0) (ga/theme-light) (ga/theme-dark))))
+
+;; `rc` moved up by `dy` (Q4 units).
+(def- shift-rect ((rc lay/RectQ4) (dy i64)) -> lay/RectQ4
+  (lay/make-rectq4 (lay/rectq4-x rc) (fx- (lay/rectq4-y rc) dy) (lay/rectq4-w rc) (lay/rectq4-h rc)))
+
+;; Display command moved up by `dy` (Q4 units, a whole number of pixels), for painting one frame strip.
+(def- shift-cmd ((c pt/DisplayCmd) (dy i64)) -> pt/DisplayCmd
+  (match c
+    ((pt/DFillRect rc rgba) (pt/DFillRect (shift-rect rc dy) rgba))
+    ((pt/DFillRoundedRect rc rad rgba) (pt/DFillRoundedRect (shift-rect rc dy) rad rgba))
+    ((pt/DStrokeRect rc bw rgba) (pt/DStrokeRect (shift-rect rc dy) bw rgba))
+    ((pt/DDrawText x y fs rgba txt) (pt/DDrawText x (fx- y dy) fs rgba txt))
+    ((pt/DDrawBitmap rc aid) (pt/DDrawBitmap (shift-rect rc dy) aid))
+    ((pt/DPushClip rc) (pt/DPushClip (shift-rect rc dy)))
+    ((pt/DHitRegion rc nid kind tgt) (pt/DHitRegion (shift-rect rc dy) nid kind tgt))
+    (_ c)))
+
+;; Display list `cmds` moved up by `dy`, prepended in reverse to `acc`.
+(def- shift-cmds ((cmds (list pt/DisplayCmd)) (dy i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+  (if (null cmds) acc (shift-cmds (cdr cmds) dy (cons (shift-cmd (car cmds) dy) acc))))
+
+;; The rows from physical row `r` down of frame `fr`, as a frame of their own (viewport and commands shifted).
+(def- strip-frame ((fr pt/ValidatedFrame) (r i64)) -> pt/ValidatedFrame
+  (let ((dy (fxshl r 4)))
+    (pt/make-validatedframe (pt/validatedframe-owner-dom fr) (pt/validatedframe-owner-gen fr) (pt/validatedframe-nav-token fr)
+      (shift-rect (pt/validatedframe-viewport fr) dy) (reverse (shift-cmds (pt/validatedframe-cmds fr) dy nil))
+      (pt/validatedframe-hits fr))))
+
+;; Composite physical rows `[r, ph)` of an AML frame in `srows`-row strips straight into `out` (each strip buffer in
+;; its own scoped arena, so no frame-sized buffer is ever allocated). Returns 0, or -1 on a short write.
+(def- aml-strips ((s sess/BrowserSession) (fr pt/ValidatedFrame) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont))
+                  (atlas (? ga/GlyphAtlas)) (r i64) (srows i64) (out any)) -> i64 !ffi
+  (if (fx>= r ph)
+    0
+    (let* ((h (if (fx< (fx- ph r) srows) (fx- ph r) srows))
+           (nb (fx* (fx* pw h) 4))
+           (wrote (with-arena
+                    (let* (((b0 !u8-vec) (r/buf-make pw h))
+                           ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 (strip-frame fr r) pw h bg font atlas
+                                           (sess/browsersession-bitmaps s) (lim/browser-default-limits))))
+                      (if (fx= (u8-vec-len b1) nb) (ffi-write-bytes (ffi-ptr-add out (fx* (fx* r pw) 4)) nb b1) -1)))))
+      (if (fx= wrote nb) (aml-strips s fr pw ph bg font atlas (fx+ r h) srows out) -1))))
+
+;; Composite a loaded HiDPI AML session frame and copy it to the host buffer: strip by strip, or in one frame
+;; buffer when the dirty-tile overlay is requested. Returns the bytes written, -1 without a frame, or -2 (painting
+;; nothing) when `force` is false and the frame needs glyphs the paint atlas lacks.
 (def- aml-paint-out ((s sess/BrowserSession) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
-                     (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+                     (dirty-mask i64) (force bool) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((fr (sess/browsersession-frame s)))
-    (if (null fr)
-      -1
-      (let* (((b0 !u8-vec) (r/buf-make pw ph))
-             ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font atlas
-                             (sess/browsersession-bitmaps s) (lim/browser-default-limits)))
-             ((b2 !u8-vec) (if (fx> dirty-mask 0)
-                             (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
-                               (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0)
-                             b1)))
-        (ffi-write-bytes out-buf out-cap b2)
-        (fx* (fx* pw ph) 4)))))
+    (cond
+      ((null fr) -1)
+      ((and (not force) (not (null font))
+            (or (null atlas) (cmds-need-warm? (pt/validatedframe-cmds fr) font atlas)))
+       -2)
+      ((fx<= dirty-mask 0)
+       (if (fx< (aml-strips s fr pw ph bg font atlas 0 (strip-rows pw 1) out-buf) 0) -1 (fx* (fx* pw ph) 4)))
+      (t
+       (let* (((b0 !u8-vec) (r/buf-make pw ph))
+              ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font atlas
+                              (sess/browsersession-bitmaps s) (lim/browser-default-limits)))
+              ((b2 !u8-vec) (if (fx> dirty-mask 0)
+                              (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
+                                (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0)
+                              b1)))
+         (ffi-write-bytes out-buf out-cap b2)
+         (fx* (fx* pw ph) 4))))))
+
+;; Warm the sans paint atlas for every text command of an AML display list at its compositor pixel size.
+(def- warm-cmds ((cmds (list pt/DisplayCmd)) (font ttf/TtfFont) (atl (? ga/GlyphAtlas)) (lims lim/BrowserLimits))
+  -> (? ga/GlyphAtlas)
+  (if (null cmds)
+    atl
+    (warm-cmds (cdr cmds) font
+      (match (car cmds)
+        ((pt/DDrawText _ _ fs _ txt) (ensure-atlas atl font (cmd-px fs) txt lims))
+        (_ atl))
+      lims)))
+
+;; Persist the sans paint atlas warmed for the AML frame (built outside any arena so only the atlas survives).
+(def- warm-aml-atlas ((st BwState) (src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (dq i64) (pw i64) (ph i64)
+                      (dark i64)) -> BwState !ffi
+  (let* ((font (bwstate-f0 st))
+         (s (aml-frame-session src-ptr src-len state-n scroll-y dq pw ph dark font))
+         (fr (if (null s) nil (sess/browsersession-frame s))))
+    (if (or (null font) (null fr))
+      st
+      (ffi-state-set (bw-with-paint st (warm-cmds (pt/validatedframe-cmds fr) font (bwstate-a0 st) (lim/browser-default-limits))
+                       (bwstate-a1 st) (bwstate-a2 st) (bwstate-fb st))))))
+
+;; One AML HiDPI frame in a scoped arena (scalar result, nothing evacuated): see `aml-paint-out` for the codes.
+(def- aml-render-once ((st BwState) (src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (dq i64) (pw i64) (ph i64)
+                       (dark i64) (dirty-mask i64) (force bool) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (with-arena
+    (let ((s3 (aml-frame-session src-ptr src-len state-n scroll-y dq pw ph dark (bwstate-f0 st))))
+      (if (null s3)
+        -1
+        (aml-paint-out s3 pw ph (aml-bg dark) (bwstate-f0 st) (bwstate-a0 st) dirty-mask force out-buf out-cap)))))
 
 ;; Render an interactive `.aml` page at native HiDPI physical resolution (crisp TrueType text when fonts
-;; are loaded), with optional 256x256 dirty-tile highlights. Raw RGBA, `-1 - needed` resize protocol.
+;; are loaded), with optional 256x256 dirty-tile highlights. Raw RGBA, `-1 - needed` resize protocol. Glyphs a
+;; frame needs are rasterized once into the persistent sans paint atlas, then the frame is painted from it.
 (def browser-render-aml-hidpi-rgba ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
                                     (dpr-q4 i64) (dark i64) (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -755,15 +1076,14 @@
             (pw (car wh))
             (ph (cdr wh))
             (need (fx* (fx* pw ph) 4))
-            (font (bwstate-f0 (bw-state))))
+            (st (bw-state)))
        (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
          (fx- -1 need)
-         (with-arena
-           (let* ((src (ffi-read-str src-ptr src-len))
-                  (bg (ga/themepalette-bg (if (fx= dark 0) (ga/theme-light) (ga/theme-dark))))
-                  (s3 (aml-hidpi-session src pw ph bg font state-n
-                        (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16))))
-             (if (null s3) -1 (aml-paint-out s3 pw ph bg font (bwstate-a0 (bw-state)) dirty-mask out-buf out-cap)))))))))
+         (let ((n (aml-render-once st src-ptr src-len state-n scroll-y dq pw ph dark dirty-mask nil out-buf out-cap)))
+           (if (fx= n -2)
+             (aml-render-once (warm-aml-atlas st src-ptr src-len state-n scroll-y dq pw ph dark)
+               src-ptr src-len state-n scroll-y dq pw ph dark dirty-mask t out-buf out-cap)
+             n)))))))
 
 ;; Dispatch a click (CSS px) on the same native-HiDPI AML layout that `browser_render_aml_hidpi_rgba`
 ;; paints, so hit targets line up 1:1 with the visible frame. Returns JSON `{ok, state_n, nav_url}`.
