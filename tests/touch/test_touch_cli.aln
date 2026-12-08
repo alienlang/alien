@@ -306,7 +306,8 @@
       (let* ((cls (cat dir "/java-push"))
              (hsrc (cat dir "/AmdvFrameCheck.java"))
              (_m (sh/mkdir-p cls))
-             (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" jar "-d" cls
+             (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" jar
+                                    "-sourcepath" "ext/touch/android/src/main/java" "-d" cls
                                     "ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java") ""))
              (f1 (result "AlienDevPushClient.java compiles with --release 8 -Xlint:all -Werror" c1 (= (at c1 0) 0))))
         (if (or (not (= f1 0)) (null java) (not (sh/exec-p java))) f1

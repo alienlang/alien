@@ -69,6 +69,62 @@ static uint32_t buf_ptrs[AM_WASM_BUF_COUNT], buf_caps[AM_WASM_BUF_COUNT];
 
 static uint32_t offset(const void *p) { return (uint32_t)(uintptr_t)p; }
 
+#ifndef ALIEN_TOUCH_RELEASE
+/* Dev-only AmDevTape plus the raw AMEV of the step turn awaiting commit. It
+ * lives in pages grown past the tier's fresh-instance budget on the first
+ * am_wasm_tape_start, so the contract v1 page counts are unchanged. */
+typedef struct {
+    AmDevTape tape;
+    uint64_t pending_token;
+    uint32_t pending_len;
+    uint8_t pending[AM_DEV_TAPE_BUF_BYTES];
+} AmWasmDevTape;
+
+static AmWasmDevTape *dev_tape;   /* NULL until started on this instance */
+static uint32_t dev_tape_region;  /* Grown region, reusable while above tier_end */
+static uint64_t tier_end;         /* First byte past the live tier's pages */
+static bool tape_recording;
+
+/* Reuse the grown region unless a larger tier now owns those pages. */
+static AmWasmDevTape *tape_region(void) {
+    if (dev_tape_region != 0U && (uint64_t)dev_tape_region >= tier_end) {
+        return (AmWasmDevTape *)(uintptr_t)dev_tape_region;
+    }
+    size_t have = __builtin_wasm_memory_size(0);
+    size_t need = (sizeof(AmWasmDevTape) + AM_WASM_PAGE_BYTES - 1U) / AM_WASM_PAGE_BYTES;
+    if ((uint64_t)have * AM_WASM_PAGE_BYTES < tier_end) return NULL;
+    if (have + need > 65536U || __builtin_wasm_memory_grow(0, need) == (size_t)-1) return NULL;
+    dev_tape_region = (uint32_t)(have * AM_WASM_PAGE_BYTES);
+    return (AmWasmDevTape *)(uintptr_t)dev_tape_region;
+}
+
+/* Stage an accepted step turn; it joins the tape only when its token commits. */
+static void tape_stage(int32_t rc, const uint8_t *amev, uint32_t len,
+                       const AmPatchEnvelope *patch, const AmMeasureEnvelope *measure) {
+    if (!tape_recording || dev_tape == NULL) return;
+    dev_tape->pending_len = 0U;
+    if (rc != AM_STATUS_PATCH_PENDING && rc != AM_STATUS_MEASURE_PENDING) return;
+    if (len == 0U || len > sizeof(dev_tape->pending)) {
+        tape_recording = false;
+        return;
+    }
+    am_memcpy(dev_tape->pending, amev, len);
+    dev_tape->pending_len = len;
+    dev_tape->pending_token = rc == AM_STATUS_PATCH_PENDING ? patch->pending_token : measure->pending_token;
+}
+
+/* Append the staged turn on commit; a full tape stops recording. */
+static void tape_commit(uint64_t token) {
+    if (dev_tape == NULL || dev_tape->pending_len == 0U) return;
+    uint32_t len = dev_tape->pending_len;
+    dev_tape->pending_len = 0U;
+    if (tape_recording && dev_tape->pending_token == token &&
+        am_dev_tape_record(&dev_tape->tape, dev_tape->pending, len) != AM_OK) {
+        tape_recording = false;
+    }
+}
+#endif
+
 static const AmSlabConfig *tier_config(uint32_t tier) {
     switch (tier) {
         case AM_WASM_TIER_WIDGET: return &AM_SLAB_WIDGET;
@@ -171,6 +227,9 @@ int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
     buf_caps[AM_WASM_BUF_BC] = cfg->bc_max_bytes;
     buf_caps[AM_WASM_BUF_AMEV] = ev_cap;
     buf_caps[AM_WASM_BUF_AMMR] = mr_cap;
+#ifndef ALIEN_TOUCH_RELEASE
+    tier_end = end;
+#endif
     return AM_OK;
 }
 
@@ -181,6 +240,10 @@ void am_wasm_destroy(void) {
         am_memset(app, 0, sizeof(*app));
         app = NULL;
     }
+#ifndef ALIEN_TOUCH_RELEASE
+    dev_tape = NULL;
+    tape_recording = false;
+#endif
     instance_gen++;
     out = (AmWasmOut){0};
 }
@@ -220,6 +283,9 @@ int32_t am_wasm_step(uint32_t amev_len) {
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
     rc = am_app_step(app, input(AM_WASM_BUF_AMEV), amev_len, &patch, &measure);
+#ifndef ALIEN_TOUCH_RELEASE
+    tape_stage(rc, input(AM_WASM_BUF_AMEV), amev_len, &patch, &measure);
+#endif
     return finish_turn(rc, &patch, &measure);
 }
 
@@ -240,7 +306,13 @@ int32_t am_wasm_commit(uint64_t token) {
     if (am_wasm_turn_state() != AM_WASM_STATE_PATCH) return AM_ERR_INVALID;
     if (token != app->turn.token) return AM_ERR_INVALID;
     out = (AmWasmOut){0};
+#ifndef ALIEN_TOUCH_RELEASE
+    int32_t rc = am_app_commit(app, token);
+    if (rc == AM_OK) tape_commit(token);
+    return finish(rc);
+#else
     return finish(am_app_commit(app, token));
+#endif
 }
 
 AM_WASM_EXPORT(am_wasm_abort)
@@ -310,6 +382,105 @@ int32_t am_wasm_hot_reload(uint32_t bc_len, uint32_t vp_len) {
     AmMeasureEnvelope measure;
     rc = am_app_hot_reload(app, input(AM_WASM_BUF_BC), bc_len,
                            vp_len ? input(AM_WASM_BUF_AMEV) : NULL, vp_len, &patch, &measure);
+    return finish_turn(rc, &patch, &measure);
+}
+
+/* Flagged live reload (AM_RELOAD_FLAG_DIFF / AUTO_MIGRATE / FORCE_RESET) of the
+ * staged BC buffer, with an optional staged viewport AMEV. */
+AM_WASM_EXPORT(am_wasm_hot_reload_live)
+int32_t am_wasm_hot_reload_live(uint32_t bc_len, uint32_t vp_len, uint32_t flags) {
+    int32_t rc = check_ready(true);
+    if (rc != AM_OK) return rc;
+    if (bc_len > buf_caps[AM_WASM_BUF_BC] || vp_len > buf_caps[AM_WASM_BUF_AMEV]) return AM_ERR_INVALID;
+    out = (AmWasmOut){0};
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = am_app_hot_reload_live(app, input(AM_WASM_BUF_BC), bc_len,
+                                vp_len ? input(AM_WASM_BUF_AMEV) : NULL, vp_len, flags,
+                                &patch, &measure, NULL);
+    return finish_turn(rc, &patch, &measure);
+}
+
+/* AMDP v1: the base AMBC and then the AMDP are staged back to back in the AMEV
+ * buffer; the verified target AMBC is written to the BC buffer and borrowed
+ * through out.ptr/out.len, ready for am_wasm_hot_reload_live(out.len, ...). */
+AM_WASM_EXPORT(am_wasm_apply_delta)
+int32_t am_wasm_apply_delta(uint32_t base_len, uint32_t amdp_len) {
+    int32_t rc = check_ready(false);
+    if (rc != AM_OK) return rc;
+    if (base_len == 0U || amdp_len == 0U || base_len > buf_caps[AM_WASM_BUF_AMEV] ||
+        amdp_len > buf_caps[AM_WASM_BUF_AMEV] - base_len) {
+        return AM_ERR_INVALID;
+    }
+    out = (AmWasmOut){0};
+    const uint8_t *ev = input(AM_WASM_BUF_AMEV);
+    size_t len = 0U;
+    rc = am_bc_apply_delta(ev, base_len, ev + base_len, amdp_len,
+                           input(AM_WASM_BUF_BC), buf_caps[AM_WASM_BUF_BC], &len);
+    if (rc == AM_OK) {
+        out.ptr = buf_ptrs[AM_WASM_BUF_BC];
+        out.len = (uint32_t)len;
+    }
+    return finish(rc);
+}
+
+/* Checkpoint the committed State and record every committed step turn. */
+AM_WASM_EXPORT(am_wasm_tape_start)
+int32_t am_wasm_tape_start(void) {
+    int32_t rc = check_ready(false);
+    if (rc != AM_OK) return rc;
+    out = (AmWasmOut){0};
+    tape_recording = false;
+    AmWasmDevTape *t = tape_region();
+    if (t == NULL) return finish(AM_ERR_OOM);
+    am_memset(t, 0, sizeof(*t));
+    am_dev_tape_init(&t->tape);
+    dev_tape = t;
+    rc = am_dev_tape_checkpoint(&t->tape, app);
+    if (rc != AM_OK) {
+        am_dev_tape_init(&t->tape);
+        return finish(rc);
+    }
+    tape_recording = true;
+    return finish(AM_OK);
+}
+
+/* Stop recording; the tape stays replayable. */
+AM_WASM_EXPORT(am_wasm_tape_stop)
+int32_t am_wasm_tape_stop(void) {
+    if (app == NULL) return AM_ERR_INVALID;
+    tape_recording = false;
+    if (dev_tape != NULL) dev_tape->pending_len = 0U;
+    return AM_OK;
+}
+
+AM_WASM_EXPORT(am_wasm_tape_count)
+uint32_t am_wasm_tape_count(void) {
+    return app != NULL && dev_tape != NULL ? dev_tape->tape.turn_count : 0U;
+}
+
+/* Replay the checkpoint and recorded turns through the staged BC buffer's
+ * update(). On failure out.meta0 = turns replayed and out.meta1 = failed turn
+ * index + 1 (0 when the reload failed before any turn ran). */
+AM_WASM_EXPORT(am_wasm_tape_replay_reload)
+int32_t am_wasm_tape_replay_reload(uint32_t bc_len, uint32_t flags) {
+    int32_t rc = check_ready(true);
+    if (rc != AM_OK) return rc;
+    if (bc_len > buf_caps[AM_WASM_BUF_BC] || dev_tape == NULL || !dev_tape->tape.has_ckpt) {
+        return AM_ERR_INVALID;
+    }
+    out = (AmWasmOut){0};
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    AmTapeReplayReport rep = {0};
+    rep.failed_turn_idx = -1;
+    dev_tape->pending_len = 0U;
+    rc = am_dev_tape_replay_reload(app, &dev_tape->tape, input(AM_WASM_BUF_BC), bc_len, flags,
+                                   &patch, &measure, &rep);
+    if (rc < 0) {
+        out.meta0 = rep.turns_replayed;
+        out.meta1 = (uint32_t)(rep.failed_turn_idx + 1);
+    }
     return finish_turn(rc, &patch, &measure);
 }
 #endif

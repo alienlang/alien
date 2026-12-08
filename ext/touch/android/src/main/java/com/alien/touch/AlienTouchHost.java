@@ -391,6 +391,51 @@ public final class AlienTouchHost implements AutoCloseable {
     }
 
     /**
+     * Dev-only AmDevTape: checkpoint the committed State and record every committed
+     * gesture turn (up to 64) so hotReloadReplayTape can re-run them on edited code.
+     */
+    public int startGestureTape() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        return AlienJniBridge.nativeTapeStart(handle);
+    }
+
+    /** Dev-only: stop recording gestures; the recorded tape stays replayable. */
+    public int stopGestureTape() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        return AlienJniBridge.nativeTapeStop(handle);
+    }
+
+    /** Dev-only: number of recorded gesture turns (0 when no tape was started). */
+    public int gestureTapeCount() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return 0;
+        int n = AlienJniBridge.nativeTapeCount(handle);
+        return n < 0 ? 0 : n;
+    }
+
+    /**
+     * Dev-only: replay the checkpoint and recorded gestures through the new AMBC's
+     * update() and apply the final patch; a trapping turn rolls back to the prior frame.
+     * Pass RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE to survive State schema edits.
+     */
+    public int hotReloadReplayTape(byte[] ambc, int flags) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        turnInProgress = true;
+        try {
+            byte[] payload = AlienJniBridge.nativeTapeReplayReload(
+                handle, ambc, flags, scratchMeta, scratchReceipts);
+            int payloadLen = (payload != null) ? payload.length : 0;
+            scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
+            return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
+        } finally {
+            finishTurnCleanup();
+        }
+    }
+
+    /**
      * Bump hostMeasureEnvGen without sending EV_VIEWPORT immediately.
      * Any subsequent non-viewport turn whose response carries an older measureEnvGen
      * fails closed with AM_ABORT_VALIDATION and AM_ERR_MEASURE_ENV until a fresh
