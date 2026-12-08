@@ -485,9 +485,10 @@
       (t (values c (xcb-set st (nth 1 ins) (xct-data (list (xcb-reg st (nth 2 ins))))) 0 nil)))))
 
 ;; Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
-;; starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording its value number under "hpc" for
+;; starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
 ;; the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
-;; "hp", since a second copy of one value would otherwise become a second object over the same words.
+;; "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+;; value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
 (def xcb-hp-copy ((c xai-cfg-map) st (d i64) (hp i64) (idx i64))
   (let ((v (xcb-reg st hp))
         (vn (xcb-vn st hp)))
@@ -495,7 +496,7 @@
       (values c (xcb-set-vn st d (xct-with-po v nil) vn))
       (bind (c2 av) (xct-hp-copy c idx)
         (let ((st1 (xcb-set-vn (xcb-set-vn st d av (xcb-fresh idx)) hp (xct-with-po v nil) vn)))
-          (values c2 (vec (at st1 0) (at st1 1) (at st1 2) (put (at st1 3) "hpc" (list vn (xcb-fresh idx))))))))))
+          (values c2 (vec (at st1 0) (at st1 1) (at st1 2) (put (at st1 3) "hpc" vn))))))))
 
 ;; Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
 ;; h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
@@ -516,7 +517,7 @@
               (o (if (null vn) nil (get (at st 3) (cat "o" (str vn)))))
               (src (if (and (pairp o) (fx> (cdr o) 0)) (car o) nil))
               (fresh (and (not (null src))
-                          (or (xav-list-any-p (lambda (h) -> bool (equal h src)) (get-or (at st 3) "hpc" nil))
+                          (or (equal src (get (at st 3) "hpc"))
                               (and (not (null v0)) (xct-hp-fresh-p v0) (equal src (xcb-vn st0 hp))))))
               (st2 (xcb-set-vn st hp (xct-with-po v (if fresh 0 nil)) (if (null vn) (cat "c" (str idx)) vn))))
          (if fresh (vec (at st2 0) (at st2 1) (at st2 2) (del (at st2 3) "hpc")) st2))))))
