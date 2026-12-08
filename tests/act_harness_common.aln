@@ -1,0 +1,607 @@
+;;; tests/act_harness_common.aln -- Shared raw-socket and process helpers for the TCP actor wire harnesses
+;;; Used by tests/act_auth_check.aln and tests/act_tcp_check.aln. Every socket is on 127.0.0.1; nothing leaves the host.
+;;; Compile the importing harness with: build/alien --acr --lib-dir lib --file tests/act_auth_check.aln --out-elf <bin>
+
+(module act_harness_common
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import sh :as sh)
+  (import str :as s)
+  (export act-listener act-listener-handle act-listener-wrapper-pid act-listener-server-pid
+          act-listener-port act-listener-log
+          act-sleep-ms act-now-ms act-init act-parse-args act-find-qemu act-target-setup act-default-cookie act-child-env act-env-with
+          act-rand-bytes act-pack-u32-le act-pack-u64-le act-pack-i64-le act-pack-i64-le-str
+          act-mac act-frame-head act-frame act-frame-to act-int-payload act-str-payload-head act-str-frame
+          act-recvn act-write-all act-write-repeat act-greeting act-handshake act-close
+          act-wait-listen-port act-proc-done-p act-kill act-spawn-listener act-wait-listener
+          act-registry-start act-track act-forget act-cleanup
+          act-compile act-compile-all act-read-log act-log-has-line act-log-count-prefix act-log-head
+          act-time-rss act-count-dir act-exec-child)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Timing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Park the calling actor (or native main) for ms milliseconds without consuming any mailbox message.
+  (def act-sleep-ms ((ms i64)) -> bool !actors
+    (recv-match
+      ((:after ms) t)))
+
+  ;; Monotonic milliseconds, used for every wall-clock deadline in the harnesses.
+  (def act-now-ms () -> i64 !io
+    (fx/ (sys-time-ns) 1000000))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CLI and target setup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return a non-empty environment variable value or fallback when it is unset or empty.
+  (def- env-nonempty ((name str) (fallback str)) -> str !exec
+    (let ((v (sh/getenv name)))
+      (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+  ;; Print the shared usage line for harness name to stdout (help) or stderr (errors).
+  (def- print-usage ((name str) (to-err bool)) -> bool !io
+    (let ((u (cat "Usage: " name " [--target x86-64|aarch64] [work-dir]")))
+      (if to-err (print-err u) (print u))
+      t))
+
+  ;; Walk the argument list like the original POSIX scripts: options first, then at most one positional work dir.
+  (def- parse-args-loop ((name str) (args (list str)) (target str)) -> (vec any) !io
+    (if (null args)
+      (vec -1 target nil)
+      (let ((a (car args)))
+        (cond
+          ((or (equal a "-h") (equal a "--help")) (progn (print-usage name nil) (vec 0 target nil)))
+          ((equal a "--target")
+           (if (null (cdr args))
+             (progn (print-err "ERROR: --target requires x86-64|aarch64") (vec 2 target nil))
+             (parse-args-loop name (cddr args) (cadr args))))
+          ((s/starts-with a "--target=") (parse-args-loop name (cdr args) (sub a 9 (len a))))
+          ((equal a "--") (parse-positional name (cdr args) target))
+          ((and (fx> (len a) 0) (fx= (byte a 0) 45))
+           (progn (print-err (cat "ERROR: unknown option '" a "'")) (vec 2 target nil)))
+          (t (parse-positional name args target))))))
+
+  ;; Accept zero or one positional work dir; more is a usage error (exit 2).
+  (def- parse-positional ((name str) (args (list str)) (target str)) -> (vec any) !io
+    (cond
+      ((null args) (vec -1 target nil))
+      ((null (cdr args)) (vec -1 target (car args)))
+      (t (progn (print-usage name t) (vec 2 target nil)))))
+
+  ;; Parse [--target x86-64|aarch64] [--target=...] [work-dir] with the $TARGET env fallback.
+  ;; Returns #(rc target work-dir): rc -1 means continue, otherwise exit with rc (0 for --help, 2 for usage errors).
+  (def act-parse-args ((name str) (args (list str))) -> (vec any) (!io !exec)
+    (parse-args-loop name args (env-nonempty "TARGET" "x86-64")))
+
+  ;; Return path when it names an executable regular file, else nil.
+  (def- exe-or-nil ((path str)) -> (? str) !fs-ro
+    (if (and (sh/file-p path) (sh/exec-p path)) path nil))
+
+  ;; Locate qemu-aarch64 (or the -static build) on PATH, the system dirs, $HOME/.local/bin, or $HOME/bin, else nil.
+  (def act-find-qemu () -> (? str) (!fs-ro !exec)
+    (let ((q (sh/find-qemu-aarch64))
+          (home (env-nonempty "HOME" "")))
+      (cond
+        ((not (null q)) q)
+        ((equal home "") nil)
+        (t (or (exe-or-nil (cat home "/.local/bin/qemu-aarch64"))
+               (exe-or-nil (cat home "/.local/bin/qemu-aarch64-static"))
+               (exe-or-nil (cat home "/bin/qemu-aarch64"))
+               (exe-or-nil (cat home "/bin/qemu-aarch64-static")))))))
+
+  ;; Resolve the compiler entry and runner for target. Returns #(rc comp-call runner): rc -1 continues, 0 is a
+  ;; printed [SKIP] (no qemu-aarch64), 2 is an unknown target; runner is "" for native x86-64.
+  (def act-target-setup ((name str) (target str)) -> (vec any) (!io !fs-ro !exec)
+    (cond
+      ((equal target "x86-64") (vec -1 "xa-compile-air-m4b-elf-packed" ""))
+      ((equal target "aarch64")
+       (let ((q (act-find-qemu)))
+         (if (null q)
+           (progn (print (cat "[SKIP] " name " (aarch64): qemu-aarch64 not found")) (vec 0 "" ""))
+           (vec -1 "xa-compile-air-a64-to-elf-packed" q))))
+      (t (progn
+           (print-err (cat "ERROR: unknown TARGET '" target "' (expected x86-64 or aarch64)"))
+           (vec 2 "" "")))))
+
+  ;; The cookie every fixture process gets: $ALIEN_NODE_COOKIE, or the fixed 32-byte test cookie.
+  (def act-default-cookie () -> str !exec
+    (env-nonempty "ALIEN_NODE_COOKIE" "0123456789abcdef0123456789abcdef"))
+
+  ;; Environment overrides for fixture processes: loopback-only bind, C locale, and the harness cookie.
+  (def act-child-env ((cookie str))
+    (list (cons "ALIEN_NODE_BIND" "127.0.0.1") (cons "LC_ALL" "C") (cons "ALIEN_NODE_COOKIE" cookie)))
+
+  ;; Return env with the pair for name replaced by (name . val) (val nil unsets it), appended when absent.
+  (def act-env-with (env (name str) val)
+    (cond
+      ((null env) (list (cons name val)))
+      ((equal (car (car env)) name) (cons (cons name val) (cdr env)))
+      (t (cons (car env) (act-env-with (cdr env) name val)))))
+
+  ;; Render env pairs as /usr/bin/env arguments: every -u NAME unset (a nil value) first, then NAME=VALUE settings.
+  (def- env-argv (pairs (acc (list str))) -> (list str)
+    (append (env-unset-args pairs nil) (env-set-args pairs nil)))
+
+  ;; Collect -u NAME for each pair whose value is nil.
+  (def- env-unset-args (pairs (acc (list str))) -> (list str)
+    (cond
+      ((null pairs) (reverse acc))
+      ((null (cdr (car pairs))) (env-unset-args (cdr pairs) (cons (car (car pairs)) (cons "-u" acc))))
+      (t (env-unset-args (cdr pairs) acc))))
+
+  ;; Collect NAME=VALUE for each pair with a string value.
+  (def- env-set-args (pairs (acc (list str))) -> (list str)
+    (cond
+      ((null pairs) (reverse acc))
+      ((null (cdr (car pairs))) (env-set-args (cdr pairs) acc))
+      (t (env-set-args (cdr pairs) (cons (cat (car (car pairs)) "=" (cdr (car pairs))) acc)))))
+
+  ;; Create the private scratch dir parent/alien-act.XXXXXX (creating parent first); its path, or nil on failure.
+  (def act-init ((parent str)) -> (? str) (!fs !exec)
+    (if (not (sh/mkdir-p parent))
+      nil
+      (let* ((ex (sys-exec (list "mktemp" "-d" "--" (sh/path-join parent "alien-act.XXXXXX")) ""))
+             (d (s/trim (cadr ex))))
+        (if (and (fx= (car ex) 0) (fx> (len d) 0)) d nil))))
+
+  ;; Run argv (prefixed by runner when non-empty) with env pairs under a hard timeout of secs seconds.
+  ;; Returns #(rc stdout stderr) like sys-exec; a timeout reports rc 124 from timeout(1).
+  (def act-exec-child (env (runner str) (argv (list str)) (secs i64)) -> (vec any) (!fs-ro !exec)
+    (let ((full (if (equal runner "") argv (cons runner argv)))
+          (tbin (sh/sys-which "timeout")))
+      (if (null tbin)
+        (vec 127 "" "timeout not found")
+        (let ((ex (sys-exec (append (list "/usr/bin/env") (env-argv env nil)
+                                    (list tbin "-k" "2" "--" (str secs)) full) "")))
+          (vec (sh/norm-rc (car ex)) (cadr ex) (nth 2 ex))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Binary encoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return exactly n bytes from the OS CSPRNG (sys-random-bytes is capped at 256 bytes per call).
+  (def act-rand-bytes ((n i64)) -> str !fs-ro
+    (if (fx<= n 256)
+      (sys-random-bytes n)
+      (cat (sys-random-bytes 256) (act-rand-bytes (fx- n 256)))))
+
+  ;; Append the low k bytes of non-negative fixnum v to sb in little-endian order.
+  (def- push-le-bytes (sb (v i64) (k i64)) -> any
+    (if (fx<= k 0)
+      sb
+      (push-le-bytes (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx- k 1))))
+
+  ;; Pack n (0 <= n < 2^32) as 4 little-endian bytes.
+  (def act-pack-u32-le ((n i64)) -> str
+    (strbuf-to-str (push-le-bytes (strbuf-new 4) (fxand n 4294967295) 4)))
+
+  ;; Pack the unsigned 64-bit value hi * 2^32 + lo (each a 32-bit word) as 8 little-endian bytes.
+  (def act-pack-u64-le ((hi i64) (lo i64)) -> str
+    (cat (act-pack-u32-le lo) (act-pack-u32-le hi)))
+
+  ;; Multiply the little-endian byte list bs by 10 and add d modulo 2^64 (a carry out of byte 7 is dropped).
+  (def- bytes-mul10-add ((bs (list i64)) (carry i64) (acc (list i64))) -> (list i64)
+    (if (null bs)
+      (reverse acc)
+      (let ((v (fx+ (fx* (car bs) 10) carry)))
+        (bytes-mul10-add (cdr bs) (fxshr v 8) (cons (fxand v 255) acc)))))
+
+  ;; Two's-complement negate an 8-byte little-endian list: invert every byte, then add one with carry.
+  (def- bytes-negate ((bs (list i64)) (carry i64) (acc (list i64))) -> (list i64)
+    (if (null bs)
+      (reverse acc)
+      (let ((v (fx+ (fxxor (car bs) 255) carry)))
+        (bytes-negate (cdr bs) (fxshr v 8) (cons (fxand v 255) acc)))))
+
+  ;; Accumulate the decimal digits of s from index i into an 8-byte little-endian list, or nil on a non-digit.
+  (def- dec-digits-loop ((s str) (i i64) (bs (list i64))) -> (? (list i64))
+    (if (fx>= i (len s))
+      bs
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (dec-digits-loop s (fx+ i 1) (bytes-mul10-add bs (fx- c 48) nil))
+          nil))))
+
+  ;; Render a byte list as a string.
+  (def- bytes-str ((bs (list i64))) -> str
+    (strbuf-to-str (push-byte-list (strbuf-new 8) bs)))
+
+  ;; Append every byte of bs to sb.
+  (def- push-byte-list (sb (bs (list i64))) -> any
+    (if (null bs) sb (push-byte-list (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+  ;; Pack the decimal integer string dec as its exact 64-bit two's-complement little-endian 8-byte encoding.
+  ;; Byte-wise arithmetic never overflows a fixnum, so values such as 2^63-1 and -2^63 encode exactly; raises if malformed.
+  (def act-pack-i64-le-str ((dec str)) -> str
+    (let* ((neg (and (fx> (len dec) 0) (fx= (byte dec 0) 45)))
+           (start (if (or neg (and (fx> (len dec) 0) (fx= (byte dec 0) 43))) 1 0))
+           (mag (if (fx>= start (len dec)) nil (dec-digits-loop dec start (list 0 0 0 0 0 0 0 0)))))
+      (cond
+        ((null mag) (error (cat "act-pack-i64-le-str: not a decimal integer: " dec)))
+        (neg (bytes-str (bytes-negate mag 1 nil)))
+        (t (bytes-str mag)))))
+
+  ;; Pack fixnum n as 8 little-endian two's-complement bytes.
+  (def act-pack-i64-le ((n i64)) -> str
+    (act-pack-i64-le-str (str n)))
+
+  ;; HMAC-SHA256(cookie, label | a | b) as 32 raw bytes (the builtin already returns the raw digest).
+  (def act-mac ((cookie str) (label str) (a str) (b str)) -> str
+    (hmac-sha256 cookie (cat label a b)))
+
+  ;; Wire frame header to node 1 local pid k for a plen-byte payload: u32 payload length, u64 pid (hi word 1, lo word k).
+  (def act-frame-head ((k i64) (plen i64)) -> str
+    (cat (act-pack-u32-le plen) (act-pack-u64-le 1 k)))
+
+  ;; Wire frame to node 1 local pid k: the 12-byte header, then the payload.
+  (def act-frame-to ((k i64) (payload str)) -> str
+    (cat (act-frame-head k (len payload)) payload))
+
+  ;; Wire frame to node 1 local pid 1, the listener's main actor.
+  (def act-frame ((payload str)) -> str
+    (act-frame-to 1 payload))
+
+  ;; Wire tag 1 (int) payload for the decimal integer string dec, encoded as an exact 64-bit LE value.
+  (def act-int-payload ((dec str)) -> str
+    (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 1)) (act-pack-i64-le-str dec)))
+
+  ;; Wire tag 3 (string) payload header for an n-byte string body.
+  (def act-str-payload-head ((n i64)) -> str
+    (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 3)) (act-pack-u32-le n)))
+
+  ;; A full tag-3 string frame to local pid k whose body is n copies of the one-byte string ch.
+  (def act-str-frame ((k i64) (ch str) (n i64)) -> str
+    (act-frame-to k (cat (act-str-payload-head n) (s/repeat ch n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Socket I/O
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read until want bytes arrived (returning them), EOF (returning the short prefix), or the deadline (nil).
+  (def- recvn-loop ((fd i64) (want i64) (acc str) (deadline i64)) -> (? str) !io
+    (let ((left (fx- deadline (act-now-ms))))
+      (cond
+        ((fx>= (len acc) want) acc)
+        ((fx<= left 0) nil)
+        (t (let ((d (net/acr-tcp-read-opt fd (fx- want (len acc)) left)))
+             (cond
+               ((null d) nil)
+               ((fx= (len d) 0) acc)
+               (t (recvn-loop fd want (cat acc d) deadline))))))))
+
+  ;; Read exactly n bytes from fd within timeout-ms: the bytes, a short string on EOF, or nil on timeout/error.
+  (def act-recvn ((fd i64) (n i64) (timeout-ms i64)) -> (? str) !io
+    (recvn-loop fd n "" (fx+ (act-now-ms) timeout-ms)))
+
+  ;; Write data from offset off in 256 KiB chunks, each chunk bounded by timeout-ms of no progress.
+  (def- write-loop ((fd i64) (data str) (off i64) (timeout-ms i64)) -> bool !io
+    (if (fx>= off (len data))
+      t
+      (let* ((end (if (fx< (len data) (fx+ off 262144)) (len data) (fx+ off 262144)))
+             (w (net/acr-tcp-write-opt fd (if (and (fx= off 0) (fx= end (len data))) data (sub data off end))
+                                       timeout-ms)))
+        (if (null w) nil (write-loop fd data end timeout-ms)))))
+
+  ;; Write all of data to fd (like socket.sendall with a per-send timeout); t on success, nil on timeout/error.
+  (def act-write-all ((fd i64) (data str) (timeout-ms i64)) -> bool !io
+    (write-loop fd data 0 timeout-ms))
+
+  ;; Write chunk n times (a bulk stream such as a large frame body); t when every copy was written.
+  (def act-write-repeat ((fd i64) (chunk str) (n i64) (timeout-ms i64)) -> bool !io
+    (cond
+      ((fx<= n 0) t)
+      ((act-write-all fd chunk timeout-ms) (act-write-repeat fd chunk (fx- n 1) timeout-ms))
+      (t nil)))
+
+  ;; Close fd, ignoring a nil (never opened) descriptor.
+  (def act-close (fd) -> bool !io
+    (if (null fd) t (net/acr-tcp-close fd)))
+
+  ;; Connect to 127.0.0.1:port and read the 40-byte ALNODE02 greeting. Returns #(fd ns) or nil (fd closed).
+  (def act-greeting ((port i64) (timeout-ms i64)) -> (? (vec any)) !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port timeout-ms)))
+      (if (null fd)
+        nil
+        (let ((g (act-recvn fd 40 timeout-ms)))
+          (if (and (not (null g)) (fx= (len g) 40) (equal (sub g 0 8) "ALNODE02"))
+            (vec fd (sub g 8 40))
+            (progn (net/acr-tcp-close fd) nil))))))
+
+  ;; Full client handshake (greeting, Nc | MAC_C, verify MAC_S) on 127.0.0.1:port; returns the fd or nil.
+  (def act-handshake ((port i64) (cookie str) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
+    (let ((g (act-greeting port timeout-ms)))
+      (if (null g)
+        nil
+        (let* ((fd (at g 0))
+               (ns (at g 1))
+               (nc (act-rand-bytes 32))
+               (ok-w (act-write-all fd (cat nc (act-mac cookie "ALNODE-C" ns nc)) timeout-ms))
+               (r (if ok-w (act-recvn fd 32 timeout-ms) nil)))
+          (if (and (not (null r)) (equal r (act-mac cookie "ALNODE-S" nc ns)))
+            fd
+            (progn (net/acr-tcp-close fd) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; /proc readiness and process state
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluate expr under xa-try, yielding its value or fallback when it raises (a process may vanish mid-scan).
+  (defmacro try-or (expr fallback)
+    `(let ((r# (xa-try (lambda () ,expr))))
+       (if (equal (at r# 0) 'ok) (at r# 1) ,fallback)))
+
+  ;; Collect the inode strings of every socket:[<inode>] fd link of process pid.
+  (def- socket-inodes ((pid i64)) -> (list str) (!fs-ro !try)
+    (let* ((dir (cat "/proc/" (str pid) "/fd"))
+           (names (try-or (sys-readdir dir) nil)))
+      (socket-inodes-loop dir names nil)))
+
+  ;; Accumulate socket inodes from the fd entry names of dir.
+  (def- socket-inodes-loop ((dir str) names (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null names)
+      acc
+      (let ((l (try-or (sys-readlink (cat dir "/" (car names))) nil)))
+        (if (and (stringp l) (s/starts-with l "socket:[") (fx> (len l) 9))
+          (socket-inodes-loop dir (cdr names) (cons (sub l 8 (fx- (len l) 1)) acc))
+          (socket-inodes-loop dir (cdr names) acc)))))
+
+  ;; Parse a hex string to an integer, or -1 on a non-hex digit.
+  (def- hex-val ((h str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len h))
+      acc
+      (let* ((c (byte h i))
+             (d (cond
+                  ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                  ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                  ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                  (t -1))))
+        (if (fx< d 0) -1 (hex-val h (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+  ;; Scan /proc/net/tcp rows for a LISTEN (0A) socket on 127.0.0.1 whose inode is in inodes; port or nil.
+  (def- tcp-table-port (rows (inodes (list str))) -> (? i64)
+    (if (null rows)
+      nil
+      (let ((f (s/split-ws (car rows))))
+        (if (and (fx>= (len f) 10) (equal (nth 3 f) "0A") (s/starts-with (nth 1 f) "0100007F:")
+                 (member (nth 9 f) inodes))
+          (hex-val (sub (nth 1 f) 9 (len (nth 1 f))) 0 0)
+          (tcp-table-port (cdr rows) inodes)))))
+
+  ;; Poll until process pid owns a 127.0.0.1 LISTEN socket or the deadline passes (or the process has exited).
+  (def- wait-port-loop ((pid i64) (deadline i64)) -> (? i64) (!io !fs-ro !try !actors)
+    (if (or (fx> (act-now-ms) deadline) (act-proc-done-p pid))
+      nil
+      (let* ((inodes (socket-inodes pid))
+             (rows (if (null inodes) nil (cdr (s/split-lines (try-or (read-file "/proc/net/tcp") "")))))
+             (port (tcp-table-port rows inodes)))
+        (if (null port)
+          (progn (act-sleep-ms 50) (wait-port-loop pid deadline))
+          port))))
+
+  ;; Wait up to 15 s for pid's own listening socket (no probe connection, which would consume a handshake slot).
+  (def act-wait-listen-port ((pid i64)) -> (? i64) (!io !fs-ro !try !actors)
+    (wait-port-loop pid (fx+ (act-now-ms) 15000)))
+
+  ;; True when pid has exited: its /proc entry is gone or the process is a zombie (state Z) awaiting reaping.
+  (def act-proc-done-p ((pid i64)) -> bool (!fs-ro !try)
+    (let* ((st (try-or (read-file (cat "/proc/" (str pid) "/stat")) ""))
+           (rp (s/last-index-of st ")")))
+      (or (fx< rp 0) (fx>= (fx+ rp 2) (len st))
+          (fx= (byte st (fx+ rp 2)) 90) (fx= (byte st (fx+ rp 2)) 88))))
+
+  ;; Send signal sig (e.g. "TERM", "KILL") to pid via kill(1); t when the signal was delivered.
+  (def act-kill ((pid i64) (sig str)) -> bool !exec
+    (if (fx<= pid 0)
+      nil
+      (fx= (car (sys-exec (list "kill" (cat "-" sig) (str pid)) "")) 0)))
+
+  ;; Count the entries of directory dir (e.g. /proc/<pid>/task threads), or -1 when it cannot be read.
+  (def act-count-dir ((dir str)) -> i64 (!fs-ro !try)
+    (let ((xs (try-or (sys-readdir dir) 'none)))
+      (if (equal xs 'none) -1 (len xs))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Listener lifecycle and cleanup registry
+  ;; ---------------------------------------------------------------------------
+
+  ;; A launched fixture: proc-spawn handle, its direct child pid, the real server pid (differs under time -v),
+  ;; the bound loopback port, and the combined stdout/stderr log path.
+  (struct act-listener (handle i64) (wrapper-pid i64) (server-pid i64) (port i64) (log str))
+
+  ;; Registry actor loop holding the tracked listeners; answers 'list requests and drops forgotten handles.
+  (def- registry-loop (items) (!actors)
+    (recv-match
+      ((list 'track l) (registry-loop (cons l items)))
+      ((list 'forget h) (registry-loop (remove-handle items h nil)))
+      ((list 'list from) (progn (send from (list 'tracked items)) (registry-loop items)))
+      ('stop t)))
+
+  ;; Drop every listener with proc handle h from items.
+  (def- remove-handle (items (h i64) acc)
+    (cond
+      ((null items) (reverse acc))
+      ((fx= (act-listener-handle (car items)) h) (remove-handle (cdr items) h acc))
+      (t (remove-handle (cdr items) h (cons (car items) acc)))))
+
+  ;; Start the cleanup registry so every launched fixture is killed and reaped even if a check raises.
+  (def act-registry-start () (!actors)
+    (spawn registry-loop (list nil)))
+
+  ;; Record listener l in registry reg.
+  (def act-track (reg l) -> bool !actors
+    (progn (send reg (list 'track l)) t))
+
+  ;; Forget listener l (already reaped) in registry reg.
+  (def act-forget (reg l) -> bool !actors
+    (progn (send reg (list 'forget (act-listener-handle l))) t))
+
+  ;; Parse a short (at most 18 digit) decimal string as a non-negative fixnum, or -1 when empty or malformed.
+  (def- small-uint ((d str)) -> i64
+    (if (or (fx= (len d) 0) (fx> (len d) 18) (not (s/digits-p d))) -1 (small-uint-loop d 0 0)))
+
+  ;; Accumulate the decimal value of digit string d from index i.
+  (def- small-uint-loop ((d str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len d)) acc (small-uint-loop d (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte d i) 48)))))
+
+  ;; Read pid (the first decimal line) from pidfile, polling up to 15 s while it is still empty; nil on timeout.
+  (def- read-pidfile ((path str) (deadline i64)) -> (? i64) (!io !fs-ro !try !actors)
+    (let* ((txt (try-or (read-file path) ""))
+           (line (s/trim txt))
+           (n (small-uint line)))
+      (cond
+        ((and (s/ends-with txt "\n") (fx> n 0)) n)
+        ((fx> (act-now-ms) deadline) nil)
+        (t (progn (act-sleep-ms 20) (read-pidfile path deadline))))))
+
+  ;; Shell trampoline: record $$ in $1, redirect stdout/stderr to $2 and stdin from /dev/null, then exec the rest.
+  (def- outer-script () -> str
+    "printf '%s\\n' \"$$\" > \"$1\" || exit 125; log=$2; shift 2; exec \"$@\" > \"$log\" 2>&1 < /dev/null")
+
+  ;; Inner time -v trampoline that records the real server pid in $1 before exec, as in the original harness.
+  (def- timed-script () -> str
+    "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\"")
+
+  ;; Build the proc-spawn argv for a plain or timed (GNU time -v, capturing max RSS in the log) listener.
+  (def- listener-argv (env (log str) (bin str) (timed bool) (runner str)) -> (list str)
+    (let* ((cmd (append (if (equal runner "") nil (list runner)) (list bin "--call" "main" "--args" "(0)")))
+           (inner (if timed
+                    (append (list "/usr/bin/time" "-v" "/bin/sh" "-c" (timed-script) "sh" (cat log ".pid")) cmd)
+                    cmd)))
+      (append (list "/usr/bin/env") (env-argv env nil)
+              (list "/bin/sh" "-c" (outer-script) "sh" (cat log ".wpid") log) inner)))
+
+  ;; Launch fixture bin (mode 'plain or 'timed) with its output in log and wait for its loopback listening port.
+  ;; Returns the tracked act-listener, or nil after printing a FAIL line (the process stays tracked for cleanup).
+  (def act-spawn-listener (reg env (log str) (bin str) (mode sym) (runner str)) -> any (!io !fs-ro !exec !try !actors)
+    (let* ((timed (equal mode 'timed))
+           (h (proc-spawn (listener-argv env log bin timed runner)))
+           (t0 (act-now-ms))
+           (wpid (read-pidfile (cat log ".wpid") (fx+ t0 15000)))
+           (spid (if (and timed (not (null wpid))) (read-pidfile (cat log ".pid") (fx+ t0 15000)) wpid))
+           (l0 (make-act-listener h (if (null wpid) -1 wpid) (if (null spid) -1 spid) -1 log))
+           (_t (act-track reg l0))
+           (port (if (null spid) nil (act-wait-listen-port spid))))
+      (if (null port)
+        (progn
+          (print (cat "FAIL: listener " bin " did not become ready (log: " (act-log-head log 400) ")"))
+          nil)
+        (let ((l (act-listener-with-port l0 port)))
+          (progn (act-forget reg l0) (act-track reg l) l)))))
+
+  ;; Poll the direct child until it exits or the deadline passes; t when it is done.
+  (def- wait-done-loop ((pid i64) (deadline i64)) -> bool (!io !fs-ro !try !actors)
+    (cond
+      ((act-proc-done-p pid) t)
+      ((fx> (act-now-ms) deadline) nil)
+      (t (progn (act-sleep-ms 50) (wait-done-loop pid deadline)))))
+
+  ;; Reap a proc handle whose child has no known pid, bounding the wait with a killable helper actor.
+  (def- reap-unknown ((h i64)) -> i64 (!exec !actors)
+    (let* ((me (self))
+           (w (spawn (lambda () (send me (list 'reaped h (proc-wait h)))) nil)))
+      (recv-match
+        ((list 'reaped hh rc) :when (equal hh h) rc)
+        ((:after 5000) (progn (sup/exit-actor w 'kill) -1)))))
+
+  ;; Wait up to timeout-ms for listener l to exit, then reap it and forget it in reg. Returns its exit status, or nil
+  ;; when it is still running (it stays tracked).
+  (def act-wait-listener (reg l (timeout-ms i64)) -> (? i64) (!io !fs-ro !exec !try !actors)
+    (let ((wpid (act-listener-wrapper-pid l)))
+      (cond
+        ((fx<= wpid 0)
+         (let ((rc (reap-unknown (act-listener-handle l)))) (progn (act-forget reg l) rc)))
+        ((wait-done-loop wpid (fx+ (act-now-ms) timeout-ms))
+         (let ((rc (proc-wait (act-listener-handle l)))) (progn (act-forget reg l) rc)))
+        (t nil))))
+
+  ;; Signal, wait for, and reap every listener still tracked in reg (TERM, then KILL after 3 s), then stop reg.
+  (def act-cleanup (reg) -> bool (!io !fs-ro !exec !try !actors)
+    (progn
+      (send reg (list 'list (self)))
+      (let ((items (recv-match
+                     ((list 'tracked xs) xs)
+                     ((:after 5000) nil))))
+        (progn
+          (cleanup-signal items "TERM")
+          (cleanup-reap reg items)
+          (send reg 'stop)
+          t))))
+
+  ;; Send sig to the wrapper and server of every listener in items.
+  (def- cleanup-signal (items (sig str)) -> bool !exec
+    (if (null items)
+      t
+      (let ((l (car items)))
+        (progn
+          (act-kill (act-listener-server-pid l) sig)
+          (if (fx= (act-listener-server-pid l) (act-listener-wrapper-pid l)) nil (act-kill (act-listener-wrapper-pid l) sig))
+          (cleanup-signal (cdr items) sig)))))
+
+  ;; Reap every listener in items, escalating to SIGKILL for any that ignores TERM for 3 s.
+  (def- cleanup-reap (reg items) -> bool (!io !fs-ro !exec !try !actors)
+    (if (null items)
+      t
+      (let ((l (car items)))
+        (progn
+          (if (null (act-wait-listener reg l 3000))
+            (progn (cleanup-signal (list l) "KILL") (act-wait-listener reg l 5000))
+            nil)
+          (cleanup-reap reg (cdr items))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fixture compilation and log inspection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compile fixture src to out with compiler comp and entry call; prints a FAIL line and returns nil on error.
+  (def act-compile ((comp str) (call str) (src str) (out str)) -> bool (!io !exec)
+    (let ((ex (sys-exec (list comp "--call" call "--aln-file-arg" src "--out-elf" out) "")))
+      (if (fx= (car ex) 0)
+        t
+        (progn (print (cat "FAIL: compile " src ": " (s/trunc (cat (cadr ex) (nth 2 ex)) 400 "..."))) nil))))
+
+  ;; Write each (name . source) fixture to dir/name.aln and compile it to dir/name; t when all compiled.
+  (def act-compile-all ((comp str) (call str) (dir str) fixtures) -> bool (!io !fs !exec)
+    (if (null fixtures)
+      t
+      (let* ((name (car (car fixtures)))
+             (src (sh/path-join dir (cat name ".aln")))
+             (_w (write-file src (cdr (car fixtures)))))
+        (if (act-compile comp call src (sh/path-join dir name))
+          (act-compile-all comp call dir (cdr fixtures))
+          nil))))
+
+  ;; Read a log file, or "" when it is absent or unreadable.
+  (def act-read-log ((path str)) -> str (!fs-ro !try)
+    (try-or (read-file path) ""))
+
+  ;; The first n bytes of a log file, for FAIL diagnostics.
+  (def act-log-head ((path str) (n i64)) -> str (!fs-ro !try)
+    (let ((t0 (act-read-log path)))
+      (if (fx> (len t0) n) (sub t0 0 n) t0)))
+
+  ;; True when text has a line exactly equal to line.
+  (def act-log-has-line ((text str) (line str)) -> bool
+    (if (member line (s/split-lines text)) t nil))
+
+  ;; Count the lines of text that start with prefix.
+  (def act-log-count-prefix ((text str) (prefix str)) -> i64
+    (count-prefix-loop (s/split-lines text) prefix 0))
+
+  ;; Accumulate the number of lines starting with prefix.
+  (def- count-prefix-loop (lines (prefix str) (n i64)) -> i64
+    (if (null lines)
+      n
+      (count-prefix-loop (cdr lines) prefix (if (s/starts-with (car lines) prefix) (fx+ n 1) n))))
+
+  ;; Extract GNU time -v "Maximum resident set size (kbytes): N" from text, or nil when absent.
+  (def act-time-rss ((text str)) -> (? i64)
+    (let* ((key "Maximum resident set size (kbytes): ")
+           (i (string-find text key 0)))
+      (if (fx< i 0)
+        nil
+        (let* ((st (fx+ i (len key)))
+               (nl (string-find text "\n" st))
+               (v (small-uint (s/trim (sub text st (if (fx< nl 0) (len text) nl))))))
+          (if (fx< v 0) nil v))))))

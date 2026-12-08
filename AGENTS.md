@@ -174,7 +174,7 @@ Keep test and formal-verification coverage comprehensive, fast, and free of sile
   - Cold bootstrap and fresh-host setup before `build/alien-compiler` exists (`tools/bootstrap/stage0_vm.c`, `tools/scripts/setup-deps.sh`).
   - The top-level `Makefile` build facade.
   - Multi-language comparison baselines (`bench/mini_alien.{c,py,rs,go,erl,js}`) and Lean 4 proof files (`bench/verify/*.lean`).
-  - Independent raw-socket adversarial wire-protocol tests (`tests/{act_auth,act_tcp,node_auth}_check.sh`).
+  - Independent raw-socket adversarial wire-protocol tests (`tests/node_auth_check.sh`).
 - **Opt-In Library Extensions, Zero Core Bloat**: Add any missing non-core-system scripting APIs to opt-in modules under `lib/` rather than enlarging the embedded standard library or compiler runtime. Keep every `.aln` script compliant with `alien-fmt --check` and docblock rules.
 
 

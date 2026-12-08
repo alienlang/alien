@@ -815,7 +815,10 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_c() -> list[str]:
         "tests/queue_rely_test.aln",
         "tests/queue_rely_edge_test.aln",
         "tests/textidx_test.aln",
-        "tests/textidx_edge_test.aln"
+        "tests/textidx_edge_test.aln",
+        "tests/act_harness_common.aln",
+        "tests/act_auth_check.aln",
+        "tests/act_tcp_check.aln"
     ]
 
 # Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.

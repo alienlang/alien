@@ -1789,23 +1789,41 @@ def xrt_run_verify_cmd(repo_root: str, need_cd: bool, script_path: str, extra_ar
     else:
         return xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", extra_args))
 
-# Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
+# Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+# build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
 # !caps: (!fs-ro !exec)
 def xrt_tcp_check(repo_root: str, need_cd: bool, script_path: str, kind: str, be: str) -> XrtCmdRes:
     is_wire = al_equal(kind, "wire")
     label_base = ("tcp-wire-and-mailbox-cap" if al_truthy(is_wire) else "tcp-handshake-negative-auth")
-    sh_rel = ("tests/act_tcp_check.sh" if al_truthy(is_wire) else "tests/act_auth_check.sh")
+    src_rel = ("tests/act_tcp_check.aln" if al_truthy(is_wire) else "tests/act_auth_check.aln")
     pfx = ("acttcp" if al_truthy(is_wire) else "actauth")
-    if ((not al_equal(be, "aarch64")) and (xrt_which_in_path("python3", script_path) is None)):
-        return [0, ("[SKIP] " + label_base + " (" + be + "): python3 not found\n"), ""]
+    td = sh.mktemp_dir(pfx)
+    if (td is None):
+        return [1, "", (label_base + ": failed to create temp dir\n")]
     else:
-        td = sh.mktemp_dir(pfx)
-        if (td is None):
-            return [1, "", (label_base + ": failed to create temp dir\n")]
-        else:
-            res = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("TARGET", be)], xrt_sh_script(sh_rel, [td]))
-            sh.rm_rf(td)
-            return res
+        bin = sh.path_join(td, "harness")
+        envp = [cons("PATH", script_path), cons("TARGET", be)]
+        cres = xrt_exec_in_repo(repo_root, need_cd, envp, [
+            sh.path_join(repo_root, "build/alien"),
+            "--acr",
+            "--lib-dir",
+            "lib",
+            "--file",
+            src_rel,
+            "--out-elf",
+            bin
+        ])
+        res = (
+            xrt_exec_in_repo(repo_root, need_cd, envp, [bin, "--target", be, td])
+            if al_num_eq(al_at(cres, 0), 0)
+            else [
+                al_at(cres, 0),
+                al_at(cres, 1),
+                (label_base + " (" + be + "): failed to build " + src_rel + "\n" + al_at(cres, 2))
+            ]
+        )
+        sh.rm_rf(td)
+        return res
 
 # Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
 # !caps: (!fs-ro !exec)

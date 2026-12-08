@@ -171,6 +171,35 @@
 ;; Gate 1: Out-of-Core mmap-Backed TBE Tables (TBE_MMAP_OPEN)
 ;; ===========================================================================
 
+;; Packs the 64 little-endian IEEE-754 f32 lanes base + 0.01 * d (d = 0..63, rounded once from f64) of one sparse row.
+(def sparse-row-bytes-loop (sb (base f64) (d i64))
+  (if (fx>= d 64)
+    (strbuf-to-str sb)
+    (sparse-row-bytes-loop (strbuf-push-u32! sb (bc/f32-to-bits (f64+ base (f64* 0.01 (f64 d))))) base (fx+ d 1))))
+
+;; Writes each (row . base) row of 64 f32 lanes at byte offset row * 64 * 4 of fd; returns the number of short writes.
+(def write-sparse-rows-loop (fd rows bad) (!fs)
+  (if (null rows)
+    bad
+    (let* ((r (car (car rows)))
+           (bytes (sparse-row-bytes-loop (strbuf-new 256) (cdr (car rows)) 0))
+           (w (fd-pwrite fd bytes (fx* r 256))))
+      (write-sparse-rows-loop fd (cdr rows) (if (fx= w 256) bad (fx+ bad 1))))))
+
+;; Creates the sparse 1 GiB Gate 1e fixture (pure Alien, no host tools): truncate to size-bytes, then write 4 known
+;; rows. Returns 0 on success or a negative errno / positive short-write count.
+(def write-sparse-tbe-file! (path size-bytes) (!fs)
+  (let ((fd (fd-open path 22 420)))
+    (if (fx< fd 0)
+      fd
+      (let* ((tr (fd-ftruncate fd size-bytes))
+             (bad (if (fx< tr 0) 1 (write-sparse-rows-loop fd (list (cons 0 1.0) (cons 100000 2.5) (cons 2000000 -3.25) (cons 4194303 7.5)) 0)))
+             (cl (fd-close fd)))
+        (cond
+          ((fx< tr 0) tr)
+          ((fx< cl 0) cl)
+          (t bad))))))
+
 ;; Runs Gate 1 covering f32/bf16/f16/u8 mmap parity, RO/writable guards, validation, and 1 GiB RSS.
 (def test-gate1-mmap-tbe! (sess tmpdir) (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 1] Out-of-core mmap-backed TBE tables (f32/bf16/f16/u8, guards, 1 GiB RSS)...")
@@ -523,24 +552,16 @@
       (rt/rt-free sess hm-qtr)
       (rt/rt-free sess hm-tr))
 
-    ;; 1e. Multi-GB (1.0 GiB) out-of-core mmap TBE lookup with low RSS proof. The sparse fixture is written
-    ;; by /usr/bin/python3, an optional host tool: report [SKIP] instead of failing when it is absent.
-    (if (not (sh/exec-p "/usr/bin/python3"))
-      (print "[SKIP] Gate 1e 1 GiB mmap TBE lookup: /usr/bin/python3 not found")
+    ;; 1e. Multi-GB (1.0 GiB) out-of-core mmap TBE lookup with low RSS proof. The sparse fixture is written in pure
+    ;; Alien (fd-open + fd-ftruncate + fd-pwrite), so this gate never skips.
+    (progn
       (let* ((big-rows 4194304)
              (big-dim 64)
              (big-numel (fx* big-rows big-dim))
              (big-bytes (fx* big-numel 4))
              (p-big (sh/path-join tmpdir "tbe_1gb.bin"))
-             ;; Create sparse 1 GiB file and write 4 scattered known rows via /usr/bin/python3.
-             (prep-py (cat "import struct\n"
-                           "with open('" p-big "', 'wb') as f:\n"
-                           "    f.truncate(" (str big-bytes) ")\n"
-                           "    for r, base in [(0, 1.0), (100000, 2.5), (2000000, -3.25), (4194303, 7.5)]:\n"
-                           "        f.seek(r * 64 * 4)\n"
-                           "        f.write(struct.pack('<64f', *[base + 0.01 * d for d in range(64)]))\n"))
-             (pr (sh/exec-cmd (list "/usr/bin/python3" "-c" prep-py) "")))
-        (assert-eq "prep-1gb rc" 0 (at pr 0))
+             (prep (write-sparse-tbe-file! p-big big-bytes)))
+        (assert-eq "prep-1gb rc" 0 prep)
         (let* ((pid (parse-daemon-pid (rt/rtsession-dir sess)))
                (rss-before (if (null pid) -1 (read-proc-rss-kb! pid)))
                (hm-big (assert-ok "mmap-1gb" (rt/rt-tbe-mmap-open sess p-big "f32" big-numel nil)))
