@@ -696,4 +696,126 @@
   (test-events)
   (test-channels)
   (test-router)
+  (test-incremental)
   42)
+
+;; ---------------------------------------------------------------------------
+;; 8. Incremental snapshot reuse and lazy root
+;; ---------------------------------------------------------------------------
+
+;; Compare the incremental result to a full snapshot and apply the returned patch to the DOM model.
+(def- incremental ((label str) (old lc/LiveSnap) (tree lc/LiveTree) (cap i64)) -> (pair lc/LiveSnap lc/LivePatch)
+  (let* ((s (schema)) (fresh (must label (lc/live-snapshot tree s cap)))
+         (r (must label (ld/live-diff old tree s cap))) (n (car r)) (p (cdr r))
+         (bytes (lc/livesnap-html n)))
+    (chk (cat label ": lazy root bytes") (and (fx= (lc/livesnap-bytes fresh) (len bytes))
+                                          (fx= (lc/livesnap-bytes n) (len bytes)) (equal bytes (lc/livesnap-html fresh))))
+    (chk (cat label ": exact patch") (equal (patch-fold-sha "" p) (patch-fold-sha "" (ld/live-diff-snaps old fresh))))
+    (match p
+      ((lc/LivePatchResync) r)
+      ((lc/LivePatchOps ops _)
+       (chk (cat label ": incremental patch is DOM-equivalent")
+         (equal (model-str (apply-ops (model-of (lc/livesnap-html old)) ops) "") bytes))
+       r))))
+
+;; Require the identical diagnostic from both render paths, with no patch returned on error.
+(def- incremental-error ((old lc/LiveSnap) (tree lc/LiveTree) (s lc/LiveSchema) (cap i64) (why str)) -> bool
+  (chk why
+    (and (match (lc/live-snapshot tree s cap) ((res/Err e) (equal (lc/live-err-msg e) why)) (_ nil))
+         (match (ld/live-diff old tree s cap) ((res/Err e) (equal (lc/live-err-msg e) why)) (_ nil)))))
+
+;; Two compatible regions make a tail move look like truncation plus append in both lockstep scans.
+(def- test-incremental-moves () -> bool
+  (let* ((a (slot "a" 'div "A")) (b (slot "b" 'div "B")) (x (slot "x" 'div "X"))
+         (before (lc/make-livetree (list (region "left" 'div (list a x)) (region "right" 'div (list b)))))
+         (old (snap before))
+         (after (lc/make-livetree (list (region "left" 'div (list a)) (region "right" 'div (list b x)))))
+         (control (lc/make-livetree (list (region "left" 'div (list a)) (region "right" 'div (list b (slot "y" 'div "X"))))))
+         (moved (incremental "tail move" old after 262144))
+         (left (car (lc/livesnap-regions old))) (right (car (cdr (lc/livesnap-regions (car moved))))))
+    (and (chk "tail move uses the original slot object" (eq (car (cdr (lc/snapregion-slots left))) (car (cdr (lc/snapregion-slots right)))))
+         (chk "tail move requires top update" (equal (kinds (cdr moved)) "update:"))
+         (chk "reverse tail move requires top update" (equal (kinds (cdr (incremental "reverse move" (car moved) before 262144))) "update:"))
+         (chk "unrelated tail edits keep op order" (equal (kinds (cdr (incremental "tail edits" old control 262144))) "remove:x append:right")))))
+
+;; Rebuilt but equal inputs reuse a slot, and escaped wrapper attributes produce the exact standalone shell.
+(def- test-incremental-shell () -> bool
+  (let* ((attrs (list (lc/LAttr 'class "<>&\"") (lc/LData "ref" "&") (lc/LOn 'click "add") (lc/LField "title" "x")))
+         (tree (lc/make-livetree (list (region "r" 'div (list (lc/make-livefragment "x" 'div attrs (el-body 'span "note" ">")))))))
+         (old (snap tree))
+         (old-slot (car (lc/snapregion-slots (car (lc/livesnap-regions old)))))
+         (rebuilt (lc/make-livetree (list (region "r" 'div (list (lc/make-livefragment "x" 'div
+                     (list (lc/LAttr 'class "<>&\"") (lc/LData "ref" "&") (lc/LOn 'click "add") (lc/LField "title" "x"))
+                     (el-body 'span "note" ">")))))))
+         (same (incremental "rebuilt inputs" old rebuilt (lc/livesnap-bytes old)))
+         (new-slot (car (lc/snapregion-slots (car (lc/livesnap-regions (car same)))))))
+    (and (chk "rebuilt slot is reused" (eq old-slot new-slot))
+         (chk "rebuilt slot produces no ops" (fx= (ld/live-patch-op-count (cdr same)) 0))
+         (chk "captured shell equals standalone shell" (equal (lc/snapslot-shell new-slot)
+                   (html/safehtml-bytes (must "shell" (lc/live-render-shell 'div "x" attrs)))))
+         (incremental-error old rebuilt (lc/make-liveschema nil) 262144 "slot x: attribute names an action or field outside the schema"))))
+
+;; Reused ids and keys participate in global uniqueness, but removed slots no longer own them.
+(def- test-incremental-claims () -> bool
+  (let* ((x (lc/make-livefragment "x" 'div nil (el-body 'span "note" "old")))
+         (y (lc/make-livefragment "y" 'div nil (el-body 'span "note" "new")))
+         (r (region "r" 'div (list x))) (s (region "s" 'div (list y))) (old (snap (lc/make-livetree (list r))))
+         (schema0 (schema)))
+    (incremental "id released" old (lc/make-livetree (list s)) 262144)
+    (and (incremental-error old (lc/make-livetree (list r (region "x" 'div nil))) schema0 262144 "invalid or duplicate key x")
+         (incremental-error old (lc/make-livetree (list r s)) schema0 262144 "duplicate u- id")
+         (incremental-error old (lc/make-livetree (list s r)) schema0 262144 "duplicate u- id"))))
+
+;; Cached slots count against fresh budgets, with the same first-error order as a cold snapshot.
+(def- test-incremental-limits () -> bool
+  (let* ((ss (slots-n "k" 0 512 'li nil)) (r (region "r" 'ul ss)) (old (snap (lc/make-livetree (list r))))
+         (bytes (lc/livesnap-bytes old)) (s (schema)))
+    (and (incremental-error old (lc/make-livetree (list r (region "Bad" 'div nil))) s (fx- bytes 1) "render larger than the mount's cap")
+         (incremental-error old (lc/make-livetree (list r (region "Bad" 'div nil))) s bytes "invalid or duplicate key Bad")
+         (incremental-error old (lc/make-livetree (list (region "r" 'ul (append ss (list (car ss)))))) s 262144 "more than 512 slots")
+         (incremental-error old (lc/make-livetree (list (region "r" 'div ss))) s 262144 "slot tag li refused under div")
+         (incremental-error old (lc/make-livetree (list (region "r" 'ul (list (slot "k0" 'li (fill "x" 65536))))))
+           s 262144 "slot k0: html-builder: byte limit exceeded"))))
+
+;; Top updates materialize complete wrapped regions, including one tbody; resync still retains the new render.
+(def- test-incremental-root () -> bool
+  (let* ((td (html/html-sb-finish (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'td) "row")))
+         (tbl (region "table" 'table (list (lc/make-livefragment "r" 'tr nil td)))) (aside (region "side" 'div nil))
+         (old (snap (lc/make-livetree (list tbl aside))))
+         (r (incremental "table top update" old (lc/make-livetree (list aside tbl)) 0))
+         (oversize (incremental "resync render" (snap (tabs-tree "a" "a")) (tabs-tree "b" "b") 262144)))
+    (and (chk "reordered regions produce one top update" (equal (kinds (cdr r)) "update:"))
+         (chk "lazy table root wraps row exactly once" (equal (lc/livesnap-html (car r))
+           "<div id=\"u-lv-side\"></div><table id=\"u-lv-table\"><tbody><tr id=\"u-lv-r\"><td>row</td></tr></tbody></table>"))
+         (chk "incremental result resyncs over the framing limit" (fx= (ld/live-patch-op-count (cdr oversize)) -1)))))
+
+;; Long lists of false flags produce no attributes but must compare without exhausting the equality depth limit.
+(def- false-flags ((n i64) (acc (list lc/LiveAttr))) -> (list lc/LiveAttr)
+  (if (fx= n 0) acc (false-flags (fx- n 1) (cons (lc/LFlag 'disabled nil) acc))))
+
+;; Reuse a long attribute list by value, and preserve HTML when equal body bytes have different SafeHtml layouts.
+(def- test-incremental-input-shapes () -> bool
+  (let* ((text (fill "z" 32768)) (flat (txt (cat text "end")))
+         (h0 (html/html-prog-char 0)) (h1 (html/html-prog-char 1))
+         (chunked (html/html-dx-render-flat (cat "t" h0 "t" h1) (list text "end") nil nil 512))
+         (tree (lambda ((body html/SafeHtml)) -> lc/LiveTree
+                 (lc/make-livetree (list (region "r" 'div (list (lc/make-livefragment "x" 'button (false-flags 600 nil) body)))))))
+         (old (snap (funcall tree flat)))
+         (same (incremental "long attrs" old (funcall tree flat) 262144))
+         (other (incremental "chunked body" old (funcall tree chunked) 262144)))
+    (and (chk "bounded-depth attrs reuse" (eq (car (lc/snapregion-slots (car (lc/livesnap-regions old))))
+                                         (car (lc/snapregion-slots (car (lc/livesnap-regions (car same)))))))
+         (chk "chunked fixture has the same bytes in multiple chunks"
+           (and (fx> (len (html/safehtml-chunks-list chunked)) 1) (equal (html/safehtml-bytes chunked) (html/safehtml-bytes flat))))
+         (chk "body representation alone does not produce a patch" (fx= (ld/live-patch-op-count (cdr other)) 0)))))
+
+;; Exercise incremental snapshots for generated trees with key, tag, body and region changes.
+(def- incremental-generated ((i i64) (seed i64) (old lc/LiveSnap)) -> bool
+  (or (fx= i 100)
+      (let ((n (incremental (cat "incremental pair " (str i)) old (gen-tree seed) 262144)))
+        (incremental-generated (fx+ i 1) (lcg seed) (car n)))))
+
+;; Run the incremental validation and exact patch regressions beside the original DOM oracle.
+(def- test-incremental () -> bool
+  (and (test-incremental-moves) (test-incremental-shell) (test-incremental-claims) (test-incremental-limits)
+       (test-incremental-root) (test-incremental-input-shapes) (incremental-generated 0 12345 (lc/live-snap-empty))))
