@@ -944,19 +944,69 @@
     (let ((t0 (f64* x 0.7071067811865476)))
       (f64* 0.5 (f64+ t0 (f64* t0 (erf-small-ratio-m (f64* t0 t0)))))))
 
-  ;; Exact Frechet lower bound max(0, F(x) + F(y) - 1) using complementary tails to avoid 1.0 cancellation.
+  ;; Evaluates h * f_nu(t) in log space from precomputed log_c = log(C_nu) + log(h) without underflow or overflow.
+  (def- student-pdf-scaled ((t0 f64) (sc0 f64) (hdf1 f64) (log-c f64)) -> f64
+    (let* ((at (ab t0))
+           (q (f64/ at sc0))
+           (l1p (if (not (fin? q)) (f64* 2.0 (f64- (log-u at) (log-u sc0))) (stud-log1p-r2 q 0.0)))
+           (arg (f64- log-c (f64* hdf1 l1p))))
+      (cond ((f64> arg -88.0) (exp-fast-m arg))
+            ((f64< arg -750.0) 0.0)
+            (t (f64+ 0.0 (exp-u arg))))))
+
+  ;; Five-point Gauss-Legendre integral of the standard normal PDF over [-x, y] of width h = x + y.
+  (def- norm-gl5 ((m f64) (h f64)) -> f64
+    (let ((d1 (f64* 0.26923465505284155 h)) (d2 (f64* 0.45308992296933198 h)))
+      (f64* h (f64+ (f64* 0.28444444444444444 (norm-pdf-u m))
+                    (f64+ (f64* 0.23931433524968324 (f64+ (norm-pdf-u (f64- m d1)) (norm-pdf-u (f64+ m d1))))
+                          (f64* 0.11846344252809454 (f64+ (norm-pdf-u (f64- m d2)) (norm-pdf-u (f64+ m d2)))))))))
+
+  ;; Five-point Gauss-Legendre integral of the Student-t PDF over [-x, y] of width h = x + y (cancellation-free).
+  (def- student-gl5 ((m f64) (h f64) (df f64)) -> f64
+    (let* ((sc0 (f64sqrt df))
+           (hdf1 (f64+ (f64* 0.5 df) 0.5))
+           (log-c (f64+ (f64- (log-gamma-ratio df 1) 0.91893853320467274178) (log-u h)))
+           (d1 (f64* 0.26923465505284155 h)) (d2 (f64* 0.45308992296933198 h)))
+      (f64+ (f64* 0.28444444444444444 (student-pdf-scaled m sc0 hdf1 log-c))
+            (f64+ (f64* 0.23931433524968324
+                        (f64+ (student-pdf-scaled (f64- m d1) sc0 hdf1 log-c)
+                              (student-pdf-scaled (f64+ m d1) sc0 hdf1 log-c)))
+                  (f64* 0.11846344252809454
+                        (f64+ (student-pdf-scaled (f64- m d2) sc0 hdf1 log-c)
+                              (student-pdf-scaled (f64+ m d2) sc0 hdf1 log-c)))))))
+
+  ;; Reports whether [-x, y] of width h around m is narrow enough for 5-point Gauss-Legendre on the Student-t PDF.
+  (def- student-narrow? ((m f64) (h f64) (df f64)) -> bool
+    (let* ((am (ab m)) (sc0 (f64sqrt df)) (q (f64/ am sc0)))
+      (if (or (not (fin? q)) (f64> q 1e100))
+        (f64< (f64* (f64/ h am) (f64+ df 1.0)) 0.15)
+        (let* ((r2 (f64+ 1.0 (f64* q q)))
+               (hs (f64/ h sc0))
+               (s1 (f64* hs (f64* (f64+ df 1.0) (f64/ q r2))))
+               (s2 (f64* hs (f64/ (f64sqrt (f64+ df 1.0)) (f64sqrt r2)))))
+          (and (f64< s1 0.15) (f64< s2 0.15))))))
+
+  ;; Exact Frechet lower bound max(0, F(x) + F(y) - 1) without 1.0/tail cancellation or negative student-tail calls.
   (def- frechet-low ((x f64) (y f64) (normal bool) (df f64)) -> f64
-    (cond
-      ((not (f64> (f64+ x y) 0.0)) 0.0)
-      ((and normal (not (f64< x 0.0)) (not (f64< y 0.0)) (f64< x 1.0) (f64< y 1.0))
-       (f64+ (norm-half-erf x) (norm-half-erf y)))
-      (t
-       (let ((tx (if normal (norm-sf-u x) (student-tail x df)))
-             (ty (if normal (norm-sf-u y) (student-tail y df))))
-         (cond
-           ((f64< x 0.0) (mx 0.0 (f64- (if normal (norm-cdf-u x) (student-tail (f64- 0.0 x) df)) ty)))
-           ((f64< y 0.0) (mx 0.0 (f64- (if normal (norm-cdf-u y) (student-tail (f64- 0.0 y) df)) tx)))
-           (t (mx 0.0 (f64- 1.0 (f64+ tx ty)))))))))
+    (let ((h (f64+ x y)))
+      (cond
+        ((not (f64> h 0.0)) 0.0)
+        (normal
+         (let ((m (f64- (f64* 0.5 y) (f64* 0.5 x))))
+           (cond
+             ((and (fin? h) (f64< (f64* h (f64+ 1.0 (ab m))) 0.15)) (norm-gl5 m h))
+             ((and (not (f64< x 0.0)) (not (f64< y 0.0)) (f64< x 1.0) (f64< y 1.0))
+              (f64+ (norm-half-erf x) (norm-half-erf y)))
+             ((f64< x 0.0) (mx 0.0 (f64- (norm-cdf-u x) (norm-sf-u y))))
+             ((f64< y 0.0) (mx 0.0 (f64- (norm-cdf-u y) (norm-sf-u x))))
+             (t (mx 0.0 (f64- 1.0 (f64+ (norm-sf-u x) (norm-sf-u y))))))))
+        (t
+         (let ((m (f64- (f64* 0.5 y) (f64* 0.5 x))))
+           (cond
+             ((and (fin? h) (student-narrow? m h df)) (student-gl5 m h df))
+             ((f64< x 0.0) (mx 0.0 (f64- (student-tail (f64- 0.0 x) df) (student-tail y df))))
+             ((f64< y 0.0) (mx 0.0 (f64- (student-tail (f64- 0.0 y) df) (student-tail x df))))
+             (t (mx 0.0 (f64- 1.0 (f64+ (student-tail x df) (student-tail y df)))))))))))
 
   ;; Normal endpoint angular kernel for beta in [0, pi/4] with hoisted (d, reg) (0 B boxing, raw f64 CC!).
   (def- norm-beta-u ((d f64) (reg f64) (beta f64)) -> f64
@@ -1200,12 +1250,26 @@
               (f64+ (f64* 2.0 (log-u m)) (log-u (f64+ (f64* ru ru) (f64* rz rz)))))))
         (log1p-u (f64+ (f64* u u) (f64* z z))))))
 
+  ;; Cold log(1 + (d/(sb*scale))^2 + (reg/(cb*scale))^2) when (d/sb)/scale or (reg/cb)/scale overflows f64.
+  (def- stud-log1p-over ((d f64) (reg f64) (sb f64) (cb f64) (scale f64)) -> f64
+    (let* ((ls (log-u scale))
+           (lz (if (f64= d 0.0) (f64/ -1.0 0.0) (f64- (f64- (log-u (ab d)) (log-u sb)) ls)))
+           (lu (if (f64= reg 0.0) (f64/ -1.0 0.0) (f64- (f64- (log-u (ab reg)) (log-u cb)) ls)))
+           (lm (mx lz lu))
+           (lo (mn lz lu)))
+      (if (not (fin? lm)) (f64/ 1.0 0.0)
+        (let ((diff (f64- lo lm)))
+          (f64+ (f64* 2.0 lm)
+                (if (f64> diff -30.0) (log1p-u (exp-u (f64* 2.0 diff))) 0.0))))))
+
   ;; Student-t degenerate-endpoint angular kernel with hoisted scale=sqrt(df) & nhdf=-0.5*df (0 B boxing, raw f64 CC!).
   (def- student-beta-u ((d f64) (regular f64) (scale f64) (nhdf f64) (beta f64)) -> f64
     (if (and (not (f64= d 0.0)) (f64= beta 0.0)) 0.0
-      (let* ((z (if (f64= d 0.0) 0.0 (f64/ (f64/ d (sin-u beta)) scale)))
-             (u (f64/ (f64/ regular (cos-u beta)) scale))
-             (arg (f64* nhdf (stud-log1p-r2 u z))))
+      (let* ((sb (sin-u beta)) (cb (cos-u beta))
+             (z (if (f64= d 0.0) 0.0 (f64/ (f64/ d sb) scale)))
+             (u (f64/ (f64/ regular cb) scale))
+             (l1p (if (and (fin? z) (fin? u)) (stud-log1p-r2 u z) (stud-log1p-over d regular sb cb scale)))
+             (arg (f64* nhdf l1p)))
         (cond ((f64> arg -88.0) (exp-fast-m arg))
               ((f64< arg -750.0) 0.0)
               (t (f64+ 0.0 (exp-u arg)))))))
@@ -1228,7 +1292,8 @@
                    (f64+ w (f64+ (f64- (f64- 1.0 w) (f64* 0.5 z)) (f64- (f64* z2 q) 0.0))))))
            (zz (if (f64= d 0.0) 0.0 (f64/ (f64/ d sb) scale)))
            (uu (f64/ (f64/ regular cb) scale))
-           (l1p (if (or (f64> (ab uu) 1e150) (f64> (ab zz) 1e150)) (stud-log1p-r2 uu zz)
+           (l1p (if (or (f64> (ab uu) 1e150) (f64> (ab zz) 1e150))
+                  (if (and (fin? uu) (fin? zz)) (stud-log1p-r2 uu zz) (stud-log1p-over d regular sb cb scale))
                   (log1p-u (f64+ (f64* uu uu) (f64* zz zz)))))
            (arg (f64* nhdf l1p)))
       (cond ((f64> arg -88.0) (exp-fast-m arg))
@@ -1266,18 +1331,39 @@
 
   ;; Local decay width for the Student-t angular kernel at beta, avoiding overflow for extreme quantiles and df.
   (def- stud-step ((d f64) (reg f64) (sc0 f64) (df f64) (beta f64)) -> f64
-    (if (f64> df 1e100) (norm-step d reg beta)
-      (let* ((ad (ab d)) (ar (ab reg)) (m (f64+ ad ar)))
+    (if (f64> df 1e100)
+      (norm-step d reg beta)
+      (let* ((ad (ab d))
+             (ar (ab reg))
+             (m (f64+ ad ar)))
         (if (f64= beta 0.0)
           (let ((ur (f64/ ar sc0)))
             (if (f64> ur 1e100) (f64/ 2.0 (mx 0.5 (f64* 2.0 sc0)))
               (f64/ 2.0 (mx 0.5 (f64/ (f64* 2.0 m) (f64sqrt (f64+ 1.0 (f64* ur ur))))))))
-          (let* ((s (sin-u beta)) (c (cos-u beta))
+          (let* ((s (sin-u beta))
+                 (c (cos-u beta))
                  (ud (if (f64= ad 0.0) 0.0 (f64/ (f64/ ad s) sc0)))
                  (ur (f64/ (f64/ ar c) sc0))
                  (um (mx ud ur)))
             (if (or (not (fin? um)) (f64> um 1e100))
-              (if (not (fin? um)) 0.25
+              (if (not (fin? um))
+                (let* ((lz (if (f64= ad 0.0) (f64/ -1.0 0.0) (f64- (log-u ad) (log-u s))))
+                       (lu (if (f64= ar 0.0) (f64/ -1.0 0.0) (f64- (log-u ar) (log-u c))))
+                       (nd
+                         (cond
+                           ((not (f64< lz lu)) 1.0)
+                           ((f64> (f64- lz lu) -40.0) (exp-u (f64- lz lu)))
+                           (t 0.0)))
+                       (nr
+                         (cond
+                           ((f64< lz lu) 1.0)
+                           ((f64> (f64- lu lz) -40.0) (exp-u (f64- lu lz)))
+                           (t 0.0)))
+                       (nq (f64+ (f64* nd nd) (f64* nr nr)))
+                       (r1 (f64* (f64/ df nq) (ab (f64- (f64* (f64* nr nr) (f64/ s c))
+                                                        (if (f64= ad 0.0) 0.0 (f64* (f64* nd nd) (f64/ c s)))))))
+                       (rate (mx 0.5 (if (fin? r1) r1 0.5))))
+                  (f64/ 2.0 rate))
                 (let* ((nd (f64/ ud um)) (nr (f64/ ur um)) (nq (f64+ (f64* nd nd) (f64* nr nr)))
                        (r1 (f64* (f64/ df nq) (ab (f64- (f64* (f64* nr nr) (f64/ s c))
                                                         (if (f64= ad 0.0) 0.0 (f64* (f64* nd nd) (f64/ c s)))))))
