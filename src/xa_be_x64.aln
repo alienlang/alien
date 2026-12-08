@@ -2296,8 +2296,8 @@
 
 ;; Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 ;; Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
-;; cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
-;; unlock needs an uncounted frame, which a cold safepoint's save plan would count).
+;; cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
+;; calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
 (def- xa-be-x64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs nogc-fns acc fmask clo-rev)
   (if (fx>= i n)
     (vec acc fmask clo-rev)
