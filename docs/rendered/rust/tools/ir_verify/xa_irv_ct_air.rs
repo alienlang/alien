@@ -660,12 +660,17 @@ pub fn xct_viol(c: XaiCfgMap, msg: String) -> XaiCfgMap {
     }
 }
 
-/// Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+/// Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+/// and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
 pub fn xct_rg_get(c: XaiCfgMap, id: String) -> Val {
     let r = c.get("store").get(id);
     if (!r.is_none()) {
         r
-    } else if ((id == "const") || al_truthy(&(xav_str_starts_with_p(id, "g:")))) {
+    } else if (id == "const") {
+        vec![None, None, true, "obj"]
+    } else if (al_truthy(&(xav_str_starts_with_p(id, "g:"))) &&
+        (al_truthy(&(xct_const_cell_p((&id[2..id.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) ||
+            (!al_truthy(&(c.get("unkst")))))) {
         vec![None, None, true, "obj"]
     } else {
         vec![true, true, None, "obj"]
@@ -871,7 +876,14 @@ pub fn xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel: Val, s: Val, fx: 
         let r = xct_rg_get(c, id);
         let k = xct_cls(al_at(r, 3), objrel);
         let c1 = (if al_truthy(&(xav_str_starts_with_p(id, "hp@"))) { xct_rg_put(c, "hp", s, s, fx, "obj") } else { (if (id == "hp") { xct_hp_join_all(c, s, fx) } else { c }) });
-        let c2 = (if (id == "unk") { xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx) } else { (if (k == 0) { xct_rg_put(c1, id, s, None, true, al_at(r, 3)) } else { (if (k == 1) { xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) } else { xct_rg_put(c1, id, s, s, fx, al_at(r, 3)) }) }) });
+        let c2 = (if (id == "unk") { {
+            let cu = xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx);
+            if (al_truthy(&(s)) && (!al_truthy(&(cu.get("unkst"))))) {
+                map_put(map_put(cu, "unkst", true), "sver", al_wrap((al_map_get_or(cu, "sver", 0) + 1)))
+            } else {
+                cu
+            }
+        } } else { (if (k == 0) { xct_rg_put(c1, id, s, None, true, al_at(r, 3)) } else { (if (k == 1) { xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) } else { xct_rg_put(c1, id, s, s, fx, al_at(r, 3)) }) }) });
         xct_rg_join_loop(c2, tail(ids), objrel, s, fx)
     }
 }

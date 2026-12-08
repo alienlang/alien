@@ -687,12 +687,19 @@ export function xctViol(c: XaiCfgMap, msg: string): XaiCfgMap {
   }
 }
 
-/** Region record for id: unattributed and unknown regions are fully secret; data/global regions default public. */
+/**
+ * Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+ * and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+ */
 export function xctRgGet(c: XaiCfgMap, id: string): unknown {
   const r = ((c.get("store") ?? null).get(id) ?? null);
   if ((!(r === null))) {
     return r;
-  } else if ((al_equal(id, "const") || al_truthy(xavStrStartsWithP(id, "g:")))) {
+  } else if (al_equal(id, "const")) {
+    return [null, null, true, "obj"];
+  } else if ((al_truthy(xavStrStartsWithP(id, "g:")) &&
+    (al_truthy(xctConstCellP(al_sub(id, 2n, al_len(id)))) ||
+      (!(al_truthy((c.get("unkst") ?? null))))))) {
     return [null, null, true, "obj"];
   } else {
     return [true, true, null, "obj"];
@@ -908,7 +915,14 @@ export function xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s:
     const r = xctRgGet(c, id);
     const k = xctCls(al_at(r, 3n), objrel);
     const c1 = (al_truthy(xavStrStartsWithP(id, "hp@")) ? xctRgPut(c, "hp", s, s, fx, "obj") : (al_equal(id, "hp") ? xctHpJoinAll(c, s, fx) : c));
-    const c2 = (al_equal(id, "unk") ? xctRgWriteAll(c1, mapKeys((c1.get("store") ?? null)), s, fx) : ((k === 0n) ? xctRgPut(c1, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c1, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c1, id, s, s, fx, al_at(r, 3n)))));
+    const c2 = (al_equal(id, "unk") ? (() => {
+      const cu = xctRgWriteAll(c1, mapKeys((c1.get("store") ?? null)), s, fx);
+      if ((al_truthy(s) && (!(al_truthy((cu.get("unkst") ?? null)))))) {
+        return mapPut(mapPut(cu, "unkst", true), "sver", al_wrap((al_map_get_or(cu, "sver", 0n) + 1n)));
+      } else {
+        return cu;
+      }
+    })() : ((k === 0n) ? xctRgPut(c1, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c1, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c1, id, s, s, fx, al_at(r, 3n)))));
     return xctRgJoinLoop(c2, tail(ids), objrel, s, fx);
   }
 }
