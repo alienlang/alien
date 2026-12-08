@@ -1,7 +1,8 @@
 /* AMDV v2 push-hub and touch_dev_daemon regression harness, run by tests/touch/test_touch_cli.aln.
  *
  *   test_touch_dev_push hub TOOL DIR             watch wake, authenticated broadcast, eviction,
- *                                                handshake refusals, catch-up and exit guards
+ *                                                handshake refusals, catch-up, command parsing
+ *                                                and exit guards
  *   test_touch_dev_push daemon DAEMON TOOL APP DIR   daemon + hub end to end: initial image,
  *                                                deltas, reconnect replay, snapshot parity
  *
@@ -435,6 +436,21 @@ static int hub_mode(const char *tool, const char *dir) {
     CHECK(ok, "a 0600 --key file serves; stdin EOF stops the hub cleanly");
     cli_close(&c);
     close(g.out);
+    /* A field after the image length, or a space after it, is malformed like any other bad command:
+     * the hub stops (rc 1) without reading a payload or answering OK. */
+    const char *malformed[] = {"P 1 4 2 2 999\nABCD", "P 1 4 2 2 \nABCD"};
+    int refused = 1;
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+        g = spawn(argv2);
+        int sent = g.pid > 0 && rd_line(g.out, line, sizeof(line), 3000) && strncmp(line, "LISTEN ", 7) == 0 &&
+                   wr_all(g.in, malformed[i], strlen(malformed[i]));
+        int rc = g.pid > 0 ? wait_exit(g.pid, 2000) : -1;
+        int quiet = !rd_line(g.out, line, sizeof(line), 100);
+        refused = refused && sent && rc == 1 && quiet;
+        close(g.in);
+        close(g.out);
+    }
+    CHECK(refused, "a P command with a fifth field or a trailing space stops the hub (rc 1, no OK)");
     char *argv3[] = {(char *)tool, "push-hub", "0", NULL};
     g = spawn(argv3);
     CHECK(g.pid > 0 && wait_exit(g.pid, 2000) == 2, "push-hub without a key option refuses to start");
