@@ -25,7 +25,7 @@
        (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master (cat "alienmvc-v1-cookie-aead|" db-uuid "|" key-id) 32)
          ((res/Err e) (res/Err e))
          ((res/Ok cookie)
-          (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master "alienmvc-v1-csrf-hmac" 32)
+          (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master (cat "alienmvc-v1-csrf-hmac|" db-uuid "|" key-id) 32)
             ((res/Err e) (res/Err e))
             ((res/Ok csrf) (res/Ok (make-sessionkeys cookie csrf)))))))))
 

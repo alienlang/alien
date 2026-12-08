@@ -51,7 +51,9 @@ tls_read_chunk_loop(Conn, DeadlineNs, RemEmpty) ->
                     true -> nil;
                     false -> case (al_len(al_cdr(Rd)) =:= 0) of
                         true -> case (RemEmpty =< 0) of
-                            true -> nil;
+                            true ->
+                                _ = acr_tls:acr_tls_close(al_car(Rd)),
+                                nil;
                             false -> tls_read_chunk_loop(al_car(Rd), DeadlineNs, al_wrap((RemEmpty - 1)))
                         end;
                         false -> al_cons(al_car(Rd), al_cdr(Rd))

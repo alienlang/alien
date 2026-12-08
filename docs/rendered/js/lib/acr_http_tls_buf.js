@@ -86,6 +86,7 @@ function acr_http_tls_buf__tlsReadChunkLoop(conn, deadlineNs, remEmpty) {
     return null;
   } else if ((al_len(tail(rd)) === 0n)) {
     if ((remEmpty <= 0n)) {
+      const _ = tls.acrTlsClose(head(rd));
       return null;
     } else {
       return acr_http_tls_buf__tlsReadChunkLoop(head(rd), deadlineNs, al_wrap((remEmpty - 1n)));
