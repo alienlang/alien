@@ -461,8 +461,9 @@
                         (cdr ids)))))
 
   ;; Forwarded lv: revocation: ledger first, grant counters resynced if any grants were dropped, then every matching
-  ;; subscriber quiesced (stays in its record's quiesce set across LsTombstone until ack or death), then RevokeAck.
-  (def- lane-revoke ((ls LaneSt) (ref i64) (uid i64) (ep i64) (rsid (? str)) (abs-exp i64) (reply (pid ms/StreamReply)))
+  ;; subscriber quiesced (stays in its record's quiesce set across LsTombstone until ack or death), then RevokeAck
+  ;; when reply is present.
+  (def- lane-revoke ((ls LaneSt) (ref i64) (uid i64) (ep i64) (rsid (? str)) (abs-exp i64) (reply (? (pid ms/StreamReply))))
       -> LaneSt (!actors !try)
     (let* ((n0 (len (ms/brokerst-grants (lanest-b ls))))
            (b (ms/stream__revoke-ledger (lanest-b ls) uid ep rsid abs-exp))
@@ -472,7 +473,7 @@
                      (lanest-with-gten (lanest-with-pgcnt (lanest-with-cgcnt ls0 (car cp)) (cdr cp))
                        (gten-live (map-keys (lanest-gten ls0)) gm (lanest-gten ls0))))))
            (ls1 (lane-quiesce ls0b (ms/stream__revoke-matches b (map-keys (ms/brokerst-sub-chan b)) uid ep rsid nil))))
-      (safe-tell reply (ms/RevokeAck ref))
+      (if (null reply) nil (safe-tell reply (ms/RevokeAck ref)))
       (lane-counts (lanest-with-n-rev ls1 (fx+ (lanest-n-rev ls1) 1)))))
 
   ;; Report the cumulative processed attach and revoke counts to the broker (its forward windows).
