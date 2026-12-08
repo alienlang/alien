@@ -208,6 +208,10 @@
             ((and is-bd (not framed) (or (fx= mkind 1) (fx= mkind 2)) fb (not (null soffs))
                   (xav-amir-soffs-r1213-overlap-p soffs fea (fx+ fea width)))
              (values nil st (cat fn-name "@" (str idx) ": R4 violation: unframed read of saved heap-register slot")))
+            ((and (or (fx= mkind 1) (fx= mkind 2) (fx= mkind 6))
+                  (not (equal (xav-amir-nhr-stack-read-err ins mkind base disp width be rsp framed rbp-saved soffs fpm rt-tbls fn-name) "")))
+             (values nil st (cat fn-name "@" (str idx) ": "
+                                 (xav-amir-nhr-stack-read-err ins mkind base disp width be rsp framed rbp-saved soffs fpm rt-tbls fn-name))))
             ((and is-wr (eq be 'raw))
              (values nil st (cat fn-name "@" (str idx) ": store through frame-derived address of unknown offset")))
             ((and is-bd framed fb (fx< fea rsp))
@@ -307,6 +311,38 @@
             (bad12 (cat fn-name "@" (str idx) ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"))
             (bad13 (cat fn-name "@" (str idx) ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function"))
             (t "")))))))
+
+;; R4 stack-read guard of a no-heap-regs (mir-nhr) function: its live r12/r13 save slots hold the caller's heap
+;; registers and the frame above its return address may hold a borrowing caller's slots, so a load of any width (GPR
+;; or XMM) that may read either is refused: at a known frame offset (through rbp, rsp or a frame copy) that touches
+;; the caller's frame, its saved rbp (the caller's frame address, which no frame map follows) or a live slot, through
+;; a frame address of unknown offset, or at a SIB address with a frame base or index. Only the exact restore
+;; `(2 12|13 5 <own slot>)` may load a slot (it sets the caller-bits flag, xav-amir-nhr-step-cs). "" or why.
+(def- xav-amir-nhr-stack-read-err ((ins list) (mkind i64) (base i64) (disp i64) (width i64) be (rsp i64) (framed bool)
+                                   (rbp-saved bool) soffs (fpm xai-fp-map) (rt-tbls list) (fn-name str)) -> str
+  (let ((sib (fx= mkind 6)))
+    (cond
+      ((or (if sib
+             (and (null (xav-fp-base-ea base rsp framed fpm)) (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))
+             (null be))
+           (let ((mnhr (xav-rt-tbl rt-tbls 5 nil))) (or (null mnhr) (not (has mnhr fn-name)))))
+       "")
+      (sib "R4 violation: SIB load through a frame register in no-heap-regs function")
+      ((not (numberp be)) "R4 violation: load through a frame address of unknown offset in no-heap-regs function")
+      (t
+       (let* ((fea (fx+ be disp))
+              (lo (if framed (fx+ fea 8) fea)))
+         (cond
+           ((fx> (fx+ fea width) 8) "R4 violation: no-heap-regs function reads its caller's frame")
+           ((and (xav-amir-soffs-r1213-overlap-p soffs lo (fx+ lo width))
+                 (not (and (fx= (car ins) 2) (fx= base 5)
+                           (let ((d (xav-i1 ins)))
+                             (or (and (fx= d 12) (fx= disp (at soffs 1)))
+                                 (and (fx= d 13) (fx= disp (at soffs 2))))))))
+            "R4 violation: read of saved heap-register slot in no-heap-regs function")
+           ((and rbp-saved (fx< fea 0) (fx> (fx+ fea width) -8))
+            "R4 violation: no-heap-regs function reads its saved rbp")
+           (t "")))))))
 
 ;; Second check stage of xav-amir-step-inst: escape, TC-write, code-label and rip-label store/load, root-word and
 ;; r13/r12/rbp write checks, in their original order; `mi-bits`/`disp`/`be` carry stage 1's facts with zero heap alloc.
