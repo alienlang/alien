@@ -641,17 +641,17 @@ These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-l
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 | Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **70.51** (14.10 ms) | 183.46 (36.69 ms) | 372.48 (74.50 ms) | 159.92 (31.98 ms) | 6,105.26 (1,221.05 ms) | 6,791.88 (1,358.38 ms) |
-| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **121.24** (12.12 ms) | 194.35 (19.44 ms) | 570.58 (57.06 ms) | 230.30 (23.03 ms) | 14,314.08 (1,431.41 ms) | 14,885.68 (1,488.57 ms) |
-| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **88.62 ms / 44,544 KB** (0.89 KB/act, N=50k) | 108.94 ms / 139,872 KB (2.80 KB/act, N=50k) | 247.53 ms / 202,888 KB (4.06 KB/act, N=50k) | 93.30 ms / 178,876 KB (3.58 KB/act, N=50k) | 44.67 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit) | 58.28 ms / 6,192 KB (6.19 KB/act, N=1k OS-limit) |
-| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.45** (4.57 ms) | 0.96 (9.63 ms) | 3.45 (34.47 ms) | 0.55 (5.53 ms) | 21.47 (214.69 ms) | 23.29 (232.92 ms) |
-| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **642,810.4** (87.7 / 194.4 us, 3,948 KB) | 206,794.8 (225.0 / 1,236.1 us, 14,464 KB) | 243,767.0 (246.3 / 436.7 us, 72,744 KB) | 120,198.4 (332.4 / 2,475.3 us, 353,388 KB) | 562,972.2 (82.0 / 218.7 us, 2,156 KB) | 552,915.0 (63.3 / 222.6 us, 3,432 KB) |
-| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | **592,411.9** (92.1 / 259.9 us, 3,288 KB) | 204,153.2 (232.5 / 1,187.2 us, 13,932 KB) | 214,024.8 (248.7 / 540.1 us, 72,400 KB) | 127,712.7 (308.7 / 2,114.3 us, 352,708 KB) | 526,362.4 (86.5 / 241.1 us, 2,172 KB) | 455,596.7 (65.6 / 253.1 us, 3,412 KB) |
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **70.70** (14.14 ms) | 161.79 (32.36 ms) | 373.16 (74.63 ms) | 155.55 (31.11 ms) | 5,879.11 (1,175.82 ms) | 6,476.72 (1,295.34 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **117.67** (11.76 ms) | 189.88 (18.99 ms) | 583.43 (58.34 ms) | 264.87 (26.49 ms) | 13,873.02 (1,387.30 ms) | 14,110.02 (1,411.00 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **91.70 ms / 46,080 KB** (0.92 KB/act, N=50k) | 114.08 ms / 138,336 KB (2.77 KB/act, N=50k) | 246.67 ms / 197,296 KB (3.95 KB/act, N=50k) | 101.37 ms / 180,468 KB (3.61 KB/act, N=50k) | 39.04 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit) | 52.65 ms / 6,172 KB (6.17 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.46** (4.64 ms) | 0.92 (9.22 ms) | 3.43 (34.30 ms) | 0.54 (5.38 ms) | 23.27 (232.68 ms) | 22.80 (227.99 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **667,584.4** (86.2 / 207.9 us, 3,988 KB) | 206,971.3 (232.3 / 1,154.9 us, 14,692 KB) | 233,790.2 (255.5 / 480.2 us, 72,500 KB) | 139,238.2 (283.0 / 1,613.5 us, 351,324 KB) | 665,126.0 (73.6 / 192.3 us, 2,204 KB) | 542,062.4 (61.9 / 219.1 us, 3,408 KB) |
+| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | 597,943.4 (92.1 / 229.3 us, 3,476 KB) | 202,712.0 (235.7 / 1,087.9 us, 14,244 KB) | 221,333.4 (264.4 / 484.0 us, 72,180 KB) | 128,834.0 (316.1 / 2,020.2 us, 349,100 KB) | **629,409.0** (74.9 / 208.1 us, 2,220 KB) | 594,119.0 (63.4 / 280.3 us, 3,412 KB) |
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `e215cd38d`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `6c67009c2`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
-> The [six-language harness](../bench/acr/conc_bench/README.md) measures both repeated and unique request IDs. In the run above, Alien leads all six workloads at matched counts, including `http_ka_varied` (**592,411.9 req/s**, **1.13x** C `epoll`).
+> The [six-language harness](../bench/acr/conc_bench/README.md) measures both repeated and unique request IDs. In the run above, Alien leads all four actor workloads at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads), edges C `epoll` in a near-tie on `http_ka` (**667,584.4** vs **665,126.0 req/s**, `1.004x`), and delivers **597,943.4 req/s** on `http_ka_varied` (ahead of Rust, Erlang, Go, and Node.js; **0.95x** C `epoll`).
 
 ### ACR vs. Stock OS Threads & Scale
 

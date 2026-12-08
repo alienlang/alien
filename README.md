@@ -30,7 +30,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, provably correct code across 10 targets.<br>
-      • <strong>9.7x-53.8x</strong> faster compiles (~45 ms), <strong>1.3x-6.3x</strong> faster than C/Rust, <strong>642.8k req/s</strong> HTTP/1.1, <strong>0</strong> static hazards.
+      • <strong>9.7x-53.8x</strong> faster compiles (~45 ms), <strong>1.3x-6.3x</strong> faster than C/Rust, <strong>667.6k req/s</strong> HTTP/1.1, <strong>0</strong> static hazards.
     </td>
   </tr>
   <tr>
@@ -136,10 +136,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
-  - **642.8k req/s** HTTP/1.1 keep-alive
-  - **0.89 KB/actor** at 50k actors
-  - **70.5 ns/hop** actor ping-pong
-  - Beats Go **1.2x–3.1x**, Erlang **2.6x–7.7x**, and Node **1.1x–5.3x**
+  - **667.6k req/s** HTTP/1.1 keep-alive
+  - **0.92 KB/actor** at 50k actors
+  - **70.7 ns/hop** actor ping-pong
+  - Beats Go **1.2x–3.2x**, Erlang **2.7x–7.4x**, and Node **1.1x–4.8x**
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:**
   - Emits **355-380 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
@@ -266,7 +266,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 63 modules, 38,683 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules, 38,843 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -664,7 +664,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 216 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 221 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -681,8 +681,8 @@ fun view(s: State): Any? {
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
   - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
   - **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` (`Q4_0` at ~half RSS)
-  - **2.97x** faster MiniGPT training on CPU
-  - **2.60x** faster GPT-2 decode on CPU
+  - **3.01x** faster MiniGPT training on CPU
+  - **2.79x** faster GPT-2 decode on CPU
 - **Pure models to PTX, Metal & Vulkan:**
   - `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, and Metal/Vulkan compute.
   - Direct PTX 7.x `deftile` GPU kernels (**83** PTX modules / **445** zero-spill kernels on `sm_80`/`sm_90`) with zero LLVM or CUDA SDK.
@@ -839,7 +839,7 @@ ORDER BY region ASC;
 
 ## 7. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 12 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
+**AlienOS (`lib/os*.aln`, 32 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux `146.1 ms`)
@@ -851,10 +851,11 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **538 KiB** zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **215 public (389 total)** Init-only Lean 4.36.0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))
-  - **178** extracted S1 refinement & SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **106** extracted declarations (**0 `sorry`**)
-  - **1,498** negative MIR exploit tests
+  - **2,026 public (2,208 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **215/389** Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **1,633** decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
+  - **106** extracted Layer-0 declarations (**0 `sorry`**)
+  - **1,589** negative MIR exploit tests (`1,054` x86-64 + `535` AArch64)
   - **200k-step** differential fuzzer
 
 <p align="center">
@@ -1040,7 +1041,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
-  - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
+  - Also holds [`tools/scripts/`](tools/scripts/), [`tools/aln/`](tools/aln/README.md), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
   - [`lib/`](lib/README.md) (`1,400+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`) and AlienTouch (`ext/touch/`).
@@ -1050,5 +1051,5 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency (`bench/acr/`), and proof suites (`bench/verify/`).
   - Stack suites: `bench/db/`, `bench/web/`, `bench/touch/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md).
 - [`tests/`](tests/): 24-phase compiler/runtime suite (`tests/regress/`) and per-pillar test, fuzz, and chaos suites.
-  - Subsystem suites under `tests/{acr,browser,compiler,crypto,db,dw,ml,multi_target,mvc,touch,web}/`.
+  - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,ml,ml_mobile,multi_target,mvc,touch,web}/`.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.

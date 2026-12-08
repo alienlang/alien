@@ -244,13 +244,13 @@
            "| `src_rendered/` | `docs/rendered/` |\n"
            "| `verify/acr/` | `bench/verify/acr/` |\n\n"
            "Valid path: `bench/verify/acr/A.lean`.\n"))
-    (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n")
+    (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Rendered](rendered/): `py/`\n")
     (write-file (cat repo "/docs/indexed.md")
       (cat "# Intro\n\nClean indexed doc.\n\n"
            "| Col | Empty | Trail |\n"
            "|---|---|---|\n"
            "| a | " em " | " em "\n"))
-    (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview.\n")
+    (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview: `py/`.\n")
     (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
     (write-file (cat repo "/examples/demo/README.md") "# Example Demo\n\nClean.\n")
@@ -291,7 +291,7 @@
                "sync-doc-hygiene flags unindexed docs/*.md"
                (cat (nth 1 r-orp) (nth 2 r-orp))))
          (_wi (write-file (cat repo "/docs/README.md")
-                "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n"))
+                "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n- [Rendered](rendered/): `py/`\n"))
          (r-idx (r13-exec (list runner script "--root" repo "--check")))
          (_4 (r13-assert (fx= (nth 0 r-idx) 0)
                "sync-doc-hygiene passes after linking docs/orphan.md"
@@ -1154,6 +1154,107 @@
                (cat (nth 1 r-mrm) (nth 2 r-mrm)))))
     t))
 
+;; Verify [RENDERED-LANG-DOC] checks docs/rendered/* subdirs in docs/rendered/README.md and docs/README.md and rejects hidden/boundary bypasses.
+(def- test-sync-rendered-lang-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_rendered_langs"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_d2 (sys-mkdir (cat repo "/docs/rendered")))
+         (_d3 (sys-mkdir (cat repo "/docs/rendered/py")))
+         (_d4 (sys-mkdir (cat repo "/docs/rendered/cpp")))
+         (_d5 (sys-mkdir (cat repo "/docs/rendered/swift")))
+         (_d6 (sys-mkdir (cat repo "/docs/rendered/.hidden")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         ;; HTML comments (inline/list/blockquote/EOF/--!>), raw HTML attrs, link titles, ref defs, non-ASCII, and path continuations must fail.
+         (_wrr1 (write-file (cat repo "/docs/rendered/README.md")
+                  (cat "# Rendered\n\n"
+                       "<a title=\"py/\">Rendered</a>\n"
+                       "[Rendered](rendered/ \"cpp/\")\n"
+                       "[ref]: rendered/ \"swift/\"\n"
+                       "x=py/ épy/ py/@alice py/%2e%2e py/é py/\\priv\n"
+                       "Text <!-- py/\n-->\n"
+                       "- <!--\n  cpp/\n  -->\n"
+                       "> <!--\n> swift/\n> -->\n"
+                       "Trailing <!-- py/\n")))
+         (_wdr1 (write-file (cat repo "/docs/README.md")
+                  (cat "# Docs\n\n"
+                       "See [Rendered](rendered/).\n"
+                       "<!-- swift/ --!>\nMentions `docs/rendered/cpp/foo.cpp` and `x/rendered/py/`.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/rendered/README.md: rendered language directory 'docs/rendered/py/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/rendered/README.md: rendered language directory 'docs/rendered/cpp/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/rendered/README.md: rendered language directory 'docs/rendered/swift/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/README.md: rendered language directory 'docs/rendered/py/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/README.md: rendered language directory 'docs/rendered/cpp/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/README.md: rendered language directory 'docs/rendered/swift/' is not documented")
+                              (not (r13-contains e-bad ".hidden")))
+               "sync-doc-hygiene catches undocumented docs/rendered/* subdirs and rejects comment, attribute, title, ref-def, non-ASCII, and continuation bypasses"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: bare <lang>/, ./<lang>/, rendered/<lang>/, and docs/rendered/<lang>/ all satisfy the check.
+         (_wrr2 (write-file (cat repo "/docs/rendered/README.md")
+                  "# Rendered\n\n- `py/`\n- `./cpp/`\n- `swift/`\n"))
+         (_wdr2 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [Rendered](rendered/): `py/`, `rendered/cpp/`, `docs/rendered/swift/`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all docs/rendered/* subdirs are documented in docs/rendered/README.md and docs/README.md"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Symlinked entry inside docs/rendered/ fails closed.
+         (_sym (r13-exec (list "ln" "-s" (cat repo "/docs/rendered/py") (cat repo "/docs/rendered/sym"))))
+         (_sym-ok (r13-assert (fx= (nth 0 _sym) 0) "ln -s setup for docs/rendered/sym" (nth 2 _sym)))
+         (r-sym (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sym) 1)
+                              (r13-contains (nth 2 r-sym) "[SYMLINK] docs/rendered/sym:"))
+               "sync-doc-hygiene fails closed on symlinked entries under docs/rendered/"
+               (cat (nth 1 r-sym) (nth 2 r-sym))))
+         (_un (sys-unlink (cat repo "/docs/rendered/sym")))
+         ;; Missing docs/rendered/README.md fails closed when language subdirs exist.
+         (_rm-rr (sys-unlink (cat repo "/docs/rendered/README.md")))
+         (r-mrr (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-mrr) 1)
+                              (r13-contains (nth 2 r-mrr) "[RENDERED-LANG-DOC] docs/rendered/README.md: required documentation file is missing"))
+               "sync-doc-hygiene fails closed when docs/rendered/README.md is missing while docs/rendered/* subdirs exist"
+               (cat (nth 1 r-mrr) (nth 2 r-mrr)))))
+    t))
+
+;; Verify [RENDERED-LANG-DOC] filesystem edge cases: empty dir passes, regular file fails, and chmod 0444 unstatable entries fail closed.
+(def- test-sync-rendered-lang-doc-edges ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_rendered_edges"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         ;; 1. Regular file at docs/rendered fails closed instead of silently skipping.
+         (_wf (write-file (cat repo "/docs/rendered") "not a dir\n"))
+         (r-file (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-file) 1)
+                              (r13-contains (nth 2 r-file) "[ERROR] docs/rendered: expected a directory"))
+               "sync-doc-hygiene rejects a regular file at docs/rendered"
+               (cat (nth 1 r-file) (nth 2 r-file))))
+         (_uf (sys-unlink (cat repo "/docs/rendered")))
+         ;; 2. Genuinely empty docs/rendered/ directory passes without false readdir errors.
+         (_dr (sys-mkdir (cat repo "/docs/rendered")))
+         (r-empty (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-empty) 0)
+               "sync-doc-hygiene allows a genuinely empty docs/rendered/ directory"
+               (cat (nth 1 r-empty) (nth 2 r-empty))))
+         ;; 3. Unstatable entries under chmod 0444 docs/rendered fail closed rather than silently yielding zero languages.
+         (_dp (sys-mkdir (cat repo "/docs/rendered/py")))
+         (_ch0 (r13-exec (list "chmod" "0444" (cat repo "/docs/rendered"))))
+         (r-unstat (r13-exec (list runner script "--root" repo "--check")))
+         (_ch1 (r13-exec (list "chmod" "0755" (cat repo "/docs/rendered"))))
+         (_3 (r13-assert (and (fx= (nth 0 r-unstat) 1)
+                              (r13-contains (nth 2 r-unstat) "[ERROR] docs/rendered/py: failed to lstat entry"))
+               "sync-doc-hygiene fails closed when docs/rendered/ entries cannot be lstat'd"
+               (cat (nth 1 r-unstat) (nth 2 r-unstat)))))
+    t))
+
 ;; Verify narrow 2-column README-ICON-TABLE blocks pass and every structural/marker violation fails with [README-TABLE].
 (def- test-readme-icon-table ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -1372,6 +1473,8 @@
                  (test-sync-verify-target-doc-edges root work)
                  (test-sync-test-target-doc root work)
                  (test-sync-layout-dir-doc root work)
+                 (test-sync-rendered-lang-doc root work)
+                 (test-sync-rendered-lang-doc-edges root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-svg-hygiene root work)
