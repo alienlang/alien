@@ -10,7 +10,8 @@
 ;;; its distance to [1, N] when the line has not been written in this invocation and to [0, N - 1] after; a step
 ;;; whose read site would see both (the order differs between paths or loop iterations) is refused, so the
 ;;; dynamic rule equals section 5.4's per-site order. An integer horizontal add is the exact lane sum wrapped
-;;; to its i32 result. A failed check raises an error.
+;;; to its i32 result. Inputs that do not fit the kernel and step are refused with an Err before the run; a
+;;; failed check during the run raises an error.
 (module audio_rt.eval
   (export Val VF VI VM VV Slab slab-of slab-get slab-put region-zero Prims make-prims prims-inputs prims-blocks
           prims-cursors Run make-run run-slab run-outs eval-step wrap32 wrap64 trunc-div)
@@ -320,9 +321,10 @@
          (if (ir/ty-float-p ty)
            (hsum (lambda ((x Val) (y Val)) -> Val (VF (fbin1 (ir/FAdd) sc (flt-of x) (flt-of y)))) (lanes-of (ev c s a)))
            (VI (wrap32 (int-sum (lanes-of (ev c s a)) 0))))))
-      ((ir/XIn p) (nth-checked (prims-inputs (ctx-prims c)) p "frame input"))
+      ((ir/XIn p) (if (fx< p (ir/step-ins (ctx-st c))) (nth-checked (prims-inputs (ctx-prims c)) p "frame input") (fail "frame input port out of range")))
       ((ir/XBlockIn p j)
-       (let ((b (nth-blocks (prims-blocks (ctx-prims c)) p)) (i (ix s j)))
+       (let ((b (if (fx< p (ir/step-ins (ctx-st c))) (nth-blocks (prims-blocks (ctx-prims c)) p) (error "audio_rt.eval: block port out of range")))
+             (i (ix s j)))
          (if (and (>= i 0) (< i (len b))) (nth-checked b (small i) "block-buffer frame") (fail "block-buffer index outside the block"))))
       ((ir/XDelayRead ln d) (delay-read c s ln (int-of (ev c s d))))
       (_ (fail "unknown expression"))))
@@ -548,8 +550,8 @@
              (cond ((not (equal (ord-err a) "")) a)
                    ((not (equal (ord-err b) "")) b)
                    (t (make-ord (make-wsets (inter (wsets-must (ord-w a)) (wsets-must (ord-w b))) (union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
-      ((ir/SFor _ n body) (order-loop w body nil (fx>= n 2) t))
-      ((ir/SLoopExit _ m ex body) (order-loop w body (list ex) (fx>= m 1) nil))
+      ((ir/SFor _ n body) (if (fx<= n 0) (make-ord w "") (order-loop w body nil (fx>= n 2) t)))
+      ((ir/SLoopExit _ m ex body) (if (fx<= m 0) (make-ord w "") (order-loop w body (list ex) (fx>= m 2) nil)))
       ((ir/SLet _ _ e) (make-ord w (order-expr w e)))
       ((ir/SSet _ e) (make-ord w (order-expr w e)))
       ((ir/SStore _ _ _ v) (make-ord w (order-expr w v)))
