@@ -22,8 +22,8 @@
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">Legacy JS (AST)</text>
-  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">105 us</text>
-  <text x="16.0" y="242.0" font-size="13.0" font-style="italic" fill="#6e7781">1909x slower than AMLV1 (outlier)</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">101 us</text>
+  <text x="16.0" y="242.0" font-size="13.0" font-style="italic" fill="#6e7781">1836x slower than AMLV1 (outlier)</text>
   <rect x="16.0" y="256.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">#1 vs VMs (55 ns) · JBC 1544.1x over AST</text>
+  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">#1 vs VMs (55 ns) · JBC 1485.3x over AST</text>
 </svg>
