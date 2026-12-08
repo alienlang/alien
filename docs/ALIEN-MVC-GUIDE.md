@@ -8,9 +8,9 @@
 
 # AlienMVC User Guide (`mvc`)
 
-**AlienMVC (`lib/mvc/`, 46 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
+**AlienMVC (`lib/mvc/`, 48 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
 
-- **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
+- **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`, `defadmin`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
 - **Compact application code**: on the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
 
 AlienMVC's pure state-transition invariants are modeled and checked by **143 public Lean 4.36.0 theorems** across 8 abstract models ([`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)) with zero `sorry`, zero `admit`, and zero custom axioms.
@@ -88,14 +88,15 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
 - **Pure Core**
   - **Modules (schema & web)**: [`changeset.aln`](../lib/mvc/changeset.aln), [`schema.aln`](../lib/mvc/schema.aln), [`types.aln`](../lib/mvc/types.aln), [`params.aln`](../lib/mvc/params.aln), [`view.aln`](../lib/mvc/view.aln)
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
+  - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/admin_core.aln) (also `--target wasm32`)
   - **Effects / Caps**: `!pure` (`--caps none`)
   - **Responsibility**: `defschema`, validation, bounded request decoding, `defview`/`deflayout`, CSRF forms, HKDF/AEAD/CSRF codecs, `defroutes` + `BearerScopeTable`, `defcontroller` + `mvc-dispatch-pure`, socket-free test client
 - **Impure ACR & Storage Shell**
-  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
+  - **Modules**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
-Key engineering invariants across all 46 modules:
+Key engineering invariants across every `lib/mvc/` module:
 
 - **Zero generated imports & hygienic macros**: every emitted reference is fully qualified (`mvc.core/Changeset`, `web.html/html-sb-open`, etc.); caller files predeclare imports.
 - **Zero closures across actor boundaries**: `MvcRepo`, `StreamBroker`, and `mvc.job` communicate exclusively via pure data ADTs (`RepoWriteOp`, `ReadSubOp`, `StreamOp` with materialized `SafeHtmlFragment`, `JobInsert`).
@@ -717,6 +718,72 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
   - Warm-start reclaims expired rows on disk, and operators should use `cache-purge!` or bounded key spaces for long-running persistent caches. Always call `cache-repo-stop` after `cache-stop` to confirm writer exits and release the Writer table lease.
 
 - **Wave 7.5 `HEAD` framing:** `private-response` no longer empties a `HEAD` body to `RespEmpty`. It converts the body with `wt/resp-head-body` into `RespHeadLen`: the exact `GET` byte count for bytes and HTML (`0` for an empty body), and `-1` (no `Content-Length`) for a deferred table page. Every transport now frames an MVC `HEAD` per RFC 9110 §8.6 and never sends a bogus `Content-Length: 0`. The Wave 7 rules are unchanged: an uncertified bodyless `HEAD` still gets no generated `ETag`, no `Content-Encoding` and `200` on conditional requests, and a `head-certified` route still keeps its handler `ETag`. [`tests/mvc/mvc_w75_range_head_test.aln`](../tests/mvc/mvc_w75_range_head_test.aln) covers the live framing, the Wave 7 parity and every `storage-download-range!` case.
+
+---
+
+## 12.6 Wave 8 Auto-Generated Admin Console (`mvc.admin`)
+
+`defadmin` turns `defschema` tables into an operator-only console (design: [Wave 8 §5.9](ALIEN-WEB-WAVE8-DESIGN.md#59-part-d2-auto-generated-defmodel-admin-console)). The pure core [`mvc.admin_core`](../lib/mvc/admin_core.aln) (`--caps none --strict-types`, also `--target wasm32`) owns the registry, projection, field allowlist, fixed texts, write planning and keyset cursors; the `--acr` shell [`mvc.admin`](../lib/mvc/admin.aln) owns the macro, the generated controller and the repository calls.
+
+```lisp
+;; From tests/mvc/mvc_w8_admin_acr_test.aln (AppDeps carries the services and the step-up marker table id).
+(adm/defadmin AppAdmin
+  (:deps (d AppDeps))
+  (:services appdeps-svc)
+  (:role operator)
+  (:before require-login)
+  (:guard test-guard appdeps-marker-tid)
+  (:scope app-scope)
+  (:audit-table-id 90)
+  (:step-up test-step-up appdeps-marker-tid)
+  (:table Doc (:list title updated-at) (:edit title body) (:tenant-col ws))
+  (:table Plan (:list name price code) (:search name) (:edit price code) (:global))
+  (:table Invite (:list email created-at) (:tenant-col ws)))
+
+(routes/defroutes app-routes ((d AppDeps))
+  (:effects !io !actors)
+  (:get "/" home)
+  (:post "/login" login)
+  (:scope "/admin"
+    (:get "/" (AppAdmin index) :as admin-home)
+    (:get "/_audit" (AppAdmin audit))
+    (:get "/:table" (AppAdmin list))
+    (:get "/:table/:id<i64>" (AppAdmin show))
+    (:get "/:table/:id<i64>/edit" (AppAdmin edit))
+    (:put "/:table/:id<i64>" (AppAdmin update))
+    (:post "/:table/:id<i64>" (AppAdmin update) :as admin-post)
+    (:delete "/:table/:id<i64>" (AppAdmin destroy))))
+```
+
+- **Clauses:**
+  - `(:deps (d T))` is the single `defcontroller` dependency (default `((s app/MvcServices))`); any other type needs `(:services accessor)`.
+  - `(:before f ...)` filters are forwarded verbatim to `defcontroller`.
+  - `(:guard g a ...)` runs `(g (a d) ... svc ctx)` and `(:step-up g a ...)` runs `(g (a d) ... svc ctx)` on mutations, with zero or more static accessors; a `:guard` halt is made `private, no-store`.
+  - `(:step-up ...)` is mandatory when any table declares `:edit`; omitting it fails at expansion time. A Track D app passes `af/auth-step-up-pins-a2`; a standalone app passes its own callback or the explicit opt-out `(:step-up :none)`. Read-only consoles may omit it.
+  - `(:scope f)` (alias `(:tenant f)`) is a pure `(fn (mvc/MvcCtx) adm/TenantScope)`: `TenantOnly id` (`id >= 1`), `TenantGlobal`, or `TenantNone` (`403`). It is required when any table declares `:tenant-col`.
+  - `(:role r)` (default `operator`), `(:audit-table-id N)` (`N >= 10`, required) and `(:base "/admin")`.
+  - `(:table N ...)` names a `defschema` table with `(:list ...)`, `(:search ...)`, `(:edit ...)` and exactly one of `(:tenant-col c)` and `(:global)`.
+- **Generated names:** the controller `N` (actions `index`, `list`, `show`, `edit`, `update`, `destroy`, `audit`), `N-registry`, `N-boot-check`, `N-audit-table-id`, `N-audit-schema`, `N-audit-meta`, `N-audit-migration`, and `N-compress-routes` (every admin path classified `CompressNever`).
+- **Boot:** install the audit table (`N-audit-migration` plus `N-audit-meta` in `MvcAppCfg.tables`), register every admin table's `TableMeta` (so unique columns are enforced), then call `N-boot-check` on the booted repository before admitting traffic. It compares each live `repo-table-info` schema, index and enforced unique index with the static registry and fails closed. The admin needs no post-boot value in its action, so it runs on `mvc-boot-local`, `mvc-serve-unified-wrapped` and `mvc-serve-prod-wrapped`.
+- **Registry rules (fail closed):**
+  - `:list`, `:search` and `:edit` name only schema columns that are API fields, and never a `:secret` column, the primary key, `row-ver` or the `:tenant-col`.
+  - `:edit` columns are update-permitted, and never unique on a tenant table, neither in `defschema` nor in a live enforced unique index (`N-boot-check` refuses one).
+  - `:edit` (and therefore `PUT`/`DELETE`) is allowed only on `<n>-pk-auto-p` tables; caller-keyed tables are listed and shown read-only and answer `405`.
+  - `:search` needs an ordered index on a `:global` table.
+- **Requests:**
+  - Every route checks, in order: the `:before` filters, the `:guard`, an epoch-checked operator session with the `:role` on a `'session` route, the scope, the step-up (mutations; a refusal is `403` before the pk is parsed or any row is read), and row existence in scope (`404`, before any precondition).
+  - Mutations then require one strong `If-Match` (header, or the `_if_match` field the forms render): `428` when absent, `400` for `*`, several tags, weak or malformed tags and a header that disagrees with the form, `400` for any submitted field outside `:edit` (only `_csrf`, `_method` and `_if_match` are exempt), and `412` for a stale `"<tid>-<pk>-<row-ver>"`, also on a no-op.
+  - Validation runs `<n>-changeset-update-only` over the `:edit` columns only (a required secret never blocks an edit) and answers `422` with fixed texts. An edit that changes nothing answers `200 unchanged` and writes no audit row.
+- **Writes:** one `repo-write-batch-pinned` batch.
+  - `pre` holds the operator's epoch and role pins plus the step-up pins; a failure is `403`, never `412`.
+  - `pins` holds the target `row-ver` and its `:tenant-col` value; a failure is `412`.
+  - `ops` starts with the step-up `OpAssertNotExpired` checks, then the change (`row-ver = observed + 1`, `503` at `DB-I61-MAX`), then one audit row.
+  - The status map is exact: a unique violation is `409`, any other conflict (including `"expired pk="`) `403`, timeouts `503`.
+- **Audit and reads:**
+  - Audit summaries list changed column names only (or `delete`).
+  - Lists and searches page with the `(value, pk)` keyset read `SubIndexRangeAfter`. Tenant lists walk the tenant index over `[id, id]`, and `GET /admin/_audit` reads only the caller's tenant entries before applying the limit.
+  - Rows are read 4 at a time from the Writer snapshot, every list and show cell is cut to 256 bytes (the edit form carries the full `:edit` values), a page holds at most 100 rows or 512 KiB of projected output, and every response carries `Cache-Control: private, no-store`.
+- **Tests:** [`tests/mvc/mvc_w8_admin_pure_test.aln`](../tests/mvc/mvc_w8_admin_pure_test.aln) (`-O2`, `-O1`, `--gc-size 65536`) and [`tests/mvc/mvc_w8_admin_acr_test.aln`](../tests/mvc/mvc_w8_admin_acr_test.aln) (`-O2`, `-O1`), both wired into `make test-mvc`.
 
 ---
 
