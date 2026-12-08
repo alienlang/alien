@@ -17,7 +17,7 @@
           builtin-ctor-name builtin-accessor-name
           forbidden-float-op? forbidden-map-op? forbidden-effect-op? ui-ctor?
           binop-fixed2-spec strop-fixed-spec prim-fixed-spec
-          emit-binop-name emit-strop-name)
+          emit-binop-name emit-strop-name pack-layout-flags-const)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal descriptor structs for constructors, accessors, predicates, ops
@@ -155,9 +155,15 @@
                               "spawn" "send" "recv" "xa-try" "error" "exit" "sleep-ms"
                               "tcp-connect" "tcp-listen" "eval" "jit-eval")))
 
+  ;; Pack constant Layout v2 flags (wrap 0..2, align-content 0..5, rtl 0..1) or -1 on range error.
+  (def pack-layout-flags-const ((w i64) (ac i64) (r i64)) -> i64
+    (if (and (>= w 0) (<= w 2) (>= ac 0) (<= ac 5) (>= r 0) (<= r 1))
+      (+ w (+ (* ac 4) (* r 32)))
+      -1))
+
   ;; Return true iff symbol name is a supported ui.aln constructor.
   (def ui-ctor? ((nm str)) -> bool
-    (sx/str-in-list? nm (list "default-style" "make-style" "make-bind" "make-prop"
+    (sx/str-in-list? nm (list "default-style" "make-style" "pack-layout-flags" "make-bind" "make-prop"
                               "make-effect" "make-present" "view-tree" "v-node"
                               "v-box" "v-vstack" "v-hstack" "v-zstack"
                               "v-text" "v-button" "v-text-field" "v-image"

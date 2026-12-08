@@ -1735,6 +1735,67 @@ public final class AlienTouchHost implements AutoCloseable {
         return AlienJniBridge.nativeSheetAnchor(detent, viewport, keyboard, peek, top);
     }
 
+    /** Wave 13B: Gated direct single-buffer AMBP apply enforcing universal (epoch, seq) > wm. */
+    public int applyDirectAmbpGated(byte[] ambp) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (ambp == null || ambp.length < AmProtocol.AM_AMBP_HDR_SIZE) return AmProtocol.AM_ERR_INVALID;
+        long[] epochSeq = new long[2];
+        int rc = AlienJniBridge.nativeAmbsAdmitDirect(handle, ambp, epochSeq);
+        if (rc != AmProtocol.AM_OK) return rc;
+        AlienViewReconciler.ValidatedPatch validated;
+        try {
+            validated = reconciler.validatePatch(ambp, ambp.length, committedScaleQ4);
+        } catch (RuntimeException e) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        applyInProgress = true;
+        try {
+            reconciler.applyValidated(validated, backend);
+        } catch (RuntimeException e) {
+            lastApplyError = e;
+            return AmProtocol.AM_ERR_INVALID;
+        } finally {
+            applyInProgress = false;
+        }
+        AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
+        return AmProtocol.AM_OK;
+    }
+
+    /** Wave 13B: Multi-chunk AMBS v2 transport with envelope-vs-AMBP binding & atomic apply. */
+    public int applyAmbsChunk(byte[] chunk) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (chunk == null || chunk.length == 0) return AmProtocol.AM_ERR_INVALID;
+        long[] epochSeq = new long[2];
+        int rc = AlienJniBridge.nativeAmbsFeedChunk(handle, chunk, epochSeq);
+        if (rc != AmProtocol.AM_OK) return rc;
+        byte[] bp = AlienJniBridge.nativeAmbsTakeCompleted(handle);
+        if (bp == null) {
+            AlienJniBridge.nativeAmbsAbortInflight(handle);
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        AlienViewReconciler.ValidatedPatch validated;
+        try {
+            validated = reconciler.validatePatch(bp, bp.length, committedScaleQ4);
+        } catch (RuntimeException e) {
+            AlienJniBridge.nativeAmbsAbortInflight(handle);
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        applyInProgress = true;
+        try {
+            reconciler.applyValidated(validated, backend);
+        } catch (RuntimeException e) {
+            lastApplyError = e;
+            AlienJniBridge.nativeAmbsAbortInflight(handle);
+            return AmProtocol.AM_ERR_INVALID;
+        } finally {
+            applyInProgress = false;
+        }
+        AlienJniBridge.nativeAmbsCommitCompleted(handle, epochSeq[0], epochSeq[1]);
+        return AmProtocol.AM_OK;
+    }
+
     public boolean isClosed() {
         return closed;
     }

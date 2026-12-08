@@ -1,6 +1,7 @@
 /* Full two-pass AMBP v1 reconciler and transactional iOS host adapter. */
 #include "am_ios_reconciler.h"
 #include "am_ios_index.h"
+#include "am_ambp_stream.h"
 
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ &&                         \
     (defined(__unix__) || defined(__APPLE__))
@@ -119,6 +120,10 @@ struct AmIosHost {
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
   bool apply_in_progress, bulk_update_in_progress, deferred_destroy, needs_full_reset;
+  /* Wave 13B: shared AMBS v2 + direct AMBP monotonic host gate (lazy 64 KiB buffer). */
+  AmAmbsHostGate ambs_gate;
+  uint8_t *ambs_buf;
+  bool ambs_gate_active;
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   /* Dev-only AmDevTape (heap-owned, ~130 KiB, lazily allocated by
    * am_ios_host_tape_start, freed in destroy_now). tape_pending borrows the
@@ -1256,6 +1261,7 @@ static void destroy_now(AmIosHost *h) {
   tree_clear(&h->live);
   ios_free(h->pending_scrolls);
   ios_free(h->decoded_ops);
+  ios_free(h->ambs_buf);
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   ios_free(h->dev_tape);
 #endif
@@ -1480,11 +1486,95 @@ static int apply_patch_locked(AmIosHost *h, const AmPatchEnvelope *e,
   return rc;
 }
 
+static int ensure_ambs_gate(AmIosHost *h, bool need_buf) {
+  if (!h->ambs_gate_active) {
+    int rc = am_ambs_gate_init(&h->ambs_gate, h->ambs_buf, h->ambs_buf ? 65536U : 0U);
+    if (rc != AM_OK)
+      return rc;
+    h->ambs_gate_active = true;
+  }
+  if (need_buf && !h->ambs_buf) {
+    h->ambs_buf = (uint8_t *)ios_calloc(1U, 65536U);
+    if (!h->ambs_buf)
+      return AM_ERR_OOM;
+    h->ambs_gate.dst = h->ambs_buf;
+    h->ambs_gate.dst_cap = 65536U;
+    h->ambs_gate.reader.dst = h->ambs_buf;
+    h->ambs_gate.reader.dst_cap = 65536U;
+  }
+  return AM_OK;
+}
+
+int am_ios_host_apply_patch_gated(AmIosHost *h, const AmPatchEnvelope *e,
+                                  bool *need_reset) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (need_reset)
+    *need_reset = false;
+  if (!e || !e->patch_bytes)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  int grc = ensure_ambs_gate(h, false);
+  if (grc != AM_OK)
+    return grc;
+  uint32_t epoch = 0U, seq = 0U;
+  grc = am_ambs_gate_admit_direct(&h->ambs_gate, e->patch_bytes, e->patch_len, &epoch, &seq);
+  if (grc != AM_OK)
+    return grc;
+  h->apply_in_progress = true;
+  int rc = apply_patch_locked(h, e, need_reset, false);
+  if (rc == AM_OK)
+    am_ambs_gate_commit_direct(&h->ambs_gate, epoch, seq);
+  h->apply_in_progress = false;
+  if (h->deferred_destroy)
+    destroy_now(h);
+  return rc;
+}
+
+int am_ios_host_apply_ambs_chunk(AmIosHost *h, const uint8_t *chunk, size_t len,
+                                 bool *need_reset) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (need_reset)
+    *need_reset = false;
+  if (!chunk || len == 0U || len > 65536U + AM_AMBS_HDR_SIZE)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  int rc = ensure_ambs_gate(h, true);
+  if (rc != AM_OK)
+    return rc;
+  const uint8_t *bp = NULL;
+  uint32_t bp_len = 0U, epoch = 0U, seq = 0U;
+  rc = am_ambs_gate_feed_chunk(&h->ambs_gate, chunk, (uint32_t)len, &bp, &bp_len, &epoch, &seq);
+  if (rc != AM_OK)
+    return rc; /* AM_STATUS_PATCH_PENDING (2) or fail-closed negative AmStatus */
+  AmPatchEnvelope env;
+  am_memset(&env, 0, sizeof(env));
+  env.patch_bytes = bp;
+  env.patch_len = bp_len;
+  h->apply_in_progress = true;
+  rc = apply_patch_locked(h, &env, need_reset, false);
+  if (rc == AM_OK)
+    am_ambs_gate_commit_ambs(&h->ambs_gate, epoch, seq);
+  else
+    am_ambs_gate_abort_inflight(&h->ambs_gate);
+  h->apply_in_progress = false;
+  if (h->deferred_destroy)
+    destroy_now(h);
+  return rc;
+}
+
 int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e,
                             bool *need_reset) {
   int guard = owner_status(h);
   if (guard != AM_OK)
     return guard;
+  if (h->ambs_gate_active)
+    return am_ios_host_apply_patch_gated(h, e, need_reset);
   if (need_reset)
     *need_reset = false;
   /* A patch applied from inside a host callback (a UIKit op or measure_text)

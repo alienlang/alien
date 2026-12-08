@@ -419,7 +419,8 @@ static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
     }
     AmVal *el;
     uint32_t n;
-    if (!am_val_get_vec(ctx, sv, &el, &n) || n != AM_VN_STYLE_FIELDS) return AM_ERR_INVALID;
+    if (!am_val_get_vec(ctx, sv, &el, &n) ||
+        (n != AM_VN_STYLE_FIELDS && n != AM_VN_STYLE_FIELDS_V2)) return AM_ERR_INVALID;
     /* Parse each field directly into *s with a single unsigned-range check
      * per field. Eliminates a 136-byte int64_t f[17] stack copy plus the old
      * two-pass (decode then check) traversal. (uint64_t)v > MAX catches both
@@ -468,9 +469,16 @@ static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
         return AM_ERR_INVALID;
     }
     s->align_self = (uint8_t)v;
+    if (n == AM_VN_STYLE_FIELDS_V2) {
+        if (!am_val_get_i64(el[17], &v) || !am_layout_flags_valid_i64(v)) {
+            return AM_ERR_INVALID;
+        }
+        s->layout_flags = (uint8_t)v;
+    } else {
+        s->layout_flags = 0U;
+    }
 #undef VN_RANGE_OK_AUTO
 #undef VN_RANGE_OK
-    s->_pad0 = 0;
     if (s->max_w_q4 < s->min_w_q4) s->max_w_q4 = s->min_w_q4;
     if (s->max_h_q4 < s->min_h_q4) s->max_h_q4 = s->min_h_q4;
     return AM_OK;
