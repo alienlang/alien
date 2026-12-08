@@ -3,6 +3,7 @@
 
 (import touch.proto_ids :as p)
 (import touch.fe :as fe)
+(import touch.fe_emit :as fem)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import result :as res)
@@ -432,10 +433,10 @@
          ;; byte-identical AMBC and keeps every case/match arm.
          (r1 (fe/fe-compile (src-roundtrip)))
          (fails (+ fails (check "rt-compile" (fe/fe-ok? r1))))
-         (s1 (fe/fe-emit-native-alien (fe/fe-ok-mir r1)))
+         (s1 (fem/fe-emit-native-alien (fe/fe-ok-mir r1)))
          (r2 (fe/fe-compile s1))
          (fails (+ fails (check "rt-recompile" (fe/fe-ok? r2))))
-         (s2 (fe/fe-emit-native-alien (fe/fe-ok-mir r2)))
+         (s2 (fem/fe-emit-native-alien (fe/fe-ok-mir r2)))
          (fails (+ fails (check "rt-fixpoint" (equal s1 s2))))
          (fails (+ fails (check "rt-bc-identical"
                            (equal (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r1)))
@@ -452,7 +453,7 @@
                                                      (not (r15-contains? s1 "struct-get"))
                                                      (not (r15-contains? s1 "struct-pred"))))))
          (fails (+ fails (check "rt-false-native"
-                           (r15-contains? (fe/fe-emit-native-alien
+                           (r15-contains? (fem/fe-emit-native-alien
                                             (fe/fe-ok-mir (fe/fe-compile (cat "(def init () false) " (tail-src)))))
                                           "(not t)"))))
          ;; H-5: the native-subset helpers compile and run under build/alien.
@@ -460,7 +461,7 @@
          (fails (+ fails (check "native-fe-compile" (fe/fe-ok? rn))))
          (nat-path (cat dir "/r15_native.aln"))
          (nat-bin (cat dir "/r15_native"))
-         (_ (write-file nat-path (cat (native-subset (r15-lines (fe/fe-emit-native-alien (fe/fe-ok-mir rn)) 0 0 nil) nil)
+         (_ (write-file nat-path (cat (native-subset (r15-lines (fem/fe-emit-native-alien (fe/fe-ok-mir rn)) 0 0 nil) nil)
                                       (native-harness))))
          (nb (sys-exec (list "build/alien" "--lib-dir" "lib" "--caps" "io" "--file" nat-path "--bin" nat-bin) ""))
          (fails (+ fails (check "native-build" (= (car nb) 0))))
@@ -534,7 +535,7 @@
          (fe-ctr (fe/fe-compile (src-counter)))
          (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
          (fails (+ fails (check "fe-schema-hex-16" (= (len (fe/fe-schema-hash-hex (fe/fe-ok-mir fe-ctr))) 16))))
-         (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fe/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
+         (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fem/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
          ;; Emit all 6 AMBC v1 modules to scratch dir.
          (fails (+ fails (emit-to-file "counter" (src-counter) (cat dir "/app_counter.ambc"))))
          (fails (+ fails (emit-to-file "nul_str" (src-nul-str) (cat dir "/app_nul_str.ambc"))))
