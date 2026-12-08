@@ -326,7 +326,8 @@
 ;; Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 (def xa-be-wasm-rt-sys-routines ()
   '(
-    ;; Anonymous mmap over linear memory: 4 KiB granular first-fit free list, else memory.grow past the break.
+    ;; Anonymous mmap over linear memory: first fit (lowest address) on the address-ordered 4 KiB free list, else bump
+    ;; the break. munmap can lower the break, so reused pages below the old memory size are re-zeroed (zl <= 0: none).
     (routine "rt_wasm_sys_mmap" ((addr i64) (len i64) (prot i64) (flags i64) (fd i64) (off i64)) -> (i64)
       (attrs noguard)
       (if (!= fd -1) (ret -19))
@@ -334,62 +335,78 @@
       (if (u> len 1073741824) (ret -12))
       (let* ((sz i64 (and (+ len 4095) -4096))
              (prev i64 (sym-addr "rt_wasm_mm_free"))
-             (cur i64 (load i64 (i64->ptr prev) 0)))
-        (while (!= cur 0)
+             (cur i64 (load i64 (i64->ptr prev) 0))
+             (bc i64 (sym-addr "rt_wasm_mm_brk"))
+             (top i64 (shl (call "rt_wasm_memory_size") 16))
+             (zl i64 sz))
+        (while (and (!= cur 0) (u< (load i64 (i64->ptr cur) 8) sz))
+          (set! prev cur)
+          (set! cur (load i64 (i64->ptr cur) 0)))
+        (if (== cur 0)
+          (let* ((brk i64 (load i64 (i64->ptr bc) 0))
+                 (need i64 (+ brk sz)))
+            (if (and (u> need top) (< (call "rt_wasm_memory_grow" (shr (- (+ need 65535) top) 16)) 0)) (ret -12))
+            (store i64 (i64->ptr bc) 0 need)
+            (set! zl (select (u< need top) sz (- top brk)))
+            (set! cur brk))
           (let ((csz i64 (load i64 (i64->ptr cur) 8))
                 (nxt i64 (load i64 (i64->ptr cur) 0)))
-            (if (u>= csz sz)
-              (progn
-                (if (u> csz sz)
-                  (let ((rem i64 (+ cur sz)))
-                    (store i64 (i64->ptr rem) 0 nxt)
-                    (store i64 (i64->ptr rem) 8 (- csz sz))
-                    (store i64 (i64->ptr prev) 0 rem))
-                  (store i64 (i64->ptr prev) 0 nxt))
-                (memset (i64->ptr cur) 0 sz)
-                (ret cur)))
-            (set! prev cur)
-            (set! cur nxt)))
-        (let* ((brk i64 (load i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0))
-               (top i64 (shl (call "rt_wasm_memory_size") 16))
-               (need i64 (+ brk sz)))
-          (if (u> need top)
-            (let ((pages i64 (shr (- (+ need 65535) top) 16)))
-              (if (< (call "rt_wasm_memory_grow" pages) 0) (ret -12))))
-          (store i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0 need)
-          (ret brk))))
-
-    ;; munmap returns the 4 KiB-aligned range to the mmap free list (contents are re-zeroed on reuse).
+            (if (u> csz sz)
+              (let ((rem i64 (+ cur sz)))
+                (store i64 (i64->ptr rem) 0 nxt) (store i64 (i64->ptr rem) 8 (- csz sz)) (set! nxt rem)))
+            (store i64 (i64->ptr prev) 0 nxt)))
+        (memset (i64->ptr cur) 0 zl)
+        (ret cur)))
+    ;; munmap returns the 4 KiB-aligned range to the address-ordered free list through rt_wasm_fl_put. A range outside
+    ;; [rt_wasm_mmap_base, break) is -EINVAL; one overlapping a free block (a repeated release) is ignored.
     (routine "rt_wasm_sys_munmap" ((addr i64) (len i64)) -> (i64)
       (attrs noguard)
-      (if (or (<= len 0) (!= (and addr 4095) 0)) (ret -22))
-      (let ((sz i64 (and (+ len 4095) -4096))
-            (head i64 (sym-addr "rt_wasm_mm_free")))
-        (store i64 (i64->ptr addr) 0 (load i64 (i64->ptr head) 0))
-        (store i64 (i64->ptr addr) 8 sz)
-        (store i64 (i64->ptr head) 0 addr)
-        (ret 0)))
-
+      (let ((bc i64 (sym-addr "rt_wasm_mm_brk"))
+            (end i64 (+ addr (and (+ len 4095) -4096))))
+        (if (or (<= len 0) (!= (and addr 4095) 0) (< addr (sym-addr "rt_wasm_mmap_base"))
+                (u> end (load i64 (i64->ptr bc) 0)))
+          (ret -22))
+        (tailcall "rt_wasm_fl_put" (sym-addr "rt_wasm_mm_free") addr end bc)))
+    ;; Free-list core of munmap and alien_wasm_free: link [h, end) into the address-ordered list at head, merging an
+    ;; adjacent free block on either side, so free memory never fragments; with a break cell bc, a merged block that
+    ;; ends at the break goes back to it. A range overlapping a free block is ignored. Always returns 0.
+    (routine "rt_wasm_fl_put" ((head i64) (h i64) (end i64) (bc i64)) -> (i64)
+      (attrs noguard)
+      (let* ((pp i64 head)
+             (p i64 head)
+             (c i64 (load i64 (i64->ptr head) 0))
+             (a i64 h))
+        ;; Neighbors p < h <= c (x - 1 <u y - 1 is x != 0 and x <u y for y != 0).
+        (while (u< (- c 1) (- h 1))
+          (set! pp p)
+          (set! p c)
+          (set! c (load i64 (i64->ptr c) 0)))
+        (let ((pe i64 (select (== p head) 0 (+ p (load i64 (i64->ptr p) 8)))))
+          (if (or (u> pe h) (u< (- c 1) (- end 1))) (ret 0))
+          (if (== c end) (progn (set! end (+ c (load i64 (i64->ptr c) 8))) (set! c (load i64 (i64->ptr c) 0))))
+          ;; An absorbed header is cleared, so a repeated alien_wasm_free of that block fails its tag check.
+          (if (== pe h) (progn (store i64 (i64->ptr h) 8 0) (set! a p) (set! p pp)))
+          (if (and (!= bc 0) (== end (load i64 (i64->ptr bc) 0)))
+            (store i64 (i64->ptr bc) 0 a)
+            (progn (store i64 (i64->ptr a) 0 c) (store i64 (i64->ptr a) 8 (- end a)) (set! c a)))
+          (store i64 (i64->ptr p) 0 c)
+          (ret 0))))
     (routine "rt_wasm_sys_write" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
       (if (< n 0) (ret -22))
       (tailcall "rt_wasm_host_write" fd buf n))
-
     (routine "rt_wasm_sys_read" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
       (if (< n 0) (ret -22))
       (tailcall "rt_wasm_host_read" fd buf n))
-
     (routine "rt_wasm_sys_exit_group" ((code i64)) -> (i64)
       (attrs noguard)
       (call-void "rt_wasm_host_exit" code)
       (ret 0))
-
     (routine "rt_wasm_sys_exit" ((code i64)) -> (i64)
       (attrs noguard)
       (call-void "rt_wasm_host_exit" code)
       (ret 0))
-
     ;; clock_gettime(clk, ts): fills struct timespec {sec, nsec} from the host clock (ns).
     (routine "rt_wasm_sys_clock_gettime" ((clk i64) (ts i64)) -> (i64)
       (attrs noguard)
@@ -398,7 +415,6 @@
         (store i64 (i64->ptr ts) 0 (udiv ns 1000000000))
         (store i64 (i64->ptr ts) 8 (urem ns 1000000000))
         (ret 0)))
-
     ;; Return-guard check used by guarded tail calls (kind codes match rt_tail_guard_chk on native targets).
     (routine "rt_wasm_retguard" ((v val) (code i64)) -> (val)
       (attrs noguard)
@@ -1687,7 +1703,7 @@
             (set! cur nxt)))
         (ret (call "rt_wasm_ffi_grow" sz prev prev-link))))
 
-    ;; Return a matching live block to the address-ordered free list and merge either neighbor.
+    ;; Return a matching live block to the address-ordered free list (rt_wasm_fl_put merges either neighbor).
     (routine "rt_wasm_ffi_free" ((p i64) (n i64)) -> ()
       (attrs noguard)
       (let ((base i64 (sym-addr "rt_wasm_ffi_base")))
@@ -1696,11 +1712,7 @@
         (let* ((h i64 (- p 16))
                (sz i64 (+ (and (+ n 15) -16) 16))
                (end i64 (+ h sz))
-               (extent i64 (load i64 (i64->ptr (sym-addr "rt_wasm_ffi_extent")) 0))
-               (head i64 (sym-addr "rt_wasm_ffi_free_head"))
-               (prev i64 head)
-               (cur i64 (load i64 (i64->ptr head) 0))
-               (left-sz i64 0))
+               (extent i64 (load i64 (i64->ptr (sym-addr "rt_wasm_ffi_extent")) 0)))
           ;; Extents are newest/highest first. Never read a candidate header outside its extent,
           ;; including managed mmap ranges between extents and the extent headers themselves.
           (while (and (!= extent 0) (u< h (+ extent 16)))
@@ -1708,29 +1720,8 @@
           (if (== extent 0) (ret))
           (if (u> end (load i64 (i64->ptr extent) 8)) (ret))
           (if (!= (load i64 (i64->ptr h) 8) (or sz 1)) (ret))
-          (while (and (!= cur 0) (u< cur h))
-            (set! prev cur)
-            (set! cur (load i64 (i64->ptr cur) 0)))
-          (if (and (!= cur 0) (u> end cur)) (ret))
-          (if (!= prev head)
-            (progn
-              (set! left-sz (load i64 (i64->ptr prev) 8))
-              (if (u> (+ prev left-sz) h) (ret))))
-          (if (== end cur)
-            (progn
-              (set! sz (+ sz (load i64 (i64->ptr cur) 8)))
-              (set! cur (load i64 (i64->ptr cur) 0))))
-          (if (and (!= prev head) (== (+ prev left-sz) h))
-            (progn
-              ;; Clear the absorbed header so repeated frees of the old block are ignored.
-              (store i64 (i64->ptr h) 8 0)
-              (store i64 (i64->ptr prev) 8 (+ left-sz sz))
-              (store i64 (i64->ptr prev) 0 cur))
-            (progn
-              (store i64 (i64->ptr h) 8 sz)
-              (store i64 (i64->ptr h) 0 cur)
-              (store i64 (i64->ptr prev) 0 h)))
-          (ret))))
+          (let ((r i64 (call "rt_wasm_fl_put" (sym-addr "rt_wasm_ffi_free_head") h end 0)))
+            (ret)))))
    ))
 
 ;;; ============================================================================
