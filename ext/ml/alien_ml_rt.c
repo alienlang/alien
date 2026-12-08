@@ -4939,8 +4939,18 @@ static bool handle_line(RtState *st, int fd, char *line) {
          * byte in it stays unambiguous. A by-name cache (exec_rt) must match the whole
          * signature, so a same-named checked, custom, or differently shaped kernel can never
          * stand in for the kernel it expects. */
-#define RT_KLIST_ENTRY_MAX 640
-        static char klist_buf[RT_MAX_KERNELS * RT_KLIST_ENTRY_MAX + 16];
+        enum { RT_KLIST_ENTRY_MAX = 640 };
+        size_t count = 0;
+        for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+            const RtKernel *k = &st->kernels[i];
+            if (k->in_use && k->is_ptx && k->name[0] != '\0') count++;
+        }
+        size_t cap = count * RT_KLIST_ENTRY_MAX + 1;
+        char *klist_buf = malloc(cap);
+        if (!klist_buf) {
+            send_err(fd, req_id, 0, "ERR_OOM", "KERNEL_LIST reply buffer");
+            return true;
+        }
         size_t pos = 0;
         klist_buf[0] = '\0';
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
@@ -4954,20 +4964,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 if (aw < 0) break;
                 ap += aw;
             }
-            int w = snprintf(klist_buf + pos, sizeof(klist_buf) - pos,
+            int w = snprintf(klist_buf + pos, cap - pos,
                              "%s%s=%d @%d:%d:%" PRIu32 ":%" PRIu32 ":%" PRIu32 ":%" PRIu32 ":%s:%s:%s",
                              pos == 0 ? "" : " ", k->name, i, i, k->ptx_nparams,
                              k->bx, k->by, k->bz, k->smem_bytes, al, k->code_sha, k->name);
-            if (w < 0 || pos + (size_t)w >= sizeof(klist_buf)) {
+            if (w < 0 || (size_t)w >= cap - pos) {
                 /* Never send a truncated (and possibly misnumbered) entry. */
-                klist_buf[pos] = '\0';
+                free(klist_buf);
                 send_err(fd, req_id, 0, "ERR_INTERNAL", "KERNEL_LIST overflow");
                 return true;
             }
             pos += (size_t)w;
         }
-#undef RT_KLIST_ENTRY_MAX
         send_ok(fd, req_id, klist_buf);
+        free(klist_buf);
         return true;
     }
     if (strcmp(verb, "KERNEL_LOAD") == 0) {
