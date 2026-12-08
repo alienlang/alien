@@ -3321,8 +3321,49 @@
          (p (check (match (jc/js-exec-fast "var s = 0; for (var i = 0; i < 20000; i = i + 1) { s = s + 1; } document.getElementById('cnt').textContent = s;" rdom tight)
                      ((res/Err e) (or (str-has? e "ERR_LIMIT") (str-has? e "ERR_FUEL") (str-has? e "fuel")))
                      ((res/Ok _) nil))
-                   "w2-r1-jbc-try-scalar-dom-fuel-enforced" p)))
+                   "w2-r1-jbc-try-scalar-dom-fuel-enforced" p))
+         ;; 13. Quirks-mode (no doctype) case-insensitive subject .Class, #ID, and descendant .Wrap .Item bucketing
+         (pg-qk2 (we/web-load-page "https://w2.test/"
+                   "<style>.Card{color:#ff0000}#Hero{color:#0000ff}.Wrap .Item{color:#00ff00}</style><div class=\"card CARD\">QCard</div><div id=\"HERO\">QHero</div><div class=\"WRAP\"><span class=\"ITEM\">QItem</span></div>"
+                   800 600 nil nil nil nil nil nil nil lims))
+         (p (check (and (= (find-text-fg (we/webpage-boxes pg-qk2) 0 (len (we/webpage-boxes pg-qk2)) "QCard") 4278190335)
+                        (= (find-text-fg (we/webpage-boxes pg-qk2) 0 (len (we/webpage-boxes pg-qk2)) "QHero") 65535)
+                        (= (find-text-fg (we/webpage-boxes pg-qk2) 0 (len (we/webpage-boxes pg-qk2)) "QItem") 16711935))
+                   "w2-quirks-mode-subject-class-id-bucket-ci" p))
+         ;; 14. String.prototype.concat enforces the 64 KiB string cap (prevents unbounded doubling before charge-fuel)
+         (p (check (match (js/js-exec-source "var s = 'a'.repeat(40000); var b = s.concat(s);" rw0 lims)
+                     ((res/Err e) (str-has? e "ERR_LIMIT"))
+                     ((res/Ok _) nil))
+                   "w2-js-string-concat-64kib-cap" p))
+         ;; 15. IEEE-754 NaN loose equality: NaN == NaN is false, NaN != NaN is true, NaN == 'NaN' is false
+         (p (check (match (js/js-exec-source "var ok = (!(NaN == NaN) && (NaN != NaN) && !(NaN == 'NaN') && (NaN != 'NaN')) ? 1 : 0;" rw0 lims)
+                     ((res/Ok pr) (match (get-or (js/jsrealm-vars (cdr pr)) "ok" (js/JNum 0.0)) ((js/JNum v) (f64= v 1.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "w2-js-nan-loose-equality" p))
+         ;; 16. max-selector-work counts bloom-rejected complex/3-part rules (closes fast-kind 11/12 & 0 bypass)
+         (sel-tight (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536 1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8 500000 1000000 20000000 16384 8388608 10000 32 256 100 4 4 262144))
+         (css-120 (repeat-str-n ".no1 .no2 p{color:#00ff00}" 120))
+         (pg-sw (we/web-load-page "https://w2.test/"
+                  (cat "<!doctype html><style>" css-120 " p{color:#ff0000}</style><p>Budget</p>")
+                  800 600 nil nil nil nil nil nil nil sel-tight))
+         (p (check (not (= (find-text-fg (we/webpage-boxes pg-sw) 0 (len (we/webpage-boxes pg-sw)) "Budget") 4278190335))
+                   "w2-selector-work-budget-counts-rejected-3part" p))
+         ;; 17. max-selector-work counts bloom/req-class rejected fast-kind 0 complex rules
+         (css-fk0 (repeat-str-n "div.k1 > p:first-child{color:#00ff00}" 120))
+         (pg-sw0 (we/web-load-page "https://w2.test/"
+                   (cat "<!doctype html><style>" css-fk0 " p{color:#ff0000}</style><p>Budget0</p>")
+                   800 600 nil nil nil nil nil nil nil sel-tight))
+         (p (check (not (= (find-text-fg (we/webpage-boxes pg-sw0) 0 (len (we/webpage-boxes pg-sw0)) "Budget0") 4278190335))
+                   "w2-selector-work-budget-counts-rejected-fk0" p)))
     p))
+
+;; Repeat string s n times linearly for security regression inputs.
+(def- repeat-str-n ((s str) (n i64)) -> str
+  (strbuf-to-str (repeat-str-n-go s n (strbuf-new (* (len s) n)))))
+
+;; Tail loop backing repeat-str-n.
+(def- repeat-str-n-go ((s str) (n i64) (sb !strbuf)) -> !strbuf
+  (if (<= n 0) sb (repeat-str-n-go s (- n 1) (strbuf-push-str! sb s))))
 
 ;; Group 18i-1: Wave 3 adversarial CSS quirks/calc/var-DAG, AMLP1 bombs, and AMLV1 rollback (18 assertions).
 (def- test-group18i-dom-css-vm ((p0 i64) (lims lim/BrowserLimits)) -> i64 !io

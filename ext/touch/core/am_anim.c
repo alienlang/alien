@@ -263,7 +263,7 @@ static bool am_spring_cfg_valid(AmSpringConfig cfg) {
         return false;
     }
     double km = cfg.stiffness / cfg.mass;
-    double gm = cfg.damping / (2.0 * cfg.mass);
+    double gm = (cfg.damping / cfg.mass) * 0.5;
     return am_isfinite_d(km) && am_isfinite_d(gm) && km > 0.0;
 }
 
@@ -373,7 +373,7 @@ static bool am_step_spring_ode(double *io_pos,
     }
 
     double w0 = am_sqrt_d(k / m);
-    double gamma = c / (2.0 * m);
+    double gamma = (c / m) * 0.5;
     double zeta = (w0 > 0.0) ? (gamma / w0) : 1.0;
     if (!am_isfinite_d(w0) || w0 <= 0.0 || !am_isfinite_d(gamma) || !am_isfinite_d(zeta)) {
         *io_pos = target;
@@ -405,18 +405,27 @@ static bool am_step_spring_ode(double *io_pos,
         v_new = decay * (b - w0 * lin);
     } else {
         /* Over-damped: dual real negative exponential roots r2 < r1 < 0.
-         * Rationalize r1 = -w0 / (zeta + sz) to prevent catastrophic cancellation
-         * when zeta >> 1 (e.g. zeta = 1e8). */
-        double sz = am_sqrt_d(zeta * zeta - 1.0);
-        double r2 = -w0 * (zeta + sz);
-        double r1 = -w0 / (zeta + sz);
+         * For zeta > 1e8, sqrt(zeta^2 - 1) == zeta to 53-bit precision without
+         * overflowing zeta*zeta (e.g. zeta > 1.34e154). Rationalize r1 = -w0/(zeta+sz). */
+        double sz = (zeta > 1.0e8) ? zeta : am_sqrt_d(zeta * zeta - 1.0);
+        double zs = zeta + sz;
+        double r2 = -w0 * zs;
+        double r1 = -w0 / zs;
         double diff = r1 - r2; /* 2 * w0 * sz > 0 */
-        double c1 = (v0 - r2 * x0) / diff;
-        double c2 = (r1 * x0 - v0) / diff;
-        double e1 = am_exp_d(r1 * dt_s);
-        double e2 = am_exp_d(r2 * dt_s);
-        x_new = c1 * e1 + c2 * e2;
-        v_new = c1 * r1 * e1 + c2 * r2 * e2;
+        if (!am_isfinite_d(diff) || diff <= 0.0) {
+            /* Extreme w0*zs overflow: fast root e2 = exp(-Inf) = 0, slow root r1 = -k/c. */
+            double r1_slow = (c > 0.0) ? (-k / c) : 0.0;
+            double e1 = am_exp_d(r1_slow * dt_s);
+            x_new = x0 * e1;
+            v_new = x0 * r1_slow * e1;
+        } else {
+            double c1 = (v0 - r2 * x0) / diff;
+            double c2 = (r1 * x0 - v0) / diff;
+            double e1 = am_exp_d(r1 * dt_s);
+            double e2 = am_exp_d(r2 * dt_s);
+            x_new = c1 * e1 + c2 * e2;
+            v_new = c1 * r1 * e1 + c2 * r2 * e2;
+        }
     }
 
     if (!am_isfinite_d(x_new) || !am_isfinite_d(v_new)) {
@@ -497,9 +506,13 @@ static bool am_step_decay(AmAnimSlot *s, double dt_s, double *out_display_pos) {
     double k = -1000.0 * am_ln_d(s->u.decay.decel_per_ms);
     if (dt_s > 0.0 && k > 0.0 && am_isfinite_d(k)) {
         double v0 = s->vel;
-        double decay = am_exp_d(-k * dt_s);
+        double u = k * dt_s;
+        double decay = am_exp_d(-u);
         double v1 = v0 * decay;
-        double dx = (v0 - v1) / k;
+        /* Avoid catastrophic cancellation in (v0 - v1)/k when u = k*dt_s is small. */
+        double dx = (u < 1.0e-4)
+                        ? (v0 * dt_s * (1.0 - u * (0.5 - u * ((1.0 / 6.0) - u * (1.0 / 24.0)))))
+                        : ((v0 - v1) / k);
         double next_pos = s->pos + dx;
         if (!am_isfinite_d(next_pos) || !am_isfinite_d(v1)) {
             s->vel = 0.0;
@@ -643,7 +656,11 @@ double am_anim_rubber_band(double offset, double dim, double coeff) {
     }
     double sign = (offset < 0.0) ? -1.0 : 1.0;
     double abs_off = am_fabs_d(offset);
-    double disp = (1.0 - 1.0 / ((abs_off * coeff) / dim + 1.0)) * dim;
+    double ratio = (abs_off * coeff) / dim;
+    if (!am_isfinite_d(ratio)) {
+        ratio = (abs_off / dim) * coeff;
+    }
+    double disp = (1.0 - 1.0 / (ratio + 1.0)) * dim;
     return sign * disp;
 }
 
@@ -670,16 +687,19 @@ uint32_t am_anim_pick_detent(double pos,
     }
     double proj = am_anim_project_resting(pos, vel, decel_per_ms);
     uint32_t best_idx = 0U;
-    double best_dist = 1.7976931348623157e+308;
+    double best_hdist = 1.7976931348623157e+308;
+    bool found = false;
     for (uint32_t i = 0U; i < count; ++i) {
         double d = detents[i];
         if (!am_isfinite_d(d)) {
             continue;
         }
-        double dist = am_fabs_d(d - proj);
-        if (dist < best_dist) {
-            best_dist = dist;
+        /* Half-scaled distance never overflows to +Inf for any finite (d, proj). */
+        double hdist = am_fabs_d(d * 0.5 - proj * 0.5);
+        if (!found || hdist < best_hdist) {
+            best_hdist = hdist;
             best_idx = i;
+            found = true;
         }
     }
     return best_idx;
@@ -695,7 +715,8 @@ AmHeroRect am_anim_hero_eval(const AmHeroRect *from,
     out.h = 0.0f;
     out.radius = 0.0f;
     out.opacity = 0.0f;
-    if (from == NULL || to == NULL || !am_isfinite_d(progress)) {
+    if (from == NULL || to == NULL || !am_hero_rect_valid(*from) || !am_hero_rect_valid(*to) ||
+        !am_isfinite_d(progress)) {
         return out;
     }
     /* Clamp extreme spring progress while allowing natural subtle overshoot. */
@@ -754,7 +775,7 @@ double am_anim_interp(double x,
         return 0.0;
     }
     if (count == 1U) {
-        return am_isfinite_d(output_range[0]) ? output_range[0] : 0.0;
+        return (am_isfinite_d(input_range[0]) && am_isfinite_d(output_range[0])) ? output_range[0] : 0.0;
     }
     /* Validate monotonic non-decreasing finite input keyframes. */
     for (uint32_t i = 0U; i < count; ++i) {
@@ -775,8 +796,16 @@ double am_anim_interp(double x,
         if (dx == 0.0) {
             return output_range[0];
         }
-        double slope = (output_range[1] - output_range[0]) / dx;
-        double res = output_range[0] + (x - input_range[0]) * slope;
+        double res = 0.0;
+        if (!am_isfinite_d(dx)) {
+            double hdx = input_range[1] * 0.5 - input_range[0] * 0.5;
+            double hdy = output_range[1] * 0.5 - output_range[0] * 0.5;
+            double hx = x * 0.5 - input_range[0] * 0.5;
+            res = output_range[0] + (hx / hdx) * (2.0 * hdy);
+        } else {
+            double slope = (output_range[1] - output_range[0]) / dx;
+            res = output_range[0] + (x - input_range[0]) * slope;
+        }
         return am_isfinite_d(res) ? res : output_range[0];
     }
 
@@ -790,8 +819,16 @@ double am_anim_interp(double x,
         if (dx == 0.0) {
             return output_range[last];
         }
-        double slope = (output_range[last] - output_range[last - 1U]) / dx;
-        double res = output_range[last] + (x - input_range[last]) * slope;
+        double res = 0.0;
+        if (!am_isfinite_d(dx)) {
+            double hdx = input_range[last] * 0.5 - input_range[last - 1U] * 0.5;
+            double hdy = output_range[last] * 0.5 - output_range[last - 1U] * 0.5;
+            double hx = x * 0.5 - input_range[last] * 0.5;
+            res = output_range[last] + (hx / hdx) * (2.0 * hdy);
+        } else {
+            double slope = (output_range[last] - output_range[last - 1U]) / dx;
+            res = output_range[last] + (x - input_range[last]) * slope;
+        }
         return am_isfinite_d(res) ? res : output_range[last];
     }
 
@@ -812,7 +849,13 @@ double am_anim_interp(double x,
     double y0 = output_range[lo];
     double y1 = output_range[lo + 1U];
     double span = x1 - x0;
-    double t = (span > 0.0) ? ((x - x0) / span) : 0.0;
+    double t = 0.0;
+    if (!am_isfinite_d(span)) {
+        double hspan = x1 * 0.5 - x0 * 0.5;
+        t = (hspan > 0.0) ? ((x * 0.5 - x0 * 0.5) / hspan) : 0.0;
+    } else if (span > 0.0) {
+        t = (x - x0) / span;
+    }
     double u = am_apply_ease(t, ease);
     double res = y0 + (y1 - y0) * u;
     if (!am_isfinite_d(res)) {
@@ -1006,7 +1049,7 @@ AmAnimHandle am_anim_hero_start(AmAnimEngine *eng,
     if (eng == NULL || !am_hero_rect_valid(from) || !am_hero_rect_valid(to) ||
         !am_isfinite_d(initial_progress) || !am_isfinite_d(initial_vel) ||
         !am_isfinite_d(target_progress) || !am_spring_cfg_valid(cfg) ||
-        cfg.stiffness > 1.0e18 || cfg.damping > 1.0e18 ||
+        cfg.stiffness < 1.0e-18 || cfg.stiffness > 1.0e18 || cfg.damping > 1.0e18 ||
         cfg.mass < 1.0e-18 || cfg.mass > 1.0e18 ||
         cfg.pos_eps > 1.0e18 || cfg.vel_eps > 1.0e18) {
         return AM_ANIM_INVALID_HANDLE;
@@ -1030,8 +1073,10 @@ AmAnimHandle am_anim_hero_start(AmAnimEngine *eng,
     s->u.hero.stiffness = (float)cfg.stiffness;
     s->u.hero.damping = (float)cfg.damping;
     s->u.hero.mass = (float)cfg.mass;
-    s->u.hero.pos_eps = (float)(cfg.pos_eps > 0.0 ? cfg.pos_eps : AM_ANIM_HERO_POS_EPS);
-    s->u.hero.vel_eps = (float)(cfg.vel_eps > 0.0 ? cfg.vel_eps : AM_ANIM_HERO_VEL_EPS);
+    float fpe = (float)cfg.pos_eps;
+    float fve = (float)cfg.vel_eps;
+    s->u.hero.pos_eps = (fpe > 0.0f) ? fpe : (float)AM_ANIM_HERO_POS_EPS;
+    s->u.hero.vel_eps = (fve > 0.0f) ? fve : (float)AM_ANIM_HERO_VEL_EPS;
     return h;
 }
 
