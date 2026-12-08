@@ -117,7 +117,7 @@
            "reconciler preserves verified endpoint order on the wire")))
 
 ;; Public theorem count the gate must report for lib/touch/verify_touch_theorems.lean, so a deleted proof fails.
-(def- min-touch-theorems () -> i64 101)
+(def- min-touch-theorems () -> i64 127)
 
 ;; Require both agreement lemmas and every public lazy-window safety proof to stay declared in the Lean model.
 (def- require-mobile-decls ((names (list str)) (src str)) -> i64
@@ -194,7 +194,20 @@
             "dev_tape_turns_monotone_and_slices_disjoint" "dev_tape_replay_deterministic"
             "dev_tape_replay_mid_trap_aborts_suffix" "dev_tape_atomic_rollback_on_trap"
             "inc_unchanged_hashes_empty_dirty_set" "inc_multifile_unchanged_hashes_zero_dirty"
-            "inc_single_form_edit_dirty_set_exact" "inc_untouched_defs_preserve_pool_and_fn_indices")
+            "inc_single_form_edit_dirty_set_exact" "inc_untouched_defs_preserve_pool_and_fn_indices"
+            "varlist_prefix_zero" "varlist_prefix_monotone" "varlist_prefix_strict_pos"
+            "varlist_set_height_delta_ge" "varlist_set_height_unchanged_lt"
+            "varlist_find_offset_bounds" "varlist_window_bounds"
+            "varlist_anchor_scroll_in_bounds" "varlist_anchor_scroll_exact_unclamped"
+            "flex_wrap_nowrap_single_line" "flex_wrap_partition_sum_conservation"
+            "flex_wrap_lines_nonempty_pos" "flex_wrap_item_nonoverlap_main"
+            "flex_wrap_lines_nonoverlap_cross" "flex_wrap_reverse_involution"
+            "flex_wrap_total_cross_exact" "flex_wrap_align_content_center_bounds"
+            "flex_wrap_align_content_stretch_conserves_free"
+            "rtl_mirror_x_involution" "rtl_mirror_preserves_bounds"
+            "rtl_mirror_reverses_nonoverlap" "rtl_mirror_center_fixed_point"
+            "rtl_mirror_preserves_gap" "rtl_insets_logical_involution"
+            "rtl_insets_sum_conserved" "rtl_mirror_list_length_preserved")
       (read-file "lib/touch/verify_touch_theorems.lean"))))
 
 ;; Stop before spawning subprocesses when a required gate dependency is absent.
