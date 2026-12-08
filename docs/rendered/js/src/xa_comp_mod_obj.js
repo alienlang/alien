@@ -857,14 +857,10 @@ function xaObjA64IrsRtRefs(irs, seen, acc) {
   }
 }
 
-/** True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`. */
+/** Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission. */
 // local
-function xaObjX64ShaniNeededP(lmod, rtMod) {
-  const refs = xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
-  return (
-    al_bool((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null))) ||
-    al_bool((!(xaAirRtInListP("rt_crc32c_hw", refs) === null)))
-  );
+function xaObjX64RtRefs(lmod, rtMod) {
+  return xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
 }
 
 /** Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives. */
@@ -942,10 +938,16 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
   const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
-  const t3 = (
-    (al_truthy(usesJitP) || al_truthy(xaObjX64ShaniNeededP(lmod, rtMod)))
-      ? xaAirM4bTrampShaniIr(t2)
+  const tRefs = (al_truthy(usesJitP) ? null : xaObjX64RtRefs(lmod, rtMod));
+  const t2b = (
+    (al_truthy(usesJitP) || (!(xaAirRtInListP("rt_crc32c_hw", tRefs) === null)))
+      ? xaRtCrc32cHwOnto(t2)
       : t2
+  );
+  const t3 = (
+    (al_truthy(usesJitP) || (!(xaAirRtInListP("rt_sha256_blocks_shani", tRefs) === null)))
+      ? xaAirM4bTrampShaniOnlyIr(t2b)
+      : t2b
   );
   const cstubs = (
     (linkMode === null)

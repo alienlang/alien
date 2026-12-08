@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 18 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -688,6 +688,20 @@ def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
     )
     return xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, r2)
 
+# True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+# local
+def xa_rt_shani_needed_p(rt_names):
+    return (
+        al_bool((not (xa_sb_has_p("rt_w1d_sha256_block", rt_names) is None))) or
+        (
+            al_bool((not (xa_sb_has_p("rt_w1d_sha_update", rt_names) is None))) or
+            (
+                al_bool((not (xa_sb_has_p("rt_sha256_raw", rt_names) is None))) or
+                al_bool((not (xa_sb_has_p("rt_hmac_sha256_raw", rt_names) is None)))
+            )
+        )
+    )
+
 # Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 # `rt-names` is the name -> t membership map of the kept runtime routines.
 def xa_air_m4b_nonjit_stubs_ir(rt_names):
@@ -709,10 +723,15 @@ def xa_air_m4b_nonjit_stubs_ir(rt_names):
         else a2
     )
     base = reverse(xa_air_m4b_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), rt_names, a3))
-    with_aead = (
-        xa_append_fast(base, xa_rt_aead_x64_ir())
-        if al_truthy(xa_rt_aead_needed_p(rt_names))
+    with_shani = (
+        xa_append_fast(base, reverse(xa_air_m4b_tramp_shani_only_ir(None)))
+        if al_truthy(xa_rt_shani_needed_p(rt_names))
         else base
+    )
+    with_aead = (
+        xa_append_fast(with_shani, xa_rt_aead_x64_ir())
+        if al_truthy(xa_rt_aead_needed_p(rt_names))
+        else with_shani
     )
     with_ecc = (
         xa_append_fast(with_aead, xa_rt_ecc_x64_ir())
@@ -758,7 +777,10 @@ def xa_air_m4b_jit_compat_ir():
                 jmp("rt_i64_to_val")
             ))
         ),
-        xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+        xa_append_fast(
+            reverse(xa_air_m4b_tramp_shani_only_ir(None)),
+            xa_append_fast(xa_rt_aead_x64_ir(), xa_append_fast(xa_rt_ecc_x64_ir(), xa_rt_ffi_bmi2_x64_ir()))
+        )
     )
 
 # Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.

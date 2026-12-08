@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3369,6 +3369,21 @@ func xaAcrLibShutdownGateX64(ir any, acc any) any {
 	}
 }
 
+// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+// local
+func xaAcrX64ShaniTrampIr(t2 any, rtMod any, optFns any, userLfuncs any) any {
+	refs := xaAirRtShakeScanModFns(
+		xaAirModFuncs(rtMod),
+		xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, nil)),
+	)
+	t2b := func() any { if (!(xaAirRtInListP("rt_crc32c_hw", refs) == nil)) { return xaRtCrc32cHwOnto(t2) }; return t2 }()
+	if (!(xaAirRtInListP("rt_sha256_blocks_shani", refs) == nil)) {
+		return xaAirM4bTrampShaniOnlyIr(t2b)
+	} else {
+		return t2b
+	}
+}
+
 // Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 // TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 // reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -3482,8 +3497,9 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			t0 := xaAirM4bTrampCloIrOpts(nil, true)
 			t1 := xaAirM4bTrampTryUnwindIrTd(t0, true, alOr(libP, func() any { return hasFfi }))
 			t2 := xaAirM4bTrampParSbIrTd(t1, true, true)
+			t3 := xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs)
 			trampIr := xaRtFfiBmi2MaybeAppend(
-				xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap)),
+				xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), nil, nil), alTail(pswap)),
 				rtMod,
 			)
 			expIr := xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
