@@ -339,8 +339,44 @@ class AlienOperatorSupport(OperatorSupport):
                 return False
             if sv.dtype != rv.dtype or sv.dtype != v.dtype or len(v.shape) < 1:
                 return False
-            step = node.args[5] if len(node.args) > 5 else node.kwargs.get("step", 1)
-            return step is None or (isinstance(step, int) and step >= 1)
+            if any(isinstance(s, torch.SymInt) for s in (*sv.shape, *rv.shape, *v.shape)):
+                return False  # never specialize dynamic dims inside the support check
+            if len(sv.shape) != len(rv.shape) or tuple(sv.shape) != tuple(v.shape):
+                return False
+            dim_arg = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", 0)
+            start_arg = node.args[3] if len(node.args) > 3 else node.kwargs.get("start", None)
+            end_arg = node.args[4] if len(node.args) > 4 else node.kwargs.get("end", None)
+            step_arg = node.args[5] if len(node.args) > 5 else node.kwargs.get("step", 1)
+            def _is_plain_int(x: Any) -> bool:
+                return isinstance(x, int) and not isinstance(x, bool)
+            if not _is_plain_int(dim_arg):
+                return False
+            if start_arg is not None and not _is_plain_int(start_arg):
+                return False
+            if end_arg is not None and not _is_plain_int(end_arg):
+                return False
+            if step_arg is not None and (not _is_plain_int(step_arg) or step_arg < 1):
+                return False
+            ndim = len(sv.shape)
+            dim = dim_arg + ndim if dim_arg < 0 else dim_arg
+            if dim < 0 or dim >= ndim:
+                return False
+            d_dim = int(sv.shape[dim])
+            step = 1 if step_arg is None else int(step_arg)
+            start = 0 if start_arg is None else int(start_arg)
+            end = d_dim if end_arg is None else int(end_arg)
+            if start < 0:
+                start += d_dim
+            if end < 0:
+                end += d_dim
+            start = max(0, min(d_dim, start))
+            end = max(0, min(d_dim, end))
+            exp_dim = 0 if start >= end else (end - start + step - 1) // step
+            for k in range(ndim):
+                exp_k = exp_dim if k == dim else int(sv.shape[k])
+                if int(rv.shape[k]) != exp_k:
+                    return False
+            return True
         if t in (aten.split.Tensor, aten.split_with_sizes.default):
             return True
         if t == aten.native_layer_norm.default:
@@ -1354,6 +1390,10 @@ def _lower_special_op(
         if start >= end or src_pt.numel == 0 or self_pt.numel == 0:
             env[node] = pb.clone_tensor(self_pt)
             return
+        exp_dim = (end - start + step - 1) // step
+        exp_shape = out_shape[:dim] + (exp_dim,) + out_shape[dim + 1:]
+        if src_pt.shape != exp_shape:
+            raise ValueError(f"slice_scatter requires exact src shape {exp_shape}, got {src_pt.shape}")
         if start == 0 and end == d_dim and step == 1 and src_pt.shape == out_shape:
             env[node] = pb.clone_tensor(src_pt)
             return

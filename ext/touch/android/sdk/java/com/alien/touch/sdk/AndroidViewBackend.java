@@ -1211,6 +1211,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         final boolean defaultClickable;
         final float defaultElevation;
         final float defaultTranslationZ;
+        private boolean fontStyleDirty;
 
         PooledButton(Context context) {
             super(context);
@@ -1232,10 +1233,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
             defaultTranslationZ = getTranslationZ();
         }
 
+        void applyWeight(int style) {
+            setTypeface(null, style);
+            fontStyleDirty = true;
+        }
+
         void resetText() {
             if (length() != 0) setText("");
             if (getTextColors() != defaultColors) setTextColor(defaultColors);
-            if (getTypeface() != defaultTypeface) setTypeface(defaultTypeface);
+            if (fontStyleDirty || getTypeface() != defaultTypeface) {
+                // Clear TextView's synthetic bold/italic paint flags before restoring theme face.
+                setTypeface(null, Typeface.NORMAL);
+                if (defaultTypeface != null) setTypeface(defaultTypeface);
+                fontStyleDirty = false;
+            }
             if (getMaxLines() != defaultMaxLines) {
                 if (defaultMaxLines < 0) setMaxHeight(defaultMaxHeight);
                 else setMaxLines(defaultMaxLines);
@@ -1333,7 +1344,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         AlienLayoutViewGroup vg = (AlienLayoutViewGroup) rec.view;
         if (boxPoolCount >= boxPool.length || vg.getChildCount() != 0) return;
         resetPooledView(rec);
-        if (vg.getSurfaceHeightPx() >= 0) vg.resetSurfaceBoundsForPool();
+        vg.resetSurfaceBoundsForPool();
         boxPool[boxPoolCount++] = vg;
     }
 
@@ -2850,6 +2861,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 int style = value >= 600 ? Typeface.BOLD : Typeface.NORMAL;
                 if (v instanceof PooledTextView) {
                     ((PooledTextView) v).applyWeight(style);
+                } else if (v instanceof PooledButton) {
+                    ((PooledButton) v).applyWeight(style);
                 } else if (v instanceof TextView) {
                     ((TextView) v).setTypeface(null, style);
                 }
@@ -3327,7 +3340,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean bold = (fontWeight >= 600);
         String s = (text != null) ? text : "";
         int sizeAndWeight = (fs << 1) | (bold ? 1 : 0);
-        boolean cacheable = s.length() <= 160;
+        boolean cacheable = s.length() <= 160 && fs < (1 << 30);
         int hash = 0;
         if (cacheable) {
             hash = TextMeasureCache.hash(fontId, sizeAndWeight, maxWidthQ4, maxLines, s);
