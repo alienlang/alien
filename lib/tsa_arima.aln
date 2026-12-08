@@ -306,25 +306,57 @@
               ((r/Err e) (r/Err e))
               ((r/Ok f) (r/Ok (cons f (len x))))))))))
 
+  ;; Scale-invariant fallback when unscaled innovations overflow at extreme variance scales.
+  (def- scaled-arima-loglik ((y f64-vec) (fit TsaArima) (cap i64) (rows i64)) -> (r/Result f64 str)
+    (let* ((v (tsaarima-variance fit)) (sig (f64sqrt v)))
+      (if (not (and (f64> sig 0.0) (c/ctrl-finite? sig) (not (f64= sig 1.0))))
+        (r/Err "tsa-arima: likelihood overflow")
+        (let* ((ys (divide-series y sig))
+               (ms (make-tsaarima (tsaarima-ar fit) (tsaarima-ma fit) (tsaarima-order fit)
+                     (f64/ (tsaarima-location fit) sig) 1.0)))
+          (match (filter-model ys ms cap rows)
+            ((r/Err e) (r/Err e))
+            ((r/Ok z)
+             (let ((ll (f64- (likelihood (car z) (cdr z) 1.0) (f64* (f64 (cdr z)) (c/ctrl-fast-log sig)))))
+               (if (c/ctrl-finite? ll) (r/Ok ll) (r/Err "tsa-arima: likelihood overflow")))))))))
+
   ;; Evaluate exact stationary likelihood on differences, conditional on the first d levels.
   (def (tsa-arima-loglik a l) ((y f64-vec) (model a) (limits l)) -> (r/Result f64 str)
     (match (b/tsa-budget limits)
       ((r/Err e) (r/Err e))
       ((r/Ok q)
-       (let ((cap (at q 0)))
+       (let ((cap (at q 0)) (rows (at q 2)))
          (if (not (valid-model? model cap (at q 1))) (r/Err "tsa-arima: malformed model")
            (let (((fit TsaArima) (narrow model)))
-             (match (filter-model y fit cap (at q 2))
-               ((r/Err e) (r/Err e))
+             (match (filter-model y fit cap rows)
+               ((r/Err e)
+                (if (equal e "tsa-arima: nonfinite filter result")
+                  (scaled-arima-loglik y fit cap rows)
+                  (r/Err e)))
                ((r/Ok z)
                 (let ((ll (likelihood (car z) (cdr z) (tsaarima-variance fit))))
-                  (if (c/ctrl-finite? ll) (r/Ok ll) (r/Err "tsa-arima: likelihood overflow")))))))))))
+                  (if (c/ctrl-finite? ll) (r/Ok ll) (scaled-arima-loglik y fit cap rows)))))))))))
 
   ;; Direct stationary ARMA likelihood with a specified mean and innovation variance.
   (def (tsa-arma-loglik a) ((y f64-vec) (ar f64-vec) (ma f64-vec) (mean f64) (variance f64) (limits a))
     -> (r/Result f64 str)
     (match (tsa-arima-model ar ma 0 mean variance limits)
       ((r/Err e) (r/Err e)) ((r/Ok model) (tsa-arima-loglik y model limits))))
+
+  ;; Scale-invariant fallback for profiled ARMA likelihood when raw squared innovations overflow binary64.
+  (def- scaled-arma-profile ((y f64-vec) (ar f64-vec) (ma f64-vec) (location f64) (cap i64)) -> (r/Result (pair f64 f64) str)
+    (let ((peak (c/mat-max-abs y)))
+      (if (not (and (f64> peak 0.0) (c/ctrl-finite? peak) (not (f64= peak 1.0))))
+        (r/Err "tsa-arima: nonfinite profiled likelihood")
+        (match (filter (divide-series y peak) ar ma (f64/ location peak) cap)
+          ((r/Err e) (r/Err e))
+          ((r/Ok f)
+           (let* ((n (len y)) (vs (f64/ (filter-ss f) (f64 n)))
+                  (v (f64* (f64* vs peak) peak))
+                  (ll (f64- (likelihood f n vs) (f64* (f64 n) (c/ctrl-fast-log peak)))))
+             (if (and (f64> v 0.0) (c/ctrl-finite? v) (c/ctrl-finite? ll))
+               (r/Ok (cons ll v))
+               (r/Err "tsa-arima: nonfinite profiled likelihood"))))))))
 
   ;; Evaluate concentrated stationary likelihood and return the fitted innovation variance.
   (def (tsa-arma-profile l) ((y f64-vec) (ar f64-vec) (ma f64-vec) (location f64) (limits l))
@@ -336,11 +368,14 @@
          (if (not (and (specification? ar ma 0 location 1.0 cap (at q 1)) (sample? y y ar ma cap rows)))
            (r/Err "tsa-arima: invalid profile request")
            (match (filter y ar ma location cap)
-             ((r/Err e) (r/Err e))
+             ((r/Err e)
+              (if (equal e "tsa-arima: nonfinite filter result")
+                (scaled-arma-profile y ar ma location cap)
+                (r/Err e)))
              ((r/Ok f)
               (let* ((v (f64/ (filter-ss f) (f64 (len y)))) (ll (likelihood f (len y) v)))
                 (if (and (f64> v 0.0) (c/ctrl-finite? ll)) (r/Ok (cons ll v))
-                  (r/Err "tsa-arima: nonfinite profiled likelihood"))))))))))
+                  (scaled-arma-profile y ar ma location cap))))))))))
 
   ;; Assemble the constrained model, leaving the scale to the concentrated Gaussian estimator.
   (def- from-u ((u f64-vec) (p i64) (d i64) (q i64) (location bool) (scale f64) (origin f64)) -> TsaArima
@@ -611,6 +646,15 @@
   (def- seasonal-sum ((y f64-vec) (i i64) (end i64) (v f64)) -> f64
     (if (fx= i end) v (seasonal-sum y (fx+ i 1) end (f64+ v (f64-vec-ref y i)))))
 
+  ;; Pre-divided seasonal mean fallback when raw seasonal-sum overflows near DBL_MAX.
+  (def- seasonal-mean-scaled ((y f64-vec) (i i64) (end i64) (pa f64) (v f64)) -> f64
+    (if (fx= i end) v (seasonal-mean-scaled y (fx+ i 1) end pa (f64+ v (f64/ (f64-vec-ref y i) pa)))))
+
+  ;; Returns seasonal mean over [start, end), preserving exact sum/pa order unless the sum overflows.
+  (def- seasonal-mean ((y f64-vec) (start i64) (end i64) (pa f64)) -> f64
+    (let ((s (f64/ (seasonal-sum y start end 0.0) pa)))
+      (if (c/ctrl-finite? s) s (seasonal-mean-scaled y start end pa 0.0))))
+
   ;; Multiplicative seasonality requires strictly positive observations.
   (def- positive? ((y f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (f64> (f64-vec-ref y i) 0.0) (positive? y (fx+ i 1) n))))
@@ -635,7 +679,7 @@
 
   ;; Use the first two seasonal means, average same-phase deviations and start updating at season three.
   (def- hw-init ((y f64-vec) (p i64) (h i64) (mult bool) (alpha f64) (beta f64) (gamma f64)) -> (r/Result f64-vec str)
-    (let* ((pp (fx* 2 p)) (pa (f64 p)) (u (f64/ (seasonal-sum y 0 p 0.0) pa)) (v (f64/ (seasonal-sum y p pp 0.0) pa))
+    (let* ((pp (fx* 2 p)) (pa (f64 p)) (u (seasonal-mean y 0 p pa)) (v (seasonal-mean y p pp pa))
            (s (b/tsa-tabulate p (lambda ((i i64)) -> f64
                 (let ((x (f64-vec-ref y i)) (z (f64-vec-ref y (fx+ i p))))
                   (f64* 0.5 (if mult (f64+ (f64/ x u) (f64/ z v)) (f64+ (f64- x u) (f64- z v)))))))))
