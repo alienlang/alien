@@ -918,9 +918,12 @@
          (opt-fns (xa-acr-a64-take-n all-fns (xa-list-len opt-fns0) nil))
          (_asm-ok (xa-acr-a64-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
          (vdata (if (xa-air-rt-target-pal-sys-p td)
-                  ;; PAL routines also reference W1 sys strings (e.g. the /usr/bin/ search prefixes).
+                  ;; PAL routines also reference W1 sys strings (e.g. the /usr/bin/ search prefixes)
+                  ;; and W2 sandbox data (e.g. the Linux vDSO clock symbol names).
                   (xa-append-fast opt-data
-                    (car (xa-air-rt-split-mod-items (xa-append-fast (xa-air-rt-pal-data) (xa-air-rt-w1s-data)) nil nil)))
+                    (car (xa-air-rt-split-mod-items
+                           (xa-append-fast (xa-air-rt-pal-data)
+                             (xa-append-fast (xa-air-rt-w1s-data) (xa-air-rt-w2s-data))) nil nil)))
                   opt-data))
          (vmod (xa-air-mk-mod (xa-acr-man-name man) vdata all-fns (list "privileged")))
          (ver (xa-air-verify-mod-opts vmod t)))
