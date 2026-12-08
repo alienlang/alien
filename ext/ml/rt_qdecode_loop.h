@@ -115,7 +115,7 @@ static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char 
         size_t keep = rn;
         while (keep > 0 && (resp[keep - 1] == '\n' || resp[keep - 1] == '\r')) resp[--keep] = '\0';
         uint64_t hp = 0, hl = 0;
-        char *rt[RT_PLAN_MAX_IO + 4];
+        static char *rt[RT_PLAN_MAX_IO + 4];
         int nt = keep > 0 && strncmp(resp, "OK ", 3) == 0 ? split_ws(resp, rt, RT_PLAN_MAX_IO + 3) : 0;
         if (nt != 4 || !rt_parse_u64(rt[2], &hp) || !rt_parse_u64(rt[3], &hl)) {
             for (int i = 2; i < nt; ++i) { /* never leave a published output behind */
