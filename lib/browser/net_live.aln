@@ -345,13 +345,13 @@
                           (let* ((et1 (if (> (len et) 0) et (nc/cacheentry-etag stale)))
                                  (body1 (nc/cacheentry-body stale))
                                  (ct1 (nc/cacheentry-content-type stale))
-                                 (cache1 (if vary-bad cache
+                                 (cache1 (if (and vary-bad (not (nc/http-cache-has-no-store? cc))) cache
                                            (nc/http-cache-put cache top-origin canon cache-acc 200 ct1 et1 cc body1 now-ms)))
                                  (resp200 (make-livefetchresp canon (livefetchresp-final-origin resp) 200 ct1
                                             body1 (sha256 body1) (livefetchresp-hops resp)
                                             (livefetchresp-pinned-ip resp) nh)))
                             (res/Ok (make-cachedfetchoutcome resp200 cache1 jar1 t)))))
-                      (let ((cache1 (if (and (= st 200) (not vary-bad))
+                      (let ((cache1 (if (or (nc/http-cache-has-no-store? cc) (and (= st 200) (not vary-bad)))
                                       (nc/http-cache-put cache top-origin (livefetchresp-final-url resp) cache-acc
                                         200 (livefetchresp-content-type resp) et cc (livefetchresp-body resp) now-ms)
                                       cache)))
@@ -819,7 +819,8 @@
                                  ((res/Err e) (verified-pool-err sp sp1 e))
                                  ((res/Ok _)
                                   (let* ((no-store? (nc/http-cache-has-no-store? cc))
-                                         (cache1 (if (and (= (livefetchresp-status eff-resp) 200) (not vary-bad) (not no-store?))
+                                         (cache1 (if (or no-store?
+                                                         (and (= (livefetchresp-status eff-resp) 200) (not vary-bad)))
                                                    (nc/http-cache-put cache req-origin canon cache-acc 200
                                                      (livefetchresp-content-type eff-resp)
                                                      (if (fx> (len et) 0) et (if (null stale) "" (nc/cacheentry-etag stale)))
