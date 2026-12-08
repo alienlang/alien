@@ -6,6 +6,7 @@ set -eu
 bins=${1:-build/aln}
 engine=${2:-ext/ml/build/alien-recsys-e2e}
 rtlib=${3:-ext/ml/build}
+compiler=${4:-build/alien}
 ckpt=$bins/aln_ckpt_tool
 score=$bins/aln_scorecard_report
 runner=$bins/aln_recsys_runner
@@ -665,4 +666,9 @@ else
     printf '[SKIP] model server CUDA predict: no usable CUDA runtime (startup failed closed)\n'
 fi
 printf '[PASS] model server startup validation\n'
+[ -x "$compiler" ] || fail "missing executable compiler for recsys_layers purity test: $compiler"
+[ -f tests/ml/m14_recsys_layers_test.aln ] || fail 'missing tests/ml/m14_recsys_layers_test.aln'
+timeout 60 "$compiler" -O1 --caps none --lib-dir lib --file tests/ml/m14_recsys_layers_test.aln --run main > "$tmp/recsys_layers.out"
+grep -Fq 'M14_RECSYS_LAYERS_OK' "$tmp/recsys_layers.out" || fail 'pure recsys_layers (--caps none) test failed'
+printf '[PASS] pure recsys_layers (--caps none)\n'
 printf '[PASS] all native Alien ML tools\n'

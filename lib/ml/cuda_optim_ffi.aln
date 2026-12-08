@@ -19,6 +19,11 @@
           adamclippyopts-beta2 adamclippyopts-eps adamclippyopts-weight-decay
           adamclippyopts-grad-scale adamclippyopts-gamma1 adamclippyopts-gamma2
           adamclippyopts-step adam-clippy-opts
+          adam-clippy-flag-none adam-clippy-flag-tensorwise
+          AdamClippyV3Opts adamclippyv3opts-p adamclippyv3opts-lr adamclippyv3opts-beta1
+          adamclippyv3opts-beta2 adamclippyv3opts-eps adamclippyv3opts-weight-decay
+          adamclippyv3opts-grad-scale adamclippyv3opts-gamma1 adamclippyv3opts-gamma2
+          adamclippyv3opts-step adamclippyv3opts-flags adam-clippy-v3-opts
           ShampooOpts shampooopts-p shampooopts-lr shampooopts-beta1 shampooopts-beta2
           shampooopts-eps shampooopts-weight-decay shampooopts-graft
           shampooopts-root-iterations shampoo-opts
@@ -27,12 +32,12 @@
           RowwiseAdagradOpts rowwiseadagradopts-p rowwiseadagradopts-rows
           rowwiseadagradopts-cols rowwiseadagradopts-count rowwiseadagradopts-lr
           rowwiseadagradopts-eps rowwiseadagradopts-weight-decay rowwise-adagrad-opts
-          validate-adam-clippy-opts validate-shampoo-create validate-shampoo-opts
-          validate-rowwise-adagrad-opts
+          validate-adam-clippy-opts validate-adam-clippy-v3-opts validate-shampoo-create
+          validate-shampoo-opts validate-rowwise-adagrad-opts
           optim-ffi-open optim-ffi-wrap optim-ffi-live-p optim-ffi-close
           optim-ffi-upload-bytes optim-ffi-download-bytes optim-ffi-free optim-ffi-stats
-          optim-adam-clippy-step! optim-shampoo-create! optim-shampoo-step!
-          optim-shampoo-destroy! optim-rowwise-adagrad-step!)
+          optim-adam-clippy-step! optim-adam-clippy-v3-step! optim-shampoo-create!
+          optim-shampoo-step! optim-shampoo-destroy! optim-rowwise-adagrad-step!)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_shampoo.h)
@@ -56,6 +61,9 @@
   (extern-c c-adam-clippy-step "alien_ml_ffi_adam_clippy_step"
             ((st c-ptr) (weights-h i64) (shadow-h i64) (grad-h i64) (m-h i64) (v-h i64) (v-max-h i64)
              (opts c-ptr)) -> i32)
+  (extern-c c-adam-clippy-v3-step "alien_ml_ffi_adam_clippy_v3_step"
+            ((st c-ptr) (weights-h i64) (shadow-h i64) (grad-h i64) (m-h i64) (v-h i64) (v-max-h i64)
+             (opts c-ptr)) -> i32)
   (extern-c c-shampoo-create "alien_ml_ffi_shampoo_create"
             ((st c-ptr) (rows u32) (cols u32) (block u32) (rank u32) (world u32) (out-h c-ptr)) -> i32)
   (extern-c c-shampoo-step "alien_ml_ffi_shampoo_step"
@@ -76,7 +84,7 @@
     (sid i64)
     (owned bool))
 
-  ;; Hyperparameters for one AdamClippy V3 step (step is 1-based; betas stay fixed across steps).
+  ;; Hyperparameters for one AdamClippy step (step is 1-based; 0<=beta1<1, 0<=beta2<=1).
   (struct AdamClippyOpts
     (lr f64)
     (beta1 f64)
@@ -87,6 +95,19 @@
     (gamma1 f64)
     (gamma2 f64)
     (step i64))
+
+  ;; Extended hyperparameters for AdamClippy V3 (adds flags bitmask: 0=elementwise, 1=tensorwise).
+  (struct AdamClippyV3Opts
+    (lr f64)
+    (beta1 f64)
+    (beta2 f64)
+    (eps f64)
+    (weight-decay f64)
+    (grad-scale f64)
+    (gamma1 f64)
+    (gamma2 f64)
+    (step i64)
+    (flags i64))
 
   ;; Hyperparameters for one distributed Shampoo step (graft: 'adam or 'rmsprop; root-iterations: 0..64).
   (struct ShampooOpts
@@ -117,10 +138,21 @@
     (eps f64)
     (weight-decay f64))
 
+  ;; Elementwise clipping flag bit (default AdamClippy behavior).
+  (def adam-clippy-flag-none () -> i64 0)
+
+  ;; Tensorwise relative clipping flag bit (uniform scale = min(1, 1 / max_ratio)).
+  (def adam-clippy-flag-tensorwise () -> i64 1)
+
   ;; Constructs an AdamClippyOpts record.
   (def adam-clippy-opts ((lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
                          (grad-scale f64) (gamma1 f64) (gamma2 f64) (step i64)) -> AdamClippyOpts
     (make-adamclippyopts lr beta1 beta2 eps wd grad-scale gamma1 gamma2 step))
+
+  ;; Constructs an AdamClippyV3Opts record with an explicit clipping flags bitmask.
+  (def adam-clippy-v3-opts ((lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                            (grad-scale f64) (gamma1 f64) (gamma2 f64) (step i64) (flags i64)) -> AdamClippyV3Opts
+    (make-adamclippyv3opts lr beta1 beta2 eps wd grad-scale gamma1 gamma2 step flags))
 
   ;; Constructs a ShampooOpts record (graft is 'adam or 'rmsprop; root-iters is 0 for adaptive or 1..64).
   (def shampoo-opts ((lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
@@ -151,11 +183,24 @@
   (def- beta-f32-p ((b f64)) -> bool
     (and (finite-f32-p b) (let ((bf (num/f32-round b))) (and (num/f64-ge bf 0.0) (f64< bf 1.0)))))
 
+  ;; True when beta is in [0, 1] after rounding to binary32 (used for AdamClippy beta2).
+  (def- beta2-f32-p ((b f64)) -> bool
+    (and (finite-f32-p b) (let ((bf (num/f32-round b))) (and (num/f64-ge bf 0.0) (num/f64-le bf 1.0)))))
+
   ;; True when (lr, b1, b2, eps, wd) satisfy rt_shampoo_hyper in binary32.
   (def- valid-hyper-p ((lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> bool
     (and (nonneg-f32-p lr)
          (beta-f32-p b1)
          (beta-f32-p b2)
+         (pos-f32-p eps)
+         (nonneg-f32-p wd)
+         (finite-f32-p (f64* (num/f32-round lr) (num/f32-round wd)))))
+
+  ;; True when (lr, b1, b2, eps, wd) satisfy AdamClippy bounds (allowing beta2 == 1.0).
+  (def- valid-adam-hyper-p ((lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)) -> bool
+    (and (nonneg-f32-p lr)
+         (beta-f32-p b1)
+         (beta2-f32-p b2)
          (pos-f32-p eps)
          (nonneg-f32-p wd)
          (finite-f32-p (f64* (num/f32-round lr) (num/f32-round wd)))))
@@ -172,14 +217,31 @@
     (cond
       ((fx< (adamclippyopts-step opts) 1)
        (cons 'err "optim-adam-clippy-step!: step must be >= 1"))
-      ((not (valid-hyper-p (adamclippyopts-lr opts) (adamclippyopts-beta1 opts) (adamclippyopts-beta2 opts)
-                           (adamclippyopts-eps opts) (adamclippyopts-weight-decay opts)))
+      ((not (valid-adam-hyper-p (adamclippyopts-lr opts) (adamclippyopts-beta1 opts) (adamclippyopts-beta2 opts)
+                                (adamclippyopts-eps opts) (adamclippyopts-weight-decay opts)))
        (cons 'err "optim-adam-clippy-step!: invalid lr/beta1/beta2/eps/weight-decay"))
       ((not (and (nonneg-f32-p (adamclippyopts-grad-scale opts))
                  (nonneg-f32-p (adamclippyopts-gamma1 opts))
                  (nonneg-f32-p (adamclippyopts-gamma2 opts))))
        (cons 'err "optim-adam-clippy-step!: grad-scale, gamma1, and gamma2 must be finite and >= 0"))
       (t (cons 'ok t))))
+
+  ;; Validates AdamClippyV3Opts before crossing FFI; returns (ok . t) or (err . msg).
+  (def validate-adam-clippy-v3-opts ((opts AdamClippyV3Opts)) -> (pair sym any)
+    (let ((fl (adamclippyv3opts-flags opts)))
+      (cond
+        ((fx< (adamclippyv3opts-step opts) 1)
+         (cons 'err "optim-adam-clippy-v3-step!: step must be >= 1"))
+        ((not (or (fx= fl 0) (fx= fl 1)))
+         (cons 'err "optim-adam-clippy-v3-step!: flags must be 0 or 1"))
+        ((not (valid-adam-hyper-p (adamclippyv3opts-lr opts) (adamclippyv3opts-beta1 opts) (adamclippyv3opts-beta2 opts)
+                                  (adamclippyv3opts-eps opts) (adamclippyv3opts-weight-decay opts)))
+         (cons 'err "optim-adam-clippy-v3-step!: invalid lr/beta1/beta2/eps/weight-decay"))
+        ((not (and (nonneg-f32-p (adamclippyv3opts-grad-scale opts))
+                   (nonneg-f32-p (adamclippyv3opts-gamma1 opts))
+                   (nonneg-f32-p (adamclippyv3opts-gamma2 opts))))
+         (cons 'err "optim-adam-clippy-v3-step!: grad-scale, gamma1, and gamma2 must be finite and >= 0"))
+        (t (cons 'ok t)))))
 
   ;; Validates Shampoo create dimensions and sharding parameters; returns (ok . eff-block) or (err . msg).
   (def validate-shampoo-create ((rows i64) (cols i64) (block i64) (rank i64) (world i64)) -> (pair sym any)
@@ -422,6 +484,37 @@
                          (let ((rc (c-adam-clippy-step (optimffictx-st ctx) weights-h shadow-h grad-h
                                                        m-h v-h v-max-h buf)))
                            (if (fx= rc 0) (cons 'ok t) (ffi-err "optim-adam-clippy-step!" rc)))))))
+           (if (not (fx= buf 0)) (c-opt-free buf) nil)
+           res)))))
+
+  ;; Runs one AdamClippy V3 step with explicit flags (elementwise or tensorwise clipping, beta2 <= 1.0).
+  (def optim-adam-clippy-v3-step! ((ctx OptimFfiCtx) (weights-h i64) (shadow-h i64) (grad-h i64)
+                                   (m-h i64) (v-h i64) (v-max-h i64) (opts AdamClippyV3Opts))
+    -> (pair sym any) !ffi
+    (let ((vr (validate-adam-clippy-v3-opts opts)))
+      (cond
+        ((not (optim-ffi-live-p ctx)) (dead-err "optim-adam-clippy-v3-step!"))
+        ((eq (car vr) 'err) vr)
+        (t
+         ;; RtFfiAdamClippyV3Opts (48 bytes): 8 x f32 at 0..28, u64 step at 32, u32 flags at 40, u32 reserved=0 at 44.
+         (let* ((buf (c-opt-malloc 48))
+                (res (if (fx= buf 0)
+                       (cons 'err "optim-adam-clippy-v3-step!: options buffer allocation failed")
+                       (progn
+                         (ffi-write-f32 buf 0 (adamclippyv3opts-lr opts))
+                         (ffi-write-f32 buf 4 (adamclippyv3opts-beta1 opts))
+                         (ffi-write-f32 buf 8 (adamclippyv3opts-beta2 opts))
+                         (ffi-write-f32 buf 12 (adamclippyv3opts-eps opts))
+                         (ffi-write-f32 buf 16 (adamclippyv3opts-weight-decay opts))
+                         (ffi-write-f32 buf 20 (adamclippyv3opts-grad-scale opts))
+                         (ffi-write-f32 buf 24 (adamclippyv3opts-gamma1 opts))
+                         (ffi-write-f32 buf 28 (adamclippyv3opts-gamma2 opts))
+                         (ffi-write-i64 buf 32 (adamclippyv3opts-step opts))
+                         (ffi-write-i32 buf 40 (adamclippyv3opts-flags opts))
+                         (ffi-write-i32 buf 44 0)
+                         (let ((rc (c-adam-clippy-v3-step (optimffictx-st ctx) weights-h shadow-h grad-h
+                                                          m-h v-h v-max-h buf)))
+                           (if (fx= rc 0) (cons 'ok t) (ffi-err "optim-adam-clippy-v3-step!" rc)))))))
            (if (not (fx= buf 0)) (c-opt-free buf) nil)
            res)))))
 
