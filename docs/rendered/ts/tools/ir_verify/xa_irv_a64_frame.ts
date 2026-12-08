@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 17 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -270,14 +270,172 @@ function xavA64FpLoadOpP(op: unknown): boolean {
   }
 }
 
+/** Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`. */
+export function xavA64D4aPrivOpP(op: unknown): boolean {
+  switch (op) {
+    case sym("mrs-sysreg"):
+    case sym("msr-sysreg"):
+    case sym("hvc"):
+    case sym("smc"):
+    case sym("wfi"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
+    case sym("ic-ivau"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access. */
+// local
+function xavA64SysregReadableP(enc: bigint): boolean {
+  switch (enc) {
+    case 16389n:
+    case 16432n:
+    case 16944n:
+    case 17984n:
+    case 17986n:
+    case 17987n:
+    case 18011n:
+    case 18016n:
+    case 18018n:
+    case 18019n:
+    case 18020n:
+    case 18021n:
+    case 18022n:
+    case 18023n:
+    case 22816n:
+    case 22817n:
+    case 24320n:
+    case 24322n:
+    case 24344n:
+    case 24345n:
+    case 24346n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access. */
+// local
+function xavA64SysregWritableP(enc: bigint): boolean {
+  switch (enc) {
+    case 16944n:
+    case 17985n:
+    case 17987n:
+    case 18009n:
+    case 18013n:
+    case 18014n:
+    case 18015n:
+    case 18017n:
+    case 18019n:
+    case 18020n:
+    case 18021n:
+    case 18022n:
+    case 18023n:
+    case 24344n:
+    case 24345n:
+    case 24346n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op. */
+export function xavA64ChkD4aOp(ins: readonly unknown[], fnName: string, idx: bigint): string {
+  const op = head(ins);
+  const n = xavListLen(ins);
+  switch (op) {
+    case sym("mrs-sysreg"):
+    {
+      if ((!((n === 3n) &&
+        al_truthy(xavA64Gpr30P(xavI1(ins))) &&
+        al_truthy(xavA64FxP(xavI2(ins))) &&
+        (xavI2(ins) >= 0n) &&
+        (xavI2(ins) <= 65535n)))) {
+        return (fnName + "@" + al_str(idx) + ": invalid mrs-sysreg operands");
+      } else if ((!al_truthy(xavA64SysregReadableP(xavI2(ins))))) {
+        return (fnName + "@" + al_str(idx) + ": disallowed mrs-sysreg encoding: " + al_str(xavI2(ins)));
+      } else {
+        return "";
+      }
+    }
+    case sym("msr-sysreg"):
+    {
+      if ((!((n === 3n) &&
+        al_truthy(xavA64Reg31P(xavI1(ins))) &&
+        al_truthy(xavA64FxP(xavI2(ins))) &&
+        (xavI2(ins) >= 0n) &&
+        (xavI2(ins) <= 65535n)))) {
+        return (fnName + "@" + al_str(idx) + ": invalid msr-sysreg operands");
+      } else if ((xavI1(ins) === 28n)) {
+        return (fnName + "@" + al_str(idx) + ": forbidden msr-sysreg from x28");
+      } else if ((!al_truthy(xavA64SysregWritableP(xavI2(ins))))) {
+        return (fnName + "@" + al_str(idx) + ": disallowed msr-sysreg encoding: " + al_str(xavI2(ins)));
+      } else {
+        return "";
+      }
+    }
+    case sym("hvc"):
+    case sym("smc"):
+    {
+      if (((n === 2n) && al_truthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 65535n))) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " immediate");
+      }
+    }
+    case sym("wfi"):
+    {
+      if ((n === 1n)) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": unexpected operand on wfi");
+      }
+    }
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
+    case sym("ic-ivau"):
+    {
+      if (((n === 2n) && al_truthy(xavA64Gpr30P(xavI1(ins))))) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid " + al_str(op) + " register operand");
+      }
+    }
+    default:
+    {
+      return (fnName + "@" + al_str(idx) + ": unknown D4a privileged opcode: " + al_str(op));
+    }
+  }
+}
+
 /**
- * Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
- * is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
- * (xav-a64-check-inst-policy). "" or why.
+ * Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
+ * load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
  */
 export function xavA64InstPolicyErr(ins: readonly unknown[], st: readonly unknown[], fnEntries: XaiStrSet, localLbls: XaiStrSet, strictP: boolean, fnName: string, idx: bigint, t2InB: bigint): string {
   const k = (al_truthy(xavA64FpLoadOpP(head(ins))) ? xavA64LinkLoadKind(ins, st, t2InB) : 0n);
-  if ((k === 1n)) {
+  if ((al_truthy(strictP) && al_truthy(xavA64D4aPrivOpP(head(ins))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + al_str(head(ins)));
+  } else if ((k === 1n)) {
     return (fnName + "@" + al_str(idx) + ": saved frame link escapes into an FP/SIMD register");
   } else if ((k === 2n)) {
     return (fnName + "@" + al_str(idx) + ": private thread-context word escapes into an FP/SIMD register");

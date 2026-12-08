@@ -2098,10 +2098,11 @@
                   (xa-be-a64-emit (list 'add-r-lsl 16 28 16 3))
                   (xa-be-a64-store-to-mem mty 16 off op-v nil loc-map vmap fr data-map)))))))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
-    (105 ;; 'i': i64.to.ptr, icache.flush
+    (105 ;; 'i': i64.to.ptr, icache.flush, isa
      (cond
        ((equal opstr "l.i64.to.ptr")
         (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
+       ((equal opstr "l.isa") (xa-be-a64-lower-isa ins dsts args loc-map vmap fr data-map st))
        ((equal opstr "l.icache.flush")
         (let* ((ldc-r (xa-be-a64-new-lbl ".La_icdc_" st))
                (ldc (car ldc-r))

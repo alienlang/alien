@@ -2906,6 +2906,21 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 			uses := xaBeA64MirAddUsesRaw(rawArgs, 0, vmap, vrepM, []any{2, nil, nil, nil, 0}, 0, 0, nil, nil)
 			defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, true, nil, 0, nil, nil, 0, 0, nil, nil) }()
 			return xaAirRaMkMinst(opstr, uses, defs, []any{"x0", "x1", "x2", "x3", "x4", "x5", "x8"}, 0)
+		} else if ((c2 == 105) && alEqual(opstr, "l.isa")) {
+			ka := xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+			kind := func() any { if ((!(ka == nil)) && stringp(alTail(ka))) { return alTail(ka) }; return "" }()
+			clobbers := func() any {
+				if (alEqual(kind, "a64-hvc0") || alEqual(kind, "a64-smc0")) {
+					return alCons("flags", allCallerClobs)
+				} else if (alEqual(kind, "a64-rndr") || alEqual(kind, "a64-rndrrs")) {
+					return []any{"flags"}
+				} else {
+					return nil
+				}
+			}()
+			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
+			defs := xaBeA64MirPlainDefs(defVids, vrepM)
+			return xaAirRaMkMinst(opstr, uses, defs, clobbers, 0)
 		} else {
 			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
 			defs := xaBeA64MirPlainDefs(defVids, vrepM)

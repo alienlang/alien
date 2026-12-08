@@ -662,8 +662,10 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("movz"):

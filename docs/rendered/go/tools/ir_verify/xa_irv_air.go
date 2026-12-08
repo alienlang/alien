@@ -1635,6 +1635,7 @@ func xavAirOpRows() []any {
 		[]any{"l.hl.set", 1, 1, true},
 		[]any{"l.i64.to.ptr", 1, 1, true},
 		[]any{"l.icache.flush", 2, 2, true},
+		[]any{"l.isa", 0, 4, true},
 		[]any{"l.le", 2, 2, nil},
 		[]any{"l.lt", 2, 2, nil},
 		[]any{"l.load", 3, 3, nil},

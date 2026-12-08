@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -921,6 +921,41 @@ def xa_be_a64_inst_word(ins, pc_vaddr, lbls):
     else:
         return xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4)
 
+# Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+# local
+def xa_be_a64_sys_word(op, a1, a2):
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("svc")):
+        return xa_be_a64_u32((3556769793 | al_wrap((xa_be_a64_chk_u(a1, 65535, "svc") << 5))))
+    elif al_equal(__xar_case_k, sym("hvc")):
+        return xa_be_a64_u32((3556769794 | al_wrap((xa_be_a64_chk_u(a1, 65535, "hvc") << 5))))
+    elif al_equal(__xar_case_k, sym("smc")):
+        return xa_be_a64_u32((3556769795 | al_wrap((xa_be_a64_chk_u(a1, 65535, "smc") << 5))))
+    elif al_equal(__xar_case_k, sym("brk")):
+        return xa_be_a64_u32((3558866944 | al_wrap((xa_be_a64_chk_u(a1, 65535, "brk") << 5))))
+    elif al_equal(__xar_case_k, sym("dc-cvau")):
+        return xa_be_a64_u32((3574299424 | xa_be_a64_chk_reg31(a1, "dc-cvau")))
+    elif al_equal(__xar_case_k, sym("dc-cvac")):
+        return xa_be_a64_u32((3574299168 | xa_be_a64_chk_reg31(a1, "dc-cvac")))
+    elif al_equal(__xar_case_k, sym("dc-civac")):
+        return xa_be_a64_u32((3574300192 | xa_be_a64_chk_reg31(a1, "dc-civac")))
+    elif al_equal(__xar_case_k, sym("dc-ivac")):
+        return xa_be_a64_u32((3574101536 | xa_be_a64_chk_reg31(a1, "dc-ivac")))
+    elif al_equal(__xar_case_k, sym("ic-ivau")):
+        return xa_be_a64_u32((3574297888 | xa_be_a64_chk_reg31(a1, "ic-ivau")))
+    elif al_equal(__xar_case_k, sym("mrs-ctr-el0")):
+        return xa_be_a64_u32((3577413664 | xa_be_a64_chk_reg31(a1, "mrs-ctr-el0")))
+    elif al_equal(__xar_case_k, sym("msr-tpidr")):
+        return xa_be_a64_u32((3575369792 | xa_be_a64_chk_reg31(a1, "msr")))
+    elif al_equal(__xar_case_k, sym("mrs-tpidr")):
+        return xa_be_a64_u32((3577466944 | xa_be_a64_chk_reg31(a1, "mrs")))
+    elif al_equal(__xar_case_k, sym("mrs-cntvct")):
+        return xa_be_a64_u32((3577471040 | xa_be_a64_chk_reg31(a1, "cntvct")))
+    elif al_equal(__xar_case_k, sym("mrs-sysreg")):
+        return xa_be_a64_u32((3576692736 | (al_wrap((xa_be_a64_chk_u(a2, 32767, "mrs-sysreg") << 5)) | xa_be_a64_chk_reg31(a1, "mrs-sysreg"))))
+    else:
+        return xa_be_a64_u32((3574595584 | (al_wrap((xa_be_a64_chk_u(a2, 32767, "msr-sysreg") << 5)) | xa_be_a64_chk_reg31(a1, "msr-sysreg"))))
+
 # Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 # respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
 # local
@@ -1072,10 +1107,14 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return 3573758911
     elif al_equal(__xar_case_k, sym("dsb-ish")):
         return 3573758879
+    elif al_equal(__xar_case_k, sym("dsb-ishst")):
+        return 3573758623
     elif al_equal(__xar_case_k, sym("dsb-sy")):
         return 3573759903
     elif al_equal(__xar_case_k, sym("isb")):
         return 3573759967
+    elif al_equal(__xar_case_k, sym("wfi")):
+        return 3573751935
     elif al_equal(__xar_case_k, sym("yield")):
         return 3573751871
     elif al_equal(__xar_case_k, sym("clrex")):
@@ -1100,24 +1139,10 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(3594452992, 0, a1, 0)
     elif al_equal(__xar_case_k, sym("ret")):
         return 3596551104
-    elif al_equal(__xar_case_k, sym("svc")):
-        return xa_be_a64_u32((3556769793 | al_wrap((xa_be_a64_chk_u(a1, 65535, "svc") << 5))))
-    elif al_equal(__xar_case_k, sym("brk")):
-        return xa_be_a64_u32((3558866944 | al_wrap((xa_be_a64_chk_u(a1, 65535, "brk") << 5))))
+    elif al_equal(__xar_case_k, sym("svc")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")) or al_equal(__xar_case_k, sym("brk")) or al_equal(__xar_case_k, sym("dc-cvau")) or al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")) or al_equal(__xar_case_k, sym("mrs-ctr-el0")) or al_equal(__xar_case_k, sym("msr-tpidr")) or al_equal(__xar_case_k, sym("mrs-tpidr")) or al_equal(__xar_case_k, sym("mrs-cntvct")) or al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("msr-sysreg")):
+        return xa_be_a64_sys_word(op, a1, a2)
     elif al_equal(__xar_case_k, sym("nop")):
         return 3573751839
-    elif al_equal(__xar_case_k, sym("dc-cvau")):
-        return xa_be_a64_u32((3574299424 | xa_be_a64_chk_reg31(a1, "dc-cvau")))
-    elif al_equal(__xar_case_k, sym("ic-ivau")):
-        return xa_be_a64_u32((3574297888 | xa_be_a64_chk_reg31(a1, "ic-ivau")))
-    elif al_equal(__xar_case_k, sym("mrs-ctr-el0")):
-        return xa_be_a64_u32((3577413664 | xa_be_a64_chk_reg31(a1, "mrs-ctr-el0")))
-    elif al_equal(__xar_case_k, sym("msr-tpidr")):
-        return xa_be_a64_u32((3575369792 | xa_be_a64_chk_reg31(a1, "msr")))
-    elif al_equal(__xar_case_k, sym("mrs-tpidr")):
-        return xa_be_a64_u32((3577466944 | xa_be_a64_chk_reg31(a1, "mrs")))
-    elif al_equal(__xar_case_k, sym("mrs-cntvct")):
-        return xa_be_a64_u32((3577471040 | xa_be_a64_chk_reg31(a1, "cntvct")))
     elif al_equal(__xar_case_k, sym("fadd-d")):
         return xa_be_a64_dproc2_word(509618176, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("fsub-d")):

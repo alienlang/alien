@@ -525,7 +525,7 @@ xa_be_x64_rcs_check(Xs, CsOffM, HasCall) ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             case Op of
-                AlCase_1 when AlCase_1 =:= 53; AlCase_1 =:= 60; AlCase_1 =:= 103; AlCase_1 =:= 104 -> [nil];
+                AlCase_1 when AlCase_1 =:= 53; AlCase_1 =:= 60; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 227; AlCase_1 =:= 228; AlCase_1 =:= 229; AlCase_1 =:= 230; AlCase_1 =:= 231; AlCase_1 =:= 232; AlCase_1 =:= 233; AlCase_1 =:= 234; AlCase_1 =:= 235; AlCase_1 =:= 236; AlCase_1 =:= 237 -> [nil];
                 AlCase_2 when AlCase_2 =:= 9; AlCase_2 =:= 59 -> xa_be_x64_rcs_check(al_cdr(Xs), CsOffM, true);
                 3 -> case ((al_nth(1, Ins) =:= 5) andalso maps:is_key(al_nth(2, Ins), CsOffM)) of
                     true ->

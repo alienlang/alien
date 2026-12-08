@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3089,4 +3089,110 @@ def xa_be_x64_tier2_dump_ev_data(afn, ninsts, xcmdata):
 # Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`.
 def xa_be_x64_tier2_dump_ev(afn, ninsts):
     return xa_be_x64_tier2_dump_ev_tgt_data(afn, ninsts, xa_air_ra_target_x64(), None)
+
+# Resolves the `i`-th destination `xloc` of a multi-dst `l.isa` instruction.
+# local
+def xa_be_x64_isa_dst_xloc(dsts, i, loc_map, vmap, fr):
+    return xa_be_x64_vreg_loc(xa_air_v_dst_name(nth(i, dsts)), loc_map, vmap, fr)
+
+# Lowers x86-64 port I/O (`in8/16/32`, `out8/16/32`) and MSR (`rdmsr`, `wrmsr`) `l.isa` ops.
+# local
+def xa_be_x64_lower_isa_io(kind, dsts, args, loc_map, vmap, fr, data_map, st):
+    if (al_equal(kind, "x64-in8") or al_equal(kind, "x64-in16") or al_equal(kind, "x64-in32")):
+        d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        op = (227 if al_equal(kind, "x64-in8") else (228 if al_equal(kind, "x64-in16") else 229))
+        s1 = xa_be_x64_load_op_gpr(nth(0, args), 2, loc_map, vmap, fr, None, data_map, st)
+        s2 = (s1 if al_num_eq(op, 229) else xa_be_x64_emit([163, 0, 0], s1))
+        __th_1 = s2
+        __th_2 = xa_be_x64_emit([op], __th_1)
+        return xa_be_x64_store_gpr(d0, 0, __th_2)
+    elif (al_equal(kind, "x64-out8") or al_equal(kind, "x64-out16") or al_equal(kind, "x64-out32")):
+        op = (230 if al_equal(kind, "x64-out8") else (231 if al_equal(kind, "x64-out16") else 232))
+        __th_1 = st
+        __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 11, loc_map, vmap, fr, None, data_map, __th_1)
+        __th_3 = xa_be_x64_load_op_gpr(nth(0, args), 2, loc_map, vmap, fr, None, data_map, __th_2)
+        __th_4 = xa_be_x64_emit([1, 0, 11], __th_3)
+        return xa_be_x64_emit([op], __th_4)
+    elif al_equal(kind, "x64-rdmsr"):
+        d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        __th_1 = st
+        __th_2 = xa_be_x64_load_op_gpr(nth(0, args), 1, loc_map, vmap, fr, None, data_map, __th_1)
+        __th_3 = xa_be_x64_emit([233], __th_2)
+        __th_4 = xa_be_x64_emit([34, 2, 32], __th_3)
+        __th_5 = xa_be_x64_emit([25, 0, 2], __th_4)
+        return xa_be_x64_store_gpr(d0, 0, __th_5)
+    else:
+        __th_1 = st
+        __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 11, loc_map, vmap, fr, None, data_map, __th_1)
+        __th_3 = xa_be_x64_load_op_gpr(nth(0, args), 1, loc_map, vmap, fr, None, data_map, __th_2)
+        __th_4 = xa_be_x64_emit([1, 0, 11], __th_3)
+        __th_5 = xa_be_x64_emit([1, 2, 11], __th_4)
+        __th_6 = xa_be_x64_emit([35, 2, 32], __th_5)
+        return xa_be_x64_emit([234], __th_6)
+
+# Lowers privileged & ISA x86-64 `l.isa` instructions (`in/out`, `rdmsr/wrmsr`, `cpuid`, `rdtsc`, `rdrand/rdseed`, `hlt`);
+# fails closed on any non-x86-64 or unknown ISA kind.
+def xa_be_x64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st):
+    ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa")
+    kind = (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else "")
+    if (al_equal(kind, "x64-in8") or
+        al_equal(kind, "x64-in16") or
+        al_equal(kind, "x64-in32") or
+        al_equal(kind, "x64-out8") or
+        al_equal(kind, "x64-out16") or
+        al_equal(kind, "x64-out32") or
+        al_equal(kind, "x64-rdmsr") or
+        al_equal(kind, "x64-wrmsr")):
+        return xa_be_x64_lower_isa_io(kind, dsts, args, loc_map, vmap, fr, data_map, st)
+    elif al_equal(kind, "x64-rdtsc"):
+        d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([68], __th_1)
+        __th_3 = xa_be_x64_emit([34, 2, 32], __th_2)
+        __th_4 = xa_be_x64_emit([25, 0, 2], __th_3)
+        return xa_be_x64_store_gpr(d0, 0, __th_4)
+    elif (al_equal(kind, "x64-rdrand") or al_equal(kind, "x64-rdseed")):
+        d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        d1 = xa_be_x64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr)
+        op = (235 if al_equal(kind, "x64-rdrand") else 236)
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([op, 0], __th_1)
+        __th_3 = xa_be_x64_emit([140, "b", 2], __th_2)
+        __th_4 = xa_be_x64_emit([141, 2], __th_3)
+        __th_5 = xa_be_x64_emit([1, 11, 2], __th_4)
+        __th_6 = xa_be_x64_emit([61, 11], __th_5)
+        __th_7 = xa_be_x64_emit([26, 0, 11], __th_6)
+        __th_8 = xa_be_x64_emit([1, 11, 2], __th_7)
+        __th_9 = xa_be_x64_store_gpr(d0, 0, __th_8)
+        return xa_be_x64_store_gpr(d1, 11, __th_9)
+    elif al_equal(kind, "x64-cpuid"):
+        d0 = xa_be_x64_isa_dst_xloc(dsts, 0, loc_map, vmap, fr)
+        d1 = xa_be_x64_isa_dst_xloc(dsts, 1, loc_map, vmap, fr)
+        d2 = xa_be_x64_isa_dst_xloc(dsts, 2, loc_map, vmap, fr)
+        d3 = xa_be_x64_isa_dst_xloc(dsts, 3, loc_map, vmap, fr)
+        t0 = xa_be_x64_fr_tmp0(fr)
+        t1 = xa_be_x64_fr_tmp1(fr)
+        t2 = xa_be_x64_fr_tmp2(fr)
+        __th_1 = st
+        __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 11, loc_map, vmap, fr, None, data_map, __th_1)
+        __th_3 = xa_be_x64_load_op_gpr(nth(0, args), 0, loc_map, vmap, fr, None, data_map, __th_2)
+        __th_4 = xa_be_x64_emit([1, 1, 11], __th_3)
+        __th_5 = xa_be_x64_emit([3, 5, t0, 3], __th_4)
+        __th_6 = xa_be_x64_emit([103], __th_5)
+        __th_7 = xa_be_x64_emit([1, 11, 3], __th_6)
+        __th_8 = xa_be_x64_emit([2, 3, 5, t0], __th_7)
+        __th_9 = xa_be_x64_emit([3, 5, t2, 11], __th_8)
+        __th_10 = xa_be_x64_emit([3, 5, t0, 1], __th_9)
+        __th_11 = xa_be_x64_emit([3, 5, t1, 2], __th_10)
+        __th_12 = xa_be_x64_store_gpr(d0, 0, __th_11)
+        __th_13 = xa_be_x64_emit([2, 11, 5, t2], __th_12)
+        __th_14 = xa_be_x64_store_gpr(d1, 11, __th_13)
+        __th_15 = xa_be_x64_emit([2, 11, 5, t0], __th_14)
+        __th_16 = xa_be_x64_store_gpr(d2, 11, __th_15)
+        __th_17 = xa_be_x64_emit([2, 11, 5, t1], __th_16)
+        return xa_be_x64_store_gpr(d3, 11, __th_17)
+    elif al_equal(kind, "x64-hlt"):
+        return xa_be_x64_emit([237], st)
+    else:
+        raise RuntimeError(("xa_be_x64: unsupported or wrong-arch l.isa kind: " + kind))
 

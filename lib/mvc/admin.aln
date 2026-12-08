@@ -535,6 +535,10 @@
   ;; 5. Mutation routes: update and delete
   ;; ---------------------------------------------------------------------------
 
+  ;; Add the acting SID fence to every HTTP mutation, independently of the configured step-up policy.
+  (def- with-sid-pin ((plan ac/AdminWritePlan) (sid str)) -> ac/AdminWritePlan
+    (ac/admin-plan-add-pre plan (ac/make-adminpin (mig/MVC-TBL-REVOKED-SIDS) 0 0 1 (dbt/DbText sid))))
+
   ;; Response of a planner outcome after executing a write batch (redirect for HTML forms, JSON otherwise).
   (def- plan-resp ((svc app/MvcServices) (ctx mt/MvcCtx) (base str) (t0 ac/AdminTable) (pk i64) (out ac/AdminPlanOut)) -> mt/MvcResp (!io !actors)
     (match out
@@ -544,7 +548,7 @@
        (if (json-p ctx) (priv (wt/resp-json 200 (cat "{\"ok\":true,\"unchanged\":true,\"etag\":" (json/quote-str (etag tag)) "}")))
          (fail-text ctx 200 "unchanged")))
       ((ac/AdminWrite plan)
-       (match (admin-run-write (app/mvcservices-repo svc) plan)
+       (match (admin-run-write (app/mvcservices-repo svc) (with-sid-pin plan (mt/sessiondata-sid (mt/mvcctx-session ctx))))
          ((res/Err st) (fail ctx st))
          ((res/Ok tag)
           (let ((path (cat base "/" (ac/admintable-name t0) (if (equal tag "") "" (cat "/" (str pk))))))

@@ -2178,6 +2178,7 @@
                 (cond
                   (cold-alloc-p '("rax" "rcx"))
                   ((or alloc-p wb-p memset-p) all-caller-clobs)
+                  ((and (fx= c2 105) (equal opstr "l.isa")) '("rax" "rcx" "rdx" "flags"))
                   ((and (fx= c2 99) (equal opstr "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p raw-args))) '("rax" "rcx" "rdx"))
                   ((or (fx= ukind 1) (fx= con 16)) '("rax" "rdx"))
                   ((and (fx= ukind 2) (pairp (cdr raw-args))

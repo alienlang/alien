@@ -2156,6 +2156,19 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 		alEqual(opstr, "h.fx.div") ||
 		alEqual(opstr, "h.fx.mod"))
 	sysP := alEqual(opstr, "l.sys")
+	isaP := alEqual(opstr, "l.isa")
+	isaKind := func() any {
+		if alTruthy(isaP) {
+			ka := xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+			if ((!(ka == nil)) && stringp(alTail(ka))) {
+				return alTail(ka)
+			} else {
+				return ""
+			}
+		} else {
+			return ""
+		}
+	}()
 	clobbers := func() any {
 		if alTruthy(extCallP) {
 			return append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target))
@@ -2163,6 +2176,14 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 			return xaAirRaTgtAllCaller(target)
 		} else if alTruthy(inNursP) {
 			return []any{"r10", "flags"}
+		} else if (alTruthy(x64P) && alTruthy(isaP)) {
+			return []any{"rax", "rcx", "rdx", "flags"}
+		} else if (alTruthy(isaP) && (alEqual(isaKind, "a64-hvc0") || alEqual(isaKind, "a64-smc0"))) {
+			return alCons("flags", xaAirRaTgtAllCaller(target))
+		} else if (alTruthy(isaP) && (alEqual(isaKind, "a64-rndr") || alEqual(isaKind, "a64-rndrrs"))) {
+			return alCons("flags", xaAirRaTgtScratch(target))
+		} else if alTruthy(isaP) {
+			return xaAirRaTgtScratch(target)
 		} else if (alTruthy(x64P) && alTruthy(sysP)) {
 			return []any{"rax", "rcx", "r11"}
 		} else if alTruthy(sysP) {
