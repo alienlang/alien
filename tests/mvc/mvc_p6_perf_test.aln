@@ -4,7 +4,9 @@
 ;;; isolation, RevokeWm empty-fast-path fail-closed revocation, H1 keep-alive head reuse & smuggling guards,
 ;;; bitmask singleton header checking, and sharded DrainCoord admission; Phase 7 adds the compact session payload,
 ;;; the %-free ASCII form fast path and case-insensitive singleton header replacement; Lane D adds compiled DxPlan
-;;; reuse, plan-rendered chunking parity and the short clean-label HTML text escape fast path.
+;;; reuse, plan-rendered chunking parity and the short clean-label HTML text escape fast path; the request-shell
+;;; lane adds lazy SID/CSRF entropy, validated-nonce CSP, cached cookie AAD, the exact security-header fast path and
+;;; keep-alive entropy pool uniqueness.
 (import result :as res)
 (import acr_net :as net)
 (import db.store :as db)
@@ -1249,6 +1251,90 @@
           ((res/Ok js) (match e2e-fast-r ((res/Ok xs) (and (fx= (len xs) 36) (equal js (p6fastposts->json xs)))) (_ nil)))
           (_ nil))))))
 
+;; Return the JSON string field `"k":"..."` from a /ping body, or "" when absent.
+(def- p8-field ((body str) (k str)) -> str
+  (let* ((pre (cat "\"" k "\":\"")) (p (string-find body pre 0)))
+    (if (fx< p 0) ""
+      (let* ((s (fx+ p (len pre))) (e (string-find body "\"" s))) (if (fx< e 0) "" (sub body s e))))))
+
+;; Send n sequential keep-alive /ping requests and add each body's nonce, CSRF token and SID to seen.
+(def- p8-ping-loop ((fd i64) (req-s str) (buf str) (n i64) (seen (map str bool)) (ok bool)) -> (pair bool (map str bool)) !io
+  (if (fx<= n 0) (cons ok seen)
+    (let* ((_w (net/acr-tcp-write-opt fd req-s 2000)) (p (p6-read-h1-resp fd buf)) (b (p6-resp-body (car p)))
+           (fs (list (p8-field b "n") (p8-field b "c") (p8-field b "s")))
+           (fresh (and (has-sub (car p) "HTTP/1.1 200 ") (not (has seen (at fs 0))) (not (has seen (at fs 1)))
+                       (not (has seen (at fs 2))) (fx= (len (at fs 1)) 86) (fx>= (len (at fs 0)) 16))))
+      (p8-ping-loop fd req-s (cdr p) (fx- n 1) (put (put (put seen (at fs 0) t) (at fs 1) t) (at fs 2) t) (and ok fresh)))))
+
+;; Verify 40 keep-alive turns (several 16-slice pools and in-arena refills) never repeat a nonce, CSRF token or SID.
+(def- test-p8-ka-pool-uniqueness () -> bool (!io !actors !try !fs-ro !fs)
+  (match (boot-p6-seal-app)
+    ((res/Err e) (error (cat "p6-seal-app boot failed: " e)))
+    ((res/Ok h)
+     (let* ((port (app/mvc-app-port h))
+            (req-s (cat "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: keep-alive\r\n\r\n"))
+            (fd (net/acr-tcp-connect "127.0.0.1" port 2000))
+            (r (p8-ping-loop fd req-s "" 40 (map) t))
+            (_cl (net/acr-tcp-close fd))
+            (_st (app/mvc-drain-stop h 3000)))
+       (and (chk "p8-ka-40-turns-fresh-entropy" (car r))
+            (chk "p8-ka-40-turns-120-distinct" (fx= (len (map-keys (cdr r))) 120)))))))
+
+;; Return the first header value named k, or "".
+(def- p8-hdr ((hs (list (pair str str))) (k str)) -> str
+  (cond ((null hs) "") ((equal (car (car hs)) k) (cdr (car hs))) (t (p8-hdr (cdr hs) k))))
+
+;; Verify lazy SID/CSRF entropy, validated-nonce CSP, cached cookie AAD and the exact security-header fast path.
+(def- test-p8-lazy-shell-pure () -> bool (!fs-ro)
+  (let* ((raw (sys-random-bytes 64)) (key "0123456789abcdef0123456789abcdef") (sid "AAAAAAAAAAAAAAAAAAAAAA")
+         (e (match (mvc/mvc-entropy-from-bytes raw) ((res/Ok x) x) ((res/Err m) (error m))))
+         (m1 (sys-random-bytes 32)) (m2 (sys-random-bytes 32))
+         (tok1 (match (mw/csrf-make-token key sid m1) ((res/Ok tk) tk) ((res/Err m) (error m))))
+         (v (mw/csrf-verify-mac key sid tok1))
+         (env (wt/make-reqenv 1700000100 100 (mvc/mvcentropy-csp-nonce e) nil "" ""))
+         (r0 (wt/resp-text 200 "ok"))
+         (nv (mw/csp-nonce-validate (mvc/mvcentropy-csp-nonce e)))
+         (bad-env (wt/make-reqenv 1700000100 100 "bad nonce!" nil "" ""))
+         (bad-csp (p8-hdr (wt/webresp-headers (mw/apply-security-headers r0 bad-env nil)) "content-security-policy"))
+         (keys (put (put (map) "k1" key) "bad kid" key))
+         (cc (mw/make-cookiecfg "sid" "k1" keys "127.0.0.1" t 3600 "Lax"))
+         (cc2 (mw/cookiecfg-with-max-age cc 60))
+         (sealed (match (mw/cookie-seal cc2 "123456789012" "hello" 1700000000) ((res/Ok s) s) ((res/Err m) (error m))))
+         (cval (sub sealed (fx+ (bytes-find-byte sealed 0 61) 1) (bytes-find-byte sealed 0 59)))
+         (forged (cat "bad kid" (sub cval 2 (len cval))))
+         (no-active (mw/make-cookiecfg "sid" "bad kid" keys "127.0.0.1" t 3600 "Lax"))
+         (ser (lambda ((k str) (v str)) -> bool
+                (match (srv/web-serialize-h1-parts (wt/resp-with-header r0 k v) nil t) ((res/Ok _) t) (_ nil)))))
+    (and
+      (chk "p8-entropy-slices" (and (equal (mvc/mvcentropy-csp-nonce e) (crypto/base64url-nopad-encode (sub raw 0 16)))
+                                    (equal (mvc/mvcentropy-sid-rand e) (crypto/base64url-nopad-encode (sub raw 16 32)))
+                                    (equal (mvc/mvcentropy-csrf-mask32 e) (sub raw 32 64))))
+      (chk "p8-entropy-bad-len" (match (mvc/mvc-entropy-from-bytes (sub raw 0 63)) ((res/Err _) t) (_ nil)))
+      (chk "p8-entropy-make-bad-nonce" (match (mvc/mvc-entropy-make "bad nonce!" "0123456789abcdef" m1) ((res/Err _) t) (_ nil)))
+      (chk "p8-csrf-lazy-remask-equals-eager"
+        (and (not (null v)) (equal (mw/csrf-remask v m2) (mw/csrf-verify-and-remask key sid tok1 m2))
+             (mw/csrf-verify-token key sid (mw/csrf-remask v m2))))
+      (chk "p8-csrf-verify-mac-rejects" (and (null (mw/csrf-verify-mac key "QQQQQQQQQQQQQQQQQQQQQA" tok1))
+                                            (null (mw/csrf-verify-and-remask key sid tok1 "short"))))
+      (chk "p8-csp-validated-parity"
+        (and (not (null nv)) (null (mw/csp-nonce-validate "bad nonce!"))
+             (equal (wt/webresp-headers (mw/apply-security-headers-validated r0 nv t))
+                    (wt/webresp-headers (mw/apply-security-headers r0 env t)))))
+      (chk "p8-csp-external-nonce-still-checked" (has-sub bad-csp "script-src 'none'"))
+      (chk "p8-cookie-cached-aad-roundtrip"
+        (and (has-sub sealed "__Host-sid=k1.") (has-sub sealed "Max-Age=60")
+             (match (mw/cookie-open-with-exp cc cval 1700000010) ((res/Ok pr) (and (fx= (car pr) 1700000060) (equal (cdr pr) "hello"))) (_ nil))
+             (match (mw/cookie-open-with-exp cc forged 1700000010) ((res/Err _) t) (_ nil))
+             (match (mw/cookie-seal no-active "123456789012" "x" 1700000000) ((res/Err _) t) (_ nil))))
+      (chk "p8-known-sec-headers-fast-ok"
+        (and (funcall ser "x-frame-options" "DENY") (funcall ser "referrer-policy" "strict-origin-when-cross-origin")
+             (funcall ser "cache-control" "private, no-store") (funcall ser "Cache-Control" "private, no-store")))
+      (chk "p8-sec-header-injection-still-rejected"
+        (and (not (funcall ser "x-frame-options" "DENY\r\nSet-Cookie: a=b"))
+             (not (funcall ser "referrer-policy" "strict-origin-when-cross-origin\n"))
+             (not (funcall ser "cache-control" "private, no-store\r\nX: y"))
+             (not (funcall ser "x-frame-options " "DENY")))))))
+
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (and
     (test-swar-escaping)
@@ -1270,6 +1356,8 @@
     (test-lanec-mono-pk-collisions)
     (test-lanec-emit-ops-off-mem-limit)
     (test-lanec-corrupt-rowpack)
-    (test-lanec-packed-json-parity))
+    (test-lanec-packed-json-parity)
+    (test-p8-lazy-shell-pure)
+    (test-p8-ka-pool-uniqueness))
   (print "PASS mvc_p6_perf_test")
   42)

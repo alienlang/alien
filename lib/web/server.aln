@@ -563,6 +563,15 @@
                  ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
             (emit-resp-hdrs! (cdr hs) sb4))))))
 
+  ;; Only exact, bounded pairs can skip validation; a familiar name alone never licenses a value.
+  (def- known-security-header-p ((k str) (kn i64) (v str)) -> bool
+    (case kn
+      (13 (and (equal v "private, no-store") (or (equal k "Cache-Control") (equal k "cache-control"))))
+      (15 (or (and (equal v "DENY") (equal k "x-frame-options"))
+              (and (equal v "strict-origin-when-cross-origin") (equal k "referrer-policy"))))
+      (22 (and (equal v "nosniff") (equal k "x-content-type-options")))
+      (else nil)))
+
   ;; Validate all fields before touching the batch so an invalid response cannot corrupt earlier responses;
   ;; :early-hint fields must each hold a valid Link value, at most wt/EARLY-HINTS-MAX of them.
   (def- check-resp-hdrs ((hs (list (pair str str))) (allow-html bool) (need-ct bool) (ct-cnt i64) (eh-cnt i64)) -> (? str)
@@ -583,6 +592,7 @@
            (if (and (fx< eh-cnt (wt/EARLY-HINTS-MAX)) (wt/early-hint-value-ok-p v))
              (check-resp-hdrs (cdr hs) allow-html need-ct ct-cnt (fx+ eh-cnt 1))
              "invalid or excessive 103 Early Hints Link value"))
+          ((known-security-header-p k kn v) (check-resp-hdrs (cdr hs) allow-html need-ct ct-cnt eh-cnt))
           ((not (fast-hdr-name-ok-p k kn)) (cat "invalid response header name: " k))
           ((and (not plain-ct) (or (fx> (len v) 8192) (not (slice-hval-fast v 0 (len v)))))
            (cat "invalid response header value for: " k))

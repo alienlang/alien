@@ -4,7 +4,7 @@
     SessionCfg make-sessioncfg sessioncfg-cookie sessioncfg-csrf-key sessioncfg-origin sessioncfg-absolute-age
     mvc-nonce-encode session-cookie-name session-cookie-open session-cookie-seal session-read session-read-with-exp
     session-cache-private session-start session-rotate-id session-rotate-data session-refresh-csrf
-    session-csrf-token session-csrf-check session-csrf-check-origin-ok session-csrf-check-and-remask session-origin-ok-p)
+    session-csrf-token session-csrf-check session-csrf-check-origin-ok session-csrf-check-and-remask session-csrf-verify session-origin-ok-p)
   (import result :as res)
   (import crypto :as crypto)
   (import mvc.core :as core)
@@ -199,8 +199,7 @@
        (let* ((payload (encode-payload s))
               (abs-left (fx- (mvc/sessiondata-abs-exp s) now))
               (age (if (fx< abs-left (mw/cookiecfg-max-age cfg)) abs-left (mw/cookiecfg-max-age cfg)))
-              (bounded (mw/make-cookiecfg (mw/cookiecfg-name cfg) (mw/cookiecfg-key-id cfg) (mw/cookiecfg-keys cfg)
-                         (mw/cookiecfg-host cfg) (mw/cookiecfg-tls cfg) age (mw/cookiecfg-same-site cfg))))
+              (bounded (if (fx= age (mw/cookiecfg-max-age cfg)) cfg (mw/cookiecfg-with-max-age cfg age))))
          (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge") (mw/cookie-seal bounded nonce payload now))))))
 
   ;; Scan one Cookie header for name=value pairs matching want, rejecting duplicates (cookie tossing).
@@ -334,9 +333,9 @@
           (if (not (null found)) (cons t found) (find-csrf-hdr (cdr hs) (cdr (car hs))))
           (find-csrf-hdr (cdr hs) found)))))
 
-  ;; Verify CSRF token (skipping origin check when origin-ok is true) and return a fresh masked token from the same HMAC.
-  (def session-csrf-check-and-remask ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
-                                      (entropy mvc/MvcEntropy) (origin-ok bool)) -> (res/Result str wt/WebErr)
+  ;; Check origin and token, retaining the verified HMAC for deferred response masking.
+  (def session-csrf-verify ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
+                             (origin-ok bool)) -> (res/Result mw/CsrfVerified wt/WebErr)
     (if (and (not origin-ok) (not (session-origin-ok-p req (sessioncfg-origin cfg))))
       (res/Err (wt/WebErrForbidden "CSRF origin check failed"))
       (let* ((pr (find-csrf-hdr (wt/webreq-headers req) nil))
@@ -354,12 +353,18 @@
                 (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
                (t
                 (let* ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s))
-                       (fresh (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid))
-                                (mw/csrf-verify-and-remask key sid token (mvc/mvcentropy-csrf-mask32 entropy))
-                                nil)))
-                  (if (not (null fresh))
-                    (res/Ok fresh)
+                       (verified (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid))
+                                   (mw/csrf-verify-mac key sid token) nil)))
+                  (if (not (null verified))
+                    (res/Ok verified)
                     (res/Err (wt/WebErrForbidden "CSRF token verification failed"))))))))))))
+
+  ;; Eager compatibility path for callers that explicitly request a replacement token.
+  (def session-csrf-check-and-remask ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
+                                      (entropy mvc/MvcEntropy) (origin-ok bool)) -> (res/Result str wt/WebErr)
+    (match (session-csrf-verify cfg s req form origin-ok)
+      ((res/Err e) (res/Err e))
+      ((res/Ok verified) (res/Ok (mw/csrf-remask verified (mvc/mvcentropy-csrf-mask32 entropy))))))
 
   ;; Verify CSRF token when caller already verified session-origin-ok-p on this exact request and cfg.
   (def session-csrf-check-origin-ok ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams))
