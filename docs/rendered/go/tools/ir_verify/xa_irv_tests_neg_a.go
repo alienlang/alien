@@ -8840,6 +8840,26 @@ func xavAirNegGroup51() []any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-div32-raw-root",
+			"xfn_div32_1",
+			1,
+			true,
+			[]any{0, "xfn_div32_1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{142, 5, -16, 7},
+			[]any{4, 0, 8},
+			[]any{163, 2, 2},
+			[]any{238, 11},
+			[]any{3, 5, -16, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 

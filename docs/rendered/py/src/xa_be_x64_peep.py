@@ -3510,6 +3510,7 @@ def xa_be_x64_sp_mentions_reg_p(ins, r):
         al_num_eq(op, 64) or
         al_num_eq(op, 65) or
         al_num_eq(op, 66) or
+        al_num_eq(op, 238) or
         al_num_eq(op, 67) or
         al_num_eq(op, 70) or
         al_num_eq(op, 137) or
