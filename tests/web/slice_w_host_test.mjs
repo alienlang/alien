@@ -1226,7 +1226,7 @@ test("dev client: AMDV REPLAY_AMBC replays the gesture tape, else live-reloads; 
     v.setUint32(0, 0x56444D41, true); b[4] = kind; v.setUint32(5, seq, true); v.setUint32(13, body.length, true); b.set(body, 17);
     return { data: b.buffer };
   };
-  const calls = [], st = { tape: 0, rc: 2 };
+  const calls = [], st = { tape: 0, rc: 2, meta1: 0 };
   const fn = () => {};
   const x = { am_wasm_hot_reload: fn, am_wasm_hot_reload_live: fn, am_wasm_apply_delta: fn, am_wasm_tape_start: fn,
     am_wasm_tape_stop: fn, am_wasm_tape_count: fn, am_wasm_tape_replay_reload: fn };
@@ -1237,6 +1237,7 @@ test("dev client: AMDV REPLAY_AMBC replays the gesture tape, else live-reloads; 
       if (n === "am_wasm_tape_count") return st.tape;
       if (n === "am_wasm_tape_start") { st.tape = 0; return 0; }
       if (n === "am_wasm_tape_stop" || n === "am_wasm_apply_delta") return 0;
+      if (n === "am_wasm_tape_replay_reload" && host.mem) new DataView(host.mem.buffer).setUint32(28, st.meta1, true);
       return st.rc;
     } };
   const socks = [], timers = fakeTimers();
@@ -1256,13 +1257,33 @@ test("dev client: AMDV REPLAY_AMBC replays the gesture tape, else live-reloads; 
   s.onmessage(amdv(2, 4, new Uint8Array(3)));
   deq(calls.splice(0), ["write1:7", "apply_delta:4:3", "write0:3", "hot_reload_live:3:0:3", "transact"], "delta rebuilds from the last applied AMBC");
   deq(Array.from(c.state.lastBc), [7, 7, 7]);
-  st.rc = -3; host.mem = { buffer: new Uint8Array(32).fill(0).buffer }; host.outPtr = 0;
-  new DataView(host.mem.buffer).setUint32(28, 2, true);
+  st.rc = -3; st.meta1 = 2; host.mem = { buffer: new Uint8Array(32).fill(0).buffer }; host.outPtr = 0;
   const hud = []; win.document.body = { appendChild: (n) => hud.push(n) }; win.document.createElement = () => ({ style: {}, setAttribute() {} });
   s.onmessage(amdv(4, 5, new Uint8Array(2)));
   eq(host.devReplayFailedTurn, 1); eq(c.state.diagError, "gesture replay trapped at turn 1 (rc=-3)");
   eq(host.stopGestureTape(), 0); host.busy = true; eq(host.gestureTapeCount(), 0, "busy host reports no tape"); eq(host.applyDeltaAmdp(new Uint8Array(1), new Uint8Array(1)), null);
   c.close();
+});
+
+test("dev client: a replay refused before any turn ran never reports an earlier trap", () => {
+  const out = new DataView(new ArrayBuffer(32)), st = { rc: -1, write: true, meta1: 0, tape: 1 };
+  const fn = () => {};
+  const host = { x: { am_wasm_tape_replay_reload: fn, am_wasm_tape_count: fn, am_wasm_hot_reload_live: fn }, state: "READY", busy: false,
+    mem: { buffer: out.buffer }, outPtr: 0, guard: (f) => f(), drain() {}, pump: (rc) => rc, transact() {}, write: () => st.write,
+    call: (n) => {
+      if (n === "am_wasm_tape_count") return st.tape;
+      // The core writes meta1 = failed turn + 1 only once the replay ran; a refusal leaves out untouched.
+      if (n === "am_wasm_tape_replay_reload" && st.meta1) out.setUint32(28, st.meta1, true);
+      return st.rc;
+    } };
+  const trap = () => { st.meta1 = 3; st.rc = -3; eq(D.hotReloadReplayTape(host, new Uint8Array(1)), -3); eq(host.devReplayFailedTurn, 2, "trap names its turn"); };
+  trap();
+  st.meta1 = 0; st.rc = -1;
+  eq(D.hotReloadReplayTape(host, new Uint8Array(1)), -1); eq(host.devReplayFailedTurn, -1, "core refusal over a stale meta1");
+  trap(); st.meta1 = 0; st.write = false;
+  eq(D.hotReloadReplayTape(host, new Uint8Array(1)), -1); eq(host.devReplayFailedTurn, -1, "AMBC the BC buffer cannot stage");
+  st.write = true; trap(); st.meta1 = 0; st.tape = 0; st.rc = -7;
+  eq(D.dispatchReplay(host, new Uint8Array(1)), -7); eq(host.devReplayFailedTurn, -1, "empty tape live-reloads, replaying nothing");
 });
 
 // ========================================================== 9. sw.js state machine

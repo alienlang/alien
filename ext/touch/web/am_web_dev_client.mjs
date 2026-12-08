@@ -86,11 +86,15 @@ export function hotReloadLive(host, bc, flags = LIVE_FLAGS) {
 }
 
 // Replays the recorded gesture tape through `bc`'s update(). On a trap the core rolls back and
-// host.devReplayFailedTurn names the failing recorded turn (-1 when none ran).
+// host.devReplayFailedTurn names the failing recorded turn (-1 when none ran). A call refused before
+// any turn runs (no tape, an AMBC the BC buffer cannot stage) leaves the core's out record as the
+// previous call wrote it, so the failed-turn slot is cleared first: a stale meta1 must never be
+// reported as this replay's trap. No turn is in flight while the host is READY and not busy.
 export function hotReloadReplayTape(host, bc, flags = LIVE_FLAGS) {
+  const out = () => (host.mem && host.outPtr !== undefined ? new DataView(host.mem.buffer, host.outPtr, 32) : null);
+  if (host.state === "READY" && !host.busy) out()?.setUint32(28, 0, true);
   const rc = devTurn(host, "am_wasm_tape_replay_reload", bc, flags);
-  host.devReplayFailedTurn = rc < 0 && host.mem && host.outPtr !== undefined
-    ? new DataView(host.mem.buffer, host.outPtr, 32).getUint32(28, true) - 1 : -1;
+  host.devReplayFailedTurn = rc < 0 ? (out()?.getUint32(28, true) ?? 0) - 1 : -1;
   return rc;
 }
 
@@ -128,9 +132,10 @@ export function applyDeltaAmdp(host, base, amdp) {
 }
 
 // AMDV_KIND_REPLAY_AMBC: replay the gesture tape when it holds turns, else a live reload
-// (or a full reload on cores without am_wasm_hot_reload_live).
+// (or a full reload on cores without am_wasm_hot_reload_live), which replays nothing.
 export function dispatchReplay(host, bc, flags = LIVE_FLAGS) {
   if (gestureTapeCount(host) > 0) return hotReloadReplayTape(host, bc, flags);
+  host.devReplayFailedTurn = -1;
   return typeof host.x?.am_wasm_hot_reload_live === "function" ? hotReloadLive(host, bc, flags) : hotReload(host, bc);
 }
 
