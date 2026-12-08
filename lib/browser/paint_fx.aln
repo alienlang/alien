@@ -66,22 +66,17 @@
   (def unpack-color ((c i64)) -> r/Color
     (r/rgba (fxand (fxshr c 24) 255) (fxand (fxshr c 16) 255) (fxand (fxshr c 8) 255) (fxand c 255)))
 
-  ;; Exponential string doubling to build a solid RGBA byte span in O(log need) steps.
-  (def- double-span ((s str) (need i64)) -> str
-    (if (fx>= (len s) need)
-      (sub s 0 need)
-      (double-span (cat s s) need)))
-
-  ;; Build an exact (rw * 4)-byte RGBA row string for native memcpy blits.
+  ;; Build an exact (rw * 4)-byte RGBA row string for native memcpy blits in ONE exact-size allocation
+  ;; (4 seed bytes + a distance-4 overlapping back-reference copy, no doubling intermediates).
   (def make-rgba-span ((rw i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> str
     (if (fx<= rw 0)
       ""
-      (let* ((sb (strbuf-new 4))
-             (s1 (strbuf-push-byte! sb rr))
-             (s2 (strbuf-push-byte! s1 gg))
-             (s3 (strbuf-push-byte! s2 bb))
-             (s4 (strbuf-push-byte! s3 aa)))
-        (double-span (strbuf-to-str s4) (fxshl rw 2)))))
+      (let* (((s0 !strbuf) (strbuf-new (fxshl rw 2)))
+             ((s1 !strbuf) (strbuf-push-byte! s0 rr))
+             ((s2 !strbuf) (strbuf-push-byte! s1 gg))
+             ((s3 !strbuf) (strbuf-push-byte! s2 bb))
+             ((s4 !strbuf) (strbuf-push-byte! s3 aa)))
+        (strbuf-to-str (strbuf-push-backref! s4 4 (fx- (fxshl rw 2) 4))))))
 
   ;; Bulk-fill contiguous byte range [off, off + rem) using large memcpy chunks via u8-vec-copy-str.
   (def bulk-copy-chunks! ((buf !u8-vec) (off i64) (rem i64) (chunk str) (clen i64)) -> !u8-vec

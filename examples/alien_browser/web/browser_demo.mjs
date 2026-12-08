@@ -10,6 +10,7 @@ const MAX_DOC_BYTES = 4 * 1024 * 1024; // matches max-doc-bytes in browser_wasm.
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
+const ASSET_VER = "8.2";
 const DIRECT_TIMEOUT_MS = 7000;
 const PROXY_TIMEOUT_MS = 5500;
 const READER_TIMEOUT_MS = 10000;
@@ -245,6 +246,8 @@ function builtinPage(url) {
 
 function errorPage(url, heading, detail, code) {
   const c = themeColors();
+  // Only offer a retry link for schemes the shell can navigate to (never javascript:, data:, file: and the like).
+  const retry = /^(?:https?|aml):/i.test(String(url)) ? `<a class="btn" href="${escapeHtml(url)}">Try again</a>` : "";
   return `<!doctype html><html><head><title>${escapeHtml(heading)}</title><style>
 body { margin: 0; padding: 72px 28px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.55; }
 main { max-width: 600px; margin: 0 auto; }
@@ -257,7 +260,7 @@ a.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; 
 <p><b>${escapeHtml(url)}</b></p>
 <p>${escapeHtml(detail)}</p>
 ${code ? `<p><code>${escapeHtml(code)}</code></p>` : ""}
-<a class="btn" href="${escapeHtml(url)}">Try again</a>
+${retry}
 <p>Tip: you can paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer and it renders instantly.</p>
 <p><a href="aml://home">Open the start page</a></p>
 </main></body></html>`;
@@ -435,18 +438,62 @@ function childSignal(parent, ms) {
   };
 }
 
-async function fetchText(url, signal, ms, opts = {}) {
+function stripScriptsForPartial(html) {
+  return html.replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, "");
+}
+
+function wrapPlainIfNeeded(text, type) {
+  if (/^text\/plain/i.test(type) && !/<html|<body|<p|<div/i.test(text.slice(0, 2048))) {
+    return `<!doctype html><html><body><pre>${escapeHtml(text)}</pre></body></html>`;
+  }
+  return text;
+}
+
+async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapPlain = true) {
   const c = childSignal(signal, ms);
   try {
     const resp = await fetch(url, { ...opts, signal: c.signal, redirect: "follow", credentials: "omit" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const type = resp.headers.get("content-type") || "";
-    let text = await resp.text();
-    if (!text.trim()) throw new Error("empty response");
-    if (/^text\/plain/i.test(type) && !/<html|<body|<p|<div/i.test(text.slice(0, 2048))) {
-      text = `<!doctype html><html><body><pre>${escapeHtml(text)}</pre></body></html>`;
+    const total = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
+    const fmt = (t) => (wrapPlain ? wrapPlainIfNeeded(t, type) : t);
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+      const text = await resp.text();
+      if (!text.trim()) throw new Error("empty response");
+      return fmt(text);
     }
-    return text;
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder("utf-8", { fatal: false });
+    let acc = "";
+    let received = 0;
+    let lastEmit = performance.now();
+    let emitCount = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          received += value.byteLength;
+          acc += dec.decode(value, { stream: true });
+          const now = performance.now();
+          const minGap = Math.max(120, Math.min(600, acc.length >> 7));
+          if (onChunk && emitCount < 6 && (acc.length >= 1024 || (emitCount === 0 && acc.length >= 320)) && now - lastEmit >= minGap) {
+            emitCount++;
+            lastEmit = now;
+            onChunk(fmt(acc), received, total);
+          }
+          if (received >= MAX_DOC_BYTES) {
+            try { await reader.cancel(); } catch {}
+            break;
+          }
+        }
+      }
+      acc += dec.decode();
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    if (!acc.trim()) throw new Error("empty response");
+    return fmt(acc);
   } finally {
     c.done();
   }
@@ -601,23 +648,89 @@ blockquote { border-left: 3px solid ${c.border}; padding-left: 14px; color: ${c.
 hr { border: 0; border-top: 1px solid ${c.border}; margin: 20px 0; }
 .meta { font-size: 13px; color: ${c.muted}; margin-bottom: 18px; }
 </style></head><body><main>
-<p class="meta">${escapeHtml(pageUrl)}</p>
+${title && !parts.some((p) => p.startsWith("<h1>")) ? `<h1>${escapeHtml(title)}</h1>\n` : ""}<p class="meta">${escapeHtml(pageUrl)}</p>
 ${parts.join("\n")}
 </main></body></html>`;
+}
+
+// True when a Jina Reader response is its own failure envelope rather than page content. Only the reader header
+// (the lines before "Markdown Content:") or a JSON error object is inspected, and every marker is anchored at a line
+// start, so articles that merely mention AsyncSocketException or ERR_SSL_* in their prose or title still render.
+function isJinaErrorEnvelope(raw) {
+  const head = raw.slice(0, 4096);
+  if (head.trimStart().startsWith("{")) {
+    try {
+      const j = JSON.parse(raw.length <= 65536 ? raw : "");
+      if (j && typeof j === "object" && !Array.isArray(j) && (j.data === null || j.data === undefined) &&
+          (typeof j.code === "number" || typeof j.status === "number") && (j.message || j.name)) return true;
+    } catch {}
+  }
+  const mc = head.indexOf("Markdown Content:");
+  const header = mc >= 0 ? head.slice(0, mc) : head.slice(0, 600);
+  return /^(?:Title:[ \t]*Error(?:[ \t]+\d{3}\b[^\n]*)?[ \t]*\r?$|Warning:[ \t]*Target URL returned error\b|Failed to fetch\b|(?:Error:[ \t]*)?(?:AsyncSocketException\b|(?:net::)?ERR_[A-Z0-9_]+\b))/m.test(header);
 }
 
 // Fetch a page's HTML: first-party fetches first (Wikipedia REST for /wiki/ titles, then direct CORS), and
 // only then the fixed list of public CORS gateways (raw HTML first, then Jina Reader fallback so any public
 // site loads even when raw CORS proxies rate-limit or require keys). Also falls back to http:// on TLS-less
 // legacy hosts (e.g. info.cern.ch) when https:// fails.
-async function fetchUrlHtml(rawUrl, signal) {
+async function runAttempt(a, u, signal, onPartial) {
+  const onChunk = onPartial
+    ? (partial, received, total) => {
+        if (a.kind === "jina") {
+          if (isJinaErrorEnvelope(partial)) return;
+          onPartial({
+            html: jinaReaderToHtml(partial, a.pageUrl || u.href),
+            via: a.via,
+            themed: true,
+            effectiveUrl: a.downgradedUrl || null,
+            received,
+            total,
+          });
+        } else {
+          onPartial({
+            html: stripScriptsForPartial(partial),
+            via: a.via,
+            themed: false,
+            effectiveUrl: null,
+            received,
+            total,
+          });
+        }
+      }
+    : null;
+  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, a.kind !== "jina");
+  if (a.kind === "jina") {
+    if (isJinaErrorEnvelope(raw)) throw new Error("upstream TLS/connection error");
+    return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null };
+  }
+  return { html: raw, via: a.via, themed: false, effectiveUrl: null };
+}
+
+// Fetch a page with progressive streaming: try first-party CORS (Wikipedia REST / direct) first, then race
+// public CORS gateways in parallel so a stalled gateway never blocks the page for seconds.
+async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
   const u = new URL(rawUrl);
-  const attempts = [];
+  const directAttempts = [];
   const wiki = wikipediaRestUrl(u);
-  if (wiki) attempts.push({ via: "wikipedia-rest", kind: "raw", url: wiki, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
-  attempts.push({ via: "direct", kind: "raw", url: u.href, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
+  if (wiki) directAttempts.push({ via: "wikipedia-rest", kind: "raw", url: wiki, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
+  directAttempts.push({ via: "direct", kind: "raw", url: u.href, ms: DIRECT_TIMEOUT_MS, opts: { mode: "cors" } });
+
+  let lastErr = null;
+  for (const a of directAttempts) {
+    if (signal && signal.aborted) throw new DOMException("aborted", "AbortError");
+    try {
+      return await runAttempt(a, u, signal, onPartial);
+    } catch (err) {
+      if (signal && signal.aborted) throw err;
+      lastErr = err;
+    }
+  }
+
+  // Parallel proxy race: start raw HTML proxy and Jina Reader together; first winner streams immediately.
+  const proxyAttempts = [];
   for (const p of PROXIES) {
-    attempts.push({
+    proxyAttempts.push({
       via: `proxy:${p.name}`,
       kind: p.kind,
       url: p.wrap(u.href),
@@ -625,11 +738,11 @@ async function fetchUrlHtml(rawUrl, signal) {
       ms: p.kind === "jina" ? READER_TIMEOUT_MS : PROXY_TIMEOUT_MS,
     });
   }
-  // Explicit HTTP-only fallback strictly for known TLS-less historical hosts (e.g. info.cern.ch);
+  // Explicit HTTP-only fallback strictly for known TLS-less historical host info.cern.ch;
   // never silently downgrade arbitrary HTTPS URLs, and surface the http:// URL honestly in the omnibox.
   if (u.protocol === "https:" && u.hostname.toLowerCase() === "info.cern.ch") {
     const httpHref = "http://" + u.href.slice(8);
-    attempts.push({
+    proxyAttempts.push({
       via: "proxy:jina-reader",
       kind: "jina",
       url: `https://r.jina.ai/${httpHref}`,
@@ -638,24 +751,66 @@ async function fetchUrlHtml(rawUrl, signal) {
       ms: READER_TIMEOUT_MS,
     });
   }
-  let lastErr = null;
-  for (const a of attempts) {
-    if (signal && signal.aborted) throw new DOMException("aborted", "AbortError");
-    try {
-      const raw = await fetchText(a.url, signal, a.ms, a.opts || {});
-      if (a.kind === "jina") {
-        if (/^(?:Title:\s*Error|Warning:\s*Target URL returned error|Failed to fetch)|AsyncSocketException|ERR_SSL_/i.test(raw.slice(0, 300))) {
-          throw new Error("upstream TLS/connection error");
-        }
-        return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null };
+
+  let claimed = null;
+  let settled = false;
+  const ctls = proxyAttempts.map(() => new AbortController());
+  let onParentAbort = null;
+  try {
+    return await new Promise((resolve, reject) => {
+      const doneOk = (res) => {
+        if (settled) return;
+        settled = true;
+        ctls.forEach((c) => c.abort());
+        resolve(res);
+      };
+      const doneErr = (err) => {
+        if (settled) return;
+        settled = true;
+        ctls.forEach((c) => c.abort());
+        reject(err || new Error("network error"));
+      };
+      onParentAbort = () => doneErr(new DOMException("aborted", "AbortError"));
+      if (signal) {
+        if (signal.aborted) { onParentAbort(); return; }
+        signal.addEventListener("abort", onParentAbort, { once: true });
       }
-      return { html: raw, via: a.via, themed: false, effectiveUrl: null };
-    } catch (err) {
-      if (signal && signal.aborted) throw err;
-      lastErr = err;
-    }
+      let remaining = proxyAttempts.length;
+      let errOut = lastErr;
+      proxyAttempts.forEach((a, idx) => {
+        const emit = onPartial
+          ? (info) => {
+              if (settled) return;
+              if (claimed === null) {
+                claimed = idx;
+                ctls.forEach((c, j) => { if (j !== idx) c.abort(); });
+              }
+              if (claimed === idx) onPartial(info);
+            }
+          : null;
+        runAttempt(a, u, ctls[idx].signal, emit).then(
+          (res) => {
+            if (claimed === null || claimed === idx) {
+              claimed = idx;
+              doneOk(res);
+            }
+          },
+          (err) => {
+            if (claimed === idx) {
+              doneErr(err);
+              return;
+            }
+            if (claimed === null) errOut = err;
+            remaining--;
+            if (remaining === 0) doneErr(errOut);
+          },
+        );
+      });
+    });
+  } finally {
+    if (signal) signal.removeEventListener("abort", onParentAbort);
+    ctls.forEach((c) => c.abort());
   }
-  throw lastErr || new Error("network error");
 }
 
 // Clip a document to the Wasm input cap without splitting a UTF-8 sequence.
@@ -680,7 +835,9 @@ async function boot() {
   const lock = $("url-lock");
   const badge = $("speed-badge");
   const progress = $("progress");
-  const thumb = $("scroll-thumb");
+  const scroller = $("scroller");
+  const scrollSpacer = $("scroll-spacer");
+  const progBar = progress.querySelector(".bar");
   const pill = $("hover-pill");
   const bootMsg = $("boot-msg");
   const btnBack = $("btn-back");
@@ -693,9 +850,13 @@ async function boot() {
   const markup = $("markup");
   const markupKind = $("markup-kind");
 
-  const fontFiles = ["./fonts/sans.ttf", "./fonts/bold.ttf", "./fonts/mono.ttf"];
+  const fontFiles = [
+    `./fonts/sans.ttf?v=${ASSET_VER}`,
+    `./fonts/bold.ttf?v=${ASSET_VER}`,
+    `./fonts/mono.ttf?v=${ASSET_VER}`,
+  ];
   const getBuf = (u) => fetch(u).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-  const [wasmBuf, ...fontBufs] = await Promise.all([getBuf("./alien_browser.wasm"), ...fontFiles.map(getBuf)]);
+  const [wasmBuf, ...fontBufs] = await Promise.all([getBuf(`./alien_browser.wasm?v=${ASSET_VER}`), ...fontFiles.map(getBuf)]);
   if (!wasmBuf) {
     bootMsg.textContent = "Could not load ./alien_browser.wasm";
     return;
@@ -763,15 +924,24 @@ async function boot() {
 
   // ----- chrome UI -----
 
+  function setProgress(pct) {
+    if (progBar) progBar.style.width = `${clamp(pct, 0, 100)}%`;
+  }
+
   function setLoading(on) {
     document.body.classList.toggle("loading", on);
     btnReload.title = on ? "Stop" : "Reload";
     btnReload.setAttribute("aria-label", on ? "Stop" : "Reload");
     if (!on) {
+      setProgress(100);
       progress.classList.add("done");
-      setTimeout(() => progress.classList.remove("done"), 500);
+      setTimeout(() => {
+        progress.classList.remove("done");
+        if (!document.body.classList.contains("loading")) setProgress(0);
+      }, 450);
     } else {
       progress.classList.remove("done");
+      setProgress(12);
     }
   }
 
@@ -805,18 +975,9 @@ async function boot() {
     badge.classList.toggle("fast", ms < 16);
   }
 
-  function showThumb() {
-    const max = Math.max(0, S.contentH - S.cssH);
-    if (max <= 0) {
-      thumb.classList.remove("show");
-      return;
-    }
-    const h = Math.max(24, (S.cssH * S.cssH) / S.contentH);
-    thumb.style.height = `${h}px`;
-    thumb.style.transform = `translateY(${(S.scrollY / max) * (S.cssH - h)}px)`;
-    thumb.classList.add("show");
-    clearTimeout(showThumb.t);
-    showThumb.t = setTimeout(() => thumb.classList.remove("show"), 900);
+  function syncScrollHeight() {
+    const h = Math.max(S.cssH, S.contentH);
+    scrollSpacer.style.height = `${h}px`;
   }
 
   // ----- painting -----
@@ -854,6 +1015,7 @@ async function boot() {
     } else {
       r = paintAml(need);
     }
+    syncScrollHeight();
     finishFrame(r, need, t0);
     scheduleRecycle(false);
   }
@@ -908,9 +1070,9 @@ async function boot() {
   function scrollTo(y) {
     const max = Math.max(0, S.contentH - S.cssH);
     const ny = Math.round(clamp(y, 0, max));
+    if (Math.round(scroller.scrollTop) !== ny) scroller.scrollTop = ny;
     if (ny === S.scrollY) return;
     S.scrollY = ny;
-    showThumb();
     requestPaint();
   }
 
@@ -918,7 +1080,7 @@ async function boot() {
 
   function resize() {
     // Clamp to the 4096 CSS px the Wasm layout accepts so host and guest agree on frame dimensions.
-    const cssW = clamp(Math.floor(viewport.clientWidth), 1, 4096);
+    const cssW = clamp(Math.floor(scroller.clientWidth || viewport.clientWidth), 1, 4096);
     const cssH = clamp(Math.floor(viewport.clientHeight), 1, 4096);
     const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
     const dprQ4 = Math.round(dpr * 16);
@@ -937,6 +1099,7 @@ async function boot() {
         repaint();
         const meta = W.callJson("browser_web_meta_json", []);
         if (meta && meta.ok) S.contentH = Math.max(S.cssH, meta.content_h | 0);
+        syncScrollHeight();
         scrollTo(S.scrollY);
       } else requestPaint();
     }
@@ -967,6 +1130,8 @@ async function boot() {
     S.scrollY = scrollY;
     S.stateN = stateN;
     S.contentH = S.cssH;
+    syncScrollHeight();
+    scroller.scrollTop = scrollY;
     setUrlBar(doc.url, doc.via);
     renderDoc();
     if (scrollY) scrollTo(scrollY);
@@ -991,11 +1156,13 @@ async function boot() {
     S.nav = ctl;
     const seq = ++S.navSeq;
     const prev = snapshot();
+    let pushed = false;
     const commit = (doc) => {
       if (seq !== S.navSeq) return;
-      if (push && prev) {
+      if (push && prev && !pushed) {
         S.back.push(prev);
         S.fwd = [];
+        pushed = true;
       }
       updateNavButtons();
       show(doc);
@@ -1025,11 +1192,44 @@ async function boot() {
     setLoading(true);
     try {
       const t0 = performance.now();
-      const { html, via, themed, effectiveUrl } = await fetchUrlHtml(canonical, ctl.signal);
+      const onPartial = ({ html, via, themed, effectiveUrl, received, total }) => {
+        if (ctl.signal.aborted || seq !== S.navSeq) return;
+        const pct = total > 0 ? 18 + Math.min(72, Math.round((received / total) * 72)) : Math.min(86, 18 + Math.round(Math.log2(1 + received / 1024) * 11));
+        setProgress(pct);
+        badge.textContent = `${Math.max(1, Math.round(received / 1024))} KB…`;
+        const finalUrl = effectiveUrl || canonical;
+        const remoteAml = /\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html);
+        if (remoteAml) return;
+        const pdoc = { kind: "html", url: finalUrl, src: html, title: "", via, themed: !!themed, streaming: true };
+        if (!pushed) {
+          if (push && prev) {
+            S.back.push(prev);
+            S.fwd = [];
+          }
+          pushed = true;
+          updateNavButtons();
+          show(pdoc, 0, 0);
+        } else {
+          S.doc = pdoc;
+          setUrlBar(pdoc.url, pdoc.via);
+          renderDoc();
+        }
+      };
+      const { html, via, themed, effectiveUrl } = await fetchUrlHtml(canonical, ctl.signal, onPartial);
       if (ctl.signal.aborted || seq !== S.navSeq) return;
       const finalUrl = effectiveUrl || canonical;
       const remoteAml = /\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html);
-      commit({ kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, fetchMs: performance.now() - t0 });
+      const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, fetchMs: performance.now() - t0 };
+      if (pushed) {
+        const keepY = S.scrollY;
+        S.doc = finalDoc;
+        setUrlBar(finalDoc.url, finalDoc.via);
+        renderDoc();
+        if (keepY) scrollTo(keepY);
+        if (!drawerMarkup.hidden) syncMarkup(true);
+      } else {
+        commit(finalDoc);
+      }
     } catch (err) {
       if (ctl.signal.aborted || seq !== S.navSeq) return;
       commit({ kind: "html", url: canonical, title: "Can't reach this page", via: "error", themed: true,
@@ -1110,6 +1310,7 @@ async function boot() {
       if (r.changed) {
         if (r.title) d.title = r.title;
         S.contentH = Math.max(S.cssH, r.content_h | 0);
+        syncScrollHeight();
         repaint();
       }
     } else {
@@ -1140,67 +1341,36 @@ async function boot() {
     } else pill.classList.remove("show");
   }
 
-  viewport.addEventListener("wheel", (ev) => {
-    ev.preventDefault();
-    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? S.cssH * 0.9 : 1;
-    scrollTo(S.scrollY + ev.deltaY * unit);
-  }, { passive: false });
+  // Native UIScrollView / browser scroll container drives 120Hz iOS momentum, rubber-band bounce,
+  // tap-status-bar-to-top, and desktop trackpad/wheel inertia; Wasm repaints the sticky canvas on scroll.
+  scroller.addEventListener("scroll", () => {
+    const max = Math.max(0, S.contentH - S.cssH);
+    const ny = Math.round(clamp(scroller.scrollTop, 0, max));
+    if (ny !== S.scrollY) {
+      S.scrollY = ny;
+      requestPaint();
+    }
+  }, { passive: true });
 
-  let drag = null;
-  let inertia = 0;
-  viewport.addEventListener("pointerdown", (ev) => {
-    if (ev.button !== 0) return;
-    cancelAnimationFrame(inertia);
+  canvas.addEventListener("click", (ev) => {
     const p = localPoint(ev);
-    drag = { id: ev.pointerId, x0: p.x, y0: p.y, lastY: ev.clientY, lastT: performance.now(), v: 0, moved: false, touch: ev.pointerType !== "mouse" };
-    if (drag.touch) viewport.setPointerCapture(ev.pointerId);
+    click(p.x, p.y);
   });
-  viewport.addEventListener("pointermove", (ev) => {
-    if (drag && drag.id === ev.pointerId && drag.touch) {
-      const now = performance.now();
-      const dy = drag.lastY - ev.clientY;
-      if (Math.abs(ev.clientY - (drag.y0 + canvas.getBoundingClientRect().top)) > 6) drag.moved = true;
-      if (drag.moved) {
-        scrollTo(S.scrollY + dy);
-        drag.v = (dy / Math.max(1, now - drag.lastT)) * 16;
-      }
-      drag.lastY = ev.clientY;
-      drag.lastT = now;
-      return;
+
+  canvas.addEventListener("pointermove", (ev) => {
+    if (ev.pointerType !== "mouse") return;
+    const p = localPoint(ev);
+    if (!S.hoverQueued) {
+      requestAnimationFrame(() => {
+        const q = S.hoverQueued;
+        S.hoverQueued = null;
+        if (q) hover(q.x, q.y);
+      });
     }
-    if (ev.pointerType === "mouse") {
-      const p = localPoint(ev);
-      if (!S.hoverQueued) {
-        requestAnimationFrame(() => {
-          const q = S.hoverQueued;
-          S.hoverQueued = null;
-          if (q) hover(q.x, q.y);
-        });
-      }
-      S.hoverQueued = p;
-    }
+    S.hoverQueued = p;
   });
-  const endDrag = (ev) => {
-    if (!drag || drag.id !== ev.pointerId) return;
-    const d = drag;
-    drag = null;
-    if (!d.moved && ev.type === "pointerup") {
-      const p = localPoint(ev);
-      if (Math.abs(p.x - d.x0) < 8 && Math.abs(p.y - d.y0) < 8) click(p.x, p.y);
-      return;
-    }
-    let v = d.v;
-    const step = () => {
-      if (Math.abs(v) < 0.4) return;
-      scrollTo(S.scrollY + v);
-      v *= 0.94;
-      inertia = requestAnimationFrame(step);
-    };
-    if (d.touch) inertia = requestAnimationFrame(step);
-  };
-  viewport.addEventListener("pointerup", endDrag);
-  viewport.addEventListener("pointercancel", endDrag);
-  viewport.addEventListener("pointerleave", () => {
+
+  canvas.addEventListener("pointerleave", () => {
     pill.classList.remove("show");
     viewport.classList.remove("pointer");
   });
