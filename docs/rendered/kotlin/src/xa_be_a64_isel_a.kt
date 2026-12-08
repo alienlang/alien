@@ -4313,8 +4313,8 @@ fun xaBeA64LowerIsa(ins: Any?, dsts: Any?, args: Any?, locMap: Any?, vmap: Any?,
             val __th_1 = st
             val __th_2 = xaBeA64Emit(listOf("mrs-sysreg", 16L, enc), __th_1)
             val __th_3 = xaBeA64Emit(listOf("cset", 17L, "ne"), __th_2)
-            val __th_4 = xaBeA64StoreGpr(d0, 16L, __th_3)
-            return xaBeA64StoreGpr(d1, 17L, __th_4)
+            val __th_4 = xaBeA64StoreGpr(d1, 17L, __th_3)
+            return xaBeA64StoreGpr(d0, 16L, __th_4)
         }
         kind == "a64-hvc0" -> {
             return xaBeA64LowerIsaSmccc("hvc", dsts, args, locMap, vmap, fr, dataMap, st)
