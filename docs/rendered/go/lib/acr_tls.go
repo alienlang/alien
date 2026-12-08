@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 3 structs | 70 effectful]
+// [Alien pure view (go) | 164 fns, 3 structs | 71 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -210,7 +210,7 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -2669,15 +2669,28 @@ func tlsSealKu(c TLSConnection, request bool) *struct{ Head TLSConnection; Tail 
 	}
 }
 
-// Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-// nil means the offset is no longer available to TLS and this batch must never be retried.
+// Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+// 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+// offset is no longer available to TLS and this batch must never be retried.
 // local
 // !caps: !io
-func tlsFlush(c TLSConnection, acc []string) bool {
+func tlsFlush(c TLSConnection, acc []string, deadline int64) bool {
 	return ((acc == nil) ||
 		alTruthy(func() any {
-			pending := bytesConcat(reverse(acc))
-			return alEqual(acrTcpWriteOpt(tlsconnectionFd(c), pending, 10000), alLen(pending))
+			left := tlsMsLeft(deadline)
+			return alAnd(
+				(!(left == 0)),
+				func() any {
+					return func() any {
+						pending := bytesConcat(reverse(acc))
+						return alEqual(acrTcpWriteOpt(
+							tlsconnectionFd(c),
+							pending,
+							func() any { if (left < 0) { return 10000 }; return left }(),
+						), alLen(pending))
+					}()
+				},
+			)
 		}()))
 }
 
@@ -2718,14 +2731,14 @@ func tlsSealBatch(c TLSConnection, data string, off int64, acc []string, n int64
 // these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
 // local
 // !caps: !io
-func tlsWriteLoop(c TLSConnection, data string, off int64) *TLSConnection {
+func tlsWriteLoop(c TLSConnection, data string, off int64, deadline int64) *TLSConnection {
 	b := tlsSealBatch(c, data, off, nil, 0)
-	if ((b == nil) || (!(alTruthy(tlsFlush(c, alAt(b, 2)))))) {
+	if ((b == nil) || (!(alTruthy(tlsFlush(c, alAt(b, 2), deadline))))) {
 		return tlsAbort(tlsconnectionFd(c))
 	} else if (alAt(b, 1) >= alLen(data)) {
 		return alNarrow[*TLSConnection](alAt(b, 0))
 	} else {
-		return tlsWriteLoop(alAt(b, 0), data, alAt(b, 1))
+		return tlsWriteLoop(alAt(b, 0), data, alAt(b, 1), deadline)
 	}
 }
 
@@ -2738,7 +2751,22 @@ func acrTlsWrite(conn TLSConnection, data string) *TLSConnection {
 	if (c == nil) {
 		return nil
 	} else {
-		return tlsWriteLoop(c, data, 0)
+		return tlsWriteLoop(c, data, 0, -1)
+	}
+}
+
+// Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+// deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+// nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+// !caps: !io
+func acrTlsWriteDeadline(conn TLSConnection, data string, deadlineNs int64) *TLSConnection {
+	c := tlsClaim(conn, 1, nil)
+	if (c == nil) {
+		return nil
+	} else if ((deadlineNs <= 0) || (tlsMsLeft(deadlineNs) == 0)) {
+		return tlsAbort(tlsconnectionFd(c))
+	} else {
+		return tlsWriteLoop(c, data, 0, deadlineNs)
 	}
 }
 
@@ -2751,7 +2779,7 @@ func acrTlsKeyUpdate(conn TLSConnection, requestPeer bool) *TLSConnection {
 		return nil
 	} else {
 		ku := tlsSealKu(c, requestPeer)
-		if ((!(ku == nil)) && alTruthy(tlsFlush(c, []any{alTail(ku)}))) {
+		if ((!(ku == nil)) && alTruthy(tlsFlush(c, []any{alTail(ku)}, -1))) {
 			return alHead(ku)
 		} else {
 			return tlsAbort(tlsconnectionFd(conn))
@@ -3217,7 +3245,7 @@ func acrTlsReadDuplex[R any](conn TLSConnection, timeoutMs int64, notify func() 
 // !caps: !io
 func tlsSendClose(c TLSConnection) bool {
 	rec := tlsSealTx(c, 21, bytesU16Be(256))
-	return ((!(rec == nil)) && alTruthy(tlsFlush(c, []any{rec})))
+	return ((!(rec == nil)) && alTruthy(tlsFlush(c, []any{rec}, -1)))
 }
 
 // Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
