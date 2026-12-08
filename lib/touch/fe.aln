@@ -34,6 +34,7 @@
           mirmod-fns mirmod-entry-init mirmod-entry-update
           mirmod-entry-view mirmod-entry-migrate mirmod-entry-render-row
           FeResult FeOk FeErr fe-ok? fe-err? fe-ok-mir fe-err-code fe-err-msg
+          FeEnv fe-compile-env fe-form-fn-index fe-lower-single-def fe-init-schema-stable?
           fe-compile fe-emit-native-alien fe-schema-hash-hex)
 
   ;; ---------------------------------------------------------------------------
@@ -197,14 +198,25 @@
     (ret-ty MirType)
     (body-sexpr sx/SExpr))
 
+  ;; Checked declarations and indices shared by cold and incremental lowering.
   (struct FeEnv
     (cap-mask i64)
     (types (list MirTypeDef))
     (ctors (list bi/CtorInfo))
     (accessors (list bi/AccessorInfo))
     (preds (list bi/PredInfo))
-    (fns (list FnSig))
+    (fn-index (map str FnSig))
+    (form-index (map i64 i64))
     (current-fn str))
+
+  ;; Resolve a function name without scanning declarations on each call.
+  (def- find-env-fn ((env FeEnv) (name str)) -> (res/Option FnSig)
+    (let ((idx (feenv-fn-index env)))
+      (if (has idx name) (res/Some (get idx name)) (res/None))))
+
+  ;; Map a top-level source position to its function index, or -1 for declarations.
+  (def fe-form-fn-index ((env FeEnv) (pos i64)) -> i64
+    (get-or (feenv-form-index env) pos -1))
 
   ;; Look up a user type definition by name (case-insensitive for unescaped symbols).
   (def- find-typedef ((types (list MirTypeDef)) (name str)) -> (res/Option MirTypeDef)
@@ -465,7 +477,7 @@
   ;; ---------------------------------------------------------------------------
 
   (data Pass1Res
-    (P1Ok (env FeEnv))
+    (P1Ok (env FeEnv) (fns (list FnSig)))
     (P1Err (code i64) (msg str)))
 
   ;; Collect type names first so structs/ADTs may reference each other recursively.
@@ -720,13 +732,24 @@
                           (sx/SList (cons (sx/SSym "progn") rest)))))
               (res/Ok (make-fnsig fname fidx is-priv params (MTAny) body)))))))))
 
+  ;; Retain only headers in the call index, not the source trees of the cold compile.
+  (def- index-fns ((fns (list FnSig)) (idx (map str FnSig))) -> (map str FnSig)
+    (if (null fns)
+      idx
+      (let* ((sg (car fns))
+             (nm (fnsig-name sg))
+             (header (make-fnsig nm (fnsig-fn-idx sg) (fnsig-is-private sg)
+                                 (fnsig-params sg) (fnsig-ret-ty sg) (sx/SNil))))
+        (index-fns (cdr fns) (put idx nm header)))))
+
   ;; Run Pass 1 over all top-level forms, building types, helpers, caps, and fn signatures.
   (def- run-pass1-loop ((forms (list sx/SExpr)) (stubs (list MirTypeDef)) (cap-mask i64)
                         (types (list MirTypeDef)) (ctors (list bi/CtorInfo))
                         (accs (list bi/AccessorInfo)) (preds (list bi/PredInfo))
                         (fns (list FnSig)) (fidx i64)) -> Pass1Res
     (if (null forms)
-      (P1Ok (make-feenv cap-mask (reverse types) ctors accs preds (reverse fns) ""))
+      (P1Ok (make-feenv cap-mask (reverse types) ctors accs preds (index-fns fns (map)) (map) "")
+            (reverse fns))
       (match (car forms)
         ((sx/SList items)
          (if (null items)
@@ -1272,7 +1295,7 @@
                (ExOk (MEStructPred (car args) (bi/predinfo-type-idx pi) (bi/predinfo-ctor-id pi)))
                (ExErr (p/AM-ERR-INVALID) (cat "predicate expects 1 arg: " hd))))
             ((res/None)
-             (match (find-fn (feenv-fns env) hd)
+             (match (find-env-fn env hd)
                ((res/Some fs)
                 (if (not (= n (len (fnsig-params fs))))
                   (ExErr (p/AM-ERR-INVALID) (cat "call arity mismatch: " hd))
@@ -1457,23 +1480,25 @@
       (reverse acc)
       (param-names (cdr ps) (cons (mirparam-name (car ps)) acc))))
 
+  ;; Lower one checked header and body with the same lexical and tail rules on both paths.
+  (def- lower-fn ((sg FnSig) (env FeEnv)) -> (res/Result MirFn (pair i64 str))
+    (let* ((name (fnsig-name sg))
+           (fn-env (feenv-with-current-fn env name))
+           (locals (param-names (fnsig-params sg) nil)))
+      (match (lower-expr (fnsig-body-sexpr sg) fn-env locals t)
+        ((ExErr c m) (res/Err (cons c (cat name ": " m))))
+        ((ExOk body-me)
+         (res/Ok (make-mirfn name (fnsig-fn-idx sg) (fnsig-is-private sg)
+                             (fnsig-params sg) (fnsig-ret-ty sg) body-me))))))
+
   ;; Lower all top-level functions into MirFn list.
   (def- lower-all-fns ((sigs (list FnSig)) (env FeEnv)
                        (acc (list MirFn))) -> (res/Result (list MirFn) (pair i64 str))
     (if (null sigs)
       (res/Ok (reverse acc))
-      (let* ((sg (car sigs))
-             (fn-env (make-feenv (feenv-cap-mask env) (feenv-types env)
-                                 (feenv-ctors env) (feenv-accessors env)
-                                 (feenv-preds env) (feenv-fns env) (fnsig-name sg)))
-             (locals (param-names (fnsig-params sg) nil)))
-        (match (lower-expr (fnsig-body-sexpr sg) fn-env locals t)
-          ((ExErr c m) (res/Err (cons c (cat (fnsig-name sg) ": " m))))
-          ((ExOk body-me)
-           (let ((mf (make-mirfn (fnsig-name sg) (fnsig-fn-idx sg)
-                                 (fnsig-is-private sg) (fnsig-params sg)
-                                 (fnsig-ret-ty sg) body-me)))
-             (lower-all-fns (cdr sigs) env (cons mf acc))))))))
+      (match (lower-fn (car sigs) env)
+        ((res/Err ep) (res/Err ep))
+        ((res/Ok mf) (lower-all-fns (cdr sigs) env (cons mf acc))))))
 
   ;; Infer root State type from init's lowered body when not annotated or named State.
   (def- infer-expr-type ((e MirExpr) (types (list MirTypeDef))) -> MirType
@@ -1518,11 +1543,11 @@
 
   ;; Validate required and optional entrypoint signatures and return indices.
   (def- validate-entrypoints ((env FeEnv) (fns (list MirFn))) -> FeResult
-    (let ((o-init (find-fn (feenv-fns env) "init"))
-          (o-upd (find-fn (feenv-fns env) "update"))
-          (o-view (find-fn (feenv-fns env) "view"))
-          (o-mig (find-fn (feenv-fns env) "migrate"))
-          (o-rrow (find-fn (feenv-fns env) "render-row")))
+    (let ((o-init (find-env-fn env "init"))
+          (o-upd (find-env-fn env "update"))
+          (o-view (find-env-fn env "view"))
+          (o-mig (find-env-fn env "migrate"))
+          (o-rrow (find-env-fn env "render-row")))
       (cond
         ((res/none-p o-init)
          (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: init/0"))
@@ -1564,22 +1589,84 @@
                      (FeOk (make-mirmod (feenv-cap-mask env) (feenv-types env) st-ty
                                         desc h8 fns e-init e-upd e-view e-mig e-rrow)))))))))))))
 
-  ;; Parse, validate, and lower Touch Pure Profile source string into MIR-Mob.
-  (def fe-compile ((src str)) -> FeResult
+  ;; Identify both accepted declaration heads in the expanded reader output.
+  (def- def-head ((form sx/SExpr)) -> str
+    (match form
+      ((sx/SList items)
+       (if (null items) ""
+         (match (car items)
+           ((sx/SSym hd) (if (or (equal hd "def") (equal hd "def-")) hd ""))
+           (_ ""))))
+      (_ "")))
+
+  ;; Associate reader positions with the same dense indices allocated by pass 1.
+  (def- index-forms ((forms (list sx/SExpr)) (pos i64) (fn-idx i64) (idx (map i64 i64))) -> (map i64 i64)
+    (cond
+      ((null forms) idx)
+      ((equal (def-head (car forms)) "") (index-forms (cdr forms) (+ pos 1) fn-idx idx))
+      (t (index-forms (cdr forms) (+ pos 1) (+ fn-idx 1) (put idx pos fn-idx)))))
+
+  ;; Parse, validate and lower source, retaining the declarations for incremental edits.
+  (def fe-compile-env ((src str)) -> (res/Result (pair FeEnv MirMod) (pair i64 str))
     (match (sx/parse-source-forms src)
-      ((res/Err e) (FeErr (p/AM-ERR-INVALID) (cat "parse error: " e)))
+      ((res/Err e) (res/Err (cons (p/AM-ERR-INVALID) (cat "parse error: " e))))
       ((res/Ok raw-forms)
        (let ((forms (sx/expand-list raw-forms nil)))
          (match (collect-type-stubs forms 0 nil)
-           ((res/Err e) (FeErr (p/AM-ERR-INVALID) e))
+           ((res/Err e) (res/Err (cons (p/AM-ERR-INVALID) e)))
            ((res/Ok stubs)
             (match (run-pass1-loop forms stubs 0 nil (bi/builtin-ctors)
                                    (bi/builtin-accessors) nil nil 0)
-              ((P1Err c m) (FeErr c m))
-              ((P1Ok env)
-               (match (lower-all-fns (feenv-fns env) env nil)
-                 ((res/Err ep) (FeErr (car ep) (cdr ep)))
-                 ((res/Ok fns) (validate-entrypoints env fns)))))))))))
+              ((P1Err c m) (res/Err (cons c m)))
+              ((P1Ok env sigs)
+               (match (lower-all-fns sigs env nil)
+                 ((res/Err ep) (res/Err ep))
+                 ((res/Ok fns)
+                  (match (validate-entrypoints env fns)
+                    ((FeErr c m) (res/Err (cons c m)))
+                    ((FeOk mir) (res/Ok (cons (feenv-with-form-index env (index-forms forms 0 0 (map))) mir))))))))))))))
+
+  ;; Parse, validate, and lower Touch Pure Profile source string into MIR-Mob.
+  (def fe-compile ((src str)) -> FeResult
+    (match (fe-compile-env src)
+      ((res/Err ep) (FeErr (car ep) (cdr ep)))
+      ((res/Ok em) (FeOk (cdr em)))))
+
+  ;; Lower only edits whose declarations still match the cached function slot.
+  (def- lower-matching-def ((items (list sx/SExpr)) (hd str) (env FeEnv) (idx i64)) -> (res/Result MirFn str)
+    (match (parse-def-form items (equal hd "def-") idx (feenv-types env))
+      ((res/Err m) (res/Err m))
+      ((res/Ok sg)
+       (match (find-env-fn env (fnsig-name sg))
+         ((res/None) (res/Err "function name changed"))
+         ((res/Some old)
+          (if (and (= (fnsig-fn-idx old) idx)
+                   (equal (fnsig-is-private old) (fnsig-is-private sg))
+                   (equal (fnsig-params old) (fnsig-params sg))
+                   (equal (fnsig-ret-ty old) (fnsig-ret-ty sg)))
+            (match (lower-fn sg env)
+              ((res/Ok fn) (res/Ok fn))
+              ((res/Err ep) (res/Err (cdr ep))))
+            (res/Err "function signature changed")))))))
+
+  ;; Parse and expand one raw definition; an error asks the caller to use cold diagnostics.
+  (def fe-lower-single-def ((raw str) (env FeEnv) (idx i64)) -> (res/Result MirFn str)
+    (match (sx/parse-source-forms raw)
+      ((res/Err m) (res/Err m))
+      ((res/Ok forms)
+       (if (not (= (len forms) 1))
+         (res/Err "expected one definition")
+         (let* ((form (sx/expand-sexpr (car forms)))
+                (hd (def-head form)))
+           (match form
+             ((sx/SList items)
+              (if (equal hd "") (res/Err "expected def or def-") (lower-matching-def items hd env idx)))
+             (_ (res/Err "expected a definition"))))))))
+
+  ;; An unannotated init can change the inferred State schema without a header edit.
+  (def fe-init-schema-stable? ((m MirMod) (fn MirFn)) -> bool
+    (or (not (= (mirfn-fn-idx fn) (mirmod-entry-init m)))
+        (equal (resolve-state-type (mirmod-types m) fn) (mirmod-state-type m))))
 
   ;; ---------------------------------------------------------------------------
   ;; Normalized checked Alien emitter (fe-emit-native-alien)
