@@ -876,15 +876,16 @@ export function xaeSmvDomains(raws: unknown, tps: unknown, targs: unknown): unkn
 
 /**
  * Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
- * (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
- * unknown (0) type is an open domain (nil).
+ * (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+ * a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
  */
 export function xaeSmvResolve(rt: unknown, tbl: unknown, fntps: unknown): unknown {
   if ((rt === null)) {
     return null;
   } else if (symbolp(rt)) {
     const s = stringDowncase(al_str(rt));
-    if (((tbl.get(" tp") ?? null).has(s) || fntps.has(s))) {
+    if ((((tbl.get(" tp") ?? null).has(s) && (!(al_equal((tbl.get(("n:" + s)) ?? null), 0n)))) ||
+      fntps.has(s))) {
       return null;
     } else {
       const d = (tbl.get(("d:" + s)) ?? null);

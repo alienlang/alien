@@ -256,7 +256,7 @@ pub fn xa_gtyp_nom_at_type(t0: Val, idx: Val, tm: Val, st0: Val, dyn1: Val) -> V
     let nt = if ((!tm.is_none()) &&
             al_truthy(&(nth(3, tm))) &&
             al_truthy(&(xa_gtyp_nom_negclaim_p(t0, head(dyn1))))) {
-        xa_gtyp_adt_held_slots(nth(2, tm), idx, st0, None)
+        xa_gtyp_adt_held_slots(nth(2, tm), idx, xa_gtyp_tm_own_tmap(tm), st0, None)
     } else {
         None
     };
@@ -270,14 +270,15 @@ pub fn xa_gtyp_nom_at_type(t0: Val, idx: Val, tm: Val, st0: Val, dyn1: Val) -> V
     )
 }
 
-/// Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-pub fn xa_gtyp_adt_held_slots(vars: Val, idx: Val, st0: Val, acc: Val) -> Val {
+/// Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+/// parameters read through `tmap`.
+pub fn xa_gtyp_adt_held_slots(vars: Val, idx: Val, tmap: Val, st0: Val, acc: Val) -> Val {
     if vars.is_none() {
         reverse(acc)
     } else if (pairp(head(vars)).is_none() || (xa_list_len(tail(head(vars))) < idx)) {
-        xa_gtyp_adt_held_slots(tail(vars), idx, st0, acc)
+        xa_gtyp_adt_held_slots(tail(vars), idx, tmap, st0, acc)
     } else {
-        xa_gtyp_adt_held_slots(tail(vars), idx, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), None, st0, None), acc))
+        xa_gtyp_adt_held_slots(tail(vars), idx, tmap, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), tmap, st0, None), acc))
     }
 }
 

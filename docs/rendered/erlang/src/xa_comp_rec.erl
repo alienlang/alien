@@ -235,7 +235,7 @@ xa_rec_tparam_p(Low, Tpctx) ->
                 _ ->
                     case al_truthy(al_nth(3, Tpctx)) of
                         true ->
-                            xa_all_tparams_has_p(Low, al_nth(0, Tpctx), al_nth(1, Tpctx));
+                            xa_all_tparams_type_p(Low, al_nth(0, Tpctx), al_nth(1, Tpctx));
                         false -> nil
                     end
             end;

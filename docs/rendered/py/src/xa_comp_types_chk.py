@@ -1411,7 +1411,7 @@ def xa_gtyp_build_mono(ks, gidx, tpidx, efidx, alltp, st0, acc):
         elif ((rawret is None) and al_truthy(xa_gtyp_all_nil_p(rawps))):
             return xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, map_put(acc, fn, [xa_list_len(rawps), rawps, None, None, None, True]))
         elif ((not (alltp is None)) and
-            (not (head(xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, None, 0)) is None))):
+            (not (head(xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, None, 0, st0)) is None))):
             return xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc)
         else:
             iptypes = xa_gtyp_raw_list(rawps, None, st0, None)

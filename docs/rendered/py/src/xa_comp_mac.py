@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2420,6 +2420,22 @@ def xa_all_tparams_has_p(low, stbl, isstypes):
         else:
             return al_bool((not (xa_sb_has_p(low, tail(hit)) is None)))
 
+# Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+# mention of it in a type position is that declared type.
+def xa_tparam_shadowed_p(low, stbl, isstypes):
+    td = xa_lookup_tdecl_info(low, stbl, isstypes)
+    return (al_bool((not (td is None))) and al_equal(nth(1, td), 0))
+
+# `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+# outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+# `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+def xa_all_tparams_type_p(low, stbl, isstypes):
+    return (
+        al_bool((xa_tparam_shadowed_p(low, stbl, isstypes) is None))
+        if al_truthy(xa_all_tparams_has_p(low, stbl, isstypes))
+        else None
+    )
+
 # Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 def xa_push_targs_tag(xs, tag, stk):
     if (xs is None):
@@ -2506,7 +2522,7 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
                     return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             elif ((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))):
                 return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-            elif (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes))):
+            elif (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_type_p(s, stbl, isstypes))):
                 return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             else:
                 td = xa_lookup_tdecl_info(s, stbl, isstypes)
@@ -2669,7 +2685,7 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 else:
                     return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif (((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))) or
-                (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))):
+                (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_type_p(s, stbl, isstypes)))):
                 return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             else:
                 td = xa_lookup_tdecl_info(s, stbl, isstypes)
@@ -2934,6 +2950,20 @@ def xa_norm_or_type_in(ms, stbl, isstypes, tpset, allow_alltp):
     _d = xa_sym_chk_union_dups(ms)
     return xa_norm_or_members(ms, stbl, isstypes, tpset, allow_alltp, cons(None, None))
 
+# Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+# same-named newtype must not capture inside that header's scope.
+def xa_norm_own_tparam_p(typ, tpset):
+    return (
+        symbolp(typ) and
+        (
+            al_bool((not (typ is None))) and
+            (
+                al_bool((not (tpset is None))) and
+                al_bool((not (xa_sb_has_p(string_downcase(str(typ)), tpset) is None)))
+            )
+        )
+    )
+
 # Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
     resolved = (
@@ -2949,7 +2979,7 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
         return xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
     elif (al_truthy(xa_nt_ntu_p(typ)) or al_truthy(xa_nt_ntb_p(typ))):
         return xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-    elif (not (xa_nt_code_of_raw(typ, stbl) is None)):
+    elif ((not (xa_nt_code_of_raw(typ, stbl) is None)) and (xa_norm_own_tparam_p(typ, tpset) is None)):
         return xa_nt_norm_code(typ, stbl)
     elif al_truthy(xa_bor_type_p(typ)):
         return xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -2975,7 +3005,7 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
     elif symbolp(typ):
         s = string_downcase(str(typ))
         if (((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))) or
-            (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))):
+            (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_type_p(s, stbl, isstypes)))):
             return 0
         elif (al_truthy(xa_num_prim_name_p(s)) and
             ((not (xa_lookup_tdecl_info(s, stbl, isstypes) is None)) or al_truthy(xa_tdecl_any_p(s, stbl)))):

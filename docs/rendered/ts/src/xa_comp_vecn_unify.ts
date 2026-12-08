@@ -242,7 +242,7 @@ export function xaVluTmapNamesLoop(ks: unknown, tmap: unknown, acc: unknown): un
   } else {
     const nm = head(ks);
     const v = (tmap.get(nm) ?? null);
-    return xaVluTmapNamesLoop(tail(ks), tmap, (al_truthy(xaVecnLenVarP(v)) ? xaAvlPut(xaGtypUvKey(nth(1n, v)), nm, acc) : acc));
+    return xaVluTmapNamesLoop(tail(ks), tmap, (al_truthy(xaVecnLenVarP(v)) ? xaAvlPut(xaGtypUvKey(nth(1n, v)), xaGtypLrPlain(nm), acc) : acc));
   }
 }
 

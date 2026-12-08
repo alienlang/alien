@@ -1122,13 +1122,15 @@ export function xaGtypEffTpChkCall(hn: unknown, tps: unknown, tmap: unknown, sta
 
 /**
  * Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
- * as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+ * as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+ * or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
  * `dyn`, its work clock advanced in a sandbox.
  */
-export function xaGtypEffTpRecheckIf(hn: unknown, frec: unknown, ghit: unknown, bound: unknown, neg: unknown, state: unknown, dyn: unknown): unknown {
-  if ((bound === null)) {
+export function xaGtypEffTpRecheckIf(hn: unknown, frec: unknown, ghit: unknown, bound0: unknown, neg: unknown, state: unknown, dyn: unknown): unknown {
+  if ((bound0 === null)) {
     return dyn;
   } else {
+    const bound = xaGtypLrPlainList(bound0, null);
     const prev = xaSbGetVal(((al_truthy(neg) ? " ?effntp-active:" : " ?efftp-active:") + hn), al_vec_ref(state, 3n));
     if (al_truthy(xaGtypStrListInAvlP(bound, prev))) {
       return dyn;

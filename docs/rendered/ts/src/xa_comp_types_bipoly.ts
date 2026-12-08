@@ -994,7 +994,7 @@ export function xaGtypFreshUvsCont(val: unknown, tmap: unknown, uvmap: unknown, 
 /** Refreshes skolem `"tp"` parameters and `"uv"` variables in an inferred generic/function/nullable/values/union type at each call site. */
 export function xaGtypFreshUvsEval(tp: unknown, tmap: unknown, uvmap: unknown, kstk: unknown, gid: unknown): unknown {
   if ((pairp(tp) && al_equal(head(tp), "tp") && (!(tmap === null)))) {
-    const th = (stringp(nth(1n, tp)) ? xaAvlGet(nth(1n, tp), tmap) : null);
+    const th = (stringp(nth(1n, tp)) ? xaGtypLrGet(nth(1n, tp), tmap) : null);
     return xaGtypFreshUvsCont(((th === null) ? tp : tail(th)), tmap, uvmap, kstk, gid);
   } else if ((pairp(tp) && al_equal(head(tp), "uv"))) {
     const uk = al_str(nth(1n, tp));
@@ -3046,7 +3046,7 @@ export function xaGtypFnRefType(nm: unknown, state: unknown, dyn: unknown): unkn
     const fneff = xaSbGetVal((" ?gfneff:" + nm), st0);
     const fr0 = xaGtypFreshFromList(fntps, null, tail(dyn));
     const alltp = xaSbGetVal(" ?all_tparams", st0);
-    const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0));
+    const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0), st0);
     const tmap1 = head(fr);
     const gid1 = tail(fr);
     const subst1 = xaVluNoteTmapNames(tmap1, head(xaGtypEffTpNoteRef(nm, xaGtypTmapNames(tmap1), tmap1, state, dyn)));

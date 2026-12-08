@@ -636,7 +636,7 @@ func xaVlinRoleItems(names any, rem any) any {
 
 // Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 func xaVlinRawName(nm any, rawt any, tmap any, st0 any) any {
-	hit := xaAvlGet(nm, tmap)
+	hit := xaGtypLrGet(nm, tmap)
 	if alTruthy(hit) {
 		return alTail(hit)
 	} else if alTruthy(xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0))) {

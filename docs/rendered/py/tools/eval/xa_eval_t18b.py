@@ -2407,7 +2407,7 @@ def xae_t18b_audit_impl_defs(dfs, effset, smap) -> bool:
             pairp(tail(tail(tail(d))))):
             dargs = tail(d)
             params = head(tail(dargs))
-            tpset = al_map_get_or(smap, sym("__all_tparams"), {})
+            tpset = xae_implicit_tpset(smap)
             after = tail(tail(dargs))
             has_ret = xae_return_arrow_p(after)
             rpair = (

@@ -530,7 +530,7 @@ export function xaVlinRoleItems(names: unknown, rem: unknown): unknown {
 
 /** Converts a canonical surface name to the enclosing unifier's rigid or flexible identity. */
 export function xaVlinRawName(nm: unknown, rawt: unknown, tmap: unknown, st0: unknown): unknown {
-  const hit = xaAvlGet(nm, tmap);
+  const hit = xaGtypLrGet(nm, tmap);
   if (al_truthy(hit)) {
     return tail(hit);
   } else if (al_truthy(xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0)))) {

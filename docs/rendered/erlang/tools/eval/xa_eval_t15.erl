@@ -378,7 +378,7 @@ xae_t15_validate_record(Texpr, Smap, Tpset, Effset, Intarg, Isb, Depth) ->
             Rec = xae_t15_parse_record(Texpr),
             Fields = al_at(Rec, 1),
             Rvar = al_at(Rec, 2),
-            case ((not (Rvar =:= nil orelse Rvar =:= [])) andalso (not maps:is_key(Rvar, Tpset))) of
+            case ((not (Rvar =:= nil orelse Rvar =:= [])) andalso (not al_truthy(xae_lr_tp_p(Tpset, Rvar)))) of
                 true -> xae_raise(("Type error: row variable " ++ Rvar ++ " is not declared in the header"));
                 false -> xae_t15_validate_rec_fields(Fields, Smap, Tpset, Effset, Depth)
             end

@@ -524,7 +524,7 @@ xa_vlin_role_items(Names, Rem) ->
 
 %% Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 xa_vlin_raw_name(Nm, Rawt, Tmap, St0) ->
-    Hit = xa_avl_get(Nm, Tmap),
+    Hit = xa_gtyp_lr_get(Nm, Tmap),
     case al_truthy(Hit) of
         true -> al_cdr(Hit);
         false -> case al_truthy(xa_sb_has_p(Nm, xa_sb_get_val(" ?all_tparams", St0))) of

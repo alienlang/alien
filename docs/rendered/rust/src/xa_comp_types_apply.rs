@@ -459,10 +459,19 @@ pub fn xa_gtyp_tmap_names(tmap: Val) -> Val {
     }
 }
 
-/// The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-/// own explicit `(def (name tp ...) ...)` parameters.
-pub fn xa_gtyp_fn_tparam_set(fn_: Val, st0: Val) -> Val {
-    xa_str_list_to_avl(xa_sb_get_val(concat(" ?gfntp:", fn_), st0), xa_sb_get_val(" ?all_tparams", st0))
+/// Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+/// explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+/// shadows (or that it uses as a length or row variable).
+pub fn xa_gtyp_fn_tparam_tmap(fn_: Val, rawps: Val, rawret: Val, st0: Val) -> Val {
+    let sig = vec![rawps, rawret];
+    let fr = xa_gtyp_fresh_tmap_loop(
+        sig,
+        xa_str_list_to_avl(xa_sb_get_val(concat(" ?gfntp:", fn_), st0), None),
+        None,
+        0,
+        None
+    );
+    head(xa_gtyp_fresh_tmap_loop(sig, xa_sb_get_val(" ?all_tparams", st0), head(fr), tail(fr), st0))
 }
 
 /// Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
@@ -600,8 +609,7 @@ pub fn xa_gtyp_flag_cands_idx(names: Val, funs: Val, st0: Val, gidx: Val, grtbl:
         if (ghit.is_none() || raw.is_none() || (nth(3, funs.get(fn_))).is_none()) {
             xa_gtyp_flag_cands_idx(tail(names), funs, st0, gidx, grtbl, decl, acc)
         } else {
-            let alltp = xa_gtyp_fn_tparam_set(fn_, st0);
-            let qs = xa_gtyp_tmap_names(head(xa_gtyp_fresh_tmap_loop(vec![raw], alltp, None, 0)));
+            let qs = xa_gtyp_tmap_names(xa_gtyp_fn_tparam_tmap(fn_, (if al_truthy(&(decl)) { None } else { raw }), (if al_truthy(&(decl)) { raw } else { None }), st0));
             let c = if qs.is_none() {
                 None
             } else {
@@ -764,7 +772,7 @@ pub fn xa_gtyp_gen_union_fits_p(ms: Val, spec: Val, dyn_: Val) -> Val {
             let alltp = spec[6];
             let st0 = spec[11];
             let fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn_));
-            let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0));
+            let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0), st0);
             let tmap1 = head(fr);
             let dyn1 = cons(head(dyn_), tail(fr));
             let iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None);
@@ -811,7 +819,7 @@ pub fn xa_gtyp_gen_union_eval(ms: Val, spec: Val, state: Val, dyn_: Val, acc: Va
         let dm = xa_gtyp_deref(head(ms), head(dyn_));
         let av = vec![dm];
         let fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn_));
-        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0));
+        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0), st0);
         let tmap1 = head(fr);
         let dyn1 = cons(head(dyn_), tail(fr));
         let iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None);
@@ -1168,7 +1176,7 @@ fn xa_gtyp_apcv_gen(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val
         let fneff = xa_sb_get_val(concat(" ?gfneff:", hn), st0);
         let fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn_));
         let alltp = xa_sb_get_val(" ?all_tparams", st0);
-        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0));
+        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0), st0);
         let tmap1 = head(fr);
         let dyn1 = cons(head(dyn_), tail(fr));
         let iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None);

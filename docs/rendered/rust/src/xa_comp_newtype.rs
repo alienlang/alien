@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1176,9 +1176,26 @@ pub fn xa_nt_cast_type(args: Val) -> Val {
     }
 }
 
-/// Nominal (or base) code a cast evaluates to, normalized through stypes `st`.
-pub fn xa_nt_cast_code(args: Val, st: Val) -> Val {
-    xa_norm_type_in(xa_nt_cast_type(args), st, true, None, true)
+/// Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+/// helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+pub fn xa_nt_cast_code(args: Val, st: Val, fn_: Val) -> Val {
+    let tps = xa_nt_fn_plain_tps(fn_, st);
+    xa_norm_type_in(
+        xa_nt_cast_type(args),
+        st,
+        true,
+        (if tps.is_none() { None } else { xa_str_list_to_avl(tps, None) }),
+        true
+    )
+}
+
+/// Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil.
+pub fn xa_nt_fn_plain_tps(fn_: Val, st: Val) -> Val {
+    if (st.is_none() || stringp(fn_).is_none()) {
+        None
+    } else {
+        xa_nt_plain_tps(xa_sb_get_val(concat(" ?gfntp:", fn_), st), None)
+    }
 }
 
 /// Canonical disjointness class of a mono code: `"*"` overlaps every class.
@@ -1763,9 +1780,17 @@ pub fn xa_nt_strip_struct_pfx(s: Val, acc: Val) -> Val {
     }
 }
 
-/// Generic term of a cast's quoted raw type.
+/// Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+/// parameters read as their rigid skolems even where a declared nullary type shares one's name.
 pub fn xa_nt_gcast_term(args: Val, state: Val) -> Val {
-    xa_gtyp_raw_eval(xa_nt_cast_type(args), None, state[3], None)
+    let st0 = state[3];
+    let tps = xa_nt_fn_plain_tps(state[0], st0);
+    xa_gtyp_raw_eval(
+        xa_nt_cast_type(args),
+        (if tps.is_none() { None } else { xa_gtyp_skolem_tmap(tps, None) }),
+        st0,
+        None
+    )
 }
 
 /// True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`.

@@ -2775,7 +2775,7 @@ function xaeT18bAuditImplDefs(dfs: unknown, effset: unknown, smap: unknown): boo
       pairp(tail(tail(tail(d)))))) {
       const dargs = tail(d);
       const params = head(tail(dargs));
-      const tpset = al_map_get_or(smap, sym("__all_tparams"), new Map());
+      const tpset = xaeImplicitTpset(smap);
       const after = tail(tail(dargs));
       const hasRet = xaeReturnArrowP(after);
       const rpair = (al_truthy(hasRet) ? xaeSplitRetRefinement(head(tail(after)), smap, tpset) : cons(null, null));
