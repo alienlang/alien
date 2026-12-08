@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1000,4 +1000,254 @@ def xa_be_a64_p9_peep_selftest():
         raise RuntimeError("a64 P9 NHR selftest failed")
     else:
         return True
+
+# local
+def xa_be_a64_hc_imm_weight(op, idx, c) -> int:
+    if ((not numberp(c)) or f64p(c)):
+        return 0
+    elif ((al_equal(op, "l.mul") or al_equal(op, "l.umulh") or al_equal(op, "l.mulh")) and
+        al_num_eq(idx, 1)):
+        if ((c < 0) or (c > 65535)):
+            return 8
+        elif (c > 1):
+            return 3
+        else:
+            return 0
+    elif ((al_equal(op, "l.udiv") or al_equal(op, "l.sdiv")) and al_num_eq(idx, 0)):
+        if ((c < 0) or (c > 65535)):
+            return 6
+        else:
+            return 0
+    elif (al_equal(op, "l.add") or
+        al_equal(op, "l.sub") or
+        al_equal(op, "l.lt") or
+        al_equal(op, "l.le") or
+        al_equal(op, "l.gt") or
+        al_equal(op, "l.ge") or
+        al_equal(op, "l.eq") or
+        al_equal(op, "l.ne")):
+        if ((c >= 0) and (c <= 4095)):
+            return 0
+        elif ((c < 0) or (c > 65535)):
+            return 6
+        else:
+            return 2
+    else:
+        return 0
+
+# local
+def xa_be_a64_hc_add_cnt(c, w: int, cnt_m, ks):
+    if (w <= 0):
+        return cons(cnt_m, ks)
+    else:
+        prev = (cnt_m.get(c) if (c in cnt_m) else 0)
+        nks = (cons(c, ks) if al_num_eq(prev, 0) else ks)
+        return cons(map_put(cnt_m, c, al_wrap((prev + w))), nks)
+
+# local
+def xa_be_a64_hc_count_insts(insts: list[Any], i: int, n: int, valtbl, cnt_m, ks):
+    if (i >= n):
+        return cons(cnt_m, ks)
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        i64_ok = (
+            pairp(dsts) and
+            (
+                al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") or
+                (
+                    al_equal(str(xa_air_v_dst_type(head(dsts))), "b1") and
+                    (pairp(args) and al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64"))
+                )
+            )
+        )
+        if ((not al_truthy(i64_ok)) or
+            (not pairp(args)) or
+            (not pairp(tail(args))) or
+            (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0]))):
+            return xa_be_a64_hc_count_insts(insts, al_wrap((i + 1)), n, valtbl, cnt_m, ks)
+        else:
+            a0 = nth(0, args)
+            a1 = nth(1, args)
+            r0 = (
+                xa_be_a64_hc_add_cnt(xa_air_v_op_arg1(a0), xa_be_a64_hc_imm_weight(op, 0, xa_air_v_op_arg1(a0)), cnt_m, ks)
+                if al_eq(xa_air_v_op_tag(a0), sym("imm-i"))
+                else cons(cnt_m, ks)
+            )
+            r1 = (
+                xa_be_a64_hc_add_cnt(xa_air_v_op_arg1(a1), xa_be_a64_hc_imm_weight(op, 1, xa_air_v_op_arg1(a1)), head(r0), tail(r0))
+                if al_eq(xa_air_v_op_tag(a1), sym("imm-i"))
+                else r0
+            )
+            return xa_be_a64_hc_count_insts(insts, al_wrap((i + 1)), n, valtbl, head(r1), tail(r1))
+
+# local
+def xa_be_a64_hc_count_blks(bids, bm, valtbl, cnt_m, ks):
+    if (bids is None):
+        return cons(cnt_m, ks)
+    else:
+        iv = bm.get(head(bids))
+        r = xa_be_a64_hc_count_insts(iv, 0, al_len(iv), valtbl, cnt_m, ks)
+        return xa_be_a64_hc_count_blks(tail(bids), bm, valtbl, head(r), tail(r))
+
+# local
+def xa_be_a64_hc_pick_best(ks, cnt_m, taken, best_k, best_w: int):
+    if (ks is None):
+        return best_k
+    else:
+        k = head(ks)
+        w = cnt_m.get(k)
+        if ((not (k in taken)) and (w > best_w)):
+            return xa_be_a64_hc_pick_best(tail(ks), cnt_m, taken, k, w)
+        else:
+            return xa_be_a64_hc_pick_best(tail(ks), cnt_m, taken, best_k, best_w)
+
+# local
+def xa_be_a64_hc_pick_n(ks, cnt_m, valtbl, rem: int, id: int, km, ins_acc):
+    if (rem <= 0):
+        return [km, reverse(ins_acc), id]
+    else:
+        bk = xa_be_a64_hc_pick_best(ks, cnt_m, km, None, 3)
+        if (bk is None):
+            return [km, reverse(ins_acc), id]
+        else:
+            fr = xa_air_opt_fresh_var("_a64k_", id, valtbl)
+            vn = head(fr)
+            mi = xa_air_mk_inst([[vn, "i64"]], "l.add", [[sym("imm-i"), bk], [sym("imm-i"), 0]], None, None, None)
+            return xa_be_a64_hc_pick_n(ks, cnt_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), cons(mi, ins_acc))
+
+# local
+def xa_be_a64_hc_rw_insts(insts: list[Any], i: int, n: int, valtbl, km, acc, chg):
+    if (i >= n):
+        if al_truthy(chg):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        i64_ok = (
+            pairp(dsts) and
+            (
+                al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") or
+                (
+                    al_equal(str(xa_air_v_dst_type(head(dsts))), "b1") and
+                    (pairp(args) and al_equal(str(xa_air_v_op_type(nth(0, args), valtbl)), "i64"))
+                )
+            )
+        )
+        if ((not al_truthy(i64_ok)) or
+            (not pairp(args)) or
+            (not pairp(tail(args))) or
+            (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0]))):
+            return xa_be_a64_hc_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, cons(ins, acc), chg)
+        else:
+            a0 = nth(0, args)
+            a1 = nth(1, args)
+            h0 = (
+                al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
+                (
+                    al_bool((xa_be_a64_hc_imm_weight(op, 0, xa_air_v_op_arg1(a0)) > 0)) and
+                    al_bool((xa_air_v_op_arg1(a0) in km))
+                )
+            )
+            h1 = (
+                al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
+                (
+                    al_bool((xa_be_a64_hc_imm_weight(op, 1, xa_air_v_op_arg1(a1)) > 0)) and
+                    al_bool((xa_air_v_op_arg1(a1) in km))
+                )
+            )
+            if (al_truthy(h0) or al_truthy(h1)):
+                na0 = ([sym("var"), km.get(xa_air_v_op_arg1(a0))] if al_truthy(h0) else a0)
+                na1 = ([sym("var"), km.get(xa_air_v_op_arg1(a1))] if al_truthy(h1) else a1)
+                nins = xa_air_mk_inst(
+                    dsts,
+                    xa_air_inst_op(ins),
+                    cons(na0, cons(na1, tail(tail(args)))),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+                return xa_be_a64_hc_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, cons(nins, acc), True)
+            else:
+                return xa_be_a64_hc_rw_insts(insts, al_wrap((i + 1)), n, valtbl, km, cons(ins, acc), chg)
+
+# local
+def xa_be_a64_hc_rw_blks(bids, bm, valtbl, km):
+    if (bids is None):
+        return bm
+    else:
+        b = head(bids)
+        iv = bm.get(b)
+        nv = xa_be_a64_hc_rw_insts(iv, 0, al_len(iv), valtbl, km, None, None)
+        return xa_be_a64_hc_rw_blks(tail(bids), (bm if (nv is None) else map_put(bm, b, nv)), valtbl, km)
+
+# local
+def xa_be_a64_hc_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id: int, chg):
+    if (hdrs is None):
+        return [bm, entry_ins, id, chg]
+    else:
+        h = head(hdrs)
+        li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl)
+        bids = nth(1, li)
+        pre = nth(2, li)
+        if ((pre is None) or (not al_truthy(xa_air_opt_lh_loop_safe_p(bids, bm)))):
+            return xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, chg)
+        else:
+            cr = xa_be_a64_hc_count_blks(bids, bm, valtbl, {}, None)
+            pr = xa_be_a64_hc_pick_n(tail(cr), head(cr), valtbl, 6, id, {}, None)
+            km = nth(0, pr)
+            pins = nth(1, pr)
+            if (pins is None):
+                return xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nth(2, pr), chg)
+            else:
+                bm1 = xa_be_a64_hc_rw_blks(bids, bm, valtbl, km)
+                if al_eq(pre, sym("entry")):
+                    return xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nth(2, pr), True)
+                else:
+                    pv = bm1.get(pre)
+                    npv = xa_air_opt_licm_vec_append(pv, 0, al_len(pv), pins, None)
+                    return xa_be_a64_hc_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nth(2, pr), True)
+
+# Hoist up to 6 multi-instruction / >12-bit immediates out of call-free natural loops on AArch64.
+def xa_be_a64_hoist_loop_consts(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    blkidx = xa_air_fn_blkidx(fn)
+    if ((nb <= 1) or
+        (blkidx is None) or
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "isr")) or
+        (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))) or
+        al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
+        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks))):
+        return fn
+    else:
+        valtbl = xa_air_fn_valtbl(fn)
+        pri = xa_air_opt_blks_pri(blocks, blkidx)
+        preds_m = nth(0, pri)
+        rpo = nth(1, pri)
+        idom = nth(2, pri)
+        hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, {})
+        if al_num_eq(al_len(hm), 0):
+            return fn
+        else:
+            rn = xa_air_opt_build_rpo_num(rpo, 0, {})
+            bm0 = xa_air_opt_licm_bm_init(blocks, 0, nb, {})
+            hdrs = xa_air_opt_licm_headers(rpo, hm, None)
+            res = xa_be_a64_hc_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm0, None, 0, None)
+            if (not al_truthy(nth(3, res))):
+                return fn
+            else:
+                blks = xa_air_opt_licm_blks_from_bm(blocks, 0, nb, nth(0, res), None)
+                blks2 = (
+                    blks
+                    if (nth(1, res) is None)
+                    else xa_air_opt_licm_entry_pre(blks, nth(1, res), blkidx, valtbl)
+                )
+                return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(blks2))
 

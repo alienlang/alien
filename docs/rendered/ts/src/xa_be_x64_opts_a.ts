@@ -374,6 +374,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     }
     case 65n:
     case 66n:
+    case 238n:
     {
       return (live | (5n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
@@ -844,6 +845,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       }
       case 65n:
       case 66n:
+      case 238n:
       {
         return xaBeX64LvBodyUd(rem, (u | (5n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
       }
@@ -4983,6 +4985,7 @@ function xaBeX64FcsWriteCsMask(ins: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 71n:
     case 75n:
     case 79n:
@@ -5584,6 +5587,7 @@ function xaBeX64FcsSubstIns(ins: unknown, dupM: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 138n:
     case 207n:
@@ -5960,6 +5964,7 @@ function xaBeX64CrfRw11(ins: unknown, cs: unknown, saveOff: unknown): unknown {
       case 64n:
       case 65n:
       case 66n:
+      case 238n:
       case 142n:
       {
         return xaBeX64CrfRd(nth(1n, ins), cs);

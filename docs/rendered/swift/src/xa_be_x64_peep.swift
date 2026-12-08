@@ -4426,7 +4426,7 @@ private func xaBeX64ExtDefMask(_ ins: Any?) -> Any? {
         return 1 << nth(2, ins)
     case 52:
         return 4
-    case 63, 64, 65, 66:
+    case 63, 64, 65, 66, 238:
         return 5
     default:
         return 65535

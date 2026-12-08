@@ -1266,54 +1266,53 @@ func xaBeX64WrapRegWidth(reg any, wty any, signedP any, st any) any {
 
 // Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 // and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-func xaBeX64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
+// Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+// 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+// (skipped when numerator is a known non-INT64_MIN immediate).
+func xaBeX64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, attrs any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	signedP := (alEqual(opstr, "l.sdiv") || alEqual(opstr, "l.srem"))
 	remP := (alEqual(opstr, "l.srem") || alEqual(opstr, "l.urem"))
+	nzP := xaBeX64AttrFlagP(attrs, "nz")
 	wty := alStr(d0Ty)
-	lzR := xaBeX64NewLbl(".Ldivz_", st)
-	ldivz := alHead(lzR)
-	st1 := func() any {
-		__th_1 := alTail(lzR)
+	u32P := alAnd(
+		(!alTruthy(signedP)),
+		func() any {
+			return alAnd(
+				(!alTruthy(remP)),
+				func() any {
+					return alAnd(alEqual(wty, "i64"), func() any { return xaBeX64AttrFlagP(attrs, "u32") })
+				},
+			)
+		},
+	)
+	st0 := func() any {
+		__th_1 := st
 		__th_2 := xaBeX64LoadOpGpr(opB, 11, locMap, vmap, fr, nil, dataMap, __th_1)
 		__th_3 := xaBeX64LoadOpGpr(opA, 0, locMap, vmap, fr, nil, dataMap, __th_2)
 		__th_4 := xaBeX64WrapRegWidth(11, wty, signedP, __th_3)
-		__th_5 := xaBeX64WrapRegWidth(0, wty, signedP, __th_4)
-		__th_6 := xaBeX64Emit([]any{28, 11, 11}, __th_5)
-		__th_7 := xaBeX64Emit([]any{5, "e", ldivz}, __th_6)
-		__th_8 := xaBeX64EmitCold([]any{0, ldivz}, __th_7)
-		return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_8)
+		return xaBeX64WrapRegWidth(0, wty, signedP, __th_4)
+	}()
+	st1 := func() any {
+		if alTruthy(nzP) {
+			return st0
+		} else {
+			lzR := xaBeX64NewLbl(".Ldivz_", st0)
+			ldivz := alHead(lzR)
+			__th_1 := alTail(lzR)
+			__th_2 := xaBeX64Emit([]any{28, 11, 11}, __th_1)
+			__th_3 := xaBeX64Emit([]any{5, "e", ldivz}, __th_2)
+			__th_4 := xaBeX64EmitCold([]any{0, ldivz}, __th_3)
+			return xaBeX64EmitTrapCallCold("rt_div_zero", fr, __th_4)
+		}
 	}()
 	if alTruthy(signedP) {
-		l1 := xaBeX64NewLbl(".Ldivok_", st1)
-		lok := alHead(l1)
-		l2 := xaBeX64NewLbl(".Ldivdn_", alTail(l1))
-		ldn := alHead(l2)
-		resR := func() any { if alTruthy(remP) { return 2 }; return 0 }()
-		st2 := func() any {
-			__th_1 := alTail(l2)
-			__th_2 := xaBeX64Emit([]any{10, 11, -1}, __th_1)
-			__th_3 := xaBeX64Emit([]any{5, "ne", lok}, __th_2)
-			__th_4 := xaBeX64Emit([]any{4, 2, -9223372036854775808}, __th_3)
-			__th_5 := xaBeX64Emit([]any{22, 0, 2}, __th_4)
-			__th_6 := xaBeX64Emit([]any{5, "ne", lok}, __th_5)
-			__th_7 := xaBeX64Emit(
-				[]any{4, resR, func() any { if alTruthy(remP) { return 0 }; return -9223372036854775808 }()},
-				__th_6,
-			)
-			__th_8 := xaBeX64Emit([]any{7, ldn}, __th_7)
-			__th_9 := xaBeX64Emit([]any{0, lok}, __th_8)
-			__th_10 := xaBeX64Emit([]any{52}, __th_9)
-			__th_11 := xaBeX64Emit([]any{66, 11}, __th_10)
-			__th_12 := xaBeX64Emit([]any{0, ldn}, __th_11)
-			return xaBeX64WrapRegWidth(resR, wty, signedP, __th_12)
-		}()
-		return xaBeX64StoreGpr(dstXloc, resR, st2)
+		return xaBeX64EmitDivremSigned(remP, wty, dstXloc, opA, st1)
 	} else {
 		resR := func() any { if alTruthy(remP) { return 2 }; return 0 }()
 		st2 := func() any {
 			__th_1 := st1
-			__th_2 := xaBeX64Emit([]any{27, 2, 2}, __th_1)
-			__th_3 := xaBeX64Emit([]any{65, 11}, __th_2)
+			__th_2 := xaBeX64Emit([]any{163, 2, 2}, __th_1)
+			__th_3 := xaBeX64Emit([]any{func() any { if alTruthy(u32P) { return 238 }; return 65 }(), 11}, __th_2)
 			return xaBeX64WrapRegWidth(resR, wty, true, __th_3)
 		}()
 		return xaBeX64StoreGpr(dstXloc, resR, st2)

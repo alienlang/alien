@@ -5617,7 +5617,7 @@ xa_air_l_lower_mod_cmod_opts(Cmod, TopFn, Opts) ->
                 false ->
                     Fns0 = al_car(al_cdr(Lr)),
                     Data = al_cdr(al_cdr(Lr)),
-                    Fns = xa_air_l_fix_effects_opts(Fns0, HasExt),
+                    Fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(Fns0, HasExt), Cmod, Tfn, CbMap),
                     Mattrs = case al_truthy(HasExt) of
                         true -> ["target-independent", "privileged"];
                         false -> ["target-independent"]

@@ -944,7 +944,8 @@
               (t154 (run-a64-w13d t153 acr-comp alien-cli qemu verbose))
               (t155 (run-a64-w13h t154 acr-comp alien-cli qemu verbose))
               (t156 (run-a64-w14a t155 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t156 acr-comp alien-cli qemu verbose)))
+              (t157 (run-a64-t68 t156 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t157 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1028,6 +1029,17 @@
         (list "--strict-types" "-O2" "--gc-size" "65536") (cons (cons "ALIEN_ACR_TC_CACHE" "0") env)
         " O2 W=4 GC64K detached"))
     (record-skip tly "t_w14a_rss_scale [aarch64]: build/alien CLI not found")))
+
+;; Run keep-alive nursery retention and the lock-free pid-alive torture on AArch64: O1 at 4 workers, every recv park
+;; detaching its TC at 1 worker, and 8 workers.
+(def- run-a64-t68 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t68_acr_keepalive_nursery_pid_alive")
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4"))
+           (c1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "-O2")
+                 (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
+      (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
+    (record-skip tly "t68_acr_keepalive_nursery_pid_alive [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

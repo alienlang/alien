@@ -3538,6 +3538,7 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):

@@ -747,6 +747,15 @@ private fun xaAcrLinksLinkApi(): Any? {
                     ),
                     listOf(
                         "let",
+                        listOf(listOf("lf", "i64", listOf("call", "rt_acr_tbl_alive_lf", "dst_local"))),
+                        listOf(
+                            "if",
+                            listOf(">=", "lf", 0L),
+                            listOf("ret", listOf("if", listOf("!=", "lf", 0L), listOf("true"), listOf(null)))
+                        )
+                    ),
+                    listOf(
+                        "let",
                         listOf(listOf("target", "i64", listOf("call", "rt_acr_tbl_lookup", "dst_local"))),
                         listOf("if", listOf("==", "target", 0L), listOf("ret", listOf(null))),
                         listOf(
