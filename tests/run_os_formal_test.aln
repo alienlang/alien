@@ -48,7 +48,7 @@
 ;; AlienNet decision-kernel Lean 4 modules audited separately by `make verify-aliennet`
 ;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).
 (def- aliennet-lean-modules () -> (list str)
-  (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert"))
+  (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"))
 
 ;; Allowed import targets inside bench/verify/os/*.lean (strict Init-only + local OS proof modules).
 (def- allowed-imports () -> (list str)
