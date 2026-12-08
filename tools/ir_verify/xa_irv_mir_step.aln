@@ -1749,11 +1749,11 @@
             (values nil (cat fn-name ": jump-table dispatch " (str disp-tlbl) " failed bounds-site match"))
             (bind (fx-blk fx-mask z-blk z-mask)
               (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b))))
-                (bind (gb gm) (xav-fx-guard-edge imap s e l2b nb1 (if (pairp pre) (car pre) nil))
+                (bind (gb gm) (xav-fx-guard-edge imap s e l2b nb1 (if (pairp pre) (nth 0 pre) nil))
                   (if (fx>= gb 0)
                     (values gb gm -1 0)
-                    (bind (ib im) (xav-impl-guard-edge imap s e l2b nb1 (if (pairp pre) (cdr pre) nil))
-                      (bind (zb zm) (xav-zero-guard-edge imap s e l2b nb1 (if (pairp pre) (car pre) nil))
+                    (bind (ib im) (xav-impl-guard-edge imap s e l2b nb1 (if (pairp pre) (nth 1 pre) nil))
+                      (bind (zb zm) (xav-zero-guard-edge imap s e l2b nb1 (if (pairp pre) (nth 0 pre) nil))
                         (if (fx>= ib 0)
                           (values ib im zb zm)
                           (values zb zm -1 0)))))))
@@ -1766,8 +1766,10 @@
                               ub-blk ub-reg ub-lim
                               (xav-amir-fallthrough-catch-ptr-p imap s e)
                               (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
-                              (xav-amir-clo-guard-info imap s e l2b nb1
-                                (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))
+                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b))))
+                                (xav-amir-clo-guard-info imap s e l2b nb1
+                                  (if (pairp pre) (nth 0 pre) nil)
+                                  (if (pairp pre) (nth 2 pre) (map))))
                               ub-copy nn-blk nn-reg)))))))))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,

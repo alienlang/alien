@@ -27,13 +27,14 @@
   (let ((word0 (fx+ (fxand mode 255) (fxshl (fxand recomp 65535) 8))))
     (cat (bytes-u32 word0) (bytes-u32 (len amdp)) (bytes-u32 (len ambc)) amdp ambc)))
 
-;; Compare two TopForm lists by exact 8-byte content hash for O(bytes) comment/whitespace NOOP fast-path.
-(def- forms-same-hashes? ((a (list ic/TopForm)) (b (list ic/TopForm))) -> bool
+;; Compare two non-empty TopForm lists by 8-byte content hash and exact source bytes for a collision-free NOOP fast-path.
+(def- forms-same-exact? ((a (list ic/TopForm)) (b (list ic/TopForm))) -> bool
   (cond
     ((and (null a) (null b)) t)
     ((or (null a) (null b)) nil)
-    ((equal (ic/topform-hash (car a)) (ic/topform-hash (car b)))
-     (forms-same-hashes? (cdr a) (cdr b)))
+    ((and (equal (ic/topform-hash (car a)) (ic/topform-hash (car b)))
+          (equal (ic/topform-raw (car a)) (ic/topform-raw (car b))))
+     (forms-same-exact? (cdr a) (cdr b)))
     (t nil)))
 
 ;; Decode little-endian u32 at byte offset 0 of a >=4-byte string.
@@ -45,7 +46,7 @@
 
 ;; Pure stateless GC-safe incremental diff compiler:
 ;; Input buffer layout: [prev_len:u32_le] + prev_src[0..prev_len) + next_src[..].
-;; When prev_len = 0, performs cold ic/inc-init; when prev_len > 0, checks O(bytes) form-hash NOOP
+;; When prev_len = 0, performs cold ic/inc-init; when prev_len > 0, checks exact non-empty form equality
 ;; first, else emits exact AMDP v1 delta + AMBC v1 + mode (0=NOOP, 1=FAST, 2=FULL, 3=SCHEMA).
 (def ambc-inc-diff ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 4) (fx> in-len (fx+ 4 (fx* 2 (max-src-bytes))))
@@ -53,13 +54,16 @@
     -1
     (let* ((raw (ffi-read-str in-ptr in-len))
            (prev-len (read-u32-le raw))
-           (next-off (fx+ 4 prev-len)))
-      (if (or (fx< prev-len 0) (fx> next-off in-len))
+           (next-off (fx+ 4 prev-len))
+           (next-len (fx- in-len next-off)))
+      (if (or (fx< prev-len 0) (fx> prev-len (max-src-bytes))
+              (fx> next-off in-len) (fx> next-len (max-src-bytes)))
         -1
         (let* ((prev-src (if (fx= prev-len 0) "" (sub raw 4 next-off)))
-               (next-src (sub raw next-off in-len)))
-          (if (and (fx> prev-len 0)
-                   (forms-same-hashes? (ic/inc-split-forms prev-src) (ic/inc-split-forms next-src)))
+               (next-src (sub raw next-off in-len))
+               (prev-forms (if (fx> prev-len 0) (ic/inc-split-forms prev-src) nil))
+               (next-forms (if (pairp prev-forms) (ic/inc-split-forms next-src) nil)))
+          (if (and (pairp prev-forms) (pairp next-forms) (forms-same-exact? prev-forms next-forms))
             (write-out-bytes (pack-inc-resp (ic/INC-MODE-NOOP) 0 "" "") out-buf out-cap 0)
             (let ((res (if (fx= prev-len 0)
                          (ic/inc-init next-src)
