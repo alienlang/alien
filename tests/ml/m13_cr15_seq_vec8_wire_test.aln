@@ -211,7 +211,7 @@
   (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
          (txt (cat (at r 1) (at r 2))))
     (cond
-      ((and (equal arch "sm_100") (not (fx= 0 (at r 0))) (s/contains txt "not defined"))
+      ((and (or (equal arch "sm_100") (equal arch "sm_120")) (not (fx= 0 (at r 0))) (s/contains txt "not defined"))
        (print (cat "[SKIP] ptxas " arch " " what ": target not supported")))
       (t (check (cat "ptxas " what " " arch ": " txt) (fx= 0 (at r 0)))
          (check (cat "ptxas warning " what " " arch ": " txt) (not (s/contains txt "arning")))
@@ -219,24 +219,60 @@
                 (fx= 1 (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))))
     t))
 
-;; Certifies the 10 core bf16/f16 PTX modules across sm_80/86/90/100 and verifies 0 bra.uni.
+;; Verifies PTX predicate-clobber, scalar-fallback and grid-wrap invariants for all 5 vec8 kernel families.
+(def- check-guards-and-fallbacks! () -> bool
+  (let ((ams (v8/pk-ew-ptx-module 'ams 'none 'bf16 65536 384))
+        (bar (v8/pk-ew-ptx-module 'bar 'silu 'bf16 65536 384))
+        (cs1 (v8/pk-sr-s1-module 'colsum 'bf16))
+        (cs2 (v8/pk-sr-s2-module 'colsum))
+        (ds1 (v8/pk-sr-s1-module 'dwdb 'bf16))
+        (ds2 (v8/pk-sr-s2-module 'dwdb))
+        (ln (lw/ln-pk-module 'bf16 1024)))
+    ;; Stage 2 OOB column guard uses %p10 (never %p8, which pk-s2-acc q=7 clobbers).
+    (check "colsum_s2 uses %p10 OOB guard" (and (s/contains cs2 "setp.ge.u32 %p10, %r5, %r100")
+                                                (s/contains cs2 "or.pred %p9, %p9, %p10")
+                                                (not (s/contains cs2 "or.pred %p9, %p9, %p8"))))
+    (check "dwdb_s2 uses %p10 OOB guard" (and (s/contains ds2 "setp.ge.u32 %p10, %r5, %r100")
+                                              (s/contains ds2 "or.pred %p9, %p9, %p10")
+                                              (not (s/contains ds2 "or.pred %p9, %p9, %p8"))))
+    ;; All 5 vec8 kernels trap on odd 1-byte pointers and route 2-byte-aligned DLPack slices via %p29 fallback.
+    (check "ams 2B guard + %p29 scalar fallback + grid wrap guard"
+           (and (s/contains ams "and.b64 %rd79, %rd1, 1;") (s/contains ams "@%p29 bra L_scalar;")
+                (s/contains ams "setp.gt.u64 %p31, %rd67, 536870911;") (s/contains ams "setp.lt.u64 %p31, %rd67, 8;")))
+    (check "bar 2B guard + %p29 scalar fallback + grid wrap guard"
+           (and (s/contains bar "and.b64 %rd79, %rd1, 1;") (s/contains bar "@%p29 bra L_scalar;")
+                (s/contains bar "setp.gt.u64 %p31, %rd67, 536870911;")))
+    (check "colsum_s1 2B guard + %p29 scalar fallback"
+           (and (s/contains cs1 "and.b64 %rd79, %rd1, 1;") (s/contains cs1 "@%p29 bra L_sr_scalar;")))
+    (check "dwdb_s1 2B guard + %p29 scalar fallback"
+           (and (s/contains ds1 "and.b64 %rd79, %rd1, 1;") (s/contains ds1 "@%p29 bra L_sr_scalar;")))
+    (check "ln_fwd 2B guard + %p29 scalar fallback"
+           (and (s/contains ln "and.b64 %rd79, %rd1, 1;") (s/contains ln "@%p29 bra L_ln_scalar;")))
+    t))
+
+;; Certifies the 14 core bf16/f16 PTX modules across sm_80/86/89/90/100/120 and verifies 0 bra.uni.
 (def- gate1-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ms (list (cons "ams_bf16" (v8/pk-ew-ptx-module 'ams 'none 'bf16 65536 384))
                   (cons "ams_f16" (v8/pk-ew-ptx-module 'ams 'none 'f16 131 37))
                   (cons "bar_silu_bf16" (v8/pk-ew-ptx-module 'bar 'silu 'bf16 65536 384))
                   (cons "bar_relu_f16" (v8/pk-ew-ptx-module 'bar 'relu 'f16 16 384))
                   (cons "colsum_s1_bf16" (v8/pk-sr-s1-module 'colsum 'bf16))
+                  (cons "colsum_s1_f16" (v8/pk-sr-s1-module 'colsum 'f16))
                   (cons "colsum_s2" (v8/pk-sr-s2-module 'colsum))
                   (cons "dwdb_s1_bf16" (v8/pk-sr-s1-module 'dwdb 'bf16))
+                  (cons "dwdb_s1_f16" (v8/pk-sr-s1-module 'dwdb 'f16))
                   (cons "dwdb_s2" (v8/pk-sr-s2-module 'dwdb))
                   (cons "ln_bf16_384" (lw/ln-pk-module 'bf16 384))
-                  (cons "ln_f16_768" (lw/ln-pk-module 'f16 768))))
+                  (cons "ln_f16_768" (lw/ln-pk-module 'f16 768))
+                  (cons "ln_bf16_1024" (lw/ln-pk-module 'bf16 1024))
+                  (cons "ln_f16_1024" (lw/ln-pk-module 'f16 1024))))
         (ptxas (find-ptxas)))
     (check-no-bra-uni! ms)
+    (check-guards-and-fallbacks!)
     (if (null ptxas)
       (print "[SKIP] Gate 1c: ptxas not found")
       (progn (cert-ptx-loop! ptxas dir ms)
-             (print "[PASS] Gate 1c: ptxas -v 0-stack / 0-spill / 0-warnings on sm_80/86/90/100, 0 bra.uni")))
+             (print "[PASS] Gate 1c: ptxas -v 0-stack / 0-spill / 0-warnings on sm_80/86/89/90/100/120, 0 bra.uni")))
     t))
 
 ;; Checks every (label . ptx) pair has zero bra.uni.
@@ -245,15 +281,17 @@
     (progn (check (cat "no bra.uni in " (car (car ms))) (not (s/contains (cdr (car ms)) "bra.uni")))
            (check-no-bra-uni! (cdr ms)))))
 
-;; Runs ptxas across sm_80/86/90/100 for each module.
+;; Runs ptxas across sm_80/86/89/90/100/120 for each module.
 (def- cert-ptx-loop! ((ptxas str) (dir str) (ms (list any))) -> bool (!io !fs !exec !try)
   (if (null ms) t
     (let ((p (sh/path-join dir (cat (car (car ms)) ".ptx"))))
       (check "write ptx" (sh/write-atomic p (cdr (car ms)) 384))
       (ptxas-arch! ptxas p dir "sm_80" (car (car ms)))
       (ptxas-arch! ptxas p dir "sm_86" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_89" (car (car ms)))
       (ptxas-arch! ptxas p dir "sm_90" (car (car ms)))
       (ptxas-arch! ptxas p dir "sm_100" (car (car ms)))
+      (ptxas-arch! ptxas p dir "sm_120" (car (car ms)))
       (cert-ptx-loop! ptxas dir (cdr ms)))))
 
 ;; ---------------------------------------------------------------------------
@@ -649,6 +687,8 @@
          (test-shape! sess 'f16 131 37 nil)
          (test-shape! sess 'f32 17 384 nil)
          (test-shape! sess 'bf16 1 1 nil)
+         (test-shape! sess 'bf16 17 40 t)
+         (test-shape! sess 'bf16 4096 128 t)
          (test-shape! sess 'bf16 4096 768 t)
          (test-shape! sess 'bf16 65536 384 t)
          (test-shape! sess 'f16 65536 384 t)

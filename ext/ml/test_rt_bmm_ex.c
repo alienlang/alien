@@ -690,6 +690,36 @@ static void test_mock_cuda_suite(const char *mock_cuda, const char *mock_cublas,
     CHECK(strncmp(resp, "OK ", 3) == 0);
 
     test_validation_and_empty(st);
+
+    /* Regression: alpha == 0.0f / -0.0f on mixed (bf16, f16) -> f16 with NaN inputs short-circuits
+     * via zero-fill without calling cuBLAS or allocating conversion scratch (exact BLAS rule). */
+    {
+        FILE *cf = fopen(log_path, "wb");
+        CHECK(cf != NULL);
+        fclose(cf);
+        uint16_t a_nan[8], b_nan[8], got_z[8];
+        for (int i = 0; i < 8; ++i) { a_nan[i] = 0x7fc1u; b_nan[i] = 0x7e01u; }
+        uint64_t ha = 0, hb = 0;
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_BF16, a_nan, 8, &ha) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F16, b_nan, 8, &hb) == RT_FFI_OK);
+        const char *z_alphas[2] = {"0.0", "-0.0"};
+        for (int zi = 0; zi < 2; ++zi) {
+            char zcmd[192];
+            snprintf(zcmd, sizeof(zcmd), "V1 26 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 2 0 0 f16 %s",
+                     ha, hb, z_alphas[zi]);
+            uint64_t hz = rpc_ok_u64(st, zcmd);
+            uint64_t nb = 0;
+            memset(got_z, 0x55, sizeof(got_z));
+            CHECK(alien_ml_ffi_download(st, hz, got_z, sizeof(got_z), &nb) == RT_FFI_OK && nb == sizeof(got_z));
+            for (int i = 0; i < 8; ++i) CHECK(got_z[i] == 0u);
+            CHECK(alien_ml_ffi_free(st, hz) == RT_FFI_OK);
+        }
+        char *zlog = read_whole_file(log_path);
+        CHECK(strstr(zlog, "cublasGemmStridedBatchedEx") == NULL);
+        free(zlog);
+        CHECK(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK);
+    }
+
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
 
     test_mock_cublas_hw_guard(mock_cublas);
