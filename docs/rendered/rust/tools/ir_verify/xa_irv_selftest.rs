@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 26 effectful]
+// [Alien pure view (rust) | 91 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -806,6 +806,9 @@ fn xav_air_mir_pos_group_08() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-w7-fuel-copy-tick", "xfn_w7p_3", 0, true, vec![0, "xfn_w7p_3"], vec![70, 1, 328], vec![1, 2, 1], vec![12, 2, 3], vec![71, 328, 2], vec![5, "l", "rt_sandbox_fuel_err"], vec![21]),
         xav_amir_pos("air-mir-pos-w7-closure-tail-call", "xfn_w7p_4", 1, true, vec![0, "xfn_w7p_4"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![20, 7], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", 2399], vec![2, 11, 7, 12], vec![10, 11, 1], vec![5, "ne", 2399], vec![1, 10, 7], vec![1, 7, 6], vec![1, 4, 5], vec![19, 5], vec![2, 11, 10, 4], vec![60, 11], vec![0, 2399], vec![3, 5, -16, 6], vec![4, 6, 1], vec![14, 2, 5, -16], vec![163, 11, 11], vec![71, 224, 11], vec![9, "rt_call_clo"], vec![142, 5, -16, 7], vec![70, 9, 224], vec![22, 9, 4], vec![5, "ne", 2400], vec![14, 9, 5, 16], vec![71, 224, 9], vec![0, 2400], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-w7-slot-guard-call", "xfn_w7p_5", 1, true, vec![0, "xfn_w7p_5"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![3, 5, -16, 7], vec![2, 11, 5, -16], vec![31, 11, 7], vec![10, 11, 4], vec![5, "ne", ".Lw7x"], vec![2, 11, 5, -16], vec![2, 11, 11, 12], vec![10, 11, 1], vec![5, "ne", ".Lw7x"], vec![2, 10, 5, -16], vec![2, 11, 10, 4], vec![59, 11], vec![0, ".Lw7x"], vec![142, 5, -16, 7], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r142-spill-and-guard", "xfn_r142p_1", 1, true, vec![0, "xfn_r142p_1"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![3, 5, -16, 7], vec![31, 7, 7], vec![10, 7, 4], vec![5, "ne", ".Lr142x"], vec![2, 10, 5, -16], vec![2, 11, 10, 4], vec![59, 11], vec![0, ".Lr142x"], vec![142, 5, -16, 7], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r142-prespill-reg-guard", "xfn_r142p_2", 1, true, vec![0, "xfn_r142p_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![3, 5, -16, 7], vec![10, 6, 0], vec![5, "e", ".Lr142x"], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lr142x"], vec![1, 7, 6], vec![2, 10, 5, -16], vec![2, 11, 10, 4], vec![59, 11], vec![0, ".Lr142x"], vec![142, 5, -16, 7], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r142-guard-then-spill", "xfn_r142p_3", 1, true, vec![0, "xfn_r142p_3"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lr142x"], vec![3, 5, -16, 7], vec![1, 7, 6], vec![2, 10, 5, -16], vec![2, 11, 10, 4], vec![59, 11], vec![0, ".Lr142x"], vec![142, 5, -16, 7], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-w7-copy-before-guard", "xfn_w7p_6", 0, true, vec![0, "xfn_w7p_6"], vec![1, 1, 7], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lw7x"], vec![1, 10, 1], vec![2, 11, 10, 4], vec![60, 11], vec![0, ".Lw7x"], vec![21]),
         xav_amir_pos("air-mir-pos-w7-static-closure-call", "xfn_w7p_7", 0, true, vec![0, "xfn_w7p_7"], vec![15, 7, "xclo_w7p_7"], vec![11, 7, 4], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lw7x"], vec![1, 10, 7], vec![2, 11, 10, 4], vec![60, 11], vec![0, ".Lw7x"], vec![21]),
         xav_amir_pos("air-mir-pos-w7-dead-const-fastpath", "xfn_w7p_8", 0, true, vec![0, "xfn_w7p_8"], vec![4, 0, 40], vec![14, 11, 0, -4], vec![13, 11, 7], vec![5, "ne", ".Lw7x"], vec![4, 10, 40], vec![2, 11, 10, 4], vec![60, 11], vec![0, ".Lw7x"], vec![21]),
@@ -5282,6 +5285,20 @@ fn xav_air_neg_expected_group_17() -> XaiStrPairList {
     ]
 }
 
+/// Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness).
+// local
+fn xav_air_neg_expected_group_18() -> XaiStrPairList {
+    vec![
+        cons("air-mir-neg-r142-spill-and-guard-forged", "xfn_r142_1@12: unverified call-r target r11"),
+        cons("air-mir-neg-r142-spill-and-guard-overwrite", "xfn_r142_2@13: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-alias-clobber", "xfn_r142_3@15: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
+        cons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11")
+    ]
+}
+
 /// Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 /// case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 pub fn xav_air_neg_expected() -> XaiStrPairList {
@@ -5303,7 +5320,8 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
             xav_air_neg_expected_group_14(),
             xav_air_neg_expected_group_15(),
             xav_air_neg_expected_group_16(),
-            xav_air_neg_expected_group_17()
+            xav_air_neg_expected_group_17(),
+            xav_air_neg_expected_group_18()
         ],
         None
     )
@@ -5569,7 +5587,7 @@ fn xav_st_v2_dump_err(rt_tbls: Vec<Val>) -> Option<String> {
 /// check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 fn xav_air_mir_pos_count() -> i64 {
-    122
+    125
 }
 
 /// First string of `xs` already in `seen` (a repeated fixture name), or nil.
