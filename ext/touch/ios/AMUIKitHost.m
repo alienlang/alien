@@ -2232,6 +2232,14 @@ AMUIKitOps am_uikit_host_ops(void) {
              ? am_ios_host_load_bytecode(_alienHost, d.bytes, d.length)
              : AM_ERR_INVALID;
 }
+#ifndef ALIEN_TOUCH_RELEASE
+- (int)hotReloadDiffWithBytecodeData:(NSData *)d {
+  if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  int rc = am_ios_host_hot_reload_diff(_alienHost, d.bytes, d.length, NULL, 0);
+  if (rc == AM_OK) [self dispatchCommittedEffects];
+  return rc;
+}
+#endif
 - (void)gestureLongPress:(UILongPressGestureRecognizer *)g {
   if (g.state != UIGestureRecognizerStateBegan) return;
   AMUIKitNode *n = nodeForView(self, g.view);
