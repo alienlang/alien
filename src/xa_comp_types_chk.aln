@@ -445,6 +445,7 @@
       ((equal cval "__err__") (xa-gtyp-cont declt oenv rem state dyn))
       (t
        (let* ((_bc (xa-gtrec-chk-binder-cast cval declt (car dyn) "let binder"))
+              (_nt (xa-nt-gchk-refined cval declt state dyn))
               (ur0 (xa-gtyp-compat-one cval declt dyn))
               (ur (if (car ur0) ur0 (xa-gtyp-lit-fit (vec-ref fr 3) cval declt oenv state dyn))))
          (if (car ur)
@@ -480,7 +481,7 @@
   (let* ((er (xa-gtyp-eval expr env nil state dyn))
          (tr (car er))
          (dyn1 (cdr er))
-         (_nt (if (null exp) t (xa-nt-gchk-refined tr exp state dyn1))))
+         (_nt (xa-nt-gchk-refined tr exp state dyn1)))
     (if (and (null exp) (null (xa-gtyp-eff-claim-neg-p tr (car dyn1))))
       dyn1
       (let* ((dtr (xa-gtyp-deref tr (car dyn1)))
@@ -543,12 +544,14 @@
       (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv nenv state dyn1))))
 
 ;; Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-;; test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+;; test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+;; returns as a refined newtype); a `nil`-typed test never takes the clause.
 (def xa-gtyp-chk-test-only (tt exp state dyn)
   (let ((dt (xa-gtyp-deref (xa-gtyp-primary-type tt (car dyn)) (car dyn))))
     (if (or (null exp) (equal dt "nil") (equal dt "__err__"))
       dyn
       (let* ((vt (if (and (pairp dt) (equal (car dt) "?") (pairp (cdr dt))) (xa-gtyp-deref (nth 1 dt) (car dyn)) dt))
+             (_nt (if (equal vt "nil") t (xa-nt-gchk-refined vt exp state dyn)))
              (ur (if (equal vt "nil") (cons t dyn) (xa-gtyp-compat-one vt exp dyn))))
         (if (car ur)
           (cdr ur)
