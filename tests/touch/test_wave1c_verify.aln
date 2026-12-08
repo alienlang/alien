@@ -117,7 +117,7 @@
            "reconciler preserves verified endpoint order on the wire")))
 
 ;; Public theorem count the gate must report for lib/touch/verify_touch_theorems.lean, so a deleted proof fails.
-(def- min-touch-theorems () -> i64 127)
+(def- min-touch-theorems () -> i64 135)
 
 ;; Require both agreement lemmas and every public lazy-window safety proof to stay declared in the Lean model.
 (def- require-mobile-decls ((names (list str)) (src str)) -> i64
@@ -207,7 +207,11 @@
             "rtl_mirror_x_involution" "rtl_mirror_preserves_bounds"
             "rtl_mirror_reverses_nonoverlap" "rtl_mirror_center_fixed_point"
             "rtl_mirror_preserves_gap" "rtl_insets_logical_involution"
-            "rtl_insets_sum_conserved" "rtl_mirror_list_length_preserved")
+            "rtl_insets_sum_conserved" "rtl_mirror_list_length_preserved"
+            "ambs_continues_biconditional" "ambs_final_chunk_clears_continues"
+            "ambs_full_reset_chunk0_only" "ambs_seq_monotone_advances_by_one"
+            "ambs_complete_iff_all_chunks_received" "ambs_abort_sticky"
+            "ambs_split_conserves_bytes" "aot_line_map_sorted_lookup_bounds")
       (read-file "lib/touch/verify_touch_theorems.lean"))))
 
 ;; Stop before spawning subprocesses when a required gate dependency is absent.
