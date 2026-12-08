@@ -289,13 +289,13 @@
 
   ;; The registry: live boot and time, platform remapping facts, the power latch (the live request ticket), the
   ;; ticket counter, devices, groups, slots, live domain generations, installed entries, retirements, retired
-  ;; physical vectors (phys dev index), live vector bindings (dev index phys), IOVA mappings pinned until
-  ;; platform reset, DMA-frozen domain generations (dom gen) and wired records.
+  ;; physical vectors (phys dev index), live vector bindings (dev index phys), installed kernel NIC rings
+  ;; (slot-id slot-epoch iova len), IOVA mappings pinned until reset, DMA-frozen domain generations and wired records.
   (struct HalReg
     (boot i64) (now-ms i64) (ir-enabled i64) (cfi-blocked i64) (iommu-ok i64) (power-latch i64) (seq i64)
     (devs (map i64 HalDev)) (groups (map i64 HalGroup)) (slots (map i64 DevCapRecord)) (dom-gens (map i64 i64))
     (installed (list DevInstalled)) (retiring (list HalRetire)) (retired-vectors (list (vec i64)))
-    (vbinds (list (vec i64))) (lost (list DevInstalled)) (frozen (list (vec i64)))
+    (vbinds (list (vec i64))) (rings (list (vec i64))) (lost (list DevInstalled)) (frozen (list (vec i64)))
     (flash (map i64 ht/FlashChip)) (clocks (map i64 ht/ClockSource)) (wdts (map i64 ht/WatchdogOps))
     (plats (map i64 ht/PlatformOps)) (sensors (map i64 ht/SensorOps)))
 
@@ -330,7 +330,7 @@
   ;; domain 1 is live at generation 1.
   (def hal-reg-empty ((boot i64) (now-ms i64) (ir-enabled i64) (cfi-blocked i64) (iommu-ok i64)) -> HalReg
     (make-halreg boot now-ms ir-enabled cfi-blocked iommu-ok 0 0 (map) (map) (map) (put (map) 1 1) nil nil nil nil nil
-                 nil (map) (map) (map) (map) (map)))
+                 nil nil (map) (map) (map) (map) (map)))
 
   ;; Advance the registry clock (monotonic; a backward step is ignored).
   (def hal-reg-with-now ((g HalReg) (now-ms i64)) -> HalReg
@@ -876,15 +876,14 @@
   (def- alloc-phys ((g HalReg) (ph i64)) -> i64
     (cond ((fx> ph (VEC-POOL)) 0) ((phys-used-p g ph) (alloc-phys g (fx+ ph 1))) (t ph)))
 
-  ;; True iff a kind 2 ring mapping of q's slot epoch at ring-iova with q's length is installed.
-  (def- ring-p ((es (list DevInstalled)) (q InstallReq)) -> bool
-    (cond ((null es) nil)
-          ((let ((x (car es)))
-             (and (fx= (devinstalled-kind x) 2) (fx= (devinstalled-slot-id x) (installreq-slot-id q))
-                  (fx= (devinstalled-slot-epoch x) (installreq-slot-epoch q)) (fx= (devinstalled-base x) (installreq-ring-iova q))
-                  (fx= (devinstalled-len x) (installreq-len q))))
+  ;; True iff a kernel NIC ring mapping (kind 2, frame-kind 0) of q's slot epoch at ring-iova with q's length is installed.
+  (def- ring-p ((rs (list (vec i64))) (q InstallReq)) -> bool
+    (cond ((null rs) nil)
+          ((let ((x (car rs)))
+             (and (fx= (at x 0) (installreq-slot-id q)) (fx= (at x 1) (installreq-slot-epoch q))
+                  (fx= (at x 2) (installreq-ring-iova q)) (fx= (at x 3) (installreq-len q))))
            t)
-          (t (ring-p (cdr es) q))))
+          (t (ring-p (cdr rs) q))))
 
   ;; Pre-classified refusal code of request q on slot c in group gr, "" when only the root can still refuse.
   (def- install-refusal ((g HalReg) (c DevCapRecord) (gr HalGroup) (q InstallReq) (e DevInstalled)) -> str
@@ -928,11 +927,14 @@
         (let ((why (install-refusal g c gr q e)) (ph (if (fx= k 1) (alloc-phys g 1) 0)))
           (cond ((not (equal why "")) (no g why))
                 ((not (kind-root-ok g c q)) (no g "ERR_RIGHTS"))
-                ((and (fx= k 3) (not (ring-p (halreg-installed g) q))) (no g "ERR_STATE"))
+                ((and (fx= k 3) (not (ring-p (halreg-rings g) q))) (no g "ERR_STATE"))
                 ((and (fx= k 1) (fx= ph 0)) (no g "ERR_LIMIT"))
-                (t (let ((g2 (halreg-with-installed g (append (halreg-installed g) (list e)))))
-                     (ok (put-group (if (fx= k 1) (halreg-with-vbinds g2 (cons (vec (haldev-dev-id d) (installreq-base q) ph) (halreg-vbinds g2))) g2)
-                                    (halgroup-with-claims gr (fx+ (halgroup-claims gr) 1)))
+                (t (let* ((g2 (halreg-with-installed g (append (halreg-installed g) (list e))))
+                          (g3 (cond ((fx= k 1) (halreg-with-vbinds g2 (cons (vec (haldev-dev-id d) (installreq-base q) ph) (halreg-vbinds g2))))
+                                    ((and (fx= k 2) (fx= (installreq-frame-kind q) 0) (fx= (devcaprecord-owner-dom c) 1) (fx= (devcaprecord-dev-class c) 14))
+                                     (halreg-with-rings g2 (cons (vec (installreq-slot-id q) (installreq-slot-epoch q) (installreq-base q) (installreq-len q)) (halreg-rings g2))))
+                                    (t g2))))
+                     (ok (put-group g3 (halgroup-with-claims gr (fx+ (halgroup-claims gr) 1)))
                          (if (fx= k 1) (list (act (ACT-BIND-VECTOR) (halgroup-group-id gr) (installreq-slot-id q) (installreq-base q) ph)) nil)))))))))
 
   ;; Drop the installer's claim on group grp; an installer that finds the group no longer RUNNING masks the
@@ -981,7 +983,8 @@
     (if (null es)
       (let* ((gs (reverse gone)) (iov (has-kind gs 2)) (tk (if iov (fx+ (halreg-seq g) 1) 0))
              (grp (if (null gs) 0 (entry-group g (car gs))))
-             (g2 (halreg-with-installed (if iov (halreg-with-seq g tk) g) (reverse kept))))
+             (g1 (if iov (halreg-with-rings (halreg-with-seq g tk) (drop-rings (halreg-rings g) ks)) g))
+             (g2 (halreg-with-installed g1 (reverse kept))))
         (ok (retire-all g2 gs tk held)
             (append (reverse acts) (if (has-kind gs 1) (list (act (ACT-WAIT-HANDLERS) grp 0 0 0)) nil)
                     (if iov (list (act (ACT-IOTLB-INVALIDATE) grp tk 0 0)) nil))))
@@ -989,6 +992,11 @@
         (if (and (member (devinstalled-slot-id e) ks) (member (devinstalled-kind e) kinds))
           (sweep-loop g (cdr es) ks kinds held kept (cons (entry-act g e) acts) (cons e gone))
           (sweep-loop g (cdr es) ks kinds held (cons e kept) acts gone)))))
+
+  ;; rs without rings of slots in ks.
+  (def- drop-rings ((rs (list (vec i64))) (ks (list i64))) -> (list (vec i64))
+    (cond ((null rs) nil) ((member (at (car rs) 0) ks) (drop-rings (cdr rs) ks))
+          (t (cons (car rs) (drop-rings (cdr rs) ks)))))
 
   ;; True iff some entry of es has kind k.
   (def- has-kind ((es (list DevInstalled)) (k i64)) -> bool
@@ -1217,11 +1225,8 @@
   ;; invalid record, ERR_KIND wrong class, ERR_STATE already wired; "" when the record may be wired.
   (def- wire-refusal ((g HalReg) (dev i64) (cls i64) (wired bool) (valid bool)) -> str
     (let ((d (hal-dev g dev)))
-      (cond ((not (fx= (haldev-dev-id d) dev)) "ERR_ARG")
-            ((not (fx= (haldev-class d) cls)) "ERR_KIND")
-            (wired "ERR_STATE")
-            ((not valid) "ERR_ARG")
-            (t ""))))
+      (cond ((not (fx= (haldev-dev-id d) dev)) "ERR_ARG") ((not (fx= (haldev-class d) cls)) "ERR_KIND")
+            (wired "ERR_STATE") ((not valid) "ERR_ARG") (t ""))))
 
   ;; Wire chip c to FLASH device dev (class 2); a writable record is refused with ERR_RO in v1.
   (def hal-wire-flash ((g HalReg) (dev i64) (c ht/FlashChip)) -> HalRes
