@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1499,7 +1499,7 @@ def xav_pol_neg_v2_policy_cases() -> list[Any]:
                 [1, 0, 7],
                 [60, 11]
             ]),
-            "h.catch-ret unwind tail while r12/r13 borrowed"
+            "xfn_v2n22@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         [
             "v2-neg-user-call-tc-launder",
@@ -3630,6 +3630,45 @@ def xav_pol_pos_s1_cases() -> list[Any]:
             ])
         ],
         [
+            "s1-pos-guarded-framed-nhr-join-both-write",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_s1p4d",
+                    0,
+                    112,
+                    None,
+                    [
+                        [0, "xfn_s1p4d"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1515870755],
+                        [12, 4, 24],
+                        [3, 5, -16, 12],
+                        [3, 5, -24, 13],
+                        [28, 7, 7],
+                        [5, "e", 91],
+                        [140, "ne", 13],
+                        [141, 13],
+                        [7, 92],
+                        [0, 91],
+                        [4, 13, 2],
+                        [7, 92],
+                        [0, 92],
+                        [1, 0, 13],
+                        [2, 12, 5, -16],
+                        [2, 13, 5, -24],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ])
+        ],
+        [
             "s1-pos-ipra-clean-preserves-r8-load",
             True,
             xav_pol_fns_dump([
@@ -3785,7 +3824,7 @@ def xav_pol_neg_s1_frame_cases() -> list[Any]:
                 [19, 5],
                 [21]
             ]),
-            "R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+            "xfn_s1n10b@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         [
             "s1-neg-compact-r12-nursery-bump-before-save",
@@ -3845,266 +3884,6 @@ def xav_pol_neg_s1_frame_cases() -> list[Any]:
                 ]
             ]),
             "R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header"
-        ]
-    ]
-
-# Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
-# r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
-# local
-def xav_pol_neg_s1_nhr_cases() -> list[Any]:
-    return [
-        [
-            "s1-neg-nhr-unordered-write-after-pop",
-            True,
-            xav_pol_dump("xfn_s1n23", 0, [[0, "xfn_s1n23"], [18, 12], [19, 12], [4, 12, 42], [21]]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        [
-            "s1-neg-nhr-dead-block-live-read-r12",
-            True,
-            xav_pol_dump("xfn_s1n24", 0, [[0, "xfn_s1n24"], [1, 0, 12], [21], [0, 90], [18, 12], [19, 12], [21]]),
-            "R4 violation: read of unsaved/uninitialized heap reg r12"
-        ],
-        [
-            "s1-neg-nhr-pre-init-read-r12",
-            True,
-            xav_pol_dump("xfn_s1n25", 0, [[0, "xfn_s1n25"], [18, 12], [1, 0, 12], [19, 12], [21]]),
-            "R4 violation: read of unsaved/uninitialized heap reg r12"
-        ],
-        [
-            "s1-neg-nhr-setcc-leak-upper-r13",
-            True,
-            xav_pol_fns_dump([
-                [
-                    "xfn_s1n25b",
-                    0,
-                    112,
-                    None,
-                    [
-                        [0, "xfn_s1n25b"],
-                        [70, 11, 504],
-                        [22, 4, 11],
-                        [5, "be", "rt_sb_stack_err"],
-                        [18, 5],
-                        [1, 5, 4],
-                        [20, 1515870755],
-                        [12, 4, 24],
-                        [3, 5, -16, 12],
-                        [3, 5, -24, 13],
-                        [28, 7, 7],
-                        [140, "e", 13],
-                        [1, 0, 13],
-                        [2, 12, 5, -16],
-                        [2, 13, 5, -24],
-                        [1, 4, 5],
-                        [19, 5],
-                        [21]
-                    ]
-                ]
-            ]),
-            "R4 violation: read of unsaved/uninitialized heap reg r13"
-        ],
-        [
-            "s1-neg-nhr-setcc-cross-label-zext",
-            True,
-            xav_pol_fns_dump([
-                [
-                    "xfn_s1n25c",
-                    0,
-                    112,
-                    None,
-                    [
-                        [0, "xfn_s1n25c"],
-                        [70, 11, 504],
-                        [22, 4, 11],
-                        [5, "be", "rt_sb_stack_err"],
-                        [18, 5],
-                        [1, 5, 4],
-                        [20, 1515870755],
-                        [12, 4, 24],
-                        [3, 5, -16, 12],
-                        [3, 5, -24, 13],
-                        [28, 7, 7],
-                        [5, "e", 90],
-                        [140, "e", 13],
-                        [0, 90],
-                        [141, 13],
-                        [1, 0, 13],
-                        [2, 12, 5, -16],
-                        [2, 13, 5, -24],
-                        [1, 4, 5],
-                        [19, 5],
-                        [21]
-                    ]
-                ]
-            ]),
-            "R4 violation: read of unsaved/uninitialized heap reg r13"
-        ],
-        [
-            "s1-neg-nhr-branch-skipped-restore",
-            True,
-            xav_pol_dump("xfn_s1n26", 0, [[0, "xfn_s1n26"], [18, 12], [4, 12, 1], [28, 7, 7], [5, "e", 80], [19, 12], [21], [0, 80], [21]]),
-            "R3 violation: ret with non-zero rsp=-8"
-        ],
-        [
-            "s1-neg-nhr-push-rax-pop-r12",
-            True,
-            xav_pol_dump("xfn_s1n27", 0, [[0, "xfn_s1n27"], [18, 0], [19, 12], [18, 12], [19, 12], [21]]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        [
-            "s1-neg-nhr-midstream-fake-header",
-            True,
-            xav_pol_dump("xfn_s1n28", 0, [
-                [0, "xfn_s1n28"],
-                [18, 5],
-                [1, 5, 4],
-                [20, 0],
-                [12, 4, 16],
-                [20, 1515870755],
-                [3, 5, -16, 12],
-                [4, 12, 1],
-                [2, 12, 5, -16],
-                [1, 4, 5],
-                [19, 5],
-                [21]
-            ]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        [
-            "s1-neg-soffs-framed-offset0-save",
-            True,
-            xav_pol_dump("xfn_s1n29", 0, [[0, "xfn_s1n29"], [18, 5], [1, 5, 4], [20, 0], [3, 5, 0, 3], [1, 4, 5], [19, 5], [21]]),
-            "R3/R4 write overlaps protected frame header/retaddr"
-        ],
-        [
-            "s1-neg-soffs-unframed-offset0-save",
-            True,
-            xav_pol_dump("xfn_s1n30", 0, [[0, "xfn_s1n30"], [3, 4, 0, 3], [21]]),
-            "unframed write overlaps saved rbp/caller frame"
-        ],
-        [
-            "s1-neg-compact-r12-calls-unwind-sibling",
-            True,
-            xav_pol_fns_dump([
-                [
-                    "xfn_s1n31",
-                    0,
-                    80,
-                    True,
-                    [[0, "xfn_s1n31"], [18, 12], [4, 12, 9], [9, "xfn_s1n31_uw"], [19, 12], [21]]
-                ],
-                ["xfn_s1n31_uw", 0, 80, True, [[0, "xfn_s1n31_uw"], [4, 7, 7], [7, "rt_unwind_return"]]]
-            ]),
-            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
-        ],
-        [
-            "s1-neg-framed-nhr-calls-b-error-sibling",
-            True,
-            xav_pol_fns_dump([
-                [
-                    "xfn_s1n32",
-                    0,
-                    80,
-                    True,
-                    [
-                        [0, "xfn_s1n32"],
-                        [18, 5],
-                        [1, 5, 4],
-                        [20, 1515870755],
-                        [12, 4, 24],
-                        [3, 5, -16, 12],
-                        [3, 5, -24, 13],
-                        [4, 12, 9],
-                        [9, "xfn_s1n32_err"],
-                        [2, 12, 5, -16],
-                        [2, 13, 5, -24],
-                        [1, 4, 5],
-                        [19, 5],
-                        [21]
-                    ]
-                ],
-                ["xfn_s1n32_err", 0, 80, True, [[0, "xfn_s1n32_err"], [4, 7, 0], [4, 6, 0], [7, "rt_b_error"]]]
-            ]),
-            "R4 violation: heap-register-clobbering call xfn_s1n32_err while r12/r13 borrowed"
-        ],
-        [
-            "s1-neg-compact-r12-tierA-calls-prim-oob",
-            None,
-            xav_pol_fns_dump([
-                [
-                    "xfn_s1n33",
-                    0,
-                    80,
-                    True,
-                    [[0, "xfn_s1n33"], [18, 12], [4, 12, 9], [9, "xfn_s1n33_oob"], [19, 12], [21]]
-                ],
-                [
-                    "xfn_s1n33_oob",
-                    0,
-                    80,
-                    True,
-                    [[0, "xfn_s1n33_oob"], [12, 4, 8], [9, "rt_prim_oob"], [11, 4, 8], [21]]
-                ]
-            ]),
-            "R4 violation: trap-reaching call xfn_s1n33_oob while r12/r13 compact-saved"
-        ],
-        [
-            "s1-neg-compact-r12-direct-unwind-return",
-            True,
-            xav_pol_dump("xfn_s1n34", 0, [[0, "xfn_s1n34"], [18, 12], [4, 12, 9], [4, 7, 7], [9, "rt_unwind_return"], [19, 12], [21]]),
-            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
-        ],
-        [
-            "s1-neg-compact-merge-r12-vs-rax",
-            True,
-            xav_pol_dump("xfn_s1n35", 0, [
-                [0, "xfn_s1n35"],
-                [28, 7, 7],
-                [5, "e", 80],
-                [18, 12],
-                [7, 81],
-                [0, 80],
-                [18, 0],
-                [0, 81],
-                [19, 0],
-                [21],
-                [0, 90],
-                [19, 12],
-                [21]
-            ]),
-            "MIR saved-root slot offsets mismatch at merge"
-        ],
-        [
-            "s1-neg-compact-lea-rsp-overwrite-r12",
-            True,
-            xav_pol_dump("xfn_s1n36", 0, [[0, "xfn_s1n36"], [18, 12], [14, 0, 4, 0], [3, 0, 0, 1], [19, 12], [21]]),
-            "R3/R4 write overwrites saved callee-saved register slot"
-        ],
-        [
-            "s1-neg-nhr-shadow-rt-symbol",
-            True,
-            xav_pol_dump("rt_alloc", 0, [[0, "rt_alloc"], [4, 0, 1], [21]]),
-            "forbidden rt_* label definition in user/std IR: rt_alloc"
-        ],
-        [
-            "s1-neg-nhr-jtbl-skipped-restore",
-            True,
-            xav_pol_jtbl_dump("xfn_s1n38", 0, [
-                [0, "xfn_s1n38"],
-                [18, 12],
-                [4, 12, 1],
-                [31, 7, 1],
-                [15, 11, "xjtbl_s1n38"],
-                [44, 11, 11, 7],
-                [60, 11],
-                [0, "xjta_s1n38"],
-                [19, 12],
-                [21],
-                [0, "xjtd_s1n38"],
-                [21]
-            ], [["xjtbl_s1n38", "xjta_s1n38", "xjtd_s1n38"]]),
-            "R3 violation: ret with non-zero rsp=-8"
         ]
     ]
 
@@ -4399,7 +4178,7 @@ def xav_pol_neg_s1_r2_cases() -> list[Any]:
                     ]
                 ]
             ]),
-            "R4 violation: heap-register-clobbering call xfn_s1n42c_mid while r12/r13 borrowed"
+            "xfn_s1n42c_top@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         [
             "s1-neg-r2-compact-push-pop-push-r12",
@@ -5704,7 +5483,13 @@ def xav_pol_pos_tsv_cases() -> list[Any]:
             ])
         ],
         ["nhr-pos-calls-guarded-framed-nhr", None, xav_pol_nhr_guard_pair("xfn_nhrgp", None, None)],
-        ["nhr-pos-calls-shrink-wrapped-nhr", None, xav_pol_nhr_shrink_pair("xfn_nhrsp", [[22, 6, 2]])]
+        ["nhr-pos-calls-shrink-wrapped-nhr", None, xav_pol_nhr_shrink_pair("xfn_nhrsp", [[22, 6, 2]])],
+        ["nhr-pos-guard-not-before-frame", None, xav_pol_nhr_guard_pair("xfn_nhrgp2", [[4, 0, 7]], None)],
+        [
+            "nhr-pos-shrink-prefix-moves-rsp",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsp2", [[12, 4, 8], [11, 4, 8], [22, 6, 2]])
+        ]
     ]
 
 # Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
@@ -5771,10 +5556,10 @@ def xav_pol_nhr_shrink_pair(nm: str, pre: list[Any]) -> list[Any]:
     ])
 
 # Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
-# [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; `pre` goes between the guard and the frame push,
-# and `nozx` replaces the zero-extension with a full read of r12.
+# [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; the instructions `pre` go between the guard and the
+# frame push, and `nozx` replaces the zero-extension with a full read of r12.
 # local
-def xav_pol_nhr_guard_pair(nm: str, pre: bool, nozx: bool) -> list[Any]:
+def xav_pol_nhr_guard_pair(nm: str, pre: list[Any], nozx: bool) -> list[Any]:
     ca = (nm + "_a")
     cb = (nm + "_b")
     return xav_pol_fns_dump([
@@ -5809,7 +5594,7 @@ def xav_pol_nhr_guard_pair(nm: str, pre: bool, nozx: bool) -> list[Any]:
             append(
                 [[0, cb], [70, 11, 504], [22, 4, 11], [5, "be", "rt_sb_stack_err"]],
                 append(
-                    ([[4, 0, 7]] if al_truthy(pre) else None),
+                    pre,
                     [
                         [18, 5],
                         [1, 5, 4],
@@ -5902,12 +5687,6 @@ def xav_pol_neg_tsv_cases() -> list[Any]:
             (want + "9b")
         ],
         [
-            "nhr-neg-guard-not-before-frame",
-            None,
-            xav_pol_nhr_guard_pair("xfn_nhrgn1", True, None),
-            "R4 violation: heap-register-clobbering call xfn_nhrgn1_b while r12/r13 borrowed"
-        ],
-        [
             "nhr-neg-setcc-without-zext",
             None,
             xav_pol_nhr_guard_pair("xfn_nhrgn2", None, True),
@@ -5917,13 +5696,13 @@ def xav_pol_neg_tsv_cases() -> list[Any]:
             "nhr-neg-shrink-prefix-reads-r12",
             None,
             xav_pol_nhr_shrink_pair("xfn_nhrsn1", [[22, 6, 12]]),
-            "R4 violation: heap-register-clobbering call xfn_nhrsn1_b while r12/r13 borrowed"
+            "xfn_nhrsn1_b@1: R4 violation: read of unsaved/uninitialized heap reg r12"
         ],
         [
-            "nhr-neg-shrink-prefix-moves-rsp",
+            "nhr-neg-guard-pre-reads-r12",
             None,
-            xav_pol_nhr_shrink_pair("xfn_nhrsn2", [[12, 4, 8], [11, 4, 8], [22, 6, 2]]),
-            "R4 violation: heap-register-clobbering call xfn_nhrsn2_b while r12/r13 borrowed"
+            xav_pol_nhr_guard_pair("xfn_nhrgn3", [[22, 6, 12]], None),
+            "xfn_nhrgn3_b@4: R4 violation: read of unsaved/uninitialized heap reg r12"
         ]
     ]
 
@@ -7255,7 +7034,16 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                     append(
                         xav_pol_pos_clo_cases(),
                         append(
-                            xav_pol_pos_s1_cases(),
+                            append(
+                                xav_pol_pos_s1_cases(),
+                                append(
+                                    xav_pol_pos_s1_nhr_slot_cases(),
+                                    append(
+                                        xav_pol_pos_s1_nhr_dead_cases(),
+                                        append(xav_pol_pos_s1_nhr_scope_cases(), xav_pol_pos_s1_nhr_fphdr_cases())
+                                    )
+                                )
+                            ),
                             append(
                                 xav_pol_pos_jtbl_copy_cases(),
                                 append(
@@ -7292,7 +7080,31 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                                 append(
                                     xav_pol_neg_s1_frame_cases(),
                                     append(
-                                        xav_pol_neg_s1_nhr_cases(),
+                                        append(
+                                            xav_pol_neg_s1_nhr_cases(),
+                                            append(
+                                                xav_pol_neg_s1_nhr_join_cases(),
+                                                append(
+                                                    xav_pol_neg_s1_nhr_slot_cases(),
+                                                    append(
+                                                        xav_pol_neg_s1_nhr_slot2_cases(),
+                                                        append(
+                                                            xav_pol_neg_s1_nhr_dead_cases(),
+                                                            append(
+                                                                xav_pol_neg_s1_nhr_dead2_cases(),
+                                                                append(
+                                                                    xav_pol_neg_s1_nhr_scope_cases(),
+                                                                    append(
+                                                                        xav_pol_neg_s1_nhr_lane_slot_cases(),
+                                                                        append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases())
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        ),
                                         append(
                                             xav_pol_neg_s1_ipra_cases(),
                                             append(

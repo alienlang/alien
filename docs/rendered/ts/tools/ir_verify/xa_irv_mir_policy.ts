@@ -2333,7 +2333,7 @@ function xavAmirRtArity(tgt: string): bigint {
  */
 // local
 function xavAmirCheckIndTgt(treg: bigint, fpm: XaiFpMap, dm: bigint, fnName: string, idx: bigint): string {
-  if (((al_len(fpm) === 0n) && (dm === 0n))) {
+  if ((al_truthy(xavFpmBareP(fpm)) && (dm === 0n))) {
     return "";
   } else if (fpm.has(al_wrap((treg + 16n)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden indirect transfer to thread-context pointer in " + xavRegName(treg));
@@ -2501,7 +2501,7 @@ export function xavAmirVecScratchErr(st: XaiAmirSt, sz: bigint, tgt: string, fnN
 export function xavAmirCallProvErr(op: bigint, tgt: unknown, st: XaiAmirSt, rtTbls: readonly unknown[], fnName: string, idx: bigint): string {
   const fpm = al_at(st, 10n);
   const dm = xavCdDead(al_at(st, 13n));
-  const clean = (al_bool((al_len(fpm) === 0n)) && al_bool((dm === 0n)));
+  const clean = (al_truthy(xavFpmBareP(fpm)) ? al_bool((dm === 0n)) : null);
   if (((op === 59n) || (op === 60n))) {
     if (al_truthy(clean)) {
       return "";
@@ -2575,7 +2575,7 @@ export function xavAmirRetProvErr(st: XaiAmirSt, fnName: string, idx: bigint): s
   const fpm = al_at(st, 10n);
   const cd = al_at(st, 13n);
   const dm = xavCdDead(cd);
-  if (((al_len(fpm) === 0n) && (cd === 0n))) {
+  if ((al_truthy(xavFpmBareP(fpm)) && (cd === 0n))) {
     return "";
   } else {
     const mvraw = xavCdMv(cd);

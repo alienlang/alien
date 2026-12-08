@@ -726,12 +726,12 @@ fn xav_air_mir_pos_group_04() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-r67-tcb-clean-xmmst96", "xfn_n3r67_pos_3", 2, true, vec![0, "xfn_n3r67_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![70, 2, 0], vec![4, 0, 1000], vec![79, 0, 0], vec![96, 2, 216, 0], vec![70, 1, 216], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r67-tcb-other-slot-xmm95", "xfn_n3r67_pos_4", 2, true, vec![0, "xfn_n3r67_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![70, 2, 0], vec![2, 0, 5, 8], vec![3, 2, 216, 0], vec![95, 0, 2, 32], vec![80, 1, 0], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r69-nhr-r12r13-arith-and-call", "xfn_n3r69_pos_1", 0, true, vec![0, "xfn_n3r69_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870755], vec![12, 4, 32], vec![3, 5, -16, 12], vec![3, 5, -24, 13], vec![4, 12, 40], vec![34, 12, 3], vec![77, 12, 12, 8], vec![31, 12, -8], vec![4, 13, 16], vec![148, 0, 13, 12, 3, 0], vec![3, 5, -32, 12], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_fxand"], vec![34, 12, 3], vec![2, 1, 5, -32], vec![34, 1, 3], vec![2, 12, 5, -16], vec![2, 13, 5, -24], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, true, vec![0, "xfn_n3r69_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![7, "rt_unwind_return"]),
-        xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, true, vec![0, "xfn_n3r69_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870722], vec![12, 4, 24], vec![3, 5, -16, 13], vec![4, 13, 40], vec![35, 13, 3], vec![34, 13, 3], vec![1, 7, 13], vec![7, "rt_unwind_return"]),
-        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, true, vec![0, "xfn_n3r69_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_fxand"], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![7, "rt_unwind_return"]),
-        xav_amir_pos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0, true, vec![0, "xfn_r82_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_ge"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_lt"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_le"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_gt"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_num_eq"], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, true, vec![0, "xfn_n3r69_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![1, 0, 7], vec![2, 12, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, true, vec![0, "xfn_n3r69_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870722], vec![12, 4, 24], vec![3, 5, -16, 13], vec![4, 13, 40], vec![35, 13, 3], vec![34, 13, 3], vec![1, 7, 13], vec![1, 0, 7], vec![2, 13, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, true, vec![0, "xfn_n3r69_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_fxand"], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![1, 0, 7], vec![2, 12, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0, true, vec![0, "xfn_r82_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_ge"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_lt"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_le"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_gt"], vec![4, 7, 8], vec![4, 6, 16], vec![9, "rt_b_num_eq"], vec![35, 12, 3], vec![34, 12, 3], vec![1, 7, 12], vec![1, 0, 7], vec![2, 12, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r71-ctl-fixnum-xchg", "xfn_n3r71_pos_1", 2, true, vec![0, "xfn_n3r71_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 1, 40], vec![4, 0, 48], vec![3, 5, -40, 0], vec![73, 5, -40, 1], vec![2, 1, 5, -40], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, true, vec![0, "xfn_n3r71_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![14, 7, 12, 0], vec![7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, true, vec![0, "xfn_n3r71_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1515870752], vec![12, 4, 24], vec![3, 5, -16, 12], vec![4, 12, 40], vec![14, 7, 12, 0], vec![1, 0, 7], vec![2, 12, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r73-a5-push-add-push-fx", "xfn_n3r73_pos_1", 2, true, vec![0, "xfn_n3r73_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 1, 5, 8], vec![18, 1], vec![11, 4, 8], vec![4, 2, 8], vec![18, 2], vec![19, 1], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r73-r1c-rc-fx-across-gc", "xfn_n3r73_pos_2", 4, true, vec![0, "xfn_n3r73_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![12, 4, 48], vec![4, 0, 8], vec![3, 5, -64, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -64], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r73-a6b-teardown-reframe-fresh", "xfn_n3r73_pos_3", 2, true, vec![0, "xfn_n3r73_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 1, 8], vec![35, 1, 3], vec![34, 1, 3], vec![1, 3, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
@@ -2764,7 +2764,7 @@ fn xav_air_neg_expected_group_04() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r34-h1-acr-actor-two-hop",
-            "xfn_r34_386@6: store through frame-derived address of unknown offset"
+            "xfn_r34_386@5: R4 violation: load through a frame address of unknown offset in no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r34-h1-unaligned-past-clean",
@@ -3940,11 +3940,11 @@ fn xav_air_neg_expected_group_06() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-w10-nhr-alloc-call",
-            "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+            "xfn_w10_681@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-w10-nhr-user-call",
-            "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"
+            "xfn_w10_682@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-w10-nhr-trap-before-save",
@@ -4559,23 +4559,23 @@ fn xav_air_neg_expected_group_09() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-before-overwrite",
-            "xfn_n3r69_765@9: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_765@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r13-before-overwrite",
-            "xfn_n3r69_766@8: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_766@3: R4 violation: no-heap-regs frame header push-i 1515870722 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-one-arm-launder",
-            "xfn_n3r69_767@15: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_767@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-saved-slot-reload",
-            "xfn_n3r69_768@10: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_768@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-after-restore",
-            "xfn_n3r69_769@11: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_769@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-adr-retaddr-fxguard",
@@ -4631,23 +4631,23 @@ fn xav_air_neg_expected_group_09() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r71-nhr-xchg-hp",
-            "xfn_n3r71_783@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_783@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-xadd-hp",
-            "xfn_n3r71_784@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_784@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-cmpxchg-hpcopy",
-            "xfn_n3r71_785@13: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_785@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-partial32hi-hp",
-            "xfn_n3r71_786@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_786@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-xchg-unsaved-r13",
-            "xfn_n3r71_787@13: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_787@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-unaligned-movmr-r12",
@@ -4659,11 +4659,11 @@ fn xav_air_neg_expected_group_09() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri",
-            "xfn_n3r71_790@9: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_790@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-r12-lea1-forge",
-            "xfn_n3r71_791@8: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_791@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-rc-k57-uninit-root",

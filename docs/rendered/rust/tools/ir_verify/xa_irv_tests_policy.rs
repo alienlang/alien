@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1602,7 +1602,7 @@ fn xav_pol_neg_v2_policy_cases() -> Vec<Val> {
                 vec![1, 0, 7],
                 vec![60, 11]
             ]),
-            "h.catch-ret unwind tail while r12/r13 borrowed"
+            "xfn_v2n22@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         vec![
             "v2-neg-user-call-tc-launder",
@@ -4063,6 +4063,45 @@ fn xav_pol_pos_s1_cases() -> Vec<Val> {
             ])
         ],
         vec![
+            "s1-pos-guarded-framed-nhr-join-both-write",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1p4d",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4d"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![28, 7, 7],
+                        vec![5, "e", 91],
+                        vec![140, "ne", 13],
+                        vec![141, 13],
+                        vec![7, 92],
+                        vec![0, 91],
+                        vec![4, 13, 2],
+                        vec![7, 92],
+                        vec![0, 92],
+                        vec![1, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
             "s1-pos-ipra-clean-preserves-r8-load",
             true,
             xav_pol_fns_dump(vec![
@@ -4262,7 +4301,7 @@ fn xav_pol_neg_s1_frame_cases() -> Vec<Val> {
                 vec![19, 5],
                 vec![21]
             ]),
-            "R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+            "xfn_s1n10b@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         vec![
             "s1-neg-compact-r12-nursery-bump-before-save",
@@ -4347,335 +4386,6 @@ fn xav_pol_neg_s1_frame_cases() -> Vec<Val> {
                 ]
             ]),
             "R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header"
-        ]
-    ]
-}
-
-/// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
-/// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
-// local
-fn xav_pol_neg_s1_nhr_cases() -> Vec<Val> {
-    vec![
-        vec![
-            "s1-neg-nhr-unordered-write-after-pop",
-            true,
-            xav_pol_dump("xfn_s1n23", 0, vec![vec![0, "xfn_s1n23"], vec![18, 12], vec![19, 12], vec![4, 12, 42], vec![21]]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        vec![
-            "s1-neg-nhr-dead-block-live-read-r12",
-            true,
-            xav_pol_dump("xfn_s1n24", 0, vec![
-                vec![0, "xfn_s1n24"],
-                vec![1, 0, 12],
-                vec![21],
-                vec![0, 90],
-                vec![18, 12],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "R4 violation: read of unsaved/uninitialized heap reg r12"
-        ],
-        vec![
-            "s1-neg-nhr-pre-init-read-r12",
-            true,
-            xav_pol_dump("xfn_s1n25", 0, vec![vec![0, "xfn_s1n25"], vec![18, 12], vec![1, 0, 12], vec![19, 12], vec![21]]),
-            "R4 violation: read of unsaved/uninitialized heap reg r12"
-        ],
-        vec![
-            "s1-neg-nhr-setcc-leak-upper-r13",
-            true,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n25b",
-                    0,
-                    112,
-                    None,
-                    vec![
-                        vec![0, "xfn_s1n25b"],
-                        vec![70, 11, 504],
-                        vec![22, 4, 11],
-                        vec![5, "be", "rt_sb_stack_err"],
-                        vec![18, 5],
-                        vec![1, 5, 4],
-                        vec![20, 1515870755],
-                        vec![12, 4, 24],
-                        vec![3, 5, -16, 12],
-                        vec![3, 5, -24, 13],
-                        vec![28, 7, 7],
-                        vec![140, "e", 13],
-                        vec![1, 0, 13],
-                        vec![2, 12, 5, -16],
-                        vec![2, 13, 5, -24],
-                        vec![1, 4, 5],
-                        vec![19, 5],
-                        vec![21]
-                    ]
-                ]
-            ]),
-            "R4 violation: read of unsaved/uninitialized heap reg r13"
-        ],
-        vec![
-            "s1-neg-nhr-setcc-cross-label-zext",
-            true,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n25c",
-                    0,
-                    112,
-                    None,
-                    vec![
-                        vec![0, "xfn_s1n25c"],
-                        vec![70, 11, 504],
-                        vec![22, 4, 11],
-                        vec![5, "be", "rt_sb_stack_err"],
-                        vec![18, 5],
-                        vec![1, 5, 4],
-                        vec![20, 1515870755],
-                        vec![12, 4, 24],
-                        vec![3, 5, -16, 12],
-                        vec![3, 5, -24, 13],
-                        vec![28, 7, 7],
-                        vec![5, "e", 90],
-                        vec![140, "e", 13],
-                        vec![0, 90],
-                        vec![141, 13],
-                        vec![1, 0, 13],
-                        vec![2, 12, 5, -16],
-                        vec![2, 13, 5, -24],
-                        vec![1, 4, 5],
-                        vec![19, 5],
-                        vec![21]
-                    ]
-                ]
-            ]),
-            "R4 violation: read of unsaved/uninitialized heap reg r13"
-        ],
-        vec![
-            "s1-neg-nhr-branch-skipped-restore",
-            true,
-            xav_pol_dump("xfn_s1n26", 0, vec![
-                vec![0, "xfn_s1n26"],
-                vec![18, 12],
-                vec![4, 12, 1],
-                vec![28, 7, 7],
-                vec![5, "e", 80],
-                vec![19, 12],
-                vec![21],
-                vec![0, 80],
-                vec![21]
-            ]),
-            "R3 violation: ret with non-zero rsp=-8"
-        ],
-        vec![
-            "s1-neg-nhr-push-rax-pop-r12",
-            true,
-            xav_pol_dump("xfn_s1n27", 0, vec![vec![0, "xfn_s1n27"], vec![18, 0], vec![19, 12], vec![18, 12], vec![19, 12], vec![21]]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        vec![
-            "s1-neg-nhr-midstream-fake-header",
-            true,
-            xav_pol_dump("xfn_s1n28", 0, vec![
-                vec![0, "xfn_s1n28"],
-                vec![18, 5],
-                vec![1, 5, 4],
-                vec![20, 0],
-                vec![12, 4, 16],
-                vec![20, 1515870755],
-                vec![3, 5, -16, 12],
-                vec![4, 12, 1],
-                vec![2, 12, 5, -16],
-                vec![1, 4, 5],
-                vec![19, 5],
-                vec![21]
-            ]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        vec![
-            "s1-neg-soffs-framed-offset0-save",
-            true,
-            xav_pol_dump("xfn_s1n29", 0, vec![
-                vec![0, "xfn_s1n29"],
-                vec![18, 5],
-                vec![1, 5, 4],
-                vec![20, 0],
-                vec![3, 5, 0, 3],
-                vec![1, 4, 5],
-                vec![19, 5],
-                vec![21]
-            ]),
-            "R3/R4 write overlaps protected frame header/retaddr"
-        ],
-        vec![
-            "s1-neg-soffs-unframed-offset0-save",
-            true,
-            xav_pol_dump("xfn_s1n30", 0, vec![vec![0, "xfn_s1n30"], vec![3, 4, 0, 3], vec![21]]),
-            "unframed write overlaps saved rbp/caller frame"
-        ],
-        vec![
-            "s1-neg-compact-r12-calls-unwind-sibling",
-            true,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n31",
-                    0,
-                    80,
-                    true,
-                    vec![
-                        vec![0, "xfn_s1n31"],
-                        vec![18, 12],
-                        vec![4, 12, 9],
-                        vec![9, "xfn_s1n31_uw"],
-                        vec![19, 12],
-                        vec![21]
-                    ]
-                ],
-                vec![
-                    "xfn_s1n31_uw",
-                    0,
-                    80,
-                    true,
-                    vec![vec![0, "xfn_s1n31_uw"], vec![4, 7, 7], vec![7, "rt_unwind_return"]]
-                ]
-            ]),
-            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
-        ],
-        vec![
-            "s1-neg-framed-nhr-calls-b-error-sibling",
-            true,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n32",
-                    0,
-                    80,
-                    true,
-                    vec![
-                        vec![0, "xfn_s1n32"],
-                        vec![18, 5],
-                        vec![1, 5, 4],
-                        vec![20, 1515870755],
-                        vec![12, 4, 24],
-                        vec![3, 5, -16, 12],
-                        vec![3, 5, -24, 13],
-                        vec![4, 12, 9],
-                        vec![9, "xfn_s1n32_err"],
-                        vec![2, 12, 5, -16],
-                        vec![2, 13, 5, -24],
-                        vec![1, 4, 5],
-                        vec![19, 5],
-                        vec![21]
-                    ]
-                ],
-                vec![
-                    "xfn_s1n32_err",
-                    0,
-                    80,
-                    true,
-                    vec![vec![0, "xfn_s1n32_err"], vec![4, 7, 0], vec![4, 6, 0], vec![7, "rt_b_error"]]
-                ]
-            ]),
-            "R4 violation: heap-register-clobbering call xfn_s1n32_err while r12/r13 borrowed"
-        ],
-        vec![
-            "s1-neg-compact-r12-tierA-calls-prim-oob",
-            None,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n33",
-                    0,
-                    80,
-                    true,
-                    vec![
-                        vec![0, "xfn_s1n33"],
-                        vec![18, 12],
-                        vec![4, 12, 9],
-                        vec![9, "xfn_s1n33_oob"],
-                        vec![19, 12],
-                        vec![21]
-                    ]
-                ],
-                vec![
-                    "xfn_s1n33_oob",
-                    0,
-                    80,
-                    true,
-                    vec![vec![0, "xfn_s1n33_oob"], vec![12, 4, 8], vec![9, "rt_prim_oob"], vec![11, 4, 8], vec![21]]
-                ]
-            ]),
-            "R4 violation: trap-reaching call xfn_s1n33_oob while r12/r13 compact-saved"
-        ],
-        vec![
-            "s1-neg-compact-r12-direct-unwind-return",
-            true,
-            xav_pol_dump("xfn_s1n34", 0, vec![
-                vec![0, "xfn_s1n34"],
-                vec![18, 12],
-                vec![4, 12, 9],
-                vec![4, 7, 7],
-                vec![9, "rt_unwind_return"],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
-        ],
-        vec![
-            "s1-neg-compact-merge-r12-vs-rax",
-            true,
-            xav_pol_dump("xfn_s1n35", 0, vec![
-                vec![0, "xfn_s1n35"],
-                vec![28, 7, 7],
-                vec![5, "e", 80],
-                vec![18, 12],
-                vec![7, 81],
-                vec![0, 80],
-                vec![18, 0],
-                vec![0, 81],
-                vec![19, 0],
-                vec![21],
-                vec![0, 90],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "MIR saved-root slot offsets mismatch at merge"
-        ],
-        vec![
-            "s1-neg-compact-lea-rsp-overwrite-r12",
-            true,
-            xav_pol_dump("xfn_s1n36", 0, vec![
-                vec![0, "xfn_s1n36"],
-                vec![18, 12],
-                vec![14, 0, 4, 0],
-                vec![3, 0, 0, 1],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "R3/R4 write overwrites saved callee-saved register slot"
-        ],
-        vec![
-            "s1-neg-nhr-shadow-rt-symbol",
-            true,
-            xav_pol_dump("rt_alloc", 0, vec![vec![0, "rt_alloc"], vec![4, 0, 1], vec![21]]),
-            "forbidden rt_* label definition in user/std IR: rt_alloc"
-        ],
-        vec![
-            "s1-neg-nhr-jtbl-skipped-restore",
-            true,
-            xav_pol_jtbl_dump("xfn_s1n38", 0, vec![
-                vec![0, "xfn_s1n38"],
-                vec![18, 12],
-                vec![4, 12, 1],
-                vec![31, 7, 1],
-                vec![15, 11, "xjtbl_s1n38"],
-                vec![44, 11, 11, 7],
-                vec![60, 11],
-                vec![0, "xjta_s1n38"],
-                vec![19, 12],
-                vec![21],
-                vec![0, "xjtd_s1n38"],
-                vec![21]
-            ], vec![vec!["xjtbl_s1n38", "xjta_s1n38", "xjtd_s1n38"]]),
-            "R3 violation: ret with non-zero rsp=-8"
         ]
     ]
 }
@@ -5054,7 +4764,7 @@ fn xav_pol_neg_s1_r2_cases() -> Vec<Val> {
                     ]
                 ]
             ]),
-            "R4 violation: heap-register-clobbering call xfn_s1n42c_mid while r12/r13 borrowed"
+            "xfn_s1n42c_top@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         vec![
             "s1-neg-r2-compact-push-pop-push-r12",
@@ -6458,6 +6168,16 @@ fn xav_pol_pos_tsv_cases() -> Vec<Val> {
             "nhr-pos-calls-shrink-wrapped-nhr",
             None,
             xav_pol_nhr_shrink_pair("xfn_nhrsp", vec![vec![22, 6, 2]])
+        ],
+        vec![
+            "nhr-pos-guard-not-before-frame",
+            None,
+            xav_pol_nhr_guard_pair("xfn_nhrgp2", vec![vec![4, 0, 7]], None)
+        ],
+        vec![
+            "nhr-pos-shrink-prefix-moves-rsp",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsp2", vec![vec![12, 4, 8], vec![11, 4, 8], vec![22, 6, 2]])
         ]
     ]
 }
@@ -6527,10 +6247,10 @@ fn xav_pol_nhr_shrink_pair(nm: String, pre: Vec<Val>) -> Vec<Val> {
 }
 
 /// Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
-/// [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; `pre` goes between the guard and the frame push,
-/// and `nozx` replaces the zero-extension with a full read of r12.
+/// [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; the instructions `pre` go between the guard and the
+/// frame push, and `nozx` replaces the zero-extension with a full read of r12.
 // local
-fn xav_pol_nhr_guard_pair(nm: String, pre: bool, nozx: bool) -> Vec<Val> {
+fn xav_pol_nhr_guard_pair(nm: String, pre: Vec<Val>, nozx: bool) -> Vec<Val> {
     let ca = concat(nm, "_a");
     let cb = concat(nm, "_b");
     xav_pol_fns_dump(vec![
@@ -6565,7 +6285,7 @@ fn xav_pol_nhr_guard_pair(nm: String, pre: bool, nozx: bool) -> Vec<Val> {
             append(
                 vec![vec![0, cb], vec![70, 11, 504], vec![22, 4, 11], vec![5, "be", "rt_sb_stack_err"]],
                 append(
-                    (if al_truthy(&(pre)) { vec![vec![4, 0, 7]] } else { None }),
+                    pre,
                     vec![
                         vec![18, 5],
                         vec![1, 5, 4],
@@ -6659,12 +6379,6 @@ fn xav_pol_neg_tsv_cases() -> Vec<Val> {
             concat(want, "9b")
         ],
         vec![
-            "nhr-neg-guard-not-before-frame",
-            None,
-            xav_pol_nhr_guard_pair("xfn_nhrgn1", true, None),
-            "R4 violation: heap-register-clobbering call xfn_nhrgn1_b while r12/r13 borrowed"
-        ],
-        vec![
             "nhr-neg-setcc-without-zext",
             None,
             xav_pol_nhr_guard_pair("xfn_nhrgn2", None, true),
@@ -6674,13 +6388,13 @@ fn xav_pol_neg_tsv_cases() -> Vec<Val> {
             "nhr-neg-shrink-prefix-reads-r12",
             None,
             xav_pol_nhr_shrink_pair("xfn_nhrsn1", vec![vec![22, 6, 12]]),
-            "R4 violation: heap-register-clobbering call xfn_nhrsn1_b while r12/r13 borrowed"
+            "xfn_nhrsn1_b@1: R4 violation: read of unsaved/uninitialized heap reg r12"
         ],
         vec![
-            "nhr-neg-shrink-prefix-moves-rsp",
+            "nhr-neg-guard-pre-reads-r12",
             None,
-            xav_pol_nhr_shrink_pair("xfn_nhrsn2", vec![vec![12, 4, 8], vec![11, 4, 8], vec![22, 6, 2]]),
-            "R4 violation: heap-register-clobbering call xfn_nhrsn2_b while r12/r13 borrowed"
+            xav_pol_nhr_guard_pair("xfn_nhrgn3", vec![vec![22, 6, 12]], None),
+            "xfn_nhrgn3_b@4: R4 violation: read of unsaved/uninitialized heap reg r12"
         ]
     ]
 }
@@ -8139,7 +7853,16 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                     append(
                         xav_pol_pos_clo_cases(),
                         append(
-                            xav_pol_pos_s1_cases(),
+                            append(
+                                xav_pol_pos_s1_cases(),
+                                append(
+                                    xav_pol_pos_s1_nhr_slot_cases(),
+                                    append(
+                                        xav_pol_pos_s1_nhr_dead_cases(),
+                                        append(xav_pol_pos_s1_nhr_scope_cases(), xav_pol_pos_s1_nhr_fphdr_cases())
+                                    )
+                                )
+                            ),
                             append(
                                 xav_pol_pos_jtbl_copy_cases(),
                                 append(
@@ -8176,7 +7899,31 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                 append(
                                     xav_pol_neg_s1_frame_cases(),
                                     append(
-                                        xav_pol_neg_s1_nhr_cases(),
+                                        append(
+                                            xav_pol_neg_s1_nhr_cases(),
+                                            append(
+                                                xav_pol_neg_s1_nhr_join_cases(),
+                                                append(
+                                                    xav_pol_neg_s1_nhr_slot_cases(),
+                                                    append(
+                                                        xav_pol_neg_s1_nhr_slot2_cases(),
+                                                        append(
+                                                            xav_pol_neg_s1_nhr_dead_cases(),
+                                                            append(
+                                                                xav_pol_neg_s1_nhr_dead2_cases(),
+                                                                append(
+                                                                    xav_pol_neg_s1_nhr_scope_cases(),
+                                                                    append(
+                                                                        xav_pol_neg_s1_nhr_lane_slot_cases(),
+                                                                        append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases())
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        ),
                                         append(
                                             xav_pol_neg_s1_ipra_cases(),
                                             append(
