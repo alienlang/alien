@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
-;;; Incremental compiler regression, AMDP wire, C VM parity and scaling checks.
+;;; Incremental compiler regression, AMDP wire, C VM parity and scaling checks,
+;;; including multi-file module sessions and State schema edits.
 
 (import touch.inc_compile :as inc)
 (import touch.bc_emit :as bc)
@@ -259,6 +260,128 @@
       (require "single function edit under 2 ms" (< fast 2000000))
       (require "single function edit at least 15x faster" (>= cold (* 15 fast))))))
 
+;; Four chained helpers per module, named by index so modules never collide.
+(def- helper-module ((k i64)) -> str
+  (let ((n (str k)))
+    (cat ";; helpers " n "\n"
+         "(def- h" n "-a ((x i64)) -> i64 (+ x " n "))\n"
+         "(def- h" n "-b ((x i64)) -> i64 (* (h" n "-a x) 2))\n"
+         "(def- h" n "-c ((x i64)) -> i64 (if (> x 100) (- x " n ") (h" n "-b x)))\n"
+         "(def- h" n "-d ((x i64) (y i64)) -> i64 (+ (h" n "-c x) (h" n "-a y)))\n")))
+
+;; A 10-module, 30-function app: State and its ADT, constants, six helper modules, logic and entries.
+(def- modules-app () -> (list (pair str str))
+  (list (cons "state.aln" "(data Mode (Idle) (Busy (n i64)))\n(struct State (count i64) (mode Mode))\n")
+        (cons "consts.aln" (cat "(struct Pt (x i64) (y i64))\n(def- STEP () -> i64 1)\n"
+                                "(def- pt-sum ((p Pt)) -> i64 (+ (Pt-x p) (Pt-y p)))\n"))
+        (cons "h2.aln" (helper-module 2))
+        (cons "h3.aln" (helper-module 3))
+        (cons "h4.aln" (helper-module 4))
+        (cons "h5.aln" (helper-module 5))
+        (cons "h6.aln" (helper-module 6))
+        (cons "h7.aln" (helper-module 7))
+        (cons "logic.aln" (cat "(def- bump ((s State)) -> State\n"
+                               "  (make-State (+ (State-count s) (h2-d (STEP) (pt-sum (make-Pt 1 2)))) (Busy (h7-c 3))))\n"))
+        (cons "app.aln" (cat "(def init () -> State (make-State 0 (Idle)))\n"
+                             "(def update ((s State) (ev Event)) (cons (if (= (ev-handler-id ev) 1) (bump s) s) nil))\n"
+                             "(def view ((s State))\n"
+                             "  (v-text 1 (default-style) (int->str (+ (h3-a (State-count s)) (h4-b 1) (h5-c 2) (h6-d 3 4)))))\n"))))
+
+;; Replace text in the named module only, leaving every other module's bytes and hash intact.
+(def- edit-mod ((mods (list (pair str str))) (name str) (old str) (new str)) -> (list (pair str str))
+  (if (null mods) nil
+    (let ((m (car mods)))
+      (require (cat "edit-mod target text in " name) (or (not (equal (car m) name)) (s/contains (cdr m) old)))
+      (cons (if (equal (car m) name) (cons name (s/replace-all (cdr m) old new)) m)
+            (edit-mod (cdr mods) name old new)))))
+
+;; A failed module edit must report exactly the cold diagnostic of the joined program.
+(def- expect-mod-error ((label str) (sess inc/IncSession) (mods (list (pair str str)))) -> nil
+  (match (inc/inc-update-modules sess mods)
+    ((inc/IncOk _ _ _ _) (error (cat label ": edit unexpectedly succeeded")))
+    ((inc/IncErr c msg)
+     (match (bc/bc-compile-src (inc/inc-join-modules mods))
+       ((bc/BcErr d other) (require label (and (= c d) (equal msg other))))
+       (_ (error (cat label ": cold compile succeeded")))))))
+
+;; Time warm one-function module edits; the median keeps one preemption from failing the run.
+(def- module-samples ((sess inc/IncSession) (mods (list (pair str str))) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (= n 0) acc
+    (let* ((t0 (sys-time-ns))
+           (r (inc/inc-update-modules sess mods))
+           (dt (- (sys-time-ns) t0)))
+      (progn
+        (expect "timed module edit" r (inc/INC-MODE-FAST) 1)
+        (module-samples sess mods (- n 1) (cons dt acc))))))
+
+;; State struct, State ADT and field edits rebuild with SCHEMA; the new session resumes FAST edits.
+(def- test-module-schema ((sess inc/IncSession) (mods (list (pair str str)))) -> nil
+  (let* ((field (edit-mod (edit-mod (edit-mod mods "state.aln" "(mode Mode))" "(mode Mode) (hits i64))")
+                            "app.aln" "(make-State 0 (Idle))" "(make-State 0 (Idle) 0)")
+                  "logic.aln" "(Busy (h7-c 3))))" "(Busy (h7-c 3)) 1))"))
+         (r (expect "module State field addition" (inc/inc-update-modules sess field) (inc/INC-MODE-SCHEMA) 30))
+         (after (edit-mod field "h4.aln" "(* (h4-a x) 2)" "(* (h4-a x) 4)"))
+         (fast (expect "body edit after schema rebuild" (inc/inc-update-modules (at r 0) after) (inc/INC-MODE-FAST) 1)))
+    (progn
+      (require "schema image is the cold image" (equal (at r 1) (bc/bc-ok-bytes (bc/bc-compile-src (inc/inc-join-modules field)))))
+      (check-delta (at fast 2) (at r 1) (at fast 1) 1 0 0)
+      (expect "module State ADT constructor addition"
+        (inc/inc-update-modules sess (edit-mod mods "state.aln" "(Busy (n i64))" "(Busy (n i64)) (Done)")) (inc/INC-MODE-SCHEMA) 30)
+      (expect "module State field rename"
+        (inc/inc-update-modules sess
+          (edit-mod (edit-mod (edit-mod mods "state.aln" "(count i64)" "(total i64)") "logic.aln" "State-count" "State-total")
+            "app.aln" "State-count" "State-total"))
+        (inc/INC-MODE-SCHEMA) 30)
+      nil)))
+
+;; Hash-skipped modules, per-def reuse across edited modules, layout changes and cold diagnostics.
+(def- test-modules ((dir str)) -> (list str) (!io !fs)
+  (let* ((mods (modules-app))
+         (joined (inc/inc-join-modules mods))
+         (base (expect "10-module cold" (inc/inc-compile-modules mods) (inc/INC-MODE-FULL) 30))
+         (sess (at base 0))
+         (ambc (at base 1))
+         (single (expect "joined single-file cold" (inc/inc-init joined) (inc/INC-MODE-FULL) 30))
+         (body (edit-mod mods "h5.aln" "(+ x 5)" "(+ x 55)"))
+         (r1 (expect "one module body edit" (inc/inc-update-modules sess body) (inc/INC-MODE-FAST) 1))
+         (s1 (expect "same edit via one source" (inc/inc-update (at single 0) (inc/inc-join-modules body)) (inc/INC-MODE-FAST) 1))
+         (two (edit-mod body "h2.aln" "(+ x 2)" "(+ x 22)"))
+         (r2 (expect "chained edit in another module" (inc/inc-update-modules (at r1 0) two) (inc/INC-MODE-FAST) 1))
+         (r3 (expect "two modules at once" (inc/inc-update-modules sess two) (inc/INC-MODE-FAST) 2))
+         (samples (s/sort-i64s (module-samples sess body 11 nil)))
+         (fast (nth 5 samples)))
+    (progn
+      (require "modules cold image equals joined cold image" (equal ambc (bc/bc-ok-bytes (bc/bc-compile-src joined))))
+      (require "modules match the single-source session" (and (equal ambc (at single 1)) (equal (at r1 1) (at s1 1))))
+      (check-delta (at r1 2) ambc (at r1 1) 1 0 0)
+      (check-delta (at r2 2) (at r1 1) (at r2 1) 1 0 0)
+      (check-delta (at r3 2) ambc (at r3 1) 2 0 0)
+      (require "chained and combined module edits agree" (equal (at r2 1) (at r3 1)))
+      (require "unchanged modules are a no-op"
+        (equal ambc (at (expect "identical modules" (inc/inc-update-modules sess mods) (inc/INC-MODE-NOOP) 0) 1)))
+      (expect "comment-only module edit" (inc/inc-update-modules sess (edit-mod mods "h6.aln" ";; helpers 6" ";; NEW (\n")) (inc/INC-MODE-NOOP) 0)
+      (expect "constant value edit" (inc/inc-update-modules sess (edit-mod mods "consts.aln" "-> i64 1)" "-> i64 2)")) (inc/INC-MODE-FAST) 1)
+      (expect "module rename" (inc/inc-update-modules sess (cons (cons "state2.aln" (cdr (car mods))) (cdr mods))) (inc/INC-MODE-FULL) 30)
+      (expect "helper module reorder"
+        (inc/inc-update-modules sess (append (list (nth 0 mods) (nth 1 mods) (nth 3 mods) (nth 2 mods)) (cdr (cdr (cdr (cdr mods))))))
+        (inc/INC-MODE-FULL) 30)
+      (expect "State module reorder renumbers types"
+        (inc/inc-update-modules sess (cons (car (cdr mods)) (cons (car mods) (cdr (cdr mods))))) (inc/INC-MODE-SCHEMA) 30)
+      (expect "module added" (inc/inc-update-modules sess (append mods (list (cons "extra.aln" "(def- extra () -> i64 0)\n")))) (inc/INC-MODE-FULL) 31)
+      (expect "form added inside a module" (inc/inc-update-modules sess (edit-mod mods "h3.aln" ";; helpers 3" "(def- h3-z () -> i64 0)")) (inc/INC-MODE-FULL) 31)
+      (expect "visibility change inside a module" (inc/inc-update-modules sess (edit-mod mods "h7.aln" "(def- h7-c " "(def h7-c ")) (inc/INC-MODE-FULL) 30)
+      (expect "single-file session adopts modules cold" (inc/inc-update-modules (at single 0) mods) (inc/INC-MODE-FULL) 30)
+      (expect "module session takes a joined single-source edit" (inc/inc-update sess (inc/inc-join-modules body)) (inc/INC-MODE-FAST) 1)
+      (expect-mod-error "empty module list" sess nil)
+      (test-module-schema sess mods)
+      (expect-mod-error "module syntax error" sess (edit-mod body "h3.aln" "(+ x 3)" "(+ x 3"))
+      (expect-mod-error "module type error" sess (edit-mod body "h4.aln" "((x i64)) -> i64 (+ x 4)" "((x Nope)) -> i64 (+ x 4)"))
+      (expect "module recover on original snapshot" (inc/inc-update-modules sess body) (inc/INC-MODE-FAST) 1)
+      (print (cat "10-module / 30-function app: median one-function edit " (str fast) " ns"))
+      (require "10-module single function edit under 0.5 ms" (< fast 500000))
+      (list (save-pair (cat dir "/modules-body") (at r1 1) (inc/inc-join-modules body))
+            (save-pair (cat dir "/modules-multi") (at r3 1) (inc/inc-join-modules two))))))
+
 ;; C oracle: verify both binaries and compare committed AMBP frames from the same viewport trace.
 (def- vm-driver () -> str
   (cat
@@ -396,6 +519,8 @@
     (test-compaction)
     (test-scaling)
     (let ((pairs (append
+                   (test-modules dir)
+                   (append
                    (app-edits dir "examples/touch/counter.aln" "counter" 3
                      "37156bbfa7282a27dc4609f5cf3b9f1b4d1d9408f141c8aaabe8e3502017630d"
                      "(make-State 0)" "(make-State 1)" "\"Count: \"")
@@ -405,7 +530,7 @@
                        "(make-State 10000)" "(make-State 9999)" "\"Pulse \"")
                      (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 42
                        "aaf9955da91ec9188345928dbb6db0f9d877f7f47250afd290c6a0ab8e88c479"
-                       "(vec -1 256 0 0 256" "(vec -1 257 0 0 256" "\"Europa\"")))))
+                       "(vec -1 256 0 0 256" "(vec -1 257 0 0 256" "\"Europa\""))))))
       (print "[PASS] Incremental compiler, AMDP wire, and scaling")
       (vm-tests dir pairs))))
 

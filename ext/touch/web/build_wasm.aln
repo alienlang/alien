@@ -107,13 +107,18 @@
                      (= (len elems) (at targets 1))) "unsupported table initializer")
           (at targets 0))))))
 
-;; The public ABI is exact, not a required subset.
+;; The public ABI is exact, not a required subset. Dev adds hot reload, AMDP
+;; delta application and the AmDevTape gesture-replay entrypoints.
 (def- expected-exports ((dev bool)) -> (list str)
   (let ((base (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap"
                     "load_bytecode" "step" "provide_measures" "commit" "abort" "emit_recovery_reset"
                     "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch"
                     "committed_frame_seq")))
-    (prefix-names "am_wasm_" (if dev (cons "hot_reload" base) base))))
+    (prefix-names "am_wasm_"
+      (if dev
+        (append (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count"
+                      "tape_replay_reload") base)
+        base))))
 
 ;; Exact wasm32 signatures, with 7e = i64 token and 7f = i32.
 (def- abi-type ((name str)) -> (tuple str str)
@@ -123,7 +128,8 @@
             ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step")) "7f")
             ((includes name '("am_wasm_provide_measures" "am_wasm_abort")) "7e7f")
             ((equal name "am_wasm_commit") "7e")
-            ((equal name "am_wasm_hot_reload") "7f7f")
+            ((includes name '("am_wasm_hot_reload" "am_wasm_apply_delta" "am_wasm_tape_replay_reload")) "7f7f")
+            ((equal name "am_wasm_hot_reload_live") "7f7f7f")
             (t ""))))
     (tuple args (if (equal name "am_wasm_destroy") "" "7f"))))
 
@@ -278,6 +284,20 @@
           (witness-bytes b q q names (cons (framed callee) (cons (framed (sub b start p)) acc))))
         (witness-bytes b q start names acc)))))
 
+;; Dev-only witnesses: the AMST codec walks plus the depth-guarded structural
+;; State migration (mig_val, mig_synth_default) linked by am_wasm_hot_reload_live
+;; and am_wasm_tape_replay_reload.
+(def- dev-witnesses () -> (list (tuple str str))
+  (list (tuple "dec_direct" "b0a87e347fafa7d4987fdfcfef5c5074aaf634f8c241f92b983f5c9555fdca4f")
+        (tuple "dec_generic" "62ca7d53903fe728be7d7e98a229e34210a762258dd3c7804bc500f26ca00f86")
+        (tuple "enc_val" "e6c2cafeb3d6233318ff2b1b03095b2b82e73de5ce4afdb9d457692b8c1f98b5")
+        (tuple "mig_val" "be7734cce9d8f083e69af857aa5aabcbefc9b015aebe8841e289f9c960db65f6")
+        (tuple "mig_synth_default" "f15a20de76233d2e6f6fb41af3571c0740452fa00c7bbdff306d9ab93d18f65b")))
+
+;; Add each (name, digest) witness to a proof map.
+(def- put-witnesses ((m (map str str)) (ws (list (tuple str str)))) -> (map str str)
+  (if (null ws) m (put-witnesses (put m (at (car ws) 0) (at (car ws) 1)) (cdr ws))))
+
 ;; Linked guard witnesses for the reviewed LLVM code shape. These include the
 ;; producers of the validated flat layout tree used by the recursive passes.
 ;; Re-audit changed instructions before adding a new compiler/core witness.
@@ -299,11 +319,7 @@
                "rec_postorder_from" "a96981ba9aa5649fbc27a1b5efccadcf82a23e9cdc9b54a241107e8bf699f32e"
                "rec_preorder_from" "7863a576e57ce43ad96a0645cba6a1a99a55d110d3f98f59ba2e2cf16d3d4eba"
                "val_eq_rec" "832f6c4651a8e9e67373e19ae343f71b0bd60a7b93b493c27efcd4cb42086abb")))
-    (if dev
-      (put (put (put base "dec_direct" "b0a87e347fafa7d4987fdfcfef5c5074aaf634f8c241f92b983f5c9555fdca4f")
-                "dec_generic" "62ca7d53903fe728be7d7e98a229e34210a762258dd3c7804bc500f26ca00f86")
-           "enc_val" "e6c2cafeb3d6233318ff2b1b03095b2b82e73de5ce4afdb9d457692b8c1f98b5")
-      base)))
+    (if dev (put-witnesses base (dev-witnesses)) base)))
 
 ;; Bind each bounded edge to verified linked instructions, not just a symbol.
 (def- check-witness ((proofs (map str str)) (left (map str str)) (name str) (b str) (entry i64)
@@ -338,7 +354,7 @@
 ;; frame. Walks without a local guard run only over the validated layout tree.
 (def- recursion-frames ((name str)) -> i64
   (cond
-    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
+    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic" "mig_val" "mig_synth_default")) 66)
     ((equal name "val_eq_rec") 258)
     ((includes name '("lay_round1" "lay_intrinsic_w" "lay_assign_w" "lay_round2" "lay_intrinsic_h" "lay_assign_h")) 258)
     ((includes name '("rec_match_children" "rec_preorder_from" "rec_postorder_from")) 260)
@@ -347,11 +363,14 @@
 ;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
+;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
+;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "e2019cbb3aaec39c88b71d87ea4079c773a899abc9fccae7238adba8d13fea59")
         (tuple "am_reconcile.c" "b814f647b673eec6ce26bf5574c05df7d1223847853c8d1050cf1126c8c53f12")
         (tuple "am_vm.c" "03e6c0196008a9fc6620e8e52bcdc5b9c0270737dff8b7631c27a154f7bdb39f")
-        (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")))
+        (tuple "am_codec.c" "f9d005c4c2dadfd45a595126a9984e61412a8ea2dcfe64e532d3a1062221fab1")
+        (tuple "am_reload.c" "63049b97ab1cc5deb050efd5fdcd46afe5a79500f3bb2fe004293717a18f5bc7")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

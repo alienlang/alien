@@ -13,6 +13,9 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import com.alien.touch.AlienTouchHost;
+import com.alien.touch.AmProtocol;
+
 import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.EOFException;
@@ -50,6 +53,86 @@ public final class AlienDevPushClient implements Closeable {
         void onDeltaAmdp(long seq, byte[] amdp);
         void onDiagError(long seq, String message);
         void onReplayAmbc(long seq, byte[] ambc);
+    }
+
+    /**
+     * Routes KIND_REPLAY_AMBC to the host's recorded gesture tape: replays the tape
+     * against the new AMBC when it holds turns, otherwise falls back to a live reload.
+     */
+    public static int dispatchReplay(AlienTouchHost host, byte[] ambc, int flags) {
+        if (host == null || ambc == null || ambc.length == 0) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        return host.gestureTapeCount() > 0
+            ? host.hotReloadReplayTape(ambc, flags)
+            : host.hotReloadLive(ambc, flags);
+    }
+
+    /**
+     * Ready-made Listener binding every AMDV kind to a dev AlienTouchHost: FULL_AMBC
+     * live-reloads, DELTA_AMDP patches the last applied AMBC, REPLAY_AMBC replays the
+     * gesture tape (see dispatchReplay), and DIAG_ERR shows the non-destructive HUD.
+     */
+    public static class HostListener implements Listener {
+        private final AlienTouchHost host;
+        private final FrameLayout hudRoot;
+        private final int flags;
+        private byte[] lastAmbc;
+
+        public HostListener(AlienTouchHost host, FrameLayout hudRoot, byte[] initialAmbc) {
+            this(host, hudRoot, initialAmbc,
+                AlienTouchHost.RELOAD_FLAG_DIFF | AlienTouchHost.RELOAD_FLAG_AUTO_MIGRATE);
+        }
+
+        public HostListener(AlienTouchHost host, FrameLayout hudRoot, byte[] initialAmbc, int flags) {
+            if (host == null) {
+                throw new IllegalArgumentException("host must not be null");
+            }
+            this.host = host;
+            this.hudRoot = hudRoot;
+            this.lastAmbc = initialAmbc;
+            this.flags = flags;
+        }
+
+        /** Last AMBC the host accepted; the base for the next DELTA_AMDP frame. */
+        public byte[] lastAmbc() {
+            return lastAmbc;
+        }
+
+        private void finish(long seq, byte[] ambc, int rc, String what) {
+            if (rc == AmProtocol.AM_OK) {
+                lastAmbc = ambc;
+                clearErrorHud(hudRoot);
+            } else {
+                attachErrorHud(hudRoot, what + " seq " + seq + " failed (rc=" + rc + ")");
+            }
+        }
+
+        @Override
+        public void onFullAmbc(long seq, byte[] ambc) {
+            finish(seq, ambc, host.hotReloadLive(ambc, flags), "reload");
+        }
+
+        @Override
+        public void onDeltaAmdp(long seq, byte[] amdp) {
+            byte[] base = lastAmbc;
+            byte[] ambc = base == null ? null : AlienTouchHost.applyDeltaAmdp(base, amdp);
+            if (ambc == null) {
+                attachErrorHud(hudRoot, "delta seq " + seq + " does not apply to the current AMBC");
+                return;
+            }
+            finish(seq, ambc, host.hotReloadLive(ambc, flags), "delta reload");
+        }
+
+        @Override
+        public void onDiagError(long seq, String message) {
+            attachErrorHud(hudRoot, message);
+        }
+
+        @Override
+        public void onReplayAmbc(long seq, byte[] ambc) {
+            finish(seq, ambc, dispatchReplay(host, ambc, flags), "gesture replay");
+        }
     }
 
     /** Decoded AMDV v1 binary frame. */

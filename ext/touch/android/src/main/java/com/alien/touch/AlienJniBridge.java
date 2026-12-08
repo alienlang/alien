@@ -8,6 +8,10 @@ package com.alien.touch;
  *   nativeStep, nativeProvideMeasures, nativeEmitRecoveryReset, nativeCommit,
  *   nativeReadEffects, nativeAckEffects, nativeAbort, nativeDestroy.
  *
+ * Dev-only AmDevTape gesture replay (absent, like nativeHotReload, from
+ * -DALIEN_TOUCH_RELEASE / -DALIEN_TOUCH_AOT_ONLY libraries):
+ *   nativeTapeStart, nativeTapeStop, nativeTapeCount, nativeTapeReplayReload.
+ *
  * Lifetime contract:
  *   - Every handle returned by nativeCreate() is bound to the creating thread (owner UI thread).
  *   - A valid handle cannot be used from a different thread, even after owner-thread exit.
@@ -203,6 +207,29 @@ public final class AlienJniBridge {
         return adoptResponse(handle, meta, payload, receipts);
     }
 
+    /** Dev-only: checkpoint committed State and record each committed step turn. */
+    public static int startGestureTape(long handle) {
+        return nativeTapeStart(handle);
+    }
+
+    /** Dev-only: stop recording; the tape stays available for replay. */
+    public static int stopGestureTape(long handle) {
+        return nativeTapeStop(handle);
+    }
+
+    /** Dev-only: number of recorded turns, or a negative AM_ERR_* status. */
+    public static int gestureTapeCount(long handle) {
+        return nativeTapeCount(handle);
+    }
+
+    /** Dev-only: replay the recorded tape against new AMBC and stage the final patch. */
+    public static StepResponse hotReloadReplayTape(long handle, byte[] ambc, int flags) {
+        long[] meta = new long[META_LEN];
+        int[] receipts = new int[RECEIPTS_BUF_LEN];
+        byte[] payload = nativeTapeReplayReload(handle, ambc, flags, meta, receipts);
+        return adoptResponse(handle, meta, payload, receipts);
+    }
+
     /* ---------------------------------------------------------------------- */
     /* feat-compact-slab: AmSlabConfig tier enum passed to nativeCreateWithTier */
     /* ---------------------------------------------------------------------- */
@@ -232,6 +259,11 @@ public final class AlienJniBridge {
     public static native byte[]  nativeHotReloadLive(long handle, byte[] ambc, byte[] optViewportAmev,
                                                      int flags, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeApplyDeltaAmdp(byte[] baseAmbc, byte[] amdp);
+    public static native int     nativeTapeStart(long handle);
+    public static native int     nativeTapeStop(long handle);
+    public static native int     nativeTapeCount(long handle);
+    public static native byte[]  nativeTapeReplayReload(long handle, byte[] ambc, int flags,
+                                                        long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeStep(long handle, byte[] amev, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeProvideMeasures(long handle, long token, byte[] ammr,
                                                        long[] outMeta, int[] outReceipts);

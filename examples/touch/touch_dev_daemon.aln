@@ -2,12 +2,14 @@
 ;;; examples/touch/touch_dev_daemon.aln -- Sub-5 ms In-the-Zone resident dev daemon.
 ;;; Keeps touch.inc_compile IncSession hot in RAM, wakes on kernel inotify/kqueue
 ;;; events from touch_dev_posix push-hub, compiles touched functions in <0.5 ms,
-;;; and broadcasts AMDV v1 frames (FULL_AMBC, DELTA_AMDP, or non-destructive
-;;; DIAG_ERR) to all connected iOS / Android / Web dev hosts over persistent TCP.
+;;; and broadcasts AMDV v1 frames (FULL_AMBC, DELTA_AMDP, REPLAY_AMBC, or
+;;; non-destructive DIAG_ERR) to all connected iOS / Android / Web dev hosts over
+;;; persistent TCP. With --replay every successful edit ships the full AMBC as
+;;; REPLAY_AMBC, so each host re-runs its recorded AmDevTape gestures against it.
 ;;;
 ;;; Usage:
 ;;;   ./build/alien --file examples/touch/touch_dev_daemon.aln --lib-dir lib -O2 --bin /tmp/touch_dev_daemon
-;;;   /tmp/touch_dev_daemon APP.aln --port 8765 --tool /path/to/touch_dev_posix [--delta] [--once]
+;;;   /tmp/touch_dev_daemon APP.aln --port 8765 --tool /path/to/touch_dev_posix [--delta] [--replay] [--once]
 
 (import sh :as sh)
 (import str :as s)
@@ -16,6 +18,8 @@
 (def- AMDV-FULL () -> i64 1)
 (def- AMDV-DELTA () -> i64 2)
 (def- AMDV-DIAG () -> i64 3)
+;; Full AMBC that hosts apply by replaying their recorded gesture tape (AMDV_KIND_REPLAY_AMBC).
+(def- AMDV-REPLAY () -> i64 4)
 
 (def- arg-val ((argv (list str)) (flag str) (default str)) -> str
   (cond
@@ -52,8 +56,23 @@
       nil)
     (read-ok-ack proc nil)))
 
+;; Pick the AMDV frame kind for a published edit: replay wins, then a FAST delta, else full AMBC.
+(def- edit-kind ((replay bool) (use-delta bool)) -> i64
+  (cond
+    (replay (AMDV-REPLAY))
+    (use-delta (AMDV-DELTA))
+    (t (AMDV-FULL))))
+
+;; Short log name for an AMDV payload kind.
+(def- kind-name ((kind i64)) -> str
+  (cond
+    ((= kind (AMDV-REPLAY)) "replay")
+    ((= kind (AMDV-DELTA)) "amdp")
+    (t "ambc")))
+
+;; Serve push-hub watch events: recompile the app and broadcast one AMDV frame per published edit.
 (def- daemon-loop ((proc i64) (app-path str) (sess ic/IncSession) (seq i64)
-                   (once bool) (prefer-delta bool) (queued-line (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+                   (once bool) (prefer-delta bool) (replay bool) (queued-line (? str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((line (if (null queued-line) (proc-read-line proc) queued-line)))
     (cond
       ((null line) 0)
@@ -71,17 +90,17 @@
                    (next-w (cdr ar)))
               (print (cat "[dev] seq=" (str seq) " mode=err watch_us=" watch-us
                           " compile_us=" (str compile-us) " ack=" (if (null ack) "eof" ack)))
-              (if once 0 (daemon-loop proc app-path sess (+ seq 1) once prefer-delta next-w))))
+              (if once 0 (daemon-loop proc app-path sess (+ seq 1) once prefer-delta replay next-w))))
            ((ic/IncOk next-sess ambc amdp stats)
             (let ((m (ic/incstats-mode stats)))
               (if (= m (ic/INC-MODE-NOOP))
                 (progn
                   (print (cat "[dev] seq=" (str seq) " mode=noop watch_us=" watch-us
                               " compile_us=" (str compile-us)))
-                  (if once 0 (daemon-loop proc app-path next-sess seq once prefer-delta nil)))
-                (let* ((use-delta (and prefer-delta (= m (ic/INC-MODE-FAST)) (> (len amdp) 0)))
-                       (kind (if use-delta (AMDV-DELTA) (AMDV-FULL)))
-                       (wire (if use-delta amdp ambc))
+                  (if once 0 (daemon-loop proc app-path next-sess seq once prefer-delta replay nil)))
+                (let* ((use-delta (and prefer-delta (not replay) (= m (ic/INC-MODE-FAST)) (> (len amdp) 0)))
+                       (kind (edit-kind replay use-delta))
+                       (wire (if (= kind (AMDV-DELTA)) amdp ambc))
                        (ar (send-frame proc kind seq wire))
                        (ack (car ar))
                        (next-w (cdr ar)))
@@ -90,24 +109,25 @@
                               " watch_us=" watch-us
                               " compile_us=" (str compile-us)
                               " wire_bytes=" (str (len wire))
-                              " kind=" (if use-delta "amdp" "ambc")
+                              " kind=" (kind-name kind)
                               " ack=" (if (null ack) "eof" ack)))
                   (if once
                     0
-                    (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta next-w)))))))))
-      (t (daemon-loop proc app-path sess seq once prefer-delta nil)))))
+                    (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta replay next-w)))))))))
+      (t (daemon-loop proc app-path sess seq once prefer-delta replay nil)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((argv (sys-argv)))
     (if (or (null argv) (null (cdr argv)) (has-flag argv "--help"))
       (progn
-        (print "usage: touch_dev_daemon APP.aln --port PORT --tool PATH [--delta] [--once]")
+        (print "usage: touch_dev_daemon APP.aln --port PORT --tool PATH [--delta] [--replay] [--once]")
         (if (has-flag argv "--help") 0 2))
       (let* ((app-path (cadr argv))
              (port (arg-val argv "--port" "8765"))
              (tool (arg-val argv "--tool" ""))
              (once (has-flag argv "--once"))
              (prefer-delta (has-flag argv "--delta"))
+             (replay (has-flag argv "--replay"))
              (src0 (sh/read-file-or app-path "")))
         (if (or (equal tool "") (equal src0 ""))
           (progn (print-err "touch_dev_daemon: missing readable APP.aln or --tool path") 2)
@@ -124,8 +144,9 @@
                    (progn (print-err "push-hub failed to start") (proc-write proc "Q\n") (proc-wait proc) 1)
                    (progn
                      (print (cat "[dev] ready " ready " cold_us=" (str cold-us)
-                                 " ambc_bytes=" (str (len ambc0)) " app=" app-path))
-                     (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta nil)))
+                                 " ambc_bytes=" (str (len ambc0)) " app=" app-path
+                                 (if replay " replay=on" "")))
+                     (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta replay nil)))
                        (proc-write proc "Q\n")
                        (proc-wait proc)
                        rc))))))))))))

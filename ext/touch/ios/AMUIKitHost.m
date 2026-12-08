@@ -2376,6 +2376,29 @@ AMUIKitOps am_uikit_host_ops(void) {
   UIView *existing = [self.view viewWithTag:90142];
   if (existing) [existing removeFromSuperview];
 }
+- (int)startGestureTape {
+  return _alienHost ? am_ios_host_tape_start(_alienHost) : AM_ERR_INVALID;
+}
+- (void)stopGestureTape {
+  if (_alienHost) (void)am_ios_host_tape_stop(_alienHost);
+}
+- (uint32_t)gestureTapeCount {
+  return _alienHost ? am_ios_host_tape_count(_alienHost) : 0U;
+}
+- (int)hotReloadReplayTapeWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
+  if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  AmTapeReplayReport rep;
+  int rc = am_ios_host_tape_replay_reload(_alienHost, d.bytes, d.length, flags, &rep);
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  } else if (rep.failed_turn_idx >= 0) {
+    /* The host rolled back; keep the last good UI and name the trapping turn. */
+    [self showDevErrorHud:[NSString stringWithFormat:@"gesture replay trapped at turn %d (rc=%d)",
+                                                     (int)rep.failed_turn_idx, rc]];
+  }
+  return rc;
+}
 #endif
 - (void)gestureLongPress:(UILongPressGestureRecognizer *)g {
   if (g.state != UIGestureRecognizerStateBegan) return;
