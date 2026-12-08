@@ -19,6 +19,7 @@ static int ampk_name_eq(const char *a, const char *b) {
 }
 
 const ampk_tier *ampk_find_tier(const char *name) {
+    if (name == 0) return 0;
     for (size_t i = 0; i < sizeof ampk_tiers / sizeof ampk_tiers[0]; i++) {
         if (ampk_name_eq(ampk_tiers[i]->name, name)) return ampk_tiers[i];
     }

@@ -15,6 +15,12 @@ typedef struct {
 } env_case;
 
 #define CONTRACT_CONTROL HX_CONTRACT_CONTROL
+/* The invalid-operation flag: FPSR.IOC (bit 0) on AArch64, MXCSR.IE (bit 0) on x86-64. */
+#if defined(__aarch64__)
+#define HX_INVALID_BITS(control, status) ((status) & 1u)
+#else
+#define HX_INVALID_BITS(control, status) ((control) & 1u)
+#endif
 #define raw_set hx_fenv_set
 
 #if defined(__aarch64__)
@@ -43,12 +49,15 @@ static const env_case k_cases[] = {
 static volatile float v_tiny[2] = {0x1p-126f, 0.5f};
 static volatile float v_sub[2] = {0x1p-127f, 2.0f};
 static volatile float v_round[4] = {1.0f, 0x1.8p-24f, 1.0f, 1.0f};
-static volatile float v_tie[4] = {1.0f, 0x1p-24f, 1.0f, 0.5f};
+static volatile float v_tie[4] = {1.0f, 0x1p-24f, 1.0f, 1.0f};
 static volatile float v_nan;
+static volatile uint32_t v_snan_bits = 0x7F800001u;
 static volatile float v_big = 1e38f;
 
 typedef struct {
     uint64_t control_in;
+    int snan_status;
+    uint64_t invalid_raised;
     uint32_t tiny, sub, round, tie;
     int nonfinite, range;
 } probe_out;
@@ -56,8 +65,16 @@ typedef struct {
 static void run_probes(const ampk_tier *t, probe_out *o) {
     float a[2], b[2], x[32];
     uint8_t blk[AMPK_A8_32_BYTES];
-    uint64_t status_in;
+    uint64_t status_in, c_before, s_before, c_after, s_after;
     ampk_fenv_read(&o->control_in, &status_in);
+    /* First probe: a signaling NaN block must fail without raising the invalid flag (Sections 5.2 and 5.4:
+     * no floating-point instruction touches an input before the finiteness check). */
+    for (int i = 0; i < 32; i++) x[i] = 1.0f;
+    x[5] = ampk_bits_f32(v_snan_bits);
+    ampk_fenv_read(&c_before, &s_before);
+    o->snan_status = t->quant_a8_32(x, 32, blk);
+    ampk_fenv_read(&c_after, &s_after);
+    o->invalid_raised = (HX_INVALID_BITS(c_after, s_after) & ~HX_INVALID_BITS(c_before, s_before)) != 0;
     a[0] = v_tiny[0];
     b[0] = v_tiny[1];
     o->tiny = ampk_f32_bits(t->dot_f32(a, b, 1));
@@ -109,10 +126,12 @@ static int run_case(const ampk_tier *t, const env_case *c) {
     raw_set(CONTRACT_CONTROL, 0); /* sane state before any reporting */
     int bad = 0;
     bad += expect(c->label, "control inside", o.control_in, CONTRACT_CONTROL);
+    bad += expect(c->label, "signaling NaN status", (uint64_t)o.snan_status, AMPK_ERR_NONFINITE);
+    bad += expect(c->label, "invalid flag raised by a signaling NaN input", o.invalid_raised, 0);
     bad += expect(c->label, "2^-126 * 0.5 (no flush)", o.tiny, 0x00400000u);
     bad += expect(c->label, "2^-127 * 2 (no denormals-are-zero)", o.sub, 0x00800000u);
     bad += expect(c->label, "1 + 1.5 * 2^-24 (nearest even)", o.round, 0x3F800001u);
-    bad += expect(c->label, "1 + 0.5 * 2^-24 (ties to even, not up)", o.tie, 0x3F800000u);
+    bad += expect(c->label, "1 + 2^-24, an exact tie (to even, not up)", o.tie, 0x3F800000u);
     bad += expect(c->label, "NaN input status", (uint64_t)o.nonfinite, AMPK_ERR_NONFINITE);
     bad += expect(c->label, "scale overflow status", (uint64_t)o.range, AMPK_ERR_RANGE);
     bad += expect(c->label, "control after", c2, c0);
