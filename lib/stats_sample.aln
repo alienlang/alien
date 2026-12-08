@@ -394,7 +394,7 @@
       (t (init-idx (i32-vec-set v i i) (fx+ i 1) size))))
 
   ;; Merges two adjacent index runs ordered by xs[idx], preserving original order within ties.
-  (def- merge-idx-run ((xs f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64)
+  (def- merge-idx-run ((xs &f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64)
                        (a i64) (mid i64) (b i64) (end i64) (i i64)) -> i32-vec
     (cond
       ((and (fx= i end) (fx= end size)) (sort-idx-pass xs dst src size (fx* run 2) 0))
@@ -407,14 +407,14 @@
            (merge-idx-run xs src (i32-vec-set dst i id) size run a mid (fx+ b 1) end (fx+ i 1))))))
 
   ;; Stable bottom-up index merge sort using two packed i32-vec buffers (zero cons or boxed floats).
-  (def- sort-idx-pass ((xs f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64) (i i64)) -> i32-vec
+  (def- sort-idx-pass ((xs &f64-vec) (src !i32-vec) (dst !i32-vec) (size i64) (run i64) (i i64)) -> i32-vec
     (if (fx>= run size) src
       (let* ((m (fx+ i run)) (e (fx+ m run))
              (mid (if (fx< m size) m size)) (end (if (fx< e size) e size)))
         (merge-idx-run xs src dst size run i mid mid end i))))
 
   ;; Finds the exclusive end of a tie run starting at j in the sorted index vector.
-  (def- tie-end ((xs f64-vec) (ord i32-vec) (val f64) (j i64) (size i64)) -> i64
+  (def- tie-end ((xs &f64-vec) (ord i32-vec) (val f64) (j i64) (size i64)) -> i64
     (if (and (fx< j size) (f64= (f64-vec-ref xs (i32-vec-ref ord j)) val))
       (tie-end xs ord val (fx+ j 1) size) j))
 
@@ -423,7 +423,7 @@
     (if (fx= j end) v (fill-rank ord (fx+ j 1) end r (f64-vec-set v (i32-vec-ref ord j) r))))
 
   ;; Scans tie runs over the sorted packed indices to produce midranks with zero list allocation.
-  (def- midranks ((xs f64-vec) (ord i32-vec) (i i64) (size i64) (v !f64-vec)) -> f64-vec
+  (def- midranks ((xs &f64-vec) (ord i32-vec) (i i64) (size i64) (v !f64-vec)) -> f64-vec
     (if (fx= i size) v
       (let* ((val (f64-vec-ref xs (i32-vec-ref ord i)))
              (end (tie-end xs ord val (fx+ i 1) size))
@@ -431,22 +431,21 @@
         (midranks xs ord end size (fill-rank ord i end r v)))))
 
   ;; Midranks of one sample: a stable index merge sort, then one tie-run scan.
-  (def- ranks-of ((xs f64-vec) (size i64)) -> f64-vec
+  (def- ranks-of ((xs &f64-vec) (size i64)) -> f64-vec
     (midranks xs (sort-idx-pass xs (init-idx (i32-vec-make size 0) 0 size) (i32-vec-make size 0) size 1 0)
       0 size (n/fresh-f64 size)))
 
   ;; Smallest sample size whose two rankings run as parallel par-let branches (the measured break-even is near 128).
   (def- par-rank-min () -> i64 512)
 
-  ;; Ranks both samples; from par-rank-min lanes the two rankings run as pure par-let branches that share the
-  ;; immutable input vectors in place. The samples are deliberately not &f64-vec borrows: a borrowed par-let anywhere
-  ;; in a module makes every --acr program importing it fail to compile until --acr supports borrowed reads.
-  (def- rank-both ((xs f64-vec) (ys f64-vec) (size i64)) -> (res/Result f64 str)
+  ;; Ranks both samples; from par-rank-min lanes the two rankings run as pure par-let branches that read the
+  ;; borrowed samples (in place on the stock pool, through a private copy on --acr green actors).
+  (def- rank-both ((xs &f64-vec) (ys &f64-vec) (size i64)) -> (res/Result f64 str)
     (if (fx< size (par-rank-min)) (pearson (ranks-of xs size) (ranks-of ys size))
       (par-let ((rx (ranks-of xs size)) (ry (ranks-of ys size))) (pearson rx ry))))
 
   ;; Returns Pearson's r on the two sets of midranks, the tie-aware Spearman coefficient.
-  (def spearman ((xs f64-vec) (ys f64-vec)) -> (res/Result f64 str)
+  (def spearman ((xs &f64-vec) (ys &f64-vec)) -> (res/Result f64 str)
     (let ((size (f64-vec-len xs)))
       (if (and (fx>= size 2) (fx= size (f64-vec-len ys)) (n/finite-vector? xs) (n/finite-vector? ys))
         (rank-both xs ys size)

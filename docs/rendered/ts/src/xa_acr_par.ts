@@ -362,7 +362,7 @@ function xaAcrParSpawnRoutines(): unknown {
                       ],
                       [sym("call-void"), "rt_acr_desc_release", sym("act")],
                       [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0n, -1n],
-                      [sym("ret"), -2n]
+                      [sym("ret"), [sym("if"), [sym("=="), sym("cap_b"), -3n], 0n, -2n]]
                     ]
                   ],
                   [

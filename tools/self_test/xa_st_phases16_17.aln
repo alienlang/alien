@@ -1893,7 +1893,16 @@
     (list (cat "p16e_rej_parlet_stou_" opt-lbl) "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n" (list opt-flag) (list "cannot consume or update the outer unique variable") (cat "Phase16E-rej-parlet-storeuniq-" opt-lbl))
     (list (cat "p16e_rej_parlet_dup_" opt-lbl) "(def f () (par-let ((x 1) (x 2)) x))\n" (list opt-flag) (list "Duplicate binding") (cat "Phase16E-rej-parlet-dup-" opt-lbl))))
 
-;; Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
+;; Return 4 `--acr` rejection cases at a given `-O` level: the ACR runtime accepts read-only `par-let` borrows but still
+;; rejects a branch returning (B1), updating or storing (B2) an outer `!T`, and a closure capturing it.
+(def xat-p16e-acr-reject-cases-at (opt-flag opt-lbl)
+  (list
+    (list (cat "p16e_acr_rej_ret_" opt-lbl) "(def f ((v !vec)) (par-let ((a v) (b (len v))) (+ (len a) b)))\n" (list "--acr" opt-flag) (list "Borrow error: par-let branch 1 cannot return the borrowed variable v") (cat "Phase16E-acr-rej-parlet-ret-" opt-lbl))
+    (list (cat "p16e_acr_rej_mutu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n" (list "--acr" opt-flag) (list "Borrow error: par-let branch 1 cannot consume or update the outer unique variable v") (cat "Phase16E-acr-rej-parlet-mutuniq-" opt-lbl))
+    (list (cat "p16e_acr_rej_stou_" opt-lbl) "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n" (list "--acr" opt-flag) (list "cannot consume or update the outer unique variable") (cat "Phase16E-acr-rej-parlet-storeuniq-" opt-lbl))
+    (list (cat "p16e_acr_rej_capu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n" (list "--acr" opt-flag) (list "Uniqueness error: cannot capture unique variable in closure: v") (cat "Phase16E-acr-rej-parlet-capuniq-" opt-lbl))))
+
+;; Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 42 rejects.
 (def xat-check-p16e (cli-bin comp td) (!io !fs !exec)
   (let* ((exp-conc
           (cat "((t t t t) (t t t t) (72 44 72 36 116 36 204) "
@@ -1933,7 +1942,9 @@
                         (xat-cmd-call-ok cg-b2 "--gc-size" "65536" "p16e-parcg-main" "(360 t t)" "Phase16E-par-cg-180 -O2 GC64K")))
                     (xat-check-cli-rejects-loop cli-bin comp td
                       (append (xat-p16e-reject-cases-at "-O1" "o1")
-                              (xat-p16e-reject-cases-at "-O2" "o2")))))))))))
+                        (append (xat-p16e-reject-cases-at "-O2" "o2")
+                          (append (xat-p16e-acr-reject-cases-at "-O1" "o1")
+                                  (xat-p16e-acr-reject-cases-at "-O2" "o2")))))))))))))
 
 ;; Phase 17: run explicit uniqueness (17A), `with-arena` (17B), pure-by-default/`!caps`/`!dyn` (17C), `recv-match` (17D), and pure concurrency (17E).
 (def xat-run-phase17 (cfg td) (!io !fs !exec)
