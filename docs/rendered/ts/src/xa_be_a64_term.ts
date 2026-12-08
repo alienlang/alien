@@ -2061,9 +2061,7 @@ function xaBeA64LowerTermG2(st: unknown, opstr: unknown, args: unknown, dataMap:
       const __th_2 = xaBeA64StageArgvLoop(targs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
       const __th_3 = xaBeA64EmitImm64(0n, argc, __th_2);
       const __th_4 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_3);
-      const __th_5 = xaBeA64Emit([sym("bl"), "rt_b_error"], __th_4);
-      const __th_6 = xaBeA64ScrubStageSlots(argc, fr, __th_5);
-      return xaBeA64EmitMvFwdEpilogue(fr, __th_6);
+      return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4);
     } else if ((al_equal(kind, "i64") && pairp(tail(args)))) {
       const __th_1 = st;
       const __th_2 = xaBeA64LoadOpGpr(nth(1n, args), 0n, locMap, vmap, fr, null, dataMap, __th_1);

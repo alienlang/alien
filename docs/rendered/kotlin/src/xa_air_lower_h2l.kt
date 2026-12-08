@@ -843,9 +843,9 @@ fun xaAirH2lCloseBlk(term: Any?, st: Any?): Any? {
         f64m.size > 0L &&
         xaAirVHasAttrP(battrs, "cold") != null &&
         xaAirH2lB3SinkTermP(term) != null)
-    val rw = if (b3P != null) xaAirH2lB3BoxAtSinkL(insts0, term, f64m) else Pair(insts0, term)
-    val fblk = if (hdr == null) listOf(null, null, rw.first, rw.second, null) else listOf(hdr[0], hdr[1], rw.first, rw.second, battrs)
-    return xaAirH2lStAddFblk(st, fblk)
+    val rw = if (b3P != null) xaAirH2lB3BoxAtSinkL(insts0, term, f64m, st) else listOf(insts0, term, st)
+    val fblk = if (hdr == null) listOf(null, null, nth(0L, rw), nth(1L, rw), null) else listOf(hdr[0], hdr[1], nth(0L, rw), nth(1L, rw), battrs)
+    return xaAirH2lStAddFblk(nth(2L, rw), fblk)
 }
 
 // Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -2655,14 +2655,15 @@ fun xaAirH2lB3SinkTermP(tm: Any?): Any? {
 }
 
 // Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
-fun xaAirH2lB3BoxArgsL(args: Any?, f64map: Any?, uid: Any?, pre: Any?, acc: Any?): Any? {
+fun xaAirH2lB3BoxArgsL(args: Any?, f64map: Any?, st: Any?, pre: Any?, acc: Any?): Any? {
     if (args == null) {
-        return listOf(pre, reverse(acc), uid)
+        return listOf(pre, reverse(acc), st)
     } else {
         val op = args.first
         if (xaAirVOpTag(op) == "var" && f64map.containsKey(xaAirVOpArg1(op))) {
             val rawv = f64map[xaAirVOpArg1(op)]
-            val bnm = "__b3_lbox_" + uid.toString()
+            val fr = xaAirH2lFreshVal(st)
+            val bnm = fr.first
             val bins = xaAirMkInst(
                 listOf(listOf(bnm, "val")),
                 "call.rt",
@@ -2674,20 +2675,20 @@ fun xaAirH2lB3BoxArgsL(args: Any?, f64map: Any?, uid: Any?, pre: Any?, acc: Any?
             return xaAirH2lB3BoxArgsL(
                 args.second,
                 f64map,
-                uid + 1L,
+                fr.second,
                 Pair(bins, pre),
                 Pair(listOf("var", bnm), acc)
             )
         } else {
-            return xaAirH2lB3BoxArgsL(args.second, f64map, uid, pre, Pair(op, acc))
+            return xaAirH2lB3BoxArgsL(args.second, f64map, st, pre, Pair(op, acc))
         }
     }
 }
 
 // Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
-fun xaAirH2lB3RwInstsL(insts: Any?, f64map: Any?, uid: Any?, acc: Any?): Any? {
+fun xaAirH2lB3RwInstsL(insts: Any?, f64map: Any?, st: Any?, acc: Any?): Any? {
     if (insts == null) {
-        return Pair(reverse(acc), uid)
+        return Pair(reverse(acc), st)
     } else {
         val ins = insts.first
         val op = xaAirInstOp(ins).toString()
@@ -2697,9 +2698,9 @@ fun xaAirH2lB3RwInstsL(insts: Any?, f64map: Any?, uid: Any?, acc: Any?): Any? {
             xaAirVOpTag(args.first) == "imm-sym" &&
             xaAirDualB3SinkP(xaAirVOpArg1(args.first).toString()) != null)
         if (!(isSink != null)) {
-            return xaAirH2lB3RwInstsL(insts.second, f64map, uid, Pair(ins, acc))
+            return xaAirH2lB3RwInstsL(insts.second, f64map, st, Pair(ins, acc))
         } else {
-            val br = xaAirH2lB3BoxArgsL(args.second, f64map, uid, null, null)
+            val br = xaAirH2lB3BoxArgsL(args.second, f64map, st, null, null)
             val nins = xaAirMkInst(
                 xaAirInstDsts(ins),
                 xaAirInstOp(ins),
@@ -2715,8 +2716,8 @@ fun xaAirH2lB3RwInstsL(insts: Any?, f64map: Any?, uid: Any?, acc: Any?): Any? {
 }
 
 // Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
-fun xaAirH2lB3BoxAtSinkL(insts: Any?, tm: Any?, f64map: Any?): Any? {
-    val ir = xaAirH2lB3RwInstsL(insts, f64map, 0L, null)
+fun xaAirH2lB3BoxAtSinkL(insts: Any?, tm: Any?, f64map: Any?, st: Any?): Any? {
+    val ir = xaAirH2lB3RwInstsL(insts, f64map, st, null)
     val top = xaAirTermOp(tm).toString()
     val targs = xaAirTermArgs(tm)
     val isTsink = ((top == "tailcall.rt" &&
@@ -2725,7 +2726,7 @@ fun xaAirH2lB3BoxAtSinkL(insts: Any?, tm: Any?, f64map: Any?): Any? {
             xaAirDualB3SinkP(xaAirVOpArg1(targs.first).toString()) != null) ||
         (top == "trap" && pairp(targs) && pairp(targs.second)))
     if (!(isTsink != null)) {
-        return Pair(ir.first, tm)
+        return listOf(ir.first, tm, ir.second)
     } else {
         val br = xaAirH2lB3BoxArgsL(targs.second, f64map, ir.second, null, null)
         val ntm = xaAirMkTerm(
@@ -2735,7 +2736,7 @@ fun xaAirH2lB3BoxAtSinkL(insts: Any?, tm: Any?, f64map: Any?): Any? {
             xaAirTermAttrs(tm)
         )
         val ninsts = if ((nth(0L, br)) == null) ir.first else xaAppendFast(ir.first, reverse(nth(0L, br)))
-        return Pair(ninsts, ntm)
+        return listOf(ninsts, ntm, nth(2L, br))
     }
 }
 

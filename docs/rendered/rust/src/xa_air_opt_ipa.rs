@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -143,6 +143,24 @@ pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
         xa_air_ipa_strip_clone_attrs(tail(attrs), acc)
     } else {
         xa_air_ipa_strip_clone_attrs(tail(attrs), cons(head(attrs), acc))
+    }
+}
+
+/// Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+/// flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+/// sites keep their `(attr abi ...)` clause.
+pub fn xa_air_ipa_twin_attrs(attrs: Val) -> Val {
+    let a0 = xa_air_ipa_strip_clone_attrs(attrs, None);
+    let a1 = if al_truthy(&(xa_air_v_has_attr_p(attrs, "closed-world"))) {
+        cons("closed-world", a0)
+    } else {
+        a0
+    };
+    let a2 = (if al_truthy(&(xa_air_v_has_attr_p(attrs, "raw-mv"))) { cons("raw-mv", a1) } else { a1 });
+    if al_truthy(&(xa_air_v_has_attr_p(attrs, "raw-f64-v2"))) {
+        cons("raw-f64-v2", a2)
+    } else {
+        a2
     }
 }
 
@@ -1234,24 +1252,20 @@ pub fn xa_air_ipa_spec_hof_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val)
     }
 }
 
-/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
-/// then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
+/// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
     let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
     let st = vec![fm, HashMap::new(), HashMap::new(), HashMap::new(), 0, 0, None];
     let p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None);
     let r1 = head(p1);
     let st1 = tail(p1);
-    let r2 = if al_eq(r1, funcs) {
+    if al_eq(r1, funcs) {
         funcs
     } else {
-        {
-            let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
-            let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
-            head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
-        }
-    };
-    xa_air_w13b_promote_mod(r2, data_kinds)
+        let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
+        let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
+        head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+    }
 }
 
 /// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
