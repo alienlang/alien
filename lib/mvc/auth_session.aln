@@ -21,6 +21,7 @@
     JwksMsg JwksReply jwks-start jwks-get jwks-stop jwks-probe)
 
   (import result :as res)
+  (import crypto :as crypto)
   (import acr_net :as net)
   (import db.types :as dbt)
   (import mvc.core :as core)
@@ -205,7 +206,7 @@
        (let ((c (st-new-chal s p sid uid epoch hash sealer exp)) (b (authstore-base s)))
          (cond
            ((null c) (res/Err 503))
-           ((and (not (null old)) (not (equal (mf/chalobs-owner old) (mf/chalobs-owner c)))) (res/Err 503))
+           ((and (not (null old)) (not (crypto/ct-eq (mf/chalobs-owner old) (mf/chalobs-owner c)))) (res/Err 503))
            (t (let ((pl (mf/plan-merge (if (null old) (mf/plan-insert-chal (mf/plan-empty) b c) (mf/plan-overwrite-chal (mf/plan-empty) b (mf/chalobs-rv old) c)) extra)))
                 (match (st-finish-run s pl)
                   ((res/Ok _) (res/Ok c))
@@ -249,7 +250,7 @@
         ((res/Ok r)
          (if (null r) (res/Ok nil)
            (let ((o (mf/slot-obs-of r)))
-             (res/Ok (if (equal (mf/slotobs-owner o) (ac/auth-chal-owner ks "sess" sid)) o
+             (res/Ok (if (crypto/ct-eq (mf/slotobs-owner o) (ac/auth-chal-owner ks "sess" sid)) o
                        (mf/make-slotobs (mf/slotobs-ver o) (mf/slotobs-owner o) t (mf/slotobs-anon o) (mf/slotobs-first o)
                          (mf/slotobs-exp o))))))))))
 
@@ -489,7 +490,7 @@
         ((res/Err _) (res/Err 503))
         ((res/Ok r)
          (let ((slot (if (null r) nil (mf/slot-obs-of r))))
-           (if (and (not (null slot)) (not (equal (mf/slotobs-owner slot) owner))) (res/Err 503)
+           (if (and (not (null slot)) (not (crypto/ct-eq (mf/slotobs-owner slot) owner))) (res/Err 503)
              (match (mf/plan-revocation (authstore-base s) sid pk owner slot uid exp (st-markers s sid nil))
                ((res/Err _) (res/Err 503))
                ((res/Ok p)
