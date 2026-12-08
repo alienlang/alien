@@ -52,6 +52,14 @@ extern i64 blk_submit(void *q, i64 qn, i64 qpa, i64 sector, i64 data_op, i64 n);
 extern i64 blk_done(void *q, i64 qn);
 extern i64 net_post(void *q, i64 qn, i64 addr, i64 len, i64 rx);
 extern i64 net_done(void *q, i64 qn);
+extern i64 vgpu_submit_cmd(void *q, i64 qn, i64 cmd_pa, i64 cmd_len, i64 resp_pa, i64 resp_len);
+extern i64 vgpu_poll_resp(void *q, i64 qn);
+extern i64 vgpu_rect_safe(i64 xy, i64 wh, i64 lim);
+extern i64 vinp_post_event(void *q, i64 qn, i64 evt_pa);
+extern i64 vinp_poll_event(void *q, i64 qn);
+extern i64 cap32_mint(void *tbl, i64 tn, const void *objs, i64 on, i64 slot_oid, i64 rights_flags);
+extern i64 cap32_check_consume(void *tbl, i64 tn, const void *objs, i64 on, i64 handle, i64 req);
+extern i64 cap32_revoke_slot(void *tbl, i64 tn, i64 slot);
 extern i64 ioapic_route(void *io, i64 ion, i64 pin, i64 lo, i64 dest);
 extern i64 ioapic_mask(void *io, i64 ion, i64 pin, i64 masked);
 
@@ -156,11 +164,14 @@ void frame_free(u64 pa);
 extern const u8 img_bench[], img_bench_end[];
 
 /* ---- kdev.c ---- */
-extern volatile u64 irq_count[2], irq_spurious;
+extern volatile u64 irq_count[4], irq_spurious;
 void dev_boot(void);
 void dev_irq(unsigned which);
 int dev_blk_ok(void);
 int dev_net_ok(void);
+int dev_gpu_ok(void);
+int dev_inp_ok(void);
+void cmd_gpuinput(void);
 i64 blk_kernel_read(u64 sector, u64 bytes);
 i64 dev_io(unsigned d, u64 obj, u64 op, u64 arg, u64 phys);
 i64 irq_register(unsigned which, unsigned d);
