@@ -446,8 +446,10 @@ identity of a runtime value is decided statically or rejected:
    members (a final binder arm, the value `(: p vec)`, `(: p map)` or `(: p any)` narrows for `p`, a record field
    binder, a binder of `or` alternatives holding record or type patterns) keeps the gradual join only when it loses no
    member's type; when the join would be `any`, or would give an `any` slot or field, a bare container or an open
-   record tail to a member without one, the binder takes the closed union of the members (`xa-mty-join-lossy-p`), so
-   `(or (tuple i64 UserId) DO)` or `(or UserId i64)` reaches the nested pattern instead of `any`.
+   record tail to a member without one, or would give a bare vector kind another member's element type and length (an
+   inferred length-indexed vector, at any step of the join), the binder takes the closed union of the members
+   (`xa-mty-join-lossy-p`), so `(or (tuple i64 UserId) DO)`, `(or UserId i64)` or `(or (vec OrderId 2) vec)` reaches
+   the nested pattern or the call instead of `any` or a forged `(vec OrderId 2)`.
 5. **Unions** over one representation are legal types; they erase to the base and guard as the base.
 6. **Equality.** `equal` / `eq` (and the `__xa_b_` aliases, including those `match` and `case` literal arms expand to)
    between two known, different nominal identities with at least one newtype are rejected (message 13). Through `any`
