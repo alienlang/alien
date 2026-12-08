@@ -15,6 +15,14 @@ static int rt_sk_gemm_f32(RtState *st, CUdeviceptr a, CUdeviceptr b, CUdeviceptr
                           int lda, int ldb, int ldc, float alpha, float beta, bool defer_m2_8_nt,
                           char *errcode, char *errbuf, size_t errsz);
 
+/* CR11-W8: ALIEN_ML_GEMM_FP32_REDUCTION=1 keeps every bf16 / f16 split-K partial sum in FP32 (cuBLASLt
+ * COMPUTE_TYPE reductions, classic cuBLAS without reduced-precision reductions). The default lets both
+ * libraries reduce split-K partials in the 16-bit output type, as PyTorch's default cuBLAS settings do. */
+static bool rt_gemm_fp32_reduction(void) {
+    const char *e = getenv("ALIEN_ML_GEMM_FP32_REDUCTION");
+    return e && strcmp(e, "1") == 0;
+}
+
 static bool rt_cublas_load_sym(void *h, const char *name, void *dst) {
     void *sym = dlsym(h, name);
     if (!sym) return false;
@@ -230,6 +238,25 @@ static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, size_t zero_bytes,
     return true;
 }
 
+/* CR11-W8: bf16 / f16 Tensor Core GEMMs run under CUBLAS_DEFAULT_MATH, so cuBLAS picks its split-K kernels the
+ * way PyTorch's handle does (adding CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION, 16, under
+ * ALIEN_ML_GEMM_FP32_REDUCTION=1). The handle otherwise stays CUBLAS_PEDANTIC_MATH: strict IEEE FP32, no TF32.
+ * True when the mode changed; a library that refuses it simply keeps pedantic math for the call. */
+static bool rt_cublas_math16_enter(RtState *st) {
+    cublasMath_t mode = rt_gemm_fp32_reduction() ? (cublasMath_t)16 : CUBLAS_DEFAULT_MATH;
+    return st->cublas.cublasSetMathMode(st->cublas.handle, mode) == CUBLAS_STATUS_SUCCESS;
+}
+
+/* Restores CUBLAS_PEDANTIC_MATH after a 16-bit call (when entered) and passes its status through. A failed
+ * restore would leave later FP32 GEMMs without the pedantic guarantee, so it poisons the session. */
+static cublasStatus_t rt_cublas_math16_leave(RtState *st, bool entered, cublasStatus_t status) {
+    if (!entered) return status;
+    cublasStatus_t restored = st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_PEDANTIC_MATH);
+    if (restored == CUBLAS_STATUS_SUCCESS) return status;
+    st->poisoned = true;
+    return status == CUBLAS_STATUS_SUCCESS ? restored : status;
+}
+
 /* Launches a validated GEMM via classic cuBLAS, also used as the autotune baseline. */
 static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
                                              int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
@@ -249,8 +276,11 @@ static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const
     }
     if (!st->cublas.cublasGemmEx) return (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
     cudaDataType_t dt = a->dtype == DT_F16 ? CUDA_R_16F : CUDA_R_16BF;
-    return st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb, ap, dt, lda,
-                                   &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    bool entered = rt_cublas_math16_enter(st);
+    cublasStatus_t status = st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb, ap,
+                                                    dt, lda, &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F,
+                                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    return rt_cublas_math16_leave(st, entered, status);
 }
 
 /* Classic-cuBLAS capture discipline shared by GEMM and BMM: inside a capture the handle records against a private
@@ -476,7 +506,8 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         cudaDataType_t dt_cu = (A->dtype == DT_F16) ? CUDA_R_16F : CUDA_R_16BF;
         float alpha = 1.0f;
         float beta = 0.0f;
-        status = st->cublas.cublasGemmStridedBatchedEx(
+        bool entered = rt_cublas_math16_enter(st);
+        status = rt_cublas_math16_leave(st, entered, st->cublas.cublasGemmStridedBatchedEx(
             st->cublas.handle, opB, opA, m, n, k,
             &alpha,
             (const void *)(uintptr_t)B->dev_ptr, dt_cu, ldb, strideB,
@@ -485,7 +516,7 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
             (void *)(uintptr_t)C->dev_ptr, dt_cu, ldc, strideC,
             (int)batch,
             CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     if (!rt_cublas_capture_ws_end(st, graph_ws, original, "BMM", errbuf, errsz)) return false;
 
