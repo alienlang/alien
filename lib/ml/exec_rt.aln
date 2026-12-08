@@ -109,7 +109,6 @@
   ;; Transactional DAG lowering into BATCH_RUN
   ;; ---------------------------------------------------------------------------
 
-
   ;; ---------------------------------------------------------------------------
   ;; Transactional DAG lowering into BATCH_RUN
   ;; ---------------------------------------------------------------------------
@@ -695,25 +694,209 @@
                                                 (prw/sc-args t spec (list (car (cdr rb))) (car ra)))))
                 (lower-split-groups! sess (cdr gs) (memo-all ss (car ra) (cdr (erl/emit-op (cdr ra) line)))))))))))
 
-  ;; Pre-lowers the graph outputs that tile one tensor (ml.plan_recsys_wire split groups) on CUDA.
+  ;; Loads a raw PTX module (entry name, block bx) once per lowering under cache key name,
+  ;; returning (ok . (kid . st)) or (skip . st) when it cannot be loaded.
+  (def- ensure-wired-ptx! ((sess rt/RtSession) (st erl/LowerState) (name str) (src str) (bx i64)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((known (map-get-or (erl/lowerstate-kcache st) name 0)))
+      (cond
+        ((fx> known 0) (cons 'ok (cons known st)))
+        ((fx< known 0) (cons 'skip st))
+        (t (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len src))))))
+             (if (eq (car ra) 'err)
+               (cons 'skip (erl/kcache-put st name -1))
+               (let* ((pl (cdr ra))
+                      (sp (s/index-of pl " ")))
+                 (if (fx<= sp 0)
+                   (cons 'skip (erl/kcache-put st name -1))
+                   (let* ((bid (sub pl 0 sp))
+                          (path (sub pl (fx+ sp 1) (len pl)))
+                          (wr (xa-try (lambda () (write-file path src)))))
+                     (if (not (eq (at wr 0) 'ok))
+                       (let ((_ack (rt/rt-rpc sess (cat "BLOB_ACK " bid))))
+                         (cons 'skip (erl/kcache-put st name -1)))
+                       (let ((rk (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "wired-ptx")))
+                         (if (eq (car rk) 'ok)
+                           (cons 'ok (cons (cdr rk) (erl/kcache-put st name (cdr rk))))
+                           (let ((_ack (rt/rt-rpc sess (cat "BLOB_ACK " bid))))
+                             (cons 'skip (erl/kcache-put st name -1)))))))))))))))
+
+  ;; Lowers a 16-bit LayerNorm match as ONE 128-bit PTX kernel launch; (skip . st) when unavailable.
+  (def- lower-ln-pk! ((sess rt/RtSession) (m prw/LnPkMatch) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rk (ensure-wired-ptx! sess st (prw/ln-pk-key m) (prw/ln-pk-ptx m) 256)))
+      (if (not (eq (car rk) 'ok))
+        rk
+        (let ((ri (lower-tensor-list! sess (list (prw/lnpkmatch-x m) (prw/lnpkmatch-w m) (prw/lnpkmatch-b m))
+                                      (cdr (cdr rk)) nil)))
+          (if (eq (car ri) 'err)
+            ri
+            (let* ((refs (car (cdr ri)))
+                   (em (erl/emit-op (cdr (cdr ri))
+                                    (cat "ALLOC " (str (prw/lnpkmatch-dt m)) " "
+                                         (str (fx* (prw/lnpkmatch-rows m) (prw/lnpkmatch-cols m))) " UNINIT")))
+                   (args (prw/ln-pk-args m (car refs) (cadr refs) (at refs 2) (car em)))
+                   (line (erc/fmt-cuda-launch (car (cdr rk)) (prw/ln-pk-grid m) '(256 1 1) args))
+                   (st2 (cdr (erl/emit-op (cdr em) line))))
+              (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
+
+  ;; Lowers a 16-bit silu(a + b) * c match as ONE 128-bit PTX kernel launch; (skip . st) when unavailable.
+  (def- lower-ams-pk! ((sess rt/RtSession) (m prw/AmsMatch) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rk (ensure-wired-ptx! sess st (prw/ams-pk-key m) (prw/ams-pk-ptx m) 256)))
+      (if (not (eq (car rk) 'ok))
+        rk
+        (let ((ri (lower-tensor-list! sess (list (prw/amsmatch-a m) (prw/amsmatch-b m) (prw/amsmatch-c m))
+                                      (cdr (cdr rk)) nil)))
+          (if (eq (car ri) 'err)
+            ri
+            (let* ((refs (car (cdr ri)))
+                   (em (erl/emit-op (cdr (cdr ri))
+                                    (cat "ALLOC " (str (prw/amsmatch-dt m)) " " (str (prw/amsmatch-n m)) " UNINIT")))
+                   (args (prw/ams-pk-args m (car refs) (cadr refs) (at refs 2) (car em)))
+                   (line (erc/fmt-cuda-launch (car (cdr rk)) (prw/ams-pk-grid m) '(256 1 1) args))
+                   (st2 (cdr (erl/emit-op (cdr em) line))))
+              (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
+
+  ;; Lowers a 16-bit act(x + bias) + res match as ONE 128-bit PTX kernel launch; (skip . st) when unavailable.
+  (def- lower-bar-pk! ((sess rt/RtSession) (m prw/BarMatch) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rk (ensure-wired-ptx! sess st (prw/bar-pk-key m) (prw/bar-pk-ptx m) 256)))
+      (if (not (eq (car rk) 'ok))
+        rk
+        (let ((ri (lower-tensor-list! sess (list (prw/barmatch-x m) (prw/barmatch-res m) (prw/barmatch-bias m))
+                                      (cdr (cdr rk)) nil)))
+          (if (eq (car ri) 'err)
+            ri
+            (let* ((refs (car (cdr ri)))
+                   (em (erl/emit-op (cdr (cdr ri))
+                                    (cat "ALLOC " (str (prw/barmatch-dt m)) " "
+                                         (str (fx* (prw/barmatch-rows m) (prw/barmatch-cols m))) " UNINIT")))
+                   (args (prw/bar-pk-args m (car refs) (cadr refs) (at refs 2) (car em)))
+                   (line (erc/fmt-cuda-launch (car (cdr rk)) (prw/bar-pk-grid m) '(256 1 1) args))
+                   (st2 (cdr (erl/emit-op (cdr em) line))))
+              (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
+
+  ;; Lowers a 16-bit column sum as Stage 1 + Stage 2 128-bit split-row PTX launches (+ CAST when 16-bit out).
+  (def- lower-colsum-pk! ((sess rt/RtSession) (m prw/ColsumMatch) (st erl/LowerState) (key (pair i64 i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rk1 (ensure-wired-ptx! sess st (prw/colsum-s1-key m) (prw/colsum-s1-ptx m) 256)))
+      (if (not (eq (car rk1) 'ok))
+        rk1
+        (let ((rk2 (ensure-wired-ptx! sess (cdr (cdr rk1)) (prw/colsum-s2-key) (prw/colsum-s2-ptx) 512)))
+          (if (not (eq (car rk2) 'ok))
+            rk2
+            (let ((rx (lower-node! sess (prw/colsummatch-x m) (cdr (cdr rk2)))))
+              (if (eq (car rx) 'err)
+                rx
+                (let* ((cols (prw/colsummatch-cols m))
+                       (ep (erl/emit-op (cdr (cdr rx)) (cat "ALLOC f32 " (str (fx* (prw/colsum-splits m) cols)) " UNINIT")))
+                       (eo (erl/emit-op (cdr ep) (cat "ALLOC f32 " (str cols) " UNINIT")))
+                       (l1 (erc/fmt-cuda-launch (car (cdr rk1)) (prw/colsum-s1-grid m) '(256 1 1)
+                                                (prw/colsum-s1-args m (car (cdr rx)) (car ep))))
+                       (l2 (erc/fmt-cuda-launch (car (cdr rk2)) (prw/colsum-s2-grid m) '(512 1 1)
+                                                (prw/colsum-s2-args m (car ep) (car eo))))
+                       (st2 (cdr (erl/emit-op (cdr (erl/emit-op (cdr eo) l1)) l2))))
+                  (if (eq (prw/colsummatch-out-dt m) 'f32)
+                    (cons 'ok (cons (car eo) (erl/memo-put st2 key (car eo))))
+                    (let ((ec (erl/emit-op st2 (cat "CAST " (str (prw/colsummatch-out-dt m)) " " (car eo)))))
+                      (cons 'ok (cons (car ec) (erl/memo-put (cdr ec) key (car ec))))))))))))))
+
+  ;; Lowers one LayerNorm dw (+ optional paired db) match as Stage 1 + Stage 2 128-bit split-row PTX launches.
+  (def- lower-dwdb-one! ((sess rt/RtSession) (m prw/DwdbMatch) (st erl/LowerState)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((rk1 (ensure-wired-ptx! sess st (prw/dwdb-s1-key m) (prw/dwdb-s1-ptx m) 256)))
+      (if (not (eq (car rk1) 'ok))
+        rk1
+        (let ((rk2 (ensure-wired-ptx! sess (cdr (cdr rk1)) (prw/dwdb-s2-key) (prw/dwdb-s2-ptx) 512)))
+          (if (not (eq (car rk2) 'ok))
+            rk2
+            (let ((ri (lower-tensor-list! sess (list (prw/dwdbmatch-dy m) (prw/dwdbmatch-x m)
+                                                     (prw/dwdbmatch-mu m) (prw/dwdbmatch-rstd m))
+                                          (cdr (cdr rk2)) nil)))
+              (if (eq (car ri) 'err)
+                ri
+                (let* ((refs (car (cdr ri)))
+                       (cols (prw/dwdbmatch-cols m))
+                       (pn (fx* (prw/dwdb-splits m) cols))
+                       (ep1 (erl/emit-op (cdr (cdr ri)) (cat "ALLOC f32 " (str pn) " UNINIT")))
+                       (ep2 (erl/emit-op (cdr ep1) (cat "ALLOC f32 " (str pn) " UNINIT")))
+                       (edw (erl/emit-op (cdr ep2) (cat "ALLOC f32 " (str cols) " UNINIT")))
+                       (edb (erl/emit-op (cdr edw) (cat "ALLOC f32 " (str cols) " UNINIT")))
+                       (l1 (erc/fmt-cuda-launch (car (cdr rk1)) (prw/dwdb-s1-grid m) '(256 1 1)
+                                                (prw/dwdb-s1-args m (car refs) (cadr refs) (at refs 2) (at refs 3)
+                                                                  (car ep1) (car ep2))))
+                       (l2 (erc/fmt-cuda-launch (car (cdr rk2)) (prw/dwdb-s2-grid m) '(512 1 1)
+                                                (prw/dwdb-s2-args m (car ep1) (car ep2) (car edw) (car edb))))
+                       (st2 (cdr (erl/emit-op (cdr (erl/emit-op (cdr edb) l1)) l2)))
+                       (st3 (erl/memo-put st2 (ten/tensor-id (prw/dwdbmatch-dw m)) (car edw)))
+                       (db (prw/dwdbmatch-db m))
+                       (st4 (if (null db) st3 (erl/memo-put st3 (ten/tensor-id db) (car edb)))))
+                  (cons 'ok (cons (car edw) st4))))))))))
+
+  ;; Lowers every paired LayerNorm (dw, db) group in gs (skipping any dw already memoized).
+  (def- lower-dwdb-groups! ((sess rt/RtSession) (gs (list prw/DwdbMatch)) (st erl/LowerState)) -> (pair sym any)
+    (!io !fs !net !try)
+    (if (null gs)
+      (cons 'ok (cons nil st))
+      (let ((g (car gs)))
+        (if (has (erl/lowerstate-memo st) (ten/tensor-id (prw/dwdbmatch-dw g)))
+          (lower-dwdb-groups! sess (cdr gs) st)
+          (let ((r (lower-dwdb-one! sess g st)))
+            (cond
+              ((eq (car r) 'err) r)
+              ((eq (car r) 'skip) (lower-dwdb-groups! sess (cdr gs) (cdr r)))
+              (t (lower-dwdb-groups! sess (cdr gs) (cdr (cdr r))))))))))
+
+  ;; Pre-lowers the graph outputs that tile one tensor (ml.plan_recsys_wire split groups) and paired
+  ;; LayerNorm dw/db reductions on CUDA.
   (def- lower-output-splits! ((sess rt/RtSession) (outputs (list ten/Tensor)) (st erl/LowerState)) -> (pair sym any)
     (!io !fs !net !try)
     (if (erl/lowerstate-is-cuda st)
-      (lower-split-groups! sess (prw/split-groups outputs (erl/lowerstate-memo st)) st)
+      (let ((rs (lower-split-groups! sess (prw/split-groups outputs (erl/lowerstate-memo st)) st)))
+        (if (eq (car rs) 'err)
+          rs
+          (let* ((st1 (cdr (cdr rs))) (fz (erl/lowerstate-fz st1)))
+            (if (pairp fz)
+              (lower-dwdb-groups! sess (prw/dwdb-groups outputs fz (erl/lowerstate-memo st1)) st1)
+              (cons 'ok (cons nil st1))))))
       (cons 'ok (cons nil st))))
 
-  ;; Wired lowering of a CUDA node (fused concat, warp LayerNorm), or nil when no pattern applies.
-  (def- lower-wired! ((sess rt/RtSession) (tn ten/Tensor) (op sym) (st erl/LowerState) (key (pair i64 i64)))
-    -> any (!io !fs !net !try)
-    (cond
-      ((not (erl/lowerstate-is-cuda st)) nil)
-      ((eq op 'concat)
-       (let ((spec (prw/cat-spec tn))) (if (null spec) nil (lower-fused-cat! sess tn spec st key))))
-      ((or (eq op 'add) (eq op 'layer-norm))
-       (let* ((fz (erl/lowerstate-fz st))
-              (m (prw/ln-match tn (if (pairp fz) fz nil) (erl/lowerstate-memo st))))
-         (if (null m) nil (lower-ln-warp! sess m st key))))
-      (t nil)))
+  ;; Wired lowering of a CUDA node (fused concat, warp / 128-bit LayerNorm, ams, bar, colsum, dwdb), or nil.
+  (def- lower-wired! ((sess rt/RtSession) (tn ten/Tensor) (op sym) (st erl/LowerState) (key (pair i64 i64))) -> any (!io !fs !net !try)
+    (let* ((fz0 (erl/lowerstate-fz st))
+           (fz (if (pairp fz0) fz0 nil))
+           (memo (erl/lowerstate-memo st)))
+      (cond
+        ((not (erl/lowerstate-is-cuda st)) nil)
+        ((eq op 'concat)
+         (let ((spec (prw/cat-spec tn))) (if (null spec) nil (lower-fused-cat! sess tn spec st key))))
+        ((eq op 'cast)
+         (let ((m1 (prw/ln-pk-match tn fz memo)))
+           (if (not (null m1))
+             (lower-ln-pk! sess m1 st key)
+             (let ((m2 (prw/ams-match tn fz memo)))
+               (if (not (null m2))
+                 (lower-ams-pk! sess m2 st key)
+                 (let ((m3 (prw/bar-match tn fz memo)))
+                   (if (null m3) nil (lower-bar-pk! sess m3 st key))))))))
+        ((or (eq op 'add) (eq op 'layer-norm))
+         (let ((m (prw/ln-match tn fz memo)))
+           (cond
+             ((not (null m)) (lower-ln-warp! sess m st key))
+             ((eq op 'add)
+              (let ((mb (prw/bar-match tn fz memo)))
+                (if (null mb) nil (lower-bar-pk! sess mb st key))))
+             (t nil))))
+        ((eq op 'mul)
+         (let ((ma (prw/ams-match tn fz memo))) (if (null ma) nil (lower-ams-pk! sess ma st key))))
+        ((eq op 'sum)
+         (let ((md (prw/dwdb-match-one tn fz memo)))
+           (if (not (null md))
+             (lower-dwdb-one! sess md st)
+             (let ((mc (prw/colsum-match tn fz memo)))
+               (if (null mc) nil (lower-colsum-pk! sess mc st key))))))
+        (t nil))))
 
   ;; Lowers an 'op DAG node: a wired RecSys kernel when one applies, else lower-op-node-std!.
   (def- lower-op-node-dispatch! ((sess rt/RtSession) (tn ten/Tensor) (node any) (st erl/LowerState)
