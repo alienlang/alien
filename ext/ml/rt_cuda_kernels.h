@@ -61,8 +61,13 @@ static void rt_cuda_sanitize_name(char *dst, size_t dst_sz, const char *src) {
 
 static bool rt_cuda_cast_ensure(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
+static void rt_cu_pool_cap_from_env(RtState *st); /* CR11-W5 */
+static bool rt_cu_pool_join_hook(void *st); /* CR11-W5 */
+
 static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
                          char *errbuf, size_t errsz) {
+    rt_cu_pool_cap_from_env(st); /* CR11-W5 */
+    st->cu_pool_join_fn = rt_cu_pool_join_hook;
     if (device_id < 0) {
         st->is_cuda = false;
         if (errbuf && errsz > 0) {
@@ -489,7 +494,65 @@ static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes);
 static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes);
 static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
 static void rt_streams_release_dev(RtState *st, CUdeviceptr p); /* rt_cuda_streams.h */
+static bool rt_streams_wait_comm(RtState *st, bool teardown); /* rt_cuda_streams.h */
+static bool rt_streams_sync_local(RtState *st); /* rt_cuda_streams.h */
+static void rt_streams_free_parked(RtState *st); /* rt_cuda_streams.h */
 static bool rt_streams_has_parked(const RtState *st); /* rt_cuda_streams.h */
+static bool rt_plan_join_async_all(RtState *st); /* rt_plan.h (CR11-W5) */
+
+/* CR11-W5: records a block handed out during a plan's own CUDA Graph capture (rt_cuda_cg_patch.h
+ * proves single ownership from it). A failed growth marks the log incomplete: patching then
+ * treats every captured output as shared and keeps it staged. */
+static void rt_cg_alloc_log_note(RtState *st, CUdeviceptr p, size_t bytes) {
+    RtCgAllocLog *lg = &st->cg_alloc_log;
+    if (!lg->active || lg->overflow) return;
+    if (lg->n == lg->cap) {
+        int cap = lg->cap ? lg->cap * 2 : 256;
+        CUdeviceptr *np = lg->cap < (1 << 24) ? (CUdeviceptr *)realloc(lg->ptrs, (size_t)cap * sizeof(*np)) : NULL;
+        if (np) lg->ptrs = np;
+        size_t *nb = np ? (size_t *)realloc(lg->bytes, (size_t)cap * sizeof(*nb)) : NULL;
+        if (nb) lg->bytes = nb;
+        if (!np || !nb) { lg->overflow = true; return; }
+        lg->cap = cap;
+    }
+    lg->ptrs[lg->n] = p;
+    lg->bytes[lg->n] = bytes;
+    lg->n++;
+}
+
+/* CR11-W5: opens (or with on == false closes and frees) the capture allocation log. */
+static void rt_cg_alloc_log_set(RtState *st, bool on) {
+    RtCgAllocLog *lg = &st->cg_alloc_log;
+    free(lg->ptrs);
+    free(lg->bytes);
+    memset(lg, 0, sizeof(*lg));
+    lg->active = on;
+}
+
+/* CR11-W5: proves no queued work can still touch an idle pooled block before it goes back to the
+ * driver: joins every unjoined PLAN_RUN ASYNC / DLPack async replay on the stream it ran on, the comm
+ * streams, the selected stream (possibly an adopted caller stream the stream table does not track)
+ * and the session's known streams, and only then frees the parked pool-full blocks (as
+ * rt_streams_drain_all, with the selected stream joined first). False when a join failed or timed out. */
+static bool rt_cu_pool_join(RtState *st) {
+    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_dlpack_pool_sync(st) ||
+        !rt_plan_join_async_all(st)) {
+        return false;
+    }
+    if (!rt_streams_wait_comm(st, false)) return false;
+    if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return false;
+    }
+    if (!rt_streams_sync_local(st)) return false;
+    rt_streams_free_parked(st);
+    return true;
+}
+
+/* rt_cu_pool_join behind the RtState hook rt_common.h's rt_cuda_retry_oom calls. */
+static bool rt_cu_pool_join_hook(void *st) {
+    return rt_cu_pool_join((RtState *)st);
+}
 
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
@@ -506,6 +569,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
             st->cu_pool_bytes -= alloc;
             st->cuda_reuses++;
             rt_cgraph_note_alloc(st, p);
+            rt_cg_alloc_log_note(st, p, alloc); /* CR11-W5 */
             *out_ptr = p;
             *out_alloc = alloc;
             return true;
@@ -517,13 +581,17 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
         /* Parked pool-full frees (rt_cuda_streams.h) are reclaimable VRAM too. */
         if ((st->cu_pool_len > 0 || rt_streams_has_parked(st)) && !st->cu.is_capturing) {
             /* A pooled block may last have been used on any stream (STREAM_SET, comm stream),
-             * not just the selected one: drain all of them before cuMemFree. */
-            if (!rt_streams_drain_all(st, false)) return false;
+             * not just the selected one: drain all of them before cuMemFree (CR11-W5: and join any
+             * pending async replay and the selected caller stream). */
+            if (!rt_cu_pool_join(st)) return false;
             for (int i = 0; i < st->cu_pool_len; ++i) {
                 if (st->cu_pool[i].dev_ptr) {
                     st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
                 }
             }
+            st->cu_pool_oom_flushes++; /* CR11-W5 */
+            st->cu_pool_trimmed_bytes += st->cu_pool_bytes;
+            st->cu_pool_evictions += (uint64_t)st->cu_pool_len;
             st->cu_pool_len = 0;
             st->cu_pool_bytes = 0;
             if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) return false;
@@ -534,20 +602,151 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     st->last_alloc_free_epoch = 0;
     st->cuda_allocs++;
     rt_cgraph_note_alloc(st, p);
+    rt_cg_alloc_log_note(st, p, alloc); /* CR11-W5 */
     *out_ptr = p;
     *out_alloc = alloc;
     return true;
 }
 
+/* CR11-W5: true while idle cu_pool blocks may be returned to the driver: never inside a capture
+ * (pool blocks may back captured work), during PLAN_RUN's pre-capture warm-up reservation, or once
+ * the session is poisoned (in-flight work may still touch them; the context release reclaims). */
+static bool rt_cu_pool_reclaimable(const RtState *st) {
+    return st->is_cuda && st->cu.loaded && st->cu.cuMemFree_v2 && !st->cu.is_capturing && !st->poisoned &&
+           st->plan_pool_limit == 0;
+}
+
+/* CR11-W5: frees idle cu_pool blocks, oldest free first, until at most target_bytes stay cached.
+ * rt_cu_pool_join runs once first (a parked block may last have been used on any stream), so no
+ * kernel can still read a freed block. Returns the bytes released; *ok (optional) is false when
+ * the join failed (nothing was freed, the pool stays above target). */
+static size_t rt_cu_pool_trim_bytes(RtState *st, size_t target_bytes, bool *ok) {
+    if (ok) *ok = true;
+    if (!rt_cu_pool_reclaimable(st) || st->cu_pool_bytes <= target_bytes || st->cu_pool_len == 0) return 0;
+    if (!rt_cu_pool_join(st)) {
+        if (ok) *ok = false;
+        return 0;
+    }
+    size_t freed = 0;
+    while (st->cu_pool_len > 0 && st->cu_pool_bytes > target_bytes) {
+        int v = 0;
+        if (target_bytes > 0) {
+            for (int i = 1; i < st->cu_pool_len; ++i)
+                if (st->cu_pool[i].free_epoch < st->cu_pool[v].free_epoch) v = i;
+        } else {
+            v = st->cu_pool_len - 1;
+        }
+        CudaPoolEntry e = st->cu_pool[v];
+        st->cu_pool[v] = st->cu_pool[st->cu_pool_len - 1];
+        st->cu_pool_len--;
+        st->cu_pool_bytes = st->cu_pool_bytes >= e.alloc_bytes ? st->cu_pool_bytes - e.alloc_bytes : 0;
+        if (e.dev_ptr) (void)st->cu.cuMemFree_v2(e.dev_ptr);
+        freed += e.alloc_bytes;
+        st->cu_pool_evictions++;
+    }
+    if (st->cu_pool_len == 0) st->cu_pool_bytes = 0;
+    st->cu_pool_trims++;
+    st->cu_pool_trimmed_bytes += freed;
+    return freed;
+}
+
+/* CR11-W5: brings idle cu_pool bytes back under the cap, with hysteresis (down to 3/4 of it) so a
+ * steady stream of frees just above the cap does not drain the streams on every free. */
+static void rt_cu_pool_enforce_cap(RtState *st) {
+    size_t cap = st->cu_pool_cap_bytes;
+    if (cap == 0 || st->cu_pool_bytes <= cap) return;
+    if (st->cu_pool_cap_backoff > 0) { /* a busy comm stream: do not pay its bounded wait on every free */
+        st->cu_pool_cap_backoff--;
+        return;
+    }
+    bool ok = true;
+    (void)rt_cu_pool_trim_bytes(st, cap - cap / 4u, &ok);
+    if (!ok) st->cu_pool_cap_backoff = 64;
+}
+
+/* CR11-W5: strict decimal MiB count for ALIEN_ML_CU_POOL_MAX_MB / CU_POOL_CAP / CU_POOL_TRIM
+ * (no sign, no suffix, at most RT_CU_POOL_MAX_MB). False on anything else. */
+#define RT_CU_POOL_MAX_MB (UINT64_C(1) << 24)
+static bool rt_cu_pool_parse_mb(const char *s, uint64_t *out_mb) {
+    if (!s || !*s || strlen(s) > 9) return false;
+    uint64_t v = 0;
+    for (const char *c = s; *c; ++c) {
+        if (*c < '0' || *c > '9') return false;
+        v = v * 10u + (uint64_t)(*c - '0');
+    }
+    if (v > RT_CU_POOL_MAX_MB) return false;
+    *out_mb = v;
+    return true;
+}
+
+/* CR11-W5 C API: sets the idle-pool cap in MiB (0 = unbounded) and trims down to it right away.
+ * False when the trim's stream join failed (the cap is set, the pool may still exceed it). */
+static bool rt_ctx_set_pool_cap_mb(RtState *st, uint64_t mb) {
+    bool ok = true;
+    if (mb > RT_CU_POOL_MAX_MB) mb = RT_CU_POOL_MAX_MB;
+    st->cu_pool_cap_bytes = (size_t)(mb << 20);
+    st->cu_pool_cap_backoff = 0;
+    if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes)
+        (void)rt_cu_pool_trim_bytes(st, st->cu_pool_cap_bytes, &ok);
+    return ok;
+}
+
+/* CR11-W5 C API: frees idle pooled blocks until at most target_bytes stay cached; returns the bytes
+ * freed, *ok false when the stream join failed. */
+static size_t rt_ctx_trim_pool(RtState *st, size_t target_bytes, bool *ok) {
+    st->cu_pool_cap_backoff = 0;
+    return rt_cu_pool_trim_bytes(st, target_bytes, ok);
+}
+
+/* CR11-W5: pool telemetry snapshot shared by INFO, CU_POOL_STATS and the in-process C ABI. */
+typedef struct {
+    uint64_t pool_bytes, cap_bytes, entries, trims, trimmed_bytes, evictions, oom_flushes;
+} RtCtxPoolStats;
+
+/* CR11-W5 C API: fills *out from the session's pool counters. */
+static void rt_ctx_pool_stats(const RtState *st, RtCtxPoolStats *out) {
+    out->pool_bytes = st->cu_pool_bytes;
+    out->cap_bytes = st->cu_pool_cap_bytes;
+    out->entries = (uint64_t)st->cu_pool_len;
+    out->trims = st->cu_pool_trims;
+    out->trimmed_bytes = st->cu_pool_trimmed_bytes;
+    out->evictions = st->cu_pool_evictions;
+    out->oom_flushes = st->cu_pool_oom_flushes;
+}
+
+/* CR11-W5: reads ALIEN_ML_CU_POOL_MAX_MB once per session (malformed values are ignored, unbounded). */
+static void rt_cu_pool_cap_from_env(RtState *st) {
+    const char *e = getenv("ALIEN_ML_CU_POOL_MAX_MB");
+    uint64_t mb = 0;
+    if (!e || !*e) return;
+    if (!rt_cu_pool_parse_mb(e, &mb)) {
+        fprintf(stderr, "[alien-ml-rt] ignoring malformed ALIEN_ML_CU_POOL_MAX_MB=%s\n", e);
+        return;
+    }
+    st->cu_pool_cap_bytes = (size_t)(mb << 20);
+}
+
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (ptr == 0) return;
     if (rt_cgraph_park_free(st, ptr, alloc_bytes)) return;
+    /* CR11-W5: a block larger than the whole idle cap is never parked. It goes back to the driver only
+     * once rt_cu_pool_join proved no async replay or adopted caller stream can still touch it; a failed
+     * join frees nothing here and falls back to the regular pool-or-park path below. */
+    if (st->cu_pool_cap_bytes && alloc_bytes > st->cu_pool_cap_bytes && rt_cu_pool_reclaimable(st)) {
+        if (rt_cu_pool_join(st)) {
+            (void)st->cu.cuMemFree_v2(ptr);
+            st->cu_pool_evictions++;
+            st->cu_pool_trimmed_bytes += alloc_bytes;
+            return;
+        }
+    }
     if (st->cu_pool_len < rt_cu_pool_limit(st)) { /* CR5-W1 */
         st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
         st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
         st->cu_pool[st->cu_pool_len].free_epoch = st->comp_epoch ? st->comp_epoch : 1u;
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
+        if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes) rt_cu_pool_enforce_cap(st);
     } else {
         /* The block may still be in use on any stream, not only the selected one. */
         rt_streams_release_dev(st, ptr);

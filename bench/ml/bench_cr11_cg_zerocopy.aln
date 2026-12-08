@@ -1,0 +1,203 @@
+;;; bench/ml/bench_cr11_cg_zerocopy.aln -- CR11-W5 A100 benchmark: staged vs zero-copy pointer-patched CUDA Graph PLAN_RUN.
+;;;
+;;; Two CUDA Graph daemons (ALIEN_ML_PLAN_CGRAPH=1, ALIEN_ML_PLAN_CG_BIND=0) run the same plan on bf16 activations
+;;; of ALIEN_BENCH_SIZES MiB each (default 16 32 64 128): two bf16 inputs are widened to f32, added and narrowed back
+;;; to one bf16 output. Every step feeds the other of two input sets, so the caller pointers change on every replay:
+;;;   staged   ALIEN_ML_PLAN_CG_PATCH=0: each replay copies both inputs into the graph's staging buffers and the
+;;;            output back out (3 device-to-device copies of the activation size per step)
+;;;   patched  ALIEN_ML_PLAN_CG_PATCH=1: each replay retargets the captured kernel parameters at the caller's
+;;;            buffers (cuGraphExecKernelNodeSetParams) and launches with zero staging copies
+;;; Each step is one PLAN_RUN (joined) plus the FREE of its output. Reports the median microseconds per step over
+;;; ALIEN_BENCH_ROUNDS alternating rounds (default 3) of ALIEN_BENCH_STEPS steps (default 20), the staging bytes
+;;; removed per step (PLAN_INFO cg_d2d_bytes_saved), and the effective bandwidth those saved microseconds stood for.
+;;; Fail-closed: the patched plan must report zero fallbacks and both daemons must return identical output bytes.
+;;;
+;;; Run from the repo root on a CUDA host inside your exclusive GPU allocation:
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr11_cg_zerocopy.aln --bin /tmp/b && /tmp/b --call main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon, else rt-build-daemon), ALIEN_BENCH_SIZES, ALIEN_BENCH_STEPS,
+;;;      ALIEN_BENCH_ROUNDS, ALIEN_BENCH_OUT (optional JSON results path).
+
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "bench_cr11_cg_zerocopy: " label))))
+
+;; Unwraps (ok . v) or raises with the daemon error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr11_cg_zerocopy " label ": " (format-sexp r)))))
+
+;; Positive integer environment setting or the default.
+(def- env-int ((name str) (dflt i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name (str dflt))))) (if (or (null v) (fx<= v 0)) dflt v)))
+
+;; Positive integers of a space-separated environment list, or the default list.
+(def- env-ints ((name str) (dflt (list i64))) -> (list i64) !exec
+  (let ((xs (parse-ints (s/split-ws (sh/getenv-or name ""))))) (if (null xs) dflt xs)))
+
+;; Tail helper of env-ints (malformed or non-positive entries are skipped).
+(def- parse-ints ((toks (list str))) -> (list i64)
+  (if (null toks)
+    nil
+    (let ((v (s/parse-int-strict (car toks))))
+      (if (or (null v) (fx<= v 0)) (parse-ints (cdr toks)) (cons v (parse-ints (cdr toks)))))))
+
+;; key=value tokens of a payload as a map.
+(def- kv ((payload str)) -> (map str str)
+  (kv-loop (s/split-ws payload) (map)))
+
+;; Tail loop of kv.
+(def- kv-loop ((toks (list str)) (m (map str str))) -> (map str str)
+  (if (null toks)
+    m
+    (let* ((tok (car toks)) (at-eq (s/index-of tok "=")))
+      (kv-loop (cdr toks) (if (fx> at-eq 0) (put m (sub tok 0 at-eq) (sub tok (fx+ at-eq 1) (len tok))) m)))))
+
+;; Integer PLAN_INFO field (-1 when absent).
+(def- plan-int ((sess rt/RtSession) (plan i64) (k str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get-or (kv (str (ok "PLAN_INFO" (rt/rt-plan-info sess plan)))) k "")))) (if (null v) -1 v)))
+
+;; Writes a launcher wrapper exporting env before execing the daemon.
+(def- launcher! ((dir str) (bin str) (name str) (env str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (check (cat "write " name " launcher")
+           (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; The benchmark plan: bf16 a + b computed in f32 and narrowed back (output r3).
+(def- plan-lines () -> (list str)
+  (list "CAST f32 p:0" "CAST f32 p:1" "EW_BINARY add r:0 r:1" "CAST bf16 r:2"))
+
+;; A daemon with its plan and two device-resident input sets.
+(struct Leg (sess rt/RtSession) (plan i64) (a (list i64)) (b (list i64)))
+
+;; A device-filled bf16 tensor of n elements (no host upload of the large activations).
+(def- fill-bf16! ((sess rt/RtSession) (n i64) (v str)) -> i64 (!io !net !try)
+  (ok "FILL" (rt/rt-rpc-i64 sess (cat "FILL bf16 " (str n) " " v) "fill")))
+
+;; Compiles the plan and fills both input sets of n bf16 elements (distinct values per set, so a replay that
+;; read a stale pointer would return the other set's sum).
+(def- leg! ((sess rt/RtSession) (n i64)) -> Leg (!io !fs !net !try)
+  (make-leg sess (ok "PLAN_CREATE" (rt/rt-plan-create sess 2 '(3) (plan-lines)))
+            (list (fill-bf16! sess n "1.5") (fill-bf16! sess n "0.25")) (list (fill-bf16! sess n "-2.0") (fill-bf16! sess n "3.0"))))
+
+;; One step on input set k: PLAN_RUN then FREE of the output; returns the output handle's bytes when keep.
+(def- step! ((l Leg) (k i64) (keep bool)) -> str (!io !fs-ro !net !try)
+  (let* ((ins (if (fx= (fxand k 1) 0) (leg-a l) (leg-b l)))
+         (hs (ok "PLAN_RUN" (rt/rt-plan-run (leg-sess l) (leg-plan l) ins nil)))
+         (b (if keep (str (ok "download" (rt/rt-download-bytes (leg-sess l) (car hs)))) ""))
+         (_f (rt/rt-free (leg-sess l) (car hs))))
+    b))
+
+;; Runs steps k .. n-1.
+(def- steps! ((l Leg) (k i64) (n i64)) -> bool (!io !fs-ro !net !try)
+  (if (fx>= k n) t (let ((_s (step! l k nil))) (steps! l (fx+ k 1) n))))
+
+;; Wall microseconds per step of one timed round.
+(def- round-us ((l Leg) (steps i64)) -> f64 (!io !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns)) (_r (steps! l 0 steps)) (t1 (sys-time-ns)))
+    (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 steps)))))
+
+;; Collects rounds alternating the two legs; returns (staged-times . patched-times).
+(def- rounds! ((st Leg) (pt Leg) (steps i64) (n i64) (as (list f64)) (bs (list f64))) -> (pair (list f64) (list f64))
+  (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (cons as bs)
+    (let* ((a (round-us st steps)) (b (round-us pt steps))) (rounds! st pt steps (fx- n 1) (cons a as) (cons b bs)))))
+
+;; Median of a non-empty list.
+(def- median ((xs (list f64))) -> f64
+  (let ((v (sort-f64 xs))) (nth (fx/ (length v) 2) v)))
+
+;; Insertion sort (rounds are few).
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
+
+;; Inserts x into a sorted list.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((not (f64> x (car xs))) (cons x xs)) (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Rounds x to 2 decimals as a string.
+(def- fmt2 ((x f64)) -> str
+  (let* ((c (int (f64+ (f64* x 100.0) 0.5))) (w (fx/ c 100)) (f (fxmod c 100)))
+    (cat (str w) "." (if (fx< f 10) "0" "") (str f))))
+
+;; Frees a leg's inputs and plan.
+(def- leg-free! ((l Leg)) -> bool (!io !net !try)
+  (let ((_p (rt/rt-plan-free (leg-sess l) (leg-plan l))))
+    (map-free! (leg-sess l) (append (leg-a l) (leg-b l)))))
+
+;; Frees handles.
+(def- map-free! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (map-free! sess (cdr hs)))))
+
+;; Benchmarks one activation size; returns its JSON object.
+(def- bench-size! ((staged rt/RtSession) (patched rt/RtSession) (mb i64) (steps i64) (rounds i64)) -> str
+  (!io !fs !fs-ro !net !try)
+  (let* ((n (fx/ (fx* mb 1048576) 2)) (sl (leg! staged n)) (pl (leg! patched n))
+         (_w (list (steps! sl 0 3) (steps! pl 0 3)))
+         (same (and (equal (step! sl 0 t) (step! pl 0 t)) (equal (step! sl 1 t) (step! pl 1 t))
+                    (not (equal (step! pl 0 t) (step! pl 1 t)))))
+         (saved0 (plan-int patched (leg-plan pl) "cg_d2d_bytes_saved"))
+         (r (rounds! sl pl steps rounds nil nil))
+         (saved1 (plan-int patched (leg-plan pl) "cg_d2d_bytes_saved"))
+         (nfall (plan-int patched (leg-plan pl) "cg_patch_fallbacks"))
+         (caps (plan-int patched (leg-plan pl) "captures"))
+         (a (median (car r))) (b (median (cdr r)))
+         (per-step (fx/ (fx- saved1 saved0) (fx* steps rounds)))
+         (dt (f64- a b))
+         (gbs (if (f64> dt 0.0) (f64/ (f64 per-step) (f64* dt 1000.0)) 0.0)))
+    (check (cat (str mb) " MiB: staged and patched outputs identical") same)
+    (check (cat (str mb) " MiB: patched plan has 0 fallbacks, 1 capture (fallbacks " (str nfall) ", captures " (str caps) ")")
+           (and (fx= nfall 0) (fx= caps 1)))
+    (check (cat (str mb) " MiB: staging bytes saved per step") (fx= per-step (fx* 3 (fx* mb 1048576))))
+    (print (cat "  bf16 " (str mb) " MiB: staged " (fmt2 a) " us/step, patched " (fmt2 b) " us/step, saved " (fmt2 dt)
+                " us/step (" (fmt2 (if (f64> b 0.0) (f64/ a b) 0.0)) "x), " (str (fx/ per-step 1048576))
+                " MiB of D2D staging removed per step = " (fmt2 gbs) " GB/s effective"))
+    (leg-free! sl)
+    (leg-free! pl)
+    (cat "{\"mib\":" (str mb) ",\"staged_us\":" (fmt2 a) ",\"patched_us\":" (fmt2 b) ",\"saved_us\":" (fmt2 dt)
+         ",\"saved_bytes_per_step\":" (str per-step) ",\"effective_gbs\":" (fmt2 gbs) "}")))
+
+;; Benchmarks every size; returns the JSON objects.
+(def- bench-sizes! ((staged rt/RtSession) (patched rt/RtSession) (sizes (list i64)) (steps i64) (rounds i64)) -> (list str)
+  (!io !fs !fs-ro !net !try)
+  (if (null sizes)
+    nil
+    (let ((j (bench-size! staged patched (car sizes) steps rounds)))
+      (cons j (bench-sizes! staged patched (cdr sizes) steps rounds)))))
+
+;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr11-cgzc-bench"))
+         (bin (resolve-daemon!))
+         (env "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0 ALIEN_ML_PLAN_CG_PATCH=")
+         (staged (ok "staged daemon" (rt/rt-start (launcher! dir bin "cuda-staged" (cat env "0")) "cuda")))
+         (patched (ok "patched daemon" (rt/rt-start (launcher! dir bin "cuda-patched" (cat env "1")) "cuda")))
+         (sizes (env-ints "ALIEN_BENCH_SIZES" '(16 32 64 128)))
+         (steps (env-int "ALIEN_BENCH_STEPS" 20)) (rounds (env-int "ALIEN_BENCH_ROUNDS" 3))
+         (_h (print (cat "CR11-W5 CUDA Graph zero-copy pointer patching (" (str steps) " steps x " (str rounds)
+                         " rounds, 2 bf16 inputs + 1 bf16 output per step, caller pointers change every step)")))
+         (js (bench-sizes! staged patched sizes steps rounds))
+         (out (sh/getenv-or "ALIEN_BENCH_OUT" "")))
+    (if (not (equal out ""))
+      (check "write JSON" (sh/write-atomic out (cat "{\"bench\":\"cr11_cg_zerocopy\",\"sizes\":[" (string-join js ",") "]}\n") 420)))
+    (rt/rt-stop staged)
+    (rt/rt-stop patched)
+    (sh/rm-rf dir)
+    (print "BENCH_CR11_CG_ZEROCOPY_DONE")
+    0))
+
+;; CLI entrypoint for alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))
