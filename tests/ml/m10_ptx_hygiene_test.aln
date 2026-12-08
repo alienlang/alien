@@ -3,7 +3,8 @@
 ;;;   1. Zero non-comment `!dyn` and zero UTF-8 em dashes across all `lib/ml/*.aln`
 ;;;   2. Dynamic discovery of every embedded `.version` + `.target` PTX module in `ext/ml/*.h` and
 ;;;      `ext/ml/alien_ml_rt.c` (regardless of symbol naming convention) plus dynamically emitted
-;;;      paged-attention and quantized-KV decode variants, faithful C11 preprocessor extraction,
+;;;      paged-attention and quantized-KV decode variants, faithful C11 preprocessor extraction
+;;;      (standalone headers that alien_ml_rt.c never includes are included by the extractor),
 ;;;      kernel count check, and `ptxas` sm_80/sm_89/sm_90 0-spill / 0-stack check.
 ;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 13 pure foundational ML modules,
 ;;;      plus a `--strict-types` external caller of ml.featprep dense fitting.
@@ -125,6 +126,11 @@
                       (not (null (member "rt_llama3_tp4_ptx" found)))
                       (not (null (member "RT_TRAIN_OPT_MODULE" found)))
                       (not (null (member "ht_ptx" found))))))
+  (assert-true "include scanner keeps quoted includes, skips system and commented-out lines"
+               (equal (quoted-includes (list "#include \"a.h\"" "  #  include   \"b.h\" /* x */" "#include <stdio.h>"
+                                             "// #include \"c.h\"" "#define X 1" "#include\"d.h\"" "#include \"\"")
+                                       nil)
+                      (list "a.h" "b.h" "d.h")))
   (let* ((entries (sys-readdir "lib/ml"))
          (cnt (scan-ml-hygiene-loop "lib/ml" entries 0)))
     (assert-true "lib/ml has >= 75 .aln modules" (fx>= cnt 75))
@@ -189,6 +195,57 @@
                                          (extract-c-char-arrays-lines (s/split-lines txt) acc)))
         (discover-char-array-syms-loop dir (cdr entries) acc)))))
 
+;; Return the target of a quoted `#include "x"` line (spaces allowed around `#`), or "" for any other
+;; line, including system `<...>` includes and commented-out directives.
+(def- quoted-include-target ((ln str)) -> str
+  (let ((t0 (s/trim ln)))
+    (if (not (s/starts-with t0 "#"))
+      ""
+      (let ((t1 (s/trim (sub t0 1 (len t0)))))
+        (if (not (s/starts-with t1 "include"))
+          ""
+          (let* ((t2 (s/trim (sub t1 7 (len t1))))
+                 (close (if (s/starts-with t2 "\"") (string-find t2 "\"" 1) -1)))
+            (if (fx> close 1) (sub t2 1 close) "")))))))
+
+;; Collect the quoted include targets of lines in order.
+(def- quoted-includes ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((tgt (quoted-include-target (car lines))))
+      (quoted-includes (cdr lines) (if (equal tgt "") acc (cons tgt acc))))))
+
+;; Transitive closure of the files under dir reached from todo through quoted includes.
+(def- include-closure ((dir str) (todo (list str)) (seen (list str))) -> (list str) (!fs-ro)
+  (if (null todo)
+    seen
+    (let* ((name (car todo))
+           (path (sh/path-join dir name)))
+      (if (or (not (null (member name seen))) (not (sh/file-p path)))
+        (include-closure dir (cdr todo) seen)
+        (include-closure dir (append (quoted-includes (s/split-lines (read-file path)) nil) (cdr todo))
+                         (cons name seen))))))
+
+;; Headers declaring a discovered array that alien_ml_rt.c never reaches (standalone PTX headers such as
+;; generated kernel packs): the extractor includes them itself, else its dump calls name undeclared arrays.
+(def- standalone-array-headers ((dir str) (names (list str)) (reached (list str)) (acc (list str)))
+  -> (list str) (!fs-ro)
+  (if (null names)
+    (reverse acc)
+    (let ((name (car names)))
+      (standalone-array-headers
+        dir (cdr names) reached
+        (if (and (s/ends-with name ".h") (null (member name reached))
+                 (not (null (extract-c-char-arrays-lines (s/split-lines (read-file (sh/path-join dir name))) nil))))
+          (cons name acc)
+          acc)))))
+
+;; Format one C11 `#include "<h>"` line per header.
+(def- format-include-lines ((hdrs (list str)) (acc (list str))) -> str
+  (if (null hdrs)
+    (string-join (reverse acc) "")
+    (format-include-lines (cdr hdrs) (cons (cat "#include \"" (car hdrs) "\"\n") acc))))
+
 ;; Format C11 dump_if_ptx(...) calls for every discovered file-scope static const char array.
 (def- format-dump-calls ((syms (list str)) (acc (list str))) -> str
   (if (null syms)
@@ -238,16 +295,13 @@
        "          }\n"
        "}\n\n"))
 
-;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c plus standalone PTX headers
-;; and writes every embedded and generated PTX module.
-(def- build-dumper-c-src ((syms (list str))) -> str
+;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c plus the standalone PTX headers
+;; hdrs and writes every embedded and generated PTX module.
+(def- build-dumper-c-src ((syms (list str)) (hdrs (list str))) -> str
   (cat "#define main alien_ml_rt_disabled_main\n"
        "#include \"alien_ml_rt.c\"\n"
        "#undef main\n"
-       "#include \"rt_cuda_shampoo_ptx.h\"\n"
-       "#include \"rt_dw_stream_ptx.h\"\n"
-       "#include \"rt_recsys_e2e_ptx.h\"\n"
-       "#include \"rt_recsys_e2e_fp8.h\"\n\n"
+       (format-include-lines hdrs nil) "\n"
        "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
        "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\")) return;\n"
        "  char path[512];\n"
@@ -436,11 +490,20 @@
       (assert-true (cat kn " has scalar tail loop " tl) (s/contains body tl))
       (check-entry-align-specs ptx (cdr specs)))))
 
-;; Verify all 12 built-in vectorized PTX kernels guard 16B/8B pointer alignment before v4/v2 accesses.
+;; The 128-bit FP8 quant/dequant kernels of the jagged BMM/attention pack for one arch suffix.
+(def- jag-quant-specs ((arch str)) -> (list (pair str str))
+  (list (cons (cat "alien_fp8_quant_e4m3_bf16_" arch) "L_SCAL:")
+        (cons (cat "alien_fp8_quant_e5m2_bf16_" arch) "L_SCAL:")
+        (cons (cat "alien_fp8_dequant_e4m3_bf16_" arch) "L_SCAL:")
+        (cons (cat "alien_fp8_dequant_e5m2_bf16_" arch) "L_SCAL:")))
+
+;; Verify all 20 built-in vectorized PTX kernels guard 16B/8B pointer alignment before v4/v2 accesses.
 (def- verify-vec-align-guards ((td str)) -> bool (!fs-ro)
   (let ((vec-ptx (read-file (sh/path-join td "RT_CUDA_VEC_PTX.ptx")))
         (rec-ptx (read-file (sh/path-join td "RT_CUDA_RECSYS_PTX.ptx")))
-        (dst-ptx (read-file (sh/path-join td "RT_CUDA_DIST_BF16_CAST_PTX.ptx"))))
+        (dst-ptx (read-file (sh/path-join td "RT_CUDA_DIST_BF16_CAST_PTX.ptx")))
+        (jag80-ptx (read-file (sh/path-join td "RT_CUDA_JAG_BMM_ATTN_SM80_PTX.ptx")))
+        (jag89-ptx (read-file (sh/path-join td "RT_CUDA_JAG_BMM_ATTN_SM89_PTX.ptx"))))
     (check-entry-align-specs
       vec-ptx
       (list (cons "alien_vec_add_f32" "L_T_L:")
@@ -453,6 +516,8 @@
             (cons "alien_vec_rsqrt_f32" "L_T_L:")
             (cons "alien_vec_silu_f32" "L_T_L:")))
     (check-entry-align-specs rec-ptx (list (cons "alien_fill_u64" "L_T_L:")))
+    (check-entry-align-specs jag80-ptx (jag-quant-specs "sm_80"))
+    (check-entry-align-specs jag89-ptx (jag-quant-specs "sm_89"))
     (check-entry-align-specs
       dst-ptx
       (list (cons "alien_dist_f32_to_bf16" "L_TAIL:")
@@ -461,6 +526,8 @@
 ;; Gate 2: Extract every embedded + generated PTX module via C11 and verify sm_80/sm_89/sm_90 0-spill and 0-stack.
 (def- test-gate2-builtin-ptx () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cands (discover-char-array-syms-loop "ext/ml" (sys-readdir "ext/ml") nil))
+         (hdrs (standalone-array-headers "ext/ml" (s/sort-strings (sys-readdir "ext/ml"))
+                                         (include-closure "ext/ml" (list "alien_ml_rt.c") nil) nil))
          (cc (find-cc-exe)))
     (assert-true "discovered >= 30 file-scope static const char candidates in ext/ml" (fx>= (length cands) 30))
     (if (null cc)
@@ -472,7 +539,7 @@
                   (lambda ()
                     (let* ((c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
-                           (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
+                           (_w (sh/write-atomic c-path (build-dumper-c-src cands hdrs) 384))
                            (comp (sh/exec-cmd (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path "-lm" "-ldl" "-lpthread") "")))
                       (if (not (fx= (at comp 0) 0))
                         (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
