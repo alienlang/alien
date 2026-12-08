@@ -27,7 +27,7 @@
           LowRankCrossCfg make-lowrankcrosscfg lowrankcrosscfg-p
           lowrankcrosscfg-in-dim lowrankcrosscfg-rank lowrankcrosscfg-num-layers
           lowrankcrosscfg-use-layernorm-p lowrankcrosscfg-eps low-rank-cross-cfg
-          init-low-rank-cross low-rank-cross-layer-fwd low-rank-cross-stack-fwd
+          init-low-rank-cross validate-low-rank-cross-layer low-rank-cross-layer-fwd low-rank-cross-stack-fwd
           LinearCompressionCfg make-linearcompressioncfg linearcompressioncfg-p
           linearcompressioncfg-in-dim linearcompressioncfg-out-dim
           linearcompressioncfg-num-heads linearcompressioncfg-use-layernorm-p
@@ -428,13 +428,51 @@
   (def init-low-rank-cross ((cfg LowRankCrossCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
     (init-cross-layers-loop cfg key 0 (map)))
 
+  ;; Validates inputs, shapes, dtypes, LayerNorm pairing, and eps for low-rank-cross-layer-fwd.
+  (def validate-low-rank-cross-layer ((x0 ten/Tensor) (x ten/Tensor) (u ten/Tensor) (v ten/Tensor)
+                                      (b (? ten/Tensor)) (ln-w (? ten/Tensor)) (ln-b (? ten/Tensor))
+                                      (eps f64)) -> (pair sym any)
+    (let ((sh0 (ten/tensor-shape x0))
+          (shx (ten/tensor-shape x))
+          (shv (ten/tensor-shape v))
+          (shu (ten/tensor-shape u)))
+      (cond
+        ((not (and (float-dtype-p (ten/tensor-dtype x0)) (float-dtype-p (ten/tensor-dtype x))))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x must have floating-point dtypes"))
+        ((not (eq (ten/tensor-dtype x0) (ten/tensor-dtype x)))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x dtypes must match"))
+        ((or (null sh0) (null shx))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x must have rank >= 1"))
+        ((not (equal sh0 shx))
+         (cons 'err "low-rank-cross-layer-fwd: x0 and x shapes must match"))
+        ((or (not (fx= (len shv) 2)) (not (fx= (len shu) 2)))
+         (cons 'err "low-rank-cross-layer-fwd: u and v must be 2D matrices"))
+        (t
+         (let ((d (last-i64 shx))
+               (r (nth-i64 shv 0)))
+           (cond
+             ((or (fx<= r 0) (not (fx= (nth-i64 shv 1) d)))
+              (cons 'err "low-rank-cross-layer-fwd: v shape must be [rank, in-dim]"))
+             ((not (equal shu (list d r)))
+              (cons 'err "low-rank-cross-layer-fwd: u shape must be [in-dim, rank]"))
+             ((and (not (null b)) (not (equal (ten/tensor-shape b) (list d))))
+              (cons 'err "low-rank-cross-layer-fwd: b shape must be [in-dim]"))
+             ((and (null ln-w) (not (null ln-b)))
+              (cons 'err "low-rank-cross-layer-fwd: ln-b requires ln-w"))
+             ((and (not (null ln-w)) (not (valid-eps-p eps)))
+              (cons 'err "low-rank-cross-layer-fwd: eps must be finite and positive"))
+             ((and (not (null ln-w)) (not (equal (ten/tensor-shape ln-w) (list d))))
+              (cons 'err "low-rank-cross-layer-fwd: ln-w shape must be [in-dim]"))
+             ((and (not (null ln-b)) (not (equal (ten/tensor-shape ln-b) (list d))))
+              (cons 'err "low-rank-cross-layer-fwd: ln-b shape must be [in-dim]"))
+             (t (cons 'ok t))))))))
+
   ;; Computes one low-rank cross layer x0 * (U(V(x)) + b) + x with optional post-residual LayerNorm.
   (def low-rank-cross-layer-fwd ((x0 ten/Tensor) (x ten/Tensor) (u ten/Tensor) (v ten/Tensor)
                                  (b (? ten/Tensor)) (ln-w (? ten/Tensor)) (ln-b (? ten/Tensor))
                                  (eps f64)) -> ten/Tensor
-    (let* ((_ (if (equal (ten/tensor-shape x0) (ten/tensor-shape x))
-                t
-                (error "low-rank-cross-layer-fwd: x0 and x shapes must match")))
+    (let* ((vr (validate-low-rank-cross-layer x0 x u v b ln-w ln-b eps))
+           (_ (if (eq (car vr) 'ok) t (error (str (cdr vr)))))
            (dt (ten/tensor-dtype x))
            (h (ops/t-linear x (cast-like v dt) nil))
            (proj (ops/t-linear h (cast-like u dt) (if (null b) nil (cast-like b dt))))
