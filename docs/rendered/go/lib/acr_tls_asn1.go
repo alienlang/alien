@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -511,6 +512,9 @@ func mapSpki(pk xext.X509publickey) *X509PublicKey {
 		}
 	}
 	if false {
+		return nil
+	}
+	if false {
 		if (alLen(k) == pqc.mldsaPkLen(lvl)) {
 			return makeX509publickey(pqc.mldsaKind(lvl), k, 0)
 		} else {
@@ -569,11 +573,24 @@ func x509ParseCertificate(der string) *X509Certificate {
 		na := xext.x509certNotAfterUnix(c)
 		ext := xext.x509certExtensions(c)
 		nc := xext.x509extensionsNameConstraints(ext)
+		mldsaKuBad := func() any {
+			_ = xext.x509certSpki(c)
+			if false {
+				return alAnd(
+					xext.x509extensionsHasKeyUsageP(ext),
+					func() any {
+						return (!alTruthy(pqc.mldsaKuAllowedP(xext.x509extensionsKeyUsageBits(ext))))
+					},
+				)
+			}
+			return nil
+		}()
 		if ((kind == nil) ||
 			(key == nil) ||
 			(nb < 0) ||
 			(na < 0) ||
 			(nb > na) ||
+			alTruthy(mldsaKuBad) ||
 			alTruthy(xext.nameconstraintsPresentP(nc)) ||
 			alTruthy(hasUnhandledCriticalExt(xext.x509extensionsAllExtensions(ext)))) {
 			return nil
