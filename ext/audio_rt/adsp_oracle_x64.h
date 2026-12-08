@@ -14,12 +14,12 @@
 
 static inline uint32_t adsp_x64_get_mxcsr(void) {
   uint32_t m = 0u;
-  __asm__ volatile("stmxcsr %0" : "=m"(m));
+  __asm__ volatile("stmxcsr %0" : "=m"(m) : : "memory");
   return m;
 }
 
 static inline void adsp_x64_set_mxcsr(uint32_t m) {
-  __asm__ volatile("ldmxcsr %0" : : "m"(m));
+  __asm__ volatile("ldmxcsr %0" : : "m"(m) : "memory");
 }
 
 /* Enter canonical IEEE FP environment; returns saved MXCSR to pass to adsp_x64_fp_leave(). */

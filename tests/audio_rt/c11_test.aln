@@ -1,11 +1,13 @@
 ;;; tests/audio_rt/c11_test.aln -- pure tests of audio_rt.emit_c11 and audio_rt.gain_kernel: rejection of
 ;;; invalid programs, deterministic emission, presence of required static assertions and all 18 ABI entry
-;;; points, absence of forbidden libc calls, and fused vs unfused gain_mix semantics on the section 7.1 FMA
-;;; midpoint vector. Runs under --caps none --strict-types; prints 0 on pass.
+;;; points, absence of forbidden libc calls, namespace isolation (kernel `adsp_const` with const `process`),
+;;; unused `SLet` silencing, and fused vs unfused gain_mix semantics on the section 7.1 FMA midpoint vector.
+;;; Runs under --caps none --strict-types; prints 0 on pass.
 
 (import result :as res)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
+(import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.emit_c11 :as c11)
@@ -43,7 +45,8 @@
         (cat "ADSP_HIDDEN int32_t " p "_process_interleaved(void *slab")))
 
 ;; Group 1: emitter accepts valid gain_mix programs deterministically, emits all 18 entries, static
-;; assertions, and FMA selection, contains no libc calls, and refuses invalid programs.
+;; assertions, and FMA selection, contains no libc calls or aggregate event copies, isolates internal helper
+;; namespaces, silences unused SLet locals, and refuses invalid programs.
 (def- t-emit-basic () -> bool
   (let* ((pf (gk/gain-mix-program "adsp_gain_mix" t))
          (pu (gk/gain-mix-program "adsp_gain_mix_u" nil))
@@ -51,6 +54,15 @@
          (r2 (c11/emit-c11 pf))
          (rh (c11/emit-c11-header pf))
          (ru (c11/emit-c11 pu))
+         ;; Namespace isolation regression: kernel named `adsp_const` with const region named `process` + unused SLet.
+         (k-ns (ir/make-kernel "adsp_const" 16 1 1 (list 48000) 4 4 2 nil 16384
+                 (list (ir/make-region "process" (ir/EF32) 2 16 (ir/KConst) ""))
+                 (list (ir/make-step "n" (ir/SKFrame) 1 1
+                         (list (ir/SLet "unused_tmp" (ir/TF32) (ir/XLoad (ir/TF32) "process" (ir/IConst 0)))
+                               (ir/SOut 0 (ir/XIn 0)))))))
+         (p-ns (sc/program-build k-ns 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                 (list (sc/make-constinit "process" (list (ev/VF 1.0) (ev/VF 2.0)))) nil))
+         (r-ns (c11/emit-c11 p-ns))
          (bad-k (ir/make-kernel "1bad" 128 0 0 (list 48000) 6 16 8 nil 1000 nil nil))
          (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil))
          (rb (c11/emit-c11 bad-p))
@@ -63,11 +75,18 @@
                                     "sizeof(struct adsp_event) == 24"
                                     "#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)"
                                     "adsp_fma32("
-                                    "adsp_const_trim"))
-                 (has-none src (list "malloc(" "free(" "printf(" "memset(" " memcpy(" "fminf(" "fmaxf("))))
+                                    "_adsp_i_const_trim"))
+                 (has-none src (list "malloc(" "free(" "printf(" "memset(" " memcpy(" "fminf(" "fmaxf("
+                                     "struct adsp_event adsp_ring_rd_ev"))))
            (_ nil))
          (match ru
            ((res/Ok src) (and (has-all src (abi-names "adsp_gain_mix_u")) (not (has src "adsp_fma32(in_p"))))
+           (_ nil))
+         (match r-ns
+           ((res/Ok src)
+            (and (has src "_adsp_i_const_process[")
+                 (has src "ADSP_HIDDEN int32_t adsp_const_process(")
+                 (has src "(void)v_unused_95_tmp;")))
            (_ nil))
          (match rh
            ((res/Ok hdr) (has-all hdr (list "adsp_gain_mix_abi_version" "adsp_gain_mix_process_interleaved" "struct adsp_event")))
@@ -80,9 +99,8 @@
 (def- t-gain-semantics () -> bool
   (let* ((pf (gk/gain-mix-program "adsp_gm_f" t))
          (pu (gk/gain-mix-program "adsp_gm_u" nil))
-         (stf0 (cdr (sc/sched-init pf 48000)))
-         (stu0 (cdr (sc/sched-init pu 48000)))
-         ;; Set gain_a = 1.5, gain_b = 1.0.
+         (stf0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
+         (stu0 (cdr (sc/sched-init pu (sc/sched-empty pu) 48000)))
          (stf1 (cdr (sc/sched-param-set pf (cdr (sc/sched-param-set pf stf0 0 1.5)) 1 1.0)))
          (stu1 (cdr (sc/sched-param-set pu (cdr (sc/sched-param-set pu stu0 0 1.5)) 1 1.0)))
          (a (fe/f32-of-bits 1065353217))

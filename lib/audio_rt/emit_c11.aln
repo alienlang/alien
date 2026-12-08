@@ -92,7 +92,7 @@
            (is-c (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))))
            (ix (emit-iexpr idx)))
       (if is-c
-        (let ((cn (cat "adsp_const_" rn)))
+        (let ((cn (cat "_adsp_i_const_" rn)))
           (match ty
             ((ir/TF32) (cat "adsp_u32_to_f32(" cn "[" ix "])"))
             ((ir/TF64) (cat "adsp_u64_to_f64(" cn "[" ix "])"))
@@ -286,7 +286,7 @@
   ;; Emit one IR statement.
   (def- emit-stmt ((p sc/Program) (si i64) (s ir/Stmt) (ind str)) -> str
     (match s
-      ((ir/SLet n ty e) (cat ind (c-ty ty) " " (c-var n) " = " (emit-expr p si e) ";\n"))
+      ((ir/SLet n ty e) (cat ind (c-ty ty) " " (c-var n) " = " (emit-expr p si e) "; (void)" (c-var n) ";\n"))
       ((ir/SSet n e) (cat ind (c-var n) " = " (emit-expr p si e) ";\n"))
       ((ir/SStore ty rn idx v) (emit-store p si ty rn idx v ind))
       ((ir/SIf c th el)
@@ -344,14 +344,17 @@
       ((ir/XHadd _ a) (used-delays-expr a acc))
       (_ acc)))
 
-  ;; Emit delay cursor & write-flag declarations at the top of a step function.
+  ;; Emit delay cursor & write-flag declarations at the top of a step function (cursor masked at load per §6.2).
   (def- emit-delay-locals ((p sc/Program) (lns (list str)) (acc str)) -> str
     (if (null lns) acc
-      (let* ((di (delay-idx (sc/program-delays p) (car lns) 0))
+      (let* ((ln (car lns))
+             (di (delay-idx (sc/program-delays p) ln 0))
+             (r (ir/kernel-find-region (sc/program-kernel p) ln))
+             (cap (if (null r) 1 (ir/region-count r)))
              (soff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
         (emit-delay-locals p (cdr lns)
-          (cat acc "  int32_t dcur_" (str di) " = adsp_rd_i32(slab, " (str soff) "u); int dwr_" (str di)
-               " = 0; (void)dcur_" (str di) "; (void)dwr_" (str di) ";\n")))))
+          (cat acc "  int32_t dcur_" (str di) " = (int32_t)((uint32_t)adsp_rd_i32(slab, " (str soff) "u) & "
+               (str (fx- cap 1)) "u); int dwr_" (str di) " = 0; (void)dcur_" (str di) "; (void)dwr_" (str di) ";\n")))))
 
   ;; Emit parameter declarations for frame step inputs `in_p0..` and outputs `out_p0..`.
   (def- emit-step-params ((i i64) (n i64) (is-out bool) (acc str)) -> str
@@ -363,12 +366,12 @@
   (def- emit-void-ins ((i i64) (n i64) (acc str)) -> str
     (if (fx>= i n) acc (emit-void-ins (fx+ i 1) n (cat acc "  (void)in_p" (str i) ";\n"))))
 
-  ;; Emit one static step function `adsp_step_<si>`.
+  ;; Emit one static step function `_adsp_i_step_<si>`.
   (def- emit-one-step ((p sc/Program) (st ir/Step) (si i64)) -> str
     (let* ((is-f (equal (ir/step-kind st) (ir/SKFrame)))
            (ins (if is-f (ir/step-ins st) 0))
            (outs (if is-f (ir/step-outs st) 0))
-           (sig (cat "static void adsp_step_" (str si) "(uint8_t *slab"
+           (sig (cat "static void _adsp_i_step_" (str si) "(uint8_t *slab"
                      (emit-step-params 0 ins nil "") (emit-step-params 0 outs t "") ") {\n"))
            (dls (emit-delay-locals p (used-delays-stmts (ir/step-body st) nil) "")))
       (cat sig "  (void)slab;\n" (emit-void-ins 0 ins "") dls
@@ -412,7 +415,7 @@
                  (t 16)))
              (cnt (if (null r) 1 (ir/region-count r))))
         (emit-const-tables p (cdr cs)
-          (cat acc "static const " (const-c-ty el) " adsp_const_" rn "[" (str cnt)
+          (cat acc "static const " (const-c-ty el) " _adsp_i_const_" rn "[" (str cnt)
                "] __attribute__((aligned(" (str al) "))) = { "
                (const-elem-list el (sc/constinit-values ci) t "") " };\n")))))
 
@@ -441,7 +444,7 @@
         "#define ADSP_OFF_SCHED " (str (slab-off p (sc/program-sched p))) "u\n"
         (if (fx> (ir/kernel-chans-in k) 0) (cat "#define ADSP_OFF_IO_IN " (str (slab-off p (sc/program-io-in p))) "u\n") "")
         (if (fx> (ir/kernel-chans-out k) 0) (cat "#define ADSP_OFF_IO_OUT " (str (slab-off p (sc/program-io-out p))) "u\n") "")
-        "\nstatic inline int adsp_check_slab(const void *slab) {\n"
+        "\nADSP_FN int _adsp_i_check_slab(const void *slab) {\n"
         "  if (slab == NULL) return 0;\n"
         "  if (((uintptr_t)slab & (uintptr_t)(ADSP_SLAB_ALIGN - 1u)) != 0u) return 0;\n"
         "  const uint8_t *b = (const uint8_t *)slab;\n"
@@ -451,7 +454,7 @@
         "  if (adsp_rd_u32(b, 16u) != ADSP_SLAB_BYTES) return 0;\n"
         "  return 1;\n"
         "}\n"
-        "static inline void adsp_bump_stat(uint8_t *slab, uint32_t idx, int64_t d) {\n"
+        "ADSP_FN void _adsp_i_bump_stat(uint8_t *slab, uint32_t idx, int64_t d) {\n"
         "  size_t o = (size_t)ADSP_OFF_STATS + (size_t)idx * 8u;\n"
         "  adsp_wr_i64(slab, o, adsp_add64(adsp_rd_i64(slab, o), d));\n"
         "}\n\n")))
@@ -461,31 +464,31 @@
     (if (null rs) (if first "0" acc)
       (emit-rate-check (cdr rs) nil (cat acc (if first "" " || ") "sample_rate == " (str (car rs)) "u"))))
 
-  ;; Emit writes for one ResetInit entry.
-  (def- emit-reset-writes ((p sc/Program) (rn str) (el ir/Elem) (vs (list ev/Val)) (i i64) (acc str)) -> str
+  ;; Emit writes for one ResetInit entry into pointer variable `ptr`.
+  (def- emit-reset-writes ((p sc/Program) (ptr str) (rn str) (el ir/Elem) (vs (list ev/Val)) (i i64) (acc str)) -> str
     (if (null vs) acc
       (let* ((eb (ir/elem-bytes el))
              (off (fx+ (slab-off p rn) (fx* i eb)))
              (line (match el
-                     ((ir/EF32) (cat "  adsp_wr_f32(b, " (str off) "u, " (c-f32 (match (car vs) ((ev/VF x) x) (_ 0.0))) ");\n"))
-                     ((ir/EF64) (cat "  adsp_wr_f64(b, " (str off) "u, " (c-f64 (match (car vs) ((ev/VF x) x) (_ 0.0))) ");\n"))
-                     ((ir/EI32) (cat "  adsp_wr_i32(b, " (str off) "u, " (c-i32 (match (car vs) ((ev/VI x) x) (_ 0))) ");\n"))
-                     ((ir/EI64) (cat "  adsp_wr_i64(b, " (str off) "u, " (c-i64 (match (car vs) ((ev/VI x) x) (_ 0))) ");\n"))
-                     ((ir/EI16) (cat "  adsp_wr_i16(b, " (str off) "u, (int16_t)" (str (match (car vs) ((ev/VI x) x) (_ 0))) ");\n")))))
-        (emit-reset-writes p rn el (cdr vs) (fx+ i 1) (cat acc line)))))
+                     ((ir/EF32) (cat "  adsp_wr_f32(" ptr ", " (str off) "u, " (c-f32 (match (car vs) ((ev/VF x) x) (_ 0.0))) ");\n"))
+                     ((ir/EF64) (cat "  adsp_wr_f64(" ptr ", " (str off) "u, " (c-f64 (match (car vs) ((ev/VF x) x) (_ 0.0))) ");\n"))
+                     ((ir/EI32) (cat "  adsp_wr_i32(" ptr ", " (str off) "u, " (c-i32 (match (car vs) ((ev/VI x) x) (_ 0))) ");\n"))
+                     ((ir/EI64) (cat "  adsp_wr_i64(" ptr ", " (str off) "u, " (c-i64 (match (car vs) ((ev/VI x) x) (_ 0))) ");\n"))
+                     ((ir/EI16) (cat "  adsp_wr_i16(" ptr ", " (str off) "u, (int16_t)" (str (match (car vs) ((ev/VI x) x) (_ 0))) ");\n")))))
+        (emit-reset-writes p ptr rn el (cdr vs) (fx+ i 1) (cat acc line)))))
 
-  ;; Emit all ResetInit writes for `init` (or for a bank's state-regions).
+  ;; Emit all ResetInit writes for `init`.
   (def- emit-all-resets ((p sc/Program) (rs (list sc/ResetInit)) (acc str)) -> str
     (if (null rs) acc
       (let* ((ri (car rs))
              (rn (sc/resetinit-region ri))
              (r (ir/kernel-find-region (sc/program-kernel p) rn)))
         (if (null r) (emit-all-resets p (cdr rs) acc)
-          (emit-all-resets p (cdr rs) (cat acc (emit-reset-writes p rn (ir/region-elem r) (sc/resetinit-values ri) 0 "")))))))
+          (emit-all-resets p (cdr rs) (cat acc (emit-reset-writes p "b" rn (ir/region-elem r) (sc/resetinit-values ri) 0 "")))))))
 
-  ;; Emit parameter clamp & store helper `adsp_apply_param(slab, id, value)`.
+  ;; Emit parameter clamp & store helper `_adsp_i_apply_param(slab, id, value)`.
   (def- emit-param-helper ((p sc/Program)) -> str
-    (cat "static int32_t adsp_apply_param(uint8_t *slab, uint32_t id, double value) {\n"
+    (cat "static int32_t _adsp_i_apply_param(uint8_t *slab, uint32_t id, double value) {\n"
          "  (void)slab; (void)value;\n"
          "  switch (id) {\n"
          (emit-param-cases p (sc/program-params p) "")
@@ -513,7 +516,7 @@
     (if (null ps) acc
       (let ((pr (car ps)))
         (emit-init-params (cdr ps)
-          (cat acc "  (void)adsp_apply_param(b, " (str (sc/paramspec-id pr)) "u, " (c-f64 (sc/paramspec-def pr)) ");\n")))))
+          (cat acc "  (void)_adsp_i_apply_param(b, " (str (sc/paramspec-id pr)) "u, " (c-f64 (sc/paramspec-def pr)) ");\n")))))
 
   ;; Emit default writes for tables in `init`.
   (def- emit-init-tables ((p sc/Program) (ts (list sc/TableSpec)) (acc str)) -> str
@@ -523,9 +526,10 @@
           (emit-init-tables p (cdr ts)
             (cat acc (emit-table-def-writes (slab-off p (sc/tablespec-region tb)) (sc/tablespec-defaults tb) 0 "")
                  (if (fx> (sc/tablespec-mirror tb) 0)
-                   (cat "  for (uint32_t _m = 0; _m < " (str (sc/tablespec-mirror tb)) "u; _m++) adsp_wr_f32(b, "
+                   (cat "  for (uint32_t _m = 0; _m < " (str (sc/tablespec-mirror tb)) "u; _m++) { adsp_wr_f32(b, "
                         (str (slab-off p (sc/tablespec-region tb))) "u + (size_t)(" (str (sc/tablespec-length tb))
-                        "u + _m) * 4u, adsp_rd_f32(b, " (str (slab-off p (sc/tablespec-region tb))) "u + (size_t)_m * 4u));\n")
+                        "u + _m) * 4u, adsp_rd_f32(b, " (str (slab-off p (sc/tablespec-region tb)))
+                        "u + (size_t)_m * 4u)); __asm__ volatile(\"\" : \"+m\"(b[0])); }\n")
                    "")))))))
 
   ;; Emit default floats for one table.
@@ -543,12 +547,12 @@
            (grp-fn (emit-bank-group-helper p bs)))
       (cat maps vals set-fn grp-fn)))
 
-  ;; Emit `static const uint32_t adsp_bank_l2p_<id>[]`.
+  ;; Emit `static const uint32_t _adsp_i_bank_l2p_<id>[]`.
   (def- emit-bank-l2p ((bs (list sc/BankSpec)) (acc str)) -> str
     (if (null bs) acc
       (let ((b (car bs)))
         (emit-bank-l2p (cdr bs)
-          (cat acc "static const uint32_t adsp_bank_l2p_" (str (sc/bankspec-id b)) "[" (str (sc/bankspec-size b))
+          (cat acc "static const uint32_t _adsp_i_bank_l2p_" (str (sc/bankspec-id b)) "[" (str (sc/bankspec-size b))
                "] = { " (u32-list (sc/bankspec-log-to-phys b) t "") " };\n")))))
 
   ;; Join i64 list as C uint32_t literals.
@@ -569,34 +573,34 @@
                       ""))
              (biq-s (if (sc/bankspec-biquad-p b)
                       (cat "  for (uint32_t s = 0; s < " sz "u; s += 5u) {\n"
-                           "    float a1 = adsp_rd_f32(slab, " st-off "u + (size_t)adsp_bank_l2p_" id "[s + 3u] * 4u);\n"
-                           "    float a2 = adsp_rd_f32(slab, " st-off "u + (size_t)adsp_bank_l2p_" id "[s + 4u] * 4u);\n"
+                           "    float a1 = adsp_rd_f32(slab, " st-off "u + (size_t)_adsp_i_bank_l2p_" id "[s + 3u] * 4u);\n"
+                           "    float a2 = adsp_rd_f32(slab, " st-off "u + (size_t)_adsp_i_bank_l2p_" id "[s + 4u] * 4u);\n"
                            "    float lim2 = 1.0f - " mg "; if (!(adsp_fabs32(a2) < lim2)) return 0;\n"
                            "    float lim1 = (1.0f + a2) - " mg "; if (!(adsp_fabs32(a1) < lim1)) return 0;\n  }\n")
                       "")))
         (emit-bank-validators p (cdr bs)
           (cat acc
-               "static int adsp_val_bank_d_" id "(const double *coeffs) {\n"
+               "static int _adsp_i_val_bank_d_" id "(const double *coeffs) {\n"
                "  for (uint32_t i = 0; i < " sz "u; i++) {\n"
                "    float c = (float)coeffs[i]; if (!(adsp_fabs32(c) <= " mb ")) return 0;\n  }\n"
                biq-d "  return 1;\n}\n"
-               "static int adsp_val_bank_s_" id "(const uint8_t *slab) {\n"
+               "static int _adsp_i_val_bank_s_" id "(const uint8_t *slab) {\n"
                "  for (uint32_t i = 0; i < " sz "u; i++) {\n"
-               "    float c = adsp_rd_f32(slab, " st-off "u + (size_t)adsp_bank_l2p_" id "[i] * 4u);\n"
+               "    float c = adsp_rd_f32(slab, " st-off "u + (size_t)_adsp_i_bank_l2p_" id "[i] * 4u);\n"
                "    if (!(adsp_fabs32(c) <= " mb ")) return 0;\n  }\n"
                biq-s "  return 1;\n}\n")))))
 
-  ;; Emit reset code for one bank's `state-regions`.
-  (def- emit-bank-state-resets ((p sc/Program) (ns (list str)) (acc str)) -> str
+  ;; Emit reset code for one bank's `state-regions` using slab pointer variable `ptr`.
+  (def- emit-bank-state-resets ((p sc/Program) (ptr str) (ns (list str)) (acc str)) -> str
     (if (null ns) acc
       (let* ((rn (car ns))
              (r (ir/kernel-find-region (sc/program-kernel p) rn))
              (ri (find-reset-init (sc/program-resets p) rn)))
-        (if (null r) (emit-bank-state-resets p (cdr ns) acc)
+        (if (null r) (emit-bank-state-resets p ptr (cdr ns) acc)
           (let ((code (if (null ri)
-                        (cat "    adsp_zero_bytes(b + " (str (slab-off p rn)) "u, " (str (ir/region-bytes r)) "u);\n")
-                        (emit-reset-writes p rn (ir/region-elem r) (sc/resetinit-values ri) 0 ""))))
-            (emit-bank-state-resets p (cdr ns) (cat acc code)))))))
+                        (cat "    adsp_zero_bytes(" ptr " + " (str (slab-off p rn)) "u, " (str (ir/region-bytes r)) "u);\n")
+                        (emit-reset-writes p ptr rn (ir/region-elem r) (sc/resetinit-values ri) 0 ""))))
+            (emit-bank-state-resets p ptr (cdr ns) (cat acc code)))))))
 
   ;; Find ResetInit matching `rn`, or nil.
   (def- find-reset-init ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
@@ -616,15 +620,15 @@
                   ((ir/SKControl _) (if is-blk acc (fx+ acc 1)))
                   (_ acc)))))
 
-  ;; Emit `adsp_do_bank_set(slab, bid, coeffs, n)`.
+  ;; Emit `_adsp_i_do_bank_set(b, bid, coeffs, n)`.
   (def- emit-bank-set-helper ((p sc/Program) (bs (list sc/BankSpec))) -> str
-    (cat "static int32_t adsp_do_bank_set(uint8_t *b, uint32_t bid, const double *coeffs, uint32_t n) {\n"
+    (cat "static int32_t _adsp_i_do_bank_set(uint8_t *b, uint32_t bid, const double *coeffs, uint32_t n) {\n"
          "  (void)b; (void)coeffs; (void)n;\n"
          "  switch (bid) {\n"
          (emit-bank-set-cases p bs (bank-sched-base p) "")
          "  default: return -2;\n  }\n}\n\n"))
 
-  ;; Switch cases for `adsp_do_bank_set`.
+  ;; Switch cases for `_adsp_i_do_bank_set`.
   (def- emit-bank-set-cases ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
     (if (null bs) acc
       (let* ((bk (car bs)) (id (str (sc/bankspec-id bk))) (sz (str (sc/bankspec-size bk)))
@@ -633,22 +637,23 @@
         (emit-bank-set-cases p (cdr bs) sbase
           (cat acc "  case " id "u: {\n"
                "    if (n != " sz "u) return -2;\n"
-               "    if (!adsp_val_bank_d_" id "(coeffs)) return -5;\n"
-               "    for (uint32_t i = 0; i < " sz "u; i++) adsp_wr_f32(b, " aoff "u + (size_t)adsp_bank_l2p_" id "[i] * 4u, (float)coeffs[i]);\n"
-               (emit-bank-state-resets p (sc/bankspec-state-regions bk) "")
+               "    if (!_adsp_i_val_bank_d_" id "(coeffs)) return -5;\n"
+               "    for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(b, " aoff "u + (size_t)_adsp_i_bank_l2p_" id
+               "[i] * 4u, (float)coeffs[i]); __asm__ volatile(\"\" : \"+m\"(b[0])); }\n"
+               (emit-bank-state-resets p "b" (sc/bankspec-state-regions bk) "")
                "    adsp_wr_i32(b, " boff "u, 0); adsp_wr_i32(b, " boff "u + 4u, 0);\n"
                "    adsp_wr_i32(b, " boff "u + 8u, 0); adsp_wr_i32(b, " boff "u + 12u, 0);\n"
                "    return 0;\n  }\n")))))
 
-  ;; Emit `adsp_apply_bank_group(slab, bid, stage_idx, n_members)` reading members from `_adsp_ev_stage`.
+  ;; Emit `_adsp_i_apply_bank_group(slab, bid, head_idx, n_mem)` reading members from `_adsp_ev_stage`.
   (def- emit-bank-group-helper ((p sc/Program) (bs (list sc/BankSpec))) -> str
-    (cat "static void adsp_apply_bank_group(uint8_t *slab, uint32_t bid, uint32_t head_idx, uint32_t n_mem) {\n"
+    (cat "static void _adsp_i_apply_bank_group(uint8_t *slab, uint32_t bid, uint32_t head_idx, uint32_t n_mem) {\n"
          "  (void)slab; (void)head_idx; (void)n_mem;\n"
          "  switch (bid) {\n"
          (emit-bank-grp-cases p bs (bank-sched-base p) "")
          "  default: break;\n  }\n}\n\n"))
 
-  ;; Switch cases for `adsp_apply_bank_group`.
+  ;; Switch cases for `_adsp_i_apply_bank_group`.
   (def- emit-bank-grp-cases ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
     (if (null bs) acc
       (let* ((bk (car bs)) (id (str (sc/bankspec-id bk))) (sz (str (sc/bankspec-size bk)))
@@ -662,15 +667,16 @@
                "    int32_t fading = adsp_rd_i32(slab, " boff "u + 4u);\n"
                "    int32_t has_p = adsp_rd_i32(slab, " boff "u + 12u);\n"
                "    size_t src = has_p ? " poff "u : (fading ? " toff "u : " aoff "u);\n"
-               "    for (uint32_t i = 0; i < " sz "u; i++) adsp_wr_f32(slab, " soff "u + (size_t)i * 4u, adsp_rd_f32(slab, src + (size_t)i * 4u));\n"
+               "    for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " soff "u + (size_t)i * 4u, adsp_rd_f32(slab, src + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[0])); }\n"
                "    for (uint32_t j = 0; j < n_mem; j++) {\n"
                "      size_t eo = (size_t)ADSP_OFF_EVSTAGE + (size_t)(head_idx + 1u + j) * 32u;\n"
                "      uint32_t idx = adsp_rd_u32(slab, eo + 4u);\n"
                "      float fv = (float)adsp_rd_f64(slab, eo + 16u);\n"
-               "      adsp_wr_f32(slab, " soff "u + (size_t)adsp_bank_l2p_" id "[idx] * 4u, fv);\n"
+               "      if (idx < " sz "u) adsp_wr_f32(slab, " soff "u + (size_t)_adsp_i_bank_l2p_" id "[idx] * 4u, fv);\n"
                "    }\n"
-               "    if (!adsp_val_bank_s_" id "(slab)) { adsp_bump_stat(slab, 3u, 1); break; }\n"
-               "    for (uint32_t i = 0; i < " sz "u; i++) adsp_wr_f32(slab, " aoff "u + (size_t)i * 4u, adsp_rd_f32(slab, " soff "u + (size_t)i * 4u));\n"
+               "    if (!_adsp_i_val_bank_s_" id "(slab)) { _adsp_i_bump_stat(slab, 3u, 1); break; }\n"
+               "    for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " aoff "u + (size_t)i * 4u, adsp_rd_f32(slab, " soff "u + (size_t)i * 4u)); __asm__ volatile(\"\" : \"+m\"(slab[0])); }\n"
+               (emit-bank-state-resets p "slab" (sc/bankspec-state-regions bk) "")
                "    break;\n  }\n")))))
 
   ;; Emit default writes for banks in `init`.
@@ -684,7 +690,7 @@
   (def- emit-bank-def-writes ((id str) (aoff str) (ds (list f64)) (i i64) (acc str)) -> str
     (if (null ds) acc
       (emit-bank-def-writes id aoff (cdr ds) (fx+ i 1)
-        (cat acc "  adsp_wr_f32(b, " aoff "u + (size_t)adsp_bank_l2p_" id "[" (str i) "] * 4u, " (c-f32 (car ds)) ");\n"))))
+        (cat acc "  adsp_wr_f32(b, " aoff "u + (size_t)_adsp_i_bank_l2p_" id "[" (str i) "] * 4u, " (c-f32 (car ds)) ");\n"))))
 
   ;; Emit custom-event validation condition for single events.
   (def- emit-custom-ev-cond ((cs (list (pair i64 i64))) (first bool) (acc str)) -> str
@@ -700,7 +706,7 @@
           (cat acc "        case " (str (sc/bankspec-id b)) "u: bsz = " (str (sc/bankspec-size b))
                "u; bus = " (str (sc/bankspec-unit-size b)) "u; bpart = " (if (sc/bankspec-partial-p b) "1" "0") "; break;\n")))))
 
-  ;; Emit event read/write, classifier, batch validator, and drain helpers (exact mirror of sched.aln / Lean).
+  ;; Emit field-by-field event helpers (no aggregate copies), single-copy TOCTOU-free drain, and classifier.
   (def- emit-ring-and-drain ((p sc/Program)) -> str
     (let* ((np-n (len (sc/program-params p)))
            (nb-n (len (sc/program-banks p)))
@@ -711,8 +717,9 @@
              (if (fx= np-n 0)
                "      if (gr > 1u) return 0;\n"
                (cat "      for (uint32_t j = 1u; j < gr; j++) {\n"
-                    "        struct adsp_event m = adsp_get_ev(arr, slab, base, j);\n"
-                    "        if (m.flags != 2u || m.kind != 1u || m.group != 0u || m.when != wh || m.target >= " np "u) return 0;\n"
+                    "        if (_adsp_i_ev_flags(arr, slab, base, j) != 2u || _adsp_i_ev_kind(arr, slab, base, j) != 1u || "
+                    "_adsp_i_ev_group(arr, slab, base, j) != 0u || _adsp_i_ev_when(arr, slab, base, j) != wh || "
+                    "_adsp_i_ev_target(arr, slab, base, j) >= " np "u) return 0;\n"
                     "      }\n")))
            (b-group
              (if (fx= nb-n 0)
@@ -727,19 +734,22 @@
                     "      if (!bpart) {\n"
                     "        if (nm != bsz) return 0;\n"
                     "        for (uint32_t j = 0u; j < bsz; j++) {\n"
-                    "          struct adsp_event m = adsp_get_ev(arr, slab, base, 1u + j);\n"
-                    "          if (m.flags != 2u || m.kind != 4u || m.group != 0u || m.when != wh || m.target != j) return 0;\n"
+                    "          uint32_t ix = 1u + j;\n"
+                    "          if (_adsp_i_ev_flags(arr, slab, base, ix) != 2u || _adsp_i_ev_kind(arr, slab, base, ix) != 4u || "
+                    "_adsp_i_ev_group(arr, slab, base, ix) != 0u || _adsp_i_ev_when(arr, slab, base, ix) != wh || "
+                    "_adsp_i_ev_target(arr, slab, base, ix) != j) return 0;\n"
                     "        }\n"
                     "      } else {\n"
                     "        if (nm == 0u || (nm % bus) != 0u) return 0;\n"
                     "        int64_t prev_end = -1;\n"
                     "        for (uint32_t pos = 0u; pos < nm; pos += bus) {\n"
-                    "          struct adsp_event f = adsp_get_ev(arr, slab, base, 1u + pos);\n"
-                    "          uint32_t bs = f.target;\n"
+                    "          uint32_t bs = _adsp_i_ev_target(arr, slab, base, 1u + pos);\n"
                     "          if (bs >= bsz || (int64_t)bs <= prev_end || (bs % bus) != 0u || bs + bus > bsz) return 0;\n"
                     "          for (uint32_t k = 0u; k < bus; k++) {\n"
-                    "            struct adsp_event m = adsp_get_ev(arr, slab, base, 1u + pos + k);\n"
-                    "            if (m.flags != 2u || m.kind != 4u || m.group != 0u || m.when != wh || m.target != bs + k) return 0;\n"
+                    "            uint32_t ix = 1u + pos + k;\n"
+                    "            if (_adsp_i_ev_flags(arr, slab, base, ix) != 2u || _adsp_i_ev_kind(arr, slab, base, ix) != 4u || "
+                    "_adsp_i_ev_group(arr, slab, base, ix) != 0u || _adsp_i_ev_when(arr, slab, base, ix) != wh || "
+                    "_adsp_i_ev_target(arr, slab, base, ix) != bs + k) return 0;\n"
                     "          }\n"
                     "          prev_end = (int64_t)(bs + bus - 1u);\n"
                     "        }\n"
@@ -747,26 +757,38 @@
                     "      *out_sz = gr; *out_when = wh; return 1;\n"
                     "    }\n"))))
       (cat
-        "static inline struct adsp_event adsp_ring_rd_ev(const uint8_t *slab, uint32_t slot) {\n"
-        "  size_t o = (size_t)ADSP_OFF_RING + (size_t)slot * 24u;\n"
-        "  struct adsp_event e;\n"
-        "  e.kind = adsp_rd_u16(slab, o); e.flags = adsp_rd_u16(slab, o + 2u);\n"
-        "  e.target = adsp_rd_u32(slab, o + 4u); e.when = adsp_rd_u32(slab, o + 8u);\n"
-        "  e.group = adsp_rd_u32(slab, o + 12u); e.value = adsp_rd_f64(slab, o + 16u);\n"
-        "  return e;\n}\n"
-        "static inline void adsp_ring_wr_ev(uint8_t *slab, uint32_t slot, const struct adsp_event *e) {\n"
+        "ADSP_FN uint16_t _adsp_i_ev_kind(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t k) {\n"
+        "  return (arr != NULL) ? arr[base + k].kind : adsp_rd_u16(slab, (size_t)ADSP_OFF_EVSTAGE + (size_t)(base + k) * 32u);\n}\n"
+        "ADSP_FN uint16_t _adsp_i_ev_flags(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t k) {\n"
+        "  return (arr != NULL) ? arr[base + k].flags : adsp_rd_u16(slab, (size_t)ADSP_OFF_EVSTAGE + (size_t)(base + k) * 32u + 2u);\n}\n"
+        "ADSP_FN uint32_t _adsp_i_ev_target(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t k) {\n"
+        "  return (arr != NULL) ? arr[base + k].target : adsp_rd_u32(slab, (size_t)ADSP_OFF_EVSTAGE + (size_t)(base + k) * 32u + 4u);\n}\n"
+        "ADSP_FN uint32_t _adsp_i_ev_when(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t k) {\n"
+        "  return (arr != NULL) ? arr[base + k].when : adsp_rd_u32(slab, (size_t)ADSP_OFF_EVSTAGE + (size_t)(base + k) * 32u + 8u);\n}\n"
+        "ADSP_FN uint32_t _adsp_i_ev_group(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t k) {\n"
+        "  return (arr != NULL) ? arr[base + k].group : adsp_rd_u32(slab, (size_t)ADSP_OFF_EVSTAGE + (size_t)(base + k) * 32u + 12u);\n}\n"
+        "ADSP_FN void _adsp_i_ring_wr_ev(uint8_t *slab, uint32_t slot, const struct adsp_event *e) {\n"
         "  size_t o = (size_t)ADSP_OFF_RING + (size_t)slot * 24u;\n"
         "  adsp_wr_u16(slab, o, e->kind); adsp_wr_u16(slab, o + 2u, e->flags);\n"
         "  adsp_wr_u32(slab, o + 4u, e->target); adsp_wr_u32(slab, o + 8u, e->when);\n"
         "  adsp_wr_u32(slab, o + 12u, e->group); adsp_wr_f64(slab, o + 16u, e->value);\n}\n"
-        "static inline struct adsp_event adsp_get_ev(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t k) {\n"
-        "  return (arr != NULL) ? arr[base + k] : adsp_ring_rd_ev(slab, (base + k) & ADSP_RING_MASK);\n}\n"
-        "static int adsp_classify_unit(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t avail,\n"
-        "                              uint32_t *out_sz, uint32_t *out_when) {\n"
+        "ADSP_FN void _adsp_i_ring_to_stage(uint8_t *slab, uint32_t rslot, uint32_t sslot) {\n"
+        "  size_t ro = (size_t)ADSP_OFF_RING + (size_t)rslot * 24u;\n"
+        "  size_t so = (size_t)ADSP_OFF_EVSTAGE + (size_t)sslot * 32u;\n"
+        "  adsp_wr_u16(slab, so, adsp_rd_u16(slab, ro));\n"
+        "  adsp_wr_u16(slab, so + 2u, adsp_rd_u16(slab, ro + 2u));\n"
+        "  adsp_wr_u32(slab, so + 4u, adsp_rd_u32(slab, ro + 4u));\n"
+        "  adsp_wr_u32(slab, so + 8u, adsp_rd_u32(slab, ro + 8u));\n"
+        "  adsp_wr_u32(slab, so + 12u, adsp_rd_u32(slab, ro + 12u));\n"
+        "  adsp_wr_f64(slab, so + 16u, adsp_rd_f64(slab, ro + 16u));\n}\n"
+        "static int _adsp_i_classify_unit(const struct adsp_event *arr, const uint8_t *slab, uint32_t base, uint32_t avail,\n"
+        "                                 uint32_t *out_sz, uint32_t *out_when) {\n"
         "  if (avail == 0u) return 0;\n"
-        "  struct adsp_event h = adsp_get_ev(arr, slab, base, 0u);\n"
-        "  uint16_t fl = h.flags, kd = h.kind;\n"
-        "  uint32_t tg = h.target, wh = h.when, gr = h.group; (void)tg;\n"
+        "  uint16_t fl = _adsp_i_ev_flags(arr, slab, base, 0u);\n"
+        "  uint16_t kd = _adsp_i_ev_kind(arr, slab, base, 0u);\n"
+        "  uint32_t tg = _adsp_i_ev_target(arr, slab, base, 0u);\n"
+        "  uint32_t wh = _adsp_i_ev_when(arr, slab, base, 0u);\n"
+        "  uint32_t gr = _adsp_i_ev_group(arr, slab, base, 0u); (void)tg;\n"
         "  if (fl == 0u) {\n"
         "    if (gr != 0u || kd == 2u || kd == 3u || kd == 4u) return 0;\n"
         "    if (kd == 1u) { " p-single " }\n"
@@ -782,7 +804,7 @@
         b-group
         "  }\n"
         "  return 0;\n}\n"
-        "static uint32_t adsp_drain(uint8_t *slab, uint32_t pos, uint32_t frames) {\n"
+        "static uint32_t _adsp_i_drain(uint8_t *slab, uint32_t pos, uint32_t frames) {\n"
         "  uint32_t prod = adsp_at_load_acq(slab, 128u);\n"
         "  uint32_t cur = adsp_at_load_rlx(slab, 256u);\n"
         "  uint32_t rem = (uint32_t)(prod - cur);\n"
@@ -791,8 +813,9 @@
         "  int64_t malf = 0, late = 0;\n"
         "  while (rem > 0u && budget > 0u) {\n"
         "    uint32_t avail = (rem < ADSP_GROUP_G) ? rem : ADSP_GROUP_G;\n"
+        "    for (uint32_t k = 0u; k < avail; k++) _adsp_i_ring_to_stage(slab, (cur + k) & ADSP_RING_MASK, staged + k);\n"
         "    uint32_t sz = 0u, wh = 0u;\n"
-        "    if (!adsp_classify_unit(NULL, slab, cur, avail, &sz, &wh)) {\n"
+        "    if (!_adsp_i_classify_unit(NULL, slab, staged, avail, &sz, &wh)) {\n"
         "      malf += 1; cur += 1u; rem -= 1u; budget -= 1u; continue;\n"
         "    }\n"
         "    int32_t delta = (int32_t)(uint32_t)(wh - pos);\n"
@@ -802,18 +825,14 @@
         "    uint32_t fr = ((uint32_t)cl > last_fr) ? (uint32_t)cl : last_fr;\n"
         "    if ((int64_t)fr > (int64_t)delta) late += 1;\n"
         "    for (uint32_t k = 0u; k < sz; k++) {\n"
-        "      struct adsp_event e = adsp_ring_rd_ev(slab, (cur + k) & ADSP_RING_MASK);\n"
         "      size_t eo = (size_t)ADSP_OFF_EVSTAGE + (size_t)(staged + k) * 32u;\n"
-        "      adsp_wr_u16(slab, eo, e.kind); adsp_wr_u16(slab, eo + 2u, e.flags);\n"
-        "      adsp_wr_u32(slab, eo + 4u, e.target); adsp_wr_u32(slab, eo + 8u, e.when);\n"
-        "      adsp_wr_u32(slab, eo + 12u, e.group); adsp_wr_f64(slab, eo + 16u, e.value);\n"
         "      adsp_wr_u32(slab, eo + 24u, fr); adsp_wr_u32(slab, eo + 28u, (k == 0u) ? sz : 0u);\n"
         "    }\n"
         "    staged += sz; cur += sz; rem -= sz; budget -= sz; last_fr = fr;\n"
         "  }\n"
         "  adsp_at_store_rel(slab, 256u, cur);\n"
-        "  if (malf > 0) adsp_bump_stat(slab, 1u, malf);\n"
-        "  if (late > 0) adsp_bump_stat(slab, 2u, late);\n"
+        "  if (malf > 0) _adsp_i_bump_stat(slab, 1u, malf);\n"
+        "  if (late > 0) _adsp_i_bump_stat(slab, 2u, late);\n"
         "  return staged;\n}\n\n")))
 
   ;; Format a Wire expression inside the frame loop (reading io_in or a previous frame step's output local).
@@ -842,7 +861,7 @@
           ((ir/SKFrame)
            (emit-frame-calls (cdr sts) (cdr sws) (fx+ si 1)
              (cat acc (emit-out-decls si 0 (ir/step-outs st) "")
-                  "      adsp_step_" (str si) "(slab" (emit-wire-args (car sws) "")
+                  "      _adsp_i_step_" (str si) "(slab" (emit-wire-args (car sws) "")
                   (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n")))
           (_ (emit-frame-calls (cdr sts) (cdr sws) (fx+ si 1) acc))))))
 
@@ -863,7 +882,7 @@
           (cat acc "      { int32_t _dc = adsp_rd_i32(slab, " (str soff) "u); adsp_wr_i32(slab, " (str soff)
                "u, (int32_t)(((uint32_t)_dc + 1u) & " (str (fx- cap 1)) "u)); }\n")))))
 
-  ;; Emit segment-length clamping for every block and control step.
+  ;; Emit segment-length clamping for every block and control step (clamped fill counters per §6.2/§6.6).
   (def- emit-seg-min ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
@@ -873,13 +892,13 @@
           ((ir/SKBlock b)
            (let ((off (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
              (emit-seg-min p (cdr sts) (fx+ bi 1) ci
-               (cat acc "    { uint32_t _rem = " (str b) "u - (uint32_t)adsp_rd_i32(slab, " (str off)
-                    "u); if (_rem < seg_len) seg_len = _rem; }\n"))))
+               (cat acc "    { uint32_t _c = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str off) "u), 0, "
+                    (str (fx- b 1)) "); uint32_t _rem = " (str b) "u - _c; if (_rem < seg_len) seg_len = _rem; }\n"))))
           ((ir/SKControl per)
            (let ((off (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4))))
              (emit-seg-min p (cdr sts) bi (fx+ ci 1)
-               (cat acc "    { uint32_t _rem = " (str per) "u - (uint32_t)adsp_rd_i32(slab, " (str off)
-                    "u); if (_rem < seg_len) seg_len = _rem; }\n"))))
+               (cat acc "    { uint32_t _c = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str off) "u), 0, "
+                    (str (fx- per 1)) "); uint32_t _rem = " (str per) "u - _c; if (_rem < seg_len) seg_len = _rem; }\n"))))
           (_ (emit-seg-min p (cdr sts) bi ci acc))))))
 
   ;; Emit per-frame block buffer fill and periodic counter increments inside the frame loop.
@@ -890,24 +909,26 @@
              (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (slab-off p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
-          ((ir/SKBlock _)
+          ((ir/SKBlock b)
            (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4)))
                   (rns (blk-bufs-of (sc/program-block-bufs p) si))
                   (fills (emit-blk-fills p rns (car sws) "")))
              (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) (fx+ bi 1) ci
-               (cat acc "      { int32_t _bc = adsp_rd_i32(slab, " (str coff) "u);\n"
-                    fills "        adsp_wr_i32(slab, " (str coff) "u, _bc + 1); }\n"))))
-          ((ir/SKControl _)
+               (cat acc "      { uint32_t _bc = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str coff) "u), 0, "
+                    (str (fx- b 1)) ");\n"
+                    fills "        adsp_wr_i32(slab, " (str coff) "u, (int32_t)(_bc + 1u)); }\n"))))
+          ((ir/SKControl per)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4))))
              (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) bi (fx+ ci 1)
-               (cat acc "      adsp_wr_i32(slab, " (str coff) "u, adsp_rd_i32(slab, " (str coff) "u) + 1);\n"))))
+               (cat acc "      { uint32_t _cc = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str coff) "u), 0, "
+                    (str (fx- per 1)) "); adsp_wr_i32(slab, " (str coff) "u, (int32_t)(_cc + 1u)); }\n"))))
           (_ (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) bi ci acc))))))
 
   ;; Emit buffer stores for one block step's input wires at slot `_bc`.
   (def- emit-blk-fills ((p sc/Program) (rns (list str)) (ws (list sc/Wire)) (acc str)) -> str
     (if (null rns) acc
       (emit-blk-fills p (cdr rns) (cdr ws)
-        (cat acc "        adsp_wr_f32(slab, " (str (slab-off p (car rns))) "u + (size_t)(uint32_t)_bc * 4u, "
+        (cat acc "        adsp_wr_f32(slab, " (str (slab-off p (car rns))) "u + (size_t)_bc * 4u, "
              (emit-wire-val (car ws)) ");\n"))))
 
   ;; Emit Phase 2 due block & control step invocations at segment end.
@@ -920,22 +941,23 @@
           ((ir/SKBlock b)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
              (emit-phase2 p (cdr sts) (fx+ si 1) (fx+ bi 1) ci
-               (cat acc "    if (adsp_rd_i32(slab, " (str coff) "u) == " (str b) ") { adsp_step_" (str si)
+               (cat acc "    if ((uint32_t)adsp_rd_i32(slab, " (str coff) "u) == " (str b) "u) { _adsp_i_step_" (str si)
                     "(slab); adsp_wr_i32(slab, " (str coff) "u, 0); }\n"))))
           ((ir/SKControl per)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4))))
              (emit-phase2 p (cdr sts) (fx+ si 1) bi (fx+ ci 1)
-               (cat acc "    if (adsp_rd_i32(slab, " (str coff) "u) == " (str per) ") { adsp_step_" (str si)
+               (cat acc "    if ((uint32_t)adsp_rd_i32(slab, " (str coff) "u) == " (str per) "u) { _adsp_i_step_" (str si)
                     "(slab); adsp_wr_i32(slab, " (str coff) "u, 0); }\n"))))
           (_ (emit-phase2 p (cdr sts) (fx+ si 1) bi ci acc))))))
 
-  ;; Emit `adsp_run_core(slab, frames)` implementing drain, event apply, segmented loop, Phase 2, and `pos`.
+  ;; Emit `_adsp_i_run_core(slab, frames)` implementing drain, event apply, segmented loop, and Phase 2; returns
+  ;; `next_pos` so each entry publishes `pos` only after its output epilogue finishes (section 5.4/5.5).
   (def- emit-run-core ((p sc/Program)) -> str
     (let ((sts (ir/kernel-steps (sc/program-kernel p))))
       (cat
-        "static void adsp_run_core(uint8_t *slab, uint32_t frames) {\n"
+        "static uint32_t _adsp_i_run_core(uint8_t *slab, uint32_t frames) {\n"
         "  uint32_t pos = adsp_at_load_rlx(slab, 260u);\n"
-        "  uint32_t staged = adsp_drain(slab, pos, frames);\n"
+        "  uint32_t staged = _adsp_i_drain(slab, pos, frames);\n"
         "  uint32_t ev_idx = 0u, seg_start = 0u;\n"
         "  while (seg_start < frames) {\n"
         "    while (ev_idx < staged) {\n"
@@ -946,14 +968,14 @@
         "      uint16_t kd = adsp_rd_u16(slab, eo);\n"
         "      uint32_t tg = adsp_rd_u32(slab, eo + 4u);\n"
         "      double vl = adsp_rd_f64(slab, eo + 16u);\n"
-        "      if (kd == 1u) { (void)adsp_apply_param(slab, tg, vl); }\n"
+        "      if (kd == 1u) { (void)_adsp_i_apply_param(slab, tg, vl); }\n"
         "      else if (kd == 2u) {\n"
         "        for (uint32_t j = 1u; j < usz; j++) {\n"
         "          size_t mo = (size_t)ADSP_OFF_EVSTAGE + (size_t)(ev_idx + j) * 32u;\n"
-        "          (void)adsp_apply_param(slab, adsp_rd_u32(slab, mo + 4u), adsp_rd_f64(slab, mo + 16u));\n"
+        "          (void)_adsp_i_apply_param(slab, adsp_rd_u32(slab, mo + 4u), adsp_rd_f64(slab, mo + 16u));\n"
         "        }\n"
         "      } else if (kd == 3u) {\n"
-        "        adsp_apply_bank_group(slab, tg, ev_idx, usz - 1u);\n"
+        "        _adsp_i_apply_bank_group(slab, tg, ev_idx, usz - 1u);\n"
         "      }\n"
         "      ev_idx += usz;\n"
         "    }\n"
@@ -973,7 +995,7 @@
         (emit-phase2 p sts 0 0 0 "")
         "    seg_start += seg_len;\n"
         "  }\n"
-        "  adsp_at_store_rel(slab, 260u, (uint32_t)(pos + frames));\n"
+        "  return (uint32_t)(pos + frames);\n"
         "}\n\n")))
 
   ;; Emit page-touch loops for `prefault` over every `KConst` table.
@@ -984,11 +1006,11 @@
              (nb (if (null r) 0 (ir/region-bytes r))))
         (emit-prefault-loops p (cdr cs)
           (if (fx<= nb 0) acc
-            (cat acc "  { const volatile uint8_t *cp = (const volatile uint8_t *)adsp_const_" rn ";\n"
+            (cat acc "  { const volatile uint8_t *cp = (const volatile uint8_t *)_adsp_i_const_" rn ";\n"
                  "    for (size_t o = 0u; o < " (str nb) "u; o += 4096u) { uint8_t t = cp[o]; (void)t; }\n"
                  "    { uint8_t t = cp[" (str (fx- nb 1)) "u]; (void)t; } }\n"))))))
 
-  ;; Emit table_set switch cases.
+  ;; Emit table_set switch cases (with compiler barrier so Clang never synthesizes memcpy).
   (def- emit-table-cases ((p sc/Program) (ts (list sc/TableSpec)) (acc str)) -> str
     (if (null ts) acc
       (let* ((tb (car ts)) (off (str (slab-off p (sc/tablespec-region tb))))
@@ -996,10 +1018,10 @@
         (emit-table-cases p (cdr ts)
           (cat acc "  case " (str (sc/tablespec-id tb)) "u: {\n"
                "    if (n != " ln "u) return -2;\n"
-               "    for (uint32_t i = 0u; i < " ln "u; i++) adsp_wr_f32(b, " off "u + (size_t)i * 4u, data[i]);\n"
+               "    for (uint32_t i = 0u; i < " ln "u; i++) { adsp_wr_f32(b, " off "u + (size_t)i * 4u, data[i]); __asm__ volatile(\"\" : \"+m\"(b[0])); }\n"
                (if (fx> mr 0)
-                 (cat "    for (uint32_t i = 0u; i < " (str mr) "u; i++) adsp_wr_f32(b, " off "u + (size_t)(" ln
-                      "u + i) * 4u, data[i]);\n")
+                 (cat "    for (uint32_t i = 0u; i < " (str mr) "u; i++) { adsp_wr_f32(b, " off "u + (size_t)(" ln
+                      "u + i) * 4u, data[i]); __asm__ volatile(\"\" : \"+m\"(b[0])); }\n")
                  "")
                "    return 0;\n  }\n")))))
 
@@ -1036,83 +1058,85 @@
         "  adsp_wr_u32(b, 4u, 1u);\n"
         "  return 0;\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_param_set(void *slab, uint32_t id, double value) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
-        "  return adsp_apply_param((uint8_t *)slab, id, value);\n}\n\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
+        "  return _adsp_i_apply_param((uint8_t *)slab, id, value);\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         "  if (data == NULL || (((uintptr_t)data & 3u) != 0u)) return -2;\n"
         "  uint8_t *b = (uint8_t *)slab; (void)b; (void)n;\n"
         "  switch (table_id) {\n"
         (emit-table-cases p (sc/program-tables p) "")
         "  default: return -2;\n  }\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         "  if (coeffs == NULL || (((uintptr_t)coeffs & 7u) != 0u)) return -2;\n"
-        "  return adsp_do_bank_set((uint8_t *)slab, bank_id, coeffs, n);\n}\n\n"
+        "  return _adsp_i_do_bank_set((uint8_t *)slab, bank_id, coeffs, n);\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_prefault(const void *slab) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         (emit-prefault-loops p (sc/program-consts p) "")
         "  return 0;\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_position(const void *slab, uint32_t *pos) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         "  if (pos == NULL || (((uintptr_t)pos & 3u) != 0u)) return -2;\n"
         "  *pos = adsp_at_load_acq((const uint8_t *)slab, 260u);\n"
         "  return 0;\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         "  if (evs == NULL || (((uintptr_t)evs & 7u) != 0u) || n < 1u || n > ADSP_GROUP_G) return -2;\n"
         "  uint32_t off = 0u;\n"
         "  while (off < n) {\n"
         "    uint32_t sz = 0u, wh = 0u;\n"
-        "    if (!adsp_classify_unit(evs, NULL, off, n - off, &sz, &wh) || sz == 0u || sz > n - off) return -4;\n"
+        "    if (!_adsp_i_classify_unit(evs, NULL, off, n - off, &sz, &wh) || sz == 0u || sz > n - off) return -4;\n"
         "    off += sz;\n  }\n"
         "  uint8_t *b = (uint8_t *)slab;\n"
         "  uint32_t prod = adsp_at_load_rlx(b, 128u);\n"
         "  uint32_t cons = adsp_at_load_acq(b, 256u);\n"
         "  uint32_t occ = (uint32_t)(prod - cons);\n"
         "  if (occ > ADSP_RING_CAP || n > (ADSP_RING_CAP - occ)) return -3;\n"
-        "  for (uint32_t k = 0u; k < n; k++) adsp_ring_wr_ev(b, (prod + k) & ADSP_RING_MASK, &evs[k]);\n"
+        "  for (uint32_t k = 0u; k < n; k++) _adsp_i_ring_wr_ev(b, (prod + k) & ADSP_RING_MASK, &evs[k]);\n"
         "  adsp_at_store_rel(b, 128u, (uint32_t)(prod + n));\n"
         "  return 0;\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_process(void *slab, const float *const *in, float *const *out, uint32_t frames) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         "  uint8_t *b = (uint8_t *)slab;\n"
-        "  if (frames > ADSP_MAX_FRAMES) { adsp_bump_stat(b, 0u, 1); return -2; }\n"
+        "  if (frames > ADSP_MAX_FRAMES) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n"
         "  if (frames == 0u) return 0;\n"
         "  (void)in; (void)out;\n"
         (if (fx> ci 0)
-          "  if (in == NULL) { adsp_bump_stat(b, 0u, 1); return -2; }\n  for (uint32_t c = 0u; c < ADSP_CHANS_IN; c++) {\n    if (in[c] == NULL || (((uintptr_t)in[c] & 3u) != 0u)) { adsp_bump_stat(b, 0u, 1); return -2; }\n  }\n"
+          "  if (in == NULL) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n  for (uint32_t c = 0u; c < ADSP_CHANS_IN; c++) {\n    if (in[c] == NULL || (((uintptr_t)in[c] & 3u) != 0u)) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n  }\n"
           "")
         (if (fx> co 0)
-          "  if (out == NULL) { adsp_bump_stat(b, 0u, 1); return -2; }\n  for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n    if (out[c] == NULL || (((uintptr_t)out[c] & 3u) != 0u)) { adsp_bump_stat(b, 0u, 1); return -2; }\n  }\n"
+          "  if (out == NULL) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n  for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n    if (out[c] == NULL || (((uintptr_t)out[c] & 3u) != 0u)) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n  }\n"
           "")
         (if (fx> ci 0)
           "  for (uint32_t c = 0u; c < ADSP_CHANS_IN; c++) {\n    for (uint32_t f = 0u; f < frames; f++) {\n      float s = in[c][f];\n      adsp_wr_f32(b, (size_t)ADSP_OFF_IO_IN + ((size_t)c * (size_t)ADSP_MAX_FRAMES + (size_t)f) * 4u, s);\n      __asm__ volatile(\"\" : \"+m\"(b[0]));\n    }\n  }\n"
           "")
-        "  adsp_run_core(b, frames);\n"
+        "  uint32_t next_pos = _adsp_i_run_core(b, frames);\n"
         (if (fx> co 0)
           "  for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n    for (uint32_t f = 0u; f < frames; f++) {\n      float s = adsp_rd_f32(b, (size_t)ADSP_OFF_IO_OUT + ((size_t)c * (size_t)ADSP_MAX_FRAMES + (size_t)f) * 4u);\n      out[c][f] = s;\n      __asm__ volatile(\"\" : \"+m\"(out[c][f]));\n    }\n  }\n"
           "")
+        "  adsp_at_store_rel(b, 260u, next_pos);\n"
         "  return 0;\n}\n\n"
         "ADSP_HIDDEN int32_t " nm "_process_interleaved(void *slab, const float *in, float *out, uint32_t frames) {\n"
-        "  if (!adsp_check_slab(slab)) return -1;\n"
+        "  if (!_adsp_i_check_slab(slab)) return -1;\n"
         "  uint8_t *b = (uint8_t *)slab;\n"
-        "  if (frames > ADSP_MAX_FRAMES) { adsp_bump_stat(b, 0u, 1); return -2; }\n"
+        "  if (frames > ADSP_MAX_FRAMES) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n"
         "  if (frames == 0u) return 0;\n"
         "  (void)in; (void)out;\n"
         (if (fx> ci 0)
-          "  if (in == NULL || (((uintptr_t)in & 3u) != 0u)) { adsp_bump_stat(b, 0u, 1); return -2; }\n"
+          "  if (in == NULL || (((uintptr_t)in & 3u) != 0u)) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n"
           "")
         (if (fx> co 0)
-          "  if (out == NULL || (((uintptr_t)out & 3u) != 0u)) { adsp_bump_stat(b, 0u, 1); return -2; }\n"
+          "  if (out == NULL || (((uintptr_t)out & 3u) != 0u)) { _adsp_i_bump_stat(b, 0u, 1); return -2; }\n"
           "")
         (if (fx> ci 0)
           "  for (uint32_t f = 0u; f < frames; f++) {\n    for (uint32_t c = 0u; c < ADSP_CHANS_IN; c++) {\n      float s = in[(size_t)f * (size_t)ADSP_CHANS_IN + (size_t)c];\n      adsp_wr_f32(b, (size_t)ADSP_OFF_IO_IN + ((size_t)c * (size_t)ADSP_MAX_FRAMES + (size_t)f) * 4u, s);\n      __asm__ volatile(\"\" : \"+m\"(b[0]));\n    }\n  }\n"
           "")
-        "  adsp_run_core(b, frames);\n"
+        "  uint32_t next_pos = _adsp_i_run_core(b, frames);\n"
         (if (fx> co 0)
           "  for (uint32_t f = 0u; f < frames; f++) {\n    for (uint32_t c = 0u; c < ADSP_CHANS_OUT; c++) {\n      float s = adsp_rd_f32(b, (size_t)ADSP_OFF_IO_OUT + ((size_t)c * (size_t)ADSP_MAX_FRAMES + (size_t)f) * 4u);\n      out[(size_t)f * (size_t)ADSP_CHANS_OUT + (size_t)c] = s;\n      __asm__ volatile(\"\" : \"+m\"(out[0]));\n    }\n  }\n"
           "")
+        "  adsp_at_store_rel(b, 260u, next_pos);\n"
         "  return 0;\n}\n")))
 
   ;; Validate `p` and emit its complete freestanding C11 source, or Err with the first violation.

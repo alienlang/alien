@@ -1,5 +1,4 @@
-;;; audio_rt.gain_kernel -- the first certified Wave 1 kernel: stereo two-bus gain and mix (`adsp_gain_mix`).
-;;; Pure.
+;;; audio_rt.gain_kernel -- checked Wave 1 stereo two-bus gain and mix kernel (`adsp_gain_mix`). Pure.
 ;;; Mixes two stereo input pairs `(L0, R0)` and `(L1, R1)` into `(L_out, R_out)` using two live-automatable
 ;;; parameters (`gain_a` and `gain_b`, each clamped to `[0.0, 2.0]`) and a small compile-time constant trim
 ;;; table (so `prefault` and constant-table addressing are exercised). Supports both the `fused` profile

@@ -200,7 +200,7 @@
       "ADSP_FN int64_t adsp_clz64(int64_t a) { return (a == 0) ? 64 : (int64_t)__builtin_clzll((uint64_t)a); }\n"
       "ADSP_FN int16_t adsp_add16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a + (uint16_t)b); }\n"
       "ADSP_FN int16_t adsp_sub16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a - (uint16_t)b); }\n"
-      "ADSP_FN int16_t adsp_mul16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a * (uint16_t)b); }\n"
+      "ADSP_FN int16_t adsp_mul16(int16_t a, int16_t b) { return (int16_t)(uint16_t)((uint32_t)(uint16_t)a * (uint32_t)(uint16_t)b); }\n"
       "ADSP_FN int16_t adsp_and16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a & (uint16_t)b); }\n"
       "ADSP_FN int16_t adsp_or16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a | (uint16_t)b); }\n"
       "ADSP_FN int16_t adsp_xor16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a ^ (uint16_t)b); }\n"

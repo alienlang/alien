@@ -1,6 +1,6 @@
-;;; tests/audio_rt/sched_test.aln -- pure tests of audio_rt.sched: program validation, parameter/table/bank
-;;; semantics, ring batch grammar and drain (including 32-bit counter wraparound), and split invariance across
-;;; events, delay lines, block steps, and control steps. Runs under --caps none --strict-types; prints 0 on pass.
+;;; tests/audio_rt/sched_test.aln -- pure tests of audio_rt.sched and audio_rt.guards: program validation,
+;;; program-derived work ceilings, recurrence guards, parameter/table/bank semantics, ring batch grammar and
+;;; drain (including 32-bit wraparound and 64-bit stats), and split invariance. Pure --caps none --strict-types.
 
 (import audio_rt.ir :as ir)
 (import audio_rt.layout :as lay)
@@ -18,14 +18,8 @@
         ((or (null xs) (null ys)) nil)
         (t (and (same32 (car xs) (car ys)) (same32-list (cdr xs) (cdr ys))))))
 
-;; True when two planar output lists match bit for bit.
-(def- same-outs ((a (list (list f64))) (b (list (list f64)))) -> bool
-  (cond ((and (null a) (null b)) t)
-        ((or (null a) (null b)) nil)
-        (t (and (same32-list (car a) (car b)) (same-outs (cdr a) (cdr b))))))
-
 ;; Build a rich test Program with 2 params, 1 mirrored table, 1 biquad bank (non-identity log_to_phys),
-;; 1 delay line, 1 frame step, 1 block step (B=4), and 1 control step (P=3).
+;; 1 delay line, 1 frame step, 1 block step (B=4, guarded accumulator), and 1 control step (P=3).
 (def- rich-program ((partial-bank bool)) -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
          (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")
@@ -38,7 +32,7 @@
                      (ir/make-region "st0" (ir/EF32) 2 16 (ir/KState) "n0")
                      (ir/make-region "blk_acc" (ir/EF32) 1 16 (ir/KState) "nb")
                      (ir/make-region "ctl_cnt" (ir/EI32) 1 16 (ir/KState) "nc")))
-         ;; Frame step: reads delay(2) before write, mixes with in0 * param[0] + bank_active[phys(0)] + blk_acc + table[0]
+         ;; Frame step: reads delay(2) before write, mixes with in0 * param[0] + bank_active[phys(0)] + table[4].
          (s0 (ir/make-step "n0" (ir/SKFrame) 1 1
                            (list (ir/SLet "d" f32 (ir/XDelayRead "dl" (ir/XInt i32 2)))
                                  (ir/SDelayWrite "dl" (ir/XIn 0))
@@ -49,13 +43,14 @@
                                           (ir/XFBin (ir/FAdd) f32
                                             (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "g")) (ir/XVar "d"))
                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "b0") (ir/XVar "t0"))))
-                                 (ir/SStore f32 "st0" (ir/IConst 0) (ir/XVar "y"))
+                                 (ir/SStore f32 "st0" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
                                  (ir/SOut 0 (ir/XVar "y")))))
-         ;; Block step (B = 4): sums the 4 frames of block buffer 0 into blk_acc[0].
+         ;; Block step (B = 4): guarded running sum into blk_acc[0].
          (s1 (ir/make-step "nb" (ir/SKBlock 4) 1 0
                            (list (ir/SLet "s" f32 (ir/XLoad f32 "blk_acc" (ir/IConst 0)))
                                  (ir/SFor "j" 4
-                                   (list (ir/SSet "s" (ir/XFBin (ir/FAdd) f32 (ir/XVar "s") (ir/XBlockIn 0 (ir/IVar "j"))))))
+                                   (list (ir/SSet "s" (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "s") (ir/XBlockIn 0 (ir/IVar "j")))
+                                                                 (ir/XF32 0)))))
                                  (ir/SStore f32 "blk_acc" (ir/IConst 0) (ir/XVar "s")))))
          ;; Control step (P = 3): increments ctl_cnt[0].
          (s2 (ir/make-step "nc" (ir/SKControl 3) 0 0
@@ -122,13 +117,16 @@
          (not (null (sc/program-violations bad-wire)))
          (not (null (sc/program-violations bad-mf))))))
 
-;; Group 2: init, param_set, table_set, bank_set, position, frames=0, and atomic rejections.
+;; Group 2: init (incl. rejected re-init preserving prior state), param_set, table_set, bank_set, position,
+;; frames=0, and atomic rejections.
 (def- t-entries () -> bool
   (let* ((rp (rich-program nil))
          (uninit (sc/sched-empty rp))
-         (bad-rate (sc/sched-init rp 12345))
-         (ok-init (sc/sched-init rp 48000))
+         (bad-rate (sc/sched-init rp uninit 12345))
+         (ok-init (sc/sched-init rp uninit 48000))
          (st0 (cdr ok-init))
+         ;; Rejected re-init on an initialized slab leaves it initialized and untouched.
+         (bad-reinit (sc/sched-init rp st0 12345))
          ;; Uninitialized slab refused everywhere.
          (u-par (sc/sched-param-set rp uninit 0 1.0))
          (u-pos (sc/sched-position uninit))
@@ -153,7 +151,11 @@
          (z0 (sc/sched-process rp (cdr b-ok) nil 0))
          (ov (sc/sched-process rp (sc/schedout-state z0) nil 65)))
     (and (fx= (car bad-rate) (sc/ADSP-ERR-ARG))
+         (not (sc/schedstate-init (cdr bad-rate)))
          (fx= (car ok-init) (sc/ADSP-OK))
+         (fx= (car bad-reinit) (sc/ADSP-ERR-ARG))
+         (sc/schedstate-init (cdr bad-reinit))
+         (equal (sc/schedstate-slab (cdr bad-reinit)) (sc/schedstate-slab st0))
          (fx= (car u-par) (sc/ADSP-ERR-SLAB))
          (fx= (car u-pos) (sc/ADSP-ERR-SLAB))
          (fx= (sc/schedout-status u-proc) (sc/ADSP-ERR-SLAB))
@@ -167,28 +169,23 @@
          (same32 (match (vec-ref tb-v 5) ((ev/VF x) x) (_ 0.0)) 3.0)
          (fx= (car b-fltmax) (sc/ADSP-ERR-UNSTABLE))
          (fx= (car b-unstab) (sc/ADSP-ERR-UNSTABLE))
-         ;; Unchanged st0 after rejected bank_set.
          (equal (ev/slab-get (sc/schedstate-slab (cdr b-unstab)) "st0") (vec (ev/VF 9.0) (ev/VF 9.0)))
          (fx= (car b-ok) (sc/ADSP-OK))
          (not (null ba-v))
-         ;; Logical 0 -> physical 4 = 0.5, logical 4 -> physical 0 = -0.2.
          (same32 (match (vec-ref ba-v 4) ((ev/VF x) x) (_ 0.0)) 0.5)
          (same32 (match (vec-ref ba-v 0) ((ev/VF x) x) (_ 0.0)) -0.2)
-         ;; Reset image restored on st0.
          (not (null st0-after))
          (same32 (match (vec-ref st0-after 0) ((ev/VF x) x) (_ 0.0)) 0.125)
          (fx= (sc/schedout-status z0) (sc/ADSP-OK))
          (fx= (sc/schedout-status ov) (sc/ADSP-ERR-ARG))
-         (fx= (vec-ref (sc/schedstate-stats (sc/schedout-state ov)) (sc/STAT-REJECTED-CALLS)) 1))))
+         (= (vec-ref (sc/schedstate-stats (sc/schedout-state ov)) (sc/STAT-REJECTED-CALLS)) 1))))
 
-;; Group 3: ring push grammar, malformed drain skip, bank groups (partial/whole/invalid), and 32-bit wrap.
+;; Group 3: ring push grammar, malformed drain skip, bank groups (valid resets state; invalid rejected), and wrap.
 (def- t-ring-and-drain () -> bool
   (let* ((rp (rich-program t))
-         (st0 (cdr (sc/sched-init rp 48000)))
-         ;; Seed prod, cons, pos just below 2^32 (0xFFFFFFFD = 4294967293).
+         (st0 (cdr (sc/sched-init rp (sc/sched-empty rp) 48000)))
          (st-wrap (sc/schedstate-with-pos (sc/schedstate-with-cons (sc/schedstate-with-prod st0 4294967293) 4294967293)
                                           4294967293))
-         ;; Bad batches refused by ring_push_n: stray member, unknown flags, bank decreasing index, split section.
          (bad-stray (sc/sched-ring-push-n rp st-wrap (list (sc/make-event 1 2 0 4294967293 0 1.0))))
          (bad-flag (sc/sched-ring-push-n rp st-wrap (list (sc/make-event 1 7 0 4294967293 0 1.0))))
          (bad-split (sc/sched-ring-push-n rp st-wrap
@@ -203,11 +200,9 @@
                             (sc/make-event 4 2 3 4294967293 0 0.0)
                             (sc/make-event 4 2 2 4294967293 0 0.0)
                             (sc/make-event 4 2 4 4294967293 0 0.0))))
-         ;; Push across wrap: param event at when = 4294967295 (delta = +2), then future event at when = 2 (delta = +5).
          (ok1 (sc/sched-ring-push-n rp st-wrap
                 (list (sc/make-event 1 0 0 4294967295 0 2.0)
                       (sc/make-event 1 0 0 2 0 0.5))))
-         ;; Push an invalid-stability bank group at when = 4294967294 (out-of-order -> late + rejected bank!).
          (ok2 (sc/sched-ring-push-n rp (cdr ok1)
                 (list (sc/make-event 3 1 0 4294967294 6 0.0)
                       (sc/make-event 4 2 0 4294967294 0 1.0)
@@ -215,19 +210,25 @@
                       (sc/make-event 4 2 2 4294967294 0 0.0)
                       (sc/make-event 4 2 3 4294967294 0 0.0)
                       (sc/make-event 4 2 4 4294967294 0 1.5))))
-         ;; Inject a corrupt slot into the ring directly to verify drain skips malformed slots safely.
          (st-corrupt (sc/schedstate-with-prod
                        (sc/schedstate-with-ring (cdr ok2)
                          (vec-set (sc/schedstate-ring (cdr ok2)) (fxand (sc/schedstate-prod (cdr ok2)) 15)
                                   (sc/make-event 99 9 0 0 0 0.0)))
                        (fxand (fx+ (sc/schedstate-prod (cdr ok2)) 1) 4294967295)))
-         ;; Run 4 frames (pos 4294967293 -> 1): applies param@delta2 (frame 2), stops before future@delta5!
          (r1 (sc/sched-process rp st-corrupt (list (list 1.0 1.0 1.0 1.0)) 4))
          (st1 (sc/schedout-state r1))
-         ;; Run 4 more frames (pos 1 -> 5): applies future@when=2 (now delta=1), then bank@4294967294 (late -> frame 1, rejected!),
-         ;; then skips the 1 corrupt slot!
          (r2 (sc/sched-process rp st1 (list (list 1.0 1.0 1.0 1.0)) 4))
-         (st2 (sc/schedout-state r2)))
+         (st2 (sc/schedout-state r2))
+         ;; Valid bank group resets st0[1] (which we dirty to 7.0) back to its reset image 0.25.
+         (st-dirty (sc/schedstate-with-slab st2
+                     (ev/slab-put (sc/schedstate-slab st2) "st0" (vec (ev/VF 7.0) (ev/VF 7.0)))))
+         (st-vb (cdr (sc/sched-ring-push-n rp st-dirty
+                       (list (sc/make-event 3 1 0 5 6 0.0)
+                             (sc/make-event 4 2 0 5 0 0.5) (sc/make-event 4 2 1 5 0 0.0)
+                             (sc/make-event 4 2 2 5 0 0.0) (sc/make-event 4 2 3 5 0 0.0)
+                             (sc/make-event 4 2 4 5 0 0.0)))))
+         (r3 (sc/sched-process rp st-vb (list (list 0.0)) 1))
+         (st0-r3 (ev/slab-get (sc/schedstate-slab (sc/schedout-state r3)) "st0")))
     (and (fx= (car bad-stray) (sc/ADSP-ERR-MALFORMED))
          (fx= (car bad-flag) (sc/ADSP-ERR-MALFORMED))
          (fx= (car bad-split) (sc/ADSP-ERR-MALFORMED))
@@ -238,9 +239,11 @@
          (fx= (sc/schedstate-pos st1) 1)
          (fx= (sc/schedout-status r2) (sc/ADSP-OK))
          (fx= (sc/schedstate-pos st2) 5)
-         (fx= (vec-ref (sc/schedstate-stats st2) (sc/STAT-MALFORMED-EVENTS)) 1)
-         (fx= (vec-ref (sc/schedstate-stats st2) (sc/STAT-LATE-EVENTS)) 1)
-         (fx= (vec-ref (sc/schedstate-stats st2) (sc/STAT-REJECTED-BANKS)) 1))))
+         (= (vec-ref (sc/schedstate-stats st2) (sc/STAT-MALFORMED-EVENTS)) 1)
+         (= (vec-ref (sc/schedstate-stats st2) (sc/STAT-LATE-EVENTS)) 1)
+         (= (vec-ref (sc/schedstate-stats st2) (sc/STAT-REJECTED-BANKS)) 1)
+         (not (null st0-r3))
+         (same32 (match (vec-ref st0-r3 1) ((ev/VF x) x) (_ 0.0)) 0.25))))
 
 ;; Slice elements [lo, hi) of a list.
 (def- slice-f64 ((xs (list f64)) (lo i64) (hi i64) (i i64) (acc (list f64))) -> (list f64)
@@ -259,8 +262,7 @@
 ;; Group 4: split invariance across delay lines, block steps (B=4), control steps (P=3), and on-time events.
 (def- t-split-invariance () -> bool
   (let* ((rp (rich-program t))
-         (st0 (cdr (sc/sched-init rp 48000)))
-         ;; Push 3 on-time events at frames 2, 7, 13 (before all splits).
+         (st0 (cdr (sc/sched-init rp (sc/sched-empty rp) 48000)))
          (evs (list (sc/make-event 1 0 0 2 0 1.5)
                     (sc/make-event 2 1 0 7 3 0.0)
                     (sc/make-event 1 2 0 7 0 0.25)
@@ -281,8 +283,131 @@
          (equal (sc/schedstate-slab w-st) (sc/schedstate-slab (car s-b)))
          (equal (sc/schedstate-slab w-st) (sc/schedstate-slab (car s-c)))
          (fx= (sc/schedstate-pos w-st) 15)
-         ;; Verify block step ran 3 times (15 / 4 = 3) and control step ran 5 times (15 / 3 = 5).
          (equal (ev/slab-get (sc/schedstate-slab w-st) "ctl_cnt") (vec (ev/VI 5))))))
+
+;; Helper: repeat value `x` `n` times.
+(def- rep-f64 ((n i64) (x f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-f64 (fx- n 1) x (cons x acc))))
+
+;; Helper: list `0 .. n - 1`.
+(def- iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (iota (fx+ i 1) n (cons i acc))))
+
+;; Helper: `n` pass-through `WireIn i` wires.
+(def- wire-ins ((i i64) (n i64) (acc (list sc/Wire))) -> (list sc/Wire)
+  (if (fx>= i n) (reverse acc) (wire-ins (fx+ i 1) n (cons (sc/WireIn i) acc))))
+
+;; Group 5: review regressions covering program-derived work ceilings, exact f32 initializers, counter bounds,
+;; aliased template/block storage, unsupported SKEvent/custom events, recurrence guards + recovery, and 64-bit stats.
+(def- t-regressions () -> bool
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (rp (rich-program t))
+         (k0 (sc/program-kernel rp))
+         ;; 1. Large partial bank (1024 coeffs) and 64-ch kernel must fail tight ceiling under derived costs.
+         (k-64 (ir/make-kernel "ch64" 16 64 64 (list 48000) 4 4 2 nil 1000 nil nil))
+         (p-64 (sc/program-build k-64 0 nil nil nil nil nil (wire-ins 0 64 nil) nil nil nil))
+         (bregs (list (ir/make-region "ba" (ir/EF32) 1024 16 (ir/KBank) "")
+                      (ir/make-region "bt" (ir/EF32) 1024 16 (ir/KBank) "")
+                      (ir/make-region "bp" (ir/EF32) 1024 16 (ir/KBank) "")
+                      (ir/make-region "bs" (ir/EF32) 1024 16 (ir/KStage) "")))
+         (k-bk (ir/make-kernel "bigbk" 1 0 0 (list 48000) 4 2 2 nil 1000 bregs nil))
+         (p-bk (sc/program-build k-bk 0 nil nil
+                 (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 1024 1 t 10.0 0.0 nil (iota 0 1024 nil)
+                                         (rep-f64 1024 0.0 nil) nil 0 0))
+                 nil nil nil nil nil nil))
+         ;; 2. Exact f32 check rejects non-f32 0.1 and f32-overflowing 1e39 in EF32 ResetInit / ConstInit.
+         (k-rc (ir/make-kernel "rc" 4 0 0 (list 48000) 4 4 2 nil 10000
+                 (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n")
+                       (ir/make-region "c" (ir/EF32) 1 16 (ir/KConst) "")) nil))
+         (bad-r01 (sc/program-build k-rc 0 nil nil nil nil nil nil
+                    (list (sc/make-resetinit "s" (list (ev/VF 0.1))))
+                    (list (sc/make-constinit "c" (list (ev/VF 1.0)))) nil))
+         (bad-rinf (sc/program-build k-rc 0 nil nil nil nil nil nil
+                     (list (sc/make-resetinit "s" (list (ev/VF 1.0e39))))
+                     (list (sc/make-constinit "c" (list (ev/VF 1.0)))) nil))
+         (bad-c01 (sc/program-build k-rc 0 nil nil nil nil nil nil nil
+                    (list (sc/make-constinit "c" (list (ev/VF 0.1)))) nil))
+         ;; 3. Control periods > INT32_MAX (2^31 and 2^32) and SKEvent rejected.
+         (bad-per1 (sc/program-build (ir/make-kernel "bp1" 4 0 0 (list 48000) 4 4 2 nil 10000 nil
+                                       (list (ir/make-step "n" (ir/SKControl 2147483648) 0 0 nil)))
+                                     0 nil nil nil nil (list nil) nil nil nil nil))
+         (bad-per2 (sc/program-build (ir/make-kernel "bp2" 4 0 0 (list 48000) 4 4 2 nil 10000 nil
+                                       (list (ir/make-step "n" (ir/SKControl 4294967296) 0 0 nil)))
+                                     0 nil nil nil nil (list nil) nil nil nil nil))
+         (bad-evst (sc/program-build (ir/make-kernel "bev" 4 0 0 (list 48000) 4 4 2 nil 10000 nil
+                                       (list (ir/make-step "n" (ir/SKEvent) 0 0 nil)))
+                                     0 nil nil nil nil (list nil) nil nil nil nil))
+         ;; 4. Aliased io-in == io-out and aliased block buffers rejected.
+         (bad-io (sc/make-program k0 (sc/program-layout rp) 0 (sc/program-params rp) (sc/program-tables rp)
+                   (sc/program-banks rp) (sc/program-delays rp) (sc/program-step-wires rp) (sc/program-out-wires rp)
+                   (sc/program-resets rp) (sc/program-consts rp) nil (sc/program-io-in rp) (sc/program-io-in rp)
+                   (sc/program-ring rp) (sc/program-event-stage rp) (sc/program-stats rp)
+                   (sc/program-sched rp) (sc/program-block-bufs rp)))
+         (k-2b (ir/make-kernel "b2" 8 1 0 (list 48000) 4 4 2 nil 20000 nil
+                 (list (ir/make-step "n" (ir/SKBlock 4) 2 0 nil))))
+         (p-2b (sc/program-build k-2b 0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 0))) nil nil nil nil))
+         (bad-bb (sc/make-program (sc/program-kernel p-2b) (sc/program-layout p-2b) 0 nil nil nil nil
+                   (sc/program-step-wires p-2b) nil nil nil nil (sc/program-io-in p-2b) ""
+                   (sc/program-ring p-2b) (sc/program-event-stage p-2b) (sc/program-stats p-2b)
+                   (sc/program-sched p-2b) (list (cons 0 (list "_adsp_blk_0_0" "_adsp_blk_0_0")))))
+         ;; 5. Recurrence guards: unguarded self-loop, cross-region cycle, conditional write, and state BitsIF rejected.
+         (bad-cyc (sc/program-build
+                    (ir/make-kernel "ug1" 8 1 1 (list 48000) 4 4 2 nil 20000
+                      (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
+                      (list (ir/make-step "n" (ir/SKFrame) 1 1
+                              (list (ir/SLet "u" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
+                                    (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
+                                    (ir/SOut 0 (ir/XVar "u"))))))
+                    0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (bad-xcyc (sc/program-build
+                     (ir/make-kernel "ug2" 8 1 1 (list 48000) 4 4 2 nil 20000
+                       (list (ir/make-region "a" (ir/EF32) 1 16 (ir/KState) "n")
+                             (ir/make-region "b" (ir/EF32) 1 16 (ir/KState) "n"))
+                       (list (ir/make-step "n" (ir/SKFrame) 1 1
+                               (list (ir/SLet "av" f32 (ir/XLoad f32 "a" (ir/IConst 0)))
+                                     (ir/SLet "bv" f32 (ir/XLoad f32 "b" (ir/IConst 0)))
+                                     (ir/SStore f32 "a" (ir/IConst 0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "bv") (ir/XIn 0)))
+                                     (ir/SStore f32 "b" (ir/IConst 0) (ir/XVar "av"))
+                                     (ir/SOut 0 (ir/XVar "av"))))))
+                     0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (bad-bif (sc/program-build
+                    (ir/make-kernel "ug3" 8 0 1 (list 48000) 4 4 2 nil 20000
+                      (list (ir/make-region "si" (ir/EI32) 1 16 (ir/KState) "n"))
+                      (list (ir/make-step "n" (ir/SKFrame) 0 1
+                              (list (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0))))))))
+                    0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         ;; 6. Independent finite recovery test on a guarded accumulator: +Inf resets to 0.0, next 0.5 outputs 0.5!
+         (ok-rec (sc/program-build
+                   (ir/make-kernel "grec" 8 1 1 (list 48000) 4 4 2 nil 20000
+                     (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
+                     (list (ir/make-step "n" (ir/SKFrame) 1 1
+                             (list (ir/SLet "u" f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0))
+                                                               (ir/XF32 0)))
+                                   (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
+                                   (ir/SOut 0 (ir/XVar "u"))))))
+                   0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (rec-st0 (cdr (sc/sched-init ok-rec (sc/sched-empty ok-rec) 48000)))
+         (rec-out (car (sc/schedout-outs (sc/sched-process ok-rec rec-st0 (list (list (f64/ 1.0 0.0) 0.5 0.25)) 3))))
+         ;; 7. 64-bit stats wrap test: seed STAT-REJECTED-CALLS to 2^60 - 1, trigger 1 rejection -> 2^60 (not -2^60!).
+         (st-big (sc/schedstate-with-stats (cdr (sc/sched-init rp (sc/sched-empty rp) 48000))
+                   (vec 1152921504606846975 0 0 0 0)))
+         (st-big2 (sc/schedout-state (sc/sched-process rp st-big nil 99))))
+    (and (not (null (sc/program-violations p-64)))
+         (not (null (sc/program-violations p-bk)))
+         (not (null (sc/program-violations bad-r01)))
+         (not (null (sc/program-violations bad-rinf)))
+         (not (null (sc/program-violations bad-c01)))
+         (not (null (sc/program-violations bad-per1)))
+         (not (null (sc/program-violations bad-per2)))
+         (not (null (sc/program-violations bad-evst)))
+         (not (null (sc/program-violations bad-io)))
+         (not (null (sc/program-violations bad-bb)))
+         (not (null (sc/program-violations bad-cyc)))
+         (not (null (sc/program-violations bad-xcyc)))
+         (not (null (sc/program-violations bad-bif)))
+         (null (sc/program-violations ok-rec))
+         (same32-list rec-out (list 0.0 0.5 0.75))
+         (= (vec-ref (sc/schedstate-stats st-big2) (sc/STAT-REJECTED-CALLS)) 1152921504606846976))))
 
 ;; Return the 1-based index of the first failing test group, or 0 when all pass.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
@@ -290,4 +415,4 @@
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
-  (first-fail (list (t-validation) (t-entries) (t-ring-and-drain) (t-split-invariance)) 1))
+  (first-fail (list (t-validation) (t-entries) (t-ring-and-drain) (t-split-invariance) (t-regressions)) 1))

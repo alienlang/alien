@@ -13,68 +13,22 @@
 #include "adsp_ops.h"
 #include "ops_offsets.h"
 
-static uint32_t f32_bits(float f) {
-  uint32_t u = 0u;
-  memcpy(&u, &f, 4u);
-  return u;
-}
-
-static float bits_f32(uint32_t u) {
-  float f = 0.0f;
-  memcpy(&f, &u, 4u);
-  return f;
-}
-
-static uint32_t canon32_bits(float f) {
-  return (f == f) ? f32_bits(f) : 0x7FC00000u;
-}
-
+static uint32_t f32_bits(float f) { uint32_t u = 0u; memcpy(&u, &f, 4u); return u; }
+static float bits_f32(uint32_t u) { float f = 0.0f; memcpy(&f, &u, 4u); return f; }
+static uint32_t canon32_bits(float f) { return (f == f) ? f32_bits(f) : 0x7FC00000u; }
 static uint64_t canon64_bits(double d) {
   if (d != d) return 0x7FF8000000000000ull;
-  uint64_t u = 0ull;
-  memcpy(&u, &d, 8u);
-  return u;
+  uint64_t u = 0ull; memcpy(&u, &d, 8u); return u;
 }
-
-static uint32_t rd_u32(const uint8_t *p, size_t o) {
-  uint32_t v = 0u;
-  memcpy(&v, p + o, 4u);
-  return v;
-}
-
-static int32_t rd_i32(const uint8_t *p, size_t o) {
-  int32_t v = 0;
-  memcpy(&v, p + o, 4u);
-  return v;
-}
-
-static int16_t rd_i16(const uint8_t *p, size_t o) {
-  int16_t v = 0;
-  memcpy(&v, p + o, 2u);
-  return v;
-}
-
-static int64_t rd_i64(const uint8_t *p, size_t o) {
-  int64_t v = 0;
-  memcpy(&v, p + o, 8u);
-  return v;
-}
-
-static float rd_f32(const uint8_t *p, size_t o) {
-  float v = 0.0f;
-  memcpy(&v, p + o, 4u);
-  return v;
-}
-
-static double rd_f64(const uint8_t *p, size_t o) {
-  double v = 0.0;
-  memcpy(&v, p + o, 8u);
-  return v;
-}
-
-static void wr_u32(uint8_t *p, size_t o, uint32_t v) {
-  memcpy(p + o, &v, 4u);
-}
+static uint32_t rd_u32(const uint8_t *p, size_t o) { uint32_t v = 0u; memcpy(&v, p + o, 4u); return v; }
+static int32_t rd_i32(const uint8_t *p, size_t o) { int32_t v = 0; memcpy(&v, p + o, 4u); return v; }
+static int16_t rd_i16(const uint8_t *p, size_t o) { int16_t v = 0; memcpy(&v, p + o, 2u); return v; }
+static int64_t rd_i64(const uint8_t *p, size_t o) { int64_t v = 0; memcpy(&v, p + o, 8u); return v; }
+static float rd_f32(const uint8_t *p, size_t o) { float v = 0.0f; memcpy(&v, p + o, 4u); return v; }
+static double rd_f64(const uint8_t *p, size_t o) { double v = 0.0; memcpy(&v, p + o, 8u); return v; }
+static void wr_u16(uint8_t *p, size_t o, uint16_t v) { memcpy(p + o, &v, 2u); }
+static void wr_u32(uint8_t *p, size_t o, uint32_t v) { memcpy(p + o, &v, 4u); }
+static void wr_f64(uint8_t *p, size_t o, double v) { memcpy(p + o, &v, 8u); }
 
 static void *alloc_slab(uint32_t align, uint32_t bytes) {
   void *p = aligned_alloc(align, bytes);
@@ -83,32 +37,34 @@ static void *alloc_slab(uint32_t align, uint32_t bytes) {
   return p;
 }
 
-#define CHECK(cond, msg)                                      \
-  do {                                                        \
-    if (!(cond)) {                                            \
-      fprintf(stderr, "ORACLE_FAIL: %s\n", (msg));            \
-      return 1;                                               \
-    }                                                         \
+#define CHECK(cond, msg)                                  \
+  do {                                                    \
+    if (!(cond)) {                                        \
+      fprintf(stderr, "ORACLE_FAIL: %s\n", (msg));        \
+      return 1;                                           \
+    }                                                     \
   } while (0)
 
 static int g_valgrind_mode = 0;
 
-/* Wrap a process call under a hostile MXCSR (FTZ + DAZ + RTZ + sticky flags) and assert exact restore. */
-static int32_t run_hostile_gm_f(void *slab, const float *const *in, float *const *out, uint32_t frames) {
-  if (g_valgrind_mode) return adsp_gm_f_process(slab, in, out, frames);
-  uint32_t orig = adsp_x64_get_mxcsr();
-  /* FTZ (bit 15) | RTZ (bits 14:13 = 11) | masks (12:7 = 111111) | DAZ (bit 6) | sticky PE+IE (0x21). */
-  uint32_t hostile = 0xFFC0u | 0x0021u;
-  adsp_x64_set_mxcsr(hostile);
-  uint32_t saved = adsp_x64_fp_enter();
-  int32_t rc = adsp_gm_f_process(slab, in, out, frames);
-  adsp_x64_fp_leave(saved);
-  uint32_t after = adsp_x64_get_mxcsr();
-  adsp_x64_set_mxcsr(orig);
-  if ((after & ADSP_X64_MXCSR_CTRL_MASK) != (hostile & ADSP_X64_MXCSR_CTRL_MASK)) return -90;
-  if ((after & ADSP_X64_MXCSR_STICKY_MASK) != (hostile & ADSP_X64_MXCSR_STICKY_MASK)) return -91;
-  return rc;
-}
+/* Run a wrapped call under hostile MXCSR (FTZ | RTZ | DAZ | sticky IE+PE) and assert exact restore. */
+#define HOSTILE_X64_CALL(out_rc, call_expr, err_label)                                                   \
+  do {                                                                                                   \
+    if (g_valgrind_mode) {                                                                               \
+      (out_rc) = (call_expr);                                                                            \
+    } else {                                                                                             \
+      uint32_t _orig = adsp_x64_get_mxcsr();                                                             \
+      uint32_t _hostile = 0xFFC0u | 0x0021u;                                                             \
+      adsp_x64_set_mxcsr(_hostile);                                                                      \
+      uint32_t _saved = adsp_x64_fp_enter();                                                             \
+      (out_rc) = (call_expr);                                                                            \
+      adsp_x64_fp_leave(_saved);                                                                         \
+      uint32_t _after = adsp_x64_get_mxcsr();                                                            \
+      adsp_x64_set_mxcsr(_orig);                                                                         \
+      CHECK((_after & ADSP_X64_MXCSR_CTRL_MASK) == (_hostile & ADSP_X64_MXCSR_CTRL_MASK), err_label);    \
+      CHECK((_after & ADSP_X64_MXCSR_STICKY_MASK) == (_hostile & ADSP_X64_MXCSR_STICKY_MASK), err_label);\
+    }                                                                                                    \
+  } while (0)
 
 static int test_gain_mix(void) {
   CHECK(adsp_gm_f_abi_version() == 1u, "gm_f abi_version");
@@ -121,12 +77,14 @@ static int test_gain_mix(void) {
   CHECK(adsp_gm_f_latency_frames() == 0u, "gm_f latency");
   CHECK(adsp_gm_f_ring_capacity() == 64u, "gm_f ring_capacity");
 
-  uint8_t *sf = (uint8_t *)alloc_slab(adsp_gm_f_slab_align(), adsp_gm_f_slab_bytes());
+  uint32_t ssz = adsp_gm_f_slab_bytes();
+  uint8_t *sf = (uint8_t *)alloc_slab(adsp_gm_f_slab_align(), ssz);
+  uint8_t *snap = (uint8_t *)malloc(ssz);
   uint8_t *su = (uint8_t *)alloc_slab(adsp_gm_u_slab_align(), adsp_gm_u_slab_bytes());
-  CHECK(sf != NULL && su != NULL, "alloc slabs");
+  CHECK(sf != NULL && snap != NULL && su != NULL, "alloc slabs");
 
-  /* Error exits before init & misaligned slab. */
   uint32_t pos = 99u;
+  int32_t rc = 0;
   CHECK(adsp_gm_f_init(NULL, 48000u) == ADSP_ERR_SLAB, "init null");
   CHECK(adsp_gm_f_init(sf + 1, 48000u) == ADSP_ERR_SLAB, "init misalign");
   CHECK(adsp_gm_f_init(sf, 12345u) == ADSP_ERR_ARG, "init bad rate");
@@ -138,22 +96,36 @@ static int test_gain_mix(void) {
   CHECK(adsp_gm_u_init(su, 48000u) == ADSP_OK, "gm_u init");
   CHECK(adsp_gm_f_prefault(sf) == ADSP_OK, "gm_f prefault");
   CHECK(adsp_gm_f_position(sf, NULL) == ADSP_ERR_ARG, "pos null");
-  CHECK(adsp_gm_f_position(sf, (uint32_t *)((uint8_t *)&pos + 1)) == ADSP_ERR_ARG, "pos misalign");
+  uint8_t mis_buf[8];
+  uintptr_t mis_addr = (uintptr_t)mis_buf + 1u;
+  CHECK(adsp_gm_f_position(sf, (uint32_t *)mis_addr) == ADSP_ERR_ARG, "pos misalign");
   CHECK(adsp_gm_f_position(sf, &pos) == ADSP_OK && pos == 0u, "pos == 0");
 
-  /* frames = 0 succeeds without touching NULL buffers; frames > max_frames bumps rejected_calls. */
+  /* Byte-snapshot invariance across rejected re-init, rejected param_set, and rejected ring_push_n under hostile MXCSR. */
+  memcpy(snap, sf, ssz);
+  HOSTILE_X64_CALL(rc, adsp_gm_f_init(sf, 12345u), "hostile bad re-init");
+  CHECK(rc == ADSP_ERR_ARG && memcmp(snap, sf, ssz) == 0, "bad re-init writes nothing");
+  HOSTILE_X64_CALL(rc, adsp_gm_f_param_set(sf, 99u, 1.0), "hostile bad param_set");
+  CHECK(rc == ADSP_ERR_ARG && memcmp(snap, sf, ssz) == 0, "bad param_set writes nothing");
+  struct adsp_event bad_ev = {ADSP_EV_PARAM, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 0u, 0u, 1.0};
+  HOSTILE_X64_CALL(rc, adsp_gm_f_ring_push_n(sf, &bad_ev, 1u), "hostile bad ring_push_n");
+  CHECK(rc == ADSP_ERR_MALFORMED && memcmp(snap, sf, ssz) == 0, "bad ring_push_n writes nothing");
+
+  /* frames = 0 succeeds without touching NULL buffers; frames > max_frames bumps rejected_calls under hostile MXCSR. */
   CHECK(adsp_gm_f_process(sf, NULL, NULL, 0u) == ADSP_OK, "frames=0 planar");
   CHECK(adsp_gm_f_process_interleaved(sf, NULL, NULL, 0u) == ADSP_OK, "frames=0 interleaved");
   float sent[2] = {bits_f32(0x12345678u), bits_f32(0x23456789u)};
   float *sout[2] = {&sent[0], &sent[1]};
-  CHECK(adsp_gm_f_process(sf, NULL, sout, 129u) == ADSP_ERR_ARG, "frames > max");
+  HOSTILE_X64_CALL(rc, adsp_gm_f_process(sf, NULL, sout, 129u), "hostile rejected process");
+  CHECK(rc == ADSP_ERR_ARG, "frames > max");
   CHECK(f32_bits(sent[0]) == 0x12345678u, "rejected process leaves out untouched");
   CHECK(rd_i64(sf, GM_F_OFF_STATS) == 1, "rejected_calls == 1");
   CHECK(adsp_gm_f_process(sf, NULL, sout, 1u) == ADSP_ERR_ARG, "null in rejected");
   CHECK(rd_i64(sf, GM_F_OFF_STATS) == 2, "rejected_calls == 2");
 
-  /* Section 7.1 FMA midpoint vector + NaN canonicalization + negative zero + subnormal under hostile MXCSR! */
-  CHECK(adsp_gm_f_param_set(sf, 0u, 1.5) == ADSP_OK, "gm_f param 0");
+  /* Section 7.1 FMA midpoint + NaN canon + -0.0 + subnormal under hostile MXCSR! */
+  HOSTILE_X64_CALL(rc, adsp_gm_f_param_set(sf, 0u, 1.5), "hostile param_set 0");
+  CHECK(rc == ADSP_OK, "gm_f param 0");
   CHECK(adsp_gm_f_param_set(sf, 1u, 1.0) == ADSP_OK, "gm_f param 1");
   CHECK(adsp_gm_u_param_set(su, 0u, 1.5) == ADSP_OK, "gm_u param 0");
   CHECK(adsp_gm_u_param_set(su, 1u, 1.0) == ADSP_OK, "gm_u param 1");
@@ -167,7 +139,8 @@ static int test_gain_mix(void) {
   float *outf[2] = {of0, of1};
   float *outu[2] = {ou0, ou1};
 
-  CHECK(run_hostile_gm_f(sf, ins, outf, 4u) == ADSP_OK, "gm_f hostile process");
+  HOSTILE_X64_CALL(rc, adsp_gm_f_process(sf, ins, outf, 4u), "hostile gm_f process");
+  CHECK(rc == ADSP_OK, "gm_f hostile process");
   CHECK(adsp_gm_u_process(su, ins, outu, 4u) == ADSP_OK, "gm_u process");
   CHECK(f32_bits(of0[0]) == 0x3FC00001u, "gm_f FMA midpoint 0x3fc00001");
   CHECK(f32_bits(ou0[0]) == 0x3FC00002u, "gm_u unfused midpoint 0x3fc00002");
@@ -176,17 +149,15 @@ static int test_gain_mix(void) {
   CHECK(f32_bits(of0[3]) == 0x00000002u, "gm_f subnormal preserved under hostile FTZ/DAZ");
 
   /* Verify interleaved and in-place produce bit-exact results to planar. */
-  uint8_t *sf2 = (uint8_t *)alloc_slab(adsp_gm_f_slab_align(), adsp_gm_f_slab_bytes());
-  uint8_t *sf3 = (uint8_t *)alloc_slab(adsp_gm_f_slab_align(), adsp_gm_f_slab_bytes());
+  uint8_t *sf2 = (uint8_t *)alloc_slab(adsp_gm_f_slab_align(), ssz);
+  uint8_t *sf3 = (uint8_t *)alloc_slab(adsp_gm_f_slab_align(), ssz);
   CHECK(adsp_gm_f_init(sf2, 48000u) == ADSP_OK && adsp_gm_f_init(sf3, 48000u) == ADSP_OK, "init sf2/sf3");
   CHECK(adsp_gm_f_param_set(sf2, 0u, 1.5) == ADSP_OK && adsp_gm_f_param_set(sf2, 1u, 1.0) == ADSP_OK, "p sf2");
   CHECK(adsp_gm_f_param_set(sf3, 0u, 1.5) == ADSP_OK && adsp_gm_f_param_set(sf3, 1u, 1.0) == ADSP_OK, "p sf3");
   float inter_in[16], inter_out[8];
   for (uint32_t f = 0; f < 4; f++) {
-    inter_in[f * 4 + 0] = in0[f];
-    inter_in[f * 4 + 1] = in1[f];
-    inter_in[f * 4 + 2] = in2[f];
-    inter_in[f * 4 + 3] = in3[f];
+    inter_in[f * 4 + 0] = in0[f]; inter_in[f * 4 + 1] = in1[f];
+    inter_in[f * 4 + 2] = in2[f]; inter_in[f * 4 + 3] = in3[f];
   }
   CHECK(adsp_gm_f_process_interleaved(sf2, inter_in, inter_out, 4u) == ADSP_OK, "interleaved");
   for (uint32_t f = 0; f < 4; f++) {
@@ -194,8 +165,7 @@ static int test_gain_mix(void) {
     CHECK(f32_bits(inter_out[f * 2 + 1]) == f32_bits(of1[f]), "interleaved ch1 == planar");
   }
   float ip0[4], ip1[4];
-  memcpy(ip0, in0, sizeof(ip0));
-  memcpy(ip1, in1, sizeof(ip1));
+  memcpy(ip0, in0, sizeof(ip0)); memcpy(ip1, in1, sizeof(ip1));
   const float *ip_in[4] = {ip0, ip1, in2, in3};
   float *ip_out[2] = {ip0, ip1};
   CHECK(adsp_gm_f_process(sf3, ip_in, ip_out, 4u) == ADSP_OK, "in-place");
@@ -210,10 +180,7 @@ static int test_gain_mix(void) {
   for (uint32_t f = 0; f < 4; f++) printf(" %08x %08x", f32_bits(ou0[f]), f32_bits(ou1[f]));
   printf("\n");
 
-  free(sf);
-  free(su);
-  free(sf2);
-  free(sf3);
+  free(sf); free(snap); free(su); free(sf2); free(sf3);
   return 0;
 }
 
@@ -233,58 +200,111 @@ static void dump_ops_state(const char *tag, const uint8_t *sl, const float *o0, 
   printf(" %016llx", (unsigned long long)canon64_bits(rd_f64(sl, OPS_OFF_PR64)));
   for (uint32_t i = 0; i < 6; i++) printf(" %08x", canon32_bits(rd_f32(sl, OPS_OFF_TB + i * 4u)));
   for (uint32_t i = 0; i < 5; i++) printf(" %08x", canon32_bits(rd_f32(sl, OPS_OFF_BA + i * 4u)));
+  for (uint32_t i = 0; i < 5; i++) printf(" %08x", canon32_bits(rd_f32(sl, OPS_OFF_BT + i * 4u)));
+  for (uint32_t i = 0; i < 5; i++) printf(" %08x", canon32_bits(rd_f32(sl, OPS_OFF_BP + i * 4u)));
   for (uint32_t i = 0; i < 5; i++) printf(" %08x", canon32_bits(rd_f32(sl, OPS_OFF_BS + i * 4u)));
+  for (uint32_t i = 0; i < 4; i++) printf(" %08x", canon32_bits(rd_f32(sl, OPS_OFF_BLK0 + i * 4u)));
   for (uint32_t i = 0; i < 5; i++) printf(" %016llx", (unsigned long long)(uint64_t)rd_i64(sl, OPS_OFF_STATS + i * 8u));
   for (uint32_t i = 0; i < OPS_SCHED_CNT; i++) printf(" %08x", (uint32_t)rd_i32(sl, OPS_OFF_SCHED + i * 4u));
   printf(" %08x %08x %08x\n", rd_u32(sl, 128u), rd_u32(sl, 256u), rd_u32(sl, 260u));
 }
 
-static int setup_ops_scenario(uint8_t *sl) {
+static int compare_persist(const uint8_t *a, const uint8_t *b) {
+  for (uint32_t i = 0; i < 4; i++) CHECK(canon32_bits(rd_f32(a, OPS_OFF_ST_F32 + i * 4u)) == canon32_bits(rd_f32(b, OPS_OFF_ST_F32 + i * 4u)), "split st_f32");
+  for (uint32_t i = 0; i < 2; i++) CHECK(canon64_bits(rd_f64(a, OPS_OFF_ST_F64 + i * 8u)) == canon64_bits(rd_f64(b, OPS_OFF_ST_F64 + i * 8u)), "split st_f64");
+  for (uint32_t i = 0; i < 4; i++) CHECK(rd_i32(a, OPS_OFF_ST_I32 + i * 4u) == rd_i32(b, OPS_OFF_ST_I32 + i * 4u), "split st_i32");
+  for (uint32_t i = 0; i < 2; i++) CHECK(rd_i64(a, OPS_OFF_ST_I64 + i * 8u) == rd_i64(b, OPS_OFF_ST_I64 + i * 8u), "split st_i64");
+  for (uint32_t i = 0; i < 8; i++) CHECK(rd_i16(a, OPS_OFF_ST_I16 + i * 2u) == rd_i16(b, OPS_OFF_ST_I16 + i * 2u), "split st_i16");
+  for (uint32_t i = 0; i < 4; i++) CHECK(canon32_bits(rd_f32(a, OPS_OFF_DL + i * 4u)) == canon32_bits(rd_f32(b, OPS_OFF_DL + i * 4u)), "split dl");
+  CHECK(canon32_bits(rd_f32(a, OPS_OFF_BLK_SUM)) == canon32_bits(rd_f32(b, OPS_OFF_BLK_SUM)), "split blk_sum");
+  CHECK(rd_i32(a, OPS_OFF_CTL_CNT) == rd_i32(b, OPS_OFF_CTL_CNT), "split ctl_cnt");
+  for (uint32_t i = 0; i < 5; i++) CHECK(canon32_bits(rd_f32(a, OPS_OFF_BA + i * 4u)) == canon32_bits(rd_f32(b, OPS_OFF_BA + i * 4u)), "split ba");
+  for (uint32_t i = 0; i < 4; i++) CHECK(canon32_bits(rd_f32(a, OPS_OFF_BLK0 + i * 4u)) == canon32_bits(rd_f32(b, OPS_OFF_BLK0 + i * 4u)), "split blk0");
+  for (uint32_t i = 0; i < OPS_SCHED_CNT; i++) CHECK(rd_i32(a, OPS_OFF_SCHED + i * 4u) == rd_i32(b, OPS_OFF_SCHED + i * 4u), "split sched");
+  CHECK(rd_u32(a, 260u) == rd_u32(b, 260u), "split pos");
+  return 0;
+}
+
+static int setup_ops_common(uint8_t *sl, uint8_t *snap, uint32_t ssz) {
+  int32_t rc = 0;
   CHECK(adsp_ops_init(sl, 48000u) == ADSP_OK, "ops init");
   CHECK(adsp_ops_prefault(sl) == ADSP_OK, "ops prefault");
 
-  /* Table set (length 4 + mirror 2). */
+  /* Table 0 (len 4 + mirror 2) and Table 1 (len 256 + mirror 4). */
   float td[4] = {0.25f, 0.5f, 0.75f, 1.0f};
-  CHECK(adsp_ops_table_set(sl, 0u, td, 3u) == ADSP_ERR_ARG, "table bad n");
-  CHECK(adsp_ops_table_set(sl, 0u, td, 4u) == ADSP_OK, "table ok");
+  memcpy(snap, sl, ssz);
+  CHECK(adsp_ops_table_set(sl, 0u, td, 3u) == ADSP_ERR_ARG && memcmp(snap, sl, ssz) == 0, "table bad n no write");
+  CHECK(adsp_ops_table_set(sl, 0u, td, 4u) == ADSP_OK, "table 0 ok");
+  float t256[256];
+  for (uint32_t i = 0; i < 256u; i++) t256[i] = (float)i * 0.00390625f;
+  CHECK(adsp_ops_table_set(sl, 1u, t256, 256u) == ADSP_OK, "table 256 ok");
 
-  /* Bank set: reject FLT_MAX and unstable triangle without mutating slab, then install valid bank. */
+  /* Bank set under hostile MXCSR: reject FLT_MAX and unstable without modifying slab, then accept valid. */
   double bad_mag[5] = {(double)FLT_MAX, 0.0, 0.0, 0.0, 0.0};
   double bad_tri[5] = {1.0, 0.0, 0.0, 1.8, 0.5};
   double good_bk[5] = {0.5, 0.25, -0.125, 0.1, -0.2};
-  CHECK(adsp_ops_bank_set(sl, 0u, bad_mag, 5u) == ADSP_ERR_UNSTABLE, "bank FLT_MAX");
-  CHECK(adsp_ops_bank_set(sl, 0u, bad_tri, 5u) == ADSP_ERR_UNSTABLE, "bank unstable");
-  CHECK(adsp_ops_bank_set(sl, 0u, good_bk, 5u) == ADSP_OK, "bank ok");
+  memcpy(snap, sl, ssz);
+  HOSTILE_X64_CALL(rc, adsp_ops_bank_set(sl, 0u, bad_mag, 5u), "hostile bad bank_set");
+  CHECK(rc == ADSP_ERR_UNSTABLE && memcmp(snap, sl, ssz) == 0, "bank FLT_MAX no write");
+  CHECK(adsp_ops_bank_set(sl, 0u, bad_tri, 5u) == ADSP_ERR_UNSTABLE && memcmp(snap, sl, ssz) == 0, "bank unstable no write");
+  HOSTILE_X64_CALL(rc, adsp_ops_bank_set(sl, 0u, good_bk, 5u), "hostile valid bank_set");
+  CHECK(rc == ADSP_OK, "bank ok");
+  return 0;
+}
 
-  /* Seed prod/cons/pos to 0xFFFFFFFD to test 32-bit wraparound across the 12-frame run! */
-  wr_u32(sl, 128u, 0xFFFFFFFDu);
-  wr_u32(sl, 256u, 0xFFFFFFFDu);
-  wr_u32(sl, 260u, 0xFFFFFFFDu);
+static int test_full_ops(void) {
+  uint32_t ssz = adsp_ops_slab_bytes();
+  uint8_t *s_main = (uint8_t *)alloc_slab(adsp_ops_slab_align(), ssz);
+  uint8_t *s_full = (uint8_t *)alloc_slab(adsp_ops_slab_align(), ssz);
+  uint8_t *s_whole = (uint8_t *)alloc_slab(adsp_ops_slab_align(), ssz);
+  uint8_t *s_split = (uint8_t *)alloc_slab(adsp_ops_slab_align(), ssz);
+  uint8_t *snap = (uint8_t *)malloc(ssz);
+  CHECK(s_main && s_full && s_whole && s_split && snap, "alloc ops slabs");
 
-  /* Malformed batches refused atomically by ring_push_n. */
-  struct adsp_event bad_ev = {ADSP_EV_PARAM, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 0xFFFFFFFDu, 0u, 1.0};
-  CHECK(adsp_ops_ring_push_n(sl, &bad_ev, 1u) == ADSP_ERR_MALFORMED, "push stray member");
+  /* 1. Test ADSP_ERR_FULL on a full 32-slot ring with byte-snapshot invariance. */
+  CHECK(adsp_ops_init(s_full, 48000u) == ADSP_OK, "full init");
+  for (uint32_t i = 0; i < 32u; i++) {
+    struct adsp_event e = {ADSP_EV_PARAM, ADSP_EV_FLAG_SINGLE, 0u, i, 0u, 1.0};
+    CHECK(adsp_ops_ring_push_n(s_full, &e, 1u) == ADSP_OK, "fill ring");
+  }
+  memcpy(snap, s_full, ssz);
+  struct adsp_event extra = {ADSP_EV_PARAM, ADSP_EV_FLAG_SINGLE, 0u, 32u, 0u, 1.0};
+  CHECK(adsp_ops_ring_push_n(s_full, &extra, 1u) == ADSP_ERR_FULL && memcmp(snap, s_full, ssz) == 0, "ring full no write");
 
-  /* Valid batch 1: param_group at when = 0xFFFFFFFF (frame 2) setting param 0 = 1.5 and param 2 (f64) = 0.25. */
-  struct adsp_event b1[3] = {
+  /* 2. Full 2-call drain & wraparound differential scenario (12 frames + 4 frames = 16 frames). */
+  if (setup_ops_common(s_main, snap, ssz) != 0) return 1;
+  wr_u32(s_main, 128u, 0xFFFFFFFDu);
+  wr_u32(s_main, 256u, 0xFFFFFFFDu);
+  wr_u32(s_main, 260u, 0xFFFFFFFDu);
+
+  /* Batch 1 (4 slots): single EV_PARAM at when=0xFFFFFFFE (fr 1) + PARAM_GROUP (sz 3) at when=0xFFFFFFFF (fr 2). */
+  struct adsp_event b1[4] = {
+      {ADSP_EV_PARAM, ADSP_EV_FLAG_SINGLE, 1u, 0xFFFFFFFEu, 0u, 0.5},
       {ADSP_EV_PARAM_GROUP, ADSP_EV_FLAG_GROUP_HEAD, 0u, 0xFFFFFFFFu, 3u, 0.0},
       {ADSP_EV_PARAM, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 0xFFFFFFFFu, 0u, 1.5},
       {ADSP_EV_PARAM, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 0xFFFFFFFFu, 0u, 0.25},
   };
-  CHECK(adsp_ops_ring_push_n(sl, b1, 3u) == ADSP_OK, "push b1");
+  CHECK(adsp_ops_ring_push_n(s_main, b1, 4u) == ADSP_OK, "push b1");
 
-  /* Valid batch 2: unstable bank group at when = 0x00000003 (frame 6) -> rejected in drain, counts STAT_REJECTED_BANKS! */
+  /* Poke 1 corrupt slot directly into ring (tests drain malformed-slot skipping -> STAT_MALFORMED_EVENTS = 1). */
+  uint32_t cur_p = rd_u32(s_main, 128u);
+  size_t cslot = (size_t)OPS_OFF_RING + (size_t)(cur_p & 31u) * 24u;
+  wr_u16(s_main, cslot, 99u); wr_u16(s_main, cslot + 2u, 9u); wr_u32(s_main, cslot + 4u, 0u);
+  wr_u32(s_main, cslot + 8u, 0u); wr_u32(s_main, cslot + 12u, 0u); wr_f64(s_main, cslot + 16u, 0.0);
+  wr_u32(s_main, 128u, (uint32_t)(cur_p + 1u));
+
+  /* Batch 2 (6 slots): LATE unstable BANK group at when=0xFFFFFFFC (delta=-1 -> late! rejected -> STAT_REJECTED_BANKS=1). */
   struct adsp_event b2[6] = {
-      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 3u, 6u, 0.0},
-      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 3u, 0u, 1.0},
-      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 3u, 0u, 0.0},
-      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 3u, 0u, 0.0},
-      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 3u, 0u, 0.0},
-      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 3u, 0u, 1.5},
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 0xFFFFFFFCu, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 0xFFFFFFFCu, 0u, 1.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 0xFFFFFFFCu, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 0xFFFFFFFCu, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 0xFFFFFFFCu, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 0xFFFFFFFCu, 0u, 1.5},
   };
-  CHECK(adsp_ops_ring_push_n(sl, b2, 6u) == ADSP_OK, "push b2");
+  CHECK(adsp_ops_ring_push_n(s_main, b2, 6u) == ADSP_OK, "push b2");
 
-  /* Valid batch 3: valid bank group at when = 0x00000006 (frame 9) installing b0 = 0.75. */
+  /* Batch 3 (6 slots): valid BANK group at when=6 (total 17 slots > E=16, so call 1 hits noFit; call 2 applies!). */
   struct adsp_event b3[6] = {
       {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 6u, 6u, 0.0},
       {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 6u, 0u, 0.75},
@@ -293,50 +313,58 @@ static int setup_ops_scenario(uint8_t *sl) {
       {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 6u, 0u, -0.1},
       {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 6u, 0u, 0.2},
   };
-  CHECK(adsp_ops_ring_push_n(sl, b3, 6u) == ADSP_OK, "push b3");
-  return 0;
-}
+  CHECK(adsp_ops_ring_push_n(s_main, b3, 6u) == ADSP_OK, "push b3");
 
-static int test_full_ops(void) {
-  /* 12-frame input covering FMA midpoint, NaN, +Inf, -0.0, subnormals, normal waves. */
-  float in0[12] = {
+  float in0[16] = {
       bits_f32(0x3F800001u), bits_f32(0x7FA00001u), bits_f32(0x7F800000u), bits_f32(0x80000000u),
-      bits_f32(0x00000001u), 0.5f, -1.25f, 2.0f, -0.75f, 0.125f, 3.5f, -0.25f};
-  float in1[12] = {
+      bits_f32(0x00000001u), 0.5f, -1.25f, 2.0f, -0.75f, 0.125f, 3.5f, -0.25f,
+      1.0f, -0.5f, 0.25f, -0.125f};
+  float in1[16] = {
       bits_f32(0x80000001u), 1.0f, -1.0f, bits_f32(0x80000000u),
-      0.25f, -0.5f, 0.75f, -1.5f, 1.0f, -0.25f, 0.5f, 2.0f};
-  const float *ins[2] = {in0, in1};
+      0.25f, -0.5f, 0.75f, -1.5f, 1.0f, -0.25f, 0.5f, 2.0f,
+      -0.25f, 0.75f, -1.0f, 0.5f};
+  float mo0[16] = {0}, mo1[16] = {0};
+  const float *m_in1[2] = {in0, in1};
+  float *m_out1[2] = {mo0, mo1};
+  const float *m_in2[2] = {in0 + 12, in1 + 12};
+  float *m_out2[2] = {mo0 + 12, mo1 + 12};
+  CHECK(adsp_ops_process(s_main, m_in1, m_out1, 12u) == ADSP_OK, "ops main call 1");
+  CHECK(adsp_ops_process(s_main, m_in2, m_out2, 4u) == ADSP_OK, "ops main call 2");
+  dump_ops_state("OPS", s_main, mo0, mo1, 16u);
 
-  uint8_t *s_whole = (uint8_t *)alloc_slab(adsp_ops_slab_align(), adsp_ops_slab_bytes());
-  uint8_t *s_split = (uint8_t *)alloc_slab(adsp_ops_slab_align(), adsp_ops_slab_bytes());
-  CHECK(s_whole != NULL && s_split != NULL, "alloc ops slabs");
-  if (setup_ops_scenario(s_whole) != 0) return 1;
-  if (setup_ops_scenario(s_split) != 0) return 1;
-
+  /* 3. Split invariance check (whole 12 vs 5 + 7 with on-time events within budget E=16): outputs AND full persist match! */
+  if (setup_ops_common(s_whole, snap, ssz) != 0) return 1;
+  if (setup_ops_common(s_split, snap, ssz) != 0) return 1;
+  struct adsp_event sb1[3] = {
+      {ADSP_EV_PARAM_GROUP, ADSP_EV_FLAG_GROUP_HEAD, 0u, 2u, 3u, 0.0},
+      {ADSP_EV_PARAM, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 2u, 0u, 1.25},
+      {ADSP_EV_PARAM, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 2u, 0u, 0.5},
+  };
+  struct adsp_event sb2[6] = {
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 8u, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 8u, 0u, 0.75},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 8u, 0u, 0.125},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 8u, 0u, -0.0625},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 8u, 0u, -0.1},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 8u, 0u, 0.2},
+  };
+  CHECK(adsp_ops_ring_push_n(s_whole, sb1, 3u) == ADSP_OK && adsp_ops_ring_push_n(s_whole, sb2, 6u) == ADSP_OK, "w push");
+  CHECK(adsp_ops_ring_push_n(s_split, sb1, 3u) == ADSP_OK && adsp_ops_ring_push_n(s_split, sb2, 6u) == ADSP_OK, "s push");
   float wo0[12] = {0}, wo1[12] = {0}, so0[12] = {0}, so1[12] = {0};
-  float *wout[2] = {wo0, wo1};
-  CHECK(adsp_ops_process(s_whole, ins, wout, 12u) == ADSP_OK, "ops whole 12");
-
-  /* Split 5 + 7 across wraparound, events, block B=4, and control P=3. */
-  const float *in_a[2] = {in0, in1};
-  float *out_a[2] = {so0, so1};
-  const float *in_b[2] = {in0 + 5, in1 + 5};
-  float *out_b[2] = {so0 + 5, so1 + 5};
-  CHECK(adsp_ops_process(s_split, in_a, out_a, 5u) == ADSP_OK, "ops split 5");
-  CHECK(adsp_ops_process(s_split, in_b, out_b, 7u) == ADSP_OK, "ops split 7");
-
-  for (uint32_t i = 0; i < 12; i++) {
-    CHECK(f32_bits(wo0[i]) == f32_bits(so0[i]), "ops split ch0 == whole");
-    CHECK(f32_bits(wo1[i]) == f32_bits(so1[i]), "ops split ch1 == whole");
+  const float *wi[2] = {in0, in1};
+  float *wo[2] = {wo0, wo1};
+  const float *si1[2] = {in0, in1}, *si2[2] = {in0 + 5, in1 + 5};
+  float *so1_p[2] = {so0, so1}, *so2_p[2] = {so0 + 5, so1 + 5};
+  CHECK(adsp_ops_process(s_whole, wi, wo, 12u) == ADSP_OK, "split whole 12");
+  CHECK(adsp_ops_process(s_split, si1, so1_p, 5u) == ADSP_OK, "split part 5");
+  CHECK(adsp_ops_process(s_split, si2, so2_p, 7u) == ADSP_OK, "split part 7");
+  for (uint32_t i = 0; i < 12u; i++) {
+    CHECK(f32_bits(wo0[i]) == f32_bits(so0[i]), "split ch0 == whole");
+    CHECK(f32_bits(wo1[i]) == f32_bits(so1[i]), "split ch1 == whole");
   }
-  uint32_t pos_w = 0u, pos_s = 0u;
-  CHECK(adsp_ops_position(s_whole, &pos_w) == ADSP_OK && pos_w == 9u, "ops pos wrapped to 9");
-  CHECK(adsp_ops_position(s_split, &pos_s) == ADSP_OK && pos_s == 9u, "ops split pos wrapped to 9");
+  if (compare_persist(s_whole, s_split) != 0) return 1;
 
-  dump_ops_state("OPS", s_whole, wo0, wo1, 12u);
-
-  free(s_whole);
-  free(s_split);
+  free(s_main); free(s_full); free(s_whole); free(s_split); free(snap);
   return 0;
 }
 

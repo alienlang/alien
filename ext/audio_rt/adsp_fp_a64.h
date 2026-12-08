@@ -23,22 +23,22 @@ struct adsp_a64_fp_state {
 
 static inline uint64_t adsp_a64_read_fpcr(void) {
   uint64_t v = 0u;
-  __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+  __asm__ volatile("mrs %0, fpcr" : "=r"(v) : : "memory");
   return v;
 }
 
 static inline void adsp_a64_write_fpcr(uint64_t v) {
-  __asm__ volatile("msr fpcr, %0" : : "r"(v));
+  __asm__ volatile("msr fpcr, %0" : : "r"(v) : "memory");
 }
 
 static inline uint64_t adsp_a64_read_fpsr(void) {
   uint64_t v = 0u;
-  __asm__ volatile("mrs %0, fpsr" : "=r"(v));
+  __asm__ volatile("mrs %0, fpsr" : "=r"(v) : : "memory");
   return v;
 }
 
 static inline void adsp_a64_write_fpsr(uint64_t v) {
-  __asm__ volatile("msr fpsr, %0" : : "r"(v));
+  __asm__ volatile("msr fpsr, %0" : : "r"(v) : "memory");
 }
 
 static inline struct adsp_a64_fp_state adsp_a64_fp_enter(void) {
