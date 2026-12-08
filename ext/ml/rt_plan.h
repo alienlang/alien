@@ -1528,7 +1528,7 @@ static bool rt_plan_exec_og(RtState *st, const RtPlanOp *op, const uint64_t *reg
 
 static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
                              int n_inputs, int cur_op, int *last_use,
-                             RtPlanOp *op, char *errbuf, size_t errsz) {
+                             RtPlanOp *op, char *errcode, char *errbuf, size_t errsz) {
     memset(op, 0, sizeof(*op));
     const char *v = toks[0];
     if (strcmp(v, "FILL") == 0) {
@@ -2188,7 +2188,7 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             return false;
         }
         if (dyn_smem > 0u &&
-            !rt_cuda_kernel_prepare_smem(st, &st->kernels[kid], dyn_smem, NULL, errbuf, errsz)) {
+            !rt_cuda_kernel_validate_smem(st, &st->kernels[kid], dyn_smem, NULL, errcode, errbuf, errsz)) {
             return false;
         }
         RtPlanKernelLaunch *kl = (RtPlanKernelLaunch *)calloc(1, sizeof(RtPlanKernelLaunch));
@@ -2404,10 +2404,12 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
             return false;
         }
+        errcode[0] = '\0';
         errbuf[0] = '\0';
-        if (!rt_plan_parse_op(st, toks, ont, (int)ni, (int)i, last_use, &ops[i], errbuf, errsz)) {
+        if (!rt_plan_parse_op(st, toks, ont, (int)ni, (int)i, last_use, &ops[i], errcode, errbuf, errsz)) {
+            *failed_at = (int)i;
             free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
-            strcpy(errcode, "ERR_PARSE");
+            if (!errcode[0]) strcpy(errcode, "ERR_PARSE");
             return false;
         }
         if (ops[i].kind == POP_PAGED_ATTN_APPEND) pl->has_paged_append = true;
@@ -2416,6 +2418,19 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         /* CR1-W2 end */
     }
     free(copy);
+    for (uint64_t i = 0; i < k; ++i) {
+        if (ops[i].kind == POP_KERNEL_LAUNCH && ops[i].klaunch && ops[i].klaunch->smem_bytes > 0u) {
+            errcode[0] = '\0';
+            errbuf[0] = '\0';
+            if (!rt_cuda_kernel_prepare_smem(st, &st->kernels[ops[i].klaunch->kid],
+                                             ops[i].klaunch->smem_bytes, errcode, errbuf, errsz)) {
+                *failed_at = (int)i;
+                free(last_use); free(is_out); rt_plan_free_struct(pl);
+                if (!errcode[0]) strcpy(errcode, "ERR_UNSUPPORTED");
+                return false;
+            }
+        }
+    }
     for (int i = (int)k - 1; i >= 0; --i) {
         if (!is_out[i]) {
             int lu = last_use[i];
@@ -4060,7 +4075,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         return;
     }
     uint64_t donate_bits[(RT_MAX_SLOTS + 63) / 64];
-    int donate_slots[RT_PLAN_MAX_IO];
+    static int donate_slots[RT_PLAN_MAX_IO];
     if (nd) memset(donate_bits, 0, sizeof(donate_bits));
     for (uint64_t i = 0; i < nd; ++i) {
         uint64_t h;
@@ -4164,10 +4179,17 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         return;
 cg_replay_fail:
         /* Sync any pending async work before releasing fresh output slots back to
-         * the pool (the launcher/copy that failed may still have in-flight ops). */
-        (void)rt_cuda_sync(st);
-        for (int k = 0; k < n_alloced; ++k)
-            if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
+         * the pool (the launcher/copy that failed may still have in-flight ops).
+         * If sync fails, poison the session and quarantine the slots instead of freeing them. */
+        {
+            bool sync_ok = (rt_cuda_sync(st) == CUDA_SUCCESS) && !st->poisoned;
+            if (sync_ok) {
+                for (int k = 0; k < n_alloced; ++k)
+                    if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
+            } else {
+                st->poisoned = true;
+            }
+        }
         rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
         rt_plan_scratch_mark_dirty(pl);
