@@ -427,9 +427,18 @@ identity of a runtime value is decided statically or rejected:
    A struct, variant or type pattern of a nominal reads a newtype member through its erased base with every nullable
    or union member spread (`xa-mty-rt-nom-p`), so newtypes over `(? Pt)` and `(or Pt str)` pass it like `Pt`; a
    newtype member whose base is unknown (a parametric base erases to the universal representation) refuses every
-   struct or variant arm (`xa-mty-nom-nt-atom`). So does a plain vector or tuple member that may hold the nominal's
-   header when the nominal is inexact, and an unknown member when no unknown value may be cast to the nominal
-   (`xa-mty-nom-forge-p`): the arm's binders would read a forged value's fields (a `Port` field) as declared. A nested
+   struct or variant arm (`xa-mty-nom-nt-atom`). So does a forgery of the nominal (`xa-mty-forge-p`, for a type pattern
+   of an exact nominal too): a plain, tuple or heterogeneous vector member whose slot 0 may hold the header
+   (`xa-mty-vec-sym-p` reads the slot's classes, an erased newtype such as `Tag0` over `i64` through its base; an ADT's
+   header is an integer and a struct's its tag symbol, `xa-mty-hdr-kind`) when the nominal is inexact or the member's
+   slots do not fill the declared fields of a variant of that length (`xa-mty-vec-forge-bad-p`; the header test checks
+   the tag and the length, never a field, so `(tuple i64 UserId)` forges `(MkO OrderId)` while `(vec i64)` only ever
+   forges a genuine `(H3 i64)`, and no plain vector passes the test of a raw unboxed struct, `xa-mty-raw-struct-p`), a
+   type parameter or length-indexed vector member (`xa-mty-rigid-p`: it may hold any representation), and an unknown
+   member when no unknown value may be cast to the nominal. An exact record type pattern checks each field type under
+   the same rules against the type the member gives that key (`xa-mty-rec-fld-bad-p`; a key an open or row record does
+   not declare holds an unknown value). The arm's binders would read a
+   forged value's fields (a `Port` or `OrderId` field) as declared. A nested
    variant pattern carries its variant and priors in its narrowing marker and is checked by the same rule
    (`xa-mty-chk-var-at`); under `--strict-types` a plain `match` over a non-ADT scrutinee binds variant fields opaque
    (`xa-gtyp-eval-mfld`).
