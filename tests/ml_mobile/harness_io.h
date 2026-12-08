@@ -21,6 +21,10 @@ long hx_read_file(const char *path, char **out);
  * them faults; a null pointer when the platform cannot provide one. */
 void *hx_guarded(size_t bytes);
 
+/* bytes accessible bytes that start exactly where an inaccessible page ends, so any access before them faults; a
+ * null pointer when the platform cannot provide one. */
+void *hx_guarded_lead(size_t bytes);
+
 /* The auxiliary vector of the process (AT_HWCAP and friends), or 0 when unknown. */
 unsigned long hx_getauxval(unsigned long type);
 

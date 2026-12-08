@@ -40,7 +40,8 @@ int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm
                          ampk_diag *diag);
 
 /* Step 6: validate the TENSORS section (its slab copy) against the prefix: exact length, ids, types and
- * layouts, dimensions, recomputed sizes, alignment and spans. Returns AMPK_OK or AMPK_ERR_FORMAT. */
+ * layouts, dimensions, recomputed sizes, alignment and spans. pi must come from an accepted prefix (AMPK_ERR_ARG
+ * otherwise). Returns AMPK_OK or AMPK_ERR_FORMAT. */
 int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *diag);
 
 #endif /* AMPK_VALIDATE_H */

@@ -804,12 +804,18 @@
     (let ((c (sh/exec-cmd (cons cl (append flags (list (car (car us)) "-o" (car objs)))) "")))
       (if (fx= (at c 0) 0) (wasm-compile cl flags (cdr us) (cdr objs)) c))))
 
-;; The wasm-ld exports of the landed entry points: the scalar kernels, dispatch and the structural validator. The
-;; link check and the footprint link use the same list, so the measured module keeps every landed unit.
-(def- wasm-exports () -> (list str)
+;; The wasm-ld exports of the text kernels' entry points: the scalar kernels and dispatch.
+(def- wasm-kernel-exports () -> (list str)
   (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier" "--export=ampk_validate_prefix"
-        "--export=ampk_validate_tensors"))
+        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier"))
+
+;; The wasm-ld exports of every landed entry point: the text kernels, the structural validator and the
+;; environment wrapper. The link check and both footprint links use these strict lists, so every measured module
+;; keeps every unit it is charged for.
+(def- wasm-exports () -> (list str)
+  (append (wasm-kernel-exports)
+          (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_fenv_call" "--export=ampk_fenv_enter"
+                "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
 (def- wasm-link-run ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -1006,20 +1012,21 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
 ;; The component budgets of Section 7.11 (bytes, Apple full profile) that are not landed yet, as (name . bytes);
-;; the landed units are measured instead. Core is only partly landed (the structural validator), so its whole
-;; reservation stays counted as well (conservative).
+;; the landed units are measured instead. Core is only partly landed (the structural validator and the
+;; environment wrapper), so its whole reservation stays counted as well (conservative).
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "core" 36000) (cons "attention and norms" 14000) (cons "sampler and tokenizer" 14000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000)) nil)))
 
-;; The text kernels' budget: the kernels of every tier, dispatch and the environment wrapper.
+;; The text kernels' budget: the kernels of every tier and dispatch.
 (def- kernel-budget () -> i64 64000)
 
-;; The core budget the landed core units (the structural validator) are held to.
+;; The core budget the landed core units (the structural validator and the environment wrapper, Section 7.11) are
+;; held to.
 (def- core-budget () -> i64 36000)
 
 ;; The landed units that belong to core rather than to the text kernels.
-(def- core-unit-p ((path str)) -> bool (s/contains path "ampk_validate"))
+(def- core-unit-p ((path str)) -> bool (or (s/contains path "ampk_validate") (s/contains path "ampk_fenv")))
 
 ;; The units of the text kernels (every unit outside core).
 (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
@@ -1217,10 +1224,7 @@
            (t (let* ((stripped (cat dir "/ampk-stripped.wasm"))
                      (kstripped (cat dir "/ampk-kernels-stripped.wasm"))
                      (l (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (wasm-exports)))) (cons "-o" (cons stripped (wasm-objs (units) dir)))) ""))
-                     (kl (sh/exec-cmd (append (cons wld (list "--no-entry" "--strip-all" "--allow-undefined" "--export-if-defined=ampk_quant_a8_32_scalar"
-                                                              "--export-if-defined=ampk_dot_q8_0_a8_32_scalar" "--export-if-defined=ampk_dot_q4_0_a8_32_scalar"
-                                                              "--export-if-defined=ampk_dot_f32_scalar" "--export-if-defined=ampk_select_tier"
-                                                              "--export-if-defined=ampk_find_tier"))
+                     (kl (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (wasm-kernel-exports))))
                                               (cons "-o" (cons kstripped (wasm-objs (kernel-units (units)) dir)))) "")))
                 (if (and (fx= (at l 0) 0) (fx= (at kl 0) 0))
                   (gate-footprint "wasm32 prototype (scalar modules, custom sections stripped; the browser and WASI artifacts and glue land in Wave 3)"

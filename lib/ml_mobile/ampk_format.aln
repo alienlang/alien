@@ -5,11 +5,13 @@
 ;;; descriptors, META at offset 640, every later section at align_up(previous end, 2^align) with zero gaps,
 ;;; WEIGHTS last among the known sections, weight spans on 16 KiB boundaries holding 64-byte aligned arrays,
 ;;; and the XXH64 of the whole file in the header. pack-ampk fails closed: a specification the format cannot
-;;; represent is refused with a reason, never narrowed. The format suite checks the constants here against the
-;;; C header.
+;;; represent is refused with a reason before any field is narrowed or any payload is laid out, and a package the
+;;; structural checker (lib/ml_mobile/ampk_check.aln) rejects is refused too. The format suite checks the
+;;; constants here against the C header.
 
 (module ml_mobile.ampk_format
   (import compress_xxh :as xx)
+  (import ml_mobile.ampk_check :as ac)
   (export AmpkTensor make-ampktensor ampktensor-dtype ampktensor-layout ampktensor-dims ampktensor-span
           ampktensor-quant ampktensor-scale
           AmpkExtra make-ampkextra
@@ -19,7 +21,7 @@
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-elems block-bytes tensor-sizes
-          meta-section pack-error pack-ampk)
+          meta-section meta-error layout-file-size pack-error pack-ampk)
 
   ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
   ;; belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
@@ -123,9 +125,26 @@
     (fxand (fx+ v (fx- a 1)) (fx- 0 a)))
 
   ;; The META section: the 512-byte fixed prefix from (offset . u32 value) fields plus the u64 static region
-  ;; size at offset 8, then the variable tail.
+  ;; size at offset 8, then the variable tail; "" when meta-error refuses the fields (a META shorter than its
+  ;; prefix, which pack-ampk refuses).
   (def meta-section ((fields (list (pair i64 i64))) (region i64) (tail str)) -> str
-    (cat (put-fields (cat (zeros 8) (cat (le64 region) (zeros 496))) fields) tail))
+    (if (null (meta-error fields region)) (cat (put-fields (cat (zeros 8) (cat (le64 region) (zeros 496))) fields) tail) ""))
+
+  ;; Why META fields cannot be written, or nil: the region in 0 .. 2^60 - 1, and each field at a multiple of 4 in
+  ;; 0 .. 508 outside the region's bytes 8 .. 15, with a value in 0 .. 2^32 - 1.
+  (def meta-error ((fields (list (pair i64 i64))) (region i64)) -> (? str)
+    (if (or (fx< region 0) (fx> region 1152921504606846975)) "META static region size out of range" (fields-error fields)))
+
+  ;; The first field that cannot be written, or nil.
+  (def- fields-error ((fs (list (pair i64 i64)))) -> (? str)
+    (cond
+      ((null fs) nil)
+      ((field-bad-p (car (car fs)) (cdr (car fs))) (cat "META field at " (cat (str (car (car fs))) ": offset or value out of range")))
+      (t (fields-error (cdr fs)))))
+
+  ;; Whether a META field's offset or value cannot be written.
+  (def- field-bad-p ((o i64) (v i64)) -> bool
+    (or (fx< o 0) (fx> o 508) (not (fx= (fxand o 3) 0)) (and (fx>= o 8) (fx< o 16)) (fx< v 0) (fx> v 4294967295)))
 
   ;; Overwrite each (offset . u32) field of a byte string.
   (def- put-fields ((b str) (fields (list (pair i64 i64)))) -> str
@@ -310,7 +329,7 @@
         ((or (fx< (dims-count ds 0) 1) (fx> (dims-count ds 0) 4) (not (dims-p ds))) (cat what ": 1 to 4 dimensions of 1 to 2^31 - 1"))
         ((not (fx= (fxmod (car ds) (block-elems dt)) 0)) (cat what ": first dimension not a multiple of the block"))
         ((or (fx< (product48 (cdr ds) 1) 0) (fx< (product48 ds 1) 0)) (cat what ": element count reaches 2^48"))
-        ((fx< (ampktensor-span t0) 0) (cat what ": negative span"))
+        ((or (fx< (ampktensor-span t0) 0) (fx> (ampktensor-span t0) 1023)) (cat what ": span index 0 to 1023"))
         (t (let ((sz (tensor-sizes dt layout ds)))
              (if (and (fx= (len (ampktensor-quant t0)) (car sz)) (fx= (len (ampktensor-scale t0)) (cdr sz)))
                nil
@@ -352,9 +371,37 @@
   ;; The number of unknown optional sections.
   (def- count-extras ((xs (list AmpkExtra)) (acc i64)) -> i64 (if (null xs) acc (count-extras (cdr xs) (fx+ acc 1))))
 
+  ;; The end of sections of the given (length . alignment exponent) placed in file order from META at 640, each
+  ;; at align_up(previous end): the file size, computed from the lengths alone.
+  (def layout-file-size ((lens (list (pair i64 i64)))) -> i64
+    (if (null lens) 640 (size-loop (cdr lens) (fx+ 640 (car (car lens))))))
+
+  ;; Place the remaining lengths from end.
+  (def- size-loop ((lens (list (pair i64 i64))) (end i64)) -> i64
+    (if (null lens) end (size-loop (cdr lens) (fx+ (align-up end (fxshl 1 (cdr (car lens)))) (car (car lens))))))
+
+  ;; The (length . alignment exponent) of every section of a checked specification, in file order.
+  (def- section-lengths ((spec AmpkSpec)) -> (list (pair i64 i64))
+    (let* ((ts (ampkspec-tensors spec)) (ns (span-count ts 0)) (spans (car (layout-spans ts 0 ns 0 nil nil)))
+           (wend (if (null spans) 0 (let ((l (car (reverse spans)))) (fx+ (car l) (cdr l)))))
+           (xs (ampkspec-extras spec)) (tok (len (ampkspec-tokenizer spec))))
+      (append (cons (cons (len (ampkspec-meta spec)) 6) (if (fx= tok 0) nil (list (cons tok 6))))
+              (append (list (cons (fx+ 16 (fx+ (fx* 64 (count-tensors ts 0)) (fx* 16 ns))) 6) (cons (len (ampkspec-plan spec)) 6)
+                            (cons (len (ampkspec-memplan spec)) 6))
+                      (append (extra-lengths xs nil) (cons (cons (align-up (if (fx= wend 0) 65536 wend) 65536) 16) (extra-lengths xs t)))))))
+
+  ;; The (length . alignment) of the unknown optional sections on one side of WEIGHTS.
+  (def- extra-lengths ((xs (list AmpkExtra)) (after bool)) -> (list (pair i64 i64))
+    (cond
+      ((null xs) nil)
+      ((equal (ampkextra-after-weights (car xs)) after)
+       (cons (cons (len (ampkextra-bytes (car xs))) (ampkextra-align (car xs))) (extra-lengths (cdr xs) after)))
+      (t (extra-lengths (cdr xs) after))))
+
   ;; Why a specification cannot be packed, or nil: the packer id, every tensor (type, layout, dimensions, element
-  ;; count, array sizes), dense span indices and at most 1,024 spans of at most 1 GiB, the META and TOKENIZER
-  ;; sizes, the unknown optional sections, and at most 16 sections.
+  ;; count, array sizes, a span index below 1,024), dense span indices and spans of at most 1 GiB, the META and
+  ;; TOKENIZER sizes, the unknown optional sections, at most 16 sections and a file below 2^40 bytes, all from
+  ;; lengths before any payload is laid out.
   (def pack-error ((spec AmpkSpec)) -> (? str)
     (let* ((ts (ampkspec-tensors spec)) (nt (count-tensors ts 0)) (te (tensors-error ts 0)) (ns (span-count ts 0))
            (tok (len (ampkspec-tokenizer spec))) (meta (len (ampkspec-meta spec))) (xs (ampkspec-extras spec)))
@@ -369,13 +416,21 @@
         ((and (not (fx= tok 0)) (or (fx< tok 32) (fx> tok 50331648))) "TOKENIZER is 32 bytes to 48 MiB")
         ((not (null (extras-error xs nil 0))) (extras-error xs nil 0))
         ((fx> (fx+ (fx+ 5 (if (fx= tok 0) 0 1)) (count-extras xs 0)) 16) "at most 16 sections")
+        ((fx>= (layout-file-size (section-lengths spec)) 1099511627776) "the file reaches 2^40 bytes")
         (t nil))))
 
   ;; The whole package, or the reason it cannot be packed: (t . bytes) or (nil . reason). The header carries the
-  ;; file size and the XXH64 of the file (hash field read as zero), then the section table and every section.
+  ;; file size and the XXH64 of the file (hash field read as zero), then the section table and every section; a
+  ;; package the structural checker rejects (for example META fields its kind does not allow, or PLAN and MEMPLAN
+  ;; lengths that differ from META's counts) is refused with that checker's rule and location.
   (def pack-ampk ((spec AmpkSpec)) -> (pair bool str)
     (let ((e (pack-error spec)))
-      (if (null e) (cons t (pack-bytes spec)) (cons nil e))))
+      (if (null e)
+        (let* ((b (pack-bytes spec)) (v (ac/check-package b nil)))
+          (if (fx= (ac/verdict-status v) 0)
+            (cons t b)
+            (cons nil (cat "the structural checker rejects it: rule " (cat (str (ac/verdict-check v)) (cat " at " (str (ac/verdict-where v))))))))
+        (cons nil e))))
 
   ;; The bytes of a checked specification.
   (def- pack-bytes ((spec AmpkSpec)) -> str
