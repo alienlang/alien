@@ -21,7 +21,7 @@ Before you dive in, check out our browser-based demos (zero server, running clie
 
 - **[Full-Stack Dev Playground](https://yariv.github.io/alien/playground/)** ([source](examples/alienpic/playground/README.md)): Zero-server Wasm IDE with AlienOS, AlienTouch UI, AlienDB, AlienDW, Alien-ML training, and Mini-GPT.
 - **[AlienPic Photo App](https://yariv.github.io/alien/alienpic/)** ([source](examples/alienpic/README.md)): 10,000-photo editorial app compiled to Wasm from the same pure bytecode as native iOS and Android.
-- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`3.37 MiB`, 24 C-ABI exports) with live URL loading, HiDPI TrueType typography, 256x256 dirty-tile heatmap, CORS/SRI inspector, DevTools, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
+- **[AlienBrowser Playground](https://yariv.github.io/alien/browser/)** ([source](examples/alien_browser/README.md#2-live-interactive-webassembly-browser-playground-web--browser_wasmaln)): Zero-import Wasm32 canvas browser (`3.51 MiB`, 24 C-ABI exports) with live URL loading, HiDPI TrueType typography, 256x256 dirty-tile heatmap, CORS/SRI inspector, DevTools, Safe Reader Mode, multi-tab shell, and zero-cap PDF.
 - **[AlienOS Web Microkernel](https://yariv.github.io/alien/os/)** ([source](examples/alien_os/README.md)): Zero-import Wasm32 capability microkernel (`538 KiB`) with live processes, capabilities, IPC, VFS, and interactive shell running 100% client-side.
 - **[AlienTouch Direct-Wasm32 Showcase](https://yariv.github.io/alien/touch/)** ([source](examples/touch/README.md)): Standalone Direct-Wasm32-AOT interactive apps (`counter`, `pulse_feed`, `studio`) compiled directly to compact `.wasm` binaries in the browser.
 
@@ -213,11 +213,11 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** Chromium/Blink, WebKit, ambient-authority JS runtimes ([Details, code & benchmarks](#8-browser-alienbrowser) · [Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Benchmarks](bench/browser/README.md) · [Demos](examples/alien_browser/README.md))
 - **Highlights:**
-  - **107 us** full 720p page render (**9,346 FPS**, **2.07x** C11, **2.61x** Rust, **15.2x** V8)
+  - **104 us** full 720p page render (**9,615 FPS**, **2.13x** C11, **2.68x** Rust, **15.6x** V8)
   - **210 us** cold page load (**6.42x** faster than HTML5+CSS4)
   - **8 us** hardware-isolated 20-domain multi-tab recycling (**15.5x-63.6x** faster)
   - `AMLV1` (`55 ns`, **5.40x** V8) & Legacy JS `JBC` (`68 ns`, **4.37x** V8) beating Node V8 & Bun JSC
-  - **`568 KiB`** zero-import Wasm32 core
+  - **`534 KiB`** zero-import Wasm32 core
   - **320** public Lean 4 security proofs
   - **5.0M** fuzz trials
 
@@ -1055,10 +1055,10 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
-  - **107 us** full-fidelity 720p page render (**9,346 FPS**: **2.07x** C11 `-O3`, **2.61x** Rust `-O3`, **12.4x** Bun JSC, **15.2x** Node V8)
-  - **11 us** dirty-tile repaint (ties C11/Rust flat `11 us`; **2.73x-19.4x** faster than full-fidelity C11/Rust/Bun/Node)
+  - **104 us** full-fidelity 720p page render (**9,615 FPS**: **2.13x** C11 `-O3`, **2.68x** Rust `-O3`, **12.7x** Bun JSC, **15.6x** Node V8)
+  - **8 us** dirty-tile repaint (**125,000 FPS**: **1.38x** faster than C11/Rust flat `11 us`, **3.75x-26.6x** faster than full-fidelity C11/Rust/Bun/Node)
   - **210 us** cold `.amlb` v2 first frame (**6.42x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout
-  - **34.9x** faster AML parse+audit (`35 us`) and **34 us** 2D Grid layout
+  - **34.9x** faster AML parse+audit (`35 us`) and **33 us** 2D Grid layout
   - **3.29 ms** live QUIC HTTP/3 fetch-to-pixel
   - **8 us** hardware-isolated 20-domain multi-tab recycling (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
   - Sandboxed `AMLV1` (`55 ns`, **5.40x** V8 & **8.73x** JSC) and Legacy JS `JBC` (`68 ns`, **4.37x** V8 & **7.06x** JSC) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
@@ -1068,11 +1068,11 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **320** public Lean 4.36.0 `0 sorry` theorems (`28` extracted from `verify_sec.aln` + `292` in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **543** security assertions
+  - **550** security assertions
   - **5.0M** fuzz trials
   - **42-page** offline corpus
   - **16** E2E gates
-  - [Live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and **`568 KiB`** (`229 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
+  - [Live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and **`534 KiB`** (`220 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
