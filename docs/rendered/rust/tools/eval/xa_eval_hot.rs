@@ -178,7 +178,7 @@ pub fn xae_xat_prescan_def(f: Val, smap: Val) -> Val {
             let tpset = if pairp(hdr) {
                 xae_xat_hdr_tpset_loop(tail(hdr), HashMap::new())
             } else {
-                al_map_get_or(smap, sym("__all_tparams"), HashMap::new())
+                xae_implicit_tpset(smap)
             };
             let after = tail(tail(tail(f)));
             let has_ret = (
@@ -287,11 +287,7 @@ pub fn xae_xat_audit_top_def(f: Val, smap: Val) -> Val {
     } else {
         let args = tail(f);
         let hinfo = xae_parse_fn_hdr(head(args));
-        let tpset = if pairp(head(args)) {
-            al_at(hinfo, 2)
-        } else {
-            al_map_get_or(smap, sym("__all_tparams"), HashMap::new())
-        };
+        let tpset = (if pairp(head(args)) { al_at(hinfo, 2) } else { xae_implicit_tpset(smap) });
         let effset = al_at(hinfo, 4);
         let params = head(tail(args));
         let after = tail(tail(args));
@@ -793,11 +789,7 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         let _sh = xae_t18b_chk_hdr_shorthand(head(args), fname.to_string(), smap);
         let _cns = xae_validate_constraints(cns, fname.to_string(), smap);
         let _wcns = xae_t18b_validate_where_cons(wcons, fname.to_string(), al_at(hinfo, 2), al_at(hinfo, 4), smap);
-        let tpset = if pairp(head(args)) {
-            al_at(hinfo, 2)
-        } else {
-            al_map_get_or(smap, sym("__all_tparams"), HashMap::new())
-        };
+        let tpset = (if pairp(head(args)) { al_at(hinfo, 2) } else { xae_implicit_tpset(smap) });
         let effset = al_at(hinfo, 4);
         let pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset);
         let params = al_at(pinfo, 0);

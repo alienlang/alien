@@ -2797,7 +2797,7 @@ fn xae_t18b_audit_impl_defs(dfs: Val, effset: Val, smap: Val) -> bool {
             pairp(tail(tail(tail(d))))) {
             let dargs = tail(d);
             let params = head(tail(dargs));
-            let tpset = al_map_get_or(smap, sym("__all_tparams"), HashMap::new());
+            let tpset = xae_implicit_tpset(smap);
             let after = tail(tail(dargs));
             let has_ret = xae_return_arrow_p(after);
             let rpair = if al_truthy(&(has_ret)) {

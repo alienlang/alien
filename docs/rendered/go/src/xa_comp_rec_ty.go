@@ -426,12 +426,12 @@ func xaGtrecFieldDel(fields any, k any, acc any) any {
 }
 
 // Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
-// its own body), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+// its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
 func xaGtrecRawRow(rv any, tmap any, st0 any) any {
 	if (rv == nil) {
 		return nil
 	} else {
-		hit := xaAvlGet(rv, tmap)
+		hit := xaGtypLrGet(rv, tmap)
 		if (!(hit == nil)) {
 			return alTail(hit)
 		} else if alTruthy(xaSbHasP(rv, xaSbGetVal(" ?all_tparams", st0))) {

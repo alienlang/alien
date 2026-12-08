@@ -521,7 +521,7 @@ pub fn xa_vlin_role_items(names: Val, rem: Val) -> Val {
 
 /// Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 pub fn xa_vlin_raw_name(nm: Val, rawt: Val, tmap: Val, st0: Val) -> Val {
-    let hit = xa_avl_get(nm, tmap);
+    let hit = xa_gtyp_lr_get(nm, tmap);
     if al_truthy(&(hit)) {
         tail(hit)
     } else if al_truthy(&(xa_sb_has_p(nm, xa_sb_get_val(" ?all_tparams", st0)))) {

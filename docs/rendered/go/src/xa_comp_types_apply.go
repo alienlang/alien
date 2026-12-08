@@ -650,10 +650,19 @@ func xaGtypTmapNames(tmap any) any {
 	}
 }
 
-// The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-// own explicit `(def (name tp ...) ...)` parameters.
-func xaGtypFnTparamSet(fn any, st0 any) any {
-	return xaStrListToAvl(xaSbGetVal(alCat(" ?gfntp:", fn), st0), xaSbGetVal(" ?all_tparams", st0))
+// Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+// explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+// shadows (or that it uses as a length or row variable).
+func xaGtypFnTparamTmap(fn any, rawps any, rawret any, st0 any) any {
+	sig := []any{rawps, rawret}
+	fr := xaGtypFreshTmapLoop(
+		sig,
+		xaStrListToAvl(xaSbGetVal(alCat(" ?gfntp:", fn), st0), nil),
+		nil,
+		0,
+		nil,
+	)
+	return alHead(xaGtypFreshTmapLoop(sig, xaSbGetVal(" ?all_tparams", st0), alHead(fr), alTail(fr), st0))
 }
 
 // Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
@@ -827,8 +836,14 @@ func xaGtypFlagCandsIdx(names any, funs any, st0 any, gidx any, grtbl any, decl 
 		if ((ghit == nil) || (raw == nil) || (nth(3, alGet(funs, fn)) == nil)) {
 			return xaGtypFlagCandsIdx(alTail(names), funs, st0, gidx, grtbl, decl, acc)
 		} else {
-			alltp := xaGtypFnTparamSet(fn, st0)
-			qs := xaGtypTmapNames(alHead(xaGtypFreshTmapLoop([]any{raw}, alltp, nil, 0)))
+			qs := xaGtypTmapNames(
+				xaGtypFnTparamTmap(
+					fn,
+					func() any { if alTruthy(decl) { return nil }; return raw }(),
+					func() any { if alTruthy(decl) { return raw }; return nil }(),
+					st0,
+				),
+			)
 			c := func() any {
 				if (qs == nil) {
 					return nil
@@ -1004,7 +1019,7 @@ func xaGtypGenUnionFitsP(ms any, spec any, dyn any) any {
 			alltp := alVecRef(spec, 6)
 			st0 := alVecRef(spec, 11)
 			fr0 := xaGtypFreshFromList(fntps, nil, alTail(dyn))
-			fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0))
+			fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0), st0)
 			tmap1 := alHead(fr)
 			dyn1 := alCons(alHead(dyn), alTail(fr))
 			iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)
@@ -1051,7 +1066,7 @@ func xaGtypGenUnionEval(ms any, spec any, state any, dyn any, acc any) any {
 		dm := xaGtypDeref(alHead(ms), alHead(dyn))
 		av := []any{dm}
 		fr0 := xaGtypFreshFromList(fntps, nil, alTail(dyn))
-		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0))
+		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0), st0)
 		tmap1 := alHead(fr)
 		dyn1 := alCons(alHead(dyn), alTail(fr))
 		iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)
@@ -1423,7 +1438,7 @@ func xaGtypApcvGen(hn any, args_orig any, arg_vals any, env any, state any, dyn 
 		fneff := xaSbGetVal(alCat(" ?gfneff:", hn), st0)
 		fr0 := xaGtypFreshFromList(fntps, nil, alTail(dyn))
 		alltp := xaSbGetVal(" ?all_tparams", st0)
-		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0))
+		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0), st0)
 		tmap1 := alHead(fr)
 		dyn1 := alCons(alHead(dyn), alTail(fr))
 		iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)

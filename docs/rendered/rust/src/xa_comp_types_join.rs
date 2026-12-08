@@ -2662,7 +2662,7 @@ pub fn xa_gtyp_eval_vecref(hn: Val, args_orig: Val, arg_vals: Val, env: Val, sta
                 st0
             );
             if ((!tm.is_none()) && (nth(3, tm)).is_none() && (idx <= xa_list_len(nth(2, tm)))) {
-                cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None), dyn1)
+                cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), xa_gtyp_tm_own_tmap(tm), st0, None), dyn1)
             } else {
                 cons(xa_gtyp_norm_base(xa_typ_st_field(rk, idx, st0)), dyn1)
             }

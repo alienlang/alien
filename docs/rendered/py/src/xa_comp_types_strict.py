@@ -1042,7 +1042,7 @@ def xa_gtyp_eval_vecref_slot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn):
     elif (stringp(t0) and al_truthy(xa_typ_is_struct_p(t0))):
         tm = xa_sb_get_val((" ?typmeta:" + al_sub(t0, 7, al_len(t0))), st0)
         if ((not (tm is None)) and (nth(3, tm) is None) and (idx <= xa_list_len(nth(2, tm)))):
-            return cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None), dyn1)
+            return cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), xa_gtyp_tm_own_tmap(tm), st0, None), dyn1)
         else:
             return xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1)
     else:

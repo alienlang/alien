@@ -91,7 +91,8 @@ xae_t12_len_sym_p(X) ->
 
 %% Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 xae_t12_chk_lenvar_scope(X, Tpset, Texpr) ->
-    case (al_truthy(xae_t12_len_sym_p(X)) andalso (not maps:is_key(string:lowercase(al_str(X)), Tpset))) of
+    case (al_truthy(xae_t12_len_sym_p(X)) andalso
+        (not al_truthy(xae_lr_tp_p(Tpset, string:lowercase(al_str(X)))))) of
         true -> xae_raise(("Type error: undeclared length variable " ++ string:lowercase(al_str(X)) ++ " in " ++ xae_format_sexp(Texpr)));
         false -> true
     end.

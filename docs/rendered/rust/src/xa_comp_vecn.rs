@@ -784,7 +784,7 @@ pub fn xa_vecn_fresh_len(l: Val, tmap: Val, uvmap: Val, gid: Val) -> Val {
     if al_truthy(&(xa_vlin_p(l))) {
         xa_vlu_fresh_len(l, tmap, uvmap, gid)
     } else if (al_truthy(&(xa_vecn_len_rigid_p(l))) && (!tmap.is_none())) {
-        let th = xa_avl_get(nth(1, l), tmap);
+        let th = xa_gtyp_lr_get(nth(1, l), tmap);
         vec![(if th.is_none() { l } else { tail(th) }), uvmap, gid]
     } else if al_truthy(&(xa_vecn_len_var_p(l))) {
         let uk = (nth(1, l)).to_string();

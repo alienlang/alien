@@ -3069,7 +3069,7 @@ func xaeT18bAuditImplDefs(dfs any, effset any, smap any) bool {
 			pairp(alTail(alTail(alTail(d))))) {
 			dargs := alTail(d)
 			params := alHead(alTail(dargs))
-			tpset := alMapGetOr(smap, alSym("__all_tparams"), map[any]any{})
+			tpset := xaeImplicitTpset(smap)
 			after := alTail(alTail(dargs))
 			hasRet := xaeReturnArrowP(after)
 			rpair := func() any { if alTruthy(hasRet) { return xaeSplitRetRefinement(alHead(alTail(after)), smap, tpset) }; return alCons(nil, nil) }()

@@ -1612,7 +1612,7 @@ pub fn xa_gtyp_build_mono(ks: Val, gidx: Val, tpidx: Val, efidx: Val, alltp: Val
         } else if (rawret.is_none() && al_truthy(&(xa_gtyp_all_nil_p(rawps)))) {
             xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, map_put(acc, fn_, vec![xa_list_len(rawps), rawps, None, None, None, true]))
         } else if ((!alltp.is_none()) &&
-            (!(head(xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, None, 0))).is_none())) {
+            (!(head(xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, None, 0, st0))).is_none())) {
             xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc)
         } else {
             let iptypes = xa_gtyp_raw_list(rawps, None, st0, None);

@@ -1114,7 +1114,7 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 // Refreshes skolem `"tp"` parameters and `"uv"` variables in an inferred generic/function/nullable/values/union type at each call site.
 func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 	if (pairp(tp) && alEqual(alHead(tp), "tp") && (!(tmap == nil))) {
-		th := func() any { if stringp(nth(1, tp)) { return xaAvlGet(nth(1, tp), tmap) }; return nil }()
+		th := func() any { if stringp(nth(1, tp)) { return xaGtypLrGet(nth(1, tp), tmap) }; return nil }()
 		return xaGtypFreshUvsCont(
 			func() any { if (th == nil) { return tp }; return alTail(th) }(),
 			tmap,
@@ -3706,7 +3706,7 @@ func xaGtypFnRefType(nm any, state any, dyn any) any {
 		fneff := xaSbGetVal(alCat(" ?gfneff:", nm), st0)
 		fr0 := xaGtypFreshFromList(fntps, nil, alTail(dyn))
 		alltp := xaSbGetVal(" ?all_tparams", st0)
-		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0))
+		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0), st0)
 		tmap1 := alHead(fr)
 		gid1 := alTail(fr)
 		subst1 := xaVluNoteTmapNames(

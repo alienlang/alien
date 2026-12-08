@@ -1467,7 +1467,7 @@ xa_gtyp_eval_vecref_slot(Hn, Arg0, Idx, T0, ArgVals, Env, St0, State, Dyn) ->
                 case ((not (Tm_1 =:= nil orelse Tm_1 =:= [])) andalso
                     al_null(al_nth(3, Tm_1)) andalso
                     (Idx =< xa_list_len(al_nth(2, Tm_1)))) of
-                    true -> al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_nth(2, Tm_1)), nil, St0, nil), Dyn1);
+                    true -> al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_nth(2, Tm_1)), xa_gtyp_tm_own_tmap(Tm_1), St0, nil), Dyn1);
                     false -> xa_gtyp_nom_at_type(T0, Idx, Tm_1, St0, Dyn1)
                 end;
                 false -> xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, xa_gtyp_eval_vecref_prim(T0, Dyn1))

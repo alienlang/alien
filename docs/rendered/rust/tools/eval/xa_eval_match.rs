@@ -790,14 +790,15 @@ pub fn xae_smv_domains(raws: Val, tps: Val, targs: Val) -> Val {
 }
 
 /// Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-/// (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-/// unknown (0) type is an open domain (nil).
+/// (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+/// a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 pub fn xae_smv_resolve(rt: Val, tbl: Val, fntps: Val) -> Val {
     if rt.is_none() {
         None
     } else if symbolp(rt) {
         let s = string_downcase(rt.to_string());
-        if ((tbl.get(" tp")).contains_key(s) || fntps.contains_key(s)) {
+        if (((tbl.get(" tp")).contains_key(s) && (!(tbl.get(concat("n:", s)) == 0))) ||
+            fntps.contains_key(s)) {
             None
         } else {
             let d = tbl.get(concat("d:", s));

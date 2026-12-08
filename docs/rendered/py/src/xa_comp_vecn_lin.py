@@ -449,7 +449,7 @@ def xa_vlin_role_items(names, rem):
 
 # Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 def xa_vlin_raw_name(nm, rawt, tmap, st0):
-    hit = xa_avl_get(nm, tmap)
+    hit = xa_gtyp_lr_get(nm, tmap)
     if al_truthy(hit):
         return tail(hit)
     elif al_truthy(xa_sb_has_p(nm, xa_sb_get_val(" ?all_tparams", st0))):

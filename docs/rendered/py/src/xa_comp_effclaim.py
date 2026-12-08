@@ -246,7 +246,7 @@ def xa_gtyp_vecref_neg_chk(hn, t0, idx, state, res):
 # the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
 def xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1):
     nt = (
-        xa_gtyp_adt_held_slots(nth(2, tm), idx, st0, None)
+        xa_gtyp_adt_held_slots(nth(2, tm), idx, xa_gtyp_tm_own_tmap(tm), st0, None)
         if ((not (tm is None)) and
             al_truthy(nth(3, tm)) and
             al_truthy(xa_gtyp_nom_negclaim_p(t0, head(dyn1))))
@@ -257,14 +257,15 @@ def xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1):
         dyn1
     )
 
-# Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-def xa_gtyp_adt_held_slots(vars, idx, st0, acc):
+# Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+# parameters read through `tmap`.
+def xa_gtyp_adt_held_slots(vars, idx, tmap, st0, acc):
     if (vars is None):
         return reverse(acc)
     elif ((pairp(head(vars)) is None) or (xa_list_len(tail(head(vars))) < idx)):
-        return xa_gtyp_adt_held_slots(tail(vars), idx, st0, acc)
+        return xa_gtyp_adt_held_slots(tail(vars), idx, tmap, st0, acc)
     else:
-        return xa_gtyp_adt_held_slots(tail(vars), idx, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), None, st0, None), acc))
+        return xa_gtyp_adt_held_slots(tail(vars), idx, tmap, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), tmap, st0, None), acc))
 
 # At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
 # filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a

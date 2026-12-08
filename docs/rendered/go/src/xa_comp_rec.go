@@ -414,7 +414,7 @@ func xaRecTparamP(low any, tpctx any) any {
 			return alOr(
 				((!(nth(2, tpctx) == nil)) && (!(xaSbHasP(low, nth(2, tpctx)) == nil))),
 				func() any {
-					return alAnd(nth(3, tpctx), func() any { return xaAllTparamsHasP(low, nth(0, tpctx), nth(1, tpctx)) })
+					return alAnd(nth(3, tpctx), func() any { return xaAllTparamsTypeP(low, nth(0, tpctx), nth(1, tpctx)) })
 				},
 			)
 		},

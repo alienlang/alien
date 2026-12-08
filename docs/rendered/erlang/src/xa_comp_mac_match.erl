@@ -1529,7 +1529,7 @@ xa_mac_mat_resolve(Rt, Stbl) ->
         true -> nil;
         false -> case is_atom(Rt) of
             true -> S = string:lowercase(al_str(Rt)),
-            case (al_truthy(xa_all_tparams_has_p(S, Stbl, nil)) orelse al_truthy(xa_mac_fn_tparam_p(S, Stbl))) of
+            case (al_truthy(xa_all_tparams_type_p(S, Stbl, nil)) orelse al_truthy(xa_mac_fn_tparam_p(S, Stbl))) of
                 true -> nil;
                 false ->
                     D = xa_sb_get_val(("__data_type:" ++ S), Stbl),

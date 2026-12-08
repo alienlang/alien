@@ -189,11 +189,7 @@ def xae_xat_prescan_def(f, smap):
             return smap
         else:
             low = string_downcase(str(fname))
-            tpset = (
-                xae_xat_hdr_tpset_loop(tail(hdr), {})
-                if pairp(hdr)
-                else al_map_get_or(smap, sym("__all_tparams"), {})
-            )
+            tpset = (xae_xat_hdr_tpset_loop(tail(hdr), {}) if pairp(hdr) else xae_implicit_tpset(smap))
             after = tail(tail(tail(f)))
             has_ret = (
                 pairp(after) and
@@ -297,7 +293,7 @@ def xae_xat_audit_top_def(f, smap):
     else:
         args = tail(f)
         hinfo = xae_parse_fn_hdr(head(args))
-        tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
+        tpset = (al_at(hinfo, 2) if pairp(head(args)) else xae_implicit_tpset(smap))
         effset = al_at(hinfo, 4)
         params = head(tail(args))
         after = tail(tail(args))
@@ -713,7 +709,7 @@ def xae_eval_def_form(args, lenv, genv):
         _sh = xae_t18b_chk_hdr_shorthand(head(args), str(fname), smap)
         _cns = xae_validate_constraints(cns, str(fname), smap)
         _wcns = xae_t18b_validate_where_cons(wcons, str(fname), al_at(hinfo, 2), al_at(hinfo, 4), smap)
-        tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
+        tpset = (al_at(hinfo, 2) if pairp(head(args)) else xae_implicit_tpset(smap))
         effset = al_at(hinfo, 4)
         pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset)
         params = al_at(pinfo, 0)

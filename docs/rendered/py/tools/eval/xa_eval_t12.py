@@ -141,7 +141,8 @@ def xae_t12_len_sym_p(x) -> bool:
 
 # Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 def xae_t12_chk_lenvar_scope(x, tpset, texpr):
-    if (al_truthy(xae_t12_len_sym_p(x)) and (not (string_downcase(str(x)) in tpset))):
+    if (al_truthy(xae_t12_len_sym_p(x)) and
+        (not al_truthy(xae_lr_tp_p(tpset, string_downcase(str(x)))))):
         return xae_raise(("Type error: undeclared length variable " + string_downcase(str(x)) + " in " + xae_format_sexp(texpr)))
     else:
         return True

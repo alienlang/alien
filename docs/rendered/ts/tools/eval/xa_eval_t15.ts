@@ -427,7 +427,7 @@ export function xaeT15ValidateRecord(texpr: unknown, smap: unknown, tpset: unkno
     const rec = xaeT15ParseRecord(texpr);
     const fields = al_at(rec, 1n);
     const rvar = al_at(rec, 2n);
-    if (((!(rvar === null)) && (!tpset.has(rvar)))) {
+    if (((!(rvar === null)) && (!(al_truthy(xaeLrTpP(tpset, rvar)))))) {
       return xaeRaise(("Type error: row variable " + rvar + " is not declared in the header"));
     } else {
       return xaeT15ValidateRecFields(fields, smap, tpset, effset, depth);

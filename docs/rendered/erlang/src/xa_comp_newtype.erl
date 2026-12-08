@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_imported_names/2, xa_nt_drop_names/3, xa_nt_helper_seed/3, xa_nt_helper_put/3, xa_nt_helper_names/2, xa_nt_defun_name/1, xa_nt_chk_helper_redefs/7, xa_nt_chk_helper_hits/2, xa_nt_helper_clash/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
+-export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_imported_names/2, xa_nt_drop_names/3, xa_nt_helper_seed/3, xa_nt_helper_put/3, xa_nt_helper_names/2, xa_nt_defun_name/1, xa_nt_chk_helper_redefs/7, xa_nt_chk_helper_hits/2, xa_nt_helper_clash/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/3, xa_nt_fn_plain_tps/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
 
 %% Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 xa_nt_err(Msg) ->
@@ -1209,9 +1209,27 @@ xa_nt_cast_type(Args) ->
         false -> A
     end.
 
-%% Nominal (or base) code a cast evaluates to, normalized through stypes `st`.
-xa_nt_cast_code(Args, St) ->
-    xa_norm_type_in(xa_nt_cast_type(Args), St, true, nil, true).
+%% Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+%% helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+xa_nt_cast_code(Args, St, Fn) ->
+    Tps = xa_nt_fn_plain_tps(Fn, St),
+    xa_norm_type_in(
+        xa_nt_cast_type(Args),
+        St,
+        true,
+        case (Tps =:= nil orelse Tps =:= []) of
+            true -> nil;
+            false -> xa_str_list_to_avl(Tps, nil)
+        end,
+        true
+    ).
+
+%% Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil.
+xa_nt_fn_plain_tps(Fn, St) ->
+    case ((St =:= nil orelse St =:= []) orelse al_null(is_list(Fn))) of
+        true -> nil;
+        false -> xa_nt_plain_tps(xa_sb_get_val((" ?gfntp:" ++ Fn), St), nil)
+    end.
 
 %% Canonical disjointness class of a mono code: `"*"` overlaps every class.
 xa_nt_code_cls_of(C) ->
@@ -1792,9 +1810,20 @@ xa_nt_strip_struct_pfx(S, Acc) ->
         false -> xa_nt_strip_struct_pfx(al_sub(S, (I + 7), al_len(S)), (Acc ++ al_sub(S, 0, I)))
     end.
 
-%% Generic term of a cast's quoted raw type.
+%% Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+%% parameters read as their rigid skolems even where a declared nullary type shares one's name.
 xa_nt_gcast_term(Args, State) ->
-    xa_gtyp_raw_eval(xa_nt_cast_type(Args), nil, al_at(State, 3), nil).
+    St0 = al_at(State, 3),
+    Tps = xa_nt_fn_plain_tps(al_at(State, 0), St0),
+    xa_gtyp_raw_eval(
+        xa_nt_cast_type(Args),
+        case (Tps =:= nil orelse Tps =:= []) of
+            true -> nil;
+            false -> xa_gtyp_skolem_tmap(Tps, nil)
+        end,
+        St0,
+        nil
+    ).
 
 %% True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`.
 xa_nt_ntu_p(T0) ->

@@ -552,7 +552,7 @@ func xaeT15ValidateRecord(texpr any, smap any, tpset any, effset any, intarg any
 		rec := xaeT15ParseRecord(texpr)
 		fields := alAt(rec, 1)
 		rvar := alAt(rec, 2)
-		if ((!(rvar == nil)) && (!(alHas(tpset, rvar)))) {
+		if ((!(rvar == nil)) && (!(alTruthy(xaeLrTpP(tpset, rvar))))) {
 			return xaeRaise(alCat("Type error: row variable ", rvar, " is not declared in the header"))
 		} else {
 			return xaeT15ValidateRecFields(fields, smap, tpset, effset, depth)

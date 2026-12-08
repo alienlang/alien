@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 65 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eval_ho_bi/7, xa_gtyp_eval_ho_bi_core/7, xa_gtyp_ho_het_chk/4, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_flag_cands_idx/7, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_gen_union_all_err_p/1, xa_gtyp_gen_union_has_vals_p/1, xa_gtyp_gen_union_join_vals/3, xa_gtyp_gen_union_fits_p/3, xa_gtyp_gen_union_eval/5, xa_gtyp_gen_union_try/4, xa_gtyp_chk_bot_sinks/5, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_mfld_spec/1, xa_gtyp_eval_mfld/6, xa_gtyp_eval_uniq/5, xa_gtyp_try_atom_val/2]).
+-export([xa_gtyp_eval_ho_bi/7, xa_gtyp_eval_ho_bi_core/7, xa_gtyp_ho_het_chk/4, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_tmap/4, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_flag_cands_idx/7, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_gen_union_all_err_p/1, xa_gtyp_gen_union_has_vals_p/1, xa_gtyp_gen_union_join_vals/3, xa_gtyp_gen_union_fits_p/3, xa_gtyp_gen_union_eval/5, xa_gtyp_gen_union_try/4, xa_gtyp_chk_bot_sinks/5, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_mfld_spec/1, xa_gtyp_eval_mfld/6, xa_gtyp_eval_uniq/5, xa_gtyp_try_atom_val/2]).
 
 %% Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
 %% its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
@@ -573,10 +573,19 @@ xa_gtyp_tmap_names(Tmap) ->
         false -> maps:keys(Tmap)
     end.
 
-%% The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-%% own explicit `(def (name tp ...) ...)` parameters.
-xa_gtyp_fn_tparam_set(Fn, St0) ->
-    xa_str_list_to_avl(xa_sb_get_val((" ?gfntp:" ++ Fn), St0), xa_sb_get_val(" ?all_tparams", St0)).
+%% Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+%% explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+%% shadows (or that it uses as a length or row variable).
+xa_gtyp_fn_tparam_tmap(Fn, Rawps, Rawret, St0) ->
+    Sig = [Rawps, Rawret],
+    Fr = xa_gtyp_fresh_tmap_loop(
+        Sig,
+        xa_str_list_to_avl(xa_sb_get_val((" ?gfntp:" ++ Fn), St0), nil),
+        nil,
+        0,
+        nil
+    ),
+    al_car(xa_gtyp_fresh_tmap_loop(Sig, xa_sb_get_val(" ?all_tparams", St0), al_car(Fr), al_cdr(Fr), St0)).
 
 %% Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 %% probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -788,8 +797,20 @@ xa_gtyp_flag_cands_idx(Names, Funs, St0, Gidx, Grtbl, Decl, Acc) ->
                 al_null(al_nth(3, maps:get(Fn, Funs, nil)))) of
                 true -> xa_gtyp_flag_cands_idx(al_cdr(Names), Funs, St0, Gidx, Grtbl, Decl, Acc);
                 false ->
-                    Alltp = xa_gtyp_fn_tparam_set(Fn, St0),
-                    Qs = xa_gtyp_tmap_names(al_car(xa_gtyp_fresh_tmap_loop([Raw], Alltp, nil, 0))),
+                    Qs = xa_gtyp_tmap_names(
+                        xa_gtyp_fn_tparam_tmap(
+                            Fn,
+                            case al_truthy(Decl) of
+                                true -> nil;
+                                false -> Raw
+                            end,
+                            case al_truthy(Decl) of
+                                true -> Raw;
+                                false -> nil
+                            end,
+                            St0
+                        )
+                    ),
                     C = case (Qs =:= nil orelse Qs =:= []) of
                         true -> nil;
                         false ->
@@ -975,7 +996,7 @@ xa_gtyp_gen_union_fits_p(Ms, Spec, Dyn) ->
                     Alltp = al_at(Spec, 6),
                     St0 = al_at(Spec, 11),
                     Fr0 = xa_gtyp_fresh_from_list(Fntps, nil, al_cdr(Dyn)),
-                    Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0)),
+                    Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0), St0),
                     Tmap1 = al_car(Fr),
                     Dyn1 = al_cons(al_car(Dyn), al_cdr(Fr)),
                     Iptypes0 = xa_gtyp_raw_list(Rawps, Tmap1, St0, nil),
@@ -1025,7 +1046,7 @@ xa_gtyp_gen_union_eval(Ms, Spec, State, Dyn, Acc) ->
             Dm = xa_gtyp_deref(al_car(Ms), al_car(Dyn)),
             Av = [Dm],
             Fr0 = xa_gtyp_fresh_from_list(Fntps, nil, al_cdr(Dyn)),
-            Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0)),
+            Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0), St0),
             Tmap1 = al_car(Fr),
             Dyn1 = al_cons(al_car(Dyn), al_cdr(Fr)),
             Iptypes0 = xa_gtyp_raw_list(Rawps, Tmap1, St0, nil),
@@ -1454,7 +1475,7 @@ xa_gtyp_apcv_gen(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Ghit, Grhit, Curf
             Fneff = xa_sb_get_val((" ?gfneff:" ++ Hn), St0),
             Fr0 = xa_gtyp_fresh_from_list(Fntps, nil, al_cdr(Dyn)),
             Alltp = xa_sb_get_val(" ?all_tparams", St0),
-            Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0)),
+            Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0), St0),
             Tmap1 = al_car(Fr),
             Dyn1 = al_cons(al_car(Dyn), al_cdr(Fr)),
             Iptypes0 = xa_gtyp_raw_list(Rawps, Tmap1, St0, nil),

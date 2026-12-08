@@ -755,7 +755,7 @@ def xae_t21_norm_vec_len(kind: str, expr) -> str:
 def xae_t21_chk_names(ns, tpset, texpr):
     if (ns is None):
         return True
-    elif (head(ns) in tpset):
+    elif al_truthy(xae_lr_tp_p(tpset, head(ns))):
         return xae_t21_chk_names(tail(ns), tpset, texpr)
     else:
         return xae_raise(("Type error: undeclared length variable " + head(ns) + " in " + xae_format_sexp(texpr)))

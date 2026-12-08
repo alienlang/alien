@@ -273,7 +273,7 @@ pub fn xa_rec_tparam_p(low: Val, tpctx: Val) -> Val {
             true
         } else {
             if al_truthy(&(nth(3, tpctx))) {
-                xa_all_tparams_has_p(low, nth(0, tpctx), nth(1, tpctx))
+                xa_all_tparams_type_p(low, nth(0, tpctx), nth(1, tpctx))
             } else {
                 None
             }

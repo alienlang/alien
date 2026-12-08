@@ -1108,7 +1108,7 @@ xa_gtyp_fresh_uvs_eval(Tp, Tmap, Uvmap, Kstk, Gid) ->
         (al_car(Tp) =:= "tp") andalso
         (not (Tmap =:= nil orelse Tmap =:= []))) of
         true -> Th = case is_list(al_nth(1, Tp)) of
-            true -> xa_avl_get(al_nth(1, Tp), Tmap);
+            true -> xa_gtyp_lr_get(al_nth(1, Tp), Tmap);
             false -> nil
         end,
         xa_gtyp_fresh_uvs_cont(
@@ -3983,7 +3983,7 @@ xa_gtyp_fn_ref_type(Nm, State, Dyn) ->
         Fneff = xa_sb_get_val((" ?gfneff:" ++ Nm), St0),
         Fr0 = xa_gtyp_fresh_from_list(Fntps, nil, al_cdr(Dyn)),
         Alltp = xa_sb_get_val(" ?all_tparams", St0),
-        Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0)),
+        Fr = xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, al_car(Fr0), al_cdr(Fr0), St0),
         Tmap1 = al_car(Fr),
         Gid1 = al_cdr(Fr),
         Subst1 = xa_vlu_note_tmap_names(

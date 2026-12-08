@@ -2818,7 +2818,7 @@ function xaGtypEvalVecref(hn, args_orig, arg_vals, env, state, dyn) {
     if ((numberp(idx) && (idx >= 1n))) {
       const tm = xaSbGetVal((" ?typmeta:" + al_sub(rk, 7n, al_len(rk))), st0);
       if (((!(tm === null)) && (nth(3n, tm) === null) && (idx <= xaListLen(nth(2n, tm))))) {
-        return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), null, st0, null), dyn1);
+        return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), xaGtypTmOwnTmap(tm), st0, null), dyn1);
       } else {
         return cons(xaGtypNormBase(xaTypStField(rk, idx, st0)), dyn1);
       }

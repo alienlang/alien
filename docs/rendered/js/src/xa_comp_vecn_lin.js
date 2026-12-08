@@ -530,7 +530,7 @@ function xaVlinRoleItems(names, rem) {
 
 /** Converts a canonical surface name to the enclosing unifier's rigid or flexible identity. */
 function xaVlinRawName(nm, rawt, tmap, st0) {
-  const hit = xaAvlGet(nm, tmap);
+  const hit = xaGtypLrGet(nm, tmap);
   if (al_truthy(hit)) {
     return tail(hit);
   } else if (al_truthy(xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0)))) {

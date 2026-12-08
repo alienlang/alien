@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2882,6 +2882,38 @@ pub fn xae_smap_add_all_tparams(smap: XaeSymMap, tps: XaeStrList) -> XaeSymMap {
         let cur = al_map_get_or(smap, sym("__all_tparams"), HashMap::new());
         map_put(smap, sym("__all_tparams"), xae_tparam_set(vtps, cur))
     }
+}
+
+/// The implicit type-parameter scope of a definition without a generic header: every generic struct and ADT parameter
+/// (`__all_tparams`). A name the program also declares as a nullary type (struct, ADT, newtype or alias) keeps its
+/// declared meaning outside its own header in type-name positions, as in the compiler (`xa-all-tparams-type-p`), so it
+/// stays in scope only as a vector length or record row variable, under its `xae-lr-key`.
+pub fn xae_implicit_tpset(smap: XaeSymMap) -> XaeStrSet {
+    let all = al_map_get_or(smap, sym("__all_tparams"), HashMap::new());
+    xae_implicit_tpset_loop(map_keys(all), smap, all)
+}
+
+/// Moves each name of `ks` that `smap` declares as a nullary type from `acc` to its `xae-lr-key`.
+pub fn xae_implicit_tpset_loop(ks: Val, smap: XaeSymMap, acc: XaeStrSet) -> XaeStrSet {
+    if ks.is_none() {
+        acc
+    } else if (smap.get(string_to_symbol(concat("__typ_decl:", head(ks)))) == 0) {
+        xae_implicit_tpset_loop(tail(ks), smap, map_put(map_del(acc, head(ks)), xae_lr_key(head(ks)), true))
+    } else {
+        xae_implicit_tpset_loop(tail(ks), smap, acc)
+    }
+}
+
+/// `tpset` key of an implicit parameter that a declared nullary type shadows in type-name positions
+/// (`xae-implicit-tpset`); no type name can spell it, and only the length and row variable checks read it.
+pub fn xae_lr_key(nm: String) -> String {
+    concat(" lr:", nm)
+}
+
+/// True when `nm` is in scope under `tpset` as a vector length or record row variable: a header or implicit
+/// parameter, including one a declared nullary type shadows in type-name positions.
+pub fn xae_lr_tp_p(tpset: Val, nm: String) -> bool {
+    (tpset.contains_key(nm) || tpset.contains_key(xae_lr_key(nm)))
 }
 
 /// Builds a lookup set map from a list of keys to erase generic type parameters during normalization.

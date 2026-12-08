@@ -1755,7 +1755,7 @@ export function xaGtypBuildMono(ks: unknown, gidx: unknown, tpidx: unknown, efid
     } else if (((rawret === null) && al_truthy(xaGtypAllNilP(rawps)))) {
       return xaGtypBuildMono(tail(ks), gidx, tpidx, efidx, alltp, st0, mapPut(acc, fn, [xaListLen(rawps), rawps, null, null, null, true]));
     } else if (((!(alltp === null)) &&
-      (!(head(xaGtypFreshTmapLoop([rawps, rawret], alltp, null, 0n)) === null)))) {
+      (!(head(xaGtypFreshTmapLoop([rawps, rawret], alltp, null, 0n, st0)) === null)))) {
       return xaGtypBuildMono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc);
     } else {
       const iptypes = xaGtypRawList(rawps, null, st0, null);

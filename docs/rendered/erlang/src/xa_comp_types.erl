@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 165 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 183 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/6, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval_mty_marker/4, xa_typ_mfld_call/2, xa_typ_mfld_hint/3, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin_k/3, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or_k/2, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_var_mem_p/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_mk_h/3, xa_gtyp_het_obl/1, xa_gtyp_het_obl_collect/3, xa_gtyp_het_obl_union/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_own_obl/2, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1]).
+-export([xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/6, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval_mty_marker/4, xa_typ_mfld_call/2, xa_typ_mfld_hint/3, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin_k/3, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or_k/2, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_var_mem_p/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_tm_own_tmap/1, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/5, xa_gtyp_fresh_tmap_walk/7, xa_gtyp_lr_key/1, xa_gtyp_lr_plain/1, xa_gtyp_lr_get/2, xa_gtyp_lr_plain_list/2, xa_gtyp_lr_roots/1, xa_gtyp_fresh_lr_loop/5, xa_gtyp_lr_push/3, xa_gtyp_gen_app_tm/2, xa_gtyp_lr_push_targs/5, xa_gtyp_tparam_role/3, xa_gtyp_tm_role_items/1, xa_gtyp_trole_key/2, xa_gtyp_trole_loop/6, xa_gtyp_trole_targs/10, xa_gtyp_lr_slot_p/2, xa_gtyp_lr_term/2, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_mk_h/3, xa_gtyp_het_obl/1, xa_gtyp_het_obl_collect/3, xa_gtyp_het_obl_union/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_own_obl/2, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1]).
 
 %% Builds a list of `n` `0` (`any`) gradual-type tags.
 xa_typ_mk_zeros(N, Acc) ->
@@ -995,7 +995,7 @@ xa_typ_eval_call(Hn0, Args, Env, Kstk, State) ->
             false -> case (Hn0 =:= "__xa_future") of
                 true -> xa_typ_cont("future", Kstk, State);
                 false -> case al_truthy(xa_nt_cast_head_p(Hn0)) of
-                    true -> xa_typ_cont(xa_nt_cast_code(Args, al_nth(2, State)), Kstk, State);
+                    true -> xa_typ_cont(xa_nt_cast_code(Args, al_nth(2, State), al_car(State)), Kstk, State);
                     false -> case (not al_null(xa_sb_has_p(Hn0, Env))) of
                         true -> xa_typ_cont(0, Kstk, State);
                         false -> case al_truthy(xa_sb_has_p(Hn0, al_nth(5, State))) of
@@ -3407,7 +3407,9 @@ xa_gtyp_sym_type(Low, St0) ->
     end.
 
 %% Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
-%% `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
+%% `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
+%% to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name; in
+%% a type argument slot its generic type uses as a vector length or row, a shadowed implicit parameter stays itself.
 xa_gtyp_raw_eval(Rawt, Tmap, St0, Kstk) ->
     case ((Rawt =:= nil orelse Rawt =:= []) orelse (Rawt =:= 0)) of
         true -> xa_gtyp_raw_cont(nil, Tmap, St0, Kstk);
@@ -3449,9 +3451,15 @@ xa_gtyp_raw_eval(Rawt, Tmap, St0, Kstk) ->
                                                     true -> xa_gtyp_raw_cont(al_cdr(Thit), Tmap, St0, Kstk);
                                                     false ->
                                                         Alltp = xa_sb_get_val(" ?all_tparams", St0),
-                                                        case al_truthy(xa_sb_has_p(Low, Alltp)) of
-                                                            true -> xa_gtyp_raw_cont(["tp", Low], Tmap, St0, Kstk);
-                                                            false -> xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(Low, St0)), Tmap, St0, Kstk)
+                                                        case al_null(xa_sb_has_p(Low, Alltp)) of
+                                                            true -> xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(Low, St0)), Tmap, St0, Kstk);
+                                                            false -> case al_null(xa_tparam_shadowed_p(Low, St0, true)) of
+                                                                true -> xa_gtyp_raw_cont(["tp", Low], Tmap, St0, Kstk);
+                                                                false -> case al_truthy(xa_gtyp_lr_slot_p(Kstk, St0)) of
+                                                                    true -> xa_gtyp_raw_cont(xa_gtyp_lr_term(Low, Tmap), Tmap, St0, Kstk);
+                                                                    false -> xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(Low, St0)), Tmap, St0, Kstk)
+                                                                end
+                                                            end
                                                         end
                                                 end;
                                                 false -> case ((is_list(Rawt) andalso Rawt =/= []) andalso is_atom(al_car(Rawt))) of
@@ -3616,6 +3624,19 @@ xa_gtyp_skolem_tmap(Tps, Acc) ->
         false -> xa_gtyp_skolem_tmap(al_cdr(Tps), xa_avl_put(al_car(Tps), ["tp", al_car(Tps)], Acc))
     end.
 
+%% Rigid map of the plain (non-effect) parameters of type metadata `tm` (` ?typmeta:<n>`) for reading the raw field
+%% types of an instance whose arguments are unknown: each stays the declaration's own parameter even where a declared
+%% nullary type shares its name. Nil for a non-generic declaration.
+xa_gtyp_tm_own_tmap(Tm) ->
+    Tps = case ((Tm =:= nil orelse Tm =:= []) orelse al_null(al_pairp(al_nth(1, Tm)))) of
+        true -> nil;
+        false -> xa_nt_plain_tps(al_nth(1, Tm), nil)
+    end,
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> nil;
+        false -> xa_gtyp_skolem_tmap(Tps, nil)
+    end.
+
 %% Instantiates a list of raw surface type expressions under a type-parameter substitution map `tmap`.
 xa_gtyp_raw_list(Xs, Tmap, St0, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -3631,23 +3652,330 @@ xa_gtyp_bind_tmap(Tps, Targs, Tmap) ->
     end.
 
 %% Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
-xa_gtyp_fresh_tmap_loop(Stk, Alltp, Tmap, Gid) ->
+%% With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
+%% that type in a type-name position (`xa-tparam-shadowed-p`), but a vector length or record row variable spelled
+%% with it is still the implicit parameter and gets its variable under `xa-gtyp-lr-key`; `stk` is then the signature
+%% `(rawps rawret)`. A nil `st0` marks `alltp` as the signature's own header scope.
+xa_gtyp_fresh_tmap_loop(Stk, Alltp, Tmap, Gid, St0) ->
+    xa_gtyp_fresh_tmap_walk(Stk, Alltp, Tmap, Gid, St0, Stk, nil).
+
+%% Worker of `xa-gtyp-fresh-tmap-loop`: `shd` collects the shadowed names met in `sig`, which then binds those it uses
+%% as lengths or rows (`xa-gtyp-fresh-lr-loop`).
+xa_gtyp_fresh_tmap_walk(Stk, Alltp, Tmap, Gid, St0, Sig, Shd) ->
     case ((Alltp =:= nil orelse Alltp =:= []) orelse (Stk =:= nil orelse Stk =:= [])) of
-        true -> al_cons(Tmap, Gid);
+        true ->
+            case (Shd =:= nil orelse Shd =:= []) of
+                true -> al_cons(Tmap, Gid);
+                false -> xa_gtyp_fresh_lr_loop(xa_gtyp_lr_roots(Sig), Shd, Tmap, Gid, St0)
+            end;
         false ->
             X = al_car(Stk),
             Rem = al_cdr(Stk),
             case is_atom(X) of
                 true -> Low = string:lowercase(al_str(X)),
-                case ((not al_null(xa_sb_has_p(Low, Alltp))) andalso al_null(xa_sb_has_p(Low, Tmap))) of
-                    true -> xa_gtyp_fresh_tmap_loop(Rem, Alltp, xa_avl_put(Low, ["uv", Gid], Tmap), (Gid + 1));
-                    false -> xa_gtyp_fresh_tmap_loop(Rem, Alltp, Tmap, Gid)
+                case (al_null(xa_sb_has_p(Low, Alltp)) orelse (not al_null(xa_sb_has_p(Low, Tmap)))) of
+                    true -> xa_gtyp_fresh_tmap_walk(Rem, Alltp, Tmap, Gid, St0, Sig, Shd);
+                    false -> case ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_tparam_shadowed_p(Low, St0, true))) of
+                        true -> xa_gtyp_fresh_tmap_walk(Rem, Alltp, xa_avl_put(Low, ["uv", Gid], Tmap), (Gid + 1), St0, Sig, Shd);
+                        false -> xa_gtyp_fresh_tmap_walk(Rem, Alltp, Tmap, Gid, St0, Sig, xa_avl_put(Low, true, Shd))
+                    end
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> xa_gtyp_fresh_tmap_loop([al_car(X) | al_cons(al_cdr(X), Rem)], Alltp, Tmap, Gid);
-                    false -> xa_gtyp_fresh_tmap_loop(Rem, Alltp, Tmap, Gid)
+                    true -> xa_gtyp_fresh_tmap_walk([al_car(X) | al_cons(al_cdr(X), Rem)], Alltp, Tmap, Gid, St0, Sig, Shd);
+                    false -> xa_gtyp_fresh_tmap_walk(Rem, Alltp, Tmap, Gid, St0, Sig, Shd)
                 end
             end
+    end.
+
+%% `tmap` key of an implicit parameter used as a vector length or record row variable while a declared nullary type
+%% of the same name shadows it in type-name positions, so the two meanings of one spelling never share an entry.
+xa_gtyp_lr_key(Nm) ->
+    (" ?lr:" ++ Nm).
+
+%% Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
+xa_gtyp_lr_plain(K) ->
+    case (is_list(K) andalso (al_len(K) > 5) andalso al_truthy(string_eq_at(K, 0, " ?lr:"))) of
+        true -> al_sub(K, 5, al_len(K));
+        false -> K
+    end.
+
+%% Binding `(t . term)` of length or row variable `nm` in `tmap`: its own entry (a header parameter, or an implicit
+%% one no declared type shadows), else its `xa-gtyp-lr-key` entry, else nil.
+xa_gtyp_lr_get(Nm, Tmap) ->
+    Hit = xa_avl_get(Nm, Tmap),
+    case ((not (Hit =:= nil orelse Hit =:= [])) orelse
+        (Tmap =:= nil orelse Tmap =:= []) orelse
+        al_null(is_list(Nm))) of
+        true -> Hit;
+        false -> xa_avl_get(xa_gtyp_lr_key(Nm), Tmap)
+    end.
+
+%% `xa-gtyp-lr-plain` of every key in `ks`, in order.
+xa_gtyp_lr_plain_list(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_gtyp_lr_plain_list(al_cdr(Ks), al_cons(xa_gtyp_lr_plain(al_car(Ks)), Acc))
+    end.
+
+%% Role-scan worklist (`xa-vecn-roles-push`) of a signature `(rawps rawret)`: each parameter type, then the result.
+xa_gtyp_lr_roots(Sig) ->
+    xa_vecn_roles_push_args(
+        al_car(Sig),
+        case al_pairp(al_cdr(Sig)) of
+            true -> [[al_nth(1, Sig)]];
+            false -> nil
+        end
+    ).
+
+%% Gives each name of `shd` that the role-scan worklist `stk` meets as a vector length or a record row variable a
+%% fresh variable under its `xa-gtyp-lr-key`. Returns `(tmap . gid)`.
+xa_gtyp_fresh_lr_loop(Stk, Shd, Tmap, Gid, St0) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> al_cons(Tmap, Gid);
+        false ->
+            It = al_car(Stk),
+            Typ = al_car(It),
+            Rem = al_cdr(Stk),
+            case ((not al_null(al_cdr(It))) andalso is_atom(Typ) andalso (not (Typ =:= nil orelse Typ =:= []))) of
+                true -> Low = string:lowercase(al_str(Typ)),
+                K = xa_gtyp_lr_key(Low),
+                case ((not al_null(xa_sb_has_p(Low, Shd))) andalso al_null(xa_sb_has_p(K, Tmap))) of
+                    true -> xa_gtyp_fresh_lr_loop(Rem, Shd, xa_avl_put(K, ["uv", Gid], Tmap), (Gid + 1), St0);
+                    false -> xa_gtyp_fresh_lr_loop(Rem, Shd, Tmap, Gid, St0)
+                end;
+                false -> case ((is_list(Typ) andalso Typ =/= []) andalso al_truthy(xa_proper_list_p(Typ))) of
+                    true -> xa_gtyp_fresh_lr_loop(xa_gtyp_lr_push(Typ, Rem, St0), Shd, Tmap, Gid, St0);
+                    false -> xa_gtyp_fresh_lr_loop(Rem, Shd, Tmap, Gid, St0)
+                end
+            end
+    end.
+
+%% `xa-vecn-roles-push` of `typ`, except that each argument of a generic declared type application is pushed in the
+%% role its parameter has inside that declaration (`xa-gtyp-tparam-role`).
+xa_gtyp_lr_push(Typ, Rem, St0) ->
+    case al_null(xa_gtyp_gen_app_tm(Typ, St0)) of
+        true -> xa_vecn_roles_push(Typ, Rem);
+        false -> xa_gtyp_lr_push_targs(string:lowercase(al_str(al_car(Typ))), al_cdr(Typ), 0, St0, Rem)
+    end.
+
+%% Type metadata (` ?typmeta:<name>`) of `typ` when it applies a declared generic struct, ADT or newtype, else nil
+%% (a length-indexed vector, a record, a builtin container, or a non-generic head).
+xa_gtyp_gen_app_tm(Typ, St0) ->
+    H = al_car(Typ),
+    Hs = case (is_atom(H) andalso (not (H =:= nil orelse H =:= []))) of
+        true -> string:lowercase(al_str(H));
+        false -> nil
+    end,
+    Tm = case (Hs =:= nil orelse Hs =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val((" ?typmeta:" ++ Hs), St0)
+    end,
+    case ((Tm =:= nil orelse Tm =:= []) orelse
+        (not (al_nth(0, Tm) > 0)) orelse
+        (not al_null(xa_vecn_parse(Typ))) orelse
+        al_truthy(xa_rec_type_p(Typ))) of
+        true -> nil;
+        false -> Tm
+    end.
+
+%% Pushes the type arguments `args` of generic type `hs`, from parameter index `idx` on, each in its parameter's role.
+xa_gtyp_lr_push_targs(Hs, Args, Idx, St0, Rem) ->
+    case al_null((is_list(Args) andalso Args =/= [])) of
+        true -> Rem;
+        false ->
+            xa_gtyp_lr_push_targs(
+                Hs,
+                al_cdr(Args),
+                (Idx + 1),
+                St0,
+                al_cons(al_cons(al_car(Args), xa_gtyp_tparam_role(Hs, Idx, St0)), Rem)
+            )
+    end.
+
+%% Role of the `idx`-th parameter of declared generic type `hs` inside its own definition: t when it only names vector
+%% lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter). Passing it
+%% as an argument of a declared generic type counts as that type's own parameter's uses, followed transitively
+%% (`xa-gtyp-trole-loop`), so nested and self- or mutually recursive length- or row-indexed types keep the role.
+xa_gtyp_tparam_role(Hs, Idx, St0) ->
+    Tm = xa_sb_get_val((" ?typmeta:" ++ Hs), St0),
+    P = case ((Tm =:= nil orelse Tm =:= []) orelse (not (al_nth(0, Tm) > 0))) of
+        true -> nil;
+        false -> xa_nth_safe(Idx, al_nth(1, Tm))
+    end,
+    case al_null(is_list(P)) of
+        true -> nil;
+        false ->
+            xa_gtyp_trole_loop(
+                [al_cons(P, xa_gtyp_tm_role_items(Tm))],
+                xa_avl_put(xa_gtyp_trole_key(Hs, Idx), true, nil),
+                St0,
+                nil,
+                nil,
+                nil
+            )
+    end.
+
+%% Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT.
+xa_gtyp_tm_role_items(Tm) ->
+    xa_vecn_roles_push_args(
+        case al_truthy(al_nth(3, Tm)) of
+            true -> xa_data_vars_raw_types(al_nth(2, Tm), nil);
+            false -> al_nth(2, Tm)
+        end,
+        nil
+    ).
+
+%% Visited-set key of the `idx`-th parameter of declared generic type `hs` in `xa-gtyp-trole-loop`.
+xa_gtyp_trole_key(Hs, Idx) ->
+    (Hs ++ (" " ++ al_str(Idx))).
+
+%% Explicit-stack worker of `xa-gtyp-tparam-role`. Each frame `(p . items)` scans role-scan items `(typ . role)` of one
+%% declaration for uses of its parameter `p`, accumulating length (`ln`), row (`rw`) and value (`vl`) uses; `vis` holds
+%% the `(type, index)` parameters already opened, so a recursive type ends. A value use settles the role at nil.
+xa_gtyp_trole_loop(Frs, Vis, St0, Ln, Rw, Vl) ->
+    case ((Frs =:= nil orelse Frs =:= []) orelse al_truthy(Vl)) of
+        true -> case al_truthy(Vl) of
+            true -> nil;
+            false -> case al_truthy(Ln) of
+                true -> true;
+                false -> case al_truthy(Rw) of
+                    true -> row;
+                    false -> nil
+                end
+            end
+        end;
+        false -> case al_null(al_cdr(al_car(Frs))) of
+            true -> xa_gtyp_trole_loop(al_cdr(Frs), Vis, St0, Ln, Rw, Vl);
+            false -> P = al_car(al_car(Frs)),
+            It = al_car(al_cdr(al_car(Frs))),
+            Typ = al_car(It),
+            Role = al_cdr(It),
+            Frs1 = al_cons(al_cons(P, al_cdr(al_cdr(al_car(Frs)))), al_cdr(Frs)),
+            case ((Role =:= row) andalso is_atom(Typ)) of
+                true -> xa_gtyp_trole_loop(
+                    Frs1,
+                    Vis,
+                    St0,
+                    Ln,
+                    case Rw of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            (string:lowercase(al_str(Typ)) =:= P)
+                    end,
+                    Vl
+                );
+                false -> case (al_truthy(Role) andalso is_atom(Typ)) of
+                    true -> xa_gtyp_trole_loop(
+                        Frs1,
+                        Vis,
+                        St0,
+                        case Ln of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                (xa_vecn_len_sym_name(Typ) =:= P)
+                        end,
+                        Rw,
+                        Vl
+                    );
+                    false -> case is_atom(Typ) of
+                        true -> xa_gtyp_trole_loop(Frs1, Vis, St0, Ln, Rw, (string:lowercase(al_str(Typ)) =:= P));
+                        false -> case ((is_list(Typ) andalso Typ =/= []) andalso al_truthy(xa_proper_list_p(Typ))) of
+                            true -> Tm = xa_gtyp_gen_app_tm(Typ, St0),
+                            case (Tm =:= nil orelse Tm =:= []) of
+                                true ->
+                                    xa_gtyp_trole_loop(
+                                        al_cons(al_cons(P, xa_vecn_roles_push(Typ, al_cdr(al_car(Frs1)))), al_cdr(Frs1)),
+                                        Vis,
+                                        St0,
+                                        Ln,
+                                        Rw,
+                                        Vl
+                                    );
+                                false ->
+                                    xa_gtyp_trole_targs(
+                                        string:lowercase(al_str(al_car(Typ))),
+                                        Tm,
+                                        al_cdr(Typ),
+                                        0,
+                                        Frs1,
+                                        Vis,
+                                        St0,
+                                        Ln,
+                                        Rw,
+                                        Vl
+                                    )
+                            end;
+                            false -> xa_gtyp_trole_loop(Frs1, Vis, St0, Ln, Rw, Vl)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Scans the arguments `args` of a declared generic application `hs` (metadata `tm`) from parameter index `idx` on, for
+%% the parameter `p` of the top frame of `frs`. An argument spelling exactly `p` opens a frame below the top one for
+%% `hs`'s own parameter at that index, once per `vis` entry; every other argument is pushed in value position.
+xa_gtyp_trole_targs(Hs, Tm, Args, Idx, Frs, Vis, St0, Ln, Rw, Vl) ->
+    case al_null((is_list(Args) andalso Args =/= [])) of
+        true -> xa_gtyp_trole_loop(Frs, Vis, St0, Ln, Rw, Vl);
+        false ->
+            A = al_car(Args),
+            Top = al_car(Frs),
+            Q = xa_nth_safe(Idx, al_nth(1, Tm)),
+            K = xa_gtyp_trole_key(Hs, Idx),
+            case ((A =:= nil orelse A =:= []) orelse
+                al_null(is_atom(A)) orelse
+                al_null(is_list(Q)) orelse
+                al_null((string:lowercase(al_str(A)) =:= al_car(Top)))) of
+                true -> xa_gtyp_trole_targs(
+                    Hs,
+                    Tm,
+                    al_cdr(Args),
+                    (Idx + 1),
+                    al_cons([al_car(Top) | al_cons([A], al_cdr(Top))], al_cdr(Frs)),
+                    Vis,
+                    St0,
+                    Ln,
+                    Rw,
+                    Vl
+                );
+                false -> case (not al_null(xa_sb_has_p(K, Vis))) of
+                    true -> xa_gtyp_trole_targs(Hs, Tm, al_cdr(Args), (Idx + 1), Frs, Vis, St0, Ln, Rw, Vl);
+                    false -> xa_gtyp_trole_targs(
+                        Hs,
+                        Tm,
+                        al_cdr(Args),
+                        (Idx + 1),
+                        [Top | al_cons(al_cons(Q, xa_gtyp_tm_role_items(Tm)), al_cdr(Frs))],
+                        xa_avl_put(K, true, Vis),
+                        St0,
+                        Ln,
+                        Rw,
+                        Vl
+                    )
+                end
+            end
+    end.
+
+%% True when the innermost frame of `xa-gtyp-raw-eval`'s stack `kstk` is a type argument slot that its declared
+%% generic type uses as a vector length or record row variable (`xa-gtyp-tparam-role`).
+xa_gtyp_lr_slot_p(Kstk, St0) ->
+    Fr = case (is_list(Kstk) andalso Kstk =/= []) of
+        true -> al_car(Kstk);
+        false -> nil
+    end,
+    ((is_list(Fr) andalso Fr =/= []) andalso
+        (al_car(Fr) =:= 0) andalso
+        is_list(al_nth(1, Fr)) andalso
+        (not al_null(xa_gtyp_tparam_role(al_nth(1, Fr), xa_list_len(al_nth(2, Fr)), St0)))).
+
+%% Term of implicit length or row variable `low` in `tmap` (`xa-gtyp-lr-get`), else its rigid `("tp" low)`.
+xa_gtyp_lr_term(Low, Tmap) ->
+    H = xa_gtyp_lr_get(Low, Tmap),
+    case (H =:= nil orelse H =:= []) of
+        true -> ["tp", Low];
+        false -> al_cdr(H)
     end.
 
 %% Marks type parameters absent from a variant's fields as bottom, so joins can use the other variant's payload type.
@@ -3669,7 +3997,7 @@ xa_gtyp_variant_bottom(Params, Used, Tmap) ->
 xa_gtyp_variant_tmap(Params, Fields, Tmap) ->
     xa_gtyp_variant_bottom(
         Params,
-        al_car(xa_gtyp_fresh_tmap_loop([Fields], xa_str_list_to_avl(Params, nil), nil, 0)),
+        al_car(xa_gtyp_fresh_tmap_loop([Fields], xa_str_list_to_avl(Params, nil), nil, 0, nil)),
         Tmap
     ).
 

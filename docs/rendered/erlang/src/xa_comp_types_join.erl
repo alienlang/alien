@@ -3091,7 +3091,7 @@ end, al_cdr(Jr))
                                                             case ((not (Tm =:= nil orelse Tm =:= [])) andalso
                                                                 al_null(al_nth(3, Tm)) andalso
                                                                 (Idx =< xa_list_len(al_nth(2, Tm)))) of
-                                                                true -> al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_nth(2, Tm)), nil, St0, nil), Dyn1_8);
+                                                                true -> al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_nth(2, Tm)), xa_gtyp_tm_own_tmap(Tm), St0, nil), Dyn1_8);
                                                                 false -> al_cons(xa_gtyp_norm_base(xa_typ_st_field(Rk, Idx, St0)), Dyn1_8)
                                                             end;
                                                         false ->
