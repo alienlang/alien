@@ -215,12 +215,14 @@
       (chk (err-has? excl "unsupported subtree") "h2: excluded directoryName NameConstraints fails closed")
       (chk (match plain ((r/Ok v) v) ((r/Err _) nil)) "h2: supported DNS NameConstraints still verify"))))
 
-;; M3: rfc822 constraints bind to the domain after the LAST '@' ("a@b"@evil.com is in evil.com).
+;; M3: rfc822 constraints bind to the domain after the LAST '@', and quoted/escaped local parts fail closed.
 (def- test-m3-email-last-at ((fails (list str))) -> (list str)
   (let ((quoted (nc-retag-chain nil "evil.com" 129 nil (list "\"a@b\"@evil.com") "user"))
+        (multi-at (nc-retag-chain nil "evil.com" 129 nil (list "a@b@evil.com") "user"))
         (good (nc-retag-chain nil "evil.com" 129 nil (list "ops@good.example") "user")))
     (->> fails
-      (chk (err-has? quoted "excluded") "m3: quoted local part \"a@b\"@evil.com excluded by evil.com")
+      (chk (err-has? quoted "quoted or escaped") "m3: quoted local part \"a@b\"@evil.com fails closed")
+      (chk (err-has? multi-at "excluded") "m3: multi-@ local part a@b@evil.com excluded by evil.com")
       (chk (match good ((r/Ok v) v) ((r/Err _) nil)) "m3: unrelated mailbox still accepted"))))
 
 ;; M4: a single-label CN usable by the hostname CN fallback is subject to DNS NameConstraints.
