@@ -259,10 +259,10 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [six-language concurrency results](../bench/acr/conc_bench/results.json) on `e215cd38d` (192 logical CPUs, `W=4`, five rounds) record checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for the language-by-language results.
+The [six-language concurrency results](../bench/acr/conc_bench/results.json) on `6c67009c2` (192 logical CPUs, `W=4`, five rounds) record checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for the language-by-language results.
 
-- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**70.51 ns/hop**), ring (**121.24 ns/hop**; peak RSS **12,288 KiB**, higher than Go and C), 50,000-actor fan-out (**88.62 ms**, **0.89 KiB/actor**), and churn (**0.45 µs/actor**).
-- **HTTP/1.1 throughput:** Alien leads repeated-request `http_ka` at **642,810.4 req/s** (ahead of C `epoll` **562,972.2 req/s**) and leads unique-request-ID `http_ka_varied` at **592,411.9 req/s** (ahead of C `epoll` **526,362.4 req/s**, Rust **455,596.7**, Erlang **214,024.8**, Go **204,153.2**, and Node.js **127,712.7 req/s**).
+- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**70.70 ns/hop**), ring (**117.67 ns/hop**; peak RSS **12,288 KiB**, higher than Go and C), 50,000-actor fan-out (**91.70 ms**, **0.92 KiB/actor**), and churn (**0.46 µs/actor**).
+- **HTTP/1.1 throughput:** On repeated-request `http_ka`, Alien records **667,584.4 req/s** (near-tie edging C `epoll` **665,126.0 req/s**, `1.004x`, and ahead of Rust **542,062.4**, Erlang **233,790.2**, Go **206,971.3**, and Node.js **139,238.2 req/s**). On unique-request-ID `http_ka_varied`, Alien records **597,943.4 req/s** (ahead of Rust **594,119.0**, Erlang **221,333.4**, Go **202,712.0**, and Node.js **128,834.0 req/s**; **0.95x** C `epoll` **629,409.0 req/s**).
 
 ### Protocol and actor scale benchmark
 

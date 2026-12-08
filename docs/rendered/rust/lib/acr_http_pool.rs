@@ -2682,7 +2682,7 @@ pub mod acr_http_pool {
                 write_fail(src, dl)
             }
         } else if false {
-            let c2 = (if (ms_left(dl) <= 0) { None } else { tls::acr_tls_write(c, wire) });
+            let c2 = tls::acr_tls_write_deadline(c, wire, dl);
             if c2.is_none() {
                 write_fail(src, dl)
             } else {
@@ -2903,8 +2903,8 @@ pub mod acr_http_pool {
     }
 
     /// http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-    /// "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-    /// writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+    /// "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+    /// TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
     /// With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
     // !caps: (!io !fs-ro !actors !try)
     pub fn http_pool_request_pinned_ex(pool: HttpPool, scheme: String, d: HttpPoolDial, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, o: HttpPoolReqOpts) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
