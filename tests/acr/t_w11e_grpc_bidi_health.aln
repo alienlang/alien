@@ -471,8 +471,8 @@
                                        (b0 (mock-read-min cfd "" 24 dl))
                                        (b1 (if (fx>= (len b0) 24) (sub b0 24 (len b0)) ""))
                                        (r0 (if open-stream (mock-await-frame cfd b1 1 -1 dl) (cons 0 b1)))
-                                       (_ (net/acr-tcp-write-opt cfd attack-wire 2000))
-                                       (r1 (mock-await-frame cfd (cdr r0) want-ft want-err (fx+ (net/acr-monotonic-ns) 1000000000))))
+                                       (_ (raw-write-all cfd attack-wire 0))
+                                       (r1 (mock-await-frame cfd (cdr r0) want-ft want-err (fx+ (net/acr-monotonic-ns) 2000000000))))
                                   (net/acr-tcp-close cfd)
                                   (send me (fx= (car r1) want-err))))))
                      nil))
@@ -563,6 +563,72 @@
     (check "h2-cli: server SETTINGS_ENABLE_PUSH=1 triggers GOAWAY(PROTOCOL_ERROR)" (and (car r6) (fx= (cdr r6) 14)))
     (check "h2-cli: zero WINDOW_UPDATE on idle stream triggers GOAWAY(PROTOCOL_ERROR)" (and (car r7) (fx= (cdr r7) 14)))
     (check "h2-cli: finished stream skipped during SETTINGS initial window increase" r8)
+    t))
+
+;; Concatenate n copies of s in O(n * len(s)) time.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Verify 8 interim 103 responses followed by a 200 OK gRPC trailers-only response succeed cleanly.
+(def- test-client-interim-8-ok () -> bool (!io !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) nil
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (h103 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons ":status" "103")) nil)))
+             (f103 (h2/acr-h2-encode-frame 1 4 1 h103))
+             (h200 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                          (list (cons ":status" "200") (cons "content-type" "application/grpc") (cons "grpc-status" "0")) nil)))
+             (f200 (h2/acr-h2-encode-frame 1 5 1 h200))
+             (wire (cat (h2/acr-h2-frame-settings nil) (repeat-str f103 8 nil) f200))
+             (_srv (spawn (lambda ()
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+                              (net/acr-tcp-close lfd)
+                              (if (null cfd) nil
+                                (let* ((dl (fx+ (net/acr-monotonic-ns) 2500000000))
+                                       (b0 (mock-read-min cfd "" 24 dl))
+                                       (b1 (if (fx>= (len b0) 24) (sub b0 24 (len b0)) ""))
+                                       (_r0 (mock-await-frame cfd b1 1 -1 dl))
+                                       (_ (raw-write-all cfd wire 0)))
+                                  (sleep-ms 100)
+                                  (net/acr-tcp-close cfd)))))
+                     nil))
+             (sc (grpc/grpc-stream-connect "127.0.0.1" port)))
+        (if (null sc) nil
+          (let* ((cs (grpc/grpc-open-bidi sc "t.Interim" "Ok8" (map) 2000))
+                 (st (if (null cs) -1 (grpc/grpcstreamresponse-status (grpc/grpc-client-finish cs))))
+                 (_ (grpc/grpc-stream-close sc)))
+            (fx= st 0)))))))
+
+;; C3-M1 regression: verify streaming gRPC client rejects 101, caps 1xx interims at 8, rejects PUSH_PROMISE,
+;; enforces initial server SETTINGS, and bounds PING/SETTINGS control-frame ACK floods.
+(def- test-client-h2-c3m1-hardening () -> bool (!io !actors !try)
+  (let* ((ok-settings (h2/acr-h2-frame-settings nil))
+         (h101 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons ":status" "101")) nil)))
+         (h103 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons ":status" "103")) nil)))
+         (f101 (h2/acr-h2-encode-frame 1 4 1 h101))
+         (f103 (h2/acr-h2-encode-frame 1 4 1 h103))
+         (r101 (run-mock-h2-attack (cat ok-settings f101) t 3 1))
+         (r8ok (test-client-interim-8-ok))
+         (r9 (run-mock-h2-attack (cat ok-settings (repeat-str f103 9 nil)) t 3 11))
+         ;; PUSH_PROMISE (ftype=5) payload: promised stream ID 2 (4 bytes) + dummy HPACK block.
+         (pp-payload (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2) h103))
+         (rpp (run-mock-h2-attack (cat ok-settings (h2/acr-h2-encode-frame 5 4 1 pp-payload)) t 7 1))
+         ;; Missing initial server SETTINGS: PING or SETTINGS ACK as first frame -> GOAWAY(PROTOCOL_ERROR=1).
+         (ping-frame (h2/acr-h2-frame-ping "12345678" nil))
+         (rnoset-ping (run-mock-h2-attack ping-frame t 7 1))
+         (rnoset-ack (run-mock-h2-attack (h2/acr-h2-frame-settings-ack) t 7 1))
+         ;; Control-frame flood: initial SETTINGS (1) + 1024 PINGs = 1025 > acr-h2-max-ctl-frames (1024).
+         (rping-flood (run-mock-h2-attack (cat ok-settings (repeat-str ping-frame 1024 nil)) t 7 11))
+         (rset-flood (run-mock-h2-attack (repeat-str ok-settings 1025 nil) t 7 11)))
+    (check "c3-m1: status 101 triggers RST_STREAM(PROTOCOL_ERROR)" (and (car r101) (fx= (cdr r101) 13)))
+    (check "c3-m1: 8 interim 103 responses followed by 200 OK succeed" r8ok)
+    (check "c3-m1: 9th interim 103 triggers RST_STREAM(ENHANCE_YOUR_CALM)" (and (car r9) (fx= (cdr r9) 13)))
+    (check "c3-m1: PUSH_PROMISE triggers GOAWAY(PROTOCOL_ERROR)" (and (car rpp) (fx= (cdr rpp) 14)))
+    (check "c3-m1: PING before initial SETTINGS triggers GOAWAY(PROTOCOL_ERROR)" (and (car rnoset-ping) (fx= (cdr rnoset-ping) 14)))
+    (check "c3-m1: SETTINGS ACK before initial SETTINGS triggers GOAWAY(PROTOCOL_ERROR)" (and (car rnoset-ack) (fx= (cdr rnoset-ack) 14)))
+    (check "c3-m1: PING flood triggers GOAWAY(ENHANCE_YOUR_CALM)" (and (car rping-flood) (fx= (cdr rping-flood) 14)))
+    (check "c3-m1: SETTINGS flood triggers GOAWAY(ENHANCE_YOUR_CALM)" (and (car rset-flood) (fx= (cdr rset-flood) 14)))
     t))
 
 ;; Build a deterministic repeated ASCII string of length n.
@@ -722,5 +788,6 @@
     (test-flow-control-and-codec)
     (test-fragment-decoder)
     (test-client-h2-protocol-hardening)
+    (test-client-h2-c3m1-hardening)
     (print "PASS t_w11e_grpc_bidi_health: h2c+tls13 bidi+client-stream+interceptors+deadline+rst+max-recv+health+crash-isolation+h6-2mib+h7-o1-queue")
     0))
