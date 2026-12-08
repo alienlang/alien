@@ -43,7 +43,7 @@
         "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
         "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
         "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
-        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges"))
+        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -604,6 +604,7 @@
       "tests/touch/test_touch_mvc.aln"
       "tests/touch/test_touch_mvc_sync.aln"
       "tests/touch/test_touch_offline_sync.aln"
+      "tests/touch/test_touch_anim.aln"
       "tests/touch/test_touch_bench_charts.aln"
       "tests/touch/test_aot_wasm32.aln"
       "tests/touch/ui_v1_native_fixture.aln"
@@ -645,7 +646,8 @@
 ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
 ;; through its compile-only shim so no JDK is needed).
 (def- warning-units () -> (list (list str))
-  (list (list "ext/touch/core/am_codec.c")
+  (list (list "ext/touch/core/am_anim.c")
+        (list "ext/touch/core/am_codec.c")
         (list "ext/touch/core/am_layout.c")
         (list "ext/touch/core/am_reconcile.c")
         (list "ext/touch/core/am_reload.c")
@@ -665,6 +667,7 @@
         (list "tests/touch/test_ui_v1_core.c")
         (list "tests/touch/test_ios_ui_v1.c")
         (list "tests/touch/test_ios_wave3.c")
+        (list "tests/touch/test_anim_engine.c")
         (list "bench/touch/am_napi_addon.c")
         (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
@@ -1073,8 +1076,10 @@
          (f29 (run "Incremental function compiler, AMDP, and VM parity"
                 (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln")))
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln"))))
-    (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
+         (f31 (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln"))))
+    (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
