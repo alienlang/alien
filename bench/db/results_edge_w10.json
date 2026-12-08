@@ -1672,5 +1672,611 @@
         "sweep_wins": 5
       }
     }
+  },
+  "wave_15_2": {
+    "before_revision": "b2d9e939",
+    "sqljs_version": "1.17.0",
+    "samples": 9,
+    "comparison": "AlienDB / sql.js wall-clock medians in milliseconds. Same benchmark and four-core affinity on a shared Linux host; before and after ran sequentially. Stock builds omit --gc-size. Independent checksums match before and after.",
+    "outcome": "Stock 5/5 was not reached: Node lost the packed and staged rows, and Bun lost the packed row. Both runtimes retained 5/5 at 16 MiB. Latency varied across samples and the change did not remove stock nursery pressure.",
+    "stock_packed_profile": {
+      "method": "Separate Node --prof probe, 60 prepacked 10k count builds, fresh instantiation every ten calls. Timing from this probe is not used in the sweep.",
+      "before": {
+        "total_ticks": 644,
+        "optimized_minor_scan_ticks": 125,
+        "optimized_major_scan_ticks": 17,
+        "optimized_build_tree_ticks": 41
+      },
+      "after": {
+        "total_ticks": 676,
+        "optimized_minor_scan_ticks": 140,
+        "optimized_major_scan_ticks": 26,
+        "optimized_build_tree_ticks": 29
+      }
+    },
+    "lite_stripped_size": {
+      "flags": "--wasm-strip --wasm-min-pages 16 (stock nursery, -O2)",
+      "compression": "gzip -9n",
+      "before_raw_bytes": 217789,
+      "after_raw_bytes": 215528,
+      "before_gzip_bytes": 92343,
+      "after_gzip_bytes": 91307
+    },
+    "node": {
+      "stock": {
+        "runtime": "node v24.19.0",
+        "nursery_bytes": 4194304,
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "before": {
+          "sweep_wins": 4,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              12.215,
+              9.393
+            ],
+            "staged_10k_host_calls": [
+              10.858,
+              12.812
+            ],
+            "pk_50k_stateless": [
+              13.524,
+              507.521
+            ],
+            "secondary_5k_stateless": [
+              14.553,
+              53.868
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.192,
+              2.761
+            ]
+          },
+          "full_in_wasm_build_ms": 12.819,
+          "full_in_wasm_staged_ms": 12.48,
+          "lite_packed_build_ms": 10.094,
+          "lite_in_wasm_build_ms": 11.558,
+          "lite_in_wasm_staged_ms": 13.094,
+          "host_staging_ms": 1.866,
+          "host_bulk_commit_ms": 8.69,
+          "alien_packed_samples_ms": [
+            10.744,
+            13.607,
+            13.857,
+            10.867,
+            8.886,
+            13.017,
+            12.215,
+            9.982,
+            12.527
+          ],
+          "alien_staged_samples_ms": [
+            12.641,
+            10.858,
+            11.439,
+            10.592,
+            9.809,
+            12.248,
+            9.054,
+            7.865,
+            11.238
+          ],
+          "sqljs_packed_samples_ms": [
+            13.434,
+            10.548,
+            9.888,
+            9.717,
+            9.327,
+            9.393,
+            9.041,
+            8.717,
+            8.825
+          ]
+        },
+        "after": {
+          "sweep_wins": 3,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              10.053,
+              8.762
+            ],
+            "staged_10k_host_calls": [
+              13.087,
+              12.14
+            ],
+            "pk_50k_stateless": [
+              12.728,
+              488.287
+            ],
+            "secondary_5k_stateless": [
+              13.731,
+              53.609
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.135,
+              2.54
+            ]
+          },
+          "full_in_wasm_build_ms": 14.112,
+          "full_in_wasm_staged_ms": 12.923,
+          "lite_packed_build_ms": 16.078,
+          "lite_in_wasm_build_ms": 18.99,
+          "lite_in_wasm_staged_ms": 15.19,
+          "host_staging_ms": 1.768,
+          "host_bulk_commit_ms": 10.408,
+          "alien_packed_samples_ms": [
+            9.562,
+            11.812,
+            14.304,
+            11.232,
+            9.041,
+            8.662,
+            11.956,
+            10.053,
+            9.976
+          ],
+          "alien_staged_samples_ms": [
+            15.944,
+            12.146,
+            15.922,
+            13.162,
+            9.609,
+            15.141,
+            13.087,
+            9.104,
+            7.826
+          ],
+          "sqljs_packed_samples_ms": [
+            13.792,
+            14.908,
+            12.943,
+            10.078,
+            8.525,
+            8.405,
+            8.762,
+            8.689,
+            8.652
+          ]
+        }
+      },
+      "16m": {
+        "runtime": "node v24.19.0",
+        "nursery_bytes": 16777216,
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "before": {
+          "sweep_wins": 5,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              6.807,
+              9.18
+            ],
+            "staged_10k_host_calls": [
+              8.33,
+              12.446
+            ],
+            "pk_50k_stateless": [
+              9.014,
+              495.814
+            ],
+            "secondary_5k_stateless": [
+              10.636,
+              54.183
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.2,
+              2.612
+            ]
+          },
+          "full_in_wasm_build_ms": 7.511,
+          "full_in_wasm_staged_ms": 9.353,
+          "lite_packed_build_ms": 7.546,
+          "lite_in_wasm_build_ms": 8.131,
+          "lite_in_wasm_staged_ms": 9.307,
+          "host_staging_ms": 2.03,
+          "host_bulk_commit_ms": 6.302,
+          "alien_packed_samples_ms": [
+            7.087,
+            9.465,
+            6.406,
+            7.797,
+            6.703,
+            6.807,
+            6.865,
+            6.391,
+            5.946
+          ],
+          "alien_staged_samples_ms": [
+            7.988,
+            9.985,
+            8.13,
+            8.41,
+            9.247,
+            9.009,
+            8.33,
+            7.332,
+            5.889
+          ],
+          "sqljs_packed_samples_ms": [
+            12.878,
+            10.391,
+            9.18,
+            9.174,
+            9.071,
+            9.01,
+            9.022,
+            9.214,
+            9.575
+          ]
+        },
+        "after": {
+          "sweep_wins": 5,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              7.034,
+              9.224
+            ],
+            "staged_10k_host_calls": [
+              7.067,
+              12.337
+            ],
+            "pk_50k_stateless": [
+              10.086,
+              494.126
+            ],
+            "secondary_5k_stateless": [
+              11.519,
+              52.826
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.148,
+              2.627
+            ]
+          },
+          "full_in_wasm_build_ms": 7.742,
+          "full_in_wasm_staged_ms": 10.524,
+          "lite_packed_build_ms": 5.924,
+          "lite_in_wasm_build_ms": 7.556,
+          "lite_in_wasm_staged_ms": 8.612,
+          "host_staging_ms": 1.977,
+          "host_bulk_commit_ms": 5.011,
+          "alien_packed_samples_ms": [
+            9.006,
+            10.777,
+            8.379,
+            7.034,
+            6.336,
+            6.959,
+            7.232,
+            6.626,
+            6.452
+          ],
+          "alien_staged_samples_ms": [
+            7.35,
+            9.559,
+            6.988,
+            6.935,
+            8.681,
+            7.067,
+            6.714,
+            7.132,
+            5.913
+          ],
+          "sqljs_packed_samples_ms": [
+            18.935,
+            10.053,
+            11.499,
+            9.351,
+            9.224,
+            9.084,
+            9.18,
+            8.9,
+            9.083
+          ]
+        }
+      }
+    },
+    "bun": {
+      "stock": {
+        "runtime": "bun 1.3.11",
+        "nursery_bytes": 4194304,
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "before": {
+          "sweep_wins": 5,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              12.031,
+              12.512
+            ],
+            "staged_10k_host_calls": [
+              11.066,
+              16.582
+            ],
+            "pk_50k_stateless": [
+              14.633,
+              763.925
+            ],
+            "secondary_5k_stateless": [
+              20.822,
+              82.545
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.23,
+              2.827
+            ]
+          },
+          "full_in_wasm_build_ms": 14.379,
+          "full_in_wasm_staged_ms": 15.194,
+          "lite_packed_build_ms": 13.786,
+          "lite_in_wasm_build_ms": 22.969,
+          "lite_in_wasm_staged_ms": 19.425,
+          "host_staging_ms": 0.951,
+          "host_bulk_commit_ms": 10.12,
+          "alien_packed_samples_ms": [
+            12.031,
+            13.253,
+            11.747,
+            11.095,
+            9.696,
+            16.4,
+            12.492,
+            10.409,
+            13.119
+          ],
+          "alien_staged_samples_ms": [
+            12.22,
+            14.179,
+            11.111,
+            10.662,
+            7.862,
+            11.303,
+            10.392,
+            8.043,
+            11.066
+          ],
+          "sqljs_packed_samples_ms": [
+            20.113,
+            16.75,
+            13.187,
+            18.247,
+            11.021,
+            10.683,
+            12.512,
+            9.181,
+            11.176
+          ]
+        },
+        "after": {
+          "sweep_wins": 4,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              12.663,
+              12.086
+            ],
+            "staged_10k_host_calls": [
+              12.569,
+              15.868
+            ],
+            "pk_50k_stateless": [
+              14.809,
+              733.002
+            ],
+            "secondary_5k_stateless": [
+              16.541,
+              82.478
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.106,
+              2.855
+            ]
+          },
+          "full_in_wasm_build_ms": 15.871,
+          "full_in_wasm_staged_ms": 15.148,
+          "lite_packed_build_ms": 14.226,
+          "lite_in_wasm_build_ms": 15.547,
+          "lite_in_wasm_staged_ms": 21.947,
+          "host_staging_ms": 0.992,
+          "host_bulk_commit_ms": 11.32,
+          "alien_packed_samples_ms": [
+            12.663,
+            14.511,
+            14.214,
+            14.582,
+            10.822,
+            9.103,
+            13.808,
+            11.976,
+            9.944
+          ],
+          "alien_staged_samples_ms": [
+            15.023,
+            12.214,
+            13.851,
+            12.569,
+            10.206,
+            13.437,
+            12.574,
+            10.016,
+            8.384
+          ],
+          "sqljs_packed_samples_ms": [
+            19.689,
+            15.565,
+            14.369,
+            13.546,
+            12.055,
+            11.86,
+            12.086,
+            9.902,
+            10.276
+          ]
+        }
+      },
+      "16m": {
+        "runtime": "bun 1.3.11",
+        "nursery_bytes": 16777216,
+        "checksums": {
+          "pk_50k": "2499175000",
+          "bnd_10k": "499835000",
+          "idx_10k": "999670000",
+          "idx_5k": "499835000",
+          "sum_ge": "374807471",
+          "sum_ge_50k_rows": "1874699941",
+          "reactive_10k": "9576244"
+        },
+        "before": {
+          "sweep_wins": 5,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              8.456,
+              12.4
+            ],
+            "staged_10k_host_calls": [
+              6.232,
+              16.232
+            ],
+            "pk_50k_stateless": [
+              10.525,
+              760.318
+            ],
+            "secondary_5k_stateless": [
+              12.767,
+              81.767
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.177,
+              2.866
+            ]
+          },
+          "full_in_wasm_build_ms": 7.523,
+          "full_in_wasm_staged_ms": 10.377,
+          "lite_packed_build_ms": 7.995,
+          "lite_in_wasm_build_ms": 7.507,
+          "lite_in_wasm_staged_ms": 8.38,
+          "host_staging_ms": 1.025,
+          "host_bulk_commit_ms": 5.045,
+          "alien_packed_samples_ms": [
+            8.462,
+            17.764,
+            6.34,
+            12.428,
+            7.213,
+            8.792,
+            8.456,
+            8.214,
+            8.003
+          ],
+          "alien_staged_samples_ms": [
+            7.658,
+            7.216,
+            6.232,
+            7.531,
+            6.139,
+            6.002,
+            6.506,
+            5.834,
+            5.887
+          ],
+          "sqljs_packed_samples_ms": [
+            15.574,
+            17.966,
+            16.082,
+            13.482,
+            10.016,
+            12.4,
+            10.115,
+            9.579,
+            11.038
+          ]
+        },
+        "after": {
+          "sweep_wins": 5,
+          "sweep_medians_ms": {
+            "packed_10k": [
+              8.755,
+              12.206
+            ],
+            "staged_10k_host_calls": [
+              9.979,
+              16.509
+            ],
+            "pk_50k_stateless": [
+              11.033,
+              778.838
+            ],
+            "secondary_5k_stateless": [
+              14.451,
+              80.747
+            ],
+            "aggregate_50k_rows_excluding_build": [
+              0.169,
+              2.683
+            ]
+          },
+          "full_in_wasm_build_ms": 8.354,
+          "full_in_wasm_staged_ms": 10.38,
+          "lite_packed_build_ms": 7.739,
+          "lite_in_wasm_build_ms": 7.863,
+          "lite_in_wasm_staged_ms": 9.589,
+          "host_staging_ms": 1.59,
+          "host_bulk_commit_ms": 7.356,
+          "alien_packed_samples_ms": [
+            8.656,
+            8.978,
+            7.732,
+            8.755,
+            7.123,
+            12.74,
+            9.804,
+            13.132,
+            8.528
+          ],
+          "alien_staged_samples_ms": [
+            10.591,
+            10.789,
+            10.356,
+            9.979,
+            11.192,
+            9.633,
+            8.696,
+            8.321,
+            6.719
+          ],
+          "sqljs_packed_samples_ms": [
+            18.468,
+            14.921,
+            13.39,
+            12.909,
+            11.029,
+            12.206,
+            9.844,
+            9.295,
+            11.266
+          ]
+        }
+      }
+    }
   }
 }
