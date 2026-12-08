@@ -969,6 +969,7 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_keccak_f1600" ||
             nm == "rt_b_bytes_sha512" ||
             nm == "rt_b_bytes_sha384" ||
+            nm == "rt_b_bytes_sha1" ||
             nm == "rt_b_bytes_keccak_f1600_4x") {
             return 1
         } else if (nm == "rt_b_bytes_u32_at" ||
@@ -985,7 +986,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_find_non_ascii" ||
             nm == "rt_b_bytes_scan_atom" ||
             nm == "rt_b_bytes_find_html_special" ||
-            nm == "rt_b_bytes_aes128_ecb_block") {
+            nm == "rt_b_bytes_aes128_ecb_block" ||
+            nm == "rt_b_bytes_hmac_sha1") {
             return 2
         } else if (nm == "rt_b_bytes_patch_u32" ||
             nm == "rt_b_bytes_write_file" ||
