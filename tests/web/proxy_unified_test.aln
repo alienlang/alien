@@ -1270,6 +1270,73 @@
     (chk "fwd-quoted-span-linear-ratio" (fwd-linear-ratio-p qsp16 qsp64 cfg "10.0.0.1"))
     8))
 
+;; C3-H1 regression: keep X-Forwarded-For and RFC 7239 Forwarded mutually exclusive, reject proto=/host=
+;; from malformed Forwarded hops without valid for=, and require full chain trust before accepting Forwarded proto/host.
+(def- test-fwd-dialect-and-malformed-regress () -> i64
+  (let* ((cfg1 (proxy/trusted-proxy-private-cfg 1))
+         (cfg3 (proxy/trusted-proxy-private-cfg 3))
+         ;; Trigger A1: XFF proxy with no XFP/XFH must never fall back to client-sent Forwarded.
+         (r-a1 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "X-Forwarded-For" "203.0.113.5")
+                       (cons "Forwarded" "proto=https;host=evil.attacker.test"))))
+         ;; Trigger A2: XFF with untrusted left hop + matching Forwarded must reject Forwarded proto/host.
+         (r-a2 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "X-Forwarded-For" "8.8.8.8, 203.0.113.5")
+                       (cons "Forwarded" "for=203.0.113.5;proto=https;host=evil.attacker.test"))))
+         ;; Trigger A3: XFF + XFP without XFH must not fall back to Forwarded host=.
+         (r-a3 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "X-Forwarded-For" "203.0.113.5")
+                       (cons "X-Forwarded-Proto" "https")
+                       (cons "Forwarded" "host=evil.attacker.test"))))
+         ;; Trigger B1: malformed Forwarded for=not-an-ip must not leak proto= or host=.
+         (r-b1 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "Forwarded" "for=not-an-ip;proto=https;host=evil.attacker.test"))))
+         ;; Trigger B2: Forwarded without for= must not leak proto= or host=.
+         (r-b2 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "Forwarded" "proto=https;host=evil.attacker.test"))))
+         ;; Trigger B3: multi-hop Forwarded ending on malformed hop must not leak proto=/host=.
+         (r-b3 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "Forwarded" "for=not-an-ip;proto=https;host=evil.attacker.test, for=10.0.0.2"))))
+         ;; Trigger B4: Forwarded with untrusted hop left of client must not accept proto=/host=.
+         (r-b4 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "Forwarded" "for=6.6.6.6, for=203.0.113.5;proto=https;host=evil.attacker.test"))))
+         (ci-a1 (proxy/proxy-extract-client r-a1 cfg1))
+         (ci-a2 (proxy/proxy-extract-client r-a2 cfg1))
+         (ci-a3 (proxy/proxy-extract-client r-a3 cfg1))
+         (ci-b1 (proxy/proxy-extract-client r-b1 cfg1))
+         (ci-b2 (proxy/proxy-extract-client r-b2 cfg1))
+         (ci-b3 (proxy/proxy-extract-client r-b3 cfg3))
+         (ci-b4 (proxy/proxy-extract-client r-b4 cfg3)))
+    (chk "c3-h1-xff-no-fwd-fallback"
+      (and (equal (proxy/clientinfo-client-ip ci-a1) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-a1) "http")
+           (equal (proxy/clientinfo-host ci-a1) "safe.example.com")))
+    (chk "c3-h1-xff-untrusted-no-fwd-fallback"
+      (and (equal (proxy/clientinfo-client-ip ci-a2) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-a2) "http")
+           (equal (proxy/clientinfo-host ci-a2) "safe.example.com")))
+    (chk "c3-h1-xff-partial-xfp-no-fwd-host-fallback"
+      (and (equal (proxy/clientinfo-client-ip ci-a3) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-a3) "https")
+           (equal (proxy/clientinfo-host ci-a3) "safe.example.com")))
+    (chk "c3-h1-fwd-malformed-for-no-proto-host-leak"
+      (and (equal (proxy/clientinfo-client-ip ci-b1) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-b1) "http")
+           (equal (proxy/clientinfo-host ci-b1) "safe.example.com")))
+    (chk "c3-h1-fwd-missing-for-no-proto-host-leak"
+      (and (equal (proxy/clientinfo-client-ip ci-b2) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-b2) "http")
+           (equal (proxy/clientinfo-host ci-b2) "safe.example.com")))
+    (chk "c3-h1-fwd-multihop-malformed-no-leak"
+      (and (equal (proxy/clientinfo-client-ip ci-b3) "10.0.0.2")
+           (equal (proxy/clientinfo-proto ci-b3) "http")
+           (equal (proxy/clientinfo-host ci-b3) "safe.example.com")))
+    (chk "c3-h1-fwd-untrusted-left-no-proto-host"
+      (and (equal (proxy/clientinfo-client-ip ci-b4) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-b4) "http")
+           (equal (proxy/clientinfo-host ci-b4) "safe.example.com")))
+    7))
+
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
@@ -1289,7 +1356,8 @@
          (n15 (test-shutdown-order-and-drain))
          (n16 (test-fwd-unbalanced-quotes))
          (n17 (test-fwd-walk-invariants))
+         (n18 (test-fwd-dialect-and-malformed-regress))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
-                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))) n17))))
+                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))) (fx+ n17 n18)))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))

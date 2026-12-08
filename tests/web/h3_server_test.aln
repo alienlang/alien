@@ -7,6 +7,7 @@
 ;;; stats accounting, clean h3-server-stop and released UDP sockets, plus the in-flight admission bound (503).
 
 (import result :as res)
+(import acr_quic :as q)
 (import acr_h3 :as h3)
 (import acr_h3_qpack :as qp)
 (import web.html :as html)
@@ -333,6 +334,65 @@
     (check "Dynamic QPACK parser still rejects pseudo-header in dynamic trailer"
       (null (h3/h3-parse-response-with dyn-bad-wire nil dyn-dec)))
     19))
+
+;; Split s[i..n) into single-byte string chunks for 1-byte trickle regressions.
+(def- split-1byte-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (split-1byte-loop s (fx- i 1) (cons (sub s i (fx+ i 1)) acc))))
+
+;; Split s into a list of 1-byte chunks.
+(def- split-1byte ((s str)) -> (list str)
+  (split-1byte-loop s (fx- (len s) 1) nil))
+
+;; Build a string of n ASCII 'a' bytes in O(n) time.
+(def- make-aaa ((n i64)) -> str (bytes-concat (repeat-pieces "a" n nil)))
+
+;; C3-M2 regression: verify active qpacktable-cap rejects oversized literals immediately on header bytes
+;; (including qpack-cap == 0) and 1-byte trickled encoder stream chunks accumulate linearly.
+(def- test-qpack-enc-cap-and-trickle () -> i64
+  (let* ((pfx64k (qp/qpack-encode-int 64 5 65536))
+         (cap0 (qp/qpack-table-new 0 0))
+         (r-cap0-4b (qp/qpack-apply-encoder-stream cap0 pfx64k))
+         (r-cap0-1b (qp/qpack-apply-encoder-stream cap0 (bytes-byte 95)))
+         (r-cap0-ref (qp/qpack-apply-encoder-stream cap0 (cat (bytes-byte 193) (qp/qpack-encode-int 0 7 65536))))
+         (chk-cap0 (h3/h3-qpack-enc-check 0 (split-1byte (cat pfx64k "abcdef"))))
+         ;; Active cap = 4096: Set Dynamic Table Capacity(4096) is 3 bytes.
+         (set4k (qp/qpack-enc-set-cap 4096))
+         (chk-over-lit (h3/h3-qpack-enc-check 4096 (split-1byte (cat set4k pfx64k "abcdef"))))
+         ;; Valid 100-byte name + oversized 4000-byte value declaration (100 + 4000 + 32 = 4132 > 4096).
+         (over-val-wire (cat set4k (qp/qpack-encode-str 64 5 (make-aaa 100) nil nil)
+                             (qp/qpack-encode-int 0 7 4000) "xyz"))
+         (chk-over-val (h3/h3-qpack-enc-check 4096 (split-1byte over-val-wire)))
+         ;; Insert With Name Reference: fixed table idx 1 = ":path" (len 5) + 4060B value (5 + 4060 + 32 = 4097 > 4096).
+         (over-ref-wire (cat set4k (qp/qpack-encode-int 192 6 1) (qp/qpack-encode-int 0 7 4060) "xyz"))
+         (chk-over-ref (h3/h3-qpack-enc-check 4096 (split-1byte over-ref-wire)))
+         ;; Valid max-size 4096-byte literal entry (5 + 4059 + 32 = 4096) trickled 1 byte at a time.
+         (ok-lit-4k (cat set4k (qp/qpack-enc-insert-literal "x-big" (make-aaa 4059) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-lit (h3/h3-qpack-enc-check 4096 (split-1byte ok-lit-4k)))
+         ;; Valid max-size 4096-byte name-ref entry (":path" len 5 + 4059 + 32 = 4096) trickled 1 byte at a time.
+         (ok-ref-4k (cat set4k (qp/qpack-enc-insert-name-ref t 1 (make-aaa 4059) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-ref (h3/h3-qpack-enc-check 4096 (split-1byte ok-ref-4k)))
+         ;; Valid 16 KiB entry trickled 1 byte at a time (16,390 single-byte chunks) completes linearly.
+         (ok-lit-16k (cat (qp/qpack-enc-set-cap 16384)
+                          (qp/qpack-enc-insert-literal "x-big" (make-aaa 16347) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-16k (h3/h3-qpack-enc-check 16384 (split-1byte ok-lit-16k))))
+    (check "c3-m2: cap=0 rejects 64 KiB literal prefix immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-4b) 513))
+    (check "c3-m2: cap=0 rejects single literal insert byte immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-1b) 513))
+    (check "c3-m2: cap=0 rejects name-ref insert immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-ref) 513))
+    (check "c3-m2: cap=0 1-byte trickle rejects on first byte with 513"
+      (and (fx= (car chk-cap0) 513) (fx= (cdr (cdr chk-cap0)) 1)))
+    (check "c3-m2: cap=4096 rejects 64 KiB literal on header bytes with 513"
+      (and (fx= (car chk-over-lit) 513) (fx<= (cdr (cdr chk-over-lit)) (fx+ (len set4k) (len pfx64k)))))
+    (check "c3-m2: cap=4096 rejects oversized literal value on header bytes with 513"
+      (and (fx= (car chk-over-val) 513) (fx< (cdr (cdr chk-over-val)) (len over-val-wire))))
+    (check "c3-m2: cap=4096 rejects oversized name-ref value on header bytes with 513"
+      (and (fx= (car chk-over-ref) 513) (fx< (cdr (cdr chk-over-ref)) (len over-ref-wire))))
+    (check "c3-m2: cap=4096 accepts 4096-byte literal trickled 1 byte at a time"
+      (and (fx= (car chk-ok-lit) 0) (fx= (car (cdr chk-ok-lit)) 1)))
+    (check "c3-m2: cap=4096 accepts 4096-byte name-ref trickled 1 byte at a time"
+      (and (fx= (car chk-ok-ref) 0) (fx= (car (cdr chk-ok-ref)) 1)))
+    (check "c3-m2: cap=16384 accepts 16 KiB literal trickled 1 byte at a time"
+      (and (fx= (car chk-ok-16k) 0) (fx= (car (cdr chk-ok-16k)) 1)))
+    10))
 
 ;; ---------------------------------------------------------------------------
 ;; Live HTTP/3 over UDP loopback
@@ -722,11 +782,38 @@
         (check "gate2 final panics 1" (fx= (h3s/h3stats-panics st2) 1))))
     6))
 
+;; Poll QUIC connection stats until peer-code == want or tries run out.
+(def- await-peer-code ((qc q/QuicConn) (want i64) (tries i64)) -> bool (!io !actors)
+  (let ((st (q/quic-stats qc)))
+    (cond
+      ((and (not (null st)) (fx= (q/quicstats-peer-code st) want)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (recv-match ((:after 25) t)) (await-peer-code qc want (fx- tries 1)))))))
+
+;; C3-M2 live regression: default H3 server (qpack-cap == 0) immediately closes with 513 when a peer sends
+;; a 64 KiB Insert With Literal Name header prefix on QPACK encoder stream 0x02 (without sending the 64 KiB body).
+(def- run-qpack-enc-cap0-live () -> i64 (!io !actors !fs-ro !try)
+  (match (h3s/h3-server-start (h3s/h3-default-cfg)
+           (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+    ((res/Err e) (error (cat "h3_server_test FAIL: qpack-cap0 start: " e)))
+    ((res/Ok s)
+     (let* ((cl (need "qpack-cap0 connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+            (qc (h3/h3client-conn cl))
+            (us (q/quic-open-stream qc nil))
+            (pfx64k (qp/qpack-encode-int 64 5 65536)))
+       (check "c3-m2 live: opened uni stream 0x02" (fx>= us 0))
+       (check "c3-m2 live: sent 0x02 + 64 KiB prefix" (q/quic-stream-send qc us (cat (bytes-byte 2) pfx64k) nil))
+       (check "c3-m2 live: server immediately closes with QPACK_ENCODER_STREAM_ERROR (513)"
+         (await-peer-code qc 513 80))
+       (h3s/h3-client-close cl)
+       (check "c3-m2 live: server stop" (h3s/h3-server-stop s))
+       1))))
+
 ;; Run every phase and print the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
-         (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (run-gate-timeout-leak))))))
+         (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (fx+ (run-gate-timeout-leak) (run-qpack-enc-cap0-live)))))))
     (print (cat "PASS h3_server_test: units="
-                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (test-interim-ctl-dyn-trailers)))))
+                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers) (test-qpack-enc-cap-and-trickle))))))
                 " live-requests=" (str reqs)))
     0))
