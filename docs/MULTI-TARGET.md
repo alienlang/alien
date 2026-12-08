@@ -29,13 +29,15 @@ Alien emits standalone, static Linux ELF64 executables by default (on a [native 
 ### Relocatable Objects & Library Flags
 
 - `--out-obj <path>`: Emit a relocatable `.o` on Linux, Android, or Apple Silicon, a COFF `.obj` on Windows, or a final `.wasm` module on either wasm32 target.
-- `--gc-size <bytes>`: Set the initial main-thread nursery at compile time for native C-linked executables (`--out-obj` without `--lib`, or `--link-exe`). It defaults to 4 MiB. Overrides from `0` to `4294967296` are clamped to 64 KiB–1 GiB and rounded up to a 4 KiB boundary. This does not change library thread or WebAssembly heap sizing. Standalone Linux ELF executables take their heap override at runtime instead.
+- `--gc-size <bytes>`: Set the initial main-thread nursery at compile time for native C-linked executables (`--out-obj` without `--lib`, or `--link-exe`) and staged Linux ELF64 executables (`--out-elf`, both direct and XAO builds; standalone ELFs also accept runtime `--gc-size`). CLI overrides (`1..4294967296`; runtime accepts `0..4294967296`) are clamped to 64 KiB–1 GiB and rounded up to a 4 KiB boundary (64 KiB on AArch64), and small nurseries scale the old-gen VA ring reservation (`clamp(semi * 16, 4 MiB, 1 GiB)`, override via `ALIEN_OLD_VA_CAP=<bytes|0>`). This does not change library thread heap sizing; on `wasm32`, `--gc-size` overrides the default nursery (including under `--wasm-compact`).
 - `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 5 lifecycle functions.
 - `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the 5 lifecycle exports (`<pfx>alien_*`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
 - `--emit-header <path>`: Emit a deterministic C99/C++-guarded header with lifecycle declarations, callback typedefs, and user exports.
 - `--emit-modulemap <path>`: Emit a Clang/Swift modulemap for the generated header. Requires `--emit-header`.
+- `--a64-lse` / `--no-a64-lse`: Force ARMv8.1-A LSE atomics or ARMv8.0 LL/SC atomics on any AArch64 target (auto-enabled on macOS, iOS Simulator, and iOS `>= 16`; overrides `ALIEN_A64_LSE`).
 - `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS and iOS Simulator).
 - `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
+- `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-embedded`: Opt-in freestanding/embedded `wasm32` output flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
 
 ### Optional Host Link Convenience Flags (`alien` CLI)
 
@@ -365,7 +367,21 @@ Run `make test-mt` for the opt-in smoke checks: the swarm selftest, the seeded m
 
 ### WebAssembly calls and function names
 
-Wasm direct calls use typed scalar operands and native stack results for fixed multi-value functions with explicit returns, including eligible IPA return-SROA clones. Closure thunks and tail forwarding still support the existing multiple-value convention; `export-c` signatures do not change. The emitter drops unreferenced functions and their unused signatures. It emits a `name` custom section for function names in engine stack traces by default; Wasm does not accept `-g` or emit DWARF.
+Wasm direct calls use typed scalar operands and native stack results for fixed multi-value functions with explicit returns, including eligible IPA return-SROA clones. Closure thunks and tail forwarding still support the existing multiple-value convention; `export-c` signatures do not change. The emitter drops unreferenced functions and their unused signatures. It emits a `name` custom section for function names in engine stack traces by default (omit with `--wasm-strip`); Wasm does not accept `-g` or emit DWARF.
+
+### WebAssembly Freestanding & Embedded Output Flags
+
+All seven flags are opt-in and off by default (default `.wasm` output is byte-identical):
+
+- `--wasm-no-eh`: Emits no tag section (id 13) and no `try`/`catch`/`catch_all`/`rethrow`/`throw` instructions. Alien errors and exits trap with `unreachable` (leaving the message in `alien_last_error`, and the next host entry recovers); if a host `extern-c` import throws a host exception across the boundary, call `alien_wasm_reset()` from top level before reusing the instance.
+- `--wasm-no-simd`: Emits zero `v128` types and zero `0xFD` SIMD opcodes (runtime 128-bit moves scalarize to `i64` pairs, loops stay scalar, and any remaining vector op or `v128` local/param/result fails the build).
+- `--wasm-no-tail-call`: Emits `call` + `return` / `call_indirect` + `return` instead of `return_call` (`0x12`) / `return_call_indirect` (`0x13`). Self tail loops remain constant-stack loops; cross-function tail-call chains use the host stack.
+- `--wasm-compact`: Shrinks the runtime footprint to a 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena, and 64 KiB default nursery (explicit `--gc-size` still overrides).
+- `--wasm-strip`: Omits the custom `name` section.
+- `--wasm-min-pages <N>`: Sets the initial linear memory floor to `max(image pages, N)` in 64 KiB pages (`1..4095`, default `128`).
+- `--wasm-embedded`: Enables all six flags above with `--wasm-min-pages 1`, targeting baseline Wasm runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals.
+
+[`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes emitted modules instruction by instruction and verifies every variant in Node and Bun.
 
 ### WebAssembly SIMD128 Auto-Vectorization
 
