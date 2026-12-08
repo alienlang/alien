@@ -2511,6 +2511,411 @@
          (ft-rej (null (dw.parquet_footer_fast/dw-pq-open-footer-fast fmd 64))))
     (and benign-ok rows-wrap-rej rows-cap-rej dl-rej ft-rej)))
 
+;; Helper: fill `n` rows of a mixed (I64, FixedF32x3, ListI64, StrDict) chunk starting at global row `base`.
+(def- w10-mix-fill ((base i64) (i i64) (n i64) (iv !i64-vec) (fv !f32-vec) (lo !i64-vec) (lv !i64-vec) (lp i64)
+                    (sc !i32-vec) (bm !i64-vec) (dict (pvec str))) -> dw.column/DwChunk
+  (if (fx>= i n)
+    (let* ((lo1 (i64-vec-set lo n lp))
+           (cols (dw.schema/dw-pvec-from-list
+                   (list (dw.column/ChunkI64 iv nil)
+                         (dw.column/ChunkFixedF32 3 fv nil)
+                         (dw.column/ChunkListI64 lo1 lv nil)
+                         (dw.column/ChunkStrDict sc dict bm)))))
+      (dw.column/make-dwchunk n cols))
+    (let* ((g (fx+ base i))
+           (f0 (f64 (fxmod g 17)))
+           (is-null (fx= (fxmod g 11) 0)))
+      (w10-mix-fill base (fx+ i 1) n
+                    (i64-vec-set iv i g)
+                    (f32-vec-set (f32-vec-set (f32-vec-set fv (fx* i 3) f0) (fx+ (fx* i 3) 1) (f64+ f0 0.5))
+                                 (fx+ (fx* i 3) 2) (f64+ f0 1.0))
+                    (i64-vec-set lo i lp)
+                    (i64-vec-set (i64-vec-set lv lp g) (fx+ lp 1) (fx+ g 1000))
+                    (fx+ lp 2)
+                    (i32-vec-set sc i (if is-null 0 (fxmod g (pvec-len dict))))
+                    (dw.column/dw-valid-set bm i (not is-null))
+                    dict))))
+
+;; Helper: build one mixed delta chunk of `n` rows with stripe-specific StrDict ordering (tests dict reconciliation).
+(def- w10-mix-chunk ((base i64) (n i64) (k i64)) -> dw.column/DwChunk
+  (let ((dict (if (fx= (fxmod k 2) 0)
+                (dw.schema/dw-pvec-from-list (list (cat "s" (str (fxmod k 5))) "alpha" "beta"))
+                (dw.schema/dw-pvec-from-list (list "beta" "alpha" (cat "s" (str (fxmod k 5))))))))
+    (w10-mix-fill base 0 n (i64-vec-make n 0) (f32-vec-make (fx* n 3) 0.0)
+                  (i64-vec-make (fx+ n 1) 0) (i64-vec-make (fx* n 2) 0) 0
+                  (i32-vec-make n 0) (i64-vec-make (dw.column/dw-valid-words n) 0) dict)))
+
+;; Helper: ingest `rem` mixed FixedF32/ListI64/StrDict delta stripes (including a 0-row chunk) into `dt`.
+(def- w10-ingest-mix-40 ((sc dw.schema/DwSchema) (dt dw.htap_delta/DwDeltaTable) (k i64) (rem i64) (base i64))
+                        -> (pair dw.htap_delta/DwDeltaTable i64)
+  (if (fx<= rem 0)
+    (cons dt base)
+    (let* ((n (fx+ 55 (fxmod k 7)))
+           (ch (w10-mix-chunk base n k))
+           (chs (if (fx= k 3)
+                  (pvec-push (pvec-push (pvec-empty) (w10-mix-chunk 0 0 0)) ch)
+                  (pvec-push (pvec-empty) ch)))
+           (st (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0))
+           (dt1 (match (dw.htap_delta/dw-delta-ingest-stripe dt (fx+ k 1) st)
+                  ((result/Ok d) d) ((result/Err _) (error "w10 mix ingest")))))
+      (w10-ingest-mix-40 sc dt1 (fx+ k 1) (fx- rem 1) (fx+ base n)))))
+
+;; Helper: verify a decoded ALNDW1 chunk matches expected values at row `i` (global row `g`) and stripe dict parity.
+(def- w10-check-mix-row ((ch dw.column/DwChunk) (i i64) (g i64)) -> bool
+  (let* ((cols (dw.column/dwchunk-cols ch))
+         (c0 (pvec-ref cols 0)) (c1 (pvec-ref cols 1))
+         (c2 (pvec-ref cols 2)) (c3 (pvec-ref cols 3))
+         (id-ok (fx= (dw.column/dw-col-i64-at c0 i) g))
+         (f0 (f64 (fxmod g 17)))
+         (fv-ok (match c1
+                  ((dw.column/ChunkFixedF32 d data _)
+                   (and (fx= d 3)
+                        (f64= (f32-vec-ref data (fx* i 3)) f0)
+                        (f64= (f32-vec-ref data (fx+ (fx* i 3) 1)) (f64+ f0 0.5))
+                        (f64= (f32-vec-ref data (fx+ (fx* i 3) 2)) (f64+ f0 1.0))))
+                  (_ nil)))
+         (li-ok (match c2
+                  ((dw.column/ChunkListI64 offs vals _)
+                   (let ((v0 (i64-vec-ref offs i)) (v1 (i64-vec-ref offs (fx+ i 1))))
+                     (and (fx= (fx- v1 v0) 2)
+                          (fx= (i64-vec-ref vals v0) g)
+                          (fx= (i64-vec-ref vals (fx+ v0 1)) (fx+ g 1000)))))
+                  (_ nil)))
+         (null-ok (if (fx= (fxmod g 11) 0)
+                    (not (dw.column/dw-valid-get (dw.column/dw-col-valid c3) i))
+                    (and (dw.column/dw-valid-get (dw.column/dw-col-valid c3) i)
+                         (fx> (len (dw.column/dw-col-str-at c3 i)) 0)))))
+    (and id-ok fv-ok li-ok null-ok)))
+
+;; Regressions for HTAP compaction re-chunking 40 mixed FixedF32/ListI64/StrDict stripes onto canonical 2,048-row
+;; chunks, persisting/reloading through ALNDW1, and rejecting invalid FixedF32/bitmap/offset/dict inputs.
+(def- w10-audit-htap-compact-nonrow-ok () -> bool
+  (let* ((sc-mix (match (dw.schema/dw-make-schema "mix"
+                          (dw.schema/dw-pvec-from-list
+                            (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                                  (dw.schema/make-dwcoldef "emb" (dw.schema/DwFixedF32 3) nil)
+                                  (dw.schema/make-dwcoldef "ids" (dw.schema/DwListI64) nil)
+                                  (dw.schema/make-dwcoldef "tag" (dw.schema/DwStrDict) t)))
+                          (pvec-empty))
+                   ((result/Ok s0) s0) ((result/Err _) (error "w10 mix sc"))))
+         (dt0 (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc-mix (pvec-empty)) 0 100))
+         ;; Reject bad FixedF32 length, truncated bitmap, non-monotonic/OOB ListI64 offsets, and OOB StrDict code.
+         (mk1 (lambda ((c1 dw.column/DwColChunk) (c2 dw.column/DwColChunk) (c3 dw.column/DwColChunk))
+                (let* ((cols (dw.schema/dw-pvec-from-list
+                               (list (dw.column/ChunkI64 (i64-vec-make 2 0) nil) c1 c2 c3)))
+                       (ch (dw.column/make-dwchunk 2 cols)))
+                  (dw.column/make-dwstripe 2 (pvec-push (pvec-empty) ch) (pvec-empty) (pvec-empty) (pvec-empty)))))
+         (ok-f32 (dw.column/ChunkFixedF32 3 (f32-vec-make 6 0.0) nil))
+         (ok-li (dw.column/ChunkListI64 (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 1 1) 2 2) (i64-vec-make 2 0) nil))
+         (ok-sd (dw.column/ChunkStrDict (i32-vec-make 2 0) (pvec-push (pvec-empty) "a") nil))
+         (odd-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt0 1
+                    (mk1 (dw.column/ChunkFixedF32 3 (f32-vec-make 7 0.0) nil) ok-li ok-sd))))
+         (bm-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt0 1
+                   (mk1 (dw.column/ChunkFixedF32 3 (f32-vec-make 6 0.0) (i64-vec-make 0 0)) ok-li ok-sd))))
+         (li-nm-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt0 1
+                      (mk1 ok-f32 (dw.column/ChunkListI64 (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 1 5) 2 2) (i64-vec-make 5 0) nil) ok-sd))))
+         (li-oob-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt0 1
+                       (mk1 ok-f32 (dw.column/ChunkListI64 (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 1 1) 2 10) (i64-vec-make 2 0) nil) ok-sd))))
+         (sd-oob-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt0 1
+                       (mk1 ok-f32 ok-li (dw.column/ChunkStrDict (i32-vec-set (i32-vec-make 2 0) 1 9) (pvec-push (pvec-empty) "a") nil)))))
+         ;; Compact 40 mixed FixedF32/ListI64/StrDict delta stripes (> 2,048 rows) and round-trip through ALNDW1!
+         (ing (w10-ingest-mix-40 sc-mix dt0 0 40 0))
+         (tot-rows (cdr ing))
+         (comp (dw.htap_delta/dw-delta-compact (car ing)))
+         (snap (dw.htap_delta/dw-delta-snapshot comp))
+         (sts (dw.column/dwtable-stripes snap))
+         (st0 (pvec-ref sts 0))
+         (chs0 (dw.column/dwstripe-chunks st0))
+         (grid-ok (and (fx= (pvec-len sts) 1) (fx= (pvec-len chs0) 2)
+                       (fx= (dw.column/dwtable-total-rows snap) tot-rows)
+                       (fx= (dw.column/dwchunk-rows (pvec-ref chs0 0)) 2048)
+                       (fx= (dw.column/dwchunk-rows (pvec-ref chs0 1)) (fx- tot-rows 2048))))
+         (alndw-ok (match (dw.format/dw-stripe-encode-codec sc-mix st0 (dw.format/CODEC-NONE))
+                     ((result/Err _) nil)
+                     ((result/Ok bs)
+                      (match (dw.format/dw-stripe-decode sc-mix bs (dw.format/TrustUntrusted))
+                        ((result/Err _) nil)
+                        ((result/Ok st-dec)
+                         (let* ((dchs (dw.column/dwstripe-chunks st-dec))
+                                (dc0 (pvec-ref dchs 0))
+                                (dc1 (pvec-ref dchs 1))
+                                (last-i (fx- (dw.column/dwchunk-rows dc1) 1)))
+                           (and (fx= (dw.column/dwstripe-rows st-dec) tot-rows)
+                                (fx= (pvec-len dchs) 2)
+                                (w10-check-mix-row dc0 0 0)
+                                (w10-check-mix-row dc0 2047 2047)
+                                (w10-check-mix-row dc1 0 2048)
+                                (w10-check-mix-row dc1 last-i (fx- tot-rows 1))))))))))
+    (and odd-rej bm-rej li-nm-rej li-oob-rej sd-oob-rej grid-ok alndw-ok)))
+
+;; Helper: encode a synthetic single-column FileMetaData for fast vs reference footer parity checks.
+(def- w10-mk-fmd ((nv i64) (rwsz i64) (dict i64) (gr i64) (with-enc bool) (path-nm (? str))
+                  (with-frows bool) (cc-extra-id i64) (cc-extra-val thrift_compact/Compact)) -> str
+  (let* ((root-se (thrift_compact/Fields (map-put (map-put (make-map) 4 (thrift_compact/Binary "r")) 5 (thrift_compact/Number 5 1))))
+         (col-se (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))))
+         (cm0 (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
+                 1 (thrift_compact/Number 5 2)) 4 (thrift_compact/Number 5 0))
+                 5 (thrift_compact/Number 6 nv)) 6 (thrift_compact/Number 6 rwsz))
+                 7 (thrift_compact/Number 6 16)) 9 (thrift_compact/Number 6 4)))
+         (cm1 (if with-enc (map-put cm0 2 (thrift_compact/Seq 9 5 (list (thrift_compact/Number 5 0)))) cm0))
+         (cm2 (if (null path-nm) cm1 (map-put cm1 3 (thrift_compact/Seq 9 8 (list (thrift_compact/Binary path-nm))))))
+         (cm (thrift_compact/Fields (if (fx>= dict 0) (map-put cm2 11 (thrift_compact/Number 6 dict)) cm2)))
+         (cc0 (map-put (make-map) 3 cm))
+         (cc (thrift_compact/Fields (if (fx> cc-extra-id 0) (map-put cc0 cc-extra-id cc-extra-val) cc0)))
+         (rg (thrift_compact/Fields (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (list cc))) 3 (thrift_compact/Number 6 gr))))
+         (f0 (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 1))
+                2 (thrift_compact/Seq 9 12 (list root-se col-se)))
+                4 (thrift_compact/Seq 9 12 (list rg))))
+         (f1 (if with-frows (map-put f0 3 (thrift_compact/Number 6 gr)) f0)))
+    (match (thrift_compact/encode (thrift_compact/Fields f1))
+      ((result/Ok b) b) ((result/Err _) ""))))
+
+;; Regressions for Parquet fast PLAIN RLE def-level verification and fast == reference footer parity.
+(def- w10-audit-parquet-deflevel-footer-ok () -> bool
+  (let* ((lf-opt (pqm/make-leaf (list "x") 0 2 0 1 0 (pqm/NoLogical) -1 -1))
+         (ch-opt (pqm/make-chunk lf-opt 0 1 4 64 4 -1 14 (pqm/no-stats) nil -1))
+         ;; Optional PLAIN page: RLE all-ones [0x02, 0x01] accepted; NULL [0x02, 0x00], empty dl=0, and invalid level 5 rejected!
+         (ok-rle (cat (bytes-u32 2) (bytes-byte 2) (bytes-byte 1) (bytes-u64 42)))
+         (null-rle (cat (bytes-u32 2) (bytes-byte 2) (bytes-byte 0) (bytes-u64 42)))
+         (bad-lvl (cat (bytes-u32 2) (bytes-byte 2) (bytes-byte 5) (bytes-u64 42)))
+         (empty-rle (cat (bytes-u32 0) (bytes-u64 42)))
+         (bp-ok-body (cat (bytes-u32 2) (bytes-byte 3) (bytes-byte 31)
+                          (bytes-u64 1) (bytes-u64 2) (bytes-u64 3) (bytes-u64 4) (bytes-u64 5)))
+         (bp-null-body (cat (bytes-u32 2) (bytes-byte 3) (bytes-byte 23)
+                            (bytes-u64 1) (bytes-u64 2) (bytes-u64 3) (bytes-u64 4) (bytes-u64 5)))
+         (rle-ok-dec (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 14 14 1) ok-rle) ch-opt 1))
+         (rle-ok (and (not (null rle-ok-dec)) (fx= (dw.column/dw-col-i64-at rle-ok-dec 0) 42)))
+         (rle-null-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 14 14 1) null-rle) ch-opt 1)))
+         (rle-bad-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 14 14 1) bad-lvl) ch-opt 1)))
+         (rle-empty-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 12 12 1) empty-rle) ch-opt 1)))
+         (bp-ok (not (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 46 46 5) bp-ok-body) ch-opt 5))))
+         (bp-null-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk (dw.schema/DwI64) (cat (w10-mk-ph 46 46 5) bp-null-body) ch-opt 5)))
+         ;; Footer parity: fast == reference on valid footers (incl. fid 7 column_index_length) & malformed rejections.
+         (no-x (thrift_compact/Missing))
+         (good-b (w10-mk-fmd 10 16 -1 10 t "x" t 0 no-x))
+         (good-ok (and (not (null (dw.parquet_footer_fast/dw-pq-open-footer-fast good-b 200)))
+                       (result/ok-p (pqm/open-footer-bytes good-b 200 4000000))))
+         (fid7-b (w10-mk-fmd 10 16 -1 10 t "x" t 7 (thrift_compact/Number 5 40)))
+         (fid7-ok (and (not (null (dw.parquet_footer_fast/dw-pq-open-footer-fast fid7-b 200)))
+                       (result/ok-p (pqm/open-footer-bytes fid7-b 200 4000000))))
+         (both-rej (lambda ((b str))
+                     (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast b 200))
+                          (result/err-p (pqm/open-footer-bytes b 200 4000000)))))
+         (nv-rej (both-rej (w10-mk-fmd 5 16 -1 10 t "x" t 0 no-x)))
+         (rwsz-rej (both-rej (w10-mk-fmd 10 -1 -1 10 t "x" t 0 no-x)))
+         (noenc-rej (both-rej (w10-mk-fmd 10 16 -1 10 nil "x" t 0 no-x)))
+         (badpath-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "y" t 0 no-x)))
+         (nofrows-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "x" nil 0 no-x)))
+         (fid9-rej (both-rej (w10-mk-fmd 10 16 -1 10 t "x" t 9 (thrift_compact/Binary "enc"))))
+         (dict-rej (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast (w10-mk-fmd 10 16 100 10 t "x" t 0 no-x) 200))
+                        (null (dw.parquet_footer_fast/dw-pq-open-footer-fast (w10-mk-fmd 10 16 10 10 t "x" t 0 no-x) 200)))))
+    (and rle-ok rle-null-rej rle-bad-rej rle-empty-rej bp-ok bp-null-rej
+         good-ok fid7-ok nv-rej rwsz-rej noenc-rej badpath-rej nofrows-rej fid9-rej dict-rej)))
+
+;; Helper: build `n` Thrift Compact flat SchemaElements (optionally duplicating "col_0" at the last leaf).
+(def- w10-wide-leaves ((i i64) (n i64) (dup-last bool) (acc (list thrift_compact/Compact)))
+                      -> (list thrift_compact/Compact)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((nm (if (and dup-last (fx= (fx+ i 1) n)) "col_0" (cat "col_" (str i)))))
+      (w10-wide-leaves (fx+ i 1) n dup-last
+                       (cons (thrift_compact/Fields
+                               (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2))
+                                                 3 (thrift_compact/Number 5 0))
+                                        4 (thrift_compact/Binary nm)))
+                             acc)))))
+
+;; Helper: build `n` matching Thrift Compact ColumnChunks for a wide-schema footer.
+(def- w10-wide-ccs ((i i64) (n i64) (acc (list thrift_compact/Compact))) -> (list thrift_compact/Compact)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((off (fx+ 4 (fx* i 16)))
+           (cm (thrift_compact/Fields
+                 (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
+                   1 (thrift_compact/Number 5 2))
+                   2 (thrift_compact/Seq 9 5 (list (thrift_compact/Number 5 0))))
+                   3 (thrift_compact/Seq 9 8 (list (thrift_compact/Binary (cat "col_" (str i))))))
+                   4 (thrift_compact/Number 5 0))
+                   5 (thrift_compact/Number 6 1))
+                   6 (thrift_compact/Number 6 16))
+                   7 (thrift_compact/Number 6 16))
+                   9 (thrift_compact/Number 6 off)))))
+      (w10-wide-ccs (fx+ i 1) n
+                    (cons (thrift_compact/Fields (map-put (map-put (make-map) 2 (thrift_compact/Number 6 off)) 3 cm))
+                          acc)))))
+
+;; Helper: encode an `n`-column flat Parquet FileMetaData footer for wide-schema testing.
+(def- w10-wide-footer ((n i64) (dup-last bool)) -> str
+  (let* ((root (thrift_compact/Fields (map-put (map-put (make-map) 4 (thrift_compact/Binary "r")) 5 (thrift_compact/Number 5 n))))
+         (rg (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (w10-wide-ccs 0 n nil)))
+                                                      2 (thrift_compact/Number 6 (fx* 16 n)))
+                                             3 (thrift_compact/Number 6 1)))))
+    (match (thrift_compact/encode
+             (thrift_compact/Fields
+               (map-put (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 1))
+                                          2 (thrift_compact/Seq 9 12 (cons root (w10-wide-leaves 0 n dup-last nil))))
+                                 3 (thrift_compact/Number 6 1))
+                        4 (thrift_compact/Seq 9 12 (list rg)))))
+      ((result/Ok b) b) ((result/Err _) ""))))
+
+;; Regression for O(N) map-based duplicate-leaf detection on a 10,000-column wide Parquet footer.
+(def- w10-audit-parquet-wide-footer-ok () -> bool
+  (let* ((f10k (w10-wide-footer 10000 nil))
+         (foff10k (fx+ 4 (fx* 16 10000)))
+         (p10k (dw.parquet_footer_fast/dw-pq-open-footer-fast f10k foff10k))
+         (ok10k (and (not (null p10k)) (fx= (len (pqm/file-leaves p10k)) 10000)))
+         (fdup (w10-wide-footer 2000 t))
+         (dup-rej (null (dw.parquet_footer_fast/dw-pq-open-footer-fast fdup (fx+ 4 (fx* 16 2000))))))
+    (and ok10k dup-rej)))
+
+;; Helper: fill `n` i64 ids `[base .. base+n)` into affine vector `v`.
+(def- w10-fill-ids ((v !i64-vec) (base i64) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (w10-fill-ids (i64-vec-set v i (fx+ base i)) base (fx+ i 1) n)))
+
+;; Helper: fill `n` rows of `dim`-wide FixedF32 embeddings with distinct row/slot markers.
+(def- w10-fill-emb-mark ((v !f32-vec) (base i64) (i i64) (n i64) (dim i64)) -> f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((g (fx+ base i))
+           (off (fx* i dim))
+           ((v1 !f32-vec) (f32-vec-set v off (f64 (fxmod g 4096))))
+           ((v2 !f32-vec) (f32-vec-set v1 (fx+ off (fx- dim 1)) (f64+ (f64 (fxmod g 1024)) 0.5))))
+      (w10-fill-emb-mark v2 base (fx+ i 1) n dim))))
+
+;; Helper: encode and untrusted-decode every stripe in `sts`, returning total decoded rows or -1 on error.
+(def- w10-alndw-roundtrip-all ((sc dw.schema/DwSchema) (sts (pvec dw.column/DwStripe)) (si i64) (rows-acc i64)) -> i64
+  (if (fx>= si (pvec-len sts))
+    rows-acc
+    (let ((st (pvec-ref sts si)))
+      (match (dw.format/dw-stripe-encode-codec sc st (dw.format/CODEC-NONE))
+        ((result/Err _) -1)
+        ((result/Ok bs)
+         (match (dw.format/dw-stripe-decode sc bs (dw.format/TrustUntrusted))
+           ((result/Err _) -1)
+           ((result/Ok dec)
+            (if (fx= (dw.column/dwstripe-rows dec) (dw.column/dwstripe-rows st))
+              (w10-alndw-roundtrip-all sc sts (fx+ si 1) (fx+ rows-acc (dw.column/dwstripe-rows dec)))
+              -1))))))))
+
+;; Helper: ingest `k` identical-shape 2,048-row delta stripes built by `mk-fn` into `dt`.
+(def- w10-ingest-k ((dt dw.htap_delta/DwDeltaTable) (i i64) (k i64) (mk-fn (fn (i64) dw.column/DwStripe)))
+                   -> dw.htap_delta/DwDeltaTable
+  (if (fx>= i k)
+    dt
+    (match (dw.htap_delta/dw-delta-ingest-stripe dt (fx+ i 1) (mk-fn (fx* i 2048)))
+      ((result/Ok d) (w10-ingest-k d (fx+ i 1) k mk-fn))
+      ((result/Err _) (error "w10 bytecap ingest")))))
+
+;; Helper: build `n` 1,000-byte strings tagged with global row index for plain-scalar StrView byte-cap test.
+(def- w10-mk-1k-strs ((base i64) (i i64) (n i64) (pad str) (acc (pvec str))) -> (pvec str)
+  (if (fx>= i n)
+    acc
+    (let ((s (cat "r" (str (fx+ base i)) "-")))
+      (w10-mk-1k-strs base (fx+ i 1) n pad (pvec-push acc (cat s (sub pad 0 (fx- 1000 (len s)))))))))
+
+;; Helper: fill ListI64 offsets for `n` rows of fixed `elen` elements each.
+(def- w10-fill-list-offs ((o !i64-vec) (i i64) (n i64) (elen i64)) -> i64-vec
+  (if (fx> i n) o (w10-fill-list-offs (i64-vec-set o i (fx* i elen)) (fx+ i 1) n elen)))
+
+;; Regressions for HTAP byte-capped compaction across FixedF32(768), plain StrView, 32 MiB multi-col, and ListI64.
+(def- w10-audit-htap-bytecap-ok () -> bool
+  (let* ((t0 (i64-vec-make 0 0))
+         ;; 1. Four 2,048-row 768-dim FixedF32 stripes (8,192 rows, ~25.2 MiB) -> 2 stripes (5,461 + 2,731), all ALNDW1-ok!
+         (sc768 (match (dw.schema/dw-make-schema "emb768"
+                         (dw.schema/dw-pvec-from-list
+                           (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                                 (dw.schema/make-dwcoldef "emb" (dw.schema/DwFixedF32 768) nil)))
+                         (pvec-empty))
+                  ((result/Ok s0) s0) ((result/Err _) (error "sc768"))))
+         (dt768 (w10-ingest-k (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc768 (pvec-empty)) 0 100)
+                  0 4
+                  (lambda ((base i64)) -> dw.column/DwStripe
+                    (let ((ch (dw.column/make-dwchunk 2048
+                                (dw.schema/dw-pvec-from-list
+                                  (list (dw.column/ChunkI64 (w10-fill-ids (i64-vec-make 2048 0) base 0 2048) nil)
+                                        (dw.column/ChunkFixedF32 768 (w10-fill-emb-mark (f32-vec-make (fx* 2048 768) 0.0) base 0 2048 768) nil))))))
+                      (dw.column/dw-stripe-from-chunks t0 sc768 (pvec-push (pvec-empty) ch) 0)))))
+         (sts768 (dw.column/dwtable-stripes (dw.htap_delta/dw-delta-snapshot (dw.htap_delta/dw-delta-compact dt768))))
+         (ok768 (and (fx= (pvec-len sts768) 2)
+                     (fx= (dw.column/dwstripe-rows (pvec-ref sts768 0)) 5461)
+                     (fx= (dw.column/dwstripe-rows (pvec-ref sts768 1)) 2731)
+                     (fx= (w10-alndw-roundtrip-all sc768 sts768 0 0) 8192)
+                     (match (dw.format/dw-stripe-encode-codec sc768 (pvec-ref sts768 1) (dw.format/CODEC-NONE))
+                       ((result/Ok bs)
+                        (match (dw.format/dw-stripe-decode sc768 bs (dw.format/TrustUntrusted))
+                          ((result/Ok dec)
+                           (let* ((c0 (pvec-ref (dw.column/dwstripe-chunks dec) 0))
+                                  (cols (dw.column/dwchunk-cols c0)))
+                             (and (fx= (dw.column/dw-col-i64-at (pvec-ref cols 0) 0) 5461)
+                                  (match (pvec-ref cols 1)
+                                    ((dw.column/ChunkFixedF32 _ fv _)
+                                     (and (f64= (f32-vec-ref fv 0) (f64 (fxmod 5461 4096)))
+                                          (f64= (f32-vec-ref fv 767) (f64+ (f64 (fxmod 5461 1024)) 0.5))))
+                                    (_ nil)))))
+                          (_ nil)))
+                       (_ nil))))
+         ;; 2. Plain scalar table: 10 x 2,048 rows of 1,000B StrView (~20.6 MiB > 16 MiB) -> 2 stripes, all ALNDW1-ok!
+         (scsv (match (dw.schema/dw-make-schema "sv1k"
+                        (dw.schema/dw-pvec-from-list
+                          (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                                (dw.schema/make-dwcoldef "s" (dw.schema/DwStrView) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "scsv"))))
+         (pad (bytes-from-tvec (u8-vec-make 1000 120) 0 1000))
+         (dtsv (w10-ingest-k (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes scsv (pvec-empty)) 0 100)
+                 0 10
+                 (lambda ((base i64)) -> dw.column/DwStripe
+                   (let ((ch (dw.column/make-dwchunk 2048
+                               (dw.schema/dw-pvec-from-list
+                                 (list (dw.column/ChunkI64 (w10-fill-ids (i64-vec-make 2048 0) base 0 2048) nil)
+                                       (dw.column/dw-col-make-str-view (w10-mk-1k-strs base 0 2048 pad (pvec-empty)) nil))))))
+                     (dw.column/dw-stripe-from-chunks t0 scsv (pvec-push (pvec-empty) ch) 0)))))
+         (stssv (dw.column/dwtable-stripes (dw.htap_delta/dw-delta-snapshot (dw.htap_delta/dw-delta-compact dtsv))))
+         (oksv (and (fx= (pvec-len stssv) 2)
+                    (fx= (w10-alndw-roundtrip-all scsv stssv 0 0) 20480)))
+         ;; 3. Aggregate 32 MiB stripe cap: 3 x FixedF32(512) x 5 x 2,048 rows (each col <= 16 MiB at 8,192 rows, agg > 32 MiB)!
+         (sc32 (match (dw.schema/dw-make-schema "agg32"
+                        (dw.schema/dw-pvec-from-list
+                          (list (dw.schema/make-dwcoldef "e0" (dw.schema/DwFixedF32 512) nil)
+                                (dw.schema/make-dwcoldef "e1" (dw.schema/DwFixedF32 512) nil)
+                                (dw.schema/make-dwcoldef "e2" (dw.schema/DwFixedF32 512) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "sc32"))))
+         (z512 (f32-vec-make (fx* 2048 512) 1.0))
+         (ch32 (dw.column/make-dwchunk 2048
+                 (dw.schema/dw-pvec-from-list
+                   (list (dw.column/ChunkFixedF32 512 z512 nil)
+                         (dw.column/ChunkFixedF32 512 z512 nil)
+                         (dw.column/ChunkFixedF32 512 z512 nil)))))
+         (st32-in (dw.column/dw-stripe-from-chunks t0 sc32 (pvec-push (pvec-empty) ch32) 0))
+         (dt32 (w10-ingest-k (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc32 (pvec-empty)) 0 100)
+                 0 5 (lambda ((_b i64)) -> dw.column/DwStripe st32-in)))
+         (sts32 (dw.column/dwtable-stripes (dw.htap_delta/dw-delta-snapshot (dw.htap_delta/dw-delta-compact dt32))))
+         (ok32 (and (fx= (pvec-len sts32) 2)
+                    (fx= (dw.column/dwstripe-rows (pvec-ref sts32 0)) 5461)
+                    (fx= (dw.column/dwstripe-rows (pvec-ref sts32 1)) 4779)
+                    (fx= (w10-alndw-roundtrip-all sc32 sts32 0 0) 10240)))
+         ;; 4. ListI64 16 MiB cap: 6 x 2,048 rows x 256 i64s/row (~25.2 MiB) -> 2 stripes, all ALNDW1-ok!
+         (scli (match (dw.schema/dw-make-schema "li256"
+                        (dw.schema/dw-pvec-from-list
+                          (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                                (dw.schema/make-dwcoldef "xs" (dw.schema/DwListI64) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "scli"))))
+         (lo256 (w10-fill-list-offs (i64-vec-make 2049 0) 0 2048 256))
+         (lv256 (i64-vec-make (fx* 2048 256) 7))
+         (chli (dw.column/make-dwchunk 2048
+                 (dw.schema/dw-pvec-from-list
+                   (list (dw.column/ChunkI64 (i64-vec-make 2048 1) nil)
+                         (dw.column/ChunkListI64 lo256 lv256 nil)))))
+         (stli-in (dw.column/dw-stripe-from-chunks t0 scli (pvec-push (pvec-empty) chli) 0))
+         (dtli (w10-ingest-k (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes scli (pvec-empty)) 0 100)
+                 0 6 (lambda ((_b i64)) -> dw.column/DwStripe stli-in)))
+         (stsli (dw.column/dwtable-stripes (dw.htap_delta/dw-delta-snapshot (dw.htap_delta/dw-delta-compact dtli))))
+         (okli (and (fx= (pvec-len stsli) 2)
+                    (fx= (w10-alndw-roundtrip-all scli stsli 0 0) 12288))))
+    (and ok768 oksv ok32 okli)))
+
 ;; ---------------------------------------------------------------------------
 ;; Suite 24: Wave 9A-9D Verification (22/22 PTX Kernels, HTAP Delta-Stripe,
 ;;           Multi-File Iceberg Pushdown & Wave 9A Dynamic Engine Fast Paths)
@@ -2591,7 +2996,9 @@
                       (w7-check-aql-parity cfg tabs "(query :from p :join ((semi q :on (= p.k q.qk))) :select (k v) :order ((desc v)) :limit 2)")
                       (w7-check-aql-parity cfg tabs "(query :from p :join ((anti q :on (= p.k q.qk))) :select ((count *)))"))))
     (check "w9-htap-delta-iceberg-22ptx-aql"
-           (and ptx-ok htap-ok ice-ok w9a-ok (w10-audit-bitset-htap-ok) (w10-audit-parquet-bounds-ok)))))
+           (and ptx-ok htap-ok ice-ok w9a-ok (w10-audit-bitset-htap-ok) (w10-audit-parquet-bounds-ok)
+                (w10-audit-htap-compact-nonrow-ok) (w10-audit-parquet-deflevel-footer-ok)
+                (w10-audit-parquet-wide-footer-ok) (w10-audit-htap-bytecap-ok)))))
 
 ;; W10-1 helpers: exact CountStar / key / row parity (ref == vec == par T=1/4/8) for
 ;; filtered single-key SEMI / ANTI / NULL-AWARE ANTI joins (Q4/Q21 shape).
