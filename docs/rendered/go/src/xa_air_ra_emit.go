@@ -773,10 +773,7 @@ func xaAirRaAllocateFastOpts(mfn any, target any, needMovesP any) any {
 	blkSpans := nth(13, scan)
 	clobMap := xaAirRaBuildClobMap(target, spList, callList, clobList)
 	csps := xaAirRaCspPositions(order, blks, blkSpans, nil)
-	allowGcP := ((!(alVecRef(mfn, 4) == nil)) ||
-		(!(alVecRef(mfn, 5) == nil)) ||
-		(!(spList == nil)) ||
-		(!(csps == nil)))
+	allowGcP := xaAirRaAllowGcSpillP(mfn, true, spList)
 	ares := xaAirRaFastAssignSafe(
 		vregs,
 		0,

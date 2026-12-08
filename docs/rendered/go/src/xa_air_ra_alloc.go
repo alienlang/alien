@@ -4284,9 +4284,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 		ivs := xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target)
 		sortedIvs := xaAirRaSort(ivs, alSym("iv-start"))
 		clobMap := xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo))
-		allowGcP := ((!(alVecRef(mfn, 4) == nil)) ||
-			(!(xaAirRaIvinfoSafepoints(ivinfo) == nil)) ||
-			(!(xaAirRaIvinfoCsps(ivinfo) == nil)))
+		allowGcP := xaAirRaAllowGcSpillP(mfn, nil, xaAirRaIvinfoSafepoints(ivinfo))
 		allowRawRootP := ((!alTruthy(allowGcP)) && (!alTruthy(xaAirRaMfnMayStageP(mfn))))
 		st := xaAirRaLsLoop(
 			sortedIvs,
@@ -4322,10 +4320,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 			ivs := xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target)
 			sortedIvs := xaAirRaSort(ivs, alSym("iv-start"))
 			clobMap := xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo))
-			allowGcP := ((!(alVecRef(mfn, 4) == nil)) ||
-				(!(alVecRef(mfn, 5) == nil)) ||
-				(!(xaAirRaIvinfoSafepoints(ivinfo) == nil)) ||
-				(!(xaAirRaIvinfoCsps(ivinfo) == nil)))
+			allowGcP := xaAirRaAllowGcSpillP(mfn, true, xaAirRaIvinfoSafepoints(ivinfo))
 			allowRawRootP := ((!alTruthy(allowGcP)) && (!alTruthy(xaAirRaMfnMayStageP(mfn))))
 			st := xaAirRaLsLoop(
 				sortedIvs,

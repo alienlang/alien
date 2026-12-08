@@ -2564,9 +2564,7 @@
            (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
            (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
            (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
-           (allow-gc-p (or (not (null (vec-ref mfn 4)))
-                           (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                           (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
+           (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn nil (xa-air-ra-ivinfo-safepoints ivinfo)))
            (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
            (st (xa-air-ra-ls-loop sorted-ivs
                  (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t nil sorted-ivs)
@@ -2587,10 +2585,7 @@
                (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
                (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
                (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
-               (allow-gc-p (or (not (null (vec-ref mfn 4)))
-                               (not (null (vec-ref mfn 5)))
-                               (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                               (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
+               (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn t (xa-air-ra-ivinfo-safepoints ivinfo)))
                (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
                (st (xa-air-ra-ls-loop sorted-ivs
                      (xa-air-ra-lx-loop-cx
