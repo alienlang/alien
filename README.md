@@ -65,12 +65,23 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** SQLite, LMDB, RocksDB, Valkey, `hnswlib`, FTS5 ([Details, code & benchmarks](#2-database-aliendb) · [Guide](docs/ALIEN-DB-GUIDE.md))
 - **Highlights:**
   - **14,323 TPS** durable TPCB with `fsync` (**1.6x-1.7x** PostgreSQL 17.2)
-  - **262.9k** async ops/s and **6,330** `fsync` 2PC transfers/s on an 8-shard cluster
-  - **3.72x** faster 10M-row WAL bulk ingest than RocksDB (**1.40x** LMDB no-WAL)
-  - **8.3x-17.2x** faster embedded lookups, **55x** faster BM25, plus **1.39x** vector & **2.2x** JSONB queries
-  - **84.25 KiB** Wasm edge DB (**48x-66x** faster than `sql.js`) with **8.7x-13.2x** faster WAL reloads
+  - **8-shard cluster:**
+    - **262.9k** async ops/s
+    - **6,330** `fsync` 2PC transfers/s
+  - **10M-row bulk ingest:**
+    - **3.72x** faster WAL bulk ingest than RocksDB
+    - **1.40x** faster no-WAL bulk ingest than LMDB
+  - **Embedded & multimodal queries:**
+    - **8.3x-17.2x** faster embedded lookups
+    - **55x** faster BM25 full-text search
+    - **1.39x** faster vector search
+    - **2.2x** faster `JSONB` queries
+  - **Wasm edge DB:**
+    - **84.25 KiB** gzip Wasm binary (**48x-66x** faster than `sql.js`)
+    - **8.7x-13.2x** faster WAL reloads
   - Live Zero-ETL HTAP (**53.4x** faster than rebuild)
-  - **396** public proofs (**30** on extracted code) and **12,600** chaos trials
+  - **396** public Lean 4 proofs (**30** on extracted code)
+  - **12,600** chaos trials
 
 <br>
 
@@ -88,13 +99,15 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - **Full-stack AlienMVC (`211 LOC`, 2.4x-2.5x smaller than Go/Raw):**
     - **33.2k req/s** SSR (**5.8x** lower RAM & p99 than Bun)
-    - **152.1k req/s** Bearer JSON and **122.0k req/s** MVCC writes
+    - **152.1k req/s** Bearer JSON
+    - **122.0k req/s** MVCC writes
   - **Core server throughput:**
     - **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)
     - **574.8k RPC/s** (**4.1%** faster than C, **1.17x** Go)
     - **110.4k pages/s** SSR (**1.23x** C, **18.0x** Go)
     - TLS 1.3 + H2 **1.28x** Go at **2.64x** less RAM
-  - XSS-immune `SafeHtml` by construction and **582** public Lean 4 proofs.
+  - XSS-immune `SafeHtml` by construction
+  - **631** public Lean 4 proofs
 
 <br>
 
@@ -110,8 +123,12 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
-  - **0.18 ms** iOS / **0.30 ms** Android touch-to-frame (**45x** / **28x** under the **8.33 ms** 120 Hz budget).
-  - **68x** faster iOS & **651x** faster Android live diff edits (**0.82 ms** on-device) with preserved 2.4x pinch-zoom & likes.
+  - **iOS 26.2:**
+    - **0.18 ms** touch-to-frame (**45x** under the **8.33 ms** 120 Hz budget)
+    - **68x** faster live diff edits (**40.0 ms** vs `2.70 s` warm `swiftc`) with preserved 2.4x pinch-zoom & likes
+  - **Android 15:**
+    - **0.30 ms** touch-to-frame (**28x** under the **8.33 ms** 120 Hz budget)
+    - **651x** faster live diff edits (**0.82 ms** on-device, **9.1 ms** total vs `5.95 s` Android SDK) with preserved 2.4x pinch-zoom & likes
 
 <br>
 
@@ -128,9 +145,14 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Alternative to:** PyTorch, Triton, CUDA C++, NCCL glue ([Details, code & benchmarks](#5-machine-learning-alien-ml) · [Guide](docs/ML-GUIDE.md))
 - **Highlights:**
   - **A100-80GB Llama-3 (1B/3B/8B):** up to **4.18x** faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins)
-  - **4xA100 multi-GPU:** **1.05x-3.70x** faster TP2/TP4 Llama-3 8B and **1.005x** on 16-layer DP4 FSDP training
+  - **4xA100 multi-GPU:**
+    - **1.05x-3.70x** faster TP2/TP4 Llama-3 8B inference
+    - **1.005x** on 16-layer DP4 FSDP training
   - **Pre-training:** faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**) on parity-verified GPT
-  - **CPU LLM serving & training:** **1.07x-2.70x** faster than PyTorch (**1.08x-4.27x** `llama.cpp`), **2.57x** faster MiniGPT training
+  - **CPU LLM serving & training:**
+    - **1.07x-2.70x** faster Llama-3 serving than PyTorch CPU
+    - **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp`
+    - **2.57x** faster CPU MiniGPT training
   - **352** Lean 4 GPU safety proofs
 
 <br>
@@ -151,7 +173,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - ClickBench up to **60x** faster than ClickHouse
   - Out-of-core disk spill in **2.4x** less RAM than DuckDB without OOM
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with direct-on-disk `io_uring` Parquet
-  - **`<90 KiB`** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm) and **148** public (**155** total) [Lean 4 proofs](bench/verify/dw/DwOptProofs.lean)
+  - **`<90 KiB`** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm)
+  - **148** public (**155** total) [Lean 4 proofs](bench/verify/dw/DwOptProofs.lean)
 
 <br>
 
@@ -167,9 +190,13 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** C microkernels, Go/Node IPC glue, POSIX ambient authority ([Details, code & benchmarks](#7-operating-system-alienos) · [API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Formal](docs/ALIEN-OS-FORMAL.md))
 - **Highlights:**
-  - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux processes) with **203.5 us** warm KVM reset.
-  - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux and Ring-0 `/dev/kvm` syscalls up to **8.4%** faster than GCC `-O3`.
-  - Zero ambient authority, **538 KiB** zero-import Wasm32 kernel, **215** public Lean 4 proofs, and **1,412** negative exploit tests.
+  - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux processes)
+  - **203.5 us** warm KVM reset
+  - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux
+  - Ring-0 `/dev/kvm` syscalls up to **8.4%** faster than GCC `-O3`
+  - Zero ambient authority with a **538 KiB** zero-import Wasm32 kernel
+  - **215** public Lean 4 proofs
+  - **1,412** negative exploit tests
 
 <br>
 
@@ -187,8 +214,11 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - **153 us** full 720p page render (**6,536 FPS**, **1.73x** C11, **1.93x** Rust, **10.7x** V8)
   - **349 us** cold page load (**3.38x** faster than HTML5+CSS4)
-  - Hardware-isolated multi-tab recycling (**35 us**, **3.5x-14.6x** faster) and compiled Legacy JS beating V8 & JSC.
-  - **`555 KiB`** zero-import Wasm32 core, **203** public Lean 4 security proofs, and **2.5M** fuzz trials.
+  - **35 us** hardware-isolated 20-domain multi-tab recycling (**3.5x-14.6x** faster)
+  - Compiled Legacy JS beating Node V8 & Bun JSC
+  - **`555 KiB`** zero-import Wasm32 core
+  - **203** public Lean 4 security proofs
+  - **2.5M** fuzz trials
 
 > **Effortless Bug Prevention Across the Stack:** Pure, immutable defaults let short function contracts machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
@@ -209,13 +239,21 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **9.8x–47.6x faster** than C `-O2` / Rust `-O` (**~45 ms** cold); beats C `-O2`, Rust `-O` (**1.9x–5.6x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison).
+- **Fast Compilation & Native Speed:**
+  - Compiles **9.8x–47.6x faster** than C `-O2` / Rust `-O` (**~45 ms** cold)
+  - Beats C `-O2`, Rust `-O` (**1.9x–5.6x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~45 ms** cold compiles.
+- **Zero Syntax Overhead & Lowest Token Cost:**
+  - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
+  - **2.0x–2.5x fewer LOC** than Go, Rust, and C
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
-- **Lock-Free Parallelism & Green Actors (`--acr`)**: **71.5 ns/hop** ping-pong, **658.3k req/s** HTTP/1.1, and **0.89 KB/actor** at 50k actors (beats Go **1.3x–3.2x**, Erlang **2.8x–8.4x**, and Node **1.3x–5.4x**; [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)).
+- **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
+  - **658.3k req/s** HTTP/1.1 keep-alive
+  - **0.89 KB/actor** at 50k actors
+  - **71.5 ns/hop** actor ping-pong
+  - Beats Go **1.3x–3.2x**, Erlang **2.8x–8.4x**, and Node **1.3x–5.4x**
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:**
   - Emits **355-384 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
@@ -225,7 +263,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **187-module** compiler (**167** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 - **Built-in Cryptography (new & still hardening):**
   - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
-  - **1.8x-3.3x** faster than OpenSSL 3.5.9 (up to **4.6x** Go) on 1-core ML-KEM/ML-DSA; **1,435 MB/s** SHA-256 ([benchmarks](bench/crypto/README.md)).
+  - **1.8x-3.3x** faster than OpenSSL 3.5.9 (up to **4.6x** Go) on 1-core ML-KEM/ML-DSA ([benchmarks](bench/crypto/README.md)).
+  - **1,435 MB/s** SHA-256 throughput.
   - X25519 at **16,302 ops/s**, **1.11x** OpenSSL and **1.47x** Go on one x86-64 core.
   - Constant-time checked on x86-64 and AArch64 machine IR, for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
   - *Not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
@@ -346,27 +385,39 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **14,323 TPS** durable TPCB with `fsync` (**1.6x-1.7x** PostgreSQL 17.2)
-  - **262.9k** async point ops/s and **6,330** `fsync` 2PC transfers/s on an 8-shard cluster
+  - **262.9k** async point ops/s on an 8-shard cluster
+  - **6,330** `fsync` 2PC transfers/s on an 8-shard cluster
   - **3.72x** faster 10M-row WAL-logged load than RocksDB (**2,897** vs `10,770 ms`)
   - **1.40x** faster 10M-row no-WAL bulk ingest than LMDB (**2,119** vs `2,964 ms`, durable at `fdatasync` checkpoints)
-  - **8.3x-17.2x** faster embedded PK lookups than LMDB/SQLite/RocksDB and **7.7x** faster 1M columnar agg than DuckDB
-  - **55x** faster BM25 full-text than FTS5, **1.39x** faster vector search than `hnswlib`, and **2.2x** faster `JSONB` than SQLite
+  - **8.3x-17.2x** faster embedded PK lookups than LMDB/SQLite/RocksDB
+  - **7.7x** faster 1M columnar aggregation than DuckDB
+  - **55x** faster BM25 full-text search than FTS5
+  - **1.39x** faster vector search than `hnswlib`
+  - **2.2x** faster `JSONB` queries than SQLite
   - **48x-66x** faster Wasm PK lookups than `sql.js` across Node and Bun
-  - **8.7x-13.2x** faster Wasm WAL cold reloads from `ADBW` v3 binary snapshots, with **44.7x** less write amplification per commit than a `sql.js` export
+  - **8.7x-13.2x** faster Wasm WAL cold reloads from `ADBW` v3 binary snapshots
+  - **44.7x** less Wasm WAL write amplification per commit than a `sql.js` export
 - **Machine-checked safety & crash resilience:**
   - **396 public proofs**, **0 `sorry`**:
     - **356** sealed Lean 4.36.0 model theorems ([`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean))
     - **30** theorems over real `alien-lean`-extracted library code, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
     - **10** `--verify` contracts
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
-  - Verified across **12,600** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults), **4,700+** fuzz seeds, live `kill -9` Raft/2PC/Jepsen runs, and **71** CI suites (`make test-db`).
+  - **12,600** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
+  - **4,700+** fuzz seeds
+  - **71** CI test suites (`make test-db`)
 - **Engine capabilities:**
-  - Cost-based `aql_opt` query optimizer and live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild across 8 shards)
+  - Cost-based `aql_opt` query optimizer
+  - Live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild across 8 shards)
   - Online vacuum (**78.7%** smaller file after deleting 80% of rows)
-  - Copy-on-write `branch` forks with time travel and 3-way merge, plus encrypted backups (ChaCha20-Poly1305 or AES-256-GCM-SIV, **~150 MB/s**).
-  - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`).
+  - Copy-on-write `branch` forks with time travel and 3-way merge
+  - Encrypted backups via ChaCha20-Poly1305 or AES-256-GCM-SIV (**~150 MB/s**)
+  - HNSW/SQ8 vector search, BM25 full-text, and `JSONB`/GIN indexing
+  - Live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`)
 - **Built for anything from mobile apps to web-scale services:**
-  - **Mobile & browser core:** **27-module** lite profile (**84.25 KiB** gzip `wasm32` via native `--wasm-strip`, zero JS glue; **190.8 KiB** gzip arm64 C-ABI) with crash-safe browser Wasm WAL persistence.
+  - **Mobile & browser core (27-module lite profile, crash-safe browser Wasm WAL):**
+    - **84.25 KiB** gzip `wasm32` via native `--wasm-strip` (zero JS glue)
+    - **190.8 KiB** gzip arm64 C-ABI
   - **Opt-in extensions:** **46** modular extensions (`embed_wasm_wal`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**10.2x-15.2x** on 8 shards), distributed joins, and live change streams.
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service (on-disk `pager_schema` rows, live reactive stats, encrypted backups) and an offline-first Wasm ledger for Node and Bun, both run in CI.
@@ -389,11 +440,13 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **Pager 1M rows / 16 MiB (single-row load):** AlienDB **721.8 ms** (write buffer) vs RocksDB `906.5 ms`, LMDB `1,823.5 ms`, SQLite3 `2,173.5 ms`
   - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **441.5 ms** (batch path) vs LMDB `825.5 ms`, SQLite3 `1,679.3 ms`, RocksDB `3,977.1 ms`
   - **Pager 1M (200k random updates):** AlienDB **131.0 ms** vs RocksDB `193.1 ms`, LMDB `579.0 ms`, SQLite3 `1,295.6 ms`
-  - **Pager 10M rows / 16 MiB (load):** AlienDB **2,897 ms** WAL-logged vs RocksDB `10,770 ms`; with no WAL on either side, opt-in no-WAL **2,119 ms** vs LMDB `2,964 ms` (`MDB_NOSYNC`, 9 paired rounds, all 9 won)
+  - **Pager 10M rows / 16 MiB (WAL-logged load):** AlienDB **2,897 ms** vs RocksDB `10,770 ms`
+  - **Pager 10M rows / 16 MiB (no-WAL load):** AlienDB **2,119 ms** (opt-in no-WAL) vs LMDB `2,964 ms` (`MDB_NOSYNC`, 9 paired rounds, all 9 won)
 - **Vector, Full-Text & JSONB**
   - **HNSW (10k x 128-d top-10):** AlienDB **23,528 QPS** vs `hnswlib` `16,866 QPS`
   - **BM25 (1-term top-10, 20k docs):** AlienDB **312,379 QPS** vs SQLite3 FTS5 `5,682 QPS`
-  - **JSONB GIN `@>` (10k docs):** AlienDB **734 ns** general GIN vs SQLite3 `1,636 ns` (`json_tree`), **341 ns** composite vs `508 ns`
+  - **JSONB GIN `@>` (10k docs, general):** AlienDB **734 ns** vs SQLite3 `1,636 ns` (`json_tree`)
+  - **JSONB GIN `@>` (10k docs, composite):** AlienDB **341 ns** vs SQLite3 `508 ns`
   - **JSONB path-expression equality (10k docs):** AlienDB **317 ns** vs SQLite3 3.54.1 `705 ns`
 - **Distributed RPC & Edge `wasm32`**
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
@@ -490,7 +543,9 @@ $$;
 **AlienWeb (`lib/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
 
 - **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md) ([MVC benchmarks](bench/web/mvc/README.md)):**
-  - **45** AlienMVC modules (**143** Lean proofs in [`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)) cut a full-stack board app to **211 LOC** (**2.4x-2.5x** smaller than Go/Raw), with SSE/WebSocket live views and `wasm32` browser RPC included.
+  - **45** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
+  - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
+  - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
   - **33.2k req/s** full-stack SSR (**6.91x** Go; **5.8x** lower RAM & p99 than Bun at `26.7 MB`)
   - **152.1k req/s** Bearer JSON (**1.18x** Bun, **2.37x** Go)
   - **122.0k req/s** MVCC writes (**1.93x** lower p99 than Go)
@@ -590,10 +645,12 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 - **Sub-millisecond 120 Hz frames & stateful live edits:**
   - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):**
-    - **0.18 ms** gesture p50 (**45x** under **8.33 ms** 120 Hz) and **0.24 ms** 10K scroll
+    - **0.18 ms** gesture p50 (**45x** under the **8.33 ms** 120 Hz budget)
+    - **0.24 ms** 10K scroll frame time
     - **40.0 ms** live diff edit-to-patch (**68x** faster than warm `swiftc` at `2.70 s`)
   - **Android 15 (`AlienPic`, SDK 35):**
-    - **0.30 ms** gesture p50 (**28x** under **8.33 ms** 120 Hz) and **0.44 ms** 10K scroll
+    - **0.30 ms** gesture p50 (**28x** under the **8.33 ms** 120 Hz budget)
+    - **0.44 ms** 10K scroll frame time
     - **9.1 ms** live diff edit-to-patch (**0.82 ms** on-device, **17.3 ms** over `adb`, **651x** faster than Android SDK at `5.95 s`)
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
@@ -722,14 +779,21 @@ fun view(s: State): Any? {
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
-  - Speedups across all precisions: **1.03x-1.28x** BF16, **1.03x-1.45x** FP32, **1.11x-2.18x** W8A16, and **1.19x-4.18x** W4A16.
+  - **Speedups across all precisions:**
+    - **1.03x-1.28x** BF16
+    - **1.03x-1.45x** FP32
+    - **1.11x-2.18x** W8A16
+    - **1.19x-4.18x** W4A16
 - **Multi-GPU & whole-model training:**
-  - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4 and matches 16-layer DP4 FSDP training (**1.005x**).
-  - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json)).
+  - **1.05x-3.70x** faster Llama-3 8B inference on 4xA100 TP2/TP4
+  - **1.005x** on 16-layer DP4 FSDP training on 4xA100
+  - Parity-verified GPT pre-training faster than PyTorch 2.17 (**1.007x**) and JAX 0.12.1 (**1.057x**; BF16 parity in progress, [results](bench/ml/results_a100_train.json))
 - **CPU LLM serving & training:**
-  - **1.07x-2.70x** faster Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**; `B=4` up to **1.95x**).
+  - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
+  - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
   - **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` (`Q4_0` at ~half RSS)
-  - **2.57x** faster MiniGPT training and **2.36x** faster GPT-2 decode on CPU
+  - **2.57x** faster MiniGPT training on CPU
+  - **2.36x** faster GPT-2 decode on CPU
 - **Pure models to PTX, Metal & Vulkan:**
   - `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, and Metal/Vulkan compute.
   - Direct PTX 7.x `deftile` GPU kernels (**83** PTX modules / **445** zero-spill kernels on `sm_80`/`sm_90`) with zero LLVM or CUDA SDK.
@@ -813,15 +877,20 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
   - Full 22-query TPC-H SF1 faster than DuckDB (**1,180** vs `1,258 ms`)
   - ClickBench up to **60x** faster than ClickHouse
   - **2.0x-56x** faster Core OLAP queries
-  - Direct-on-disk `io_uring` Parquet pushdown and out-of-core disk-spilling HashAgg using **2.4x** less RAM than DuckDB without OOM.
-  - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML.
+  - Direct-on-disk `io_uring` Parquet predicate and projection pushdown
+  - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB without OOM
+  - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
 - **Verified optimizer & lakehouse:**
-  - **143** public (**149** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, and jagged CSR bounds.
-  - Backed by **2,500** 4-oracle DuckDB fuzz trials and **32** test suites.
+  - **148** public (**155** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, GPU slab alignment, and jagged CSR bounds
+  - **2,500** 4-oracle DuckDB fuzz trials
+  - **32** automated test suites
 - **Clean AQL perimeter, `<90 KiB` edge Wasm & open-format interop:**
-  - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB.
-  - **`85.9 KiB` raw / `39.5 KiB` gz `AlienDW-Lite`** (**>400x** smaller than ~35 MiB DuckDB-Wasm), `2.76 MiB` full Wasm, and `224 KiB` arm64 C-ABI.
-  - Bidirectional Parquet, Arrow, Iceberg v2, and pure zero-C Nimble-compatible columnar/jagged stream interop, plus single-slab GPU batch export and **26** verified PTX kernels.
+  - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB
+  - **Compact deployment profiles:**
+    - **`85.9 KiB` raw / `39.5 KiB` gz** `AlienDW-Lite` Wasm (**>400x** smaller than ~35 MiB DuckDB-Wasm)
+    - **`2.76 MiB`** full Wasm binary
+    - **`224 KiB`** arm64 C-ABI library
+  - Bidirectional Parquet, Arrow, Iceberg v2, and pure zero-C Nimble-compatible columnar/jagged stream interop, plus single-slab GPU batch export and **26** verified PTX kernels
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-1-light.svg"><img src="docs/assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -886,14 +955,18 @@ ORDER BY region ASC;
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux `146.1 ms`)
   - **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`)
-  - Hardware-isolated CR3+PCID IPC runs **10.1x** faster than Linux, and Ring-0 `/dev/kvm` syscalls + SMP/`virtio-net` paths run up to **8.4%** faster than bare-metal GCC `-O3`.
-  - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps).
+  - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux
+  - Ring-0 `/dev/kvm` syscalls and SMP/`virtio-net` paths up to **8.4%** faster than bare-metal GCC `-O3`
+  - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
-  - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames).
-  - Runs identically across the reference kernel, scoped POSIX adapter, and a **538 KiB** zero-import Wasm32 browser kernel.
+  - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
+  - Runs identically across the reference kernel, scoped POSIX adapter, and a **538 KiB** zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **215 public (389 total)** Init-only Lean 4.36.0 microkernel proofs + **178** extracted S1 refinement & SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md)).
-  - **106** extracted declarations (**0 `sorry`**; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)), **1,412** negative MIR exploit tests, and a **200k-step** differential fuzzer.
+  - **215 public (389 total)** Init-only Lean 4.36.0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))
+  - **178** extracted S1 refinement & SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **106** extracted declarations (**0 `sorry`**)
+  - **1,412** negative MIR exploit tests
+  - **200k-step** differential fuzzer
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-1-light.svg"><img src="docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
@@ -977,9 +1050,11 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
   - **153 us** full-fidelity 720p page render (**6,536 FPS**: **1.73x** C11 `-O3`, **1.93x** Rust `-O3`, **8.69x** Bun JSC, **10.7x** Node V8)
-  - **349 us** cold page load (**3.38x** faster than HTML5+CSS4, **12.4x** faster parse)
+  - **349 us** cold page load (**3.38x** faster than HTML5+CSS4)
+  - **12.4x** faster AML document parsing than HTML5+CSS4
   - Incremental dirty-tile repaints and binary live DOM/state patches over WebSockets, HTTP/3, and SSE
-  - Hardware-isolated 20-domain multi-tab recycling in **35 us** (**3.5x-14.6x** faster than Bun, C `fork`, Rust, and Node) and compiled Legacy JS beating Node V8 & Bun JSC.
+  - **35 us** hardware-isolated 20-domain multi-tab recycling (**3.5x-14.6x** faster than Bun, C `fork`, Rust, and Node)
+  - Compiled Legacy JS beating Node V8 & Bun JSC
 - **Multi-tab shell, web security & partitioned storage:**
   - Pure 8-slot AlienOS multi-tab shell with monotonic generation counters and full slot drain on close, crash, or cross-origin navigation.
   - Hard-clipped anti-spoofing omnibox, Fetch CORS/preflight, CORP, W3C SRI `sha256`, CSP3, A11y focus, Find-in-Page, Safe Reader Mode, and partitioned `(top-site, frame-origin)` storage.
@@ -987,8 +1062,11 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Dual document tiers: S-expression `.aml`, compact binary `.amlb` v2, and fail-closed HTML5 + CSS4 (`flex-wrap`, `sticky`, `@media`, safe forms), dual-servable from AlienWeb and AlienMVC.
   - UTF-8 TrueType anti-aliased text with Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe `zstd`/`gzip`/`deflate`, fuel-metered Legacy JS, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
 - **Formally verified, fuzz-hardened & portable Wasm32:**
-  - **203 public Lean 4.36.0 `0 sorry` theorems** ([`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean)), **290** security assertions, **2.5M** fuzz trials, **20-page** offline corpus, and **15** E2E gates.
-  - Ships 3 stripped zero-import `wasm32-web` profiles down to a **`555 KiB`** (`218 KiB` gz) Ultra-Slim Core ([`examples/alien_browser/`](examples/alien_browser/README.md)).
+  - **203** public Lean 4.36.0 `0 sorry` theorems ([`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **290** security assertions
+  - **2.5M** fuzz trials
+  - **20-page** offline corpus and **15** E2E gates
+  - **`555 KiB`** (`218 KiB` gz) Ultra-Slim Core zero-import `wasm32-web` profile (3 stripped profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>

@@ -144,7 +144,7 @@
          (vec 'some (cat label " (up to **" (fmt1 (list-max-f64 ratios)) "x**)")))
         (t nil))))
 
-  ;; Builds the auto-generated concise HIGHLIGHTS_SPEED bullet for README.md (<= 220 chars).
+  ;; Builds the HIGHLIGHTS_SPEED parent bullet and 1-result-per-line compile/runtime sub-bullets for README.md.
   (def build-highlights-speed (results)
     (let* ((c-a1 (get-compile-ms results "alien_pure"))
            (c-a2 (get-compile-ms results "alien_o2"))
@@ -156,14 +156,14 @@
            (comp-peers (keep-some
                          (list (if (null c2-rs) nil "C `-O2`")
                                (if (null ro-rs) nil "Rust `-O`"))))
-           (comp-part (if (and (not (null comp-ratios))
+           (comp-line (if (and (not (null comp-ratios))
                                (not (null comp-peers)))
                         (let ((cold-note (if (pos-f64-p c-a1)
                                            (cat " (**~" (s/fmt-commas (round-even-int c-a1)) " ms** cold)")
                                            "")))
-                          (cat "Compiles **" (fmt-ratio-span-1 comp-ratios) " faster** than "
+                          (cat "  - Compiles **" (fmt-ratio-span-1 comp-ratios) " faster** than "
                                (string-join comp-peers " / ") cold-note))
-                        "Compiles directly to static zero-libc ELF64"))
+                        "  - Compiles directly to static zero-libc ELF64"))
            (w3 (list "parse_audit" "eval_symbolic" "parallel_batch"))
            (entries (keep-some
                       (list (speed-peer-entry results w3 "c_o2" "C `-O2`" nil)
@@ -173,20 +173,20 @@
                             (speed-peer-entry results w3 "erlang" "Erlang" nil)
                             (speed-peer-entry results w3 "python" "Python" nil))))
            (all-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'all) (at e 1) nil)) entries))
-           (some-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'some) (at e 1) nil)) entries)))
-      (cond
-        ((and (not (null all-wins)) (null some-wins))
-         (cat "- **Fast Compilation & Native Speed**: " comp-part
-              "; beats " (join-comma-and all-wins) " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)."))
-        ((not (null all-wins))
-         (cat "- **Fast Compilation & Native Speed**: " comp-part
-              "; beats " (join-comma-and all-wins) " across [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)."))
-        ((not (null some-wins))
-         (cat "- **Fast Compilation & Native Speed**: " comp-part
-              "; beats " (join-comma-and some-wins) " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)."))
-        (t
-         (cat "- **Fast Compilation & Native Speed**: " comp-part
-              ", with an `-O2` tier for [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison).")))))
+           (some-wins (lfilter-map (lambda (e) (if (eq (at e 0) 'some) (at e 1) nil)) entries))
+           (rt-line (cond
+                      ((and (not (null all-wins)) (null some-wins))
+                       (cat "  - Beats " (join-comma-and all-wins)
+                            " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))
+                      ((not (null all-wins))
+                       (cat "  - Beats " (join-comma-and all-wins)
+                            " across [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))
+                      ((not (null some-wins))
+                       (cat "  - Beats " (join-comma-and some-wins)
+                            " on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))
+                      (t
+                       "  - Native `-O2` tier for [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)"))))
+      (cat "- **Fast Compilation & Native Speed:**\n" comp-line "\n" rt-line)))
 
   ;; Collects positive integer metric values for all non-Alien languages in a list.
   (def- collect-other-code-ints (results langs primary fallback acc)
@@ -214,7 +214,7 @@
           (hi (safe-fmt-k-exact (s/max-i64 vals))))
       (if (equal lo hi) lo (cat lo (u-ndash) hi))))
 
-  ;; Builds the concise auto-generated HIGHLIGHTS_TOKENS bullet tying tokens, LOC, and compile speed (<= 220 chars).
+  ;; Builds the HIGHLIGHTS_TOKENS parent bullet and 1-result-per-line token/LOC sub-bullets for README.md.
   (def build-highlights-tokens (results)
     (let* ((a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
            (a-loc (get-code-int results "alien" "code_loc" "loc"))
@@ -224,30 +224,38 @@
            (sys-specs (list (cons "go" "Go") (cons "rust" "Rust") (cons "c" "C")))
            (tok-entries (collect-sys-metric-entries results sys-specs a-tok "code_est_llm_tokens" "est_llm_tokens" nil))
            (loc-entries (collect-sys-metric-entries results sys-specs a-loc "code_loc" "loc" nil))
-           (c-a1 (get-compile-ms results "alien_pure"))
-           (cold-part (if (pos-f64-p c-a1)
-                        (cat " with **~" (s/fmt-commas (round-even-int c-a1)) " ms** cold compiles")
-                        "")))
-      (cond
-        ((and (pos-int-p a-tok) (not (null tok-entries)))
-         (let* ((title (if is-lowest "Lowest Token Cost" "Compact Footprint"))
-                (tok-names (lmap (lambda (e) (at e 0)) tok-entries))
-                (tok-vals (lmap (lambda (e) (at e 1)) tok-entries))
-                (tok-ratios (lmap (lambda (e) (at e 2)) tok-entries))
-                (loc-names (lmap (lambda (e) (at e 0)) loc-entries))
-                (loc-ratios (lmap (lambda (e) (at e 2)) loc-entries))
-                (loc-seg (if (and (not (null loc-ratios)) (equal loc-names tok-names))
-                           (cat " and **" (fmt-ratio-span-1 loc-ratios) " fewer LOC**")
-                           "")))
-           (cat "- **Zero Syntax Overhead & " title "**: Pure S-expression ASTs use **"
-                (fmt-ratio-span-1 tok-ratios) " fewer LLM tokens** (**"
-                (safe-fmt-k-exact a-tok) "** vs " (fmt-k-span tok-vals) ")"
-                loc-seg " than " (join-comma-and tok-names) cold-part ".")))
-        ((pos-int-p a-tok)
-         (cat "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs keep `mini_alien` to **"
-              (safe-fmt-k-exact a-tok) " LLM tokens**" cold-part "."))
-        (t
-         "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate."))))
+           (loc-line (if (not (null loc-entries))
+                       (let ((loc-names (lmap (lambda (e) (at e 0)) loc-entries))
+                             (loc-ratios (lmap (lambda (e) (at e 2)) loc-entries)))
+                         (cat "  - **" (fmt-ratio-span-1 loc-ratios) " fewer LOC** than "
+                              (join-comma-and loc-names)))
+                       nil))
+           (title (if (and is-lowest (not (null tok-entries)))
+                    "Lowest Token Cost"
+                    "Compact Footprint"))
+           (parent (cat "- **Zero Syntax Overhead & " title ":**"))
+           (sub-lines
+             (cond
+               ((and (pos-int-p a-tok) (not (null tok-entries)))
+                (let ((tok-names (lmap (lambda (e) (at e 0)) tok-entries))
+                      (tok-vals (lmap (lambda (e) (at e 1)) tok-entries))
+                      (tok-ratios (lmap (lambda (e) (at e 2)) tok-entries)))
+                  (keep-some
+                    (list (cat "  - **" (fmt-ratio-span-1 tok-ratios) " fewer LLM tokens** (**"
+                               (safe-fmt-k-exact a-tok) "** vs " (fmt-k-span tok-vals) ") than "
+                               (join-comma-and tok-names))
+                          loc-line))))
+               ((pos-int-p a-tok)
+                (keep-some
+                  (list (cat "  - Pure S-expression ASTs keep `mini_alien` to **"
+                             (safe-fmt-k-exact a-tok) " LLM tokens**")
+                        loc-line)))
+               ((not (null loc-line))
+                (list loc-line
+                      "  - Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate"))
+               (t
+                (list "  - Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate")))))
+      (string-join (cons parent sub-lines) "\n")))
 
   ;; Formats one millisecond cell with 1 decimal and "ms", or "n/a".
   (def- single-ms-1 (v)
@@ -1628,7 +1636,7 @@
     (let ((span (conc-peer-win-loop conc specs peer 0 0 nil)))
       (if (null span) nil (cat label " **" span "**"))))
 
-  ;; Builds the concise auto-generated HIGHLIGHTS_CONC bullet for README.md (<= 220 chars), leading with concrete numbers.
+  ;; Builds the HIGHLIGHTS_CONC parent bullet and 1-result-per-line ACR concurrency sub-bullets for README.md.
   (def build-highlights-conc (conc)
     (let* ((specs (list (vec "pingpong" "ns_per_hop" nil nil "`pingpong`")
                         (vec "ring" "ns_per_hop" nil nil "`ring`")
@@ -1646,48 +1654,47 @@
            (ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
            (fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
            (fn-kpa (get-conc-float conc "fanout" "alien" "kb_per_actor"))
-           (fn-seg (cond
-                     ((and (pos-f64-p fn-kpa) (pos-int-p fn-n))
-                      (cat "**" (fmt2 fn-kpa) " KB/actor** at " (safe-fmt-count-short fn-n) " actors"))
-                     ((pos-f64-p fn-kpa) (cat "**" (fmt2 fn-kpa) " KB/actor**"))
-                     ((pos-int-p fn-n) (cat "**" (s/fmt-commas fn-n) "** live actors"))
-                     (t nil)))
-           (m-parts (keep-some
-                      (list (if (pos-f64-p pp-a) (cat "**" (conc-fmt-ns pp-a) "/hop** ping-pong") nil)
-                            (if (pos-f64-p ht-a) (cat "**" (conc-fmt-rps ht-a) "** HTTP/1.1") nil)
-                            fn-seg)))
-           (m-lead (join-comma-and m-parts))
+           (fn-line (cond
+                      ((and (pos-f64-p fn-kpa) (pos-int-p fn-n))
+                       (cat "  - **" (fmt2 fn-kpa) " KB/actor** at " (safe-fmt-count-short fn-n) " actors"))
+                      ((pos-f64-p fn-kpa) (cat "  - **" (fmt2 fn-kpa) " KB/actor**"))
+                      ((pos-int-p fn-n) (cat "  - **" (fmt-int-compact fn-n) "** live actors"))
+                      (t nil)))
+           (metric-lines
+             (keep-some
+               (list (if (pos-f64-p ht-a) (cat "  - **" (conc-fmt-rps ht-a) "** HTTP/1.1 keep-alive") nil)
+                     fn-line
+                     (if (pos-f64-p pp-a) (cat "  - **" (conc-fmt-ns pp-a) "/hop** actor ping-pong") nil))))
            (peer-wins (keep-some
                         (list (conc-peer-win-range conc specs "go" "Go")
                               (conc-peer-win-range conc specs "erl" "Erlang")
                               (conc-peer-win-range conc specs "node" "Node"))))
-           (beat-seg (if (null peer-wins) nil (cat "beats " (join-comma-and peer-wins))))
-           (acr-links (cat "[ACR](docs/ACR.md) " (u-mdot) " [Benchmarks](bench/acr/conc_bench/README.md)"))
-           (mk-paren (lambda (extra)
-                       (let ((ps (keep-some (append extra (list acr-links)))))
-                         (cat " (" (string-join ps "; ") ")"))))
-           (pfx "- **Lock-Free Parallelism & Green Actors (`--acr`)**: "))
-      (cond
-        ((and (> tot 0) (= wins tot))
-         (if (not (null m-parts))
-           (cat pfx m-lead (funcall mk-paren (list beat-seg)) ".")
-           (cat pfx "Leads ACR concurrency" lang-s (funcall mk-paren (list beat-seg)) ".")))
-        ((and (> tot 0) (> wins 0))
-         (let ((t-seg (if (null trailed) nil (cat "trailing on " (join-comma-and trailed)))))
-           (if (not (null m-parts))
-             (cat pfx m-lead (funcall mk-paren (list beat-seg t-seg)) ".")
-             (cat pfx "Runs ACR green actors" lang-s (funcall mk-paren (list beat-seg t-seg)) "."))))
-        ((and (> tot 0) (not (null trailed)))
-         (cat pfx "Trails on " (join-comma-and trailed)
-              (funcall mk-paren (list (if (null m-parts) nil m-lead) beat-seg)) "."))
-        ((> tot 0)
-         (if (not (null m-parts))
-           (cat pfx m-lead (funcall mk-paren (list (cat "matches baselines" lang-s))) ".")
-           (cat pfx "Matches baselines" lang-s (funcall mk-paren nil) ".")))
-        ((not (null m-parts))
-         (cat pfx m-lead (funcall mk-paren nil) "."))
-        (t
-         (cat pfx "Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking (" acr-links ").")))))
+           (beat-line (if (null peer-wins) nil (cat "  - Beats " (join-comma-and peer-wins))))
+           (cmp-lines
+             (cond
+               ((and (> tot 0) (= wins tot))
+                (list (if (not (null beat-line)) beat-line (cat "  - Leads ACR concurrency" lang-s))))
+               ((and (> tot 0) (> wins 0))
+                (let ((t-line (if (null trailed) nil (cat "  - Trailing on " (join-comma-and trailed)))))
+                  (cond
+                    ((and (not (null beat-line)) (not (null t-line))) (list beat-line t-line))
+                    ((not (null beat-line)) (list beat-line))
+                    ((not (null t-line)) (list (cat "  - Trails on " (join-comma-and trailed))))
+                    (t (list (cat "  - Matches or leads baselines" lang-s))))))
+               ((and (> tot 0) (not (null trailed)))
+                (keep-some (list beat-line (cat "  - Trails on " (join-comma-and trailed)))))
+               ((> tot 0)
+                (keep-some (list beat-line (cat "  - Matches baselines" lang-s))))
+               (t nil)))
+           (body-lines
+             (let ((lines (append metric-lines cmp-lines)))
+               (if (null lines)
+                 (list "  - Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking")
+                 lines)))
+           (parent (cat "- **Lock-Free Parallelism & Green Actors (`--acr` " (u-mdot)
+                        " [ACR](docs/ACR.md) " (u-mdot)
+                        " [Benchmarks](bench/acr/conc_bench/README.md)):**")))
+      (string-join (cons parent body-lines) "\n")))
 
   ;; ===========================================================================
   ;; Markdown Builders (11-12): Alien-ML Benchmark Tables & Summary
