@@ -2549,6 +2549,15 @@ static void rt_bulk_run_ul_dl(RtState *st, int fd, uint64_t id, char **toks, int
         rt_bulk_error(fd, id, "ERR_PARSE expected UL_RUN_DL sync|pipe <size> <ticket> @<ulbuf> <plan> <ni> <in...> | drain");
         return;
     }
+    if (!drain) {
+        int plan_id = 0;
+        RtCompiledPlan *pl = rt_parse_int(toks[4], &plan_id) ? rt_plan_lookup(st, plan_id) : NULL;
+        /* Both the reply descriptor table and the pipe's pending handles are bulk-sized. */
+        if (pl && (pl->n_outputs <= 0 || (unsigned)pl->n_outputs > RT_BULK_COUNT)) {
+            rt_bulk_error(fd, id, "ERR_INVALID_ARG plan output count is outside the bulk protocol limits");
+            return;
+        }
+    }
     if (!rt_bulk_arena_out.base) {
         rt_bulk_error(fd, id, "ERR_INVALID_ARG bulk arena is not reserved");
         return;

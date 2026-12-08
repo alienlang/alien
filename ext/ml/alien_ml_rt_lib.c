@@ -2007,9 +2007,11 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     }
     bool reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
     bool do_async = (flags & RT_FFI_PLAN_ASYNC) != 0u && ffi_plan_async_allowed(st);
-    CUdeviceptr patch_dst[RT_PLAN_MAX_IO];
-    CUdeviceptr copy_dst[RT_PLAN_MAX_IO];
-    uint64_t alloc_hs[RT_PLAN_MAX_IO];
+    /* All FFI plan entry points serialize replay under g_ffi_mu. Avoid stacking
+     * three max-I/O arrays on top of the caller's input and reuse arrays. */
+    static CUdeviceptr patch_dst[RT_PLAN_MAX_IO];
+    static CUdeviceptr copy_dst[RT_PLAN_MAX_IO];
+    static uint64_t alloc_hs[RT_PLAN_MAX_IO];
     int n_alloced = 0;
     char errbuf[256] = {0};
     if (reuse) {
@@ -2716,6 +2718,52 @@ static void st_mmap_truncated(RtFfiState *st) {
              "free the truncated mappings");
     unlink(ro);
     unlink(rw);
+}
+
+_Static_assert(RT_MAX_KERNELS == 4096 && RT_PLAN_MAX_IO == 4096 && RT_PLAN_MAX_OPS == 16384,
+               "large-plan runtime capacities");
+
+/* Exercise both plan limits through the CPU dispatcher, including the highest input and output indices. */
+static void st_large_plan(void) {
+    const char op[] = ";ALLOC f32 0";
+    const size_t cap = 128u + 6u * RT_PLAN_MAX_IO + sizeof(op) * RT_PLAN_MAX_OPS;
+    char *line = malloc(cap);
+    uint64_t *ins = calloc(RT_PLAN_MAX_IO, sizeof(*ins));
+    uint64_t *outs = calloc(RT_PLAN_MAX_IO, sizeof(*outs));
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    st_check(st && line && ins && outs, "large plan test setup");
+    if (st && line && ins && outs) {
+        size_t pos = (size_t)snprintf(line, cap, "V1 1 PLAN_CREATE_INLINE INPUTS %d;OUTPUTS %d",
+                                      RT_PLAN_MAX_IO, RT_PLAN_MAX_IO);
+        for (int i = RT_PLAN_MAX_OPS - RT_PLAN_MAX_IO; i < RT_PLAN_MAX_OPS; ++i)
+            pos += (size_t)snprintf(line + pos, cap - pos, " %d", i);
+        pos += (size_t)snprintf(line + pos, cap - pos, ";NOPS %d", RT_PLAN_MAX_OPS);
+        for (int i = 0; i < RT_PLAN_MAX_OPS - 1; ++i) {
+            memcpy(line + pos, op, sizeof(op) - 1);
+            pos += sizeof(op) - 1;
+        }
+        (void)snprintf(line + pos, cap - pos, ";EW_UNARY relu p:%d", RT_PLAN_MAX_IO - 1);
+        uint64_t pid = st_op(st, line);
+        uint64_t h = 0;
+        float x = 42.0f, y = 0.0f;
+        if (pid && alien_ml_ffi_upload_f32(st, &x, 1, &h) == RT_FFI_OK) {
+            for (int i = 0; i < RT_PLAN_MAX_IO; ++i) ins[i] = h;
+            int32_t nout = 0;
+            st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, RT_PLAN_MAX_IO, NULL, 0,
+                                           outs, RT_PLAN_MAX_IO, &nout) == RT_FFI_OK && nout == RT_PLAN_MAX_IO,
+                     "run a plan with 4096 inputs, 4096 outputs and 16384 ops");
+            int64_t got = 0;
+            st_check(alien_ml_ffi_download_f32(st, outs[RT_PLAN_MAX_IO - 1], &y, 1, &got) == RT_FFI_OK &&
+                         got == 1 && y == x,
+                     "read the final large-plan output");
+        } else {
+            st_check(false, "create the large plan and upload its input tensor");
+        }
+    }
+    if (st) st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "large plan teardown");
+    free(outs);
+    free(ins);
+    free(line);
 }
 
 /* Exercises one full session: protocol, typed helpers, error paths, and leak accounting. */
@@ -4064,6 +4112,7 @@ int main(int argc, char **argv) {
     st_check(alien_ml_ffi_create("tpu", 0) == NULL && strstr(alien_ml_ffi_last_error(), "invalid backend") != NULL,
              "unknown backend");
     for (int round = 0; round < 3; ++round) st_session(round);
+    st_large_plan();
     const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
     for (int si = 0; si < 2; ++si) {
         for (int mode = 0; mode < ST_DL_NMODES; ++mode) st_dlpack_mode(mode, sizes[si]);
