@@ -18,11 +18,17 @@
           touchdispatchresult-session touchdispatchresult-vnode touchdispatchresult-dirty
           touchdispatchresult-summary touchdispatchresult-effects
           aml-style-to-touch aml-doc-to-touch-vnode aml-doc-to-touch-vnode-with-state
-          aml-doc-touch-summary
+          aml-doc-touch-summary browser-shell-to-touch-vnode
           touch-bridge-new touch-bridge-from-session touch-bridge-dispatch)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import touch.ui :as tui)
+  (import touch.proto_ids :as p)
+  (import touch.layout :as tl)
+  (import unicode :as uc)
+  (import browser.browser_shell :as sh)
+  (import browser.reader :as rdr)
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
   (import browser.aml_vm :as vm)
@@ -217,6 +223,139 @@
     (let* ((actn (ast/amldoc-actn doc))
            (vst0 (if (null actn) nil (vm/aml-vm-init-state actn))))
       (aml-doc-to-touch-vnode-with-state doc vst0 limits)))
+
+  ;; Paint shell labels with the selected palette without restyling document content.
+  (def- shell-label ((key i64) (dark bool) (text str)) -> tui/VNode
+    (tui/make-vnode (p/AM-VIEW-TEXT) key (tui/default-style)
+      (list (tui/make-propi32 (p/AM-PROP-FG-RGBA) (if dark -252380161 320017151)))
+      (list (tui/make-propstr (p/AM-PROP-TEXT) text)) nil nil (res/None) (res/None)))
+
+  ;; Replace control characters and invalid UTF-8 before untrusted strings reach chrome.
+  (def- chrome-text-loop ((s str) (i i64) (cap i64) (acc !strbuf)) -> str
+    (cond
+      ((fx>= i (len s)) (strbuf-to-str acc))
+      ((fx>= i cap) (strbuf-to-str (strbuf-push-str! acc "...")))
+      (t
+       (let ((cp (uc/utf8-decode-at s i)) (end (uc/utf8-next s i)))
+         (cond
+           ((fx< end 0) (chrome-text-loop s (fx+ i 1) cap (strbuf-push-byte! acc 63)))
+           ((fx> end cap) (strbuf-to-str (strbuf-push-str! acc "...")))
+           ((or (fx< cp 32) (and (fx>= cp 127) (fx<= cp 159)) (fx= cp 1564)
+                (fx= cp 8206) (fx= cp 8207) (and (fx>= cp 8232) (fx<= cp 8238))
+                (and (fx>= cp 8294) (fx<= cp 8303)))
+            (chrome-text-loop s end cap (strbuf-push-byte! acc 32)))
+           (t (chrome-text-loop s end cap (strbuf-push-str! acc (sub s i end)))))))))
+
+  ;; Bound native chrome text independently of caller or page input length.
+  (def- chrome-text ((s str) (cap i64)) -> str
+    (chrome-text-loop s 0 cap (strbuf-new (fx+ cap 3))))
+
+  ;; Project each tab in order, keeping chrome keys above the AML key budget of 100000.
+  (def- shell-tab-labels ((tabs (vec sh/BrowserTab)) (active-id i64) (dark bool)
+                          (i i64) (acc (list tui/VNode))) -> (list tui/VNode)
+    (if (fx>= i (len tabs))
+      (reverse acc)
+      (let* ((tab (at tabs i))
+             (title (chrome-text (sh/browsertab-title tab) 12))
+             (label (cat (if (fx= (sh/browsertab-tab-id tab) active-id) "Active: " "Tab: ") title)))
+        (shell-tab-labels tabs active-id dark (fx+ i 1)
+          (cons (shell-label (fx+ 100016 (sh/browsertab-slot-idx tab)) dark label) acc)))))
+
+  ;; Search the active layout under the same query and match limits as the browser shell.
+  (def- shell-find-label ((bs sess/BrowserSession) (query str)) -> str
+    (if (fx> (len query) 256)
+      "Find: query exceeds 256 bytes"
+      (let ((root (sess/browsersession-root-box bs)))
+        (if (null root)
+          (cat "Find: " (chrome-text query 24) " (0)")
+          (let ((found (rdr/find-in-page root query nil nil 256)))
+            (cat "Find: " (chrome-text query 24) " (" (str (len (rdr/findresult-matches found)))
+              (if (rdr/findresult-truncated found) "+)" ")")))))))
+
+  ;; Translate AML's auto min/max sentinels at the new shell boundary, not in the legacy API.
+  (def- shell-doc-style ((s tui/Style)) -> tui/Style
+    (let ((min-w (tui/style-min-w-q4 s)) (min-h (tui/style-min-h-q4 s))
+          (max-w (tui/style-max-w-q4 s)) (max-h (tui/style-max-h-q4 s)))
+      (tui/style-with-max
+        (tui/style-with-min s (if (fx= min-w -1) 0 min-w) (if (fx= min-h -1) 0 min-h))
+        (if (fx= max-w -1) 536870911 max-w) (if (fx= max-h -1) 536870911 max-h))))
+
+  ;; Copy the document's projected nodes without changing text, keys or event binds.
+  (def- shell-doc-node ((vn tui/VNode)) -> tui/VNode
+    (tui/make-vnode (tui/vnode-kind vn) (tui/vnode-key vn) (shell-doc-style (tui/vnode-style vn))
+      (tui/vnode-props-i32 vn) (tui/vnode-props-str vn) (tui/vnode-binds vn)
+      (shell-doc-kids (tui/vnode-children vn) nil) (tui/vnode-lazy-spec vn) (tui/vnode-scroll-spec vn)))
+
+  ;; Normalize siblings without consuming stack proportional to their count.
+  (def- shell-doc-kids ((nodes (list tui/VNode)) (acc (list tui/VNode))) -> (list tui/VNode)
+    (if (null nodes) (reverse acc)
+      (shell-doc-kids (cdr nodes) (cons (shell-doc-node (car nodes)) acc))))
+
+  ;; Lower only the active audited document, preserving its current reactive values.
+  (def- shell-document ((tab sh/BrowserTab)) -> tui/VNode
+    (let* ((bs (sh/browsertab-session tab))
+           (doc (sess/browsersession-doc bs))
+           (vst (sess/browsersession-vm-state bs))
+           (limits (sv/auditpolicy-limits (sess/browsersession-policy bs))))
+      (cond
+        ((sh/browsertab-crashed tab) (shell-label 100007 nil "Tab unavailable"))
+        ((null doc) (shell-label 100007 nil "No document loaded"))
+        (t
+         (match (if (null vst) (aml-doc-to-touch-vnode doc limits)
+                    (aml-doc-to-touch-vnode-with-state doc vst limits))
+           ((res/Err _) (shell-label 100007 nil "Document unavailable"))
+           ((res/Ok vn) (shell-doc-node vn)))))))
+
+  ;; Scope scroll and widget identity to a valid navigation token in a negative key namespace.
+  (def- shell-content ((tab sh/BrowserTab) (doc tui/VNode)) -> tui/VNode
+    (let ((token (sh/browsertab-nav-token tab)))
+      (tui/make-vnode (p/AM-VIEW-SCROLL-VIEW) (if (fx> token 0) (fx- 0 token) -1)
+        (tui/style-with-flex (tui/default-style) 1 1 0) (list (tui/make-propi32 (p/AM-PROP-BG-RGBA) -1))
+        nil nil (list doc) (res/None) (res/Some (tui/make-scrollspec 0 0)))))
+
+  ;; Paint trusted chrome behind native text, with a light surface reserved for legacy AML.
+  (def- shell-root ((gap tui/Style) (dark bool) (children (list tui/VNode))) -> tui/VNode
+    (tui/make-vnode (p/AM-VIEW-VSTACK) 100001 gap
+      (list (tui/make-propi32 (p/AM-PROP-BG-RGBA) (if dark 269752575 -168363009)))
+      nil nil children (res/None) (res/None)))
+
+  ;; Project an existing shell into native chrome and document widgets. The caller runs
+  ;; EvToggleReader through shell-step; reader-mode only opts in to the committed Reader badge.
+  (def browser-shell-to-touch-vnode ((sh sh/BrowserShell) (dark bool) (reader-mode bool) (find-query str)) -> tui/VNode
+    (let* ((all-tabs (sh/browsershell-tabs sh))
+           (nt (len all-tabs))
+           (aidx (sh/browsershell-active-idx sh))
+           (base (tui/default-style))
+           (gap (tui/style-with-gap base 128)))
+      (if (or (fx<= nt 0) (fx> nt 1000000) (fx< aidx -1000000) (fx> aidx 1000000)
+              (not (fx= (vs/sec-tab-slot-ok nt aidx) 1)))
+        (shell-root gap dark
+          (list (shell-label 100003 dark "Address: (unavailable)")
+                (shell-label 100004 dark "Security Shield: tab unavailable")
+                (shell-label 100007 dark "Tab unavailable")))
+        (let* ((tab (sh/shell-active-tab sh))
+               (bs (sh/browsertab-session tab))
+               (url (sh/browsertab-url tab))
+               (crashed (sh/browsertab-crashed tab))
+               (shield (cond
+                         (crashed "Security Shield: tab unavailable")
+                         ((and reader-mode (sh/browsertab-reader-mode tab))
+                          "Security Shield: 0 WebView | 350 Lean 4 Proofs | Pure Alien | Reader")
+                         (t "Security Shield: 0 WebView | 350 Lean 4 Proofs | Pure Alien")))
+               (tabs (shell-tab-labels all-tabs (sh/browsertab-tab-id tab) dark 0 nil))
+               (rows (group-grid-rows tabs 2 gap 100032 4 nil))
+               (chrome (list (tui/v-vstack 100002 base (lowerkidsres-nodes rows))
+                             (shell-label 100003 dark (if (equal url "") "Address: (empty)" (cat "Address: " (chrome-text url 80))))
+                             (shell-label 100004 dark shield)))
+               (content (shell-content tab (if crashed (shell-label 100007 dark "Tab unavailable") (shell-document tab))))
+               (tail (if (or (equal find-query "") crashed)
+                       (list content)
+                       (list (shell-label 100005 dark (shell-find-label bs find-query)) content)))
+               (root (shell-root gap dark (append chrome tail))))
+          (if (fx= (tl/view-admit-err (p/AM-PROFILE-LEGACY-V1) (tui/make-view-tree (res/Some root) nil)) 0)
+            root
+            (shell-root gap dark (append chrome
+              (list (shell-content tab (shell-label 100007 nil "Document unavailable"))))))))))
 
   ;; Collect structural metrics & zero-ambient-authority attestation over a lowered AmlDoc,
   ;; using identical depth=0 start & max-nodes budget as lower-node (Opus R2 LOW fix!).

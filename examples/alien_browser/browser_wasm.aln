@@ -10,6 +10,9 @@
 ;;;     click_json,hover_json,meta_json}`, `browser_render_aml_hidpi_rgba`, `browser_aml_hidpi_click_json`):
 ;;;     TrueType fonts + GlyphAtlases and the cached WebPage live in the GC-rooted `ffi-state-set` slot, so
 ;;;     scroll/hover/click repaint without re-parsing; frames are native-DPR RGBA (<= 2560x1600).
+;;;   - V9 exports (`browser_web_{clear_subresources,add_css,add_image,subresources_json,set_input_json,find_json}`):
+;;;     async external CSS, decoded PNG/GIF/WebP/BMP/SVG images, live form inputs with safe GET submission and
+;;;     find-in-page, cached per page and gated by the Lean-verified `verify_sec` kernels.
 ;;; Memory discipline (Wasm32 linear memory never shrinks and the module caps it at 256 MiB):
 ;;;   - Frames are painted in ~1 MiB strips (each in a scoped arena) straight into the host buffer and mirrored in a
 ;;;     raw `ffi-alloc-buf` back buffer, so a scroll shifts the previous frame and repaints only the exposed rows.
@@ -47,6 +50,7 @@
 (import browser.cors :as cors)
 (import ttf :as ttf)
 (import browser.web_engine :as we)
+(import browser.web_media :as wm)
 (import browser.devtools :as dt)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
@@ -174,7 +178,7 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":320}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":350}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -518,10 +522,22 @@
 ;; shifts the previous frame and repaints only the newly exposed rows.
 (struct BwFrame (ptr i64) (cap i64) (w i64) (h i64) (dq i64) (scroll i64) (gen i64))
 
+;; V9 per-page subresource and form cache: the page URL and its raw HTML (so a rebuild after async CSS, image or
+;; input updates never needs the host to resend it), merged external CSS (`<= 8` sheets, `<= 512 KiB`, gated by
+;; `vs/sec-subresource-css-ok`), decoded images keyed by absolute URL (`<= 24`, `<= 4,194,304` px total, gated by
+;; `vs/sec-subresource-img-ok` and `vs/sec-img-dim-clamp`), live form values, the focused control and `dirty`
+;; (true when the cached WebPage predates the latest cache update and must be rebuilt before the next paint).
+(struct BwSub
+  (url str) (raw-html str)
+  (ext-css str) (css-count i64) (css-bytes i64) (css-urls (map str bool))
+  (imgs (map str pt/BitmapAsset)) (img-count i64) (img-px i64)
+  (form-vals (map str str)) (focus-ctl str)
+  (dirty bool))
+
 ;; Persistent browser state kept in `ffi-state-set`: 3 TrueType font slots (0=sans, 1=bold, 2=mono), each with a
 ;; lazily grown paint GlyphAtlas (`a*`, warmed on first use at the exact physical sizes a page draws) and a fixed
 ;; layout-metrics atlas (`m*`, so layout never depends on paint history), the cached WebPage (so scroll/hover/click
-;; never re-parse), the page theme, the page generation `gen` and the back buffer.
+;; never re-parse), the page theme, the page generation `gen`, the back buffer and the V9 per-page cache `sub`.
 (struct BwState
   (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (m0 (? ga/GlyphAtlas))
   (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (m1 (? ga/GlyphAtlas))
@@ -530,11 +546,49 @@
   (dark bool)
   (loads i64)
   (gen i64)
-  (fb BwFrame))
+  (fb BwFrame)
+  (sub BwSub))
+
+;; Empty V9 cache for page `url` (no HTML, CSS, images or form state).
+(def- sub-empty ((url str)) -> BwSub
+  (make-bwsub url "" "" 0 0 (map) (map) 0 0 (map) "" nil))
+
+;; True when the cache carries anything a plain V8 relayout would drop (CSS, images, form values or focus).
+(def- sub-has-content? ((sb BwSub)) -> bool
+  (or (fx> (bwsub-css-count sb) 0) (fx> (bwsub-img-count sb) 0) (not (null (map-keys (bwsub-form-vals sb))))
+      (fx> (len (bwsub-focus-ctl sb)) 0)))
+
+;; `sb` holding raw HTML `html` with the given dirty flag.
+(def- sub-with-html ((sb BwSub) (html str) (dirty bool)) -> BwSub
+  (make-bwsub (bwsub-url sb) html (bwsub-ext-css sb) (bwsub-css-count sb) (bwsub-css-bytes sb) (bwsub-css-urls sb)
+    (bwsub-imgs sb) (bwsub-img-count sb) (bwsub-img-px sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb) dirty))
+
+;; `sb` with stylesheet `css` from `url` appended in arrival order (marked dirty).
+(def- sub-with-css ((sb BwSub) (url str) (css str)) -> BwSub
+  (make-bwsub (bwsub-url sb) (bwsub-raw-html sb)
+    (if (fx= (len (bwsub-ext-css sb)) 0) css (cat (bwsub-ext-css sb) "\n" css))
+    (fx+ (bwsub-css-count sb) 1) (fx+ (bwsub-css-bytes sb) (len css)) (put (bwsub-css-urls sb) url t)
+    (bwsub-imgs sb) (bwsub-img-count sb) (bwsub-img-px sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb) t))
+
+;; `sb` with decoded bitmap `bm` (`px` pixels) stored under absolute image URL `url` (marked dirty).
+(def- sub-with-img ((sb BwSub) (url str) (bm pt/BitmapAsset) (px i64)) -> BwSub
+  (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb) (bwsub-css-bytes sb)
+    (bwsub-css-urls sb) (put (bwsub-imgs sb) url bm) (fx+ (bwsub-img-count sb) 1) (fx+ (bwsub-img-px sb) px)
+    (bwsub-form-vals sb) (bwsub-focus-ctl sb) t))
+
+;; `sb` with live form values `fvs` and focused control `focus` (marked dirty).
+(def- sub-with-form ((sb BwSub) (fvs (map str str)) (focus str)) -> BwSub
+  (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb) (bwsub-css-bytes sb)
+    (bwsub-css-urls sb) (bwsub-imgs sb) (bwsub-img-count sb) (bwsub-img-px sb) fvs focus t))
+
+;; `sb` with CSS, images, form values and focus dropped (URL and raw HTML kept); dirty when it held any of them.
+(def- sub-cleared ((sb BwSub)) -> BwSub
+  (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) "" 0 0 (map) (map) 0 0 (map) ""
+    (or (bwsub-dirty sb) (sub-has-content? sb))))
 
 ;; Empty state used before the first font load or page render.
 (def- bw-empty () -> BwState
-  (make-bwstate nil nil nil nil nil nil nil nil nil nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1)))
+  (make-bwstate nil nil nil nil nil nil nil nil nil nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1) (sub-empty "")))
 
 ;; Current GC-rooted state, initialized lazily (never allocated inside `with-arena`).
 (def- bw-state () -> BwState !ffi
@@ -545,19 +599,26 @@
 (def- bw-with-page ((st BwState) (pg (? we/WebPage)) (dark bool) (bump i64)) -> BwState
   (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
     (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) pg dark (fx+ (bwstate-loads st) bump) (fx+ (bwstate-gen st) 1)
-    (bwstate-fb st)))
+    (bwstate-fb st) (bwstate-sub st)))
+
+;; Copy of `st` with V9 cache `sb` (the page generation is unchanged; `dirty` drives the next rebuild).
+(def- bw-with-sub ((st BwState) (sb BwSub)) -> BwState
+  (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
+    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
+    (bwstate-gen st) (bwstate-fb st) sb))
 
 ;; Copy of `st` with paint atlases `(a0, a1, a2)` and back buffer `fb`.
 (def- bw-with-paint ((st BwState) (a0 (? ga/GlyphAtlas)) (a1 (? ga/GlyphAtlas)) (a2 (? ga/GlyphAtlas)) (fb BwFrame)) -> BwState
   (make-bwstate (bwstate-f0 st) a0 (bwstate-m0 st) (bwstate-f1 st) a1 (bwstate-m1 st)
-    (bwstate-f2 st) a2 (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb))
+    (bwstate-f2 st) a2 (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb
+    (bwstate-sub st)))
 
 ;; Copy of `st` with font slot `slot` replaced by `(font, paint atlas, metrics atlas)`.
 (def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas) (mets ga/GlyphAtlas)) -> BwState
   (make-bwstate (if (fx= slot 0) font (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st)) (if (fx= slot 0) mets (bwstate-m0 st))
     (if (fx= slot 1) font (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st)) (if (fx= slot 1) mets (bwstate-m1 st))
     (if (fx= slot 2) font (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st)) (if (fx= slot 2) mets (bwstate-m2 st))
-    (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st)))
+    (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st) (bwstate-sub st)))
 
 ;; Number of loaded TrueType font slots (0..3).
 (def- bw-fonts-loaded ((st BwState)) -> i64
@@ -621,13 +682,15 @@
     (let ((b (at bs i)))
       (vis-boxes bs (fx+ i 1) n s0 s1 (if (box-visible? b s0 s1) (cons b acc) acc)))))
 
-;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)`, so each paint strip scans only on-screen boxes.
+;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)`, so each paint strip scans only on-screen boxes
+;; (decoded images and controls are kept: the engine culls images itself).
 (def- visible-page ((pg we/WebPage) (s0 i64) (s1 i64)) -> we/WebPage
   (let ((bs (we/webpage-boxes pg)))
-    (we/make-webpage (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
+    (we/make-webpage-v9 (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
       (we/webpage-vw pg) (we/webpage-vh pg) (apply vec (reverse (vis-boxes bs 0 (len bs) s0 s1 nil)))
       (we/webpage-scripts-ran pg) (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
-      (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg))))
+      (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg)
+      (we/webpage-imgs pg) (we/webpage-controls pg))))
 
 ;; Effective font slot of a box (mirrors the page engine: bold and mono fall back to sans when not loaded).
 (def- eff-slot ((st BwState) (slot i64)) -> i64
@@ -817,15 +880,23 @@
 (def- quiesce-nursery () -> i64
   (with-arena (len (strbuf-to-str (strbuf-push-byte! (strbuf-new (nursery-reserve)) 1)))))
 
-;; Lay out a page (HTML+CSS+JS) with the loaded fonts and their layout-metrics atlases at CSS viewport `(vw, vh)`.
-(def- load-page ((st BwState) (url str) (html str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
-  (we/web-load-page url html (clampi vw 1 4096) (clampi vh 1 4096) dark
+;; Lay out a page (HTML+CSS+JS) with the loaded fonts and their layout-metrics atlases at CSS viewport `(vw, vh)`,
+;; merging the V9 cache `sb` (external CSS, decoded images, live form values and the focused control).
+(def- load-page ((st BwState) (sb BwSub) (url str) (html str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
+  (we/web-load-page-v9 url html (bwsub-ext-css sb) (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb)
+    (clampi vw 1 4096) (clampi vh 1 4096) dark
     (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
     (lim/browser-default-limits)))
+
+;; V9 cache for a render of `url`: kept as is when re-rendering the cached HTML (`reuse`), kept with its CSS,
+;; images and form state for new HTML at the same URL (progressive streaming), and fresh for a new URL.
+(def- sub-for-render ((sb BwSub) (url str) (reuse bool)) -> BwSub
+  (cond (reuse sb) ((equal (bwsub-url sb) url) (sub-with-html sb "" nil)) (t (sub-empty url))))
 
 ;; Load an HTML page (parse + CSS + sandboxed JS + layout), cache the resulting WebPage in the state slot,
 ;; and paint a native-DPR physical RGBA frame (`(vw*dpr_q4)/16 x (vh*dpr_q4)/16`, <= 2560x1600). The previous page
 ;; is dropped from the state slot and the nursery quiesced before the new one is built, so navigations promote nothing.
+;; An empty HTML payload for the cached URL re-renders the cached raw HTML with the current V9 subresources.
 (def browser-render-web-rgba ((url-ptr any) (url-len i64) (html-ptr any) (html-len i64) (vw i64) (vh i64)
                               (dpr-q4 i64) (scroll-y i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -834,37 +905,58 @@
          (fx< vw 1) (fx< vh 1)) -1)
     ((and (fx> html-len 0) (ffi-ptr-null? html-ptr)) -1)
     (t
-     (let* ((st0 (ffi-state-set (bw-with-page (bw-state) nil (not (fx= dark 0)) 0)))
-            (_q (quiesce-nursery))
+     (let* ((dk (not (fx= dark 0)))
+            (st (bw-state))
             (url (ffi-read-str url-ptr url-len))
-            (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
-            (dk (not (fx= dark 0)))
-            (pg (load-page st0 url html vw vh dk))
-            (st1 (ffi-state-set (bw-with-page st0 pg dk 1))))
+            (sb0 (bwstate-sub st))
+            (reuse (and (fx= html-len 0) (equal (bwsub-url sb0) url) (fx> (len (bwsub-raw-html sb0)) 0)))
+            (sb1 (sub-for-render sb0 url reuse))
+            (st0 (ffi-state-set (bw-with-sub (bw-with-page st nil dk 0) sb1)))
+            (_q (quiesce-nursery))
+            (html (cond (reuse (bwsub-raw-html sb1)) ((fx= html-len 0) "") (t (ffi-read-str html-ptr html-len))))
+            (pg (load-page st0 sb1 url html vw vh dk))
+            (st1 (ffi-state-set (bw-with-sub (bw-with-page st0 pg dk 1) (sub-with-html sb1 html nil)))))
        (paint-page-out st1 pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
 
 ;; Re-lay out `pg` at CSS viewport `(vw, vh)` with the layout-metrics atlases, keeping its script state.
 (def- relayout-page ((st BwState) (pg we/WebPage) (vw i64) (vh i64)) -> we/WebPage
-  (we/web-relayout-page pg (clampi vw 1 4096) (clampi vh 1 4096) (bwstate-dark st)
-    (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
-    (lim/browser-default-limits)))
+  (let ((sb (bwstate-sub st)))
+    (we/web-relayout-page-v9 pg (clampi vw 1 4096) (clampi vh 1 4096) (bwstate-dark st)
+      (bwsub-ext-css sb) (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb)
+      (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
+      (lim/browser-default-limits))))
 
 ;; Click result `(page nav-url hit-id changed?)` for CSS point `(x, y)` at scroll `sy` on `pg`.
 (def- click-page ((st BwState) (pg we/WebPage) (x i64) (y i64) (sy i64)) -> (tuple we/WebPage str str bool)
-  (we/web-click-page pg x y sy (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits)))
+  (let ((sb (bwstate-sub st)))
+    (we/web-click-page-v9 pg x y sy
+      (bwsub-ext-css sb) (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb)
+      (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
+      (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits))))
 
-;; Return the cached page, re-laying it out from its raw HTML when the CSS viewport changed (resize).
+;; Return the cached page, re-laid out via `web-relayout-page-v9` whenever the V9 subresource/form cache is dirty
+;; or the CSS viewport changed (preserving both live JS state and V9 external CSS, decoded images, and form values).
 (def- page-for-viewport ((st BwState) (vw i64) (vh i64)) -> (? we/WebPage) !ffi
-  (let ((pg (bwstate-page st)))
+  (let ((pg (bwstate-page st))
+        (sb (bwstate-sub st)))
     (cond
       ((null pg) nil)
+      ((bwsub-dirty sb)
+       (let* ((_q (quiesce-nursery))
+              (pg1 (relayout-page st pg vw vh)))
+         (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0) (sub-with-html sb (bwsub-raw-html sb) nil)))
+         pg1))
       ((and (fx= (we/webpage-vw pg) (vs/sec-wasm-viewport-dim-clamp vw 200 4096 16)) (fx= (we/webpage-vh pg) (vs/sec-wasm-viewport-dim-clamp vh 1 4096 16))) pg)
       (t
        (let* ((_q (quiesce-nursery))
               (pg1 (relayout-page st pg vw vh)))
          (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
          pg1)))))
+
+;; The cached page brought up to date with the V9 cache at its own viewport (for click, find and form input).
+(def- cur-page ((st BwState)) -> (? we/WebPage) !ffi
+  (let ((pg (bwstate-page st)))
+    (if (null pg) nil (page-for-viewport st (we/webpage-vw pg) (we/webpage-vh pg)))))
 
 ;; Repaint the cached WebPage at a new scroll offset without re-parsing HTML/CSS/JS. Returns -1 when no page.
 (def browser-web-scroll-rgba ((scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -874,12 +966,31 @@
            (pg (page-for-viewport st vw vh)))
       (if (null pg) -1 (paint-page-out (bw-state) pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
 
+;; Index of the topmost form control of `cs[0, i]` containing page point `(x, y)`, or -1.
+(def- ctl-at ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((let ((c (at cs i)))
+       (and (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
+            (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c)))))
+     i)
+    (t (ctl-at cs (fx- i 1) x y))))
+
+;; Click kind for the host: the control kind (`input`, `textarea`, `checkbox`, `submit`, `button`) under the
+;; point, else `link` when a link was followed, `js` when a script handler changed the DOM, or `none`.
+(def- click-kind ((pg we/WebPage) (x i64) (y i64) (nav str) (changed bool)) -> str
+  (let* ((cs (we/webpage-controls pg))
+         (ci (ctl-at cs (fx- (len cs) 1) x y)))
+    (cond ((fx>= ci 0) (we/webcontrol-kind (at cs ci))) ((fx> (len nav) 0) "link") (changed "js") (t "none"))))
+
 ;; Dispatch a click (CSS px) on the cached page: follows links, runs sandboxed JS handlers, and commits the
-;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h}`. When the
-;; JSON does not fit the host buffer nothing is committed, so the host retrying with a larger buffer clicks once.
+;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h, kind, info}`
+;; where `info` is the engine's control/link hit-test (`we/web-click-info-json`, page coordinates). When the JSON
+;; does not fit the host buffer nothing is committed, so the host retrying with a larger buffer clicks once.
 (def browser-web-click-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let* ((st (bw-state))
-         (pg (bwstate-page st)))
+  (let* ((st0 (bw-state))
+         (pg (if (fx< out-cap 0) nil (cur-page st0)))
+         (st (bw-state)))
     (cond
       ((fx< out-cap 0) -1)
       ((null pg) (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap))
@@ -894,7 +1005,9 @@
                        ",\"hit_id\":" (json/quote-str (at r 2))
                        ",\"changed\":" (if changed "true" "false")
                        ",\"title\":" (json/quote-str (we/webpage-title pg1))
-                       ",\"content_h\":" (str (we/webpage-content-h pg1)) "}")))
+                       ",\"content_h\":" (str (we/webpage-content-h pg1))
+                       ",\"kind\":" (json/quote-str (click-kind pg x (fx+ y sy) (at r 1) changed))
+                       ",\"info\":" (we/web-click-info-json pg x (fx+ y sy)) "}")))
          (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
            (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
            nil)
@@ -941,6 +1054,10 @@
                             ",\"console_logs\":" (logs-json (dt/devtoolsreport-console-logs rep) t "[")
                             ",\"fonts_loaded\":" nf
                             ",\"loads\":" (str (bwstate-loads st))
+                            ",\"imgCount\":" (str (we/web-page-img-count pg))
+                            ",\"controlCount\":" (str (we/web-page-control-count pg))
+                            ",\"cssCount\":" (str (bwsub-css-count (bwstate-sub st)))
+                            ",\"imgsLoaded\":" (str (bwsub-img-count (bwstate-sub st)))
                             ",\"devtools\":" (dt/devtools-summary-json rep) "}")
                        out-buf out-cap)))))))
 
@@ -1143,3 +1260,190 @@
 (export-c "browser_aml_hidpi_click_json" browser-aml-hidpi-click-json
   ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64)
    (x-px i64) (y-px i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; V9 subresource, form and find exports (state-slot caches gated by the Lean-verified `verify_sec` kernels)
+;; ---------------------------------------------------------------------------
+
+;; Largest accepted external stylesheet (512 KiB, the `vs/sec-subresource-css-ok` total budget).
+(def- max-css-bytes () -> i64 524288)
+
+;; Largest accepted encoded image payload from the host (8 MiB).
+(def- max-img-bytes () -> i64 8388608)
+
+;; Drop the V9 per-page caches (external CSS, decoded images, form values and focus) on navigation. The URL and
+;; raw HTML stay cached, and the next paint rebuilds the page when anything was dropped. Returns 0.
+(def browser-web-clear-subresources () -> i64 !ffi
+  (let ((st (bw-state)))
+    (ffi-state-set (bw-with-sub st (sub-cleared (bwstate-sub st))))
+    0))
+
+;; Append a fetched external stylesheet for the current page when `vs/sec-subresource-css-ok` admits it (`< 8`
+;; sheets so far, `<= 512 KiB` in total); a URL already merged is accepted once. The page rebuilds on the next
+;; paint. Returns 0 on success, -1 when capped or invalid.
+(def browser-web-add-css ((url-ptr any) (url-len i64) (css-ptr any) (css-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr) (fx< css-len 0) (fx> css-len (max-css-bytes))
+         (and (fx> css-len 0) (ffi-ptr-null? css-ptr))) -1)
+    (t
+     (let* ((st (bw-state))
+            (sb (bwstate-sub st))
+            (url (ffi-read-str url-ptr url-len)))
+       (cond
+         ((has (bwsub-css-urls sb) url) 0)
+         ((not (fx= (vs/sec-subresource-css-ok (clampi (bwsub-css-count sb) -1 1000000)
+                      (clampi (bwsub-css-bytes sb) -1 100000000) css-len) 1)) -1)
+         (t
+          (ffi-state-set (bw-with-sub st (sub-with-css sb url (if (fx= css-len 0) "" (ffi-read-str css-ptr css-len)))))
+          0))))))
+
+;; True when decoded bitmap `bm` passes `vs/sec-img-dim-clamp` (`[1, 4096]` per side, `<= 4,194,304` px) and
+;; `vs/sec-subresource-img-ok` admits it into the page budget (`< 24` images, `<= 4,194,304` px = 16 MiB RGBA).
+(def- img-admit? ((sb BwSub) (bm pt/BitmapAsset)) -> bool
+  (let ((w (clampi (pt/bitmapasset-w bm) -1 1000000000))
+        (h (clampi (pt/bitmapasset-h bm) -1 1000000000)))
+    (and (fx= (vs/sec-img-dim-clamp w h 4096) 1)
+         (fx= (vs/sec-subresource-img-ok (clampi (bwsub-img-count sb) -1 1000000) (clampi (bwsub-img-px sb) -1 100000000)
+                (fx* w h)) 1))))
+
+;; Decode a fetched PNG, GIF, lossless WebP, BMP or sanitized SVG image (`wm/web-decode-image-entry`) and store it
+;; under its absolute URL so `<img src>` resolving to that URL paints it on the next rebuild. A URL already stored
+;; is accepted once. Returns 0 on success, -1 on a decode error, an unsupported format (JPEG) or a cap.
+(def browser-web-add-image ((url-ptr any) (url-len i64) (img-ptr any) (img-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr) (fx< img-len 1) (fx> img-len (max-img-bytes))
+         (ffi-ptr-null? img-ptr)) -1)
+    (t
+     (let* ((st (bw-state))
+            (sb (bwstate-sub st))
+            (url (ffi-read-str url-ptr url-len)))
+       (cond
+         ((has (bwsub-imgs sb) url) 0)
+         ((fx>= (bwsub-img-count sb) 24) -1)
+         (t
+          (match (wm/web-decode-image-entry (ffi-read-str img-ptr img-len) 4096 (lim/browser-default-limits))
+            ((res/Err _) -1)
+            ((res/Ok bm)
+             (if (img-admit? sb bm)
+               (progn
+                 (ffi-state-set (bw-with-sub st (sub-with-img sb url bm (fx* (pt/bitmapasset-w bm) (pt/bitmapasset-h bm)))))
+                 0)
+               -1)))))))))
+
+;; Audited external stylesheet and image URLs of the current page (`wm/web-subresources-json`, http/https public
+;; hosts only, so SSRF targets never reach the host fetcher) as `{"stylesheets":[...],"images":[...]}`.
+(def browser-web-subresources-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (let ((sb (bwstate-sub (bw-state))))
+      (if (fx= (len (bwsub-raw-html sb)) 0)
+        (write-out "{\"stylesheets\":[],\"images\":[]}" out-buf out-cap)
+        (with-arena (write-out (wm/web-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24) out-buf out-cap))))))
+
+;; Form-value key of a control: its `name`, else its id (the engine looks values up by id, then by name).
+(def- ctl-key ((c we/WebControl)) -> str
+  (if (fx> (len (we/webcontrol-name c)) 0) (we/webcontrol-name c) (we/webcontrol-id c)))
+
+;; The control of `cs[i, n)` whose id is `id`, or nil.
+(def- find-ctl ((cs (vec we/WebControl)) (i i64) (n i64) (id str)) -> (? we/WebControl)
+  (cond ((fx>= i n) nil) ((equal (we/webcontrol-id (at cs i)) id) (at cs i)) (t (find-ctl cs (fx+ i 1) n id))))
+
+;; True for a checked checkbox value.
+(def- checked? ((v str)) -> bool
+  (or (equal v "1") (equal v "on") (equal v "true")))
+
+;; Named `name -> value` pairs of the text, textarea and checked checkbox controls of `cs[i, n)` that belong to
+;; form action `act`, taking live values from `fvs` (buttons are excluded; the submitter is added separately).
+(def- form-collect ((cs (vec we/WebControl)) (i i64) (n i64) (act str) (fvs (map str str)) (acc (map str str)))
+  -> (map str str)
+  (if (fx>= i n)
+    acc
+    (let* ((c (at cs i))
+           (kind (we/webcontrol-kind c))
+           (nm (we/webcontrol-name c))
+           (v (get-or fvs (ctl-key c) (we/webcontrol-value c)))
+           (take (and (fx> (len nm) 0) (equal (we/webcontrol-form-action c) act)
+                      (or (equal kind "input") (equal kind "textarea") (and (equal kind "checkbox") (checked? v))))))
+      (form-collect cs (fx+ i 1) n act fvs
+        (if take (put acc nm (if (equal kind "checkbox") "on" v)) acc)))))
+
+;; Verified scheme code of an audited URL (`vs/SCHEME-HTTPS`, `vs/SCHEME-HTTP`, else `vs/SCHEME-UNKNOWN`).
+(def- url-scheme-code ((u0 str)) -> i64
+  (cond
+    ((and (fx>= (len u0) 8) (equal (sub u0 0 8) "https://")) (vs/SCHEME-HTTPS))
+    ((and (fx>= (len u0) 7) (equal (sub u0 0 7) "http://")) (vs/SCHEME-HTTP))
+    (t (vs/SCHEME-UNKNOWN))))
+
+;; Submit the form of control `c`: build the GET URL with `wm/web-encode-form-get-url` (the engine leaves the
+;; action empty for javascript:/data:/file: and unresolvable actions) and admit it only when `vs/sec-form-url-ok`
+;; proves an http/https URL of 1..4096 bytes. Returns the navigate or blocked JSON.
+(def- submit-json ((pg we/WebPage) (c we/WebControl) (fvs (map str str))) -> str
+  (let* ((act (we/webcontrol-form-action c))
+         (cs (we/webpage-controls pg))
+         (btn? (or (equal (we/webcontrol-kind c) "submit") (equal (we/webcontrol-kind c) "button")))
+         (vals (form-collect cs 0 (len cs) act fvs (map)))
+         (url (if (fx= (len act) 0)
+                ""
+                (wm/web-encode-form-get-url (we/webpage-url pg) act vals (if btn? (we/webcontrol-name c) "")
+                  (if btn? (we/webcontrol-value c) "")))))
+    (if (fx= (vs/sec-form-url-ok (url-scheme-code url) (clampi (len url) 0 1000000000)) 1)
+      (cat "{\"ok\":true,\"action\":\"navigate\",\"url\":" (json/quote-str url) "}")
+      "{\"ok\":false,\"action\":\"blocked\",\"error\":\"form action blocked by URL policy\"}")))
+
+;; Commit live value `val` (ignored for buttons) and focus `id` for control `c` of `pg` to the V9 cache (marking
+;; the page dirty) and return the update JSON, or the submission JSON when `submit != 0`.
+(def- apply-input ((pg we/WebPage) (c we/WebControl) (id str) (val str) (submit i64)) -> str !ffi
+  (let* ((st (bw-state))
+         (sb (bwstate-sub st))
+         (btn? (or (equal (we/webcontrol-kind c) "submit") (equal (we/webcontrol-kind c) "button")))
+         (fvs (if btn? (bwsub-form-vals sb) (put (bwsub-form-vals sb) (ctl-key c) val))))
+    (ffi-state-set (bw-with-sub st (sub-with-form sb fvs id)))
+    (if (fx= submit 0) "{\"ok\":true,\"action\":\"update\"}" (submit-json pg c fvs))))
+
+;; Set the live value of control `ctl` (ignored for buttons), focus it, and mark the page for a rebuild. With
+;; `submit != 0` also resolve the form action into a safe GET URL: `{"ok":true,"action":"navigate","url":...}`,
+;; else `{"ok":true,"action":"update"}`; unknown controls and blocked actions return `ok:false`.
+(def browser-web-set-input-json ((ctl-ptr any) (ctl-len i64) (val-ptr any) (val-len i64) (submit i64)
+                                 (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< ctl-len 1) (fx> ctl-len 1024) (ffi-ptr-null? ctl-ptr) (fx< val-len 0) (fx> val-len 65536)
+         (and (fx> val-len 0) (ffi-ptr-null? val-ptr)) (fx< out-cap 0)) -1)
+    (t
+     (let ((pg (cur-page (bw-state))))
+       (if (null pg)
+         (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap)
+         (let* ((id (ffi-read-str ctl-ptr ctl-len))
+                (c (find-ctl (we/webpage-controls pg) 0 (len (we/webpage-controls pg)) id)))
+           (if (null c)
+             (write-out "{\"ok\":false,\"error\":\"unknown control\"}" out-buf out-cap)
+             (write-out (apply-input pg c id (if (fx= val-len 0) "" (ffi-read-str val-ptr val-len)) submit) out-buf out-cap))))))))
+
+;; Case-insensitive find-in-page over the active WebPage's text boxes (`we/web-find-text-json`, <= 64 matches in
+;; page CSS px coordinates) -> `{"ok":true,"count":N,"matches":[{x,y,w,h,snippet}]}`.
+(def browser-web-find-json ((q-ptr any) (q-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< q-len 0) (fx> q-len 256) (fx< out-cap 0) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))) -1)
+    (t
+     (let ((pg (cur-page (bw-state))))
+       (if (null pg)
+         (write-out "{\"ok\":false,\"count\":0,\"matches\":[]}" out-buf out-cap)
+         (with-arena
+           (write-out (we/web-find-text-json pg (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len))) out-buf out-cap)))))))
+
+(export-c "browser_web_clear_subresources" browser-web-clear-subresources
+  () -> i64)
+
+(export-c "browser_web_add_css" browser-web-add-css
+  ((url-ptr c-ptr) (url-len i64) (css-ptr c-ptr) (css-len i64)) -> i64)
+
+(export-c "browser_web_add_image" browser-web-add-image
+  ((url-ptr c-ptr) (url-len i64) (img-ptr c-ptr) (img-len i64)) -> i64)
+
+(export-c "browser_web_subresources_json" browser-web-subresources-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_set_input_json" browser-web-set-input-json
+  ((ctl-ptr c-ptr) (ctl-len i64) (val-ptr c-ptr) (val-len i64) (submit i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_find_json" browser-web-find-json
+  ((q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
