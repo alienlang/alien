@@ -640,11 +640,19 @@
            (c0 (filter-cr (get-or b "*" nil) anc nil))
            (c1 (filter-cr (get-or b (cat "t:" tg) nil) anc c0))
            (c2 (if (equal idv "") c1 (filter-cr (get-or b (cat "#" idv) nil) anc c1))))
-      (cls-cands b cls anc c2)))
+      (cond ((null cls) c2)
+            ((null (cdr cls)) (filter-cr (get-or b (cat "." (car cls)) nil) anc c2))
+            (t (cls-cands b cls anc (map) c2)))))
 
-  ;; Prepend bloom-filtered class buckets of each class (zero-copy when a bucket is empty).
-  (def- cls-cands ((b (map str (list (pair i64 css/CompiledRule)))) (cls (list str)) (anc i64) (acc (list css/CompiledRule))) -> (list css/CompiledRule)
-    (if (null cls) acc (cls-cands b (cdr cls) anc (filter-cr (get-or b (cat "." (car cls)) nil) anc acc))))
+  ;; Prepend bloom-filtered class buckets of each distinct class (deduplicated against repeated-class rule blowup).
+  (def- cls-cands ((b (map str (list (pair i64 css/CompiledRule)))) (cls (list str)) (anc i64)
+                   (seen (map str bool)) (acc (list css/CompiledRule))) -> (list css/CompiledRule)
+    (if (null cls)
+      acc
+      (let ((c (car cls)))
+        (if (has seen c)
+          (cls-cands b (cdr cls) anc seen acc)
+          (cls-cands b (cdr cls) anc (put seen c t) (filter-cr (get-or b (cat "." c) nil) anc acc))))))
 
   ;; Script style overrides of a DOM key as declarations (indexed once per build by `style-index`).
   (def- override-decls ((env Env) (key str)) -> (list css/CssDecl)
@@ -1286,11 +1294,11 @@
         (t (flex-line env its prefs st ix iy cw acc)))))
 
   ;; Grid container: N equal columns from `grid-template-columns` (repeat(N, 1fr), track lists, auto-fill
-  ;; minmax), items placed row-major with `grid-column: span N`, column and row gaps.
+  ;; minmax), items placed row-major with `grid-column: span N`, column and row gaps (capped to 1..64 columns).
   (def- lay-grid ((env Env) (nd lh/LegacyNode) (st Sty) (ix i64) (iy i64) (cw i64) (acc Acc)) -> (pair Acc i64)
     (let* ((its (box-items env nd st)) (gap (sg st "gap" 0)) (rgap (sg st "rgap" gap))
            (cmin (sg st "cmin" 0)) (c0 (sg st "cols" 0))
-           (cols (cond ((> c0 0) c0) ((> cmin 0) (imax 1 (/ (+ cw gap) (+ cmin gap)))) (t 1)))
+           (cols (clampi (cond ((> c0 0) c0) ((> cmin 0) (/ (+ cw gap) (+ cmin gap))) (t 1)) 1 64))
            (colw (imax 1 (/ (- cw (* gap (- cols 1))) cols))))
       (grid-place env its cols colw gap rgap ix iy 0 iy acc)))
 
