@@ -128,7 +128,9 @@ uint64_t rt_dw_hash_ref(uint64_t id, uint64_t seed, uint64_t rows) {
     uint64_t x = id ^ seed;
     x = (x ^ (x >> 33)) * UINT64_C(0xff51afd7ed558ccd);
     x = (x ^ (x >> 33)) * UINT64_C(0xc4ceb9fe1a85ec53);
-    return (x ^ (x >> 33)) % rows;
+    /* rows == 0 has no bucket; stream configs reject it, but this exported reference must not
+     * trap (an integer division by zero kills the calling process, e.g. a ctypes host). */
+    return rows ? (x ^ (x >> 33)) % rows : 0;
 }
 
 void rt_dw_uhm_ref(int64_t *out, size_t max_len, const int64_t *ids, size_t len) {
