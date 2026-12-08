@@ -85,6 +85,36 @@
       (not (null (xav-fpm-tc-prov fpm b))) (not (null (xav-fpm-tc-prov fpm i)))
       (xav-amir-llbl-reg-p fpm b) (xav-amir-llbl-reg-p fpm i)))
 
+;; True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+;; frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+;; word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
+;; may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+(def- xav-amir-link-load-p ((ins list) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
+                            (rbp-saved bool) (fpm xai-fp-map)) -> bool
+  (cond
+    ((fx= mkind 6)
+     (or (not (null (xav-fp-base-ea base rsp framed fpm))) (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))))
+    ((not (or (fx= mkind 1) (fx= mkind 2))) nil)
+    (t
+     (let ((be (xav-fp-base-ea base rsp framed fpm)))
+       (cond
+         ((null be) nil)
+         ((not (numberp be)) t)
+         (t
+          (let ((lo (fx+ be disp)))
+            (or (fx> (fx+ lo width) 8) (and rbp-saved (fx< lo 0) (fx> (fx+ lo width) -8))))))))))
+
+;; Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+;; may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+;; loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+(def- xav-amir-link-taint-fpm ((f xai-fp-map) (ins list) (op i64) (mkind i64) (base i64) (disp i64) (width i64)
+                               (rsp i64) (framed bool) (rbp-saved bool) (fpm xai-fp-map)) -> xai-fp-map
+  (if (and (or (fx= mkind 1) (and (fx= mkind 6) (not (or (fx= op 196) (fx= op 197) (fx= op 210)))))
+           (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))
+           (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm))
+    (put f (xav-i1 ins) 'raw)
+    f))
+
 ;; Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 ;; post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 ;; and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
@@ -181,6 +211,8 @@
              (values nil st (cat fn-name "@" (str idx) ": R3/R4 write overwrites saved callee-saved register slot")))
             ((and is-bd framed has-pushi is-flt fb (fx> nhi 0) (fx< rbp-off -8) (fx> rbp-end gc-hi))
              (values nil st (cat fn-name "@" (str idx) ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")))
+            ((and (fx= mkind 2) (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm))
+             (values nil st (cat fn-name "@" (str idx) ": saved frame link escapes into an XMM register")))
             (t (xav-amir-step-regs ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc is-jtbl-last l2b rt-tbls code-lbls
                  rmask wmask (fxor mkind (fxor (fxshl base 4) (fxor (fxshl width 10) (if is-uncounted-cs-save 65536 0))))
                  disp be sw))))))))
@@ -483,7 +515,9 @@
                        (t b0)))))
              (aux0 (if (fx= wmask 0) aux (xav-amir-step-aux ins prev-ins prev-aux st wmask)))
              (aux1 (if (and (fx= op 2) framed (not (eq rslots 0))) (xav-amir-fx-slot-load aux0 ins rsp framed rslots fpm) aux0))
-             (fpm1 (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3))
+             (fpm1 (xav-amir-link-taint-fpm
+                     (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3)
+                     ins op mkind base disp width rsp framed rbp-saved fpm))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
                          0
                          (fxor (if (and (fx= (fxand nhr-cs0 1) 0) (not (fx= (fxand nhr-cs3 1) 0))) 4096 0)
