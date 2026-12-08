@@ -98,6 +98,25 @@
                       "[PASS] fenv")
           (mlm-fenv-checks wd t0 (cdr tiers)))))
 
+;; The ml_mobile structural validator with the harness that replays the container fixtures (Section 10.2).
+(def- mlm-format-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_validate.c" "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+
+;; Write the container fixtures and their expected verdicts into wd/mlm-format with the format suite's --emit
+;; mode; returns 0, or 1 after a [FAIL] line when that fails.
+(def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] format fixtures written"))
+      0
+      (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r 1) (at r 2)))) 1))))
+
+;; The run check of one tier's format harness over those fixtures.
+(def- mlm-format-check ((wd str) (t0 Tier)) -> Check
+  (make-check (vec (cat (tier-name t0) " ml_mobile format_harness")
+                   (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt"))
+                   (san-env) nil 120)
+              "[PASS] format harness"))
+
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
   (list "-Iext/ml_mobile" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
@@ -205,14 +224,14 @@
                           (cadr h))
               acc)))))
 
-;; Run checks of one tier: Stage-0 --self-test, the ml_mobile FP-environment test, the Stage-0 evaluation smokes, and
-;; every Touch harness.
+;; Run checks of one tier: Stage-0 --self-test, the ml_mobile container fixtures and FP-environment test, the Stage-0
+;; evaluation smokes, and every Touch harness.
 (def- run-checks ((wd str) (t0 Tier)) -> (list Check) (!io !fs-ro !exec)
   (let ((vm (art wd t0 "stage0_vm"))
         (nm (tier-name t0)))
     (cons (make-check (vec (cat nm " stage0_vm --self-test") (list vm "--self-test") (san-env) nil 300)
                       "[stage0_vm --self-test] PASS")
-          (append (mlm-fenv-checks wd t0 (mlm-tiers))
+          (append (cons (mlm-format-check wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
                   (append (smoke-checks vm nm (stage0-smokes) nil)
                           (touch-checks wd t0 (touch-harnesses) nil))))))
 
@@ -269,12 +288,15 @@
                 (cond
                   ((eq kind 'compile) (compile-specs wd t0))
                   ((eq kind 'link)
+                   (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))
+                         (link-specs wd t0 (touch-harnesses) nil))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -293,8 +315,9 @@
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
         (if (fx> lbad 0)
           lbad
-          (let ((checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg))))
-            (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0)))))))
+          (let ((fbad (mlm-format-emit wd))
+                (checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg))))
+            (fx+ fbad (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0))))))))
 
 ;; Keep the string entries of xs (resolved tool paths), in order.
 (def- strings-of ((xs (list any)) (acc (list str))) -> (list str)

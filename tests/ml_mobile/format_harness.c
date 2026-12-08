@@ -1,76 +1,129 @@
-/* Structural validation harness for tests/ml_mobile/test_format.aln. It reads a fixture file of packages, each
- * a little-endian u32 total length, a u32 stored length and the stored bytes; the package is those bytes
- * followed by zeros up to its total length (the test packages hold zeros after their structural sections, which
- * keeps the fixture file small). It prints one line per package: its index, the status (0 or AMPK_ERR_FORMAT),
- * the rule that rejected it (AMPK_CHK_*) and where. The prefix is validated first (Section 7.3, step 2), then
- * TENSORS (step 6). Usage: format_harness FIXTURES [--wasm32] */
+/* Structural validation harness for tests/ml_mobile/test_format.aln and tests/run_sanitizers_test.aln. A fixture
+ * file is a sequence of records, each holding exactly the parts the validator reads (Section 7.3: open copies
+ * them into the slab before validating them):
+ *   u32 mode      0: the prefix (step 2), then the TENSORS bytes (step 6) when the prefix is accepted;
+ *                 1: the prefix only
+ *   u32 wasm32    1 selects the 2^32 file limit
+ *   u64 observed  the file size the prefix is checked against
+ *   u32 plen      prefix bytes stored, at most 1,152 (a shorter file's prefix is zero padded)
+ *   u32 tlen      TENSORS bytes stored
+ *   plen prefix bytes, then tlen TENSORS bytes
+ * Each part is copied to the end of a buffer that ends where a guard page begins (where the platform has guard
+ * pages; static buffers on wasm32), so any read past the prefix or past the TENSORS bytes faults. The harness
+ * prints one line per record: its index, the status (0 or AMPK_ERR_FORMAT), the rule that rejected it
+ * (AMPK_CHK_*) and where. With EXPECTED (the verdict lines without the index, one per record) it compares
+ * instead and prints one PASS or FAIL line. Usage: format_harness FIXTURES [EXPECTED] */
 #include "harness_io.h"
 
 #include "ampk_validate.h"
 
-static char *g_buf;
+/* The largest TENSORS section the caps admit: header, 16,384 tensor entries and 1,024 span entries. */
+#define TENSORS_CAP (AMPK_TENSORS_HEADER + AMPK_TENSOR_ENTRY * AMPK_TENSOR_COUNT_MAX + AMPK_SPAN_ENTRY * AMPK_SPAN_COUNT_MAX)
 
-/* One reconstructed package (the test packages stay far below this). */
-#define PKG_MAX (16u << 20)
-static uint8_t g_pkg[PKG_MAX];
+static uint8_t g_prefix_static[AMPK_PREFIX_BYTES];
+static uint8_t g_tensors_static[TENSORS_CAP];
 
-static void put_line(uint64_t idx, int rc, uint32_t check, uint64_t where) {
-    hx_put_dec(1, idx);
-    hx_puts(1, " ");
-    hx_put_dec(1, (uint64_t)rc);
-    hx_puts(1, " ");
-    hx_put_dec(1, check);
-    hx_puts(1, " ");
-    hx_put_dec(1, where);
-    hx_puts(1, "\n");
+/* The verdict text of a record: "status check where". */
+static void put_verdict(int fd, int rc, uint32_t check, uint64_t where) {
+    hx_put_dec(fd, (uint64_t)rc);
+    hx_puts(fd, " ");
+    hx_put_dec(fd, check);
+    hx_puts(fd, " ");
+    hx_put_dec(fd, where);
 }
 
-/* Validate one package of n bytes at p. */
-static void run_one(uint64_t idx, const uint8_t *p, uint64_t n, int wasm32) {
+/* Whether the decimal text at *pos (advancing it past one trailing separator) equals v. */
+static int take_dec(const char *s, uint64_t n, uint64_t *pos, uint64_t v) {
+    uint64_t x = 0, i = *pos;
+    if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        x = x * 10u + (uint64_t)(s[i] - '0');
+        i++;
+    }
+    if (i < n && (s[i] == ' ' || s[i] == '\n')) i++;
+    *pos = i;
+    return x == v;
+}
+
+/* Validate one record's parts: the prefix (zero padded to 1,152 bytes) and, in mode 0, the TENSORS bytes. */
+static int run_record(const uint8_t *pre, uint32_t plen, const uint8_t *ten, uint32_t tlen, uint32_t mode, int wasm32,
+                      uint64_t observed, uint8_t *pbuf, uint8_t *tbuf, ampk_diag *d) {
     ampk_prefix_info pi;
-    ampk_diag d;
-    static uint8_t prefix[AMPK_PREFIX_BYTES];
-    if (n < AMPK_PREFIX_BYTES) {
-        put_line(idx, AMPK_ERR_FORMAT, AMPK_CHK_FILE_SIZE, n);
-        return;
-    }
-    for (uint32_t i = 0; i < AMPK_PREFIX_BYTES; i++) prefix[i] = p[i];
-    int rc = ampk_validate_prefix(prefix, n, wasm32, &pi, &d);
-    if (rc == AMPK_OK) {
-        const ampk_section *ts = &pi.sec[pi.idx[AMPK_SEC_TENSORS]];
-        rc = ampk_validate_tensors(p + ts->offset, ts->size, &pi, &d);
-    }
-    put_line(idx, rc, d.check, d.where);
+    for (uint32_t i = 0; i < AMPK_PREFIX_BYTES; i++) pbuf[i] = i < plen ? pre[i] : 0;
+    int rc = ampk_validate_prefix(pbuf, observed, wasm32, &pi, d);
+    if (rc != AMPK_OK || mode == 1) return rc;
+    uint8_t *t = tbuf + (TENSORS_CAP - tlen);
+    for (uint32_t i = 0; i < tlen; i++) t[i] = ten[i];
+    return ampk_validate_tensors(t, tlen, &pi, d);
 }
 
 int hx_main(int argc, char **argv) {
-    int wasm32 = argc == 3 && argv[2][0] == '-' && argv[2][1] == '-' && argv[2][2] == 'w';
-    if (argc < 2 || argc > 3 || (argc == 3 && !wasm32)) {
-        hx_puts(2, "usage: format_harness FIXTURES [--wasm32]\n");
+    if (argc < 2 || argc > 3) {
+        hx_puts(2, "usage: format_harness FIXTURES [EXPECTED]\n");
         return 2;
     }
-    long len = hx_read_file(argv[1], &g_buf);
+    char *buf, *exp = 0;
+    long len = hx_read_file(argv[1], &buf);
     if (len < 0) {
         hx_puts(2, "[FAIL] cannot read the fixture file\n");
         return 2;
     }
-    const uint8_t *b = (const uint8_t *)g_buf;
-    uint64_t pos = 0, idx = 0, size = (uint64_t)len;
+    /* hx_read_file keeps one static buffer, so the fixture moves to its own guarded copy before EXPECTED is read. */
+    uint8_t *fix = hx_guarded((size_t)len);
+    if (fix == 0) fix = (uint8_t *)buf;
+    else for (long i = 0; i < len; i++) fix[i] = (uint8_t)buf[i];
+    long elen = 0;
+    if (argc == 3 && (elen = hx_read_file(argv[2], &exp)) < 0) {
+        hx_puts(2, "[FAIL] cannot read the expected verdicts\n");
+        return 2;
+    }
+    uint8_t *pbuf = hx_guarded(AMPK_PREFIX_BYTES), *tbuf = hx_guarded(TENSORS_CAP);
+    if (pbuf == 0) pbuf = g_prefix_static;
+    if (tbuf == 0) tbuf = g_tensors_static;
+    uint64_t pos = 0, idx = 0, size = (uint64_t)len, epos = 0, bad = 0;
     while (pos < size) {
-        if (size - pos < 8) {
-            hx_puts(2, "[FAIL] truncated fixture header\n");
+        if (size - pos < 24) {
+            hx_puts(2, "[FAIL] truncated fixture record\n");
             return 2;
         }
-        uint64_t total = ampk_le32(b + pos), stored = ampk_le32(b + pos + 4);
-        pos += 8;
-        if (stored > size - pos || stored > total || total > PKG_MAX) {
+        uint32_t mode = ampk_le32(fix + pos), wasm32 = ampk_le32(fix + pos + 4);
+        uint64_t observed = ampk_le64(fix + pos + 8);
+        uint32_t plen = ampk_le32(fix + pos + 16), tlen = ampk_le32(fix + pos + 20);
+        pos += 24;
+        if (mode > 1 || wasm32 > 1 || plen > AMPK_PREFIX_BYTES || tlen > TENSORS_CAP || plen > size - pos ||
+            tlen > size - pos - plen) {
             hx_puts(2, "[FAIL] malformed fixture record\n");
             return 2;
         }
-        for (uint64_t i = 0; i < total; i++) g_pkg[i] = i < stored ? b[pos + i] : 0;
-        run_one(idx, g_pkg, total, wasm32);
-        pos += stored;
+        ampk_diag d;
+        int rc = run_record(fix + pos, plen, fix + pos + plen, tlen, mode, (int)wasm32, observed, pbuf, tbuf, &d);
+        pos += (uint64_t)plen + tlen;
+        if (exp == 0) {
+            hx_put_dec(1, idx);
+            hx_puts(1, " ");
+            put_verdict(1, rc, d.check, d.where);
+            hx_puts(1, "\n");
+        } else if (!take_dec(exp, (uint64_t)elen, &epos, (uint64_t)rc) || !take_dec(exp, (uint64_t)elen, &epos, d.check) ||
+                   !take_dec(exp, (uint64_t)elen, &epos, d.where)) {
+            if (bad == 0) {
+                hx_puts(2, "[FAIL] format harness: record ");
+                hx_put_dec(2, idx);
+                hx_puts(2, " gave ");
+                put_verdict(2, rc, d.check, d.where);
+                hx_puts(2, ", unlike the expected verdict\n");
+            }
+            bad++;
+        }
         idx++;
     }
+    if (exp == 0) return 0;
+    if (bad == 0 && epos != (uint64_t)elen) {
+        hx_puts(2, "[FAIL] format harness: more expected verdicts than records\n");
+        bad = 1;
+    }
+    if (bad != 0) return 1;
+    hx_puts(1, "[PASS] format harness: ");
+    hx_put_dec(1, idx);
+    hx_puts(1, " records, every verdict as expected\n");
     return 0;
 }

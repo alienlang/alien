@@ -4,7 +4,9 @@
 ;;; Section 4 and Appendix A) and lays out a package as one byte string: the 128-byte header, 16 section
 ;;; descriptors, META at offset 640, every later section at align_up(previous end, 2^align) with zero gaps,
 ;;; WEIGHTS last among the known sections, weight spans on 16 KiB boundaries holding 64-byte aligned arrays,
-;;; and the XXH64 of the whole file in the header. The tests check every constant here against the C header.
+;;; and the XXH64 of the whole file in the header. pack-ampk fails closed: a specification the format cannot
+;;; represent is refused with a reason, never narrowed. The format suite checks the constants here against the
+;;; C header.
 
 (module ml_mobile.ampk_format
   (import compress_xxh :as xx)
@@ -17,7 +19,7 @@
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-elems block-bytes tensor-sizes
-          meta-section pack-ampk)
+          meta-section pack-error pack-ampk)
 
   ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
   ;; belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
@@ -269,13 +271,114 @@
         (body-bytes (cdr placed) (fx+ (sec-off s0) (len (sec-bytes s0)))
                     (cons (sec-bytes s0) (cons (zeros (fx- (sec-off s0) at0)) acc))))))
 
-  ;; The packer id as 24 bytes of ASCII, zero padded (truncated beyond 24).
-  (def- packer-bytes ((id str)) -> str
-    (let ((id24 (if (fx> (len id) 24) (sub id 0 24) id))) (cat id24 (zeros (fx- 24 (len id24))))))
+  ;; The packer id as 24 bytes: the id (pack-error checked it) then zero padding.
+  (def- packer-bytes ((id str)) -> str (cat id (zeros (fx- 24 (len id)))))
 
-  ;; The whole package: header with the file size and the XXH64 of the file (hash field read as zero), the
-  ;; section table, and every section in place.
-  (def pack-ampk ((spec AmpkSpec)) -> str
+  ;; The number of elements of a list of tensors.
+  (def- count-tensors ((ts (list AmpkTensor)) (acc i64)) -> i64 (if (null ts) acc (count-tensors (cdr ts) (fx+ acc 1))))
+
+  ;; Whether every byte of id from i is non-NUL ASCII.
+  (def- ascii-id-p ((id str) (i i64)) -> bool
+    (cond ((fx>= i (len id)) t) ((or (fx= (byte id i) 0) (fx> (byte id i) 127)) nil) (t (ascii-id-p id (fx+ i 1)))))
+
+  ;; Whether a GGUF type id is supported.
+  (def- dtype-p ((dt i64)) -> bool
+    (or (fx= dt 0) (fx= dt 1) (fx= dt 2) (fx= dt 8) (fx= dt 12) (fx= dt 14)))
+
+  ;; Whether a layout is allowed for a supported type (Appendix A.4).
+  (def- layout-p ((dt i64) (layout i64)) -> bool
+    (cond ((or (fx= dt 0) (fx= dt 1)) (fx= layout 0)) ((or (fx= dt 2) (fx= dt 8)) (and (fx>= layout 0) (fx<= layout 2)))
+          (t (or (fx= layout 0) (fx= layout 3)))))
+
+  ;; Whether every dimension is in 1 .. 2^31 - 1.
+  (def- dims-p ((ds (list i64))) -> bool
+    (cond ((null ds) t) ((or (fx< (car ds) 1) (fx> (car ds) 2147483647)) nil) (t (dims-p (cdr ds)))))
+
+  ;; The number of dimensions.
+  (def- dims-count ((ds (list i64)) (acc i64)) -> i64 (if (null ds) acc (dims-count (cdr ds) (fx+ acc 1))))
+
+  ;; The product of the factors when it stays below 2^48, else -1 (factors below 2^31).
+  (def- product48 ((ds (list i64)) (acc i64)) -> i64
+    (cond ((null ds) acc) ((fx> acc (fx/ 281474976710655 (car ds))) -1) (t (product48 (cdr ds) (fx* acc (car ds))))))
+
+  ;; Why tensor i cannot be packed, or nil.
+  (def- tensor-error ((t0 AmpkTensor) (i i64)) -> (? str)
+    (let ((dt (ampktensor-dtype t0)) (layout (ampktensor-layout t0)) (ds (ampktensor-dims t0)) (what (cat "tensor " (str i))))
+      (cond
+        ((not (dtype-p dt)) (cat what ": unsupported data type"))
+        ((not (layout-p dt layout)) (cat what ": layout not allowed for its type"))
+        ((or (fx< (dims-count ds 0) 1) (fx> (dims-count ds 0) 4) (not (dims-p ds))) (cat what ": 1 to 4 dimensions of 1 to 2^31 - 1"))
+        ((not (fx= (fxmod (car ds) (block-elems dt)) 0)) (cat what ": first dimension not a multiple of the block"))
+        ((or (fx< (product48 (cdr ds) 1) 0) (fx< (product48 ds 1) 0)) (cat what ": element count reaches 2^48"))
+        ((fx< (ampktensor-span t0) 0) (cat what ": negative span"))
+        (t (let ((sz (tensor-sizes dt layout ds)))
+             (if (and (fx= (len (ampktensor-quant t0)) (car sz)) (fx= (len (ampktensor-scale t0)) (cdr sz)))
+               nil
+               (cat what ": array sizes differ from the layout's")))))))
+
+  ;; The first tensor error from tensor i, or nil.
+  (def- tensors-error ((ts (list AmpkTensor)) (i i64)) -> (? str)
+    (if (null ts) nil (let ((e (tensor-error (car ts) i))) (if (null e) (tensors-error (cdr ts) (fx+ i 1)) e))))
+
+  ;; Whether some tensor is in span s.
+  (def- span-used-p ((ts (list AmpkTensor)) (s i64)) -> bool
+    (cond ((null ts) nil) ((fx= (ampktensor-span (car ts)) s) t) (t (span-used-p (cdr ts) s))))
+
+  ;; Whether every span index from s below n holds a tensor.
+  (def- spans-dense-p ((ts (list AmpkTensor)) (s i64) (n i64)) -> bool
+    (cond ((fx>= s n) t) ((span-used-p ts s) (spans-dense-p ts (fx+ s 1) n)) (t nil)))
+
+  ;; Whether some span of the layout exceeds 1 GiB.
+  (def- span-too-big-p ((ss (list (pair i64 i64)))) -> bool
+    (cond ((null ss) nil) ((fx> (cdr (car ss)) 1073741824) t) (t (span-too-big-p (cdr ss)))))
+
+  ;; Why the unknown optional sections cannot be packed, or nil: kinds 7 to 2^32 - 1, each once, alignment
+  ;; exponents 6 to 16, at most 16 MiB together.
+  (def- extras-error ((xs (list AmpkExtra)) (seen (list i64)) (total i64)) -> (? str)
+    (cond
+      ((null xs) nil)
+      (t (let* ((x (car xs)) (k (ampkextra-kind x)) (a (ampkextra-align x)) (t1 (fx+ total (len (ampkextra-bytes x)))))
+           (cond
+             ((or (fx< k 7) (fx> k 4294967295)) "unknown optional sections take kinds 7 to 2^32 - 1")
+             ((member-i k seen) "every section kind appears at most once")
+             ((or (fx< a 6) (fx> a 16)) "alignment exponents are 6 to 16")
+             ((fx> t1 16777216) "unknown optional sections total at most 16 MiB")
+             (t (extras-error (cdr xs) (cons k seen) t1)))))))
+
+  ;; Whether x is in xs.
+  (def- member-i ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-i x (cdr xs)))))
+
+  ;; The number of unknown optional sections.
+  (def- count-extras ((xs (list AmpkExtra)) (acc i64)) -> i64 (if (null xs) acc (count-extras (cdr xs) (fx+ acc 1))))
+
+  ;; Why a specification cannot be packed, or nil: the packer id, every tensor (type, layout, dimensions, element
+  ;; count, array sizes), dense span indices and at most 1,024 spans of at most 1 GiB, the META and TOKENIZER
+  ;; sizes, the unknown optional sections, and at most 16 sections.
+  (def pack-error ((spec AmpkSpec)) -> (? str)
+    (let* ((ts (ampkspec-tensors spec)) (nt (count-tensors ts 0)) (te (tensors-error ts 0)) (ns (span-count ts 0))
+           (tok (len (ampkspec-tokenizer spec))) (meta (len (ampkspec-meta spec))) (xs (ampkspec-extras spec)))
+      (cond
+        ((or (fx> (len (ampkspec-packer spec)) 24) (not (ascii-id-p (ampkspec-packer spec) 0))) "packer id: at most 24 non-NUL ASCII bytes")
+        ((or (fx< nt 1) (fx> nt 16384)) "a package holds 1 to 16384 tensors")
+        ((not (null te)) te)
+        ((fx> ns 1024) "at most 1024 spans")
+        ((not (spans-dense-p ts 0 ns)) "every span below the span count holds a tensor")
+        ((span-too-big-p (car (layout-spans ts 0 ns 0 nil nil))) "a span holds at most 1 GiB")
+        ((or (fx< meta 512) (fx> meta 65536)) "META is 512 to 65536 bytes")
+        ((and (not (fx= tok 0)) (or (fx< tok 32) (fx> tok 50331648))) "TOKENIZER is 32 bytes to 48 MiB")
+        ((not (null (extras-error xs nil 0))) (extras-error xs nil 0))
+        ((fx> (fx+ (fx+ 5 (if (fx= tok 0) 0 1)) (count-extras xs 0)) 16) "at most 16 sections")
+        (t nil))))
+
+  ;; The whole package, or the reason it cannot be packed: (t . bytes) or (nil . reason). The header carries the
+  ;; file size and the XXH64 of the file (hash field read as zero), then the section table and every section.
+  (def pack-ampk ((spec AmpkSpec)) -> (pair bool str)
+    (let ((e (pack-error spec)))
+      (if (null e) (cons t (pack-bytes spec)) (cons nil e))))
+
+  ;; The bytes of a checked specification.
+  (def- pack-bytes ((spec AmpkSpec)) -> str
     (let* ((ts (ampkspec-tensors spec))
            (nspans (span-count ts 0))
            (lay (layout-spans ts 0 nspans 0 nil nil))

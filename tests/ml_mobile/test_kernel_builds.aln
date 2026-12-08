@@ -804,17 +804,19 @@
     (let ((c (sh/exec-cmd (cons cl (append flags (list (car (car us)) "-o" (car objs)))) "")))
       (if (fx= (at c 0) 0) (wasm-compile cl flags (cdr us) (cdr objs)) c))))
 
+;; The wasm-ld exports of the landed entry points: the scalar kernels, dispatch and the structural validator. The
+;; link check and the footprint link use the same list, so the measured module keeps every landed unit.
+(def- wasm-exports () -> (list str)
+  (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
+        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier" "--export=ampk_validate_prefix"
+        "--export=ampk_validate_tensors"))
+
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
 (def- wasm-link-run ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((ld (find-wasm-ld)))
     (if (null ld)
       (skip "wasm32 link: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")
-      (let ((l (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=ampk_quant_a8_32_scalar"
-                                                   "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-                                                   "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier"
-                                                   "--export=ampk_find_tier" "--export=ampk_validate_prefix"
-                                                   "--export=ampk_validate_tensors" "-o" (cat dir "/ampk.wasm"))
-                                             objs)) "")))
+      (let ((l (sh/exec-cmd (cons ld (cons "--no-entry" (append (wasm-exports) (append (list "-o" (cat dir "/ampk.wasm")) objs)))) "")))
         (if (fx= (at l 0) 0)
           (progn (print "[PASS] wasm32 link of every unit, every kernel exported") 0)
           (progn (print-err (cat "[FAIL] wasm32 link: " (at l 2))) 1))))))
@@ -1004,14 +1006,24 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
 ;; The component budgets of Section 7.11 (bytes, Apple full profile) that are not landed yet, as (name . bytes);
-;; the landed units (the text kernels of every tier, the environment wrapper and the structural validator) are
-;; measured instead. Core is only partly landed, so its whole reservation stays counted as well (conservative).
+;; the landed units are measured instead. Core is only partly landed (the structural validator), so its whole
+;; reservation stays counted as well (conservative).
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "core" 36000) (cons "attention and norms" 14000) (cons "sampler and tokenizer" 14000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000)) nil)))
 
-;; The budget the landed units are held to: the text kernels (64,000) and core (36,000), whose parts they are.
-(def- kernel-budget () -> i64 100000)
+;; The text kernels' budget: the kernels of every tier, dispatch and the environment wrapper.
+(def- kernel-budget () -> i64 64000)
+
+;; The core budget the landed core units (the structural validator) are held to.
+(def- core-budget () -> i64 36000)
+
+;; The landed units that belong to core rather than to the text kernels.
+(def- core-unit-p ((path str)) -> bool (s/contains path "ampk_validate"))
+
+;; The units of the text kernels (every unit outside core).
+(def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
+  (cond ((null us) nil) ((core-unit-p (car (car us))) (kernel-units (cdr us))) (t (cons (car us) (kernel-units (cdr us))))))
 
 ;; The sum of the budgets.
 (def- budget-sum ((cs (list (pair str i64)))) -> i64
@@ -1021,32 +1033,37 @@
 (def- file-bytes ((path str)) -> i64 !fs-ro
   (if (sh/file-p path) (len (read-file path)) -1))
 
-;; Gate one target's measured landed bytes: a real artifact (a missing or empty one fails), within the kernel
-;; budget, and with every unlanded reservation below 200,000 bytes for the text and full profiles. Returns the
-;; failure count.
-(def- gate-footprint ((target str) (landed i64)) -> i64 !io
-  (let ((text (fx+ landed (budget-sum (unlanded-components nil))))
+;; Gate one target from two measured artifacts, the text kernels alone and every landed unit: both real (a
+;; missing or empty one fails, and the full one must be larger), the kernels within their budget, the core units
+;; (the difference) within core's, and every landed unit plus every unlanded reservation below 200,000 bytes for
+;; the text and full profiles. Returns the failure count.
+(def- gate-footprint ((target str) (kernels i64) (landed i64)) -> i64 !io
+  (let ((core (fx- landed kernels))
+        (text (fx+ landed (budget-sum (unlanded-components nil))))
         (full (fx+ landed (budget-sum (unlanded-components t)))))
-    (if (and (fx> landed 0) (fx<= landed (kernel-budget)) (fx< text 200000) (fx< full 200000))
-      (progn (print (cat "[PASS] footprint " (cat target (cat ": landed units " (cat (str landed) (cat " bytes (budget "
-                         (cat (str (kernel-budget)) (cat "); text " (cat (str text) (cat ", full " (cat (str full)
-                         " bytes with unlanded reservations, limit 200,000")))))))))))
+    (if (and (fx> kernels 0) (fx> core 0) (fx<= kernels (kernel-budget)) (fx<= core (core-budget)) (fx< text 200000) (fx< full 200000))
+      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels " (cat (str kernels) (cat " bytes (budget "
+                         (cat (str (kernel-budget)) (cat "), core units " (cat (str core) (cat " bytes (budget " (cat (str (core-budget))
+                         (cat "); text " (cat (str text) (cat ", full " (cat (str full) " bytes with unlanded reservations, limit 200,000")))))))))))))))
              0)
-      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": landed " (cat (str landed) (cat ", text " (cat (str text)
-                             (cat ", full " (str full)))))))))
+      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels " (cat (str kernels) (cat ", core units " (cat (str core)
+                             (cat ", text " (cat (str text) (cat ", full " (str full)))))))))))
              1))))
 
-;; Compile every unit for Linux AArch64 with the production flags and -fPIC, link a stripped shared library
-;; with ld.lld, and gate its size. Returns the failure count.
+;; Compile every unit for Linux AArch64 with the production flags and -fPIC, link two stripped shared libraries
+;; with ld.lld (the text kernels, and every landed unit), and gate their sizes. Returns the failure count.
 (def- footprint-a64 ((cl str) (lld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((objs (fp-objs cl (units) dir))
-         (so (cat dir "/libampk-text.so")))
-    (if (null objs)
+         (kobjs (fp-objs cl (kernel-units (units)) dir))
+         (so (cat dir "/libampk-landed.so"))
+         (kso (cat dir "/libampk-kernels.so")))
+    (if (or (null objs) (null kobjs))
       (progn (print-err "[FAIL] footprint linux-aarch64: compile failed") 1)
-      (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) "")))
-        (if (fx= (at l 0) 0)
-          (gate-footprint "linux-aarch64 (stripped shared library)" (file-bytes so))
-          (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (at l 2))) 1))))))
+      (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) ""))
+            (kl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" kso) kobjs)) "")))
+        (if (and (fx= (at l 0) 0) (fx= (at kl 0) 0))
+          (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes so))
+          (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (cat (at l 2) (at kl 2)))) 1))))))
 
 ;; The decoded scan of every unit compiled for Linux AArch64 with the production flags at each level, on any
 ;; host with an AArch64 disassembler: clean code must pass (no false positive on baseline NEON), and no fused
@@ -1198,15 +1215,17 @@
          (cond
            ((or (null wcl) (null wld)) (skip "footprint wasm32: no wasm32 clang or wasm-ld"))
            (t (let* ((stripped (cat dir "/ampk-stripped.wasm"))
-                     (l (sh/exec-cmd (append (list wld "--no-entry" "--strip-all" "--export=ampk_quant_a8_32_scalar"
-                                                   "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-                                                   "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier"
-                                                   "-o" stripped)
-                                             (wasm-objs (units) dir)) "")))
-                (if (fx= (at l 0) 0)
-                  (gate-footprint "wasm32 prototype (scalar module, custom sections stripped; the browser and WASI artifacts and glue land in Wave 3)"
-                                  (file-bytes stripped))
-                  (progn (print-err (cat "[FAIL] footprint wasm32 link: " (at l 2))) 1))))))))
+                     (kstripped (cat dir "/ampk-kernels-stripped.wasm"))
+                     (l (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (wasm-exports)))) (cons "-o" (cons stripped (wasm-objs (units) dir)))) ""))
+                     (kl (sh/exec-cmd (append (cons wld (list "--no-entry" "--strip-all" "--allow-undefined" "--export-if-defined=ampk_quant_a8_32_scalar"
+                                                              "--export-if-defined=ampk_dot_q8_0_a8_32_scalar" "--export-if-defined=ampk_dot_q4_0_a8_32_scalar"
+                                                              "--export-if-defined=ampk_dot_f32_scalar" "--export-if-defined=ampk_select_tier"
+                                                              "--export-if-defined=ampk_find_tier"))
+                                              (cons "-o" (cons kstripped (wasm-objs (kernel-units (units)) dir)))) "")))
+                (if (and (fx= (at l 0) 0) (fx= (at kl 0) 0))
+                  (gate-footprint "wasm32 prototype (scalar modules, custom sections stripped; the browser and WASI artifacts and glue land in Wave 3)"
+                                  (file-bytes kstripped) (file-bytes stripped))
+                  (progn (print-err (cat "[FAIL] footprint wasm32 link: " (cat (at l 2) (at kl 2)))) 1))))))))
 
 ;; The .c files of ext/ml_mobile/, sorted.
 (def- ext-c-files () -> (list str) !fs-ro
