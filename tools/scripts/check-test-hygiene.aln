@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
-;;; Enforces: zero orphaned compiler/web/browser/touch/mvc/multi_target tests, zero unwired Lean proofs
+;;; Enforces: zero orphaned compiler/web/browser/touch/ml_mobile/mvc/multi_target tests, zero unwired Lean proofs
 ;;; recursively across all of bench/verify/** and lib/**, and complete non-duplicate Makefile verify: prerequisites.
 
 (import sh :as sh)
@@ -213,6 +213,7 @@
              (web-r (cat (read-file (sh/path-join root "tests/web/run_web_tests.aln")) mk))
              (br-r (read-file (sh/path-join root "tests/browser/run_browser_tests.aln")))
              (touch-r (read-file (sh/path-join root "tests/touch/run_touch_tests.aln")))
+             (mlm-r (read-file (sh/path-join root "tests/ml_mobile/run_ml_mobile_tests.aln")))
              (mvc-r (read-file (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
              (mt-r (cat (read-file (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
                         (cat (read-file (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
@@ -222,7 +223,9 @@
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
              (f4 (check-wired-list "tests/touch" (dir-either (sh/path-join root "tests/touch") "test_" ".aln" "_test.aln") touch-r f3))
              (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
-             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5))
+             (f5m (check-wired-list "tests/ml_mobile" (dir-either (sh/path-join root "tests/ml_mobile") "" "" "") mlm-r f5))
+             (f5n (check-wired-list "lib/ml_mobile" (dir-matching (sh/path-join root "lib/ml_mobile") ".aln") mlm-r f5m))
+             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5n))
              (f7 (check-all-lean-wiring root mk f6))
              (f8 (fx+ f7 (check-verify-prereqs (s/split-lines mk)))))
         (if (fx= f8 0)

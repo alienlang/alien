@@ -1,0 +1,213 @@
+;;; lib/ml_mobile/ref_numerics.aln -- Alien reference for the AMPK CPU numerics contract.
+;;;
+;;; Pure (--caps none). Implements Sections 5.2 to 5.5 of docs/ALIEN-ML-MOBILE-DESIGN.md as the
+;;; normative reference every CPU tier must match bit for bit. Each binary32 value lives in an f64,
+;;; and each binary32 operation is the binary64 operation followed by one round-to-nearest-even
+;;; narrowing on the bit pattern (Section 5.8). Byte blocks are lists of integers in 0..255.
+
+(module ml_mobile.ref_numerics
+  (import ml.bin_codec :as bc)
+  (import ml.num :as num)
+  (export r32 r32-add r32-mul r32-div
+          f16-bits-to-f32 f32-to-f16-bits f32-bits f32-from-bits
+          err-ok err-nonfinite err-range
+          quant-a8-32 dot-q8-0-a8-32 dot-q4-0-a8-32 dot-f32)
+
+  ;; Status codes shared with ext/ml_mobile/ampk_numerics.h.
+  (def err-ok () -> i64 0)
+  (def err-nonfinite () -> i64 5)
+  (def err-range () -> i64 6)
+
+  ;; Narrow an f64 to binary32 with one round-to-nearest-even on the bit pattern.
+  (def r32 ((x f64)) -> f64
+    (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+  ;; binary32 addition of two binary32 values: the exact binary64 sum narrowed once.
+  (def r32-add ((a f64) (b f64)) -> f64 (r32 (f64+ a b)))
+
+  ;; binary32 multiplication of two binary32 values, narrowed once.
+  (def r32-mul ((a f64) (b f64)) -> f64 (r32 (f64* a b)))
+
+  ;; binary32 division of two binary32 values, narrowed once.
+  (def r32-div ((a f64) (b f64)) -> f64 (r32 (f64/ a b)))
+
+  ;; Exact binary16 bits to a binary32 value (held in an f64).
+  (def f16-bits-to-f32 ((h i64)) -> f64 (bc/bits-to-f16 h))
+
+  ;; The contract's binary32 to binary16 conversion: one round-to-nearest-even, canonical NaN 0x7e00.
+  (def f32-to-f16-bits ((x f64)) -> i64 (bc/f16-to-bits x))
+
+  ;; The binary32 bit pattern of a binary32 value held in an f64.
+  (def f32-bits ((x f64)) -> i64 (bc/f32-rounded-to-bits x))
+
+  ;; The binary32 value of a 32-bit pattern, exact.
+  (def f32-from-bits ((u i64)) -> f64 (bc/bits-to-f32 u))
+
+  ;; Round a binary32 value of magnitude at most 2^22 to the nearest integer, ties to even.
+  (def- rne-int ((v f64)) -> i64
+    (let* ((fl (num/f64-floor v))
+           (frac (f64- v fl))
+           (n (f64->int fl)))
+      (cond
+        ((f64< frac 0.5) n)
+        ((f64> frac 0.5) (fx+ n 1))
+        ((fx= (fxand n 1) 0) n)
+        (t (fx+ n 1)))))
+
+  ;; Clamp an integer quant to [-127, 127].
+  (def- clamp127 ((q i64)) -> i64
+    (cond ((fx> q 127) 127) ((fx< q -127) -127) (t q)))
+
+  ;; True when every value of the list is finite.
+  (def- all-finite-p ((xs (list f64))) -> bool
+    (cond ((null xs) t) ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs))) (t nil)))
+
+  ;; The largest magnitude of a list of finite values, starting from +0.
+  (def- amax-of ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs)
+      acc
+      (let ((a (num/f64-abs (car xs))))
+        (amax-of (cdr xs) (if (f64> a acc) a acc)))))
+
+  ;; Quantize every value with id, returning (quants . sum) in input order.
+  (def- quantize-all ((xs (list f64)) (id f64) (acc (list i64)) (sum i64)) -> (pair (list i64) i64)
+    (if (null xs)
+      (cons (reverse acc) sum)
+      (let ((q (clamp127 (rne-int (r32-mul (car xs) id)))))
+        (quantize-all (cdr xs) id (cons q acc) (fx+ sum q)))))
+
+  ;; n zero bytes.
+  (def- zeros ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+
+  ;; The low and high bytes of a 16-bit value, little-endian.
+  (def- le16 ((v i64)) -> (list i64)
+    (list (fxand v 255) (fxand (fxshr v 8) 255)))
+
+  ;; Map signed quants to their two's-complement bytes.
+  (def- u8-of-all ((qs (list i64))) -> (list i64)
+    (if (null qs) nil (cons (fxand (car qs) 255) (u8-of-all (cdr qs)))))
+
+  ;; Quantize one block of 32 values to A8_32 (Section 5.4): (status . 36 bytes).
+  (def- quant-block ((xs (list f64))) -> (pair i64 (list i64))
+    (if (not (all-finite-p xs))
+      (cons (err-nonfinite) nil)
+      (let* ((amax (amax-of xs 0.0))
+             (h (f32-to-f16-bits (r32-div amax 127.0))))
+        (cond
+          ((fx= h 31744) (cons (err-range) nil))
+          ((fx= h 0) (cons (err-ok) (zeros 36 nil)))
+          (t
+            (let* ((r (quantize-all xs (r32-div 127.0 amax) nil 0)))
+              (cons (err-ok)
+                    (append (le16 h) (append (le16 (fxand (cdr r) 65535)) (u8-of-all (car r)))))))))))
+
+  ;; The first n elements of a list.
+  (def- take-n ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+  ;; The list without its first n elements.
+  (def- drop-n ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Quantize blocks of 32 values in order, stopping at the first error.
+  (def- quant-blocks ((xs (list f64)) (acc (list i64))) -> (pair i64 (list i64))
+    (if (null xs)
+      (cons (err-ok) acc)
+      (let ((r (quant-block (take-n xs 32))))
+        (if (fx= (car r) (err-ok))
+          (quant-blocks (drop-n xs 32) (append acc (cdr r)))
+          r))))
+
+  ;; Quantize k binary32 values (k a multiple of 32) to A8_32 blocks: (status . bytes).
+  (def quant-a8-32 ((xs (list f64))) -> (pair i64 (list i64))
+    (quant-blocks xs nil))
+
+  ;; The first n bytes of a byte list.
+  (def- take-b ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-b (cdr xs) (fx- n 1)))))
+
+  ;; The byte list without its first n bytes.
+  (def- drop-b ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-b (cdr xs) (fx- n 1))))
+
+  ;; A little-endian u16 from the first two bytes.
+  (def- u16-at0 ((bs (list i64))) -> i64
+    (fxor (car bs) (fxshl (car (cdr bs)) 8)))
+
+  ;; A byte read as a signed 8-bit integer.
+  (def- s8 ((b i64)) -> i64
+    (if (fx>= b 128) (fx- b 256) b))
+
+  ;; Sum of products of two equal-length lists of signed bytes.
+  (def- isum-s8 ((ws (list i64)) (as (list i64)) (acc i64)) -> i64
+    (if (or (null ws) (null as))
+      acc
+      (isum-s8 (cdr ws) (cdr as) (fx+ acc (fx* (s8 (car ws)) (s8 (car as)))))))
+
+  ;; Sum over 16 Q4_0 bytes of (lo - 8) * a[j] + (hi - 8) * a[j + 16].
+  (def- isum-q4 ((qs (list i64)) (alo (list i64)) (ahi (list i64)) (acc i64)) -> i64
+    (if (null qs)
+      acc
+      (let* ((b (car qs))
+             (lo (fx- (fxand b 15) 8))
+             (hi (fx- (fxshr b 4) 8)))
+        (isum-q4 (cdr qs) (cdr alo) (cdr ahi)
+                 (fx+ acc (fx+ (fx* lo (s8 (car alo))) (fx* hi (s8 (car ahi)))))))))
+
+  ;; One block's contribution f32(isum) * (dw * da) (Section 5.5).
+  (def- block-term ((isum i64) (hw i64) (ha i64)) -> f64
+    (r32-mul (r32 (f64 isum)) (r32-mul (f16-bits-to-f32 hw) (f16-bits-to-f32 ha))))
+
+  ;; Accumulate Q8_0 blocks into two accumulators by block parity.
+  (def- dot-q8-loop ((w (list i64)) (a (list i64)) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
+    (if (fx>= b nb)
+      (r32-add acc0 acc1)
+      (let* ((p (block-term (isum-s8 (drop-b (take-b w 34) 2) (drop-b (take-b a 36) 4) 0)
+                            (u16-at0 w) (u16-at0 a)))
+             (even (fx= (fxand b 1) 0)))
+        (dot-q8-loop (drop-b w 34) (drop-b a 36) (fx+ b 1) nb
+                     (if even (r32-add acc0 p) acc0)
+                     (if even acc1 (r32-add acc1 p))))))
+
+  ;; Dot product of nb Q8_0 weight blocks with nb A8_32 activation blocks.
+  (def dot-q8-0-a8-32 ((w (list i64)) (a (list i64)) (nb i64)) -> f64
+    (dot-q8-loop w a 0 nb 0.0 0.0))
+
+  ;; Accumulate Q4_0 blocks into two accumulators by block parity.
+  (def- dot-q4-loop ((w (list i64)) (a (list i64)) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
+    (if (fx>= b nb)
+      (r32-add acc0 acc1)
+      (let* ((aq (drop-b (take-b a 36) 4))
+             (p (block-term (isum-q4 (drop-b (take-b w 18) 2) (take-b aq 16) (drop-b aq 16) 0)
+                            (u16-at0 w) (u16-at0 a)))
+             (even (fx= (fxand b 1) 0)))
+        (dot-q4-loop (drop-b w 18) (drop-b a 36) (fx+ b 1) nb
+                     (if even (r32-add acc0 p) acc0)
+                     (if even acc1 (r32-add acc1 p))))))
+
+  ;; Dot product of nb Q4_0 weight blocks with nb A8_32 activation blocks.
+  (def dot-q4-0-a8-32 ((w (list i64)) (a (list i64)) (nb i64)) -> f64
+    (dot-q4-loop w a 0 nb 0.0 0.0))
+
+  ;; Add v to the partial sum at index i of an 8-element list.
+  (def- add-at ((ps (list f64)) (i i64) (v f64)) -> (list f64)
+    (if (fx= i 0)
+      (cons (r32-add (car ps) v) (cdr ps))
+      (cons (car ps) (add-at (cdr ps) (fx- i 1) v))))
+
+  ;; Accumulate products into eight interleaved partial sums, element e into p[e mod 8].
+  (def- dot-f32-loop ((xs (list f64)) (ys (list f64)) (e i64) (ps (list f64))) -> (list f64)
+    (if (or (null xs) (null ys))
+      ps
+      (dot-f32-loop (cdr xs) (cdr ys) (fx+ e 1) (add-at ps (fxand e 7) (r32-mul (car xs) (car ys))))))
+
+  ;; The element at index i of a list.
+  (def- nth-f ((ps (list f64)) (i i64)) -> f64
+    (if (fx= i 0) (car ps) (nth-f (cdr ps) (fx- i 1))))
+
+  ;; Eight-partial dot product of two binary32 vectors (Section 5.5).
+  (def dot-f32 ((xs (list f64)) (ys (list f64))) -> f64
+    (let ((p (dot-f32-loop xs ys 0 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+      (r32-add (r32-add (r32-add (nth-f p 0) (nth-f p 1)) (r32-add (nth-f p 2) (nth-f p 3)))
+               (r32-add (r32-add (nth-f p 4) (nth-f p 5)) (r32-add (nth-f p 6) (nth-f p 7)))))))
