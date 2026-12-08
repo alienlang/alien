@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 75 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 76 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
@@ -3563,6 +3563,47 @@ xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, FxSlot, ZBlk, ZMask, C
             )
     end.
 
+%% Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+% local
+% -spec xav_amir_clear_nonnil_edges(xai_edge_list(), integer(), integer(), xai_edge_list()) -> xai_edge_list().
+xav_amir_clear_nonnil_edges(Edges, NnBlk, R, Acc) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            E = al_car(Edges),
+            Sb = al_car(E),
+            St = al_cdr(E),
+            Cd = al_at(St, 13),
+            Nfx = al_at(St, 9),
+            case ((Sb =:= NnBlk) andalso
+                al_truthy(xav_cd_np60_p(Cd)) andalso
+                al_truthy(xav_nfx_p(Nfx, R)) andalso
+                ((xav_cd_ptr60(Cd) band xav_bitm(R)) =:= 0)) of
+                true ->
+                    St1 = xav_amir_st_cfi_of(
+                        xav_amir_mk_st(
+                            al_at(St, 0),
+                            al_at(St, 1),
+                            al_at(St, 2),
+                            al_at(St, 3),
+                            al_at(St, 4),
+                            al_at(St, 5),
+                            al_at(St, 6),
+                            al_at(St, 7),
+                            al_at(St, 8),
+                            xav_nfx_clr(Nfx, R),
+                            al_at(St, 10),
+                            al_at(St, 11),
+                            al_at(St, 12),
+                            Cd
+                        ),
+                        St
+                    ),
+                    xav_amir_clear_nonnil_edges(al_cdr(Edges), NnBlk, R, al_cons(al_cons(Sb, St1), Acc));
+                false -> xav_amir_clear_nonnil_edges(al_cdr(Edges), NnBlk, R, al_cons(E, Acc))
+            end
+    end.
+
 %% Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
 %% then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
 % -spec xav_amir_cempty_blk(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), xai_amir_st()) -> integer().
@@ -3788,6 +3829,7 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                         true -> xav_ubnd_branch_edge(Imap, S, E, L2b, Nb1);
                         false -> {values, -1, -1, 0, -1}
                     end,
+                    {values, NnBlk, NnReg} = xav_nonnil_guard_edge(Imap, S, E, L2b, Nb1),
                     {values, true, al_vec([
     S,
     E,
@@ -3826,7 +3868,9 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
             end
         end
     ),
-    UbCopy
+    UbCopy,
+    NnBlk,
+    NnReg
 ])}
             end
     end.
@@ -3910,7 +3954,7 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                         true -> {values, nil, ErrB};
                         false ->
                             Nb1 = al_wrap((B + 1)),
-                            FxEdges = xav_amir_make_edges_fx(
+                            FxEdges0 = xav_amir_make_edges_fx(
                                 Succs,
                                 OutSt,
                                 Nb1,
@@ -3923,6 +3967,10 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                                 al_at(Desc, 16),
                                 nil
                             ),
+                            FxEdges = case (al_at(Desc, 19) < 0) of
+                                true -> FxEdges0;
+                                false -> xav_amir_clear_nonnil_edges(FxEdges0, al_at(Desc, 19), al_at(Desc, 20), nil)
+                            end,
                             UbBlk = al_at(Desc, 12),
                             UbEdges1 = case (UbBlk < 0) of
                                 true -> FxEdges;

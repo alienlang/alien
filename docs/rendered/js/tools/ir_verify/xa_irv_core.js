@@ -2718,6 +2718,7 @@ function xavInstNeedsUbndP(ins, op) {
 /** @param {readonly unknown[]} ins @param {bigint} op @returns {boolean} */
 function xavInstNeedsPtr60P(ins, op) {
   switch (op) {
+    case 10n:
     case 17n:
     case 26n:
     case 72n:

@@ -2337,9 +2337,10 @@ xav_amir_clob_slots_p(Rslots, Slot, Hi) ->
 xav_amir_clob_range_p(Rslots, Roff, W) ->
     xav_amir_clob_slots_p(Rslots, (Roff band -8), al_wrap((Roff + W))).
 
-%% While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
-%% reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
-%% or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+%% While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` or `movsd` store
+%% may touch it: a reload (`2`, which marks its destination dead) or a full 8-byte overwrite (`3`, `142`, `96`). A partial,
+%% vector load, wider SIMD, atomic, SIB, `pop` or `rep movs` access, or a load through a frame address of unknown offset,
+%% could rebuild the dead value unmarked.
 % -spec xav_amir_clob_slot_err(list(), integer(), integer(), integer(), integer(), integer(), boolean(), xai_fp_map(), xai_rslots_map()) -> string().
 xav_amir_clob_slot_err(Ins, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Rslots) ->
     Op = al_car(Ins),
@@ -2379,7 +2380,7 @@ xav_amir_clob_slot_err(Ins, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Rslots) 
                                 false -> Roff = al_wrap((al_wrap((Be + Disp)) + 8)),
                                 case (not al_truthy(xav_amir_clob_range_p(Rslots, Roff, Width))) of
                                     true -> "";
-                                    false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142)) andalso
+                                    false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142) orelse (Op =:= 96)) andalso
                                         (Width =:= 8) andalso
                                         ((Roff band 7) =:= 0)) of
                                         true -> "";

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 93 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2638,6 +2638,12 @@ func xavZeroGuardShape(imap XaiInstVec, s int64, i0 int64) (int64, string, bool)
 		alTruthy(xavI32OkP(nth(2, ins1))) &&
 		((nth(2, ins1) & 7) == 0)) {
 		return nth(1, ins1), cc0, true
+	} else if ((op1 == 31) &&
+		numberp(nth(1, ins1)) &&
+		numberp(nth(2, ins1)) &&
+		(!(f64p(nth(2, ins1)))) &&
+		alTruthy(xavI32OkP(nth(2, ins1)))) {
+		return nth(1, ins1), cc0, nil
 	} else if ((op1 == 141) && numberp(nth(1, ins1)) && (alWrap((i0 - 2)) >= s)) {
 		ins2 := alAt(imap, alWrap((i0 - 2)))
 		r := nth(1, ins1)
@@ -2697,6 +2703,85 @@ func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 				vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 				v1 := alMapGetOr(vids, r, r)
 				return zBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
+			}
+		}
+	}
+}
+
+// Identify a 64-bit signed immediate comparison `(10 r imm) (5|6 cc tgt)` ending block `[s, e)` whose proven
+// comparison strictly excludes `nil` (7) on one outgoing edge, returning `(values nn-blk r)` (`-1 -1` if none).
+func xavNonnilGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) (int64, int64) {
+	i0 := alWrap((e - 1))
+	if ((i0 < alWrap((s + 1))) || (!((alHead(alAt(imap, i0)) == 5) || (alHead(alAt(imap, i0)) == 6)))) {
+		return -1, -1
+	} else {
+		ins0 := alAt(imap, i0)
+		ins1 := alAt(imap, alWrap((i0 - 1)))
+		cc := nth(1, ins0)
+		tgt := nth(2, ins0)
+		r := func() any {
+			if ((alHead(ins1) == 10) &&
+				numberp(nth(1, ins1)) &&
+				numberp(nth(2, ins1)) &&
+				(!(f64p(nth(2, ins1)))) &&
+				alTruthy(xavI32OkP(nth(2, ins1)))) {
+				return nth(1, ins1)
+			} else {
+				return -1
+			}
+		}()
+		if ((r < 0) || (r >= 16)) {
+			return -1, -1
+		} else {
+			imm := nth(2, ins1)
+			tk := xavLblKey(tgt)
+			tBlk := func() any { if (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk))) { return alGet(l2b, tk) }; return -1 }()
+			fBlk := func() any { if (alTruthy(xavTrapLabelP(tgt)) || (tBlk >= 0)) { return fallBlk }; return -1 }()
+			nnBlk := func() any {
+				if alEqual(cc, "e") {
+					if (imm == 7) {
+						return fBlk
+					} else {
+						return tBlk
+					}
+				} else if alEqual(cc, "ne") {
+					if (imm == 7) {
+						return tBlk
+					} else {
+						return fBlk
+					}
+				} else if alEqual(cc, "l") {
+					if (imm > 7) {
+						return fBlk
+					} else {
+						return tBlk
+					}
+				} else if alEqual(cc, "le") {
+					if (imm >= 7) {
+						return fBlk
+					} else {
+						return tBlk
+					}
+				} else if alEqual(cc, "g") {
+					if (imm >= 7) {
+						return tBlk
+					} else {
+						return fBlk
+					}
+				} else if alEqual(cc, "ge") {
+					if (imm > 7) {
+						return tBlk
+					} else {
+						return fBlk
+					}
+				} else {
+					return -1
+				}
+			}()
+			if (nnBlk < 0) {
+				return -1, -1
+			} else {
+				return nnBlk, r
 			}
 		}
 	}
