@@ -265,6 +265,7 @@
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 28. R1 hdr-mask provenance: reading [rbp-1] + shr 8 + sub 8 must NOT launder frame bytes as fixnum
+    ;;     ([rbp-1] overlaps the saved rbp: the frame-link taint refuses the store; R1 twin link-adr-hdr-mask-frame-bytes)
     (xav-amir-neg "air-mir-neg-hdr-mask-rbp-launder" "xfn_aneg28" 2 t
       (list 0 "xfn_aneg28")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -464,6 +465,7 @@
              (attrs handler)
              (ret x)))))
     ;; 55. R1 untag-mask provenance: lea r11, [rbp-1] + mov rax, [r11] + shr 8 + sub 8 must NOT launder frame bytes
+    ;;     (the load overlaps the saved rbp: frame-link taint first; R1 twin link-adr-untag-frame-bytes)
     (xav-amir-neg "air-mir-neg-untag-rbp-launder" "xfn_aneg55" 2 t
       (list 0 "xfn_aneg55")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -485,6 +487,7 @@
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 58. R1 untag-mask provenance: copying rbp into r11 must preserve raw vkind and NOT launder stack bytes
+    ;;     (the load overlaps the saved rbp: frame-link taint first; R1 twin link-adr-untag-frame-copy)
     (xav-amir-neg "air-mir-neg-untag-rbp-copy" "xfn_aneg58" 2 t
       (list 0 "xfn_aneg58")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -670,6 +673,7 @@
 (def- xav-air-neg-group-06 () -> list
   (list
     ;; 76. R2-03: the saved caller rbp ([rbp+0]) is raw, so it cannot be header-untagged (lea -1; load; shr 8; sub 8)
+    ;;     (now a frame link of unknown offset, refused at the store; R1 twin link-adr-retaddr-header-launder)
     ;; and laundered into a "tagged" header size stored in a GC root slot
     (xav-amir-neg "air-mir-neg-r203-rbp0-launder" "xfn_aneg76" 2 t
       (list 0 "xfn_aneg76")
@@ -705,6 +709,7 @@
       (list 2 0 5 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 81. R1: a SIB load off rbp ([rbp + 1*8], the return address) is a raw frame word as well
+    ;;     (a SIB frame load is a frame link of unknown offset, refused at the store; R1 twin link-adr-sib-frame-retaddr-reg)
     (xav-amir-neg "air-mir-neg-r203-sib-frame-retaddr" "xfn_aneg81" 2 t
       (list 0 "xfn_aneg81")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -884,30 +889,35 @@
       (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 106. R2-03 (fp-map 8/13): chained copy `mov rax, rbp; mov rcx, rax; mov rax, [rcx]` reads saved rbp as raw
+    ;;      (frame-link taint first; R1 twin link-adr-chain-retaddr)
     (xav-amir-neg "air-mir-neg-r203-rbp-chain-saved-rbp" "xfn_aneg105" 2 t
       (list 0 "xfn_aneg105")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 1 1 0) (list 2 0 1 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 107. R2-03 (fp-map 9/13): conditional copy `cmove rax, rbp; mov rax, [rax+8]` widens to 'raw in fp-map
+    ;;      (a load through 'raw is a frame link, refused at the store; R1 twin link-adr-cmov-copy-reg)
     (xav-amir-neg "air-mir-neg-r203-rbp-cmov-copy" "xfn_aneg106" 2 t
       (list 0 "xfn_aneg106")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 13 7 7) (list 76 "e" 0 5) (list 2 0 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 108. R2-03 (fp-map 10/13): reg-reg add `mov rax, rbp; add rax, rdi; mov rax, [rax]` widens to 'raw in fp-map
+    ;;      (frame-link taint first; R1 twin link-adr-add-rr-reg)
     (xav-amir-neg "air-mir-neg-r203-rbp-add-rr" "xfn_aneg107" 2 t
       (list 0 "xfn_aneg107")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 23 0 7) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 109. R2-03 (fp-map 11/13): bitwise op `mov rax, rbp; and rax, -8; mov rax, [rax]` widens to 'raw in fp-map
+    ;;      (frame-link taint first; R1 twin link-adr-and-raw-reg)
     (xav-amir-neg "air-mir-neg-r203-rbp-and-raw" "xfn_aneg108" 2 t
       (list 0 "xfn_aneg108")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 31 0 -8) (list 2 0 0 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 110. R2-03 (fp-map 12/13): lea-sib `lea rax, [rbp + rdi*8 + 0]; mov rax, [rax]` widens to 'raw in fp-map
+    ;;      (frame-link taint first; R1 twin link-adr-lea-sib-reg)
     (xav-amir-neg "air-mir-neg-r203-rbp-lea-sib" "xfn_aneg109" 2 t
       (list 0 "xfn_aneg109")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -1002,6 +1012,7 @@
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 126. Unframed load of saved rbp [rsp+0] after push rbp (before mov rbp, rsp) must be raw (2)
+    ;;      (frame-link taint first; R1 twin link-adr-unframed-retaddr-launder)
     (xav-amir-neg "air-mir-neg-unframed-saved-rbp-launder" "xfn_aneg126" 2 t
       (list 0 "xfn_aneg126")
       (list 18 5) (list 2 10 4 0) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -1071,6 +1082,7 @@
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 135. Every unframed rsp load (including [rsp+8] above the return address) must be raw (2)
+    ;;      (a caller word is a frame link, refused at the store; R1 twin link-adr-unframed-caller-word-reg)
     (xav-amir-neg "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135" 2 t
       (list 0 "xfn_aneg135")
       (list 2 10 4 8)
