@@ -2146,10 +2146,11 @@ func xrtVerifySummarySelftest(repoRoot string, needCd bool, scriptPath string) X
 }
 
 // Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
+// extra-env pairs are appended after PATH, e.g. UPDATE_BENCH_DOCS=0 so gate runs never rewrite tracked results or docs.
 // !caps: (!fs-ro !exec)
-func xrtRunVerifyCmd(repoRoot string, needCd bool, scriptPath string, extraArgs XrtStrList) XrtCmdRes {
+func xrtRunVerifyCmd(repoRoot string, needCd bool, scriptPath string, extraArgs XrtStrList, extraEnv any) XrtCmdRes {
 	alnAbs := sh.pathJoin(repoRoot, "bench/verify/run_verify.aln")
-	envp := []any{alCons("PATH", scriptPath)}
+	envp := alCons(alCons("PATH", scriptPath), extraEnv)
 	if (!alTruthy(sh.fileP(alnAbs))) {
 		return []any{1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"}
 	} else {
@@ -2454,7 +2455,7 @@ func xrtExecJob(job XrtJob) XrtJobRes {
 		} else if alEq(kind, alSym("verify-selftest")) {
 			return xrtVerifySummarySelftest(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
 		} else if alEq(kind, alSym("verify-cmd")) {
-			return xrtRunVerifyCmd(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
+			return xrtRunVerifyCmd(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3), alAt(pay, 4))
 		} else if alEq(kind, alSym("tcp-check")) {
 			return xrtTcpCheck(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3), alAt(pay, 4))
 		} else if alEq(kind, alSym("ex-remote-jit")) {
@@ -2781,6 +2782,9 @@ func xrtHeavyJobP(label string) bool {
 		alEqual(label, "alien-opt --self-test") ||
 		alEqual(label, "alien-render --self-test") ||
 		alEqual(label, "alien-verify --self-test") ||
+		alEqual(label, "run_sanitizers_test") ||
+		alEqual(label, "fuzz_opt_parity (bounded)") ||
+		alEqual(label, "p12-typefacts") ||
 		alEqual(label, "example: remote_jit_tcp.aln") ||
 		alEqual(label, "example: macros_demo.aln") ||
 		alEqual(label, "example: tcp_actors.aln"))
@@ -2881,19 +2885,45 @@ func xrtToolShardFiles(repoRoot any) any {
 	}
 }
 
-// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). The
+// stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
 // !caps: !fs-ro
 func xrtFmtCheckFiles(repoRoot any) any {
 	srcFs := xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln")
 	toolFs := xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", nil)
 	toolShardFs := xrtToolShardFiles(repoRoot)
+	toolMainFs := []any{
+		"tools/cli/xa_compiler_main.aln",
+		"tools/mvc/alien_mvc.aln",
+		"tools/ml/alien_serve.aln",
+		"tools/os_lean_extract.aln",
+	}
 	libFs := xrtListMatchingFiles(repoRoot, "lib", "", ".aln", nil)
 	mlFs := xrtListMatchingFiles(repoRoot, "lib/ml", "", ".aln", nil)
+	pillarFs := append(
+		xrtListMatchingFiles(repoRoot, "lib/db", "", ".aln", nil),
+		xrtListMatchingFiles(repoRoot, "lib/mvc", "", ".aln", nil),
+		xrtListMatchingFiles(repoRoot, "lib/web", "", ".aln", nil),
+		xrtListMatchingFiles(repoRoot, "lib/browser", "", ".aln", nil),
+		xrtListMatchingFiles(repoRoot, "lib/touch", "", ".aln", nil),
+	)
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := expManifest.xrtFmtCheckBenchFiles()
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := expManifest.xrtFmtCheckTestFiles()
-	return append(srcFs, toolFs, toolShardFs, libFs, mlFs, exFs, benchFs, scriptFs, testFs)
+	return append(
+		srcFs,
+		toolFs,
+		toolShardFs,
+		toolMainFs,
+		libFs,
+		mlFs,
+		pillarFs,
+		exFs,
+		benchFs,
+		scriptFs,
+		testFs,
+	)
 }
 
 // Turn pure library rows into ordinary runner command jobs, keeping submission order.
@@ -3267,6 +3297,42 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"p12-typefacts",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p12tf",
+				xrtAlnScript(repo, "tests/compiler/p12_typefacts_debug_compat_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p12-scalar-fp-los",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p12sfl",
+				xrtAlnScript(repo, "tests/compiler/p12_scalar_fp_los_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p12-compile-speed-inliner",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p12csi",
+				xrtAlnScript(repo, "tests/compiler/p12_compile_speed_inliner_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"mt6-licm-remat",
 			"",
 			[]any{
@@ -3388,7 +3454,8 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 	}
 }
 
-// Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
+// Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
+// deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
 // local
 func xrtWave1ToolJobs(cfg any, repo any, needCd any, wd any, augPath any, scriptPath any, envS any, irvLog any, fmtFiles any) any {
 	return []any{
@@ -3466,7 +3533,7 @@ func xrtWave1ToolJobs(cfg any, repo any, needCd any, wd any, augPath any, script
 		xrtCmdJob(
 			"alien-ir-verify --self-test",
 			irvLog,
-			[]any{"build/alien-ir-verify", "--self-test"},
+			[]any{"build/alien-ir-verify", "--self-test", "--jobs", "4"},
 			envS,
 			wd,
 			nil,
@@ -3481,6 +3548,38 @@ func xrtWave1ToolJobs(cfg any, repo any, needCd any, wd any, augPath any, script
 		),
 		xrtCmdJob("alien-fmt --self-test", "", []any{"build/alien-fmt", "--self-test"}, envS, wd, nil),
 		xrtMkJob(alSym("fmt-check"), "alien-fmt --check", "", []any{fmtFiles, envS, wd}),
+		xrtCmdJob(
+			"run_sanitizers_test",
+			"",
+			xrtAlnScript(repo, "tests/run_sanitizers_test.aln", nil),
+			envS,
+			wd,
+			600,
+		),
+		xrtCmdJob(
+			"fuzz_opt_parity (bounded)",
+			"",
+			xrtAlnScript(repo, "tests/fuzz_opt_parity.aln", []any{"--per-area", "2", "--batch", "2"}),
+			envS,
+			wd,
+			300,
+		),
+		xrtCmdJob(
+			"check-test-hygiene",
+			"",
+			xrtAlnScript(repo, "tools/scripts/check-test-hygiene.aln", nil),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"render_iteration_gif --check",
+			"",
+			xrtAlnScript(repo, "bench/touch/render_iteration_gif.aln", []any{"--check"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"sync-doc-links --check",
 			"",
@@ -3587,10 +3686,11 @@ func xrtDarwinArm64P() bool {
 	return ((alHead(r) == 0) && alEqual(alHead(alTail(r)), "Darwin arm64\n"))
 }
 
-// Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+// Run the native phases, the host-independent tool self-tests, and source hygiene instead of executing Linux ELF
+// test drivers; the lean and ir-verify logs feed the same verified log reuse as the Linux suite.
 // local
 // !caps: (!io !fs !exec !try)
-func xrtDarwinTestBody(st XrtState, cfg any) XrtState {
+func xrtDarwinTestBody(st XrtState, cfg any, leanLog string, irvLog string) XrtState {
 	repo := alGet(cfg, "repo")
 	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
 	envp := []any{alCons("PATH", alGet(cfg, "script-path"))}
@@ -3598,6 +3698,38 @@ func xrtDarwinTestBody(st XrtState, cfg any) XrtState {
 		st,
 		[]any{
 			xrtCmdJob("alien-test (native Mach-O phases)", "", []any{"build/alien-test"}, envp, wd, nil),
+			xrtCmdJob(
+				"alien-ir-verify --self-test",
+				irvLog,
+				[]any{"build/alien-ir-verify", "--self-test", "--jobs", "4"},
+				envp,
+				wd,
+				nil,
+			),
+			xrtCmdJob(
+				"alien-verify --self-test",
+				"",
+				[]any{"build/alien-verify", "--self-test"},
+				envp,
+				wd,
+				nil,
+			),
+			xrtCmdJob(
+				"alien-lean --self-test",
+				leanLog,
+				[]any{"build/alien-lean", "--self-test", "--jobs", "4"},
+				envp,
+				wd,
+				nil,
+			),
+			xrtCmdJob(
+				"check-test-hygiene",
+				"",
+				xrtAlnScript(repo, "tools/scripts/check-test-hygiene.aln", nil),
+				envp,
+				wd,
+				nil,
+			),
 			xrtMkJob(alSym("fmt-check"), "alien-fmt --check", "", []any{xrtFmtCheckFiles(repo), envp, wd}),
 			xrtCmdJob(
 				"sync-doc-links --check",
@@ -3654,7 +3786,7 @@ func xrtDoLinuxTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any 
 // !caps: (!io !fs !exec !actors !try)
 func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	if alTruthy(xrtDarwinArm64P()) {
-		return xrtDarwinTestBody(st, cfg)
+		return xrtDarwinTestBody(st, cfg, leanLog, irvLog)
 	} else {
 		return xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog)
 	}
@@ -3922,14 +4054,15 @@ func xrtCmdVerify(cfg any) any {
 			alSym("verify-cmd"),
 			"bench/verify/run_verify",
 			"",
-			[]any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), nil},
+			[]any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), nil, nil},
 		)
 		st := xrtRunSerialStep(xrtNewState(nil), job)
 		return alHead(xrtSummary(st))
 	}
 }
 
-// Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary.
+// Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
+// gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
 // !caps: (!io !fs !exec !actors !try)
 func xrtCmdAll(cfg any, jobs any) any {
 	drc := xrtEnsureDeps(cfg)
@@ -3951,7 +4084,13 @@ func xrtCmdAll(cfg any, jobs any) any {
 				alSym("verify-cmd"),
 				"bench/verify/run_verify",
 				"",
-				[]any{alGet(cfg, "repo"), alGet(cfg, "need-cd"), alGet(cfg, "script-path"), vargs2},
+				[]any{
+					alGet(cfg, "repo"),
+					alGet(cfg, "need-cd"),
+					alGet(cfg, "script-path"),
+					vargs2,
+					[]any{alCons("UPDATE_BENCH_DOCS", "0")},
+				},
 			)
 			st3 := xrtRunSerialStep(st2, vjob)
 			sh.rmRf(vdir)
