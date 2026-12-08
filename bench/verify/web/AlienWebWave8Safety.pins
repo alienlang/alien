@@ -5,4 +5,4 @@
 
 (w8-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "bd8e0e763df861df533e777a96007c5ef8c43012447a04e7b96895b9c54811fd"))
+  (prefix-sha256 "c3373d4bd04255d0a1c95ffb3ebe9ae3a69657fbfb2ae7c8c8716db4d94dc385"))

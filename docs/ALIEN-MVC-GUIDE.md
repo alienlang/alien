@@ -812,6 +812,7 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
   - `(:scope f)` (alias `(:tenant f)`) is a pure `(fn (mvc/MvcCtx) adm/TenantScope)`: `TenantOnly id` (`id >= 1`), `TenantGlobal`, or `TenantNone` (`403`). It is required when any table declares `:tenant-col`.
   - `(:role r)` (default `operator`), `(:audit-table-id N)` (`N >= 10`, required) and `(:base "/admin")`.
   - `(:table N ...)` names a `defschema` table with `(:list ...)`, `(:search ...)`, `(:edit ...)` and exactly one of `(:tenant-col c)` and `(:global)`.
+  - Every single-valued clause (`:deps`, `:services`, `:role`, `:scope` or `:tenant`, `:audit-table-id`, `:base`) takes exactly one value, and a repeated `(:table N ...)` or a column repeated inside one table clause fails at expansion time, so an empty `(:scope)` cannot make every operator `TenantGlobal`.
 - **Generated names:** the controller `N` (actions `index`, `list`, `show`, `edit`, `update`, `destroy`, `audit`), `N-registry`, `N-boot-check`, `N-audit-table-id`, `N-audit-schema`, `N-audit-meta`, `N-audit-migration`, and `N-compress-routes` (every admin path classified `CompressNever`).
 - **Boot:** install the audit table (`N-audit-migration` plus `N-audit-meta` in `MvcAppCfg.tables`), register every admin table's `TableMeta` (so unique columns are enforced), then call `N-boot-check` on the booted repository before admitting traffic. It compares each live `repo-table-info` schema, index and enforced unique index with the static registry and fails closed. The admin needs no post-boot value in its action, so it runs on `mvc-boot-local`, `mvc-serve-unified-wrapped` and `mvc-serve-prod-wrapped`.
 - **Registry rules (fail closed):**
@@ -821,8 +822,9 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
   - `:search` needs an ordered index on a `:global` table.
 - **Requests:**
   - Every route checks, in order: the `:before` filters, the `:guard`, an epoch-checked operator session with the `:role` on a `'session` route, the scope, the step-up (mutations; a refusal is `403` before the pk is parsed or any row is read), and row existence in scope (`404`, before any precondition).
+  - `update` and `destroy` answer `405` when reached through a safe method (`GET`, `HEAD`, `OPTIONS`), which the framework CSRF check skips, whatever route an app binds them to.
   - Mutations then require one strong `If-Match` (header, or the `_if_match` field the forms render): `428` when absent, `400` for `*`, several tags, weak or malformed tags and a header that disagrees with the form, `400` for any submitted field outside `:edit` (only `_csrf`, `_method` and `_if_match` are exempt), and `412` for a stale `"<tid>-<pk>-<row-ver>"`, also on a no-op.
-  - Validation runs `<n>-changeset-update-only` over the `:edit` columns only (a required secret never blocks an edit) and answers `422` with fixed texts. An edit that changes nothing answers `200 unchanged` and writes no audit row.
+  - Validation runs `<n>-changeset-update-only` over the `:edit` columns only (a required secret never blocks an edit) and answers `422` with fixed texts (JSON: the `mvc.changeset` document `{"errors":{"field":[...]}}`, one member per field). An edit that changes nothing answers `200 unchanged` and writes no audit row.
 - **Writes:** one `repo-write-batch-pinned` batch.
   - `pre` holds the operator's epoch and role pins plus the step-up pins; a failure is `403`, never `412`.
   - `pins` holds the target `row-ver` and its `:tenant-col` value; a failure is `412`.
@@ -831,7 +833,7 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
 - **Audit and reads:**
   - Audit summaries list changed column names only (or `delete`).
   - Lists and searches page with the `(value, pk)` keyset read `SubIndexRangeAfter`. Tenant lists walk the tenant index over `[id, id]`, and `GET /admin/_audit` reads only the caller's tenant entries before applying the limit.
-  - Rows are read 4 at a time from the Writer snapshot, every list and show cell is cut to 256 bytes (the edit form carries the full `:edit` values), a page holds at most 100 rows or 512 KiB of projected output, and every response carries `Cache-Control: private, no-store`.
+  - Rows are read 4 at a time from the Writer snapshot, every list and show cell is cut to 256 bytes (the edit form carries the full `:edit` values, in a `<textarea>` when a value holds a line break, which a text input would strip on submit), a page holds at most 100 rows or 512 KiB of projected output, and every response carries `Cache-Control: private, no-store`.
 - **Tests:** [`tests/mvc/mvc_w8_admin_pure_test.aln`](../tests/mvc/mvc_w8_admin_pure_test.aln) (`-O2`, `-O1`, `--gc-size 65536`) and [`tests/mvc/mvc_w8_admin_acr_test.aln`](../tests/mvc/mvc_w8_admin_acr_test.aln) (`-O2`, `-O1`), both wired into `make test-mvc`.
 
 ---
