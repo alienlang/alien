@@ -1,17 +1,23 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/hal/build_hal.aln -- shared HW-HAL build driver (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 3.1)
 ;;;
-;;; Builds each base and optional profile closure (T0, BOOT-STAGE1, T1, T1-Enc, T1-TLS, T1-RoT, T2, T2-RoT,
-;;; T3-Wasm, T3-HW, T3-HW-RoT) from its manifest in tests/run_os_hal_modularity_test.aln and reports linked sizes:
-;;;   - native ELF (relocatable ELF64 with symbols): .text, .rodata, .data and .bss of three probes (an empty
-;;;     program, the profile's system modules, and system plus HAL roots), giving the HAL delta and the whole-system
-;;;     delta, plus the linked-symbol check that no symbol of a denied module is linked, with the artifact digest;
-;;;   - wasm32-web: the code and data section sizes of the same probes, or [SKIP] when the toolchain cannot build it.
+;;; Builds each base, board and optional profile closure from its manifest in
+;;; tests/run_os_hal_modularity_test.aln and reports linked probe sizes:
+;;;   - native ELF (relocatable ELF64 with symbols): .text, .rodata, .data and .bss of three synthetic import
+;;;     probes (an empty program, the profile's system modules, and system plus HAL roots), giving the HAL delta and
+;;;     the whole-system delta of the probes, plus the linked-symbol audit of the profile probe: no symbol of a
+;;;     denied module, no symbol matching a forbidden pattern ("-" syms, such as raw-flash program and erase or the
+;;;     Stage-1-only operations, inside allowed modules too), every required pattern ("+" syms) of an on-disk
+;;;     module present, with the artifact digest;
+;;;   - wasm32-web, for profiles that target it: the code and data section sizes of the same probes and the same
+;;;     module and symbol audit over the names in the artifact; [SKIP] only when the toolchain cannot build even
+;;;     the empty probe, [FAIL] when it can but the profile probe fails.
 ;;; Roots owned by later tracks (or waiting for D4a) are pending and listed with [SKIP]; a profile with no root on
 ;;; disk is skipped. Worst-case stack has no static analyzer in the toolchain and is reported [SKIP].
 ;;; Each module track appends its emitter shard below the marker in the shared append window.
 ;;; Usage: build_hal.aln [--root DIR] [--manifest FILE] [--profile NAME] [--no-wasm]
-;;; Exit status 0 iff every existing closure builds natively and no denied module is linked.
+;;; Exit status 0 iff every existing closure builds natively, wasm32-web profiles build where the toolchain works,
+;;; and every artifact passes its audit.
 
 (import str :as s)
 (import sh :as sh)
@@ -50,11 +56,25 @@
 (def- profile-row ((name str) (ps (list any))) -> any
   (cond ((null ps) nil) ((equal (car (car ps)) name) (car ps)) (t (profile-row name (cdr ps)))))
 
-;; Effective list field i (4 roots, 5 sys) of profile name with inheritance through extends.
+;; Effective list field i (4 roots, 5 sys, 8 syms) of profile name with inheritance through extends; the deny
+;; list (6) is inherited only by board rows, which select within their base.
 (def- eff ((name str) (ps (list any)) (i i64) (n i64)) -> (list any)
   (let ((r (profile-row name ps)))
     (if (or (null r) (fx> n 8)) nil
-      (union (if (equal (at-l r 2) "") nil (eff (at-l r 2) ps i (fx+ n 1))) (at-l r i)))))
+      (union (if (or (equal (at-l r 2) "") (and (fx= i 6) (not (equal (at-l r 1) "board")))) nil (eff (at-l r 2) ps i (fx+ n 1)))
+             (at-l r i)))))
+
+;; True iff string s matches glob p, where each "*" matches any run of bytes.
+(def- glob ((p str) (s str)) -> bool
+  (glob-at p 0 s 0))
+
+;; Glob matcher from p[i] and s[j].
+(def- glob-at ((p str) (i i64) (s str) (j i64)) -> bool
+  (cond ((fx>= i (len p)) (fx>= j (len s)))
+        ((fx= (byte p i) 42) (or (glob-at p (fx+ i 1) s j) (and (fx< j (len s)) (glob-at p i s (fx+ j 1)))))
+        ((fx>= j (len s)) nil)
+        ((fx= (byte p i) (byte s j)) (glob-at p (fx+ i 1) s (fx+ j 1)))
+        (t nil)))
 
 ;; True iff module m matches deny pattern p (exact, or a prefix when p ends with "*").
 (def- pat-match ((p str) (m str)) -> bool
@@ -75,6 +95,27 @@
   (cond ((null ms) (reverse acc))
         ((eq (sh/file-p (sh/path-join root (cat "lib/" (car ms) ".aln"))) present) (on-disk root (cdr ms) present (cons (car ms) acc)))
         (t (on-disk root (cdr ms) present acc))))
+
+;; Symbol-audit violations of names against syms patterns: "-p" forbids any match; "+p" requires one when p's
+;; module (before its first "/") is on disk (have).
+(def- sym-violations ((names (list any)) (syms (list any)) (have (list any)) (acc (list any))) -> (list any)
+  (if (null syms) (reverse acc)
+    (let* ((x (car syms)) (p (sub x 1 (len x))) (hit (some-glob p names)) (slash (string-find p "/" 0))
+           (m (if (fx> slash 0) (sub p 0 slash) "")))
+      (sym-violations names (cdr syms) have
+                      (cond ((and (s/starts-with x "-") (not (equal hit ""))) (cons (cat "forbidden " hit) acc))
+                            ((and (s/starts-with x "+") (equal hit "") (mem m have)) (cons (cat "missing " p) acc))
+                            (t acc))))))
+
+;; The first name of ns matching glob p, or "".
+(def- some-glob ((p str) (ns (list any))) -> str
+  (cond ((null ns) "") ((glob p (car ns)) (car ns)) (t (some-glob p (cdr ns)))))
+
+;; Module prefixes (before the last "/") of names, deduplicated in first-seen order.
+(def- modules-of ((ns (list any)) (seen (map str bool)) (acc (list any))) -> (list any)
+  (if (null ns) (reverse acc)
+    (let* ((nm (car ns)) (slash (s/last-index-of nm "/")) (m (if (fx> slash 0) (sub nm 0 slash) "")))
+      (if (or (equal m "") (has seen m)) (modules-of (cdr ns) seen acc) (modules-of (cdr ns) (put seen m t) (cons m acc))))))
 
 ;; ---------------------------------------------------------------------------
 ;; ELF64 and Wasm section readers
@@ -107,8 +148,8 @@
       (sizes-loop b strtab (fx+ i 1) n
                   (if (fx< k 0) acc (vec-set acc k (fx+ (at acc k) sz)))))))
 
-;; Module prefixes of every FUNC or OBJECT symbol named module/name in ELF64 b.
-(def- elf-modules ((b str)) -> (list any)
+;; Names (module/name) of every symbol in the symbol tables of ELF64 b.
+(def- elf-syms ((b str)) -> (list any)
   (syms-sections b 0 (rd-le b 60 2) nil))
 
 ;; Walk section headers for symbol tables.
@@ -118,12 +159,11 @@
       (syms-sections b (fx+ i 1) n
                      (if (fx= (at h 1) 2) (syms-loop b (at h 2) (fx+ (at h 2) (at h 3)) (at (shdr b (at h 4)) 2) acc) acc)))))
 
-;; Collect module prefixes of one symbol table.
+;; Collect the module/name symbols of one symbol table.
 (def- syms-loop ((b str) (off i64) (end i64) (strtab i64) (acc (list any))) -> (list any)
   (if (fx>= off end) acc
     (let* ((nm (cstr b (fx+ strtab (rd-le b off 4)))) (slash (s/last-index-of nm "/")))
-      (syms-loop b (fx+ off 24) end strtab
-                 (if (and (fx> slash 0) (not (s/starts-with nm "/"))) (union acc (list (sub nm 0 slash))) acc)))))
+      (syms-loop b (fx+ off 24) end strtab (if (and (fx> slash 0) (not (s/starts-with nm "/"))) (cons nm acc) acc)))))
 
 ;; Unsigned LEB128 at off: (vec value next-offset).
 (def- leb ((b str) (off i64) (shift i64) (acc i64)) -> (vec i64)
@@ -142,6 +182,34 @@
     (let* ((id (byte b off)) (l (leb b (fx+ off 1) 0 0)) (sz (at l 0)) (nx (fx+ (at l 1) sz)))
       (if (fx> nx (len b)) (vec -1 -1 -1)
         (wasm-loop b nx (if (fx= id 10) (fx+ code sz) code) (if (fx= id 11) (fx+ data sz) data))))))
+
+;; Function names of Wasm module b from its "name" custom section (subsection 1, the function name map).
+(def- wasm-names ((b str)) -> (list any)
+  (if (not (and (fx>= (len b) 8) (equal (sub b 0 4) (cat (bytes-byte 0) "asm")))) nil (wasm-names-loop b 8)))
+
+;; Section walk of wasm-names.
+(def- wasm-names-loop ((b str) (off i64)) -> (list any)
+  (if (fx>= off (len b)) nil
+    (let* ((l (leb b (fx+ off 1) 0 0)) (start (at l 1)) (nx (fx+ start (at l 0))))
+      (cond ((fx> nx (len b)) nil)
+            ((fx= (byte b off) 0)
+             (let* ((nl (leb b start 0 0)) (p (fx+ (at nl 1) (at nl 0))))
+               (if (and (fx<= p nx) (equal (sub b (at nl 1) p) "name")) (name-subs b p nx) (wasm-names-loop b nx))))
+            (t (wasm-names-loop b nx))))))
+
+;; Subsections of a name section in [off, end): the entries of the function name map.
+(def- name-subs ((b str) (off i64) (end i64)) -> (list any)
+  (if (fx>= off end) nil
+    (let* ((l (leb b (fx+ off 1) 0 0)) (start (at l 1)) (nx (fx+ start (at l 0))))
+      (cond ((fx> nx end) nil)
+            ((fx= (byte b off) 1) (let ((c (leb b start 0 0))) (name-map b (at c 1) (at c 0) nx nil)))
+            (t (name-subs b nx end))))))
+
+;; n entries (index, name) of a name map from off, bounded by end.
+(def- name-map ((b str) (off i64) (n i64) (end i64) (acc (list any))) -> (list any)
+  (if (or (fx<= n 0) (fx>= off end)) acc
+    (let* ((ix (leb b off 0 0)) (nl (leb b (at ix 1) 0 0)) (p (fx+ (at nl 1) (at nl 0))))
+      (if (fx> p end) acc (name-map b p (fx- n 1) end (cons (sub b (at nl 1) p) acc))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Probes and builds
@@ -184,30 +252,48 @@
     (hex-loop b (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte b i) 4) (fx+ (fxshr (byte b i) 4) 1))
                                (sub "0123456789abcdef" (fxand (byte b i) 15) (fx+ (fxand (byte b i) 15) 1))))))
 
+;; True iff every size of z is a valid section size (-1 marks a malformed artifact).
+(def- sizes-ok ((z (vec i64))) -> bool
+  (sizes-ok-at z 0))
+
+;; Loop of sizes-ok.
+(def- sizes-ok-at ((z (vec i64)) (i i64)) -> bool
+  (cond ((fx>= i (len z)) t) ((fx< (at z i) 0) nil) (t (sizes-ok-at z (fx+ i 1)))))
+
+;; Audit of one artifact's linked names: denied modules, modules outside the allowlist and symbol-pattern
+;; violations, printed under label; true iff clean.
+(def- audit ((name str) (label str) (names (list any)) (allow (list any)) (deny (list any)) (syms (list any)) (have (list any)))
+    -> bool !io
+  (let* ((mods (modules-of names (map) nil)) (bad (denied mods deny nil)) (out (outside-allow mods allow nil))
+         (sv (sym-violations names syms have nil)))
+    (print (cat "[SYMS] " name " " label " linked modules: " (s/join-nonempty mods " ") " | denied linked: " (str (length bad))
+                " | outside allowlist: " (str (length out)) " | symbol rules: " (str (length syms)) " violations: " (str (length sv))))
+    (if (and (null bad) (null out) (null sv)) t
+      (progn (print (cat "[FAIL] " name " " label " linked symbols: " (s/join-nonempty (append bad out sv) " "))) nil))))
+
 ;; Native leg of one profile: the roots-only probe links the system modules the HAL closure reaches; the
-;; system probe imports exactly those non-HAL modules (so the HAL delta covers every os_hal_* and os_dev* module); prints sizes, deltas and the linked-symbol deny check. Returns
-;; (vec failures memo' linked-system-modules).
+;; system probe imports exactly those non-HAL modules (so the HAL delta covers every os_hal_* and os_dev*
+;; module); prints the probe sizes and deltas and audits the profile probe. Returns (vec failures memo'
+;; linked-system-modules).
 (def- native-leg ((root str) (name str) (dir str) (have (list any)) (sys (list any)) (allow (list any)) (deny (list any))
-                  (memo (map str any))) -> (vec any) (!io !fs-ro !fs !exec)
+                  (syms (list any)) (memo (map str any))) -> (vec any) (!io !fs-ro !fs !exec)
   (let* ((r2 (build root dir (probe-src have) "native" memo)) (b2 (at r2 0))
-         (mods (if (at b2 0) (elf-modules (at b2 1)) nil)) (reached (non-hal (keep-in mods sys nil) nil))
+         (names (if (at b2 0) (elf-syms (at b2 1)) nil)) (reached (non-hal (keep-in (modules-of names (map) nil) sys nil) nil))
          (r1 (build root dir (probe-src reached) "native" (at r2 1))) (b1 (at r1 0))
          (r0 (build root dir (probe-src nil) "native" (at r1 1))) (b0 (at r0 0)) (m3 (at r0 1)))
     (if (not (and (at b0 0) (at b1 0) (at b2 0)))
       (progn (print (cat "[FAIL] " name " native build: " (s/trim (at b2 2)) (s/trim (at b1 2)))) (vec 1 m3 reached))
-      (let* ((z0 (elf-sizes (at b0 1))) (z1 (elf-sizes (at b1 1))) (z2 (elf-sizes (at b2 1)))
-             (bad (denied mods deny nil)) (out (outside-allow mods allow nil)))
-        (print (cat "[SIZE] " name " native hal: .text=" (delta (at z2 0) (at z1 0)) " .rodata=" (delta (at z2 1) (at z1 1))
-                    " .data=" (delta (at z2 2) (at z1 2)) " .bss=" (delta (at z2 3) (at z1 3))
-                    " | whole-system: .text=" (delta (at z2 0) (at z0 0)) " .rodata=" (delta (at z2 1) (at z0 1))
-                    " .data=" (delta (at z2 2) (at z0 2)) " .bss=" (delta (at z2 3) (at z0 3))))
-        (print (cat "[SYMS] " name " native linked modules: " (s/join-nonempty mods " ")
-                    " | denied linked: " (str (length bad)) " | outside allowlist: " (str (length out))
-                    " | artifact sha256=" (hex (sha256 (at b2 1)))))
-        (print (cat "[SKIP] " name " native worst-case stack: no static stack analyzer in the toolchain"))
-        (if (or (not (null bad)) (not (null out)))
-          (progn (print (cat "[FAIL] " name " linked symbols: " (s/join-nonempty (append bad out) " "))) (vec 1 m3 reached))
-          (vec 0 m3 reached))))))
+      (let ((z0 (elf-sizes (at b0 1))) (z1 (elf-sizes (at b1 1))) (z2 (elf-sizes (at b2 1))))
+        (if (not (and (sizes-ok z0) (sizes-ok z1) (sizes-ok z2)))
+          (progn (print (cat "[FAIL] " name " native probe: malformed ELF64 artifact")) (vec 1 m3 reached))
+          (let ((clean (audit name "native probe" names allow deny syms have)))
+            (print (cat "[SIZE] " name " native probe hal: .text=" (delta (at z2 0) (at z1 0)) " .rodata=" (delta (at z2 1) (at z1 1))
+                        " .data=" (delta (at z2 2) (at z1 2)) " .bss=" (delta (at z2 3) (at z1 3))
+                        " | whole-system probe: .text=" (delta (at z2 0) (at z0 0)) " .rodata=" (delta (at z2 1) (at z0 1))
+                        " .data=" (delta (at z2 2) (at z0 2)) " .bss=" (delta (at z2 3) (at z0 3))
+                        " | artifact sha256=" (hex (sha256 (at b2 1)))))
+            (print (cat "[SKIP] " name " native worst-case stack: no static stack analyzer in the toolchain"))
+            (vec (if clean 0 1) m3 reached)))))))
 
 ;; Members of ms that are not HW-HAL modules (os_hal_* and os_dev*), the system part of a closure.
 (def- non-hal ((ms (list any)) (acc (list any))) -> (list any)
@@ -224,38 +310,56 @@
   (cond ((null ms) (reverse acc)) ((mem (car ms) allow) (outside-allow (cdr ms) allow acc))
         (t (outside-allow (cdr ms) allow (cons (car ms) acc)))))
 
-;; Wasm leg of one profile over the same probes: sizes or [SKIP]; never fails the run (the target is optional per
-;; Section 3.1). Returns memo'.
-(def- wasm-leg ((root str) (name str) (dir str) (have (list any)) (reached (list any)) (memo (map str any))) -> (map str any)
-    (!io !fs-ro !fs !exec)
+;; First line of the trimmed text e.
+(def- first-line ((e str)) -> str
+  (let* ((x (s/trim e)) (i (string-find x "\n" 0))) (if (fx< i 0) x (sub x 0 i))))
+
+;; Wasm leg of a wasm32-web profile over the same probes: [SKIP] when the toolchain cannot build even the empty
+;; probe, [FAIL] when it can but a profile probe fails, otherwise the probe sizes and the audit of the names in
+;; the artifact. Returns (vec failures memo').
+(def- wasm-leg ((root str) (name str) (dir str) (have (list any)) (reached (list any)) (allow (list any)) (deny (list any))
+                (syms (list any)) (memo (map str any))) -> (vec any) (!io !fs-ro !fs !exec)
   (let* ((r0 (build root dir (probe-src nil) "wasm32-web" memo)) (b0 (at r0 0))
          (r1 (build root dir (probe-src reached) "wasm32-web" (at r0 1))) (b1 (at r1 0))
-         (r2 (build root dir (probe-src have) "wasm32-web" (at r1 1))) (b2 (at r2 0)))
-    (if (not (and (at b0 0) (at b1 0) (at b2 0)))
-      (let ((e (s/trim (cat (at b0 2) (at b1 2) (at b2 2)))))
-        (print (cat "[SKIP] " name " wasm32-web: toolchain could not build the probe: "
-                    (let ((i (string-find e "\n" 0))) (if (fx< i 0) e (sub e 0 i)))))
-        (at r2 1))
-      (let ((z0 (wasm-sizes (at b0 1))) (z1 (wasm-sizes (at b1 1))) (z2 (wasm-sizes (at b2 1))))
-        (print (cat "[SIZE] " name " wasm32-web hal: code=" (delta (at z2 0) (at z1 0)) " data=" (delta (at z2 1) (at z1 1))
-                    " | whole-system: code=" (delta (at z2 0) (at z0 0)) " data=" (delta (at z2 1) (at z0 1))
-                    " total=" (str (at z2 2)) " B (.rodata and .bss have no wasm32 counterpart)"))
-        (at r2 1)))))
+         (r2 (build root dir (probe-src have) "wasm32-web" (at r1 1))) (b2 (at r2 0)) (m3 (at r2 1)))
+    (cond ((not (at b0 0))
+           (progn (print (cat "[SKIP] " name " wasm32-web: toolchain cannot build the empty probe: " (first-line (at b0 2)))) (vec 0 m3)))
+          ((not (and (at b1 0) (at b2 0)))
+           (progn (print (cat "[FAIL] " name " wasm32-web probe build: " (first-line (cat (at b1 2) (at b2 2))))) (vec 1 m3)))
+          (t (let ((z0 (wasm-sizes (at b0 1))) (z1 (wasm-sizes (at b1 1))) (z2 (wasm-sizes (at b2 1))))
+               (if (not (and (sizes-ok z0) (sizes-ok z1) (sizes-ok z2)))
+                 (progn (print (cat "[FAIL] " name " wasm32-web probe: malformed Wasm artifact")) (vec 1 m3))
+                 (let ((clean (audit name "wasm32-web probe" (wasm-names (at b2 1)) allow deny syms have)))
+                   (print (cat "[SIZE] " name " wasm32-web probe hal: code=" (delta (at z2 0) (at z1 0)) " data=" (delta (at z2 1) (at z1 1))
+                               " | whole-system probe: code=" (delta (at z2 0) (at z0 0)) " data=" (delta (at z2 1) (at z0 1))
+                               " total=" (str (at z2 2)) " B (.rodata and .bss have no wasm32 counterpart)"))
+                   (vec (if clean 0 1) m3))))))))
+
+;; Report the profile's required artifacts (non-module files such as host bridges): present, or [SKIP] pending.
+(def- report-artifacts ((root str) (name str) (as (list any))) -> i64 (!io !fs-ro !exec)
+  (cond ((null as) 0)
+        (t (progn (print (cat (if (sh/file-p (sh/path-join root (car as))) "[ARTIFACT] " "[SKIP] ") name " artifact " (car as)
+                              (if (sh/file-p (sh/path-join root (car as))) " present" " pending")))
+                  (report-artifacts root name (cdr as))))))
 
 ;; Build and report one profile: (vec failures memo').
 (def- run-profile ((root str) (ps (list any)) (name str) (wasm bool) (dir str) (memo (map str any))) -> (vec any)
     (!io !fs-ro !fs !exec)
-  (let* ((r (profile-row name ps)) (roots (eff name ps 4 0)) (sys (eff name ps 5 0))
-         (have (on-disk root roots t nil)) (pend (on-disk root roots nil nil)))
+  (let* ((r (profile-row name ps)) (roots (eff name ps 4 0)) (sys (eff name ps 5 0)) (deny (eff name ps 6 0))
+         (syms (eff name ps 8 0)) (targets (at-l r 9))
+         (have (on-disk root roots t nil)) (pend (on-disk root roots nil nil)) (allow (union roots sys)))
     (print (cat "PROFILE " name " (" (at-l r 1) ", " (at-l r 3) "): roots=" (str (length roots)) " on-disk=" (str (length have))
                 " pending=" (str (length pend))))
+    (report-artifacts root name (eff name ps 7 0))
     (if (not (null pend)) (print (cat "[SKIP] " name " pending roots: " (s/join-nonempty pend " "))))
     (if (null have)
       (progn (print (cat "[SKIP] " name " build: no root of this profile is on disk yet")) (vec 0 memo))
-      (let* ((nv (native-leg root name dir have sys (union roots sys) (at-l r 6) memo)))
-        (if wasm
-          (vec (at nv 0) (wasm-leg root name dir have (at nv 2) (at nv 1)))
-          (progn (print (cat "[SKIP] " name " wasm32-web: --no-wasm")) (vec (at nv 0) (at nv 1))))))))
+      (let ((nv (native-leg root name dir have sys allow deny syms memo)))
+        (cond ((not (mem "wasm32-web" targets))
+               (progn (print (cat "[SKIP] " name " wasm32-web: not a wasm32-web profile")) (vec (at nv 0) (at nv 1))))
+              ((not wasm) (progn (print (cat "[SKIP] " name " wasm32-web: --no-wasm")) (vec (at nv 0) (at nv 1))))
+              (t (let ((wv (wasm-leg root name dir have (at nv 2) allow deny syms (at nv 1))))
+                   (vec (fx+ (at nv 0) (at wv 0)) (at wv 1)))))))))
 
 ;; Run every selected profile, sharing the probe memo.
 (def- run-all ((root str) (ps (list any)) (xs (list any)) (only str) (wasm bool) (dir str) (memo (map str any)) (fails i64))
