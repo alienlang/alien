@@ -454,6 +454,14 @@
               (let* ((q (rg (hc/hal-enter-quarantine g 300 2 (hc/CAUSE-DEVICE-FATAL))))
                      (c (rg (hc/hal-teardown-complete (fence-all q 300 2) 300 2 t t))) (r (hc/hal-respawn c 300 1)))
                 (and (hc/halres-ok r) (fx= (hc/hal-dom-gen (rg r) 1) 1) (refused (hc/hal-respawn c 300 2) "ERR_STALE" c))))
+          (ck "kernel-resident fence omits ACT-STOP-DRIVER"
+              (let* ((q (rg (hc/hal-enter-quarantine g 300 2 (hc/CAUSE-DEVICE-FATAL))))
+                     (ff (hc/hal-teardown-fence q 300 2))
+                     (dr (must (hc/hal-begin-drain (latched g 7) 300 7)))
+                     (pf (must (hc/hal-planned-fence dr 300 2 7 t)))
+                     (pff (hc/hal-teardown-fence pf 300 2)))
+                (and (hc/halres-ok ff) (not (member (hc/ACT-STOP-DRIVER) (kinds ff)))
+                     (hc/halres-ok pff) (not (member (hc/ACT-STOP-DRIVER) (kinds pff))))))
           (ck "latched no attach" (let ((l (rg (hc/hal-power-latch (in-state 0) 1)))) (refused (hc/hal-attach l 500 42 1) "ERR_STATE" l)))
           (ck "random interleavings one owner" (fx= (race-trials 200 11 0) 0)))))
 
@@ -570,7 +578,30 @@
                                            (refused (hc/hal-install rs (mreq 1 1 40 4 0 4096)) "ERR_DEV_FAULT" rs)))
           (ck "respawn done stale gen" (refused (hc/hal-respawn-done rs 100 1 t) "ERR_STALE" rs))
           (ck "respawn done twice" (refused (hc/hal-respawn-done up 100 2 t) "ERR_STATE" up))
-          (ck "respawn done under latch" (let ((l (rg (hc/hal-power-latch rs 7)))) (refused (hc/hal-respawn-done l 100 2 t) "ERR_STATE" l)))
+          (ck "respawn done under latch drains and fences"
+              (let* ((l (rg (hc/hal-power-latch rs 7)))
+                     (rd (hc/hal-respawn-done l 100 2 t))
+                     (pf (hc/hal-planned-fence (rg rd) 100 9 7 nil))
+                     (f1 (must (hc/hal-teardown-fence (rg pf) 100 9)))
+                     (f2 (must (hc/hal-teardown-readback-done f1 100 9 nil)))
+                     (f3 (must (hc/hal-teardown-irq-cleared f2 100 9)))
+                     (fc (hc/hal-teardown-complete f3 100 9 t t)))
+                (and (hc/halres-ok rd) (fx= (gst (rg rd) 100) (hc/GS-DRAINING))
+                     (refused (hc/hal-reserve (rg rd) 100) "ERR_STATE" (rg rd))
+                     (hc/halres-ok pf) (fx= (gst (rg pf) 100) (hc/GS-QUARANTINING))
+                     (hc/halres-ok fc) (fx= (gst (rg fc) 100) (hc/GS-FENCED))
+                     (fx= (gst (rg (hc/hal-respawn-done l 100 2 nil)) 100) (hc/GS-DEAD)))))
+          (ck "fault during PH-ENABLING latches quarantine and blocks respawn-done"
+              (let* ((fq (hc/hal-enter-quarantine rs 100 6 (hc/CAUSE-IOMMU-FAULT)))
+                     (fgr (hc/hal-group (rg fq) 100))
+                     (fc (hc/hal-teardown-complete (fence-all (rg fq) 100 6) 100 6 t t)))
+                (and (hc/halres-ok fq) (fx= (hc/halgroup-state fgr) (hc/GS-QUARANTINING))
+                     (fx= (hc/halgroup-phase fgr) (hc/PH-LATCHED)) (fx= (hc/halgroup-owner fgr) 6)
+                     (fx= (hc/halgroup-cause fgr) (hc/CAUSE-IOMMU-FAULT))
+                     (fx= (fxand (hc/halgroup-causes fgr) 2) 2)
+                     (equal (kinds fq) (list (hc/ACT-MASK-VECTORS) (hc/ACT-QUEUE-TEARDOWN)))
+                     (refused (hc/hal-respawn-done (rg fq) 100 2 t) "ERR_STATE" (rg fq))
+                     (hc/halres-ok fc) (fx= (gst (rg fc) 100) (hc/GS-FENCED)))))
           (ck "respawn context failure dead" (fx= (gst (rg (hc/hal-respawn-done rs 100 2 nil)) 100) 5))
           (ck "running after ack" (and (fx= (gst up 100) 1) (fx= (hc/halgroup-gen (hc/hal-group up 100)) 2)))
           (ck "fresh tickets" (and (fx> tk2 tk1) (not (has-tk up 100 tk1))))
@@ -730,7 +761,27 @@
           (ck "then failed reset loses them" (let ((d (hc/hal-teardown-complete (rg early) 100 5 nil t)))
                                                (and (fx= (gst (rg d) 100) 5) (equal (kinds d) (list (hc/ACT-LOST))))))
           (ck "then good completion releases" (equal (kinds (hc/hal-teardown-complete (rg early) 100 5 t t))
-                                                     (list (hc/ACT-RELEASE-FRAMES) (hc/ACT-FENCED-ACK)))))))
+                                                     (list (hc/ACT-RELEASE-FRAMES) (hc/ACT-FENCED-ACK))))
+          (ck "revoke during QUARANTINING held until teardown and lost on DEAD"
+              (let* ((qr (hc/hal-revoke-slot q 4)) (tkq (act-a qr (hc/ACT-IOTLB-INVALIDATE)))
+                     (qb (hc/hal-iommu-barrier-done (rg qr) 100 tkq t))
+                     (qf (fence-all (rg qb) 100 5))
+                     (qd (hc/hal-teardown-complete qf 100 5 nil nil))
+                     (qg (hc/hal-teardown-complete qf 100 5 t t)))
+                (and (hc/halres-ok qb) (null (hc/halres-acts qb))
+                     (fx= (gst (rg qd) 100) (hc/GS-DEAD)) (equal (kinds qd) (list (hc/ACT-LOST)))
+                     (fx= (gst (rg qg) 100) (hc/GS-FENCED))
+                     (equal (kinds qg) (list (hc/ACT-RELEASE-FRAMES) (hc/ACT-FENCED-ACK))))))
+          (ck "dev epoch bump during QUARANTINING held until teardown"
+              (let* ((qb (hc/hal-bump-dev-epoch q 10)) (tkq (act-a qb (hc/ACT-IOTLB-INVALIDATE)))
+                     (bb (hc/hal-iommu-barrier-done (rg qb) 100 tkq t))
+                     (qd (hc/hal-teardown-complete (fence-all (rg bb) 100 5) 100 5 nil nil)))
+                (and (hc/halres-ok bb) (null (hc/halres-acts bb)) (equal (kinds qd) (list (hc/ACT-LOST))))))
+          (ck "pre-latch unbarriered record held at latch"
+              (let* ((pre-q (rg (hc/hal-enter-quarantine (rg b1) 100 5 (hc/CAUSE-DEVICE-FATAL))))
+                     (bb (hc/hal-iommu-barrier-done pre-q 100 t1 t))
+                     (qd (hc/hal-teardown-complete (fence-all (rg bb) 100 5) 100 5 nil nil)))
+                (and (hc/halres-ok bb) (null (hc/halres-acts bb)) (equal (kinds qd) (list (hc/ACT-LOST)))))))))
 
 ;; Physical vectors (neon H2, codex H5): one live binding per device vector across parent and child slots, a
 ;; fresh physical vector for every bind, retirement until reset, and a finite budget across respawns.
@@ -749,7 +800,16 @@
           (ck "respawn rebinds with a fresh vector" (and (hc/halres-ok b12) (fx> p12 0) (not (fx= p12 p0))))
           (ck "retired vector never reassigned" (not (member p0 (phys-of (hc/halreg-vbinds (rg b12)) nil))))
           (ck "budget exhausts" (equal (hc/halres-code (exhaust g 3 1 0)) "ERR_LIMIT"))
-          (ck "budget size" (fx= (exhaust-count g 3 1 0) (hc/VEC-POOL))))))
+          (ck "budget size" (fx= (exhaust-count g 3 1 0) (hc/VEC-POOL)))
+          (ck "respawn refused once vector budget is spent"
+              (let* ((ex (rg (exhaust g 3 1 0)))
+                     (q (rg (hc/hal-enter-quarantine ex 100 5 (hc/CAUSE-DEVICE-FATAL))))
+                     (f (rg (hc/hal-teardown-complete (fence-all q 100 5) 100 5 t t)))
+                     (q3 (rg (hc/hal-enter-quarantine ex 300 2 (hc/CAUSE-DEVICE-FATAL))))
+                     (f3 (rg (hc/hal-teardown-complete (fence-all q3 300 2) 300 2 t t))))
+                (and (refused (hc/hal-respawn f 100 4) "ERR_LIMIT" f)
+                     (fx= (gst f 100) (hc/GS-FENCED))
+                     (hc/halres-ok (hc/hal-respawn f3 300 1))))))))
 
 ;; Physical vectors of bindings vs.
 (def- phys-of ((vs (list (vec i64))) (acc (list i64))) -> (list i64)
@@ -1065,15 +1125,24 @@
 (def- retired-phys ((vs (list (vec i64))) (acc (list i64))) -> (list i64)
   (if (null vs) acc (retired-phys (cdr vs) (cons (at (car vs) 0) acc))))
 
-;; Run n random operations from the fixture; count invariant violations and refusals that changed state (only
-;; a losing quarantine detector may), and the successful steps.
+;; True iff no ACT-RELEASE-FRAMES in acts names a group in QUARANTINING.
+(def- release-acts-ok ((g hc/HalReg) (acts (list hc/HalAct))) -> bool
+  (cond ((null acts) t)
+        ((and (fx= (hc/halact-kind (car acts)) (hc/ACT-RELEASE-FRAMES))
+              (fx= (gst g (hc/halact-group (car acts))) (hc/GS-QUARANTINING)))
+         nil)
+        (t (release-acts-ok g (cdr acts)))))
+
+;; Run n random operations from the fixture; count invariant violations, early releases during QUARANTINING and
+;; refusals that changed state (only a losing quarantine detector may), and the successful steps.
 (def- fuzz ((g hc/HalReg) (n i64) (seed i64) (bad i64) (oks i64)) -> (vec i64)
   (if (fx<= n 0) (vec bad oks)
     (let* ((r (fuzz-op g seed)) (g2 (rg r))
            (k (fxmod seed 22))
            (lose-ok (and (not (hc/halres-ok r)) (equal (hc/halres-code r) "ERR_STATE") (or (fx= k 0) (fx= k 2) (fx= k 10))))
            (changed-bad (and (not (hc/halres-ok r)) (not (equal g2 g)) (not lose-ok)))
-           (v (or changed-bad (not (invariant-ok g2)) (not (sys/os-err-known-p (if (hc/halres-ok r) "ERR_ARG" (hc/halres-code r)))))))
+           (v (or changed-bad (not (invariant-ok g2)) (not (release-acts-ok g2 (hc/halres-acts r)))
+                  (not (sys/os-err-known-p (if (hc/halres-ok r) "ERR_ARG" (hc/halres-code r)))))))
       (fuzz g2 (fx- n 1) (lcg seed) (if v (fx+ bad 1) bad) (if (hc/halres-ok r) (fx+ oks 1) oks)))))
 
 ;; Fuzz section: 40 runs of 200 operations, each with more than 10 successful steps.

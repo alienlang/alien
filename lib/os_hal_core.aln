@@ -541,24 +541,37 @@
   (def- lose-latch ((g HalReg) (gr HalGroup) (c i64)) -> HalRes
     (make-halres (put-group g (halgroup-with-causes gr (fxor (halgroup-causes gr) (cause-bit c)))) nil "ERR_STATE" nil))
 
-  ;; enter-dev-quarantine: the first detector moves RUNNING or DRAINING to QUARANTINING and becomes the single
-  ;; owner (mask the vectors, queue the teardown worker); a later detector gets ERR_STATE and only records its
-  ;; cause. CAUSE-PLANNED is reserved for hal-planned-fence.
+  ;; enter-dev-quarantine: the first detector moves RUNNING, DRAINING or FENCED/PH-ENABLING to QUARANTINING and
+  ;; becomes the single owner (mask the vectors, queue the teardown worker); a later detector gets ERR_STATE and
+  ;; only records its cause. CAUSE-PLANNED is reserved for hal-planned-fence.
   (def hal-enter-quarantine ((g HalReg) (grp i64) (detector i64) (cause i64)) -> HalRes
     (let* ((gr (hal-group g grp)) (s (halgroup-state gr)))
       (cond ((not (and (idp detector) (inr cause 1 8) (not (fx= cause (CAUSE-PLANNED))))) (no g "ERR_ARG"))
             ((fx< s 0) (no g "ERR_ARG"))
-            ((or (fx= s (GS-RUNNING)) (fx= s (GS-DRAINING))) (latch g gr detector cause))
+            ((or (fx= s (GS-RUNNING)) (fx= s (GS-DRAINING))
+                 (and (fx= s (GS-FENCED)) (fx= (halgroup-phase gr) (PH-ENABLING))))
+             (latch g gr detector cause))
             ((fx= s (GS-QUARANTINING)) (lose-latch g gr cause))
             (t (no g "ERR_STATE")))))
 
-  ;; The winning compare-and-swap of a quarantine latch.
+  ;; Mark every pending retirement of group grp held by the teardown until hal-teardown-complete.
+  (def- hold-retiring ((rs (list HalRetire)) (grp i64)) -> (list HalRetire)
+    (if (null rs) nil
+      (let ((r (car rs)))
+        (cons (if (fx= (halretire-group r) grp) (halretire-with-held r t) r) (hold-retiring (cdr rs) grp)))))
+
+  ;; The winning compare-and-swap of a quarantine latch: resets teardown phase to PH-LATCHED and holds any
+  ;; pending retirements of the group until step 4.
   (def- latch ((g HalReg) (gr HalGroup) (owner i64) (cause i64)) -> HalRes
     (let* ((grp (halgroup-group-id gr))
-           (g2 (halgroup-with-causes
-                 (halgroup-with-cause (halgroup-with-owner (halgroup-with-state gr (GS-QUARANTINING)) owner) cause)
-                 (fxor (halgroup-causes gr) (cause-bit cause)))))
-      (ok (put-group g g2)
+           (g1 (halreg-with-retiring g (hold-retiring (halreg-retiring g) grp)))
+           (base-causes (if (fx= (halgroup-state gr) (GS-FENCED)) 0 (halgroup-causes gr)))
+           (g2 (halgroup-with-phase
+                 (halgroup-with-causes
+                   (halgroup-with-cause (halgroup-with-owner (halgroup-with-state gr (GS-QUARANTINING)) owner) cause)
+                   (fxor base-causes (cause-bit cause)))
+                 (PH-LATCHED))))
+      (ok (put-group g1 g2)
           (list (act (ACT-MASK-VECTORS) grp 0 0 0) (act (ACT-QUEUE-TEARDOWN) grp owner 0 0)))))
 
   ;; Power step 5 of the live request req: DRAINING -> QUARANTINING with cause planned once earlier
@@ -609,19 +622,20 @@
       (ok (put-group g (halgroup-with-clean (halgroup-with-phase gr (PH-IRQ)) clean))
           (append pre (list (act (ACT-CLEAR-IRTE) grp 0 0 0) (act (ACT-WAIT-HANDLERS) grp 0 0 0))))))
 
-  ;; Teardown start by the single owner after every installer claim drained. A fault stops the driver and
-  ;; enters PH-IRQ. A planned fence (Section 5.4 step 5) first unmaps the driver's MMIO with a TLB shootdown,
-  ;; stops the driver and issues the qualified configuration readback (PH-READBACK).
+  ;; Teardown start by the single owner after every installer claim drained. A fault stops the driver (when
+  ;; Ring-3, omitting ACT-STOP-DRIVER for kernel domain 1) and enters PH-IRQ. A planned fence (Section 5.4 step
+  ;; 5) first unmaps the driver's MMIO with a TLB shootdown, stops the driver and issues the qualified
+  ;; configuration readback (PH-READBACK).
   (def hal-teardown-fence ((g HalReg) (grp i64) (worker i64)) -> HalRes
     (let* ((gr (hal-group g grp)) (why (stage-refusal gr worker (PH-LATCHED)))
-           (stop (act (ACT-STOP-DRIVER) grp (halgroup-dom gr) 0 0)))
+           (stop (if (fx= (halgroup-dom gr) 1) nil (list (act (ACT-STOP-DRIVER) grp (halgroup-dom gr) 0 0)))))
       (cond ((not (equal why "")) (no g why))
             ((fx> (halgroup-claims gr) 0) (no g "ERR_STATE"))
             ((fx= (halgroup-cause gr) (CAUSE-PLANNED))
              (let ((sw (sweep-kinds g (group-slots g grp) (list 0) nil)))
                (ok (put-group (halres-reg sw) (halgroup-with-phase gr (PH-READBACK)))
-                   (append (halres-acts sw) (list stop (act (ACT-CONFIG-READBACK) grp 0 0 0))))))
-            (t (irq-stage g gr nil (list stop))))))
+                   (append (halres-acts sw) stop (list (act (ACT-CONFIG-READBACK) grp 0 0 0))))))
+            (t (irq-stage g gr nil stop)))))
 
   ;; The planned fence's readback completed: a qualified readback (the driver's posted writes reached the
   ;; device) runs the class's normal shutdown (PH-SHUTDOWN); a failed one takes the forced path (PH-IRQ).
@@ -674,10 +688,17 @@
           ((let ((d (hal-dev g (car ks)))) (and (fx= (haldev-group d) grp) (fx>= (haldev-dev-epoch d) 4503599627370495))) t)
           (t (epoch-max-p g (cdr ks) grp))))
 
+  ;; True iff any slot of ks is an IRQ slot (cap-kind 2).
+  (def- group-has-irq-p ((g HalReg) (ks (list i64))) -> bool
+    (cond ((null ks) nil)
+          ((fx= (devcaprecord-cap-kind (hal-slot g (car ks))) 2) t)
+          (t (group-has-irq-p g (cdr ks)))))
+
   ;; Respawn protocol: a FENCED group with no power transition latched restarts its driver at dom-gen (above the
   ;; old generation; a kernel-resident group keeps the kernel's generation 1) with attachment generation + 1 and
-  ;; fresh device epochs, once no installed authority of the old driver generation survives. The group stays
-  ;; FENCED (PH-ENABLING, non-admitting) until hal-respawn-done acknowledges the fresh IOMMU context.
+  ;; fresh device epochs, once no installed authority of the old driver generation survives and, for groups with
+  ;; IRQ slots, the vector pool still has a free physical vector (ERR_LIMIT once spent). The group stays FENCED
+  ;; (PH-ENABLING, non-admitting) until hal-respawn-done acknowledges the fresh IOMMU context.
   (def hal-respawn ((g HalReg) (grp i64) (dom-gen i64)) -> HalRes
     (let* ((gr (hal-group g grp)) (dom (halgroup-dom gr)) (kern (fx= dom 1)))
       (cond ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
@@ -685,23 +706,27 @@
             ((not (and (fx= (halgroup-state gr) (GS-FENCED)) (fx= (halgroup-phase gr) (PH-SWEPT)))) (no g "ERR_STATE"))
             ((if kern (not (fx= dom-gen 1)) (not (and (idp dom-gen) (fx> dom-gen (hal-dom-gen g dom))))) (no g "ERR_STALE"))
             ((and (not kern) (dom-entries-p (halreg-installed g) dom)) (no g "ERR_STATE"))
-            ((or (fx>= (halgroup-gen gr) 4503599627370495) (epoch-max-p g (map-keys (halreg-devs g)) grp)) (no g "ERR_LIMIT"))
+            ((or (fx>= (halgroup-gen gr) 4503599627370495) (epoch-max-p g (map-keys (halreg-devs g)) grp)
+                 (and (group-has-irq-p g (group-slots g grp)) (fx= (alloc-phys g 1) 0)))
+             (no g "ERR_LIMIT"))
             (t (let* ((ngen (fx+ (halgroup-gen gr) 1))
                       (gr2 (make-halgroup grp (GS-FENCED) ngen dom (halgroup-owner gr) (halgroup-cause gr) (halgroup-causes gr) 0
                                           nil nil nil (PH-ENABLING) nil))
                       (g2 (bump-group-devs (put-group g gr2) (map-keys (halreg-devs g)) grp)))
                  (ok (halreg-with-dom-gens g2 (put (halreg-dom-gens g2) dom dom-gen)) (list (act (ACT-ENABLE-CONTEXT) grp ngen 0 0))))))))
 
-  ;; The fresh context of attachment generation gen was installed (installed: acknowledged) and bus mastering may
-  ;; resume: the group becomes RUNNING; a failed install leaves it DEAD. Refused while a power transition is
-  ;; latched, and ERR_STALE for another generation.
+  ;; The fresh context of attachment generation gen was installed (installed: acknowledged): becomes RUNNING when
+  ;; no power transition is latched, or DRAINING when a power transition latched after the enable was admitted
+  ;; (Section 5.4 step 2, so the planned fence can fence it without admitting new work); a failed install leaves
+  ;; it DEAD. ERR_STALE for another generation.
   (def hal-respawn-done ((g HalReg) (grp i64) (gen i64) (installed bool)) -> HalRes
     (let ((gr (hal-group g grp)))
       (cond ((fx< (halgroup-state gr) 0) (no g "ERR_ARG"))
             ((not (and (fx= (halgroup-state gr) (GS-FENCED)) (fx= (halgroup-phase gr) (PH-ENABLING)))) (no g "ERR_STATE"))
             ((not (fx= gen (halgroup-gen gr))) (no g "ERR_STALE"))
-            ((not (fx= (halreg-power-latch g) 0)) (no g "ERR_STATE"))
-            (installed (ok (put-group g (fresh-group grp (GS-RUNNING) gen (halgroup-dom gr))) nil))
+            (installed (ok (put-group g (fresh-group grp (if (fx= (halreg-power-latch g) 0) (GS-RUNNING) (GS-DRAINING))
+                                                     gen (halgroup-dom gr)))
+                           nil))
             (t (ok (put-group g (halgroup-with-state gr (GS-DEAD))) nil)))))
 
   ;; Advance the device epoch of every device of group grp.
@@ -1034,11 +1059,14 @@
                     (cdr es) tk held))))
 
   ;; Fold IOVA or alias entry e into the retirement record of its (slot, epoch); a sweep ends that slot epoch,
-  ;; so each record belongs to exactly one sweep and its ticket.
+  ;; so each record belongs to exactly one sweep and its ticket. Any sweep outside RUNNING or DRAINING is held
+  ;; until teardown step 4.
   (def- add-retire ((g HalReg) (e DevInstalled) (tk i64) (held bool)) -> HalReg
-    (let* ((sid (devinstalled-slot-id e)) (ep (devinstalled-slot-epoch e))
+    (let* ((sid (devinstalled-slot-id e)) (ep (devinstalled-slot-epoch e)) (grp (entry-group g e))
+           (s (halgroup-state (hal-group g grp)))
+           (h (or held (not (or (fx= s (GS-RUNNING)) (fx= s (GS-DRAINING))))))
            (old (find-retire (halreg-retiring g) sid ep))
-           (base (if (null old) (make-halretire sid ep (entry-group g e) tk nil nil nil held) old))
+           (base (if (null old) (make-halretire sid ep grp tk nil nil nil h) (halretire-with-held old (or (halretire-held old) h))))
            (r2 (if (fx= (devinstalled-kind e) 3)
                  (halretire-with-aliases base (append (halretire-aliases base) (list e)))
                  (halretire-with-iovas base (append (halretire-iovas base) (list e))))))
