@@ -2440,7 +2440,8 @@ func xavInstNeedsUbndP(ins []any, op int64) bool {
 }
 
 // True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
-// (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+// (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
+// GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 // local
 func xavInstNeedsPtr60P(ins []any, op int64) bool {
 	__xar_case_k := op

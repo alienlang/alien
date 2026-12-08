@@ -2356,8 +2356,10 @@ xav_fx_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
 %% Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
 %% guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
 %% fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
-%% r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
-%% r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+%% r == imm on ZF=1; `(31 r imm)` (`and r, imm`, always REX.W) leaves the written r == 0 on ZF=1, but that says nothing
+%% about the value r held before, so its copies do not share the proof (`copies-p` nil); `(140 cc r) (141 r)` (setcc
+%% and its zero extension, no flag write between them and the jcc) leave r = 0 exactly where cc is false: the
+%% fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
 % local
 % -spec xav_zero_guard_shape(xai_inst_vec(), integer(), integer()) -> {integer(), string(), boolean()}.
 xav_zero_guard_shape(Imap, S, I0) ->
@@ -2400,9 +2402,10 @@ xav_zero_guard_shape(Imap, S, I0) ->
     end.
 
 %% Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
-%% `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
-%% `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
-%% every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+%% `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, `(31 r imm)` leaving the written
+%% `r == 0`, or a zero-extended setcc proving `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge
+%% (`z-blk`), `r` (and, for the `test` / `cmp` shapes only, every register proven equal to `r` via `eq0` and intra-block
+%% copies; an `and` rewrites `r`, so a copy of its old value proves nothing) holds a valid tagged fixnum, returning
 %% `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 % -spec xav_zero_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), any()) -> any().
 xav_zero_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->

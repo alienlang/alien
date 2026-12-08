@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 59 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5366,6 +5366,120 @@ fn xav_pol_pos_fp3_cases() -> Vec<Val> {
                 vec![19, 5],
                 vec![21]
             ])
+        ],
+        vec![
+            "fp3-pos-nonnil-je7-fall",
+            true,
+            xav_pol_dump("xfn_fp3p4", 0, vec![
+                vec![0, "xfn_fp3p4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "e", 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-jg6-fall",
+            true,
+            xav_pol_dump("xfn_fp3p5", 0, vec![
+                vec![0, "xfn_fp3p5"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 6],
+                vec![5, "g", 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-je7-trap-target",
+            true,
+            xav_pol_dump("xfn_fp3p6", 0, vec![
+                vec![0, "xfn_fp3p6"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "e", "rt_fx_ovf"],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-and-ri-jne-fall",
+            true,
+            xav_pol_dump("xfn_fp3p7", 2, vec![
+                vec![0, "xfn_fp3p7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "ne", 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
         ]
     ]
 }
@@ -5700,6 +5814,272 @@ fn xav_pol_neg_fp3_cases() -> Vec<Val> {
                 vec![21]
             ]),
             "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-je7-target",
+            true,
+            xav_pol_dump("xfn_fp3n12", 0, vec![
+                vec![0, "xfn_fp3n12"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "e", 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-jle7-target",
+            true,
+            xav_pol_dump("xfn_fp3n13", 0, vec![
+                vec![0, "xfn_fp3n13"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "le", 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-jg7-fall",
+            true,
+            xav_pol_dump("xfn_fp3n14", 0, vec![
+                vec![0, "xfn_fp3n14"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "g", 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-jge7-target",
+            true,
+            xav_pol_dump("xfn_fp3n15", 0, vec![
+                vec![0, "xfn_fp3n15"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "ge", 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-and-ri-jne-target",
+            true,
+            xav_pol_dump("xfn_fp3n16", 2, vec![
+                vec![0, "xfn_fp3n16"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "ne", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ]
+    ]
+}
+
+/// A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
+/// `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
+// local
+fn xav_pol_bsx_dump(caller: String, callee: String, pre: Vec<Val>, pair: Vec<Val>, d: i64) -> Vec<Val> {
+    xav_pol_fns_dump(vec![
+        vec![
+            caller,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, caller], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![12, 4, 16]],
+                append(pre, vec![vec![4, 7, 8], vec![9, callee], vec![1, 4, 5], vec![19, 5], vec![21]])
+            )
+        ],
+        vec![
+            callee,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, callee], vec![4, 11, 127]],
+                append(pair, vec![vec![33, d, 63], vec![1, 0, d], vec![35, 0, 3], vec![21]])
+            )
+        ]
+    ])
+}
+
+/// Positives: `bsf`/`bsr d, s` + `cmove d, t` (the x86-64 clz/ctz lowering) fully defines `d`, so a destination r10 does
+/// not make its function a closure-environment reader and a destination argument register is not passed by its callers.
+// local
+fn xav_pol_pos_bsx_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "bsx-pos-bsr-cmove-r10-direct-call",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp1a", "xfn_bsxp1b", None, vec![vec![139, 10, 7], vec![76, "e", 10, 11]], 10)
+        ],
+        vec![
+            "bsx-pos-bsf-cmove-r10-direct-call",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp2a", "xfn_bsxp2b", None, vec![vec![78, 10, 7], vec![76, "e", 10, 11]], 10)
+        ],
+        vec![
+            "bsx-pos-bsr-cmove-rsi-frame-ptr-not-passed",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp3a", "xfn_bsxp3b", vec![vec![1, 6, 5]], vec![vec![139, 6, 7], vec![76, "e", 6, 11]], 6)
+        ]
+    ]
+}
+
+/// Negatives: every variant of the pair that lets the old destination survive (or reads it) still reads it on entry.
+// local
+fn xav_pol_neg_bsx_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "bsx-neg-cmovne-keeps-r10",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn1a", "xfn_bsxn1b", None, vec![vec![139, 10, 7], vec![76, "ne", 10, 11]], 10),
+            "xfn_bsxn1a@6: function xfn_bsxn1b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-src-is-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn2a", "xfn_bsxn2b", None, vec![vec![139, 10, 10], vec![76, "e", 10, 11]], 10),
+            "xfn_bsxn2a@6: function xfn_bsxn2b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmove-src-is-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn3a", "xfn_bsxn3b", None, vec![vec![78, 10, 7], vec![76, "e", 10, 10]], 10),
+            "xfn_bsxn3a@6: function xfn_bsxn3b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-flags-rewritten-between",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn4a", "xfn_bsxn4b", None, vec![vec![139, 10, 7], vec![10, 6, 0], vec![76, "e", 10, 11]], 10),
+            "xfn_bsxn4a@6: function xfn_bsxn4b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmove-first",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn5a", "xfn_bsxn5b", None, vec![vec![76, "e", 10, 11], vec![139, 10, 7]], 10),
+            "xfn_bsxn5a@6: function xfn_bsxn5b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmove-other-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn6a", "xfn_bsxn6b", None, vec![vec![78, 10, 7], vec![76, "e", 6, 11]], 10),
+            "xfn_bsxn6a@6: function xfn_bsxn6b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmovne-frame-ptr-passed",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn7a", "xfn_bsxn7b", vec![vec![1, 6, 5]], vec![vec![139, 6, 7], vec![76, "ne", 6, 11]], 6),
+            "xfn_bsxn7a@7: frame pointer passed in rsi to xfn_bsxn7b"
+        ],
+        vec![
+            "bsx-neg-src-reads-frame-ptr",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn8a", "xfn_bsxn8b", vec![vec![1, 6, 5]], vec![vec![139, 0, 6], vec![76, "e", 0, 11]], 0),
+            "xfn_bsxn8a@7: frame pointer passed in rsi to xfn_bsxn8b"
+        ],
+        vec![
+            "bsx-neg-cmove-src-reads-frame-ptr",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn9a", "xfn_bsxn9b", vec![vec![1, 6, 5]], vec![vec![78, 0, 7], vec![76, "e", 0, 6]], 0),
+            "xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b"
         ]
     ]
 }
@@ -5720,7 +6100,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                         xav_pol_pos_clo_cases(),
                         append(
                             xav_pol_pos_s1_cases(),
-                            append(xav_pol_pos_jtbl_copy_cases(), append(xav_pol_pos_isr_cases(), xav_pol_pos_fp3_cases()))
+                            append(
+                                xav_pol_pos_jtbl_copy_cases(),
+                                append(xav_pol_pos_isr_cases(), append(xav_pol_pos_fp3_cases(), xav_pol_pos_bsx_cases()))
+                            )
                         )
                     )
                 )
@@ -5747,7 +6130,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                         xav_pol_neg_s1_nhr_cases(),
                                         append(
                                             xav_pol_neg_s1_ipra_cases(),
-                                            append(xav_pol_neg_s1_r2_cases(), append(xav_pol_neg_isr_cases(), xav_pol_neg_fp3_cases()))
+                                            append(
+                                                xav_pol_neg_s1_r2_cases(),
+                                                append(xav_pol_neg_isr_cases(), append(xav_pol_neg_fp3_cases(), xav_pol_neg_bsx_cases()))
+                                            )
                                         )
                                     )
                                 )
