@@ -13,7 +13,7 @@
     qkeyup-with-tx-pkts qkeyup-with-integ-limit qkeyup-with-conf-limit
     KuOpenRes kuopenres-status kuopenres-pn kuopenres-payload kuopenres-b0 kuopenres-ku
     kuopenres-rx-key kuopenres-rx-iv kuopenres-rotate-tx
-    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-clear-prev ku-unprotect-1rtt
+    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-clear-prev ku-precompute-next-rx ku-unprotect-1rtt ku-unprotect-1rtt-cached
     HsStepRes hsstepres-err hsstepres-reason hsstepres-hs hsstepres-flow hsstepres-c0 hsstepres-c1
     hsstepres-hs-tx hsstepres-hs-rx hsstepres-ap-tx hsstepres-ap-rx hsstepres-est hsstepres-discard
     hs-step-msg
@@ -167,10 +167,20 @@
   (def- ku-fail ((ku QKeyUp)) -> KuOpenRes
     (make-kuopenres 0 -1 "" 0 (qkeyup-with-rx-fails ku (fx+ (qkeyup-rx-fails ku) 1)) "" "" nil))
 
+  ;; Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+  (def ku-precompute-next-rx ((cipher i64) (rx-sec str)) -> (pair str (pair str str))
+    (if (not (qc/quic-secret-len-ok rx-sec))
+      (cons "" (cons "" ""))
+      (let* ((ns (qc/quic-next-app-secret rx-sec))
+             (kv (ku-derive-key-iv cipher ns)))
+        (cons ns kv))))
+
   ;; Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
   ;; previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
-  (def ku-unprotect-1rtt ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
-                          (cur-key str) (cur-iv str) (hp str) (largest i64)) -> KuOpenRes
+  ;; Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+  (def ku-unprotect-1rtt-cached ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
+                                 (cur-key str) (cur-iv str) (hp str) (largest i64)
+                                 (n-sec str) (n-key str) (n-iv str)) -> KuOpenRes
     (let ((u (qc/unmask-short-cipher cipher pkt pnoff end hp largest)))
       (if (null u) (ku-fail ku)
         (let* ((pn (qc/unmaskedshort-pn u))
@@ -191,16 +201,23 @@
                (ku-fail ku)))
             ((not (qc/quic-secret-len-ok (qkeyup-rx-sec ku))) (ku-fail ku))
             (t
-             (let* ((ns (qc/quic-next-app-secret (qkeyup-rx-sec ku)))
-                    (kv (ku-derive-key-iv cipher ns))
-                    (pt (qc/open-short-unmasked cipher pkt u end (car kv) (cdr kv))))
+             (let* ((use-cache (and (fx> (len n-sec) 0) (fx> (len n-key) 0) (fx> (len n-iv) 0)))
+                    (ns (if use-cache n-sec (qc/quic-next-app-secret (qkeyup-rx-sec ku))))
+                    (nk (if use-cache n-key (car (ku-derive-key-iv cipher ns))))
+                    (niv (if use-cache n-iv (cdr (ku-derive-key-iv cipher ns))))
+                    (pt (qc/open-short-unmasked cipher pkt u end nk niv)))
                (if (null pt) (ku-fail ku)
                  (let* ((rot-tx (not (fx= (qkeyup-tx-phase ku) kp)))
                         (ku2 (make-qkeyup (qkeyup-tx-sec ku) ns (qkeyup-tx-phase ku) kp
                                (fx+ (qkeyup-updates ku) 1) (qkeyup-first-tx-pn ku) pn
                                cur-key cur-iv (qkeyup-tx-pkts ku) (qkeyup-rx-fails ku)
                                (qkeyup-integ-limit ku) (qkeyup-conf-limit ku))))
-                   (make-kuopenres 2 pn pt b0 ku2 (car kv) (cdr kv) rot-tx))))))))))
+                   (make-kuopenres 2 pn pt b0 ku2 nk niv rot-tx))))))))))
+
+  ;; Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+  (def ku-unprotect-1rtt ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
+                          (cur-key str) (cur-iv str) (hp str) (largest i64)) -> KuOpenRes
+    (ku-unprotect-1rtt-cached ku cipher pkt pnoff end cur-key cur-iv hp largest "" "" ""))
 
   ;; ==========================================================================
   ;; 3. Pure RFC 8446 TLS 1.3 / RFC 9001 Handshake Step Transitions
@@ -220,6 +237,11 @@
   (def- hs-ok ((hs w/QHs) (fl w/QFlow)) -> HsStepRes
     (make-hsstepres -1 "" hs fl "" "" "" "" "" "" nil 0))
 
+  ;; Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+  ;; reconstruct initial 1-RTT secrets after key updates.
+  (def- qhs-scrub ((hs w/QHs) (step i64)) -> w/QHs
+    (w/make-qhs "" "" "" "" "" "" "" (w/qhs-peer-key hs) step (w/qhs-cipher hs) (w/qhs-cipher-pref hs)))
+
   ;; Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
   (def- hs-cli-sh ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
     (let ((sh (qc/tls-parse-sh body (w/qhs-cipher-pref hs))))
@@ -229,10 +251,12 @@
           (if (fx= (len shared) 0) (hs-err 303 "degenerate key share" hs fl)
             (let* ((tr (cat (w/qhs-transcript hs) raw))
                    (sec (w/hs-secrets shared (tc/tls-th cipher tr)))
-                   (hs2 (w/qhs-with-cipher
-                          (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr)
-                                                                               (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)
-                          cipher)))
+                   (hs2 (w/qhs-with-priv
+                          (w/qhs-with-cipher
+                            (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr)
+                                                                                 (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)
+                            cipher)
+                          "")))
               (make-hsstepres -1 "" hs2 fl "" "" (nth 1 sec) (nth 2 sec) "" "" nil 0)))))))
 
   ;; Client: EncryptedExtensions -> ALPN check and peer transport parameters.
@@ -273,7 +297,7 @@
                (th (tc/tls-th (w/qhs-cipher hs) tr))
                (aps (w/ap-secrets (w/qhs-hs-secret hs) th))
                (cfin (w/hs-wrap 20 (w/finished-mac (w/qhs-c-hs hs) th)))
-               (hs2 (w/qhs-with-step (w/qhs-with-transcript hs tr) 5)))
+               (hs2 (qhs-scrub hs 5)))
           (make-hsstepres -1 "" hs2 fl "" cfin "" "" (car aps) (cdr aps) t 1)))))
 
   ;; Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT traffic secrets.
@@ -304,18 +328,20 @@
                         (sfin (w/hs-wrap 20 (w/finished-mac (nth 2 sec) (tc/tls-th cipher tr3))))
                         (tr4 (cat tr3 sfin))
                         (aps (w/ap-secrets (nth 0 sec) (tc/tls-th cipher tr4)))
-                        (hs2 (w/qhs-with-cipher
-                               (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr4)
-                                                                                    (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11)
-                               cipher)))
+                        (hs2 (w/qhs-with-priv
+                               (w/qhs-with-cipher
+                                 (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr4)
+                                                                                      (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11)
+                                 cipher)
+                               "")))
                    (make-hsstepres -1 "" hs2 fl2 sh (cat ee cert cv sfin)
                      (nth 2 sec) (nth 1 sec) (cdr aps) (car aps) nil 0))))))))))
 
-  ;; Server: client Finished -> verify MAC and mark handshake established.
+  ;; Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
   (def- hs-srv-fin ((hs w/QHs) (fl w/QFlow) (body str)) -> HsStepRes
     (let ((expect (w/finished-mac (w/qhs-c-hs hs) (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))))
       (if (not (w/ct-eq body expect)) (hs-err 307 "client Finished mismatch" hs fl)
-        (make-hsstepres -1 "" (w/qhs-with-step hs 12) fl "" "" "" "" "" "" t 2))))
+        (make-hsstepres -1 "" (qhs-scrub hs 12) fl "" "" "" "" "" "" t 2))))
 
   ;; Dispatch one complete TLS 1.3 handshake message by role, space, and expected step.
   (def hs-step-msg ((cl bool) (i i64) (mt i64) (hs w/QHs) (fl w/QFlow) (alpn str) (seed str) (pub str)

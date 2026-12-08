@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 69 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -367,57 +367,6 @@ def acr_tls_crypto__ed_expand_secret(seed: str) -> tuple[str, str]:
 def acr_tls_crypto__ed_hash_to_scalar(h: str) -> str:
     return ed_reduce64_ct(h)
 
-# Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
-# local
-def acr_tls_crypto__decimal_mul_byte_loop(s: str, i: int, carry: int, acc: str) -> str:
-    if (i < 0):
-        if al_num_eq(carry, 0):
-            return acc
-        else:
-            return (str(carry) + acc)
-    else:
-        v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48)) * 256)) + carry))
-        digit = (v % 10)
-        return acr_tls_crypto__decimal_mul_byte_loop(s, al_wrap((i - 1)), al_wrap((v // 10)), (bytes_byte(al_wrap((48 + digit))) + acc))
-
-# Decode bytes to a decimal string so arbitrary integers never cross a typed boundary.
-# local
-def acr_tls_crypto__be_to_decimal_loop(s: str, i: int, v: str) -> str:
-    if (i >= al_len(s)):
-        return v
-    else:
-        return acr_tls_crypto__be_to_decimal_loop(s, al_wrap((i + 1)), acr_tls_crypto__decimal_mul_byte_loop(v, al_wrap((al_len(v) - 1)), al_at(s, i), ""))
-
-# Emit fixed-width bytes while carrying the exact value as a decimal string.
-# local
-def acr_tls_crypto__int_string_to_be_loop(v: str, n: int, acc: list[str]) -> str:
-    if al_num_eq(n, 0):
-        return bytes_concat(acc)
-    else:
-        number = al_int(v)
-        return acr_tls_crypto__int_string_to_be_loop(str(al_div(number, 256)), al_wrap((n - 1)), cons(bytes_byte(al_int((number % 256))), acc))
-
-# Count significant bits while carrying the exact value as decimal text.
-# local
-def acr_tls_crypto__int_bit_length(v: str, n: int) -> int:
-    number = al_int(v)
-    if al_num_eq(number, 0):
-        return n
-    else:
-        return acr_tls_crypto__int_bit_length(str(al_div(number, 2)), al_wrap((n + 1)))
-
-# Binary modular exponentiation with exact state serialized across recursive calls.
-# local
-def acr_tls_crypto__mod_pow_loop(base_str: str, exp_str: str, m_str: str, acc_str: str) -> str:
-    base = al_int(base_str)
-    exp = al_int(exp_str)
-    m = al_int(m_str)
-    acc = al_int(acc_str)
-    if al_num_eq(exp, 0):
-        return acc_str
-    else:
-        return acr_tls_crypto__mod_pow_loop(str(((base * base) % m)), str(al_div(exp, 2)), m_str, str((((acc * base) % m) if al_num_eq((exp % 2), 1) else acc)))
-
 # Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
 # it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
 @dataclass(frozen=True)
@@ -497,7 +446,7 @@ def acr_tls_crypto__p256_mul_loop(k_str: str, p: AcrTlsCrypto__P256Point, acc: A
 # local
 def acr_tls_crypto__p256_affine_x(p: AcrTlsCrypto__P256Point) -> str:
     pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
-    zi = al_int(acr_tls_crypto__mod_pow_loop(str((al_int(acr_tls_crypto__p256point_z(p)) % pp)), str((pp - 2)), str(pp), "1"))
+    zi = x509c.mod_pow((al_int(acr_tls_crypto__p256point_z(p)) % pp), (pp - 2), pp)
     zi2 = ((zi * zi) % pp)
     return str(((al_int(acr_tls_crypto__p256point_x(p)) * zi2) % pp))
 
@@ -507,8 +456,8 @@ def acr_tls_crypto__p256_decode_public(wire: str) -> AcrTlsCrypto__P256Point | N
         return None
     else:
         pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
-        x = al_int(acr_tls_crypto__be_to_decimal_loop(al_sub(wire, 1, 33), 0, "0"))
-        y = al_int(acr_tls_crypto__be_to_decimal_loop(al_sub(wire, 33, 65), 0, "0"))
+        x = x509c.bytes_to_uint(al_sub(wire, 1, 33))
+        y = x509c.bytes_to_uint(al_sub(wire, 33, 65))
         if ((x >= pp) or
             (y >= pp) or
             (not al_num_eq(((y * y) % pp), (((((x * x) * x) - (3 * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291) % pp)))):
@@ -534,7 +483,7 @@ def acr_tls_crypto__der_positive_integer(s: str, off: int, end: int) -> tuple[st
                 al_num_eq((al_at(s, al_wrap((start + 1))) & 128), 0))):
             return None
         else:
-            return cons(str(al_int(acr_tls_crypto__be_to_decimal_loop(al_sub(s, start, next), 0, "0"))), next)
+            return cons(str(x509c.bytes_to_uint(al_sub(s, start, next))), next)
 
 # Parse a strict ECDSA-Sig-Value SEQUENCE containing exactly canonical r and s.
 # local
@@ -568,8 +517,8 @@ def acr_tls_crypto__ecdsa_p256_verify_impl(public_key: str, msg: str, signature:
         if ((r_2 <= 0) or (r_2 >= pn) or (s <= 0) or (s >= pn)):
             return None
         else:
-            w = al_int(acr_tls_crypto__mod_pow_loop(str((s % pn)), str((pn - 2)), str(pn), "1"))
-            z = al_int(acr_tls_crypto__be_to_decimal_loop(sha256(msg), 0, "0"))
+            w = x509c.mod_pow((s % pn), (pn - 2), pn)
+            z = x509c.bytes_to_uint(sha256(msg))
             u1 = ((z * w) % pn)
             u2 = ((r_2 * w) % pn)
             g = acr_tls_crypto__make_p256point(
@@ -643,7 +592,7 @@ def acr_tls_crypto__pss_db_prefix_ok(db: str, i: int, one: int) -> bool:
     else:
         return acr_tls_crypto__pss_db_prefix_ok(db, al_wrap((i + 1)), one)
 
-# Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
+# Recover a fixed-width RSA encoded message using binary BigInt arithmetic after checking lengths up front.
 # local
 def acr_tls_crypto__rsa_recover(modulus: str, exponent: int, signature: str) -> str | None:
     k = al_len(modulus)
@@ -656,12 +605,18 @@ def acr_tls_crypto__rsa_recover(modulus: str, exponent: int, signature: str) -> 
         al_num_eq((al_at(modulus, al_wrap((k - 1))) & 1), 0)):
         return None
     else:
-        n = al_int(acr_tls_crypto__be_to_decimal_loop(modulus, 0, "0"))
-        s = al_int(acr_tls_crypto__be_to_decimal_loop(signature, 0, "0"))
+        n = x509c.bytes_to_uint(modulus)
+        s = x509c.bytes_to_uint(signature)
         if ((s >= n) or al_num_eq(n, 0)):
             return None
         else:
-            return acr_tls_crypto__int_string_to_be_loop(acr_tls_crypto__mod_pow_loop(str(s), str(exponent), str(n), "1"), k, None)
+            __xar_m = x509c.uint_to_bytes_be(x509c.mod_pow(s, exponent, n), k)
+            if False:
+                return b
+            elif False:
+                return None
+            else:
+                return None
 
 # Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
 def acr_tls_crypto__rsa_pss_sha256_verify_impl(modulus: str, exponent: int, msg: str, signature: str) -> bool:
@@ -670,7 +625,7 @@ def acr_tls_crypto__rsa_pss_sha256_verify_impl(modulus: str, exponent: int, msg:
         return None
     else:
         em_len = al_len(em)
-        em_bits = al_wrap((acr_tls_crypto__int_bit_length(acr_tls_crypto__be_to_decimal_loop(modulus, 0, "0"), 0) - 1))
+        em_bits = al_wrap((al_wrap((em_len * 8)) - 1))
         unused = al_wrap((al_wrap((em_len * 8)) - em_bits))
         db_len = al_wrap((em_len - 33))
         if ((db_len <= 32) or

@@ -400,7 +400,7 @@
     (close-req (? QPend)) (close-code i64) (close-reason str) (close-dgram str) (close-resends i64)
     (close-due bool) (linger i64) (discard i64) (announced bool)
     (born i64) (rx-bytes i64) (tx-bytes i64) (validated bool) (path-resps i64)
-    (path qcc/QPath) (cids qcc/QCids) (rd (? (pid QMsg))) (ku qtx/QKeyUp) (ku-prev-exp i64) (gso qtx/QGso) (app-goaway i64))
+    (path qcc/QPath) (cids qcc/QCids) (rd (? (pid QMsg))) (ku qtx/QKeyUp) (ku-prev-exp i64) (ku-next-rx QKeys) (gso qtx/QGso) (app-goaway i64))
 
   ;; Fresh packet number space with the given keys.
   (def- new-space ((tx QKeys) (rx QKeys)) -> QSpace
@@ -424,7 +424,7 @@
                   (map) nil nil flow (qcc/cubic-new-cong)
                   (make-qcnt 0 0 0 0 0 0) hs nil nil nil endpoint nil now -1 "" -1 -1 nil 0 "" "" 0 nil 0 0
                   nil now 0 0 client 0 (qcc/empty-path (seed-bytes seed "path-secret")) (qcc/cids-init scid) rd
-                  (qtx/ku-empty) -1 (qtx/make-qgso t nil 0 0) -1)))
+                  (qtx/ku-empty) -1 (no-keys) (qtx/make-qgso t nil 0 0) -1)))
 
   ;; Space i of the connection (0 Initial, 1 Handshake, 2 application).
   (def- cspace ((c QConn) (i i64)) -> QSpace
@@ -543,10 +543,13 @@
                      c2))
                (c4 (if (fx> (len (qtx/hsstepres-c1 r)) 0) (queue-crypto c3 1 (qtx/hsstepres-c1 r)) c3))
                (c5 (if (fx> (len (qtx/hsstepres-ap-tx r)) 0)
-                     (qconn-with-ku
-                       (install-keys c4 2 (quic-derive-keys-for cipher (qtx/hsstepres-ap-tx r))
-                         (quic-derive-keys-for cipher (qtx/hsstepres-ap-rx r)))
-                       (qtx/ku-init cipher (qtx/hsstepres-ap-tx r) (qtx/hsstepres-ap-rx r)))
+                     (let ((nxt (qtx/ku-precompute-next-rx cipher (qtx/hsstepres-ap-rx r))))
+                       (qconn-with-ku-next-rx
+                         (qconn-with-ku
+                           (install-keys c4 2 (quic-derive-keys-for cipher (qtx/hsstepres-ap-tx r))
+                             (quic-derive-keys-for cipher (qtx/hsstepres-ap-rx r)))
+                           (qtx/ku-init cipher (qtx/hsstepres-ap-tx r) (qtx/hsstepres-ap-rx r)))
+                         (make-qkeys (car (cdr nxt)) (cdr (cdr nxt)) (car nxt))))
                      c4))
                (c6 (if (and (qtx/hsstepres-est r) (not (qconn-client c5))) (srv-finish-est c5) c5))
                (c7 (if (qtx/hsstepres-est r) (qconn-with-state c6 1) c6)))
@@ -892,7 +895,10 @@
       (if (fx= (qtx/qkeyup-first-rx-pn ku2) (qtx/qkeyup-first-rx-pn (qconn-ku c))) c (qconn-with-ku c ku2))
       (let* ((nrx (make-qkeys (qtx/kuopenres-rx-key res) (qtx/kuopenres-rx-iv res) (qkeys-hp rx)))
              (exp (fx+ now (fx* 3 (qtx/pto-deadline-val 0 t (qconn-cc c) 2))))
-             (c1 (qconn-with-ku-prev-exp (qconn-with-ku (cset c 2 (qspace-with-rx sp nrx)) ku2) exp)))
+             (nxt (qtx/ku-precompute-next-rx (qhs-cipher (qconn-hs c)) (qtx/qkeyup-rx-sec ku2)))
+             (c1 (qconn-with-ku-next-rx
+                   (qconn-with-ku-prev-exp (qconn-with-ku (cset c 2 (qspace-with-rx sp nrx)) ku2) exp)
+                   (make-qkeys (car (cdr nxt)) (cdr (cdr nxt)) (car nxt)))))
         (if (qtx/kuopenres-rotate-tx res) (rotate-tx-keys c1) c1))))
 
   ;; Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
@@ -906,8 +912,10 @@
     (let* ((c (expire-prev-ku c0 now))
            (sp (qconn-sp2 c))
            (rx (qspace-rx sp))
-           (res (qtx/ku-unprotect-1rtt (qconn-ku c) (qhs-cipher (qconn-hs c)) pkt (qhdr-pnoff h) (qhdr-end h)
-                  (qkeys-key rx) (qkeys-iv rx) (qkeys-hp rx) (qspace-largest-rx sp)))
+           (nrx-c (qconn-ku-next-rx c))
+           (res (qtx/ku-unprotect-1rtt-cached (qconn-ku c) (qhs-cipher (qconn-hs c)) pkt (qhdr-pnoff h) (qhdr-end h)
+                  (qkeys-key rx) (qkeys-iv rx) (qkeys-hp rx) (qspace-largest-rx sp)
+                  (qkeys-hp nrx-c) (qkeys-key nrx-c) (qkeys-iv nrx-c)))
            (st (qtx/kuopenres-status res))
            (ku2 (qtx/kuopenres-ku res)))
       (cond
@@ -978,8 +986,10 @@
           (let* ((c-ex (expire-prev-ku c now))
                  (sp2 (qconn-sp2 c-ex))
                  (rx (qspace-rx sp2))
-                 (res (qtx/ku-unprotect-1rtt (qconn-ku c-ex) (qhs-cipher (qconn-hs c-ex)) d (qhdr-pnoff h) (qhdr-end h)
-                        (qkeys-key rx) (qkeys-iv rx) (qkeys-hp rx) (qspace-largest-rx sp2)))
+                 (nrx-c (qconn-ku-next-rx c-ex))
+                 (res (qtx/ku-unprotect-1rtt-cached (qconn-ku c-ex) (qhs-cipher (qconn-hs c-ex)) d (qhdr-pnoff h) (qhdr-end h)
+                        (qkeys-key rx) (qkeys-iv rx) (qkeys-hp rx) (qspace-largest-rx sp2)
+                        (qkeys-hp nrx-c) (qkeys-key nrx-c) (qkeys-iv nrx-c)))
                  (st (qtx/kuopenres-status res))
                  (ku2 (qtx/kuopenres-ku res)))
             (cond

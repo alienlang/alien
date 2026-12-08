@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 57 fns, 8 structs | 9 effectful]
+// [Alien pure view (js) | 60 fns, 8 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -42,7 +42,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_quic_tx
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // import acr_net as net
 
@@ -326,12 +326,25 @@ function acr_quic_tx__kuFail(ku) {
   );
 }
 
+/** Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work. */
+/** @param {bigint} cipher @param {string} rxSec @returns {[string, [string, string]]} */
+function acr_quic_tx__kuPrecomputeNextRx(cipher, rxSec) {
+  if ((!al_truthy(qc.quicSecretLenOk(rxSec)))) {
+    return cons("", cons("", ""));
+  } else {
+    const ns = qc.quicNextAppSecret(rxSec);
+    const kv = acr_quic_tx__kuDeriveKeyIv(cipher, ns);
+    return cons(ns, kv);
+  }
+}
+
 /**
  * Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
  * previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
+ * Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
  */
-/** @param {AcrQuicTx__QKeyUp} ku @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {string} curKey @param {string} curIv @param {string} hp @param {bigint} largest @returns {AcrQuicTx__KuOpenRes} */
-function acr_quic_tx__kuUnprotect1rtt(ku, cipher, pkt, pnoff, end, curKey, curIv, hp, largest) {
+/** @param {AcrQuicTx__QKeyUp} ku @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {string} curKey @param {string} curIv @param {string} hp @param {bigint} largest @param {string} nSec @param {string} nKey @param {string} nIv @returns {AcrQuicTx__KuOpenRes} */
+function acr_quic_tx__kuUnprotect1rttCached(ku, cipher, pkt, pnoff, end, curKey, curIv, hp, largest, nSec, nKey, nIv) {
   const u = qc.unmaskShortCipher(cipher, pkt, pnoff, end, hp, largest);
   if ((u === null)) {
     return acr_quic_tx__kuFail(ku);
@@ -369,9 +382,11 @@ function acr_quic_tx__kuUnprotect1rtt(ku, cipher, pkt, pnoff, end, curKey, curIv
     } else if ((!al_truthy(qc.quicSecretLenOk(acr_quic_tx__qkeyupRxSec(ku))))) {
       return acr_quic_tx__kuFail(ku);
     } else {
-      const ns = qc.quicNextAppSecret(acr_quic_tx__qkeyupRxSec(ku));
-      const kv = acr_quic_tx__kuDeriveKeyIv(cipher, ns);
-      const pt = qc.openShortUnmasked(cipher, pkt, u, end, head(kv), tail(kv));
+      const useCache = (al_bool((al_len(nSec) > 0n)) && (al_bool((al_len(nKey) > 0n)) && al_bool((al_len(nIv) > 0n))));
+      const ns = (al_truthy(useCache) ? nSec : qc.quicNextAppSecret(acr_quic_tx__qkeyupRxSec(ku)));
+      const nk = (al_truthy(useCache) ? nKey : head(acr_quic_tx__kuDeriveKeyIv(cipher, ns)));
+      const niv = (al_truthy(useCache) ? nIv : tail(acr_quic_tx__kuDeriveKeyIv(cipher, ns)));
+      const pt = qc.openShortUnmasked(cipher, pkt, u, end, nk, niv);
       if ((pt === null)) {
         return acr_quic_tx__kuFail(ku);
       } else {
@@ -391,10 +406,16 @@ function acr_quic_tx__kuUnprotect1rtt(ku, cipher, pkt, pnoff, end, curKey, curIv
           acr_quic_tx__qkeyupIntegLimit(ku),
           acr_quic_tx__qkeyupConfLimit(ku)
         );
-        return acr_quic_tx__makeKuopenres(2n, pn, pt, b0, ku2, head(kv), tail(kv), rotTx);
+        return acr_quic_tx__makeKuopenres(2n, pn, pt, b0, ku2, nk, niv, rotTx);
       }
     }
   }
+}
+
+/** Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand). */
+/** @param {AcrQuicTx__QKeyUp} ku @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {string} curKey @param {string} curIv @param {string} hp @param {bigint} largest @returns {AcrQuicTx__KuOpenRes} */
+function acr_quic_tx__kuUnprotect1rtt(ku, cipher, pkt, pnoff, end, curKey, curIv, hp, largest) {
+  return acr_quic_tx__kuUnprotect1rttCached(ku, cipher, pkt, pnoff, end, curKey, curIv, hp, largest, "", "", "");
 }
 
 /** Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames. */
@@ -430,6 +451,16 @@ function acr_quic_tx__hsOk(hs, fl) {
   return acr_quic_tx__makeHsstepres(-1n, "", hs, fl, "", "", "", "", "", "", null, 0n);
 }
 
+/**
+ * Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+ * reconstruct initial 1-RTT secrets after key updates.
+ */
+// local
+/** @param {w.Qhs} hs @param {bigint} step @returns {w.Qhs} */
+function acr_quic_tx__qhsScrub(hs, step) {
+  return w.makeQhs("", "", "", "", "", "", "", w.qhsPeerKey(hs), step, w.qhsCipher(hs), w.qhsCipherPref(hs));
+}
+
 /** Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets. */
 // local
 /** @param {w.Qhs} hs @param {w.Qflow} fl @param {string} body @param {string} raw @returns {AcrQuicTx__HsStepRes} */
@@ -445,15 +476,18 @@ function acr_quic_tx__hsCliSh(hs, fl, body, raw) {
     } else {
       const tr = (w.qhsTranscript(hs) + raw);
       const sec = w.hsSecrets(shared, tc.tlsTh(cipher, tr));
-      const hs2 = w.qhsWithCipher(
-        w.qhsWithStep(
-          w.qhsWithSHs(
-            w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr), nth(0n, sec)), nth(1n, sec)),
-            nth(2n, sec)
+      const hs2 = w.qhsWithPriv(
+        w.qhsWithCipher(
+          w.qhsWithStep(
+            w.qhsWithSHs(
+              w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr), nth(0n, sec)), nth(1n, sec)),
+              nth(2n, sec)
+            ),
+            1n
           ),
-          1n
+          cipher
         ),
-        cipher
+        ""
       );
       return acr_quic_tx__makeHsstepres(-1n, "", hs2, fl, "", "", nth(1n, sec), nth(2n, sec), "", "", null, 0n);
     }
@@ -524,7 +558,7 @@ function acr_quic_tx__hsCliFin(hs, fl, body, raw) {
     const th = tc.tlsTh(w.qhsCipher(hs), tr);
     const aps = w.apSecrets(w.qhsHsSecret(hs), th);
     const cfin = w.hsWrap(20n, w.finishedMac(w.qhsCHs(hs), th));
-    const hs2 = w.qhsWithStep(w.qhsWithTranscript(hs, tr), 5n);
+    const hs2 = acr_quic_tx__qhsScrub(hs, 5n);
     return acr_quic_tx__makeHsstepres(-1n, "", hs2, fl, "", cfin, "", "", head(aps), tail(aps), true, 1n);
   }
 }
@@ -567,15 +601,18 @@ function acr_quic_tx__hsSrvCh(hs, fl, alpn, seed, pub, dcid, odcid, localTp, bod
         const sfin = w.hsWrap(20n, w.finishedMac(nth(2n, sec), tc.tlsTh(cipher, tr3)));
         const tr4 = (tr3 + sfin);
         const aps = w.apSecrets(nth(0n, sec), tc.tlsTh(cipher, tr4));
-        const hs2 = w.qhsWithCipher(
-          w.qhsWithStep(
-            w.qhsWithSHs(
-              w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr4), nth(0n, sec)), nth(1n, sec)),
-              nth(2n, sec)
+        const hs2 = w.qhsWithPriv(
+          w.qhsWithCipher(
+            w.qhsWithStep(
+              w.qhsWithSHs(
+                w.qhsWithCHs(w.qhsWithHsSecret(w.qhsWithTranscript(hs, tr4), nth(0n, sec)), nth(1n, sec)),
+                nth(2n, sec)
+              ),
+              11n
             ),
-            11n
+            cipher
           ),
-          cipher
+          ""
         );
         return acr_quic_tx__makeHsstepres(
           -1n,
@@ -596,7 +633,7 @@ function acr_quic_tx__hsSrvCh(hs, fl, alpn, seed, pub, dcid, odcid, localTp, bod
   }
 }
 
-/** Server: client Finished -> verify MAC and mark handshake established. */
+/** Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established. */
 // local
 /** @param {w.Qhs} hs @param {w.Qflow} fl @param {string} body @returns {AcrQuicTx__HsStepRes} */
 function acr_quic_tx__hsSrvFin(hs, fl, body) {
@@ -604,7 +641,20 @@ function acr_quic_tx__hsSrvFin(hs, fl, body) {
   if ((!(al_truthy(w.ctEq(body, expect))))) {
     return acr_quic_tx__hsErr(307n, "client Finished mismatch", hs, fl);
   } else {
-    return acr_quic_tx__makeHsstepres(-1n, "", w.qhsWithStep(hs, 12n), fl, "", "", "", "", "", "", true, 2n);
+    return acr_quic_tx__makeHsstepres(
+      -1n,
+      "",
+      acr_quic_tx__qhsScrub(hs, 12n),
+      fl,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      true,
+      2n
+    );
   }
 }
 
