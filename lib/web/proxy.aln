@@ -1252,16 +1252,44 @@
                           (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                      (upstream-read-head fd chunks1 ntail tot1 max-bytes dl-ns)))))))))))
 
+  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, then SP or the end),
+  ;; or -1 when the line is malformed.
+  (def- resp-status-code ((raw str) (eol i64)) -> i64
+    (if (or (fx< eol 12)
+            (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 ")))
+            (and (fx> eol 12) (not (fx= (byte raw 12) 32))))
+      -1
+      (let ((st (wt/parse-nonneg-i64-strict (sub raw 9 12))))
+        (if (null st) -1 st))))
+
   ;; Parse HTTP/1.x status line from raw[0..eol), returning final status 200..599 or 502 error.
   (def- parse-resp-status-line ((raw str) (eol i64)) -> (res/Result i64 i64)
-    (if (or (fx< eol 12)
-            (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 "))))
-      (res/Err 502)
-      (let ((st (wt/parse-nonneg-i64-strict (sub raw 9 12))))
-        (if (or (null st) (not (wt/resp-status-final-p st))
-                (and (fx> eol 12) (not (fx= (byte raw 12) 32))))
-          (res/Err 502)
-          (res/Ok st)))))
+    (let ((st (resp-status-code raw eol)))
+      (if (wt/resp-status-final-p st) (res/Ok st) (res/Err 502))))
+
+  ;; Read upstream response heads from pre and fd until a final one, skipping interim 1xx responses (RFC 9110 15.2:
+  ;; 100 Continue, 103 Early Hints) but not 101, inside one header byte budget shared by every head; returns the
+  ;; final head buffer and the index of its blank line.
+  (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+    (let* ((n (len pre))
+           (hit (string-find pre "\r\n\r\n" 0))
+           (hr (cond
+                 ((fx< hit 0)
+                  (upstream-read-head fd (if (fx= n 0) nil (list pre)) (if (fx> n 3) (sub pre (fx- n 3) n) pre) n
+                    budget dl-ns))
+                 ((fx> hit budget) (res/Err 502))
+                 (t (res/Ok (cons pre hit))))))
+      (match hr
+        ((res/Err st) (res/Err st))
+        ((res/Ok hp)
+         (let ((raw (car hp))
+               (hend (cdr hp)))
+           ;; Only a status code starting with 1 can be interim, so final heads skip the status parse.
+           (if (and (fx>= hend 12) (fx= (byte raw 9) 49)
+                    (let ((st (resp-status-code raw (string-find raw "\r\n" 0))))
+                      (and (fx>= st 100) (fx<= st 199) (not (fx= st 101)))))
+             (upstream-read-final-head fd (sub raw (fx+ hend 4) (len raw)) (fx- budget (fx+ hend 4)) dl-ns)
+             hr))))))
 
   ;; Parse upstream response headers strictly: detects content-length and chunked transfer-encoding, rejects smuggling.
   (def- parse-resp-hdrs ((raw str) (pos i64) (hend i64) (cnt i64) (acc (list (pair str str)))
@@ -1341,19 +1369,7 @@
               ((fx= (len c) 0) (BrOk (if (null chunks) "" (bytes-concat (reverse chunks)))))
               (t (upstream-read-eof fd (cons c chunks) (fx+ tot (len c)) max-body dl-ns))))))))
 
-  ;; Parse hexadecimal chunk size up to optional ';' extension in s[i..end).
-  (def- parse-hex-size ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (? i64)
-    (if (fx>= i end)
-      (if (fx> digits 0) acc nil)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 59) (fx= b 32) (fx= b 9)) (if (fx> digits 0) acc nil))
-          ((fx> acc 268435455) nil)
-          (t
-           (let ((v (hex-val b)))
-             (if (fx< v 0) nil (parse-hex-size s (fx+ i 1) end (fxor (fxshl acc 4) v) (fx+ digits 1)))))))))
-
-  ;; Ensure buf contains at least want bytes (or needle) by reading bounded chunks from fd under dl-ns.
+  ;; Append one bounded 4 KiB read from fd to buf under dl-ns (504 past the deadline, 502 on EOF or error).
   (def- read-more-buf ((fd i64) (buf str) (dl-ns i64)) -> (res/Result str i64) !io
     (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
       (if (fx<= rem-ms 0)
@@ -1364,52 +1380,128 @@
             ((fx= (len c) 0) (res/Err 502))
             (t (res/Ok (if (fx= (len buf) 0) c (cat buf c)))))))))
 
-  ;; Read linearly into chunks until at least need bytes are buffered without discarding trailing bytes.
-  (def- upstream-read-at-least ((fd i64) (chunks (list str)) (tot i64) (need i64) (dl-ns i64)) -> (res/Result str i64) !io
-    (if (fx>= tot need)
-      (res/Ok (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))))
-      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
-          (res/Err 504)
-          (let* ((want (fx- need tot))
-                 (cap
-                   (cond
-                     ((fx> want 8192) 8192)
-                     ((fx< want 1024) 1024)
-                     (t want)))
-                 (c (net/acr-tcp-read-opt fd cap (fx+ rem-ms 1))))
-            (cond
-              ((null c) (res/Err (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
-              ((fx= (len c) 0) (res/Err 502))
-              (t (upstream-read-at-least fd (cons c chunks) (fx+ tot (len c)) need dl-ns))))))))
+  ;; True iff s[i..end) holds no control byte other than HTAB (DEL included), as chunk extensions require.
+  (def- no-ctl-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) nil)
+      (t (no-ctl-p s (fx+ i 1) end))))
 
-  ;; Decode an HTTP/1.1 chunked response body in O(N) time, separating max-body BrLimit from malformed BrFail.
-  (def- upstream-read-chunked ((fd i64) (buf str) (acc (list str)) (tot i64) (max-body i64) (dl-ns i64))
+  ;; RFC 9112 7.1 text after the chunk-size digits: end of line, or BWS then ';' and CTL-free extension bytes.
+  ;; Junk after the size ("1 2") and trailing whitespace without an extension are rejected.
+  (def- chunk-ext-ok-p ((s str) (i i64) (end i64) (saw-ws bool)) -> bool
+    (if (fx>= i end)
+      (not saw-ws)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) end t))
+          ((fx= b 59) (no-ctl-p s (fx+ i 1) end))
+          (t nil)))))
+
+  ;; One pass over the chunk-size line s[i..eol): the size (at most 2^32-1) shifted left 11 bits plus the count of
+  ;; extension bytes after the digits (at most 1023, the line being capped at 1024 bytes), or -1 when the line breaks
+  ;; RFC 9112 7.1.
+  (def- chunk-line-scan ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> i64
+    (if (fx>= i eol)
+      (if (fx> nd 0) (fxshl acc 11) -1)
+      (let ((v (hex-val (byte s i))))
+        (cond
+          ((fx>= v 0)
+           (if (fx> acc 268435455) -1 (chunk-line-scan s (fx+ i 1) eol (fxor (fxshl acc 4) v) (fx+ nd 1))))
+          ((and (fx> nd 0) (chunk-ext-ok-p s i eol nil)) (fxor (fxshl acc 11) (fx- eol i)))
+          (t -1)))))
+
+  ;; Bytes one chunk-size line may hold before its CRLF (size digits plus extensions).
+  (def- UP-CHUNK-LINE-MAX () -> i64 1024)
+
+  ;; Initial chunk budget word: chunk extension bytes allowed per body in the low 20 bits (64 KiB) and chunks above
+  ;; them, 65536 or one per 16 bytes of the body limit when that is larger, so tiny chunks cannot buy unbounded
+  ;; per-chunk work while legitimately streamed bodies still fit.
+  (def- up-chunk-budget ((max-body i64)) -> i64
+    (let ((per16 (fx/ max-body 16)))
+      (fxor (fxshl (if (fx> per16 65536) per16 65536) 20) 65536)))
+
+  ;; Materialize the decoded body by consuming the builder; kept separate so the conversion retags the builder's
+  ;; storage in place instead of copying it.
+  (def- sb-finish ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Decode an HTTP/1.1 chunked upstream body from buf[pos..) and fd into sb in O(wire) time: chunk data is appended
+  ;; in place with no per-chunk copy of the buffered rest; rem is the body bytes still allowed and bud the chunk
+  ;; budget word. BrLimit reports body or budget overruns; BrFail reports malformed framing, timeouts and EOF.
+  (def- upstream-read-chunked ((fd i64) (buf str) (pos i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
     -> BodyReadRes !io
-    (let ((eol (string-find buf "\r\n" 0)))
-      (if (fx< eol 0)
-        (if (fx> (len buf) 1024)
-          (BrFail 502)
-          (match (read-more-buf fd buf dl-ns)
-            ((res/Err st) (BrFail st))
-            ((res/Ok nb) (upstream-read-chunked fd nb acc tot max-body dl-ns))))
-        (let ((csz (parse-hex-size buf 0 eol 0 0)))
+    (let ((eol (string-find buf "\r\n" pos)))
+      (cond
+        ((fx< eol 0)
+         (if (fx> (fx- (len buf) pos) (fx+ (UP-CHUNK-LINE-MAX) 1))
+           (BrFail 502)
+           (match (read-more-buf fd (if (fx= pos 0) buf (sub buf pos (len buf))) dl-ns)
+             ((res/Err st) (BrFail st))
+             ((res/Ok nb) (upstream-read-chunked fd nb 0 sb rem bud dl-ns)))))
+        ((fx> (fx- eol pos) (UP-CHUNK-LINE-MAX)) (BrFail 502))
+        (t
+         (let* ((pk (chunk-line-scan buf pos eol 0 0))
+                (csz (fxshr pk 11))
+                (ext (fxand pk 2047))
+                (dend (fx+ (fx+ eol 2) csz)))
+           (cond
+             ((fx< pk 0) (BrFail 502))
+             ((fx> ext (fxand bud 1048575)) (BrLimit))
+             ((fx= csz 0) (BrOk (sb-finish sb)))
+             ((or (fx> csz rem) (fx< bud 1048576)) (BrLimit))
+             ((fx<= (fx+ dend 2) (len buf))
+              (if (and (fx= (byte buf dend) 13) (fx= (byte buf (fx+ dend 1)) 10))
+                (upstream-read-chunked fd buf (fx+ dend 2) (strbuf-push-slice! sb buf (fx+ eol 2) dend) (fx- rem csz)
+                  (fx- bud (fx+ 1048576 ext)) dl-ns)
+                (BrFail 502)))
+             (t (upstream-chunk-data fd buf (fx+ eol 2) csz sb (fx- rem csz) (fx- bud (fx+ 1048576 ext)) dl-ns))))))))
+
+  ;; Slow path for a chunk whose data or CRLF is not fully buffered: append the buffered part of the csz data bytes
+  ;; at buf[dstart..) to sb, stream the rest from fd, then require the CRLF that ends the chunk.
+  (def- upstream-chunk-data ((fd i64) (buf str) (dstart i64) (csz i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((n (len buf))
+          (dend (fx+ dstart csz)))
+      (if (fx<= dend n)
+        (upstream-chunk-crlf fd buf dend (strbuf-push-slice! sb buf dstart dend) rem bud dl-ns)
+        (upstream-chunk-stream fd (fx- dend n) (strbuf-push-slice! sb buf dstart n) rem bud dl-ns))))
+
+  ;; Stream the need data bytes still missing from the current chunk out of fd into sb with bounded 8 KiB reads
+  ;; (never buffering the whole chunk); bytes read past the data are kept for the CRLF check.
+  (def- upstream-chunk-stream ((fd i64) (need i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64)) -> BodyReadRes !io
+    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem-ms 0)
+        (BrFail 504)
+        (let ((c (net/acr-tcp-read-opt fd 8192 (fx+ rem-ms 1))))
           (cond
-            ((null csz) (BrFail 502))
-            ((fx> (fx+ tot csz) max-body) (BrLimit))
-            ((fx= csz 0) (BrOk (if (null acc) "" (bytes-concat (reverse acc)))))
-            (t
-             (let ((need (fx+ (fx+ eol 2) (fx+ csz 2))))
-               (if (fx< (len buf) need)
-                 (match (upstream-read-at-least fd (list buf) (len buf) need dl-ns)
-                   ((res/Err st) (BrFail st))
-                   ((res/Ok nb) (upstream-read-chunked fd nb acc tot max-body dl-ns)))
-                 (let ((dstart (fx+ eol 2))
-                       (dend (fx+ (fx+ eol 2) csz)))
-                   (if (not (and (fx= (byte buf dend) 13) (fx= (byte buf (fx+ dend 1)) 10)))
-                     (BrFail 502)
-                     (upstream-read-chunked fd (sub buf need (len buf))
-                       (cons (sub buf dstart dend) acc) (fx+ tot csz) max-body dl-ns)))))))))))
+            ((null c) (BrFail (if (fx>= (net/acr-monotonic-ns) (fx- dl-ns 2000000)) 504 502)))
+            ((fx= (len c) 0) (BrFail 502))
+            ((fx< (len c) need) (upstream-chunk-stream fd (fx- need (len c)) (strbuf-push-str! sb c) rem bud dl-ns))
+            (t (upstream-chunk-crlf fd c need (strbuf-push-slice! sb c 0 need) rem bud dl-ns)))))))
+
+  ;; Require the CRLF that ends chunk data at buf[p..), reading more when it is not buffered yet, then parse the
+  ;; next chunk-size line in place.
+  (def- upstream-chunk-crlf ((fd i64) (buf str) (p i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
+    -> BodyReadRes !io
+    (let ((have (fx- (len buf) p)))
+      (cond
+        ((fx>= have 2)
+         (if (and (fx= (byte buf p) 13) (fx= (byte buf (fx+ p 1)) 10))
+           (upstream-read-chunked fd buf (fx+ p 2) sb rem bud dl-ns)
+           (BrFail 502)))
+        ((and (fx= have 1) (not (fx= (byte buf p) 13))) (BrFail 502))
+        (t
+         (match (read-more-buf fd (if (fx= have 0) "" (sub buf p (len buf))) dl-ns)
+           ((res/Err st) (BrFail st))
+           ((res/Ok nb) (upstream-chunk-crlf fd nb 0 sb rem bud dl-ns)))))))
+
+  ;; Decode a chunked upstream body whose first bytes are rest, with the body limit clamped to the 2^28-byte
+  ;; string builder cap.
+  (def- upstream-read-chunked-body ((fd i64) (rest str) (max-body i64) (dl-ns i64)) -> BodyReadRes !io
+    (let* ((mb (if (fx> max-body 268435456) 268435456 max-body))
+           (cap (if (fx< (len rest) 64) 64 (len rest))))
+      (upstream-read-chunked fd rest 0 (strbuf-new (if (fx< mb cap) mb cap)) mb (up-chunk-budget mb) dl-ns)))
 
   ;; True iff hs already contains a Content-Type header (case-insensitive).
   (def- has-content-type-p ((hs (list (pair str str)))) -> bool
@@ -1420,7 +1512,7 @@
 
   ;; Read, validate, and sanitize an HTTP/1.1 response from connected upstream socket fd.
   (def- read-upstream-resp ((fd i64) (is-head bool) (max-body i64) (dl-ns i64)) -> FwdResult !io
-    (match (upstream-read-head fd nil "" 0 (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+    (match (upstream-read-final-head fd "" (wt/WEB-MAX-HEADER-BYTES) dl-ns)
       ((res/Err st) (FwdUpstreamErr st))
       ((res/Ok hp)
        (let* ((raw (car hp))
@@ -1442,7 +1534,7 @@
                         (rest (if (fx< bstart (len raw)) (sub raw bstart (len raw)) ""))
                         (br (cond
                               ((or is-head (wt/resp-status-bodyless-p status)) (BrOk ""))
-                              (chunked (upstream-read-chunked fd rest nil 0 max-body dl-ns))
+                              (chunked (upstream-read-chunked-body fd rest max-body dl-ns))
                               (has-cl (if (fx> cl max-body)
                                         (BrLimit)
                                         (upstream-read-exact fd (list rest) (len rest) cl dl-ns)))

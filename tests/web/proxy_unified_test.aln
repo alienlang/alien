@@ -762,7 +762,8 @@
     (chk "uni-clear-stop" stopped)
     3))
 
-;; Live edge tests for proxy-forward-http1: 504 timeout, chunked decoding + hop strip, and oversize body 502.
+;; Live edge tests for proxy-forward-http1: 504 timeout, chunked decoding + hop strip, oversize body 502, hostile
+;; chunked upstreams, and interim 1xx responses.
 (def- test-live-proxy-edges () -> i64 (!io !actors)
   (let* ((tcfg (proxy/trusted-proxy-private-cfg 4))
          (req (mk-req (wt/ProtoH1) "127.0.0.1" "edge.test" nil))
@@ -818,7 +819,10 @@
          ;; 4. TRACE request rejected fail-closed with 405 before touching upstream!
          (req-tr (wt/make-webreq (wt/ProtoH1) "TRACE" "/" "" "edge.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
          (r-tr (proxy/proxy-forward-http1 req-tr (proxy/upstream-target-new "127.0.0.1" 1 1) tcfg
-                 (proxy/default-circuit-cfg) "gw")))
+                 (proxy/default-circuit-cfg) "gw"))
+         ;; 5. Hostile chunked upstreams (chunk/extension budgets, size-line grammar) fail closed with 502, and
+         ;;    interim 1xx responses are skipped before the final response.
+         (n-caps (fx+ (test-live-proxy-chunk-caps) (test-live-proxy-interim-1xx))))
     (chk "proxy-edge-timeout-504" (match r-504 ((res/Err st) (fx= st 504)) (_ nil)))
     (chk "proxy-edge-chunked-ok"
       (match r-ch
@@ -831,7 +835,123 @@
         (_ nil)))
     (chk "proxy-edge-oversize-502" (match r-big ((res/Err st) (fx= st 502)) (_ nil)))
     (chk "proxy-edge-trace-405" (match r-tr ((res/Err st) (fx= st 405)) (_ nil)))
-    4))
+    (fx+ 4 n-caps)))
+
+;; Append frag k times to sb (builds large chunked upstream bodies without quadratic concatenation).
+(def- chunk-rep! ((sb !strbuf) (frag str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (chunk-rep! (strbuf-push-str! sb frag) frag (fx- k 1))))
+
+;; frag repeated k times as one string.
+(def- chunk-rep-str ((frag str) (k i64)) -> str
+  (strbuf-to-str (chunk-rep! (strbuf-new (fx+ 16 (fx* k (len frag)))) frag k)))
+
+;; Write wire to fd in step-byte pieces with a 1 ms pause between pieces, so the proxy sees split reads.
+(def- chunk-write-steps ((fd i64) (wire str) (off i64) (step i64)) -> bool (!io !actors)
+  (if (fx>= off (len wire))
+    t
+    (let ((e (if (fx> (fx+ off step) (len wire)) (len wire) (fx+ off step))))
+      (net/acr-tcp-write-opt fd (sub wire off e) 2000)
+      (if (fx< e (len wire)) (recv-match ((:after 1) nil)) nil)
+      (chunk-write-steps fd wire e step))))
+
+;; Accept up to n connections on lfd one after another, answering each with wire written in step-byte pieces.
+(def- raw-upstream-loop ((lfd i64) (wire str) (step i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    (progn (net/acr-tcp-close lfd) t)
+    (let ((cfd (net/acr-tcp-accept-opt lfd 2000)))
+      (if (null cfd)
+        (progn (net/acr-tcp-close lfd) nil)
+        (progn
+          (net/acr-tcp-read-opt cfd 4096 1000)
+          (chunk-write-steps cfd wire 0 step)
+          (net/acr-tcp-close cfd)
+          (raw-upstream-loop lfd wire step (fx- n 1)))))))
+
+;; Spawn a raw upstream that serves n connections with wire; returns its port.
+(def- raw-upstream ((wire str) (step i64) (n i64)) -> i64 (!io !actors)
+  (let ((lp (need "raw upstream listen" (net/acr-tcp-listen-opt 0))))
+    (spawn (lambda () (raw-upstream-loop (car lp) wire step n)) nil)
+    (cdr lp)))
+
+;; Forward one GET through proxy-forward-http1 to a one-shot raw upstream that answers with wire.
+(def- fwd-raw ((wire str) (step i64) (max-body i64)) -> (res/Result wt/WebResp i64) (!io !actors)
+  (proxy/proxy-forward-http1 (mk-req (wt/ProtoH1) "127.0.0.1" "edge.test" nil)
+    (proxy/upstream-target-new "127.0.0.1" (raw-upstream wire step 1) 1) (proxy/trusted-proxy-private-cfg 4)
+    (proxy/make-circuitcfg 2 5000 1000 5000 max-body) "gw"))
+
+;; Forward one GET to a one-shot upstream whose 200 response carries the chunked body written in step-byte pieces.
+(def- fwd-chunked ((body str) (step i64) (max-body i64)) -> (res/Result wt/WebResp i64) (!io !actors)
+  (fwd-raw (cat "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n" body)
+    step max-body))
+
+;; Body bytes of a successful forward, or "<err N>" for a failed one.
+(def- fwd-body ((r (res/Result wt/WebResp i64))) -> str
+  (match r
+    ((res/Ok resp) (match (wt/webresp-body resp) ((wt/RespBytes b) b) (_ "")))
+    ((res/Err st) (cat "<err " (str st) ">"))))
+
+;; Hostile chunked upstreams: the chunk budget (65536 chunks under a 1 MiB limit), the 64 KiB extension budget,
+;; the 1024-byte chunk-size line and the RFC 9112 size-line grammar all fail closed with 502, while split reads,
+;; BWS and extensions on valid bodies decode exactly. Before the fix every hostile case decoded with 200.
+(def- test-live-proxy-chunk-caps () -> i64 (!io !actors)
+  (let* ((mib 1048576)
+         (ok-chunks (fwd-body (fwd-chunked (cat (chunk-rep-str "1\r\nz\r\n" 65536) "0\r\n\r\n") 1000000 mib)))
+         (too-many (fwd-body (fwd-chunked (cat (chunk-rep-str "1\r\nz\r\n" 65537) "0\r\n\r\n") 1000000 mib)))
+         (ext-line (cat "1;" (chunk-rep-str "e" 1022) "\r\nz\r\n"))
+         (ext-ok (fwd-body (fwd-chunked (cat (chunk-rep-str ext-line 64) "0;" (chunk-rep-str "e" 63) "\r\n\r\n")
+                             1000000 mib)))
+         (ext-over (fwd-body (fwd-chunked (cat (chunk-rep-str ext-line 64) "0;" (chunk-rep-str "e" 64) "\r\n\r\n")
+                               1000000 mib)))
+         (long-line (fwd-body (fwd-chunked (cat "5;" (chunk-rep-str "e" 1023) "\r\nhello\r\n0\r\n\r\n") 100 4096)))
+         (junk (fwd-body (fwd-chunked "5 2\r\nhello\r\n0\r\n\r\n" 1000000 4096)))
+         (trail-ws (fwd-body (fwd-chunked "5 \r\nhello\r\n0\r\n\r\n" 1000000 4096)))
+         (ext-ctl (fwd-body (fwd-chunked (cat "5;a" (bytes-byte 127) "\r\nhello\r\n0\r\n\r\n") 1000000 4096)))
+         (split (fwd-body (fwd-chunked "5 ;a=\"b c\"\r\nhello\r\n6\t;x\r\n world\r\n0;end\r\n\r\n" 2 4096))))
+    (chk "chunk-budget-65536-ok" (fx= (len ok-chunks) 65536))
+    (chk "chunk-budget-65537-502" (equal too-many "<err 502>"))
+    (chk "chunk-ext-budget-65536-ok" (fx= (len ext-ok) 64))
+    (chk "chunk-ext-budget-65537-502" (equal ext-over "<err 502>"))
+    (chk "chunk-line-1025-502" (equal long-line "<err 502>"))
+    (chk "chunk-size-junk-502" (equal junk "<err 502>"))
+    (chk "chunk-size-trailing-ws-502" (equal trail-ws "<err 502>"))
+    (chk "chunk-ext-ctl-502" (equal ext-ctl "<err 502>"))
+    (chk "chunk-split-reads-bws-ext-ok" (equal split "hello world"))
+    9))
+
+;; Interim 1xx upstream responses (RFC 9110 15.2: 100 Continue, 103 Early Hints) are skipped before the final response
+;; instead of failing with 502 and counting against the circuit breaker; 101 and 1xx floods past the 64 KiB head
+;; budget still fail closed. Before the fix every interim response produced 502 and opened the circuit.
+(def- test-live-proxy-interim-1xx () -> i64 (!io !actors)
+  (let* ((hint "HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n")
+         (final "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
+         (early (fwd-body (fwd-raw (cat hint final) 1000000 4096)))
+         (cont-split (fwd-body (fwd-raw (cat "HTTP/1.1 100 Continue\r\n\r\n" hint "HTTP/1.1 200 OK\r\n"
+                                             "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+                                  5 4096)))
+         (switching (fwd-body (fwd-raw "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n"
+                                1000000 4096)))
+         (flood (fwd-body (fwd-raw (cat (chunk-rep-str "HTTP/1.1 103 Early Hints\r\n\r\n" 2500) final) 1000000 4096)))
+         (tcfg (proxy/trusted-proxy-private-cfg 4))
+         (ccfg (proxy/make-circuitcfg 2 5000 1000 5000 4096))
+         (pool (match (proxy/proxy-pool-start
+                        (list (proxy/upstream-target-new "127.0.0.1" (raw-upstream (cat hint final) 1000000 3) 1))
+                        (proxy/LbRoundRobin) ccfg)
+                 ((res/Ok pl) pl)
+                 ((res/Err e) (error e))))
+         (req (mk-req (wt/ProtoH1) "127.0.0.1" "edge.test" nil))
+         (st1 (wt/webresp-status (proxy/proxy-pool-forward pool req tcfg ccfg "gw")))
+         (st2 (wt/webresp-status (proxy/proxy-pool-forward pool req tcfg ccfg "gw")))
+         (st3 (wt/webresp-status (proxy/proxy-pool-forward pool req tcfg ccfg "gw")))
+         (tgt (pvec-ref (need "interim pool snapshot" (proxy/proxy-pool-snapshot pool)) 0)))
+    (proxy/proxy-pool-stop pool)
+    (chk "interim-103-skipped" (equal early "hello"))
+    (chk "interim-100-103-split-chunked" (equal cont-split "hello"))
+    (chk "interim-101-502" (equal switching "<err 502>"))
+    (chk "interim-flood-head-budget-502" (equal flood "<err 502>"))
+    (chk "interim-103-pool-200" (and (fx= st1 200) (fx= st2 200) (fx= st3 200)))
+    (chk "interim-103-circuit-closed"
+      (and (proxy/upstreamtarget-healthy tgt) (fx= (proxy/upstreamtarget-failures tgt) 0)))
+    6))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Regression Tests: Review Hardening (Circuit, Leases, Host, Shutdown)
