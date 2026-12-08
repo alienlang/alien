@@ -394,6 +394,13 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
         char hec[64] = {0}, heb[160] = {0};
         (void)rt_cuda_ensure_half_mod(st, hec, heb, sizeof(heb));
     }
+    /* CR14-W0: pre-tune recently-hit untuned cuBLASLt forward entries before capture begins so a single
+     * eager warmup + CGRAPH_BEGIN captures empirically tuned algorithms without touching live user buffers. */
+    if (!rt_cublaslt_tune_pending_for_cgraph(st)) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
+                              "CUDA synchronization failed while tuning cuBLASLt before graph capture");
+    }
     CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if (r != CUDA_SUCCESS) {
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
