@@ -130,9 +130,25 @@
       (total-block-ports (cdr sts)
         (match (ir/step-kind (car sts)) ((ir/SKBlock _) (fx+ acc (ir/step-ins (car sts)))) (_ acc)))))
 
+  ;; Total byte size of a bank's `state-regions` (each byte zeroed or written on bank reset).
+  (def- bank-reset-bytes ((k ir/Kernel) (ns (list str)) (acc i64)) -> i64
+    (if (null ns)
+      acc
+      (let ((nb
+              (if-some (r (ir/kernel-find-region k (car ns)))
+                (ir/region-bytes r)
+                0)))
+        (bank-reset-bytes k (cdr ns) (fx+ acc nb)))))
+
+  ;; Largest state-region reset byte count across `bs`, or 0 when `bs` is empty.
+  (def- max-bank-reset-bytes ((k ir/Kernel) (bs (list BankSpec)) (acc i64)) -> i64
+    (if (null bs) acc
+      (let ((rb (bank-reset-bytes k (bankspec-state-regions (car bs)) 0)))
+        (max-bank-reset-bytes k (cdr bs) (if (fx> rb acc) rb acc)))))
+
   ;; Program-derived scheduler template costs for audio_rt.work (section 6.3): accounts for prologue/epilogue
   ;; channel copies, delay cursor advances, block buffer fills, periodic checks, drain classification and copy,
-  ;; and full bank staging/validation/install + state reset per bank group.
+  ;; and full bank staging/validation/install plus byte-loop state reset per bank group.
   (def sched-template-costs ((p Program)) -> wk/Template
     (let* ((k (program-kernel p))
            (ci (ir/kernel-chans-in k))
@@ -143,10 +159,11 @@
            (nc (count-ctrls sts 0))
            (bp (total-block-ports sts 0))
            (mbs (max-bank-size (program-banks p) 0))
+           (mrb (max-bank-reset-bytes k (program-banks p) 0))
            (gb (ir/kernel-group-g k))
            (a-seg (fx+ 16 (fx+ (fx* 2 (fx+ ci co)) (fx+ (fx* 2 nd) (fx+ (fx* 2 bp) (fx+ nb nc))))))
            (k-seg (fx+ 32 (fx* 4 (fx+ nb nc))))
-           (ev-c (fx+ 48 (fx+ (fx* 4 (if (fx> gb 0) gb 1)) (fx* 4 mbs))))
+           (ev-c (fx+ 48 (fx+ (fx* 4 (if (fx> gb 0) gb 1)) (fx+ (fx* 4 mbs) mrb))))
            (fix-c (fx+ 128 (fx* 4 (fx+ ci co)))))
       (wk/make-template a-seg k-seg ev-c fix-c)))
 

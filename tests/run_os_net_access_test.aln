@@ -10,7 +10,7 @@
 ;;;      fixtures (lib/os_net_profiles.aln), and all Appendix A.3 golden bytes & SHA-256 digests.
 ;;;   5. Byte-exact freshness of the checked-in AlienOsNetCert.lean against lib/os_net_cert.aln (a missing or
 ;;;      stale file fails).
-;;;   6. --require-lean: run_verify.aln --verify-acr-file on all four AlienNet Lean modules (a missing module
+;;;   6. --require-lean: run_verify.aln --verify-acr-file on all five AlienNet Lean modules (a missing module
 ;;;      fails), plus the Section 3.5 item 5 mutation tests (8 killed mutants, each witnessed natively and by
 ;;;      Lean `decide` over its fresh extraction, and 4 redundant guard fixtures, 2 of dial and 2 of derive,
 ;;;      classified REDUNDANT, each citing its Lean equivalence lemma in OsNetAccessObligations.lean).
@@ -1360,17 +1360,42 @@
               (print-err (cat "[FAIL] verify-aliennet: " rel " -> " (at r 1) (at r 2)))
               (verify-lean-mods ar ld rv root lean-bin (cdr mods) nil))))))))
 
-;; The four AlienNet Lean modules every --require-lean run must verify (Section 3.5 item 3).
+;; The five AlienNet Lean modules every --require-lean run must verify (Section 3.5 item 3).
 (def- aliennet-lean-files () -> (list str)
-  (list "OsNetAccessExtracted.lean" "OsNetAccessSafety.lean" "OsNetAccessObligations.lean" "AlienOsNetCert.lean"))
+  (list "OsNetAccessExtracted.lean" "OsNetAccessSafety.lean" "OsNetAccessObligations.lean"
+        "AlienOsNetCert.lean" "OsNetAccessBridge.lean"))
 
-;; 7. Required Lean 4 verification gate (--require-lean): returns t only when lean exists and all four modules
-;;    are present and verified; never skips.
+;; Live negative check: run_verify.aln --verify-acr-file must reject a same-name/wrong-statement
+;; OsNetAccessBridge.lean (Section 3.4 N17 proposition pinning).
+(def- test-n17-wrong-stmt-neg ((ar str) (ld str) (rv str) (lean-bin str)) -> bool (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "aliennet_n17_neg")))
+    (if (null tmp)
+      (chk nil "N17 wrong-statement negative: failed to create temp dir" t)
+      (let* ((p (sh/path-join tmp "OsNetAccessBridge.lean"))
+             (bad (cat "import Init\nnamespace OsNetAccessBridge\n"
+                       "theorem N17_prov_rule_matches_os_access : True := by\n  trivial\n"
+                       "end OsNetAccessBridge\n"
+                       "#print axioms OsNetAccessBridge.N17_prov_rule_matches_os_access\n"))
+             (_ (write-file p bad))
+             (r (sh/exec-timeout 60 (list (cons "LEAN_BIN" lean-bin))
+                                 (list ar "--lib-dir" ld rv "--verify-acr-file" p) ""))
+             (_ (sh/rm-rf tmp))
+             (rejected (not (fx= (at r 0) 0))))
+        (if rejected
+          (progn (print "[PASS] verify-aliennet: OsNetAccessBridge.lean same-name/wrong-statement negative rejected") t)
+          (chk nil "OsNetAccessBridge.lean same-name/wrong-statement negative unexpectedly passed" nil))))))
+
+;; 7. Required Lean 4 verification gate (--require-lean): returns t only when lean exists and all five modules
+;;    are present and verified, plus the N17 same-name/wrong-statement negative is rejected; never skips.
 (def- test-lean-gate ((root str) (lean-bin (? str))) -> bool (!io !fs !exec)
   (if (null lean-bin)
     (progn (print-err "[FAIL] verify-aliennet: lean not found (--require-lean)") nil)
-    (verify-lean-mods (sh/path-join root "build/alien-run") (sh/path-join root "lib")
-                      (sh/path-join root "bench/verify/run_verify.aln") root lean-bin (aliennet-lean-files) t)))
+    (let* ((ar (sh/path-join root "build/alien-run"))
+           (ld (sh/path-join root "lib"))
+           (rv (sh/path-join root "bench/verify/run_verify.aln"))
+           (ok-mods (verify-lean-mods ar ld rv root lean-bin (aliennet-lean-files) t))
+           (ok-neg (test-n17-wrong-stmt-neg ar ld rv lean-bin)))
+      (and ok-mods ok-neg))))
 
 ;; CLI entrypoint: --require-lean adds the Lean module gate and the mutation tests (both fail closed without lean);
 ;; without it both print an explicit [SKIP] line.
@@ -1691,13 +1716,42 @@
     ((null (member (car xs) ys)) nil)
     (t (names-all-in-p (cdr xs) ys))))
 
-;; Ties the N16 and N19 Lean statements to their manifests, and requires each manifest's inventory to be EXACTLY the
-;; corresponding lemma inventory (no missing, extra, or duplicate row), so deleting a row cannot drop a check.
+;; Extracts the normalized statement of `theorem <name> <stmt> :=` from src, or nil when absent.
+(def- lean-thm-decl-stmt ((src str) (name str)) -> (? str)
+  (let* ((key (cat "\ntheorem " name))
+         (i (s/index-of src key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub src (fx+ i (len key)) (len src)))
+             (j (s/index-of rest ":=")))
+        (if (fx< j 0) nil (norm-ws (sub rest 0 j)))))))
+
+;; Exact restated Section 3.4 proposition of N17_prov_rule_matches_os_access.
+(def- n17-expected-stmt () -> str
+  (cat "(hwm fhwm sinks s : Int) "
+       "(hhwm : 0 <= hwm /\\ hwm <= 4) "
+       "(hfhwm : 0 <= fhwm /\\ fhwm <= 4) "
+       "(hsinks : 0 <= sinks /\\ sinks <= 63) "
+       "(hs : s = 8 \\/ s = 16) : "
+       "OsAccessExtracted.os_acc_egress_allowed_core_typed "
+       "1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = "
+       "OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed "
+       "hwm fhwm sinks s"))
+
+;; True iff src declares N17_prov_rule_matches_os_access with the exact frozen Section 3.4 proposition.
+(def- n17-stmt-ok-p ((src str)) -> bool
+  (let ((act (lean-thm-decl-stmt src "N17_prov_rule_matches_os_access")))
+    (and (not (null act)) (equal act (n17-expected-stmt)))))
+
+;; Ties the N16, N17, and N19 Lean statements to their manifests, and requires each manifest's inventory to be EXACTLY
+;; the corresponding lemma inventory (no missing, extra, or duplicate row), so deleting a row or weakening a statement
+;; fails the gate.
 (def- test-statement-manifests ((root str)) -> bool (!io !fs-ro)
   (let* ((d (sh/path-join root "bench/verify/os"))
          (ext (read-file (sh/path-join d "OsNetAccessExtracted.lean")))
          (saf (read-file (sh/path-join d "OsNetAccessSafety.lean")))
          (obl (read-file (sh/path-join d "OsNetAccessObligations.lean")))
+         (brg (read-file (sh/path-join d "OsNetAccessBridge.lean")))
          (rows19 (manifest-rows (read-file (sh/path-join d "n19_clauses.txt"))))
          (rows16 (manifest-rows (read-file (sh/path-join d "n16_domains.txt"))))
          (k19 (row-keys rows19 "" nil nil))
@@ -1708,12 +1762,21 @@
          (inv16 (chk (and (not (cdr k16))
                           (same-names-p (car k16) (lean-thm-names saf "N16_" "N16_deny_by_default_bounds")))
                      "n16_domains.txt covers every per-root N16 lemma of OsNetAccessSafety.lean exactly once" t))
+         (inv17 (chk (same-names-p (list "N17_prov_rule_matches_os_access") (lean-thm-names brg "" ""))
+                     "OsNetAccessBridge.lean declares only N17_prov_rule_matches_os_access publicly" t))
+         (stmt17 (chk (n17-stmt-ok-p brg)
+                      "N17_prov_rule_matches_os_access matches its frozen Section 3.4 statement" t))
+         (neg17-true (chk (not (n17-stmt-ok-p "\ntheorem N17_prov_rule_matches_os_access : True := by\n  trivial\n"))
+                          "N17 statement gate rejects same-name True statement" t))
+         (neg17-hyp (chk (not (n17-stmt-ok-p (s/replace-all brg "(hs : s = 8 \\/ s = 16) :"
+                                                            "(hs : s = 8 \\/ s = 16) (_hv : hwm = 0) :")))
+                         "N17 statement gate rejects same-name narrowed-hypothesis statement" t))
          (r19 (check-n19-rows rows19 obl ext t 0))
          (r16 (check-n16-rows rows16 saf ext t 0))
-         (ok (and inv19 inv16 (car r19) (car r16))))
+         (ok (and inv19 inv16 inv17 stmt17 neg17-true neg17-hyp (car r19) (car r16))))
     (if ok
-      (progn (print (cat "[PASS] statement manifests: " (str (cdr r19)) " N19 clauses and " (str (cdr r16))
-                         " N16 lemmas match their Lean statements and inventories exactly"))
+      (progn (print (cat "[PASS] statement manifests: " (str (cdr r19)) " N19 clauses, " (str (cdr r16))
+                         " N16 lemmas, and N17 bridge statement match their Lean sources and reject wrong-statement negatives"))
              t)
       (chk nil (cat "statement manifests: " (str (cdr r19)) " N19 rows, " (str (cdr r16)) " N16 lemmas checked") nil))))
 
