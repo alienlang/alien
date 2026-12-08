@@ -114,7 +114,8 @@
       ((f64> x hi) hi)
       (t x)))
 
-  ;; Validate that spring parameters are finite and physically well-posed.
+  ;; Validate that spring parameters are finite and physically well-posed. gamma = c/(2m) is computed as
+  ;; (0.5c)/m, which overflows only when gamma does (c/m alone overflows up to a factor of 2 earlier).
   (def- spring-cfg-valid? ((cfg SpringConfig)) -> bool
     (let* ((k (springconfig-stiffness cfg))
            (c (springconfig-damping cfg))
@@ -122,7 +123,7 @@
            (pe (springconfig-pos-eps cfg))
            (ve (springconfig-vel-eps cfg))
            (km (if (f64> m 0.0) (f64/ k m) 0.0))
-           (gm (if (f64> m 0.0) (f64* (f64/ c m) 0.5) 0.0)))
+           (gm (if (f64> m 0.0) (f64/ (f64* 0.5 c) m) 0.0)))
       (and (f-finite? k) (f-finite? c) (f-finite? m) (f-finite? pe) (f-finite? ve)
            (f64> k 0.0) (f>= c 0.0) (f64> m 0.0) (f>= pe 0.0) (f>= ve 0.0)
            (f-finite? km) (f64> km 0.0) (f-finite? gm))))
@@ -238,7 +239,7 @@
                 (c (springconfig-damping cfg))
                 (m (springconfig-mass cfg))
                 (w0 (f64sqrt (f64/ k m)))
-                (gamma (f64* (f64/ c m) 0.5))
+                (gamma (f64/ (f64* 0.5 c) m))
                 (zeta (if (f64> w0 0.0) (f64/ gamma w0) 1.0))
                 (x0 (f64- pos target))
                 (pe (springconfig-pos-eps cfg))
