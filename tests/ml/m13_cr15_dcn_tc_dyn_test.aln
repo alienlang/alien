@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; M13 CR15-W1: Dynamic-SMEM (64 KiB, 2-stage, 128x128x64, 128T, 2 CTAs/SM) sm_80 TensorCore
+;;; M13 CR15-W5: Dynamic-SMEM (64 KiB, 4-stage, 128x128x32, 128T, 2 CTAs/SM) sm_80 TensorCore
 ;;; DCN-V2 Cross-GEMM & CUDA-Graph Plan Builder Verification (lib/ml/cuda_dcn_tc_dyn.aln).
 ;;;
 ;;; Run from the repo root:
@@ -387,7 +387,18 @@
       "  }"
       "  check_fwd_tile(st, k_bf_nk, 0, 1, 0, 7, 8, 264);"
       "  check_fwd_tile(st, k_f16_nk, 1, 1, 0, 129, 136, 256);"
-      "  printf(\"[OK] odd_partial_tiles (M in {1,7,17,127,129}, N in {8,16,24,120,136}, K in {8..264}, bf16+f16, W_nk+W_kn)\\n\");"
+      "  const int ks_fast[] = {360, 520, 1032};"
+      "  for (int i = 0; i < 3; ++i) {"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 256, 264, ks_fast[i]);"
+      "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 256, 264, ks_fast[i]);"
+      "    check_fwd_tile(st, k_f16_nk, 1, 1, 0, 256, 264, ks_fast[i]);"
+      "    check_fwd_tile(st, k_f16_kn, 1, 0, 1, 256, 264, ks_fast[i]);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 257, 256, ks_fast[i]);"
+      "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 257, 256, ks_fast[i]);"
+      "    check_fwd_tile(st, k_f16_nk, 1, 1, 0, 257, 256, ks_fast[i]);"
+      "    check_fwd_tile(st, k_f16_kn, 1, 0, 1, 257, 256, ks_fast[i]);"
+      "  }"
+      "  printf(\"[OK] odd_partial_and_kfast_tiles (M in {1,7,17,127,129,256,257}, N in {8,16,24,120,136,256,264}, K in {8..264,360,520,1032}, bf16+f16, W_nk+W_kn)\\n\");"
       "}")
     "\n"))
 
@@ -657,6 +668,8 @@
       "    int k_bf_kn = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_kn_bbf16\", 128);"
       "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 129, 136, 264);"
       "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 129, 136, 264);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 256, 264, 520);"
+      "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 257, 256, 520);"
       "    snprintf(mp, sizeof(mp), \"%s/san_bf16_nk.plan\", mdir);"
       "    test_compiled_train_plan(st, pdir, mp, 0, 1, 0, 129, 256, 2);"
       "    snprintf(mp, sizeof(mp), \"%s/san_bf16_kn.plan\", mdir);"
@@ -727,14 +740,14 @@
   (run-one-trap bin pdir mdir "--trap-gen")
   (run-one-trap bin pdir mdir "--trap-prep"))
 
-;; Builds a private libalien_ml_rt.so inside tmp, returning (ok . dir) or (err . reason).
+;; Builds a private libalien_ml_rt.so inside tmp at -O2, returning (ok . dir) or (err . reason).
 (def- ensure-rt-so! ((cc str) (tmp str)) -> (pair sym str) (!fs !fs-ro !exec !try)
   (if (equal cc "")
     (cons 'err "C compiler not found to build libalien_ml_rt.so")
     (let* ((so (cat tmp "/libalien_ml_rt.so"))
            (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                  "-fPIC" "-shared" "-fvisibility=hidden"
-                                 "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_dw_stream.c"
+                                 "ext/ml/alien_ml_rt_lib.c"
                                  "-o" so "-pthread" "-ldl" "-lm") "")))
       (if (not (fx= (at r 0) 0))
         (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
