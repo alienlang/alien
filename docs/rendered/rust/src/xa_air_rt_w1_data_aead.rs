@@ -6773,7 +6773,8 @@ pub fn xa_air_rt_w1d_sha512_block_routine() -> Val {
                 sym("st"),
                 56,
                 vec![sym("+"), vec![sym("load"), sym("i64"), sym("st"), 56], sym("h")]
-            ]
+            ],
+            vec![sym("call-void"), "rt_w1d_aead_zero_buf", sym("wp"), 128]
         ]
     ]
 }

@@ -1755,7 +1755,8 @@
         '(store i64 st 0 (+ (load i64 st 0) a)) '(store i64 st 8 (+ (load i64 st 8) b))
         '(store i64 st 16 (+ (load i64 st 16) c)) '(store i64 st 24 (+ (load i64 st 24) d))
         '(store i64 st 32 (+ (load i64 st 32) e)) '(store i64 st 40 (+ (load i64 st 40) f))
-        '(store i64 st 48 (+ (load i64 st 48) g)) '(store i64 st 56 (+ (load i64 st 56) h))))))
+        '(store i64 st 48 (+ (load i64 st 48) g)) '(store i64 st 56 (+ (load i64 st 56) h))
+        '(call-void "rt_w1d_aead_zero_buf" wp 128)))))
 
 ;; SHA-512 multi-block driver, padding/finalization and the `bytes-sha512` / `bytes-sha384` builtin entrypoints.
 (def- xa-air-rt-w1d-sha512-drivers ()

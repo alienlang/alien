@@ -473,7 +473,18 @@ def xa_air_rt_w1d_sha256_block_routine():
                                 [sym("+"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("stp"), 28]], sym("h")]
                             ]
                         ]
-                    ]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("wbase"), sym("i64"), [sym("ptr->i64"), sym("wbuf")]], [sym("wi"), sym("i64"), 0]],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("wi"), 264],
+                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("wbase"), sym("wi")]], 0, 0],
+                            [sym("set!"), sym("wi"), [sym("+"), sym("wi"), 8]]
+                        ]
+                    ],
+                    [sym("fence")]
                 ]
             ]
         ]
