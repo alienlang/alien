@@ -764,59 +764,64 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
     throw lastErr || new Error("network error");
   }
 
+  return raceProxyAttempts(proxyAttempts, (a, sig, emit) => runAttempt(a, u, sig, emit), onPartial, signal, lastErr);
+}
+
+// Race proxy attempts in parallel. `start(attempt, signal, emit)` returns a promise of the page; `emit` forwards
+// a partial render. The first attempt to stream a partial claims the screen, and while it runs only its own
+// result is used: a sibling that finishes first (Jina reader mode against raw HTML, or the reverse) is held
+// back instead of replacing the page the user is already reading, and is used only if the claimed stream
+// then fails. With no partial on screen the first finished attempt wins; the error of the last failure is
+// reported once every attempt has failed.
+export function raceProxyAttempts(attempts, start, onPartial, signal, lastErr = null) {
   let claimed = null;
   let settled = false;
-  const ctls = proxyAttempts.map(() => new AbortController());
+  const ctls = attempts.map(() => new AbortController());
+  const held = new Map();
   let onParentAbort = null;
-  try {
-    return await new Promise((resolve, reject) => {
-      const doneOk = (res) => {
-        if (settled) return;
-        settled = true;
-        ctls.forEach((c) => c.abort());
-        resolve(res);
-      };
-      const doneErr = (err) => {
-        if (settled) return;
-        settled = true;
-        ctls.forEach((c) => c.abort());
-        reject(err || new Error("network error"));
-      };
-      onParentAbort = () => doneErr(new DOMException("aborted", "AbortError"));
-      if (signal) {
-        if (signal.aborted) { onParentAbort(); return; }
-        signal.addEventListener("abort", onParentAbort, { once: true });
-      }
-      let remaining = proxyAttempts.length;
-      let errOut = lastErr;
-      proxyAttempts.forEach((a, idx) => {
-        const emit = onPartial
-          ? (info) => {
-              if (settled) return;
-              if (claimed === null) claimed = idx;
-              if (claimed === idx) onPartial(info);
-            }
-          : null;
-        runAttempt(a, u, ctls[idx].signal, emit).then(
-          (res) => {
+  return new Promise((resolve, reject) => {
+    const finish = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      ctls.forEach((c) => c.abort());
+      if (signal) signal.removeEventListener("abort", onParentAbort);
+      fn(v);
+    };
+    onParentAbort = () => finish(reject, new DOMException("aborted", "AbortError"));
+    if (signal) {
+      if (signal.aborted) { onParentAbort(); return; }
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    let remaining = attempts.length;
+    let errOut = lastErr;
+    attempts.forEach((a, idx) => {
+      const emit = onPartial
+        ? (info) => {
             if (settled) return;
-            claimed = idx;
-            doneOk(res);
-          },
-          (err) => {
-            if (settled) return;
-            if (claimed === idx) claimed = null;
-            errOut = err;
-            remaining--;
-            if (remaining === 0) doneErr(errOut);
-          },
-        );
-      });
+            if (claimed === null) claimed = idx;
+            if (claimed === idx) onPartial(info);
+          }
+        : null;
+      start(a, ctls[idx].signal, emit).then(
+        (res) => {
+          if (settled) return;
+          if (claimed !== null && claimed !== idx) { held.set(idx, res); return; }
+          finish(resolve, res);
+        },
+        (err) => {
+          if (settled) return;
+          errOut = err;
+          remaining--;
+          if (claimed === idx) {
+            claimed = null;
+            const next = held.values().next();
+            if (!next.done) { finish(resolve, next.value); return; }
+          }
+          if (remaining === 0) finish(reject, errOut || new Error("network error"));
+        },
+      );
     });
-  } finally {
-    if (signal) signal.removeEventListener("abort", onParentAbort);
-    ctls.forEach((c) => c.abort());
-  }
+  });
 }
 
 // Clip a document to the Wasm input cap without splitting a UTF-8 sequence.
@@ -1562,8 +1567,11 @@ async function boot() {
   viewport.focus({ preventScroll: true });
 }
 
-boot().catch((e) => {
-  const el = document.getElementById("boot-msg");
-  if (el) el.textContent = `Boot error: ${e && e.message ? e.message : e}`;
-  console.error(e);
-});
+// Boot only in a page, so tests can import the pure helpers above.
+if (typeof document !== "undefined") {
+  boot().catch((e) => {
+    const el = document.getElementById("boot-msg");
+    if (el) el.textContent = `Boot error: ${e && e.message ? e.message : e}`;
+    console.error(e);
+  });
+}

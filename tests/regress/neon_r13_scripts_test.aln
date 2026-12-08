@@ -600,6 +600,7 @@
          (_wgl-ok (write-file (cat repo "/docs/indexed.md")
                     (cat "# Intro\n\n"
                          "Valid [link](indexed.md) and [![img](indexed.md)](indexed.md).\n"
+                         "Titled [t](indexed.md \"see ](other.md) here\") and [u](https://example.org/q](z.md)) stay valid.\n"
                          "[Multiline\nlink text](indexed.md) is valid.\n\n"
                          "Inline `11](api-reference.md#sec)`, ``22](a.md)``, and escaped \\](foo.md) ok.\n"
                          "`Multiline\n11](docs/foo.md)` code span is valid.\n\n"
@@ -609,7 +610,7 @@
                          "```markdown\n11](api-reference.md#sec)\n```\n")))
          (r-gl-ok (r13-exec (list runner script "--root" repo "--check")))
          (_9 (r13-assert (fx= (nth 0 r-gl-ok) 0)
-               "sync-doc-hygiene accepts valid single/multiline links, nested badges, inline/multiline/double backticks, indented code, HTML attrs, escaped brackets, comments, and fences"
+               "sync-doc-hygiene accepts valid single/multiline links, '](' inside a real link's title or URL, nested badges, inline/multiline/double backticks, indented code, HTML attrs, escaped brackets, comments, and fences"
                (cat (nth 1 r-gl-ok) (nth 2 r-gl-ok))))
          (_wgl-bad (write-file (cat repo "/docs/indexed.md")
                      (cat "# Intro\n\n"
