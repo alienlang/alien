@@ -89,6 +89,7 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #include "am_runtime.h"
 #include "am_anim.h"
 #include "am_primitives.h"
+#include "am_ambp_stream.h"
 
 /* ========================================================================= */
 /* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
@@ -147,6 +148,8 @@ typedef struct {
     uint64_t owner_tid;
     AmApp   *app;
     AmAnimEngine *anim;
+    AmAmbsHostGate *ambs_gate;
+    uint8_t        *ambs_buf;
 #ifdef AM_JNI_HAS_DEV_TAPE
     AmJniDevTape *dev_tape;
     bool          tape_recording;
@@ -177,6 +180,10 @@ static AmApp *slot_detach(AmJniSlot *slot) {
     slot->owner_tid = 0U;
     free(slot->anim);
     slot->anim = NULL;
+    free(slot->ambs_gate);
+    slot->ambs_gate = NULL;
+    free(slot->ambs_buf);
+    slot->ambs_buf = NULL;
 #ifdef AM_JNI_HAS_DEV_TAPE
     free(slot->dev_tape);
     slot->dev_tape = NULL;
@@ -1795,4 +1802,176 @@ Java_com_alien_touch_AlienJniBridge_nativeSheetAnchor(JNIEnv *env, jclass cls,
     (void)cls;
     return (jint)am_prim_sheet_anchor((int64_t)detent, (int64_t)viewport,
                                        (int64_t)keyboard, (int64_t)peek, (int64_t)top);
+}
+
+/* Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+static AmAmbsHostGate *jni_ensure_ambs_gate(uint32_t idx, bool need_buf) {
+    if (g_slots[idx].ambs_gate == NULL) {
+        AmAmbsHostGate *g = (AmAmbsHostGate *)calloc(1U, sizeof(AmAmbsHostGate));
+        if (g == NULL) return NULL;
+        am_ambs_gate_init(g, NULL, 0U);
+        g_slots[idx].ambs_gate = g;
+    }
+    if (need_buf && g_slots[idx].ambs_buf == NULL) {
+        uint8_t *b = (uint8_t *)calloc(1U, 65536U);
+        if (b == NULL) return NULL;
+        g_slots[idx].ambs_buf = b;
+        g_slots[idx].ambs_gate->dst = b;
+        g_slots[idx].ambs_gate->dst_cap = 65536U;
+        g_slots[idx].ambs_gate->reader.dst = b;
+        g_slots[idx].ambs_gate->reader.dst_cap = 65536U;
+    }
+    return g_slots[idx].ambs_gate;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAmbsAdmitDirect(JNIEnv *env, jclass cls,
+                                                          jlong handle, jbyteArray ambp,
+                                                          jlongArray outEpochSeq) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    if (ambp == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    jsize len = (*env)->GetArrayLength(env, ambp);
+    if ((*env)->ExceptionCheck(env) || len < (jsize)AM_AMBP_HDR_SIZE) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    jbyte hdr_bytes[AM_AMBP_HDR_SIZE];
+    (*env)->GetByteArrayRegion(env, ambp, 0, (jsize)AM_AMBP_HDR_SIZE, hdr_bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, false);
+    if (g == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_OOM;
+    }
+    uint32_t epoch = 0U, seq = 0U;
+    rc = am_ambs_gate_admit_direct(g, (const uint8_t *)hdr_bytes, (size_t)len, &epoch, &seq);
+    if (rc == AM_OK && outEpochSeq != NULL && (*env)->GetArrayLength(env, outEpochSeq) >= 2 &&
+        !(*env)->ExceptionCheck(env)) {
+        jlong pair[2] = {(jlong)epoch, (jlong)seq};
+        (*env)->SetLongArrayRegion(env, outEpochSeq, 0, 2, pair);
+    }
+    slot_release(idx);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAmbsCommitDirect(JNIEnv *env, jclass cls,
+                                                           jlong handle, jlong epoch, jlong seq) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, false);
+    if (g == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_OOM;
+    }
+    rc = am_ambs_gate_commit_direct(g, (uint32_t)epoch, (uint32_t)seq);
+    slot_release(idx);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAmbsFeedChunk(JNIEnv *env, jclass cls,
+                                                        jlong handle, jbyteArray chunk,
+                                                        jlongArray outEpochSeq) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    if (chunk == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    jsize len = (*env)->GetArrayLength(env, chunk);
+    if ((*env)->ExceptionCheck(env) || len <= 0 || (uint32_t)len > 65536U + AM_AMBS_HDR_SIZE) {
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, true);
+    if (g == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_OOM;
+    }
+    uint8_t *tmp = (uint8_t *)malloc((size_t)len);
+    if (tmp == NULL) {
+        slot_release(idx);
+        return (jint)AM_ERR_OOM;
+    }
+    (*env)->GetByteArrayRegion(env, chunk, 0, len, (jbyte *)tmp);
+    if ((*env)->ExceptionCheck(env)) {
+        free(tmp);
+        slot_release(idx);
+        return (jint)AM_ERR_INVALID;
+    }
+    const uint8_t *bp = NULL;
+    uint32_t bp_len = 0U, epoch = 0U, seq = 0U;
+    rc = am_ambs_gate_feed_chunk(g, tmp, (uint32_t)len, &bp, &bp_len, &epoch, &seq);
+    free(tmp);
+    if (rc == AM_OK && outEpochSeq != NULL && (*env)->GetArrayLength(env, outEpochSeq) >= 2 &&
+        !(*env)->ExceptionCheck(env)) {
+        jlong pair[2] = {(jlong)epoch, (jlong)seq};
+        (*env)->SetLongArrayRegion(env, outEpochSeq, 0, 2, pair);
+    }
+    slot_release(idx);
+    return (jint)rc;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAmbsTakeCompleted(JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return NULL;
+    jbyteArray out = NULL;
+    AmAmbsHostGate *g = g_slots[idx].ambs_gate;
+    if (g != NULL && am_ambs_reader_is_complete(&g->reader)) {
+        out = copy_out_bytes(env, g->dst, g->reader.dst_used, 65536U);
+    }
+    slot_release(idx);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAmbsCommitCompleted(JNIEnv *env, jclass cls,
+                                                              jlong handle, jlong epoch, jlong seq) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) return (jint)rc;
+    if (g_slots[idx].ambs_gate != NULL) {
+        rc = am_ambs_gate_commit_ambs(g_slots[idx].ambs_gate, (uint32_t)epoch, (uint32_t)seq);
+    } else {
+        rc = AM_ERR_INVALID;
+    }
+    slot_release(idx);
+    return (jint)rc;
+}
+
+JNIEXPORT void JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAmbsAbortInflight(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return;
+    if (g_slots[idx].ambs_gate != NULL) {
+        am_ambs_gate_abort_inflight(g_slots[idx].ambs_gate);
+    }
+    slot_release(idx);
 }

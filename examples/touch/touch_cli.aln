@@ -472,7 +472,8 @@
       (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
            (let ((tool (cat dir "/transport")))
              (if (not (run (append (list cc "-Iext/touch/ios") (cflags nil) (core)
-                                  (list "ext/touch/core/am_reload.c" "ext/touch/ios/am_ios_reconciler.c"
+                                  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_reload.c"
+                                        "ext/touch/ios/am_ios_reconciler.c"
                                         "ext/touch/ios/AMUIKitMockRuntime.c" "examples/touch/touch_dev_posix.c" "-o" tool)))) 1
                (let* ((bridge (proc-spawn (list tool "bridge" (str port) path)))
                       (result (xa-try (lambda () (dev-session tool path opts dir bridge)))))
