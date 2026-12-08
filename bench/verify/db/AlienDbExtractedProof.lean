@@ -4,7 +4,7 @@ import AlienDbExtracted
   Formal safety proofs directly over real shipped AlienDB code extracted by `alien-lean`
   from six production `lib/db/*.aln` modules (zero hand-transcribed models):
     1. `lib/db/backup_enc.aln`      -- ADBE v1 u32/suite/chunk-count/tag-overhead fix61 bounds
-    2. `lib/db/embed_wasm_wal.aln`  -- ADBW v2 u32/frame-length/opcode/overflow bounds
+    2. `lib/db/embed_wasm_wal.aln`  -- ADBW v2/v3 frame u32/frame-length/opcode/overflow bounds
     3. `lib/db/types.aln`           -- Core u60/i61 range predicates & row/string size caps
     4. `lib/db/pager_wb.aln`        -- APG1 `fixp` parity & packed `layout_word` bitfield injectivity
     5. `lib/db/pager_vacuum.aln`    -- Online vacuum error-code positivity & pairwise distinctness
@@ -220,7 +220,7 @@ theorem backup_total_ciphertext_no_fix61_overflow (ptlen csize : Int)
     exact ⟨hex.1, inFix61_of_bounds (by omega) (by omega)⟩
 
 -- ===========================================================================
--- 2. `lib/db/embed_wasm_wal.aln` -- ADBW v2 Portable WAL Framing & Bounds
+-- 2. `lib/db/embed_wasm_wal.aln` -- ADBW v2/v3 frame: Portable WAL Framing & Bounds
 -- ===========================================================================
 
 /-- `embed_wasm_wal.u32?` accepts a 61-bit fixnum iff it lies in `[0, 2^32 - 1]`. -/
@@ -281,7 +281,7 @@ theorem wasm_wal_valid_length_rejects_unknown_op (op n : Int) (hop : inFix61 op)
     have hiff := (wasm_wal_valid_length_iff op n hop hn).mp h
     omega
 
-/-- Any accepted ADBW v2 frame payload has length in `[4, 16777216]`, so the total frame size `n + 24` never overflows 61-bit fixnums. -/
+/-- Any accepted ADBW v2/v3 frame payload has length in `[4, 16777216]`, so the total frame size `n + 24` never overflows 61-bit fixnums. -/
 theorem wasm_wal_frame_size_no_i61_overflow (op n : Int) (hop : inFix61 op) (hn : inFix61 n)
     (hvalid : valid_length_p_typed op n = true) :
     4 ≤ n ∧ n ≤ 16777216 ∧ inFix61 (n + 24) := by
