@@ -106,33 +106,47 @@
 ;; State with every (key . value) of args written.
 (def xcl-set-args (st args) (if (null args) st (xcl-set-args (xcl-set st (car (car args)) (cdr (car args))) (cdr args))))
 
-;; Pointwise join (widening when w) of the frame cells of b into map acc over keys ks.
+;; Pointwise join (widening when w) of frame cells over keys ks.
+;; Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
 (def xcl-cjoin-keys (ks acc a b (w bool))
   (if (null ks) acc
-    (let* ((c (car ks)) (x (get-or a c 1)) (y (get-or b c 1)))
-      (xcl-cjoin-keys (cdr ks) (put acc c (if w (xcl-widen x y) (xcl-join x y))) a b w))))
+    (let* ((c (car ks)) (ha (has a c)) (hb (has b c)))
+      (cond
+        ((and ha hb)
+         (let ((x (get a c)) (y (get b c)))
+           (xcl-cjoin-keys (cdr ks) (put acc c (if w (xcl-widen x y) (xcl-join x y))) a b w)))
+        ((or (and ha (fx= (get a c) 2)) (and hb (fx= (get b c) 2)))
+         (xcl-cjoin-keys (cdr ks) (put acc c 2) a b w))
+        (t (xcl-cjoin-keys (cdr ks) acc a b w))))))
 
-;; Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal).
+;; Pointwise join of register keys i..80 into the i64-vec acc.
 (def xcl-rjoin (acc ra rb (i i64) (w bool))
-  (if (fx> i 84) acc
+  (if (fx> i 80) acc
     (let* ((x (i64-vec-ref ra i)) (y (i64-vec-ref rb i))
-           (v (cond ((fx= x y) x) ((fx>= i 81) -1) (w (xcl-widen x y)) (t (xcl-join x y)))))
+           (v (cond ((fx= x y) x) (w (xcl-widen x y)) (t (xcl-join x y)))))
       (xcl-rjoin (if (fx= v x) acc (i64-vec-set acc i v)) ra rb (fx+ i 1) w))))
 
-;; Join of two states (widening when w).
+;; Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 (def xcl-sjoin (a b (w bool))
-  (let ((r (xcl-rjoin (at a 0) (at a 0) (at b 0) 0 w))
-        (cs (xcl-cjoin-keys (map-keys (at b 1)) (xcl-cjoin-keys (map-keys (at a 1)) (map) (at a 1) (at b 1) w)
-              (at a 1) (at b 1) w)))
-    (vec (if (fx= (i64-vec-ref r 81) -1) (i64-vec-set r 81 -1) r) cs)))
+  (let* ((ra (at a 0)) (rb (at b 0))
+         (r0 (xcl-rjoin ra ra rb 0 w))
+         (cmp-ok (and (fx= (i64-vec-ref ra 81) (i64-vec-ref rb 81))
+                      (fx= (i64-vec-ref ra 82) (i64-vec-ref rb 82))
+                      (fx= (i64-vec-ref ra 83) (i64-vec-ref rb 83))))
+         (r1 (if cmp-ok r0 (i64-vec-set (i64-vec-set (i64-vec-set r0 81 -1) 82 -1) 83 0)))
+         (va (i64-vec-ref ra 84)) (vb (i64-vec-ref rb 84))
+         (r2 (if (fx>= va vb) r1 (i64-vec-set r1 84 vb)))
+         (cs (xcl-cjoin-keys (map-keys (at b 1)) (xcl-cjoin-keys (map-keys (at a 1)) (map) (at a 1) (at b 1) w)
+               (at a 1) (at b 1) w)))
+    (vec r2 cs)))
 
 ;; True when register vectors agree on keys i..84.
 (def xcl-req (ra rb (i i64)) -> bool
   (cond ((fx> i 84) t) ((fx= (i64-vec-ref ra i) (i64-vec-ref rb i)) (xcl-req ra rb (fx+ i 1))) (t nil)))
 
-;; True when every cell of map a has the same value in b.
+;; True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
 (def xcl-ceq (ks a b) -> bool
-  (cond ((null ks) t) ((fx= (get-or a (car ks) 1) (get-or b (car ks) 1)) (xcl-ceq (cdr ks) a b)) (t nil)))
+  (cond ((null ks) t) ((fx= (get-or a (car ks) -1) (get-or b (car ks) -1)) (xcl-ceq (cdr ks) a b)) (t nil)))
 
 ;; State equality.
 (def xcl-seq (a b) -> bool
@@ -1221,32 +1235,66 @@
 (def xcl-find-symtab ((s str) (shoff i64) (i i64) (n i64)) -> i64
   (cond ((fx>= i n) -1) ((fx= (at (xcl-shdr s shoff i) 0) 2) i) (t (xcl-find-symtab s shoff (fx+ i 1) n))))
 
+;; Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+(def xcl-ptload-ok ((s str) (phoff i64) (phent i64) (phnum i64) (i i64) (va i64) (sz i64) (foff i64) (hits i64)) -> bool
+  (if (fx>= i phnum)
+    (fx= hits 1)
+    (let* ((p (fx+ phoff (fx* i phent)))
+           (pt (bytes-u32-at s p)))
+      (if (not (fx= pt 1))
+        (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff hits)
+        (let* ((pf (bytes-u32-at s (fx+ p 4)))
+               (po (bytes-u64-at s (fx+ p 8)))
+               (pv (bytes-u64-at s (fx+ p 16)))
+               (pfsz (bytes-u64-at s (fx+ p 32)))
+               (pmsz (bytes-u64-at s (fx+ p 40)))
+               (end (fx+ va sz))
+               (pve (fx+ pv pmsz))
+               (pfe (fx+ po pfsz)))
+          (cond
+            ((or (fx< po 0) (fx< pv 0) (fx< pfsz 0) (fx< pmsz 0) (fx> pfsz pmsz) (fx< pve pv) (fx< pfe po) (fx> pfe (len s)))
+             nil)
+            ((or (fx<= end pv) (fx>= va pve))
+             (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff hits))
+            ((and (not (fx= (fxand pf 1) 0)) (fx>= va 0) (fx>= end va)
+                  (fx>= va pv) (fx<= end (fx+ pv pfsz)) (fx= (fx+ po (fx- va pv)) foff))
+             (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff (fx+ hits 1)))
+            (t nil)))))))
+
 ;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
-(def xcl-syms ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (i i64) (n i64) acc)
+(def xcl-syms ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (phoff i64) (phent i64) (phnum i64) (i i64) (n i64) acc)
   (if (fx>= i n) acc
     (let* ((e (fx+ so (fx* i 24))) (shndx (bytes-u16-at s (fx+ e 6))) (val (bytes-u64-at s (fx+ e 8))) (sz (bytes-u64-at s (fx+ e 16)))
            (ok (and (fx= (fxand (at s (fx+ e 4)) 15) 2) (fx> shndx 0) (fx< shndx shnum)))
            (sh (if ok (xcl-shdr s shoff shndx) nil))
-           (good (and ok (not (fx= (fxand (at sh 1) 4) 0)) (fx>= val (at sh 2)) (fx<= (fx+ val sz) (fx+ (at sh 2) (at sh 4)))
-                      (fx<= (fx+ (fx+ (at sh 3) (fx- val (at sh 2))) sz) (len s)))))
-      (xcl-syms s shoff shnum so stro (fx+ i 1) n
-        (if good (put acc (xcl-cstr s (fx+ stro (bytes-u32-at s e))) (vec (fx+ (at sh 3) (fx- val (at sh 2))) val sz)) acc)))))
+           (foff (if ok (fx+ (at sh 3) (fx- val (at sh 2))) 0))
+           (good (and ok (not (fx= (fxand (at sh 1) 4) 0)) (fx> sz 0) (fx>= val (at sh 2)) (fx<= (fx+ val sz) (fx+ (at sh 2) (at sh 4)))
+                      (fx<= (fx+ foff sz) (len s))
+                      (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0)))))
+      (xcl-syms s shoff shnum so stro phoff phent phnum (fx+ i 1) n
+        (if good (put acc (xcl-cstr s (fx+ stro (bytes-u32-at s e))) (vec foff val sz)) acc)))))
 
 ;; Parse an ELF64 little-endian image: (vec arch syms) or an error string.
 (def xcl-elf ((s str))
   (if (or (fx< (len s) 64) (not (equal (sub s 0 4) (cat (bytes-byte 127) "ELF"))) (not (fx= (at s 4) 2)) (not (fx= (at s 5) 1)))
     "not an ELF64 little-endian file"
-    (let* ((mach (bytes-u16-at s 18)) (shoff (bytes-u64-at s 40)) (shnum (bytes-u16-at s 60))
+    (let* ((etype (bytes-u16-at s 16)) (mach (bytes-u16-at s 18))
+           (phoff (bytes-u64-at s 32)) (phent (bytes-u16-at s 54)) (phnum (bytes-u16-at s 56))
+           (shoff (bytes-u64-at s 40)) (shnum (bytes-u16-at s 60))
            (arch (cond ((fx= mach 62) "x86-64") ((fx= mach 183) "aarch64") (t nil))))
       (cond
         ((null arch) "unsupported ELF machine (expected x86-64 or AArch64)")
+        ((and (not (fx= etype 1))
+              (or (fx= phnum 0) (fx< phent 56) (fx< phoff 0) (fx> (fx* phnum phent) (fx- (len s) phoff))))
+         "missing or truncated ELF program headers")
         ((fx= shnum 0) "no section headers and no .symtab (build the binary with -g)")
         ((fx> (fx+ shoff (fx* shnum 64)) (len s)) "truncated section headers")
         (t (let ((si (xcl-find-symtab s shoff 0 shnum)))
              (if (fx< si 0) "no .symtab (build the binary with -g)"
                (let* ((sh (xcl-shdr s shoff si)) (lk (at sh 5)))
                  (if (or (fx>= lk shnum) (fx> (fx+ (at sh 3) (at sh 4)) (len s))) "corrupt .symtab"
-                   (vec arch (xcl-syms s shoff shnum (at sh 3) (at (xcl-shdr s shoff lk) 3) 0 (fx/ (at sh 4) 24) (map))))))))))))
+                   (vec arch (xcl-syms s shoff shnum (at sh 3) (at (xcl-shdr s shoff lk) 3)
+                               phoff phent (if (fx= etype 1) 0 phnum) 0 (fx/ (at sh 4) 24) (map))))))))))))
 
 ;; Print one leaf verdict line (and its errors); returns ok-p.
 (def xcl-report ((arch str) (sym str) r (size i64)) -> bool !io

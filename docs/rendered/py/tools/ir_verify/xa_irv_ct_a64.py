@@ -964,7 +964,7 @@ def xca_rt_call(c: XaiCfgMap, st, name: str, idx: int):
     elif (r is None):
         return (c2, None)
     else:
-        return (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), True, None)))
+        return (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xcb_set(xca_clobber(st, 0), 0, r), 30, xct_pub()), True, None)))
 
 # bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 def xca_step_call(c: XaiCfgMap, st, ins, idx: int):
@@ -1098,7 +1098,9 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
 def xca_step_jmp(c: XaiCfgMap, st, ins, idx: int):
     op = head(ins)
     if al_eq(op, sym("ret")):
-        if ((not (xca_sp(st) is None)) and al_num_eq(xca_sp(st), 0)):
+        if al_truthy(xct_s(xca_rz(st, 30))):
+            return (xct_viol(c, (xcb_where(c, idx) + ": ret on secret link register x30")), st, 3, None)
+        elif ((not (xca_sp(st) is None)) and al_num_eq(xca_sp(st), 0)):
             return (xcb_add_exit(c, st), st, 3, None)
         else:
             return (xct_viol(c, (xcb_where(c, idx) + ": ret with unbalanced or untracked stack (fail closed)")), st, 3, None)

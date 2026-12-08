@@ -976,11 +976,12 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
-/// ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+/// ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+/// only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
 pub fn xcb_step_rot(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let a = xcb_reg(st, nth(1, ins));
-    let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, true, None, None));
+    let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, (!(op == 207)), None, None));
     if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
         (c, st1, 0, None)
     } else {
@@ -1346,6 +1347,7 @@ pub fn xcb_simd_float_p(op: i64) -> bool {
             170,
             175,
             176,
+            194,
             198,
             200,
             201,
@@ -1423,7 +1425,6 @@ pub fn xcb_simd_op_p(op: i64) -> bool {
                     181,
                     192,
                     193,
-                    194,
                     195,
                     199,
                     204,
