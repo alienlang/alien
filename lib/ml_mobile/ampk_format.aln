@@ -12,6 +12,7 @@
 (module ml_mobile.ampk_format
   (import compress_xxh :as xx)
   (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_plan_check :as pc)
   (export AmpkTensor make-ampktensor ampktensor-dtype ampktensor-layout ampktensor-dims ampktensor-span
           ampktensor-quant ampktensor-scale
           AmpkExtra make-ampkextra
@@ -21,6 +22,8 @@
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-elems block-bytes tensor-sizes
+          AmpkProgram make-ampkprogram AmpkView make-ampkview AmpkOp make-ampkop AmpkBuffer make-ampkbuffer ampkbuffer-offset ampkbuffer-size AmpkRole make-ampkrole
+          plan-section memplan-section
           meta-section meta-error layout-file-size pack-error pack-ampk)
 
   ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
@@ -35,6 +38,23 @@
   ;; none) and unknown optional sections.
   (struct AmpkSpec (packer str) (meta str) (tensors (list AmpkTensor)) (plan str) (memplan str) (tokenizer str)
                    (extras (list AmpkExtra)))
+
+  ;; A program descriptor (Appendix A.5): kind, first op index, op count.
+  (struct AmpkProgram (kind i64) (first i64) (count i64))
+
+  ;; A view record: target (a tensor id with bit 31 set, or a buffer id), row mode, byte offset, row stride, row
+  ;; bytes, constant row count.
+  (struct AmpkView (target i64) (mode i64) (offset i64) (stride i64) (row-bytes i64) (rows i64))
+
+  ;; An op record: opcode, flags, its operands' view ids and integer immediates (at most six each; the rest are
+  ;; written as zero) and its two f32 immediates as bit patterns.
+  (struct AmpkOp (opcode i64) (flags i64) (views (list i64)) (ints (list i64)) (f0 i64) (f1 i64))
+
+  ;; A buffer entry (Appendix A.6): persistent flag, offset in the static region, size, alignment exponent.
+  (struct AmpkBuffer (persistent bool) (offset i64) (size i64) (align i64))
+
+  ;; A role entry: role id and buffer id.
+  (struct AmpkRole (role i64) (buffer i64))
 
   ;; A section being placed: kind, descriptor flags, alignment exponent, bytes and (once placed) offset.
   (struct Sec (kind i64) (flags i64) (align i64) (bytes str) (off i64))
@@ -290,6 +310,68 @@
         (body-bytes (cdr placed) (fx+ (sec-off s0) (len (sec-bytes s0)))
                     (cons (sec-bytes s0) (cons (zeros (fx- (sec-off s0) at0)) acc))))))
 
+  ;; The PLAN section (Appendix A.5): header, program descriptors, view records and op records; fields are
+  ;; narrowed to their widths, and pack-ampk's structural check refuses a plan whose values do not fit.
+  (def plan-section ((programs (list AmpkProgram)) (views (list AmpkView)) (ops (list AmpkOp))) -> str
+    (bytes-concat (list (le32 (len programs)) (le32 (len ops)) (le32 (len views)) (le32 0)
+                        (program-records programs nil) (view-records views nil) (op-records ops nil))))
+
+  ;; The program descriptors.
+  (def- program-records ((ps (list AmpkProgram)) (acc (list str))) -> str
+    (if (null ps)
+      (bytes-concat (reverse acc))
+      (let ((g (car ps)))
+        (program-records (cdr ps) (cons (bytes-concat (list (le32 (ampkprogram-kind g)) (le32 (ampkprogram-first g)) (le32 (ampkprogram-count g)) (le32 0))) acc)))))
+
+  ;; The view records.
+  (def- view-records ((vs (list AmpkView)) (acc (list str))) -> str
+    (if (null vs)
+      (bytes-concat (reverse acc))
+      (let ((v (car vs)))
+        (view-records (cdr vs)
+                      (cons (bytes-concat (list (le32 (ampkview-target v)) (le32 (ampkview-mode v)) (le64 (ampkview-offset v)) (le32 (ampkview-stride v))
+                                                (le32 (ampkview-row-bytes v)) (le32 (ampkview-rows v)) (le32 0)))
+                            acc)))))
+
+  ;; The op records.
+  (def- op-records ((os (list AmpkOp)) (acc (list str))) -> str
+    (if (null os)
+      (bytes-concat (reverse acc))
+      (let ((o (car os)))
+        (op-records (cdr os)
+                    (cons (bytes-concat (list (le16 (ampkop-opcode o)) (le16 (ampkop-flags o)) (bytes-byte (len (ampkop-views o))) (bytes-byte 0) (le16 0)
+                                              (six-u32 (ampkop-views o)) (six-u32 (ampkop-ints o)) (le32 (ampkop-f0 o)) (le32 (ampkop-f1 o))))
+                          acc)))))
+
+  ;; Six u32 fields from the list, zero past its end.
+  (def- six-u32 ((xs (list i64))) -> str
+    (bytes-concat (list (le32 (nth-or xs 0)) (le32 (nth-or xs 1)) (le32 (nth-or xs 2)) (le32 (nth-or xs 3)) (le32 (nth-or xs 4)) (le32 (nth-or xs 5)))))
+
+  ;; Element i of a list, or 0 past its end.
+  (def- nth-or ((xs (list i64)) (i i64)) -> i64
+    (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (nth-or (cdr xs) (fx- i 1)))))
+
+  ;; The MEMPLAN section (Appendix A.6): header with the static region size, buffer entries (ids are the table
+  ;; index) and role entries.
+  (def memplan-section ((region i64) (buffers (list AmpkBuffer)) (roles (list AmpkRole))) -> str
+    (bytes-concat (list (le64 region) (le16 (len buffers)) (le16 (len roles)) (le32 0) (buffer-records buffers 0 nil) (role-records roles nil))))
+
+  ;; The buffer entries from id i.
+  (def- buffer-records ((bs (list AmpkBuffer)) (i i64) (acc (list str))) -> str
+    (if (null bs)
+      (bytes-concat (reverse acc))
+      (let ((b (car bs)))
+        (buffer-records (cdr bs) (fx+ i 1)
+                        (cons (bytes-concat (list (le32 i) (le32 (if (ampkbuffer-persistent b) 1 0)) (le64 (ampkbuffer-offset b)) (le64 (ampkbuffer-size b))
+                                                  (le32 (ampkbuffer-align b)) (le32 0)))
+                              acc)))))
+
+  ;; The role entries.
+  (def- role-records ((rs (list AmpkRole)) (acc (list str))) -> str
+    (if (null rs)
+      (bytes-concat (reverse acc))
+      (role-records (cdr rs) (cons (bytes-concat (list (le16 (ampkrole-role (car rs))) (le16 0) (le32 (ampkrole-buffer (car rs))))) acc))))
+
   ;; The packer id as 24 bytes: the id (pack-error checked it) then zero padding.
   (def- packer-bytes ((id str)) -> str (cat id (zeros (fx- 24 (len id)))))
 
@@ -421,16 +503,32 @@
 
   ;; The whole package, or the reason it cannot be packed: (t . bytes) or (nil . reason). The header carries the
   ;; file size and the XXH64 of the file (hash field read as zero), then the section table and every section; a
-  ;; package the structural checker rejects (for example META fields its kind does not allow, or PLAN and MEMPLAN
-  ;; lengths that differ from META's counts) is refused with that checker's rule and location.
+  ;; package the structural checkers reject (the prefix, TENSORS, PLAN and MEMPLAN: for example META fields its kind
+  ;; does not allow, or a role table that misses a role) is refused with that checker's rule and location.
   (def pack-ampk ((spec AmpkSpec)) -> (pair bool str)
     (let ((e (pack-error spec)))
       (if (null e)
-        (let* ((b (pack-bytes spec)) (v (ac/check-package b nil)))
+        (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil)) (v (if (fx= (ac/verdict-status v0) 0) (plan-verdict b) v0)))
           (if (fx= (ac/verdict-status v) 0)
             (cons t b)
             (cons nil (cat "the structural checker rejects it: rule " (cat (str (ac/verdict-check v)) (cat " at " (str (ac/verdict-where v))))))))
         (cons nil e))))
+
+  ;; The plan checker's verdict on a package whose prefix and TENSORS were accepted.
+  (def- plan-verdict ((b str)) -> ac/Verdict
+    (pc/check-plan (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5)))
+
+  ;; The bytes of the first section of a kind in a package the prefix check accepted.
+  (def- section-of ((b str) (kind i64)) -> str
+    (section-loop b kind 0 (bytes-u32-at b 12)))
+
+  ;; Look the kind up from slot i.
+  (def- section-loop ((b str) (kind i64) (i i64) (count i64)) -> str
+    (cond
+      ((fx>= i count) "")
+      ((fx= (bytes-u32-at b (fx+ 128 (fx* 32 i))) kind)
+       (let ((off (ac/u64-at b (fx+ 128 (fx+ (fx* 32 i) 8)))) (size (ac/u64-at b (fx+ 128 (fx+ (fx* 32 i) 16))))) (sub b off (fx+ off size))))
+      (t (section-loop b kind (fx+ i 1) count))))
 
   ;; The bytes of a checked specification.
   (def- pack-bytes ((spec AmpkSpec)) -> str

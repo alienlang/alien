@@ -2,12 +2,14 @@
  * file is a sequence of records, each holding exactly the parts the validator reads (Section 7.3: open copies
  * them into the slab before validating them):
  *   u32 mode      0: the prefix (step 2), then the TENSORS bytes (step 6) when the prefix is accepted;
- *                 1: the prefix only
+ *                 1: the prefix only; 2: as 0, then the PLAN and MEMPLAN bytes (ext/ml_mobile/ampk_plan.c)
  *   u32 wasm32    1 selects the 2^32 file limit
  *   u64 observed  the file size the prefix is checked against
  *   u32 plen      prefix bytes stored, at most 1,152 (a shorter file's prefix is zero padded)
  *   u32 tlen      TENSORS bytes stored
- *   plen prefix bytes, then tlen TENSORS bytes
+ *   u32 pllen     PLAN bytes stored
+ *   u32 mlen      MEMPLAN bytes stored
+ *   the prefix, TENSORS, PLAN and MEMPLAN bytes
  * Natively every record is validated twice, its parts first ending where a guard page begins and then starting
  * where one ends, so any read past either end of either part faults; the two verdicts must agree, and a host
  * without guard pages fails. wasm32 has none and uses static buffers. The harness prints one line per record:
@@ -18,10 +20,14 @@
  * Usage: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail */
 #include "harness_io.h"
 
-#include "ampk_validate.h"
+#include "ampk_plan.h"
 
 /* The largest TENSORS section the caps admit: header, 16,384 tensor entries and 1,024 span entries. */
 #define TENSORS_CAP (AMPK_TENSORS_HEADER + AMPK_TENSOR_ENTRY * AMPK_TENSOR_COUNT_MAX + AMPK_SPAN_ENTRY * AMPK_SPAN_COUNT_MAX)
+
+/* The largest PLAN and MEMPLAN sections the META caps admit. */
+#define PLAN_CAP (16u + 16u * AMPK_PROGRAM_COUNT_MAX + 32u * AMPK_VIEW_COUNT_MAX + 64u * AMPK_OP_COUNT_MAX)
+#define MEMPLAN_CAP (16u + 32u * AMPK_BUFFER_COUNT_MAX + 8u * AMPK_ROLE_COUNT_MAX)
 
 #if defined(__wasm__)
 #define HAVE_GUARDS 0
@@ -31,11 +37,21 @@
 
 static uint8_t g_prefix_static[AMPK_PREFIX_BYTES];
 static uint8_t g_tensors_static[TENSORS_CAP];
+static uint8_t g_plan_static[PLAN_CAP];
+static uint8_t g_memplan_static[MEMPLAN_CAP];
 
-/* The four part buffers: prefix and TENSORS, each against a trailing and a leading guard. */
+/* The part buffers: prefix, TENSORS, PLAN and MEMPLAN, each against a trailing and a leading guard. */
 typedef struct {
-    uint8_t *p_trail, *p_lead, *t_trail, *t_lead;
+    uint8_t *p_trail, *p_lead, *t_trail, *t_lead, *pl_trail, *pl_lead, *m_trail, *m_lead;
 } parts_bufs;
+
+/* One record's parts as stored in the fixture. */
+typedef struct {
+    const uint8_t *pre, *ten, *plan, *mem;
+    uint32_t plen, tlen, pllen, mlen, mode;
+    int wasm32;
+    uint64_t observed;
+} record_parts;
 
 static int streq(const char *a, const char *b) {
     while (*a && *a == *b) {
@@ -67,25 +83,33 @@ static int take_dec(const char *s, uint64_t n, uint64_t *pos, uint64_t v) {
     return x == v;
 }
 
-/* Validate one record's parts placed in pbuf (1,152 bytes, the prefix zero padded) and at t (tlen bytes). */
-static int run_parts(const uint8_t *pre, uint32_t plen, const uint8_t *ten, uint32_t tlen, uint32_t mode, int wasm32,
-                     uint64_t observed, uint8_t *pbuf, uint8_t *t, ampk_diag *d) {
+/* Copy n bytes. */
+static void copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+}
+
+/* Validate one record's parts placed at pbuf (1,152 bytes, the prefix zero padded), t, pl and m. */
+static int run_parts(const record_parts *r, uint8_t *pbuf, uint8_t *t, uint8_t *pl, uint8_t *m, ampk_diag *d) {
     ampk_prefix_info pi;
-    for (uint32_t i = 0; i < AMPK_PREFIX_BYTES; i++) pbuf[i] = i < plen ? pre[i] : 0;
-    int rc = ampk_validate_prefix(pbuf, observed, wasm32, &pi, d);
-    if (rc != AMPK_OK || mode == 1) return rc;
-    for (uint32_t i = 0; i < tlen; i++) t[i] = ten[i];
-    return ampk_validate_tensors(t, tlen, &pi, d);
+    for (uint32_t i = 0; i < AMPK_PREFIX_BYTES; i++) pbuf[i] = i < r->plen ? r->pre[i] : 0;
+    int rc = ampk_validate_prefix(pbuf, r->observed, r->wasm32, &pi, d);
+    if (rc != AMPK_OK || r->mode == 1) return rc;
+    copy_bytes(t, r->ten, r->tlen);
+    rc = ampk_validate_tensors(t, r->tlen, &pi, d);
+    if (rc != AMPK_OK || r->mode == 0) return rc;
+    copy_bytes(pl, r->plan, r->pllen);
+    copy_bytes(m, r->mem, r->mlen);
+    return ampk_validate_plan(pl, r->pllen, m, r->mlen, t, r->tlen, &pi, d);
 }
 
 /* Validate a record against the trailing guards and, natively, against the leading guards; -1 when the two
  * placements disagree. */
-static int run_record(const uint8_t *pre, uint32_t plen, const uint8_t *ten, uint32_t tlen, uint32_t mode, int wasm32,
-                      uint64_t observed, const parts_bufs *b, ampk_diag *d) {
-    int rc = run_parts(pre, plen, ten, tlen, mode, wasm32, observed, b->p_trail, b->t_trail + (TENSORS_CAP - tlen), d);
+static int run_record(const record_parts *r, const parts_bufs *b, ampk_diag *d) {
+    int rc = run_parts(r, b->p_trail, b->t_trail + (TENSORS_CAP - r->tlen), b->pl_trail + (PLAN_CAP - r->pllen),
+                       b->m_trail + (MEMPLAN_CAP - r->mlen), d);
     if (!HAVE_GUARDS) return rc;
     ampk_diag d2;
-    int rc2 = run_parts(pre, plen, ten, tlen, mode, wasm32, observed, b->p_lead, b->t_lead, &d2);
+    int rc2 = run_parts(r, b->p_lead, b->t_lead, b->pl_lead, b->m_lead, &d2);
     return rc2 == rc && d2.check == d->check && d2.where == d->where ? rc : -1;
 }
 
@@ -112,10 +136,16 @@ static int part_buffers(parts_bufs *b) {
     b->p_lead = hx_guarded_lead(AMPK_PREFIX_BYTES);
     b->t_trail = hx_guarded(TENSORS_CAP);
     b->t_lead = hx_guarded_lead(TENSORS_CAP);
-    if (b->p_trail && b->p_lead && b->t_trail && b->t_lead) return 1;
+    b->pl_trail = hx_guarded(PLAN_CAP);
+    b->pl_lead = hx_guarded_lead(PLAN_CAP);
+    b->m_trail = hx_guarded(MEMPLAN_CAP);
+    b->m_lead = hx_guarded_lead(MEMPLAN_CAP);
+    if (b->p_trail && b->p_lead && b->t_trail && b->t_lead && b->pl_trail && b->pl_lead && b->m_trail && b->m_lead) return 1;
     if (HAVE_GUARDS) return 0;
     b->p_trail = b->p_lead = g_prefix_static;
     b->t_trail = b->t_lead = g_tensors_static;
+    b->pl_trail = b->pl_lead = g_plan_static;
+    b->m_trail = b->m_lead = g_memplan_static;
     return 1;
 }
 
@@ -147,28 +177,39 @@ int hx_main(int argc, char **argv) {
     }
     uint64_t pos = 0, idx = 0, size = (uint64_t)len, epos = 0;
     while (pos < size) {
-        if (size - pos < 24) {
+        if (size - pos < 32) {
             hx_puts(2, "[FAIL] truncated fixture record\n");
             return 2;
         }
-        uint32_t mode = ampk_le32(fix + pos), wasm32 = ampk_le32(fix + pos + 4);
-        uint64_t observed = ampk_le64(fix + pos + 8);
-        uint32_t plen = ampk_le32(fix + pos + 16), tlen = ampk_le32(fix + pos + 20);
-        pos += 24;
-        if (mode > 1 || wasm32 > 1 || plen > AMPK_PREFIX_BYTES || tlen > TENSORS_CAP || plen > size - pos ||
-            tlen > size - pos - plen) {
+        record_parts r;
+        r.mode = ampk_le32(fix + pos);
+        uint32_t wasm32 = ampk_le32(fix + pos + 4);
+        r.observed = ampk_le64(fix + pos + 8);
+        r.plen = ampk_le32(fix + pos + 16);
+        r.tlen = ampk_le32(fix + pos + 20);
+        r.pllen = ampk_le32(fix + pos + 24);
+        r.mlen = ampk_le32(fix + pos + 28);
+        pos += 32;
+        uint64_t total = (uint64_t)r.plen + r.tlen + r.pllen + r.mlen;
+        if (r.mode > 2 || wasm32 > 1 || r.plen > AMPK_PREFIX_BYTES || r.tlen > TENSORS_CAP || r.pllen > PLAN_CAP ||
+            r.mlen > MEMPLAN_CAP || total > size - pos) {
             hx_puts(2, "[FAIL] malformed fixture record\n");
             return 2;
         }
+        r.wasm32 = (int)wasm32;
+        r.pre = fix + pos;
+        r.ten = r.pre + r.plen;
+        r.plan = r.ten + r.tlen;
+        r.mem = r.plan + r.pllen;
         ampk_diag d;
-        int rc = run_record(fix + pos, plen, fix + pos + plen, tlen, mode, (int)wasm32, observed, &b, &d);
+        int rc = run_record(&r, &b, &d);
         if (rc < 0) {
             hx_puts(2, "[FAIL] format harness: the verdict depends on where the parts lie, record ");
             hx_put_dec(2, idx);
             hx_puts(2, "\n");
             return 2;
         }
-        pos += (uint64_t)plen + tlen;
+        pos += total;
         if (exp == 0) {
             hx_put_dec(1, idx);
             hx_puts(1, " ");
