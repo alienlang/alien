@@ -56,7 +56,7 @@
 (def xcl-a64-dpi ((w i64))
   (let ((rd (fxand w 31)) (rn (xcl-ab w 5 5)) (k (xcl-ab w 23 3)) (s (fx= (xcl-ab w 29 1) 1)))
     (cond
-      ((fx< k 2) (xcl-pub 4 (xcl-az rd) -1 "adr"))
+      ((fx< k 2) (xcl-ins 4 12 (xcl-az rd) nil (vec -2 -1 0 0 0 1) -1 "adr"))
       ((fx= k 2)
        (let* ((imm (fxshl (xcl-ab w 10 12) (if (fx= (xcl-ab w 22 1) 1) 12 0))) (sub (fx= (xcl-ab w 30 1) 1))
               (sf (fx= (xcl-ab w 31 1) 1))

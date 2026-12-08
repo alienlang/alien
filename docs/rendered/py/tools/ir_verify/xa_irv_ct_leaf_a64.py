@@ -113,7 +113,7 @@ def xcl_a64_dpi(w: int):
     k = xcl_ab(w, 23, 3)
     s = al_bool(al_num_eq(xcl_ab(w, 29, 1), 1))
     if (k < 2):
-        return xcl_pub(4, xcl_az(rd), -1, "adr")
+        return xcl_ins(4, 12, xcl_az(rd), None, [-2, -1, 0, 0, 0, 1], -1, "adr")
     elif al_num_eq(k, 2):
         imm = al_wrap((xcl_ab(w, 10, 12) << ((12 if al_num_eq(xcl_ab(w, 22, 1), 1) else 0) & 63)))
         sub = al_bool(al_num_eq(xcl_ab(w, 30, 1), 1))

@@ -90,7 +90,7 @@ pub fn xcl_join(a: i64, b: i64) -> i64 {
         2
     } else if ((xcl_k(a) == 5) && (xcl_k(b) == 5)) {
         xcl_spv(xcl_min(xcl_splo(a), xcl_splo(b)), xcl_max(xcl_sphi(a), xcl_sphi(b)))
-    } else if (al_truthy(&(xcl_stk_p(a))) || al_truthy(&(xcl_stk_p(b)))) {
+    } else if (al_truthy(&(xcl_stk_p(a))) || al_truthy(&(xcl_stk_p(b))) || (a == 7) || (b == 7)) {
         4
     } else if ((a == 0) || (b == 0) || (a == 3) || (b == 3)) {
         0
@@ -119,12 +119,12 @@ pub fn xcl_widen(old: i64, new: i64) -> i64 {
     }
 }
 
-/// Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
-/// M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+/// Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+/// context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
 pub fn xcl_norm(v: i64) -> i64 {
     if (v == 2) {
         2
-    } else if al_truthy(&(xcl_stk_p(v))) {
+    } else if (al_truthy(&(xcl_stk_p(v))) || (v == 7)) {
         4
     } else if ((v == 3) || (v == 0)) {
         0
@@ -274,7 +274,7 @@ pub fn xcl_ea(st: Val, mem: Val) -> Val {
     let xv = (if (x >= 0) { xcl_rv(st, x) } else { xcl_pv(0) });
     if ((bv == 2) || (xv == 2)) {
         vec![5, 0, 0]
-    } else if (b == -2) {
+    } else if ((b == -2) || ((b == -1) && (x == -1))) {
         vec![4, 0, 0]
     } else if al_truthy(&(xcl_stk_p(xv))) {
         vec![1, 0, 0]
@@ -456,6 +456,8 @@ pub fn xcl_store(st: Val, ea: Val, w: i64, v: i64, sp: i64) -> Val {
         cons(st, "secret stored to pc-relative global memory")
     } else if ((v == 2) && (k == 6)) {
         cons(st, "secret stored through a pointer that may alias context or global memory")
+    } else if (((v == 3) || (v == 0)) && ((k == 2) || (k == 4) || (k == 6))) {
+        cons(st, "context/global pointer stored into public-read memory")
     } else if (k == 5) {
         cons(st, "secret-indexed memory access")
     } else {
@@ -1895,9 +1897,9 @@ pub fn xcl_x86_0f(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
         } else if (b == 58) {
             xcl_x86_0f3a(code, p0, al_wrap((q + 1)), end, pf, rex)
         } else if (b == 162) {
-            xcl_pub(n1, vec![0, 1, 2, 3], -1, "cpuid")
+            xcl_ins(n1, 0, vec![0, 1, 2, 3], vec![0, 1], None, -1, "cpuid")
         } else if ((b == 1) && (al_wrap((q + 1)) < end) && (al_at(code, al_wrap((q + 1))) == 208)) {
-            xcl_pub(al_wrap((n1 + 1)), vec![0, 2], -1, "xgetbv")
+            xcl_ins(al_wrap((n1 + 1)), 0, vec![0, 2], vec![1], None, -1, "xgetbv")
         } else if ((b >= 128) && (b < 144)) {
             if (al_wrap((q + 5)) > end) {
                 xcl_bad(0, "truncated")
@@ -2573,11 +2575,11 @@ pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, phoff: i6
         } else {
             None
         };
-        let nm = (if al_truthy(&(good)) { xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) } else { "" });
-        let rec = (if al_truthy(&(good)) { vec![foff, val, sz] } else { None });
-        let prev = (if al_truthy(&(good)) { acc.get(nm) } else { None });
-        let next_v = (if (prev.is_none() || (prev == rec)) { rec } else { sym("dup") });
-        xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (if al_truthy(&(good)) { map_put(acc, nm, next_v) } else { acc }))
+        let nm = (if al_truthy(&(ok)) { xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) } else { "" });
+        let rec = (if al_truthy(&(good)) { vec![foff, val, sz] } else { sym("bad") });
+        let prev = (if al_truthy(&(ok)) { acc.get(nm) } else { None });
+        let next_v = (if (!al_truthy(&(good))) { sym("bad") } else { (if al_eq(prev, sym("bad")) { sym("bad") } else { (if (prev.is_none() || (prev == rec)) { rec } else { sym("dup") }) }) });
+        xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (if (al_truthy(&(ok)) && (nm.len() > 0)) { map_put(acc, nm, next_v) } else { acc }))
     }
 }
 
@@ -2658,6 +2660,9 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, names: Val, req: bool, o
             }
         } else if al_eq(e, sym("dup")) {
             print(concat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"));
+            xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
+        } else if al_eq(e, sym("bad")) {
+            print(concat("CT-LEAF FAIL ", arch, " ", nm, ": symbol failed executable PT_LOAD/section validation"));
             xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
         } else {
             let pol = {
