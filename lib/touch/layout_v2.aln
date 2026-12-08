@@ -224,7 +224,7 @@
                                   total max-scroll clamped-scroll (p/AM-OK))))))))
 
   ;; Scroll offset keeping the anchor at its screen offset, clamped to [0, max-scroll]; the shift is exact even
-  ;; past the i64 range, like the saturating C11 sum on every representable input.
+  ;; past the i64 range, matching the C11 wrapping uint64_t sum on every input of magnitude <= 2^61.
   (def varlist-anchor-scroll ((old-scroll-q4 i64) (anchor-old-y-q4 i64) (anchor-new-y-q4 i64)
                               (total-h-q4 i64) (viewport-h-q4 i64)) -> i64
     (let* ((vp (max2 0 viewport-h-q4))
@@ -240,9 +240,10 @@
   ;; 2. Multi-Line Flexbox Wrapping (matching ext/touch/core/am_layout_v2.c)
   ;; ---------------------------------------------------------------------------
 
-  ;; TOUCH 4.1 envelope clamp of a flex length, gap or container size (lv2_len in am_layout_v2.c).
+  ;; TOUCH 4.1 envelope clamp of a flex length, gap or container size (lv2_len in am_layout_v2.c); a value with no bit
+  ;; at or above 29 is already in the envelope and passes through.
   (def- lv2-len ((v i64)) -> i64
-    (p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX)))
+    (if (= (fxand v -536870912) 0) v (p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX))))
 
   ;; TOUCH 4.1 envelope clamp of a flex grow or shrink weight (lv2_weight in am_layout_v2.c).
   (def- lv2-weight ((w i64)) -> i64
@@ -251,6 +252,11 @@
   ;; True when the four lengths all lie in [0, AM_Q4_COORD_MAX], i.e. have no bit at or above 29 (2^29 - 1 mask).
   (def- lens-ok ((a i64) (b i64) (c i64) (d i64)) -> bool
     (= (fxand (fxor (fxor a b) (fxor c d)) -536870912) 0))
+
+  ;; One-test envelope check of an item's flex fields, lf-fill's fast path: lengths below 2^29 and weights below 4096
+  ;; (an exact 4096 weight, still in the envelope, takes lf-fill's precise test).
+  (def- item-ok ((b i64) (mn i64) (mx i64) (g i64) (s i64)) -> bool
+    (= (fxor (fxand (fxor (fxor b mn) mx) -536870912) (fxand (fxor g s) -4096)) 0))
 
   ;; Items with every field clamped to the TOUCH 4.1 envelope, for the rerun after an out-of-envelope item.
   (def- clamp-items ((its (list FlexWrapItem)) (acc (list FlexWrapItem))) -> (list FlexWrapItem)
@@ -300,11 +306,10 @@
                                cur-start (+ cur-len 1) (+ cur-main add) (max2 cur-cross cs) acc)))))))
 
   ;; Flex lines of the n >= 1 items (one line for NOWRAP, mode 0), or nil when an item lies outside the envelope.
-  (def- partition-lines ((its (list FlexWrapItem)) (n i64) (c-main i64) (main-gap i64) (wrap-mode i64))
-    -> (list LineSpec)
+  (def- partition-lines ((its (list FlexWrapItem)) (c-main i64) (main-gap i64) (wrap-mode i64)) -> (list LineSpec)
     (if (= wrap-mode 0)
       (let ((mc (max-cross-all its 0)))
-        (if (< mc 0) nil (list (make-linespec 0 n mc))))
+        (if (< mc 0) nil (list (make-linespec 0 (len its) mc))))
       (pack-lines-loop its 0 c-main main-gap 0 0 0 0 nil)))
 
   (def- sum-line-cross ((ls (list LineSpec)) (acc i64)) -> i64
@@ -320,8 +325,8 @@
                              acc)))))
 
   ;; Single-line integer flex resolver matching am_flex_resolve bit-for-bit.
-  ;; Packed !i64-vec stride 8 per item: [base min max grow shrink frozen size in_e] + 5 scratch slots; lf-fill sets
-  ;; the last (8n+4) and stops when an item length or weight lies outside the envelope.
+  ;; Packed !i64-vec stride 8 per item: [base min max grow shrink frozen size in_e] + 4 scratch slots; lf-fill
+  ;; returns an empty vector instead when an item length or weight lies outside the envelope.
   (def- lf-fill ((its (list FlexWrapItem)) (i i64) (n i64) (fv !i64-vec) (hyp i64)) -> !i64-vec
     (if (>= i n)
       (i64-vec-set fv (+ (* n 8) 1) hyp)
@@ -332,8 +337,9 @@
              (mx0 (flexwrapitem-main-max it))
              (gr (flexwrapitem-grow it))
              (sh (flexwrapitem-shrink it)))
-        (if (not (and (lens-ok base mn mx0 0) (<= 0 gr) (<= gr 4096) (<= 0 sh) (<= sh 4096)))
-          (i64-vec-set fv (+ (* n 8) 4) 1)
+        (if (not (or (item-ok base mn mx0 gr sh)
+                     (and (lens-ok base mn mx0 0) (<= 0 gr) (<= gr 4096) (<= 0 sh) (<= sh 4096))))
+          (i64-vec-make 0 0)
           (let* ((mx (max2 mn mx0))
                  (cl (p/am-clamp-i64 base mn mx))
                  ((v1 !i64-vec) (i64-vec-set fv off base))
@@ -489,11 +495,11 @@
   (def- lf-sum-sizes ((fv i64-vec) (i i64) (n i64) (acc i64)) -> i64
     (if (>= i n) acc (lf-sum-sizes fv (+ i 1) n (+ acc (i64-vec-ref fv (+ (* i 8) 6))))))
 
-  ;; Sizes of the first n items of its as one am_flex_resolve line (size at slot 8k+6); slot 8n+4 is 1, and nothing
-  ;; is solved, when an item lies outside the envelope.
+  ;; Sizes of the first n items of its as one am_flex_resolve line (size at slot 8k+6), or an empty vector, with
+  ;; nothing solved, when an item lies outside the envelope.
   (def- solve-line-flex ((its (list FlexWrapItem)) (n i64) (c-main i64) (line-gaps i64)) -> i64-vec
-    (let (((v0 !i64-vec) (lf-fill its 0 n (i64-vec-make (+ (* n 8) 5) 0) 0)))
-      (if (= (i64-vec-ref v0 (+ (* n 8) 4)) 1)
+    (let (((v0 !i64-vec) (lf-fill its 0 n (i64-vec-make (+ (* n 8) 4) 0) 0)))
+      (if (= (i64-vec-len v0) 0)
         v0
         (let* ((hyp (i64-vec-ref v0 (+ (* n 8) 1)))
                (free0 (- c-main (+ hyp line-gaps)))
@@ -517,33 +523,34 @@
         (build-line-cross-pos ls n-lines wrap-mode lead eff-gap (+ ord 1) nxt
                               (i64-vec-set posv l cursor)))))
 
-  ;; Lead offset, per-gap slot and remainder threshold of a line's justify-content.
-  (struct JustifyPlan (lead i64) (slot i64) (thr i64))
+  ;; A line's justify plan (lead . (slot . thr)): two conses, cheaper per line than a struct and its accessors.
+  (def- jplan ((lead i64) (slot i64) (thr i64)) -> (pair i64 (pair i64 i64))
+    (cons lead (cons slot thr)))
 
-  ;; Closed form of am_flex_positions (TOUCH 4.1 justify-content) for n items and leftover left0: item k starts at
-  ;; lead plus the earlier sizes, gaps and slot + (k' < thr) shares, which hands the integer remainder out one unit
-  ;; per gap (space-between ends flush; space-around folds its half slots into thr, Lean flex_justify_closed_form).
-  (def- justify-plan ((mode i64) (left0 i64) (n i64)) -> JustifyPlan
+  ;; Closed form of am_flex_positions (TOUCH 4.1 justify-content) for n items and leftover left0, as a jplan: item k
+  ;; starts at lead plus the earlier sizes, gaps and slot + (k' < thr) shares, which hands the integer remainder out one
+  ;; unit per gap (space-between ends flush; space-around folds its half slots into thr, Lean flex_justify_closed_form).
+  (def- justify-plan ((mode i64) (left0 i64) (n i64)) -> (pair i64 (pair i64 i64))
     (let ((left (max2 0 left0)))
       (cond
-        ((= mode 1) (make-justifyplan (/ left 2) 0 0))
-        ((= mode 2) (make-justifyplan left 0 0))
+        ((= mode 1) (jplan (/ left 2) 0 0))
+        ((= mode 2) (jplan left 0 0))
         ((and (= mode 3) (>= n 2) (> left 0))
-         (make-justifyplan 0 (/ left (- n 1)) (mod left (- n 1))))
+         (jplan 0 (/ left (- n 1)) (mod left (- n 1))))
         ((and (= mode 4) (> left 0))
          (let ((slot (/ left n))
                (r (mod left n)))
-           (make-justifyplan (/ (+ slot (if (> r 0) 1 0)) 2) slot (if (= (mod slot 2) 0) r (- r 1)))))
+           (jplan (/ (+ slot (if (> r 0) 1 0)) 2) slot (if (= (mod slot 2) 0) r (- r 1)))))
         ((and (= mode 5) (> left 0))
          (let ((slot (/ left (+ n 1)))
                (r (mod left (+ n 1))))
-           (make-justifyplan (+ slot (if (> r 0) 1 0)) slot (- r 1))))
-        (t (make-justifyplan 0 0 0)))))
+           (jplan (+ slot (if (> r 0) 1 0)) slot (- r 1))))
+        (t (jplan 0 0 0)))))
 
-  ;; Rects of one line's items from their solved sizes: item k starts at m-pos and item k + 1 its size + gap + slot +
-  ;; (k < thr) further on (justify-plan).
+  ;; Rects of one line's items from their solved sizes: item k starts at m-pos and item k + 1 its size + step + (k < thr)
+  ;; further on, step being the main gap plus the justify-plan slot.
   (def- emit-line-rects ((its (list FlexWrapItem)) (fv i64-vec) (k i64) (ln i64) (line-idx i64)
-                         (is-col bool) (c-pos i64) (c-sz i64) (m-pos i64) (gap i64) (slot i64) (thr i64)
+                         (is-col bool) (c-pos i64) (c-sz i64) (m-pos i64) (step i64) (thr i64)
                          (acc (list FlexWrapRect))) -> (list FlexWrapRect)
     (if (>= k ln)
       acc
@@ -553,8 +560,8 @@
              (rc (if is-col
                    (make-flexwraprect c-pos m-pos csz msz line-idx)
                    (make-flexwraprect m-pos c-pos msz csz line-idx)))
-             (nm (+ m-pos msz gap slot (if (< k thr) 1 0))))
-        (emit-line-rects (cdr its) fv (+ k 1) ln line-idx is-col c-pos c-sz nm gap slot thr (cons rc acc)))))
+             (nm (+ m-pos msz step (if (< k thr) 1 0))))
+        (emit-line-rects (cdr its) fv (+ k 1) ln line-idx is-col c-pos c-sz nm step thr (cons rc acc)))))
 
   ;; xs without its first k items (the items of the lines already laid out).
   (def- list-drop ((xs (list FlexWrapItem)) (k i64)) -> (list FlexWrapItem)
@@ -571,70 +578,63 @@
              (ln (linespec-length sp))
              (line-gaps (if (> ln 1) (* (- ln 1) main-gap) 0))
              (fv (solve-line-flex rest ln c-main line-gaps)))
-        (if (= (i64-vec-ref fv (+ (* ln 8) 4)) 1)
+        (if (= (i64-vec-len fv) 0)
           (cons nil -1)
           (let* ((used (+ (lf-sum-sizes fv 0 ln 0) line-gaps))
                  (jp (justify-plan justify (- c-main used) ln))
                  (acc1 (emit-line-rects rest fv 0 ln l is-col (i64-vec-ref posv l) (linespec-cross sp)
-                                        (justifyplan-lead jp) main-gap (justifyplan-slot jp) (justifyplan-thr jp)
-                                        acc)))
+                                        (car jp) (+ main-gap (car (cdr jp))) (cdr (cdr jp)) acc)))
             (layout-lines-loop (list-drop rest ln) (cdr ls) (+ l 1) c-main main-gap is-col justify posv
                                (max2 max-used used) acc1))))))
 
-  ;; One layout pass of flex-wrap-layout over items as given, or nil once it meets an item length or weight outside the
-  ;; TOUCH 4.1 envelope (checked where each field is first read, before it is summed).
+  ;; One layout pass of flex-wrap-layout over items as given: lines packed along the main axis, align-content along
+  ;; the cross axis, then each line's items. nil once it meets an item length or weight outside the TOUCH 4.1
+  ;; envelope (checked where each field is first read, before it is summed).
   (def- flex-wrap-run ((cfg FlexWrapCfg) (items (list FlexWrapItem))) -> (? FlexWrapResult)
     (if (null items)
       (make-flexwrapresult nil 0 0 0)
       (let* ((is-col (flexwrapcfg-is-column cfg))
              (main-gap (lv2-len (flexwrapcfg-main-gap cfg)))
              (c-main (lv2-len (if is-col (flexwrapcfg-container-h cfg) (flexwrapcfg-container-w cfg))))
-             (lines0 (partition-lines items (len items) c-main main-gap (flexwrapcfg-wrap-mode cfg))))
+             (wrap-mode (flexwrapcfg-wrap-mode cfg))
+             (lines0 (partition-lines items c-main main-gap wrap-mode)))
         (if (null lines0)
           nil
-          (flex-wrap-place cfg items lines0 c-main main-gap)))))
-
-  ;; Places the lines of flex-wrap-run: align-content along the cross axis, then each line's items; nil when a line
-  ;; meets an out-of-envelope item length or weight.
-  (def- flex-wrap-place ((cfg FlexWrapCfg) (items (list FlexWrapItem)) (lines0 (list LineSpec)) (c-main i64)
-                         (main-gap i64)) -> (? FlexWrapResult)
-    (let* ((is-col (flexwrapcfg-is-column cfg))
-           (cross-gap (lv2-len (flexwrapcfg-cross-gap cfg)))
-           (c-cross (lv2-len (if is-col (flexwrapcfg-container-w cfg) (flexwrapcfg-container-h cfg))))
-           (wrap-mode (flexwrapcfg-wrap-mode cfg))
-           (align-c (flexwrapcfg-align-content cfg))
-           (n-lines (len lines0))
-           (tot-cg (if (> n-lines 1) (* (- n-lines 1) cross-gap) 0))
-           (sum-lc0 (sum-line-cross lines0 0))
-           (c-free (- c-cross (+ sum-lc0 tot-cg)))
-           (lines (if (and (> c-free 0) (= align-c 3))
-                    (stretch-lines lines0 0 (/ c-free n-lines) (mod c-free n-lines) nil)
-                    lines0))
-           (sum-lc (if (and (> c-free 0) (= align-c 3)) (+ sum-lc0 c-free) sum-lc0))
-           (c-lead (cond
-                     ((<= c-free 0) 0)
-                     ((= align-c 1) (/ c-free 2))
-                     ((= align-c 2) c-free)
-                     ((= align-c 5) (/ (/ c-free n-lines) 2))
-                     (t 0)))
-           (eff-cg (cond
-                     ((<= c-free 0) cross-gap)
-                     ((and (= align-c 4) (> n-lines 1)) (+ cross-gap (/ c-free (- n-lines 1))))
-                     ((= align-c 5) (+ cross-gap (/ c-free n-lines)))
-                     (t cross-gap)))
-           ((posv0 !i64-vec) (build-line-cross-pos lines n-lines wrap-mode c-lead eff-cg 0 c-lead
-                                                  (i64-vec-make n-lines 0)))
-           (posv posv0)
-           (laid (layout-lines-loop items lines 0 c-main main-gap is-col
-                                    (flexwrapcfg-justify-content cfg) posv 0 nil))
-           (tot-cross (+ sum-lc tot-cg))
-           (max-main (cdr laid)))
-      (if (< max-main 0)
-        nil
-        (make-flexwrapresult (car laid)
-                             (if is-col tot-cross max-main)
-                             (if is-col max-main tot-cross)
-                             n-lines))))
+          (let* ((cross-gap (lv2-len (flexwrapcfg-cross-gap cfg)))
+                 (c-cross (lv2-len (if is-col (flexwrapcfg-container-w cfg) (flexwrapcfg-container-h cfg))))
+                 (align-c (flexwrapcfg-align-content cfg))
+                 (n-lines (len lines0))
+                 (tot-cg (if (> n-lines 1) (* (- n-lines 1) cross-gap) 0))
+                 (sum-lc0 (sum-line-cross lines0 0))
+                 (c-free (- c-cross (+ sum-lc0 tot-cg)))
+                 (lines (if (and (> c-free 0) (= align-c 3))
+                          (stretch-lines lines0 0 (/ c-free n-lines) (mod c-free n-lines) nil)
+                          lines0))
+                 (sum-lc (if (and (> c-free 0) (= align-c 3)) (+ sum-lc0 c-free) sum-lc0))
+                 (c-lead (cond
+                           ((<= c-free 0) 0)
+                           ((= align-c 1) (/ c-free 2))
+                           ((= align-c 2) c-free)
+                           ((= align-c 5) (/ (/ c-free n-lines) 2))
+                           (t 0)))
+                 (eff-cg (cond
+                           ((<= c-free 0) cross-gap)
+                           ((and (= align-c 4) (> n-lines 1)) (+ cross-gap (/ c-free (- n-lines 1))))
+                           ((= align-c 5) (+ cross-gap (/ c-free n-lines)))
+                           (t cross-gap)))
+                 ((posv0 !i64-vec) (build-line-cross-pos lines n-lines wrap-mode c-lead eff-cg 0 c-lead
+                                                        (i64-vec-make n-lines 0)))
+                 (posv posv0)
+                 (laid (layout-lines-loop items lines 0 c-main main-gap is-col
+                                          (flexwrapcfg-justify-content cfg) posv 0 nil))
+                 (tot-cross (+ sum-lc tot-cg))
+                 (max-main (cdr laid)))
+            (if (< max-main 0)
+              nil
+              (make-flexwrapresult (car laid)
+                                   (if is-col tot-cross max-main)
+                                   (if is-col max-main tot-cross)
+                                   n-lines)))))))
 
   ;; Multi-line flex layout bit-exact with am_flex_wrap_layout: inputs clamped to the TOUCH 4.1 envelope, lines packed
   ;; by hypothetical main size, then per line am_flex_resolve sizes and am_flex_positions offsets. In-envelope items

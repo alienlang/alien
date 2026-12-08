@@ -188,30 +188,50 @@ static int32_t lv2_weight(uint32_t w) {
     return w > (uint32_t)AM_FLEX_WEIGHT_MAX ? (int32_t)AM_FLEX_WEIGHT_MAX : (int32_t)w;
 }
 
-/* lv2_item's one-test envelope check relies on AM_Q4_COORD_MAX being a low-bit mask: a length lies
- * in [0, AM_Q4_COORD_MAX] exactly when it has no bit at or above 29. */
+/* The one-test envelope checks below rely on AM_Q4_COORD_MAX being a low-bit mask: a length lies in
+ * [0, AM_Q4_COORD_MAX] exactly when it has no bit at or above 29, and a weight shifted up 17 bits
+ * reaches bit 29 exactly when it is AM_FLEX_WEIGHT_MAX or more. */
 _Static_assert(AM_Q4_COORD_MAX == (1 << 29) - 1, "lv2 envelope test needs AM_Q4_COORD_MAX == 2^29 - 1");
-_Static_assert(AM_FLEX_WEIGHT_MAX == 4096, "lv2 envelope test needs AM_FLEX_WEIGHT_MAX == 4096");
+_Static_assert(AM_FLEX_WEIGHT_MAX == 1 << (29 - 17), "lv2 envelope test needs AM_FLEX_WEIGHT_MAX == 2^12");
 
-/* Copies *it into the am_flex_resolve item *fx clamped to the envelope and returns its clamped cross
- * size. A single OR test admits the common item (lengths below 2^29, weights below 4096) without the
- * per-field clamps, which are idempotent on in-envelope fields. */
-static inline int64_t lv2_item(const AmFlexWrapItem *it, AmFlexItem *fx) {
+#if defined(__GNUC__)
+#define LV2_COLD __attribute__((noinline, cold))
+#else
+#define LV2_COLD
+#endif
+
+/* Cold path of lv2_item: copies *it into *fx with every field clamped to the envelope and returns the
+ * clamped cross size. Kept out of line so the per-item loops stay small. */
+static LV2_COLD int64_t lv2_item_clamp(const AmFlexWrapItem *it, AmFlexItem *fx) {
+    fx->base = lv2_len(it->main_base);
+    fx->min = lv2_len(it->main_min);
+    fx->max = lv2_len(it->main_max);
+    fx->grow = lv2_weight(it->grow);
+    fx->shrink = lv2_weight(it->shrink);
+    return lv2_len(it->cross_size);
+}
+
+/* Copies *it into the am_flex_resolve item *fx clamped to the envelope, stores its hypothetical main
+ * size in *hyp and returns its clamped cross size. A single test admits the common item (lengths below
+ * 2^29, weights below 4096) straight from registers; any other item, an exact 4096 weight included,
+ * takes lv2_item_clamp, whose clamps are idempotent in the envelope. */
+static inline int64_t lv2_item(const AmFlexWrapItem *it, AmFlexItem *fx, int64_t *hyp) {
     int64_t b = it->main_base, mn = it->main_min, mx = it->main_max, cs = it->cross_size;
     uint32_t g = it->grow, sh = it->shrink;
-    if (((((uint64_t)b | (uint64_t)mn | (uint64_t)mx | (uint64_t)cs) >> 29) | (uint64_t)((g | sh) >> 12)) != 0U) {
-        b = lv2_len(b);
-        mn = lv2_len(mn);
-        mx = lv2_len(mx);
-        cs = lv2_len(cs);
-        g = (uint32_t)lv2_weight(g);
-        sh = (uint32_t)lv2_weight(sh);
+    if (((uint64_t)b | (uint64_t)mn | (uint64_t)mx | (uint64_t)cs | ((uint64_t)(g | sh) << 17)) >
+        (uint64_t)AM_Q4_COORD_MAX) {
+        cs = lv2_item_clamp(it, fx);
+        b = fx->base;
+        mn = fx->min;
+        mx = fx->max;
+    } else {
+        fx->base = b;
+        fx->min = mn;
+        fx->max = mx;
+        fx->grow = (int32_t)g;
+        fx->shrink = (int32_t)sh;
     }
-    fx->base = b;
-    fx->min = mn;
-    fx->max = mx;
-    fx->grow = (int32_t)g;
-    fx->shrink = (int32_t)sh;
+    *hyp = am_clamp_i64(b, mn, mx < mn ? mn : mx);
     return cs;
 }
 
@@ -274,10 +294,16 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
     out_res->line_count = 0U;
     if (n == 0U) return AM_OK;
 
-    int64_t main_gap = lv2_len(cfg->main_gap);
-    int64_t cross_gap = lv2_len(cfg->cross_gap);
-    int64_t c_main = lv2_len(cfg->is_column ? cfg->container_h : cfg->container_w);
-    int64_t c_cross = lv2_len(cfg->is_column ? cfg->container_w : cfg->container_h);
+    int64_t main_gap = cfg->main_gap;
+    int64_t cross_gap = cfg->cross_gap;
+    int64_t c_main = cfg->is_column ? cfg->container_h : cfg->container_w;
+    int64_t c_cross = cfg->is_column ? cfg->container_w : cfg->container_h;
+    if ((((uint64_t)main_gap | (uint64_t)cross_gap | (uint64_t)c_main | (uint64_t)c_cross) >> 29) != 0U) {
+        main_gap = lv2_len(main_gap);
+        cross_gap = lv2_len(cross_gap);
+        c_main = lv2_len(c_main);
+        c_cross = lv2_len(c_cross);
+    }
 
     /* Clamped items (lv2_item); each line hands its contiguous slice straight to am_flex_resolve. */
     AmFlexItem fx[AM_FLEX_WRAP_MAX_ITEMS];
@@ -293,7 +319,8 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
         line_len[0] = n;
         int64_t mx_c = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            int64_t cs = lv2_item(&items[i], &fx[i]);
+            int64_t hyp;
+            int64_t cs = lv2_item(&items[i], &fx[i], &hyp);
             fx_cross[i] = cs;
             if (cs > mx_c) mx_c = cs;
         }
@@ -301,36 +328,29 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
         n_lines = 1U;
     } else {
         uint32_t cur_start = 0U;
-        uint32_t cur_len = 0U;
         int64_t  cur_main = 0;
         int64_t  cur_cross = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            int64_t cs = lv2_item(&items[i], &fx[i]);
+            int64_t hyp;
+            int64_t cs = lv2_item(&items[i], &fx[i], &hyp);
             fx_cross[i] = cs;
-            int64_t mx = fx[i].max < fx[i].min ? fx[i].min : fx[i].max;
-            int64_t hyp = am_clamp_i64(fx[i].base, fx[i].min, mx);
-            int64_t add = (cur_len > 0U) ? (main_gap + hyp) : hyp;
-            if (cur_len > 0U && cur_main + add > c_main) {
+            if (i > cur_start && cur_main + main_gap + hyp > c_main) {
                 line_start[n_lines] = cur_start;
-                line_len[n_lines] = cur_len;
+                line_len[n_lines] = i - cur_start;
                 line_cross[n_lines] = cur_cross;
                 n_lines += 1U;
                 cur_start = i;
-                cur_len = 1U;
                 cur_main = hyp;
                 cur_cross = cs;
             } else {
-                cur_len += 1U;
-                cur_main += add;
+                cur_main += (i > cur_start) ? main_gap + hyp : hyp;
                 if (cs > cur_cross) cur_cross = cs;
             }
         }
-        if (cur_len > 0U) {
-            line_start[n_lines] = cur_start;
-            line_len[n_lines] = cur_len;
-            line_cross[n_lines] = cur_cross;
-            n_lines += 1U;
-        }
+        line_start[n_lines] = cur_start;
+        line_len[n_lines] = n - cur_start;
+        line_cross[n_lines] = cur_cross;
+        n_lines += 1U;
     }
 
     /* Step 2: Cross-axis line positioning & align-content */
@@ -403,33 +423,32 @@ int am_flex_wrap_layout(const AmFlexWrapCfg *cfg,
 
         int64_t m_pos = 0, slot = 0, thr = 0;
         lv2_justify(cfg->justify_content, c_main - used_main, ln, &m_pos, &slot, &thr);
-        /* Item k advances by its size plus step_lo + 1 while k < thr, else step_lo. */
+        /* Item k advances by its size plus step_lo, plus 1 while k < thr (a branch-free compare). */
         int64_t step_lo = main_gap + slot;
-        int64_t step_hi = step_lo + 1;
 
         int64_t c_pos = line_cross_pos[l];
         int64_t c_sz = line_cross[l];
+        AmFlexWrapRect *r = &out_rects[st];
+        const int64_t *cr = &fx_cross[st];
         /* Separate column and row loops keep the orientation test out of the item loop. Items with
          * no cross size of their own take the line's cross size. */
         if (cfg->is_column) {
             for (uint32_t k = 0; k < ln; ++k) {
-                AmFlexWrapRect *r = &out_rects[st + k];
-                r->x = c_pos;
-                r->y = m_pos;
-                r->w = fx_cross[st + k] > 0 ? fx_cross[st + k] : c_sz;
-                r->h = fx_sizes[k];
-                r->line_idx = l;
-                m_pos += fx_sizes[k] + ((int64_t)k < thr ? step_hi : step_lo);
+                r[k].x = c_pos;
+                r[k].y = m_pos;
+                r[k].w = cr[k] > 0 ? cr[k] : c_sz;
+                r[k].h = fx_sizes[k];
+                r[k].line_idx = l;
+                m_pos += fx_sizes[k] + step_lo + ((int64_t)k < thr);
             }
         } else {
             for (uint32_t k = 0; k < ln; ++k) {
-                AmFlexWrapRect *r = &out_rects[st + k];
-                r->x = m_pos;
-                r->y = c_pos;
-                r->w = fx_sizes[k];
-                r->h = fx_cross[st + k] > 0 ? fx_cross[st + k] : c_sz;
-                r->line_idx = l;
-                m_pos += fx_sizes[k] + ((int64_t)k < thr ? step_hi : step_lo);
+                r[k].x = m_pos;
+                r[k].y = c_pos;
+                r[k].w = fx_sizes[k];
+                r[k].h = cr[k] > 0 ? cr[k] : c_sz;
+                r[k].line_idx = l;
+                m_pos += fx_sizes[k] + step_lo + ((int64_t)k < thr);
             }
         }
     }
