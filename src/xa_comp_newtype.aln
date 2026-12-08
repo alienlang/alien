@@ -1012,12 +1012,30 @@
       ((and (equal pfx "!") (null aff))
        (error (cat "Type error: !" (cat n (cat " is not a unique type: newtype " (cat n (cat " erases to "
          (cat (format-sexp (car rep)) ", which has no unique form"))))))))
-      ((and (equal pfx "&") (null aff))
-       (error (cat "Type error: &" (cat n (cat " is not a borrow type: newtype " (cat n (cat " erases to "
-         (cat (format-sexp (car rep)) ", which has no borrowed form"))))))))
+      ((equal pfx "&")
+       (let ((amp (if (pairp rep) (xa-nt-amp-base (car rep)) nil)))
+         (if (null amp)
+           (error (cat "Type error: &" (cat n (cat " is not a borrow type: newtype " (cat n (cat " erases to "
+             (cat (format-sexp (car rep)) ", which has no borrowed form")))))))
+           (list '__xa_ntb raw amp))))
       ((null aff) raw)
-      ((equal pfx "&") (list '__xa_ntb raw (xa-nt-amp-of (car rep))))
       (t (list '__xa_ntu raw (car rep))))))
+
+;; The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+;; base that is not a symbol or a proper application headed by one.
+(def xa-nt-bang-of (b)
+  (cond
+    ((and (symbolp b) (not (null b))) (sym (cat "!" (str b))))
+    ((and (pairp b) (xa-proper-list-p b) (symbolp (car b)) (not (null (car b)))) (cons (sym (cat "!" (str (car b)))) (cdr b)))
+    (t nil)))
+
+;; The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+;; well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+(def xa-nt-amp-base (raw)
+  (if (xa-nt-affine-raw-p raw)
+    (xa-nt-amp-of raw)
+    (let ((bang (xa-nt-bang-of raw)))
+      (if (and (not (null bang)) (xa-bor-valid-bang-p bang)) (xa-nt-amp-of bang) nil))))
 
 ;; Newtype name and prefix of a type head symbol (`Buf`, `!Buf`, `&Buf`), as `(n . pfx)`, or nil.
 (def xa-nt-head-ref (h stbl)
@@ -1133,30 +1151,42 @@
 (def xa-nt-rw-forms (forms stbl)
   (if (null (xa-sb-has-p " ?nt" stbl)) forms (xa-nt-rw-list forms stbl nil)))
 
-;; Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+;; Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+;; borrowed form) in stypes `st`, else nil.
 (def xa-nt-affine-acc-name (hn ns st)
   (cond
     ((null ns) nil)
     ((let* ((n (car ns))
             (m (xa-sb-get-val (cat " ?ntmeta:" n) st))
             (rep (xa-nt-rep n st)))
-       (and (pairp rep) (nth 2 rep) (pairp m) (equal hn (cat n (cat "-" (nth 4 m))))))
+       (and (pairp rep) (pairp m) (equal hn (cat n (cat "-" (nth 4 m))))
+         (or (nth 2 rep) (not (null (xa-nt-amp-base (car rep)))))))
      (car ns))
     (t (xa-nt-affine-acc-name hn (cdr ns) st))))
 
-;; True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-;; builtin operand) it projects that variable in borrow mode instead of consuming it.
-(def xa-nt-proj-call-p (a st)
+;; True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+(def xa-nt-proj-step-p (a st)
   (and (pairp a) (symbolp (car a)) (not (null (car a))) (pairp (cdr a)) (null (cdr (cdr a)))
-    (symbolp (nth 1 a)) (not (null (nth 1 a)))
     (not (null (xa-nt-affine-acc-name (str (car a)) (xa-sb-get-val " ?nt_names" st) st)))))
+
+;; Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+(def xa-nt-proj-root (a st)
+  (cond
+    ((null (xa-nt-proj-step-p a st)) nil)
+    ((and (symbolp (nth 1 a)) (not (null (nth 1 a)))) (nth 1 a))
+    (t (xa-nt-proj-root (nth 1 a) st))))
+
+;; True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+;; read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+(def xa-nt-proj-call-p (a st)
+  (not (null (xa-nt-proj-root a st))))
 
 ;; Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
 (def xa-nt-unproj-args (args st acc)
   (cond
     ((or (null st) (null (xa-sb-has-p " ?nt" st))) args)
     ((null (pairp args)) (xa-rev-prepend acc args))
-    ((xa-nt-proj-call-p (car args) st) (xa-nt-unproj-args (cdr args) st (cons (nth 1 (car args)) acc)))
+    ((xa-nt-proj-call-p (car args) st) (xa-nt-unproj-args (cdr args) st (cons (xa-nt-proj-root (car args) st) acc)))
     (t (xa-nt-unproj-args (cdr args) st (cons (car args) acc)))))
 
 ;; Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type

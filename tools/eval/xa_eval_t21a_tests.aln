@@ -259,6 +259,35 @@
         "(newtype UserId i64) (def f ((u &UserId)) -> i64 0) 1"
         "Type error: &userid is not a borrow type: newtype userid erases to i64, which has no borrowed form"
         env)
+      (xae-assert-err-msg "t24-diag-14-bang-plain-container"
+        "(newtype Scores f64-vec) (def f ((u !Scores)) -> i64 0) 1"
+        "Type error: !scores is not a unique type: newtype scores erases to f64-vec, which has no unique form"
+        env)
+      (xae-assert-run "t24-amp-plain-container-bases"
+        "(newtype Names (vec str)) (newtype Ids i64-vec) (newtype Tab (map str i64)) (newtype Text strbuf)
+         (def- nn ((n &Names)) -> i64 (vec-len (names-val n)))
+         (def- il ((m &Ids)) -> i64 (i64-vec-len (ids-val m)))
+         (def- tg ((m &Tab)) -> i64 (map-get-or (tab-val m) \"a\" 0))
+         (def- relend ((n &Names)) -> i64 (+ (nn n) (nn n)))
+         (list (relend (make-names (vec \"a\" \"b\"))) (il (make-ids (i64-vec-make 3 0)))
+               (tg (make-tab (put (map) \"a\" 7)))))"
+        (list 4 3 7)
+        env)
+      (xae-assert-run "t24-qq-pack-dyn-macro"
+        "(trait (Get a) (get-v ((x a)) -> i64))
+         (impl (Get i64) (def get-v ((x i64)) -> i64 (+ x 1)))
+         (defmacro pk (e) `(pack-dyn Get ,e))
+         (defmacro pkt (tr e) `(pack-dyn ,tr ,e))
+         (list (get-v (pk 41)) (get-v (pkt Get 1)))"
+        (list 42 2)
+        env)
+      (xae-assert-err-msg "t24-qq-pack-dyn-unknown-trait"
+        "(trait (Get a) (get-v ((x a)) -> i64))
+         (impl (Get i64) (def get-v ((x i64)) -> i64 (+ x 1)))
+         (defmacro pkt (tr e) `(pack-dyn ,tr ,e))
+         (get-v (pkt Nope 1))"
+        "Type error: unknown trait nope in a dyn type"
+        env)
       (xae-assert-err-msg "t21a-diag-14-bang-param-non-fbip"
         "(newtype (Id a) i64) (def f ((u (!Id str))) -> i64 0) 1"
         "Type error: !id is not a unique type: newtype id erases to i64, which has no unique form"
