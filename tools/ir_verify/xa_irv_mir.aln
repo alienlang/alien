@@ -1692,19 +1692,22 @@
               (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
               (nrslots (if fp (xav-amir-rmw-rslots op roff src amask aux nfx rslots fpm cd) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
-      ;; Float/SIMD stores (96/98/107/115/122/128/151): mark fully covered tracked AIR stack slots (<= -16) raw (t) while preserving partially covered 'uninit/'adr
+      ;; Float/SIMD stores (96/98/107/115/122/128/151): mark fully covered tracked AIR stack slots (<= -16) raw (t) while preserving partially covered 'uninit/'adr;
+      ;; an aligned 8-byte movsd store (96) fully overwrites a `'clob` dead spill slot with an XMM value (which never holds a call-clobbered GPR), clearing `'clob` to `t` (or `'adr` if `cd.k57`).
       ((96 98 107 115 122 128 151)
        (let* ((base (xav-i1 ins))
               (off (xav-i2 ins))
               (width (case op (115 4) (96 8) ((98 151) 16) (else 32)))
               (be (xav-fp-base-ea base rsp framed fpm)))
          (if (and framed (numberp be))
-           (let* ((roff (fx+ (fx+ be off) 8))
-                  (r1 (xav-amir-taint-store-range roff (fx+ roff width) rslots)))
-             (values vk (if (not (xav-cd-k57-p cd))
-                          r1
-                          (xav-amir-adr-store-range (xav-align-down-8 roff) (fx+ roff width) r1))
-                     nfx))
+           (let ((roff (fx+ (fx+ be off) 8)))
+             (if (and (fx= op 96) (fx= (fxand roff 7) 0) (fx<= roff -16))
+               (values vk (xav-rs-put rslots roff (if (xav-cd-k57-p cd) 'adr t)) nfx)
+               (let ((r1 (xav-amir-taint-store-range roff (fx+ roff width) rslots)))
+                 (values vk (if (not (xav-cd-k57-p cd))
+                              r1
+                              (xav-amir-adr-store-range (xav-align-down-8 roff) (fx+ roff width) r1))
+                         nfx))))
            (values vk rslots nfx))))
       (else
        (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
