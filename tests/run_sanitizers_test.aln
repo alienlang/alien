@@ -54,14 +54,38 @@
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
         "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; The DotProd unit's architecture flags on this host, as the Makefile's MLM_ISA_DOTPROD gives them (none off
-;; AArch64; -mcpu=generic too on Apple).
-(def- mlm-dotprod-isa () -> (list str) (!io !exec)
+;; An ml_mobile unit's architecture flags on this host, as the Makefile's MLM_ISA and MLM_ISA_DOTPROD give them:
+;; none off AArch64; -march=armv8-a, or -march=armv8.2-a+dotprod for the DotProd unit; -mcpu=generic too on Apple.
+(def- mlm-isa ((dotprod bool)) -> (list str) (!io !exec)
+  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+        (march (if dotprod "-march=armv8.2-a+dotprod" "-march=armv8-a")))
+    (cond
+      ((equal m "aarch64") (list march))
+      ((equal m "arm64") (list "-mcpu=generic" march))
+      (t nil))))
+
+;; The ml_mobile tiers fenv_test runs on this host: scalar; on AArch64 also neon, and dotprod when the CPU reports
+;; DotProd (/proc/cpuinfo asimddp on Linux, /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd on Apple).
+(def- mlm-tiers () -> (list str) (!io !fs-ro !exec)
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (cond
-      ((equal m "aarch64") (list "-march=armv8.2-a+dotprod"))
-      ((equal m "arm64") (list "-mcpu=generic" "-march=armv8.2-a+dotprod"))
-      (t nil))))
+      ((equal m "aarch64")
+       (if (and (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " asimddp"))
+         (list "scalar" "neon" "dotprod")
+         (list "scalar" "neon")))
+      ((equal m "arm64")
+       (let ((r (if (sh/exec-p "/usr/sbin/sysctl") (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_DotProd") "") nil)))
+         (if (and (not (null r)) (fx= (at r 0) 0) (equal (s/trim (at r 1)) "1")) (list "scalar" "neon" "dotprod") (list "scalar" "neon"))))
+      (t (list "scalar")))))
+
+;; One fenv_test run check per tier.
+(def- mlm-fenv-checks ((wd str) (t0 Tier) (tiers (list str))) -> (list Check)
+  (if (null tiers)
+    nil
+    (cons (make-check (vec (cat (tier-name t0) (cat " ml_mobile fenv_test " (car tiers))) (list (art wd t0 "ampk_fenv_test") (car tiers))
+                           (san-env) nil 120)
+                      "[PASS] fenv")
+          (mlm-fenv-checks wd t0 (cdr tiers)))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -120,11 +144,11 @@
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
-               (append (tier-base t0) (append (mlm-flags) (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
-                                                                "-o" (art wd t0 "ampk_fenv.o"))))
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
+                                                                                      "-o" (art wd t0 "ampk_fenv.o")))))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-dotprod-isa) (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa t) (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
                                                                                           "-o" (art wd t0 "ampk_tier_dotprod.o")))))
                nil nil 300))))
 
@@ -172,15 +196,14 @@
 
 ;; Run checks of one tier: Stage-0 --self-test, the ml_mobile FP-environment test, the Stage-0 evaluation smokes, and
 ;; every Touch harness.
-(def- run-checks ((wd str) (t0 Tier)) -> (list Check) !fs-ro
+(def- run-checks ((wd str) (t0 Tier)) -> (list Check) (!io !fs-ro !exec)
   (let ((vm (art wd t0 "stage0_vm"))
         (nm (tier-name t0)))
     (cons (make-check (vec (cat nm " stage0_vm --self-test") (list vm "--self-test") (san-env) nil 300)
                       "[stage0_vm --self-test] PASS")
-          (cons (make-check (vec (cat nm " ml_mobile fenv_test") (list (art wd t0 "ampk_fenv_test")) (san-env) nil 120)
-                            "[PASS] fenv")
-                (append (smoke-checks vm nm (stage0-smokes) nil)
-                        (touch-checks wd t0 (touch-harnesses) nil))))))
+          (append (mlm-fenv-checks wd t0 (mlm-tiers))
+                  (append (smoke-checks vm nm (stage0-smokes) nil)
+                          (touch-checks wd t0 (touch-harnesses) nil))))))
 
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
 ;; Valgrind), or nil when valgrind or that tier is unavailable.
@@ -236,9 +259,9 @@
                   ((eq kind 'compile) (compile-specs wd t0))
                   ((eq kind 'link)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa nil) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
-                                                                                                  "-o" (art wd t0 "ampk_fenv_test")))))
+                                                                                                  "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
                          (link-specs wd t0 (touch-harnesses) nil)))
                   (t (run-checks wd t0))))))))
