@@ -61,6 +61,8 @@
     (print "  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     (print "  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     (print "  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
+    (print "  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
+    (print "  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
     (print "  --lean <path>        Explicit lean4 binary path for --self-test")
     (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
     (print "  --stats              Print LEAN stats line")
@@ -114,6 +116,10 @@
          (xal-take-str a rest opts "module"))
         ((equal a "--roots")
          (xal-take-str a rest opts "roots"))
+        ((equal a "--emit-prelude")
+         (xal-parse-args-loop rest (put opts "emit-prelude" t)))
+        ((equal a "--import-prelude")
+         (xal-parse-args-loop rest (put opts "import-prelude" t)))
         ((equal a "--lean")
          (xal-take-str a rest opts "lean"))
         ((equal a "--jobs")
@@ -173,7 +179,9 @@
            (let ((mod-name (get-or opts "module" "AlienExtracted"))
                  (out-path (get-or opts "out" nil))
                  (want-stats (get-or opts "stats" nil)))
-             (bind (ok res dcnt lcnt) (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name nil roots)
+             (bind (ok res dcnt lcnt)
+               (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                 (if (get opts "import-prelude") 'open nil) roots)
                (if (null ok)
                  (xal-err res)
                  (let* ((ms (xal-ms-since t0))
@@ -190,7 +198,17 @@
                            nil)))
                      0)))))))))))
 
-;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+(def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs)
+  (let ((out-path (get-or opts "out" nil))
+        (res (xal-emit-prelude-standalone)))
+    (progn
+      (if (not (null out-path))
+        (write-file out-path res)
+        (xal-write-stdout res))
+      0)))
+
+;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv))))
@@ -205,4 +223,5 @@
             (cond
               ((get opts "help") (xal-print-help))
               ((get opts "self-test") (xal-run-self-test opts))
+              ((get opts "emit-prelude") (xal-run-emit-prelude opts))
               (t (xal-run-extract-file opts)))))))))

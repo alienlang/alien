@@ -17,6 +17,7 @@ set_option linter.unusedSectionVars false
 
 namespace AlienDbExtractedProof
 
+open AlienPrelude
 open AlienDbExtracted
 
 variable [AValModel]
