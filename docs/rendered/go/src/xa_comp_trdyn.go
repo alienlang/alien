@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -193,13 +193,26 @@ func xaTrdynUnref(ty any) any {
 	}
 }
 
-// Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+// Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+// byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+// and a binding list always starts with `(`).
 func xaTrdynNameTrait(nm any) any {
-	bar := stringFind(nm, "|", 5)
-	if (bar < 0) {
-		return alSub(nm, 5, alLen(nm))
+	if ((alLen(nm) > 6) && alEqual(alAt(nm, 5), 124)) {
+		c := stringFind(nm, ":", 6)
+		n := func() any { if (c > 6) { return xaTrKNum(nm, 6, c, 0) }; return -1 }()
+		e := (c + (1 + n))
+		if ((n < 0) || (e > alLen(nm))) {
+			return alSub(nm, 5, alLen(nm))
+		} else {
+			return alSub(nm, (c + 1), e)
+		}
 	} else {
-		return alSub(nm, 5, bar)
+		bar := stringFind(nm, "|(", 5)
+		if (bar < 0) {
+			return alSub(nm, 5, alLen(nm))
+		} else {
+			return alSub(nm, 5, bar)
+		}
 	}
 }
 
@@ -323,9 +336,22 @@ func xaTrdynInsBind(b any, xs any, acc any) any {
 	}
 }
 
-// Nominal struct name of a parsed spec.
+// Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+// trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+// prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+// dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 func xaTrdynNomName(tlow any, binds any) any {
-	return alCat(" dyn:", alCat(tlow, xaTrdynBindsKey(binds)))
+	if alTruthy(xaTrdynPlainTraitP(tlow)) {
+		return alCat(" dyn:", alCat(tlow, xaTrdynBindsKey(binds)))
+	} else {
+		return alCat(" dyn:|", alCat(xaTrKlen(tlow), xaTrdynBindsKey(binds)))
+	}
+}
+
+// Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+// `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+func xaTrdynPlainTraitP(tlow any) any {
+	return ((alLen(tlow) > 0) && (!(alEqual(alAt(tlow, 0), 124))) && (stringFind(tlow, "|(", 0) < 0))
 }
 
 // The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
@@ -1252,7 +1278,7 @@ func xaTrdynChkPackBinds(binds any, tlow any, c any, tdisp any, cshow any, spec 
 		return true
 	} else {
 		ident := xaTrTyIdent(c)
-		ab := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("ab:", alCat(tlow, alCat("|", ident))), ctx) }()
+		ab := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("ab:", xaTrK2(tlow, ident)), ctx) }()
 		hit0 := func() any { if (ab == nil) { return nil }; return xaTrdynBindOf(alHead(alHead(binds)), alTail(ab)) }()
 		hit := func() any { if alTruthy(hit0) { return hit0 }; return xaTrdynProjBind(alHead(alHead(binds)), c, ctx) }()
 		want := alTail(alHead(binds))
@@ -1454,7 +1480,7 @@ func xaTrdynFreeImplsP(tls any, head any, ctx any) any {
 	if (tls == nil) {
 		return true
 	} else {
-		pr := xaAvlGet(alCat("p:", alCat(alHead(tls), alCat("|", head))), ctx)
+		pr := xaAvlGet(alCat("p:", xaTrK2(alHead(tls), head)), ctx)
 		return alAnd(
 			pr,
 			func() any {
@@ -1543,7 +1569,7 @@ func xaTrdynDispTy(dty any, tlow any, tps any, ctx any) any {
 			(xaTrAbsP(tps) == nil) &&
 			alTruthy(xaTrTyOpenP(dty, tps)) &&
 			(!(xaTrTyHead(dty) == nil))) {
-			return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", xaTrTyHead(dty)))), ctx)
+			return xaAvlGet(alCat("p:", xaTrK2(tlow, xaTrTyHead(dty))), ctx)
 		} else {
 			return nil
 		}

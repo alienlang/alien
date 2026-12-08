@@ -321,20 +321,20 @@ xa_trxu_pp_recs(Tlow, Recs, Acc) ->
         end
     end.
 
-%% Adds one Wave-T11 `p:<trait>|<ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
+%% Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
 xa_trxu_p_rec(K, Rec, Ctx, Acc) ->
-    Bar = string_find(K, "|", 0),
-    Tlow = case (Bar > 2) of
-        true -> al_sub(K, 2, Bar);
-        false -> ""
+    Parts = xa_tr_k2_split(K, 2),
+    Tlow = case (Parts =:= nil orelse Parts =:= []) of
+        true -> "";
+        false -> al_car(Parts)
     end,
     Trec = xa_trmp_trec(Tlow, Ctx),
-    case ((Bar < 0) orelse
+    case ((Parts =:= nil orelse Parts =:= []) orelse
         (Trec =:= nil orelse Trec =:= []) orelse
         al_truthy(xa_trmp_mp_trec_p(Trec)) orelse
         al_null(al_pairp(al_nth(2, Rec)))) of
         true -> Acc;
-        false -> al_cons([Tlow, xa_tr_zenc(al_sub(K, (Bar + 1), al_len(K))), [al_nth(2, Rec)], al_nth(0, Rec)], Acc)
+        false -> al_cons([Tlow, xa_tr_zenc(al_cdr(Parts)), [al_nth(2, Rec)], al_nth(0, Rec)], Acc)
     end.
 
 %% Lowercase, list-shaped impl variables `(("a" "ord") ...)` of a `((name . traits) ...)` declaration.
@@ -551,7 +551,7 @@ xa_trxu_plan_xu(Forms, Dtab, Privmap, Ctx, Ts, Fs) ->
 %% Seeds one sibling default-method record into Pass A's trait table: `td:<trait>|<method>` -> `(template owner)`,
 %% or for a refusal `tdn:<trait>|<method>` -> reason, read by `xa-trxu-inherit-x`.
 xa_trxu_seed_tdef(F, Ctx) ->
-    K = (al_nth(1, F) ++ ("|" ++ al_nth(2, F))),
+    K = xa_tr_k2(al_nth(1, F), al_nth(2, F)),
     case (xa_trxu_head(F) =:= "__xa_tdef_meta") of
         true -> xa_avl_put(("td:" ++ K), [xa_trxu_tdef_name(al_nth(1, F), al_nth(2, F)), al_nth(3, F)], Ctx);
         false -> xa_avl_put(("tdn:" ++ K), al_nth(3, F), Ctx)
@@ -562,7 +562,7 @@ xa_trxu_seed_tdef(F, Ctx) ->
 %% own parameters, so Pass B instantiates the template at the impl's types and every instance is checked like local
 %% code. A refused default and a defaulted method no record covers are errors.
 xa_trxu_inherit_x(Mrec, Tlow, Tp, Tdisp, Tycomp, Tydisp, Tysym, Hps, Ctx) ->
-    K = (Tlow ++ ("|" ++ xa_tr_base_name(al_nth(0, Mrec)))),
+    K = xa_tr_k2(Tlow, xa_tr_base_name(al_nth(0, Mrec))),
     Hit = xa_avl_get(("td:" ++ K), Ctx),
     Nh = case (Hit =:= nil orelse Hit =:= []) of
         true -> xa_avl_get(("tdn:" ++ K), Ctx);
@@ -598,7 +598,7 @@ xa_trxu_param_syms(Ps, Acc) ->
 
 %% Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record.
 xa_trxu_tdef_known_p(Tlow, M, Ctx) ->
-    xa_sb_has_p(("td:" ++ (Tlow ++ ("|" ++ xa_tr_base_name(M)))), Ctx).
+    xa_sb_has_p(("td:" ++ xa_tr_k2(Tlow, xa_tr_base_name(M))), Ctx).
 
 %% Rewrites a list of Wave-T14/T18E records into the Wave-T14 import shape `(__xa_tgen_meta <name> t <def> <links>
 %% <frees>)`, one per transported template (the link list rides on a group's first template); refusals are dropped
@@ -652,7 +652,7 @@ xa_trxu_seed_b(Recs, Ctx) ->
                 case (H =:= "__xa_pimpl_meta") of
                     true -> xa_trxu_owners(al_nth(6, R), al_nth(5, R), xa_trxu_seed_pimpl(R, Ctx));
                     false -> case (H =:= "__xa_pimpl_none") of
-                        true -> xa_avl_put(("pn:" ++ (al_nth(1, R) ++ ("|" ++ al_nth(2, R)))), al_nth(3, R), Ctx);
+                        true -> xa_avl_put(("pn:" ++ xa_tr_k2(al_nth(1, R), al_nth(2, R))), al_nth(3, R), Ctx);
                         false -> case ((H =:= "__xa_tdef_meta") andalso (al_len(al_nth(3, R)) > 0)) of
                             true -> xa_avl_put(("io:" ++ xa_tgx_def_name(al_nth(4, R))), al_nth(3, R), Ctx);
                             false -> Ctx
@@ -685,10 +685,13 @@ xa_trxu_seed_pimpl(R, Ctx) ->
 xa_trxu_seed_p1(Tlow, Targets, Ivars, Ctx) ->
     Tysym = al_car(Targets),
     Chead = xa_tr_ty_head(Tysym),
-    Pkey = ("p:" ++ (Tlow ++ ("|" ++ case (Chead =:= nil orelse Chead =:= []) of
-    true -> "";
-    false -> Chead
-end))),
+    Pkey = ("p:" ++ xa_tr_k2(
+    Tlow,
+    case (Chead =:= nil orelse Chead =:= []) of
+        true -> "";
+        false -> Chead
+    end
+)),
     case ((Chead =:= nil orelse Chead =:= []) orelse
         al_null((is_list(Tysym) andalso Tysym =/= [])) orelse
         al_null(xa_trxu_sym_list_p(al_cdr(Tysym))) orelse
@@ -806,7 +809,7 @@ xa_trxu_split_pp(Recs, Comp, Hit, Acc) ->
 
 %% The refusal reason a sibling recorded for its parameterized impl of a trait at a component, or nil.
 xa_trxu_pimpl_refusal(Tlow, Comp, Ctx) ->
-    H = xa_avl_get(("pn:" ++ (Tlow ++ ("|" ++ Comp))), Ctx),
+    H = xa_avl_get(("pn:" ++ xa_tr_k2(Tlow, Comp)), Ctx),
     case (H =:= nil orelse H =:= []) of
         true -> nil;
         false -> al_cdr(H)

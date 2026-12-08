@@ -817,7 +817,7 @@ fn xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag() -> Val {
         vec![sym("lbl"), "r6_tco"],
         vec![sym("stp-pre"), 29, 30, 31, -2],
         vec![sym("mov-rr"), 29, 31],
-        vec![sym("bl"), "rt_str_range_to_sym"],
+        vec![sym("bl"), "rt_b_cons"],
         vec![sym("str-x"), 31, 28, 224],
         vec![sym("ldur-x"), 19, 29, -16],
         vec![sym("mov-rr"), 31, 29],
@@ -841,7 +841,8 @@ fn xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag() -> Val {
     ]
 }
 
-/// Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+/// Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+/// caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 // local
 fn xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco: Val) -> Val {
     let tco_esc_ir = vec![
@@ -849,13 +850,24 @@ fn xa_be_a64_r6_codegen_selftest_tco_esc_out(fr_tco: Val) -> Val {
         vec![sym("stp-pre"), 29, 30, 31, -2],
         vec![sym("mov-rr"), 29, 31],
         vec![sym("add-i"), 0, 29, 16],
-        vec![sym("bl"), "rt_str_range_to_sym"],
+        vec![sym("bl"), "rt_b_cons"],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let tco_raise_ir = vec![
+        vec![sym("lbl"), "r6_tco_raise"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("bl"), "rt_b_vec_ref"],
+        vec![sym("str-x"), 31, 28, 224],
+        vec![sym("ldur-x"), 19, 29, -16],
         vec![sym("mov-rr"), 31, 29],
         vec![sym("ldp-post"), 29, 30, 31, 2],
         vec![sym("ret")]
     ];
     let tco_esc_out = xa_be_a64_peep_sibling_tco(tco_esc_ir, fr_tco, None, None);
-    tco_esc_out
+    xa_append_fast(tco_esc_out, xa_be_a64_peep_sibling_tco(tco_raise_ir, fr_tco, None, None))
 }
 
 /// Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
@@ -1015,9 +1027,17 @@ fn xa_be_a64_r6_codegen_selftest_cold_call_shrink_wrap(kt_out: Val, tag_out: Val
             (xa_be_a64_ir_count_op_loop(mv_keep_out, sym("str-x"), 0) == 1)
         )
     );
-    let ok_tco = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_out, vec![sym("b"), "rt_str_range_to_sym"]))) {
+    let ok_tco = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_out, vec![sym("b"), "rt_b_cons"]))) {
         if (!(al_truthy(&(xa_be_a64_ir_has_op_p(tco_out, sym("bl")))))) {
-            xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("bl"), "rt_str_range_to_sym"])
+            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("bl"), "rt_b_cons"]))) {
+                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("bl"), "rt_b_vec_ref"]))) {
+                    (!(al_truthy(&(xa_be_a64_ir_has_exact_op_p(tco_esc_out, vec![sym("b"), "rt_b_vec_ref"])))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }

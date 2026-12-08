@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 137 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -29,6 +29,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -72,13 +75,24 @@ def xa_trdyn_unref(ty):
     else:
         return ty
 
-# Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+# Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+# byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+# and a binding list always starts with `(`).
 def xa_trdyn_name_trait(nm):
-    bar = string_find(nm, "|", 5)
-    if (bar < 0):
-        return al_sub(nm, 5, al_len(nm))
+    if ((al_len(nm) > 6) and al_equal(al_at(nm, 5), 124)):
+        c = string_find(nm, ":", 6)
+        n = (xa_tr_k_num(nm, 6, c, 0) if (c > 6) else -1)
+        e = (c + (1 + n))
+        if ((n < 0) or (e > al_len(nm))):
+            return al_sub(nm, 5, al_len(nm))
+        else:
+            return al_sub(nm, (c + 1), e)
     else:
-        return al_sub(nm, 5, bar)
+        bar = string_find(nm, "|(", 5)
+        if (bar < 0):
+            return al_sub(nm, 5, al_len(nm))
+        else:
+            return al_sub(nm, 5, bar)
 
 # Parses a dyn spec `T` or `(T E ... (= (A) Ty) ...)` into `(tlow effect-args bindings)`.
 def xa_trdyn_spec_parse(spec):
@@ -172,9 +186,23 @@ def xa_trdyn_ins_bind(b, xs, acc):
     else:
         return xa_trdyn_ins_bind(b, tail(xs), cons(head(xs), acc))
 
-# Nominal struct name of a parsed spec.
+# Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+# trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+# prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+# dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 def xa_trdyn_nom_name(tlow, binds):
-    return (" dyn:" + (tlow + xa_trdyn_binds_key(binds)))
+    if al_truthy(xa_trdyn_plain_trait_p(tlow)):
+        return (" dyn:" + (tlow + xa_trdyn_binds_key(binds)))
+    else:
+        return (" dyn:|" + (xa_tr_klen(tlow) + xa_trdyn_binds_key(binds)))
+
+# Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+# `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+def xa_trdyn_plain_trait_p(tlow):
+    return (
+        al_bool((al_len(tlow) > 0)) and
+        (al_bool((not al_equal(al_at(tlow, 0), 124))) and al_bool((string_find(tlow, "|(", 0) < 0)))
+    )
 
 # The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
 def xa_trdyn_nom_type(nm, args):
@@ -895,7 +923,7 @@ def xa_trdyn_chk_pack_binds(binds, tlow, c, tdisp, cshow, spec, ctx):
         return True
     else:
         ident = xa_tr_ty_ident(c)
-        ab = (None if (ident is None) else xa_avl_get(("ab:" + (tlow + ("|" + ident))), ctx))
+        ab = (None if (ident is None) else xa_avl_get(("ab:" + xa_tr_k2(tlow, ident)), ctx))
         hit0 = (None if (ab is None) else xa_trdyn_bind_of(head(head(binds)), tail(ab)))
         hit = (hit0 if al_truthy(hit0) else xa_trdyn_proj_bind(head(head(binds)), c, ctx))
         want = tail(head(binds))
@@ -1072,7 +1100,7 @@ def xa_trdyn_free_impls_p(tls, head_2, ctx):
     if (tls is None):
         return True
     else:
-        pr = xa_avl_get(("p:" + (head(tls) + ("|" + head_2))), ctx)
+        pr = xa_avl_get(("p:" + xa_tr_k2(head(tls), head_2)), ctx)
         return (
             (
                 xa_trdyn_free_impls_p(tail(tls), head_2, ctx)
@@ -1137,7 +1165,7 @@ def xa_trdyn_unmarks(xs, acc):
 # any other receiver is returned unchanged.
 def xa_trdyn_disp_ty(dty, tlow, tps, ctx):
     pr = (
-        xa_avl_get(("p:" + (tlow + ("|" + xa_tr_ty_head(dty)))), ctx)
+        xa_avl_get(("p:" + xa_tr_k2(tlow, xa_tr_ty_head(dty))), ctx)
         if (pairp(dty) and
             al_truthy(xa_proper_list_p(dty)) and
             (xa_tr_abs_p(tps) is None) and

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 138 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,6 +31,13 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -92,13 +99,28 @@ export function xaTrdynUnref(ty: unknown): unknown {
   }
 }
 
-/** Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix. */
+/**
+ * Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+ * byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+ * and a binding list always starts with `(`).
+ */
 export function xaTrdynNameTrait(nm: unknown): unknown {
-  const bar = stringFind(nm, "|", 5n);
-  if ((bar < 0n)) {
-    return al_sub(nm, 5n, al_len(nm));
+  if (((al_len(nm) > 6n) && al_equal(al_at(nm, 5n), 124n))) {
+    const c = stringFind(nm, ":", 6n);
+    const n = ((c > 6n) ? xaTrKNum(nm, 6n, c, 0n) : -1n);
+    const e = (c + (1n + n));
+    if (((n < 0n) || (e > al_len(nm)))) {
+      return al_sub(nm, 5n, al_len(nm));
+    } else {
+      return al_sub(nm, (c + 1n), e);
+    }
   } else {
-    return al_sub(nm, 5n, bar);
+    const bar = stringFind(nm, "|(", 5n);
+    if ((bar < 0n)) {
+      return al_sub(nm, 5n, al_len(nm));
+    } else {
+      return al_sub(nm, 5n, bar);
+    }
   }
 }
 
@@ -217,9 +239,29 @@ export function xaTrdynInsBind(b: unknown, xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Nominal struct name of a parsed spec. */
+/**
+ * Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+ * trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+ * prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+ * dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
+ */
 export function xaTrdynNomName(tlow: unknown, binds: unknown): unknown {
-  return (" dyn:" + (tlow + xaTrdynBindsKey(binds)));
+  if (al_truthy(xaTrdynPlainTraitP(tlow))) {
+    return (" dyn:" + (tlow + xaTrdynBindsKey(binds)));
+  } else {
+    return (" dyn:|" + (xaTrKlen(tlow) + xaTrdynBindsKey(binds)));
+  }
+}
+
+/**
+ * Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+ * `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+ */
+export function xaTrdynPlainTraitP(tlow: unknown): unknown {
+  return (
+    al_bool((al_len(tlow) > 0n)) &&
+    (al_bool((!(al_equal(al_at(tlow, 0n), 124n)))) && al_bool((stringFind(tlow, "|(", 0n) < 0n)))
+  );
 }
 
 /** The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols). */
@@ -1097,7 +1139,7 @@ export function xaTrdynChkPackBinds(binds: unknown, tlow: unknown, c: unknown, t
     return true;
   } else {
     const ident = xaTrTyIdent(c);
-    const ab = ((ident === null) ? null : xaAvlGet(("ab:" + (tlow + ("|" + ident))), ctx));
+    const ab = ((ident === null) ? null : xaAvlGet(("ab:" + xaTrK2(tlow, ident)), ctx));
     const hit0 = ((ab === null) ? null : xaTrdynBindOf(head(head(binds)), tail(ab)));
     const hit = (al_truthy(hit0) ? hit0 : xaTrdynProjBind(head(head(binds)), c, ctx));
     const want = tail(head(binds));
@@ -1295,7 +1337,7 @@ export function xaTrdynFreeImplsP(tls: unknown, head_2: unknown, ctx: unknown): 
   if ((tls === null)) {
     return true;
   } else {
-    const pr = xaAvlGet(("p:" + (head(tls) + ("|" + head_2))), ctx);
+    const pr = xaAvlGet(("p:" + xaTrK2(head(tls), head_2)), ctx);
     return (
       al_truthy(pr)
         ? (
@@ -1383,7 +1425,7 @@ export function xaTrdynDispTy(dty: unknown, tlow: unknown, tps: unknown, ctx: un
       (xaTrAbsP(tps) === null) &&
       al_truthy(xaTrTyOpenP(dty, tps)) &&
       (!(xaTrTyHead(dty) === null)))
-      ? xaAvlGet(("p:" + (tlow + ("|" + xaTrTyHead(dty)))), ctx)
+      ? xaAvlGet(("p:" + xaTrK2(tlow, xaTrTyHead(dty))), ctx)
       : null
   );
   if ((al_truthy(pr) &&

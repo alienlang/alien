@@ -302,18 +302,18 @@ def xa_trxu_pp_recs(tlow, recs, acc):
     else:
         return xa_trxu_pp_recs(tlow, tail(recs), acc)
 
-# Adds one Wave-T11 `p:<trait>|<ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
+# Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
 def xa_trxu_p_rec(k, rec, ctx, acc):
-    bar = string_find(k, "|", 0)
-    tlow = (al_sub(k, 2, bar) if (bar > 2) else "")
+    parts = xa_tr_k2_split(k, 2)
+    tlow = ("" if (parts is None) else head(parts))
     trec = xa_trmp_trec(tlow, ctx)
-    if ((bar < 0) or
+    if ((parts is None) or
         (trec is None) or
         al_truthy(xa_trmp_mp_trec_p(trec)) or
         (pairp(nth(2, rec)) is None)):
         return acc
     else:
-        return cons([tlow, xa_tr_zenc(al_sub(k, (bar + 1), al_len(k))), [nth(2, rec)], nth(0, rec)], acc)
+        return cons([tlow, xa_tr_zenc(tail(parts)), [nth(2, rec)], nth(0, rec)], acc)
 
 # Lowercase, list-shaped impl variables `(("a" "ord") ...)` of a `((name . traits) ...)` declaration.
 def xa_trxu_pub_ivars(ivs, acc):
@@ -453,7 +453,7 @@ def xa_trxu_plan_xu(forms, dtab, privmap, ctx, ts, fs):
 # Seeds one sibling default-method record into Pass A's trait table: `td:<trait>|<method>` -> `(template owner)`,
 # or for a refusal `tdn:<trait>|<method>` -> reason, read by `xa-trxu-inherit-x`.
 def xa_trxu_seed_tdef(f, ctx):
-    k = (nth(1, f) + ("|" + nth(2, f)))
+    k = xa_tr_k2(nth(1, f), nth(2, f))
     if al_equal(xa_trxu_head(f), "__xa_tdef_meta"):
         return xa_avl_put(("td:" + k), [xa_trxu_tdef_name(nth(1, f), nth(2, f)), nth(3, f)], ctx)
     else:
@@ -464,7 +464,7 @@ def xa_trxu_seed_tdef(f, ctx):
 # own parameters, so Pass B instantiates the template at the impl's types and every instance is checked like local
 # code. A refused default and a defaulted method no record covers are errors.
 def xa_trxu_inherit_x(mrec, tlow, tp, tdisp, tycomp, tydisp, tysym, hps, ctx):
-    k = (tlow + ("|" + xa_tr_base_name(nth(0, mrec))))
+    k = xa_tr_k2(tlow, xa_tr_base_name(nth(0, mrec)))
     hit = xa_avl_get(("td:" + k), ctx)
     nh = (xa_avl_get(("tdn:" + k), ctx) if (hit is None) else None)
     if al_truthy(hit):
@@ -496,7 +496,7 @@ def xa_trxu_param_syms(ps, acc):
 
 # Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record.
 def xa_trxu_tdef_known_p(tlow, m, ctx):
-    return xa_sb_has_p(("td:" + (tlow + ("|" + xa_tr_base_name(m)))), ctx)
+    return xa_sb_has_p(("td:" + xa_tr_k2(tlow, xa_tr_base_name(m))), ctx)
 
 # Rewrites a list of Wave-T14/T18E records into the Wave-T14 import shape `(__xa_tgen_meta <name> t <def> <links>
 # <frees>)`, one per transported template (the link list rides on a group's first template); refusals are dropped
@@ -529,7 +529,7 @@ def xa_trxu_seed_b(recs, ctx):
     else:
         r = head(recs)
         h = xa_trxu_head(r)
-        return xa_trxu_seed_b(tail(recs), (xa_trxu_owners(nth(6, r), nth(5, r), xa_trxu_seed_pimpl(r, ctx)) if al_equal(h, "__xa_pimpl_meta") else (xa_avl_put(("pn:" + (nth(1, r) + ("|" + nth(2, r)))), nth(3, r), ctx) if al_equal(h, "__xa_pimpl_none") else (xa_avl_put(("io:" + xa_tgx_def_name(nth(4, r))), nth(3, r), ctx) if (al_equal(h, "__xa_tdef_meta") and (al_len(nth(3, r)) > 0)) else ctx))))
+        return xa_trxu_seed_b(tail(recs), (xa_trxu_owners(nth(6, r), nth(5, r), xa_trxu_seed_pimpl(r, ctx)) if al_equal(h, "__xa_pimpl_meta") else (xa_avl_put(("pn:" + xa_tr_k2(nth(1, r), nth(2, r))), nth(3, r), ctx) if al_equal(h, "__xa_pimpl_none") else (xa_avl_put(("io:" + xa_tgx_def_name(nth(4, r))), nth(3, r), ctx) if (al_equal(h, "__xa_tdef_meta") and (al_len(nth(3, r)) > 0)) else ctx))))
 
 # Records the owning module of each template of a group (none for a top-level impl).
 def xa_trxu_owners(defs, own, ctx):
@@ -553,7 +553,7 @@ def xa_trxu_seed_pimpl(r, ctx):
 def xa_trxu_seed_p1(tlow, targets, ivars, ctx):
     tysym = head(targets)
     chead = xa_tr_ty_head(tysym)
-    pkey = ("p:" + (tlow + ("|" + ("" if (chead is None) else chead))))
+    pkey = ("p:" + xa_tr_k2(tlow, ("" if (chead is None) else chead)))
     if ((chead is None) or
         (pairp(tysym) is None) or
         (xa_trxu_sym_list_p(tail(tysym)) is None) or
@@ -650,7 +650,7 @@ def xa_trxu_split_pp(recs, comp, hit, acc):
 
 # The refusal reason a sibling recorded for its parameterized impl of a trait at a component, or nil.
 def xa_trxu_pimpl_refusal(tlow, comp, ctx):
-    h = xa_avl_get(("pn:" + (tlow + ("|" + comp))), ctx)
+    h = xa_avl_get(("pn:" + xa_tr_k2(tlow, comp)), ctx)
     if (h is None):
         return None
     else:

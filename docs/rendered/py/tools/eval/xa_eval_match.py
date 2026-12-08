@@ -2244,14 +2244,16 @@ def xae_b_force(args, genv):
 
 xae_def_b(xae_b_futurep, "futurep", xae_futurep, any)
 
-# Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+# Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+# is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+# enclosing definition's pending typed tail return (that is the result vector).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_pmap_vec_loop(fn, v, i, n, genv, acc):
     if (i >= n):
         return (vec(*reverse(acc)), genv)
     else:
-        val, ng = xae_apply_task(fn, [al_at(v, i)], genv)
-        return xae_pmap_vec_loop(fn, v, al_wrap((i + 1)), n, ng, cons(xae_single(val), acc))
+        val, ng = xae_apply_task_nt(fn, [al_at(v, i)], genv)
+        return xae_pmap_vec_loop(fn, v, al_wrap((i + 1)), n, ng, cons(val, acc))
 
 # Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -2266,12 +2268,13 @@ def xae_b_pmap_vec(args, genv):
     else:
         return xae_pmap_vec_loop(fn, v, 0, al_len(v), genv, None)
 
-# Evaluates one pfold element by applying fn then combine under the task barrier.
+# Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+# `-> T` checks its own result rather than joining the caller's pending typed tail return.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_pfold_step(fn, combine, el, acc, genv):
-    mapped, ng1 = xae_apply_task(fn, [el], genv)
-    nacc, ng2 = xae_apply_task(combine, [acc, xae_single(mapped)], ng1)
-    return (xae_single(nacc), ng2)
+    mapped, ng1 = xae_apply_task_nt(fn, [el], genv)
+    nacc, ng2 = xae_apply_task_nt(combine, [acc, mapped], ng1)
+    return (nacc, ng2)
 
 # Folds a proper list left-to-right with xae-pfold-step under the task barrier.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -2330,8 +2333,8 @@ def xae_pfold_chunks(fn, combine, init, coll, kind, n, k, j, lo, total, genv):
         if al_num_eq(j, 0):
             return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
         else:
-            nt, g2 = xae_apply_task(combine, [total, xae_single(r)], g1)
-            return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, xae_single(nt), g2)
+            nt, g2 = xae_apply_task_nt(combine, [total, xae_single(r)], g1)
+            return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, nt, g2)
 
 # Dispatches chunked pfold reduction over an indexed collection, returning init directly when empty.
 # !caps: (!io !fs !net !exec !actors !jit !try)
