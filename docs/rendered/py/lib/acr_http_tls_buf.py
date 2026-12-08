@@ -64,6 +64,7 @@ def acr_http_tls_buf__tls_read_chunk_loop(conn: tls.Tlsconnection, deadline_ns: 
         result = None
     elif al_num_eq(al_len(tail(rd)), 0):
         if (rem_empty <= 0):
+            _ = tls.acr_tls_close(head(rd))
             result = None
         else:
             result = acr_http_tls_buf__tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))
