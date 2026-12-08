@@ -2066,7 +2066,7 @@
 ;; Otherwise preserve the original call with its rewritten operands.
 (def- xa-air-h2l-lower-rt-number (ins dsts orig-args args facts src attrs valtbl blocks st0 kmap dst ak1 cname blop cpred)
   (cond
-    ((and dst (xa-str-in cname "rt_b_f64_fma" "rt_b_f32_fma") (fx= (xa-list-len args) 4))
+    ((and dst (or (equal cname "rt_b_f64_fma") (equal cname "rt_b_f32_fma")) (fx= (xa-list-len args) 4))
      (xa-air-h2l-fpx-fma (equal cname "rt_b_f32_fma") args orig-args kmap dst facts attrs st0))
     ((and dst (equal cname "rt_b_f16_bits_to_f32") (fx= (xa-list-len args) 2))
      (xa-air-h2l-fpx-widen (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs st0))
