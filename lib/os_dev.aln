@@ -73,9 +73,7 @@
   (def os-dev-project-root23 ((r i64) (is-read bool) (burned bool) (refusal str) (value any) (diag i64)) -> (vec any)
     (cond ((fx= r 0) (os-dev-ok value diag))
           ((fx= r 1) (os-dev-err (if burned 2 1)
-                                 (cond ((equal refusal "") "ERR_DEV_TIMEOUT")
-                                       ((and (sys/os-err-known-p refusal) (equal (sys/os-err-code refusal) refusal)) refusal)
-                                       (t "ERR_STATE"))
+                                 (if (equal refusal "") "ERR_DEV_TIMEOUT" (registry-token refusal))
                                  diag))
           ((and is-read (or (fx= r 2) (fx= r 3))) (os-dev-err 1 "ERR_DEV_FAULT" r))
           ((fx= r 2) (os-dev-err 3 "ERR_DEV_FAULT" diag))
@@ -84,15 +82,20 @@
   ;; Outcome of an operation with no device milestone (a time SET, a consent-only step): every fallible
   ;; check runs before the burn; DevOk, DevErrClean when it fails before its burn, DevErrReset after it.
   (def os-dev-commandfree-outcome ((ok bool) (burned bool) (code str) (value any)) -> (vec any)
-    (cond (ok (os-dev-ok value 0))
-          (burned (os-dev-err 2 code 0))
-          (t (os-dev-err 1 code 0))))
+    (let ((tok (registry-token code)))
+      (cond (ok (os-dev-ok value 0))
+            (burned (os-dev-err 2 tok 0))
+            (t (os-dev-err 1 tok 0)))))
+
+  ;; code when it is exactly a registry error token, else ERR_STATE.
+  (def- registry-token ((code str)) -> str
+    (if (and (sys/os-err-known-p code) (equal (sys/os-err-code code) code)) code "ERR_STATE"))
 
   ;; True iff v is the typed success value of service kind: 1 a non-empty mapping handle (dev_mmio_map),
-  ;; 2 exactly the requested IOVA iova (dev_dma_map, dev_dma_lend), 0 none (dev_dma_unmap, dev_reset).
+  ;; 2 exactly the requested, page-aligned IOVA iova (dev_dma_map, dev_dma_lend), 0 none (dev_dma_unmap, dev_reset).
   (def- service-value-ok ((kind i64) (v any) (iova i64)) -> bool
     (cond ((fx= kind 1) (and (stringp v) (fx> (len v) 0)))
-          ((fx= kind 2) (and (fixnump v) (fx= v iova)))
+          ((fx= kind 2) (and (fixnump v) (fx= v iova) (fx>= v 0) (fx= (fxand v 4095) 0)))
           (t (null v))))
 
   ;; The trusted adapter over one os-trap result (kst ok payload-or-error) of a service whose success value
