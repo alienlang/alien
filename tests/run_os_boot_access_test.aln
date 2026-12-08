@@ -1,0 +1,1532 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_boot_access_test.aln -- AlienOS boot, package and keystore decision roots: runtime and Lean 4 gate
+;;;
+;;; Verifies track bpk-1-proven-boot-lean (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 3, 12 and 13):
+;;;   1. Appendix D: all 24 root lines and 161 witness tuples, parsed from the design document and evaluated against
+;;;      lib/os_boot_access.aln, each restated byte-exactly as a closed `decide` theorem in OsBootAccessSafety.lean;
+;;;      the root 6 branch witness set and the supplementary witnesses, at runtime and in Lean.
+;;;   2. Roots: every argument of every root just outside both bounds of its domain (B0), every cross-argument
+;;;      domain condition, in-range boundary tuples, argument-swap mutations, and the threaded sequences behind B4,
+;;;      B15, B16 and B22.
+;;;   3. Mutation gate: an always-false or always -1 mutant of each of the 24 roots plus one targeted mutant per
+;;;      bracketed Appendix D condition or rejection class and per root 6 branch, each compiled against the witness
+;;;      set and required to break at least one witness (the unmutated module is the positive control).
+;;;   4. Extraction gate: the frozen alien-lean companion inventory (names, parameter types, Lean result types) of
+;;;      OsBootAccessExtracted.lean and byte-exact re-extraction from lib/os_boot_access.aln.
+;;;   5. Certificate: AlienOsBootCert.lean equals the lib/os_boot_cert.aln emission byte for byte, and the pinned
+;;;      digests are exactly the Appendix C digests in document order.
+;;;   6. With `lean` (failing closed under `--require-lean`): exact Lean 4.36.0, `run_verify.aln --verify-acr-file` on
+;;;      all 4 modules, and negative tests (extraction drift, deleted obligation, forbidden import, Lean witness
+;;;      mutant with its positive control).
+
+(import str :as s)
+(import sh :as sh)
+(import os_boot_access :as ba)
+(import os_boot_cert :as bc)
+(import os_sys :as sys)
+
+;; Assert ok; prints [FAIL] with msg and returns nil on failure, else passes `passed` through.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+      passed
+    (progn (print-err (cat "[FAIL] os_boot_access: " msg)) nil)))
+
+;; 1 for t, 0 for nil.
+(def- b2i ((b bool)) -> i64
+  (if b 1 0))
+
+;; The design document, relative to the repository root.
+(def- design-doc () -> str
+  "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md")
+
+;; One witness: root number, 1-based index within its Appendix D line (0 for supplementary witnesses), expected
+;; result (1 or 0 for Boolean roots), arguments, bracket label and the Lean theorem name.
+(struct WTup
+  (root i64) (idx i64) (want i64) (args (list i64)) (label str) (thm str))
+
+;; Parse space-separated base-10 integers; nil when any token is malformed.
+(def- parse-ints ((toks (list str)) (acc (list i64))) -> (? (list i64))
+  (if (null toks)
+      (reverse acc)
+    (let ((v (s/parse-int-strict (car toks))))
+      (if (null v) nil (parse-ints (cdr toks) (cons v acc))))))
+
+;; The witness lines of Appendix D ("- **Root N name**: ..."), in document order.
+(def- appendix-d-lines ((ls (list str)) (in-d bool) (acc (list str))) -> (list str)
+  (if (null ls)
+      (reverse acc)
+    (let* ((l (car ls))
+           (start (s/starts-with l "## Appendix D"))
+           (now-in (and (or in-d start) (not (and in-d (s/starts-with l "## ") (not start))))))
+      (appendix-d-lines (cdr ls) now-in (if (and now-in (s/starts-with l "- **Root ")) (cons l acc) acc)))))
+
+;; Parse a witness result token: "true" 1, "false" 0, else a signed integer (nil when malformed).
+(def- parse-want ((r str)) -> (? i64)
+  (cond ((equal r "true") 1) ((equal r "false") 0) (t (s/parse-int-strict r))))
+
+;; Parse every "`(args) -> result`" item (with an optional " [label]") of one root line from byte pos on.
+(def- parse-items ((l str) (n i64) (pos i64) (k i64) (acc (list WTup))) -> (? (list WTup))
+  (let ((b (string-find l "`(" pos)))
+    (if (fx< b 0)
+        (reverse acc)
+      (let* ((e (string-find l ")" b))
+             (arr (if (fx< e 0) -1 (string-find l " -> " e)))
+             (q (if (fx< arr 0) -1 (string-find l "`" (fx+ arr 4)))))
+        (if (or (fx< q 0) (not (fx= arr (fx+ e 1))))
+            nil
+          (let* ((args (parse-ints (s/split-char (sub l (fx+ b 2) e) " ") nil))
+                 (want (parse-want (sub l (fx+ arr 4) q)))
+                 (tail (sub l (fx+ q 1) (len l)))
+                 (lab-end (if (s/starts-with tail " [") (string-find tail "]" 2) -1))
+                 (label (if (fx> lab-end 2) (sub tail 2 lab-end) "")))
+            (if (or (null args) (null want))
+                nil
+              (parse-items l n (fx+ q 1) (fx+ k 1)
+                           (cons (make-wtup n k want args label (cat "D" (str n) "_" (str k))) acc)))))))))
+
+;; Parse one root line; nil when the header is malformed or names a different root than Section 3.2.
+(def- parse-root-line ((l str)) -> (? (list WTup))
+  (let* ((sp (string-find l " " 9))
+         (n (if (fx< sp 0) nil (s/parse-int-strict (sub l 9 sp))))
+         (ne (if (fx< sp 0) -1 (string-find l "**" sp))))
+    (if (or (null n) (fx< ne 0) (not (equal (sub l (fx+ sp 1) ne) (root-name n))))
+        nil
+      (parse-items l n ne 1 nil))))
+
+;; Parse all root lines, requiring roots 1..24 exactly once in order; nil on any malformed or misordered line.
+(def- parse-root-lines ((ls (list str)) (expect i64) (acc (list WTup))) -> (? (list WTup))
+  (if (null ls)
+      (if (fx= expect 25) acc nil)
+    (let ((ws (parse-root-line (car ls))))
+      (if (or (null ws) (not (fx= (wtup-root (car ws)) expect)))
+          nil
+        (parse-root-lines (cdr ls) (fx+ expect 1) (append acc ws))))))
+
+;; Load the Appendix D witnesses from the design document (nil when unreadable or malformed).
+(def- load-witnesses ((root str)) -> (? (list WTup)) !fs-ro
+  (let ((raw (read-file (sh/path-join root (design-doc)))))
+    (if (null raw)
+        nil
+      (parse-root-lines (appendix-d-lines (s/split-lines raw) nil nil) 1 nil))))
+
+;; The supplementary witnesses: the root 6 branch set (every choice branch, Section 3.3), the root 16 KFAILED tuple
+;; that makes the [range state] rejection class observable to the mutation gate, and the inclusive zero floor of
+;; roots 3 and 4.
+(def- supplementary-witnesses () -> (list WTup)
+  (list (make-wtup 6 0 1 (list 0 1 2 3 1 2 3 1 0 1 1) "active b" "W6_active_b")
+        (make-wtup 6 0 0 (list 0 1 2 3 1 0 0 0 0 1 1) "fallback a" "W6_fallback_a")
+        (make-wtup 6 0 2 (list 0 1 1 0 1 0 0 0 0 1 1) "fallback recovery a" "W6_fallback_recovery_a")
+        (make-wtup 6 0 3 (list 1 0 2 3 1 2 3 1 1 1 1) "force recovery pref b" "W6_force_recovery_pref_b")
+        (make-wtup 6 0 2 (list 0 0 1 0 1 0 0 0 1 1 0) "recovery other a" "W6_recovery_other_a")
+        (make-wtup 6 0 0 (list 0 0 2 3 1 2 3 1 0 1 1) "active a over b" "W6_active_a_over_b")
+        (make-wtup 6 0 4 (list 0 1 1 0 1 0 0 0 1 0 0) "fallback recovery halt" "W6_fallback_recovery_halt")
+        (make-wtup 16 0 -1 (list 7 7 0) "range state" "W16_range_state_kfailed")
+        (make-wtup 3 0 1 (list 1 1 0 0 0 1 1 1 1 1 0 64 1 1 1 1 1 1) "floor zero" "W3_floor_zero")
+        (make-wtup 4 0 1 (list 1 1 0 0 0 1 1 1 1 1 0 64 1 1 1 1 1 1 2 1 1 1 1) "floor zero" "W4_floor_zero")))
+
+;; Evaluate root n (1..24) on argument list a: Boolean roots return 1 or 0, integer roots their value.
+(def- eval-root ((n i64) (a (list i64))) -> i64
+  (cond
+    ((fx= n 1) (b2i (ba/os-ba-valid-id-p (at a 0))))
+    ((fx= n 2) (b2i (ba/os-ba-valid-ctr-p (at a 0))))
+    ((fx= n 3)
+     (b2i (ba/os-ba-release-admit-core (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)
+       (at a 8) (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17))))
+    ((fx= n 4)
+     (b2i (ba/os-ba-update-admit-core (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)
+       (at a 8) (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17) (at a 18)
+       (at a 19) (at a 20) (at a 21) (at a 22))))
+    ((fx= n 5) (b2i (ba/os-ba-slot-bootable (at a 0) (at a 1) (at a 2))))
+    ((fx= n 6)
+     (ba/os-ba-slot-choice (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9)
+       (at a 10)))
+    ((fx= n 7) (b2i (ba/os-ba-slot-mark-bad (at a 0) (at a 1) (at a 2))))
+    ((fx= n 8) (b2i (ba/os-ba-confirm-ok (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6))))
+    ((fx= n 9) (ba/os-ba-floor-next (at a 0) (at a 1) (at a 2) (at a 3) (at a 4)))
+    ((fx= n 10)
+     (b2i (ba/os-ba-rotate-ok (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)
+       (at a 9) (at a 10))))
+    ((fx= n 11)
+     (b2i (ba/os-ba-fs-grant-ok (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)
+       (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17))))
+    ((fx= n 12)
+     (b2i (ba/os-ba-net-grant-ok (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)
+       (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17) (at a 18) (at a 19)
+       (at a 20) (at a 21) (at a 22) (at a 23) (at a 24) (at a 25) (at a 26) (at a 27) (at a 28) (at a 29) (at a 30)
+       (at a 31))))
+    (t (eval-root-hi n a))))
+
+;; Roots 13..24 of eval-root; -2 for an unknown root number.
+(def- eval-root-hi ((n i64) (a (list i64))) -> i64
+  (cond
+    ((fx= n 13)
+     (b2i (ba/os-ba-install-admit-core (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)
+       (at a 8) (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17) (at a 18)
+       (at a 19) (at a 20) (at a 21) (at a 22) (at a 23))))
+    ((fx= n 14)
+     (b2i (ba/os-ba-launch-ok (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)
+       (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17) (at a 18))))
+    ((fx= n 15) (b2i (ba/os-ba-dom-alloc-ok (at a 0) (at a 1))))
+    ((fx= n 16) (ba/os-ba-svc-step (at a 0) (at a 1) (at a 2)))
+    ((fx= n 17) (ba/os-ba-restart-action (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5)))
+    ((fx= n 18) (ba/os-ba-win-count-next (at a 0) (at a 1) (at a 2) (at a 3)))
+    ((fx= n 19) (ba/os-ba-win-start-next (at a 0) (at a 1) (at a 2) (at a 3)))
+    ((fx= n 20) (ba/os-ba-backoff-ms (at a 0) (at a 1) (at a 2)))
+    ((fx= n 21)
+     (b2i (ba/os-ba-ks-use-ok (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)
+       (at a 9) (at a 10) (at a 11) (at a 12) (at a 13) (at a 14) (at a 15) (at a 16) (at a 17) (at a 18))))
+    ((fx= n 22) (ba/os-ba-unlock-gate (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6)))
+    ((fx= n 23) (ba/os-ba-fresh-accept (at a 0) (at a 1) (at a 2) (at a 3)))
+    ((fx= n 24) (ba/os-ba-tier-bit (at a 0)))
+    (t -2)))
+
+;; The constant domain envelope [lo, hi] of every argument of root n, in signature order (Section 3.2).
+(def- root-domains ((n i64)) -> (list (list i64))
+  (cond
+    ((fx= n 1) (list (list 1 4503599627370495)))
+    ((fx= n 2) (list (list 0 4503599627370495)))
+    ((fx= n 3)
+     (list (list 0 16) (list 0 8) (list 0 1) (list 0 16) (list 0 8) (list 1 2) (list 1 2) (list 1 4294967295)
+           (list 1 4294967295) (list 1 4294967295) (list 0 4294967295) (list 1 4294967295) (list 1 4294967295)
+           (list 1 4294967295) (list 0 6) (list 0 6) (list 0 4294967295) (list 0 4294967295)))
+    ((fx= n 4)
+     (list (list 0 16) (list 0 8) (list 0 1) (list 0 16) (list 0 8) (list 1 2) (list 1 2) (list 1 4294967295)
+           (list 1 4294967295) (list 1 4294967295) (list 0 4294967295) (list 1 4294967295) (list 1 4294967295)
+           (list 1 4294967295) (list 0 6) (list 0 6) (list 0 4294967295) (list 0 4294967295)
+           (list 1 4503599627370495) (list 1 4503599627370495) (list 1 4294967295) (list 0 4294967295)
+           (list 0 4294967295)))
+    ((fx= n 5) (list (list 0 3) (list 0 7) (list 0 1)))
+    ((fx= n 6)
+     (list (list 0 1) (list 0 1) (list 0 3) (list 0 7) (list 0 1) (list 0 3) (list 0 7) (list 0 1) (list 0 1)
+           (list 0 1) (list 0 1)))
+    ((fx= n 7) (list (list 0 3) (list 0 7) (list 0 1)))
+    ((fx= n 8)
+     (list (list 0 3) (list 1 4096) (list 0 4096) (list 0 65535) (list 1 4503599627370495) (list 1 4503599627370495)
+           (list 0 4294967295)))
+    ((fx= n 9) (list (list 0 4294967295) (list 0 1) (list 0 1) (list 1 4294967295) (list 1 4294967295)))
+    ((fx= n 10)
+     (list (list 0 16) (list 0 8) (list 0 16) (list 0 8) (list 1 4294967295) (list 1 4294967295) (list 1 4294967295)
+           (list 1 4294967295) (list 1 4294967295) (list 0 1) (list 0 1)))
+    ((fx= n 11)
+     (list (list 1 2) (list 0 1) (list 0 63) (list 1 4095) (list 0 63) (list 0 7) (list 0 3) (list 0 3) (list 0 63)
+           (list 0 4095) (list 0 63) (list 0 7) (list 0 3) (list 0 63) (list 0 63) (list 0 63) (list 0 63)
+           (list 0 1)))
+    ((fx= n 12)
+     (list (list 1 3) (list 16 16) (list 1 7) (list 1 63) (list 0 3) (list 0 1) (list 1 65535) (list 1 65535)
+           (list 1 65535) (list 0 5) (list 0 4503599627370495) (list 0 4503599627370495) (list 0 2) (list 1 3)
+           (list 16 16) (list 1 7) (list 1 63) (list 0 3) (list 0 1) (list 1 65535) (list 1 65535) (list 1 65535)
+           (list 0 5) (list 0 4503599627370495) (list 0 4503599627370495) (list 0 2) (list 0 3) (list 0 1)
+           (list 0 1) (list 0 1) (list 0 1) (list 0 1)))
+    ((fx= n 13)
+     (list (list 1 3) (list 0 16) (list 0 8) (list 0 16) (list 0 8) (list 0 1) (list 0 5) (list 0 8) (list 0 1)
+           (list 0 1) (list 0 1) (list 0 1) (list 1 4294967295) (list 0 4294967295) (list 1 4294967295)
+           (list 0 4294967295) (list 0 4294967295) (list 0 6) (list 0 127) (list 1 16) (list 0 31) (list 0 1)
+           (list 2 8) (list 0 15)))
+    ((fx= n 14)
+     (list (list 0 1) (list 0 1) (list 0 1) (list 0 5) (list 1 4294967295) (list 0 4294967295) (list 0 4294967295)
+           (list 0 4294967295) (list 1 16) (list 0 31) (list 0 2) (list 0 1) (list 0 1) (list 0 1) (list 0 4)
+           (list 0 6) (list 0 127) (list 1 8) (list 0 15)))
+    ((fx= n 15) (list (list 0 4503599627370495) (list 63 1048574)))
+    ((fx= n 16) (list (list 0 6) (list 1 7) (list 0 3)))
+    ((fx= n 17) (list (list 0 2) (list 0 4) (list 0 1) (list 0 1) (list 1 65535) (list 0 1000)))
+    ((fx= n 18) (list (list 0 65535) (list 0 4503599627370495) (list 1 4503599627370495) (list 1 4294967295)))
+    ((fx= n 19) (list (list 0 65535) (list 0 4503599627370495) (list 1 4503599627370495) (list 1 4294967295)))
+    ((fx= n 20) (list (list 0 65535) (list 1 4294967295) (list 1 4294967295)))
+    ((fx= n 21)
+     (list (list 1 4) (list 0 4) (list 0 1) (list 0 1) (list 1 4503599627370495) (list 0 4503599627370495)
+           (list 0 1) (list 0 1) (list 1 4503599627370495) (list 1 4503599627370495) (list 1 4503599627370495)
+           (list 1 4503599627370495) (list 1 4503599627370495) (list 1 4503599627370495) (list 1 4503599627370495)
+           (list 0 7) (list 0 63) (list 1 32) (list 0 1)))
+    ((fx= n 22)
+     (list (list 0 4503599627370495) (list 1 1024) (list 1 4503599627370495) (list 0 4503599627370495)
+           (list 1 4294967295) (list 1 4294967295) (list 0 1)))
+    ((fx= n 23) (list (list 0 4503599627370495) (list 0 1) (list 0 1) (list 0 4503599627370495)))
+    ((fx= n 24) (list (list 0 6)))
+    (t nil)))
+
+;; The Section 3.2 name of root n (Appendix D lines must use exactly these names, in this order).
+(def- root-name ((n i64)) -> str
+  (cond
+    ((fx= n 1) "os-ba-valid-id-p")
+    ((fx= n 2) "os-ba-valid-ctr-p")
+    ((fx= n 3) "os-ba-release-admit-core")
+    ((fx= n 4) "os-ba-update-admit-core")
+    ((fx= n 5) "os-ba-slot-bootable")
+    ((fx= n 6) "os-ba-slot-choice")
+    ((fx= n 7) "os-ba-slot-mark-bad")
+    ((fx= n 8) "os-ba-confirm-ok")
+    ((fx= n 9) "os-ba-floor-next")
+    ((fx= n 10) "os-ba-rotate-ok")
+    ((fx= n 11) "os-ba-fs-grant-ok")
+    ((fx= n 12) "os-ba-net-grant-ok")
+    ((fx= n 13) "os-ba-install-admit-core")
+    ((fx= n 14) "os-ba-launch-ok")
+    ((fx= n 15) "os-ba-dom-alloc-ok")
+    ((fx= n 16) "os-ba-svc-step")
+    ((fx= n 17) "os-ba-restart-action")
+    ((fx= n 18) "os-ba-win-count-next")
+    ((fx= n 19) "os-ba-win-start-next")
+    ((fx= n 20) "os-ba-backoff-ms")
+    ((fx= n 21) "os-ba-ks-use-ok")
+    ((fx= n 22) "os-ba-unlock-gate")
+    ((fx= n 23) "os-ba-fresh-accept")
+    ((fx= n 24) "os-ba-tier-bit")
+    (t "")))
+
+;; True when root n is a Boolean root (results encoded 1 true, 0 false); integer roots return their value.
+(def- root-bool-p ((n i64)) -> bool
+  (not (or (fx= n 6) (fx= n 9) (fx= n 16) (fx= n 17) (fx= n 18) (fx= n 19) (fx= n 20) (fx= n 22) (fx= n 23) (fx= n 24))))
+
+;; Lean literal for an integer: negative values are parenthesized.
+(def- lean-int ((v i64)) -> str
+  (if (fx< v 0) (cat "(" (str v) ")") (str v)))
+
+;; Space-joined Lean literals of a list of integers.
+(def- lean-ints ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (lean-ints (cdr xs) (cat acc (if (equal acc "") "" " ") (lean-int (car xs))))))
+
+;; The extracted typed companion of root n (alien-lean qualifies module-extracted names with the module name).
+(def- lean-fn ((n i64)) -> str
+  (cat "os_boot_access_" (s/replace-all (root-name n) "-" "_") "_typed"))
+
+;; The exact Lean statement of witness w.
+(def- lean-witness-stmt ((w WTup)) -> str
+  (let ((r (if (root-bool-p (wtup-root w)) (if (fx= (wtup-want w) 1) "true" "false") (lean-int (wtup-want w)))))
+    (cat (lean-fn (wtup-root w)) " " (lean-ints (wtup-args w) "") " = " r)))
+
+;; The exact Lean theorem line for witness w in OsBootAccessSafety.lean.
+(def- lean-witness-line ((w WTup)) -> str
+  (cat "theorem " (wtup-thm w) " : " (lean-witness-stmt w) " := by decide"))
+
+;; The exact obligation block for witness w in OsBootAccessObligations.lean (it pins the Safety theorem's type).
+(def- lean-obligation-block ((w WTup)) -> str
+  (cat "theorem Obl_" (wtup-thm w) " :\n    " (lean-witness-stmt w) " :=\n  OsBootAccessSafety." (wtup-thm w)))
+
+;; Count the witnesses whose evaluation disagrees with the expected result (wrong arity counts as a failure).
+(def- count-bad ((ws (list WTup)) (acc i64)) -> i64 !io
+  (if (null ws)
+      acc
+    (let* ((w (car ws))
+           (ok (and (fx= (len (wtup-args w)) (len (root-domains (wtup-root w))))
+                    (fx= (eval-root (wtup-root w) (wtup-args w)) (wtup-want w)))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: witness " (wtup-thm w) " (" (wtup-label w) ")")) nil)
+      (count-bad (cdr ws) (if ok acc (fx+ acc 1))))))
+
+;; Count the witnesses whose Lean line is missing from the (comment- and string-stripped) Safety source text.
+(def- count-missing-lean ((ws (list WTup)) (src str) (acc i64)) -> i64 !io
+  (if (null ws)
+      acc
+    (let ((ok (s/contains src (cat "\n" (lean-witness-line (car ws)) "\n"))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: Lean witness missing: " (lean-witness-line (car ws)))) nil)
+      (count-missing-lean (cdr ws) src (if ok acc (fx+ acc 1))))))
+
+;; Count the witnesses whose exact obligation block is missing from the stripped Obligations source text.
+(def- count-missing-obligations ((ws (list WTup)) (src str) (acc i64)) -> i64 !io
+  (if (null ws)
+      acc
+    (let ((ok (s/contains src (cat "\n" (lean-obligation-block (car ws)) "\n"))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: obligation missing for " (wtup-thm (car ws)))) nil)
+      (count-missing-obligations (cdr ws) src (if ok acc (fx+ acc 1))))))
+
+;; Self-check of the witness matcher: retype D2_3 to True and hide its real line inside a string literal and a
+;; comment; the stripped text must then no longer contain the exact witness line.
+(def- decoy-rejected-p ((raw str) (w WTup)) -> bool
+  (let* ((line (lean-witness-line w))
+         (tampered (s/replace-all raw (cat "\n" line "\n")
+                                  (cat "\ntheorem " (wtup-thm w) " : True := by trivial\ndef decoy : String := \"\n" line
+                                       "\n\"\n/- \n" line "\n -/\n"))))
+    (and (not (equal tampered raw))
+         (s/contains tampered (cat "\n" line "\n"))
+         (not (s/contains (strip-lean-comments tampered 0 "") (cat "\n" line "\n"))))))
+
+;; True when every Boolean root's witnesses expect true/false (1/0) only.
+(def- kinds-ok-p ((ws (list WTup))) -> bool
+  (or (null ws)
+      (and (or (not (root-bool-p (wtup-root (car ws)))) (fx= (wtup-want (car ws)) 0) (fx= (wtup-want (car ws)) 1))
+           (kinds-ok-p (cdr ws)))))
+
+;; Number of occurrences of needle in hay from byte pos on.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; The witness named thm, or nil.
+(def- find-thm ((ws (list WTup)) (thm str)) -> (? WTup)
+  (cond ((null ws) nil) ((equal (wtup-thm (car ws)) thm) (car ws)) (t (find-thm (cdr ws) thm))))
+
+;; The earlier of two string-find positions (-1 means not found).
+(def- min-pos ((a i64) (b i64)) -> i64
+  (cond
+    ((fx< a 0) b)
+    ((fx< b 0) a)
+    ((fx< a b) a)
+    (t b)))
+
+;; End index (just past its closing marker) of the block comment open at nesting depth whose body starts at pos.
+(def- block-end ((src str) (pos i64) (depth i64)) -> i64
+  (let* ((o (string-find src "/-" pos))
+         (c (string-find src "-/" pos)))
+    (cond
+      ((fx< c 0) (len src))
+      ((and (fx>= o 0) (fx< o c)) (block-end src (fx+ o 2) (fx+ depth 1)))
+      ((fx= depth 1) (fx+ c 2))
+      (t (block-end src (fx+ c 2) (fx- depth 1))))))
+
+;; End index (just past the closing quote) of the Lean string literal whose body starts at pos.
+(def- string-end ((src str) (pos i64)) -> i64
+  (cond
+    ((fx>= pos (len src)) (len src))
+    ((fx= (byte src pos) 92) (string-end src (fx+ pos 2)))
+    ((fx= (byte src pos) 34) (fx+ pos 1))
+    (t (string-end src (fx+ pos 1)))))
+
+;; Lean source with every line comment, every (nested) block comment and every string literal removed, so text
+;; inside a comment or a string can never stand in for a declaration.
+(def- strip-lean-comments ((src str) (pos i64) (acc str)) -> str
+  (let* ((lc (string-find src "--" pos))
+         (bc (string-find src "/-" pos))
+         (sq (string-find src "\"" pos))
+         (m (min-pos (min-pos lc bc) sq)))
+    (cond
+      ((fx< m 0) (cat acc (sub src pos (len src))))
+      ((fx= m sq) (strip-lean-comments src (string-end src (fx+ sq 1)) (cat acc (sub src pos sq))))
+      ((fx= m lc)
+       (let ((nl (string-find src "\n" lc)))
+         (strip-lean-comments src (if (fx< nl 0) (len src) nl) (cat acc (sub src pos lc)))))
+      (t (strip-lean-comments src (block-end src (fx+ bc 2) 1) (cat acc (sub src pos bc)))))))
+
+;; 1. Appendix D parity and byte-exact Lean restatement, plus the supplementary witnesses.
+(def- test-witnesses ((root str) (ws (list WTup))) -> bool (!io !fs-ro)
+  (let* ((saf (read-file (sh/path-join root "bench/verify/os/OsBootAccessSafety.lean")))
+         (obl (read-file (sh/path-join root "bench/verify/os/OsBootAccessObligations.lean")))
+         (src (if (null saf) "" (strip-lean-comments saf 0 "")))
+         (osrc (if (null obl) "" (strip-lean-comments obl 0 "")))
+         (d23 (find-thm ws "D2_3"))
+         (sup (supplementary-witnesses))
+         (ok (chk (fx= (len ws) 161) (cat "Appendix D must list 161 tuples, found " (str (len ws))) t))
+         (ok (chk (kinds-ok-p ws) "Boolean roots must expect true/false" ok))
+         (ok (chk (fx= (count-bad ws 0) 0) "Appendix D runtime parity" ok))
+         (ok (chk (fx= (count-bad sup 0) 0) "supplementary witness runtime parity" ok))
+         (ok (chk (fx= (count-missing-lean ws src 0) 0) "Appendix D Lean restatement" ok))
+         (ok (chk (fx= (count-missing-lean sup src 0) 0) "supplementary Lean restatement" ok))
+         (ok (chk (fx= (count-occ src "\ntheorem D" 0 0) 161) "OsBootAccessSafety.lean must hold exactly 161 D theorems" ok))
+         (ok (chk (fx= (count-missing-obligations (append ws sup) osrc 0) 0) "every witness obligation pins its exact type" ok))
+         (ok (chk (and (not (null d23)) (not (null saf)) (decoy-rejected-p saf d23))
+                  "a retyped witness hidden behind a string or comment decoy must be reported missing" ok)))
+    (if ok (print "[OK] Appendix D: 24 roots, 161 tuples, runtime parity, byte-exact Lean witnesses and typed obligations")
+      nil)
+    ok))
+
+;; Replace element i of xs by v.
+(def- set-at ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+  (if (null xs) nil (cons (if (fx= i 0) v (car xs)) (set-at (cdr xs) (fx- i 1) v))))
+
+;; The deny result of root n: 0 (false) for Boolean roots, -1 for integer roots.
+(def- deny-of ((n i64)) -> i64
+  (if (root-bool-p n) 0 -1))
+
+;; Count positions of args (from i on) where lo - 1 or hi + 1 fails to deny.
+(def- count-b0-args ((n i64) (args (list i64)) (doms (list (list i64))) (i i64) (acc i64)) -> i64 !io
+  (if (null doms)
+      acc
+    (let* ((lo (car (car doms)))
+           (hi (car (cdr (car doms))))
+           (bad-lo (not (fx= (eval-root n (set-at args i (fx- lo 1))) (deny-of n))))
+           (bad-hi (not (fx= (eval-root n (set-at args i (fx+ hi 1))) (deny-of n)))))
+      (if (or bad-lo bad-hi) (print-err (cat "[FAIL] os_boot_access: B0 root " (str n) " arg " (str i))) nil)
+      (count-b0-args n args (cdr doms) (fx+ i 1) (fx+ acc (fx+ (b2i bad-lo) (b2i bad-hi)))))))
+
+;; The first Appendix D witness of root n whose result is not the deny value (the B0 base tuple).
+(def- base-tuple ((ws (list WTup)) (n i64)) -> (? (list i64))
+  (cond ((null ws) nil)
+        ((and (fx= (wtup-root (car ws)) n) (not (fx= (wtup-want (car ws)) (deny-of n)))) (wtup-args (car ws)))
+        (t (base-tuple (cdr ws) n))))
+
+;; Count B0 failures over roots n..24.
+(def- count-b0 ((ws (list WTup)) (n i64) (acc i64)) -> i64 !io
+  (if (fx> n 24)
+      acc
+    (let ((b (base-tuple ws n)))
+      (count-b0 ws (fx+ n 1) (if (null b) (fx+ acc 1) (count-b0-args n b (root-domains n) 0 acc))))))
+
+;; Cross-argument domain violations (B0): root, arguments; each must deny.
+(def- cross-cases () -> (list (list i64))
+  (list (list 9 65 1 1 1 64) (list 9 1 1 1 65 64) (list 18 0 5 4 10) (list 19 0 5 4 10) (list 20 0 10 5)
+        (list 22 1 3 5 6 100 1000 0) (list 22 1 3 5 0 100 1000 0) (list 22 0 3 5 0 100 50 0)))
+
+;; Count rows (root want args...) whose evaluation differs from want; want is the deny value when deny is set.
+(def- count-rows ((rows (list (list i64))) (deny bool) (acc i64)) -> i64 !io
+  (if (null rows)
+      acc
+    (let* ((r (car rows))
+           (n (car r))
+           (want (if deny (deny-of n) (car (cdr r))))
+           (args (if deny (cdr r) (cdr (cdr r))))
+           (ok (fx= (eval-root n args) want)))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: row for root " (str n) " expected " (str want))) nil)
+      (count-rows (cdr rows) deny (if ok acc (fx+ acc 1))))))
+
+;; Inclusive-bound rows (root want idx value [idx value ...]) relative to the B0 base tuple of each root: every
+;; argument of every root at both bounds of its domain (one single-argument row per bound), plus, whenever that
+;; single setting is rejected but the bound admits an accepting tuple, an accepting row that also sets the partner
+;; arguments (equality, ordering or row partners, for example both tiers at T0 or every port bound at 65535).
+;; Results are reference-model values.
+(def- bound-rows () -> (list (list i64))
+  (list
+        (list 1 1 0 1) (list 1 1 0 4503599627370495) (list 2 1 0 0) (list 2 1 0 4503599627370495) (list 3 0 0 0)
+        (list 3 1 0 16) (list 3 0 1 0) (list 3 0 1 8) (list 3 1 1 8 0 8) (list 3 1 2 0) (list 3 0 2 1)
+        (list 3 1 2 1 3 1 4 1 7 2 8 2) (list 3 1 3 0) (list 3 0 3 16) (list 3 1 3 16 2 1 4 1 7 2 8 2) (list 3 1 4 0)
+        (list 3 0 4 8) (list 3 1 4 8 2 1 3 8 7 2 8 2) (list 3 1 5 1) (list 3 0 5 2) (list 3 1 5 2 6 2)
+        (list 3 1 6 1) (list 3 0 6 2) (list 3 1 6 2 5 2) (list 3 1 7 1) (list 3 0 7 4294967295)
+        (list 3 1 7 4294967295 8 4294967295) (list 3 1 8 1) (list 3 0 8 4294967295)
+        (list 3 1 8 4294967295 7 4294967295) (list 3 1 9 1) (list 3 0 9 4294967295)
+        (list 3 1 9 4294967295 11 4294967295) (list 3 1 10 0) (list 3 0 10 4294967295) (list 3 1 11 1)
+        (list 3 1 11 4294967295) (list 3 1 12 1) (list 3 0 12 4294967295) (list 3 1 12 4294967295 13 4294967295)
+        (list 3 1 13 1) (list 3 0 13 4294967295) (list 3 1 13 4294967295 12 4294967295) (list 3 0 14 0)
+        (list 3 1 14 0 15 0) (list 3 0 14 6) (list 3 1 14 6 15 6) (list 3 0 15 0) (list 3 1 15 0 14 0)
+        (list 3 0 15 6) (list 3 1 15 6 14 6) (list 3 1 16 0) (list 3 0 16 4294967295)
+        (list 3 1 16 4294967295 17 4294967295) (list 3 0 17 0) (list 3 1 17 0 16 0) (list 3 1 17 4294967295)
+        (list 4 0 0 0) (list 4 1 0 16) (list 4 0 1 0) (list 4 0 1 8) (list 4 1 1 8 0 8) (list 4 1 2 0)
+        (list 4 0 2 1) (list 4 1 3 0) (list 4 0 3 16) (list 4 1 4 0) (list 4 0 4 8) (list 4 1 5 1) (list 4 0 5 2)
+        (list 4 1 5 2 6 2) (list 4 1 6 1) (list 4 0 6 2) (list 4 1 6 2 5 2) (list 4 1 7 1) (list 4 0 7 4294967295)
+        (list 4 1 7 4294967295 8 4294967295) (list 4 1 8 1) (list 4 0 8 4294967295)
+        (list 4 1 8 4294967295 7 4294967295) (list 4 1 9 1) (list 4 0 9 4294967295)
+        (list 4 1 9 4294967295 11 4294967295) (list 4 1 10 0) (list 4 0 10 4294967295) (list 4 1 11 1)
+        (list 4 1 11 4294967295) (list 4 1 12 1) (list 4 0 12 4294967295) (list 4 1 12 4294967295 13 4294967295)
+        (list 4 1 13 1) (list 4 0 13 4294967295) (list 4 1 13 4294967295 12 4294967295) (list 4 0 14 0)
+        (list 4 1 14 0 15 0) (list 4 0 14 6) (list 4 1 14 6 15 6) (list 4 0 15 0) (list 4 1 15 0 14 0)
+        (list 4 0 15 6) (list 4 1 15 6 14 6) (list 4 1 16 0) (list 4 0 16 4294967295)
+        (list 4 1 16 4294967295 17 4294967295) (list 4 0 17 0) (list 4 1 17 0 16 0) (list 4 1 17 4294967295)
+        (list 4 0 18 1) (list 4 1 18 4503599627370495) (list 4 1 19 1) (list 4 0 19 4503599627370495)
+        (list 4 1 20 1) (list 4 0 20 4294967295) (list 4 0 21 0) (list 4 1 21 0 22 0) (list 4 0 21 4294967295)
+        (list 4 1 21 4294967295 9 2) (list 4 0 22 0) (list 4 1 22 0 9 2) (list 4 0 22 4294967295)
+        (list 4 1 22 4294967295 21 4294967295) (list 5 0 0 0) (list 5 0 0 3) (list 5 0 1 0) (list 5 1 1 7)
+        (list 5 0 2 0) (list 5 1 2 1) (list 6 0 0 0) (list 6 2 0 1) (list 6 0 1 0) (list 6 0 1 1) (list 6 2 2 0)
+        (list 6 2 2 3) (list 6 2 3 0) (list 6 0 3 7) (list 6 2 4 0) (list 6 0 4 1) (list 6 0 5 0) (list 6 0 5 3)
+        (list 6 0 6 0) (list 6 0 6 7) (list 6 0 7 0) (list 6 0 7 1) (list 6 0 8 0) (list 6 0 8 1) (list 6 0 9 0)
+        (list 6 0 9 1) (list 6 0 10 0) (list 6 0 10 1) (list 7 0 0 0) (list 7 0 0 3) (list 7 1 1 0) (list 7 0 1 7)
+        (list 7 1 1 7 2 0) (list 7 1 2 0) (list 7 1 2 1) (list 8 0 0 0) (list 8 0 0 3) (list 8 0 1 1)
+        (list 8 1 1 1 2 1) (list 8 0 1 4096) (list 8 1 1 4096 2 4096) (list 8 0 2 0) (list 8 0 2 4096)
+        (list 8 1 2 4096 1 4096) (list 8 1 3 0) (list 8 0 3 65535) (list 8 0 4 1) (list 8 1 4 1 5 1 6 0)
+        (list 8 1 4 4503599627370495) (list 8 1 5 1) (list 8 0 5 4503599627370495)
+        (list 8 1 5 4503599627370495 4 4503599627370495 6 0) (list 8 1 6 0) (list 8 0 6 4294967295)
+        (list 8 1 6 4294967295 4 4503599627370494) (list 9 2 0 0) (list 9 -1 0 4294967295)
+        (list 9 4294967295 0 4294967295 4 4294967295) (list 9 1 1 0) (list 9 2 1 1) (list 9 1 2 0) (list 9 2 2 1)
+        (list 9 1 3 1) (list 9 -1 3 4294967295) (list 9 4294967295 3 4294967295 4 4294967295) (list 9 -1 4 1)
+        (list 9 1 4 1 3 1) (list 9 2 4 4294967295) (list 10 0 0 0) (list 10 1 0 16) (list 10 0 1 0) (list 10 0 1 8)
+        (list 10 1 1 8 0 8) (list 10 0 2 0) (list 10 1 2 16) (list 10 0 3 0) (list 10 0 3 8) (list 10 1 3 8 2 8)
+        (list 10 0 4 1) (list 10 0 4 4294967295) (list 10 1 4 4294967295 5 4294967294 6 4294967295) (list 10 1 5 1)
+        (list 10 0 5 4294967295) (list 10 0 6 1) (list 10 1 6 4294967295) (list 10 1 7 1) (list 10 0 7 4294967295)
+        (list 10 1 7 4294967295 8 4294967295) (list 10 1 8 1) (list 10 0 8 4294967295)
+        (list 10 1 8 4294967295 7 4294967295) (list 10 0 9 0) (list 10 1 9 1) (list 10 0 10 0) (list 10 1 10 1)
+        (list 11 1 0 1) (list 11 1 0 2) (list 11 1 1 0) (list 11 0 1 1) (list 11 1 1 1 7 2) (list 11 1 2 0)
+        (list 11 0 2 63) (list 11 1 2 63 8 63) (list 11 0 3 1) (list 11 1 3 1 9 1) (list 11 0 3 4095)
+        (list 11 1 3 4095 9 4095) (list 11 1 4 0) (list 11 0 4 63) (list 11 1 4 63 10 63) (list 11 1 5 0)
+        (list 11 0 5 7) (list 11 1 6 0) (list 11 0 6 3) (list 11 1 6 3 12 3) (list 11 0 7 0) (list 11 1 7 3)
+        (list 11 0 8 0) (list 11 1 8 0 2 0) (list 11 1 8 63) (list 11 0 9 0) (list 11 1 9 4095) (list 11 0 10 0)
+        (list 11 1 10 0 4 0) (list 11 1 10 63) (list 11 1 11 0) (list 11 1 11 7) (list 11 0 12 0)
+        (list 11 1 12 0 6 0) (list 11 1 12 3) (list 11 1 13 0) (list 11 1 13 63) (list 11 1 14 0) (list 11 0 14 63)
+        (list 11 1 14 63 4 0) (list 11 0 15 0) (list 11 1 15 0 2 0) (list 11 1 15 63) (list 11 1 16 0)
+        (list 11 1 16 63) (list 11 1 17 0) (list 11 0 17 1) (list 11 1 17 1 2 0) (list 12 1 0 1) (list 12 0 0 3)
+        (list 12 1 0 3 12 1 13 3 22 0 25 1) (list 12 1 1 16) (list 12 1 1 16) (list 12 0 2 1) (list 12 0 2 7)
+        (list 12 1 3 1) (list 12 0 3 63) (list 12 0 4 0)
+        (list 12 1 4 0 2 2 3 8 6 8080 7 8080 15 2 16 8 17 0 19 8080 20 8080) (list 12 0 4 3) (list 12 1 4 3 17 3)
+        (list 12 1 5 0) (list 12 0 5 1) (list 12 1 5 1 18 1) (list 12 0 6 1) (list 12 1 6 1 19 1)
+        (list 12 0 6 65535) (list 12 0 7 1) (list 12 0 7 65535) (list 12 1 7 65535 20 65535) (list 12 1 8 1)
+        (list 12 0 8 65535) (list 12 1 8 65535 21 65535) (list 12 1 9 0) (list 12 0 9 5) (list 12 1 9 5 22 5)
+        (list 12 1 10 0) (list 12 0 10 4503599627370495) (list 12 1 10 4503599627370495 23 4503599627370495)
+        (list 12 1 11 0) (list 12 0 11 4503599627370495) (list 12 1 11 4503599627370495 24 4503599627370495)
+        (list 12 1 12 0) (list 12 0 12 2) (list 12 1 12 2 0 3 13 3 22 0 25 2) (list 12 1 13 1) (list 12 0 13 3)
+        (list 12 1 13 3 0 3 12 1 22 0 25 1) (list 12 1 14 16) (list 12 1 14 16) (list 12 0 15 1) (list 12 0 15 7)
+        (list 12 1 16 1) (list 12 0 16 63) (list 12 0 17 0)
+        (list 12 1 17 0 2 2 3 8 4 0 6 8080 7 8080 15 2 16 8 19 8080 20 8080) (list 12 0 17 3) (list 12 1 17 3 4 3)
+        (list 12 1 18 0) (list 12 0 18 1) (list 12 1 18 1 5 1) (list 12 1 19 1) (list 12 0 19 65535)
+        (list 12 0 20 1) (list 12 1 20 65535) (list 12 0 21 1) (list 12 1 21 1 8 1) (list 12 1 21 65535)
+        (list 12 1 22 0) (list 12 1 22 5) (list 12 0 23 0) (list 12 1 23 0 10 0) (list 12 1 23 4503599627370495)
+        (list 12 0 24 0) (list 12 1 24 0 11 0) (list 12 1 24 4503599627370495) (list 12 1 25 0) (list 12 0 25 2)
+        (list 12 1 25 2 0 3 12 2 13 3 22 0) (list 12 0 26 0) (list 12 1 26 3) (list 12 0 27 0) (list 12 1 27 1)
+        (list 12 0 28 0) (list 12 1 28 1) (list 12 1 29 0) (list 12 1 29 1) (list 12 0 30 0) (list 12 1 30 0 29 0)
+        (list 12 1 30 1) (list 12 1 31 0) (list 12 1 31 1) (list 13 1 0 1) (list 13 0 0 3)
+        (list 13 1 0 3 3 1 4 1 5 1 6 2 7 2 8 1 9 1 10 1 12 2 13 1) (list 13 0 1 0) (list 13 1 1 16) (list 13 0 2 0)
+        (list 13 0 2 8) (list 13 1 2 8 1 8) (list 13 1 3 0) (list 13 1 3 16) (list 13 1 4 0) (list 13 1 4 8)
+        (list 13 1 5 0) (list 13 0 5 1) (list 13 1 5 1 6 2 7 2) (list 13 1 6 0) (list 13 0 6 5)
+        (list 13 1 6 5 0 3 3 1 4 1 5 1 7 2 8 1 9 1 10 1 12 2 13 1) (list 13 1 7 0) (list 13 0 7 8)
+        (list 13 1 7 8 0 3 3 1 4 1 5 1 6 2 8 1 9 1 10 1 12 2 13 1 22 8) (list 13 1 8 0) (list 13 0 8 1)
+        (list 13 1 8 1 0 3 3 1 4 1 5 1 6 2 7 2 9 1 10 1 12 2 13 1) (list 13 1 9 0) (list 13 0 9 1)
+        (list 13 1 9 1 0 3 3 1 4 1 5 1 6 2 7 2 8 1 10 1 12 2 13 1) (list 13 1 10 0) (list 13 1 10 1)
+        (list 13 1 11 0) (list 13 0 11 1) (list 13 1 11 1 0 3 3 1 4 1 5 1 6 2 7 2 8 1 9 1 10 1 12 2 13 1)
+        (list 13 1 12 1) (list 13 0 12 4294967295) (list 13 1 12 4294967295 14 4294967295) (list 13 1 13 0)
+        (list 13 0 13 4294967295) (list 13 1 14 1) (list 13 1 14 4294967295) (list 13 1 15 0)
+        (list 13 0 15 4294967295) (list 13 1 15 4294967295 16 4294967295) (list 13 0 16 0) (list 13 1 16 0 15 0)
+        (list 13 1 16 4294967295) (list 13 0 17 0) (list 13 1 17 0 18 1) (list 13 0 17 6) (list 13 1 17 6 18 126)
+        (list 13 0 18 0) (list 13 1 18 127) (list 13 1 19 1) (list 13 0 19 16) (list 13 1 19 16 20 16)
+        (list 13 0 20 0) (list 13 1 20 31) (list 13 0 21 0) (list 13 1 21 1) (list 13 1 22 2) (list 13 1 22 8)
+        (list 13 0 23 0) (list 13 1 23 15) (list 14 0 0 0) (list 14 1 0 1) (list 14 0 1 0) (list 14 1 1 1)
+        (list 14 0 2 0) (list 14 1 2 1) (list 14 0 3 0) (list 14 0 3 5) (list 14 1 4 1) (list 14 1 4 4294967295)
+        (list 14 1 5 0) (list 14 0 5 4294967295) (list 14 1 5 4294967295 4 4294967295) (list 14 1 6 0)
+        (list 14 0 6 4294967295) (list 14 1 6 4294967295 7 4294967295) (list 14 0 7 0) (list 14 1 7 0 6 0)
+        (list 14 1 7 4294967295) (list 14 1 8 1) (list 14 0 8 16) (list 14 1 8 16 9 16) (list 14 0 9 0)
+        (list 14 1 9 31) (list 14 1 10 0) (list 14 0 10 2) (list 14 1 10 2 11 1) (list 14 1 11 0) (list 14 1 11 1)
+        (list 14 1 12 0) (list 14 0 12 1) (list 14 1 13 0) (list 14 0 13 1) (list 14 1 13 1 14 1) (list 14 1 14 0)
+        (list 14 1 14 4) (list 14 0 15 0) (list 14 1 15 0 16 1) (list 14 0 15 6) (list 14 1 15 6 16 126)
+        (list 14 0 16 0) (list 14 1 16 127) (list 14 1 17 1) (list 14 0 17 8) (list 14 1 17 8 18 8) (list 14 0 18 0)
+        (list 14 1 18 0 17 1) (list 14 1 18 15) (list 15 0 0 0) (list 15 0 0 4503599627370495) (list 15 1 1 63)
+        (list 15 0 1 1048574) (list 15 1 1 1048574 0 1048575) (list 16 1 0 0) (list 16 -1 0 6) (list 16 0 0 6 1 3)
+        (list 16 1 1 1) (list 16 5 1 7) (list 16 1 2 0) (list 16 1 2 3) (list 17 1 0 0) (list 17 0 0 2)
+        (list 17 1 1 0) (list 17 2 1 4) (list 17 0 2 0) (list 17 0 2 1) (list 17 0 3 0) (list 17 0 3 1)
+        (list 17 0 4 1) (list 17 2 4 65535) (list 17 2 5 0) (list 17 0 5 1000) (list 18 1 0 0) (list 18 1 0 65535)
+        (list 18 1 1 0) (list 18 -1 1 4503599627370495) (list 18 1 1 4503599627370495 2 4503599627370495)
+        (list 18 1 2 1) (list 18 1 2 4503599627370495) (list 18 1 3 1) (list 18 1 3 4294967295) (list 19 1000 0 0)
+        (list 19 1000 0 65535) (list 19 1000 1 0) (list 19 -1 1 4503599627370495)
+        (list 19 4503599627370495 1 4503599627370495 2 4503599627370495) (list 19 1 2 1)
+        (list 19 4503599627370495 2 4503599627370495) (list 19 1000 3 1) (list 19 1000 3 4294967295)
+        (list 20 100 0 0) (list 20 10000 0 65535) (list 20 1 1 1) (list 20 -1 1 4294967295)
+        (list 20 4294967295 1 4294967295 2 4294967295) (list 20 -1 2 1) (list 20 1 2 1 1 1)
+        (list 20 100 2 4294967295) (list 21 0 0 1) (list 21 1 0 1 15 1) (list 21 1 0 4) (list 21 0 1 0)
+        (list 21 1 1 0 0 1 2 0 4 1 5 0 10 1 15 1 16 32 17 32 18 1) (list 21 0 1 4)
+        (list 21 1 1 4 0 1 2 0 4 1 5 0 10 1 15 1 16 32 17 32 18 1) (list 21 1 2 0) (list 21 1 2 1) (list 21 0 3 0)
+        (list 21 1 3 1) (list 21 0 4 1) (list 21 1 4 1 5 0 10 1) (list 21 0 4 4503599627370495)
+        (list 21 1 4 4503599627370495 5 4503599627370495 10 4503599627370495) (list 21 0 5 0)
+        (list 21 1 5 0 0 1 2 0 4 1 10 1 15 1 16 32 17 32 18 1) (list 21 0 5 4503599627370495) (list 21 0 6 0)
+        (list 21 1 6 1) (list 21 0 7 0) (list 21 1 7 1) (list 21 0 8 1) (list 21 1 8 1 9 1)
+        (list 21 0 8 4503599627370495) (list 21 1 8 4503599627370495 9 4503599627370495) (list 21 0 9 1)
+        (list 21 1 9 1 8 1) (list 21 0 9 4503599627370495) (list 21 1 9 4503599627370495 8 4503599627370495)
+        (list 21 0 10 1) (list 21 1 10 1 0 1 2 0 4 1 5 0 15 1 16 32 17 32 18 1) (list 21 0 10 4503599627370495)
+        (list 21 0 11 1) (list 21 1 11 1 12 1) (list 21 0 11 4503599627370495)
+        (list 21 1 11 4503599627370495 12 4503599627370495) (list 21 0 12 1) (list 21 1 12 1 11 1)
+        (list 21 0 12 4503599627370495) (list 21 1 12 4503599627370495 11 4503599627370495) (list 21 1 13 1)
+        (list 21 0 13 4503599627370495) (list 21 1 13 4503599627370495 14 4503599627370495) (list 21 1 14 1)
+        (list 21 0 14 4503599627370495) (list 21 1 14 4503599627370495 13 4503599627370495) (list 21 0 15 0)
+        (list 21 1 15 7) (list 21 0 16 0) (list 21 1 16 63) (list 21 0 17 1) (list 21 1 17 1 16 1) (list 21 0 17 32)
+        (list 21 1 17 32 0 1 2 0 4 1 5 0 10 1 15 1 16 32 18 1) (list 21 1 18 0) (list 21 1 18 1) (list 22 0 0 0)
+        (list 22 -1 0 4503599627370495) (list 22 2 0 4503599627370495 3 1) (list 22 0 1 1) (list 22 0 1 1024)
+        (list 22 0 2 1) (list 22 0 2 4503599627370495) (list 22 0 3 0) (list 22 -1 3 4503599627370495)
+        (list 22 0 3 4503599627370495 2 4503599627370495) (list 22 0 4 1) (list 22 -1 4 4294967295)
+        (list 22 0 4 4294967295 5 4294967295) (list 22 -1 5 1) (list 22 0 5 1 4 1) (list 22 0 5 4294967295)
+        (list 22 0 6 0) (list 22 0 6 1) (list 23 -1 0 0) (list 23 0 0 0 3 0) (list 23 -1 0 4503599627370495)
+        (list 23 0 0 4503599627370495 3 4503599627370495) (list 23 -1 1 0) (list 23 1 1 0 0 6 2 1) (list 23 0 1 1)
+        (list 23 0 2 0) (list 23 0 2 1) (list 23 -1 3 0) (list 23 0 3 0 0 0) (list 23 -1 3 4503599627370495)
+        (list 23 0 3 4503599627370495 0 4503599627370495) (list 24 1 0 0) (list 24 64 0 6)
+        (list 3 1 10 4294967295 9 4294967295 11 4294967295) (list 4 1 2 1 3 1 4 1) (list 4 1 3 16 2 1 4 1)
+        (list 4 1 4 8 2 1 3 8) (list 4 1 10 4294967295 9 4294967295 11 4294967295)
+        (list 4 1 20 4294967295 9 4294967295 11 4294967295) (list 12 1 6 65535 7 65535 20 65535)
+        (list 12 1 7 1 6 1 19 1) (list 12 1 19 65535 6 65535 7 65535 20 65535) (list 12 1 20 1 7 1 6 1 19 1)
+        (list 21 1 5 4503599627370495 4 4503599627370495 10 4503599627370495)
+        (list 21 1 10 4503599627370495 4 4503599627370495 5 4503599627370495)
+        (list 13 1 13 4294967295 0 3 3 1 4 1 5 1 6 2 7 2 8 1 9 1 10 1 12 4294967295 14 4294967295)))
+
+;; The bounds (root idx value) at which no accepting tuple exists, each forced by a Section 3.2 condition: a zero
+;; threshold or count, an equality with an out-of-range partner, a mandatory flag at 0, a mask that must contain
+;; a bit, a loopback zone or a duplex TLS scheme, or a state outside the accepting set.
+(def- inherently-rejecting-bounds () -> (list (list i64))
+  (list
+        (list 3 0 0) (list 3 1 0) (list 4 0 0) (list 4 1 0) (list 4 18 1) (list 4 19 4503599627370495) (list 5 0 0)
+        (list 5 0 3) (list 5 1 0) (list 5 2 0) (list 7 0 0) (list 7 0 3) (list 8 0 0) (list 8 0 3) (list 8 2 0)
+        (list 8 3 65535) (list 10 0 0) (list 10 1 0) (list 10 2 0) (list 10 3 0) (list 10 4 1)
+        (list 10 5 4294967295) (list 10 6 1) (list 10 9 0) (list 10 10 0) (list 11 5 7) (list 11 7 0) (list 11 9 0)
+        (list 12 2 1) (list 12 2 7) (list 12 3 63) (list 12 15 1) (list 12 15 7) (list 12 16 63) (list 12 26 0)
+        (list 12 27 0) (list 12 28 0) (list 13 1 0) (list 13 2 0) (list 13 18 0) (list 13 20 0) (list 13 21 0)
+        (list 13 23 0) (list 14 0 0) (list 14 1 0) (list 14 2 0) (list 14 3 0) (list 14 3 5) (list 14 9 0)
+        (list 14 12 1) (list 14 16 0) (list 15 0 0) (list 15 0 4503599627370495) (list 21 3 0) (list 21 6 0)
+        (list 21 7 0) (list 21 15 0) (list 21 16 0)))
+
+;; Apply (idx value) pairs to args.
+(def- set-pairs ((args (list i64)) (pairs (list i64))) -> (list i64)
+  (if (null pairs) args (set-pairs (set-at args (car pairs) (car (cdr pairs))) (cdr (cdr pairs)))))
+
+;; True when the (idx value) pairs name distinct argument indices of an arity-k root, all in range.
+(def- pairs-ok-p ((pairs (list i64)) (k i64) (seen (list i64))) -> bool
+  (or (null pairs)
+      (and (not (null (cdr pairs))) (fx>= (car pairs) 0) (fx< (car pairs) k) (null (member (car pairs) seen))
+           (pairs-ok-p (cdr (cdr pairs)) k (cons (car pairs) seen)))))
+
+;; Count bound rows that are malformed (repeated or out-of-range index) or whose evaluation (base tuple of the root
+;; with the row's settings applied) differs from want.
+(def- count-bound-rows ((ws (list WTup)) (rows (list (list i64))) (acc i64)) -> i64 !io
+  (if (null rows)
+      acc
+    (let* ((r (car rows))
+           (b (base-tuple ws (at r 0)))
+           (ok (and (not (null b)) (pairs-ok-p (cdr (cdr r)) (len (root-domains (at r 0))) nil)
+                    (fx= (eval-root (at r 0) (set-pairs b (cdr (cdr r)))) (at r 1)))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: bound row root " (str (at r 0)) " args " (str (at r 2)))) nil)
+      (count-bound-rows ws (cdr rows) (if ok acc (fx+ acc 1))))))
+
+;; True when rows hold a single-argument row for root n, argument i set to v.
+(def- has-bound-row-p ((rows (list (list i64))) (n i64) (i i64) (v i64)) -> bool
+  (and (not (null rows))
+       (or (and (fx= (len (car rows)) 4) (fx= (at (car rows) 0) n) (fx= (at (car rows) 2) i) (fx= (at (car rows) 3) v))
+           (has-bound-row-p (cdr rows) n i v))))
+
+;; Count domain bounds (roots n..24, every argument, both bounds) with no single-argument row, or with neither an
+;; accepting row nor a place on the inherently-rejecting list (and listed bounds that do have an accepting row).
+(def- count-missing-bounds ((rows (list (list i64))) (n i64) (acc i64)) -> i64 !io
+  (if (fx> n 24)
+      acc
+    (count-missing-bounds rows (fx+ n 1) (count-missing-arg-bounds rows n (root-domains n) 0 acc))))
+
+;; True when rows hold an accepting row (want not the deny value) whose first setting is argument i of root n at v.
+(def- has-accepting-row-p ((rows (list (list i64))) (n i64) (i i64) (v i64)) -> bool
+  (and (not (null rows))
+       (or (and (fx= (at (car rows) 0) n) (fx= (at (car rows) 2) i) (fx= (at (car rows) 3) v)
+                (not (fx= (at (car rows) 1) (deny-of n))))
+           (has-accepting-row-p (cdr rows) n i v))))
+
+;; True when (n i v) is on the inherently-rejecting list.
+(def- rejecting-bound-p ((n i64) (i i64) (v i64)) -> bool
+  (not (null (member (list n i v) (inherently-rejecting-bounds)))))
+
+;; Count the bound gaps of root n's argument i at v (0, 1 or 2).
+(def- bound-gap ((rows (list (list i64))) (n i64) (i i64) (v i64)) -> i64 !io
+  (let* ((single (has-bound-row-p rows n i v))
+         (acc-ok (has-accepting-row-p rows n i v))
+         (rej (rejecting-bound-p n i v))
+         (ok (and single (or acc-ok rej) (not (and acc-ok rej)))))
+    (if (not ok)
+        (print-err (cat "[FAIL] os_boot_access: bound coverage root " (str n) " arg " (str i) " = " (str v)))
+      nil)
+    (if ok 0 1)))
+
+;; Count the arguments of root n (from index i) whose lo or hi bound has a coverage gap.
+(def- count-missing-arg-bounds ((rows (list (list i64))) (n i64) (doms (list (list i64))) (i i64) (acc i64)) -> i64 !io
+  (if (null doms)
+      acc
+    (count-missing-arg-bounds rows n (cdr doms) (fx+ i 1)
+                              (fx+ acc (fx+ (bound-gap rows n i (car (car doms))) (bound-gap rows n i (car (cdr (car doms)))))))))
+
+;; In-range boundary rows (root want args...): reference-model results at the inclusive domain bounds.
+(def- boundary-rows () -> (list (list i64))
+  (list (list 1 1 4503599627370495) (list 2 1 0) (list 2 1 4503599627370495)
+        (list 3 1 16 8 0 0 0 2 2 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 6 6
+              4294967295 4294967295)
+        (list 3 1 16 8 1 16 8 2 2 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 6 6
+              4294967295 4294967295)
+        (list 4 1 16 8 0 0 0 2 2 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 6 6
+              4294967295 4294967295 4503599627370495 4503599627370494 4294967295 4294967295 4294967295)
+        (list 5 1 2 7 1) (list 6 3 1 1 3 7 1 3 7 1 1 1 1) (list 6 1 0 1 2 7 1 2 7 1 1 0 0) (list 7 1 1 0 1)
+        (list 8 1 2 4096 4096 0 4503599627370495 1 4294967295) (list 8 1 1 1 1 0 1 1 0)
+        (list 9 4294967295 0 1 1 4294967295 4294967295) (list 9 4294967295 4294967295 1 1 4294967295 4294967295)
+        (list 9 0 0 0 1 4294967295 4294967295)
+        (list 10 1 16 8 16 8 4294967295 4294967294 4294967295 4294967295 4294967295 1 1)
+        (list 11 1 1 1 63 4095 63 3 3 3 63 4095 63 3 3 63 63 63 63 0)
+        (list 12 0 3 16 6 1 3 1 1 65535 65535 0 4503599627370495 4503599627370495 2 3 16 6 1 3 1 1 65535 65535 0
+              4503599627370495 4503599627370495 2 3 1 1 0 0 0)
+        (list 13 1 3 16 8 16 8 1 5 8 1 1 1 0 4294967295 4294967295 4294967295 4294967295 4294967295 6 127 16 31 1 8 15)
+        (list 14 1 1 1 1 2 4294967295 4294967295 4294967295 4294967295 16 31 2 1 0 1 1 6 127 8 15)
+        (list 15 1 64 63) (list 15 1 1048575 1048574) (list 16 5 5 7 3) (list 16 0 4 6 0)
+        (list 17 3 2 3 1 1 65535 1000) (list 17 0 1 1 0 0 1000 1000)
+        (list 18 65535 65535 1 2 4294967295) (list 18 1 0 0 4503599627370495 1)
+        (list 19 4503599627370495 0 1 4503599627370495 1) (list 19 4503599627370495 7 4503599627370495 4503599627370495 4294967295)
+        (list 20 1024 65535 1 4294967295) (list 20 4294967295 10 4294967295 4294967295)
+        (list 20 4294967295 0 4294967295 4294967295)
+        (list 21 1 1 0 0 1 4503599627370495 4503599627370495 1 1 4503599627370495 4503599627370495 4503599627370495
+              4503599627370495 4503599627370495 4503599627370495 4503599627370495 7 63 1 0)
+        (list 21 1 1 0 0 1 1 0 1 1 4503599627370495 4503599627370495 1 4503599627370495 4503599627370495
+              4503599627370495 4503599627370495 1 32 32 1)
+        (list 22 0 1023 1024 4503599627370495 1 1 4294967295 1) (list 22 2 1024 1024 4503599627370495 1 1 4294967295 0)
+        (list 22 0 0 1 1 0 1 1 0) (list 23 0 4503599627370495 1 0 4503599627370495)
+        (list 23 1 4503599627370495 0 1 4503599627370494) (list 23 0 0 1 0 0) (list 24 64 6) (list 24 1 0)))
+
+;; Argument-swap rows (root i j before after args...): swapping arguments i and j must change the result.
+(def- swap-rows () -> (list (list i64))
+  (list (list 3 9 10 1 0 1 1 0 0 0 1 1 1 1 5 1 64 1 1 1 1 1 1)
+        (list 4 18 19 1 0 1 1 0 0 0 1 1 1 1 1 1 64 1 1 1 1 1 1 2 1 1 1 1)
+        (list 8 4 5 1 0 1 2 2 0 31000 1000 30000) (list 9 3 4 5 -1 1 1 1 5 64)
+        (list 10 4 5 1 0 1 1 1 1 2 1 16 1 1 1 1) (list 15 0 1 1 0 64 63) (list 18 1 2 2 -1 1 1000 1500 1000)
+        (list 19 1 2 1000 -1 1 1000 1500 1000) (list 20 1 2 800 -1 3 100 10000)
+        (list 21 16 17 1 0 4 1 1 1 64 64 1 1 7 7 64 3 3 1 1 4 3 2 0) (list 22 2 3 0 -1 1 5 2000 1000 100 1000 0)
+        (list 23 0 3 1 -1 6 0 1 5) (list 11 2 8 1 0 2 0 4 32 3 0 1 1 6 32 3 0 1 4 0 4 0 0)
+        (list 12 6 19 1 0 1 16 4 1 1 0 443 443 2 0 16777216 65536 0 1 16 4 1 1 0 1 443 4 3 16777216 16777216 0 1 1 1
+              1 1 0)
+        (list 13 12 14 1 0 1 1 1 0 0 0 0 0 0 0 0 0 1 0 1000 1 1 4 16 1 1 1 2 10)
+        (list 14 4 5 1 0 1 1 1 2 5 1 1 1 1 1 0 0 0 0 0 4 16 2 6)))
+
+;; Count swap rows whose before or after result is wrong.
+(def- count-swaps ((rows (list (list i64))) (acc i64)) -> i64 !io
+  (if (null rows)
+      acc
+    (let* ((r (car rows))
+           (n (at r 0)) (i (at r 1)) (j (at r 2)) (before (at r 3)) (after (at r 4))
+           (args (cdr (cdr (cdr (cdr (cdr r))))))
+           (swapped (set-at (set-at args i (at args j)) j (at args i)))
+           (ok (and (fx= (eval-root n args) before) (fx= (eval-root n swapped) after) (not (fx= before after)))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: swap root " (str n) " args " (str i) "/" (str j))) nil)
+      (count-swaps (cdr rows) (if ok acc (fx+ acc 1))))))
+
+;; B4 sequence (the Section 3.3 fold model of Section 6.2 steps 6 and 7): envs are (fk-a fk-b outcome) triples
+;; (fk 0 candidate, 1 excluded this boot without a proven failure: a read error or a remaining-ledger clear, 2 proven
+;; failure; outcome 0 a cut before the publication, 1 the publication with commit evidence then the handoff, 2 the
+;; publication of the decrement without the handoff: a cut, or a PUB-SINGLE publication after which the PENDING choice
+;; is cleared and recovery boots). The publication marks BAD every slot root 7 selects (an excluded slot never counts
+;; as failed) and, for a system choice, makes it active and decrements its tries. The first boot is cut before it
+;; publishes its choice of A; the second publishes and hands off B while A stays PENDING; the fifth publishes A's
+;; decrement without handing A off (a cut, or a PUB-SINGLE publication: a committed first-mirror decrement with an
+;; UNKNOWN peer, after which Stage 1 continues to recovery selection without a system handoff; B is excluded in that
+;; boot so that no restricted GOOD handoff, which the model leaves out of scope, follows). The separate cut check
+;; starts with an exhausted PENDING B active, so a premature selector switch or BAD marking on a cut is caught.
+;; Returns (st-a tr-a st-b tr-b active ha hb . choices).
+(def- run-b4 ((envs (list (list i64))) (s (list i64)) (choices (list i64))) -> (list i64)
+  (if (null envs)
+      (append s (reverse choices))
+    (let* ((e (car envs))
+           (st-a (at s 0)) (tr-a (at s 1)) (st-b (at s 2)) (tr-b (at s 3)) (act (at s 4))
+           (c (ba/os-ba-slot-choice 0 act st-a tr-a (if (fx= (at e 0) 0) 1 0) st-b tr-b (if (fx= (at e 1) 0) 1 0) 0 1 1))
+           (sa (if (ba/os-ba-slot-mark-bad st-a tr-a (if (fx= (at e 0) 2) 0 1)) 3 st-a))
+           (sb (if (ba/os-ba-slot-mark-bad st-b tr-b (if (fx= (at e 1) 2) 0 1)) 3 st-b))
+           (h (if (fx= (at e 2) 1) 1 0)))
+      (run-b4 (cdr envs)
+              (cond
+                ((fx= (at e 2) 0) s)
+                ((fx= c 0) (list sa (fx- tr-a 1) sb tr-b 0 (fx+ (at s 5) h) (at s 6)))
+                ((fx= c 1) (list sa tr-a sb (fx- tr-b 1) 1 (at s 5) (fx+ (at s 6) h)))
+                (t (list sa tr-a sb tr-b act (at s 5) (at s 6))))
+              (cons c choices)))))
+
+;; B15 sequence: thread hwm' = cand over candidates; returns the accepted ids in order.
+(def- run-b15 ((cands (list i64)) (hwm i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null cands) (reverse acc))
+    ((ba/os-ba-dom-alloc-ok (car cands) hwm)
+     (run-b15 (cdr cands) (car cands) (cons (car cands) acc)))
+    (t (run-b15 (cdr cands) hwm acc))))
+
+;; B16 sequence: thread roots 18, 19 and 17 over crash exits at times ts (policy ON-FAILURE, budget 3,
+;; window 1000 ms, non-critical); returns the actions in order.
+(def- run-b16 ((ts (list i64)) (n i64) (start i64) (acc (list i64))) -> (list i64)
+  (if (null ts)
+      (reverse acc)
+    (let* ((n2 (ba/os-ba-win-count-next n start (car ts) 1000))
+           (st2 (ba/os-ba-win-start-next n start (car ts) 1000))
+           (a (ba/os-ba-restart-action 1 1 0 0 n2 3)))
+      (run-b16 (cdr ts) n2 st2 (cons a acc)))))
+
+;; B22 sequence: Stage 1 steps 6 and 7 with every returned candidate failing verification and only it removed;
+;; returns (calls verifications final-choice), with final-choice -2 when the loop runs out of fuel.
+(def- run-b22 ((a i64) (b i64) (ra i64) (rb i64) (calls i64) (verifs i64)) -> (list i64)
+  (let ((c (ba/os-ba-slot-choice 0 0 2 3 a 2 3 b 0 ra rb)))
+    (cond
+      ((fx> calls 8) (list calls verifs -2))
+      ((or (fx= c 4) (fx< c 0) (fx> c 4)) (list (fx+ calls 1) verifs c))
+      (t (run-b22 (if (fx= c 0) 0 a) (if (fx= c 1) 0 b) (if (fx= c 2) 0 ra) (if (fx= c 3) 0 rb)
+                  (fx+ calls 1) (fx+ verifs 1))))))
+
+;; 2. Roots: B0 at every bound of every argument, cross-argument conditions, in-range bounds, swaps, sequences.
+(def- test-roots ((ws (list WTup))) -> bool !io
+  (let* ((b4 (run-b4 (list (list 0 0 0) (list 1 0 1) (list 1 0 2) (list 0 0 1) (list 0 1 2) (list 0 1 1) (list 2 0 1)
+                           (list 0 0 1) (list 0 1 0))
+                     (list 1 3 2 7 0 0 0) nil))
+         (b4-cut (run-b4 (list (list 0 0 0)) (list 1 3 1 0 1 0 0) nil))
+         (b15a (run-b15 (list 64 64 66 65 1048575) 63 nil))
+         (b15b (run-b15 (list 1048575 1048576) 1048574 nil))
+         (b16 (run-b16 (list 10 20 30 40 1100 1200) 0 0 nil))
+         (b22 (run-b22 1 1 1 1 0 0))
+         (ok (chk (fx= (count-b0 ws 1 0) 0) "B0: every argument bound must deny" t))
+         (ok (chk (fx= (count-rows (cross-cases) t 0) 0) "B0: cross-argument conditions must deny" ok))
+         (ok (chk (fx= (count-rows (boundary-rows) nil 0) 0) "in-range boundary rows" ok))
+         (ok (chk (fx= (count-bound-rows ws (bound-rows) 0) 0) "every argument of every root at both inclusive bounds" ok))
+         (ok (chk (fx= (count-missing-bounds (bound-rows) 1 0) 0)
+                  "every domain bound needs a row and an accepting row unless it is inherently rejecting" ok))
+         (ok (chk (and (sys/os-err-known-p "ERR_SIG: x") (sys/os-err-known-p "ERR_ROLLBACK: x"))
+                  "os_sys err-codes must register ERR_SIG and ERR_ROLLBACK" ok))
+         (ok (chk (fx= (count-swaps (swap-rows) 0) 0) "argument-swap mutations" ok))
+         (ok (chk (equal b4-cut (list 1 3 1 0 1 0 0 0))
+                  "B4: a cut before publishing a fallback choice keeps the exhausted active slot, its state and all tries" ok))
+         (ok (chk (equal b4 (list 3 1 2 2 1 1 4 0 1 1 1 0 0 1 1 2))
+                  "B4: skip, cut after the decrement, fallback, BAD marking and active switch keep handoffs within tries" ok))
+         (ok (chk (equal b15a (list 64 65)) "B15: no reuse, no gaps" ok))
+         (ok (chk (equal b15b (list 1048575)) "B15: allocation stops at BA-DOM-APP-MAX" ok))
+         (ok (chk (equal b16 (list 0 0 0 2 0 0)) "B16: budget of 3 per window, then QUARANTINE; reset after the roll" ok))
+         (ok (chk (equal b22 (list 5 4 4)) "B22: 5 calls of root 6, 4 verifications, and the last call returns HALT" ok)))
+    (if ok (print "[OK] roots: B0 bounds, cross conditions, inclusive bounds, swaps, B4/B15/B16/B22 sequences, error codes") nil)
+    ok))
+
+;; Targeted mutants (id, root, expected kill, def name, exact source fragment, replacement): one per bracketed
+;; Appendix D condition or rejection class ("label:<label>" must be broken through a witness of that root carrying
+;; that label) and per root 6 and root 9 branch (a space-separated list of the witnesses that cover the branch,
+;; one of which must break). Each fragment must occur exactly once inside the named definition.
+(def- targeted-mutants () -> (list (list str))
+  (list (list "r1-range-x" "1" "label:range x" "os-ba-valid-id-p" "(fx>= x 1)" "t")
+        (list "r2-range-x" "2" "label:range x" "os-ba-valid-ctr-p" "(fx>= x 0)" "t")
+        (list "r3-floor" "3" "label:floor" "os-ba-release-admit-core" "(fx<= floor rel-svn)" "t")
+        (list "r3-zero-floor" "3" "W3_floor_zero W4_floor_zero" "os-ba-release-admit-core" "(fx>= floor 0)" "(fx>= floor 1)")
+        (list "r3-co-signature" "3" "label:co-signature" "os-ba-release-admit-core"
+              "(and (fx= rotating 1) (fx>= thr-cur 1) (fx<= thr-cur n-cur))" "(fx= rotating 1)")
+        (list "r3-threshold-met" "3" "label:threshold met" "os-ba-release-admit-core" "(fx>= thr 1) (fx<= thr n-valid)" "t")
+        (list "r3-kind" "3" "label:kind" "os-ba-release-admit-core" "(fx= rel-kind want-kind)" "t")
+        (list "r3-tier" "3" "label:tier" "os-ba-release-admit-core" "(fx= rel-tier dev-tier)" "t")
+        (list "r4-newer" "4" "label:newer" "os-ba-update-admit-core" "(fx< run-seq rel-seq)" "t")
+        (list "r4-schema-needs-svn" "4" "label:schema needs svn" "os-ba-update-admit-core"
+              "(or (fx<= rel-schema run-schema) (fx> rel-svn run-svn))" "t")
+        (list "r5-candidate" "5" "label:candidate" "os-ba-slot-bootable" "(fx= ok 1)" "t")
+        (list "r5-tries" "5" "label:tries" "os-ba-slot-bootable" "(fx>= tr 1)" "t")
+        (list "r5-state" "5" "label:state" "os-ba-slot-bootable" "(or (fx= st 1) (fx= st 2))" "t")
+        (list "r6-range-active" "6" "label:range active" "os-ba-slot-choice" "(fx<= active 1)" "t")
+        (list "r6-branch-force-recovery" "6" "D6_7 W6_force_recovery_pref_b" "os-ba-slot-choice"
+              "((fx= force-rec 1) (os-ba-recovery-choice" "(nil (os-ba-recovery-choice")
+        (list "r6-branch-active-a" "6" "D6_1 W6_active_a_over_b" "os-ba-slot-choice"
+              "ok-a) 0)\n         ((os-ba" "ok-a) 1)\n         ((os-ba")
+        (list "r6-branch-fallback-b" "6" "D6_2" "os-ba-slot-choice" "ok-b) 1)\n         (t" "ok-b) 0)\n         (t")
+        (list "r6-branch-recovery-after-a" "6" "D6_3 D6_4 D6_5" "os-ba-slot-choice"
+              "\n         (t (os-ba-recovery-choice rec-pref rok-a rok-b))))" "\n         (t 4)))")
+        (list "r6-branch-active-b" "6" "W6_active_b" "os-ba-slot-choice" "ok-b) 1)\n      ((os-ba" "ok-b) 0)\n      ((os-ba")
+        (list "r6-branch-fallback-a" "6" "W6_fallback_a" "os-ba-slot-choice" "ok-a) 0)\n      (t" "ok-a) 1)\n      (t")
+        (list "r6-branch-recovery-after-b" "6" "W6_fallback_recovery_a" "os-ba-slot-choice"
+              "\n      (t (os-ba-recovery-choice rec-pref rok-a rok-b))))" "\n      (t 4)))")
+        (list "r6-branch-pref-a-takes-ra" "6" "D6_3 W6_fallback_recovery_a" "os-ba-recovery-choice"
+              "((fx= rok-a 1) 2)\n         ((fx= rok-b 1) 3)" "((fx= rok-a 1) 3)\n         ((fx= rok-b 1) 3)")
+        (list "r6-branch-pref-a-other-rb" "6" "D6_5" "os-ba-recovery-choice" "((fx= rok-b 1) 3)\n         (t 4)"
+              "((fx= rok-b 1) 2)\n         (t 4)")
+        (list "r6-branch-pref-a-halt" "6" "D6_6" "os-ba-recovery-choice" "(t 4)))\n      ((fx= rok-b 1) 3)"
+              "(t 3)))\n      ((fx= rok-b 1) 3)")
+        (list "r6-branch-pref-b-takes-rb" "6" "D6_4 W6_force_recovery_pref_b" "os-ba-recovery-choice"
+              "((fx= rok-b 1) 3)\n      ((fx= rok-a 1) 2)" "((fx= rok-b 1) 2)\n      ((fx= rok-a 1) 2)")
+        (list "r6-branch-pref-b-other-ra" "6" "W6_recovery_other_a" "os-ba-recovery-choice"
+              "((fx= rok-a 1) 2)\n      (t 4)" "((fx= rok-a 1) 3)\n      (t 4)")
+        (list "r6-branch-pref-b-halt" "6" "W6_fallback_recovery_halt" "os-ba-recovery-choice"
+              "(fx= rok-a 1) 2)\n      (t 4)))" "(fx= rok-a 1) 2)\n      (t 3)))")
+        (list "r7-pending" "7" "label:pending" "os-ba-slot-mark-bad" "(fx= st 1) (not" "t (not")
+        (list "r7-not-bootable" "7" "label:not bootable" "os-ba-slot-mark-bad" "(not (os-ba-slot-bootable st tr ok))" "t")
+        (list "r8-no-exits" "8" "label:no exits" "os-ba-confirm-ok" "(fx= exits-since 0)" "t")
+        (list "r8-settled" "8" "label:settled" "os-ba-confirm-ok" "(fx>= (fx- now ready-since) settle-ms)" "t")
+        (list "r8-range-n-crit" "8" "label:range n-crit" "os-ba-confirm-ok" "(fx>= n-crit 1)" "t")
+        (list "r8-all-ready" "8" "label:all ready" "os-ba-confirm-ok" "(fx= n-ready n-crit)" "t")
+        (list "r9-range-floor-le-max" "9" "label:range floor <= max-svn" "os-ba-floor-next" "(fx<= floor max-svn)" "t")
+        (list "r9-branch-advance" "9" "D9_1" "os-ba-floor-next" "(fx> run-svn floor)) run-svn)" "(fx> run-svn floor)) floor)")
+        (list "r9-branch-healthy" "9" "D9_2" "os-ba-floor-next" "(and (fx= healthy 1) (fx= writable 1)"
+              "(and t (fx= writable 1)")
+        (list "r9-branch-writable" "9" "D9_3" "os-ba-floor-next" "(fx= healthy 1) (fx= writable 1)" "(fx= healthy 1) t")
+        (list "r9-branch-above-floor" "9" "D9_4" "os-ba-floor-next" "(fx> run-svn floor)" "t")
+        (list "r10-epoch-plus-1" "10" "label:epoch + 1" "os-ba-rotate-ok" "(fx= new-epoch (fx+ hw-epoch 1))" "t")
+        (list "r10-class" "10" "label:class" "os-ba-rotate-ok" "(fx= new-class dev-class)" "t")
+        (list "r10-bound" "10" "label:bound" "os-ba-rotate-ok" "(fx= bind-ok 1)" "t")
+        (list "r10-sealed-pin-kept" "10" "label:sealed pin kept" "os-ba-rotate-ok" "(fx= pin-eq 1)" "t")
+        (list "r11-consent-ops" "11" "label:consent ops" "os-ba-fs-grant-ok"
+              "(fx= (fxand (fxand req-ops consent-ops) granted-ops) (fxand req-ops consent-ops))" "t")
+        (list "r11-untrusted-shape" "11" "label:untrusted shape" "os-ba-fs-grant-ok" "(or (fx= untrusted 0)" "(or t")
+        (list "r11-no-fork" "11" "label:no fork" "os-ba-fs-grant-ok" "(fx= (fxand req-meta 4) 0)" "t")
+        (list "r11-grant-own-space-only" "11" "label:grant own space only" "os-ba-fs-grant-ok"
+              "(or (fx= (fxand req-meta 1) 0) (fx= role 1))" "t")
+        (list "r12-exact-host" "12" "label:exact host" "os-ba-net-final-ok" "(fx= exact-host 1)" "t")
+        (list "r12-consent" "12" "label:consent" "os-ba-net-final-ok" "(or (fx= consent-needed 0) (fx= consented 1))" "t")
+        (list "r12-zones-subset" "12" "label:zones subset" "os-ba-net-mask-ok" "(fx= (fxand req-zones ceil-zones) req-zones)" "t")
+        (list "r12-ceil-scheme-tls" "12" "label:ceil scheme/tls" "os-ba-net-grant-ok"
+              "(os-ba-net-ceil-shape-ok ceil-schemes ceil-tls ceil-zones ceil-kex)" "t")
+        (list "r12-kex-verbatim" "12" "label:kex verbatim" "os-ba-net-limits-ok" "(fx= req-kex ceil-kex)" "t")
+        (list "r12-flow-verbatim" "12" "label:flow verbatim" "os-ba-net-limits-ok" "(fx= req-flow ceil-flow)" "t")
+        (list "r12-host-and-path" "12" "label:host and path" "os-ba-net-final-ok" "(fx= str-ok 1)" "t")
+        (list "r12-ceil-flow-shape" "12" "label:ceil flow shape" "os-ba-net-grant-ok"
+              "(os-ba-net-flow-shape-ok ceil-ops ceil-schemes ceil-redir ceil-zones)" "t")
+        (list "r12-no-loopback-ceiling" "12" "label:no loopback ceiling" "os-ba-net-mask-ok" "(fx= (fxand ceil-zones 1) 0)"
+              "t")
+        (list "r12-redirects" "12" "label:redirects" "os-ba-net-limits-ok" "(fx<= req-redir ceil-redir)" "t")
+        (list "r13-store-threshold" "13" "label:store threshold" "os-ba-install-sem-ok"
+              "(fx>= thr-store 1) (fx<= thr-store n-store)" "t")
+        (list "r13-pin-kept" "13" "label:pin kept" "os-ba-install-sem-ok"
+              "(and (fx= pub-present 1) (or (fx= pub-equal 1) (fx= rotation-ok 1)))" "t")
+        (list "r13-class-continuity" "13" "label:class continuity" "os-ba-install-sem-ok"
+              "(or (fx= has-row 0) (fx= row-class trust-class))" "t")
+        (list "r13-row-state" "13" "label:row state" "os-ba-install-sem-ok"
+              "(or (fx= has-row 0) (fx= row-state 2) (fx= row-state 5))" "t")
+        (list "r13-class-allowed" "13" "label:class allowed" "os-ba-install-sem-ok"
+              "(fx= (fxand trust-class install-classes) trust-class)" "t")
+        (list "r13-class-value" "13" "label:class value" "os-ba-install-sem-ok" "(or (fx= trust-class 2) (fx= trust-class 8))"
+              "t")
+        (list "r14-signer" "14" "label:signer" "os-ba-launch-sem-ok" "(fx= signer-ok 1)" "t")
+        (list "r14-session" "14" "label:session" "os-ba-launch-sem-ok" "(or (fx= scope 0) (fx= lock-state 1))" "t")
+        (list "r14-tier" "14" "label:tier" "os-ba-image-ok" "(os-ba-tier-in-mask tier-code tier-mask)" "t")
+        (list "r14-class-allowed" "14" "label:class allowed" "os-ba-launch-sem-ok"
+              "(or (fx= trust-class 1) (fx= (fxand trust-class install-classes) trust-class))" "t")
+        (list "r15-next" "15" "label:next" "os-ba-dom-alloc-ok" "(fx= cand (fx+ hwm 1))" "t")
+        (list "r15-range-hwm" "15" "label:range hwm" "os-ba-dom-alloc-ok" "(fx<= hwm 1048574)" "t")
+        (list "r16-pair-not-applicable" "16" "label:pair not applicable" "os-ba-svc-step" "(fx= event 6)) 0)\n      (t -1)"
+              "(fx= event 6)) 0)\n      (t 0)")
+        (list "r16-range-state" "16" "label:range state" "os-ba-svc-step" "(fx<= state 6)" "t")
+        (list "r17-range-max-restarts" "17" "label:range max-restarts" "os-ba-restart-action" "(fx<= max-restarts 1000)" "t")
+        (list "r18-range-start-le-now" "18" "label:range start <= now" "os-ba-win-valid" "(fx<= start now)" "t")
+        (list "r19-range-start-le-now" "19" "label:range start <= now" "os-ba-win-valid" "(fx<= start now)" "t")
+        (list "r20-range-base-le-cap" "20" "label:range base <= cap" "os-ba-backoff-ms" "(fx<= base cap)" "t")
+        (list "r21-unlocked" "21" "label:unlocked" "os-ba-ks-use-ok" "(or (not (fx= key-class 4)) (fx= lock-state 1))" "t")
+        (list "r21-reset" "21" "label:reset" "os-ba-ks-use-ok"
+              "(or (not (fx= req-op 32)) (and (fx= caller-dom 1) (fx= presence 1)))" "t")
+        (list "r21-key-owner" "21" "label:key owner" "os-ba-ks-use-ok"
+              "(or (fx= key-owner caller-dom) (and (fx= key-owner 0) (or (fx= caller-dom 1) (fx= caller-dom 2))))" "t")
+        (list "r21-admin-ops" "21" "label:admin ops" "os-ba-ks-use-ok"
+              "(or (not (or (fx= req-op 8) (fx= req-op 16))) (fx= caller-dom 1) (fx= caller-dom 2))" "t")
+        (list "r22-fails-implies-last-fail" "22" "label:fails >= 1 => last-fail >= 1" "os-ba-unlock-gate"
+              "(or (fx= fails 0) (fx>= last-fail 1))" "t")
+        (list "r23-same-generation-fork" "23" "label:same-generation fork" "os-ba-fresh-accept"
+              "(and (fx= rec-gen hw-gen) (fx= cur-eq 1))" "(fx= rec-gen hw-gen)")
+        (list "r23-unauthorized-successor" "23" "label:unauthorized successor" "os-ba-fresh-accept" "(fx= pend-eq 1))" "t)")
+        (list "r23-generation-gap" "23" "label:generation gap" "os-ba-fresh-accept" "(fx= rec-gen (fx+ hw-gen 1))"
+              "(fx>= rec-gen (fx+ hw-gen 1))")
+        (list "r23-older-generation" "23" "label:older generation" "os-ba-fresh-accept"
+              "(and (fx= rec-gen hw-gen) (fx= cur-eq 1))" "(and (fx<= rec-gen hw-gen) (fx= cur-eq 1))")
+        (list "r24-range-code" "24" "label:range code" "os-ba-tier-bit" "(t -1)" "(t 0)")))
+
+;; The frozen inventory of targeted mutant ids, kept independently of the mutant table: the gate fails if any
+;; mutant is dropped, renamed or duplicated.
+(def- required-mutant-ids () -> (list str)
+  (list
+        "r1-range-x" "r2-range-x" "r3-floor" "r3-zero-floor" "r3-co-signature" "r3-threshold-met" "r3-kind"
+        "r3-tier" "r4-newer" "r4-schema-needs-svn" "r5-candidate" "r5-tries" "r5-state" "r6-range-active"
+        "r6-branch-force-recovery" "r6-branch-active-a" "r6-branch-fallback-b" "r6-branch-recovery-after-a"
+        "r6-branch-active-b" "r6-branch-fallback-a" "r6-branch-recovery-after-b" "r6-branch-pref-a-takes-ra"
+        "r6-branch-pref-a-other-rb" "r6-branch-pref-a-halt" "r6-branch-pref-b-takes-rb" "r6-branch-pref-b-other-ra"
+        "r6-branch-pref-b-halt" "r7-pending" "r7-not-bootable" "r8-no-exits" "r8-settled" "r8-range-n-crit"
+        "r8-all-ready" "r9-range-floor-le-max" "r9-branch-advance" "r9-branch-healthy" "r9-branch-writable"
+        "r9-branch-above-floor" "r10-epoch-plus-1" "r10-class" "r10-bound" "r10-sealed-pin-kept" "r11-consent-ops"
+        "r11-untrusted-shape" "r11-no-fork" "r11-grant-own-space-only" "r12-exact-host" "r12-consent"
+        "r12-zones-subset" "r12-ceil-scheme-tls" "r12-kex-verbatim" "r12-flow-verbatim" "r12-host-and-path"
+        "r12-ceil-flow-shape" "r12-no-loopback-ceiling" "r12-redirects" "r13-store-threshold" "r13-pin-kept"
+        "r13-class-continuity" "r13-row-state" "r13-class-allowed" "r13-class-value" "r14-signer" "r14-session"
+        "r14-tier" "r14-class-allowed" "r15-next" "r15-range-hwm" "r16-pair-not-applicable" "r16-range-state"
+        "r17-range-max-restarts" "r18-range-start-le-now" "r19-range-start-le-now" "r20-range-base-le-cap"
+        "r21-unlocked" "r21-reset" "r21-key-owner" "r21-admin-ops" "r22-fails-implies-last-fail"
+        "r23-same-generation-fork" "r23-unauthorized-successor" "r23-generation-gap" "r23-older-generation"
+        "r24-range-code"))
+
+;; The ids of a mutant table.
+(def- mutant-ids ((ms (list (list str))) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (mutant-ids (cdr ms) (cons (at (car ms) 0) acc))))
+
+;; The [start, end) byte span of the definition named nm (from its head to the next top-level definition head).
+(def- def-span ((src str) (nm str)) -> (list i64)
+  (let* ((h1 (string-find src (cat "\n  (def " nm " (") 0))
+         (h (if (fx>= h1 0) h1 (string-find src (cat "\n  (def- " nm " (") 0)))
+         (e (if (fx< h 0) -1 (string-find src "\n  (def" (fx+ h 1)))))
+    (list h (if (fx< e 0) (len src) e))))
+
+;; Apply a targeted mutant to src: nil unless the fragment occurs exactly once inside the named definition.
+(def- apply-targeted ((src str) (m (list str))) -> (? str)
+  (let* ((sp (def-span src (at m 3)))
+         (h (at sp 0))
+         (e (at sp 1))
+         (i (if (fx< h 0) -1 (string-find src (at m 4) h)))
+         (j (if (fx< i 0) -1 (string-find src (at m 4) (fx+ i 1)))))
+    (if (or (fx< i 0) (fx>= i e) (and (fx>= j 0) (fx< j e)))
+        nil
+      (cat (sub src 0 i) (at m 5) (sub src (fx+ i (len (at m 4))) (len src))))))
+
+;; Parameter list "((a0 i64) ... (aK i64))" of arity k.
+(def- params-of ((k i64) (i i64) (acc str)) -> str
+  (if (fx>= i k) (cat "(" acc ")") (params-of k (fx+ i 1) (cat acc (if (equal acc "") "" " ") "(a" (str i) " i64)"))))
+
+;; Apply the constant mutant of root n: the root becomes always-false (Boolean) or always -1 (integer), and the
+;; original body is kept under a fresh name so every caller sees the constant.
+(def- apply-constant ((src str) (n i64)) -> (? str)
+  (let* ((nm (root-name n))
+         (head (cat "\n  (def " nm " ("))
+         (i (string-find src head 0))
+         (ret (if (root-bool-p n) "-> bool nil" "-> i64 -1")))
+    (if (fx< i 0)
+        nil
+      (cat (sub src 0 i) "\n  (def " nm " " (params-of (len (root-domains n)) 0 "") " " ret ")\n"
+           "\n  (def " nm "-orig (" (sub src (fx+ i (len head)) (len src))))))
+
+;; The checker call expression for witness w.
+(def- check-expr ((w WTup)) -> str
+  (let ((c (cat "(ba/" (root-name (wtup-root w)) " " (lean-ints-plain (wtup-args w) "") ")")))
+    (if (root-bool-p (wtup-root w)) (cat "(b2i " c ")") c)))
+
+;; Space-joined plain integers (Alien literals).
+(def- lean-ints-plain ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (lean-ints-plain (cdr xs) (cat acc (if (equal acc "") "" " ") (str (car xs))))))
+
+;; One checker line per witness: on a mismatch the checker prints "FAIL <theorem name>".
+(def- check-lines ((ws (list WTup)) (acc str)) -> str
+  (if (null ws)
+      acc
+    (check-lines (cdr ws) (cat acc "        (chk \"" (wtup-thm (car ws)) "\" " (check-expr (car ws)) " "
+                               (str (wtup-want (car ws))) ")\n"))))
+
+;; The witness-set checker program: exit 0 iff every witness holds; otherwise prints each failing witness name and
+;; the failure count, and exits 1.
+(def- checker-source ((ws (list WTup))) -> str
+  (cat "(import os_boot_access :as ba)\n"
+       "(def- b2i ((b bool)) -> i64 (if b 1 0))\n"
+       "(def- chk ((nm str) (got i64) (want i64)) -> i64 !io\n"
+       "  (if (fx= got want) 0 (progn (print (cat \"FAIL \" nm)) 1)))\n"
+       "(def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((bad (sum (list\n" (check-lines ws "") "        ) 0)))\n"
+       "    (if (fx= bad 0) 0 (progn (print (cat \"witness failures: \" (str bad))) 1))))\n"))
+
+;; Run the checker against mutated module text; returns (status . stdout) with status 0 passed, 1 witness failures
+;; reported, 2 any other failure (for example a build error, which never counts as a kill).
+(def- run-mutant ((ar str) (dir str) (text str)) -> (list str) (!io !fs !exec)
+  (progn
+    (write-file (sh/path-join dir "lib/os_boot_access.aln") text)
+    (let ((r (sh/exec-cmd (list ar "--lib-dir" (sh/path-join dir "lib") "--no-cache" (sh/path-join dir "check.aln")) "")))
+      (list (cond ((fx= (at r 0) 0) "0") ((s/contains (at r 1) "witness failures: ") "1") (t "2")) (at r 1)))))
+
+;; The witnesses a mutant must break: those of root n carrying label for "label:<label>", else the listed names.
+(def- expected-kills ((ws (list WTup)) (n i64) (expect str)) -> (list str)
+  (if (s/starts-with expect "label:")
+      (label-thms ws n (sub expect 6 (len expect)) nil)
+    (s/split-char expect " ")))
+
+;; Theorem names of the witnesses of root n with the given label.
+(def- label-thms ((ws (list WTup)) (n i64) (label str) (acc (list str))) -> (list str)
+  (cond
+    ((null ws) (reverse acc))
+    ((and (fx= (wtup-root (car ws)) n) (equal (wtup-label (car ws)) label))
+     (label-thms (cdr ws) n label (cons (wtup-thm (car ws)) acc)))
+    (t (label-thms (cdr ws) n label acc))))
+
+;; Theorem names of every witness of root n.
+(def- root-thms ((ws (list WTup)) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((null ws) (reverse acc))
+    ((fx= (wtup-root (car ws)) n) (root-thms (cdr ws) n (cons (wtup-thm (car ws)) acc)))
+    (t (root-thms (cdr ws) n acc))))
+
+;; True when checker output reports at least one of the expected witnesses as failing.
+(def- killed-by-p ((out str) (names (list str))) -> bool
+  (and (not (null names))
+       (or (s/contains out (cat "FAIL " (car names) "\n")) (killed-by-p out (cdr names)))))
+
+;; Count targeted mutants that apply cleanly and break one of their expected witnesses; report the others.
+(def- run-targeted ((ar str) (dir str) (src str) (ws (list WTup)) (ms (list (list str))) (killed i64))
+    -> i64 (!io !fs !exec)
+  (if (null ms)
+      killed
+    (let* ((m (car ms))
+           (exp (expected-kills ws (s/parse-int-strict (at m 1)) (at m 2)))
+           (t1 (apply-targeted src m))
+           (r (if (null t1) (list "3" "") (run-mutant ar dir t1)))
+           (ok (and (equal (at r 0) "1") (killed-by-p (at r 1) exp))))
+      (if (not ok)
+          (print-err (cat "[FAIL] os_boot_access: mutant " (at m 0)
+                          (cond ((equal (at r 0) "0") " SURVIVED the witness set")
+                                ((equal (at r 0) "1") (cat " did not break an expected witness (" (at m 2) ")"))
+                                ((equal (at r 0) "3") " fragment not unique in its definition")
+                                (t " failed to build"))))
+        nil)
+      (run-targeted ar dir src ws (cdr ms) (if ok (fx+ killed 1) killed)))))
+
+;; Count constant mutants of roots n..24 that break a witness of their own root.
+(def- run-constants ((ar str) (dir str) (src str) (ws (list WTup)) (n i64) (killed i64)) -> i64 (!io !fs !exec)
+  (if (fx> n 24)
+      killed
+    (let* ((t1 (apply-constant src n))
+           (r (if (null t1) (list "3" "") (run-mutant ar dir t1)))
+           (ok (and (equal (at r 0) "1") (killed-by-p (at r 1) (root-thms ws n nil)))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: constant mutant of root " (str n) " not killed")) nil)
+      (run-constants ar dir src ws (fx+ n 1) (if ok (fx+ killed 1) killed)))))
+
+;; True when some mutant of root n expects label (as "label:<label>").
+(def- label-covered-p ((ms (list (list str))) (n i64) (label str)) -> bool
+  (and (not (null ms))
+       (or (and (equal (at (car ms) 1) (str n)) (equal (at (car ms) 2) (cat "label:" label)))
+           (label-covered-p (cdr ms) n label))))
+
+;; True when some mutant lists thm among its expected witnesses.
+(def- name-covered-p ((ms (list (list str))) (thm str)) -> bool
+  (and (not (null ms))
+       (or (not (null (member thm (s/split-char (at (car ms) 2) " ")))) (name-covered-p (cdr ms) thm))))
+
+;; Count manifest gaps: a bracketed Appendix D label with no targeted mutant, a root 6 or root 9 output-class
+;; witness that no branch mutant names, or a supplementary witness covered neither by name nor by its label.
+(def- count-manifest-gaps ((ws (list WTup)) (ms (list (list str))) (acc i64)) -> i64 !io
+  (if (null ws)
+      acc
+    (let* ((w (car ws))
+           (lab (wtup-label w))
+           (n (wtup-root w))
+           (gap (cond
+                  ((fx= (wtup-idx w) 0) (not (or (name-covered-p ms (wtup-thm w)) (label-covered-p ms n lab))))
+                  ((not (equal lab "")) (not (label-covered-p ms n lab)))
+                  ((or (fx= n 6) (fx= n 9)) (not (name-covered-p ms (wtup-thm w))))
+                  (t nil))))
+      (if gap (print-err (cat "[FAIL] os_boot_access: mutation manifest gap for " (wtup-thm w) " (" lab ")")) nil)
+      (count-manifest-gaps (cdr ws) ms (if gap (fx+ acc 1) acc)))))
+
+;; 3. Mutation gate: the unmutated module passes the checker; all 24 constant mutants and every targeted mutant
+;; break an expected witness; and the mutant table covers every bracketed label and every root 6 branch witness.
+(def- test-mutation-gate ((root str) (ws (list WTup))) -> bool (!io !fs !exec)
+  (let* ((ar (sh/path-join root "build/alien-run"))
+         (src (read-file (sh/path-join root "lib/os_boot_access.aln")))
+         (dir (sh/mktemp-dir "os_boot_mut"))
+         (all (append ws (supplementary-witnesses))))
+    (if (or (null src) (null dir))
+        (chk nil "mutation gate setup" t)
+      (let* ((_ (sh/mkdir-p (sh/path-join dir "lib")))
+             (_ (write-file (sh/path-join dir "check.aln") (checker-source all)))
+             (control (run-mutant ar dir src))
+             (nt (len (targeted-mutants)))
+             (gaps (count-manifest-gaps all (targeted-mutants) 0))
+             (kc (run-constants ar dir src all 1 0))
+             (kt (run-targeted ar dir src all (targeted-mutants) 0))
+             (_ (sh/rm-rf dir))
+             (ok (chk (equal (at control 0) "0") "mutation gate control: the unmutated module must pass every witness" t))
+             (ok (chk (fx= gaps 0) "mutation manifest must cover every bracketed label and root 6 branch" ok))
+             (ok (chk (equal (mutant-ids (targeted-mutants) nil) (required-mutant-ids))
+                      "the targeted mutant table must match the frozen mutant inventory exactly" ok))
+             (ok (chk (fx= kc 24) (cat "constant mutants killed: " (str kc) "/24") ok))
+             (ok (chk (fx= kt nt) (cat "targeted mutants killed: " (str kt) "/" (str nt)) ok)))
+        (if ok
+            (print (cat "[OK] mutation gate: 24/24 constant and " (str nt) "/" (str nt)
+                        " targeted mutants break an expected witness; manifest complete"))
+          nil)
+        ok))))
+
+;; The frozen alien-lean companion inventory of OsBootAccessExtracted.lean ("name parameter-types -> result-type",
+;; in emission order): an AVal function and a `_typed` companion per extracted function. No `_int` companion is
+;; emitted: every integer root and helper is a `cond` body or calls another root, which the pure-int shape excludes.
+(def- frozen-companions () -> (list str)
+  (list
+        "os_boot_access_os_ba_valid_id_p AVal -> AVal" "os_boot_access_os_ba_valid_id_p_typed Int -> Bool"
+        "os_boot_access_os_ba_valid_ctr_p AVal -> AVal" "os_boot_access_os_ba_valid_ctr_p_typed Int -> Bool"
+        "os_boot_access_os_ba_tier_bit AVal -> AVal" "os_boot_access_os_ba_tier_bit_typed Int -> Int"
+        "os_boot_access_os_ba_release_admit_core AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_release_admit_core_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_update_admit_core AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_update_admit_core_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_slot_bootable AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_slot_bootable_typed Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_recovery_choice AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_recovery_choice_typed Int,Int,Int -> Int"
+        "os_boot_access_os_ba_slot_choice AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_slot_choice_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Int"
+        "os_boot_access_os_ba_slot_mark_bad AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_slot_mark_bad_typed Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_confirm_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_confirm_ok_typed Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_floor_next AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_floor_next_typed Int,Int,Int,Int,Int -> Int"
+        "os_boot_access_os_ba_rotate_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_rotate_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_fs_grant_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_fs_grant_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_row_dom_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_row_dom_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_flag_dom_ok AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_flag_dom_ok_typed Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_mask_ok AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_mask_ok_typed Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_ceil_shape_ok AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_ceil_shape_ok_typed Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_limits_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_limits_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_flow_coupled_ok AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_flow_coupled_ok_typed Int,Int -> Bool"
+        "os_boot_access_os_ba_net_flow_shape_ok AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_flow_shape_ok_typed Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_final_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_final_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_net_grant_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_net_grant_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_tier_in_mask AVal,AVal -> AVal"
+        "os_boot_access_os_ba_tier_in_mask_typed Int,Int -> Bool" "os_boot_access_os_ba_arch_ok AVal,AVal -> AVal"
+        "os_boot_access_os_ba_arch_ok_typed Int,Int -> Bool"
+        "os_boot_access_os_ba_image_ok AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_image_ok_typed Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_install_dom_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_install_dom_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_install_sem_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_install_sem_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_install_admit_core AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_install_admit_core_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_launch_dom_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_launch_dom_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_launch_sem_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_launch_sem_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_launch_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_launch_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_dom_alloc_ok AVal,AVal -> AVal"
+        "os_boot_access_os_ba_dom_alloc_ok_typed Int,Int -> Bool" "os_boot_access_os_ba_exit_state AVal -> AVal"
+        "os_boot_access_os_ba_exit_state_typed Int -> Int" "os_boot_access_os_ba_svc_step AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_svc_step_typed Int,Int,Int -> Int"
+        "os_boot_access_os_ba_restart_action AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_restart_action_typed Int,Int,Int,Int,Int,Int -> Int"
+        "os_boot_access_os_ba_win_valid AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_win_valid_typed Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_win_count_next AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_win_count_next_typed Int,Int,Int,Int -> Int"
+        "os_boot_access_os_ba_win_start_next AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_win_start_next_typed Int,Int,Int,Int -> Int"
+        "os_boot_access_os_ba_pow2_capped AVal -> AVal" "os_boot_access_os_ba_pow2_capped_typed Int -> Int"
+        "os_boot_access_os_ba_backoff_ms AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_backoff_ms_typed Int,Int,Int -> Int"
+        "os_boot_access_os_ba_ks_use_ok AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_ks_use_ok_typed Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int,Int -> Bool"
+        "os_boot_access_os_ba_unlock_gate AVal,AVal,AVal,AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_unlock_gate_typed Int,Int,Int,Int,Int,Int,Int -> Int"
+        "os_boot_access_os_ba_fresh_accept AVal,AVal,AVal,AVal -> AVal"
+        "os_boot_access_os_ba_fresh_accept_typed Int,Int,Int,Int -> Int"))
+
+;; The comma-joined parameter types of a def header line, scanning "(__xal_var_<name> : <Type>)" groups from pos.
+(def- param-types ((l str) (pos i64) (acc str)) -> str
+  (let* ((i (string-find l "(__xal_var_" pos))
+         (c (if (fx< i 0) -1 (string-find l " : " i)))
+         (e (if (fx< c 0) -1 (string-find l ")" c))))
+    (if (fx< e 0)
+        acc
+      (param-types l (fx+ e 1) (cat acc (if (equal acc "") "" ",") (sub l (fx+ c 3) e))))))
+
+;; Parse "def NAME (__xal_var_..) .. : TYPE :=" header lines of an extracted module into "name types -> type".
+(def- extracted-sigs ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+      (reverse acc)
+    (let* ((l0 (car ls))
+           (l (if (s/starts-with l0 "@[simp] ") (sub l0 8 (len l0)) l0)))
+      (if (and (s/starts-with l "def ") (s/ends-with l " :="))
+          (let* ((sp (string-find l " " 4))
+                 (nm (sub l 4 sp))
+                 (body (sub l 0 (fx- (len l) 3)))
+                 (colon (s/last-index-of body " : "))
+                 (ty (sub body (fx+ colon 3) (len body))))
+            (extracted-sigs (cdr ls) (cons (cat nm " " (param-types (sub body 0 colon) 0 "") " -> " ty) acc)))
+        (extracted-sigs (cdr ls) acc)))))
+
+;; 4. Extraction gate: frozen companions and signatures, then byte-exact re-extraction via run_verify.aln.
+(def- test-extraction-gate ((root str)) -> bool (!io !fs !exec)
+  (let* ((raw (read-file (sh/path-join root "bench/verify/os/OsBootAccessExtracted.lean")))
+         (got (if (null raw) nil (extracted-sigs (s/split-lines raw) nil)))
+         (ok (chk (equal got (frozen-companions)) "extraction gate: emitted companions/signatures differ from the frozen list" t))
+         (tamp (if (null raw)
+                   nil
+                 (extracted-sigs (s/split-lines (s/replace-all raw "(__xal_var_hw_45_gen : AVal)" "(__xal_var_hw_45_gen : Int)"))
+                                 nil)))
+         (ok (chk (and (not (null tamp)) (not (equal tamp (frozen-companions))))
+                  "extraction gate: a changed parameter type (same arity) must differ from the frozen list" ok))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                               (sh/path-join root "bench/verify/run_verify.aln")
+                               "--check-crypto-extraction" "OsBootAccessExtracted") ""))
+         (ok (chk (fx= (at r 0) 0) (cat "byte-exact re-extraction: " (at r 1) (at r 2)) ok)))
+    (if ok (print (cat "[OK] extraction gate: " (str (len got)) " frozen companions, byte-exact re-extraction")) nil)
+    ok))
+
+;; The standalone 64-hex-digit lowercase tokens of text, in order (the Appendix C prose reference values).
+(def- hex64-tokens ((t1 str) (i i64) (run i64) (acc (list str))) -> (list str)
+  (let* ((n (len t1))
+         (c (if (fx< i n) (byte t1 i) 32))
+         (hexp (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+         (wordp (or hexp (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 103) (fx<= c 122)) (fx= c 95))))
+    (cond
+      ((and (fx< i n) hexp) (hex64-tokens t1 (fx+ i 1) (fx+ run 1) acc))
+      ((and (fx< i n) wordp) (hex64-tokens t1 (fx+ i 1) -1000000 acc))
+      (t (let ((acc2 (if (fx= run 64) (cons (sub t1 (fx- i 64) i) acc) acc)))
+           (if (fx>= i n) (reverse acc2) (hex64-tokens t1 (fx+ i 1) 0 acc2)))))))
+
+;; The Appendix C section text of the design document with its fenced code blocks (wire dumps) removed.
+(def- appendix-c-text ((doc str)) -> str
+  (let* ((a (string-find doc "\n## Appendix C" 0))
+         (b (if (fx< a 0) -1 (string-find doc "\n## Appendix D" a))))
+    (if (or (fx< a 0) (fx< b 0)) "" (drop-fences (s/split-lines (sub doc a b)) nil ""))))
+
+;; Join lines with newlines, skipping every line inside (and including) a ``` fence.
+(def- drop-fences ((ls (list str)) (in-fence bool) (acc str)) -> str
+  (cond
+    ((null ls) acc)
+    ((s/starts-with (s/trim (car ls)) "```") (drop-fences (cdr ls) (not in-fence) acc))
+    (in-fence (drop-fences (cdr ls) in-fence acc))
+    (t (drop-fences (cdr ls) in-fence (cat acc (car ls) "\n")))))
+
+;; The 64 characters after the k-th occurrence (1-based) of "`label = " in text, or "" when absent.
+(def- labelled-value ((text str) (label str) (k i64) (pos i64)) -> str
+  (let* ((pat (cat "`" label " = "))
+         (i (string-find text pat pos)))
+    (cond
+      ((fx< i 0) "")
+      ((fx> k 1) (labelled-value text label (fx- k 1) (fx+ i 1)))
+      ((fx> (fx+ (fx+ i (len pat)) 64) (len text)) "")
+      (t (sub text (fx+ i (len pat)) (fx+ (fx+ i (len pat)) 64))))))
+
+;; Count named pins whose hex is not exactly the value of their labelled Appendix C field.
+(def- count-bad-named ((xs (list (list str))) (text str) (acc i64)) -> i64 !io
+  (if (null xs)
+      acc
+    (let* ((x (car xs))
+           (v (labelled-value text (at x 1) (s/parse-int-strict (at x 2)) 0))
+           (ok (equal v (at x 3))))
+      (if (not ok) (print-err (cat "[FAIL] os_boot_access: named pin " (at x 0) " is not Appendix C `" (at x 1) "`")) nil)
+      (count-bad-named (cdr xs) text (if ok acc (fx+ acc 1))))))
+
+;; The frozen binding of every named pin to its Appendix C field (Lean name, field label, occurrence), kept
+;; independently of the emitter so that renaming or swapping pins in lib/os_boot_cert.aln fails the gate.
+(def- named-pin-manifest () -> (list (list str))
+  (list (list "anchor1_key_id" "key_id" "1") (list "anchor2_key_id" "key_id" "2") (list "anchor3_key_id" "key_id" "3")
+        (list "anchor4_key_id" "key_id" "4") (list "aosbs1_pin" "aosbs1_pin" "1") (list "aost1_epoch1" "aost1" "1")
+        (list "kernel_cid" "kernel_cid" "1") (list "init_cid" "init_cid" "1") (list "s_ceremony" "S_ceremony" "1")
+        (list "kek_root" "KEK_root" "1") (list "aosk_digest" "digest" "2")))
+
+;; The (name label occurrence) triples of the emitter's named pins.
+(def- named-keys ((xs (list (list str))) (acc (list (list str)))) -> (list (list str))
+  (if (null xs) (reverse acc) (named-keys (cdr xs) (cons (list (at (car xs) 0) (at (car xs) 1) (at (car xs) 2)) acc))))
+
+;; 5. Certificate: byte-exact emission, pinned values equal to the Appendix C prose values, and every named pin equal
+;; to its labelled Appendix C field.
+(def- test-cert ((root str)) -> bool (!io !fs-ro)
+  (let* ((checked (read-file (sh/path-join root "bench/verify/os/AlienOsBootCert.lean")))
+         (doc (read-file (sh/path-join root (design-doc))))
+         (ctext (appendix-c-text (if (null doc) "" doc)))
+         (appc (hex64-tokens ctext 0 0 nil))
+         (ok (chk (equal checked (bc/os-boot-cert-emit-lean)) "AlienOsBootCert.lean must equal lib/os_boot_cert.aln emission" t))
+         (ok (chk (fx= (len appc) 74) (cat "Appendix C prose must list 74 reference values, found " (str (len appc))) ok))
+         (ok (chk (equal appc (bc/os-boot-cert-digests)) "pinned values must equal Appendix C prose values in order" ok))
+         (ok (chk (fx= (count-bad-named (bc/os-boot-cert-named) ctext 0) 0) "named pins must equal their labelled fields" ok))
+         (ok (chk (equal (named-keys (bc/os-boot-cert-named) nil) (named-pin-manifest))
+                  "named pins must keep their frozen Appendix C field bindings" ok)))
+    (if ok (print "[OK] certificate: byte-exact emission, 74 Appendix C values pinned in order, named pins bound to labels") nil)
+    ok))
+
+;; True iff Lean --version output declares exact version token "4.36.0" (not e.g. "4.36.01").
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; The 4 Lean modules of the gate, in dependency order.
+(def- lean-modules () -> (list str)
+  (list "OsBootAccessExtracted.lean" "OsBootAccessSafety.lean" "OsBootAccessObligations.lean" "AlienOsBootCert.lean"))
+
+;; Run `--verify-acr-file` on each module (parsed theorem inventories and strict local-only imports are enforced
+;; inside run_verify.aln); nil on the first failure.
+(def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str) (mods (list str))) -> bool (!io !exec)
+  (if (null mods)
+      t
+    (let* ((p (sh/path-join root (cat "bench/verify/os/" (car mods))))
+           (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" p "--lean" lean-bin) "")))
+      (if (fx= (at r 0) 0)
+          (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods)))
+        (progn (print-err (cat "[FAIL] verify-alienboot: " (car mods) " failed:\n" (at r 1) (at r 2))) nil)))))
+
+;; Run `--verify-acr-file` on a tampered copy written to tdir; returns (exit-code . combined-output).
+(def- verify-tampered ((ar str) (ld str) (rv str) (lean-bin str) (tdir str) (name str) (text str))
+    -> (list str) (!io !fs !exec)
+  (let* ((p (sh/path-join tdir name))
+         (_ (write-file p text))
+         (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" p "--lean" lean-bin) "")))
+    (list (str (at r 0)) (cat (at r 1) (at r 2)))))
+
+;; Compile module text name.lean in dir with Lean (LEAN_PATH=dir); returns the exit code.
+(def- lean-compile ((lean-bin str) (dir str) (name str) (olean bool)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (if olean
+                            (list "/usr/bin/env" (cat "LEAN_PATH=" dir) lean-bin "-R" dir "-o"
+                                  (sh/path-join dir (cat name ".olean")) (sh/path-join dir (cat name ".lean")))
+                          (list "/usr/bin/env" (cat "LEAN_PATH=" dir) lean-bin "-R" dir (sh/path-join dir (cat name ".lean"))))
+                        "")))
+    (at r 0)))
+
+;; The root 6 witness lines of the Safety module as a standalone Lean file over OsBootAccessExtracted.
+(def- d6-check-source ((ws (list WTup))) -> str
+  (cat "import AlienPrelude\nimport OsBootAccessExtracted\nopen AlienPrelude\nopen OsBootAccessExtracted\n\n"
+       (d6-lines ws "")))
+
+;; The Lean witness lines of root 6.
+(def- d6-lines ((ws (list WTup)) (acc str)) -> str
+  (cond ((null ws) acc)
+        ((fx= (wtup-root (car ws)) 6) (d6-lines (cdr ws) (cat acc (lean-witness-line (car ws)) "\n")))
+        (t (d6-lines (cdr ws) acc))))
+
+;; Lean-level semantic mutant: the root 6 witnesses hold over the real extraction and fail once the extracted
+;; `os_ba_slot_choice_typed` body is replaced by the constant -1.
+(def- test-lean-semantic ((root str) (lean-bin str) (tdir str) (ws (list WTup))) -> bool (!io !fs !exec)
+  (let* ((ext (read-file (sh/path-join root "bench/verify/os/OsBootAccessExtracted.lean")))
+         (prelude (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--emit-prelude" "--out"
+                                     (sh/path-join tdir "AlienPrelude.lean")) ""))
+         (hd "def os_boot_access_os_ba_slot_choice_typed ")
+         (i (if (null ext) -1 (string-find ext hd 0)))
+         (eol (if (fx< i 0) -1 (string-find ext ":=\n" i)))
+         (nxt (if (fx< eol 0) -1 (string-find ext "\n\n" eol)))
+         (mut (if (fx< nxt 0) "" (cat (sub ext 0 (fx+ eol 3)) "  (-1)" (sub ext nxt (len ext))))))
+    (if (or (not (fx= (at prelude 0) 0)) (fx< nxt 0))
+        (chk nil "Lean semantic mutant setup" t)
+      (let* ((_ (write-file (sh/path-join tdir "CheckD6.lean") (d6-check-source ws)))
+             (p0 (lean-compile lean-bin tdir "AlienPrelude" t))
+             (_ (write-file (sh/path-join tdir "OsBootAccessExtracted.lean") ext))
+             (p1 (lean-compile lean-bin tdir "OsBootAccessExtracted" t))
+             (pos (lean-compile lean-bin tdir "CheckD6" nil))
+             (_ (write-file (sh/path-join tdir "OsBootAccessExtracted.lean") mut))
+             (p2 (lean-compile lean-bin tdir "OsBootAccessExtracted" t))
+             (neg (lean-compile lean-bin tdir "CheckD6" nil))
+             (ok (chk (and (fx= p0 0) (fx= p1 0) (fx= pos 0)) "Lean positive control: root 6 witnesses hold" t))
+             (ok (chk (and (fx= p2 0) (not (fx= neg 0))) "Lean semantic mutant: constant root 6 must break a witness" ok)))
+        ok))))
+
+;; Remove the first theorem block that starts with head (up to the next blank line) from text.
+(def- drop-block ((text str) (head str)) -> str
+  (let* ((i (string-find text head 0))
+         (e (if (fx< i 0) -1 (string-find text "\n\n" i))))
+    (if (fx< e 0) text (cat (sub text 0 i) (sub text (fx+ e 2) (len text))))))
+
+;; Static negative tests: extraction drift, a deleted obligation, a forbidden import and a commented-out Appendix D
+;; witness; each must be rejected.
+(def- test-lean-negatives ((ar str) (ld str) (rv str) (root str) (lean-bin str) (tdir str)) -> bool (!io !fs !exec)
+  (let* ((os (sh/path-join root "bench/verify/os"))
+         (ext (read-file (sh/path-join os "OsBootAccessExtracted.lean")))
+         (obl (read-file (sh/path-join os "OsBootAccessObligations.lean")))
+         (saf (read-file (sh/path-join os "OsBootAccessSafety.lean"))))
+    (if (or (null ext) (null obl) (null saf))
+        (chk nil "negative test setup" t)
+      (let* ((r1 (verify-tampered ar ld rv lean-bin tdir "OsBootAccessExtracted.lean" (cat ext "\n-- tampered\n")))
+             (r2 (verify-tampered ar ld rv lean-bin tdir "OsBootAccessObligations.lean"
+                                  (s/replace-all (drop-block obl "theorem Obl_B17_backoff")
+                                                 "#print axioms OsBootAccessObligations.Obl_B17_backoff\n" "")))
+             (r3 (verify-tampered ar ld rv lean-bin tdir "OsBootAccessSafety.lean"
+                                  (s/replace-all saf "import OsBootAccessExtracted" "import Std\nimport OsBootAccessExtracted")))
+             (r4 (verify-tampered ar ld rv lean-bin tdir "OsBootAccessSafety.lean"
+                                  (s/replace-all (s/replace-all saf "\ntheorem D2_3 " "\n-- theorem D2_3 ")
+                                                 "#print axioms OsBootAccessSafety.D2_3\n" "")))
+             (ok (chk (and (not (equal (at r1 0) "0")) (s/contains (at r1 1) "stale or hand-edited"))
+                      "neg-1: tampered OsBootAccessExtracted.lean must fail the drift check" t))
+             (ok (chk (and (not (equal (at r2 0) "0")) (s/contains (at r2 1) "missing required headline theorem(s)")
+                           (s/contains (at r2 1) "Obl_B17_backoff"))
+                      "neg-2: a deleted obligation must fail the required-theorem inventory" ok))
+             (ok (chk (and (not (equal (at r3 0) "0")) (s/contains (at r3 1) "strict AlienOS boot local-only allowlist"))
+                      "neg-3: import Std must fail the strict local-only import allowlist" ok))
+             (ok (chk (and (not (equal (at r4 0) "0")) (s/contains (at r4 1) "missing required headline theorem(s)")
+                           (s/contains (at r4 1) "D2_3"))
+                      "neg-4: a commented-out Appendix D witness must fail the required-theorem inventory" ok)))
+        ok))))
+
+;; 6. Lean gate: exact Lean 4.36.0, all 4 modules verified, static negatives and the Lean semantic mutant.
+;; Returns 1 when run, 0 when skipped (no lean and not required), -1 on failure.
+(def- test-lean-gate ((root str) (require-lean bool) (ws (list WTup))) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+        (if require-lean
+            (progn (print-err "[FAIL] verify-alienboot: lean not found (--require-lean)") -1)
+          (progn (print "[SKIP] verify-alienboot: lean not found") 0))
+      (let* ((ver (sh/exec-cmd (list lean-bin "--version") ""))
+             (rv (sh/path-join root "bench/verify/run_verify.aln"))
+             (ar (sh/path-join root "build/alien-run"))
+             (ld (sh/path-join root "lib")))
+        (cond
+          ((not (and (fx= (at ver 0) 0) (exact-lean-4360-p (at ver 1))))
+           (progn (print-err (cat "[FAIL] verify-alienboot: expected exact Lean 4.36.0, got: " (at ver 1))) -1))
+          ((not (verify-lean-mods ar ld rv root lean-bin (lean-modules))) -1)
+          (t
+           (let ((tdir (sh/mktemp-dir "os_boot_neg")))
+             (if (null tdir)
+                 (progn (print-err "[FAIL] could not create temp dir") -1)
+               (let* ((g-ok (test-lean-negatives ar ld rv root lean-bin tdir))
+                      (s-ok (test-lean-semantic root lean-bin tdir ws))
+                      (_ (sh/rm-rf tdir)))
+                 (if (and g-ok s-ok)
+                     (progn (print "[OK] verify-alienboot: 4 static negatives and the Lean semantic mutant rejected") 1)
+                   -1))))))))))
+
+;; CLI entrypoint: supports --require-lean.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (ws (load-witnesses root))
+         (ok0 (chk (not (null ws)) "Appendix D must parse: 24 root lines, roots 1..24 in order, Section 3.2 names" t)))
+    (if (not ok0)
+        1
+      (let* ((ok1 (test-witnesses root ws))
+             (ok2 (test-roots ws))
+             (ok3 (test-mutation-gate root ws))
+             (ok4 (test-extraction-gate root))
+             (ok5 (test-cert root))
+             (lg (test-lean-gate root req-lean ws)))
+        (if (and ok1 ok2 ok3 ok4 ok5 (fx>= lg 0))
+            (progn
+              (print (if (fx= lg 1)
+                         "[PASS] run_os_boot_access_test: Appendix D, roots, mutation gate, extraction gate, cert & Lean 4.36.0 gate OK"
+                       "[PASS] run_os_boot_access_test: runtime checks OK (Lean gate SKIPPED)"))
+              0)
+          1)))))

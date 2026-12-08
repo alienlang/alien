@@ -128,6 +128,8 @@ Every failure string is `CODE: detail` with one registry code. `(os-err-code s)`
 | `ERR_NOSYS` | Op not implemented by this driver profile (section 9.4). |
 | `ERR_KIND` | Handle kind does not fit the request. |
 | `ERR_CORRUPT` | On-media checksum, AEAD tag, wire framing, policy floor, or manifest integrity check failed. |
+| `ERR_SIG` | A required signature is missing, below threshold, of a disabled role, or a trusted key's signature fails ([boot, packages & keystore design](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)). |
+| `ERR_ROLLBACK` | A floor, epoch or freshness record would move backwards, or a same-generation fork or an unauthorized successor was presented. |
 
 ### 3.3 Exact 52-bit Counters & Length Bounds
 
