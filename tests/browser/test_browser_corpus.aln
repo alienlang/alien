@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_corpus.aln -- 32-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
+;;; tests/browser/test_browser_corpus.aln -- 38-Page Real-World Offline Web & AML Corpus Suite (Gate 10)
 ;;; Exercises realistic multi-feature documents end-to-end (parse/audit/layout/rich render/PNG/hit-test/security):
 ;;;   1..10. News, Forum, SaaS KPI, Tech Docs (SVG/table), E-Commerce, Zero-Cap PDF, AlienMVC Board,
 ;;;          Dark/Light Themes, Hostile XSS/SSRF Trap, Positioned Z-Index Modal
@@ -12,9 +12,10 @@
 ;;;  18. CSP Level 3 + DownloadLedger Quarantine Page (multi-policy intersection + ELF/exe blocked)
 ;;;  19. Origin-Partitioned Storage + ALST1 Snapshot + AlienOS VFS Confinement Page
 ;;;  20. Multi-Tab BrowserShell Workspace w/ Isolated Crash Recovery & Chrome+Viewport PNG Composite
-;;;  21..32. V8/V8.1 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
+;;;  21..38. V8/V8.1 Real-Web Corpus (example.com, info.cern.ch, 4-col CSS Grid dashboard, interactive JSON/Array JS,
 ;;;          messy modern ES2024/custom-elements, tech docs, RTL+CJK+Latin-1, 50+ link news edition, forms+a11y, dark FX,
-;;;          HN-style dense 40-item table list, Wikipedia-style multi-section article w/ infobox + 30+ CSS rules)
+;;;          HN 40-item table, Wikipedia 32-CSS, GitHub README/code, MDN reference, Substack longform, E-Commerce Grid,
+;;;          SVG/badge dashboard, and 375px mobile responsive article)
 ;;; Build & run:
 ;;;   build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin /tmp/tcorp && /tmp/tcorp --call main
 
@@ -225,7 +226,9 @@
          (p (run-v6-corpus-pages p orig vp lims))
          (p (run-v8-corpus-21-25 p lims))
          (p (run-v8-corpus-26-30 p lims))
-         (p (run-v81-corpus-31-32 p lims)))
+         (p (run-v81-corpus-31-32 p lims))
+         (p (run-v81-corpus-33-35 p lims))
+         (p (run-v81-corpus-36-38 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -649,4 +652,152 @@
                     (cdr hv32)
                     (not (equal (car hv32) ""))))
          (p (check ok32 "32-wikipedia-multisection-infobox-code-32css-rules" p)))
+    p))
+
+;; V8.1 real-world corpus pages 33..35 (GitHub README/code, MDN reference, Substack longform blog).
+(def- run-v81-corpus-33-35 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 33. GitHub README / Code Repository Page
+         (h33 (cat "<!doctype html><html><head><title>alien-lang/alien: Self-hosted verified compiler</title><style>"
+                   "body{background:#0d1117;color:#e6edf3;font-family:sans-serif;margin:0;padding:16px}"
+                   ".repo-hdr{display:flex;gap:12px;padding:8px 0;border-bottom:1px solid #30363d}"
+                   ".pill{background:#21262d;color:#8b949e;padding:2px 8px;border-radius:12px;font-size:12px}"
+                   "table.files{width:100%;border:1px solid #30363d;margin:12px 0}"
+                   "table.files td{padding:6px 10px;border-bottom:1px solid #21262d}"
+                   "pre{background:#161b22;border:1px solid #30363d;padding:12px;border-radius:6px}"
+                   "code{font-family:monospace;color:#79c0ff}a{color:#58a6ff}"
+                   "</style></head><body><div class=\"repo-hdr\"><h1><a href=\"/alien-lang\">alien-lang</a> / <a href=\"/alien-lang/alien\">alien</a></h1>"
+                   "<span class=\"pill\">Public</span><span class=\"pill\">Stars 12.4k</span><span class=\"pill\">Forks 640</span></div>"
+                   "<table class=\"files\"><tr><td><a href=\"/tree/main/src\">src/</a></td><td>AIR-H/AIR-L compiler modules</td><td>2h ago</td></tr>"
+                   "<tr><td><a href=\"/tree/main/lib\">lib/</a></td><td>Standard library &amp; AlienBrowser</td><td>1h ago</td></tr>"
+                   "<tr><td><a href=\"/blob/main/README.md\">README.md</a></td><td>Quickstart &amp; benchmarks</td><td>30m ago</td></tr></table>"
+                   "<article><h2>Quickstart</h2><p>Build the zero-dependency compiler and run <code>make check</code>:</p>"
+                   "<pre><code>make all &amp;&amp; ./build/alien --file examples/hello.aln --run main</code></pre>"
+                   "<p>See <a href=\"/docs/AIR.md\">docs/AIR.md</a> and <a href=\"/docs/verification-and-security.md\">Lean 4 proofs</a>.</p></article></body></html>"))
+         (r33 (v8-corpus-run "https://github.alien.dev/alien-lang/alien" h33 t lims))
+         (bs33 (we/webpage-boxes (car r33)))
+         (ok33 (and (cdr r33)
+                    (equal (we/webpage-title (car r33)) "alien-lang/alien: Self-hosted verified compiler")
+                    (boxes-have-text? bs33 0 (len bs33) "Quickstart")
+                    (>= (boxes-link-count bs33 0 (len bs33) 0) 6)))
+         (p (check ok33 "33-github-readme-code-repo-page" p0))
+
+         ;; 34. MDN Reference Article with <pre><code>, parameter & compatibility <table>, <aside>
+         (h34 (cat "<!doctype html><html><head><title>Array.prototype.slice() - Web Docs</title><style>"
+                   "body{background:#fff;color:#1b1b1b;font-family:sans-serif;padding:16px}"
+                   "pre{background:#f2f1f1;padding:10px;border-left:4px solid #0060df}"
+                   "table{width:100%;border-collapse:collapse;margin:12px 0}"
+                   "th,td{border:1px solid #cdcdcd;padding:6px 8px}th{background:#f2f1f1}"
+                   ".callout{background:#eef4ff;border-left:4px solid #0060df;padding:10px;margin:12px 0}"
+                   "</style></head><body><h1>Array.prototype.slice()</h1>"
+                   "<p>The <code>slice()</code> method returns a shallow copy of a portion of an array into a new array object.</p>"
+                   "<h2>Syntax</h2><pre><code>slice()\nslice(start)\nslice(start, end)</code></pre>"
+                   "<h2>Parameters</h2><table><tr><th>Name</th><th>Description</th></tr>"
+                   "<tr><td><code>start</code></td><td>Zero-based index at which to start extraction.</td></tr>"
+                   "<tr><td><code>end</code></td><td>Zero-based index before which to end extraction.</td></tr></table>"
+                   "<aside class=\"callout\"><b>Note:</b> Negative indices count back from the end of the array.</aside>"
+                   "<h2>Browser Compatibility</h2><table><tr><th>Feature</th><th>AlienBrowser</th><th>Status</th></tr>"
+                   "<tr><td><code>Array.prototype.slice</code></td><td>V8.1</td><td>Supported</td></tr></table>"
+                   "<p>See also <a href=\"/docs/Array/splice\">Array.prototype.splice()</a> and <a href=\"/docs/String/slice\">String.prototype.slice()</a>.</p></body></html>"))
+         (r34 (v8-corpus-run "https://docs.web.alien.dev/en-US/docs/Array/slice" h34 nil lims))
+         (bs34 (we/webpage-boxes (car r34)))
+         (ok34 (and (cdr r34)
+                    (equal (we/webpage-title (car r34)) "Array.prototype.slice() - Web Docs")
+                    (boxes-have-text? bs34 0 (len bs34) "Browser Compatibility")
+                    (>= (boxes-link-count bs34 0 (len bs34) 0) 2)))
+         (p (check ok34 "34-mdn-reference-article-pre-tables" p))
+
+         ;; 35. Substack / Longform Blog Post with <blockquote>, <ol>, byline, subscribe form
+         (h35 (cat "<!doctype html><html><head><title>Why Capability Browsers Matter - Engineering Dispatch</title><style>"
+                   "body{background:#faf9f6;color:#222;font-family:serif;padding:20px;max-width:680px;margin:0 auto}"
+                   ".byline{color:#666;font-size:13px;margin-bottom:16px}"
+                   "blockquote{border-left:3px solid #ff6719;padding:8px 14px;margin:16px 0;background:#fff4ee;color:#333}"
+                   ".sub-box{background:#fff;border:1px solid #e0ddd7;padding:14px;border-radius:8px;margin-top:16px}"
+                   "button{background:#ff6719;color:#fff;padding:8px 14px;border-radius:6px}"
+                   "</style></head><body><article><h1>Why Capability Browsers Matter</h1>"
+                   "<div class=\"byline\">By <a href=\"/author/ada\">Ada Lovelace</a> &middot; 8 min read &middot; Systems Notes</div>"
+                   "<p>Modern web engines expose tens of millions of lines of ambient-authority C++ to untrusted bytes.</p>"
+                   "<blockquote>Security is not a feature bolted on after rendering; it is an algebraic invariant enforced before the first pixel is painted.</blockquote>"
+                   "<p>Three principles guide zero-ambient browser design:</p>"
+                   "<ol><li>Parse untrusted HTML5, CSS4, and JS in pure memory-safe passes.</li>"
+                   "<li>Isolate storage, cache, and cookies by exact origin tuple.</li>"
+                   "<li>Prove scalar bounds and capability lattices mechanically in Lean 4.</li></ol>"
+                   "<div class=\"sub-box\"><form action=\"/subscribe\"><input type=\"email\" placeholder=\"you@example.com\"><button>Subscribe</button></form></div>"
+                   "</article></body></html>"))
+         (r35 (v8-corpus-run "https://dispatch.alien.dev/p/capability-browsers" h35 nil lims))
+         (bs35 (we/webpage-boxes (car r35)))
+         (ok35 (and (cdr r35)
+                    (equal (we/webpage-title (car r35)) "Why Capability Browsers Matter - Engineering Dispatch")
+                    (boxes-have-text? bs35 0 (len bs35) "algebraic")
+                    (boxes-have-text? bs35 0 (len bs35) "Subscribe")))
+         (p (check ok35 "35-substack-longform-blog-blockquote-form" p)))
+    p))
+
+;; V8.1 real-world corpus pages 36..38 (E-Commerce CSS Grid, SVG/Badge Dashboard, 375px Mobile Responsive).
+(def- run-v81-corpus-36-38 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 36. E-Commerce CSS Grid Product Catalog with interactive Add-to-Cart JS counter
+         (h36 (cat "<!doctype html><html><head><title>Alien Hardware Store</title><style>"
+                   "body{background:#f5f5f7;color:#1d1d1f;font-family:sans-serif;padding:16px}"
+                   ".grid{display:grid;grid-template-columns:repeat(3, 1fr);gap:16px}"
+                   ".prod{background:#fff;border:1px solid #d2d2d7;border-radius:10px;padding:14px}"
+                   ".price{color:#0071e3;font-weight:bold;font-size:18px}"
+                   ".tag{background:#e8f5e9;color:#1b5e20;padding:2px 6px;border-radius:4px;font-size:11px}"
+                   "</style></head><body><h1>Hardware Catalog</h1><p id=\"cart\">Cart: 0</p>"
+                   "<div class=\"grid\">"
+                   "<div class=\"prod\"><span class=\"tag\">In Stock</span><h3>Mechanical Keyboard</h3><p class=\"price\">$149</p><button id=\"add1\" onclick=\"cart = cart + 1; document.getElementById('cart').textContent = 'Cart: ' + cart;\">Add to Cart</button></div>"
+                   "<div class=\"prod\"><span class=\"tag\">Sale -15%</span><h3>4K HiDPI Monitor</h3><p class=\"price\">$499</p><a href=\"/p/monitor\">Details</a></div>"
+                   "<div class=\"prod\"><span class=\"tag\">New</span><h3>USB-C Logic Analyzer</h3><p class=\"price\">$89</p><a href=\"/p/analyzer\">Details</a></div>"
+                   "</div><script>var cart = 0;</script></body></html>"))
+         (r36 (v8-corpus-run "https://shop.alien.dev/catalog" h36 nil lims))
+         (pg36 (car r36))
+         (bs36 (we/webpage-boxes pg36))
+         (btn36 (boxes-find-id bs36 0 (len bs36) "add1"))
+         (ck36 (if (null btn36) (vec pg36 "" "" nil)
+                 (we/web-click-page pg36 (+ (we/webbox-x btn36) 4) (+ (we/webbox-y btn36) 4) 0 nil nil nil nil nil nil lims)))
+         (bs36b (we/webpage-boxes (at ck36 0)))
+         (ok36 (and (cdr r36) (at ck36 3)
+                    (boxes-have-text? bs36 0 (len bs36) "Mechanical Keyboard")
+                    (boxes-have-text? bs36b 0 (len bs36b) "Cart: 1")))
+         (p (check ok36 "36-ecommerce-css-grid-catalog-cart-js" p0))
+
+         ;; 37. Telemetry Dashboard with Inline SVG & Status Badges
+         (h37 (cat "<!doctype html><html><head><title>Cluster Telemetry</title><style>"
+                   "body{background:#0e1116;color:#e6edf3;font-family:sans-serif;padding:16px}"
+                   ".row{display:flex;gap:12px;margin:12px 0}.kpi{background:#161b22;border:1px solid #30363d;padding:12px;border-radius:8px}"
+                   ".ok{background:#238636;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px}"
+                   ".warn{background:#9e6a03;color:#fff;padding:2px 6px;border-radius:4px;font-size:11px}"
+                   "</style></head><body><h1>Cluster Telemetry</h1>"
+                   "<div class=\"row\"><div class=\"kpi\"><span class=\"ok\">OK</span><h2>99.99%</h2><p>Availability</p>"
+                   "<svg width=\"120\" height=\"32\" viewBox=\"0 0 120 32\"><rect x=\"0\" y=\"20\" width=\"16\" height=\"12\" fill=\"#238636\"/><rect x=\"24\" y=\"12\" width=\"16\" height=\"20\" fill=\"#58a6ff\"/></svg></div>"
+                   "<div class=\"kpi\"><span class=\"warn\">P99</span><h2>0.28ms</h2><p>Paint Latency</p></div></div>"
+                   "<table><tr><th>Service</th><th>Status</th><th>Region</th></tr>"
+                   "<tr><td>edge-proxy</td><td><span class=\"ok\">HEALTHY</span></td><td>us-west</td></tr>"
+                   "<tr><td>verifier-worker</td><td><span class=\"ok\">HEALTHY</span></td><td>eu-central</td></tr></table></body></html>"))
+         (r37 (v8-corpus-run "https://ops.alien.dev/telemetry" h37 t lims))
+         (bs37 (we/webpage-boxes (car r37)))
+         (ok37 (and (cdr r37)
+                    (equal (we/webpage-title (car r37)) "Cluster Telemetry")
+                    (boxes-have-text? bs37 0 (len bs37) "HEALTHY")
+                    (boxes-have-text? bs37 0 (len bs37) "0.28ms")))
+         (p (check ok37 "37-dashboard-inline-svg-and-status-badges" p))
+
+         ;; 38. Mobile Viewport Responsive Article (375x667 @media max-width: 480px)
+         (h38 (cat "<!doctype html><html><head><title>Mobile Field Guide</title><style>"
+                   "body{background:#fff;color:#111;font-family:sans-serif;margin:0;padding:12px}"
+                   ".hero{background:#1d4ed8;color:#fff;padding:14px;border-radius:8px}"
+                   "@media (max-width: 480px) { h1{font-size:20px} .hero{padding:10px} }"
+                   "</style></head><body><div class=\"hero\"><h1>Mobile Field Guide</h1><p>Compact single-column reading at 375px.</p></div>"
+                   "<p>All typography wraps cleanly inside a 375px viewport with <a href=\"/chapters/1\">Chapter 1</a> and <a href=\"/chapters/2\">Chapter 2</a>.</p>"
+                   "</body></html>"))
+         (pg38 (we/web-load-page "https://m.alien.dev/guide" h38 375 667 nil nil nil nil nil nil nil lims))
+         (bs38 (we/webpage-boxes pg38))
+         ((mb0 !u8-vec) (r/buf-make 375 667))
+         (mb1 (we/web-paint-page! mb0 375 667 16 0 pg38 nil nil nil nil nil nil))
+         (lp38 (first-link-center bs38 0 (len bs38)))
+         (hv38 (we/web-hover-url pg38 (car lp38) (cdr lp38) 0))
+         (ok38 (and (equal (we/webpage-title pg38) "Mobile Field Guide")
+                    (boxes-have-text? bs38 0 (len bs38) "375px")
+                    (>= (boxes-link-count bs38 0 (len bs38) 0) 2)
+                    (buf-nonblank? mb1 0 (u8-vec-len mb1) (u8-vec-ref mb1 0) (u8-vec-ref mb1 1) (u8-vec-ref mb1 2))
+                    (cdr hv38)))
+         (p (check ok38 "38-mobile-375px-viewport-responsive-article" p)))
     p))

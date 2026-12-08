@@ -27,6 +27,7 @@
   (import result :as res)
   (import raster :as r)
   (import raster_scan :as sc)
+  (import raster_path :as rp)
   (import ttf :as ttf)
   (import browser.limits :as lim)
 
@@ -480,50 +481,70 @@
   (def- px-alpha ((v i64)) -> i64 (fxand (fxshr v 24) 255))
 
   ;; Tight coverage bounds of a white-on-transparent packed RGBA glyph cell as `x0 | y0<<8 | x1<<16 | y1<<24`
-  ;; (inclusive, all < 256 since glyph cells are clamped to 128x192), or -1 when every pixel is transparent.
-  (def- alpha-bounds-loop ((src i32-vec) (gw i64) (i i64) (n i64) (x i64) (y i64)
-                           (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
+  ;; (inclusive, all < 256 since glyph cells are clamped to 128x192), or -1 when every pixel is transparent. Only the
+  ;; rows `[y, ry1)` and columns `[rx0, rx1)` are scanned (`i` indexes `(x, y)`): the caller passes the outline's
+  ;; edge box widened by a pixel, outside of which the scan converter never writes coverage.
+  (def- rect-bounds-loop ((src i32-vec) (gw i64) (rx0 i64) (rx1 i64) (ry1 i64) (i i64) (x i64) (y i64)
+                          (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
     (cond
-      ((fx>= i n) (if (fx< x1 0) -1 (fxor (fxor x0 (fxshl y0 8)) (fxor (fxshl x1 16) (fxshl y1 24)))))
-      ((fx>= x gw) (alpha-bounds-loop src gw i n 0 (fx+ y 1) x0 y0 x1 y1))
-      ((fx= (px-alpha (at src i)) 0) (alpha-bounds-loop src gw (fx+ i 1) n (fx+ x 1) y x0 y0 x1 y1))
-      (t (alpha-bounds-loop src gw (fx+ i 1) n (fx+ x 1) y (if (fx< x x0) x x0) (if (fx< y y0) y y0)
+      ((fx>= y ry1) (if (fx< x1 0) -1 (fxor (fxor x0 (fxshl y0 8)) (fxor (fxshl x1 16) (fxshl y1 24)))))
+      ((fx>= x rx1) (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i (fx- (fx+ gw rx0) rx1)) rx0 (fx+ y 1) x0 y0 x1 y1))
+      ((fx= (px-alpha (at src i)) 0) (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y x0 y0 x1 y1))
+      (t (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y (if (fx< x x0) x x0) (if (fx< y y0) y y0)
            (if (fx> x x1) x x1) y))))
 
-  ;; Extract the cropped `cw x ch` alpha plane at `(x0, y0)` of a `gw`-wide packed RGBA glyph cell, row by row.
-  (def- extract-crop-loop! ((src i32-vec) (dst !u8-vec) (gw i64) (x0 i64) (y0 i64) (cw i64) (x i64) (y i64)
-                            (di i64) (n i64)) -> u8-vec
+  ;; Extract the cropped `cw`-wide alpha plane of a `gw`-wide packed RGBA glyph cell row by row, `si` indexing the
+  ;; source pixel of output byte `di` (column `x` of the crop).
+  (def- extract-crop-loop! ((src i32-vec) (dst !u8-vec) (gw i64) (cw i64) (si i64) (x i64) (di i64) (n i64)) -> u8-vec
     (cond
       ((fx>= di n) dst)
-      ((fx>= x cw) (extract-crop-loop! src dst gw x0 y0 cw 0 (fx+ y 1) di n))
-      (t (extract-crop-loop! src (u8-vec-set dst di (px-alpha (at src (fx+ (fx* (fx+ y0 y) gw) (fx+ x0 x)))))
-           gw x0 y0 cw (fx+ x 1) y (fx+ di 1) n))))
+      ((fx>= x cw) (extract-crop-loop! src dst gw cw (fx+ si (fx- gw cw)) 0 di n))
+      (t (extract-crop-loop! src (u8-vec-set dst di (px-alpha (at src si))) gw cw (fx+ si 1) (fx+ x 1) (fx+ di 1) n))))
 
-  ;; Rasterize glyph `gid` white-on-transparent into a packed `gw x gh` RGBA cell with its pen at x = 2 and its
-  ;; baseline at y = `asc` (same outline, flattening tolerance and coverage as `ttf-draw-text-buf`, minus the two
-  ;; RGBA<->packed scratch conversions per glyph). Outline errors leave the cell transparent.
-  (def- raster-glyph-cell ((font ttf/TtfFont) (gid i64) (gw i64) (gh i64) (asc i64) (px i64)) -> i32-vec
-    (let (((cell !i32-vec) (i32-vec-make (fx* gw gh) 0)))
-      (match (ttf/ttf-glyph-path font gid 2.0 (f64 asc) (f64 px))
-        ((res/Err _) cell)
-        ((res/Ok p)
-         (match (r/path-flatten-edges p 0.15 (r/raster-default-limits))
-           ((res/Err _) cell)
-           ((res/Ok ed) (sc/px32-fill-edges cell gw gh (r/clip-rect 0 0 gw gh) ed 'nonzero
-                          (r/paint-solid (r/rgba 255 255 255 255)))))))))
+  ;; `v` clamped into `[lo, hi]`.
+  (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
-  ;; Compact AtlasGlyph from a rasterized `gw x gh` packed RGBA cell: the alpha mask is cropped to its tight coverage
-  ;; box (fully transparent glyphs such as space store a 0x0 mask) and the bearings shift so blits stay pixel-identical.
-  (def- compact-glyph ((drawn i32-vec) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
-    (let ((bb (alpha-bounds-loop drawn gw 0 (fx* gw gh) 0 0 gw gh -1 -1)))
-      (if (fx< bb 0)
-        (make-atlasglyph gid px 0 0 2 asc adv-q4 (u8-vec-make 0 0))
-        (let* ((x0 (fxand bb 255)) (y0 (fxand (fxshr bb 8) 255))
-               (cw (fx+ (fx- (fxand (fxshr bb 16) 255) x0) 1))
-               (ch (fx+ (fx- (fxand (fxshr bb 24) 255) y0) 1))
-               (n (fx* cw ch)))
-          (make-atlasglyph gid px cw ch (fx- 2 x0) (fx- asc y0) adv-q4
-            (extract-crop-loop! drawn (u8-vec-make n 0) gw x0 y0 cw 0 0 0 n))))))
+  ;; Fully transparent AtlasGlyph (space, empty outline or outline error): a 0x0 mask that only advances the pen.
+  (def- blank-glyph ((gid i64) (px i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (make-atlasglyph gid px 0 0 2 asc adv-q4 (u8-vec-make 0 0)))
+
+  ;; Compact AtlasGlyph from a rasterized `gw`-wide packed RGBA cell with coverage bounds `bb` (`rect-bounds-loop`):
+  ;; the alpha mask is cropped to the tight box and the bearings shift so blits stay pixel-identical.
+  (def- crop-glyph ((cell i32-vec) (bb i64) (gid i64) (px i64) (gw i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (if (fx< bb 0)
+      (blank-glyph gid px asc adv-q4)
+      (let* ((x0 (fxand bb 255)) (y0 (fxand (fxshr bb 8) 255))
+             (cw (fx+ (fx- (fxand (fxshr bb 16) 255) x0) 1))
+             (ch (fx+ (fx- (fxand (fxshr bb 24) 255) y0) 1))
+             (n (fx* cw ch)))
+        (make-atlasglyph gid px cw ch (fx- 2 x0) (fx- asc y0) adv-q4
+          (extract-crop-loop! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n)))))
+
+  ;; Fill flattened outline `ed` white-on-transparent into a packed `gw x gh` RGBA cell (same coverage as
+  ;; `ttf-draw-text-buf`, minus its RGBA<->packed scratch conversions) and crop it, scanning only the edge box.
+  (def- fill-crop-glyph ((ed rp/Edges) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (let* ((cell (sc/px32-fill-edges (i32-vec-make (fx* gw gh) 0) gw gh (r/clip-rect 0 0 gw gh) ed 'nonzero
+                   (r/paint-solid (r/rgba 255 255 255 255))))
+           (rx0 (clamp-i (fx- (f64->int (rp/edges-min-x ed)) 1) 0 gw))
+           (ry0 (clamp-i (fx- (f64->int (rp/edges-min-y ed)) 1) 0 gh))
+           (rx1 (clamp-i (fx+ (f64->int (rp/edges-max-x ed)) 2) rx0 gw))
+           (ry1 (clamp-i (fx+ (f64->int (rp/edges-max-y ed)) 2) ry0 gh)))
+      (crop-glyph cell (rect-bounds-loop cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)
+        gid px gw asc adv-q4)))
+
+  ;; Rasterize glyph `gid` with its pen at x = 2 and its baseline at y = `asc` of a `gw x gh` cell into a compact
+  ;; cropped AtlasGlyph. Outline errors and empty outlines (space) give a blank glyph.
+  (def- raster-compact-glyph ((font ttf/TtfFont) (gid i64) (gw i64) (gh i64) (asc i64) (px i64) (adv-q4 i64)) -> AtlasGlyph
+    (match (ttf/ttf-glyph-path font gid 2.0 (f64 asc) (f64 px))
+      ((res/Err _) (blank-glyph gid px asc adv-q4))
+      ((res/Ok p)
+       (match (r/path-flatten-edges p 0.15 (r/raster-default-limits))
+         ((res/Err _) (blank-glyph gid px asc adv-q4))
+         ((res/Ok ed)
+          (if (fx<= (rp/edges-count ed) 0)
+            (blank-glyph gid px asc adv-q4)
+            (fill-crop-glyph ed gid px gw gh asc adv-q4)))))))
 
   ;; Decode one UTF-8 codepoint at byte offset `i` in `s` (`n = (len s)`). Returns `(cons codepoint next-i)`.
   ;; Malformed, overlong, or surrogate sequences return U+FFFD (65533) and advance by 1 byte (fail-safe).
@@ -614,80 +635,149 @@
                (nbytes (fx* gw gh)))
           (if (fx> (fx+ (glyphatlas-bytes at0) nbytes) (lim/browserlimits-max-glyph-cache-bytes lims))
             at0
-            (let ((entry (with-arena (compact-glyph (raster-glyph-cell font gid gw gh asc px) gid px gw gh asc adv-q4))))
+            (let ((entry (with-arena (raster-compact-glyph font gid gw gh asc px adv-q4))))
               (make-glyphatlas (put (glyphatlas-entries at0) key entry)
                 (fx+ (glyphatlas-count at0) 1)
                 (fx+ (glyphatlas-bytes at0) (fx* (atlasglyph-w entry) (atlasglyph-h entry)))
                 (glyphatlas-ascii-tables at0))))))))
 
-  ;; Cache layout-only metrics (advance + kerning identity, zero coverage bytes) for one codepoint at `px`.
-  ;; Entries carry a 0x0 mask, so a metrics atlas must only feed measurement, never glyph blits.
-  (def- metrics-cp-glyph ((at0 GlyphAtlas) (font ttf/TtfFont) (cp i64) (px i64) (lims lim/BrowserLimits)) -> GlyphAtlas
-    (let* ((gid (ttf/ttf-glyph-id font cp))
-           (key (atlas-key gid px)))
-      (if (or (has (glyphatlas-entries at0) key)
-              (fx>= (glyphatlas-count at0) (lim/browserlimits-max-glyph-cache-entries lims)))
-        at0
-        (let* ((upem0 (ttf/ttf-units-per-em font))
-               (upem (if (fx> upem0 0) upem0 1000))
-               (adv-q4 (glyph-advance-fallback-q4 font gid px upem)))
-          (make-glyphatlas (put (glyphatlas-entries at0) key (make-atlasglyph gid px 0 0 2 0 adv-q4 (u8-vec-make 0 0)))
-            (fx+ (glyphatlas-count at0) 1) (glyphatlas-bytes at0) (glyphatlas-ascii-tables at0))))))
-
-  ;; Cache layout metrics for printable ASCII (32..126) and every codepoint of `extra` at `px`, plus the ASCII table.
-  (def- metrics-size ((at0 GlyphAtlas) (font ttf/TtfFont) (ch i64) (px i64) (extra str) (i i64)
-                      (lims lim/BrowserLimits)) -> GlyphAtlas
+  ;; Cache layout-only metrics (advance + kerning identity, zero coverage bytes) at `px` for each planned glyph
+  ;; `plan[i, n)` (packed `gid << 16 | advance units`), attaching the ASCII table once the 95 printable ASCII
+  ;; entries are in. Entries share the empty mask `none`, so a metrics atlas must only feed measurement, never blits.
+  (def- metrics-plan-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (plan i64-vec) (i i64) (n i64) (px i64) (upem i64)
+                           (none u8-vec) (lims lim/BrowserLimits)) -> GlyphAtlas
     (cond
-      ((fx<= ch 126) (metrics-size (metrics-cp-glyph at0 font ch px lims) font (fx+ ch 1) px extra i lims))
-      ((fx= ch 127) (metrics-size (atlas-with-ascii-table at0 font px) font 128 px extra i lims))
-      ((fx>= i (len extra)) at0)
-      (t (let ((p (utf8-next-cp extra i (len extra))))
-           (metrics-size (metrics-cp-glyph at0 font (car p) px lims) font 128 px extra (cdr p) lims)))))
+      ((fx= i 95) (metrics-plan-loop (atlas-with-plan-table at0 plan px) font plan 96 n px upem none lims))
+      ((fx> i n) at0)
+      (t
+       (let* ((e (at plan (if (fx> i 95) (fx- i 1) i)))
+              (gid (fxshr e 16))
+              (key (atlas-key gid px)))
+         (metrics-plan-loop
+           (if (or (has (glyphatlas-entries at0) key)
+                   (fx>= (glyphatlas-count at0) (lim/browserlimits-max-glyph-cache-entries lims)))
+             at0
+             (make-glyphatlas
+               (put (glyphatlas-entries at0) key
+                    (make-atlasglyph gid px 0 0 2 0 (fx/ (fx+ (fx* (fxand e 65535) (fxshl px 4)) (fxshr upem 1)) upem) none))
+               (fx+ (glyphatlas-count at0) 1) (glyphatlas-bytes at0) (glyphatlas-ascii-tables at0)))
+           font plan (fx+ i 1) n px upem none lims)))))
 
-  ;; Layout-only metrics atlas over a list of pixel sizes: measures exactly like a rasterized atlas warmed with
-  ;; `glyph-atlas-warm-sizes` (same advances, kerning and cache-hit decisions) at a fraction of the cost and memory.
-  (def glyph-atlas-warm-metrics ((at0 GlyphAtlas) (font ttf/TtfFont) (sizes (list i64)) (extra-txt str)
-                                 (lims lim/BrowserLimits)) -> GlyphAtlas
+  ;; Attach the 95-entry ASCII direct lookup vector at `px`, resolving glyph ids from the metrics plan.
+  (def- atlas-with-plan-table ((at0 GlyphAtlas) (plan i64-vec) (px i64)) -> GlyphAtlas
+    (make-glyphatlas (glyphatlas-entries at0) (glyphatlas-count at0) (glyphatlas-bytes at0)
+      (put (glyphatlas-ascii-tables at0) px (plan-ascii-vec at0 plan px 94 nil))))
+
+  ;; ASCII direct lookup vector for plan entries `[0, j]` at `px`, built back to front onto `acc`.
+  (def- plan-ascii-vec ((at0 GlyphAtlas) (plan i64-vec) (px i64) (j i64) (acc (list (? AtlasGlyph)))) -> (vec (? AtlasGlyph))
+    (if (fx< j 0)
+      (apply vec acc)
+      (plan-ascii-vec at0 plan px (fx- j 1) (cons (glyph-atlas-lookup at0 (fxshr (at plan j) 16) px) acc))))
+
+  ;; Packed `gid << 16 | advance units` for `cp` (both fit 16 bits in a TrueType font).
+  (def- plan-entry ((font ttf/TtfFont) (cp i64)) -> i64
+    (let ((gid (ttf/ttf-glyph-id font cp)))
+      (fxor (fxshl (fxand gid 65535) 16) (fxand (ttf/glyphmetrics-advance-width (ttf/ttf-glyph-metrics font gid)) 65535))))
+
+  ;; Store `xs` into `v` from index `i`.
+  (def- fill-plan! ((v !i64-vec) (xs (list i64)) (i i64)) -> i64-vec
+    (if (null xs) v (fill-plan! (i64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+
+  ;; Printable ASCII plan entries for `ch..126` prepended (in order) to `acc`.
+  (def- ascii-plan ((font ttf/TtfFont) (ch i64) (acc (list i64))) -> (list i64)
+    (if (fx< ch 32) acc (ascii-plan font (fx- ch 1) (cons (plan-entry font ch) acc))))
+
+  ;; Metrics atlas loop over the remaining sizes, reusing one glyph-id/advance plan for every size.
+  (def- warm-metrics-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (sizes (list i64)) (plan i64-vec) (upem i64)
+                           (none u8-vec) (lims lim/BrowserLimits)) -> GlyphAtlas
     (if (null sizes)
       at0
       (let ((px (car sizes)))
-        (glyph-atlas-warm-metrics
-          (if (or (fx< px 6) (fx> px 96)) at0 (metrics-size at0 font 32 px extra-txt 0 (lim/browser-clamp-limits lims)))
-          font (cdr sizes) extra-txt lims))))
+        (warm-metrics-loop
+          (if (or (fx< px 6) (fx> px 96)) at0 (metrics-plan-loop at0 font plan 0 (len plan) px upem none lims))
+          font (cdr sizes) plan upem none lims))))
 
-  ;; True when bytes `[i, n)` of `s` are all 7-bit ASCII.
-  (def- ascii-only? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx>= (byte s i) 128) nil) (t (ascii-only? s (fx+ i 1) n))))
+  ;; Layout-only metrics atlas over a list of pixel sizes: measures exactly like a rasterized atlas warmed with
+  ;; `glyph-atlas-warm-sizes` (same advances, kerning and cache-hit decisions) at a fraction of the cost and memory.
+  ;; Glyph ids and advances are resolved once per font (not once per size) and all entries share one empty mask.
+  (def glyph-atlas-warm-metrics ((at0 GlyphAtlas) (font ttf/TtfFont) (sizes (list i64)) (extra-txt str)
+                                 (lims lim/BrowserLimits)) -> GlyphAtlas
+    (let* ((upem0 (ttf/ttf-units-per-em font))
+           (lst (ascii-plan font 126 nil))
+           (xs (reverse (metrics-plan-list font extra-txt 0 (len extra-txt) nil)))
+           (plan (fill-plan! (i64-vec-make (fx+ (len lst) (len xs)) 0) (append lst xs) 0)))
+      (warm-metrics-loop at0 font sizes plan (if (fx> upem0 0) upem0 1000) (u8-vec-make 0 0)
+        (lim/browser-clamp-limits lims))))
 
-  ;; True when every non-ASCII codepoint of `txt[i, n)` already has an entry at `px`.
-  (def- covers-non-ascii? ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx< (byte txt i) 128) (covers-non-ascii? at0 font px txt (fx+ i 1) n))
-      (t (let ((p (utf8-next-cp txt i n)))
-           (and (has (glyphatlas-entries at0) (atlas-key (ttf/ttf-glyph-id font (car p)) px))
-                (covers-non-ascii? at0 font px txt (cdr p) n))))))
+  ;; Plan entries of every codepoint of `extra[i, n)`, prepended in reverse to `acc`.
+  (def- metrics-plan-list ((font ttf/TtfFont) (extra str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (let ((p (utf8-next-cp extra i n)))
+        (metrics-plan-list font extra (cdr p) n (cons (plan-entry font (car p)) acc)))))
 
-  ;; True when `glyph-atlas-ensure-text` would have nothing to add for `txt` at `px` (the ASCII table exists and
-  ;; every non-ASCII codepoint is cached), so callers can skip warming without allocating.
+  ;; True when every printable codepoint of `txt[i, n)` has an entry at `px`: ASCII through the size's direct table
+  ;; `avec` (none yet: uncovered), anything else through the entry map. ASCII controls are skipped (they are never
+  ;; drawn from the atlas).
+  (def- covers-loop? ((at0 GlyphAtlas) (avec (? (vec (? AtlasGlyph)))) (font ttf/TtfFont) (px i64) (txt str) (i i64)
+                      (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte txt i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (covers-loop? at0 avec font px txt (fx+ i 1) n))
+          ((fx< b 127) (and (not (null avec)) (not (null (at avec (fx- b 32))))
+                            (covers-loop? at0 avec font px txt (fx+ i 1) n)))
+          (t (let ((p (utf8-next-cp txt i n)))
+               (and (has (glyphatlas-entries at0) (atlas-key (ttf/ttf-glyph-id font (car p)) px))
+                    (covers-loop? at0 avec font px txt (cdr p) n))))))))
+
+  ;; True when `glyph-atlas-ensure-text` would have nothing to add for `txt` at `px` (every printable codepoint is
+  ;; cached, ASCII ones in the size's direct table), so callers can skip warming without allocating.
   (def glyph-atlas-covers-text? ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> bool
     (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0)
-        (and (has (glyphatlas-ascii-tables at0) px) (covers-non-ascii? at0 font px txt 0 (len txt)))))
+        (covers-loop? at0 (get-or (glyphatlas-ascii-tables at0) px nil) font px txt 0 (len txt))))
 
-  ;; Lazily warm exactly what drawing `txt` at `px` needs: the full printable ASCII table at `px` (once per size, so
-  ;; later ASCII text blits through the O(1) table) plus any non-ASCII codepoints of `txt`. Returns `at0` unchanged
-  ;; (zero allocation) when everything is already cached.
+  ;; `at0` with the direct ASCII table slot of printable `ch` at `px` pointing at its cached glyph (the size's table
+  ;; is created on first use). Unchanged when the slot is already set or the glyph could not be cached (full atlas).
+  (def- sync-ascii-slot ((at0 GlyphAtlas) (font ttf/TtfFont) (ch i64) (px i64)) -> GlyphAtlas
+    (let* ((tabs (glyphatlas-ascii-tables at0))
+           (tab (get-or tabs px nil)))
+      (if (and (not (null tab)) (not (null (at tab (fx- ch 32)))))
+        at0
+        (let ((ag (glyph-atlas-lookup at0 (ttf/ttf-glyph-id font ch) px)))
+          (if (null ag)
+            at0
+            (make-glyphatlas (glyphatlas-entries at0) (glyphatlas-count at0) (glyphatlas-bytes at0)
+              (put tabs px (put (if (null tab) (vec-make 95 nil) tab) (fx- ch 32) ag))))))))
+
+  ;; Rasterize every printable codepoint of `txt[i, n)` at `px` that is not cached yet (ASCII controls skipped),
+  ;; keeping the size's direct ASCII table in step.
+  (def- warm-printable-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (txt str) (i i64) (n i64) (px i64)
+                             (lims lim/BrowserLimits)) -> GlyphAtlas
+    (if (fx>= i n)
+      at0
+      (let ((b (byte txt i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (warm-printable-loop at0 font txt (fx+ i 1) n px lims))
+          ((fx< b 127)
+           (let ((tab (get-or (glyphatlas-ascii-tables at0) px nil)))
+             (warm-printable-loop
+               (if (and (not (null tab)) (not (null (at tab (fx- b 32)))))
+                 at0
+                 (sync-ascii-slot (rasterize-cp-glyph at0 font b px lims) font b px))
+               font txt (fx+ i 1) n px lims)))
+          (t (let ((p (utf8-next-cp txt i n)))
+               (warm-printable-loop (rasterize-cp-glyph at0 font (car p) px lims) font txt (cdr p) n px lims)))))))
+
+  ;; Lazily warm exactly the glyphs drawing `txt` at `px` needs (per glyph, not per size, so a page rasterizes only
+  ;; the characters it shows; ASCII ones also enter the size's O(1) direct table). Returns `at0` unchanged (zero
+  ;; allocation) when everything is already cached; glyphs a full atlas cannot take are drawn uncached.
   (def glyph-atlas-ensure-text ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)
                                 (lims lim/BrowserLimits)) -> GlyphAtlas
-    (if (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0))
+    (if (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (glyph-atlas-covers-text? at0 font px txt))
       at0
-      (let* ((has-tab (has (glyphatlas-ascii-tables at0) px))
-             (asc-ok (ascii-only? txt 0 (len txt))))
-        (if (and has-tab asc-ok)
-          at0
-          (let* ((cl (lim/browser-clamp-limits lims))
-                 (at1 (if has-tab at0 (warm-ascii-loop at0 font 32 px cl))))
-            (if asc-ok at1 (warm-text-loop at1 font txt 0 (len txt) px cl)))))))
+      (warm-printable-loop at0 font txt 0 (len txt) px (lim/browser-clamp-limits lims))))
 
   ;; Build a 95-entry direct-index ASCII (32..126) glyph vector for O(1) zero-map lookup at size px.
   (def- build-ascii-vec-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (ch i64) (px i64)

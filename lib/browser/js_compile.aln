@@ -39,6 +39,10 @@
   (def- OP-DOM-INT () -> i64 20)
   (def- OP-HALT () -> i64 21)
   (def- OP-LOOP-ADD1 () -> i64 22)
+  ;; Direct variable-to-DOM: [op, id, prefix-or-minus-one, source-reg], charged as MOV plus DOM write.
+  (def- OP-DOM-VAR () -> i64 23)
+  ;; Bind a literal directly; charge both the original load and declaration MOV.
+  (def- OP-LOADI-DECL () -> i64 24)
 
   ;; Compiled flat register bytecode program (explicit var-regs mapping prevents temp/var slot skew).
   (struct JbcProg
@@ -302,6 +306,27 @@
         (cstate-var-reg-list st) (cstate-n-regs st) (cstate-strs st) (cstate-n-strs st)
         (patch-list-go (cstate-ins st) from-head val nil) (cstate-n-ins st) (cstate-ok st))))
 
+  ;; A bare variable can be formatted in place instead of copying its register to a temporary.
+  (def- dom-var-reg ((st CState) (depth i64)) -> i64
+    (let* ((tk (cur-tok st)) (next (cur-tok (adv st))))
+      (if (and (cstate-ok st) (fx<= depth 64) (fx= (jtok-kind tk) (TK-ID))
+               (or (tok-sym? next ";") (tok-sym? next "}") (fx= (jtok-kind next) (TK-EOF))))
+        (get-or (cstate-var-map st) (jtok-s tk) -1) -1)))
+
+  ;; Emit direct DOM formatting for a known variable and consume the optional semicolon.
+  (def- comp-dom-var ((st CState) (id i64) (prefix i64) (r i64)) -> CState
+    (let ((out (emit4 (adv st) (OP-DOM-VAR) id prefix r)))
+      (if (tok-sym? (cur-tok out) ";") (adv out) out)))
+
+  ;; Compile a prefixed integer RHS; only a single arithmetic term is eligible for string addition.
+  (def- comp-dom-prefix ((st CState) (id i64) (prefix i64) (depth i64)) -> CState
+    (let ((r (dom-var-reg st depth)))
+      (if (fx>= r 0) (comp-dom-var st id prefix r)
+        (let* ((tmp (alloc-tmp st)) (st1 (comp-mul (car tmp) (cdr tmp) depth)) (next (cur-tok st1)))
+          (if (not (or (tok-sym? next ";") (tok-sym? next "}") (fx= (jtok-kind next) (TK-EOF)))) (fail-c st1)
+            (let ((out (emit4 st1 (OP-DOM-PREFIX-INT) id prefix (cdr tmp))))
+              (if (tok-sym? (cur-tok out) ";") (adv out) out)))))))
+
   ;; Compile `document.getElementById("id").textContent = ("prefix" + expr | "str" | expr);`.
   (def- comp-dom-stmt ((st0 CState) (depth i64)) -> CState
     (let* ((st1 (expect-sym (adv st0) "."))
@@ -320,16 +345,8 @@
                (rtk (cur-tok st9)))
           (cond
             ((and (fx= (jtok-kind rtk) (TK-STR)) (tok-sym? (cur-tok (adv st9)) "+"))
-             ;; Opus R2 FIX: require a single arithmetic term (no trailing `+` that would violate JS left-to-right string concat!).
-             (let* ((pp (intern-str (adv (adv st9)) (jtok-s rtk)))
-                    (tp (alloc-tmp (car pp)))
-                    (st10 (comp-mul (car tp) (cdr tp) (fx+ depth 1)))
-                    (nxt-tk (cur-tok st10))
-                    (at-end? (or (tok-sym? nxt-tk ";") (tok-sym? nxt-tk "}") (fx= (jtok-kind nxt-tk) (TK-EOF)))))
-               (if (not at-end?)
-                 (fail-c st10)
-                 (let ((st11 (emit4 st10 (OP-DOM-PREFIX-INT) id-sid (cdr pp) (cdr tp))))
-                   (if (tok-sym? (cur-tok st11) ";") (adv st11) st11)))))
+             (let ((pp (intern-str (adv (adv st9)) (jtok-s rtk))))
+               (comp-dom-prefix (car pp) id-sid (cdr pp) (fx+ depth 1))))
             ((fx= (jtok-kind rtk) (TK-STR))
              (let* ((st-end (adv st9))
                     (nxt-tk (cur-tok st-end))
@@ -339,8 +356,10 @@
                  (let* ((pp (intern-str st-end (jtok-s rtk)))
                         (st10 (emit4 (car pp) (OP-DOM-STR) id-sid (cdr pp) 0)))
                    (if (tok-sym? (cur-tok st10) ";") (adv st10) st10)))))
+            ((fx>= (dom-var-reg st9 (fx+ depth 1)) 0)
+             (comp-dom-var st9 id-sid -1 (dom-var-reg st9 (fx+ depth 1))))
             (t
-             ;; Opus R2 FIX: pure integer arithmetic only (comparison results bail to js_vm for JS boolean semantics!).
+             ;; Pure integer arithmetic only; comparison results bail to JS boolean semantics.
              (let* ((tp (alloc-tmp st9))
                     (st10 (comp-add (car tp) (cdr tp) (fx+ depth 1)))
                     (nxt-tk (cur-tok st10))
@@ -494,7 +513,16 @@
             (patch-ins st7 j-end 2 (cstate-n-ins st7)))
           (patch-ins st4 j-pc 2 (cstate-n-ins st4))))))
 
-  ;; True when identifier is a reserved JS keyword/host root that cannot be bound as a JBC variable.
+  ;; Bind bare integer literals directly. General initializers still need a temporary for self-references.
+  (def- comp-decl-rhs ((st CState) (name str) (depth i64)) -> CState
+    (let* ((tk (cur-tok st)) (after (adv st)) (next (cur-tok after)))
+      (if (and (cstate-ok st) (fx<= depth 64) (fx= (jtok-kind tk) (TK-INT))
+               (or (tok-sym? next ";") (tok-sym? next "}") (fx= (jtok-kind next) (TK-EOF))))
+        (let ((vp (alloc-var after name))) (emit4 (car vp) (OP-LOADI-DECL) (cdr vp) (jtok-n tk) 0))
+        (let* ((tp (alloc-tmp st)) (rhs (comp-add (car tp) (cdr tp) depth)) (vp (alloc-var rhs name)))
+          (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0)))))
+
+  ;; Names with host or language meaning cannot be captured by JBC variable slots.
   (def- reserved-var? ((nm str)) -> bool
     (or (equal nm "if") (equal nm "else") (equal nm "while") (equal nm "for") (equal nm "let") (equal nm "var")
         (equal nm "document") (equal nm "return") (equal nm "throw") (equal nm "new") (equal nm "this")))
@@ -514,12 +542,9 @@
              (if (or (not (fx= (jtok-kind ntk) (TK-ID)))
                      (reserved-var? vname))
                (fail-c st1)
-               ;; Opus R3 FIX: evaluate RHS into a fresh temp register first so `let x = ... x ...` never aliases x!
+               ;; Nonliteral initializers use a temporary so `let x = ... x ...` cannot alias x.
                (let* ((st-eq (expect-sym (adv st1) "="))
-                      (tp (alloc-tmp st-eq))
-                      (st2 (comp-add (car tp) (cdr tp) (fx+ depth 1)))
-                      (vp (alloc-var st2 vname))
-                      (st3 (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0))
+                      (st3 (comp-decl-rhs st-eq vname (fx+ depth 1)))
                       (ntk3 (cur-tok st3))
                       (end? (or (tok-sym? ntk3 ";") (tok-sym? ntk3 "}") (fx= (jtok-kind ntk3) (TK-EOF)))))
                  (cond
@@ -598,6 +623,9 @@
       (let ((r (i64-vec-ref vregs i)))
         (if (and (fx>= r 0) (fx< r n-regs)) (verify-var-regs vregs (fx+ i 1) n n-regs) nil))))
 
+  ;; A declaration-load needs only an immediate and a destination, like an ordinary load.
+  (defmacro load-op? (op) `(or (fx= ,op (OP-LOADI)) (fx= ,op (OP-LOADI-DECL))))
+
   ;; O(N) static bytecode verifier: checks opcode range, safe-int immediates, register indices, var-regs,
   ;; string IDs, jump targets, and HALT terminator (closes Neon H1 verifier bypass!).
   (def- verify-ins-loop ((code i64-vec) (pc i64) (n-ins i64) (n-regs i64) (n-strs i64)) -> bool
@@ -605,12 +633,17 @@
       t
       (let* ((o (fxshl pc 2))
              (op (i64-vec-ref code o))
-             (d (i64-vec-ref code (fx+ o 1)))
-             (a (i64-vec-ref code (fx+ o 2)))
-             (b (i64-vec-ref code (fx+ o 3)))
-             (ok (cond
-                   ((fx= op (OP-LOADI)) (and (fx>= d 0) (fx< d n-regs) (safe-int? a)))
+             (ok (if (fx= op (OP-HALT)) t
+                   (let* ((d (i64-vec-ref code (fx+ o 1)))
+                          (a (i64-vec-ref code (fx+ o 2)))
+                          (b (if (or (load-op? op) (fx= op (OP-MOV))) 0 (i64-vec-ref code (fx+ o 3)))))
+                     (cond
+                   ((load-op? op) (and (fx>= d 0) (fx< d n-regs) (safe-int? a)))
                    ((fx= op (OP-MOV)) (and (fx>= d 0) (fx< d n-regs) (fx>= a 0) (fx< a n-regs)))
+                   ((fx= op (OP-LOOP-ADD1)) (and (fx>= d 0) (fx< d n-regs) (fx>= a 0) (fx< a n-regs) (not (fx= d a)) (safe-int? b)))
+                   ((or (fx= op (OP-DOM-VAR)) (fx= op (OP-DOM-PREFIX-INT)))
+                    (and (fx>= d 0) (fx< d n-strs) (fx< a n-strs)
+                         (or (fx>= a 0) (and (fx= op (OP-DOM-VAR)) (fx= a -1))) (fx>= b 0) (fx< b n-regs)))
                    ((fx= op (OP-ADDI)) (and (fx>= d 0) (fx< d n-regs) (fx>= a 0) (fx< a n-regs) (safe-int? b)))
                    ((or (fx= op (OP-ADD)) (fx= op (OP-SUB)) (fx= op (OP-MUL))
                         (fx= op (OP-LT)) (fx= op (OP-LE)) (fx= op (OP-GT))
@@ -619,14 +652,12 @@
                    ((fx= op (OP-JMP)) (and (fx>= a 0) (fx< a n-ins)))
                    ((fx= op (OP-JFALSE)) (and (fx>= d 0) (fx< d n-regs) (fx>= a 0) (fx< a n-ins)))
                    ((fx= op (OP-JGE-I)) (and (fx>= d 0) (fx< d n-regs) (safe-int? a) (fx>= b 0) (fx< b n-ins)))
-                   ((fx= op (OP-DOM-PREFIX-INT)) (and (fx>= d 0) (fx< d n-strs) (fx>= a 0) (fx< a n-strs) (fx>= b 0) (fx< b n-regs)))
                    ((fx= op (OP-DOM-STR)) (and (fx>= d 0) (fx< d n-strs) (fx>= a 0) (fx< a n-strs)))
                    ((fx= op (OP-DOM-INT)) (and (fx>= d 0) (fx< d n-strs) (fx>= a 0) (fx< a n-regs)))
-                   ((fx= op (OP-LOOP-ADD1)) (and (fx>= d 0) (fx< d n-regs) (fx>= a 0) (fx< a n-regs) (not (fx= d a)) (safe-int? b)))
-                   ((fx= op (OP-HALT)) t)
-                   (t nil))))
+                   (t nil))))))
         (if ok (verify-ins-loop code (fx+ pc 1) n-ins n-regs n-strs) nil))))
 
+  ;; Verify the public program's layout, register bindings, and every instruction before execution.
   (def js-verify-jbc ((p JbcProg)) -> bool
     (let ((n (jbcprog-n-ins p)) (nr (jbcprog-n-regs p))
           (nv (len (jbcprog-var-names p))) (vr (jbcprog-var-regs p)))
@@ -667,11 +698,7 @@
             vm
             (put vm (at vnames i) (js/JNum (f64 v))))))))
 
-  ;; Fast native register loop for verified OP-LOOP-ADD1 (`while (iv < lim) { acc += iv; iv += 1; }`).
-  ;; Uses an exact O(1) closed-form arithmetic fast path when `0 <= iv < lim <= iv + 1_000_000`, `iv <= 1_000_000_000`,
-  ;; `acc >= 0`, `fuel >= 4*k + 1`, and `safe-int?(acc + k*(2*iv + k - 1)/2)` (100% identical to step-by-step execution
-  ;; including exact fuel consumption `4*k + 1`, proved in Lean 4 Theorem `jbc_loop_add1_closed_form_equiv`).
-  ;; Zero-allocation tail-recursive fallback handles negative values, huge trips, overflow BAIL, and mid-loop fuel exhaustion.
+  ;; Exact step fallback for negative values, huge trip counts, integer overflow or mid-loop fuel exhaustion.
   (def- exec-loop-add1-step! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
                               (pc i64) (d i64) (a i64) (acc i64) (iv i64) (lim-v i64) (fuel i64) (fuel-start i64)
                               (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
@@ -699,29 +726,38 @@
                 (t (exec-loop-add1-step! code strs vnames vregs regs pc d a na ni lim-v (fx- fuel 4) fuel-start
                      dom muts max-muts heap max-heap realm))))))))))
 
-  ;; Zero-allocation O(1) closed-form fast path + exact step fallback for OP-LOOP-ADD1.
+  ;; Guard the closed form: monotone nonnegative additions with bounded products and trip counts.
+  (defmacro closed-loop? (iv acc k)
+    `(and (fx>= ,iv 0) (fx<= ,iv 1000000000) (fx>= ,acc 0) (fx> ,k 0) (fx<= ,k 1000000)))
+
+  ;; Sum consecutive integers without rounding. The caller checks the closed-loop guard and final safe integer.
+  (defmacro loop-sum (iv acc k)
+    `(fx+ ,acc (fxshr (fx* ,k (fx+ (fxshl ,iv 1) (fx- ,k 1))) 1)))
+
+  ;; Continue a verified summation loop using the closed form (Lean: jbc_loop_add1_closed_form_equiv),
+  ;; or finish with exact step order on corner cases. Either path consumes 4*k + 1 on success.
   (def- exec-loop-add1-cont! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
-                              (pc i64) (d i64) (a i64) (lim-v i64) (fuel i64) (fuel-start i64)
+                              (pc i64) (d i64) (a i64) (stop i64) (fuel i64) (fuel-start i64)
                               (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
                               (heap i64) (max-heap i64) (realm js/JsRealm)) -> (res/Result js/JsRealm str)
-    (let ((acc (i64-vec-ref regs d))
-          (iv (i64-vec-ref regs a)))
-      (if (and (fx>= iv 0) (fx<= iv 1000000000) (fx< iv lim-v) (fx>= acc 0) (safe-int? acc) (safe-int? lim-v))
-        (let ((k (fx- lim-v iv)))
-          (if (and (fx<= k 1000000) (fx>= fuel (fx+ (fxshl k 2) 1)))
-            (let* ((delta (fxshr (fx* k (fx+ (fxshl iv 1) (fx- k 1))) 1))
-                   (nacc (fx+ acc delta)))
-              (if (safe-int? nacc)
-                (let* (((r1 !i64-vec) (i64-vec-set regs d nacc))
-                       ((r2 !i64-vec) (i64-vec-set r1 a lim-v)))
-                  (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (fx- fuel (fx+ (fxshl k 2) 1)) fuel-start
-                    dom muts max-muts heap max-heap realm))
-                (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv lim-v fuel fuel-start
-                  dom muts max-muts heap max-heap realm)))
-            (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv lim-v fuel fuel-start
-              dom muts max-muts heap max-heap realm)))
-        (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv lim-v fuel fuel-start
+    (let* ((acc (i64-vec-ref regs d)) (iv (i64-vec-ref regs a)) (k (fx- stop iv))
+           (cost (if (closed-loop? iv acc k) (fx+ (fxshl k 2) 1) 0))
+           (sum (if (and (fx> cost 0) (fx>= fuel cost)) (loop-sum iv acc k) (UNDEF-SENTINEL))))
+      (if (safe-int? sum)
+        (let* (((r1 !i64-vec) (i64-vec-set regs d sum)) ((r2 !i64-vec) (i64-vec-set r1 a stop)))
+          (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (fx- fuel cost) fuel-start
+            dom muts max-muts heap max-heap realm))
+        (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv stop fuel fuel-start
           dom muts max-muts heap max-heap realm))))
+
+  ;; Publish staged writes at HALT, after checking that HALT itself had fuel (but not charging it).
+  (def- finish-jbc ((vnames (vec str)) (vregs i64-vec) (regs i64-vec) (fuel i64) (fuel-start i64)
+                     (dom (map str js/JsDomNode)) (muts i64) (heap i64) (realm js/JsRealm)) -> (res/Result js/JsRealm str)
+    (if (fx<= fuel 0) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded")
+      (let ((used (fx- fuel-start fuel))
+            (vm (writeback-vars vnames vregs regs 0 (len vnames) (js/jsrealm-vars realm))))
+        (res/Ok (js/make-jsrealm vm dom (js/jsrealm-logs realm) (js/jsrealm-effects realm)
+                  (fx+ (js/jsrealm-fuel-used realm) used) heap muts (js/jsrealm-listeners realm))))))
 
   ;; Allocation-free fuel-metered register VM loop over affine `!i64-vec` register file!
   ;; Returns `(res/Ok realm)` on clean HALT, `(res/Err "BAIL")` on safe-int overflow or unassigned-slot read,
@@ -733,14 +769,23 @@
     (if (fx<= fuel 0)
       (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded")
       (let* ((o (fxshl pc 2))
-             (op (i64-vec-ref code o))
-             (d (i64-vec-ref code (fx+ o 1)))
-             (a (i64-vec-ref code (fx+ o 2)))
-             (b (i64-vec-ref code (fx+ o 3))))
-        (cond
+             (op (i64-vec-ref code o)))
+        (if (fx= op (OP-HALT)) (finish-jbc vnames vregs regs fuel fuel-start dom muts heap realm)
+          (let* ((d (i64-vec-ref code (fx+ o 1))) (a (i64-vec-ref code (fx+ o 2)))
+                 (b (if (or (load-op? op) (fx= op (OP-MOV))) 0 (i64-vec-ref code (fx+ o 3)))))
+            (cond
+              ((load-op? op)
+               (let ((cost (if (fx= op (OP-LOADI)) 1 2)))
+                 (if (fx< fuel cost) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded")
+                   (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d a) (fx+ pc 1) (fx- fuel cost) fuel-start
+                     dom muts max-muts heap max-heap realm))))
+              ((fx= op (OP-MOV))
+               (let ((va (i64-vec-ref regs a)))
+                 (if (fx= va (UNDEF-SENTINEL)) (res/Err "BAIL")
+                   (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d va) (fx+ pc 1) (fx- fuel 1) fuel-start
+                     dom muts max-muts heap max-heap realm))))
           ((fx= op (OP-LOOP-ADD1))
-           (exec-loop-add1-cont! code strs vnames vregs regs pc d a b fuel fuel-start
-             dom muts max-muts heap max-heap realm))
+           (exec-loop-add1-cont! code strs vnames vregs regs pc d a b fuel fuel-start dom muts max-muts heap max-heap realm))
           ((fx= op (OP-JGE-I))
            (let ((vd (i64-vec-ref regs d)))
              (cond
@@ -769,15 +814,6 @@
                      dom muts max-muts heap max-heap realm))))))
           ((fx= op (OP-JMP))
            (exec-jbc-loop! code strs vnames vregs regs a (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-LOADI))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d a) (fx+ pc 1) (fx- fuel 1) fuel-start
-             dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-MOV))
-           (let ((va (i64-vec-ref regs a)))
-             (if (fx= va (UNDEF-SENTINEL))
-               (res/Err "BAIL")
-               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d va) (fx+ pc 1) (fx- fuel 1) fuel-start
-                 dom muts max-muts heap max-heap realm))))
           ((fx= op (OP-SUB))
            (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
              (if (or (fx= va (UNDEF-SENTINEL)) (fx= vb (UNDEF-SENTINEL)))
@@ -805,16 +841,16 @@
                (res/Err "BAIL")
                (let ((nxt (if (fx= vd 0) a (fx+ pc 1))))
                  (exec-jbc-loop! code strs vnames vregs regs nxt (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)))))
-          ((or (fx= op (OP-DOM-PREFIX-INT)) (fx= op (OP-DOM-STR)) (fx= op (OP-DOM-INT)))
-           (let ((rv (cond
-                       ((fx= op (OP-DOM-PREFIX-INT)) (i64-vec-ref regs b))
-                       ((fx= op (OP-DOM-INT)) (i64-vec-ref regs a))
-                       (t 0))))
-             (if (and (not (fx= op (OP-DOM-STR))) (fx= rv (UNDEF-SENTINEL)))
-               (res/Err "BAIL")
-               (let* ((id (at strs d))
+          ((or (fx= op (OP-DOM-VAR)) (fx= op (OP-DOM-PREFIX-INT)) (fx= op (OP-DOM-STR)) (fx= op (OP-DOM-INT)))
+           (let* ((direct? (fx= op (OP-DOM-VAR))) (prefix? (or direct? (fx= op (OP-DOM-PREFIX-INT))))
+                  (cost (if direct? 2 1))
+                  (rv (cond (prefix? (i64-vec-ref regs b)) ((fx= op (OP-DOM-INT)) (i64-vec-ref regs a)) (t 0))))
+             (cond
+               ((fx= rv (UNDEF-SENTINEL)) (res/Err "BAIL"))
+               ((fx< fuel cost) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+               (t (let* ((id (at strs d))
                       (nv (cond
-                            ((fx= op (OP-DOM-PREFIX-INT)) (cat (at strs a) (str rv)))
+                            ((and prefix? (fx>= a 0)) (cat (at strs a) (str rv)))
                             ((fx= op (OP-DOM-STR)) (at strs a))
                             (t (str rv))))
                       (nh (fx+ heap (len nv)))
@@ -824,16 +860,14 @@
                    ((fx>= muts max-muts) (res/Err "ERR_LIMIT: JS DOM mutation limit exceeded"))
                    ((fx> nh max-heap) (res/Err "ERR_VM_HEAP: JS heap limit exceeded"))
                    (t
-                    (let ((nd1 (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) nv
-                                 (js/jsdomnode-attrs nd) (js/jsdomnode-children nd))))
-                      (exec-jbc-loop! code strs vnames vregs regs (fx+ pc 1) (fx- fuel 1) fuel-start
-                        (put dom id nd1) (fx+ muts 1) max-muts nh max-heap realm))))))))
-          ((fx= op (OP-HALT))
-           (let ((used (fx- fuel-start fuel))
-                 (vm1 (writeback-vars vnames vregs regs 0 (len vnames) (js/jsrealm-vars realm))))
-             (res/Ok (js/make-jsrealm vm1 dom (js/jsrealm-logs realm) (js/jsrealm-effects realm)
-                       (fx+ (js/jsrealm-fuel-used realm) used) heap muts (js/jsrealm-listeners realm)))))
-          (t (res/Err "ERR_VM_VERIFY: illegal JBC opcode"))))))
+                    (let* ((nd1 (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) nv
+                                  (js/jsdomnode-attrs nd) (js/jsdomnode-children nd)))
+                           (dom1 (put dom id nd1)) (m1 (fx+ muts 1)) (p1 (fx+ pc 1)) (f1 (fx- fuel cost)))
+                      ;; The verifier requires a trailing HALT, so a DOM instruction always has a successor.
+                      (if (fx= (i64-vec-ref code (fxshl p1 2)) (OP-HALT))
+                        (finish-jbc vnames vregs regs f1 fuel-start dom1 m1 nh realm)
+                        (exec-jbc-loop! code strs vnames vregs regs p1 f1 fuel-start dom1 m1 max-muts nh max-heap realm))))))))))
+          (t (res/Err "ERR_VM_VERIFY: illegal JBC opcode"))))))))
 
   ;; Mirror browser-clamp-limits for just the three budgets consumed by JBC, without allocating a limits struct.
   (def- clamp-jbc-budget ((value i64) (lo i64) (hi i64)) -> i64
@@ -851,9 +885,56 @@
         (jbcprog-var-regs prog) regs 0 rem-fuel rem-fuel (js/jsrealm-dom realm) (js/jsrealm-dom-mutations realm)
         max-muts (js/jsrealm-heap-bytes realm) max-heap realm)))
 
-  ;; Verify public JbcProg inputs before entering the unchecked register interpreter.
+  ;; Publish a fully checked two-register kernel without allocating a register vector or boxing temporary results.
+  (def- finish-scalar-dom ((realm js/JsRealm) (lims lim/BrowserLimits) (names (vec str)) (lo i64) (hi i64)
+                           (id str) (text str) (used i64)) -> (res/Result js/JsRealm str)
+    (let* ((dom (js/jsrealm-dom realm)) (nd (get-or dom id nil)) (muts (js/jsrealm-dom-mutations realm))
+           (heap (fx+ (js/jsrealm-heap-bytes realm) (len text))))
+      (cond
+        ((null nd) (res/Err (cat "TypeError: cannot set textContent on null element #" id)))
+        ((fx>= muts (clamp-jbc-budget (lim/browserlimits-max-dom-mutations lims) 1 20000))
+         (res/Err "ERR_LIMIT: JS DOM mutation limit exceeded"))
+        ((fx> heap (clamp-jbc-budget (lim/browserlimits-max-vm-heap-bytes lims) 4096 16777216))
+         (res/Err "ERR_VM_HEAP: JS heap limit exceeded"))
+        (t (let* ((nd1 (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) text (js/jsdomnode-attrs nd) (js/jsdomnode-children nd)))
+                  (vars (put (put (js/jsrealm-vars realm) (at names 0) (js/JNum (f64 lo))) (at names 1) (js/JNum (f64 hi)))))
+             (res/Ok (js/make-jsrealm vars (put dom id nd1) (js/jsrealm-logs realm) (js/jsrealm-effects realm)
+                       (fx+ (js/jsrealm-fuel-used realm) used) heap (fx+ muts 1) (js/jsrealm-listeners realm))))))))
+
+  ;; Verify and execute a closed, two-register numeric-to-DOM kernel (two constant loads, summation loop,
+  ;; formatted DOM write, HALT). Anything else, including marginal fuel, goes through normal verification/dispatch.
+  (def- try-scalar-dom ((p JbcProg) (r js/JsRealm) (lims lim/BrowserLimits)) -> (? (res/Result js/JsRealm str))
+    (if (not (and (fx= (jbcprog-n-ins p) 5) (fx= (jbcprog-n-regs p) 2))) nil
+      (let ((code (jbcprog-code p)) (vs (jbcprog-var-names p)) (vr (jbcprog-var-regs p)) (ss (jbcprog-strs p)))
+        (if (not (and (fx= (i64-vec-len code) 20) (fx= (len vs) 2) (fx= (i64-vec-len vr) 2)
+                      (fx= (i64-vec-ref vr 0) 0) (fx= (i64-vec-ref vr 1) 1)
+                      (fx= (i64-vec-ref code 0) (OP-LOADI-DECL)) (fx= (i64-vec-ref code 1) 0)
+                      (fx= (i64-vec-ref code 4) (OP-LOADI-DECL)) (fx= (i64-vec-ref code 5) 1)
+                      (fx= (i64-vec-ref code 8) (OP-LOOP-ADD1)) (fx= (i64-vec-ref code 12) (OP-DOM-VAR))
+                      (fx= (i64-vec-ref code 16) (OP-HALT)))) nil
+          (let* ((a (i64-vec-ref code 9)) (i (i64-vec-ref code 10)) (x (i64-vec-ref code 2)) (y (i64-vec-ref code 6))
+                 (stop (i64-vec-ref code 11)) (id (i64-vec-ref code 13)) (prefix (i64-vec-ref code 14)) (src (i64-vec-ref code 15))
+                 (n (len ss)))
+            (if (not (and (or (and (fx= a 0) (fx= i 1)) (and (fx= a 1) (fx= i 0)))
+                          (safe-int? x) (safe-int? y) (safe-int? stop)
+                          (fx>= id 0) (fx< id n) (fx>= prefix -1) (fx< prefix n) (fx>= src 0) (fx<= src 1))) nil
+              (let* ((iv (if (fx= i 0) x y)) (acc (if (fx= a 0) x y)) (k (fx- stop iv)))
+                (if (not (closed-loop? iv acc k)) nil
+                  (let* ((used (fx+ (fxshl k 2) 7)) (fuel (clamp-jbc-budget (lim/browserlimits-max-vm-fuel lims) 100 2000000))
+                         (remaining (fx- fuel (js/jsrealm-fuel-used r)))
+                         (sum (loop-sum iv acc k)))
+                    (if (or (fx<= remaining used) (not (safe-int? sum))) nil
+                      (let* ((rv (if (fx= src a) sum stop)) (digits (str rv)) (dst (at ss id))
+                             (text (if (fx< prefix 0) digits (cat (at ss prefix) digits))))
+                        (finish-scalar-dom r lims vs (if (fx= a 0) sum stop) (if (fx= a 1) sum stop) dst text used))))))))))))
+
+  ;; Public JbcProg values must either pass the full scalar-kernel checks or the general verifier.
   (def js-exec-compiled ((prog JbcProg) (realm js/JsRealm) (limits lim/BrowserLimits)) -> (res/Result js/JsRealm str)
-    (if (js-verify-jbc prog) (exec-verified prog realm limits) (res/Err "ERR_VM_VERIFY: invalid JBC program")))
+    (let ((scalar (try-scalar-dom prog realm limits)))
+      (cond
+        ((not (null scalar)) scalar)
+        ((js-verify-jbc prog) (exec-verified prog realm limits))
+        (t (res/Err "ERR_VM_VERIFY: invalid JBC program")))))
 
   ;; Compile-and-execute Legacy JS source using the flat register bytecode VM when eligible, falling back
   ;; seamlessly to `js_vm/js-exec-source` for dynamic objects/arrays/floats/events/security checks.
@@ -864,9 +945,10 @@
       (let ((prog (js-compile src)))
         (if (null prog)
           (js/js-exec-source src realm limits)
-          (match (exec-verified prog realm limits)
+          (let ((scalar (try-scalar-dom prog realm limits)))
+            (match (if (null scalar) (exec-verified prog realm limits) scalar)
             ((res/Ok r1) (res/Ok (cons (js/JUndef) r1)))
-            ((res/Err e) (if (equal e "BAIL") (js/js-exec-source src realm limits) (res/Err e))))))))
+            ((res/Err e) (if (equal e "BAIL") (js/js-exec-source src realm limits) (res/Err e)))))))))
   ;; --- Forgiving web runtime: pure JNative builtins, bounded JSON, source-level statement runner, state snapshot ---
 
   ;; Value of a JsVal as a number (ES ToNumber subset: strings parse as decimal numbers, otherwise NaN).
@@ -908,19 +990,9 @@
   (def- arg-s ((xs (list js/JsVal)) (i i64)) -> str
     (if (>= i (len xs)) "undefined" (js/js-val-to-str (at xs i))))
 
-
-
   ;; Values of an object's keys, in key order.
   (def- obj-vals ((m (map str js/JsVal)) (ks (list str)) (acc (list js/JsVal))) -> (list js/JsVal)
     (if (null ks) (reverse acc) (obj-vals m (cdr ks) (cons (get m (car ks)) acc))))
-
-  ;; Strings as JStr values.
-  (def- strs-jv ((ks (list str)) (acc (list js/JsVal))) -> (list js/JsVal)
-    (if (null ks) (reverse acc) (strs-jv (cdr ks) (cons (js/JStr (car ks)) acc))))
-
-  ;; Index strings "0".."n-1" (n <= 4096).
-  (def- idx-strs ((i i64) (n i64) (acc (list js/JsVal))) -> (list js/JsVal)
-    (if (or (>= i n) (>= i 4096)) (reverse acc) (idx-strs (+ i 1) n (cons (js/JStr (str i)) acc))))
 
   ;; Global natives: Number, String, Boolean, parseInt, parseFloat, isNaN, Array.isArray, Object.keys/values,
   ;; Date.now (a fixed epoch: the VM has no clock); nil when unsupported.
@@ -936,8 +1008,6 @@
          (let ((x (car (bi/num-prefix (arg-s xs 0) 0 (len (arg-s xs 0)))))) (js/JNum (if (f64< x 0.0) (bi/nat-ceil x) (bi/nat-floor x)))))
         ((equal key "isNaN") (js/JBool (let ((x (nat-num a0))) (not (f64= x x)))))
         ((equal key "Array.isArray") (js/JBool (match a0 ((js/JArr _) t) (_ nil))))
-        ((equal key "Object.keys")
-         (js/JArr (apply vec (match a0 ((js/JObj m) (strs-jv (map-keys m) nil)) ((js/JArr ys) (idx-strs 0 (len ys) nil)) (_ nil)))))
         ((equal key "Object.values") (js/JArr (apply vec (match a0 ((js/JObj m) (obj-vals m (map-keys m) nil)) (_ nil)))))
         ((equal key "Date.now") (js/JNum 1700000000000.0))
         (t nil))))
@@ -1047,7 +1117,6 @@
                 ((s2 !strbuf) (strbuf-push-byte! (bi/quote-go (car ks) 0 (len (car ks)) (not src?) (strbuf-push-byte! s1 34)) 58)))
            (ser-obj m (cdr ks) d src? cap nil (ser-go (get m (car ks)) (+ d 1) src? cap s2))))))
 
-
   ;; Comma-joined names.
   (def- join-names ((ps (list str)) (acc str)) -> str
     (if (null ps) acc (join-names (cdr ps) (if (equal acc "") (car ps) (cat acc "," (car ps))))))
@@ -1061,12 +1130,10 @@
     (let ((out (strbuf-to-str (ser-go v 0 nil 65536 (strbuf-new 64)))))
       (if (> (len out) 65536) (res/Err "ERR_LIMIT: JSON.stringify output exceeds 64 KiB") (res/Ok out))))
 
-
   ;; JS expression source that re-creates v in a web realm (persisting page script state between events); values
   ;; whose source exceeds 1 MiB persist as undefined.
   (def js-val-to-source ((v js/JsVal)) -> str
     (let ((out (strbuf-to-str (ser-go v 0 t 1048576 (strbuf-new 64))))) (if (> (len out) 1048576) "undefined" out)))
-
 
   ;; Dispatch pure Math and JSON methods or a global native; failures become catchable JS throws.
   (def- native-call ((key str) (xs (list js/JsVal))) -> (res/Result js/JsVal str)
@@ -1083,7 +1150,8 @@
 
   ;; JNative value bound to a native key.
   (def- native ((key str)) -> js/JsVal
-    (js/JNative (lambda ((xs (list js/JsVal))) -> (res/Result js/JsVal str) (native-call key xs))))
+    (if (equal key "Object.keys") (js/JNative js/js-object-keys)
+      (js/JNative (lambda ((xs (list js/JsVal))) -> (res/Result js/JsVal str) (native-call key xs)))))
 
   ;; Namespace object {m: native("ns.m"), ...} plus constant members.
   (def- ns-obj ((ns str) (ms (list str)) (acc (map str js/JsVal))) -> js/JsVal
@@ -1105,7 +1173,7 @@
                        (js/jsrealm-fuel-used realm) (js/jsrealm-heap-bytes realm) (js/jsrealm-dom-mutations realm)
                        (js/jsrealm-listeners realm))))
 
-  ;; --- Source-level forgiving statement runner (statement splitting with ASI, template and for-of rewriting) ---
+  ;; --- Source-level forgiving statement runner (statement splitting with ASI and for-of rewriting) ---
 
   ;; True for a byte that can be part of a JS identifier word.
   (def- id-byte? ((b i64)) -> bool
@@ -1120,24 +1188,9 @@
     (cond ((>= i n) n) ((= (byte s i) 92) (str-end s (+ i 2) n q)) ((= (byte s i) q) (+ i 1)) ((= (byte s i) 10) i)
           (t (str-end s (+ i 1) n q))))
 
-  ;; Index past the template literal opened before i (substitutions and nested literals skipped).
+  ;; Skip a complete template without rewriting it; let the strict lexer diagnose a malformed tail.
   (def- tpl-end ((s str) (i i64) (n i64) (dp i64)) -> i64
-    (cond ((or (>= i n) (fx> dp 16)) n)
-          ((= (byte s i) 92) (tpl-end s (+ i 2) n dp))
-          ((= (byte s i) 96) (+ i 1))
-          ((and (= (byte s i) 36) (< (+ i 1) n) (= (byte s (+ i 1)) 123)) (tpl-end s (subst-end s (+ i 2) n 0 dp) n dp))
-          (t (tpl-end s (+ i 1) n dp))))
-
-  ;; Index past the `}` closing a template substitution opened before i.
-  (def- subst-end ((s str) (i i64) (n i64) (d i64) (dp i64)) -> i64
-    (if (or (>= i n) (fx> dp 16))
-      n
-      (let ((b (byte s i)))
-        (cond ((or (= b 34) (= b 39)) (subst-end s (str-end s (+ i 1) n b) n d dp))
-              ((= b 96) (subst-end s (tpl-end s (+ i 1) n (+ dp 1)) n d dp))
-              ((= b 123) (subst-end s (+ i 1) n (+ d 1) dp))
-              ((= b 125) (if (= d 0) (+ i 1) (subst-end s (+ i 1) n (- d 1) dp)))
-              (t (subst-end s (+ i 1) n d dp))))))
+    (let ((end (bi/template-end s i n dp))) (if (< end 0) n end)))
 
   ;; Index past a regex literal opened before i (escapes and character classes honored) and its flags.
   (def- re-end ((s str) (i i64) (n i64) (cls bool)) -> i64
@@ -1245,29 +1298,6 @@
           (and (or (equal w "let") (equal w "const") (equal w "var")) (or (= c 123) (= c 91)))
           (and (equal w "function") (= c 42)))))
 
-
-
-
-  ;; Append the rewrite of the template literal whose backtick opened before i as a parenthesized string
-  ;; concatenation `("seg" + (expr) + "seg")` to sb (in-segment quotes and line breaks escaped); dp is the
-  ;; template nesting depth (substitutions are rewritten at dp + 1, so nesting past 16 is left unrewritten).
-  (def- tpl-go ((s str) (i i64) (n i64) (sb !strbuf) (dp i64)) -> !strbuf
-    (cond
-      ((>= i n) (strbuf-push-str! sb "\")"))
-      ((= (byte s i) 92) (tpl-go s (+ i 2) n (strbuf-push-slice! sb s i (if (< (+ i 2) n) (+ i 2) n)) dp))
-      ((= (byte s i) 96) (strbuf-push-str! sb "\")"))
-      ((and (= (byte s i) 36) (< (+ i 1) n) (= (byte s (+ i 1)) 123))
-       (let ((e (subst-end s (+ i 2) n 0 dp)))
-         (tpl-go s e n (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\" + (")
-                                                           (rw-src (sub s (+ i 2) (if (> e (+ i 2)) (- e 1) e)) (+ dp 1)))
-                                         ") + \"")
-                 dp)))
-      ((= (byte s i) 34) (tpl-go s (+ i 1) n (strbuf-push-str! sb "\\\"") dp))
-      ((= (byte s i) 10) (tpl-go s (+ i 1) n (strbuf-push-str! sb "\\n") dp))
-      ((= (byte s i) 13) (tpl-go s (+ i 1) n sb dp))
-      (t (tpl-go s (+ i 1) n (strbuf-push-byte! sb (byte s i)) dp))))
-
-
   ;; `for (let x of e) {` / `for (k in e) {` header at i (just after `for`) rewritten into an indexed loop over e (or
   ;; Object.keys(e)) binding x first in the body: (header . index after the `{`), or ("" . -1) when not that form.
   (def- forof-head ((s str) (i i64) (n i64) (k i64) (dp i64)) -> (pair str i64)
@@ -1301,8 +1331,7 @@
               ((or (= b 93) (= b 125)) (subst-end-paren s (+ i 1) n (if (> d 0) (- d 1) 0) dp))
               (t (subst-end-paren s (+ i 1) n d dp))))))
 
-  ;; Append the rewrite of s[i, n) to sb: template literals become string concatenations and for-of/for-in loops
-  ;; become indexed loops; strings and comments are copied verbatim. dp is the rewrite nesting depth.
+  ;; Rewrite for-of/for-in into indexed loops. Copy strings, templates and comments unchanged.
   (def- rw-go ((s str) (i i64) (n i64) (st i64) (sb !strbuf) (dp i64)) -> !strbuf
     (if (>= i n)
       (strbuf-push-slice! sb s st n)
@@ -1311,9 +1340,7 @@
           ((or (= b 34) (= b 39)) (rw-go s (str-end s (+ i 1) n b) n st sb dp))
           ((and (= b 47) (= b2 47)) (rw-go s (line-end s i n) n st sb dp))
           ((and (= b 47) (= b2 42)) (rw-go s (cmt-end s (+ i 2) n) n st sb dp))
-          ((= b 96)
-           (let ((te (tpl-end s (+ i 1) n dp)))
-             (rw-go s te n te (tpl-go s (+ i 1) n (strbuf-push-str! (strbuf-push-slice! sb s st i) "(\"") dp) dp)))
+          ((= b 96) (rw-go s (tpl-end s (+ i 1) n dp) n st sb dp))
           ((id-byte? b)
            (let* ((e (word-end s i n))
                   (fh (if (and (= (- e i) 3) (equal (sub s i e) "for") (or (= i 0) (not (id-byte? (byte s (- i 1))))))
@@ -1323,14 +1350,11 @@
                (rw-go s (cdr fh) n (cdr fh) (strbuf-push-str! (strbuf-push-slice! sb s st i) (car fh)) dp))))
           (t (rw-go s (+ i 1) n st sb dp))))))
 
-
-  ;; Source rewrite of a statement at rewrite depth dp (statements over 64 KiB, without templates and loops, or
-  ;; nested past depth 16 are returned as is, so the VM rejects them instead of the rewriter recursing unboundedly).
+  ;; Bound the optional loop rewrite by source size and nesting; native templates require no rewrite.
   (def- rw-src ((s str) (dp i64)) -> str
-    (if (or (fx> dp 16) (> (len s) 65536) (and (< (string-find s "`" 0) 0) (< (string-find s "for" 0) 0)))
+    (if (or (fx> dp 16) (> (len s) 65536) (< (string-find s "for" 0) 0))
       s
       (strbuf-to-str (rw-go s 0 (len s) 0 (strbuf-new (+ (len s) 32)) dp))))
-
 
   ;; True for resource-exhaustion errors, which stop the whole script.
   (def- resource-err? ((e str)) -> bool

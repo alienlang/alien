@@ -56,9 +56,12 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
 
-;; Convert u8-vec RGBA pixels to flat byte string for linear-memory transfer.
-(def- u8vec-to-str-go ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb) (u8vec-to-str-go v (fx+ i 1) n (strbuf-push-byte! sb (at v i)))))
+;; Copy RGBA pixel bytes straight into the caller buffer (no intermediate string); same `-1 - len` protocol.
+(def- write-out-px ((v u8-vec) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (u8-vec-len v)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap v) n))))
 
 ;; Convert SecFinding list into JSON array string.
 (def- findings-to-json ((fs (list lim/SecFinding)) (first bool)) -> str
@@ -124,9 +127,7 @@
             (match (sess/session-render-rgba s1)
               ((res/Err _) -1)
               ((res/Ok cv)
-               (let* ((px (r/canvas-pixels cv))
-                      (n (u8-vec-len px)))
-                 (write-out (u8vec-to-str-go px 0 n (strbuf-new n)) out-buf out-cap)))))))))))
+               (write-out-px (r/canvas-pixels cv) out-buf out-cap))))))))))
 
 ;; Render legacy HTML5+CSS4 (safe-reader=0) or Safe Reader Mode Tier 0 (safe-reader=1) straight to PNG bytes.
 (def browser-render-html-png ((in-ptr any) (in-len i64) (safe-reader i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -173,7 +174,7 @@
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
-                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":261}")
+                            (str (ob/browserosstate-next-nav-id bs1)) ",\"lean4_theorems\":290}")
                        out-buf out-cap))))))))
 
 ;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
@@ -192,6 +193,13 @@
       (match (at (vm/vmstate-fields vst) 0)
         ((vm/VI64 v) v)
         (_ 0)))))
+
+;; `s` with the persisted counter `state-n` restored and scrolled down by `scroll-px` CSS px (clamped to
+;; [0, 4 MiB]); a failed restore or scroll keeps the previous session.
+(def- restore-session ((s sess/BrowserSession) (state-n i64) (scroll-px i64)) -> sess/BrowserSession
+  (let* ((s1 (if (fx= state-n 0) s (match (sess/session-set-input-i64 s 0 state-n) ((res/Ok x) x) ((res/Err _) s))))
+         (dy (clampi scroll-px 0 4194304)))
+    (if (fx= dy 0) s1 (match (sess/session-scroll s1 dy) ((res/Ok x) x) ((res/Err _) s1)))))
 
 ;; Draw a crisp translucent emerald border overlay around every 256x256 tile whose bit is set in `dirty-mask`.
 (def- overlay-dirty-tiles! ((buf !u8-vec) (w i64) (h i64) (mask i64) (tx i64) (ty i64)
@@ -225,10 +233,8 @@
          (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
            ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok s1)
-            (let* ((s2 (if (fx= state-n 0) s1
-                         (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1))))
-                   (s3 (if (fx= scroll-y 0) s2 (sess/session-scroll s2 (fxshl scroll-y 4)))))
-              (match (sess/session-click s3 click-x click-y)
+            (let ((s3 (restore-session s1 state-n scroll-y)))
+              (match (sess/session-click s3 (clampi click-x -65536 65536) (clampi click-y -65536 65536))
                 ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
                 ((res/Ok s4)
                  (let* ((prev-h (sess/browsersession-prev-tile-hashes s4))
@@ -258,9 +264,7 @@
          (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
            ((res/Err _) -1)
            ((res/Ok s1)
-            (let* ((s2 (if (fx= state-n 0) s1
-                         (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1))))
-                   (s3 (if (fx= scroll-y 0) s2 (sess/session-scroll s2 (fxshl scroll-y 4))))
+            (let* ((s3 (restore-session s1 state-n scroll-y))
                    (fr (sess/browsersession-frame s3)))
               (if (null fr)
                 -1
@@ -269,9 +273,8 @@
                                        (sess/browsersession-bitmaps s3) (lim/browser-default-limits)))
                        ((b2 !u8-vec) (if (fx> dirty-mask 0)
                                        (overlay-dirty-tiles! b1 640 360 dirty-mask 0 0 3 2 0)
-                                       b1))
-                       (n (u8-vec-len b2)))
-                  (write-out (u8vec-to-str-go b2 0 n (strbuf-new n)) out-buf out-cap)))))))))))
+                                       b1)))
+                  (write-out-px b2 out-buf out-cap)))))))))))
 
 ;; Render untrusted `.pdf` bytes zero-cap inside Wasm directly to PNG bytes via browser.pdf_view.
 (def browser-render-pdf-png ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -559,11 +562,6 @@
 ;; measurement matches the fully pre-warmed atlas of earlier releases exactly.
 (def- warm-sizes () -> (list i64) (list 14 16 20 24 28 32 36 40 48 56 60))
 
-;; Core physical sizes rasterized at boot per slot (2x DPR body/link 14-16 px, 13 px code); every other size is
-;; rasterized lazily on first paint at its exact physical size and then kept in the state slot.
-(def- boot-sizes ((slot i64)) -> (list i64)
-  (if (fx= slot 2) (list 26) (list 28 32)))
-
 ;; Largest accepted HTML/TTF payload from the host (4 MiB).
 (def- max-doc-bytes () -> i64 4194304)
 
@@ -594,8 +592,9 @@
                                    226 134 144 226 134 146))))
     (bytes-from-tvec u 0 (u8-vec-len u))))
 
-;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, build its layout-metrics atlas and rasterize only the
-;; core boot sizes, then persist them in the FFI state slot. Returns 0 on OK, -1 on bad arguments, -2 when the TTF is rejected.
+;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, build its layout-metrics atlas and an empty paint atlas
+;; (glyphs are rasterized lazily, per character, at the exact physical sizes a page draws), then persist them in
+;; the FFI state slot. Returns 0 on OK, -1 on bad arguments, -2 when the TTF is rejected.
 (def browser-load-font ((slot i64) (ptr any) (n i64)) -> i64 !ffi
   (cond
     ((or (fx< slot 0) (fx> slot 2) (fx< n 12) (fx> n (max-doc-bytes)) (ffi-ptr-null? ptr)) -1)
@@ -605,7 +604,7 @@
        ((res/Ok font)
         (let* ((lims (lim/browser-default-limits))
                (mets (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) font (warm-sizes) (extra-punct-str) lims))
-               (atlas (ga/glyph-atlas-warm-sizes (ga/glyph-atlas-new) font (boot-sizes slot) "" lims)))
+               (atlas (ga/glyph-atlas-new)))
           (ffi-state-set (bw-with-font (bw-state) slot font atlas mets))
           0))))))
 
@@ -738,8 +737,17 @@
     (cond
       ((or (not ok) (fx>= dr ph) (fx<= dr (fx- 0 ph))) (vec 0 ph 0 0 0))
       ((fx= dr 0) (vec ph ph 0 0 ph))
-      ((fx> dr 0) (let ((e (fx- ph dr))) (vec (fx* (fx/ e u) u) ph dr 0 e)))
-      (t (vec 0 (fx- 0 dr) 0 (fx- 0 dr) (fx+ ph dr))))))
+      ((fx> dr 0)
+       (let* ((e (fx- ph dr))
+              (r0 (fx* (fx/ e u) u)))
+         (if (and (fx>= r0 0) (fx<= r0 e) (fx= (vs/sec-strip-scroll-bounds-ok pw ph dr e dr) 1))
+           (vec r0 ph dr 0 e)
+           (vec 0 ph 0 0 0))))
+      (t
+       (let ((dy (fx- 0 dr)))
+         (if (fx= (vs/sec-strip-scroll-bounds-ok pw ph dy 0 dy) 1)
+           (vec 0 dy 0 dy (fx+ ph dr))
+           (vec 0 ph 0 0 0)))))))
 
 ;; Warm the paint atlases for every box visible in CSS rows `[s0, s1)`. Returns `st` itself (after an
 ;; allocation-free coverage scan) when nothing new has to be rasterized. Warming deliberately runs outside any
@@ -846,7 +854,7 @@
   (let ((pg (bwstate-page st)))
     (cond
       ((null pg) nil)
-      ((and (fx= (we/webpage-vw pg) (clampi vw 200 4096)) (fx= (we/webpage-vh pg) (clampi vh 1 4096))) pg)
+      ((and (fx= (we/webpage-vw pg) (vs/sec-wasm-viewport-dim-clamp vw 200 4096 16)) (fx= (we/webpage-vh pg) (vs/sec-wasm-viewport-dim-clamp vh 1 4096 16))) pg)
       (t
        (let* ((_q (quiesce-nursery))
               (pg1 (relayout-page st pg vw vh)))
@@ -862,7 +870,8 @@
       (if (null pg) -1 (paint-page-out (bw-state) pg vw vh dpr-q4 scroll-y out-buf out-cap)))))
 
 ;; Dispatch a click (CSS px) on the cached page: follows links, runs sandboxed JS handlers, and commits the
-;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h}`.
+;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h}`. When the
+;; JSON does not fit the host buffer nothing is committed, so the host retrying with a larger buffer clicks once.
 (def browser-web-click-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((st (bw-state))
          (pg (bwstate-page st)))
@@ -875,14 +884,16 @@
               (sy (clampi scroll-y 0 1073741824))
               (r (click-page st pg x y sy))
               (pg1 (at r 0))
-              (changed (at r 3)))
-         (if changed (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0)) nil)
-         (write-out (cat "{\"ok\":true,\"nav_url\":" (json/quote-str (at r 1))
-                         ",\"hit_id\":" (json/quote-str (at r 2))
-                         ",\"changed\":" (if changed "true" "false")
-                         ",\"title\":" (json/quote-str (we/webpage-title pg1))
-                         ",\"content_h\":" (str (we/webpage-content-h pg1)) "}")
-                    out-buf out-cap))))))
+              (changed (at r 3))
+              (js (cat "{\"ok\":true,\"nav_url\":" (json/quote-str (at r 1))
+                       ",\"hit_id\":" (json/quote-str (at r 2))
+                       ",\"changed\":" (if changed "true" "false")
+                       ",\"title\":" (json/quote-str (we/webpage-title pg1))
+                       ",\"content_h\":" (str (we/webpage-content-h pg1)) "}")))
+         (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
+           (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
+           nil)
+         (write-out js out-buf out-cap))))))
 
 ;; Hit-test a hover position (CSS px) on the cached page -> JSON `{href, interactive}` (read-only).
 (def browser-web-hover-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -935,14 +946,8 @@
     (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
       ((res/Err _) nil)
       ((res/Ok s1)
-       (let ((s2 (if (fx= state-n 0) s1
-                   (match (sess/session-set-input-i64 s1 0 state-n) ((res/Ok x) x) ((res/Err _) s1)))))
-         (if (fx<= scroll-phys 0)
-           s2
-           (match (sess/session-scroll s2 scroll-phys) ((res/Ok x) x) ((res/Err _) s2))))))))
+       (restore-session s1 state-n scroll-phys)))))
 
-;; Warm the sans paint atlas for every text command of an AML display list at the pixel size the compositor
-;; draws it (`ceil(font-size-q4 / 16)`), so AML frames blit cached glyphs instead of re-rasterizing per frame.
 ;; Compositor pixel size of an AML text command (`ceil(font-size-q4 / 16)`).
 (def- cmd-px ((fs i64)) -> i64 (fxshr (fx+ (clampi fs -536870912 536870911) 15) 4))
 

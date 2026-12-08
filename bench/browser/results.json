@@ -18,33 +18,33 @@
       "amlb_v1": 2878
     },
     "parse_audit_us": {
-      "amlb": 39,
-      "aml": 376,
-      "legacy_html5_css4": 1306
+      "amlb": 38,
+      "aml": 352,
+      "legacy_html5_css4": 1185
     },
     "layout_us": {
-      "aml": 37,
+      "aml": 36,
       "legacy": 25
     },
     "paint_720p_us": {
-      "aml_full": 124,
-      "legacy": 96
+      "aml_full": 107,
+      "legacy": 84
     },
     "dirty_tile_1_of_15_us": {
       "aml_indexed": 11
     },
     "cold_first_frame_us": {
-      "amlb": 207,
-      "legacy_html5_css4": 1441
+      "amlb": 211,
+      "legacy_html5_css4": 1328
     },
     "amlp1_live_patch": {
       "wire_bytes": 30,
-      "patch_plus_incr_layout_us": 11,
-      "live_patch_e2e_us": 22
+      "patch_plus_incr_layout_us": 1,
+      "live_patch_e2e_us": 12
     },
     "reactive_ns": {
-      "amlv1": 147,
-      "legacy_js_jbc": 155,
+      "amlv1": 144,
+      "legacy_js_jbc": 70,
       "legacy_js_ast": 108000
     }
   },
@@ -54,19 +54,19 @@
     "cold_h3_to_720p_first_pixel_us": 3290
   },
   "wasm32_bytes": {
-    "full_raw": 3473679,
-    "full_gzip": 1372812,
+    "full_raw": 3531781,
+    "full_gzip": 1395024,
     "slim_raw": 1114261,
     "slim_gzip": 440850,
     "core_raw": 581744,
     "core_gzip": 234464,
     "fonts_ofl_ttf_gzip": 51988,
-    "boot_3ttf_ms": 39.7,
+    "boot_3ttf_ms": 8.4,
     "soak_100nav_500scroll_drift_mb": 0.0
   },
   "engines": {
     "paint_full_720p_us": {
-      "alien": 124,
+      "alien": 107,
       "c_o3": 222,
       "rust_o3": 279,
       "bun_jsc": 1322,
@@ -94,8 +94,8 @@
       "node_v8": 509
     },
     "reactive_ns": {
-      "alien_amlv1": 147,
-      "alien_js_jbc": 155,
+      "alien_amlv1": 144,
+      "alien_js_jbc": 70,
       "node_v8": 297,
       "bun_jsc": 480,
       "alien_js_ast": 108000

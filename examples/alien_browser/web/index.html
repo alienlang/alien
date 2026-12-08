@@ -7,11 +7,11 @@
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
   <title>AlienBrowser (WebAssembly)</title>
-  <link rel="preload" href="./alien_browser.wasm" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css" />
+  <link rel="preload" href="./alien_browser.wasm?v=8.2" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=8.2" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=8.2" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=8.2" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=8.2" />
 </head>
 <body>
   <header class="chrome" role="toolbar" aria-label="Browser toolbar">
@@ -32,7 +32,7 @@
       <span id="url-lock" class="lock" aria-hidden="true">
         <svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
       </span>
-      <input id="url-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off"
+      <input id="url-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off" autocorrect="off"
              enterkeyhint="go" aria-label="Address" placeholder="Search or type a URL (example.com, aml://home)"
              list="url-suggest" />
       <datalist id="url-suggest">
@@ -67,8 +67,11 @@
 
   <main class="stage">
     <section id="viewport" class="viewport" tabindex="0" aria-label="Page viewport">
-      <canvas id="view" aria-label="Rendered page"></canvas>
-      <div id="scroll-thumb" class="scroll-thumb" aria-hidden="true"></div>
+      <div id="scroller" class="scroller">
+        <div id="scroll-spacer" class="scroll-spacer">
+          <canvas id="view" aria-label="Rendered page"></canvas>
+        </div>
+      </div>
       <div id="hover-pill" class="hover-pill" aria-live="off"></div>
       <div id="boot-msg" class="boot-msg">Loading alien_browser.wasm&hellip;</div>
     </section>
@@ -78,7 +81,7 @@
         <span>Live markup</span>
         <span id="markup-kind" class="pill">HTML</span>
       </div>
-      <textarea id="markup" spellcheck="false" autocapitalize="off"
+      <textarea id="markup" spellcheck="false" autocapitalize="off" autocorrect="off"
                 aria-label="Page source (HTML+CSS+JS or AML)"></textarea>
       <div class="drawer-foot">Edits re-render live. Start with <code>(aml</code> for AML, or <code>&lt;</code> for HTML.</div>
     </aside>
@@ -96,6 +99,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs"></script>
+  <script type="module" src="browser_demo.mjs?v=8.2"></script>
 </body>
 </html>
