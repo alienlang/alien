@@ -165,7 +165,7 @@
       "fast_1fn_amdp_ms": 27.96,
       "fast_amdp_bytes": 176,
       "wasm_apply_delta_exact": true,
-      "gh_pages_url": "https://yariv.github.io/alien/playground/"
+      "gh_pages_url": "https://alienlang.github.io/alien/playground/"
     },
     "consumer_ui_primitives_and_a11y": {
       "module": "lib/touch/primitives.aln + ext/touch/core/am_primitives.{h,c}",
