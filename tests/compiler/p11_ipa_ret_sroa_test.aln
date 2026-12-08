@@ -6,8 +6,10 @@
 ;;;   2. Differential runs of the corpus (return-value SROA over cyclic/large `pt`, nested `rect`, `pair`, `tuple`,
 ;;;      64-bit non-fixnum BigInt fields, moving-GC heap-pointer fields, escaping and mixed-shape returns; HOF
 ;;;      specialization over `fold-range`, `map-sum`, capturing closures, recursive HOF with 2 lambdas, escaping
-;;;      closure, and wrong-type/wrong-arity traps via `xa-try`): x86-64 -O1/-O2/-O2 GC64K, AArch64 -O1/-O2 under
-;;;      qemu-aarch64, and wasm32-wasi -O1/-O2 under node must match the expected output exactly.
+;;;      closure, two HOF/function name pairs whose old `"\x01"`-joined clone-cache keys were equal (the literal is
+;;;      the text `x01`, so the second call ran the first HOF's clone), and wrong-type/wrong-arity traps via
+;;;      `xa-try`): x86-64 -O1/-O2/-O2 GC64K, AArch64 -O1/-O2 under qemu-aarch64, and wasm32-wasi -O1/-O2 under node
+;;;      must match the expected output exactly.
 ;;;   3. Heap bytes: every hot loop allocates 0 B/iteration at -O2 on x86-64 and AArch64 (`ALLOC_BYTES` delta over
 ;;;      100000 extra iterations < 1 KiB), while -O1 still allocates.
 ;;;   4. `alien --emit-air-l -O2`: specialized `__ipa_hof_*` and `__ipa_ret_*` functions exist, specialized HOFs
@@ -97,7 +99,16 @@
     "(def- esc-hof-clo ((n i64) (k i64))\n"
     "  (let ((f (lambda ((a i64) (x i64)) -> i64 (fx+ a (fx* x k)))))\n"
     "    (list (fold-range f 0 n 0) (funcall f 10 5))))\n"
-    "(def- id (x) x)\n"))
+    "(def- id (x) x)\n"
+    ";; (ipa-k f=ipa-fx011x01ipa-g at 0) and (ipa-kx010x01ipa-f g=ipa-g at 1) spelled one clone key before the fix.\n"
+    "(def- ipa-k ((f (fn (i64) i64)) (x i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (ipa-k f x (fx- n 1) (fx+ acc (funcall f x)))))\n"
+    "(def- ipa-kx010x01ipa-f ((y i64) (g (fn (i64) i64)) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (ipa-kx010x01ipa-f y g (fx- n 1) (fx+ acc (funcall g y)))))\n"
+    "(def- ipa-fx011x01ipa-g ((x i64)) -> i64 (fx* x 2))\n"
+    "(def- ipa-g ((x i64)) -> i64 (fx* x 3))\n"
+    "(def- run-ipa-key ((n i64)) -> (list i64)\n"
+    "  (list (ipa-k ipa-fx011x01ipa-g 5 n 0) (ipa-kx010x01ipa-f 7 ipa-g n 0)))\n"))
 
 ;; Trap helper using `!try` (excluded from wasm32-wasi where `!try` is unsupported).
 (def- try-src () -> str
@@ -123,12 +134,13 @@
     "(print (run-hof-cap 1000 3))\n"
     "(print (run-map-sum 100 3))\n"
     "(print (run-rec-two 20 3))\n"
-    "(print (esc-hof-clo 100 3))\n"))
+    "(print (esc-hof-clo 100 3))\n"
+    "(print (run-ipa-key 3))\n"))
 
 ;; Expected non-trap output lines (shared across x86-64, AArch64, and wasm32-wasi).
 (def- expected-base-lines () -> (list str)
   (list "1006000" "1002000" "509500" "508500" "510500" "10000" "4611686018427387904" "7" "#(__struct_pt 5 8)"
-        "(1 . 2)" "#(1 2)" "499500" "1498500" "11600" "880" "(14850 25)"))
+        "(1 . 2)" "#(1 2)" "499500" "1498500" "11600" "880" "(14850 25)" "(30 63)"))
 
 ;; Expected full output lines including `!try` trap lines (x86-64 and AArch64).
 (def- expected-lines () -> (list str)
