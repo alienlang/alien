@@ -2109,7 +2109,6 @@ function xaAcrStFillForms(i, n, acc) {
 /** @caps (!jit !io !try) */
 function xaAcrStFrontRun(forms, o2P, fastP) {
   const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
-  const _bchk = xaBorpAcrReject(cmod0);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const lm = xaAirBuildFnLblMap(cmod0, topFn);
   if (al_truthy(fastP)) {
