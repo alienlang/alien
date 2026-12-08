@@ -575,7 +575,8 @@ function xaAirRtW1dAeadAesSw(): unknown {
             ],
             [sym("set!"), sym("r"), [sym("+"), sym("r"), 1n]]
           ]
-        ]
+        ],
+        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 32n]
       ]
     ]
   ];
@@ -778,14 +779,15 @@ function xaAirRtW1dAeadGcmSw(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("i"), sym("i64"), 0n]],
+        [[sym("base"), sym("i64"), [sym("ptr->i64"), sym("p")]], [sym("i"), sym("i64"), 0n]],
         [
           sym("while"),
           [sym("<"), sym("i"), sym("n")],
-          [sym("store"), sym("i64"), sym("p"), sym("i"), 0n],
+          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("base"), sym("i")]], 0n, 0n],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
         ]
-      ]
+      ],
+      [sym("fence")]
     ],
     [
       sym("routine"),
@@ -1322,7 +1324,7 @@ function xaAirRtW1dAeadChachaSw(): unknown {
                             0n
                           ]
                         ],
-                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("ks"), sym("k")]]
+                        [sym("zext"), sym("i8"), [sym("load"), sym("i8"), sym("ks"), sym("k")]]
                       ]
                     ]
                   ],
@@ -1331,7 +1333,8 @@ function xaAirRtW1dAeadChachaSw(): unknown {
                 [sym("set!"), sym("pos"), sym("ilen")]
               ]
             ]
-          ]
+          ],
+          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ks"), 64n]
         ]
       ]
     ]
@@ -1742,7 +1745,9 @@ function xaAirRtW1dAeadPoly1305(): unknown {
               [sym("store"), sym("i32"), sym("tp"), 8n, [sym("trunc"), sym("i32"), sym("f2")]],
               [sym("store"), sym("i32"), sym("tp"), 12n, [sym("trunc"), sym("i32"), sym("f3")]]
             ]
-          ]
+          ],
+          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 128n],
+          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("lb"), 16n]
         ]
       ]
     ]
@@ -1892,7 +1897,8 @@ function xaAirRtW1dAeadAesBuiltins(): unknown {
               sym("let"),
               [[sym("rk"), sym("ptr"), [sym("alloca"), 176n]]],
               [sym("call-void"), "rt_w1d_aes128_expand_sw", sym("kp"), sym("rk")],
-              [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10n, sym("bp"), sym("op")]
+              [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10n, sym("bp"), sym("op")],
+              [sym("call-void"), "rt_w1d_aead_zero_buf", sym("rk"), 176n]
             ]
           ],
           [sym("ret"), sym("out")]

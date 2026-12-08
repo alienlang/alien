@@ -3324,6 +3324,7 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("b"), ".La_epv_lp"},
 		[]any{alSym("lbl"), ".La_epv_val"},
 		[]any{alSym("ldr-b"), 2, 0, 0},
+		[]any{alSym("cbz"), 2, ".La_epv_no"},
 		[]any{alSym("ldr-b"), 3, 0, 1},
 		[]any{alSym("cbnz"), 3, ".La_epv_no"},
 		[]any{alSym("cmp-i"), 2, 48},

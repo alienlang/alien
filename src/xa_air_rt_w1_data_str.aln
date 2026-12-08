@@ -1169,6 +1169,12 @@
       (store i32 op 20 (bswap32 (load i32 scratch 20)))
       (store i32 op 24 (bswap32 (load i32 scratch 24)))
       (store i32 op 28 (bswap32 (load i32 scratch 28))))
+    (let ((base i64 (ptr->i64 scratch))
+          (wi i64 0))
+      (while (< wi 288)
+        (store-rel i64 (i64->ptr (+ base wi)) 0 0)
+        (set! wi (+ wi 8))))
+    (fence)
    ))
 
 ;; Rebuilds the oversized `rt_hmac_sha256_raw` routine form from inline quoted heads and same-shard
