@@ -613,7 +613,7 @@
       (xct-zext (cdr e) 1)
       (xct-zext (xcb-reg st d) 8))))
 
-;; Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+;; Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 ;; neg and not keep their operand's region set (a double negation is the pointer again).
 (def xcb-step-unary ((c xai-cfg-map) st ins (idx i64))
   (let ((op (nth 0 ins)))
@@ -629,10 +629,12 @@
               (lo (xct-mul a b))
               (hi (xct-data (list a b))))
          (values c (xcb-set-flags (xcb-set (xcb-set st 0 lo) 2 hi) (or (at (xcb-flags st) 0) (xct-s hi)) nil) 0 nil)))
-      ((or (fx= op 65) (fx= op 66))
+      ((or (fx= op 65) (fx= op 66) (fx= op 238))
        (let* ((avs (list (xcb-reg st 0) (xcb-reg st 2) (xcb-reg st (nth 1 ins))))
-              (r (xct-data avs))
-              (c1 (if (xct-s r) (xct-viol c (cat (xcb-where c idx) ": secret operand to variable-latency " (if (fx= op 65) "div" "idiv"))) c)))
+              (r0 (xct-data avs))
+              (r (if (fx= op 238) (xct-zext r0 32) r0))
+              (nm (cond ((fx= op 65) "div") ((fx= op 66) "idiv") (t "div-r32")))
+              (c1 (if (xct-s r) (xct-viol c (cat (xcb-where c idx) ": secret operand to variable-latency " nm)) c)))
          (values c1 (xcb-set-flags (xcb-set (xcb-set st 0 r) 2 r) (or (at (xcb-flags st) 0) (xct-s r)) nil) 0 nil)))
       ((fx= op 52) (values c (xcb-set st 2 (xct-mk (xct-s (xcb-reg st 0)) 0 0 nil t nil nil)) 0 nil))
       ((fx= op 77)
@@ -1262,7 +1264,7 @@
       ((or (fx= op 10) (fx= op 22) (fx= op 13) (fx= op 28)) (xcb-step-cmp c st ins idx))
       ((or (fx= op 29) (fx= op 30) (fx= op 76) (fx= op 140)) (xcb-step-flag-use c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163)) (xcb-step-mov c st ins idx))
-      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 69 77 78 189 137 138 207 139)) (xcb-step-unary c st ins idx))
+      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139)) (xcb-step-unary c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                        (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171))
        (xcb-step-mem c st ins idx))

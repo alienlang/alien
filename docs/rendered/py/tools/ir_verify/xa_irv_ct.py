@@ -901,7 +901,7 @@ def xcb_movzx8(st, d: int):
     else:
         return xct_zext(xcb_reg(st, d), 8)
 
-# Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+# Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 # neg and not keep their operand's region set (a double negation is the pointer again).
 def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
@@ -916,14 +916,13 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
         lo = xct_mul(a, b)
         hi = xct_data([a, b])
         return (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(hi)), None), 0, None)
-    elif (al_num_eq(op, 65) or al_num_eq(op, 66)):
+    elif (al_num_eq(op, 65) or al_num_eq(op, 66) or al_num_eq(op, 238)):
         avs = [xcb_reg(st, 0), xcb_reg(st, 2), xcb_reg(st, nth(1, ins))]
-        r = xct_data(avs)
+        r0 = xct_data(avs)
+        r = (xct_zext(r0, 32) if al_num_eq(op, 238) else r0)
+        nm = ("div" if al_num_eq(op, 65) else ("idiv" if al_num_eq(op, 66) else "div-r32"))
         c1 = (
-            xct_viol(
-                c,
-                (xcb_where(c, idx) + ": secret operand to variable-latency " + ("div" if al_num_eq(op, 65) else "idiv"))
-            )
+            xct_viol(c, (xcb_where(c, idx) + ": secret operand to variable-latency " + nm))
             if al_truthy(xct_s(r))
             else c
         )
@@ -1932,7 +1931,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_mov(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
+        [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
     )):
         return xcb_step_unary(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
