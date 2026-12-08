@@ -649,7 +649,8 @@
 ;;                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
 ;;                     the catch-chain facts, xav-fpm-drop-catch-facts; key 35 the catch stack, xav-amir-cstack-step;
 ;;                     keys 36 and 37 the local-code-label and exact-label-address GPR masks, xav-amir-llbl-step;
-;;                     keys 38 and 39 no-heap-regs metadata/state; never holds ubnds or slot-13 `cd`/R2-03 fields)
+;;                     keys 38 and 39 no-heap-regs metadata/state, key 40 a no-heap-regs function's allocated but unwritten
+;;                     stack bytes, xav-fpm-us; never holds ubnds or slot-13 `cd`/R2-03 fields)
 ;;  11: ubnds         (HAMT map of GPR 0..15 -> exclusive unsigned upper bound u > 0)
 ;;  12: um            (16-bit bitmask of GPRs present in ubnds)
 ;;  13: cd            (57-bit packed call-clobber & R2-03 word, kept out of fp-map so P3's empty-fpm fast paths survive:
