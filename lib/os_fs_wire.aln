@@ -726,7 +726,7 @@
                (not (acc/os-acc-single-type-p ty))
                (not (acc/os-acc-valid-id-p (res/ok-val r-oid)))
                (not (acc/os-acc-valid-id-p (res/ok-val r-pep)))
-               (not (acc/os-acc-valid-id-p (res/ok-val r-own))))
+               (not (acc/os-acc-valid-id-p (res/ok-val r-own))) (not (acc/os-acc-valid-id-p (res/ok-val r-rev))))
            (res/Err "ERR_CORRUPT: invalid ObjectMeta field range"))
           (t
            (let ((rl (rd-str b (fx+ off 94) end)))
@@ -908,7 +908,7 @@
                  (if (or (res/err-p r-own) (res/err-p r-sg) (res/err-p r-soq) (res/err-p r-noid) (res/err-p r-oep)
                          (res/err-p r-mb) (res/err-p r-ub) (res/err-p r-msb) (res/err-p r-sb)
                          (fx> mcls 3) (fx> oprev 1) (fx> enc 1) (fx> syne 1) (fx> sync 1) (fx> evsy 1)
-                         (fx> rme 7) (fx> rmc 3) (fx> rra 1))
+                         (fx< (res/ok-val r-own) 1) (fx< (res/ok-val r-oep) 1) (fx> rop 63) (fx> rty 4095) (fx> rsk 63) (fx> rme 7) (fx> rmc 3) (fx> rra 1))
                    (res/Err "ERR_CORRUPT: invalid SpaceState_hdr fields")
                    (res/Ok
                      (cons (make-spacestate (res/ok-val r-sid) nm (res/ok-val r-own) mcls csz
@@ -1373,8 +1373,8 @@
             (res/Err "ERR_CORRUPT: non-canonical 0:PAD header or non-zero payload"))
            ((and (not (fx= rt 4)) (fx= (fxand fl 2) 2))
             (res/Err "ERR_CORRUPT: ckpt_final_part flag forbidden on non-4:CKPT_PART record"))
-           ((and (fx= rt 4) (not (fx= (res/ok-val r-sid) 0)))
-            (res/Err "ERR_CORRUPT: 4:CKPT_PART requires space_id==0"))
+           ((and (fx= rt 4) (or (not (fx= (res/ok-val r-sid) 0)) (fx= (fxand fl 1) 1)))
+            (res/Err "ERR_CORRUPT: 4:CKPT_PART requires space_id==0 and flags.enc==0"))
            (t (res/Ok (cons (make-logrecord rt fl (res/ok-val r-seq) (res/ok-val r-sid)
                                             (sub raw (fx+ off 28) pl-end))
                             rec-end))))))))
@@ -1626,7 +1626,7 @@
                (mckpt (rd-u32-le pl 43)) (csz (rd-u32-le pl 47))
                (rn (rd-str pl 51 n)))
           (cond
-            ((or (res/err-p r-own) (res/err-p r-mb) (res/err-p r-msb) (res/err-p rn)
+            ((or (res/err-p r-own) (res/err-p r-mb) (res/err-p r-msb) (res/err-p rn) (fx< (res/ok-val r-own) 1) (fx> rop 63) (fx> rty 4095) (fx> rsk 63)
                  (fx> mcls 3) (fx> enc 1) (fx> syne 1) (fx> sync 1) (fx> rme 7) (fx> rmc 3) (fx> rra 1)
                  (not (fx= (cdr (res/ok-val rn)) n)))
              (res/Err "ERR_CORRUPT: invalid 5:SPACE_CREATE fields"))
@@ -1800,8 +1800,8 @@
   (def os-fs-global-security-bytes ((wiped-spaces (list i64)) (spaces (map i64 SpaceState))) -> i64
     (fx+ 16 (fx+ (fx* 8 (len wiped-spaces)) (sum-sec-fences (map-keys spaces) spaces 0))))
 
-  ;; Check PolicyFloor dominance for every live entry in SpaceState.
-  (def- check-live-floors ((ids (list i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (tier i64))
+  ;; Check PolicyFloor dominance & Space min_cls for every live entry in SpaceState.
+  (def- check-live-floors ((ids (list i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (min-cls i64) (tier i64))
       -> (res/Result bool str)
     (if (null ids) (res/Ok t)
       (let ((oid (car ids)))
@@ -1810,13 +1810,13 @@
           (let ((om (get ents oid)) (pf (get flrs oid)))
             (cond
               ((not (os-fs-obj-meta-t1-ok om tier)) (res/Err "ERR_CORRUPT: live ObjectMeta exceeds tier limits"))
-              ((or (fx< (objectmeta-conf-cls om) (policyfloor-min-conf-cls pf))
+              ((or (fx< (objectmeta-conf-cls om) min-cls) (fx< (objectmeta-conf-cls om) (policyfloor-min-conf-cls pf))
                    (not (fx= (fxand (objectmeta-allowed-sinks om) (policyfloor-max-allowed-sinks pf)) (objectmeta-allowed-sinks om)))
                    (fx< (objectmeta-origin-foreign om) (policyfloor-origin-foreign pf))
                    (and (fx= (policyfloor-ever-sealed pf) 1) (not (fx= (objectmeta-sealed om) 1)))
                    (not (fx= (objectmeta-policy-epoch om) (policyfloor-max-policy-epoch pf))))
-               (res/Err "ERR_CORRUPT: live ObjectMeta violates PolicyFloor dominance"))
-              (t (check-live-floors (cdr ids) ents flrs tier))))))))
+               (res/Err "ERR_CORRUPT: live ObjectMeta violates Space min_cls or PolicyFloor dominance"))
+              (t (check-live-floors (cdr ids) ents flrs min-cls tier))))))))
 
   (def- check-snap-entries-floors ((ids (list i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (tier i64)) -> (res/Result bool str)
     (cond
@@ -1867,7 +1867,7 @@
           ((fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp))
            (res/Err "ERR_QUOTA: Space snap_bytes exceeds max_snap_bytes"))
           (t
-           (let ((rf (check-live-floors (map-keys (spacestate-entries sp)) (spacestate-entries sp) (spacestate-policy-floors sp) tier))
+           (let ((rf (check-live-floors (map-keys (spacestate-entries sp)) (spacestate-entries sp) (spacestate-policy-floors sp) (spacestate-min-cls sp) tier))
                  (rs (check-snaps-loop (map-keys (spacestate-snapshots sp)) (spacestate-snapshots sp) (spacestate-policy-floors sp) tier)))
              (cond
                ((res/err-p rf) (res/Err (res/err-err rf)))
@@ -1875,22 +1875,21 @@
                (t (check-spaces-budgets (cdr sids) spaces tier (fx+ sum-max-ckpt (spacestate-max-ckpt-bytes sp)))))))))))
 
   ;; Shared check-snap-budgets invariant enforced identically on admission, replay & compaction (section 5.3).
-  (def os-fs-check-snap-budgets ((spaces (map i64 SpaceState)) (wiped-spaces (list i64)) (tier i64))
-      -> (res/Result bool str)
-    (let* ((max-sp (os-fs-profile-max-spaces tier))
-           (sec-res (os-fs-security-reserve-min max-sp))
+  (def- wiped-active-overlap-p ((ws (list i64)) (sps (map i64 SpaceState))) -> bool (cond ((null ws) nil) ((has sps (car ws)) t) (t (wiped-active-overlap-p (cdr ws) sps))))
+  (def os-fs-check-snap-budgets ((spaces (map i64 SpaceState)) (wiped-spaces (list i64)) (tier i64)) -> (res/Result bool str)
+    (let* ((max-sp (os-fs-profile-max-spaces tier)) (sec-res (os-fs-security-reserve-min max-sp))
            (gsec (os-fs-global-security-bytes wiped-spaces spaces)))
       (cond
         ((fx> (len wiped-spaces) 31) (res/Err "ERR_QUOTA: wiped_spaces exceeds 31"))
+        ((wiped-active-overlap-p wiped-spaces spaces) (res/Err "ERR_CORRUPT: wiped_spaces overlaps active Space"))
         ((fx> (len (map-keys spaces)) max-sp) (res/Err "ERR_LIMIT: active Spaces exceed max_spaces"))
         ((fx> gsec sec-res) (res/Err "ERR_QUOTA: global_security_bytes exceeds ckpt_security_reserve"))
-        (t
-         (let ((rs (check-spaces-budgets (sort-i64 (map-keys spaces)) spaces tier 0)))
-           (cond
-             ((res/err-p rs) (res/Err (res/err-err rs)))
-             ((fx> (fx+ (res/ok-val rs) sec-res) (os-fs-profile-max-ckpt tier))
-              (res/Err "ERR_QUOTA: sum(max_ckpt_bytes) + ckpt_security_reserve exceeds profile_max_ckpt_bytes"))
-             (t (res/Ok t))))))))
+        (t (let ((rs (check-spaces-budgets (sort-i64 (map-keys spaces)) spaces tier 0)))
+             (cond
+               ((res/err-p rs) (res/Err (res/err-err rs)))
+               ((fx> (fx+ (res/ok-val rs) sec-res) (os-fs-profile-max-ckpt tier))
+                (res/Err "ERR_QUOTA: sum(max_ckpt_bytes) + ckpt_security_reserve exceeds profile_max_ckpt_bytes"))
+               (t (res/Ok t))))))))
 
   (def os-fs-sort-i64 ((xs (list i64))) -> (list i64) (sort-i64 xs))
   (def os-fs-sort-str ((xs (list str))) -> (list str) (sort-str xs))
