@@ -886,8 +886,10 @@
 (def xav-amir-nhr-reg-dirty-p ((fpm xai-fp-map) (r i64)) -> bool
   (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 39 0) (if (fx= r 12) 4 8)) 0))))
 
-;; True when `r` (`12` or `13`) only received a partial 8-bit `setcc` write before full initialization (bits 8..63
-;; may still hold the caller's raw nursery heap pointer; cleared by full 64-bit write, `(141 r)` zext, or restore).
+;; True when `r` (`12` or `13`) may still hold bits of the caller's heap register on some path: set by its save and by
+;; a reload from its save slot, kept by a partial 8-bit `setcc` write (bits 8..63 stay the caller's), cleared by a full
+;; 64-bit write (`(141 r)` zext included) and unioned at joins (xav-fpm-merge ORs key 39), so a branch that skips the
+;; write still blocks the read after the join.
 (def xav-amir-nhr-reg-partial-p ((fpm xai-fp-map) (r i64)) -> bool
   (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 39 0) (if (fx= r 12) 16 32)) 0))))
 

@@ -1493,6 +1493,16 @@
                         (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
                         (list 140 "e" 13) (list 141 13) (list 1 0 13)
                         (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
+      ;; S1-P4d (positive twin for N25d/N25e): both arms fully write saved r13 before the join that reads it
+      (list "s1-pos-guarded-framed-nhr-join-both-write" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1p4d" 0 112 nil
+                  (list (list 0 "xfn_s1p4d") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                        (list 5 "e" 91) (list 140 "ne" 13) (list 141 13) (list 7 92) (list 0 91) (list 4 13 2) (list 7 92)
+                        (list 0 92) (list 1 0 13)
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
       ;; S1-P5 (positive twin for N16/N20): clean IPRA leaf preserves r8 for plain op-2 load
       (list "s1-pos-ipra-clean-preserves-r8-load" t
         (xav-pol-fns-dump
@@ -1740,6 +1750,50 @@
               (list 0 "xjtd_s1n38") (list 21))
         '(("xjtbl_s1n38" "xjta_s1n38" "xjtd_s1n38")))
       "R3 violation: ret with non-zero rsp=-8")))
+
+;; S1 no-heap-regs read guard across CFG joins: an arm that skips the write or reloads the save slot reaches the
+;; join holding the caller's heap register, so the read after the join must stay rejected (key 39 merges by OR).
+(def- xav-pol-neg-s1-nhr-join-cases () -> list
+  (list
+    ;; S1-N25d: the arm that writes saved r13 is verified first; the other arm reaches the join with the caller's r13
+    ;; (key 39 dirty bits union at joins, so only the caller-bits flag set at the save keeps the read rejected)
+    (list "s1-neg-nhr-join-skips-write-r13" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25d" 0 112 nil
+                (list (list 0 "xfn_s1n25d") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 5 "e" 91) (list 7 92) (list 0 91) (list 4 13 2) (list 7 92) (list 0 92) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N25e: one arm reloads r13 from its save slot (the caller's value again) before the join that reads it
+    (list "s1-neg-nhr-join-restored-r13" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25e" 0 112 nil
+                (list (list 0 "xfn_s1n25e") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7) (list 4 13 2)
+                      (list 5 "e" 91) (list 2 13 5 -24) (list 7 92) (list 0 91) (list 7 92) (list 0 92) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N25f: S1-N25d on r12 in an unguarded framed NHR function
+    (list "s1-neg-nhr-join-skips-write-r12" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25f" 0 80 t
+                (list (list 0 "xfn_s1n25f") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 5 "e" 91) (list 7 92) (list 0 91) (list 4 12 2) (list 7 92) (list 0 92) (list 1 0 12)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r12")
+    ;; S1-N25g: S1-N25e on r12 in an unguarded framed NHR function
+    (list "s1-neg-nhr-join-restored-r12" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25g" 0 80 t
+                (list (list 0 "xfn_s1n25g") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7) (list 4 12 2)
+                      (list 5 "e" 91) (list 2 12 5 -16) (list 7 92) (list 0 91) (list 7 92) (list 0 92) (list 1 0 12)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r12")))
 
 ;; Negative security regressions attacking IPRA clobber summaries, SIB provenance, and call-clobber soundness.
 (def- xav-pol-neg-s1-ipra-cases () -> list
@@ -2810,7 +2864,7 @@
                           (append (xav-pol-neg-arity-cases)
                             (append (xav-pol-neg-clo-cases)
                               (append (xav-pol-neg-s1-frame-cases)
-                                (append (xav-pol-neg-s1-nhr-cases)
+                                (append (append (xav-pol-neg-s1-nhr-cases) (xav-pol-neg-s1-nhr-join-cases))
                                   (append (xav-pol-neg-s1-ipra-cases)
                                     (append (xav-pol-neg-s1-r2-cases)
                                       (append (xav-pol-neg-isr-cases)
