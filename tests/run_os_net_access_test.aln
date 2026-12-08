@@ -353,11 +353,21 @@
   (let ((r (url/os-net-url-parse raw)))
     (and (res/err-p r) (s/starts-with (res/err-err r) code))))
 
+;; Repeat ASCII byte ch n times into a fresh string.
+(def- rep-byte ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
 ;; 4b. Review regressions for os_net_url: path/query grammar, dot segments, mapped IPv6, field values,
-;;     empty query preservation, and full parsing of the deferred wss/alnr schemes.
+;;     empty query preservation, canonical 8192 B bound/idempotence, and full parsing of wss/alnr.
 (def- test-url-regressions () -> bool !io
   (let* ((ht (byte-str 9))
          (m1 (url/os-net-parse-ipv6-canonical "::ffff:192.0.2.1"))
+         (u-8192-q (cat "https://a.example?" (rep-byte 97 8174 (strbuf-new 8174))))
+         (u-8191-q (cat "https://a.example?" (rep-byte 97 8173 (strbuf-new 8173))))
+         (u-8192-dp (cat "https://a.example:443?" (rep-byte 97 8170 (strbuf-new 8170))))
+         (u-wss-8192-q (cat "wss://a.example?" (rep-byte 97 8176 (strbuf-new 8176))))
+         (p-8191 (url/os-net-url-parse u-8191-q))
+         (p-8192-dp (url/os-net-url-parse u-8192-dp))
          (ok t)
          (ok (chk (url-canon-p "https://[::ffff:192.0.2.1]/" "https://[::ffff:192.0.2.1]/") "mapped v6 mixed form ok" ok))
          (ok (chk (url-err-p "https://[::ffff:c000:201]/" "ERR_ARG") "mapped v6 hex form rejected" ok))
@@ -383,6 +393,18 @@
          (ok (chk (url-canon-p "https://a.example/?" "https://a.example/?") "URL explicit empty query kept" ok))
          (ok (chk (url-canon-p "https://a.example?x=1" "https://a.example/?x=1") "URL query without path" ok))
          (ok (chk (url-canon-p "https://a.example" "https://a.example/") "URL no path -> /" ok))
+         (ok (chk (and (fx= (len u-8192-q) 8192) (url-err-p u-8192-q "ERR_ARG"))
+                  "URL 8192 B without '/' rejected (canonical 8193 B > 8192 B)" ok))
+         (ok (chk (and (fx= (len u-wss-8192-q) 8192) (url-err-p u-wss-8192-q "ERR_ARG"))
+                  "wss 8192 B without '/' rejected with ERR_ARG before ERR_NOSYS" ok))
+         (ok (chk (and (res/ok-p p-8191) (fx= (len (url/parsedurl-canonical (res/ok-val p-8191))) 8192)
+                       (url-canon-p (url/parsedurl-canonical (res/ok-val p-8191))
+                                    (url/parsedurl-canonical (res/ok-val p-8191))))
+                  "URL 8191 B without '/' -> 8192 B canonical & idempotent" ok))
+         (ok (chk (and (res/ok-p p-8192-dp) (fx= (len (url/parsedurl-canonical (res/ok-val p-8192-dp))) 8189)
+                       (url-canon-p (url/parsedurl-canonical (res/ok-val p-8192-dp))
+                                    (url/parsedurl-canonical (res/ok-val p-8192-dp))))
+                  "URL 8192 B with default :443 -> 8189 B canonical & idempotent" ok))
          (ok (chk (not (url/os-net-valid-origin-path-p "/%zz" 1024)) "origin path bad escape rejected" ok))
          (ok (chk (not (url/os-net-valid-origin-path-p "/a/../b" 1024)) "origin path dot-dot rejected" ok))
          (ok (chk (not (url/os-net-valid-origin-path-p "//evil.example/x" 1024)) "origin path leading // rejected" ok))
