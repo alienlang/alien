@@ -208,6 +208,21 @@
       (chk "zero-redirects"
         (match (cc/client-redirect-next p0 h0 302 (list (cons "Location" "/x")))
           ((cc/RedirectRefuse (cc/ClientErrRedirect w)) (equal w "max-redirects")) (_ nil))))
+    ;; RFC 9110 §10.2.2: a Location fragment is client-side only, so it is dropped (never sent), not refused.
+    (let ((h-fr (must-hop p (cc/make-clientreq "GET" "https://src.example/a/b?q=1" nil "" nil "s1" nil))))
+      (chk "loc-fragment-same-origin"
+        (match (cc/client-redirect-next p h-fr 302 (list (cons "Location" "/next#frag")))
+          ((cc/RedirectFollow h1) (and (equal (whc/webhookurl-target (cc/clienthopreq-url h1)) "/next")
+                                       (not (cc/clienthopreq-cross-origin h1))))
+          (_ nil)))
+      (chk "loc-fragment-only"
+        (match (cc/client-redirect-next p h-fr 302 (list (cons "Location" "#top")))
+          ((cc/RedirectFollow h1) (equal (whc/webhookurl-target (cc/clienthopreq-url h1)) "/a/b?q=1")) (_ nil)))
+      (chk "loc-fragment-cross-origin"
+        (match (cc/client-redirect-next p h-fr 302 (list (cons "Location" "https://other.example/x?y#s")))
+          ((cc/RedirectFollow h1) (and (equal (whc/webhookurl-target (cc/clienthopreq-url h1)) "/x?y")
+                                       (cc/clienthopreq-cross-origin h1)))
+          (_ nil))))
     t))
 
 ;; ---------------------------------------------------------------------------
