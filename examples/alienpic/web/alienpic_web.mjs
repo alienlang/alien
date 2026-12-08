@@ -4,18 +4,20 @@ const M = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
 const E = (d, t, c, x) => { const e = d.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 export function createOfflineStore(st, k = "alienpic:offline:v1") {
  let s = { v: 1, c: 0, r: 0, q: [] };
- try { const p = JSON.parse(st?.getItem?.(k) || ""); if (p?.v === 1 && Array.isArray(p.q) && p.c >= 0) s = { v: 1, c: p.c | 0, r: p.r ? 1 : 0, q: p.q.filter((x) => x?.id) }; } catch {}
+ const ok = (n) => Number.isSafeInteger(n) && n >= 0;
+ try { const p = JSON.parse(st?.getItem?.(k) || ""); if (p?.v === 1 && Array.isArray(p.q)) s = { v: 1, c: ok(p.c) ? p.c : 0, r: ok(p.c) && !p.r ? 0 : 1, q: p.q.filter((x) => x?.id) }; } catch {}
  const sv = () => { try { st?.setItem?.(k, JSON.stringify(s)); } catch {} };
  return {
   state: () => ({ cursor: s.c, resync: !!s.r, outbox: s.q.slice() }),
   enqueue: (id, ev) => (!id || s.q.some((x) => x.id === id) ? false : (s.q.push({ id, ev }), sv(), true)),
-  ack(id, sq) { s.q = s.q.filter((x) => x.id !== id); sq === s.c + 1 && !s.r ? (s.c = sq) : sq > s.c + 1 && (s.r = 1); sv(); return !s.r; },
-  replay(fn) { for (const x of s.q.slice()) fn(x) && this.ack(x.id, s.c + 1); return s.q.length; },
+  ack(id, sq) { if (s.r || !ok(sq)) return false; if (sq > s.c + 1) { s.r = 1; sv(); return false; } s.q = s.q.filter((x) => x.id !== id); if (sq === s.c + 1) s.c = sq; sv(); return true; },
+  resynced(c) { if (!ok(c) || c < s.c) return false; s.c = c; s.r = 0; sv(); return true; },
+  replay(fn) { for (const x of s.q.slice()) if (!s.r && fn(x)) this.ack(x.id, s.c + 1); return s.q.length; },
  };
 }
 export function createWorldCardFactory(d = document) {
  return { create(_k, c) {
-  const [r, tp, tt, pl, hT, hS] = "wc wc-top  wc-pills wc-title wc-sub".split(" ").map((x) => E(d, "div", x ? "ap-" + x : ""));
+  const [r, tp, tt, pl, hT, hS] = "wc wc-top  wc-pills wc-title wc-sub".split(" ").map((x) => E(d, "div", x && "ap-" + x));
   const sb = E(d, "button", "ap-wc-btn", "Save");
   sb.type = "button"; tt.append(hT, hS); tp.append(tt, sb);
   const vs = "Gravity Atmo Likes".split(" ").map((l) => { const p = E(d, "div", "ap-wc-pill"), v = E(d, "span", "ap-wc-v"); p.append(E(d, "span", "ap-wc-k", l), v); pl.append(p); return v; });
@@ -37,34 +39,35 @@ export function createWorldCardFactory(d = document) {
  } };
 }
 const SAFE = /^[\w-]{1,64}$/;
-export function createAlienPicHost({ wasm, mount, win = window, doc = document, navigator: nav = win.navigator, history = win.history, assetBase = "./assets/", measurer, raf, timers, now } = {}) {
+export function createAlienPicHost(o = {}) {
+ const { mount, win = window, doc = document, navigator: nav = win.navigator, history = win.history, assetBase = "./assets/", timers } = o;
  if (mount) mount.amHook = (n, r) => {
   if (n.s[104] === "chrome:root" && n.p[1]) mount.dataset.amSurface = (n.p[1] >>> 24) < 80 ? "dark" : "light";
   if (n.kind !== 7 || !n.s[102]?.startsWith("icon:")) return r.el;
   let el = r.el;
-  if (el.tagName === "IMG") { const sp = E(doc, "span"); sp.style.position = "absolute"; sp.dataset.amId = n.id; el.parentNode?.insertBefore ? el.parentNode.insertBefore(sp, el) : el.parentNode?.appendChild(sp); el.remove?.(); el = r.el = r.box = sp; }
+  if (el.tagName === "IMG") { const sp = E(doc, "span"); sp.style.position = "absolute"; sp.dataset.amId = n.id; el.parentNode?.insertBefore?.(sp, el) ?? el.parentNode?.append?.(sp); el.remove?.(); el = r.el = r.box = sp; }
   el.dataset.amIcon = n.s[102].slice(5); return el;
  };
  const reg = installStandardServices(new AlienWebNativeRegistry(), { navigator: nav, document: doc });
  reg.registerView("alienpic.world_card", createWorldCardFactory(doc));
  const pt = new Set(), clr = timers?.clearTimeout || clearTimeout;
  const host = new AlienWebHost({
-  wasm, mount, win, doc, navigator: nav, history, measurer, raf, timers, now, profile: 2, policy: 37, tier: 2, registry: reg,
+  ...o, win, doc, navigator: nav, history, profile: 2, policy: 37, tier: 2, registry: reg,
   assetUrl: (id) => (SAFE.test(id) ? assetBase + id + ".jpg" : ""),
   effects: {
-   1(p, c) { const t = (timers?.setTimeout || setTimeout)(() => { pt.delete(t); host.state === "READY" && host.enqueue({ kind: 8, arg1: c.id, arg3: c.codeEpoch }); }, Math.max(0, Math.min(60000, +p | 0))); pt.add(t); },
+   1(p, c) { const t = (timers?.setTimeout || setTimeout)(() => { pt.delete(t); host.state === "READY" && host.enqueue({ kind: 8, arg1: c.id, arg3: c.codeEpoch }); }, Math.max(0, Math.min(6e4, +p | 0))); pt.add(t); },
    3() { try { nav?.vibrate?.(12); } catch {} },
   },
  });
- const od = host.destroy.bind(host); host.destroy = () => { pt.forEach((t) => clr(t)); pt.clear(); od(); };
+ const od = host.destroy.bind(host); host.destroy = () => { pt.forEach(clr); pt.clear(); od(); };
  return host;
 }
-const FB = (u) => fetch(u).then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); });
+const FB = (u) => fetch(u).then((r) => { if (!r.ok) throw r.status; return r.arrayBuffer(); });
 export function installDeviceShell({ doc: d = document, win: w = window, mount: m, onSwitch } = {}) {
  if (!m || !d.body || d.getElementById("ap-stage")) return null;
  const [st, bar, dev, sb, scr, hm] = "s bar dev sb scr hm".split(" ").map((c) => E(d, "div", "ap-" + c));
- st.id = "ap-stage"; sb.append(E(d, "span", "", "9:41"), E(d, "span", "ap-cut"), E(d, "span", "", "5G")); hm.appendChild(E(d, "span", "ap-ind"));
- (m.parentNode || d.body).appendChild(st); scr.appendChild(m); dev.append(sb, scr, hm); st.append(bar, dev);
+ st.id = "ap-stage"; sb.append(E(d, "span", "", "9:41"), E(d, "span", "ap-cut"), E(d, "span", "", "5G")); hm.append(E(d, "span", "ap-ind"));
+ (m.parentNode || d.body).append(st); scr.append(m); dev.append(sb, scr, hm); st.append(bar, dev);
  const bs = [], setMode = (x) => {
   const k = x === "android" || x === "full" ? x : "ios";
   st.className = "ap-s ap-" + k.slice(0, 2); st.dataset.amPlatform = k; m.dataset.amPlatform = k === "full" ? "ios" : k;
@@ -72,9 +75,9 @@ export function installDeviceShell({ doc: d = document, win: w = window, mount: 
   onSwitch?.(k);
  };
  for (const [k, l] of [["ios", "iOS 26"], ["android", "Android 15"], ["full", "Full"]]) {
-  const b = E(d, "button", "ap-sw", l); b.type = "button"; b.dataset.os = k; b.addEventListener("click", () => setMode(k)); bar.appendChild(b); bs.push(b);
+  const b = E(d, "button", "ap-sw", l); b.type = "button"; b.dataset.os = k; b.addEventListener("click", () => setMode(k)); bar.append(b); bs.push(b);
  }
- setMode(/[?&]os=(ios|android|full)(?:&|$)/.exec(w.location?.search || "")?.[1] || ((w.innerWidth || 900) < 520 ? "full" : "ios"));
+ setMode(new URLSearchParams(w.location?.search).get("os") || ((w.innerWidth || 900) < 520 ? "full" : "ios"));
  return { stage: st, dev, setMode };
 }
 export async function instantiateAlienPicAot(cb, ab) {
@@ -87,23 +90,23 @@ export async function instantiateAlienPicAot(cb, ab) {
 export async function bootAlienPic() {
  const d = document, w = window, cw = M("alienpic-core-wasm"), aw = M("alienpic-app-wasm");
  if (!cw || !aw) return null;
- const [b0, b1] = await Promise.all([FB(cw), FB(aw)]), wasm = await instantiateAlienPicAot(b0, b1);
+ const [b0, b1] = await Promise.all([cw, aw].map(FB)), wasm = await instantiateAlienPicAot(b0, b1);
  const m = d.getElementById("app"), ac = new AbortController(), o = { signal: ac.signal }, on = (t, f, x = w) => x?.addEventListener(t, f, o);
  let h = null; const vp = () => h?.viewport(), off = createOfflineStore(w.localStorage);
  installDeviceShell({ doc: d, win: w, mount: m, onSwitch: vp });
  h = createAlienPicHost({ wasm, mount: m, assetBase: M("alienpic-assets") }); h.offline = off;
  for (const t of [w, w.visualViewport]) on("resize", vp, t); on("scroll", vp, w.visualViewport);
- on("popstate", (e) => h.modal?.pop(e)); on("pageshow", (e) => e.persisted && h.modal?.resume()); on("online", () => off.replay(() => true));
- const ro = w.ResizeObserver && m ? new w.ResizeObserver(vp) : null; ro?.observe(m);
+ on("popstate", (e) => h.modal?.pop(e)); on("pageshow", (e) => e.persisted && h.modal?.resume()); on("online", () => off.replay(() => 1));
+ const ro = w.ResizeObserver && m && new w.ResizeObserver(vp); ro?.observe(m);
  const od = h.destroy.bind(h); h.destroy = () => { ro?.disconnect(); ac.abort(); od(); };
- h.start(new Uint8Array(0));
- if (d.getElementById("aw-dev-cfg")) /[?&]dev=1(&|$)/.test(location.search) && (await import("./am_web_dev_client.mjs")).connectDevClient({ host: h, win: w });
+ h.start(new Uint8Array());
+ if (d.getElementById("aw-dev-cfg")) new URLSearchParams(location.search).get("dev") === "1" && (await import("./am_web_dev_client.mjs")).connectDevClient({ host: h, win: w });
  else if (navigator.serviceWorker) {
-  const sw = navigator.serviceWorker, reg = await sw.register("./sw.js", { scope: "./" });
+  const sw = navigator.serviceWorker, reg = await sw.register("./sw.js");
   sw.ready.then((r) => r.active?.postMessage({ type: "ALIEN_PIN_GEN", gen: M("alien-gen") }));
-  const bn = () => { if (!reg.waiting || d.getElementById("aw-update")) return; const b = E(d, "button", "ap-update", "Update"); b.id = "aw-update"; b.onclick = () => { sw.oncontrollerchange = () => location.reload(); reg.waiting.postMessage({ type: "ALIEN_ACTIVATE_UPDATE" }); }; d.body.appendChild(b); };
+  const bn = () => { if (!reg.waiting || d.getElementById("aw-update")) return; const b = E(d, "button", "ap-update", "Update"); b.id = "aw-update"; b.onclick = () => { sw.oncontrollerchange = () => location.reload(); reg.waiting.postMessage({ type: "ALIEN_ACTIVATE_UPDATE" }); }; d.body.append(b); };
   bn(); reg.onupdatefound = () => reg.installing?.addEventListener("statechange", bn);
  }
  return h;
 }
-typeof document !== "undefined" && M("alienpic-core-wasm") && bootAlienPic().catch(console.error);
+globalThis.document && M("alienpic-core-wasm") && bootAlienPic().catch(console.error);

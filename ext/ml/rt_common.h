@@ -1365,6 +1365,22 @@ static inline bool rt_dlpack_pool_sync(RtState *st) {
     return true;
 }
 
+/* Orders stream after any pending DLPack pool event: uses zero-host-stall cuStreamWaitEvent on the
+ * same-stream path (guarding against ABA CUstream handle pointer reuse after cuStreamDestroy), or
+ * syncs the host when switching streams or when cuStreamWaitEvent is unavailable/fails. */
+static inline bool rt_dlpack_pool_wait_stream(RtState *st, CUstream stream) {
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing || !st->dlpack_pool_ev_pending) return true;
+    if (st->dlpack_pool_stream != stream) {
+        return rt_dlpack_pool_sync(st);
+    }
+    if (st->dlpack_pool_ev && st->cu.cuStreamWaitEvent) {
+        if (st->cu.cuStreamWaitEvent(stream, st->dlpack_pool_ev, 0u) == CUDA_SUCCESS) {
+            return true;
+        }
+    }
+    return rt_dlpack_pool_sync(st);
+}
+
 static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {
     if (r != RT_CUDA_ERROR_OUT_OF_MEMORY || st->cu.is_capturing || st->cu_pool_len == 0) return r;
     /* CR11-W5: a pooled block may still be read by queued work on any stream: join first. */
