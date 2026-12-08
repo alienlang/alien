@@ -1454,6 +1454,7 @@ func xaAirRtW1dAeadGcmSw() any {
 					[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("h"), 16},
 					[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("ej0"), 16},
 					[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("ks"), 16},
+					[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("x"), 16},
 					[]any{alSym("ret"), alSym("ok")},
 				},
 			},
