@@ -27,7 +27,7 @@
           split-row-ln-dw-db-stage2-ast split-row-ln-dw-db-stage2-grid split-row-ln-dw-db-stage2-block
           vec8-add-mul-silu-ast vec8-add-mul-silu-grid vec8-add-mul-silu-block
           vec8-bias-act-res-ast vec8-bias-act-res-grid vec8-bias-act-res-block
-          vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-chk-mul8 pk-widen4 pk-pack4 pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
+          vec8-kernel-verified pk-ptx-module pk-head pk-guard pk-guard-align16 pk-chk-mul8 pk-widen4 pk-pack4 pk-ew-name pk-ew-unroll pk-ew-ok-p pk-ew-ptx-module
           pk-ew-grid pk-ew-block pk-sr-ok-p pk-sr-vc pk-sr-block pk-sr-splits pk-sr-rows-per-split pk-sr-s1-grid pk-sr-s2-grid
           pk-sr-s2-block pk-sr-s1-module pk-sr-s2-module
           pk-sr-unroll pk-sr-s1-name pk-sr-s2-name pk-s2-lanes)
@@ -824,6 +824,21 @@
       (cat-lines (map-list (lambda ((e any)) -> (list str) (append e (list (pi "or.pred %p30, %p30, %p31")))) extra))
       (list (pi "@%p30 trap"))))
 
+  ;; Fail-closed launch guard with 2-byte element alignment trap and 16-byte vector-alignment flag into %p29
+  ;; (true when any listed 16-bit slice pointer is not 16-byte aligned, routing to the in-kernel scalar fallback).
+  (def pk-guard-align16 ((needs (list any)) (ptrs (list str)) (extra (list (list str)))) -> (list str)
+    (append
+      (pk-guard needs nil
+                (append (map-list (lambda ((p any)) -> (list str)
+                                    (list (pi (cat "and.b64 %rd79, " p ", 1")) (pi "setp.ne.u64 %p31, %rd79, 0")))
+                                  ptrs)
+                        extra))
+      (list (pi "setp.ne.u32 %p29, 0, 0"))
+      (cat-lines (map-list (lambda ((p any)) -> (list str)
+                             (list (pi (cat "and.b64 %rd79, " p ", 15")) (pi "setp.ne.u64 %p31, %rd79, 0")
+                                   (pi "or.pred %p29, %p29, %p31")))
+                           ptrs))))
+
   ;; Maps f over xs (one result per element, in order).
   (def- map-list ((f (fn (any) (list str))) (xs (list any))) -> (list (list str))
     (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
@@ -927,37 +942,45 @@
                   (pi (cat "@" (rg "p" (fx+ 1 u)) " st.global.cs.v4.b32 [" (rg "rd" (fx+ 30 u)) "], " (rg4 "w" (fx+ 64 (fx* 4 u)))))))))
 
   ;; Launch guard of an elementwise kernel: every slice holds n (ams) or rows * cols (bar; bias cols) elements,
-  ;; 16-byte aligned pointers, bar cols > 0 with cols % 8 == 0 and rows * cols < 2^31 (32-bit vector indices).
+  ;; 2-byte element alignment (16-byte vector alignment sets %p29 for the scalar fallback), bar cols > 0 with
+  ;; cols % 8 == 0 and rows * cols < 2^31, and 0 < gridDim.x * blockDim.x < 2^29 (with >= 8 for ams tail) so
+  ;; 32-bit cursors never wrap.
   (def- pk-ew-guard ((ams bool)) -> (list str)
-    (if ams
-      (append (list (pi "cvt.u64.u32 %rd65, %r100"))
-              (pk-guard (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd65") (cons "%rd73" "%rd65"))
-                        (list "%rd1" "%rd2" "%rd3" "%rd4") nil))
-      (append (list (pi "mul.wide.u32 %rd65, %r100, %r101") (pi "cvt.u64.u32 %rd66, %r101"))
-              (pk-guard (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd66") (cons "%rd73" "%rd65"))
-                        (list "%rd1" "%rd2" "%rd3" "%rd4")
-                        (list (pk-chk-mul8 "%r101")
-                              (list (pi "setp.eq.u32 %p31, %r101, 0"))
-                              (list (pi "setp.gt.u64 %p31, %rd65, 2147483647")))))))
+    (let ((grid-chk (list (list (pi "setp.eq.u64 %p31, %rd67, 0"))
+                          (list (pi "setp.gt.u64 %p31, %rd67, 536870911")))))
+      (if ams
+        (append (list (pi "cvt.u64.u32 %rd65, %r100") (pi "mul.wide.u32 %rd67, %r3, %r2"))
+                (pk-guard-align16 (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd65") (cons "%rd73" "%rd65"))
+                                  (list "%rd1" "%rd2" "%rd3" "%rd4")
+                                  (append (list (list (pi "setp.gt.u64 %p31, %rd65, 2147483647"))
+                                                (list (pi "setp.lt.u64 %p31, %rd67, 8")))
+                                          grid-chk)))
+        (append (list (pi "mul.wide.u32 %rd65, %r100, %r101") (pi "cvt.u64.u32 %rd66, %r101") (pi "mul.wide.u32 %rd67, %r3, %r2"))
+                (pk-guard-align16 (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd66") (cons "%rd73" "%rd65"))
+                                  (list "%rd1" "%rd2" "%rd3" "%rd4")
+                                  (append (list (pk-chk-mul8 "%r101")
+                                                (list (pi "setp.eq.u32 %p31, %r101, 0"))
+                                                (list (pi "setp.gt.u64 %p31, %rd65, 2147483647")))
+                                          grid-chk))))))
 
   ;; Launch guard of a split-row Stage 1 kernel: slice sizes (x / dy rows * cols, mu / rstd rows, partials
-  ;; gridDim.y * cols), aligned 16-bit inputs, 0 < cols < 2^31 with cols % 8 == 0, 0 < vc <= blockDim, and a grid
-  ;; covering every column vector (64-bit gridDim.x * vc) and row, with gridDim.y * cols < 2^32 (32-bit partial
-  ;; indices) and gridDim.y * rps < 2^31 (32-bit row cursors never wrap).
+  ;; gridDim.y * cols), 2-byte aligned 16-bit inputs (16-byte alignment sets %p29 for the scalar fallback),
+  ;; 0 < cols < 2^31 with cols % 8 == 0, 0 < vc <= blockDim, and a grid covering every column vector (64-bit
+  ;; gridDim.x * vc) and row, with gridDim.y * cols < 2^32 (32-bit partial indices) and gridDim.y * rps < 2^31.
   (def- pk-sr-s1-guard ((op sym)) -> (list str)
     (append
       (list (pi "mul.wide.u32 %rd65, %r100, %r101") (pi "mov.u32 %r198, %nctaid.y") (pi "mul.wide.u32 %rd66, %r198, %r101")
             (pi "cvt.u64.u32 %rd67, %r100") (pi "mul.wide.u32 %rd68, %r198, %r102") (pi "mov.u32 %r197, %ntid.x")
             (pi "mov.u32 %r196, %nctaid.x") (pi "mul.wide.u32 %rd76, %r196, %r103") (pi "shr.u32 %r194, %r101, 3")
             (pi "cvt.u64.u32 %rd77, %r194"))
-      (pk-guard (if (eq op 'colsum) (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66"))
-                  (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd67") (cons "%rd73" "%rd67")
-                        (cons "%rd74" "%rd66") (cons "%rd75" "%rd66")))
-                (if (eq op 'colsum) (list "%rd1") (list "%rd1" "%rd2"))
-                (list (pk-chk-mul8 "%r101") (list (pi "setp.eq.u32 %p31, %r103, 0")) (list (pi "setp.gt.u32 %p31, %r103, %r197"))
-                      (list (pi "setp.lt.u64 %p31, %rd68, %rd67")) (list (pi "setp.lt.u64 %p31, %rd76, %rd77"))
-                      (list (pi "setp.gt.u64 %p31, %rd66, 4294967295")) (list (pi "setp.eq.u32 %p31, %r101, 0"))
-                      (list (pi "setp.gt.u32 %p31, %r101, 2147483647")) (list (pi "setp.gt.u64 %p31, %rd68, 2147483647"))))))
+      (pk-guard-align16 (if (eq op 'colsum) (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66"))
+                          (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd65") (cons "%rd72" "%rd67") (cons "%rd73" "%rd67")
+                                (cons "%rd74" "%rd66") (cons "%rd75" "%rd66")))
+                        (if (eq op 'colsum) (list "%rd1") (list "%rd1" "%rd2"))
+                        (list (pk-chk-mul8 "%r101") (list (pi "setp.eq.u32 %p31, %r103, 0")) (list (pi "setp.gt.u32 %p31, %r103, %r197"))
+                              (list (pi "setp.lt.u64 %p31, %rd68, %rd67")) (list (pi "setp.lt.u64 %p31, %rd76, %rd77"))
+                              (list (pi "setp.gt.u64 %p31, %rd66, 4294967295")) (list (pi "setp.eq.u32 %p31, %r101, 0"))
+                              (list (pi "setp.gt.u32 %p31, %r101, 2147483647")) (list (pi "setp.gt.u64 %p31, %rd68, 2147483647"))))))
 
   ;; Launch guard of a split-row Stage 2 kernel: partials hold splits * cols (< 2^32) and outputs cols elements,
   ;; cols > 0, blockDim.x == 32 L (every split lane present) and a grid of 32-column CTAs covering every column.
@@ -970,19 +993,41 @@
                                 (list (pi (cat "setp.ne.u32 %p31, %r197, " (str (fx* 32 (pk-s2-lanes))))))
                                 (list (pi "setp.lt.u64 %p31, %rd67, %rd66"))))))
 
+  ;; Widens one 16-bit register h (bf16 / f16) into f32 register f (%h7 holds 0 for bf16).
+  (def- pk-widen1 ((dt sym) (h str) (f str)) -> str
+    (if (eq dt 'bf16) (pi (cat "mov.b32 " f ", {%h7, " h "}")) (pi (cat "cvt.f32.f16 " f ", " h))))
+
+  ;; Element-aligned (2-byte) scalar fallback for ams and bar when any 16-bit slice base is not 16-byte aligned.
+  (def- pk-ew-scalar ((op sym) (act sym) (dt sym)) -> (list str)
+    (let ((ams (eq op 'ams)))
+      (append
+        (list "L_scalar:" (pi "mov.b16 %h7, 0")
+              (if ams (pi "mov.u32 %r20, %r100") (pi "mul.lo.u32 %r20, %r100, %r101"))
+              "L_sc_top:" (pi "setp.ge.u32 %p0, %r4, %r20") (pi "@%p0 bra L_done")
+              (pi "mul.wide.u32 %rd50, %r4, 2") (pi "add.u64 %rd51, %rd1, %rd50") (pi "add.u64 %rd52, %rd2, %rd50")
+              (pi "add.u64 %rd54, %rd4, %rd50"))
+        (if ams
+          (list (pi "add.u64 %rd53, %rd3, %rd50")
+                (pi "ld.global.nc.b16 %h0, [%rd51]") (pi "ld.global.nc.b16 %h1, [%rd52]") (pi "ld.global.nc.b16 %h2, [%rd53]")
+                (pk-widen1 dt "%h0" "%x0") (pk-widen1 dt "%h1" "%x32") (pk-widen1 dt "%h2" "%x64"))
+          (list (pi "rem.u32 %r21, %r4, %r101") (pi "mul.wide.u32 %rd53, %r21, 2") (pi "add.u64 %rd53, %rd3, %rd53")
+                (pi "ld.global.nc.b16 %h0, [%rd51]") (pi "ld.global.nc.b16 %h1, [%rd52]") (pi "ld.global.nc.b16 %h2, [%rd53]")
+                (pk-widen1 dt "%h0" "%x0") (pk-widen1 dt "%h1" "%x32") (pk-widen1 dt "%h2" "%x96")))
+        (pk-ew-elem op act 0)
+        (list (pi (cat "cvt.rn." (str dt) ".f32 %h3, %x128")) (pi "st.global.b16 [%rd54], %h3")
+              (pi "add.u32 %r4, %r4, %r5") (pi "bra L_sc_top")))))
+
   ;; Scalar tail of ams (n % 8 elements after the vectors): thread gid < n - 8 nv handles element 8 nv + gid.
   (def- pk-ams-tail ((dt sym)) -> (list str)
-    (let ((wid (lambda ((h str) (f str)) -> str
-                 (if (eq dt 'bf16) (pi (cat "mov.b32 " f ", {%h7, " h "}")) (pi (cat "cvt.f32.f16 " f ", " h))))))
-      (append
-        (list "L_tail:" (pi "shl.b32 %r20, %r6, 3") (pi "sub.u32 %r21, %r100, %r20") (pi "setp.ge.u32 %p0, %r23, %r21")
-              (pi "@%p0 bra L_done") (pi "add.u32 %r22, %r20, %r23") (pi "mul.wide.u32 %rd50, %r22, 2")
-              (pi "add.u64 %rd51, %rd1, %rd50") (pi "add.u64 %rd52, %rd2, %rd50") (pi "add.u64 %rd53, %rd3, %rd50")
-              (pi "add.u64 %rd54, %rd4, %rd50") (pi "mov.b16 %h7, 0")
-              (pi "ld.global.nc.b16 %h0, [%rd51]") (pi "ld.global.nc.b16 %h1, [%rd52]") (pi "ld.global.nc.b16 %h2, [%rd53]")
-              (funcall wid "%h0" "%x0") (funcall wid "%h1" "%x32") (funcall wid "%h2" "%x64"))
-        (pk-ew-elem 'ams 'none 0)
-        (list (pi (cat "cvt.rn." (str dt) ".f32 %h3, %x128")) (pi "st.global.b16 [%rd54], %h3") "L_done:" (pi "ret") "}"))))
+    (append
+      (list "L_tail:" (pi "shl.b32 %r20, %r6, 3") (pi "sub.u32 %r21, %r100, %r20") (pi "setp.ge.u32 %p0, %r23, %r21")
+            (pi "@%p0 bra L_done") (pi "add.u32 %r22, %r20, %r23") (pi "mul.wide.u32 %rd50, %r22, 2")
+            (pi "add.u64 %rd51, %rd1, %rd50") (pi "add.u64 %rd52, %rd2, %rd50") (pi "add.u64 %rd53, %rd3, %rd50")
+            (pi "add.u64 %rd54, %rd4, %rd50") (pi "mov.b16 %h7, 0")
+            (pi "ld.global.nc.b16 %h0, [%rd51]") (pi "ld.global.nc.b16 %h1, [%rd52]") (pi "ld.global.nc.b16 %h2, [%rd53]")
+            (pk-widen1 dt "%h0" "%x0") (pk-widen1 dt "%h1" "%x32") (pk-widen1 dt "%h2" "%x64"))
+      (pk-ew-elem 'ams 'none 0)
+      (list (pi (cat "cvt.rn." (str dt) ".f32 %h3, %x128")) (pi "st.global.b16 [%rd54], %h3") (pi "bra L_done"))))
 
   ;; ams (silu(a + b) * c over n elements) or bar (act(x + bias) + res over [rows, cols], cols % 8 == 0) PTX entry.
   ;; Grid-stride over 16-byte vectors, U vectors in flight per input per trip. bar's stride is a multiple of the
@@ -1000,6 +1045,7 @@
               (if ams (list (pi "shr.u32 %r6, %r100, 3"))
                 (list (pi "shr.u32 %r7, %r101, 3") (pi "mul.lo.u32 %r6, %r100, %r7")))
               (pk-ew-guard ams)
+              (list (pi "@%p29 bra L_scalar"))
               (if ams nil (list (pi "rem.u32 %r30, %r4, %r7") (pi "rem.u32 %r34, %r5, %r7")))
               (list "L_top:" (pi "setp.ge.u32 %p0, %r4, %r6") (pi (if ams "@%p0 bra L_tail" "@%p0 bra L_done")))
               (for-n u (lambda ((k i64)) -> (list str) (pk-ew-load nin k)))
@@ -1009,7 +1055,9 @@
                 (list (pi (cat "add.u32 %r30, " (rg "r" (fx+ 29 u)) ", %r34"))
                       (pi "setp.ge.u32 %p15, %r30, %r7") (pi "@%p15 sub.u32 %r30, %r30, %r7")))
               (list (pi (cat "mad.lo.u32 %r4, %r5, " (str u) ", %r4")) (pi "bra L_top"))
-              (if ams (pk-ams-tail dt) (list "L_done:" (pi "ret") "}"))))))
+              (if ams (pk-ams-tail dt) nil)
+              (pk-ew-scalar op act dt)
+              (list "L_done:" (pi "ret") "}")))))
 
   ;; Entry name of a CR13 elementwise PTX kernel.
   (def pk-ew-name ((op sym) (act sym) (dt sym)) -> str
@@ -1104,6 +1152,32 @@
       (if (eq op 'colsum) nil (pk-sr-fold1 op threads 1))
       (list (pi "add.u32 %r40, %r40, %r3") (pi "bra L_oc") "L_end:" (pi "ret") "}")))
 
+  ;; Element-aligned (2-byte) scalar fallback for split-row Stage 1 when any 16-bit input base is not 16-byte aligned.
+  ;; Uses a non-unrolled loop over rows and joins L_red with the exact same per-row accumulation order.
+  (def- pk-sr-scalar ((op sym) (dt sym)) -> (list str)
+    (append
+      (list "L_sr_scalar:" (pi "mov.b16 %h7, 0")
+            "L_sr_sc_top:" "  .pragma \"nounroll\";" (pi "setp.ge.u32 %p0, %r11, %r10") (pi "@%p0 bra L_red")
+            (pi "add.u64 %rd20, %rd1, %rd61"))
+      (if (eq op 'colsum)
+        nil
+        (list (pi "add.u64 %rd24, %rd2, %rd61") (pi "mul.wide.u32 %rd50, %r11, 4")
+              (pi "add.u64 %rd51, %rd3, %rd50") (pi "add.u64 %rd52, %rd4, %rd50")
+              (pi "ld.global.nc.f32 %f30, [%rd51]") (pi "ld.global.nc.f32 %f40, [%rd52]")))
+      (for-n 8 (lambda ((h i64)) -> (list str)
+                 (let ((off (str (fx* 2 h))))
+                   (if (eq op 'colsum)
+                     (list (pi (cat "ld.global.nc.b16 %h0, [%rd20+" off "]"))
+                           (pk-widen1 dt "%h0" "%f22")
+                           (pi (cat "add.f32 " (rg "x" h) ", " (rg "x" h) ", %f22")))
+                     (list (pi (cat "ld.global.nc.b16 %h0, [%rd20+" off "]"))
+                           (pi (cat "ld.global.nc.b16 %h1, [%rd24+" off "]"))
+                           (pk-widen1 dt "%h0" "%f22") (pk-widen1 dt "%h1" "%f23")
+                           (pi "sub.f32 %f21, %f23, %f30") (pi "mul.f32 %f21, %f21, %f40")
+                           (pi (cat "fma.rn.f32 " (rg "x" h) ", %f22, %f21, " (rg "x" h)))
+                           (pi (cat "add.f32 " (rg "x" (fx+ 8 h)) ", " (rg "x" (fx+ 8 h)) ", %f22")))))))
+      (list (pi "add.u32 %r11, %r11, %r4") (pi "add.u64 %rd61, %rd61, %rd63") (pi "bra L_sr_sc_top"))))
+
   ;; Split-row Stage 1 PTX entry (colsum or LayerNorm dwdb) for 16-bit dt, cols % 8 == 0: CTA (x, y) owns column
   ;; vectors [x vc, (x + 1) vc) of rows [y rps, (y + 1) rps); thread tid = rl vc + cvl walks rows rl, rl + RL, ..
   ;; (RL = T / vc) with U rows of 128-bit loads in flight, accumulating each column in row order in f32.
@@ -1120,6 +1194,7 @@
                   (pi "add.u32 %r11, %r9, %r6") (pi "shl.b32 %r12, %r101, 1") (pi "mul.wide.u32 %rd61, %r11, %r12")
                   (pi "mul.wide.u32 %rd62, %r8, 16") (pi "add.u64 %rd61, %rd61, %rd62") (pi "mul.wide.u32 %rd63, %r4, %r12")
                   (pi (cat "mul.lo.u64 %rd64, %rd63, " (str u)))
+                  (pi "@%p29 bra L_sr_scalar")
                   (pi (cat "mul.lo.u32 %r13, %r4, " (str u))) (pi "setp.lt.u32 %p0, %r10, %r13") (pi "@%p0 bra L_top")
                   (pi "sub.u32 %r14, %r10, %r13")
                   "L_fast:" (pi "setp.gt.u32 %p0, %r11, %r14") (pi "@%p0 bra L_top"))
@@ -1130,6 +1205,7 @@
             (for-n u (lambda ((k i64)) -> (list str) (pk-sr-load op k)))
             (for-n u (lambda ((k i64)) -> (list str) (pk-sr-acc op dt k)))
             (list (pi (cat "mad.lo.u32 %r11, %r4, " (str u) ", %r11")) (pi "add.u64 %rd61, %rd61, %rd64") (pi "bra L_top"))
+            (pk-sr-scalar op dt)
             (pk-sr-fold op threads))))
 
   ;; Entry name of a split-row Stage 1 PTX kernel.
@@ -1180,10 +1256,10 @@
         (list (pk-head (pk-sr-s2-name op) ps (fx* 32 ln) (fx* na (fx* 128 ln)))
               (pk-sr-s2-guard na)
               (list (pi "mov.u32 %r0, %tid.x") (pi "and.b32 %r1, %r0, 31") (pi "shr.u32 %r6, %r0, 5") (pi "mov.u32 %r2, %ctaid.x")
-                    (pi "shl.b32 %r3, %r2, 5") (pi "add.u32 %r5, %r3, %r1") (pi "setp.ge.u32 %p8, %r5, %r100")
-                    (pi "@%p8 mov.u32 %r5, 0"))
+                    (pi "shl.b32 %r3, %r2, 5") (pi "add.u32 %r5, %r3, %r1") (pi "setp.ge.u32 %p10, %r5, %r100")
+                    (pi "@%p10 mov.u32 %r5, 0"))
               (for-n na (lambda ((a i64)) -> (list str) (pk-s2-acc a)))
-              (list (pi "bar.sync 0") (pi "setp.ne.u32 %p9, %r6, 0") (pi "or.pred %p9, %p9, %p8") (pi "@%p9 bra L_end")
+              (list (pi "bar.sync 0") (pi "setp.ne.u32 %p9, %r6, 0") (pi "or.pred %p9, %p9, %p10") (pi "@%p9 bra L_end")
                     (pi "add.u32 %r5, %r3, %r1"))
               (for-n na (lambda ((a i64)) -> (list str) (pk-s2-out na a)))
               (list "L_end:" (pi "ret") "}")))))
