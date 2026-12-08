@@ -322,6 +322,17 @@
                  (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 1024 1 t 10.0 0.0 nil (iota 0 1024 nil)
                                          (rep-f64 1024 0.0 nil) nil 0 0))
                  nil nil nil nil nil nil))
+         ;; 1b. Bank with large 65536-f32 state-region reset (262144 bytes) must fail tight ceiling 1000!
+         (rregs (list (ir/make-region "ba" (ir/EF32) 5 16 (ir/KBank) "")
+                      (ir/make-region "bt" (ir/EF32) 5 16 (ir/KBank) "")
+                      (ir/make-region "bp" (ir/EF32) 5 16 (ir/KBank) "")
+                      (ir/make-region "bs" (ir/EF32) 5 16 (ir/KStage) "")
+                      (ir/make-region "bigst" (ir/EF32) 65536 16 (ir/KState) "flt")))
+         (k-bkr (ir/make-kernel "bigrst" 1 0 0 (list 48000) 4 6 6 nil 1000 rregs nil))
+         (p-bkr (sc/program-build k-bkr 0 nil nil
+                  (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 0.001 t (list 0 1 2 3 4)
+                                          (list 1.0 0.0 0.0 0.0 0.0) (list "bigst") 0 0))
+                  nil nil nil nil nil nil))
          ;; 2. Exact f32 check rejects non-f32 0.1 and f32-overflowing 1e39 in EF32 ResetInit / ConstInit.
          (k-rc (ir/make-kernel "rc" 4 0 0 (list 48000) 4 4 2 nil 10000
                  (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n")
@@ -420,6 +431,7 @@
          (st-big2 (sc/schedout-state (sc/sched-process rp st-big nil 99))))
     (and (not (null (sc/program-violations p-64)))
          (not (null (sc/program-violations p-bk)))
+         (not (null (sc/program-violations p-bkr)))
          (not (null (sc/program-violations bad-r01)))
          (not (null (sc/program-violations bad-rinf)))
          (not (null (sc/program-violations bad-c01)))

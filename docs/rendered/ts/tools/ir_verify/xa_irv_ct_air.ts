@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 227 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1343,6 +1343,8 @@ export function xctRtKind(name: string): unknown {
     return "keccak";
   } else if (al_equal(name, "rt_b_hmac_sha256")) {
     return "hmac";
+  } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {
+    return "blake2b";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -1439,6 +1441,8 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     return xctRtKeccak(c, name, args, site, where);
   } else if (al_equal(kind, "hmac")) {
     return xctRtHmac(c, name, args, site, where);
+  } else if (al_equal(kind, "blake2b")) {
+    return xctRtBlake2b(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xctRtStrcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -1702,6 +1706,44 @@ export function xctRtHmac(c: XaiCfgMap, name: string, args: readonly unknown[], 
   const c2 = (al_truthy(ks) ? xctViol(c1, (where + ": secret key length passed to " + name)) : c1);
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret message length passed to " + name)) : c2);
   return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), 32n, true))];
+}
+
+/**
+ * CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+ * (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+ * of data, key (and salt/personal for `-param`) join into the fresh digest string.
+ */
+export function xctRtBlake2b(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const p5 = al_equal(name, "rt_b_bytes_blake2b_param");
+  const a3 = (al_truthy(p5) ? xctArg(args, 3n) : null);
+  const a4 = (al_truthy(p5) ? xctArg(args, 4n) : null);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("data pointer passed to " + name), where), a1, ("output length passed to " + name), where), a2, ("key pointer passed to " + name), where);
+  const c2 = (
+    (!al_truthy(p5))
+      ? c1
+      : xctNeedPub(xctNeedPub(c1, a3, ("salt pointer passed to " + name), where), a4, ("personal pointer passed to " + name), where)
+  );
+  const ids0 = xctBaseIds(a0);
+  const ids2 = xctBaseIds(a2);
+  const ids = (
+    al_truthy(p5)
+      ? append(ids0, append(ids2, append(xctBaseIds(a3), xctBaseIds(a4))))
+      : append(ids0, ids2)
+  );
+  const ln = (
+    (al_truthy(xctKnownP(a1)) &&
+      ((xctKo(a1) & 7n) === 0n) &&
+      ((xctKo(a1) >> 3n) >= 1n) &&
+      ((xctKo(a1) >> 3n) <= 64n))
+      ? mapPut(new Map(), (xctKo(a1) >> 3n), true)
+      : null
+  );
+  const [ms, mfx] = xctRgReadMeta(c2, ids);
+  const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
+  return [xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), ln)];
 }
 
 /** Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil). */
