@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1207,10 +1207,16 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 # OsAccessObligations,AlienOsAccessCert}.lean: 0-drift re-extraction from lib/os_access.aln, byte-exact
 # cert freshness, static gate, lean -DwarningAsError=true, 100% #print axioms, negative mutation tests,
 # plus A1..A16 and AOSP1/AOSBS1 runtime parity). FAILS, exit 1, if lean is missing from PATH.
+# Run standalone native AlienFS runtime, crash-consistency, fast-log, GC & AlienPic demo suite (no Lean required).
+test-alienfs: build/alien-compiler build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_alienfs_test.aln
+
 verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_access_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/run_os_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_alienfs_test.aln
 
 # Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
 # OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift
