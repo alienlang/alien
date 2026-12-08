@@ -117,7 +117,8 @@
   ;; Lockout decision: deny (Retry-After seconds) or the charged fail-tat-ms to commit before evaluating.
   (data LockOutcome (LkDeny (retry-s i64)) (LkCharge (new-tat-ms i64)))
 
-  ;; One GCRA decision at origin O = now-ms - 86,400,000; a stored value above now + tau is a clock rollback (deny).
+  ;; GCRA on Unix milliseconds. Legacy uptime-relative TATs below the rolling origin count as an empty bucket.
+  ;; A stored value above now + tau indicates clock rollback and is denied.
   (def lockout-charge ((p rlc/GcraParams) (fail-tat-ms i64) (now-ms i64)) -> LockOutcome
     (let* ((o (fx- now-ms 86400000)) (rel (fx- fail-tat-ms o)) (tau-ms (fx/ (rlc/gcraparams-tau-ns p) 1000000)))
       (if (or (fx< now-ms 86400000) (fx> rel (fx+ 86400000 tau-ms))) (LkDeny 60)
