@@ -85,6 +85,7 @@
      (cond ((eq crv 'p256) "EC:prime256v1") ((eq crv 'p384) "EC:secp384r1")
            ((eq crv 'p521) "EC:secp521r1") (t "EC:other")))
     ((xext/PkRsa _n _e bits) (cat "RSA:" (str bits)))
+    ((xext/PkRsaPss _n _e bits _p) (cat "RSAPSS:" (str bits)))
     ((xext/PkMldsa lvl _) (cat "ML-DSA-" (str lvl)))
     ((xext/PkUnknown oid _) (cat "UNK:" oid))))
 

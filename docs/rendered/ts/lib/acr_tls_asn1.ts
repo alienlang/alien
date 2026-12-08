@@ -411,6 +411,9 @@ export namespace acr_tls_asn1 {
       }
     }
     if (false) {
+      return null;
+    }
+    if (false) {
       if ((al_len(k) === pqc.mldsaPkLen(lvl))) {
         return makeX509publickey(pqc.mldsaKind(lvl), k, 0n);
       } else {
@@ -469,11 +472,23 @@ export namespace acr_tls_asn1 {
       const na = xext.x509certNotAfterUnix(c);
       const ext = xext.x509certExtensions(c);
       const nc = xext.x509extensionsNameConstraints(ext);
+      const mldsaKuBad = (() => {
+        const __xar_m_2 = xext.x509certSpki(c);
+        if (false) {
+          return (
+            al_truthy(xext.x509extensionsHasKeyUsageP(ext))
+              ? al_bool((!al_truthy(pqc.mldsaKuAllowedP(xext.x509extensionsKeyUsageBits(ext)))))
+              : null
+          );
+        }
+        return null;
+      })();
       if (((kind === null) ||
         (key === null) ||
         (nb < 0n) ||
         (na < 0n) ||
         (nb > na) ||
+        al_truthy(mldsaKuBad) ||
         al_truthy(xext.nameconstraintsPresentP(nc)) ||
         al_truthy(hasUnhandledCriticalExt(xext.x509extensionsAllExtensions(ext))))) {
         return null;

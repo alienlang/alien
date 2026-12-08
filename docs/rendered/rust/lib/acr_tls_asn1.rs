@@ -385,6 +385,8 @@ pub mod acr_tls_asn1 {
                 }
             }
         } else if false {
+            None
+        } else if false {
             if (k.len() == pqc::mldsa_pk_len(lvl)) {
                 make_x509publickey(pqc::mldsa_kind(lvl), k, 0)
             } else {
@@ -442,11 +444,24 @@ pub mod acr_tls_asn1 {
             let na = xext::x509cert_not_after_unix(c);
             let ext = xext::x509cert_extensions(c);
             let nc = xext::x509extensions_name_constraints(ext);
+            let mldsa_ku_bad = {
+                let __xar_m_2 = xext::x509cert_spki(c);
+                if false {
+                    if al_truthy(&(xext::x509extensions_has_key_usage_p(ext))) {
+                        (!al_truthy(&(pqc::mldsa_ku_allowed_p(xext::x509extensions_key_usage_bits(ext)))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             if (kind.is_none() ||
                 key.is_none() ||
                 (nb < 0) ||
                 (na < 0) ||
                 (nb > na) ||
+                al_truthy(&(mldsa_ku_bad)) ||
                 al_truthy(&(xext::nameconstraints_present_p(nc))) ||
                 al_truthy(&(has_unhandled_critical_ext(xext::x509extensions_all_extensions(ext))))) {
                 None

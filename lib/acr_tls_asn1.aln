@@ -204,6 +204,7 @@
          (let ((ei (f64->int (f64 e)))
                (nb (rsa-mod-bytes n bits)))
            (if (or (null nb) (fx= (fxand ei 1) 0)) nil (make-x509publickey 'rsa nb ei)))))
+      ((xext/PkRsaPss _n _e _bits _pp) nil)
       ((xext/PkMldsa lvl k)
        (if (fx= (len k) (pqc/mldsa-pk-len lvl)) (make-x509publickey (pqc/mldsa-kind lvl) k 0) nil))
       ((xext/PkUnknown _oid _raw) nil)))
@@ -239,8 +240,14 @@
               (nb (xext/x509cert-not-before-unix c))
               (na (xext/x509cert-not-after-unix c))
               (ext (xext/x509cert-extensions c))
-              (nc (xext/x509extensions-name-constraints ext)))
+              (nc (xext/x509extensions-name-constraints ext))
+              (mldsa-ku-bad (match (xext/x509cert-spki c)
+                              ((xext/PkMldsa _lvl _k)
+                               (and (xext/x509extensions-has-key-usage? ext)
+                                    (not (pqc/mldsa-ku-allowed? (xext/x509extensions-key-usage-bits ext)))))
+                              (_ nil))))
          (if (or (null kind) (null key) (fx< nb 0) (fx< na 0) (fx> nb na)
+                 mldsa-ku-bad
                  (xext/nameconstraints-present? nc)
                  (has-unhandled-critical-ext (xext/x509extensions-all-extensions ext)))
            nil
