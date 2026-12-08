@@ -101,6 +101,7 @@ typedef struct {
 typedef struct {
     int kid;
     uint32_t gx, gy, gz, bx, by, bz;
+    uint32_t smem_bytes;
     bool checked;
     int nargs;
     RtPlanKernelArg args[48];
@@ -2125,6 +2126,8 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             return false;
         }
         int64_t kid = 0, gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, chk = 0, nargs = 0;
+        uint32_t dyn_smem = 0u;
+        bool smem_ok = true;
         if (!rt_parse_i64(toks[1], &kid) || !rt_parse_i64(toks[2], &gx) ||
             !rt_parse_i64(toks[3], &gy) || !rt_parse_i64(toks[4], &gz) ||
             !rt_parse_i64(toks[5], &bx) || !rt_parse_i64(toks[6], &by) ||
@@ -2132,11 +2135,17 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             !rt_parse_i64(toks[9], &nargs) ||
             kid <= 0 || kid >= RT_MAX_KERNELS || !st->kernels[kid].in_use ||
             (chk != 0 && chk != 1) || nargs < 0 || nargs > 48 ||
-            ntoks != 10 + (int)nargs ||
+            (ntoks != 10 + (int)nargs &&
+             !(ntoks == 11 + (int)nargs && (smem_ok = rt_parse_smem_opt(toks[10 + (int)nargs], &dyn_smem)))) ||
+            !smem_ok ||
             gx < 1 || gx > (int64_t)UINT32_MAX || gy < 1 || gy > (int64_t)UINT32_MAX ||
             gz < 1 || gz > (int64_t)UINT32_MAX || bx < 1 || bx > (int64_t)UINT32_MAX ||
             by < 1 || by > (int64_t)UINT32_MAX || bz < 1 || bz > (int64_t)UINT32_MAX) {
             snprintf(errbuf, errsz, "bad plan KERNEL_LAUNCH header");
+            return false;
+        }
+        if (dyn_smem > 0u &&
+            !rt_cuda_kernel_prepare_smem(st, &st->kernels[kid], dyn_smem, NULL, errbuf, errsz)) {
             return false;
         }
         RtPlanKernelLaunch *kl = (RtPlanKernelLaunch *)calloc(1, sizeof(RtPlanKernelLaunch));
@@ -2144,6 +2153,7 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         kl->kid = (int)kid;
         kl->gx = (uint32_t)gx; kl->gy = (uint32_t)gy; kl->gz = (uint32_t)gz;
         kl->bx = (uint32_t)bx; kl->by = (uint32_t)by; kl->bz = (uint32_t)bz;
+        kl->smem_bytes = dyn_smem;
         kl->checked = (chk != 0);
         kl->nargs = (int)nargs;
         for (int a = 0; a < (int)nargs; ++a) {
@@ -2179,7 +2189,7 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         }
         /* CR5-W1: a rerouted column reduction keeps its partial sums in plan-owned scratch, so a
          * captured graph never replays into a pooled block that a later allocation reuses. */
-        if (st->is_cuda && st->kernels[kid].colred &&
+        if (dyn_smem == 0u && st->is_cuda && st->kernels[kid].colred &&
             !(op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch)))) {
             free(kl); snprintf(errbuf, errsz, "OOM"); return false;
         }
@@ -3397,7 +3407,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 !rt_plan_colred_lend(st, op, kl, kargs, kslots, errcode, errbuf, errsz))
                 return false;
             bool ok = rt_kernel_launch(st, kl->kid, kl->gx, kl->gy, kl->gz, kl->bx, kl->by, kl->bz,
-                                       kl->checked, false, true, kl->nargs, kargs, kslots, &eflag, &submitted,
+                                       kl->smem_bytes, kl->checked, false, true, kl->nargs, kargs, kslots, &eflag, &submitted,
                                        errcode, errbuf, errsz);
             st->colred_ws = 0;
             st->colred_ws_bytes = 0;
@@ -3595,7 +3605,7 @@ static void rt_plan_cg_track_ptrs(RtCompiledPlan *pl, RtSlot *const *in_slots, i
 static bool rt_plan_cgp_op_ok(const RtPlanOp *op) {
     switch (op->kind) {
         case POP_FILL: case POP_ALLOC: case POP_EW_UNARY: case POP_EW_BINARY: case POP_CAST:
-        case POP_COPY_STRIDED: case POP_KERNEL_LAUNCH:
+        case POP_COPY_STRIDED: case POP_KERNEL_LAUNCH: case POP_TBE_FWD: case POP_TBE_QUANT_FWD:
             return !op->ew_chain && !op->cpu_fused;
         default:
             return false;
