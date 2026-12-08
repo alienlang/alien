@@ -923,9 +923,17 @@ DB_TEST_JOBS ?= 16
 test-db: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln --jobs $(DB_TEST_JOBS)
 
-# Run the AlienDB Mobile pure-engine suites in tests/db_mobile/ (docs/ALIEN-DB-MOBILE-DESIGN.md).
+# Run the AlienDB Mobile pure-engine suites in tests/db_mobile/ (docs/ALIEN-DB-MOBILE-DESIGN.md). DB_MOBILE_TEST_JOBS must
+# be one integer in 1..16, so the setting can never carry other runner options (such as --filter) into make check.
 DB_MOBILE_TEST_JOBS ?= 8
+DB_MOBILE_JOB_VALUES := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+DB_MOBILE_JOBS_GUARD = $(if $(filter-out 1,$(words $(DB_MOBILE_TEST_JOBS)))$(filter-out $(DB_MOBILE_JOB_VALUES),$(DB_MOBILE_TEST_JOBS)),$(error DB_MOBILE_TEST_JOBS must be one integer in 1..16))
+# Fail fast: a bad value stops make check before any prerequisite runs.
+ifneq ($(filter check test-db-mobile,$(MAKECMDGOALS)),)
+$(DB_MOBILE_JOBS_GUARD)
+endif
 test-db-mobile: build/alien-compiler build/alien build/alien-run
+	$(DB_MOBILE_JOBS_GUARD)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(DB_MOBILE_TEST_JOBS)
 
 # Run AlienDW warehouse regression suite.
@@ -1295,13 +1303,15 @@ air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-r
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
 
-# Run the consolidated full verification gate (test + examples + verify + stage0-smoke, zero duplicate runs): the W7
-# vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave lean/ir-verify logs,
-# in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), then the domain Lean proof gates.
+# Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
+# runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
+# lean/ir-verify logs, in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), the AlienDB
+# Mobile suites, then the domain Lean proof gates.
 check: all stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
+	@$(MAKE) --no-print-directory test-db-mobile
 	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-alienboot verify-os-ui
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
