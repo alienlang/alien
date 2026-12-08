@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1748,40 +1748,52 @@ pub fn xa_air_rt_s_atomic_checked(extra: Val, len_2: Val, base: Val, idx: Val, s
     }
 }
 
+/// `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+/// index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+/// immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+pub fn xa_air_rt_s_atomic_addr(ptr: Val, idx: Val, st: Val) -> Val {
+    if (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) && (al_mod(xa_air_v_op_arg1(idx), 8) == 0)) {
+        cons(cons(ptr, idx), st)
+    } else {
+        let r = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", vec![ptr, idx], st);
+        cons(cons(head(head(r)), vec![sym("imm-i"), 0]), tail(r))
+    }
+}
+
 /// Issues a checked 64-bit acquire atomic load from a byte slice.
 pub fn xa_air_rt_s_atomic_load(extra: Val, vals: Val, st: Val) -> Val {
-    let ptr = head(nth(0, vals));
     let idx = head(nth(3, vals));
     let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
-    xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", vec![vec![sym("imm-type"), "i64"], ptr, idx], vec![vec!["ord", "acq"]], st1)
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad))], vec![vec!["ord", "acq"]], tail(ad))
 }
 
 /// Issues a checked 64-bit release atomic store to a mutable byte slice.
 pub fn xa_air_rt_s_atomic_store(extra: Val, vals: Val, st: Val) -> Val {
-    let ptr = head(nth(0, vals));
     let idx = head(nth(3, vals));
     let val = head(nth(4, vals));
     let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
-    xa_air_rt_emit0_attrs("l.store.rel", vec![vec![sym("imm-type"), "i64"], ptr, idx, val], vec![vec!["ord", "rel"]], st1)
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit0_attrs("l.store.rel", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), val], vec![vec!["ord", "rel"]], tail(ad))
 }
 
 /// Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
 pub fn xa_air_rt_s_atomic_cas(extra: Val, vals: Val, st: Val) -> Val {
-    let ptr = head(nth(0, vals));
     let idx = head(nth(3, vals));
     let exp = head(nth(4, vals));
     let des = head(nth(5, vals));
     let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
-    xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", vec![vec![sym("imm-type"), "i64"], ptr, idx, exp, des], vec![vec!["ord", "sc"]], st1)
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), exp, des], vec![vec!["ord", "sc"]], tail(ad))
 }
 
 /// Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
 pub fn xa_air_rt_s_atomic_xadd(extra: Val, vals: Val, st: Val) -> Val {
-    let ptr = head(nth(0, vals));
     let idx = head(nth(3, vals));
     let delta = head(nth(4, vals));
     let st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st);
-    xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", vec![vec![sym("imm-type"), "i64"], ptr, idx, delta], vec![vec!["ord", "sc"]], st1)
+    let ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1);
+    xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", vec![vec![sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), delta], vec![vec!["ord", "sc"]], tail(ad))
 }
 
 /// Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
