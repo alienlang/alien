@@ -36,7 +36,7 @@ static void need(bool ok, const char *msg) {
 
 static void test_https_url_vectors(void) {
     static const struct { const char *url; bool accept; } vecs[15] = {
-        { "https://yariv.github.io/alien/alienpic/", true },
+        { "https://alienlang.github.io/alien/alienpic/", true },
         { "https://example.com/@zorp/post?ref=AlienPic#top", true },
         { "https://example.com?q=a/b", true },
         { "https://example.com#frag/x", true },
@@ -65,7 +65,7 @@ static void test_https_url_vectors(void) {
 
 static void test_json_service_vectors(void) {
     AmNativeServiceArgs a;
-    const char *s1 = "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://yariv.github.io/alien/alienpic/\"}";
+    const char *s1 = "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://alienlang.github.io/alien/alienpic/\"}";
     need(am_validate_native_service_json("native.share", (const uint8_t *)s1, strlen(s1), &a) == AM_OK &&
          a.has_title && a.has_text && a.has_url, "valid_share_all_fields");
 
