@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 19 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 21 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
@@ -296,8 +297,10 @@ pub fn xa_be_wasm_sdot_fixture_cli() -> Val {
 }
 
 /// Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+/// The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+/// owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
 /// Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
-pub fn xa_be_wasm_mem_plan(image_pages: Val, wasi: Val, mc: Val) -> Val {
+pub fn xa_be_wasm_mem_plan(image_pages: Val, wasi: Val, imports: Val, mc: Val) -> Val {
     let raw_max = xa_be_wasm_o(mc, "max-pages");
     let max_pages = (if numberp(raw_max) { raw_max } else { xa_be_wasm_max_pages() });
     let _mchk = if ((max_pages < 1) || (max_pages > 65536)) {
@@ -311,6 +314,11 @@ pub fn xa_be_wasm_mem_plan(image_pages: Val, wasi: Val, mc: Val) -> Val {
     } else {
         true
     };
+    let _cchk = if (al_truthy(&(imp_mem)) && al_truthy(&(xa_be_wasm_env_import_p(imports, "memory")))) {
+        panic!("{}", concat("xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol ", "\"memory\" also imports env.memory (rename the extern-c symbol)"))
+    } else {
+        true
+    };
     let raw_min = xa_be_wasm_o(mc, "min-pages");
     let min_pages = (if numberp(raw_min) { raw_min } else { (if (max_pages < 128) { max_pages } else { 128 }) });
     let _nchk = if ((min_pages < 1) || (min_pages > max_pages)) {
@@ -319,10 +327,31 @@ pub fn xa_be_wasm_mem_plan(image_pages: Val, wasi: Val, mc: Val) -> Val {
         true
     };
     let init_pages = (if (image_pages > min_pages) { image_pages } else { min_pages });
+    let need_pages = al_wrap((image_pages + xa_be_wasm_init_heap_pages(mc)));
     if (image_pages >= max_pages) {
         panic!("{}", concat("xa-be-wasm: static image (", image_pages.to_string(), " pages) meets or exceeds wasm32 memory maximum (", max_pages.to_string(), " pages)"));
+    } else if (need_pages > max_pages) {
+        panic!("{}", concat("xa-be-wasm: wasm32 memory maximum (", max_pages.to_string(), " pages) cannot hold the static image (", image_pages.to_string(), " pages) plus the runtime startup heap; it needs at least ", need_pages.to_string(), " pages"));
     } else {
         vec![init_pages, max_pages, imp_mem]
+    }
+}
+
+/// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+/// nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+pub fn xa_be_wasm_init_heap_pages(mc: Val) -> Val {
+    let nb = xa_be_wasm_mg(mc, "nursery");
+    al_div(al_wrap((al_wrap(((if numberp(nb) { nb } else { 4194304 }) + 135168)) + 65535)), 65536)
+}
+
+/// True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
+pub fn xa_be_wasm_env_import_p(imps: Val, field: Val) -> Val {
+    if imps.is_none() {
+        None
+    } else if ((nth(0, head(imps)) == "env") && (nth(1, head(imps)) == field)) {
+        true
+    } else {
+        xa_be_wasm_env_import_p(tail(imps), field)
     }
 }
 

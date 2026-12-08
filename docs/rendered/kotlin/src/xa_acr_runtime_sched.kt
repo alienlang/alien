@@ -145,6 +145,24 @@ private fun xaAcrRtSchedInitTc(): Any? {
                 listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122976L)), 0L, 0L),
                 listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 184L)), 0L, 0L),
                 listOf(
+                    "let",
+                    listOf(
+                        listOf(
+                            "pol",
+                            "i64",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nursery_max")), 0L)
+                        )
+                    ),
+                    listOf(
+                        "store",
+                        "i64",
+                        listOf("i64->ptr", listOf("+", "tc", 122992L)),
+                        0L,
+                        listOf("if", listOf("<", "pol", 0L), listOf("-", 0L, "pol"), "pol")
+                    )
+                ),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 123000L)), 0L, 0L),
+                listOf(
                     "ret",
                     listOf(
                         "call",
@@ -3124,19 +3142,40 @@ private fun xaAcrRtSchedWorkerLoop(): Any? {
                                     "if",
                                     listOf("!=", "started", 0L),
                                     listOf(
-                                        "call-void",
-                                        "rt_acr_tc_snapshot",
-                                        "ntc",
+                                        "progn",
                                         listOf(
-                                            "+",
+                                            "call-void",
+                                            "rt_acr_tc_snapshot",
+                                            "ntc",
                                             listOf(
                                                 "+",
-                                                listOf("load", "i64", listOf("i64->ptr", "act"), 40L),
-                                                listOf("load", "i64", listOf("i64->ptr", "act"), 48L)
+                                                listOf(
+                                                    "+",
+                                                    listOf("load", "i64", listOf("i64->ptr", "act"), 40L),
+                                                    listOf("load", "i64", listOf("i64->ptr", "act"), 48L)
+                                                ),
+                                                2560L
                                             ),
-                                            2560L
+                                            1L
                                         ),
-                                        1L
+                                        listOf(
+                                            "let",
+                                            listOf(
+                                                listOf(
+                                                    "pol",
+                                                    "i64",
+                                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nursery_max")), 0L)
+                                                )
+                                            ),
+                                            listOf(
+                                                "store",
+                                                "i64",
+                                                listOf("i64->ptr", listOf("+", "ntc", 122992L)),
+                                                0L,
+                                                listOf("if", listOf("<", "pol", 0L), listOf("-", 0L, "pol"), "pol")
+                                            )
+                                        ),
+                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "ntc", 123000L)), 0L, 0L)
                                     )
                                 ),
                                 listOf("store-rel", "i64", listOf("i64->ptr", "act"), 32L, "ntc")
