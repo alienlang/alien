@@ -54,8 +54,8 @@
     "cold_h3_to_720p_first_pixel_us": 3290
   },
   "wasm32_bytes": {
-    "full_raw": 4382031,
-    "full_gzip": 1748002,
+    "full_raw": 5056523,
+    "full_gzip": 1999300,
     "slim_raw": 1086293,
     "slim_gzip": 428534,
     "core_raw": 546389,
