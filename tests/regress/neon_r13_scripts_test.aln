@@ -594,7 +594,39 @@
                               (r13-contains tl-err "[README-TIMELESS] README.md:21: sprint/wave label 'Wave 26'")
                               (r13-contains tl-err "[README-TIMELESS] README.md:24: sprint/wave label 'Wave 27'"))
                "sync-doc-hygiene rejects prose Wave/Phase/Cycle sprint labels in README.md including after empty, unclosed, indented, escaped, or fence-closed HTML comments"
-               (cat (nth 1 r-tl-bad) tl-err))))
+               (cat (nth 1 r-tl-bad) tl-err)))
+         ;; [GARBLED-LINK] guard: valid links (incl. multiline, nested badges, multiline/double backticks, HTML attrs, indented code, escaped brackets, comments, fences) pass; unmatched ](target) tails (incl. escaped backslash, titled, angle-bracket, balanced parens, multi-per-line) fail.
+         (_wr-clean (write-file (cat repo "/README.md") "# Demo\n\nClean.\n"))
+         (_wgl-ok (write-file (cat repo "/docs/indexed.md")
+                    (cat "# Intro\n\n"
+                         "Valid [link](indexed.md) and [![img](indexed.md)](indexed.md).\n"
+                         "[Multiline\nlink text](indexed.md) is valid.\n\n"
+                         "Inline `11](api-reference.md#sec)`, ``22](a.md)``, and escaped \\](foo.md) ok.\n"
+                         "`Multiline\n11](docs/foo.md)` code span is valid.\n\n"
+                         "    11](docs/indented.md)\n\n"
+                         "<span title=\"](foo.md) example\">ok</span>\n"
+                         "<!-- hidden 11](api-reference.md#sec) -->\n"
+                         "```markdown\n11](api-reference.md#sec)\n```\n")))
+         (r-gl-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_9 (r13-assert (fx= (nth 0 r-gl-ok) 0)
+               "sync-doc-hygiene accepts valid single/multiline links, nested badges, inline/multiline/double backticks, indented code, HTML attrs, escaped brackets, comments, and fences"
+               (cat (nth 1 r-gl-ok) (nth 2 r-gl-ok))))
+         (_wgl-bad (write-file (cat repo "/docs/indexed.md")
+                     (cat "# Intro\n\n"
+                          "Broken 11](indexed.md#intro) and 12](docs/two.md \"T\") splice.\n"
+                          "Second [ok](indexed.md) then stray](<docs/angle.md>) and \\\\](docs/esc.md).\n"
+                          "Wiki tail](https://example.org/wiki/Foo_(bar)) and sq](docs/sq.md 'S').\n")))
+         (r-gl-bad (r13-exec (list runner script "--root" repo "--check")))
+         (gl-err (nth 2 r-gl-bad))
+         (_10 (r13-assert (and (fx= (nth 0 r-gl-bad) 1)
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:3: unmatched '](' link tail 'indexed.md#intro'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:3: unmatched '](' link tail 'docs/two.md'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:4: unmatched '](' link tail 'docs/angle.md'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:4: unmatched '](' link tail 'docs/esc.md'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:5: unmatched '](' link tail 'https://example.org/wiki/Foo_(bar)'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:5: unmatched '](' link tail 'docs/sq.md'"))
+                "sync-doc-hygiene rejects unmatched ](target) garbled Markdown link tails including multi-per-line, titled, angle-bracket, escaped-backslash, and balanced-paren URLs"
+                (cat (nth 1 r-gl-bad) gl-err))))
     t))
 
 ;; Verify bench_docs_xml/validate-svg enforces H1 (/home/ precision), generic internal domains, and M3 (entity-decoded non-text nodes).

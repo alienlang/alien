@@ -3,8 +3,9 @@
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
 ;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
 ;;; outside empty table cells, enforces zero Markdown tables in README.md,
-;;; verifies paired <!-- BENCH:<NAME>:START/END --> markers, guards against OSS
-;;; IP leaks, and flags stale pre-migration CLI paths.
+;;; verifies paired <!-- BENCH:<NAME>:START/END --> markers, catches unmatched
+;;; ](target) garbled Markdown link tails, guards against OSS IP leaks, and
+;;; flags stale pre-migration CLI paths.
 
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
@@ -244,6 +245,205 @@
           ((and (fx= b 38) (fx>= (sdh-mdash-entity-end line i n) 0))
            t)
           (t (sdh-line-prose-mdash-loop line (fx+ i 1) n))))))
+
+  ;; Returns t when byte b is an ASCII space or tab.
+  (def- sdh-hws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Skips ASCII spaces and tabs in line[i..n), returning the first non-horizontal-whitespace index.
+  (def- sdh-skip-hws ((line str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sdh-hws-p (byte line i)))
+      (sdh-skip-hws line (fx+ i 1) n)
+      i))
+
+  ;; Tests whether line is a blank line (only spaces, tabs, or CR).
+  (def- sdh-blank-line-p ((line str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte line i))) (or (fx= b 32) (fx= b 9) (fx= b 13)))
+       (sdh-blank-line-p line (fx+ i 1) n))
+      (t nil)))
+
+  ;; Advances past ASCII digits in line[i..n).
+  (def- sdh-skip-digits ((line str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte line i))) (and (fx>= b 48) (fx<= b 57))))
+      (sdh-skip-digits line (fx+ i 1) n)
+      i))
+
+  ;; Tests whether line[i..n) begins with a Markdown list item marker ('-', '*', '+', or digits followed by '.').
+  (def- sdh-list-marker-at-p ((line str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte line i)))
+        (cond
+          ((or (fx= b 45) (fx= b 42) (fx= b 43))
+           (and (fx< (fx+ i 1) n) (sdh-hws-p (byte line (fx+ i 1)))))
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((j (sdh-skip-digits line i n)))
+             (and (fx< (fx+ j 1) n)
+                  (fx= (byte line j) 46)
+                  (sdh-hws-p (byte line (fx+ j 1))))))
+          (t nil)))))
+
+  ;; Tests whether line starts an ATX heading ('#') after up to 3 leading spaces.
+  (def- sdh-heading-line-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (sdh-skip-hws line 0 n)))
+      (and (fx<= i 3) (fx< i n) (fx= (byte line i) 35))))
+
+  ;; Tests whether line is a 4-space or tab indented non-list code block line.
+  (def- sdh-indented-code-line-p ((line str)) -> bool
+    (let ((n (len line)))
+      (if (or (fx= n 0) (sdh-blank-line-p line 0 n))
+        nil
+        (let ((is-ind (or (fx= (byte line 0) 9)
+                          (and (fx>= n 4)
+                               (fx= (byte line 0) 32) (fx= (byte line 1) 32)
+                               (fx= (byte line 2) 32) (fx= (byte line 3) 32)))))
+          (if (not is-ind)
+            nil
+            (not (sdh-list-marker-at-p line (sdh-skip-hws line 0 n) n)))))))
+
+  ;; Skips an HTML tag starting at '<' when followed by an ASCII letter or '/', honoring quoted attribute values; returns index after '>' or -1.
+  (def- sdh-skip-html-tag-loop ((line str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((fx> q 0)
+           (if (fx= b q)
+             (sdh-skip-html-tag-loop line (fx+ i 1) n 0)
+             (sdh-skip-html-tag-loop line (fx+ i 1) n q)))
+          ((or (fx= b 34) (fx= b 39)) (sdh-skip-html-tag-loop line (fx+ i 1) n b))
+          ((fx= b 62) (fx+ i 1))
+          (t (sdh-skip-html-tag-loop line (fx+ i 1) n 0))))))
+
+  ;; Attempts to skip an HTML tag at line[i], returning index after '>' or -1 when not an HTML tag.
+  (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n)
+             (let ((c1 (byte line (fx+ i 1))))
+               (or (fx= c1 47)
+                   (and (fx>= c1 65) (fx<= c1 90))
+                   (and (fx>= c1 97) (fx<= c1 122)))))
+      (sdh-skip-html-tag-loop line (fx+ i 2) n 0)
+      -1))
+
+  ;; Finds the next unescaped byte target in line[i..n), or -1 if absent.
+  (def- sdh-find-unescaped-byte ((line str) (i i64) (n i64) (target i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)) (sdh-find-unescaped-byte line (fx+ i 2) n target))
+          ((fx= b target) i)
+          (t (sdh-find-unescaped-byte line (fx+ i 1) n target))))))
+
+  ;; Scans an optional quoted link title followed by ')' from i, returning index after ')' or -1.
+  (def- sdh-skip-link-title-close ((line str) (i i64) (n i64)) -> i64
+    (let ((p (sdh-skip-hws line i n)))
+      (cond
+        ((fx>= p n) -1)
+        ((fx= (byte line p) 41) (fx+ p 1))
+        ((or (fx= (byte line p) 34) (fx= (byte line p) 39))
+         (let ((close-q (sdh-find-unescaped-byte line (fx+ p 1) n (byte line p))))
+           (if (fx< close-q 0)
+             -1
+             (let ((p2 (sdh-skip-hws line (fx+ close-q 1) n)))
+               (if (and (fx< p2 n) (fx= (byte line p2) 41)) (fx+ p2 1) -1)))))
+        (t -1))))
+
+  ;; Scans a bare link target in line[i..n) tracking balanced parens; returns vec(dest-end, close-after-paren) or nil.
+  (def- sdh-scan-bare-dest ((line str) (i i64) (n i64) (pdepth i64) (has-ch bool) (has-mark bool)) -> (? (vec any))
+    (if (fx>= i n)
+      nil
+      (let ((b (byte line i)))
+        (cond
+          ((fx= b 40) (sdh-scan-bare-dest line (fx+ i 1) n (fx+ pdepth 1) t has-mark))
+          ((fx= b 41)
+           (cond
+             ((fx> pdepth 0)
+              (sdh-scan-bare-dest line (fx+ i 1) n (fx- pdepth 1) t has-mark))
+             ((and has-ch has-mark) (vec i (fx+ i 1)))
+             (t nil)))
+          ((sdh-hws-p b)
+           (if (and (fx= pdepth 0) has-ch has-mark)
+             (let ((cl (sdh-skip-link-title-close line i n)))
+               (if (fx>= cl 0) (vec i cl) nil))
+             nil))
+          ((or (fx< b 32) (fx= b 34) (fx= b 60) (fx= b 62) (fx= b 96)) nil)
+          (t
+           (let ((mk (or has-mark (fx= b 46) (fx= b 47) (fx= b 35) (fx= b 58))))
+             (sdh-scan-bare-dest line (fx+ i 1) n pdepth t mk)))))))
+
+  ;; Parses a Markdown link destination + optional title after '](' at start; returns vec(target-str, next-idx) or nil.
+  (def- sdh-parse-garbled-tail ((line str) (start i64) (n i64)) -> (? (vec any))
+    (let ((p (sdh-skip-hws line start n)))
+      (cond
+        ((fx>= p n) nil)
+        ((fx= (byte line p) 60)
+         (let ((gt (bytes-find-byte line (fx+ p 1) 62)))
+           (if (or (fx< gt 0) (fx= gt (fx+ p 1)))
+             nil
+             (let ((cl (sdh-skip-link-title-close line (fx+ gt 1) n)))
+               (if (fx>= cl 0)
+                 (vec (sub line (fx+ p 1) gt) cl)
+                 nil)))))
+        (t
+         (let ((r (sdh-scan-bare-dest line p n 0 nil nil)))
+           (if (null r) nil (vec (sub line p (at r 0)) (at r 1))))))))
+
+  ;; Scans line[i..n) tracking multiline backtick and '[' states and collecting all [GARBLED-LINK] errors on the line.
+  (def- sdh-garbled-links-loop ((doc-rel str) (ln i64) (line str) (i i64) (n i64)
+                                (open-bt i64) (depth i64) (errs-rev (list str))) -> (vec any)
+    (cond
+      ((fx>= i n) (vec open-bt depth errs-rev))
+      ((fx> open-bt 0)
+       (let ((close-bt (sdh-find-closing-backticks line i n open-bt)))
+         (if (fx>= close-bt 0)
+           (sdh-garbled-links-loop doc-rel ln line close-bt n 0 depth errs-rev)
+           (vec open-bt depth errs-rev))))
+      (t
+       (let ((b (byte line i)))
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)
+                 (let ((nx (byte line (fx+ i 1))))
+                   (or (fx= nx 92) (fx= nx 96) (fx= nx 91) (fx= nx 93) (fx= nx 60))))
+            (sdh-garbled-links-loop doc-rel ln line (fx+ i 2) n 0 depth errs-rev))
+           ((fx= b 96)
+            (let* ((end-run (sdh-skip-byte-run line i n 96))
+                   (run-len (fx- end-run i))
+                   (close-bt (sdh-find-closing-backticks line end-run n run-len)))
+              (if (fx>= close-bt 0)
+                (sdh-garbled-links-loop doc-rel ln line close-bt n 0 depth errs-rev)
+                (vec run-len depth errs-rev))))
+           ((fx= b 60)
+            (let ((te (sdh-skip-html-tag line i n)))
+              (sdh-garbled-links-loop doc-rel ln line (if (fx>= te 0) te (fx+ i 1)) n 0 depth errs-rev)))
+           ((fx= b 91) (sdh-garbled-links-loop doc-rel ln line (fx+ i 1) n 0 (fx+ depth 1) errs-rev))
+           ((fx= b 93)
+            (cond
+              ((fx> depth 0)
+               (sdh-garbled-links-loop doc-rel ln line (fx+ i 1) n 0 (fx- depth 1) errs-rev))
+              ((and (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 40))
+               (let ((gt (sdh-parse-garbled-tail line (fx+ i 2) n)))
+                 (if (null gt)
+                   (sdh-garbled-links-loop doc-rel ln line (fx+ i 1) n 0 0 errs-rev)
+                   (let ((msg (cat "[GARBLED-LINK] " doc-rel ":" (str ln)
+                                   ": unmatched '](' link tail '" (at gt 0) "' (missing opening '[')")))
+                     (sdh-garbled-links-loop doc-rel ln line (at gt 1) n 0 0 (cons msg errs-rev))))))
+              (t (sdh-garbled-links-loop doc-rel ln line (fx+ i 1) n 0 0 errs-rev))))
+           (t (sdh-garbled-links-loop doc-rel ln line (fx+ i 1) n 0 depth errs-rev)))))))
+
+  ;; Steps paragraph-scoped garbled-link state across one non-fenced Markdown line, skipping indented code blocks.
+  (def- sdh-check-garbled-links-line ((doc-rel str) (ln i64) (vis-line str)
+                                      (gl-bt i64) (gl-br i64) (errs-rev (list str))) -> (vec any)
+    (let ((n (len vis-line)))
+      (cond
+        ((or (sdh-blank-line-p vis-line 0 n) (sdh-heading-line-p vis-line))
+         (vec 0 0 errs-rev))
+        ((and (fx= gl-bt 0) (fx= gl-br 0) (sdh-indented-code-line-p vis-line))
+         (vec 0 0 errs-rev))
+        (t (sdh-garbled-links-loop doc-rel ln vis-line 0 n gl-bt gl-br errs-rev)))))
 
   ;; Returns t when line contains a prose em dash (U+2014 or HTML entity) outside inline code spans and empty table cells.
   (def- sdh-line-has-prose-mdash-p ((line str)) -> bool
@@ -935,7 +1135,7 @@
 
   ;; Runs prose em-dash, README table/timeless, BENCH marker pairing, OSS IP, and pre-migration path guards over one Markdown file's lines.
   (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state (in-comm bool) bench-open
-                                 (bench-seen (map str i64)) (ip-toks (list str)) (errs-rev (list str))) -> (list str)
+                                 (bench-seen (map str i64)) (gl-bt i64) (gl-br i64) (ip-toks (list str)) (errs-rev (list str))) -> (list str)
     (if (null lines)
       (let ((ef (if (null bench-open)
                   errs-rev
@@ -968,22 +1168,28 @@
                                    "' in README.md prose (keep README.md timeless per AGENTS.md)")
                               e2)))
                     e2))
+             (gl (if (not in-fence)
+                   (sdh-check-garbled-links-line doc-rel ln vis-line gl-bt gl-br e2b)
+                   (vec 0 0 e2b)))
+             (next-gl-bt (at gl 0))
+             (next-gl-br (at gl 1))
+             (e2c (at gl 2))
              (bm (if (not in-fence)
-                   (sdh-check-bench-markers doc-rel ln line bench-open bench-seen e2b)
-                   (vec bench-open bench-seen e2b)))
+                   (sdh-check-bench-markers doc-rel ln line bench-open bench-seen e2c)
+                   (vec bench-open bench-seen e2c)))
              (next-bench (at bm 0))
              (next-seen (at bm 1))
              (e3 (sdh-check-ip-line doc-rel ln line ip-toks (at bm 2)))
              (e4 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e3)
                    e3)))
-        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm next-bench next-seen ip-toks e4))))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence next-comm next-bench next-seen next-gl-bt next-gl-br ip-toks e4))))
 
   ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
   (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil (map) (append (sdh-md-ip-tokens) extra-toks) nil))
+    (sdh-check-md-lines-loop doc-rel lines 1 nil nil nil (map) 0 0 (append (sdh-md-ip-tokens) extra-toks) nil))
 
-  ;; Pure entry point auditing one Markdown document for prose em dashes, generic internal tokens, and stale paths.
+  ;; Pure entry point auditing one Markdown document for prose em dashes, garbled links, generic internal tokens, and stale paths.
   (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
     (sdh-check-md-hygiene-with doc-rel lines nil))
 
