@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1956,11 +1956,63 @@ def xav_amir_nhr_skip_sb_fuel(insts: list[Any]) -> list[Any]:
     else:
         return insts
 
-# Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
-# canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+# Skip at most `fuel` frameless prefix instructions (xav-amir-nhr-pre-ok-p) and labels before the entry guard or
+# frame push: the argument checks and early-exit branches that -O2 shrink-wrapping places before the frame.
+# local
+def xav_amir_nhr_skip_prefix(insts: list[Any], fuel: int) -> list[Any]:
+    if (not pairp(insts)):
+        return insts
+    elif (pairp(head(insts)) and al_num_eq(head(head(insts)), 0)):
+        return xav_amir_nhr_skip_prefix(tail(insts), fuel)
+    elif ((fuel > 0) and al_truthy(xav_amir_nhr_pre_ok_p(head(insts)))):
+        return xav_amir_nhr_skip_prefix(tail(insts), al_wrap((fuel - 1)))
+    else:
+        return insts
+
+# True when `ins` may precede a no-heap-regs frame setup: a conditional jump, or a non-stack instruction (no call,
+# jump, return, push, pop, jump table, string, system or `gs:` op) that touches none of rsp, rbp, r12 and r13. It
+# runs before the header and the borrow, so a trap there unwinds with the caller's heap registers, and the
+# path-sensitive step checks still reject any heap-register use outside the frame.
+# local
+def xav_amir_nhr_pre_ok_p(ins) -> bool:
+    return (
+        (
+            (
+                lambda op:
+                    (True if al_num_eq(op, 5) else (None if (al_num_eq(op, 6) or
+                        al_num_eq(op, 7) or
+                        al_num_eq(op, 8) or
+                        al_num_eq(op, 9) or
+                        al_num_eq(op, 18) or
+                        al_num_eq(op, 19) or
+                        al_num_eq(op, 20) or
+                        al_num_eq(op, 21) or
+                        al_num_eq(op, 53) or
+                        al_num_eq(op, 54) or
+                        al_num_eq(op, 55) or
+                        al_num_eq(op, 59) or
+                        al_num_eq(op, 60) or
+                        al_num_eq(op, 70) or
+                        al_num_eq(op, 71) or
+                        al_num_eq(op, 75) or
+                        al_num_eq(op, 150)) else (
+                        lambda rm, wm, _xr, _xw:
+                            (al_bool(al_num_eq(((rm | wm) & 12336), 0)) and al_bool((not al_num_eq((rm | wm), 0))))
+                    )(*(xav_amir_rw_masks(ins)))))
+            )(head(ins))
+            if al_truthy(fixnump(head(ins)))
+            else None
+        )
+        if pairp(ins)
+        else None
+    )
+
+# Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, an optional
+# shrink-wrapped frameless prefix (xav-amir-nhr-skip-prefix), optional canonical entry stack/fuel guard, then
+# `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
 # local
 def xav_amir_nhr_pro_hdr(insts: list[Any]) -> int:
-    body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_lbls(insts)))
+    body = xav_amir_nhr_skip_sb_fuel(xav_amir_nhr_skip_stack_guard(xav_amir_nhr_skip_prefix(xav_amir_nhr_skip_lbls(insts), 24)))
     if (pairp(body) and pairp(tail(body)) and pairp(tail(tail(body)))):
         i0 = head(body)
         i1 = head(tail(body))

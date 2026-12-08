@@ -1351,7 +1351,7 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
     elif al_equal(__xar_case_k, sym("module")):
         return xae_raise("Module error: module must be at top level")
     elif al_equal(__xar_case_k, sym("import")):
-        return xae_raise("Module error: import must be at top level")
+        return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
     elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
         return (vec(*args), genv)
     elif al_equal(__xar_case_k, sym("__xae_b_vec")) or al_equal(__xar_case_k, sym("__xae_b_vecp")) or al_equal(__xar_case_k, sym("__xae_b_vec-len")) or al_equal(__xar_case_k, sym("__xae_b_vec-ref")) or al_equal(__xar_case_k, sym("__xae_b_vec-set")) or al_equal(__xar_case_k, sym("__xae_b_plain-vec-p")) or al_equal(__xar_case_k, sym("__xae_b_raw-f64-struct-p")) or al_equal(__xar_case_k, sym("__xae_b_raw-i64-struct-p")) or al_equal(__xar_case_k, sym("__xae_b_eq")) or al_equal(__xar_case_k, sym("__xae_b_fx=")) or al_equal(__xar_case_k, sym("__xae_b_fx>=")) or al_equal(__xar_case_k, sym("__xae_b_fx<")) or al_equal(__xar_case_k, sym("__xae_b_fx-")) or al_equal(__xar_case_k, sym("__xae_b_fx+")) or al_equal(__xar_case_k, sym("__xae_b_>=")) or al_equal(__xar_case_k, sym("__xae_b_<")) or al_equal(__xar_case_k, sym("__xae_b_numberp")):

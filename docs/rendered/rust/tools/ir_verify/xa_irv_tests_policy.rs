@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 75 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5300,8 +5300,8 @@ fn xav_pol_neg_isr_pop_fp_cases(regs: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
-/// pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+/// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), and pop laundering of r10 and frame
+/// pointers across all 8 exempt GPRs must never bypass liveness checks.
 // local
 fn xav_pol_neg_isr_cases() -> Vec<Val> {
     append(
@@ -5449,52 +5449,6 @@ fn xav_pol_neg_isr_cases() -> Vec<Val> {
                     ]
                 ]),
                 "reads r10"
-            ],
-            vec![
-                "isr-neg-post-save-sub-rsp",
-                true,
-                xav_pol_fns_dump(vec![
-                    vec![
-                        "xfn_isrn4a",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn_isrn4a"],
-                            vec![18, 5],
-                            vec![1, 5, 4],
-                            vec![20, 0],
-                            vec![12, 4, 8],
-                            vec![1, 2, 4],
-                            vec![9, "xfn_isrn4b"],
-                            vec![4, 0, 7],
-                            vec![1, 4, 5],
-                            vec![19, 5],
-                            vec![21]
-                        ]
-                    ],
-                    vec![
-                        "xfn_isrn4b",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn_isrn4b"],
-                            vec![18, 5],
-                            vec![1, 5, 4],
-                            vec![20, 0],
-                            vec![12, 4, 16],
-                            vec![3, 5, -16, 2],
-                            vec![12, 4, 8],
-                            vec![4, 0, 7],
-                            vec![2, 2, 5, -16],
-                            vec![1, 4, 5],
-                            vec![19, 5],
-                            vec![21]
-                        ]
-                    ]
-                ]),
-                "frame pointer passed in rdx to xfn_isrn4b"
             ]
         ],
         xav_pol_neg_isr_pop_fp_cases(vec![
@@ -6321,6 +6275,929 @@ fn xav_pol_neg_bsx_cases() -> Vec<Val> {
     ]
 }
 
+/// Caller passing a dead rcx, clobbered by its call to the TC-reading (so not IPRA-clean) `xfn_tsv_clob`, to callee
+/// `cb`, whose body `insts` runs inside a `push rbp; mov rbp, rsp; push 0; sub rsp, 24` frame after it parks rcx in
+/// [rbp-16]; `xfn_tsv_leaf` reads no argument.
+// local
+fn xav_pol_tsv_pair(ca: String, cb: String, insts: Vec<Val>) -> Vec<Val> {
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![4, 7, 7],
+                vec![9, "xfn_tsv_clob"],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, cb], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![12, 4, 24], vec![3, 5, -16, 1]],
+                append(insts, vec![vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]])
+            )
+        ],
+        vec![
+            "xfn_tsv_clob",
+            0,
+            80,
+            true,
+            vec![vec![0, "xfn_tsv_clob"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+        ],
+        vec!["xfn_tsv_leaf", 0, 80, true, vec![vec![0, "xfn_tsv_leaf"], vec![4, 0, 7], vec![21]]]
+    ])
+}
+
+/// Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
+/// leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
+// local
+fn xav_pol_pos_tsv_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "tsv-pos-park-around-temp",
+            true,
+            xav_pol_tsv_pair("xfn_tsvp1a", "xfn_tsvp1b", vec![vec![1, 1, 7], vec![37, 1, 7], vec![3, 5, -24, 1], vec![2, 1, 5, -16]])
+        ],
+        vec![
+            "tsv-pos-guarded-loop-preheader",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_tsvp2a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_tsvp2a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_tsv_clob"],
+                        vec![4, 7, 7],
+                        vec![4, 6, 8],
+                        vec![4, 2, 16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![7, "xfn_tsvp2b"]
+                    ]
+                ],
+                vec![
+                    "xfn_tsv_clob",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_tsv_clob"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ],
+                vec![
+                    "xfn_tsvp2b",
+                    1,
+                    80,
+                    None,
+                    vec![
+                        vec![0, "xfn_tsvp2b"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1],
+                        vec![12, 4, 40],
+                        vec![3, 5, -16, 7],
+                        vec![3, 5, -48, 1],
+                        vec![1, 1, 6],
+                        vec![37, 1, 6],
+                        vec![3, 5, -40, 1],
+                        vec![2, 1, 5, -48],
+                        vec![4, 2, 16],
+                        vec![7, 9201],
+                        vec![0, 9200],
+                        vec![2, 1, 5, -40],
+                        vec![11, 1, 8],
+                        vec![3, 5, -40, 1],
+                        vec![11, 2, -8],
+                        vec![0, 9201],
+                        vec![10, 2, 8],
+                        vec![5, "g", 9200],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![9, "rt_b_cons"],
+                        vec![2, 0, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
+            "tsv-pos-post-save-sub-rsp",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_isrn4a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_isrn4a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![1, 2, 4],
+                        vec![9, "xfn_isrn4b"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_isrn4b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_isrn4b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 16],
+                        vec![3, 5, -16, 2],
+                        vec![12, 4, 8],
+                        vec![4, 0, 7],
+                        vec![2, 2, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec!["nhr-pos-calls-guarded-framed-nhr", None, xav_pol_nhr_guard_pair("xfn_nhrgp", None, None)],
+        vec![
+            "nhr-pos-calls-shrink-wrapped-nhr",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsp", vec![vec![22, 6, 2]])
+        ]
+    ]
+}
+
+/// Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
+/// return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
+// local
+fn xav_pol_nhr_shrink_pair(nm: String, pre: Vec<Val>) -> Vec<Val> {
+    let ca = concat(nm, "_a");
+    let cb = concat(nm, "_b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1515870752],
+                vec![12, 4, 24],
+                vec![3, 5, -16, 12],
+                vec![4, 12, 40],
+                vec![4, 7, 8],
+                vec![4, 6, 16],
+                vec![9, cb],
+                vec![23, 0, 12],
+                vec![2, 12, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            None,
+            append(
+                cons(vec![0, cb], pre),
+                vec![
+                    vec![5, "ge", 9400],
+                    vec![70, 11, 504],
+                    vec![22, 4, 11],
+                    vec![5, "be", "rt_sb_stack_err"],
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 1515870752],
+                    vec![12, 4, 24],
+                    vec![3, 5, -16, 12],
+                    vec![22, 7, 6],
+                    vec![140, "l", 12],
+                    vec![141, 12],
+                    vec![4, 0, 7],
+                    vec![2, 12, 5, -16],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21],
+                    vec![0, 9400],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            )
+        ]
+    ])
+}
+
+/// Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
+/// [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; `pre` goes between the guard and the frame push,
+/// and `nozx` replaces the zero-extension with a full read of r12.
+// local
+fn xav_pol_nhr_guard_pair(nm: String, pre: bool, nozx: bool) -> Vec<Val> {
+    let ca = concat(nm, "_a");
+    let cb = concat(nm, "_b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1515870752],
+                vec![12, 4, 24],
+                vec![3, 5, -16, 12],
+                vec![4, 12, 40],
+                vec![4, 7, 8],
+                vec![4, 6, 16],
+                vec![9, cb],
+                vec![23, 0, 12],
+                vec![2, 12, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            None,
+            append(
+                vec![vec![0, cb], vec![70, 11, 504], vec![22, 4, 11], vec![5, "be", "rt_sb_stack_err"]],
+                append(
+                    (if al_truthy(&(pre)) { vec![vec![4, 0, 7]] } else { None }),
+                    vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870752],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![22, 7, 6],
+                        vec![140, "l", 12],
+                        (if al_truthy(&(nozx)) { vec![1, 0, 12] } else { vec![141, 12] }),
+                        vec![4, 0, 7],
+                        vec![2, 12, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                )
+            )
+        ]
+    ])
+}
+
+/// Negative temporary-save regressions: each lets the parked rcx reach a use or the slot reach another reader, so the
+/// spill reads rcx and the caller's clobbered rcx is rejected; plus guarded no-heap-regs prologue bypasses.
+// local
+fn xav_pol_neg_tsv_cases() -> Vec<Val> {
+    let want = "call-clobbered register passed in rcx to xfn_tsvn";
+    vec![
+        vec![
+            "tsv-neg-reload-read",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn1a", "xfn_tsvn1b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![1, 0, 1]]),
+            concat(want, "1b")
+        ],
+        vec![
+            "tsv-neg-slot-other-reg",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn2a", "xfn_tsvn2b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![2, 0, 5, -16]]),
+            concat(want, "2b")
+        ],
+        vec![
+            "tsv-neg-slot-lea-escape",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn3a", "xfn_tsvn3b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![14, 6, 5, -16], vec![4, 6, 7]]),
+            concat(want, "3b")
+        ],
+        vec![
+            "tsv-neg-pop-in-body",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn4a", "xfn_tsvn4b", vec![vec![4, 1, 7], vec![18, 2], vec![19, 2], vec![2, 1, 5, -16]]),
+            concat(want, "4b")
+        ],
+        vec![
+            "tsv-neg-rsp-based-load",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn5a", "xfn_tsvn5b", vec![vec![4, 1, 7], vec![3, 4, 0, 7], vec![2, 6, 4, 0], vec![2, 1, 5, -16]]),
+            concat(want, "5b")
+        ],
+        vec![
+            "tsv-neg-mv-count-reads-rcx",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn6a", "xfn_tsvn6b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![150, 216, 3]]),
+            concat(want, "6b")
+        ],
+        vec![
+            "tsv-neg-user-call-after-reload",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn7a", "xfn_tsvn7b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![9, "xfn_tsv_leaf"]]),
+            concat(want, "7b")
+        ],
+        vec![
+            "tsv-neg-loop-reads-after-reload",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn8a", "xfn_tsvn8b", vec![
+                vec![4, 1, 7],
+                vec![2, 1, 5, -16],
+                vec![4, 2, 0],
+                vec![7, 9301],
+                vec![0, 9300],
+                vec![1, 0, 1],
+                vec![11, 2, 8],
+                vec![0, 9301],
+                vec![10, 2, 24],
+                vec![5, "l", 9300]
+            ]),
+            concat(want, "8b")
+        ],
+        vec![
+            "tsv-neg-second-store",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn9a", "xfn_tsvn9b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![3, 5, -16, 2]]),
+            concat(want, "9b")
+        ],
+        vec![
+            "nhr-neg-guard-not-before-frame",
+            None,
+            xav_pol_nhr_guard_pair("xfn_nhrgn1", true, None),
+            "R4 violation: heap-register-clobbering call xfn_nhrgn1_b while r12/r13 borrowed"
+        ],
+        vec![
+            "nhr-neg-setcc-without-zext",
+            None,
+            xav_pol_nhr_guard_pair("xfn_nhrgn2", None, true),
+            "xfn_nhrgn2_b@11: R4 violation: read of unsaved/uninitialized heap reg r12"
+        ],
+        vec![
+            "nhr-neg-shrink-prefix-reads-r12",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsn1", vec![vec![22, 6, 12]]),
+            "R4 violation: heap-register-clobbering call xfn_nhrsn1_b while r12/r13 borrowed"
+        ],
+        vec![
+            "nhr-neg-shrink-prefix-moves-rsp",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsn2", vec![vec![12, 4, 8], vec![11, 4, 8], vec![22, 6, 2]]),
+            "R4 violation: heap-register-clobbering call xfn_nhrsn2_b while r12/r13 borrowed"
+        ]
+    ]
+}
+
+/// Caller passing the thread-context base in rcx to callee `cb`, whose frame (`ngc` declared GC slots, push-i `hdr`,
+/// `sub rsp, 40`) parks rcx in `[rbp + off]` and then runs `insts` and `tail` (nil: return nil).
+// local
+fn xav_pol_tsv_tc_pair(nm: String, ngc: i64, hdr: i64, off: i64, insts: Vec<Val>, tail_2: Vec<Val>) -> Vec<Val> {
+    xav_pol_tsv_tc_pro(nm, ngc, vec![vec![20, hdr], vec![12, 4, 40]], off, insts, tail_2)
+}
+
+/// xav-pol-tsv-tc-pair with the callee prologue after `push rbp; mov rbp, rsp` given as `pro`.
+// local
+fn xav_pol_tsv_tc_pro(nm: String, ngc: i64, pro: Vec<Val>, off: i64, insts: Vec<Val>, tail_2: Vec<Val>) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![70, 1, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            ngc,
+            80,
+            true,
+            append(
+                append(vec![vec![0, cb], vec![18, 5], vec![1, 5, 4]], pro),
+                cons(
+                    vec![3, 5, off, 1],
+                    append(
+                        insts,
+                        if tail_2.is_none() {
+                            vec![vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]]
+                        } else {
+                            tail_2
+                        }
+                    )
+                )
+            )
+        ]
+    ])
+}
+
+/// Caller passing its frame pointer in r10 to callee `cb`, which parks r10 in [rbp-16], reloads it and tail-calls
+/// itself through rt_tail_guard (guard code 1) with the reloaded r10 as the closure environment.
+// local
+fn xav_pol_tsv_tg_pair(nm: String) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![1, 10, 4],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, cb],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 10],
+                vec![4, 10, 7],
+                vec![2, 10, 5, -16],
+                vec![15, 11, cb],
+                vec![4, 0, 1],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![7, "rt_tail_guard"]
+            ]
+        ]
+    ])
+}
+
+/// Positive temporary-save bounds: a park in the first frame word below the GC slots a collection scans, across that
+/// collection, and a multi-value return whose count store follows a rewrite of the parked register.
+// local
+fn xav_pol_pos_tsv_r2_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "tsv-pos-slot-below-gc-window",
+            true,
+            xav_pol_tsv_tc_pair("xfn_tsvq1", 1, 1, -24, vec![vec![142, 5, -16, 7], vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 1, 5, -24]], None)
+        ],
+        vec![
+            "tsv-pos-mv-count-after-rewrite",
+            true,
+            xav_pol_tsv_tc_pair("xfn_tsvq2", 0, 0, -16, vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![4, 1, 7], vec![4, 2, 7], vec![150, 216, 3]], None)
+        ],
+        vec![
+            "tsv-pos-nil-init-push-no-header",
+            true,
+            xav_pol_tsv_tc_pro("xfn_tsvq3", 1, vec![vec![20, 1], vec![20, 7], vec![12, 4, 24]], -24, vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 1, 5, -24]], None)
+        ]
+    ]
+}
+
+/// Negative temporary-save regressions found by the R131 review, each passing before the fix: a park in a GC root slot
+/// across a collection (reloaded, never reloaded, or covered by a later running-count store), a park with no reload, a
+/// reload a multi-value `ret` or rt_unwind_return delivers to the caller, and an r10 park rt_tail_guard forwards.
+// local
+fn xav_pol_neg_tsv_r2_cases() -> Vec<Val> {
+    let want = "thread-context pointer passed in rcx to xfn_tsvg";
+    vec![
+        vec![
+            "tsv-neg-gc-root-slot",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg1", 1, 1, -16, vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 1, 5, -16]], None),
+            concat("xfn_tsvg1a@9: ", want, "1b")
+        ],
+        vec![
+            "tsv-neg-gc-root-slot-no-reload",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg2", 1, 1, -16, vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"]], None),
+            concat("xfn_tsvg2a@9: ", want, "2b")
+        ],
+        vec![
+            "tsv-neg-running-count-window",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg3", 1, 0, -32, vec![
+                vec![142, 5, -16, 7],
+                vec![142, 5, -24, 7],
+                vec![142, 5, -8, 3],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![2, 1, 5, -32]
+            ], None),
+            concat("xfn_tsvg3a@9: ", want, "3b")
+        ],
+        vec![
+            "tsv-neg-no-reload",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg4", 0, 0, -16, vec![vec![4, 1, 7]], None),
+            concat("xfn_tsvg4a@9: ", want, "4b")
+        ],
+        vec![
+            "tsv-neg-mv-ret-after-reload",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg5", 0, 0, -16, vec![vec![4, 1, 7], vec![4, 2, 7], vec![150, 216, 3], vec![2, 1, 5, -16]], None),
+            concat("xfn_tsvg5a@9: ", want, "5b")
+        ],
+        vec![
+            "tsv-neg-mv-unwind-return",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg6", 0, 0, -16, vec![vec![4, 1, 7], vec![4, 2, 7], vec![150, 216, 3], vec![2, 1, 5, -16], vec![4, 7, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![7, "rt_unwind_return"]]),
+            concat("xfn_tsvg6a@9: ", want, "6b")
+        ],
+        vec![
+            "tsv-neg-late-header-window",
+            None,
+            xav_pol_tsv_tc_pro("xfn_tsvg8", 0, vec![vec![4, 0, 0], vec![20, 3], vec![12, 4, 40]], -32, vec![
+                vec![142, 5, -16, 7],
+                vec![142, 5, -24, 7],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![2, 1, 5, -32]
+            ], None),
+            concat("xfn_tsvg8a@9: ", want, "8b")
+        ],
+        vec![
+            "tsv-neg-tail-guard-r10",
+            None,
+            xav_pol_tsv_tg_pair("xfn_tsvg7"),
+            "xfn_tsvg7a@9: function xfn_tsvg7b reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+        ]
+    ]
+}
+
+/// Caller passing the thread-context base in `reg` to callee `cb`, whose `push 0; sub rsp, 40` frame parks `reg` in
+/// [rbp-16] and then runs `insts` and `tail` (nil: return nil).
+// local
+fn xav_pol_tsv_tcr_pair(nm: String, reg: i64, insts: Vec<Val>, tail_2: Vec<Val>) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![70, reg, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, cb], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![12, 4, 40], vec![3, 5, -16, reg]],
+                append(
+                    insts,
+                    if tail_2.is_none() {
+                        vec![vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]]
+                    } else {
+                        tail_2
+                    }
+                )
+            )
+        ]
+    ])
+}
+
+/// The R174 end-to-end launder: caller `a` calls 2-value callee `c` (count 2, marker = a's rsp), passes the TC base in
+/// rcx to `b`, which parks rcx, raises the count to 3 through `[tcb+216]` and reloads rcx, then reads rcx through the
+/// standard multi-value clamp (`cmp r11, 2; cmovle rcx, r9`) and returns it as a value.
+// local
+fn xav_pol_tsv_launder(nm: String) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    let cc = concat(nm, "c");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![9, cc],
+                vec![70, 1, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![70, 10, 224],
+                vec![22, 10, 4],
+                vec![5, "ne", 9600],
+                vec![70, 11, 216],
+                vec![4, 9, 7],
+                vec![10, 11, 2],
+                vec![76, "le", 1, 9],
+                vec![1, 0, 1],
+                vec![0, 9600],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cc,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, cc],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![4, 0, 7],
+                vec![4, 2, 7],
+                vec![4, 11, 2],
+                vec![71, 216, 11],
+                vec![14, 11, 5, 16],
+                vec![71, 224, 11],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, cb],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 40],
+                vec![3, 5, -16, 1],
+                vec![70, 9, 0],
+                vec![142, 9, 216, 3],
+                vec![2, 1, 5, -16],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ]
+    ])
+}
+
+/// Negative temporary-save regressions found by the R174 review, each passing before the fix: a multi-value count or
+/// marker store through the TC base gs:[0] (immediate, register, XMM, offset-folded base or a base copy; before or after
+/// the reload; rcx or r8) or at an unaligned direct gs:[220], the end-to-end launder through a stale multi-value
+/// marker, and a reload that reads the caller's frame after the epilogue (directly or through a local jump) or on a path
+/// that skips the frame setup.
+// local
+fn xav_pol_neg_tsv_r3_cases() -> Vec<Val> {
+    let want = "thread-context pointer passed in rcx to xfn_tsvh";
+    vec![
+        vec![
+            "tsv-neg-tcb-count-before-reload",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh1", 1, vec![vec![70, 9, 0], vec![142, 9, 216, 3], vec![2, 1, 5, -16]], None),
+            concat(want, "1b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-after-reload",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh2", 1, vec![vec![2, 1, 5, -16], vec![70, 9, 0], vec![142, 9, 216, 3]], None),
+            concat(want, "2b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-before-rt-tail",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh12", 1, vec![vec![2, 1, 5, -16], vec![70, 9, 0], vec![142, 9, 216, 3], vec![4, 7, 7], vec![4, 6, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![7, "rt_b_cons"]]),
+            concat(want, "12b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-reg-store",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh3", 1, vec![vec![70, 9, 0], vec![4, 11, 3], vec![3, 9, 216, 11], vec![2, 1, 5, -16]], None),
+            concat(want, "3b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-xmm-store",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh4", 1, vec![vec![70, 9, 0], vec![96, 9, 216, 0], vec![2, 1, 5, -16]], None),
+            concat(want, "4b")
+        ],
+        vec![
+            "tsv-neg-tcb-offset-folded-store",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh5", 1, vec![vec![70, 9, 0], vec![11, 9, 216], vec![142, 9, 0, 3], vec![2, 1, 5, -16]], None),
+            concat(want, "5b")
+        ],
+        vec![
+            "tsv-neg-tcb-r8-marker-via-copy",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh6", 8, vec![vec![2, 8, 5, -16], vec![70, 9, 0], vec![1, 10, 9], vec![142, 10, 224, 0]], None),
+            "xfn_tsvh6a@9: thread-context pointer passed in r8 to xfn_tsvh6b"
+        ],
+        vec![
+            "tsv-neg-tcb-launder-e2e",
+            None,
+            xav_pol_tsv_launder("xfn_tsvh7"),
+            "xfn_tsvh7a@10: thread-context pointer passed in rcx to xfn_tsvh7b"
+        ],
+        vec![
+            "tsv-neg-gs-unaligned-count",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh8", 1, vec![vec![2, 1, 5, -16], vec![4, 11, 1], vec![71, 220, 11]], None),
+            concat(want, "8b")
+        ],
+        vec![
+            "tsv-neg-post-epilogue-reload",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh9", 1, vec![vec![4, 1, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![2, 1, 5, -16], vec![4, 0, 7], vec![21]]),
+            concat(want, "9b")
+        ],
+        vec![
+            "tsv-neg-epilogue-local-jump",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh10", 1, vec![vec![4, 1, 7]], vec![
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![7, 9601],
+                vec![0, 9601],
+                vec![2, 1, 5, -16],
+                vec![4, 0, 7],
+                vec![21]
+            ]),
+            concat(want, "10b")
+        ],
+        vec![
+            "tsv-neg-unframed-path-reload",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_tsvh11a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_tsvh11a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![70, 1, 0],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![4, 2, 7],
+                        vec![9, "xfn_tsvh11b"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_tsvh11b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_tsvh11b"],
+                        vec![28, 7, 7],
+                        vec![5, "e", 9602],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 40],
+                        vec![3, 5, -16, 1],
+                        vec![4, 1, 7],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21],
+                        vec![0, 9602],
+                        vec![2, 1, 5, -16],
+                        vec![4, 1, 7],
+                        vec![4, 0, 7],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            concat(want, "11b")
+        ]
+    ]
+}
+
+/// Positive R174 temporary-save bounds: a function that loads the TC base keeps the exemption when the parked register
+/// is rewritten before every exit, and an epilogue may end in a runtime tail transfer that ignores the register.
+// local
+fn xav_pol_pos_tsv_r3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "tsv-pos-tcb-load-reg-rewritten",
+            true,
+            xav_pol_tsv_tcr_pair("xfn_tsvq4", 1, vec![vec![70, 9, 0], vec![2, 1, 5, -16], vec![4, 1, 7]], None)
+        ],
+        vec![
+            "tsv-pos-epilogue-rt-tail",
+            true,
+            xav_pol_tsv_tcr_pair("xfn_tsvq5", 1, vec![vec![2, 1, 5, -16], vec![4, 7, 7], vec![4, 6, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![7, "rt_b_cons"]])
+        ]
+    ]
+}
+
+/// Every positive temporary-save fixture group: the R131 shapes, the R154 bounds and the R174 bounds.
+// local
+fn xav_pol_pos_tsv_all() -> Vec<Val> {
+    append(xav_pol_pos_tsv_cases(), append(xav_pol_pos_tsv_r2_cases(), xav_pol_pos_tsv_r3_cases()))
+}
+
+/// Every negative temporary-save fixture group: the R131 shapes, the R154 bypasses and the R174 bypasses.
+// local
+fn xav_pol_neg_tsv_all() -> Vec<Val> {
+    append(xav_pol_neg_tsv_cases(), append(xav_pol_neg_tsv_r2_cases(), xav_pol_neg_tsv_r3_cases()))
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
@@ -6339,7 +7216,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                             xav_pol_pos_s1_cases(),
                             append(
                                 xav_pol_pos_jtbl_copy_cases(),
-                                append(xav_pol_pos_isr_cases(), append(xav_pol_pos_fp3_cases(), xav_pol_pos_bsx_cases()))
+                                append(
+                                    xav_pol_pos_isr_cases(),
+                                    append(append(xav_pol_pos_tsv_all(), xav_pol_pos_fp3_cases()), xav_pol_pos_bsx_cases())
+                                )
                             )
                         )
                     )
@@ -6369,7 +7249,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                             xav_pol_neg_s1_ipra_cases(),
                                             append(
                                                 xav_pol_neg_s1_r2_cases(),
-                                                append(xav_pol_neg_isr_cases(), append(xav_pol_neg_fp3_cases(), xav_pol_neg_bsx_cases()))
+                                                append(
+                                                    xav_pol_neg_isr_cases(),
+                                                    append(append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()), xav_pol_neg_bsx_cases())
+                                                )
                                             )
                                         )
                                     )

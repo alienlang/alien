@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2551,12 +2551,75 @@ function xavAmirNhrSkipSbFuel(insts: readonly unknown[]): readonly unknown[] {
 }
 
 /**
- * Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, optional
- * canonical entry stack/fuel guard, then `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
+ * Skip at most `fuel` frameless prefix instructions (xav-amir-nhr-pre-ok-p) and labels before the entry guard or
+ * frame push: the argument checks and early-exit branches that -O2 shrink-wrapping places before the frame.
+ */
+// local
+function xavAmirNhrSkipPrefix(insts: readonly unknown[], fuel: bigint): readonly unknown[] {
+  if ((!pairp(insts))) {
+    return insts;
+  } else if ((pairp(head(insts)) && (head(head(insts)) === 0n))) {
+    return xavAmirNhrSkipPrefix(tail(insts), fuel);
+  } else if (((fuel > 0n) && al_truthy(xavAmirNhrPreOkP(head(insts))))) {
+    return xavAmirNhrSkipPrefix(tail(insts), al_wrap((fuel - 1n)));
+  } else {
+    return insts;
+  }
+}
+
+/**
+ * True when `ins` may precede a no-heap-regs frame setup: a conditional jump, or a non-stack instruction (no call,
+ * jump, return, push, pop, jump table, string, system or `gs:` op) that touches none of rsp, rbp, r12 and r13. It
+ * runs before the header and the borrow, so a trap there unwinds with the caller's heap registers, and the
+ * path-sensitive step checks still reject any heap-register use outside the frame.
+ */
+// local
+function xavAmirNhrPreOkP(ins: unknown): boolean {
+  return (
+    pairp(ins)
+      ? (
+        al_truthy(fixnump(head(ins)))
+          ? (() => {
+            const op = head(ins);
+            if ((op === 5n)) {
+              return true;
+            } else if (((op === 6n) ||
+              (op === 7n) ||
+              (op === 8n) ||
+              (op === 9n) ||
+              (op === 18n) ||
+              (op === 19n) ||
+              (op === 20n) ||
+              (op === 21n) ||
+              (op === 53n) ||
+              (op === 54n) ||
+              (op === 55n) ||
+              (op === 59n) ||
+              (op === 60n) ||
+              (op === 70n) ||
+              (op === 71n) ||
+              (op === 75n) ||
+              (op === 150n))) {
+              return null;
+            } else {
+              const [rm, wm, _xr, _xw] = xavAmirRwMasks(ins);
+              return (al_bool((((rm | wm) & 12336n) === 0n)) && al_bool((!((rm | wm) === 0n))));
+            }
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue position (leading labels, an optional
+ * shrink-wrapped frameless prefix (xav-amir-nhr-skip-prefix), optional canonical entry stack/fuel guard, then
+ * `push rbp; mov rbp, rsp; push-i imm`; never mid-stream).
  */
 // local
 function xavAmirNhrProHdr(insts: readonly unknown[]): bigint {
-  const body = xavAmirNhrSkipSbFuel(xavAmirNhrSkipStackGuard(xavAmirNhrSkipLbls(insts)));
+  const body = xavAmirNhrSkipSbFuel(xavAmirNhrSkipStackGuard(xavAmirNhrSkipPrefix(xavAmirNhrSkipLbls(insts), 24n)));
   if ((pairp(body) && pairp(tail(body)) && pairp(tail(tail(body))))) {
     const i0 = head(body);
     const i1 = head(tail(body));

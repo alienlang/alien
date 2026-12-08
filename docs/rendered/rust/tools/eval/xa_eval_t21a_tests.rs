@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 4 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 11 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -492,12 +492,392 @@ fn xae_test_t21a_diagnostics() -> Val {
     }
 }
 
+/// Part 4: trait calls on newtype receivers resolve at the static newtype like compiled code (T21A.6), although the
+/// values stay erased: direct calls, generics, inherited defaults, parameterized impls, pack-dyn and ->> steps.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_test_t21a_traits() -> Val {
+    let env = xae_make_env();
+    let hdr = "(newtype UserId i64) (newtype (Id a) i64)\n              (trait (W a) (w ((x a)) -> i64) (def w2 ((x a)) -> i64 (* 2 (w x))))\n              (impl (W UserId) (def w ((x UserId)) -> i64 (+ (userid-val x) 10)))\n              (impl (W i64) (def w ((x i64)) -> i64 (+ x 100)))\n              (impl ((a W)) (W (list a)) (def w ((xs (list a))) -> i64 (if (null xs) 0 (+ (w (car xs)) (w (cdr xs))))))\n              (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ (id-val x) 1000)))\n              (def (g (a W)) ((x a)) -> i64 (w x))\n              (def (sum-w (a W)) ((xs (list a)) (acc i64)) -> i64 (if (null xs) acc (sum-w (cdr xs) (+ acc (w (car xs))))))\n              (def via-dyn ((d (dyn W))) -> i64 (w d))\n              (struct Acct (owner UserId))\n              (type Uid UserId)\n              (def by-alias ((u Uid)) -> i64 (w u)) ";
+    if al_truthy(&(xae_assert_run(
+            "t21a-trait-newtype-receivers",
+            concat(hdr, "(let* ((u (make-userid 7)) ((i (Id i64)) (make-id 3)))\n                    (list (w u) (w 7) (w (acct-owner (make-acct u))) (w (userid-with-val u 8)) (w2 u) (w2 7)\n                          (g u) (g 7) (sum-w (list u (make-userid 1)) 0) (sum-w (list 1) 0)\n                          (w (list u (make-userid 2))) (w (list 1)) (w2 (list u)) (w i) (via-dyn (pack-dyn W u)) (via-dyn (pack-dyn W 7))\n                          (->> u w) (->> u (w)) (by-alias u)\n                          (let ((u 5)) (w u)) (let ((w (lambda ((z i64)) -> i64 z))) (w 4))))"),
+            vec![17, 107, 17, 18, 34, 214, 17, 107, 28, 101, 29, 101, 34, 1003, 17, 107, 17, 17, 17, 105, 4],
+            env
+        ))) {
+        if al_truthy(&(xae_assert_err_msg(
+                "t21a-trait-newtype-missing-impl",
+                "(newtype UserId i64) (trait (W a) (w ((x a)) -> i64))\n         (impl (W i64) (def w ((x i64)) -> i64 x)) (struct Acct (owner UserId))\n         (w (acct-owner (make-acct (make-userid 7))))",
+                "Type error: type userid does not implement trait w (calling trait method w)",
+                env
+            ))) {
+            xae_assert_err_msg(
+                "t21a-trait-newtype-key-marker-forged",
+                "(newtype UserId i64) (trait (W a) (w ((x a)) -> i64))\n         (impl (W UserId) (def w ((x UserId)) -> i64 1)) (impl (W i64) (def w ((x i64)) -> i64 2))\n         (w (pack-dyn W 7 __xae_b_ntkey:userid))",
+                "Forbidden internal compiler op in user code: __xae_b_ntkey:userid",
+                env
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Part 5: a `pack-dyn` at a parameterized impl that binds a newtype builds its vtable from the specializations the
+/// compiler monomorphizes (and checks the impl's constraints there), and a `->>` step keeps the newtype result of a
+/// non-trait step and specializes a constrained generic, as compiled code does.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_test_t21a_traits_par() -> Val {
+    let env = xae_make_env();
+    let hdr = "(newtype UserId i64) (newtype (Box a) i64) (trait (W a) (w ((x a)) -> i64))\n              (impl (W UserId) (def w ((x UserId)) -> i64 17)) (impl (W i64) (def w ((x i64)) -> i64 107))\n              (impl ((a W)) (W (Box a)) (def w ((x (Box a))) -> i64 (+ 1000 (box-val x))))\n              (impl ((a W)) (W (list a)) (def w ((xs (list a))) -> i64 (if (null xs) 0 (+ (w (car xs)) (w (cdr xs))))))\n              (def via-dyn ((d (dyn W))) -> i64 (w d))\n              (def to-int ((x UserId)) -> i64 (userid-val x))\n              (def (g (a W)) ((x a)) -> i64 (w x)) (def (g2 (a W)) ((k i64) (x a)) -> i64 (+ k (w x))) ";
+    if al_truthy(&(xae_assert_run(
+            "t21a-trait-newtype-pack-par-impl",
+            concat(hdr, "(let (((b (Box UserId)) (make-box 3)) ((c (Box i64)) (make-box 4)) (u (make-userid 7)))\n                    (list (via-dyn (pack-dyn W b)) (via-dyn (pack-dyn W c)) (via-dyn (pack-dyn W (list u)))\n                          (via-dyn (pack-dyn W (list (list u) (list u u)))) (via-dyn (pack-dyn W (list b b)))\n                          (via-dyn (pack-dyn W (list 1)))))"),
+            vec![1003, 1004, 17, 51, 2006, 107],
+            env
+        ))) {
+        if al_truthy(&(xae_assert_run(
+                "t21a-trait-newtype-thread-steps",
+                concat(hdr, "(let ((u (make-userid 7)))\n                    (list (->> 7 make-userid w) (->> (make-userid 7) g) (->> 7 make-userid g) (->> u (g2 100))\n                          (->> 8 (userid-with-val u) w) (->> u to-int w) (->> 5 (g2 100)) (->> 7 g)))"),
+                vec![17, 17, 17, 117, 17, 107, 207, 107],
+                env
+            ))) {
+            xae_assert_err_msg(
+                "t21a-trait-newtype-pack-par-impl-missing",
+                "(newtype UserId i64) (newtype (Box a) i64) (trait (W a) (w ((x a)) -> i64))\n         (impl (W i64) (def w ((x i64)) -> i64 107)) (impl ((a W)) (W (Box a)) (def w ((x (Box a))) -> i64 1007))\n         (def via-dyn ((d (dyn W))) -> i64 (w d))\n         (let (((b (Box UserId)) (make-box 3))) (via-dyn (pack-dyn W b)))",
+                "Type error: type (box userid) does not implement trait w",
+                env
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Part 6: parameterized-impl constraints at a type mentioning a newtype are checked statically as the compiler checks
+/// them (the erased value can no longer show its elements): to any depth, inline and `:where`, newtype or not, at
+/// `pack-dyn`, direct and `->>` calls and constrained generic calls, with the compiler's diagnostics; instantiations
+/// that satisfy them keep compiled results (W has no i64 impl, so no run-time check of erased elements may run).
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_test_t21a_traits_cs() -> Val {
+    let env = xae_make_env();
+    let hdr = "(newtype UserId i64) (newtype Bad i64) (newtype (Box a) i64) (newtype (P2 a b) i64)\n              (trait (W a) (w ((x a)) -> i64)) (trait (S a) (s ((x a)) -> i64))\n              (trait (V a) (v ((x a)) -> i64)) (trait (U a) :super (V a) (u ((x a)) -> i64))\n              (impl (W UserId) (def w ((x UserId)) -> i64 17)) (impl (S i64) (def s ((x i64)) -> i64 5))\n              (impl (V UserId) (def v ((x UserId)) -> i64 1)) (impl (U UserId) (def u ((x UserId)) -> i64 2))\n              (impl ((a V)) (V (Box a)) (def v ((x (Box a))) -> i64 30))\n              (impl ((a U)) (U (Box a)) (def u ((x (Box a))) -> i64 40))\n              (impl ((a W)) (W (Box a)) (def w ((x (Box a))) -> i64 (+ 1000 (box-val x))))\n              (impl ((a W)) (W (list a)) (def w ((xs (list a))) -> i64 (if (null xs) 42 (+ (w (car xs)) (w (cdr xs))))))\n              (impl ((a W) (b S)) (W (P2 a b)) (def w ((x (P2 a b))) -> i64 77))\n              (struct (SBox a) (v a)) (impl ((a W)) (W (SBox a)) (def w ((x (SBox a))) -> i64 5))\n              (def via-dyn ((d (dyn W))) -> i64 (w d)) (def via-u ((d (dyn U))) -> i64 (+ (u d) (v d)))\n              (def (g (a W)) ((x a)) -> i64 5) (def (g2 a :where (W a)) ((x a)) -> i64 (w x)) ";
+    let bx = "(let (((b (Box Bad)) (make-box 3)) ((bb (Box (Box Bad))) (make-box 4))) ";
+    let nb = "does not implement trait w";
+    if al_truthy(&(xae_assert_run(
+            "t21a-trait-newtype-cs-hold",
+            concat(hdr, "(let* ((uid (make-userid 7)) ((b (Box UserId)) (make-box 3)) ((bb (Box (Box UserId))) (make-box 4))\n                         ((p (P2 UserId i64)) (make-p2 1)) ((xs (list (list UserId))) nil)\n                         ((s2 (SBox UserId)) (make-sbox (make-userid 2))))\n                    (list (via-dyn (pack-dyn W (list uid))) (w bb) (via-dyn (pack-dyn W bb)) (via-dyn (pack-dyn W p)) (w p)\n                          (g b) (g2 b) (g2 bb) (via-dyn (pack-dyn W (list b b))) (w xs) (via-dyn (pack-dyn W xs))\n                          (via-u (pack-dyn U b)) (u b) (->> b w) (->> bb g2) (via-dyn (pack-dyn W s2)) (w s2)))"),
+            vec![59, 1004, 1004, 77, 77, 5, 1003, 1004, 2048, 42, 42, 70, 40, 1003, 1004, 5, 5],
+            env
+        ))) {
+        if al_truthy(&(xae_assert_err_msg(
+                "t21a-cs-pack-nested",
+                concat(hdr, bx, "(via-dyn (pack-dyn W bb)))"),
+                concat("type (box (box bad)) ", nb),
+                env
+            ))) {
+            if al_truthy(&(xae_assert_err_msg(
+                    "t21a-cs-pack-list-of-box",
+                    concat(hdr, bx, "(via-dyn (pack-dyn W (list b))))"),
+                    concat("type (list (box bad)) ", nb),
+                    env
+                ))) {
+                if al_truthy(&(xae_assert_err_msg(
+                        "t21a-cs-pack-empty-nested-list",
+                        concat(hdr, "(let (((xs (list (list Bad))) nil)) (via-dyn (pack-dyn W xs)))"),
+                        concat("type (list (list bad)) ", nb),
+                        env
+                    ))) {
+                    if al_truthy(&(xae_assert_err_msg(
+                            "t21a-cs-pack-where",
+                            "(newtype Bad i64) (newtype (Box a) i64) (trait (W a) (w ((x a)) -> i64)) (impl (W i64) (def w ((x i64)) -> i64 7))\n         (impl (a :where (W a)) (W (Box a)) (def w ((x (Box a))) -> i64 (+ 1000 (box-val x))))\n         (def via-dyn ((d (dyn W))) -> i64 (w d)) (let (((b (Box Bad)) (make-box 3))) (via-dyn (pack-dyn W b)))",
+                            concat("type (box bad) ", nb),
+                            env
+                        ))) {
+                        if al_truthy(&(xae_assert_err_msg(
+                                "t21a-cs-pack-sibling-param",
+                                concat(hdr, "(let (((p (P2 UserId str)) (make-p2 3))) (via-dyn (pack-dyn W p)))"),
+                                concat("type (p2 userid str) ", nb),
+                                env
+                            ))) {
+                            if al_truthy(&(xae_assert_err_msg(
+                                    "t21a-cs-pack-non-newtype-arg",
+                                    concat(hdr, "(let (((c (Box str)) (make-box 3))) (via-dyn (pack-dyn W c)))"),
+                                    concat("type (box str) ", nb),
+                                    env
+                                ))) {
+                                if al_truthy(&(xae_assert_err_msg(
+                                        "t21a-cs-pack-struct",
+                                        concat(hdr, "(let (((s (SBox Bad)) (make-sbox (make-bad 3)))) (via-dyn (pack-dyn W s)))"),
+                                        concat("type (sbox bad) ", nb),
+                                        env
+                                    ))) {
+                                    if al_truthy(&(xae_assert_err_msg(
+                                            "t21a-cs-call-struct",
+                                            concat(hdr, "(let (((s (SBox Bad)) (make-sbox (make-bad 3)))) (w s))"),
+                                            concat("type bad ", nb),
+                                            env
+                                        ))) {
+                                        if al_truthy(&(xae_assert_err_msg("t21a-cs-call-elem", concat(hdr, bx, "(w b))"), concat("type bad ", nb), env))) {
+                                            if al_truthy(&(xae_assert_err_msg(
+                                                    "t21a-cs-call-nested",
+                                                    concat(hdr, bx, "(w bb))"),
+                                                    concat("type (box bad) ", nb),
+                                                    env
+                                                ))) {
+                                                if al_truthy(&(xae_assert_err_msg("t21a-cs-step-elem", concat(hdr, bx, "(->> b w))"), concat("type bad ", nb), env))) {
+                                                    if al_truthy(&(xae_assert_err_msg("t21a-cs-generic", concat(hdr, bx, "(g b))"), concat("type (box bad) ", nb), env))) {
+                                                        if al_truthy(&(xae_assert_err_msg(
+                                                                "t21a-cs-generic-where",
+                                                                concat(hdr, bx, "(g2 b))"),
+                                                                concat("type (box bad) ", nb),
+                                                                env
+                                                            ))) {
+                                                            xae_assert_err_msg(
+                                                                "t21a-cs-supertrait",
+                                                                "(newtype UserId i64) (newtype (Box a) i64) (trait (V a) (v ((x a)) -> i64))\n         (trait (U a) :super (V a) (u ((x a)) -> i64)) (trait (Q a) (q ((x a)) -> i64))\n         (impl (V UserId) (def v ((x UserId)) -> i64 1)) (impl (U UserId) (def u ((x UserId)) -> i64 2))\n         (impl ((a Q)) (V (Box a)) (def v ((x (Box a))) -> i64 30)) (impl ((a U)) (U (Box a)) (def u ((x (Box a))) -> i64 40))\n         (let (((b (Box UserId)) (make-box 3))) (u b))",
+                                                                "type (box userid) must implement supertrait v required by u",
+                                                                env
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Part 7 program text: `(pack-dyn W xs)` of an empty list `xs` annotated `ty`.
+// local
+fn xae_t21a_cl_pack(ty: String) -> String {
+    concat("(let (((xs ", ty, ") nil)) (via-dyn (pack-dyn W xs)))")
+}
+
+/// Part 7 program text: `body` with `b` bound to a `(Box ty)`.
+// local
+fn xae_t21a_cl_box(ty: String, body: String) -> String {
+    concat("(let (((b (Box ", ty, ")) (make-box 3))) ", body, ")")
+}
+
+/// Part 7 program text: `body` inside an unconstrained generic over `x : (P2 UserId a)`, called at `(P2 UserId str)`.
+// local
+fn xae_t21a_cl_open(body: String) -> String {
+    concat("(def (foo a) ((x (P2 UserId a))) -> i64 ", body, ") (let (((p (P2 UserId str)) (make-p2 3))) (foo p))")
+}
+
+/// Part 7: the static checks judge every closed type as the compiler does (`fn`, option, tuple, `dyn`, `any` and the
+/// bare built-in types implement no trait, so a run-time-only element check can no longer be skipped for them), and a
+/// type variable of an unconstrained generic implements nothing, so no specialization is built at an open binding
+/// (the compiler's diagnostics); blanket impls and constrained generics keep compiled results.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_test_t21a_traits_closed() -> Val {
+    let env = xae_make_env();
+    let hdr = "(newtype UserId i64) (newtype (Box a) i64) (newtype (P2 a b) i64) (newtype (P3 a b) i64)\n              (trait (W a) (w ((x a)) -> i64)) (trait (S a) (s ((x a)) -> i64))\n              (impl (W UserId) (def w ((x UserId)) -> i64 17)) (impl (S i64) (def s ((x i64)) -> i64 5))\n              (impl ((a W)) (W (Box a)) (def w ((x (Box a))) -> i64 (+ 1000 (box-val x))))\n              (impl ((a W)) (W (list a)) (def w ((xs (list a))) -> i64 (if (null xs) 42 (+ (w (car xs)) (w (cdr xs))))))\n              (impl ((a W) (b S)) (W (P2 a b)) (def w ((x (P2 a b))) -> i64 77))\n              (impl (a b) (W (P3 a b)) (def w ((x (P3 a b))) -> i64 23))\n              (def via-dyn ((d (dyn W))) -> i64 (w d)) (def (g (a W)) ((x a)) -> i64 5) ";
+    let nb = " does not implement trait w";
+    if al_truthy(&(xae_assert_err_msg(
+            "t21a-closed-pack-list-fn",
+            concat(hdr, xae_t21a_cl_pack("(list (fn (UserId) i64))")),
+            concat("type (list (fn (userid) i64))", nb),
+            env
+        ))) {
+        if al_truthy(&(xae_assert_err_msg(
+                "t21a-closed-pack-list-opt",
+                concat(hdr, xae_t21a_cl_pack("(list (? UserId))")),
+                concat("type (list (? userid))", nb),
+                env
+            ))) {
+            if al_truthy(&(xae_assert_err_msg(
+                    "t21a-closed-pack-list-tuple",
+                    concat(hdr, xae_t21a_cl_pack("(list (tuple UserId i64))")),
+                    concat("type (list (tuple userid i64))", nb),
+                    env
+                ))) {
+                if al_truthy(&(xae_assert_err_msg(
+                        "t21a-closed-pack-p2-fn",
+                        concat(hdr, xae_t21a_cl_pack("(P2 UserId (fn (i64) i64))")),
+                        concat("type (p2 userid (fn (i64) i64))", nb),
+                        env
+                    ))) {
+                    if al_truthy(&(xae_assert_err_msg(
+                            "t21a-closed-pack-box-i64-vec",
+                            concat(hdr, xae_t21a_cl_box("i64-vec", "(via-dyn (pack-dyn W b))")),
+                            concat("type (box i64-vec)", nb),
+                            env
+                        ))) {
+                        if al_truthy(&(xae_assert_err_msg(
+                                "t21a-closed-pack-box-dyn",
+                                concat(hdr, xae_t21a_cl_box("(dyn W)", "(via-dyn (pack-dyn W b))")),
+                                concat("type (box | dyn:w|)", nb),
+                                env
+                            ))) {
+                            if al_truthy(&(xae_assert_err_msg(
+                                    "t21a-closed-pack-box-any",
+                                    concat(hdr, xae_t21a_cl_box("any", "(via-dyn (pack-dyn W b))")),
+                                    concat("type (box any)", nb),
+                                    env
+                                ))) {
+                                if al_truthy(&(xae_assert_err_msg(
+                                        "t21a-closed-call-box-any",
+                                        concat(hdr, xae_t21a_cl_box("any", "(w b)")),
+                                        concat("type any", nb),
+                                        env
+                                    ))) {
+                                    if al_truthy(&(xae_assert_err_msg(
+                                            "t21a-closed-call-box-fn",
+                                            concat(hdr, xae_t21a_cl_box("(fn (i64) i64)", "(w b)")),
+                                            concat("type (fn (i64) i64)", nb),
+                                            env
+                                        ))) {
+                                        if al_truthy(&(xae_assert_err_msg(
+                                                "t21a-closed-call-box-dyn",
+                                                concat(hdr, xae_t21a_cl_box("(dyn S)", "(w b)")),
+                                                concat("type  dyn:s", nb),
+                                                env
+                                            ))) {
+                                            if al_truthy(&(xae_assert_err_msg(
+                                                    "t21a-closed-generic-box-i64-vec",
+                                                    concat(hdr, xae_t21a_cl_box("i64-vec", "(g b)")),
+                                                    concat("type (box i64-vec)", nb),
+                                                    env
+                                                ))) {
+                                                if al_truthy(&(xae_assert_err_msg(
+                                                        "t21a-closed-open-pack",
+                                                        concat(hdr, xae_t21a_cl_open("(via-dyn (pack-dyn W x))")),
+                                                        "Type error: pack-dyn needs a statically known receiver type for trait w; annotate the operand",
+                                                        env
+                                                    ))) {
+                                                    if al_truthy(&(xae_assert_err_msg(
+                                                            "t21a-closed-open-call",
+                                                            concat(hdr, xae_t21a_cl_open("(w x)")),
+                                                            "type a does not implement trait s",
+                                                            env
+                                                        ))) {
+                                                        if al_truthy(&(xae_assert_err_msg(
+                                                                "t21a-closed-open-generic",
+                                                                concat(hdr, xae_t21a_cl_open("(g x)")),
+                                                                concat("type (p2 userid a)", nb),
+                                                                env
+                                                            ))) {
+                                                            if al_truthy(&(xae_assert_run(
+                                                                    "t21a-closed-hold",
+                                                                    concat(hdr, "(def (cw (a W)) ((x (Box a))) -> i64 (w x))\n                  (def (cs (b S)) ((x (P2 UserId b))) -> i64 (via-dyn (pack-dyn W x)))\n                  (def (blanket b) ((x (P3 UserId b))) -> i64 (+ (w x) (via-dyn (pack-dyn W x))))\n                  (let (((b (Box UserId)) (make-box 3)) ((p (P2 UserId i64)) (make-p2 1))\n                        ((q (P3 UserId str)) (make-p3 2)) ((r (P3 UserId any)) (make-p3 4)))\n                    (list (cw b) (cs p) (blanket q) (w r)))"),
+                                                                    vec![1003, 77, 46, 23],
+                                                                    env
+                                                                ))) {
+                                                                xae_assert_run(
+                                                                    "t21a-closed-dyn-recv",
+                                                                    "(newtype UserId i64) (trait (Seq s) (:type Elem) (seq-len ((xs s)) -> i64)) (struct IntBox (v i64))\n         (impl (Seq IntBox) (:type Elem UserId) (def seq-len ((xs IntBox)) -> i64 (IntBox-v xs)))\n         (def use ((d (dyn (Seq (= (Elem) UserId))))) -> i64 (seq-len d))\n         (let ((d (pack-dyn (Seq (= (Elem) UserId)) (make-IntBox 7)))) (+ (use d) (seq-len d)))",
+                                                                    14,
+                                                                    env
+                                                                )
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_test_t21a() -> Val {
     if al_truthy(&(xae_test_t21a_core())) {
         if al_truthy(&(xae_test_t21a_guards_and_contracts())) {
-            xae_test_t21a_diagnostics()
+            if al_truthy(&(xae_test_t21a_diagnostics())) {
+                if al_truthy(&(xae_test_t21a_traits())) {
+                    if al_truthy(&(xae_test_t21a_traits_par())) {
+                        (if al_truthy(&(xae_test_t21a_traits_cs())) { xae_test_t21a_traits_closed() } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }

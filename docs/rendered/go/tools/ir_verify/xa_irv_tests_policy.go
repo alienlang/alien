@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6246,8 +6246,8 @@ func xavPolNegIsrPopFpCases(regs []any) []any {
 	}
 }
 
-// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
-// pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), and pop laundering of r10 and frame
+// pointers across all 8 exempt GPRs must never bypass liveness checks.
 // local
 func xavPolNegIsrCases() []any {
 	return append(
@@ -6401,54 +6401,6 @@ func xavPolNegIsrCases() []any {
 					},
 				),
 				"reads r10",
-			},
-			[]any{
-				"isr-neg-post-save-sub-rsp",
-				true,
-				xavPolFnsDump(
-					[]any{
-						[]any{
-							"xfn_isrn4a",
-							0,
-							80,
-							true,
-							[]any{
-								[]any{0, "xfn_isrn4a"},
-								[]any{18, 5},
-								[]any{1, 5, 4},
-								[]any{20, 0},
-								[]any{12, 4, 8},
-								[]any{1, 2, 4},
-								[]any{9, "xfn_isrn4b"},
-								[]any{4, 0, 7},
-								[]any{1, 4, 5},
-								[]any{19, 5},
-								[]any{21},
-							},
-						},
-						[]any{
-							"xfn_isrn4b",
-							0,
-							80,
-							true,
-							[]any{
-								[]any{0, "xfn_isrn4b"},
-								[]any{18, 5},
-								[]any{1, 5, 4},
-								[]any{20, 0},
-								[]any{12, 4, 16},
-								[]any{3, 5, -16, 2},
-								[]any{12, 4, 8},
-								[]any{4, 0, 7},
-								[]any{2, 2, 5, -16},
-								[]any{1, 4, 5},
-								[]any{19, 5},
-								[]any{21},
-							},
-						},
-					},
-				),
-				"frame pointer passed in rdx to xfn_isrn4b",
 			},
 		},
 		xavPolNegIsrPopFpCases(
@@ -7433,6 +7385,1127 @@ func xavPolNegBsxCases() []any {
 	}
 }
 
+// Caller passing a dead rcx, clobbered by its call to the TC-reading (so not IPRA-clean) `xfn_tsv_clob`, to callee
+// `cb`, whose body `insts` runs inside a `push rbp; mov rbp, rsp; push 0; sub rsp, 24` frame after it parks rcx in
+// [rbp-16]; `xfn_tsv_leaf` reads no argument.
+// local
+func xavPolTsvPair(ca string, cb string, insts []any) []any {
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{4, 7, 7},
+					[]any{9, "xfn_tsv_clob"},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				append(
+					[]any{
+						[]any{0, cb},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 24},
+						[]any{3, 5, -16, 1},
+					},
+					append(insts, []any{[]any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}}),
+				),
+			},
+			[]any{
+				"xfn_tsv_clob",
+				0,
+				80,
+				true,
+				[]any{[]any{0, "xfn_tsv_clob"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+			},
+			[]any{"xfn_tsv_leaf", 0, 80, true, []any{[]any{0, "xfn_tsv_leaf"}, []any{4, 0, 7}, []any{21}}},
+		},
+	)
+}
+
+// Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
+// leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
+// local
+func xavPolPosTsvCases() []any {
+	return []any{
+		[]any{
+			"tsv-pos-park-around-temp",
+			true,
+			xavPolTsvPair(
+				"xfn_tsvp1a",
+				"xfn_tsvp1b",
+				[]any{[]any{1, 1, 7}, []any{37, 1, 7}, []any{3, 5, -24, 1}, []any{2, 1, 5, -16}},
+			),
+		},
+		[]any{
+			"tsv-pos-guarded-loop-preheader",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_tsvp2a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_tsvp2a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_tsv_clob"},
+							[]any{4, 7, 7},
+							[]any{4, 6, 8},
+							[]any{4, 2, 16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{7, "xfn_tsvp2b"},
+						},
+					},
+					[]any{
+						"xfn_tsv_clob",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_tsv_clob"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+					[]any{
+						"xfn_tsvp2b",
+						1,
+						80,
+						nil,
+						[]any{
+							[]any{0, "xfn_tsvp2b"},
+							[]any{70, 11, 504},
+							[]any{22, 4, 11},
+							[]any{5, "be", "rt_sb_stack_err"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1},
+							[]any{12, 4, 40},
+							[]any{3, 5, -16, 7},
+							[]any{3, 5, -48, 1},
+							[]any{1, 1, 6},
+							[]any{37, 1, 6},
+							[]any{3, 5, -40, 1},
+							[]any{2, 1, 5, -48},
+							[]any{4, 2, 16},
+							[]any{7, 9201},
+							[]any{0, 9200},
+							[]any{2, 1, 5, -40},
+							[]any{11, 1, 8},
+							[]any{3, 5, -40, 1},
+							[]any{11, 2, -8},
+							[]any{0, 9201},
+							[]any{10, 2, 8},
+							[]any{5, "g", 9200},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_b_cons"},
+							[]any{2, 0, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{
+			"tsv-pos-post-save-sub-rsp",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_isrn4a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrn4a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{1, 2, 4},
+							[]any{9, "xfn_isrn4b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_isrn4b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_isrn4b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{3, 5, -16, 2},
+							[]any{12, 4, 8},
+							[]any{4, 0, 7},
+							[]any{2, 2, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{"nhr-pos-calls-guarded-framed-nhr", nil, xavPolNhrGuardPair("xfn_nhrgp", nil, nil)},
+		[]any{
+			"nhr-pos-calls-shrink-wrapped-nhr",
+			nil,
+			xavPolNhrShrinkPair("xfn_nhrsp", []any{[]any{22, 6, 2}}),
+		},
+	}
+}
+
+// Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
+// return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
+// local
+func xavPolNhrShrinkPair(nm string, pre []any) []any {
+	ca := alCat(nm, "_a")
+	cb := alCat(nm, "_b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1515870752},
+					[]any{12, 4, 24},
+					[]any{3, 5, -16, 12},
+					[]any{4, 12, 40},
+					[]any{4, 7, 8},
+					[]any{4, 6, 16},
+					[]any{9, cb},
+					[]any{23, 0, 12},
+					[]any{2, 12, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				nil,
+				append(
+					alCons([]any{0, cb}, pre),
+					[]any{
+						[]any{5, "ge", 9400},
+						[]any{70, 11, 504},
+						[]any{22, 4, 11},
+						[]any{5, "be", "rt_sb_stack_err"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 1515870752},
+						[]any{12, 4, 24},
+						[]any{3, 5, -16, 12},
+						[]any{22, 7, 6},
+						[]any{140, "l", 12},
+						[]any{141, 12},
+						[]any{4, 0, 7},
+						[]any{2, 12, 5, -16},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+						[]any{0, 9400},
+						[]any{4, 0, 7},
+						[]any{21},
+					},
+				),
+			},
+		},
+	)
+}
+
+// Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
+// [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; `pre` goes between the guard and the frame push,
+// and `nozx` replaces the zero-extension with a full read of r12.
+// local
+func xavPolNhrGuardPair(nm string, pre bool, nozx bool) []any {
+	ca := alCat(nm, "_a")
+	cb := alCat(nm, "_b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1515870752},
+					[]any{12, 4, 24},
+					[]any{3, 5, -16, 12},
+					[]any{4, 12, 40},
+					[]any{4, 7, 8},
+					[]any{4, 6, 16},
+					[]any{9, cb},
+					[]any{23, 0, 12},
+					[]any{2, 12, 5, -16},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				nil,
+				append(
+					[]any{[]any{0, cb}, []any{70, 11, 504}, []any{22, 4, 11}, []any{5, "be", "rt_sb_stack_err"}},
+					append(
+						func() any { if alTruthy(pre) { return []any{[]any{4, 0, 7}} }; return nil }(),
+						[]any{
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1515870752},
+							[]any{12, 4, 24},
+							[]any{3, 5, -16, 12},
+							[]any{22, 7, 6},
+							[]any{140, "l", 12},
+							func() any { if alTruthy(nozx) { return []any{1, 0, 12} }; return []any{141, 12} }(),
+							[]any{4, 0, 7},
+							[]any{2, 12, 5, -16},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					),
+				),
+			},
+		},
+	)
+}
+
+// Negative temporary-save regressions: each lets the parked rcx reach a use or the slot reach another reader, so the
+// spill reads rcx and the caller's clobbered rcx is rejected; plus guarded no-heap-regs prologue bypasses.
+// local
+func xavPolNegTsvCases() []any {
+	want := "call-clobbered register passed in rcx to xfn_tsvn"
+	return []any{
+		[]any{
+			"tsv-neg-reload-read",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn1a",
+				"xfn_tsvn1b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{1, 0, 1}},
+			),
+			alCat(want, "1b"),
+		},
+		[]any{
+			"tsv-neg-slot-other-reg",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn2a",
+				"xfn_tsvn2b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{2, 0, 5, -16}},
+			),
+			alCat(want, "2b"),
+		},
+		[]any{
+			"tsv-neg-slot-lea-escape",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn3a",
+				"xfn_tsvn3b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{14, 6, 5, -16}, []any{4, 6, 7}},
+			),
+			alCat(want, "3b"),
+		},
+		[]any{
+			"tsv-neg-pop-in-body",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn4a",
+				"xfn_tsvn4b",
+				[]any{[]any{4, 1, 7}, []any{18, 2}, []any{19, 2}, []any{2, 1, 5, -16}},
+			),
+			alCat(want, "4b"),
+		},
+		[]any{
+			"tsv-neg-rsp-based-load",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn5a",
+				"xfn_tsvn5b",
+				[]any{[]any{4, 1, 7}, []any{3, 4, 0, 7}, []any{2, 6, 4, 0}, []any{2, 1, 5, -16}},
+			),
+			alCat(want, "5b"),
+		},
+		[]any{
+			"tsv-neg-mv-count-reads-rcx",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn6a",
+				"xfn_tsvn6b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{150, 216, 3}},
+			),
+			alCat(want, "6b"),
+		},
+		[]any{
+			"tsv-neg-user-call-after-reload",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn7a",
+				"xfn_tsvn7b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{9, "xfn_tsv_leaf"}},
+			),
+			alCat(want, "7b"),
+		},
+		[]any{
+			"tsv-neg-loop-reads-after-reload",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn8a",
+				"xfn_tsvn8b",
+				[]any{
+					[]any{4, 1, 7},
+					[]any{2, 1, 5, -16},
+					[]any{4, 2, 0},
+					[]any{7, 9301},
+					[]any{0, 9300},
+					[]any{1, 0, 1},
+					[]any{11, 2, 8},
+					[]any{0, 9301},
+					[]any{10, 2, 24},
+					[]any{5, "l", 9300},
+				},
+			),
+			alCat(want, "8b"),
+		},
+		[]any{
+			"tsv-neg-second-store",
+			nil,
+			xavPolTsvPair(
+				"xfn_tsvn9a",
+				"xfn_tsvn9b",
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{3, 5, -16, 2}},
+			),
+			alCat(want, "9b"),
+		},
+		[]any{
+			"nhr-neg-guard-not-before-frame",
+			nil,
+			xavPolNhrGuardPair("xfn_nhrgn1", true, nil),
+			"R4 violation: heap-register-clobbering call xfn_nhrgn1_b while r12/r13 borrowed",
+		},
+		[]any{
+			"nhr-neg-setcc-without-zext",
+			nil,
+			xavPolNhrGuardPair("xfn_nhrgn2", nil, true),
+			"xfn_nhrgn2_b@11: R4 violation: read of unsaved/uninitialized heap reg r12",
+		},
+		[]any{
+			"nhr-neg-shrink-prefix-reads-r12",
+			nil,
+			xavPolNhrShrinkPair("xfn_nhrsn1", []any{[]any{22, 6, 12}}),
+			"R4 violation: heap-register-clobbering call xfn_nhrsn1_b while r12/r13 borrowed",
+		},
+		[]any{
+			"nhr-neg-shrink-prefix-moves-rsp",
+			nil,
+			xavPolNhrShrinkPair("xfn_nhrsn2", []any{[]any{12, 4, 8}, []any{11, 4, 8}, []any{22, 6, 2}}),
+			"R4 violation: heap-register-clobbering call xfn_nhrsn2_b while r12/r13 borrowed",
+		},
+	}
+}
+
+// Caller passing the thread-context base in rcx to callee `cb`, whose frame (`ngc` declared GC slots, push-i `hdr`,
+// `sub rsp, 40`) parks rcx in `[rbp + off]` and then runs `insts` and `tail` (nil: return nil).
+// local
+func xavPolTsvTcPair(nm string, ngc int64, hdr int64, off int64, insts []any, tail []any) []any {
+	return xavPolTsvTcPro(nm, ngc, []any{[]any{20, hdr}, []any{12, 4, 40}}, off, insts, tail)
+}
+
+// xav-pol-tsv-tc-pair with the callee prologue after `push rbp; mov rbp, rsp` given as `pro`.
+// local
+func xavPolTsvTcPro(nm string, ngc int64, pro []any, off int64, insts []any, tail []any) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{70, 1, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				ngc,
+				80,
+				true,
+				append(
+					append([]any{[]any{0, cb}, []any{18, 5}, []any{1, 5, 4}}, pro),
+					alCons([]any{3, 5, off, 1}, append(
+						insts,
+						func() any { if (tail == nil) { return []any{[]any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}} }; return tail }(),
+					)),
+				),
+			},
+		},
+	)
+}
+
+// Caller passing its frame pointer in r10 to callee `cb`, which parks r10 in [rbp-16], reloads it and tail-calls
+// itself through rt_tail_guard (guard code 1) with the reloaded r10 as the closure environment.
+// local
+func xavPolTsvTgPair(nm string) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{1, 10, 4},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, cb},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{3, 5, -16, 10},
+					[]any{4, 10, 7},
+					[]any{2, 10, 5, -16},
+					[]any{15, 11, cb},
+					[]any{4, 0, 1},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{7, "rt_tail_guard"},
+				},
+			},
+		},
+	)
+}
+
+// Positive temporary-save bounds: a park in the first frame word below the GC slots a collection scans, across that
+// collection, and a multi-value return whose count store follows a rewrite of the parked register.
+// local
+func xavPolPosTsvR2Cases() []any {
+	return []any{
+		[]any{
+			"tsv-pos-slot-below-gc-window",
+			true,
+			xavPolTsvTcPair(
+				"xfn_tsvq1",
+				1,
+				1,
+				-24,
+				[]any{
+					[]any{142, 5, -16, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 1, 5, -24},
+				},
+				nil,
+			),
+		},
+		[]any{
+			"tsv-pos-mv-count-after-rewrite",
+			true,
+			xavPolTsvTcPair(
+				"xfn_tsvq2",
+				0,
+				0,
+				-16,
+				[]any{[]any{4, 1, 7}, []any{2, 1, 5, -16}, []any{4, 1, 7}, []any{4, 2, 7}, []any{150, 216, 3}},
+				nil,
+			),
+		},
+		[]any{
+			"tsv-pos-nil-init-push-no-header",
+			true,
+			xavPolTsvTcPro(
+				"xfn_tsvq3",
+				1,
+				[]any{[]any{20, 1}, []any{20, 7}, []any{12, 4, 24}},
+				-24,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 1, 5, -24}},
+				nil,
+			),
+		},
+	}
+}
+
+// Negative temporary-save regressions found by the R131 review, each passing before the fix: a park in a GC root slot
+// across a collection (reloaded, never reloaded, or covered by a later running-count store), a park with no reload, a
+// reload a multi-value `ret` or rt_unwind_return delivers to the caller, and an r10 park rt_tail_guard forwards.
+// local
+func xavPolNegTsvR2Cases() []any {
+	want := "thread-context pointer passed in rcx to xfn_tsvg"
+	return []any{
+		[]any{
+			"tsv-neg-gc-root-slot",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg1",
+				1,
+				1,
+				-16,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}, []any{9, "rt_b_cons"}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat("xfn_tsvg1a@9: ", want, "1b"),
+		},
+		[]any{
+			"tsv-neg-gc-root-slot-no-reload",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg2",
+				1,
+				1,
+				-16,
+				[]any{[]any{4, 7, 7}, []any{4, 6, 7}, []any{9, "rt_b_cons"}},
+				nil,
+			),
+			alCat("xfn_tsvg2a@9: ", want, "2b"),
+		},
+		[]any{
+			"tsv-neg-running-count-window",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg3",
+				1,
+				0,
+				-32,
+				[]any{
+					[]any{142, 5, -16, 7},
+					[]any{142, 5, -24, 7},
+					[]any{142, 5, -8, 3},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 1, 5, -32},
+				},
+				nil,
+			),
+			alCat("xfn_tsvg3a@9: ", want, "3b"),
+		},
+		[]any{
+			"tsv-neg-no-reload",
+			nil,
+			xavPolTsvTcPair("xfn_tsvg4", 0, 0, -16, []any{[]any{4, 1, 7}}, nil),
+			alCat("xfn_tsvg4a@9: ", want, "4b"),
+		},
+		[]any{
+			"tsv-neg-mv-ret-after-reload",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg5",
+				0,
+				0,
+				-16,
+				[]any{[]any{4, 1, 7}, []any{4, 2, 7}, []any{150, 216, 3}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat("xfn_tsvg5a@9: ", want, "5b"),
+		},
+		[]any{
+			"tsv-neg-mv-unwind-return",
+			nil,
+			xavPolTsvTcPair(
+				"xfn_tsvg6",
+				0,
+				0,
+				-16,
+				[]any{[]any{4, 1, 7}, []any{4, 2, 7}, []any{150, 216, 3}, []any{2, 1, 5, -16}, []any{4, 7, 7}},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "rt_unwind_return"}},
+			),
+			alCat("xfn_tsvg6a@9: ", want, "6b"),
+		},
+		[]any{
+			"tsv-neg-late-header-window",
+			nil,
+			xavPolTsvTcPro(
+				"xfn_tsvg8",
+				0,
+				[]any{[]any{4, 0, 0}, []any{20, 3}, []any{12, 4, 40}},
+				-32,
+				[]any{
+					[]any{142, 5, -16, 7},
+					[]any{142, 5, -24, 7},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{2, 1, 5, -32},
+				},
+				nil,
+			),
+			alCat("xfn_tsvg8a@9: ", want, "8b"),
+		},
+		[]any{
+			"tsv-neg-tail-guard-r10",
+			nil,
+			xavPolTsvTgPair("xfn_tsvg7"),
+			"xfn_tsvg7a@9: function xfn_tsvg7b reads r10 as its closure environment but is entered with an r10 that is not a guarded closure",
+		},
+	}
+}
+
+// Caller passing the thread-context base in `reg` to callee `cb`, whose `push 0; sub rsp, 40` frame parks `reg` in
+// [rbp-16] and then runs `insts` and `tail` (nil: return nil).
+// local
+func xavPolTsvTcrPair(nm string, reg int64, insts []any, tail []any) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{70, reg, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				append(
+					[]any{
+						[]any{0, cb},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 40},
+						[]any{3, 5, -16, reg},
+					},
+					append(
+						insts,
+						func() any { if (tail == nil) { return []any{[]any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}} }; return tail }(),
+					),
+				),
+			},
+		},
+	)
+}
+
+// The R174 end-to-end launder: caller `a` calls 2-value callee `c` (count 2, marker = a's rsp), passes the TC base in
+// rcx to `b`, which parks rcx, raises the count to 3 through `[tcb+216]` and reloads rcx, then reads rcx through the
+// standard multi-value clamp (`cmp r11, 2; cmovle rcx, r9`) and returns it as a value.
+// local
+func xavPolTsvLaunder(nm string) []any {
+	ca := alCat(nm, "a")
+	cb := alCat(nm, "b")
+	cc := alCat(nm, "c")
+	return xavPolFnsDump(
+		[]any{
+			[]any{
+				ca,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, ca},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{9, cc},
+					[]any{70, 1, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{9, cb},
+					[]any{4, 0, 7},
+					[]any{70, 10, 224},
+					[]any{22, 10, 4},
+					[]any{5, "ne", 9600},
+					[]any{70, 11, 216},
+					[]any{4, 9, 7},
+					[]any{10, 11, 2},
+					[]any{76, "le", 1, 9},
+					[]any{1, 0, 1},
+					[]any{0, 9600},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cc,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, cc},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 8},
+					[]any{4, 0, 7},
+					[]any{4, 2, 7},
+					[]any{4, 11, 2},
+					[]any{71, 216, 11},
+					[]any{14, 11, 5, 16},
+					[]any{71, 224, 11},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+			[]any{
+				cb,
+				0,
+				80,
+				true,
+				[]any{
+					[]any{0, cb},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 40},
+					[]any{3, 5, -16, 1},
+					[]any{70, 9, 0},
+					[]any{142, 9, 216, 3},
+					[]any{2, 1, 5, -16},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			},
+		},
+	)
+}
+
+// Negative temporary-save regressions found by the R174 review, each passing before the fix: a multi-value count or
+// marker store through the TC base gs:[0] (immediate, register, XMM, offset-folded base or a base copy; before or after
+// the reload; rcx or r8) or at an unaligned direct gs:[220], the end-to-end launder through a stale multi-value
+// marker, and a reload that reads the caller's frame after the epilogue (directly or through a local jump) or on a path
+// that skips the frame setup.
+// local
+func xavPolNegTsvR3Cases() []any {
+	want := "thread-context pointer passed in rcx to xfn_tsvh"
+	return []any{
+		[]any{
+			"tsv-neg-tcb-count-before-reload",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh1",
+				1,
+				[]any{[]any{70, 9, 0}, []any{142, 9, 216, 3}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "1b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-after-reload",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh2",
+				1,
+				[]any{[]any{2, 1, 5, -16}, []any{70, 9, 0}, []any{142, 9, 216, 3}},
+				nil,
+			),
+			alCat(want, "2b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-before-rt-tail",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh12",
+				1,
+				[]any{
+					[]any{2, 1, 5, -16},
+					[]any{70, 9, 0},
+					[]any{142, 9, 216, 3},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+				},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "rt_b_cons"}},
+			),
+			alCat(want, "12b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-reg-store",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh3",
+				1,
+				[]any{[]any{70, 9, 0}, []any{4, 11, 3}, []any{3, 9, 216, 11}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "3b"),
+		},
+		[]any{
+			"tsv-neg-tcb-count-xmm-store",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh4",
+				1,
+				[]any{[]any{70, 9, 0}, []any{96, 9, 216, 0}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "4b"),
+		},
+		[]any{
+			"tsv-neg-tcb-offset-folded-store",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh5",
+				1,
+				[]any{[]any{70, 9, 0}, []any{11, 9, 216}, []any{142, 9, 0, 3}, []any{2, 1, 5, -16}},
+				nil,
+			),
+			alCat(want, "5b"),
+		},
+		[]any{
+			"tsv-neg-tcb-r8-marker-via-copy",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh6",
+				8,
+				[]any{[]any{2, 8, 5, -16}, []any{70, 9, 0}, []any{1, 10, 9}, []any{142, 10, 224, 0}},
+				nil,
+			),
+			"xfn_tsvh6a@9: thread-context pointer passed in r8 to xfn_tsvh6b",
+		},
+		[]any{
+			"tsv-neg-tcb-launder-e2e",
+			nil,
+			xavPolTsvLaunder("xfn_tsvh7"),
+			"xfn_tsvh7a@10: thread-context pointer passed in rcx to xfn_tsvh7b",
+		},
+		[]any{
+			"tsv-neg-gs-unaligned-count",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh8",
+				1,
+				[]any{[]any{2, 1, 5, -16}, []any{4, 11, 1}, []any{71, 220, 11}},
+				nil,
+			),
+			alCat(want, "8b"),
+		},
+		[]any{
+			"tsv-neg-post-epilogue-reload",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh9",
+				1,
+				[]any{[]any{4, 1, 7}},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{2, 1, 5, -16}, []any{4, 0, 7}, []any{21}},
+			),
+			alCat(want, "9b"),
+		},
+		[]any{
+			"tsv-neg-epilogue-local-jump",
+			nil,
+			xavPolTsvTcrPair(
+				"xfn_tsvh10",
+				1,
+				[]any{[]any{4, 1, 7}},
+				[]any{
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{7, 9601},
+					[]any{0, 9601},
+					[]any{2, 1, 5, -16},
+					[]any{4, 0, 7},
+					[]any{21},
+				},
+			),
+			alCat(want, "10b"),
+		},
+		[]any{
+			"tsv-neg-unframed-path-reload",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_tsvh11a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_tsvh11a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 8},
+							[]any{70, 1, 0},
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{4, 2, 7},
+							[]any{9, "xfn_tsvh11b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_tsvh11b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_tsvh11b"},
+							[]any{28, 7, 7},
+							[]any{5, "e", 9602},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 40},
+							[]any{3, 5, -16, 1},
+							[]any{4, 1, 7},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+							[]any{0, 9602},
+							[]any{2, 1, 5, -16},
+							[]any{4, 1, 7},
+							[]any{4, 0, 7},
+							[]any{21},
+						},
+					},
+				},
+			),
+			alCat(want, "11b"),
+		},
+	}
+}
+
+// Positive R174 temporary-save bounds: a function that loads the TC base keeps the exemption when the parked register
+// is rewritten before every exit, and an epilogue may end in a runtime tail transfer that ignores the register.
+// local
+func xavPolPosTsvR3Cases() []any {
+	return []any{
+		[]any{
+			"tsv-pos-tcb-load-reg-rewritten",
+			true,
+			xavPolTsvTcrPair(
+				"xfn_tsvq4",
+				1,
+				[]any{[]any{70, 9, 0}, []any{2, 1, 5, -16}, []any{4, 1, 7}},
+				nil,
+			),
+		},
+		[]any{
+			"tsv-pos-epilogue-rt-tail",
+			true,
+			xavPolTsvTcrPair(
+				"xfn_tsvq5",
+				1,
+				[]any{[]any{2, 1, 5, -16}, []any{4, 7, 7}, []any{4, 6, 7}},
+				[]any{[]any{1, 4, 5}, []any{19, 5}, []any{7, "rt_b_cons"}},
+			),
+		},
+	}
+}
+
+// Every positive temporary-save fixture group: the R131 shapes, the R154 bounds and the R174 bounds.
+// local
+func xavPolPosTsvAll() []any {
+	return append(xavPolPosTsvCases(), append(xavPolPosTsvR2Cases(), xavPolPosTsvR3Cases()))
+}
+
+// Every negative temporary-save fixture group: the R131 shapes, the R154 bypasses and the R174 bypasses.
+// local
+func xavPolNegTsvAll() []any {
+	return append(xavPolNegTsvCases(), append(xavPolNegTsvR2Cases(), xavPolNegTsvR3Cases()))
+}
+
 // Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 // the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
@@ -7453,7 +8526,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 								xavPolPosS1Cases(),
 								append(
 									xavPolPosJtblCopyCases(),
-									append(xavPolPosIsrCases(), append(xavPolPosFp3Cases(), xavPolPosBsxCases())),
+									append(
+										xavPolPosIsrCases(),
+										append(append(xavPolPosTsvAll(), xavPolPosFp3Cases()), xavPolPosBsxCases()),
+									),
 								),
 							),
 						),
@@ -7486,7 +8562,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 												xavPolNegS1IpraCases(),
 												append(
 													xavPolNegS1R2Cases(),
-													append(xavPolNegIsrCases(), append(xavPolNegFp3Cases(), xavPolNegBsxCases())),
+													append(
+														xavPolNegIsrCases(),
+														append(append(xavPolNegTsvAll(), xavPolNegFp3Cases()), xavPolNegBsxCases()),
+													),
 												),
 											),
 										),
